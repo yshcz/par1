@@ -18,11 +18,11 @@ use crate::errors::error_to_parquet;
 use crate::metadata::{
     key_value_from_parquet, parquet_metadata_to_parquet_with_schema, row_group_to_parquet,
 };
-use crate::properties::writer_properties_from_parquet;
+use crate::properties::write_options_from_parquet;
 use crate::schema::{schema_descriptor_from_parquet, schema_descriptor_to_parquet};
 
 /// Options for [`ArrowWriter`] and [`FileWriter`] beyond
-/// [`WriterProperties`]: [`par1_arrow::writer::ParquetWriterOptions`] with
+/// [`WriterProperties`]: [`par1_arrow::writer::WriteOptions`] with
 /// `parquet`'s properties and schema.
 #[derive(Debug, Clone, Default)]
 pub struct ArrowWriterOptions {
@@ -79,7 +79,7 @@ impl ArrowWriterOptions {
 fn native_options(
     schema: &SchemaRef,
     options: ArrowWriterOptions,
-) -> par1_format::errors::Result<(par1_arrow::writer::ParquetWriterOptions, SchemaDescPtr)> {
+) -> par1_format::errors::Result<(par1_arrow::writer::WriteOptions, SchemaDescPtr)> {
     let (native, parquet) = match options.schema_descr {
         Some(parquet) => (schema_descriptor_from_parquet(&parquet)?, Arc::new(parquet)),
         None => {
@@ -92,12 +92,10 @@ fn native_options(
             (native, parquet)
         }
     };
-    let props = writer_properties_from_parquet(&options.properties, &parquet)?;
-    let options = par1_arrow::writer::ParquetWriterOptions::new()
-        .with_properties(props)
-        .with_skip_arrow_metadata(options.skip_arrow_metadata)
+    let write_options = write_options_from_parquet(&options.properties, &parquet)?
+        .with_embed_arrow_schema(!options.skip_arrow_metadata)
         .with_parquet_schema(native);
-    Ok((options, parquet))
+    Ok((write_options, parquet))
 }
 
 fn options(props: Option<WriterProperties>) -> ArrowWriterOptions {
@@ -147,7 +145,7 @@ impl<W: Write> FileWriter<W> {
         options: ArrowWriterOptions,
     ) -> Result<Self> {
         let (options, parquet) = native_options(&schema, options).map_err(error_to_parquet)?;
-        let inner = par1_arrow::writer::FileWriter::try_new_with_options(sink, schema, options)
+        let inner = par1_arrow::writer::FileWriter::try_new_with(sink, schema, options)
             .map_err(error_to_parquet)?;
         Ok(Self {
             inner,
@@ -211,7 +209,7 @@ impl<W: Write> FileWriter<W> {
 /// [crate docs](crate#writers)).
 ///
 /// The file is the one the native writer writes with the converted
-/// properties (see [`writer_properties_from_parquet`]); see
+/// properties (see [`write_options_from_parquet`]); see
 /// [`par1_arrow::writer::ParquetWriter`] for how it compares with the file of
 /// `parquet::arrow::ArrowWriter`. The properties and schema are converted on
 /// creation, each row group's metadata once when it is flushed, and the file
@@ -256,7 +254,7 @@ impl<W: Write> ArrowWriter<W> {
         options: ArrowWriterOptions,
     ) -> Result<Self> {
         let (options, parquet) = native_options(&schema, options).map_err(error_to_parquet)?;
-        let inner = par1_arrow::writer::ParquetWriter::try_new_with_options(sink, schema, options)
+        let inner = par1_arrow::writer::ParquetWriter::try_new_with(sink, schema, options)
             .map_err(error_to_parquet)?;
         Ok(Self {
             inner,

@@ -17,8 +17,8 @@
 //! `<item>_from_parquet` converts `parquet`'s value to the native one. A
 //! physical type is `physical_type_*` and a schema node `schema_type_*`, to
 //! tell the two `Type`s apart. The functions live in modules named after
-//! those of [`par1_format`] (and [`properties`] after
-//! `par1_arrow::writer::properties`) and are all re-exported here.
+//! those of [`par1_format`] (and [`properties`] for
+//! `par1_arrow::writer::options`) and are all re-exported here.
 //!
 //! Inputs are taken by reference unless they are `Copy` (errors move). A
 //! conversion that can fail returns the native

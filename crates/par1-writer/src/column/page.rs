@@ -24,7 +24,7 @@ use par1_format::types::{Compression, Encoding};
 use super::store::ChunkStore;
 use super::values::{ValueEncoder, ValuesPage};
 use super::{OpenPage, Segment};
-use crate::properties::{WriterProperties, WriterVersion};
+use crate::options::{DataPageVersion, WriteOptions};
 use par1_compress::{Compressor, SegmentBuf};
 use par1_format::page_header::{
     DataPageV1Header, DataPageV2Header, DictionaryPageHeader, PageStatistics,
@@ -145,11 +145,11 @@ impl PageWriter {
     /// have values of at most `header_value_len` bytes.
     pub(super) fn try_new(
         descr: &ColumnDescriptor,
-        props: &WriterProperties,
+        props: &WriteOptions,
         header_value_len: Option<usize>,
     ) -> Result<Self> {
         let path = descr.path();
-        let v2 = props.writer_version() == WriterVersion::PARQUET_2_0;
+        let v2 = props.column_data_page_version(path) == DataPageVersion::V2;
         let header_gap = match v2 {
             false => DataPageV1Header::max_len_for(header_value_len),
             true => DataPageV2Header::max_len_for(header_value_len),
@@ -169,10 +169,10 @@ impl PageWriter {
         Ok(Self {
             kind,
             v2,
-            v2_threshold: props.column_data_page_v2_compression_ratio_threshold(path),
+            v2_threshold: props.column_page_v2_compression_ratio_threshold(path),
             header_gap,
-            checksum: props.page_checksum_enabled(),
-            compressor: Compressor::try_new(props.compression(path))?,
+            checksum: props.page_checksums(),
+            compressor: Compressor::try_new(props.column_compression(path))?,
             levels: DefLevelEncoder::default(),
             nested: NestedLevelEncoder::default(),
             header: Vec::new(),

@@ -19,7 +19,7 @@ use super::dict_input::Cached;
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::input::{dictionary_values, validity};
 use super::values::{Decision, PageStats, Step, ValueEncoder, ValuesPage};
-use crate::properties::{EnabledStatistics, WriterProperties};
+use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
 use delta::{DeltaSource, Fallback};
 use input::{ByteSource, Gather, LEN_PREFIX, Limits, plan, with_source};
@@ -42,7 +42,7 @@ const MAX_RESERVED_STATISTICS_LEN: usize = 1 << 16;
 #[derive(Debug, Clone, Copy)]
 struct Config {
     page_bytes: usize,
-    statistics: EnabledStatistics,
+    statistics: StatisticsLevel,
     header_statistics: bool,
     truncation: Truncation,
 }
@@ -66,16 +66,16 @@ pub(crate) struct ByteArrayEncoder {
 }
 
 impl ByteArrayEncoder {
-    pub(crate) fn try_new(descr: &ColumnDescriptor, props: &WriterProperties) -> Result<Self> {
+    pub(crate) fn try_new(descr: &ColumnDescriptor, props: &WriteOptions) -> Result<Self> {
         let path = descr.path();
-        let statistics = props.statistics_enabled(path);
+        let statistics = props.column_statistics(path);
         let utf8 = descr.logical_type() == Some(&LogicalType::String)
             || descr.converted_type() == Some(ConvertedType::UTF8);
         let config = Config {
-            page_bytes: props.column_data_page_size_limit(path),
+            page_bytes: props.column_data_page_bytes(path),
             statistics,
-            header_statistics: statistics == EnabledStatistics::Page
-                && props.write_page_header_statistics(path),
+            header_statistics: statistics == StatisticsLevel::Page
+                && props.column_page_header_statistics(path),
             truncation: Truncation {
                 utf8,
                 statistics: props.statistics_truncate_length(),
@@ -202,7 +202,7 @@ impl ByteArrayEncoder {
             src.insert_valid(nulls, offset, p.rows, hashes)?;
         }
 
-        if self.config.statistics != EnabledStatistics::None {
+        if self.config.statistics != StatisticsLevel::None {
             let mut acc = None;
             src.extremes(nulls, offset, p.rows, &mut acc)?;
             if let Some(e) = acc {
@@ -228,7 +228,7 @@ impl ByteArrayEncoder {
         null_count: usize,
         out: &mut Vec<u8>,
     ) -> Result<Option<PageStats>> {
-        let want_stats = self.config.statistics != EnabledStatistics::None && self.page_values > 0;
+        let want_stats = self.config.statistics != StatisticsLevel::None && self.page_values > 0;
         let mut acc: Option<Extremes<'_>> = None;
 
         match &mut self.fallback {
@@ -400,7 +400,7 @@ impl ValueEncoder for ByteArrayEncoder {
     ) -> Result<ValuesPage> {
         let values = self.page_values;
         let unencoded_bytes = (self.page_bytes - LEN_PREFIX * values) as i64;
-        let want_stats = self.config.statistics != EnabledStatistics::None && values > 0;
+        let want_stats = self.config.statistics != StatisticsLevel::None && values > 0;
 
         let encoding;
         let stats;
@@ -414,7 +414,7 @@ impl ValueEncoder for ByteArrayEncoder {
             debug_assert_eq!(self.dict.keys.len(), values);
 
             // Chunk-only statistics come from the dictionary in `take_chunk_statistics`
-            let min_max = if want_stats && self.config.statistics == EnabledStatistics::Page {
+            let min_max = if want_stats && self.config.statistics == StatisticsLevel::Page {
                 key_min_max(&self.dict.values, &self.dict.keys, &mut self.extrema)
             } else {
                 None
@@ -449,7 +449,7 @@ impl ValueEncoder for ByteArrayEncoder {
         _signed: bool,
         distinct: Option<u64>,
     ) -> Statistics {
-        if self.dict.has_dictionary_pages() && self.config.statistics == EnabledStatistics::Chunk {
+        if self.dict.has_dictionary_pages() && self.config.statistics == StatisticsLevel::Chunk {
             let mut acc: Option<Extremes<'_>> = None;
             let mut page = self.dict.values.page_bytes();
             while let Some((len, rest)) = page.split_first_chunk::<4>() {
@@ -651,7 +651,7 @@ fn page_stats(
     let (min, max) = min_max?;
     chunk.merge(min, max, Order::Unsigned);
 
-    if config.statistics != EnabledStatistics::Page {
+    if config.statistics != StatisticsLevel::Page {
         return None;
     }
 
@@ -693,7 +693,7 @@ mod tests {
     use parquet::file::page_index::column_index::ColumnIndexMetaData;
     use rand::prelude::*;
 
-    use crate::properties::WriterProperties;
+    use crate::options::WriteOptions;
 
     #[test]
     fn sliced_views_roundtrip_with_heap_slice_table_and_statistics() {
@@ -724,19 +724,18 @@ mod tests {
                 RecordBatch::try_new(Arc::clone(&arrow_schema), vec![Arc::new(view)]).unwrap();
             let native = crate::test_input::batch(&batch);
             for dictionary in [false, true] {
-                let props = WriterProperties::builder()
-                    .set_dictionary_enabled(dictionary)
-                    .set_data_page_row_count_limit(11)
-                    .build();
+                let props = WriteOptions::new()
+                    .with_dictionary(dictionary)
+                    .with_data_page_rows(11);
                 let mut file = Vec::new();
-                let mut writer = crate::ParquetWriter::try_new(
+                let mut writer = crate::ParquetWriter::try_new_with(
                     &mut file,
                     Arc::clone(native.schema_arc()),
-                    Some(props),
+                    props,
                 )
                 .unwrap();
                 writer.write(&native).unwrap();
-                writer.close().unwrap();
+                writer.finish().unwrap();
                 let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file)).unwrap();
                 let stats = builder
                     .metadata()
@@ -783,8 +782,7 @@ mod tests {
             IrBatch::new(Arc::clone(&schema), vec![column], 1).unwrap()
         };
         let mut file = Vec::new();
-        let mut writer =
-            crate::ParquetWriter::try_new(&mut file, Arc::clone(&schema), None).unwrap();
+        let mut writer = crate::ParquetWriter::try_new(&mut file, Arc::clone(&schema)).unwrap();
         let before = writer.bytes_written();
         let len = 13u128;
         for view in [
@@ -803,7 +801,7 @@ mod tests {
                 len | (u128::from(u32::from_le_bytes(*b"abcd")) << 32),
             ))
             .unwrap();
-        writer.close().unwrap();
+        writer.finish().unwrap();
     }
 
     /// The boundary order of pages with these min and max values.
@@ -855,21 +853,20 @@ mod tests {
             let schema = Arc::new(Schema::new(vec![field]));
             let column: ArrayRef = Arc::new(array);
             let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap();
-            let props = WriterProperties::builder()
-                .set_data_page_row_count_limit(rng.random_range(1..4))
-                .set_column_index_truncate_length(Some(rng.random_range(1..8)))
-                .set_dictionary_enabled(rng.random_bool(0.5))
-                .build();
+            let props = WriteOptions::new()
+                .with_data_page_rows(rng.random_range(1..4))
+                .with_column_index_truncate_length(Some(rng.random_range(1..8)))
+                .with_dictionary(rng.random_bool(0.5));
 
             let mut file = Vec::new();
-            let mut writer = crate::ParquetWriter::try_new(
+            let mut writer = crate::ParquetWriter::try_new_with(
                 &mut file,
                 crate::test_input::schema(&schema),
-                Some(props),
+                props,
             )
             .unwrap();
             writer.write(&crate::test_input::batch(&batch)).unwrap();
-            writer.close().unwrap();
+            writer.finish().unwrap();
 
             let options =
                 ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
@@ -993,10 +990,9 @@ mod tests {
             Encoding::DELTA_LENGTH_BYTE_ARRAY,
             Encoding::DELTA_BYTE_ARRAY,
         ] {
-            let props = WriterProperties::builder()
-                .set_dictionary_enabled(false)
-                .set_encoding(encoding)
-                .build();
+            let props = WriteOptions::new()
+                .with_dictionary(false)
+                .with_encoding(encoding);
 
             for (offset, len) in [(0, 2), (1, 3), (5, 30), (0, 39)] {
                 let mut e = super::ByteArrayEncoder::try_new(&descr, &props).unwrap();

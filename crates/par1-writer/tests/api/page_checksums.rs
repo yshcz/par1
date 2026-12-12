@@ -1,7 +1,6 @@
-//! Page checksums: with `set_page_checksum_enabled`, every page header holds
-//! the CRC-32 of the page as stored after the header, which `parquet`'s
-//! reader (with its `crc` feature) verifies; without it, no header holds
-//! one.
+//! Page checksums: with `WriteOptions::with_page_checksums`, every page header
+//! holds the CRC-32 of the page as stored after the header, which `parquet`'s
+//! reader (with its `crc` feature) verifies; without it, no header holds one.
 
 use crate::helpers;
 use crate::helpers::invariants;
@@ -15,7 +14,7 @@ use helpers::*;
 use invariants::raw::{self, RawPage};
 use par1_arrow::writer::Encoding as NativeEncoding;
 use par1_arrow::writer::{
-    ColumnPath, Compression, GzipLevel, ParquetWriter, WriterProperties, WriterVersion, ZstdLevel,
+    ColumnOptions, Compression, DataPageVersion, GzipLevel, ParquetWriter, WriteOptions, ZstdLevel,
 };
 use parquet::basic::{Encoding, PageType};
 use parquet::file::reader::SerializedFileReader;
@@ -23,7 +22,7 @@ use rand::RngExt;
 
 const ROWS: usize = 30_000;
 
-const VERSIONS: [WriterVersion; 2] = [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0];
+const VERSIONS: [DataPageVersion; 2] = [DataPageVersion::V1, DataPageVersion::V2];
 
 /// CRC-32 (IEEE, the polynomial of GZIP), bit by bit, so that the check does
 /// not share code with the writer.
@@ -109,31 +108,39 @@ fn batches() -> Vec<RecordBatch> {
     vec![batch.slice(0, 10_000), batch.slice(10_000, ROWS - 10_000)]
 }
 
-fn props(codec: Compression, version: WriterVersion, checksum: bool) -> WriterProperties {
-    let mut b = WriterProperties::builder()
-        .set_compression(codec)
-        .set_writer_version(version)
-        .set_data_page_row_count_limit(4000)
-        .set_column_dictionary_page_size_limit(ColumnPath::from("plain"), 4096)
-        .set_column_encoding(ColumnPath::from("plain"), NativeEncoding::PLAIN)
-        .set_column_dictionary_enabled(ColumnPath::from("noise"), false)
-        .set_column_encoding(ColumnPath::from("noise"), NativeEncoding::PLAIN);
+fn props(codec: Compression, version: DataPageVersion, checksum: bool) -> WriteOptions {
+    let mut opts = WriteOptions::new()
+        .with_compression(codec)
+        .with_data_page_version(version)
+        .with_data_page_rows(4000)
+        .with_column(
+            "plain",
+            ColumnOptions::new()
+                .with_dictionary_page_bytes(4096)
+                .with_encoding(NativeEncoding::PLAIN),
+        )
+        .with_column(
+            "noise",
+            ColumnOptions::new()
+                .with_dictionary(false)
+                .with_encoding(NativeEncoding::PLAIN),
+        );
 
     if checksum {
-        b = b.set_page_checksum_enabled(true);
+        opts = opts.with_page_checksums(true);
     }
 
-    b.build()
+    opts
 }
 
-fn write(batches: &[RecordBatch], props: WriterProperties) -> Bytes {
+fn write(batches: &[RecordBatch], props: WriteOptions) -> Bytes {
     let mut out = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut out, schema(), Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut out, schema(), props).unwrap();
     for batch in batches {
         writer.write(batch).unwrap();
     }
 
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(out)
 }
 
@@ -175,7 +182,7 @@ fn checksums_verify_and_cover_the_stored_body() {
             assert_eq!(data, expected, "{ctx}");
 
             let reader = SerializedFileReader::new(file.clone()).unwrap();
-            let v2 = version == WriterVersion::PARQUET_2_0;
+            let v2 = version == DataPageVersion::V2;
             let compressed = codec != Compression::UNCOMPRESSED;
             let (mut kept_uncompressed, mut v2_compressed) = (0, 0);
             for (c, (path, pages)) in chunks(&file).into_iter().enumerate() {
@@ -250,12 +257,9 @@ fn without_checksums_headers_have_no_crc() {
     let batches = batches();
     for codec in codecs() {
         for version in VERSIONS {
-            let explicit = props(codec, version, false)
-                .into_builder()
-                .set_page_checksum_enabled(false)
-                .build();
+            let explicit = props(codec, version, false).with_page_checksums(false);
             let default = props(codec, version, false);
-            assert!(!default.page_checksum_enabled());
+            assert!(!default.page_checksums());
             let file = write(&batches, default);
             assert!(file == write(&batches, explicit), "{codec} {version:?}");
 
@@ -326,8 +330,8 @@ fn a_flipped_body_byte_fails_the_checksum() {
         for version in VERSIONS {
             let ctx = format!("{codec} {version:?}");
             let data_page = match version {
-                WriterVersion::PARQUET_1_0 => raw::DATA_PAGE,
-                WriterVersion::PARQUET_2_0 => raw::DATA_PAGE_V2,
+                DataPageVersion::V1 => raw::DATA_PAGE,
+                DataPageVersion::V2 => raw::DATA_PAGE_V2,
             };
 
             for (name, page_type) in [("noise", data_page), ("dict", raw::DICTIONARY_PAGE)] {

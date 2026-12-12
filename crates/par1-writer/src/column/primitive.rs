@@ -34,7 +34,7 @@ use super::values::{
     valid_values,
 };
 use crate::column::{known_mask_window, mask_window};
-use crate::properties::{EnabledStatistics, WriterProperties};
+use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, MinMax, StatsValue, le_order};
 use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
 use par1_kernel::delta::{DeltaBitPackEncoder, DeltaInt};
@@ -122,7 +122,7 @@ impl<D: DeltaInt> Fallback<D> {
     /// this writer cannot write it in.
     fn try_new<P: PhysicalValue<Delta = D>>(
         descr: &ColumnDescriptor,
-        props: &WriterProperties,
+        props: &WriteOptions,
     ) -> Option<Self> {
         Some(match fallback_encoding(descr, props) {
             Encoding::PLAIN => Self::Plain,
@@ -135,7 +135,7 @@ impl<D: DeltaInt> Fallback<D> {
                 Self::Delta {
                     encoder: Box::new(encoder),
                     blocks: Vec::new(),
-                    cut: PageCut::new(props.column_data_page_size_limit(descr.path())),
+                    cut: PageCut::new(props.column_data_page_bytes(descr.path())),
                 }
             }
             _ => return None,
@@ -228,7 +228,7 @@ struct Config {
     /// Rows per page in the fallback encoding, from the row count limit and,
     /// for encodings of known size, the byte limit.
     fallback_rows: usize,
-    statistics: EnabledStatistics,
+    statistics: StatisticsLevel,
     header_statistics: bool,
 }
 
@@ -275,9 +275,9 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
         fallback: Fallback<P::Delta>,
         policy: AbandonPolicy,
         path: &ColumnPath,
-        props: &WriterProperties,
+        props: &WriteOptions,
     ) -> Self {
-        let statistics = props.statistics_enabled(path);
+        let statistics = props.column_statistics(path);
         let fallback_rows = match fallback {
             Fallback::Delta { .. } => page_row_limit(props, path),
             _ => plain_page_rows(props, path, 8 * P::WIDTH),
@@ -289,8 +289,8 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
                 unsigned,
                 fallback_rows,
                 statistics,
-                header_statistics: statistics == EnabledStatistics::Page
-                    && props.write_page_header_statistics(path),
+                header_statistics: statistics == StatisticsLevel::Page
+                    && props.column_page_header_statistics(path),
             },
             dict: Dictionary::new(FixedDictionary::new(), props, path, MAX_PROBE_LEN, policy),
             fallback,
@@ -335,7 +335,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
         let keyed = &mut **self.keyed.get_or_insert_with(Box::default);
         keyed.load(array, self.kernels.gather)?;
 
-        if self.config.statistics != EnabledStatistics::None {
+        if self.config.statistics != StatisticsLevel::None {
             if P::IS_FLOAT {
                 // NaNs are counted per row
                 let physical = keyed.gather(array, offset, rows, &mut self.scratch)?;
@@ -475,7 +475,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
             Self::gather_rows(self.kernels, keyed, array, offset, rows, has_nulls, scratch)?;
         debug_assert_eq!(physical.len(), values);
 
-        if self.config.statistics != EnabledStatistics::None
+        if self.config.statistics != StatisticsLevel::None
             && let Some((min, max, nans)) = P::min_max_values(physical, self.config.unsigned)
         {
             self.page.update(min, max, self.config.unsigned);
@@ -502,7 +502,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
         segments: &[Segment],
         out: &mut Vec<u8>,
     ) -> Result<Option<(P, P, u64)>> {
-        let stats = self.config.statistics != EnabledStatistics::None;
+        let stats = self.config.statistics != StatisticsLevel::None;
         let unsigned = self.config.unsigned;
 
         match &mut self.fallback {
@@ -719,7 +719,7 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         };
 
         let stats = match self.config.statistics {
-            EnabledStatistics::None => None,
+            StatisticsLevel::None => None,
             _ => min_max.map(|m| self.page_stats(m, null_count as u64)),
         };
 
@@ -761,7 +761,7 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         }
 
         let stats = match self.config.statistics {
-            EnabledStatistics::None => None,
+            StatisticsLevel::None => None,
             _ => P::min_max(bytes.bytes(), self.config.unsigned)
                 .map(|m| self.page_stats(m, null_count as u64)),
         };
@@ -1096,7 +1096,7 @@ fn encoder<P: PhysicalValue>(
     kernels: Kernels<P>,
     unsigned: bool,
     descr: &ColumnDescriptor,
-    props: &WriterProperties,
+    props: &WriteOptions,
 ) -> Option<Box<dyn ValueEncoder>> {
     let fallback = Fallback::try_new::<P>(descr, props)?;
     let policy = AbandonPolicy::of(descr, props);
@@ -1111,7 +1111,7 @@ fn encoder<P: PhysicalValue>(
 pub(crate) fn try_new(
     data_type: &DataType,
     descr: &ColumnDescriptor,
-    props: &WriterProperties,
+    props: &WriteOptions,
 ) -> Option<Box<dyn ValueEncoder>> {
     let (data_type, _) = keyed_values(data_type);
     let unsigned = descr.sort_order() == SortOrder::UNSIGNED;
@@ -1169,7 +1169,7 @@ mod tests {
 
     #[test]
     fn strategies_follow_the_value_range() {
-        let props = WriterProperties::default();
+        let props = WriteOptions::default();
         let path = ColumnPath::from("c");
         let mut e = PrimitiveEncoder::new(
             native!(Int64),

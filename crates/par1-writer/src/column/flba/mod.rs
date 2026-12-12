@@ -37,7 +37,7 @@ use super::values::{
     valid_values,
 };
 use crate::column::mask_window;
-use crate::properties::{EnabledStatistics, WriterProperties};
+use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
 use dict::{FlbaDictionary, max_probe_len};
 use input::{FlbaInput, fsb_width};
@@ -60,7 +60,7 @@ enum Fallback {
 }
 
 impl Fallback {
-    fn try_new(descr: &ColumnDescriptor, props: &WriterProperties, width: usize) -> Option<Self> {
+    fn try_new(descr: &ColumnDescriptor, props: &WriteOptions, width: usize) -> Option<Self> {
         Some(match fallback_encoding(descr, props) {
             Encoding::PLAIN => Self::Plain,
             Encoding::BYTE_STREAM_SPLIT => {
@@ -72,7 +72,7 @@ impl Fallback {
                 Self::Delta {
                     encoder: Box::new(encoder),
                     staged: Vec::new(),
-                    cut: PageCut::new(props.column_data_page_size_limit(descr.path())),
+                    cut: PageCut::new(props.column_data_page_bytes(descr.path())),
                 }
             }
             _ => return None,
@@ -161,7 +161,7 @@ struct Config {
     /// Rows per page in the fallback encoding, from the row count limit and,
     /// for encodings of known size, the byte limit.
     fallback_rows: usize,
-    statistics: EnabledStatistics,
+    statistics: StatisticsLevel,
     header_statistics: bool,
     /// `Some` if min and max are truncated, to these lengths for chunk and
     /// page header statistics and for the column index.
@@ -209,7 +209,7 @@ impl FlbaEncoder {
     pub(crate) fn try_new(
         data_type: &DataType,
         descr: &ColumnDescriptor,
-        props: &WriterProperties,
+        props: &WriteOptions,
     ) -> Option<Self> {
         let width = descr
             .type_length()
@@ -224,7 +224,7 @@ impl FlbaEncoder {
         }
 
         let path = descr.path();
-        let statistics = props.statistics_enabled(path);
+        let statistics = props.column_statistics(path);
         let truncate = !is_decimal(descr) && descr.logical_type() != Some(&LogicalType::Float16);
         let fallback = Fallback::try_new(descr, props, width)?;
         let config = Config {
@@ -234,8 +234,8 @@ impl FlbaEncoder {
                 _ => plain_page_rows(props, path, 8 * width),
             },
             statistics,
-            header_statistics: statistics == EnabledStatistics::Page
-                && props.write_page_header_statistics(path)
+            header_statistics: statistics == StatisticsLevel::Page
+                && props.column_page_header_statistics(path)
                 && order.is_some(),
             truncation: truncate.then(|| {
                 (
@@ -307,7 +307,7 @@ impl FlbaEncoder {
         keyed.load(array, self.input)?;
 
         if let Some((min_max, order)) = self.min_max
-            && self.config.statistics != EnabledStatistics::None
+            && self.config.statistics != StatisticsLevel::None
         {
             if order == Order::Float16 {
                 self.scratch.clear();
@@ -398,7 +398,7 @@ impl FlbaEncoder {
     /// Adds `bytes`, PLAIN values, to the min, max and NaN count of the page.
     fn add_page_values(&mut self, bytes: &[u8]) {
         if let Some((min_max, _)) = self.min_max
-            && self.config.statistics != EnabledStatistics::None
+            && self.config.statistics != StatisticsLevel::None
         {
             self.page_nans += min_max(bytes, self.config.width, &mut self.page);
         }
@@ -461,7 +461,7 @@ impl FlbaEncoder {
 
     /// Encodes the open page's values in the fallback encoding to `out`.
     fn encode_fallback(&mut self, segments: &[Segment], out: &mut Vec<u8>) -> Result<()> {
-        let want_stats = self.config.statistics != EnabledStatistics::None;
+        let want_stats = self.config.statistics != StatisticsLevel::None;
 
         match &mut self.fallback {
             Fallback::Plain => {
@@ -638,7 +638,7 @@ impl ValueEncoder for FlbaEncoder {
         let mut per_row = None;
 
         if let Some((min_max, order)) = self.min_max
-            && self.config.statistics != EnabledStatistics::None
+            && self.config.statistics != StatisticsLevel::None
         {
             // NaNs are counted per row. Otherwise, while a full page would
             // likely refer to few distinct values, the min and max of the
@@ -782,7 +782,7 @@ impl ValueEncoder for FlbaEncoder {
         self.dict.fallback_page_written();
 
         if let Some((min_max, _)) = self.min_max
-            && self.config.statistics != EnabledStatistics::None
+            && self.config.statistics != StatisticsLevel::None
         {
             self.page_nans = min_max(bytes.bytes(), self.config.width, &mut self.page);
         }

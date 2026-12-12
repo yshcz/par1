@@ -15,7 +15,7 @@ fn layout_and_semantic_failures_do_not_buffer_rows() {
         DataType::Binary,
         false,
     )]));
-    let mut writer = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema), None).unwrap();
+    let mut writer = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
     let wrong_layout =
         IrColumn::new(ColumnData::Int64(Values::Owned(vec![1])), 0, 1, None).unwrap();
     assert!(IrLeaf::try_new(DataType::Binary, wrong_layout.clone(), None).is_err());
@@ -38,7 +38,7 @@ fn layout_and_semantic_failures_do_not_buffer_rows() {
     }
     let batch = IrBatch::new(schema, vec![byte_array(3)], 1).unwrap();
     writer.write(&batch).unwrap();
-    assert_eq!(writer.close().unwrap().file_metadata.num_rows, 1);
+    assert_eq!(writer.finish().unwrap().file_metadata.num_rows, 1);
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn false_all_valid_count_is_rejected() {
     .unwrap();
     assert!(IrLeaf::try_new(DataType::Int32, column.clone(), None).is_err());
     let batch = IrBatch::new(Arc::clone(&schema), vec![column], 2).unwrap();
-    let mut writer = ParquetWriter::try_new(Vec::new(), schema, None).unwrap();
+    let mut writer = ParquetWriter::try_new(Vec::new(), schema).unwrap();
     assert!(writer.write(&batch).is_err());
     assert_eq!(writer.in_progress_rows(), 0);
 }
@@ -123,7 +123,7 @@ fn cached_counts_in_dictionary_values_are_checked() {
     let column = IrColumn::new(dictionary, 0, 1, None).unwrap();
     assert!(IrLeaf::try_new(ty, column.clone(), None).is_err());
     let batch = IrBatch::new(Arc::clone(&schema), vec![column], 1).unwrap();
-    let mut writer = ParquetWriter::try_new(Vec::new(), schema, None).unwrap();
+    let mut writer = ParquetWriter::try_new(Vec::new(), schema).unwrap();
     assert!(writer.write(&batch).is_err());
 }
 
@@ -145,7 +145,7 @@ fn projected_arrow_leaf_preserves_null_and_blank_row_placement() {
     let field = ArrowField::new("list", array.data_type().clone(), true);
     let schema = Arc::new(ArrowSchema::new(vec![field.clone()]));
     let mut out = Vec::new();
-    let mut file = FileWriter::try_new(&mut out, schema, None).unwrap();
+    let mut file = FileWriter::try_new(&mut out, schema).unwrap();
     let mut encoder = file.column_encoders().unwrap().remove(0);
     let leaves = LeafColumn::compute(&field, &array).unwrap();
     encoder.write(&leaves[0]).unwrap();

@@ -22,14 +22,14 @@
 //! use par1::ir::{IrBatch, IrColumn};
 //! use par1::ir::column::{ColumnData, Values};
 //! use par1::ir::schema::{DataType, Field, Schema};
-//! use par1::writer::{Compression, ParquetWriter, WriterProperties};
+//! use par1::writer::{Compression, ParquetWriter, WriteOptions};
 //!
 //! let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
 //! let column = IrColumn::new(ColumnData::Int64(Values::Owned(vec![1, 2, 3])), 0, 3, None)?;
 //! let batch = IrBatch::new(Arc::clone(&schema), vec![column], 3)?;
-//! let props = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
+//! let options = WriteOptions::new().with_compression(Compression::SNAPPY);
 //! let mut file = Vec::new();
-//! let mut writer = ParquetWriter::try_new(&mut file, schema, Some(props))?;
+//! let mut writer = ParquetWriter::try_new_with(&mut file, schema, options)?;
 //! writer.write(&batch)?;
 //! assert_eq!(writer.close()?.file_metadata.num_rows, 3);
 //! # Ok(())
@@ -43,7 +43,7 @@
 //! With `arrow` and `writer`, `arrow::writer::ParquetWriter` writes
 //! [`RecordBatch`]es sequentially to any
 //! [`std::io::Write`] sink and splits row groups according to
-//! [`WriterProperties`] (compression, encodings, Data Page v1/v2, statistics,
+//! [`WriteOptions`] (compression, encodings, Data Page v1/v2, statistics,
 //! Page Indexes, Bloom Filters, and optional per-page CRC-32 checksums).
 //!
 //! ```
@@ -53,7 +53,7 @@
 //!
 //! use arrow_array::{Int64Array, RecordBatch, StringArray};
 //! use arrow_schema::{DataType, Field, Schema};
-//! use par1::arrow::writer::{Compression, ParquetWriter, WriterProperties};
+//! use par1::arrow::writer::{Compression, ParquetWriter, WriteOptions};
 //!
 //! let schema = Arc::new(Schema::new(vec![
 //!     Field::new("id", DataType::Int64, false),
@@ -68,12 +68,10 @@
 //!     ],
 //! )?;
 //!
-//! let props = WriterProperties::builder()
-//!     .set_compression(Compression::SNAPPY)
-//!     .build();
+//! let options = WriteOptions::new().with_compression(Compression::SNAPPY);
 //!
 //! let mut file = Vec::new();
-//! let mut writer = ParquetWriter::try_new(&mut file, schema, Some(props))?;
+//! let mut writer = ParquetWriter::try_new_with(&mut file, schema, options)?;
 //! writer.write(&batch)?;
 //! let metadata = writer.close()?;
 //!
@@ -124,7 +122,7 @@
 //! # )?;
 //! # let batches = [batch.clone(), batch];
 //! let mut file = Vec::new();
-//! let mut writer = FileWriter::try_new(&mut file, Arc::clone(&schema), None)?;
+//! let mut writer = FileWriter::try_new(&mut file, Arc::clone(&schema))?;
 //! let mut encoders = writer.column_encoders()?;
 //!
 //! // This example writes each batch as one row group.
@@ -289,12 +287,11 @@ pub use par1_writer as writer;
 // The writer and the types of the format that its API takes and returns.
 #[cfg(feature = "writer")]
 pub use writer::{
-    BloomFilterPosition, BloomFilterProperties, BloomFilterPropertiesBuilder, BrotliLevel,
-    ColumnCloseResult, ColumnDescriptor, ColumnEncoder, ColumnPath, Compression, CompressionCodec,
-    DeltaBinaryPackedEncoderOptions, EnabledStatistics, EncodedChunk, Encoding, FileWriter,
-    GzipLevel, IrLeaf, KeyValue, ParquetMetaData, ParquetWriter, ParquetWriterOptions,
-    RowGroupMetaData, SchemaDescriptor, SortingColumn, WriterProperties, WriterPropertiesBuilder,
-    WriterVersion, ZstdLevel,
+    BloomFilterOptions, BloomFilterPosition, BrotliLevel, ColumnCloseResult, ColumnDescriptor,
+    ColumnEncoder, ColumnOptions, ColumnPath, Compression, CompressionCodec, DataPageVersion,
+    DeltaBinaryPackedOptions, EncodedChunk, Encoding, FileWriter, GzipLevel, IrLeaf, KeyValue,
+    ParquetMetaData, ParquetWriter, RowGroupMetaData, SchemaDescriptor, SortingColumn,
+    StatisticsLevel, WriteOptions, ZstdLevel,
 };
 // The reader.
 #[cfg(feature = "reader")]
@@ -321,69 +318,53 @@ mod tests {
     /// them through `crate::`.
     #[test]
     fn root_names_the_writer_api() {
-        type Props = WriterProperties;
-        type Builder = WriterPropertiesBuilder;
+        type Opts = WriteOptions;
+        type Col = ColumnOptions;
         type Sink = Vec<u8>;
 
-        // `WriterProperties`
-        let _: fn() -> Props = Props::new;
-        let _: fn() -> Builder = Props::builder;
-        let _: fn(Props) -> Builder = Props::into_builder;
-        let _: fn(&Props, &ColumnPath) -> usize = Props::column_data_page_size_limit;
-        let _: fn(&Props) -> BloomFilterPosition = Props::bloom_filter_position;
-        let _: fn(&Props) -> WriterVersion = Props::writer_version;
-        let _: fn(&Props) -> Option<&Vec<KeyValue>> = Props::key_value_metadata;
-        let _: fn(&Props) -> Option<&Vec<SortingColumn>> = Props::sorting_columns;
-        let _: fn(&Props, &ColumnPath) -> Option<DeltaBinaryPackedEncoderOptions> =
-            Props::delta_binary_packed_encoder_options;
-        let _: fn(&Props, &ColumnPath) -> Option<Encoding> = Props::encoding;
-        let _: fn(&Props, &ColumnPath) -> Compression = Props::compression;
-        let _: fn(&Props, &ColumnPath) -> EnabledStatistics = Props::statistics_enabled;
-        let _: for<'a> fn(&'a Props, &ColumnPath) -> Option<&'a BloomFilterProperties> =
-            Props::bloom_filter_properties;
+        // `WriteOptions`
+        let _: fn() -> Opts = Opts::new;
+        let _: fn(&Opts) -> Result<()> = Opts::validate;
+        let _: fn(Opts, DataPageVersion) -> Opts = Opts::with_data_page_version;
+        let _: fn(Opts, BloomFilterPosition) -> Opts = Opts::with_bloom_filter_position;
+        let _: fn(Opts, Vec<SortingColumn>) -> Opts = Opts::with_sorting_columns;
+        let _: fn(Opts, SchemaDescriptor) -> Opts = Opts::with_parquet_schema;
+        let _: fn(Opts, DeltaBinaryPackedOptions) -> Opts = Opts::with_delta_binary_packed;
+        let _: fn(Opts, Encoding) -> Opts = Opts::with_encoding;
+        let _: fn(Opts, Compression) -> Opts = Opts::with_compression;
+        let _: fn(Opts, StatisticsLevel) -> Opts = Opts::with_statistics;
+        let _: fn(Opts, Option<BloomFilterOptions>) -> Opts = Opts::with_bloom_filter;
+        let _: fn(Opts, ColumnPath, Col) -> Opts = Opts::with_column;
+        let _: fn(&Opts) -> DataPageVersion = Opts::data_page_version;
+        let _: fn(&Opts) -> BloomFilterPosition = Opts::bloom_filter_position;
+        let _: fn(&Opts) -> &[KeyValue] = Opts::key_value_metadata;
+        let _: fn(&Opts) -> &[SortingColumn] = Opts::sorting_columns;
+        let _: fn(&Opts, &ColumnPath) -> usize = Opts::column_data_page_bytes;
+        let _: fn(&Opts, &ColumnPath) -> Option<DeltaBinaryPackedOptions> =
+            Opts::column_delta_binary_packed;
+        let _: fn(&Opts, &ColumnPath) -> Option<Encoding> = Opts::column_encoding;
+        let _: fn(&Opts, &ColumnPath) -> Compression = Opts::column_compression;
+        let _: fn(&Opts, &ColumnPath) -> StatisticsLevel = Opts::column_statistics;
+        let _: fn(&Opts, &ColumnPath) -> Option<BloomFilterOptions> = Opts::column_bloom_filter;
 
-        // `WriterPropertiesBuilder`
-        let _: fn(Builder) -> Props = Builder::build;
-        let _: fn(Builder, WriterVersion) -> Builder = Builder::set_writer_version;
-        let _: fn(Builder, BloomFilterPosition) -> Builder = Builder::set_bloom_filter_position;
-        let _: fn(Builder, Option<Vec<KeyValue>>) -> Builder = Builder::set_key_value_metadata;
-        let _: fn(Builder, Option<Vec<SortingColumn>>) -> Builder = Builder::set_sorting_columns;
-        let _: fn(Builder, DeltaBinaryPackedEncoderOptions) -> Builder =
-            Builder::set_delta_binary_packed_encoder_options;
-        let _: fn(Builder, Encoding) -> Builder = Builder::set_encoding;
-        let _: fn(Builder, Compression) -> Builder = Builder::set_compression;
-        let _: fn(Builder, EnabledStatistics) -> Builder = Builder::set_statistics_enabled;
-        let _: fn(Builder, BloomFilterProperties) -> Builder = Builder::set_bloom_filter_properties;
-        let _: fn(Builder, ColumnPath, Encoding) -> Builder = Builder::set_column_encoding;
-        let _: fn(Builder, ColumnPath, Compression) -> Builder = Builder::set_column_compression;
-        let _: fn(Builder, ColumnPath, EnabledStatistics) -> Builder =
-            Builder::set_column_statistics_enabled;
-        let _: fn(Builder, ColumnPath, BloomFilterProperties) -> Builder =
-            Builder::set_column_bloom_filter_properties;
-        let _: fn(Builder, ColumnPath, DeltaBinaryPackedEncoderOptions) -> Builder =
-            Builder::set_column_delta_binary_packed_encoder_options;
-
-        // What those take.
-        let _: fn() -> BloomFilterPropertiesBuilder = BloomFilterProperties::builder;
-        let _: fn(BloomFilterPropertiesBuilder) -> Result<BloomFilterProperties> =
-            BloomFilterPropertiesBuilder::try_build;
-        let _: fn(usize, usize) -> Result<DeltaBinaryPackedEncoderOptions> =
-            DeltaBinaryPackedEncoderOptions::try_new;
+        // `ColumnOptions` and sub-options.
+        let _: fn() -> Col = Col::new;
+        let _: fn(Col, Encoding) -> Col = Col::with_encoding;
+        let _: fn(Col, Compression) -> Col = Col::with_compression;
+        let _: fn(Col, StatisticsLevel) -> Col = Col::with_statistics;
+        let _: fn(Col, Option<BloomFilterOptions>) -> Col = Col::with_bloom_filter;
+        let _: fn(Col, DeltaBinaryPackedOptions) -> Col = Col::with_delta_binary_packed;
+        let _: fn() -> BloomFilterOptions = BloomFilterOptions::new;
+        let _: fn(BloomFilterOptions, f64) -> BloomFilterOptions = BloomFilterOptions::with_fpp;
+        let _: fn(BloomFilterOptions, u64) -> BloomFilterOptions = BloomFilterOptions::with_ndv;
+        let _: fn(usize, usize) -> DeltaBinaryPackedOptions = DeltaBinaryPackedOptions::new;
         let _ = Compression::ZSTD(ZstdLevel::default());
         let _ = Compression::GZIP(GzipLevel::default());
         let _ = Compression::BROTLI(BrotliLevel::default());
 
-        // `ParquetWriterOptions`
-        let _: fn() -> ParquetWriterOptions = ParquetWriterOptions::new;
-        let _: fn(ParquetWriterOptions, Props) -> ParquetWriterOptions =
-            ParquetWriterOptions::with_properties;
-        let _: fn(ParquetWriterOptions, SchemaDescriptor) -> ParquetWriterOptions =
-            ParquetWriterOptions::with_parquet_schema;
-
         // `ParquetWriter`
-        let _: fn(Sink, _, Option<Props>) -> Result<ParquetWriter<Sink>> = ParquetWriter::try_new;
-        let _: fn(Sink, _, ParquetWriterOptions) -> Result<ParquetWriter<Sink>> =
-            ParquetWriter::try_new_with_options;
+        let _: fn(Sink, _) -> Result<ParquetWriter<Sink>> = ParquetWriter::try_new;
+        let _: fn(Sink, _, Opts) -> Result<ParquetWriter<Sink>> = ParquetWriter::try_new_with;
         let _: fn(&ParquetWriter<Sink>) -> &[RowGroupMetaData] = ParquetWriter::flushed_row_groups;
         let _: fn(&mut ParquetWriter<Sink>, KeyValue) = ParquetWriter::append_key_value_metadata;
         let _: fn(&mut ParquetWriter<Sink>, &ir::IrBatch) -> Result<()> = ParquetWriter::write;
@@ -392,9 +373,8 @@ mod tests {
         let _: fn(ParquetWriter<Sink>) -> Result<Sink> = ParquetWriter::into_inner;
 
         // `FileWriter`
-        let _: fn(Sink, _, Option<Props>) -> Result<FileWriter<Sink>> = FileWriter::try_new;
-        let _: fn(Sink, _, ParquetWriterOptions) -> Result<FileWriter<Sink>> =
-            FileWriter::try_new_with_options;
+        let _: fn(Sink, _) -> Result<FileWriter<Sink>> = FileWriter::try_new;
+        let _: fn(Sink, _, Opts) -> Result<FileWriter<Sink>> = FileWriter::try_new_with;
         let _: fn(&FileWriter<Sink>) -> Result<Vec<ColumnEncoder>> = FileWriter::column_encoders;
         let _: fn(&mut FileWriter<Sink>, &mut EncodedChunk) -> Result<()> =
             FileWriter::append_chunk;
@@ -402,9 +382,9 @@ mod tests {
         let _: fn(FileWriter<Sink>) -> Result<ParquetMetaData> = FileWriter::close;
 
         // `ColumnEncoder`
-        let _: fn(&_, Arc<ColumnDescriptor>, &Props) -> Result<ColumnEncoder> =
+        let _: fn(&_, Arc<ColumnDescriptor>, &Opts) -> Result<ColumnEncoder> =
             ColumnEncoder::try_new;
-        let _: fn(&_, &SchemaDescriptor, &Props) -> Result<Vec<ColumnEncoder>> =
+        let _: fn(&_, &SchemaDescriptor, &Opts) -> Result<Vec<ColumnEncoder>> =
             ColumnEncoder::try_new_for_schema;
         let _: fn(&ColumnEncoder) -> &Arc<ColumnDescriptor> = ColumnEncoder::column_descr;
         let _: fn(&mut ColumnEncoder, &IrLeaf) -> Result<()> = ColumnEncoder::write;
@@ -428,8 +408,9 @@ mod tests {
 
         use crate::arrow::{LeafColumn, Levels, writer as adapter};
         type ArrowWriter = adapter::ParquetWriter<Vec<u8>>;
-        let _: fn(Vec<u8>, SchemaRef, Option<WriterProperties>) -> Result<ArrowWriter> =
-            ArrowWriter::try_new;
+        let _: fn(Vec<u8>, SchemaRef) -> Result<ArrowWriter> = ArrowWriter::try_new;
+        let _: fn(Vec<u8>, SchemaRef, adapter::WriteOptions) -> Result<ArrowWriter> =
+            ArrowWriter::try_new_with;
         let _: fn(&mut ArrowWriter, &RecordBatch) -> Result<()> = ArrowWriter::write;
         let _: fn(&mut adapter::ColumnEncoder, &LeafColumn) -> Result<()> =
             adapter::ColumnEncoder::write;

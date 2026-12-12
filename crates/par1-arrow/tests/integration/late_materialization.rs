@@ -19,8 +19,8 @@ use bytes::Bytes;
 use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_file};
 use par1_arrow::reader::*;
 use par1_arrow::writer::{
-    BloomFilterPosition, BloomFilterProperties, EnabledStatistics, ParquetWriter, WriterProperties,
-    WriterVersion,
+    BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion, ParquetWriter,
+    StatisticsLevel, WriteOptions,
 };
 use par1_format::metadata::{
     ColumnIndex, FileMetaData, MetadataOptions, OffsetIndex, PageLocation, RowGroupMetaData,
@@ -126,13 +126,13 @@ fn chunk_span(chunk: &par1_format::metadata::ColumnChunkMetaData) -> Range<u64> 
     start..(start + chunk.total_compressed_size as u64)
 }
 
-fn write_par1_rgs(batches: &[RecordBatch], props: WriterProperties) -> Bytes {
+fn write_par1_rgs(batches: &[RecordBatch], options: WriteOptions) -> Bytes {
     let mut out = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut out, batches[0].schema(), Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut out, batches[0].schema(), options).unwrap();
     for batch in batches {
         writer.write(batch).unwrap();
     }
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(out)
 }
 
@@ -204,13 +204,12 @@ fn adaptive_unindexed_fetch_uses_complete_row_group_hits_before_offset() {
         .collect();
     let file = write_par1_rgs(
         &batches,
-        WriterProperties::builder()
-            .set_compression(CompressionCodec::UNCOMPRESSED.into())
-            .set_dictionary_enabled(false)
-            .set_statistics_enabled(EnabledStatistics::Chunk)
-            .set_offset_index_disabled(true)
-            .set_max_row_group_row_count(Some(ROWS))
-            .build(),
+        WriteOptions::new()
+            .with_compression(CompressionCodec::UNCOMPRESSED.into())
+            .with_dictionary(false)
+            .with_statistics(StatisticsLevel::Chunk)
+            .with_offset_index(false)
+            .with_max_row_group_rows(Some(ROWS)),
     );
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let row_groups = &meta.parquet_metadata().row_groups;
@@ -362,12 +361,11 @@ fn failed_adjacent_filter_prefetch_does_not_fail_the_first_batch() {
         vec![Arc::new((0..2 * PAGE_ROWS as i32).collect::<Int32Array>())],
     )
     .unwrap();
-    let props = WriterProperties::builder()
-        .set_data_page_row_count_limit(PAGE_ROWS)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_dictionary_enabled(false)
-        .set_compression(CompressionCodec::UNCOMPRESSED.into())
-        .build();
+    let props = WriteOptions::new()
+        .with_data_page_rows(PAGE_ROWS)
+        .with_statistics(StatisticsLevel::Page)
+        .with_dictionary(false)
+        .with_compression(CompressionCodec::UNCOMPRESSED.into());
     let bytes = write_par1_rgs(&[batch], props);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
@@ -424,12 +422,11 @@ fn remote_filter_first_bounds_physical_overread_and_keeps_dense_reads_coalesced(
         Field::new("keep", DataType::Boolean, false),
         Field::new("right", DataType::Int64, false),
     ]));
-    let props = WriterProperties::builder()
-        .set_data_page_row_count_limit(PAGE_ROWS)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_dictionary_enabled(false)
-        .set_compression(CompressionCodec::UNCOMPRESSED.into())
-        .build();
+    let props = WriteOptions::new()
+        .with_data_page_rows(PAGE_ROWS)
+        .with_statistics(StatisticsLevel::Page)
+        .with_dictionary(false)
+        .with_compression(CompressionCodec::UNCOMPRESSED.into());
 
     for clustered in [true, false] {
         let selected = |row: usize| {
@@ -541,13 +538,12 @@ fn filter_first_limits_required_payload_to_last_needed_survivor() {
         .collect();
     let file = write_par1_rgs(
         &batches,
-        WriterProperties::builder()
-            .set_compression(CompressionCodec::UNCOMPRESSED.into())
-            .set_dictionary_enabled(false)
-            .set_statistics_enabled(EnabledStatistics::Page)
-            .set_data_page_row_count_limit(PAGE_ROWS)
-            .set_max_row_group_row_count(Some(ROWS))
-            .build(),
+        WriteOptions::new()
+            .with_compression(CompressionCodec::UNCOMPRESSED.into())
+            .with_dictionary(false)
+            .with_statistics(StatisticsLevel::Page)
+            .with_data_page_rows(PAGE_ROWS)
+            .with_max_row_group_rows(Some(ROWS)),
     );
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let metadata = ParquetReader::open_metadata(&file, open).unwrap();
@@ -656,11 +652,10 @@ fn limit_payload_prefix_survives_byte_budget_short_reads() {
     .unwrap();
     let file = write_par1_rgs(
         &[batch],
-        WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .set_data_page_row_count_limit(64)
-            .set_statistics_enabled(EnabledStatistics::Page)
-            .build(),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(64)
+            .with_statistics(StatisticsLevel::Page),
     );
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let metadata = ParquetReader::open_metadata(&file, open).unwrap();
@@ -726,11 +721,10 @@ fn payload_lookahead_honors_survivor_budget_and_stages_pages_in_order() {
     .unwrap();
     let bytes = write_par1_rgs(
         &[batch],
-        WriterProperties::builder()
-            .set_data_page_row_count_limit(PAGE_ROWS)
-            .set_statistics_enabled(EnabledStatistics::Page)
-            .set_dictionary_enabled(true)
-            .build(),
+        WriteOptions::new()
+            .with_data_page_rows(PAGE_ROWS)
+            .with_statistics(StatisticsLevel::Page)
+            .with_dictionary(true),
     );
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
@@ -880,11 +874,10 @@ fn payload_lookahead_bounds_duplicate_runs_and_long_rejected_gaps() {
     .unwrap();
     let bytes = write_par1_rgs(
         &[batch],
-        WriterProperties::builder()
-            .set_data_page_row_count_limit(PAGE_ROWS)
-            .set_statistics_enabled(EnabledStatistics::Page)
-            .set_dictionary_enabled(false)
-            .build(),
+        WriteOptions::new()
+            .with_data_page_rows(PAGE_ROWS)
+            .with_statistics(StatisticsLevel::Page)
+            .with_dictionary(false),
     );
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
@@ -934,12 +927,11 @@ fn payload_lookahead_reduces_total_rounds_without_delaying_first_batch() {
         Field::new("keep", DataType::Boolean, false),
         Field::new("payload", DataType::Int32, false),
     ]));
-    let props = WriterProperties::builder()
-        .set_data_page_row_count_limit(PAGE_ROWS)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_dictionary_enabled(false)
-        .set_compression(CompressionCodec::UNCOMPRESSED.into())
-        .build();
+    let props = WriteOptions::new()
+        .with_data_page_rows(PAGE_ROWS)
+        .with_statistics(StatisticsLevel::Page)
+        .with_dictionary(false)
+        .with_compression(CompressionCodec::UNCOMPRESSED.into());
     for clustered in [false, true] {
         let survives = |row: usize| {
             if clustered {
@@ -1026,12 +1018,11 @@ fn prefetched_nested_pages_are_reused_when_handing_off_a_row_group() {
     .unwrap();
     let bytes = write_par1_rgs(
         &[batch],
-        WriterProperties::builder()
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-            .set_dictionary_enabled(true)
-            .set_data_page_row_count_limit(PAGE_ROWS)
-            .set_statistics_enabled(EnabledStatistics::Page)
-            .build(),
+        WriteOptions::new()
+            .with_data_page_version(DataPageVersion::V2)
+            .with_dictionary(true)
+            .with_data_page_rows(PAGE_ROWS)
+            .with_statistics(StatisticsLevel::Page),
     );
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
@@ -1171,14 +1162,13 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     )
     .unwrap();
 
-    let props = WriterProperties::builder()
-        .set_compression(CompressionCodec::ZSTD.into())
-        .set_dictionary_enabled(false)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_data_page_row_count_limit(100)
-        .set_data_page_size_limit(4 * 1024)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_compression(CompressionCodec::ZSTD.into())
+        .with_dictionary(false)
+        .with_statistics(StatisticsLevel::Page)
+        .with_data_page_rows(100)
+        .with_data_page_bytes(4 * 1024)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1_rgs(&[batch], props);
 
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
@@ -1333,15 +1323,14 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
         .collect();
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(v)]).unwrap();
 
-    let props = WriterProperties::builder()
-        .set_compression(CompressionCodec::SNAPPY.into())
-        .set_dictionary_enabled(false)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_page_checksum_enabled(true)
-        .set_data_page_row_count_limit(50)
-        .set_data_page_size_limit(2 * 1024)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_compression(CompressionCodec::SNAPPY.into())
+        .with_dictionary(false)
+        .with_statistics(StatisticsLevel::Page)
+        .with_page_checksums(true)
+        .with_data_page_rows(50)
+        .with_data_page_bytes(2 * 1024)
+        .with_max_row_group_rows(Some(n));
     let clean_file = write_par1_rgs(&[batch], props);
 
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
@@ -1485,11 +1474,10 @@ fn partial_corrupt_offset_index_degrades_gracefully_per_column() {
     let b: StringArray = (0..n).map(|i| Some(format!("b-{i:04}"))).collect();
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(a), Arc::new(b)]).unwrap();
 
-    let props = WriterProperties::builder()
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_data_page_row_count_limit(50)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_statistics(StatisticsLevel::Page)
+        .with_data_page_rows(50)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1_rgs(&[batch], props);
 
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
@@ -1601,18 +1589,23 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
         pred: ColumnPred::In(Arc::from([3, 5, 55, 57, 86, 90].map(ScalarValue::Int32))),
         null_allowed: false,
     };
-    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-        let props = WriterProperties::builder()
-            .set_writer_version(version)
-            .set_compression(CompressionCodec::SNAPPY.into())
-            .set_dictionary_enabled(true)
-            .set_page_checksum_enabled(true)
-            .set_statistics_enabled(EnabledStatistics::Page)
-            .set_data_page_row_count_limit(12)
-            .set_column_data_page_row_count_limit(ColumnPath::new(vec!["s".into(), "a".into()]), 8)
-            .set_column_data_page_row_count_limit(ColumnPath::new(vec!["s".into(), "b".into()]), 16)
-            .set_max_row_group_row_count(Some(n))
-            .build();
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        let props = WriteOptions::new()
+            .with_data_page_version(version)
+            .with_compression(CompressionCodec::SNAPPY.into())
+            .with_dictionary(true)
+            .with_page_checksums(true)
+            .with_statistics(StatisticsLevel::Page)
+            .with_data_page_rows(12)
+            .with_column(
+                ColumnPath::new(vec!["s".into(), "a".into()]),
+                ColumnOptions::new().with_data_page_rows(8),
+            )
+            .with_column(
+                ColumnPath::new(vec!["s".into(), "b".into()]),
+                ColumnOptions::new().with_data_page_rows(16),
+            )
+            .with_max_row_group_rows(Some(n));
         let clean = write_par1_rgs(std::slice::from_ref(&batch), props);
         let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
         let meta = ParquetReader::open_metadata(&clean, open).unwrap();
@@ -1693,7 +1686,7 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
 
         let actual_start = index.offset_index(0, 3).unwrap().page_locations[1].first_row_index;
         assert!(actual_start > 1);
-        let probe_meta = if version == WriterVersion::PARQUET_2_0 {
+        let probe_meta = if version == DataPageVersion::V2 {
             // Data Page v2 headers carry authoritative `num_rows`, so a shifted
             // monotonic `OffsetIndex` must not misalign contiguous reads.
             let mut wrong_rows = (*index.offset_index(0, 3).unwrap()).clone();
@@ -1789,15 +1782,14 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
     let batch =
         RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(lists)]).unwrap();
 
-    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-        let props = WriterProperties::builder()
-            .set_writer_version(version)
-            .set_compression(CompressionCodec::SNAPPY.into())
-            .set_dictionary_enabled(false)
-            .set_statistics_enabled(EnabledStatistics::Page)
-            .set_data_page_row_count_limit(40)
-            .set_max_row_group_row_count(Some(n))
-            .build();
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        let props = WriteOptions::new()
+            .with_data_page_version(version)
+            .with_compression(CompressionCodec::SNAPPY.into())
+            .with_dictionary(false)
+            .with_statistics(StatisticsLevel::Page)
+            .with_data_page_rows(40)
+            .with_max_row_group_rows(Some(n));
         let file = write_par1_rgs(std::slice::from_ref(&batch), props);
 
         let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
@@ -1873,14 +1865,13 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
     }
 
     // Synthetic rep[0] != 0 rejection when jumping into an indexed repeated page.
-    let props_uncomp = WriterProperties::builder()
-        .set_writer_version(WriterVersion::PARQUET_1_0)
-        .set_compression(CompressionCodec::UNCOMPRESSED.into())
-        .set_dictionary_enabled(false)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_data_page_row_count_limit(40)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props_uncomp = WriteOptions::new()
+        .with_data_page_version(DataPageVersion::V1)
+        .with_compression(CompressionCodec::UNCOMPRESSED.into())
+        .with_dictionary(false)
+        .with_statistics(StatisticsLevel::Page)
+        .with_data_page_rows(40)
+        .with_max_row_group_rows(Some(n));
     let v1_file = write_par1_rgs(&[batch], props_uncomp);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let v1_meta = ParquetReader::open_metadata(&v1_file, open).unwrap();
@@ -1990,19 +1981,24 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
     )
     .unwrap();
 
-    let bf = BloomFilterProperties::builder()
-        .with_fpp(0.001)
-        .with_max_ndv(128)
-        .try_build()
-        .unwrap();
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(100))
-        .set_bloom_filter_position(BloomFilterPosition::End)
-        .set_column_bloom_filter_properties(ColumnPath::from("id"), bf.clone())
-        .set_column_bloom_filter_properties(ColumnPath::from("f"), bf.clone())
-        .set_column_bloom_filter_properties(ColumnPath::from("plain_tag"), bf)
-        .set_column_dictionary_enabled(ColumnPath::from("plain_tag"), false)
-        .build();
+    let bf = BloomFilterOptions::new().with_fpp(0.001).with_ndv(128);
+    let props = WriteOptions::new()
+        .with_max_row_group_rows(Some(100))
+        .with_bloom_filter_position(BloomFilterPosition::End)
+        .with_column(
+            ColumnPath::from("id"),
+            ColumnOptions::new().with_bloom_filter(Some(bf)),
+        )
+        .with_column(
+            ColumnPath::from("f"),
+            ColumnOptions::new().with_bloom_filter(Some(bf)),
+        )
+        .with_column(
+            ColumnPath::from("plain_tag"),
+            ColumnOptions::new()
+                .with_bloom_filter(Some(bf))
+                .with_dictionary(false),
+        );
     let file_1rtt = write_par1_rgs(&[rg0, rg1], props);
     let file_2rtt = rewrite_footer(&file_1rtt, |_, rgs| {
         for rg in rgs {
@@ -2158,13 +2154,12 @@ fn mixed_handoff_dynamic_filter_projection_none_adaptive_and_budgets() {
         )
         .unwrap()
     };
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_data_page_row_count_limit(40)
-        .set_data_page_size_limit(4 * 1024)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(false)
+        .with_statistics(StatisticsLevel::Page)
+        .with_data_page_rows(40)
+        .with_data_page_bytes(4 * 1024)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1_rgs(&[make_rg(0), make_rg(1000)], props);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let meta = ParquetReader::open_metadata(&file, open).unwrap();
@@ -2470,12 +2465,11 @@ fn lazy_page_index_pruning_skips_rg_and_pages_with_zero_chunk_io() {
     let v: Int32Array = (0..n as i32).collect();
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(v)]).unwrap();
 
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_data_page_row_count_limit(50)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(false)
+        .with_statistics(StatisticsLevel::Page)
+        .with_data_page_rows(50)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1_rgs(&[batch], props);
 
     // Default OpenOptions has PageIndexPolicy::Skip -> FileDecoder lazily loads PageIndex!
@@ -2540,12 +2534,11 @@ fn filter_first_projection_none_handoff_tighten_cancel_and_prefetch_gaps() {
         let v: StringArray = (0..n).map(|i| Some(format!("val-{base}-{i:04}"))).collect();
         RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(v)]).unwrap()
     };
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_data_page_row_count_limit(50)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(false)
+        .with_statistics(StatisticsLevel::Page)
+        .with_data_page_rows(50)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1_rgs(&[make_rg(0), make_rg(1000)], props);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let meta = ParquetReader::open_metadata(&file, open.clone()).unwrap();
@@ -2736,12 +2729,11 @@ fn filter_first_projection_none_handoff_tighten_cancel_and_prefetch_gaps() {
     let k5: Int32Array = (0..n5 as i32).map(|i| (i / 50) * 100 + (i % 50)).collect();
     let v5: StringArray = (0..n5).map(|i| Some(format!("p-{i:04}"))).collect();
     let b5 = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k5), Arc::new(v5)]).unwrap();
-    let props5 = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_data_page_row_count_limit(50)
-        .set_max_row_group_row_count(Some(n5))
-        .build();
+    let props5 = WriteOptions::new()
+        .with_dictionary(false)
+        .with_statistics(StatisticsLevel::Page)
+        .with_data_page_rows(50)
+        .with_max_row_group_rows(Some(n5));
     let file5 = write_par1_rgs(&[b5], props5);
     let meta5 = ParquetReader::open_metadata(&file5, open).unwrap();
     let oi_k5 = meta5.page_index().unwrap().offset_index(0, 0).unwrap();
@@ -2866,12 +2858,11 @@ fn boundary_order_ascending_and_descending_page_index_pruning() {
     )
     .unwrap();
 
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_data_page_row_count_limit(rows_per_page)
-        .set_max_row_group_row_count(Some(total_rows))
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(false)
+        .with_statistics(StatisticsLevel::Page)
+        .with_data_page_rows(rows_per_page)
+        .with_max_row_group_rows(Some(total_rows));
     let file = write_par1_rgs(&[batch], props);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let meta = ParquetReader::open_metadata(&file, open).unwrap();
@@ -3103,10 +3094,9 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
     };
 
     let batches = vec![make_rg(0, 128), make_rg(1, 128), make_rg(2, 128)];
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(128))
-        .set_statistics_enabled(EnabledStatistics::Chunk)
-        .build();
+    let props = WriteOptions::new()
+        .with_max_row_group_rows(Some(128))
+        .with_statistics(StatisticsLevel::Chunk);
     let file = write_par1_rgs(&batches, props);
     let open = OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
     let meta = ParquetReader::open_metadata(&file, open).unwrap();
@@ -3292,10 +3282,9 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
     ));
 
     let batch = RecordBatch::try_from_iter([("k", k), ("s", s_col), ("l", l_col)]).unwrap();
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(rows))
-        .set_data_page_row_count_limit(128)
-        .build();
+    let props = WriteOptions::new()
+        .with_max_row_group_rows(Some(rows))
+        .with_data_page_rows(128);
     let file = write_par1_rgs(&[batch], props);
     let open = OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
     let meta = ParquetReader::open_metadata(&file, open).unwrap();
@@ -3438,14 +3427,19 @@ fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters
         .expect("build batch");
 
     // Dictionary-encoded ZSTD for `names.*` and PLAIN ZSTD for `bbox.*`.
-    let props = WriterProperties::builder()
-        .set_compression(CompressionCodec::ZSTD.into())
-        .set_page_checksum_enabled(true)
-        .set_dictionary_enabled(true)
-        .set_column_dictionary_enabled(ColumnPath::new(vec!["bbox".into(), "xmin".into()]), false)
-        .set_column_dictionary_enabled(ColumnPath::new(vec!["bbox".into(), "xmax".into()]), false)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_compression(CompressionCodec::ZSTD.into())
+        .with_page_checksums(true)
+        .with_dictionary(true)
+        .with_column(
+            ColumnPath::new(vec!["bbox".into(), "xmin".into()]),
+            ColumnOptions::new().with_dictionary(false),
+        )
+        .with_column(
+            ColumnPath::new(vec!["bbox".into(), "xmax".into()]),
+            ColumnOptions::new().with_dictionary(false),
+        )
+        .with_max_row_group_rows(Some(n));
     let file = write_par1_rgs(std::slice::from_ref(&batch), props);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
@@ -3568,10 +3562,9 @@ fn filter_first_sparse_repeated_batched_mask_survives_multiple_windows() {
     let batch = RecordBatch::try_from_iter([("k", Arc::new(key) as ArrayRef), ("l", list_col)])
         .expect("build batch");
 
-    let props = WriterProperties::builder()
-        .set_data_page_row_count_limit(24)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_data_page_rows(24)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1_rgs(std::slice::from_ref(&batch), props);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 

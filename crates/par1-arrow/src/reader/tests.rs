@@ -21,7 +21,7 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
     )]));
     let input = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(array)]).unwrap();
     let mut file = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut file, schema, None).unwrap();
+    let mut writer = ParquetWriter::try_new(&mut file, schema).unwrap();
     writer.write(&input).unwrap();
     writer.finish().unwrap();
     let file = Bytes::from(file);

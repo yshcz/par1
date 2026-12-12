@@ -1,42 +1,12 @@
-//! Writer properties of `par1_arrow::writer::properties` and
+//! Conversions between [`par1_arrow::writer::options`] and
 //! `parquet::file::properties`.
 //!
-//! Neither crate lists the columns that have settings of their own: both
-//! answer for a column only through accessors that take its path. A
-//! conversion therefore takes the schema whose leaf columns it resolves, and
-//! sets every per-column setting of every leaf explicitly; the file-wide
-//! values come from the accessors without a path. Afterwards every accessor
-//! returns, for every leaf column of the schema and without a path, what the
-//! source's returned. A path that is not a leaf of the schema gets the
-//! target's defaults for the settings without a file-wide accessor (encoding,
-//! compression, dictionary, statistics, page header statistics, bloom filter,
-//! `DELTA_BINARY_PACKED` layout).
-//!
-//! The setters cannot panic on what a source holds: both crates' builders
-//! check the same rules. A conversion costs O(leaves): about a dozen accessor
-//! calls per leaf, each hashing the path, and as many setter calls, each
-//! cloning it.
-//!
-//! # What does not convert
-//!
-//! - `parquet`'s `write_batch_size`: par1 has none and never read it; it
-//!   is dropped, and the conversion to `parquet` leaves its default.
-//! - `parquet`'s content-defined chunking and encryption, which par1
-//!   does not implement: [`writer_properties_from_parquet`] returns
-//!   [`ParquetError::NYI`] for them.
-//! - What a builder remembers beyond the accessors, which
-//!   `into_builder` would carry on: a request to disable the offset index
-//!   that page statistics overrode is not repeated (`offset_index_disabled()`
-//!   is `false` either way), and the NDV of every bloom filter is set
-//!   explicitly, so a later `set_max_row_group_row_count` on the converted
-//!   properties' builder no longer resizes a filter whose NDV followed it.
-//! - `created_by` is copied: properties converted from `parquet`'s defaults
-//!   keep `parquet`'s `parquet-rs version 60.2.0`, and the reverse keeps
-//!   par1's text.
+//! Each conversion resolves per-column settings across every leaf column of
+//! the target Parquet schema.
 
-use par1_arrow::writer::properties::{
-    BloomFilterPosition, BloomFilterProperties, DEFAULT_STATISTICS_ENABLED,
-    DeltaBinaryPackedEncoderOptions, EnabledStatistics, WriterProperties, WriterVersion,
+use par1_arrow::writer::options::{
+    BloomFilterOptions, BloomFilterPosition, ColumnOptions, DEFAULT_STATISTICS_LEVEL,
+    DataPageVersion, DeltaBinaryPackedOptions, StatisticsLevel, WriteOptions,
 };
 use par1_format::errors::{ParquetError, Result};
 use parquet::file::properties as pq;
@@ -52,41 +22,41 @@ use crate::metadata::{
 };
 use crate::schema::column_path_from_parquet;
 
-/// Converts a format version to `parquet`'s.
-pub fn writer_version_to_parquet(v: WriterVersion) -> pq::WriterVersion {
+/// Converts a data page version to `parquet`'s `WriterVersion`.
+pub fn data_page_version_to_parquet(v: DataPageVersion) -> pq::WriterVersion {
     match v {
-        WriterVersion::PARQUET_1_0 => pq::WriterVersion::PARQUET_1_0,
-        WriterVersion::PARQUET_2_0 => pq::WriterVersion::PARQUET_2_0,
+        DataPageVersion::V1 => pq::WriterVersion::PARQUET_1_0,
+        DataPageVersion::V2 => pq::WriterVersion::PARQUET_2_0,
     }
 }
 
-/// Converts a format version from `parquet`'s.
-pub fn writer_version_from_parquet(v: pq::WriterVersion) -> WriterVersion {
+/// Converts `parquet`'s `WriterVersion` to [`DataPageVersion`].
+pub fn data_page_version_from_parquet(v: pq::WriterVersion) -> DataPageVersion {
     match v {
-        pq::WriterVersion::PARQUET_1_0 => WriterVersion::PARQUET_1_0,
-        pq::WriterVersion::PARQUET_2_0 => WriterVersion::PARQUET_2_0,
+        pq::WriterVersion::PARQUET_1_0 => DataPageVersion::V1,
+        pq::WriterVersion::PARQUET_2_0 => DataPageVersion::V2,
     }
 }
 
 /// Converts a statistics level to `parquet`'s.
-pub fn enabled_statistics_to_parquet(s: EnabledStatistics) -> pq::EnabledStatistics {
+pub fn statistics_level_to_parquet(s: StatisticsLevel) -> pq::EnabledStatistics {
     match s {
-        EnabledStatistics::None => pq::EnabledStatistics::None,
-        EnabledStatistics::Chunk => pq::EnabledStatistics::Chunk,
-        EnabledStatistics::Page => pq::EnabledStatistics::Page,
+        StatisticsLevel::None => pq::EnabledStatistics::None,
+        StatisticsLevel::Chunk => pq::EnabledStatistics::Chunk,
+        StatisticsLevel::Page => pq::EnabledStatistics::Page,
     }
 }
 
 /// Converts a statistics level from `parquet`'s.
-pub fn enabled_statistics_from_parquet(s: pq::EnabledStatistics) -> EnabledStatistics {
+pub fn statistics_level_from_parquet(s: pq::EnabledStatistics) -> StatisticsLevel {
     match s {
-        pq::EnabledStatistics::None => EnabledStatistics::None,
-        pq::EnabledStatistics::Chunk => EnabledStatistics::Chunk,
-        pq::EnabledStatistics::Page => EnabledStatistics::Page,
+        pq::EnabledStatistics::None => StatisticsLevel::None,
+        pq::EnabledStatistics::Chunk => StatisticsLevel::Chunk,
+        pq::EnabledStatistics::Page => StatisticsLevel::Page,
     }
 }
 
-/// Converts a bloom filter position to `parquet`'s.
+/// Converts a Bloom filter position to `parquet`'s.
 pub fn bloom_filter_position_to_parquet(p: BloomFilterPosition) -> pq::BloomFilterPosition {
     match p {
         BloomFilterPosition::AfterRowGroup => pq::BloomFilterPosition::AfterRowGroup,
@@ -94,7 +64,7 @@ pub fn bloom_filter_position_to_parquet(p: BloomFilterPosition) -> pq::BloomFilt
     }
 }
 
-/// Converts a bloom filter position from `parquet`'s.
+/// Converts a Bloom filter position from `parquet`'s.
 pub fn bloom_filter_position_from_parquet(p: pq::BloomFilterPosition) -> BloomFilterPosition {
     match p {
         pq::BloomFilterPosition::AfterRowGroup => BloomFilterPosition::AfterRowGroup,
@@ -102,48 +72,63 @@ pub fn bloom_filter_position_from_parquet(p: pq::BloomFilterPosition) -> BloomFi
     }
 }
 
-/// Converts the sizes of a bloom filter to `parquet`'s. Fails only for an
-/// `fpp` outside `(0.0, 1.0)`, which neither crate holds.
-pub fn bloom_filter_properties_to_parquet(
-    b: &BloomFilterProperties,
+/// Converts Bloom filter sizing options to `parquet`'s.
+///
+/// # Errors
+///
+/// Returns an error if `fpp` is outside `(0.0, 1.0)`.
+pub fn bloom_filter_options_to_parquet(
+    b: &BloomFilterOptions,
 ) -> Result<pq::BloomFilterProperties> {
-    pq::BloomFilterProperties::builder()
-        .with_fpp(b.fpp())
-        .with_max_ndv(b.ndv())
-        .try_build()
-        .map_err(error_from_parquet)
+    let mut builder = pq::BloomFilterProperties::builder().with_fpp(b.fpp());
+    if let Some(ndv) = b.ndv() {
+        builder = builder.with_max_ndv(ndv);
+    }
+    builder.try_build().map_err(error_from_parquet)
 }
 
-/// Converts the sizes of a bloom filter from `parquet`'s. Fails only for an
-/// `fpp` outside `(0.0, 1.0)`, which neither crate holds.
-pub fn bloom_filter_properties_from_parquet(
+/// Converts Bloom filter sizing options from `parquet`'s.
+///
+/// # Errors
+///
+/// Returns an error if `fpp` is outside `(0.0, 1.0)`.
+pub fn bloom_filter_options_from_parquet(
     b: &pq::BloomFilterProperties,
-) -> Result<BloomFilterProperties> {
-    BloomFilterProperties::builder()
+) -> Result<BloomFilterOptions> {
+    let opts = BloomFilterOptions::new()
         .with_fpp(b.fpp())
-        .with_max_ndv(b.ndv())
-        .try_build()
+        .with_ndv(b.ndv());
+    opts.validate()?;
+    Ok(opts)
 }
 
-/// Converts a `DELTA_BINARY_PACKED` layout to `parquet`'s. Fails only for a
-/// layout that neither crate holds.
-pub fn delta_binary_packed_encoder_options_to_parquet(
-    o: DeltaBinaryPackedEncoderOptions,
+/// Converts a `DELTA_BINARY_PACKED` layout to `parquet`'s.
+///
+/// # Errors
+///
+/// Returns an error if the block layout violates Parquet specification rules.
+pub fn delta_binary_packed_options_to_parquet(
+    o: DeltaBinaryPackedOptions,
 ) -> Result<pq::DeltaBinaryPackedEncoderOptions> {
     pq::DeltaBinaryPackedEncoderOptions::try_new(o.block_size(), o.mini_blocks_per_block())
         .map_err(error_from_parquet)
 }
 
-/// Converts a `DELTA_BINARY_PACKED` layout from `parquet`'s. Fails only for a
-/// layout that neither crate holds.
-pub fn delta_binary_packed_encoder_options_from_parquet(
+/// Converts a `DELTA_BINARY_PACKED` layout from `parquet`'s.
+///
+/// # Errors
+///
+/// Returns an error if the block layout violates Parquet specification rules.
+pub fn delta_binary_packed_options_from_parquet(
     o: pq::DeltaBinaryPackedEncoderOptions,
-) -> Result<DeltaBinaryPackedEncoderOptions> {
-    DeltaBinaryPackedEncoderOptions::try_new(o.block_size(), o.mini_blocks_per_block())
+) -> Result<DeltaBinaryPackedOptions> {
+    let opts = DeltaBinaryPackedOptions::new(o.block_size(), o.mini_blocks_per_block());
+    opts.validate()?;
+    Ok(opts)
 }
 
 /// Returns [`ParquetError::NYI`] for settings of `props` that par1 does
-/// not implement, with the messages its writer returned for them.
+/// not implement.
 fn check_supported(props: &pq::WriterProperties) -> Result<()> {
     let nyi = |what: &str| {
         Err(ParquetError::NYI(format!(
@@ -162,209 +147,196 @@ fn check_supported(props: &pq::WriterProperties) -> Result<()> {
     Ok(())
 }
 
-/// Converts `parquet`'s writer properties for a file of `schema`, resolving
-/// each setting for every leaf column (see the [module](self)).
+/// Converts `parquet`'s `WriterProperties` for a file of `schema`, resolving
+/// each setting for every leaf column.
 ///
-/// Returns [`ParquetError::NYI`] for content-defined chunking and for
-/// encryption settings; `write_batch_size` is dropped.
-pub fn writer_properties_from_parquet(
+/// When `props.writer_version()` is `PARQUET_2_0`, compatibility hooks preserve
+/// `parquet`'s `FileMetaData.version = 2` and legacy v2 fallback encoding
+/// defaults (`RLE` / `DELTA_BINARY_PACKED` / `DELTA_BYTE_ARRAY`) for columns
+/// without an explicit encoding override.
+///
+/// # Errors
+///
+/// Returns [`ParquetError::NYI`] for content-defined chunking and encryption
+/// settings; `write_batch_size` is dropped.
+pub fn write_options_from_parquet(
     props: &pq::WriterProperties,
     schema: &pqt::SchemaDescriptor,
-) -> Result<WriterProperties> {
-    writer_properties_from_parquet_for(props, schema.columns().iter().map(|c| c.path()))
+) -> Result<WriteOptions> {
+    write_options_from_parquet_for(props, schema.columns().iter().map(|c| c.path()))
 }
 
-/// [`writer_properties_from_parquet`] resolving the leaf columns at `paths`.
-pub(crate) fn writer_properties_from_parquet_for<'a>(
+/// [`write_options_from_parquet`] resolving the leaf columns at `paths`.
+pub(crate) fn write_options_from_parquet_for<'a>(
     props: &pq::WriterProperties,
     paths: impl IntoIterator<Item = &'a pqt::ColumnPath>,
-) -> Result<WriterProperties> {
+) -> Result<WriteOptions> {
     check_supported(props)?;
 
-    let mut b = WriterProperties::builder()
-        .set_writer_version(writer_version_from_parquet(props.writer_version()))
-        .set_data_page_size_limit(props.data_page_size_limit())
-        .set_dictionary_page_size_limit(props.dictionary_page_size_limit())
-        .set_data_page_row_count_limit(props.data_page_row_count_limit())
-        .set_data_page_v2_compression_ratio_threshold(
-            props.data_page_v2_compression_ratio_threshold(),
-        )
-        .set_max_row_group_row_count(props.max_row_group_row_count())
-        .set_max_row_group_bytes(props.max_row_group_bytes())
-        .set_bloom_filter_position(bloom_filter_position_from_parquet(
+    let is_v2 = props.writer_version() == pq::WriterVersion::PARQUET_2_0;
+    let mut opts = WriteOptions::new()
+        .with_data_page_version(data_page_version_from_parquet(props.writer_version()))
+        .with_file_version(props.writer_version().as_num())
+        .with_legacy_v2_default_encodings(is_v2)
+        .with_data_page_bytes(props.data_page_size_limit())
+        .with_dictionary_page_bytes(props.dictionary_page_size_limit())
+        .with_data_page_rows(props.data_page_row_count_limit())
+        .with_page_v2_compression_ratio_threshold(props.data_page_v2_compression_ratio_threshold())
+        .with_max_row_group_rows(props.max_row_group_row_count())
+        .with_max_row_group_bytes(props.max_row_group_bytes())
+        .with_bloom_filter_position(bloom_filter_position_from_parquet(
             props.bloom_filter_position(),
         ))
-        .set_bloom_filter_for_dictionary_encoded_chunks(
-            props.bloom_filter_for_dictionary_encoded_chunks(),
-        )
-        .set_created_by(props.created_by().to_string())
-        .set_offset_index_disabled(props.offset_index_disabled())
-        .set_key_value_metadata(
-            props
-                .key_value_metadata()
-                .map(|kv| kv.iter().map(key_value_from_parquet).collect()),
-        )
-        .set_sorting_columns(
-            props
-                .sorting_columns()
-                .map(|c| c.iter().map(sorting_column_from_parquet).collect()),
-        )
-        .set_column_index_truncate_length(props.column_index_truncate_length())
-        .set_statistics_truncate_length(props.statistics_truncate_length())
-        .set_coerce_types(props.coerce_types())
-        .set_write_row_group_number_distinct_values(props.write_row_group_number_distinct_values())
-        .set_write_path_in_schema(props.write_path_in_schema());
+        .with_bloom_filter_for_dictionary(props.bloom_filter_for_dictionary_encoded_chunks())
+        .with_created_by(props.created_by().to_string())
+        .with_offset_index(!props.offset_index_disabled())
+        .with_column_index_truncate_length(props.column_index_truncate_length())
+        .with_statistics_truncate_length(props.statistics_truncate_length())
+        .with_coerce_types(props.coerce_types())
+        .with_row_group_distinct_counts(props.write_row_group_number_distinct_values())
+        .with_write_path_in_schema(props.write_path_in_schema());
+
+    if let Some(kvs) = props.key_value_metadata() {
+        opts = opts.with_key_value_metadata(kvs.iter().map(key_value_from_parquet));
+    }
+    if let Some(cols) = props.sorting_columns() {
+        opts = opts.with_sorting_columns(cols.iter().map(sorting_column_from_parquet).collect());
+    }
 
     for path in paths {
         let col = column_path_from_parquet(path);
+        let mut col_opts = ColumnOptions::new()
+            .with_compression(compression_from_parquet(props.compression(path))?)
+            .with_dictionary(props.dictionary_enabled(path))
+            .with_dictionary_page_bytes(props.column_dictionary_page_size_limit(path))
+            .with_data_page_bytes(props.column_data_page_size_limit(path))
+            .with_data_page_rows(props.column_data_page_row_count_limit(path))
+            .with_page_header_statistics(props.write_page_header_statistics(path))
+            .with_page_v2_compression_ratio_threshold(
+                props.column_data_page_v2_compression_ratio_threshold(path),
+            );
 
         if let Some(encoding) = props.encoding(path) {
-            b = b.set_column_encoding(col.clone(), encoding_from_parquet(encoding));
+            col_opts = col_opts.with_encoding(encoding_from_parquet(encoding));
         }
 
-        // An explicit `Page` would make the build override a disabled offset
-        // index, which the source did not do if it reports it disabled; left
-        // unset, the column resolves to the same default.
-        let statistics = enabled_statistics_from_parquet(props.statistics_enabled(path));
-        if statistics != DEFAULT_STATISTICS_ENABLED {
-            b = b.set_column_statistics_enabled(col.clone(), statistics);
+        // An explicit `Page` would override a disabled offset index; leaving it
+        // unset resolves to the same default without flipping `offset_index()`.
+        let statistics = statistics_level_from_parquet(props.statistics_enabled(path));
+        if statistics != DEFAULT_STATISTICS_LEVEL {
+            col_opts = col_opts.with_statistics(statistics);
         }
 
         if let Some(bloom) = props.bloom_filter_properties(path) {
-            b = b.set_column_bloom_filter_properties(
-                col.clone(),
-                bloom_filter_properties_from_parquet(bloom)?,
-            );
+            col_opts = col_opts.with_bloom_filter(Some(bloom_filter_options_from_parquet(bloom)?));
         }
 
         if let Some(delta) = props.delta_binary_packed_encoder_options(path) {
-            b = b.set_column_delta_binary_packed_encoder_options(
-                col.clone(),
-                delta_binary_packed_encoder_options_from_parquet(delta)?,
-            );
+            col_opts =
+                col_opts.with_delta_binary_packed(delta_binary_packed_options_from_parquet(delta)?);
         }
 
-        b = b
-            .set_column_compression(
-                col.clone(),
-                compression_from_parquet(props.compression(path))?,
-            )
-            .set_column_dictionary_enabled(col.clone(), props.dictionary_enabled(path))
-            .set_column_dictionary_page_size_limit(
-                col.clone(),
-                props.column_dictionary_page_size_limit(path),
-            )
-            .set_column_data_page_size_limit(col.clone(), props.column_data_page_size_limit(path))
-            .set_column_data_page_row_count_limit(
-                col.clone(),
-                props.column_data_page_row_count_limit(path),
-            )
-            .set_column_write_page_header_statistics(
-                col.clone(),
-                props.write_page_header_statistics(path),
-            )
-            .set_column_data_page_v2_compression_ratio_threshold(
-                col,
-                props.column_data_page_v2_compression_ratio_threshold(path),
-            );
+        opts = opts.with_column(col, col_opts);
     }
 
-    Ok(b.build())
+    opts.validate()?;
+    Ok(opts)
 }
 
-/// Converts writer properties to `parquet`'s for a file of `schema`,
-/// resolving each setting for every leaf column (see the [module](self)).
+/// Converts [`WriteOptions`] to `parquet`'s `WriterProperties` for a file of
+/// `schema`, resolving each setting for every leaf column.
 ///
 /// The result has `parquet`'s default `write_batch_size`, and neither
 /// content-defined chunking nor encryption.
-pub fn writer_properties_to_parquet(
-    props: &WriterProperties,
+///
+/// # Errors
+///
+/// Returns an error if `options` fails validation or contains a setting that
+/// `parquet` cannot represent.
+pub fn write_options_to_parquet(
+    options: &WriteOptions,
     schema: &pqt::SchemaDescriptor,
 ) -> Result<pq::WriterProperties> {
+    options.validate()?;
+
+    let kvs = options.key_value_metadata();
+    let sorting = options.sorting_columns();
     let mut b = pq::WriterProperties::builder()
-        .set_writer_version(writer_version_to_parquet(props.writer_version()))
-        .set_data_page_size_limit(props.data_page_size_limit())
-        .set_dictionary_page_size_limit(props.dictionary_page_size_limit())
-        .set_data_page_row_count_limit(props.data_page_row_count_limit())
-        .set_data_page_v2_compression_ratio_threshold(
-            props.data_page_v2_compression_ratio_threshold(),
-        )
-        .set_max_row_group_row_count(props.max_row_group_row_count())
-        .set_max_row_group_bytes(props.max_row_group_bytes())
+        .set_writer_version(data_page_version_to_parquet(options.data_page_version()))
+        .set_data_page_size_limit(options.data_page_bytes())
+        .set_dictionary_page_size_limit(options.dictionary_page_bytes())
+        .set_data_page_row_count_limit(options.data_page_rows())
+        .set_data_page_v2_compression_ratio_threshold(options.page_v2_compression_ratio_threshold())
+        .set_max_row_group_row_count(options.max_row_group_rows())
+        .set_max_row_group_bytes(options.max_row_group_bytes())
         .set_bloom_filter_position(bloom_filter_position_to_parquet(
-            props.bloom_filter_position(),
+            options.bloom_filter_position(),
         ))
-        .set_bloom_filter_for_dictionary_encoded_chunks(
-            props.bloom_filter_for_dictionary_encoded_chunks(),
-        )
-        .set_created_by(props.created_by().to_string())
-        .set_offset_index_disabled(props.offset_index_disabled())
+        .set_bloom_filter_for_dictionary_encoded_chunks(options.bloom_filter_for_dictionary())
+        .set_created_by(options.created_by().to_string())
+        .set_offset_index_disabled(!options.offset_index())
         .set_key_value_metadata(
-            props
-                .key_value_metadata()
-                .map(|kv| kv.iter().map(key_value_to_parquet).collect()),
+            (!kvs.is_empty()).then(|| kvs.iter().map(key_value_to_parquet).collect()),
         )
-        .set_sorting_columns(
-            props
-                .sorting_columns()
-                .map(|c| c.iter().copied().map(sorting_column_to_parquet).collect()),
-        )
-        .set_column_index_truncate_length(props.column_index_truncate_length())
-        .set_statistics_truncate_length(props.statistics_truncate_length())
-        .set_coerce_types(props.coerce_types())
-        .set_write_row_group_number_distinct_values(props.write_row_group_number_distinct_values())
-        .set_write_path_in_schema(props.write_path_in_schema());
+        .set_sorting_columns((!sorting.is_empty()).then(|| {
+            sorting
+                .iter()
+                .copied()
+                .map(sorting_column_to_parquet)
+                .collect()
+        }))
+        .set_column_index_truncate_length(options.column_index_truncate_length())
+        .set_statistics_truncate_length(options.statistics_truncate_length())
+        .set_coerce_types(options.coerce_types())
+        .set_write_row_group_number_distinct_values(options.row_group_distinct_counts())
+        .set_write_path_in_schema(options.write_path_in_schema());
 
     for column in schema.columns() {
         let col = column.path();
         let path = &column_path_from_parquet(col);
 
-        if let Some(encoding) = props.encoding(path) {
+        if let Some(encoding) = options.column_encoding(path) {
             b = b.set_column_encoding(col.clone(), encoding_to_parquet(encoding));
         }
 
-        // As in `writer_properties_from_parquet_for`.
-        let statistics = enabled_statistics_to_parquet(props.statistics_enabled(path));
+        let statistics = statistics_level_to_parquet(options.column_statistics(path));
         if statistics != pq::DEFAULT_STATISTICS_ENABLED {
             b = b.set_column_statistics_enabled(col.clone(), statistics);
         }
 
-        if let Some(bloom) = props.bloom_filter_properties(path) {
+        if let Some(bloom) = options.column_bloom_filter(path) {
             b = b.set_column_bloom_filter_properties(
                 col.clone(),
-                bloom_filter_properties_to_parquet(bloom)?,
+                bloom_filter_options_to_parquet(&bloom)?,
             );
         }
 
-        if let Some(delta) = props.delta_binary_packed_encoder_options(path) {
+        if let Some(delta) = options.column_delta_binary_packed(path) {
             b = b.set_column_delta_binary_packed_encoder_options(
                 col.clone(),
-                delta_binary_packed_encoder_options_to_parquet(delta)?,
+                delta_binary_packed_options_to_parquet(delta)?,
             );
         }
 
         b = b
             .set_column_compression(
                 col.clone(),
-                compression_to_parquet(props.compression(path))?,
+                compression_to_parquet(options.column_compression(path))?,
             )
-            .set_column_dictionary_enabled(col.clone(), props.dictionary_enabled(path))
+            .set_column_dictionary_enabled(col.clone(), options.column_dictionary(path))
             .set_column_dictionary_page_size_limit(
                 col.clone(),
-                props.column_dictionary_page_size_limit(path),
+                options.column_dictionary_page_bytes(path),
             )
-            .set_column_data_page_size_limit(col.clone(), props.column_data_page_size_limit(path))
-            .set_column_data_page_row_count_limit(
-                col.clone(),
-                props.column_data_page_row_count_limit(path),
-            )
+            .set_column_data_page_size_limit(col.clone(), options.column_data_page_bytes(path))
+            .set_column_data_page_row_count_limit(col.clone(), options.column_data_page_rows(path))
             .set_column_write_page_header_statistics(
                 col.clone(),
-                props.write_page_header_statistics(path),
+                options.column_page_header_statistics(path),
             )
             .set_column_data_page_v2_compression_ratio_threshold(
                 col.clone(),
-                props.column_data_page_v2_compression_ratio_threshold(path),
+                options.column_page_v2_compression_ratio_threshold(path),
             );
     }
 

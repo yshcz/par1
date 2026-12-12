@@ -36,8 +36,8 @@ use par1::arrow::reader::{
     PreparedMetadata, Projection, ReadOptions, ScalarValue,
 };
 use par1::arrow::writer::{
-    ColumnPath, Compression, EnabledStatistics, Encoding, ParquetWriter, WriterProperties,
-    WriterVersion,
+    ColumnOptions, ColumnPath, Compression, DataPageVersion, Encoding, ParquetWriter,
+    StatisticsLevel, WriteOptions,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
@@ -143,11 +143,11 @@ struct BuiltFixture {
     pq_meta: ArrowReaderMetadata,
 }
 
-fn write_fixture(batch: &RecordBatch, props: WriterProperties) -> BuiltFixture {
+fn write_fixture(batch: &RecordBatch, props: WriteOptions) -> BuiltFixture {
     let mut buf = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut buf, batch.schema(), props).unwrap();
     writer.write(batch).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
 
     let bytes = Bytes::from(buf);
     let options = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
@@ -164,19 +164,16 @@ fn write_fixture(batch: &RecordBatch, props: WriterProperties) -> BuiltFixture {
     }
 }
 
-fn base_props(
-    codec: Compression,
-    version: WriterVersion,
-) -> par1::arrow::writer::WriterPropertiesBuilder {
-    WriterProperties::builder()
-        .set_compression(codec)
-        .set_writer_version(version)
-        .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
-        .set_data_page_row_count_limit(PAGE_ROWS)
-        .set_dictionary_enabled(false)
-        .set_encoding(Encoding::PLAIN)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_offset_index_disabled(false)
+fn base_props(codec: Compression, version: DataPageVersion) -> WriteOptions {
+    WriteOptions::new()
+        .with_compression(codec)
+        .with_data_page_version(version)
+        .with_max_row_group_rows(Some(ROW_GROUP_ROWS))
+        .with_data_page_rows(PAGE_ROWS)
+        .with_dictionary(false)
+        .with_encoding(Encoding::PLAIN)
+        .with_statistics(StatisticsLevel::Page)
+        .with_offset_index(true)
 }
 
 fn build_struct_plain_fixture(rows: usize, codec: Compression) -> BuiltFixture {
@@ -269,10 +266,7 @@ fn build_struct_plain_fixture(rows: usize, codec: Compression) -> BuiltFixture {
         Field::new("fsl", fsl.data_type().clone(), true),
     ]));
     let batch = RecordBatch::try_new(schema, vec![scat, clust, mixed, s_f64, s_str, fsl]).unwrap();
-    write_fixture(
-        &batch,
-        base_props(codec, WriterVersion::PARQUET_1_0).build(),
-    )
+    write_fixture(&batch, base_props(codec, DataPageVersion::V1))
 }
 
 fn build_list_plain_fixture(rows: usize, codec: Compression) -> BuiltFixture {
@@ -318,10 +312,7 @@ fn build_list_plain_fixture(rows: usize, codec: Compression) -> BuiltFixture {
         Field::new("l_str", l_str.data_type().clone(), true),
     ]));
     let batch = RecordBatch::try_new(schema, vec![scat, clust, mixed, l_i64, l_str]).unwrap();
-    write_fixture(
-        &batch,
-        base_props(codec, WriterVersion::PARQUET_1_0).build(),
-    )
+    write_fixture(&batch, base_props(codec, DataPageVersion::V1))
 }
 
 fn build_nested_dict_fixture(rows: usize, codec: Compression) -> BuiltFixture {
@@ -399,12 +390,11 @@ fn build_nested_dict_fixture(rows: usize, codec: Compression) -> BuiltFixture {
     ]));
     let batch = RecordBatch::try_new(schema, vec![scat, clust, l_l_struct, m_str_i64]).unwrap();
 
-    let props = base_props(codec, WriterVersion::PARQUET_1_0)
-        .set_dictionary_enabled(true)
-        .set_dictionary_page_size_limit(4 * 1024 * 1024)
-        .set_column_dictionary_enabled(ColumnPath::from("scat_k"), false)
-        .set_column_dictionary_enabled(ColumnPath::from("clust_k"), false)
-        .build();
+    let props = base_props(codec, DataPageVersion::V1)
+        .with_dictionary(true)
+        .with_dictionary_page_bytes(4 * 1024 * 1024)
+        .with_column("scat_k", ColumnOptions::new().with_dictionary(false))
+        .with_column("clust_k", ColumnOptions::new().with_dictionary(false));
     write_fixture(&batch, props)
 }
 
@@ -461,20 +451,19 @@ fn build_special_enc_fixture(rows: usize, codec: Compression) -> BuiltFixture {
     ]));
     let batch = RecordBatch::try_new(schema, vec![scat, l_delta_str, s_bss]).unwrap();
 
-    let props = base_props(codec, WriterVersion::PARQUET_1_0)
-        .set_column_encoding(
+    let props = base_props(codec, DataPageVersion::V1)
+        .with_column(
             ColumnPath::new(vec!["l_delta_str".into(), "list".into(), "item".into()]),
-            Encoding::DELTA_BYTE_ARRAY,
+            ColumnOptions::new().with_encoding(Encoding::DELTA_BYTE_ARRAY),
         )
-        .set_column_encoding(
+        .with_column(
             ColumnPath::new(vec!["s_bss".into(), "x".into()]),
-            Encoding::BYTE_STREAM_SPLIT,
+            ColumnOptions::new().with_encoding(Encoding::BYTE_STREAM_SPLIT),
         )
-        .set_column_encoding(
+        .with_column(
             ColumnPath::new(vec!["s_bss".into(), "y".into()]),
-            Encoding::BYTE_STREAM_SPLIT,
-        )
-        .build();
+            ColumnOptions::new().with_encoding(Encoding::BYTE_STREAM_SPLIT),
+        );
     write_fixture(&batch, props)
 }
 
@@ -501,10 +490,7 @@ fn build_list_v2_fixture(rows: usize, codec: Compression) -> BuiltFixture {
         Field::new("l_i64_v2", l_i64_v2.data_type().clone(), true),
     ]));
     let batch = RecordBatch::try_new(schema, vec![scat, l_i64_v2]).unwrap();
-    write_fixture(
-        &batch,
-        base_props(codec, WriterVersion::PARQUET_2_0).build(),
-    )
+    write_fixture(&batch, base_props(codec, DataPageVersion::V2))
 }
 
 fn build_map_rich_fixture(rows: usize, codec: Compression) -> BuiltFixture {
@@ -617,17 +603,16 @@ fn build_map_rich_fixture(rows: usize, codec: Compression) -> BuiltFixture {
     )
     .unwrap();
 
-    let props = base_props(codec, WriterVersion::PARQUET_1_0)
-        .set_dictionary_page_size_limit(4 * 1024 * 1024)
-        .set_column_dictionary_enabled(
+    let props = base_props(codec, DataPageVersion::V1)
+        .with_dictionary_page_bytes(4 * 1024 * 1024)
+        .with_column(
             ColumnPath::new(vec!["m_hybrid_skew".into(), "entries".into(), "key".into()]),
-            true,
+            ColumnOptions::new().with_dictionary(true),
         )
-        .set_column_dictionary_enabled(
+        .with_column(
             ColumnPath::new(vec!["m_list_val".into(), "entries".into(), "key".into()]),
-            true,
-        )
-        .build();
+            ColumnOptions::new().with_dictionary(true),
+        );
     write_fixture(&batch, props)
 }
 

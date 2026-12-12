@@ -56,8 +56,8 @@ use par1::arrow::reader::{
     SchemaOptions,
 };
 use par1::arrow::writer::{
-    BloomFilterProperties, ColumnPath, Compression, EnabledStatistics, Encoding, ParquetWriter,
-    WriterProperties,
+    BloomFilterOptions, ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel,
+    WriteOptions,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
@@ -662,45 +662,58 @@ fn build_fixture(rows: usize, extra_payloads: bool) -> Fixture {
     }
     let rg_rows = (rows / TARGET_ROW_GROUPS).max(PAGE_ROW_LIMIT);
 
-    let bloom = BloomFilterProperties::builder()
+    let bloom = BloomFilterOptions::new()
         .with_fpp(0.01)
-        .with_max_ndv(KEY_DOMAIN as u64)
-        .build();
+        .with_ndv(KEY_DOMAIN as u64);
 
-    let col = |name: &str| ColumnPath::from(vec![name.to_owned()]);
-    let mut props = WriterProperties::builder()
-        .set_compression(compression)
-        .set_max_row_group_row_count(Some(rg_rows))
-        .set_data_page_row_count_limit(PAGE_ROW_LIMIT)
-        .set_statistics_enabled(EnabledStatistics::Page)
+    let key_col = ColumnOptions::new()
+        .with_dictionary(false)
+        .with_bloom_filter(Some(bloom));
+    let mut props = WriteOptions::new()
+        .with_compression(compression)
+        .with_max_row_group_rows(Some(rg_rows))
+        .with_data_page_rows(PAGE_ROW_LIMIT)
+        .with_statistics(StatisticsLevel::Page)
         // Key columns: PLAIN (no dictionary) + bloom filters.
-        .set_column_dictionary_enabled(col("k_sorted"), false)
-        .set_column_bloom_filter_properties(col("k_sorted"), bloom.clone())
-        .set_column_dictionary_enabled(col("k_clustered"), false)
-        .set_column_bloom_filter_properties(col("k_clustered"), bloom.clone())
-        .set_column_dictionary_enabled(col("k_scattered"), false)
-        .set_column_bloom_filter_properties(col("k_scattered"), bloom)
+        .with_column("k_sorted", key_col.clone())
+        .with_column("k_clustered", key_col.clone())
+        .with_column("k_scattered", key_col)
         // Payload encoding diversity.
-        .set_column_dictionary_enabled(col("dict_str"), true)
-        .set_column_dictionary_enabled(col("plain_str"), false)
-        .set_column_encoding(col("plain_str"), Encoding::PLAIN)
-        .set_column_dictionary_enabled(col("delta_str"), false)
-        .set_column_encoding(col("delta_str"), Encoding::DELTA_BYTE_ARRAY)
-        .set_column_dictionary_enabled(col("payload_i64"), false)
-        .set_column_encoding(col("payload_i64"), Encoding::PLAIN);
+        .with_column("dict_str", ColumnOptions::new().with_dictionary(true))
+        .with_column(
+            "plain_str",
+            ColumnOptions::new()
+                .with_dictionary(false)
+                .with_encoding(Encoding::PLAIN),
+        )
+        .with_column(
+            "delta_str",
+            ColumnOptions::new()
+                .with_dictionary(false)
+                .with_encoding(Encoding::DELTA_BYTE_ARRAY),
+        )
+        .with_column(
+            "payload_i64",
+            ColumnOptions::new()
+                .with_dictionary(false)
+                .with_encoding(Encoding::PLAIN),
+        );
     if extra_payloads {
         for (name, encoding) in EXTRA_PAYLOADS {
-            props = props
-                .set_column_dictionary_enabled(col(name), false)
-                .set_column_encoding(col(name), encoding);
+            props = props.with_column(
+                name,
+                ColumnOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(encoding),
+            );
         }
     }
 
     let mut out = Vec::with_capacity(rows * 160);
-    let mut writer = ParquetWriter::try_new(&mut out, batch.schema(), Some(props.build()))
-        .expect("create writer");
+    let mut writer =
+        ParquetWriter::try_new_with(&mut out, batch.schema(), props).expect("create writer");
     writer.write(&batch).expect("write fixture");
-    let written_meta = writer.close().expect("close writer");
+    let written_meta = writer.finish().expect("close writer");
 
     // Verify expected encodings on row group 0 so benchmarks never silently
     // test a fallback encoding.

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
-use par1_compat::{ArrowWriter, ArrowWriterOptions, writer_properties_from_parquet};
+use par1_compat::{ArrowWriter, ArrowWriterOptions, write_options_from_parquet};
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{KeyValue, ParquetMetaData};
@@ -48,13 +48,13 @@ fn write_native(props: &WriterProperties, batches: &[RecordBatch]) -> Vec<u8> {
         .with_coerce_types(props.coerce_types())
         .convert(&schema)
         .unwrap();
-    let native = writer_properties_from_parquet(props, &descr).unwrap();
+    let native = write_options_from_parquet(props, &descr).unwrap();
     let mut out = Vec::new();
-    let mut w = par1_arrow::writer::ParquetWriter::try_new(&mut out, schema, Some(native)).unwrap();
+    let mut w = par1_arrow::writer::ParquetWriter::try_new_with(&mut out, schema, native).unwrap();
     for b in batches {
         w.write(b).unwrap();
     }
-    w.close().unwrap();
+    w.finish().unwrap();
     out
 }
 

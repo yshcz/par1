@@ -27,7 +27,7 @@ use std::hint::black_box;
 use arrow_array::RecordBatch;
 use criterion::{Criterion, Throughput, criterion_group};
 use par1::ParquetError;
-use par1::arrow::writer::{ParquetWriter, WriterProperties};
+use par1::arrow::writer::{ParquetWriter, WriteOptions};
 use parquet::file::properties::WriterProperties as OldProperties;
 
 use common::{cases, props, rows, selected};
@@ -43,14 +43,13 @@ fn write_old(batch: &RecordBatch, props: &OldProperties, out: &mut Vec<u8>) {
 
 fn write_new(
     batch: &RecordBatch,
-    props: &WriterProperties,
+    props: &WriteOptions,
     out: &mut Vec<u8>,
 ) -> Result<(), ParquetError> {
     out.clear();
-    let props = Some(props.clone());
-    let mut writer = ParquetWriter::try_new(&mut *out, batch.schema(), props)?;
+    let mut writer = ParquetWriter::try_new_with(&mut *out, batch.schema(), props.clone())?;
     writer.write(batch)?;
-    black_box(writer.close()?);
+    black_box(writer.finish()?);
     Ok(())
 }
 

@@ -9,7 +9,7 @@ use arrow::array::{
 };
 use bytes::Bytes;
 use par1_compat::{
-    encoding_from_parquet, schema_descriptor_from_parquet, writer_properties_from_parquet,
+    encoding_from_parquet, schema_descriptor_from_parquet, write_options_from_parquet,
 };
 use par1_format::file::{ColumnCloseResult, FileFramer, FramerOptions};
 use par1_format::metadata::ColumnChunkMetaData;
@@ -159,14 +159,16 @@ fn hand_file(columns: &[HandColumn], pages: &[(Range<usize>, u8)]) -> Bytes {
 
     let parquet = SchemaDescriptor::new(Arc::new(parse_message_type(&message).unwrap()));
     let descr = Arc::new(schema_descriptor_from_parquet(&parquet).unwrap());
-    let props = writer_properties_from_parquet(&WriterProperties::default(), &parquet).unwrap();
+    let props = write_options_from_parquet(&WriterProperties::default(), &parquet).unwrap();
+    let kvs = props.key_value_metadata();
+    let sorting = props.sorting_columns();
     let options = FramerOptions {
-        writer_version: props.writer_version().as_num(),
+        writer_version: props.file_version(),
         created_by: props.created_by().to_string(),
-        key_value_metadata: props.key_value_metadata().cloned(),
-        sorting_columns: props.sorting_columns().cloned(),
+        key_value_metadata: (!kvs.is_empty()).then(|| kvs.to_vec()),
+        sorting_columns: (!sorting.is_empty()).then(|| sorting.to_vec()),
         bloom_filter_position: props.bloom_filter_position(),
-        offset_index_disabled: props.offset_index_disabled(),
+        offset_index_disabled: !props.offset_index(),
         write_path_in_schema: props.write_path_in_schema(),
     };
 

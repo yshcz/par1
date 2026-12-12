@@ -21,7 +21,7 @@ use par1_kernel::levels::{PageBudget, Planned, level_bit_width, plan, skip_rows}
 
 use super::values::{Decision, Step, page_row_limit};
 use super::{ColumnEncoder, LevelSpan, Segment};
-use crate::properties::WriterProperties;
+use crate::options::WriteOptions;
 
 /// The levels and page limits of a nested column.
 #[derive(Debug, Clone, Copy)]
@@ -37,7 +37,7 @@ pub(super) struct NestedConfig {
 impl NestedConfig {
     /// The configuration of `descr`, if it is nested: it has repetition
     /// levels or definition levels above 1.
-    pub(super) fn new(descr: &ColumnDescriptor, props: &WriterProperties) -> Option<Self> {
+    pub(super) fn new(descr: &ColumnDescriptor, props: &WriteOptions) -> Option<Self> {
         let (max_def, max_rep) = (descr.max_def_level(), descr.max_rep_level());
 
         if max_rep == 0 && max_def <= 1 {
@@ -53,7 +53,7 @@ impl NestedConfig {
             max_rep,
             level_bits: u64::from(level_bit_width(max_def) + level_bit_width(max_rep)),
             row_limit: page_row_limit(props, path),
-            page_bits: (props.column_data_page_size_limit(path) as u64).saturating_mul(8),
+            page_bits: (props.column_data_page_bytes(path) as u64).saturating_mul(8),
         })
     }
 }

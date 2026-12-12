@@ -23,7 +23,7 @@ use super::input::{Borrowed, borrow, invalid, validity};
 use super::values::{
     PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows, valid_values,
 };
-use crate::properties::{EnabledStatistics, WriterProperties};
+use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::rle::RleBoolEncoder;
@@ -34,7 +34,7 @@ pub(crate) struct BoolEncoder {
     page_rows: usize,
     /// `None` for PLAIN.
     rle: Option<RleBoolEncoder>,
-    statistics: EnabledStatistics,
+    statistics: StatisticsLevel,
     header_statistics: bool,
     /// Whether the chunk has a false and a true value.
     chunk: Option<(bool, bool)>,
@@ -42,14 +42,14 @@ pub(crate) struct BoolEncoder {
 }
 
 impl BoolEncoder {
-    pub(crate) fn try_new(descr: &ColumnDescriptor, props: &WriterProperties) -> Result<Self> {
+    pub(crate) fn try_new(descr: &ColumnDescriptor, props: &WriteOptions) -> Result<Self> {
         let path = descr.path();
-        let statistics = props.statistics_enabled(path);
+        let statistics = props.column_statistics(path);
         let (rle, page_rows) = match fallback_encoding(descr, props) {
             Encoding::PLAIN => (None, plain_page_rows(props, path, 1)),
             Encoding::RLE => {
                 // Pages within the size limit even if every run is short
-                let limit = props.column_data_page_size_limit(path);
+                let limit = props.column_data_page_bytes(path);
                 let fits = (limit.saturating_sub(6) / 2).saturating_mul(8).max(1);
                 let rows = fits.min(page_row_limit(props, path));
                 (Some(RleBoolEncoder::new()), rows)
@@ -65,8 +65,8 @@ impl BoolEncoder {
             page_rows,
             rle,
             statistics,
-            header_statistics: statistics == EnabledStatistics::Page
-                && props.write_page_header_statistics(path),
+            header_statistics: statistics == StatisticsLevel::Page
+                && props.column_page_header_statistics(path),
             chunk: None,
             hashes: None,
         })
@@ -138,7 +138,7 @@ impl ValueEncoder for BoolEncoder {
             }
         }
 
-        let stats = (self.statistics != EnabledStatistics::None && valid > 0).then(|| {
+        let stats = (self.statistics != StatisticsLevel::None && valid > 0).then(|| {
             // The page has a false value unless all are true
             let (min, max) = (ones == valid, ones > 0);
             let (has_false, has_true) = self.chunk.unwrap_or((false, false));
@@ -206,7 +206,7 @@ impl ValueEncoder for BoolEncoder {
             }
         }
 
-        let stats = (self.statistics != EnabledStatistics::None && valid > 0).then(|| {
+        let stats = (self.statistics != StatisticsLevel::None && valid > 0).then(|| {
             let (min, max) = (ones == valid, ones > 0);
             let (has_false, has_true) = self.chunk.unwrap_or((false, false));
             self.chunk = Some((has_false || !min, has_true || max));

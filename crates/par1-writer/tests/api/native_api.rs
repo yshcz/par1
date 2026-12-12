@@ -1,7 +1,7 @@
 //! The native API of the writer, without `par1_compat`: the metadata that
 //! [`ParquetWriter`] and [`FileWriter`] return against what the footer decoder
 //! of `par1_format` reads from the file, and the options of
-//! [`ParquetWriterOptions`] and the files of [`FileWriter`] as `parquet` reads
+//! [`WriteOptions`] and the files of [`FileWriter`] as `parquet` reads
 //! them.
 
 use std::sync::Arc;
@@ -10,9 +10,9 @@ use arrow::array::*;
 use arrow::datatypes::*;
 use bytes::Bytes;
 use par1_arrow::writer::{
-    BloomFilterPosition, ColumnPath, Compression, EnabledStatistics, FileWriter, KeyValue,
-    LeafColumn, ParquetMetaData, ParquetWriter, ParquetWriterOptions, RowGroupMetaData,
-    SortingColumn, WriterProperties, WriterVersion, ZstdLevel,
+    BloomFilterOptions, BloomFilterPosition, ColumnOptions, ColumnPath, Compression,
+    DataPageVersion, FileWriter, KeyValue, LeafColumn, ParquetMetaData, ParquetWriter,
+    RowGroupMetaData, SortingColumn, StatisticsLevel, WriteOptions, ZstdLevel,
 };
 use par1_format::metadata::{MetadataOptions, read_footer, read_page_indexes};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
@@ -132,7 +132,7 @@ fn assert_metadata_matches(written: &ParquetMetaData, file: &[u8]) {
 /// page indexes and the bloom filters written at the end.
 fn without_tail_locations(
     row_groups: &[RowGroupMetaData],
-    props: &WriterProperties,
+    options: &WriteOptions,
 ) -> Vec<RowGroupMetaData> {
     let mut row_groups = row_groups.to_vec();
     for chunk in row_groups.iter_mut().flat_map(|rg| &mut rg.columns) {
@@ -140,7 +140,7 @@ fn without_tail_locations(
         chunk.column_index_length = None;
         chunk.offset_index_offset = None;
         chunk.offset_index_length = None;
-        if props.bloom_filter_position() == BloomFilterPosition::End {
+        if options.bloom_filter_position() == BloomFilterPosition::End {
             chunk.bloom_filter_offset = None;
             chunk.bloom_filter_length = None;
         }
@@ -165,10 +165,10 @@ fn assert_reads_back(file: Vec<u8>, batches: &[RecordBatch]) {
 /// [`ParquetWriter::flushed_row_groups`] while writing and after finishing, and
 /// what [`ParquetWriter::finish`] or (with `close`) [`ParquetWriter::close`]
 /// returns, against the file. Returns the file.
-fn write_and_check(batches: &[RecordBatch], props: &WriterProperties, close: bool) -> Vec<u8> {
+fn write_and_check(batches: &[RecordBatch], options: &WriteOptions, close: bool) -> Vec<u8> {
     let mut file = Vec::new();
     let mut writer =
-        ParquetWriter::try_new(&mut file, batches[0].schema(), Some(props.clone())).unwrap();
+        ParquetWriter::try_new_with(&mut file, batches[0].schema(), options.clone()).unwrap();
     let mut flushed = Vec::new();
     for batch in batches {
         writer.write(batch).unwrap();
@@ -187,7 +187,7 @@ fn write_and_check(batches: &[RecordBatch], props: &WriterProperties, close: boo
     assert_metadata_matches(&metadata, &file);
     let decoded = decode(&file);
     assert_eq!(decoded.num_row_groups(), metadata.num_row_groups());
-    let all = without_tail_locations(&decoded.row_groups, props);
+    let all = without_tail_locations(&decoded.row_groups, options);
     for (after, flushed) in flushed.iter().enumerate() {
         assert_eq!(
             flushed.as_slice(),
@@ -200,9 +200,9 @@ fn write_and_check(batches: &[RecordBatch], props: &WriterProperties, close: boo
 
 /// [`write_and_check`] with both ways of closing, which must write the same
 /// file, and the file read back by `parquet`.
-fn check(batches: &[RecordBatch], props: WriterProperties) {
-    let finished = write_and_check(batches, &props, false);
-    let closed = write_and_check(batches, &props, true);
+fn check(batches: &[RecordBatch], options: WriteOptions) {
+    let finished = write_and_check(batches, &options, false);
+    let closed = write_and_check(batches, &options, true);
     assert!(finished == closed, "finish and close wrote different files");
     assert_reads_back(closed, batches);
 }
@@ -210,73 +210,74 @@ fn check(batches: &[RecordBatch], props: WriterProperties) {
 #[test]
 fn flat_metadata_with_page_index() {
     let batches: Vec<_> = (0..4).map(|b| flat_batch(b * 700, 700)).collect();
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(1000))
-        .set_data_page_row_count_limit(300)
-        .build();
-    check(&batches, props);
+    let options = WriteOptions::new()
+        .with_max_row_group_rows(Some(1000))
+        .with_data_page_rows(300);
+    check(&batches, options);
 }
 
 #[test]
 fn flat_metadata_without_statistics_or_page_index() {
     let batches: Vec<_> = (0..3).map(|b| flat_batch(b * 900, 900)).collect();
-    let props = WriterProperties::builder()
-        .set_writer_version(WriterVersion::PARQUET_2_0)
-        .set_compression(Compression::SNAPPY)
-        .set_statistics_enabled(EnabledStatistics::None)
-        .set_offset_index_disabled(true)
-        .set_max_row_group_row_count(Some(1000))
-        .set_data_page_row_count_limit(250)
-        .build();
-    check(&batches, props);
+    let options = WriteOptions::new()
+        .with_data_page_version(DataPageVersion::V2)
+        .with_compression(Compression::SNAPPY)
+        .with_statistics(StatisticsLevel::None)
+        .with_offset_index(false)
+        .with_max_row_group_rows(Some(1000))
+        .with_data_page_rows(250);
+    check(&batches, options);
 }
 
 #[test]
 fn flat_metadata_with_bloom_filters_after_each_row_group() {
     let batches: Vec<_> = (0..3).map(|b| flat_batch(b * 800, 800)).collect();
-    let props = WriterProperties::builder()
-        .set_bloom_filter_enabled(true)
-        .set_bloom_filter_position(BloomFilterPosition::AfterRowGroup)
-        .set_column_dictionary_enabled("s".into(), false)
-        .set_column_statistics_enabled("f".into(), EnabledStatistics::Chunk)
-        .set_write_page_header_statistics(true)
-        .set_write_row_group_number_distinct_values(true)
-        .set_max_row_group_row_count(Some(700))
-        .build();
-    check(&batches, props);
+    let options = WriteOptions::new()
+        .with_bloom_filter(Some(BloomFilterOptions::new()))
+        .with_bloom_filter_position(BloomFilterPosition::AfterRowGroup)
+        .with_column("s", ColumnOptions::new().with_dictionary(false))
+        .with_column(
+            "f",
+            ColumnOptions::new().with_statistics(StatisticsLevel::Chunk),
+        )
+        .with_page_header_statistics(true)
+        .with_row_group_distinct_counts(true)
+        .with_max_row_group_rows(Some(700));
+    check(&batches, options);
 }
 
 #[test]
 fn nested_metadata_with_bloom_filters_at_end() {
     let batches: Vec<_> = (0..3).map(|b| nested_batch(b * 450, 450)).collect();
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
-        .set_statistics_enabled(EnabledStatistics::Chunk)
-        .set_bloom_filter_enabled(true)
-        .set_bloom_filter_position(BloomFilterPosition::End)
-        .set_key_value_metadata(Some(vec![KeyValue::new("k".to_string(), "v".to_string())]))
-        .set_sorting_columns(Some(vec![SortingColumn {
+    let options = WriteOptions::new()
+        .with_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
+        .with_statistics(StatisticsLevel::Chunk)
+        .with_bloom_filter(Some(BloomFilterOptions::new()))
+        .with_bloom_filter_position(BloomFilterPosition::End)
+        .with_key_value_metadata([KeyValue::new("k".to_string(), "v".to_string())])
+        .with_sorting_columns(vec![SortingColumn {
             column_idx: 0,
             descending: false,
             nulls_first: true,
-        }]))
-        .set_max_row_group_row_count(Some(400))
-        .set_data_page_row_count_limit(100)
-        .build();
-    check(&batches, props);
+        }])
+        .with_max_row_group_rows(Some(400))
+        .with_data_page_rows(100);
+    check(&batches, options);
 }
 
 #[test]
 fn nested_metadata_with_page_index() {
     let batches: Vec<_> = (0..2).map(|b| nested_batch(b * 600, 600)).collect();
-    let props = WriterProperties::builder()
-        .set_writer_version(WriterVersion::PARQUET_2_0)
-        .set_compression(Compression::LZ4_RAW)
-        .set_column_bloom_filter_enabled(ColumnPath::new(vec!["st".into(), "a".into()]), true)
-        .set_max_row_group_row_count(Some(500))
-        .set_data_page_row_count_limit(128)
-        .build();
-    check(&batches, props);
+    let options = WriteOptions::new()
+        .with_data_page_version(DataPageVersion::V2)
+        .with_compression(Compression::LZ4_RAW)
+        .with_column(
+            ColumnPath::new(vec!["st".into(), "a".into()]),
+            ColumnOptions::new().with_bloom_filter(Some(BloomFilterOptions::new())),
+        )
+        .with_max_row_group_rows(Some(500))
+        .with_data_page_rows(128);
+    check(&batches, options);
 }
 
 /// The metadata of the file `parquet` reads.
@@ -285,9 +286,8 @@ fn parquet_metadata(file: Vec<u8>) -> Arc<parquet::file::metadata::ParquetMetaDa
     Arc::clone(builder.metadata())
 }
 
-fn write_with_options(batch: &RecordBatch, options: ParquetWriterOptions) -> Vec<u8> {
-    let mut writer =
-        ParquetWriter::try_new_with_options(Vec::new(), batch.schema(), options).unwrap();
+fn write_with_options(batch: &RecordBatch, options: WriteOptions) -> Vec<u8> {
+    let mut writer = ParquetWriter::try_new_with(Vec::new(), batch.schema(), options).unwrap();
     writer.write(batch).unwrap();
     writer.into_inner().unwrap()
 }
@@ -302,10 +302,7 @@ fn has_arrow_schema(metadata: &parquet::file::metadata::ParquetMetaData) -> bool
 #[test]
 fn options_schema_root() {
     let batch = flat_batch(0, 100);
-    let file = write_with_options(
-        &batch,
-        ParquetWriterOptions::new().with_schema_root("custom_root".to_string()),
-    );
+    let file = write_with_options(&batch, WriteOptions::new().with_schema_root("custom_root"));
     let metadata = parquet_metadata(file.clone());
     let root = metadata.file_metadata().schema_descr().root_schema();
     assert_eq!(root.name(), "custom_root");
@@ -315,13 +312,10 @@ fn options_schema_root() {
 #[test]
 fn options_skip_arrow_metadata() {
     let batch = nested_batch(0, 100);
-    let with = write_with_options(&batch, ParquetWriterOptions::new());
+    let with = write_with_options(&batch, WriteOptions::new());
     assert!(has_arrow_schema(&parquet_metadata(with)));
 
-    let without = write_with_options(
-        &batch,
-        ParquetWriterOptions::new().with_skip_arrow_metadata(true),
-    );
+    let without = write_with_options(&batch, WriteOptions::new().with_embed_arrow_schema(false));
     assert!(!has_arrow_schema(&parquet_metadata(without.clone())));
     assert_reads_back(without, &[batch]);
 }
@@ -358,9 +352,9 @@ fn options_parquet_schema() {
 
     let file = write_with_options(
         &batch,
-        ParquetWriterOptions::new()
+        WriteOptions::new()
             .with_parquet_schema(schema.clone())
-            .with_skip_arrow_metadata(true),
+            .with_embed_arrow_schema(false),
     );
 
     // The file holds the given schema, as both decoders read it.
@@ -417,13 +411,12 @@ fn options_parquet_schema() {
 fn file_writer_with_encoders_on_threads() {
     let batches = [nested_batch(0, 700), nested_batch(700, 300)];
     let schema = batches[0].schema();
-    let props = WriterProperties::builder()
-        .set_bloom_filter_enabled(true)
-        .set_data_page_row_count_limit(200)
-        .build();
+    let options = WriteOptions::new()
+        .with_bloom_filter(Some(BloomFilterOptions::new()))
+        .with_data_page_rows(200);
 
     let mut file = Vec::new();
-    let mut writer = FileWriter::try_new(&mut file, Arc::clone(&schema), Some(props)).unwrap();
+    let mut writer = FileWriter::try_new_with(&mut file, Arc::clone(&schema), options).unwrap();
     let mut encoders = writer.column_encoders().unwrap();
 
     for batch in &batches {

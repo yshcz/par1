@@ -17,7 +17,7 @@ use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use super::page::{REFER_VALUES, REFERRED_PAGES};
-use crate::properties::{WriterProperties, WriterVersion};
+use crate::options::{DataPageVersion, WriteOptions};
 use crate::{Encoding, FileWriter, ParquetWriter, test_input};
 
 struct Rng(u64);
@@ -151,14 +151,14 @@ struct Observed {
 /// pages that referred to input values.
 fn write(
     batches: &[RecordBatch],
-    props: &WriterProperties,
+    options: &WriteOptions,
     refer: bool,
 ) -> (Bytes, Vec<Observed>, usize) {
     REFER_VALUES.set(refer);
     REFERRED_PAGES.set(0);
     let schema = batches[0].schema();
     let mut writer =
-        ParquetWriter::try_new(Vec::new(), test_input::schema(&schema), Some(props.clone()))
+        ParquetWriter::try_new_with(Vec::new(), test_input::schema(&schema), options.clone())
             .unwrap();
     let mut observed = vec![];
 
@@ -185,46 +185,44 @@ fn files_and_estimates_are_those_of_copied_values() {
     let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     let mut configs = vec![];
 
-    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
         for checksum in [false, true] {
             let base = || {
-                WriterProperties::builder()
-                    .set_writer_version(version)
-                    .set_page_checksum_enabled(checksum)
+                WriteOptions::new()
+                    .with_data_page_version(version)
+                    .with_page_checksums(checksum)
             };
-            configs.push(base().build());
-            configs.push(base().set_encoding(Encoding::PLAIN).build());
-            configs.push(base().set_max_row_group_row_count(Some(70_000)).build());
+            configs.push(base());
+            configs.push(base().with_encoding(Encoding::PLAIN));
+            configs.push(base().with_max_row_group_rows(Some(70_000)));
             configs.push(
                 base()
-                    .set_max_row_group_row_count(None)
-                    .set_max_row_group_bytes(Some(8 << 20))
-                    .set_dictionary_enabled(false)
-                    .set_encoding(Encoding::PLAIN)
-                    .build(),
+                    .with_max_row_group_rows(None)
+                    .with_max_row_group_bytes(Some(8 << 20))
+                    .with_dictionary(false)
+                    .with_encoding(Encoding::PLAIN),
             );
             // Boolean pages reach the size that is referred to.
             configs.push(
                 base()
-                    .set_data_page_row_count_limit(300_000)
-                    .set_data_page_size_limit(4 << 20)
-                    .set_dictionary_enabled(false)
-                    .build(),
+                    .with_data_page_rows(300_000)
+                    .with_data_page_bytes(4 << 20)
+                    .with_dictionary(false),
             );
         }
     }
 
-    for props in &configs {
+    for options in &configs {
         let ctx = format!(
             "{:?} checksum {} rows {:?} bytes {:?} page rows {}",
-            props.writer_version(),
-            props.page_checksum_enabled(),
-            props.max_row_group_row_count(),
-            props.max_row_group_bytes(),
-            props.data_page_row_count_limit(),
+            options.data_page_version(),
+            options.page_checksums(),
+            options.max_row_group_rows(),
+            options.max_row_group_bytes(),
+            options.data_page_rows(),
         );
-        let (copied, copied_observed, none) = write(&batches, props, false);
-        let (file, observed, referred) = write(&batches, props, true);
+        let (copied, copied_observed, none) = write(&batches, options, false);
+        let (file, observed, referred) = write(&batches, options, true);
         assert_eq!(none, 0, "{ctx}");
         assert!(referred > 0, "{ctx}");
         assert!(file == copied, "{ctx}");
@@ -247,11 +245,10 @@ fn int64_batch(array: Int64Array) -> RecordBatch {
 }
 
 /// Uncompressed, `PLAIN` pages of 20,000 rows.
-fn plain_props() -> WriterProperties {
-    WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_max_row_group_row_count(Some(60_000))
-        .build()
+fn plain_options() -> WriteOptions {
+    WriteOptions::new()
+        .with_dictionary(false)
+        .with_max_row_group_rows(Some(60_000))
 }
 
 #[test]
@@ -259,10 +256,10 @@ fn input_is_released_when_its_row_group_is_written() {
     let array = Int64Array::from_iter_values((0..100_000).map(|i| i * 7919));
     let buffer = array.values().inner().clone();
     let batch = int64_batch(array);
-    let mut writer = ParquetWriter::try_new(
+    let mut writer = ParquetWriter::try_new_with(
         Vec::new(),
         test_input::schema(&batch.schema()),
-        Some(plain_props()),
+        plain_options(),
     )
     .unwrap();
     assert_eq!(buffer.strong_count(), 2);
@@ -284,10 +281,10 @@ fn chunks_keep_their_input_until_recycled_or_dropped() {
     let array = Int64Array::from_iter_values((0..50_000).map(|i| i * 31));
     let buffer = array.values().inner().clone();
     let batch = int64_batch(array);
-    let mut writer = FileWriter::try_new(
+    let mut writer = FileWriter::try_new_with(
         Vec::new(),
         test_input::schema(&batch.schema()),
-        Some(plain_props()),
+        plain_options(),
     )
     .unwrap();
     let mut encoders = writer.column_encoders().unwrap();
@@ -323,11 +320,9 @@ fn small_slices_of_large_arrays_are_copied() {
 
     for (offset, len, referred) in [(0, 100_000, false), (10, 200_000, true)] {
         let batch = int64_batch(array.slice(offset, len));
-        let props = WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .build();
+        let options = WriteOptions::new().with_dictionary(false);
         let mut writer =
-            ParquetWriter::try_new(Vec::new(), test_input::schema(&batch.schema()), Some(props))
+            ParquetWriter::try_new_with(Vec::new(), test_input::schema(&batch.schema()), options)
                 .unwrap();
         writer.write(&test_input::batch(&batch)).unwrap();
         drop(batch);
@@ -343,11 +338,10 @@ fn boolean_pages_are_referred_from_byte_boundaries() {
     let array: BooleanArray = (0..1_000_000).map(|i| Some(i % 3 == 0)).collect();
     let buffer = array.values().inner().clone();
     let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, false)]));
-    let props = WriterProperties::builder()
-        .set_data_page_row_count_limit(300_000)
-        .set_data_page_size_limit(4 << 20)
-        .set_dictionary_enabled(false)
-        .build();
+    let options = WriteOptions::new()
+        .with_data_page_rows(300_000)
+        .with_data_page_bytes(4 << 20)
+        .with_dictionary(false);
 
     // At offset 4, no page starts at a byte of the buffer; 300,000 values
     // cover less than half of it.
@@ -355,7 +349,7 @@ fn boolean_pages_are_referred_from_byte_boundaries() {
         let column = Arc::new(array.slice(offset, len));
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap();
         let mut writer =
-            ParquetWriter::try_new(Vec::new(), test_input::schema(&schema), Some(props.clone()))
+            ParquetWriter::try_new_with(Vec::new(), test_input::schema(&schema), options.clone())
                 .unwrap();
         writer.write(&test_input::batch(&batch)).unwrap();
         drop(batch);
@@ -397,10 +391,10 @@ impl Write for Limited {
 fn fail_after(batches: &[RecordBatch], limit: usize, refer: bool) -> (Vec<bool>, usize, Vec<u8>) {
     REFER_VALUES.set(refer);
     let sink = Limited { out: vec![], limit };
-    let mut writer = ParquetWriter::try_new(
+    let mut writer = ParquetWriter::try_new_with(
         sink,
         test_input::schema(&batches[0].schema()),
-        Some(plain_props()),
+        plain_options(),
     )
     .unwrap();
     let mut results: Vec<bool> = batches
@@ -419,7 +413,7 @@ fn fail_after(batches: &[RecordBatch], limit: usize, refer: bool) -> (Vec<bool>,
 fn failing_sinks_end_as_with_copied_values() {
     let schema = schema();
     let batches = &batches(&schema)[..8];
-    let (file, _, _) = write(batches, &plain_props(), true);
+    let (file, _, _) = write(batches, &plain_options(), true);
 
     for limit in (0..file.len())
         .step_by(file.len() / 23)
@@ -440,12 +434,9 @@ fn failing_sinks_end_as_with_copied_values() {
         out: vec![],
         limit: 1000,
     };
-    let mut writer = FileWriter::try_new(
-        sink,
-        test_input::schema(&batch.schema()),
-        Some(plain_props()),
-    )
-    .unwrap();
+    let mut writer =
+        FileWriter::try_new_with(sink, test_input::schema(&batch.schema()), plain_options())
+            .unwrap();
     let mut encoders = writer.column_encoders().unwrap();
     let field = batch.schema().field(0).clone();
     let leaves = test_input::leaves(&field, batch.column(0));

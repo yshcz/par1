@@ -197,10 +197,9 @@ fn arrow_rs_file(
 /// `batch` written by the par1 writer.
 fn par1_file(batch: &RecordBatch) -> Bytes {
     let mut out = Vec::new();
-    let mut writer =
-        par1_arrow::writer::ParquetWriter::try_new(&mut out, batch.schema(), None).unwrap();
+    let mut writer = par1_arrow::writer::ParquetWriter::try_new(&mut out, batch.schema()).unwrap();
     writer.write(batch).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(out)
 }
 
@@ -1121,7 +1120,7 @@ fn projections_resolve_like_projection_masks() {
 /// - col 1 (`tag`): small bloom filter (bitset <= 64 bytes, fits in 256B probe)
 /// - col 2 (`plain`): no bloom filter
 fn bloom_test_file(position: par1_arrow::writer::BloomFilterPosition) -> Bytes {
-    use par1_arrow::writer::{BloomFilterProperties, ParquetWriter, WriterProperties};
+    use par1_arrow::writer::{BloomFilterOptions, ColumnOptions, ParquetWriter, WriteOptions};
     use par1_format::schema::ColumnPath;
 
     let schema = Arc::new(Schema::new(vec![
@@ -1129,29 +1128,23 @@ fn bloom_test_file(position: par1_arrow::writer::BloomFilterPosition) -> Bytes {
         Field::new("tag", DataType::Utf8, false),
         Field::new("plain", DataType::Int64, false),
     ]));
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(500))
-        .set_bloom_filter_position(position)
-        .set_column_bloom_filter_properties(
+    let options = WriteOptions::new()
+        .with_max_row_group_rows(Some(500))
+        .with_bloom_filter_position(position)
+        .with_column(
             ColumnPath::from("id"),
-            BloomFilterProperties::builder()
-                .with_fpp(0.001)
-                .with_max_ndv(500)
-                .try_build()
-                .unwrap(),
+            ColumnOptions::new().with_bloom_filter(Some(
+                BloomFilterOptions::new().with_fpp(0.001).with_ndv(500),
+            )),
         )
-        .set_column_bloom_filter_properties(
+        .with_column(
             ColumnPath::from("tag"),
-            BloomFilterProperties::builder()
-                .with_fpp(0.05)
-                .with_max_ndv(8)
-                .try_build()
-                .unwrap(),
-        )
-        .build();
+            ColumnOptions::new()
+                .with_bloom_filter(Some(BloomFilterOptions::new().with_fpp(0.05).with_ndv(8))),
+        );
 
     let mut out = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), options).unwrap();
     for rg in 0..2i64 {
         let base = rg * 10_000;
         let ids: Int64Array = (0..500).map(|i| base + i).collect();
@@ -1166,7 +1159,7 @@ fn bloom_test_file(position: par1_arrow::writer::BloomFilterPosition) -> Bytes {
         .unwrap();
         writer.write(&batch).unwrap();
     }
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(out)
 }
 
@@ -1422,7 +1415,7 @@ fn bloom_loader_clamps_header_probe_near_eof() {
 #[test]
 fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
     use par1_arrow::writer::{
-        BloomFilterPosition, BloomFilterProperties, ParquetWriter, WriterProperties,
+        BloomFilterOptions, BloomFilterPosition, ParquetWriter, WriteOptions,
     };
     use par1_format::bloom_filter::{BITSET_MAX_LENGTH, BloomFilterHeader};
 
@@ -1432,18 +1425,13 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
         .map(|i| Field::new(format!("c{i}"), DataType::Int64, false))
         .collect();
     let schema = Arc::new(Schema::new(fields));
-    let props = WriterProperties::builder()
-        .set_bloom_filter_position(BloomFilterPosition::End)
-        .set_bloom_filter_properties(
-            BloomFilterProperties::builder()
-                .with_fpp(0.001)
-                .with_max_ndv(500)
-                .try_build()
-                .unwrap(),
-        )
-        .build();
+    let options = WriteOptions::new()
+        .with_bloom_filter_position(BloomFilterPosition::End)
+        .with_bloom_filter(Some(
+            BloomFilterOptions::new().with_fpp(0.001).with_ndv(500),
+        ));
     let mut out = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), options).unwrap();
     let cols: Vec<ArrayRef> = (0..num_cols)
         .map(|c| {
             let arr: Int64Array = (0..500).map(|i| (c as i64) * 10_000 + i).collect();
@@ -1453,7 +1441,7 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
     writer
         .write(&RecordBatch::try_new(Arc::clone(&schema), cols).unwrap())
         .unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
 
     // Parse the real footer first, then append synthetic corrupt payloads.
     let base_meta =
@@ -1628,7 +1616,7 @@ fn check_bloom_filter_matches_par1_writer_across_types_and_signed_zero() {
     use arrow_array::types::{ArrowPrimitiveType, Float16Type};
     use arrow_array::{FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array};
     use par1_arrow::writer::{
-        BloomFilterPosition, BloomFilterProperties, ParquetWriter, WriterProperties,
+        BloomFilterOptions, BloomFilterPosition, ColumnOptions, ParquetWriter, WriteOptions,
     };
     use par1_format::schema::ColumnPath;
     type F16 = <Float16Type as ArrowPrimitiveType>::Native;
@@ -1642,21 +1630,37 @@ fn check_bloom_filter_matches_par1_writer_across_types_and_signed_zero() {
         Field::new("s", DataType::Utf8, false),
         Field::new("flba", DataType::FixedSizeBinary(4), false),
     ]));
-    let bf = BloomFilterProperties::builder()
-        .with_fpp(0.001)
-        .with_max_ndv(16)
-        .try_build()
-        .unwrap();
-    let props = WriterProperties::builder()
-        .set_bloom_filter_position(BloomFilterPosition::End)
-        .set_column_bloom_filter_properties(ColumnPath::from("i32"), bf.clone())
-        .set_column_bloom_filter_properties(ColumnPath::from("i64"), bf.clone())
-        .set_column_bloom_filter_properties(ColumnPath::from("f32"), bf.clone())
-        .set_column_bloom_filter_properties(ColumnPath::from("f64"), bf.clone())
-        .set_column_bloom_filter_properties(ColumnPath::from("f16"), bf.clone())
-        .set_column_bloom_filter_properties(ColumnPath::from("s"), bf.clone())
-        .set_column_bloom_filter_properties(ColumnPath::from("flba"), bf)
-        .build();
+    let bf = BloomFilterOptions::new().with_fpp(0.001).with_ndv(16);
+    let options = WriteOptions::new()
+        .with_bloom_filter_position(BloomFilterPosition::End)
+        .with_column(
+            ColumnPath::from("i32"),
+            ColumnOptions::new().with_bloom_filter(Some(bf)),
+        )
+        .with_column(
+            ColumnPath::from("i64"),
+            ColumnOptions::new().with_bloom_filter(Some(bf)),
+        )
+        .with_column(
+            ColumnPath::from("f32"),
+            ColumnOptions::new().with_bloom_filter(Some(bf)),
+        )
+        .with_column(
+            ColumnPath::from("f64"),
+            ColumnOptions::new().with_bloom_filter(Some(bf)),
+        )
+        .with_column(
+            ColumnPath::from("f16"),
+            ColumnOptions::new().with_bloom_filter(Some(bf)),
+        )
+        .with_column(
+            ColumnPath::from("s"),
+            ColumnOptions::new().with_bloom_filter(Some(bf)),
+        )
+        .with_column(
+            ColumnPath::from("flba"),
+            ColumnOptions::new().with_bloom_filter(Some(bf)),
+        );
 
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -1678,9 +1682,9 @@ fn check_bloom_filter_matches_par1_writer_across_types_and_signed_zero() {
     .unwrap();
 
     let mut out = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), options).unwrap();
     writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
 
     let file = Bytes::from(out);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
