@@ -66,7 +66,8 @@ impl ColumnCloseResult {
 pub const DIRECT_WRITE_MIN: usize = 32 << 10;
 
 /// Capacity of the buffer that gathers short writes.
-const GATHER_CAPACITY: usize = 64 << 10;
+#[doc(hidden)]
+pub const GATHER_CAPACITY: usize = 64 << 10;
 
 /// Where in the file bloom filters are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,8 +124,16 @@ pub struct FramerOptions {
 /// is unknown, and the file is incomplete. The accessors
 /// ([`Self::inner`], [`Self::bytes_written`], [`Self::flushed_row_groups`]
 /// and the like) answer in every state.
-pub struct FileFramer<W: Write> {
+pub struct FileFramer<W> {
     sink: Gather<W>,
+    core: FramerCore,
+    scratch: Vec<u8>,
+}
+
+/// Pure, I/O-free Parquet file framing state machine shared by sync
+/// [`FileFramer`] and async file writers.
+#[doc(hidden)]
+pub struct FramerCore {
     offset: u64,
     descr: Arc<SchemaDescriptor>,
     options: FramerOptions,
@@ -138,35 +147,21 @@ pub struct FileFramer<W: Write> {
     kv_metadata: Vec<KeyValue>,
     open: Option<OpenRowGroup>,
     state: State,
-    scratch: Vec<u8>,
 }
 
-/// Where a writer is in writing its file; whether a row group is open is
-/// tracked apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State {
-    /// Accepting row groups and column chunks.
-    Open,
-    /// The footer was written.
-    Finished,
-    /// An error left the file incomplete.
-    Failed,
+/// Tail metadata assembled by [`FramerCore::prepare_tail`] and finalized by
+/// [`FramerCore::commit_finish`] once the serialized bytes reach the sink.
+#[doc(hidden)]
+pub struct PendingTail {
+    file_metadata: FileMetaData,
+    num_columns: usize,
+    column_indexes: Vec<Option<ColumnIndex>>,
+    offset_indexes: Option<Vec<Option<OffsetIndex>>>,
 }
 
-impl State {
-    /// The error of a call that writes, unless the state is [`Self::Open`].
-    pub fn check_open(self) -> Result<()> {
-        match self {
-            Self::Open => Ok(()),
-            Self::Finished => Err(general("the file was finished already")),
-            Self::Failed => Err(general("an earlier error left the file incomplete")),
-        }
-    }
-}
-
-impl<W: Write> std::fmt::Debug for FileFramer<W> {
+impl std::fmt::Debug for FramerCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FileFramer")
+        f.debug_struct("FramerCore")
             .field("offset", &self.offset)
             .field("row_groups", &self.flushed_row_groups().len())
             .field("open", &self.open.is_some())
@@ -175,26 +170,10 @@ impl<W: Write> std::fmt::Debug for FileFramer<W> {
     }
 }
 
-struct OpenRowGroup {
-    ordinal: Option<i16>,
-    file_offset: i64,
-    rows: Option<u64>,
-    uncompressed_bytes: i64,
-    columns: Vec<ColumnChunkMetaData>,
-    bloom_filters: Vec<Option<Sbbf>>,
-    column_indexes: Vec<Option<ColumnIndex>>,
-    offset_indexes: Vec<Option<OffsetIndex>>,
-}
-
-impl<W: Write> FileFramer<W> {
-    /// Creates a writer of a file with schema `descr` and `options` to `sink`
-    /// and writes the leading magic.
-    pub fn try_new(sink: W, descr: Arc<SchemaDescriptor>, options: FramerOptions) -> Result<Self> {
-        let mut sink = Gather::new(sink);
-        sink.write_all(PARQUET_MAGIC)?;
-
-        Ok(Self {
-            sink,
+impl FramerCore {
+    /// Creates framing state initialized right after the leading `PAR1` magic.
+    pub fn new(descr: Arc<SchemaDescriptor>, options: FramerOptions) -> Self {
+        Self {
             offset: PARQUET_MAGIC.len() as u64,
             descr,
             options,
@@ -206,8 +185,7 @@ impl<W: Write> FileFramer<W> {
             kv_metadata: Vec::new(),
             open: None,
             state: State::Open,
-            scratch: Vec::new(),
-        })
+        }
     }
 
     /// The schema of the file.
@@ -220,8 +198,7 @@ impl<W: Write> FileFramer<W> {
         &self.options
     }
 
-    /// Bytes of the file so far, including gathered bytes not yet passed to
-    /// the sink.
+    /// Bytes of the file framed so far.
     pub fn bytes_written(&self) -> u64 {
         self.offset
     }
@@ -234,76 +211,56 @@ impl<W: Write> FileFramer<W> {
         }
     }
 
-    /// The sink, which may not have received the gathered bytes yet.
-    pub fn inner(&self) -> &W {
-        &self.sink.inner
-    }
-
-    /// The sink. Writing to it directly corrupts the file; see
-    /// [`Self::write_all`].
-    pub fn inner_mut(&mut self) -> &mut W {
-        &mut self.sink.inner
-    }
-
-    /// Writes `buf` to the file at the current offset, which must be between
-    /// row groups. Readers skip such bytes.
-    pub fn write_all(&mut self, buf: &[u8]) -> Result<()> {
-        self.check_writable()?;
-
-        if self.open.is_some() {
-            return Err(general("cannot write bytes into an open row group"));
-        }
-
-        let result = self.write(buf);
-        self.fail_on_err(result)
-    }
-
-    /// Passes the gathered bytes to the sink and flushes it.
-    pub fn flush(&mut self) -> std::io::Result<()> {
-        if self.state == State::Failed || self.sink.failed {
-            return Err(std::io::Error::other(
-                "an earlier error left the file incomplete",
-            ));
-        }
-
-        let result = self.sink.drain().and_then(|()| self.sink.flush());
-
-        if result.is_err() {
-            self.state = State::Failed;
-        }
-
-        result
-    }
-
-    /// The state of the file.
+    /// The current state of the file.
     pub fn state(&self) -> State {
-        match self.sink.failed {
-            true => State::Failed,
-            false => self.state,
-        }
+        self.state
     }
 
-    /// Makes the state [`State::Failed`] if `result` is an error.
-    fn fail_on_err<T>(&mut self, result: Result<T>) -> Result<T> {
-        if result.is_err() {
-            self.state = State::Failed;
-        }
-        result
+    /// Marks the file as [`State::Failed`].
+    pub fn set_failed(&mut self) {
+        self.state = State::Failed;
     }
 
-    /// Adds a key-value pair to the footer, after those of the
-    /// [`FramerOptions`].
-    /// Ignored once the footer was written or an error left the file
-    /// incomplete.
+    /// Restores the file state to [`State::Open`].
+    pub fn set_open(&mut self) {
+        self.state = State::Open;
+    }
+
+    /// Returns whether a row group is currently open.
+    pub fn has_open_row_group(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Number of column chunks recorded in the currently open row group, or `0`
+    /// if no row group is open.
+    pub fn open_row_group_columns(&self) -> usize {
+        self.open.as_ref().map_or(0, |rg| rg.columns.len())
+    }
+
+    /// Adds a key-value pair to the footer while the file is [`State::Open`].
     pub fn append_key_value_metadata(&mut self, kv: KeyValue) {
-        if self.state() == State::Open {
+        if self.state == State::Open {
             self.kv_metadata.push(kv);
         }
     }
 
+    /// Verifies that raw skipped bytes can be written at the current offset.
+    pub fn check_write_raw(&self) -> Result<()> {
+        self.state.check_open()?;
+        if self.open.is_some() {
+            return Err(general("cannot write bytes into an open row group"));
+        }
+        Ok(())
+    }
+
+    /// Advances the file byte offset after writing raw bytes.
+    pub fn advance_offset(&mut self, len: u64) {
+        self.offset += len;
+    }
+
     /// Starts the next row group.
     pub fn start_row_group(&mut self) -> Result<()> {
-        self.check_writable()?;
+        self.state.check_open()?;
 
         if self.open.is_some() {
             return Err(general("Previous row group was not closed"));
@@ -331,64 +288,18 @@ impl<W: Write> FileFramer<W> {
         Ok(())
     }
 
-    /// Appends the next column chunk of the open row group.
-    ///
-    /// `buffers` hold the chunk bytes in file order (e.g. the dictionary page,
-    /// then the data pages) and together must be exactly the
-    /// `compressed_size` bytes that start at the chunk's first page offset.
-    /// The offsets in `close` are relative to the buffer that holds the whole
-    /// chunk, as for `SerializedRowGroupWriter::append_column`; they are
-    /// rebased to file offsets here. `close.column_descr` must equal the
-    /// leaf of the schema at the chunk's position in the row group.
-    ///
-    /// On an error from validation the row group is left unchanged.
-    pub fn append_chunk(&mut self, buffers: &[&[u8]], close: ColumnCloseResult) -> Result<()> {
-        let write_length: u64 = buffers.iter().map(|b| b.len() as u64).sum();
-        let shift = self.check_chunk(write_length, &close)?;
-        let result = self.append_checked(buffers, write_length, shift, close);
-        self.fail_on_err(result)
+    /// Drops the currently open row group if no column chunks were appended to
+    /// it yet, leaving the file [`State::Open`].
+    pub fn abort_empty_row_group(&mut self) {
+        if self.open.as_ref().is_some_and(|rg| rg.columns.is_empty()) {
+            self.open = None;
+        }
     }
 
-    /// [`Self::append_chunk`] after the checks, given the shift from chunk
-    /// offsets to file offsets.
-    fn append_checked(
-        &mut self,
-        buffers: &[&[u8]],
-        write_length: u64,
-        shift: i64,
-        close: ColumnCloseResult,
-    ) -> Result<()> {
-        for buffer in buffers {
-            self.sink.write_all(buffer)?;
-        }
-
-        self.offset += write_length;
-
-        let mut close = close;
-        rebase(&mut close.metadata, shift)?;
-
-        if let Some(index) = close.offset_index.as_mut() {
-            index.shift_offsets(shift)?;
-        }
-
-        let open = self.open.as_mut().expect("checked above");
-        open.rows = Some(close.rows_written);
-        open.uncompressed_bytes = open
-            .uncompressed_bytes
-            .wrapping_add(close.metadata.total_uncompressed_size);
-        open.columns.push(close.metadata);
-        open.bloom_filters.push(close.bloom_filter);
-        open.column_indexes.push(close.column_index);
-        open.offset_indexes.push(close.offset_index);
-
-        Ok(())
-    }
-
-    /// Returns the error [`Self::append_chunk`] returns from validation for a
-    /// chunk of `write_length` bytes, or else the shift from chunk offsets to
-    /// file offsets.
+    /// Validates a column chunk of `write_length` bytes and returns the offset
+    /// shift from chunk-relative offsets to file offsets.
     pub fn check_chunk(&self, write_length: u64, close: &ColumnCloseResult) -> Result<i64> {
-        self.check_writable()?;
+        self.state.check_open()?;
         let write_offset = self.offset;
         let open = self
             .open
@@ -433,10 +344,37 @@ impl<W: Write> FileFramer<W> {
         Ok(to_i64(write_offset)? - src_offset)
     }
 
-    /// Closes the open row group, which must have a chunk for every column.
-    /// Afterwards every byte of the row group has been passed to the sink.
-    pub fn close_row_group(&mut self) -> Result<()> {
-        self.check_writable()?;
+    /// Records a validated chunk whose bytes have been handed to the sink.
+    pub fn record_chunk(
+        &mut self,
+        write_length: u64,
+        shift: i64,
+        mut close: ColumnCloseResult,
+    ) -> Result<()> {
+        self.offset += write_length;
+
+        rebase(&mut close.metadata, shift)?;
+
+        if let Some(index) = close.offset_index.as_mut() {
+            index.shift_offsets(shift)?;
+        }
+
+        let open = self.open.as_mut().expect("checked above");
+        open.rows = Some(close.rows_written);
+        open.uncompressed_bytes = open
+            .uncompressed_bytes
+            .wrapping_add(close.metadata.total_uncompressed_size);
+        open.columns.push(close.metadata);
+        open.bloom_filters.push(close.bloom_filter);
+        open.column_indexes.push(close.column_index);
+        open.offset_indexes.push(close.offset_index);
+
+        Ok(())
+    }
+
+    /// Checks that the open row group is ready to close.
+    pub fn check_close_row_group(&self) -> Result<()> {
+        self.state.check_open()?;
         let open = self
             .open
             .as_ref()
@@ -449,13 +387,13 @@ impl<W: Write> FileFramer<W> {
                 open.columns.len()
             )));
         }
-
-        let result = self.close_checked();
-        self.fail_on_err(result)
+        Ok(())
     }
 
-    /// [`Self::close_row_group`] after the checks.
-    fn close_checked(&mut self) -> Result<()> {
+    /// Closes the validated open row group and appends any `AfterRowGroup`
+    /// bloom filters to `out`, leaving `self.offset` updated only after caller
+    /// writes `out` (call [`Self::advance_offset`] with `out.len() as u64`).
+    pub fn close_row_group_into(&mut self, out: &mut Vec<u8>) -> Result<()> {
         let open = self.open.take().expect("checked by the caller");
         let row_group = RowGroupMetaData {
             columns: open.columns,
@@ -470,63 +408,34 @@ impl<W: Write> FileFramer<W> {
         self.offset_indexes.extend(open.offset_indexes);
         self.row_groups.push(row_group);
 
+        let origin = out.len();
         if self.options.bloom_filter_position == BloomFilterPosition::AfterRowGroup {
-            self.write_bloom_filters(self.row_groups.len() - 1)?;
+            self.encode_bloom_filters(self.row_groups.len() - 1, origin, out)?;
         }
-
-        self.sink.drain()?;
 
         Ok(())
     }
 
-    /// Writes the remaining bloom filters, the page indexes and the footer,
-    /// flushes the sink, and returns the file metadata. Afterwards the state
-    /// is *Finished*, or *Failed* if this returns an error other than for a
-    /// row group still open.
-    pub fn finish(&mut self) -> Result<ParquetMetaData> {
-        self.check_writable()?;
-
+    /// Checks that the file is ready to finish (open and no open row group).
+    pub fn check_finish(&self) -> Result<()> {
+        self.state.check_open()?;
         if self.open.is_some() {
             return Err(general("Previous row group was not closed"));
         }
-
-        let result = self.write_tail();
-        self.state = match result {
-            Ok(_) => State::Finished,
-            Err(_) => {
-                self.forget_tail_locations();
-                State::Failed
-            }
-        };
-
-        result
+        Ok(())
     }
 
-    /// Clears the locations that a failed [`Self::finish`] recorded in the
-    /// row groups, for bytes that may not have reached the sink: the page
-    /// indexes and the bloom filters written at the end. Every other bloom
-    /// filter was written when its row group closed, and none of the
-    /// locations is set before `finish`.
-    fn forget_tail_locations(&mut self) {
-        let bloom_filters_at_end = self.options.bloom_filter_position == BloomFilterPosition::End;
-
-        for chunk in self.row_groups.iter_mut().flat_map(|rg| &mut rg.columns) {
-            chunk.column_index_offset = None;
-            chunk.column_index_length = None;
-            chunk.offset_index_offset = None;
-            chunk.offset_index_length = None;
-
-            if bloom_filters_at_end {
-                chunk.bloom_filter_offset = None;
-                chunk.bloom_filter_length = None;
-            }
-        }
-    }
-
-    /// [`Self::finish`] after the checks.
-    fn write_tail(&mut self) -> Result<ParquetMetaData> {
+    /// Encodes all remaining bloom filters, column indexes, offset indexes, and
+    /// the Thrift footer into `out`.
+    ///
+    /// On success, the caller writes `out` to the sink, calls
+    /// [`Self::advance_offset`] with `out.len() as u64`, flushes/completes the
+    /// sink, and finishes with [`Self::commit_finish`]. On any error while
+    /// preparing or writing the tail, call [`Self::fail_finish`].
+    pub fn prepare_tail(&mut self, out: &mut Vec<u8>) -> Result<PendingTail> {
+        let initial_len = out.len();
         for row_group in 0..self.row_groups.len() {
-            self.write_bloom_filters(row_group)?;
+            self.encode_bloom_filters(row_group, initial_len, out)?;
         }
 
         let key_value_metadata = match &self.options.key_value_metadata {
@@ -557,45 +466,79 @@ impl<W: Write> FileFramer<W> {
             true => None,
             false => Some(std::mem::take(&mut self.offset_indexes)),
         };
-        let mut out = std::mem::take(&mut self.scratch);
-        out.clear();
-        let result = self
-            .encode_tail(
-                &mut out,
-                &file_metadata,
-                &column_indexes,
-                offset_indexes.as_deref(),
-            )
-            .and_then(|()| self.write(&out));
-        self.scratch = out;
-        result?;
-        self.sink.drain()?;
-        self.sink.flush()?;
+        let tail_base = self.offset + (out.len() - initial_len) as u64;
+        self.encode_tail(
+            tail_base,
+            out,
+            &file_metadata,
+            &column_indexes,
+            offset_indexes.as_deref(),
+        )?;
 
-        let row_groups: Arc<[RowGroupMetaData]> = std::mem::take(&mut self.row_groups).into();
-        self.finished_row_groups = Some(Arc::clone(&row_groups));
-
-        Ok(ParquetMetaData {
+        Ok(PendingTail {
             file_metadata,
-            row_groups,
-            column_index: PageIndexes::from_flat(num_columns, column_indexes).map(Arc::new),
-            offset_index: offset_indexes
-                .and_then(|v| PageIndexes::from_flat(num_columns, v))
-                .map(Arc::new),
+            num_columns,
+            column_indexes,
+            offset_indexes,
         })
     }
 
-    /// Appends to `out`, which is to be written at the current offset, the
-    /// present column indexes, the present offset indexes unless `None`, and
-    /// the footer, which records where the indexes are.
+    /// Commits a finished tail after all bytes reached the sink and flushed.
+    pub fn commit_finish(&mut self, pending: PendingTail) -> ParquetMetaData {
+        let row_groups: Arc<[RowGroupMetaData]> = std::mem::take(&mut self.row_groups).into();
+        self.finished_row_groups = Some(Arc::clone(&row_groups));
+        self.state = State::Finished;
+
+        ParquetMetaData {
+            file_metadata: pending.file_metadata,
+            row_groups,
+            column_index: PageIndexes::from_flat(pending.num_columns, pending.column_indexes)
+                .map(Arc::new),
+            offset_index: pending
+                .offset_indexes
+                .and_then(|v| PageIndexes::from_flat(pending.num_columns, v))
+                .map(Arc::new),
+        }
+    }
+
+    /// Clears recorded tail locations and marks the file as [`State::Failed`].
+    pub fn fail_finish(&mut self) {
+        self.forget_tail_locations();
+        self.state = State::Failed;
+    }
+
+    /// Clears the locations that a failed finish recorded in the row groups,
+    /// for bytes that may not have reached the sink: the page indexes and the
+    /// bloom filters written at the end. Every other bloom filter was written
+    /// when its row group closed, and none of the locations is set before
+    /// `finish`.
+    fn forget_tail_locations(&mut self) {
+        let bloom_filters_at_end = self.options.bloom_filter_position == BloomFilterPosition::End;
+
+        for chunk in self.row_groups.iter_mut().flat_map(|rg| &mut rg.columns) {
+            chunk.column_index_offset = None;
+            chunk.column_index_length = None;
+            chunk.offset_index_offset = None;
+            chunk.offset_index_length = None;
+
+            if bloom_filters_at_end {
+                chunk.bloom_filter_offset = None;
+                chunk.bloom_filter_length = None;
+            }
+        }
+    }
+
+    /// Appends to `out`, starting at file offset `base`, the present column
+    /// indexes, the present offset indexes unless `None`, and the footer.
     fn encode_tail(
         &mut self,
+        base: u64,
         out: &mut Vec<u8>,
         file_metadata: &FileMetaData,
         column_indexes: &[Option<ColumnIndex>],
         offset_indexes: Option<&[Option<OffsetIndex>]>,
     ) -> Result<()> {
-        let base = self.offset;
+        let origin = out.len();
 
         for (chunk, index) in self
             .row_groups
@@ -606,7 +549,7 @@ impl<W: Write> FileFramer<W> {
             if let Some(index) = index {
                 let start = out.len();
                 write_column_index(out, index)?;
-                chunk.column_index_offset = Some(to_i64(base + start as u64)?);
+                chunk.column_index_offset = Some(to_i64(base + (start - origin) as u64)?);
                 chunk.column_index_length = Some(index_length(out.len() - start)?);
             }
         }
@@ -621,7 +564,7 @@ impl<W: Write> FileFramer<W> {
                 if let Some(index) = index {
                     let start = out.len();
                     write_offset_index(out, index)?;
-                    chunk.offset_index_offset = Some(to_i64(base + start as u64)?);
+                    chunk.offset_index_offset = Some(to_i64(base + (start - origin) as u64)?);
                     chunk.offset_index_length = Some(index_length(out.len() - start)?);
                 }
             }
@@ -633,6 +576,302 @@ impl<W: Write> FileFramer<W> {
             &self.row_groups,
             self.options.write_path_in_schema,
         )
+    }
+
+    /// Appends the not yet written bloom filters of `row_group` to `out`
+    /// (where `out[origin..]` starts at `self.offset`) and records their
+    /// locations.
+    fn encode_bloom_filters(
+        &mut self,
+        row_group: usize,
+        origin: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let filters = &mut self.bloom_filters[row_group];
+
+        if filters.iter().all(Option::is_none) {
+            return Ok(());
+        }
+
+        let base = self.offset;
+        let columns = &mut self.row_groups[row_group].columns;
+
+        for (chunk, filter) in columns.iter_mut().zip(filters.iter_mut()) {
+            if let Some(filter) = filter.take() {
+                let start = out.len();
+                filter.write(&mut *out)?;
+                let length = i32::try_from(out.len() - start)
+                    .map_err(|_| general("bloom filter larger than i32::MAX bytes"))?;
+
+                chunk.bloom_filter_offset = Some(to_i64(base + (start - origin) as u64)?);
+                chunk.bloom_filter_length = Some(length);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Where a writer is in writing its file; whether a row group is open is
+/// tracked apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Accepting row groups and column chunks.
+    Open,
+    /// The footer was written.
+    Finished,
+    /// An error left the file incomplete.
+    Failed,
+}
+
+impl State {
+    /// The error of a call that writes, unless the state is [`Self::Open`].
+    pub fn check_open(self) -> Result<()> {
+        match self {
+            Self::Open => Ok(()),
+            Self::Finished => Err(general("the file was finished already")),
+            Self::Failed => Err(general("an earlier error left the file incomplete")),
+        }
+    }
+}
+
+impl<W: Write> std::fmt::Debug for FileFramer<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileFramer")
+            .field("offset", &self.core.bytes_written())
+            .field("row_groups", &self.flushed_row_groups().len())
+            .field("open", &self.core.has_open_row_group())
+            .field("state", &self.state())
+            .finish_non_exhaustive()
+    }
+}
+
+struct OpenRowGroup {
+    ordinal: Option<i16>,
+    file_offset: i64,
+    rows: Option<u64>,
+    uncompressed_bytes: i64,
+    columns: Vec<ColumnChunkMetaData>,
+    bloom_filters: Vec<Option<Sbbf>>,
+    column_indexes: Vec<Option<ColumnIndex>>,
+    offset_indexes: Vec<Option<OffsetIndex>>,
+}
+
+impl<W> FileFramer<W> {
+    /// The state of the file.
+    pub fn state(&self) -> State {
+        match self.sink.failed {
+            true => State::Failed,
+            false => self.core.state(),
+        }
+    }
+
+    /// Number of column chunks recorded in the open row group, or `0`.
+    #[doc(hidden)]
+    pub fn open_row_group_columns(&self) -> usize {
+        self.core.open_row_group_columns()
+    }
+
+    /// Drops an empty open row group without changing [`State::Open`].
+    #[doc(hidden)]
+    pub fn abort_empty_row_group(&mut self) {
+        self.core.abort_empty_row_group();
+    }
+
+    /// Marks the framer as [`State::Failed`].
+    #[doc(hidden)]
+    pub fn mark_failed(&mut self) {
+        self.core.set_failed();
+    }
+
+    /// Returns the underlying sink regardless of writer state.
+    #[doc(hidden)]
+    pub fn into_sink(self) -> W {
+        self.sink.inner
+    }
+}
+
+impl<W: Write> FileFramer<W> {
+    /// Creates a writer of a file with schema `descr` and `options` to `sink`
+    /// and writes the leading magic.
+    pub fn try_new(sink: W, descr: Arc<SchemaDescriptor>, options: FramerOptions) -> Result<Self> {
+        let mut sink = Gather::new(sink);
+        sink.write_all(PARQUET_MAGIC)?;
+
+        Ok(Self {
+            sink,
+            core: FramerCore::new(descr, options),
+            scratch: Vec::new(),
+        })
+    }
+
+    /// The schema of the file.
+    pub fn schema_descr(&self) -> &Arc<SchemaDescriptor> {
+        self.core.schema_descr()
+    }
+
+    /// The settings of the file.
+    pub fn options(&self) -> &FramerOptions {
+        self.core.options()
+    }
+
+    /// Bytes of the file so far, including gathered bytes not yet passed to
+    /// the sink.
+    pub fn bytes_written(&self) -> u64 {
+        self.core.bytes_written()
+    }
+
+    /// The metadata of the closed row groups.
+    pub fn flushed_row_groups(&self) -> &[RowGroupMetaData] {
+        self.core.flushed_row_groups()
+    }
+
+    /// The sink, which may not have received the gathered bytes yet.
+    pub fn inner(&self) -> &W {
+        &self.sink.inner
+    }
+
+    /// The sink. Writing to it directly corrupts the file; see
+    /// [`Self::write_all`].
+    pub fn inner_mut(&mut self) -> &mut W {
+        &mut self.sink.inner
+    }
+
+    /// Writes `buf` to the file at the current offset, which must be between
+    /// row groups. Readers skip such bytes.
+    pub fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        self.check_writable()?;
+        self.core.check_write_raw()?;
+
+        let result = self.write(buf);
+        self.fail_on_err(result)
+    }
+
+    /// Passes the gathered bytes to the sink and flushes it.
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        if self.state() == State::Failed {
+            return Err(std::io::Error::other(
+                "an earlier error left the file incomplete",
+            ));
+        }
+
+        let result = self.sink.drain().and_then(|()| self.sink.flush());
+
+        if result.is_err() {
+            self.core.set_failed();
+        }
+
+        result
+    }
+
+    /// Makes the state [`State::Failed`] if `result` is an error.
+    fn fail_on_err<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.core.set_failed();
+        }
+        result
+    }
+
+    /// Adds a key-value pair to the footer, after those of the
+    /// [`FramerOptions`].
+    /// Ignored once the footer was written or an error left the file
+    /// incomplete.
+    pub fn append_key_value_metadata(&mut self, kv: KeyValue) {
+        if self.state() == State::Open {
+            self.core.append_key_value_metadata(kv);
+        }
+    }
+
+    /// Starts the next row group.
+    pub fn start_row_group(&mut self) -> Result<()> {
+        self.check_writable()?;
+        self.core.start_row_group()
+    }
+
+    /// Appends the next column chunk of the open row group.
+    ///
+    /// `buffers` hold the chunk bytes in file order (e.g. the dictionary page,
+    /// then the data pages) and together must be exactly the
+    /// `compressed_size` bytes that start at the chunk's first page offset.
+    /// The offsets in `close` are relative to the buffer that holds the whole
+    /// chunk, as for `SerializedRowGroupWriter::append_column`; they are
+    /// rebased to file offsets here. `close.column_descr` must equal the
+    /// leaf of the schema at the chunk's position in the row group.
+    ///
+    /// On an error from validation the row group is left unchanged.
+    pub fn append_chunk(&mut self, buffers: &[&[u8]], close: ColumnCloseResult) -> Result<()> {
+        let write_length: u64 = buffers.iter().map(|b| b.len() as u64).sum();
+        let shift = self.check_chunk(write_length, &close)?;
+        let result = self.append_checked(buffers, write_length, shift, close);
+        self.fail_on_err(result)
+    }
+
+    /// [`Self::append_chunk`] after the checks, given the shift from chunk
+    /// offsets to file offsets.
+    fn append_checked(
+        &mut self,
+        buffers: &[&[u8]],
+        write_length: u64,
+        shift: i64,
+        close: ColumnCloseResult,
+    ) -> Result<()> {
+        for buffer in buffers {
+            self.sink.write_all(buffer)?;
+        }
+
+        self.core.record_chunk(write_length, shift, close)
+    }
+
+    /// Returns the error [`Self::append_chunk`] returns from validation for a
+    /// chunk of `write_length` bytes, or else the shift from chunk offsets to
+    /// file offsets.
+    pub fn check_chunk(&self, write_length: u64, close: &ColumnCloseResult) -> Result<i64> {
+        self.check_writable()?;
+        self.core.check_chunk(write_length, close)
+    }
+
+    /// Closes the open row group, which must have a chunk for every column.
+    /// Afterwards every byte of the row group has been passed to the sink.
+    pub fn close_row_group(&mut self) -> Result<()> {
+        self.check_writable()?;
+        self.core.check_close_row_group()?;
+
+        let mut out = std::mem::take(&mut self.scratch);
+        out.clear();
+        let result = self.core.close_row_group_into(&mut out).and_then(|()| {
+            if !out.is_empty() {
+                self.write(&out)?;
+            }
+            self.sink.drain()?;
+            Ok(())
+        });
+        self.scratch = out;
+        self.fail_on_err(result)
+    }
+
+    /// Writes the remaining bloom filters, the page indexes and the footer,
+    /// flushes the sink, and returns the file metadata. Afterwards the state
+    /// is *Finished*, or *Failed* if this returns an error other than for a
+    /// row group still open.
+    pub fn finish(&mut self) -> Result<ParquetMetaData> {
+        self.check_writable()?;
+        self.core.check_finish()?;
+
+        let mut out = std::mem::take(&mut self.scratch);
+        out.clear();
+        let result = self.core.prepare_tail(&mut out).and_then(|pending| {
+            self.write(&out)?;
+            self.sink.drain()?;
+            self.sink.flush()?;
+            Ok(self.core.commit_finish(pending))
+        });
+        self.scratch = out;
+
+        if result.is_err() {
+            self.core.fail_finish();
+        }
+
+        result
     }
 
     /// [`Self::finish`], consuming the writer.
@@ -655,39 +894,8 @@ impl<W: Write> FileFramer<W> {
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
         self.sink.write_all(bytes)?;
-        self.offset += bytes.len() as u64;
+        self.core.advance_offset(bytes.len() as u64);
         Ok(())
-    }
-
-    /// Writes the not yet written bloom filters of a closed row group and
-    /// records their locations.
-    fn write_bloom_filters(&mut self, row_group: usize) -> Result<()> {
-        let filters = &mut self.bloom_filters[row_group];
-
-        if filters.iter().all(Option::is_none) {
-            return Ok(());
-        }
-
-        let mut out = std::mem::take(&mut self.scratch);
-        out.clear();
-        let base = self.offset;
-        let columns = &mut self.row_groups[row_group].columns;
-
-        for (chunk, filter) in columns.iter_mut().zip(filters.iter_mut()) {
-            if let Some(filter) = filter.take() {
-                let start = out.len();
-                filter.write(&mut out)?;
-                let length = i32::try_from(out.len() - start)
-                    .map_err(|_| general("bloom filter larger than i32::MAX bytes"))?;
-
-                chunk.bloom_filter_offset = Some(to_i64(base + start as u64)?);
-                chunk.bloom_filter_length = Some(length);
-            }
-        }
-
-        let result = self.write(&out);
-        self.scratch = out;
-        result
     }
 }
 
