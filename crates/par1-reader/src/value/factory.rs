@@ -72,11 +72,11 @@ impl ChunkMeta {
     /// The sizes of the footer are not used: the writer of the file wrote
     /// them too, and the bound on a page is [`ChunkOptions::max_page_size`].
     pub(crate) fn from_metadata(meta: &ColumnChunkMetaData, file_offset: u64) -> Result<Self> {
-        let num_values = u64::try_from(meta.num_values).map_err(|_| {
-            ParquetError::General(format!("column chunk with {} values", meta.num_values))
+        let num_values = u64::try_from(meta.num_values()).map_err(|_| {
+            ParquetError::General(format!("column chunk with {} values", meta.num_values()))
         })?;
         Ok(Self {
-            codec: meta.compression,
+            codec: meta.compression(),
             num_values,
             num_rows: num_values,
             file_offset,

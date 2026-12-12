@@ -320,8 +320,8 @@ pub(crate) fn column_min_max_trusted(
     }
     // Otherwise only PARQUET-1026 (`min == max`) on an existing RG can be trusted.
     row_groups.iter().any(|rg| {
-        rg.columns.get(leaf).is_some_and(|chunk| {
-            chunk.statistics.as_ref().is_some_and(|s| {
+        rg.get_column(leaf).is_some_and(|chunk| {
+            chunk.statistics().is_some_and(|s| {
                 s.min_max_encoding() == MinMaxEncoding::DeprecatedOnly
                     && matches!(
                         (s.min_bytes(), s.max_bytes()),
@@ -341,8 +341,8 @@ pub(crate) fn resolve_row_group_stats<'a>(
     policy: StatisticsTrustPolicy,
 ) -> ResolvedStats<'a> {
     let is_float = is_float_column(descr);
-    let num_values = u64::try_from(chunk.num_values).ok();
-    let Some(stats) = chunk.statistics.as_ref() else {
+    let num_values = u64::try_from(chunk.num_values()).ok();
+    let Some(stats) = chunk.statistics() else {
         return ResolvedStats {
             num_values,
             ..ResolvedStats::unknown(is_float)

@@ -134,13 +134,13 @@ fn hand_chunk(
         encodings.push(native::Encoding::RLE);
     }
 
-    let mut metadata = ColumnChunkMetaData::default();
-    metadata.compression = CompressionCodec::UNCOMPRESSED;
-    metadata.encodings = EncodingMask::new_from_encodings(encodings.iter());
-    metadata.total_compressed_size = bytes.len() as i64;
-    metadata.total_uncompressed_size = uncompressed as i64;
-    metadata.num_values = num_values as i64;
-    metadata.data_page_offset = 0;
+    let metadata = ColumnChunkMetaData::new()
+        .with_compression(CompressionCodec::UNCOMPRESSED)
+        .with_encodings(EncodingMask::new_from_encodings(encodings.iter()))
+        .with_total_compressed_size(bytes.len() as i64)
+        .with_total_uncompressed_size(uncompressed as i64)
+        .with_num_values(num_values as i64)
+        .with_data_page_offset(0);
 
     let close = ColumnCloseResult::new(leaf, bytes.len() as u64, num_values as u64, metadata);
 

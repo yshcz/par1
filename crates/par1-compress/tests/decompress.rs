@@ -499,13 +499,13 @@ fn read_with_parquet(codec: CompressionCodec, pages: &[(Vec<u8>, usize)]) -> Opt
         num_values += *len as i64;
     }
 
-    let mut metadata = ColumnChunkMetaData::default();
-    metadata.compression = codec;
-    metadata.encodings = EncodingMask::new_from_encodings([Encoding::PLAIN].iter());
-    metadata.total_compressed_size = bytes.len() as i64;
-    metadata.total_uncompressed_size = uncompressed as i64;
-    metadata.num_values = num_values;
-    metadata.data_page_offset = 0;
+    let metadata = ColumnChunkMetaData::new()
+        .with_compression(codec)
+        .with_encodings(EncodingMask::new_from_encodings([Encoding::PLAIN].iter()))
+        .with_total_compressed_size(bytes.len() as i64)
+        .with_total_uncompressed_size(uncompressed as i64)
+        .with_num_values(num_values)
+        .with_data_page_offset(0);
     let column: Arc<ColumnDescriptor> = Arc::clone(descr.column(0));
     let close = ColumnCloseResult::new(column, bytes.len() as u64, num_values as u64, metadata);
 

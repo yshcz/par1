@@ -54,14 +54,15 @@ fn par1_pages(file: &[u8]) -> Result<(Chunks, Vec<CompressionCodec>), String> {
         let row_group = metadata.row_group(rg);
         for column in 0..row_group.num_columns() {
             let chunk = row_group.column(column);
-            if !codecs.contains(&chunk.compression) {
-                codecs.push(chunk.compression);
+            let compression = chunk.compression();
+            if !codecs.contains(&compression) {
+                codecs.push(compression);
             }
 
-            let mut decompressor = Decompressor::try_new(chunk.compression)
-                .map_err(|e| format!("{}: {e}", chunk.compression))?;
+            let mut decompressor =
+                Decompressor::try_new(compression).map_err(|e| format!("{compression}: {e}"))?;
             let start = chunk.start_offset() as usize;
-            let end = start + chunk.total_compressed_size as usize;
+            let end = start + chunk.total_compressed_size() as usize;
             let mut rest = file.get(start..end).ok_or("chunk out of the file")?;
             let mut pages = Vec::new();
             while !rest.is_empty() {

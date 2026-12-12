@@ -202,16 +202,16 @@ fn offset_index(r: &mut Decoder<'_>) -> DecodeResult<OffsetIndex> {
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
             (1, FieldType::List) => {
-                index.page_locations = read_list(
+                index.set_page_locations(read_list(
                     r,
                     ElementType::Struct,
                     MIN_PAGE_LOCATION_LEN,
                     read_page_location,
-                )?;
+                )?);
                 seen |= 1;
             }
             (2, FieldType::List) => {
-                index.unencoded_byte_array_data_bytes = Some(read_i64_list(r)?);
+                index.set_unencoded_byte_array_data_bytes(Some(read_i64_list(r)?));
             }
             _ => r.skip(f.ty)?,
         }
@@ -226,28 +226,32 @@ fn read_page_location(r: &mut Decoder<'_>) -> DecodeResult<PageLocation> {
         "PageLocation.compressed_page_size",
         "PageLocation.first_row_index",
     ];
-    let mut page = PageLocation::default();
+    let (mut offset, mut compressed_page_size, mut first_row_index) = (0, 0, 0);
     let mut seen = 0;
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
             (1, FieldType::I64) => {
-                page.offset = r.i64()?;
+                offset = r.i64()?;
                 seen |= 1;
             }
             (2, FieldType::I32) => {
-                page.compressed_page_size = r.i32()?;
+                compressed_page_size = r.i32()?;
                 seen |= 2;
             }
             (3, FieldType::I64) => {
-                page.first_row_index = r.i64()?;
+                first_row_index = r.i64()?;
                 seen |= 4;
             }
             _ => r.skip(f.ty)?,
         }
     }
     require(seen, &REQUIRED)?;
-    Ok(page)
+    Ok(PageLocation::new(
+        offset,
+        compressed_page_size,
+        first_row_index,
+    ))
 }
 
 /// The file range of an index from its offset and length: `None` unless

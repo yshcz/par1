@@ -121,12 +121,12 @@ pub fn evaluate_file<R: ReadAt>(
         }
         let rg_rows = metadata
             .parquet_metadata()
-            .row_groups
+            .row_groups()
             .get(spec.row_group)
             .ok_or_else(|| {
                 ParquetError::InvalidInput(format!("row group {} out of range", spec.row_group))
             })?
-            .num_rows as usize;
+            .num_rows() as usize;
         let reader = ParquetReader::from_metadata(
             source,
             metadata.clone(),
@@ -173,7 +173,7 @@ fn effective_plan(
     metadata: &PreparedMetadata,
     query: &ReferenceQuery,
 ) -> Result<Vec<RowGroupSpec>> {
-    let num_rgs = metadata.parquet_metadata().row_groups.len();
+    let num_rgs = metadata.parquet_metadata().row_groups().len();
     let plan = match &query.row_groups {
         Some(specs) => specs.clone(),
         None => (0..num_rgs).map(RowGroupSpec::all).collect(),

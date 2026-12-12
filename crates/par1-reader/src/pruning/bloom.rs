@@ -199,14 +199,14 @@ pub(crate) fn bloom_probe_targets(
     skip_filter: &[bool],
     policy: StatisticsTrustPolicy,
 ) -> Vec<usize> {
-    let schema = &file_meta.schema_descr;
+    let schema = file_meta.schema_descr();
     let mut leaves = Vec::new();
     let mut consider = |pred: &CompiledPred| {
         let leaf = pred.target.leaf;
-        let Some(chunk) = rg_meta.columns.get(leaf) else {
+        let Some(chunk) = rg_meta.get_column(leaf) else {
             return;
         };
-        if chunk.bloom_filter_offset.is_none() {
+        if chunk.bloom_filter_offset().is_none() {
             return;
         }
         let Some(descr) = schema.columns().get(leaf) else {
@@ -274,10 +274,10 @@ fn probe_compiled_excluded(
     let Some(sbbf) = filters_by_leaf.get(&leaf) else {
         return false;
     };
-    let Some(chunk) = rg_meta.columns.get(leaf) else {
+    let Some(chunk) = rg_meta.get_column(leaf) else {
         return false;
     };
-    let Some(descr) = file_meta.schema_descr.columns().get(leaf) else {
+    let Some(descr) = file_meta.schema_descr().columns().get(leaf) else {
         return false;
     };
     if !is_bloom_eligible(pred, file_meta, leaf, descr, chunk, policy) {
@@ -301,7 +301,7 @@ fn is_bloom_eligible(
     }
     // If NULL passes the predicate, a Bloom miss on non-NULL values cannot
     // exclude the row group unless null_count is proven 0.
-    let null_count = chunk.statistics.as_ref().and_then(|s| s.null_count());
+    let null_count = chunk.statistics().and_then(|s| s.null_count());
     if pred.passes_null() && null_count != Some(0) {
         return false;
     }

@@ -255,7 +255,7 @@ fn opens_arrow_rs_and_par1_files_like_arrow_rs() {
             assert!(!source.past_end.load(Ordering::Relaxed));
         }
         let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-        assert_eq!(meta.parquet_metadata().file_metadata.num_rows, 40);
+        assert_eq!(meta.parquet_metadata().file_metadata().num_rows(), 40);
         assert_eq!(meta.parquet_schema().num_columns(), 10);
         assert!(meta.page_index().is_none());
         assert!(
@@ -711,9 +711,9 @@ fn compare_indexes(
     assert_eq!(o.is_some(), t.is_some(), "offset index {rg} {col}");
     if let (Some(o), Some(t)) = (o, t) {
         let ours: Vec<_> = o
-            .page_locations
+            .page_locations()
             .iter()
-            .map(|p| (p.offset, p.compressed_page_size, p.first_row_index))
+            .map(|p| (p.offset(), p.compressed_page_size(), p.first_row_index()))
             .collect();
         let theirs: Vec<_> = t
             .page_locations()
@@ -782,10 +782,14 @@ fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
     let grown = Bytes::from(grown);
 
     let mut parquet = meta.parquet_metadata().as_ref().clone();
-    let mut row_groups: Vec<RowGroupMetaData> = parquet.row_groups.to_vec();
-    row_groups[0].columns[1].column_index_offset = Some(file.len() as i64);
-    row_groups[0].columns[1].column_index_length = Some(index.len() as i32);
-    parquet.row_groups = row_groups.into();
+    let mut row_groups: Vec<RowGroupMetaData> = parquet.row_groups().to_vec();
+    row_groups[0]
+        .column_mut(1)
+        .set_column_index_offset(Some(file.len() as i64));
+    row_groups[0]
+        .column_mut(1)
+        .set_column_index_length(Some(index.len() as i32));
+    parquet.set_row_groups(row_groups.into());
     let meta = PreparedMetadata::try_new(
         Arc::new(parquet),
         grown.len() as u64,
@@ -883,20 +887,33 @@ fn hostile_index_locations_are_left_out() {
     let file = arrow_rs_file(&wide_batch(60), 25, None);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let mut parquet = meta.parquet_metadata().as_ref().clone();
-    let mut row_groups: Vec<RowGroupMetaData> = parquet.row_groups.to_vec();
+    let mut row_groups: Vec<RowGroupMetaData> = parquet.row_groups().to_vec();
     // Column 1 claims the column index of column 0; column 2 a negative
     // offset; column 3 an empty range; column 4 a range past the end;
     // column 5 a range far past it, of a length that would be 2 GiB.
-    let first = row_groups[0].columns[0].clone();
-    row_groups[0].columns[1].column_index_offset = first.column_index_offset;
-    row_groups[0].columns[1].column_index_length = first.column_index_length;
-    row_groups[0].columns[2].column_index_offset = Some(-5);
-    row_groups[0].columns[3].column_index_length = Some(0);
-    row_groups[0].columns[4].column_index_offset = Some(file.len() as i64 - 2);
-    row_groups[0].columns[5].column_index_offset = Some(1 << 50);
-    row_groups[0].columns[5].column_index_length = Some(i32::MAX);
+    let first_offset = row_groups[0].column(0).column_index_offset();
+    let first_length = row_groups[0].column(0).column_index_length();
+    row_groups[0]
+        .column_mut(1)
+        .set_column_index_offset(first_offset);
+    row_groups[0]
+        .column_mut(1)
+        .set_column_index_length(first_length);
+    row_groups[0]
+        .column_mut(2)
+        .set_column_index_offset(Some(-5));
+    row_groups[0].column_mut(3).set_column_index_length(Some(0));
+    row_groups[0]
+        .column_mut(4)
+        .set_column_index_offset(Some(file.len() as i64 - 2));
+    row_groups[0]
+        .column_mut(5)
+        .set_column_index_offset(Some(1 << 50));
+    row_groups[0]
+        .column_mut(5)
+        .set_column_index_length(Some(i32::MAX));
     // Column 6 is left alone.
-    parquet.row_groups = row_groups.into();
+    parquet.set_row_groups(row_groups.into());
     let meta = PreparedMetadata::try_new(
         Arc::new(parquet),
         file.len() as u64,
@@ -1204,9 +1221,9 @@ fn edit_metadata(
     edit: impl FnOnce(&mut Vec<RowGroupMetaData>),
 ) -> PreparedMetadata {
     let mut parquet = meta.parquet_metadata().as_ref().clone();
-    let mut row_groups = parquet.row_groups.to_vec();
+    let mut row_groups = parquet.row_groups().to_vec();
     edit(&mut row_groups);
-    parquet.row_groups = row_groups.into();
+    parquet.set_row_groups(row_groups.into());
     PreparedMetadata::try_new(Arc::new(parquet), file_size, SchemaOptions::default()).unwrap()
 }
 
@@ -1224,20 +1241,23 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
         // Sanity-check test setup: col 0 is > 256B, col 1 fits in <= 256B, col 2 has none.
         for rg in 0..2 {
             assert!(
-                parquet.row_groups[rg].columns[0]
-                    .bloom_filter_length
+                parquet.row_groups()[rg]
+                    .column(0)
+                    .bloom_filter_length()
                     .unwrap()
                     > 256
             );
             assert!(
-                parquet.row_groups[rg].columns[1]
-                    .bloom_filter_length
+                parquet.row_groups()[rg]
+                    .column(1)
+                    .bloom_filter_length()
                     .unwrap()
                     <= 256
             );
             assert!(
-                parquet.row_groups[rg].columns[2]
-                    .bloom_filter_offset
+                parquet.row_groups()[rg]
+                    .column(2)
+                    .bloom_filter_offset()
                     .is_none()
             );
         }
@@ -1297,8 +1317,8 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
         // 2-RTT path (`bloom_filter_length` omitted, Parquet < 2.10).
         let meta_no_len = edit_metadata(&meta, file.len() as u64, |rgs| {
             for rg in rgs {
-                for chunk in &mut rg.columns {
-                    chunk.bloom_filter_length = None;
+                for col in 0..rg.num_columns() {
+                    rg.column_mut(col).set_bloom_filter_length(None);
                 }
             }
         });
@@ -1332,8 +1352,9 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
         for req in &rounds[1] {
             let rg = req.row_group.unwrap() as usize;
             let col = req.column.unwrap() as usize;
-            let offset = parquet.row_groups[rg].columns[col]
-                .bloom_filter_offset
+            let offset = parquet.row_groups()[rg]
+                .column(col)
+                .bloom_filter_offset()
                 .unwrap() as u64;
             let (header, header_len) = BloomFilterHeader::decode(&file[offset as usize..]).unwrap();
             let bitset_len = header.bitset_length().unwrap() as u64;
@@ -1381,8 +1402,9 @@ fn bloom_loader_clamps_header_probe_near_eof() {
     let file_size = buf.len() as u64;
 
     let meta = edit_metadata(&base_meta, file_size, |rgs| {
-        rgs[0].columns[0].bloom_filter_offset = Some(offset as i64);
-        rgs[0].columns[0].bloom_filter_length = None;
+        let c0 = rgs[0].column_mut(0);
+        c0.set_bloom_filter_offset(Some(offset as i64));
+        c0.set_bloom_filter_length(None);
     });
     let mut loader = BloomFilterLoader::new(&meta, &[(0, 0)]).unwrap();
     let (rounds, filters) = drive_bloom_loader(&mut loader, &buf);
@@ -1402,8 +1424,9 @@ fn bloom_loader_clamps_header_probe_near_eof() {
     let trunc_size = truncated.len() as u64;
 
     let trunc_meta = edit_metadata(&base_meta, trunc_size, |rgs| {
-        rgs[0].columns[0].bloom_filter_offset = Some(trunc_offset as i64);
-        rgs[0].columns[0].bloom_filter_length = None;
+        let c0 = rgs[0].column_mut(0);
+        c0.set_bloom_filter_offset(Some(trunc_offset as i64));
+        c0.set_bloom_filter_length(None);
     });
     let mut loader = BloomFilterLoader::new(&trunc_meta, &[(0, 0)]).unwrap();
     let (rounds, filters) = drive_bloom_loader(&mut loader, &truncated);
@@ -1473,20 +1496,25 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
     // Col 10: `fail()` on round 2 (2-RTT)
     // Col 11: no bloom filter (`offset = None`)
     let meta = edit_metadata(&base_meta, file_size, |rgs| {
-        let cols = &mut rgs[0].columns;
-        cols[1].bloom_filter_length = None;
-        cols[2].bloom_filter_offset = Some(-8);
-        cols[3].bloom_filter_offset = Some(file_size as i64);
-        cols[4].bloom_filter_length = Some(0);
-        cols[5].bloom_filter_length = Some(file_size as i32);
-        cols[6].bloom_filter_length = Some(24);
-        cols[7].bloom_filter_offset = Some(corrupt_header_offset);
-        cols[7].bloom_filter_length = Some(corrupt_header_bytes.len() as i32);
-        cols[8].bloom_filter_offset = Some(bad_bitset_len_offset);
-        cols[8].bloom_filter_length = None;
-        cols[10].bloom_filter_length = None;
-        cols[11].bloom_filter_offset = None;
-        cols[11].bloom_filter_length = None;
+        let rg = &mut rgs[0];
+        rg.column_mut(1).set_bloom_filter_length(None);
+        rg.column_mut(2).set_bloom_filter_offset(Some(-8));
+        rg.column_mut(3)
+            .set_bloom_filter_offset(Some(file_size as i64));
+        rg.column_mut(4).set_bloom_filter_length(Some(0));
+        rg.column_mut(5)
+            .set_bloom_filter_length(Some(file_size as i32));
+        rg.column_mut(6).set_bloom_filter_length(Some(24));
+        rg.column_mut(7)
+            .set_bloom_filter_offset(Some(corrupt_header_offset));
+        rg.column_mut(7)
+            .set_bloom_filter_length(Some(corrupt_header_bytes.len() as i32));
+        rg.column_mut(8)
+            .set_bloom_filter_offset(Some(bad_bitset_len_offset));
+        rg.column_mut(8).set_bloom_filter_length(None);
+        rg.column_mut(10).set_bloom_filter_length(None);
+        rg.column_mut(11).set_bloom_filter_offset(None);
+        rg.column_mut(11).set_bloom_filter_length(None);
     });
 
     let targets: Vec<_> = (0..num_cols).map(|c| (0, c)).collect();
@@ -1531,12 +1559,15 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
     // Also cover 2-RTT corrupt Thrift header, 1-RTT invalid `num_bytes = 33`,
     // and negative `bloom_filter_length`.
     let meta2 = edit_metadata(&base_meta, file_size, |rgs| {
-        let cols = &mut rgs[0].columns;
-        cols[1].bloom_filter_offset = Some(corrupt_header_offset);
-        cols[1].bloom_filter_length = None;
-        cols[2].bloom_filter_offset = Some(bad_bitset_len_offset);
-        cols[2].bloom_filter_length = Some(bad_bitset_payload.len() as i32);
-        cols[3].bloom_filter_length = Some(-16);
+        let rg = &mut rgs[0];
+        rg.column_mut(1)
+            .set_bloom_filter_offset(Some(corrupt_header_offset));
+        rg.column_mut(1).set_bloom_filter_length(None);
+        rg.column_mut(2)
+            .set_bloom_filter_offset(Some(bad_bitset_len_offset));
+        rg.column_mut(2)
+            .set_bloom_filter_length(Some(bad_bitset_payload.len() as i32));
+        rg.column_mut(3).set_bloom_filter_length(Some(-16));
     });
     let mut loader = BloomFilterLoader::new(&meta2, &[(0, 0), (0, 1), (0, 2), (0, 3)]).unwrap();
     let (rounds, filters) = drive_bloom_loader(&mut loader, &file);
@@ -1547,10 +1578,14 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
     // Oversized `bloom_filter_length` (> 128 MiB + header overhead) is omitted
     // before issuing a read even on a multi-gigabyte file.
     let huge_meta = edit_metadata(&base_meta, 1u64 << 32, |rgs| {
-        rgs[0].columns[0].bloom_filter_offset = Some(4);
-        rgs[0].columns[0].bloom_filter_length = Some((BITSET_MAX_LENGTH as i32) + 100_000);
-        rgs[0].columns[1].bloom_filter_offset = Some(i64::MAX - 4);
-        rgs[0].columns[1].bloom_filter_length = Some(100);
+        rgs[0].column_mut(0).set_bloom_filter_offset(Some(4));
+        rgs[0]
+            .column_mut(0)
+            .set_bloom_filter_length(Some((BITSET_MAX_LENGTH as i32) + 100_000));
+        rgs[0]
+            .column_mut(1)
+            .set_bloom_filter_offset(Some(i64::MAX - 4));
+        rgs[0].column_mut(1).set_bloom_filter_length(Some(100));
     });
     let mut loader = BloomFilterLoader::new(&huge_meta, &[(0, 0), (0, 1)]).unwrap();
     let mut reqs = Vec::new();

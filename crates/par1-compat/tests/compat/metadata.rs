@@ -42,22 +42,35 @@ fn canonical_statistics(s: &Statistics) -> Statistics {
 
 /// `chunk` as it comes back from `parquet`.
 fn canonical_chunk(chunk: &ColumnChunkMetaData) -> ColumnChunkMetaData {
-    let mut c = chunk.clone();
-    c.statistics = c.statistics.as_ref().map(canonical_statistics);
+    let mut c = chunk.to_owned();
+    let stats = c.statistics().map(canonical_statistics);
+    c.set_statistics(stats);
     c
 }
 
 fn assert_native_same(a: &ParquetMetaData, b: &ParquetMetaData, what: &str) {
-    assert_eq!(a.file_metadata, b.file_metadata, "{what}: file metadata");
-    assert_eq!(a.row_groups.len(), b.row_groups.len(), "{what}");
-    for (i, (x, y)) in a.row_groups.iter().zip(b.row_groups.iter()).enumerate() {
-        for (j, (cx, cy)) in x.columns.iter().zip(&y.columns).enumerate() {
+    assert_eq!(
+        a.file_metadata(),
+        b.file_metadata(),
+        "{what}: file metadata"
+    );
+    assert_eq!(a.row_groups().len(), b.row_groups().len(), "{what}");
+    for (i, (x, y)) in a.row_groups().iter().zip(b.row_groups()).enumerate() {
+        for (j, (cx, cy)) in x.columns().zip(y.columns()).enumerate() {
             assert_eq!(cx, cy, "{what}: row group {i}, column {j}");
         }
         assert_eq!(x, y, "{what}: row group {i}");
     }
-    assert_eq!(a.column_index, b.column_index, "{what}: column indexes");
-    assert_eq!(a.offset_index, b.offset_index, "{what}: offset indexes");
+    assert_eq!(
+        a.column_indexes(),
+        b.column_indexes(),
+        "{what}: column indexes"
+    );
+    assert_eq!(
+        a.offset_indexes(),
+        b.offset_indexes(),
+        "{what}: offset indexes"
+    );
 }
 
 #[test]
@@ -74,11 +87,11 @@ fn native_metadata_converts_to_what_parquet_reads() {
 
         // A row group converts on its own, with the schema converted once.
         let schema = Arc::new(
-            schema_descriptor_to_parquet(&file.metadata.file_metadata.schema_descr).unwrap(),
+            schema_descriptor_to_parquet(file.metadata.file_metadata().schema_descr()).unwrap(),
         );
-        for (rg, d) in expected.row_groups.iter().zip(decoded.row_groups()) {
+        for (rg, d) in expected.row_groups().iter().zip(decoded.row_groups()) {
             assert_eq!(&row_group_to_parquet(rg, &schema).unwrap(), d, "{what}");
-            chunks += rg.columns.len();
+            chunks += rg.num_columns();
         }
 
         // The bloom filters `parquet` reads are those converted.
@@ -121,20 +134,21 @@ fn native_metadata_converts_to_what_parquet_reads() {
 
         // Native to `parquet` to native keeps what `parquet` can hold.
         let back = parquet_metadata_from_parquet(&converted).unwrap();
-        let mut canonical = ParquetMetaData::new(
-            expected.file_metadata.clone(),
+        let canonical = ParquetMetaData::new(
+            expected.file_metadata().clone(),
             expected
-                .row_groups
+                .row_groups()
                 .iter()
                 .map(|rg| {
                     let mut rg = rg.clone();
-                    rg.columns = rg.columns.iter().map(canonical_chunk).collect();
+                    let cols: Vec<_> = rg.columns().map(canonical_chunk).collect();
+                    rg.set_columns(cols);
                     rg
                 })
                 .collect(),
-        );
-        canonical.column_index.clone_from(&expected.column_index);
-        canonical.offset_index.clone_from(&expected.offset_index);
+        )
+        .with_column_indexes(expected.column_indexes_ptr().cloned())
+        .with_offset_indexes(expected.offset_indexes_ptr().cloned());
         assert_native_same(&back, &canonical, &format!("{what}, native round trip"));
     }
     // The sweep covers every part.
@@ -220,12 +234,12 @@ fn statistics_keep_nan_bit_patterns_and_cut_like_the_reader() {
 fn documented_losses() {
     let mut rng = Rng(99);
     let mut file = random_file(&mut rng);
-    while file.metadata.row_groups.is_empty()
-        || file.metadata.row_groups[0].columns.is_empty()
-        || file.metadata.row_groups[0].columns[0]
-            .encoding_stats
-            .as_ref()
-            .is_none_or(Vec::is_empty)
+    while file.metadata.row_groups().is_empty()
+        || file.metadata.row_groups()[0].num_columns() == 0
+        || file.metadata.row_groups()[0]
+            .column(0)
+            .encoding_stats()
+            .is_none_or(<[_]>::is_empty)
     {
         file = random_file(&mut rng);
     }
@@ -236,29 +250,30 @@ fn documented_losses() {
     let chunk = decoded.row_group(0).column(0);
     assert!(chunk.page_encoding_stats_mask().is_some());
     assert_eq!(
-        column_chunk_from_parquet(chunk).unwrap().encoding_stats,
+        column_chunk_from_parquet(chunk).unwrap().encoding_stats(),
         None
     );
 
     // `parquet`'s builders cannot set the deprecated file offset.
-    let schema =
-        Arc::new(schema_descriptor_to_parquet(&file.metadata.file_metadata.schema_descr).unwrap());
-    let mut chunk = file.metadata.row_groups[0].columns[0].clone();
-    chunk.file_offset = 1234;
+    let schema = Arc::new(
+        schema_descriptor_to_parquet(file.metadata.file_metadata().schema_descr()).unwrap(),
+    );
+    let mut chunk = file.metadata.row_groups()[0].column(0).to_owned();
+    chunk.set_file_offset(1234);
     let o = column_chunk_to_parquet(&chunk, &schema.columns()[0]).unwrap();
     assert_eq!(o.file_offset(), 0);
 
     // Wire-format codecs round-trip losslessly.
-    chunk.compression = CompressionCodec::ZSTD;
+    chunk.set_compression(CompressionCodec::ZSTD);
     let o = column_chunk_to_parquet(&chunk, &schema.columns()[0]).unwrap();
     assert_eq!(
-        column_chunk_from_parquet(&o).unwrap().compression,
+        column_chunk_from_parquet(&o).unwrap().compression(),
         CompressionCodec::ZSTD
     );
 
     // A row group needs one chunk per leaf.
-    let mut rg = file.metadata.row_groups[0].clone();
-    rg.columns.push(chunk);
+    let mut rg = file.metadata.row_groups()[0].clone();
+    rg.push_column(chunk);
     assert!(row_group_to_parquet(&rg, &schema).is_err());
 
     // A bloom filter of a size a native filter cannot have.

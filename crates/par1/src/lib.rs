@@ -35,7 +35,7 @@
 //! let mut file = Vec::new();
 //! let mut writer = ParquetWriter::try_new_with(&mut file, schema, options)?;
 //! writer.write(&batch)?;
-//! assert_eq!(writer.finish()?.file_metadata.num_rows, 3);
+//! assert_eq!(writer.finish()?.file_metadata().num_rows(), 3);
 //! # Ok(())
 //! # }
 //! # #[cfg(not(all(feature = "writer", feature = "snap")))]

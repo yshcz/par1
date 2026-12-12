@@ -57,7 +57,7 @@ fn dictionary_values_keep_identity_across_filtered_coalesced_batches() {
             .with_dictionary(true),
     );
     let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    assert_eq!(metadata.parquet_metadata().row_groups.len(), 1);
+    assert_eq!(metadata.parquet_metadata().row_groups().len(), 1);
     let reader = ParquetReader::from_metadata(
         file,
         metadata,
@@ -549,7 +549,7 @@ fn dense_scattered_plain_values_span_page_boundaries() {
             .with_max_row_group_rows(Some(ROWS)),
     );
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let parquet_schema = &meta.parquet_metadata().file_metadata.schema_descr;
+    let parquet_schema = meta.parquet_metadata().file_metadata().schema_descr();
     assert_eq!(
         parquet_schema.column(3).physical_type(),
         PhysicalType::INT32
@@ -733,9 +733,17 @@ fn native_delta_and_split_selections_span_pages() {
                 .with_max_row_group_rows(Some(ROWS));
             let file = write_par1(&[batch], props);
             let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-            let columns = &meta.parquet_metadata().row_groups[0].columns;
-            assert!(columns[0].encodings.is_set(Encoding::DELTA_BINARY_PACKED));
-            assert!(columns[1].encodings.is_set(Encoding::BYTE_STREAM_SPLIT));
+            let rg = &meta.parquet_metadata().row_groups()[0];
+            assert!(
+                rg.column(0)
+                    .encodings_mask()
+                    .is_set(Encoding::DELTA_BINARY_PACKED)
+            );
+            assert!(
+                rg.column(1)
+                    .encodings_mask()
+                    .is_set(Encoding::BYTE_STREAM_SPLIT)
+            );
             let proj = Projection::names(["delta", "split"]);
             let filter = Filter::Pred {
                 target: ColumnTarget::Name("key".into()),

@@ -8,7 +8,9 @@ use parquet::data_type as pqd;
 use parquet::file::metadata as pqm;
 use parquet::file::metadata::page_index::PageIndexBuilder;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
-use parquet::file::page_index::index_reader::{decode_column_index, decode_offset_index};
+use parquet::file::page_index::index_reader::{
+    decode_column_index as pq_decode_column_index, decode_offset_index as pq_decode_offset_index,
+};
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use parquet::file::statistics as pqs;
 use parquet::schema::types as pqt;
@@ -734,18 +736,17 @@ pub(super) fn random_file(rng: &mut Rng) -> File {
             }
         }
 
-        let native = RowGroupMetaData {
-            columns: rg_chunks.iter().map(|c| c.native.clone()).collect(),
-            total_byte_size: rng.i64(),
-            num_rows: rng.i64().abs(),
-            sorting_columns: sorting.clone(),
-            file_offset: rng.chance(80).then(|| rng.i64()),
-            ordinal: if rng.chance(90) {
-                i16::try_from(rg).ok()
-            } else {
-                rng.opt_i32().and_then(|o| i16::try_from(o).ok())
-            },
+        let ordinal = if rng.chance(90) {
+            i16::try_from(rg).ok()
+        } else {
+            rng.opt_i32().and_then(|o| i16::try_from(o).ok())
         };
+        let native = RowGroupMetaData::from_columns(rg_chunks.iter().map(|c| c.native.clone()))
+            .with_total_byte_size(rng.i64())
+            .with_num_rows(rng.i64().abs())
+            .with_sorting_columns(sorting.clone())
+            .with_file_offset(rng.chance(80).then(|| rng.i64()))
+            .with_ordinal(ordinal);
 
         let columns = rg_chunks
             .iter()
@@ -754,21 +755,21 @@ pub(super) fn random_file(rng: &mut Rng) -> File {
             .collect();
         let mut b = pqm::RowGroupMetaData::builder(Arc::clone(&schemas.reference))
             .set_column_metadata(columns)
-            .set_total_byte_size(native.total_byte_size)
-            .set_num_rows(native.num_rows)
-            .set_sorting_columns(native.sorting_columns.as_ref().map(|s| {
+            .set_total_byte_size(native.total_byte_size())
+            .set_num_rows(native.num_rows())
+            .set_sorting_columns(native.sorting_columns().map(|s| {
                 s.iter()
                     .map(|c| pqm::SortingColumn {
-                        column_idx: c.column_idx,
-                        descending: c.descending,
-                        nulls_first: c.nulls_first,
+                        column_idx: c.column_idx(),
+                        descending: c.descending(),
+                        nulls_first: c.nulls_first(),
                     })
                     .collect()
             }));
-        if let Some(ordinal) = native.ordinal {
+        if let Some(ordinal) = native.ordinal() {
             b = b.set_ordinal(i32::from(ordinal));
         }
-        if let Some(offset) = native.file_offset {
+        if let Some(offset) = native.file_offset() {
             b = b.set_file_offset(offset);
         }
         reference_row_groups.push(b.build().unwrap());
@@ -788,7 +789,7 @@ pub(super) fn random_file(rng: &mut Rng) -> File {
     };
     let native = FileMetaData::new(
         *rng.pick(&[1, 2]),
-        row_groups.iter().map(|rg| rg.num_rows).sum(),
+        row_groups.iter().map(RowGroupMetaData::num_rows).sum(),
         rng.chance(80).then(|| "par1 test".to_string()),
         key_value_metadata,
         Arc::clone(&schemas.native),
@@ -861,23 +862,25 @@ pub(super) fn native_bytes(file: &File) -> (Vec<u8>, Vec<RowGroupMetaData>) {
             if let Some((index, _)) = &indexes.column {
                 let start = out.len();
                 encode_column_index(&mut out, index).unwrap();
-                let chunk = &mut row_groups[rg].columns[col];
-                chunk.column_index_offset = Some(start as i64);
-                chunk.column_index_length = Some((out.len() - start) as i32);
+                let chunk = row_groups[rg].column_mut(col);
+                chunk.set_column_index_offset(Some(start as i64));
+                chunk.set_column_index_length(Some((out.len() - start) as i32));
             }
         }
     }
+
     for (rg, columns) in file.indexes.iter().enumerate() {
         for (col, indexes) in columns.iter().enumerate() {
             if let Some((index, _)) = &indexes.offset {
                 let start = out.len();
                 encode_offset_index(&mut out, index).unwrap();
-                let chunk = &mut row_groups[rg].columns[col];
-                chunk.offset_index_offset = Some(start as i64);
-                chunk.offset_index_length = Some((out.len() - start) as i32);
+                let chunk = row_groups[rg].column_mut(col);
+                chunk.set_offset_index_offset(Some(start as i64));
+                chunk.set_offset_index_length(Some((out.len() - start) as i32));
             }
         }
     }
+
     encode_footer(
         &mut out,
         &file.native,
@@ -885,6 +888,7 @@ pub(super) fn native_bytes(file: &File) -> (Vec<u8>, Vec<RowGroupMetaData>) {
         file.write_path_in_schema,
     )
     .unwrap();
+
     (out, row_groups)
 }
 
@@ -895,6 +899,7 @@ pub(super) fn assert_same_bytes(native: &[u8], reference: &[u8], what: &str) {
             .zip(reference)
             .position(|(a, b)| a != b)
             .unwrap_or_else(|| native.len().min(reference.len()));
+
         let window = |b: &[u8]| b[at.saturating_sub(8)..(at + 8).min(b.len())].to_vec();
         panic!(
             "{what}: {} native bytes, {} reference bytes, first difference at {at}: {:?} vs {:?}",
@@ -944,7 +949,7 @@ fn decoded_min_max(index: &ColumnIndexMetaData, i: usize) -> (Option<Vec<u8>>, O
 }
 
 pub(super) fn check_column_index(native: &ColumnIndex, bytes: &[u8], t: PhysicalType) {
-    compare_column_index(native, &decode_column_index(bytes, pq_type(t)).unwrap());
+    compare_column_index(native, &pq_decode_column_index(bytes, pq_type(t)).unwrap());
 }
 
 /// Checks a column index against what `parquet` decoded of it.
@@ -976,7 +981,7 @@ pub(super) fn compare_column_index(native: &ColumnIndex, decoded: &ColumnIndexMe
 }
 
 fn check_offset_index(native: &OffsetIndex, bytes: &[u8]) {
-    compare_offset_index(native, &decode_offset_index(bytes).unwrap());
+    compare_offset_index(native, &pq_decode_offset_index(bytes).unwrap());
 }
 
 /// Checks an offset index against what `parquet` decoded of it.
@@ -984,16 +989,12 @@ pub(super) fn compare_offset_index(native: &OffsetIndex, decoded: &OffsetIndexMe
     let locations: Vec<_> = decoded
         .page_locations()
         .iter()
-        .map(|l| PageLocation {
-            offset: l.offset,
-            compressed_page_size: l.compressed_page_size,
-            first_row_index: l.first_row_index,
-        })
+        .map(|l| PageLocation::new(l.offset, l.compressed_page_size, l.first_row_index))
         .collect();
-    assert_eq!(locations, native.page_locations);
+    assert_eq!(locations, native.page_locations());
     assert_eq!(
-        decoded.unencoded_byte_array_data_bytes(),
-        native.unencoded_byte_array_data_bytes.as_ref()
+        decoded.unencoded_byte_array_data_bytes().map(Vec::as_slice),
+        native.unencoded_byte_array_data_bytes()
     );
 }
 
@@ -1038,37 +1039,33 @@ fn check_chunk(chunk: &Chunk, n: &ColumnChunkMetaData, d: &pqm::ColumnChunkMetaD
 /// Checks the fields of a column chunk but its statistics against what
 /// `parquet` decoded of it.
 pub(super) fn compare_chunk_fields(n: &ColumnChunkMetaData, d: &pqm::ColumnChunkMetaData) {
-    assert_eq!(d.file_path(), n.file_path.as_deref());
-    assert_eq!(d.file_offset(), n.file_offset);
-    assert_eq!(d.compression_codec() as i32, i32::from(n.compression));
-    assert_eq!(d.encodings_mask().as_i32(), n.encodings.as_i32());
-    assert_eq!(d.num_values(), n.num_values);
-    assert_eq!(d.uncompressed_size(), n.total_uncompressed_size);
-    assert_eq!(d.compressed_size(), n.total_compressed_size);
-    assert_eq!(d.data_page_offset(), n.data_page_offset);
-    assert_eq!(d.index_page_offset(), n.index_page_offset);
-    assert_eq!(d.dictionary_page_offset(), n.dictionary_page_offset);
-    assert_eq!(d.bloom_filter_offset(), n.bloom_filter_offset);
-    assert_eq!(d.bloom_filter_length(), n.bloom_filter_length);
-    assert_eq!(d.offset_index_offset(), n.offset_index_offset);
-    assert_eq!(d.offset_index_length(), n.offset_index_length);
-    assert_eq!(d.column_index_offset(), n.column_index_offset);
-    assert_eq!(d.column_index_length(), n.column_index_length);
+    assert_eq!(d.file_path(), n.file_path());
+    assert_eq!(d.file_offset(), n.file_offset());
+    assert_eq!(d.compression_codec() as i32, i32::from(n.compression()));
+    assert_eq!(d.encodings_mask().as_i32(), n.encodings_mask().as_i32());
+    assert_eq!(d.num_values(), n.num_values());
+    assert_eq!(d.uncompressed_size(), n.total_uncompressed_size());
+    assert_eq!(d.compressed_size(), n.total_compressed_size());
+    assert_eq!(d.data_page_offset(), n.data_page_offset());
+    assert_eq!(d.index_page_offset(), n.index_page_offset());
+    assert_eq!(d.dictionary_page_offset(), n.dictionary_page_offset());
+    assert_eq!(d.bloom_filter_offset(), n.bloom_filter_offset());
+    assert_eq!(d.bloom_filter_length(), n.bloom_filter_length());
+    assert_eq!(d.offset_index_offset(), n.offset_index_offset());
+    assert_eq!(d.offset_index_length(), n.offset_index_length());
+    assert_eq!(d.column_index_offset(), n.column_index_offset());
+    assert_eq!(d.column_index_length(), n.column_index_length());
     assert_eq!(
         d.unencoded_byte_array_data_bytes(),
-        n.unencoded_byte_array_data_bytes
+        n.unencoded_byte_array_data_bytes()
     );
     assert_eq!(
         pq_histogram(d.repetition_level_histogram()),
-        n.repetition_level_histogram
-            .as_ref()
-            .map(LevelHistogram::values)
+        n.repetition_level_histogram().map(LevelHistogram::values)
     );
     assert_eq!(
         pq_histogram(d.definition_level_histogram()),
-        n.definition_level_histogram
-            .as_ref()
-            .map(LevelHistogram::values)
+        n.definition_level_histogram().map(LevelHistogram::values)
     );
     let stats = d.page_encoding_stats().map(|stats| {
         stats
@@ -1076,7 +1073,7 @@ pub(super) fn compare_chunk_fields(n: &ColumnChunkMetaData, d: &pqm::ColumnChunk
             .map(|s| (s.page_type as i32, s.encoding as i32, s.count))
             .collect::<Vec<_>>()
     });
-    let expected = n.encoding_stats.as_ref().map(|stats| {
+    let expected = n.encoding_stats().map(|stats| {
         stats
             .iter()
             .map(|s| (i32::from(s.page_type), i32::from(s.encoding), s.count))
@@ -1115,11 +1112,11 @@ pub(super) fn check_read_back(file: &File, bytes: &[u8], row_groups: &[RowGroupM
     let ordinals = i16::try_from(row_groups.len()).is_ok();
 
     for (rg_idx, (rg, d)) in row_groups.iter().zip(decoded.row_groups()).enumerate() {
-        assert_eq!(d.num_rows(), rg.num_rows);
-        assert_eq!(d.total_byte_size(), rg.total_byte_size);
+        assert_eq!(d.num_rows(), rg.num_rows());
+        assert_eq!(d.total_byte_size(), rg.total_byte_size());
         assert_eq!(d.compressed_size(), rg.compressed_size());
-        assert_eq!(d.file_offset(), rg.file_offset);
-        if ordinals && let Some(o) = rg.ordinal {
+        assert_eq!(d.file_offset(), rg.file_offset());
+        if ordinals && let Some(o) = rg.ordinal() {
             assert_eq!(d.ordinal(), Some(i32::from(o)));
         }
         assert_eq!(
@@ -1127,12 +1124,12 @@ pub(super) fn check_read_back(file: &File, bytes: &[u8], row_groups: &[RowGroupM
                 .iter()
                 .map(|c| (c.column_idx, c.descending, c.nulls_first))
                 .collect::<Vec<_>>()),
-            rg.sorting_columns.as_ref().map(|s| s
+            rg.sorting_columns().map(|s| s
                 .iter()
-                .map(|c| (c.column_idx, c.descending, c.nulls_first))
+                .map(|c| (c.column_idx(), c.descending(), c.nulls_first()))
                 .collect())
         );
-        for (col, (n, dc)) in rg.columns.iter().zip(d.columns()).enumerate() {
+        for (col, (n, dc)) in rg.columns().zip(d.columns()).enumerate() {
             let chunk = &file.chunks[rg_idx][col];
             check_chunk(chunk, n, dc);
             let leaf = file.schemas.native.column(col);
@@ -1147,11 +1144,14 @@ pub(super) fn check_read_back(file: &File, bytes: &[u8], row_groups: &[RowGroupM
                 &bytes[start..start + length.unwrap() as usize]
             };
             if let Some((index, _)) = &indexes.column {
-                let b = slice(n.column_index_offset, n.column_index_length);
+                let b = slice(n.column_index_offset(), n.column_index_length());
                 check_column_index(index, b, leaf.physical_type());
             }
             if let Some((index, _)) = &indexes.offset {
-                check_offset_index(index, slice(n.offset_index_offset, n.offset_index_length));
+                check_offset_index(
+                    index,
+                    slice(n.offset_index_offset(), n.offset_index_length()),
+                );
             }
         }
     }

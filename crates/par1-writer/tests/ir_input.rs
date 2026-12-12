@@ -38,7 +38,7 @@ fn layout_and_semantic_failures_do_not_buffer_rows() {
     }
     let batch = IrBatch::new(schema, vec![byte_array(3)], 1).unwrap();
     writer.write(&batch).unwrap();
-    assert_eq!(writer.finish().unwrap().file_metadata.num_rows, 1);
+    assert_eq!(writer.finish().unwrap().file_metadata().num_rows(), 1);
 }
 
 #[test]

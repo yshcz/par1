@@ -243,7 +243,7 @@ impl EncoderState {
         row_groups: &[RowGroupMetaData],
     ) -> WriteMetrics {
         let rows_written = row_groups.iter().fold(0u64, |sum, rg| {
-            sum.wrapping_add(u64::try_from(rg.num_rows).unwrap_or(0))
+            sum.wrapping_add(u64::try_from(rg.num_rows()).unwrap_or(0))
         });
         WriteMetrics {
             bytes_written,

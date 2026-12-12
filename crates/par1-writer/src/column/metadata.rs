@@ -295,22 +295,25 @@ impl ChunkMetrics {
 
         // The dictionary page comes first, then the data pages as encoded
         let shift = self.dictionary_len.unwrap_or(0);
-        let mut metadata = ColumnChunkMetaData::default();
-        metadata.compression = codec.codec();
-        metadata.encodings = EncodingMask::new_from_encodings(encodings.iter());
-        metadata.encoding_stats = Some(encoding_stats);
-        metadata.total_compressed_size = self.compressed_size as i64;
-        metadata.total_uncompressed_size = self.uncompressed_size as i64;
-        metadata.num_values = self.levels as i64;
-        metadata.data_page_offset = (shift as u64 + self.data_page_offset.unwrap_or(0)) as i64;
-        metadata.dictionary_page_offset = self.dictionary_len.map(|_| 0);
+        let mut metadata = ColumnChunkMetaData::new()
+            .with_compression(codec.codec())
+            .with_encodings(EncodingMask::new_from_encodings(encodings.iter()))
+            .with_encoding_stats(Some(encoding_stats))
+            .with_total_compressed_size(self.compressed_size as i64)
+            .with_total_uncompressed_size(self.uncompressed_size as i64)
+            .with_num_values(self.levels as i64)
+            .with_data_page_offset((shift as u64 + self.data_page_offset.unwrap_or(0)) as i64)
+            .with_dictionary_page_offset(self.dictionary_len.map(|_| 0));
 
         if self.settings.statistics != StatisticsLevel::None {
-            metadata.statistics =
-                Some(values.take_chunk_statistics(self.nulls, self.settings.signed, distinct));
-            metadata.unencoded_byte_array_data_bytes = self.unencoded_bytes;
-            metadata.definition_level_histogram = self.def_histogram.take();
-            metadata.repetition_level_histogram = self.rep_histogram.take();
+            metadata.set_statistics(Some(values.take_chunk_statistics(
+                self.nulls,
+                self.settings.signed,
+                distinct,
+            )));
+            metadata.set_unencoded_byte_array_data_bytes(self.unencoded_bytes);
+            metadata.set_definition_level_histogram(self.def_histogram.take());
+            metadata.set_repetition_level_histogram(self.rep_histogram.take());
         }
 
         let column_index = match self.column_index.take() {

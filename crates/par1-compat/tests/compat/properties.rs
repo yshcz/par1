@@ -406,10 +406,8 @@ fn apply((o, t): Builders, col: Option<usize>, setting: &Setting) -> Builders {
             let ours = v.as_ref().map(|columns| {
                 columns
                     .iter()
-                    .map(|&(column_idx, descending, nulls_first)| SortingColumn {
-                        column_idx,
-                        descending,
-                        nulls_first,
+                    .map(|&(column_idx, descending, nulls_first)| {
+                        SortingColumn::new(column_idx, descending, nulls_first)
                     })
                     .collect::<Vec<_>>()
             });

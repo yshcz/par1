@@ -71,20 +71,20 @@ fn file(rng: &mut StdRng, rows: usize) -> (Bytes, RecordBatch) {
 /// The chunks of row group 0 of `file`.
 fn chunks(file: &Bytes) -> Vec<TestChunk> {
     let meta = decode_footer(file, &MetadataOptions::new()).unwrap();
-    let rg = &meta.row_groups[0];
+    let rg = &meta.row_groups()[0];
     (0..rg.num_columns())
         .map(|i| {
             let c = rg.column(i);
-            let start = match c.dictionary_page_offset {
-                Some(d) if d > 0 && d < c.data_page_offset => d,
-                _ => c.data_page_offset,
+            let start = match c.dictionary_page_offset() {
+                Some(d) if d > 0 && d < c.data_page_offset() => d,
+                _ => c.data_page_offset(),
             } as usize;
-            let len = c.total_compressed_size as usize;
+            let len = c.total_compressed_size() as usize;
             TestChunk {
                 data: file.slice(start..start + len),
-                column: Arc::clone(meta.file_metadata.schema_descr.column(i)),
+                column: Arc::clone(meta.file_metadata().schema_descr().column(i)),
                 meta: ChunkMeta::from_metadata(c, start as u64).unwrap(),
-                rows: rg.num_rows as usize,
+                rows: rg.num_rows() as usize,
             }
         })
         .collect()
@@ -346,7 +346,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
             .unwrap()
             .offset_index(0, 1)
             .unwrap()
-            .page_locations
+            .page_locations()
             .len(),
         3
     );
@@ -854,31 +854,30 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     // every cold-start tier, compressed-size tie-break, and registration tie-break.
     let make_chunk = |size: i64, dict: bool| -> ColumnChunkMetaData {
         let mut c = ColumnChunkMetaData::default();
-        c.total_compressed_size = size;
+        c.set_total_compressed_size(size);
         if dict {
-            c.dictionary_page_offset = Some(4);
-            c.encoding_stats = Some(vec![
+            c.set_dictionary_page_offset(Some(4));
+            c.set_encoding_stats(Some(vec![
                 PageEncodingStats::new(PageType::DICTIONARY_PAGE, Encoding::PLAIN, 1),
                 PageEncodingStats::new(PageType::DATA_PAGE, Encoding::RLE_DICTIONARY, 1),
-            ]);
+            ]));
         } else {
-            c.encoding_stats = Some(vec![PageEncodingStats::new(
+            c.set_encoding_stats(Some(vec![PageEncodingStats::new(
                 PageType::DATA_PAGE,
                 Encoding::PLAIN,
                 1,
-            )]);
+            )]));
         }
         c
     };
-    let mut rg_meta = RowGroupMetaData::default();
-    rg_meta.columns = vec![
+    let rg_meta = RowGroupMetaData::from_columns([
         make_chunk(9000, false), // 0: null_col
         make_chunk(200, true),   // 1: dict_small
         make_chunk(800, true),   // 2: dict_large
         make_chunk(300, false),  // 3: fixed_small
         make_chunk(300, false),  // 4: fixed_large (same compressed size as fixed_small)
         make_chunk(150, false),  // 5: varlen_plain (smaller size, but BYTE_ARRAY tier 3)
-    ];
+    ]);
 
     let dyn_src = Arc::new(StubDyn(AtomicU64::new(0)));
     // Register in mixed order to verify complete cold-start sorting.

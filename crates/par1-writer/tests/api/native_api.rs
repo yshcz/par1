@@ -109,22 +109,22 @@ fn decode(file: &[u8]) -> ParquetMetaData {
 /// what the file holds, field for field.
 fn assert_metadata_matches(written: &ParquetMetaData, file: &[u8]) {
     let decoded = decode(file);
-    assert_eq!(written.file_metadata, decoded.file_metadata);
+    assert_eq!(written.file_metadata(), decoded.file_metadata());
     assert_eq!(written.num_row_groups(), decoded.num_row_groups());
     for (r, (w, d)) in written
-        .row_groups
+        .row_groups()
         .iter()
-        .zip(decoded.row_groups.iter())
+        .zip(decoded.row_groups().iter())
         .enumerate()
     {
         assert_eq!(w.num_columns(), d.num_columns(), "row group {r}");
-        for (c, (w, d)) in w.columns.iter().zip(&d.columns).enumerate() {
+        for (c, (w, d)) in w.columns().zip(d.columns()).enumerate() {
             assert_eq!(w, d, "row group {r}, column {c}");
         }
         assert_eq!(w, d, "row group {r}");
     }
-    assert_eq!(written.column_index, decoded.column_index);
-    assert_eq!(written.offset_index, decoded.offset_index);
+    assert_eq!(written.column_indexes(), decoded.column_indexes());
+    assert_eq!(written.offset_indexes(), decoded.offset_indexes());
 }
 
 /// `row_groups` without the locations that only closing the file sets: the
@@ -134,15 +134,9 @@ fn without_tail_locations(
     options: &WriteOptions,
 ) -> Vec<RowGroupMetaData> {
     let mut row_groups = row_groups.to_vec();
-    for chunk in row_groups.iter_mut().flat_map(|rg| &mut rg.columns) {
-        chunk.column_index_offset = None;
-        chunk.column_index_length = None;
-        chunk.offset_index_offset = None;
-        chunk.offset_index_length = None;
-        if options.bloom_filter_position() == BloomFilterPosition::End {
-            chunk.bloom_filter_offset = None;
-            chunk.bloom_filter_length = None;
-        }
+    let clear_bloom = options.bloom_filter_position() == BloomFilterPosition::End;
+    for rg in &mut row_groups {
+        rg.clear_tail_locations(clear_bloom);
     }
     row_groups
 }
@@ -190,7 +184,7 @@ fn write_and_check(batches: &[RecordBatch], options: &WriteOptions, into_inner: 
     assert_metadata_matches(&metadata, &file);
     let decoded = decode(&file);
     assert_eq!(decoded.num_row_groups(), metadata.num_row_groups());
-    let all = without_tail_locations(&decoded.row_groups, options);
+    let all = without_tail_locations(decoded.row_groups(), options);
     for (after, flushed) in flushed.iter().enumerate() {
         assert_eq!(
             flushed.as_slice(),
@@ -261,11 +255,7 @@ fn nested_metadata_with_bloom_filters_at_end() {
         .with_bloom_filter(Some(BloomFilterOptions::new()))
         .with_bloom_filter_position(BloomFilterPosition::End)
         .with_key_value_metadata([KeyValue::new("k".to_string(), "v".to_string())])
-        .with_sorting_columns(vec![SortingColumn {
-            column_idx: 0,
-            descending: false,
-            nulls_first: true,
-        }])
+        .with_sorting_columns(vec![SortingColumn::new(0, false, true)])
         .with_max_row_group_rows(Some(400))
         .with_data_page_rows(100);
     check(&batches, options);
@@ -365,7 +355,7 @@ fn options_parquet_schema() {
     );
 
     // The file holds the given schema, as both decoders read it.
-    assert_eq!(*decode(&file).file_metadata.schema_descr, schema);
+    assert_eq!(*decode(&file).file_metadata().schema_descr(), schema);
     let metadata = parquet_metadata(file.clone());
     let read_schema = metadata.file_metadata().schema_descr();
     assert_eq!(read_schema.root_schema().name(), "custom");
@@ -461,7 +451,7 @@ fn file_writer_with_encoders_on_threads() {
 
     let metadata = writer.finish().unwrap();
     assert_eq!(metadata.num_row_groups(), 2);
-    assert_eq!(metadata.file_metadata.num_rows, 1000);
+    assert_eq!(metadata.file_metadata().num_rows(), 1000);
     assert_metadata_matches(&metadata, &file);
     assert_reads_back(file, &batches);
 }

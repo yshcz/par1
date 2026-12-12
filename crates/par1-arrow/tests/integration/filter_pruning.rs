@@ -102,8 +102,8 @@ fn rewrite_footer(
     mutate: impl FnOnce(&mut FileMetaData, &mut [RowGroupMetaData]),
 ) -> Bytes {
     let meta = decode_footer(bytes, &MetadataOptions::new()).unwrap();
-    let mut file_meta = meta.file_metadata.clone();
-    let mut row_groups = meta.row_groups.to_vec();
+    let mut file_meta = meta.file_metadata().clone();
+    let mut row_groups = meta.row_groups().to_vec();
     mutate(&mut file_meta, &mut row_groups);
     let mut out = bytes.to_vec();
     encode_footer(&mut out, &file_meta, &row_groups, false).unwrap();
@@ -837,16 +837,18 @@ fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
 
     let raw_type_defined = write_parquet_rgs(&[rg0.clone(), rg2.clone()]);
     let td_bytes = rewrite_footer(&raw_type_defined, |file_meta, row_groups| {
-        file_meta.column_orders = Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)]);
-        row_groups[0].columns[0].statistics = Some(
+        file_meta.set_column_orders(Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(
+            SortOrder::SIGNED,
+        )]));
+        row_groups[0].column_mut(0).set_statistics(Some(
             Statistics::new(Some(StatValue::from(5.0f32)), Some(StatValue::from(5.0f32)))
                 .with_null_count(Some(0)),
-        );
-        row_groups[1].columns[0].statistics = Some(
+        ));
+        row_groups[1].column_mut(0).set_statistics(Some(
             Statistics::new(None, None)
                 .with_null_count(Some(1))
                 .with_nan_count(Some(1)),
-        );
+        ));
     });
     let td_meta = ParquetReader::open_metadata(&td_bytes, OpenOptions::default()).unwrap();
 
@@ -879,14 +881,14 @@ fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
     // IEEE_754_TOTAL_ORDER -0.0-only RG + Eq(+0.0) -> preserves -0.0 sign bits!
     let raw_ieee = write_parquet_rgs(&[rg1]);
     let ieee_bytes = rewrite_footer(&raw_ieee, |file_meta, row_groups| {
-        file_meta.column_orders = Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]);
-        row_groups[0].columns[0].statistics = Some(
+        file_meta.set_column_orders(Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]));
+        row_groups[0].column_mut(0).set_statistics(Some(
             Statistics::new(
                 Some(StatValue::from(-0.0f32)),
                 Some(StatValue::from(-0.0f32)),
             )
             .with_null_count(Some(0)),
-        );
+        ));
     });
     let ieee_meta = ParquetReader::open_metadata(&ieee_bytes, OpenOptions::default()).unwrap();
     assert_matches_reference(
@@ -978,20 +980,20 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
             .build()
             .unwrap();
         let sd = Arc::new(SchemaDescriptor::new(root));
-        file_meta.schema_descr = sd;
-        file_meta.column_orders = None;
-        file_meta.key_value_metadata = None;
-        file_meta.created_by = Some("parquet-mr version 1.8.0".to_owned());
+        file_meta.set_schema_descr(sd);
+        file_meta.set_column_orders(None);
+        file_meta.set_key_value_metadata(None);
+        file_meta.set_created_by(Some("parquet-mr version 1.8.0".to_owned()));
         // Signed byte-by-byte legacy writer recorded min=[00 80] (128) and max=[01 00] (256),
         // or [00 80]..[00 7f] — either way DeprecatedOnly FLBA decimal must be distrusted.
-        row_groups[0].columns[0].statistics = Some(
+        row_groups[0].column_mut(0).set_statistics(Some(
             Statistics::new(
                 Some(StatValue::new(&[0x00, 0x80])),
                 Some(StatValue::new(&[0x01, 0x00])),
             )
             .with_null_count(Some(0))
             .with_min_max_encoding(MinMaxEncoding::DeprecatedOnly),
-        );
+        ));
     });
     let dec_meta = ParquetReader::open_metadata(&dec_bytes, OpenOptions::default()).unwrap();
     assert_matches_reference(
@@ -1018,16 +1020,16 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
 
     // 1.5.0 with bogus corrupted min==max="bogus" must NOT prune when querying "target".
     let mr150_bytes = rewrite_footer(&str_raw, |file_meta, row_groups| {
-        file_meta.column_orders = None;
-        file_meta.created_by = Some("parquet-mr version 1.5.0".to_owned());
-        row_groups[0].columns[0].statistics = Some(
+        file_meta.set_column_orders(None);
+        file_meta.set_created_by(Some("parquet-mr version 1.5.0".to_owned()));
+        row_groups[0].column_mut(0).set_statistics(Some(
             Statistics::new(
                 Some(StatValue::new(b"bogus")),
                 Some(StatValue::new(b"bogus")),
             )
             .with_null_count(Some(0))
             .with_min_max_encoding(MinMaxEncoding::DeprecatedOnly),
-        );
+        ));
     });
     let mr150_meta = ParquetReader::open_metadata(&mr150_bytes, OpenOptions::default()).unwrap();
     assert_matches_reference(
@@ -1044,16 +1046,16 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
 
     // 1.5.0-cdh5.5.0 with valid min==max="target" DOES prune "other" with 0 data bytes read!
     let cdh_bytes = rewrite_footer(&str_raw, |file_meta, row_groups| {
-        file_meta.column_orders = None;
-        file_meta.created_by = Some("parquet-mr version 1.5.0-cdh5.5.0".to_owned());
-        row_groups[0].columns[0].statistics = Some(
+        file_meta.set_column_orders(None);
+        file_meta.set_created_by(Some("parquet-mr version 1.5.0-cdh5.5.0".to_owned()));
+        row_groups[0].column_mut(0).set_statistics(Some(
             Statistics::new(
                 Some(StatValue::new(b"target")),
                 Some(StatValue::new(b"target")),
             )
             .with_null_count(Some(0))
             .with_min_max_encoding(MinMaxEncoding::DeprecatedOnly),
-        );
+        ));
     });
     let cdh_source = CountingSource::new(cdh_bytes);
     let cdh_meta = ParquetReader::open_metadata(&cdh_source, OpenOptions::default()).unwrap();
@@ -1097,13 +1099,13 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
             .build()
             .unwrap();
         let sd = Arc::new(SchemaDescriptor::new(root));
-        file_meta.column_orders = Some(FileMetaData::column_orders_for(&sd));
-        file_meta.schema_descr = sd;
-        file_meta.key_value_metadata = None;
-        row_groups[0].columns[0].statistics = Some(
+        file_meta.set_column_orders(Some(FileMetaData::column_orders_for(&sd)));
+        file_meta.set_schema_descr(sd);
+        file_meta.set_key_value_metadata(None);
+        row_groups[0].column_mut(0).set_statistics(Some(
             Statistics::new(Some(StatValue::new(&[])), Some(StatValue::new(&[0x05])))
                 .with_null_count(Some(0)),
-        );
+        ));
     });
     let empty_dec_meta =
         ParquetReader::open_metadata(&empty_dec_bytes, OpenOptions::default()).unwrap();
@@ -1170,13 +1172,13 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
             .build()
             .unwrap();
         let sd = Arc::new(SchemaDescriptor::new(root));
-        file_meta.column_orders = Some(FileMetaData::column_orders_for(&sd));
-        file_meta.schema_descr = sd;
-        file_meta.key_value_metadata = None;
-        row_groups[0].columns[0].statistics = Some(
+        file_meta.set_column_orders(Some(FileMetaData::column_orders_for(&sd)));
+        file_meta.set_schema_descr(sd);
+        file_meta.set_key_value_metadata(None);
+        row_groups[0].column_mut(0).set_statistics(Some(
             Statistics::new(Some(StatValue::from(1u32)), Some(StatValue::from(256u32)))
                 .with_null_count(Some(0)),
-        );
+        ));
     });
     let u8_wrap_meta =
         ParquetReader::open_metadata(&u8_wrap_bytes, OpenOptions::default()).unwrap();
@@ -1319,8 +1321,9 @@ fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypas
     let c_meta = ParquetReader::open_metadata(&counting, OpenOptions::default()).unwrap();
     counting.reset_counts();
     let tag_leaf = c_meta.leaf_mapping().leaf_for_name("tag").unwrap();
-    let rg1_tag_bytes =
-        c_meta.parquet_metadata().row_groups[1].columns[tag_leaf].total_compressed_size as u64;
+    let rg1_tag_bytes = c_meta.parquet_metadata().row_groups()[1]
+        .column(tag_leaf)
+        .total_compressed_size() as u64;
 
     let dec = FileDecoder::try_new(
         c_meta.clone(),
@@ -2506,11 +2509,12 @@ fn corrupt_column_data_pages(
     use par1_format::page_header::{PageHeaderOptions, PageKind, decode_page_header};
 
     let meta = decode_footer(base, &MetadataOptions::new()).unwrap();
-    let cc = &meta.row_groups[0].columns[col_idx];
+    let cc = meta.row_groups()[0].column(col_idx);
     let chunk_start = cc
-        .dictionary_page_offset
-        .map_or(cc.data_page_offset, |d| d.min(cc.data_page_offset)) as usize;
-    let chunk_end = chunk_start + cc.total_compressed_size as usize;
+        .dictionary_page_offset()
+        .map_or_else(|| cc.data_page_offset(), |d| d.min(cc.data_page_offset()))
+        as usize;
+    let chunk_end = chunk_start + cc.total_compressed_size() as usize;
 
     let mut raw = base.to_vec();
     let mut pos = chunk_start;
@@ -3025,7 +3029,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
     let bin_bytes = write_parquet_rgs_with_props(std::slice::from_ref(&bin_batch), bin_props);
     // Mark `txt` as LogicalType::String in the footer so Utf8Mode::Replace runs.
     let utf8_bad_bytes = rewrite_footer(&bin_bytes, |file_meta, _| {
-        let mut fields = file_meta.schema_descr.root().fields().to_vec();
+        let mut fields = file_meta.schema_descr().root().fields().to_vec();
         fields[0] = SchemaType::Primitive(Arc::new(
             PrimitiveType::builder("txt", PhysicalType::BYTE_ARRAY)
                 .with_repetition(Repetition::OPTIONAL)
@@ -3034,11 +3038,11 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
                 .build()
                 .unwrap(),
         ));
-        let root = GroupType::builder(file_meta.schema_descr.root().name())
+        let root = GroupType::builder(file_meta.schema_descr().root().name())
             .with_fields(fields)
             .build()
             .unwrap();
-        file_meta.schema_descr = Arc::new(SchemaDescriptor::new(root));
+        file_meta.set_schema_descr(Arc::new(SchemaDescriptor::new(root)));
     });
     let replace_cfg =
         OpenOptions::new().with_schema(SchemaOptions::new().with_utf8_mode(Utf8Mode::Replace));
@@ -3072,7 +3076,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         .build();
     let plain_bin_bytes = write_parquet_rgs_with_props(&[bin_batch], plain_bin_props);
     let utf8_bad_plain_bytes = rewrite_footer(&plain_bin_bytes, |file_meta, _| {
-        let mut fields = file_meta.schema_descr.root().fields().to_vec();
+        let mut fields = file_meta.schema_descr().root().fields().to_vec();
         fields[0] = SchemaType::Primitive(Arc::new(
             PrimitiveType::builder("txt", PhysicalType::BYTE_ARRAY)
                 .with_repetition(Repetition::OPTIONAL)
@@ -3081,11 +3085,11 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
                 .build()
                 .unwrap(),
         ));
-        let root = GroupType::builder(file_meta.schema_descr.root().name())
+        let root = GroupType::builder(file_meta.schema_descr().root().name())
             .with_fields(fields)
             .build()
             .unwrap();
-        file_meta.schema_descr = Arc::new(SchemaDescriptor::new(root));
+        file_meta.set_schema_descr(Arc::new(SchemaDescriptor::new(root)));
     });
     let plain_replace_meta =
         ParquetReader::open_metadata(&utf8_bad_plain_bytes, replace_cfg).unwrap();
@@ -3164,11 +3168,12 @@ fn dict_mixed_rle_dictionary_and_plain_fallback_chunk() {
 
     // Verify the chunk actually contains BOTH dictionary-encoded and PLAIN data pages!
     let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
-    let cc = &meta.parquet_metadata().row_groups[0].columns[0];
+    let cc = meta.parquet_metadata().row_groups()[0].column(0);
     let start = cc
-        .dictionary_page_offset
-        .map_or(cc.data_page_offset, |d| d.min(cc.data_page_offset)) as usize;
-    let end = start + cc.total_compressed_size as usize;
+        .dictionary_page_offset()
+        .map_or_else(|| cc.data_page_offset(), |d| d.min(cc.data_page_offset()))
+        as usize;
+    let end = start + cc.total_compressed_size() as usize;
     let mut pos = start;
     let mut dict_pages = 0usize;
     let mut plain_pages = 0usize;
@@ -3292,7 +3297,7 @@ fn dict_lossy_unused_entry_falls_back_without_error() {
 
     // Annotate physical INT64 column `dec` as DECIMAL(9, 2).
     let dec_bytes = rewrite_footer(&raw_bytes, |file_meta, _| {
-        let mut fields = file_meta.schema_descr.root().fields().to_vec();
+        let mut fields = file_meta.schema_descr().root().fields().to_vec();
         fields[0] = SchemaType::Primitive(Arc::new(
             PrimitiveType::builder("dec", PhysicalType::INT64)
                 .with_repetition(Repetition::OPTIONAL)
@@ -3306,11 +3311,11 @@ fn dict_lossy_unused_entry_falls_back_without_error() {
                 .build()
                 .unwrap(),
         ));
-        let root = GroupType::builder(file_meta.schema_descr.root().name())
+        let root = GroupType::builder(file_meta.schema_descr().root().name())
             .with_fields(fields)
             .build()
             .unwrap();
-        file_meta.schema_descr = Arc::new(SchemaDescriptor::new(root));
+        file_meta.set_schema_descr(Arc::new(SchemaDescriptor::new(root)));
     });
 
     let base_meta = ParquetReader::open_metadata(&dec_bytes, OpenOptions::default()).unwrap();

@@ -47,7 +47,7 @@
 //! let mut writer = ParquetWriter::try_new_with(&mut out, schema, options)?;
 //! writer.write(&batch)?;
 //! let metadata = writer.finish()?;
-//! assert_eq!(metadata.file_metadata.num_rows, 3);
+//! assert_eq!(metadata.file_metadata().num_rows(), 3);
 //! # Ok(())
 //! # }
 //! ```

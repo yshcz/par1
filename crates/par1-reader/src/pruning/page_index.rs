@@ -94,10 +94,10 @@ pub(crate) fn prune_pages(
     pad_parquet_816: bool,
 ) -> PageIndexPruning {
     let parquet = metadata.parquet_metadata();
-    let Some(rg_meta) = parquet.row_groups.get(row_group) else {
+    let Some(rg_meta) = parquet.row_groups().get(row_group) else {
         return PageIndexPruning::Unchanged;
     };
-    let Ok(rg_rows) = usize::try_from(rg_meta.num_rows) else {
+    let Ok(rg_rows) = usize::try_from(rg_meta.num_rows()) else {
         return PageIndexPruning::Unchanged;
     };
     if rg_rows == 0 {
@@ -134,14 +134,14 @@ pub(crate) fn prune_pages(
         return PageIndexPruning::Unchanged;
     }
 
-    let schema = &parquet.file_metadata.schema_descr;
+    let schema = parquet.file_metadata().schema_descr();
     let file_size = metadata.file_size();
     let mut combined_sel: Option<RowSelection> = None;
     let mut static_sel: Option<RowSelection> = None;
     let mut pages_skipped: u64 = 0;
 
     for leaf in candidate_leaves {
-        let Some(chunk) = rg_meta.columns.get(leaf) else {
+        let Some(chunk) = rg_meta.get_column(leaf) else {
             continue;
         };
         let Some(descr) = schema.columns().get(leaf) else {
@@ -163,10 +163,10 @@ pub(crate) fn prune_pages(
         } else {
             chunk_range
         };
-        let Some(validated_oi) = validate_offset_index(&oi, chunk_range, rg_meta.num_rows) else {
+        let Some(validated_oi) = validate_offset_index(&oi, chunk_range, rg_meta.num_rows()) else {
             continue;
         };
-        if !validate_column_index(&ci, &validated_oi, &parquet.file_metadata, leaf, descr) {
+        if !validate_column_index(&ci, &validated_oi, parquet.file_metadata(), leaf, descr) {
             continue;
         }
 
@@ -174,7 +174,7 @@ pub(crate) fn prune_pages(
         let dynamic_preds = dynamic_by_leaf.get(&leaf).map(Vec::as_slice).unwrap_or(&[]);
 
         let (keep_static, keep_all) = eval_leaf_pages(
-            &parquet.file_metadata,
+            parquet.file_metadata(),
             leaf,
             descr,
             &validated_oi,

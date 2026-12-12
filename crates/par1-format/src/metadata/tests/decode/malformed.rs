@@ -67,7 +67,7 @@ fn malformed_input_never_panics_and_allocation_is_bounded() {
         footers.push(footer_of(bytes).to_vec());
         let leaves = md.file_metadata.schema_descr.columns();
         for rg in md.row_groups.iter().take(2) {
-            for (chunk, leaf) in rg.columns.iter().zip(leaves) {
+            for (chunk, leaf) in rg.columns().zip(leaves) {
                 if let Some(range) = column_index_range(chunk).unwrap() {
                     column_indexes
                         .push((region(bytes, Some(range)).to_vec(), leaf.physical_type()));

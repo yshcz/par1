@@ -7,8 +7,8 @@ use crate::metadata::tests::fixtures::{
 use crate::metadata::*;
 use crate::statistics::MinMaxEncoding;
 
-/// What the decoded statistics must be, from what `write_thrift` writes for
-/// `spec`.
+/// What the decoded statistics must be, from what `encode_statistics` writes
+/// for `spec`.
 fn check_statistics(spec: &StatsSpec, got: &Statistics, what: &str) {
     let fits = |v: Option<u64>| v.filter(|&v| i64::try_from(v).is_ok());
     let written = |v: &Option<Vec<u8>>| v.clone().filter(|_| !spec.deprecated || spec.compatible);
@@ -64,16 +64,18 @@ fn check_decoded(file: &File, md: &ParquetMetaData, row_groups: &[RowGroupMetaDa
     let ordinals = i16::try_from(row_groups.len()).is_ok();
     for (rg, (got, want)) in md.row_groups.iter().zip(row_groups).enumerate() {
         let (mut got, mut want) = (got.clone(), want.clone());
-        want.ordinal = want.ordinal.filter(|_| ordinals);
-        for (col, (g, w)) in got.columns.iter_mut().zip(&mut want.columns).enumerate() {
+        let ord = want.ordinal().filter(|_| ordinals);
+        want.set_ordinal(ord);
+        for (col, (expected, chunk)) in file.chunks[rg].iter().zip(got.columns()).enumerate() {
             let what = format!("case {case}, row group {rg}, column {col}");
-            match (&file.chunks[rg][col].stats, g.statistics.take()) {
-                (Some(spec), Some(stats)) => check_statistics(spec, &stats, &what),
+            match (&expected.stats, chunk.statistics()) {
+                (Some(spec), Some(stats)) => check_statistics(spec, stats, &what),
                 (None, None) => {}
                 (spec, stats) => panic!("{what}: {spec:?} read as {stats:?}"),
             }
-            w.statistics = None;
         }
+        got.clear_statistics();
+        want.clear_statistics();
         assert_eq!(got, want, "case {case}, row group {rg}");
     }
 }
@@ -95,8 +97,8 @@ fn random_metadata_round_trips() {
         let leaves = file.native.schema_descr.columns();
         let mut row_groups = written.clone();
         for rg in &mut row_groups {
-            for (chunk, leaf) in rg.columns.iter_mut().zip(leaves) {
-                fit_histograms(chunk, leaf);
+            for (col, leaf) in leaves.iter().enumerate() {
+                fit_histograms(rg.column_mut(col), leaf);
             }
         }
         check_decoded(&file, &md, &row_groups, case);
@@ -133,13 +135,13 @@ fn random_metadata_round_trips() {
         let summary = decode_file_summary(metadata).unwrap();
         assert_eq!(
             summary,
-            FileSummary {
-                version: file.native.version,
-                num_rows: file.native.num_rows,
-                num_row_groups: row_groups.len(),
-                created_by: file.native.created_by.clone(),
-                key_value_metadata: file.native.key_value_metadata.clone(),
-            },
+            FileSummary::new(
+                file.native.version(),
+                file.native.num_rows(),
+                row_groups.len(),
+                file.native.created_by().map(str::to_owned),
+                file.native.key_value_metadata().map(<[KeyValue]>::to_vec),
+            ),
             "case {case}"
         );
 
@@ -147,13 +149,9 @@ fn random_metadata_round_trips() {
         assert_eq!(skipped.file_metadata, md.file_metadata, "case {case}");
         for (s, full) in skipped.row_groups.iter().zip(md.row_groups.iter()) {
             let mut want = full.clone();
-            for c in &mut want.columns {
-                c.statistics = None;
-                c.encoding_stats = None;
-                c.unencoded_byte_array_data_bytes = None;
-                c.repetition_level_histogram = None;
-                c.definition_level_histogram = None;
-            }
+            want.clear_statistics();
+            want.clear_encoding_stats();
+            want.clear_size_statistics();
             assert_eq!(*s, want, "case {case}");
         }
 

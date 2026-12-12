@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use parquet::basic as pq;
 use parquet::file::metadata as pqm;
-use parquet::file::page_index::index_reader::decode_column_index;
+use parquet::file::page_index::index_reader::decode_column_index as pq_decode_column_index;
 use parquet::schema::types as pqt;
 
 use super::fixtures::*;
@@ -133,11 +133,8 @@ fn every_annotation_matches_parquet() {
             .iter()
             .map(|leaf| random_chunk(&mut rng, leaf))
             .collect();
-        let rg = RowGroupMetaData {
-            columns: chunks.iter().map(|c| c.native.clone()).collect(),
-            num_rows: 3,
-            ..Default::default()
-        };
+        let rg = RowGroupMetaData::from_columns(chunks.iter().map(|c| c.native.clone()))
+            .with_num_rows(3);
         let reference_rg = pqm::RowGroupMetaData::builder(Arc::clone(&schemas.reference))
             .set_column_metadata(
                 chunks
@@ -202,13 +199,11 @@ fn ordinals_are_written_while_the_row_groups_fit_an_i16() {
                 stats: None,
             };
             let ordinal = i16::try_from(ordinal).ok();
-            row_groups.push(RowGroupMetaData {
-                columns: vec![chunk.native.clone()],
-                num_rows: 1,
-                file_offset: Some(ordinal.map_or(0, i64::from)),
-                ordinal,
-                ..Default::default()
-            });
+            let rg = RowGroupMetaData::from_columns([chunk.native.clone()])
+                .with_num_rows(1)
+                .with_file_offset(Some(ordinal.map_or(0, i64::from)))
+                .with_ordinal(ordinal);
+            row_groups.push(rg);
             let mut ref_b = pqm::RowGroupMetaData::builder(Arc::clone(&schemas.reference))
                 .set_column_metadata(vec![reference_chunk(&chunk, schemas.reference.column(0))])
                 .set_num_rows(1)
@@ -266,7 +261,7 @@ fn column_index_values_are_cut_to_the_type_width() {
         let mut bytes = Vec::new();
         encode_column_index(&mut bytes, &native).unwrap();
         check_column_index(&native, &bytes, t);
-        let decoded = decode_column_index(&bytes, pq_type(t)).unwrap();
+        let decoded = pq_decode_column_index(&bytes, pq_type(t)).unwrap();
         assert_eq!(decoded, reference.build().unwrap());
     }
 
@@ -308,10 +303,7 @@ fn errors_leave_the_output_unchanged() {
         .build()
         .unwrap();
     let schema = Arc::new(SchemaDescriptor::new(root));
-    let rg = RowGroupMetaData {
-        columns: vec![ColumnChunkMetaData::default()],
-        ..Default::default()
-    };
+    let rg = RowGroupMetaData::from_columns([ColumnChunkMetaData::default()]);
     let md = FileMetaData::new(1, 0, None, None, Arc::clone(&schema), None);
     let mut out = vec![1, 2, 3];
 
@@ -386,7 +378,7 @@ fn column_index_without_null_counts() {
         assert_eq!(index.null_counts(), expected.as_deref());
         let mut bytes = Vec::new();
         encode_column_index(&mut bytes, &index).unwrap();
-        let decoded = decode_column_index(&bytes, pq::Type::INT32).unwrap();
+        let decoded = pq_decode_column_index(&bytes, pq::Type::INT32).unwrap();
         assert_eq!(decoded.null_counts(), expected.as_ref());
     }
 }
@@ -427,12 +419,12 @@ fn offsets_shift_unless_they_overflow() {
     let mut index = builder.build();
     index.shift_offsets(-4).unwrap();
     let offsets: Vec<_> = index
-        .page_locations
+        .page_locations()
         .iter()
-        .map(|p| (p.offset, p.first_row_index))
+        .map(|p| (p.offset(), p.first_row_index()))
         .collect();
     assert_eq!(offsets, [(0, 0), (10, 3)]);
-    assert_eq!(index.unencoded_byte_array_data_bytes, Some(vec![7]));
+    assert_eq!(index.unencoded_byte_array_data_bytes(), Some(&[7][..]));
     assert!(index.shift_offsets(i64::MAX).is_err());
-    assert_eq!(index.page_locations[1].offset, 10);
+    assert_eq!(index.page_locations()[1].offset(), 10);
 }

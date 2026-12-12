@@ -569,15 +569,14 @@ fn build_fixture(data: Data, page_index: bool, rows: usize, codec: Compression) 
     let mut writer = ParquetWriter::try_new_with(&mut file, input.schema(), props).unwrap();
     writer.write(&input).unwrap();
     let meta = writer.finish().unwrap();
-    for group in meta.row_groups.iter() {
-        for (leaf, column) in group.columns.iter().enumerate() {
+    for group in meta.row_groups() {
+        for (leaf, column) in group.columns().enumerate() {
             let pages = column
-                .encoding_stats
-                .as_deref()
+                .encoding_stats()
                 .expect("page encodings")
                 .iter()
-                .filter(|s| s.page_type != PageType::DICTIONARY_PAGE)
-                .map(|s| s.encoding);
+                .filter(|s| s.page_type() != PageType::DICTIONARY_PAGE)
+                .map(|s| s.encoding());
             let dict_leaf = dict.is_some_and(|(i, _)| i == leaf);
             if dict_leaf && matches!(data, Data::TextFallbackView) {
                 let mut pages = pages.peekable();
@@ -587,7 +586,7 @@ fn build_fixture(data: Data, page_index: bool, rows: usize, codec: Compression) 
                 }
                 let fell_back = pages.peek().is_some();
                 assert!(pages.all(|encoding| encoding == Encoding::PLAIN));
-                if group.num_rows >= i64::try_from(PAGE_ROWS * 2).unwrap() {
+                if group.num_rows() >= i64::try_from(PAGE_ROWS * 2).unwrap() {
                     assert!(
                         first == Some(Encoding::RLE_DICTIONARY) && fell_back,
                         "fallback fixture must have dictionary and PLAIN data pages"
@@ -605,7 +604,8 @@ fn build_fixture(data: Data, page_index: bool, rows: usize, codec: Compression) 
             }
             if !page_index {
                 assert!(
-                    column.column_index_offset.is_none() && column.offset_index_offset.is_none()
+                    column.column_index_offset().is_none()
+                        && column.offset_index_offset().is_none()
                 );
             }
         }
@@ -977,17 +977,16 @@ fn verify(
 }
 
 fn report_fixture(fixture: &Fixture, name: &str, page_index: bool) {
-    let groups = &fixture.par1_meta.parquet_metadata().row_groups;
+    let groups = fixture.par1_meta.parquet_metadata().row_groups();
     let mut min = i32::MAX;
     let mut max = 0;
-    for column in groups.iter().flat_map(|g| g.columns.iter()) {
+    for column in groups.iter().flat_map(|g| g.columns()) {
         let pages = column
-            .encoding_stats
-            .as_deref()
+            .encoding_stats()
             .expect("page encodings")
             .iter()
-            .filter(|s| s.page_type != PageType::DICTIONARY_PAGE)
-            .map(|s| s.count)
+            .filter(|s| s.page_type() != PageType::DICTIONARY_PAGE)
+            .map(|s| s.count())
             .sum();
         min = min.min(pages);
         max = max.max(pages);

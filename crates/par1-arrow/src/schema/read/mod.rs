@@ -546,14 +546,14 @@ pub fn parquet_to_arrow(
     let key_values = key_value_metadata.unwrap_or_default();
     let mut metadata: HashMap<String, String> = key_values
         .iter()
-        .filter(|kv| kv.key != ARROW_SCHEMA_META_KEY)
-        .filter_map(|kv| Some((kv.key.clone(), kv.value.clone()?)))
+        .filter(|kv| kv.key() != ARROW_SCHEMA_META_KEY)
+        .filter_map(|kv| Some((kv.key().to_owned(), kv.value()?.to_owned())))
         .collect();
     let embedded = if cfg!(feature = "ipc") && options.use_embedded_arrow_schema {
         key_values
             .iter()
-            .rfind(|kv| kv.key == ARROW_SCHEMA_META_KEY && kv.value.is_some())
-            .and_then(|kv| kv.value.as_deref())
+            .rfind(|kv| kv.key() == ARROW_SCHEMA_META_KEY && kv.value().is_some())
+            .and_then(KeyValue::value)
             .and_then(|value| decode_arrow_schema(value).ok())
     } else {
         None

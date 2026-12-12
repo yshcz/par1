@@ -659,8 +659,8 @@ fn random_files_match_arrow_rs() {
         let (file, settings) = random_file(&mut rng);
         let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         let fields = metadata.arrow_schema().fields().len();
-        let row_groups = metadata.parquet_metadata().row_groups.len();
-        let rows = metadata.parquet_metadata().file_metadata.num_rows as usize;
+        let row_groups = metadata.parquet_metadata().row_groups().len();
+        let rows = metadata.parquet_metadata().file_metadata().num_rows() as usize;
         compare(
             &file,
             &Read::all(*[1, 1000, 8192].choose(&mut rng).unwrap()),
@@ -680,14 +680,14 @@ fn delta_and_split_files_match_arrow_rs() {
     for case in 0..50 {
         let (file, s) = random_file_in_other_encodings(&mut rng);
         let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-        for rg in metadata.parquet_metadata().row_groups.iter() {
-            for c in &rg.columns {
+        for rg in metadata.parquet_metadata().row_groups() {
+            for c in rg.columns() {
                 seen.extend(c.encodings().map(|e| e.to_string()));
             }
         }
         let fields = metadata.arrow_schema().fields().len();
-        let row_groups = metadata.parquet_metadata().row_groups.len();
-        let rows = metadata.parquet_metadata().file_metadata.num_rows as usize;
+        let row_groups = metadata.parquet_metadata().row_groups().len();
+        let rows = metadata.parquet_metadata().file_metadata().num_rows() as usize;
         compare(
             &file,
             &Read::all(*[1, 1000, 8192].choose(&mut rng).unwrap()),
@@ -720,8 +720,8 @@ fn files_read_from_a_file_match_bytes() {
         let read = Read::random(
             &mut rng,
             metadata.arrow_schema().fields().len(),
-            metadata.parquet_metadata().row_groups.len(),
-            metadata.parquet_metadata().file_metadata.num_rows as usize,
+            metadata.parquet_metadata().row_groups().len(),
+            metadata.parquet_metadata().file_metadata().num_rows() as usize,
         );
         let (their_schema, theirs) = theirs(&bytes, &read);
         let (schema, batches) = ours(File::open(&path).unwrap(), &read);
@@ -1196,8 +1196,8 @@ fn tasks_run_anywhere_give_the_same_rows() {
         let read = Read::random(
             &mut rng,
             metadata.arrow_schema().fields().len(),
-            metadata.parquet_metadata().row_groups.len(),
-            metadata.parquet_metadata().file_metadata.num_rows as usize,
+            metadata.parquet_metadata().row_groups().len(),
+            metadata.parquet_metadata().file_metadata().num_rows() as usize,
         );
         let mut decoder = FileDecoder::try_new(metadata, read.options()).unwrap();
         let (tasks, _) = all_tasks(&mut decoder, &file, &mut rng);
@@ -1494,7 +1494,8 @@ fn skipping_every_row_group_of_a_long_plan() {
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let mut parquet = meta.parquet_metadata().as_ref().clone();
     let count = 50_000;
-    parquet.row_groups = vec![parquet.row_groups[0].clone(); count].into();
+    let first = parquet.row_groups()[0].clone();
+    parquet.set_row_groups(vec![first; count].into());
     let meta = PreparedMetadata::try_new(
         Arc::new(parquet),
         file.len() as u64,
@@ -1668,11 +1669,11 @@ fn no_columns_count_rows() {
     // A footer that claims `i64::MAX` rows in each row group: one batch
     // each, at once.
     let mut parquet = meta.parquet_metadata().as_ref().clone();
-    let mut groups = parquet.row_groups.to_vec();
+    let mut groups = parquet.row_groups().to_vec();
     for rg in &mut groups {
-        rg.num_rows = i64::MAX;
+        rg.set_num_rows(i64::MAX);
     }
-    parquet.row_groups = groups.into();
+    parquet.set_row_groups(groups.into());
     let huge = PreparedMetadata::try_new(
         Arc::new(parquet),
         file.len() as u64,
@@ -1812,22 +1813,30 @@ fn chunk_claims_are_checked() {
         )
         .unwrap()
     };
-    let groups = meta.parquet_metadata().row_groups.to_vec();
+    let groups = meta.parquet_metadata().row_groups().to_vec();
     type Edit = fn(&mut RowGroupMetaData);
     let cases: [(&str, Edit); 6] = [
         ("past the end", |rg| {
-            rg.columns[0].total_compressed_size = 1 << 40
+            rg.column_mut(0).set_total_compressed_size(1 << 40);
         }),
-        ("negative", |rg| rg.columns[0].data_page_offset = -3),
-        ("values", |rg| rg.columns[1].num_values += 1),
-        ("rows", |rg| rg.num_rows = -1),
-        ("no bytes", |rg| rg.columns[0].total_compressed_size = 0),
-        ("column chunks", |rg| rg.columns.truncate(1)),
+        ("negative", |rg| rg.column_mut(0).set_data_page_offset(-3)),
+        ("values", |rg| {
+            let n = rg.column(1).num_values() + 1;
+            rg.column_mut(1).set_num_values(n);
+        }),
+        ("rows", |rg| rg.set_num_rows(-1)),
+        ("no bytes", |rg| {
+            rg.column_mut(0).set_total_compressed_size(0);
+        }),
+        ("column chunks", |rg| {
+            let first = rg.column(0).to_owned();
+            rg.set_columns([first]);
+        }),
     ];
     for (name, edit) in cases {
         let mut edited = groups.clone();
         edit(&mut edited[1]);
-        let metadata = patched(&|p| p.row_groups = edited.clone().into());
+        let metadata = patched(&|p| p.set_row_groups(edited.clone().into()));
         let mut decoder = FileDecoder::try_new(metadata, ReadOptions::default()).unwrap();
         let mut rng = StdRng::seed_from_u64(8);
         let mut error = None;
@@ -1851,11 +1860,14 @@ fn chunk_claims_are_checked() {
     // A dictionary page offset of 0, or after the data, is not used.
     let file = simple_file_with(30, 10, false);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let mut groups = meta.parquet_metadata().row_groups.to_vec();
-    groups[1].columns[0].dictionary_page_offset = Some(0);
-    groups[2].columns[1].dictionary_page_offset = Some(groups[2].columns[1].data_page_offset + 3);
+    let mut groups = meta.parquet_metadata().row_groups().to_vec();
+    groups[1].column_mut(0).set_dictionary_page_offset(Some(0));
+    let off = groups[2].column(1).data_page_offset() + 3;
+    groups[2]
+        .column_mut(1)
+        .set_dictionary_page_offset(Some(off));
     let mut parquet = meta.parquet_metadata().as_ref().clone();
-    parquet.row_groups = groups.into();
+    parquet.set_row_groups(groups.into());
     let metadata = PreparedMetadata::try_new(
         Arc::new(parquet),
         file.len() as u64,
@@ -1896,11 +1908,10 @@ fn overlapping_chunk_claims_are_rejected() {
     writer.close().unwrap();
     let file = Bytes::from(out);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let rg = &meta.parquet_metadata().row_groups[0];
+    let rg = &meta.parquet_metadata().row_groups()[0];
     let data_end = rg
-        .columns
-        .iter()
-        .map(|c| c.data_page_offset + c.total_compressed_size)
+        .columns()
+        .map(|c| c.data_page_offset() + c.total_compressed_size())
         .max()
         .unwrap();
     let patched = |patch: &dyn Fn(&mut ParquetMetaData)| {
@@ -1914,13 +1925,14 @@ fn overlapping_chunk_claims_are_rejected() {
         .unwrap()
     };
     let overlapping = patched(&|p| {
-        let mut groups = p.row_groups.to_vec();
-        for (i, chunk) in groups[0].columns.iter_mut().enumerate() {
-            chunk.dictionary_page_offset = None;
-            chunk.data_page_offset = 4 + i as i64;
-            chunk.total_compressed_size = data_end - 4 - i as i64;
+        let mut groups = p.row_groups().to_vec();
+        for i in 0..groups[0].num_columns() {
+            let chunk = groups[0].column_mut(i);
+            chunk.set_dictionary_page_offset(None);
+            chunk.set_data_page_offset(4 + i as i64);
+            chunk.set_total_compressed_size(data_end - 4 - i as i64);
         }
-        p.row_groups = groups.into();
+        p.set_row_groups(groups.into());
     });
     let mut decoder = FileDecoder::try_new(overlapping.clone(), ReadOptions::default()).unwrap();
     let e = decoder.poll_row_group().unwrap_err();
@@ -1948,11 +1960,11 @@ fn overlapping_chunk_claims_are_rejected() {
     // A footer whose chunk sizes sum past 2^64 fails too, without
     // overflowing.
     let huge = patched(&|p| {
-        let mut groups = p.row_groups.to_vec();
-        for chunk in &mut groups[0].columns {
-            chunk.total_compressed_size = i64::MAX;
+        let mut groups = p.row_groups().to_vec();
+        for i in 0..groups[0].num_columns() {
+            groups[0].column_mut(i).set_total_compressed_size(i64::MAX);
         }
-        p.row_groups = groups.into();
+        p.set_row_groups(groups.into());
     });
     let mut decoder = FileDecoder::try_new(huge, ReadOptions::default()).unwrap();
     assert!(decoder.poll_row_group().is_err());
@@ -1964,7 +1976,9 @@ fn old_parquet_mr_chunks_are_padded() {
     let file = simple_file(30, 10);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let mut parquet = meta.parquet_metadata().as_ref().clone();
-    parquet.file_metadata.created_by = Some("parquet-mr version 1.2.8".into());
+    parquet
+        .file_metadata_mut()
+        .set_created_by(Some("parquet-mr version 1.2.8".into()));
     let old = PreparedMetadata::try_new(
         Arc::new(parquet),
         file.len() as u64,
@@ -1999,9 +2013,9 @@ fn old_parquet_mr_chunks_are_padded() {
 
     // A chunk of no bytes is an error, not a 100-byte range of padding.
     let mut parquet = old.parquet_metadata().as_ref().clone();
-    let mut groups = parquet.row_groups.to_vec();
-    groups[0].columns[1].total_compressed_size = 0;
-    parquet.row_groups = groups.into();
+    let mut groups = parquet.row_groups().to_vec();
+    groups[0].column_mut(1).set_total_compressed_size(0);
+    parquet.set_row_groups(groups.into());
     let empty = PreparedMetadata::try_new(
         Arc::new(parquet),
         file.len() as u64,

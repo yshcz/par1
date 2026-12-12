@@ -75,7 +75,7 @@ fn quirks_of_other_writers_read_the_same() {
         }
         let leaves = original.file_metadata.schema_descr.columns();
         for rg in original.row_groups.iter() {
-            for (chunk, leaf) in rg.columns.iter().zip(leaves) {
+            for (chunk, leaf) in rg.columns().zip(leaves) {
                 let Ok(Some(range)) = column_index_range(chunk) else {
                     continue;
                 };
@@ -95,7 +95,7 @@ fn quirks_of_other_writers_read_the_same() {
                     );
                 }
             }
-            for chunk in &rg.columns {
+            for chunk in rg.columns() {
                 let Ok(Some(range)) = offset_index_range(chunk) else {
                     continue;
                 };
@@ -164,10 +164,14 @@ fn unknown_enum_and_union_values_are_kept_open() {
         ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNDEFINED)
     );
 
-    let (got, want) = (&md.row_groups[0].columns, &original.row_groups[0].columns);
-    assert_eq!(got[0], want[0], "the unknown encoding is left out");
-    assert_eq!(got[1].encoding_stats, None);
-    assert_eq!(got[2], want[2]);
+    let (got, want) = (&md.row_groups[0], &original.row_groups[0]);
+    assert_eq!(
+        got.column(0),
+        want.column(0),
+        "the unknown encoding is left out"
+    );
+    assert_eq!(got.column(1).encoding_stats(), None);
+    assert_eq!(got.column(2), want.column(2));
 
     // An empty LogicalType union is no logical type; a known logical type
     // drops an unknown converted type.
@@ -193,7 +197,7 @@ fn statistics_as_other_writers_write_them() {
         let meta = column_meta_data(&mut tree, 0, 2);
         *get(meta, 12) = V::Struct(stats);
         let md = decode_tree(&tree).unwrap();
-        md.row_groups[0].columns[2].statistics.clone().unwrap()
+        md.row_groups[0].column(2).statistics().cloned().unwrap()
     };
     let bytes = |b: &[u8]| V::Binary(b.to_vec());
 
@@ -243,7 +247,7 @@ fn statistics_as_other_writers_write_them() {
         (8, V::Bool(true)),
     ]);
     let md = decode_tree(&tree).unwrap();
-    let s = md.row_groups[0].columns[0].statistics.as_ref().unwrap();
+    let s = md.row_groups[0].column(0).statistics().unwrap();
     assert!(s.min_is_exact() && !s.max_is_exact());
 }
 
@@ -265,7 +269,7 @@ fn statistics_exactness_flags_read_and_write_as_they_are() {
             let (_, mut tree) = small_tree();
             *get(column_meta_data(&mut tree, 0, col), 12) = V::Struct(fields.clone());
             let md = decode_tree(&tree).unwrap();
-            let s = md.row_groups[0].columns[col].statistics.clone().unwrap();
+            let s = md.row_groups[0].column(col).statistics().cloned().unwrap();
             let what = format!("column {col}, flags {min_flag:?} {max_flag:?}");
             assert_eq!(
                 (s.raw_min_is_exact(), s.raw_max_is_exact()),
@@ -280,10 +284,7 @@ fn statistics_exactness_flags_read_and_write_as_they_are() {
 
             // Written back as read: absent flags stay absent.
             let mut out = Vec::new();
-            crate::metadata::encode_statistics(
-                &mut crate::thrift::StructEncoder::new(&mut out),
-                &s,
-            );
+            encode_statistics(&mut crate::thrift::StructEncoder::new(&mut out), &s);
             assert_eq!(
                 format!("{:?}", parse(&out)),
                 format!("{fields:?}"),
@@ -292,7 +293,7 @@ fn statistics_exactness_flags_read_and_write_as_they_are() {
             let mut bytes = Vec::new();
             encode_file_metadata(&mut bytes, &md.file_metadata, &md.row_groups, true).unwrap();
             let again = decode_file_metadata(&bytes, &MetadataOptions::new()).unwrap();
-            let t = again.row_groups[0].columns[col].statistics.as_ref();
+            let t = again.row_groups[0].column(col).statistics();
             assert_eq!(t, Some(&s), "{what}");
         }
     }
@@ -400,15 +401,21 @@ fn page_index_quirks_and_errors() {
     let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
     decode_page_indexes(&mut md, &[], 0).unwrap();
     assert!(md.column_index.is_none() && md.offset_index.is_none());
-    row_groups[0].columns[2].column_index_offset = Some(-1);
-    row_groups[0].columns[2].column_index_length = Some(4);
+    row_groups[0]
+        .column_mut(2)
+        .set_column_index_offset(Some(-1));
+    row_groups[0].column_mut(2).set_column_index_length(Some(4));
     let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
     assert!(decode_page_indexes(&mut md, &bytes, 0).is_err());
-    row_groups[0].columns[2].column_index_offset = Some(100);
+    row_groups[0]
+        .column_mut(2)
+        .set_column_index_offset(Some(100));
     let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
     let err = decode_page_indexes(&mut md, &bytes, 101).unwrap_err();
     assert!(matches!(err, ParquetError::EOF(_)), "{err}");
-    row_groups[0].columns[2].column_index_length = Some(bytes.len() as i32);
+    row_groups[0]
+        .column_mut(2)
+        .set_column_index_length(Some(bytes.len() as i32));
     let mut md = ParquetMetaData::new(metadata, row_groups.into());
     let mut file = vec![0; 100];
     file.extend_from_slice(&bytes);
@@ -531,10 +538,7 @@ fn overlapping_page_index_ranges_are_rejected() {
         ..Default::default()
     };
     let row_groups: Vec<_> = (0..400)
-        .map(|_| RowGroupMetaData {
-            columns: vec![chunk.clone()],
-            ..Default::default()
-        })
+        .map(|_| RowGroupMetaData::from_columns([chunk.clone()]))
         .collect();
     let schema = flat_schema(PhysicalType::INT32, 1);
     let metadata = FileMetaData::new(1, 0, None, None, schema, None);
@@ -570,12 +574,17 @@ fn overlapping_page_index_ranges_are_rejected() {
     // The offset index of each column, and the column index of column 2.
     let decode = |offsets: [u64; 3], column_index: u64| {
         let mut row_groups = row_groups.clone();
-        for (chunk, offset) in row_groups[0].columns.iter_mut().zip(offsets) {
-            chunk.offset_index_offset = Some(offset as i64);
-            chunk.offset_index_length = Some(o as i32);
+        for (col, offset) in offsets.into_iter().enumerate() {
+            let chunk = row_groups[0].column_mut(col);
+            chunk.set_offset_index_offset(Some(offset as i64));
+            chunk.set_offset_index_length(Some(o as i32));
         }
-        row_groups[0].columns[2].column_index_offset = Some(column_index as i64);
-        row_groups[0].columns[2].column_index_length = Some(c as i32);
+        row_groups[0]
+            .column_mut(2)
+            .set_column_index_offset(Some(column_index as i64));
+        row_groups[0]
+            .column_mut(2)
+            .set_column_index_length(Some(c as i32));
         let mut md = ParquetMetaData::new(metadata.clone(), row_groups.into());
         decode_page_indexes(&mut md, &file, 0).map(|()| md)
     };
@@ -621,11 +630,7 @@ fn a_field_that_occurs_twice_is_an_error() {
         ),
         ..Default::default()
     };
-    let row_group = RowGroupMetaData {
-        columns: vec![chunk],
-        num_rows: 10,
-        ..Default::default()
-    };
+    let row_group = RowGroupMetaData::from_columns([chunk]).with_num_rows(10);
     let tree_of = |schema: Arc<SchemaDescriptor>, row_groups: &[RowGroupMetaData]| {
         let mut bytes = Vec::new();
         let metadata = FileMetaData::new(1, 10, None, None, schema, None);
@@ -747,24 +752,18 @@ fn level_histograms_of_another_length_than_the_leaf_are_dropped() {
     let md = decode_tree(&tree).unwrap();
     let histograms = |c: &ColumnChunkMetaData| {
         (
-            c.repetition_level_histogram
-                .as_ref()
-                .map(|h| h.values().to_vec()),
-            c.definition_level_histogram
-                .as_ref()
-                .map(|h| h.values().to_vec()),
+            c.repetition_level_histogram().map(|h| h.values().to_vec()),
+            c.definition_level_histogram().map(|h| h.values().to_vec()),
         )
     };
-    let columns = &md.row_groups[0].columns;
-    assert_eq!(histograms(&columns[0]), (Some(vec![4]), Some(vec![1, 3])));
-    for (got, want) in columns[1..]
-        .iter()
-        .zip(&original.row_groups[0].columns[1..])
-    {
+    let rg = &md.row_groups[0];
+    assert_eq!(histograms(rg.column(0)), (Some(vec![4]), Some(vec![1, 3])));
+    for col in 1..rg.num_columns() {
+        let got = rg.column(col);
         assert_eq!(histograms(got), (None, None));
-        let mut want = want.clone();
+        let mut want = original.row_groups[0].column(col).to_owned();
         want.unencoded_byte_array_data_bytes = Some(7);
-        assert_eq!(*got, want);
+        assert_eq!(got.to_owned(), want);
     }
 
     // A column index of two pages of the INT32 leaf `c`, with histograms
@@ -786,8 +785,10 @@ fn level_histograms_of_another_length_than_the_leaf_are_dropped() {
         let index = index_of(rep, def);
         let mut bytes = Vec::new();
         encode_column_index(&mut bytes, &index).unwrap();
-        row_groups[0].columns[2].column_index_offset = Some(0);
-        row_groups[0].columns[2].column_index_length = Some(bytes.len() as i32);
+        row_groups[0].column_mut(2).set_column_index_offset(Some(0));
+        row_groups[0]
+            .column_mut(2)
+            .set_column_index_length(Some(bytes.len() as i32));
         let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
         decode_page_indexes(&mut md, &bytes, 0).unwrap();
         let got = md.column_index(0, 2).cloned().unwrap();
@@ -812,10 +813,7 @@ fn level_histograms_of_another_length_than_the_leaf_are_dropped() {
 #[test]
 fn many_row_groups() {
     let (metadata, row_groups) = small_file();
-    let row_group = RowGroupMetaData {
-        ordinal: None,
-        ..row_groups[0].clone()
-    };
+    let row_group = row_groups[0].clone().with_ordinal(None);
     let row_groups = vec![row_group; 33_000];
     let mut bytes = Vec::new();
     encode_footer(&mut bytes, &metadata, &row_groups, false).unwrap();
@@ -824,7 +822,7 @@ fn many_row_groups() {
     assert_eq!(
         decode_file_summary(footer_of(&bytes))
             .unwrap()
-            .num_row_groups,
+            .num_row_groups(),
         33_000
     );
 }

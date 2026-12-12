@@ -81,11 +81,11 @@ const PARQUET_816_PADDING: u64 = 100;
 /// overflows or lies past the end of the file, and a chunk in another file
 /// (`file_path`), which is [`ParquetError::NYI`].
 pub(crate) fn chunk_range(meta: &ColumnChunkMetaData, file_size: u64) -> Result<Range<u64>> {
-    if meta.file_path.as_deref().is_some_and(|p| !p.is_empty()) {
+    if meta.file_path().is_some_and(|p| !p.is_empty()) {
         return crate::nyi("Reading column chunks in other files (ColumnChunk.file_path)");
     }
-    let data = meta.data_page_offset;
-    let start = match meta.dictionary_page_offset {
+    let data = meta.data_page_offset();
+    let start = match meta.dictionary_page_offset() {
         Some(dictionary) if dictionary > 0 && dictionary < data => dictionary,
         _ => data,
     };
@@ -93,13 +93,18 @@ pub(crate) fn chunk_range(meta: &ColumnChunkMetaData, file_size: u64) -> Result<
         ParquetError::General(format!(
             "Invalid column chunk metadata: {what} (data page offset {data}, dictionary page \
              offset {:?}, compressed size {})",
-            meta.dictionary_page_offset, meta.total_compressed_size
+            meta.dictionary_page_offset(),
+            meta.total_compressed_size()
         ))
     };
     let start = u64::try_from(start).map_err(|_| invalid("a negative offset"))?;
-    let len = u64::try_from(meta.total_compressed_size).map_err(|_| invalid("a negative size"))?;
+    let len =
+        u64::try_from(meta.total_compressed_size()).map_err(|_| invalid("a negative size"))?;
     if len == 0 {
-        return Err(invalid(&format!("no bytes for {} values", meta.num_values)));
+        return Err(invalid(&format!(
+            "no bytes for {} values",
+            meta.num_values()
+        )));
     }
     let end = start
         .checked_add(len)
@@ -143,14 +148,14 @@ pub(crate) fn validate_offset_index(
     rg_num_rows: i64,
 ) -> Option<ValidatedOffsetIndex> {
     let rg_rows = usize::try_from(rg_num_rows).ok()?;
-    let locs = &offset_index.page_locations;
+    let locs = offset_index.page_locations();
     if locs.is_empty() {
         return (rg_rows == 0).then_some(ValidatedOffsetIndex {
             pages: Vec::new(),
             rg_num_rows: 0,
         });
     }
-    if rg_rows == 0 || locs[0].first_row_index != 0 {
+    if rg_rows == 0 || locs[0].first_row_index() != 0 {
         return None;
     }
 
@@ -159,11 +164,11 @@ pub(crate) fn validate_offset_index(
     let mut prev_first_row: usize = 0;
 
     for (i, loc) in locs.iter().enumerate() {
-        if loc.compressed_page_size <= 0 {
+        if loc.compressed_page_size() <= 0 {
             return None;
         }
-        let offset = u64::try_from(loc.offset).ok()?;
-        let size = u64::try_from(loc.compressed_page_size).ok()?;
+        let offset = u64::try_from(loc.offset()).ok()?;
+        let size = u64::try_from(loc.compressed_page_size()).ok()?;
         let page_end = offset.checked_add(size)?;
         if offset < chunk_range.start || page_end > chunk_range.end {
             return None;
@@ -172,7 +177,7 @@ pub(crate) fn validate_offset_index(
             return None;
         }
 
-        let first_row = usize::try_from(loc.first_row_index).ok()?;
+        let first_row = usize::try_from(loc.first_row_index()).ok()?;
         if first_row >= rg_rows {
             return None;
         }
@@ -181,7 +186,7 @@ pub(crate) fn validate_offset_index(
         }
 
         let next_row = match locs.get(i + 1) {
-            Some(next) => usize::try_from(next.first_row_index).ok()?,
+            Some(next) => usize::try_from(next.first_row_index()).ok()?,
             None => rg_rows,
         };
         let row_count = next_row.checked_sub(first_row)?;
@@ -443,11 +448,7 @@ mod tests {
     }
 
     fn make_loc(offset: i64, size: i32, first_row_index: i64) -> PageLocation {
-        let mut loc = PageLocation::default();
-        loc.offset = offset;
-        loc.compressed_page_size = size;
-        loc.first_row_index = first_row_index;
-        loc
+        PageLocation::new(offset, size, first_row_index)
     }
 
     #[test]
@@ -471,41 +472,37 @@ mod tests {
         assert!(validate_offset_index(&empty, 100..400, 0).is_some());
 
         // Arrow C++ 0-row repeated continuation page (duplicate first_row_index == 10) -> rejected!
-        let mut repeated_zero = OffsetIndex::default();
-        repeated_zero.page_locations = vec![
-            make_loc(100, 50, 0),
-            make_loc(150, 50, 10),
-            make_loc(200, 50, 10), // 0-row continuation page!
-            make_loc(250, 50, 20),
-        ];
+        let repeated_zero = OffsetIndex::new(
+            vec![
+                make_loc(100, 50, 0),
+                make_loc(150, 50, 10),
+                make_loc(200, 50, 10), // 0-row continuation page!
+                make_loc(250, 50, 20),
+            ],
+            None,
+        );
         assert!(validate_offset_index(&repeated_zero, 100..400, 30).is_none());
 
         // loc[0].first_row_index != 0 -> rejected.
-        let mut bad_start = OffsetIndex::default();
-        bad_start.page_locations = vec![make_loc(100, 50, 2)];
+        let bad_start = OffsetIndex::new(vec![make_loc(100, 50, 2)], None);
         assert!(validate_offset_index(&bad_start, 100..400, 10).is_none());
 
         // compressed_page_size <= 0 -> rejected.
-        let mut bad_size = OffsetIndex::default();
-        bad_size.page_locations = vec![make_loc(100, 0, 0)];
+        let bad_size = OffsetIndex::new(vec![make_loc(100, 0, 0)], None);
         assert!(validate_offset_index(&bad_size, 100..400, 10).is_none());
 
         // Outside chunk_range -> rejected.
-        let mut out_of_chunk = OffsetIndex::default();
-        out_of_chunk.page_locations = vec![make_loc(99, 50, 0)];
+        let out_of_chunk = OffsetIndex::new(vec![make_loc(99, 50, 0)], None);
         assert!(validate_offset_index(&out_of_chunk, 100..400, 10).is_none());
-        let mut past_chunk = OffsetIndex::default();
-        past_chunk.page_locations = vec![make_loc(360, 50, 0)];
+        let past_chunk = OffsetIndex::new(vec![make_loc(360, 50, 0)], None);
         assert!(validate_offset_index(&past_chunk, 100..400, 10).is_none());
 
         // Overlapping byte offsets -> rejected.
-        let mut overlap = OffsetIndex::default();
-        overlap.page_locations = vec![make_loc(100, 60, 0), make_loc(150, 50, 5)];
+        let overlap = OffsetIndex::new(vec![make_loc(100, 60, 0), make_loc(150, 50, 5)], None);
         assert!(validate_offset_index(&overlap, 100..400, 10).is_none());
 
         // first_row_index >= rg_num_rows -> rejected.
-        let mut past_rows = OffsetIndex::default();
-        past_rows.page_locations = vec![make_loc(100, 50, 0), make_loc(150, 50, 10)];
+        let past_rows = OffsetIndex::new(vec![make_loc(100, 50, 0), make_loc(150, 50, 10)], None);
         assert!(validate_offset_index(&past_rows, 100..400, 10).is_none());
     }
 
@@ -538,7 +535,7 @@ mod tests {
             &voi,
             &int_meta,
             0,
-            int_meta.schema_descr.column(0)
+            int_meta.schema_descr().column(0)
         ));
 
         // 1b) Non-repeated null page with 0 < null_count < row_count is also contradictory,
@@ -557,7 +554,7 @@ mod tests {
             &voi,
             &int_meta,
             0,
-            int_meta.schema_descr.column(0)
+            int_meta.schema_descr().column(0)
         ));
         let mut cib_exact_null = ColumnIndexBuilder::new(Type::INT32);
         cib_exact_null.append(true, &[], &[], Some(5), None);
@@ -573,7 +570,7 @@ mod tests {
             &voi,
             &int_meta,
             0,
-            int_meta.schema_descr.column(0)
+            int_meta.schema_descr().column(0)
         ));
 
         // 2) Inverted min > max rejected.
@@ -597,7 +594,7 @@ mod tests {
             &voi,
             &int_meta,
             0,
-            int_meta.schema_descr.column(0)
+            int_meta.schema_descr().column(0)
         ));
 
         // 3) FLBA wrong width on non-null page rejected, while empty BYTE_ARRAY b"" on non-null page is valid!
@@ -615,7 +612,7 @@ mod tests {
             &voi,
             &flba_meta,
             0,
-            flba_meta.schema_descr.column(0)
+            flba_meta.schema_descr().column(0)
         ));
 
         let ba_meta = single_col_meta(
@@ -632,7 +629,7 @@ mod tests {
             &voi,
             &ba_meta,
             0,
-            ba_meta.schema_descr.column(0)
+            ba_meta.schema_descr().column(0)
         ));
 
         // 4) Float NaN pollution rejected under TYPE_DEFINED_ORDER, accepted under IEEE_754_TOTAL_ORDER.
@@ -670,29 +667,33 @@ mod tests {
             &voi,
             &f_td_meta,
             0,
-            f_td_meta.schema_descr.column(0)
+            f_td_meta.schema_descr().column(0)
         ));
         assert!(validate_column_index(
             &ci_nan,
             &voi,
             &f_ieee_meta,
             0,
-            f_ieee_meta.schema_descr.column(0)
+            f_ieee_meta.schema_descr().column(0)
         ));
     }
 
-    fn chunk(data: i64, dictionary: Option<i64>, size: i64) -> ColumnChunkMetaData {
-        let mut meta = ColumnChunkMetaData::default();
-        meta.data_page_offset = data;
-        meta.dictionary_page_offset = dictionary;
-        meta.total_compressed_size = size;
-        meta
+    fn chunk(
+        data: i64,
+        dictionary: Option<i64>,
+        size: i64,
+    ) -> par1_format::metadata::RowGroupMetaData {
+        let meta = par1_format::metadata::ColumnChunkMetaData::default()
+            .with_data_page_offset(data)
+            .with_dictionary_page_offset(dictionary)
+            .with_total_compressed_size(size);
+        par1_format::metadata::RowGroupMetaData::from_columns([meta])
     }
 
     #[test]
     fn chunk_ranges() {
         let size = 1000;
-        let range = |c: &ColumnChunkMetaData| chunk_range(c, size);
+        let range = |rg: &par1_format::metadata::RowGroupMetaData| chunk_range(rg.column(0), size);
         assert_eq!(range(&chunk(100, None, 50)).unwrap(), 100..150);
         assert_eq!(range(&chunk(100, Some(40), 110)).unwrap(), 40..150);
         // A dictionary offset of 0, or not before the data, is not used.
@@ -720,7 +721,9 @@ mod tests {
         let e = range(&chunk(100, None, 0)).unwrap_err();
         assert!(e.to_string().contains("no bytes"), "{e}");
         let mut elsewhere = chunk(100, None, 50);
-        elsewhere.file_path = Some("other.parquet".into());
+        elsewhere
+            .column_mut(0)
+            .set_file_path(Some("other.parquet".into()));
         let e = range(&elsewhere).unwrap_err();
         assert!(matches!(e, ParquetError::NYI(_)), "{e}");
     }

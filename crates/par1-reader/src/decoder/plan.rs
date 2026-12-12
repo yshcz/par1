@@ -529,7 +529,7 @@ pub(crate) fn prepare_leaf_plans(
     page_index: Option<&dyn PageIndexProvider>,
 ) -> Result<Vec<LeafFetchPlan>> {
     let parquet = metadata.parquet_metadata();
-    let Some(rg) = parquet.row_groups.get(row_group) else {
+    let Some(rg) = parquet.row_groups().get(row_group) else {
         return Err(ParquetError::General(format!(
             "The file has no row group {row_group}"
         )));
@@ -560,22 +560,23 @@ pub(crate) fn prepare_leaf_plans(
         if !seen.insert(column.leaf) {
             continue;
         }
-        let Some(chunk) = rg.columns.get(column.leaf) else {
+        let Some(chunk) = rg.get_column(column.leaf) else {
             return Err(ParquetError::General(format!(
                 "Row group {row_group} has {} column chunks, the schema {} leaves",
-                rg.columns.len(),
+                rg.num_columns(),
                 metadata.parquet_schema().num_columns()
             )));
         };
         let name = || column.descriptor.path().parts().join(".");
         let repeated = column.descriptor.max_rep_level() > 0;
-        if chunk.num_values != rg.num_rows && !(repeated && chunk.num_values > rg.num_rows) {
+        if chunk.num_values() != rg.num_rows() && !(repeated && chunk.num_values() > rg.num_rows())
+        {
             return Err(ParquetError::General(format!(
                 "The column chunk of {} in row group {row_group} has {} values, its row group \
                  {} rows",
                 name(),
-                chunk.num_values,
-                rg.num_rows
+                chunk.num_values(),
+                rg.num_rows()
             )));
         }
         let range = chunk_range(chunk, file_size).map_err(|e| match e {
@@ -594,8 +595,8 @@ pub(crate) fn prepare_leaf_plans(
                      than the {file_size}-byte file holds"
                 ))
             })?;
-        let uncompressed_size = u64::try_from(chunk.total_uncompressed_size).unwrap_or(0);
-        let meta = ChunkMeta::from_metadata(chunk, range.start)?.with_rows(rg.num_rows)?;
+        let uncompressed_size = u64::try_from(chunk.total_uncompressed_size()).unwrap_or(0);
+        let meta = ChunkMeta::from_metadata(chunk, range.start)?.with_rows(rg.num_rows())?;
         let padded_range = if pad_chunks {
             pad_range(range.clone(), file_size)
         } else {
@@ -604,7 +605,7 @@ pub(crate) fn prepare_leaf_plans(
 
         let validated_oi = page_index
             .and_then(|pi| pi.offset_index(row_group, column.leaf))
-            .and_then(|oi| validate_offset_index(&oi, padded_range.clone(), rg.num_rows));
+            .and_then(|oi| validate_offset_index(&oi, padded_range.clone(), rg.num_rows()));
         let dict_prefix_range = validated_oi
             .as_ref()
             .and_then(|oi| dict_prefix_range(range.start, oi));
@@ -638,7 +639,7 @@ pub(crate) fn compute_window_rows(
     window_bytes: usize,
     batch_size: usize,
 ) -> usize {
-    let rg_rows = u64::try_from(rg.num_rows).unwrap_or(0);
+    let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
     if rg_rows == 0 {
         return batch_size.max(1);
     }
@@ -657,12 +658,12 @@ pub(crate) fn compute_window_rows(
             if !seen.insert(l.leaf) {
                 continue;
             }
-            if let Some(chunk) = rg.columns.get(l.leaf) {
+            if let Some(chunk) = rg.get_column(l.leaf) {
                 let bytes = chunk
-                    .unencoded_byte_array_data_bytes
+                    .unencoded_byte_array_data_bytes()
                     .and_then(|b| u64::try_from(b).ok())
                     .filter(|&b| b > 0)
-                    .unwrap_or_else(|| u64::try_from(chunk.total_uncompressed_size).unwrap_or(0));
+                    .unwrap_or_else(|| u64::try_from(chunk.total_uncompressed_size()).unwrap_or(0));
                 let per_row = bytes.div_ceil(rg_rows).max(1);
                 est_row_bytes = est_row_bytes.saturating_add(per_row);
             }
@@ -692,7 +693,7 @@ pub(crate) fn compute_footer_batch_rows(
     if output_columns == 0 {
         return usize::MAX;
     }
-    let rg_rows = u64::try_from(rg.num_rows).unwrap_or(0);
+    let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
     if rg_rows == 0 {
         return batch_size.max(1);
     }
@@ -703,12 +704,12 @@ pub(crate) fn compute_footer_batch_rows(
             if !seen.insert(l.leaf) {
                 continue;
             }
-            if let Some(chunk) = rg.columns.get(l.leaf) {
+            if let Some(chunk) = rg.get_column(l.leaf) {
                 let bytes = chunk
-                    .unencoded_byte_array_data_bytes
+                    .unencoded_byte_array_data_bytes()
                     .and_then(|b| u64::try_from(b).ok())
                     .filter(|&b| b > 0)
-                    .unwrap_or_else(|| u64::try_from(chunk.total_uncompressed_size).unwrap_or(0));
+                    .unwrap_or_else(|| u64::try_from(chunk.total_uncompressed_size()).unwrap_or(0));
                 let per_row = bytes.div_ceil(rg_rows).max(1);
                 est_row_bytes = est_row_bytes.saturating_add(per_row);
             }

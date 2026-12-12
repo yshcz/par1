@@ -119,11 +119,11 @@ impl ReadAt for FaultingSource {
 }
 
 fn chunk_span(chunk: &par1_format::metadata::ColumnChunkMetaData) -> Range<u64> {
-    let start = match chunk.dictionary_page_offset {
-        Some(d) if d > 0 && d < chunk.data_page_offset => d as u64,
-        _ => chunk.data_page_offset as u64,
+    let start = match chunk.dictionary_page_offset() {
+        Some(d) if d > 0 && d < chunk.data_page_offset() => d as u64,
+        _ => chunk.data_page_offset() as u64,
     };
-    start..(start + chunk.total_compressed_size as u64)
+    start..(start + chunk.total_compressed_size() as u64)
 }
 
 fn write_par1_rgs(batches: &[RecordBatch], options: WriteOptions) -> Bytes {
@@ -141,8 +141,8 @@ fn rewrite_footer(
     mutate: impl FnOnce(&mut FileMetaData, &mut [RowGroupMetaData]),
 ) -> Bytes {
     let meta = decode_footer(bytes, &MetadataOptions::new()).unwrap();
-    let mut file_meta = meta.file_metadata.clone();
-    let mut row_groups = meta.row_groups.to_vec();
+    let mut file_meta = meta.file_metadata().clone();
+    let mut row_groups = meta.row_groups().to_vec();
     mutate(&mut file_meta, &mut row_groups);
     let mut out = bytes.to_vec();
     encode_footer(&mut out, &file_meta, &row_groups, false).unwrap();
@@ -212,15 +212,14 @@ fn adaptive_unindexed_fetch_uses_complete_row_group_hits_before_offset() {
             .with_max_row_group_rows(Some(ROWS)),
     );
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let row_groups = &meta.parquet_metadata().row_groups;
+    let row_groups = meta.parquet_metadata().row_groups();
     assert_eq!(row_groups.len(), 4);
-    let payload_size = row_groups[0].columns[1].total_compressed_size as u64;
+    let payload_size = row_groups[0].column(1).total_compressed_size() as u64;
     assert!(row_groups.iter().all(|rg| {
-        rg.columns[1].total_compressed_size as u64 == payload_size
+        rg.column(1).total_compressed_size() as u64 == payload_size
             && rg
-                .columns
-                .iter()
-                .all(|c| c.column_index_offset.is_none() && c.offset_index_offset.is_none())
+                .columns()
+                .all(|c| c.column_index_offset().is_none() && c.offset_index_offset().is_none())
     }));
     let hints = IoHints::REMOTE.with_coalesce_gap(2 * payload_size / 3);
     assert!(
@@ -370,16 +369,16 @@ fn failed_adjacent_filter_prefetch_does_not_fail_the_first_batch() {
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
     let index = metadata.page_index().unwrap().offset_index(0, 0).unwrap();
-    let [first, second] = index.page_locations.as_slice() else {
+    let [first, second] = index.page_locations() else {
         panic!("expected two data pages");
     };
     assert_eq!(
-        first.offset + i64::from(first.compressed_page_size),
-        second.offset
+        first.offset() + i64::from(first.compressed_page_size()),
+        second.offset()
     );
     let source = FaultingSource {
         bytes,
-        fault_at: second.offset as u64,
+        fault_at: second.offset() as u64,
         failures: AtomicU64::new(0),
     };
     let mut reader = ParquetReader::from_metadata(
@@ -548,8 +547,8 @@ fn filter_first_limits_required_payload_to_last_needed_survivor() {
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let metadata = ParquetReader::open_metadata(&file, open).unwrap();
     let index = metadata.page_index().unwrap().offset_index(0, 1).unwrap();
-    assert_eq!(index.page_locations.len(), 8);
-    assert_eq!(metadata.parquet_metadata().row_groups.len(), 2);
+    assert_eq!(index.page_locations().len(), 8);
+    assert_eq!(metadata.parquet_metadata().row_groups().len(), 2);
     let hints = IoHints::REMOTE.with_coalesce_gap(0);
     for offset in [0, 6] {
         for policy in [FetchPolicy::FilterFirst, FetchPolicy::RowGroup] {
@@ -610,10 +609,10 @@ fn filter_first_limits_required_payload_to_last_needed_survivor() {
             assert_eq!(batches, 1);
             if policy == FetchPolicy::FilterFirst {
                 assert_eq!(required_pages, [0, 1]);
-                for p in &index.page_locations[2..] {
-                    let start = p.offset as u64;
+                for p in &index.page_locations()[2..] {
+                    let start = p.offset() as u64;
                     assert_eq!(
-                        source.bytes_overlapping(start..start + p.compressed_page_size as u64),
+                        source.bytes_overlapping(start..start + p.compressed_page_size() as u64),
                         0
                     );
                 }
@@ -729,7 +728,7 @@ fn payload_lookahead_honors_survivor_budget_and_stages_pages_in_order() {
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
     let index = metadata.page_index().unwrap().offset_index(0, 1).unwrap();
-    assert_eq!(index.page_locations.len(), 8);
+    assert_eq!(index.page_locations().len(), 8);
 
     for (offset, limit, budget, pages, decline, tighten) in [
         (0, 6, 1 << 20, &[2, 4, 6][..], false, false),
@@ -775,10 +774,10 @@ fn payload_lookahead_honors_survivor_budget_and_stages_pages_in_order() {
                 assert_eq!(r.column, Some(1));
                 assert_eq!(r.kind, RangeKind::DataPage);
                 let ord = r.page.unwrap();
-                let p = &index.page_locations[ord as usize];
+                let p = &index.page_locations()[ord as usize];
                 assert_eq!(
                     r.range,
-                    p.offset as u64..p.offset as u64 + p.compressed_page_size as u64
+                    p.offset() as u64..p.offset() as u64 + p.compressed_page_size() as u64
                 );
                 ord
             })
@@ -844,10 +843,10 @@ fn payload_lookahead_honors_survivor_budget_and_stages_pages_in_order() {
             .collect();
         assert_eq!(actual, expected);
         for ord in [1, 3, 5, 7] {
-            let page = &index.page_locations[ord];
-            let start = page.offset as u64;
+            let page = &index.page_locations()[ord];
+            let start = page.offset() as u64;
             assert_eq!(
-                source.bytes_overlapping(start..start + page.compressed_page_size as u64),
+                source.bytes_overlapping(start..start + page.compressed_page_size() as u64),
                 0
             );
         }
@@ -1029,8 +1028,8 @@ fn prefetched_nested_pages_are_reused_when_handing_off_a_row_group() {
     let index = metadata.page_index().unwrap().offset_index(0, 1).unwrap();
     let ordinals = selected.map(|row| {
         let ordinal = index
-            .page_locations
-            .partition_point(|p| p.first_row_index <= row as i64)
+            .page_locations()
+            .partition_point(|p| p.first_row_index() <= row as i64)
             - 1;
         ordinal as u32
     });
@@ -1178,14 +1177,14 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     let oi_payload = pi.offset_index(0, 1).expect("payload offset index");
     let oi_s = pi.offset_index(0, 2).expect("s offset index");
     let k_starts: Vec<i64> = oi_k
-        .page_locations
+        .page_locations()
         .iter()
-        .map(|l| l.first_row_index)
+        .map(PageLocation::first_row_index)
         .collect();
     let p_starts: Vec<i64> = oi_payload
-        .page_locations
+        .page_locations()
         .iter()
-        .map(|l| l.first_row_index)
+        .map(PageLocation::first_row_index)
         .collect();
     assert!(k_starts.len() >= 3, "k pages: {k_starts:?}");
     assert!(
@@ -1194,9 +1193,9 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     );
     assert_ne!(k_starts, p_starts, "boundaries must be misaligned");
 
-    let total_pages = (oi_k.page_locations.len()
-        + oi_payload.page_locations.len()
-        + oi_s.page_locations.len()) as u64;
+    let total_pages = (oi_k.page_locations().len()
+        + oi_payload.page_locations().len()
+        + oi_s.page_locations().len()) as u64;
 
     // A) Straddling window size (batch_size = 50) across misaligned pages under
     //    FilterFirst: exact parity AND 0 boundary page re-decompressions!
@@ -1239,8 +1238,8 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     assert!(metrics.pages_decompressed > 0);
 
     // B) 0-survivor filter under FilterFirst -> ZERO payload bytes read!
-    let payload_span = chunk_span(&meta.parquet_metadata().row_groups[0].columns[1]);
-    let s_span = chunk_span(&meta.parquet_metadata().row_groups[0].columns[2]);
+    let payload_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(1));
+    let s_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(2));
     let zero_filter = Filter::Pred {
         target: ColumnTarget::Name("k".into()),
         pred: ColumnPred::Eq(ScalarValue::Int32(999_999)),
@@ -1296,9 +1295,9 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
         &expected_single.batches,
         "FilterFirst single trailing survivor",
     );
-    let first_payload_page = &oi_payload.page_locations[0];
-    let first_payload_range = first_payload_page.offset as u64
-        ..(first_payload_page.offset as u64 + first_payload_page.compressed_page_size as u64);
+    let first_payload_page = &oi_payload.page_locations()[0];
+    let first_payload_range = first_payload_page.offset() as u64
+        ..(first_payload_page.offset() as u64 + first_payload_page.compressed_page_size() as u64);
     assert_eq!(
         source.bytes_overlapping(first_payload_range),
         0,
@@ -1338,14 +1337,14 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
     let pi = clean_meta.page_index().unwrap();
     let oi_k = pi.offset_index(0, 0).unwrap();
     let oi_v = pi.offset_index(0, 1).unwrap();
-    assert!(oi_k.page_locations.len() >= 3);
-    assert!(oi_v.page_locations.len() >= 3);
+    assert!(oi_k.page_locations().len() >= 3);
+    assert!(oi_v.page_locations().len() >= 3);
 
     // Flip the last byte of a data page body (triggers ChecksumMismatch if read).
     let corrupt_page = |base: &Bytes, loc: &PageLocation| -> Bytes {
         let mut raw = base.to_vec();
-        let start = loc.offset as usize;
-        let end = start + loc.compressed_page_size as usize;
+        let start = loc.offset() as usize;
+        let end = start + loc.compressed_page_size() as usize;
         let (_, header_len) =
             decode_page_header(&raw[start..end], &PageHeaderOptions::new()).unwrap();
         let body_last = end - 1;
@@ -1355,8 +1354,8 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
     };
 
     // Case A: Corrupt middle page of `k` (page 1) and prune it via Page Index.
-    let k_p1 = &oi_k.page_locations[1];
-    let k_p1_end = oi_k.page_locations[2].first_row_index as i32;
+    let k_p1 = &oi_k.page_locations()[1];
+    let k_p1_end = oi_k.page_locations()[2].first_row_index() as i32;
     let corrupt_k_file = corrupt_page(&clean_file, k_p1);
 
     // Unfiltered read with verify_checksums(true) MUST fail with ChecksumMismatch.
@@ -1415,9 +1414,9 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
     // Case B: Corrupt middle page of payload `v` (page 1), disable Page Index
     // pruning, and skip payload page 1 via FilterFirst (survivors in page 0 and
     // page 2 only within a single wide window)!
-    let v_p1 = &oi_v.page_locations[1];
-    let v_p1_start = v_p1.first_row_index as i32;
-    let v_p1_end = oi_v.page_locations[2].first_row_index as i32;
+    let v_p1 = &oi_v.page_locations()[1];
+    let v_p1_start = v_p1.first_row_index() as i32;
+    let v_p1_end = oi_v.page_locations()[2].first_row_index() as i32;
     assert!(v_p1_start > 0 && v_p1_end < n as i32);
     let corrupt_v_file = corrupt_page(&clean_file, v_p1);
 
@@ -1485,15 +1484,12 @@ fn partial_corrupt_offset_index_degrades_gracefully_per_column() {
     let orig_pi = base_meta.page_index().unwrap().clone();
 
     // Corrupt OffsetIndex on column 1 (`b`): duplicate first_row_index = 0 (0-row continuation).
-    let mut bad_oi = OffsetIndex::default();
-    let mut l0 = PageLocation::default();
-    l0.offset = base_meta.parquet_metadata().row_groups[0].columns[1].data_page_offset;
-    l0.compressed_page_size = 16;
-    l0.first_row_index = 0;
-    let mut l1 = l0;
-    l1.offset += 16;
-    l1.first_row_index = 0;
-    bad_oi.page_locations = vec![l0, l1];
+    let base_offset = base_meta.parquet_metadata().row_groups()[0]
+        .column(1)
+        .data_page_offset();
+    let l0 = PageLocation::new(base_offset, 16, 0);
+    let l1 = PageLocation::new(base_offset + 16, 16, 0);
+    let bad_oi = OffsetIndex::new(vec![l0, l1], None);
 
     let mut override_offset = HashMap::new();
     override_offset.insert((0, 1), Arc::new(bad_oi));
@@ -1614,14 +1610,15 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
         let mut boundaries = Vec::new();
         for leaf in 1..=3 {
             let oi = index.offset_index(0, leaf).unwrap();
-            let pages = &oi.page_locations;
-            boundaries.push(pages[1].first_row_index);
+            let pages = oi.page_locations();
+            boundaries.push(pages[1].first_row_index());
             let corrupt_loc = pages
                 .windows(2)
-                .find(|pair| pair[0].first_row_index >= 16 && pair[1].first_row_index <= 48)
+                .find(|pair| pair[0].first_row_index() >= 16 && pair[1].first_row_index() <= 48)
                 .map(|pair| &pair[0])
                 .expect("a complete payload page inside the gap");
-            let end = (corrupt_loc.offset + i64::from(corrupt_loc.compressed_page_size)) as usize;
+            let end =
+                (corrupt_loc.offset() + i64::from(corrupt_loc.compressed_page_size())) as usize;
             corrupt[end - 1] ^= 0xff;
         }
         boundaries.sort_unstable();
@@ -1662,7 +1659,7 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
                 .with_offset(1)
                 .with_limit(4)
         };
-        let payload = chunk_span(&meta.parquet_metadata().row_groups[0].columns[3]);
+        let payload = chunk_span(meta.parquet_metadata().row_groups()[0].column(3));
         for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
             let src = RecordingSource::new(corrupt.clone(), IoHints::IN_MEMORY);
             let mut reader =
@@ -1684,13 +1681,13 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
             }
         }
 
-        let actual_start = index.offset_index(0, 3).unwrap().page_locations[1].first_row_index;
+        let actual_start = index.offset_index(0, 3).unwrap().page_locations()[1].first_row_index();
         assert!(actual_start > 1);
         let probe_meta = if version == DataPageVersion::V2 {
             // Data Page v2 headers carry authoritative `num_rows`, so a shifted
             // monotonic `OffsetIndex` must not misalign contiguous reads.
             let mut wrong_rows = (*index.offset_index(0, 3).unwrap()).clone();
-            wrong_rows.page_locations[1].first_row_index -= 1;
+            wrong_rows.page_locations_mut()[1].set_first_row_index(actual_start - 1);
             meta.clone().with_page_index(Arc::new(OverridePageIndex {
                 inner: Arc::clone(index),
                 override_offset: HashMap::from([((0, 3), Arc::new(wrong_rows))]),
@@ -1729,9 +1726,11 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
         for truncated in [false, true] {
             let mut invalid = (*index.offset_index(0, 3).unwrap()).clone();
             if truncated {
-                invalid.page_locations.pop().unwrap();
+                let mut locs = invalid.page_locations().to_vec();
+                locs.pop().unwrap();
+                invalid.set_page_locations(locs);
             } else {
-                invalid.page_locations[1].first_row_index = 0;
+                invalid.page_locations_mut()[1].set_first_row_index(0);
             }
             let fallback = meta.clone().with_page_index(Arc::new(OverridePageIndex {
                 inner: Arc::clone(index),
@@ -1795,7 +1794,7 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
         let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
         let meta = ParquetReader::open_metadata(&file, open).unwrap();
         let oi_items = meta.page_index().unwrap().offset_index(0, 1).unwrap();
-        assert!(oi_items.page_locations.len() >= 4);
+        assert!(oi_items.page_locations().len() >= 4);
 
         // Select rows in page 0 and page 4+, skipping middle pages of `items`.
         let filter = Filter::Pred {
@@ -1876,8 +1875,8 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let v1_meta = ParquetReader::open_metadata(&v1_file, open).unwrap();
     let orig_oi = v1_meta.page_index().unwrap().offset_index(0, 1).unwrap();
-    assert!(orig_oi.page_locations.len() >= 2);
-    let p1 = &orig_oi.page_locations[1];
+    assert!(orig_oi.page_locations().len() >= 2);
+    let p1 = &orig_oi.page_locations()[1];
 
     // Syntactically valid V1 page whose first repetition level is 1 (not 0).
     let mut fake_body = Vec::new();
@@ -1905,17 +1904,17 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
     .unwrap();
     fake_page.extend_from_slice(&fake_body);
     assert!(
-        fake_page.len() <= p1.compressed_page_size as usize,
+        fake_page.len() <= p1.compressed_page_size() as usize,
         "fake page must fit in original slot"
     );
 
     let mut bad_bytes = v1_file.to_vec();
-    let p1_off = p1.offset as usize;
+    let p1_off = p1.offset() as usize;
     bad_bytes[p1_off..p1_off + fake_page.len()].copy_from_slice(&fake_page);
     let bad_file = Bytes::from(bad_bytes);
 
     let mut patched_oi = (*orig_oi).clone();
-    patched_oi.page_locations[1].compressed_page_size = fake_page.len() as i32;
+    patched_oi.page_locations_mut()[1].set_compressed_page_size(fake_page.len() as i32);
     let mut override_offset = HashMap::new();
     override_offset.insert((0, 1), Arc::new(patched_oi));
     let bad_meta = v1_meta.with_page_index(Arc::new(OverridePageIndex {
@@ -1923,7 +1922,7 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
         override_offset,
     }));
 
-    let target_row = p1.first_row_index as i32;
+    let target_row = p1.first_row_index() as i32;
     let res: Result<Vec<RecordBatch>> = ParquetReader::from_decoder(
         bad_file,
         FileDecoder::try_new(
@@ -2002,8 +2001,8 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
     let file_1rtt = write_par1_rgs(&[rg0, rg1], props);
     let file_2rtt = rewrite_footer(&file_1rtt, |_, rgs| {
         for rg in rgs {
-            for col in &mut rg.columns {
-                col.bloom_filter_length = None;
+            for col in 0..rg.num_columns() {
+                rg.column_mut(col).set_bloom_filter_length(None);
             }
         }
     });
@@ -2013,8 +2012,8 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
 
     for (label, file) in [("1-RTT", file_1rtt), ("2-RTT", file_2rtt)] {
         let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-        let rg0_data_span = chunk_span(&meta.parquet_metadata().row_groups[0].columns[0]);
-        let rg1_data_span = chunk_span(&meta.parquet_metadata().row_groups[1].columns[0]);
+        let rg0_data_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(0));
+        let rg1_data_span = chunk_span(meta.parquet_metadata().row_groups()[1].column(0));
         let source = RecordingSource::new(file.clone(), IoHints::LOCAL);
 
         // A) Missing value prunes BOTH RGs with SkipReason::BloomPruned & 0 data chunk I/O.
@@ -2308,7 +2307,7 @@ fn mixed_handoff_dynamic_filter_projection_none_adaptive_and_budgets() {
     );
     assert_eq!(
         src_none.bytes_overlapping(chunk_span(
-            &meta.parquet_metadata().row_groups[0].columns[1]
+            meta.parquet_metadata().row_groups()[0].column(1)
         )),
         0
     );
@@ -2316,7 +2315,7 @@ fn mixed_handoff_dynamic_filter_projection_none_adaptive_and_budgets() {
     // D) FetchPolicy::Adaptive: IN_MEMORY uses 1-RTT RowGroup (reads payload),
     //    whereas REMOTE with small coalesce_gap and <= 25% filter share uses
     //    FilterFirst (0 payload bytes read on 0-survivor RG!).
-    let payload_rg0 = chunk_span(&meta.parquet_metadata().row_groups[0].columns[1]);
+    let payload_rg0 = chunk_span(meta.parquet_metadata().row_groups()[0].column(1));
     let zero_filter = Filter::Pred {
         target: ColumnTarget::Name("k".into()),
         pred: ColumnPred::Eq(ScalarValue::Int32(-1)),
@@ -2476,8 +2475,8 @@ fn lazy_page_index_pruning_skips_rg_and_pages_with_zero_chunk_io() {
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     assert!(meta.page_index().is_none());
 
-    let k_span = chunk_span(&meta.parquet_metadata().row_groups[0].columns[0]);
-    let v_span = chunk_span(&meta.parquet_metadata().row_groups[0].columns[1]);
+    let k_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(0));
+    let v_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(1));
     let source = RecordingSource::new(file.clone(), IoHints::LOCAL);
 
     let mut dec = FileDecoder::try_new(
@@ -2737,7 +2736,7 @@ fn filter_first_projection_none_handoff_tighten_cancel_and_prefetch_gaps() {
     let file5 = write_par1_rgs(&[b5], props5);
     let meta5 = ParquetReader::open_metadata(&file5, open).unwrap();
     let oi_k5 = meta5.page_index().unwrap().offset_index(0, 0).unwrap();
-    assert_eq!(oi_k5.page_locations.len(), 5);
+    assert_eq!(oi_k5.page_locations().len(), 5);
 
     let filter_p0_p4 = Filter::Pred {
         target: ColumnTarget::Name("k".into()),
@@ -2770,9 +2769,9 @@ fn filter_first_projection_none_handoff_tighten_cancel_and_prefetch_gaps() {
         &expected_p0_p4.batches,
         "FilterFirst prefetch skips Page-Index-pruned filter pages",
     );
-    for (idx, loc) in oi_k5.page_locations[1..=3].iter().enumerate() {
+    for (idx, loc) in oi_k5.page_locations()[1..=3].iter().enumerate() {
         let skipped_ord = idx + 1;
-        let span = loc.offset as u64..(loc.offset as u64 + loc.compressed_page_size as u64);
+        let span = loc.offset() as u64..(loc.offset() as u64 + loc.compressed_page_size() as u64);
         assert_eq!(
             src5.bytes_overlapping(span),
             0,
@@ -2985,7 +2984,7 @@ fn boundary_order_ascending_and_descending_page_index_pruning() {
 
     // Verify pruned middle pages of `asc_i` receive 0 bytes of I/O on a selective IN query.
     let oi_asc = pi.offset_index(0, 0).unwrap();
-    assert_eq!(oi_asc.page_locations.len(), num_pages);
+    assert_eq!(oi_asc.page_locations().len(), num_pages);
     let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
     let mut dec = FileDecoder::try_new(
         meta,
@@ -3001,9 +3000,9 @@ fn boundary_order_ascending_and_descending_page_index_pruning() {
     .unwrap();
     let _ = drive_batches(&mut dec, &src);
     // Pages 2..=6 cannot contain 50 (<= 130) or 815 (>= 700), and page 4 is all-null.
-    for (offset_idx, loc) in oi_asc.page_locations[2..=6].iter().enumerate() {
+    for (offset_idx, loc) in oi_asc.page_locations()[2..=6].iter().enumerate() {
         let page_idx = offset_idx + 2;
-        let span = loc.offset as u64..(loc.offset as u64 + loc.compressed_page_size as u64);
+        let span = loc.offset() as u64..(loc.offset() as u64 + loc.compressed_page_size() as u64);
         assert_eq!(
             src.bytes_overlapping(span),
             0,
@@ -3200,8 +3199,8 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
 
     // Verify zero-match RG 1 fetches only filter leaf `names.primary` (leaf 3)
     // and skips sibling leaf `names.extra` (leaf 4) completely under FilterFirst.
-    let rg1_primary_span = chunk_span(&meta.parquet_metadata().row_groups[1].columns[3]);
-    let rg1_extra_span = chunk_span(&meta.parquet_metadata().row_groups[1].columns[4]);
+    let rg1_primary_span = chunk_span(meta.parquet_metadata().row_groups()[1].column(3));
+    let rg1_extra_span = chunk_span(meta.parquet_metadata().row_groups()[1].column(4));
     let src = RecordingSource::new(file.clone(), IoHints::REMOTE);
     let mut dec = FileDecoder::try_new(
         meta,

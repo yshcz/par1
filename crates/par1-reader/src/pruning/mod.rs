@@ -141,8 +141,8 @@ impl<'a> StatisticsConverter<'a> {
         let parquet = self.metadata.parquet_metadata();
         let descr = self.metadata.parquet_schema().column(self.leaf);
         column_min_max_trusted(
-            &parquet.file_metadata,
-            &parquet.row_groups,
+            parquet.file_metadata(),
+            parquet.row_groups(),
             self.leaf,
             descr,
             self.policy,
@@ -168,9 +168,8 @@ impl<'a> StatisticsConverter<'a> {
         for &rg in row_groups {
             let rg_meta = self.row_group(rg)?;
             let count = rg_meta
-                .columns
-                .get(self.leaf)
-                .and_then(|c| c.statistics.as_ref())
+                .get_column(self.leaf)
+                .and_then(|c| c.statistics())
                 .and_then(|s| s.null_count())
                 .or_else(|| self.missing_null_counts_as_zero.then_some(0));
             counts.push(count);
@@ -184,9 +183,8 @@ impl<'a> StatisticsConverter<'a> {
         for &rg in row_groups {
             let rg_meta = self.row_group(rg)?;
             let count = rg_meta
-                .columns
-                .get(self.leaf)
-                .and_then(|c| c.statistics.as_ref())
+                .get_column(self.leaf)
+                .and_then(|c| c.statistics())
                 .and_then(|s| s.distinct_count());
             counts.push(count);
         }
@@ -254,16 +252,16 @@ impl<'a> StatisticsConverter<'a> {
         else {
             return Ok(None);
         };
-        let locs = &oi.page_locations;
-        let rg_rows = rg_meta.num_rows;
+        let locs = oi.page_locations();
+        let rg_rows = rg_meta.num_rows();
         let mut counts = Vec::with_capacity(locs.len());
         for (i, loc) in locs.iter().enumerate() {
-            let next_row = locs.get(i + 1).map_or(rg_rows, |next| next.first_row_index);
-            let count = if loc.first_row_index >= 0
-                && next_row >= loc.first_row_index
-                && next_row <= rg_rows
-            {
-                Some((next_row - loc.first_row_index) as u64)
+            let next_row = locs
+                .get(i + 1)
+                .map_or(rg_rows, |next| next.first_row_index());
+            let first_row = loc.first_row_index();
+            let count = if first_row >= 0 && next_row >= first_row && next_row <= rg_rows {
+                Some((next_row - first_row) as u64)
             } else {
                 None
             };
@@ -273,7 +271,7 @@ impl<'a> StatisticsConverter<'a> {
     }
 
     fn row_group(&self, rg: usize) -> Result<&'a par1_format::metadata::RowGroupMetaData> {
-        let rgs = &self.metadata.parquet_metadata().row_groups;
+        let rgs = self.metadata.parquet_metadata().row_groups();
         rgs.get(rg).ok_or_else(|| {
             ParquetError::InvalidInput(format!(
                 "Row group {rg} out of range (file has {} row groups)",
@@ -288,9 +286,9 @@ impl<'a> StatisticsConverter<'a> {
         let mut values = Vec::with_capacity(row_groups.len());
         for &rg in row_groups {
             let rg_meta = self.row_group(rg)?;
-            let bound = rg_meta.columns.get(self.leaf).and_then(|chunk| {
+            let bound = rg_meta.get_column(self.leaf).and_then(|chunk| {
                 let resolved = resolve_row_group_stats(
-                    &parquet.file_metadata,
+                    parquet.file_metadata(),
                     self.leaf,
                     descr,
                     chunk,
@@ -314,18 +312,18 @@ impl<'a> StatisticsConverter<'a> {
         let mut meta_flags = Vec::with_capacity(row_groups.len());
         for &rg in row_groups {
             let rg_meta = self.row_group(rg)?;
-            let Some(chunk) = rg_meta.columns.get(self.leaf) else {
+            let Some(chunk) = rg_meta.get_column(self.leaf) else {
                 values.push(None);
                 meta_flags.push((false, None));
                 continue;
             };
-            let Some(stats) = chunk.statistics.as_ref() else {
+            let Some(stats) = chunk.statistics() else {
                 values.push(None);
                 meta_flags.push((false, None));
                 continue;
             };
             let resolved = resolve_row_group_stats(
-                &parquet.file_metadata,
+                parquet.file_metadata(),
                 self.leaf,
                 descr,
                 chunk,
@@ -372,7 +370,7 @@ impl<'a> StatisticsConverter<'a> {
         let mut values = Vec::with_capacity(n);
         for i in 0..n {
             let resolved =
-                resolve_page_stats(&parquet.file_metadata, self.leaf, descr, &ci, i, None);
+                resolve_page_stats(parquet.file_metadata(), self.leaf, descr, &ci, i, None);
             values.push(if is_min {
                 resolved.converter_min
             } else {

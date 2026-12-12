@@ -477,7 +477,7 @@ impl DecoderBuilder {
     /// The row groups to read, in order, with those known to produce
     /// nothing already marked.
     fn plan(&self) -> Result<Vec<PlannedRowGroup>> {
-        let row_groups = &self.metadata.parquet_metadata().row_groups;
+        let row_groups = self.metadata.parquet_metadata().row_groups();
         let Some(specs) = &self.settings.row_groups else {
             return Ok((0..row_groups.len())
                 .enumerate()
@@ -502,8 +502,11 @@ impl DecoderBuilder {
             let mut skip = None;
             let mut selection = None;
             if let Some(sel) = &spec.selection {
-                let rows = usize::try_from(rg.num_rows).map_err(|_| {
-                    ParquetError::General(format!("Row group {row_group} has {} rows", rg.num_rows))
+                let rows = usize::try_from(rg.num_rows()).map_err(|_| {
+                    ParquetError::General(format!(
+                        "Row group {row_group} has {} rows",
+                        rg.num_rows()
+                    ))
                 })?;
                 if sel.total_rows() != rows {
                     return Err(ParquetError::InvalidInput(format!(

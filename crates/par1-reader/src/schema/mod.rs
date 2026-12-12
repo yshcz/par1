@@ -210,8 +210,8 @@ pub(crate) fn parquet_to_schema(
     let mut metadata: BTreeMap<String, String> = key_value_metadata
         .unwrap_or_default()
         .iter()
-        .filter(|kv| kv.key != ARROW_SCHEMA_META_KEY)
-        .filter_map(|kv| Some((kv.key.clone(), kv.value.clone()?)))
+        .filter(|kv| kv.key() != ARROW_SCHEMA_META_KEY)
+        .filter_map(|kv| Some((kv.key().to_owned(), kv.value()?.to_owned())))
         .collect();
     if let Some(hint) = hint {
         for (key, value) in hint.metadata() {

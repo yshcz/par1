@@ -226,9 +226,9 @@ fn page_sizes_of_the_footer_are_not_trusted() {
     let file = pages_of_100(Arc::clone(&array), "zstd");
     let footer = footer(&file);
     let chunk = &chunks(&file)[0];
-    let mut c = footer.row_groups[0].column(0).clone();
-    c.total_uncompressed_size = -1;
-    let meta = ChunkMeta::from_metadata(&c, chunk.meta.file_offset).unwrap();
+    let mut rg = footer.row_groups()[0].clone();
+    rg.column_mut(0).set_total_uncompressed_size(-1);
+    let meta = ChunkMeta::from_metadata(rg.column(0), chunk.meta.file_offset).unwrap();
     let mut r = super::FlatLeafDecoder::try_new(
         chunk.data.clone(),
         &chunk.column,

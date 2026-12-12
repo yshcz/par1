@@ -299,17 +299,14 @@ pub(super) fn small_file() -> (FileMetaData, Vec<RowGroupMetaData>) {
         }]),
         ..Default::default()
     };
-    let row_group = RowGroupMetaData {
-        columns: vec![
-            chunk(StatValue::new(b"abc"), StatValue::new(b"xyz")),
-            chunk(StatValue::from(-5i64), StatValue::from(7i64)),
-            chunk(StatValue::from(-3i32), StatValue::from(9i32)),
-        ],
-        total_byte_size: 300,
-        num_rows: 10,
-        ordinal: Some(0),
-        ..Default::default()
-    };
+    let row_group = RowGroupMetaData::from_columns([
+        chunk(StatValue::new(b"abc"), StatValue::new(b"xyz")),
+        chunk(StatValue::from(-5i64), StatValue::from(7i64)),
+        chunk(StatValue::from(-3i32), StatValue::from(9i32)),
+    ])
+    .with_total_byte_size(300)
+    .with_num_rows(10)
+    .with_ordinal(Some(0));
     let orders = FileMetaData::column_orders_for(&schema);
     let metadata = FileMetaData::new(2, 10, None, None, schema, Some(orders));
     (metadata, vec![row_group])

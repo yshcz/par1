@@ -339,20 +339,21 @@ pub fn random_chunk(rng: &mut Rng, leaf: &ColumnDescriptor) -> ColumnChunkMetaDa
         })
     };
     let mut c = ColumnChunkMetaData::default();
-    c.file_path = rng.chance(5).then(|| "other.parquet".to_string());
-    c.file_offset = 0;
-    c.compression = random_compression_codec(rng);
-    c.encodings = encodings;
-    c.num_values = rng.i64();
-    c.total_uncompressed_size = rng.i64();
-    c.total_compressed_size = rng.i64();
-    c.data_page_offset = rng.i64();
-    c.index_page_offset = rng.chance(10).then(|| rng.i64());
-    c.dictionary_page_offset = rng.chance(40).then(|| rng.i64());
-    c.statistics = rng
-        .chance(70)
-        .then(|| random_stats(rng, t, leaf.type_length().unwrap_or(-1)));
-    c.encoding_stats = rng.chance(70).then(|| {
+    c.set_file_path(rng.chance(5).then(|| "other.parquet".to_string()));
+    c.set_file_offset(0);
+    c.set_compression(random_compression_codec(rng));
+    c.set_encodings(encodings);
+    c.set_num_values(rng.i64());
+    c.set_total_uncompressed_size(rng.i64());
+    c.set_total_compressed_size(rng.i64());
+    c.set_data_page_offset(rng.i64());
+    c.set_index_page_offset(rng.chance(10).then(|| rng.i64()));
+    c.set_dictionary_page_offset(rng.chance(40).then(|| rng.i64()));
+    c.set_statistics(
+        rng.chance(70)
+            .then(|| random_stats(rng, t, leaf.type_length().unwrap_or(-1))),
+    );
+    c.set_encoding_stats(rng.chance(70).then(|| {
         (0..rng.below(5))
             .map(|_| {
                 let page_type = *rng.pick(PageType::VARIANTS);
@@ -360,12 +361,12 @@ pub fn random_chunk(rng: &mut Rng, leaf: &ColumnDescriptor) -> ColumnChunkMetaDa
                 PageEncodingStats::new(page_type, encoding, rng.i32())
             })
             .collect()
-    });
-    c.bloom_filter_offset = rng.chance(20).then(|| rng.i64());
-    c.bloom_filter_length = rng.chance(20).then(|| rng.i32());
-    c.unencoded_byte_array_data_bytes = rng.chance(30).then(|| rng.i64());
-    c.repetition_level_histogram = histogram(rng, leaf.max_rep_level());
-    c.definition_level_histogram = histogram(rng, leaf.max_def_level());
+    }));
+    c.set_bloom_filter_offset(rng.chance(20).then(|| rng.i64()));
+    c.set_bloom_filter_length(rng.chance(20).then(|| rng.i32()));
+    c.set_unencoded_byte_array_data_bytes(rng.chance(30).then(|| rng.i64()));
+    c.set_repetition_level_histogram(histogram(rng, leaf.max_rep_level()));
+    c.set_definition_level_histogram(histogram(rng, leaf.max_def_level()));
     c
 }
 
@@ -470,24 +471,19 @@ pub fn random_file(rng: &mut Rng) -> File {
         }
         let sorting_columns = rng.chance(30).then(|| {
             (0..rng.below(4))
-                .map(|_| SortingColumn {
-                    column_idx: rng.i32(),
-                    descending: rng.chance(50),
-                    nulls_first: rng.chance(50),
-                })
+                .map(|_| SortingColumn::new(rng.i32(), rng.chance(50), rng.chance(50)))
                 .collect::<Vec<_>>()
         });
-        let mut row_group = RowGroupMetaData::default();
-        row_group.columns = columns;
-        row_group.total_byte_size = rng.i64();
-        row_group.num_rows = rng.i64().abs();
-        row_group.sorting_columns = sorting_columns;
-        row_group.file_offset = rng.chance(80).then(|| rng.i64());
-        row_group.ordinal = match ordinals {
+        let mut row_group = RowGroupMetaData::from_columns(columns);
+        row_group.set_total_byte_size(rng.i64());
+        row_group.set_num_rows(rng.i64().abs());
+        row_group.set_sorting_columns(sorting_columns);
+        row_group.set_file_offset(rng.chance(80).then(|| rng.i64()));
+        row_group.set_ordinal(match ordinals {
             0 => None,
             1 => rng.chance(50).then(|| rng.i32() as i16),
             _ => Some(rg as i16),
-        };
+        });
         row_groups.push(row_group);
     }
 
@@ -519,7 +515,7 @@ pub fn random_file(rng: &mut Rng) -> File {
     };
     let file_metadata = FileMetaData::new(
         *rng.pick(&[1, 2]),
-        row_groups.iter().map(|rg| rg.num_rows).sum(),
+        row_groups.iter().map(RowGroupMetaData::num_rows).sum(),
         rng.chance(80).then(|| "par1 test".to_string()),
         key_value_metadata,
         Arc::clone(&schema),
@@ -533,35 +529,38 @@ pub fn random_file(rng: &mut Rng) -> File {
     let mut bloom_filters = Vec::new();
     for rg in &mut row_groups {
         let mut filters = Vec::new();
-        for chunk in &mut rg.columns {
+        for col in 0..rg.num_columns() {
             let filter = rng.chance(30).then(|| random_bloom_filter(rng));
             if let Some(filter) = &filter {
                 let start = out.len();
                 filter.encode(&mut out);
-                chunk.bloom_filter_offset = Some(start as i64);
-                chunk.bloom_filter_length = rng.chance(80).then_some((out.len() - start) as i32);
+                let chunk = rg.column_mut(col);
+                chunk.set_bloom_filter_offset(Some(start as i64));
+                chunk.set_bloom_filter_length(rng.chance(80).then_some((out.len() - start) as i32));
             }
             filters.push(filter);
         }
         bloom_filters.push(filters);
     }
     for (rg, indexes) in row_groups.iter_mut().zip(&column_indexes) {
-        for (chunk, index) in rg.columns.iter_mut().zip(indexes) {
+        for (col, index) in indexes.iter().enumerate().take(rg.num_columns()) {
             if let Some(index) = index {
                 let start = out.len();
                 encode_column_index(&mut out, index).unwrap();
-                chunk.column_index_offset = Some(start as i64);
-                chunk.column_index_length = Some((out.len() - start) as i32);
+                let chunk = rg.column_mut(col);
+                chunk.set_column_index_offset(Some(start as i64));
+                chunk.set_column_index_length(Some((out.len() - start) as i32));
             }
         }
     }
     for (rg, indexes) in row_groups.iter_mut().zip(&offset_indexes) {
-        for (chunk, index) in rg.columns.iter_mut().zip(indexes) {
+        for (col, index) in indexes.iter().enumerate().take(rg.num_columns()) {
             if let Some(index) = index {
                 let start = out.len();
                 encode_offset_index(&mut out, index).unwrap();
-                chunk.offset_index_offset = Some(start as i64);
-                chunk.offset_index_length = Some((out.len() - start) as i32);
+                let chunk = rg.column_mut(col);
+                chunk.set_offset_index_offset(Some(start as i64));
+                chunk.set_offset_index_length(Some((out.len() - start) as i32));
             }
         }
     }
@@ -570,12 +569,14 @@ pub fn random_file(rng: &mut Rng) -> File {
     let mut metadata = ParquetMetaData::new(file_metadata, row_groups.into());
     if page_index {
         let ncols = schema.num_columns();
-        metadata.column_index =
+        metadata.set_column_indexes(
             PageIndexes::from_flat(ncols, column_indexes.into_iter().flatten().collect())
-                .map(Arc::new);
-        metadata.offset_index =
+                .map(Arc::new),
+        );
+        metadata.set_offset_indexes(
             PageIndexes::from_flat(ncols, offset_indexes.into_iter().flatten().collect())
-                .map(Arc::new);
+                .map(Arc::new),
+        );
     }
     File {
         metadata,
@@ -636,27 +637,29 @@ pub fn statistics_as_read(stats: &Statistics, t: Type) -> Statistics {
 /// written the reader numbers the row groups; a type-defined column order
 /// gets the sort order of its column.
 pub fn metadata_as_read(metadata: &ParquetMetaData) -> ParquetMetaData {
-    let schema = &metadata.file_metadata.schema_descr;
-    let mut row_groups = metadata.row_groups.to_vec();
+    let schema = metadata.file_metadata().schema_descr();
+    let mut row_groups = metadata.row_groups().to_vec();
     let write_ordinals = i16::try_from(row_groups.len()).is_ok();
     for rg in &mut row_groups {
-        rg.ordinal = rg.ordinal.filter(|_| write_ordinals);
-        for (chunk, leaf) in rg.columns.iter_mut().zip(schema.columns()) {
-            chunk.statistics = chunk
-                .statistics
-                .as_ref()
+        rg.set_ordinal(rg.ordinal().filter(|_| write_ordinals));
+        for (col, leaf) in schema.columns().iter().enumerate().take(rg.num_columns()) {
+            let stats = rg
+                .column(col)
+                .statistics()
                 .map(|s| statistics_as_read(s, leaf.physical_type()));
+            rg.column_mut(col).set_statistics(stats);
         }
     }
-    if row_groups.iter().all(|rg| rg.ordinal.is_none()) {
+    if row_groups.iter().all(|rg| rg.ordinal().is_none()) {
         for (i, rg) in row_groups.iter_mut().enumerate() {
-            rg.ordinal = Some(i as i16);
+            rg.set_ordinal(Some(i as i16));
         }
     }
-    let mut file_metadata = metadata.file_metadata.clone();
-    if let Some(orders) = &mut file_metadata.column_orders {
+    let mut file_metadata = metadata.file_metadata().clone();
+    if let Some(orders) = file_metadata.column_orders() {
+        let mut orders = orders.to_vec();
         for (order, leaf) in orders.iter_mut().zip(schema.columns()) {
-            if let ColumnOrder::TYPE_DEFINED_ORDER(_) = order {
+            if let ColumnOrder::TYPE_DEFINED_ORDER(_) = *order {
                 *order = ColumnOrder::TYPE_DEFINED_ORDER(ColumnOrder::sort_order_for_type(
                     leaf.logical_type(),
                     leaf.converted_type(),
@@ -665,9 +668,9 @@ pub fn metadata_as_read(metadata: &ParquetMetaData) -> ParquetMetaData {
                 ));
             }
         }
+        file_metadata.set_column_orders(Some(orders));
     }
-    let mut out = ParquetMetaData::new(file_metadata, row_groups.into());
-    out.column_index.clone_from(&metadata.column_index);
-    out.offset_index.clone_from(&metadata.offset_index);
-    out
+    ParquetMetaData::new(file_metadata, row_groups.into())
+        .with_column_indexes(metadata.column_indexes_ptr().cloned())
+        .with_offset_indexes(metadata.offset_indexes_ptr().cloned())
 }

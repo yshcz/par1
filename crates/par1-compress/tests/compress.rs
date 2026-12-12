@@ -267,14 +267,14 @@ impl HandChunk {
         codec: Compression,
         encodings: &[Encoding],
     ) -> Chunk {
-        let mut metadata = ColumnChunkMetaData::default();
-        metadata.compression = codec.codec();
-        metadata.encodings = EncodingMask::new_from_encodings(encodings.iter());
-        metadata.total_compressed_size = self.bytes.len() as i64;
-        metadata.total_uncompressed_size = self.uncompressed as i64;
-        metadata.num_values = self.num_values;
-        metadata.data_page_offset = self.data_page_offset as i64;
-        metadata.dictionary_page_offset = self.dictionary.then_some(0);
+        let metadata = ColumnChunkMetaData::new()
+            .with_compression(codec.codec())
+            .with_encodings(EncodingMask::new_from_encodings(encodings.iter()))
+            .with_total_compressed_size(self.bytes.len() as i64)
+            .with_total_uncompressed_size(self.uncompressed as i64)
+            .with_num_values(self.num_values)
+            .with_data_page_offset(self.data_page_offset as i64)
+            .with_dictionary_page_offset(self.dictionary.then_some(0));
 
         let bytes_written = self.bytes.len() as u64;
         let rows_written = self.num_values as u64;

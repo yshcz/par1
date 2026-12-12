@@ -330,7 +330,6 @@ impl<W: Write> ArrowWriter<W> {
     /// footer was written or an error left the file incomplete.
     pub fn append_key_value_metadata(&mut self, kv: KeyValue) {
         if let CompatState::Open(inner) = self.state_mut() {
-            let kv = key_value_from_parquet(&kv);
             inner.append_metadata(kv.key, kv.value);
         }
     }

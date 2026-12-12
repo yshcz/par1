@@ -302,28 +302,126 @@ impl ColumnIndexBuilder {
 
 /// The location of a page (Thrift `PageLocation`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub struct PageLocation {
+    offset: i64,
+    compressed_page_size: i32,
+    first_row_index: i64,
+}
+
+impl PageLocation {
+    /// A page at file `offset` of `compressed_page_size` bytes (header
+    /// included), starting at `first_row_index` in its row group.
+    #[inline]
+    pub const fn new(offset: i64, compressed_page_size: i32, first_row_index: i64) -> Self {
+        Self {
+            offset,
+            compressed_page_size,
+            first_row_index,
+        }
+    }
+
     /// The file offset of the page, header included.
-    pub offset: i64,
+    #[inline]
+    pub const fn offset(&self) -> i64 {
+        self.offset
+    }
+
     /// The length of the page, header included.
-    pub compressed_page_size: i32,
+    #[inline]
+    pub const fn compressed_page_size(&self) -> i32 {
+        self.compressed_page_size
+    }
+
     /// The index of the first row of the page in its row group.
-    pub first_row_index: i64,
+    #[inline]
+    pub const fn first_row_index(&self) -> i64 {
+        self.first_row_index
+    }
+
+    /// Sets the file offset of the page.
+    #[inline]
+    pub fn set_offset(&mut self, offset: i64) {
+        self.offset = offset;
+    }
+
+    /// Sets the compressed length of the page, header included.
+    #[inline]
+    pub fn set_compressed_page_size(&mut self, compressed_page_size: i32) {
+        self.compressed_page_size = compressed_page_size;
+    }
+
+    /// Sets the index of the first row of the page in its row group.
+    #[inline]
+    pub fn set_first_row_index(&mut self, first_row_index: i64) {
+        self.first_row_index = first_row_index;
+    }
 }
 
 /// The offset index of a column chunk (Thrift `OffsetIndex`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub struct OffsetIndex {
-    /// The location of each page.
-    pub page_locations: Vec<PageLocation>,
-    /// The total length of the `BYTE_ARRAY` values of each page, without
-    /// their length prefixes.
-    pub unencoded_byte_array_data_bytes: Option<Vec<i64>>,
+    page_locations: Vec<PageLocation>,
+    unencoded_byte_array_data_bytes: Option<Vec<i64>>,
 }
 
 impl OffsetIndex {
+    /// An offset index of `page_locations` and optional per-page
+    /// `unencoded_byte_array_data_bytes`.
+    #[inline]
+    pub fn new(
+        page_locations: Vec<PageLocation>,
+        unencoded_byte_array_data_bytes: Option<Vec<i64>>,
+    ) -> Self {
+        Self {
+            page_locations,
+            unencoded_byte_array_data_bytes,
+        }
+    }
+
+    /// The number of pages in this index.
+    #[inline]
+    pub fn num_pages(&self) -> usize {
+        self.page_locations.len()
+    }
+
+    /// The location of each page.
+    #[inline]
+    pub fn page_locations(&self) -> &[PageLocation] {
+        &self.page_locations
+    }
+
+    /// Mutable access to the page locations.
+    #[inline]
+    pub fn page_locations_mut(&mut self) -> &mut [PageLocation] {
+        &mut self.page_locations
+    }
+
+    /// The total length of the `BYTE_ARRAY` values of each page, without
+    /// their length prefixes.
+    #[inline]
+    pub fn unencoded_byte_array_data_bytes(&self) -> Option<&[i64]> {
+        self.unencoded_byte_array_data_bytes.as_deref()
+    }
+
+    /// Replaces the page locations.
+    #[inline]
+    pub fn set_page_locations(&mut self, page_locations: Vec<PageLocation>) {
+        self.page_locations = page_locations;
+    }
+
+    /// Sets `unencoded_byte_array_data_bytes`.
+    #[inline]
+    pub fn set_unencoded_byte_array_data_bytes(&mut self, bytes: Option<Vec<i64>>) {
+        self.unencoded_byte_array_data_bytes = bytes;
+    }
+
+    /// Returns this offset index with `unencoded_byte_array_data_bytes` set.
+    #[inline]
+    pub fn with_unencoded_byte_array_data_bytes(mut self, bytes: Option<Vec<i64>>) -> Self {
+        self.unencoded_byte_array_data_bytes = bytes;
+        self
+    }
+
     /// Adds `shift` to the offset of every page, such as to rebase them from
     /// a chunk buffer to the file. Errors, leaving them unchanged, if an
     /// offset would overflow.
