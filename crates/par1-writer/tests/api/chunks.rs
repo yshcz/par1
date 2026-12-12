@@ -673,12 +673,12 @@ fn many_row_groups_and_columns() {
     assert_eq!(helpers::summarize(&meta), helpers::summarize(&ometa));
 }
 
-/// The native `FileWriter` appends a chunk only where its schema has the
+/// The native `ParquetWriter` appends a chunk only where its schema has the
 /// chunk's column: not a chunk of the same position of another schema, nor a
 /// chunk of another column of its own.
 #[test]
 fn native_file_writer_rejects_chunks_of_other_columns() {
-    use par1_arrow::writer::{ColumnEncoder as Encoder, FileWriter as Writer};
+    use par1_arrow::writer::{ColumnEncoder as Encoder, ParquetWriter as Writer};
 
     let mismatch = |r: par1_arrow::writer::Result<()>| match r {
         Err(e) => assert!(e.to_string().contains("column descriptor mismatch"), "{e}"),
@@ -700,14 +700,17 @@ fn native_file_writer_rejects_chunks_of_other_columns() {
     let mut chunk = encode(&mut encoders[0], a64.field(0), ints);
     let mut out = Vec::new();
     let mut writer = Writer::try_new(&mut out, Arc::clone(&a32)).unwrap();
-    writer.start_row_group().unwrap();
-    mismatch(writer.append_chunk(&mut chunk));
+    {
+        let mut rg = writer.begin_row_group().unwrap();
+        mismatch(rg.append(&mut chunk));
+    }
     assert!(chunk.close_result().is_some());
 
     // A file of the same schema, made apart, takes it.
     let mut same = Writer::try_new(Vec::new(), Arc::clone(&a64)).unwrap();
-    same.start_row_group().unwrap();
-    same.append_chunk(&mut chunk).unwrap();
+    let mut rg = same.begin_row_group().unwrap();
+    rg.append(&mut chunk).unwrap();
+    rg.finish().unwrap();
 
     // The columns of one file in swapped positions, from encoders made of
     // its descriptors.
@@ -728,13 +731,13 @@ fn native_file_writer_rejects_chunks_of_other_columns() {
         let mut encoder = Encoder::try_new(schema.field(i), descr, &options).unwrap();
         encode(&mut encoder, schema.field(i), array)
     };
-    writer.start_row_group().unwrap();
-    mismatch(writer.append_chunk(&mut chunk_of(1)));
-    writer.append_chunk(&mut chunk_of(0)).unwrap();
-    mismatch(writer.append_chunk(&mut chunk_of(0)));
-    writer.append_chunk(&mut chunk_of(1)).unwrap();
-    writer.close_row_group().unwrap();
-    writer.close().unwrap();
+    let mut rg = writer.begin_row_group().unwrap();
+    mismatch(rg.append(&mut chunk_of(1)));
+    rg.append(&mut chunk_of(0)).unwrap();
+    mismatch(rg.append(&mut chunk_of(0)));
+    rg.append(&mut chunk_of(1)).unwrap();
+    rg.finish().unwrap();
+    writer.finish().unwrap();
     let (actual, _) = read(&Bytes::from(out));
     assert_eq!(actual.num_rows(), 3);
 }

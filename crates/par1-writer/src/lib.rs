@@ -1,10 +1,14 @@
 //! An [Apache Parquet] writer for columnar batches.
 //!
-//! [`ParquetWriter`] writes [`IrBatch`](par1_ir::IrBatch)es
-//! sequentially to any [`std::io::Write`] sink and splits row groups according
-//! to [`WriteOptions`]. To encode columns on separate threads, use
-//! [`FileWriter`] together with one `Send` [`ColumnEncoder`] per leaf column;
-//! each encoder reuses its buffers across row groups via
+//! [`ParquetWriter`] (synchronous, over [`std::io::Write`]) writes
+//! [`IrBatch`](par1_ir::IrBatch)es sequentially with automatic row-group
+//! splitting configured by [`WriteOptions`]. It also assembles pre-encoded
+//! [`EncodedChunk`]s produced by independent `Send` [`ColumnEncoder`]s via
+//! `column_encoders`, `write_row_group`, or scoped [`RowGroupWriter`] handles
+//! — allocating zero internal encoder buffers when only pre-encoded chunks are
+//! written.
+//!
+//! Each encoder reuses its buffers across row groups via
 //! [`ColumnEncoder::recycle`] and remembers whether dictionary encoding paid
 //! off for its column.
 //!
@@ -41,7 +45,7 @@
 //! let mut out = Vec::new();
 //! let mut writer = ParquetWriter::try_new_with(&mut out, schema, options)?;
 //! writer.write(&batch)?;
-//! let metadata = writer.close()?;
+//! let metadata = writer.finish()?;
 //! assert_eq!(metadata.file_metadata.num_rows, 3);
 //! # Ok(())
 //! # }
@@ -64,7 +68,7 @@ pub use options::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion,
     DeltaBinaryPackedOptions, StatisticsLevel, WriteOptions,
 };
-pub use writer::{FileWriter, ParquetWriter};
+pub use writer::{ParquetWriter, RowGroupWriter, WriteMetrics};
 
 // The types of the format that the writer's API takes and returns, so that a
 // user need not name `par1_format`.

@@ -486,8 +486,7 @@ impl ColumnOptions {
     }
 }
 
-/// Declarative configuration for [`ParquetWriter`](crate::ParquetWriter),
-/// [`FileWriter`](crate::FileWriter), and
+/// Declarative configuration for [`ParquetWriter`](crate::ParquetWriter) and
 /// [`ColumnEncoder`](crate::ColumnEncoder).
 ///
 /// Setting a scalar field twice keeps the last value; metadata entries added

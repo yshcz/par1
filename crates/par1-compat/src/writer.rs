@@ -1,14 +1,17 @@
 //! [`ArrowWriter`], [`ArrowWriterOptions`] and [`FileWriter`] with
-//! `parquet`'s types: the writers of `par1_arrow::writer`, made from `parquet`'s
-//! properties and schema, returning `parquet`'s metadata.
+//! `parquet`'s types: compatibility wrappers over `par1_arrow::writer` and
+//! `par1_format::file::FileFramer`, accepting `parquet`'s properties and schema
+//! and returning `parquet`'s metadata.
 
 use std::io::Write;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use par1_arrow::schema::arrow_to_parquet_schema;
-use parquet::errors::Result;
+use par1_arrow::schema::{arrow_to_parquet_schema, embed_arrow_schema};
+use par1_arrow::writer::WriteOptions;
+use par1_format::file::{FileFramer, FramerOptions};
+use parquet::errors::{ParquetError, Result};
 use parquet::file::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::{SchemaDescPtr, SchemaDescriptor};
@@ -22,8 +25,7 @@ use crate::properties::write_options_from_parquet;
 use crate::schema::{schema_descriptor_from_parquet, schema_descriptor_to_parquet};
 
 /// Options for [`ArrowWriter`] and [`FileWriter`] beyond
-/// [`WriterProperties`]: [`par1_arrow::writer::WriteOptions`] with
-/// `parquet`'s properties and schema.
+/// [`WriterProperties`]: matches `parquet::arrow::arrow_writer::ArrowWriterOptions`.
 #[derive(Debug, Clone, Default)]
 pub struct ArrowWriterOptions {
     properties: WriterProperties,
@@ -70,17 +72,17 @@ impl ArrowWriterOptions {
     }
 }
 
-/// The native options of a file of the Arrow `schema`, and its Parquet
-/// schema in `parquet`'s form.
-///
-/// The Parquet schema comes first, from the explicit one or from the Arrow
-/// schema with the `coerce_types` of `parquet`'s properties, as the native
-/// writer would derive it; the properties are resolved for its leaves.
+/// Converts [`ArrowWriterOptions`] into native [`WriteOptions`] and `parquet`'s
+/// [`SchemaDescriptor`].
 fn native_options(
     schema: &SchemaRef,
     options: ArrowWriterOptions,
-) -> par1_format::errors::Result<(par1_arrow::writer::WriteOptions, SchemaDescPtr)> {
-    let (native, parquet) = match options.schema_descr {
+) -> par1_format::errors::Result<(
+    WriteOptions,
+    par1_format::schema::SchemaDescriptor,
+    SchemaDescPtr,
+)> {
+    let (native_schema, parquet) = match options.schema_descr {
         Some(parquet) => (schema_descriptor_from_parquet(&parquet)?, Arc::new(parquet)),
         None => {
             let native = arrow_to_parquet_schema(
@@ -92,38 +94,29 @@ fn native_options(
             (native, parquet)
         }
     };
-    let write_options = write_options_from_parquet(&options.properties, &parquet)?
+    let native_opts = write_options_from_parquet(&options.properties, &parquet)?
         .with_embed_arrow_schema(!options.skip_arrow_metadata)
-        .with_parquet_schema(native);
-    Ok((write_options, parquet))
+        .with_parquet_schema(native_schema.clone());
+    Ok((native_opts, native_schema, parquet))
 }
 
-fn options(props: Option<WriterProperties>) -> ArrowWriterOptions {
+fn default_options(props: Option<WriterProperties>) -> ArrowWriterOptions {
     ArrowWriterOptions::new().with_properties(props.unwrap_or_default())
 }
 
-/// [`par1_arrow::writer::FileWriter`] with `parquet`'s types: assembles a
-/// Parquet file from [`EncodedChunk`]s, one row group at a time.
-///
-/// For callers that encode columns themselves, for example the columns of
-/// several row groups in parallel: create the encoders with
-/// [`Self::column_encoders`], and for each row group call
-/// [`Self::start_row_group`], [`Self::append_chunk`] with the chunk of every
-/// column in order, and [`Self::close_row_group`]. The file has the schema,
-/// embedded Arrow schema and footer of one written by [`ArrowWriter`].
-///
-/// The properties and schema are converted on creation and the metadata on
-/// [`Self::close`]; nothing is converted per row group or chunk. Its states
-/// are those of [`par1_arrow::writer::FileWriter`], which it calls.
+/// Assembles a Parquet file from [`EncodedChunk`]s, one row group at a time,
+/// using `parquet`'s properties, schema, and metadata types.
 pub struct FileWriter<W: Write> {
-    inner: par1_arrow::writer::FileWriter<W>,
+    framer: FileFramer<W>,
+    arrow_schema: SchemaRef,
+    options: WriteOptions,
     schema: SchemaDescPtr,
 }
 
 impl<W: Write> std::fmt::Debug for FileWriter<W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileWriter")
-            .field("inner", &self.inner)
+            .field("framer", &self.framer)
             .finish_non_exhaustive()
     }
 }
@@ -131,11 +124,8 @@ impl<W: Write> std::fmt::Debug for FileWriter<W> {
 impl<W: Write> FileWriter<W> {
     /// Creates a writer of a file with the Arrow `schema` to `sink`, with
     /// default properties if `props` is `None`, and writes the leading magic.
-    ///
-    /// Returns [`ParquetError::NYI`](parquet::errors::ParquetError::NYI) for
-    /// properties that this writer does not support.
     pub fn try_new(sink: W, schema: SchemaRef, props: Option<WriterProperties>) -> Result<Self> {
-        Self::try_new_with_options(sink, schema, options(props))
+        Self::try_new_with_options(sink, schema, default_options(props))
     }
 
     /// [`Self::try_new`] with [`ArrowWriterOptions`].
@@ -144,52 +134,76 @@ impl<W: Write> FileWriter<W> {
         schema: SchemaRef,
         options: ArrowWriterOptions,
     ) -> Result<Self> {
-        let (options, parquet) = native_options(&schema, options).map_err(error_to_parquet)?;
-        let inner = par1_arrow::writer::FileWriter::try_new_with(sink, schema, options)
+        let (native_opts, native_schema, parquet) =
+            native_options(&schema, options).map_err(error_to_parquet)?;
+        let mut key_value_metadata = (!native_opts.key_value_metadata().is_empty())
+            .then(|| native_opts.key_value_metadata().to_vec());
+        if native_opts.embed_arrow_schema() {
+            embed_arrow_schema(&schema, &mut key_value_metadata);
+        }
+        let sorting = native_opts.sorting_columns();
+        let framer_options = FramerOptions {
+            writer_version: native_opts.file_version(),
+            created_by: native_opts.created_by().to_string(),
+            key_value_metadata,
+            sorting_columns: (!sorting.is_empty()).then(|| sorting.to_vec()),
+            bloom_filter_position: native_opts.bloom_filter_position(),
+            offset_index_disabled: !native_opts.offset_index(),
+            write_path_in_schema: native_opts.write_path_in_schema(),
+        };
+        let framer = FileFramer::try_new(sink, Arc::new(native_schema), framer_options)
             .map_err(error_to_parquet)?;
         Ok(Self {
-            inner,
+            framer,
+            arrow_schema: schema,
+            options: native_opts,
             schema: parquet,
         })
     }
 
     /// Creates an encoder for each leaf column of the file, in column order.
-    ///
-    /// Returns [`ParquetError::NYI`](parquet::errors::ParquetError::NYI) for
-    /// column types and properties that this writer does not support.
     pub fn column_encoders(&self) -> Result<Vec<ColumnEncoder>> {
-        let encoders = self.inner.column_encoders().map_err(error_to_parquet)?;
+        let encoders = par1_arrow::writer::ColumnEncoder::try_new_for_schema(
+            &self.arrow_schema,
+            self.framer.schema_descr(),
+            &self.options,
+        )
+        .map_err(error_to_parquet)?;
         Ok(ColumnEncoder::wrap(encoders, &self.schema))
     }
 
     /// Starts the next row group. The previous one must be closed.
     pub fn start_row_group(&mut self) -> Result<()> {
-        self.inner.start_row_group().map_err(error_to_parquet)
+        self.framer.start_row_group().map_err(error_to_parquet)
     }
 
     /// Writes `chunk` as the next column chunk of the open row group.
-    ///
-    /// Afterwards, hand the chunk back with [`ColumnEncoder::recycle`] to
-    /// reuse its buffers. Returns an error, leaving the row group and the
-    /// chunk unchanged, if `chunk` is not of the next column (see
-    /// [`ColumnEncoder::try_new`]), has a different number of rows than the
-    /// other chunks of the row group, or was appended already.
     pub fn append_chunk(&mut self, chunk: &mut EncodedChunk) -> Result<()> {
-        self.inner
-            .append_chunk(&mut chunk.inner)
+        let inner = &mut chunk.inner;
+        let close = inner
+            .close_result()
+            .ok_or_else(|| ParquetError::General("column chunk already appended".to_string()))?;
+        let len = inner.slices().map(|s| s.len() as u64).sum();
+        self.framer
+            .check_chunk(len, close)
+            .map_err(error_to_parquet)?;
+        let close = inner.take_close().map_err(error_to_parquet)?;
+        let slices: Vec<&[u8]> = inner.slices().collect();
+        self.framer
+            .append_chunk(&slices, close)
             .map_err(error_to_parquet)
     }
 
     /// Closes the open row group, which must have a chunk for every column.
     pub fn close_row_group(&mut self) -> Result<()> {
-        self.inner.close_row_group().map_err(error_to_parquet)
+        self.framer.close_row_group().map_err(error_to_parquet)
     }
 
     /// Adds a key-value pair to the footer, after those of the
     /// [`WriterProperties`] and the embedded Arrow schema. Ignored after an
     /// error left the file incomplete.
     pub fn append_key_value_metadata(&mut self, kv: KeyValue) {
-        self.inner
+        self.framer
             .append_key_value_metadata(key_value_from_parquet(&kv));
     }
 
@@ -197,31 +211,25 @@ impl<W: Write> FileWriter<W> {
     /// footer, flushes the sink, and returns the file metadata, with the page
     /// index. The open row group, if any, must be closed first.
     pub fn close(self) -> Result<ParquetMetaData> {
-        let metadata = self.inner.close().map_err(error_to_parquet)?;
+        let metadata = self.framer.close().map_err(error_to_parquet)?;
         parquet_metadata_to_parquet_with_schema(&metadata, &self.schema).map_err(error_to_parquet)
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "ArrowWriter spends its active lifetime in Open; Finished only holds the sink after finish()"
+)]
+enum CompatState<W> {
+    Open(par1_arrow::writer::ParquetWriter<W>),
+    Finished { sink: W, bytes_written: usize },
+}
+
 /// [`par1_arrow::writer::ParquetWriter`] with `parquet`'s types: writes Arrow
 /// [`RecordBatch`]es to a Parquet file, with the signatures of
-/// `parquet::arrow::ArrowWriter` (all its methods but
-/// `into_serialized_writer`, and no `RecordBatchWriter` impl; see the
-/// [crate docs](crate#writers)).
-///
-/// The file is the one the native writer writes with the converted
-/// properties (see [`write_options_from_parquet`]); see
-/// [`par1_arrow::writer::ParquetWriter`] for how it compares with the file of
-/// `parquet::arrow::ArrowWriter`. The properties and schema are converted on
-/// creation, each row group's metadata once when it is flushed, and the file
-/// metadata on [`Self::finish`] or [`Self::close`]; batches and values are
-/// not converted.
-///
-/// Its states, and the two deliberate differences from `parquet`'s writer
-/// (after [`Self::finish`], [`Self::into_inner`] returns the sink and
-/// [`Self::flushed_row_groups`] still lists the row groups), are those of
-/// [`par1_arrow::writer::ParquetWriter`], which it calls.
+/// `parquet::arrow::ArrowWriter`.
 pub struct ArrowWriter<W: Write> {
-    inner: par1_arrow::writer::ParquetWriter<W>,
+    state: Option<CompatState<W>>,
     schema: SchemaDescPtr,
     /// `parquet`'s form of the row groups the native writer has flushed, or
     /// after a successful [`Self::finish`] those of the footer.
@@ -231,20 +239,24 @@ pub struct ArrowWriter<W: Write> {
 impl<W: Write> std::fmt::Debug for ArrowWriter<W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ArrowWriter")
-            .field("inner", &self.inner)
+            .field(
+                "finished",
+                &matches!(self.state, Some(CompatState::Finished { .. })),
+            )
             .field("row_groups", &self.row_groups.len())
             .finish_non_exhaustive()
     }
 }
 
+fn finished_err() -> ParquetError {
+    ParquetError::General("the file was finished already".to_string())
+}
+
 impl<W: Write> ArrowWriter<W> {
     /// Creates a writer of `schema` to `sink`, with default properties if
     /// `props` is `None`.
-    ///
-    /// Returns [`ParquetError::NYI`](parquet::errors::ParquetError::NYI) for
-    /// column types and properties that this writer does not support.
     pub fn try_new(sink: W, schema: SchemaRef, props: Option<WriterProperties>) -> Result<Self> {
-        Self::try_new_with_options(sink, schema, options(props))
+        Self::try_new_with_options(sink, schema, default_options(props))
     }
 
     /// [`Self::try_new`] with [`ArrowWriterOptions`].
@@ -253,14 +265,23 @@ impl<W: Write> ArrowWriter<W> {
         schema: SchemaRef,
         options: ArrowWriterOptions,
     ) -> Result<Self> {
-        let (options, parquet) = native_options(&schema, options).map_err(error_to_parquet)?;
-        let inner = par1_arrow::writer::ParquetWriter::try_new_with(sink, schema, options)
+        let (native_opts, _, parquet) =
+            native_options(&schema, options).map_err(error_to_parquet)?;
+        let inner = par1_arrow::writer::ParquetWriter::try_new_with(sink, schema, native_opts)
             .map_err(error_to_parquet)?;
         Ok(Self {
-            inner,
+            state: Some(CompatState::Open(inner)),
             schema: parquet,
             row_groups: Vec::new(),
         })
+    }
+
+    fn state_ref(&self) -> &CompatState<W> {
+        self.state.as_ref().expect("compat writer state present")
+    }
+
+    fn state_mut(&mut self) -> &mut CompatState<W> {
+        self.state.as_mut().expect("compat writer state present")
     }
 
     /// The metadata of the row groups written so far, converted when each
@@ -272,106 +293,150 @@ impl<W: Write> ArrowWriter<W> {
     /// Estimated memory, in bytes, that the buffered rows take in the column
     /// encoders: their encoded pages and dictionaries, and bloom filters.
     pub fn memory_size(&self) -> usize {
-        self.inner.memory_size()
+        match self.state_ref() {
+            CompatState::Open(inner) => inner.metrics().memory_bytes,
+            CompatState::Finished { .. } => 0,
+        }
     }
 
     /// Estimated encoded size, in bytes, of the buffered rows, which the
     /// next row group holds.
     pub fn in_progress_size(&self) -> usize {
-        self.inner.in_progress_size()
+        match self.state_ref() {
+            CompatState::Open(inner) => inner.metrics().estimated_row_group_bytes,
+            CompatState::Finished { .. } => 0,
+        }
     }
 
     /// The number of buffered rows, which the next row group holds.
     pub fn in_progress_rows(&self) -> usize {
-        self.inner.in_progress_rows()
+        match self.state_ref() {
+            CompatState::Open(inner) => inner.metrics().buffered_rows,
+            CompatState::Finished { .. } => 0,
+        }
     }
 
     /// Bytes of the file written so far, including bytes not yet passed to
     /// the sink.
     pub fn bytes_written(&self) -> usize {
-        self.inner.bytes_written()
+        match self.state_ref() {
+            CompatState::Open(inner) => inner.metrics().bytes_written as usize,
+            CompatState::Finished { bytes_written, .. } => *bytes_written,
+        }
     }
 
     /// Adds a key-value pair to the footer, after those of the
     /// [`WriterProperties`] and the embedded Arrow schema. Ignored once the
     /// footer was written or an error left the file incomplete.
     pub fn append_key_value_metadata(&mut self, kv: KeyValue) {
-        self.inner
-            .append_key_value_metadata(key_value_from_parquet(&kv));
+        if let CompatState::Open(inner) = self.state_mut() {
+            let kv = key_value_from_parquet(&kv);
+            inner.append_metadata(kv.key, kv.value);
+        }
     }
 
     /// The sink, which may not have received every written byte yet.
     pub fn inner(&self) -> &W {
-        self.inner.inner()
+        match self.state_ref() {
+            CompatState::Open(inner) => inner.inner(),
+            CompatState::Finished { sink, .. } => sink,
+        }
     }
 
     /// The sink. Writing to it directly corrupts the file; use
     /// [`Self::write_all`] instead.
     pub fn inner_mut(&mut self) -> &mut W {
-        self.inner.inner_mut()
+        match self.state_mut() {
+            CompatState::Open(inner) => inner.inner_mut_compat(),
+            CompatState::Finished { sink, .. } => sink,
+        }
     }
 
     /// Writes `buf` to the file after the row groups written so far, for
     /// data that Parquet readers skip, such as custom indexes.
     pub fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        self.inner.write_all(buf)
+        match self.state_mut() {
+            CompatState::Open(inner) => inner.write_raw(buf).map_err(std::io::Error::from),
+            CompatState::Finished { .. } => Err(std::io::Error::other(finished_err().to_string())),
+        }
     }
 
     /// Passes the written bytes to the sink and flushes it. Buffered rows
     /// stay buffered; see [`Self::flush`].
     pub fn sync(&mut self) -> std::io::Result<()> {
-        self.inner.sync()
+        match self.state_mut() {
+            CompatState::Open(inner) => inner.flush().map_err(std::io::Error::from),
+            CompatState::Finished { sink, .. } => sink.flush(),
+        }
     }
 
-    /// Encodes `batch`, closing row groups when they reach
-    /// [`WriterProperties::max_row_group_row_count`] rows or their estimated
-    /// encoded size reaches [`WriterProperties::max_row_group_bytes`].
+    /// Encodes `batch`, closing row groups when configured limits are reached.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        let result = self.inner.write(batch);
+        let CompatState::Open(inner) = self.state_mut() else {
+            return Err(finished_err());
+        };
+        let result = inner.write(batch);
         self.convert_flushed(result)
     }
 
     /// Writes the buffered rows as a row group. Does nothing if no rows are
     /// buffered.
     pub fn flush(&mut self) -> Result<()> {
-        let result = self.inner.flush();
+        let CompatState::Open(inner) = self.state_mut() else {
+            return Err(finished_err());
+        };
+        let result = inner.flush_row_group();
         self.convert_flushed(result)
     }
 
     /// Writes the buffered rows and the file footer, and returns the file
     /// metadata, with the page index.
-    pub fn close(self) -> Result<ParquetMetaData> {
-        let metadata = self.inner.close().map_err(error_to_parquet)?;
-        parquet_metadata_to_parquet_with_schema(&metadata, &self.schema).map_err(error_to_parquet)
+    pub fn close(mut self) -> Result<ParquetMetaData> {
+        self.finish()
     }
 
-    /// [`Self::close`], without consuming the writer. Afterwards the writer
-    /// is *Finished*, or *Failed* if this returns an error; see the states
-    /// of [`par1_arrow::writer::ParquetWriter`].
+    /// [`Self::close`], without consuming the writer.
     pub fn finish(&mut self) -> Result<ParquetMetaData> {
-        let metadata = match self.inner.finish() {
-            Ok(metadata) => metadata,
-            Err(e) => return self.convert_flushed(Err(e)),
+        let state = self.state.take().expect("compat writer state present");
+        let CompatState::Open(inner) = state else {
+            self.state = Some(state);
+            return Err(finished_err());
         };
-        let metadata = parquet_metadata_to_parquet_with_schema(&metadata, &self.schema)
-            .map_err(error_to_parquet)?;
-        // The footer added the locations of the indexes and bloom filters.
-        self.row_groups = metadata.row_groups().to_vec();
-        Ok(metadata)
+        match inner.finish_into_inner_or_self() {
+            Ok((metadata, sink, bytes_written)) => {
+                self.state = Some(CompatState::Finished {
+                    sink,
+                    bytes_written: bytes_written as usize,
+                });
+                let metadata = parquet_metadata_to_parquet_with_schema(&metadata, &self.schema)
+                    .map_err(error_to_parquet)?;
+                self.row_groups = metadata.row_groups().to_vec();
+                Ok(metadata)
+            }
+            Err((err, inner)) => {
+                self.state = Some(CompatState::Open(inner));
+                self.convert_flushed(Err(err))
+            }
+        }
     }
 
     /// Writes the buffered rows and the file footer, unless a successful
-    /// [`Self::finish`] did, and returns the sink. Returns an error if an
-    /// earlier error left the file incomplete.
-    pub fn into_inner(self) -> Result<W> {
-        self.inner.into_inner().map_err(error_to_parquet)
+    /// [`Self::finish`] did, and returns the sink.
+    pub fn into_inner(mut self) -> Result<W> {
+        match self.state.take().expect("compat writer state present") {
+            CompatState::Open(inner) => inner
+                .finish_into_inner()
+                .map(|(_, sink)| sink)
+                .map_err(error_to_parquet),
+            CompatState::Finished { sink, .. } => Ok(sink),
+        }
     }
 
-    /// Converts the row groups the native writer flushed since the last
-    /// call, then returns `result` converted, or else an error of the
-    /// conversion.
     fn convert_flushed<T>(&mut self, result: par1_format::errors::Result<T>) -> Result<T> {
-        let flushed = self.inner.flushed_row_groups();
+        let Some(CompatState::Open(inner)) = self.state.as_ref() else {
+            return result.map_err(error_to_parquet);
+        };
+        let flushed = inner.row_groups();
         let converted = flushed
             .get(self.row_groups.len()..)
             .unwrap_or_default()
