@@ -7,13 +7,132 @@
 //!   Arrow `RecordBatch`es, with per-column buffer and dictionary identity
 //!   caching.
 //! - `reader` *(feature `reader`)*: Arrow-facing reader API
-//!   (`ParquetReader`, `FileDecoder`, `RowGroupDecoder`, and pruning helpers)
-//!   built directly over `par1-reader`.
-//! - `writer` *(feature `writer`)*: Arrow-facing Parquet writer built over
-//!   `par1-writer`.
+//!   (`ParquetReader`, `AsyncParquetReader`, `FileDecoder`, `RowGroupDecoder`,
+//!   and pruning helpers) built directly over `par1-reader`.
+//! - `writer` *(feature `writer`)*: Arrow-facing Parquet writer
+//!   (`ParquetWriter`, `AsyncParquetWriter`, `ColumnEncoder`, and
+//!   `WriteOptions`) built directly over `par1-writer`.
 //! - [`nested`], [`leaf`], and [`dict_input`]: write-side definition/repetition
 //!   level computation ([`Levels`]), leaf column splitting ([`LeafColumn`]),
 //!   and `DictionaryArray` / `RunArray` normalization.
+//!
+//! # Writing Arrow record batches
+//!
+//! ```
+//! # #[cfg(all(feature = "writer", feature = "snap"))]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::sync::Arc;
+//!
+//! use arrow_array::{Int64Array, RecordBatch, StringArray};
+//! use arrow_schema::{DataType, Field, Schema};
+//! use par1_arrow::writer::{Compression, ParquetWriter, WriteOptions};
+//!
+//! let schema = Arc::new(Schema::new(vec![
+//!     Field::new("id", DataType::Int64, false),
+//!     Field::new("name", DataType::Utf8, true),
+//! ]));
+//!
+//! let batch = RecordBatch::try_new(
+//!     Arc::clone(&schema),
+//!     vec![
+//!         Arc::new(Int64Array::from(vec![1, 2, 3])),
+//!         Arc::new(StringArray::from(vec![Some("alice"), None, Some("carol")])),
+//!     ],
+//! )?;
+//!
+//! let options = WriteOptions::new().with_compression(Compression::SNAPPY);
+//!
+//! let mut file = Vec::new();
+//! let mut writer = ParquetWriter::try_new_with(&mut file, schema, options)?;
+//! writer.write(&batch)?;
+//! let metadata = writer.finish()?;
+//!
+//! assert_eq!(metadata.file_metadata.num_rows, 3);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "writer", feature = "snap")))]
+//! # fn main() {}
+//! ```
+//!
+//! # Encoding columns in parallel
+//!
+//! ```
+//! # #[cfg(feature = "writer")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # use std::sync::Arc;
+//! # use arrow_array::{Int64Array, RecordBatch, StringArray};
+//! # use arrow_schema::{DataType, Field, Schema};
+//! use par1_arrow::{LeafColumn, writer::ParquetWriter};
+//!
+//! # let schema = Arc::new(Schema::new(vec![
+//! #     Field::new("id", DataType::Int64, false),
+//! #     Field::new("name", DataType::Utf8, true),
+//! # ]));
+//! # let batch = RecordBatch::try_new(
+//! #     Arc::clone(&schema),
+//! #     vec![
+//! #         Arc::new(Int64Array::from(vec![1, 2, 3])),
+//! #         Arc::new(StringArray::from(vec![Some("alice"), None, Some("carol")])),
+//! #     ],
+//! # )?;
+//! # let batches = [batch.clone(), batch];
+//! let mut file = Vec::new();
+//! let mut writer = ParquetWriter::try_new(&mut file, Arc::clone(&schema))?;
+//! let mut encoders = writer.column_encoders()?;
+//!
+//! for batch in &batches {
+//!     let mut leaves = Vec::with_capacity(encoders.len());
+//!     for (field, column) in schema.fields().iter().zip(batch.columns()) {
+//!         leaves.extend(LeafColumn::compute(field, column)?);
+//!     }
+//!
+//!     let mut chunks = std::thread::scope(|scope| {
+//!         let threads: Vec<_> = encoders
+//!             .iter_mut()
+//!             .zip(&leaves)
+//!             .map(|(encoder, leaf)| {
+//!                 scope.spawn(move || {
+//!                     encoder.write(leaf)?;
+//!                     encoder.finish_chunk()
+//!                 })
+//!             })
+//!             .collect();
+//!
+//!         threads
+//!             .into_iter()
+//!             .map(|thread| thread.join().expect("the encoder does not panic"))
+//!             .collect::<Result<Vec<_>, _>>()
+//!     })?;
+//!
+//!     writer.write_row_group(&mut chunks)?;
+//!     for (encoder, chunk) in encoders.iter_mut().zip(chunks) {
+//!         encoder.recycle(chunk);
+//!     }
+//! }
+//!
+//! let metadata = writer.finish()?;
+//! assert_eq!(metadata.num_row_groups(), 2);
+//! assert_eq!(metadata.file_metadata.num_rows, 6);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "writer"))]
+//! # fn main() {}
+//! ```
+//!
+//! # Reading Arrow record batches
+//!
+//! ```no_run
+//! # #[cfg(feature = "reader")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! for batch in par1_arrow::reader::ParquetReader::open(std::fs::File::open("data.parquet")?)? {
+//!     let batch = batch?;
+//!     println!("{} rows", batch.num_rows());
+//! }
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "reader"))]
+//! # fn main() {}
+//! ```
 
 pub mod convert;
 pub mod dict_input;
@@ -57,5 +176,29 @@ mod tests {
         let window = mask.window(1, 3).unwrap();
         assert_eq!(window.valid_runs().collect::<Vec<_>>(), [(0, 2)]);
         assert!(mask.window(4, 2).is_err());
+    }
+
+    #[cfg(feature = "writer")]
+    #[test]
+    fn arrow_writer_signatures() {
+        use std::sync::Arc;
+
+        use arrow_array::RecordBatch;
+        use arrow_schema::SchemaRef;
+
+        use crate::writer::{self as adapter, Result};
+        use crate::{LeafColumn, Levels};
+
+        type ArrowWriter = adapter::ParquetWriter<Vec<u8>>;
+        type AsyncArrow = adapter::AsyncParquetWriter<Vec<u8>>;
+        let _: fn(Vec<u8>, SchemaRef) -> Result<ArrowWriter> = ArrowWriter::try_new;
+        let _: fn(Vec<u8>, SchemaRef, adapter::WriteOptions) -> Result<ArrowWriter> =
+            ArrowWriter::try_new_with;
+        let _: fn(Vec<u8>, SchemaRef) -> Result<AsyncArrow> = AsyncArrow::try_new;
+        let _: fn(&mut ArrowWriter, &RecordBatch) -> Result<()> = ArrowWriter::write;
+        let _: fn(&mut adapter::ColumnEncoder, &LeafColumn) -> Result<()> =
+            adapter::ColumnEncoder::write;
+        let _: fn(&_, &_) -> Result<Vec<LeafColumn>> = LeafColumn::compute;
+        let _: fn(&LeafColumn) -> Option<&Arc<Levels>> = LeafColumn::levels;
     }
 }

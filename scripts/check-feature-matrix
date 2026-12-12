@@ -36,13 +36,11 @@ check_native_graph() {
     fi
 }
 
-for package in par1-ir par1-kernel par1-writer par1-reader; do
+for package in par1 par1-ir par1-kernel par1-writer par1-reader; do
     check_native_graph -p "$package" --all-features
 done
 check_native_graph -p par1
-check_native_graph -p par1 --features reader,writer
-check_native_graph -p par1 --features reader,writer,codecs
-check_native_graph -p par1 --features reader,writer,codecs,flate2-rust_backend
+check_native_graph -p par1 --features full
 
 check_variants() {
     local package=$1 features
@@ -53,8 +51,7 @@ check_variants() {
     done
 }
 
-check_variants par1 reader writer reader,writer reader,writer,codecs \
-    arrow arrow,reader arrow,writer full compat
+check_variants par1 reader writer reader,writer reader,writer,codecs full
 cargo check --locked --lib -p par1 --all-features
 check_variants par1-arrow reader reader,ipc reader,snap writer codecs full
 for package in par1-reader par1-writer par1-compress par1-compat; do

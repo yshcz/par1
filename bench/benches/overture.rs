@@ -1,5 +1,5 @@
 //! Overture Maps nested-schema reader benchmark comparing `parquet`'s
-//! `ParquetRecordBatchReader` (`old`) and `par1::arrow::reader::ParquetReader`
+//! `ParquetRecordBatchReader` (`old`) and `par1_arrow::reader::ParquetReader`
 //! (`new`) on the global `divisions/type=division` GeoParquet file (~4.7M rows,
 //! 21 top-level columns, 46 leaves, 256 row groups, ZSTD).
 //!
@@ -42,7 +42,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
-use par1::arrow::reader::{
+use par1_arrow::reader::{
     ColumnPred, ColumnTarget, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
     PreparedMetadata, Projection, ReadOptions, ScalarValue, SchemaOptions,
 };

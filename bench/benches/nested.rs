@@ -1,5 +1,5 @@
 //! Synthetic nested-schema reader benchmark comparing `parquet`'s
-//! `ParquetRecordBatchReader` (`old`) and `par1::arrow::reader::FileDecoder`
+//! `ParquetRecordBatchReader` (`old`) and `par1_arrow::reader::FileDecoder`
 //! (`new`) across selectivity, clustering, intra-page heterogeneity, nesting
 //! fanout, and Parquet encodings (`PLAIN`, `RLE_DICTIONARY`, `DELTA_BYTE_ARRAY`,
 //! `BYTE_STREAM_SPLIT`, Data Page v2).
@@ -31,11 +31,11 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
-use par1::arrow::reader::{
+use par1_arrow::reader::{
     ColumnPred, ColumnTarget, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
     PreparedMetadata, Projection, ReadOptions, ScalarValue,
 };
-use par1::arrow::writer::{
+use par1_arrow::writer::{
     ColumnOptions, ColumnPath, Compression, DataPageVersion, Encoding, ParquetWriter,
     StatisticsLevel, WriteOptions,
 };

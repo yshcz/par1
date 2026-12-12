@@ -1,5 +1,5 @@
 //! Shared harness for external Parquet dataset benchmarks comparing `parquet`'s
-//! `ParquetPushDecoder` (`old`) against `par1::arrow::reader::ParquetReader`
+//! `ParquetPushDecoder` (`old`) against `par1_arrow::reader::ParquetReader`
 //! (`new`) over identical in-memory `Bytes`.
 //!
 //! Both readers use `batch_size = 8192`, `PageIndexPolicy::Optional`, and
@@ -37,7 +37,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
-use par1::arrow::reader::{
+use par1_arrow::reader::{
     ColumnPred, ColumnTarget, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
     PreparedMetadata, Projection, PruningOptions, ReadOptions, ScalarValue, SchemaOptions,
 };

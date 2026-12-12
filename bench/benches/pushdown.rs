@@ -29,11 +29,11 @@ use arrow_array::{
 use arrow_schema::{ArrowError, Field, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
-use par1::arrow::reader::{
+use par1_arrow::reader::{
     ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, Filter, OpenOptions, PageIndexPolicy,
     ParquetReader, PreparedMetadata, Projection, ReadAt, ReadOptions, ScalarValue,
 };
-use par1::arrow::writer::{
+use par1_arrow::writer::{
     ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel, WriteOptions,
 };
 use par1_format::types::PageType;
