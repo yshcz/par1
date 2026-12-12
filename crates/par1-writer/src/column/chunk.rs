@@ -1,6 +1,6 @@
 //! [`EncodedChunk`]: an encoded column chunk holding its dictionary page,
 //! segmented data pages, and [`ColumnCloseResult`] ready to append to a
-//! [`FileWriter`](crate::FileWriter) and recycle back into its
+//! [`ParquetWriter`](crate::ParquetWriter) and recycle back into its
 //! [`ColumnEncoder`](crate::ColumnEncoder).
 
 use par1_format::errors::{ParquetError, Result};
@@ -15,7 +15,8 @@ use super::store::ChunkParts;
 /// apart from the data pages, and the two are written in file order when the
 /// chunk is appended.
 ///
-/// [`FileWriter::append_chunk`](crate::FileWriter::append_chunk) appends a
+/// [`ParquetWriter::write_row_group`](crate::ParquetWriter::write_row_group) or
+/// [`RowGroupWriter::append`](crate::RowGroupWriter::append) appends a
 /// chunk. Another file writer appends it from [`Self::slices`], the chunk
 /// bytes, and [`Self::take_close`], the close result whose offsets are
 /// relative to the start of those bytes.

@@ -34,7 +34,7 @@ fn layout_and_semantic_failures_do_not_buffer_rows() {
     for input in [wrong_layout, byte_array(0), byte_array(4)] {
         let batch = IrBatch::new(Arc::clone(&schema), vec![input], 1).unwrap();
         assert!(writer.write(&batch).is_err());
-        assert_eq!(writer.in_progress_rows(), 0);
+        assert_eq!(writer.metrics().buffered_rows, 0);
     }
     let batch = IrBatch::new(schema, vec![byte_array(3)], 1).unwrap();
     writer.write(&batch).unwrap();
@@ -100,7 +100,7 @@ fn false_all_valid_count_is_rejected() {
     let batch = IrBatch::new(Arc::clone(&schema), vec![column], 2).unwrap();
     let mut writer = ParquetWriter::try_new(Vec::new(), schema).unwrap();
     assert!(writer.write(&batch).is_err());
-    assert_eq!(writer.in_progress_rows(), 0);
+    assert_eq!(writer.metrics().buffered_rows, 0);
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn cached_counts_in_dictionary_values_are_checked() {
 fn projected_arrow_leaf_preserves_null_and_blank_row_placement() {
     use arrow_array::{Array, ArrayRef, ListArray, types::Int32Type};
     use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
-    use par1_arrow::writer::{FileWriter, LeafColumn};
+    use par1_arrow::writer::{LeafColumn, ParquetWriter as ArrowParquetWriter};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     let array: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([
@@ -145,15 +145,14 @@ fn projected_arrow_leaf_preserves_null_and_blank_row_placement() {
     let field = ArrowField::new("list", array.data_type().clone(), true);
     let schema = Arc::new(ArrowSchema::new(vec![field.clone()]));
     let mut out = Vec::new();
-    let mut file = FileWriter::try_new(&mut out, schema).unwrap();
+    let mut file = ArrowParquetWriter::try_new(&mut out, schema).unwrap();
     let mut encoder = file.column_encoders().unwrap().remove(0);
     let leaves = LeafColumn::compute(&field, &array).unwrap();
     encoder.write(&leaves[0]).unwrap();
-    file.start_row_group().unwrap();
-    file.append_chunk(&mut encoder.finish_chunk().unwrap())
-        .unwrap();
-    file.close_row_group().unwrap();
-    file.close().unwrap();
+    let mut rg = file.begin_row_group().unwrap();
+    rg.append(&mut encoder.finish_chunk().unwrap()).unwrap();
+    rg.finish().unwrap();
+    file.finish().unwrap();
 
     let mut read = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(out))
         .unwrap()

@@ -376,7 +376,7 @@ mod tests {
     use rand::{RngExt, SeedableRng};
 
     use super::*;
-    use crate::FileWriter;
+    use crate::ParquetWriter;
     use crate::options::{DataPageVersion, WriteOptions};
     use crate::test_input;
 
@@ -426,7 +426,8 @@ mod tests {
 
             let schema = Arc::new(Schema::new(vec![field.clone()]));
             let writer =
-                FileWriter::try_new_with(Vec::new(), test_input::schema(&schema), props).unwrap();
+                ParquetWriter::try_new_with(Vec::new(), test_input::schema(&schema), props)
+                    .unwrap();
             let mut encoder = writer.column_encoders().unwrap().remove(0);
             let s = encoder.chunk.settings();
 

@@ -736,14 +736,16 @@ fn failed_finish_leaves_the_flushed_row_groups() {
             for b in &batches {
                 w.write(b).unwrap();
             }
+            w.flush_row_group().unwrap();
             w.flush().unwrap();
-            w.sync().unwrap();
-            let before = w.flushed_row_groups().to_vec();
+            let before = w.row_groups().to_vec();
             let written = w.inner().out.borrow().len();
-            w.inner_mut().limit = written + extra;
+            w.inner_mut_compat().limit = written + extra;
 
-            assert!(w.finish().is_err(), "{position:?} +{extra}");
-            assert_eq!(w.flushed_row_groups(), before, "{position:?} +{extra}");
+            let Err((_, w)) = w.finish_into_inner_or_self() else {
+                panic!("{position:?} +{extra}");
+            };
+            assert_eq!(w.row_groups(), before, "{position:?} +{extra}");
         }
     }
 }

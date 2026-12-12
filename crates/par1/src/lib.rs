@@ -1,10 +1,10 @@
 //! An [Apache Parquet] implementation in Rust with [Apache Arrow]-compatible
 //! columnar batches and optional `arrow-rs` adapters.
 //!
-//! `par1` provides a Parquet writer ([`ParquetWriter`], [`FileWriter`],
-//! [`ColumnEncoder`]) and a runtime-agnostic Parquet reader ([`ParquetReader`],
-//! [`FileDecoder`], [`RowGroupDecoder`]), built on its own Thrift wire format,
-//! encoding kernels, and page compression layer.
+//! `par1` provides a Parquet writer ([`ParquetWriter`], [`RowGroupWriter`],
+//! [`ColumnEncoder`]) and a Parquet reader ([`ParquetReader`],
+//! [`AsyncParquetReader`], [`FileDecoder`], [`RowGroupDecoder`]), built on its
+//! own Thrift wire format, encoding kernels, and page compression layer.
 //!
 //! For codebases interoperating with the arrow-rs [`parquet`] crate, the opt-in
 //! `compat` feature provides low-overhead metadata and property conversions,
@@ -31,7 +31,7 @@
 //! let mut file = Vec::new();
 //! let mut writer = ParquetWriter::try_new_with(&mut file, schema, options)?;
 //! writer.write(&batch)?;
-//! assert_eq!(writer.close()?.file_metadata.num_rows, 3);
+//! assert_eq!(writer.finish()?.file_metadata.num_rows, 3);
 //! # Ok(())
 //! # }
 //! # #[cfg(not(all(feature = "writer", feature = "snap")))]
@@ -73,7 +73,7 @@
 //! let mut file = Vec::new();
 //! let mut writer = ParquetWriter::try_new_with(&mut file, schema, options)?;
 //! writer.write(&batch)?;
-//! let metadata = writer.close()?;
+//! let metadata = writer.finish()?;
 //!
 //! assert_eq!(metadata.file_metadata.num_rows, 3);
 //! # Ok(())
@@ -84,22 +84,24 @@
 //!
 //! # Encoding columns in parallel
 //!
-//! Both writers encode one column after another. To encode Arrow columns on
-//! several threads, use `arrow::writer::FileWriter`, which assembles the file and
-//! leaves the encoding to the caller:
+//! `ParquetWriter` encodes sequential batches one column after another. To
+//! encode Arrow columns on several threads, use the same
+//! `arrow::writer::ParquetWriter` to assemble pre-encoded chunks without
+//! allocating internal encoder buffers:
 //!
 //! - Once per file, take one [`ColumnEncoder`] per leaf column from
-//!   [`FileWriter::column_encoders`]. Keep them until the file is closed: an
-//!   encoder reuses its buffers and remembers from one row group to the next
+//!   [`ParquetWriter::column_encoders`]. Keep them until the file is finished:
+//!   an encoder reuses its buffers and remembers from one row group to the next
 //!   whether dictionary encoding paid off for its column.
 //! - For each batch, split every column into its leaves with
 //!   `arrow::LeafColumn::compute` and pass each leaf to the encoder of that
 //!   column. Encoders are independent and `Send`.
-//! - For each row group, take the [`EncodedChunk`] of every encoder, append
-//!   the chunks in column order, and hand each chunk back to its encoder.
+//! - For each row group, take the [`EncodedChunk`] of every encoder, write them
+//!   with [`ParquetWriter::write_row_group`] or [`RowGroupWriter::append`], and
+//!   hand each chunk back to its encoder.
 //!
-//! [`FileWriter`] does not split row groups. The caller decides where a row
-//! group ends, for example from [`ColumnEncoder::estimated_chunk_size`].
+//! When assembling chunks directly, the caller decides where a row group ends,
+//! for example from [`ColumnEncoder::estimated_chunk_size`].
 //!
 //! ```
 //! # #[cfg(all(feature = "arrow", feature = "writer"))]
@@ -107,7 +109,7 @@
 //! # use std::sync::Arc;
 //! # use arrow_array::{Int64Array, RecordBatch, StringArray};
 //! # use arrow_schema::{DataType, Field, Schema};
-//! use par1::arrow::{LeafColumn, writer::FileWriter};
+//! use par1::arrow::{LeafColumn, writer::ParquetWriter};
 //!
 //! # let schema = Arc::new(Schema::new(vec![
 //! #     Field::new("id", DataType::Int64, false),
@@ -122,7 +124,7 @@
 //! # )?;
 //! # let batches = [batch.clone(), batch];
 //! let mut file = Vec::new();
-//! let mut writer = FileWriter::try_new(&mut file, Arc::clone(&schema))?;
+//! let mut writer = ParquetWriter::try_new(&mut file, Arc::clone(&schema))?;
 //! let mut encoders = writer.column_encoders()?;
 //!
 //! // This example writes each batch as one row group.
@@ -132,7 +134,7 @@
 //!         leaves.extend(LeafColumn::compute(field, column)?);
 //!     }
 //!
-//!     let chunks = std::thread::scope(|scope| {
+//!     let mut chunks = std::thread::scope(|scope| {
 //!         let threads: Vec<_> = encoders
 //!             .iter_mut()
 //!             .zip(&leaves)
@@ -150,15 +152,13 @@
 //!             .collect::<Result<Vec<_>, _>>()
 //!     })?;
 //!
-//!     writer.start_row_group()?;
-//!     for (encoder, mut chunk) in encoders.iter_mut().zip(chunks) {
-//!         writer.append_chunk(&mut chunk)?;
+//!     writer.write_row_group(&mut chunks)?;
+//!     for (encoder, chunk) in encoders.iter_mut().zip(chunks) {
 //!         encoder.recycle(chunk);
 //!     }
-//!     writer.close_row_group()?;
 //! }
 //!
-//! let metadata = writer.close()?;
+//! let metadata = writer.finish()?;
 //! assert_eq!(metadata.num_row_groups(), 2);
 //! assert_eq!(metadata.file_metadata.num_rows, 6);
 //! # Ok(())
@@ -212,14 +212,14 @@
 //!
 //! # Unsupported input
 //!
-//! A column type or a writer property that is not implemented yet makes
-//! [`ParquetWriter::try_new`] and [`FileWriter::column_encoders`] return
+//! A column type or a writer option that is not implemented yet makes
+//! [`ParquetWriter::try_new`] and [`ParquetWriter::column_encoders`] return
 //! [`ParquetError::NYI`].
 //!
 //! # Modules
 //!
 //! - [`writer`]: sequential and column-parallel Parquet writer
-//!   ([`ParquetWriter`], [`FileWriter`], [`ColumnEncoder`]).
+//!   ([`ParquetWriter`], [`RowGroupWriter`], [`ColumnEncoder`]).
 //! - [`reader`]: runtime-agnostic Parquet decoder and synchronous reader
 //!   ([`ParquetReader`], [`FileDecoder`], [`RowGroupDecoder`]).
 //! - [`arrow`]: Arrow reader and writer adapters (`arrow::reader`,
@@ -289,9 +289,9 @@ pub use par1_writer as writer;
 pub use writer::{
     BloomFilterOptions, BloomFilterPosition, BrotliLevel, ColumnCloseResult, ColumnDescriptor,
     ColumnEncoder, ColumnOptions, ColumnPath, Compression, CompressionCodec, DataPageVersion,
-    DeltaBinaryPackedOptions, EncodedChunk, Encoding, FileWriter, GzipLevel, IrLeaf, KeyValue,
-    ParquetMetaData, ParquetWriter, RowGroupMetaData, SchemaDescriptor, SortingColumn,
-    StatisticsLevel, WriteOptions, ZstdLevel,
+    DeltaBinaryPackedOptions, EncodedChunk, Encoding, GzipLevel, IrLeaf, KeyValue, ParquetMetaData,
+    ParquetWriter, RowGroupMetaData, RowGroupWriter, SchemaDescriptor, SortingColumn,
+    StatisticsLevel, WriteMetrics, WriteOptions, ZstdLevel,
 };
 // The reader.
 #[cfg(feature = "reader")]
@@ -362,24 +362,27 @@ mod tests {
         let _ = Compression::GZIP(GzipLevel::default());
         let _ = Compression::BROTLI(BrotliLevel::default());
 
-        // `ParquetWriter`
+        // `ParquetWriter` and `RowGroupWriter`
         let _: fn(Sink, _) -> Result<ParquetWriter<Sink>> = ParquetWriter::try_new;
         let _: fn(Sink, _, Opts) -> Result<ParquetWriter<Sink>> = ParquetWriter::try_new_with;
-        let _: fn(&ParquetWriter<Sink>) -> &[RowGroupMetaData] = ParquetWriter::flushed_row_groups;
-        let _: fn(&mut ParquetWriter<Sink>, KeyValue) = ParquetWriter::append_key_value_metadata;
+        let _: fn(&ParquetWriter<Sink>) -> Result<Vec<ColumnEncoder>> =
+            ParquetWriter::column_encoders;
+        let _: fn(&ParquetWriter<Sink>) -> &[RowGroupMetaData] = ParquetWriter::row_groups;
+        let _: fn(&ParquetWriter<Sink>) -> WriteMetrics = ParquetWriter::metrics;
+        let _: fn(&mut ParquetWriter<Sink>, String, Option<String>) =
+            ParquetWriter::append_metadata;
         let _: fn(&mut ParquetWriter<Sink>, &ir::IrBatch) -> Result<()> = ParquetWriter::write;
-        let _: fn(&mut ParquetWriter<Sink>) -> Result<ParquetMetaData> = ParquetWriter::finish;
-        let _: fn(ParquetWriter<Sink>) -> Result<ParquetMetaData> = ParquetWriter::close;
-        let _: fn(ParquetWriter<Sink>) -> Result<Sink> = ParquetWriter::into_inner;
-
-        // `FileWriter`
-        let _: fn(Sink, _) -> Result<FileWriter<Sink>> = FileWriter::try_new;
-        let _: fn(Sink, _, Opts) -> Result<FileWriter<Sink>> = FileWriter::try_new_with;
-        let _: fn(&FileWriter<Sink>) -> Result<Vec<ColumnEncoder>> = FileWriter::column_encoders;
-        let _: fn(&mut FileWriter<Sink>, &mut EncodedChunk) -> Result<()> =
-            FileWriter::append_chunk;
-        let _: fn(&mut FileWriter<Sink>, KeyValue) = FileWriter::append_key_value_metadata;
-        let _: fn(FileWriter<Sink>) -> Result<ParquetMetaData> = FileWriter::close;
+        let _: fn(&mut ParquetWriter<Sink>) -> Result<()> = ParquetWriter::flush_row_group;
+        let _: fn(&mut ParquetWriter<Sink>, &mut [EncodedChunk]) -> Result<()> =
+            ParquetWriter::write_row_group;
+        let _: for<'a> fn(&'a mut ParquetWriter<Sink>) -> Result<RowGroupWriter<'a, Sink>> =
+            ParquetWriter::begin_row_group;
+        let _: fn(&mut RowGroupWriter<'_, Sink>, &mut EncodedChunk) -> Result<()> =
+            |rg, chunk| rg.append(chunk);
+        let _: fn(RowGroupWriter<'_, Sink>) -> Result<()> = |rg| rg.finish();
+        let _: fn(ParquetWriter<Sink>) -> Result<ParquetMetaData> = ParquetWriter::finish;
+        let _: fn(ParquetWriter<Sink>) -> Result<(ParquetMetaData, Sink)> =
+            ParquetWriter::finish_into_inner;
 
         // `ColumnEncoder`
         let _: fn(&_, Arc<ColumnDescriptor>, &Opts) -> Result<ColumnEncoder> =

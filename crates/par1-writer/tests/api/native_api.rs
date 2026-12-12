@@ -1,8 +1,7 @@
 //! The native API of the writer, without `par1_compat`: the metadata that
-//! [`ParquetWriter`] and [`FileWriter`] return against what the footer decoder
-//! of `par1_format` reads from the file, and the options of
-//! [`WriteOptions`] and the files of [`FileWriter`] as `parquet` reads
-//! them.
+//! [`ParquetWriter`] returns against what the footer decoder of `par1_format`
+//! reads from the file, and the options of [`WriteOptions`] and pre-encoded
+//! chunk assembly as `parquet` reads them.
 
 use std::sync::Arc;
 
@@ -11,8 +10,8 @@ use arrow::datatypes::*;
 use bytes::Bytes;
 use par1_arrow::writer::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, ColumnPath, Compression,
-    DataPageVersion, FileWriter, KeyValue, LeafColumn, ParquetMetaData, ParquetWriter,
-    RowGroupMetaData, SortingColumn, StatisticsLevel, WriteOptions, ZstdLevel,
+    DataPageVersion, KeyValue, LeafColumn, ParquetMetaData, ParquetWriter, RowGroupMetaData,
+    SortingColumn, StatisticsLevel, WriteOptions, ZstdLevel,
 };
 use par1_format::metadata::{MetadataOptions, read_footer, read_page_indexes};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
@@ -162,26 +161,30 @@ fn assert_reads_back(file: Vec<u8>, batches: &[RecordBatch]) {
 }
 
 /// Writes `batches` with the native [`ParquetWriter`] and checks its metadata:
-/// [`ParquetWriter::flushed_row_groups`] while writing and after finishing, and
-/// what [`ParquetWriter::finish`] or (with `close`) [`ParquetWriter::close`]
-/// returns, against the file. Returns the file.
-fn write_and_check(batches: &[RecordBatch], options: &WriteOptions, close: bool) -> Vec<u8> {
-    let mut file = Vec::new();
-    let mut writer =
-        ParquetWriter::try_new_with(&mut file, batches[0].schema(), options.clone()).unwrap();
+/// [`ParquetWriter::row_groups`] while writing, and what
+/// [`ParquetWriter::finish`] or (with `into_inner`)
+/// [`ParquetWriter::finish_into_inner`] returns, against the file. Returns the
+/// file.
+fn write_and_check(batches: &[RecordBatch], options: &WriteOptions, into_inner: bool) -> Vec<u8> {
     let mut flushed = Vec::new();
-    for batch in batches {
-        writer.write(batch).unwrap();
-        flushed.push(writer.flushed_row_groups().to_vec());
-    }
-
-    let metadata = if close {
-        writer.close().unwrap()
+    let (metadata, file) = if into_inner {
+        let mut writer =
+            ParquetWriter::try_new_with(Vec::new(), batches[0].schema(), options.clone()).unwrap();
+        for batch in batches {
+            writer.write(batch).unwrap();
+            flushed.push(writer.row_groups().to_vec());
+        }
+        writer.finish_into_inner().unwrap()
     } else {
+        let mut file = Vec::new();
+        let mut writer =
+            ParquetWriter::try_new_with(&mut file, batches[0].schema(), options.clone()).unwrap();
+        for batch in batches {
+            writer.write(batch).unwrap();
+            flushed.push(writer.row_groups().to_vec());
+        }
         let metadata = writer.finish().unwrap();
-        assert_eq!(writer.flushed_row_groups(), &*metadata.row_groups);
-        writer.into_inner().unwrap();
-        metadata
+        (metadata, file)
     };
 
     assert_metadata_matches(&metadata, &file);
@@ -198,13 +201,16 @@ fn write_and_check(batches: &[RecordBatch], options: &WriteOptions, close: bool)
     file
 }
 
-/// [`write_and_check`] with both ways of closing, which must write the same
+/// [`write_and_check`] with both ways of finishing, which must write the same
 /// file, and the file read back by `parquet`.
 fn check(batches: &[RecordBatch], options: WriteOptions) {
     let finished = write_and_check(batches, &options, false);
-    let closed = write_and_check(batches, &options, true);
-    assert!(finished == closed, "finish and close wrote different files");
-    assert_reads_back(closed, batches);
+    let into_inner = write_and_check(batches, &options, true);
+    assert!(
+        finished == into_inner,
+        "finish and finish_into_inner wrote different files"
+    );
+    assert_reads_back(into_inner, batches);
 }
 
 #[test]
@@ -289,7 +295,8 @@ fn parquet_metadata(file: Vec<u8>) -> Arc<parquet::file::metadata::ParquetMetaDa
 fn write_with_options(batch: &RecordBatch, options: WriteOptions) -> Vec<u8> {
     let mut writer = ParquetWriter::try_new_with(Vec::new(), batch.schema(), options).unwrap();
     writer.write(batch).unwrap();
-    writer.into_inner().unwrap()
+    let (_, file) = writer.finish_into_inner().unwrap();
+    file
 }
 
 fn has_arrow_schema(metadata: &parquet::file::metadata::ParquetMetaData) -> bool {
@@ -405,7 +412,7 @@ fn options_parquet_schema() {
     assert_eq!(read.columns(), batch.columns());
 }
 
-/// [`FileWriter`] with one [`ColumnEncoder`](par1_arrow::writer::ColumnEncoder)
+/// [`ParquetWriter`] with one [`ColumnEncoder`](par1_arrow::writer::ColumnEncoder)
 /// per leaf, each row group encoded on one thread per leaf.
 #[test]
 fn file_writer_with_encoders_on_threads() {
@@ -416,7 +423,7 @@ fn file_writer_with_encoders_on_threads() {
         .with_data_page_rows(200);
 
     let mut file = Vec::new();
-    let mut writer = FileWriter::try_new_with(&mut file, Arc::clone(&schema), options).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut file, Arc::clone(&schema), options).unwrap();
     let mut encoders = writer.column_encoders().unwrap();
 
     for batch in &batches {
@@ -444,15 +451,15 @@ fn file_writer_with_encoders_on_threads() {
         })
         .unwrap();
 
-        writer.start_row_group().unwrap();
+        let mut rg = writer.begin_row_group().unwrap();
         for (encoder, mut chunk) in encoders.iter_mut().zip(chunks) {
-            writer.append_chunk(&mut chunk).unwrap();
+            rg.append(&mut chunk).unwrap();
             encoder.recycle(chunk);
         }
-        writer.close_row_group().unwrap();
+        rg.finish().unwrap();
     }
 
-    let metadata = writer.close().unwrap();
+    let metadata = writer.finish().unwrap();
     assert_eq!(metadata.num_row_groups(), 2);
     assert_eq!(metadata.file_metadata.num_rows, 1000);
     assert_metadata_matches(&metadata, &file);

@@ -783,7 +783,7 @@ mod tests {
         };
         let mut file = Vec::new();
         let mut writer = crate::ParquetWriter::try_new(&mut file, Arc::clone(&schema)).unwrap();
-        let before = writer.bytes_written();
+        let before = writer.metrics().bytes_written;
         let len = 13u128;
         for view in [
             len | (1 << 64),
@@ -793,8 +793,8 @@ mod tests {
         ] {
             let error = writer.write(&make(view)).unwrap_err();
             assert!(error.to_string().contains("invalid byte view"), "{error}");
-            assert_eq!(writer.bytes_written(), before);
-            assert_eq!(writer.in_progress_rows(), 0);
+            assert_eq!(writer.metrics().bytes_written, before);
+            assert_eq!(writer.metrics().buffered_rows, 0);
         }
         writer
             .write(&make(

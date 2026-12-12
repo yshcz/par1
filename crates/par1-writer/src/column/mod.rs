@@ -55,7 +55,8 @@ use values::{Decision, Step, ValueEncoder};
 /// An encoder is reused across row groups: [`Self::finish_chunk`] resets it
 /// but keeps its buffers. Encoders are `Send`, so the columns of a row group
 /// can be encoded on separate threads and the chunks appended in order with
-/// [`FileWriter::append_chunk`](crate::FileWriter::append_chunk).
+/// [`ParquetWriter::write_row_group`](crate::ParquetWriter::write_row_group) or
+/// [`RowGroupWriter::append`](crate::RowGroupWriter::append).
 ///
 /// Input that [`Self::write`] rejects as invalid leaves the encoder as it
 /// was. After any other error the chunk is incomplete, and every later call
@@ -595,7 +596,7 @@ mod tests {
     use par1_format::types::Compression;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-    use crate::FileWriter;
+    use crate::ParquetWriter;
     use crate::options::{DataPageVersion, WriteOptions};
     use crate::test_input;
 
@@ -630,7 +631,8 @@ mod tests {
         let (schema, arrays) = columns();
         let mut out = Vec::new();
         let mut writer =
-            FileWriter::try_new_with(&mut out, test_input::schema(&schema), props.clone()).unwrap();
+            ParquetWriter::try_new_with(&mut out, test_input::schema(&schema), props.clone())
+                .unwrap();
         let mut encoders = writer.column_encoders().unwrap();
 
         if overflow {
@@ -640,7 +642,7 @@ mod tests {
         }
 
         for _ in 0..2 {
-            writer.start_row_group().unwrap();
+            let mut rg = writer.begin_row_group().unwrap();
 
             for ((encoder, field), array) in encoders.iter_mut().zip(schema.fields()).zip(&arrays) {
                 for leaf in test_input::leaves(field, array) {
@@ -648,14 +650,14 @@ mod tests {
                 }
 
                 let mut chunk = encoder.finish_chunk().unwrap();
-                writer.append_chunk(&mut chunk).unwrap();
+                rg.append(&mut chunk).unwrap();
                 encoder.recycle(chunk);
             }
 
-            writer.close_row_group().unwrap();
+            rg.finish().unwrap();
         }
 
-        writer.close().unwrap();
+        writer.finish().unwrap();
         Bytes::from(out)
     }
 
@@ -667,7 +669,7 @@ mod tests {
         let array: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None, Some(3), None, None]));
 
         let mut out = Vec::new();
-        let writer = FileWriter::try_new(
+        let writer = ParquetWriter::try_new(
             &mut out,
             test_input::schema(&Schema::new(vec![field.clone()])),
         )
@@ -707,7 +709,7 @@ mod tests {
         let array: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(rows));
 
         let mut out = Vec::new();
-        let writer = FileWriter::try_new(
+        let writer = ParquetWriter::try_new(
             &mut out,
             test_input::schema(&Schema::new(vec![field.clone()])),
         )
