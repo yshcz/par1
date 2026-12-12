@@ -11,7 +11,6 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 
-use crate::thrift::StructEncoder;
 use crate::types::Type;
 
 /// The longest value a [`StatValue`] stores without allocating.
@@ -443,28 +442,6 @@ impl Statistics {
     pub fn min_max_encoding(&self) -> MinMaxEncoding {
         self.min_max_encoding
     }
-
-    /// Writes the fields of the Thrift `Statistics` struct and its stop byte:
-    /// counts that do not fit an `i64` are left out, and so are the
-    /// exactness flags that are absent ([`Self::raw_min_is_exact`]); a
-    /// present flag is written as [`Self::min_is_exact`] (false without a
-    /// min).
-    pub fn write_thrift(&self, w: &mut StructEncoder<'_>) {
-        let min = self.min_bytes();
-        let max = self.max_bytes();
-        let encoding = self.min_max_encoding();
-
-        w.opt_binary(1, max.filter(|_| encoding.writes_deprecated()));
-        w.opt_binary(2, min.filter(|_| encoding.writes_deprecated()));
-        w.opt_i64(3, self.null_count().and_then(|v| i64::try_from(v).ok()));
-        w.opt_i64(4, self.distinct_count().and_then(|v| i64::try_from(v).ok()));
-        w.opt_binary(5, max.filter(|_| encoding.writes_current()));
-        w.opt_binary(6, min.filter(|_| encoding.writes_current()));
-        w.opt_bool(7, self.max_is_exact_field());
-        w.opt_bool(8, self.min_is_exact_field());
-        w.opt_i64(9, self.nan_count().and_then(|v| i64::try_from(v).ok()));
-        w.end();
-    }
 }
 
 #[cfg(test)]
@@ -489,10 +466,10 @@ mod tests {
     }
 
     /// Fields 7 and 8 (`is_max_value_exact`, `is_min_value_exact`) as
-    /// `write_thrift` and `PageStatistics` write them.
+    /// `encode_statistics` and `PageStatistics` write them.
     fn written_flags(s: &Statistics) -> (Option<bool>, Option<bool>) {
         let mut out = Vec::new();
-        s.write_thrift(&mut StructEncoder::new(&mut out));
+        crate::metadata::encode_statistics(&mut crate::thrift::StructEncoder::new(&mut out), s);
         let mut r = crate::thrift::Decoder::new(&out);
         let (mut last, mut flags) = (0, (None, None));
         while let Some(f) = r.next_field(&mut last).unwrap() {

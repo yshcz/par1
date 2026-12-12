@@ -4,12 +4,22 @@ use super::{
     ColumnChunkMetaData, ColumnIndex, FileMetaData, KeyValue, OffsetIndex, RowGroupMetaData,
 };
 use crate::errors::{ParquetError, Result};
+use crate::page_header::PageStatistics;
 use crate::schema::{ColumnDescriptor, SchemaElement};
+use crate::statistics::Statistics;
 use crate::thrift::{ElementType, ListEncoder, StructEncoder};
 use crate::types::{ColumnOrder, ConvertedType, EdgeInterpolationAlgorithm, LogicalType, TimeUnit};
 
 /// The magic that starts a Parquet file and ends it, after the footer length.
 pub const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
+
+/// Writes the fields of the Thrift `Statistics` struct and its stop byte:
+/// counts that do not fit an `i64` are left out, and so are the exactness
+/// flags that are absent ([`Statistics::raw_min_is_exact`]); a present flag is
+/// written as [`Statistics::min_is_exact`] (false without a min).
+pub fn encode_statistics(w: &mut StructEncoder<'_>, stats: &Statistics) {
+    PageStatistics::from_statistics(stats).encode(w);
+}
 
 fn general(message: String) -> ParquetError {
     ParquetError::General(message)
@@ -426,7 +436,7 @@ fn write_column_chunk(
     m.opt_i64(10, chunk.index_page_offset);
     m.opt_i64(11, chunk.dictionary_page_offset);
     if let Some(statistics) = &chunk.statistics {
-        statistics.write_thrift(&mut m.begin_struct(12));
+        encode_statistics(&mut m.begin_struct(12), statistics);
     }
     if let Some(stats) = encoding_stats {
         let mut l = m.begin_list(13, ElementType::Struct, stats.len());

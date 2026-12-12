@@ -243,17 +243,17 @@ impl Fixed {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub(super) mod tests {
     use super::*;
 
     use bytes::Bytes;
     use parquet::basic as pq;
-    use parquet::column::page::{CompressedPage, Page, PageWriter};
+    use parquet::column::page::Page;
     use parquet::data_type::ByteArray;
     use parquet::file::statistics::{Statistics as PqStatistics, ValueStatistics};
-    use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
 
     use crate::statistics::{MinMaxEncoding, StatValue, Statistics};
+    use crate::test_util::reference_header;
 
     pub(in crate::page_header) fn pq_encoding(e: Encoding) -> pq::Encoding {
         *pq::Encoding::VARIANTS
@@ -282,47 +282,6 @@ pub(crate) mod tests {
         .with_min_is_exact(stats.min_is_exact())
         .with_max_is_exact(stats.max_is_exact())
         .with_nan_count(stats.nan_count_opt())
-    }
-
-    /// Keeps the first bytes written to it, so pages with huge bodies can be
-    /// written without copying the body.
-    struct Prefix {
-        keep: usize,
-        bytes: Vec<u8>,
-    }
-
-    impl std::io::Write for Prefix {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let take = buf.len().min(self.keep - self.bytes.len());
-            self.bytes.extend_from_slice(&buf[..take]);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// The header bytes `SerializedPageWriter` writes for `page`.
-    pub(crate) fn reference_header(
-        page: Page,
-        uncompressed_size: usize,
-    ) -> parquet::errors::Result<Vec<u8>> {
-        let body = page.buffer().len();
-        let mut sink = TrackedWrite::new(Prefix {
-            keep: 4096,
-            bytes: Vec::new(),
-        });
-
-        let spec = SerializedPageWriter::new(&mut sink)
-            .write_page(CompressedPage::new(page, uncompressed_size))?;
-        let header_len = spec.bytes_written as usize - body;
-        assert_eq!(spec.compressed_size, body + header_len);
-        assert_eq!(spec.uncompressed_size, uncompressed_size + header_len);
-        let mut bytes = sink.into_inner()?.bytes;
-        bytes.truncate(header_len);
-
-        Ok(bytes)
     }
 
     #[expect(deprecated, reason = "BIT_PACKED is still a valid header value")]

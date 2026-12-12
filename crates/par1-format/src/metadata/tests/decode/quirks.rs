@@ -280,7 +280,10 @@ fn statistics_exactness_flags_read_and_write_as_they_are() {
 
             // Written back as read: absent flags stay absent.
             let mut out = Vec::new();
-            s.write_thrift(&mut crate::thrift::StructEncoder::new(&mut out));
+            crate::metadata::encode_statistics(
+                &mut crate::thrift::StructEncoder::new(&mut out),
+                &s,
+            );
             assert_eq!(
                 format!("{:?}", parse(&out)),
                 format!("{fields:?}"),

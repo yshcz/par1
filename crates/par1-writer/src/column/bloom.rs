@@ -334,7 +334,7 @@ mod tests {
 
     fn bitset(filter: &Sbbf) -> Vec<u8> {
         let mut out = Vec::new();
-        filter.write_bitset(&mut out).unwrap();
+        filter.encode_bitset(&mut out);
         out
     }
 

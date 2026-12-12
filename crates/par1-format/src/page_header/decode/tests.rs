@@ -20,13 +20,12 @@ use parquet::file::statistics::Statistics as PqStatistics;
 use parquet::schema::types::ColumnPath;
 
 use super::*;
-use crate::page_header::tests::{
-    COUNTS, ENCODINGS, SIZES, body, pq_encoding, reference_header, statistics,
-};
+use crate::page_header::encode::tests::{COUNTS, ENCODINGS, SIZES, body, pq_encoding, statistics};
 use crate::page_header::{
     DataPageV1Header, DataPageV2Header, DictionaryPageHeader, encode_data_page_v1_header,
     encode_data_page_v2_header, encode_dictionary_page_header,
 };
+use crate::test_util::reference_header;
 use crate::thrift::{ElementType, StructEncoder, encode_varint, encode_zigzag};
 
 const ALL: PageHeaderOptions = PageHeaderOptions::new().with_statistics(true);

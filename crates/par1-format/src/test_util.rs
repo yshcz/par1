@@ -5,6 +5,8 @@
 //! the tests here cannot use it.
 
 use parquet::basic as pq;
+use parquet::column::page::{CompressedPage, Page, PageWriter};
+use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
 
 use crate::types::{
     ConvertedType, EdgeInterpolationAlgorithm, LogicalType, Repetition, TimeUnit, Type,
@@ -114,4 +116,45 @@ pub(crate) fn parquet_logical_types() -> Vec<pq::LogicalType> {
         }
     }
     v
+}
+
+/// Keeps the first bytes written to it, so pages with huge bodies can be
+/// written without copying the body.
+struct Prefix {
+    keep: usize,
+    bytes: Vec<u8>,
+}
+
+impl std::io::Write for Prefix {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let take = buf.len().min(self.keep - self.bytes.len());
+        self.bytes.extend_from_slice(&buf[..take]);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The header bytes `SerializedPageWriter` writes for `page`.
+pub(crate) fn reference_header(
+    page: Page,
+    uncompressed_size: usize,
+) -> parquet::errors::Result<Vec<u8>> {
+    let body = page.buffer().len();
+    let mut sink = TrackedWrite::new(Prefix {
+        keep: 4096,
+        bytes: Vec::new(),
+    });
+
+    let spec = SerializedPageWriter::new(&mut sink)
+        .write_page(CompressedPage::new(page, uncompressed_size))?;
+    let header_len = spec.bytes_written as usize - body;
+    assert_eq!(spec.compressed_size, body + header_len);
+    assert_eq!(spec.uncompressed_size, uncompressed_size + header_len);
+    let mut bytes = sink.into_inner()?.bytes;
+    bytes.truncate(header_len);
+
+    Ok(bytes)
 }
