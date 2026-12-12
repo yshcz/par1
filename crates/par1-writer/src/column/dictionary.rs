@@ -13,7 +13,7 @@ use par1_format::types::{Encoding, Type as PhysicalType};
 
 use super::encoding::fallback_encoding;
 use super::values::{Decision, Step, page_row_limit};
-use crate::properties::WriterProperties;
+use crate::options::WriteOptions;
 use par1_kernel::dict::{Bits, ByteDictionary, FixedDictionary};
 use par1_kernel::rle;
 
@@ -73,9 +73,9 @@ pub(crate) enum AbandonPolicy {
 }
 
 impl AbandonPolicy {
-    pub(crate) fn of(descr: &ColumnDescriptor, props: &WriterProperties) -> Self {
+    pub(crate) fn of(descr: &ColumnDescriptor, props: &WriteOptions) -> Self {
         let fallback = fallback_encoding(descr, props);
-        let explicit = props.encoding(descr.path()).is_some();
+        let explicit = props.column_encoding(descr.path()).is_some();
 
         match fallback {
             Encoding::DELTA_BINARY_PACKED => Self::DeltaBinaryPacked,
@@ -250,20 +250,20 @@ pub(crate) struct Dictionary<D> {
 impl<D: Interner> Dictionary<D> {
     pub(crate) fn new(
         values: D,
-        props: &WriterProperties,
+        props: &WriteOptions,
         path: &ColumnPath,
         max_probe_len: usize,
         policy: AbandonPolicy,
     ) -> Self {
-        let enabled = props.dictionary_enabled(path);
-        let dictionary_limit = props.column_dictionary_page_size_limit(path);
+        let enabled = props.column_dictionary(path);
+        let dictionary_limit = props.column_dictionary_page_bytes(path);
 
         Self {
             values,
             enabled,
             dictionary_limit,
             check_bytes: dictionary_limit.clamp(1, MAX_CHECK_BYTES),
-            data_page_bytes: props.column_data_page_size_limit(path),
+            data_page_bytes: props.column_data_page_bytes(path),
             page_rows: page_row_limit(props, path),
             max_probe_len,
             policy,
@@ -576,7 +576,7 @@ mod tests {
     use par1_format::schema::PrimitiveType;
     use par1_format::types::{ConvertedType, DecimalType, LogicalType, Repetition};
 
-    use crate::properties::WriterVersion;
+    use crate::options::DataPageVersion;
 
     #[derive(Debug, Default)]
     struct MockInterner {
@@ -610,7 +610,7 @@ mod tests {
         fn reserve(&mut self, _additional: usize) {}
     }
 
-    fn dict_with(props: &WriterProperties, policy: AbandonPolicy) -> Dictionary<MockInterner> {
+    fn dict_with(props: &WriteOptions, policy: AbandonPolicy) -> Dictionary<MockInterner> {
         Dictionary::new(
             MockInterner::default(),
             props,
@@ -659,7 +659,7 @@ mod tests {
 
     #[test]
     fn per_rg_stateless_reset() {
-        let props = WriterProperties::default();
+        let props = WriteOptions::default();
         let mut d = dict_with(&props, AbandonPolicy::Standard);
 
         // RG 0: unique 8-byte values abandon at 4K via Restart
@@ -678,9 +678,7 @@ mod tests {
         assert!(!d.is_fallback());
 
         // Disabled dictionaries remain in fallback mode across resets
-        let disabled = WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .build();
+        let disabled = WriteOptions::new().with_dictionary(false);
         let mut d_off = dict_with(&disabled, AbandonPolicy::Standard);
         assert!(d_off.is_fallback());
         d_off.reset();
@@ -689,7 +687,7 @@ mod tests {
 
     #[test]
     fn two_stage_4k_early_restart_and_16k_decision() {
-        let props = WriterProperties::default();
+        let props = WriteOptions::default();
 
         // 1. Unique values trigger Stage 1 (4K) early Restart
         let mut d = dict_with(&props, AbandonPolicy::Standard);
@@ -728,9 +726,7 @@ mod tests {
 
         // 5. Moderately high distinctness (below 4K 90% floor) survives 4K,
         //    then abandons at 16K when cost & capacity both fail
-        let small_limit = WriterProperties::builder()
-            .set_dictionary_page_size_limit(64 * 1024)
-            .build();
+        let small_limit = WriteOptions::new().with_dictionary_page_bytes(64 * 1024);
         let mut d = dict_with(&small_limit, AbandonPolicy::Standard);
         d.values.set(3600, 4); // 87.9% distinct at 4K -> below 90% floor
         d.took(4096, 4096, 4096 * 4);
@@ -745,15 +741,13 @@ mod tests {
         // Same 85% distinct ratio at 16K, exceeding coupon-collector capacity:
         // - 4-byte entries: cost_ratio = 0.85 + 14/32 = 1.2875 > 0.95 -> Restart
         // - 36-byte entries: cost_ratio = 0.85 + 14/288 = 0.899 <= 0.95 -> Keep
-        let small_4b = WriterProperties::builder()
-            .set_dictionary_page_size_limit(64 * 1024)
-            .build();
+        let small_4b = WriteOptions::new().with_dictionary_page_bytes(64 * 1024);
         let mut d4 = dict_with(&small_4b, AbandonPolicy::Standard);
         d4.values.set(13_926, 4);
         d4.took(16_384, 16_384, 16_384 * 4);
         assert_eq!(d4.check(), Decision::Restart);
 
-        let props_36b = WriterProperties::default(); // 1 MiB -> c=29127, E[D](16K)=12535 < 13926
+        let props_36b = WriteOptions::default(); // 1 MiB -> c=29127, E[D](16K)=12535 < 13926
         let mut d36 = dict_with(&props_36b, AbandonPolicy::Standard);
         d36.values.set(13_926, 36);
         d36.took(16_384, 16_384, 16_384 * 36);
@@ -761,13 +755,13 @@ mod tests {
 
         // 2-byte entries with 8,000 distinct values: keys alone are 13/16 = 81% of PLAIN,
         // capped by effective_capacity -> Restart
-        let mut d2 = dict_with(&WriterProperties::default(), AbandonPolicy::Standard);
+        let mut d2 = dict_with(&WriteOptions::default(), AbandonPolicy::Standard);
         d2.values.set(8_000, 2);
         d2.took(16_384, 16_384, 16_384 * 2);
         assert_eq!(d2.check(), Decision::Restart);
 
         // 1-byte entries (at most 256 distinct): d/n = 1.56% <= 25% -> Keep
-        let mut d1 = dict_with(&WriterProperties::default(), AbandonPolicy::Standard);
+        let mut d1 = dict_with(&WriteOptions::default(), AbandonPolicy::Standard);
         d1.values.set(256, 1);
         d1.took(16_384, 16_384, 16_384);
         assert_eq!(d1.check(), Decision::Keep);
@@ -775,20 +769,17 @@ mod tests {
 
     #[test]
     fn v2_fallback_policies_map_and_behave_as_designed() {
-        let v1 = WriterProperties::builder()
-            .set_writer_version(WriterVersion::PARQUET_1_0)
-            .build();
-        let v2 = WriterProperties::builder()
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-            .build();
-        let v2_plain = WriterProperties::builder()
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-            .set_encoding(Encoding::PLAIN)
-            .build();
-        let v2_explicit_delta = WriterProperties::builder()
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-            .set_encoding(Encoding::DELTA_BYTE_ARRAY)
-            .build();
+        let v1 = WriteOptions::new().with_data_page_version(DataPageVersion::V1);
+        let v2 = WriteOptions::new()
+            .with_data_page_version(DataPageVersion::V2)
+            .with_legacy_v2_default_encodings(true);
+        let v2_plain = WriteOptions::new()
+            .with_data_page_version(DataPageVersion::V2)
+            .with_legacy_v2_default_encodings(true)
+            .with_encoding(Encoding::PLAIN);
+        let v2_explicit_delta = WriteOptions::new()
+            .with_data_page_version(DataPageVersion::V2)
+            .with_encoding(Encoding::DELTA_BYTE_ARRAY);
 
         let int64 = col_descr(PhysicalType::INT64, None, None, None);
         let float64 = col_descr(PhysicalType::DOUBLE, None, None, None);
@@ -858,9 +849,7 @@ mod tests {
         );
 
         // DeltaBinaryPacked abandons more readily than Standard (cost_ratio = 0.70 + 14/64 = 0.919)
-        let limit_128k = WriterProperties::builder()
-            .set_dictionary_page_size_limit(128 * 1024)
-            .build();
+        let limit_128k = WriteOptions::new().with_dictionary_page_bytes(128 * 1024);
         let mut d_std = dict_with(&limit_128k, AbandonPolicy::Standard);
         d_std.values.set(11_469, 8);
         d_std.took(16_384, 16_384, 16_384 * 8);

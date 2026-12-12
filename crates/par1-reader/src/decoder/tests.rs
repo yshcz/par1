@@ -177,18 +177,16 @@ fn as_arrow_batches(rg: super::RowGroupDecoder) -> Vec<RecordBatch> {
 /// request/prefetch tests, plus the full decoded batches.
 fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
     use arrow_array::Int64Array;
-    use par1_arrow::writer::{ParquetWriter, WriterProperties};
+    use par1_arrow::writer::{ParquetWriter, WriteOptions};
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("a", DataType::Int64, false),
         Field::new("b", DataType::Utf8, false),
     ]));
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(20))
-        .build();
+    let options = WriteOptions::new().with_max_row_group_rows(Some(20));
     let mut out = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), options).unwrap();
     let mut expected = Vec::new();
     for rg in 0..2i64 {
         let base = rg * 100;
@@ -203,7 +201,7 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
         writer.write(&batch).unwrap();
         expected.push(batch);
     }
-    writer.close().unwrap();
+    writer.finish().unwrap();
     (Bytes::from(out), expected)
 }
 
@@ -311,7 +309,7 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
 #[test]
 fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     use arrow_array::{BooleanArray, Int32Array};
-    use par1_arrow::writer::{EnabledStatistics, ParquetWriter, WriterProperties};
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
 
     use super::{LoadingRowGroup, PollDecode};
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
@@ -332,15 +330,14 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
         ],
     )
     .unwrap();
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_data_page_row_count_limit(64)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .build();
+    let options = WriteOptions::new()
+        .with_dictionary(false)
+        .with_data_page_rows(64)
+        .with_statistics(StatisticsLevel::Page);
     let mut out = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut out, schema, Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut out, schema, options).unwrap();
     writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
     let file = Bytes::from(out);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let meta = ParquetReader::open_metadata(&file, open).unwrap();
@@ -789,7 +786,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use arrow_array::{Int32Array, Int64Array};
-    use par1_arrow::writer::{ParquetWriter, WriterProperties};
+    use par1_arrow::writer::ParquetWriter;
     use par1_format::metadata::{ColumnChunkMetaData, PageEncodingStats, RowGroupMetaData};
     use par1_format::types::{Encoding, PageType};
     use par1_ir::bitmap::BitBufferBuilder;
@@ -847,11 +844,9 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     )
     .unwrap();
     let mut out = Vec::new();
-    let mut writer =
-        ParquetWriter::try_new(&mut out, schema, Some(WriterProperties::builder().build()))
-            .unwrap();
+    let mut writer = ParquetWriter::try_new(&mut out, schema).unwrap();
     writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
     let bytes = Bytes::from(out);
     let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
 
@@ -1044,7 +1039,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
 /// rows that no window of which survives, `gate == 0` on even rows.
 fn sparse_filter_file(rows: i64) -> Bytes {
     use arrow_array::{Int32Array, Int64Array};
-    use par1_arrow::writer::{ParquetWriter, WriterProperties};
+    use par1_arrow::writer::{ParquetWriter, WriteOptions};
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("key", DataType::Int32, false),
@@ -1052,12 +1047,11 @@ fn sparse_filter_file(rows: i64) -> Bytes {
         Field::new("id", DataType::Int64, false),
         Field::new("s", DataType::Utf8, false),
     ]));
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_data_page_row_count_limit(500)
-        .build();
+    let options = WriteOptions::new()
+        .with_dictionary(false)
+        .with_data_page_rows(500);
     let mut out = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), options).unwrap();
     let key: Int32Array = (0..rows)
         .map(|i| i32::from(i % 37 != 0 || (2000..5000).contains(&i)))
         .collect();
@@ -1072,7 +1066,7 @@ fn sparse_filter_file(rows: i64) -> Bytes {
     )
     .unwrap();
     writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(out)
 }
 
@@ -1159,7 +1153,7 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
 #[test]
 fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     use arrow_array::{Int32Array, Int64Array, StringViewArray};
-    use par1_arrow::writer::{ParquetWriter, WriterProperties};
+    use par1_arrow::writer::{ParquetWriter, WriteOptions};
     use par1_ir::column::ColumnData;
 
     use crate::filter::{ColumnFilter, ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
@@ -1209,11 +1203,10 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
         Field::new("payload", DataType::Utf8, false),
     ]));
     // 1000 rows * ~140B = ~140 KiB per PLAIN page (> 64 KiB compaction cutoff).
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_data_page_row_count_limit(1000)
-        .set_data_page_size_limit(1024 * 1024)
-        .build();
+    let options = WriteOptions::new()
+        .with_dictionary(false)
+        .with_data_page_rows(1000)
+        .with_data_page_bytes(1024 * 1024);
     let pad = "x".repeat(120);
     let gate: Int32Array = (0..ROWS)
         .map(|i| i32::from((1000..2200).contains(&i) || i % 2 != 0))
@@ -1252,9 +1245,9 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     )
     .unwrap();
     let mut out = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut out, schema, Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut out, schema, options).unwrap();
     writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
     let file = Bytes::from(out);
 
     let config = OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));

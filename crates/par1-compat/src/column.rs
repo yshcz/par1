@@ -17,7 +17,7 @@ use parquet::schema::types::{ColumnDescPtr, SchemaDescriptor};
 
 use crate::errors::error_to_parquet;
 use crate::metadata::column_close_result_to_parquet;
-use crate::properties::{writer_properties_from_parquet, writer_properties_from_parquet_for};
+use crate::properties::{write_options_from_parquet, write_options_from_parquet_for};
 use crate::schema::{column_descriptor_from_parquet, schema_descriptor_from_parquet};
 
 /// [`par1_arrow::writer::ColumnEncoder`] made from `parquet`'s column
@@ -25,7 +25,7 @@ use crate::schema::{column_descriptor_from_parquet, schema_descriptor_from_parqu
 /// Parquet column into [`EncodedChunk`]s, one per row group.
 ///
 /// The properties are converted when the encoder is made (see
-/// [`writer_properties_from_parquet`]); encoding works on the native
+/// [`write_options_from_parquet`]); encoding works on the native
 /// encoder, at its cost. An error of [`Self::write`] or
 /// [`Self::finish_chunk`] leaves the chunk incomplete, as the native
 /// encoder documents.
@@ -56,7 +56,7 @@ impl ColumnEncoder {
     /// [`FileWriter`]: crate::FileWriter
     pub fn try_new(field: &Field, descr: ColumnDescPtr, props: &WriterProperties) -> Result<Self> {
         let native = || {
-            let props = writer_properties_from_parquet_for(props, [descr.path()])?;
+            let props = write_options_from_parquet_for(props, [descr.path()])?;
             let native_descr = Arc::new(column_descriptor_from_parquet(&descr)?);
             par1_arrow::writer::ColumnEncoder::try_new(field, native_descr, &props)
         };
@@ -74,7 +74,7 @@ impl ColumnEncoder {
     ) -> Result<Vec<Self>> {
         let native = || {
             let schema = schema_descriptor_from_parquet(parquet)?;
-            let props = writer_properties_from_parquet(props, parquet)?;
+            let props = write_options_from_parquet(props, parquet)?;
             par1_arrow::writer::ColumnEncoder::try_new_for_schema(arrow, &schema, &props)
         };
         let encoders = native().map_err(error_to_parquet)?;

@@ -16,17 +16,19 @@ use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_file};
 use par1_arrow::reader::*;
-use par1_arrow::writer::{EnabledStatistics, ParquetWriter, WriterProperties, WriterVersion};
+use par1_arrow::writer::{
+    ColumnOptions, DataPageVersion, ParquetWriter, StatisticsLevel, WriteOptions,
+};
 use par1_format::schema::ColumnPath;
 use par1_format::types::{Encoding, Type as PhysicalType};
 
-fn write_par1(batches: &[RecordBatch], props: WriterProperties) -> Bytes {
+fn write_par1(batches: &[RecordBatch], options: WriteOptions) -> Bytes {
     let mut out = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut out, batches[0].schema(), Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut out, batches[0].schema(), options).unwrap();
     for b in batches {
         writer.write(b).unwrap();
     }
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(out)
 }
 
@@ -49,11 +51,10 @@ fn dictionary_values_keep_identity_across_filtered_coalesced_batches() {
     .unwrap();
     let file = write_par1(
         &[input],
-        WriterProperties::builder()
-            .set_max_row_group_row_count(Some(ROWS))
-            .set_data_page_row_count_limit(16)
-            .set_dictionary_enabled(true)
-            .build(),
+        WriteOptions::new()
+            .with_max_row_group_rows(Some(ROWS))
+            .with_data_page_rows(16)
+            .with_dictionary(true),
     );
     let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     assert_eq!(metadata.parquet_metadata().row_groups.len(), 1);
@@ -313,13 +314,13 @@ fn build_all_encodings_batch(n: usize) -> RecordBatch {
     .unwrap()
 }
 
-fn writer_props_all_encodings(version: WriterVersion, n: usize) -> WriterProperties {
-    let mut b = WriterProperties::builder()
-        .set_writer_version(version)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_data_page_row_count_limit(100)
-        .set_max_row_group_row_count(Some(n))
-        .set_dictionary_enabled(false);
+fn writer_props_all_encodings(version: DataPageVersion, n: usize) -> WriteOptions {
+    let mut b = WriteOptions::new()
+        .with_data_page_version(version)
+        .with_statistics(StatisticsLevel::Page)
+        .with_data_page_rows(100)
+        .with_max_row_group_rows(Some(n))
+        .with_dictionary(false);
 
     // Enable dictionary only for dictionary columns (with tiny dict budget on `dict_fallback`).
     for name in [
@@ -329,27 +330,42 @@ fn writer_props_all_encodings(version: WriterVersion, n: usize) -> WriterPropert
         "flba_dict",
         "dict_fallback",
     ] {
-        b = b.set_column_dictionary_enabled(ColumnPath::from(name), true);
+        b = b.with_column(
+            ColumnPath::from(name),
+            ColumnOptions::new().with_dictionary(true),
+        );
     }
-    b = b.set_dictionary_page_size_limit(128);
+    b = b.with_dictionary_page_bytes(128);
 
     // Explicit encodings for DELTA & BYTE_STREAM_SPLIT & RLE bool.
-    b = b
-        .set_column_encoding(
-            ColumnPath::from("str_dlen"),
-            Encoding::DELTA_LENGTH_BYTE_ARRAY,
-        )
-        .set_column_encoding(
-            ColumnPath::from("view_dlen"),
-            Encoding::DELTA_LENGTH_BYTE_ARRAY,
-        )
-        .set_column_encoding(ColumnPath::from("str_dba"), Encoding::DELTA_BYTE_ARRAY)
-        .set_column_encoding(ColumnPath::from("view_dba"), Encoding::DELTA_BYTE_ARRAY)
-        .set_column_encoding(ColumnPath::from("i32_dbp"), Encoding::DELTA_BINARY_PACKED)
-        .set_column_encoding(ColumnPath::from("f64_bss"), Encoding::BYTE_STREAM_SPLIT)
-        .set_column_encoding(ColumnPath::from("bool_rle"), Encoding::RLE);
-
-    b.build()
+    b.with_column(
+        ColumnPath::from("str_dlen"),
+        ColumnOptions::new().with_encoding(Encoding::DELTA_LENGTH_BYTE_ARRAY),
+    )
+    .with_column(
+        ColumnPath::from("view_dlen"),
+        ColumnOptions::new().with_encoding(Encoding::DELTA_LENGTH_BYTE_ARRAY),
+    )
+    .with_column(
+        ColumnPath::from("str_dba"),
+        ColumnOptions::new().with_encoding(Encoding::DELTA_BYTE_ARRAY),
+    )
+    .with_column(
+        ColumnPath::from("view_dba"),
+        ColumnOptions::new().with_encoding(Encoding::DELTA_BYTE_ARRAY),
+    )
+    .with_column(
+        ColumnPath::from("i32_dbp"),
+        ColumnOptions::new().with_encoding(Encoding::DELTA_BINARY_PACKED),
+    )
+    .with_column(
+        ColumnPath::from("f64_bss"),
+        ColumnOptions::new().with_encoding(Encoding::BYTE_STREAM_SPLIT),
+    )
+    .with_column(
+        ColumnPath::from("bool_rle"),
+        ColumnOptions::new().with_encoding(Encoding::RLE),
+    )
 }
 
 #[test]
@@ -379,7 +395,7 @@ fn selective_decode_all_encodings_selectivities_clustered_and_scattered_v1_and_v
         ("100%", 1000),
     ];
 
-    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
         let file = write_par1(
             std::slice::from_ref(&batch),
             writer_props_all_encodings(version, n),
@@ -526,12 +542,11 @@ fn dense_scattered_plain_values_span_page_boundaries() {
     .unwrap();
     let file = write_par1(
         &[batch],
-        WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .set_encoding(Encoding::PLAIN)
-            .set_data_page_row_count_limit(PAGE)
-            .set_max_row_group_row_count(Some(ROWS))
-            .build(),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_encoding(Encoding::PLAIN)
+            .with_data_page_rows(PAGE)
+            .with_max_row_group_rows(Some(ROWS)),
     );
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let parquet_schema = &meta.parquet_metadata().file_metadata.schema_descr;
@@ -608,10 +623,7 @@ fn dense_scattered_plain_values_span_page_boundaries() {
 fn selective_decode_small_batch_bytes_mid_window_short_reads() {
     let n = 600usize;
     let batch = build_all_encodings_batch(n);
-    let file = write_par1(
-        &[batch],
-        writer_props_all_encodings(WriterVersion::PARQUET_2_0, n),
-    );
+    let file = write_par1(&[batch], writer_props_all_encodings(DataPageVersion::V2, n));
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
     let proj = Projection::Names(vec![
@@ -683,7 +695,7 @@ fn native_delta_and_split_selections_span_pages() {
         f64::from_bits(0xfff8_0000_0000_1234),
         -7.5,
     ];
-    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
         for nullable in [false, true] {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("delta", DataType::Int64, nullable),
@@ -706,14 +718,19 @@ fn native_delta_and_split_selections_span_pages() {
                 ],
             )
             .unwrap();
-            let props = WriterProperties::builder()
-                .set_writer_version(version)
-                .set_dictionary_enabled(false)
-                .set_column_encoding(ColumnPath::from("delta"), Encoding::DELTA_BINARY_PACKED)
-                .set_column_encoding(ColumnPath::from("split"), Encoding::BYTE_STREAM_SPLIT)
-                .set_data_page_row_count_limit(PAGE)
-                .set_max_row_group_row_count(Some(ROWS))
-                .build();
+            let props = WriteOptions::new()
+                .with_data_page_version(version)
+                .with_dictionary(false)
+                .with_column(
+                    ColumnPath::from("delta"),
+                    ColumnOptions::new().with_encoding(Encoding::DELTA_BINARY_PACKED),
+                )
+                .with_column(
+                    ColumnPath::from("split"),
+                    ColumnOptions::new().with_encoding(Encoding::BYTE_STREAM_SPLIT),
+                )
+                .with_data_page_rows(PAGE)
+                .with_max_row_group_rows(Some(ROWS));
             let file = write_par1(&[batch], props);
             let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
             let columns = &meta.parquet_metadata().row_groups[0].columns;
@@ -839,13 +856,18 @@ fn selective_decode_float_signed_zero_and_nan_bits() {
     )
     .unwrap();
 
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_column_dictionary_enabled(ColumnPath::from("f64_dict"), true)
-        .set_column_encoding(ColumnPath::from("f64_bss"), Encoding::BYTE_STREAM_SPLIT)
-        .set_data_page_row_count_limit(64)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(false)
+        .with_column(
+            ColumnPath::from("f64_dict"),
+            ColumnOptions::new().with_dictionary(true),
+        )
+        .with_column(
+            ColumnPath::from("f64_bss"),
+            ColumnOptions::new().with_encoding(Encoding::BYTE_STREAM_SPLIT),
+        )
+        .with_data_page_rows(64)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1(&[batch], props);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let proj = Projection::Names(vec![
@@ -998,19 +1020,30 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
     )
     .unwrap();
 
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_column_dictionary_enabled(ColumnPath::from("s_dict"), true)
-        .set_column_encoding(ColumnPath::from("s_plain"), Encoding::PLAIN)
-        .set_column_encoding(ColumnPath::from("v_plain"), Encoding::PLAIN)
-        .set_column_encoding(
-            ColumnPath::from("s_dlen"),
-            Encoding::DELTA_LENGTH_BYTE_ARRAY,
+    let props = WriteOptions::new()
+        .with_dictionary(false)
+        .with_column(
+            ColumnPath::from("s_dict"),
+            ColumnOptions::new().with_dictionary(true),
         )
-        .set_column_encoding(ColumnPath::from("s_dba"), Encoding::DELTA_BYTE_ARRAY)
-        .set_data_page_row_count_limit(80)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+        .with_column(
+            ColumnPath::from("s_plain"),
+            ColumnOptions::new().with_encoding(Encoding::PLAIN),
+        )
+        .with_column(
+            ColumnPath::from("v_plain"),
+            ColumnOptions::new().with_encoding(Encoding::PLAIN),
+        )
+        .with_column(
+            ColumnPath::from("s_dlen"),
+            ColumnOptions::new().with_encoding(Encoding::DELTA_LENGTH_BYTE_ARRAY),
+        )
+        .with_column(
+            ColumnPath::from("s_dba"),
+            ColumnOptions::new().with_encoding(Encoding::DELTA_BYTE_ARRAY),
+        )
+        .with_data_page_rows(80)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1(&[batch], props);
 
     let read_schema = Arc::new(Schema::new(vec![
@@ -1162,12 +1195,11 @@ fn selective_decode_utf8_view_compacts_sparse_page_buffers() {
     )
     .unwrap();
 
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_data_page_size_limit(1024 * 1024)
-        .set_data_page_row_count_limit(n)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(false)
+        .with_data_page_bytes(1024 * 1024)
+        .with_data_page_rows(n)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1(&[batch], props);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let proj = Projection::Names(vec!["text".into()]);
@@ -1321,11 +1353,10 @@ fn self_filtered_view_dictionary_keeps_shared_buffers() {
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(text)]).unwrap();
         let file = write_par1(
             &[batch],
-            WriterProperties::builder()
-                .set_dictionary_enabled(true)
-                .set_data_page_row_count_limit(700)
-                .set_max_row_group_row_count(Some(n))
-                .build(),
+            WriteOptions::new()
+                .with_dictionary(true)
+                .with_data_page_rows(700)
+                .with_max_row_group_rows(Some(n)),
         );
         let got = read(&file, &format!("{label} dictionary"));
         let mut buffers: Vec<*const u8> = got
@@ -1366,12 +1397,11 @@ fn self_filtered_view_dictionary_keeps_shared_buffers() {
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(text)]).unwrap();
         let file = write_par1(
             &[batch],
-            WriterProperties::builder()
-                .set_dictionary_enabled(true)
-                .set_dictionary_page_size_limit(2048)
-                .set_data_page_row_count_limit(700)
-                .set_max_row_group_row_count(Some(n))
-                .build(),
+            WriteOptions::new()
+                .with_dictionary(true)
+                .with_dictionary_page_bytes(2048)
+                .with_data_page_rows(700)
+                .with_max_row_group_rows(Some(n)),
         );
         read(&file, &format!("{label} dictionary then PLAIN"));
     }
@@ -1412,12 +1442,14 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
         .unwrap();
         write_par1(
             &[batch],
-            WriterProperties::builder()
-                .set_dictionary_enabled(false)
-                .set_column_encoding(ColumnPath::from("s"), Encoding::PLAIN)
-                .set_data_page_row_count_limit(256)
-                .set_max_row_group_row_count(Some(values.len()))
-                .build(),
+            WriteOptions::new()
+                .with_dictionary(false)
+                .with_column(
+                    ColumnPath::from("s"),
+                    ColumnOptions::new().with_encoding(Encoding::PLAIN),
+                )
+                .with_data_page_rows(256)
+                .with_max_row_group_rows(Some(values.len())),
         )
     };
     let open = |file: &Bytes, ty: &DataType| {
@@ -1582,12 +1614,11 @@ fn selective_decode_utf8_view_keeps_zero_copy_across_dense_page_batches() {
             .collect();
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(keep_dense), Arc::new(text)]).unwrap();
-        let props = WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .set_data_page_size_limit(1024 * 1024)
-            .set_data_page_row_count_limit(n)
-            .set_max_row_group_row_count(Some(n))
-            .build();
+        let props = WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_bytes(1024 * 1024)
+            .with_data_page_rows(n)
+            .with_max_row_group_rows(Some(n));
         let file = write_par1(&[batch], props);
         let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         let proj = Projection::Names(vec!["text".into()]);
@@ -1742,11 +1773,10 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
         )
         .unwrap();
 
-        let props = WriterProperties::builder()
-            .set_dictionary_enabled(true)
-            .set_data_page_row_count_limit(450)
-            .set_max_row_group_row_count(Some(n))
-            .build();
+        let props = WriteOptions::new()
+            .with_dictionary(true)
+            .with_data_page_rows(450)
+            .with_max_row_group_rows(Some(n));
         let file = write_par1(&[batch], props);
 
         let filters: Vec<(&str, Filter, Projection)> = vec![
@@ -1895,12 +1925,11 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
         .collect();
     let id: Int64Array = (0..n as i64).collect();
     let batch = RecordBatch::try_new(schema, vec![Arc::new(text), Arc::new(id)]).unwrap();
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(true)
-        .set_dictionary_page_size_limit(2048)
-        .set_data_page_row_count_limit(400)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(true)
+        .with_dictionary_page_bytes(2048)
+        .with_data_page_rows(400)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1(&[batch], props);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let proj = Projection::Names(vec!["text".into(), "id".into()]);
@@ -2033,11 +2062,10 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
         ],
     )
     .unwrap();
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_data_page_row_count_limit(400)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(false)
+        .with_data_page_rows(400)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1(&[batch], props);
 
     // 1. Q22-style 3-filter conjunction in Fixed order:
@@ -2194,11 +2222,10 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
         ],
     )
     .unwrap();
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_data_page_row_count_limit(400)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(false)
+        .with_data_page_rows(400)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1(&[batch], props);
 
     // 1. Sparse URL LIKE '%google%' (FilterAndOutput): matches reference and
@@ -2388,12 +2415,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
         ],
     )
     .unwrap();
-    let bin_file = write_par1(
-        &[bin_batch],
-        WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .build(),
-    );
+    let bin_file = write_par1(&[bin_batch], WriteOptions::new().with_dictionary(false));
     let utf8_target = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("raw", DataType::Utf8View, false),
@@ -2521,12 +2543,11 @@ fn dense_selective_dict_views_keep_shared_buffer_while_sparse_compacts() {
     )
     .unwrap();
 
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(true)
-        .set_dictionary_page_size_limit(2 << 20)
-        .set_data_page_size_limit(2 << 20)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(true)
+        .with_dictionary_page_bytes(2 << 20)
+        .with_data_page_bytes(2 << 20)
+        .with_max_row_group_rows(Some(n));
     let file = write_par1(&[batch], props);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let proj = Projection::Names(vec!["text".into()]);

@@ -33,7 +33,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_format::types::Type as PhysicalType;
 
-use crate::properties::WriterProperties;
+use crate::options::WriteOptions;
 
 pub use chunk::EncodedChunk;
 
@@ -151,23 +151,25 @@ impl ColumnEncoder {
     /// and a file writer appends them only where its schema has an equal
     /// leaf.
     ///
-    /// Returns [`ParquetError::NYI`] for column types and [`WriterProperties`]
-    /// this writer does not support yet.
+    /// Returns [`ParquetError::InvalidInput`] for invalid [`WriteOptions`] and
+    /// [`ParquetError::NYI`] for column types and options this writer does not
+    /// support yet.
     pub fn try_new(
         field: &Field,
         descr: Arc<ColumnDescriptor>,
-        props: &WriterProperties,
+        options: &WriteOptions,
     ) -> Result<Self> {
-        check_supported(field, &descr, props)?;
-        let values = value_encoder(field, &descr, props)?;
-        let pages = PageWriter::try_new(&descr, props, values.header_value_len())?;
-        let settings = MetadataSettings::new(&descr, props);
+        options.validate()?;
+        check_supported(field, &descr, options)?;
+        let values = value_encoder(field, &descr, options)?;
+        let pages = PageWriter::try_new(&descr, options, values.header_value_len())?;
+        let settings = MetadataSettings::new(&descr, options);
 
         Ok(Self {
             field: field.clone(),
             chunk: ChunkMetrics::new(settings, &descr),
             nullable: descr.max_def_level() > 0,
-            nested: NestedConfig::new(&descr, props),
+            nested: NestedConfig::new(&descr, options),
             failed: false,
             descr,
             values,
@@ -175,7 +177,7 @@ impl ColumnEncoder {
             pages,
             store: ChunkStore::default(),
             spare_dictionary: SegmentBuf::default(),
-            bloom_for_dictionary_chunks: props.bloom_filter_for_dictionary_encoded_chunks(),
+            bloom_for_dictionary_chunks: options.bloom_filter_for_dictionary(),
         })
     }
 
@@ -184,8 +186,9 @@ impl ColumnEncoder {
     pub fn try_new_for_schema(
         schema: &Schema,
         parquet: &SchemaDescriptor,
-        props: &WriterProperties,
+        options: &WriteOptions,
     ) -> Result<Vec<Self>> {
+        options.validate()?;
         for field in schema.fields() {
             check_type(field.data_type())?;
         }
@@ -207,8 +210,20 @@ impl ColumnEncoder {
         leaves
             .into_iter()
             .zip(parquet.columns())
-            .map(|(field, descr)| Self::try_new(field, Arc::clone(descr), props))
+            .map(|(field, descr)| Self::try_new(field, Arc::clone(descr), options))
             .collect()
+    }
+
+    /// Validates that every leaf column of `schema` and `parquet` is supported
+    /// under `options`, without retaining encoder buffers for callers that only
+    /// assemble pre-encoded chunks.
+    pub(crate) fn validate_for_schema(
+        schema: &Schema,
+        parquet: &SchemaDescriptor,
+        options: &WriteOptions,
+    ) -> Result<()> {
+        let _ = Self::try_new_for_schema(schema, parquet, options)?;
+        Ok(())
     }
 
     /// The Parquet column this encoder writes.
@@ -472,11 +487,7 @@ impl ColumnEncoder {
 /// Returns [`ParquetError::NYI`] for a leaf column `descr` of `field`, or
 /// for writer properties of it, that would change the output and are not
 /// implemented yet.
-fn check_supported(
-    field: &Field,
-    descr: &ColumnDescriptor,
-    props: &WriterProperties,
-) -> Result<()> {
+fn check_supported(field: &Field, descr: &ColumnDescriptor, props: &WriteOptions) -> Result<()> {
     check_flat(field.data_type())?;
     let nyi = |what: &str| {
         Err(ParquetError::NYI(format!(
@@ -487,7 +498,7 @@ fn check_supported(
     // `parquet` counts the Arrow values, which this conversion merges
     let (values, _) = keyed_values(field.data_type());
 
-    if props.write_row_group_number_distinct_values()
+    if props.row_group_distinct_counts()
         && *values == DataType::Date64
         && descr.physical_type() == PhysicalType::INT32
     {
@@ -512,7 +523,7 @@ fn check_supported(
 fn value_encoder(
     field: &Field,
     descr: &ColumnDescriptor,
-    props: &WriterProperties,
+    props: &WriteOptions,
 ) -> Result<Box<dyn ValueEncoder>> {
     let data_type = field.data_type();
     let nyi = || {
@@ -585,7 +596,7 @@ mod tests {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     use crate::FileWriter;
-    use crate::properties::{WriterProperties, WriterVersion};
+    use crate::options::{DataPageVersion, WriteOptions};
     use crate::test_input;
 
     fn columns() -> (Arc<Schema>, Vec<ArrayRef>) {
@@ -615,12 +626,11 @@ mod tests {
 
     /// Writes two row groups of [`columns`], with every compressed page
     /// body exceeding the compressor's bound if `overflow`.
-    fn write(props: &WriterProperties, overflow: bool) -> Bytes {
+    fn write(props: &WriteOptions, overflow: bool) -> Bytes {
         let (schema, arrays) = columns();
         let mut out = Vec::new();
         let mut writer =
-            FileWriter::try_new(&mut out, test_input::schema(&schema), Some(props.clone()))
-                .unwrap();
+            FileWriter::try_new_with(&mut out, test_input::schema(&schema), props.clone()).unwrap();
         let mut encoders = writer.column_encoders().unwrap();
 
         if overflow {
@@ -660,7 +670,6 @@ mod tests {
         let writer = FileWriter::try_new(
             &mut out,
             test_input::schema(&Schema::new(vec![field.clone()])),
-            None,
         )
         .unwrap();
         let mut encoders = writer.column_encoders().unwrap();
@@ -701,7 +710,6 @@ mod tests {
         let writer = FileWriter::try_new(
             &mut out,
             test_input::schema(&Schema::new(vec![field.clone()])),
-            None,
         )
         .unwrap();
         let mut encoders = writer.column_encoders().unwrap();
@@ -738,16 +746,15 @@ mod tests {
             Compression::BROTLI(Default::default()),
         ];
 
-        let versions = [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0];
+        let versions = [DataPageVersion::V1, DataPageVersion::V2];
         for codec in codecs {
             for (version, checksum) in versions.into_iter().flat_map(|v| [(v, false), (v, true)]) {
-                let props = WriterProperties::builder()
-                    .set_compression(codec)
-                    .set_writer_version(version)
-                    .set_data_page_row_count_limit(4000)
-                    .set_dictionary_page_size_limit(64 << 10)
-                    .set_page_checksum_enabled(checksum)
-                    .build();
+                let props = WriteOptions::new()
+                    .with_compression(codec)
+                    .with_data_page_version(version)
+                    .with_data_page_rows(4000)
+                    .with_dictionary_page_bytes(64 << 10)
+                    .with_page_checksums(checksum);
 
                 let file = write(&props, false);
                 let ctx = format!("{codec} {version:?} checksum {checksum}");

@@ -1,6 +1,7 @@
 //! Parquet writers and column encoders that accept Arrow input.
 
 mod input;
+pub mod options;
 
 use std::io::Write;
 use std::sync::Arc;
@@ -10,7 +11,6 @@ use arrow_schema::{Field, Schema, SchemaRef};
 
 use crate::leaf::{incompatible, types_compatible};
 use crate::schema::depth::check_depth;
-use crate::schema::{arrow_to_parquet_schema, embed_arrow_schema};
 
 pub use crate::LeafColumn;
 pub use crate::arrow_to_ir::{
@@ -18,86 +18,15 @@ pub use crate::arrow_to_ir::{
     type_from_arrow_checked as ir_data_type,
 };
 pub use input::InputAdapter;
-pub use par1_writer::properties;
-pub use par1_writer::{
-    BloomFilterPosition, BloomFilterProperties, BloomFilterPropertiesBuilder, BrotliLevel,
-    ColumnCloseResult, ColumnDescriptor, ColumnPath, Compression, CompressionCodec,
-    DeltaBinaryPackedEncoderOptions, EnabledStatistics, EncodedChunk, Encoding, GzipLevel,
-    KeyValue, ParquetError, ParquetMetaData, Result, RowGroupMetaData, SchemaDescriptor,
-    SortingColumn, WriterProperties, WriterPropertiesBuilder, WriterVersion, ZstdLevel,
+pub use options::{
+    BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion,
+    DeltaBinaryPackedOptions, StatisticsLevel, WriteOptions,
 };
-
-/// Options for Arrow writers beyond [`WriterProperties`].
-#[derive(Debug, Clone, Default)]
-pub struct ParquetWriterOptions {
-    properties: WriterProperties,
-    skip_arrow_metadata: bool,
-    schema_root: Option<String>,
-    schema_descr: Option<SchemaDescriptor>,
-}
-
-impl ParquetWriterOptions {
-    /// Default properties with embedded Arrow schema metadata.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Sets the writer properties.
-    #[must_use]
-    pub fn with_properties(self, properties: WriterProperties) -> Self {
-        Self { properties, ..self }
-    }
-
-    /// Whether to omit the Arrow schema from the file metadata.
-    #[must_use]
-    pub fn with_skip_arrow_metadata(self, skip_arrow_metadata: bool) -> Self {
-        Self {
-            skip_arrow_metadata,
-            ..self
-        }
-    }
-
-    /// Sets the Parquet root name, which defaults to `arrow_schema`.
-    #[must_use]
-    pub fn with_schema_root(self, schema_root: String) -> Self {
-        Self {
-            schema_root: Some(schema_root),
-            ..self
-        }
-    }
-
-    /// Uses an explicit Parquet schema whose leaves match the input leaves.
-    #[must_use]
-    pub fn with_parquet_schema(self, schema_descr: SchemaDescriptor) -> Self {
-        Self {
-            schema_descr: Some(schema_descr),
-            ..self
-        }
-    }
-
-    fn for_ir(self, schema: &Schema) -> Result<par1_writer::ParquetWriterOptions> {
-        let parquet = match self.schema_descr {
-            Some(parquet) => {
-                check_depth(schema.fields().iter().map(|f| f.data_type()))?;
-                parquet
-            }
-            None => arrow_to_parquet_schema(
-                schema,
-                self.properties.coerce_types(),
-                self.schema_root.as_deref(),
-            )?,
-        };
-        let mut properties = self.properties;
-        if !self.skip_arrow_metadata {
-            let mut metadata = properties.key_value_metadata().cloned();
-            embed_arrow_schema(schema, &mut metadata);
-            properties = properties.with_key_value_metadata(metadata);
-        }
-        Ok(par1_writer::ParquetWriterOptions::new()
-            .with_properties(properties)
-            .with_parquet_schema(parquet))
-    }
-}
+pub use par1_writer::{
+    BrotliLevel, ColumnCloseResult, ColumnDescriptor, ColumnPath, Compression, CompressionCodec,
+    EncodedChunk, Encoding, GzipLevel, KeyValue, ParquetError, ParquetMetaData, Result,
+    RowGroupMetaData, SchemaDescriptor, SortingColumn, ZstdLevel,
+};
 
 /// Writes Arrow record batches to a Parquet file, pinning the batch buffers
 /// that are still needed for open pages or uncompressed page output.
@@ -115,35 +44,24 @@ impl<W: Write> std::fmt::Debug for ParquetWriter<W> {
 }
 
 impl<W: Write> ParquetWriter<W> {
-    /// Creates a writer for `schema` with the supplied or default properties.
+    /// Creates a writer for `schema` with default [`WriteOptions`].
     ///
     /// # Errors
     ///
-    /// Returns an error for unsupported schemas or properties, or failed I/O.
-    pub fn try_new(sink: W, schema: SchemaRef, props: Option<WriterProperties>) -> Result<Self> {
-        Self::try_new_with_options(
-            sink,
-            schema,
-            ParquetWriterOptions::new().with_properties(props.unwrap_or_default()),
-        )
+    /// Returns an error for unsupported schemas or failed I/O.
+    pub fn try_new(sink: W, schema: SchemaRef) -> Result<Self> {
+        Self::try_new_with(sink, schema, WriteOptions::default())
     }
 
-    /// Creates a writer with schema and metadata options.
+    /// Creates a writer for `schema` with explicit [`WriteOptions`].
     ///
     /// # Errors
     ///
-    /// Returns an error for unsupported schemas or properties, or failed I/O.
-    pub fn try_new_with_options(
-        sink: W,
-        schema: SchemaRef,
-        options: ParquetWriterOptions,
-    ) -> Result<Self> {
-        let options = options.for_ir(&schema)?;
-        let inner = par1_writer::ParquetWriter::try_new_with_options(
-            sink,
-            Arc::new(ir_schema(&schema)?),
-            options,
-        )?;
+    /// Returns an error for unsupported schemas or options, or failed I/O.
+    pub fn try_new_with(sink: W, schema: SchemaRef, options: WriteOptions) -> Result<Self> {
+        let options = options.into_native_for_schema(&schema)?;
+        let inner =
+            par1_writer::ParquetWriter::try_new_with(sink, Arc::new(ir_schema(&schema)?), options)?;
         Ok(Self {
             inner,
             schema,
@@ -280,31 +198,23 @@ impl<W: Write> std::fmt::Debug for FileWriter<W> {
 }
 
 impl<W: Write> FileWriter<W> {
-    /// Creates a file writer for the Arrow `schema`.
+    /// Creates a file writer for the Arrow `schema` with default [`WriteOptions`].
     ///
     /// # Errors
     ///
     /// Returns an error for an unsupported schema or failed I/O.
-    pub fn try_new(sink: W, schema: SchemaRef, props: Option<WriterProperties>) -> Result<Self> {
-        Self::try_new_with_options(
-            sink,
-            schema,
-            ParquetWriterOptions::new().with_properties(props.unwrap_or_default()),
-        )
+    pub fn try_new(sink: W, schema: SchemaRef) -> Result<Self> {
+        Self::try_new_with(sink, schema, WriteOptions::default())
     }
 
-    /// Creates a file writer with schema and metadata options.
+    /// Creates a file writer with explicit [`WriteOptions`].
     ///
     /// # Errors
     ///
-    /// Returns an error for an unsupported schema or failed I/O.
-    pub fn try_new_with_options(
-        sink: W,
-        schema: SchemaRef,
-        options: ParquetWriterOptions,
-    ) -> Result<Self> {
-        let options = options.for_ir(&schema)?;
-        par1_writer::FileWriter::try_new_with_options(sink, Arc::new(ir_schema(&schema)?), options)
+    /// Returns an error for an unsupported schema or options, or failed I/O.
+    pub fn try_new_with(sink: W, schema: SchemaRef, options: WriteOptions) -> Result<Self> {
+        let options = options.into_native_for_schema(&schema)?;
+        par1_writer::FileWriter::try_new_with(sink, Arc::new(ir_schema(&schema)?), options)
             .map(Self)
     }
 
@@ -387,10 +297,11 @@ impl ColumnEncoder {
     pub fn try_new(
         field: &Field,
         descr: Arc<ColumnDescriptor>,
-        props: &WriterProperties,
+        options: &WriteOptions,
     ) -> Result<Self> {
         check_depth([field.data_type()])?;
-        par1_writer::ColumnEncoder::try_new(&ir_field(field)?, descr, props).map(Self::from_ir)
+        par1_writer::ColumnEncoder::try_new(&ir_field(field)?, descr, &options.native)
+            .map(Self::from_ir)
     }
 
     /// Makes encoders for the leaves of `schema` in Parquet column order.
@@ -401,15 +312,17 @@ impl ColumnEncoder {
     pub fn try_new_for_schema(
         schema: &Schema,
         parquet: &SchemaDescriptor,
-        props: &WriterProperties,
+        options: &WriteOptions,
     ) -> Result<Vec<Self>> {
         check_depth(schema.fields().iter().map(|f| f.data_type()))?;
-        Ok(
-            par1_writer::ColumnEncoder::try_new_for_schema(&ir_schema(schema)?, parquet, props)?
-                .into_iter()
-                .map(Self::from_ir)
-                .collect(),
-        )
+        Ok(par1_writer::ColumnEncoder::try_new_for_schema(
+            &ir_schema(schema)?,
+            parquet,
+            &options.native,
+        )?
+        .into_iter()
+        .map(Self::from_ir)
+        .collect())
     }
 
     /// Returns the Parquet column descriptor.
@@ -486,20 +399,19 @@ mod tests {
         }
         let schema = Arc::new(Schema::new(vec![Field::new("a", ty, false)]));
         let shallow = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        use crate::schema::arrow_to_parquet_schema;
         let descr = arrow_to_parquet_schema(&shallow, false, None).unwrap();
-        let props = WriterProperties::default();
-        let explicit = || ParquetWriterOptions::new().with_parquet_schema(descr.clone());
+        let options = WriteOptions::default();
+        let explicit = || WriteOptions::new().with_parquet_schema(descr.clone());
         let mut sink = Vec::new();
         for error in [
-            ParquetWriter::try_new(&mut sink, Arc::clone(&schema), None).unwrap_err(),
-            ParquetWriter::try_new_with_options(&mut sink, Arc::clone(&schema), explicit())
+            ParquetWriter::try_new(&mut sink, Arc::clone(&schema)).unwrap_err(),
+            ParquetWriter::try_new_with(&mut sink, Arc::clone(&schema), explicit()).unwrap_err(),
+            FileWriter::try_new(&mut sink, Arc::clone(&schema)).unwrap_err(),
+            FileWriter::try_new_with(&mut sink, Arc::clone(&schema), explicit()).unwrap_err(),
+            ColumnEncoder::try_new(schema.field(0), Arc::clone(descr.column(0)), &options)
                 .unwrap_err(),
-            FileWriter::try_new(&mut sink, Arc::clone(&schema), None).unwrap_err(),
-            FileWriter::try_new_with_options(&mut sink, Arc::clone(&schema), explicit())
-                .unwrap_err(),
-            ColumnEncoder::try_new(schema.field(0), Arc::clone(descr.column(0)), &props)
-                .unwrap_err(),
-            ColumnEncoder::try_new_for_schema(&schema, &descr, &props).unwrap_err(),
+            ColumnEncoder::try_new_for_schema(&schema, &descr, &options).unwrap_err(),
         ] {
             assert!(matches!(error, ParquetError::InvalidInput(_)), "{error}");
             assert!(error.to_string().contains("nested deeper"), "{error}");

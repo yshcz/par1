@@ -418,41 +418,48 @@ fn write_par1(batch: &RecordBatch, s: &Settings) -> Bytes {
 
 /// [`write_par1`], with `rng` for the encodings of the columns.
 fn write_par1_with(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes {
-    use par1_arrow::writer::{Encoding as E, WriterProperties as P, WriterVersion as V};
-    let mut props = P::builder()
-        .set_writer_version(match s.v2 {
-            true => V::PARQUET_2_0,
-            false => V::PARQUET_1_0,
+    use par1_arrow::writer::{
+        ColumnOptions, DataPageVersion as V, Encoding as E, WriteOptions as O,
+    };
+    let mut options = O::new()
+        .with_data_page_version(match s.v2 {
+            true => V::V2,
+            false => V::V1,
         })
-        .set_dictionary_enabled(s.dictionary)
-        .set_dictionary_page_size_limit(s.dictionary_page_size)
-        .set_data_page_size_limit(s.data_page_size)
-        .set_data_page_row_count_limit(s.page_rows)
-        .set_max_row_group_row_count(Some(s.row_group_rows))
-        .set_compression(par1_codec(s.codec))
-        .set_encoding(E::PLAIN)
-        .set_page_checksum_enabled(true);
+        .with_dictionary(s.dictionary)
+        .with_dictionary_page_bytes(s.dictionary_page_size)
+        .with_data_page_bytes(s.data_page_size)
+        .with_data_page_rows(s.page_rows)
+        .with_max_row_group_rows(Some(s.row_group_rows))
+        .with_compression(par1_codec(s.codec))
+        .with_encoding(E::PLAIN)
+        .with_page_checksums(true);
     for field in batch.schema().fields() {
         if field.data_type() == &DataType::Boolean && s.rle_booleans {
-            props = props.set_column_encoding(field.name().as_str().into(), E::RLE);
+            options = options.with_column(
+                field.name().as_str(),
+                ColumnOptions::new().with_encoding(E::RLE),
+            );
         }
     }
     if s.other_encodings {
         let encodings = column_encodings(&batch.schema(), rng);
         for (field, (encoding, dictionary)) in batch.schema().fields().iter().zip(encodings) {
             let encoding: E = format!("{encoding:?}").parse().unwrap();
-            let path = || par1_arrow::writer::ColumnPath::from(field.name().as_str());
-            props = props
-                .set_column_encoding(path(), encoding)
-                .set_column_dictionary_enabled(path(), s.dictionary && dictionary);
+            let path = par1_arrow::writer::ColumnPath::from(field.name().as_str());
+            options = options.with_column(
+                path,
+                ColumnOptions::new()
+                    .with_encoding(encoding)
+                    .with_dictionary(s.dictionary && dictionary),
+            );
         }
     }
     let mut out = Vec::new();
     let mut writer =
-        par1_arrow::writer::ParquetWriter::try_new(&mut out, batch.schema(), Some(props.build()))
-            .unwrap();
+        par1_arrow::writer::ParquetWriter::try_new_with(&mut out, batch.schema(), options).unwrap();
     writer.write(batch).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(out)
 }
 
@@ -2016,8 +2023,7 @@ fn old_parquet_mr_chunks_are_padded() {
 fn decode_metrics_count_decompressed_and_skipped_pages() {
     use arrow_array::builder::{Int32Builder, ListBuilder};
     use par1_arrow::writer::{
-        Compression as WCompression, ParquetWriter, WriterProperties as WProps,
-        WriterVersion as WVer,
+        Compression as WCompression, DataPageVersion as WVer, ParquetWriter, WriteOptions as WOpts,
     };
 
     // Flat Int64 + nested List<Int32> with small page size limit so each column
@@ -2044,15 +2050,14 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
         RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(lists)]).unwrap();
 
     let write_file = |codec: WCompression, version: WVer| -> Bytes {
-        let props = WProps::builder()
-            .set_writer_version(version)
-            .set_compression(codec)
-            .set_dictionary_enabled(false)
-            .set_data_page_size_limit(256)
-            .set_data_page_row_count_limit(40)
-            .build();
+        let options = WOpts::new()
+            .with_data_page_version(version)
+            .with_compression(codec)
+            .with_dictionary(false)
+            .with_data_page_bytes(256)
+            .with_data_page_rows(40);
         let mut out = Vec::new();
-        let mut w = ParquetWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+        let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), options).unwrap();
         w.write(&batch).unwrap();
         w.finish().unwrap();
         Bytes::from(out)
@@ -2060,7 +2065,7 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
 
     // 1. Uncompressed V2 file: never increments `pages_decompressed`; offset
     //    skipping whole pages increments `pages_skipped`.
-    let uncompressed = write_file(WCompression::UNCOMPRESSED, WVer::PARQUET_2_0);
+    let uncompressed = write_file(WCompression::UNCOMPRESSED, WVer::V2);
     let mut reader = ParquetReader::open(uncompressed.clone()).unwrap();
     let rows: usize = (&mut reader).map(|b| b.unwrap().num_rows()).sum();
     assert_eq!(rows, n);
@@ -2086,7 +2091,7 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
     // 2. Snappy-compressed V1 and V2 files: full read counts decompressed pages
     //    (> 0, 0 skipped), offset skip counts skipped pages and decompresses fewer,
     //    and `poll_batch` -> `poll_row_group` hand-off matches without double counting.
-    for version in [WVer::PARQUET_1_0, WVer::PARQUET_2_0] {
+    for version in [WVer::V1, WVer::V2] {
         let compressed = write_file(WCompression::SNAPPY, version);
         let meta = ParquetReader::open_metadata(&compressed, OpenOptions::default()).unwrap();
 

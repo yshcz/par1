@@ -694,18 +694,18 @@ fn native_file_writer_rejects_chunks_of_other_columns() {
     // A chunk of another file's INT64 column into this file's INT32 column.
     let a64 = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
     let a32 = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-    let other = Writer::try_new(Vec::new(), Arc::clone(&a64), None).unwrap();
+    let other = Writer::try_new(Vec::new(), Arc::clone(&a64)).unwrap();
     let mut encoders = other.column_encoders().unwrap();
     let ints: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
     let mut chunk = encode(&mut encoders[0], a64.field(0), ints);
     let mut out = Vec::new();
-    let mut writer = Writer::try_new(&mut out, Arc::clone(&a32), None).unwrap();
+    let mut writer = Writer::try_new(&mut out, Arc::clone(&a32)).unwrap();
     writer.start_row_group().unwrap();
     mismatch(writer.append_chunk(&mut chunk));
     assert!(chunk.close_result().is_some());
 
     // A file of the same schema, made apart, takes it.
-    let mut same = Writer::try_new(Vec::new(), Arc::clone(&a64), None).unwrap();
+    let mut same = Writer::try_new(Vec::new(), Arc::clone(&a64)).unwrap();
     same.start_row_group().unwrap();
     same.append_chunk(&mut chunk).unwrap();
 
@@ -716,16 +716,16 @@ fn native_file_writer_rejects_chunks_of_other_columns() {
         Field::new("y", DataType::Int64, false),
     ]));
     let mut out = Vec::new();
-    let mut writer = Writer::try_new(&mut out, Arc::clone(&schema), None).unwrap();
+    let mut writer = Writer::try_new(&mut out, Arc::clone(&schema)).unwrap();
     let encoders = writer.column_encoders().unwrap();
-    let props = par1_arrow::writer::WriterProperties::default();
+    let options = par1_arrow::writer::WriteOptions::default();
     let chunk_of = |i: usize| {
         let array: ArrayRef = match i {
             0 => Arc::new(Int32Array::from(vec![1, 2, 3])),
             _ => Arc::new(Int64Array::from(vec![10, 20, 30])),
         };
         let descr = Arc::clone(encoders[i].column_descr());
-        let mut encoder = Encoder::try_new(schema.field(i), descr, &props).unwrap();
+        let mut encoder = Encoder::try_new(schema.field(i), descr, &options).unwrap();
         encode(&mut encoder, schema.field(i), array)
     };
     writer.start_row_group().unwrap();

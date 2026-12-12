@@ -14,7 +14,7 @@ use super::super::encoding::{PageCut, delta_layout, fallback_encoding};
 use super::input::{ByteSource, Gather, Keyed, Offsets, Views};
 use super::stats::ByteMinMax;
 use crate::column::mask_window;
-use crate::properties::WriterProperties;
+use crate::options::WriteOptions;
 use par1_kernel::delta::{DeltaByteArrayEncoder, DeltaLengthEncoder};
 use par1_kernel::stats::Extremes;
 use par1_kernel::validity::valid_runs;
@@ -36,7 +36,7 @@ pub(crate) enum Fallback {
 }
 
 impl Fallback {
-    pub(crate) fn try_new(descr: &ColumnDescriptor, props: &WriterProperties) -> Result<Self> {
+    pub(crate) fn try_new(descr: &ColumnDescriptor, props: &WriteOptions) -> Result<Self> {
         let layout = delta_layout::<i32>(descr, props);
 
         Ok(match fallback_encoding(descr, props) {
@@ -50,7 +50,7 @@ impl Fallback {
                 Self::Delta {
                     encoder: Box::new(encoder),
                     staged: Vec::new(),
-                    cut: PageCut::new(props.column_data_page_size_limit(descr.path())),
+                    cut: PageCut::new(props.column_data_page_bytes(descr.path())),
                     page: ByteMinMax::default(),
                 }
             }

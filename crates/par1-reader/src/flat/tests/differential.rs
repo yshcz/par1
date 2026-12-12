@@ -92,32 +92,31 @@ pub(super) fn write_arrow_rs(array: &ArrayRef, s: &Settings, rng: &mut StdRng) -
 
 /// `array` written by the par1 writer with `s`, with page checksums.
 fn write_par1(array: &ArrayRef, s: &Settings) -> Bytes {
-    use par1_arrow::writer::{Encoding as E, WriterProperties as P, WriterVersion as V};
+    use par1_arrow::writer::{DataPageVersion as V, Encoding as E, WriteOptions as O};
     let boolean = array.data_type() == &DataType::Boolean;
-    let props = P::builder()
-        .set_writer_version(match s.v2 {
-            true => V::PARQUET_2_0,
-            false => V::PARQUET_1_0,
+    let options = O::new()
+        .with_data_page_version(match s.v2 {
+            true => V::V2,
+            false => V::V1,
         })
-        .set_dictionary_enabled(s.dictionary)
-        .set_dictionary_page_size_limit(s.dictionary_page_size)
-        .set_data_page_size_limit(s.data_page_size)
-        .set_data_page_row_count_limit(s.page_rows)
-        .set_max_row_group_row_count(Some(s.row_group_rows))
-        .set_compression(par1_codec(s.codec))
-        .set_encoding(match boolean && s.rle_booleans {
+        .with_dictionary(s.dictionary)
+        .with_dictionary_page_bytes(s.dictionary_page_size)
+        .with_data_page_bytes(s.data_page_size)
+        .with_data_page_rows(s.page_rows)
+        .with_max_row_group_rows(Some(s.row_group_rows))
+        .with_compression(par1_codec(s.codec))
+        .with_encoding(match boolean && s.rle_booleans {
             true => E::RLE,
             false => E::PLAIN,
         })
-        .set_page_checksum_enabled(true)
-        .build();
+        .with_page_checksums(true);
     let batch = batch(Arc::clone(array), s.required);
     let mut out = Vec::new();
     let mut writer =
-        par1_arrow::writer::ParquetWriter::try_new(&mut out, batch.schema(), Some(props))
+        par1_arrow::writer::ParquetWriter::try_new_with(&mut out, batch.schema(), options)
             .unwrap_or_else(|e| panic!("{}: {e}", array.data_type()));
     writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(out)
 }
 

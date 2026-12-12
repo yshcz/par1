@@ -1,7 +1,6 @@
 //! Top-level file writers: [`ParquetWriter`] for sequential [`IrBatch`]
-//! writing with automatic row-group splitting, [`FileWriter`] for assembling a
-//! file from independently encoded [`EncodedChunk`]s, and
-//! [`ParquetWriterOptions`] for schema and metadata configuration.
+//! writing with automatic row-group splitting and [`FileWriter`] for assembling
+//! a file from independently encoded [`EncodedChunk`]s.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -15,7 +14,7 @@ use par1_ir::schema::Schema;
 
 use crate::column::{ColumnEncoder, EncodedChunk};
 use crate::leaf::{IrLeaf, compute_leaves, incompatible, types_compatible, verify_null_counts};
-use crate::properties::WriterProperties;
+use crate::options::WriteOptions;
 use crate::schema::ir_to_parquet_schema;
 
 /// Assembles a Parquet file from [`EncodedChunk`]s, one row group at a time.
@@ -50,7 +49,7 @@ use crate::schema::ir_to_parquet_schema;
 pub struct FileWriter<W: Write> {
     framer: FileFramer<W>,
     schema: Arc<Schema>,
-    props: WriterProperties,
+    options: WriteOptions,
 }
 
 impl<W: Write> std::fmt::Debug for FileWriter<W> {
@@ -62,110 +61,64 @@ impl<W: Write> std::fmt::Debug for FileWriter<W> {
     }
 }
 
-/// Options for [`ParquetWriter`] and [`FileWriter`] beyond [`WriterProperties`].
-#[derive(Debug, Clone, Default)]
-pub struct ParquetWriterOptions {
-    properties: WriterProperties,
-    schema_root: Option<String>,
-    schema_descr: Option<SchemaDescriptor>,
-}
-
-impl ParquetWriterOptions {
-    /// Default options and writer properties.
-    pub fn new() -> Self {
-        Self::default()
+/// Validates `options` and resolves the Parquet schema.
+fn file_schema(schema: &Schema, options: &WriteOptions) -> Result<SchemaDescriptor> {
+    options.validate()?;
+    match options.parquet_schema() {
+        Some(parquet) => Ok(parquet.clone()),
+        None => ir_to_parquet_schema(schema, options.coerce_types(), options.schema_root()),
     }
-
-    /// Sets the [`WriterProperties`].
-    pub fn with_properties(self, properties: WriterProperties) -> Self {
-        Self { properties, ..self }
-    }
-
-    /// Sets the name of the root element of the Parquet schema (defaults to
-    /// `"par1_schema"`).
-    pub fn with_schema_root(self, schema_root: String) -> Self {
-        Self {
-            schema_root: Some(schema_root),
-            ..self
-        }
-    }
-
-    /// Sets an explicit Parquet schema instead of converting the input schema.
-    /// Its leaf columns must match those of the input schema in order.
-    pub fn with_parquet_schema(self, schema_descr: SchemaDescriptor) -> Self {
-        Self {
-            schema_descr: Some(schema_descr),
-            ..self
-        }
-    }
-}
-
-/// Resolves the Parquet schema and writer properties.
-fn file_schema(
-    schema: &Schema,
-    options: ParquetWriterOptions,
-) -> Result<(SchemaDescriptor, WriterProperties)> {
-    let props = options.properties;
-    let parquet = match options.schema_descr {
-        Some(parquet) => parquet,
-        None => ir_to_parquet_schema(schema, props.coerce_types(), options.schema_root.as_deref())?,
-    };
-    Ok((parquet, props))
-}
-
-fn options(props: Option<WriterProperties>) -> ParquetWriterOptions {
-    ParquetWriterOptions::new().with_properties(props.unwrap_or_default())
 }
 
 impl<W: Write> FileWriter<W> {
-    /// Creates a writer of a file with `schema` to `sink`, with
-    /// default properties if `props` is `None`, and writes the leading magic.
-    ///
-    /// Returns [`ParquetError::NYI`] for properties that this writer does not
-    /// support yet.
-    pub fn try_new(sink: W, schema: Arc<Schema>, props: Option<WriterProperties>) -> Result<Self> {
-        Self::try_new_with_options(sink, schema, options(props))
+    /// Creates a writer of a file with `schema` to `sink` using default
+    /// [`WriteOptions`] and writes the leading magic.
+    pub fn try_new(sink: W, schema: Arc<Schema>) -> Result<Self> {
+        Self::try_new_with(sink, schema, WriteOptions::default())
     }
 
-    /// [`Self::try_new`] with [`ParquetWriterOptions`].
-    pub fn try_new_with_options(
-        sink: W,
-        schema: Arc<Schema>,
-        options: ParquetWriterOptions,
-    ) -> Result<Self> {
-        let (parquet, props) = file_schema(&schema, options)?;
-        Self::from_parts(sink, schema, parquet, props)
+    /// Creates a writer of a file with `schema` to `sink` using `options` and
+    /// writes the leading magic.
+    ///
+    /// Returns [`ParquetError::NYI`] for options that this writer does not
+    /// support yet.
+    pub fn try_new_with(sink: W, schema: Arc<Schema>, options: WriteOptions) -> Result<Self> {
+        let parquet = file_schema(&schema, &options)?;
+        ColumnEncoder::validate_for_schema(&schema, &parquet, &options)?;
+        Self::from_parts(sink, schema, parquet, options)
     }
 
     fn from_parts(
         sink: W,
         schema: Arc<Schema>,
         parquet: SchemaDescriptor,
-        props: WriterProperties,
+        options: WriteOptions,
     ) -> Result<Self> {
-        let options = FramerOptions {
-            writer_version: props.writer_version().as_num(),
-            created_by: props.created_by().to_string(),
-            key_value_metadata: props.key_value_metadata().cloned(),
-            sorting_columns: props.sorting_columns().cloned(),
-            bloom_filter_position: props.bloom_filter_position(),
-            offset_index_disabled: props.offset_index_disabled(),
-            write_path_in_schema: props.write_path_in_schema(),
+        let kvs = options.key_value_metadata();
+        let sorting = options.sorting_columns();
+        let framer_options = FramerOptions {
+            writer_version: options.file_version(),
+            created_by: options.created_by().to_string(),
+            key_value_metadata: (!kvs.is_empty()).then(|| kvs.to_vec()),
+            sorting_columns: (!sorting.is_empty()).then(|| sorting.to_vec()),
+            bloom_filter_position: options.bloom_filter_position(),
+            offset_index_disabled: !options.offset_index(),
+            write_path_in_schema: options.write_path_in_schema(),
         };
-        let framer = FileFramer::try_new(sink, Arc::new(parquet), options)?;
+        let framer = FileFramer::try_new(sink, Arc::new(parquet), framer_options)?;
         Ok(Self {
             framer,
             schema,
-            props,
+            options,
         })
     }
 
     /// Creates an encoder for each leaf column of the file, in column order.
     ///
-    /// Returns [`ParquetError::NYI`] for column types and properties that
+    /// Returns [`ParquetError::NYI`] for column types and options that
     /// this writer does not support yet.
     pub fn column_encoders(&self) -> Result<Vec<ColumnEncoder>> {
-        ColumnEncoder::try_new_for_schema(&self.schema, self.framer.schema_descr(), &self.props)
+        ColumnEncoder::try_new_for_schema(&self.schema, self.framer.schema_descr(), &self.options)
     }
 
     /// Starts the next row group. The previous one must be closed.
@@ -196,9 +149,8 @@ impl<W: Write> FileWriter<W> {
         self.framer.close_row_group()
     }
 
-    /// Adds a key-value pair to the footer, after those of the
-    /// [`WriterProperties`]. Ignored after an
-    /// error left the file incomplete.
+    /// Adds a key-value pair to the footer, after those of [`WriteOptions`].
+    /// Ignored after an error left the file incomplete.
     pub fn append_key_value_metadata(&mut self, kv: KeyValue) {
         self.framer.append_key_value_metadata(kv);
     }
@@ -213,19 +165,15 @@ impl<W: Write> FileWriter<W> {
 
 /// Writes [`IrBatch`]es to a Parquet file.
 ///
-/// Row-group row and byte limits are set with [`WriterProperties`]. The byte
+/// Row-group row and byte limits are set with [`WriteOptions`]. The byte
 /// limit is based on the writer's estimate of the final encoded size.
 ///
-/// Pages without a dictionary use the encoding of the properties, or else
-/// `parquet`'s default for the writer version: `PLAIN`, or with
-/// [`WriterVersion::PARQUET_2_0`](crate::properties::WriterVersion::PARQUET_2_0)
-/// `DELTA_BINARY_PACKED` (`INT32`, `INT64`), `DELTA_BYTE_ARRAY` (byte arrays,
-/// including fixed-length ones such as decimals) or `RLE` (`BOOLEAN`). This
-/// writer gives up a dictionary that does not pay off after the first rows of
-/// a chunk, where `parquet` keeps it until its page limit, so it writes those
-/// encodings for more chunks than `parquet` does — except for
-/// [`WriterVersion::PARQUET_2_0`](crate::properties::WriterVersion::PARQUET_2_0)
-/// default `DELTA_BYTE_ARRAY` on typed `FIXED_LEN_BYTE_ARRAY` columns (such as
+/// Pages without a dictionary use the encoding set in [`WriteOptions`] (or
+/// [`ColumnOptions`](crate::ColumnOptions)), defaulting to `PLAIN` for both
+/// [`DataPageVersion::V1`](crate::DataPageVersion::V1) and
+/// [`DataPageVersion::V2`](crate::DataPageVersion::V2). This writer gives up a
+/// dictionary that does not pay off after the first rows of a chunk, except for
+/// `DELTA_BYTE_ARRAY` on typed `FIXED_LEN_BYTE_ARRAY` columns (such as
 /// decimals), where early abandonment is skipped so they only fall back at the
 /// dictionary page limit (matching `parquet` and keeping them readable by
 /// DuckDB 1.4.1). Set the column's encoding, or turn its dictionary off, to
@@ -241,7 +189,7 @@ impl<W: Write> FileWriter<W> {
 /// like their values; unions are not supported yet.
 ///
 /// Bloom filters and distinct counts of
-/// [`WriterProperties::write_row_group_number_distinct_values`] hold what
+/// [`WriteOptions::row_group_distinct_counts`] hold what
 /// `parquet`'s writer puts in them, so that the same values make the same
 /// filters, with two exceptions in the distinct counts, which this writer
 /// counts of the values as stored:
@@ -310,28 +258,23 @@ impl<W: Write> std::fmt::Debug for ParquetWriter<W> {
 }
 
 impl<W: Write> ParquetWriter<W> {
-    /// Creates a writer of `schema` to `sink`, with default properties if
-    /// `props` is `None`.
+    /// Creates a writer of `schema` to `sink` with default [`WriteOptions`].
     ///
-    /// Returns [`ParquetError::NYI`] for column types and properties that
+    /// Returns [`ParquetError::NYI`] for column types and options that
     /// this writer does not support yet.
-    pub fn try_new(sink: W, schema: Arc<Schema>, props: Option<WriterProperties>) -> Result<Self> {
-        Self::try_new_with_options(sink, schema, options(props))
+    pub fn try_new(sink: W, schema: Arc<Schema>) -> Result<Self> {
+        Self::try_new_with(sink, schema, WriteOptions::default())
     }
 
-    /// [`Self::try_new`] with [`ParquetWriterOptions`].
-    pub fn try_new_with_options(
-        sink: W,
-        schema: Arc<Schema>,
-        options: ParquetWriterOptions,
-    ) -> Result<Self> {
-        let (parquet, props) = file_schema(&schema, options)?;
+    /// Creates a writer of `schema` to `sink` with explicit [`WriteOptions`].
+    pub fn try_new_with(sink: W, schema: Arc<Schema>, options: WriteOptions) -> Result<Self> {
+        let parquet = file_schema(&schema, &options)?;
 
         // Before the magic is written
-        let encoders = ColumnEncoder::try_new_for_schema(&schema, &parquet, &props)?;
-        let writer = FileWriter::from_parts(sink, Arc::clone(&schema), parquet, props)?;
-        let max_row_group_row_count = writer.props.max_row_group_row_count();
-        let max_row_group_bytes = writer.props.max_row_group_bytes();
+        let encoders = ColumnEncoder::try_new_for_schema(&schema, &parquet, &options)?;
+        let writer = FileWriter::from_parts(sink, Arc::clone(&schema), parquet, options)?;
+        let max_row_group_row_count = writer.options.max_row_group_rows();
+        let max_row_group_bytes = writer.options.max_row_group_bytes();
 
         Ok(Self {
             writer,
@@ -383,9 +326,8 @@ impl<W: Write> ParquetWriter<W> {
         self.writer.framer.bytes_written() as usize
     }
 
-    /// Adds a key-value pair to the footer, after those of the
-    /// [`WriterProperties`]. Ignored once the
-    /// footer was written or an error left the file incomplete.
+    /// Adds a key-value pair to the footer, after those of [`WriteOptions`].
+    /// Ignored once the footer was written or an error left the file incomplete.
     pub fn append_key_value_metadata(&mut self, kv: KeyValue) {
         if self.state() == State::Open {
             self.writer.append_key_value_metadata(kv);
@@ -424,8 +366,8 @@ impl<W: Write> ParquetWriter<W> {
     }
 
     /// Encodes `batch`, closing row groups when they reach
-    /// [`WriterProperties::max_row_group_row_count`] rows or their estimated
-    /// encoded size reaches [`WriterProperties::max_row_group_bytes`].
+    /// [`WriteOptions::max_row_group_rows`] rows or their estimated
+    /// encoded size reaches [`WriteOptions::max_row_group_bytes`].
     pub fn write(&mut self, batch: &IrBatch) -> Result<()> {
         self.check_usable()?;
         batch.validate_layout()?;

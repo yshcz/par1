@@ -17,7 +17,7 @@ use arrow_array::{
 };
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
-use par1_writer::{Compression, WriterProperties, WriterVersion};
+use par1::arrow::writer::{BloomFilterOptions, Compression, DataPageVersion, WriteOptions};
 use parquet::basic::Compression as OldCompression;
 use parquet::file::properties::{
     WriterProperties as OldProperties, WriterVersion as OldWriterVersion,
@@ -37,7 +37,7 @@ pub(crate) fn rows() -> usize {
 /// The writer properties of `PAR1_BENCH_COMPRESSION`,
 /// `PAR1_BENCH_WRITER_VERSION` and `PAR1_BENCH_BLOOM`: `parquet`'s, and
 /// the same settings for par1's native writer.
-pub(crate) fn props() -> (OldProperties, WriterProperties) {
+pub(crate) fn props() -> (OldProperties, WriteOptions) {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let (old_compression, compression) = match var("PAR1_BENCH_COMPRESSION").as_deref() {
         None | Some("uncompressed") => (OldCompression::UNCOMPRESSED, Compression::UNCOMPRESSED),
@@ -60,8 +60,8 @@ pub(crate) fn props() -> (OldProperties, WriterProperties) {
     };
 
     let (old_version, version) = match var("PAR1_BENCH_WRITER_VERSION").as_deref() {
-        None | Some("1") => (OldWriterVersion::PARQUET_1_0, WriterVersion::PARQUET_1_0),
-        Some("2") => (OldWriterVersion::PARQUET_2_0, WriterVersion::PARQUET_2_0),
+        None | Some("1") => (OldWriterVersion::PARQUET_1_0, DataPageVersion::V1),
+        Some("2") => (OldWriterVersion::PARQUET_2_0, DataPageVersion::V2),
         Some(other) => panic!("unknown PAR1_BENCH_WRITER_VERSION {other}"),
     };
 
@@ -72,11 +72,14 @@ pub(crate) fn props() -> (OldProperties, WriterProperties) {
         .set_bloom_filter_enabled(bloom)
         .build();
 
-    let new = WriterProperties::builder()
-        .set_compression(compression)
-        .set_writer_version(version)
-        .set_bloom_filter_enabled(bloom)
-        .build();
+    let mut new = WriteOptions::new()
+        .with_compression(compression)
+        .with_data_page_version(version)
+        .with_bloom_filter(bloom.then(BloomFilterOptions::new));
+    if version == DataPageVersion::V2 {
+        // Match `parquet`'s `PARQUET_2_0` fallback encoding defaults for apples-to-apples timings.
+        new = new.with_legacy_v2_default_encodings(true);
+    }
 
     (old, new)
 }

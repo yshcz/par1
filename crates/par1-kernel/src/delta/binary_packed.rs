@@ -71,7 +71,7 @@ impl DeltaLayout {
     /// blocks must be a multiple of 128 values, and miniblocks a multiple of 32.
     ///
     /// It accepts exactly the layouts that the writer's
-    /// `DeltaBinaryPackedEncoderOptions` accept, so a layout built from valid
+    /// `DeltaBinaryPackedOptions` accept, so a layout built from valid
     /// options (`block_size`, `mini_blocks_per_block`) never fails.
     pub fn try_new(block_size: usize, miniblocks: usize) -> Result<Self> {
         let valid = block_size > 0

@@ -2483,16 +2483,16 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
 
 fn write_par1_rgs_with_props(
     batches: &[RecordBatch],
-    props: par1_arrow::writer::WriterProperties,
+    options: par1_arrow::writer::WriteOptions,
 ) -> Bytes {
     let mut out = Vec::new();
     let mut writer =
-        par1_arrow::writer::ParquetWriter::try_new(&mut out, batches[0].schema(), Some(props))
+        par1_arrow::writer::ParquetWriter::try_new_with(&mut out, batches[0].schema(), options)
             .unwrap();
     for batch in batches {
         writer.write(batch).unwrap();
     }
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(out)
 }
 
@@ -2542,7 +2542,8 @@ fn sv_str(s: &str) -> ScalarValue {
 #[test]
 fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
     use par1_arrow::writer::{
-        Compression as WCompression, EnabledStatistics as WStats, WriterProperties as WProps,
+        Compression as WCompression, DataPageVersion, StatisticsLevel as WStats,
+        WriteOptions as WOpts,
     };
 
     let n = 1024usize;
@@ -2563,15 +2564,14 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
     let batch =
         RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(cats), Arc::new(payload)]).unwrap();
 
-    let props = WProps::builder()
-        .set_compression(WCompression::SNAPPY)
-        .set_dictionary_enabled(true)
-        .set_page_checksum_enabled(true)
-        .set_data_page_row_count_limit(128)
-        .set_data_page_size_limit(512)
-        .set_statistics_enabled(WStats::None)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let props = WOpts::new()
+        .with_compression(WCompression::SNAPPY)
+        .with_dictionary(true)
+        .with_page_checksums(true)
+        .with_data_page_rows(128)
+        .with_data_page_bytes(512)
+        .with_statistics(WStats::None)
+        .with_max_row_group_rows(Some(n));
     let clean = write_par1_rgs_with_props(&[batch], props);
 
     // Corrupt ALL data pages of `cat` (leaving its dictionary page intact).
@@ -2648,16 +2648,15 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
         vec![Arc::new(v2_cats), Arc::new(v2_payload)],
     )
     .unwrap();
-    let v2_props = WProps::builder()
-        .set_writer_version(par1_arrow::writer::WriterVersion::PARQUET_2_0)
-        .set_compression(WCompression::SNAPPY)
-        .set_dictionary_enabled(true)
-        .set_page_checksum_enabled(true)
-        .set_data_page_row_count_limit(128)
-        .set_data_page_size_limit(512)
-        .set_statistics_enabled(WStats::None)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let v2_props = WOpts::new()
+        .with_data_page_version(DataPageVersion::V2)
+        .with_compression(WCompression::SNAPPY)
+        .with_dictionary(true)
+        .with_page_checksums(true)
+        .with_data_page_rows(128)
+        .with_data_page_bytes(512)
+        .with_statistics(WStats::None)
+        .with_max_row_group_rows(Some(n));
     let v2_clean = write_par1_rgs_with_props(&[v2_batch], v2_props);
     let (v2_corrupt, v2_pages) = corrupt_column_data_pages(&v2_clean, 0, |_, _| true);
     assert!(v2_pages >= 4);
@@ -3606,8 +3605,8 @@ fn dynamic_filter_generation_bump_and_dictionary_budget_fail_open() {
 #[test]
 fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
     use par1_arrow::writer::{
-        Compression as WCompression, EnabledStatistics as WStats, WriterProperties as WProps,
-        WriterVersion as WVer,
+        Compression as WCompression, DataPageVersion as WVer, StatisticsLevel as WStats,
+        WriteOptions as WOpts,
     };
 
     // 1. Required column (max_def == 0) with SNAPPY + CRC: corrupt EVERY data
@@ -3626,14 +3625,13 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
         vec![Arc::new(req_col), Arc::new(payload)],
     )
     .unwrap();
-    let req_props = WProps::builder()
-        .set_compression(WCompression::SNAPPY)
-        .set_dictionary_enabled(false)
-        .set_page_checksum_enabled(true)
-        .set_data_page_row_count_limit(128)
-        .set_statistics_enabled(WStats::None)
-        .set_max_row_group_row_count(Some(n))
-        .build();
+    let req_props = WOpts::new()
+        .with_compression(WCompression::SNAPPY)
+        .with_dictionary(false)
+        .with_page_checksums(true)
+        .with_data_page_rows(128)
+        .with_statistics(WStats::None)
+        .with_max_row_group_rows(Some(n));
     let req_clean = write_par1_rgs_with_props(&[req_batch], req_props);
     let (req_corrupt, req_pages) = corrupt_column_data_pages(&req_clean, 0, |_, _| true);
     assert!(req_pages >= 4);
@@ -3706,15 +3704,14 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
         vec![Arc::new(opt_col), Arc::new(v2_payload)],
     )
     .unwrap();
-    let v2_props = WProps::builder()
-        .set_writer_version(WVer::PARQUET_2_0)
-        .set_compression(WCompression::SNAPPY)
-        .set_dictionary_enabled(false)
-        .set_page_checksum_enabled(true)
-        .set_data_page_row_count_limit(128)
-        .set_statistics_enabled(WStats::None)
-        .set_max_row_group_row_count(Some(v2_n))
-        .build();
+    let v2_props = WOpts::new()
+        .with_data_page_version(WVer::V2)
+        .with_compression(WCompression::SNAPPY)
+        .with_dictionary(false)
+        .with_page_checksums(true)
+        .with_data_page_rows(128)
+        .with_statistics(WStats::None)
+        .with_max_row_group_rows(Some(v2_n));
     let v2_clean = write_par1_rgs_with_props(std::slice::from_ref(&v2_batch), v2_props);
 
     // Corrupt pages 0 (num_nulls == 0) and 1 (num_nulls == 128) of `opt_col`,
@@ -3812,14 +3809,13 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
 
     // 3. Data Page V1 optional column with mixed nulls: deferred value skips
     //    match reference_eval across page-straddling windows.
-    let v1_props = WProps::builder()
-        .set_writer_version(WVer::PARQUET_1_0)
-        .set_compression(WCompression::SNAPPY)
-        .set_dictionary_enabled(false)
-        .set_data_page_row_count_limit(128)
-        .set_statistics_enabled(WStats::None)
-        .set_max_row_group_row_count(Some(v2_n))
-        .build();
+    let v1_props = WOpts::new()
+        .with_data_page_version(WVer::V1)
+        .with_compression(WCompression::SNAPPY)
+        .with_dictionary(false)
+        .with_data_page_rows(128)
+        .with_statistics(WStats::None)
+        .with_max_row_group_rows(Some(v2_n));
     let v1_bytes = write_par1_rgs_with_props(&[v2_batch], v1_props);
     let v1_meta = ParquetReader::open_metadata(&v1_bytes, OpenOptions::default()).unwrap();
     for (label, pred) in [

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ParquetWriter, properties::WriterProperties};
+use crate::{BloomFilterOptions, ParquetWriter, WriteOptions};
 use bytes::Bytes;
 use par1_ir::{IrBatch, schema::Schema};
 use parquet::bloom_filter::Sbbf;
@@ -199,15 +199,14 @@ fn nested_file(ty: D, column: IrColumn, dictionary: bool) -> Bytes {
     let schema = Arc::new(Schema::new(vec![Field::new("root", ty, true)]));
     let len = column.len();
     let batch = IrBatch::new(Arc::clone(&schema), vec![column], len).unwrap();
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(dictionary)
-        .set_bloom_filter_enabled(true)
-        .set_bloom_filter_for_dictionary_encoded_chunks(true)
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(dictionary)
+        .with_bloom_filter(Some(BloomFilterOptions::new()))
+        .with_bloom_filter_for_dictionary(true);
     let mut bytes = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut bytes, schema, Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut bytes, schema, props).unwrap();
     writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(bytes)
 }
 

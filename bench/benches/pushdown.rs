@@ -34,7 +34,7 @@ use par1::arrow::reader::{
     ParquetReader, PreparedMetadata, Projection, ReadAt, ReadOptions, ScalarValue,
 };
 use par1::arrow::writer::{
-    ColumnPath, Compression, EnabledStatistics, Encoding, ParquetWriter, WriterProperties,
+    ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel, WriteOptions,
 };
 use par1_format::types::PageType;
 use parquet::DecodeResult;
@@ -542,33 +542,33 @@ fn build_fixture(data: Data, page_index: bool, rows: usize, codec: Compression) 
         Data::Wide { .. } => Some((4, "dict_text")),
         _ => None,
     };
-    let mut props = WriterProperties::builder()
-        .set_compression(if matches!(data, Data::Narrow { .. }) {
+    let mut props = WriteOptions::new()
+        .with_compression(if matches!(data, Data::Narrow { .. }) {
             Compression::UNCOMPRESSED
         } else {
             codec
         })
-        .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
-        .set_data_page_row_count_limit(PAGE_ROWS)
-        .set_dictionary_enabled(false)
-        .set_encoding(Encoding::PLAIN)
-        .set_statistics_enabled(if page_index {
-            EnabledStatistics::Page
+        .with_max_row_group_rows(Some(ROW_GROUP_ROWS))
+        .with_data_page_rows(PAGE_ROWS)
+        .with_dictionary(false)
+        .with_encoding(Encoding::PLAIN)
+        .with_statistics(if page_index {
+            StatisticsLevel::Page
         } else {
-            EnabledStatistics::Chunk
+            StatisticsLevel::Chunk
         })
-        .set_offset_index_disabled(!page_index);
+        .with_offset_index(page_index);
     if let Some((_, name)) = dict {
-        props = props.set_column_dictionary_enabled(ColumnPath::from(name), true);
+        let mut col = ColumnOptions::new().with_dictionary(true);
         if matches!(data, Data::TextFallbackView) {
-            props = props.set_column_dictionary_page_size_limit(ColumnPath::from(name), 8 * 1024);
+            col = col.with_dictionary_page_bytes(8 * 1024);
         }
+        props = props.with_column(name, col);
     }
     let mut file = Vec::new();
-    let mut writer =
-        ParquetWriter::try_new(&mut file, input.schema(), Some(props.build())).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut file, input.schema(), props).unwrap();
     writer.write(&input).unwrap();
-    let meta = writer.close().unwrap();
+    let meta = writer.finish().unwrap();
     for group in meta.row_groups.iter() {
         for (leaf, column) in group.columns.iter().enumerate() {
             let pages = column

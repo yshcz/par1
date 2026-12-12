@@ -18,7 +18,7 @@ use par1_format::schema::ColumnPath;
 use par1_kernel::bloom::hash_bytes;
 use par1_kernel::plain::{PlainValue, encode_mapped};
 
-use crate::properties::WriterProperties;
+use crate::options::WriteOptions;
 
 /// Values hashed before their hashes are inserted.
 const BLOCK: usize = 256;
@@ -98,15 +98,12 @@ impl ChunkHashes {
     /// The hashes the column at `path` keeps, or `None` if it has no bloom
     /// filter and counts no distinct values. Returns an error for an `fpp`
     /// that [`Sbbf::new_with_ndv_fpp`] rejects.
-    pub(crate) fn try_new(
-        props: &WriterProperties,
-        path: &ColumnPath,
-    ) -> Result<Option<Box<Self>>> {
+    pub(crate) fn try_new(props: &WriteOptions, path: &ColumnPath) -> Result<Option<Box<Self>>> {
         let bloom = props
-            .bloom_filter_properties(path)
-            .map(|p| (p.ndv(), p.fpp()));
+            .column_bloom_filter(path)
+            .map(|p| (p.ndv().expect("column_bloom_filter resolves ndv"), p.fpp()));
 
-        let distinct = props.write_row_group_number_distinct_values();
+        let distinct = props.row_group_distinct_counts();
 
         if bloom.is_none() && !distinct {
             return Ok(None);
@@ -330,6 +327,8 @@ fn insert_values<'a>(
 mod tests {
     use super::*;
 
+    use crate::options::BloomFilterOptions;
+
     /// `parquet`'s filter, the reference.
     use parquet::bloom_filter::Sbbf as Reference;
 
@@ -346,11 +345,9 @@ mod tests {
     }
 
     fn hashes(ndv: u64, fpp: f64, distinct: bool) -> ChunkHashes {
-        let props = WriterProperties::builder()
-            .set_bloom_filter_max_ndv(ndv)
-            .set_bloom_filter_fpp(fpp)
-            .set_write_row_group_number_distinct_values(distinct)
-            .build();
+        let props = WriteOptions::new()
+            .with_bloom_filter(Some(BloomFilterOptions::new().with_ndv(ndv).with_fpp(fpp)))
+            .with_row_group_distinct_counts(distinct);
 
         *ChunkHashes::try_new(&props, &ColumnPath::from("c"))
             .unwrap()

@@ -33,9 +33,9 @@ fn native_facade_projects_and_filters() -> Result<()> {
         3,
     )?;
     let mut file = Vec::new();
-    let mut writer = ParquetWriter::try_new(&mut file, schema, None)?;
+    let mut writer = ParquetWriter::try_new(&mut file, schema)?;
     writer.write(&batch)?;
-    writer.close()?;
+    writer.finish()?;
 
     let file = Bytes::from(file);
     let options = ReadOptions::new()

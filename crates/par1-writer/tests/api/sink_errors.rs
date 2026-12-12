@@ -714,23 +714,24 @@ fn calls_after_a_successful_finish() {
 /// bloom filters that never reached the sink.
 #[test]
 fn failed_finish_leaves_the_flushed_row_groups() {
-    use par1_arrow::writer::properties::{BloomFilterPosition as Position, EnabledStatistics};
+    use par1_arrow::writer::options::{
+        BloomFilterOptions, BloomFilterPosition as Position, StatisticsLevel, WriteOptions,
+    };
 
     let (schema, batches) = tail_batches();
     for position in [Position::AfterRowGroup, Position::End] {
         for extra in [0, 1, 100] {
-            let props = par1_arrow::writer::WriterProperties::builder()
-                .set_bloom_filter_enabled(true)
-                .set_bloom_filter_position(position)
-                .set_statistics_enabled(EnabledStatistics::Page)
-                .set_max_row_group_row_count(Some(450))
-                .build();
+            let options = WriteOptions::new()
+                .with_bloom_filter(Some(BloomFilterOptions::new()))
+                .with_bloom_filter_position(position)
+                .with_statistics(StatisticsLevel::Page)
+                .with_max_row_group_rows(Some(450));
             let sink = Limited {
                 limit: usize::MAX,
                 ..Default::default()
             };
             let mut w =
-                par1_arrow::writer::ParquetWriter::try_new(sink, Arc::clone(&schema), Some(props))
+                par1_arrow::writer::ParquetWriter::try_new_with(sink, Arc::clone(&schema), options)
                     .unwrap();
             for b in &batches {
                 w.write(b).unwrap();

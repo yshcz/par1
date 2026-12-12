@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let file = File::create("example.parquet")?;
-    let mut writer = ParquetWriter::try_new(file, schema, None)?;
+    let mut writer = ParquetWriter::try_new(file, schema)?;
     writer.write(&batch)?;
     writer.close()?;
     Ok(())

@@ -16,7 +16,7 @@ use par1_kernel::levels::add_histogram;
 use super::page::{DataPage, PageSizes};
 use super::values::ValueEncoder;
 use super::{LevelSpan, OpenPage};
-use crate::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use crate::options::{DataPageVersion, StatisticsLevel, WriteOptions};
 use crate::stats::BoundaryOrderTracker;
 
 /// What the metadata of a column holds.
@@ -25,7 +25,7 @@ pub(super) struct MetadataSettings {
     nullable: bool,
     max_def: i16,
     max_rep: i16,
-    statistics: EnabledStatistics,
+    statistics: StatisticsLevel,
     offset_index: bool,
     signed: bool,
     /// Data Page v2 rather than v1.
@@ -33,15 +33,15 @@ pub(super) struct MetadataSettings {
 }
 
 impl MetadataSettings {
-    pub(super) fn new(descr: &ColumnDescriptor, props: &WriterProperties) -> Self {
+    pub(super) fn new(descr: &ColumnDescriptor, props: &WriteOptions) -> Self {
         Self {
             nullable: descr.max_def_level() > 0,
             max_def: descr.max_def_level(),
             max_rep: descr.max_rep_level(),
-            statistics: props.statistics_enabled(descr.path()),
-            offset_index: !props.offset_index_disabled(),
+            statistics: props.column_statistics(descr.path()),
+            offset_index: props.offset_index(),
             signed: descr.sort_order().is_signed(),
-            v2: props.writer_version() == WriterVersion::PARQUET_2_0,
+            v2: props.column_data_page_version(descr.path()) == DataPageVersion::V2,
         }
     }
 }
@@ -89,7 +89,7 @@ impl ChunkMetrics {
     pub(super) fn new(settings: MetadataSettings, descr: &ColumnDescriptor) -> Self {
         let mut column_index = ColumnIndexBuilder::new(descr.physical_type());
 
-        if settings.statistics != EnabledStatistics::Page {
+        if settings.statistics != StatisticsLevel::Page {
             column_index.to_invalid();
         }
 
@@ -133,7 +133,7 @@ impl ChunkMetrics {
         let settings = &self.settings;
 
         if page.spans.is_empty() {
-            let def = (settings.nullable && settings.statistics != EnabledStatistics::None)
+            let def = (settings.nullable && settings.statistics != StatisticsLevel::None)
                 .then(|| LevelHistogram::from(vec![page.nulls as i64, page.values() as i64]));
             return Ok((def, None));
         }
@@ -305,7 +305,7 @@ impl ChunkMetrics {
         metadata.data_page_offset = (shift as u64 + self.data_page_offset.unwrap_or(0)) as i64;
         metadata.dictionary_page_offset = self.dictionary_len.map(|_| 0);
 
-        if self.settings.statistics != EnabledStatistics::None {
+        if self.settings.statistics != StatisticsLevel::None {
             metadata.statistics =
                 Some(values.take_chunk_statistics(self.nulls, self.settings.signed, distinct));
             metadata.unencoded_byte_array_data_bytes = self.unencoded_bytes;
@@ -361,7 +361,7 @@ impl MetadataSettings {
     /// An empty histogram of levels up to `max_level`, if the column has
     /// one.
     fn histogram(&self, max_level: i16) -> Option<LevelHistogram> {
-        LevelHistogram::try_new(max_level).filter(|_| self.statistics != EnabledStatistics::None)
+        LevelHistogram::try_new(max_level).filter(|_| self.statistics != StatisticsLevel::None)
     }
 }
 
@@ -377,7 +377,7 @@ mod tests {
 
     use super::*;
     use crate::FileWriter;
-    use crate::properties::{WriterProperties, WriterVersion};
+    use crate::options::{DataPageVersion, WriteOptions};
     use crate::test_input;
 
     /// `rows` lists of up to 4 items, as `List<Int64>` with nullable items
@@ -414,20 +414,19 @@ mod tests {
             let rows = rng.random_range(1..2000);
             let (field, array) = lists(&mut rng, rows, nullable);
             let pick = |rng: &mut StdRng, from: &[usize]| from[rng.random_range(0..from.len())];
-            let props = WriterProperties::builder()
-                .set_data_page_row_count_limit(pick(&mut rng, &[1, 3, 50, 20_000]))
-                .set_data_page_size_limit(pick(&mut rng, &[1, 100, 2000, 1 << 20]))
-                .set_dictionary_page_size_limit(pick(&mut rng, &[10, 1000, 1 << 20]))
-                .set_dictionary_enabled(rng.random_bool(0.7))
-                .set_writer_version(match rng.random_bool(0.5) {
-                    true => WriterVersion::PARQUET_1_0,
-                    false => WriterVersion::PARQUET_2_0,
-                })
-                .build();
+            let props = WriteOptions::new()
+                .with_data_page_rows(pick(&mut rng, &[1, 3, 50, 20_000]))
+                .with_data_page_bytes(pick(&mut rng, &[1, 100, 2000, 1 << 20]))
+                .with_dictionary_page_bytes(pick(&mut rng, &[10, 1000, 1 << 20]))
+                .with_dictionary(rng.random_bool(0.7))
+                .with_data_page_version(match rng.random_bool(0.5) {
+                    true => DataPageVersion::V1,
+                    false => DataPageVersion::V2,
+                });
 
             let schema = Arc::new(Schema::new(vec![field.clone()]));
             let writer =
-                FileWriter::try_new(Vec::new(), test_input::schema(&schema), Some(props)).unwrap();
+                FileWriter::try_new_with(Vec::new(), test_input::schema(&schema), props).unwrap();
             let mut encoder = writer.column_encoders().unwrap().remove(0);
             let s = encoder.chunk.settings();
 

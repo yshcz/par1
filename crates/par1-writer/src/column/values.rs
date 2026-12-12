@@ -14,7 +14,7 @@ use par1_ir::{IrColumn, Mask};
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::input::Borrowed;
-use crate::properties::WriterProperties;
+use crate::options::WriteOptions;
 use crate::stats::IndexOrder;
 
 /// Appends the `valid` non-null values of `array[offset..offset + len]` to
@@ -204,20 +204,16 @@ pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
 }
 
 /// The data page row count limit of the column at `path`.
-pub(crate) fn page_row_limit(props: &WriterProperties, path: &ColumnPath) -> usize {
+pub(crate) fn page_row_limit(props: &WriteOptions, path: &ColumnPath) -> usize {
     props
-        .column_data_page_row_count_limit(path)
+        .column_data_page_rows(path)
         .clamp(1, i32::MAX as usize)
 }
 
 /// The most rows of a page of PLAIN values of `value_bits` bits each, from
 /// the page size and row count limits of the column at `path`.
-pub(crate) fn plain_page_rows(
-    props: &WriterProperties,
-    path: &ColumnPath,
-    value_bits: usize,
-) -> usize {
-    (props.column_data_page_size_limit(path).saturating_mul(8) / value_bits)
+pub(crate) fn plain_page_rows(props: &WriteOptions, path: &ColumnPath, value_bits: usize) -> usize {
+    (props.column_data_page_bytes(path).saturating_mul(8) / value_bits)
         .min(page_row_limit(props, path))
         .max(1)
 }

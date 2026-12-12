@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Waker};
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
-use par1_arrow::writer::{EnabledStatistics, ParquetWriter as ArrowWriter, WriterProperties};
+use par1_arrow::writer::{ParquetWriter as ArrowWriter, StatisticsLevel, WriteOptions};
 use par1_format::errors::ParquetError;
 use par1_ir::column::ColumnData;
 
@@ -25,12 +25,11 @@ fn make_two_rg_parquet() -> Bytes {
         Field::new("id", DataType::Int64, false),
         Field::new("name", DataType::Utf8, true),
     ]));
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(10))
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .build();
+    let options = WriteOptions::new()
+        .with_max_row_group_rows(Some(10))
+        .with_statistics(StatisticsLevel::Page);
     let mut buf = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props)).unwrap();
+    let mut writer = ArrowWriter::try_new_with(&mut buf, Arc::clone(&schema), options).unwrap();
     for start in [0i64, 100] {
         let ids: Int64Array = (start..start + 10).collect();
         let names: StringArray = (start..start + 10)

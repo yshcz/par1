@@ -9,32 +9,32 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{Encoding, Type as PhysicalType};
 use par1_kernel::delta::{DeltaInt, DeltaLayout};
 
-use crate::properties::{WriterProperties, WriterVersion};
+use crate::options::WriteOptions;
 
 /// The encoding of the column `descr` when it does not use the dictionary:
-/// the property override, or the default for the physical type and writer version.
-pub(crate) fn fallback_encoding(descr: &ColumnDescriptor, props: &WriterProperties) -> Encoding {
-    if let Some(encoding) = props.encoding(descr.path()) {
+/// the explicit override, or `PLAIN` (unless the legacy `parquet` v2 default
+/// encoding compatibility mode is enabled).
+pub(crate) fn fallback_encoding(descr: &ColumnDescriptor, props: &WriteOptions) -> Encoding {
+    if let Some(encoding) = props.column_encoding(descr.path()) {
         return encoding;
     }
 
-    match (descr.physical_type(), props.writer_version()) {
-        (PhysicalType::BOOLEAN, WriterVersion::PARQUET_2_0) => Encoding::RLE,
-        (PhysicalType::INT32 | PhysicalType::INT64, WriterVersion::PARQUET_2_0) => {
-            Encoding::DELTA_BINARY_PACKED
-        }
-        (
-            PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY,
-            WriterVersion::PARQUET_2_0,
-        ) => Encoding::DELTA_BYTE_ARRAY,
+    if !props.legacy_v2_default_encodings() {
+        return Encoding::PLAIN;
+    }
+
+    match descr.physical_type() {
+        PhysicalType::BOOLEAN => Encoding::RLE,
+        PhysicalType::INT32 | PhysicalType::INT64 => Encoding::DELTA_BINARY_PACKED,
+        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => Encoding::DELTA_BYTE_ARRAY,
         _ => Encoding::PLAIN,
     }
 }
 
 /// Validates the configured encoding for the physical type of `descr`,
 /// returning [`ParquetError::NYI`] for encodings not implemented yet.
-pub(crate) fn check_encoding(descr: &ColumnDescriptor, props: &WriterProperties) -> Result<()> {
-    let Some(encoding) = props.encoding(descr.path()) else {
+pub(crate) fn check_encoding(descr: &ColumnDescriptor, props: &WriteOptions) -> Result<()> {
+    let Some(encoding) = props.column_encoding(descr.path()) else {
         return Ok(());
     };
 
@@ -100,13 +100,13 @@ pub(crate) fn check_encoding(descr: &ColumnDescriptor, props: &WriterProperties)
 /// `ArrowWriter` ignores the options for them.
 pub(crate) fn delta_layout<T: DeltaInt>(
     descr: &ColumnDescriptor,
-    props: &WriterProperties,
+    props: &WriteOptions,
 ) -> DeltaLayout {
-    match props.delta_binary_packed_encoder_options(descr.path()) {
+    match props.column_delta_binary_packed(descr.path()) {
         Some(options) if descr.physical_type() != PhysicalType::BYTE_ARRAY => {
-            // The options accept exactly the layouts `DeltaLayout` does
+            // `WriteOptions::validate` checks the exact layouts `DeltaLayout` accepts.
             DeltaLayout::try_new(options.block_size(), options.mini_blocks_per_block())
-                .expect("DeltaBinaryPackedEncoderOptions are valid layouts")
+                .expect("validated DeltaBinaryPackedOptions are valid layouts")
         }
         _ => DeltaLayout::default_for::<T>(),
     }
@@ -226,14 +226,12 @@ mod tests {
                 .unwrap();
 
             for (i, &encoding) in encodings.iter().enumerate() {
-                let props = WriterProperties::builder().set_encoding(encoding).build();
+                let props = WriteOptions::new().with_encoding(encoding);
                 let result = check_encoding(descr, &props);
                 assert_eq!(result.is_ok(), ok.contains(&i), "{column} {encoding}");
             }
 
-            let alp = WriterProperties::builder()
-                .set_encoding(Encoding::ALP)
-                .build();
+            let alp = WriteOptions::new().with_encoding(Encoding::ALP);
 
             assert!(check_encoding(descr, &alp).is_err());
         }
