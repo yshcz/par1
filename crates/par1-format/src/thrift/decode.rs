@@ -141,14 +141,21 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
-    fn byte(&mut self) -> ThriftResult<u8> {
-        let (&b, rest) = self.buf.split_first().ok_or(ThriftError::Eof)?;
+    pub(crate) fn byte(&mut self) -> ThriftResult<u8> {
+        self.byte_opt().ok_or(ThriftError::Eof)
+    }
+
+    /// Reads one byte, returning `None` at EOF without constructing a
+    /// `ThriftError` on speculative fast paths.
+    #[inline(always)]
+    pub(crate) fn byte_opt(&mut self) -> Option<u8> {
+        let (&b, rest) = self.buf.split_first()?;
         self.buf = rest;
-        Ok(b)
+        Some(b)
     }
 
     #[inline]
-    fn take(&mut self, n: usize) -> ThriftResult<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> ThriftResult<&'a [u8]> {
         let (head, rest) = self.buf.split_at_checked(n).ok_or(ThriftError::Eof)?;
         self.buf = rest;
         Ok(head)
@@ -163,7 +170,9 @@ impl<'a> Decoder<'a> {
         if ty == 0 {
             return Ok(FieldHeader::STOP);
         }
+
         let ty = FieldType::from_nibble(ty).ok_or(ThriftError::InvalidFieldType(ty))?;
+
         let delta = b >> 4;
         let id = if delta != 0 {
             last_id
@@ -195,7 +204,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Reads an unsigned varint of at most 10 bytes.
-    #[inline]
+    #[inline(always)]
     pub fn varint(&mut self) -> ThriftResult<u64> {
         let b = self.byte()?;
         if b < 0x80 {
@@ -206,8 +215,21 @@ impl<'a> Decoder<'a> {
     }
 
     fn long_varint(&mut self, first: u8) -> ThriftResult<u64> {
-        let mut v = u64::from(first & 0x7f);
-        let mut shift = 7;
+        if let Some(&chunk) = self.buf.first_chunk::<8>() {
+            let word = u64::from_le_bytes(chunk);
+            let term = (!word) & 0x8080_8080_8080_8080;
+            if term != 0 {
+                let len = (term.trailing_zeros() >> 3) as usize + 1;
+                self.buf = &self.buf[len..];
+                return Ok(u64::from(first & 0x7f) | (decode_varint_le8(word, term) << 7));
+            }
+        }
+        self.finish_varint_from(u64::from(first & 0x7f), 7)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_varint_from(&mut self, mut v: u64, mut shift: u32) -> ThriftResult<u64> {
         loop {
             let b = self.byte()?;
             // The tenth byte holds the 64th bit and nothing else.
@@ -222,8 +244,95 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    /// Skips an unsigned varint of at most 10 bytes without assembling its value.
+    #[inline(always)]
+    pub(crate) fn skip_varint(&mut self) -> ThriftResult<()> {
+        let b0 = self.byte()?;
+        if b0 < 0x80 {
+            return Ok(());
+        }
+        if let Some(rest) = self.buf.first_chunk::<4>() {
+            if rest[0] < 0x80 {
+                self.buf = &self.buf[1..];
+                return Ok(());
+            }
+            if rest[1] < 0x80 {
+                self.buf = &self.buf[2..];
+                return Ok(());
+            }
+            if rest[2] < 0x80 {
+                self.buf = &self.buf[3..];
+                return Ok(());
+            }
+            if rest[3] < 0x80 {
+                self.buf = &self.buf[4..];
+                return Ok(());
+            }
+            self.buf = &self.buf[4..];
+            return self.finish_varint_from(0, 35).map(drop);
+        }
+        self.finish_varint_from(0, 7).map(drop)
+    }
+
+    /// Skips `len` unsigned varints, validating EOF and the 10-byte limit.
     #[inline]
-    fn zigzag(v: u64) -> i64 {
+    pub(crate) fn skip_varints(&mut self, mut len: usize) -> ThriftResult<()> {
+        let mut buf = self.buf;
+        while len >= 8
+            && let Some(chunk) = buf.first_chunk::<8>()
+            && u64::from_ne_bytes(*chunk) & 0x8080_8080_8080_8080 == 0
+        {
+            buf = &buf[8..];
+            len -= 8;
+        }
+        while len > 0 {
+            let Some((&b0, rest)) = buf.split_first() else {
+                self.buf = buf;
+                return Err(ThriftError::Eof);
+            };
+            if b0 < 0x80 {
+                buf = rest;
+                len -= 1;
+                continue;
+            }
+            if let Some(tail) = rest.first_chunk::<4>() {
+                if tail[0] < 0x80 {
+                    buf = &rest[1..];
+                    len -= 1;
+                    continue;
+                }
+                if tail[1] < 0x80 {
+                    buf = &rest[2..];
+                    len -= 1;
+                    continue;
+                }
+                if tail[2] < 0x80 {
+                    buf = &rest[3..];
+                    len -= 1;
+                    continue;
+                }
+                if tail[3] < 0x80 {
+                    buf = &rest[4..];
+                    len -= 1;
+                    continue;
+                }
+                self.buf = &rest[4..];
+                self.finish_varint_from(0, 35)?;
+                buf = self.buf;
+                len -= 1;
+                continue;
+            }
+            self.buf = rest;
+            self.finish_varint_from(0, 7)?;
+            buf = self.buf;
+            len -= 1;
+        }
+        self.buf = buf;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn zigzag(v: u64) -> i64 {
         (v >> 1) as i64 ^ -((v & 1) as i64)
     }
 
@@ -268,7 +377,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Reads a `binary`.
-    #[inline]
+    #[inline(always)]
     pub fn binary(&mut self) -> ThriftResult<&'a [u8]> {
         let len = self.varint()?;
         if len > self.buf.len() as u64 {
@@ -343,6 +452,7 @@ impl<'a> Decoder<'a> {
 
     /// Skips a value of type `ty`, such as an unknown field, following at
     /// most [`MAX_SKIP_DEPTH`] nested containers.
+    #[inline]
     pub fn skip(&mut self, ty: FieldType) -> ThriftResult<()> {
         self.skip_value(ty, MAX_SKIP_DEPTH)
     }
@@ -352,39 +462,82 @@ impl<'a> Decoder<'a> {
         self.skip_value(ty, depth)
     }
 
+    fn skip_struct(&mut self, depth: u8) -> ThriftResult<()> {
+        let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
+        loop {
+            let b = self.byte()?;
+            let ty = b & 0x0f;
+            if ty == 0 {
+                return Ok(());
+            }
+            if ty > 13 {
+                return Err(ThriftError::InvalidFieldType(ty));
+            }
+            // Ids do not matter here, but the long form must be read and validated.
+            if b >> 4 == 0 {
+                self.long_field_id()?;
+            }
+            match ty {
+                1 | 2 => {}
+                3 => {
+                    self.take(1)?;
+                }
+                4..=6 => self.skip_varint()?,
+                7 => {
+                    self.take(8)?;
+                }
+                8 => {
+                    self.binary()?;
+                }
+                9 | 10 => {
+                    let inner = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
+                    let list = self.list_header()?;
+                    if matches!(
+                        list.elem,
+                        ElementType::I16 | ElementType::I32 | ElementType::I64
+                    ) {
+                        self.skip_varints(list.len)?;
+                    } else {
+                        self.skip_elements(list.elem, list.len, inner)?;
+                    }
+                }
+                11 => self.skip_map(depth)?,
+                12 => self.skip_struct(depth)?,
+                13 => {
+                    self.take(16)?;
+                }
+                _ => return Err(ThriftError::InvalidFieldType(ty)),
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_map(&mut self, depth: u8) -> ThriftResult<()> {
+        let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
+        let (key, value, len) = self.map_header()?;
+        for _ in 0..len {
+            self.skip_elements(key, 1, depth)?;
+            self.skip_elements(value, 1, depth)?;
+        }
+        Ok(())
+    }
+
     fn skip_value(&mut self, ty: FieldType, depth: u8) -> ThriftResult<()> {
         match ty {
             FieldType::BooleanTrue | FieldType::BooleanFalse => Ok(()),
             FieldType::Byte => self.take(1).map(drop),
-            FieldType::I16 | FieldType::I32 | FieldType::I64 => self.varint().map(drop),
+            FieldType::I16 | FieldType::I32 | FieldType::I64 => self.skip_varint(),
             FieldType::Double => self.take(8).map(drop),
             FieldType::Uuid => self.take(16).map(drop),
             FieldType::Binary => self.binary().map(drop),
-            FieldType::Struct => {
-                let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
-                loop {
-                    // Ids do not matter here, but the long form must be read.
-                    let field = self.field_header(0)?;
-                    if field.is_stop() {
-                        return Ok(());
-                    }
-                    self.skip_value(field.ty, depth)?;
-                }
-            }
+            FieldType::Struct => self.skip_struct(depth),
             FieldType::List | FieldType::Set => {
                 let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
                 let list = self.list_header()?;
                 self.skip_elements(list.elem, list.len, depth)
             }
-            FieldType::Map => {
-                let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
-                let (key, value, len) = self.map_header()?;
-                for _ in 0..len {
-                    self.skip_elements(key, 1, depth)?;
-                    self.skip_elements(value, 1, depth)?;
-                }
-                Ok(())
-            }
+            FieldType::Map => self.skip_map(depth),
             FieldType::Stop => Err(ThriftError::InvalidFieldType(0)),
         }
     }
@@ -396,7 +549,7 @@ impl<'a> Decoder<'a> {
             ElementType::Uuid => 16,
             ElementType::I16 | ElementType::I32 | ElementType::I64 => {
                 for _ in 0..len {
-                    self.varint()?;
+                    self.skip_varint()?;
                 }
                 return Ok(());
             }
@@ -406,12 +559,17 @@ impl<'a> Decoder<'a> {
                 }
                 return Ok(());
             }
-            ElementType::List | ElementType::Set | ElementType::Map | ElementType::Struct => {
+            ElementType::Struct => {
+                for _ in 0..len {
+                    self.skip_struct(depth)?;
+                }
+                return Ok(());
+            }
+            ElementType::List | ElementType::Set | ElementType::Map => {
                 let ty = match elem {
                     ElementType::List => FieldType::List,
                     ElementType::Set => FieldType::Set,
-                    ElementType::Map => FieldType::Map,
-                    _ => FieldType::Struct,
+                    _ => FieldType::Map,
                 };
                 for _ in 0..len {
                     self.skip_value(ty, depth)?;
@@ -422,4 +580,15 @@ impl<'a> Decoder<'a> {
         let n = len.checked_mul(fixed).ok_or(ThriftError::Eof)?;
         self.take(n).map(drop)
     }
+}
+
+/// Packs the 1..=8 LEB128 data bytes up through the first terminating byte
+/// marked in `term = (!word) & 0x8080_8080_8080_8080` (`term != 0`) into the
+/// low 56 bits without branches.
+#[inline(always)]
+fn decode_varint_le8(word: u64, term: u64) -> u64 {
+    let kept = word & (term ^ term.wrapping_sub(1));
+    let a = (kept & 0x007f_007f_007f_007f) | ((kept & 0x7f00_7f00_7f00_7f00) >> 1);
+    let b = (a & 0x0000_3fff_0000_3fff) | ((a & 0x3fff_0000_3fff_0000) >> 2);
+    (b & 0x0000_0000_0fff_ffff) | ((b & 0x0fff_ffff_0000_0000) >> 4)
 }
