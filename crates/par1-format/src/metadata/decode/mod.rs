@@ -66,8 +66,8 @@
 //! or one per `(level, page)` in a column index. Histograms of any other
 //! length are dropped while keeping the rest of the chunk or index, so
 //! histograms summed across row groups always share the same length. When the
-//! leaf is unknown ([`read_column_index`]), only divisibility by the page
-//! count is checked; [`read_leaf_column_index`] is given the leaf.
+//! leaf is unknown ([`decode_column_index`]), only divisibility by the page
+//! count is checked; [`decode_leaf_column_index`] is given the leaf.
 //!
 //! # Logical types
 //!
@@ -81,18 +81,18 @@ mod row_group;
 mod schema;
 
 pub use footer::{
-    FOOTER_TAIL_LEN, FileSummary, FooterLocation, locate_footer, read_file_metadata,
-    read_file_summary, read_footer,
+    FOOTER_TAIL_LEN, FileSummary, FooterLocation, decode_file_metadata, decode_file_summary,
+    decode_footer, locate_footer,
 };
 pub use page_index::{
-    column_index_range, offset_index_range, read_column_index, read_leaf_column_index,
-    read_offset_index, read_page_indexes,
+    column_index_range, decode_column_index, decode_leaf_column_index, decode_offset_index,
+    decode_page_indexes, offset_index_range,
 };
 
 use std::fmt;
 
 use crate::errors::ParquetError;
-use crate::thrift::{self, ElementType, FieldType, Fields, Reader, ThriftError, ThriftResult};
+use crate::thrift::{self, Decoder, ElementType, FieldType, Fields, ThriftError, ThriftResult};
 use crate::types::Type;
 
 /// A decode error without heap data, for the hot paths. It converts into a
@@ -179,7 +179,7 @@ fn require<const N: usize>(seen: u8, names: &[&'static str; N]) -> DecodeResult<
     Ok(thrift::require(seen, names)?)
 }
 
-/// What [`read_file_metadata`] leaves out of each column chunk.
+/// What [`decode_file_metadata`] leaves out of each column chunk.
 ///
 /// The statistics of wide files dominate the decode time of their footers;
 /// a reader that does not prune by them can skip them. Skipped fields read
@@ -243,7 +243,7 @@ impl MetadataOptions {
 }
 
 /// Skips a value and returns its bytes.
-fn skip_raw<'a>(r: &mut Reader<'a>, ty: FieldType) -> ThriftResult<&'a [u8]> {
+fn skip_raw<'a>(r: &mut Decoder<'a>, ty: FieldType) -> ThriftResult<&'a [u8]> {
     let start = r.as_slice();
     r.skip(ty)?;
     Ok(&start[..start.len() - r.remaining()])
@@ -266,10 +266,10 @@ fn capacity(len: usize, remaining: usize, min_len: usize) -> usize {
 
 /// Reads a list of `elem` elements with `read`.
 fn read_list<'a, T>(
-    r: &mut Reader<'a>,
+    r: &mut Decoder<'a>,
     elem: ElementType,
     min_len: usize,
-    mut read: impl FnMut(&mut Reader<'a>) -> DecodeResult<T>,
+    mut read: impl FnMut(&mut Decoder<'a>) -> DecodeResult<T>,
 ) -> DecodeResult<Vec<T>> {
     let len = r.list_header()?.expect(elem)?;
     let mut out = Vec::with_capacity(capacity(len, r.remaining(), min_len));
@@ -279,7 +279,7 @@ fn read_list<'a, T>(
     Ok(out)
 }
 
-fn read_i64_list(r: &mut Reader<'_>) -> DecodeResult<Vec<i64>> {
+fn read_i64_list(r: &mut Decoder<'_>) -> DecodeResult<Vec<i64>> {
     read_list(r, ElementType::I64, 1, |r| Ok(r.i64()?))
 }
 

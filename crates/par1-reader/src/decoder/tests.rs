@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, LargeBinaryArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
-use par1_format::metadata::{MetadataOptions, read_footer};
+use par1_format::metadata::{MetadataOptions, decode_footer};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
@@ -70,7 +70,7 @@ fn file(rng: &mut StdRng, rows: usize) -> (Bytes, RecordBatch) {
 
 /// The chunks of row group 0 of `file`.
 fn chunks(file: &Bytes) -> Vec<TestChunk> {
-    let meta = read_footer(file, &MetadataOptions::new()).unwrap();
+    let meta = decode_footer(file, &MetadataOptions::new()).unwrap();
     let rg = &meta.row_groups[0];
     (0..rg.num_columns())
         .map(|i| {

@@ -2,7 +2,7 @@
 
 use super::PageStatistics;
 use crate::errors::{ParquetError, Result};
-use crate::thrift::{MAX_I32_LEN, MAX_VARINT_LEN, StructWriter};
+use crate::thrift::{MAX_I32_LEN, MAX_VARINT_LEN, StructEncoder};
 use crate::types::{Encoding, PageType};
 
 /// Header of a Data Page v1. Sizes exclude the header itself.
@@ -116,12 +116,12 @@ impl DataPageV2Header<'_> {
 
 /// Appends the thrift `PageHeader` of a Data Page v1 to `out` and returns
 /// its length.
-pub fn write_data_page_v1_header(out: &mut Vec<u8>, h: &DataPageV1Header<'_>) -> Result<usize> {
+pub fn encode_data_page_v1_header(out: &mut Vec<u8>, h: &DataPageV1Header<'_>) -> Result<usize> {
     let fixed = Fixed::new(PageType::DATA_PAGE, h.uncompressed_size, h.compressed_size)?;
     let num_values = to_i32("num_values", h.num_values)?;
     out.reserve(h.max_len());
     let start = out.len();
-    let mut w = StructWriter::new(out);
+    let mut w = StructEncoder::new(out);
     fixed.write(&mut w, h.crc);
     let mut inner = w.begin_struct(5);
     inner.i32(1, num_values);
@@ -130,7 +130,7 @@ pub fn write_data_page_v1_header(out: &mut Vec<u8>, h: &DataPageV1Header<'_>) ->
     inner.i32(4, h.rep_level_encoding.into());
 
     if let Some(stats) = &h.statistics {
-        stats.write(&mut inner.begin_struct(5));
+        stats.encode(&mut inner.begin_struct(5));
     }
 
     inner.end();
@@ -141,7 +141,7 @@ pub fn write_data_page_v1_header(out: &mut Vec<u8>, h: &DataPageV1Header<'_>) ->
 
 /// Appends the thrift `PageHeader` of a dictionary page to `out` and returns
 /// its length.
-pub fn write_dictionary_page_header(out: &mut Vec<u8>, h: &DictionaryPageHeader) -> Result<usize> {
+pub fn encode_dictionary_page_header(out: &mut Vec<u8>, h: &DictionaryPageHeader) -> Result<usize> {
     let fixed = Fixed::new(
         PageType::DICTIONARY_PAGE,
         h.uncompressed_size,
@@ -150,7 +150,7 @@ pub fn write_dictionary_page_header(out: &mut Vec<u8>, h: &DictionaryPageHeader)
     let num_values = to_i32("num_values", h.num_values)?;
     out.reserve(DictionaryPageHeader::MAX_LEN);
     let start = out.len();
-    let mut w = StructWriter::new(out);
+    let mut w = StructEncoder::new(out);
     fixed.write(&mut w, h.crc);
     let mut inner = w.begin_struct(7);
     inner.i32(1, num_values);
@@ -164,7 +164,7 @@ pub fn write_dictionary_page_header(out: &mut Vec<u8>, h: &DictionaryPageHeader)
 
 /// Appends the thrift `PageHeader` of a Data Page v2 to `out` and returns
 /// its length.
-pub fn write_data_page_v2_header(out: &mut Vec<u8>, h: &DataPageV2Header<'_>) -> Result<usize> {
+pub fn encode_data_page_v2_header(out: &mut Vec<u8>, h: &DataPageV2Header<'_>) -> Result<usize> {
     let fixed = Fixed::new(
         PageType::DATA_PAGE_V2,
         h.uncompressed_size,
@@ -177,7 +177,7 @@ pub fn write_data_page_v2_header(out: &mut Vec<u8>, h: &DataPageV2Header<'_>) ->
     let rep_len = to_i32("repetition levels byte length", h.rep_levels_byte_len)?;
     out.reserve(h.max_len());
     let start = out.len();
-    let mut w = StructWriter::new(out);
+    let mut w = StructEncoder::new(out);
     fixed.write(&mut w, h.crc);
     let mut inner = w.begin_struct(8);
     inner.i32(1, num_values);
@@ -189,7 +189,7 @@ pub fn write_data_page_v2_header(out: &mut Vec<u8>, h: &DataPageV2Header<'_>) ->
     inner.bool(7, h.is_compressed);
 
     if let Some(stats) = &h.statistics {
-        stats.write(&mut inner.begin_struct(8));
+        stats.encode(&mut inner.begin_struct(8));
     }
 
     inner.end();
@@ -230,7 +230,7 @@ impl Fixed {
         })
     }
 
-    fn write(&self, w: &mut StructWriter<'_>, crc: Option<u32>) {
+    fn write(&self, w: &mut StructEncoder<'_>, crc: Option<u32>) {
         w.i32(1, self.page_type);
         w.i32(2, self.uncompressed);
         w.i32(3, self.compressed);
@@ -459,7 +459,7 @@ pub(crate) mod tests {
             statistics: native.as_ref().map(PageStatistics::from_statistics),
         };
         let mut out = vec![0xAB];
-        let len = write_data_page_v1_header(&mut out, &header).unwrap();
+        let len = encode_data_page_v1_header(&mut out, &header).unwrap();
         assert_eq!(&out[1..], reference, "{header:?}");
         assert_eq!(len, reference.len());
         assert!(len <= header.max_len());
@@ -502,7 +502,7 @@ pub(crate) mod tests {
                 statistics: native.as_ref().map(PageStatistics::from_statistics),
             };
             let mut out = Vec::new();
-            let len = write_data_page_v2_header(&mut out, &header).unwrap();
+            let len = encode_data_page_v2_header(&mut out, &header).unwrap();
             assert_eq!(out, reference, "{header:?}");
             assert_eq!(len, out.len());
             assert!(len <= header.max_len());
@@ -588,7 +588,7 @@ pub(crate) mod tests {
                             is_sorted,
                         };
                         let mut out = Vec::new();
-                        let len = write_dictionary_page_header(&mut out, &header).unwrap();
+                        let len = encode_dictionary_page_header(&mut out, &header).unwrap();
                         assert_eq!(out, reference, "{header:?}");
                         assert_eq!(len, out.len());
                         assert!(len <= DictionaryPageHeader::MAX_LEN);
@@ -619,7 +619,7 @@ pub(crate) mod tests {
             is_sorted: false,
         };
 
-        let err = write_dictionary_page_header(&mut out, &header).unwrap_err();
+        let err = encode_dictionary_page_header(&mut out, &header).unwrap_err();
         assert_eq!(err.to_string(), reference);
         let header = DictionaryPageHeader {
             uncompressed_size: 4,
@@ -627,7 +627,7 @@ pub(crate) mod tests {
             ..header
         };
 
-        let err = write_dictionary_page_header(&mut out, &header).unwrap_err();
+        let err = encode_dictionary_page_header(&mut out, &header).unwrap_err();
         assert!(err.to_string().contains("compressed size overflow"));
         assert!(out.is_empty());
 
@@ -647,7 +647,7 @@ pub(crate) mod tests {
             statistics: None,
         };
 
-        assert!(write_data_page_v2_header(&mut out, &header).is_err());
+        assert!(encode_data_page_v2_header(&mut out, &header).is_err());
         assert!(out.is_empty());
     }
 
@@ -674,7 +674,7 @@ pub(crate) mod tests {
             };
 
             let mut out = Vec::new();
-            write_data_page_v1_header(&mut out, &header).unwrap();
+            encode_data_page_v1_header(&mut out, &header).unwrap();
             let mut expected = vec![0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x15];
             expected.extend(&encoded);
 
@@ -691,7 +691,7 @@ pub(crate) mod tests {
                 ..header
             };
 
-            write_data_page_v1_header(&mut without, &header).unwrap();
+            encode_data_page_v1_header(&mut without, &header).unwrap();
 
             assert_eq!(
                 without,
@@ -742,7 +742,7 @@ pub(crate) mod tests {
                     statistics,
                 };
                 let mut out = Vec::new();
-                let len = write_data_page_v1_header(&mut out, &v1).unwrap();
+                let len = encode_data_page_v1_header(&mut out, &v1).unwrap();
                 assert!(len <= DataPageV1Header::max_len_for(value_len), "{v1:?}");
 
                 let v2 = DataPageV2Header {
@@ -759,7 +759,7 @@ pub(crate) mod tests {
                     statistics,
                 };
                 out.clear();
-                let len = write_data_page_v2_header(&mut out, &v2).unwrap();
+                let len = encode_data_page_v2_header(&mut out, &v2).unwrap();
                 assert!(len <= DataPageV2Header::max_len_for(value_len), "{v2:?}");
             }
 
@@ -772,7 +772,7 @@ pub(crate) mod tests {
                 is_sorted: false,
             };
             let mut out = Vec::new();
-            let len = write_dictionary_page_header(&mut out, &dictionary).unwrap();
+            let len = encode_dictionary_page_header(&mut out, &dictionary).unwrap();
             assert!(len <= DictionaryPageHeader::MAX_LEN, "{dictionary:?}");
         }
     }
@@ -793,8 +793,8 @@ pub(crate) mod tests {
         };
 
         let mut out = Vec::new();
-        let mut w = StructWriter::new(&mut out);
-        stats.write(&mut w);
+        let mut w = StructEncoder::new(&mut out);
+        stats.encode(&mut w);
         let mut expected = vec![0x18, 0x01, b'b', 0x26, 0x01, 0x38, 0x00, 0x22, 0x16];
         expected.extend([0xff; 9]);
         expected.extend([0x01, 0x00]);
@@ -819,7 +819,7 @@ pub(crate) mod tests {
 
         let mut out = Vec::with_capacity(header.max_len());
         let ptr = out.as_ptr();
-        write_data_page_v1_header(&mut out, &header).unwrap();
+        encode_data_page_v1_header(&mut out, &header).unwrap();
         assert_eq!(out.as_ptr(), ptr);
     }
 }

@@ -264,7 +264,7 @@ fn column_index_values_are_cut_to_the_type_width() {
         reference.append(false, value.to_vec(), value.to_vec(), 0, None);
         let native = native.build().unwrap();
         let mut bytes = Vec::new();
-        write_column_index(&mut bytes, &native).unwrap();
+        encode_column_index(&mut bytes, &native).unwrap();
         check_column_index(&native, &bytes, t);
         let decoded = decode_column_index(&bytes, pq_type(t)).unwrap();
         assert_eq!(decoded, reference.build().unwrap());
@@ -316,7 +316,7 @@ fn errors_leave_the_output_unchanged() {
     let mut out = vec![1, 2, 3];
 
     let no_columns = RowGroupMetaData::default();
-    assert!(write_footer(&mut out, &md, &[rg.clone(), no_columns], true).is_err());
+    assert!(encode_footer(&mut out, &md, &[rg.clone(), no_columns], true).is_err());
     assert_eq!(out, [1, 2, 3]);
 
     let unknown_order_md = FileMetaData {
@@ -324,7 +324,7 @@ fn errors_leave_the_output_unchanged() {
         ..md.clone()
     };
     assert!(
-        write_file_metadata(&mut out, &unknown_order_md, std::slice::from_ref(&rg), true).is_err()
+        encode_file_metadata(&mut out, &unknown_order_md, std::slice::from_ref(&rg), true).is_err()
     );
     assert_eq!(out, [1, 2, 3]);
 
@@ -340,7 +340,7 @@ fn errors_leave_the_output_unchanged() {
         schema_descr: Arc::new(SchemaDescriptor::new(root)),
         ..md.clone()
     };
-    assert!(write_file_metadata(&mut out, &md, std::slice::from_ref(&rg), true).is_err());
+    assert!(encode_file_metadata(&mut out, &md, std::slice::from_ref(&rg), true).is_err());
     assert_eq!(out, [1, 2, 3]);
 
     // A schema may hold the unknown codes a decoder read, which no writer
@@ -368,7 +368,7 @@ fn errors_leave_the_output_unchanged() {
             schema_descr: Arc::new(SchemaDescriptor::new(root)),
             ..md.clone()
         };
-        let err = write_footer(&mut out, &md, std::slice::from_ref(&rg), true).unwrap_err();
+        let err = encode_footer(&mut out, &md, std::slice::from_ref(&rg), true).unwrap_err();
         assert!(err.to_string().contains(what), "{err}");
         assert_eq!(out, [1, 2, 3]);
     }
@@ -385,7 +385,7 @@ fn column_index_without_null_counts() {
         let expected = counts.iter().copied().collect::<Option<Vec<i64>>>();
         assert_eq!(index.null_counts(), expected.as_deref());
         let mut bytes = Vec::new();
-        write_column_index(&mut bytes, &index).unwrap();
+        encode_column_index(&mut bytes, &index).unwrap();
         let decoded = decode_column_index(&bytes, pq::Type::INT32).unwrap();
         assert_eq!(decoded.null_counts(), expected.as_ref());
     }

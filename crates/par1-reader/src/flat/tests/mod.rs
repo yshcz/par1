@@ -16,7 +16,7 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef};
 use bytes::Bytes;
 use par1_format::errors::Result;
-use par1_format::metadata::{MetadataOptions, ParquetMetaData, read_footer};
+use par1_format::metadata::{MetadataOptions, ParquetMetaData, decode_footer};
 use par1_format::schema::ColumnDescriptor;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
@@ -54,7 +54,7 @@ impl TestChunk {
 }
 
 pub(super) fn footer(file: &Bytes) -> ParquetMetaData {
-    read_footer(file, &MetadataOptions::new()).unwrap()
+    decode_footer(file, &MetadataOptions::new()).unwrap()
 }
 
 /// The chunks of column 0, one per row group, located through the footer.

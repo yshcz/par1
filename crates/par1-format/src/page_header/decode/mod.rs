@@ -5,7 +5,7 @@ use std::fmt;
 
 use super::PageStatistics;
 use crate::errors::{ParquetError, Result};
-use crate::thrift::{FieldType, Fields, Reader, ThriftError, ThriftResult, require};
+use crate::thrift::{Decoder, FieldType, Fields, ThriftError, ThriftResult, require};
 use crate::types::{Encoding, PageType};
 
 #[cfg(test)]
@@ -76,7 +76,7 @@ impl fmt::Display for EncodingCode {
     }
 }
 
-/// What [`read_page_header`] decodes besides the fields every reader needs.
+/// What [`decode_page_header`] decodes besides the fields every reader needs.
 ///
 /// Page statistics are skipped by default: most reads do not look at them
 /// (the column index holds the same values for pruning), and they are most
@@ -112,7 +112,7 @@ impl PageHeaderOptions {
     }
 }
 
-/// A page header read by [`read_page_header`]. Sizes exclude the header.
+/// A page header read by [`decode_page_header`]. Sizes exclude the header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageHeader<'a> {
     /// The size of the body after decompression (Thrift
@@ -311,12 +311,12 @@ pub struct DataPageV2Fields<'a> {
 /// in [`EncodingCode`], so the header still reads and the caller decides
 /// (a page it skips anyway needs no known encoding).
 #[inline]
-pub fn read_page_header<'a>(
+pub fn decode_page_header<'a>(
     buf: &'a [u8],
     options: &PageHeaderOptions,
 ) -> Result<(PageHeader<'a>, usize)> {
-    let mut r = Reader::new(buf);
-    match decode_page_header(&mut r, options) {
+    let mut r = Decoder::new(buf);
+    match page_header(&mut r, options) {
         Ok(header) => Ok((header, buf.len() - r.remaining())),
         Err(e) => Err(page_header_error(e)),
     }
@@ -348,8 +348,8 @@ fn size(v: i32, what: &'static str) -> ThriftResult<usize> {
     usize::try_from(v).map_err(|_| ThriftError::Invalid(what))
 }
 
-fn decode_page_header<'a>(
-    r: &mut Reader<'a>,
+fn page_header<'a>(
+    r: &mut Decoder<'a>,
     options: &PageHeaderOptions,
 ) -> ThriftResult<PageHeader<'a>> {
     const REQUIRED: [&str; 3] = [
@@ -444,7 +444,7 @@ fn decode_page_header<'a>(
 }
 
 fn read_data_page_v1<'a>(
-    r: &mut Reader<'a>,
+    r: &mut Decoder<'a>,
     options: &PageHeaderOptions,
 ) -> ThriftResult<DataPageV1Fields<'a>> {
     const REQUIRED: [&str; 4] = [
@@ -490,7 +490,7 @@ fn read_data_page_v1<'a>(
     Ok(h)
 }
 
-fn read_dictionary_page(r: &mut Reader<'_>) -> ThriftResult<DictionaryPageFields> {
+fn read_dictionary_page(r: &mut Decoder<'_>) -> ThriftResult<DictionaryPageFields> {
     const REQUIRED: [&str; 2] = [
         "DictionaryPageHeader.num_values",
         "DictionaryPageHeader.encoding",
@@ -521,7 +521,7 @@ fn read_dictionary_page(r: &mut Reader<'_>) -> ThriftResult<DictionaryPageFields
 }
 
 fn read_data_page_v2<'a>(
-    r: &mut Reader<'a>,
+    r: &mut Decoder<'a>,
     options: &PageHeaderOptions,
 ) -> ThriftResult<DataPageV2Fields<'a>> {
     const REQUIRED: [&str; 6] = [
@@ -598,7 +598,7 @@ fn read_data_page_v2<'a>(
     Ok(h)
 }
 
-fn read_statistics<'a>(r: &mut Reader<'a>) -> ThriftResult<PageStatistics<'a>> {
+fn read_statistics<'a>(r: &mut Decoder<'a>) -> ThriftResult<PageStatistics<'a>> {
     let mut s = PageStatistics::default();
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {

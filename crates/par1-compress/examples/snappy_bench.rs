@@ -23,8 +23,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use par1_compress::snappy_variants;
-use par1_format::metadata::{MetadataOptions, read_footer};
-use par1_format::page_header::{PageHeaderOptions, PageKind, read_page_header};
+use par1_format::metadata::{MetadataOptions, decode_footer};
+use par1_format::page_header::{PageHeaderOptions, PageKind, decode_page_header};
 use par1_format::types::{CompressionCodec, Type as PhysicalType};
 
 struct Page {
@@ -76,7 +76,7 @@ fn path() -> PathBuf {
 }
 
 fn read_groups(file: &[u8]) -> Vec<Group> {
-    let meta = read_footer(
+    let meta = decode_footer(
         file,
         &MetadataOptions::new()
             .with_skip_statistics(true)
@@ -109,7 +109,7 @@ fn read_groups(file: &[u8]) -> Vec<Group> {
             let end = pos + chunk.total_compressed_size as usize;
             while pos < end {
                 let (header, header_len) =
-                    read_page_header(&file[pos..end], &PageHeaderOptions::new()).expect("header");
+                    decode_page_header(&file[pos..end], &PageHeaderOptions::new()).expect("header");
                 let body = &file[pos + header_len..pos + header_len + header.compressed_size];
                 pos += header_len + header.compressed_size;
                 let (group, levels) = match header.kind {

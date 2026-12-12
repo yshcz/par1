@@ -14,30 +14,30 @@ use crate::metadata::{
 };
 use crate::schema::ColumnDescriptor;
 use crate::statistics::{cut_to_width, fixed_width};
-use crate::thrift::{ElementType, FieldType, Reader};
+use crate::thrift::{Decoder, ElementType, FieldType};
 use crate::types::{BoundaryOrder, Type};
 
 /// `PageLocation`: three integers and a stop.
 const MIN_PAGE_LOCATION_LEN: usize = 3 * 2 + 1;
 
 /// Decodes a Thrift `ColumnIndex` of a column of `physical_type`, the
-/// inverse of [`crate::metadata::write_column_index`].
+/// inverse of [`crate::metadata::encode_column_index`].
 ///
 /// The page minima and maxima of a fixed-width type are cut to its width (a
 /// `BOOLEAN` to 0 or 1); those of null pages are ignored.
 /// Errors if a value is shorter than its type, the page lists differ in
 /// length, or a level histogram list is not a multiple of the pages.
-pub fn read_column_index(buf: &[u8], physical_type: Type) -> Result<ColumnIndex> {
-    column_index(&mut Reader::new(buf), physical_type)
+pub fn decode_column_index(buf: &[u8], physical_type: Type) -> Result<ColumnIndex> {
+    column_index(&mut Decoder::new(buf), physical_type)
         .map_err(|e| e.into_parquet(format_args!("Column index")))
 }
 
-/// [`read_column_index`] of the column index of the leaf `leaf`: its level
+/// [`decode_column_index`] of the column index of the leaf `leaf`: its level
 /// histograms are also checked against the levels of the leaf, as
-/// [`read_page_indexes`] checks them, and a histogram list whose length is
+/// [`decode_page_indexes`] checks them, and a histogram list whose length is
 /// not one per level and page is dropped.
-pub fn read_leaf_column_index(buf: &[u8], leaf: &ColumnDescriptor) -> Result<ColumnIndex> {
-    let mut index = read_column_index(buf, leaf.physical_type())?;
+pub fn decode_leaf_column_index(buf: &[u8], leaf: &ColumnDescriptor) -> Result<ColumnIndex> {
+    let mut index = decode_column_index(buf, leaf.physical_type())?;
     fit_histograms(&mut index, leaf);
     Ok(index)
 }
@@ -51,7 +51,7 @@ struct Values {
 }
 
 impl Values {
-    fn read(r: &mut Reader<'_>) -> DecodeResult<Self> {
+    fn read(r: &mut Decoder<'_>) -> DecodeResult<Self> {
         let len = r.list_header()?.expect(ElementType::Binary)?;
         let mut offsets = Vec::with_capacity(capacity(len, r.remaining(), 1) + 1);
         offsets.push(0);
@@ -104,7 +104,7 @@ impl Values {
     }
 }
 
-fn column_index(r: &mut Reader<'_>, t: Type) -> DecodeResult<ColumnIndex> {
+fn column_index(r: &mut Decoder<'_>, t: Type) -> DecodeResult<ColumnIndex> {
     const REQUIRED: [&str; 4] = [
         "ColumnIndex.null_pages",
         "ColumnIndex.min_values",
@@ -190,12 +190,12 @@ fn column_index(r: &mut Reader<'_>, t: Type) -> DecodeResult<ColumnIndex> {
 }
 
 /// Decodes a Thrift `OffsetIndex`, the inverse of
-/// [`crate::metadata::write_offset_index`].
-pub fn read_offset_index(buf: &[u8]) -> Result<OffsetIndex> {
-    offset_index(&mut Reader::new(buf)).map_err(|e| e.into_parquet(format_args!("Offset index")))
+/// [`crate::metadata::encode_offset_index`].
+pub fn decode_offset_index(buf: &[u8]) -> Result<OffsetIndex> {
+    offset_index(&mut Decoder::new(buf)).map_err(|e| e.into_parquet(format_args!("Offset index")))
 }
 
-fn offset_index(r: &mut Reader<'_>) -> DecodeResult<OffsetIndex> {
+fn offset_index(r: &mut Decoder<'_>) -> DecodeResult<OffsetIndex> {
     let mut index = OffsetIndex::default();
     let mut seen = 0;
     let mut fields = Fields::default();
@@ -220,7 +220,7 @@ fn offset_index(r: &mut Reader<'_>) -> DecodeResult<OffsetIndex> {
     Ok(index)
 }
 
-fn read_page_location(r: &mut Reader<'_>) -> DecodeResult<PageLocation> {
+fn read_page_location(r: &mut Decoder<'_>) -> DecodeResult<PageLocation> {
     const REQUIRED: [&str; 3] = [
         "PageLocation.offset",
         "PageLocation.compressed_page_size",
@@ -347,7 +347,7 @@ fn check_disjoint_indexes(row_groups: &[RowGroupMetaData]) -> Result<()> {
 /// entirely in `buf` or does not decode. A level histogram list of a column
 /// index whose length is not the number of levels of its leaf times the
 /// pages is dropped.
-pub fn read_page_indexes(
+pub fn decode_page_indexes(
     metadata: &mut ParquetMetaData,
     buf: &[u8],
     buf_offset: u64,
@@ -379,7 +379,7 @@ pub fn read_page_indexes(
                 Some(range) => {
                     let bytes = slice_at(buf, buf_offset, &range)
                         .ok_or_else(|| outside(rg, col, "column index", &range))?;
-                    let index = column_index(&mut Reader::new(bytes), leaf.physical_type());
+                    let index = column_index(&mut Decoder::new(bytes), leaf.physical_type());
                     let mut index = index.map_err(|e| {
                         e.into_parquet(format_args!("Column index of row group {rg}, column {col}"))
                     })?;
@@ -392,7 +392,7 @@ pub fn read_page_indexes(
                 Some(range) => {
                     let bytes = slice_at(buf, buf_offset, &range)
                         .ok_or_else(|| outside(rg, col, "offset index", &range))?;
-                    let index = offset_index(&mut Reader::new(bytes));
+                    let index = offset_index(&mut Decoder::new(bytes));
                     Some(index.map_err(|e| {
                         e.into_parquet(format_args!("Offset index of row group {rg}, column {col}"))
                     })?)

@@ -43,7 +43,7 @@ use par1_format::file::ColumnCloseResult;
 use par1_format::metadata::{
     ColumnChunkMetaData, ColumnIndex, ColumnIndexBuilder, FileMetaData, KeyValue, LevelHistogram,
     OffsetIndex, PageEncodingStats, PageIndexes, PageLocation, ParquetMetaData, RowGroupMetaData,
-    SortingColumn, write_column_index,
+    SortingColumn, encode_column_index,
 };
 use par1_format::types::Type;
 use parquet::column::writer as pqw;
@@ -426,7 +426,7 @@ pub fn column_index_to_parquet(
     physical_type: Type,
 ) -> Result<ColumnIndexMetaData> {
     let mut bytes = Vec::new();
-    write_column_index(&mut bytes, index)?;
+    encode_column_index(&mut bytes, index)?;
     decode_column_index(&bytes, physical_type_to_parquet(physical_type)).map_err(error_from_parquet)
 }
 

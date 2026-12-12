@@ -1,12 +1,12 @@
 //! The Thrift Compact Protocol, as Parquet uses it.
 //!
-//! [`StructWriter`] appends the fields of one struct to a `Vec<u8>`;
-//! [`Reader`] decodes values from a byte slice and borrows binaries and
-//! strings from it. Struct serializers are written by hand on top of both:
+//! [`StructEncoder`] appends the fields of one struct to a `Vec<u8>`;
+//! [`Decoder`] decodes values from a byte slice and borrows binaries and
+//! strings from it. Struct codecs are written by hand on top of both:
 //! there is no generated code and no intermediate Thrift struct.
 //!
-//! Neither side allocates on its own (the writer only grows the `Vec` it is
-//! given), and nothing in the input can make the reader panic or allocate:
+//! Neither side allocates on its own (the encoder only grows the `Vec` it is
+//! given), and nothing in the input can make the decoder panic or allocate:
 //! every length and count is checked against the bytes that are left.
 //!
 //! # Wire format
@@ -31,12 +31,12 @@
 //! # Example
 //!
 //! ```
-//! use par1_format::thrift::{ElementType, FieldType, Reader, StructWriter};
+//! use par1_format::thrift::{ElementType, FieldType, Decoder, StructEncoder};
 //!
 //! // struct RowGroup { 1: list<ColumnChunk> columns; 2: i64 total_byte_size }
 //! // struct ColumnChunk { 2: i64 file_offset }
 //! let mut out = Vec::new();
-//! let mut w = StructWriter::new(&mut out);
+//! let mut w = StructEncoder::new(&mut out);
 //! let mut columns = w.begin_list(1, ElementType::Struct, 2);
 //! for offset in [4, 100] {
 //!     let mut chunk = columns.begin_struct();
@@ -46,7 +46,7 @@
 //! w.i64(2, 96);
 //! w.end();
 //!
-//! let mut r = Reader::new(&out);
+//! let mut r = Decoder::new(&out);
 //! let (mut last, mut offsets, mut size) = (0, Vec::new(), 0);
 //! while let Some(f) = r.next_field(&mut last)? {
 //!     match (f.id, f.ty) {
@@ -73,15 +73,15 @@ use std::fmt;
 
 use crate::errors::ParquetError;
 
-mod read;
-mod write;
+mod decode;
+mod encode;
 
 #[cfg(test)]
 mod tests;
 
-pub use read::{FieldHeader, ListHeader, MAX_SKIP_DEPTH, Reader};
-pub(crate) use read::{Fields, require};
-pub use write::{ListWriter, StructWriter, varint_len, write_varint, write_zigzag};
+pub use decode::{Decoder, FieldHeader, ListHeader, MAX_SKIP_DEPTH};
+pub(crate) use decode::{Fields, require};
+pub use encode::{ListEncoder, StructEncoder, encode_varint, encode_zigzag, varint_len};
 
 /// The longest varint: a `u64` in groups of 7 bits.
 pub const MAX_VARINT_LEN: usize = 10;
@@ -210,8 +210,12 @@ impl ElementType {
     }
 }
 
-/// An error of decoding Thrift. It holds no heap data, so decode paths can
-/// return it without formatting; it converts into [`ParquetError`].
+/// An error returned when decoding Thrift Compact Protocol bytes.
+///
+/// Encoding ([`StructEncoder`] and [`ListEncoder`]) appends directly to a
+/// `Vec<u8>` and is infallible, so this type covers decoding only. Values are
+/// `Copy` with no heap data, deferring message formatting until conversion into
+/// [`ParquetError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ThriftError {

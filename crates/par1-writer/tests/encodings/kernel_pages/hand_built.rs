@@ -14,7 +14,7 @@ use par1_compat::{
 use par1_format::file::{ColumnCloseResult, FileFramer, FramerOptions};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::page_header::{
-    DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
+    DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
 };
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{self as native, CompressionCodec, EncodingMask};
@@ -100,7 +100,7 @@ fn hand_chunk(
                 statistics: None,
             };
 
-            write_data_page_v1_header(&mut bytes, &header).unwrap();
+            encode_data_page_v1_header(&mut bytes, &header).unwrap();
             body
         } else {
             let mut body = level_bytes.clone().unwrap_or_default();
@@ -119,7 +119,7 @@ fn hand_chunk(
                 statistics: None,
             };
 
-            write_data_page_v2_header(&mut bytes, &header).unwrap();
+            encode_data_page_v2_header(&mut bytes, &header).unwrap();
             body
         };
 

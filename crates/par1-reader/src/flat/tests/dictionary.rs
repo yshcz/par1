@@ -731,7 +731,7 @@ fn keys_then_values(len: usize, copies: usize, rows: usize, fixed: bool) -> Byte
         .filter_map(|&(at, _, _)| {
             let options = par1_format::page_header::PageHeaderOptions::new();
             let (header, _) =
-                par1_format::page_header::read_page_header(&data[at..], &options).unwrap();
+                par1_format::page_header::decode_page_header(&data[at..], &options).unwrap();
             match header.kind {
                 par1_format::page_header::PageKind::DataPage(h) => h.encoding.known(),
                 _ => None,

@@ -37,7 +37,7 @@ enum Value<'a> {
 use Value::*;
 
 /// Decodes a struct with the typed readers, tracking field ids.
-fn read_struct<'a>(r: &mut Reader<'a>, depth: u8) -> ThriftResult<Vec<(i16, Value<'a>)>> {
+fn read_struct<'a>(r: &mut Decoder<'a>, depth: u8) -> ThriftResult<Vec<(i16, Value<'a>)>> {
     let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
     let mut last = 0;
     let mut fields = Vec::new();
@@ -63,7 +63,7 @@ fn read_struct<'a>(r: &mut Reader<'a>, depth: u8) -> ThriftResult<Vec<(i16, Valu
     Ok(fields)
 }
 
-fn read_list<'a>(r: &mut Reader<'a>, depth: u8) -> ThriftResult<Value<'a>> {
+fn read_list<'a>(r: &mut Decoder<'a>, depth: u8) -> ThriftResult<Value<'a>> {
     let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
     let header = r.list_header()?;
     let mut items = Vec::new();
@@ -96,13 +96,13 @@ fn read_list<'a>(r: &mut Reader<'a>, depth: u8) -> ThriftResult<Value<'a>> {
 }
 
 fn decode(bytes: &[u8]) -> ThriftResult<Vec<(i16, Value<'_>)>> {
-    let mut r = Reader::new(bytes);
+    let mut r = Decoder::new(bytes);
     let fields = read_struct(&mut r, MAX_SKIP_DEPTH)?;
     assert_eq!(r.remaining(), 0, "trailing bytes");
     Ok(fields)
 }
 
-fn write_struct(w: &mut StructWriter<'_>, fields: &[(i16, Value<'_>)]) {
+fn write_struct(w: &mut StructEncoder<'_>, fields: &[(i16, Value<'_>)]) {
     for (id, value) in fields {
         let id = *id;
         match value {
@@ -121,7 +121,7 @@ fn write_struct(w: &mut StructWriter<'_>, fields: &[(i16, Value<'_>)]) {
     w.end();
 }
 
-fn write_items(l: &mut ListWriter<'_>, items: &[Value<'_>]) {
+fn write_items(l: &mut ListEncoder<'_>, items: &[Value<'_>]) {
     for item in items {
         match item {
             Bool(v) => l.bool(*v),
@@ -140,14 +140,14 @@ fn write_items(l: &mut ListWriter<'_>, items: &[Value<'_>]) {
 
 fn encode(fields: &[(i16, Value<'_>)]) -> Vec<u8> {
     let mut out = Vec::new();
-    write_struct(&mut StructWriter::new(&mut out), fields);
+    write_struct(&mut StructEncoder::new(&mut out), fields);
     out
 }
 
 /// Writes one struct with `f`, then the stop byte.
-fn written(f: impl FnOnce(&mut StructWriter<'_>)) -> Vec<u8> {
+fn written(f: impl FnOnce(&mut StructEncoder<'_>)) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut w = StructWriter::new(&mut out);
+    let mut w = StructEncoder::new(&mut out);
     f(&mut w);
     w.end();
     out
@@ -155,7 +155,7 @@ fn written(f: impl FnOnce(&mut StructWriter<'_>)) -> Vec<u8> {
 
 /// Skips one struct and returns the bytes left.
 fn skip_struct(bytes: &[u8]) -> ThriftResult<usize> {
-    let mut r = Reader::new(bytes);
+    let mut r = Decoder::new(bytes);
     r.skip(FieldType::Struct)?;
     Ok(r.remaining())
 }
@@ -182,16 +182,16 @@ fn varint_boundaries() {
 
     for v in values {
         let mut out = Vec::new();
-        write_varint(&mut out, v);
+        encode_varint(&mut out, v);
         let groups = (64 - v.leading_zeros() as usize).max(1).div_ceil(7);
         assert_eq!(out.len(), groups, "{v}");
         assert_eq!(varint_len(v), groups, "{v}");
-        let mut r = Reader::new(&out);
+        let mut r = Decoder::new(&out);
         assert_eq!(r.varint(), Ok(v));
         assert_eq!(r.remaining(), 0);
 
         for n in 0..out.len() {
-            assert_eq!(Reader::new(&out[..n]).varint(), Err(ThriftError::Eof));
+            assert_eq!(Decoder::new(&out[..n]).varint(), Err(ThriftError::Eof));
         }
     }
 
@@ -204,31 +204,31 @@ fn varint_boundaries() {
 fn varint_is_capped_at_ten_bytes() {
     let mut max = vec![0xff; 9];
     max.push(0x01);
-    assert_eq!(Reader::new(&max).varint(), Ok(u64::MAX));
+    assert_eq!(Decoder::new(&max).varint(), Ok(u64::MAX));
 
     // A tenth byte with more than the 64th bit, or an eleventh byte.
     let mut over = vec![0xff; 9];
     over.push(0x02);
     assert_eq!(
-        Reader::new(&over).varint(),
+        Decoder::new(&over).varint(),
         Err(ThriftError::VarintOverflow)
     );
     let mut long = vec![0x80; 10];
     long.push(0x00);
     assert_eq!(
-        Reader::new(&long).varint(),
+        Decoder::new(&long).varint(),
         Err(ThriftError::VarintOverflow)
     );
     assert_eq!(
-        Reader::new(&[0x80; 64]).varint(),
+        Decoder::new(&[0x80; 64]).varint(),
         Err(ThriftError::VarintOverflow)
     );
 
     // Padded encodings of small values are accepted.
     let mut padded = vec![0x80; 9];
     padded.push(0x00);
-    assert_eq!(Reader::new(&padded).varint(), Ok(0));
-    assert_eq!(Reader::new(&[0x81, 0x00]).varint(), Ok(1));
+    assert_eq!(Decoder::new(&padded).varint(), Ok(0));
+    assert_eq!(Decoder::new(&[0x81, 0x00]).varint(), Ok(1));
 }
 
 #[test]
@@ -251,33 +251,33 @@ fn zigzag_boundaries() {
         ),
     ] {
         let mut out = Vec::new();
-        write_zigzag(&mut out, v);
+        encode_zigzag(&mut out, v);
         assert_eq!(out, bytes, "{v}");
-        assert_eq!(Reader::new(bytes).i64(), Ok(v));
+        assert_eq!(Decoder::new(bytes).i64(), Ok(v));
     }
 
     let zigzag = |v: i64| {
         let mut out = Vec::new();
-        write_zigzag(&mut out, v);
+        encode_zigzag(&mut out, v);
         out
     };
 
     for v in [i16::MIN, i16::MIN + 1, -1, 0, 1, i16::MAX - 1, i16::MAX] {
         let bytes = zigzag(v.into());
         assert!(bytes.len() <= 3);
-        assert_eq!(Reader::new(&bytes).i16(), Ok(v));
-        assert_eq!(Reader::new(&bytes).i32(), Ok(v.into()));
+        assert_eq!(Decoder::new(&bytes).i16(), Ok(v));
+        assert_eq!(Decoder::new(&bytes).i32(), Ok(v.into()));
     }
 
     for v in [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX] {
         let bytes = zigzag(v.into());
         assert!(bytes.len() <= MAX_I32_LEN);
-        assert_eq!(Reader::new(&bytes).i32(), Ok(v));
+        assert_eq!(Decoder::new(&bytes).i32(), Ok(v));
     }
 
     for v in [i64::from(i16::MAX) + 1, i64::from(i16::MIN) - 1, i64::MAX] {
         assert_eq!(
-            Reader::new(&zigzag(v)).i16(),
+            Decoder::new(&zigzag(v)).i16(),
             Err(ThriftError::IntOverflow),
             "{v}"
         );
@@ -285,7 +285,7 @@ fn zigzag_boundaries() {
 
     for v in [i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1, i64::MIN] {
         assert_eq!(
-            Reader::new(&zigzag(v)).i32(),
+            Decoder::new(&zigzag(v)).i32(),
             Err(ThriftError::IntOverflow),
             "{v}"
         );
@@ -329,41 +329,44 @@ fn field_ids_short_long_and_negative_deltas() {
 
 #[test]
 fn field_header_errors() {
-    let mut r = Reader::new(&[0x15, 0x00]);
+    let mut r = Decoder::new(&[0x15, 0x00]);
     assert_eq!(r.field_header(i16::MAX), Err(ThriftError::FieldIdOverflow));
     assert_eq!(
-        Reader::new(&[0xf5]).field_header(i16::MAX - 14),
+        Decoder::new(&[0xf5]).field_header(i16::MAX - 14),
         Err(ThriftError::FieldIdOverflow)
     );
     assert_eq!(
-        Reader::new(&[0xf5]).field_header(i16::MAX - 15).unwrap().id,
+        Decoder::new(&[0xf5])
+            .field_header(i16::MAX - 15)
+            .unwrap()
+            .id,
         i16::MAX
     );
 
     // A long-form id past `i16::MAX`.
     assert_eq!(
-        Reader::new(&[0x05, 0x80, 0x80, 0x04]).field_header(0),
+        Decoder::new(&[0x05, 0x80, 0x80, 0x04]).field_header(0),
         Err(ThriftError::IntOverflow)
     );
-    assert_eq!(Reader::new(&[0x05]).field_header(0), Err(ThriftError::Eof));
-    assert_eq!(Reader::new(&[]).field_header(0), Err(ThriftError::Eof));
+    assert_eq!(Decoder::new(&[0x05]).field_header(0), Err(ThriftError::Eof));
+    assert_eq!(Decoder::new(&[]).field_header(0), Err(ThriftError::Eof));
 
     for t in [14, 15] {
         assert_eq!(
-            Reader::new(&[0x10 | t]).field_header(0),
+            Decoder::new(&[0x10 | t]).field_header(0),
             Err(ThriftError::InvalidFieldType(t))
         );
     }
 
     // Any byte with type nibble 0 is a stop, as in Java.
     for b in [0x00, 0x10, 0xf0] {
-        assert!(Reader::new(&[b]).field_header(5).unwrap().is_stop());
+        assert!(Decoder::new(&[b]).field_header(5).unwrap().is_stop());
         let mut last = 5;
-        assert_eq!(Reader::new(&[b]).next_field(&mut last), Ok(None));
+        assert_eq!(Decoder::new(&[b]).next_field(&mut last), Ok(None));
         assert_eq!(last, 5);
     }
 
-    let f = Reader::new(&[0x15]).field_header(0).unwrap();
+    let f = Decoder::new(&[0x15]).field_header(0).unwrap();
     assert_eq!(
         f.bool(),
         Err(ThriftError::UnexpectedFieldType {
@@ -433,7 +436,7 @@ fn primitives_round_trip() {
     // of field 12 in the long form, since the delta is 28, then field 41.
     assert!(out.windows(5).any(|w| w == [b'l', b'o', 0x02, 0x50, 0x14]));
 
-    let mut r = Reader::new(&out);
+    let mut r = Decoder::new(&out);
     let mut last = 0;
     let mut strings = Vec::new();
     while let Some(f) = r.next_field(&mut last).unwrap() {
@@ -450,28 +453,28 @@ fn primitives_round_trip() {
 #[test]
 fn binary_string_and_double_errors() {
     assert_eq!(
-        Reader::new(&[0x03, b'a', b'b']).binary(),
+        Decoder::new(&[0x03, b'a', b'b']).binary(),
         Err(ThriftError::Eof)
     );
     let mut huge = vec![0xff; 9];
     huge.push(0x01);
-    assert_eq!(Reader::new(&huge).binary(), Err(ThriftError::Eof));
+    assert_eq!(Decoder::new(&huge).binary(), Err(ThriftError::Eof));
     assert_eq!(
-        Reader::new(&[0x02, 0xc3, 0x28]).string(),
+        Decoder::new(&[0x02, 0xc3, 0x28]).string(),
         Err(ThriftError::InvalidUtf8)
     );
-    assert_eq!(Reader::new(&[0; 7]).double(), Err(ThriftError::Eof));
+    assert_eq!(Decoder::new(&[0; 7]).double(), Err(ThriftError::Eof));
 
-    let mut r = Reader::new(&[0x02, b'a', b'b', 0x09]);
+    let mut r = Decoder::new(&[0x02, b'a', b'b', 0x09]);
     let s = r.binary().unwrap();
     assert_eq!(s, b"ab");
     assert_eq!(r.as_slice(), [0x09]);
 
     for (b, v) in [(0, Ok(false)), (1, Ok(true)), (2, Ok(false))] {
-        assert_eq!(Reader::new(&[b]).bool(), v);
+        assert_eq!(Decoder::new(&[b]).bool(), v);
     }
     for b in [3, 0x80, 0xff] {
-        assert_eq!(Reader::new(&[b]).bool(), Err(ThriftError::InvalidBool(b)));
+        assert_eq!(Decoder::new(&[b]).bool(), Err(ThriftError::InvalidBool(b)));
     }
 }
 
@@ -536,7 +539,7 @@ fn lists_round_trip() {
             assert_eq!(out[1], ((len as u8) << 4) | 2);
         } else {
             assert_eq!(out[1], 0xf2);
-            let mut r = Reader::new(&out[2..]);
+            let mut r = Decoder::new(&out[2..]);
             assert_eq!(r.varint(), Ok(len as u64));
         }
 
@@ -602,7 +605,7 @@ fn lists_round_trip() {
 fn empty_list_as_single_zero_byte() {
     // fastparquet writes an empty list as 0x00; field 2 (i32 1) follows.
     let data = [0x19, 0x00, 0x15, 0x02, 0x00];
-    let mut r = Reader::new(&data);
+    let mut r = Decoder::new(&data);
     let mut last = 0;
     let f = r.next_field(&mut last).unwrap().unwrap();
     assert_eq!((f.id, f.ty), (1, FieldType::List));
@@ -615,11 +618,11 @@ fn empty_list_as_single_zero_byte() {
     assert_eq!(skip_struct(&data), Ok(0));
 
     // A typed empty list, as `parquet` writes it, keeps its type.
-    let header = Reader::new(&[0x0c]).list_header().unwrap();
+    let header = Decoder::new(&[0x0c]).list_header().unwrap();
     assert_eq!((header.elem, header.len), (ElementType::Struct, 0));
 
     assert_eq!(
-        Reader::new(&[0x15, 0x00])
+        Decoder::new(&[0x15, 0x00])
             .list_header()
             .unwrap()
             .expect(ElementType::Struct),
@@ -633,7 +636,7 @@ fn empty_list_as_single_zero_byte() {
         (&[0x0f], 15),
     ] {
         assert_eq!(
-            Reader::new(bytes).list_header(),
+            Decoder::new(bytes).list_header(),
             Err(ThriftError::InvalidElementType(t)),
             "{bytes:?}"
         );
@@ -643,30 +646,30 @@ fn empty_list_as_single_zero_byte() {
 #[test]
 fn list_lengths_bounded_by_input() {
     let too_many = Err(ThriftError::TooManyElements);
-    assert_eq!(Reader::new(&[0xe5]).list_header(), too_many);
+    assert_eq!(Decoder::new(&[0xe5]).list_header(), too_many);
     let mut exact = vec![0xe5];
     exact.extend([0; 14]);
-    assert_eq!(Reader::new(&exact).list_header().unwrap().len, 14);
+    assert_eq!(Decoder::new(&exact).list_header().unwrap().len, 14);
     assert_eq!(
-        Reader::new(&[0xf5, 0xfc, 0xfc, 0xfc, 0x33, 0x00, 0x00]).list_header(),
+        Decoder::new(&[0xf5, 0xfc, 0xfc, 0xfc, 0x33, 0x00, 0x00]).list_header(),
         too_many
     );
     let mut huge = vec![0xf8];
-    write_varint(&mut huge, u64::MAX);
-    assert_eq!(Reader::new(&huge).list_header(), too_many);
+    encode_varint(&mut huge, u64::MAX);
+    assert_eq!(Decoder::new(&huge).list_header(), too_many);
 
     // Doubles take 8 bytes and uuids 16 each.
     let mut doubles = vec![0x27];
     doubles.extend([0; 15]);
-    assert_eq!(Reader::new(&doubles).list_header(), too_many);
+    assert_eq!(Decoder::new(&doubles).list_header(), too_many);
     doubles.push(0);
-    assert_eq!(Reader::new(&doubles).list_header().unwrap().len, 2);
+    assert_eq!(Decoder::new(&doubles).list_header().unwrap().len, 2);
     let mut uuids = vec![0x1d];
     uuids.extend([0; 15]);
-    assert_eq!(Reader::new(&uuids).list_header(), too_many);
+    assert_eq!(Decoder::new(&uuids).list_header(), too_many);
 
     // The long form for a short list is accepted.
-    let header = Reader::new(&[0xf5, 0x02, 0x00, 0x00])
+    let header = Decoder::new(&[0xf5, 0x02, 0x00, 0x00])
         .list_header()
         .unwrap();
     assert_eq!((header.elem, header.len), (ElementType::I32, 2));
@@ -732,7 +735,7 @@ fn nested_structs_and_unions_have_their_own_ids() {
 fn list_of_100k_structs() {
     const N: usize = 100_000;
     let mut out = Vec::new();
-    let mut w = StructWriter::new(&mut out);
+    let mut w = StructEncoder::new(&mut out);
     w.i32(1, 2);
     let mut chunks = w.begin_list(4, ElementType::Struct, N);
     for i in 0..N {
@@ -749,7 +752,7 @@ fn list_of_100k_structs() {
     }
     w.end();
 
-    let mut r = Reader::new(&out);
+    let mut r = Decoder::new(&out);
     let mut last = 0;
     let (mut sum, mut paths, mut count) = (0i64, 0, 0);
     while let Some(f) = r.next_field(&mut last).unwrap() {
@@ -784,7 +787,7 @@ fn writer_appends_without_reallocating() {
     let mut out = Vec::with_capacity(256);
     out.push(0xab);
     let ptr = out.as_ptr();
-    let mut w = StructWriter::new(&mut out);
+    let mut w = StructEncoder::new(&mut out);
     w.i64(1, i64::MIN);
     w.i32(300, -1);
     w.binary(301, &[1; 40]);
@@ -829,7 +832,7 @@ fn skip_handles_every_type() {
     data.push(0x00);
 
     assert_eq!(skip_struct(&data), Ok(0));
-    let mut r = Reader::new(&data);
+    let mut r = Decoder::new(&data);
     let mut last = 0;
     let mut known = Vec::new();
     while let Some(f) = r.next_field(&mut last).unwrap() {
@@ -843,24 +846,24 @@ fn skip_handles_every_type() {
     assert_eq!(r.remaining(), 0);
 
     assert_eq!(
-        Reader::new(&[0x01, 0xe5]).skip(FieldType::Map),
+        Decoder::new(&[0x01, 0xe5]).skip(FieldType::Map),
         Err(ThriftError::InvalidElementType(14))
     );
     let mut map = vec![100, 0x55];
     map.extend([0; 10]);
     assert_eq!(
-        Reader::new(&map).skip(FieldType::Map),
+        Decoder::new(&map).skip(FieldType::Map),
         Err(ThriftError::TooManyElements)
     );
     assert_eq!(
-        Reader::new(&[0]).skip(FieldType::Stop),
+        Decoder::new(&[0]).skip(FieldType::Stop),
         Err(ThriftError::InvalidFieldType(0))
     );
     assert_eq!(
-        Reader::new(&[0; 15]).skip(FieldType::Uuid),
+        Decoder::new(&[0; 15]).skip(FieldType::Uuid),
         Err(ThriftError::Eof)
     );
-    assert_eq!(Reader::new(&[]).skip(FieldType::BooleanTrue), Ok(()));
+    assert_eq!(Decoder::new(&[]).skip(FieldType::BooleanTrue), Ok(()));
 }
 
 #[test]
@@ -881,7 +884,7 @@ fn skip_depth_limit() {
         v.push(0x00);
         v
     };
-    let skip_list = |bytes: &[u8]| Reader::new(bytes).skip(FieldType::List);
+    let skip_list = |bytes: &[u8]| Decoder::new(bytes).skip(FieldType::List);
     assert_eq!(skip_list(&nested_lists(64)), Ok(()));
     assert_eq!(skip_list(&nested_lists(65)), Err(ThriftError::DepthLimit));
 
@@ -1150,7 +1153,7 @@ fn reads_files_written_by_parquet() {
             let end = start + chunk.compressed_size() as usize;
             let mut pos = start;
             while pos < end {
-                let mut r = Reader::new(&file[pos..end]);
+                let mut r = Decoder::new(&file[pos..end]);
                 let header = read_struct(&mut r, MAX_SKIP_DEPTH).unwrap();
                 let header_len = end - pos - r.remaining();
                 assert_eq!(encode(&header), file[pos..pos + header_len]);
@@ -1169,7 +1172,7 @@ fn reads_files_written_by_parquet() {
 /// Feeds `bytes` to the typed decoder and to `skip`; neither may panic, and
 /// whatever the typed decoder accepts, `skip` accepts the same way.
 fn decode_anything(bytes: &[u8]) -> bool {
-    let mut typed = Reader::new(bytes);
+    let mut typed = Decoder::new(bytes);
     let decoded = read_struct(&mut typed, MAX_SKIP_DEPTH);
     let skipped = skip_struct(bytes);
     assert!(typed.remaining() <= bytes.len());
@@ -1258,7 +1261,7 @@ fn malformed_input_never_panics() {
         let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
         decode_anything(&bytes);
         for ty in 1..=13 {
-            let mut r = Reader::new(&bytes);
+            let mut r = Decoder::new(&bytes);
             let _ = r.skip(FieldType::from_nibble(ty).unwrap());
             assert!(r.remaining() <= bytes.len());
         }
@@ -1286,7 +1289,7 @@ fn require_names_the_first_missing_field() {
 #[test]
 fn fields_reject_a_repeated_id_below_64() {
     let decode = |bytes: &[u8]| {
-        let mut r = Reader::new(bytes);
+        let mut r = Decoder::new(bytes);
         let mut fields = Fields::default();
         let mut ids = Vec::new();
         while let Some(f) = fields.next(&mut r)? {

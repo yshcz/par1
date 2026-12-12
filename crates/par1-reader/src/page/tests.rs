@@ -1,6 +1,6 @@
 use par1_compress::{Compressor, Decompressor};
 use par1_format::page_header::{
-    DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
+    DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
 };
 use par1_format::types::{Compression, CompressionCodec, Encoding};
 
@@ -104,7 +104,7 @@ fn v2_page(values: &[i32], codec: Compression, is_compressed: bool) -> Vec<u8> {
     }
     let n = u32::try_from(values.len()).unwrap();
     let mut out = Vec::new();
-    write_data_page_v2_header(
+    encode_data_page_v2_header(
         &mut out,
         &DataPageV2Header {
             uncompressed_size: plain.len(),
@@ -180,7 +180,7 @@ fn compressed(codec: Compression, plain: &[u8]) -> Vec<u8> {
 /// `uncompressed` bytes.
 fn v1_page(num_values: u32, body: &[u8], uncompressed: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    write_data_page_v1_header(
+    encode_data_page_v1_header(
         &mut out,
         &DataPageV1Header {
             uncompressed_size: uncompressed,
@@ -299,7 +299,7 @@ fn reused_page_buffers_of(codec: Compression) {
         let mut body = levels.to_vec();
         body.extend_from_slice(&compressed(codec, &plain));
         let mut out = Vec::new();
-        write_data_page_v2_header(
+        encode_data_page_v2_header(
             &mut out,
             &DataPageV2Header {
                 uncompressed_size: levels.len() + plain.len(),
@@ -351,7 +351,7 @@ fn reused_page_buffers_of(codec: Compression) {
 /// the struct of a known one.
 fn unknown_page(page_type: i32, len: usize) -> Vec<u8> {
     let mut v1 = Vec::new();
-    write_data_page_v1_header(
+    encode_data_page_v1_header(
         &mut v1,
         &DataPageV1Header {
             uncompressed_size: len,
@@ -401,7 +401,7 @@ fn pages_of_unknown_types_and_index_pages_are_skipped() {
 
 #[cfg(feature = "snap")]
 fn dict_page(values: &[i32], codec: Compression, crc: Option<u32>) -> Vec<u8> {
-    use par1_format::page_header::{DictionaryPageHeader, write_dictionary_page_header};
+    use par1_format::page_header::{DictionaryPageHeader, encode_dictionary_page_header};
     let raw = plain(values);
     let body = match Compressor::try_new(codec).unwrap() {
         Some(mut c) => {
@@ -413,7 +413,7 @@ fn dict_page(values: &[i32], codec: Compression, crc: Option<u32>) -> Vec<u8> {
     };
     let crc = crc.or_else(|| Some(crc32fast::hash(&body)));
     let mut out = Vec::new();
-    write_dictionary_page_header(
+    encode_dictionary_page_header(
         &mut out,
         &DictionaryPageHeader {
             uncompressed_size: raw.len(),
@@ -446,7 +446,7 @@ fn v1_page_with_crc(
     };
     let crc = crc_override.or_else(|| Some(crc32fast::hash(&body)));
     let mut out = Vec::new();
-    write_data_page_v1_header(
+    encode_data_page_v1_header(
         &mut out,
         &DataPageV1Header {
             uncompressed_size: raw.len(),
@@ -474,7 +474,7 @@ fn v2_page_with_counts(
     is_compressed: bool,
     crc_override: Option<u32>,
 ) -> Vec<u8> {
-    use par1_format::thrift::StructWriter;
+    use par1_format::thrift::StructEncoder;
     let body = match Compressor::try_new(codec).unwrap() {
         Some(mut c) if is_compressed => {
             let mut out = Vec::new();
@@ -485,7 +485,7 @@ fn v2_page_with_counts(
     };
     let crc = crc_override.or_else(|| Some(crc32fast::hash(&body)));
     let mut out = Vec::new();
-    let mut w = StructWriter::new(&mut out);
+    let mut w = StructEncoder::new(&mut out);
     // PageType::DATA_PAGE_V2 = 3
     w.i32(1, 3);
     w.i32(2, raw.len() as i32);
@@ -917,7 +917,7 @@ fn decompressing_page_fills_recycles_and_verifies_crc() {
         let crc = crc32fast::hash(&body);
 
         let mut page_bytes = Vec::new();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut page_bytes,
             &DataPageV1Header {
                 uncompressed_size: raw.len(),
@@ -1026,7 +1026,7 @@ fn decompressing_page_fills_recycles_and_verifies_crc() {
         }
         let fail_num_values = (fail_raw.len() / 4) as u32;
         let mut bad_page = Vec::new();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut bad_page,
             &DataPageV1Header {
                 uncompressed_size: fail_raw.len(),

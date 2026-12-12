@@ -21,8 +21,9 @@ use par1_format::bloom_filter::{BITSET_MAX_LENGTH, BloomFilterHeader, Sbbf};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
     ColumnChunkMetaData, ColumnIndex, FOOTER_TAIL_LEN, FooterLocation, MetadataOptions,
-    OffsetIndex, PARQUET_MAGIC, PageLocation, ParquetMetaData, column_index_range, locate_footer,
-    offset_index_range, read_file_metadata, read_leaf_column_index, read_offset_index,
+    OffsetIndex, PARQUET_MAGIC, PageLocation, ParquetMetaData, column_index_range,
+    decode_file_metadata, decode_leaf_column_index, decode_offset_index, locate_footer,
+    offset_index_range,
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor, Type};
 use par1_ir::schema::{self as ir, Field, Schema as IrSchema, TimeUnit};
@@ -1103,7 +1104,7 @@ impl MetadataDecoder {
     /// Parses the footer `footer`, and starts the page index if the options
     /// ask for it.
     fn parse(&self, footer: &[u8]) -> Result<Step> {
-        let parquet = read_file_metadata(footer, &self.options.metadata)?;
+        let parquet = decode_file_metadata(footer, &self.options.metadata)?;
         let metadata = PreparedMetadata::try_new(
             Arc::new(parquet),
             self.file_size,
@@ -1234,12 +1235,12 @@ impl IndexEntry {
         let context = |e: ParquetError| ParquetError::General(format!("{}: {e}", self.describe()));
         match &self.kind {
             IndexKind::Column(leaf) => {
-                let index = read_leaf_column_index(bytes, leaf).map_err(context)?;
+                let index = decode_leaf_column_index(bytes, leaf).map_err(context)?;
                 out.memory_size += column_index_heap_size(&index) + PAGE_INDEX_ENTRY_SIZE;
                 out.column_indexes.insert(key, Arc::new(index));
             }
             IndexKind::Offset => {
-                let index = read_offset_index(bytes).map_err(context)?;
+                let index = decode_offset_index(bytes).map_err(context)?;
                 out.memory_size += offset_index_heap_size(&index) + PAGE_INDEX_ENTRY_SIZE;
                 out.offset_indexes.insert(key, Arc::new(index));
             }
@@ -1699,7 +1700,7 @@ fn collect_sorted_offsets(metadata: &ParquetMetaData, file_size: u64) -> Vec<u64
 
 /// Parses a `BloomFilterHeader` and its bitset from the start of `data`.
 fn decode_bloom_prefix(data: &[u8]) -> Option<Sbbf> {
-    let (header, header_len) = BloomFilterHeader::parse(data).ok()?;
+    let (header, header_len) = BloomFilterHeader::decode(data).ok()?;
     let bitset_len = header.bitset_length().ok()?;
     let end = header_len.checked_add(bitset_len)?;
     let bitset = data.get(header_len..end)?;
@@ -1851,7 +1852,7 @@ impl BloomFilterLoader {
                 }
             }
             BloomState::WaitingHeader { offset, .. } => {
-                let Ok((header, header_len)) = BloomFilterHeader::parse(&data) else {
+                let Ok((header, header_len)) = BloomFilterHeader::decode(&data) else {
                     return Ok(());
                 };
                 let Ok(bitset_len) = header.bitset_length() else {

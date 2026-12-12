@@ -7,8 +7,8 @@
 
 use bytes::Bytes;
 use par1_compress::Decompressor;
-use par1_format::metadata::{MetadataOptions, read_footer};
-use par1_format::page_header::{PageHeaderOptions, PageKind, read_page_header};
+use par1_format::metadata::{MetadataOptions, decode_footer};
+use par1_format::page_header::{PageHeaderOptions, PageKind, decode_page_header};
 use par1_format::types::CompressionCodec;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
@@ -47,7 +47,7 @@ fn parquet_pages(file: &Bytes) -> Option<Chunks> {
 /// The pages of a file as `par1` decompresses them, and the codecs it met;
 /// index and unknown pages are skipped as `parquet` skips them.
 fn par1_pages(file: &[u8]) -> Result<(Chunks, Vec<CompressionCodec>), String> {
-    let metadata = read_footer(file, &MetadataOptions::new()).map_err(|e| e.to_string())?;
+    let metadata = decode_footer(file, &MetadataOptions::new()).map_err(|e| e.to_string())?;
     let mut chunks = Vec::new();
     let mut codecs = Vec::new();
     for rg in 0..metadata.num_row_groups() {
@@ -65,8 +65,8 @@ fn par1_pages(file: &[u8]) -> Result<(Chunks, Vec<CompressionCodec>), String> {
             let mut rest = file.get(start..end).ok_or("chunk out of the file")?;
             let mut pages = Vec::new();
             while !rest.is_empty() {
-                let (header, header_len) =
-                    read_page_header(rest, &PageHeaderOptions::new()).map_err(|e| e.to_string())?;
+                let (header, header_len) = decode_page_header(rest, &PageHeaderOptions::new())
+                    .map_err(|e| e.to_string())?;
                 let body = rest
                     .get(header_len..header_len + header.compressed_size)
                     .ok_or("page body out of the chunk")?;

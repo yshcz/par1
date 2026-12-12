@@ -19,7 +19,7 @@ use par1_compat::{
 use par1_compress::{Compressor, Decompressor, MAX_PAGE_LEN, SegmentBuf};
 use par1_format::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use par1_format::metadata::ColumnChunkMetaData;
-use par1_format::page_header::{DataPageV1Header, write_data_page_v1_header};
+use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor as NativeSchemaDescriptor};
 use par1_format::types::{
     BrotliLevel, Compression, CompressionCodec, Encoding, EncodingMask, GzipLevel, ZstdLevel,
@@ -397,7 +397,7 @@ fn int64_header(len: usize, compressed_len: usize) -> Vec<u8> {
     };
 
     let mut out = Vec::new();
-    write_data_page_v1_header(&mut out, &header).unwrap();
+    encode_data_page_v1_header(&mut out, &header).unwrap();
     out
 }
 
@@ -494,7 +494,7 @@ fn read_with_parquet(codec: CompressionCodec, pages: &[(Vec<u8>, usize)]) -> Opt
             statistics: None,
         };
 
-        uncompressed += write_data_page_v1_header(&mut bytes, &header).unwrap() + len;
+        uncompressed += encode_data_page_v1_header(&mut bytes, &header).unwrap() + len;
         bytes.extend_from_slice(body);
         num_values += *len as i64;
     }

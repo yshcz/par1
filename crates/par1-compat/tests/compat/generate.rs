@@ -9,7 +9,7 @@ use par1_format::bloom_filter::Sbbf;
 use par1_format::metadata::{
     ColumnChunkMetaData, ColumnIndex, ColumnIndexBuilder, FileMetaData, KeyValue, LevelHistogram,
     OffsetIndex, OffsetIndexBuilder, PageEncodingStats, PageIndexes, ParquetMetaData,
-    RowGroupMetaData, SortingColumn, write_column_index, write_footer, write_offset_index,
+    RowGroupMetaData, SortingColumn, encode_column_index, encode_footer, encode_offset_index,
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
@@ -549,7 +549,7 @@ pub fn random_file(rng: &mut Rng) -> File {
         for (chunk, index) in rg.columns.iter_mut().zip(indexes) {
             if let Some(index) = index {
                 let start = out.len();
-                write_column_index(&mut out, index).unwrap();
+                encode_column_index(&mut out, index).unwrap();
                 chunk.column_index_offset = Some(start as i64);
                 chunk.column_index_length = Some((out.len() - start) as i32);
             }
@@ -559,13 +559,13 @@ pub fn random_file(rng: &mut Rng) -> File {
         for (chunk, index) in rg.columns.iter_mut().zip(indexes) {
             if let Some(index) = index {
                 let start = out.len();
-                write_offset_index(&mut out, index).unwrap();
+                encode_offset_index(&mut out, index).unwrap();
                 chunk.offset_index_offset = Some(start as i64);
                 chunk.offset_index_length = Some((out.len() - start) as i32);
             }
         }
     }
-    write_footer(&mut out, &file_metadata, &row_groups, rng.chance(60)).unwrap();
+    encode_footer(&mut out, &file_metadata, &row_groups, rng.chance(60)).unwrap();
 
     let mut metadata = ParquetMetaData::new(file_metadata, row_groups.into());
     if page_index {

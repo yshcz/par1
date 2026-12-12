@@ -24,10 +24,10 @@ use crate::page_header::tests::{
     COUNTS, ENCODINGS, SIZES, body, pq_encoding, reference_header, statistics,
 };
 use crate::page_header::{
-    DataPageV1Header, DataPageV2Header, DictionaryPageHeader, write_data_page_v1_header,
-    write_data_page_v2_header, write_dictionary_page_header,
+    DataPageV1Header, DataPageV2Header, DictionaryPageHeader, encode_data_page_v1_header,
+    encode_data_page_v2_header, encode_dictionary_page_header,
 };
-use crate::thrift::{ElementType, StructWriter, write_varint, write_zigzag};
+use crate::thrift::{ElementType, StructEncoder, encode_varint, encode_zigzag};
 
 const ALL: PageHeaderOptions = PageHeaderOptions::new().with_statistics(true);
 const SKIP: PageHeaderOptions = PageHeaderOptions::new();
@@ -98,8 +98,8 @@ fn as_dictionary(h: &PageHeader<'_>) -> DictionaryPageHeader {
 /// Reads `buf` with and without statistics, which must agree but for the
 /// statistics, and returns the header with them.
 fn read_both(buf: &[u8]) -> (PageHeader<'_>, usize) {
-    let (with, len) = read_page_header(buf, &ALL).unwrap_or_else(|e| panic!("{e}: {buf:?}"));
-    let (without, skipped_len) = read_page_header(buf, &SKIP).unwrap();
+    let (with, len) = decode_page_header(buf, &ALL).unwrap_or_else(|e| panic!("{e}: {buf:?}"));
+    let (without, skipped_len) = decode_page_header(buf, &SKIP).unwrap();
     assert_eq!(len, skipped_len);
     assert_eq!(without.statistics(), None);
     let mut stripped = with;
@@ -121,7 +121,7 @@ fn read_owned(buf: Vec<u8>) -> PageHeader<'static> {
 fn check_prefixes(header: &[u8]) {
     for end in 0..header.len() {
         for options in [ALL, SKIP] {
-            match read_page_header(&header[..end], &options) {
+            match decode_page_header(&header[..end], &options) {
                 Err(ParquetError::EOF(_)) => {}
                 other => panic!("prefix {end} of {header:?}: {other:?}"),
             }
@@ -143,19 +143,19 @@ fn read_written(header: &[u8]) -> PageHeader<'_> {
 
 fn round_trip_v1(h: &DataPageV1Header<'_>) {
     let mut out = Vec::new();
-    write_data_page_v1_header(&mut out, h).unwrap();
+    encode_data_page_v1_header(&mut out, h).unwrap();
     assert_eq!(as_v1(&read_written(&out)), *h, "{out:?}");
 }
 
 fn round_trip_v2(h: &DataPageV2Header<'_>) {
     let mut out = Vec::new();
-    write_data_page_v2_header(&mut out, h).unwrap();
+    encode_data_page_v2_header(&mut out, h).unwrap();
     assert_eq!(as_v2(&read_written(&out)), *h, "{out:?}");
 }
 
 fn round_trip_dictionary(h: &DictionaryPageHeader) {
     let mut out = Vec::new();
-    write_dictionary_page_header(&mut out, h).unwrap();
+    encode_dictionary_page_header(&mut out, h).unwrap();
     assert_eq!(as_dictionary(&read_written(&out)), *h, "{out:?}");
 }
 
@@ -653,23 +653,23 @@ fn reads_files_written_by_parquet() {
 }
 
 /// A hand-made `PageHeader` with the fields `fields` writes.
-fn hand(fields: impl FnOnce(&mut StructWriter<'_>)) -> Vec<u8> {
+fn hand(fields: impl FnOnce(&mut StructEncoder<'_>)) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut w = StructWriter::new(&mut out);
+    let mut w = StructEncoder::new(&mut out);
     fields(&mut w);
     w.end();
     out
 }
 
 /// The fields every page header starts with.
-fn fixed(w: &mut StructWriter<'_>, page_type: i32, uncompressed: i32, compressed: i32) {
+fn fixed(w: &mut StructEncoder<'_>, page_type: i32, uncompressed: i32, compressed: i32) {
     w.i32(1, page_type);
     w.i32(2, uncompressed);
     w.i32(3, compressed);
 }
 
 /// A `DataPageHeader` as field `id`.
-fn v1_struct(w: &mut StructWriter<'_>, id: i16, num_values: i32, encodings: [i32; 3]) {
+fn v1_struct(w: &mut StructEncoder<'_>, id: i16, num_values: i32, encodings: [i32; 3]) {
     let mut s = w.begin_struct(id);
     s.i32(1, num_values);
     s.i32(2, encodings[0]);
@@ -679,7 +679,7 @@ fn v1_struct(w: &mut StructWriter<'_>, id: i16, num_values: i32, encodings: [i32
 }
 
 /// A `DataPageHeaderV2` as field `id` with the six required fields.
-fn v2_struct(w: &mut StructWriter<'_>, id: i16, fields: [i32; 6]) {
+fn v2_struct(w: &mut StructEncoder<'_>, id: i16, fields: [i32; 6]) {
     let mut s = w.begin_struct(id);
     for (field, v) in (1..).zip(fields) {
         s.i32(field, v);
@@ -687,7 +687,7 @@ fn v2_struct(w: &mut StructWriter<'_>, id: i16, fields: [i32; 6]) {
     s.end();
 }
 
-fn dictionary_struct(w: &mut StructWriter<'_>, id: i16, num_values: i32, encoding: i32) {
+fn dictionary_struct(w: &mut StructEncoder<'_>, id: i16, num_values: i32, encoding: i32) {
     let mut s = w.begin_struct(id);
     s.i32(1, num_values);
     s.i32(2, encoding);
@@ -710,7 +710,7 @@ fn v2_page(sizes: [i32; 2], fields: [i32; 6]) -> Vec<u8> {
 
 /// The message of the `General` error both options return for `buf`.
 fn general(buf: &[u8]) -> String {
-    let message = |options| match read_page_header(buf, &options) {
+    let message = |options| match decode_page_header(buf, &options) {
         Err(ParquetError::General(m)) => m,
         other => panic!("{buf:?}: {other:?}"),
     };
@@ -721,7 +721,7 @@ fn general(buf: &[u8]) -> String {
 }
 
 fn is_eof(buf: &[u8], options: &PageHeaderOptions) -> bool {
-    matches!(read_page_header(buf, options), Err(ParquetError::EOF(_)))
+    matches!(decode_page_header(buf, options), Err(ParquetError::EOF(_)))
 }
 
 #[test]
@@ -871,11 +871,11 @@ fn missing_required_fields_are_errors() {
 
 #[test]
 fn the_page_specific_struct_matches_the_type() {
-    let v1 = |w: &mut StructWriter<'_>| v1_struct(w, 5, 1, [0, 3, 3]);
-    let index = |w: &mut StructWriter<'_>| w.empty_struct(6);
-    let dictionary = |w: &mut StructWriter<'_>| dictionary_struct(w, 7, 1, 0);
-    let v2 = |w: &mut StructWriter<'_>| v2_struct(w, 8, [1, 0, 1, 0, 0, 0]);
-    let structs: [&dyn Fn(&mut StructWriter<'_>); 4] = [&v1, &index, &dictionary, &v2];
+    let v1 = |w: &mut StructEncoder<'_>| v1_struct(w, 5, 1, [0, 3, 3]);
+    let index = |w: &mut StructEncoder<'_>| w.empty_struct(6);
+    let dictionary = |w: &mut StructEncoder<'_>| dictionary_struct(w, 7, 1, 0);
+    let v2 = |w: &mut StructEncoder<'_>| v2_struct(w, 8, [1, 0, 1, 0, 0, 0]);
+    let structs: [&dyn Fn(&mut StructEncoder<'_>); 4] = [&v1, &index, &dictionary, &v2];
     let names = [
         "data_page_header",
         "",
@@ -894,7 +894,7 @@ fn the_page_specific_struct_matches_the_type() {
             });
             let own = usize::try_from(page_type).ok().filter(|&t| t < 4);
             let own_bit = own.map_or(0, |t| 1 << t);
-            let result = read_page_header(&buf, &ALL);
+            let result = decode_page_header(&buf, &ALL);
             // A page the caller skips may carry any page-specific struct.
             let skipped = matches!(own, Some(1) | None);
             if skipped {
@@ -1148,9 +1148,9 @@ fn repeated_fields_are_errors() {
         stats.end();
         s.end();
     });
-    assert!(read_page_header(&buf, &SKIP).is_ok());
+    assert!(decode_page_header(&buf, &SKIP).is_ok());
     assert!(matches!(
-        read_page_header(&buf, &ALL),
+        decode_page_header(&buf, &ALL),
         Err(ParquetError::General(m)) if m.contains("twice")
     ));
 }
@@ -1162,10 +1162,10 @@ fn truncation_is_eof_and_corruption_is_not() {
     // more bytes could hold it.
     let mut huge_binary = vec![0x15, 0x00, 0x15, 0x08, 0x15, 0x08, 0x1c, 0x15, 0x02];
     huge_binary.extend([0x15, 0x00, 0x15, 0x06, 0x15, 0x06, 0x1c, 0x58]);
-    write_varint(&mut huge_binary, 1 << 40);
+    encode_varint(&mut huge_binary, 1 << 40);
     huge_binary.extend([0; 16]);
     let mut huge_list = vec![0x15, 0x00, 0x15, 0x08, 0x15, 0x08, 0x79, 0xf6];
-    write_varint(&mut huge_list, 1 << 40);
+    encode_varint(&mut huge_list, 1 << 40);
     huge_list.extend([0; 16]);
     for buf in [&huge_binary, &huge_list] {
         assert!(is_eof(buf, &ALL) && is_eof(buf, &SKIP), "{buf:?}");
@@ -1195,9 +1195,9 @@ fn truncation_is_eof_and_corruption_is_not() {
 /// anything else, nor change a header that read.
 fn check_prefix_closed(buf: &[u8]) {
     for options in [ALL, SKIP] {
-        let full = read_page_header(buf, &options);
+        let full = decode_page_header(buf, &options);
         for end in 0..buf.len() {
-            let part = read_page_header(&buf[..end], &options);
+            let part = decode_page_header(&buf[..end], &options);
             match (&part, &full) {
                 (Err(ParquetError::EOF(_)), Ok((_, len))) => assert!(end < *len),
                 (
@@ -1232,7 +1232,7 @@ fn corpus() -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     for mask in [0, 0x1ff, 0x0f0, 0x10f] {
         let mut buf = Vec::new();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut buf,
             &DataPageV1Header {
                 uncompressed_size: 1000,
@@ -1248,7 +1248,7 @@ fn corpus() -> Vec<Vec<u8>> {
         .unwrap();
         out.push(buf);
         let mut buf = Vec::new();
-        write_data_page_v2_header(
+        encode_data_page_v2_header(
             &mut buf,
             &DataPageV2Header {
                 uncompressed_size: 5000,
@@ -1268,7 +1268,7 @@ fn corpus() -> Vec<Vec<u8>> {
         out.push(buf);
     }
     let mut buf = Vec::new();
-    write_dictionary_page_header(
+    encode_dictionary_page_header(
         &mut buf,
         &DictionaryPageHeader {
             uncompressed_size: 1 << 20,
@@ -1304,7 +1304,7 @@ fn corrupted_headers_never_panic() {
             for v in changes {
                 buf[i] = v;
                 check_prefix_closed(&buf);
-                corrupted += usize::from(read_page_header(&buf, &ALL).is_err());
+                corrupted += usize::from(decode_page_header(&buf, &ALL).is_err());
             }
             buf[i] = original;
         }
@@ -1403,7 +1403,7 @@ fn negative_num_nulls_is_unknown() {
 }
 
 /// A Data Page v1 header whose statistics struct holds `statistics`, hand
-/// written: `StructWriter` cannot write a field id past `i16::MAX`.
+/// written: `StructEncoder` cannot write a field id past `i16::MAX`.
 fn v1_page_with_raw_statistics(statistics: &[u8]) -> Vec<u8> {
     // type 0, sizes 4 and 4, then field 5: num_values 1, encodings 0, 3, 3,
     // then field 5 of that, the statistics.
@@ -1419,14 +1419,14 @@ fn v1_page_with_raw_statistics(statistics: &[u8]) -> Vec<u8> {
 #[test]
 fn skipped_statistics_are_not_decoded() {
     let mut overflow = vec![0x06];
-    write_zigzag(&mut overflow, i64::from(i16::MAX));
+    encode_zigzag(&mut overflow, i64::from(i16::MAX));
     // null_count 1 with the long form of its id, then a field one past
     // `i16::MAX`.
     overflow.extend([0x02, 0x16, 0x02]);
     let mut twice = Vec::new();
     for _ in 0..2 {
         twice.push(0x06);
-        write_zigzag(&mut twice, 3);
+        encode_zigzag(&mut twice, 3);
         twice.push(0x02);
     }
     for (statistics, message) in [
@@ -1434,11 +1434,11 @@ fn skipped_statistics_are_not_decoded() {
         (twice, "a field occurs twice"),
     ] {
         let buf = v1_page_with_raw_statistics(&statistics);
-        let (h, len) = read_page_header(&buf, &SKIP).unwrap();
+        let (h, len) = decode_page_header(&buf, &SKIP).unwrap();
         assert_eq!(len, buf.len());
         assert_eq!(h.kind.num_values(), Some(1));
         assert_eq!(h.statistics(), None);
-        match read_page_header(&buf, &ALL) {
+        match decode_page_header(&buf, &ALL) {
             Err(ParquetError::General(m)) => assert!(m.contains(message), "{m}"),
             other => panic!("{other:?}"),
         }
@@ -1446,7 +1446,7 @@ fn skipped_statistics_are_not_decoded() {
     }
     // The same statistics, well formed, read when decoded.
     let mut ok = vec![0x06];
-    write_zigzag(&mut ok, 3);
+    encode_zigzag(&mut ok, 3);
     ok.push(0x02);
     let buf = v1_page_with_raw_statistics(&ok);
     let (h, _) = read_both(&buf);
@@ -1460,7 +1460,7 @@ fn huge_maps_are_eof_or_skipped() {
     for count in [1 << 40, u64::MAX >> 1, 1 << 20] {
         for types in [0x55, 0xcc, 0x77, 0x8d] {
             let mut map = Vec::new();
-            write_varint(&mut map, count);
+            encode_varint(&mut map, count);
             map.push(types);
             map.extend([0; 32]);
             let mut top = hand(|w| fixed(w, 2, 4, 4));
@@ -1470,7 +1470,7 @@ fn huge_maps_are_eof_or_skipped() {
             top.extend_from_slice(&map);
             // Field 20 of the statistics, a map.
             let mut stats = vec![0x0b];
-            write_zigzag(&mut stats, 20);
+            encode_zigzag(&mut stats, 20);
             stats.extend_from_slice(&map);
             let nested = v1_page_with_raw_statistics(&stats);
             for buf in [&top, &nested] {
@@ -1488,7 +1488,7 @@ fn huge_maps_are_eof_or_skipped() {
     top.pop();
     // Field 9: delta 2 from field 7.
     top.push(0x2b);
-    write_varint(&mut top, 1000);
+    encode_varint(&mut top, 1000);
     top.push(0xcc);
     top.extend([0; 2000]);
     top.push(0x00);
@@ -1502,12 +1502,12 @@ fn huge_maps_are_eof_or_skipped() {
 /// A field header with the long form of its id.
 fn long_field(out: &mut Vec<u8>, ty: FieldType, id: i16) {
     out.push(ty as u8);
-    write_zigzag(out, id.into());
+    encode_zigzag(out, id.into());
 }
 
 fn long_i32(out: &mut Vec<u8>, id: i16, v: i32) {
     long_field(out, FieldType::I32, id);
-    write_zigzag(out, v.into());
+    encode_zigzag(out, v.into());
 }
 
 /// Known fields whose ids are written in the long form, which writers may
@@ -1523,9 +1523,9 @@ fn known_fields_with_long_field_ids() {
     let long_statistics = |out: &mut Vec<u8>, id| {
         long_field(out, FieldType::Struct, id);
         long_field(out, FieldType::I64, 3);
-        write_zigzag(out, 5);
+        encode_zigzag(out, 5);
         long_field(out, FieldType::Binary, 5);
-        write_varint(out, 2);
+        encode_varint(out, 2);
         out.extend(b"zz");
         long_field(out, FieldType::BooleanTrue, 7);
         out.push(0x00);

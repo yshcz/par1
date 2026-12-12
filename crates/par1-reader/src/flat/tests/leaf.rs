@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use par1_compress::{Compressor, Decompressor};
 use par1_format::page_header::{
-    DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
+    DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
 };
 use par1_format::types::{Compression, CompressionCodec, Encoding};
 use par1_ir::bitmap::BitBufferBuilder;
@@ -17,11 +17,11 @@ use crate::value::fixed::{Fixed, Native};
 #[test]
 fn null_flat_leaf_counts_only_whole_page_skips() {
     use bytes::Bytes;
-    use par1_format::page_header::{DataPageV1Header, write_data_page_v1_header};
+    use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
 
     let mut chunk_bytes = Vec::new();
     for _ in 0..3 {
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut chunk_bytes,
             &DataPageV1Header {
                 uncompressed_size: 4,
@@ -73,7 +73,7 @@ fn null_flat_leaf_counts_only_whole_page_skips() {
 fn zero_copy_plain_views_multi_batch_and_nullable() {
     use par1_compress::{Compressor, Decompressor};
     use par1_format::page_header::{
-        DataPageV1Header, DataPageV2Header, write_data_page_v1_header, write_data_page_v2_header,
+        DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
     };
     use par1_format::types::{Compression, CompressionCodec};
 
@@ -140,7 +140,7 @@ fn zero_copy_plain_views_multi_batch_and_nullable() {
             .compress(&raw, &mut compressed)
             .unwrap();
         let mut chunk = Vec::new();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut chunk,
             &DataPageV1Header {
                 uncompressed_size: raw.len(),
@@ -219,7 +219,7 @@ fn zero_copy_plain_views_multi_batch_and_nullable() {
             .compress(&v2_raw, &mut v2_comp)
             .unwrap();
         let mut v2_chunk = Vec::new();
-        write_data_page_v2_header(
+        encode_data_page_v2_header(
             &mut v2_chunk,
             &DataPageV2Header {
                 uncompressed_size: def_rle.len() + v2_raw.len(),
@@ -280,7 +280,7 @@ fn make_v1_chunk(
         }
     }
     let mut chunk = Vec::new();
-    write_data_page_v1_header(
+    encode_data_page_v1_header(
         &mut chunk,
         &DataPageV1Header {
             uncompressed_size: raw_values.len(),
@@ -320,7 +320,7 @@ fn make_v2_nullable_chunk(
         }
     }
     let mut chunk = Vec::new();
-    write_data_page_v2_header(
+    encode_data_page_v2_header(
         &mut chunk,
         &DataPageV2Header {
             uncompressed_size: def_rle.len() + raw_values.len(),
@@ -1174,7 +1174,7 @@ fn multi_batch_selective_fixed_materialized_and_deferred_parsed() {
 
 #[test]
 fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_paths() {
-    use par1_format::page_header::{DictionaryPageHeader, write_dictionary_page_header};
+    use par1_format::page_header::{DictionaryPageHeader, encode_dictionary_page_header};
     use par1_kernel::levels::level_bit_width;
     use par1_kernel::rle::encode_levels;
 
@@ -1225,7 +1225,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
             None => compressed.extend_from_slice(&body),
         }
         let mut out = Vec::new();
-        write_data_page_v1_header(
+        encode_data_page_v1_header(
             &mut out,
             &DataPageV1Header {
                 uncompressed_size: body.len(),
@@ -1499,7 +1499,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
         let dict_vals = [10i32, 20, 30, 40];
         let dict_raw: Vec<u8> = dict_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut dict_chunk = Vec::new();
-        write_dictionary_page_header(
+        encode_dictionary_page_header(
             &mut dict_chunk,
             &DictionaryPageHeader {
                 uncompressed_size: dict_raw.len(),

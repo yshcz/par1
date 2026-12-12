@@ -9,7 +9,7 @@
 use std::io::Write;
 
 use crate::errors::{ParquetError, Result};
-use crate::thrift::{FieldHeader, FieldType, MAX_I32_LEN, Reader, StructWriter};
+use crate::thrift::{Decoder, FieldHeader, FieldType, MAX_I32_LEN, StructEncoder};
 
 /// The salt of the specification, one per word of a block.
 const SALT: [u32; 8] = [
@@ -164,8 +164,8 @@ impl BloomFilterHeader {
     /// the header it does not know are skipped; variants of its unions it
     /// does not know are an error. The bitset length is not checked here
     /// (see [`Self::bitset_length`]).
-    pub fn parse(bytes: &[u8]) -> Result<(Self, usize)> {
-        let mut r = Reader::new(bytes);
+    pub fn decode(bytes: &[u8]) -> Result<(Self, usize)> {
+        let mut r = Decoder::new(bytes);
         let (mut num_bytes, mut algorithm, mut hash, mut compression) = (None, None, None, None);
         let mut last = 0;
 
@@ -234,7 +234,7 @@ fn encode_header(header: &BloomFilterHeader, out: &mut Vec<u8>) {
         compression: BloomFilterCompression::UNCOMPRESSED,
     } = *header;
 
-    let mut w = StructWriter::new(out);
+    let mut w = StructEncoder::new(out);
     w.i32(1, num_bytes);
     for id in 2..=4 {
         let mut union = w.begin_struct(id);
@@ -249,7 +249,7 @@ const MAX_DEPTH: u8 = 32;
 
 /// The next field of a struct, or `None` at its end. A field header with
 /// type 0 is the stop only as the byte 0.
-fn next_field(r: &mut Reader<'_>, last: &mut i16) -> Result<Option<FieldHeader>> {
+fn next_field(r: &mut Decoder<'_>, last: &mut i16) -> Result<Option<FieldHeader>> {
     if let Some(&b) = r.as_slice().first()
         && b != 0
         && b & 0x0f == 0
@@ -267,7 +267,7 @@ fn invalid_type(ty: u8) -> ParquetError {
 }
 
 /// Reads a union whose only known variant is field 1, an empty struct.
-fn union(r: &mut Reader<'_>, name: &str) -> Result<()> {
+fn union(r: &mut Decoder<'_>, name: &str) -> Result<()> {
     let mut last = 0;
     let mut found = false;
     while let Some(f) = next_field(r, &mut last)? {
@@ -292,9 +292,9 @@ fn union(r: &mut Reader<'_>, name: &str) -> Result<()> {
 }
 
 /// Skips a value of the Thrift type `ty`; `element` if it is an element of
-/// a collection, where a bool takes a byte. Unlike [`Reader::skip`], the
+/// a collection, where a bool takes a byte. Unlike [`Decoder::skip`], the
 /// element type of an empty collection is not checked.
-fn skip(r: &mut Reader<'_>, ty: u8, element: bool, depth: u8) -> Result<()> {
+fn skip(r: &mut Decoder<'_>, ty: u8, element: bool, depth: u8) -> Result<()> {
     if depth >= MAX_DEPTH {
         return Err(ParquetError::General(
             "Bloom filter header is nested too deeply".to_owned(),
@@ -413,7 +413,7 @@ impl Sbbf {
 
     /// The filter of `bytes`, a header followed by exactly its bitset.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (header, start) = BloomFilterHeader::parse(bytes)?;
+        let (header, start) = BloomFilterHeader::decode(bytes)?;
         Self::from_header_and_bitset(&header, &bytes[start..])
     }
 
@@ -600,7 +600,7 @@ mod tests {
             let mut buf = Vec::new();
             encode_header(&BloomFilterHeader::new(num_bytes), &mut buf);
             assert!(buf.len() <= MAX_HEADER_LEN);
-            let (header, len) = BloomFilterHeader::parse(&buf).unwrap();
+            let (header, len) = BloomFilterHeader::decode(&buf).unwrap();
             assert_eq!((header.num_bytes, len), (num_bytes, buf.len()));
         }
 
@@ -775,7 +775,7 @@ mod tests {
                 assert_eq!(written(&ours), bytes);
                 assert!(inserted.iter().all(|&h| ours.check_hash(h)));
 
-                let (header, start) = BloomFilterHeader::parse(&bytes).unwrap();
+                let (header, start) = BloomFilterHeader::decode(&bytes).unwrap();
                 assert_eq!(header, ours.header());
                 assert_eq!(header.bitset_length().unwrap(), bytes.len() - start);
                 let from_parts = Sbbf::from_header_and_bitset(&header, &bytes[start..]).unwrap();
@@ -891,7 +891,7 @@ mod tests {
             0x00,
         ];
         assert_eq!(parse(&reordered).unwrap(), Sbbf::new_with_num_of_bytes(32));
-        let (header, len) = BloomFilterHeader::parse(&reordered).unwrap();
+        let (header, len) = BloomFilterHeader::decode(&reordered).unwrap();
         assert_eq!((header, len), (BloomFilterHeader::new(32), reordered.len()));
 
         let valid = [21, 64, 28, 28, 0, 0, 28, 28, 0, 0, 28, 28, 0, 0, 0];
@@ -899,7 +899,7 @@ mod tests {
 
         // Every truncation is an error
         for n in 0..valid.len() {
-            assert!(BloomFilterHeader::parse(&valid[..n]).is_err(), "{n}");
+            assert!(BloomFilterHeader::decode(&valid[..n]).is_err(), "{n}");
         }
 
         let invalid: &[&[u8]] = &[
@@ -945,7 +945,7 @@ mod tests {
         // Nesting beyond the depth limit
         let mut deep = vec![0x5c; 100];
         deep.extend([0; 101]);
-        assert!(BloomFilterHeader::parse(&deep).is_err());
+        assert!(BloomFilterHeader::decode(&deep).is_err());
     }
 
     #[test]

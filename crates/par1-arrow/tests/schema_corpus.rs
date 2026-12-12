@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use arrow_schema::Schema;
 use par1_arrow::schema::{ArrowSchemaOptions, parquet_to_arrow};
-use par1_format::metadata::{MetadataOptions, read_footer};
+use par1_format::metadata::{MetadataOptions, decode_footer};
 
 /// The environment variable naming the corpus directory.
 const CORPUS_VAR: &str = "PAR1_PARQUET_CORPUS";
@@ -155,7 +155,7 @@ fn ours(path: &Path) -> Result<Schemas, String> {
         .and_then(|_| file.read_exact(&mut footer))
         .map_err(|e| e.to_string())?;
     let metadata =
-        read_footer(&footer, &MetadataOptions::new()).map_err(|e| format!("footer: {e}"))?;
+        decode_footer(&footer, &MetadataOptions::new()).map_err(|e| format!("footer: {e}"))?;
     let file_metadata = &metadata.file_metadata;
     let convert = |kv| {
         parquet_to_arrow(

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::metadata::*;
 use crate::schema::{GroupType, PrimitiveType, Type as SchemaType};
 use crate::statistics::StatValue;
-use crate::thrift::{ElementType, FieldType, Reader};
+use crate::thrift::{Decoder, ElementType, FieldType};
 use crate::types::{LogicalType, Repetition, TimeUnit, Type as PhysicalType};
 
 #[derive(Debug, Clone)]
@@ -24,7 +24,7 @@ pub(super) enum V {
     Uuid([u8; 16]),
 }
 
-pub(super) fn parse_struct(r: &mut Reader<'_>) -> Vec<(i16, V)> {
+pub(super) fn parse_struct(r: &mut Decoder<'_>) -> Vec<(i16, V)> {
     let mut fields = Vec::new();
     let mut last = 0;
     while let Some(f) = r.next_field(&mut last).unwrap() {
@@ -45,7 +45,7 @@ pub(super) fn parse_struct(r: &mut Reader<'_>) -> Vec<(i16, V)> {
     fields
 }
 
-pub(super) fn parse_elem(r: &mut Reader<'_>, elem: ElementType) -> V {
+pub(super) fn parse_elem(r: &mut Decoder<'_>, elem: ElementType) -> V {
     match elem {
         ElementType::Bool => V::Bool(r.bool().unwrap()),
         ElementType::Byte => V::Byte(r.i8().unwrap()),
@@ -64,7 +64,7 @@ pub(super) fn parse_elem(r: &mut Reader<'_>, elem: ElementType) -> V {
 }
 
 pub(super) fn parse(bytes: &[u8]) -> Vec<(i16, V)> {
-    let mut r = Reader::new(bytes);
+    let mut r = Decoder::new(bytes);
     let fields = parse_struct(&mut r);
     assert_eq!(r.remaining(), 0);
     fields
@@ -318,11 +318,11 @@ pub(super) fn small_file() -> (FileMetaData, Vec<RowGroupMetaData>) {
 pub(super) fn small_tree() -> (ParquetMetaData, Vec<(i16, V)>) {
     let (metadata, row_groups) = small_file();
     let mut bytes = Vec::new();
-    write_file_metadata(&mut bytes, &metadata, &row_groups, true).unwrap();
-    let md = read_file_metadata(&bytes, &MetadataOptions::new()).unwrap();
+    encode_file_metadata(&mut bytes, &metadata, &row_groups, true).unwrap();
+    let md = decode_file_metadata(&bytes, &MetadataOptions::new()).unwrap();
     (md, parse(&bytes))
 }
 
 pub(super) fn decode_tree(tree: &[(i16, V)]) -> Result<ParquetMetaData> {
-    read_file_metadata(&emit(tree, Quirks::default()), &MetadataOptions::new())
+    decode_file_metadata(&emit(tree, Quirks::default()), &MetadataOptions::new())
 }
