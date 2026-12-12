@@ -351,6 +351,16 @@ impl SizeStatisticsTable {
     }
 }
 
+/// Snapshot of pool lengths used to roll back a partially decoded column chunk
+/// before running the slow fallback decoder.
+#[derive(Clone, Copy)]
+pub(super) struct PoolsCheckpoint {
+    encoding_stats_len: usize,
+    encoding_stats_overflow_len: usize,
+    histograms_len: usize,
+    histograms_overflow_len: usize,
+}
+
 /// Optional per-row-group pools kept disjoint from `columns` so decoders hold
 /// `&mut ColumnChunkCore` and `&mut RowGroupPools` without aliasing.
 #[derive(Debug, Clone, Default)]
@@ -363,6 +373,51 @@ pub(super) struct RowGroupPools {
 }
 
 impl RowGroupPools {
+    #[inline(always)]
+    pub(super) fn checkpoint(&self) -> PoolsCheckpoint {
+        let (histograms_len, histograms_overflow_len) = match &self.size_stats {
+            Some(t) => (t.histograms.len(), t.overflow.len()),
+            None => (0, 0),
+        };
+        PoolsCheckpoint {
+            encoding_stats_len: self.encoding_stats.len(),
+            encoding_stats_overflow_len: self.encoding_stats_overflow.len(),
+            histograms_len,
+            histograms_overflow_len,
+        }
+    }
+
+    #[cold]
+    pub(super) fn rollback(&mut self, index: usize, cp: PoolsCheckpoint) {
+        self.encoding_stats.truncate(cp.encoding_stats_len);
+        self.encoding_stats_overflow
+            .truncate(cp.encoding_stats_overflow_len);
+        if let Some(stats) = &mut self.statistics
+            && index < stats.values.len()
+        {
+            stats.set(index, None);
+        }
+        if let Some(size) = &mut self.size_stats {
+            size.histograms.truncate(cp.histograms_len);
+            size.overflow.truncate(cp.histograms_overflow_len);
+            if index < size.unencoded_bytes.len() {
+                size.unencoded_bytes[index] = 0;
+            }
+            if index < size.rep_ranges.len() {
+                size.rep_ranges[index] = PoolRange::default();
+            }
+            if index < size.def_ranges.len() {
+                size.def_ranges[index] = PoolRange::default();
+            }
+        }
+        if !self.file_paths.is_empty() {
+            let pos = self.file_paths.partition_point(|&(c, _)| c < index);
+            if self.file_paths.get(pos).is_some_and(|&(c, _)| c == index) {
+                self.file_paths.remove(pos);
+            }
+        }
+    }
+
     #[inline(always)]
     pub(super) fn statistics_column_mut(&mut self, total_cols: usize) -> &mut StatisticsColumn {
         self.statistics
@@ -485,6 +540,29 @@ impl RowGroupPools {
     }
 
     #[inline]
+    pub(super) fn size_stats_mut(&mut self) -> &mut SizeStatisticsTable {
+        self.size_stats.get_or_insert_default()
+    }
+
+    #[inline]
+    pub(super) fn finish_histogram(
+        &mut self,
+        core: &mut ColumnChunkCore,
+        is_rep: bool,
+        index: usize,
+        start: usize,
+        len: usize,
+    ) {
+        let table = self.size_stats.get_or_insert_default();
+        table.set_hist_range(is_rep, index, start, len);
+        core.flags |= if is_rep {
+            FLAG_HAS_REP_HIST
+        } else {
+            FLAG_HAS_DEF_HIST
+        };
+    }
+
+    #[inline]
     pub(super) fn clear_histogram(core: &mut ColumnChunkCore, is_rep: bool) {
         core.flags &= !if is_rep {
             FLAG_HAS_REP_HIST
@@ -599,6 +677,13 @@ impl RowGroupMetaData {
             columns: Vec::with_capacity(num_columns),
             ..Self::default()
         }
+    }
+
+    /// Direct mutable access to the column array and side pools for in-place
+    /// decoding in `metadata::decode::row_group`.
+    #[inline]
+    pub(super) fn decode_parts_mut(&mut self) -> (&mut Vec<ColumnChunkCore>, &mut RowGroupPools) {
+        (&mut self.columns, &mut self.pools)
     }
 
     /// The total uncompressed size of the chunks.
@@ -1598,6 +1683,58 @@ mod tests {
             assert!(rg.column(0).statistics().is_none());
         }
         assert_eq!(live_bytes(), base, "heap StatisticsColumn leaked bytes");
+    }
+
+    #[test]
+    fn pools_rollback_restores_state_without_leaking() {
+        let base = live_bytes();
+        {
+            let long_val = vec![b'x'; 128];
+            let heap_stats = Statistics::new(Some(StatValue::new(&long_val)), None);
+            let mut rg = RowGroupMetaData::from_columns([
+                ColumnChunkMetaData::default(),
+                ColumnChunkMetaData::default(),
+            ]);
+            rg.column_mut(0)
+                .set_encoding_stats(Some(&[sample_encoding_stat(1)]));
+            rg.column_mut(0).set_file_path(Some("kept.parquet".into()));
+            rg.column_mut(0)
+                .set_repetition_level_histogram(Some(&[10, 20]));
+
+            let cp = rg.pools.checkpoint();
+            rg.column_mut(1)
+                .set_encoding_stats(Some(&[sample_encoding_stat(2), sample_encoding_stat(3)]));
+            rg.column_mut(1).set_statistics(Some(heap_stats));
+            rg.column_mut(1)
+                .set_file_path(Some("rolled_back.parquet".into()));
+            rg.column_mut(1)
+                .set_unencoded_byte_array_data_bytes(Some(999));
+            rg.column_mut(1)
+                .set_repetition_level_histogram(Some(&[1, 2, 3]));
+            rg.column_mut(1)
+                .set_definition_level_histogram(Some(&[4, 5]));
+
+            rg.pools.rollback(1, cp);
+            rg.columns[1] = ColumnChunkCore::default();
+
+            assert_eq!(rg.pools.encoding_stats.len(), 1);
+            assert_eq!(
+                rg.column(0).encoding_stats(),
+                Some(&[sample_encoding_stat(1)][..])
+            );
+            assert_eq!(rg.column(0).file_path(), Some("kept.parquet"));
+            assert_eq!(
+                rg.column(0).repetition_level_histogram(),
+                Some(&[10, 20][..])
+            );
+            assert_eq!(rg.column(1).encoding_stats(), None);
+            assert_eq!(rg.column(1).statistics(), None);
+            assert_eq!(rg.column(1).file_path(), None);
+            assert_eq!(rg.column(1).unencoded_byte_array_data_bytes(), None);
+            assert_eq!(rg.column(1).repetition_level_histogram(), None);
+            assert_eq!(rg.column(1).definition_level_histogram(), None);
+        }
+        assert_eq!(live_bytes(), base, "rollback leaked bytes");
     }
 
     #[test]

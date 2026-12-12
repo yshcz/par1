@@ -1,20 +1,48 @@
-//! Row groups and their column chunks.
+//! Row groups and their column chunks, decoded straight into the
+//! structure-of-arrays pools of [`RowGroupMetaData`].
 
 use std::sync::Arc;
 
 use super::{
-    DecodeResult, ErrorKind, Fields, MetadataOptions, capacity, footer_error, invalid,
-    read_i64_list, read_list, require,
+    DecodeResult, ErrorKind, Fields, MetadataOptions, capacity, footer_error, invalid, read_list,
+    require,
 };
 use crate::errors::Result;
-use crate::metadata::{
-    ColumnChunkMetaData, ColumnIndex, LevelHistogram, PageEncodingStats, RowGroupMetaData,
-    SortingColumn,
+use crate::metadata::row_group::{
+    ColumnChunkCore, FLAG_BLOOM_LENGTH, FLAG_BLOOM_OFFSET, FLAG_COLUMN_INDEX_LENGTH,
+    FLAG_COLUMN_INDEX_OFFSET, FLAG_DICT_PAGE_OFFSET, FLAG_INDEX_PAGE_OFFSET,
+    FLAG_OFFSET_INDEX_LENGTH, FLAG_OFFSET_INDEX_OFFSET, RowGroupPools,
 };
+use crate::metadata::{ColumnIndex, PageEncodingStats, RowGroupMetaData, SortingColumn};
 use crate::schema::{ColumnDescriptor, SchemaDescriptor};
 use crate::statistics::{MinMaxEncoding, StatValue, Statistics, fixed_width};
 use crate::thrift::{Decoder, ElementType, FieldType, ThriftError};
 use crate::types::{CompressionCodec, Encoding, EncodingMask, PageType, Type};
+
+/// Wire mask and expected bytes for a 7-byte `PageEncodingStats` struct
+/// (`0x15 <u7> 0x15 <u7> 0x15 <u7> 0x00`) inside an 8-byte little-endian load.
+const PES_COMPACT_MASK: u64 = 0x00ff_80ff_80ff_80ff;
+const PES_COMPACT_TAG: u64 = 0x0000_0015_0015_0015;
+
+/// Per-leaf fields needed while decoding column chunks, packed contiguously
+/// across row groups to avoid repeated `Arc` pointer chasing on wide schemas.
+#[derive(Clone, Copy)]
+struct LeafSpec {
+    physical: Type,
+    max_rep: i16,
+    max_def: i16,
+}
+
+impl LeafSpec {
+    #[inline]
+    fn from_descriptor(leaf: &ColumnDescriptor) -> Self {
+        Self {
+            physical: leaf.physical_type(),
+            max_rep: leaf.max_rep_level(),
+            max_def: leaf.max_def_level(),
+        }
+    }
+}
 
 /// `ColumnChunk`: `file_offset` (2), `meta_data` (1 + 7 required fields of
 /// 2 bytes + a stop byte, the `encodings` list header included) and a stop.
@@ -36,23 +64,38 @@ pub(super) fn read_row_groups(
         .list_header()
         .and_then(|h| h.expect(ElementType::Struct))
         .map_err(footer_error)?;
+
     let leaves = schema.columns();
+
     let min_len = leaves
         .len()
         .saturating_mul(MIN_COLUMN_CHUNK_LEN)
         .saturating_add(MIN_ROW_GROUP_LEN);
-    let mut row_groups = Vec::with_capacity(capacity(len, r.remaining(), min_len));
+
+    let cap = capacity(len, r.remaining(), min_len);
+
+    let specs = (cap > 1 && !leaves.is_empty()).then(|| {
+        leaves
+            .iter()
+            .map(|leaf| LeafSpec::from_descriptor(leaf))
+            .collect::<Vec<_>>()
+    });
+
+    let mut row_groups = Vec::with_capacity(cap);
+
     for i in 0..len {
-        let row_group = read_row_group(r, leaves, options)
+        let row_group = read_row_group(r, leaves, specs.as_deref(), options)
             .map_err(|e| e.into_parquet(format_args!("Parquet footer: row group {i}")))?;
         row_groups.push(row_group);
     }
+
     Ok(row_groups)
 }
 
 fn read_row_group(
     r: &mut Decoder<'_>,
     leaves: &[Arc<ColumnDescriptor>],
+    specs: Option<&[LeafSpec]>,
     options: &MetadataOptions,
 ) -> DecodeResult<RowGroupMetaData> {
     const REQUIRED: [&str; 3] = [
@@ -66,7 +109,7 @@ fn read_row_group(
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
             (1, FieldType::List) => {
-                rg.set_columns(read_column_chunks(r, leaves, options)?);
+                read_column_chunks(r, &mut rg, leaves, specs, options)?;
                 seen |= 1;
             }
             (2, FieldType::I64) => {
@@ -129,53 +172,188 @@ fn read_sorting_column(r: &mut Decoder<'_>) -> DecodeResult<SortingColumn> {
     Ok(c)
 }
 
-/// Reads the `columns` list of a row group: one chunk per leaf.
+/// Reads the `columns` list of a row group straight into `rg`'s SoA storage:
+/// one chunk per leaf.
 fn read_column_chunks(
     r: &mut Decoder<'_>,
+    rg: &mut RowGroupMetaData,
     leaves: &[Arc<ColumnDescriptor>],
+    specs: Option<&[LeafSpec]>,
     options: &MetadataOptions,
-) -> DecodeResult<Vec<ColumnChunkMetaData>> {
-    let len = r.list_header()?.expect(ElementType::Struct)?;
+) -> DecodeResult<()> {
+    let mut dec = r.clone();
+    let len = dec.list_header()?.expect(ElementType::Struct)?;
     if len != leaves.len() {
+        *r = dec;
         return Err(ErrorKind::ColumnCount {
             schema: leaves.len(),
             row_group: len,
         }
         .into());
     }
-    let mut columns = Vec::with_capacity(capacity(len, r.remaining(), MIN_COLUMN_CHUNK_LEN));
-    for (i, leaf) in leaves.iter().enumerate() {
-        let chunk = read_column_chunk(r, leaf, options).map_err(|e| e.in_column(i))?;
-        columns.push(chunk);
+    let cap = capacity(len, dec.remaining(), MIN_COLUMN_CHUNK_LEN);
+    let (columns, pools) = rg.decode_parts_mut();
+    if cap == len {
+        // `ColumnChunkCore::default()` is all zeros, so `vec![default; len]`
+        // uses `alloc_zeroed` and removes per-column capacity checks and
+        // default-struct copies in the hot loop.
+        *columns = vec![ColumnChunkCore::default(); len];
+        for (i, core) in columns.iter_mut().enumerate() {
+            let spec = match specs {
+                Some(specs) => specs[i],
+                None => LeafSpec::from_descriptor(&leaves[i]),
+            };
+            if let Err(e) = read_column_chunk(&mut dec, core, pools, i, len, spec, options) {
+                *r = dec;
+                return Err(e.in_column(i));
+            }
+        }
+    } else {
+        // Malformed/truncated footer: bound pre-allocation by remaining bytes.
+        *columns = Vec::with_capacity(cap);
+        for i in 0..len {
+            let spec = match specs {
+                Some(specs) => specs[i],
+                None => LeafSpec::from_descriptor(&leaves[i]),
+            };
+            columns.push(ColumnChunkCore::default());
+            let core = columns.last_mut().expect("just pushed");
+            if let Err(e) = read_column_chunk(&mut dec, core, pools, i, cap, spec, options) {
+                *r = dec;
+                return Err(e.in_column(i));
+            }
+        }
     }
-    Ok(columns)
+    *r = dec;
+    Ok(())
 }
 
-/// Decodes a `ColumnChunk` of the column `leaf`. A missing `file_offset`
-/// (deprecated) reads as 0.
+/// Decodes a `ColumnChunk` of column `index` (`spec`) directly into `core` and
+/// `pools`. A missing `file_offset` (deprecated) reads as 0.
 ///
-/// Each chunk decodes on its own from its bytes and leaf: a lazy reader can
-/// record the byte range of each chunk (skipping it) and decode it later.
+/// The fast path reads canonical ascending short-delta fields in straight-line
+/// order (so required fields are guaranteed present and duplicates cannot
+/// occur). Any unexpected header, out-of-order field, unknown field, or decode
+/// error rewinds both the decoder and pools and runs the general [`Fields`]
+/// decoder for exact handling.
+#[inline]
 fn read_column_chunk(
     r: &mut Decoder<'_>,
-    leaf: &ColumnDescriptor,
+    core: &mut ColumnChunkCore,
+    pools: &mut RowGroupPools,
+    index: usize,
+    total_cols: usize,
+    spec: LeafSpec,
     options: &MetadataOptions,
-) -> DecodeResult<ColumnChunkMetaData> {
-    let mut c = ColumnChunkMetaData::default();
+) -> DecodeResult<()> {
+    let saved = r.clone();
+    let cp = pools.checkpoint();
+    if read_column_chunk_fast(r, core, pools, index, total_cols, spec, options).is_some() {
+        return Ok(());
+    }
+    *core = ColumnChunkCore::default();
+    pools.rollback(index, cp);
+    *r = saved;
+    read_column_chunk_slow(r, core, pools, index, total_cols, spec, options)
+}
+
+#[inline(always)]
+fn read_column_chunk_fast(
+    r: &mut Decoder<'_>,
+    core: &mut ColumnChunkCore,
+    pools: &mut RowGroupPools,
+    index: usize,
+    total_cols: usize,
+    spec: LeafSpec,
+    options: &MetadataOptions,
+) -> Option<()> {
+    let mut b = r.byte_opt()?;
+    let mut last = 0u8;
+    // Field 2: file_offset (i64, usually 0).
+    if b == 0x26 {
+        core.file_offset = r.i64_opt()?;
+        last = 2;
+        b = r.byte_opt()?;
+    }
+    // Field 3: meta_data (required struct).
+    if b != ((3 - last) << 4) | 0x0c {
+        return None;
+    }
+    read_column_meta_data_fast(r, core, pools, index, total_cols, spec, options)?;
+    b = r.byte_opt()?;
+    if b == 0 {
+        return Some(());
+    }
+    last = 3;
+    // Field 4: offset_index_offset (i64).
+    if b == 0x16 {
+        core.offset_index_offset = r.i64_opt()?;
+        core.flags |= FLAG_OFFSET_INDEX_OFFSET;
+        last = 4;
+        b = r.byte_opt()?;
+    }
+    // Field 5: offset_index_length (i32).
+    if b == ((5 - last) << 4) | 5 {
+        core.offset_index_length = r.i32_opt()?;
+        core.flags |= FLAG_OFFSET_INDEX_LENGTH;
+        last = 5;
+        b = r.byte_opt()?;
+    }
+    // Field 6: column_index_offset (i64).
+    if b == ((6 - last) << 4) | 6 {
+        core.column_index_offset = r.i64_opt()?;
+        core.flags |= FLAG_COLUMN_INDEX_OFFSET;
+        last = 6;
+        b = r.byte_opt()?;
+    }
+    // Field 7: column_index_length (i32).
+    if b == ((7 - last) << 4) | 5 {
+        core.column_index_length = r.i32_opt()?;
+        core.flags |= FLAG_COLUMN_INDEX_LENGTH;
+        b = r.byte_opt()?;
+    }
+    (b == 0).then_some(())
+}
+
+#[cold]
+#[inline(never)]
+fn read_column_chunk_slow(
+    r: &mut Decoder<'_>,
+    core: &mut ColumnChunkCore,
+    pools: &mut RowGroupPools,
+    index: usize,
+    total_cols: usize,
+    spec: LeafSpec,
+    options: &MetadataOptions,
+) -> DecodeResult<()> {
     let mut has_meta_data = false;
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::Binary) => c.file_path = Some(r.string()?.to_owned()),
-            (2, FieldType::I64) => c.file_offset = r.i64()?,
+            (1, FieldType::Binary) => {
+                pools.set_file_path(core, index, Some(r.string()?.to_owned()));
+            }
+            (2, FieldType::I64) => core.file_offset = r.i64()?,
             (3, FieldType::Struct) => {
-                read_column_meta_data(r, &mut c, leaf, options)?;
+                read_column_meta_data(r, core, pools, index, total_cols, spec, options)?;
                 has_meta_data = true;
             }
-            (4, FieldType::I64) => c.offset_index_offset = Some(r.i64()?),
-            (5, FieldType::I32) => c.offset_index_length = Some(r.i32()?),
-            (6, FieldType::I64) => c.column_index_offset = Some(r.i64()?),
-            (7, FieldType::I32) => c.column_index_length = Some(r.i32()?),
+            (4, FieldType::I64) => {
+                core.offset_index_offset = r.i64()?;
+                core.flags |= FLAG_OFFSET_INDEX_OFFSET;
+            }
+            (5, FieldType::I32) => {
+                core.offset_index_length = r.i32()?;
+                core.flags |= FLAG_OFFSET_INDEX_LENGTH;
+            }
+            (6, FieldType::I64) => {
+                core.column_index_offset = r.i64()?;
+                core.flags |= FLAG_COLUMN_INDEX_OFFSET;
+            }
+            (7, FieldType::I32) => {
+                core.column_index_length = r.i32()?;
+                core.flags |= FLAG_COLUMN_INDEX_LENGTH;
+            }
             (8 | 9, _) => {
                 return Err(ErrorKind::Nyi("encrypted column chunks are not supported").into());
             }
@@ -185,25 +363,147 @@ fn read_column_chunk(
     if !has_meta_data {
         return Err(ThriftError::MissingField("ColumnChunk.meta_data").into());
     }
-    Ok(c)
+    Ok(())
 }
 
+const COL_META_REQUIRED: [&str; 7] = [
+    "ColumnMetaData.type",
+    "ColumnMetaData.encodings",
+    "ColumnMetaData.codec",
+    "ColumnMetaData.num_values",
+    "ColumnMetaData.total_uncompressed_size",
+    "ColumnMetaData.total_compressed_size",
+    "ColumnMetaData.data_page_offset",
+];
+
+#[inline(always)]
+fn read_column_meta_data_fast(
+    r: &mut Decoder<'_>,
+    core: &mut ColumnChunkCore,
+    pools: &mut RowGroupPools,
+    index: usize,
+    total_cols: usize,
+    spec: LeafSpec,
+    options: &MetadataOptions,
+) -> Option<()> {
+    // Field 1: type (required i32).
+    if r.byte_opt()? != 0x15 || r.i32_opt()? != i32::from(spec.physical) {
+        return None;
+    }
+    // Field 2: encodings (required list<i32>).
+    if r.byte_opt()? != 0x19 {
+        return None;
+    }
+    core.encodings = read_encodings_fast(r)?;
+    // Field 3: path_in_schema (optional list<binary>), followed by Field 4: codec (required i32).
+    let mut b = r.byte_opt()?;
+    if b == 0x19 {
+        r.skip_binary_list().ok()?;
+        if r.byte_opt()? != 0x15 {
+            return None;
+        }
+    } else if b != 0x25 {
+        return None;
+    }
+    core.compression = CompressionCodec::from_code(r.i32_opt()?)?;
+    // Field 5: num_values (required i64).
+    if r.byte_opt()? != 0x16 {
+        return None;
+    }
+    core.num_values = r.i64_opt()?;
+    // Field 6: total_uncompressed_size (required i64).
+    if r.byte_opt()? != 0x16 {
+        return None;
+    }
+    core.total_uncompressed_size = r.i64_opt()?;
+    // Field 7: total_compressed_size (required i64).
+    if r.byte_opt()? != 0x16 {
+        return None;
+    }
+    core.total_compressed_size = r.i64_opt()?;
+    // Field 9: data_page_offset (required i64; field 8 key_value_metadata absent).
+    if r.byte_opt()? != 0x26 {
+        return None;
+    }
+    core.data_page_offset = r.i64_opt()?;
+
+    b = r.byte_opt()?;
+    if b == 0 {
+        return Some(());
+    }
+    let mut last = 9u8;
+    // Field 10: index_page_offset (i64).
+    if b == 0x16 {
+        core.index_page_offset = r.i64_opt()?;
+        core.flags |= FLAG_INDEX_PAGE_OFFSET;
+        last = 10;
+        b = r.byte_opt()?;
+    }
+    // Field 11: dictionary_page_offset (i64).
+    if b == ((11 - last) << 4) | 6 {
+        core.dictionary_page_offset = r.i64_opt()?;
+        core.flags |= FLAG_DICT_PAGE_OFFSET;
+        last = 11;
+        b = r.byte_opt()?;
+    }
+    // Field 12: statistics (struct).
+    if b == ((12 - last) << 4) | 0x0c {
+        if options.skip_statistics {
+            skip_statistics_fast(r)?;
+        } else {
+            read_statistics_fast_into(r, pools, index, total_cols, spec.physical)?;
+        }
+        last = 12;
+        b = r.byte_opt()?;
+    }
+    // Field 13: encoding_stats (list<PageEncodingStats>).
+    if b == ((13 - last) << 4) | 9 {
+        if options.skip_encoding_stats {
+            skip_encoding_stats_fast(r)?;
+        } else {
+            read_encoding_stats_into(r, core, pools, total_cols).ok()?;
+        }
+        last = 13;
+        b = r.byte_opt()?;
+    }
+    // Field 14: bloom_filter_offset (i64).
+    if b == ((14 - last) << 4) | 6 {
+        core.bloom_filter_offset = r.i64_opt()?;
+        core.flags |= FLAG_BLOOM_OFFSET;
+        last = 14;
+        b = r.byte_opt()?;
+    }
+    // Field 15: bloom_filter_length (i32).
+    if b == ((15 - last) << 4) | 5 {
+        core.bloom_filter_length = r.i32_opt()?;
+        core.flags |= FLAG_BLOOM_LENGTH;
+        last = 15;
+        b = r.byte_opt()?;
+    }
+    // Field 16: size_statistics (struct).
+    if b == ((16 - last) << 4) | 0x0c {
+        if options.skip_size_statistics {
+            skip_size_statistics_fast(r)?;
+        } else {
+            read_size_statistics_fast_into(r, core, pools, index, total_cols, spec)?;
+        }
+        b = r.byte_opt()?;
+    }
+    (b == 0).then_some(())
+}
+
+#[cold]
+#[inline(never)]
 fn read_column_meta_data(
     r: &mut Decoder<'_>,
-    c: &mut ColumnChunkMetaData,
-    leaf: &ColumnDescriptor,
+    core: &mut ColumnChunkCore,
+    pools: &mut RowGroupPools,
+    index: usize,
+    total_cols: usize,
+    spec: LeafSpec,
     options: &MetadataOptions,
 ) -> DecodeResult<()> {
-    const REQUIRED: [&str; 7] = [
-        "ColumnMetaData.type",
-        "ColumnMetaData.encodings",
-        "ColumnMetaData.codec",
-        "ColumnMetaData.num_values",
-        "ColumnMetaData.total_uncompressed_size",
-        "ColumnMetaData.total_compressed_size",
-        "ColumnMetaData.data_page_offset",
-    ];
-    let physical = leaf.physical_type();
+    let physical = spec.physical;
     let mut seen = 0;
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
@@ -215,53 +515,94 @@ fn read_column_meta_data(
                 seen |= 1;
             }
             (2, FieldType::List) => {
-                c.encodings = read_encodings(r)?;
+                core.encodings = read_encodings(r)?;
                 seen |= 2;
             }
             (4, FieldType::I32) => {
-                c.compression = compression(r.i32()?)?;
+                core.compression = compression(r.i32()?)?;
                 seen |= 4;
             }
             (5, FieldType::I64) => {
-                c.num_values = r.i64()?;
+                core.num_values = r.i64()?;
                 seen |= 8;
             }
             (6, FieldType::I64) => {
-                c.total_uncompressed_size = r.i64()?;
+                core.total_uncompressed_size = r.i64()?;
                 seen |= 16;
             }
             (7, FieldType::I64) => {
-                c.total_compressed_size = r.i64()?;
+                core.total_compressed_size = r.i64()?;
                 seen |= 32;
             }
             (9, FieldType::I64) => {
-                c.data_page_offset = r.i64()?;
+                core.data_page_offset = r.i64()?;
                 seen |= 64;
             }
-            (10, FieldType::I64) => c.index_page_offset = Some(r.i64()?),
-            (11, FieldType::I64) => c.dictionary_page_offset = Some(r.i64()?),
+            (10, FieldType::I64) => {
+                core.index_page_offset = r.i64()?;
+                core.flags |= FLAG_INDEX_PAGE_OFFSET;
+            }
+            (11, FieldType::I64) => {
+                core.dictionary_page_offset = r.i64()?;
+                core.flags |= FLAG_DICT_PAGE_OFFSET;
+            }
             (12, FieldType::Struct) if !options.skip_statistics => {
-                c.statistics = Some(read_statistics(r, physical)?);
+                let stats = read_statistics(r, physical)?;
+                pools.set_statistics(index, total_cols, Some(stats));
             }
             (13, FieldType::List) if !options.skip_encoding_stats => {
-                c.encoding_stats = read_encoding_stats(r)?;
+                read_encoding_stats_into(r, core, pools, total_cols)?;
             }
-            (14, FieldType::I64) => c.bloom_filter_offset = Some(r.i64()?),
-            (15, FieldType::I32) => c.bloom_filter_length = Some(r.i32()?),
+            (14, FieldType::I64) => {
+                core.bloom_filter_offset = r.i64()?;
+                core.flags |= FLAG_BLOOM_OFFSET;
+            }
+            (15, FieldType::I32) => {
+                core.bloom_filter_length = r.i32()?;
+                core.flags |= FLAG_BLOOM_LENGTH;
+            }
             (16, FieldType::Struct) if !options.skip_size_statistics => {
-                read_size_statistics(r, c, leaf)?;
+                read_size_statistics_into(r, core, pools, index, total_cols, spec)?;
             }
             _ => r.skip(f.ty)?,
         }
     }
-    require(seen, &REQUIRED)
+    require(seen, &COL_META_REQUIRED)
 }
 
+#[inline]
 fn compression(code: i32) -> DecodeResult<CompressionCodec> {
     CompressionCodec::from_code(code).ok_or_else(|| invalid("unknown compression codec"))
 }
 
+/// Fast path for a short `list<i32>` of single-byte encoding codes.
+#[inline(always)]
+fn read_encodings_fast(r: &mut Decoder<'_>) -> Option<EncodingMask> {
+    let b = r.byte_opt()?;
+    if b == 0x00 || b == 0x05 {
+        return Some(EncodingMask::default());
+    }
+    let short = b >> 4;
+    if b & 0x0f != 5 || short == 15 {
+        return None;
+    }
+    let len = usize::from(short);
+    let bytes = r.as_slice().get(..len)?;
+    let mut mask = EncodingMask::default();
+    for &v in bytes {
+        if v >= 0x80 {
+            return None;
+        }
+        if let Some(e) = Encoding::from_code(Decoder::zigzag(u64::from(v)) as i32) {
+            mask.insert(e);
+        }
+    }
+    let _ = r.take(len);
+    Some(mask)
+}
+
 /// Reads `ColumnMetaData.encodings`; unknown codes are left out.
+#[inline]
 fn read_encodings(r: &mut Decoder<'_>) -> DecodeResult<EncodingMask> {
     let len = r.list_header()?.expect(ElementType::I32)?;
     let mut mask = EncodingMask::default();
@@ -273,54 +614,260 @@ fn read_encodings(r: &mut Decoder<'_>) -> DecodeResult<EncodingMask> {
     Ok(mask)
 }
 
-/// Reads `ColumnMetaData.encoding_stats`; `None` if an entry has a page type
-/// or encoding this crate does not know, rather than an incomplete list.
-fn read_encoding_stats(r: &mut Decoder<'_>) -> DecodeResult<Option<Vec<PageEncodingStats>>> {
+/// Straight-line skip for canonical ascending Thrift `Statistics` fields 1..=9,
+/// falling back to generic `skip_struct_top` for non-canonical layouts.
+#[inline(always)]
+fn skip_statistics_fast(r: &mut Decoder<'_>) -> Option<()> {
+    let saved = r.clone();
+    let mut b = r.byte_opt()?;
+    let mut last = 0u8;
+    // Field 1: max (deprecated binary).
+    if b == 0x18 {
+        r.binary_opt()?;
+        last = 1;
+        b = r.byte_opt()?;
+    }
+    // Field 2: min (deprecated binary).
+    if b == ((2 - last) << 4) | 8 {
+        r.binary_opt()?;
+        last = 2;
+        b = r.byte_opt()?;
+    }
+    // Field 3: null_count (i64).
+    if b == ((3 - last) << 4) | 6 {
+        r.skip_varint_opt()?;
+        last = 3;
+        b = r.byte_opt()?;
+    }
+    // Field 4: distinct_count (i64).
+    if b == ((4 - last) << 4) | 6 {
+        r.skip_varint_opt()?;
+        last = 4;
+        b = r.byte_opt()?;
+    }
+    // Field 5: max_value (binary).
+    if b == ((5 - last) << 4) | 8 {
+        r.binary_opt()?;
+        last = 5;
+        b = r.byte_opt()?;
+    }
+    // Field 6: min_value (binary).
+    if b == ((6 - last) << 4) | 8 {
+        r.binary_opt()?;
+        last = 6;
+        b = r.byte_opt()?;
+    }
+    // Field 7: is_max_value_exact (bool).
+    if b >> 4 == 7 - last && matches!(b & 0x0f, 1 | 2) {
+        last = 7;
+        b = r.byte_opt()?;
+    }
+    // Field 8: is_min_value_exact (bool).
+    if b >> 4 == 8 - last && matches!(b & 0x0f, 1 | 2) {
+        last = 8;
+        b = r.byte_opt()?;
+    }
+    // Field 9: nan_count (i64).
+    if b == ((9 - last) << 4) | 6 {
+        r.skip_varint_opt()?;
+        b = r.byte_opt()?;
+    }
+    if b == 0 {
+        return Some(());
+    }
+    *r = saved;
+    r.skip_struct_top().ok()
+}
+
+#[inline(always)]
+fn skip_encoding_stats_fast(r: &mut Decoder<'_>) -> Option<()> {
+    let b = r.byte_opt()?;
+    if b == 0x00 || b == 0x0c {
+        return Some(());
+    }
+    let short = b >> 4;
+    if b & 0x0f == 12 && short != 15 {
+        for _ in 0..usize::from(short) {
+            if let Some(&chunk) = r.as_slice().first_chunk::<8>()
+                && u64::from_le_bytes(chunk) & PES_COMPACT_MASK == PES_COMPACT_TAG
+            {
+                let _ = r.take(7);
+            } else {
+                r.skip_struct_top().ok()?;
+            }
+        }
+        return Some(());
+    }
+    r.skip_list_after_header(b).ok()
+}
+
+#[inline(always)]
+fn skip_size_statistics_fast(r: &mut Decoder<'_>) -> Option<()> {
+    let saved = r.clone();
+    let mut b = r.byte_opt()?;
+    let mut last = 0u8;
+    if b == 0x16 {
+        r.skip_varint_opt()?;
+        last = 1;
+        b = r.byte_opt()?;
+    }
+    if b == ((2 - last) << 4) | 9 {
+        r.skip_i64_list().ok()?;
+        last = 2;
+        b = r.byte_opt()?;
+    }
+    if b == ((3 - last) << 4) | 9 {
+        r.skip_i64_list().ok()?;
+        b = r.byte_opt()?;
+    }
+    if b == 0 {
+        return Some(());
+    }
+    *r = saved;
+    r.skip_struct_top().ok()
+}
+
+#[inline(always)]
+fn read_page_encoding_stat_fast(r: &mut Decoder<'_>) -> Option<(i32, i32, i32)> {
+    // Common case: all three i32 fields are single-byte varints.
+    if let Some(&chunk) = r.as_slice().first_chunk::<8>() {
+        let word = u64::from_le_bytes(chunk);
+        if word & PES_COMPACT_MASK == PES_COMPACT_TAG {
+            let _ = r.take(7);
+            let page = Decoder::zigzag((word >> 8) & 0x7f) as i32;
+            let encoding = Decoder::zigzag((word >> 24) & 0x7f) as i32;
+            let count = Decoder::zigzag((word >> 40) & 0x7f) as i32;
+            return Some((page, encoding, count));
+        }
+    }
+    // Field 1: i32 (0x15), field 2: i32 (0x15), field 3: i32 (0x15), Stop (0x00).
+    if r.byte_opt()? != 0x15 {
+        return None;
+    }
+    let page = r.i32_opt()?;
+    if r.byte_opt()? != 0x15 {
+        return None;
+    }
+    let encoding = r.i32_opt()?;
+    if r.byte_opt()? != 0x15 {
+        return None;
+    }
+    let count = r.i32_opt()?;
+    if r.byte_opt()? != 0x00 {
+        return None;
+    }
+    Some((page, encoding, count))
+}
+
+#[cold]
+#[inline(never)]
+fn read_page_encoding_stat_slow(r: &mut Decoder<'_>) -> DecodeResult<(i32, i32, i32)> {
     const REQUIRED: [&str; 3] = [
         "PageEncodingStats.page_type",
         "PageEncodingStats.encoding",
         "PageEncodingStats.count",
     ];
-    let mut all_known = true;
-    let stats = read_list(r, ElementType::Struct, MIN_PAGE_ENCODING_STATS_LEN, |r| {
-        let (mut page, mut encoding_code, mut count) = (0, 0, 0);
-        let mut seen = 0;
-        let mut fields = Fields::default();
-        while let Some(f) = fields.next(r)? {
-            match (f.id, f.ty) {
-                (1, FieldType::I32) => {
-                    page = r.i32()?;
-                    seen |= 1;
-                }
-                (2, FieldType::I32) => {
-                    encoding_code = r.i32()?;
-                    seen |= 2;
-                }
-                (3, FieldType::I32) => {
-                    count = r.i32()?;
-                    seen |= 4;
-                }
-                _ => r.skip(f.ty)?,
+    let (mut page, mut encoding_code, mut count) = (0, 0, 0);
+    let mut seen = 0;
+    let mut fields = Fields::default();
+    while let Some(f) = fields.next(r)? {
+        match (f.id, f.ty) {
+            (1, FieldType::I32) => {
+                page = r.i32()?;
+                seen |= 1;
             }
+            (2, FieldType::I32) => {
+                encoding_code = r.i32()?;
+                seen |= 2;
+            }
+            (3, FieldType::I32) => {
+                count = r.i32()?;
+                seen |= 4;
+            }
+            _ => r.skip(f.ty)?,
         }
-        require(seen, &REQUIRED)?;
-        let (page_type, encoding) = match (
+    }
+    require(seen, &REQUIRED)?;
+    Ok((page, encoding_code, count))
+}
+
+/// Appends `ColumnMetaData.encoding_stats` straight into `pools.encoding_stats`
+/// to avoid a heap allocation per column chunk. Leaves the chunk's
+/// `encoding_stats` as `None` (and rewinds the pool) if any entry carries an
+/// unknown page type or encoding.
+#[inline]
+fn read_encoding_stats_into(
+    r: &mut Decoder<'_>,
+    core: &mut ColumnChunkCore,
+    pools: &mut RowGroupPools,
+    total_cols: usize,
+) -> DecodeResult<()> {
+    let saved_hdr = r.clone();
+    let b = r.byte()?;
+    let start = pools.encoding_stats.len();
+    let len = if b == 0x00 || b == 0x0c {
+        pools.finish_encoding_stats(core, start, 0);
+        return Ok(());
+    } else if b & 0x0f == 12 && (b >> 4) != 15 {
+        let len = usize::from(b >> 4);
+        if len > r.remaining() {
+            return Err(ThriftError::TooManyElements.into());
+        }
+        len
+    } else {
+        *r = saved_hdr;
+        let len = r.list_header()?.expect(ElementType::Struct)?;
+        if len == 0 {
+            pools.finish_encoding_stats(core, start, 0);
+            return Ok(());
+        }
+        len
+    };
+    let max_entries = r.remaining() / MIN_PAGE_ENCODING_STATS_LEN;
+    let cap = len.min(max_entries);
+    if pools.encoding_stats.capacity() == 0 {
+        let est = total_cols.saturating_mul(2).min(max_entries).max(cap);
+        pools.encoding_stats.reserve(est);
+    } else if pools.encoding_stats.capacity() - start < cap {
+        pools.encoding_stats.reserve(cap);
+    }
+    let mut all_known = true;
+    for _ in 0..len {
+        let saved = r.clone();
+        let (page, encoding_code, count) = match read_page_encoding_stat_fast(r) {
+            Some(entry) => entry,
+            None => {
+                *r = saved;
+                match read_page_encoding_stat_slow(r) {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        pools.encoding_stats.truncate(start);
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        if let (Some(page_type), Some(encoding)) = (
             PageType::from_code(page),
             Encoding::from_code(encoding_code),
         ) {
-            (Some(p), Some(e)) => (p, e),
-            _ => {
-                all_known = false;
-                (PageType::DATA_PAGE, Encoding::PLAIN)
+            if all_known {
+                pools.encoding_stats.push(PageEncodingStats {
+                    page_type,
+                    encoding,
+                    count,
+                });
             }
-        };
-        Ok(PageEncodingStats {
-            page_type,
-            encoding,
-            count,
-        })
-    })?;
-    Ok(all_known.then_some(stats))
+        } else {
+            all_known = false;
+        }
+    }
+    if all_known {
+        pools.finish_encoding_stats(core, start, len);
+    } else {
+        pools.encoding_stats.truncate(start);
+    }
+    Ok(())
 }
 
 /// The number of levels from 0 to `max_level`.
@@ -329,26 +876,135 @@ fn levels(max_level: i16) -> usize {
     usize::try_from(max_level).map_or(0, |max| max + 1)
 }
 
-/// Reads `ColumnMetaData.size_statistics`; a level histogram whose length
-/// is not that of the levels of `leaf` is dropped.
-fn read_size_statistics(
+/// Reads a level histogram directly into `pools`'s flat histogram buffer when
+/// its element count matches `levels(max_level)`; otherwise validates and skips
+/// the varints without allocating.
+#[inline(always)]
+fn read_or_skip_histogram_fast_into(
     r: &mut Decoder<'_>,
-    c: &mut ColumnChunkMetaData,
-    leaf: &ColumnDescriptor,
+    core: &mut ColumnChunkCore,
+    pools: &mut RowGroupPools,
+    is_rep: bool,
+    index: usize,
+    max_level: i16,
+) -> Option<()> {
+    let expected = levels(max_level);
+    let b = r.byte_opt()?;
+    let short = b >> 4;
+    if b & 0x0f == 6 && short != 15 {
+        let len = usize::from(short);
+        if len > r.remaining() {
+            return None;
+        }
+        if len != expected {
+            r.skip_varints(len).ok()?;
+            RowGroupPools::clear_histogram(core, is_rep);
+            return Some(());
+        }
+        let table = pools.size_stats_mut();
+        let start = table.histograms.len();
+        table.histograms.reserve(len);
+        r.read_i64s_into(&mut table.histograms.spare_capacity_mut()[..len])
+            .ok()?;
+        // SAFETY: `read_i64s_into` initialized all `len` slots within the
+        // reserved spare capacity; `i64` requires no drop on early `None`.
+        unsafe {
+            table.histograms.set_len(start + len);
+        }
+        pools.finish_histogram(core, is_rep, index, start, len);
+        return Some(());
+    }
+    None
+}
+
+/// Reads a level histogram directly into `pools`'s flat histogram buffer when
+/// its element count matches `levels(max_level)`; otherwise validates and skips
+/// the varints without allocating.
+#[inline]
+fn read_or_skip_histogram_into(
+    r: &mut Decoder<'_>,
+    core: &mut ColumnChunkCore,
+    pools: &mut RowGroupPools,
+    is_rep: bool,
+    index: usize,
+    max_level: i16,
 ) -> DecodeResult<()> {
-    let histogram = |r: &mut Decoder<'_>, max_level: i16| -> DecodeResult<Option<LevelHistogram>> {
-        let h = read_i64_list(r)?;
-        Ok((h.len() == levels(max_level)).then(|| LevelHistogram::from(h)))
-    };
+    let len = r.list_header()?.expect(ElementType::I64)?;
+    if len != levels(max_level) {
+        r.skip_varints(len)?;
+        RowGroupPools::clear_histogram(core, is_rep);
+        return Ok(());
+    }
+    let cap = capacity(len, r.remaining(), 1);
+    let table = pools.size_stats_mut();
+    let start = table.histograms.len();
+    table.histograms.reserve(cap);
+    for _ in 0..len {
+        match r.i64_inline() {
+            Ok(v) => table.histograms.push(v),
+            Err(e) => {
+                table.histograms.truncate(start);
+                return Err(e.into());
+            }
+        }
+    }
+    pools.finish_histogram(core, is_rep, index, start, len);
+    Ok(())
+}
+
+#[inline(always)]
+fn read_size_statistics_fast_into(
+    r: &mut Decoder<'_>,
+    core: &mut ColumnChunkCore,
+    pools: &mut RowGroupPools,
+    index: usize,
+    total_cols: usize,
+    spec: LeafSpec,
+) -> Option<()> {
+    let mut b = r.byte_opt()?;
+    let mut last = 0u8;
+    if b == 0x16 {
+        let v = r.i64_opt()?;
+        pools.set_unencoded_bytes(core, index, total_cols, Some(v));
+        last = 1;
+        b = r.byte_opt()?;
+    }
+    if b == ((2 - last) << 4) | 9 {
+        read_or_skip_histogram_fast_into(r, core, pools, true, index, spec.max_rep)?;
+        last = 2;
+        b = r.byte_opt()?;
+    }
+    if b == ((3 - last) << 4) | 9 {
+        read_or_skip_histogram_fast_into(r, core, pools, false, index, spec.max_def)?;
+        b = r.byte_opt()?;
+    }
+    (b == 0).then_some(())
+}
+
+/// Reads `ColumnMetaData.size_statistics`; a level histogram whose length
+/// is not that of the levels of `spec` is dropped without allocating.
+#[cold]
+#[inline(never)]
+fn read_size_statistics_into(
+    r: &mut Decoder<'_>,
+    core: &mut ColumnChunkCore,
+    pools: &mut RowGroupPools,
+    index: usize,
+    total_cols: usize,
+    spec: LeafSpec,
+) -> DecodeResult<()> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::I64) => c.unencoded_byte_array_data_bytes = Some(r.i64()?),
+            (1, FieldType::I64) => {
+                let v = r.i64()?;
+                pools.set_unencoded_bytes(core, index, total_cols, Some(v));
+            }
             (2, FieldType::List) => {
-                c.repetition_level_histogram = histogram(r, leaf.max_rep_level())?;
+                read_or_skip_histogram_into(r, core, pools, true, index, spec.max_rep)?;
             }
             (3, FieldType::List) => {
-                c.definition_level_histogram = histogram(r, leaf.max_def_level())?;
+                read_or_skip_histogram_into(r, core, pools, false, index, spec.max_def)?;
             }
             _ => r.skip(f.ty)?,
         }
@@ -371,26 +1027,20 @@ pub(super) fn fit_histograms(index: &mut ColumnIndex, leaf: &ColumnDescriptor) {
     }
 }
 
-fn read_statistics(r: &mut Decoder<'_>, t: Type) -> DecodeResult<Statistics> {
-    let (mut max_old, mut min_old, mut max_new, mut min_new) = (None, None, None, None);
-    let (mut null_count, mut distinct_count, mut nan_count) = (None, None, None);
-    let (mut max_exact, mut min_exact) = (None, None);
-    let mut fields = Fields::default();
-    while let Some(f) = fields.next(r)? {
-        match (f.id, f.ty) {
-            (1, FieldType::Binary) => max_old = Some(r.binary()?),
-            (2, FieldType::Binary) => min_old = Some(r.binary()?),
-            (3, FieldType::I64) => null_count = Some(r.i64()?),
-            (4, FieldType::I64) => distinct_count = Some(r.i64()?),
-            (5, FieldType::Binary) => max_new = Some(r.binary()?),
-            (6, FieldType::Binary) => min_new = Some(r.binary()?),
-            (7, FieldType::BooleanTrue | FieldType::BooleanFalse) => max_exact = Some(f.bool()?),
-            (8, FieldType::BooleanTrue | FieldType::BooleanFalse) => min_exact = Some(f.bool()?),
-            (9, FieldType::I64) => nan_count = Some(r.i64()?),
-            _ => r.skip(f.ty)?,
-        }
-    }
-
+#[inline(always)]
+#[expect(clippy::too_many_arguments)]
+fn build_statistics(
+    t: Type,
+    max_old: Option<&[u8]>,
+    min_old: Option<&[u8]>,
+    max_new: Option<&[u8]>,
+    min_new: Option<&[u8]>,
+    null_count: Option<i64>,
+    distinct_count: Option<i64>,
+    nan_count: Option<i64>,
+    max_exact: Option<bool>,
+    min_exact: Option<bool>,
+) -> Statistics {
     let (encoding, min, max) = if min_new.is_none() && max_new.is_none() {
         (MinMaxEncoding::DeprecatedOnly, min_old, max_old)
     } else if min_old.is_some() || max_old.is_some() {
@@ -414,7 +1064,7 @@ fn read_statistics(r: &mut Decoder<'_>, t: Type) -> DecodeResult<Statistics> {
     // Without explicit exactness flags, numeric values are treated as exact
     // and byte arrays as bounds (which may be truncated); the flags
     // themselves are kept as read, absent ones included.
-    Ok(Statistics::from_decoded(
+    Statistics::from_decoded(
         min,
         max,
         count(distinct_count),
@@ -424,5 +1074,136 @@ fn read_statistics(r: &mut Decoder<'_>, t: Type) -> DecodeResult<Statistics> {
         max_exact,
         fixed_width(t).is_some(),
         encoding,
+    )
+}
+
+#[inline(always)]
+fn read_statistics_fast_into(
+    r: &mut Decoder<'_>,
+    pools: &mut RowGroupPools,
+    index: usize,
+    total_cols: usize,
+    t: Type,
+) -> Option<()> {
+    let (mut max_old, mut min_old, mut max_new, mut min_new) = (None, None, None, None);
+    let (mut null_count, mut distinct_count, mut nan_count) = (None, None, None);
+    let (mut max_exact, mut min_exact) = (None, None);
+    let mut b = r.byte_opt()?;
+    let mut last = 0u8;
+    // Field 1: max (deprecated binary).
+    if b == 0x18 {
+        max_old = Some(r.binary_opt()?);
+        last = 1;
+        b = r.byte_opt()?;
+    }
+    // Field 2: min (deprecated binary).
+    if b == ((2 - last) << 4) | 8 {
+        min_old = Some(r.binary_opt()?);
+        last = 2;
+        b = r.byte_opt()?;
+    }
+    // Field 3: null_count (i64).
+    if b == ((3 - last) << 4) | 6 {
+        null_count = Some(r.i64_opt()?);
+        last = 3;
+        b = r.byte_opt()?;
+    }
+    // Field 4: distinct_count (i64).
+    if b == ((4 - last) << 4) | 6 {
+        distinct_count = Some(r.i64_opt()?);
+        last = 4;
+        b = r.byte_opt()?;
+    }
+    // Field 5: max_value (binary).
+    if b == ((5 - last) << 4) | 8 {
+        max_new = Some(r.binary_opt()?);
+        last = 5;
+        b = r.byte_opt()?;
+    }
+    // Field 6: min_value (binary).
+    if b == ((6 - last) << 4) | 8 {
+        min_new = Some(r.binary_opt()?);
+        last = 6;
+        b = r.byte_opt()?;
+    }
+    // Field 7: is_max_value_exact (bool).
+    if b >> 4 == 7 - last && matches!(b & 0x0f, 1 | 2) {
+        max_exact = Some(b & 0x0f == 1);
+        last = 7;
+        b = r.byte_opt()?;
+    }
+    // Field 8: is_min_value_exact (bool).
+    if b >> 4 == 8 - last && matches!(b & 0x0f, 1 | 2) {
+        min_exact = Some(b & 0x0f == 1);
+        last = 8;
+        b = r.byte_opt()?;
+    }
+    // Field 9: nan_count (i64).
+    if b == ((9 - last) << 4) | 6 {
+        nan_count = Some(r.i64_opt()?);
+        b = r.byte_opt()?;
+    }
+    if b != 0 {
+        return None;
+    }
+    let col = pools.statistics_column_mut(total_cols);
+    let slot = col.prepare_write_slot(index);
+    let stats = build_statistics(
+        t,
+        max_old,
+        min_old,
+        max_new,
+        min_new,
+        null_count,
+        distinct_count,
+        nan_count,
+        max_exact,
+        min_exact,
+    );
+    let has_heap = stats.has_heap_values();
+    // SAFETY: `prepare_write_slot` returns a valid writable pointer for `index`
+    // with any prior heap value already cleared; `build_statistics` does not
+    // touch `col`, so writing and committing with `stats.has_heap_values()`
+    // keeps `StatisticsColumn`'s drop invariant intact even if `build_statistics`
+    // panics before this block.
+    unsafe {
+        slot.write(std::mem::ManuallyDrop::new(Some(stats)));
+        col.commit_write_slot(index, has_heap);
+    }
+    Some(())
+}
+
+#[cold]
+#[inline(never)]
+fn read_statistics(r: &mut Decoder<'_>, t: Type) -> DecodeResult<Statistics> {
+    let (mut max_old, mut min_old, mut max_new, mut min_new) = (None, None, None, None);
+    let (mut null_count, mut distinct_count, mut nan_count) = (None, None, None);
+    let (mut max_exact, mut min_exact) = (None, None);
+    let mut fields = Fields::default();
+    while let Some(f) = fields.next(r)? {
+        match (f.id, f.ty) {
+            (1, FieldType::Binary) => max_old = Some(r.binary()?),
+            (2, FieldType::Binary) => min_old = Some(r.binary()?),
+            (3, FieldType::I64) => null_count = Some(r.i64()?),
+            (4, FieldType::I64) => distinct_count = Some(r.i64()?),
+            (5, FieldType::Binary) => max_new = Some(r.binary()?),
+            (6, FieldType::Binary) => min_new = Some(r.binary()?),
+            (7, FieldType::BooleanTrue | FieldType::BooleanFalse) => max_exact = Some(f.bool()?),
+            (8, FieldType::BooleanTrue | FieldType::BooleanFalse) => min_exact = Some(f.bool()?),
+            (9, FieldType::I64) => nan_count = Some(r.i64()?),
+            _ => r.skip(f.ty)?,
+        }
+    }
+    Ok(build_statistics(
+        t,
+        max_old,
+        min_old,
+        max_new,
+        min_new,
+        null_count,
+        distinct_count,
+        nan_count,
+        max_exact,
+        min_exact,
     ))
 }

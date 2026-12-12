@@ -722,6 +722,14 @@ fn varint_family_differential() {
                 "skip_varint mismatch on {buf:02x?}"
             );
 
+            let mut d4 = Decoder::new(&buf);
+            let r4 = d4.skip_varint_opt().map(|()| buf.len() - d4.remaining());
+            assert_eq!(
+                r4,
+                expected.ok().map(|(_, len)| len),
+                "skip_varint_opt mismatch on {buf:02x?}"
+            );
+
             let mut d5 = Decoder::new(&buf);
             let r5 = d5.i64_opt().map(|v| (v, buf.len() - d5.remaining()));
             assert_eq!(
