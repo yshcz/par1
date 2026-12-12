@@ -1428,13 +1428,19 @@ fn read_i64s_into_batches_and_boundaries() {
         assert_eq!(out, expected);
         assert_eq!(dec.remaining(), 0);
 
-        // Same values via `i64_opt`.
+        // Same values via `i64_opt` and `skip_varint_opt`.
         let mut dec_opt = Decoder::new(&raw);
         let got_opt: Vec<i64> = (0..expected.len())
             .map(|_| dec_opt.i64_opt().unwrap())
             .collect();
         assert_eq!(got_opt, expected);
         assert_eq!(dec_opt.i64_opt(), None);
+
+        let mut dec_skip = Decoder::new(&raw);
+        for _ in expected {
+            dec_skip.skip_varint_opt().unwrap();
+        }
+        assert_eq!(dec_skip.skip_varint_opt(), None);
     }
 
     // Truncated input returns `Eof`; 10th byte > 1 returns `VarintOverflow`.
@@ -1449,6 +1455,7 @@ fn read_i64s_into_batches_and_boundaries() {
         Err(ThriftError::VarintOverflow)
     );
     assert_eq!(Decoder::new(&overflow).i64_opt(), None);
+    assert_eq!(Decoder::new(&overflow).skip_varint_opt(), None);
     // `i32_opt` rejects values past `i32` range.
     let mut big_i32 = Vec::new();
     encode_zigzag(&mut big_i32, i64::from(i32::MAX) + 1);

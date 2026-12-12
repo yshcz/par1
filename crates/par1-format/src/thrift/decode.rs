@@ -415,6 +415,39 @@ impl<'a> Decoder<'a> {
         self.finish_varint_from(u64::from(b0 & 0x7f), 7).ok()
     }
 
+    /// Skips an unsigned varint, returning `None` on EOF or overflow without
+    /// packing `ThriftResult`.
+    #[inline(always)]
+    pub(crate) fn skip_varint_opt(&mut self) -> Option<()> {
+        let (&b0, rest) = self.buf.split_first()?;
+        if b0 < 0x80 {
+            self.buf = rest;
+            return Some(());
+        }
+        if let Some(tail) = rest.first_chunk::<4>() {
+            if tail[0] < 0x80 {
+                self.buf = &rest[1..];
+                return Some(());
+            }
+            if tail[1] < 0x80 {
+                self.buf = &rest[2..];
+                return Some(());
+            }
+            if tail[2] < 0x80 {
+                self.buf = &rest[3..];
+                return Some(());
+            }
+            if tail[3] < 0x80 {
+                self.buf = &rest[4..];
+                return Some(());
+            }
+            self.buf = &rest[4..];
+            return self.finish_varint_from(0, 35).ok().map(drop);
+        }
+        self.buf = rest;
+        self.finish_varint_from(0, 7).ok().map(drop)
+    }
+
     #[inline(always)]
     pub(crate) fn i32_opt(&mut self) -> Option<i32> {
         let v = self.varint_opt()?;
@@ -424,6 +457,19 @@ impl<'a> Decoder<'a> {
     #[inline(always)]
     pub(crate) fn i64_opt(&mut self) -> Option<i64> {
         Some(Self::zigzag(self.varint_opt()?))
+    }
+
+    #[inline(always)]
+    pub(crate) fn binary_opt(&mut self) -> Option<&'a [u8]> {
+        let b = self.byte_opt()?;
+        let len = if b < 0x80 {
+            usize::from(b)
+        } else {
+            usize::try_from(self.long_varint(b).ok()?).ok()?
+        };
+        let (head, rest) = self.buf.split_at_checked(len)?;
+        self.buf = rest;
+        Some(head)
     }
 
     /// Reads `dst.len()` zigzag-encoded `i64` varints directly into
@@ -512,6 +558,83 @@ impl<'a> Decoder<'a> {
     #[inline(always)]
     pub(crate) fn i64_inline(&mut self) -> ThriftResult<i64> {
         Ok(Self::zigzag(self.varint_inline()?))
+    }
+
+    /// Skips a `list<binary>` (such as `path_in_schema`) without entering the
+    /// generic recursive skipper.
+    #[inline(always)]
+    pub(crate) fn skip_binary_list(&mut self) -> ThriftResult<()> {
+        let b = self.byte()?;
+        if b == 0x00 || b == 0x08 {
+            return Ok(());
+        }
+        if b & 0x0f == 8 {
+            let short = b >> 4;
+            let len = if short != 15 {
+                usize::from(short)
+            } else {
+                let len = self.varint()?;
+                if len > self.buf.len() as u64 {
+                    return Err(ThriftError::TooManyElements);
+                }
+                len as usize
+            };
+            for _ in 0..len {
+                self.binary()?;
+            }
+            return Ok(());
+        }
+        // Unexpected element type: rewind one byte and let the general skipper
+        // validate and skip it.
+        self.skip_list_after_header(b)
+    }
+
+    /// Skips a `list<i64>` (such as a level histogram) without entering the
+    /// generic recursive skipper.
+    #[inline(always)]
+    pub(crate) fn skip_i64_list(&mut self) -> ThriftResult<()> {
+        let b = self.byte()?;
+        if b == 0x00 || b == 0x06 {
+            return Ok(());
+        }
+        if b & 0x0f == 6 {
+            let short = b >> 4;
+            let len = if short != 15 {
+                usize::from(short)
+            } else {
+                let len = self.varint()?;
+                if len > self.buf.len() as u64 {
+                    return Err(ThriftError::TooManyElements);
+                }
+                len as usize
+            };
+            return self.skip_varints(len);
+        }
+        self.skip_list_after_header(b)
+    }
+
+    /// Skips a top-level struct (with [`MAX_SKIP_DEPTH`]).
+    #[inline]
+    pub(crate) fn skip_struct_top(&mut self) -> ThriftResult<()> {
+        self.skip_struct(MAX_SKIP_DEPTH)
+    }
+
+    /// Skips a list whose header byte `header` has already been consumed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn skip_list_after_header(&mut self, header: u8) -> ThriftResult<()> {
+        let elem = header & 0x0f;
+        let elem = ElementType::from_nibble(elem).ok_or(ThriftError::InvalidElementType(elem))?;
+        let short = header >> 4;
+        let len = if short != 15 {
+            u64::from(short)
+        } else {
+            self.varint()?
+        };
+        if len > (self.buf.len() / elem.min_len()) as u64 {
+            return Err(ThriftError::TooManyElements);
+        }
+        self.skip_elements(elem, len as usize, MAX_SKIP_DEPTH - 1)
     }
 
     #[inline(always)]
