@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use par1_format::errors::Result;
-use par1_format::file::ColumnCloseResult;
 use par1_format::metadata::{
     ColumnChunkMetaData, ColumnIndexBuilder, LevelHistogram, OffsetIndexBuilder, PageEncodingStats,
 };
@@ -16,6 +15,7 @@ use par1_kernel::levels::add_histogram;
 use super::page::{DataPage, PageSizes};
 use super::values::ValueEncoder;
 use super::{LevelSpan, OpenPage};
+use crate::file::ColumnCloseResult;
 use crate::options::{DataPageVersion, StatisticsLevel, WriteOptions};
 use crate::stats::BoundaryOrderTracker;
 

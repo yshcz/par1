@@ -2,7 +2,7 @@
 name = "par1-format"
 version = { workspace = true }
 license = { workspace = true }
-description = "Apache Parquet wire format, Thrift serialization, and file framing for par1"
+description = "Apache Parquet wire format and Thrift serialization for par1"
 repository = { workspace = true }
 documentation = "https://docs.rs/par1-format"
 categories = { workspace = true }

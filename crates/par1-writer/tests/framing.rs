@@ -11,7 +11,6 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch};
 use bytes::Bytes;
 use par1_format::bloom_filter::Sbbf as NativeSbbf;
-use par1_format::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use par1_format::metadata::{
     self as native, ColumnChunkMetaData, ColumnIndex, ColumnIndexBuilder, LevelHistogram,
     OffsetIndex, OffsetIndexBuilder, PageEncodingStats, PageLocation, RowGroupMetaData,
@@ -27,6 +26,7 @@ use par1_format::types::{
     BoundaryOrder, CompressionCodec, Encoding, EncodingMask, LogicalType, PageType, Repetition,
     Type,
 };
+use par1_writer::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use parquet::arrow::arrow_reader::{
     ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
 };

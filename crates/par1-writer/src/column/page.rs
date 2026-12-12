@@ -41,7 +41,7 @@ const COMPACT_BELOW: usize = 32 << 10;
 /// input array rather than copied, when they are held there as written.
 /// The file framer writes buffers this long to the sink directly; shorter
 /// ones it copies anyway, so referring to them would save no copy.
-const REFER_MIN: usize = par1_format::file::DIRECT_WRITE_MIN;
+const REFER_MIN: usize = crate::file::DIRECT_WRITE_MIN;
 
 #[cfg(test)]
 thread_local! {

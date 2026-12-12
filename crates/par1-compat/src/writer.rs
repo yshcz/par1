@@ -1,6 +1,6 @@
 //! [`ArrowWriter`], [`ArrowWriterOptions`] and [`FileWriter`] with
 //! `parquet`'s types: compatibility wrappers over `par1_arrow::writer` and
-//! `par1_format::file::FileFramer`, accepting `parquet`'s properties and schema
+//! `par1_writer::file::FileFramer`, accepting `parquet`'s properties and schema
 //! and returning `parquet`'s metadata.
 
 use std::io::Write;
@@ -10,7 +10,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use par1_arrow::schema::{arrow_to_parquet_schema, embed_arrow_schema};
 use par1_arrow::writer::WriteOptions;
-use par1_format::file::{FileFramer, FramerOptions};
+use par1_arrow::writer::file::{FileFramer, FramerOptions};
 use parquet::errors::{ParquetError, Result};
 use parquet::file::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
 use parquet::file::properties::WriterProperties;

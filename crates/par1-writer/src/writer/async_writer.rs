@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::file::{DIRECT_WRITE_MIN, FramerCore, GATHER_CAPACITY, State};
 use par1_format::metadata::{KeyValue, PARQUET_MAGIC, ParquetMetaData, RowGroupMetaData};
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
@@ -14,6 +13,7 @@ use par1_ir::buffer::SharedBuffer;
 use par1_ir::schema::Schema;
 
 use crate::column::{ChunkSlice, ColumnEncoder, EncodedChunk};
+use crate::file::{DIRECT_WRITE_MIN, FramerCore, GATHER_CAPACITY, State};
 use crate::io::AsyncWriteSink;
 use crate::leaf::IrLeaf;
 use crate::options::WriteOptions;

@@ -11,7 +11,6 @@ use bytes::Bytes;
 use par1_compat::{
     encoding_from_parquet, schema_descriptor_from_parquet, write_options_from_parquet,
 };
-use par1_format::file::{ColumnCloseResult, FileFramer, FramerOptions};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::page_header::{
     DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
@@ -22,6 +21,7 @@ use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
 use par1_kernel::delta::{
     DeltaBitPackEncoder, DeltaByteArrayEncoder, DeltaInt, DeltaLayout, DeltaLengthEncoder,
 };
+use par1_writer::file::{ColumnCloseResult, FileFramer, FramerOptions};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Encoding;
 use parquet::file::properties::{WriterProperties, WriterVersion};

@@ -150,7 +150,7 @@ impl ColumnEncoder {
     /// the innermost field, such as a list's item.
     ///
     /// The chunks carry `descr` in
-    /// [`ColumnCloseResult::column_descr`](par1_format::file::ColumnCloseResult::column_descr),
+    /// [`ColumnCloseResult::column_descr`](crate::file::ColumnCloseResult::column_descr),
     /// and a file writer appends them only where its schema has an equal
     /// leaf.
     ///

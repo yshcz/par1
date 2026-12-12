@@ -1138,6 +1138,7 @@ dependencies = [
  "lz4_flex",
  "par1-compat",
  "par1-format",
+ "par1-writer",
  "parquet",
  "rand",
  "snap",

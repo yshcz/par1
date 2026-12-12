@@ -38,8 +38,8 @@
 
 use std::sync::Arc;
 
+use par1_arrow::writer::ColumnCloseResult;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::file::ColumnCloseResult;
 use par1_format::metadata::{
     ColumnChunkMetaData, ColumnIndex, ColumnIndexBuilder, FileMetaData, KeyValue, LevelHistogram,
     OffsetIndex, PageEncodingStats, PageIndexes, PageLocation, ParquetMetaData, RowGroupMetaData,
