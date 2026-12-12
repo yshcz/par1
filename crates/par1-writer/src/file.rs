@@ -4,14 +4,14 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use crate::bloom_filter::Sbbf;
-use crate::errors::{ParquetError, Result};
-use crate::metadata::{
+use par1_format::bloom_filter::Sbbf;
+use par1_format::errors::{ParquetError, Result};
+use par1_format::metadata::{
     ColumnChunkMetaData, ColumnIndex, FileMetaData, KeyValue, OffsetIndex, PARQUET_MAGIC,
     PageIndexes, ParquetMetaData, RowGroupMetaData, SortingColumn, encode_column_index,
     encode_footer, encode_offset_index,
 };
-use crate::schema::{ColumnDescriptor, SchemaDescriptor};
+use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 
 /// What a column writer hands over when it closes a chunk: its counts and
 /// metadata, and the bloom filter and page indexes to write after the row
@@ -395,14 +395,15 @@ impl FramerCore {
     /// writes `out` (call [`Self::advance_offset`] with `out.len() as u64`).
     pub fn close_row_group_into(&mut self, out: &mut Vec<u8>) -> Result<()> {
         let open = self.open.take().expect("checked by the caller");
-        let row_group = RowGroupMetaData {
-            columns: open.columns,
-            total_byte_size: open.uncompressed_bytes,
-            num_rows: to_i64(open.rows.unwrap_or(0))?,
-            sorting_columns: self.options.sorting_columns.clone(),
-            file_offset: Some(open.file_offset),
-            ordinal: open.ordinal,
-        };
+        let mut row_group = RowGroupMetaData::default();
+        row_group.columns = open.columns;
+        row_group.total_byte_size = open.uncompressed_bytes;
+        row_group.num_rows = to_i64(open.rows.unwrap_or(0))?;
+        row_group
+            .sorting_columns
+            .clone_from(&self.options.sorting_columns);
+        row_group.file_offset = Some(open.file_offset);
+        row_group.ordinal = open.ordinal;
         self.bloom_filters.push(open.bloom_filters);
         self.column_indexes.extend(open.column_indexes);
         self.offset_indexes.extend(open.offset_indexes);
@@ -489,16 +490,14 @@ impl FramerCore {
         self.finished_row_groups = Some(Arc::clone(&row_groups));
         self.state = State::Finished;
 
-        ParquetMetaData {
-            file_metadata: pending.file_metadata,
-            row_groups,
-            column_index: PageIndexes::from_flat(pending.num_columns, pending.column_indexes)
-                .map(Arc::new),
-            offset_index: pending
-                .offset_indexes
-                .and_then(|v| PageIndexes::from_flat(pending.num_columns, v))
-                .map(Arc::new),
-        }
+        let mut metadata = ParquetMetaData::new(pending.file_metadata, row_groups);
+        metadata.column_index =
+            PageIndexes::from_flat(pending.num_columns, pending.column_indexes).map(Arc::new);
+        metadata.offset_index = pending
+            .offset_indexes
+            .and_then(|v| PageIndexes::from_flat(pending.num_columns, v))
+            .map(Arc::new);
+        metadata
     }
 
     /// Clears recorded tail locations and marks the file as [`State::Failed`].

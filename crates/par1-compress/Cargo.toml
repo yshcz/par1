@@ -43,10 +43,11 @@ zstd = { version = "0.14", default-features = false, features = ["experimental"]
 [dev-dependencies]
 arrow = { workspace = true, features = ["test_utils"] }
 bytes = { version = "1.1", default-features = false, features = ["std"] }
-# Path-only (no version) so that `cargo package` strips it: `par1-compat`
-# depends on this crate, and a versioned dev-dependency would leave no
+# Path-only (no version) so that `cargo package` strips them: both crates
+# depend on this crate, and versioned dev-dependencies would leave no
 # publish order.
 par1-compat = { path = "../par1-compat", default-features = false }
+par1-writer = { path = "../par1-writer", default-features = false }
 parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 

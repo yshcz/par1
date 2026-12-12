@@ -37,7 +37,6 @@ use par1_compat::{
     sorting_column_from_parquet,
 };
 use par1_compress::Compressor;
-use par1_format::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::page_header::{
     DataPageV1Header, DataPageV2Header, DictionaryPageHeader, encode_data_page_v1_header,
@@ -45,6 +44,7 @@ use par1_format::page_header::{
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor as NativeSchemaDescriptor};
 use par1_format::types::{Compression, Encoding, EncodingMask};
+use par1_writer::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::ParquetMetaDataReader;

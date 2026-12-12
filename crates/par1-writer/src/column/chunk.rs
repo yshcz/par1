@@ -5,10 +5,10 @@
 //! [`ColumnEncoder`](crate::ColumnEncoder).
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::file::ColumnCloseResult;
 use par1_ir::buffer::SharedBuffer;
 
 use super::store::{ChunkParts, Span};
+use crate::file::ColumnCloseResult;
 
 /// A slice of an [`EncodedChunk`], keeping zero-copy [`SharedBuffer`] ownership
 /// for referred uncompressed pages so async sinks avoid extra copies while

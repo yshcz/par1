@@ -100,7 +100,7 @@
 //! - [`compress`]: page compression, decompression, and reusable segment
 //!   buffers.
 //! - [`format`](mod@format): Parquet wire types, Thrift Compact Protocol
-//!   serialization/decoding, page headers, bloom filters, and file framing.
+//!   encoding/decoding, page headers, metadata, and bloom filters.
 //!
 //! # Feature flags
 //!

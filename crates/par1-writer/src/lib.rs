@@ -55,6 +55,7 @@
 //! [Apache Parquet]: https://parquet.apache.org/
 
 mod column;
+pub mod file;
 pub mod io;
 mod leaf;
 pub mod options;
@@ -65,6 +66,7 @@ mod test_input;
 mod writer;
 
 pub use column::{ColumnEncoder, EncodedChunk};
+pub use file::ColumnCloseResult;
 pub use io::{AsyncWriteSink, WriteFuture};
 pub use leaf::IrLeaf;
 pub use options::{
@@ -78,7 +80,6 @@ pub use writer::{
 // The types of the format that the writer's API takes and returns, so that a
 // user need not name `par1_format`.
 pub use par1_format::errors::{ParquetError, Result};
-pub use par1_format::file::ColumnCloseResult;
 pub use par1_format::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData, SortingColumn};
 pub use par1_format::schema::{ColumnDescriptor, ColumnPath, SchemaDescriptor};
 pub use par1_format::types::{

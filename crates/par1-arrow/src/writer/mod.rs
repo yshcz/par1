@@ -27,6 +27,7 @@ pub use options::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion,
     DeltaBinaryPackedOptions, StatisticsLevel, WriteOptions,
 };
+pub use par1_writer::file;
 pub use par1_writer::io;
 pub use par1_writer::{
     AsyncWriteSink, BrotliLevel, ColumnCloseResult, ColumnDescriptor, ColumnPath, Compression,

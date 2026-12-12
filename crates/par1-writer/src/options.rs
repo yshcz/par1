@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
-pub use par1_format::file::BloomFilterPosition;
+pub use crate::file::BloomFilterPosition;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{KeyValue, SortingColumn};

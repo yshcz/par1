@@ -18,13 +18,13 @@ pub use sync::{ParquetWriter, RowGroupWriter};
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::file::FramerOptions;
 use par1_format::metadata::RowGroupMetaData;
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
 use par1_ir::schema::Schema;
 
 use crate::column::{ColumnEncoder, EncodedChunk};
+use crate::file::FramerOptions;
 use crate::leaf::{IrLeaf, compute_leaves, incompatible, types_compatible, verify_null_counts};
 use crate::options::WriteOptions;
 use crate::schema::ir_to_parquet_schema;

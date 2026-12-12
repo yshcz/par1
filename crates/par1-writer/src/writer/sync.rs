@@ -6,13 +6,13 @@ use std::io::Write;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::file::{FileFramer, State};
 use par1_format::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
 use par1_ir::schema::Schema;
 
 use crate::column::{ColumnEncoder, EncodedChunk};
+use crate::file::{FileFramer, State};
 use crate::leaf::IrLeaf;
 use crate::options::WriteOptions;
 

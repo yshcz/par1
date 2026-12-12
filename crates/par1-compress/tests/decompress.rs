@@ -17,13 +17,13 @@ use par1_compat::{
     sorting_column_from_parquet,
 };
 use par1_compress::{Compressor, Decompressor, MAX_PAGE_LEN, SegmentBuf};
-use par1_format::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor as NativeSchemaDescriptor};
 use par1_format::types::{
     BrotliLevel, Compression, CompressionCodec, Encoding, EncodingMask, GzipLevel, ZstdLevel,
 };
+use par1_writer::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::ParquetMetaDataReader;
