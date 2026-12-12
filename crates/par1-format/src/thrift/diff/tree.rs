@@ -12,6 +12,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -200,6 +201,43 @@ impl DiffRng {
                 _ => self.next_u64() as u8,
             })
             .collect()
+    }
+
+    /// Valid UTF-8 string exercising 1-, 2-, 3-, and 4-byte code-point bounds.
+    pub(crate) fn boundary_utf8(&mut self, max_chars: usize) -> String {
+        const BOUNDARY_CHARS: &[char] = &[
+            '\0',
+            'a',
+            'z',
+            '\u{7f}',
+            '\u{80}',
+            'é',
+            '\u{7ff}',
+            '\u{800}',
+            '€',
+            '한',
+            '\u{d7ff}',
+            '\u{e000}',
+            '\u{ffff}',
+            '\u{10000}',
+            '😀',
+            '\u{10ffff}',
+        ];
+        let count = match self.below(6) {
+            0 => 0,
+            1 => 1,
+            2 => self.below(8.min(max_chars + 1)),
+            _ => self.below(max_chars + 1),
+        };
+        let mut s = String::with_capacity(count * 2);
+        for _ in 0..count {
+            if self.chance(70) {
+                s.push(*self.pick(BOUNDARY_CHARS));
+            } else {
+                s.push(char::from(b'a' + (self.next_u64() % 26) as u8));
+            }
+        }
+        s
     }
 }
 
@@ -801,6 +839,41 @@ fn gen_val(
     }
 }
 
+/// Generates a wire-encoded struct nested `target_depth` container levels deep
+/// (mixing structs, lists, sets, and maps) to exercise `MAX_SKIP_DEPTH` bounds.
+pub(crate) fn gen_deep_nested_bytes(rng: &mut DiffRng, target_depth: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(target_depth * 3 + 4);
+    let mut closes = 0usize;
+    for level in 0..target_depth.saturating_sub(1) {
+        let next_is_last = level + 2 == target_depth;
+        if next_is_last || rng.chance(55) {
+            // Struct field id 1, type Struct (0x1c).
+            out.push(0x1c);
+            closes += 1;
+        } else {
+            match rng.below(3) {
+                0 => {
+                    // field 1: list<struct> of len 1 -> consumes 2 levels (list + struct).
+                    out.extend_from_slice(&[0x19, 0x1c]);
+                    closes += 1;
+                }
+                1 => {
+                    // field 1: set<struct> of len 1.
+                    out.extend_from_slice(&[0x1a, 0x1c]);
+                    closes += 1;
+                }
+                _ => {
+                    // field 1: map<byte, struct> of len 1.
+                    out.extend_from_slice(&[0x1b, 0x01, 0x3c, 0x2a]);
+                    closes += 1;
+                }
+            }
+        }
+    }
+    out.resize(out.len() + closes + 1, 0x00);
+    out
+}
+
 /// Per-node probabilistic non-canonical encoding policy.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct EmitPolicy {
@@ -868,10 +941,33 @@ impl EmitPolicy {
     };
 }
 
-/// Result of emitting a `ThriftVal` struct with optional trailing bytes.
+/// Kind of wire token recorded during emission for targeted mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenKind {
+    FieldHeader,
+    FieldIdVarint,
+    I16Varint,
+    I32Varint,
+    I64Varint,
+    LenVarint,
+    ListHeader,
+    MapTypes,
+    BoolElem,
+    BinaryPayload,
+    Stop,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TokenSpan {
+    pub(crate) kind: TokenKind,
+    pub(crate) range: Range<usize>,
+}
+
+/// Result of emitting a `ThriftVal` struct with recorded token spans.
 #[derive(Debug, Clone)]
 pub(crate) struct Emitted {
     pub(crate) bytes: Vec<u8>,
+    pub(crate) tokens: Vec<TokenSpan>,
     pub(crate) trailing_len: usize,
 }
 
@@ -898,7 +994,16 @@ pub(crate) fn emit_varint_padded(out: &mut Vec<u8>, mut v: u64, target_len: usiz
     }
 }
 
-fn push_varint(out: &mut Vec<u8>, v: u64, max_pad: usize, rng: &mut DiffRng, policy: EmitPolicy) {
+fn push_varint(
+    out: &mut Vec<u8>,
+    tokens: &mut Vec<TokenSpan>,
+    kind: TokenKind,
+    v: u64,
+    max_pad: usize,
+    rng: &mut DiffRng,
+    policy: EmitPolicy,
+) {
+    let start = out.len();
     let target = if policy.padded_varint_pct > 0 && rng.chance(policy.padded_varint_pct) {
         let cap = max_pad.clamp(1, 10);
         if rng.chance(25) {
@@ -910,6 +1015,10 @@ fn push_varint(out: &mut Vec<u8>, v: u64, max_pad: usize, rng: &mut DiffRng, pol
         1
     };
     emit_varint_padded(out, v, target);
+    tokens.push(TokenSpan {
+        kind,
+        range: start..out.len(),
+    });
 }
 
 #[inline]
@@ -957,14 +1066,17 @@ fn random_unknown_field(rng: &mut DiffRng, seq: i16) -> (i16, ThriftVal) {
     (id, val)
 }
 
-/// Emits `fields` as a Thrift Compact struct according to `policy`.
-pub(crate) fn emit_struct(
+/// Emits `fields` as a Thrift Compact struct according to `policy`, returning
+/// wire bytes and token spans. `out_effective` (if needed) matches what a
+/// generic decoder reads from `bytes` (before any `trailing_len` suffix).
+pub(crate) fn emit_struct_with_tokens(
     fields: &[(i16, ThriftVal)],
     rng: &mut DiffRng,
     policy: EmitPolicy,
 ) -> Emitted {
     let mut bytes = Vec::new();
-    emit_struct_inner(&mut bytes, fields, rng, policy, 0);
+    let mut tokens = Vec::new();
+    emit_struct_inner(&mut bytes, &mut tokens, fields, rng, policy, 0);
     let trailing_len = if policy.trailing_max > 0 && rng.chance(70) {
         let len = match rng.below(5) {
             0 => 0,
@@ -982,12 +1094,14 @@ pub(crate) fn emit_struct(
     };
     Emitted {
         bytes,
+        tokens,
         trailing_len,
     }
 }
 
 fn emit_struct_inner(
     out: &mut Vec<u8>,
+    tokens: &mut Vec<TokenSpan>,
     fields: &[(i16, ThriftVal)],
     rng: &mut DiffRng,
     policy: EmitPolicy,
@@ -1030,13 +1144,24 @@ fn emit_struct_inner(
             other => other.element_type() as u8,
         };
         let delta = i32::from(*id) - i32::from(last);
+        let hdr_start = out.len();
         let use_short = (1..=15).contains(&delta) && !rng.chance(policy.long_header_pct);
         if use_short {
             out.push(((delta as u8) << 4) | ty_nibble);
+            tokens.push(TokenSpan {
+                kind: TokenKind::FieldHeader,
+                range: hdr_start..out.len(),
+            });
         } else {
             out.push(ty_nibble);
+            tokens.push(TokenSpan {
+                kind: TokenKind::FieldHeader,
+                range: hdr_start..out.len(),
+            });
             push_varint(
                 out,
+                tokens,
+                TokenKind::FieldIdVarint,
                 zigzag_u64(i64::from(*id)),
                 policy.max_i32_varint_len,
                 rng,
@@ -1045,15 +1170,21 @@ fn emit_struct_inner(
         }
         last = *id;
         if !matches!(val, ThriftVal::Bool(_)) {
-            emit_val_inner(out, val, rng, policy, depth + 1);
+            emit_val_inner(out, tokens, val, rng, policy, depth + 1);
         }
     }
 
+    let stop_pos = out.len();
     out.push(0x00);
+    tokens.push(TokenSpan {
+        kind: TokenKind::Stop,
+        range: stop_pos..out.len(),
+    });
 }
 
 fn emit_val_inner(
     out: &mut Vec<u8>,
+    tokens: &mut Vec<TokenSpan>,
     val: &ThriftVal,
     rng: &mut DiffRng,
     policy: EmitPolicy,
@@ -1061,16 +1192,23 @@ fn emit_val_inner(
 ) {
     match val {
         ThriftVal::Bool(b) => {
+            let start = out.len();
             let byte = match (*b, rng.chance(policy.zero_false_pct)) {
                 (true, _) => 1,
                 (false, true) => 0,
                 (false, false) => 2,
             };
             out.push(byte);
+            tokens.push(TokenSpan {
+                kind: TokenKind::BoolElem,
+                range: start..out.len(),
+            });
         }
         ThriftVal::Byte(b) => out.push(*b as u8),
         ThriftVal::I16(i) => push_varint(
             out,
+            tokens,
+            TokenKind::I16Varint,
             zigzag_u64(i64::from(*i)),
             policy.max_i32_varint_len,
             rng,
@@ -1078,28 +1216,68 @@ fn emit_val_inner(
         ),
         ThriftVal::I32(i) => push_varint(
             out,
+            tokens,
+            TokenKind::I32Varint,
             zigzag_u64(i64::from(*i)),
             policy.max_i32_varint_len,
             rng,
             policy,
         ),
-        ThriftVal::I64(i) => push_varint(out, zigzag_u64(*i), 10, rng, policy),
+        ThriftVal::I64(i) => push_varint(
+            out,
+            tokens,
+            TokenKind::I64Varint,
+            zigzag_u64(*i),
+            10,
+            rng,
+            policy,
+        ),
         ThriftVal::Double(bits) => out.extend_from_slice(&bits.to_le_bytes()),
         ThriftVal::Binary(b) => {
-            push_varint(out, b.len() as u64, policy.max_i32_varint_len, rng, policy);
+            push_varint(
+                out,
+                tokens,
+                TokenKind::LenVarint,
+                b.len() as u64,
+                policy.max_i32_varint_len,
+                rng,
+                policy,
+            );
+            let start = out.len();
             out.extend_from_slice(b);
+            if !b.is_empty() {
+                tokens.push(TokenSpan {
+                    kind: TokenKind::BinaryPayload,
+                    range: start..out.len(),
+                });
+            }
         }
         ThriftVal::List(elem, items) | ThriftVal::Set(elem, items) => {
             let is_list = matches!(val, ThriftVal::List(..));
+            let hdr_start = out.len();
             let en = elem_nibble(*elem, rng, policy);
             if is_list && items.is_empty() && rng.chance(policy.zero_empty_list_pct) {
                 out.push(0x00);
+                tokens.push(TokenSpan {
+                    kind: TokenKind::ListHeader,
+                    range: hdr_start..out.len(),
+                });
             } else if items.len() < 15 && !rng.chance(policy.long_list_pct) {
                 out.push(((items.len() as u8) << 4) | en);
+                tokens.push(TokenSpan {
+                    kind: TokenKind::ListHeader,
+                    range: hdr_start..out.len(),
+                });
             } else {
                 out.push(0xf0 | en);
+                tokens.push(TokenSpan {
+                    kind: TokenKind::ListHeader,
+                    range: hdr_start..out.len(),
+                });
                 push_varint(
                     out,
+                    tokens,
+                    TokenKind::LenVarint,
                     items.len() as u64,
                     policy.max_i32_varint_len,
                     rng,
@@ -1107,33 +1285,281 @@ fn emit_val_inner(
                 );
             }
             for item in items {
-                emit_val_inner(out, item, rng, policy, depth + 1);
+                emit_val_inner(out, tokens, item, rng, policy, depth + 1);
             }
         }
         ThriftVal::Map(k_elem, v_elem, pairs) => {
             push_varint(
                 out,
+                tokens,
+                TokenKind::LenVarint,
                 pairs.len() as u64,
                 policy.max_i32_varint_len,
                 rng,
                 policy,
             );
             if !pairs.is_empty() {
+                let start = out.len();
                 let kn = elem_nibble(*k_elem, rng, policy);
                 let vn = elem_nibble(*v_elem, rng, policy);
                 out.push((kn << 4) | vn);
+                tokens.push(TokenSpan {
+                    kind: TokenKind::MapTypes,
+                    range: start..out.len(),
+                });
                 for (k, v) in pairs {
-                    emit_val_inner(out, k, rng, policy, depth + 1);
-                    emit_val_inner(out, v, rng, policy, depth + 1);
+                    emit_val_inner(out, tokens, k, rng, policy, depth + 1);
+                    emit_val_inner(out, tokens, v, rng, policy, depth + 1);
                 }
             }
         }
         ThriftVal::Struct(fields) => {
-            emit_struct_inner(out, fields, rng, policy, depth);
+            emit_struct_inner(out, tokens, fields, rng, policy, depth);
         }
         ThriftVal::Uuid(u) => out.extend_from_slice(u),
         ThriftVal::Skipped(_) => panic!("cannot emit Skipped directly"),
     }
+}
+
+/// Applies targeted token-level mutation(s) to an `Emitted` buffer:
+/// single-token corruption, truncation at a token boundary, lying lengths,
+/// varint overflows, or multi-byte havoc (2..=8 edits).
+pub(crate) fn mutate_tokens(emitted: &Emitted, rng: &mut DiffRng) -> Vec<u8> {
+    let mut buf = emitted.bytes.clone();
+    if buf.is_empty() || emitted.tokens.is_empty() {
+        return buf;
+    }
+
+    match rng.below(10) {
+        // Truncate right at or inside a token boundary (before end of struct).
+        0..=1 => {
+            let tok = rng.pick(&emitted.tokens);
+            let cut = match rng.below(3) {
+                0 => tok.range.start,
+                1 => tok.range.end.saturating_sub(1),
+                _ => rng.below(buf.len()),
+            };
+            buf.truncate(cut.min(buf.len()));
+        }
+        // Single targeted token edit.
+        2..=6 => {
+            let tok = rng.pick(&emitted.tokens);
+            apply_token_edit(&mut buf, tok, rng);
+        }
+        // Multi-byte havoc (2..=8 combined token and raw byte mutations).
+        _ => {
+            let edits = rng.range_usize(2, 8);
+            // Apply one token replacement first while original offsets hold.
+            if rng.chance(70) {
+                let tok = rng.pick(&emitted.tokens);
+                apply_token_edit(&mut buf, tok, rng);
+            }
+            for _ in 1..edits {
+                if buf.is_empty() {
+                    buf.push(rng.next_u64() as u8);
+                    continue;
+                }
+                match rng.below(6) {
+                    0 => {
+                        let i = rng.below(buf.len());
+                        buf[i] ^= 1u8 << rng.below(8);
+                    }
+                    1 => {
+                        let i = rng.below(buf.len());
+                        buf[i] = *rng
+                            .pick(&[0x00, 0x01, 0x02, 0x0e, 0x0f, 0x10, 0x7f, 0x80, 0xf0, 0xff]);
+                    }
+                    2 => {
+                        let i = rng.below(buf.len());
+                        buf.remove(i);
+                    }
+                    3 => {
+                        let i = rng.below(buf.len() + 1);
+                        buf.insert(i, rng.next_u64() as u8);
+                    }
+                    4 => {
+                        // Flip MSB on a byte to alter varint length.
+                        let i = rng.below(buf.len());
+                        buf[i] ^= 0x80;
+                    }
+                    _ => {
+                        // Splice a short sub-slice inside the buffer.
+                        let src = rng.below(buf.len());
+                        let len = rng.range_usize(1, 8.min(buf.len() - src));
+                        let copy = buf[src..src + len].to_vec();
+                        let dst = rng.below(buf.len() + 1);
+                        buf.splice(dst..dst, copy);
+                    }
+                }
+            }
+        }
+    }
+    buf
+}
+
+fn replace_range(buf: &mut Vec<u8>, range: Range<usize>, replacement: &[u8]) {
+    if range.end <= buf.len() {
+        buf.splice(range, replacement.iter().copied());
+    }
+}
+
+fn apply_token_edit(buf: &mut Vec<u8>, tok: &TokenSpan, rng: &mut DiffRng) {
+    let range = tok.range.clone();
+    if range.end > buf.len() || range.is_empty() {
+        return;
+    }
+    match tok.kind {
+        TokenKind::FieldHeader => {
+            let b = buf[range.start];
+            buf[range.start] = match rng.below(5) {
+                0 => (b & 0xf0) | *rng.pick(&[0x00, 0x0e, 0x0f]), // invalid low nibble / non-zero stop
+                1 => (b & 0xf0) | (rng.range_usize(1, 13) as u8), // wrong wire type
+                2 => 0xf0 | (b & 0x0f),                           // max short delta
+                3 => b & 0x0f,                                    // drop delta to long-header form
+                _ => 0x00,                                        // premature stop
+            };
+        }
+        TokenKind::FieldIdVarint | TokenKind::I16Varint => {
+            let mut rep = Vec::new();
+            match rng.below(5) {
+                0 => emit_varint_padded(&mut rep, zigzag_u64(i64::from(i16::MAX) + 1), 1),
+                1 => emit_varint_padded(&mut rep, zigzag_u64(i64::from(i16::MIN) - 1), 1),
+                2 => rep.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00]), // 6B padded i16
+                3 => {
+                    rep.extend([0x80; 9]);
+                    rep.push(*rng.pick(&[0x02, 0x80, 0xff]));
+                }
+                _ => {
+                    buf[range.end - 1] |= 0x80; // extend varint into next byte
+                    return;
+                }
+            }
+            replace_range(buf, range, &rep);
+        }
+        TokenKind::I32Varint => {
+            let mut rep = Vec::new();
+            match rng.below(5) {
+                0 => emit_varint_padded(&mut rep, zigzag_u64(i64::from(i32::MAX) + 1), 1),
+                1 => emit_varint_padded(&mut rep, zigzag_u64(i64::from(i32::MIN) - 1), 1),
+                2 => rep.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00]), // 6B padded i32
+                3 => {
+                    rep.extend([0xff; 9]);
+                    rep.push(*rng.pick(&[0x02, 0x03, 0x80]));
+                }
+                _ => {
+                    buf[range.end - 1] |= 0x80;
+                    return;
+                }
+            }
+            replace_range(buf, range, &rep);
+        }
+        TokenKind::I64Varint => {
+            let mut rep = Vec::new();
+            match rng.below(4) {
+                0 => {
+                    rep.extend([0xff; 9]);
+                    rep.push(*rng.pick(&[0x01, 0x02, 0x7f, 0x80]));
+                }
+                1 => {
+                    rep.extend([0x80; 10]);
+                    rep.push(0x00); // 11-byte varint
+                }
+                2 => {
+                    buf[range.end - 1] |= 0x80;
+                    return;
+                }
+                _ => {
+                    let i = rng.range_usize(range.start, range.end - 1);
+                    buf[i] ^= 0x80;
+                    return;
+                }
+            }
+            replace_range(buf, range, &rep);
+        }
+        TokenKind::LenVarint => {
+            let rem = (buf.len() - range.end) as u64;
+            let lying = match rng.below(6) {
+                0 => rem.saturating_add(1),
+                1 => i32::MAX as u64,
+                2 => (i32::MAX as u64) + 1,
+                3 => u64::from(u32::MAX),
+                4 => u64::MAX,
+                _ => {
+                    let mut ovf = vec![0x80; 9];
+                    ovf.push(0x02);
+                    replace_range(buf, range, &ovf);
+                    return;
+                }
+            };
+            let mut rep = Vec::new();
+            emit_varint_padded(&mut rep, lying, 1);
+            replace_range(buf, range, &rep);
+        }
+        TokenKind::ListHeader => {
+            let b = buf[range.start];
+            match rng.below(4) {
+                0 => buf[range.start] = (b & 0xf0) | *rng.pick(&[0x00, 0x0e, 0x0f]),
+                1 => buf[range.start] = 0x00, // fastparquet empty list
+                2 => buf[range.start] = 0xe0 | (b & 0x0f), // claim 14 elements
+                _ => {
+                    let mut rep = vec![0xf0 | (b & 0x0f)];
+                    let lying = *rng.pick(&[
+                        15u64,
+                        (buf.len() as u64) + 1,
+                        i32::MAX as u64,
+                        (i32::MAX as u64) + 1,
+                    ]);
+                    emit_varint_padded(&mut rep, lying, 1);
+                    replace_range(buf, range, &rep);
+                }
+            }
+        }
+        TokenKind::MapTypes => {
+            let b = buf[range.start];
+            let bad = *rng.pick(&[0x00, 0x0e, 0x0f]);
+            buf[range.start] = if rng.chance(50) {
+                (bad << 4) | (b & 0x0f)
+            } else {
+                (b & 0xf0) | bad
+            };
+        }
+        TokenKind::BoolElem => {
+            buf[range.start] = *rng.pick(&[0x00, 0x01, 0x02, 0x03, 0x80, 0xff]);
+        }
+        TokenKind::BinaryPayload => {
+            // Mutate payload bytes (useful for `Template::matches` invariance & UTF-8).
+            let i = rng.range_usize(range.start, range.end - 1);
+            buf[i] = *rng.pick(&[0x00, 0x80, 0xfe, 0xff, buf[i] ^ 0x01]);
+        }
+        TokenKind::Stop => match rng.below(3) {
+            0 => {
+                buf.remove(range.start);
+            }
+            1 => buf[range.start] = *rng.pick(&[0x01, 0x10, 0x15, 0x1c, 0xff]),
+            _ => buf.insert(range.start, 0x00),
+        },
+    }
+}
+
+/// Corrupts a UTF-8 string with classic invalid UTF-8 byte sequences.
+pub(crate) fn mutate_utf8(s: &str, rng: &mut DiffRng) -> Vec<u8> {
+    const BAD_SEQS: &[&[u8]] = &[
+        &[0x80],                   // stray continuation
+        &[0xc0, 0xaf],             // overlong '/'
+        &[0xe0, 0x80, 0xaf],       // 3B overlong
+        &[0xed, 0xa0, 0x80],       // UTF-16 high surrogate U+D800
+        &[0xed, 0xbf, 0xbf],       // UTF-16 low surrogate U+DFFF
+        &[0xf4, 0x90, 0x80, 0x80], // U+110000 (past Unicode max)
+        &[0xe2, 0x82],             // truncated 3B sequence
+        &[0xf0, 0x9f, 0x98],       // truncated 4B sequence
+        &[0xfe],
+        &[0xff],
+    ];
+    let mut out = s.as_bytes().to_vec();
+    let seq = *rng.pick(BAD_SEQS);
+    let pos = rng.below(out.len() + 1);
+    out.splice(pos..pos, seq.iter().copied());
+    out
 }
 
 /// Depth budget matching `MAX_SKIP_DEPTH` for recursive test helpers.

@@ -20,14 +20,19 @@ use thrift::protocol::{
 
 use super::{
     Decoder, ElementType, FieldType, ListEncoder, MAX_SKIP_DEPTH, StructEncoder, ThriftError,
+    encode_varint, varint_len,
 };
 use tree::{
-    DiffRng, EmitPolicy, GenOpts, TEST_DEPTH, ThriftVal, emit_struct, gen_struct,
+    DiffRng, EmitPolicy, GenOpts, TEST_DEPTH, ThriftVal, emit_struct_with_tokens,
+    emit_varint_padded, gen_deep_nested_bytes, gen_struct, mutate_tokens, mutate_utf8,
     parse_struct_for_test, run_cases,
 };
 
 const PAST_CANONICAL_FAILURES: &[u64] = &[];
 const PAST_NON_CANONICAL_FAILURES: &[u64] = &[];
+const PAST_MUTATED_FAILURES: &[u64] = &[];
+const PAST_UTF8_FAILURES: &[u64] = &[];
+const PAST_VARINT_FAILURES: &[u64] = &[];
 
 fn elem_to_ttype(elem: ElementType) -> TType {
     match elem {
@@ -394,6 +399,24 @@ fn assert_val_matches_generated(actual: &ThriftVal, expected: &ThriftVal, label:
     }
 }
 
+/// Dead-simple byte-by-byte unsigned LEB128 decoder capped at 10 bytes with
+/// strict bit-63 overflow check, used as the reference for `Decoder`'s fast
+/// varint methods.
+fn ref_varint(buf: &[u8]) -> Result<(u64, usize), ThriftError> {
+    let mut acc = 0u64;
+    for (i, &b) in buf.iter().enumerate() {
+        let shift = (i as u32) * 7;
+        if i == 9 && b > 1 {
+            return Err(ThriftError::VarintOverflow);
+        }
+        acc |= u64::from(b & 0x7f) << shift;
+        if b < 0x80 {
+            return Ok((acc, i + 1));
+        }
+    }
+    Err(ThriftError::Eof)
+}
+
 #[test]
 fn canonical_differential_vs_apache_thrift() {
     run_cases(
@@ -476,7 +499,8 @@ fn non_canonical_differential_vs_apache_thrift() {
 
             // A) Standard non-canonical wire forms: BOTH `par1` and Apache `thrift` MUST accept
             //    and decode the exact same tree + skipped raw byte slices + consumed length.
-            let std_emitted = emit_struct(&tree, &mut rng, EmitPolicy::STANDARD_NON_CANONICAL);
+            let std_emitted =
+                emit_struct_with_tokens(&tree, &mut rng, EmitPolicy::STANDARD_NON_CANONICAL);
             let want_len = std_emitted.struct_bytes().len();
             let (par1_vals, par1_len) =
                 decode_par1(&std_emitted.bytes).expect("par1 accepts standard non-canonical");
@@ -491,7 +515,7 @@ fn non_canonical_differential_vs_apache_thrift() {
             // B) Full Parquet quirks (fastparquet `0x00` empty lists, up-to-10B padded i16/i32
             //    varints, bool tag `1`/`2`, `false=0`): `par1` MUST always accept, and whenever
             //    Apache `thrift` also accepts, both MUST match verbatim.
-            let pq_emitted = emit_struct(&tree, &mut rng, EmitPolicy::PARQUET_QUIRKS);
+            let pq_emitted = emit_struct_with_tokens(&tree, &mut rng, EmitPolicy::PARQUET_QUIRKS);
             let pq_len = pq_emitted.struct_bytes().len();
             let (par1_pq, par1_pq_len) =
                 decode_par1(&pq_emitted.bytes).expect("par1 accepts parquet quirk encoding");
@@ -508,6 +532,202 @@ fn non_canonical_differential_vs_apache_thrift() {
             if let Some(ref_skip) = skip_thrift_struct(&pq_emitted.bytes) {
                 assert_eq!(ref_skip, pq_len);
             }
+        },
+    );
+}
+
+#[test]
+fn mutated_and_random_differential_vs_apache_thrift() {
+    run_cases(
+        "thrift::diff::mutated_and_random_differential_vs_apache_thrift",
+        0x51a7_0003_dead_beef,
+        2_000,
+        PAST_MUTATED_FAILURES,
+        |seed| {
+            let mut rng = DiffRng::new(seed);
+            let bytes = match rng.below(10) {
+                0 => {
+                    // Pure raw random bytes (short).
+                    let len = rng.below(65);
+                    (0..len).map(|_| rng.next_u64() as u8).collect()
+                }
+                1 => {
+                    // Nesting depth right across `MAX_SKIP_DEPTH` (64).
+                    let target = rng.range_usize(60, 68);
+                    gen_deep_nested_bytes(&mut rng, target)
+                }
+                _ => {
+                    let opts = GenOpts {
+                        max_depth: 4,
+                        max_fields: 8,
+                        max_list_len: 16,
+                        max_binary_len: 48,
+                        node_budget: 48,
+                        ..GenOpts::default()
+                    };
+                    let tree = gen_struct(&mut rng, opts);
+                    let policy = if rng.chance(50) {
+                        EmitPolicy::STANDARD_NON_CANONICAL
+                    } else {
+                        EmitPolicy::PARQUET_QUIRKS
+                    };
+                    let emitted = emit_struct_with_tokens(&tree, &mut rng, policy);
+                    mutate_tokens(&emitted, &mut rng)
+                }
+            };
+
+            let par1_dec = decode_par1(&bytes);
+            let par1_skip = skip_par1_struct(&bytes);
+            if let Ok((ref vals, len)) = par1_dec {
+                assert!(len <= bytes.len());
+                assert_eq!(par1_skip, Ok(len), "skip must agree with typed decode");
+                if let Some((ref_vals, ref_len)) = decode_thrift(&bytes) {
+                    assert_eq!(len, ref_len, "consumed byte mismatch on {bytes:02x?}");
+                    assert_eq!(vals, &ref_vals, "decoded tree mismatch on {bytes:02x?}");
+                }
+            }
+            if let Ok(skip_len) = par1_skip {
+                assert!(skip_len <= bytes.len());
+                if let Some(ref_skip_len) = skip_thrift_struct(&bytes) {
+                    assert_eq!(skip_len, ref_skip_len, "skip byte mismatch on {bytes:02x?}");
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn string_utf8_differential_vs_apache_thrift() {
+    run_cases(
+        "thrift::diff::string_utf8_differential_vs_apache_thrift",
+        0x51a7_0004_cafe_f00d,
+        1_000,
+        PAST_UTF8_FAILURES,
+        |seed| {
+            let mut rng = DiffRng::new(seed);
+            let s = rng.boundary_utf8(40);
+            let is_valid = rng.chance(50);
+            let payload = if is_valid {
+                s.as_bytes().to_vec()
+            } else {
+                mutate_utf8(&s, &mut rng)
+            };
+
+            let mut wire = Vec::new();
+            let pad = if rng.chance(25) {
+                rng.range_usize(1, 5)
+            } else {
+                1
+            };
+            emit_varint_padded(&mut wire, payload.len() as u64, pad);
+            wire.extend_from_slice(&payload);
+            let expected_len = wire.len();
+            if rng.chance(40) {
+                wire.push(0xaa);
+            }
+
+            let mut dec = Decoder::new(&wire);
+            let par1_res = dec.string().map(str::to_owned);
+            let par1_consumed = wire.len() - dec.remaining();
+
+            let cfg = bounded_thrift_config(wire.len());
+            let mut prot = TCompactInputProtocol::with_config(Cursor::new(wire.as_slice()), cfg);
+            let ref_res = prot.read_string();
+            let ref_consumed = prot.stream_position().unwrap() as usize;
+
+            match (par1_res, ref_res) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a, b);
+                    assert_eq!(par1_consumed, expected_len);
+                    assert_eq!(ref_consumed, expected_len);
+                }
+                (Err(ThriftError::InvalidUtf8), Err(_)) => {}
+                (a, b) => {
+                    panic!("utf8 parity mismatch: par1={a:?}, thrift={b:?}, payload={payload:02x?}")
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn varint_family_differential() {
+    run_cases(
+        "thrift::diff::varint_family_differential",
+        0x51a7_0005_1122_3344,
+        4_000,
+        PAST_VARINT_FAILURES,
+        |seed| {
+            let mut rng = DiffRng::new(seed);
+
+            // 1) Single-varint slice: canonical, overlong padded (1..=10B), overflowing,
+            //    truncated, or completely random, with 0..=16 trailing padding bytes.
+            let mut buf = Vec::new();
+            match rng.below(6) {
+                0 => {
+                    let v = rng.boundary_u64();
+                    encode_varint(&mut buf, v);
+                    assert_eq!(buf.len(), varint_len(v));
+                }
+                1 => {
+                    let v = rng.boundary_u64();
+                    let target = rng.range_usize(1, 10);
+                    emit_varint_padded(&mut buf, v, target);
+                }
+                2 => {
+                    // Overflow on 10th byte (2..=255) or 11+ continuation bytes.
+                    let n = rng.range_usize(9, 13);
+                    for _ in 0..n {
+                        buf.push((rng.next_u64() as u8) | 0x80);
+                    }
+                    buf.push(*rng.pick(&[0x00, 0x02, 0x03, 0x7f, 0x80, 0xff]));
+                }
+                3 => {
+                    // Truncated (all MSB set, length 0..=9).
+                    let n = rng.below(10);
+                    for _ in 0..n {
+                        buf.push((rng.next_u64() as u8) | 0x80);
+                    }
+                }
+                _ => {
+                    let n = rng.below(16);
+                    for _ in 0..n {
+                        buf.push(rng.next_u64() as u8);
+                    }
+                }
+            }
+            if rng.chance(70) && !buf.iter().all(|&b| b >= 0x80) {
+                let pad = rng.below(17);
+                for _ in 0..pad {
+                    buf.push(rng.next_u64() as u8);
+                }
+            }
+
+            let expected = ref_varint(&buf);
+
+            let mut d1 = Decoder::new(&buf);
+            let r1 = d1.varint().map(|v| (v, buf.len() - d1.remaining()));
+            assert_eq!(r1, expected, "varint mismatch on {buf:02x?}");
+
+            let zigzag = |v: u64| (v >> 1) as i64 ^ -((v & 1) as i64);
+            let mut d2 = Decoder::new(&buf);
+            let r2 = d2.i64().map(|v| (v, buf.len() - d2.remaining()));
+            assert_eq!(
+                r2,
+                expected.map(|(v, len)| (zigzag(v), len)),
+                "i64 mismatch on {buf:02x?}"
+            );
+
+            let mut d3 = Decoder::new(&buf);
+            let r3 = d3.i32().map(|v| (v, buf.len() - d3.remaining()));
+            let want_i32 = expected.and_then(|(v, len)| {
+                if v > u64::from(u32::MAX) {
+                    Err(ThriftError::IntOverflow)
+                } else {
+                    Ok((zigzag(v) as i32, len))
+                }
+            });
+            assert_eq!(r3, want_i32, "i32 mismatch on {buf:02x?}");
         },
     );
 }
