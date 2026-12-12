@@ -8,6 +8,7 @@ members = [
     "crates/par1-format",
     "crates/par1-ir",
     "crates/par1-kernel",
+    "crates/par1-object-store",
     "crates/par1-reader",
     "crates/par1-writer",
 ]
