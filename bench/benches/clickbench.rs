@@ -1,5 +1,5 @@
 //! ClickBench reader benchmark comparing `parquet`'s `ParquetPushDecoder`
-//! (`old`) and `par1::arrow::reader::ParquetReader` (`new`) on `hits_1.parquet`
+//! (`old`) and `par1_arrow::reader::ParquetReader` (`new`) on `hits_1.parquet`
 //! (105 columns, 1,000,000 rows).
 //!
 //! Covers the 22 filter-and-projection query patterns from `arrow-rs`'s
@@ -43,7 +43,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
-use par1::arrow::reader::{
+use par1_arrow::reader::{
     ColumnPred, ColumnTarget, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
     PreparedMetadata, Projection, ReadOptions, ScalarValue, SchemaOptions,
 };

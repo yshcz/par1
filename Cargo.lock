@@ -830,12 +830,7 @@ dependencies = [
 name = "par1"
 version = "0.1.0"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-schema",
  "bytes",
- "par1-arrow",
- "par1-compat",
  "par1-compress",
  "par1-format",
  "par1-ir",
@@ -881,6 +876,7 @@ dependencies = [
  "hashbrown",
  "lz4_flex",
  "par1",
+ "par1-arrow",
  "par1-compress",
  "par1-format",
  "par1-kernel",

@@ -25,6 +25,7 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
 par1 = { path = "../crates/par1", features = ["full"] }
+par1-arrow = { workspace = true, features = ["full"] }
 par1-compress = { workspace = true, features = ["codecs"] }
 par1-format = { workspace = true }
 par1-kernel = { workspace = true }

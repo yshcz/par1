@@ -1,5 +1,5 @@
 //! NYC TLC Yellow Taxi reader benchmark comparing `parquet`'s
-//! `ParquetPushDecoder` (`old`) against `par1::arrow::reader::ParquetReader`
+//! `ParquetPushDecoder` (`old`) against `par1_arrow::reader::ParquetReader`
 //! (`new`).
 //!
 //! Suites:

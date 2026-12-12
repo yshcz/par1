@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE.txt)
 ![MSRV](https://img.shields.io/badge/rustc-1.97+-blue.svg)
 
-par1 is an alternative Apache Parquet implementation in Rust.
+par1 is a standalone Apache Parquet implementation in Rust.
 
 par1 is still in a very early stage and APIs may change, though it should cover most common Parquet workloads.
 
@@ -19,8 +19,8 @@ See the [API documentation](https://docs.rs/par1) for examples and the full API.
   - [x] Flat and nested columns
   - [x] Data Page v1 and v2
   - [x] Standalone Thrift metadata reader/writer
-  - [x] Arrow-compatible native columnar representation (`IrBatch`) with optional `arrow-rs` adapters
-  - [x] Bidirectional type bridge with the `parquet` crate (opt-in `compat` feature)
+  - [x] Arrow-compatible native columnar representation (`IrBatch`), with a separate `par1-arrow` adapter crate
+  - [x] Bidirectional type bridge with the `parquet` crate (separate `par1-compat` adapter crate)
   - [ ] Variant, Geometry/Geography
   - [ ] Parquet Modular Encryption
 - **Encodings**
@@ -48,30 +48,28 @@ See the [API documentation](https://docs.rs/par1) for examples and the full API.
 
 ## Usage
 
-par1 exposes 12 additive Cargo features, with none enabled by default. Start from an empty default set and enable only what you need.
+par1 exposes 10 additive Cargo features, with none enabled by default; enable only what your build needs.
 
 | Feature | Description |
 |---|---|
 | `reader` | par1 native Parquet reader |
 | `writer` | par1 native Parquet writer |
-| `arrow` | Arrow interop |
-| `compat` | `parquet` crate interop (writer only for now; implies `writer` + `arrow`) |
 | `codecs` | All bundled codecs (`snap`, `zstd`, `lz4`, `brotli`, `flate2-zlib-rs`) |
 | `snap`, `zstd`, `lz4`, `brotli`, `flate2-zlib-rs`, `flate2-rust_backend` | Individual compression codecs |
-| `full` | `reader` + `writer` + `codecs` + `arrow` (excludes `compat`) |
+| `full` | `reader` + `writer` + `codecs` |
 
 Native (`IrBatch`):
 
 ```toml
 [dependencies]
-par1 = { version = "0.1.0", features = ["reader", "writer", "codecs"] }
+par1 = { version = "0.1.0", features = ["full"] }
 ```
 
-Arrow (`RecordBatch`):
+Arrow (`RecordBatch`) — depend on `par1-arrow` directly (`full` enables `ipc`, `reader`, `writer`, and `codecs`):
 
 ```toml
 [dependencies]
-par1 = { version = "0.1.0", features = ["full"] }
+par1-arrow = { version = "0.1.0", features = ["full"] }
 arrow-array = "60.2"
 arrow-schema = "60.2"
 ```
@@ -84,7 +82,7 @@ use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use par1::arrow::writer::ParquetWriter;
+use par1_arrow::writer::ParquetWriter;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schema = Arc::new(Schema::new(vec![
@@ -115,7 +113,7 @@ Read an entire file with defaults via `ParquetReader::open`, or configure projec
 ```rust
 use std::fs::File;
 
-use par1::arrow::reader::{
+use par1_arrow::reader::{
     ColumnPred, ColumnTarget, Filter, OpenOptions, ParquetReader, Projection, ReadOptions,
     ScalarValue,
 };

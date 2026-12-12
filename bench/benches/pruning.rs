@@ -50,12 +50,12 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
-use par1::arrow::reader::{
+use par1_arrow::reader::{
     ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, Filter, OpenOptions, PageIndexPolicy,
     ParquetReader, PreparedMetadata, Projection, PruningOptions, ReadOptions, ScalarValue,
     SchemaOptions,
 };
-use par1::arrow::writer::{
+use par1_arrow::writer::{
     BloomFilterOptions, ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel,
     WriteOptions,
 };

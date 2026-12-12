@@ -17,7 +17,7 @@ use arrow_array::{
 };
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
-use par1::arrow::writer::{BloomFilterOptions, Compression, DataPageVersion, WriteOptions};
+use par1_arrow::writer::{BloomFilterOptions, Compression, DataPageVersion, WriteOptions};
 use parquet::basic::Compression as OldCompression;
 use parquet::file::properties::{
     WriterProperties as OldProperties, WriterVersion as OldWriterVersion,

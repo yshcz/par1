@@ -81,11 +81,10 @@ fn native_reader_module_paths() {
 fn reader_root_paths() {
     same_types!(par1, reader;
         BloomFilterLoader, ColumnPred, ColumnTarget, DecodeMetrics, FetchId, FetchPolicy,
-        FieldMatching, FileDecoder, Filter, FilterMetrics, FilterOrder,
-        IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage,
-        MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy, ParquetError,
-        ParquetPageIndex, PreparedMetadata, Projection, PruningOptions, RangeKind, ReadOptions,
-        RequestId,
+        FieldMatching, FileDecoder, Filter, FilterMetrics, FilterOrder, IoBudget, IoFetch,
+        IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder,
+        OpenOptions, PageIndexLoader, PageIndexPolicy, ParquetError, ParquetPageIndex,
+        PreparedMetadata, Projection, PruningOptions, RangeKind, ReadOptions, RequestId,
         RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
         SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
     );
@@ -116,42 +115,5 @@ fn reader_native_signatures() {
     let _: fn(Mask<'_>) -> par1::RowSelection = par1::RowSelection::from_mask;
     let _: fn(&par1::RowSelection) -> Bitmap = par1::RowSelection::to_mask;
     let _: fn(&par1::StatisticsConverter<'_>, &[usize]) -> par1::Result<IrColumn> =
-        |stats, row_groups| stats.row_group_mins(row_groups);
-}
-
-#[cfg(feature = "arrow")]
-#[test]
-fn reader_arrow_signatures() {
-    use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
-    use arrow_buffer::BooleanBuffer;
-    use arrow_schema::{FieldRef, SchemaRef};
-    use par1::arrow::reader::{self, filter, metadata, pruning, selection};
-
-    check_module_paths!(ArrayFilter, BatchFilter);
-    type Reader = reader::ParquetReader<File>;
-    type DecodeBatch = reader::Result<reader::PollDecode<RecordBatch>>;
-    type NextBatch = Option<reader::Result<RecordBatch>>;
-    let _: fn(&mut Reader) -> NextBatch = Reader::next;
-    let _: fn(&mut reader::RowGroupDecoder) -> NextBatch = reader::RowGroupDecoder::next;
-    let _: fn(&mut reader::FileDecoder) -> DecodeBatch = reader::FileDecoder::poll_batch;
-    let _: fn(&reader::PreparedMetadata) -> &SchemaRef = metadata::PreparedMetadata::arrow_schema;
-    let _: fn(&reader::PreparedMetadata, SchemaRef) -> reader::Result<reader::PreparedMetadata> =
-        metadata::PreparedMetadata::with_requested_schema;
-    let _: fn(&reader::LeafMapping, usize) -> Option<&FieldRef> =
-        metadata::LeafMapping::arrow_field_for_leaf;
-    let _: fn(BooleanBuffer) -> reader::RowSelection = selection::RowSelection::from_mask;
-    let _: fn(&reader::RowSelection) -> BooleanBuffer = selection::RowSelection::to_mask;
-
-    type ArrayFn = fn(&dyn filter::ArrayFilter, &dyn Array) -> reader::Result<BooleanArray>;
-    type BatchFn = fn(&dyn filter::BatchFilter, &RecordBatch) -> reader::Result<BooleanArray>;
-    let _: ArrayFn = |f, array| f.filter(array);
-    let _: BatchFn = |f, batch| f.filter(batch);
-
-    type Targets<'a> = &'a [(usize, usize)];
-    let _: fn(
-        &metadata::PreparedMetadata,
-        Targets<'_>,
-    ) -> reader::Result<metadata::BloomFilterLoader> = metadata::BloomFilterLoader::new;
-    let _: fn(&pruning::StatisticsConverter<'_>, &[usize]) -> reader::Result<ArrayRef> =
         |stats, row_groups| stats.row_group_mins(row_groups);
 }
