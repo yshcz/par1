@@ -15,7 +15,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::statistics::Statistics;
 
-use crate::page_header::tests::reference_header;
+use crate::test_util::reference_header;
 
 /// A decoded Thrift value, to compare and re-encode whole structs.
 #[derive(Debug, Clone, PartialEq)]

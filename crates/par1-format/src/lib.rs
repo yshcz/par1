@@ -6,7 +6,7 @@
 //!   and compression settings.
 //! - [`schema`]: Parquet schema trees, Thrift `SchemaElement` encoding, and
 //!   [`schema::SchemaDescriptor`].
-//! - [`statistics`]: column chunk and page statistics values and encoding.
+//! - [`statistics`]: column chunk and page statistics values.
 //! - [`metadata`]: file, row group, and column chunk metadata, page indexes,
 //!   and Thrift footer/index encoding and decoding.
 //! - [`page_header`]: Data Page v1/v2 and dictionary page header encoding and

@@ -598,7 +598,7 @@ impl FramerCore {
         for (chunk, filter) in columns.iter_mut().zip(filters.iter_mut()) {
             if let Some(filter) = filter.take() {
                 let start = out.len();
-                filter.write(&mut *out)?;
+                filter.encode(out);
                 let length = i32::try_from(out.len() - start)
                     .map_err(|_| general("bloom filter larger than i32::MAX bytes"))?;
 

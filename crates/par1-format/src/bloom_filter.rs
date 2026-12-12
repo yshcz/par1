@@ -6,10 +6,8 @@
 //!
 //! [specification]: https://github.com/apache/parquet-format/blob/master/BloomFilter.md
 
-use std::io::Write;
-
 use crate::errors::{ParquetError, Result};
-use crate::thrift::{Decoder, FieldHeader, FieldType, MAX_I32_LEN, StructEncoder};
+use crate::thrift::{Decoder, FieldType, Fields, MAX_I32_LEN, StructEncoder};
 
 /// The salt of the specification, one per word of a block.
 const SALT: [u32; 8] = [
@@ -151,42 +149,58 @@ impl BloomFilterHeader {
             })
     }
 
-    /// Writes the header in the Thrift compact protocol.
-    pub fn write<W: Write>(&self, mut writer: W) -> Result<()> {
-        let mut buf = Vec::with_capacity(MAX_HEADER_LEN);
-        encode_header(self, &mut buf);
-        writer.write_all(&buf)?;
-        Ok(())
+    /// Appends the header to `out` in the Thrift compact protocol.
+    ///
+    /// Wire layout:
+    /// ```text
+    /// 0x15 varint     field 1, i32: num_bytes, zigzag
+    /// 0x1c 0x1c 0 0   field 2, struct: field 1, struct (empty), stop; stop
+    /// 0x1c 0x1c 0 0   field 3, likewise
+    /// 0x1c 0x1c 0 0   field 4, likewise
+    /// 0               stop
+    /// ```
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        let Self {
+            num_bytes,
+            algorithm: BloomFilterAlgorithm::BLOCK,
+            hash: BloomFilterHash::XXHASH,
+            compression: BloomFilterCompression::UNCOMPRESSED,
+        } = *self;
+
+        out.reserve(MAX_HEADER_LEN);
+        let mut w = StructEncoder::new(out);
+        w.i32(1, num_bytes);
+        for id in 2..=4 {
+            let mut union = w.begin_struct(id);
+            union.empty_struct(1);
+            union.end();
+        }
+        w.end();
     }
 
-    /// Reads a header in the Thrift compact protocol from the start of
-    /// `bytes`, and returns it with the number of bytes it took. Fields of
-    /// the header it does not know are skipped; variants of its unions it
-    /// does not know are an error. The bitset length is not checked here
-    /// (see [`Self::bitset_length`]).
+    /// Decodes a header in the Thrift compact protocol from the start of
+    /// `bytes`, returning it with the number of bytes consumed. Unknown
+    /// fields are skipped, repeated field ids (`0..64`) are rejected, and
+    /// unknown union variants return [`ParquetError::NYI`]. The bitset length
+    /// is not checked here (see [`Self::bitset_length`]).
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize)> {
         let mut r = Decoder::new(bytes);
         let (mut num_bytes, mut algorithm, mut hash, mut compression) = (None, None, None, None);
-        let mut last = 0;
+        let mut fields = Fields::default();
 
-        while let Some(f) = next_field(&mut r, &mut last)? {
+        while let Some(f) = fields.next(&mut r)? {
             match (f.id, f.ty) {
-                (1, FieldType::I32) => {
-                    let v = r.i64()?;
-                    num_bytes = Some(i32::try_from(v).map_err(|_| {
-                        ParquetError::General(format!("Bloom filter num_bytes {v} is not an i32"))
-                    })?);
-                }
+                (1, FieldType::I32) => num_bytes = Some(r.i32()?),
                 (2, FieldType::Struct) => {
-                    union(&mut r, "algorithm")?;
+                    decode_union(&mut r, "algorithm")?;
                     algorithm = Some(BloomFilterAlgorithm::BLOCK);
                 }
                 (3, FieldType::Struct) => {
-                    union(&mut r, "hash")?;
+                    decode_union(&mut r, "hash")?;
                     hash = Some(BloomFilterHash::XXHASH);
                 }
                 (4, FieldType::Struct) => {
-                    union(&mut r, "compression")?;
+                    decode_union(&mut r, "compression")?;
                     compression = Some(BloomFilterCompression::UNCOMPRESSED);
                 }
                 (1..=4, ty) => {
@@ -195,7 +209,7 @@ impl BloomFilterHeader {
                         f.id, ty as u8
                     )));
                 }
-                (_, ty) => skip(&mut r, ty as u8, false, 0)?,
+                (_, ty) => r.skip(ty)?,
             }
         }
 
@@ -217,68 +231,18 @@ impl BloomFilterHeader {
 /// thirteen bytes of three unions and the stop.
 const MAX_HEADER_LEN: usize = 1 + MAX_I32_LEN + 13;
 
-/// Appends `header` to `out`:
-///
-/// ```text
-/// 0x15 varint     field 1, i32: num_bytes, zigzag
-/// 0x1c 0x1c 0 0   field 2, struct: field 1, struct (empty), stop; stop
-/// 0x1c 0x1c 0 0   field 3, likewise
-/// 0x1c 0x1c 0 0   field 4, likewise
-/// 0               stop
-/// ```
-fn encode_header(header: &BloomFilterHeader, out: &mut Vec<u8>) {
-    let BloomFilterHeader {
-        num_bytes,
-        algorithm: BloomFilterAlgorithm::BLOCK,
-        hash: BloomFilterHash::XXHASH,
-        compression: BloomFilterCompression::UNCOMPRESSED,
-    } = *header;
-
-    let mut w = StructEncoder::new(out);
-    w.i32(1, num_bytes);
-    for id in 2..=4 {
-        let mut union = w.begin_struct(id);
-        union.empty_struct(1);
-        union.end();
-    }
-    w.end();
-}
-
-/// The depth of nested structs and collections the header reader skips.
-const MAX_DEPTH: u8 = 32;
-
-/// The next field of a struct, or `None` at its end. A field header with
-/// type 0 is the stop only as the byte 0.
-fn next_field(r: &mut Decoder<'_>, last: &mut i16) -> Result<Option<FieldHeader>> {
-    if let Some(&b) = r.as_slice().first()
-        && b != 0
-        && b & 0x0f == 0
-    {
-        return Err(invalid_type(0));
-    }
-
-    Ok(r.next_field(last)?)
-}
-
-fn invalid_type(ty: u8) -> ParquetError {
-    ParquetError::General(format!(
-        "Bloom filter header has the invalid Thrift type {ty}"
-    ))
-}
-
-/// Reads a union whose only known variant is field 1, an empty struct.
-fn union(r: &mut Decoder<'_>, name: &str) -> Result<()> {
-    let mut last = 0;
+/// Decodes a union whose only known variant is field 1, an empty struct.
+fn decode_union(r: &mut Decoder<'_>, name: &str) -> Result<()> {
+    let mut fields = Fields::default();
     let mut found = false;
-    while let Some(f) = next_field(r, &mut last)? {
+    while let Some(f) = fields.next(r)? {
         if (f.id, f.ty) != (1, FieldType::Struct) {
             return Err(ParquetError::NYI(format!(
                 "Bloom filter {name} with field {} of Thrift type {}",
                 f.id, f.ty as u8
             )));
         }
-
-        skip(r, FieldType::Struct as u8, false, 1)?;
+        r.skip(FieldType::Struct)?;
         found = true;
     }
 
@@ -286,65 +250,6 @@ fn union(r: &mut Decoder<'_>, name: &str) -> Result<()> {
         return Err(ParquetError::General(format!(
             "Bloom filter {name} has no variant"
         )));
-    }
-
-    Ok(())
-}
-
-/// Skips a value of the Thrift type `ty`; `element` if it is an element of
-/// a collection, where a bool takes a byte. Unlike [`Decoder::skip`], the
-/// element type of an empty collection is not checked.
-fn skip(r: &mut Decoder<'_>, ty: u8, element: bool, depth: u8) -> Result<()> {
-    if depth >= MAX_DEPTH {
-        return Err(ParquetError::General(
-            "Bloom filter header is nested too deeply".to_owned(),
-        ));
-    }
-
-    match ty {
-        1 | 2 if !element => {}
-        1..=3 => {
-            r.i8()?;
-        }
-        4..=6 => {
-            r.varint()?;
-        }
-        7 => {
-            r.double()?;
-        }
-        8 => {
-            r.binary()?;
-        }
-        // Every element takes a byte at least, so the count is bounded by
-        // the input.
-        9 | 10 => {
-            let b = r.i8()? as u8;
-            let n = match b >> 4 {
-                15 => r.varint()?,
-                n => u64::from(n),
-            };
-            for _ in 0..n {
-                skip(r, b & 0x0f, true, depth + 1)?;
-            }
-        }
-        11 => {
-            let n = r.varint()?;
-            if n > 0 {
-                let b = r.i8()? as u8;
-                for _ in 0..n {
-                    skip(r, b >> 4, true, depth + 1)?;
-                    skip(r, b & 0x0f, true, depth + 1)?;
-                }
-            }
-        }
-        12 => {
-            let mut last = 0;
-            while let Some(f) = next_field(r, &mut last)? {
-                skip(r, f.ty as u8, false, depth + 1)?;
-            }
-        }
-        13 => r.skip(FieldType::Uuid)?,
-        _ => return Err(invalid_type(ty)),
     }
 
     Ok(())
@@ -505,23 +410,19 @@ impl Sbbf {
         BloomFilterHeader::new((self.blocks.len() * BLOCK_LEN) as i32)
     }
 
-    /// Writes the header and then the bitset. Does not flush `writer`.
-    pub fn write<W: Write>(&self, mut writer: W) -> Result<()> {
-        self.header().write(&mut writer)?;
-        self.write_bitset(writer)
+    /// Appends the header and then the bitset to `out`.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        self.header().encode(out);
+        self.encode_bitset(out);
     }
 
-    /// Writes the bitset: the words of the blocks in order, little-endian.
-    pub fn write_bitset<W: Write>(&self, mut writer: W) -> Result<()> {
-        const BLOCKS: usize = 128;
-        let mut buf = [[0; BLOCK_LEN]; BLOCKS];
-        for blocks in self.blocks.chunks(BLOCKS) {
-            for (b, block) in buf.iter_mut().zip(blocks) {
-                *b = block.to_le_bytes();
-            }
-            writer.write_all(buf[..blocks.len()].as_flattened())?;
+    /// Appends the bitset to `out`: the words of the blocks in order,
+    /// little-endian.
+    pub fn encode_bitset(&self, out: &mut Vec<u8>) {
+        out.reserve(self.blocks.len() * BLOCK_LEN);
+        for block in &self.blocks {
+            out.extend_from_slice(&block.to_le_bytes());
         }
-        Ok(())
     }
 }
 
@@ -546,7 +447,7 @@ mod tests {
 
     fn written(f: &Sbbf) -> Vec<u8> {
         let mut out = Vec::new();
-        f.write(&mut out).unwrap();
+        f.encode(&mut out);
         out
     }
 
@@ -598,7 +499,7 @@ mod tests {
             i32::MIN,
         ] {
             let mut buf = Vec::new();
-            encode_header(&BloomFilterHeader::new(num_bytes), &mut buf);
+            BloomFilterHeader::new(num_bytes).encode(&mut buf);
             assert!(buf.len() <= MAX_HEADER_LEN);
             let (header, len) = BloomFilterHeader::decode(&buf).unwrap();
             assert_eq!((header.num_bytes, len), (num_bytes, buf.len()));
@@ -934,6 +835,10 @@ mod tests {
             // a list claiming 2^63 elements
             &[
                 0x59, 0xf3, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x02,
+            ],
+            // repeated field id (num_bytes twice via long-form id 1)
+            &[
+                21, 64, 0x05, 0x02, 64, 28, 28, 0, 0, 28, 28, 0, 0, 28, 28, 0, 0, 0,
             ],
             // num_bytes of 64 for a bitset of 32
             &[21, 0x80, 0x01, 28, 28, 0, 0, 28, 28, 0, 0, 28, 28, 0, 0, 0],

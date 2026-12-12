@@ -51,22 +51,30 @@ macro_rules! closed_enum {
             /// Every variant, in the order of their codes.
             $(#[$use_attr])*
             pub const VARIANTS: &'static [Self] = &[$(Self::$variant),*];
+
+            /// The variant with Thrift wire code `code`, or `None` if unknown.
+            #[inline]
+            $(#[$use_attr])*
+            pub(crate) const fn from_code(code: i32) -> Option<Self> {
+                match code {
+                    $($code => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
         }
 
         display_as_debug!($name);
 
-        $(#[$use_attr])*
         impl TryFrom<i32> for $name {
             type Error = ParquetError;
 
             fn try_from(code: i32) -> Result<Self> {
-                match code {
-                    $($code => Ok(Self::$variant),)*
-                    _ => Err(general(format!(
+                Self::from_code(code).ok_or_else(|| {
+                    general(format!(
                         concat!("Unexpected ", stringify!($name), " {}"),
                         code
-                    ))),
-                }
+                    ))
+                })
             }
         }
 
@@ -213,11 +221,13 @@ impl EncodingMask {
     }
 
     /// Adds `val` to this mask.
+    #[inline]
     pub fn insert(&mut self, val: Encoding) {
         self.0 |= 1 << (val as i32);
     }
 
     /// Tests whether `val` is in this mask.
+    #[inline]
     pub fn is_set(&self, val: Encoding) -> bool {
         self.0 & (1 << (val as i32)) != 0
     }

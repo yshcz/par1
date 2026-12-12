@@ -7,8 +7,6 @@ pub use decode::{
     DataPageV1Fields, DataPageV2Fields, DictionaryPageFields, EncodingCode, PageHeader,
     PageHeaderOptions, PageKind, decode_page_header,
 };
-#[cfg(test)]
-pub(crate) use encode::tests;
 pub use encode::{
     DataPageV1Header, DataPageV2Header, DictionaryPageHeader, encode_data_page_v1_header,
     encode_data_page_v2_header, encode_dictionary_page_header,

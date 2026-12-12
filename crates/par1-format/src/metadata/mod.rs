@@ -64,6 +64,7 @@ pub use decode::{
 };
 pub use encode::{
     PARQUET_MAGIC, encode_column_index, encode_file_metadata, encode_footer, encode_offset_index,
+    encode_statistics,
 };
 pub use page_index::{
     ColumnIndex, ColumnIndexBuilder, OffsetIndex, OffsetIndexBuilder, PageIndexes, PageLocation,

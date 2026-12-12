@@ -31,11 +31,8 @@ impl EncodingCode {
 
     /// The encoding, `None` if this crate does not know the code.
     #[inline]
-    pub fn known(self) -> Option<Encoding> {
-        Encoding::VARIANTS
-            .iter()
-            .copied()
-            .find(|&e| i32::from(e) == self.0)
+    pub const fn known(self) -> Option<Encoding> {
+        Encoding::from_code(self.0)
     }
 
     /// The encoding, or a [`ParquetError::NYI`] if this crate does not know
@@ -112,7 +109,7 @@ impl PageHeaderOptions {
     }
 }
 
-/// A page header read by [`decode_page_header`]. Sizes exclude the header.
+/// A page header read by [`decode_page_header`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageHeader<'a> {
     /// The size of the body after decompression (Thrift

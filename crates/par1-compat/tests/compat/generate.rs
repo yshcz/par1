@@ -537,7 +537,7 @@ pub fn random_file(rng: &mut Rng) -> File {
             let filter = rng.chance(30).then(|| random_bloom_filter(rng));
             if let Some(filter) = &filter {
                 let start = out.len();
-                filter.write(&mut out).unwrap();
+                filter.encode(&mut out);
                 chunk.bloom_filter_offset = Some(start as i64);
                 chunk.bloom_filter_length = rng.chance(80).then_some((out.len() - start) as i32);
             }

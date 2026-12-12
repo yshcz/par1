@@ -1371,7 +1371,7 @@ fn bloom_loader_clamps_header_probe_near_eof() {
     let mut sbbf = Sbbf::new_with_num_of_bytes(32);
     sbbf.insert_hash(hash_bytes(b"near-eof-hit"));
     let mut filter_bytes = Vec::new();
-    sbbf.write(&mut filter_bytes).unwrap();
+    sbbf.encode(&mut filter_bytes);
     assert!(filter_bytes.len() < 64);
 
     let mut buf = base_file.to_vec();
@@ -1397,7 +1397,7 @@ fn bloom_loader_clamps_header_probe_near_eof() {
     // round 1 and omitted without issuing an out-of-bounds round 2 read.
     let mut truncated = base_file.to_vec();
     let trunc_offset = truncated.len() as u64;
-    BloomFilterHeader::new(1024).write(&mut truncated).unwrap();
+    BloomFilterHeader::new(1024).encode(&mut truncated);
     truncated.extend_from_slice(&[0u8; 8]); // far short of 1024B bitset
     let trunc_size = truncated.len() as u64;
 
@@ -1453,9 +1453,7 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
 
     let bad_bitset_len_offset = out.len() as i64;
     let mut bad_bitset_payload = Vec::new();
-    BloomFilterHeader::new(33)
-        .write(&mut bad_bitset_payload)
-        .unwrap();
+    BloomFilterHeader::new(33).encode(&mut bad_bitset_payload);
     bad_bitset_payload.extend_from_slice(&[0u8; 40]);
     out.extend_from_slice(&bad_bitset_payload);
 

@@ -13,7 +13,7 @@ use crate::errors::error_from_parquet;
 /// Converts a bloom filter to `parquet`'s.
 pub fn bloom_filter_to_parquet(filter: &Sbbf) -> Result<pq::Sbbf> {
     let mut bitset = Vec::with_capacity(filter.num_blocks() * 32);
-    filter.write_bitset(&mut bitset)?;
+    filter.encode_bitset(&mut bitset);
     Ok(pq::Sbbf::new(&bitset))
 }
 
