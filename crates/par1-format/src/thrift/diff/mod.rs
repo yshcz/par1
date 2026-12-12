@@ -709,12 +709,21 @@ fn varint_family_differential() {
             let r1 = d1.varint().map(|v| (v, buf.len() - d1.remaining()));
             assert_eq!(r1, expected, "varint mismatch on {buf:02x?}");
 
-            let zigzag = |v: u64| (v >> 1) as i64 ^ -((v & 1) as i64);
+            let mut d_skip = Decoder::new(&buf);
+            let r_skip = d_skip
+                .skip_varint()
+                .map(|()| buf.len() - d_skip.remaining());
+            assert_eq!(
+                r_skip,
+                expected.map(|(_, len)| len),
+                "skip_varint mismatch on {buf:02x?}"
+            );
+
             let mut d2 = Decoder::new(&buf);
             let r2 = d2.i64().map(|v| (v, buf.len() - d2.remaining()));
             assert_eq!(
                 r2,
-                expected.map(|(v, len)| (zigzag(v), len)),
+                expected.map(|(v, len)| (Decoder::zigzag(v), len)),
                 "i64 mismatch on {buf:02x?}"
             );
 
@@ -724,7 +733,7 @@ fn varint_family_differential() {
                 if v > u64::from(u32::MAX) {
                     Err(ThriftError::IntOverflow)
                 } else {
-                    Ok((zigzag(v) as i32, len))
+                    Ok((Decoder::zigzag(v) as i32, len))
                 }
             });
             assert_eq!(r3, want_i32, "i32 mismatch on {buf:02x?}");

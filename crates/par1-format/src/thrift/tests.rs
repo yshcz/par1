@@ -186,12 +186,27 @@ fn varint_boundaries() {
         let groups = (64 - v.leading_zeros() as usize).max(1).div_ceil(7);
         assert_eq!(out.len(), groups, "{v}");
         assert_eq!(varint_len(v), groups, "{v}");
-        let mut r = Decoder::new(&out);
-        assert_eq!(r.varint(), Ok(v));
-        assert_eq!(r.remaining(), 0);
+        for pad in [0usize, 1, 4, 8, 10] {
+            for fill in [0x00u8, 0x5a, 0xff] {
+                let mut buf = out.clone();
+                buf.resize(out.len() + pad, fill);
+                let mut r = Decoder::new(&buf);
+                assert_eq!(r.varint(), Ok(v), "varint v={v} pad={pad} fill={fill:#x}");
+                assert_eq!(r.remaining(), pad);
+
+                let mut r = Decoder::new(&buf);
+                assert_eq!(
+                    r.skip_varint(),
+                    Ok(()),
+                    "skip_varint v={v} pad={pad} fill={fill:#x}"
+                );
+                assert_eq!(r.remaining(), pad);
+            }
+        }
 
         for n in 0..out.len() {
             assert_eq!(Decoder::new(&out[..n]).varint(), Err(ThriftError::Eof));
+            assert_eq!(Decoder::new(&out[..n]).skip_varint(), Err(ThriftError::Eof));
         }
     }
 
@@ -205,12 +220,17 @@ fn varint_is_capped_at_ten_bytes() {
     let mut max = vec![0xff; 9];
     max.push(0x01);
     assert_eq!(Decoder::new(&max).varint(), Ok(u64::MAX));
+    assert_eq!(Decoder::new(&max).skip_varint(), Ok(()));
 
     // A tenth byte with more than the 64th bit, or an eleventh byte.
     let mut over = vec![0xff; 9];
     over.push(0x02);
     assert_eq!(
         Decoder::new(&over).varint(),
+        Err(ThriftError::VarintOverflow)
+    );
+    assert_eq!(
+        Decoder::new(&over).skip_varint(),
         Err(ThriftError::VarintOverflow)
     );
     let mut long = vec![0x80; 10];
@@ -220,7 +240,15 @@ fn varint_is_capped_at_ten_bytes() {
         Err(ThriftError::VarintOverflow)
     );
     assert_eq!(
+        Decoder::new(&long).skip_varint(),
+        Err(ThriftError::VarintOverflow)
+    );
+    assert_eq!(
         Decoder::new(&[0x80; 64]).varint(),
+        Err(ThriftError::VarintOverflow)
+    );
+    assert_eq!(
+        Decoder::new(&[0x80; 64]).skip_varint(),
         Err(ThriftError::VarintOverflow)
     );
 
@@ -228,7 +256,9 @@ fn varint_is_capped_at_ten_bytes() {
     let mut padded = vec![0x80; 9];
     padded.push(0x00);
     assert_eq!(Decoder::new(&padded).varint(), Ok(0));
+    assert_eq!(Decoder::new(&padded).skip_varint(), Ok(()));
     assert_eq!(Decoder::new(&[0x81, 0x00]).varint(), Ok(1));
+    assert_eq!(Decoder::new(&[0x81, 0x00]).skip_varint(), Ok(()));
 }
 
 #[test]
