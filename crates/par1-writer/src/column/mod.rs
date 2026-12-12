@@ -35,6 +35,7 @@ use par1_format::types::Type as PhysicalType;
 
 use crate::options::WriteOptions;
 
+pub(crate) use chunk::ChunkSlice;
 pub use chunk::EncodedChunk;
 
 use bloom::ChunkHashes;
@@ -56,7 +57,8 @@ use values::{Decision, Step, ValueEncoder};
 /// but keeps its buffers. Encoders are `Send`, so the columns of a row group
 /// can be encoded on separate threads and the chunks appended in order with
 /// [`ParquetWriter::write_row_group`](crate::ParquetWriter::write_row_group) or
-/// [`RowGroupWriter::append`](crate::RowGroupWriter::append).
+/// [`RowGroupWriter::append`](crate::RowGroupWriter::append) (and their async
+/// equivalents on [`AsyncParquetWriter`](crate::AsyncParquetWriter)).
 ///
 /// Input that [`Self::write`] rejects as invalid leaves the encoder as it
 /// was. After any other error the chunk is incomplete, and every later call

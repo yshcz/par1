@@ -37,6 +37,7 @@ flate2-rust_backend = ["flate2", "par1-compress/flate2-rust_backend"]
 flate2-zlib-rs = ["flate2", "par1-compress/flate2-zlib-rs"]
 
 [dependencies]
+bytes = { version = "1.1", default-features = false, features = ["std"] }
 # CRC-32 of the page checksums; `std` detects the CRC instructions at run time.
 crc32fast = { workspace = true, features = ["std"] }
 par1-compress = { workspace = true }
@@ -50,7 +51,6 @@ arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
 arrow-schema = { workspace = true }
-bytes = { version = "1.1", default-features = false, features = ["std"] }
 par1-arrow = { path = "../par1-arrow", default-features = false, features = ["ipc", "writer"] }
 # `parquet`'s signatures for the writers, so that tests can drive them and
 # `parquet`'s writer with the same properties. Path-only (no version) so that
