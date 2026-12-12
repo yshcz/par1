@@ -351,6 +351,11 @@ fn read_key_values(r: &mut Decoder<'_>) -> DecodeResult<Vec<KeyValue>> {
 /// from the schema. The first member counts; an empty union or an unknown
 /// member is [`ColumnOrder::_Unknown`].
 fn read_column_order(r: &mut Decoder<'_>) -> DecodeResult<ColumnOrder> {
+    // Fast path for the standard `TypeDefinedOrder {}` union (`0x1c 0x00 0x00`).
+    if r.as_slice().first_chunk::<3>() == Some(&[0x1c, 0x00, 0x00]) {
+        let _ = r.take(3);
+        return Ok(ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED));
+    }
     let mut order = None;
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {

@@ -214,6 +214,47 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    /// Reads an unsigned varint, inlining the 1..=5-byte path (`< 2^35`,
+    /// covering all canonical `i32`s and offsets up to 16 GiB) so predictable
+    /// field lengths speculate without a cross-field data dependency.
+    #[inline(always)]
+    pub(crate) fn varint_inline(&mut self) -> ThriftResult<u64> {
+        let b0 = self.byte()?;
+        if b0 < 0x80 {
+            return Ok(u64::from(b0));
+        }
+        if let Some(rest) = self.buf.first_chunk::<4>() {
+            let mut v = u64::from(b0 & 0x7f);
+            let b1 = rest[0];
+            v |= u64::from(b1 & 0x7f) << 7;
+            if b1 < 0x80 {
+                self.buf = &self.buf[1..];
+                return Ok(v);
+            }
+            let b2 = rest[1];
+            v |= u64::from(b2 & 0x7f) << 14;
+            if b2 < 0x80 {
+                self.buf = &self.buf[2..];
+                return Ok(v);
+            }
+            let b3 = rest[2];
+            v |= u64::from(b3 & 0x7f) << 21;
+            if b3 < 0x80 {
+                self.buf = &self.buf[3..];
+                return Ok(v);
+            }
+            let b4 = rest[3];
+            v |= u64::from(b4 & 0x7f) << 28;
+            if b4 < 0x80 {
+                self.buf = &self.buf[4..];
+                return Ok(v);
+            }
+            self.buf = &self.buf[4..];
+            return self.finish_varint_from(v, 35);
+        }
+        self.finish_varint_from(u64::from(b0 & 0x7f), 7)
+    }
+
     fn long_varint(&mut self, first: u8) -> ThriftResult<u64> {
         if let Some(&chunk) = self.buf.first_chunk::<8>() {
             let word = u64::from_le_bytes(chunk);
@@ -329,6 +370,148 @@ impl<'a> Decoder<'a> {
         }
         self.buf = buf;
         Ok(())
+    }
+
+    /// Reads an unsigned varint, inlining the 1..=5-byte path (`< 2^35`) and
+    /// returning `Option` so speculative fast paths avoid packing a 24-byte
+    /// `ThriftResult` across every field branch.
+    #[inline(always)]
+    pub(crate) fn varint_opt(&mut self) -> Option<u64> {
+        let (&b0, rest) = self.buf.split_first()?;
+        if b0 < 0x80 {
+            self.buf = rest;
+            return Some(u64::from(b0));
+        }
+        if let Some(tail) = rest.first_chunk::<4>() {
+            let mut v = u64::from(b0 & 0x7f);
+            let b1 = tail[0];
+            v |= u64::from(b1 & 0x7f) << 7;
+            if b1 < 0x80 {
+                self.buf = &rest[1..];
+                return Some(v);
+            }
+            let b2 = tail[1];
+            v |= u64::from(b2 & 0x7f) << 14;
+            if b2 < 0x80 {
+                self.buf = &rest[2..];
+                return Some(v);
+            }
+            let b3 = tail[2];
+            v |= u64::from(b3 & 0x7f) << 21;
+            if b3 < 0x80 {
+                self.buf = &rest[3..];
+                return Some(v);
+            }
+            let b4 = tail[3];
+            v |= u64::from(b4 & 0x7f) << 28;
+            if b4 < 0x80 {
+                self.buf = &rest[4..];
+                return Some(v);
+            }
+            self.buf = &rest[4..];
+            return self.finish_varint_from(v, 35).ok();
+        }
+        self.buf = rest;
+        self.finish_varint_from(u64::from(b0 & 0x7f), 7).ok()
+    }
+
+    #[inline(always)]
+    pub(crate) fn i32_opt(&mut self) -> Option<i32> {
+        let v = self.varint_opt()?;
+        u32::try_from(v).ok().map(|_| Self::zigzag(v) as i32)
+    }
+
+    #[inline(always)]
+    pub(crate) fn i64_opt(&mut self) -> Option<i64> {
+        Some(Self::zigzag(self.varint_opt()?))
+    }
+
+    /// Reads `dst.len()` zigzag-encoded `i64` varints directly into
+    /// uninitialized slots, batching runs of 8 single-byte values and keeping
+    /// the slice cursor in registers without packing `ThriftResult` per item.
+    #[inline]
+    pub(crate) fn read_i64s_into(
+        &mut self,
+        dst: &mut [std::mem::MaybeUninit<i64>],
+    ) -> ThriftResult<()> {
+        let mut buf = self.buf;
+        let len = dst.len();
+        let mut i = 0;
+        while len - i >= 8
+            && let Some(chunk) = buf.first_chunk::<8>()
+            && u64::from_ne_bytes(*chunk) & 0x8080_8080_8080_8080 == 0
+        {
+            for (slot, &b) in dst[i..i + 8].iter_mut().zip(chunk) {
+                slot.write(Self::zigzag(u64::from(b)));
+            }
+            buf = &buf[8..];
+            i += 8;
+        }
+        while i < len {
+            let Some((&b0, rest)) = buf.split_first() else {
+                self.buf = buf;
+                return Err(ThriftError::Eof);
+            };
+            if b0 < 0x80 {
+                buf = rest;
+                dst[i].write(Self::zigzag(u64::from(b0)));
+                i += 1;
+                continue;
+            }
+            if let Some(tail) = rest.first_chunk::<4>() {
+                let mut v = u64::from(b0 & 0x7f);
+                let b1 = tail[0];
+                v |= u64::from(b1 & 0x7f) << 7;
+                if b1 < 0x80 {
+                    buf = &rest[1..];
+                    dst[i].write(Self::zigzag(v));
+                    i += 1;
+                    continue;
+                }
+                let b2 = tail[1];
+                v |= u64::from(b2 & 0x7f) << 14;
+                if b2 < 0x80 {
+                    buf = &rest[2..];
+                    dst[i].write(Self::zigzag(v));
+                    i += 1;
+                    continue;
+                }
+                let b3 = tail[2];
+                v |= u64::from(b3 & 0x7f) << 21;
+                if b3 < 0x80 {
+                    buf = &rest[3..];
+                    dst[i].write(Self::zigzag(v));
+                    i += 1;
+                    continue;
+                }
+                let b4 = tail[3];
+                v |= u64::from(b4 & 0x7f) << 28;
+                if b4 < 0x80 {
+                    buf = &rest[4..];
+                    dst[i].write(Self::zigzag(v));
+                    i += 1;
+                    continue;
+                }
+                self.buf = &rest[4..];
+                let v = self.finish_varint_from(v, 35)?;
+                buf = self.buf;
+                dst[i].write(Self::zigzag(v));
+                i += 1;
+                continue;
+            }
+            self.buf = rest;
+            let v = self.finish_varint_from(u64::from(b0 & 0x7f), 7)?;
+            buf = self.buf;
+            dst[i].write(Self::zigzag(v));
+            i += 1;
+        }
+        self.buf = buf;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn i64_inline(&mut self) -> ThriftResult<i64> {
+        Ok(Self::zigzag(self.varint_inline()?))
     }
 
     #[inline(always)]

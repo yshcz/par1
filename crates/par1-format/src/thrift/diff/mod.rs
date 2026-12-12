@@ -11,6 +11,7 @@
 pub(crate) mod tree;
 
 use std::io::{Cursor, Seek};
+use std::mem::MaybeUninit;
 
 use thrift::TConfiguration;
 use thrift::protocol::{
@@ -20,7 +21,7 @@ use thrift::protocol::{
 
 use super::{
     Decoder, ElementType, FieldType, ListEncoder, MAX_SKIP_DEPTH, StructEncoder, ThriftError,
-    encode_varint, varint_len,
+    encode_varint, encode_zigzag, varint_len,
 };
 use tree::{
     DiffRng, EmitPolicy, GenOpts, TEST_DEPTH, ThriftVal, emit_struct_with_tokens,
@@ -709,34 +710,106 @@ fn varint_family_differential() {
             let r1 = d1.varint().map(|v| (v, buf.len() - d1.remaining()));
             assert_eq!(r1, expected, "varint mismatch on {buf:02x?}");
 
-            let mut d_skip = Decoder::new(&buf);
-            let r_skip = d_skip
-                .skip_varint()
-                .map(|()| buf.len() - d_skip.remaining());
+            let mut d2 = Decoder::new(&buf);
+            let r2 = d2.varint_inline().map(|v| (v, buf.len() - d2.remaining()));
+            assert_eq!(r2, expected, "varint_inline mismatch on {buf:02x?}");
+
+            let mut d3 = Decoder::new(&buf);
+            let r3 = d3.skip_varint().map(|()| buf.len() - d3.remaining());
             assert_eq!(
-                r_skip,
+                r3,
                 expected.map(|(_, len)| len),
                 "skip_varint mismatch on {buf:02x?}"
             );
 
-            let mut d2 = Decoder::new(&buf);
-            let r2 = d2.i64().map(|v| (v, buf.len() - d2.remaining()));
+            let mut d5 = Decoder::new(&buf);
+            let r5 = d5.i64_opt().map(|v| (v, buf.len() - d5.remaining()));
             assert_eq!(
-                r2,
-                expected.map(|(v, len)| (Decoder::zigzag(v), len)),
-                "i64 mismatch on {buf:02x?}"
+                r5,
+                expected.ok().map(|(v, len)| (Decoder::zigzag(v), len)),
+                "i64_opt mismatch on {buf:02x?}"
             );
 
-            let mut d3 = Decoder::new(&buf);
-            let r3 = d3.i32().map(|v| (v, buf.len() - d3.remaining()));
-            let want_i32 = expected.and_then(|(v, len)| {
-                if v > u64::from(u32::MAX) {
-                    Err(ThriftError::IntOverflow)
+            let mut d6 = Decoder::new(&buf);
+            let r6 = d6.i32_opt().map(|v| (v, buf.len() - d6.remaining()));
+            let want_i32 = expected
+                .ok()
+                .and_then(|(v, len)| i32::try_from(Decoder::zigzag(v)).ok().map(|x| (x, len)));
+            assert_eq!(r6, want_i32, "i32_opt mismatch on {buf:02x?}");
+
+            // 2) Batch `read_i64s_into` on mixed valid/padded/corrupted streams.
+            let count = rng.below(24);
+            let mut stream = Vec::new();
+            let mut want = Vec::with_capacity(count);
+            for _ in 0..count {
+                let v = if rng.chance(50) {
+                    rng.range_usize(0, 127) as i64 - 64 // 1-byte zigzag fast path
                 } else {
-                    Ok((Decoder::zigzag(v) as i32, len))
+                    rng.boundary_i64()
+                };
+                if rng.chance(15) {
+                    let zz = ((v << 1) ^ (v >> 63)) as u64;
+                    emit_varint_padded(&mut stream, zz, rng.range_usize(1, 10));
+                } else {
+                    encode_zigzag(&mut stream, v);
                 }
+                want.push(v);
+            }
+            let corrupt = count > 0 && rng.chance(25);
+            if corrupt {
+                match rng.below(2) {
+                    0 => {
+                        let cut = rng.below(stream.len());
+                        stream.truncate(cut);
+                    }
+                    _ => {
+                        let pos = rng.below(stream.len());
+                        stream.truncate(pos);
+                        stream.extend([0x80; 9]);
+                        stream.push(0x02);
+                    }
+                }
+            }
+            let tail_len = rng.below(9);
+            for _ in 0..tail_len {
+                stream.push(rng.next_u64() as u8);
+            }
+
+            let mut ref_pos = 0usize;
+            let mut ref_batch: Result<Vec<i64>, ThriftError> = Ok(Vec::with_capacity(count));
+            for _ in 0..count {
+                match ref_varint(&stream[ref_pos..]) {
+                    Ok((u, n)) => {
+                        ref_pos += n;
+                        ref_batch.as_mut().unwrap().push(Decoder::zigzag(u));
+                    }
+                    Err(e) => {
+                        ref_batch = Err(e);
+                        break;
+                    }
+                }
+            }
+
+            let mut d_batch = Decoder::new(&stream);
+            let mut slots = vec![MaybeUninit::<i64>::uninit(); count];
+            let got_batch = d_batch.read_i64s_into(&mut slots).map(|()| {
+                // SAFETY: `read_i64s_into` returns `Ok(())` only after writing every slot.
+                slots
+                    .into_iter()
+                    .map(|s| unsafe { s.assume_init() })
+                    .collect::<Vec<_>>()
             });
-            assert_eq!(r3, want_i32, "i32 mismatch on {buf:02x?}");
+            match (got_batch, ref_batch) {
+                (Ok(got), Ok(exp)) => {
+                    assert_eq!(got, exp);
+                    assert_eq!(stream.len() - d_batch.remaining(), ref_pos);
+                    if !corrupt {
+                        assert_eq!(got, want);
+                    }
+                }
+                (Err(g), Err(e)) => assert_eq!(g, e, "read_i64s_into error mismatch"),
+                (g, e) => panic!("read_i64s_into outcome mismatch: got={g:?}, ref={e:?}"),
+            }
         },
     );
 }

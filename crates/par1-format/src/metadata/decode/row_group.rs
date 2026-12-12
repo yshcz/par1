@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::{
-    DecodeResult, ErrorKind, Fields, MetadataOptions, capacity, footer_error, from_code, invalid,
+    DecodeResult, ErrorKind, Fields, MetadataOptions, capacity, footer_error, invalid,
     read_i64_list, read_list, require,
 };
 use crate::errors::Result;
@@ -258,7 +258,7 @@ fn read_column_meta_data(
 }
 
 fn compression(code: i32) -> DecodeResult<CompressionCodec> {
-    from_code(CompressionCodec::VARIANTS, code).ok_or_else(|| invalid("unknown compression codec"))
+    CompressionCodec::from_code(code).ok_or_else(|| invalid("unknown compression codec"))
 }
 
 /// Reads `ColumnMetaData.encodings`; unknown codes are left out.
@@ -266,7 +266,7 @@ fn read_encodings(r: &mut Decoder<'_>) -> DecodeResult<EncodingMask> {
     let len = r.list_header()?.expect(ElementType::I32)?;
     let mut mask = EncodingMask::default();
     for _ in 0..len {
-        if let Some(e) = from_code(Encoding::VARIANTS, r.i32()?) {
+        if let Some(e) = Encoding::from_code(r.i32()?) {
             mask.insert(e);
         }
     }
@@ -305,8 +305,8 @@ fn read_encoding_stats(r: &mut Decoder<'_>) -> DecodeResult<Option<Vec<PageEncod
         }
         require(seen, &REQUIRED)?;
         let (page_type, encoding) = match (
-            from_code(PageType::VARIANTS, page),
-            from_code(Encoding::VARIANTS, encoding_code),
+            PageType::from_code(page),
+            Encoding::from_code(encoding_code),
         ) {
             (Some(p), Some(e)) => (p, e),
             _ => {
