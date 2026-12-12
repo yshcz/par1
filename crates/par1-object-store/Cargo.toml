@@ -1,0 +1,47 @@
+[package]
+name = "par1-object-store"
+version = "0.1.0"
+license = { workspace = true }
+description = "object_store adapters for par1 async Parquet readers and writers"
+repository = { workspace = true }
+documentation = "https://docs.rs/par1-object-store"
+categories = { workspace = true }
+keywords = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+bytes = { version = "1.1", default-features = false, features = ["std"] }
+object_store = { version = "0.14", default-features = false }
+par1-reader = { workspace = true, optional = true }
+par1-writer = { workspace = true, optional = true }
+
+[dev-dependencies]
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+par1-arrow = { path = "../par1-arrow", default-features = false, features = ["ipc", "reader", "writer", "snap"] }
+par1-ir = { workspace = true }
+
+[features]
+default = []
+full = ["reader", "writer"]
+# Enable `ObjectStoreReader` (`par1_reader::io::AsyncReadAt`).
+reader = ["dep:par1-reader"]
+# Enable `ObjectStoreWriter` (`par1_writer::io::AsyncWriteSink`).
+writer = ["dep:par1-writer"]
+
+[lib]
+name = "par1_object_store"
+bench = false
+
+[[test]]
+name = "integration"
+required-features = ["reader", "writer"]
+
+[lints]
+workspace = true

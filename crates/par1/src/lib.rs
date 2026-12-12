@@ -12,6 +12,8 @@
 //! - `par1-arrow`: Arrow `RecordBatch` reader/writer adapters and schema mapping.
 //! - `par1-compat`: conversions and writer wrappers using `arrow-rs` `parquet`
 //!   types.
+//! - `par1-object-store`: `AsyncReadAt` and `AsyncWriteSink` adapters for
+//!   `object_store`.
 //!
 //! # Writing native batches
 //!

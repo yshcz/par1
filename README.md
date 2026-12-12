@@ -44,7 +44,7 @@ See the [API documentation](https://docs.rs/par1) for examples and the full API.
 - **I/O**
   - [x] Runtime-agnostic I/O scheduling with range coalescing and splitting
   - [x] Built-in async reader and writer drivers
-  - [ ] `object_store` integration
+  - [x] `object_store` integration (separate `par1-object-store` adapter crate)
 
 ## Usage
 
@@ -65,11 +65,13 @@ Native (`IrBatch`):
 par1 = { version = "0.1.0", features = ["full"] }
 ```
 
-Arrow (`RecordBatch`) — depend on `par1-arrow` directly (`full` enables `ipc`, `reader`, `writer`, and `codecs`):
+Arrow (`RecordBatch`) — depend on `par1-arrow` directly (`full` enables `ipc`, `reader`, `writer`, and `codecs`). Pair either `par1` or `par1-arrow` with `par1-object-store` for remote storage:
 
 ```toml
 [dependencies]
 par1-arrow = { version = "0.1.0", features = ["full"] }
+# Optional: object_store integration (works with either `par1` or `par1-arrow`)
+# par1-object-store = { version = "0.1.0", features = ["full"] }
 arrow-array = "60.2"
 arrow-schema = "60.2"
 ```
