@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use super::row_group::read_row_groups;
 use super::schema::read_schema;
+use super::skip::ColumnChunkSkipper;
 use super::{
-    DecodeResult, Fields, MetadataOptions, footer_error, lossy_string, read_list, require, skip_raw,
+    DecodeResult, Fields, MetadataOptions, footer_error, lossy_string, read_list, require,
 };
 use crate::errors::{ParquetError, Result};
 use crate::metadata::{FileMetaData, KeyValue, PARQUET_MAGIC, ParquetMetaData};
@@ -181,7 +182,11 @@ pub fn decode_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<Par
             (4, FieldType::List) => match &schema {
                 Some(schema) => row_groups = Some(read_row_groups(&mut r, schema, options)?),
                 None => {
-                    deferred_row_groups = Some(skip_raw(&mut r, f.ty).map_err(footer_error)?);
+                    let start = r.as_slice();
+                    ColumnChunkSkipper::new()
+                        .skip_row_groups_raw(&mut r)
+                        .map_err(footer_error)?;
+                    deferred_row_groups = Some(&start[..start.len() - r.remaining()]);
                 }
             },
             (5, FieldType::List) => {
@@ -253,19 +258,19 @@ impl FileSummary {
 
     /// The format version.
     #[inline]
-    pub fn version(&self) -> i32 {
+    pub const fn version(&self) -> i32 {
         self.version
     }
 
     /// The number of rows of the file.
     #[inline]
-    pub fn num_rows(&self) -> i64 {
+    pub const fn num_rows(&self) -> i64 {
         self.num_rows
     }
 
     /// The number of row groups.
     #[inline]
-    pub fn num_row_groups(&self) -> usize {
+    pub const fn num_row_groups(&self) -> usize {
         self.num_row_groups
     }
 
@@ -283,8 +288,8 @@ impl FileSummary {
 }
 
 /// Decodes the fields of the Thrift `FileMetaData` that do not need the
-/// schema; the schema, the row groups and the column orders are skipped
-/// without allocating.
+/// schema; the schema and column orders are skipped without allocating, and
+/// `row_groups` is skipped with [`ColumnChunkSkipper`].
 pub fn decode_file_summary(buf: &[u8]) -> Result<FileSummary> {
     file_summary(&mut Decoder::new(buf)).map_err(footer_error)
 }
@@ -315,11 +320,7 @@ fn file_summary(r: &mut Decoder<'_>) -> DecodeResult<FileSummary> {
                 seen |= 2;
             }
             (4, FieldType::List) => {
-                let len = r.list_header()?.expect(ElementType::Struct)?;
-                for _ in 0..len {
-                    r.skip(FieldType::Struct)?;
-                }
-                summary.num_row_groups = len;
+                summary.num_row_groups = ColumnChunkSkipper::new().skip_row_groups(r)?;
                 seen |= 4;
             }
             (5, FieldType::List) => summary.key_value_metadata = Some(read_key_values(r)?),

@@ -79,6 +79,7 @@ mod footer;
 mod page_index;
 mod row_group;
 mod schema;
+mod skip;
 
 pub use footer::{
     FOOTER_TAIL_LEN, FileSummary, FooterLocation, decode_file_metadata, decode_file_summary,
@@ -88,11 +89,12 @@ pub use page_index::{
     column_index_range, decode_column_index, decode_leaf_column_index, decode_offset_index,
     decode_page_indexes, offset_index_range,
 };
+pub use skip::{ColumnChunkSkipper, skip_column_chunk};
 
 use std::fmt;
 
 use crate::errors::ParquetError;
-use crate::thrift::{self, Decoder, ElementType, FieldType, Fields, ThriftError, ThriftResult};
+use crate::thrift::{self, Decoder, ElementType, Fields, ThriftError};
 use crate::types::Type;
 
 /// A decode error without heap data, for the hot paths. It converts into a
@@ -240,13 +242,6 @@ impl MetadataOptions {
     pub const fn skip_encoding_stats(&self) -> bool {
         self.skip_encoding_stats
     }
-}
-
-/// Skips a value and returns its bytes.
-fn skip_raw<'a>(r: &mut Decoder<'a>, ty: FieldType) -> ThriftResult<&'a [u8]> {
-    let start = r.as_slice();
-    r.skip(ty)?;
-    Ok(&start[..start.len() - r.remaining()])
 }
 
 /// A string that need not be UTF-8, for the informational fields.

@@ -223,35 +223,50 @@ impl<'a> Decoder<'a> {
         if b0 < 0x80 {
             return Ok(u64::from(b0));
         }
+
         if let Some(rest) = self.buf.first_chunk::<4>() {
             let mut v = u64::from(b0 & 0x7f);
             let b1 = rest[0];
+
             v |= u64::from(b1 & 0x7f) << 7;
+
             if b1 < 0x80 {
                 self.buf = &self.buf[1..];
                 return Ok(v);
             }
+
             let b2 = rest[1];
+
             v |= u64::from(b2 & 0x7f) << 14;
+
             if b2 < 0x80 {
                 self.buf = &self.buf[2..];
                 return Ok(v);
             }
+
             let b3 = rest[2];
+
             v |= u64::from(b3 & 0x7f) << 21;
+
             if b3 < 0x80 {
                 self.buf = &self.buf[3..];
                 return Ok(v);
             }
+
             let b4 = rest[3];
+
             v |= u64::from(b4 & 0x7f) << 28;
+
             if b4 < 0x80 {
                 self.buf = &self.buf[4..];
                 return Ok(v);
             }
+
             self.buf = &self.buf[4..];
+
             return self.finish_varint_from(v, 35);
         }
+
         self.finish_varint_from(u64::from(b0 & 0x7f), 7)
     }
 
@@ -262,9 +277,11 @@ impl<'a> Decoder<'a> {
             if term != 0 {
                 let len = (term.trailing_zeros() >> 3) as usize + 1;
                 self.buf = &self.buf[len..];
+
                 return Ok(u64::from(first & 0x7f) | (decode_varint_le8(word, term) << 7));
             }
         }
+
         self.finish_varint_from(u64::from(first & 0x7f), 7)
     }
 
@@ -273,14 +290,18 @@ impl<'a> Decoder<'a> {
     fn finish_varint_from(&mut self, mut v: u64, mut shift: u32) -> ThriftResult<u64> {
         loop {
             let b = self.byte()?;
+
             // The tenth byte holds the 64th bit and nothing else.
             if shift == 63 && b > 1 {
                 return Err(ThriftError::VarintOverflow);
             }
+
             v |= u64::from(b & 0x7f) << shift;
+
             if b < 0x80 {
                 return Ok(v);
             }
+
             shift += 7;
         }
     }
@@ -292,26 +313,41 @@ impl<'a> Decoder<'a> {
         if b0 < 0x80 {
             return Ok(());
         }
-        if let Some(rest) = self.buf.first_chunk::<4>() {
-            if rest[0] < 0x80 {
+
+        if let Some(&chunk) = self.buf.first_chunk::<8>() {
+            if chunk[0] < 0x80 {
                 self.buf = &self.buf[1..];
                 return Ok(());
             }
-            if rest[1] < 0x80 {
+
+            if chunk[1] < 0x80 {
                 self.buf = &self.buf[2..];
                 return Ok(());
             }
-            if rest[2] < 0x80 {
+
+            if chunk[2] < 0x80 {
                 self.buf = &self.buf[3..];
                 return Ok(());
             }
-            if rest[3] < 0x80 {
+
+            if chunk[3] < 0x80 {
                 self.buf = &self.buf[4..];
                 return Ok(());
             }
-            self.buf = &self.buf[4..];
-            return self.finish_varint_from(0, 35).map(drop);
+
+            let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let term = (!hi) & 0x8080_8080;
+            if term != 0 {
+                let len = 5 + (term.trailing_zeros() >> 3) as usize;
+                self.buf = &self.buf[len..];
+                return Ok(());
+            }
+
+            self.buf = &self.buf[8..];
+
+            return self.finish_varint_from(0, 63).map(drop);
         }
+
         self.finish_varint_from(0, 7).map(drop)
     }
 
@@ -326,32 +362,38 @@ impl<'a> Decoder<'a> {
             buf = &buf[8..];
             len -= 8;
         }
+
         while len > 0 {
             let Some((&b0, rest)) = buf.split_first() else {
                 self.buf = buf;
                 return Err(ThriftError::Eof);
             };
+
             if b0 < 0x80 {
                 buf = rest;
                 len -= 1;
                 continue;
             }
+
             if let Some(tail) = rest.first_chunk::<4>() {
                 if tail[0] < 0x80 {
                     buf = &rest[1..];
                     len -= 1;
                     continue;
                 }
+
                 if tail[1] < 0x80 {
                     buf = &rest[2..];
                     len -= 1;
                     continue;
                 }
+
                 if tail[2] < 0x80 {
                     buf = &rest[3..];
                     len -= 1;
                     continue;
                 }
+
                 if tail[3] < 0x80 {
                     buf = &rest[4..];
                     len -= 1;
@@ -382,41 +424,58 @@ impl<'a> Decoder<'a> {
             self.buf = rest;
             return Some(u64::from(b0));
         }
+
         if let Some(tail) = rest.first_chunk::<4>() {
             let mut v = u64::from(b0 & 0x7f);
+
             let b1 = tail[0];
             v |= u64::from(b1 & 0x7f) << 7;
+
             if b1 < 0x80 {
                 self.buf = &rest[1..];
                 return Some(v);
             }
+
             let b2 = tail[1];
             v |= u64::from(b2 & 0x7f) << 14;
+
             if b2 < 0x80 {
                 self.buf = &rest[2..];
                 return Some(v);
             }
+
             let b3 = tail[2];
             v |= u64::from(b3 & 0x7f) << 21;
+
             if b3 < 0x80 {
                 self.buf = &rest[3..];
                 return Some(v);
             }
+
             let b4 = tail[3];
             v |= u64::from(b4 & 0x7f) << 28;
+
             if b4 < 0x80 {
                 self.buf = &rest[4..];
                 return Some(v);
             }
+
             self.buf = &rest[4..];
             return self.finish_varint_from(v, 35).ok();
         }
+
         self.buf = rest;
         self.finish_varint_from(u64::from(b0 & 0x7f), 7).ok()
     }
 
     /// Skips an unsigned varint, returning `None` on EOF or overflow without
     /// packing `ThriftResult`.
+    ///
+    /// Takes slices by value on the cold 10-byte / short-tail path so callers
+    /// keeping a local `Decoder` never have its address escape into a call,
+    /// and checks 1..=5 byte lengths with direct branches so the CPU can
+    /// speculate the next field's offset instead of serializing on
+    /// `trailing_zeros`. Bytes 6..=9 stay inline and branchless.
     #[inline(always)]
     pub(crate) fn skip_varint_opt(&mut self) -> Option<()> {
         let (&b0, rest) = self.buf.split_first()?;
@@ -424,28 +483,42 @@ impl<'a> Decoder<'a> {
             self.buf = rest;
             return Some(());
         }
-        if let Some(tail) = rest.first_chunk::<4>() {
-            if tail[0] < 0x80 {
+
+        if let Some(&chunk) = rest.first_chunk::<8>() {
+            if chunk[0] < 0x80 {
                 self.buf = &rest[1..];
                 return Some(());
             }
-            if tail[1] < 0x80 {
+
+            if chunk[1] < 0x80 {
                 self.buf = &rest[2..];
                 return Some(());
             }
-            if tail[2] < 0x80 {
+
+            if chunk[2] < 0x80 {
                 self.buf = &rest[3..];
                 return Some(());
             }
-            if tail[3] < 0x80 {
+
+            if chunk[3] < 0x80 {
                 self.buf = &rest[4..];
                 return Some(());
             }
-            self.buf = &rest[4..];
-            return self.finish_varint_from(0, 35).ok().map(drop);
+
+            let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let term = (!hi) & 0x8080_8080;
+            if term != 0 {
+                let len = 5 + (term.trailing_zeros() >> 3) as usize;
+                self.buf = &rest[len..];
+                return Some(());
+            }
+
+            self.buf = finish_skip_varint(&rest[8..], 9)?;
+            return Some(());
         }
-        self.buf = rest;
-        self.finish_varint_from(0, 7).ok().map(drop)
+
+        self.buf = finish_skip_varint(rest, 1)?;
+        Some(())
     }
 
     #[inline(always)]
@@ -461,14 +534,20 @@ impl<'a> Decoder<'a> {
 
     #[inline(always)]
     pub(crate) fn binary_opt(&mut self) -> Option<&'a [u8]> {
-        let b = self.byte_opt()?;
-        let len = if b < 0x80 {
-            usize::from(b)
+        let (&b0, rest) = self.buf.split_first()?;
+        let (len, payload) = if b0 < 0x80 {
+            (usize::from(b0), rest)
         } else {
-            usize::try_from(self.long_varint(b).ok()?).ok()?
+            let (&b1, rest1) = rest.split_first()?;
+            if b1 < 0x80 {
+                (usize::from(b0 & 0x7f) | (usize::from(b1) << 7), rest1)
+            } else {
+                let (v, tail) = long_varint_slice(rest, b0)?;
+                (usize::try_from(v).ok()?, tail)
+            }
         };
-        let (head, rest) = self.buf.split_at_checked(len)?;
-        self.buf = rest;
+        let (head, tail) = payload.split_at_checked(len)?;
+        self.buf = tail;
         Some(head)
     }
 
@@ -589,34 +668,112 @@ impl<'a> Decoder<'a> {
         self.skip_list_after_header(b)
     }
 
-    /// Skips a `list<i64>` (such as a level histogram) without entering the
-    /// generic recursive skipper.
+    /// Skips a `list<binary>` when its element nibble is `8` (or empty `0x00`),
+    /// returning `None` on any non-canonical header, EOF, or overflow.
     #[inline(always)]
-    pub(crate) fn skip_i64_list(&mut self) -> ThriftResult<()> {
-        let b = self.byte()?;
-        if b == 0x00 || b == 0x06 {
-            return Ok(());
+    pub(crate) fn skip_binary_list_canonical(&mut self) -> Option<()> {
+        let b = self.byte_opt()?;
+        // Common case: single-segment flat column path (`len = 1, elem = 8`).
+        if b == 0x18 {
+            self.binary_opt()?;
+            return Some(());
         }
-        if b & 0x0f == 6 {
-            let short = b >> 4;
-            let len = if short != 15 {
-                usize::from(short)
+        if b == 0x00 || b == 0x08 {
+            return Some(());
+        }
+        if b & 0x0f != 8 {
+            return None;
+        }
+        let short = b >> 4;
+        let len = if short != 15 {
+            usize::from(short)
+        } else {
+            let (&b0, rest) = self.buf.split_first()?;
+            let (v, tail) = if b0 < 0x80 {
+                (u64::from(b0), rest)
             } else {
-                let len = self.varint()?;
-                if len > self.buf.len() as u64 {
-                    return Err(ThriftError::TooManyElements);
-                }
-                len as usize
+                long_varint_slice(rest, b0)?
             };
-            return self.skip_varints(len);
+            if v > tail.len() as u64 {
+                return None;
+            }
+            self.buf = tail;
+            v as usize
+        };
+        for _ in 0..len {
+            self.binary_opt()?;
         }
-        self.skip_list_after_header(b)
+        Some(())
+    }
+
+    /// Skips a `list<i32>` or `list<i64>` whose element nibble matches
+    /// `elem_nibble` (or empty `0x00`), returning `None` on any non-canonical
+    /// header, EOF, or overflow.
+    #[inline(always)]
+    pub(crate) fn skip_varint_list_canonical(&mut self, elem_nibble: u8) -> Option<()> {
+        let b = self.byte_opt()?;
+        if b == 0x00 || b == elem_nibble {
+            return Some(());
+        }
+        if b & 0x0f != elem_nibble {
+            return None;
+        }
+        let short = b >> 4;
+        let mut len = if short != 15 {
+            usize::from(short)
+        } else {
+            let (&b0, rest) = self.buf.split_first()?;
+            let (v, tail) = if b0 < 0x80 {
+                (u64::from(b0), rest)
+            } else {
+                long_varint_slice(rest, b0)?
+            };
+            if v > tail.len() as u64 {
+                return None;
+            }
+            self.buf = tail;
+            v as usize
+        };
+        while len >= 8
+            && let Some(chunk) = self.buf.first_chunk::<8>()
+            && u64::from_ne_bytes(*chunk) & 0x8080_8080_8080_8080 == 0
+        {
+            self.buf = &self.buf[8..];
+            len -= 8;
+        }
+        for _ in 0..len {
+            self.skip_varint_opt()?;
+        }
+        Some(())
     }
 
     /// Skips a top-level struct (with [`MAX_SKIP_DEPTH`]).
     #[inline]
     pub(crate) fn skip_struct_top(&mut self) -> ThriftResult<()> {
         self.skip_struct(MAX_SKIP_DEPTH)
+    }
+
+    /// Skips a struct using an explicit remaining container-depth budget.
+    #[inline]
+    pub(crate) fn skip_struct_depth(&mut self, depth: u8) -> ThriftResult<()> {
+        self.skip_struct(depth)
+    }
+
+    /// Skips `len` list or set elements using an explicit remaining depth budget.
+    #[inline]
+    pub(crate) fn skip_elements_depth(
+        &mut self,
+        elem: ElementType,
+        len: usize,
+        depth: u8,
+    ) -> ThriftResult<()> {
+        self.skip_elements(elem, len, depth)
+    }
+
+    /// Skips a single field value using an explicit remaining depth budget.
+    #[inline]
+    pub(crate) fn skip_value_depth(&mut self, ty: FieldType, depth: u8) -> ThriftResult<()> {
+        self.skip_value(ty, depth)
     }
 
     /// Skips a list whose header byte `header` has already been consumed.
@@ -763,11 +920,6 @@ impl<'a> Decoder<'a> {
         self.skip_value(ty, MAX_SKIP_DEPTH)
     }
 
-    #[cfg(test)]
-    pub(crate) fn skip_value_depth(&mut self, ty: FieldType, depth: u8) -> ThriftResult<()> {
-        self.skip_value(ty, depth)
-    }
-
     fn skip_struct(&mut self, depth: u8) -> ThriftResult<()> {
         let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
         loop {
@@ -886,6 +1038,33 @@ impl<'a> Decoder<'a> {
         let n = len.checked_mul(fixed).ok_or(ThriftError::Eof)?;
         self.take(n).map(drop)
     }
+}
+
+/// Finishes skipping an unsigned varint starting at byte index `i` (`1..=9`),
+/// taking and returning the slice by value so caller cursors stay in registers.
+#[cold]
+#[inline(never)]
+fn finish_skip_varint(mut buf: &[u8], mut i: usize) -> Option<&[u8]> {
+    while i < 10 {
+        let (&b, rest) = buf.split_first()?;
+        buf = rest;
+        if b < 0x80 {
+            return (i < 9 || b <= 1).then_some(buf);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Decodes a multi-byte unsigned varint whose first byte (`>= 0x80`) has been
+/// consumed, taking and returning the slice by value so caller cursors stay in
+/// registers.
+#[cold]
+#[inline(never)]
+fn long_varint_slice(buf: &[u8], first: u8) -> Option<(u64, &[u8])> {
+    let mut dec = Decoder::new(buf);
+    let v = dec.long_varint(first).ok()?;
+    Some((v, dec.buf))
 }
 
 /// Packs the 1..=8 LEB128 data bytes up through the first terminating byte
