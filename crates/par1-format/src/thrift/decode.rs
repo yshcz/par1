@@ -347,6 +347,11 @@ impl<'a> Decoder<'a> {
         self.skip_value(ty, MAX_SKIP_DEPTH)
     }
 
+    #[cfg(test)]
+    pub(crate) fn skip_value_depth(&mut self, ty: FieldType, depth: u8) -> ThriftResult<()> {
+        self.skip_value(ty, depth)
+    }
+
     fn skip_value(&mut self, ty: FieldType, depth: u8) -> ThriftResult<()> {
         match ty {
             FieldType::BooleanTrue | FieldType::BooleanFalse => Ok(()),

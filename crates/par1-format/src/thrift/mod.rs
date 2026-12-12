@@ -77,6 +77,8 @@ mod decode;
 mod encode;
 
 #[cfg(test)]
+pub(crate) mod diff;
+#[cfg(test)]
 mod tests;
 
 pub use decode::{Decoder, FieldHeader, ListHeader, MAX_SKIP_DEPTH};
