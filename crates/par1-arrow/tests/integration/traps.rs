@@ -165,8 +165,8 @@ fn dictionary_page_offsets_of_zero_or_left_out() {
     let zero = edit_footer(&plain, |m| {
         let mut row_groups = m.row_groups().to_vec();
         for col in 0..row_groups[0].num_columns() {
-            let chunk = row_groups[0].column_mut(col);
-            assert_eq!(chunk.dictionary_page_offset(), None);
+            let mut chunk = row_groups[0].column_mut(col);
+            assert_eq!(chunk.as_ref().dictionary_page_offset(), None);
             chunk.set_dictionary_page_offset(Some(0));
         }
         m.set_row_groups(row_groups.into());
@@ -177,9 +177,9 @@ fn dictionary_page_offsets_of_zero_or_left_out() {
     let left_out = edit_footer(&dictionary, |m| {
         let mut row_groups = m.row_groups().to_vec();
         for col in 0..row_groups[0].num_columns() {
-            let chunk = row_groups[0].column_mut(col);
-            let at = chunk.dictionary_page_offset().unwrap();
-            assert!(at > 0 && at < chunk.data_page_offset());
+            let mut chunk = row_groups[0].column_mut(col);
+            let at = chunk.as_ref().dictionary_page_offset().unwrap();
+            assert!(at > 0 && at < chunk.as_ref().data_page_offset());
             chunk.set_dictionary_page_offset(None);
             chunk.set_data_page_offset(at);
         }
@@ -207,13 +207,13 @@ fn old_parquet_mr_chunk_sizes_leave_out_the_dictionary_header() {
         edit_footer(&file, |m| {
             let mut row_groups = m.row_groups().to_vec();
             for col in 0..row_groups[0].num_columns() {
-                let chunk = row_groups[0].column_mut(col);
-                let at = chunk.dictionary_page_offset().unwrap();
+                let mut chunk = row_groups[0].column_mut(col);
+                let at = chunk.as_ref().dictionary_page_offset().unwrap();
                 let (header_len, _, code) = page_at(&file, at as usize);
                 assert_eq!(code, 2, "a dictionary page");
                 chunk.set_dictionary_page_offset(None);
                 chunk.set_data_page_offset(at);
-                let new_size = chunk.total_compressed_size() - header_len as i64;
+                let new_size = chunk.as_ref().total_compressed_size() - header_len as i64;
                 chunk.set_total_compressed_size(new_size);
             }
             m.set_row_groups(row_groups.into());

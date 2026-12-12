@@ -536,7 +536,7 @@ impl FramerCore {
                 if let Some(index) = column_indexes.get(flat).and_then(Option::as_ref) {
                     let start = out.len();
                     encode_column_index(out, index)?;
-                    let chunk = rg.column_mut(col);
+                    let mut chunk = rg.column_mut(col);
                     chunk.set_column_index_offset(Some(to_i64(base + (start - origin) as u64)?));
                     chunk.set_column_index_length(Some(index_length(out.len() - start)?));
                 }
@@ -551,7 +551,7 @@ impl FramerCore {
                     if let Some(index) = offset_indexes.get(flat).and_then(Option::as_ref) {
                         let start = out.len();
                         encode_offset_index(out, index)?;
-                        let chunk = rg.column_mut(col);
+                        let mut chunk = rg.column_mut(col);
                         chunk
                             .set_offset_index_offset(Some(to_i64(base + (start - origin) as u64)?));
                         chunk.set_offset_index_length(Some(index_length(out.len() - start)?));
@@ -594,7 +594,7 @@ impl FramerCore {
                 let length = i32::try_from(out.len() - start)
                     .map_err(|_| general("bloom filter larger than i32::MAX bytes"))?;
 
-                let chunk = rg.column_mut(col);
+                let mut chunk = rg.column_mut(col);
                 chunk.set_bloom_filter_offset(Some(to_i64(base + (start - origin) as u64)?));
                 chunk.set_bloom_filter_length(Some(length));
             }

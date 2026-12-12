@@ -575,7 +575,7 @@ fn overlapping_page_index_ranges_are_rejected() {
     let decode = |offsets: [u64; 3], column_index: u64| {
         let mut row_groups = row_groups.clone();
         for (col, offset) in offsets.into_iter().enumerate() {
-            let chunk = row_groups[0].column_mut(col);
+            let mut chunk = row_groups[0].column_mut(col);
             chunk.set_offset_index_offset(Some(offset as i64));
             chunk.set_offset_index_length(Some(o as i32));
         }
@@ -750,10 +750,10 @@ fn level_histograms_of_another_length_than_the_leaf_are_dropped() {
     set(1, &[4, 0], &[1, 3, 0]);
     set(2, &[], &[4]);
     let md = decode_tree(&tree).unwrap();
-    let histograms = |c: &ColumnChunkMetaData| {
+    let histograms = |c: ColumnChunkRef<'_>| {
         (
-            c.repetition_level_histogram().map(|h| h.values().to_vec()),
-            c.definition_level_histogram().map(|h| h.values().to_vec()),
+            c.repetition_level_histogram().map(<[_]>::to_vec),
+            c.definition_level_histogram().map(<[_]>::to_vec),
         )
     };
     let rg = &md.row_groups[0];

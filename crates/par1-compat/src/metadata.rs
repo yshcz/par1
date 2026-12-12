@@ -41,9 +41,9 @@ use std::sync::Arc;
 use par1_arrow::writer::ColumnCloseResult;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
-    ColumnChunkMetaData, ColumnIndex, ColumnIndexBuilder, FileMetaData, KeyValue, LevelHistogram,
-    OffsetIndex, PageEncodingStats, PageIndexes, PageLocation, ParquetMetaData, RowGroupMetaData,
-    SortingColumn, encode_column_index,
+    ColumnChunkMetaData, ColumnChunkRef, ColumnIndex, ColumnIndexBuilder, FileMetaData, KeyValue,
+    LevelHistogram, OffsetIndex, PageEncodingStats, PageIndexes, PageLocation, ParquetMetaData,
+    RowGroupMetaData, SortingColumn, encode_column_index,
 };
 use par1_format::types::Type;
 use parquet::column::writer as pqw;
@@ -217,7 +217,7 @@ pub fn column_chunk_from_parquet(chunk: &pqm::ColumnChunkMetaData) -> Result<Col
 }
 
 fn column_chunk_ref_to_parquet(
-    chunk: &ColumnChunkMetaData,
+    chunk: ColumnChunkRef<'_>,
     column: &pqt::ColumnDescPtr,
 ) -> Result<pqm::ColumnChunkMetaData> {
     let physical_type = physical_type_from_parquet(column.physical_type());
@@ -240,12 +240,12 @@ fn column_chunk_ref_to_parquet(
         .set_repetition_level_histogram(
             chunk
                 .repetition_level_histogram()
-                .map(|h| pqm::LevelHistogram::from(h.values().to_vec())),
+                .map(|h| pqm::LevelHistogram::from(h.to_vec())),
         )
         .set_definition_level_histogram(
             chunk
                 .definition_level_histogram()
-                .map(|h| pqm::LevelHistogram::from(h.values().to_vec())),
+                .map(|h| pqm::LevelHistogram::from(h.to_vec())),
         );
     if let Some(path) = chunk.file_path() {
         b = b.set_file_path(path.to_owned());

@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use par1_format::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+use par1_format::metadata::{ColumnChunkRef, RowGroupMetaData};
 use par1_format::schema::SchemaDescriptor;
 use par1_format::types::{Encoding, PageType, Type as PhysicalType};
 
@@ -30,7 +30,7 @@ pub(super) struct ColdFilterKey {
 }
 
 /// Returns whether a column chunk's data pages are dictionary-encoded.
-fn is_chunk_dictionary_encoded(chunk: &ColumnChunkMetaData) -> bool {
+fn is_chunk_dictionary_encoded(chunk: ColumnChunkRef<'_>) -> bool {
     if let Some(stats) = chunk.encoding_stats()
         && !stats.is_empty()
     {

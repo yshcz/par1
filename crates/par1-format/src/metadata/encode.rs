@@ -1,8 +1,6 @@
 //! Thrift serialization of the footer and the page index.
 
-use super::{
-    ColumnChunkMetaData, ColumnIndex, FileMetaData, KeyValue, OffsetIndex, RowGroupMetaData,
-};
+use super::{ColumnChunkRef, ColumnIndex, FileMetaData, KeyValue, OffsetIndex, RowGroupMetaData};
 use crate::errors::{ParquetError, Result};
 use crate::page_header::PageStatistics;
 use crate::schema::{ColumnDescriptor, SchemaElement};
@@ -395,19 +393,15 @@ fn write_row_group(
 
 fn write_column_chunk(
     l: &mut ListEncoder<'_>,
-    chunk: &ColumnChunkMetaData,
+    chunk: ColumnChunkRef<'_>,
     leaf: &ColumnDescriptor,
     write_path_in_schema: bool,
 ) -> Result<()> {
     let encoding_stats = chunk.encoding_stats();
     list_len(encoding_stats.map_or(0, <[_]>::len), "page encoding stats")?;
     let histograms = [
-        chunk
-            .repetition_level_histogram()
-            .map(super::LevelHistogram::values),
-        chunk
-            .definition_level_histogram()
-            .map(super::LevelHistogram::values),
+        chunk.repetition_level_histogram(),
+        chunk.definition_level_histogram(),
     ];
     for h in histograms {
         list_len(h.map_or(0, <[_]>::len), "histogram levels")?;

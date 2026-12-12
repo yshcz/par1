@@ -66,15 +66,15 @@ fn read_row_group(
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
             (1, FieldType::List) => {
-                rg.columns = read_column_chunks(r, leaves, options)?;
+                rg.set_columns(read_column_chunks(r, leaves, options)?);
                 seen |= 1;
             }
             (2, FieldType::I64) => {
-                rg.total_byte_size = r.i64()?;
+                rg.set_total_byte_size(r.i64()?);
                 seen |= 2;
             }
             (3, FieldType::I64) => {
-                rg.num_rows = r.i64()?;
+                rg.set_num_rows(r.i64()?);
                 seen |= 4;
             }
             (4, FieldType::List) => {
@@ -84,10 +84,10 @@ fn read_row_group(
                     MIN_SORTING_COLUMN_LEN,
                     read_sorting_column,
                 );
-                rg.sorting_columns = Some(sorting?);
+                rg.set_sorting_columns(Some(sorting?));
             }
-            (5, FieldType::I64) => rg.file_offset = Some(r.i64()?),
-            (7, FieldType::I16) => rg.ordinal = Some(r.i16()?),
+            (5, FieldType::I64) => rg.set_file_offset(Some(r.i64()?)),
+            (7, FieldType::I16) => rg.set_ordinal(Some(r.i16()?)),
             _ => r.skip(f.ty)?,
         }
     }

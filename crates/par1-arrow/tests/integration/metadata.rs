@@ -1402,7 +1402,7 @@ fn bloom_loader_clamps_header_probe_near_eof() {
     let file_size = buf.len() as u64;
 
     let meta = edit_metadata(&base_meta, file_size, |rgs| {
-        let c0 = rgs[0].column_mut(0);
+        let mut c0 = rgs[0].column_mut(0);
         c0.set_bloom_filter_offset(Some(offset as i64));
         c0.set_bloom_filter_length(None);
     });
@@ -1424,7 +1424,7 @@ fn bloom_loader_clamps_header_probe_near_eof() {
     let trunc_size = truncated.len() as u64;
 
     let trunc_meta = edit_metadata(&base_meta, trunc_size, |rgs| {
-        let c0 = rgs[0].column_mut(0);
+        let mut c0 = rgs[0].column_mut(0);
         c0.set_bloom_filter_offset(Some(trunc_offset as i64));
         c0.set_bloom_filter_length(None);
     });

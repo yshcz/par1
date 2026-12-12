@@ -9,7 +9,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::ColumnChunkMetaData;
+use par1_format::metadata::ColumnChunkRef;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, Type as PhysicalType};
 use par1_ir::column::{ColumnData, Int256, MonthDayNano};
@@ -71,7 +71,7 @@ impl ChunkMeta {
     ///
     /// The sizes of the footer are not used: the writer of the file wrote
     /// them too, and the bound on a page is [`ChunkOptions::max_page_size`].
-    pub(crate) fn from_metadata(meta: &ColumnChunkMetaData, file_offset: u64) -> Result<Self> {
+    pub(crate) fn from_metadata(meta: ColumnChunkRef<'_>, file_offset: u64) -> Result<Self> {
         let num_values = u64::try_from(meta.num_values()).map_err(|_| {
             ParquetError::General(format!("column chunk with {} values", meta.num_values()))
         })?;

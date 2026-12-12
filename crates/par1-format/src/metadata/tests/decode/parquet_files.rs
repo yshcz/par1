@@ -178,7 +178,7 @@ fn compare_statistics(n: &Statistics, d: &parquet::file::statistics::Statistics,
     }
 }
 
-fn compare_chunk(n: &ColumnChunkMetaData, d: &pqm::ColumnChunkMetaData, leaf: &ColumnDescriptor) {
+fn compare_chunk(n: ColumnChunkRef<'_>, d: &pqm::ColumnChunkMetaData, leaf: &ColumnDescriptor) {
     let t = leaf.physical_type();
     assert_eq!(d.column_type() as i32, i32::from(t));
     assert_eq!(d.column_path().parts(), leaf.path().parts());

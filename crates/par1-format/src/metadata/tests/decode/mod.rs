@@ -64,6 +64,11 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// Returns the current net allocated bytes on this thread.
+pub(in crate::metadata) fn live_bytes() -> isize {
+    LIVE.with(|live| live.get().0)
+}
+
 /// Runs `f` and returns its result and the most bytes it had allocated at
 /// once on this thread, its result included.
 fn peak_allocation<T>(f: impl FnOnce() -> T) -> (T, usize) {
@@ -95,14 +100,16 @@ fn levels(max_level: i16) -> usize {
 
 /// `chunk` as the decoder returns it: without a level histogram whose
 /// length is not that of the levels of `leaf`.
-fn fit_histograms(chunk: &mut ColumnChunkMetaData, leaf: &ColumnDescriptor) {
+fn fit_histograms(chunk: &mut ColumnChunkMut<'_>, leaf: &ColumnDescriptor) {
     if chunk
+        .as_ref()
         .repetition_level_histogram()
         .is_some_and(|h| h.len() != levels(leaf.max_rep_level()))
     {
         chunk.set_repetition_level_histogram(None);
     }
     if chunk
+        .as_ref()
         .definition_level_histogram()
         .is_some_and(|h| h.len() != levels(leaf.max_def_level()))
     {

@@ -7,7 +7,7 @@ use super::row_group::fit_histograms;
 use super::{DecodeResult, Fields, capacity, invalid, read_i64_list, require};
 use crate::errors::{ParquetError, Result};
 use crate::metadata::{
-    ColumnChunkMetaData, ColumnIndex, OffsetIndex, PageIndexes, PageLocation, ParquetMetaData,
+    ColumnChunkRef, ColumnIndex, OffsetIndex, PageIndexes, PageLocation, ParquetMetaData,
     RowGroupMetaData,
 };
 use crate::schema::ColumnDescriptor;
@@ -471,32 +471,28 @@ fn read_page_location_slow(r: &mut Decoder<'_>) -> DecodeResult<PageLocation> {
         "PageLocation.compressed_page_size",
         "PageLocation.first_row_index",
     ];
-    let (mut offset, mut compressed_page_size, mut first_row_index) = (0, 0, 0);
+    let mut page = PageLocation::default();
     let mut seen = 0;
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
             (1, FieldType::I64) => {
-                offset = r.i64()?;
+                page.set_offset(r.i64()?);
                 seen |= 1;
             }
             (2, FieldType::I32) => {
-                compressed_page_size = r.i32()?;
+                page.set_compressed_page_size(r.i32()?);
                 seen |= 2;
             }
             (3, FieldType::I64) => {
-                first_row_index = r.i64()?;
+                page.set_first_row_index(r.i64()?);
                 seen |= 4;
             }
             _ => r.skip(f.ty)?,
         }
     }
     require(seen, &REQUIRED)?;
-    Ok(PageLocation::new(
-        offset,
-        compressed_page_size,
-        first_row_index,
-    ))
+    Ok(page)
 }
 
 /// The file range of an index from its offset and length: `None` unless
@@ -516,20 +512,20 @@ fn index_range(offset: Option<i64>, length: Option<i32>, what: &str) -> Result<O
 
 /// The file range of the column index of `chunk`, if it has one. Errors if
 /// the offset or the length is negative.
-pub fn column_index_range(chunk: &ColumnChunkMetaData) -> Result<Option<Range<u64>>> {
+pub fn column_index_range(chunk: ColumnChunkRef<'_>) -> Result<Option<Range<u64>>> {
     index_range(
-        chunk.column_index_offset,
-        chunk.column_index_length,
+        chunk.column_index_offset(),
+        chunk.column_index_length(),
         "column index",
     )
 }
 
 /// The file range of the offset index of `chunk`, if it has one. Errors if
 /// the offset or the length is negative.
-pub fn offset_index_range(chunk: &ColumnChunkMetaData) -> Result<Option<Range<u64>>> {
+pub fn offset_index_range(chunk: ColumnChunkRef<'_>) -> Result<Option<Range<u64>>> {
     index_range(
-        chunk.offset_index_offset,
-        chunk.offset_index_length,
+        chunk.offset_index_offset(),
+        chunk.offset_index_length(),
         "offset index",
     )
 }
@@ -550,10 +546,10 @@ fn slice_at<'a>(buf: &'a [u8], buf_offset: u64, range: &Range<u64>) -> Option<&'
 /// offset indexes too, which one pass over both checks; other layouts are
 /// sorted.
 fn check_disjoint_indexes(row_groups: &[RowGroupMetaData]) -> Result<()> {
-    let ranges = |range: fn(&ColumnChunkMetaData) -> Result<Option<Range<u64>>>| {
+    let ranges = |range: fn(ColumnChunkRef<'_>) -> Result<Option<Range<u64>>>| {
         row_groups
             .iter()
-            .flat_map(|rg| &rg.columns)
+            .flat_map(RowGroupMetaData::columns)
             // A negative location is reported when it is decoded.
             .filter_map(move |c| range(c).ok().flatten())
     };
@@ -623,7 +619,7 @@ pub fn decode_page_indexes(
     };
 
     for (rg, row_group) in metadata.row_groups.iter().enumerate() {
-        for (col, (chunk, leaf)) in row_group.columns.iter().zip(leaves).enumerate() {
+        for (col, (chunk, leaf)) in row_group.columns().zip(leaves).enumerate() {
             let column_index = match column_index_range(chunk)? {
                 Some(range) => {
                     let bytes = slice_at(buf, buf_offset, &range)
