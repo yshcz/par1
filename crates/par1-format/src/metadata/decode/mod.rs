@@ -250,8 +250,12 @@ fn skip_raw<'a>(r: &mut Decoder<'a>, ty: FieldType) -> ThriftResult<&'a [u8]> {
 }
 
 /// A string that need not be UTF-8, for the informational fields.
+#[inline]
 fn lossy_string(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 /// The capacity to reserve for a list of `len` elements of at least
@@ -265,6 +269,7 @@ fn capacity(len: usize, remaining: usize, min_len: usize) -> usize {
 }
 
 /// Reads a list of `elem` elements with `read`.
+#[inline]
 fn read_list<'a, T>(
     r: &mut Decoder<'a>,
     elem: ElementType,
@@ -279,16 +284,28 @@ fn read_list<'a, T>(
     Ok(out)
 }
 
+#[inline]
 fn read_i64_list(r: &mut Decoder<'_>) -> DecodeResult<Vec<i64>> {
-    read_list(r, ElementType::I64, 1, |r| Ok(r.i64()?))
+    let len = r.list_header()?.expect(ElementType::I64)?;
+    if len <= r.remaining() {
+        let mut out = Vec::with_capacity(len);
+        r.read_i64s_into(&mut out.spare_capacity_mut()[..len])?;
+        // SAFETY: `read_i64s_into` initializes all `len` slots before
+        // returning `Ok(())`, `out.capacity() >= len`, and `i64` needs no drop
+        // on early `Err` return.
+        unsafe {
+            out.set_len(len);
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(capacity(len, r.remaining(), 1));
+    for _ in 0..len {
+        out.push(r.i64_inline()?);
+    }
+    Ok(out)
 }
 
-/// The variant of `variants` whose code is `code`: `TryFrom<i32>` without
-/// the allocation of its error for an unknown code.
-fn from_code<T: Copy + Into<i32>>(variants: &[T], code: i32) -> Option<T> {
-    variants.iter().copied().find(|&v| v.into() == code)
-}
-
+#[inline]
 fn physical_type(code: i32) -> DecodeResult<Type> {
-    from_code(Type::VARIANTS, code).ok_or_else(|| invalid("unknown physical type"))
+    Type::from_code(code).ok_or_else(|| invalid("unknown physical type"))
 }

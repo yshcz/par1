@@ -1030,12 +1030,31 @@ pub fn schema_from_elements(elements: Vec<SchemaElement<'_>>) -> Result<GroupTyp
         Some(n) => children_count(n, elements.len())?,
     };
     check_element_logical_type(&root)?;
-    // The fields grow as the children arrive: reserving the claimed counts
-    // would cost far more than the input the counts are bounded by.
+    // Reserve only a small initial slice per group: reserving full claimed
+    // counts upfront can exceed memory budgets before an invalid element fails.
+    const INITIAL_GROUP_CAP: usize = 64;
+    if root_children == elements.len()
+        && elements
+            .as_slice()
+            .iter()
+            .all(|e| matches!(e.num_children, None | Some(0)))
+    {
+        let mut fields = Vec::with_capacity(root_children.min(INITIAL_GROUP_CAP));
+        for element in elements {
+            check_element_logical_type(&element)?;
+            fields.push(leaf_from_element(element)?);
+        }
+        return PendingGroup {
+            element: root,
+            remaining: 0,
+            fields,
+        }
+        .build(true);
+    }
     let mut stack = vec![PendingGroup {
         element: root,
         remaining: root_children,
-        fields: Vec::new(),
+        fields: Vec::with_capacity(root_children.min(INITIAL_GROUP_CAP)),
     }];
 
     for (index, element) in (1..num_elements).zip(elements.by_ref()) {
@@ -1057,7 +1076,7 @@ pub fn schema_from_elements(elements: Vec<SchemaElement<'_>>) -> Result<GroupTyp
                 stack.push(PendingGroup {
                     element,
                     remaining,
-                    fields: Vec::new(),
+                    fields: Vec::with_capacity(remaining.min(INITIAL_GROUP_CAP)),
                 });
                 continue;
             }
@@ -1324,7 +1343,7 @@ impl SchemaDescriptor {
     /// below the root has no repetition or a level exceeds `i16::MAX`.
     pub fn try_new(root: GroupType) -> Result<Self> {
         let mut builder = LeafBuilder {
-            leaves: Vec::new(),
+            leaves: Vec::with_capacity(root.fields().len()),
             path: Vec::new(),
             num_nodes: 1,
         };
@@ -1429,10 +1448,16 @@ impl<'a> LeafBuilder<'a> {
                 levels.repeated_ancestor_def = levels.max_def;
             }
         }
-        self.path.push(node.name());
         match node {
             Type::Primitive(primitive) => {
-                let path = self.path.iter().map(|s| (*s).to_string()).collect();
+                let path = if self.path.is_empty() {
+                    vec![primitive.name().to_string()]
+                } else {
+                    let mut parts = Vec::with_capacity(self.path.len() + 1);
+                    parts.extend(self.path.iter().map(|s| (*s).to_string()));
+                    parts.push(primitive.name().to_string());
+                    parts
+                };
                 self.leaves.push(Arc::new(ColumnDescriptor {
                     primitive: Arc::clone(primitive),
                     max_def_level: levels.max_def,
@@ -1442,12 +1467,13 @@ impl<'a> LeafBuilder<'a> {
                 }));
             }
             Type::Group(group) => {
+                self.path.push(node.name());
                 for field in group.fields() {
                     self.visit(field, levels)?;
                 }
+                self.path.pop();
             }
         }
-        self.path.pop();
         Ok(())
     }
 }

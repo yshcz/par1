@@ -196,6 +196,14 @@ fn varint_boundaries() {
 
                 let mut r = Decoder::new(&buf);
                 assert_eq!(
+                    r.varint_inline(),
+                    Ok(v),
+                    "varint_inline v={v} pad={pad} fill={fill:#x}"
+                );
+                assert_eq!(r.remaining(), pad);
+
+                let mut r = Decoder::new(&buf);
+                assert_eq!(
                     r.skip_varint(),
                     Ok(()),
                     "skip_varint v={v} pad={pad} fill={fill:#x}"
@@ -206,6 +214,10 @@ fn varint_boundaries() {
 
         for n in 0..out.len() {
             assert_eq!(Decoder::new(&out[..n]).varint(), Err(ThriftError::Eof));
+            assert_eq!(
+                Decoder::new(&out[..n]).varint_inline(),
+                Err(ThriftError::Eof)
+            );
             assert_eq!(Decoder::new(&out[..n]).skip_varint(), Err(ThriftError::Eof));
         }
     }
@@ -220,6 +232,7 @@ fn varint_is_capped_at_ten_bytes() {
     let mut max = vec![0xff; 9];
     max.push(0x01);
     assert_eq!(Decoder::new(&max).varint(), Ok(u64::MAX));
+    assert_eq!(Decoder::new(&max).varint_inline(), Ok(u64::MAX));
     assert_eq!(Decoder::new(&max).skip_varint(), Ok(()));
 
     // A tenth byte with more than the 64th bit, or an eleventh byte.
@@ -227,6 +240,10 @@ fn varint_is_capped_at_ten_bytes() {
     over.push(0x02);
     assert_eq!(
         Decoder::new(&over).varint(),
+        Err(ThriftError::VarintOverflow)
+    );
+    assert_eq!(
+        Decoder::new(&over).varint_inline(),
         Err(ThriftError::VarintOverflow)
     );
     assert_eq!(
@@ -240,11 +257,19 @@ fn varint_is_capped_at_ten_bytes() {
         Err(ThriftError::VarintOverflow)
     );
     assert_eq!(
+        Decoder::new(&long).varint_inline(),
+        Err(ThriftError::VarintOverflow)
+    );
+    assert_eq!(
         Decoder::new(&long).skip_varint(),
         Err(ThriftError::VarintOverflow)
     );
     assert_eq!(
         Decoder::new(&[0x80; 64]).varint(),
+        Err(ThriftError::VarintOverflow)
+    );
+    assert_eq!(
+        Decoder::new(&[0x80; 64]).varint_inline(),
         Err(ThriftError::VarintOverflow)
     );
     assert_eq!(
@@ -256,8 +281,10 @@ fn varint_is_capped_at_ten_bytes() {
     let mut padded = vec![0x80; 9];
     padded.push(0x00);
     assert_eq!(Decoder::new(&padded).varint(), Ok(0));
+    assert_eq!(Decoder::new(&padded).varint_inline(), Ok(0));
     assert_eq!(Decoder::new(&padded).skip_varint(), Ok(()));
     assert_eq!(Decoder::new(&[0x81, 0x00]).varint(), Ok(1));
+    assert_eq!(Decoder::new(&[0x81, 0x00]).varint_inline(), Ok(1));
     assert_eq!(Decoder::new(&[0x81, 0x00]).skip_varint(), Ok(()));
 }
 
@@ -1351,4 +1378,79 @@ fn fields_reject_a_repeated_id_below_64() {
         })),
         Ok(vec![2, 1, 63])
     );
+}
+
+#[test]
+fn read_i64s_into_batches_and_boundaries() {
+    let cases: &[&[i64]] = &[
+        &[],
+        &[0],
+        &[-64, -1, 0, 1, 63],
+        &[-64, -32, -1, 0, 1, 2, 31, 63],
+        &[
+            -64, -1, 0, 1, 63, -2, 3, -4, 5, 6, -7, 8, -9, 10, 11, -12, 13,
+        ],
+        &[
+            0,
+            1,
+            -1,
+            63,
+            -64,
+            64,
+            -65,
+            8191,
+            -8192,
+            8192,
+            (1 << 20) - 1,
+            -(1 << 20),
+            (1 << 27) - 1,
+            -(1 << 27),
+            (1 << 34) - 1,
+            -(1 << 34),
+            1 << 35,
+            i64::MAX,
+            i64::MIN,
+        ],
+    ];
+    for &expected in cases {
+        let mut raw = Vec::new();
+        for &v in expected {
+            encode_zigzag(&mut raw, v);
+        }
+        let mut dec = Decoder::new(&raw);
+        let mut out = Vec::with_capacity(expected.len());
+        dec.read_i64s_into(&mut out.spare_capacity_mut()[..expected.len()])
+            .unwrap();
+        // SAFETY: `read_i64s_into` initialized all `expected.len()` slots.
+        unsafe {
+            out.set_len(expected.len());
+        }
+        assert_eq!(out, expected);
+        assert_eq!(dec.remaining(), 0);
+
+        // Same values via `i64_opt`.
+        let mut dec_opt = Decoder::new(&raw);
+        let got_opt: Vec<i64> = (0..expected.len())
+            .map(|_| dec_opt.i64_opt().unwrap())
+            .collect();
+        assert_eq!(got_opt, expected);
+        assert_eq!(dec_opt.i64_opt(), None);
+    }
+
+    // Truncated input returns `Eof`; 10th byte > 1 returns `VarintOverflow`.
+    let mut buf = [std::mem::MaybeUninit::uninit(); 2];
+    assert_eq!(
+        Decoder::new(&[0x00]).read_i64s_into(&mut buf),
+        Err(ThriftError::Eof)
+    );
+    let overflow = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+    assert_eq!(
+        Decoder::new(&overflow).read_i64s_into(&mut buf[..1]),
+        Err(ThriftError::VarintOverflow)
+    );
+    assert_eq!(Decoder::new(&overflow).i64_opt(), None);
+    // `i32_opt` rejects values past `i32` range.
+    let mut big_i32 = Vec::new();
+    encode_zigzag(&mut big_i32, i64::from(i32::MAX) + 1);
+    assert_eq!(Decoder::new(&big_i32).i32_opt(), None);
 }

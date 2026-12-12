@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{
-    DecodeResult, Fields, capacity, footer_error, from_code, invalid, physical_type, require,
-};
+use super::{DecodeResult, Fields, capacity, footer_error, invalid, physical_type, require};
 use crate::errors::{ParquetError, Result};
 use crate::schema::{ColumnDescriptor, SchemaDescriptor, SchemaElement, schema_from_elements};
 use crate::thrift::{Decoder, ElementType, FieldType};
@@ -76,17 +74,34 @@ fn check_path_budget(elements: &[SchemaElement<'_>], footer_len: usize) -> Resul
     }
     let children = |e: &SchemaElement<'_>| e.num_children.map_or(0, |n| n.max(0) as usize);
 
-    let mut elements = elements.iter();
-    let Some(root) = elements.next() else {
+    let Some((root, rest)) = elements.split_first() else {
         return Ok(());
     };
+    let root_children = children(root);
+    let budget = footer_len.saturating_mul(PATH_BUDGET_FACTOR);
+    if root_children == rest.len() && rest.iter().all(|e| children(e) == 0) {
+        let mut total = 0usize;
+        let single_name_vec = heap_cost(size_of::<String>());
+        for element in rest {
+            let leaf = single_name_vec
+                .saturating_add(heap_cost(element.name.len()))
+                .saturating_add(LEAF_COST);
+            total = total.saturating_add(leaf);
+        }
+        if total > budget {
+            return Err(ParquetError::General(format!(
+                "Parquet footer: the column paths of a schema of {footer_len} bytes would take {total} bytes"
+            )));
+        }
+        return Ok(());
+    }
     let mut stack = vec![Group {
-        remaining: children(root),
+        remaining: root_children,
         depth: 0,
         name_cost: 0,
     }];
     let mut total = 0usize;
-    for element in elements {
+    for element in rest {
         while stack.last().is_some_and(|g| g.remaining == 0) {
             stack.pop();
         }
@@ -112,7 +127,6 @@ fn check_path_budget(elements: &[SchemaElement<'_>], footer_len: usize) -> Resul
         }
     }
 
-    let budget = footer_len.saturating_mul(PATH_BUDGET_FACTOR);
     if total > budget {
         return Err(ParquetError::General(format!(
             "Parquet footer: the column paths of a schema of {footer_len} bytes would take {total} bytes"
@@ -171,8 +185,9 @@ fn read_schema_element<'a>(r: &mut Decoder<'a>) -> DecodeResult<SchemaElement<'a
     Ok(e)
 }
 
+#[inline]
 fn repetition(code: i32) -> DecodeResult<Repetition> {
-    from_code(Repetition::VARIANTS, code).ok_or_else(|| invalid("unknown repetition"))
+    Repetition::from_code(code).ok_or_else(|| invalid("unknown repetition"))
 }
 
 /// Reads a `LogicalType` union: the first member counts, an unknown one is
