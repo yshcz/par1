@@ -24,26 +24,77 @@ pub const INLINE_LEN: usize = 16;
 #[derive(Clone)]
 pub struct StatValue(Repr);
 
+#[derive(Clone, Copy)]
+#[repr(align(8))]
+struct InlineBytes([u8; INLINE_LEN]);
+
 #[derive(Clone)]
 enum Repr {
-    Inline { len: u8, bytes: [u8; INLINE_LEN] },
+    Inline { len: u8, bytes: InlineBytes },
     Heap(Box<[u8]>),
 }
 
 impl StatValue {
     /// A value holding a copy of `bytes`.
-    #[inline]
+    #[inline(always)]
     pub fn new(bytes: &[u8]) -> Self {
-        if bytes.len() <= INLINE_LEN {
-            let mut inline = [0; INLINE_LEN];
-            inline[..bytes.len()].copy_from_slice(bytes);
-            Self(Repr::Inline {
-                len: bytes.len() as u8,
-                bytes: inline,
-            })
-        } else {
-            Self(Repr::Heap(bytes.into()))
+        let len = bytes.len();
+        if len > INLINE_LEN {
+            return Self::new_heap(bytes);
         }
+        let mut inline = [0; INLINE_LEN];
+        match len {
+            0 => {}
+            1 => inline[0] = bytes[0],
+            4 => inline[..4].copy_from_slice(&bytes[..4]),
+            8 => inline[..8].copy_from_slice(&bytes[..8]),
+            _ => inline[..len].copy_from_slice(bytes),
+        }
+        Self(Repr::Inline {
+            len: len as u8,
+            bytes: InlineBytes(inline),
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_heap(bytes: &[u8]) -> Self {
+        Self(Repr::Heap(bytes.into()))
+    }
+
+    /// Normalizes `v` for physical type `t` and stores it directly, returning
+    /// `None` if shorter than a fixed-width type's width.
+    ///
+    /// Assembles fixed-width inline bytes through `u128` so LLVM emits a
+    /// register load and a single 16-byte store rather than zeroing a stack
+    /// buffer and partially overwriting it (which stalls store-to-load
+    /// forwarding on x86_64).
+    #[inline(always)]
+    pub(crate) fn from_typed(v: &[u8], t: Type) -> Option<Self> {
+        let (len, word) = match t {
+            Type::BOOLEAN => (1u8, u128::from(u8::from(*v.first()? != 0))),
+            Type::INT32 | Type::FLOAT => {
+                let head: &[u8; 4] = v.first_chunk()?;
+                (4u8, u128::from(u32::from_le_bytes(*head)))
+            }
+            Type::INT64 | Type::DOUBLE => {
+                let head: &[u8; 8] = v.first_chunk()?;
+                (8u8, u128::from(u64::from_le_bytes(*head)))
+            }
+            Type::INT96 => {
+                let head: &[u8; 12] = v.first_chunk()?;
+                let lo = u64::from_le_bytes([
+                    head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+                ]);
+                let hi = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+                (12u8, u128::from(lo) | (u128::from(hi) << 64))
+            }
+            Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY => return Some(Self::new(v)),
+        };
+        Some(Self(Repr::Inline {
+            len,
+            bytes: InlineBytes(word.to_le_bytes()),
+        }))
     }
 
     /// A value holding `bytes`, which it keeps unless they fit inline.
@@ -60,7 +111,7 @@ impl StatValue {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         match &self.0 {
-            Repr::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Repr::Inline { len, bytes } => &bytes.0[..usize::from(*len)],
             Repr::Heap(bytes) => bytes,
         }
     }
@@ -147,7 +198,8 @@ macro_rules! stat_value_from_number {
 stat_value_from_number!(i32, i64, u32, u64, f32, f64);
 
 /// The width of the PLAIN values of a fixed-width type.
-pub(crate) fn fixed_width(t: Type) -> Option<usize> {
+#[inline(always)]
+pub(crate) const fn fixed_width(t: Type) -> Option<usize> {
     match t {
         Type::BOOLEAN => Some(1),
         Type::INT32 | Type::FLOAT => Some(4),
@@ -160,6 +212,7 @@ pub(crate) fn fixed_width(t: Type) -> Option<usize> {
 /// Normalizes a min or max value `v` of type `t`: cuts it to the width of a
 /// fixed-width type (0 or 1 for `BOOLEAN`), returning `None` if shorter than
 /// the width.
+#[inline(always)]
 pub(crate) fn cut_to_width(v: &[u8], t: Type) -> Option<&[u8]> {
     let Some(width) = fixed_width(t) else {
         return Some(v);
@@ -199,6 +252,19 @@ impl MinMaxEncoding {
     }
 }
 
+const FLAG_HAS_DISTINCT: u8 = 1 << 0;
+const FLAG_HAS_NULL: u8 = 1 << 1;
+const FLAG_HAS_NAN: u8 = 1 << 2;
+const FLAG_MIN_RAW: u8 = 1 << 3;
+const FLAG_MIN_EXACT: u8 = 1 << 4;
+const FLAG_MAX_RAW: u8 = 1 << 5;
+const FLAG_MAX_EXACT: u8 = 1 << 6;
+
+#[inline(always)]
+const fn set_flag(flags: u8, mask: u8, on: bool) -> u8 {
+    if on { flags | mask } else { flags & !mask }
+}
+
 /// The statistics of a column chunk or a page.
 ///
 /// Which Thrift fields carry `min` and `max` is controlled by
@@ -209,47 +275,40 @@ impl MinMaxEncoding {
 /// exactness a reader goes by ([`Self::min_is_exact`]), which for an absent
 /// field is the one assumed for the column's type. The flags are written
 /// unless absent.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// Unset counts are always kept at `0` so derived `PartialEq`/`Hash` reflect
+/// the logical `Option<u64>` values.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Statistics {
     min: Option<StatValue>,
     max: Option<StatValue>,
-    distinct_count: Option<u64>,
-    null_count: Option<u64>,
-    nan_count: Option<u64>,
-    min_exact: Exactness,
-    max_exact: Exactness,
+    distinct_count: u64,
+    null_count: u64,
+    nan_count: u64,
+    flags: u8,
     min_max_encoding: MinMaxEncoding,
 }
 
-/// An `is_min_value_exact` or `is_max_value_exact` flag.
-///
-/// Invariant: `raw == Some(b)` implies `exact == b`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Exactness {
-    /// The Thrift field, `None` when absent.
-    raw: Option<bool>,
-    /// Whether the value is exact: `raw` if set, else what is assumed.
-    exact: bool,
-}
-
-impl Exactness {
-    const fn explicit(exact: bool) -> Self {
-        Self {
-            raw: Some(exact),
-            exact,
-        }
-    }
-
-    const fn with_raw(self, raw: Option<bool>) -> Self {
-        match raw {
-            Some(exact) => Self::explicit(exact),
-            None => Self { raw: None, ..self },
-        }
+impl fmt::Debug for Statistics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Statistics")
+            .field("min", &self.min)
+            .field("max", &self.max)
+            .field("distinct_count", &self.distinct_count())
+            .field("null_count", &self.null_count())
+            .field("nan_count", &self.nan_count())
+            .field("min_is_exact", &self.min_is_exact())
+            .field("raw_min_is_exact", &self.raw_min_is_exact())
+            .field("max_is_exact", &self.max_is_exact())
+            .field("raw_max_is_exact", &self.raw_max_is_exact())
+            .field("min_max_encoding", &self.min_max_encoding)
+            .finish()
     }
 }
 
 impl Default for Statistics {
     /// The same as `Statistics::new(None, None)`.
+    #[inline]
     fn default() -> Self {
         Self::new(None, None)
     }
@@ -258,48 +317,127 @@ impl Default for Statistics {
 impl Statistics {
     /// Creates statistics with exact `min` and `max` where set, using
     /// [`MinMaxEncoding::Current`] and no counts.
+    #[inline]
     pub fn new(min: Option<StatValue>, max: Option<StatValue>) -> Self {
+        let mut flags = FLAG_MIN_RAW | FLAG_MAX_RAW;
+        if min.is_some() {
+            flags |= FLAG_MIN_EXACT;
+        }
+        if max.is_some() {
+            flags |= FLAG_MAX_EXACT;
+        }
         Self {
-            min_exact: Exactness::explicit(min.is_some()),
-            max_exact: Exactness::explicit(max.is_some()),
             min,
             max,
-            distinct_count: None,
-            null_count: None,
-            nan_count: None,
+            distinct_count: 0,
+            null_count: 0,
+            nan_count: 0,
+            flags,
             min_max_encoding: MinMaxEncoding::Current,
         }
     }
 
+    /// Direct constructor for Thrift decoding without chained struct updates.
+    #[inline(always)]
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn from_decoded(
+        min: Option<StatValue>,
+        max: Option<StatValue>,
+        distinct_count: Option<u64>,
+        null_count: Option<u64>,
+        nan_count: Option<u64>,
+        min_exact: Option<bool>,
+        max_exact: Option<bool>,
+        assumed_exact: bool,
+        min_max_encoding: MinMaxEncoding,
+    ) -> Self {
+        let mut flags = 0u8;
+        let distinct = match distinct_count {
+            Some(v) => {
+                flags |= FLAG_HAS_DISTINCT;
+                v
+            }
+            None => 0,
+        };
+        let null = match null_count {
+            Some(v) => {
+                flags |= FLAG_HAS_NULL;
+                v
+            }
+            None => 0,
+        };
+        let nan = match nan_count {
+            Some(v) => {
+                flags |= FLAG_HAS_NAN;
+                v
+            }
+            None => 0,
+        };
+        if let Some(exact) = min_exact {
+            flags |= FLAG_MIN_RAW;
+            if exact {
+                flags |= FLAG_MIN_EXACT;
+            }
+        } else if assumed_exact {
+            flags |= FLAG_MIN_EXACT;
+        }
+        if let Some(exact) = max_exact {
+            flags |= FLAG_MAX_RAW;
+            if exact {
+                flags |= FLAG_MAX_EXACT;
+            }
+        } else if assumed_exact {
+            flags |= FLAG_MAX_EXACT;
+        }
+        Self {
+            min,
+            max,
+            distinct_count: distinct,
+            null_count: null,
+            nan_count: nan,
+            flags,
+            min_max_encoding,
+        }
+    }
+
     /// Sets the number of null values.
-    pub fn with_null_count(self, null_count: Option<u64>) -> Self {
-        Self { null_count, ..self }
+    #[inline]
+    pub fn with_null_count(mut self, null_count: Option<u64>) -> Self {
+        self.flags = set_flag(self.flags, FLAG_HAS_NULL, null_count.is_some());
+        self.null_count = null_count.unwrap_or(0);
+        self
     }
 
     /// Sets the number of distinct values.
-    pub fn with_distinct_count(self, distinct_count: Option<u64>) -> Self {
-        Self {
-            distinct_count,
-            ..self
-        }
+    #[inline]
+    pub fn with_distinct_count(mut self, distinct_count: Option<u64>) -> Self {
+        self.flags = set_flag(self.flags, FLAG_HAS_DISTINCT, distinct_count.is_some());
+        self.distinct_count = distinct_count.unwrap_or(0);
+        self
     }
 
     /// Sets whether the min is the exact minimum rather than a lower bound,
     /// as an explicit `is_min_value_exact` flag.
-    pub fn with_min_is_exact(self, is_min_value_exact: bool) -> Self {
-        Self {
-            min_exact: Exactness::explicit(is_min_value_exact),
-            ..self
-        }
+    #[inline]
+    pub fn with_min_is_exact(mut self, is_min_value_exact: bool) -> Self {
+        self.flags = set_flag(
+            self.flags | FLAG_MIN_RAW,
+            FLAG_MIN_EXACT,
+            is_min_value_exact,
+        );
+        self
     }
 
     /// Sets whether the max is the exact maximum rather than an upper bound,
     /// as an explicit `is_max_value_exact` flag.
-    pub fn with_max_is_exact(self, is_max_value_exact: bool) -> Self {
-        Self {
-            max_exact: Exactness::explicit(is_max_value_exact),
-            ..self
-        }
+    #[inline]
+    pub fn with_max_is_exact(mut self, is_max_value_exact: bool) -> Self {
+        self.flags = set_flag(
+            self.flags | FLAG_MAX_RAW,
+            FLAG_MAX_EXACT,
+            is_max_value_exact,
+        );
+        self
     }
 
     /// Sets the `is_min_value_exact` Thrift field itself. `Some(exact)` is
@@ -315,38 +453,51 @@ impl Statistics {
     ///     .with_raw_min_is_exact(None);
     /// assert_eq!((s.min_is_exact(), s.raw_min_is_exact()), (true, None));
     /// ```
-    pub fn with_raw_min_is_exact(self, raw: Option<bool>) -> Self {
-        Self {
-            min_exact: self.min_exact.with_raw(raw),
-            ..self
+    #[inline]
+    pub fn with_raw_min_is_exact(mut self, raw: Option<bool>) -> Self {
+        match raw {
+            Some(exact) => {
+                self.flags = set_flag(self.flags | FLAG_MIN_RAW, FLAG_MIN_EXACT, exact);
+            }
+            None => self.flags &= !FLAG_MIN_RAW,
         }
+        self
     }
 
     /// Sets the `is_max_value_exact` Thrift field itself, as
     /// [`Self::with_raw_min_is_exact`] does for the min.
-    pub fn with_raw_max_is_exact(self, raw: Option<bool>) -> Self {
-        Self {
-            max_exact: self.max_exact.with_raw(raw),
-            ..self
+    #[inline]
+    pub fn with_raw_max_is_exact(mut self, raw: Option<bool>) -> Self {
+        match raw {
+            Some(exact) => {
+                self.flags = set_flag(self.flags | FLAG_MAX_RAW, FLAG_MAX_EXACT, exact);
+            }
+            None => self.flags &= !FLAG_MAX_RAW,
         }
+        self
     }
 
     /// Sets which Thrift fields carry min and max.
-    pub fn with_min_max_encoding(self, min_max_encoding: MinMaxEncoding) -> Self {
-        Self {
-            min_max_encoding,
-            ..self
-        }
+    #[inline]
+    pub fn with_min_max_encoding(mut self, min_max_encoding: MinMaxEncoding) -> Self {
+        self.min_max_encoding = min_max_encoding;
+        self
     }
 
     /// Sets the NaN count of a floating point column.
-    pub fn with_nan_count(self, nan_count: Option<u64>) -> Self {
-        Self { nan_count, ..self }
+    #[inline]
+    pub fn with_nan_count(mut self, nan_count: Option<u64>) -> Self {
+        self.flags = set_flag(self.flags, FLAG_HAS_NAN, nan_count.is_some());
+        self.nan_count = nan_count.unwrap_or(0);
+        self
     }
 
     /// Replaces min and max, keeping every other field.
-    pub fn with_min_max(self, min: Option<StatValue>, max: Option<StatValue>) -> Self {
-        Self { min, max, ..self }
+    #[inline]
+    pub fn with_min_max(mut self, min: Option<StatValue>, max: Option<StatValue>) -> Self {
+        self.min = min;
+        self.max = max;
+        self
     }
 
     /// The min, if known.
@@ -376,19 +527,19 @@ impl Statistics {
     /// The number of distinct values, if known.
     #[inline]
     pub fn distinct_count(&self) -> Option<u64> {
-        self.distinct_count
+        (self.flags & FLAG_HAS_DISTINCT != 0).then_some(self.distinct_count)
     }
 
     /// The number of nulls, if known.
     #[inline]
     pub fn null_count(&self) -> Option<u64> {
-        self.null_count
+        (self.flags & FLAG_HAS_NULL != 0).then_some(self.null_count)
     }
 
     /// The number of NaNs of a floating point column, if known.
     #[inline]
     pub fn nan_count(&self) -> Option<u64> {
-        self.nan_count
+        (self.flags & FLAG_HAS_NAN != 0).then_some(self.nan_count)
     }
 
     /// Whether the min is set and exact. Without an `is_min_value_exact`
@@ -396,7 +547,7 @@ impl Statistics {
     /// (possibly truncated) lower bound for byte arrays.
     #[inline]
     pub fn min_is_exact(&self) -> bool {
-        self.min.is_some() && self.min_exact.exact
+        self.min.is_some() && (self.flags & FLAG_MIN_EXACT != 0)
     }
 
     /// Whether the max is set and exact. Without an `is_max_value_exact`
@@ -404,7 +555,7 @@ impl Statistics {
     /// (possibly truncated) upper bound for byte arrays.
     #[inline]
     pub fn max_is_exact(&self) -> bool {
-        self.max.is_some() && self.max_exact.exact
+        self.max.is_some() && (self.flags & FLAG_MAX_EXACT != 0)
     }
 
     /// The `is_min_value_exact` Thrift field (8) as read or set, `None` when
@@ -412,7 +563,7 @@ impl Statistics {
     /// [`Self::min_is_exact`] makes). Independent of whether a min is set.
     #[inline]
     pub fn raw_min_is_exact(&self) -> Option<bool> {
-        self.min_exact.raw
+        (self.flags & FLAG_MIN_RAW != 0).then_some(self.flags & FLAG_MIN_EXACT != 0)
     }
 
     /// The `is_max_value_exact` Thrift field (7) as read or set, `None` when
@@ -420,21 +571,21 @@ impl Statistics {
     /// [`Self::max_is_exact`] makes). Independent of whether a max is set.
     #[inline]
     pub fn raw_max_is_exact(&self) -> Option<bool> {
-        self.max_exact.raw
+        (self.flags & FLAG_MAX_RAW != 0).then_some(self.flags & FLAG_MAX_EXACT != 0)
     }
 
     /// The `is_min_value_exact` flag to write: absent if absent, else
     /// [`Self::min_is_exact`] (false without a min).
     #[inline]
     pub(crate) fn min_is_exact_field(&self) -> Option<bool> {
-        self.min_exact.raw.map(|_| self.min_is_exact())
+        (self.flags & FLAG_MIN_RAW != 0).then_some(self.min_is_exact())
     }
 
     /// The `is_max_value_exact` flag to write: absent if absent, else
     /// [`Self::max_is_exact`] (false without a max).
     #[inline]
     pub(crate) fn max_is_exact_field(&self) -> Option<bool> {
-        self.max_exact.raw.map(|_| self.max_is_exact())
+        (self.flags & FLAG_MAX_RAW != 0).then_some(self.max_is_exact())
     }
 
     /// Which Thrift fields carry min and max.
@@ -443,6 +594,13 @@ impl Statistics {
         self.min_max_encoding
     }
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<StatValue>() == 24);
+    assert!(std::mem::size_of::<Option<StatValue>>() == 24);
+    assert!(std::mem::size_of::<Statistics>() == 80);
+    assert!(std::mem::size_of::<Option<Statistics>>() == 80);
+};
 
 #[cfg(test)]
 mod tests {
@@ -466,7 +624,7 @@ mod tests {
     }
 
     /// Fields 7 and 8 (`is_max_value_exact`, `is_min_value_exact`) as
-    /// `encode_statistics` and `PageStatistics` write them.
+    /// [`crate::metadata::encode_statistics`] and `PageStatistics` write them.
     fn written_flags(s: &Statistics) -> (Option<bool>, Option<bool>) {
         let mut out = Vec::new();
         crate::metadata::encode_statistics(&mut crate::thrift::StructEncoder::new(&mut out), s);

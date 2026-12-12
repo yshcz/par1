@@ -12,7 +12,7 @@ use crate::metadata::{
     SortingColumn,
 };
 use crate::schema::{ColumnDescriptor, SchemaDescriptor};
-use crate::statistics::{MinMaxEncoding, StatValue, Statistics, cut_to_width, fixed_width};
+use crate::statistics::{MinMaxEncoding, StatValue, Statistics, fixed_width};
 use crate::thrift::{Decoder, ElementType, FieldType, ThriftError};
 use crate::types::{CompressionCodec, Encoding, EncodingMask, PageType, Type};
 
@@ -398,25 +398,31 @@ fn read_statistics(r: &mut Decoder<'_>, t: Type) -> DecodeResult<Statistics> {
     } else {
         (MinMaxEncoding::Current, min_new, max_new)
     };
-    let min_value = min.map(|v| cut_to_width(v, t).map(StatValue::new));
-    let max_value = max.map(|v| cut_to_width(v, t).map(StatValue::new));
-    let (min, max) = match (min_value, max_value) {
-        (Some(None), _) | (_, Some(None)) => (None, None),
-        (min, max) => (min.flatten(), max.flatten()),
+    let (min, max) = match (min, max) {
+        (Some(min), Some(max)) => {
+            match (StatValue::from_typed(min, t), StatValue::from_typed(max, t)) {
+                (Some(min), Some(max)) => (Some(min), Some(max)),
+                _ => (None, None),
+            }
+        }
+        (Some(min), None) => (StatValue::from_typed(min, t), None),
+        (None, Some(max)) => (None, StatValue::from_typed(max, t)),
+        (None, None) => (None, None),
     };
     let count = |v: Option<i64>| u64::try_from(v?).ok();
 
     // Without explicit exactness flags, numeric values are treated as exact
     // and byte arrays as bounds (which may be truncated); the flags
     // themselves are kept as read, absent ones included.
-    let assumed_exact = fixed_width(t).is_some();
-    Ok(Statistics::new(min, max)
-        .with_distinct_count(count(distinct_count))
-        .with_null_count(count(null_count))
-        .with_min_max_encoding(encoding)
-        .with_nan_count(count(nan_count))
-        .with_min_is_exact(min_exact.unwrap_or(assumed_exact))
-        .with_raw_min_is_exact(min_exact)
-        .with_max_is_exact(max_exact.unwrap_or(assumed_exact))
-        .with_raw_max_is_exact(max_exact))
+    Ok(Statistics::from_decoded(
+        min,
+        max,
+        count(distinct_count),
+        count(null_count),
+        count(nan_count),
+        min_exact,
+        max_exact,
+        fixed_width(t).is_some(),
+        encoding,
+    ))
 }
