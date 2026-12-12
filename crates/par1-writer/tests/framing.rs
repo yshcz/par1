@@ -1229,14 +1229,14 @@ fn own_page_headers_read_back() {
             encoding: Encoding::PLAIN,
             def_level_encoding: Encoding::RLE,
             rep_level_encoding: Encoding::RLE,
-            statistics: Some(PageStatistics {
-                null_count: Some(0),
-                min_value: Some(&min),
-                max_value: Some(&max),
-                is_min_value_exact: Some(true),
-                is_max_value_exact: Some(true),
-                ..Default::default()
-            }),
+            statistics: Some(
+                PageStatistics::new()
+                    .with_null_count(Some(0))
+                    .with_min_value(Some(&min))
+                    .with_max_value(Some(&max))
+                    .with_is_min_value_exact(Some(true))
+                    .with_is_max_value_exact(Some(true)),
+            ),
         };
 
         let len = encode_data_page_v1_header(&mut a.bytes, &header).unwrap();
@@ -1281,11 +1281,11 @@ fn own_page_headers_read_back() {
         def_levels_byte_len: levels.len() as u32,
         rep_levels_byte_len: 0,
         is_compressed: false,
-        statistics: Some(PageStatistics {
-            null_count: Some(1),
-            distinct_count: Some(2),
-            ..Default::default()
-        }),
+        statistics: Some(
+            PageStatistics::new()
+                .with_null_count(Some(1))
+                .with_distinct_count(Some(2)),
+        ),
     };
 
     let len = encode_data_page_v2_header(&mut b.bytes, &header).unwrap();

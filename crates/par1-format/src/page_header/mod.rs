@@ -22,27 +22,205 @@ use crate::thrift::{MAX_VARINT_LEN, StructEncoder};
 /// interpret them (counts may be negative, values of any length).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PageStatistics<'a> {
-    /// Deprecated `max`, field 1.
-    pub max: Option<&'a [u8]>,
-    /// Deprecated `min`, field 2.
-    pub min: Option<&'a [u8]>,
-    /// `null_count`, field 3.
-    pub null_count: Option<i64>,
-    /// `distinct_count`, field 4.
-    pub distinct_count: Option<i64>,
-    /// `max_value`, field 5.
-    pub max_value: Option<&'a [u8]>,
-    /// `min_value`, field 6.
-    pub min_value: Option<&'a [u8]>,
-    /// `is_max_value_exact`, field 7.
-    pub is_max_value_exact: Option<bool>,
-    /// `is_min_value_exact`, field 8.
-    pub is_min_value_exact: Option<bool>,
-    /// `nan_count`, field 9.
-    pub nan_count: Option<i64>,
+    max: Option<&'a [u8]>,
+    min: Option<&'a [u8]>,
+    null_count: Option<i64>,
+    distinct_count: Option<i64>,
+    max_value: Option<&'a [u8]>,
+    min_value: Option<&'a [u8]>,
+    is_max_value_exact: Option<bool>,
+    is_min_value_exact: Option<bool>,
+    nan_count: Option<i64>,
 }
 
 impl<'a> PageStatistics<'a> {
+    /// Empty page statistics with all fields unset.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            max: None,
+            min: None,
+            null_count: None,
+            distinct_count: None,
+            max_value: None,
+            min_value: None,
+            is_max_value_exact: None,
+            is_min_value_exact: None,
+            nan_count: None,
+        }
+    }
+
+    /// Deprecated `max`, field 1.
+    #[inline]
+    pub const fn max(&self) -> Option<&'a [u8]> {
+        self.max
+    }
+
+    /// Deprecated `min`, field 2.
+    #[inline]
+    pub const fn min(&self) -> Option<&'a [u8]> {
+        self.min
+    }
+
+    /// `null_count`, field 3.
+    #[inline]
+    pub const fn null_count(&self) -> Option<i64> {
+        self.null_count
+    }
+
+    /// `distinct_count`, field 4.
+    #[inline]
+    pub const fn distinct_count(&self) -> Option<i64> {
+        self.distinct_count
+    }
+
+    /// `max_value`, field 5.
+    #[inline]
+    pub const fn max_value(&self) -> Option<&'a [u8]> {
+        self.max_value
+    }
+
+    /// `min_value`, field 6.
+    #[inline]
+    pub const fn min_value(&self) -> Option<&'a [u8]> {
+        self.min_value
+    }
+
+    /// `is_max_value_exact`, field 7.
+    #[inline]
+    pub const fn is_max_value_exact(&self) -> Option<bool> {
+        self.is_max_value_exact
+    }
+
+    /// `is_min_value_exact`, field 8.
+    #[inline]
+    pub const fn is_min_value_exact(&self) -> Option<bool> {
+        self.is_min_value_exact
+    }
+
+    /// `nan_count`, field 9.
+    #[inline]
+    pub const fn nan_count(&self) -> Option<i64> {
+        self.nan_count
+    }
+
+    /// Sets deprecated `max`, field 1.
+    #[inline]
+    pub fn set_max(&mut self, max: Option<&'a [u8]>) {
+        self.max = max;
+    }
+
+    /// Sets deprecated `min`, field 2.
+    #[inline]
+    pub fn set_min(&mut self, min: Option<&'a [u8]>) {
+        self.min = min;
+    }
+
+    /// Sets `null_count`, field 3.
+    #[inline]
+    pub fn set_null_count(&mut self, null_count: Option<i64>) {
+        self.null_count = null_count;
+    }
+
+    /// Sets `distinct_count`, field 4.
+    #[inline]
+    pub fn set_distinct_count(&mut self, distinct_count: Option<i64>) {
+        self.distinct_count = distinct_count;
+    }
+
+    /// Sets `max_value`, field 5.
+    #[inline]
+    pub fn set_max_value(&mut self, max_value: Option<&'a [u8]>) {
+        self.max_value = max_value;
+    }
+
+    /// Sets `min_value`, field 6.
+    #[inline]
+    pub fn set_min_value(&mut self, min_value: Option<&'a [u8]>) {
+        self.min_value = min_value;
+    }
+
+    /// Sets `is_max_value_exact`, field 7.
+    #[inline]
+    pub fn set_is_max_value_exact(&mut self, exact: Option<bool>) {
+        self.is_max_value_exact = exact;
+    }
+
+    /// Sets `is_min_value_exact`, field 8.
+    #[inline]
+    pub fn set_is_min_value_exact(&mut self, exact: Option<bool>) {
+        self.is_min_value_exact = exact;
+    }
+
+    /// Sets `nan_count`, field 9.
+    #[inline]
+    pub fn set_nan_count(&mut self, nan_count: Option<i64>) {
+        self.nan_count = nan_count;
+    }
+
+    /// Returns a copy with deprecated `max` set.
+    #[inline]
+    pub const fn with_max(mut self, max: Option<&'a [u8]>) -> Self {
+        self.max = max;
+        self
+    }
+
+    /// Returns a copy with deprecated `min` set.
+    #[inline]
+    pub const fn with_min(mut self, min: Option<&'a [u8]>) -> Self {
+        self.min = min;
+        self
+    }
+
+    /// Returns a copy with `null_count` set.
+    #[inline]
+    pub const fn with_null_count(mut self, null_count: Option<i64>) -> Self {
+        self.null_count = null_count;
+        self
+    }
+
+    /// Returns a copy with `distinct_count` set.
+    #[inline]
+    pub const fn with_distinct_count(mut self, distinct_count: Option<i64>) -> Self {
+        self.distinct_count = distinct_count;
+        self
+    }
+
+    /// Returns a copy with `max_value` set.
+    #[inline]
+    pub const fn with_max_value(mut self, max_value: Option<&'a [u8]>) -> Self {
+        self.max_value = max_value;
+        self
+    }
+
+    /// Returns a copy with `min_value` set.
+    #[inline]
+    pub const fn with_min_value(mut self, min_value: Option<&'a [u8]>) -> Self {
+        self.min_value = min_value;
+        self
+    }
+
+    /// Returns a copy with `is_max_value_exact` set.
+    #[inline]
+    pub const fn with_is_max_value_exact(mut self, exact: Option<bool>) -> Self {
+        self.is_max_value_exact = exact;
+        self
+    }
+
+    /// Returns a copy with `is_min_value_exact` set.
+    #[inline]
+    pub const fn with_is_min_value_exact(mut self, exact: Option<bool>) -> Self {
+        self.is_min_value_exact = exact;
+        self
+    }
+
+    /// Returns a copy with `nan_count` set.
+    #[inline]
+    pub const fn with_nan_count(mut self, nan_count: Option<i64>) -> Self {
+        self.nan_count = nan_count;
+        self
+    }
+
     /// Converts [`Statistics`] into page header statistics fields.
     pub fn from_statistics(stats: &'a Statistics) -> Self {
         let min = stats.min_bytes();
