@@ -614,11 +614,11 @@ fn read_encodings(r: &mut Decoder<'_>) -> DecodeResult<EncodingMask> {
     Ok(mask)
 }
 
-/// Straight-line skip for canonical ascending Thrift `Statistics` fields 1..=9,
-/// falling back to generic `skip_struct_top` for non-canonical layouts.
+/// Skips canonical ascending `Statistics` fields `1..=9` and the stop byte,
+/// returning `None` on any non-canonical header, EOF, or overflow without
+/// rewinding `r`.
 #[inline(always)]
-fn skip_statistics_fast(r: &mut Decoder<'_>) -> Option<()> {
-    let saved = r.clone();
+pub(super) fn skip_statistics_canonical(r: &mut Decoder<'_>) -> Option<()> {
     let mut b = r.byte_opt()?;
     let mut last = 0u8;
     // Field 1: max (deprecated binary).
@@ -672,11 +672,68 @@ fn skip_statistics_fast(r: &mut Decoder<'_>) -> Option<()> {
         r.skip_varint_opt()?;
         b = r.byte_opt()?;
     }
-    if b == 0 {
+    (b == 0).then_some(())
+}
+
+/// Straight-line skip for canonical ascending Thrift `Statistics` fields 1..=9,
+/// falling back to generic `skip_struct_top` for non-canonical layouts.
+#[inline(always)]
+fn skip_statistics_fast(r: &mut Decoder<'_>) -> Option<()> {
+    let saved = r.clone();
+    if skip_statistics_canonical(r).is_some() {
         return Some(());
     }
     *r = saved;
     r.skip_struct_top().ok()
+}
+
+/// Skips a canonical `list<PageEncodingStats>` (`fields 1..=3: i32, stop`),
+/// returning `None` on any non-canonical layout, EOF, or overflow without
+/// rewinding `r`.
+#[inline(always)]
+pub(super) fn skip_encoding_stats_canonical(r: &mut Decoder<'_>) -> Option<()> {
+    let b = r.byte_opt()?;
+    if b == 0x00 || b == 0x0c {
+        return Some(());
+    }
+    if b & 0x0f != 12 {
+        return None;
+    }
+    let short = b >> 4;
+    let len = if short != 15 {
+        usize::from(short)
+    } else {
+        let len = r.varint_opt()?;
+        if len > r.remaining() as u64 {
+            return None;
+        }
+        len as usize
+    };
+    for _ in 0..len {
+        // Common 7-byte form: `0x15 <u7> 0x15 <u7> 0x15 <u7> 0x00`.
+        if let Some(&chunk) = r.as_slice().first_chunk::<8>()
+            && u64::from_le_bytes(chunk) & PES_COMPACT_MASK == PES_COMPACT_TAG
+        {
+            let _ = r.take(7);
+            continue;
+        }
+        if r.byte_opt()? != 0x15 {
+            return None;
+        }
+        r.skip_varint_opt()?;
+        if r.byte_opt()? != 0x15 {
+            return None;
+        }
+        r.skip_varint_opt()?;
+        if r.byte_opt()? != 0x15 {
+            return None;
+        }
+        r.skip_varint_opt()?;
+        if r.byte_opt()? != 0x00 {
+            return None;
+        }
+    }
+    Some(())
 }
 
 #[inline(always)]
@@ -701,9 +758,11 @@ fn skip_encoding_stats_fast(r: &mut Decoder<'_>) -> Option<()> {
     r.skip_list_after_header(b).ok()
 }
 
+/// Skips canonical ascending `SizeStatistics` fields `1..=3` and the stop byte,
+/// returning `None` on any non-canonical layout, EOF, or overflow without
+/// rewinding `r`.
 #[inline(always)]
-fn skip_size_statistics_fast(r: &mut Decoder<'_>) -> Option<()> {
-    let saved = r.clone();
+pub(super) fn skip_size_statistics_canonical(r: &mut Decoder<'_>) -> Option<()> {
     let mut b = r.byte_opt()?;
     let mut last = 0u8;
     if b == 0x16 {
@@ -712,15 +771,21 @@ fn skip_size_statistics_fast(r: &mut Decoder<'_>) -> Option<()> {
         b = r.byte_opt()?;
     }
     if b == ((2 - last) << 4) | 9 {
-        r.skip_i64_list().ok()?;
+        r.skip_varint_list_canonical(6)?;
         last = 2;
         b = r.byte_opt()?;
     }
     if b == ((3 - last) << 4) | 9 {
-        r.skip_i64_list().ok()?;
+        r.skip_varint_list_canonical(6)?;
         b = r.byte_opt()?;
     }
-    if b == 0 {
+    (b == 0).then_some(())
+}
+
+#[inline(always)]
+fn skip_size_statistics_fast(r: &mut Decoder<'_>) -> Option<()> {
+    let saved = r.clone();
+    if skip_size_statistics_canonical(r).is_some() {
         return Some(());
     }
     *r = saved;

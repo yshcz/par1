@@ -58,10 +58,10 @@ mod writer_version;
 mod tests;
 
 pub use decode::{
-    FOOTER_TAIL_LEN, FileSummary, FooterLocation, MetadataOptions, column_index_range,
-    decode_column_index, decode_file_metadata, decode_file_summary, decode_footer,
-    decode_leaf_column_index, decode_offset_index, decode_page_indexes, locate_footer,
-    offset_index_range,
+    ColumnChunkSkipper, FOOTER_TAIL_LEN, FileSummary, FooterLocation, MetadataOptions,
+    column_index_range, decode_column_index, decode_file_metadata, decode_file_summary,
+    decode_footer, decode_leaf_column_index, decode_offset_index, decode_page_indexes,
+    locate_footer, offset_index_range, skip_column_chunk,
 };
 pub use encode::{
     PARQUET_MAGIC, encode_column_index, encode_file_metadata, encode_footer, encode_offset_index,
