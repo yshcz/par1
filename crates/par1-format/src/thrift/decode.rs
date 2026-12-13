@@ -270,6 +270,7 @@ impl<'a> Decoder<'a> {
         self.finish_varint_from(u64::from(b0 & 0x7f), 7)
     }
 
+    #[inline(never)]
     fn long_varint(&mut self, first: u8) -> ThriftResult<u64> {
         if let Some(&chunk) = self.buf.first_chunk::<8>() {
             let word = u64::from_le_bytes(chunk);
@@ -307,7 +308,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Skips an unsigned varint of at most 10 bytes without assembling its value.
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn skip_varint(&mut self) -> ThriftResult<()> {
         let b0 = self.byte()?;
         if b0 < 0x80 {
@@ -352,7 +353,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Skips `len` unsigned varints, validating EOF and the 10-byte limit.
-    #[inline]
+    #[inline(never)]
     pub(crate) fn skip_varints(&mut self, mut len: usize) -> ThriftResult<()> {
         let mut buf = self.buf;
         while len >= 8
@@ -554,7 +555,7 @@ impl<'a> Decoder<'a> {
     /// Reads `dst.len()` zigzag-encoded `i64` varints directly into
     /// uninitialized slots, batching runs of 8 single-byte values and keeping
     /// the slice cursor in registers without packing `ThriftResult` per item.
-    #[inline]
+    #[inline(never)]
     pub(crate) fn read_i64s_into(
         &mut self,
         dst: &mut [std::mem::MaybeUninit<i64>],
@@ -840,7 +841,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Reads a `binary`.
-    #[inline(always)]
+    #[inline]
     pub fn binary(&mut self) -> ThriftResult<&'a [u8]> {
         let len = self.varint()?;
         if len > self.buf.len() as u64 {
@@ -850,7 +851,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Reads a `string`.
-    #[inline]
+    #[inline(never)]
     pub fn string(&mut self) -> ThriftResult<&'a str> {
         std::str::from_utf8(self.binary()?).map_err(|_| ThriftError::InvalidUtf8)
     }
@@ -868,7 +869,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Reads the header of a list or set.
-    #[inline]
+    #[inline(never)]
     pub fn list_header(&mut self) -> ThriftResult<ListHeader> {
         let b = self.byte()?;
         if b == 0 {
@@ -920,6 +921,7 @@ impl<'a> Decoder<'a> {
         self.skip_value(ty, MAX_SKIP_DEPTH)
     }
 
+    #[inline(never)]
     fn skip_struct(&mut self, depth: u8) -> ThriftResult<()> {
         let depth = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
         loop {
@@ -981,6 +983,7 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     fn skip_value(&mut self, ty: FieldType, depth: u8) -> ThriftResult<()> {
         match ty {
             FieldType::BooleanTrue | FieldType::BooleanFalse => Ok(()),
@@ -1000,6 +1003,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    #[inline(never)]
     fn skip_elements(&mut self, elem: ElementType, len: usize, depth: u8) -> ThriftResult<()> {
         let fixed = match elem {
             ElementType::Bool | ElementType::Byte => 1,

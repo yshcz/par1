@@ -682,8 +682,13 @@ fn try_skip_column_chunk_straight(r: &mut Decoder<'_>) -> Option<()> {
     (b == 0).then_some(())
 }
 
-#[inline(always)]
+#[inline(never)]
 fn skip_column_chunk_straight_depth(r: &mut Decoder<'_>, depth: u8) -> ThriftResult<()> {
+    skip_column_chunk_straight_inline(r, depth)
+}
+
+#[inline(always)]
+fn skip_column_chunk_straight_inline(r: &mut Decoder<'_>, depth: u8) -> ThriftResult<()> {
     if depth >= MIN_CANONICAL_DEPTH {
         let mut local = Decoder::new(r.as_slice());
         if try_skip_column_chunk_straight(&mut local).is_some() {
@@ -692,6 +697,20 @@ fn skip_column_chunk_straight_depth(r: &mut Decoder<'_>, depth: u8) -> ThriftRes
         }
     }
     skip_column_chunk_fallback(r, depth)
+}
+
+#[inline(never)]
+fn skip_straight_run(decoder: &mut Decoder<'_>, count: usize, depth: u8) -> ThriftResult<()> {
+    let mut cur = Decoder::new(decoder.as_slice());
+    for _ in 0..count {
+        let res = skip_column_chunk_straight_inline(&mut cur, depth);
+        if res.is_err() {
+            *decoder = cur;
+            return res;
+        }
+    }
+    *decoder = cur;
+    Ok(())
 }
 
 #[cold]
@@ -1016,28 +1035,11 @@ impl ColumnChunkSkipper {
         while remaining > 0 {
             match self.mode {
                 Mode::StraightOnly => {
-                    let mut cur = Decoder::new(decoder.as_slice());
-                    for _ in 0..remaining {
-                        let res = skip_column_chunk_straight_depth(&mut cur, depth);
-                        if res.is_err() {
-                            *decoder = cur;
-                            return res;
-                        }
-                    }
-                    *decoder = cur;
-                    return Ok(());
+                    return skip_straight_run(decoder, remaining, depth);
                 }
                 Mode::Cooldown { remaining: cool } => {
                     let take = remaining.min(cool);
-                    let mut cur = Decoder::new(decoder.as_slice());
-                    for _ in 0..take {
-                        let res = skip_column_chunk_straight_depth(&mut cur, depth);
-                        if res.is_err() {
-                            *decoder = cur;
-                            return res;
-                        }
-                    }
-                    *decoder = cur;
+                    skip_straight_run(decoder, take, depth)?;
                     remaining -= take;
                     if take == cool {
                         // Drop the old template so the next window probes the
