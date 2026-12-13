@@ -2,6 +2,22 @@
 //! slice into the native types. Each struct is decoded with a single `match`
 //! on field id and no intermediate Thrift struct.
 //!
+//! # Submodules & fast-path invariant
+//!
+//! | Module | Responsibility |
+//! | --- | --- |
+//! | [`footer`] | Tail magic/length check, `FileMetaData` & `FileSummary` entry points |
+//! | [`schema`] | Flattened `SchemaElement` list → `Arc<SchemaDescriptor>` |
+//! | [`row_group`] | `RowGroup` / `ColumnChunk` / `ColumnMetaData` decode & canonical skip |
+//! | [`skip`] | Three-tier safe `ColumnChunk` / `RowGroup` skipper (template, straight-line cascade, generic fallback) |
+//! | [`page_index`] | Out-of-line `ColumnIndex` & `OffsetIndex` decoding & overlap checks |
+//!
+//! Fast paths in `row_group` and `skip` target canonical ascending short-delta
+//! field headers and return `Option<T>` / `Option<()>`. On any unexpected
+//! header, unknown field, EOF, or overflow, the caller rewinds the [`Decoder`]
+//! cursor and delegates to the general field loop or [`Decoder::skip`], so
+//! byte boundaries, duplicate-field rules, and error variants stay identical.
+//!
 //! # Untrusted input & resource bounds
 //!
 //! Every count, length, and offset in the input is untrusted:
