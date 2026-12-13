@@ -13,10 +13,12 @@
 //!   and matches [`DictKeyPred`] (single key, 64-entry bitset, or general
 //!   bitmap) in one pass directly into output bitmap words.
 
+use std::mem::MaybeUninit;
+
 use par1_format::errors::{ParquetError, Result};
 
 use crate::bitpack::{
-    BitPackedSlice, Whole32, low_bits, packed_len, read_u64_le, unpack32_with, with_bit_width,
+    BitPackedSlice, Whole32, low_bits, packed_len, read_u64_le, unpack_groups_u32,
 };
 
 /// Evaluates whether each dictionary key in `keys` (`keys.len() <= 64`, every
@@ -574,11 +576,16 @@ fn eval_w3_or_w4_range<const W: usize>(
     Ok(out)
 }
 
-/// Evaluates `count` (`1..=64`) compile-time `W`-bit keys starting at value
-/// index `start_idx` in `stream`, validating bounds when `need_bounds` is true
-/// and returning their match bits packed into the low `count` bits.
-#[inline(always)]
-fn eval_range_w<const W: usize>(
+/// Evaluates `count` (`1..=64`) runtime `w`-bit keys starting at value index
+/// `start_idx` in `stream`, validating bounds when `need_bounds` is true and
+/// returning their match bits packed into the low `count` bits.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper matching the bit-packed range evaluation arguments"
+)]
+fn eval_range_dyn(
+    w: usize,
     stream: &[u8],
     start_idx: usize,
     count: usize,
@@ -588,70 +595,70 @@ fn eval_range_w<const W: usize>(
     max_key: &mut u32,
 ) -> Result<u64> {
     debug_assert!((1..=64).contains(&count));
-    if W == 1 {
-        return eval_w1_range(stream, start_idx, count, dict_len, need_bounds, pred);
+    match w {
+        1 => return eval_w1_range(stream, start_idx, count, dict_len, need_bounds, pred),
+        2 => return eval_w2_range(stream, start_idx, count, dict_len, need_bounds, pred),
+        3 => {
+            return eval_w3_or_w4_range::<3>(stream, start_idx, count, dict_len, need_bounds, pred);
+        }
+        4 => {
+            return eval_w3_or_w4_range::<4>(stream, start_idx, count, dict_len, need_bounds, pred);
+        }
+        _ => {}
     }
-    if W == 2 {
-        return eval_w2_range(stream, start_idx, count, dict_len, need_bounds, pred);
-    }
-    if W == 3 {
-        return eval_w3_or_w4_range::<3>(stream, start_idx, count, dict_len, need_bounds, pred);
-    }
-    if W == 4 {
-        return eval_w3_or_w4_range::<4>(stream, start_idx, count, dict_len, need_bounds, pred);
-    }
-    let mask_w = low_bits(W as u32);
+    let mask_w = low_bits(w as u32);
     let mut local_max = 0u32;
     let mut bits = 0u64;
+    let mut bit = start_idx * w;
     match pred {
         DictKeyPred::None => {
             if need_bounds {
-                for i in 0..count {
-                    let bit = (start_idx + i) * W;
+                for _ in 0..count {
                     let k = ((read_u64_le(stream, bit >> 3) >> (bit & 7)) & mask_w) as u32;
                     local_max = local_max.max(k);
+                    bit += w;
                 }
             }
         }
         DictKeyPred::Single(needle) => {
             for i in 0..count {
-                let bit = (start_idx + i) * W;
                 let k = ((read_u64_le(stream, bit >> 3) >> (bit & 7)) & mask_w) as u32;
                 if need_bounds {
                     local_max = local_max.max(k);
                 }
                 bits |= u64::from(k == needle) << i;
+                bit += w;
             }
         }
         DictKeyPred::Small16(m) => {
             for i in 0..count {
-                let bit = (start_idx + i) * W;
                 let k = ((read_u64_le(stream, bit >> 3) >> (bit & 7)) & mask_w) as u32;
                 if need_bounds {
                     local_max = local_max.max(k);
                 }
                 bits |= u64::from((m >> (k & 15)) & 1) << i;
+                bit += w;
             }
         }
         DictKeyPred::Small64(m) => {
             for i in 0..count {
-                let bit = (start_idx + i) * W;
                 let k = ((read_u64_le(stream, bit >> 3) >> (bit & 7)) & mask_w) as u32;
                 if need_bounds {
                     local_max = local_max.max(k);
                 }
                 bits |= ((m >> (k & 63)) & 1) << i;
+                bit += w;
             }
         }
         DictKeyPred::Wide(words) => {
             for i in 0..count {
-                let bit = (start_idx + i) * W;
                 let k = ((read_u64_le(stream, bit >> 3) >> (bit & 7)) & mask_w) as u32;
                 if need_bounds && k as usize >= dict_len {
                     return Err(key_oob(k, dict_len));
                 }
                 let ki = k as usize;
                 bits |= ((words[ki / 64] >> (ki % 64)) & 1) << i;
+                bit += w;
             }
             return Ok(bits);
         }
@@ -903,17 +910,18 @@ fn eval_unpacked_blocks32(
 }
 
 /// Register-fused AVX2 unpack + bounds-check + predicate evaluation over
-/// `groups32` groups of 32 `W`-bit values starting at `src`.
+/// `groups32` groups of 32 `width`-bit values starting at `src`.
 ///
 /// # Safety
 ///
-/// AVX2 is available, `1 <= W <= crate::bitpack::avx2::MAX_WIDTH`, and `src`
-/// has `groups32 * 4 * W` bytes plus the 16-byte AVX2 tail slack checked by
-/// `safe_groups32`.
+/// AVX2 is available, `1 <= width <= crate::bitpack::avx2::MAX_WIDTH`, and
+/// `src` has `groups32 * 4 * width` bytes plus the 16-byte AVX2 tail slack
+/// checked by `safe_groups32_dyn`.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-unsafe fn eval_groups32_fused_avx2<const W: usize>(
+unsafe fn eval_groups32_fused_avx2(
+    width: usize,
     src: *const u8,
     groups32: usize,
     dict_len: usize,
@@ -930,13 +938,15 @@ unsafe fn eval_groups32_fused_avx2<const W: usize>(
         _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_srlv_epi32, _mm256_storeu_si256,
     };
 
-    // SAFETY: AVX2 is active; `consts::<W>()` returns 32-byte aligned tables;
+    let half_off = (4 * width) / 8;
+    let stride = 4 * width;
+    // SAFETY: AVX2 is active; `consts_dyn(width)` returns 32-byte aligned tables;
     // `src` is guaranteed readable for every 16-byte load in `0..groups32 * 4`.
     unsafe {
-        let (shuf_arr, shift_arr) = crate::bitpack::avx2::consts::<W>();
+        let (shuf_arr, shift_arr) = crate::bitpack::avx2::consts_dyn(width);
         let shuffle = _mm256_loadu_si256(shuf_arr.as_ptr().cast());
         let shifts = _mm256_loadu_si256(shift_arr.as_ptr().cast());
-        let wmask = _mm256_set1_epi32(low_bits(W as u32) as i32);
+        let wmask = _mm256_set1_epi32(low_bits(width as u32) as i32);
         let mut max_v = _mm256_setzero_si256();
 
         macro_rules! unpack32_regs {
@@ -944,28 +954,28 @@ unsafe fn eval_groups32_fused_avx2<const W: usize>(
                 let p0 = $base;
                 let k0 = {
                     let lo = _mm_loadu_si128(p0.cast());
-                    let hi = _mm_loadu_si128(p0.add(4 * W / 8).cast());
+                    let hi = _mm_loadu_si128(p0.add(half_off).cast());
                     let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
                     _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
                 };
-                let p1 = p0.add(W);
+                let p1 = p0.add(width);
                 let k1 = {
                     let lo = _mm_loadu_si128(p1.cast());
-                    let hi = _mm_loadu_si128(p1.add(4 * W / 8).cast());
+                    let hi = _mm_loadu_si128(p1.add(half_off).cast());
                     let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
                     _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
                 };
-                let p2 = p0.add(2 * W);
+                let p2 = p1.add(width);
                 let k2 = {
                     let lo = _mm_loadu_si128(p2.cast());
-                    let hi = _mm_loadu_si128(p2.add(4 * W / 8).cast());
+                    let hi = _mm_loadu_si128(p2.add(half_off).cast());
                     let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
                     _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
                 };
-                let p3 = p0.add(3 * W);
+                let p3 = p2.add(width);
                 let k3 = {
                     let lo = _mm_loadu_si128(p3.cast());
-                    let hi = _mm_loadu_si128(p3.add(4 * W / 8).cast());
+                    let hi = _mm_loadu_si128(p3.add(half_off).cast());
                     let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
                     _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
                 };
@@ -981,14 +991,14 @@ unsafe fn eval_groups32_fused_avx2<const W: usize>(
         match pred {
             DictKeyPred::None => {
                 for g in 0..groups32 {
-                    let _ = unpack32_regs!(src.add(g * 4 * W));
+                    let _ = unpack32_regs!(src.add(g * stride));
                     writer.push_bits(0, 32);
                 }
             }
             DictKeyPred::Single(needle) => {
                 let c = _mm256_set1_epi32(needle as i32);
                 for g in 0..groups32 {
-                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * 4 * W));
+                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * stride));
                     let m0 =
                         _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(k0, c))) as u32;
                     let m1 =
@@ -1009,7 +1019,7 @@ unsafe fn eval_groups32_fused_avx2<const W: usize>(
                 let lut16 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lut_arr.as_ptr().cast()));
                 let fix_order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
                 for g in 0..groups32 {
-                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * 4 * W));
+                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * stride));
                     let p01 = _mm256_packus_epi32(k0, k1);
                     let p23 = _mm256_packus_epi32(k2, k3);
                     let bytes = _mm256_packus_epi16(p01, p23);
@@ -1028,7 +1038,7 @@ unsafe fn eval_groups32_fused_avx2<const W: usize>(
                 let low3 = _mm256_set1_epi8(0x07);
                 let fix_order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
                 for g in 0..groups32 {
-                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * 4 * W));
+                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * stride));
                     let p01 = _mm256_packus_epi32(k0, k1);
                     let p23 = _mm256_packus_epi32(k2, k3);
                     let bytes = _mm256_packus_epi16(p01, p23);
@@ -1045,7 +1055,7 @@ unsafe fn eval_groups32_fused_avx2<const W: usize>(
             DictKeyPred::Wide(words) => {
                 let mut buf = [0u32; 32];
                 for g in 0..groups32 {
-                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * 4 * W));
+                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * stride));
                     _mm256_storeu_si256(buf.as_mut_ptr().cast(), k0);
                     _mm256_storeu_si256(buf.as_mut_ptr().add(8).cast(), k1);
                     _mm256_storeu_si256(buf.as_mut_ptr().add(16).cast(), k2);
@@ -1072,11 +1082,16 @@ unsafe fn eval_groups32_fused_avx2<const W: usize>(
     }
 }
 
-/// Evaluates `len` bit-packed dictionary keys of `W` (`1..=32`) bits using
-/// compile-time `W` unpackers (register-fused AVX2 on `x86_64`, L1-batched
-/// NEON on `aarch64`, portable fallback otherwise).
+/// Evaluates `len` bit-packed dictionary keys of `bit_width` (`1..=32`) bits
+/// using runtime-width fused AVX2 on `x86_64` and L1-batched
+/// [`unpack_groups_u32`] + NEON/portable matching elsewhere.
 #[inline(never)]
-fn eval_bitpacked_w<const W: usize>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper mirroring match_bitpacked_keys plus precomputed need_bounds"
+)]
+fn eval_bitpacked(
+    bit_width: u8,
     slice: BitPackedSlice<'_>,
     offset: usize,
     len: usize,
@@ -1085,14 +1100,16 @@ fn eval_bitpacked_w<const W: usize>(
     pred: DictKeyPred<'_>,
     out: &mut [u64],
 ) -> Result<()> {
+    let w = usize::from(bit_width);
     let data = slice.data();
     let stream = slice.stream();
-    let split = Whole32::new::<W>(data, offset, len);
+    let split = Whole32::new_dyn(w, data, offset, len);
     let mut writer = WordWriter::new(out);
     let mut max_key = 0u32;
 
     if split.head > 0 {
-        let bits = eval_range_w::<W>(
+        let bits = eval_range_dyn(
+            w,
             stream,
             offset,
             split.head,
@@ -1106,15 +1123,20 @@ fn eval_bitpacked_w<const W: usize>(
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     let groups_done = {
-        let first_byte = (offset + split.head) / 8 * W;
-        if W <= crate::bitpack::avx2::MAX_WIDTH && split.groups > 0 {
-            let avx_groups =
-                crate::bitpack::avx2::safe_groups32::<W>(slice.stream(), first_byte, split.groups);
+        let first_byte = (offset + split.head) / 8 * w;
+        if w <= crate::bitpack::avx2::MAX_WIDTH && split.groups > 0 {
+            let avx_groups = crate::bitpack::avx2::safe_groups32_dyn(
+                w,
+                slice.stream(),
+                first_byte,
+                split.groups,
+            );
             if avx_groups > 0 {
-                // SAFETY: `safe_groups32` verified AVX2 support and readable slack
-                // bytes in `slice.stream()[first_byte..]`.
+                // SAFETY: `safe_groups32_dyn` verified AVX2 support and readable
+                // slack bytes in `slice.stream()[first_byte..]`.
                 let amax = unsafe {
-                    eval_groups32_fused_avx2::<W>(
+                    eval_groups32_fused_avx2(
+                        w,
                         slice.stream().as_ptr().add(first_byte),
                         avx_groups,
                         dict_len,
@@ -1137,27 +1159,23 @@ fn eval_bitpacked_w<const W: usize>(
 
     if groups_done < split.groups {
         const BATCH_GROUPS: usize = 8;
-        let mut buf = [0u32; BATCH_GROUPS * 32];
-        let mut iter = split
-            .bytes::<W>()
-            .skip(groups_done)
-            .take(split.groups - groups_done);
+        let stride = 4 * w;
+        let mut buf = [[const { MaybeUninit::<u32>::uninit() }; 32]; BATCH_GROUPS];
+        let mut src_at = groups_done * stride;
         let mut rem = split.groups - groups_done;
         while rem > 0 {
             let batch = rem.min(BATCH_GROUPS);
-            for b in 0..batch {
-                let bytes = iter.next().unwrap();
-                let dst = &mut buf[b * 32..(b + 1) * 32];
-                unpack32_with::<W>(bytes, |i, v| dst[i] = v);
-            }
-            eval_unpacked_blocks32(
-                &buf[..batch * 32],
-                dict_len,
-                need_bounds,
-                pred,
-                &mut max_key,
-                &mut writer,
-            )?;
+            let bytes = batch * stride;
+            unpack_groups_u32(
+                bit_width,
+                &split.src[src_at..src_at + bytes],
+                &mut buf[..batch],
+            );
+            // SAFETY: `unpack_groups_u32` initialized all `batch * 32` slots.
+            let keys =
+                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u32>(), batch * 32) };
+            eval_unpacked_blocks32(keys, dict_len, need_bounds, pred, &mut max_key, &mut writer)?;
+            src_at += bytes;
             rem -= batch;
         }
     }
@@ -1167,7 +1185,16 @@ fn eval_bitpacked_w<const W: usize>(
     let mut cur = tail_start;
     while tail_rem > 0 {
         let take = tail_rem.min(64);
-        let bits = eval_range_w::<W>(stream, cur, take, dict_len, need_bounds, pred, &mut max_key)?;
+        let bits = eval_range_dyn(
+            w,
+            stream,
+            cur,
+            take,
+            dict_len,
+            need_bounds,
+            pred,
+            &mut max_key,
+        )?;
         writer.push_bits(bits, take as u32);
         cur += take;
         tail_rem -= take;
@@ -1269,11 +1296,15 @@ pub fn match_bitpacked_keys(
         }
     }
 
-    with_bit_width!(
+    eval_bitpacked(
         bit_width,
-        [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
-        W => eval_bitpacked_w::<W>(slice, offset, len, dict_len, need_bounds, pred, &mut out[..n_words]),
-        _ => unreachable!()
+        slice,
+        offset,
+        len,
+        dict_len,
+        need_bounds,
+        pred,
+        &mut out[..n_words],
     )
 }
 
