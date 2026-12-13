@@ -924,7 +924,10 @@ fn pq_histogram(h: Option<&pqm::LevelHistogram>) -> Option<&[i64]> {
 }
 
 /// The min and max of page `i` of a decoded column index, as bytes.
-fn decoded_min_max(index: &ColumnIndexMetaData, i: usize) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+pub(super) fn decoded_min_max(
+    index: &ColumnIndexMetaData,
+    i: usize,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     use parquet::data_type::AsBytes;
     macro_rules! values {
         ($index:expr) => {
