@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -73,7 +74,7 @@ impl fmt::Display for IntervalUnit {
 /// The variants mirror `arrow_schema::DataType`. The physical storage of a
 /// column is in [`crate::column`]; this type is the logical type of the
 /// schema.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DataType {
     /// No values, only nulls.
@@ -156,6 +157,54 @@ pub enum DataType {
     Map(Box<Field>, bool),
     /// Run-end encoded values.
     RunEndEncoded(Box<Field>, Box<Field>),
+}
+
+impl Clone for DataType {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Null => Self::Null,
+            Self::Boolean => Self::Boolean,
+            Self::Int8 => Self::Int8,
+            Self::Int16 => Self::Int16,
+            Self::Int32 => Self::Int32,
+            Self::Int64 => Self::Int64,
+            Self::UInt8 => Self::UInt8,
+            Self::UInt16 => Self::UInt16,
+            Self::UInt32 => Self::UInt32,
+            Self::UInt64 => Self::UInt64,
+            Self::Float16 => Self::Float16,
+            Self::Float32 => Self::Float32,
+            Self::Float64 => Self::Float64,
+            Self::Timestamp(u, tz) => Self::Timestamp(*u, tz.clone()),
+            Self::Date32 => Self::Date32,
+            Self::Date64 => Self::Date64,
+            Self::Time32(u) => Self::Time32(*u),
+            Self::Time64(u) => Self::Time64(*u),
+            Self::Duration(u) => Self::Duration(*u),
+            Self::Interval(u) => Self::Interval(*u),
+            Self::Binary => Self::Binary,
+            Self::FixedSizeBinary(w) => Self::FixedSizeBinary(*w),
+            Self::LargeBinary => Self::LargeBinary,
+            Self::BinaryView => Self::BinaryView,
+            Self::Utf8 => Self::Utf8,
+            Self::LargeUtf8 => Self::LargeUtf8,
+            Self::Utf8View => Self::Utf8View,
+            Self::List(f) => Self::List(f.clone()),
+            Self::ListView(f) => Self::ListView(f.clone()),
+            Self::FixedSizeList(f, n) => Self::FixedSizeList(f.clone(), *n),
+            Self::LargeList(f) => Self::LargeList(f.clone()),
+            Self::LargeListView(f) => Self::LargeListView(f.clone()),
+            Self::Struct(fs) => Self::Struct(fs.clone()),
+            Self::Dictionary(k, v) => Self::Dictionary(k.clone(), v.clone()),
+            Self::Decimal32(p, s) => Self::Decimal32(*p, *s),
+            Self::Decimal64(p, s) => Self::Decimal64(*p, *s),
+            Self::Decimal128(p, s) => Self::Decimal128(*p, *s),
+            Self::Decimal256(p, s) => Self::Decimal256(*p, *s),
+            Self::Map(f, sorted) => Self::Map(f.clone(), *sorted),
+            Self::RunEndEncoded(r, v) => Self::RunEndEncoded(r.clone(), v.clone()),
+        }
+    }
 }
 
 /// The type a decoder produces for a field.
@@ -260,25 +309,64 @@ impl fmt::Display for DataType {
 }
 
 /// One field of a batch: name, type, nullability, dictionary ordering, and metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 pub struct Field {
-    name: String,
-    data_type: DataType,
+    name: ManuallyDrop<String>,
+    data_type: ManuallyDrop<DataType>,
     nullable: bool,
-    dict_is_ordered: bool,
-    metadata: BTreeMap<String, String>,
+    dict_is_ordered: Option<bool>,
+    metadata: ManuallyDrop<BTreeMap<String, String>>,
+}
+
+impl fmt::Debug for Field {
+    #[inline(never)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Field")
+            .field("name", &*self.name)
+            .field("data_type", &*self.data_type)
+            .field("nullable", &self.nullable)
+            .field("dict_is_ordered", &self.dict_is_ordered.unwrap_or(false))
+            .field("metadata", &*self.metadata)
+            .finish()
+    }
+}
+
+impl Drop for Field {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: fields are initialized for the lifetime of `Field` and dropped once here.
+        unsafe {
+            ManuallyDrop::drop(&mut self.name);
+            ManuallyDrop::drop(&mut self.data_type);
+            ManuallyDrop::drop(&mut self.metadata);
+        }
+    }
+}
+
+impl Clone for Field {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            name: ManuallyDrop::new((*self.name).clone()),
+            data_type: ManuallyDrop::new((*self.data_type).clone()),
+            nullable: self.nullable,
+            dict_is_ordered: self.dict_is_ordered,
+            metadata: ManuallyDrop::new((*self.metadata).clone()),
+        }
+    }
 }
 
 impl Field {
     /// A field named `name` of `data_type`, nullable when `nullable`.
     #[must_use]
     pub fn new(name: impl Into<String>, data_type: DataType, nullable: bool) -> Self {
+        let dict_is_ordered = matches!(data_type, DataType::Dictionary(_, _)).then_some(false);
         Self {
-            name: name.into(),
-            data_type,
+            name: ManuallyDrop::new(name.into()),
+            data_type: ManuallyDrop::new(data_type),
             nullable,
-            dict_is_ordered: false,
-            metadata: BTreeMap::new(),
+            dict_is_ordered,
+            metadata: ManuallyDrop::new(BTreeMap::new()),
         }
     }
 
@@ -319,16 +407,13 @@ impl Field {
 
     /// Whether the dictionary values are ordered, or `None` for other types.
     pub const fn dict_is_ordered(&self) -> Option<bool> {
-        match self.data_type {
-            DataType::Dictionary(_, _) => Some(self.dict_is_ordered),
-            _ => None,
-        }
+        self.dict_is_ordered
     }
 
     /// Sets dictionary ordering; leaves a non-dictionary field unchanged.
     pub fn with_dict_is_ordered(mut self, ordered: bool) -> Self {
-        if matches!(self.data_type, DataType::Dictionary(_, _)) {
-            self.dict_is_ordered = ordered;
+        if self.dict_is_ordered.is_some() {
+            self.dict_is_ordered = Some(ordered);
         }
         self
     }
@@ -359,15 +444,46 @@ impl Field {
 
 impl fmt::Display for Field {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.name, self.data_type)
+        write!(f, "{}: {}", *self.name, *self.data_type)
     }
 }
 
 /// The fields of a batch and their metadata.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 pub struct Schema {
-    fields: Vec<Field>,
-    metadata: BTreeMap<String, String>,
+    fields: ManuallyDrop<Vec<Field>>,
+    metadata: ManuallyDrop<BTreeMap<String, String>>,
+}
+
+impl fmt::Debug for Schema {
+    #[inline(never)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Schema")
+            .field("fields", &*self.fields)
+            .field("metadata", &*self.metadata)
+            .finish()
+    }
+}
+
+impl Clone for Schema {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            fields: ManuallyDrop::new((*self.fields).clone()),
+            metadata: ManuallyDrop::new((*self.metadata).clone()),
+        }
+    }
+}
+
+impl Drop for Schema {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: fields are initialized for the lifetime of `Schema` and dropped once here.
+        unsafe {
+            ManuallyDrop::drop(&mut self.fields);
+            ManuallyDrop::drop(&mut self.metadata);
+        }
+    }
 }
 
 impl Schema {
@@ -375,8 +491,8 @@ impl Schema {
     #[must_use]
     pub fn new(fields: Vec<Field>) -> Self {
         Self {
-            fields,
-            metadata: BTreeMap::new(),
+            fields: ManuallyDrop::new(fields),
+            metadata: ManuallyDrop::new(BTreeMap::new()),
         }
     }
 
@@ -391,8 +507,8 @@ impl Schema {
             map.insert(k, v);
         }
         Self {
-            fields,
-            metadata: map,
+            fields: ManuallyDrop::new(fields),
+            metadata: ManuallyDrop::new(map),
         }
     }
 
@@ -413,7 +529,7 @@ impl Schema {
     /// The first field named `name`.
     #[must_use]
     pub fn field_with_name(&self, name: &str) -> Option<&Field> {
-        self.fields.iter().find(|field| field.name == name)
+        self.fields.iter().find(|field| field.name() == name)
     }
 
     /// The number of fields.

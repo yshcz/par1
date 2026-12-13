@@ -13,6 +13,7 @@
 //! nothing, while wrapping it in an `Arc` first would.
 
 use std::fmt;
+use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -108,12 +109,31 @@ impl BufferOwner for Bytes {
 ///
 /// The owner keeps the allocation alive; the range is validated when the
 /// buffer is built. Cloning, slicing, and reading the identity are O(1).
-#[derive(Clone)]
 pub struct SharedBuffer {
-    owner: Arc<dyn BufferOwner>,
+    owner: ManuallyDrop<Arc<dyn BufferOwner>>,
     offset: usize,
     len: usize,
     alloc_id: AllocId,
+}
+
+impl Clone for SharedBuffer {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            owner: ManuallyDrop::new(Arc::clone(&self.owner)),
+            offset: self.offset,
+            len: self.len,
+            alloc_id: self.alloc_id,
+        }
+    }
+}
+
+impl Drop for SharedBuffer {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: `owner` is initialized for the lifetime of `SharedBuffer` and dropped once here.
+        unsafe { ManuallyDrop::drop(&mut self.owner) };
+    }
 }
 
 impl fmt::Debug for SharedBuffer {
@@ -132,7 +152,7 @@ impl SharedBuffer {
     pub fn new(owner: Arc<dyn BufferOwner>) -> Self {
         let len = owner.bytes().len();
         Self {
-            owner,
+            owner: ManuallyDrop::new(owner),
             offset: 0,
             len,
             alloc_id: AllocId::fresh(),
@@ -166,7 +186,7 @@ impl SharedBuffer {
             return Err(IrError::row_range("buffer owner", offset, len, bytes.len()));
         }
         Ok(Self {
-            owner,
+            owner: ManuallyDrop::new(owner),
             offset,
             len,
             alloc_id,
@@ -256,7 +276,7 @@ impl SharedBuffer {
             ));
         }
         Ok(Self {
-            owner: Arc::clone(&self.owner),
+            owner: ManuallyDrop::new(Arc::clone(&self.owner)),
             offset: self.offset + range.start,
             len: range.len(),
             alloc_id: self.alloc_id,
