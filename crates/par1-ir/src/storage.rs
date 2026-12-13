@@ -1,5 +1,7 @@
 //! Share immutable column buffers without copying their contents.
 
+use std::alloc::Layout;
+use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -7,16 +9,66 @@ use crate::buffer::{BufferOwner, SharedBuffer};
 use crate::column::{ColumnData, IrColumn, IrNulls, Offsets, Scalar, Values};
 use crate::error::{IrError, Result};
 
-struct ScalarOwner<T>(Vec<T>);
+/// Type-erased owner for a `Vec<T>` allocation transferred into a [`SharedBuffer`].
+struct OwnedBytes {
+    ptr: NonNull<u8>,
+    len_bytes: usize,
+    cap_bytes: usize,
+    align: usize,
+}
 
-impl<T: Scalar> BufferOwner for ScalarOwner<T> {
+// SAFETY: `OwnedBytes` owns an immutable byte allocation originally owned by a
+// `Vec<T>` of `T: Scalar` (which is `Send + Sync + Copy` with no padding).
+unsafe impl Send for OwnedBytes {}
+// SAFETY: `OwnedBytes` only exposes shared immutable `&[u8]` references.
+unsafe impl Sync for OwnedBytes {}
+
+impl Drop for OwnedBytes {
+    fn drop(&mut self) {
+        if self.cap_bytes != 0 {
+            // SAFETY: `ptr` was allocated by the global allocator via `Vec<T>`
+            // with `Layout::array::<T>(cap)` which equals `(cap_bytes, align)`.
+            let layout = unsafe { Layout::from_size_align_unchecked(self.cap_bytes, self.align) };
+            // SAFETY: unique ownership of the allocation in `Arc::drop`.
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
+        }
+    }
+}
+
+impl BufferOwner for OwnedBytes {
     fn bytes(&self) -> &[u8] {
-        T::as_bytes(&self.0)
+        // SAFETY: `len_bytes` initialized bytes reside at `ptr` (or `len_bytes == 0`
+        // with a non-null aligned dangling pointer).
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len_bytes) }
     }
 
     fn allocation_size(&self) -> usize {
-        self.0.capacity() * size_of::<T>()
+        self.cap_bytes
     }
+}
+
+#[inline(never)]
+fn share_owned_bytes(
+    ptr: NonNull<u8>,
+    len_bytes: usize,
+    cap_bytes: usize,
+    align: usize,
+) -> SharedBuffer {
+    SharedBuffer::new(Arc::new(OwnedBytes {
+        ptr,
+        len_bytes,
+        cap_bytes,
+        align,
+    }))
+}
+
+#[inline(never)]
+fn share_pinned_bytes(column: &Arc<IrColumn>, bytes: &[u8], capacity: usize) -> SharedBuffer {
+    SharedBuffer::new(Arc::new(PinnedValues {
+        _column: Arc::clone(column),
+        bytes: NonNull::from(bytes),
+        capacity,
+    }))
 }
 
 /// A byte view of owned scalars inside an immutable, retained column.
@@ -47,21 +99,32 @@ impl<T: Scalar> Values<T> {
     /// Makes the backing allocation shareable, without copying any values.
     #[must_use]
     pub fn into_shared(self) -> Self {
+        const { assert!(size_of::<T>() > 0) };
         match self {
-            Self::Owned(values) => Self::Shared(SharedBuffer::new(Arc::new(ScalarOwner(values)))),
+            Self::Owned(values) => {
+                let mut values = ManuallyDrop::new(values);
+                let len_bytes = values.len() * size_of::<T>();
+                let cap_bytes = values.capacity() * size_of::<T>();
+                let ptr = NonNull::new(values.as_mut_ptr().cast::<u8>())
+                    .unwrap_or_else(NonNull::dangling);
+                Self::Shared(share_owned_bytes(
+                    ptr,
+                    len_bytes,
+                    cap_bytes,
+                    align_of::<T>(),
+                ))
+            }
             shared @ Self::Shared(_) => shared,
         }
     }
 
     fn share_from(&self, owner: Option<&Arc<IrColumn>>) -> Result<Self> {
         match (self, owner) {
-            (Self::Owned(values), Some(column)) => {
-                Ok(Self::Shared(SharedBuffer::new(Arc::new(PinnedValues {
-                    _column: Arc::clone(column),
-                    bytes: NonNull::from(T::as_bytes(values)),
-                    capacity: values.capacity() * size_of::<T>(),
-                }))))
-            }
+            (Self::Owned(values), Some(column)) => Ok(Self::Shared(share_pinned_bytes(
+                column,
+                T::as_bytes(values),
+                values.capacity() * size_of::<T>(),
+            ))),
             _ => self.clone_shared(),
         }
     }

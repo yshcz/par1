@@ -4,6 +4,8 @@
 //! allocations. Shared buffers can refer to external input without copying.
 //! The logical data type and child field metadata live in the schema.
 
+use std::fmt;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use crate::buffer::SharedBuffer;
@@ -134,12 +136,31 @@ impl AsRef<[u8]> for Values<u8> {
 }
 
 /// A validity bitmap, with its own bit offset independent of the values.
-#[derive(Debug, Clone)]
 pub struct IrNulls {
-    bits: Values<u8>,
+    bits: ManuallyDrop<Values<u8>>,
     offset: usize,
     len: usize,
     null_count: Option<usize>,
+}
+
+impl fmt::Debug for IrNulls {
+    #[inline(never)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IrNulls")
+            .field("bits", &*self.bits)
+            .field("offset", &self.offset)
+            .field("len", &self.len)
+            .field("null_count", &self.null_count)
+            .finish()
+    }
+}
+
+impl Drop for IrNulls {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: `bits` is valid until `Drop` (or taken after wrapping `self` in `ManuallyDrop`).
+        unsafe { ManuallyDrop::drop(&mut self.bits) };
+    }
 }
 
 impl IrNulls {
@@ -159,7 +180,7 @@ impl IrNulls {
             return Err(IrError::count("null count", count, len));
         }
         Ok(Self {
-            bits,
+            bits: ManuallyDrop::new(bits),
             offset,
             len,
             null_count,
@@ -199,7 +220,10 @@ impl IrNulls {
 
     /// Moves out the bitmap, offset, length, and any known null count.
     pub fn into_parts(self) -> (Values<u8>, usize, usize, Option<usize>) {
-        (self.bits, self.offset, self.len, self.null_count)
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is prevented from running `Drop`, so `bits` is moved out once.
+        let bits = unsafe { ManuallyDrop::take(&mut this.bits) };
+        (bits, this.offset, this.len, this.null_count)
     }
 
     /// Uses the bitmap's set bits as validity, without copying.
@@ -208,7 +232,7 @@ impl IrNulls {
         let null_count = bitmap.mask().known_valid_count().map(|n| bitmap.len() - n);
         let (bits, offset, len) = bitmap.into_parts();
         Self {
-            bits,
+            bits: ManuallyDrop::new(bits),
             offset,
             len,
             null_count,
@@ -217,16 +241,23 @@ impl IrNulls {
 
     /// Makes the bitmap storage shareable without copying it.
     #[must_use]
-    pub fn into_shared(mut self) -> Self {
-        self.bits = self.bits.into_shared();
-        self
+    pub fn into_shared(self) -> Self {
+        let (bits, offset, len, null_count) = self.into_parts();
+        Self {
+            bits: ManuallyDrop::new(bits.into_shared()),
+            offset,
+            len,
+            null_count,
+        }
     }
 
     /// Shares the bitmap storage. Returns an error if the bitmap is owned.
     pub fn clone_shared(&self) -> Result<Self> {
         Ok(Self {
-            bits: self.bits.clone_shared()?,
-            ..*self
+            bits: ManuallyDrop::new(self.bits.clone_shared()?),
+            offset: self.offset,
+            len: self.len,
+            null_count: self.null_count,
         })
     }
 
@@ -242,13 +273,35 @@ impl IrNulls {
     }
 }
 
+impl Clone for IrNulls {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            bits: ManuallyDrop::new((*self.bits).clone()),
+            offset: self.offset,
+            len: self.len,
+            null_count: self.null_count,
+        }
+    }
+}
+
 /// Signed offset vectors for variable-width values and lists.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Offsets {
     /// 32-bit offsets.
     I32(Values<i32>),
     /// 64-bit offsets.
     I64(Values<i64>),
+}
+
+impl Clone for Offsets {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        match self {
+            Self::I32(v) => Self::I32(v.clone()),
+            Self::I64(v) => Self::I64(v.clone()),
+        }
+    }
 }
 
 impl Offsets {
@@ -282,7 +335,7 @@ impl Offsets {
 /// semantic invariants such as monotone offsets, valid keys, valid byte
 /// views, and UTF-8 when required. Consumers must not rely on length or
 /// layout checks alone to justify unchecked access.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum ColumnData {
     /// An all-null column, with no buffers.
     Null,
@@ -376,31 +429,130 @@ pub enum ColumnData {
     },
 }
 
+impl Clone for ColumnData {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Null => Self::Null,
+            Self::Boolean(v) => Self::Boolean(v.clone()),
+            Self::Int8(v) => Self::Int8(v.clone()),
+            Self::Int16(v) => Self::Int16(v.clone()),
+            Self::Int32(v) => Self::Int32(v.clone()),
+            Self::Int64(v) => Self::Int64(v.clone()),
+            Self::UInt8(v) => Self::UInt8(v.clone()),
+            Self::UInt16(v) => Self::UInt16(v.clone()),
+            Self::UInt32(v) => Self::UInt32(v.clone()),
+            Self::UInt64(v) => Self::UInt64(v.clone()),
+            Self::Float16(v) => Self::Float16(v.clone()),
+            Self::Float32(v) => Self::Float32(v.clone()),
+            Self::Float64(v) => Self::Float64(v.clone()),
+            Self::Decimal128(v) => Self::Decimal128(v.clone()),
+            Self::Decimal256(v) => Self::Decimal256(v.clone()),
+            Self::YearMonth(v) => Self::YearMonth(v.clone()),
+            Self::DayTime(v) => Self::DayTime(v.clone()),
+            Self::MonthDayNano(v) => Self::MonthDayNano(v.clone()),
+            Self::Binary { offsets, values } => Self::Binary {
+                offsets: offsets.clone(),
+                values: values.clone(),
+            },
+            Self::FixedSizeBinary { width, values } => Self::FixedSizeBinary {
+                width: *width,
+                values: values.clone(),
+            },
+            Self::View { views, buffers } => Self::View {
+                views: views.clone(),
+                buffers: buffers.clone(),
+            },
+            Self::List {
+                offsets,
+                sizes,
+                child,
+            } => Self::List {
+                offsets: offsets.clone(),
+                sizes: sizes.clone(),
+                child: child.clone(),
+            },
+            Self::FixedSizeList { size, child } => Self::FixedSizeList {
+                size: *size,
+                child: child.clone(),
+            },
+            Self::Struct(children) => Self::Struct(children.clone()),
+            Self::Dictionary { keys, values } => Self::Dictionary {
+                keys: keys.clone(),
+                values: Arc::clone(values),
+            },
+            Self::RunEndEncoded { run_ends, values } => Self::RunEndEncoded {
+                run_ends: run_ends.clone(),
+                values: values.clone(),
+            },
+        }
+    }
+}
+
 /// A column composed of its backing storage and a logical row window.
-#[derive(Debug, Clone)]
 pub struct IrColumn {
-    data: ColumnData,
+    data: ManuallyDrop<ColumnData>,
     offset: usize,
     len: usize,
-    nulls: Option<IrNulls>,
+    nulls: ManuallyDrop<Option<IrNulls>>,
+}
+
+impl fmt::Debug for IrColumn {
+    #[inline(never)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IrColumn")
+            .field("data", &*self.data)
+            .field("offset", &self.offset)
+            .field("len", &self.len)
+            .field("nulls", &*self.nulls)
+            .finish()
+    }
+}
+
+impl Drop for IrColumn {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: fields remain valid until `Drop` (or `into_parts`, which suppresses `Drop`).
+        unsafe {
+            ManuallyDrop::drop(&mut self.data);
+            ManuallyDrop::drop(&mut self.nulls);
+        }
+    }
+}
+
+impl Clone for IrColumn {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            data: ManuallyDrop::new((*self.data).clone()),
+            offset: self.offset,
+            len: self.len,
+            nulls: ManuallyDrop::new((*self.nulls).clone()),
+        }
+    }
 }
 
 impl IrColumn {
     /// Makes this column's backing buffers shareable without copying values.
     #[must_use]
-    pub fn into_shared(mut self) -> Self {
-        self.data = self.data.into_shared();
-        self.nulls = self.nulls.map(IrNulls::into_shared);
-        self
+    pub fn into_shared(self) -> Self {
+        let (data, offset, len, nulls) = self.into_parts();
+        Self {
+            data: ManuallyDrop::new(data.into_shared()),
+            offset,
+            len,
+            nulls: ManuallyDrop::new(nulls.map(IrNulls::into_shared)),
+        }
     }
 
     /// Shares this column's buffers, including validity and child buffers.
     /// Returns an error if any of those buffers still has owned storage.
     pub fn clone_shared(&self) -> Result<Self> {
         Ok(Self {
-            data: self.data.clone_shared()?,
-            nulls: self.nulls.as_ref().map(IrNulls::clone_shared).transpose()?,
-            ..*self
+            data: ManuallyDrop::new(self.data.clone_shared()?),
+            offset: self.offset,
+            len: self.len,
+            nulls: ManuallyDrop::new(self.nulls.as_ref().map(IrNulls::clone_shared).transpose()?),
         })
     }
 
@@ -429,10 +581,10 @@ impl IrColumn {
             return Err(IrError::row_range("column", offset, len, available));
         }
         Ok(Self {
-            data,
+            data: ManuallyDrop::new(data),
             offset,
             len,
-            nulls,
+            nulls: ManuallyDrop::new(nulls),
         })
     }
 
@@ -447,7 +599,7 @@ impl IrColumn {
         use DataType as T;
         use Offsets::{I32, I64};
 
-        match (data_type, &self.data) {
+        match (data_type, &*self.data) {
             (T::Null, C::Null)
             | (T::Boolean, C::Boolean(_))
             | (T::Int8, C::Int8(_))
@@ -603,7 +755,11 @@ impl IrColumn {
 
     /// Moves out the data and the window without copying any buffers.
     pub fn into_parts(self) -> (ColumnData, usize, usize, Option<IrNulls>) {
-        (self.data, self.offset, self.len, self.nulls)
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is prevented from running `Drop`, so each field is moved out once.
+        let data = unsafe { ManuallyDrop::take(&mut this.data) };
+        let nulls = unsafe { ManuallyDrop::take(&mut this.nulls) };
+        (data, this.offset, this.len, nulls)
     }
 
     /// Narrows this column, keeping its backing allocations and children.
@@ -611,7 +767,7 @@ impl IrColumn {
         if start.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(IrError::row_range("column slice", start, len, self.len));
         }
-        self.nulls = self.nulls.map(|n| n.slice(start, len)).transpose()?;
+        *self.nulls = self.nulls.take().map(|n| n.slice(start, len)).transpose()?;
         self.offset += start;
         self.len = len;
         Ok(self)
