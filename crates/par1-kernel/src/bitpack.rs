@@ -226,6 +226,72 @@ fn unpack32_to<const W: usize, T: Lane>(input: &[u8], out: &mut [MaybeUninit<T>;
     });
 }
 
+/// Packs whole 32-value chunks at runtime `bit_width` (`0..=32`) into `out`,
+/// writing `chunks.len() * 4 * bit_width` bytes.
+#[inline(never)]
+pub(crate) fn pack_chunks(bit_width: u8, chunks: &[[u32; 32]], out: &mut [u8]) {
+    if bit_width == 0 || chunks.is_empty() {
+        return;
+    }
+    with_bit_width!(
+        bit_width,
+        [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
+        W => {
+            for (c, dst) in chunks.iter().zip(out.as_chunks_mut::<{ 4 * W }>().0) {
+                pack32::<W>(c, dst);
+            }
+        },
+        _ => unreachable!("bit width {bit_width}")
+    );
+}
+
+/// Packs `values` at runtime `bit_width` (`0..=32`) into
+/// `values.len().div_ceil(8) * bit_width` bytes at the start of `out`, padding
+/// the last group of 8 values with zeros.
+pub(crate) fn pack_values(bit_width: u8, values: &[u32], out: &mut [u8]) {
+    if bit_width == 0 || values.is_empty() {
+        return;
+    }
+    let w = usize::from(bit_width);
+    let (chunks, rem) = values.as_chunks::<32>();
+    let prefix = chunks.len() * 4 * w;
+    pack_chunks(bit_width, chunks, &mut out[..prefix]);
+    if !rem.is_empty() {
+        let mut buf = [0u32; 32];
+        buf[..rem.len()].copy_from_slice(rem);
+        let mut tmp = [0u8; 128];
+        pack_chunks(bit_width, std::slice::from_ref(&buf), &mut tmp[..4 * w]);
+        let bytes = rem.len().div_ceil(8) * w;
+        out[prefix..prefix + bytes].copy_from_slice(&tmp[..bytes]);
+    }
+}
+
+/// Unpacks `dst.len()` full 32-value groups at runtime `bit_width` (`0..=32`)
+/// from the front of `src`.
+///
+/// Caller must ensure `src.len() >= dst.len() * 4 * bit_width` when
+/// `bit_width` is in `1..=32`.
+#[inline(never)]
+pub(crate) fn unpack_groups_u32(bit_width: u8, src: &[u8], dst: &mut [[MaybeUninit<u32>; 32]]) {
+    if dst.is_empty() {
+        return;
+    }
+    with_bit_width!(
+        bit_width,
+        [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
+        W => {
+            for (d, bytes) in dst.iter_mut().zip(src.as_chunks::<{ 4 * W }>().0) {
+                unpack32_to::<W, u32>(bytes, d);
+            }
+        },
+        _ => {
+            for d in dst {
+                d.fill(MaybeUninit::new(0));
+            }
+        }
+    );
+}
+
 /// Expands `$body` with `const $W: usize` set to the value of `$width` if it is one of
 /// the listed literals, else evaluates `$fallback`.
 macro_rules! with_bit_width {
@@ -247,8 +313,6 @@ pub(crate) trait Lane: Copy {
     const MAX_WIDTH: u8;
 
     fn from_u32(v: u32) -> Self;
-
-    fn to_u32(self) -> u32;
 
     /// Writes the values `offset..offset + out.len()` of the `bit_width`-bit values
     /// packed in `data` to `out`, and returns their maximum if `MAX` (else 0).
@@ -297,11 +361,6 @@ impl Lane for u32 {
         v
     }
 
-    #[inline(always)]
-    fn to_u32(self) -> u32 {
-        self
-    }
-
     #[inline]
     fn unpack_uninit<const MAX: bool>(
         bit_width: u8,
@@ -309,11 +368,7 @@ impl Lane for u32 {
         offset: usize,
         out: &mut [MaybeUninit<Self>],
     ) -> u32 {
-        if MAX {
-            unpack_u32_uninit_max(bit_width, data, offset, out)
-        } else {
-            unpack_u32_uninit_nomax(bit_width, data, offset, out)
-        }
+        unpack_u32_uninit(bit_width, data, offset, out, MAX)
     }
 
     /// On x86_64 with AVX2, the whole groups of 32 values of up to
@@ -329,168 +384,171 @@ impl Lane for u32 {
     ) -> u32 {
         #[cfg(target_arch = "x86_64")]
         {
-            if MAX {
-                unpack_u32_stream_uninit_max(bit_width, slice, offset, out)
-            } else {
-                unpack_u32_stream_uninit_nomax(bit_width, slice, offset, out)
-            }
+            unpack_u32_stream_uninit(bit_width, slice, offset, out, MAX)
         }
         #[cfg(not(target_arch = "x86_64"))]
-        Self::unpack_uninit::<MAX>(bit_width, slice.data(), offset, out)
+        unpack_u32_uninit(bit_width, slice.data(), offset, out, MAX)
     }
 }
 
+/// Maximum of an initialized `MaybeUninit<u32>` slice.
+///
+/// # Safety
+///
+/// Every element in `slice` must have been initialized.
+#[inline]
+unsafe fn max_init_u32(slice: &[MaybeUninit<u32>]) -> u32 {
+    // SAFETY: caller guarantees every slot in `slice` is initialized, and
+    // `MaybeUninit<u32>` has the layout of `u32`.
+    let init = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u32>(), slice.len()) };
+    init.iter().fold(0, |m, &v| m.max(v))
+}
+
 #[inline(never)]
-fn unpack_u32_uninit_max(
+fn unpack_u32_uninit(
     bit_width: u8,
     data: &[u8],
     offset: usize,
     out: &mut [MaybeUninit<u32>],
+    compute_max: bool,
 ) -> u32 {
-    with_bit_width!(
-        bit_width,
-        [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
-        W => unpack_uninit_w::<W, u32, true>(data, offset, out),
-        _ => {
-            out.fill(MaybeUninit::new(0));
-            0
+    if out.is_empty() {
+        return 0;
+    }
+    if bit_width == 0 || bit_width > 32 {
+        out.fill(MaybeUninit::new(0));
+        return 0;
+    }
+    let w = usize::from(bit_width);
+    let stride = 4 * w;
+    // Fast path for byte-aligned exact multiples of 32 (the common block size
+    // in RLE_DICTIONARY and DELTA_BINARY_PACKED): skips `Whole32` splitting.
+    if offset.is_multiple_of(8) && out.len().is_multiple_of(32) {
+        let first = (offset / 8).saturating_mul(w);
+        let groups = out.len() / 32;
+        if let Some(need) = groups.checked_mul(stride)
+            && let Some(src) = data.get(first..)
+            && src.len() >= need
+        {
+            unpack_groups_u32(bit_width, &src[..need], out.as_chunks_mut::<32>().0);
+            return if compute_max {
+                // SAFETY: `unpack_groups_u32` wrote every slot of `out`.
+                unsafe { max_init_u32(out) }
+            } else {
+                0
+            };
         }
-    )
-}
-
-#[inline(never)]
-fn unpack_u32_uninit_nomax(
-    bit_width: u8,
-    data: &[u8],
-    offset: usize,
-    out: &mut [MaybeUninit<u32>],
-) -> u32 {
-    with_bit_width!(
-        bit_width,
-        [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
-        W => unpack_uninit_w::<W, u32, false>(data, offset, out),
-        _ => {
-            out.fill(MaybeUninit::new(0));
-            0
-        }
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-fn unpack_u32_stream_uninit_max(
-    bit_width: u8,
-    slice: BitPackedSlice<'_>,
-    offset: usize,
-    out: &mut [MaybeUninit<u32>],
-) -> u32 {
-    if (1..=avx2::MAX_WIDTH).contains(&usize::from(bit_width)) {
-        return with_bit_width!(
+    }
+    let split = Whole32::new_dyn(w, data, offset, out.len());
+    let (head_out, rest) = out.split_at_mut(split.head);
+    let (blocks, tail) = rest.split_at_mut(32 * split.groups);
+    if !head_out.is_empty() {
+        unpack_chunks_dyn(w, data, offset, head_out);
+    }
+    if !blocks.is_empty() {
+        unpack_groups_u32(
             bit_width,
-            [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
-            W => unpack_stream_w::<W, true>(slice, offset, out),
-            _ => unpack_u32_uninit_max(bit_width, slice.data(), offset, out)
+            &split.src[..split.groups * stride],
+            blocks.as_chunks_mut::<32>().0,
         );
     }
-    unpack_u32_uninit_max(bit_width, slice.data(), offset, out)
+    if !tail.is_empty() {
+        unpack_chunks_dyn(w, data, split.tail_offset, tail);
+    }
+    if compute_max {
+        // SAFETY: `head_out`, `blocks`, and `tail` partition `out` and every
+        // slot was written above.
+        unsafe { max_init_u32(out) }
+    } else {
+        0
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
-fn unpack_u32_stream_uninit_nomax(
+fn unpack_u32_stream_uninit(
     bit_width: u8,
     slice: BitPackedSlice<'_>,
     offset: usize,
     out: &mut [MaybeUninit<u32>],
+    compute_max: bool,
 ) -> u32 {
-    if (1..=avx2::MAX_WIDTH).contains(&usize::from(bit_width)) {
-        return with_bit_width!(
-            bit_width,
-            [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25],
-            W => unpack_stream_w::<W, false>(slice, offset, out),
-            _ => unpack_u32_uninit_nomax(bit_width, slice.data(), offset, out)
-        );
-    }
-    unpack_u32_uninit_nomax(bit_width, slice.data(), offset, out)
-}
-
-/// [`Lane::unpack_stream_uninit`] of `u32` values at a bit width `W` of 1 to
-/// [`avx2::MAX_WIDTH`]: [`unpack_uninit_w`], with the whole groups unpacked
-/// by [`avx2::unpack_uninit`] when the CPU has AVX2 and `slice.stream()` has
-/// the bytes its loads read.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn unpack_stream_w<const W: usize, const MAX: bool>(
-    slice: BitPackedSlice<'_>,
-    offset: usize,
-    out: &mut [MaybeUninit<u32>],
-) -> u32 {
+    let w = usize::from(bit_width);
     let data = slice.data();
+    if !(1..=avx2::MAX_WIDTH).contains(&w) || out.is_empty() {
+        return unpack_u32_uninit(bit_width, data, offset, out, compute_max);
+    }
     let stream = slice.stream();
     // Fast path for byte-aligned multiples of 8 (covers short 8/16/24-value
     // RLE_DICTIONARY runs as well as 256-value blocks): skips `Whole32`
     // splitting and avoids head/tail chunk fallback.
-    if offset.is_multiple_of(8) && out.len().is_multiple_of(8) && !out.is_empty() {
-        let first = (offset / 8).saturating_mul(W);
+    if offset.is_multiple_of(8) && out.len().is_multiple_of(8) {
+        let first = (offset / 8).saturating_mul(w);
         let groups8 = out.len() / 8;
-        let bytes = groups8.saturating_mul(W);
+        let bytes = groups8.saturating_mul(w);
         if first <= data.len()
             && data.len() - first >= bytes
-            && avx2::safe_groups8::<W>(stream, first, groups8) == groups8
+            && avx2::safe_groups8_dyn(w, stream, first, groups8) == groups8
         {
             // SAFETY: AVX2 is available, `out.len()` is a multiple of 8, and
-            // `safe_groups8` guarantees every 16-byte load across `out` stays
-            // within `stream`.
-            return unsafe { avx2::unpack_uninit::<W, MAX>(stream[first..].as_ptr(), out) };
+            // `safe_groups8_dyn` guarantees every 16-byte load stays in `stream`.
+            return unsafe {
+                if compute_max {
+                    avx2::unpack_uninit::<true>(w, stream[first..].as_ptr(), out)
+                } else {
+                    avx2::unpack_uninit::<false>(w, stream[first..].as_ptr(), out)
+                }
+            };
         }
     }
-    let w = Whole32::new::<W>(data, offset, out.len());
-    let (head_out, rest) = out.split_at_mut(w.head);
-    let (blocks, tail) = rest.split_at_mut(32 * w.groups);
-    let mut max = if head_out.is_empty() {
-        0
-    } else {
-        unpack_chunks_w::<W, u32, MAX>(data, offset, head_out)
-    };
-    if !blocks.is_empty() {
-        // The first group starts at value `offset + head`, a multiple of 8,
-        // at byte `(offset + head) / 8 * W` of `data`: `BitPackedSlice`
-        // guarantees `data` is the front of `stream`, so AVX2 overreads read
-        // only from `stream`.
-        let first = (offset + w.head) / 8 * W;
-        let safe32 = avx2::safe_groups32::<W>(stream, first, w.groups);
+    let split = Whole32::new_dyn(w, data, offset, out.len());
+    if split.groups > 0 {
+        let first = (offset + split.head) / 8 * w;
+        let safe32 = avx2::safe_groups32_dyn(w, stream, first, split.groups);
         if safe32 > 0 {
-            let (avx_blocks, rem_blocks) = blocks.split_at_mut(32 * safe32);
-            // SAFETY: AVX2 is available, and `safe_groups32` guarantees every
-            // 16-byte load across `avx_blocks` stays within `stream`.
-            max = max.max(unsafe {
-                avx2::unpack_uninit::<W, MAX>(stream[first..].as_ptr(), avx_blocks)
-            });
-            if !rem_blocks.is_empty() {
-                for (dst, bytes) in rem_blocks
-                    .as_chunks_mut::<32>()
-                    .0
-                    .iter_mut()
-                    .zip(w.bytes::<W>().skip(safe32))
-                {
-                    unpack32_to::<W, u32>(bytes, dst);
-                }
-                if MAX {
-                    for d in &*rem_blocks {
-                        // SAFETY: every element of `rem_blocks` was written above.
-                        max = max.max(unsafe { d.assume_init() });
-                    }
+            let (head_out, rest) = out.split_at_mut(split.head);
+            let (blocks, tail) = rest.split_at_mut(32 * split.groups);
+            let mut max = 0u32;
+            if !head_out.is_empty() {
+                unpack_chunks_dyn(w, data, offset, head_out);
+                if compute_max {
+                    // SAFETY: `unpack_chunks_dyn` wrote every slot of `head_out`.
+                    max = max.max(unsafe { max_init_u32(head_out) });
                 }
             }
-        } else {
-            max = max.max(unpack_groups_w::<W, u32, MAX>(&w, blocks));
+            let (avx_blocks, rem_blocks) = blocks.split_at_mut(32 * safe32);
+            // SAFETY: AVX2 is available, and `safe_groups32_dyn` guarantees every
+            // 16-byte load across `avx_blocks` stays within `stream`.
+            let avx_max = unsafe {
+                if compute_max {
+                    avx2::unpack_uninit::<true>(w, stream[first..].as_ptr(), avx_blocks)
+                } else {
+                    avx2::unpack_uninit::<false>(w, stream[first..].as_ptr(), avx_blocks)
+                }
+            };
+            max = max.max(avx_max);
+            if !rem_blocks.is_empty() {
+                unpack_groups_u32(
+                    bit_width,
+                    &split.src[safe32 * 4 * w..],
+                    rem_blocks.as_chunks_mut::<32>().0,
+                );
+                if compute_max {
+                    // SAFETY: `unpack_groups_u32` wrote every slot of `rem_blocks`.
+                    max = max.max(unsafe { max_init_u32(rem_blocks) });
+                }
+            }
+            if !tail.is_empty() {
+                unpack_chunks_dyn(w, data, split.tail_offset, tail);
+                if compute_max {
+                    // SAFETY: `unpack_chunks_dyn` wrote every slot of `tail`.
+                    max = max.max(unsafe { max_init_u32(tail) });
+                }
+            }
+            return max;
         }
     }
-    if tail.is_empty() {
-        max
-    } else {
-        max.max(unpack_chunks_w::<W, u32, MAX>(data, w.tail_offset, tail))
-    }
+    unpack_u32_uninit(bit_width, data, offset, out, compute_max)
 }
 
 impl Lane for u8 {
@@ -499,11 +557,6 @@ impl Lane for u8 {
     #[inline(always)]
     fn from_u32(v: u32) -> Self {
         v as u8
-    }
-
-    #[inline(always)]
-    fn to_u32(self) -> u32 {
-        self.into()
     }
 
     #[inline]
@@ -536,16 +589,7 @@ fn unpack_u8_uninit_max(
             _ => 0
         );
     }
-
-    with_bit_width!(
-        bit_width,
-        [0 1 2 3 4 5 6 7 8],
-        W => unpack_uninit_w::<W, u8, true>(data, offset, out),
-        _ => {
-            out.fill(MaybeUninit::new(0));
-            0
-        }
-    )
+    unpack_u8_wide(bit_width, data, offset, out, true)
 }
 
 #[inline(never)]
@@ -563,16 +607,53 @@ fn unpack_u8_uninit_nomax(
             _ => 0
         );
     }
+    unpack_u8_wide(bit_width, data, offset, out, false)
+}
 
-    with_bit_width!(
-        bit_width,
-        [0 1 2 3 4 5 6 7 8],
-        W => unpack_uninit_w::<W, u8, false>(data, offset, out),
-        _ => {
-            out.fill(MaybeUninit::new(0));
-            0
-        }
-    )
+#[inline(never)]
+fn unpack_u8_wide(
+    bit_width: u8,
+    data: &[u8],
+    offset: usize,
+    out: &mut [MaybeUninit<u8>],
+    compute_max: bool,
+) -> u32 {
+    if out.is_empty() {
+        return 0;
+    }
+    if !(5..=8).contains(&bit_width) {
+        out.fill(MaybeUninit::new(0));
+        return 0;
+    }
+    let w = usize::from(bit_width);
+    let split = Whole32::new_dyn(w, data, offset, out.len());
+    let (head_out, rest) = out.split_at_mut(split.head);
+    let (blocks, tail) = rest.split_at_mut(32 * split.groups);
+    if !head_out.is_empty() {
+        unpack_chunks_dyn(w, data, offset, head_out);
+    }
+    if !blocks.is_empty() {
+        with_bit_width!(
+            bit_width,
+            [5 6 7 8],
+            W => {
+                for (dst, bytes) in blocks.as_chunks_mut::<32>().0.iter_mut().zip(split.src.as_chunks::<{ 4 * W }>().0) {
+                    unpack32_to::<W, u8>(bytes, dst);
+                }
+            },
+            _ => unreachable!()
+        );
+    }
+    if !tail.is_empty() {
+        unpack_chunks_dyn(w, data, split.tail_offset, tail);
+    }
+    if compute_max {
+        // SAFETY: `head_out`, `blocks`, and `tail` partition `out` and wrote initialized bytes.
+        let init = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), out.len()) };
+        u32::from(init.iter().fold(0, |m, &v| m.max(v)))
+    } else {
+        0
+    }
 }
 
 /// The 8 values of `W` (1 to 4) bits of the low `8 * W` bits of `x`, one
@@ -774,60 +855,7 @@ fn unpack_bytes_w<const W: usize, const MAX: bool>(
     if MAX { top.into() } else { 0 }
 }
 
-/// [`Lane::unpack_uninit`] at a bit width known at compile time.
-///
-/// From the first value at a multiple of 8, which starts a byte, the values
-/// are unpacked 32 at a time straight into `out`; the at most 7 values
-/// before it and the at most 31 after the last whole 32 go through
-/// [`unpack_chunks_w`].
-#[inline(always)]
-fn unpack_uninit_w<const W: usize, T: Lane, const MAX: bool>(
-    data: &[u8],
-    offset: usize,
-    out: &mut [MaybeUninit<T>],
-) -> u32 {
-    if W == 0 {
-        out.fill(MaybeUninit::new(T::from_u32(0)));
-        return 0;
-    }
-
-    let w = Whole32::new::<W>(data, offset, out.len());
-    let (head_out, rest) = out.split_at_mut(w.head);
-    let (blocks, tail) = rest.split_at_mut(32 * w.groups);
-    let max = unpack_chunks_w::<W, T, MAX>(data, offset, head_out);
-    let max = max.max(unpack_groups_w::<W, T, MAX>(&w, blocks));
-    max.max(unpack_chunks_w::<W, T, MAX>(data, w.tail_offset, tail))
-}
-
-/// Writes the `w.groups` whole groups of 32 values of `w` to `blocks`, of
-/// `32 * w.groups` elements, and returns their maximum if `MAX` (else 0).
-#[inline(always)]
-fn unpack_groups_w<const W: usize, T: Lane, const MAX: bool>(
-    w: &Whole32<'_>,
-    blocks: &mut [MaybeUninit<T>],
-) -> u32 {
-    debug_assert_eq!(blocks.len(), 32 * w.groups);
-    for (dst, bytes) in blocks
-        .as_chunks_mut::<32>()
-        .0
-        .iter_mut()
-        .zip(w.bytes::<W>())
-    {
-        unpack32_to::<W, T>(bytes, dst);
-    }
-    let mut max = 0;
-    if MAX {
-        // In a pass of its own over the values written: kept out of the
-        // unpacking, so that both loops vectorize
-        for d in &*blocks {
-            // SAFETY: the loop wrote every element of `blocks`
-            max = max.max(unsafe { d.assume_init() }.to_u32());
-        }
-    }
-    max
-}
-
-/// How the values `offset..offset + n` of the `W`-bit values packed in a
+/// How the values `offset..offset + n` of the `w`-bit values packed in a
 /// buffer split for unpacking 32 at a time from where they start a byte: the
 /// `head` (at most 7) values before the first at a multiple of 8, `groups`
 /// whole groups of 32 whose bytes are all present, and the values after,
@@ -841,22 +869,40 @@ pub(crate) struct Whole32<'a> {
 }
 
 impl<'a> Whole32<'a> {
-    /// The split of the values `offset..offset + n` of `data`, at a bit width
-    /// `W` of 1 to 32 (at 0, no group).
-    #[inline(always)]
-    pub(crate) fn new<const W: usize>(data: &'a [u8], offset: usize, n: usize) -> Self {
+    /// The split of the values `offset..offset + n` of `data`, at runtime bit
+    /// width `w` of 1 to 32 (at 0, no group).
+    #[inline]
+    pub(crate) fn new_dyn(w: usize, data: &'a [u8], offset: usize, n: usize) -> Self {
         let head = (offset.wrapping_neg() % 8).min(n);
         // A multiple of 8 unless `n` is within the head; the byte of the
-        // first group saturates, as a position past `data` reads as zeros
+        // first group saturates, as a position past `data` reads as zeros.
         let pos = offset.saturating_add(head);
-        let src = data.get((pos / 8).saturating_mul(W)..).unwrap_or_default();
-        let groups = ((n - head) / 32).min(src.len().checked_div(4 * W).unwrap_or(0));
+        let src = data.get((pos / 8).saturating_mul(w)..).unwrap_or_default();
+        let wanted = (n - head) / 32;
+        let stride = 4 * w;
+        let groups = if w == 0 {
+            0
+        } else if wanted
+            .checked_mul(stride)
+            .is_some_and(|need| need <= src.len())
+        {
+            wanted
+        } else {
+            src.len() / stride
+        };
         Self {
             head,
             groups,
             tail_offset: pos.saturating_add(32 * groups),
             src,
         }
+    }
+
+    /// The split of the values `offset..offset + n` of `data`, at a bit width
+    /// `W` of 1 to 32 (at 0, no group).
+    #[inline(always)]
+    pub(crate) fn new<const W: usize>(data: &'a [u8], offset: usize, n: usize) -> Self {
+        Self::new_dyn(W, data, offset, n)
     }
 
     /// The `4 * W` bytes of each whole group, `groups` of them.
@@ -866,79 +912,55 @@ impl<'a> Whole32<'a> {
     }
 }
 
-/// Unpacks `out.len()` exact values at compile-time bit width `W` (`0..=32`)
-/// without zero-filling a 128-byte buffer or over-unpacking a full 32-value
-/// group. Bits past `data.len()` or overflowing `usize` read as zeros.
-#[inline(always)]
-fn unpack_chunks_w<const W: usize, T: Lane, const MAX: bool>(
-    data: &[u8],
-    offset: usize,
-    out: &mut [MaybeUninit<T>],
-) -> u32 {
-    if out.is_empty() {
-        return 0;
-    }
-    if W == 0 {
-        out.fill(MaybeUninit::new(T::from_u32(0)));
-        return 0;
-    }
-    let mask = low_bits(W as u32) as u32;
-    let mut max = 0u32;
+/// Unpacks `out.len()` exact values at runtime bit width `w` (`1..=32`) for
+/// unaligned heads (`< 8`) and trailing tails (`< 32` or past `data.len()`).
+/// Bits past `data.len()` or overflowing `usize` read as zeros.
+#[inline(never)]
+fn unpack_chunks_dyn<T: Lane>(w: usize, data: &[u8], offset: usize, out: &mut [MaybeUninit<T>]) {
+    debug_assert!((1..=32).contains(&w));
+    let mask = low_bits(w as u32) as u32;
     let mut pos = offset;
-    let mut rest = &mut *out;
-
-    if (1..=8).contains(&W) && pos.is_multiple_of(8) && rest.len() >= 8 {
+    let mut rest = out;
+    if w <= 8 && pos.is_multiple_of(8) && rest.len() >= 8 {
         let groups = rest.len() / 8;
-        let first_byte = (pos / 8).checked_mul(W);
-        if let Some(first_byte) = first_byte
-            && first_byte.checked_add(groups.saturating_mul(W)).is_some()
+        if let Some(first_byte) = (pos / 8).checked_mul(w)
+            && first_byte.checked_add(groups.saturating_mul(w)).is_some()
         {
             let (body, tail) = rest.split_at_mut(groups * 8);
             for (g, dst) in body.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                let x = read_u64_le(data, first_byte + g * W);
-                for (i, d) in dst.iter_mut().enumerate() {
-                    let v = ((x >> (i * W)) as u32) & mask;
-                    d.write(T::from_u32(v));
-                    if MAX {
-                        max = max.max(v);
-                    }
+                let mut x = read_u64_le(data, first_byte + g * w);
+                for d in dst {
+                    d.write(T::from_u32((x as u32) & mask));
+                    x >>= w;
                 }
             }
             pos += groups * 8;
             rest = tail;
         }
     }
-
     if rest.is_empty() {
-        return max;
+        return;
     }
-
     if pos
         .checked_add(rest.len())
-        .and_then(|end| end.checked_mul(W))
+        .and_then(|end| end.checked_mul(w))
         .is_some()
     {
-        for (i, d) in rest.iter_mut().enumerate() {
-            let bit = (pos + i) * W;
+        let mut bit = pos * w;
+        for d in rest {
             let v = ((read_u64_le(data, bit >> 3) >> (bit & 7)) as u32) & mask;
             d.write(T::from_u32(v));
-            if MAX {
-                max = max.max(v);
-            }
+            bit += w;
         }
     } else {
         for (i, d) in rest.iter_mut().enumerate() {
-            let v = match pos.checked_add(i).and_then(|idx| idx.checked_mul(W)) {
+            let v = match pos.checked_add(i).and_then(|idx| idx.checked_mul(w)) {
                 Some(bit) => ((read_u64_le(data, bit >> 3) >> (bit & 7)) as u32) & mask,
                 None => 0,
             };
             d.write(T::from_u32(v));
-            if MAX {
-                max = max.max(v);
-            }
         }
     }
-    max
 }
 
 /// The bytes that hold the first `num_values` values of `bit_width` bits, or `None`
@@ -1051,70 +1073,78 @@ pub(crate) mod avx2 {
     /// whose 8 bytes fit within the 16 loaded for their pair (`7 + W <= 64`).
     pub(crate) const MAX_WIDTH_U64: usize = 57;
 
-    /// The byte shuffle and the shifts that unpack 8 values of `W` bits from
+    /// The byte shuffle and the shifts that unpack 8 values of `w` bits from
     /// the bytes from a group of 8 on, the second half from byte
-    /// `4 * W / 8`.
+    /// `4 * w / 8`.
+    #[derive(Clone, Copy)]
     #[repr(C, align(32))]
     struct Consts {
         shuffle: [u8; 32],
         shifts: [u32; 8],
     }
 
-    struct Width<const W: usize>;
-
-    impl<const W: usize> Width<W> {
-        /// Instantiated at every width the callers match on, but used at
-        /// [`MAX_WIDTH`] at most.
-        const CONSTS: Consts = {
-            let w = if W <= MAX_WIDTH { W } else { 1 };
-            let (mut shuffle, mut shifts) = ([0u8; 32], [0u32; 8]);
-            let mut i = 0;
-            while i < 8 {
-                let half = i / 4;
-                let bit = i * w - 8 * (half * (4 * w / 8));
-                let mut b = 0;
-                while b < 4 {
-                    shuffle[16 * half + 4 * (i % 4) + b] = (bit / 8 + b) as u8;
-                    b += 1;
-                }
-                shifts[i] = (bit % 8) as u32;
-                i += 1;
+    const fn make_consts_u32(w: usize) -> Consts {
+        let w = if w >= 1 && w <= MAX_WIDTH { w } else { 1 };
+        let (mut shuffle, mut shifts) = ([0u8; 32], [0u32; 8]);
+        let mut i = 0;
+        while i < 8 {
+            let half = i / 4;
+            let bit = i * w - 8 * (half * (4 * w / 8));
+            let mut b = 0;
+            while b < 4 {
+                shuffle[16 * half + 4 * (i % 4) + b] = (bit / 8 + b) as u8;
+                b += 1;
             }
-            Consts { shuffle, shifts }
-        };
+            shifts[i] = (bit % 8) as u32;
+            i += 1;
+        }
+        Consts { shuffle, shifts }
     }
+
+    static CONSTS_U32: [Consts; MAX_WIDTH + 1] = {
+        let mut table = [make_consts_u32(1); MAX_WIDTH + 1];
+        let mut w = 1;
+        while w <= MAX_WIDTH {
+            table[w] = make_consts_u32(w);
+            w += 1;
+        }
+        table
+    };
 
     /// Returns the AVX2 shuffle and shift tables for unpacking 8 `W`-bit values.
     #[inline(always)]
     pub(crate) fn consts<const W: usize>() -> (&'static [u8; 32], &'static [u32; 8]) {
-        (&Width::<W>::CONSTS.shuffle, &Width::<W>::CONSTS.shifts)
+        let c = &CONSTS_U32[if W <= MAX_WIDTH { W } else { 1 }];
+        (&c.shuffle, &c.shifts)
     }
 
-    /// Like [`safe_groups8`], assuming the caller has already verified AVX2
+    /// Like [`safe_groups8_dyn`], assuming the caller has already verified AVX2
     /// support.
-    #[inline(always)]
-    pub(crate) fn safe_groups8_unchecked<const W: usize>(
+    #[inline]
+    pub(crate) fn safe_groups8_unchecked_dyn(
+        w: usize,
         data_len: usize,
         start: usize,
         max_groups: usize,
     ) -> usize {
-        if max_groups == 0 || W == 0 || W > MAX_WIDTH {
+        if max_groups == 0 || w == 0 || w > MAX_WIDTH {
             return 0;
         }
-        // Group `k` (0 <= k < g) reads 16 bytes at `start + k * W` and
-        // `start + k * W + (4 * W / 8)`.
-        let last_tail = (4 * W / 8) + 16;
+        // Group `k` (0 <= k < g) reads 16 bytes at `start + k * w` and
+        // `start + k * w + (4 * w / 8)`.
+        let last_tail = (4 * w / 8) + 16;
         let Some(avail) = data_len.checked_sub(start.saturating_add(last_tail)) else {
             return 0;
         };
-        (avail / W + 1).min(max_groups)
+        (avail / w + 1).min(max_groups)
     }
 
     /// Number of leading 8-value groups (up to `max_groups`) that can be safely
     /// unpacked with AVX2 from `data[start..]` with every 16-byte load staying
     /// within `data`.
-    #[inline(always)]
-    pub(crate) fn safe_groups8<const W: usize>(
+    #[inline]
+    pub(crate) fn safe_groups8_dyn(
+        w: usize,
         data: &[u8],
         start: usize,
         max_groups: usize,
@@ -1122,33 +1152,35 @@ pub(crate) mod avx2 {
         if !std::is_x86_feature_detected!("avx2") {
             return 0;
         }
-        safe_groups8_unchecked::<W>(data.len(), start, max_groups)
+        safe_groups8_unchecked_dyn(w, data.len(), start, max_groups)
     }
 
     /// Number of leading 8-value groups (up to `max_groups`) that can be safely
-    /// unpacked into 64-bit lanes (`W <= MAX_WIDTH_U64`) assuming AVX2 support.
-    #[inline(always)]
-    pub(crate) fn safe_groups8_u64_unchecked<const W: usize>(
+    /// unpacked into 64-bit lanes (`w <= MAX_WIDTH_U64`) assuming AVX2 support.
+    #[inline]
+    pub(crate) fn safe_groups8_u64_unchecked_dyn(
+        w: usize,
         data_len: usize,
         start: usize,
         max_groups: usize,
     ) -> usize {
-        if max_groups == 0 || W == 0 || W > MAX_WIDTH_U64 {
+        if max_groups == 0 || w == 0 || w > MAX_WIDTH_U64 {
             return 0;
         }
-        // Group `k` (0 <= k < g) reads 16 bytes at offsets `0`, `2*W/8`,
-        // `4*W/8`, and `6*W/8` from `start + k * W`.
-        let last_tail = (6 * W / 8) + 16;
+        // Group `k` (0 <= k < g) reads 16 bytes at offsets `0`, `2*w/8`,
+        // `4*w/8`, and `6*w/8` from `start + k * w`.
+        let last_tail = (6 * w / 8) + 16;
         let Some(avail) = data_len.checked_sub(start.saturating_add(last_tail)) else {
             return 0;
         };
-        (avail / W + 1).min(max_groups)
+        (avail / w + 1).min(max_groups)
     }
 
     /// Number of leading 32-value groups (up to `max_groups32`) that can be
-    /// safely unpacked into 64-bit lanes (`W <= MAX_WIDTH_U64`) with AVX2.
-    #[inline(always)]
-    pub(crate) fn safe_groups32_u64<const W: usize>(
+    /// safely unpacked into 64-bit lanes (`w <= MAX_WIDTH_U64`) with AVX2.
+    #[inline]
+    pub(crate) fn safe_groups32_u64_dyn(
+        w: usize,
         data: &[u8],
         start: usize,
         max_groups32: usize,
@@ -1156,76 +1188,90 @@ pub(crate) mod avx2 {
         if !std::is_x86_feature_detected!("avx2") {
             return 0;
         }
-        safe_groups8_u64_unchecked::<W>(data.len(), start, max_groups32.saturating_mul(4)) / 4
+        safe_groups8_u64_unchecked_dyn(w, data.len(), start, max_groups32.saturating_mul(4)) / 4
     }
 
     /// Number of leading 32-value groups (up to `max_groups32`) that can be
     /// safely unpacked with AVX2 from `data[start..]`.
+    #[inline]
+    pub(crate) fn safe_groups32_dyn(
+        w: usize,
+        data: &[u8],
+        start: usize,
+        max_groups32: usize,
+    ) -> usize {
+        safe_groups8_dyn(w, data, start, max_groups32.saturating_mul(4)) / 4
+    }
+
+    /// Compile-time width wrapper around [`safe_groups32_dyn`].
     #[inline(always)]
     pub(crate) fn safe_groups32<const W: usize>(
         data: &[u8],
         start: usize,
         max_groups32: usize,
     ) -> usize {
-        safe_groups8::<W>(data, start, max_groups32.saturating_mul(4)) / 4
+        safe_groups32_dyn(W, data, start, max_groups32)
     }
 
     /// Calls `put(k, values)` with the `k`-th 8 of the `8 * groups` values of
-    /// `W` bits packed from `src` on, in 32-bit lanes.
+    /// `width` (`1..=MAX_WIDTH`) bits packed from `src` on, in 32-bit lanes.
     ///
     /// # Safety
     ///
-    /// AVX2 is available, and `src` is readable for at least
-    /// `(groups - 1) * W + (4 * W / 8) + 16` bytes when `groups > 0`.
+    /// AVX2 is available, `1 <= width <= MAX_WIDTH`, and `src` is readable for
+    /// at least `(groups - 1) * width + (4 * width / 8) + 16` bytes when
+    /// `groups > 0`.
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn for_each8<const W: usize>(
+    pub(crate) unsafe fn for_each8(
+        width: usize,
         src: *const u8,
         groups: usize,
         mut put: impl FnMut(usize, __m256i),
     ) {
-        debug_assert!(W <= MAX_WIDTH);
-        let c = &Width::<W>::CONSTS;
+        debug_assert!((1..=MAX_WIDTH).contains(&width));
+        let c = &CONSTS_U32[width];
+        let half_off = (4 * width) / 8;
         // SAFETY: the constants are of 32 bytes each; group `k` of 8 values
-        // reads 16 bytes from byte `k * W` and from `4 * W / 8` bytes past
-        // it, within the bytes of the values and the 16 after them
+        // reads 16 bytes from byte `k * width` and from `4 * width / 8` bytes
+        // past it, within the bytes of the values and the 16 after them.
         unsafe {
             let shuffle = _mm256_loadu_si256(c.shuffle.as_ptr().cast());
             let shifts = _mm256_loadu_si256(c.shifts.as_ptr().cast());
-            let mask = _mm256_set1_epi32(super::low_bits(W as u32) as i32);
+            let mask = _mm256_set1_epi32(super::low_bits(width as u32) as i32);
             for k in 0..groups {
-                let p = src.add(k * W);
+                let p = src.add(k * width);
                 let lo = _mm_loadu_si128(p.cast());
-                let hi = _mm_loadu_si128(p.add(4 * W / 8).cast());
+                let hi = _mm_loadu_si128(p.add(half_off).cast());
                 let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
                 put(k, _mm256_and_si256(_mm256_srlv_epi32(v, shifts), mask));
             }
         }
     }
 
-    /// Writes the `out.len()` (a multiple of 8) values of `W` bits packed
+    /// Writes the `out.len()` (a multiple of 8) values of `width` bits packed
     /// from `src` on to `out`.
     ///
     /// # Safety
     ///
     /// That of [`unpack_uninit`].
     #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn unpack_u32<const W: usize>(src: *const u8, out: &mut [u32]) {
-        // SAFETY: the caller's; `unpack_uninit` writes only initialized
-        // values
-        unsafe { unpack_uninit::<W, false>(src, as_uninit(out)) };
+    pub(crate) unsafe fn unpack_u32(width: usize, src: *const u8, out: &mut [u32]) {
+        // SAFETY: the caller's; `unpack_uninit` writes only initialized values.
+        unsafe { unpack_uninit::<false>(width, src, as_uninit(out)) };
     }
 
-    /// Writes the `out.len()` (a multiple of 8) values of `W` bits packed
+    /// Writes the `out.len()` (a multiple of 8) values of `width` bits packed
     /// from `src` on to `out`, every element of it, and returns their
     /// maximum if `MAX` (else 0).
     ///
     /// # Safety
     ///
-    /// AVX2 is available, and `src` is readable for the `out.len() * W / 8`
-    /// bytes of the values and 16 more.
+    /// AVX2 is available, `1 <= width <= MAX_WIDTH`, and `src` is readable for
+    /// the `out.len() * width / 8` bytes of the values and 16 more.
     #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn unpack_uninit<const W: usize, const MAX: bool>(
+    pub(crate) unsafe fn unpack_uninit<const MAX: bool>(
+        width: usize,
         src: *const u8,
         out: &mut [MaybeUninit<u32>],
     ) -> u32 {
@@ -1233,9 +1279,9 @@ pub(crate) mod avx2 {
         let dst = out.as_mut_ptr().cast::<u32>();
         let mut max = _mm256_setzero_si256();
         // SAFETY: the caller's; value group `k` is `out[8 * k..8 * k + 8]`,
-        // and `MaybeUninit<u32>` has the layout of `u32`
+        // and `MaybeUninit<u32>` has the layout of `u32`.
         unsafe {
-            for_each8::<W>(src, out.len() / 8, |k, v| {
+            for_each8(width, src, out.len() / 8, |k, v| {
                 if MAX {
                     max = _mm256_max_epu32(max, v);
                 }
@@ -1246,23 +1292,23 @@ pub(crate) mod avx2 {
             return 0;
         }
         let mut lanes = [0u32; 8];
-        // SAFETY: `lanes` is of 32 bytes
+        // SAFETY: `lanes` is of 32 bytes.
         unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), max) };
         lanes.iter().fold(0, |m, &l| m.max(l))
     }
 
-    /// [`unpack_u32`] to 64-bit lanes (`W <= MAX_WIDTH`).
+    /// [`unpack_u32`] to 64-bit lanes (`width <= MAX_WIDTH`).
     ///
     /// # Safety
     ///
     /// That of [`unpack_uninit`].
     #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn unpack_u64<const W: usize>(src: *const u8, out: &mut [u64]) {
+    pub(crate) unsafe fn unpack_u64(width: usize, src: *const u8, out: &mut [u64]) {
         debug_assert!(out.len().is_multiple_of(8));
         let dst = out.as_mut_ptr();
-        // SAFETY: the caller's; value group `k` is `out[8 * k..8 * k + 8]`
+        // SAFETY: the caller's; value group `k` is `out[8 * k..8 * k + 8]`.
         unsafe {
-            for_each8::<W>(src, out.len() / 8, |k, v| {
+            for_each8(width, src, out.len() / 8, |k, v| {
                 let lo = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(v));
                 let hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(v));
                 _mm256_storeu_si256(dst.add(8 * k).cast(), lo);
@@ -1271,8 +1317,9 @@ pub(crate) mod avx2 {
         }
     }
 
-    /// Byte shuffle and shift tables for unpacking 8 values of `W` (`1..=57`)
+    /// Byte shuffle and shift tables for unpacking 8 values of `w` (`1..=57`)
     /// bits directly into two 4×`u64` AVX2 registers.
+    #[derive(Clone, Copy)]
     #[repr(C, align(32))]
     struct Consts64 {
         shuffle_lo: [u8; 32],
@@ -1281,91 +1328,102 @@ pub(crate) mod avx2 {
         shifts_hi: [u64; 4],
     }
 
-    struct Width64<const W: usize>;
+    const fn make_consts_u64(w: usize) -> Consts64 {
+        let w = if w >= 1 && w <= MAX_WIDTH_U64 { w } else { 1 };
+        let mut shuffle_lo = [0u8; 32];
+        let mut shifts_lo = [0u64; 4];
+        let mut shuffle_hi = [0u8; 32];
+        let mut shifts_hi = [0u64; 4];
 
-    impl<const W: usize> Width64<W> {
-        const CONSTS: Consts64 = {
-            let w = if W >= 1 && W <= MAX_WIDTH_U64 { W } else { 1 };
-            let mut shuffle_lo = [0u8; 32];
-            let mut shifts_lo = [0u64; 4];
-            let mut shuffle_hi = [0u8; 32];
-            let mut shifts_hi = [0u64; 4];
-
-            let mut i = 0;
-            while i < 4 {
-                let half = i / 2;
-                let base_byte = (2 * half * w) / 8;
-                let rel_bit = i * w - 8 * base_byte;
-                let byte = rel_bit / 8;
-                let shift = rel_bit % 8;
-                assert!(byte + 7 < 16);
-                assert!(shift + w <= 64);
-                let mut b = 0;
-                while b < 8 {
-                    shuffle_lo[16 * half + 8 * (i % 2) + b] = (byte + b) as u8;
-                    b += 1;
-                }
-                shifts_lo[i] = shift as u64;
-                i += 1;
+        let mut i = 0;
+        while i < 4 {
+            let half = i / 2;
+            let base_byte = (2 * half * w) / 8;
+            let rel_bit = i * w - 8 * base_byte;
+            let byte = rel_bit / 8;
+            let shift = rel_bit % 8;
+            assert!(byte + 7 < 16);
+            assert!(shift + w <= 64);
+            let mut b = 0;
+            while b < 8 {
+                shuffle_lo[16 * half + 8 * (i % 2) + b] = (byte + b) as u8;
+                b += 1;
             }
+            shifts_lo[i] = shift as u64;
+            i += 1;
+        }
 
-            let mut j = 0;
-            while j < 4 {
-                let half = j / 2;
-                let idx = 4 + j;
-                let base_byte = ((4 + 2 * half) * w) / 8;
-                let rel_bit = idx * w - 8 * base_byte;
-                let byte = rel_bit / 8;
-                let shift = rel_bit % 8;
-                assert!(byte + 7 < 16);
-                assert!(shift + w <= 64);
-                let mut b = 0;
-                while b < 8 {
-                    shuffle_hi[16 * half + 8 * (j % 2) + b] = (byte + b) as u8;
-                    b += 1;
-                }
-                shifts_hi[j] = shift as u64;
-                j += 1;
+        let mut j = 0;
+        while j < 4 {
+            let half = j / 2;
+            let idx = 4 + j;
+            let base_byte = ((4 + 2 * half) * w) / 8;
+            let rel_bit = idx * w - 8 * base_byte;
+            let byte = rel_bit / 8;
+            let shift = rel_bit % 8;
+            assert!(byte + 7 < 16);
+            assert!(shift + w <= 64);
+            let mut b = 0;
+            while b < 8 {
+                shuffle_hi[16 * half + 8 * (j % 2) + b] = (byte + b) as u8;
+                b += 1;
             }
+            shifts_hi[j] = shift as u64;
+            j += 1;
+        }
 
-            Consts64 {
-                shuffle_lo,
-                shifts_lo,
-                shuffle_hi,
-                shifts_hi,
-            }
-        };
+        Consts64 {
+            shuffle_lo,
+            shifts_lo,
+            shuffle_hi,
+            shifts_hi,
+        }
     }
 
+    static CONSTS_U64: [Consts64; MAX_WIDTH_U64 + 1] = {
+        let mut table = [make_consts_u64(1); MAX_WIDTH_U64 + 1];
+        let mut w = 1;
+        while w <= MAX_WIDTH_U64 {
+            table[w] = make_consts_u64(w);
+            w += 1;
+        }
+        table
+    };
+
     /// Calls `put(k, lo4, hi4)` with the `k`-th 8 of the `8 * groups` values of
-    /// `W` (`1..=57`) bits packed from `src` on, in two 4×`u64` AVX2 registers.
+    /// `width` (`1..=57`) bits packed from `src` on, in two 4×`u64` AVX2 registers.
     ///
     /// # Safety
     ///
-    /// AVX2 is available, and `src` is readable for at least
-    /// `(groups - 1) * W + (6 * W / 8) + 16` bytes when `groups > 0`.
+    /// AVX2 is available, `1 <= width <= MAX_WIDTH_U64`, and `src` is readable
+    /// for at least `(groups - 1) * width + (6 * width / 8) + 16` bytes when
+    /// `groups > 0`.
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn for_each8_u64<const W: usize>(
+    pub(crate) unsafe fn for_each8_u64(
+        width: usize,
         src: *const u8,
         groups: usize,
         mut put: impl FnMut(usize, __m256i, __m256i),
     ) {
-        debug_assert!((1..=MAX_WIDTH_U64).contains(&W));
-        let c = &Width64::<W>::CONSTS;
+        debug_assert!((1..=MAX_WIDTH_U64).contains(&width));
+        let c = &CONSTS_U64[width];
+        let off1 = (2 * width) / 8;
+        let off2 = (4 * width) / 8;
+        let off3 = (6 * width) / 8;
         // SAFETY: `c` holds 32-byte tables; `src` bounds guaranteed by caller.
         unsafe {
             let shuf_lo = _mm256_loadu_si256(c.shuffle_lo.as_ptr().cast());
             let shift_lo = _mm256_loadu_si256(c.shifts_lo.as_ptr().cast());
             let shuf_hi = _mm256_loadu_si256(c.shuffle_hi.as_ptr().cast());
             let shift_hi = _mm256_loadu_si256(c.shifts_hi.as_ptr().cast());
-            let mask = _mm256_set1_epi64x(super::low_bits(W as u32) as i64);
+            let mask = _mm256_set1_epi64x(super::low_bits(width as u32) as i64);
             for k in 0..groups {
-                let p = src.add(k * W);
+                let p = src.add(k * width);
                 let q0 = _mm_loadu_si128(p.cast());
-                let q1 = _mm_loadu_si128(p.add((2 * W) / 8).cast());
-                let q2 = _mm_loadu_si128(p.add((4 * W) / 8).cast());
-                let q3 = _mm_loadu_si128(p.add((6 * W) / 8).cast());
+                let q1 = _mm_loadu_si128(p.add(off1).cast());
+                let q2 = _mm_loadu_si128(p.add(off2).cast());
+                let q3 = _mm_loadu_si128(p.add(off3).cast());
                 let raw_lo = _mm256_shuffle_epi8(_mm256_set_m128i(q1, q0), shuf_lo);
                 let raw_hi = _mm256_shuffle_epi8(_mm256_set_m128i(q3, q2), shuf_hi);
                 let lo4 = _mm256_and_si256(_mm256_srlv_epi64(raw_lo, shift_lo), mask);
@@ -1375,20 +1433,20 @@ pub(crate) mod avx2 {
         }
     }
 
-    /// Writes the `out.len()` (a multiple of 8) values of `W` (`1..=57`) bits
+    /// Writes the `out.len()` (a multiple of 8) values of `width` (`1..=57`) bits
     /// packed from `src` on to `out`.
     ///
     /// # Safety
     ///
     /// That of [`for_each8_u64`] with `groups = out.len() / 8`.
     #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn unpack_u64_wide<const W: usize>(src: *const u8, out: &mut [u64]) {
+    pub(crate) unsafe fn unpack_u64_wide(width: usize, src: *const u8, out: &mut [u64]) {
         debug_assert!(out.len().is_multiple_of(8));
         let dst = out.as_mut_ptr();
         // SAFETY: caller's bounds guarantee every 16-byte load is in bounds;
         // `out` covers `8 * (out.len() / 8)` elements.
         unsafe {
-            for_each8_u64::<W>(src, out.len() / 8, |k, lo4, hi4| {
+            for_each8_u64(width, src, out.len() / 8, |k, lo4, hi4| {
                 _mm256_storeu_si256(dst.add(8 * k).cast(), lo4);
                 _mm256_storeu_si256(dst.add(8 * k + 4).cast(), hi4);
             });
@@ -1615,7 +1673,7 @@ mod tests {
                 // bytes of the values and 16 more, and `unpack_uninit`
                 // writes only initialized values
                 let max =
-                    unsafe { avx2::unpack_uninit::<W, true>(stream.as_ptr(), as_uninit(&mut out)) };
+                    unsafe { avx2::unpack_uninit::<true>(W, stream.as_ptr(), as_uninit(&mut out)) };
                 assert_eq!(out, want, "W={W} n={n}");
                 assert_eq!(max, want.iter().copied().max().unwrap_or(0), "W={W} n={n}");
             }
@@ -1653,13 +1711,13 @@ mod tests {
                     stream.extend(std::iter::repeat_n(0xffu8, exact_len - payload));
                 }
                 assert_eq!(
-                    avx2::safe_groups8_u64_unchecked::<W>(stream.len(), 0, groups),
+                    avx2::safe_groups8_u64_unchecked_dyn(W, stream.len(), 0, groups),
                     groups
                 );
                 let want: Vec<u64> = (0..n).map(|i| ref64(&stream, W, i)).collect();
                 let mut out = vec![u64::MAX; n];
                 // SAFETY: AVX2 was verified above and `stream.len() >= exact_len`.
-                unsafe { avx2::unpack_u64_wide::<W>(stream.as_ptr(), &mut out) };
+                unsafe { avx2::unpack_u64_wide(W, stream.as_ptr(), &mut out) };
                 assert_eq!(out, want, "W={W} n={n}");
             }
         }
