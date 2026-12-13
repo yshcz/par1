@@ -247,26 +247,25 @@ fn bind_bool(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
                 Ok(TypedPred::Bool(OrdPred::Eq(lo)))
             }
         }
-        ColumnPred::In(vs) => {
-            let mut vals: Vec<bool> = vs.iter().map(scalar_as_bool).collect::<Result<_>>()?;
-            vals.sort_unstable();
-            vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_empty(null_allowed)),
-                [v] => Ok(TypedPred::Bool(OrdPred::Eq(*v))),
-                [false, true] => Ok(null_fold_non_null_tautology(null_allowed)),
-                _ => unreachable!(),
+        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
+            let negated = matches!(predicate, ColumnPred::NotIn(_));
+            let (mut has_false, mut has_true) = (false, false);
+            for s in vs.iter() {
+                if scalar_as_bool(s)? {
+                    has_true = true;
+                } else {
+                    has_false = true;
+                }
             }
-        }
-        ColumnPred::NotIn(vs) => {
-            let mut vals: Vec<bool> = vs.iter().map(scalar_as_bool).collect::<Result<_>>()?;
-            vals.sort_unstable();
-            vals.dedup();
-            match vals.as_slice() {
-                [] => Ok(null_fold_non_null_tautology(null_allowed)),
-                [v] => Ok(TypedPred::Bool(OrdPred::NotEq(*v))),
-                [false, true] => Ok(null_fold_empty(null_allowed)),
-                _ => unreachable!(),
+            match (has_false, has_true, negated) {
+                (false, false, false) | (true, true, true) => Ok(null_fold_empty(null_allowed)),
+                (false, false, true) | (true, true, false) => {
+                    Ok(null_fold_non_null_tautology(null_allowed))
+                }
+                (true, false, false) => Ok(TypedPred::Bool(OrdPred::Eq(false))),
+                (false, true, false) => Ok(TypedPred::Bool(OrdPred::Eq(true))),
+                (true, false, true) => Ok(TypedPred::Bool(OrdPred::NotEq(false))),
+                (false, true, true) => Ok(TypedPred::Bool(OrdPred::NotEq(true))),
             }
         }
         ColumnPred::StartsWith(_)
@@ -365,7 +364,7 @@ fn bind_int_domain<T: Ord + Copy>(
                     vals.push(cast(v));
                 }
             }
-            vals.sort_unstable();
+            par1_ir::sort::sort(&mut vals);
             vals.dedup();
             Ok(OrdPred::of_set(vals, negated)
                 .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
@@ -466,7 +465,7 @@ fn bind_date64_from_days(predicate: &ColumnPred, null_allowed: bool) -> Result<T
                     days.push(d);
                 }
             }
-            days.sort_unstable();
+            par1_ir::sort::sort(&mut days);
             days.dedup();
             Ok(OrdPred::of_set(days, negated).map_or_else(
                 || null_fold_no_points(negated, null_allowed),
@@ -605,7 +604,7 @@ fn bind_decimal_domain<T: Ord + Copy>(
                     vals.push(cast(v));
                 }
             }
-            vals.sort_unstable();
+            par1_ir::sort::sort(&mut vals);
             vals.dedup();
             Ok(OrdPred::of_set(vals, negated)
                 .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
@@ -697,7 +696,7 @@ fn bind_bytes(
                     vals.push(b);
                 }
             }
-            vals.sort_unstable();
+            par1_ir::sort::sort(&mut vals);
             vals.dedup();
             Ok(BytesPred::of_set(vals, negated).map_or_else(
                 || null_fold_no_points(negated, null_allowed),

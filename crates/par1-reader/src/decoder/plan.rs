@@ -179,7 +179,7 @@ impl FetchAllStage {
                 ChunkBytes::Contiguous(bytes)
             } else {
                 let mut pages = by_leaf_pages.remove(&leaf.leaf).unwrap_or_default();
-                pages.sort_unstable_by_key(|p| p.page_ordinal);
+                par1_ir::sort::sort_by(&mut pages, |a, b| a.page_ordinal < b.page_ordinal);
                 let dict_prefix = by_leaf_dict.remove(&leaf.leaf);
                 let skipped_pages = self
                     .leaf_skipped_pages
@@ -736,7 +736,7 @@ pub(crate) fn active_column_index_leaves(chain: &FilterChain) -> Vec<usize> {
             FilterProg::Column { .. } | FilterProg::Batch { .. } => {}
         }
     }
-    leaves.sort_unstable();
+    par1_ir::sort::sort_usize(&mut leaves);
     leaves.dedup();
     leaves
 }
@@ -757,7 +757,7 @@ pub(crate) fn active_rg_leaves(
         .iter()
         .flat_map(|c| c.leaves.iter().map(|l| l.leaf))
         .collect();
-    leaves.sort_unstable();
+    par1_ir::sort::sort_usize(&mut leaves);
     leaves.dedup();
     leaves
 }

@@ -66,12 +66,17 @@ impl RowSelection {
     /// The rows of `ranges` out of `total_rows`. The ranges may come in any
     /// order and overlap; the parts past `total_rows` are dropped.
     pub fn from_ranges(total_rows: usize, ranges: impl IntoIterator<Item = Range<usize>>) -> Self {
-        let mut ranges: Vec<Range<usize>> = ranges
+        let ranges: Vec<Range<usize>> = ranges
             .into_iter()
             .map(|r| r.start..r.end.min(total_rows))
             .filter(|r| r.start < r.end)
             .collect();
-        ranges.sort_unstable_by_key(|r| r.start);
+        Self::from_ranges_vec(total_rows, ranges)
+    }
+
+    #[inline(never)]
+    fn from_ranges_vec(total_rows: usize, mut ranges: Vec<Range<usize>>) -> Self {
+        par1_ir::sort::sort_by(&mut ranges, |a, b| a.start < b.start);
         let mut s = Self::default();
         let mut at = 0;
         for r in ranges {

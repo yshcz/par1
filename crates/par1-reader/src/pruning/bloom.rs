@@ -226,7 +226,7 @@ pub(crate) fn bloom_probe_targets(
         consider(&pred);
     }
 
-    leaves.sort_unstable();
+    par1_ir::sort::sort_usize(&mut leaves);
     leaves.dedup();
     leaves
 }
