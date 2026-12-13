@@ -10,7 +10,6 @@
 //! [`PreparedLut`] so block-level gathers never rebuild LUTs per 256 rows.
 
 use std::any::TypeId;
-use std::mem::MaybeUninit;
 
 /// Returns `true` for padding-free 1-, 2-, 4-, and 8-byte primitive types
 /// eligible for bitwise SIMD LUT gather. Constant-folded per monomorphized `T`.
@@ -83,30 +82,27 @@ enum PreparedKind {
 }
 
 impl PreparedLut {
-    /// Prepares LUT tables once for `dict` when `T` and `dict.len()` qualify
-    /// for in-register SIMD LUT gather on the current CPU.
-    #[inline]
-    pub(super) fn prepare<T: Copy + 'static>(dict: &[T]) -> Self {
-        if !is_lut_primitive::<T>() || dict.is_empty() {
-            return Self {
-                kind: PreparedKind::None,
-            };
+    /// Returns an inactive LUT.
+    #[inline(always)]
+    pub(super) const fn none() -> Self {
+        Self {
+            kind: PreparedKind::None,
         }
+    }
+
+    /// Prepares LUT tables once for initialized, padding-free dictionary bytes
+    /// of `dlen` elements of `width` bytes each.
+    #[inline]
+    pub(super) fn prepare_bytes(bytes: &[u8], width: usize, dlen: usize) -> Self {
+        if dlen == 0 {
+            return Self::none();
+        }
+        debug_assert_eq!(bytes.len(), dlen * width);
 
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
-            let width = size_of::<T>();
-            let dlen = dict.len();
             let eligible = matches!((width, dlen), (1 | 2, 1..=32) | (4, 1..=16) | (8, 1..=8));
             if eligible && std::is_x86_feature_detected!("avx2") {
-                // SAFETY: `T` is a padding-free primitive (`is_lut_primitive::<T>()`),
-                // so viewing `dict` as initialized bytes is sound.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        dict.as_ptr().cast::<u8>(),
-                        std::mem::size_of_val(dict),
-                    )
-                };
                 return Self {
                     kind: prepare_avx2(bytes, width, dlen),
                 };
@@ -117,27 +113,21 @@ impl PreparedLut {
         {
             // Restrict NEON LUTs to widths 1, 2, and 4: 8-byte `vqtbl` takes
             // 7 NEON uops per 2 elements, where unrolled scalar loads are faster.
-            let width = size_of::<T>();
-            let dlen = dict.len();
             let eligible = matches!((width, dlen), (1 | 2, 1..=64) | (4, 1..=16));
             if eligible {
-                // SAFETY: `T` is a padding-free primitive (`is_lut_primitive::<T>()`),
-                // so viewing `dict` as initialized bytes is sound.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        dict.as_ptr().cast::<u8>(),
-                        std::mem::size_of_val(dict),
-                    )
-                };
                 return Self {
                     kind: prepare_neon(bytes, width, dlen),
                 };
             }
         }
 
-        Self {
-            kind: PreparedKind::None,
-        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", not(miri)),
+            all(target_arch = "aarch64", not(miri))
+        )))]
+        let _ = (bytes, width);
+
+        Self::none()
     }
 
     /// Whether an in-register SIMD LUT was built for the dictionary.
@@ -317,40 +307,42 @@ fn prepare_neon(dict: &[u8], width: usize, dlen: usize) -> PreparedKind {
     }
 }
 
-/// Attempts an in-register SIMD LUT gather of `indices` from `dict` into `dst`
-/// using the pre-built `prepared` tables.
+/// Attempts an in-register SIMD LUT gather of `indices` from raw `U`
+/// dictionary entries into `dst` using the pre-built `prepared` tables.
 ///
 /// Returns `true` if the gather was completed via SIMD LUT, or `false` if the
 /// caller should fall back to general scalar/prefetched gather.
 ///
 /// # Safety
 ///
-/// `prepared` must have been created from `dict`, every index in `indices`
-/// must be strictly less than `dict.len()`, and `dst.len() == indices.len()`.
+/// `prepared` must have been created from `dict` (length `dict_len`), every
+/// index in `indices` must be strictly less than `dict_len`, and `dst` must be
+/// writable for `indices.len()` unaligned `U` elements.
 #[inline(always)]
-pub(super) unsafe fn try_gather_small_lut<T: Copy + 'static>(
-    dict: &[T],
+pub(super) unsafe fn try_gather_small_lut_unit<U: Copy>(
+    dict: *const U,
     prepared: &PreparedLut,
     indices: &[u32],
-    dst: &mut [MaybeUninit<T>],
+    dst: *mut U,
 ) -> bool {
-    debug_assert_eq!(indices.len(), dst.len());
-    if !is_lut_primitive::<T>() || indices.len() < prepared.min_indices() {
+    if !matches!(size_of::<U>(), 1 | 2 | 4 | 8) || indices.len() < prepared.min_indices() {
         return false;
     }
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        let dst_bytes = dst.as_mut_ptr().cast::<u8>();
+        let dst_bytes = dst.cast::<u8>();
         // SAFETY: `prepared` was only populated after AVX2 detection; every
-        // index is `< dict.len()` and `dst_bytes` has `indices.len() * size_of::<T>()`
+        // index is `< dict_len` and `dst_bytes` has `indices.len() * size_of::<U>()`
         // writable bytes.
         let done = unsafe { avx2::gather_prepared(&prepared.kind, indices, dst_bytes) };
-        // SAFETY: `done..indices.len()` indices are `< dict.len()`.
+        // SAFETY: `done..indices.len()` indices are `< dict_len`.
         for i in done..indices.len() {
             unsafe {
-                dst.get_unchecked_mut(i)
-                    .write(*dict.get_unchecked(*indices.get_unchecked(i) as usize));
+                let v = dict
+                    .add(*indices.get_unchecked(i) as usize)
+                    .read_unaligned();
+                dst.add(i).write_unaligned(v);
             }
         }
         true
@@ -358,15 +350,17 @@ pub(super) unsafe fn try_gather_small_lut<T: Copy + 'static>(
 
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
-        let dst_bytes = dst.as_mut_ptr().cast::<u8>();
-        // SAFETY: NEON is baseline on aarch64; every index is `< dict.len()`
-        // and `dst_bytes` has `indices.len() * size_of::<T>()` writable bytes.
+        let dst_bytes = dst.cast::<u8>();
+        // SAFETY: NEON is baseline on aarch64; every index is `< dict_len`
+        // and `dst_bytes` has `indices.len() * size_of::<U>()` writable bytes.
         let done = unsafe { neon::gather_prepared(&prepared.kind, indices, dst_bytes) };
-        // SAFETY: `done..indices.len()` indices are `< dict.len()`.
+        // SAFETY: `done..indices.len()` indices are `< dict_len`.
         for i in done..indices.len() {
             unsafe {
-                dst.get_unchecked_mut(i)
-                    .write(*dict.get_unchecked(*indices.get_unchecked(i) as usize));
+                let v = dict
+                    .add(*indices.get_unchecked(i) as usize)
+                    .read_unaligned();
+                dst.add(i).write_unaligned(v);
             }
         }
         true

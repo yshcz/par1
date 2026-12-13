@@ -9,7 +9,7 @@ use crate::buffers::reserve;
 use crate::rle::{HybridDecoder, Run};
 use crate::validity::compact_u32_word;
 
-use super::{BLOCK, Source, check_indices, check_max, eof, gather_to};
+use super::{BLOCK, check_indices, check_max, eof, is_erased_pod, lut};
 
 /// LSB-first 64-bit word slice selection mask over `len` dense positions
 /// starting at bit `bit_offset`.
@@ -96,77 +96,128 @@ impl<'a> WordMask<'a> {
     }
 }
 
-/// Writes `dict[i]` for each index `i` of `indices` to `dst`, issuing
-/// distance-8 software prefetches when `prefetch` is true.
-///
-/// # Safety
-///
-/// `prepared` was created from `dict`, `dst.len() == indices.len()`, and every
-/// index is below `dict.len()`.
-#[inline(always)]
-unsafe fn gather_to_prefetch<S: Source + ?Sized>(
-    dict: &S,
-    prepared: &S::Prepared,
-    indices: &[u32],
-    dst: &mut [MaybeUninit<S::Out>],
+type FillFn = unsafe fn(*const u8, u32, *mut u8, usize);
+type GatherFn = unsafe fn(*const u8, usize, &lut::PreparedLut, &[u32], *mut u8, bool);
+
+/// Type-erased element fill and batch gather callbacks invoked once per RLE run
+/// or per 48–256-key bit-packed batch.
+struct SelectOps {
+    dict: *const u8,
+    dict_len: usize,
+    elem_size: usize,
+    prepared: lut::PreparedLut,
     prefetch: bool,
-) {
-    debug_assert_eq!(indices.len(), dst.len());
-    const DIST: usize = 8;
-    if prefetch && indices.len() > DIST {
-        let split = indices.len() - DIST;
-        for idx in 0..split {
-            // SAFETY: `idx + DIST < indices.len()`, every index `< dict.len()`,
-            // and `idx < dst.len()`.
-            unsafe {
-                dict.prefetch_unchecked(*indices.get_unchecked(idx + DIST));
-                dst.get_unchecked_mut(idx)
-                    .write(dict.get_unchecked(*indices.get_unchecked(idx)));
-            }
+    fill: FillFn,
+    gather: GatherFn,
+}
+
+unsafe fn fill_unit<U: Copy>(dict: *const u8, value: u32, dst: *mut u8, count: usize) {
+    // SAFETY: caller validated `value < dict_len` and `dst` holds `count` writable unaligned `U` slots.
+    unsafe {
+        let v = dict.cast::<U>().add(value as usize).read_unaligned();
+        let out = dst.cast::<U>();
+        for i in 0..count {
+            out.add(i).write_unaligned(v);
         }
-        for idx in split..indices.len() {
-            // SAFETY: `idx < indices.len() == dst.len()` and index `< dict.len()`.
-            unsafe {
-                dst.get_unchecked_mut(idx)
-                    .write(dict.get_unchecked(*indices.get_unchecked(idx)));
-            }
-        }
-    } else {
-        // SAFETY: as the caller guarantees.
-        unsafe { gather_to(dict, prepared, indices, dst) };
     }
 }
 
-/// Flushes `keys_buf[..batch_len]` to `dst[*dst_pos..]`, checking bounds once
+unsafe fn gather_unit_prefetch<U: Copy>(
+    dict: *const u8,
+    dict_len: usize,
+    prepared: &lut::PreparedLut,
+    indices: &[u32],
+    dst: *mut u8,
+    prefetch: bool,
+) {
+    const DIST: usize = 8;
+    // SAFETY: caller guarantees `dict` holds `dict_len` unaligned `U` entries,
+    // every index in `indices` is `< dict_len`, and `dst` holds `indices.len()` writable slots.
+    unsafe {
+        let base = dict.cast::<U>();
+        let out = dst.cast::<U>();
+        if prefetch && indices.len() > DIST {
+            let split = indices.len() - DIST;
+            for idx in 0..split {
+                super::super::prefetch(
+                    &*base
+                        .add(*indices.get_unchecked(idx + DIST) as usize)
+                        .cast::<u8>(),
+                );
+                let v = base
+                    .add(*indices.get_unchecked(idx) as usize)
+                    .read_unaligned();
+                out.add(idx).write_unaligned(v);
+            }
+            for idx in split..indices.len() {
+                let v = base
+                    .add(*indices.get_unchecked(idx) as usize)
+                    .read_unaligned();
+                out.add(idx).write_unaligned(v);
+            }
+            return;
+        }
+        if matches!(size_of::<U>(), 1 | 2 | 4 | 8)
+            && lut::try_gather_small_lut_unit(base, prepared, indices, out)
+        {
+            return;
+        }
+        super::gather_scalar_unit(base, dict_len, indices, out);
+    }
+}
+
+unsafe fn fill_typed<T: Copy>(dict: *const u8, value: u32, dst: *mut u8, count: usize) {
+    // SAFETY: caller validated `value < dict_len` and `dst` holds `count` aligned writable `T` slots.
+    unsafe {
+        let v = *dict.cast::<T>().add(value as usize);
+        let out = std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<T>>(), count);
+        out.fill(MaybeUninit::new(v));
+    }
+}
+
+unsafe fn gather_typed<T: Copy>(
+    dict: *const u8,
+    _dict_len: usize,
+    _prepared: &lut::PreparedLut,
+    indices: &[u32],
+    dst: *mut u8,
+    _prefetch: bool,
+) {
+    // SAFETY: caller guarantees every index `< dict_len` and `dst` holds aligned writable `T` slots.
+    unsafe {
+        let base = dict.cast::<T>();
+        let out = dst.cast::<MaybeUninit<T>>();
+        for (idx, &k) in indices.iter().enumerate() {
+            out.add(idx).write(MaybeUninit::new(*base.add(k as usize)));
+        }
+    }
+}
+
+/// Flushes `keys_buf[..batch_len]` to `dst` at `*dst_pos`, checking bounds once
 /// via `batch_max`.
-#[inline(always)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper reusing caller prepared LUT and stack buffers"
-)]
-fn flush_sparse_keys<S: Source + ?Sized>(
-    dict: &S,
-    prepared: &S::Prepared,
+fn flush_sparse_keys(
+    ops: &SelectOps,
     keys_buf: &[u32; 64],
     batch_len: &mut usize,
     batch_max: &mut u32,
-    prefetch: bool,
-    dst: &mut [MaybeUninit<S::Out>],
+    dst: *mut u8,
     dst_pos: &mut usize,
 ) -> Result<()> {
     let n = *batch_len;
     if n == 0 {
         return Ok(());
     }
-    check_max(*batch_max, dict.len())?;
-    // SAFETY: every key in `keys_buf[..n]` is `<= *batch_max < dict.len()`.
+    check_max(*batch_max, ops.dict_len)?;
+    // SAFETY: every key in `keys_buf[..n]` is `<= *batch_max < ops.dict_len`,
+    // and `*dst_pos + n` stays within the caller-reserved capacity.
     unsafe {
-        gather_to_prefetch(
-            dict,
-            prepared,
+        (ops.gather)(
+            ops.dict,
+            ops.dict_len,
+            &ops.prepared,
             &keys_buf[..n],
-            &mut dst[*dst_pos..*dst_pos + n],
-            prefetch,
+            dst.add(*dst_pos * ops.elem_size),
+            ops.prefetch,
         );
     }
     *dst_pos += n;
@@ -178,36 +229,24 @@ fn flush_sparse_keys<S: Source + ?Sized>(
 /// Selectively decodes values from a `bit_width`-bit (`1 <= bit_width <= 32`)
 /// bit-packed run for rows selected by `mask` starting at `mask_base`, writing
 /// into `dst` and returning the number of values written.
-///
-/// Sparse 64-row mask words (`<= 12` selected bits) extract only the selected
-/// keys directly by bit offset into a stack buffer and gather them in batches
-/// with distance-8 prefetching on large dictionaries. Dense words coalesce up
-/// to `BLOCK` rows and unpack via `unpack_stream_max` (AVX2 on x86_64 when
-/// stream slop permits).
 #[expect(
     clippy::too_many_arguments,
     reason = "internal kernel reusing caller stack buffers"
 )]
-fn select_packed<S: Source + ?Sized>(
+fn select_packed(
     bit_width: u8,
     slice: BitPackedSlice<'_>,
     offset: usize,
     len: usize,
     mask: WordMask<'_>,
     mask_base: usize,
-    dict: &S,
-    prepared: &S::Prepared,
-    prefetch: bool,
+    ops: &SelectOps,
     block: &mut [u32; BLOCK],
     compact_buf: &mut [u32; BLOCK + 64],
     keys_buf: &mut [u32; 64],
-    dst: &mut [MaybeUninit<S::Out>],
+    dst: *mut u8,
 ) -> Result<usize> {
-    /// Maximum set bits in a 64-row word before switching from direct random-bit
-    /// extraction to block unpacking.
     const SPARSE_THRESH: u32 = 12;
-    /// Flush sparse keys once this many accumulate so prefetch pipelines fill
-    /// while leaving room for the next sparse word (`47 + 12 <= 64`).
     const FLUSH_LEN: usize = 48;
 
     let bw = usize::from(bit_width);
@@ -232,12 +271,10 @@ fn select_packed<S: Source + ?Sized>(
         if pop <= SPARSE_THRESH {
             if batch_len + (pop as usize) > keys_buf.len() {
                 flush_sparse_keys(
-                    dict,
-                    prepared,
+                    ops,
                     keys_buf,
                     &mut batch_len,
                     &mut batch_max,
-                    prefetch,
                     dst,
                     &mut dst_pos,
                 )?;
@@ -275,12 +312,10 @@ fn select_packed<S: Source + ?Sized>(
             }
             if batch_len >= FLUSH_LEN {
                 flush_sparse_keys(
-                    dict,
-                    prepared,
+                    ops,
                     keys_buf,
                     &mut batch_len,
                     &mut batch_max,
-                    prefetch,
                     dst,
                     &mut dst_pos,
                 )?;
@@ -288,12 +323,10 @@ fn select_packed<S: Source + ?Sized>(
             pos += width;
         } else {
             flush_sparse_keys(
-                dict,
-                prepared,
+                ops,
                 keys_buf,
                 &mut batch_len,
                 &mut batch_max,
-                prefetch,
                 dst,
                 &mut dst_pos,
             )?;
@@ -316,15 +349,16 @@ fn select_packed<S: Source + ?Sized>(
             }
             let max = unpack_stream_max(bit_width, slice, offset + pos, &mut block[..chunk_rows]);
             if chunk_sel == chunk_rows {
-                check_max(max, dict.len())?;
-                // SAFETY: every key in `block[..chunk_rows]` is `<= max < dict.len()`.
+                check_max(max, ops.dict_len)?;
+                // SAFETY: every key in `block[..chunk_rows]` is `<= max < ops.dict_len`.
                 unsafe {
-                    gather_to_prefetch(
-                        dict,
-                        prepared,
+                    (ops.gather)(
+                        ops.dict,
+                        ops.dict_len,
+                        &ops.prepared,
                         &block[..chunk_rows],
-                        &mut dst[dst_pos..dst_pos + chunk_rows],
-                        prefetch,
+                        dst.add(dst_pos * ops.elem_size),
+                        ops.prefetch,
                     );
                 }
             } else {
@@ -353,19 +387,18 @@ fn select_packed<S: Source + ?Sized>(
                     base += dwidth;
                 }
                 debug_assert_eq!(out_k, chunk_sel);
-                if max as usize >= dict.len() {
-                    // Unselected keys may exceed `dict.len()`; validate only
-                    // the compacted selected keys so dense matches sparse.
-                    check_indices(&compact_buf[..chunk_sel], dict.len())?;
+                if max as usize >= ops.dict_len {
+                    check_indices(&compact_buf[..chunk_sel], ops.dict_len)?;
                 }
-                // SAFETY: every key in `compact_buf[..chunk_sel]` is `< dict.len()`.
+                // SAFETY: every key in `compact_buf[..chunk_sel]` is `< ops.dict_len`.
                 unsafe {
-                    gather_to_prefetch(
-                        dict,
-                        prepared,
+                    (ops.gather)(
+                        ops.dict,
+                        ops.dict_len,
+                        &ops.prepared,
                         &compact_buf[..chunk_sel],
-                        &mut dst[dst_pos..dst_pos + chunk_sel],
-                        prefetch,
+                        dst.add(dst_pos * ops.elem_size),
+                        ops.prefetch,
                     );
                 }
             }
@@ -375,30 +408,27 @@ fn select_packed<S: Source + ?Sized>(
     }
 
     flush_sparse_keys(
-        dict,
-        prepared,
+        ops,
         keys_buf,
         &mut batch_len,
         &mut batch_max,
-        prefetch,
         dst,
         &mut dst_pos,
     )?;
     Ok(dst_pos)
 }
 
-/// Writes the values selected by `mask` from the next `mask.len` indices of
-/// `indices` directly into `dst`; on success every element of `dst` is written.
-fn select_dict_to<S: Source + ?Sized>(
+/// Non-generic selective decode driver shared across all element types and widths.
+#[inline(never)]
+fn select_dict_to(
     indices: &mut HybridDecoder<'_>,
-    dict: &S,
+    ops: &SelectOps,
     mask: WordMask<'_>,
-    dst: &mut [MaybeUninit<S::Out>],
+    dst: *mut u8,
+    selected: usize,
 ) -> Result<()> {
     let total = mask.len;
     let bit_width = indices.bit_width();
-    let prepared = dict.prepare();
-    let prefetch = dict.table_bytes() > 128 * 1024;
     let mut block = [0u32; BLOCK];
     let mut compact_buf = [0u32; BLOCK + 64];
     let mut keys_buf = [0u32; 64];
@@ -407,7 +437,7 @@ fn select_dict_to<S: Source + ?Sized>(
 
     while mask_pos < total {
         let rem = total - mask_pos;
-        if dst_pos == dst.len() {
+        if dst_pos == selected {
             indices.skip(rem)?;
             break;
         }
@@ -419,13 +449,21 @@ fn select_dict_to<S: Source + ?Sized>(
         match run {
             Run::Rle { value, len } => {
                 let sel_in_run = if mask_pos == 0 && len == total {
-                    dst.len()
+                    selected
                 } else {
                     mask.count_range(mask_pos, len)
                 };
                 if sel_in_run > 0 {
-                    let v = dict.get(value)?;
-                    dst[dst_pos..dst_pos + sel_in_run].fill(MaybeUninit::new(v));
+                    check_max(value, ops.dict_len)?;
+                    // SAFETY: `value < ops.dict_len` and `dst_pos + sel_in_run <= selected`.
+                    unsafe {
+                        (ops.fill)(
+                            ops.dict,
+                            value,
+                            dst.add(dst_pos * ops.elem_size),
+                            sel_in_run,
+                        );
+                    }
                     dst_pos += sel_in_run;
                 }
             }
@@ -435,6 +473,7 @@ fn select_dict_to<S: Source + ?Sized>(
                         "invalid RLE bit width {bit_width}"
                     )));
                 }
+                // SAFETY: `dst_pos <= selected`.
                 let written = select_packed(
                     bit_width,
                     data,
@@ -442,13 +481,11 @@ fn select_dict_to<S: Source + ?Sized>(
                     len,
                     mask,
                     mask_pos,
-                    dict,
-                    &prepared,
-                    prefetch,
+                    ops,
                     &mut block,
                     &mut compact_buf,
                     &mut keys_buf,
-                    &mut dst[dst_pos..],
+                    unsafe { dst.add(dst_pos * ops.elem_size) },
                 )?;
                 dst_pos += written;
             }
@@ -456,29 +493,23 @@ fn select_dict_to<S: Source + ?Sized>(
         mask_pos += run_len;
     }
 
-    debug_assert_eq!(dst_pos, dst.len());
+    debug_assert_eq!(dst_pos, selected);
     Ok(())
 }
 
-/// Appends the values selected by the `len` bits starting at `mask_bit_offset`
-/// in `mask_words` from the next `len` dense indices of `indices` to `out`,
-/// returning the number of selected values appended.
-///
-/// When `known_selected` is `Some(k)`, skips the upfront `WordMask::count_range`
-/// scan (caller guarantees `k` equals the exact popcount of `mask_words` over
-/// `mask_bit_offset..mask_bit_offset + len`).
-pub(super) fn select_dict_dense_with<S: Source + ?Sized>(
+/// Validates `mask_words` and computes how many entries are selected, skipping
+/// `indices` immediately when zero rows match.
+#[inline(never)]
+fn prepare_mask<'a>(
     indices: &mut HybridDecoder<'_>,
-    dict: &S,
-    mask_words: &[u64],
+    mask_words: &'a [u64],
     mask_bit_offset: usize,
     len: usize,
     known_selected: Option<usize>,
-    out: &mut Vec<S::Out>,
-) -> Result<usize> {
+) -> Result<Option<(WordMask<'a>, usize)>> {
     let mask = WordMask::try_new(mask_words, mask_bit_offset, len)?;
     if len == 0 {
-        return Ok(0);
+        return Ok(None);
     }
     let selected = match known_selected {
         Some(k) => {
@@ -489,18 +520,124 @@ pub(super) fn select_dict_dense_with<S: Source + ?Sized>(
     };
     if selected == 0 {
         indices.skip(len)?;
-        return Ok(0);
+        return Ok(None);
     }
+    Ok(Some((mask, selected)))
+}
+
+/// Non-generic width dispatcher compiled once inside `par1-kernel`.
+///
+/// # Safety
+///
+/// `width` must be one of `1, 2, 4, 8, 12, 16, 32`. `dict` must be readable for
+/// `dict_len * width` bytes (initialized bytes if `allow_lut` is true), and
+/// `dst` must be writable for `selected * width` bytes.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal non-generic width dispatcher for selective dictionary gather"
+)]
+unsafe fn select_width_to(
+    width: usize,
+    indices: &mut HybridDecoder<'_>,
+    dict: *const u8,
+    dict_len: usize,
+    allow_lut: bool,
+    mask: WordMask<'_>,
+    dst: *mut u8,
+    selected: usize,
+) -> Result<()> {
+    let prepared = if allow_lut && matches!(width, 1 | 2 | 4 | 8) && dict_len > 0 {
+        // SAFETY: `allow_lut` guarantees padding-free initialized dictionary bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(dict, dict_len * width) };
+        lut::PreparedLut::prepare_bytes(bytes, width, dict_len)
+    } else {
+        lut::PreparedLut::none()
+    };
+    let (fill, gather): (FillFn, GatherFn) = match width {
+        1 => (fill_unit::<u8>, gather_unit_prefetch::<u8>),
+        2 => (fill_unit::<u16>, gather_unit_prefetch::<u16>),
+        4 => (fill_unit::<u32>, gather_unit_prefetch::<u32>),
+        8 => (fill_unit::<u64>, gather_unit_prefetch::<u64>),
+        12 => (fill_unit::<[u8; 12]>, gather_unit_prefetch::<[u8; 12]>),
+        16 => (fill_unit::<u128>, gather_unit_prefetch::<u128>),
+        32 => (fill_unit::<[u128; 2]>, gather_unit_prefetch::<[u128; 2]>),
+        _ => unreachable!("unsupported erased width {width}"),
+    };
+    let ops = SelectOps {
+        dict,
+        dict_len,
+        elem_size: width,
+        prepared,
+        prefetch: dict_len.saturating_mul(width) > 128 * 1024,
+        fill,
+        gather,
+    };
+    select_dict_to(indices, &ops, mask, dst, selected)
+}
+
+#[cold]
+#[inline(never)]
+fn select_fallback_to<T: Copy>(
+    indices: &mut HybridDecoder<'_>,
+    dict: &[T],
+    mask: WordMask<'_>,
+    dst: *mut u8,
+    selected: usize,
+) -> Result<()> {
+    let ops = SelectOps {
+        dict: dict.as_ptr().cast::<u8>(),
+        dict_len: dict.len(),
+        elem_size: size_of::<T>(),
+        prepared: lut::PreparedLut::none(),
+        prefetch: false,
+        fill: fill_typed::<T>,
+        gather: gather_typed::<T>,
+    };
+    select_dict_to(indices, &ops, mask, dst, selected)
+}
+
+/// Appends the values selected by the `len` bits starting at `mask_bit_offset`
+/// in `mask_words` from the next `len` dense indices of `indices` to `out`,
+/// returning the number of selected values appended.
+#[inline]
+pub(super) fn select_slice<T: Copy + 'static>(
+    indices: &mut HybridDecoder<'_>,
+    dict: &[T],
+    mask_words: &[u64],
+    mask_bit_offset: usize,
+    len: usize,
+    known_selected: Option<usize>,
+    out: &mut Vec<T>,
+) -> Result<usize> {
+    let Some((mask, selected)) =
+        prepare_mask(indices, mask_words, mask_bit_offset, len, known_selected)?
+    else {
+        return Ok(0);
+    };
     reserve(out, selected)?;
     let start = out.len();
-    select_dict_to(
-        indices,
-        dict,
-        mask,
-        &mut out.spare_capacity_mut()[..selected],
-    )?;
-    // SAFETY: `select_dict_to` succeeded, so it initialized every slot in
-    // `out.spare_capacity_mut()[..selected]`.
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    if is_erased_pod::<T>() {
+        // SAFETY: `size_of::<T>()` is in the erased set; `dict` holds `dict.len()`
+        // elements; `allow_lut` is true only for padding-free primitives; `dst`
+        // has `selected` reserved elements of `size_of::<T>()` bytes.
+        unsafe {
+            select_width_to(
+                size_of::<T>(),
+                indices,
+                dict.as_ptr().cast::<u8>(),
+                dict.len(),
+                lut::is_lut_primitive::<T>(),
+                mask,
+                dst,
+                selected,
+            )?;
+        }
+    } else {
+        select_fallback_to(indices, dict, mask, dst, selected)?;
+    }
+    // SAFETY: `select_dict_to` succeeded, initializing all `selected` slots.
     unsafe { out.set_len(start + selected) };
     Ok(selected)
 }
@@ -519,7 +656,7 @@ pub fn select_dict_dense<T: Copy + 'static>(
     len: usize,
     out: &mut Vec<T>,
 ) -> Result<usize> {
-    select_dict_dense_with(indices, dict, mask_words, mask_bit_offset, len, None, out)
+    select_slice(indices, dict, mask_words, mask_bit_offset, len, None, out)
 }
 
 /// Like [`select_dict_dense`], skipping the upfront popcount scan when the
@@ -533,7 +670,7 @@ pub fn select_dict_dense_counted<T: Copy + 'static>(
     known_selected: Option<usize>,
     out: &mut Vec<T>,
 ) -> Result<usize> {
-    select_dict_dense_with(
+    select_slice(
         indices,
         dict,
         mask_words,
