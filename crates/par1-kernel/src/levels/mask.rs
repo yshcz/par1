@@ -12,7 +12,24 @@ pub fn eq(levels: &[u8; 64], v: u8) -> u64 {
     {
         sse2::eq(levels, v)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+        not(miri)
+    ))]
+    {
+        neon::eq(levels, v)
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little",
+            not(miri)
+        )
+    )))]
     {
         fold(levels, |l| l == v)
     }
@@ -25,7 +42,24 @@ pub fn ge(levels: &[u8; 64], v: u8) -> u64 {
     {
         sse2::ge(levels, v)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+        not(miri)
+    ))]
+    {
+        neon::ge(levels, v)
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little",
+            not(miri)
+        )
+    )))]
     {
         fold(levels, |l| l >= v)
     }
@@ -55,13 +89,71 @@ pub fn pad(rest: &[u8]) -> ([u8; 64], u64) {
     (chunk, bits)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+        not(miri)
+    )
+)))]
 #[inline(always)]
 fn fold(levels: &[u8; 64], f: impl Fn(u8) -> bool) -> u64 {
     levels
         .iter()
         .enumerate()
         .fold(0u64, |w, (i, &l)| w | (u64::from(f(l)) << i))
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little",
+    not(miri)
+))]
+mod neon {
+    use std::arch::aarch64::{
+        uint8x16_t, vandq_u8, vceqq_u8, vcgeq_u8, vdupq_n_u8, vgetq_lane_u64, vld1q_u8, vpaddq_u8,
+        vreinterpretq_u64_u8,
+    };
+
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+    #[inline(always)]
+    fn movemask(levels: &[u8; 64], f: impl Fn(uint8x16_t) -> uint8x16_t) -> u64 {
+        // SAFETY: baseline NEON on little-endian aarch64; `levels` holds 64
+        // bytes and `WEIGHTS` holds 16 bytes.
+        unsafe {
+            let p = levels.as_ptr();
+            let w = vld1q_u8(WEIGHTS.as_ptr());
+            let b0 = vandq_u8(f(vld1q_u8(p)), w);
+            let b1 = vandq_u8(f(vld1q_u8(p.add(16))), w);
+            let b2 = vandq_u8(f(vld1q_u8(p.add(32))), w);
+            let b3 = vandq_u8(f(vld1q_u8(p.add(48))), w);
+            let p01 = vpaddq_u8(b0, b1);
+            let p23 = vpaddq_u8(b2, b3);
+            let q = vpaddq_u8(p01, p23);
+            let o = vpaddq_u8(q, q);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(o))
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn eq(levels: &[u8; 64], v: u8) -> u64 {
+        // SAFETY: baseline NEON on aarch64.
+        let v = unsafe { vdupq_n_u8(v) };
+        // SAFETY: as above.
+        movemask(levels, |x| unsafe { vceqq_u8(x, v) })
+    }
+
+    #[inline(always)]
+    pub(super) fn ge(levels: &[u8; 64], v: u8) -> u64 {
+        // SAFETY: baseline NEON on aarch64.
+        let v = unsafe { vdupq_n_u8(v) };
+        // SAFETY: as above.
+        movemask(levels, |x| unsafe { vcgeq_u8(x, v) })
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
