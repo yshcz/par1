@@ -69,26 +69,52 @@ pub(crate) unsafe fn scatter<T: Copy + Default>(
     dst: *mut T,
     read: impl Fn(usize) -> T,
 ) {
+    // SAFETY: forwarded from caller.
+    unsafe { scatter_with_default(validity, dst, T::default(), read) };
+}
+
+/// Like [`scatter`], writing `default` into null slots without requiring
+/// `T: Default`.
+///
+/// # Safety
+///
+/// `dst` is writable for `validity.len()` values, and `read(k)` may be called
+/// for any `k < validity.valid_count()`. A cached count must match the
+/// bitmap.
+#[inline(always)]
+pub(crate) unsafe fn scatter_with_default<T: Copy>(
+    validity: &Mask<'_>,
+    dst: *mut T,
+    default: T,
+    read: impl Fn(usize) -> T,
+) {
     let chunks = chunks(validity);
     let valid = validity.valid_count();
     let mut k = 0;
     for (w, word) in chunks.iter().enumerate() {
         // SAFETY: the word's 64 slots are within the `len` of `dst`, and `k`
         // plus its set bits is at most `valid`
-        k = unsafe { scatter_word(word, 64, dst.add(64 * w), k, valid, &read) };
+        k = unsafe { scatter_word_default(word, 64, dst.add(64 * w), k, valid, default, &read) };
     }
     let rem = chunks.remainder_len();
-    // SAFETY: as above, for the last `rem` slots
-    k = unsafe {
-        scatter_word(
-            chunks.remainder_bits(),
-            rem,
-            dst.add(64 * chunks.chunk_len()),
-            k,
-            valid,
-            &read,
-        )
-    };
+    if rem > 0 {
+        let mut word = chunks.remainder_bits();
+        let base = 64 * chunks.chunk_len();
+        for j in 0..rem {
+            let bit = (word & 1) != 0;
+            word >>= 1;
+            // SAFETY: `base + j < validity.len()` and `k < valid` when `bit` is set.
+            unsafe {
+                dst.add(base + j).write_unaligned(if bit {
+                    let v = read(k);
+                    k += 1;
+                    v
+                } else {
+                    default
+                });
+            }
+        }
+    }
     debug_assert_eq!(k, valid);
 }
 
@@ -99,6 +125,7 @@ pub(crate) unsafe fn scatter<T: Copy + Default>(
 ///
 /// `dst` is writable for `width <= 64` values, `word` has no bits at or above
 /// `width`, and `k` plus its set bits is at most `valid`.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn scatter_word<T: Copy + Default>(
     word: u64,
@@ -108,25 +135,46 @@ unsafe fn scatter_word<T: Copy + Default>(
     valid: usize,
     read: &impl Fn(usize) -> T,
 ) -> usize {
+    // SAFETY: forwarded from caller.
+    unsafe { scatter_word_default(word, width, dst, k, valid, T::default(), read) }
+}
+
+/// Writes the `width` slots of `word` to `dst`, using `default` for null slots.
+///
+/// # Safety
+///
+/// `dst` is writable for `width <= 64` values, `word` has no bits at or above
+/// `width`, and `k` plus its set bits is at most `valid`.
+#[inline(always)]
+unsafe fn scatter_word_default<T: Copy>(
+    word: u64,
+    width: usize,
+    dst: *mut T,
+    k: usize,
+    valid: usize,
+    default: T,
+    read: &impl Fn(usize) -> T,
+) -> usize {
     let ones = word.count_ones() as usize;
     // SAFETY, for all the writes: `j < width`, and the reads are of valid
     // values below `k + ones <= valid`
     unsafe {
         if ones == width {
             for j in 0..width {
-                dst.add(j).write(read(k + j));
+                dst.add(j).write_unaligned(read(k + j));
             }
         } else if ones == 0 {
             for j in 0..width {
-                dst.add(j).write(T::default());
+                dst.add(j).write_unaligned(default);
             }
         } else if ones <= SPARSE_WORD as usize {
             for j in 0..width {
-                dst.add(j).write(T::default());
+                dst.add(j).write_unaligned(default);
             }
             let (mut m, mut i) = (word, k);
             while m != 0 {
-                dst.add(m.trailing_zeros() as usize).write(read(i));
+                dst.add(m.trailing_zeros() as usize)
+                    .write_unaligned(read(i));
                 i += 1;
                 m &= m - 1;
             }
@@ -139,14 +187,15 @@ unsafe fn scatter_word<T: Copy + Default>(
                 for j in 0..8 {
                     let bit = (byte >> j) & 1 != 0;
                     let v = read(i);
-                    dst.add(8 * c + j).write(if bit { v } else { T::default() });
+                    dst.add(8 * c + j)
+                        .write_unaligned(if bit { v } else { default });
                     i += bit as usize;
                 }
             }
             for j in width / 8 * 8..width {
                 let bit = (word >> j) & 1 != 0;
                 let v = read(i);
-                dst.add(j).write(if bit { v } else { T::default() });
+                dst.add(j).write_unaligned(if bit { v } else { default });
                 i += bit as usize;
             }
         } else {
@@ -156,7 +205,7 @@ unsafe fn scatter_word<T: Copy + Default>(
             for j in 0..width {
                 let bit = (word >> j) & 1 != 0;
                 let v = read(i.min(last));
-                dst.add(j).write(if bit { v } else { T::default() });
+                dst.add(j).write_unaligned(if bit { v } else { default });
                 i += bit as usize;
             }
         }
@@ -743,6 +792,103 @@ unsafe fn spread_offsets_word_back<O: Copy>(
         }
     }
     first
+}
+
+/// Scatters 16-byte values with a zero default using baseline SSE2 `__m128i`
+/// loads, masks, and stores so LLVM does not split `u128` into two 64-bit GPR
+/// copies on `x86_64`.
+///
+/// # Safety
+///
+/// `dst` must be writable for `validity.len()` 16-byte slots, and `read(k)`
+/// must be valid for every `k < validity.valid_count()`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn scatter_u128_zero(
+    validity: &Mask<'_>,
+    dst: *mut u128,
+    read: impl Fn(usize) -> core::arch::x86_64::__m128i,
+) {
+    use core::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_set1_epi32, _mm_setzero_si128, _mm_storeu_si128,
+    };
+
+    let dst = dst.cast::<__m128i>();
+    // SAFETY: SSE2 is part of the baseline `x86_64` target.
+    let zero = unsafe { _mm_setzero_si128() };
+    let chunks = chunks(validity);
+    let valid = validity.valid_count();
+    let mut k = 0usize;
+    for (w, word) in chunks.iter().enumerate() {
+        let out = dst.wrapping_add(64 * w);
+        let ones = word.count_ones() as usize;
+        // SAFETY: `out` is writable for 64 16-byte slots within `dst`, and
+        // `k + ones <= valid`.
+        unsafe {
+            if ones == 64 {
+                for j in 0..64 {
+                    _mm_storeu_si128(out.add(j), read(k + j));
+                }
+            } else if ones == 0 {
+                for j in 0..64 {
+                    _mm_storeu_si128(out.add(j), zero);
+                }
+            } else if ones <= SPARSE_WORD as usize {
+                for j in 0..64 {
+                    _mm_storeu_si128(out.add(j), zero);
+                }
+                let (mut m, mut i) = (word, k);
+                while m != 0 {
+                    _mm_storeu_si128(out.add(m.trailing_zeros() as usize), read(i));
+                    i += 1;
+                    m &= m - 1;
+                }
+            } else if k + ones < valid {
+                let mut i = k;
+                for c in 0..8 {
+                    let byte = word >> (8 * c);
+                    for j in 0..8 {
+                        let bit = (byte >> j) & 1;
+                        let v = read(i);
+                        let mask = _mm_set1_epi32((bit as i32).wrapping_neg());
+                        _mm_storeu_si128(out.add(8 * c + j), _mm_and_si128(v, mask));
+                        i += bit as usize;
+                    }
+                }
+            } else {
+                let (last, mut i) = (valid - 1, k);
+                for j in 0..64 {
+                    let bit = (word >> j) & 1;
+                    let v = read(i.min(last));
+                    let mask = _mm_set1_epi32((bit as i32).wrapping_neg());
+                    _mm_storeu_si128(out.add(j), _mm_and_si128(v, mask));
+                    i += bit as usize;
+                }
+            }
+        }
+        k += ones;
+    }
+    let rem = chunks.remainder_len();
+    if rem > 0 {
+        let mut word = chunks.remainder_bits();
+        let base = 64 * chunks.chunk_len();
+        for j in 0..rem {
+            let bit = (word & 1) != 0;
+            word >>= 1;
+            // SAFETY: `base + j < validity.len()` and `k < valid` when `bit`.
+            unsafe {
+                let v = if bit {
+                    let v = read(k);
+                    k += 1;
+                    v
+                } else {
+                    zero
+                };
+                _mm_storeu_si128(dst.add(base + j), v);
+            }
+        }
+    }
+    debug_assert_eq!(k, valid);
 }
 
 #[cfg(test)]
