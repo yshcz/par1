@@ -24,10 +24,11 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use par1_format::metadata::{
-    MetadataOptions, ParquetMetaData as Par1Metadata, column_index_range, decode_file_metadata,
-    decode_footer, decode_leaf_column_index, decode_offset_index, decode_page_indexes,
-    offset_index_range,
+    ColumnChunkSkipper, MetadataOptions, ParquetMetaData as Par1Metadata, column_index_range,
+    decode_file_metadata, decode_file_summary, decode_footer, decode_leaf_column_index,
+    decode_offset_index, decode_page_indexes, offset_index_range,
 };
+use par1_format::thrift::{Decoder, ElementType, FieldType};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{CompressionCodec, Encoding, PageType, Type as PhysicalType};
 use parquet::file::metadata::{
@@ -270,7 +271,7 @@ fn assert_parity(name: &str, old: &ParquetMetaData, new: &Par1Metadata) {
         "{name}: columns"
     );
     let mut sum = (0i64, 0i64, 0i64, 0i64, 0usize, 0usize, 0usize, 0usize);
-    for (org, nrg) in old.row_groups().iter().zip(new.row_groups()) {
+    for (org, nrg) in old.row_groups().iter().zip(new.row_groups().iter()) {
         assert_eq!(org.num_rows(), nrg.num_rows(), "{name}: rg num_rows");
         for (oc, nc) in org.columns().iter().zip(nrg.columns()) {
             sum.0 = sum.0.wrapping_add(oc.num_values());
@@ -369,6 +370,85 @@ fn bench_decode_variants(c: &mut Criterion, prefix: &str, buf: &[u8]) {
         &full.with_column_stats_policy(ParquetStatisticsPolicy::SkipAll),
         Some(&MetadataOptions::new().with_skip_statistics(true)),
     );
+}
+
+fn row_groups_slice(buf: &[u8]) -> &[u8] {
+    let mut r = Decoder::new(buf);
+    let mut last = 0;
+    while let Some(f) = r.next_field(&mut last).unwrap() {
+        if f.id == 4 && f.ty == FieldType::List {
+            let start = buf.len() - r.remaining();
+            r.skip(f.ty).unwrap();
+            let end = buf.len() - r.remaining();
+            return &buf[start..end];
+        }
+        r.skip(f.ty).unwrap();
+    }
+    panic!("missing FileMetaData.row_groups field");
+}
+
+fn bench_skip_wide(c: &mut Criterion, name: &str, buf: &[u8]) {
+    let rg_bytes = row_groups_slice(buf);
+    let skip_generic = |bytes: &[u8]| {
+        let mut r = Decoder::new(bytes);
+        let len = r
+            .list_header()
+            .unwrap()
+            .expect(ElementType::Struct)
+            .unwrap();
+        for _ in 0..len {
+            r.skip(FieldType::Struct).unwrap();
+        }
+        (len, r.remaining())
+    };
+    let expected = skip_generic(rg_bytes);
+    assert_eq!(expected.1, 0, "{name}: trailing row_groups bytes");
+    {
+        let mut r = Decoder::new(rg_bytes);
+        let len = ColumnChunkSkipper::straight_only()
+            .skip_row_groups(&mut r)
+            .unwrap();
+        assert_eq!((len, r.remaining()), expected, "{name}: straight parity");
+    }
+    {
+        let mut r = Decoder::new(rg_bytes);
+        let len = ColumnChunkSkipper::new().skip_row_groups(&mut r).unwrap();
+        assert_eq!((len, r.remaining()), expected, "{name}: adaptive parity");
+    }
+    let summary = decode_file_summary(buf).unwrap();
+    assert_eq!(
+        summary.num_row_groups(),
+        expected.0,
+        "{name}: summary parity"
+    );
+
+    let mut g = c.benchmark_group(name);
+    g.throughput(Throughput::Bytes(rg_bytes.len() as u64));
+    g.bench_function("generic", |b| b.iter(|| black_box(skip_generic(rg_bytes))));
+    g.bench_function("straight", |b| {
+        b.iter(|| {
+            let mut r = Decoder::new(rg_bytes);
+            let n = ColumnChunkSkipper::straight_only()
+                .skip_row_groups(&mut r)
+                .unwrap();
+            black_box((n, r.remaining()))
+        });
+    });
+    g.bench_function("adaptive", |b| {
+        b.iter(|| {
+            let mut r = Decoder::new(rg_bytes);
+            let n = ColumnChunkSkipper::new().skip_row_groups(&mut r).unwrap();
+            black_box((n, r.remaining()))
+        });
+    });
+    g.finish();
+
+    let mut gs = c.benchmark_group(format!("{name}_summary"));
+    gs.throughput(Throughput::Bytes(buf.len() as u64));
+    gs.bench_function("new", |b| {
+        b.iter(|| black_box(decode_file_summary(buf).unwrap()));
+    });
+    gs.finish();
 }
 
 fn bench(c: &mut Criterion) {
@@ -475,6 +555,7 @@ fn bench(c: &mut Criterion) {
     let wide = encoded_meta(cols, rgs, false, false, true);
     eprintln!("wide {cols} cols x {rgs} rgs: {}B", wide.len());
     bench_decode_variants(c, "wide_decode_", &wide);
+    bench_skip_wide(c, "wide_skip", &wide);
 
     let wide_no_path = encoded_meta(cols, rgs, false, false, false);
     bench_decode(
@@ -484,6 +565,7 @@ fn bench(c: &mut Criterion) {
         &full,
         Some(&MetadataOptions::new()),
     );
+    bench_skip_wide(c, "wide_skip_no_path", &wide_no_path);
 
     let wide_size = encoded_meta(cols, rgs, true, true, true);
     bench_decode(
@@ -493,6 +575,7 @@ fn bench(c: &mut Criterion) {
         &full,
         Some(&MetadataOptions::new()),
     );
+    bench_skip_wide(c, "wide_skip_size_stats", &wide_size);
     bench_decode(
         c,
         "wide_decode_size_stats_mask",
