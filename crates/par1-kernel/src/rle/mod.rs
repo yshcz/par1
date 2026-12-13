@@ -46,33 +46,20 @@ pub fn max_encoded_len(num_values: usize, bit_width: u8) -> usize {
 ///
 /// Values must fit in `bit_width` bits.
 pub fn encode_hybrid(values: &[u32], bit_width: u8, out: &mut Vec<u8>) -> Result<()> {
-    macro_rules! dispatch {
-        ($($w:literal)*) => {
-            match bit_width {
-                $($w => encode_into::<$w>(values, out),)*
-                _ => {
-                    return Err(ParquetError::General(format!(
-                        "invalid RLE bit width {bit_width}"
-                    )))
-                }
-            }
-        };
+    if bit_width > 32 {
+        return Err(ParquetError::General(format!(
+            "invalid RLE bit width {bit_width}"
+        )));
     }
-
     debug_assert!(
         bit_width >= 32 || values.iter().all(|&v| v >> bit_width == 0),
         "value exceeds bit width {bit_width}"
     );
-    dispatch!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32);
-
-    Ok(())
-}
-
-fn encode_into<const W: usize>(values: &[u32], out: &mut Vec<u8>) {
     let start = out.len();
-    out.resize(start + max_encoded_len(values.len(), W as u8), 0);
-    let written = encode::<W>(values, &mut out[start..]);
+    out.resize(start + max_encoded_len(values.len(), bit_width), 0);
+    let written = encode(values, usize::from(bit_width), &mut out[start..]);
     out.truncate(start + written);
+    Ok(())
 }
 
 #[inline(always)]
@@ -85,7 +72,7 @@ fn all_eq(g: &[u32; 8], v: u32) -> bool {
     g.iter().fold(0, |acc, &x| acc | (x ^ v)) == 0
 }
 
-fn encode<const W: usize>(values: &[u32], out: &mut [u8]) -> usize {
+fn encode(values: &[u32], bit_width: usize, out: &mut [u8]) -> usize {
     let n = values.len();
     let mut o = 0;
     let mut i = 0;
@@ -102,7 +89,7 @@ fn encode<const W: usize>(values: &[u32], out: &mut [u8]) -> usize {
                 j += 1;
             }
 
-            o += put_rle::<W>(&mut out[o..], j - i, v);
+            o += put_rle(bit_width, &mut out[o..], j - i, v);
             i = j;
             continue;
         }
@@ -122,33 +109,32 @@ fn encode<const W: usize>(values: &[u32], out: &mut [u8]) -> usize {
             i = n;
         }
 
-        o += put_bit_packed::<W>(&mut out[o..], &values[run_start..i], groups);
+        o += put_bit_packed(bit_width, &mut out[o..], &values[run_start..i], groups);
     }
 
     if i < n {
         let v = values[i];
 
         if values[i..].iter().all(|&x| x == v) {
-            o += put_rle::<W>(&mut out[o..], n - i, v);
+            o += put_rle(bit_width, &mut out[o..], n - i, v);
         } else {
-            o += put_bit_packed::<W>(&mut out[o..], &values[i..], 1);
+            o += put_bit_packed(bit_width, &mut out[o..], &values[i..], 1);
         }
     }
 
     o
 }
 
-#[inline(always)]
-fn put_bit_packed<const W: usize>(out: &mut [u8], values: &[u32], groups: usize) -> usize {
+fn put_bit_packed(bit_width: usize, out: &mut [u8], values: &[u32], groups: usize) -> usize {
     debug_assert_eq!(values.len().div_ceil(8), groups);
     out[0] = ((groups << 1) | 1) as u8;
-    let bytes = groups * W;
-    bitpack::pack::<W>(values, &mut out[1..1 + bytes]);
+    let bytes = groups * bit_width;
+    bitpack::pack_values(bit_width as u8, values, &mut out[1..1 + bytes]);
     1 + bytes
 }
 
-fn put_rle<const W: usize>(out: &mut [u8], mut count: usize, v: u32) -> usize {
-    let value_bytes = W.div_ceil(8);
+fn put_rle(bit_width: usize, out: &mut [u8], mut count: usize, v: u32) -> usize {
+    let value_bytes = bit_width.div_ceil(8);
     let mut o = 0;
     while count > 0 {
         let run = count.min(MAX_RUN);
@@ -174,33 +160,20 @@ fn put_rle<const W: usize>(out: &mut [u8], mut count: usize, v: u32) -> usize {
 ///
 /// Levels must fit in `bit_width` bits.
 pub fn encode_levels(levels: &[u8], bit_width: u8, out: &mut Vec<u8>) -> Result<()> {
-    macro_rules! dispatch {
-        ($($w:literal)*) => {
-            match bit_width {
-                $($w => encode_levels_into::<$w>(levels, out),)*
-                _ => {
-                    return Err(ParquetError::General(format!(
-                        "invalid level bit width {bit_width}"
-                    )))
-                }
-            }
-        };
+    if !(1..=8).contains(&bit_width) {
+        return Err(ParquetError::General(format!(
+            "invalid level bit width {bit_width}"
+        )));
     }
-
     debug_assert!(
         bit_width >= 8 || levels.iter().all(|&v| v >> bit_width == 0),
         "level exceeds bit width {bit_width}"
     );
-    dispatch!(1 2 3 4 5 6 7 8);
-
-    Ok(())
-}
-
-fn encode_levels_into<const W: usize>(levels: &[u8], out: &mut Vec<u8>) {
     let start = out.len();
-    out.resize(start + max_encoded_len(levels.len(), W as u8), 0);
-    let written = encode_u8::<W>(levels, &mut out[start..]);
+    out.resize(start + max_encoded_len(levels.len(), bit_width), 0);
+    let written = encode_u8(levels, usize::from(bit_width), &mut out[start..]);
     out.truncate(start + written);
+    Ok(())
 }
 
 const BYTES_ONES: u64 = 0x0101_0101_0101_0101;
@@ -220,8 +193,35 @@ fn pack8<const W: usize>(g: u64) -> u64 {
     acc
 }
 
+/// Packs `values` (padded with zeros to the next group of 8) at `bit_width`
+/// (`1..=8`) bits per byte into `out`, returning the number of bytes written.
+fn pack_u8_run(bit_width: usize, values: &[u8], out: &mut [u8]) -> usize {
+    let (full, tail) = values.as_chunks::<8>();
+    let mut o = 0usize;
+    bitpack::with_bit_width!(
+        bit_width as u8,
+        [1 2 3 4 5 6 7 8],
+        W => {
+            for c in full {
+                let packed = pack8::<W>(u64::from_le_bytes(*c));
+                out[o..o + W].copy_from_slice(&packed.to_le_bytes()[..W]);
+                o += W;
+            }
+            if !tail.is_empty() {
+                let mut last = [0u8; 8];
+                last[..tail.len()].copy_from_slice(tail);
+                let packed = pack8::<W>(u64::from_le_bytes(last));
+                out[o..o + W].copy_from_slice(&packed.to_le_bytes()[..W]);
+                o += W;
+            }
+        },
+        _ => unreachable!("level bit width {bit_width}")
+    );
+    o
+}
+
 /// [`encode`] for `u8` values of at most 8 bits.
-fn encode_u8<const W: usize>(values: &[u8], out: &mut [u8]) -> usize {
+fn encode_u8(values: &[u8], bit_width: usize, out: &mut [u8]) -> usize {
     let n = values.len();
     let mut o = 0;
     let mut i = 0;
@@ -239,53 +239,43 @@ fn encode_u8<const W: usize>(values: &[u8], out: &mut [u8]) -> usize {
                 j += 1;
             }
 
-            o += put_rle::<W>(&mut out[o..], j - i, u32::from(v));
+            o += put_rle(bit_width, &mut out[o..], j - i, u32::from(v));
             i = j;
             continue;
         }
 
-        let header = o;
-        o += 1;
-        let mut groups = 0;
+        let run_start = i;
+        let mut groups = 1;
+        i += 8;
         while groups < MAX_GROUPS && n - i >= 8 {
             let g = group_u8(values, i);
-
-            if groups > 0 && g == u64::from(values[i]) * BYTES_ONES {
+            if g == u64::from(values[i]) * BYTES_ONES {
                 break;
             }
-
-            out[o..o + W].copy_from_slice(&pack8::<W>(g).to_le_bytes()[..W]);
-            o += W;
             groups += 1;
             i += 8;
         }
 
         if groups < MAX_GROUPS && n - i < 8 && i < n {
             // The trailing partial group joins this run, padded
-            let mut last = [0u8; 8];
-            last[..n - i].copy_from_slice(&values[i..]);
-            let packed = pack8::<W>(u64::from_le_bytes(last));
-            out[o..o + W].copy_from_slice(&packed.to_le_bytes()[..W]);
-            o += W;
             groups += 1;
             i = n;
         }
 
-        out[header] = ((groups << 1) | 1) as u8;
+        out[o] = ((groups << 1) | 1) as u8;
+        o += 1;
+        o += pack_u8_run(bit_width, &values[run_start..i], &mut out[o..]);
     }
 
     if i < n {
         let v = values[i];
 
         if values[i..].iter().all(|&x| x == v) {
-            o += put_rle::<W>(&mut out[o..], n - i, u32::from(v));
+            o += put_rle(bit_width, &mut out[o..], n - i, u32::from(v));
         } else {
-            let mut last = [0u8; 8];
-            last[..n - i].copy_from_slice(&values[i..]);
             out[o] = 0b11;
-            let packed = pack8::<W>(u64::from_le_bytes(last));
-            out[o + 1..o + 1 + W].copy_from_slice(&packed.to_le_bytes()[..W]);
-            o += 1 + W;
+            o += 1;
+            o += pack_u8_run(bit_width, &values[i..], &mut out[o..]);
         }
     }
 

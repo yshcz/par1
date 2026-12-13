@@ -9,7 +9,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::thrift::{encode_varint, varint_len};
 
-use crate::bitpack::pack32;
+use crate::bitpack::pack_chunks;
 use crate::zigzag;
 
 mod sealed {
@@ -388,92 +388,85 @@ impl<T: DeltaInt> DeltaBitPackEncoder<T> {
     }
 }
 
-/// Expands `$body` once for each `$i` in `0..32`, so that every index is a constant.
-macro_rules! unroll32 {
-    ($i:ident => $body:block) => {
-        unroll32!(@ $i $body; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
-    };
-    (@ $i:ident $body:block; $($n:literal)*) => {
-        $({
-            let $i: usize = $n;
-            $body
-        })*
-    };
-}
-
-/// Packs 32 values of `W` (> 32) bits each into the first `4 * W` bytes of `out`.
-///
-/// Every shift and offset is a constant, and one accumulator carries the
-/// bits of the word being filled, which keeps this in registers.
-#[inline(always)]
-fn pack32_u64<const W: usize>(input: &[u64; 32], out: &mut [u8]) {
-    let out = &mut out[..4 * W];
-    let mut acc = 0u64;
-    unroll32!(i => {
-        let bit = i * W;
-        let (w, s) = (bit / 64, bit % 64);
-        acc |= input[i] << s;
-
-        if s + W >= 64 {
-            out[8 * w..8 * w + 8].copy_from_slice(&acc.to_le_bytes());
-            acc = if s + W > 64 { input[i] >> (64 - s) } else { 0 };
+/// Packs 32 values of `w` (`33..=63`) bits each into the first `4 * w` bytes
+/// of `out`, LSB first.
+fn pack32_u64_dyn(w: usize, input: &[u64; 32], out: &mut [u8]) {
+    debug_assert!((33..=63).contains(&w));
+    let out = &mut out[..4 * w];
+    let mut acc = 0u128;
+    let mut bits = 0u32;
+    let mut o = 0usize;
+    for &v in input {
+        acc |= u128::from(v) << bits;
+        bits += w as u32;
+        if bits >= 64 {
+            out[o..o + 8].copy_from_slice(&(acc as u64).to_le_bytes());
+            acc >>= 64;
+            bits -= 64;
+            o += 8;
         }
-    });
-
-    if W % 2 == 1 {
-        // The last word holds the 32 bits of the last values
-        out[4 * W - 4..].copy_from_slice(&(acc as u32).to_le_bytes());
+    }
+    if bits > 0 {
+        debug_assert_eq!(bits, 32);
+        out[o..o + 4].copy_from_slice(&(acc as u32).to_le_bytes());
     }
 }
 
-#[inline(always)]
-fn pack_i32<const W: usize>(deltas: &[i32], min: i32, out: &mut [u8]) {
-    pack_narrow::<i32, W>(deltas, out, |d| d.wrapping_sub(min) as u32)
-}
-
-/// For deltas minus `min` of at most 32 bits.
-#[inline(always)]
-fn pack_i64_narrow<const W: usize>(deltas: &[i64], min: i64, out: &mut [u8]) {
-    pack_narrow::<i64, W>(deltas, out, |d| d.wrapping_sub(min) as u32)
-}
-
-/// Packs `sub(d)` of `deltas` into `out`, whose 32-value groups past the
-/// deltas are already zero.
-#[inline(always)]
-fn pack_narrow<D: Copy, const W: usize>(deltas: &[D], out: &mut [u8], sub: impl Fn(D) -> u32) {
+/// Stages `sub(d)` of `deltas` into stack 32-value chunks and packs them with
+/// the shared runtime-width [`pack_chunks`] kernel (`width` in `1..=32`).
+fn pack_narrow<D: Copy>(deltas: &[D], width: u32, out: &mut [u8], sub: impl Fn(D) -> u32) {
+    const STAGE: usize = 4;
+    let w = width as usize;
+    let mut staged = [[0u32; 32]; STAGE];
+    let mut o = 0usize;
     let (chunks, rest) = deltas.as_chunks::<32>();
-    let mut o = 0;
-    for c in chunks {
-        let buf: [u32; 32] = std::array::from_fn(|j| sub(c[j]));
-        pack32::<W>(&buf, &mut out[o..]);
-        o += 4 * W;
-    }
-
-    if !rest.is_empty() {
-        let mut buf = [0u32; 32];
-        for (b, &d) in buf.iter_mut().zip(rest) {
-            *b = sub(d);
+    for batch in chunks.chunks(STAGE) {
+        for (slot, c) in staged.iter_mut().zip(batch) {
+            for (dst, &d) in slot.iter_mut().zip(c) {
+                *dst = sub(d);
+            }
         }
-        pack32::<W>(&buf, &mut out[o..]);
+        let bytes = batch.len() * 4 * w;
+        pack_chunks(width as u8, &staged[..batch.len()], &mut out[o..o + bytes]);
+        o += bytes;
+    }
+    if !rest.is_empty() {
+        let mut last = [0u32; 32];
+        for (dst, &d) in last.iter_mut().zip(rest) {
+            *dst = sub(d);
+        }
+        pack_chunks(
+            width as u8,
+            std::slice::from_ref(&last),
+            &mut out[o..o + 4 * w],
+        );
     }
 }
 
-#[inline(always)]
-fn pack_wide<const W: usize>(deltas: &[i64], min: i64, out: &mut [u8]) {
-    let (chunks, rest) = deltas.as_chunks::<32>();
-    let mut o = 0;
-    for c in chunks {
-        let buf: [u64; 32] = std::array::from_fn(|j| c[j].wrapping_sub(min) as u64);
-        pack32_u64::<W>(&buf, &mut out[o..]);
-        o += 4 * W;
-    }
-
-    if !rest.is_empty() {
-        let mut buf = [0u64; 32];
-        for (b, &d) in buf.iter_mut().zip(rest) {
-            *b = d.wrapping_sub(min) as u64;
+fn pack_wide(deltas: &[i64], min: i64, width: u32, out: &mut [u8]) {
+    let w = width as usize;
+    if w == 64 {
+        for (dst, &d) in out.as_chunks_mut::<8>().0.iter_mut().zip(deltas) {
+            *dst = (d.wrapping_sub(min) as u64).to_le_bytes();
         }
-        pack32_u64::<W>(&buf, &mut out[o..]);
+        return;
+    }
+    let (chunks, rest) = deltas.as_chunks::<32>();
+    let mut o = 0usize;
+    let mut buf = [0u64; 32];
+    for c in chunks {
+        for (dst, &d) in buf.iter_mut().zip(c) {
+            *dst = d.wrapping_sub(min) as u64;
+        }
+        pack32_u64_dyn(w, &buf, &mut out[o..]);
+        o += 4 * w;
+    }
+    if !rest.is_empty() {
+        buf = [0u64; 32];
+        for (dst, &d) in buf.iter_mut().zip(rest) {
+            *dst = d.wrapping_sub(min) as u64;
+        }
+        pack32_u64_dyn(w, &buf, &mut out[o..]);
     }
 }
 
@@ -483,16 +476,6 @@ fn miniblock_bytes(out: &mut Vec<u8>, width: u32, miniblock: usize) -> &mut [u8]
     let at = out.len();
     out.resize(at + miniblock * width as usize / 8, 0);
     &mut out[at..]
-}
-
-macro_rules! dispatch {
-    ($width:expr, $f:ident($deltas:expr, $min:expr, $out:expr); $($w:literal)*) => {
-        match $width {
-            0 => {}
-            $($w => $f::<$w>($deltas, $min, $out),)*
-            w => unreachable!("bit width {w}"),
-        }
-    };
 }
 
 impl DeltaInt for i32 {
@@ -520,9 +503,11 @@ impl DeltaInt for i32 {
 
     #[inline]
     fn pack(deltas: &[Self], min: Self, width: u32, miniblock: usize, out: &mut Vec<u8>) {
+        if width == 0 {
+            return;
+        }
         let out = miniblock_bytes(out, width, miniblock);
-        dispatch!(width, pack_i32(deltas, min, out);
-            1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32);
+        pack_narrow(deltas, width, out, |d| d.wrapping_sub(min) as u32);
     }
 }
 
@@ -551,14 +536,14 @@ impl DeltaInt for i64 {
 
     #[inline]
     fn pack(deltas: &[Self], min: Self, width: u32, miniblock: usize, out: &mut Vec<u8>) {
+        if width == 0 {
+            return;
+        }
         let out = miniblock_bytes(out, width, miniblock);
-
         if width <= 32 {
-            dispatch!(width, pack_i64_narrow(deltas, min, out);
-                1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32);
+            pack_narrow(deltas, width, out, |d| d.wrapping_sub(min) as u32);
         } else {
-            dispatch!(width, pack_wide(deltas, min, out);
-                33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64);
+            pack_wide(deltas, min, width, out);
         }
     }
 }
