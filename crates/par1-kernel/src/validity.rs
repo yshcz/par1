@@ -14,7 +14,7 @@ pub use par1_ir::mask::{prefix_with_values, valid_runs};
 ///
 /// Panics if the mask length differs from the number of values or its valid
 /// count does not match the bits.
-#[inline(always)]
+#[inline]
 pub fn compact_into<T: Copy, O: Copy>(
     values: &[T],
     mask: Option<Mask<'_>>,
@@ -68,19 +68,102 @@ pub(crate) fn compact_u32_word(w: u64, src: &[u32; 64], dst: &mut [u32]) -> usiz
 /// Appends the values selected by `mask` in order, without converting them.
 /// The mask must have one bit per value in `values`.
 #[inline]
-pub fn compact_copy_into<T: Copy>(values: &[T], mask: &BitChunks<'_>, out: &mut Vec<T>) {
+pub fn compact_copy_into<T: Copy + 'static>(values: &[T], mask: &BitChunks<'_>, out: &mut Vec<T>) {
     assert_eq!(values.len(), mask.chunk_len() * 64 + mask.remainder_len());
     let selected = count_set_bits(mask);
     out.reserve(selected);
     let spare = out.spare_capacity_mut();
-    let dst = spare.as_mut_ptr().cast::<T>();
-    // SAFETY: `mask` covers exactly `values`, with `selected` set bits;
-    // `spare` is writable for at least `selected` values and does not alias
-    // `values`. The identity mapping preserves the representation of `T`.
-    let written = unsafe { compact::<T, T, true>(mask, spare.len(), values, dst, |v| v) };
+    let writable = spare.len();
+    let dst = spare.as_mut_ptr();
+    let written = if crate::dict::gather::is_erased_pod::<T>()
+        && align_of::<T>() == size_of::<T>()
+        && matches!(size_of::<T>(), 1 | 2 | 4 | 8 | 16)
+    {
+        // SAFETY: `is_erased_pod::<T>()` guarantees padding-free layout,
+        // `align == size` matches the target unsigned integer, and `dst` has
+        // `writable >= selected` disjoint slots.
+        unsafe {
+            compact_copy_width(
+                size_of::<T>(),
+                values.as_ptr().cast::<u8>(),
+                values.len(),
+                mask,
+                writable,
+                dst.cast::<u8>(),
+            )
+        }
+    } else {
+        // SAFETY: `mask` covers `values` with `selected <= writable` set bits.
+        unsafe { compact::<T, T, true>(mask, writable, values, dst.cast::<T>(), |v| v) }
+    };
     debug_assert_eq!(written, selected);
     // SAFETY: `compact` initialized the `written` values after the length.
     unsafe { out.set_len(out.len() + written) };
+}
+
+/// Compacts `len` tightly packed elements of byte width `width` (`1`, `2`, `4`,
+/// `8`, or `16`) selected by `mask` from `src` into `dst`, returning the number
+/// of elements written.
+///
+/// # Safety
+///
+/// - `width` must be one of `1`, `2`, `4`, `8`, or `16`.
+/// - `src` and `dst` must be non-overlapping and aligned to `width`.
+/// - `src` must be valid for reads of `len * width` initialized bytes and match
+///   the logical bit length of `mask`.
+/// - `dst` must be valid for writes of `writable * width` bytes, where
+///   `writable` is at least the number of set bits in `mask`.
+#[inline(never)]
+pub unsafe fn compact_copy_width(
+    width: usize,
+    src: *const u8,
+    len: usize,
+    mask: &BitChunks<'_>,
+    writable: usize,
+    dst: *mut u8,
+) -> usize {
+    // SAFETY: caller verified `src` and `dst` are aligned to `width`, disjoint,
+    // cover `len` / `writable` initialized/writable slots, and `width` is in `{1,2,4,8,16}`.
+    unsafe {
+        match width {
+            1 => compact::<u8, u8, true>(
+                mask,
+                writable,
+                std::slice::from_raw_parts(src, len),
+                dst,
+                |v| v,
+            ),
+            2 => compact::<u16, u16, true>(
+                mask,
+                writable,
+                std::slice::from_raw_parts(src.cast(), len),
+                dst.cast(),
+                |v| v,
+            ),
+            4 => compact::<u32, u32, true>(
+                mask,
+                writable,
+                std::slice::from_raw_parts(src.cast(), len),
+                dst.cast(),
+                |v| v,
+            ),
+            8 => compact::<u64, u64, true>(
+                mask,
+                writable,
+                std::slice::from_raw_parts(src.cast(), len),
+                dst.cast(),
+                |v| v,
+            ),
+            16 => compact::<u128, u128, true>(
+                mask,
+                writable,
+                std::slice::from_raw_parts(src.cast(), len),
+                dst.cast(),
+                |v| v,
+            ),
+            _ => unreachable!("unsupported compact width {width}"),
+        }
+    }
 }
 
 /// Compresses the bits of `src` at positions where `mask` is `1` into the low
@@ -221,7 +304,7 @@ fn allow_simd() -> bool {
 /// for `writable` values without overlapping `src`. With `COPY`, the bytes of
 /// `f(v)` are those of `v`. If `writable` is smaller than the number of set
 /// bits, this function panics before writing out of bounds.
-#[inline(always)]
+#[inline]
 pub(crate) unsafe fn compact<T: Copy, O: Copy, const COPY: bool>(
     chunks: &BitChunks<'_>,
     writable: usize,
@@ -237,8 +320,24 @@ pub(crate) unsafe fn compact<T: Copy, O: Copy, const COPY: bool>(
         && avx2::available()
     {
         // SAFETY: the CPU has the features, `size_of::<T>()` is 4 or 8, and
-        // with `COPY` the bytes of `f(v)`, of the size of `T`, are those of `v`
-        return unsafe { avx2::compact(chunks, writable, src, dst.cast::<T>()) };
+        // with `COPY` the bytes of `f(v)` match those of `v`; `compact4`/
+        // `compact8` use unaligned byte-array loads/stores.
+        return unsafe {
+            match size_of::<T>() {
+                4 => avx2::compact4(
+                    chunks,
+                    writable,
+                    std::slice::from_raw_parts(src.as_ptr().cast::<[u8; 4]>(), src.len()),
+                    dst.cast::<[u8; 4]>(),
+                ),
+                _ => avx2::compact8(
+                    chunks,
+                    writable,
+                    std::slice::from_raw_parts(src.as_ptr().cast::<[u8; 8]>(), src.len()),
+                    dst.cast::<[u8; 8]>(),
+                ),
+            }
+        };
     }
 
     let (words, tail) = src.as_chunks::<64>();
@@ -439,11 +538,13 @@ mod neon {
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use std::arch::x86_64::{__m256i, _mm256_permutevar8x32_epi32};
+    use std::arch::x86_64::{
+        __m256i, _mm_loadl_epi64, _mm256_cvtepu8_epi32, _mm256_permutevar8x32_epi32,
+    };
 
     use par1_ir::bit::BitChunks;
 
-    use super::{SPARSE_WORD, compact_exact};
+    use super::{SET_BITS, SPARSE_WORD, compact_exact};
 
     /// A `vpermd` index vector.
     #[repr(C, align(32))]
@@ -475,13 +576,34 @@ mod avx2 {
         Lanes(table)
     }
 
-    static LANES_4: Lanes<256> = lanes(1);
     static LANES_8: Lanes<16> = lanes(2);
 
     /// Whether the CPU has the features of [`compact`].
     #[inline]
     pub(super) fn available() -> bool {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("popcnt")
+    }
+
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) unsafe fn compact4(
+        chunks: &BitChunks<'_>,
+        writable: usize,
+        src: &[[u8; 4]],
+        dst: *mut [u8; 4],
+    ) -> usize {
+        // SAFETY: forwarded from caller.
+        unsafe { compact(chunks, writable, src, dst) }
+    }
+
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) unsafe fn compact8(
+        chunks: &BitChunks<'_>,
+        writable: usize,
+        src: &[[u8; 8]],
+        dst: *mut [u8; 8],
+    ) -> usize {
+        // SAFETY: forwarded from caller.
+        unsafe { compact(chunks, writable, src, dst) }
     }
 
     /// [`super::compact`] of 4- or 8-byte values that are copied as they are,
@@ -562,10 +684,7 @@ mod avx2 {
         }
 
         let (src, dst) = (rows.as_ptr().cast::<u8>(), dst.cast::<u8>());
-        let (bits, table) = match size_of::<T>() {
-            4 => (8, &LANES_4.0[..]),
-            _ => (4, &LANES_8.0[..]),
-        };
+        let bits = if size_of::<T>() == 4 { 8 } else { 4 };
 
         // Each 32 bytes write their selected values first, which the next
         // 32 bytes overwrite from the end of the selected ones on.
@@ -574,11 +693,15 @@ mod avx2 {
             let m = (w >> (bits * i)) as usize & ((1 << bits) - 1);
             // SAFETY: the 32 bytes read are within the 64 values of `rows`;
             // the 32 written start at byte `at`, at most `32 * i`, so lie
-            // within the 64 values at `dst`; `table` has `1 << bits` aligned
-            // rows
+            // within the 64 values at `dst`; `SET_BITS` has 256 entries and
+            // `LANES_8` has 16 aligned rows.
             unsafe {
                 let v = src.add(32 * i).cast::<__m256i>().read_unaligned();
-                let lanes = std::ptr::from_ref(&table[m]).cast::<__m256i>().read();
+                let lanes = if size_of::<T>() == 4 {
+                    _mm256_cvtepu8_epi32(_mm_loadl_epi64(std::ptr::from_ref(&SET_BITS[m]).cast()))
+                } else {
+                    std::ptr::from_ref(&LANES_8.0[m]).cast::<__m256i>().read()
+                };
                 let packed = _mm256_permutevar8x32_epi32(v, lanes);
                 dst.add(at).cast::<__m256i>().write_unaligned(packed);
             }
