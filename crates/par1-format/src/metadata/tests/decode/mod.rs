@@ -5,6 +5,7 @@
 //! not see each other) measures the peak allocation of every decode of
 //! malformed input.
 
+mod diff;
 mod malformed;
 mod parquet_files;
 mod quirks;
