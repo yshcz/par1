@@ -865,7 +865,7 @@ pub(crate) struct Whole32<'a> {
     pub(crate) groups: usize,
     pub(crate) tail_offset: usize,
     /// The bytes from the first group on.
-    src: &'a [u8],
+    pub(crate) src: &'a [u8],
 }
 
 impl<'a> Whole32<'a> {
@@ -896,19 +896,6 @@ impl<'a> Whole32<'a> {
             tail_offset: pos.saturating_add(32 * groups),
             src,
         }
-    }
-
-    /// The split of the values `offset..offset + n` of `data`, at a bit width
-    /// `W` of 1 to 32 (at 0, no group).
-    #[inline(always)]
-    pub(crate) fn new<const W: usize>(data: &'a [u8], offset: usize, n: usize) -> Self {
-        Self::new_dyn(W, data, offset, n)
-    }
-
-    /// The `4 * W` bytes of each whole group, `groups` of them.
-    #[inline(always)]
-    pub(crate) fn bytes<const W: usize>(&self) -> std::slice::ChunksExact<'a, u8> {
-        self.src.chunks_exact((4 * W).max(1))
     }
 }
 
@@ -1111,10 +1098,12 @@ pub(crate) mod avx2 {
         table
     };
 
-    /// Returns the AVX2 shuffle and shift tables for unpacking 8 `W`-bit values.
-    #[inline(always)]
-    pub(crate) fn consts<const W: usize>() -> (&'static [u8; 32], &'static [u32; 8]) {
-        let c = &CONSTS_U32[if W <= MAX_WIDTH { W } else { 1 }];
+    /// Returns the AVX2 shuffle and shift tables for unpacking 8 `w`-bit values
+    /// (`1 <= w <= MAX_WIDTH`).
+    #[inline]
+    pub(crate) fn consts_dyn(w: usize) -> (&'static [u8; 32], &'static [u32; 8]) {
+        debug_assert!((1..=MAX_WIDTH).contains(&w));
+        let c = &CONSTS_U32[w];
         (&c.shuffle, &c.shifts)
     }
 
@@ -1136,7 +1125,14 @@ pub(crate) mod avx2 {
         let Some(avail) = data_len.checked_sub(start.saturating_add(last_tail)) else {
             return 0;
         };
-        (avail / w + 1).min(max_groups)
+        if (max_groups - 1)
+            .checked_mul(w)
+            .is_some_and(|need| need <= avail)
+        {
+            max_groups
+        } else {
+            avail / w + 1
+        }
     }
 
     /// Number of leading 8-value groups (up to `max_groups`) that can be safely
@@ -1173,7 +1169,14 @@ pub(crate) mod avx2 {
         let Some(avail) = data_len.checked_sub(start.saturating_add(last_tail)) else {
             return 0;
         };
-        (avail / w + 1).min(max_groups)
+        if (max_groups - 1)
+            .checked_mul(w)
+            .is_some_and(|need| need <= avail)
+        {
+            max_groups
+        } else {
+            avail / w + 1
+        }
     }
 
     /// Number of leading 32-value groups (up to `max_groups32`) that can be
@@ -1201,16 +1204,6 @@ pub(crate) mod avx2 {
         max_groups32: usize,
     ) -> usize {
         safe_groups8_dyn(w, data, start, max_groups32.saturating_mul(4)) / 4
-    }
-
-    /// Compile-time width wrapper around [`safe_groups32_dyn`].
-    #[inline(always)]
-    pub(crate) fn safe_groups32<const W: usize>(
-        data: &[u8],
-        start: usize,
-        max_groups32: usize,
-    ) -> usize {
-        safe_groups32_dyn(W, data, start, max_groups32)
     }
 
     /// Calls `put(k, values)` with the `k`-th 8 of the `8 * groups` values of
