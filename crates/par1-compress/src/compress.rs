@@ -749,12 +749,52 @@ fn brotli_bound(input_len: usize) -> usize {
 }
 
 #[cfg(feature = "brotli")]
+enum BrotliOut<'a> {
+    Vec {
+        out: &'a mut Vec<u8>,
+        start: usize,
+    },
+    Buf {
+        out: &'a mut SegmentBuf,
+        window: usize,
+    },
+}
+
+#[cfg(feature = "brotli")]
+impl BrotliOut<'_> {
+    fn slice_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Vec { out, start } => &mut out[*start..],
+            Self::Buf { out, window } => out.tail_mut(*window),
+        }
+    }
+
+    fn grow_by(&mut self, more: usize) {
+        match self {
+            Self::Vec { out, .. } => {
+                zeroed_tail(out, more);
+            }
+            Self::Buf { out, window } => {
+                out.reserve(*window + more);
+                *window += more;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "brotli")]
 impl Brotli {
     /// Runs the operations `parquet`'s codec runs, so that the output is the
     /// same: `PROCESS` over all of `input`, `FLUSH`, then `FINISH` (from
     /// dropping the writer). Without [`Grow::Yes`], returns `Ok(false)`
     /// where the output space would have to grow.
-    fn compress(&self, input: &[u8], out: &mut Vec<u8>, grow: Grow) -> Result<bool> {
+    #[inline(never)]
+    fn compress_into(
+        &self,
+        input: &[u8],
+        out: &mut BrotliOut<'_>,
+        grow: Grow,
+    ) -> Result<(bool, usize)> {
         use brotli::enc::encode::{
             BrotliEncoderDestroyInstance, BrotliEncoderOperation, BrotliEncoderParameter,
             BrotliEncoderStateStruct,
@@ -766,13 +806,7 @@ impl Brotli {
             BrotliEncoderParameter::BROTLI_PARAM_LGWIN,
             BROTLI_LG_WINDOW_SIZE,
         );
-        let start = out.len();
-        let first = match grow {
-            Grow::Yes => brotli_bound(input.len()),
-            Grow::No => brotli_bound(input.len()).min(out.capacity() - start),
-        };
 
-        zeroed_tail(out, first);
         let mut written = 0;
         let mut read = 0;
         let mut result = Ok(true);
@@ -782,7 +816,7 @@ impl Brotli {
             BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
         ] {
             loop {
-                let dst = &mut out[start..];
+                let dst = out.slice_mut();
                 let mut available_in = input.len() - read;
                 let mut available_out = dst.len() - written;
                 let ok = state.compress_stream(
@@ -819,7 +853,7 @@ impl Brotli {
                     }
 
                     let more = (input.len() >> 3).max(4096);
-                    zeroed_tail(out, more);
+                    out.grow_by(more);
                 }
             }
 
@@ -829,23 +863,25 @@ impl Brotli {
         }
 
         BrotliEncoderDestroyInstance(&mut state);
+        result.map(|ok| (ok, written))
+    }
+
+    fn compress(&self, input: &[u8], out: &mut Vec<u8>, grow: Grow) -> Result<bool> {
+        let start = out.len();
+        let first = match grow {
+            Grow::Yes => brotli_bound(input.len()),
+            Grow::No => brotli_bound(input.len()).min(out.capacity() - start),
+        };
+        zeroed_tail(out, first);
+        let mut target = BrotliOut::Vec { out, start };
+        let res = self.compress_into(input, &mut target, grow);
+        let written = res.as_ref().map_or(0, |&(_, w)| w);
         out.truncate(start + written);
-        result
+        res.map(|(ok, _)| ok)
     }
 
     fn compress_buf(&self, input: &[u8], out: &mut SegmentBuf, grow: Grow) -> Result<bool> {
-        use brotli::enc::encode::{
-            BrotliEncoderDestroyInstance, BrotliEncoderOperation, BrotliEncoderParameter,
-            BrotliEncoderStateStruct,
-        };
-
-        let mut state = BrotliEncoderStateStruct::new(brotli::enc::StandardAlloc::default());
-        state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_QUALITY, self.quality);
-        state.set_parameter(
-            BrotliEncoderParameter::BROTLI_PARAM_LGWIN,
-            BROTLI_LG_WINDOW_SIZE,
-        );
-        let mut window = match grow {
+        let window = match grow {
             Grow::Yes => {
                 let bound = brotli_bound(input.len());
                 out.reserve(bound);
@@ -853,70 +889,12 @@ impl Brotli {
             }
             Grow::No => brotli_bound(input.len()).min(out.spare_capacity()),
         };
-
-        let mut written = 0;
-        let mut read = 0;
-        let mut result = Ok(true);
-        for op in [
-            BrotliEncoderOperation::BROTLI_OPERATION_PROCESS,
-            BrotliEncoderOperation::BROTLI_OPERATION_FLUSH,
-            BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
-        ] {
-            loop {
-                let dst = out.tail_mut(window);
-                let mut available_in = input.len() - read;
-                let mut available_out = dst.len() - written;
-                let ok = state.compress_stream(
-                    op,
-                    &mut available_in,
-                    input,
-                    &mut read,
-                    &mut available_out,
-                    dst,
-                    &mut written,
-                    &mut None,
-                    &mut |_, _, _, _| (),
-                );
-
-                if !ok {
-                    result = Err(ParquetError::General("brotli encoder failed".to_string()));
-                    break;
-                }
-
-                let done = match op {
-                    BrotliEncoderOperation::BROTLI_OPERATION_PROCESS => read == input.len(),
-                    BrotliEncoderOperation::BROTLI_OPERATION_FLUSH => !state.has_more_output(),
-                    _ => state.is_finished(),
-                };
-
-                if done {
-                    break;
-                }
-
-                if available_out == 0 {
-                    if grow == Grow::No {
-                        result = Ok(false);
-                        break;
-                    }
-
-                    let more = (input.len() >> 3).max(4096);
-                    out.reserve(window + more);
-                    window += more;
-                }
-            }
-
-            if !matches!(result, Ok(true)) {
-                break;
-            }
-        }
-
-        BrotliEncoderDestroyInstance(&mut state);
-
-        if matches!(result, Ok(true)) {
+        let mut target = BrotliOut::Buf { out, window };
+        let res = self.compress_into(input, &mut target, grow);
+        if let Ok((true, written)) = res {
             out.advance(written);
         }
-
-        result
+        res.map(|(ok, _)| ok)
     }
 }
 
