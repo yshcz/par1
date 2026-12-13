@@ -1,5 +1,5 @@
-//! Decoding of page headers, straight from the bytes in front of a page body
-//! into borrowed native types, with one pass and no allocation.
+//! Single-pass page header decoding into borrowed native types, with no
+//! allocation.
 
 use std::fmt;
 

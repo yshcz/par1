@@ -8,23 +8,51 @@
 //! (`PAR1`):
 //!
 //! ```text
-//! PAR1 | RowGroups (data & bloom filters) | Page Indexes | FileMetaData | len: u32 LE | PAR1
+//! PAR1 │ RowGroups (data & bloom filters) │ Page Indexes │ FileMetaData │ len: u32 LE │ PAR1
+//!                                                               │
+//!      ┌────────────────────────────────────────────────────────┘
+//!      ▼
+//! FileMetaData
+//!  ├── version, num_rows, key_value_metadata, created_by, column_orders
+//!  ├── schema:     [SchemaElement; N]         (pre-order flattened tree)
+//!  └── row_groups: [RowGroup; G]              (back-to-back, no offset table)
+//!                   ├── columns: [ColumnChunk; C]
+//!                   │             ├── file_path, file_offset
+//!                   │             ├── meta_data: ColumnMetaData (stats, encodings, offsets)
+//!                   │             └── offset_index / column_index file ranges
+//!                   └── total_byte_size, num_rows, sorting_columns, ordinal
 //! ```
+//!
+//! Because `row_groups` stores `G * C` variable-length `ColumnChunk` entries
+//! back-to-back without an offset table, wide files spend most footer-read
+//! time decoding or skipping `ColumnChunk` structs.
 //!
 //! Metadata is encoded with [`crate::thrift`] across three top-level Thrift
 //! structs:
-//! - **`FileMetaData`** (in the footer): format version, flattened schema
-//!   (`SchemaElement` list), row count, key-value metadata, `created_by`,
-//!   column orders, and `RowGroup` entries. Each `RowGroup` holds one
-//!   `ColumnChunk` per leaf column, carrying its `ColumnMetaData` (type,
-//!   encodings, codec, byte offsets, statistics, size statistics) and optional
-//!   file offsets/lengths to its page index structs.
+//! - **`FileMetaData`** (in the footer): file-level header, flattened schema,
+//!   and `RowGroup` / `ColumnChunk` entries.
 //! - **`ColumnIndex`** (out-of-line, pointed to by `ColumnChunk`): per-page
 //!   null flags, min/max values, boundary order, null/NaN counts, and level
 //!   histograms for page-level pruning.
 //! - **`OffsetIndex`** (out-of-line, pointed to by `ColumnChunk`): per-page
 //!   file offset, compressed size, first row index, and optional unencoded
 //!   byte array size for direct page seeking.
+//!
+//! # Choosing a decoding entry point
+//!
+//! | Entry point | Input slice | Decodes | Skips / avoids |
+//! | --- | --- | --- | --- |
+//! | [`locate_footer`] | File tail (`>= 8B`) | Length & magic check | Entire `FileMetaData` |
+//! | [`decode_footer`] | Buffer + 8B tail | Full [`ParquetMetaData`] | Fields per [`MetadataOptions`] |
+//! | [`decode_file_metadata`] | Raw `FileMetaData` | Full [`ParquetMetaData`] | Fields per [`MetadataOptions`] |
+//! | [`decode_file_summary`] | Raw `FileMetaData` | Version, row/row-group counts, `created_by`, key-value metadata | Schema, `row_groups`\*, `column_orders` |
+//! | [`ColumnChunkSkipper`] | [`crate::thrift::Decoder`] | None (advances cursor) | Runs of `ColumnChunk` / `RowGroup` (template + straight-line, 0 alloc) |
+//! | [`skip_column_chunk`] | [`crate::thrift::Decoder`] | None (advances cursor) | One `ColumnChunk` (stateless, 0 alloc) |
+//! | [`decode_page_indexes`] | Index byte range | [`ColumnIndex`] & [`OffsetIndex`] matrices | Ranges absent from [`ParquetMetaData`] |
+//!
+//! \* [`decode_file_summary`] skips `row_groups` via [`ColumnChunkSkipper`]. Use
+//! [`MetadataOptions`] to skip `statistics`, `size_statistics`, or
+//! `encoding_stats` while keeping row groups.
 //!
 //! # Design notes
 //!

@@ -13,18 +13,30 @@
 //!
 //! Every struct (and union, which is a struct with one field) is a sequence
 //! of `(field header, value)` pairs terminated by a `0x00` stop byte:
-//! - **Field header**: a delta of `1..=15` from the previous field id fits in
-//!   one byte (`(delta << 4) | type`); otherwise `0x00 | type` is followed by
-//!   the absolute field id as a zigzag varint.
+//!
+//! | Construct | Header byte | Following bytes | Meaning |
+//! | --- | --- | --- | --- |
+//! | Struct stop | `0000 \| 0000` | none | End of current struct |
+//! | Short field header | `dddd \| tttt` | field value | `id = last + d` (`d = 1..=15`) |
+//! | Long field header | `0000 \| tttt` | zigzag varint `id`, then value | Absolute `i16` field id (when delta not in `1..=15`) |
+//! | Short list / set | `llll \| eeee` | `l` elements | `len = l` (`0..=14`), `elem = e` |
+//! | Long list / set | `1111 \| eeee` | uvarint `len`, then `len` elements | `len >= 15`, `elem = e` |
+//! | Empty legacy list | `0000 \| 0000` | none | `len = 0` (fastparquet quirk) |
+//! | Varint non-final | `1xxx_xxxx` | next varint byte | 7 low data bits, continue |
+//! | Varint final | `0xxx_xxxx` | none | 7 data bits, terminator |
+//! | Varint 10th byte | `0000_000x` | none | bit 63 only (`> 1` overflows) |
+//!
 //! - **Booleans**: struct fields encode the value in the field type itself
 //!   (`BooleanTrue` / `BooleanFalse`) with no payload byte; list elements are
-//!   one byte (`1` for true, `2` for false).
+//!   one byte (`1` for true, `2` or legacy `0` for false).
 //! - **Numbers**: `i16`/`i32`/`i64` are zigzag-encoded unsigned LEB128
 //!   varints; `byte` is 1 byte; `double` is 8-byte little-endian IEEE 754.
 //! - **Binary / string**: unsigned varint byte length followed by raw bytes.
-//! - **Lists & sets**: one header byte (`(len << 4) | elem_type`) for lengths
-//!   `0..=14`, or `(0xf0 | elem_type)` followed by an unsigned varint length,
-//!   then `len` elements without field ids.
+//!
+//! Because field/list headers and varint continuation bits fully determine
+//! struct boundaries without inspecting scalar or binary payloads,
+//! [`crate::metadata::ColumnChunkSkipper`] can validate uniform `ColumnChunk`
+//! byte lengths with a masked comparison `(bytes & mask) == pat`.
 //!
 //! Spec: <https://github.com/apache/thrift/blob/master/doc/specs/thrift-compact-protocol.md>
 //!
