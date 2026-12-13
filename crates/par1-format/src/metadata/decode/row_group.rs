@@ -1272,3 +1272,349 @@ fn read_statistics(r: &mut Decoder<'_>, t: Type) -> DecodeResult<Statistics> {
         min_exact,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::tests::decode::live_bytes;
+    use crate::thrift::diff::tree::{
+        DiffRng, EmitPolicy, ThriftVal as V, emit_struct_with_tokens, mutate_tokens, run_cases,
+    };
+
+    const PAST_ROW_GROUP_FAILURES: &[u64] = &[];
+
+    const ALL_TYPES: &[Type] = &[
+        Type::BOOLEAN,
+        Type::INT32,
+        Type::INT64,
+        Type::INT96,
+        Type::FLOAT,
+        Type::DOUBLE,
+        Type::BYTE_ARRAY,
+        Type::FIXED_LEN_BYTE_ARRAY,
+    ];
+
+    fn random_spec(rng: &mut DiffRng) -> LeafSpec {
+        LeafSpec {
+            physical: *rng.pick(ALL_TYPES),
+            max_rep: rng.below(4) as i16,
+            max_def: rng.below(5) as i16,
+        }
+    }
+
+    fn stat_bytes(rng: &mut DiffRng, physical: Type) -> Vec<u8> {
+        // Mix exact widths, short/long truncated widths, and values exceeding `INLINE_LEN`
+        // so `StatisticsColumn` heap slots and `pools.rollback` are both exercised.
+        let len = match rng.below(6) {
+            0 => fixed_width(physical).unwrap_or(0),
+            1 => 0,
+            2 => rng.range_usize(1, 8),
+            3 => rng.range_usize(16, 40), // forces heap StatValue
+            _ => rng.range_usize(1, 20),
+        };
+        (0..len).map(|_| rng.next_u64() as u8).collect()
+    }
+
+    fn gen_chunk_tree(rng: &mut DiffRng, spec: LeafSpec) -> Vec<(i16, V)> {
+        let mut meta = Vec::new();
+        // Field 1: physical type (occasionally mismatched).
+        let ty_code = if rng.chance(92) {
+            i32::from(spec.physical)
+        } else {
+            i32::from(*rng.pick(ALL_TYPES))
+        };
+        meta.push((1, V::I32(ty_code)));
+        // Field 2: encodings.
+        let enc_len = match rng.below(6) {
+            0 => 0,
+            1 => 15,
+            _ => rng.range_usize(1, 5),
+        };
+        let encs = (0..enc_len)
+            .map(|_| V::I32(*rng.pick(&[0, 2, 3, 4, 5, 6, 7, 8, 9, 42, 200])))
+            .collect();
+        meta.push((2, V::List(ElementType::I32, encs)));
+        // Field 3: path_in_schema.
+        if rng.chance(80) {
+            let depth = rng.range_usize(1, 3);
+            let parts = (0..depth)
+                .map(|k| V::Binary(format!("col_{k}_{}", rng.below(100)).into_bytes()))
+                .collect();
+            meta.push((3, V::List(ElementType::Binary, parts)));
+        }
+        // Field 4: codec (occasionally unknown).
+        let codec = if rng.chance(95) {
+            *rng.pick(&[0, 1, 2, 3, 4, 5, 6, 7])
+        } else {
+            99
+        };
+        meta.push((4, V::I32(codec)));
+        meta.push((5, V::I64(rng.boundary_i64())));
+        meta.push((6, V::I64(rng.boundary_i64())));
+        meta.push((7, V::I64(rng.boundary_i64())));
+        // Field 8: key_value_metadata (skipped by decoder).
+        if rng.chance(15) {
+            let kv = V::Struct(vec![(1, V::Binary(b"k".to_vec()))]);
+            meta.push((8, V::List(ElementType::Struct, vec![kv])));
+        }
+        meta.push((9, V::I64(rng.boundary_i64())));
+        if rng.chance(30) {
+            meta.push((10, V::I64(rng.boundary_i64())));
+        }
+        if rng.chance(60) {
+            meta.push((11, V::I64(rng.boundary_i64())));
+        }
+        // Field 12: statistics (with both inline and heap bounds).
+        if rng.chance(80) {
+            let mut st = Vec::new();
+            if rng.chance(35) {
+                st.push((1, V::Binary(stat_bytes(rng, spec.physical))));
+            }
+            if rng.chance(35) {
+                st.push((2, V::Binary(stat_bytes(rng, spec.physical))));
+            }
+            if rng.chance(80) {
+                st.push((3, V::I64(*rng.pick(&[-1, 0, 1, 42, i64::MAX, i64::MIN]))));
+            }
+            if rng.chance(55) {
+                st.push((4, V::I64(rng.boundary_i64())));
+            }
+            if rng.chance(80) {
+                st.push((5, V::Binary(stat_bytes(rng, spec.physical))));
+            }
+            if rng.chance(80) {
+                st.push((6, V::Binary(stat_bytes(rng, spec.physical))));
+            }
+            if rng.chance(55) {
+                st.push((7, V::Bool(rng.chance(50))));
+            }
+            if rng.chance(55) {
+                st.push((8, V::Bool(rng.chance(50))));
+            }
+            if rng.chance(40) {
+                st.push((9, V::I64(*rng.pick(&[-5, 0, 3, i64::MAX]))));
+            }
+            meta.push((12, V::Struct(st)));
+        }
+        // Field 13: encoding_stats (mix 7B compact entries and multi-byte/unknown entries).
+        if rng.chance(70) {
+            let n = match rng.below(5) {
+                0 => 0,
+                1 => 16,
+                _ => rng.range_usize(1, 4),
+            };
+            let items = (0..n)
+                .map(|_| {
+                    let count = if rng.chance(70) {
+                        rng.range_usize(0, 63) as i32 // fits 7-byte PES_COMPACT_MASK
+                    } else {
+                        rng.boundary_i32()
+                    };
+                    let pt = *rng.pick(&[0, 1, 2, 3, 77]);
+                    let enc = *rng.pick(&[0, 2, 3, 5, 8, 9, 77]);
+                    V::Struct(vec![(1, V::I32(pt)), (2, V::I32(enc)), (3, V::I32(count))])
+                })
+                .collect();
+            meta.push((13, V::List(ElementType::Struct, items)));
+        }
+        if rng.chance(40) {
+            meta.push((14, V::I64(rng.boundary_i64())));
+        }
+        if rng.chance(40) {
+            meta.push((15, V::I32(rng.boundary_i32())));
+        }
+        // Field 16: size_statistics (exact level count and mismatched count).
+        if rng.chance(55) {
+            let mut ss = Vec::new();
+            if rng.chance(60) {
+                ss.push((1, V::I64(*rng.pick(&[-1, 0, 128, i64::MAX]))));
+            }
+            if rng.chance(65) {
+                let len = if rng.chance(70) {
+                    usize::try_from(spec.max_rep).unwrap() + 1
+                } else {
+                    rng.below(6)
+                };
+                let vals = (0..len).map(|_| V::I64(rng.boundary_i64())).collect();
+                ss.push((2, V::List(ElementType::I64, vals)));
+            }
+            if rng.chance(65) {
+                let len = if rng.chance(70) {
+                    usize::try_from(spec.max_def).unwrap() + 1
+                } else {
+                    rng.below(6)
+                };
+                let vals = (0..len).map(|_| V::I64(rng.boundary_i64())).collect();
+                ss.push((3, V::List(ElementType::I64, vals)));
+            }
+            meta.push((16, V::Struct(ss)));
+        }
+
+        let mut chunk = Vec::new();
+        if rng.chance(25) {
+            chunk.push((
+                1,
+                V::Binary(format!("ext-{}.parquet", rng.below(50)).into_bytes()),
+            ));
+        }
+        if rng.chance(90) {
+            chunk.push((2, V::I64(rng.boundary_i64())));
+        }
+        chunk.push((3, V::Struct(meta)));
+        if rng.chance(45) {
+            chunk.push((4, V::I64(rng.boundary_i64())));
+        }
+        if rng.chance(45) {
+            chunk.push((5, V::I32(rng.boundary_i32())));
+        }
+        if rng.chance(45) {
+            chunk.push((6, V::I64(rng.boundary_i64())));
+        }
+        if rng.chance(45) {
+            chunk.push((7, V::I32(rng.boundary_i32())));
+        }
+        chunk
+    }
+
+    #[test]
+    fn row_group_fast_vs_slow_and_rollback_differential() {
+        // Gentle policy to keep chunk prefixes canonical so `read_column_chunk_fast`
+        // enters the body, writes into `pools`, and then triggers mid-chunk rollback.
+        let mid_fallback_policy = EmitPolicy {
+            long_header_pct: 12,
+            long_list_pct: 15,
+            padded_varint_pct: 12,
+            max_i32_varint_len: 10,
+            bool_tag_one_pct: 40,
+            zero_empty_list_pct: 35,
+            zero_false_pct: 35,
+            shuffle_pct: 20,
+            unknown_mid_pct: 20,
+            preserve_unions: false,
+            dup_field_pct: 8,
+            trailing_max: 8,
+        };
+
+        run_cases(
+            "metadata::decode::row_group::tests::row_group_fast_vs_slow_and_rollback_differential",
+            0x2090_0001_5566_7788,
+            400,
+            PAST_ROW_GROUP_FAILURES,
+            |seed| {
+                let mut rng = DiffRng::new(seed);
+                let total_cols = rng.range_usize(1, 6);
+                let specs: Vec<LeafSpec> = (0..total_cols).map(|_| random_spec(&mut rng)).collect();
+                let chunks: Vec<Vec<u8>> = (0..total_cols)
+                    .map(|i| {
+                        let tree = gen_chunk_tree(&mut rng, specs[i]);
+                        let policy = match rng.below(4) {
+                            0 => EmitPolicy {
+                                trailing_max: 8,
+                                ..EmitPolicy::CANONICAL
+                            },
+                            1 => mid_fallback_policy,
+                            2 => EmitPolicy::PARQUET_QUIRKS,
+                            _ => EmitPolicy::CANONICAL,
+                        };
+                        let emitted = emit_struct_with_tokens(&tree, &mut rng, policy);
+                        if rng.chance(25) {
+                            mutate_tokens(&emitted, &mut rng)
+                        } else {
+                            emitted.bytes
+                        }
+                    })
+                    .collect();
+
+                for mask in 0u8..8 {
+                    let options = MetadataOptions::new()
+                        .with_skip_statistics(mask & 1 != 0)
+                        .with_skip_size_statistics(mask & 2 != 0)
+                        .with_skip_encoding_stats(mask & 4 != 0);
+
+                    let before = live_bytes();
+                    {
+                        let mut rg_fast = RowGroupMetaData::with_capacity(total_cols);
+                        let mut rg_slow = RowGroupMetaData::with_capacity(total_cols);
+                        rg_fast
+                            .decode_parts_mut()
+                            .0
+                            .resize(total_cols, ColumnChunkCore::default());
+                        rg_slow
+                            .decode_parts_mut()
+                            .0
+                            .resize(total_cols, ColumnChunkCore::default());
+
+                        let mut failed_at = None;
+                        for (i, raw) in chunks.iter().enumerate() {
+                            let mut df = Decoder::new(raw);
+                            let mut ds = Decoder::new(raw);
+                            let rf = {
+                                let (cols, pools) = rg_fast.decode_parts_mut();
+                                read_column_chunk(
+                                    &mut df,
+                                    &mut cols[i],
+                                    pools,
+                                    i,
+                                    total_cols,
+                                    specs[i],
+                                    &options,
+                                )
+                            };
+                            let rs = {
+                                let (cols, pools) = rg_slow.decode_parts_mut();
+                                read_column_chunk_slow(
+                                    &mut ds,
+                                    &mut cols[i],
+                                    pools,
+                                    i,
+                                    total_cols,
+                                    specs[i],
+                                    &options,
+                                )
+                            };
+                            match (rf, rs) {
+                                (Ok(()), Ok(())) => {
+                                    assert_eq!(
+                                        df.remaining(),
+                                        ds.remaining(),
+                                        "col {i} mask {mask}: remaining mismatch"
+                                    );
+                                }
+                                (Err(ef), Err(es)) => {
+                                    let mf = ef.into_parquet(format_args!("col {i}")).to_string();
+                                    let ms = es.into_parquet(format_args!("col {i}")).to_string();
+                                    assert_eq!(mf, ms, "col {i} mask {mask}: error mismatch");
+                                    failed_at = Some(i);
+                                    break;
+                                }
+                                (rf, rs) => {
+                                    panic!(
+                                        "col {i} mask {mask}: fast={rf:?}, slow={rs:?}, raw={raw:02x?}"
+                                    );
+                                }
+                            }
+                        }
+
+                        // Prior valid columns (or all columns on success) must match exactly.
+                        let valid_cols = failed_at.unwrap_or(total_cols);
+                        for j in 0..valid_cols {
+                            assert_eq!(
+                                rg_fast.column(j),
+                                rg_slow.column(j),
+                                "col {j} (valid={valid_cols}) mask {mask}: pool corruption"
+                            );
+                        }
+                        if failed_at.is_none() {
+                            assert_eq!(rg_fast, rg_slow, "mask {mask}: row group mismatch");
+                        }
+                    }
+                    assert_eq!(
+                        live_bytes(),
+                        before,
+                        "mask {mask}: heap leak detected after rollback/drop"
+                    );
+                }
+            },
+        );
+    }
+}
