@@ -907,6 +907,21 @@ pub(crate) struct EmitPolicy {
 }
 
 impl EmitPolicy {
+    pub(crate) const CANONICAL: Self = Self {
+        long_header_pct: 0,
+        long_list_pct: 0,
+        padded_varint_pct: 0,
+        max_i32_varint_len: 5,
+        bool_tag_one_pct: 0,
+        zero_empty_list_pct: 0,
+        zero_false_pct: 0,
+        shuffle_pct: 0,
+        unknown_mid_pct: 0,
+        preserve_unions: false,
+        dup_field_pct: 0,
+        trailing_max: 0,
+    };
+
     /// Non-canonical encodings accepted by both `par1` and Apache `thrift` 0.25.0.
     pub(crate) const STANDARD_NON_CANONICAL: Self = Self {
         long_header_pct: 30,

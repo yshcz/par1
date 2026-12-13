@@ -1591,4 +1591,330 @@ mod tests {
             assert!(!tmpl.matches(&padded), "bad stop payload_len={payload_len}");
         }
     }
+
+    const PAST_SKIPPER_FAILURES: &[u64] = &[];
+
+    fn gen_column_chunk_val(
+        rng: &mut crate::thrift::diff::tree::DiffRng,
+    ) -> Vec<(i16, crate::thrift::diff::tree::ThriftVal)> {
+        use crate::thrift::diff::tree::ThriftVal as V;
+        let mut meta = Vec::new();
+        // 1: type (i32)
+        meta.push((1, V::I32(rng.below(8) as i32)));
+        // 2: encodings (list<i32>)
+        let enc_len = match rng.below(6) {
+            0 => 0,
+            1 => 15,
+            _ => rng.range_usize(1, 5),
+        };
+        let encs = (0..enc_len)
+            .map(|_| V::I32(*rng.pick(&[0, 2, 3, 4, 5, 6, 7, 8, 9, 42])))
+            .collect();
+        meta.push((2, V::List(ElementType::I32, encs)));
+        // 3: path_in_schema (list<string>)
+        if rng.chance(85) {
+            let depth = rng.range_usize(1, 3);
+            let parts = (0..depth)
+                .map(|k| V::Binary(format!("c{k}_{}", rng.below(10_000)).into_bytes()))
+                .collect();
+            meta.push((3, V::List(ElementType::Binary, parts)));
+        }
+        // 4: codec, 5: num_values, 6: uncompressed, 7: compressed
+        meta.push((4, V::I32(rng.below(8) as i32)));
+        meta.push((5, V::I64(rng.boundary_i64())));
+        meta.push((6, V::I64(rng.boundary_i64())));
+        meta.push((7, V::I64(rng.boundary_i64())));
+        // 8: key_value_metadata (optional list<KeyValue>)
+        if rng.chance(15) {
+            let kv = V::Struct(vec![
+                (1, V::Binary(b"k".to_vec())),
+                (2, V::Binary(rng.boundary_bytes(8))),
+            ]);
+            meta.push((8, V::List(ElementType::Struct, vec![kv])));
+        }
+        // 9: data_page_offset, 10: index, 11: dict
+        meta.push((9, V::I64(rng.boundary_i64())));
+        if rng.chance(25) {
+            meta.push((10, V::I64(rng.boundary_i64())));
+        }
+        if rng.chance(60) {
+            meta.push((11, V::I64(rng.boundary_i64())));
+        }
+        // 12: statistics
+        if rng.chance(70) {
+            let mut st = Vec::new();
+            if rng.chance(30) {
+                st.push((1, V::Binary(rng.boundary_bytes(24))));
+            }
+            if rng.chance(30) {
+                st.push((2, V::Binary(rng.boundary_bytes(24))));
+            }
+            if rng.chance(80) {
+                st.push((3, V::I64(rng.boundary_i64())));
+            }
+            if rng.chance(50) {
+                st.push((4, V::I64(rng.boundary_i64())));
+            }
+            if rng.chance(75) {
+                st.push((5, V::Binary(rng.boundary_bytes(32))));
+            }
+            if rng.chance(75) {
+                st.push((6, V::Binary(rng.boundary_bytes(32))));
+            }
+            if rng.chance(50) {
+                st.push((7, V::Bool(rng.chance(50))));
+            }
+            if rng.chance(50) {
+                st.push((8, V::Bool(rng.chance(50))));
+            }
+            if rng.chance(30) {
+                st.push((9, V::I64(rng.boundary_i64())));
+            }
+            meta.push((12, V::Struct(st)));
+        }
+        // 13: encoding_stats
+        if rng.chance(55) {
+            let n = match rng.below(6) {
+                0 => 0,
+                1 => 16,
+                _ => rng.range_usize(1, 3),
+            };
+            let items = (0..n)
+                .map(|_| {
+                    V::Struct(vec![
+                        (1, V::I32(*rng.pick(&[0, 1, 2, 3, 99]))),
+                        (2, V::I32(*rng.pick(&[0, 3, 5, 8, 99]))),
+                        (3, V::I32(rng.boundary_i32())),
+                    ])
+                })
+                .collect();
+            meta.push((13, V::List(ElementType::Struct, items)));
+        }
+        // 14/15: bloom_filter_offset / length
+        if rng.chance(35) {
+            meta.push((14, V::I64(rng.boundary_i64())));
+            if rng.chance(85) {
+                meta.push((15, V::I32(rng.boundary_i32())));
+            }
+        }
+        // 16: size_statistics
+        if rng.chance(40) {
+            let mut ss = Vec::new();
+            if rng.chance(60) {
+                ss.push((1, V::I64(rng.boundary_i64())));
+            }
+            if rng.chance(50) {
+                let h = (0..rng.range_usize(1, 4))
+                    .map(|_| V::I64(rng.boundary_i64()))
+                    .collect();
+                ss.push((2, V::List(ElementType::I64, h)));
+            }
+            if rng.chance(50) {
+                let h = (0..rng.range_usize(1, 4))
+                    .map(|_| V::I64(rng.boundary_i64()))
+                    .collect();
+                ss.push((3, V::List(ElementType::I64, h)));
+            }
+            meta.push((16, V::Struct(ss)));
+        }
+
+        let mut chunk = Vec::new();
+        if rng.chance(15) {
+            chunk.push((
+                1,
+                V::Binary(format!("part-{}.parquet", rng.below(99)).into_bytes()),
+            ));
+        }
+        if rng.chance(90) {
+            chunk.push((2, V::I64(rng.boundary_i64())));
+        }
+        chunk.push((3, V::Struct(meta)));
+        if rng.chance(45) {
+            chunk.push((4, V::I64(rng.boundary_i64())));
+            chunk.push((5, V::I32(rng.boundary_i32())));
+        }
+        if rng.chance(45) {
+            chunk.push((6, V::I64(rng.boundary_i64())));
+            chunk.push((7, V::I32(rng.boundary_i32())));
+        }
+        chunk
+    }
+
+    fn generic_skip_struct(buf: &[u8]) -> ThriftResult<usize> {
+        let mut d = Decoder::new(buf);
+        d.skip(FieldType::Struct)?;
+        Ok(buf.len() - d.remaining())
+    }
+
+    fn generic_skip_row_groups(buf: &[u8]) -> ThriftResult<(usize, usize)> {
+        let mut d = Decoder::new(buf);
+        let n = d.list_header()?.expect(ElementType::Struct)?;
+        for _ in 0..n {
+            let mut last = 0i16;
+            while let Some(f) = d.next_field(&mut last)? {
+                d.skip_value_depth(f.ty, MAX_SKIP_DEPTH - 1)?;
+            }
+        }
+        Ok((n, d.remaining()))
+    }
+
+    #[test]
+    fn skipper_differential_random_and_mutated() {
+        use crate::thrift::diff::tree::{
+            DiffRng, EmitPolicy, emit_struct_with_tokens, emit_varint_padded,
+            gen_deep_nested_bytes, mutate_tokens, run_cases,
+        };
+
+        run_cases(
+            "metadata::decode::skip::tests::skipper_differential_random_and_mutated",
+            0x5c19_0001_a1b2_c3d4,
+            500,
+            PAST_SKIPPER_FAILURES,
+            |seed| {
+                let mut rng = DiffRng::new(seed);
+
+                // 1) Single-chunk template soundness + straight/adaptive exact parity.
+                let chunk = gen_column_chunk_val(&mut rng);
+                let policy = match rng.below(3) {
+                    0 => EmitPolicy {
+                        trailing_max: 32,
+                        ..EmitPolicy::CANONICAL
+                    },
+                    1 => EmitPolicy::STANDARD_NON_CANONICAL,
+                    _ => EmitPolicy::PARQUET_QUIRKS,
+                };
+                let emitted = emit_struct_with_tokens(&chunk, &mut rng, policy);
+                let want_len = emitted.struct_bytes().len();
+                assert_eq!(generic_skip_struct(&emitted.bytes), Ok(want_len));
+
+                let mut d_rec = Decoder::new(&emitted.bytes);
+                let tmpl = skip_and_record(&mut d_rec, MAX_SKIP_DEPTH).unwrap();
+                assert_eq!(emitted.bytes.len() - d_rec.remaining(), want_len);
+
+                if let Some(ref t) = tmpl {
+                    assert_eq!(t.len, want_len);
+                    assert!(
+                        t.matches(&emitted.bytes),
+                        "template must match its own source"
+                    );
+                    // Truncations must never match.
+                    for cut in [0, 1, want_len / 2, want_len.saturating_sub(1)] {
+                        assert!(
+                            !t.matches(&emitted.bytes[..cut]),
+                            "template matched cut={cut}"
+                        );
+                    }
+                }
+
+                // Hunt false positives on mutated copies of the learned chunk.
+                for _ in 0..6 {
+                    let mutated = if rng.chance(10) {
+                        let depth = rng.range_usize(61, 67);
+                        gen_deep_nested_bytes(&mut rng, depth)
+                    } else {
+                        mutate_tokens(&emitted, &mut rng)
+                    };
+                    let want = generic_skip_struct(&mutated);
+                    if let Some(ref t) = tmpl
+                        && t.matches(&mutated)
+                    {
+                        assert_eq!(
+                            want,
+                            Ok(t.len),
+                            "Template::matches false positive on {mutated:02x?}"
+                        );
+                    }
+                    let mut d_str = Decoder::new(&mutated);
+                    let got_str =
+                        skip_column_chunk(&mut d_str).map(|()| mutated.len() - d_str.remaining());
+                    assert_eq!(got_str, want, "straight skip mismatch on {mutated:02x?}");
+
+                    let mut sk = ColumnChunkSkipper::new();
+                    if let Some(t) = tmpl {
+                        sk.template = t;
+                    }
+                    let mut d_adp = Decoder::new(&mutated);
+                    let got_adp = sk
+                        .skip_chunk(&mut d_adp)
+                        .map(|()| mutated.len() - d_adp.remaining());
+                    assert_eq!(got_adp, want, "adaptive skip mismatch on {mutated:02x?}");
+                }
+
+                // 2) Multi-row-group list stream exercising Template, relearn, and Cooldown.
+                let num_rgs = rng.range_usize(1, 3);
+                let mut stream = Vec::new();
+                if num_rgs < 15 && rng.chance(70) {
+                    stream.push(((num_rgs as u8) << 4) | 0x0c);
+                } else {
+                    stream.push(0xfc);
+                    emit_varint_padded(&mut stream, num_rgs as u64, 1);
+                }
+                let inject_corrupt = rng.chance(25);
+                let corrupt_rg = rng.below(num_rgs);
+                let base_chunk = gen_column_chunk_val(&mut rng);
+                let base_bytes =
+                    emit_struct_with_tokens(&base_chunk, &mut rng, EmitPolicy::CANONICAL);
+
+                for rg_idx in 0..num_rgs {
+                    let cols = rng.range_usize(0, 72);
+                    let homogeneous = rng.chance(50);
+                    // Field 1: list<ColumnChunk>
+                    stream.push(0x19);
+                    if cols == 0 && rng.chance(35) {
+                        stream.push(0x00); // fastparquet empty list
+                    } else if cols < 15 && rng.chance(70) {
+                        stream.push(((cols as u8) << 4) | 0x0c);
+                    } else {
+                        stream.push(0xfc);
+                        emit_varint_padded(&mut stream, cols as u64, 1);
+                    }
+                    let corrupt_col = if inject_corrupt && rg_idx == corrupt_rg && cols > 0 {
+                        Some(rng.below(cols))
+                    } else {
+                        None
+                    };
+                    for c_idx in 0..cols {
+                        if corrupt_col == Some(c_idx) {
+                            let bad = mutate_tokens(&base_bytes, &mut rng);
+                            stream.extend_from_slice(&bad);
+                        } else if homogeneous && rng.chance(85) {
+                            stream.extend_from_slice(base_bytes.struct_bytes());
+                        } else {
+                            let c = gen_column_chunk_val(&mut rng);
+                            let p = if rng.chance(50) {
+                                EmitPolicy::CANONICAL
+                            } else {
+                                EmitPolicy {
+                                    trailing_max: 0,
+                                    ..EmitPolicy::PARQUET_QUIRKS
+                                }
+                            };
+                            stream.extend_from_slice(
+                                emit_struct_with_tokens(&c, &mut rng, p).struct_bytes(),
+                            );
+                        }
+                    }
+                    // Field 2: total_byte_size, field 3: num_rows, stop.
+                    stream.extend_from_slice(&[0x16, 0x00, 0x16, 0x00, 0x00]);
+                }
+                let pad = rng.below(24);
+                for _ in 0..pad {
+                    stream.push(rng.next_u64() as u8);
+                }
+
+                let want = generic_skip_row_groups(&stream);
+                let mut d_adp = Decoder::new(&stream);
+                let got_adp = ColumnChunkSkipper::new()
+                    .skip_row_groups(&mut d_adp)
+                    .map(|n| (n, d_adp.remaining()));
+                assert_eq!(got_adp, want, "adaptive skip_row_groups mismatch");
+
+                let mut d_str = Decoder::new(&stream);
+                let got_str = ColumnChunkSkipper::straight_only()
+                    .skip_row_groups(&mut d_str)
+                    .map(|n| (n, d_str.remaining()));
+                assert_eq!(got_str, want, "straight skip_row_groups mismatch");
+            },
+        );
+    }
 }
