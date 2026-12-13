@@ -227,7 +227,7 @@ pub(super) fn bind_float16(predicate: &ColumnPred, null_allowed: bool) -> Result
                     vals.push(v);
                 }
             }
-            vals.sort_by(|a, b| a.total_cmp(b));
+            par1_ir::sort::sort_by(&mut vals, |a, b| a.total_cmp(b).is_lt());
             vals.dedup();
             Ok(FloatPred::of_set(vals, negated).map_or_else(
                 || null_fold_no_points(negated, null_allowed),
@@ -371,7 +371,7 @@ pub(super) fn bind_float32(predicate: &ColumnPred, null_allowed: bool) -> Result
                     vals.push(v);
                 }
             }
-            vals.sort_by(f32::total_cmp);
+            par1_ir::sort::sort_by(&mut vals, |a, b| a.total_cmp(b).is_lt());
             vals.dedup();
             Ok(FloatPred::of_set(vals, negated).map_or_else(
                 || null_fold_no_points(negated, null_allowed),
@@ -455,7 +455,7 @@ pub(super) fn bind_float64(predicate: &ColumnPred, null_allowed: bool) -> Result
                     vals.push(canonical_zero_f64(x));
                 }
             }
-            vals.sort_by(f64::total_cmp);
+            par1_ir::sort::sort_by(&mut vals, |a, b| a.total_cmp(b).is_lt());
             vals.dedup();
             Ok(FloatPred::of_set(vals, negated).map_or_else(
                 || null_fold_no_points(negated, null_allowed),

@@ -212,7 +212,11 @@ pub(super) fn rank_adaptive_filters(
     stats: &[FilterFeedback],
 ) -> Vec<usize> {
     let mut order: Vec<usize> = (0..cold_keys.len()).collect();
-    order.sort_by(|&a, &b| cmp_filter_rank(a, b, cold_keys, stats));
+    par1_ir::sort::sort_by(&mut order, |&a, &b| {
+        cmp_filter_rank(a, b, cold_keys, stats)
+            .then_with(|| a.cmp(&b))
+            .is_lt()
+    });
     order
 }
 

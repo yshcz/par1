@@ -44,6 +44,8 @@ pub mod mask;
 mod null_column;
 pub mod offset;
 pub mod schema;
+#[doc(hidden)]
+pub mod sort;
 mod storage;
 
 pub use batch::IrBatch;

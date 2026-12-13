@@ -97,7 +97,7 @@ impl SchemaMapping {
         for field in &self.fields {
             field.leaves(&mut leaves);
         }
-        leaves.sort_unstable();
+        par1_ir::sort::sort_usize(&mut leaves);
         leaves
     }
 
@@ -207,12 +207,14 @@ pub(crate) fn parquet_to_schema(
     options: &SchemaOptions,
     hint: Option<&Schema>,
 ) -> Result<SchemaMapping> {
-    let mut metadata: BTreeMap<String, String> = key_value_metadata
-        .unwrap_or_default()
-        .iter()
-        .filter(|kv| kv.key() != ARROW_SCHEMA_META_KEY)
-        .filter_map(|kv| Some((kv.key().to_owned(), kv.value()?.to_owned())))
-        .collect();
+    let mut metadata = BTreeMap::new();
+    for kv in key_value_metadata.unwrap_or_default() {
+        if kv.key() != ARROW_SCHEMA_META_KEY
+            && let Some(value) = kv.value()
+        {
+            metadata.insert(kv.key().to_owned(), value.to_owned());
+        }
+    }
     if let Some(hint) = hint {
         for (key, value) in hint.metadata() {
             metadata.entry(key.clone()).or_insert_with(|| value.clone());

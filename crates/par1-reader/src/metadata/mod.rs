@@ -70,8 +70,10 @@ impl LeafMapping {
             .filter(|(_, field)| matches!(field.kind(), ir::ParquetFieldKind::Primitive { .. }))
             .map(|(root, _)| root)
             .collect();
-        // Stable: the roots of one name stay in schema order.
-        by_name.sort_by(|&a, &b| fields[a].field().name().cmp(fields[b].field().name()));
+        // Deterministic tie-break by root index preserves schema order.
+        par1_ir::sort::sort_by(&mut by_name, |&a, &b| {
+            (fields[a].field().name(), a) < (fields[b].field().name(), b)
+        });
         Self { mapping, by_name }
     }
 
@@ -1264,7 +1266,7 @@ impl PageIndexLoader {
     ) -> Result<Self> {
         check_targets(&metadata.parquet, targets)?;
         let mut targets = targets.to_vec();
-        targets.sort_unstable();
+        par1_ir::sort::sort(&mut targets);
         targets.dedup();
         Ok(Self::for_targets(
             metadata,
@@ -1284,7 +1286,7 @@ impl PageIndexLoader {
         oi_leaves: &[usize],
     ) -> Self {
         let mut all: Vec<usize> = ci_leaves.iter().chain(oi_leaves.iter()).copied().collect();
-        all.sort_unstable();
+        par1_ir::sort::sort_usize(&mut all);
         all.dedup();
         let metadata = reader_metadata.parquet.as_ref();
         let file_size = reader_metadata.file_size;
@@ -1563,7 +1565,10 @@ fn fail_overlapping(entries: &mut [IndexEntry]) {
     let mut order: Vec<usize> = (0..entries.len())
         .filter(|&i| matches!(entries[i].state, IndexState::Waiting))
         .collect();
-    order.sort_unstable_by_key(|&i| (entries[i].range.start, entries[i].range.end));
+    par1_ir::sort::sort_by(&mut order, |&a, &b| {
+        (entries[a].range.start, entries[a].range.end)
+            < (entries[b].range.start, entries[b].range.end)
+    });
     // The entry with the furthest end so far.
     let mut furthest: Option<usize> = None;
     let mut overlapping = Vec::new();
@@ -1662,7 +1667,7 @@ fn collect_sorted_offsets(metadata: &ParquetMetaData, file_size: u64) -> Vec<u64
             }
         }
     }
-    offsets.sort_unstable();
+    par1_ir::sort::sort_u64(&mut offsets);
     offsets.dedup();
     offsets
 }
@@ -1703,7 +1708,7 @@ impl BloomFilterLoader {
     pub fn new(metadata: &PreparedMetadata, targets: &[(usize, usize)]) -> Result<Self> {
         check_targets(&metadata.parquet, targets)?;
         let mut targets = targets.to_vec();
-        targets.sort_unstable();
+        par1_ir::sort::sort(&mut targets);
         targets.dedup();
 
         let parquet = metadata.parquet.as_ref();

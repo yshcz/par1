@@ -468,7 +468,7 @@ pub(super) fn resolve_sparse_dict_views(
     for (idx, &k) in keys.iter().enumerate() {
         order.push((k, idx as u32));
     }
-    order.sort_unstable_by_key(|&(k, _)| k);
+    par1_ir::sort::sort_u32_pairs_by_first(&mut order);
 
     let max_key_u32 = order.last().expect("keys non-empty").0;
     let max_key = max_key_u32 as usize;

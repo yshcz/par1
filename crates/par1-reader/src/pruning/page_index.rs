@@ -127,7 +127,7 @@ pub(crate) fn prune_pages(
         .chain(dynamic_by_leaf.keys())
         .copied()
         .collect();
-    candidate_leaves.sort_unstable();
+    par1_ir::sort::sort_usize(&mut candidate_leaves);
     candidate_leaves.dedup();
 
     if candidate_leaves.is_empty() {

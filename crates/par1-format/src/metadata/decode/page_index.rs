@@ -573,7 +573,32 @@ fn check_disjoint_indexes(row_groups: &[RowGroupMetaData]) -> Result<()> {
     let mut all: Vec<_> = ranges(column_index_range)
         .chain(ranges(offset_index_range))
         .collect();
-    all.sort_unstable_by_key(|range| range.start);
+    // Compact in-place heapsort avoids pulling `core::slice::sort` into this
+    // cold overlap-check path while preserving `O(n log n)` worst-case bounds.
+    let n = all.len();
+    if n >= 2 {
+        let sift = |slice: &mut [Range<u64>], mut root: usize, end: usize| loop {
+            let mut child = root * 2 + 1;
+            if child >= end {
+                break;
+            }
+            if child + 1 < end && slice[child].start < slice[child + 1].start {
+                child += 1;
+            }
+            if slice[root].start >= slice[child].start {
+                break;
+            }
+            slice.swap(root, child);
+            root = child;
+        };
+        for start in (0..n / 2).rev() {
+            sift(&mut all, start, n);
+        }
+        for end in (1..n).rev() {
+            all.swap(0, end);
+            sift(&mut all, 0, end);
+        }
+    }
     match all.windows(2).find(|pair| pair[1].start < pair[0].end) {
         Some(pair) => Err(ParquetError::General(format!(
             "The page indexes at {:?} and {:?} overlap",

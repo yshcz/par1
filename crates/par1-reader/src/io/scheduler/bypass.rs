@@ -50,8 +50,9 @@ impl BypassState {
         if self.pending.is_empty() {
             return;
         }
-        self.pending
-            .sort_unstable_by_key(|r| (r.class, r.prio, r.sort));
+        par1_ir::sort::sort_by(&mut self.pending, |a, b| {
+            (a.class, a.prio, a.sort) < (b.class, b.prio, b.sort)
+        });
         out.reserve(self.pending.len());
         for req in self.pending.drain(..) {
             let id = self.in_flight.insert(

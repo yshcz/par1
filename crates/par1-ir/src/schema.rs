@@ -342,7 +342,10 @@ impl Field {
     /// This field with `metadata`.
     #[must_use]
     pub fn with_metadata(mut self, metadata: impl IntoIterator<Item = (String, String)>) -> Self {
-        self.metadata = metadata.into_iter().collect();
+        self.metadata.clear();
+        for (k, v) in metadata {
+            self.metadata.insert(k, v);
+        }
         self
     }
 
@@ -383,9 +386,13 @@ impl Schema {
         fields: Vec<Field>,
         metadata: impl IntoIterator<Item = (String, String)>,
     ) -> Self {
+        let mut map = BTreeMap::new();
+        for (k, v) in metadata {
+            map.insert(k, v);
+        }
         Self {
             fields,
-            metadata: metadata.into_iter().collect(),
+            metadata: map,
         }
     }
 
@@ -678,7 +685,7 @@ impl LeafLookup {
             .enumerate()
             .map(|(leaf, column)| (column.path().parts().to_vec(), leaf))
             .collect();
-        paths.sort_unstable();
+        crate::sort::sort(&mut paths);
         let mut lookup = Self {
             paths,
             ids: Vec::new(),
@@ -688,10 +695,8 @@ impl LeafLookup {
         for field in schema.root().fields() {
             lookup.add_ids(field, &mut next_leaf);
         }
-        lookup
-            .ids
-            .sort_unstable_by_key(|(id, leaves)| (*id, leaves.start));
-        lookup.leaf_ids.sort_unstable();
+        crate::sort::sort_by(&mut lookup.ids, |a, b| (a.0, a.1.start) < (b.0, b.1.start));
+        crate::sort::sort(&mut lookup.leaf_ids);
         lookup
     }
 
@@ -740,7 +745,7 @@ impl LeafLookup {
             })
             .map(|(_, leaf)| *leaf)
             .collect();
-        leaves.sort_unstable();
+        crate::sort::sort_usize(&mut leaves);
         leaves
     }
 
@@ -763,7 +768,7 @@ impl LeafLookup {
             .take_while(|(other, _)| *other == id)
             .flat_map(|(_, leaves)| leaves.clone())
             .collect();
-        leaves.sort_unstable();
+        crate::sort::sort_usize(&mut leaves);
         leaves.dedup();
         leaves
     }
