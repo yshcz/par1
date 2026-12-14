@@ -1367,3 +1367,116 @@ fn view_dictionary_from_plain_buffer_matches_try_new() {
     );
     assert!(ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(bad_utf8), 2, false).is_ok());
 }
+
+/// Under-aligned buffers (`Vec<u8>`, `[u8; N]`, `DayTime`, `MonthDayNano`)
+/// erased into wider scalar units (`u16`, `u32`, `u64`, `u128`, `[u128; 2]`)
+/// must stay sound even when their runtime addresses happen to be multiples
+/// of the wider unit's alignment.
+#[test]
+fn under_aligned_erased_buffers_match_reference() {
+    let entries = 300usize;
+    let bit_width = 9u8; // > 8 so `decode_to_unit` enters `decode_to_scalar`
+    let indices: Vec<u32> = (0..40).map(|i| ((i * 73 + 11) % entries) as u32).collect();
+    let mut stream = Vec::new();
+    encode_hybrid(&indices, bit_width, &mut stream).unwrap();
+
+    // Force both `dict` and `out.spare_capacity_mut()` in alignment-1 `Vec<u8>`
+    // buffers onto 16-byte-aligned addresses so symbolic alignment checks catch
+    // any runtime `is_aligned()` cast to `&[U]` / `&mut [MaybeUninit<U>]`.
+    for width in [2usize, 4, 8, 16, 32] {
+        let raw_dict: Vec<u8> = (0..entries * width + 32)
+            .map(|i| ((i * 31 + width) & 0xff) as u8)
+            .collect();
+        let align = align_of::<u128>();
+        let dict_off = (0..align)
+            .find(|&o| raw_dict[o..].as_ptr().addr().is_multiple_of(align))
+            .expect("some offset in 0..align_of::<u128>() is aligned");
+        let dict = &raw_dict[dict_off..dict_off + entries * width];
+
+        let mut out = Vec::<u8>::with_capacity(indices.len() * width + 32);
+        let pad = (0..align)
+            .find(|&o| out.as_ptr().wrapping_add(o).addr().is_multiple_of(align))
+            .expect("some prefix in 0..align_of::<u128>() aligns the spare pointer");
+        out.resize(pad, 0xA5);
+
+        let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
+        decode_dict_fixed(&mut dec, dict, width, indices.len(), &mut out).unwrap();
+
+        assert!(out[..pad].iter().all(|&b| b == 0xA5));
+        let expected: Vec<u8> = indices
+            .iter()
+            .flat_map(|&k| &dict[k as usize * width..(k as usize + 1) * width])
+            .copied()
+            .collect();
+        assert_eq!(&out[pad..], expected.as_slice(), "width={width}");
+    }
+
+    fn check_under_aligned<T: Copy + Default + PartialEq + std::fmt::Debug + 'static>(
+        indices: &[u32],
+        stream: &[u8],
+        bit_width: u8,
+        make: impl Fn(usize) -> T,
+    ) {
+        let dict: Vec<T> = (0..300).map(&make).collect();
+        let expected: Vec<T> = indices.iter().map(|&k| dict[k as usize]).collect();
+
+        let mut out = Vec::new();
+        gather(&dict, indices, &mut out).unwrap();
+        assert_eq!(out, expected);
+
+        let mut dec = HybridDecoder::new(stream, bit_width).unwrap();
+        let mut out = Vec::new();
+        decode_dict(&mut dec, &dict, indices.len(), &mut out).unwrap();
+        assert_eq!(out, expected);
+
+        let valid_bits = [0xAAu8; 10]; // 80 slots, 40 valid
+        let validity = Mask::new(&valid_bits, 0, 80).unwrap();
+        let mut dec = HybridDecoder::new(stream, bit_width).unwrap();
+        let mut out = Vec::new();
+        decode_dict_spaced(&mut dec, &dict, &validity, &mut out).unwrap();
+        let mut it = expected.iter().copied();
+        let spaced_expected: Vec<T> = (0..80)
+            .map(|i| {
+                if (valid_bits[i / 8] >> (i % 8)) & 1 != 0 {
+                    it.next().unwrap()
+                } else {
+                    T::default()
+                }
+            })
+            .collect();
+        assert_eq!(out, spaced_expected);
+
+        let mask_words = [0xAAAA_AAAA_AAAA_AAAAu64];
+        let mut dec = HybridDecoder::new(stream, bit_width).unwrap();
+        let mut sel = Vec::new();
+        let got =
+            select_dict_dense(&mut dec, &dict, &mask_words, 0, indices.len(), &mut sel).unwrap();
+        let sel_expected: Vec<T> = expected
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| ((mask_words[0] >> i) & 1 != 0).then_some(v))
+            .collect();
+        assert_eq!(got, sel_expected.len());
+        assert_eq!(sel, sel_expected);
+    }
+
+    check_under_aligned(&indices, &stream, bit_width, |i| [i as u8, (i >> 8) as u8]);
+    check_under_aligned(&indices, &stream, bit_width, |i| (i as u32).to_le_bytes());
+    check_under_aligned(&indices, &stream, bit_width, |i| (i as u64).to_le_bytes());
+    check_under_aligned(&indices, &stream, bit_width, |i| (i as u128).to_le_bytes());
+    check_under_aligned(&indices, &stream, bit_width, |i| {
+        let mut b = [0u8; 32];
+        b[..16].copy_from_slice(&(i as u128).to_le_bytes());
+        b[16..].copy_from_slice(&((i as u128) ^ 0x55AA).to_le_bytes());
+        b
+    });
+    check_under_aligned(&indices, &stream, bit_width, |i| DayTime {
+        days: i as i32,
+        milliseconds: (i * 17) as i32,
+    });
+    check_under_aligned(&indices, &stream, bit_width, |i| MonthDayNano {
+        months: i as i32,
+        days: (i * 3) as i32,
+        nanoseconds: (i as i64) * 1000,
+    });
+}
