@@ -15,8 +15,6 @@ use par1_kernel::plain::PlainValue;
 /// A physical value that statistics are collected for. Its [`StatValue`]
 /// holds its PLAIN bytes.
 pub(crate) trait StatsValue: PlainValue + PartialEq + Debug + Into<StatValue> {
-    const IS_FLOAT: bool;
-
     /// Returns the min, max and NaN count of the PLAIN-encoded `bytes`, or
     /// `None` if `bytes` is empty.
     fn min_max(bytes: &[u8], unsigned: bool) -> Option<(Self, Self, u64)>;
@@ -99,7 +97,16 @@ fn fold_min_max_avx2<T: Copy, K: Copy + Ord>(
     fold_min_max_portable(values, key, lowest, highest)
 }
 
+#[cfg(target_endian = "little")]
+#[inline(always)]
+fn as_le_bytes<T>(values: &[T]) -> &[u8] {
+    // SAFETY: called only on padding-free primitive scalars (`i32`, `i64`,
+    // `f32`, `f64`) on little-endian targets, where native bytes match PLAIN.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values)) }
+}
+
 /// Min and max of PLAIN-encoded `INT32` values.
+#[inline(never)]
 pub(crate) fn min_max_i32(bytes: &[u8], unsigned: bool) -> Option<(i32, i32)> {
     let (values, rest) = bytes.as_chunks::<4>();
     debug_assert!(rest.is_empty());
@@ -113,6 +120,7 @@ pub(crate) fn min_max_i32(bytes: &[u8], unsigned: bool) -> Option<(i32, i32)> {
 }
 
 /// Min and max of PLAIN-encoded `INT64` values.
+#[inline(never)]
 pub(crate) fn min_max_i64(bytes: &[u8], unsigned: bool) -> Option<(i64, i64)> {
     let (values, rest) = bytes.as_chunks::<8>();
     debug_assert!(rest.is_empty());
@@ -126,8 +134,13 @@ pub(crate) fn min_max_i64(bytes: &[u8], unsigned: bool) -> Option<(i64, i64)> {
 }
 
 macro_rules! int_min_max_values {
-    ($name:ident, $int:ty, $uint:ty) => {
+    ($name:ident, $bytes_fn:ident, $int:ty, $uint:ty) => {
         fn $name(values: &[$int], unsigned: bool) -> Option<($int, $int)> {
+            #[cfg(target_endian = "little")]
+            {
+                $bytes_fn(as_le_bytes(values), unsigned)
+            }
+            #[cfg(not(target_endian = "little"))]
             if unsigned {
                 min_max_by_key(values, |v| v as $uint, <$uint>::MIN, <$uint>::MAX)
                     .map(|(min, max)| (min as $int, max as $int))
@@ -138,12 +151,13 @@ macro_rules! int_min_max_values {
     };
 }
 
-int_min_max_values!(min_max_i32_values, i32, u32);
-int_min_max_values!(min_max_i64_values, i64, u64);
+int_min_max_values!(min_max_i32_values, min_max_i32, i32, u32);
+int_min_max_values!(min_max_i64_values, min_max_i64, i64, u64);
 
 macro_rules! float_min_max {
     ($name:ident, $values_name:ident, $float:ty, $int:ty, $uint:ty, $w:expr) => {
         /// Min, max and NaN count of PLAIN-encoded floats, see the module docs.
+        #[inline(never)]
         pub(crate) fn $name(bytes: &[u8]) -> Option<($float, $float, u64)> {
             let (values, _) = bytes.as_chunks::<$w>();
             float_min_max!(@body values, |v: [u8; $w]| <$uint>::from_le_bytes(v), $float, $int, $uint)
@@ -151,7 +165,14 @@ macro_rules! float_min_max {
 
         /// Min, max and NaN count of `values`, see the module docs.
         fn $values_name(values: &[$float]) -> Option<($float, $float, u64)> {
-            float_min_max!(@body values, <$float>::to_bits, $float, $int, $uint)
+            #[cfg(target_endian = "little")]
+            {
+                $name(as_le_bytes(values))
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                float_min_max!(@body values, <$float>::to_bits, $float, $int, $uint)
+            }
         }
     };
     (@body $values:ident, $bits:expr, $float:ty, $int:ty, $uint:ty) => {{
@@ -204,8 +225,6 @@ float_min_max!(min_max_f32, min_max_f32_values, f32, i32, u32, 4);
 float_min_max!(min_max_f64, min_max_f64_values, f64, i64, u64, 8);
 
 impl StatsValue for i32 {
-    const IS_FLOAT: bool = false;
-
     fn from_le(bytes: &[u8]) -> Self {
         Self::from_le_bytes(*bytes.first_chunk().expect("a whole value"))
     }
@@ -228,8 +247,6 @@ impl StatsValue for i32 {
 }
 
 impl StatsValue for i64 {
-    const IS_FLOAT: bool = false;
-
     fn from_le(bytes: &[u8]) -> Self {
         Self::from_le_bytes(*bytes.first_chunk().expect("a whole value"))
     }
@@ -252,8 +269,6 @@ impl StatsValue for i64 {
 }
 
 impl StatsValue for f32 {
-    const IS_FLOAT: bool = true;
-
     fn from_le(bytes: &[u8]) -> Self {
         Self::from_le_bytes(*bytes.first_chunk().expect("a whole value"))
     }
@@ -276,8 +291,6 @@ impl StatsValue for f32 {
 }
 
 impl StatsValue for f64 {
-    const IS_FLOAT: bool = true;
-
     fn from_le(bytes: &[u8]) -> Self {
         Self::from_le_bytes(*bytes.first_chunk().expect("a whole value"))
     }
