@@ -226,6 +226,85 @@ fn unpack32_to<const W: usize, T: Lane>(input: &[u8], out: &mut [MaybeUninit<T>;
     });
 }
 
+/// Packs whole 32-value chunks at runtime bit width `w` (`17..=31`) using a
+/// 64-bit accumulator to avoid spilling wide `[u32; W]` arrays.
+#[inline(never)]
+fn pack_chunks_wide(w: usize, chunks: &[[u32; 32]], out: &mut [u8]) {
+    debug_assert!((17..=31).contains(&w));
+    let stride = 4 * w;
+    assert!(out.len() >= chunks.len() * stride);
+    let w_u32 = w as u32;
+    let mut p = out.as_mut_ptr();
+    for c in chunks {
+        let mut acc = 0u64;
+        let mut bits = 0u32;
+        let mut wi = 0usize;
+        for &v in c {
+            acc |= u64::from(v) << bits;
+            bits += w_u32;
+            if bits >= 32 {
+                // SAFETY: `out` has at least `chunks.len() * stride` bytes and 32 values emit
+                // exactly `32 * w` bits, so `wi < w` on every flush.
+                unsafe {
+                    p.add(wi * 4)
+                        .cast::<u32>()
+                        .write_unaligned((acc as u32).to_le());
+                }
+                acc >>= 32;
+                bits -= 32;
+                wi += 1;
+            }
+        }
+        debug_assert_eq!(bits, 0);
+        debug_assert_eq!(wi, w);
+        // SAFETY: `out` holds `stride` bytes per chunk.
+        p = unsafe { p.add(stride) };
+    }
+}
+
+/// Unpacks whole 32-value groups at runtime bit width `w` (`17..=31`) without
+/// instantiating wide stack-spilling `unroll32!` bodies on x86_64 (where
+/// [`avx2`] already handles `1..=25` at runtime).
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(never)]
+fn unpack_groups_u32_wide(w: usize, src: &[u8], dst: &mut [[MaybeUninit<u32>; 32]]) {
+    debug_assert!((17..=31).contains(&w));
+    let stride = 4 * w;
+    assert!(src.len() >= dst.len() * stride);
+    let mask = (1u64 << w) - 1;
+    let (w2, w3, w4) = (2 * w, 3 * w, 4 * w);
+    let mut p = src.as_ptr();
+    for d in dst {
+        let mut bit = 0usize;
+        for chunk in d[..28].as_chunks_mut::<4>().0 {
+            let (b0, b1, b2, b3) = (bit, bit + w, bit + w2, bit + w3);
+            // SAFETY: for `i <= 27` and `w >= 17`, `27 * w + 64 <= 32 * w`,
+            // so `(b >> 3) + 8 <= stride`.
+            unsafe {
+                let x0 = u64::from_le(p.add(b0 >> 3).cast::<u64>().read_unaligned());
+                let x1 = u64::from_le(p.add(b1 >> 3).cast::<u64>().read_unaligned());
+                let x2 = u64::from_le(p.add(b2 >> 3).cast::<u64>().read_unaligned());
+                let x3 = u64::from_le(p.add(b3 >> 3).cast::<u64>().read_unaligned());
+                chunk[0].write(((x0 >> (b0 & 7)) & mask) as u32);
+                chunk[1].write(((x1 >> (b1 & 7)) & mask) as u32);
+                chunk[2].write(((x2 >> (b2 & 7)) & mask) as u32);
+                chunk[3].write(((x3 >> (b3 & 7)) & mask) as u32);
+            }
+            bit += w4;
+        }
+        // SAFETY: `28 * w + 64 <= 32 * w` for `w >= 17`, and `stride >= 68 >= 16`.
+        unsafe {
+            let x28 = u64::from_le(p.add(bit >> 3).cast::<u64>().read_unaligned());
+            d[28].write(((x28 >> (bit & 7)) & mask) as u32);
+            let tail = u128::from_le(p.add(stride - 16).cast::<u128>().read_unaligned());
+            d[29].write((((tail >> (128 - 3 * w)) as u64) & mask) as u32);
+            d[30].write((((tail >> (128 - 2 * w)) as u64) & mask) as u32);
+            d[31].write((((tail >> (128 - w)) as u64) & mask) as u32);
+            p = p.add(stride);
+        }
+    }
+}
+
 /// Packs whole 32-value chunks at runtime `bit_width` (`0..=32`) into `out`,
 /// writing `chunks.len() * 4 * bit_width` bytes.
 #[inline(never)]
@@ -233,9 +312,21 @@ pub(crate) fn pack_chunks(bit_width: u8, chunks: &[[u32; 32]], out: &mut [u8]) {
     if bit_width == 0 || chunks.is_empty() {
         return;
     }
+    if (17..=31).contains(&bit_width) {
+        pack_chunks_wide(usize::from(bit_width), chunks, out);
+        return;
+    }
+    if bit_width == 32 {
+        for (c, dst) in chunks.iter().zip(out.as_chunks_mut::<128>().0) {
+            for (&v, bytes) in c.iter().zip(dst.as_chunks_mut::<4>().0) {
+                *bytes = v.to_le_bytes();
+            }
+        }
+        return;
+    }
     with_bit_width!(
         bit_width,
-        [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
+        [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16],
         W => {
             for (c, dst) in chunks.iter().zip(out.as_chunks_mut::<{ 4 * W }>().0) {
                 pack32::<W>(c, dst);
@@ -276,9 +367,38 @@ pub(crate) fn unpack_groups_u32(bit_width: u8, src: &[u8], dst: &mut [[MaybeUnin
     if dst.is_empty() {
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if (17..=31).contains(&bit_width) {
+        unpack_groups_u32_wide(usize::from(bit_width), src, dst);
+        return;
+    }
+    if bit_width == 32 {
+        for (d, bytes) in dst.iter_mut().zip(src.as_chunks::<128>().0) {
+            for (slot, c) in d.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                slot.write(u32::from_le_bytes(*c));
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     with_bit_width!(
         bit_width,
-        [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32],
+        [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16],
+        W => {
+            for (d, bytes) in dst.iter_mut().zip(src.as_chunks::<{ 4 * W }>().0) {
+                unpack32_to::<W, u32>(bytes, d);
+            }
+        },
+        _ => {
+            for d in dst {
+                d.fill(MaybeUninit::new(0));
+            }
+        }
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    with_bit_width!(
+        bit_width,
+        [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31],
         W => {
             for (d, bytes) in dst.iter_mut().zip(src.as_chunks::<{ 4 * W }>().0) {
                 unpack32_to::<W, u32>(bytes, d);
@@ -582,12 +702,7 @@ fn unpack_u8_uninit_max(
     out: &mut [MaybeUninit<u8>],
 ) -> u32 {
     if (1..=4).contains(&bit_width) {
-        return with_bit_width!(
-            bit_width,
-            [1 2 3 4],
-            W => unpack_bytes_w::<W, true>(data, offset, out),
-            _ => 0
-        );
+        return unpack_bytes_narrow::<true>(bit_width, data, offset, out);
     }
     unpack_u8_wide(bit_width, data, offset, out, true)
 }
@@ -600,12 +715,7 @@ fn unpack_u8_uninit_nomax(
     out: &mut [MaybeUninit<u8>],
 ) -> u32 {
     if (1..=4).contains(&bit_width) {
-        return with_bit_width!(
-            bit_width,
-            [1 2 3 4],
-            W => unpack_bytes_w::<W, false>(data, offset, out),
-            _ => 0
-        );
+        return unpack_bytes_narrow::<false>(bit_width, data, offset, out);
     }
     unpack_u8_wide(bit_width, data, offset, out, false)
 }
@@ -755,104 +865,83 @@ unsafe fn unpack_bytes_avx2_bmi2<const W: usize, const MAX: bool>(
     top
 }
 
-/// [`unpack_uninit_w`] of `u8` values of `W` (1 to 4) bits, 8 at a time:
-/// uses a runtime-dispatched AVX2+BMI2 32-byte path on x86_64 and a
-/// bounds-check-hoisted portable 64-bit `spread8` path elsewhere, fusing
-/// `MAX` tracking into the single unpack pass.
-#[inline(always)]
-fn unpack_bytes_w<const W: usize, const MAX: bool>(
+/// Unpacks `u8` values of `bit_width` (`1..=4`), sharing head/tail handling
+/// across widths and specializing only the aligned 8-value full-group loop.
+fn unpack_bytes_narrow<const MAX: bool>(
+    bit_width: u8,
     data: &[u8],
     offset: usize,
     out: &mut [MaybeUninit<u8>],
 ) -> u32 {
-    // The values of group `g`, its `W` bytes read as they are but at the
-    // end of `data`, past which they are zeros
-    let group = |g: usize| {
-        let at = g.saturating_mul(W);
-        let x = match data.get(at..at.saturating_add(W)) {
-            Some(b) => {
-                let mut x = [0u8; 8];
-                x[..W].copy_from_slice(b);
-                u64::from_le_bytes(x)
-            }
-            None => read_u64_le(data, at) & low_bits(8 * W as u32),
-        };
-        spread8::<W>(x).to_le_bytes()
-    };
+    let w = usize::from(bit_width);
     let mut top = 0u8;
     let skip = offset % 8;
     let head = ((8 - skip) % 8).min(out.len());
     let (head_out, rest) = out.split_at_mut(head);
-    let mut g = offset / 8;
-    if head > 0 {
-        for (d, &v) in head_out.iter_mut().zip(&group(g)[skip..]) {
-            if MAX {
-                top = top.max(v);
-            }
-            d.write(v);
-        }
-        g += 1;
-    }
-    let (body, tail) = rest.as_chunks_mut::<8>();
-    let full_groups = (data.len() / W).saturating_sub(g).min(body.len());
-    if full_groups > 0 {
-        let src = &data[g * W..(g + full_groups) * W];
-        let body_full = &mut body[..full_groups];
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
-        let used_simd = if full_groups >= 4
-            && std::is_x86_feature_detected!("avx2")
-            && crate::cpu::has_fast_bmi2()
-        {
-            // SAFETY: AVX2 and fast BMI2 checked above; `src.len() == full_groups * W`.
-            let simd_top = unsafe { unpack_bytes_avx2_bmi2::<W, MAX>(src, body_full) };
-            if MAX {
-                top = top.max(simd_top);
-            }
-            true
-        } else {
-            false
-        };
-        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
-        let used_simd = false;
-
-        if !used_simd {
-            let mut max8 = [0u8; 8];
-            for (dst, chunk) in body_full.iter_mut().zip(src.as_chunks::<W>().0) {
-                let bytes = spread8::<W>(load_w_bytes::<W>(chunk)).to_le_bytes();
-                if MAX {
-                    for (m, &b) in max8.iter_mut().zip(&bytes) {
-                        *m = (*m).max(b);
-                    }
-                }
-                *dst = bytes.map(MaybeUninit::new);
-            }
-            if MAX {
-                for b in max8 {
-                    top = top.max(b);
-                }
-            }
-        }
-        g += full_groups;
-    }
-    for dst in &mut body[full_groups..] {
-        let bytes = group(g);
+    if !head_out.is_empty() {
+        unpack_chunks_dyn(w, data, offset, head_out);
         if MAX {
-            for b in bytes {
-                top = top.max(b);
-            }
+            // SAFETY: `unpack_chunks_dyn` initialized every byte in `head_out`.
+            let init = unsafe { std::slice::from_raw_parts(head_out.as_ptr().cast::<u8>(), head) };
+            top = init.iter().fold(top, |m, &v| m.max(v));
         }
-        *dst = bytes.map(MaybeUninit::new);
-        g += 1;
     }
-    if !tail.is_empty() {
-        for (d, v) in tail.iter_mut().zip(group(g)) {
-            if MAX {
-                top = top.max(v);
-            }
-            d.write(v);
+    let body_offset = offset.saturating_add(head);
+    let g = body_offset / 8;
+    let body = rest.as_chunks_mut::<8>().0;
+    let full_groups = (data.len() / w).saturating_sub(g).min(body.len());
+    if full_groups > 0 {
+        let src = &data[g * w..(g + full_groups) * w];
+        let body_full = &mut body[..full_groups];
+        let body_top = with_bit_width!(
+            bit_width,
+            [1 2 3 4],
+            W => unpack_bytes_full_w::<W, MAX>(src, body_full),
+            _ => unreachable!()
+        );
+        if MAX {
+            top = top.max(body_top);
+        }
+    }
+    let rem_start = full_groups * 8;
+    if rem_start < rest.len() {
+        let rem = &mut rest[rem_start..];
+        unpack_chunks_dyn(w, data, body_offset.saturating_add(rem_start), rem);
+        if MAX {
+            // SAFETY: `unpack_chunks_dyn` initialized every byte in `rem`.
+            let init = unsafe { std::slice::from_raw_parts(rem.as_ptr().cast::<u8>(), rem.len()) };
+            top = init.iter().fold(top, |m, &v| m.max(v));
         }
     }
     if MAX { top.into() } else { 0 }
+}
+
+#[inline(always)]
+fn unpack_bytes_full_w<const W: usize, const MAX: bool>(
+    src: &[u8],
+    body_full: &mut [[MaybeUninit<u8>; 8]],
+) -> u8 {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if body_full.len() >= 4 && std::is_x86_feature_detected!("avx2") && crate::cpu::has_fast_bmi2()
+    {
+        // SAFETY: AVX2 and fast BMI2 checked above; `src.len() == body_full.len() * W`.
+        return unsafe { unpack_bytes_avx2_bmi2::<W, MAX>(src, body_full) };
+    }
+    let mut max8 = [0u8; 8];
+    for (dst, chunk) in body_full.iter_mut().zip(src.as_chunks::<W>().0) {
+        let bytes = spread8::<W>(load_w_bytes::<W>(chunk)).to_le_bytes();
+        if MAX {
+            for (m, &b) in max8.iter_mut().zip(&bytes) {
+                *m = (*m).max(b);
+            }
+        }
+        *dst = bytes.map(MaybeUninit::new);
+    }
+    if MAX {
+        max8.into_iter().fold(0, u8::max)
+    } else {
+        0
+    }
 }
 
 /// How the values `offset..offset + n` of the `w`-bit values packed in a
@@ -1763,6 +1852,48 @@ mod tests {
                     assert_eq!(ret_max, want_max, "max w={w} off={offset} len={len}");
                     assert_eq!(out_max, want, "max-out w={w} off={offset} len={len}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn unpack_and_pack_wide_groups_match_reference() {
+        let mut rng = StdRng::seed_from_u64(0x1731_CAFE);
+        for w in 17usize..=31 {
+            let mask = (1u32 << w) - 1;
+            for groups in [0usize, 1, 2, 5] {
+                let mut chunks = Vec::with_capacity(groups);
+                for g in 0..groups {
+                    let mut c = [0u32; 32];
+                    for (i, slot) in c.iter_mut().enumerate() {
+                        *slot = match (g, i % 4) {
+                            (0, 0) => 0,
+                            (0, 1) => mask,
+                            (0, 2) => 1u32 << (w - 1),
+                            _ => rng.random::<u32>() & mask,
+                        };
+                    }
+                    chunks.push(c);
+                }
+                let mut packed = vec![0xA5u8; groups * 4 * w];
+                pack_chunks_wide(w, &chunks, &mut packed);
+
+                let mut want_ref = Vec::with_capacity(groups * 32);
+                for i in 0..groups * 32 {
+                    want_ref.push(reference(&packed, w as u8, i));
+                }
+                let flat: Vec<u32> = chunks.iter().flatten().copied().collect();
+                assert_eq!(want_ref, flat, "pack_chunks_wide w={w} groups={groups}");
+
+                let mut dst = vec![[const { MaybeUninit::<u32>::uninit() }; 32]; groups];
+                unpack_groups_u32_wide(w, &packed, &mut dst);
+                // SAFETY: `unpack_groups_u32_wide` initialized every slot.
+                let got: Vec<u32> = dst
+                    .iter()
+                    .flatten()
+                    .map(|m| unsafe { m.assume_init() })
+                    .collect();
+                assert_eq!(got, flat, "unpack_groups_u32_wide w={w} groups={groups}");
             }
         }
     }
