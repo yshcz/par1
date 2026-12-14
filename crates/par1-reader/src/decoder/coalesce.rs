@@ -9,11 +9,20 @@ use par1_ir::schema::{DataType as D, Field as IrField, Schema};
 use par1_ir::{IrBatch, IrColumn, IrNulls, Offset};
 
 use crate::gather::{
-    GatherOffset, Span, append_list_offsets, gather, gather_validity, share_view_backing,
+    GatherOffset, Span, append_list_offsets, gather, gather_validity, reinterpret_values,
+    share_view_backing, values_scalar_bytes,
 };
 
+#[cold]
+#[inline(never)]
 fn invalid_ir_concat() -> ParquetError {
     ParquetError::InvalidInput("column layout or range does not match native concatenation".into())
+}
+
+#[cold]
+#[inline(never)]
+fn dict_key_overflow(key: usize) -> ParquetError {
+    ParquetError::InvalidInput(format!("Dictionary key {key} overflows key type"))
 }
 
 fn sum_rows(lengths: impl IntoIterator<Item = usize>) -> Result<usize> {
@@ -435,32 +444,18 @@ fn concat_ir_dict(key: &D, value: &D, spans: &[Span<'_>], len: usize) -> Result<
     } else {
         let value_spans: Vec<_> = dicts.iter().map(|v| span(v, 0, v.len())).collect();
         let values = concat_ir_spans(value, &value_spans)?.into_shared();
-        macro_rules! remap {
-            ($lane:ident, $ty:ty) => {
-                remap_ir_keys::<$ty>(
-                    spans,
-                    &key_spans,
-                    &dicts,
-                    len,
-                    |keys| match keys {
-                        C::$lane(values) => Some(values),
-                        _ => None,
-                    },
-                    C::$lane,
-                )?
-            };
-        }
-        let keys = match key {
-            D::Int8 => remap!(Int8, i8),
-            D::Int16 => remap!(Int16, i16),
-            D::Int32 => remap!(Int32, i32),
-            D::Int64 => remap!(Int64, i64),
-            D::UInt8 => remap!(UInt8, u8),
-            D::UInt16 => remap!(UInt16, u16),
-            D::UInt32 => remap!(UInt32, u32),
-            D::UInt64 => remap!(UInt64, u64),
+        let kind = match key {
+            D::Int8 => DictKeyKind::Int8,
+            D::Int16 => DictKeyKind::Int16,
+            D::Int32 => DictKeyKind::Int32,
+            D::Int64 => DictKeyKind::Int64,
+            D::UInt8 => DictKeyKind::UInt8,
+            D::UInt16 => DictKeyKind::UInt16,
+            D::UInt32 => DictKeyKind::UInt32,
+            D::UInt64 => DictKeyKind::UInt64,
             _ => return Err(invalid_ir_concat()),
         };
+        let keys = remap_ir_keys(kind, spans, &key_spans, &dicts, len)?;
         (keys, Arc::new(values))
     };
     Ok(IrColumn::new(
@@ -497,53 +492,216 @@ fn fold_dict_validity(keys: IrColumn, outer: IrNulls) -> Result<IrColumn> {
     Ok(IrColumn::new(data, offset, len, Some(validity))?)
 }
 
-fn remap_ir_keys<K: Scalar + Default + TryFrom<usize>>(
+#[derive(Clone, Copy)]
+enum DictKeyKind {
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+}
+
+impl DictKeyKind {
+    fn width(self) -> usize {
+        match self {
+            Self::Int8 | Self::UInt8 => 1,
+            Self::Int16 | Self::UInt16 => 2,
+            Self::Int32 | Self::UInt32 => 4,
+            Self::Int64 | Self::UInt64 => 8,
+        }
+    }
+
+    fn max_key(self) -> u64 {
+        match self {
+            Self::Int8 => i8::MAX as u64,
+            Self::Int16 => i16::MAX as u64,
+            Self::Int32 => i32::MAX as u64,
+            Self::Int64 => i64::MAX as u64,
+            Self::UInt8 => u64::from(u8::MAX),
+            Self::UInt16 => u64::from(u16::MAX),
+            Self::UInt32 => u64::from(u32::MAX),
+            Self::UInt64 => u64::MAX,
+        }
+    }
+
+    fn source_bytes(self, data: &C) -> Result<&[u8]> {
+        match (self, data) {
+            (Self::Int8, C::Int8(v)) => values_scalar_bytes(v),
+            (Self::Int16, C::Int16(v)) => values_scalar_bytes(v),
+            (Self::Int32, C::Int32(v)) => values_scalar_bytes(v),
+            (Self::Int64, C::Int64(v)) => values_scalar_bytes(v),
+            (Self::UInt8, C::UInt8(v)) => values_scalar_bytes(v),
+            (Self::UInt16, C::UInt16(v)) => values_scalar_bytes(v),
+            (Self::UInt32, C::UInt32(v)) => values_scalar_bytes(v),
+            (Self::UInt64, C::UInt64(v)) => values_scalar_bytes(v),
+            _ => Err(invalid_ir_concat()),
+        }
+    }
+
+    /// SAFETY: `ptr` must be valid for reads of `self.width()` initialized bytes.
+    #[inline]
+    unsafe fn read(self, ptr: *const u8) -> Result<usize> {
+        // SAFETY: caller guarantees `self.width()` readable bytes at `ptr`.
+        let key = unsafe {
+            match self {
+                Self::Int8 => usize::try_from(ptr.cast::<i8>().read()).ok(),
+                Self::Int16 => usize::try_from(ptr.cast::<i16>().read_unaligned()).ok(),
+                Self::Int32 => usize::try_from(ptr.cast::<i32>().read_unaligned()).ok(),
+                Self::Int64 => usize::try_from(ptr.cast::<i64>().read_unaligned()).ok(),
+                Self::UInt8 => Some(usize::from(ptr.read())),
+                Self::UInt16 => Some(usize::from(ptr.cast::<u16>().read_unaligned())),
+                Self::UInt32 => usize::try_from(ptr.cast::<u32>().read_unaligned()).ok(),
+                Self::UInt64 => usize::try_from(ptr.cast::<u64>().read_unaligned()).ok(),
+            }
+        };
+        key.ok_or_else(invalid_ir_concat)
+    }
+
+    /// SAFETY: `ptr` must be valid for writes of `self.width()` bytes.
+    #[inline]
+    unsafe fn write(self, ptr: *mut u8, value: u64) {
+        // SAFETY: caller guarantees `self.width()` writable bytes at `ptr`.
+        unsafe {
+            match self.width() {
+                1 => ptr.write(value as u8),
+                2 => ptr.cast::<u16>().write_unaligned(value as u16),
+                4 => ptr.cast::<u32>().write_unaligned(value as u32),
+                8 => ptr.cast::<u64>().write_unaligned(value),
+                _ => unreachable!("valid dictionary key width"),
+            }
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn remap_ir_keys_bytes(
+    kind: DictKeyKind,
     spans: &[Span<'_>],
     key_spans: &[Span<'_>],
     dicts: &[&Arc<IrColumn>],
     len: usize,
-    get: impl Fn(&C) -> Option<&Values<K>>,
-    wrap: impl FnOnce(Values<K>) -> C,
-) -> Result<IrColumn>
-where
-    usize: TryFrom<K>,
-{
-    let mut keys = Vec::with_capacity(len);
+    mut dst: *mut u8,
+) -> Result<Option<IrNulls>> {
+    let width = kind.width();
+    let max_key = kind.max_key();
     let mut valid = BitBufferBuilder::try_with_capacity(len)?;
     let mut nulls = 0;
     let mut base = 0usize;
     for ((part, key_part), values) in spans.iter().zip(key_spans).zip(dicts) {
         let (column, start) = part.source.expect("validated span");
         let (source, key_at) = key_part.source.expect("key span");
-        let data = get(source.data())
-            .ok_or_else(invalid_ir_concat)?
-            .as_slice()?;
-        let at = source.offset() + key_at;
-        let data = data.get(at..at + part.len).ok_or_else(invalid_ir_concat)?;
+        let all = kind.source_bytes(source.data())?;
+        let at = (source.offset() + key_at)
+            .checked_mul(width)
+            .ok_or_else(invalid_ir_concat)?;
+        let byte_len = part.len.checked_mul(width).ok_or_else(invalid_ir_concat)?;
+        let data = all
+            .get(at..at.checked_add(byte_len).ok_or_else(invalid_ir_concat)?)
+            .ok_or_else(invalid_ir_concat)?;
         let parent_valid = column.nulls().map(IrNulls::mask);
         let key_valid = source.nulls().map(IrNulls::mask);
-        for (i, &key) in data.iter().enumerate() {
+        for i in 0..part.len {
             let is_valid = parent_valid.is_none_or(|v| v.is_valid(start + i))
                 && key_valid.is_none_or(|v| v.is_valid(key_at + i));
-            if is_valid {
-                let key = usize::try_from(key).map_err(|_| invalid_ir_concat())?;
+            let out_val = if is_valid {
+                // SAFETY: `i * width + width <= data.len()`.
+                let key = unsafe { kind.read(data.as_ptr().add(i * width))? };
                 if key >= values.len() {
                     return Err(invalid_ir_concat());
                 }
-                let key = sum_rows([base, key])?;
-                keys.push(K::try_from(key).map_err(|_| {
-                    ParquetError::InvalidInput(format!("Dictionary key {key} overflows key type"))
-                })?);
+                let remapped = sum_rows([base, key])?;
+                let as_u64 = u64::try_from(remapped).map_err(|_| dict_key_overflow(remapped))?;
+                if as_u64 > max_key {
+                    return Err(dict_key_overflow(remapped));
+                }
+                as_u64
             } else {
                 nulls += 1;
-                keys.push(K::default());
+                0
+            };
+            // SAFETY: caller reserved `len * width` writable bytes at `dst`.
+            unsafe {
+                kind.write(dst, out_val);
+                dst = dst.add(width);
             }
             valid.append(is_valid);
         }
         base = sum_rows([base, values.len()])?;
     }
-    let valid = (nulls != 0).then(|| IrNulls::from_valid_bits(valid.finish_bitmap()));
-    Ok(IrColumn::new(wrap(Values::Owned(keys)), 0, len, valid)?)
+    Ok((nulls != 0).then(|| IrNulls::from_valid_bits(valid.finish_bitmap())))
+}
+
+#[inline(never)]
+fn remap_ir_keys_unit<U: Scalar>(
+    kind: DictKeyKind,
+    spans: &[Span<'_>],
+    key_spans: &[Span<'_>],
+    dicts: &[&Arc<IrColumn>],
+    len: usize,
+) -> Result<(Values<U>, Option<IrNulls>)> {
+    let mut keys = Vec::<U>::with_capacity(len);
+    // SAFETY: `keys` has capacity for `len` elements of `U` (`size_of::<U>() == kind.width()`).
+    let valid = unsafe {
+        let v = remap_ir_keys_bytes(
+            kind,
+            spans,
+            key_spans,
+            dicts,
+            len,
+            keys.as_mut_ptr().cast::<u8>(),
+        )?;
+        keys.set_len(len);
+        v
+    };
+    Ok((Values::Owned(keys), valid))
+}
+
+#[inline(never)]
+fn remap_ir_keys(
+    kind: DictKeyKind,
+    spans: &[Span<'_>],
+    key_spans: &[Span<'_>],
+    dicts: &[&Arc<IrColumn>],
+    len: usize,
+) -> Result<IrColumn> {
+    let (data, valid) = match kind {
+        DictKeyKind::Int8 => {
+            let (k, v) = remap_ir_keys_unit::<u8>(kind, spans, key_spans, dicts, len)?;
+            (C::Int8(reinterpret_values(k)), v)
+        }
+        DictKeyKind::UInt8 => {
+            let (k, v) = remap_ir_keys_unit::<u8>(kind, spans, key_spans, dicts, len)?;
+            (C::UInt8(k), v)
+        }
+        DictKeyKind::Int16 => {
+            let (k, v) = remap_ir_keys_unit::<u16>(kind, spans, key_spans, dicts, len)?;
+            (C::Int16(reinterpret_values(k)), v)
+        }
+        DictKeyKind::UInt16 => {
+            let (k, v) = remap_ir_keys_unit::<u16>(kind, spans, key_spans, dicts, len)?;
+            (C::UInt16(k), v)
+        }
+        DictKeyKind::Int32 => {
+            let (k, v) = remap_ir_keys_unit::<u32>(kind, spans, key_spans, dicts, len)?;
+            (C::Int32(reinterpret_values(k)), v)
+        }
+        DictKeyKind::UInt32 => {
+            let (k, v) = remap_ir_keys_unit::<u32>(kind, spans, key_spans, dicts, len)?;
+            (C::UInt32(k), v)
+        }
+        DictKeyKind::Int64 => {
+            let (k, v) = remap_ir_keys_unit::<u64>(kind, spans, key_spans, dicts, len)?;
+            (C::Int64(reinterpret_values(k)), v)
+        }
+        DictKeyKind::UInt64 => {
+            let (k, v) = remap_ir_keys_unit::<u64>(kind, spans, key_spans, dicts, len)?;
+            (C::UInt64(k), v)
+        }
+    };
+    Ok(IrColumn::new(data, 0, len, valid)?)
 }
 
 /// Running representability bound for coalescing a single column across
