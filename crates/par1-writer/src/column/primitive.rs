@@ -13,7 +13,7 @@
 
 use par1_format::errors::Result;
 use par1_format::schema::{ColumnDescriptor, ColumnPath};
-use par1_format::statistics::Statistics;
+use par1_format::statistics::{StatValue, Statistics};
 use par1_format::types::{Encoding, SortOrder, Type as PhysicalType};
 use par1_ir::IrColumn;
 use par1_ir::column::{ColumnData, Int256, Scalar, Values};
@@ -40,7 +40,7 @@ use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
 use par1_kernel::delta::{DeltaBitPackEncoder, DeltaInt};
 use par1_kernel::dict::{FixedDictionary, FixedValue};
 use par1_kernel::plain::{self, PlainValue};
-use par1_kernel::validity::{compact_into, prefix_with_values, valid_runs};
+use par1_kernel::validity::{compact_copy_width, prefix_with_values, valid_runs};
 
 /// Probe length, in buckets, that signals colliding input, abandoning the
 /// dictionary. The table picks new hash multipliers first.
@@ -65,41 +65,110 @@ pub(crate) struct Kernels<P> {
     borrow: Option<BorrowFn>,
 }
 
-/// A physical value of a primitive column.
-pub(crate) trait PhysicalValue: StatsValue + FixedValue + Scalar + Default {
-    /// The `DELTA_BINARY_PACKED` integer of the type; floats have none, and
-    /// name an integer only to fill the type parameter.
-    type Delta: DeltaInt;
+/// Integer bit-storage backing both integer and float primitive columns.
+///
+/// `FLOAT` and `DOUBLE` columns reinterpret their values as `i32` / `i64` so
+/// dictionary, PLAIN, `BYTE_STREAM_SPLIT`, and bloom paths share a single
+/// monomorphization per width; `is_float` only gates statistics semantics and
+/// disallows `DELTA_BINARY_PACKED`.
+pub(crate) trait PhysicalValue:
+    StatsValue + FixedValue + DeltaInt + Scalar + Default
+{
+    type Float: StatsValue;
 
-    /// `values` as `DELTA_BINARY_PACKED` integers, if the type is one.
-    fn as_delta(values: &[Self]) -> Option<&[Self::Delta]>;
+    fn from_float(v: Self::Float) -> Self;
+    fn to_float(self) -> Self::Float;
+
+    fn min_max_mode(bytes: &[u8], unsigned: bool, is_float: bool) -> Option<(Self, Self, u64)> {
+        if is_float {
+            Self::Float::min_max(bytes, false)
+                .map(|(lo, hi, n)| (Self::from_float(lo), Self::from_float(hi), n))
+        } else {
+            Self::min_max(bytes, unsigned)
+        }
+    }
+
+    fn min_max_values_mode(
+        values: &[Self],
+        unsigned: bool,
+        is_float: bool,
+    ) -> Option<(Self, Self, u64)> {
+        if is_float {
+            const {
+                assert!(size_of::<Self>() == size_of::<Self::Float>());
+                assert!(align_of::<Self>() == align_of::<Self::Float>());
+            }
+            // SAFETY: `Self` (`i32`/`i64`) and `Self::Float` (`f32`/`f64`) are
+            // padding-free scalars of identical size and alignment with all
+            // bit patterns valid.
+            let floats = unsafe {
+                std::slice::from_raw_parts(values.as_ptr().cast::<Self::Float>(), values.len())
+            };
+            Self::Float::min_max_values(floats, false)
+                .map(|(lo, hi, n)| (Self::from_float(lo), Self::from_float(hi), n))
+        } else {
+            Self::min_max_values(values, unsigned)
+        }
+    }
+
+    fn update_min_max(
+        acc: &mut MinMax<Self>,
+        min: Self,
+        max: Self,
+        unsigned: bool,
+        is_float: bool,
+    ) {
+        if is_float {
+            let mut f = MinMax {
+                min: acc.min.map(Self::to_float),
+                max: acc.max.map(Self::to_float),
+            };
+            f.update(min.to_float(), max.to_float(), false);
+            acc.min = f.min.map(Self::from_float);
+            acc.max = f.max.map(Self::from_float);
+        } else {
+            acc.update(min, max, unsigned);
+        }
+    }
+
+    fn to_stat(self, is_float: bool) -> StatValue {
+        if is_float {
+            self.to_float().into()
+        } else {
+            self.into()
+        }
+    }
+
+    fn index_order(unsigned: bool, is_float: bool) -> IndexOrder {
+        if is_float {
+            le_order::<Self::Float>(false)
+        } else {
+            le_order::<Self>(unsigned)
+        }
+    }
 }
 
 impl PhysicalValue for i32 {
-    type Delta = i32;
-    fn as_delta(values: &[Self]) -> Option<&[i32]> {
-        Some(values)
+    type Float = f32;
+
+    fn from_float(v: f32) -> Self {
+        v.to_bits() as Self
+    }
+
+    fn to_float(self) -> f32 {
+        f32::from_bits(self as u32)
     }
 }
 
 impl PhysicalValue for i64 {
-    type Delta = i64;
-    fn as_delta(values: &[Self]) -> Option<&[i64]> {
-        Some(values)
-    }
-}
+    type Float = f64;
 
-impl PhysicalValue for f32 {
-    type Delta = i32;
-    fn as_delta(_: &[Self]) -> Option<&[i32]> {
-        None
+    fn from_float(v: f64) -> Self {
+        v.to_bits() as Self
     }
-}
 
-impl PhysicalValue for f64 {
-    type Delta = i64;
-    fn as_delta(_: &[Self]) -> Option<&[i64]> {
-        None
+    fn to_float(self) -> f64 {
+        f64::from_bits(self as u64)
     }
 }
 
@@ -118,18 +187,20 @@ pub(crate) enum Fallback<D: DeltaInt> {
 }
 
 impl<D: DeltaInt> Fallback<D> {
-    /// The fallback of the column `descr` of `P`, or `None` for an encoding
-    /// this writer cannot write it in.
-    fn try_new<P: PhysicalValue<Delta = D>>(
+    /// The fallback of the column `descr`, or `None` for an encoding this
+    /// writer cannot write it in.
+    fn try_new(
+        width: usize,
+        is_float: bool,
         descr: &ColumnDescriptor,
         props: &WriteOptions,
     ) -> Option<Self> {
         Some(match fallback_encoding(descr, props) {
             Encoding::PLAIN => Self::Plain,
             Encoding::BYTE_STREAM_SPLIT => {
-                Self::Split(ByteStreamSplitEncoder::try_new(P::WIDTH).ok()?)
+                Self::Split(ByteStreamSplitEncoder::try_new(width).ok()?)
             }
-            Encoding::DELTA_BINARY_PACKED if P::as_delta(&[]).is_some() => {
+            Encoding::DELTA_BINARY_PACKED if !is_float => {
                 let mut encoder = DeltaBitPackEncoder::new(delta_layout::<D>(descr, props));
                 encoder.begin_open();
                 Self::Delta {
@@ -225,6 +296,7 @@ impl<P: PhysicalValue> Keyed<P> {
 #[derive(Debug, Clone, Copy)]
 struct Config {
     unsigned: bool,
+    is_float: bool,
     /// Rows per page in the fallback encoding, from the row count limit and,
     /// for encodings of known size, the byte limit.
     fallback_rows: usize,
@@ -232,12 +304,12 @@ struct Config {
     header_statistics: bool,
 }
 
-/// Encoder of a fixed-width physical type `P`, reading one input type.
+/// Encoder of a fixed-width physical type stored as `P`, reading one input type.
 pub(crate) struct PrimitiveEncoder<P: PhysicalValue> {
     kernels: Kernels<P>,
     config: Config,
     dict: Dictionary<FixedDictionary<P::Bits>>,
-    fallback: Fallback<P::Delta>,
+    fallback: Fallback<P>,
     /// For `DictionaryArray` input, made on its first array.
     keyed: Option<Box<Keyed<P>>>,
     /// Gathered or converted values of one step, or of one segment of a
@@ -272,7 +344,8 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
     fn new(
         kernels: Kernels<P>,
         unsigned: bool,
-        fallback: Fallback<P::Delta>,
+        is_float: bool,
+        fallback: Fallback<P>,
         policy: AbandonPolicy,
         path: &ColumnPath,
         props: &WriteOptions,
@@ -287,6 +360,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
             kernels,
             config: Config {
                 unsigned,
+                is_float,
                 fallback_rows,
                 statistics,
                 header_statistics: statistics == StatisticsLevel::Page
@@ -332,15 +406,16 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
     fn keyed_step(&mut self, array: &IrColumn, offset: usize, rows: usize) -> Result<()> {
         let array = downcast_keyed(array)?;
         let unsigned = self.config.unsigned;
+        let is_float = self.config.is_float;
         let keyed = &mut **self.keyed.get_or_insert_with(Box::default);
         keyed.load(array, self.kernels.gather)?;
 
         if self.config.statistics != StatisticsLevel::None {
-            if P::IS_FLOAT {
+            if is_float {
                 // NaNs are counted per row
                 let physical = keyed.gather(array, offset, rows, &mut self.scratch)?;
-                if let Some((min, max, nans)) = P::min_max_values(physical, unsigned) {
-                    self.page.update(min, max, unsigned);
+                if let Some((min, max, nans)) = P::min_max_values_mode(physical, false, true) {
+                    P::update_min_max(&mut self.page, min, max, false, true);
                     self.page_nans += nans;
                 }
             } else {
@@ -360,7 +435,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
         remap.map(array, offset, rows, &mut dict.keys, |entries, out| {
             pending.clear();
             pending.extend(entries.iter().map(|&k| physical[k as usize]));
-            let range = match P::IS_FLOAT {
+            let range = match is_float {
                 true => None,
                 false => P::min_max_values(pending, unsigned).map(|(min, max, _)| (min, max)),
             };
@@ -421,15 +496,16 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
     /// returns the page statistics.
     fn page_stats(&mut self, (min, max, nans): (P, P, u64), null_count: u64) -> PageStats {
         let unsigned = self.config.unsigned;
-        self.chunk.update(min, max, unsigned);
-        let nan_count = P::IS_FLOAT.then_some(nans);
+        let is_float = self.config.is_float;
+        P::update_min_max(&mut self.chunk, min, max, unsigned, is_float);
+        let nan_count = is_float.then_some(nans);
 
         if let Some(n) = nan_count {
             *self.chunk_nans.get_or_insert(0) += n;
         }
 
         let header = self.config.header_statistics.then(|| {
-            Statistics::new(Some(min.into()), Some(max.into()))
+            Statistics::new(Some(min.to_stat(is_float)), Some(max.to_stat(is_float)))
                 .with_null_count(Some(null_count))
                 .with_nan_count(nan_count)
         });
@@ -486,9 +562,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
             hashes.insert_plain(physical)?;
         }
 
-        if let Some(ints) = P::as_delta(physical) {
-            encoder.put(blocks, ints);
-        }
+        encoder.put(blocks, physical);
 
         cut.took(values, encoder.estimated_len());
 
@@ -504,6 +578,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
     ) -> Result<Option<(P, P, u64)>> {
         let stats = self.config.statistics != StatisticsLevel::None;
         let unsigned = self.config.unsigned;
+        let is_float = self.config.is_float;
 
         match &mut self.fallback {
             Fallback::Plain => {
@@ -529,7 +604,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
                 }
 
                 Ok(stats
-                    .then(|| P::min_max(&out[values_start..], unsigned))
+                    .then(|| P::min_max_mode(&out[values_start..], unsigned, is_float))
                     .flatten())
             }
             Fallback::Split(split) => {
@@ -550,8 +625,11 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
                         scratch,
                     )?;
 
-                    if stats && let Some((min, max, nans)) = P::min_max_values(physical, unsigned) {
-                        self.page.update(min, max, unsigned);
+                    if stats
+                        && let Some((min, max, nans)) =
+                            P::min_max_values_mode(physical, unsigned, is_float)
+                    {
+                        P::update_min_max(&mut self.page, min, max, unsigned, is_float);
                         self.page_nans += nans;
                     }
 
@@ -637,11 +715,12 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         let physical = gather(array, offset, rows, values < rows, &mut self.scratch)?;
         debug_assert_eq!(physical.len(), values);
         let unsigned = self.config.unsigned;
+        let is_float = self.config.is_float;
 
-        if let Some((min, max, nans)) = P::min_max_values(physical, unsigned) {
-            self.page.update(min, max, unsigned);
+        if let Some((min, max, nans)) = P::min_max_values_mode(physical, unsigned, is_float) {
+            P::update_min_max(&mut self.page, min, max, unsigned, is_float);
             self.page_nans += nans;
-            let range = (!P::IS_FLOAT).then_some((min, max));
+            let range = (!is_float).then_some((min, max));
             self.dict
                 .values
                 .intern(physical, range, &mut self.dict.keys)?;
@@ -762,7 +841,7 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
 
         let stats = match self.config.statistics {
             StatisticsLevel::None => None,
-            _ => P::min_max(bytes.bytes(), self.config.unsigned)
+            _ => P::min_max_mode(bytes.bytes(), self.config.unsigned, self.config.is_float)
                 .map(|m| self.page_stats(m, null_count as u64)),
         };
 
@@ -781,11 +860,11 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
     }
 
     fn index_order(&self) -> IndexOrder {
-        le_order::<P>(self.config.unsigned)
+        P::index_order(self.config.unsigned, self.config.is_float)
     }
 
     fn is_float(&self) -> bool {
-        P::IS_FLOAT
+        self.config.is_float
     }
 
     fn take_chunk_statistics(
@@ -795,7 +874,11 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         distinct: Option<u64>,
     ) -> Statistics {
         let chunk = std::mem::take(&mut self.chunk);
-        let (min, max) = (chunk.min.map(P::into), chunk.max.map(P::into));
+        let is_float = self.config.is_float;
+        let (min, max) = (
+            chunk.min.map(|v| v.to_stat(is_float)),
+            chunk.max.map(|v| v.to_stat(is_float)),
+        );
         let encoding = if signed {
             par1_format::statistics::MinMaxEncoding::CurrentAndDeprecated
         } else {
@@ -874,6 +957,34 @@ primitives!(
     Float32: f32, Float64: f64, Decimal128: i128, Decimal256: Int256,
 );
 
+#[inline(never)]
+fn append_native_u32(
+    array: &IrColumn,
+    values: &[u32],
+    offset: usize,
+    len: usize,
+    valid: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let selection = known_mask_window(validity(array), offset, len, valid)?;
+    plain::encode(&values[offset..offset + len], selection, out);
+    Ok(())
+}
+
+#[inline(never)]
+fn append_native_u64(
+    array: &IrColumn,
+    values: &[u64],
+    offset: usize,
+    len: usize,
+    valid: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let selection = known_mask_window(validity(array), offset, len, valid)?;
+    plain::encode(&values[offset..offset + len], selection, out);
+    Ok(())
+}
+
 /// Appends Arrow values whose native representation is the PLAIN encoding.
 fn append_native_values<S>(
     array: &IrColumn,
@@ -887,10 +998,25 @@ where
     S::Native: PlainValue,
 {
     let values = window(S::values(array)?, array)?;
-    let selection = known_mask_window(validity(array), offset, len, valid)?;
-    plain::encode(&values[offset..offset + len], selection, out);
-
-    Ok(())
+    match size_of::<S::Native>() {
+        4 => {
+            const { assert!(size_of::<S::Native>() != 4 || align_of::<S::Native>() == 4) };
+            // SAFETY: `S::Native` is a sealed padding-free `Scalar` of size and align 4,
+            // and `to_le_bytes` matches `u32::to_le_bytes` for `i32`/`u32`/`f32`.
+            let raw =
+                unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), values.len()) };
+            append_native_u32(array, raw, offset, len, valid, out)
+        }
+        8 => {
+            const { assert!(size_of::<S::Native>() != 8 || align_of::<S::Native>() == 8) };
+            // SAFETY: `S::Native` is a sealed padding-free `Scalar` of size and align 8,
+            // and `to_le_bytes` matches `u64::to_le_bytes` for `i64`/`u64`/`f64`.
+            let raw =
+                unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u64>(), values.len()) };
+            append_native_u64(array, raw, offset, len, valid, out)
+        }
+        _ => unreachable!("primitive native widths are 4 or 8"),
+    }
 }
 
 /// Appends `convert(v)` for the valid Arrow values `v`.
@@ -907,36 +1033,93 @@ where
     S: InputPrimitive,
     P: PlainValue,
 {
-    let values = window(S::values(array)?, array)?;
+    let values = &window(S::values(array)?, array)?[offset..offset + len];
     let selection = known_mask_window(validity(array), offset, len, valid)?;
-    plain::encode_mapped(&values[offset..offset + len], selection, out, |v| {
-        convert(v).plain_bytes()
-    });
-
+    if valid == 0 {
+        return Ok(());
+    }
+    const { assert!(size_of::<P::PlainBytes>() == size_of::<P>()) };
+    let width = size_of::<P>();
+    let total = valid * width;
+    let start = out.len();
+    out.reserve(total);
+    // SAFETY: `out` has capacity for `start + total` bytes and `valid_runs`
+    // yields exactly `valid` indices within `0..len`.
+    unsafe {
+        let mut dst = out.as_mut_ptr().add(start);
+        for (s, e) in valid_runs(selection, len) {
+            for &v in &values[s..e] {
+                dst.cast::<P::PlainBytes>()
+                    .write_unaligned(convert(v).plain_bytes());
+                dst = dst.add(width);
+            }
+        }
+        debug_assert_eq!(dst.offset_from(out.as_ptr().add(start)) as usize, total);
+        out.set_len(start + total);
+    }
     Ok(())
 }
 
-/// Gathers Arrow values that are physical values, see [`GatherFn`].
-fn gather_native<'a, S>(
+#[inline(never)]
+unsafe fn compact_mask_width(
+    width: usize,
+    src: *const u8,
+    len: usize,
+    mask: par1_ir::Mask<'_>,
+    writable: usize,
+    dst: *mut u8,
+) -> usize {
+    let chunks = par1_ir::bit::BitChunks::new(mask.bytes(), mask.offset(), mask.len());
+    // SAFETY: caller guarantees `src` and `dst` are non-overlapping, aligned to
+    // `width` (4 or 8), and valid for `len` / `writable` elements.
+    unsafe { compact_copy_width(width, src, len, &chunks, writable, dst) }
+}
+
+/// Gathers Arrow values whose bits are already physical values `P`, see [`GatherFn`].
+fn gather_native_as<'a, S, P>(
     array: &'a IrColumn,
     offset: usize,
     len: usize,
     has_nulls: bool,
-    scratch: &'a mut Vec<S::Native>,
-) -> Result<&'a [S::Native]>
+    scratch: &'a mut Vec<P>,
+) -> Result<&'a [P]>
 where
     S: InputPrimitive,
+    P: Scalar,
 {
-    let values = window(S::values(array)?, array)?;
-    let values = &values[offset..offset + len];
+    const {
+        assert!(size_of::<S::Native>() == size_of::<P>());
+        assert!(align_of::<S::Native>() == align_of::<P>());
+    }
+    let raw = &window(S::values(array)?, array)?[offset..offset + len];
+    // SAFETY: `S::Native` and `P` are sealed padding-free `Scalar` types with
+    // identical size and alignment and all bit patterns valid.
+    let values = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<P>(), raw.len()) };
 
     match mask_window(validity(array).filter(|_| has_nulls), offset, len)? {
         Some(mask) => {
             scratch.clear();
-            compact_into(values, Some(mask), scratch, |v| v);
+            let valid = mask.valid_count();
+            scratch.reserve(valid);
+            let spare = scratch.spare_capacity_mut();
+            // SAFETY: `values` and `spare` are disjoint, aligned to `size_of::<P>()`,
+            // and `spare.len() >= valid`.
+            let written = unsafe {
+                compact_mask_width(
+                    size_of::<P>(),
+                    values.as_ptr().cast::<u8>(),
+                    values.len(),
+                    mask,
+                    spare.len(),
+                    spare.as_mut_ptr().cast::<u8>(),
+                )
+            };
+            debug_assert_eq!(written, valid);
+            // SAFETY: `compact_mask_width` initialized `written` slots.
+            unsafe { scratch.set_len(written) };
             Ok(scratch)
         }
-        _ => Ok(values),
+        None => Ok(values),
     }
 }
 
@@ -954,10 +1137,24 @@ where
     S: InputPrimitive,
     P: Copy,
 {
-    let values = window(S::values(array)?, array)?;
+    let values = &window(S::values(array)?, array)?[offset..offset + len];
     let mask = mask_window(validity(array).filter(|_| has_nulls), offset, len)?;
+    let valid = mask.map_or(len, |m| m.valid_count());
     scratch.clear();
-    compact_into(&values[offset..offset + len], mask, scratch, convert);
+    scratch.reserve(valid);
+    // SAFETY: `scratch` has capacity for at least `valid` elements and
+    // `valid_runs` yields exactly `valid` indices within `0..len`.
+    unsafe {
+        let mut dst = scratch.as_mut_ptr();
+        for (s, e) in valid_runs(mask, len) {
+            for &v in &values[s..e] {
+                dst.write(convert(v));
+                dst = dst.add(1);
+            }
+        }
+        debug_assert_eq!(dst.offset_from(scratch.as_ptr()) as usize, valid);
+        scratch.set_len(valid);
+    }
 
     Ok(scratch)
 }
@@ -978,7 +1175,7 @@ macro_rules! native {
     ($t:ty) => {
         Kernels {
             append: append_native_values::<$t>,
-            gather: gather_native::<$t>,
+            gather: gather_native_as::<$t, <$t as InputPrimitive>::Native>,
             #[cfg(target_endian = "little")]
             borrow: Some(borrow_native::<$t>),
             #[cfg(not(target_endian = "little"))]
@@ -1017,27 +1214,18 @@ macro_rules! converted {
 }
 
 /// The kernels of an Arrow type whose values have the bits of physical
-/// values of another type.
+/// values of another type (zero-copy when non-null).
 macro_rules! reinterpreted {
-    ($t:ty => $p:ty) => {{
-        fn gather<'a>(
-            array: &'a IrColumn,
-            offset: usize,
-            len: usize,
-            has_nulls: bool,
-            scratch: &'a mut Vec<$p>,
-        ) -> Result<&'a [$p]> {
-            gather_converted::<$t, $p>(array, offset, len, has_nulls, scratch, |v| v as $p)
-        }
+    ($t:ty => $p:ty) => {
         Kernels::<$p> {
             append: append_native_values::<$t>,
-            gather,
+            gather: gather_native_as::<$t, $p>,
             #[cfg(target_endian = "little")]
             borrow: Some(borrow_native::<$t>),
             #[cfg(not(target_endian = "little"))]
             borrow: None,
         }
-    }};
+    };
 }
 
 /// The INT32 conversion kernels for `data_type`.
@@ -1092,16 +1280,18 @@ fn int64_kernels(data_type: &DataType) -> Option<Kernels<i64>> {
 
 /// The encoder of the column `descr`, with the fallback encoding of the
 /// properties.
+#[inline(never)]
 fn encoder<P: PhysicalValue>(
     kernels: Kernels<P>,
     unsigned: bool,
+    is_float: bool,
     descr: &ColumnDescriptor,
     props: &WriteOptions,
 ) -> Option<Box<dyn ValueEncoder>> {
-    let fallback = Fallback::try_new::<P>(descr, props)?;
+    let fallback = Fallback::try_new(P::WIDTH, is_float, descr, props)?;
     let policy = AbandonPolicy::of(descr, props);
     let path = descr.path();
-    let encoder = PrimitiveEncoder::new(kernels, unsigned, fallback, policy, path, props);
+    let encoder = PrimitiveEncoder::new(kernels, unsigned, is_float, fallback, policy, path, props);
     Some(Box::new(encoder))
 }
 
@@ -1117,13 +1307,19 @@ pub(crate) fn try_new(
     let unsigned = descr.sort_order() == SortOrder::UNSIGNED;
 
     match (descr.physical_type(), data_type) {
-        (PhysicalType::INT32, _) => encoder(int32_kernels(data_type)?, unsigned, descr, props),
+        (PhysicalType::INT32, _) => {
+            encoder(int32_kernels(data_type)?, unsigned, false, descr, props)
+        }
         (PhysicalType::INT64, _) => {
             let kernels = int64_kernels(data_type)?;
-            encoder(kernels, unsigned, descr, props)
+            encoder(kernels, unsigned, false, descr, props)
         }
-        (PhysicalType::FLOAT, DataType::Float32) => encoder(native!(Float32), false, descr, props),
-        (PhysicalType::DOUBLE, DataType::Float64) => encoder(native!(Float64), false, descr, props),
+        (PhysicalType::FLOAT, DataType::Float32) => {
+            encoder(reinterpreted!(Float32 => i32), false, true, descr, props)
+        }
+        (PhysicalType::DOUBLE, DataType::Float64) => {
+            encoder(reinterpreted!(Float64 => i64), false, true, descr, props)
+        }
         _ => None,
     }
 }
@@ -1173,6 +1369,7 @@ mod tests {
         let path = ColumnPath::from("c");
         let mut e = PrimitiveEncoder::new(
             native!(Int64),
+            false,
             false,
             Fallback::Plain,
             AbandonPolicy::Standard,
