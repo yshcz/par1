@@ -1166,7 +1166,9 @@ mod tests {
                                 pages,
                                 rows as u64,
                                 u8::from(nullable),
-                                Fixed::new(NarrowI32::<i16>::new(), ColumnData::Int16),
+                                Fixed::new(NarrowI32::<u16>::new(), |s| {
+                                    ColumnData::Int16(crate::value::fixed::reinterpret_storage(s))
+                                }),
                             );
                             let (mask, col) = unwrap_fixed_step(
                                 leaf.filter_fixed_rows(
@@ -1254,7 +1256,9 @@ mod tests {
             pages,
             f64_vals.len() as u64,
             0,
-            Fixed::new(Native::<f64>::new(), ColumnData::Float64),
+            Fixed::new(Native::<i64>::bss_only(), |s| {
+                ColumnData::Float64(crate::value::fixed::reinterpret_storage(s))
+            }),
         );
         let (mask, col) = unwrap_fixed_step(
             leaf.filter_fixed_rows(

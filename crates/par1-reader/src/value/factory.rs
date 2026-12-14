@@ -12,7 +12,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkRef;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, Type as PhysicalType};
-use par1_ir::column::{ColumnData, Int256, MonthDayNano};
+use par1_ir::column::{ColumnData, DayTime as IrDayTime, Int256, MonthDayNano, Values as Storage};
 use par1_ir::schema::{DataType, IntervalUnit, TimeUnit};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
@@ -23,7 +23,7 @@ use super::bytes::{LossyOffsets, LossyViews, Offsets, Views};
 use super::dict::{DictFamily, KeyBuf};
 use super::fixed::{
     Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI32,
-    NarrowI64, NarrowInterval, Native, YearMonth, interval_parts,
+    NarrowI64, NarrowInterval, Native, YearMonth, interval_parts, reinterpret_storage,
 };
 use super::{DynValueDecoder, NullValues};
 
@@ -276,9 +276,15 @@ pub(crate) fn build_decoder(
             | D::Time32(TimeUnit::Second | TimeUnit::Millisecond)
             | D::Decimal32(..),
         ) => fixed!(Native::<i32>::new(), Int32),
-        (P::INT32, D::UInt32) => fixed!(Native::<u32>::new(), UInt32),
-        (P::INT32, D::Int8) => fixed!(NarrowI32::<i8>::new(), Int8),
-        (P::INT32, D::Int16) => fixed!(NarrowI32::<i16>::new(), Int16),
+        (P::INT32, D::UInt32) => Ok(Some(Box::new(Fixed::new(Native::<i32>::new(), |s| {
+            ColumnData::UInt32(reinterpret_storage(s))
+        })))),
+        (P::INT32, D::Int8) => Ok(Some(Box::new(Fixed::new(NarrowI32::<u8>::new(), |s| {
+            ColumnData::Int8(reinterpret_storage(s))
+        })))),
+        (P::INT32, D::Int16) => Ok(Some(Box::new(Fixed::new(NarrowI32::<u16>::new(), |s| {
+            ColumnData::Int16(reinterpret_storage(s))
+        })))),
         (P::INT32, D::UInt8) => fixed!(NarrowI32::<u8>::new(), UInt8),
         (P::INT32, D::UInt16) => fixed!(NarrowI32::<u16>::new(), UInt16),
         (P::INT32, D::Int64 | D::Timestamp(..) | D::Decimal64(..)) => {
@@ -299,7 +305,9 @@ pub(crate) fn build_decoder(
             | D::Duration(_)
             | D::Decimal64(..),
         ) => fixed!(Native::<i64>::new(), Int64),
-        (P::INT64, D::UInt64) => fixed!(Native::<u64>::new(), UInt64),
+        (P::INT64, D::UInt64) => Ok(Some(Box::new(Fixed::new(Native::<i64>::new(), |s| {
+            ColumnData::UInt64(reinterpret_storage(s))
+        })))),
         (P::INT64, D::Decimal32(..)) => fixed!(NarrowI64::new(what()), Int32),
         (P::INT64, D::Decimal128(..)) => fixed!(Cast::new(|v: i64| i128::from(v)), Decimal128),
         (P::INT64, D::Decimal256(..)) => {
@@ -308,8 +316,12 @@ pub(crate) fn build_decoder(
 
         (P::INT96, D::Timestamp(unit, _)) => fixed!(Int96(int96_unit(*unit)), Int64),
 
-        (P::FLOAT, D::Float32) => fixed!(Native::<f32>::new(), Float32),
-        (P::DOUBLE, D::Float64) => fixed!(Native::<f64>::new(), Float64),
+        (P::FLOAT, D::Float32) => Ok(Some(Box::new(Fixed::new(Native::<i32>::bss_only(), |s| {
+            ColumnData::Float32(reinterpret_storage(s))
+        })))),
+        (P::DOUBLE, D::Float64) => Ok(Some(Box::new(Fixed::new(Native::<i64>::bss_only(), |s| {
+            ColumnData::Float64(reinterpret_storage(s))
+        })))),
 
         (P::BYTE_ARRAY, D::Utf8) => Ok(Some(match utf8 {
             Utf8Mode::Strict => Box::new(match max_batch_bytes {
@@ -406,20 +418,52 @@ pub(crate) fn build_decoder(
         // other parts are not zero
         (P::FIXED_LEN_BYTE_ARRAY, D::Interval(unit)) if width()? == 12 => match unit {
             IntervalUnit::YearMonth => fixed!(NarrowInterval::<YearMonth>::new(what()), YearMonth),
-            IntervalUnit::DayTime => {
-                fixed!(NarrowInterval::<DayTime>::new(what()), DayTime)
-            }
-            IntervalUnit::MonthDayNano => fixed!(
+            IntervalUnit::DayTime => Ok(Some(Box::new(Fixed::new(
+                NarrowInterval::<DayTime>::new(what()),
+                |s| {
+                    let Storage::Owned(v) = s else {
+                        unreachable!("interval decoder never yields zero-copy storage")
+                    };
+                    ColumnData::DayTime(Storage::Owned(
+                        v.into_iter()
+                            .map(|bits| {
+                                let u = bits.cast_unsigned();
+                                IrDayTime {
+                                    days: (u as u32).cast_signed(),
+                                    milliseconds: ((u >> 32) as u32).cast_signed(),
+                                }
+                            })
+                            .collect(),
+                    ))
+                },
+            )))),
+            IntervalUnit::MonthDayNano => Ok(Some(Box::new(Fixed::new(
                 FixedMap::<12, _>(|b: [u8; 12]| {
                     let (months, days, millis) = interval_parts(b);
-                    MonthDayNano {
-                        months,
-                        days,
-                        nanoseconds: i64::from(millis) * 1_000_000,
-                    }
+                    let nanos = (i64::from(millis) * 1_000_000).cast_unsigned();
+                    (u128::from(months.cast_unsigned())
+                        | (u128::from(days.cast_unsigned()) << 32)
+                        | (u128::from(nanos) << 64))
+                        .cast_signed()
                 }),
-                MonthDayNano
-            ),
+                |s| {
+                    let Storage::Owned(v) = s else {
+                        unreachable!("interval decoder never yields zero-copy storage")
+                    };
+                    ColumnData::MonthDayNano(Storage::Owned(
+                        v.into_iter()
+                            .map(|bits| {
+                                let u = bits.cast_unsigned();
+                                MonthDayNano {
+                                    months: (u as u32).cast_signed(),
+                                    days: ((u >> 32) as u32).cast_signed(),
+                                    nanoseconds: ((u >> 64) as u64).cast_signed(),
+                                }
+                            })
+                            .collect(),
+                    ))
+                },
+            )))),
         },
 
         _ => Err(ParquetError::General(format!(
