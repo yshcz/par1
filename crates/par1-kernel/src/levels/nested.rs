@@ -1037,27 +1037,15 @@ pub fn slot_bits(
 
     let slot_rep = levels.slot_rep;
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("popcnt") {
-        let avx2 = std::is_x86_feature_detected!("avx2");
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
         let bmi2 = crate::cpu::has_fast_bmi2();
         return Ok(append_words(out, n, |out| {
-            let r = match (avx2, bmi2) {
+            let r = if bmi2 {
                 // SAFETY: AVX2, fast BMI2, and POPCNT verified above.
-                (true, true) => unsafe {
-                    slot_bits_avx2_pext(def, levels.rep, slot_def, slot_rep, level, out)
-                },
+                unsafe { slot_bits_avx2_pext(def, levels.rep, slot_def, slot_rep, level, out) }
+            } else {
                 // SAFETY: AVX2 and POPCNT verified above.
-                (true, false) => unsafe {
-                    slot_bits_avx2_swar(def, levels.rep, slot_def, slot_rep, level, out)
-                },
-                // SAFETY: fast BMI2 and POPCNT verified above.
-                (false, true) => unsafe {
-                    slot_bits_pext(def, levels.rep, slot_def, slot_rep, level, out)
-                },
-                // SAFETY: POPCNT verified above.
-                (false, false) => unsafe {
-                    slot_bits_popcnt(def, levels.rep, slot_def, slot_rep, level, out)
-                },
+                unsafe { slot_bits_avx2_swar(def, levels.rep, slot_def, slot_rep, level, out) }
             };
             (r, r.0)
         }));
@@ -1121,7 +1109,7 @@ fn slot_bits_all_slots(def: &[u8], level: u8, out: &mut BitSink<'_>) -> (usize, 
 /// Extracts the bits of `x` selected by `m` and packs them into the low
 /// `m.count_ones()` bits of the result (portable SWAR equivalent of BMI2
 /// `PEXT`, using Hacker's Delight 6-stage parallel prefix-XOR bit compression).
-#[inline(always)]
+#[inline(never)]
 fn compress_bits_u64(mut x: u64, mut m: u64) -> u64 {
     if m == u64::MAX {
         return x;
@@ -1191,7 +1179,7 @@ fn slot_bits_impl<const PEXT: bool, const AVX2: bool>(
 
 /// A chunk of [`slot_bits_impl`], its slots `is_slot`: adds its slots and
 /// bits set to `acc`.
-#[inline(always)]
+#[inline]
 fn slot_bits_chunk<const PEXT: bool, const AVX2: bool>(
     d: &[u8; 64],
     is_slot: u64,
@@ -1259,32 +1247,6 @@ fn slot_bits_avx2_swar(
     out: &mut BitSink<'_>,
 ) -> (usize, usize) {
     slot_bits_impl::<false, true>(def, rep, slot_def, slot_rep, level, out)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2,popcnt")]
-fn slot_bits_pext(
-    def: &[u8],
-    rep: Option<&[u8]>,
-    slot_def: u8,
-    slot_rep: u8,
-    level: u8,
-    out: &mut BitSink<'_>,
-) -> (usize, usize) {
-    slot_bits_impl::<true, false>(def, rep, slot_def, slot_rep, level, out)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "popcnt")]
-fn slot_bits_popcnt(
-    def: &[u8],
-    rep: Option<&[u8]>,
-    slot_def: u8,
-    slot_rep: u8,
-    level: u8,
-    out: &mut BitSink<'_>,
-) -> (usize, usize) {
-    slot_bits_impl::<false, false>(def, rep, slot_def, slot_rep, level, out)
 }
 
 /// The number of slots of `levels` (see [`SlotLevels`]).
@@ -1377,10 +1339,7 @@ pub fn list_offsets<O: Offset>(
         let len = offsets.len();
         offsets.truncate(len - 1);
         let window = offsets.spare_capacity_mut();
-        let lists = match validity.as_deref_mut() {
-            Some(v) => offset_window_for::<O, true>(def, rep, list, base, window, v),
-            None => offset_window_for::<O, false>(def, rep, list, base, window, &mut DummyBits),
-        };
+        let lists = fill_offset_window(def, rep, list, base, window, validity.as_deref_mut());
         if lists == 0 {
             offsets.push(O::usize_as(base));
             return Ok(0);
@@ -1419,10 +1378,7 @@ pub fn list_offsets<O: Offset>(
     let bits = validity.as_deref().map(BitBufferBuilder::len);
     offsets.truncate(len - 1);
     let window = offsets.spare_capacity_mut();
-    let lists = match validity.as_deref_mut() {
-        Some(v) => offset_window_for::<O, true>(def, rep, list, base, window, v),
-        None => offset_window_for::<O, false>(def, rep, list, base, window, &mut DummyBits),
-    };
+    let lists = fill_offset_window(def, rep, list, base, window, validity.as_deref_mut());
     if lists != starts {
         // Unreachable: the levels counted as starts above are the starts
         // taken. The window's slots are not all written: the offsets and
@@ -1444,125 +1400,174 @@ pub fn list_offsets<O: Offset>(
     Ok(starts)
 }
 
-/// A sink of validity bits, for [`offset_window`] with and without one.
-trait Bits {
-    fn word(&mut self, word: u64, k: usize);
+/// Extracts `x` at the set bits of `m` using BMI2 `PEXT`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+fn pext_u64(x: u64, m: u64) -> u64 {
+    std::arch::x86_64::_pext_u64(x, m)
 }
 
-impl Bits for BitBufferBuilder {
+/// Type-erased destination buffer for [`offset_window`], keeping only one
+/// compiled copy of the 64-level mask/validity loop across `i32` and `i64`.
+enum OffsetOut<'a> {
+    I32(&'a mut [std::mem::MaybeUninit<i32>]),
+    I64(&'a mut [std::mem::MaybeUninit<i64>]),
+}
+
+impl OffsetOut<'_> {
     #[inline(always)]
-    fn word(&mut self, word: u64, k: usize) {
-        self.append_packed_range(0..k, &word.to_le_bytes());
+    fn write_at(&mut self, index: usize, value: usize) {
+        match self {
+            Self::I32(w) => {
+                if let Some(slot) = w.get_mut(index) {
+                    slot.write(value as i32);
+                }
+            }
+            Self::I64(w) => {
+                if let Some(slot) = w.get_mut(index) {
+                    slot.write(value as i64);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn write_chunk(&mut self, k: usize, n: usize, start: u64, elem: u64, elems: usize) {
+        match self {
+            Self::I32(w) => write_offset_slots(w, k, n, start, elem, elems),
+            Self::I64(w) => write_offset_slots(w, k, n, start, elem, elems),
+        }
     }
 }
 
-struct DummyBits;
-
-impl Bits for DummyBits {
-    #[inline(always)]
-    fn word(&mut self, _word: u64, _k: usize) {}
+#[inline(always)]
+fn write_offset_slots<O: Offset>(
+    window: &mut [std::mem::MaybeUninit<O>],
+    k: usize,
+    n: usize,
+    start: u64,
+    elem: u64,
+    elems: usize,
+) {
+    let Some(slots) = window.get_mut(k..k + n) else {
+        return;
+    };
+    if elem == 0 {
+        let off = O::usize_as(elems);
+        for slot in slots.iter_mut() {
+            slot.write(off);
+        }
+    } else if start == u64::MAX && elem == u64::MAX {
+        for (i, slot) in slots.iter_mut().enumerate() {
+            slot.write(O::usize_as(elems + i));
+        }
+    } else {
+        let mut m = start;
+        for slot in slots.iter_mut() {
+            // `isolate_lowest_one` keeps only the lowest set bit (`blsi`);
+            // subtracting 1 masks every strictly lower bit.
+            let before_mask = m.isolate_lowest_one().wrapping_sub(1);
+            let before = (elem & before_mask).count_ones() as usize;
+            // At most `base + rep.len()`, checked by the caller to fit `O`.
+            slot.write(O::usize_as(elems + before));
+            m &= m - 1;
+        }
+    }
 }
 
-/// [`offset_window`], with AVX2, POPCNT (a count per list start), and BMI2 if
-/// available (`pext` for the validity of a chunk's lists), on x86_64.
-#[inline(always)]
-fn offset_window_for<O: Offset, const VALID: bool>(
+/// Dispatches [`offset_window_erased`], routing `def == None` without per-chunk
+/// validity writes and bulk-appending all-true validity bits.
+#[inline(never)]
+fn fill_offset_window<O: Offset>(
     def: Option<&[u8]>,
     rep: &[u8],
     list: ListLevels,
     base: usize,
     window: &mut [std::mem::MaybeUninit<O>],
-    bits_out: &mut impl Bits,
+    validity: Option<&mut BitBufferBuilder>,
+) -> usize {
+    let mut out = if size_of::<O>() == size_of::<i32>() {
+        // SAFETY: `O` is sealed to `i32` or `i64`; sizes match `i32`.
+        OffsetOut::I32(unsafe {
+            std::slice::from_raw_parts_mut(
+                window.as_mut_ptr().cast::<std::mem::MaybeUninit<i32>>(),
+                window.len(),
+            )
+        })
+    } else {
+        const { assert!(size_of::<i64>() == 8) };
+        debug_assert_eq!(size_of::<O>(), size_of::<i64>());
+        // SAFETY: `O` is sealed to `i32` or `i64`; sizes match `i64`.
+        OffsetOut::I64(unsafe {
+            std::slice::from_raw_parts_mut(
+                window.as_mut_ptr().cast::<std::mem::MaybeUninit<i64>>(),
+                window.len(),
+            )
+        })
+    };
+    match (def, validity) {
+        (None, Some(v)) => {
+            let lists = offset_window_erased(None, rep, list, base, &mut out, None);
+            v.append_n(lists, true);
+            lists
+        }
+        (Some(_), Some(v)) => offset_window_erased(def, rep, list, base, &mut out, Some(v)),
+        (_, None) => offset_window_erased(def, rep, list, base, &mut out, None),
+    }
+}
+
+/// [`offset_window`], with AVX2, POPCNT (a count per list start), and fast BMI2
+/// (`pext` for mixed-validity chunks) on x86_64.
+#[inline(never)]
+fn offset_window_erased(
+    def: Option<&[u8]>,
+    rep: &[u8],
+    list: ListLevels,
+    base: usize,
+    window: &mut OffsetOut<'_>,
+    bits_out: Option<&mut BitBufferBuilder>,
 ) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
-        #[target_feature(enable = "avx2,bmi2,popcnt")]
-        fn avx2_bmi2<O: Offset, const VALID: bool>(
-            def: Option<&[u8]>,
-            rep: &[u8],
-            list: ListLevels,
-            base: usize,
-            window: &mut [std::mem::MaybeUninit<O>],
-            bits_out: &mut impl Bits,
-        ) -> usize {
-            offset_window::<O, VALID, true, true>(def, rep, list, base, window, bits_out)
-        }
         #[target_feature(enable = "avx2,popcnt")]
-        fn avx2_popcnt<O: Offset, const VALID: bool>(
+        fn avx2_popcnt(
             def: Option<&[u8]>,
             rep: &[u8],
             list: ListLevels,
             base: usize,
-            window: &mut [std::mem::MaybeUninit<O>],
-            bits_out: &mut impl Bits,
+            window: &mut OffsetOut<'_>,
+            bits_out: Option<&mut BitBufferBuilder>,
+            use_pext: bool,
         ) -> usize {
-            offset_window::<O, VALID, false, true>(def, rep, list, base, window, bits_out)
+            offset_window::<true>(def, rep, list, base, window, bits_out, use_pext)
         }
-        #[target_feature(enable = "bmi2,popcnt")]
-        fn bmi2<O: Offset, const VALID: bool>(
-            def: Option<&[u8]>,
-            rep: &[u8],
-            list: ListLevels,
-            base: usize,
-            window: &mut [std::mem::MaybeUninit<O>],
-            bits_out: &mut impl Bits,
-        ) -> usize {
-            offset_window::<O, VALID, true, false>(def, rep, list, base, window, bits_out)
-        }
-        #[target_feature(enable = "popcnt")]
-        fn popcnt<O: Offset, const VALID: bool>(
-            def: Option<&[u8]>,
-            rep: &[u8],
-            list: ListLevels,
-            base: usize,
-            window: &mut [std::mem::MaybeUninit<O>],
-            bits_out: &mut impl Bits,
-        ) -> usize {
-            offset_window::<O, VALID, false, false>(def, rep, list, base, window, bits_out)
-        }
-        if std::is_x86_feature_detected!("popcnt") {
-            let avx2 = std::is_x86_feature_detected!("avx2");
-            let use_bmi2 = VALID && crate::cpu::has_fast_bmi2();
-            return match (avx2, use_bmi2) {
-                // SAFETY: AVX2, fast BMI2, and POPCNT are available
-                (true, true) => unsafe {
-                    avx2_bmi2::<O, VALID>(def, rep, list, base, window, bits_out)
-                },
-                // SAFETY: AVX2 and POPCNT are available
-                (true, false) => unsafe {
-                    avx2_popcnt::<O, VALID>(def, rep, list, base, window, bits_out)
-                },
-                // SAFETY: fast BMI2 and POPCNT are available
-                (false, true) => unsafe {
-                    bmi2::<O, VALID>(def, rep, list, base, window, bits_out)
-                },
-                // SAFETY: POPCNT is available
-                (false, false) => unsafe {
-                    popcnt::<O, VALID>(def, rep, list, base, window, bits_out)
-                },
-            };
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
+            let use_pext = bits_out.is_some() && crate::cpu::has_fast_bmi2();
+            // SAFETY: AVX2 and POPCNT are available, and `use_pext` checks fast BMI2.
+            return unsafe { avx2_popcnt(def, rep, list, base, window, bits_out, use_pext) };
         }
     }
-    offset_window::<O, VALID, false, false>(def, rep, list, base, window, bits_out)
+    offset_window::<false>(def, rep, list, base, window, bits_out, false)
 }
 
 /// The loop of [`list_offsets`]: writes the elements before each list start
 /// to `window[k]`, `k` the starts before it, and the elements after the
-/// levels to `window[starts]`; appends the validity of the lists to `bits`
-/// if `VALID`. Returns the starts. Writes no slot past `window`.
+/// levels to `window[starts]`; appends the validity of the lists to `bits_out`
+/// if `Some`. Returns the starts. Writes no slot past `window`.
 ///
 /// A chunk of 64 levels at a time: masks of the levels that start a list,
 /// that are an element and that are present (compared a chunk at a time,
 /// which vectorizes), then a step per list start, its offset the elements
 /// before it.
 #[inline(always)]
-fn offset_window<O: Offset, const VALID: bool, const PEXT: bool, const AVX2: bool>(
+fn offset_window<const AVX2: bool>(
     def: Option<&[u8]>,
     rep: &[u8],
     list: ListLevels,
     base: usize,
-    window: &mut [std::mem::MaybeUninit<O>],
-    bits_out: &mut impl Bits,
+    window: &mut OffsetOut<'_>,
+    mut bits_out: Option<&mut BitBufferBuilder>,
+    use_pext: bool,
 ) -> usize {
     let ListLevels {
         slot_def,
@@ -1578,53 +1583,63 @@ fn offset_window<O: Offset, const VALID: bool, const PEXT: bool, const AVX2: boo
     };
     match def {
         // Every level at the maximum: a slot, present, and an element if
-        // its repetition level is at most the elements'
+        // its repetition level is at most the elements'. `fill_offset_window`
+        // handles `(None, Some(_))` via `bits_out = None` plus `append_n`.
         None => {
             let (chunks, rest) = rep.as_chunks::<64>();
             for r in chunks {
                 let start = !mask_ge::<AVX2>(r, list_rep);
                 let elem = mask_le::<AVX2>(r, list_rep);
-                w.chunk::<O, VALID, PEXT>((start, elem, u64::MAX), window, bits_out);
+                w.chunk((start, elem, u64::MAX), window, None, false);
             }
             if !rest.is_empty() {
                 let (r, bits) = mask::pad(rest);
                 let start = !mask_ge::<AVX2>(&r, list_rep) & bits;
                 let elem = mask_le::<AVX2>(&r, list_rep) & bits;
-                w.chunk::<O, VALID, PEXT>((start, elem, u64::MAX), window, bits_out);
+                w.chunk((start, elem, u64::MAX), window, None, false);
             }
         }
         Some(def) => {
+            let has_valid = bits_out.is_some();
             let (chunks, rest) = def.as_chunks::<64>();
             let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
             for (d, r) in chunks.iter().zip(rep_chunks) {
                 let start = mask_ge::<AVX2>(d, slot_def) & !mask_ge::<AVX2>(r, list_rep);
                 let elem = mask_ge::<AVX2>(d, elem_def) & mask_le::<AVX2>(r, list_rep);
-                let present = if VALID && start != 0 {
+                let present = if has_valid && start != 0 {
                     mask_ge::<AVX2>(d, present_def)
                 } else {
                     0
                 };
-                w.chunk::<O, VALID, PEXT>((start, elem, present), window, bits_out);
+                w.chunk(
+                    (start, elem, present),
+                    window,
+                    bits_out.as_deref_mut(),
+                    use_pext,
+                );
             }
             if !rest.is_empty() {
                 let (d, bits) = mask::pad(rest);
                 let (r, _) = mask::pad(rep_rest);
                 let start = mask_ge::<AVX2>(&d, slot_def) & !mask_ge::<AVX2>(&r, list_rep) & bits;
                 let elem = mask_ge::<AVX2>(&d, elem_def) & mask_le::<AVX2>(&r, list_rep) & bits;
-                let present = if VALID && start != 0 {
+                let present = if has_valid && start != 0 {
                     mask_ge::<AVX2>(&d, present_def)
                 } else {
                     0
                 };
-                w.chunk::<O, VALID, PEXT>((start, elem, present), window, bits_out);
+                w.chunk(
+                    (start, elem, present),
+                    window,
+                    bits_out.as_deref_mut(),
+                    use_pext,
+                );
             }
         }
     }
-    if let Some(slot) = window.get_mut(w.k) {
-        slot.write(O::usize_as(w.elems));
-    }
-    if VALID {
-        bits_out.word(w.acc, w.bits);
+    window.write_at(w.k, w.elems);
+    if let Some(bits_out) = bits_out {
+        bits_out.append_packed_range(0..w.bits, &w.acc.to_le_bytes());
     }
     w.k
 }
@@ -1642,63 +1657,39 @@ struct Window {
 
 impl Window {
     /// Takes the list starts of a chunk whose masks are `(start, elem,
-    /// present)`; with `PEXT`, gathers their validity with `pext` (which
-    /// the caller has).
+    /// present)`; with `use_pext`, gathers their validity with `pext` (which
+    /// the caller verified via `has_fast_bmi2`).
     #[inline(always)]
-    fn chunk<O: Offset, const VALID: bool, const PEXT: bool>(
+    fn chunk(
         &mut self,
         (start, elem, present): (u64, u64, u64),
-        window: &mut [std::mem::MaybeUninit<O>],
-        bits_out: &mut impl Bits,
+        window: &mut OffsetOut<'_>,
+        bits_out: Option<&mut BitBufferBuilder>,
+        use_pext: bool,
     ) {
         if start == 0 {
             self.elems += elem.count_ones() as usize;
             return;
         }
         let n = start.count_ones() as usize;
-        let elems = self.elems;
-        // The slots of the chunk's starts, all in the window, as the
-        // caller reserved room for them; none is written if they were not
-        if let Some(slots) = window.get_mut(self.k..self.k + n) {
-            if elem == 0 {
-                let off = O::usize_as(elems);
-                for slot in slots.iter_mut() {
-                    slot.write(off);
-                }
-            } else if start == u64::MAX && elem == u64::MAX {
-                for (i, slot) in slots.iter_mut().enumerate() {
-                    slot.write(O::usize_as(elems + i));
-                }
-            } else {
-                let mut m = start;
-                for slot in slots.iter_mut() {
-                    // `isolate_lowest_one` keeps only the lowest set bit (`blsi`);
-                    // subtracting 1 masks every strictly lower bit.
-                    let before_mask = m.isolate_lowest_one().wrapping_sub(1);
-                    let before = (elem & before_mask).count_ones() as usize;
-                    // At most `base + rep.len()`, checked by the caller to fit `O`
-                    slot.write(O::usize_as(elems + before));
-                    m &= m - 1;
-                }
-            }
-        }
+        window.write_chunk(self.k, n, start, elem, self.elems);
         self.k += n;
-        if VALID {
+        if let Some(bits_out) = bits_out {
             let valid = if start == u64::MAX {
                 present
             } else if (present & start) == start {
                 low_bits(n)
             } else {
                 #[cfg(target_arch = "x86_64")]
-                if PEXT {
-                    // SAFETY: the caller has BMI2 with `PEXT`
-                    unsafe { std::arch::x86_64::_pext_u64(present, start) }
+                if use_pext {
+                    // SAFETY: caller verified BMI2 support before setting `use_pext`.
+                    unsafe { pext_u64(present, start) }
                 } else {
                     compress_bits_u64(present, start)
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {
-                    let _ = PEXT;
+                    let _ = use_pext;
                     compress_bits_u64(present, start)
                 }
             };
@@ -1709,7 +1700,7 @@ impl Window {
 
     /// Appends the low `n` (at most 64) bits of `word`, none above set.
     #[inline(always)]
-    fn push(&mut self, word: u64, n: usize, bits_out: &mut impl Bits) {
+    fn push(&mut self, word: u64, n: usize, bits_out: &mut BitBufferBuilder) {
         if n == 0 {
             return;
         }
@@ -1719,7 +1710,7 @@ impl Window {
             self.bits = total;
             return;
         }
-        bits_out.word(self.acc, 64);
+        bits_out.append_packed_range(0..64, &self.acc.to_le_bytes());
         self.acc = match self.bits {
             0 => 0,
             b => word >> (64 - b),
