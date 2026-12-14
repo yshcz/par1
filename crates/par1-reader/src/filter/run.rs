@@ -283,6 +283,34 @@ impl Validity<'_> {
         self.own.is_none_or(|v| v.is_valid(row)) && self.ancestor.is_none_or(|v| v.is_valid(row))
     }
 
+    #[inline(never)]
+    fn apply_slice(self, len: usize, pass: &[u64], invert: bool) -> Bitmap {
+        let xor = if invert { u64::MAX } else { 0 };
+        if self.own.is_none() && self.ancestor.is_none() {
+            return pack_words(len, pass.iter().map(|&w| w ^ xor));
+        }
+        let null_fill = if self.null_allowed { u64::MAX } else { 0 };
+        pack_words(
+            len,
+            pass.iter()
+                .zip(self.words())
+                .map(|(&p, valid)| ((p ^ xor) & valid) | (null_fill & !valid)),
+        )
+    }
+
+    #[inline(never)]
+    fn apply_const(self, len: usize, pass_word: u64) -> Bitmap {
+        if self.own.is_none() && self.ancestor.is_none() {
+            return constant(len, pass_word != 0);
+        }
+        let null_fill = if self.null_allowed { u64::MAX } else { 0 };
+        pack_words(
+            len,
+            self.words()
+                .map(|valid| (pass_word & valid) | (null_fill & !valid)),
+        )
+    }
+
     fn apply(self, len: usize, pass: impl Iterator<Item = u64>) -> Bitmap {
         if self.own.is_none() && self.ancestor.is_none() {
             return pack_words(len, pass);
@@ -470,11 +498,11 @@ fn eval_prim_words<T: MatchPrimitive>(
         let mut stack = [0u64; STACK_WORDS];
         let words = &mut stack[..n_words];
         T::match_words_into(values, pred, words);
-        valid.apply(values.len(), words.iter().copied())
+        valid.apply_slice(values.len(), words, false)
     } else {
         let mut words = vec![0u64; n_words];
         T::match_words_into(values, pred, &mut words);
-        valid.apply(values.len(), words.into_iter())
+        valid.apply_slice(values.len(), &words, false)
     }
 }
 
@@ -485,7 +513,7 @@ fn eval_prim_ord<T: MatchPrimitive + Ord>(
 ) -> Bitmap {
     match ord_pred_to_prim(predicate) {
         Some(pred) => eval_prim_words(values, valid, pred),
-        None => valid.apply(values.len(), std::iter::repeat(u64::MAX)),
+        None => valid.apply_const(values.len(), u64::MAX),
     }
 }
 
@@ -497,75 +525,96 @@ fn eval_prim_float<T: MatchPrimitive + PartialOrd>(
     eval_prim_words(values, valid, float_pred_to_prim(predicate))
 }
 
-fn eval_ord<T: Ord + Copy>(values: &[T], valid: Validity<'_>, predicate: &OrdPred<T>) -> Bitmap {
-    // Pick the comparison once for the entire slice, not once per slot.
-    match predicate {
-        OrdPred::Eq(v) => compare_words(values, valid, |x| x == *v),
-        OrdPred::NotEq(v) => compare_words(values, valid, |x| x != *v),
-        OrdPred::Range {
-            lower: Some(lo),
-            upper: Some(hi),
-        } => compare_words(values, valid, |x| (x >= *lo) & (x <= *hi)),
-        OrdPred::Range {
-            lower: Some(lo),
-            upper: None,
-        } => compare_words(values, valid, |x| x >= *lo),
-        OrdPred::Range {
-            lower: None,
-            upper: Some(hi),
-        } => compare_words(values, valid, |x| x <= *hi),
-        OrdPred::Range {
-            lower: None,
-            upper: None,
-        } => compare_words(values, valid, |_| true),
-        OrdPred::In(set) => compare_words(values, valid, |x| set.binary_search(&x).is_ok()),
-        OrdPred::NotIn(set) => compare_words(values, valid, |x| set.binary_search(&x).is_err()),
+#[inline(never)]
+fn fill_compare_words<T: Copy>(values: &[T], out: &mut [u64], matches: impl Fn(T) -> bool) {
+    let (blocks, tail) = values.as_chunks::<64>();
+    for (dst, block) in out.iter_mut().zip(blocks.iter()) {
+        *dst = comparison_word64(block, &matches);
+    }
+    if !tail.is_empty() {
+        out[blocks.len()] = comparison_word(tail, &matches);
     }
 }
 
-fn compare_words<T: Copy>(
+fn compare_words_inv<T: Copy>(
     values: &[T],
     valid: Validity<'_>,
+    invert: bool,
     matches: impl Fn(T) -> bool,
 ) -> Bitmap {
-    let (blocks, tail) = values.as_chunks::<64>();
-    valid.apply(
-        values.len(),
-        blocks
-            .iter()
-            .map(|block| comparison_word64(block, &matches))
-            .chain((!tail.is_empty()).then(|| comparison_word(tail, &matches))),
-    )
+    const STACK_WORDS: usize = 128;
+    let n_words = values.len().div_ceil(64);
+    if n_words <= STACK_WORDS {
+        let mut stack = [0u64; STACK_WORDS];
+        fill_compare_words(values, &mut stack[..n_words], matches);
+        valid.apply_slice(values.len(), &stack[..n_words], invert)
+    } else {
+        let mut words = vec![0u64; n_words];
+        fill_compare_words(values, &mut words, matches);
+        valid.apply_slice(values.len(), &words, invert)
+    }
 }
 
-fn eval_float<T: PartialOrd, U: Copy>(
-    values: &[U],
-    valid: Validity<'_>,
-    p: &FloatPred<T>,
-    map: impl Fn(U) -> T,
-) -> Bitmap {
-    macro_rules! cmp {
-        ($f:expr) => {
-            compare_words(values, valid, |x| ($f)(map(x)))
-        };
+fn eval_ord<T: Ord + Copy>(values: &[T], valid: Validity<'_>, predicate: &OrdPred<T>) -> Bitmap {
+    match predicate {
+        OrdPred::Eq(v) => compare_words_inv(values, valid, false, |x| x == *v),
+        OrdPred::NotEq(v) => compare_words_inv(values, valid, true, |x| x == *v),
+        OrdPred::Range {
+            lower: None,
+            upper: None,
+        } => valid.apply_const(values.len(), u64::MAX),
+        OrdPred::Range { lower, upper } => compare_words_inv(values, valid, false, |x| {
+            lower.is_none_or(|lo| x >= lo) && upper.is_none_or(|hi| x <= hi)
+        }),
+        OrdPred::In(set) => {
+            compare_words_inv(values, valid, false, |x| set.binary_search(&x).is_ok())
+        }
+        OrdPred::NotIn(set) => {
+            compare_words_inv(values, valid, true, |x| set.binary_search(&x).is_ok())
+        }
     }
-    match p {
-        FloatPred::Eq(v) => cmp!(|x| x == *v),
-        FloatPred::NotEq(v) => cmp!(|x| x != *v),
+}
+
+/// Evaluates a `Float16` predicate by exact widening to `f64` in 64-element
+/// chunks and reusing `f64`'s SIMD matcher.
+#[inline(never)]
+fn eval_f16(values: &[u16], valid: Validity<'_>, p: &FloatPred<F16>) -> Bitmap {
+    let owned_set: Vec<f64>;
+    let prim = match p {
+        FloatPred::Eq(v) => PrimPred::Eq(v.to_f64()),
+        FloatPred::NotEq(v) => PrimPred::NotEq(v.to_f64()),
         FloatPred::Range { lower, upper } => match (lower, upper) {
-            (Some((lo, true)), Some((hi, true))) => cmp!(|x| (x >= *lo) & (x <= *hi)),
-            (Some((lo, true)), Some((hi, false))) => cmp!(|x| (x >= *lo) & (x < *hi)),
-            (Some((lo, false)), Some((hi, true))) => cmp!(|x| (x > *lo) & (x <= *hi)),
-            (Some((lo, false)), Some((hi, false))) => cmp!(|x| (x > *lo) & (x < *hi)),
-            (Some((lo, true)), None) => cmp!(|x| x >= *lo),
-            (Some((lo, false)), None) => cmp!(|x| x > *lo),
-            (None, Some((hi, true))) => cmp!(|x| x <= *hi),
-            (None, Some((hi, false))) => cmp!(|x| x < *hi),
-            (None, None) => cmp!(|x: T| x.partial_cmp(&x).is_some()),
+            (Some((lo, lo_inc)), Some((hi, hi_inc))) => PrimPred::Between {
+                lo: lo.to_f64(),
+                lo_inc: *lo_inc,
+                hi: hi.to_f64(),
+                hi_inc: *hi_inc,
+            },
+            (Some((lo, true)), None) => PrimPred::GtEq(lo.to_f64()),
+            (Some((lo, false)), None) => PrimPred::Gt(lo.to_f64()),
+            (None, Some((hi, true))) => PrimPred::LtEq(hi.to_f64()),
+            (None, Some((hi, false))) => PrimPred::Lt(hi.to_f64()),
+            (None, None) => PrimPred::NotNan,
         },
-        FloatPred::In(set) => cmp!(|x| set.contains(&x)),
-        FloatPred::NotIn(set) => cmp!(|x| !set.contains(&x)),
+        FloatPred::In(set) => {
+            owned_set = set.iter().map(|v| v.to_f64()).collect();
+            PrimPred::In(&owned_set)
+        }
+        FloatPred::NotIn(set) => {
+            owned_set = set.iter().map(|v| v.to_f64()).collect();
+            PrimPred::NotIn(&owned_set)
+        }
+    };
+    let n_words = values.len().div_ceil(64);
+    let mut words = vec![0u64; n_words];
+    let mut chunk = [0.0f64; 64];
+    for (dst, raw) in words.iter_mut().zip(values.chunks(64)) {
+        for (c, &b) in chunk.iter_mut().zip(raw.iter()) {
+            *c = F16::from_bits(b).to_f64();
+        }
+        *dst = f64::match_word(&chunk[..raw.len()], prim);
     }
+    valid.apply_slice(values.len(), &words, false)
 }
 
 fn empty_comparison(pred: &BytesPred) -> Option<bool> {
@@ -574,6 +623,102 @@ fn empty_comparison(pred: &BytesPred) -> Option<bool> {
         BytesPred::NotEq(bytes) if bytes.is_empty() => Some(false),
         _ => None,
     }
+}
+
+#[inline(never)]
+fn match_bytes_chunk(slices: &[&[u8]; 64], active: u64, pred: &BytesPred) -> u64 {
+    let mut word = 0u64;
+    macro_rules! scan {
+        ($test:expr) => {{
+            let mut m = active;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                word |= u64::from(($test)(slices[i])) << i;
+            }
+        }};
+    }
+    let invert = match pred {
+        BytesPred::Eq(rhs) => {
+            scan!(|b: &[u8]| b == rhs.as_ref());
+            false
+        }
+        BytesPred::NotEq(rhs) => {
+            scan!(|b: &[u8]| b == rhs.as_ref());
+            true
+        }
+        BytesPred::StartsWith(prefix) => {
+            scan!(|b: &[u8]| b.starts_with(prefix));
+            false
+        }
+        BytesPred::EndsWith(suffix) => {
+            scan!(|b: &[u8]| b.ends_with(suffix));
+            false
+        }
+        BytesPred::Contains(c) => {
+            scan!(|b: &[u8]| c.matches(b));
+            false
+        }
+        BytesPred::NotContains(c) => {
+            scan!(|b: &[u8]| c.matches(b));
+            true
+        }
+        BytesPred::Like(like) => {
+            scan!(|b: &[u8]| like.matches(b));
+            false
+        }
+        BytesPred::In(set) => {
+            scan!(|b: &[u8]| set.binary_search_by(|v| v.as_ref().cmp(b)).is_ok());
+            false
+        }
+        BytesPred::NotIn(set) => {
+            scan!(|b: &[u8]| set.binary_search_by(|v| v.as_ref().cmp(b)).is_ok());
+            true
+        }
+        BytesPred::Range { lower, upper } => {
+            scan!(|b: &[u8]| {
+                lower.as_ref().is_none_or(|(lo, inc)| {
+                    if *inc {
+                        b >= lo.as_ref()
+                    } else {
+                        b > lo.as_ref()
+                    }
+                }) && upper.as_ref().is_none_or(|(hi, inc)| {
+                    if *inc {
+                        b <= hi.as_ref()
+                    } else {
+                        b < hi.as_ref()
+                    }
+                })
+            });
+            false
+        }
+    };
+    if invert { (!word) & active } else { word }
+}
+
+fn eval_bytes_borrowed<'a>(
+    len: usize,
+    valid: Validity<'_>,
+    pred: &BytesPred,
+    mut fill: impl FnMut(usize, u64, &mut [&'a [u8]; 64]) -> Result<()>,
+) -> Result<Bitmap> {
+    let mut builder = BitBufferBuilder::new(len);
+    let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
+    let mut slices: [&'a [u8]; 64] = [&[]; 64];
+    for (start, valid_w) in (0..len).step_by(64).zip(valid.words()) {
+        let count = (len - start).min(64);
+        let bits = u64::MAX >> (64 - count);
+        let active = valid_w & bits;
+        let word = if active == 0 {
+            0
+        } else {
+            fill(start, active, &mut slices)?;
+            match_bytes_chunk(&slices, active, pred)
+        };
+        builder.append_word(word | (!active & null_fill), count);
+    }
+    Ok(builder.finish_bitmap())
 }
 
 fn eval_offsets<O: Copy + PartialEq + TryInto<usize>>(
@@ -585,26 +730,32 @@ fn eval_offsets<O: Copy + PartialEq + TryInto<usize>>(
     let len = offsets.len() - 1;
     let (starts, ends) = (&offsets[..len], &offsets[1..]);
     if let Some(want_empty) = empty_comparison(pred) {
-        return Ok(valid.apply(
-            len,
-            (0..len).step_by(64).map(|start| {
-                let end = (start + 64).min(len);
-                let mut flags = [0u8; 64];
-                for ((flag, lo), hi) in flags
-                    .iter_mut()
-                    .zip(&starts[start..end])
-                    .zip(&ends[start..end])
-                {
-                    *flag = u8::from((lo == hi) == want_empty);
-                }
-                pack_flags64(&flags)
-            }),
-        ));
+        let n_words = len.div_ceil(64);
+        let mut words = vec![0u64; n_words];
+        for (dst, start) in words.iter_mut().zip((0..len).step_by(64)) {
+            let end = (start + 64).min(len);
+            let mut flags = [0u8; 64];
+            for ((flag, lo), hi) in flags
+                .iter_mut()
+                .zip(&starts[start..end])
+                .zip(&ends[start..end])
+            {
+                *flag = u8::from((lo == hi) == want_empty);
+            }
+            *dst = pack_flags64(&flags);
+        }
+        return Ok(valid.apply_slice(len, &words, false));
     }
-    eval_bytes(len, valid, pred, |i| {
-        let start = starts[i].try_into().map_err(|_| layout_error())?;
-        let end = ends[i].try_into().map_err(|_| layout_error())?;
-        values.get(start..end).ok_or_else(layout_error)
+    eval_bytes_borrowed(len, valid, pred, |base, mut active, slices| {
+        while active != 0 {
+            let i = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let row = base + i;
+            let s = starts[row].try_into().map_err(|_| layout_error())?;
+            let e = ends[row].try_into().map_err(|_| layout_error())?;
+            slices[i] = values.get(s..e).ok_or_else(layout_error)?;
+        }
+        Ok(())
     })
 }
 
@@ -615,121 +766,111 @@ fn eval_views(
     pred: &BytesPred,
 ) -> Result<Bitmap> {
     if let Some(want_empty) = empty_comparison(pred) {
-        return Ok(compare_words(views, valid, |v| {
-            (v as u32 == 0) == want_empty
+        return Ok(compare_words_inv(views, valid, !want_empty, |v| {
+            v as u32 == 0
         }));
     }
-    eval_bytes(views.len(), valid, pred, |i| {
-        let view = &views[i];
-        let len = *view as u32 as usize;
-        if len <= 12 {
-            #[cfg(target_endian = "little")]
-            return Ok(&Scalar::as_bytes(std::slice::from_ref(view))[4..4 + len]);
-            #[cfg(target_endian = "big")]
-            return Ok(ViewBytes::Inline(view.to_le_bytes(), len));
+    #[cfg(target_endian = "little")]
+    {
+        eval_bytes_borrowed(views.len(), valid, pred, |base, mut active, slices| {
+            while active != 0 {
+                let i = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let view = &views[base + i];
+                let len = *view as u32 as usize;
+                if len <= 12 {
+                    slices[i] = &Scalar::as_bytes(std::slice::from_ref(view))[4..4 + len];
+                } else {
+                    let buffer = ((*view >> 64) as u32) as usize;
+                    let start = ((*view >> 96) as u32) as usize;
+                    let end = start.checked_add(len).ok_or_else(layout_error)?;
+                    slices[i] = buffers
+                        .get(buffer)
+                        .and_then(|v| v.bytes().get(start..end))
+                        .ok_or_else(layout_error)?;
+                }
+            }
+            Ok(())
+        })
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let len = views.len();
+        let mut builder = BitBufferBuilder::new(len);
+        let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
+        let mut inline_bufs = [[0u8; 16]; 64];
+        for (base, valid_w) in (0..len).step_by(64).zip(valid.words()) {
+            let count = (len - base).min(64);
+            let bits = u64::MAX >> (64 - count);
+            let active = valid_w & bits;
+            let word = if active == 0 {
+                0
+            } else {
+                let mut m = active;
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    inline_bufs[i] = views[base + i].to_le_bytes();
+                }
+                let mut slices: [&[u8]; 64] = [&[]; 64];
+                let mut m = active;
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let view = views[base + i];
+                    let vlen = view as u32 as usize;
+                    if vlen <= 12 {
+                        slices[i] = &inline_bufs[i][4..4 + vlen];
+                    } else {
+                        let buffer = ((view >> 64) as u32) as usize;
+                        let start = ((view >> 96) as u32) as usize;
+                        let end = start.checked_add(vlen).ok_or_else(layout_error)?;
+                        slices[i] = buffers
+                            .get(buffer)
+                            .and_then(|v| v.bytes().get(start..end))
+                            .ok_or_else(layout_error)?;
+                    }
+                }
+                match_bytes_chunk(&slices, active, pred)
+            };
+            builder.append_word(word | (!active & null_fill), count);
         }
-        let buffer = ((*view >> 64) as u32) as usize;
-        let start = ((*view >> 96) as u32) as usize;
-        let end = start.checked_add(len).ok_or_else(layout_error)?;
-        let b = buffers
-            .get(buffer)
-            .and_then(|v| v.bytes().get(start..end))
-            .ok_or_else(layout_error)?;
-        #[cfg(target_endian = "big")]
-        let b = ViewBytes::Borrowed(b);
-        Ok(b)
-    })
-}
-
-#[cfg(target_endian = "big")]
-enum ViewBytes<'a> {
-    Inline([u8; 16], usize),
-    Borrowed(&'a [u8]),
-}
-
-#[cfg(target_endian = "big")]
-impl AsRef<[u8]> for ViewBytes<'_> {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Inline(view, len) => &view[4..4 + *len],
-            Self::Borrowed(bytes) => bytes,
-        }
+        Ok(builder.finish_bitmap())
     }
 }
 
-fn eval_bytes<T: AsRef<[u8]>>(
-    len: usize,
+#[inline(never)]
+fn eval_daytime(
+    values: &[par1_ir::column::DayTime],
     valid: Validity<'_>,
     pred: &BytesPred,
-    get: impl Fn(usize) -> Result<T>,
 ) -> Result<Bitmap> {
-    // Dispatch once per column window. Each predicate runs a word loop
-    // specialized for the storage layout and the comparison.
-    macro_rules! compare {
-        ($test:expr) => {
-            eval_byte_matches(len, valid, |i| Ok(($test)(get(i)?.as_ref())))
-        };
-    }
-    match pred {
-        BytesPred::Eq(rhs) => compare!(|b: &[u8]| b == rhs.as_ref()),
-        BytesPred::NotEq(rhs) => compare!(|b: &[u8]| b != rhs.as_ref()),
-        BytesPred::StartsWith(prefix) => compare!(|b: &[u8]| b.starts_with(prefix)),
-        BytesPred::EndsWith(suffix) => compare!(|b: &[u8]| b.ends_with(suffix)),
-        BytesPred::Contains(c) => compare!(|b: &[u8]| c.matches(b)),
-        BytesPred::NotContains(c) => compare!(|b: &[u8]| !c.matches(b)),
-        BytesPred::Like(like) => compare!(|b: &[u8]| like.matches(b)),
-        BytesPred::In(set) => {
-            compare!(|b: &[u8]| set.binary_search_by(|v| v.as_ref().cmp(b)).is_ok())
-        }
-        BytesPred::NotIn(set) => {
-            compare!(|b: &[u8]| set.binary_search_by(|v| v.as_ref().cmp(b)).is_err())
-        }
-        BytesPred::Range { lower, upper } => compare!(|b: &[u8]| {
-            lower.as_ref().is_none_or(|(lo, inc)| {
-                if *inc {
-                    b >= lo.as_ref()
-                } else {
-                    b > lo.as_ref()
-                }
-            }) && upper.as_ref().is_none_or(|(hi, inc)| {
-                if *inc {
-                    b <= hi.as_ref()
-                } else {
-                    b < hi.as_ref()
-                }
-            })
-        }),
-    }
-}
-
-#[inline]
-fn eval_byte_matches(
-    len: usize,
-    valid: Validity<'_>,
-    matches: impl Fn(usize) -> Result<bool>,
-) -> Result<Bitmap> {
+    let len = values.len();
     let mut builder = BitBufferBuilder::new(len);
     let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
-    for (start, valid) in (0..len).step_by(64).zip(valid.words()) {
-        let count = (len - start).min(64);
+    let mut bufs = [[0u8; 8]; 64];
+    for (base, valid_w) in (0..len).step_by(64).zip(valid.words()) {
+        let count = (len - base).min(64);
         let bits = u64::MAX >> (64 - count);
-        let valid = valid & bits;
-        let mut word = 0;
-        if valid == bits {
-            for i in 0..count {
-                word |= u64::from(matches(start + i)?) << i;
-            }
+        let active = valid_w & bits;
+        let word = if active == 0 {
+            0
         } else {
-            // A null slot need not have a readable offset or view. Visit
-            // only the live positions and fill the nulls in one operation.
-            let mut active = valid;
-            while active != 0 {
-                let i = active.trailing_zeros();
-                active &= active - 1;
-                word |= u64::from(matches(start + i as usize)?) << i;
+            let mut m = active;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let v = values[base + i];
+                bufs[i][..4].copy_from_slice(&v.days.to_le_bytes());
+                bufs[i][4..].copy_from_slice(&v.milliseconds.to_le_bytes());
             }
-        }
-        builder.append_word(word | (!valid & null_fill), count);
+            let mut slices: [&[u8]; 64] = [&[]; 64];
+            for (s, b) in slices.iter_mut().zip(bufs.iter()) {
+                *s = b.as_slice();
+            }
+            match_bytes_chunk(&slices, active, pred)
+        };
+        builder.append_word(word | (!active & null_fill), count);
     }
     Ok(builder.finish_bitmap())
 }
@@ -796,9 +937,7 @@ fn eval_predicate(
         (P::UInt16(p), C::UInt16(v)) => prim_lanes!(v, p),
         (P::UInt32(p), C::UInt32(v)) => prim_lanes!(v, p),
         (P::UInt64(p), C::UInt64(v)) => prim_lanes!(v, p),
-        (P::Float16(p), C::Float16(v)) => {
-            eval_float(slice(v, offset, len)?, valid, p, F16::from_bits)
-        }
+        (P::Float16(p), C::Float16(v)) => eval_f16(slice(v, offset, len)?, valid, p),
         (P::Float32(p), C::Float32(v)) => eval_prim_float(slice(v, offset, len)?, valid, p),
         (P::Float64(p), C::Float64(v)) => eval_prim_float(slice(v, offset, len)?, valid, p),
         (P::Decimal128(p), C::Decimal128(v)) => lanes!(v, p),
@@ -817,32 +956,55 @@ fn eval_predicate(
         (P::Bytes(p), C::FixedSizeBinary { width, values }) => {
             if let Some(want_empty) = empty_comparison(p) {
                 let pass = (u64::from((*width == 0) == want_empty)).wrapping_neg();
-                return Ok(valid.apply(len, std::iter::repeat(pass)));
+                return Ok(valid.apply_const(len, pass));
             }
             let values = values.bytes();
+            let width = *width;
             let total_end = offset
                 .checked_add(len)
-                .and_then(|end_row| end_row.checked_mul(*width))
+                .and_then(|end_row| end_row.checked_mul(width))
                 .ok_or_else(layout_error)?;
             if total_end > values.len() {
                 return Err(layout_error());
             }
-            eval_bytes(len, valid, p, |i| {
-                let at = (offset + i) * width;
-                values.get(at..at + width).ok_or_else(layout_error)
+            eval_bytes_borrowed(len, valid, p, |base, mut active, slices| {
+                while active != 0 {
+                    let i = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    let at = (offset + base + i) * width;
+                    slices[i] = values.get(at..at + width).ok_or_else(layout_error)?;
+                }
+                Ok(())
             })?
         }
-        (P::Bytes(p), C::DayTime(v)) => {
-            let values = slice(v, offset, len)?;
-            eval_bytes(len, valid, p, |i| {
-                let mut bytes = [0; 8];
-                bytes[..4].copy_from_slice(&values[i].days.to_le_bytes());
-                bytes[4..].copy_from_slice(&values[i].milliseconds.to_le_bytes());
-                Ok(bytes)
-            })?
-        }
+        (P::Bytes(p), C::DayTime(v)) => eval_daytime(slice(v, offset, len)?, valid, p)?,
         _ => return Err(layout_error()),
     })
+}
+
+#[inline(never)]
+fn map_dictionary_erased(
+    len: usize,
+    outer: Validity<'_>,
+    key_valid: Option<Mask<'_>>,
+    mask: Mask<'_>,
+    null_passes: bool,
+    read_key: &mut dyn FnMut(usize) -> Result<usize>,
+) -> Result<Bitmap> {
+    let mut out = BitBufferBuilder::new(len);
+    for i in 0..len {
+        let pass = if outer.at(i) && key_valid.is_none_or(|m| m.is_valid(i)) {
+            let key = read_key(i)?;
+            if key >= mask.len() {
+                return Err(layout_error());
+            }
+            mask.is_valid(key)
+        } else {
+            null_passes
+        };
+        out.append(pass);
+    }
+    Ok(out.finish_bitmap())
 }
 
 fn map_dictionary(
@@ -859,23 +1021,12 @@ fn map_dictionary(
     macro_rules! map {
         ($v:expr) => {{
             let keys = slice($v, at, len)?;
-            let mut out = BitBufferBuilder::new(len);
-            for (i, &key) in keys.iter().enumerate() {
-                let pass = if outer.at(i) && key_valid.is_none_or(|m| m.is_valid(i)) {
-                    let key = usize::try_from(key).map_err(|_| layout_error())?;
-                    if key >= mask.len() {
-                        return Err(layout_error());
-                    }
-                    mask.is_valid(key)
-                } else {
-                    null_passes
-                };
-                out.append(pass);
-            }
-            out.finish_bitmap()
+            map_dictionary_erased(len, outer, key_valid, mask, null_passes, &mut |i| {
+                usize::try_from(keys[i]).map_err(|_| layout_error())
+            })
         }};
     }
-    Ok(match keys.data() {
+    match keys.data() {
         C::Int8(v) => map!(v),
         C::Int16(v) => map!(v),
         C::Int32(v) => map!(v),
@@ -884,8 +1035,8 @@ fn map_dictionary(
         C::UInt16(v) => map!(v),
         C::UInt32(v) => map!(v),
         C::UInt64(v) => map!(v),
-        _ => return Err(layout_error()),
-    })
+        _ => Err(layout_error()),
+    }
 }
 
 #[cfg(test)]
@@ -1122,7 +1273,11 @@ mod tests {
         check_ordered(&[0, u32::MAX, i32::MAX as u32, 1 << 31, 1, (1 << 31) + 1]);
     }
 
-    fn check_float<T: Copy + PartialOrd>(pattern: &[T], is_nan: impl Fn(T) -> bool) {
+    fn check_float<T: Copy + PartialOrd>(
+        pattern: &[T],
+        is_nan: impl Fn(T) -> bool,
+        eval: impl Fn(&[T], Validity<'_>, &FloatPred<T>) -> Bitmap,
+    ) {
         let [neg_zero, pos_zero, one, ..] = *pattern else {
             panic!("short pattern")
         };
@@ -1151,7 +1306,7 @@ mod tests {
                             && upper.is_none_or(|(hi, inc)| if inc { v <= hi } else { v < hi })
                     }
                 },
-                |v, mask| eval_float(v, mask, &pred, std::convert::identity),
+                |v, mask| eval(v, mask, &pred),
             );
         }
     }
@@ -1170,6 +1325,10 @@ mod tests {
                 F16::from_bits(0xfd23),
             ],
             F16::is_nan,
+            |v, mask, pred| {
+                let raw: Vec<u16> = v.iter().map(|x| x.to_bits()).collect();
+                eval_f16(&raw, mask, pred)
+            },
         );
         check_float(
             &[
@@ -1183,6 +1342,7 @@ mod tests {
                 f32::from_bits(0xff80_0123),
             ],
             f32::is_nan,
+            eval_prim_float,
         );
         check_float(
             &[
@@ -1196,6 +1356,7 @@ mod tests {
                 f64::from_bits(0xfff0_0000_0000_0123),
             ],
             f64::is_nan,
+            eval_prim_float,
         );
     }
 
