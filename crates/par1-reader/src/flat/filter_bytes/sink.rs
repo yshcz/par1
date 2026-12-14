@@ -105,7 +105,7 @@ impl ChunkViewSink<'_> {
         match self {
             Self::None => {}
             Self::DirectPack { views, est } | Self::Adaptive { views, est, .. } => {
-                views.push_direct_pack_bytes(&data[start..start + len], *est)?;
+                views.push_direct_pack_bytes(&data[start..start + len], (*est).max(len))?;
                 batch.valid(1);
             }
             Self::ZeroCopy {
@@ -128,7 +128,7 @@ impl ChunkViewSink<'_> {
         clippy::too_many_arguments,
         reason = "chunk-level sink emission sharing caller stack arrays"
     )]
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn emit_chunk(
         &mut self,
         data: &[u8],
