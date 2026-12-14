@@ -313,9 +313,21 @@ pub(crate) fn rest(data: &[u8], pos: usize) -> &[u8] {
 }
 
 /// Reserves room for `n` more values, or an error.
+#[inline]
 pub(crate) fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<()> {
-    v.try_reserve(n)
-        .map_err(|e| ParquetError::General(format!("cannot allocate {n} values: {e}")))
+    v.try_reserve(n).map_err(|e| reserve_err(n, e))
+}
+
+#[cold]
+#[inline(never)]
+fn reserve_err(n: usize, e: std::collections::TryReserveError) -> ParquetError {
+    ParquetError::General(format!("cannot allocate {n} values: {e}"))
+}
+
+#[cold]
+#[inline(never)]
+fn panic_type_mismatch(what: &'static str) -> ! {
+    panic!("{what}")
 }
 
 /// The encoding of `code`, or an error if the Parquet format defines no
@@ -453,29 +465,25 @@ pub(crate) struct DictCtl<'c> {
     pub(crate) pages: &'c mut Pages,
 }
 
+type ErasedDict = Arc<dyn Any + Send + Sync>;
+type DecodeDictFn<'f> = &'f mut dyn FnMut(&PageBuffer, usize) -> Result<ErasedDict>;
+
 impl<'c> DictCtl<'c> {
     /// Creates a dictionary control handle borrowing `dictionary` and `pages`.
     pub(crate) fn new(dictionary: &'c mut Dictionary, pages: &'c mut Pages) -> Self {
         Self { dictionary, pages }
     }
 
-    /// The entries of the dictionary, decoded by `decode` from the PLAIN
-    /// body of the dictionary page and its number of entries the first
-    /// time; an error if the chunk has no dictionary page.
-    pub(crate) fn get<D: Send + Sync + 'static>(
-        self,
-        decode: impl FnOnce(&PageBuffer, usize) -> Result<D>,
-    ) -> Result<Arc<D>> {
+    #[inline(never)]
+    fn get_erased(self, decode: DecodeDictFn<'_>) -> Result<ErasedDict> {
         if let Some(dict) = &self.dictionary.decoded {
-            return Ok(Arc::clone(dict)
-                .downcast::<D>()
-                .expect("dictionary type matches decoder"));
+            return Ok(Arc::clone(dict));
         }
         if let Some(state) = self.dictionary.filter.as_mut()
             && let Some((body, len)) = state.take_body()
         {
-            let dict = Arc::new(decode(&body, len)?);
-            self.dictionary.decoded = Some(Arc::clone(&dict) as Arc<dyn Any + Send + Sync>);
+            let dict = decode(&body, len)?;
+            self.dictionary.decoded = Some(Arc::clone(&dict));
             // A dictionary that copied its entries out no longer needs the
             // body, which dictionary filtering allocated outside the pool.
             self.pages.recycle(body);
@@ -513,9 +521,45 @@ impl<'c> DictCtl<'c> {
             self.pages.body(&header.body)?
         };
         let len = header.num_values as usize;
-        let dict = Arc::new(decode(&body, len)?);
-        self.dictionary.decoded = Some(Arc::clone(&dict) as Arc<dyn Any + Send + Sync>);
+        let dict = decode(&body, len)?;
+        self.dictionary.decoded = Some(Arc::clone(&dict));
         Ok(dict)
+    }
+
+    /// The entries of the dictionary, decoded by `decode` from the PLAIN
+    /// body of the dictionary page and its number of entries the first
+    /// time; an error if the chunk has no dictionary page.
+    pub(crate) fn get<D: Send + Sync + 'static>(
+        self,
+        decode: impl FnOnce(&PageBuffer, usize) -> Result<D>,
+    ) -> Result<Arc<D>> {
+        let mut decode = Some(decode);
+        let dict = self.get_erased(&mut |body, len| {
+            let f = decode
+                .take()
+                .unwrap_or_else(|| panic_type_mismatch("dictionary decoder called twice"));
+            Ok(Arc::new(f(body, len)?))
+        })?;
+        Ok(dict
+            .downcast::<D>()
+            .unwrap_or_else(|_| panic_type_mismatch("dictionary type matches decoder")))
+    }
+}
+
+#[inline(never)]
+fn indices_erased<'a>(
+    encoding: Encoding,
+    section: &'a [u8],
+    dictionary: DictCtl<'_>,
+    decode: DecodeDictFn<'_>,
+) -> Option<Result<(HybridDecoder<'a>, ErasedDict)>> {
+    match encoding {
+        Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => Some(
+            dictionary
+                .get_erased(decode)
+                .and_then(|dict| Ok((HybridDecoder::dictionary_indices(section)?, dict))),
+        ),
+        _ => None,
     }
 }
 
@@ -529,17 +573,21 @@ pub(crate) fn indices<'a, D: Send + Sync + 'static>(
     dictionary: DictCtl<'_>,
     decode: impl FnOnce(&PageBuffer, usize) -> Result<D>,
 ) -> Option<Result<Indices<'a, D>>> {
-    match encoding {
-        Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => {
-            Some(dictionary.get(decode).and_then(|dict| {
-                Ok(Indices {
-                    indices: HybridDecoder::dictionary_indices(section)?,
-                    dict,
-                })
-            }))
-        }
-        _ => None,
-    }
+    let mut decode = Some(decode);
+    indices_erased(encoding, section, dictionary, &mut |body, len| {
+        let f = decode
+            .take()
+            .unwrap_or_else(|| panic_type_mismatch("dictionary decoder called twice"));
+        Ok(Arc::new(f(body, len)?))
+    })
+    .map(|res| {
+        res.map(|(indices, dict)| Indices {
+            indices,
+            dict: dict
+                .downcast::<D>()
+                .unwrap_or_else(|_| panic_type_mismatch("dictionary type matches decoder")),
+        })
+    })
 }
 
 /// The entries of a dictionary that a read must not return: those that the
@@ -1288,6 +1336,114 @@ pub(crate) enum DictEmit {
     Stop,
 }
 
+trait DictRunsSink {
+    fn reserve_out(&mut self, additional: usize) -> Result<()>;
+    fn len(&self) -> usize;
+    fn push_nulls(&mut self, n: usize);
+    fn select_dense(
+        &mut self,
+        indices: &mut HybridDecoder<'_>,
+        words: &[u64],
+        bit_offset: usize,
+        len: usize,
+        known_selected: Option<usize>,
+    ) -> Result<usize>;
+    fn scatter_mixed(
+        &mut self,
+        start: usize,
+        w: u64,
+        v_word: u64,
+        k_valid: usize,
+        sel_total: usize,
+    ) -> Result<u64>;
+}
+
+struct VecRunsSink<'a, T, F> {
+    out: &'a mut Vec<T>,
+    select_dense: F,
+}
+
+fn scatter_mixed_word<T: Copy + Default>(
+    out: &mut Vec<T>,
+    start: usize,
+    w: u64,
+    v_word: u64,
+    k_valid: usize,
+    sel_total: usize,
+) -> Result<u64> {
+    if let Err(e) = reserve(out, sel_total - k_valid) {
+        out.truncate(start);
+        return Err(e);
+    }
+    out.resize(start + sel_total, T::default());
+    let mut rem_w = w;
+    let mut out_idx = sel_total;
+    let mut vi = k_valid;
+    let mut out_valid_word = 0u64;
+    while rem_w != 0 {
+        let bit = rem_w.ilog2();
+        rem_w ^= 1u64 << bit;
+        out_idx -= 1;
+        if (v_word & (1u64 << bit)) != 0 {
+            vi -= 1;
+            out[start + out_idx] = out[start + vi];
+            out_valid_word |= 1u64 << out_idx;
+        } else {
+            out[start + out_idx] = T::default();
+        }
+    }
+    debug_assert_eq!(out_idx, 0);
+    debug_assert_eq!(vi, 0);
+    Ok(out_valid_word)
+}
+
+impl<T, F> DictRunsSink for VecRunsSink<'_, T, F>
+where
+    T: Copy + Default,
+    F: FnMut(
+        &mut HybridDecoder<'_>,
+        &[u64],
+        usize,
+        usize,
+        Option<usize>,
+        &mut Vec<T>,
+    ) -> Result<usize>,
+{
+    fn reserve_out(&mut self, additional: usize) -> Result<()> {
+        reserve(self.out, additional)
+    }
+
+    fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    fn push_nulls(&mut self, n: usize) {
+        self.out.resize(self.out.len() + n, T::default());
+    }
+
+    fn select_dense(
+        &mut self,
+        indices: &mut HybridDecoder<'_>,
+        words: &[u64],
+        bit_offset: usize,
+        len: usize,
+        known_selected: Option<usize>,
+    ) -> Result<usize> {
+        (self.select_dense)(indices, words, bit_offset, len, known_selected, self.out)
+    }
+
+    fn scatter_mixed(
+        &mut self,
+        start: usize,
+        w: u64,
+        v_word: u64,
+        k_valid: usize,
+        sel_total: usize,
+    ) -> Result<u64> {
+        scatter_mixed_word(self.out, start, w, v_word, k_valid, sel_total)
+    }
+}
+
 /// [`select_dict_runs_nullable_with`] with one hardware `pext` per mixed-null
 /// word.
 ///
@@ -1296,20 +1452,12 @@ pub(crate) enum DictEmit {
 /// BMI2 is available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
-unsafe fn select_dict_runs_nullable_bmi2<T: Copy + Default>(
+unsafe fn select_dict_runs_nullable_bmi2(
     ctx: &mut SelectCtl<'_, '_>,
     indices: &mut HybridDecoder<'_>,
-    out: &mut Vec<T>,
-    select_dense: impl FnMut(
-        &mut HybridDecoder<'_>,
-        &[u64],
-        usize,
-        usize,
-        Option<usize>,
-        &mut Vec<T>,
-    ) -> Result<usize>,
+    sink: &mut dyn DictRunsSink,
 ) -> Result<usize> {
-    select_dict_runs_nullable_with(ctx, indices, out, select_dense, |sel, valid| {
+    select_dict_runs_nullable_with(ctx, indices, sink, |sel, valid| {
         std::arch::x86_64::_pext_u64(sel, valid)
     })
 }
@@ -1318,18 +1466,10 @@ unsafe fn select_dict_runs_nullable_bmi2<T: Copy + Default>(
 /// BMI2 `pext` inlines directly into its `#[target_feature(enable = "bmi2")]`
 /// caller without per-word feature checks.
 #[inline(always)]
-fn select_dict_runs_nullable_with<T: Copy + Default>(
+fn select_dict_runs_nullable_with(
     ctx: &mut SelectCtl<'_, '_>,
     indices: &mut HybridDecoder<'_>,
-    out: &mut Vec<T>,
-    mut select_dense: impl FnMut(
-        &mut HybridDecoder<'_>,
-        &[u64],
-        usize,
-        usize,
-        Option<usize>,
-        &mut Vec<T>,
-    ) -> Result<usize>,
+    sink: &mut dyn DictRunsSink,
     mut compress: impl FnMut(u64, u64) -> u64,
 ) -> Result<usize> {
     let total = ctx.sel.len();
@@ -1380,13 +1520,12 @@ fn select_dict_runs_nullable_with<T: Copy + Default>(
         let all_valid = ctx.levels.skip_max_runs(rem)?;
         if all_valid > 0 {
             let known = (pos == bounds.start && all_valid == rem).then_some(ctx.sel.selected());
-            let emitted = select_dense(
+            let emitted = sink.select_dense(
                 indices,
                 ctx.sel.words(),
                 ctx.sel.bit_offset() + pos,
                 all_valid,
                 known,
-                out,
             )?;
             if emitted > 0 {
                 ctx.batch.valid(emitted);
@@ -1415,13 +1554,13 @@ fn select_dict_runs_nullable_with<T: Copy + Default>(
             if valid > 0 {
                 indices.skip(valid)?;
             }
-            out.resize(out.len() + sel_total, T::default());
+            sink.push_nulls(sel_total);
             ctx.batch.null(sel_total);
             pos += width;
             continue;
         }
         if v_word == full_mask {
-            let emitted = select_dense(indices, &[w], 0, width, Some(sel_total), out)?;
+            let emitted = sink.select_dense(indices, &[w], 0, width, Some(sel_total))?;
             debug_assert_eq!(emitted, sel_total);
             ctx.batch.valid(emitted);
             pos += width;
@@ -1429,42 +1568,19 @@ fn select_dict_runs_nullable_with<T: Copy + Default>(
         }
 
         let dense_mask = compress(w, v_word);
-        let start = out.len();
-        let k_valid = select_dense(
+        let start = sink.len();
+        let k_valid = sink.select_dense(
             indices,
             &[dense_mask],
             0,
             valid,
             Some(sel_valid.count_ones() as usize),
-            out,
         )?;
         debug_assert_eq!(k_valid, sel_valid.count_ones() as usize);
         if k_valid == sel_total {
             ctx.batch.valid(sel_total);
         } else {
-            if let Err(e) = reserve(out, sel_total - k_valid) {
-                out.truncate(start);
-                return Err(e);
-            }
-            out.resize(start + sel_total, T::default());
-            let mut rem_w = w;
-            let mut out_idx = sel_total;
-            let mut vi = k_valid;
-            let mut out_valid_word = 0u64;
-            while rem_w != 0 {
-                let bit = rem_w.ilog2();
-                rem_w ^= 1u64 << bit;
-                out_idx -= 1;
-                if (v_word & (1u64 << bit)) != 0 {
-                    vi -= 1;
-                    out[start + out_idx] = out[start + vi];
-                    out_valid_word |= 1u64 << out_idx;
-                } else {
-                    out[start + out_idx] = T::default();
-                }
-            }
-            debug_assert_eq!(out_idx, 0);
-            debug_assert_eq!(vi, 0);
+            let out_valid_word = sink.scatter_mixed(start, w, v_word, k_valid, sel_total)?;
             ctx.batch.append_word(out_valid_word, sel_total);
         }
         pos += width;
@@ -1477,6 +1593,51 @@ fn select_dict_runs_nullable_with<T: Copy + Default>(
         }
     }
     Ok(total)
+}
+
+#[inline(never)]
+fn select_dict_runs_erased(
+    ctx: &mut SelectCtl<'_, '_>,
+    indices: &mut HybridDecoder<'_>,
+    sink: &mut dyn DictRunsSink,
+) -> Result<usize> {
+    let total = ctx.sel.len();
+    let total_selected = ctx.sel.selected();
+    sink.reserve_out(total_selected)?;
+
+    if !ctx.nullable {
+        let Some(bounds) = ctx.sel.selected_bounds() else {
+            if total > 0 {
+                indices.skip(total)?;
+            }
+            return Ok(total);
+        };
+        if bounds.start > 0 {
+            indices.skip(bounds.start)?;
+        }
+        let emitted = sink.select_dense(
+            indices,
+            ctx.sel.words(),
+            ctx.sel.bit_offset() + bounds.start,
+            bounds.len(),
+            Some(total_selected),
+        )?;
+        if emitted > 0 {
+            ctx.batch.valid(emitted);
+        }
+        let tail = total - bounds.end;
+        if tail > 0 {
+            indices.skip(tail)?;
+        }
+        return Ok(total);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if par1_kernel::cpu::has_fast_bmi2() {
+        // SAFETY: `has_fast_bmi2()` verified BMI2 support once for this call.
+        return unsafe { select_dict_runs_nullable_bmi2(ctx, indices, sink) };
+    }
+    select_dict_runs_nullable_with(ctx, indices, sink, pext_u64_portable)
 }
 
 /// Run-native dictionary selection driver for decoders that gather fixed-width
@@ -1496,7 +1657,7 @@ pub(crate) fn select_dict_runs<T: Copy + Default>(
     ctx: &mut SelectCtl<'_, '_>,
     indices: &mut HybridDecoder<'_>,
     out: &mut Vec<T>,
-    mut select_dense: impl FnMut(
+    select_dense: impl FnMut(
         &mut HybridDecoder<'_>,
         &[u64],
         usize,
@@ -1505,66 +1666,50 @@ pub(crate) fn select_dict_runs<T: Copy + Default>(
         &mut Vec<T>,
     ) -> Result<usize>,
 ) -> Result<usize> {
-    let total = ctx.sel.len();
-    let total_selected = ctx.sel.selected();
-    reserve(out, total_selected)?;
-
-    if !ctx.nullable {
-        let Some(bounds) = ctx.sel.selected_bounds() else {
-            if total > 0 {
-                indices.skip(total)?;
-            }
-            return Ok(total);
-        };
-        if bounds.start > 0 {
-            indices.skip(bounds.start)?;
-        }
-        let emitted = select_dense(
-            indices,
-            ctx.sel.words(),
-            ctx.sel.bit_offset() + bounds.start,
-            bounds.len(),
-            Some(total_selected),
-            out,
-        )?;
-        if emitted > 0 {
-            ctx.batch.valid(emitted);
-        }
-        let tail = total - bounds.end;
-        if tail > 0 {
-            indices.skip(tail)?;
-        }
-        return Ok(total);
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    if par1_kernel::cpu::has_fast_bmi2() {
-        // SAFETY: `has_fast_bmi2()` verified BMI2 support once for this call.
-        return unsafe { select_dict_runs_nullable_bmi2(ctx, indices, out, select_dense) };
-    }
-    select_dict_runs_nullable_with(ctx, indices, out, select_dense, pext_u64_portable)
+    let mut sink = VecRunsSink { out, select_dense };
+    select_dict_runs_erased(ctx, indices, &mut sink)
 }
 
-/// Shared 64-bit word-mask dictionary selection driver for decoders that never
-/// stop mid-window (`Fixed`, `Flba`, `Views`, `Dict`):
-/// - Coalesces consecutive all-zero 64-bit mask words into one
-///   [`HybridDecoder::skip`].
-/// - Batches up to 16 consecutive non-zero mask words (1024 rows) when levels
-///   are non-nullable or in an all-valid RLE run via
-///   [`LevelDecoder::skip_max_runs`], unpacking keys once per chunk, iterating
-///   only set bits via `trailing_zeros` (or sequentially for dense words), and
-///   marking validity once per chunk.
-/// - Never clones `ctx.levels` or `indices`.
-pub(crate) fn select_dict_indices_all(
+trait DictAllSink {
+    fn emit_valid(&mut self, keys: &[u32]) -> Result<()>;
+    fn emit_nulls(&mut self, count: usize) -> Result<()>;
+    fn emit_one(&mut self, key: Option<u32>) -> Result<()>;
+}
+
+struct FnAllSink<F>(F);
+
+impl<F: FnMut(Option<u32>) -> Result<()>> DictAllSink for FnAllSink<F> {
+    fn emit_valid(&mut self, keys: &[u32]) -> Result<()> {
+        for &k in keys {
+            (self.0)(Some(k))?;
+        }
+        Ok(())
+    }
+
+    fn emit_nulls(&mut self, count: usize) -> Result<()> {
+        for _ in 0..count {
+            (self.0)(None)?;
+        }
+        Ok(())
+    }
+
+    fn emit_one(&mut self, key: Option<u32>) -> Result<()> {
+        (self.0)(key)
+    }
+}
+
+#[inline(never)]
+fn select_dict_indices_all_erased(
     ctx: &mut SelectCtl<'_, '_>,
     indices: &mut HybridDecoder<'_>,
     dict_len: usize,
-    mut emit: impl FnMut(Option<u32>) -> Result<()>,
+    sink: &mut dyn DictAllSink,
 ) -> Result<usize> {
     const CHUNK_WORDS: usize = 16;
 
     let total = ctx.sel.len();
     let mut pos = 0usize;
+    let mut packed = [0u32; 64];
     while pos < total {
         let mut zero_rows = 0usize;
         while pos + zero_rows < total {
@@ -1623,16 +1768,19 @@ pub(crate) fn select_dict_indices_all(
                 let full_mask = low_bits(take as u32);
                 let mut bits = w & full_mask;
                 if bits == full_mask {
-                    for &k in &ctx.scratch_keys[base..base + take] {
-                        emit(Some(k))?;
-                    }
+                    sink.emit_valid(&ctx.scratch_keys[base..base + take])?;
                     emitted += take;
                 } else {
-                    emitted += bits.count_ones() as usize;
+                    let mut n = 0usize;
                     while bits != 0 {
                         let i = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
-                        emit(Some(ctx.scratch_keys[base + i]))?;
+                        packed[n] = ctx.scratch_keys[base + i];
+                        n += 1;
+                    }
+                    if n > 0 {
+                        sink.emit_valid(&packed[..n])?;
+                        emitted += n;
                     }
                 }
                 base += take;
@@ -1665,9 +1813,7 @@ pub(crate) fn select_dict_indices_all(
                 indices.skip(valid)?;
             }
             let sel_count = w.count_ones() as usize;
-            for _ in 0..sel_count {
-                emit(None)?;
-            }
+            sink.emit_nulls(sel_count)?;
             ctx.batch.null(sel_count);
             pos += width;
             continue;
@@ -1677,20 +1823,21 @@ pub(crate) fn select_dict_indices_all(
         indices.decode_checked(valid, dict_len as u32, ctx.scratch_keys)?;
 
         if v_word == full_mask {
-            let emitted = w.count_ones() as usize;
             if w == full_mask {
-                for &k in &ctx.scratch_keys[..width] {
-                    emit(Some(k))?;
-                }
+                sink.emit_valid(&ctx.scratch_keys[..width])?;
+                ctx.batch.valid(width);
             } else {
                 let mut bits = w;
+                let mut n = 0usize;
                 while bits != 0 {
                     let i = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    emit(Some(ctx.scratch_keys[i]))?;
+                    packed[n] = ctx.scratch_keys[i];
+                    n += 1;
                 }
+                sink.emit_valid(&packed[..n])?;
+                ctx.batch.valid(n);
             }
-            ctx.batch.valid(emitted);
         } else {
             let mut val_idx = 0usize;
             for row_in_word in 0..width {
@@ -1698,9 +1845,9 @@ pub(crate) fn select_dict_indices_all(
                 let is_valid = (v_word & bit) != 0;
                 if (w & bit) != 0 {
                     if is_valid {
-                        emit(Some(ctx.scratch_keys[val_idx]))?;
+                        sink.emit_one(Some(ctx.scratch_keys[val_idx]))?;
                     } else {
-                        emit(None)?;
+                        sink.emit_one(None)?;
                     }
                     ctx.batch.push_valid(is_valid);
                 }
@@ -1714,19 +1861,32 @@ pub(crate) fn select_dict_indices_all(
     Ok(total)
 }
 
-/// Shared 64-bit word-mask dictionary selection driver:
+/// Shared 64-bit word-mask dictionary selection driver for decoders that never
+/// stop mid-window (`Fixed`, `Flba`, `Views`, `Dict`):
 /// - Coalesces consecutive all-zero 64-bit mask words into one
 ///   [`HybridDecoder::skip`].
-/// - For non-zero mask words, decodes validity, skips keys when all selected
-///   rows in the word are null, otherwise unpacks at most 64 keys and invokes
-///   `emit` only for selected rows.
-/// - Rewinds `ctx.levels` and `indices` to the exact row if `emit` returns
-///   [`DictEmit::Stop`].
-pub(crate) fn select_dict_indices(
+/// - Batches up to 16 consecutive non-zero mask words (1024 rows) when levels
+///   are non-nullable or in an all-valid RLE run via
+///   [`LevelDecoder::skip_max_runs`], unpacking keys once per chunk, iterating
+///   only set bits via `trailing_zeros` (or sequentially for dense words), and
+///   marking validity once per chunk.
+/// - Never clones `ctx.levels` or `indices`.
+pub(crate) fn select_dict_indices_all(
     ctx: &mut SelectCtl<'_, '_>,
     indices: &mut HybridDecoder<'_>,
     dict_len: usize,
-    mut emit: impl FnMut(Option<u32>) -> Result<DictEmit>,
+    emit: impl FnMut(Option<u32>) -> Result<()>,
+) -> Result<usize> {
+    let mut sink = FnAllSink(emit);
+    select_dict_indices_all_erased(ctx, indices, dict_len, &mut sink)
+}
+
+#[inline(never)]
+fn select_dict_indices_erased(
+    ctx: &mut SelectCtl<'_, '_>,
+    indices: &mut HybridDecoder<'_>,
+    dict_len: usize,
+    emit: &mut dyn FnMut(Option<u32>) -> Result<DictEmit>,
 ) -> Result<usize> {
     let total = ctx.sel.len();
     let mut pos = 0usize;
@@ -1861,6 +2021,23 @@ pub(crate) fn select_dict_indices(
         pos += width;
     }
     Ok(total)
+}
+
+/// Shared 64-bit word-mask dictionary selection driver:
+/// - Coalesces consecutive all-zero 64-bit mask words into one
+///   [`HybridDecoder::skip`].
+/// - For non-zero mask words, decodes validity, skips keys when all selected
+///   rows in the word are null, otherwise unpacks at most 64 keys and invokes
+///   `emit` only for selected rows.
+/// - Rewinds `ctx.levels` and `indices` to the exact row if `emit` returns
+///   [`DictEmit::Stop`].
+pub(crate) fn select_dict_indices(
+    ctx: &mut SelectCtl<'_, '_>,
+    indices: &mut HybridDecoder<'_>,
+    dict_len: usize,
+    mut emit: impl FnMut(Option<u32>) -> Result<DictEmit>,
+) -> Result<usize> {
+    select_dict_indices_erased(ctx, indices, dict_len, &mut emit)
 }
 
 /// The value decoder of a leaf read as `Null`: its levels count, its values
