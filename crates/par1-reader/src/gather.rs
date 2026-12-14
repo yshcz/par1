@@ -6,7 +6,9 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, IrColumn, IrNulls, Offsets, Scalar, Values};
+use par1_ir::column::{
+    ColumnData as C, DayTime, Int256, IrColumn, IrNulls, MonthDayNano, Offsets, Scalar, Values,
+};
 use par1_ir::schema::{DataType as D, Field, IntervalUnit};
 use par1_ir::{Mask, Offset};
 use par1_kernel::bitpack::low_bits;
@@ -18,14 +20,62 @@ pub(crate) struct Span<'a> {
     pub(crate) len: usize,
 }
 
+#[cold]
+#[inline(never)]
 fn invalid() -> ParquetError {
     ParquetError::General("column layout or range does not match the gather".to_owned())
 }
 
+#[cold]
+#[inline(never)]
+fn reserve_err(additional: usize, e: std::collections::TryReserveError) -> ParquetError {
+    ParquetError::General(format!("cannot allocate {additional} gathered values: {e}"))
+}
+
+#[inline]
 fn reserve<T>(values: &mut Vec<T>, additional: usize) -> Result<()> {
-    values.try_reserve_exact(additional).map_err(|e| {
-        ParquetError::General(format!("cannot allocate {additional} gathered values: {e}"))
-    })
+    values
+        .try_reserve_exact(additional)
+        .map_err(|e| reserve_err(additional, e))
+}
+
+#[inline(never)]
+pub(crate) fn shared_scalar_bytes(buffer: &[u8], size: usize, align: usize) -> Result<&[u8]> {
+    if buffer.is_empty() {
+        return Ok(&[]);
+    }
+    if (buffer.as_ptr() as usize).is_multiple_of(align) && buffer.len().is_multiple_of(size) {
+        Ok(buffer)
+    } else {
+        Err(par1_ir::IrError::Invalid("misaligned or partial shared scalars").into())
+    }
+}
+
+#[inline]
+pub(crate) fn values_scalar_bytes<T: Scalar>(values: &Values<T>) -> Result<&[u8]> {
+    match values {
+        Values::Owned(v) => Ok(T::as_bytes(v)),
+        Values::Shared(b) => shared_scalar_bytes(b.bytes(), size_of::<T>(), align_of::<T>()),
+    }
+}
+
+#[inline]
+pub(crate) fn reinterpret_values<T: Scalar, U: Scalar>(values: Values<T>) -> Values<U> {
+    const {
+        assert!(size_of::<T>() == size_of::<U>());
+        assert!(align_of::<T>() == align_of::<U>());
+    }
+    match values {
+        Values::Owned(v) => {
+            let mut v = std::mem::ManuallyDrop::new(v);
+            // SAFETY: `Scalar` is sealed to padding-free types with all bit
+            // patterns valid, and the const asserts ensure identical layout.
+            Values::Owned(unsafe {
+                Vec::from_raw_parts(v.as_mut_ptr().cast::<U>(), v.len(), v.capacity())
+            })
+        }
+        Values::Shared(b) => Values::Shared(b),
+    }
 }
 
 pub(crate) fn null_count(column: &IrColumn) -> usize {
@@ -177,21 +227,93 @@ pub(crate) fn gather_validity(
     bits.finish()
 }
 
-fn scalars<T: Scalar + Default>(
+#[derive(Clone, Copy)]
+enum ScalarTag {
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Float16,
+    Float32,
+    Float64,
+    Decimal128,
+    Decimal256,
+    YearMonth,
+    DayTime,
+    MonthDayNano,
+}
+
+#[inline(never)]
+fn scalar_column_bytes(data: &C, tag: ScalarTag) -> Result<&[u8]> {
+    match (tag, data) {
+        (ScalarTag::Int8, C::Int8(v)) => values_scalar_bytes(v),
+        (ScalarTag::Int16, C::Int16(v)) => values_scalar_bytes(v),
+        (ScalarTag::Int32, C::Int32(v)) => values_scalar_bytes(v),
+        (ScalarTag::Int64, C::Int64(v)) => values_scalar_bytes(v),
+        (ScalarTag::UInt8, C::UInt8(v)) => values_scalar_bytes(v),
+        (ScalarTag::UInt16, C::UInt16(v)) => values_scalar_bytes(v),
+        (ScalarTag::UInt32, C::UInt32(v)) => values_scalar_bytes(v),
+        (ScalarTag::UInt64, C::UInt64(v)) => values_scalar_bytes(v),
+        (ScalarTag::Float16, C::Float16(v)) => values_scalar_bytes(v),
+        (ScalarTag::Float32, C::Float32(v)) => values_scalar_bytes(v),
+        (ScalarTag::Float64, C::Float64(v)) => values_scalar_bytes(v),
+        (ScalarTag::Decimal128, C::Decimal128(v)) => values_scalar_bytes(v),
+        (ScalarTag::Decimal256, C::Decimal256(v)) => values_scalar_bytes(v),
+        (ScalarTag::YearMonth, C::YearMonth(v)) => values_scalar_bytes(v),
+        (ScalarTag::DayTime, C::DayTime(v)) => values_scalar_bytes(v),
+        (ScalarTag::MonthDayNano, C::MonthDayNano(v)) => values_scalar_bytes(v),
+        _ => Err(invalid()),
+    }
+}
+
+/// SAFETY: `dst` must be writable for `total_len * width` bytes where
+/// `total_len` is the sum of `span.len` across `spans`, and every `ScalarTag`
+/// type must have all-zero `Default` representation.
+#[inline(never)]
+unsafe fn gather_scalar_bytes(
+    spans: &[Span<'_>],
+    tag: ScalarTag,
+    width: usize,
+    mut dst: *mut u8,
+) -> Result<()> {
+    for span in spans {
+        let byte_len = span.len.checked_mul(width).ok_or_else(invalid)?;
+        if let Some((column, start)) = span.source {
+            let bytes = scalar_column_bytes(column.data(), tag)?;
+            let start_b = (column.offset() + start)
+                .checked_mul(width)
+                .ok_or_else(invalid)?;
+            let end_b = start_b.checked_add(byte_len).ok_or_else(invalid)?;
+            let src = bytes.get(start_b..end_b).ok_or_else(invalid)?;
+            // SAFETY: `dst` has room for `byte_len` bytes and is a fresh allocation.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, byte_len) };
+        } else {
+            // SAFETY: every sealed `Scalar` uses all-zero bytes for `Default`.
+            unsafe { std::ptr::write_bytes(dst, 0, byte_len) };
+        }
+        // SAFETY: `dst` stays within the reserved output buffer.
+        dst = unsafe { dst.add(byte_len) };
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn gather_scalar_values<U: Scalar>(
     spans: &[Span<'_>],
     len: usize,
-    buffer: impl Fn(&C) -> Option<&Values<T>>,
-) -> Result<Values<T>> {
-    let mut out = Vec::new();
+    tag: ScalarTag,
+) -> Result<Values<U>> {
+    let mut out = Vec::<U>::new();
     reserve(&mut out, len)?;
-    for span in spans {
-        if let Some((column, start)) = span.source {
-            let start = column.offset() + start;
-            let values = buffer(column.data()).ok_or_else(invalid)?.as_slice()?;
-            out.extend_from_slice(values.get(start..start + span.len).ok_or_else(invalid)?);
-        } else {
-            out.resize(out.len() + span.len, T::default());
-        }
+    // SAFETY: `out` has capacity for at least `len` elements of `U`, and all
+    // sealed `Scalar` types use all-zero bytes for `Default`.
+    unsafe {
+        gather_scalar_bytes(spans, tag, size_of::<U>(), out.as_mut_ptr().cast::<u8>())?;
+        out.set_len(len);
     }
     Ok(Values::Owned(out))
 }
@@ -628,15 +750,8 @@ fn compact_runs_nulls(
     valid.finish()
 }
 
-fn gather_child_lanes_owned<T: Scalar>(
-    values: Values<T>,
-    offset: usize,
-    child_len: usize,
-    nulls: Option<IrNulls>,
-    runs: &[Range<usize>],
-    len: usize,
-) -> Result<(Values<T>, Option<IrNulls>)> {
-    let compacted_nulls = compact_runs_nulls(nulls.as_ref().map(IrNulls::mask), runs, len)?;
+#[inline(never)]
+fn validate_runs(runs: &[Range<usize>], child_len: usize) -> Result<bool> {
     let mut prev_end = 0usize;
     let mut monotonic = true;
     for run in runs {
@@ -648,52 +763,166 @@ fn gather_child_lanes_owned<T: Scalar>(
         }
         prev_end = run.end;
     }
+    Ok(monotonic)
+}
 
+#[inline]
+unsafe fn compact_runs_inplace_unit<U: Copy>(
+    ptr: *mut u8,
+    offset: usize,
+    runs: &[Range<usize>],
+    expected_len: usize,
+) {
+    let w = size_of::<U>();
+    let mut dst = 0usize;
+    for run in runs {
+        let src_start = offset + run.start;
+        let rlen = run.end - run.start;
+        if dst != src_start {
+            // SAFETY: `runs` are monotonic within `child_len`, so `dst <= src_start`
+            // and both source and destination lie within the owned allocation.
+            unsafe {
+                if rlen == 1 {
+                    let v = ptr.add(src_start * w).cast::<U>().read_unaligned();
+                    ptr.add(dst * w).cast::<U>().write_unaligned(v);
+                } else {
+                    std::ptr::copy(ptr.add(src_start * w), ptr.add(dst * w), rlen * w);
+                }
+            }
+        }
+        dst += rlen;
+    }
+    debug_assert_eq!(dst, expected_len);
+}
+
+#[inline(never)]
+unsafe fn compact_runs_inplace_bytes(
+    ptr: *mut u8,
+    width: usize,
+    offset: usize,
+    runs: &[Range<usize>],
+    expected_len: usize,
+) {
+    // SAFETY: caller verified `runs` are monotonic and within `ptr`'s initialized range.
+    unsafe {
+        match width {
+            1 => compact_runs_inplace_unit::<u8>(ptr, offset, runs, expected_len),
+            2 => compact_runs_inplace_unit::<u16>(ptr, offset, runs, expected_len),
+            4 => compact_runs_inplace_unit::<u32>(ptr, offset, runs, expected_len),
+            8 => compact_runs_inplace_unit::<u64>(ptr, offset, runs, expected_len),
+            16 => compact_runs_inplace_unit::<u128>(ptr, offset, runs, expected_len),
+            32 => compact_runs_inplace_unit::<[u128; 2]>(ptr, offset, runs, expected_len),
+            _ => unreachable!("unsupported scalar width {width}"),
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn copy_runs_bytes(
+    src: &[u8],
+    width: usize,
+    offset: usize,
+    child_len: usize,
+    runs: &[Range<usize>],
+    mut dst: *mut u8,
+) -> Result<()> {
+    let win_start = offset.checked_mul(width).ok_or_else(invalid)?;
+    let win_end = offset
+        .checked_add(child_len)
+        .and_then(|end| end.checked_mul(width))
+        .ok_or_else(invalid)?;
+    let slice = src.get(win_start..win_end).ok_or_else(invalid)?;
+    for run in runs {
+        let s = run.start * width;
+        let byte_len = (run.end - run.start) * width;
+        // SAFETY: `runs` are validated against `child_len` and `dst` is a fresh
+        // allocation with capacity `len * width`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(slice.as_ptr().add(s), dst, byte_len);
+            dst = dst.add(byte_len);
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn gather_child_lanes_unit<U: Scalar>(
+    values: Values<U>,
+    offset: usize,
+    child_len: usize,
+    runs: &[Range<usize>],
+    len: usize,
+    monotonic: bool,
+) -> Result<Values<U>> {
+    let width = size_of::<U>();
     if let Values::Owned(mut vec) = values {
         if offset.saturating_add(child_len) > vec.len() {
             return Err(invalid());
         }
-        let cap_bytes = vec.capacity().saturating_mul(size_of::<T>());
+        let cap_bytes = vec.capacity().saturating_mul(width);
         if monotonic
             && (cap_bytes <= INPLACE_CHILD_SHRINK_BYTES || len.saturating_mul(4) >= vec.capacity())
         {
-            let mut dst = 0usize;
-            for run in runs {
-                let src_start = offset + run.start;
-                let src_end = offset + run.end;
-                let rlen = src_end - src_start;
-                if dst != src_start {
-                    if rlen == 1 {
-                        vec[dst] = vec[src_start];
-                    } else {
-                        vec.copy_within(src_start..src_end, dst);
-                    }
-                }
-                dst += rlen;
+            // SAFETY: `runs` are monotonic and within `child_len`, and
+            // `offset + child_len <= vec.len()`.
+            unsafe {
+                compact_runs_inplace_bytes(vec.as_mut_ptr().cast::<u8>(), width, offset, runs, len);
             }
-            debug_assert_eq!(dst, len);
-            vec.truncate(dst);
-            return Ok((Values::Owned(vec), compacted_nulls));
+            vec.truncate(len);
+            return Ok(Values::Owned(vec));
         }
-        let slice = &vec[offset..offset + child_len];
-        let mut out = Vec::new();
+        let mut out = Vec::<U>::new();
         reserve(&mut out, len)?;
-        for run in runs {
-            out.extend_from_slice(&slice[run.clone()]);
+        // SAFETY: `out` has capacity for at least `len` elements of `U`.
+        unsafe {
+            copy_runs_bytes(
+                U::as_bytes(&vec),
+                width,
+                offset,
+                child_len,
+                runs,
+                out.as_mut_ptr().cast::<u8>(),
+            )?;
+            out.set_len(len);
         }
-        return Ok((Values::Owned(out), compacted_nulls));
+        return Ok(Values::Owned(out));
     }
 
-    let slice = values
-        .as_slice()?
-        .get(offset..offset + child_len)
-        .ok_or_else(invalid)?;
-    let mut out = Vec::new();
+    let src = values_scalar_bytes(&values)?;
+    let mut out = Vec::<U>::new();
     reserve(&mut out, len)?;
-    for run in runs {
-        out.extend_from_slice(&slice[run.clone()]);
+    // SAFETY: `out` has capacity for at least `len` elements of `U`.
+    unsafe {
+        copy_runs_bytes(
+            src,
+            width,
+            offset,
+            child_len,
+            runs,
+            out.as_mut_ptr().cast::<u8>(),
+        )?;
+        out.set_len(len);
     }
-    Ok((Values::Owned(out), compacted_nulls))
+    Ok(Values::Owned(out))
+}
+
+#[inline]
+fn gather_child_lanes<T: Scalar, U: Scalar>(
+    values: Values<T>,
+    offset: usize,
+    child_len: usize,
+    runs: &[Range<usize>],
+    len: usize,
+    monotonic: bool,
+) -> Result<Values<T>> {
+    Ok(reinterpret_values(gather_child_lanes_unit::<U>(
+        reinterpret_values(values),
+        offset,
+        child_len,
+        runs,
+        len,
+        monotonic,
+    )?))
 }
 
 /// Gathers the ordinary list's translated child ranges from a single column.
@@ -733,35 +962,7 @@ pub(crate) fn gather_child(
     {
         child.validate_layout(field.data_type())?;
         let (data, offset, child_len, nulls) = child.into_parts();
-        macro_rules! lanes {
-            ($kind:ident, $values:expr) => {{
-                let (values, nulls) =
-                    gather_child_lanes_owned($values, offset, child_len, nulls, runs, len)?;
-                return Ok(IrColumn::new(C::$kind(values), 0, len, nulls)?);
-            }};
-        }
-        match data {
-            C::Int8(v) => lanes!(Int8, v),
-            C::Int16(v) => lanes!(Int16, v),
-            C::Int32(v) => lanes!(Int32, v),
-            C::Int64(v) => lanes!(Int64, v),
-            C::UInt8(v) => lanes!(UInt8, v),
-            C::UInt16(v) => lanes!(UInt16, v),
-            C::UInt32(v) => lanes!(UInt32, v),
-            C::UInt64(v) => lanes!(UInt64, v),
-            C::Float16(v) => lanes!(Float16, v),
-            C::Float32(v) => lanes!(Float32, v),
-            C::Float64(v) => lanes!(Float64, v),
-            C::Decimal128(v) => lanes!(Decimal128, v),
-            C::Decimal256(v) => lanes!(Decimal256, v),
-            C::YearMonth(v) => lanes!(YearMonth, v),
-            C::DayTime(v) => lanes!(DayTime, v),
-            C::MonthDayNano(v) => lanes!(MonthDayNano, v),
-            C::View { views, buffers } => {
-                let (views, nulls) =
-                    gather_child_lanes_owned(views, offset, child_len, nulls, runs, len)?;
-                return Ok(IrColumn::new(C::View { views, buffers }, 0, len, nulls)?);
-            }
+        let data = match data {
             C::Struct(children) => {
                 let D::Struct(fields) = field.data_type() else {
                     return Err(invalid());
@@ -778,8 +979,7 @@ pub(crate) fn gather_child(
                     };
                     out_children.push(gather_child(sliced, f, runs, len)?);
                 }
-                let nulls = compact_runs_nulls(nulls.as_ref().map(IrNulls::mask), runs, len)?;
-                return Ok(IrColumn::new(C::Struct(out_children), 0, len, nulls)?);
+                C::Struct(out_children)
             }
             C::List {
                 offsets,
@@ -808,21 +1008,51 @@ pub(crate) fn gather_child(
                     (Offsets::I64(v), D::LargeList(_)) => gather_nested_list!(I64, v),
                     _ => return Err(invalid()),
                 };
-                let nulls = compact_runs_nulls(nulls.as_ref().map(IrNulls::mask), runs, len)?;
                 let gathered_inner = gather_child(*inner, inner_field, &inner_runs, inner_len)?;
-                return Ok(IrColumn::new(
-                    C::List {
-                        offsets: inner_offsets,
-                        sizes: None,
-                        child: Box::new(gathered_inner),
-                    },
-                    0,
-                    len,
-                    nulls,
-                )?);
+                C::List {
+                    offsets: inner_offsets,
+                    sizes: None,
+                    child: Box::new(gathered_inner),
+                }
             }
-            _ => unreachable!("matched above"),
-        }
+            scalar_or_view => {
+                let monotonic = validate_runs(runs, child_len)?;
+                macro_rules! lanes {
+                    ($kind:ident, $u:ty, $values:expr) => {
+                        C::$kind(gather_child_lanes::<_, $u>(
+                            $values, offset, child_len, runs, len, monotonic,
+                        )?)
+                    };
+                }
+                match scalar_or_view {
+                    C::Int8(v) => lanes!(Int8, u8, v),
+                    C::Int16(v) => lanes!(Int16, u16, v),
+                    C::Int32(v) => lanes!(Int32, u32, v),
+                    C::Int64(v) => lanes!(Int64, u64, v),
+                    C::UInt8(v) => lanes!(UInt8, u8, v),
+                    C::UInt16(v) => lanes!(UInt16, u16, v),
+                    C::UInt32(v) => lanes!(UInt32, u32, v),
+                    C::UInt64(v) => lanes!(UInt64, u64, v),
+                    C::Float16(v) => lanes!(Float16, u16, v),
+                    C::Float32(v) => lanes!(Float32, u32, v),
+                    C::Float64(v) => lanes!(Float64, u64, v),
+                    C::Decimal128(v) => lanes!(Decimal128, u128, v),
+                    C::Decimal256(v) => lanes!(Decimal256, Int256, v),
+                    C::YearMonth(v) => lanes!(YearMonth, u32, v),
+                    C::DayTime(v) => lanes!(DayTime, DayTime, v),
+                    C::MonthDayNano(v) => lanes!(MonthDayNano, MonthDayNano, v),
+                    C::View { views, buffers } => C::View {
+                        views: gather_child_lanes_unit::<u128>(
+                            views, offset, child_len, runs, len, monotonic,
+                        )?,
+                        buffers,
+                    },
+                    _ => unreachable!("matched above"),
+                }
+            }
+        };
+        let nulls = compact_runs_nulls(nulls.as_ref().map(IrNulls::mask), runs, len)?;
+        return Ok(IrColumn::new(data, 0, len, nulls)?);
     }
     let child = share_view_backing(child)?;
     let mut spans = Vec::new();
@@ -1009,11 +1239,12 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
         }
     }
     macro_rules! scalar {
-        ($kind:ident) => {
-            C::$kind(scalars(spans, len, |data| match data {
-                C::$kind(values) => Some(values),
-                _ => None,
-            })?)
+        ($kind:ident, $u:ty) => {
+            C::$kind(reinterpret_values(gather_scalar_values::<$u>(
+                spans,
+                len,
+                ScalarTag::$kind,
+            )?))
         };
     }
     let data = match ty {
@@ -1032,27 +1263,27 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
             }
             C::Boolean(Values::Owned(out.into_vec()))
         }
-        D::Int8 => scalar!(Int8),
-        D::Int16 => scalar!(Int16),
-        D::Int32 | D::Date32 | D::Time32(_) | D::Decimal32(..) => scalar!(Int32),
+        D::Int8 => scalar!(Int8, u8),
+        D::Int16 => scalar!(Int16, u16),
+        D::Int32 | D::Date32 | D::Time32(_) | D::Decimal32(..) => scalar!(Int32, u32),
         D::Int64
         | D::Date64
         | D::Time64(_)
         | D::Timestamp(..)
         | D::Duration(_)
-        | D::Decimal64(..) => scalar!(Int64),
-        D::UInt8 => scalar!(UInt8),
-        D::UInt16 => scalar!(UInt16),
-        D::UInt32 => scalar!(UInt32),
-        D::UInt64 => scalar!(UInt64),
-        D::Float16 => scalar!(Float16),
-        D::Float32 => scalar!(Float32),
-        D::Float64 => scalar!(Float64),
-        D::Decimal128(..) => scalar!(Decimal128),
-        D::Decimal256(..) => scalar!(Decimal256),
-        D::Interval(IntervalUnit::YearMonth) => scalar!(YearMonth),
-        D::Interval(IntervalUnit::DayTime) => scalar!(DayTime),
-        D::Interval(IntervalUnit::MonthDayNano) => scalar!(MonthDayNano),
+        | D::Decimal64(..) => scalar!(Int64, u64),
+        D::UInt8 => scalar!(UInt8, u8),
+        D::UInt16 => scalar!(UInt16, u16),
+        D::UInt32 => scalar!(UInt32, u32),
+        D::UInt64 => scalar!(UInt64, u64),
+        D::Float16 => scalar!(Float16, u16),
+        D::Float32 => scalar!(Float32, u32),
+        D::Float64 => scalar!(Float64, u64),
+        D::Decimal128(..) => scalar!(Decimal128, u128),
+        D::Decimal256(..) => scalar!(Decimal256, Int256),
+        D::Interval(IntervalUnit::YearMonth) => scalar!(YearMonth, u32),
+        D::Interval(IntervalUnit::DayTime) => scalar!(DayTime, DayTime),
+        D::Interval(IntervalUnit::MonthDayNano) => scalar!(MonthDayNano, MonthDayNano),
         D::Binary | D::Utf8 => {
             let (offsets, values) = binary::<i32>(spans, len)?;
             C::Binary {

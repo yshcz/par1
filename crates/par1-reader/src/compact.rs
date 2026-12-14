@@ -6,15 +6,20 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
+use par1_ir::column::{ColumnData as C, DayTime, Int256, MonthDayNano, Offsets, Scalar, Values};
 use par1_ir::schema::DataType as D;
 use par1_ir::{IrColumn, IrNulls, Offset};
 use par1_kernel::bitpack::low_bits;
-use par1_kernel::validity::compact_copy_into;
+use par1_kernel::validity::compact_copy_width;
 
-use crate::gather::{Span, gather, gather_child, list_ranges, share_view_backing};
+use crate::gather::{
+    Span, gather, gather_child, list_ranges, reinterpret_values, share_view_backing,
+    values_scalar_bytes,
+};
 use crate::selection::{MaskSlice, WindowSelection};
 
+#[cold]
+#[inline(never)]
 fn invalid_layout() -> ParquetError {
     ParquetError::General("column layout does not match compaction".into())
 }
@@ -44,8 +49,12 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
     let (data, offset, len, nulls) = column.into_parts();
     let end = offset + len;
     macro_rules! compact {
-        ($kind:ident, $values:expr) => {
-            C::$kind(compact_lanes($values, offset..end, sel)?)
+        ($kind:ident, $u:ty, $values:expr) => {
+            C::$kind(reinterpret_values(compact_lanes_unit::<$u>(
+                reinterpret_values($values),
+                offset..end,
+                sel,
+            )?))
         };
     }
     let data = match data {
@@ -56,22 +65,22 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
                 pack_selected_bits(bits.iter_padded(), sel)?.into_vec(),
             ))
         }
-        C::Int8(v) => compact!(Int8, v),
-        C::Int16(v) => compact!(Int16, v),
-        C::Int32(v) => compact!(Int32, v),
-        C::Int64(v) => compact!(Int64, v),
-        C::UInt8(v) => compact!(UInt8, v),
-        C::UInt16(v) => compact!(UInt16, v),
-        C::UInt32(v) => compact!(UInt32, v),
-        C::UInt64(v) => compact!(UInt64, v),
-        C::Float16(v) => compact!(Float16, v),
-        C::Float32(v) => compact!(Float32, v),
-        C::Float64(v) => compact!(Float64, v),
-        C::Decimal128(v) => compact!(Decimal128, v),
-        C::Decimal256(v) => compact!(Decimal256, v),
-        C::YearMonth(v) => compact!(YearMonth, v),
-        C::DayTime(v) => compact!(DayTime, v),
-        C::MonthDayNano(v) => compact!(MonthDayNano, v),
+        C::Int8(v) => compact!(Int8, u8, v),
+        C::Int16(v) => compact!(Int16, u16, v),
+        C::Int32(v) => compact!(Int32, u32, v),
+        C::Int64(v) => compact!(Int64, u64, v),
+        C::UInt8(v) => compact!(UInt8, u8, v),
+        C::UInt16(v) => compact!(UInt16, u16, v),
+        C::UInt32(v) => compact!(UInt32, u32, v),
+        C::UInt64(v) => compact!(UInt64, u64, v),
+        C::Float16(v) => compact!(Float16, u16, v),
+        C::Float32(v) => compact!(Float32, u32, v),
+        C::Float64(v) => compact!(Float64, u64, v),
+        C::Decimal128(v) => compact!(Decimal128, u128, v),
+        C::Decimal256(v) => compact!(Decimal256, Int256, v),
+        C::YearMonth(v) => compact!(YearMonth, u32, v),
+        C::DayTime(v) => compact!(DayTime, DayTime, v),
+        C::MonthDayNano(v) => compact!(MonthDayNano, MonthDayNano, v),
         C::FixedSizeBinary { width, values } => {
             let count = sel
                 .selected_count()
@@ -110,7 +119,7 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
             }
         },
         C::View { views, buffers } => C::View {
-            views: compact_lanes(views, offset..end, sel)?,
+            views: compact_lanes_unit::<u128>(views, offset..end, sel)?,
             buffers,
         },
         C::Struct(children) => {
@@ -208,10 +217,15 @@ pub(crate) fn compact_shared_column(
     compact_column(column.clone_shared()?, ty, sel)
 }
 
+#[cold]
+#[inline(never)]
+fn reserve_compact_err(error: std::collections::TryReserveError) -> ParquetError {
+    ParquetError::General(format!("cannot allocate compacted values: {error}"))
+}
+
+#[inline]
 fn reserve_compact<T>(out: &mut Vec<T>, len: usize) -> Result<()> {
-    out.try_reserve_exact(len).map_err(|error| {
-        ParquetError::General(format!("cannot allocate compacted values: {error}"))
-    })
+    out.try_reserve_exact(len).map_err(reserve_compact_err)
 }
 
 /// Maximum owned buffer capacity compacted in-place when `< 25%` of entries
@@ -220,7 +234,136 @@ fn reserve_compact<T>(out: &mut Vec<T>, len: usize) -> Result<()> {
 const INPLACE_SHRINK_BYTES: usize = 512 * 1024;
 
 #[inline]
-fn copy_selected_lanes<T: Scalar>(src: &[T], sel: &WindowSelection, out: &mut Vec<T>) {
+unsafe fn compact_inplace_scattered_unit<U: Copy>(
+    ptr: *mut u8,
+    start: usize,
+    chunks: &BitChunks<'_>,
+) -> usize {
+    let w = size_of::<U>();
+    let mut dst = 0usize;
+    let mut base = start;
+    for mut bits in chunks.iter_padded() {
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            // SAFETY: `dst <= base + tz` and both indices lie within the owned allocation.
+            unsafe {
+                let v = ptr.add((base + tz) * w).cast::<U>().read_unaligned();
+                ptr.add(dst * w).cast::<U>().write_unaligned(v);
+            }
+            dst += 1;
+        }
+        base += 64;
+    }
+    dst
+}
+
+#[inline]
+unsafe fn compact_inplace_runs_unit<U: Copy>(
+    ptr: *mut u8,
+    start: usize,
+    sel: &WindowSelection,
+) -> usize {
+    let w = size_of::<U>();
+    let mut dst = 0usize;
+    for run in sel.iter_runs() {
+        let src_start = start + run.start;
+        let rlen = run.end - run.start;
+        if dst != src_start {
+            // SAFETY: `sel.iter_runs()` is strictly increasing, so `dst <= src_start`.
+            unsafe {
+                if rlen == 1 {
+                    let v = ptr.add(src_start * w).cast::<U>().read_unaligned();
+                    ptr.add(dst * w).cast::<U>().write_unaligned(v);
+                } else {
+                    std::ptr::copy(ptr.add(src_start * w), ptr.add(dst * w), rlen * w);
+                }
+            }
+        }
+        dst += rlen;
+    }
+    dst
+}
+
+#[inline(never)]
+unsafe fn compact_inplace_bytes(ptr: *mut u8, width: usize, start: usize, sel: &WindowSelection) {
+    let dst = if sel.avg_run_len() < 8.0 {
+        #[cfg(target_endian = "little")]
+        let mask = sel.as_mask_slice().expect("scattered selection");
+        #[cfg(target_endian = "little")]
+        let chunks = mask.bit_chunks();
+        #[cfg(not(target_endian = "little"))]
+        let bitmap = sel.to_mask();
+        #[cfg(not(target_endian = "little"))]
+        let chunks = par1_ir::bit::BitChunks::new(bitmap.mask().bytes(), 0, bitmap.len());
+        // SAFETY: caller validated window bounds inside the owned buffer.
+        unsafe {
+            match width {
+                1 => compact_inplace_scattered_unit::<u8>(ptr, start, &chunks),
+                2 => compact_inplace_scattered_unit::<u16>(ptr, start, &chunks),
+                4 => compact_inplace_scattered_unit::<u32>(ptr, start, &chunks),
+                8 => compact_inplace_scattered_unit::<u64>(ptr, start, &chunks),
+                16 => compact_inplace_scattered_unit::<u128>(ptr, start, &chunks),
+                32 => compact_inplace_scattered_unit::<[u128; 2]>(ptr, start, &chunks),
+                _ => unreachable!("unsupported scalar width {width}"),
+            }
+        }
+    } else {
+        // SAFETY: caller validated window bounds inside the owned buffer.
+        unsafe {
+            match width {
+                1 => compact_inplace_runs_unit::<u8>(ptr, start, sel),
+                2 => compact_inplace_runs_unit::<u16>(ptr, start, sel),
+                4 => compact_inplace_runs_unit::<u32>(ptr, start, sel),
+                8 => compact_inplace_runs_unit::<u64>(ptr, start, sel),
+                16 => compact_inplace_runs_unit::<u128>(ptr, start, sel),
+                32 => compact_inplace_runs_unit::<[u128; 2]>(ptr, start, sel),
+                _ => unreachable!("unsupported scalar width {width}"),
+            }
+        }
+    };
+    debug_assert_eq!(dst, sel.selected_count());
+}
+
+#[inline]
+unsafe fn compact_copy_unaligned_unit<U: Copy>(
+    src: *const u8,
+    chunks: &BitChunks<'_>,
+    dst: *mut u8,
+) -> usize {
+    let w = size_of::<U>();
+    let mut out = 0usize;
+    let mut base = 0usize;
+    for mut bits in chunks.iter_padded() {
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            // SAFETY: caller verified `src` and `dst` bounds and non-overlap.
+            unsafe {
+                let v = src.add((base + tz) * w).cast::<U>().read_unaligned();
+                dst.add(out * w).cast::<U>().write_unaligned(v);
+            }
+            out += 1;
+        }
+        base += 64;
+    }
+    out
+}
+
+#[inline(never)]
+unsafe fn copy_selected_bytes(
+    src_all: &[u8],
+    width: usize,
+    aligned_to_width: bool,
+    window: std::ops::Range<usize>,
+    sel: &WindowSelection,
+    dst: *mut u8,
+    writable: usize,
+) -> Result<usize> {
+    let start_b = window.start.checked_mul(width).ok_or_else(invalid_layout)?;
+    let end_b = window.end.checked_mul(width).ok_or_else(invalid_layout)?;
+    let src = src_all.get(start_b..end_b).ok_or_else(invalid_layout)?;
+    let len = window.len();
     #[cfg(target_endian = "little")]
     let mask = sel.as_mask_slice().expect("scattered selection");
     #[cfg(target_endian = "little")]
@@ -229,76 +372,86 @@ fn copy_selected_lanes<T: Scalar>(src: &[T], sel: &WindowSelection, out: &mut Ve
     let bitmap = sel.to_mask();
     #[cfg(not(target_endian = "little"))]
     let chunks = par1_ir::bit::BitChunks::new(bitmap.mask().bytes(), 0, bitmap.len());
-    compact_copy_into(src, &chunks, out);
+    debug_assert_eq!(len, chunks.chunk_len() * 64 + chunks.remainder_len());
+    // SAFETY: `src` covers `len * width` initialized bytes, `dst` is a disjoint
+    // allocation with `writable >= selected` slots, and `aligned_to_width` holds
+    // only when both `src` and `dst` have alignment `width`.
+    let written = unsafe {
+        if aligned_to_width && matches!(width, 1 | 2 | 4 | 8 | 16) {
+            compact_copy_width(width, src.as_ptr(), len, &chunks, writable, dst)
+        } else {
+            match width {
+                8 => compact_copy_unaligned_unit::<u64>(src.as_ptr(), &chunks, dst),
+                16 => compact_copy_unaligned_unit::<u128>(src.as_ptr(), &chunks, dst),
+                32 => compact_copy_unaligned_unit::<[u128; 2]>(src.as_ptr(), &chunks, dst),
+                _ => unreachable!("unsupported unaligned scalar width {width}"),
+            }
+        }
+    };
+    debug_assert_eq!(written, sel.selected_count());
+    Ok(written)
 }
 
-fn compact_lanes<T: Scalar>(
-    values: Values<T>,
+#[inline(never)]
+fn compact_lanes_unit<U: Scalar>(
+    values: Values<U>,
     window: std::ops::Range<usize>,
     sel: &WindowSelection,
-) -> Result<Values<T>> {
+) -> Result<Values<U>> {
     let selected = sel.selected_count();
+    let width = size_of::<U>();
+    let aligned_to_width = align_of::<U>() == width;
     if let Values::Owned(mut vec) = values {
         if window.start > window.end || window.end > vec.len() {
             return Err(invalid_layout());
         }
-        let cap_bytes = vec.capacity().saturating_mul(size_of::<T>());
+        let cap_bytes = vec.capacity().saturating_mul(width);
         if cap_bytes <= INPLACE_SHRINK_BYTES || selected.saturating_mul(4) >= vec.capacity() {
-            if sel.avg_run_len() < 8.0 {
-                #[cfg(target_endian = "little")]
-                let mask = sel.as_mask_slice().expect("scattered selection");
-                #[cfg(target_endian = "little")]
-                let chunks = mask.bit_chunks();
-                #[cfg(not(target_endian = "little"))]
-                let bitmap = sel.to_mask();
-                #[cfg(not(target_endian = "little"))]
-                let chunks = par1_ir::bit::BitChunks::new(bitmap.mask().bytes(), 0, bitmap.len());
-                let mut dst = 0usize;
-                let mut base = window.start;
-                for mut bits in chunks.iter_padded() {
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        vec[dst] = vec[base + tz];
-                        dst += 1;
-                    }
-                    base += 64;
-                }
-                debug_assert_eq!(dst, selected);
-                vec.truncate(dst);
-            } else {
-                let mut dst = 0usize;
-                for run in sel.iter_runs() {
-                    let src_start = window.start + run.start;
-                    let src_end = window.start + run.end;
-                    let rlen = src_end - src_start;
-                    if dst != src_start {
-                        if rlen == 1 {
-                            vec[dst] = vec[src_start];
-                        } else {
-                            vec.copy_within(src_start..src_end, dst);
-                        }
-                    }
-                    dst += rlen;
-                }
-                debug_assert_eq!(dst, selected);
-                vec.truncate(dst);
+            // SAFETY: `window` is within `vec.len()` and `sel.len() == window.len()`.
+            unsafe {
+                compact_inplace_bytes(vec.as_mut_ptr().cast::<u8>(), width, window.start, sel);
             }
+            vec.truncate(selected);
             return Ok(Values::Owned(vec));
         }
-        let mut out = Vec::new();
+        let mut out = Vec::<U>::new();
         reserve_compact(&mut out, selected)?;
-        copy_selected_lanes(&vec[window], sel, &mut out);
+        let writable = out.spare_capacity_mut().len();
+        // SAFETY: `out` is disjoint from `vec` and has `writable >= selected` slots.
+        let written = unsafe {
+            copy_selected_bytes(
+                U::as_bytes(&vec),
+                width,
+                aligned_to_width,
+                window,
+                sel,
+                out.as_mut_ptr().cast::<u8>(),
+                writable,
+            )?
+        };
+        // SAFETY: `copy_selected_bytes` initialized `written` elements.
+        unsafe { out.set_len(written) };
         return Ok(Values::Owned(out));
     }
 
-    let mut out = Vec::new();
+    let src = values_scalar_bytes(&values)?;
+    let mut out = Vec::<U>::new();
     reserve_compact(&mut out, selected)?;
-    copy_selected_lanes(
-        values.as_slice()?.get(window).ok_or_else(invalid_layout)?,
-        sel,
-        &mut out,
-    );
+    let writable = out.spare_capacity_mut().len();
+    // SAFETY: `out` is disjoint from `src` and has `writable >= selected` slots.
+    let written = unsafe {
+        copy_selected_bytes(
+            src,
+            width,
+            aligned_to_width,
+            window,
+            sel,
+            out.as_mut_ptr().cast::<u8>(),
+            writable,
+        )?
+    };
+    // SAFETY: `copy_selected_bytes` initialized `written` elements.
+    unsafe { out.set_len(written) };
     Ok(Values::Owned(out))
 }
 
