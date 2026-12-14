@@ -164,6 +164,31 @@ impl<T> OrdPred<T> {
         })
     }
 
+    /// Maps every stored value with `f`, preserving the predicate shape.
+    #[inline(never)]
+    pub(super) fn map<B>(&self, f: fn(T) -> B) -> OrdPred<B>
+    where
+        T: Copy,
+    {
+        let map_vec = |vs: &[T]| {
+            let mut out = Vec::with_capacity(vs.len());
+            for &v in vs {
+                out.push(f(v));
+            }
+            out
+        };
+        match self {
+            Self::Eq(v) => OrdPred::Eq(f(*v)),
+            Self::NotEq(v) => OrdPred::NotEq(f(*v)),
+            Self::Range { lower, upper } => OrdPred::Range {
+                lower: lower.map(f),
+                upper: upper.map(f),
+            },
+            Self::In(vs) => OrdPred::In(map_vec(vs)),
+            Self::NotIn(vs) => OrdPred::NotIn(map_vec(vs)),
+        }
+    }
+
     /// The values an `Eq` or `In` predicate accepts; `None` for the others.
     pub(crate) fn points(&self) -> Option<&[T]> {
         match self {

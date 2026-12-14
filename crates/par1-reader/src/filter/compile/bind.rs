@@ -45,6 +45,15 @@ pub(super) fn null_fold_no_points(negated: bool, null_allowed: bool) -> TypedPre
     }
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn string_pred_invalid() -> ParquetError {
+    ParquetError::InvalidInput(
+        "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
+            .to_string(),
+    )
+}
+
 /// A bound of a [`ColumnPred::Range`] with its scalar read by `scalar`.
 pub(super) fn bind_bound<T>(
     bound: Option<&(ScalarValue, bool)>,
@@ -70,124 +79,95 @@ pub(super) fn bind_predicate(
             TypedPred::AlwaysFalse
         }),
         DataType::Boolean => bind_bool(predicate, null_allowed),
-        DataType::Int8 => bind_int_domain(
+        DataType::Int8 => bind_int(
             predicate,
             null_allowed,
             i128::from(i8::MIN),
             i128::from(i8::MAX),
-            |v| v as i8,
-            TypedPred::Int8,
+            |p| TypedPred::Int8(p.map(|v| v.low as i8)),
         ),
-        DataType::Int16 => bind_int_domain(
+        DataType::Int16 => bind_int(
             predicate,
             null_allowed,
             i128::from(i16::MIN),
             i128::from(i16::MAX),
-            |v| v as i16,
-            TypedPred::Int16,
+            |p| TypedPred::Int16(p.map(|v| v.low as i16)),
         ),
         DataType::Int32
         | DataType::Date32
         | DataType::Time32(_)
-        | DataType::Interval(IntervalUnit::YearMonth) => bind_int_domain(
+        | DataType::Interval(IntervalUnit::YearMonth) => bind_int(
             predicate,
             null_allowed,
             i128::from(i32::MIN),
             i128::from(i32::MAX),
-            |v| v as i32,
-            TypedPred::Int32,
+            |p| TypedPred::Int32(p.map(|v| v.low as i32)),
         ),
         DataType::Int64
         | DataType::Time64(_)
         | DataType::Timestamp(_, _)
-        | DataType::Duration(_) => bind_int_domain(
+        | DataType::Duration(_) => bind_int(
             predicate,
             null_allowed,
             i128::from(i64::MIN),
             i128::from(i64::MAX),
-            |v| v as i64,
-            TypedPred::Int64,
+            |p| TypedPred::Int64(p.map(|v| v.low as i64)),
         ),
         DataType::Date64 => {
             if physical == PhysicalType::INT32 {
                 bind_date64_from_days(predicate, null_allowed)
             } else {
                 // INT64 -> Date64 is an identity mapping in milliseconds.
-                bind_int_domain(
+                bind_int(
                     predicate,
                     null_allowed,
                     i128::from(i64::MIN),
                     i128::from(i64::MAX),
-                    |v| v as i64,
-                    TypedPred::Int64,
+                    |p| TypedPred::Int64(p.map(|v| v.low as i64)),
                 )
             }
         }
-        DataType::UInt8 => bind_int_domain(
-            predicate,
-            null_allowed,
-            0,
-            i128::from(u8::MAX),
-            |v| v as u8,
-            TypedPred::UInt8,
-        ),
-        DataType::UInt16 => bind_int_domain(
-            predicate,
-            null_allowed,
-            0,
-            i128::from(u16::MAX),
-            |v| v as u16,
-            TypedPred::UInt16,
-        ),
-        DataType::UInt32 => bind_int_domain(
-            predicate,
-            null_allowed,
-            0,
-            i128::from(u32::MAX),
-            |v| v as u32,
-            TypedPred::UInt32,
-        ),
-        DataType::UInt64 => bind_int_domain(
-            predicate,
-            null_allowed,
-            0,
-            i128::from(u64::MAX),
-            |v| v as u64,
-            TypedPred::UInt64,
-        ),
+        DataType::UInt8 => bind_int(predicate, null_allowed, 0, i128::from(u8::MAX), |p| {
+            TypedPred::UInt8(p.map(|v| v.low as u8))
+        }),
+        DataType::UInt16 => bind_int(predicate, null_allowed, 0, i128::from(u16::MAX), |p| {
+            TypedPred::UInt16(p.map(|v| v.low as u16))
+        }),
+        DataType::UInt32 => bind_int(predicate, null_allowed, 0, i128::from(u32::MAX), |p| {
+            TypedPred::UInt32(p.map(|v| v.low as u32))
+        }),
+        DataType::UInt64 => bind_int(predicate, null_allowed, 0, i128::from(u64::MAX), |p| {
+            TypedPred::UInt64(p.map(|v| v.low as u64))
+        }),
         DataType::Float16 => bind_float16(predicate, null_allowed),
         DataType::Float32 => bind_float32(predicate, null_allowed),
         DataType::Float64 => bind_float64(predicate, null_allowed),
-        DataType::Decimal32(_, _) => bind_decimal_domain(
+        DataType::Decimal32(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::from_i128(i128::from(i32::MIN)),
             Int256::from_i128(i128::from(i32::MAX)),
-            |v| v.to_i128().unwrap() as i32,
-            TypedPred::Decimal32,
+            |p| TypedPred::Decimal32(p.map(|v| v.low as i32)),
         ),
-        DataType::Decimal64(_, _) => bind_decimal_domain(
+        DataType::Decimal64(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::from_i128(i128::from(i64::MIN)),
             Int256::from_i128(i128::from(i64::MAX)),
-            |v| v.to_i128().unwrap() as i64,
-            TypedPred::Decimal64,
+            |p| TypedPred::Decimal64(p.map(|v| v.low as i64)),
         ),
-        DataType::Decimal128(_, _) => bind_decimal_domain(
+        DataType::Decimal128(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::from_i128(i128::MIN),
             Int256::from_i128(i128::MAX),
-            |v| v.to_i128().unwrap(),
-            TypedPred::Decimal128,
+            |p| TypedPred::Decimal128(p.map(|v| v.low.cast_signed())),
         ),
-        DataType::Decimal256(_, _) => bind_decimal_domain(
+        DataType::Decimal256(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::MIN,
             Int256::MAX,
-            |v| v,
             TypedPred::Decimal256,
         ),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
@@ -272,10 +252,7 @@ fn bind_bool(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
         | ColumnPred::EndsWith(_)
         | ColumnPred::Contains(_)
         | ColumnPred::NotContains(_)
-        | ColumnPred::Like { .. } => Err(ParquetError::InvalidInput(
-            "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
-                .to_string(),
-        )),
+        | ColumnPred::Like { .. } => Err(string_pred_invalid()),
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
     }
 }
@@ -294,90 +271,40 @@ fn scalar_as_i128(s: &ScalarValue) -> Result<i128> {
     }
 }
 
-fn bind_int_domain<T: Ord + Copy>(
+enum BoundOrd {
+    Folded(TypedPred),
+    Pred(OrdPred<Int256>),
+}
+
+fn bind_int(
     predicate: &ColumnPred,
     null_allowed: bool,
     dom_min: i128,
     dom_max: i128,
-    cast: fn(i128) -> T,
-    wrap: fn(OrdPred<T>) -> TypedPred,
+    wrap: fn(OrdPred<Int256>) -> TypedPred,
 ) -> Result<TypedPred> {
-    match predicate {
-        ColumnPred::Eq(s) => {
-            let v = scalar_as_i128(s)?;
-            if v < dom_min || v > dom_max {
-                Ok(null_fold_empty(null_allowed))
-            } else {
-                Ok(wrap(OrdPred::Eq(cast(v))))
-            }
-        }
-        ColumnPred::NotEq(s) => {
-            let v = scalar_as_i128(s)?;
-            if v < dom_min || v > dom_max {
-                Ok(null_fold_non_null_tautology(null_allowed))
-            } else {
-                Ok(wrap(OrdPred::NotEq(cast(v))))
-            }
-        }
-        ColumnPred::Range { lower, upper } => {
-            let lower_bound = bind_bound(lower.as_ref(), scalar_as_i128)?;
-            let upper_bound = bind_bound(upper.as_ref(), scalar_as_i128)?;
-            let lo = match lower_bound {
-                None => dom_min,
-                Some((v, true)) => v.max(dom_min),
-                Some((v, false)) => {
-                    if v >= dom_max {
-                        return Ok(null_fold_empty(null_allowed));
-                    }
-                    v.saturating_add(1).max(dom_min)
-                }
-            };
-            let hi = match upper_bound {
-                None => dom_max,
-                Some((v, true)) => v.min(dom_max),
-                Some((v, false)) => {
-                    if v <= dom_min {
-                        return Ok(null_fold_empty(null_allowed));
-                    }
-                    v.saturating_sub(1).min(dom_max)
-                }
-            };
-            if lo > hi {
-                Ok(null_fold_empty(null_allowed))
-            } else if lo == dom_min && hi == dom_max {
-                Ok(null_fold_non_null_tautology(null_allowed))
-            } else if lo == hi {
-                Ok(wrap(OrdPred::Eq(cast(lo))))
-            } else {
-                Ok(wrap(OrdPred::Range {
-                    lower: (lo > dom_min).then(|| cast(lo)),
-                    upper: (hi < dom_max).then(|| cast(hi)),
-                }))
-            }
-        }
-        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPred::NotIn(_));
-            let mut vals = Vec::with_capacity(vs.len());
-            for s in vs.iter() {
-                let v = scalar_as_i128(s)?;
-                if v >= dom_min && v <= dom_max {
-                    vals.push(cast(v));
-                }
-            }
-            par1_ir::sort::sort(&mut vals);
-            vals.dedup();
-            Ok(OrdPred::of_set(vals, negated)
-                .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
-        }
-        ColumnPred::StartsWith(_)
-        | ColumnPred::EndsWith(_)
-        | ColumnPred::Contains(_)
-        | ColumnPred::NotContains(_)
-        | ColumnPred::Like { .. } => Err(ParquetError::InvalidInput(
-            "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
-                .to_string(),
-        )),
-        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
+    match bind_ord_int256(
+        predicate,
+        null_allowed,
+        Int256::from_i128(dom_min),
+        Int256::from_i128(dom_max),
+        false,
+    )? {
+        BoundOrd::Folded(t) => Ok(t),
+        BoundOrd::Pred(p) => Ok(wrap(p)),
+    }
+}
+
+fn bind_dec(
+    predicate: &ColumnPred,
+    null_allowed: bool,
+    dom_min: Int256,
+    dom_max: Int256,
+    wrap: fn(OrdPred<Int256>) -> TypedPred,
+) -> Result<TypedPred> {
+    match bind_ord_int256(predicate, null_allowed, dom_min, dom_max, true)? {
+        BoundOrd::Folded(t) => Ok(t),
+        BoundOrd::Pred(p) => Ok(wrap(p)),
     }
 }
 
@@ -476,10 +403,7 @@ fn bind_date64_from_days(predicate: &ColumnPred, null_allowed: bool) -> Result<T
         | ColumnPred::EndsWith(_)
         | ColumnPred::Contains(_)
         | ColumnPred::NotContains(_)
-        | ColumnPred::Like { .. } => Err(ParquetError::InvalidInput(
-            "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
-                .to_string(),
-        )),
+        | ColumnPred::Like { .. } => Err(string_pred_invalid()),
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
     }
 }
@@ -516,44 +440,55 @@ fn scalar_as_decimal(s: &ScalarValue) -> Result<DecimalScalar> {
     }
 }
 
-fn bind_decimal_domain<T: Ord + Copy>(
+#[inline(never)]
+fn bind_ord_int256(
     predicate: &ColumnPred,
     null_allowed: bool,
     dom_min: Int256,
     dom_max: Int256,
-    cast: fn(Int256) -> T,
-    wrap: fn(OrdPred<T>) -> TypedPred,
-) -> Result<TypedPred> {
+    is_decimal: bool,
+) -> Result<BoundOrd> {
+    let read_scalar = |s: &ScalarValue| -> Result<DecimalScalar> {
+        if is_decimal {
+            scalar_as_decimal(s)
+        } else {
+            Ok(DecimalScalar::InRange(Int256::from_i128(scalar_as_i128(
+                s,
+            )?)))
+        }
+    };
     match predicate {
-        ColumnPred::Eq(s) => match scalar_as_decimal(s)? {
+        ColumnPred::Eq(s) => match read_scalar(s)? {
             DecimalScalar::InRange(v) if v >= dom_min && v <= dom_max => {
-                Ok(wrap(OrdPred::Eq(cast(v))))
+                Ok(BoundOrd::Pred(OrdPred::Eq(v)))
             }
-            _ => Ok(null_fold_empty(null_allowed)),
+            _ => Ok(BoundOrd::Folded(null_fold_empty(null_allowed))),
         },
-        ColumnPred::NotEq(s) => match scalar_as_decimal(s)? {
+        ColumnPred::NotEq(s) => match read_scalar(s)? {
             DecimalScalar::InRange(v) if v >= dom_min && v <= dom_max => {
-                Ok(wrap(OrdPred::NotEq(cast(v))))
+                Ok(BoundOrd::Pred(OrdPred::NotEq(v)))
             }
-            _ => Ok(null_fold_non_null_tautology(null_allowed)),
+            _ => Ok(BoundOrd::Folded(null_fold_non_null_tautology(null_allowed))),
         },
         ColumnPred::Range { lower, upper } => {
-            let lower_bound = bind_bound(lower.as_ref(), scalar_as_decimal)?;
-            let upper_bound = bind_bound(upper.as_ref(), scalar_as_decimal)?;
+            let lower_bound = bind_bound(lower.as_ref(), read_scalar)?;
+            let upper_bound = bind_bound(upper.as_ref(), read_scalar)?;
             let lo = match lower_bound {
                 None => dom_min,
                 Some((scalar, inc)) => match scalar {
                     DecimalScalar::BelowMin => dom_min,
-                    DecimalScalar::AboveMax => return Ok(null_fold_empty(null_allowed)),
+                    DecimalScalar::AboveMax => {
+                        return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
+                    }
                     DecimalScalar::InRange(v) => {
                         if inc {
                             if v > dom_max {
-                                return Ok(null_fold_empty(null_allowed));
+                                return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
                             }
                             v.max(dom_min)
                         } else {
                             if v >= dom_max {
-                                return Ok(null_fold_empty(null_allowed));
+                                return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
                             }
                             v.checked_next().unwrap_or(Int256::MAX).max(dom_min)
                         }
@@ -564,16 +499,18 @@ fn bind_decimal_domain<T: Ord + Copy>(
                 None => dom_max,
                 Some((scalar, inc)) => match scalar {
                     DecimalScalar::AboveMax => dom_max,
-                    DecimalScalar::BelowMin => return Ok(null_fold_empty(null_allowed)),
+                    DecimalScalar::BelowMin => {
+                        return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
+                    }
                     DecimalScalar::InRange(v) => {
                         if inc {
                             if v < dom_min {
-                                return Ok(null_fold_empty(null_allowed));
+                                return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
                             }
                             v.min(dom_max)
                         } else {
                             if v <= dom_min {
-                                return Ok(null_fold_empty(null_allowed));
+                                return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
                             }
                             v.checked_prev().unwrap_or(Int256::MIN).min(dom_max)
                         }
@@ -581,15 +518,15 @@ fn bind_decimal_domain<T: Ord + Copy>(
                 },
             };
             if lo > hi {
-                Ok(null_fold_empty(null_allowed))
+                Ok(BoundOrd::Folded(null_fold_empty(null_allowed)))
             } else if lo == dom_min && hi == dom_max {
-                Ok(null_fold_non_null_tautology(null_allowed))
+                Ok(BoundOrd::Folded(null_fold_non_null_tautology(null_allowed)))
             } else if lo == hi {
-                Ok(wrap(OrdPred::Eq(cast(lo))))
+                Ok(BoundOrd::Pred(OrdPred::Eq(lo)))
             } else {
-                Ok(wrap(OrdPred::Range {
-                    lower: (lo > dom_min).then(|| cast(lo)),
-                    upper: (hi < dom_max).then(|| cast(hi)),
+                Ok(BoundOrd::Pred(OrdPred::Range {
+                    lower: (lo > dom_min).then_some(lo),
+                    upper: (hi < dom_max).then_some(hi),
                 }))
             }
         }
@@ -597,26 +534,25 @@ fn bind_decimal_domain<T: Ord + Copy>(
             let negated = matches!(predicate, ColumnPred::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
-                if let DecimalScalar::InRange(v) = scalar_as_decimal(s)?
+                if let DecimalScalar::InRange(v) = read_scalar(s)?
                     && v >= dom_min
                     && v <= dom_max
                 {
-                    vals.push(cast(v));
+                    vals.push(v);
                 }
             }
             par1_ir::sort::sort(&mut vals);
             vals.dedup();
-            Ok(OrdPred::of_set(vals, negated)
-                .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
+            Ok(OrdPred::of_set(vals, negated).map_or_else(
+                || BoundOrd::Folded(null_fold_no_points(negated, null_allowed)),
+                BoundOrd::Pred,
+            ))
         }
         ColumnPred::StartsWith(_)
         | ColumnPred::EndsWith(_)
         | ColumnPred::Contains(_)
         | ColumnPred::NotContains(_)
-        | ColumnPred::Like { .. } => Err(ParquetError::InvalidInput(
-            "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
-                .to_string(),
-        )),
+        | ColumnPred::Like { .. } => Err(string_pred_invalid()),
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
     }
 }

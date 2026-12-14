@@ -14,6 +14,7 @@ impl CompiledPred {
     /// Returns `Some(combined)` when the two predicates simplify into one
     /// equivalent predicate, or `None` when they should remain separate
     /// conjunctive predicates.
+    #[inline(never)]
     pub(crate) fn intersect(&self, other: &Self) -> Option<Self> {
         if self.target.leaf != other.target.leaf {
             return None;
@@ -65,55 +66,151 @@ impl CompiledPred {
             });
         }
 
-        // Same-domain discrete `OrdPred` intersection (Eq/Range).
-        macro_rules! intersect_ord {
-            ($variant:ident, $min:expr, $max:expr) => {
+        // Same-domain discrete `OrdPred` intersection (Eq/Range/In).
+        // Widen all `bool`..=`i128` domains into `i128` so `intersect_ord_pred`
+        // only instantiates for `i128` and `Int256`.
+        let wrap_merge = |merged: Option<OrdMerge<TypedPred>>| -> Option<Self> {
+            let pred = match merged? {
+                OrdMerge::Empty => {
+                    return Some(Self::folded(
+                        self.target.clone(),
+                        null_fold_empty(null_ok),
+                        false,
+                    ));
+                }
+                OrdMerge::Full => {
+                    return Some(Self::folded(
+                        self.target.clone(),
+                        null_fold_non_null_tautology(null_ok),
+                        null_ok,
+                    ));
+                }
+                OrdMerge::Pred(p) => p,
+            };
+            let bloom = (self.caps.bloom || other.caps.bloom) && is_point_or_in(&pred);
+            Some(Self {
+                target: self.target.clone(),
+                pred,
+                null_allowed: null_ok,
+                caps: PruneCaps { bloom, ..caps },
+            })
+        };
+
+        macro_rules! intersect_i256 {
+            ($variant:ident, $min:expr, $max:expr, $to:expr, $from:expr) => {
                 if let (TypedPred::$variant(a), TypedPred::$variant(b)) = (&self.pred, &other.pred)
-                    && let Some(merged) = intersect_ord_pred(a, b, $min, $max)
                 {
-                    let pred = match merged {
-                        OrdMerge::Empty => {
-                            return Some(Self::folded(
-                                self.target.clone(),
-                                null_fold_empty(null_ok),
-                                false,
-                            ));
-                        }
-                        OrdMerge::Full => {
-                            return Some(Self::folded(
-                                self.target.clone(),
-                                null_fold_non_null_tautology(null_ok),
-                                null_ok,
-                            ));
-                        }
-                        OrdMerge::Pred(p) => TypedPred::$variant(p),
-                    };
-                    let bloom = (self.caps.bloom || other.caps.bloom)
-                        && matches!(pred, TypedPred::$variant(OrdPred::Eq(_) | OrdPred::In(_)));
-                    return Some(Self {
-                        target: self.target.clone(),
-                        pred,
-                        null_allowed: null_ok,
-                        caps: PruneCaps { bloom, ..caps },
-                    });
+                    let merged = intersect_ord_via_i256(
+                        a,
+                        b,
+                        $to($min),
+                        $to($max),
+                        $to,
+                        $from,
+                        TypedPred::$variant,
+                    );
+                    return wrap_merge(merged);
                 }
             };
         }
 
-        intersect_ord!(Bool, false, true);
-        intersect_ord!(Int8, i8::MIN, i8::MAX);
-        intersect_ord!(Int16, i16::MIN, i16::MAX);
-        intersect_ord!(Int32, i32::MIN, i32::MAX);
-        intersect_ord!(Int64, i64::MIN, i64::MAX);
-        intersect_ord!(Date64FromDays, i32::MIN, i32::MAX);
-        intersect_ord!(UInt8, u8::MIN, u8::MAX);
-        intersect_ord!(UInt16, u16::MIN, u16::MAX);
-        intersect_ord!(UInt32, u32::MIN, u32::MAX);
-        intersect_ord!(UInt64, u64::MIN, u64::MAX);
-        intersect_ord!(Decimal32, i32::MIN, i32::MAX);
-        intersect_ord!(Decimal64, i64::MIN, i64::MAX);
-        intersect_ord!(Decimal128, i128::MIN, i128::MAX);
-        intersect_ord!(Decimal256, Int256::MIN, Int256::MAX);
+        intersect_i256!(
+            Bool,
+            false,
+            true,
+            |v: bool| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low != 0
+        );
+        intersect_i256!(
+            Int8,
+            i8::MIN,
+            i8::MAX,
+            |v: i8| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low as i8
+        );
+        intersect_i256!(
+            Int16,
+            i16::MIN,
+            i16::MAX,
+            |v: i16| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low as i16
+        );
+        intersect_i256!(
+            Int32,
+            i32::MIN,
+            i32::MAX,
+            |v: i32| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low as i32
+        );
+        intersect_i256!(
+            Int64,
+            i64::MIN,
+            i64::MAX,
+            |v: i64| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low as i64
+        );
+        intersect_i256!(
+            Date64FromDays,
+            i32::MIN,
+            i32::MAX,
+            |v: i32| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low as i32
+        );
+        intersect_i256!(
+            UInt8,
+            u8::MIN,
+            u8::MAX,
+            |v: u8| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low as u8
+        );
+        intersect_i256!(
+            UInt16,
+            u16::MIN,
+            u16::MAX,
+            |v: u16| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low as u16
+        );
+        intersect_i256!(
+            UInt32,
+            u32::MIN,
+            u32::MAX,
+            |v: u32| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low as u32
+        );
+        intersect_i256!(
+            UInt64,
+            u64::MIN,
+            u64::MAX,
+            |v: u64| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low as u64
+        );
+        intersect_i256!(
+            Decimal32,
+            i32::MIN,
+            i32::MAX,
+            |v: i32| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low as i32
+        );
+        intersect_i256!(
+            Decimal64,
+            i64::MIN,
+            i64::MAX,
+            |v: i64| Int256::from_i128(i128::from(v)),
+            |v: Int256| v.low as i64
+        );
+        intersect_i256!(
+            Decimal128,
+            i128::MIN,
+            i128::MAX,
+            Int256::from_i128,
+            |v: Int256| v.low.cast_signed()
+        );
+        if let (TypedPred::Decimal256(a), TypedPred::Decimal256(b)) = (&self.pred, &other.pred) {
+            return wrap_merge(
+                intersect_ord_pred(a, b, Int256::MIN, Int256::MAX)
+                    .map(|m| map_merge(m, TypedPred::Decimal256)),
+            );
+        }
 
         None
     }
@@ -128,21 +225,65 @@ impl CompiledPred {
     }
 }
 
+fn is_point_or_in(pred: &TypedPred) -> bool {
+    matches!(
+        pred,
+        TypedPred::Bool(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::Int8(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::Int16(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::Int32(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::Int64(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::Date64FromDays(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::UInt8(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::UInt16(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::UInt32(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::UInt64(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::Decimal32(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::Decimal64(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::Decimal128(OrdPred::Eq(_) | OrdPred::In(_))
+            | TypedPred::Decimal256(OrdPred::Eq(_) | OrdPred::In(_))
+    )
+}
+
+fn map_merge<A, B>(m: OrdMerge<A>, f: impl FnOnce(A) -> B) -> OrdMerge<B> {
+    match m {
+        OrdMerge::Empty => OrdMerge::Empty,
+        OrdMerge::Full => OrdMerge::Full,
+        OrdMerge::Pred(p) => OrdMerge::Pred(f(p)),
+    }
+}
+
+#[inline(never)]
+fn intersect_ord_via_i256<T: Copy>(
+    a: &OrdPred<T>,
+    b: &OrdPred<T>,
+    dom_min: Int256,
+    dom_max: Int256,
+    to: fn(T) -> Int256,
+    from: fn(Int256) -> T,
+    wrap: fn(OrdPred<T>) -> TypedPred,
+) -> Option<OrdMerge<TypedPred>> {
+    let wa = a.map(to);
+    let wb = b.map(to);
+    intersect_ord_pred(&wa, &wb, dom_min, dom_max).map(|m| map_merge(m, |p| wrap(p.map(from))))
+}
+
 // ---------------------------------------------------------------------------
 // Same-column discrete OrdPred intersection
 
 enum OrdMerge<T> {
     Empty,
     Full,
-    Pred(OrdPred<T>),
+    Pred(T),
 }
 
-fn intersect_ord_pred<T: Ord + Copy>(
-    a: &OrdPred<T>,
-    b: &OrdPred<T>,
-    dom_min: T,
-    dom_max: T,
-) -> Option<OrdMerge<T>> {
+#[inline(never)]
+fn intersect_ord_pred(
+    a: &OrdPred<Int256>,
+    b: &OrdPred<Int256>,
+    dom_min: Int256,
+    dom_max: Int256,
+) -> Option<OrdMerge<OrdPred<Int256>>> {
     match (a, b) {
         (OrdPred::Eq(x), OrdPred::Eq(y)) => {
             if x == y {
@@ -216,7 +357,7 @@ fn intersect_ord_pred<T: Ord + Copy>(
             }
         }
         (OrdPred::In(sa), OrdPred::In(sb)) => {
-            let vals: Vec<T> = sa
+            let vals: Vec<Int256> = sa
                 .iter()
                 .copied()
                 .filter(|x| sb.binary_search(x).is_ok())
@@ -229,7 +370,7 @@ fn intersect_ord_pred<T: Ord + Copy>(
         }
         (OrdPred::In(set), OrdPred::Range { lower, upper })
         | (OrdPred::Range { lower, upper }, OrdPred::In(set)) => {
-            let vals: Vec<T> = set
+            let vals: Vec<Int256> = set
                 .iter()
                 .copied()
                 .filter(|x| lower.is_none_or(|l| *x >= l) && upper.is_none_or(|h| *x <= h))
