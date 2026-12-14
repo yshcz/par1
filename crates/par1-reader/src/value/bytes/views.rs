@@ -144,7 +144,7 @@ impl Views {
 
     fn next_buffer(&self) -> Result<u32> {
         u32::try_from(self.buffers.len())
-            .map_err(|_| ParquetError::General("too many view buffers".to_string()))
+            .map_err(|_| ParquetError::general("too many view buffers"))
     }
 
     #[inline]
@@ -236,7 +236,7 @@ impl Views {
     /// the estimated or requested size is at least 4 KiB.
     pub(super) fn ensure_packed_room(&mut self, need: usize, est: usize) -> Result<u32> {
         if u32::try_from(need).is_err() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "packed view value of {need} bytes overflows u32"
             )));
         }
@@ -277,7 +277,7 @@ impl Views {
             return Ok(view_of(slice, 0, 0));
         }
         if u32::try_from(len).is_err() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "packed view value of {len} bytes overflows u32"
             )));
         }
@@ -291,7 +291,9 @@ impl Views {
                     .is_some_and(|e| u32::try_from(e).is_ok())
             })
             .ok_or_else(|| {
-                ParquetError::General(format!("packed view value of {len} bytes overflows u32"))
+                ParquetError::general_fmt(format_args!(
+                    "packed view value of {len} bytes overflows u32"
+                ))
             })?;
         self.packed.extend_from_slice(slice);
         Ok(view_of(slice, buf_idx, offset))
@@ -356,7 +358,7 @@ impl Views {
         reserve(&mut self.views, slots)?;
         for &k in keys {
             let &v = entries.get(k as usize).ok_or_else(|| {
-                ParquetError::General(format!(
+                ParquetError::general_fmt(format_args!(
                     "dictionary index {k} out of range for dictionary of {} entries",
                     entries.len()
                 ))
@@ -381,7 +383,7 @@ impl Views {
     fn push_packed_long(&mut self, slice: &[u8], est: usize) -> Result<()> {
         let len = slice.len();
         if u32::try_from(len).is_err() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "packed view value of {len} bytes overflows u32"
             )));
         }
@@ -395,7 +397,9 @@ impl Views {
                     .is_some_and(|e| u32::try_from(e).is_ok())
             })
             .ok_or_else(|| {
-                ParquetError::General(format!("packed view value of {len} bytes overflows u32"))
+                ParquetError::general_fmt(format_args!(
+                    "packed view value of {len} bytes overflows u32"
+                ))
             })?;
         self.packed.extend_from_slice(slice);
         self.views.push(view_of(slice, buf_idx, offset));
@@ -533,7 +537,7 @@ impl Views {
             if need_utf8 && !validate_run(slice) {
                 return Err(invalid_utf8());
             }
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "packed view value of {} bytes overflows u32",
                 slice.len()
             )));
@@ -548,7 +552,7 @@ impl Views {
                     .is_some_and(|e| u32::try_from(e).is_ok())
             })
             .ok_or_else(|| {
-                ParquetError::General(format!(
+                ParquetError::general_fmt(format_args!(
                     "packed view value of {} bytes overflows u32",
                     slice.len()
                 ))
@@ -676,7 +680,7 @@ impl Views {
             if self.utf8 {
                 check_truncated_plain_utf8(input, n).map_err(|_| invalid_utf8())?;
             }
-            return Err(ParquetError::EOF(format!(
+            return Err(ParquetError::eof_fmt(format_args!(
                 "PLAIN byte array page ended before {n} values in {} bytes",
                 input.len()
             )));
@@ -699,8 +703,8 @@ impl Views {
                     if utf8 && !validate_masked_u32(&input[run..p], &masked_prefixes[..nm]) {
                         return Err(invalid_utf8());
                     }
-                    return Err(ParquetError::EOF(
-                        "PLAIN byte array truncated in length prefix".to_string(),
+                    return Err(ParquetError::eof(
+                        "PLAIN byte array truncated in length prefix",
                     ));
                 };
                 let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
@@ -709,8 +713,8 @@ impl Views {
                     if utf8 && !validate_masked_u32(&input[run..p], &masked_prefixes[..nm]) {
                         return Err(invalid_utf8());
                     }
-                    return Err(ParquetError::EOF(
-                        "PLAIN byte array value extends past end of page".to_string(),
+                    return Err(ParquetError::eof(
+                        "PLAIN byte array value extends past end of page",
                     ));
                 };
                 *span = (start, len);
@@ -853,7 +857,7 @@ impl Views {
                 .checked_add(at)
                 .and_then(|o| u32::try_from(o).ok())
                 .ok_or_else(|| {
-                    ParquetError::General(format!(
+                    ParquetError::general_fmt(format_args!(
                         "view offset overflows u32 for value of {} bytes",
                         slice.len()
                     ))
@@ -869,7 +873,7 @@ impl Views {
                 return Ok(DictEmit::Stop);
             }
             if len > (u32::MAX as usize).saturating_sub(self.built.len()) {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "built view value of {len} bytes overflows u32 offset"
                 )));
             }
@@ -879,7 +883,9 @@ impl Views {
             .ok()
             .filter(|_| u32::try_from(start + len).is_ok())
             .ok_or_else(|| {
-                ParquetError::General(format!("built view value of {len} bytes overflows u32"))
+                ParquetError::general_fmt(format_args!(
+                    "built view value of {len} bytes overflows u32"
+                ))
             })?;
         reserve(&mut self.built, len)?;
         self.built.extend_from_slice(slice);
@@ -1308,7 +1314,7 @@ impl ValueDecoder for Views {
             return Ok(MaskedStep::Fallback);
         };
         if consumed_rows < mask.vals.len() {
-            return Err(ParquetError::General(
+            return Err(ParquetError::general(
                 "nested byte-view batch exceeded 2 GiB buffer limit during selective decode"
                     .to_string(),
             ));

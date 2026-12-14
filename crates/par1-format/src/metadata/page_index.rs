@@ -261,13 +261,13 @@ impl ColumnIndexBuilder {
     /// not a multiple of the number of pages.
     pub fn build(self) -> Result<ColumnIndex> {
         if !self.valid {
-            return Err(ParquetError::General(
-                "cannot build an invalid column index".to_string(),
+            return Err(ParquetError::general(
+                "cannot build an invalid column index",
             ));
         }
         if let Some(len) = self.short_value {
             let width = fixed_width(self.physical_type).unwrap_or_default();
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "error converting value, expected {width} bytes got {len}"
             )));
         }
@@ -282,7 +282,7 @@ impl ColumnIndexBuilder {
                 && pages != 0
                 && !h.len().is_multiple_of(pages)
             {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "Invalid {name}_level_histograms length"
                 )));
             }
@@ -431,7 +431,7 @@ impl OffsetIndex {
             .iter()
             .find(|p| p.offset.checked_add(shift).is_none())
         {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "page offset {} + {shift} overflows",
                 page.offset
             )));

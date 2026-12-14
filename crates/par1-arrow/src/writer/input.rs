@@ -248,11 +248,11 @@ impl InputAdapter {
 }
 
 fn layout_error() -> ParquetError {
-    ParquetError::InvalidInput("Inconsistent Arrow buffer layout".into())
+    ParquetError::invalid_input("Inconsistent Arrow buffer layout")
 }
 
 fn unsupported(ty: &arrow::DataType) -> ParquetError {
-    ParquetError::NYI(format!("par1 cannot write {ty} columns yet"))
+    ParquetError::nyi_fmt(format_args!("par1 cannot write {ty} columns yet"))
 }
 
 #[cfg(test)]

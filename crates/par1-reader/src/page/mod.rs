@@ -318,7 +318,7 @@ impl std::fmt::Debug for Pages {
 }
 
 fn general(message: String) -> ParquetError {
-    ParquetError::General(message)
+    ParquetError::general(message)
 }
 
 /// Scans `buf[pos..end_limit]` for a dictionary page, skipping `IndexPage`
@@ -341,7 +341,7 @@ fn next_prefix_dictionary(
             .checked_add(header.compressed_size)
             .filter(|&end| end <= end_limit)
             .ok_or_else(|| {
-                ParquetError::EOF(format!(
+                ParquetError::eof_fmt(format_args!(
                     "page at {header_offset} of {} bytes overruns the dictionary prefix of {end_limit} bytes",
                     header.compressed_size
                 ))
@@ -683,7 +683,7 @@ impl Pages {
 
                 let rest = chunk.get(*pos..).unwrap_or_default();
                 if rest.is_empty() {
-                    return Err(ParquetError::EOF(format!(
+                    return Err(ParquetError::eof_fmt(format_args!(
                         "column chunk of {} bytes ends with {} of its values in no page",
                         chunk.len(),
                         *values_left
@@ -699,7 +699,7 @@ impl Pages {
                     .checked_add(header.compressed_size)
                     .filter(|&end| end <= chunk.len())
                     .ok_or_else(|| {
-                        ParquetError::EOF(format!(
+                        ParquetError::eof_fmt(format_args!(
                             "page at {header_offset} of {} bytes overruns the column chunk of {} bytes",
                             header.compressed_size,
                             chunk.len()
@@ -797,7 +797,7 @@ impl Pages {
                     .checked_add(header.compressed_size)
                     .filter(|&end| end <= sp.bytes.len())
                     .ok_or_else(|| {
-                        ParquetError::EOF(format!(
+                        ParquetError::eof_fmt(format_args!(
                             "page at {} of {} bytes overruns sparse page buffer of {} bytes",
                             sp.file_offset,
                             header.compressed_size,
@@ -841,11 +841,11 @@ impl Pages {
         {
             let actual = crc32fast::hash(&body.bytes);
             if actual != expected {
-                return Err(ParquetError::ChecksumMismatch {
-                    offset: body.file_offset,
+                return Err(ParquetError::checksum_mismatch(
+                    body.file_offset,
                     expected,
                     actual,
-                });
+                ));
             }
         }
         Ok(())
@@ -1135,7 +1135,7 @@ pub(crate) fn v2_levels(
         Some((data.get(..rep_len)?, def, end))
     });
     levels.ok_or_else(|| {
-        ParquetError::EOF(format!(
+        ParquetError::eof_fmt(format_args!(
             "levels of {rep_len} and {def_len} bytes overrun a page of {} bytes",
             data.len()
         ))

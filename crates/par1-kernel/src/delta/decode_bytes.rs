@@ -78,20 +78,20 @@ pub const LENGTHS: usize = 256;
 
 #[cold]
 fn eof(what: &str) -> ParquetError {
-    ParquetError::EOF(format!("{what} ends before its values"))
+    ParquetError::eof_fmt(format_args!("{what} ends before its values"))
 }
 
 /// The error of a call that asks for `n` values of a page that has `left`.
 #[cold]
 fn too_many(n: usize, left: usize) -> ParquetError {
-    ParquetError::EOF(format!(
+    ParquetError::eof_fmt(format_args!(
         "{n} byte array values requested of the {left} left"
     ))
 }
 
 #[cold]
 fn view_overflow(len: usize, at: usize) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "byte array value of {len} bytes at {at} past the u32 offsets of views"
     ))
 }
@@ -187,13 +187,13 @@ fn start_offsets<O: Offset>(
 ) -> Result<(usize, usize)> {
     let base = values.len();
     if offsets.last().is_some_and(|o| o.as_usize() != base) {
-        return Err(ParquetError::InvalidInput(format!(
+        return Err(ParquetError::invalid_input_fmt(format_args!(
             "offsets end at {:?}, not at the {base} bytes of values",
             offsets.last().map(|o| o.as_usize())
         )));
     }
     let Some(first) = O::from_usize(base) else {
-        return Err(ParquetError::InvalidInput(format!(
+        return Err(ParquetError::invalid_input_fmt(format_args!(
             "{base} bytes of values overflow {}-bit offsets",
             8 * size_of::<O>()
         )));
@@ -247,7 +247,7 @@ impl<'a> Lengths<'a> {
         // `MaybeUninit<u32>` has the layout of `u32`
         let lens = unsafe { &*(std::ptr::from_ref::<[MaybeUninit<u32>]>(dst) as *const [u32]) };
         if lens.iter().fold(0, |m, &l| m | l) > i32::MAX as u32 {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "negative {} length in a DELTA_BINARY_PACKED stream",
                 self.what
             )));
@@ -291,8 +291,8 @@ fn take_lengths<const K: usize>(
         // The streams were checked to have the same count when the decoder
         // was made
         if lens.iter().any(|l| l.len() != k) {
-            return Err(ParquetError::General(
-                "DELTA_BYTE_ARRAY streams of different counts".to_string(),
+            return Err(ParquetError::general(
+                "DELTA_BYTE_ARRAY streams of different counts",
             ));
         }
 
@@ -563,7 +563,7 @@ impl<'a> DeltaLengthDecoder<'a> {
                     .and_then(|o| o.checked_add(at))
                     .and_then(|o| u32::try_from(o).ok())
                     .ok_or_else(|| {
-                        ParquetError::General(format!(
+                        ParquetError::general_fmt(format_args!(
                             "byte array value at {base} + {at} past the u32 offsets of views"
                         ))
                     })?;
@@ -656,7 +656,7 @@ fn walk<'a>(
     let mut pos = suffixes.pos;
     let taken = take_lengths([prefixes, &mut suffixes.lengths], n, |[p, s]| {
         if p > prev_len {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "DELTA_BYTE_ARRAY prefix of {p} bytes of a value of {prev_len}"
             )));
         }
@@ -696,7 +696,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         let rest = data.get(prefixes.decoder.end()..).unwrap_or_default();
         let suffixes = DeltaLengthDecoder::with_lengths(rest, "suffix")?;
         if prefixes.len() != suffixes.len() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "DELTA_BYTE_ARRAY page of {} prefixes and {} suffixes",
                 prefixes.len(),
                 suffixes.len()
@@ -982,13 +982,13 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     pub fn decode_fixed(&mut self, n: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
         self.check_count(n)?;
         let bytes = n.checked_mul(width).ok_or_else(|| {
-            ParquetError::General(format!("{n} values of {width} bytes overflow"))
+            ParquetError::general_fmt(format_args!("{n} values of {width} bytes overflow"))
         })?;
         reserve(out, bytes)?;
         let had = out.len();
         let r = self.built(n, |v| {
             if v.len() != width {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "DELTA_BYTE_ARRAY value of {} bytes in a FIXED_LEN_BYTE_ARRAY({width}) column",
                     v.len()
                 )));

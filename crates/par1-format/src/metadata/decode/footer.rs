@@ -72,20 +72,20 @@ impl FooterLocation {
 /// and checks the magic.
 fn tail_metadata_len(tail: &[u8]) -> Result<usize> {
     let Some(&[l0, l1, l2, l3, m0, m1, m2, m3]) = tail.last_chunk::<FOOTER_TAIL_LEN>() else {
-        return Err(ParquetError::EOF(format!(
+        return Err(ParquetError::eof_fmt(format_args!(
             "A Parquet file ends with {FOOTER_TAIL_LEN} bytes of footer length and magic, got {} bytes",
             tail.len()
         )));
     };
     let magic = [m0, m1, m2, m3];
     if &magic == ENCRYPTED_FOOTER_MAGIC {
-        return Err(ParquetError::NYI(
-            "Parquet files with an encrypted footer are not supported".to_string(),
+        return Err(ParquetError::nyi(
+            "Parquet files with an encrypted footer are not supported",
         ));
     }
     if &magic != PARQUET_MAGIC {
-        return Err(ParquetError::General(
-            "Invalid Parquet file. Corrupt footer".to_string(),
+        return Err(ParquetError::general(
+            "Invalid Parquet file. Corrupt footer",
         ));
     }
     let len = u32::from_le_bytes([l0, l1, l2, l3]);
@@ -95,7 +95,7 @@ fn tail_metadata_len(tail: &[u8]) -> Result<usize> {
         .ok()
         .filter(|len| len.checked_add(FOOTER_TAIL_LEN).is_some())
         .ok_or_else(|| {
-            ParquetError::General(format!(
+            ParquetError::general_fmt(format_args!(
                 "Footer of {len} bytes and its tail do not fit usize"
             ))
         })
@@ -103,7 +103,7 @@ fn tail_metadata_len(tail: &[u8]) -> Result<usize> {
 
 /// Finds the footer of a file of `file_len` bytes from `tail`, its last
 /// bytes (at least [`FOOTER_TAIL_LEN`]): checks the magic (an encrypted
-/// footer is [`ParquetError::NYI`]) and that the footer, its tail and the
+/// footer is [`ParquetErrorKind::NYI`](crate::errors::ParquetErrorKind::NYI)) and that the footer, its tail and the
 /// leading magic fit in the file.
 ///
 /// ```
@@ -118,7 +118,7 @@ fn tail_metadata_len(tail: &[u8]) -> Result<usize> {
 /// ```
 pub fn locate_footer(tail: &[u8], file_len: u64) -> Result<FooterLocation> {
     if !u64::try_from(tail.len()).is_ok_and(|len| len <= file_len) {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "A tail of {} bytes is longer than the file of {file_len} bytes",
             tail.len()
         )));
@@ -128,7 +128,7 @@ pub fn locate_footer(tail: &[u8], file_len: u64) -> Result<FooterLocation> {
         .saturating_add(FOOTER_TAIL_LEN as u64)
         .saturating_add(PARQUET_MAGIC.len() as u64);
     if needed > file_len {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "Invalid Parquet file. Reported metadata length of {metadata_len} + {FOOTER_TAIL_LEN} byte footer, but file is only {file_len} bytes"
         )));
     }
@@ -145,7 +145,7 @@ pub fn decode_footer(buf: &[u8], options: &MetadataOptions) -> Result<ParquetMet
     let len = tail_metadata_len(buf)?;
     let end = buf.len() - FOOTER_TAIL_LEN;
     let Some(start) = end.checked_sub(len) else {
-        return Err(ParquetError::EOF(format!(
+        return Err(ParquetError::eof_fmt(format_args!(
             "Footer of {len} bytes, but only {end} bytes precede its length"
         )));
     };
@@ -379,7 +379,7 @@ fn resolve_column_orders(
     schema: &SchemaDescriptor,
 ) -> Result<Vec<ColumnOrder>> {
     if orders.len() != schema.num_columns() {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "Parquet footer: Column order length mismatch: {} column orders for {} columns",
             orders.len(),
             schema.num_columns()

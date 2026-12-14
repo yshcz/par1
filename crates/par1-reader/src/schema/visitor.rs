@@ -14,7 +14,7 @@ use super::{MAX_NESTING_DEPTH, ParquetField, ParquetFieldKind};
 use par1_ir::schema::PARQUET_FIELD_ID_META_KEY;
 
 fn general(message: String) -> ParquetError {
-    ParquetError::General(message)
+    ParquetError::general(message)
 }
 
 /// The definition and repetition levels at a node.

@@ -83,7 +83,7 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// # Errors
     ///
-    /// Returns [`ParquetError::NYI`] for unsupported column types or options,
+    /// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for unsupported column types or options,
     /// or an error if writing the leading `PAR1` magic fails.
     pub fn try_new(sink: W, schema: Arc<Schema>) -> Result<Self> {
         Self::try_new_with(sink, schema, WriteOptions::default())
@@ -93,8 +93,8 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// # Errors
     ///
-    /// Returns [`ParquetError::InvalidInput`] for invalid `options`,
-    /// [`ParquetError::NYI`] for unsupported column types or options, or an
+    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) for invalid `options`,
+    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for unsupported column types or options, or an
     /// error if initializing the file fails.
     pub fn try_new_with(sink: W, schema: Arc<Schema>, options: WriteOptions) -> Result<Self> {
         let (parquet, framer_options) = resolve_file(&schema, &options)?;
@@ -216,7 +216,7 @@ impl<W: Write> ParquetWriter<W> {
     /// order.
     ///
     /// Afterwards, pass each chunk back to [`ColumnEncoder::recycle`] to reuse
-    /// its buffers. Returns [`ParquetError::InvalidInput`] (leaving the writer
+    /// its buffers. Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) (leaving the writer
     /// open and unchanged) if sequential rows are still buffered — call
     /// [`Self::flush_row_group`] first.
     ///
@@ -230,7 +230,7 @@ impl<W: Write> ParquetWriter<W> {
         self.enc.check_no_buffered_rows()?;
         let expected = self.framer.schema_descr().num_columns();
         if chunks.len() != expected {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Column length mismatch: {expected} != {}",
                 chunks.len()
             )));
@@ -256,7 +256,7 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// # Errors
     ///
-    /// Returns [`ParquetError::InvalidInput`] if sequential rows are buffered
+    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) if sequential rows are buffered
     /// (call [`Self::flush_row_group`] first), or an error if the writer has
     /// failed or exceeded `i32::MAX` row groups.
     pub fn begin_row_group(&mut self) -> Result<RowGroupWriter<'_, W>> {

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
-use par1_format::errors::ParquetError;
 use par1_format::page_header::{PageHeaderOptions, decode_page_header};
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::file::properties::{WriterProperties, WriterVersion};
@@ -391,20 +390,26 @@ fn checksums_are_verified() {
                 let bad = Bytes::from(bad);
 
                 let mut reader = chunk.reader_with(bad.clone(), &data_type, &verify).unwrap();
-                match drain(&mut reader, &mut rng) {
-                    Err(ParquetError::ChecksumMismatch { offset, .. }) => {
-                        assert_eq!(offset, chunk.meta.file_offset + header_at as u64);
+                // A skip may pass the page without reading it
+                if let Err(e) = drain(&mut reader, &mut rng) {
+                    match e.kind() {
+                        par1_format::errors::ParquetErrorKind::ChecksumMismatch {
+                            offset, ..
+                        } => {
+                            assert_eq!(*offset, chunk.meta.file_offset + header_at as u64);
+                        }
+                        _ => panic!("{e}"),
                     }
-                    // A skip may pass the page without reading it
-                    Ok(_) => {}
-                    Err(e) => panic!("{e}"),
                 }
 
                 // Read in one go, every page is decoded and fails
                 let mut reader = chunk.reader_with(bad.clone(), &data_type, &verify).unwrap();
                 let err = reader.read(chunk.rows).unwrap_err();
                 assert!(
-                    matches!(err, ParquetError::ChecksumMismatch { .. }),
+                    matches!(
+                        err.kind(),
+                        par1_format::errors::ParquetErrorKind::ChecksumMismatch { .. }
+                    ),
                     "{err}"
                 );
                 // Spent after an error
@@ -775,12 +780,24 @@ fn targets_the_column_cannot_be_read_as() {
     let chunk = &chunks(&file)[0];
     for target in [DataType::Utf8, DataType::Float64, DataType::Boolean] {
         let err = chunk.reader(&target).unwrap_err();
-        assert!(matches!(err, ParquetError::General(_)), "{err}");
+        assert!(
+            matches!(
+                err.kind(),
+                par1_format::errors::ParquetErrorKind::General(_)
+            ),
+            "{err}"
+        );
     }
     // A dictionary of values the column cannot be read as either
     let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
     let err = chunk.reader(&dictionary).unwrap_err();
-    assert!(matches!(err, ParquetError::General(_)), "{err}");
+    assert!(
+        matches!(
+            err.kind(),
+            par1_format::errors::ParquetErrorKind::General(_)
+        ),
+        "{err}"
+    );
 }
 
 #[test]

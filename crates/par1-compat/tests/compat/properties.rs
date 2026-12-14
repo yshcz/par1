@@ -9,7 +9,6 @@ use par1_arrow::writer::options::{
     WriteOptions,
 };
 use par1_compat::*;
-use par1_format::errors::ParquetError;
 use par1_format::metadata::{KeyValue, SortingColumn};
 use par1_format::schema::ColumnPath;
 use par1_format::types::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
@@ -945,7 +944,10 @@ fn invalid_write_options_are_rejected() {
     for opts in &cases {
         let err = write_options_to_parquet(opts, &schema).unwrap_err();
         assert!(
-            matches!(err, ParquetError::InvalidInput(_)),
+            matches!(
+                err.kind(),
+                par1_format::errors::ParquetErrorKind::InvalidInput(_)
+            ),
             "expected InvalidInput, got {err:?} for {opts:?}"
         );
     }
@@ -957,7 +959,10 @@ fn content_defined_chunking_is_rejected() {
         .set_content_defined_chunking(Some(pq::CdcOptions::default()))
         .build();
     let err = write_options_from_parquet(&props, &schema()).unwrap_err();
-    assert!(matches!(err, ParquetError::NYI(_)), "{err:?}");
+    assert!(
+        matches!(err.kind(), par1_format::errors::ParquetErrorKind::NYI(_)),
+        "{err:?}"
+    );
     assert_eq!(
         err.to_string(),
         "NYI: par1 does not support content-defined chunking yet"
@@ -975,6 +980,9 @@ fn encryption_is_rejected() {
         .with_file_encryption_properties(encryption)
         .build();
     let err = write_options_from_parquet(&props, &schema()).unwrap_err();
-    assert!(matches!(err, ParquetError::NYI(_)), "{err:?}");
+    assert!(
+        matches!(err.kind(), par1_format::errors::ParquetErrorKind::NYI(_)),
+        "{err:?}"
+    );
     assert_eq!(err.to_string(), "NYI: par1 does not support encryption yet");
 }

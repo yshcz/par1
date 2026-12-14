@@ -565,7 +565,7 @@ pub(crate) fn prepare_leaf_plans(
 ) -> Result<Vec<LeafFetchPlan>> {
     let parquet = metadata.parquet_metadata();
     let Some(rg) = parquet.row_groups().get(row_group) else {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "The file has no row group {row_group}"
         )));
     };
@@ -596,7 +596,7 @@ pub(crate) fn prepare_leaf_plans(
             continue;
         }
         let Some(chunk) = rg.get_column(column.leaf) else {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Row group {row_group} has {} column chunks, the schema {} leaves",
                 rg.num_columns(),
                 metadata.parquet_schema().num_columns()
@@ -606,7 +606,7 @@ pub(crate) fn prepare_leaf_plans(
         let repeated = column.descriptor.max_rep_level() > 0;
         if chunk.num_values() != rg.num_rows() && !(repeated && chunk.num_values() > rg.num_rows())
         {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "The column chunk of {} in row group {row_group} has {} values, its row group \
                  {} rows",
                 name(),
@@ -614,18 +614,21 @@ pub(crate) fn prepare_leaf_plans(
                 rg.num_rows()
             )));
         }
-        let range = chunk_range(chunk, file_size).map_err(|e| match e {
-            ParquetError::General(m) => ParquetError::General(format!(
-                "The column chunk of {} in row group {row_group}: {m}",
-                name()
-            )),
-            e => e,
+        let range = chunk_range(chunk, file_size).map_err(|e| {
+            if let par1_format::errors::ParquetErrorKind::General(m) = e.kind() {
+                ParquetError::general_fmt(format_args!(
+                    "The column chunk of {} in row group {row_group}: {m}",
+                    name()
+                ))
+            } else {
+                e
+            }
         })?;
         total = total
             .checked_add(range.end - range.start)
             .filter(|&total| total <= file_size)
             .ok_or_else(|| {
-                ParquetError::General(format!(
+                ParquetError::general_fmt(format_args!(
                     "The projected column chunks of row group {row_group} claim more bytes \
                      than the {file_size}-byte file holds"
                 ))

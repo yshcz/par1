@@ -392,7 +392,10 @@ fn pages_of_unknown_types_and_index_pages_are_skipped() {
     // A chunk of only skipped pages holds none of its values.
     let only = [unknown_page(42, 3), unknown_page(1, 3)].concat();
     let e = bodies(only, 1, none, false).unwrap_err();
-    assert!(matches!(e, ParquetError::EOF(_)), "{e}");
+    assert!(
+        matches!(e.kind(), par1_format::errors::ParquetErrorKind::EOF(_)),
+        "{e}"
+    );
     // Every prefix of the chunk: an error or the pages, no panic.
     for len in 0..chunk.len() {
         let _ = bodies(chunk[..len].to_vec(), 3, none, false);
@@ -781,7 +784,7 @@ fn skipped_corrupt_crc_page_is_ignored_and_selected_reports_exact_file_offset() 
     };
     let err = sparse_bad.body(&h.body).unwrap_err();
     assert!(
-        matches!(err, ParquetError::ChecksumMismatch { offset, expected: 0xdead_beef, .. } if offset == p1_off),
+        matches!(err.kind(), par1_format::errors::ParquetErrorKind::ChecksumMismatch { offset, expected: 0xdead_beef, .. } if *offset == p1_off),
         "unexpected error: {err:?}"
     );
 
@@ -991,8 +994,10 @@ fn decompressing_page_fills_recycles_and_verifies_crc() {
             panic!("expected data page");
         };
         assert!(matches!(
-            p_bad.begin_decompress(&h_bad.body),
-            Err(ParquetError::ChecksumMismatch { .. })
+            (p_bad.begin_decompress(&h_bad.body))
+                .as_ref()
+                .map_err(|e| e.kind()),
+            Err(par1_format::errors::ParquetErrorKind::ChecksumMismatch { .. })
         ));
 
         // 4. Once `fill_decompressing_to` fails (including on a fresh buffer where
@@ -1364,12 +1369,16 @@ fn alloc_capacity_reuses_buffer_across_creeping_page_sizes() {
 #[test]
 fn pages_try_new_rejects_unsupported_codec_eagerly() {
     assert!(matches!(
-        Pages::try_new(Bytes::new(), 0, 0, CompressionCodec::LZO, 1 << 20, false),
-        Err(ParquetError::NYI(_))
+        (Pages::try_new(Bytes::new(), 0, 0, CompressionCodec::LZO, 1 << 20, false))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::NYI(_))
     ));
     assert!(matches!(
-        Pages::try_new_sparse(None, VecDeque::new(), CompressionCodec::LZO, 1 << 20, false),
-        Err(ParquetError::NYI(_))
+        (Pages::try_new_sparse(None, VecDeque::new(), CompressionCodec::LZO, 1 << 20, false))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::NYI(_))
     ));
 }
 

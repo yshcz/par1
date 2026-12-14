@@ -88,16 +88,16 @@ impl DeltaLengthEncoder {
 
     fn put_spans<S: Spans>(&mut self, out: &mut Vec<u8>, spans: S) -> Result<()> {
         if self.lengths_len.is_some() {
-            return Err(ParquetError::General(
-                "DELTA_LENGTH_BYTE_ARRAY lengths after bytes".to_string(),
+            return Err(ParquetError::general(
+                "DELTA_LENGTH_BYTE_ARRAY lengths after bytes",
             ));
         }
 
         let total = spans.data_len();
 
         if total > i32::MAX as usize && spans.iter().any(|(s, e)| e - s > i32::MAX as usize) {
-            return Err(ParquetError::General(
-                "byte array value longer than i32::MAX bytes".to_string(),
+            return Err(ParquetError::general(
+                "byte array value longer than i32::MAX bytes",
             ));
         }
 
@@ -128,8 +128,8 @@ impl DeltaLengthEncoder {
         values: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<()> {
         if self.lengths_len.is_some() {
-            return Err(ParquetError::General(
-                "DELTA_LENGTH_BYTE_ARRAY lengths after bytes".to_string(),
+            return Err(ParquetError::general(
+                "DELTA_LENGTH_BYTE_ARRAY lengths after bytes",
             ));
         }
 
@@ -137,8 +137,8 @@ impl DeltaLengthEncoder {
         let mut k = 0;
         for value in values {
             if value.len() > i32::MAX as usize {
-                return Err(ParquetError::General(
-                    "byte array value longer than i32::MAX bytes".to_string(),
+                return Err(ParquetError::general(
+                    "byte array value longer than i32::MAX bytes",
                 ));
             }
 
@@ -226,8 +226,8 @@ impl DeltaLengthEncoder {
         self.begin(0);
 
         if !ok {
-            return Err(ParquetError::General(
-                "DELTA_LENGTH_BYTE_ARRAY bytes differ from the lengths".to_string(),
+            return Err(ParquetError::general(
+                "DELTA_LENGTH_BYTE_ARRAY bytes differ from the lengths",
             ));
         }
 

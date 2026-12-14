@@ -312,9 +312,10 @@ impl<'a, O: par1_ir::Offset> Offsets<'a, O> {
 
 impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
     fn validate(&self, len: usize, nulls: Option<Mask<'_>>) -> Result<()> {
-        let offsets = self.offsets.get(..len + 1).ok_or_else(|| {
-            ParquetError::General("byte array offsets shorter than the array".to_string())
-        })?;
+        let offsets = self
+            .offsets
+            .get(..len + 1)
+            .ok_or_else(|| ParquetError::general("byte array offsets shorter than the array"))?;
         check_array_offsets(offsets, self.data, mask_window(nulls, 0, len)?)
     }
 
@@ -519,9 +520,10 @@ impl<'data, 'table> Views<'data, 'table> {
 
 impl<'a> ByteSource<'a> for Views<'a, '_> {
     fn validate(&self, len: usize, _nulls: Option<Mask<'_>>) -> Result<()> {
-        let views = self.views.get(..len).ok_or_else(|| {
-            ParquetError::General("byte views shorter than the array".to_string())
-        })?;
+        let views = self
+            .views
+            .get(..len)
+            .ok_or_else(|| ParquetError::general("byte views shorter than the array"))?;
         let valid = views.iter().all(|&v| {
             let len = Self::len_of(v);
             len <= MAX_INLINE || {
@@ -534,7 +536,7 @@ impl<'a> ByteSource<'a> for Views<'a, '_> {
         });
 
         if !valid {
-            return Err(ParquetError::General("invalid byte view".to_string()));
+            return Err(ParquetError::general("invalid byte view"));
         }
 
         Ok(())

@@ -249,13 +249,13 @@ pub(crate) fn compile_like(
 ) -> Result<LoweredLike> {
     if utf8 {
         if escape.is_some_and(|e| e >= 0x80) {
-            return Err(ParquetError::InvalidInput(
-                "LIKE escape byte must be ASCII for UTF-8 columns".into(),
+            return Err(ParquetError::invalid_input(
+                "LIKE escape byte must be ASCII for UTF-8 columns",
             ));
         }
         if std::str::from_utf8(pattern).is_err() {
-            return Err(ParquetError::InvalidInput(
-                "LIKE pattern must be valid UTF-8 for UTF-8 columns".into(),
+            return Err(ParquetError::invalid_input(
+                "LIKE pattern must be valid UTF-8 for UTF-8 columns",
             ));
         }
     }

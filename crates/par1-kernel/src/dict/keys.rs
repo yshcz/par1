@@ -141,7 +141,7 @@ pub fn decode_keys<K: Key>(
     out: &mut Vec<K>,
 ) -> Result<()> {
     if len as u64 > K::ENTRIES {
-        return Err(ParquetError::InvalidInput(format!(
+        return Err(ParquetError::invalid_input_fmt(format_args!(
             "a dictionary of {len} values for keys of {} bits",
             8 * size_of::<K>()
         )));
@@ -151,7 +151,7 @@ pub fn decode_keys<K: Key>(
     let max = K::unpack(indices, &mut out.spare_capacity_mut()[..n])?;
     // The maximum of no index is 0, which an empty dictionary does not hold
     if n > 0 && max as usize >= len {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "dictionary index {max} out of a dictionary of {len} values"
         )));
     }

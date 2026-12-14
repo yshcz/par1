@@ -938,12 +938,14 @@ fn fill_i64_neon(
 
 #[cold]
 fn eof(what: &str) -> ParquetError {
-    ParquetError::EOF(format!("DELTA_BINARY_PACKED stream ends before {what}"))
+    ParquetError::eof_fmt(format_args!(
+        "DELTA_BINARY_PACKED stream ends before {what}"
+    ))
 }
 
 #[cold]
 fn invalid(what: String) -> ParquetError {
-    ParquetError::General(format!("invalid DELTA_BINARY_PACKED stream: {what}"))
+    ParquetError::general_fmt(format_args!("invalid DELTA_BINARY_PACKED stream: {what}"))
 }
 
 /// Reads the ULEB128 varint at `pos` of `data`: its value and the position
@@ -1181,7 +1183,7 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
 
     fn check_count(&self, n: usize) -> Result<()> {
         if n > self.left {
-            return Err(ParquetError::EOF(format!(
+            return Err(ParquetError::eof_fmt(format_args!(
                 "{n} DELTA_BINARY_PACKED values requested of the {} left",
                 self.left
             )));

@@ -55,7 +55,7 @@ impl BoolEncoder {
                 (Some(RleBoolEncoder::new()), rows)
             }
             e => {
-                return Err(ParquetError::NYI(format!(
+                return Err(ParquetError::nyi_fmt(format_args!(
                     "par1 cannot write BOOLEAN as {e}"
                 )));
             }

@@ -120,8 +120,8 @@ fn read_owned(buf: Vec<u8>) -> PageHeader<'static> {
 fn check_prefixes(header: &[u8]) {
     for end in 0..header.len() {
         for options in [ALL, SKIP] {
-            match decode_page_header(&header[..end], &options) {
-                Err(ParquetError::EOF(_)) => {}
+            match decode_page_header(&header[..end], &options).map_err(ParquetError::into_kind) {
+                Err(crate::errors::ParquetErrorKind::EOF(_)) => {}
                 other => panic!("prefix {end} of {header:?}: {other:?}"),
             }
         }
@@ -709,8 +709,9 @@ fn v2_page(sizes: [i32; 2], fields: [i32; 6]) -> Vec<u8> {
 
 /// The message of the `General` error both options return for `buf`.
 fn general(buf: &[u8]) -> String {
-    let message = |options| match decode_page_header(buf, &options) {
-        Err(ParquetError::General(m)) => m,
+    let message = |options| match decode_page_header(buf, &options).map_err(ParquetError::into_kind)
+    {
+        Err(crate::errors::ParquetErrorKind::General(m)) => m.into_owned(),
         other => panic!("{buf:?}: {other:?}"),
     };
     let m = message(ALL);
@@ -720,7 +721,12 @@ fn general(buf: &[u8]) -> String {
 }
 
 fn is_eof(buf: &[u8], options: &PageHeaderOptions) -> bool {
-    matches!(decode_page_header(buf, options), Err(ParquetError::EOF(_)))
+    matches!(
+        (decode_page_header(buf, options))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(crate::errors::ParquetErrorKind::EOF(_))
+    )
 }
 
 #[test]
@@ -994,7 +1000,10 @@ fn unknown_encodings_still_read() {
     for code in [1, 11, 99, -1, i32::MIN, i32::MAX] {
         let unknown = EncodingCode::new(code);
         assert_eq!(unknown.known(), None);
-        assert!(matches!(unknown.encoding(), Err(ParquetError::NYI(_))));
+        assert!(matches!(
+            (unknown.encoding()).as_ref().map_err(|e| e.kind()),
+            Err(crate::errors::ParquetErrorKind::NYI(_))
+        ));
         assert_eq!(unknown.to_string(), format!("unknown encoding {code}"));
         for at in 0..3 {
             let mut encodings = [0, 3, 3];
@@ -1148,10 +1157,9 @@ fn repeated_fields_are_errors() {
         s.end();
     });
     assert!(decode_page_header(&buf, &SKIP).is_ok());
-    assert!(matches!(
-        decode_page_header(&buf, &ALL),
-        Err(ParquetError::General(m)) if m.contains("twice")
-    ));
+    assert!(
+        matches!((decode_page_header(&buf, &ALL)).as_ref().map_err(|e| e.kind()), Err(crate::errors::ParquetErrorKind::General(m)) if m.contains("twice"))
+    );
 }
 
 #[test]
@@ -1197,14 +1205,15 @@ fn check_prefix_closed(buf: &[u8]) {
         let full = decode_page_header(buf, &options);
         for end in 0..buf.len() {
             let part = decode_page_header(&buf[..end], &options);
-            match (&part, &full) {
-                (Err(ParquetError::EOF(_)), Ok((_, len))) => assert!(end < *len),
-                (
-                    Err(ParquetError::EOF(_)),
-                    Err(ParquetError::EOF(_) | ParquetError::General(_)),
-                ) => {}
+            use crate::errors::ParquetErrorKind as K;
+            match (
+                part.as_ref().map_err(ParquetError::kind),
+                full.as_ref().map_err(ParquetError::kind),
+            ) {
+                (Err(K::EOF(_)), Ok((_, len))) => assert!(end < *len),
+                (Err(K::EOF(_)), Err(K::EOF(_) | K::General(_))) => {}
                 (Ok(a), Ok(b)) => assert_eq!(a, b),
-                (Err(ParquetError::General(a)), Err(ParquetError::General(b))) => {
+                (Err(K::General(a)), Err(K::General(b))) => {
                     assert_eq!(a, b);
                 }
                 _ => panic!("prefix {end} of {buf:?}: {part:?}, whole: {full:?}"),
@@ -1437,8 +1446,10 @@ fn skipped_statistics_are_not_decoded() {
         assert_eq!(len, buf.len());
         assert_eq!(h.kind.num_values(), Some(1));
         assert_eq!(h.statistics(), None);
-        match decode_page_header(&buf, &ALL) {
-            Err(ParquetError::General(m)) => assert!(m.contains(message), "{m}"),
+        match decode_page_header(&buf, &ALL).map_err(ParquetError::into_kind) {
+            Err(crate::errors::ParquetErrorKind::General(m)) => {
+                assert!(m.contains(message), "{m}");
+            }
             other => panic!("{other:?}"),
         }
         check_prefix_closed(&buf);

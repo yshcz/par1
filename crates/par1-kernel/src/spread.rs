@@ -43,7 +43,7 @@ pub(crate) fn checked_dense<'a>(validity: &Mask<'a>, dense: usize) -> Result<Mas
     let validity = exact_mask(validity)?;
     let actual = validity.valid_count();
     if dense != actual {
-        return Err(ParquetError::InvalidInput(format!(
+        return Err(ParquetError::invalid_input_fmt(format_args!(
             "{dense} dense values for {actual} valid slots"
         )));
     }
@@ -577,7 +577,7 @@ pub fn spread_in_place<T: Copy + Default + 'static>(
     validity: &Mask<'_>,
 ) -> Result<()> {
     let dense = values.len().checked_sub(start).ok_or_else(|| {
-        ParquetError::InvalidInput(format!(
+        ParquetError::invalid_input_fmt(format_args!(
             "dense values start at {start}, past the {} values",
             values.len()
         ))
@@ -1044,7 +1044,7 @@ pub fn spread_offsets_in_place<O: Offset>(
         .checked_sub(start)
         .and_then(|n| n.checked_sub(1))
         .ok_or_else(|| {
-            ParquetError::InvalidInput(format!(
+            ParquetError::invalid_input_fmt(format_args!(
                 "dense offsets start at {start}, at or past the {} offsets",
                 offsets.len()
             ))

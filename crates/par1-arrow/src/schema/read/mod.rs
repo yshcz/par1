@@ -475,7 +475,7 @@ impl ArrowSchemaMapping {
         let mut selected = vec![false; self.leaf_info.len()];
         for &leaf in leaves {
             if self.leaf_info.get(leaf).is_none_or(Option::is_none) {
-                return Err(ParquetError::InvalidInput(format!(
+                return Err(ParquetError::invalid_input_fmt(format_args!(
                     "Leaf column {leaf} is not in the schema (of {} leaves) being projected",
                     self.leaf_info.len()
                 )));
@@ -502,7 +502,7 @@ impl ArrowSchemaMapping {
         let mut selected = vec![false; self.fields.len()];
         for &root in roots {
             let Some(slot) = selected.get_mut(root) else {
-                return Err(ParquetError::InvalidInput(format!(
+                return Err(ParquetError::invalid_input_fmt(format_args!(
                     "Field {root} is not in a schema of {} fields",
                     self.fields.len()
                 )));

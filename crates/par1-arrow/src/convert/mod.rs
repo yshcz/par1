@@ -44,11 +44,11 @@ pub use state::{
 };
 
 fn arrow_error(error: ArrowError) -> ParquetError {
-    ParquetError::General(error.to_string())
+    ParquetError::general(error.to_string())
 }
 
 fn invalid() -> ParquetError {
-    ParquetError::General("IR column storage does not match the Arrow type".to_owned())
+    ParquetError::general("IR column storage does not match the Arrow type")
 }
 
 fn shared(values: SharedBuffer) -> Buffer {

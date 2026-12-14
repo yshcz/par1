@@ -415,7 +415,7 @@ impl DictFamily {
             return Ok(values);
         }
         let Some((array, lossy)) = self.inner.dictionary_column(&dict.body, dict.len)? else {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "{}: the {} values of the dictionary page do not fit one array",
                 self.what, dict.len
             )));
@@ -635,7 +635,7 @@ impl DictFamily {
     ) -> Result<Vec<u32>> {
         let (keys, olds) = renumber(ids, distinct, held, &self.what)?;
         if olds.len() as u64 > self.keys.entries() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "{}: {} distinct values in a batch overflow the keys; read with a wider key \
                  type or a smaller batch size",
                 self.what,
@@ -829,7 +829,7 @@ impl Segments {
             }
         }
         if next != self.distinct {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "{} values of {} interned in a batch's dictionary",
                 next - before,
                 self.distinct - before
@@ -872,7 +872,7 @@ fn gather(
         match (starts.get(i), values.get(i)) {
             (Some(&s), Some(v)) if o - s < v.len() => picks.push((i, o - s)),
             _ => {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "id {o} past the {at} values of a batch's dictionary"
                 )));
             }
@@ -884,7 +884,7 @@ fn gather(
 /// The error of a batch of the column `what` whose slots and ids disagree,
 /// which the code prevents.
 fn lost_slots(what: &str, ids: usize, slots: usize) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "{what}: {ids} ids of a batch's dictionary for {slots} slots"
     ))
 }
@@ -901,7 +901,7 @@ fn renumber(
     what: &str,
 ) -> Result<(Vec<u32>, Vec<u32>)> {
     let past = |id: u32| {
-        ParquetError::General(format!(
+        ParquetError::general_fmt(format_args!(
             "{what}: id {id} past the {distinct} values of a batch's dictionary"
         ))
     };
@@ -1004,7 +1004,7 @@ fn take_from(
     for &(a, row) in picks {
         let source = arrays
             .get(a)
-            .ok_or_else(|| ParquetError::General("missing dictionary source".into()))?;
+            .ok_or_else(|| ParquetError::general("missing dictionary source"))?;
         if let Some(last) = spans.last_mut()
             && let Some((previous, start)) = last.source
             && std::ptr::eq(previous, source)
@@ -1047,7 +1047,7 @@ fn fixed_bytes(data: &[u8], offset: usize, len: usize, width: usize) -> Result<&
         .checked_mul(width)
         .zip(offset.checked_add(len).and_then(|e| e.checked_mul(width)))
         .and_then(|(s, e)| data.get(s..e))
-        .ok_or_else(|| ParquetError::General("an array shorter than its length".to_string()))
+        .ok_or_else(|| ParquetError::general("an array shorter than its length"))
 }
 
 /// The values interned at a time from a temporary block.
@@ -1161,9 +1161,7 @@ impl Interner {
             C::Decimal128(v) => scalar_slice(v)?,
             C::Decimal256(v) => scalar_slice(v)?,
             _ => {
-                return Err(ParquetError::General(
-                    "cannot intern this column layout".into(),
-                ));
+                return Err(ParquetError::general("cannot intern this column layout"));
             }
         };
         self.fixed(&raw[offset * width..end * width], width, ids)

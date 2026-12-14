@@ -26,7 +26,7 @@ use std::hint::black_box;
 
 use arrow_array::RecordBatch;
 use criterion::{Criterion, Throughput, criterion_group};
-use par1::ParquetError;
+use par1::{ParquetError, ParquetErrorKind};
 use par1_arrow::writer::{ParquetWriter, WriteOptions};
 use parquet::file::properties::WriterProperties as OldProperties;
 
@@ -68,7 +68,7 @@ fn bench(c: &mut Criterion) {
         let old_size = out.len();
         let new_supported = match write_new(&batch, &props, &mut out) {
             Ok(()) => true,
-            Err(ParquetError::NYI(_)) => false,
+            Err(e) if matches!(e.kind(), ParquetErrorKind::NYI(_)) => false,
             Err(e) => panic!("{name}: {e}"),
         };
 

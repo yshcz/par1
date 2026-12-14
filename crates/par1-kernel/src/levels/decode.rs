@@ -60,11 +60,13 @@ enum Piece<'a> {
 }
 
 fn level_error(level: u32, max: u8) -> ParquetError {
-    ParquetError::General(format!("level {level} exceeds the maximum level {max}"))
+    ParquetError::general_fmt(format_args!(
+        "level {level} exceeds the maximum level {max}"
+    ))
 }
 
 fn eof(n: usize) -> ParquetError {
-    ParquetError::EOF(format!("levels end before {n} more levels"))
+    ParquetError::eof_fmt(format_args!("levels end before {n} more levels"))
 }
 
 impl<'a> LevelDecoder<'a> {
@@ -85,7 +87,7 @@ impl<'a> LevelDecoder<'a> {
         let bit_width = level_bit_width(max_level);
         let len = packed_len(num_values, bit_width).filter(|&len| len <= data.len());
         let Some(data) = len.and_then(|len| data.get(..len)) else {
-            return Err(ParquetError::EOF(format!(
+            return Err(ParquetError::eof_fmt(format_args!(
                 "{num_values} bit-packed levels of {bit_width} bits overrun {} bytes",
                 data.len()
             )));
@@ -131,7 +133,7 @@ impl<'a> LevelDecoder<'a> {
                 };
                 Ok((decoder, data.get(len..).unwrap_or_default()))
             }
-            _ => Err(ParquetError::General(format!(
+            _ => Err(ParquetError::general_fmt(format_args!(
                 "invalid level encoding {encoding}"
             ))),
         }

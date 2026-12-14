@@ -167,7 +167,7 @@ pub(crate) fn resolve_projection(
                         .map(|(i, _)| i),
                 );
                 if roots.len() == before {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "The schema has no field named {name:?}"
                     )));
                 }
@@ -180,7 +180,7 @@ pub(crate) fn resolve_projection(
                 let parts: Vec<&str> = path.iter().map(String::as_str).collect();
                 let found = read_leaves(mapping, mapping.leaves_for_path(&parts), &mut leaves);
                 if !found {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "The schema has no column at path {path:?}"
                     )));
                 }
@@ -191,7 +191,7 @@ pub(crate) fn resolve_projection(
             let mut leaves = Vec::new();
             for &id in ids {
                 if !read_leaves(mapping, mapping.leaves_for_field_id(id), &mut leaves) {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "The schema has no column with field id {id}"
                     )));
                 }
@@ -228,7 +228,7 @@ fn read_leaves(
 ///
 /// Not implemented yet: configuring virtual columns on
 /// [`ReadOptions`](crate::ReadOptions) currently returns
-/// [`ParquetError::NYI`].
+/// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VirtualColumn {

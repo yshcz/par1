@@ -293,7 +293,7 @@ impl LevelHistogram {
     /// histograms have different lengths.
     pub fn add(&mut self, other: &Self) -> Result<()> {
         if self.len() != other.len() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "level histograms differ in length: {} != {}",
                 self.len(),
                 other.len()
@@ -817,7 +817,7 @@ impl ColumnChunkMetaData {
     pub fn shift_page_offsets(&mut self, shift: i64) -> Result<()> {
         let add = |v: i64| {
             v.checked_add(shift).ok_or_else(|| {
-                ParquetError::General(format!("page offset {v} + {shift} overflows"))
+                ParquetError::general_fmt(format_args!("page offset {v} + {shift} overflows"))
             })
         };
         let data = add(self.data_page_offset)?;

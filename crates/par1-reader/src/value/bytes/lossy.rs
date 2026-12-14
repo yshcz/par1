@@ -44,7 +44,7 @@ use crate::value::{
 
 #[cold]
 fn overflow(bytes: usize, of: &str) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "replacing invalid UTF-8 makes a value of {bytes} bytes, past the {of}"
     ))
 }
@@ -191,7 +191,7 @@ impl<O: ByteOffset> LossyOffsets<O> {
             push_replaced(&mut offsets, &mut values, v, i32::MAX as usize)
         })?;
         if taken < n {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "dictionary of {n} values overflows 32-bit offsets once invalid UTF-8 is replaced"
             )));
         }
@@ -470,8 +470,7 @@ impl LossyViews {
             ..
         } = &mut *inner;
         let next = |buffers: &[Storage<u8>]| {
-            u32::try_from(buffers.len())
-                .map_err(|_| ParquetError::General("too many view buffers".to_string()))
+            u32::try_from(buffers.len()).map_err(|_| ParquetError::general("too many view buffers"))
         };
         let taken = each_value(values, n, |at, v| {
             reserve(views, 1)?;

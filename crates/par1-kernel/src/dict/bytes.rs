@@ -1091,9 +1091,7 @@ impl ByteDictionary {
     /// Page offsets are stored in 32 bits.
     fn ensure_page(&self, additional: usize) -> Result<()> {
         if self.page.len() + additional > u32::MAX as usize {
-            return Err(ParquetError::General(
-                "dictionary page larger than 4 GiB".to_string(),
-            ));
+            return Err(ParquetError::general("dictionary page larger than 4 GiB"));
         }
 
         Ok(())
@@ -1117,8 +1115,8 @@ impl ByteDictionary {
         }
 
         if needed > slots(bits) - slots(bits) / 16 {
-            return Err(ParquetError::General(
-                "too many distinct values for the dictionary".to_string(),
+            return Err(ParquetError::general(
+                "too many distinct values for the dictionary",
             ));
         }
 
@@ -1596,7 +1594,7 @@ fn view_value<'data>(view: u128, len: usize, buffers: &[&'data [u8]]) -> Result<
     offset
         .checked_add(len)
         .and_then(|end| buffers.get(index)?.get(offset..end))
-        .ok_or_else(|| ParquetError::General("invalid byte view".to_string()))
+        .ok_or_else(|| ParquetError::general("invalid byte view"))
 }
 
 #[cfg(test)]

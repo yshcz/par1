@@ -21,7 +21,7 @@ use crate::selection::{MaskSlice, WindowSelection};
 #[cold]
 #[inline(never)]
 fn invalid_layout() -> ParquetError {
-    ParquetError::General("column layout does not match compaction".into())
+    ParquetError::general("column layout does not match compaction")
 }
 
 fn single_run(sel: &WindowSelection) -> Option<std::ops::Range<usize>> {
@@ -220,7 +220,7 @@ pub(crate) fn compact_shared_column(
 #[cold]
 #[inline(never)]
 fn reserve_compact_err(error: std::collections::TryReserveError) -> ParquetError {
-    ParquetError::General(format!("cannot allocate compacted values: {error}"))
+    ParquetError::general_fmt(format_args!("cannot allocate compacted values: {error}"))
 }
 
 #[inline]

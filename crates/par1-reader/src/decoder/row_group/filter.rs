@@ -644,9 +644,7 @@ impl RowGroupDecoder {
                         col_indices,
                     } = &chain.bindings[*id]
                     else {
-                        return Err(ParquetError::General(
-                            "Batch filter binding mismatch".to_string(),
-                        ));
+                        return Err(ParquetError::general("Batch filter binding mismatch"));
                     };
                     if !win.sel.is_all()
                         && win.sel.selected_count().saturating_mul(2) <= win.sel.len()

@@ -5,7 +5,7 @@
 //! Every option struct keeps its fields private and exposes `new()`,
 //! consuming `with_*()` methods, and getters. Setters never panic; invalid
 //! values (such as a zero row limit or out-of-range Bloom filter FPP) are
-//! reported as [`ParquetError::InvalidInput`] by [`WriteOptions::validate`]
+//! reported as [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) by [`WriteOptions::validate`]
 //! and by writer / [`ColumnEncoder`](crate::ColumnEncoder) constructors.
 
 use std::collections::HashMap;
@@ -173,13 +173,13 @@ impl BloomFilterOptions {
     ///
     /// # Errors
     ///
-    /// Returns [`ParquetError::InvalidInput`] if `fpp` is not in `(0.0, 1.0)`.
+    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) if `fpp` is not in `(0.0, 1.0)`.
     pub fn validate(&self) -> Result<()> {
         let fpp = self.fpp();
         if fpp > 0.0 && fpp < 1.0 {
             Ok(())
         } else {
-            Err(ParquetError::InvalidInput(format!(
+            Err(ParquetError::invalid_input_fmt(format_args!(
                 "bloom filter fpp must be between 0.0 and 1.0 exclusive, got {fpp}"
             )))
         }
@@ -231,10 +231,10 @@ impl DeltaBinaryPackedOptions {
     ///
     /// # Errors
     ///
-    /// Returns [`ParquetError::InvalidInput`] if the layout is not permitted.
+    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) if the layout is not permitted.
     pub fn validate(&self) -> Result<()> {
         if self.block_size == 0 || !self.block_size.is_multiple_of(128) {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "delta binary packed block size must be a positive multiple of 128, got {}",
                 self.block_size
             )));
@@ -242,14 +242,14 @@ impl DeltaBinaryPackedOptions {
         if self.mini_blocks_per_block == 0
             || !self.block_size.is_multiple_of(self.mini_blocks_per_block)
         {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "delta binary packed mini block count must be a positive divisor of block size, got {} for block size {}",
                 self.mini_blocks_per_block, self.block_size
             )));
         }
         let mini_block_size = self.block_size / self.mini_blocks_per_block;
         if !mini_block_size.is_multiple_of(32) {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "delta binary packed mini block size must be a multiple of 32, got {mini_block_size}"
             )));
         }
@@ -450,7 +450,7 @@ impl ColumnOptions {
     ///
     /// # Errors
     ///
-    /// Returns [`ParquetError::InvalidInput`] for invalid encodings, zero row
+    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) for invalid encodings, zero row
     /// limits, invalid Bloom filter FPP, non-positive/non-finite v2 threshold,
     /// or invalid delta block geometry.
     pub fn validate(&self) -> Result<()> {
@@ -460,13 +460,13 @@ impl ColumnOptions {
                 Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
             )
         {
-            return Err(ParquetError::InvalidInput(
-                "dictionary encoding cannot be used as fallback encoding".to_string(),
+            return Err(ParquetError::invalid_input(
+                "dictionary encoding cannot be used as fallback encoding",
             ));
         }
         if self.data_page_rows == Some(0) {
-            return Err(ParquetError::InvalidInput(
-                "data_page_rows must be at least 1".to_string(),
+            return Err(ParquetError::invalid_input(
+                "data_page_rows must be at least 1",
             ));
         }
         if let Some(Some(bloom)) = self.bloom_filter {
@@ -475,7 +475,7 @@ impl ColumnOptions {
         if let Some(ratio) = self.page_v2_compression_ratio_threshold
             && !(ratio.is_finite() && ratio > 0.0)
         {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "page_v2_compression_ratio_threshold must be a positive finite number, got {ratio}"
             )));
         }
@@ -568,27 +568,27 @@ impl WriteOptions {
     ///
     /// # Errors
     ///
-    /// Returns [`ParquetError::InvalidInput`] if any configured limit or option
+    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) if any configured limit or option
     /// violates Parquet or writer invariants.
     pub fn validate(&self) -> Result<()> {
         if self.max_row_group_rows == Some(0) {
-            return Err(ParquetError::InvalidInput(
-                "max_row_group_rows must be at least 1 or None".to_string(),
+            return Err(ParquetError::invalid_input(
+                "max_row_group_rows must be at least 1 or None",
             ));
         }
         if self.max_row_group_bytes == Some(0) {
-            return Err(ParquetError::InvalidInput(
-                "max_row_group_bytes must be at least 1 or None".to_string(),
+            return Err(ParquetError::invalid_input(
+                "max_row_group_bytes must be at least 1 or None",
             ));
         }
         if self.column_index_truncate_length == Some(0) {
-            return Err(ParquetError::InvalidInput(
-                "column_index_truncate_length must be at least 1 or None".to_string(),
+            return Err(ParquetError::invalid_input(
+                "column_index_truncate_length must be at least 1 or None",
             ));
         }
         if self.statistics_truncate_length == Some(0) {
-            return Err(ParquetError::InvalidInput(
-                "statistics_truncate_length must be at least 1 or None".to_string(),
+            return Err(ParquetError::invalid_input(
+                "statistics_truncate_length must be at least 1 or None",
             ));
         }
         self.default_column.validate()?;
@@ -1173,7 +1173,10 @@ mod tests {
         ];
         for opts in bad_cases {
             assert!(
-                matches!(opts.validate(), Err(ParquetError::InvalidInput(_))),
+                matches!(
+                    (opts.validate()).as_ref().map_err(|e| e.kind()),
+                    Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
+                ),
                 "expected InvalidInput for {opts:?}"
             );
         }

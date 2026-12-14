@@ -107,7 +107,7 @@ impl DeltaByteArrayEncoder {
     /// Appends the values of `width` bytes each of `values`.
     pub fn put_fixed(&mut self, out: &mut Vec<u8>, values: &[u8], width: usize) -> Result<()> {
         if width == 0 || width > i32::MAX as usize || !values.len().is_multiple_of(width) {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "invalid fixed-length byte array values: {} bytes of width {width}",
                 values.len()
             )));
@@ -135,8 +135,8 @@ impl DeltaByteArrayEncoder {
         if spans.data_len() > i32::MAX as usize
             && spans.iter().any(|(s, e)| e - s > i32::MAX as usize)
         {
-            return Err(ParquetError::General(
-                "byte array value longer than i32::MAX bytes".to_string(),
+            return Err(ParquetError::general(
+                "byte array value longer than i32::MAX bytes",
             ));
         }
 
@@ -186,8 +186,8 @@ impl DeltaByteArrayEncoder {
         let mut k = 0;
         for value in values {
             if value.len() > i32::MAX as usize {
-                return Err(ParquetError::General(
-                    "byte array value longer than i32::MAX bytes".to_string(),
+                return Err(ParquetError::general(
+                    "byte array value longer than i32::MAX bytes",
                 ));
             }
 

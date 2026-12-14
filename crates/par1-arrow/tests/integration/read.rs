@@ -796,7 +796,10 @@ fn simple_file_with(rows: usize, row_group_rows: usize, dictionary: bool) -> Byt
 
 fn nyi_message(metadata: PreparedMetadata, options: ReadOptions) -> String {
     match FileDecoder::try_new(metadata, options) {
-        Err(ParquetError::NYI(m)) => m,
+        Err(e) => match e.into_kind() {
+            par1_arrow::reader::ParquetErrorKind::NYI(m) => m.into_owned(),
+            other => panic!("not NYI: {other:?}"),
+        },
         other => panic!("not NYI: {other:?}"),
     }
 }
@@ -850,7 +853,13 @@ fn settings_not_built_yet_are_nyi() {
         ]),
     ] {
         let e = FileDecoder::try_new(meta.clone(), options).unwrap_err();
-        assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
+        assert!(
+            matches!(
+                e.kind(),
+                par1_arrow::reader::ParquetErrorKind::InvalidInput(_)
+            ),
+            "{e}"
+        );
     }
 }
 
@@ -1603,7 +1612,9 @@ fn failed_and_declined_requests_end_the_read() {
         let e = decoder.poll_batch().unwrap_err();
         match decline {
             true => assert!(e.to_string().contains("declined"), "{e}"),
-            false => assert!(matches!(&e, ParquetError::Io(e) if e.to_string() == "disk on fire")),
+            false => assert!(
+                matches!(e.kind(), par1_arrow::reader::ParquetErrorKind::Io(e) if e.to_string() == "disk on fire")
+            ),
         }
         assert!(decoder.poll_batch().is_err());
         assert!(decoder.poll_row_group().is_err());
@@ -1722,7 +1733,13 @@ fn the_reader_yields_an_error_once() {
     let file = simple_file(5000, 1000);
     let mut reader = ParquetReader::open(Failing(file)).unwrap();
     let first = reader.next().unwrap();
-    assert!(matches!(first, Err(ParquetError::Io(_))), "{first:?}");
+    assert!(
+        matches!(
+            (first).as_ref().map_err(|e| e.kind()),
+            Err(par1_arrow::reader::ParquetErrorKind::Io(_))
+        ),
+        "{first:?}"
+    );
     assert!(reader.next().is_none());
     let _: Failing = reader.into_inner();
 }

@@ -30,7 +30,7 @@ impl LeafColumn {
     /// Splits `array`, a column of `field`, into its Parquet leaf columns, in
     /// schema order.
     ///
-    /// Returns [`ParquetError::NYI`] for types this writer cannot encode yet.
+    /// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for types this writer cannot encode yet.
     /// Nulls in a non-nullable `field`, or in a non-nullable field nested in
     /// it at a position that is written, are reported when the leaf is
     /// written.
@@ -100,7 +100,7 @@ impl LeafColumn {
 
 /// Returns an incompatible-type error for `array` given `field`.
 pub fn incompatible(field: &Field, array: &DataType) -> ParquetError {
-    ParquetError::InvalidInput(format!(
+    ParquetError::invalid_input_fmt(format_args!(
         "Incompatible type. Field '{}' has type {}, array has type {array}",
         field.name(),
         logical_type(field.data_type()),

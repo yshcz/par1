@@ -1099,7 +1099,7 @@ fn unpack_vec<const MAX: bool>(
     out: &mut Vec<u32>,
 ) -> Result<u32> {
     if bit_width > 32 {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "invalid bit width {bit_width}"
         )));
     }
@@ -1109,7 +1109,7 @@ fn unpack_vec<const MAX: bool>(
         .and_then(|end| packed_len(end, bit_width));
 
     if end.is_none_or(|end| end > slice.len()) {
-        return Err(ParquetError::EOF(format!(
+        return Err(ParquetError::eof_fmt(format_args!(
             "{n} bit-packed values from {offset} of {bit_width} bits overrun {} bytes",
             slice.len()
         )));

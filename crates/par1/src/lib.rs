@@ -75,14 +75,14 @@
 //! directly and decode each [`RowGroupDecoder`] on demand.
 //!
 //! The reader supports filter pushdown and row-group and page pruning.
-//! Virtual columns return [`ParquetError::NYI`] when configured; unsupported
+//! Virtual columns return [`ParquetErrorKind::NYI`] when configured; unsupported
 //! encodings such as `ALP` return it when decoded.
 //!
 //! # Unsupported input
 //!
 //! A column type or a writer option that is not implemented yet makes
 //! [`ParquetWriter::try_new`] / [`AsyncParquetWriter::try_new`] and
-//! [`ColumnEncoder::try_new`] return [`ParquetError::NYI`].
+//! [`ColumnEncoder::try_new`] return [`ParquetErrorKind::NYI`].
 //!
 //! # Modules
 //!
@@ -134,7 +134,7 @@
 
 pub use par1_compress as compress;
 pub use par1_format as format;
-pub use par1_format::errors::{ParquetError, Result};
+pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 pub use par1_ir as ir;
 pub use par1_kernel as kernel;
 #[cfg(feature = "reader")]

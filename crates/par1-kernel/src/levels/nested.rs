@@ -183,7 +183,9 @@ impl<'a> RepDecoder<'a> {
                     let k = (max - skip.levels).min(SKIP_BLOCK);
                     let saved = decoder.clone();
                     let Some(run) = decoder.next_run(k)? else {
-                        return Err(ParquetError::EOF(format!("expected {k} repetition levels")));
+                        return Err(ParquetError::eof_fmt(format_args!(
+                            "expected {k} repetition levels"
+                        )));
                     };
                     let len = match run {
                         Run::BitPacked { data, offset, len } => {
@@ -261,7 +263,9 @@ impl<'a> RepDecoder<'a> {
 
 #[cold]
 fn level_error(level: u32, max: u8) -> ParquetError {
-    ParquetError::General(format!("level {level} exceeds the maximum level {max}"))
+    ParquetError::general_fmt(format_args!(
+        "level {level} exceeds the maximum level {max}"
+    ))
 }
 
 /// Bit index (`0..64`) of the `n`-th set bit (0-indexed) in `mask`.
@@ -300,7 +304,7 @@ fn skip_rows_bw1_impl<const BMI2: bool>(
     while skip.levels < max {
         let want = max - skip.levels;
         let Some(run) = decoder.peek_run(want)? else {
-            return Err(ParquetError::EOF(format!(
+            return Err(ParquetError::eof_fmt(format_args!(
                 "expected {want} repetition levels"
             )));
         };
@@ -446,7 +450,7 @@ fn skip_rows_bw2_impl<const BMI2: bool>(
     while skip.levels < max {
         let want = max - skip.levels;
         let Some(run) = decoder.peek_run(want)? else {
-            return Err(ParquetError::EOF(format!(
+            return Err(ParquetError::eof_fmt(format_args!(
                 "expected {want} repetition levels"
             )));
         };
@@ -656,7 +660,7 @@ pub fn find_row_start(rep: &[u8], k: usize) -> core::result::Result<usize, usize
 
 #[cold]
 fn length_error(def: usize, rep: usize) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "{def} definition levels for {rep} repetition levels"
     ))
 }
@@ -819,7 +823,7 @@ fn check_nesting_slow(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8) ->
     for (i, (&d, &r)) in def.iter().zip(rep).enumerate() {
         let n = need[usize::from(r)];
         if u16::from(d.min(prev)) < n {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "level {i} (definition {d}, repetition {r}, after definition {prev}) does not fit \
                  the lists above the column"
             )));
@@ -972,7 +976,7 @@ impl SlotLevels<'_> {
     fn len(&self) -> Result<usize> {
         for levels in [self.def, self.rep].into_iter().flatten() {
             if levels.len() != self.len {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "{} levels where {} are expected",
                     levels.len(),
                     self.len
@@ -1315,13 +1319,13 @@ pub fn list_offsets<O: Offset>(
         .last()
         .filter(|&&o| O::from_usize(o.as_usize()) == Some(o))
         .map(|o| o.as_usize())
-        .ok_or_else(|| ParquetError::General("list offsets without a start".to_string()))?;
+        .ok_or_else(|| ParquetError::general("list offsets without a start"))?;
     if base
         .checked_add(rep.len())
         .and_then(O::from_usize)
         .is_none()
     {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "{} levels after offset {base} overflow {}-bit list offsets",
             rep.len(),
             8 * size_of::<O>()
@@ -1387,7 +1391,7 @@ pub fn list_offsets<O: Offset>(
         if let (Some(v), Some(bits)) = (validity, bits) {
             v.truncate(bits);
         }
-        return Err(ParquetError::General("list starts miscounted".to_string()));
+        return Err(ParquetError::general("list starts miscounted"));
     }
     if let Some(first) = window.first_mut() {
         first.write(O::usize_as(base));

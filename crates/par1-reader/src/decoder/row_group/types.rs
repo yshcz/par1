@@ -176,7 +176,7 @@ impl FilterChain {
                 col_idx,
                 struct_path,
             } => Ok((*col_idx, struct_path)),
-            FilterBinding::Batch { .. } => Err(ParquetError::General(format!(
+            FilterBinding::Batch { .. } => Err(ParquetError::general_fmt(format_args!(
                 "Filter {id} reads one column but is bound to several"
             ))),
         }

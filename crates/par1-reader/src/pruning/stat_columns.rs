@@ -164,7 +164,7 @@ fn view_bytes<'a>(
 }
 
 fn size_error() -> ParquetError {
-    ParquetError::General("Column statistics exceed the output type's byte limits".into())
+    ParquetError::general("Column statistics exceed the output type's byte limits")
 }
 
 #[cfg(test)]

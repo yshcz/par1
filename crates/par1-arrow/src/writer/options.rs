@@ -54,7 +54,7 @@ impl WriteOptions {
     ///
     /// # Errors
     ///
-    /// Returns [`ParquetError::InvalidInput`](par1_writer::ParquetError::InvalidInput)
+    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
     /// for invalid options.
     pub fn validate(&self) -> Result<()> {
         self.native.validate()

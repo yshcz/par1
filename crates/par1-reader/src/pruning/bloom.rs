@@ -58,7 +58,7 @@ pub(crate) fn check_bloom_filter_impl(
     value: &ScalarValue,
     descr: &ColumnDescriptor,
 ) -> Result<bool> {
-    let invalid = |msg: String| ParquetError::InvalidInput(msg);
+    let invalid = |msg: String| ParquetError::invalid_input(msg);
     let unsigned = descr.sort_order() == SortOrder::UNSIGNED && !is_decimal_column(descr);
 
     match descr.physical_type() {
@@ -180,13 +180,13 @@ fn scalar_int<T: TryFrom<i128>>(value: &ScalarValue, what: &str) -> Result<T> {
         ScalarValue::Int64(v) => i128::from(v),
         ScalarValue::Int128(v) => v,
         _ => {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "Scalar {value:?} does not match {what} column"
             )));
         }
     };
     T::try_from(wide).map_err(|_| {
-        ParquetError::InvalidInput(format!("Scalar {value:?} out of range for {what}"))
+        ParquetError::invalid_input_fmt(format_args!("Scalar {value:?} out of range for {what}"))
     })
 }
 

@@ -127,11 +127,11 @@ pub fn delta_binary_packed_options_from_parquet(
     Ok(opts)
 }
 
-/// Returns [`ParquetError::NYI`] for settings of `props` that par1 does
+/// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for settings of `props` that par1 does
 /// not implement.
 fn check_supported(props: &pq::WriterProperties) -> Result<()> {
     let nyi = |what: &str| {
-        Err(ParquetError::NYI(format!(
+        Err(ParquetError::nyi_fmt(format_args!(
             "par1 does not support {what} yet"
         )))
     };
@@ -157,7 +157,7 @@ fn check_supported(props: &pq::WriterProperties) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`ParquetError::NYI`] for content-defined chunking and encryption
+/// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for content-defined chunking and encryption
 /// settings; `write_batch_size` is dropped.
 pub fn write_options_from_parquet(
     props: &pq::WriterProperties,

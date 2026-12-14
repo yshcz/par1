@@ -310,7 +310,7 @@ impl DictKeyPred<'_> {
 #[cold]
 #[inline(never)]
 fn key_oob(key: u32, dict_len: usize) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "dictionary index {key} out of bounds for dictionary of length {dict_len}"
     ))
 }
@@ -318,7 +318,7 @@ fn key_oob(key: u32, dict_len: usize) -> ParquetError {
 #[cold]
 #[inline(never)]
 fn short_bitpack(bit_width: u8, need: usize, have: usize) -> ParquetError {
-    ParquetError::EOF(format!(
+    ParquetError::eof_fmt(format_args!(
         "bit-packed dictionary run of width {bit_width} needs {need} bytes, got {have}"
     ))
 }
@@ -1234,15 +1234,15 @@ pub fn match_bitpacked_keys(
         return Ok(());
     }
     if bit_width > 32 {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "dictionary bit width {bit_width} exceeds 32"
         )));
     }
     let end_idx = offset
         .checked_add(len)
-        .ok_or_else(|| ParquetError::EOF("bit-packed dictionary run index overflow".into()))?;
+        .ok_or_else(|| ParquetError::eof("bit-packed dictionary run index overflow"))?;
     let need_bytes = packed_len(end_idx, bit_width)
-        .ok_or_else(|| ParquetError::EOF("bit-packed dictionary run byte overflow".into()))?;
+        .ok_or_else(|| ParquetError::eof("bit-packed dictionary run byte overflow"))?;
     if need_bytes > slice.len() {
         return Err(short_bitpack(bit_width, need_bytes, slice.len()));
     }

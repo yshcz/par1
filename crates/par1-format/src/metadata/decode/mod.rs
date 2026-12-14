@@ -173,9 +173,9 @@ impl DecodeError {
         // here, where the input is always the whole footer or index, and EOF
         // in the page header reader, which may be given a prefix.
         match self.kind {
-            ErrorKind::Thrift(ThriftError::Eof) => ParquetError::EOF(message),
-            ErrorKind::Nyi(_) => ParquetError::NYI(message),
-            _ => ParquetError::General(message),
+            ErrorKind::Thrift(ThriftError::Eof) => ParquetError::eof(message),
+            ErrorKind::Nyi(_) => ParquetError::nyi(message),
+            _ => ParquetError::general(message),
         }
     }
 }

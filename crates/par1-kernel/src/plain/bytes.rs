@@ -22,8 +22,8 @@ pub fn check_array_offsets<O: Offset>(
     nulls: Option<Mask<'_>>,
 ) -> Result<()> {
     if nulls.is_some_and(|mask| mask.len() != offsets.len().saturating_sub(1)) {
-        return Err(ParquetError::InvalidInput(
-            "validity length does not match byte array offsets".to_string(),
+        return Err(ParquetError::invalid_input(
+            "validity length does not match byte array offsets",
         ));
     }
     let range = check_offset_range(offsets, data)?;
@@ -43,9 +43,7 @@ fn check_offset_range<O: Offset>(offsets: &[O], data: &[u8]) -> Result<(usize, u
         .fold(true, |ok, w| ok & (w[0].as_usize() <= w[1].as_usize()));
 
     if !sorted || first > last || last > data.len() {
-        return Err(ParquetError::General(
-            "invalid byte array offsets".to_string(),
-        ));
+        return Err(ParquetError::general("invalid byte array offsets"));
     }
 
     Ok((first, last))
@@ -66,8 +64,8 @@ fn check_value_lengths<O: Offset>(
             .any(|(i, w)| w[1].as_usize() - w[0].as_usize() > u32::MAX as usize && is_valid(i));
 
         if too_long {
-            return Err(ParquetError::General(
-                "byte array value longer than u32::MAX bytes".to_string(),
+            return Err(ParquetError::general(
+                "byte array value longer than u32::MAX bytes",
             ));
         }
     }
@@ -83,9 +81,7 @@ pub fn check_pairs(pairs: &[[u32; 2]], data: &[u8]) -> Result<()> {
         .fold(true, |ok, &[s, e]| ok & (s <= e) & (e as usize <= len));
 
     if !valid {
-        return Err(ParquetError::General(
-            "invalid byte array value ranges".to_string(),
-        ));
+        return Err(ParquetError::general("invalid byte array value ranges"));
     }
 
     Ok(())

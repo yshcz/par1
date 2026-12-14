@@ -333,7 +333,10 @@ fn malformed_structure_is_an_error() {
     let row_group = fields_of(&mut items_of(get(&mut tree, 4))[0]);
     let chunk = fields_of(&mut items_of(get(row_group, 1))[0]);
     chunk.push((8, V::Struct(Vec::new())));
-    assert!(matches!(decode_tree(&tree), Err(ParquetError::NYI(_))));
+    assert!(matches!(
+        (decode_tree(&tree)).as_ref().map_err(|e| e.kind()),
+        Err(crate::errors::ParquetErrorKind::NYI(_))
+    ));
 
     // A root that claims more children than there are elements.
     let (_, mut tree) = small_tree();
@@ -412,7 +415,10 @@ fn page_index_quirks_and_errors() {
         .set_column_index_offset(Some(100));
     let mut md = ParquetMetaData::new(metadata.clone(), row_groups.clone().into());
     let err = decode_page_indexes(&mut md, &bytes, 101).unwrap_err();
-    assert!(matches!(err, ParquetError::EOF(_)), "{err}");
+    assert!(
+        matches!(err.kind(), crate::errors::ParquetErrorKind::EOF(_)),
+        "{err}"
+    );
     row_groups[0]
         .column_mut(2)
         .set_column_index_length(Some(bytes.len() as i32));
@@ -441,8 +447,10 @@ fn footer_location_checks() {
     assert_eq!(location.metadata_offset(), 4);
 
     assert!(matches!(
-        locate_footer(&file[..7], len),
-        Err(ParquetError::EOF(_))
+        (locate_footer(&file[..7], len))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(crate::errors::ParquetErrorKind::EOF(_))
     ));
     assert!(
         locate_footer(&file, len - 1).is_err(),
@@ -453,8 +461,8 @@ fn footer_location_checks() {
     assert!(locate_footer(&bad, len).is_err());
     bad[len as usize - 1] = b'E';
     assert!(matches!(
-        locate_footer(&bad, len),
-        Err(ParquetError::NYI(_))
+        (locate_footer(&bad, len)).as_ref().map_err(|e| e.kind()),
+        Err(crate::errors::ParquetErrorKind::NYI(_))
     ));
     let mut long = file.clone();
     long[24..28].copy_from_slice(&21u32.to_le_bytes());
@@ -465,8 +473,10 @@ fn footer_location_checks() {
     long[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(locate_footer(&long, len).is_err());
     assert!(matches!(
-        decode_footer(&long, &MetadataOptions::new()),
-        Err(ParquetError::EOF(_))
+        (decode_footer(&long, &MetadataOptions::new()))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(crate::errors::ParquetErrorKind::EOF(_))
     ));
 }
 

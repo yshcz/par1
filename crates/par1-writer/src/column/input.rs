@@ -8,7 +8,9 @@ use par1_ir::column::{ColumnData, Scalar, Values};
 use par1_ir::{IrColumn, Mask};
 
 pub(crate) fn invalid(expected: &str) -> ParquetError {
-    ParquetError::InvalidInput(format!("Incompatible column storage: expected {expected}"))
+    ParquetError::invalid_input_fmt(format_args!(
+        "Incompatible column storage: expected {expected}"
+    ))
 }
 
 pub(crate) fn validity(input: &IrColumn) -> Option<Mask<'_>> {

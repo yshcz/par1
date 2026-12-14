@@ -574,8 +574,8 @@ impl FileDecoder {
     pub(super) fn step_filter_first_handoff(&mut self) -> Result<PollDecode<RowGroupDecoder>> {
         let row_range = {
             let Some(LoadingRowGroup::FilterFirst(ff)) = &mut self.head else {
-                return Err(ParquetError::General(
-                    "Missing FilterFirst stage for handoff".to_string(),
+                return Err(ParquetError::general(
+                    "Missing FilterFirst stage for handoff",
                 ));
             };
             match std::mem::replace(&mut ff.phase, FilterFirstPhase::Idle) {
@@ -591,8 +591,8 @@ impl FileDecoder {
 
         let ready = {
             let Some(LoadingRowGroup::FilterFirst(ff)) = &self.head else {
-                return Err(ParquetError::General(
-                    "Missing FilterFirst stage for handoff".to_string(),
+                return Err(ParquetError::general(
+                    "Missing FilterFirst stage for handoff",
                 ));
             };
             ff.leaves
@@ -611,8 +611,8 @@ impl FileDecoder {
         }
 
         let Some(LoadingRowGroup::FilterFirst(mut ff)) = self.head.take() else {
-            return Err(ParquetError::General(
-                "Missing FilterFirst stage for handoff".to_string(),
+            return Err(ParquetError::general(
+                "Missing FilterFirst stage for handoff",
             ));
         };
         for leaf in &mut ff.leaves {

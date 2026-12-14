@@ -1226,7 +1226,7 @@ impl NestedLeaf {
                     self.cursor_row
                 };
                 if loc.first_row_index != expected {
-                    return Err(ParquetError::General(format!(
+                    return Err(ParquetError::general_fmt(format_args!(
                         "sparse page {} starts at row {}, expected row {expected}",
                         loc.page_ordinal, loc.first_row_index
                     )));
@@ -1461,8 +1461,8 @@ impl NestedLeaf {
                 self.loaded.pop_front();
             }
             let Some(page) = self.loaded.front_mut().filter(|p| p.buffered > 0) else {
-                return Err(ParquetError::General(
-                    "levels ahead of a leaf column without their page".to_string(),
+                return Err(ParquetError::general(
+                    "levels ahead of a leaf column without their page",
                 ));
             };
             let t = page.buffered.min(end - at);
@@ -2215,8 +2215,8 @@ impl NestedLeaf {
                     loaded.pop_front();
                 }
                 let Some(page) = loaded.front_mut().filter(|p| p.buffered > 0) else {
-                    return Err(ParquetError::General(
-                        "levels ahead of a leaf column without their page".to_string(),
+                    return Err(ParquetError::general(
+                        "levels ahead of a leaf column without their page",
                     ));
                 };
                 let t = page.buffered.min(end_idx - at);
@@ -4037,28 +4037,26 @@ fn take_values(
 /// The error of a column chunk whose first level continues a row.
 #[cold]
 fn not_a_row_start(rep: u8) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "the first level of a column chunk has repetition level {rep}, not 0: it starts no row"
     ))
 }
 
 #[cold]
 fn estimate_overflow() -> ParquetError {
-    ParquetError::General(
-        "the estimated bytes of the levels of a column chunk overflow".to_string(),
-    )
+    ParquetError::general("the estimated bytes of the levels of a column chunk overflow")
 }
 
 #[cold]
 fn too_many_rows(rows: u64) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "a column chunk holds more rows than the {rows} of its row group"
     ))
 }
 
 #[cold]
 fn row_too_large_leaf(bytes: u64, max_row: u64) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "A nested row holds an estimated {bytes} bytes or more of nested levels and values, past \
          the limit of {max_row} bytes on one row"
     ))
@@ -4066,7 +4064,7 @@ fn row_too_large_leaf(bytes: u64, max_row: u64) -> ParquetError {
 
 #[cold]
 fn too_large(slots: usize) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "the {slots} values of a read of a nested column overflow its array; read with a smaller \
          batch size"
     ))
@@ -4411,7 +4409,7 @@ impl NestedLeafDecoder {
             || shape.slot_def() > shape.max_def
             || !shape.costs_fit()
         {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "column {} has the levels {levels:?}, not those of its field",
                 column.path().parts().join(".")
             )));
@@ -4442,7 +4440,7 @@ impl NestedLeafDecoder {
             || shape.slot_def() > shape.max_def
             || !shape.costs_fit()
         {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "column {} has the levels {levels:?}, not those of its field",
                 column.path().parts().join(".")
             )));
@@ -4459,8 +4457,8 @@ impl NestedLeafDecoder {
     /// Runs `f` on the inner reader, unless the reader is spent.
     fn guard<T>(&mut self, f: impl FnOnce(&mut dyn NestedLeafDecode) -> Result<T>) -> Result<T> {
         if self.spent {
-            return Err(ParquetError::General(
-                "leaf column reader used after an error".to_string(),
+            return Err(ParquetError::general(
+                "leaf column reader used after an error",
             ));
         }
         self.spent = true;

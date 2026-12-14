@@ -24,7 +24,7 @@ impl Layer {
             Self::List(offsets) => offsets.get(slot)?,
             Self::Fixed(size) => slot.checked_mul(*size),
         }
-        .ok_or(IrError::Invalid("list slot does not have a child offset"))
+        .ok_or_else(|| IrError::invalid("list slot does not have a child offset"))
     }
 
     /// Child slot at parent boundary `slot`.
@@ -70,7 +70,7 @@ impl Levels {
         base: usize,
     ) -> Result<Self> {
         if max_def > MAX_LEVEL || max_rep > MAX_LEVEL || def.iter().any(|&v| v > max_def) {
-            return Err(IrError::Invalid(
+            return Err(IrError::invalid(
                 "definition or repetition level exceeds maximum",
             ));
         }
@@ -88,7 +88,7 @@ impl Levels {
             }
         };
         if !valid_rows {
-            return Err(IrError::Invalid("level entries do not match the row count"));
+            return Err(IrError::invalid("level entries do not match the row count"));
         }
         let (mut first, mut last) = (0, rows);
         for layer in &layers {
@@ -100,7 +100,7 @@ impl Levels {
                 Layer::Fixed(_) => true,
             };
             if !ordered {
-                return Err(IrError::Invalid(
+                return Err(IrError::invalid(
                     "list offsets must be nonnegative and monotone",
                 ));
             }
@@ -108,7 +108,7 @@ impl Levels {
             last = layer.try_map(last)?;
         }
         if first != base || last < base {
-            return Err(IrError::Invalid("incorrect base for leaf slot mapping"));
+            return Err(IrError::invalid("incorrect base for leaf slot mapping"));
         }
         Ok(Self {
             def,

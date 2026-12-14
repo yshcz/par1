@@ -2637,7 +2637,10 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
     .collect::<Result<Vec<_>>>()
     .unwrap_err();
     assert!(
-        matches!(err, ParquetError::ChecksumMismatch { .. }),
+        matches!(
+            err.kind(),
+            par1_arrow::reader::ParquetErrorKind::ChecksumMismatch { .. }
+        ),
         "expected ChecksumMismatch when dictionary_pages=false, got {err:?}"
     );
 

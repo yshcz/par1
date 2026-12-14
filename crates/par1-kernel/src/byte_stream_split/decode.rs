@@ -63,7 +63,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     /// (at least 1) bytes, whose length must be a multiple of `width`.
     pub fn try_new(data: &'a [u8], width: usize) -> Result<Self> {
         if width == 0 || !data.len().is_multiple_of(width) {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "BYTE_STREAM_SPLIT section of {} bytes is not of values of {width} bytes",
                 data.len()
             )));
@@ -93,7 +93,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
 
     fn check_count(&self, n: usize) -> Result<()> {
         if n > self.len() {
-            return Err(ParquetError::EOF(format!(
+            return Err(ParquetError::eof_fmt(format_args!(
                 "{n} BYTE_STREAM_SPLIT values requested of the {} left",
                 self.len()
             )));
@@ -103,7 +103,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
 
     fn check_width(&self, width: usize) -> Result<()> {
         if width != self.width {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "BYTE_STREAM_SPLIT values of {} bytes read as values of {width} bytes",
                 self.width
             )));

@@ -1031,7 +1031,7 @@ impl FlatLeaf {
             retain_cursor,
         )?;
         if consumed == 0 && total > 0 {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "column chunk read no row of the {} it has left",
                 self.rows_left
             )));

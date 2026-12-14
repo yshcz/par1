@@ -211,7 +211,7 @@ fn stats_max_len(stats: Option<&PageStatistics<'_>>) -> usize {
 
 fn to_i32(what: &str, v: impl TryInto<i32> + Copy + std::fmt::Display) -> Result<i32> {
     v.try_into()
-        .map_err(|_| ParquetError::General(format!("Page {what} overflow: {v}")))
+        .map_err(|_| ParquetError::general_fmt(format_args!("Page {what} overflow: {v}")))
 }
 
 /// The fields every page header starts with.

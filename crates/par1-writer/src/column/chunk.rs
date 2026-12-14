@@ -101,7 +101,7 @@ impl EncodedChunk {
     pub fn take_close(&mut self) -> Result<ColumnCloseResult> {
         self.close
             .take()
-            .ok_or_else(|| ParquetError::General("column chunk already appended".to_string()))
+            .ok_or_else(|| ParquetError::general("column chunk already appended"))
     }
 
     /// The dictionary page buffer and the data pages.

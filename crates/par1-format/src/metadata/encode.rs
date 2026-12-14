@@ -20,7 +20,7 @@ pub fn encode_statistics(w: &mut StructEncoder<'_>, stats: &Statistics) {
 }
 
 fn general(message: String) -> ParquetError {
-    ParquetError::General(message)
+    ParquetError::general(message)
 }
 
 /// `len` if a Thrift list of `len` elements can hold it.

@@ -85,7 +85,7 @@ impl StreamBuf {
         let total = prefix
             .len()
             .checked_add(values_len)
-            .ok_or_else(|| ParquetError::General("stream buffer length overflow".to_string()))?;
+            .ok_or_else(|| ParquetError::general("stream buffer length overflow"))?;
         let wholly_init = if total <= buf.capacity() {
             if buf.len() >= total {
                 buf[..prefix.len()].copy_from_slice(prefix);
@@ -165,13 +165,13 @@ impl StreamBuf {
     /// taken.
     pub fn take_vec(&mut self) -> Result<(Vec<u8>, usize)> {
         if self.failed {
-            return Err(ParquetError::General(
-                "cannot seal a stream buffer after a decompression error".to_string(),
+            return Err(ParquetError::general(
+                "cannot seal a stream buffer after a decompression error",
             ));
         }
         if self.taken {
-            return Err(ParquetError::General(
-                "stream buffer has already been taken".to_string(),
+            return Err(ParquetError::general(
+                "stream buffer has already been taken",
             ));
         }
         let len = self.avail_len;
@@ -358,7 +358,7 @@ impl Decompressor {
         verify_checksums: bool,
     ) -> Result<StreamState> {
         if !self.supports_streaming() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Codec {} does not support streaming decompression",
                 self.codec
             )));

@@ -581,7 +581,7 @@ impl ValueEncoder for FlbaEncoder {
             let width = fsb_width(array)?;
 
             if width != self.config.width {
-                return Err(ParquetError::InvalidInput(format!(
+                return Err(ParquetError::invalid_input_fmt(format_args!(
                     "Incompatible type: column expects values of {} bytes, got {width}",
                     self.config.width
                 )));

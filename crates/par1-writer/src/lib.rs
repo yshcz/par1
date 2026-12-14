@@ -79,7 +79,7 @@ pub use writer::{
 
 // The types of the format that the writer's API takes and returns, so that a
 // user need not name `par1_format`.
-pub use par1_format::errors::{ParquetError, Result};
+pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 pub use par1_format::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData, SortingColumn};
 pub use par1_format::schema::{ColumnDescriptor, ColumnPath, SchemaDescriptor};
 pub use par1_format::types::{

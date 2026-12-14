@@ -19,7 +19,7 @@ fn scalar_as_f64(s: &ScalarValue) -> Result<f64> {
         ScalarValue::Float32(v) => Ok(f64::from(*v)),
         ScalarValue::Float64(v) => Ok(*v),
         ScalarValue::Bytes(b) if b.len() == 2 => Ok(F16::from_le_bytes([b[0], b[1]]).to_f64()),
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "Cannot compare floating-point column against scalar {other:?}"
         ))),
     }

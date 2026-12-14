@@ -507,8 +507,6 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
 fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     use std::io;
 
-    use par1_format::errors::ParquetError;
-
     use super::PollDecode;
     use crate::FileDecoder;
     use crate::io::IoIntent;
@@ -567,12 +565,12 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     let mut reqs = Vec::new();
     dec_req.drain_requests(&mut reqs);
     assert!(matches!(
-        dec_req.decline(reqs[0].id),
-        Err(ParquetError::InvalidInput(_))
+        (dec_req.decline(reqs[0].id)).as_ref().map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
     assert!(matches!(
-        dec_req.poll_row_group(),
-        Err(ParquetError::InvalidInput(_))
+        (dec_req.poll_row_group()).as_ref().map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
 
     // 3. Failed Required still fails the next poll with `ParquetError::Io`.
@@ -585,8 +583,8 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     fail_req.drain_requests(&mut reqs);
     fail_req.fail(reqs[0].id, io::Error::other("disk read error"));
     assert!(matches!(
-        fail_req.poll_row_group(),
-        Err(ParquetError::Io(_))
+        (fail_req.poll_row_group()).as_ref().map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::Io(_))
     ));
 }
 

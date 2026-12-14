@@ -423,14 +423,14 @@ fn resolve_from_stream(
 
 #[cold]
 fn truncated_dict(entry: usize, dict_len: usize, bytes: usize) -> ParquetError {
-    ParquetError::EOF(format!(
+    ParquetError::eof_fmt(format_args!(
         "PLAIN byte-array dictionary page ended at entry {entry} of {dict_len} ({bytes} bytes)"
     ))
 }
 
 #[cold]
 fn key_out_of_range(key: u32, dict_len: usize) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "dictionary index {key} out of range for dictionary of {dict_len} entries"
     ))
 }
@@ -458,7 +458,7 @@ pub(super) fn resolve_sparse_dict_views(
 
     let dict_len = dict_header.num_values as usize;
     if u32::try_from(keys.len()).is_err() {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "sparse dictionary batch of {} keys overflows u32",
             keys.len()
         )));
@@ -898,8 +898,10 @@ mod tests {
         );
         let mut v_eof = Views::new(true);
         assert!(matches!(
-            v_eof.resolve_sparse_dict(&mut pages, &hdr, &[50], 1, None, None),
-            Err(ParquetError::EOF(_))
+            (v_eof.resolve_sparse_dict(&mut pages, &hdr, &[50], 1, None, None))
+                .as_ref()
+                .map_err(|e| e.kind()),
+            Err(par1_format::errors::ParquetErrorKind::EOF(_))
         ));
     }
 
@@ -1479,7 +1481,7 @@ mod tests {
                 .resolve_sparse_dict(&mut pages, &hdr, &[target_key], 1, None, None)
                 .unwrap_err();
             assert!(
-                matches!(err, ParquetError::EOF(_)),
+                matches!(err.kind(), par1_format::errors::ParquetErrorKind::EOF(_)),
                 "UNCOMPRESSED cut={cut} target={target_key} got {err:?}"
             );
 
@@ -1499,7 +1501,7 @@ mod tests {
                 .resolve_sparse_dict(&mut pages, &hdr, &[target_key], 1, None, None)
                 .unwrap_err();
             assert!(
-                matches!(err, ParquetError::EOF(_)),
+                matches!(err.kind(), par1_format::errors::ParquetErrorKind::EOF(_)),
                 "ZSTD cut={cut} target={target_key} got {err:?}"
             );
         }

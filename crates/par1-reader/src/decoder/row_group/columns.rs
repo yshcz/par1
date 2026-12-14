@@ -52,7 +52,7 @@ impl RowGroupDecoder {
     ) -> Result<ColumnDecoder> {
         let get_chunk = |leaf: usize| -> Result<&LeafChunk> {
             chunks.get(&leaf).ok_or_else(|| {
-                ParquetError::General(format!(
+                ParquetError::general_fmt(format_args!(
                     "The row group decoder has no chunk of {} (leaf {leaf})",
                     column.name()
                 ))
@@ -60,7 +60,7 @@ impl RowGroupDecoder {
         };
         let Some(field) = &column.nested else {
             let Some(leaf) = column.leaves.first() else {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "{} has no leaf",
                     column.name()
                 )));
@@ -305,8 +305,8 @@ impl RowGroupDecoder {
                 self.open_column_decoder(&self.columns[c], &open.staged_chunks, &open.budget)?
             }
             None => {
-                return Err(ParquetError::General(
-                    "The row group decoder has no open columns".to_string(),
+                return Err(ParquetError::general(
+                    "The row group decoder has no open columns",
                 ));
             }
         };
@@ -334,8 +334,8 @@ impl RowGroupDecoder {
     pub(super) fn open_and_flush_column(&mut self, c: usize) -> Result<()> {
         self.ensure_column_open(c)?;
         let Some(open) = self.stage.as_open_mut() else {
-            return Err(ParquetError::General(
-                "The row group decoder has no open columns".to_string(),
+            return Err(ParquetError::general(
+                "The row group decoder has no open columns",
             ));
         };
         let cursor = &mut open.columns[c];
@@ -354,15 +354,13 @@ impl RowGroupDecoder {
     /// Mutable access to an already-open flat column chunk decoder.
     pub(super) fn flat_decoder_mut(&mut self, c: usize) -> Result<&mut FlatLeafDecoder> {
         let Some(open) = self.stage.as_open_mut() else {
-            return Err(ParquetError::General(
-                "The row group decoder has no open columns".to_string(),
+            return Err(ParquetError::general(
+                "The row group decoder has no open columns",
             ));
         };
         match open.columns[c].decoder.as_mut() {
             Some(ColumnDecoder::Flat(d)) => Ok(d),
-            _ => Err(ParquetError::General(
-                "Expected open flat column decoder".to_string(),
-            )),
+            _ => Err(ParquetError::general("Expected open flat column decoder")),
         }
     }
 
@@ -407,8 +405,8 @@ impl RowGroupDecoder {
         }
 
         let Some(open) = self.stage.as_open_mut() else {
-            return Err(ParquetError::General(
-                "The row group decoder has no open columns".to_string(),
+            return Err(ParquetError::general(
+                "The row group decoder has no open columns",
             ));
         };
 
@@ -453,8 +451,8 @@ impl RowGroupDecoder {
         self.prepare_columns_for_decode(win, to_decode, true)?;
 
         let Some(open) = self.stage.as_open_mut() else {
-            return Err(ParquetError::General(
-                "The row group decoder has no open columns".to_string(),
+            return Err(ParquetError::general(
+                "The row group decoder has no open columns",
             ));
         };
 
@@ -535,8 +533,8 @@ impl RowGroupDecoder {
             self.prepare_columns_for_decode(win, &to_decode, win.sel.is_all())?;
 
             let Some(open) = self.stage.as_open_mut() else {
-                return Err(ParquetError::General(
-                    "The row group decoder has no open columns".to_string(),
+                return Err(ParquetError::general(
+                    "The row group decoder has no open columns",
                 ));
             };
 

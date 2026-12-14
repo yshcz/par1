@@ -90,7 +90,7 @@ pub(crate) fn chunk_range(meta: ColumnChunkRef<'_>, file_size: u64) -> Result<Ra
         _ => data,
     };
     let invalid = |what: &str| {
-        ParquetError::General(format!(
+        ParquetError::general_fmt(format_args!(
             "Invalid column chunk metadata: {what} (data page offset {data}, dictionary page \
              offset {:?}, compressed size {})",
             meta.dictionary_page_offset(),
@@ -725,6 +725,9 @@ mod tests {
             .column_mut(0)
             .set_file_path(Some("other.parquet".into()));
         let e = range(&elsewhere).unwrap_err();
-        assert!(matches!(e, ParquetError::NYI(_)), "{e}");
+        assert!(
+            matches!(e.kind(), par1_format::errors::ParquetErrorKind::NYI(_)),
+            "{e}"
+        );
     }
 }

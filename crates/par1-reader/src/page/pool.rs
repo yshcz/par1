@@ -85,18 +85,18 @@ impl AlignedBuf {
             .checked_next_multiple_of(PAGE_ALIGN)
             .filter(|&c| c <= MAX_ALIGNED_CAP)
             .ok_or_else(|| {
-                ParquetError::General(format!(
+                ParquetError::general_fmt(format_args!(
                     "cannot allocate an aligned page of {min_cap} bytes: size overflow"
                 ))
             })?;
         let layout = Layout::from_size_align(cap, PAGE_ALIGN).map_err(|e| {
-            ParquetError::General(format!("invalid layout for {cap}-byte page: {e}"))
+            ParquetError::general_fmt(format_args!("invalid layout for {cap}-byte page: {e}"))
         })?;
         // SAFETY: `cap > 0`, `cap` is a multiple of `PAGE_ALIGN`, and
         // `cap <= MAX_ALIGNED_CAP`, so `layout` has non-zero size.
         let raw = unsafe { alloc(layout) };
         let Some(ptr) = NonNull::new(raw.cast::<MaybeUninit<u8>>()) else {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "cannot allocate an aligned page of {cap} bytes: out of memory"
             )));
         };
@@ -571,7 +571,7 @@ impl PagePool {
         codec: CompressionCodec,
     ) -> Result<PooledDecompressor<'_>> {
         let dec = self.acquire_decompressor(codec)?.ok_or_else(|| {
-            ParquetError::General("expected a compressed codec for decompression".to_string())
+            ParquetError::general("expected a compressed codec for decompression")
         })?;
         let pool = matches!(codec, CompressionCodec::ZSTD | CompressionCodec::GZIP).then_some(self);
         Ok(PooledDecompressor {

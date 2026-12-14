@@ -27,7 +27,7 @@ impl<'a> WordMask<'a> {
             .checked_add(len)
             .is_none_or(|end| end > total_bits)
         {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "selection mask range {bit_offset}..+{len} exceeds {total_bits} bits"
             )));
         }
@@ -476,7 +476,7 @@ fn select_dict_to(
             }
             Run::BitPacked { data, offset, len } => {
                 if !(1..=32).contains(&bit_width) {
-                    return Err(ParquetError::General(format!(
+                    return Err(ParquetError::general_fmt(format_args!(
                         "invalid RLE bit width {bit_width}"
                     )));
                 }

@@ -482,8 +482,8 @@ impl FilterProg {
             ..
         } = self
         else {
-            return Err(ParquetError::General(
-                "compile_dynamic_snapshot called on non-Dynamic filter".to_string(),
+            return Err(ParquetError::general(
+                "compile_dynamic_snapshot called on non-Dynamic filter",
             ));
         };
         let Some(pred) = pred else {

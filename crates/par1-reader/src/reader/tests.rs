@@ -11,7 +11,6 @@ use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_arrow::writer::{ParquetWriter as ArrowWriter, StatisticsLevel, WriteOptions};
-use par1_format::errors::ParquetError;
 use par1_ir::column::ColumnData;
 
 use super::{AsyncParquetReader, ParquetReader, ReadOptions};
@@ -390,7 +389,10 @@ fn async_reader_ends_after_required_error() {
     let mut reader =
         AsyncParquetReader::from_metadata(bad_src, meta, ReadOptions::default()).unwrap();
     let err = block_ready(reader.next_batch()).unwrap_err();
-    assert!(matches!(err, ParquetError::Io(_)));
+    assert!(matches!(
+        err.kind(),
+        par1_format::errors::ParquetErrorKind::Io(_)
+    ));
     // Subsequent calls return Ok(None) cleanly.
     assert!(block_ready(reader.next_batch()).unwrap().is_none());
 }

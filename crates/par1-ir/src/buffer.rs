@@ -162,7 +162,7 @@ impl SharedBuffer {
     /// The `len` bytes at `ptr` of `owner`, with the identity `alloc_id`.
     ///
     /// The pointer must point into the bytes of `owner`; a pointer outside
-    /// them returns [`IrError::RowRange`] rather than reading another
+    /// them returns [`IrErrorKind::RowRange`](crate::IrErrorKind::RowRange) rather than reading another
     /// allocation. The owner keeps the bytes alive.
     ///
     /// Reuse an `alloc_id` only for the same backing allocation and the

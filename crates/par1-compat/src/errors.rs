@@ -24,22 +24,30 @@
 //! `External` that holds a `parquet` error, so the last row comes back as it
 //! was too.
 
-use par1_format::errors::ParquetError;
+use par1_format::errors::{ParquetError, ParquetErrorKind};
 use parquet::errors as pq;
 
 /// Converts a native error to `parquet`'s, keeping the variant and message.
 pub fn error_to_parquet(e: ParquetError) -> pq::ParquetError {
-    match e {
-        ParquetError::General(m) => pq::ParquetError::General(m),
-        ParquetError::NYI(m) => pq::ParquetError::NYI(m),
-        ParquetError::EOF(m) => pq::ParquetError::EOF(m),
-        ParquetError::InvalidInput(m) => pq::ParquetError::ArrowError(m),
-        ParquetError::Io(e) => pq::ParquetError::External(Box::new(e)),
-        ParquetError::External(e) => match e.downcast::<pq::ParquetError>() {
-            Ok(e) => *e,
-            Err(e) => pq::ParquetError::External(e),
+    match e.kind() {
+        ParquetErrorKind::General(_)
+        | ParquetErrorKind::NYI(_)
+        | ParquetErrorKind::EOF(_)
+        | ParquetErrorKind::InvalidInput(_)
+        | ParquetErrorKind::Io(_)
+        | ParquetErrorKind::External(_) => match e.into_kind() {
+            ParquetErrorKind::General(m) => pq::ParquetError::General(m.into_owned()),
+            ParquetErrorKind::NYI(m) => pq::ParquetError::NYI(m.into_owned()),
+            ParquetErrorKind::EOF(m) => pq::ParquetError::EOF(m.into_owned()),
+            ParquetErrorKind::InvalidInput(m) => pq::ParquetError::ArrowError(m.into_owned()),
+            ParquetErrorKind::Io(e) => pq::ParquetError::External(Box::new(e)),
+            ParquetErrorKind::External(e) => match e.downcast::<pq::ParquetError>() {
+                Ok(e) => *e,
+                Err(e) => pq::ParquetError::External(e),
+            },
+            _ => unreachable!(),
         },
-        other => pq::ParquetError::General(other.to_string()),
+        _ => pq::ParquetError::General(e.to_string()),
     }
 }
 
@@ -47,18 +55,18 @@ pub fn error_to_parquet(e: ParquetError) -> pq::ParquetError {
 /// message, or mapping to the closest variant (see the [module](self)).
 pub fn error_from_parquet(e: pq::ParquetError) -> ParquetError {
     match e {
-        pq::ParquetError::General(m) => ParquetError::General(m),
-        pq::ParquetError::NYI(m) => ParquetError::NYI(m),
-        pq::ParquetError::EOF(m) => ParquetError::EOF(m),
-        pq::ParquetError::ArrowError(m) => ParquetError::InvalidInput(m),
+        pq::ParquetError::General(m) => ParquetError::general(m),
+        pq::ParquetError::NYI(m) => ParquetError::nyi(m),
+        pq::ParquetError::EOF(m) => ParquetError::eof(m),
+        pq::ParquetError::ArrowError(m) => ParquetError::invalid_input(m),
         pq::ParquetError::External(e) => match e.downcast::<std::io::Error>() {
-            Ok(e) => ParquetError::Io(*e),
-            Err(e) => ParquetError::External(e),
+            Ok(e) => ParquetError::io(*e),
+            Err(e) => ParquetError::external(e),
         },
-        e @ pq::ParquetError::IndexOutOfBound(..) => ParquetError::General(e.to_string()),
+        e @ pq::ParquetError::IndexOutOfBound(..) => ParquetError::general(e.to_string()),
         e @ (pq::ParquetError::NeedMoreData(_) | pq::ParquetError::NeedMoreDataRange(_)) => {
-            ParquetError::EOF(e.to_string())
+            ParquetError::eof(e.to_string())
         }
-        other => ParquetError::External(Box::new(other)),
+        other => ParquetError::external(Box::new(other)),
     }
 }

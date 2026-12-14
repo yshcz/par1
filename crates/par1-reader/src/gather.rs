@@ -23,13 +23,15 @@ pub(crate) struct Span<'a> {
 #[cold]
 #[inline(never)]
 fn invalid() -> ParquetError {
-    ParquetError::General("column layout or range does not match the gather".to_owned())
+    ParquetError::general("column layout or range does not match the gather")
 }
 
 #[cold]
 #[inline(never)]
 fn reserve_err(additional: usize, e: std::collections::TryReserveError) -> ParquetError {
-    ParquetError::General(format!("cannot allocate {additional} gathered values: {e}"))
+    ParquetError::general_fmt(format_args!(
+        "cannot allocate {additional} gathered values: {e}"
+    ))
 }
 
 #[inline]
@@ -47,7 +49,7 @@ pub(crate) fn shared_scalar_bytes(buffer: &[u8], size: usize, align: usize) -> R
     if (buffer.as_ptr() as usize).is_multiple_of(align) && buffer.len().is_multiple_of(size) {
         Ok(buffer)
     } else {
-        Err(par1_ir::IrError::Invalid("misaligned or partial shared scalars").into())
+        Err(par1_ir::IrError::invalid("misaligned or partial shared scalars").into())
     }
 }
 
@@ -720,7 +722,7 @@ pub(crate) fn list_ranges<O: GatherOffset>(
         } else {
             children
                 .try_reserve(1)
-                .map_err(|e| ParquetError::General(e.to_string()))?;
+                .map_err(|e| ParquetError::general(e.to_string()))?;
             children.push(range);
         }
     }
@@ -1122,7 +1124,7 @@ fn push_child_span<'a>(
     } else {
         spans
             .try_reserve(1)
-            .map_err(|e| ParquetError::General(e.to_string()))?;
+            .map_err(|e| ParquetError::general(e.to_string()))?;
         spans.push(Span {
             source: Some((child, start)),
             len,
@@ -1317,7 +1319,7 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
             offsets64,
         )?,
         D::Dictionary(key, value) => dictionary(key, value, spans, nullable)?,
-        _ => return Err(ParquetError::NYI(format!("gather for {ty}"))),
+        _ => return Err(ParquetError::nyi_fmt(format_args!("gather for {ty}"))),
     };
     let nulls = if matches!(data, C::Null | C::Dictionary { .. }) {
         None

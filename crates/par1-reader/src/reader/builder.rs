@@ -63,7 +63,7 @@ impl ReadOptions {
     /// Appends `columns`, made up by the reader, after the file's columns.
     ///
     /// Not built yet: any column makes the build return
-    /// [`ParquetError::NYI`].
+    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
         self.settings.virtual_columns = columns;
         self
@@ -162,7 +162,7 @@ impl ReadOptions {
     }
 
     /// Verifies the CRC-32 of the pages that have one (default: `false`); a
-    /// mismatch is [`ParquetError::ChecksumMismatch`].
+    /// mismatch is [`ParquetErrorKind::ChecksumMismatch`](par1_format::errors::ParquetErrorKind::ChecksumMismatch).
     pub fn with_verify_checksums(mut self, verify: bool) -> Self {
         self.settings.verify_checksums = verify;
         self
@@ -195,18 +195,18 @@ impl DecoderBuilder {
         let ir_schema = Arc::clone(projection.schema());
         self.check_supported()?;
         if self.settings.batch_size == 0 {
-            return Err(ParquetError::InvalidInput(
-                "The batch size must be at least 1 row".to_string(),
+            return Err(ParquetError::invalid_input(
+                "The batch size must be at least 1 row",
             ));
         }
         if self.settings.batch_bytes == 0 {
-            return Err(ParquetError::InvalidInput(
-                "The batch byte limit must be at least 1 byte".to_string(),
+            return Err(ParquetError::invalid_input(
+                "The batch byte limit must be at least 1 byte",
             ));
         }
         if self.settings.window_bytes == 0 {
-            return Err(ParquetError::InvalidInput(
-                "The window byte limit must be at least 1 byte".to_string(),
+            return Err(ParquetError::invalid_input(
+                "The window byte limit must be at least 1 byte",
             ));
         }
 
@@ -240,7 +240,7 @@ impl DecoderBuilder {
         ))
     }
 
-    /// Fails with [`ParquetError::NYI`] on a setting not built yet.
+    /// Fails with [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) on a setting not built yet.
     fn check_supported(&self) -> Result<()> {
         if !self.settings.virtual_columns.is_empty() {
             return nyi("Virtual columns (ReadOptions::with_virtual_columns)");
@@ -374,11 +374,13 @@ impl DecoderBuilder {
 
         let min_proj = mapping.project_leaves(&[target_leaf])?;
         let min_field = min_proj.fields().first().ok_or_else(|| {
-            ParquetError::InvalidInput(format!("Leaf column {target_leaf} has no readable field"))
+            ParquetError::invalid_input_fmt(format_args!(
+                "Leaf column {target_leaf} has no readable field"
+            ))
         })?;
         let mut path = Vec::new();
         let Some(leaf_field) = find_struct_leaf_field(min_field, target_leaf, &mut path) else {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "Leaf column {target_leaf} is not a flat or struct-nested primitive column"
             )));
         };
@@ -419,15 +421,18 @@ impl DecoderBuilder {
         };
         let descriptor = |leaf: usize, name: &str| {
             leaves.get(leaf).cloned().ok_or_else(|| {
-                ParquetError::General(format!(
+                ParquetError::general_fmt(format_args!(
                     "The field {name:?} maps to leaf {leaf}, which the schema does not have"
                 ))
             })
         };
         let name = field.field().name();
-        let named = |e| match e {
-            ParquetError::NYI(m) => ParquetError::NYI(format!("{m} (column {name:?})")),
-            e => e,
+        let named = |e: ParquetError| {
+            if let par1_format::errors::ParquetErrorKind::NYI(m) = e.kind() {
+                ParquetError::nyi_fmt(format_args!("{m} (column {name:?})"))
+            } else {
+                e
+            }
         };
         if let ParquetFieldKind::Primitive { leaf } = field.kind()
             && field.rep_level() == 0
@@ -494,7 +499,7 @@ impl DecoderBuilder {
         for (plan_idx, spec) in specs.iter().enumerate() {
             let row_group = spec.row_group;
             let Some(rg) = row_groups.get(row_group) else {
-                return Err(ParquetError::InvalidInput(format!(
+                return Err(ParquetError::invalid_input_fmt(format_args!(
                     "The file has {} row groups, no row group {row_group}",
                     row_groups.len()
                 )));
@@ -503,13 +508,13 @@ impl DecoderBuilder {
             let mut selection = None;
             if let Some(sel) = &spec.selection {
                 let rows = usize::try_from(rg.num_rows()).map_err(|_| {
-                    ParquetError::General(format!(
+                    ParquetError::general_fmt(format_args!(
                         "Row group {row_group} has {} rows",
                         rg.num_rows()
                     ))
                 })?;
                 if sel.total_rows() != rows {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "The selection of row group {row_group} is of {} rows, the row group has \
                          {rows}",
                         sel.total_rows()
@@ -578,9 +583,9 @@ impl FileDecoder {
     /// exist, a row group that does not exist, a selection whose length is not
     /// its row group's, an invalid filter target or scalar, or a zero
     /// `batch_size`, `batch_bytes`, or `window_bytes`
-    /// ([`ParquetError::InvalidInput`]).
+    /// ([`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)).
     ///
-    /// Returns [`ParquetError::NYI`], naming it, for what is not built yet: a
+    /// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI), naming it, for what is not built yet: a
     /// projected or filter column with levels deeper than 255, or virtual
     /// columns.
     pub fn try_new(metadata: PreparedMetadata, options: ReadOptions) -> Result<Self> {

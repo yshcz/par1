@@ -146,8 +146,8 @@ impl PendingSparseDict {
                     .gather_sparse_dict_cached(pages, dictionary, &self.keys, slots, slots_val)?;
             } else {
                 let dict_hdr = dictionary.pending.as_ref().ok_or_else(|| {
-                    ParquetError::General(
-                        "sparse dictionary flush without pending dictionary header".to_string(),
+                    ParquetError::general(
+                        "sparse dictionary flush without pending dictionary header",
                     )
                 })?;
                 let mut cursor_slot = None;
@@ -321,7 +321,7 @@ pub(crate) fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<()> {
 #[cold]
 #[inline(never)]
 fn reserve_err(n: usize, e: std::collections::TryReserveError) -> ParquetError {
-    ParquetError::General(format!("cannot allocate {n} values: {e}"))
+    ParquetError::general_fmt(format_args!("cannot allocate {n} values: {e}"))
 }
 
 #[cold]
@@ -334,7 +334,7 @@ fn panic_type_mismatch(what: &'static str) -> ! {
 /// encoding of that code.
 pub(crate) fn known(code: EncodingCode) -> Result<Encoding> {
     code.known().ok_or_else(|| {
-        ParquetError::General(format!(
+        ParquetError::general_fmt(format_args!(
             "encoding {} is not one the Parquet format defines",
             code.code()
         ))
@@ -356,13 +356,13 @@ fn not_decoded(encoding: Encoding) -> ParquetError {
         | Encoding::DELTA_BINARY_PACKED
         | Encoding::DELTA_LENGTH_BYTE_ARRAY
         | Encoding::DELTA_BYTE_ARRAY
-        | Encoding::BYTE_STREAM_SPLIT => ParquetError::General(format!(
+        | Encoding::BYTE_STREAM_SPLIT => ParquetError::general_fmt(format_args!(
             "{encoding} is not a valid encoding of the values of this column's physical type"
         )),
-        Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => ParquetError::NYI(format!(
-            "Decoding {encoding} pages of this column type is not implemented yet"
-        )),
-        e => ParquetError::NYI(format!("Decoding {e} pages is not implemented yet")),
+        Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => ParquetError::nyi_fmt(
+            format_args!("Decoding {encoding} pages of this column type is not implemented yet"),
+        ),
+        e => ParquetError::nyi_fmt(format_args!("Decoding {e} pages is not implemented yet")),
     }
 }
 
@@ -494,7 +494,7 @@ impl<'c> DictCtl<'c> {
         // dictionary if needed, without pinning the decompressed body on
         // unfiltered or output-only chunks.
         let Some(header) = self.dictionary.pending.as_ref() else {
-            return Err(ParquetError::General(
+            return Err(ParquetError::general(
                 "dictionary-encoded data page in a column chunk without a dictionary page"
                     .to_string(),
             ));
@@ -502,7 +502,7 @@ impl<'c> DictCtl<'c> {
         match known(header.encoding)? {
             Encoding::PLAIN | Encoding::PLAIN_DICTIONARY => {}
             e => {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "dictionary page in {e}, not PLAIN"
                 )));
             }

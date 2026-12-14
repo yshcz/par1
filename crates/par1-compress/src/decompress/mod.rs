@@ -225,7 +225,7 @@ impl Decompressor {
                     Err(crate::disabled("brotli"))
                 }
             }
-            CompressionCodec::LZO => Err(ParquetError::NYI(format!(
+            CompressionCodec::LZO => Err(ParquetError::nyi_fmt(format_args!(
                 "The codec type {codec} is not supported yet"
             ))),
         }
@@ -248,7 +248,7 @@ impl Decompressor {
             CompressionCodec::GZIP => gzip()?,
             CompressionCodec::BROTLI => brotli()?,
             CompressionCodec::LZO => {
-                return Err(ParquetError::NYI(format!(
+                return Err(ParquetError::nyi_fmt(format_args!(
                     "The codec type {codec} is not supported yet"
                 )));
             }
@@ -406,7 +406,7 @@ impl Decompressor {
     /// header inspection. Returns `Ok(true)` when `input` and `len` are both 0.
     fn check_claim_bounds(&self, input: &[u8], len: usize) -> Result<bool> {
         if len > MAX_PAGE_LEN {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Cannot decompress a page of {len} bytes, more than the maximum of {MAX_PAGE_LEN}"
             )));
         }
@@ -538,11 +538,11 @@ impl Decompressor {
 }
 
 fn corrupt(codec: CompressionCodec, message: impl fmt::Display) -> ParquetError {
-    ParquetError::General(format!("Corrupt {codec} page: {message}"))
+    ParquetError::general_fmt(format_args!("Corrupt {codec} page: {message}"))
 }
 
 fn reserve_failed(len: usize, e: &std::collections::TryReserveError) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "Cannot allocate {len} bytes for a decompressed page: {e}"
     ))
 }
@@ -722,9 +722,8 @@ fn decompress_lz4_raw_dst(input: &[u8], dst: &mut Dst<'_>) -> std::result::Resul
 
 #[cfg(feature = "zstd")]
 fn zstd() -> Result<Codec> {
-    let context = ::zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
-        ParquetError::General("Cannot allocate zstd decompression context".into())
-    })?;
+    let context = ::zstd::zstd_safe::DCtx::try_create()
+        .ok_or_else(|| ParquetError::general("Cannot allocate zstd decompression context"))?;
     Ok(Codec::Zstd(context))
 }
 

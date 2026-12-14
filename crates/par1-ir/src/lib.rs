@@ -51,6 +51,6 @@ mod storage;
 pub use batch::IrBatch;
 pub use bitmap::Bitmap;
 pub use column::{IrColumn, IrNulls};
-pub use error::{IrError, Result};
+pub use error::{IrError, IrErrorKind, Result};
 pub use mask::Mask;
 pub use offset::Offset;

@@ -504,7 +504,7 @@ fn index_range(offset: Option<i64>, length: Option<i32>, what: &str) -> Result<O
     match (u64::try_from(offset), u64::try_from(length)) {
         // Below 2^63 + 2^31: no overflow.
         (Ok(start), Ok(len)) => Ok(Some(start..start + len)),
-        _ => Err(ParquetError::General(format!(
+        _ => Err(ParquetError::general_fmt(format_args!(
             "Invalid {what} location: offset {offset}, length {length}"
         ))),
     }
@@ -600,7 +600,7 @@ fn check_disjoint_indexes(row_groups: &[RowGroupMetaData]) -> Result<()> {
         }
     }
     match all.windows(2).find(|pair| pair[1].start < pair[0].end) {
-        Some(pair) => Err(ParquetError::General(format!(
+        Some(pair) => Err(ParquetError::general_fmt(format_args!(
             "The page indexes at {:?} and {:?} overlap",
             pair[0], pair[1]
         ))),
@@ -627,7 +627,7 @@ pub fn decode_page_indexes(
     let num_columns = leaves.len();
     for (rg, row_group) in metadata.row_groups.iter().enumerate() {
         if row_group.num_columns() != num_columns {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Row group {rg} has {} columns, the schema {num_columns} columns",
                 row_group.num_columns()
             )));
@@ -637,7 +637,7 @@ pub fn decode_page_indexes(
     let mut column_indexes = Vec::with_capacity(total);
     let mut offset_indexes = Vec::with_capacity(total);
     let outside = |rg: usize, col: usize, what: &str, range: &Range<u64>| {
-        ParquetError::EOF(format!(
+        ParquetError::eof_fmt(format_args!(
             "The {what} of row group {rg}, column {col} at {range:?} is not in the {} bytes at offset {buf_offset}",
             buf.len()
         ))

@@ -57,7 +57,7 @@ use super::{
 };
 
 fn eof(n: usize, width: usize, len: usize) -> ParquetError {
-    ParquetError::EOF(format!(
+    ParquetError::eof_fmt(format_args!(
         "{n} values of {width} bytes in {len} bytes of a page"
     ))
 }
@@ -163,7 +163,7 @@ impl<'a> FixedOther<'a> {
 #[cold]
 #[inline(never)]
 fn dict_index_oob(k: u32, len: usize) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "dictionary index {k} out of range for dictionary of {len} entries"
     ))
 }
@@ -184,7 +184,7 @@ fn open_sparse_fixed_dict(
     let need_bytes = max_key
         .checked_add(1)
         .and_then(|n| n.checked_mul(width))
-        .ok_or_else(|| ParquetError::EOF("dictionary byte offset overflow".to_string()))?;
+        .ok_or_else(|| ParquetError::eof("dictionary byte offset overflow"))?;
 
     let uncomp = dict_header.body.uncompressed_size();
     let want_stream = pages.supports_streaming(&dict_header.body)
@@ -215,7 +215,7 @@ fn open_sparse_fixed_dict(
         super::SparseDictCursor::Stream(dp) => dp.avail().len(),
     };
     if avail_len < need_bytes {
-        return Err(ParquetError::EOF(format!(
+        return Err(ParquetError::eof_fmt(format_args!(
             "PLAIN fixed dictionary page holds {avail_len} bytes, need at least {need_bytes}",
         )));
     }
@@ -638,7 +638,7 @@ impl Stored for u16 {
 /// than PLAIN refused, naming the column and the target.
 #[cold]
 fn decimal_error(what: &str, e: ParquetError) -> ParquetError {
-    ParquetError::General(format!("{what}: {e}"))
+    ParquetError::general_fmt(format_args!("{what}: {e}"))
 }
 
 /// A physical type whose values are stored verbatim in canonical type `P`.
@@ -935,7 +935,7 @@ fn out_of_range(what: &str, values: &[[u8; 8]]) -> ParquetError {
         .map(|&b| i64::from_le_bytes(b))
         .find(|&v| i32::try_from(v).is_err())
         .unwrap_or_default();
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "{what}: the INT64 value {v} does not fit a 32-bit decimal"
     ))
 }
@@ -1048,7 +1048,7 @@ impl Int96 {
         })?;
         if !fits {
             out.truncate(start);
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "INT96 timestamp out of the range of i64 in units of {per_unit} nanoseconds"
             )));
         }
@@ -1202,7 +1202,7 @@ impl<U: IntervalParts> NarrowInterval<U> {
 #[inline(never)]
 fn lost(what: &str, value: Option<[u8; 12]>, dropped: &'static str) -> ParquetError {
     let (months, days, millis) = interval_parts(value.unwrap_or_default());
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "{what}: the INTERVAL of {months} months, {days} days and {millis} milliseconds would \
          lose its {dropped}"
     ))
@@ -1300,7 +1300,7 @@ impl<U: IntervalParts> Plain<U::T> for NarrowInterval<U> {
 #[inline(never)]
 fn decimal_overflow(what: &str, value: &[u8], bits: usize) -> ParquetError {
     if value.len() > MAX_DECIMAL_LEN {
-        return ParquetError::General(format!(
+        return ParquetError::general_fmt(format_args!(
             "{what}: a decimal of {} bytes, more than the {MAX_DECIMAL_LEN} a decimal may take",
             value.len()
         ));
@@ -1310,7 +1310,7 @@ fn decimal_overflow(what: &str, value: &[u8], bits: usize) -> ParquetError {
         let _ = write!(hex, "{b:02x}");
     }
     let more = if value.len() > 64 { "…" } else { "" };
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "{what}: the decimal 0x{hex}{more} of {} bytes does not fit {bits} bits",
         value.len(),
     ))
@@ -3007,8 +3007,9 @@ impl FixedBinary {
     }
 
     fn bytes(&self, n: usize) -> Result<usize> {
-        n.checked_mul(self.width)
-            .ok_or_else(|| ParquetError::General(format!("{n} values of {} bytes", self.width)))
+        n.checked_mul(self.width).ok_or_else(|| {
+            ParquetError::general_fmt(format_args!("{n} values of {} bytes", self.width))
+        })
     }
 }
 
@@ -3464,7 +3465,10 @@ mod tests {
                             batch: &mut Batch::default(),
                         },
                     );
-                    assert!(matches!(outcome, Err(ParquetError::EOF(_))));
+                    assert!(matches!(
+                        (outcome).as_ref().map_err(|e| e.kind()),
+                        Err(par1_format::errors::ParquetErrorKind::EOF(_))
+                    ));
                 }
             }
             let (len, nulls) = batch.take_ir();
@@ -3963,8 +3967,10 @@ mod tests {
         // Truncated dictionary page still returns EOF.
         let short_page = PageBuffer::from_vec(raw[..raw.len() - 4].to_vec());
         assert!(matches!(
-            fixed.decode_fixed_dict(&short_page, vals.len()),
-            Err(ParquetError::EOF(_))
+            (fixed.decode_fixed_dict(&short_page, vals.len()))
+                .as_ref()
+                .map_err(|e| e.kind()),
+            Err(par1_format::errors::ParquetErrorKind::EOF(_))
         ));
     }
 

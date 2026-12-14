@@ -110,16 +110,16 @@
 //!   capped at 64x the footer length, page index ranges must not overlap, and
 //!   container skipping stops at [`thrift::MAX_SKIP_DEPTH`].
 //! - Whole-slice decoders (footers, page indexes) report a collection longer
-//!   than the slice as [`errors::ParquetError::General`]. Prefix decoders
+//!   than the slice as [`ParquetErrorKind::General`](errors::ParquetErrorKind::General). Prefix decoders
 //!   ([`page_header::decode_page_header`]) report it as
-//!   [`errors::ParquetError::EOF`], since more bytes may arrive.
+//!   [`ParquetErrorKind::EOF`](errors::ParquetErrorKind::EOF), since more bytes may arrive.
 //! - Duplicate field ids in `0..64` are errors. Unknown fields and union
 //!   members are skipped; unknown [`types::LogicalType`],
 //!   [`types::ConvertedType`], and [`types::ColumnOrder`] values stay open
 //!   (dropped or read as `_Unknown`). Unknown physical types, repetitions, and
 //!   compression codecs fail because the payload cannot be read without them.
 //! - Encrypted footers (`PARE`) and encrypted column chunks fail with
-//!   [`errors::ParquetError::NYI`].
+//!   [`ParquetErrorKind::NYI`](errors::ParquetErrorKind::NYI).
 //!
 //! # Crate layout
 //!

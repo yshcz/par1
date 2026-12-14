@@ -2371,8 +2371,9 @@ fn check_bloom_filter_plain_types_signed_zero_dual_probe_nan_and_errors() {
     // BOOLEAN rejected with InvalidInput.
     let f_bool = Sbbf::new_with_ndv_fpp(10, 0.01).unwrap();
     assert!(matches!(
-        super::check_bloom_filter(&f_bool, &ScalarValue::Bool(true), schema.column(8)),
-        Err(par1_format::errors::ParquetError::InvalidInput(_))
+        super::check_bloom_filter(&f_bool, &ScalarValue::Bool(true), schema.column(8))
+            .map_err(par1_format::errors::ParquetError::into_kind),
+        Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
 
     // FLBA DECIMAL accepts Int32, Int64, and Int128 scalars encoded as signed big-endian.

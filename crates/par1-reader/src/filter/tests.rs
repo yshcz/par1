@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use par1_format::errors::ParquetError;
 use par1_format::schema::{SchemaDescriptor, Type as SchemaType};
 use par1_format::types::{
     ConvertedType, GeometryType, IntType, LogicalType, Repetition, Type as PhysicalType,
@@ -1112,14 +1111,20 @@ fn repeated_leaf_and_invalid_targets_rejected() {
     assert!(descr.column(0).max_rep_level() > 0);
     let err = resolve_target(&ctx, &ColumnTarget::Leaf(0)).unwrap_err();
     assert!(
-        matches!(err, ParquetError::InvalidInput(ref msg) if msg.contains("Filter::Batch")),
+        matches!(err.kind(), par1_format::errors::ParquetErrorKind::InvalidInput(msg) if msg.contains("Filter::Batch")),
         "expected InvalidInput mentioning Filter::Batch, got {err:?}"
     );
     let err_name = resolve_target(&ctx, &ColumnTarget::Name("items".into())).unwrap_err();
-    assert!(matches!(err_name, ParquetError::InvalidInput(_)));
+    assert!(matches!(
+        err_name.kind(),
+        par1_format::errors::ParquetErrorKind::InvalidInput(_)
+    ));
     let err_missing =
         resolve_target(&ctx, &ColumnTarget::Name("does_not_exist".into())).unwrap_err();
-    assert!(matches!(err_missing, ParquetError::InvalidInput(_)));
+    assert!(matches!(
+        err_missing.kind(),
+        par1_format::errors::ParquetErrorKind::InvalidInput(_)
+    ));
 
     // All three single-column filter variants reject repeated leaves via FilterPlan::compile.
     for filter in [
@@ -1144,7 +1149,10 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         },
     ] {
         let err = FilterPlan::compile(&ctx, &[filter], FilterOrder::Adaptive).unwrap_err();
-        assert!(matches!(err, ParquetError::InvalidInput(_)));
+        assert!(matches!(
+            err.kind(),
+            par1_format::errors::ParquetErrorKind::InvalidInput(_)
+        ));
     }
 
     // Type mismatch (ScalarValue::Bytes or StartsWith on Int32) fails with InvalidInput.
@@ -1176,7 +1184,10 @@ fn repeated_leaf_and_invalid_targets_rejected() {
             FilterOrder::Adaptive,
         )
         .unwrap_err();
-        assert!(matches!(err, ParquetError::InvalidInput(_)));
+        assert!(matches!(
+            err.kind(),
+            par1_format::errors::ParquetErrorKind::InvalidInput(_)
+        ));
     }
 }
 
@@ -1327,7 +1338,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         assert_eq!(bools(&pass), expected);
     }
     assert!(matches!(
-        run_column_filter(
+        (run_column_filter(
             &x,
             &DataType::Int32,
             0,
@@ -1337,8 +1348,10 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
                 allow_null: false,
                 wrong_len: true
             }
-        ),
-        Err(ParquetError::InvalidInput(_))
+        ))
+        .as_ref()
+        .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
 
     let batch = IrBatch::with_schema(
@@ -1354,8 +1367,10 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     );
     let batch_bad = |_: &IrBatch| Ok(bits([true]));
     assert!(matches!(
-        run_batch_filter(&batch, &batch_bad),
-        Err(ParquetError::InvalidInput(_))
+        (run_batch_filter(&batch, &batch_bad))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
 
     // FilterOrder::Fixed MUST preserve Filter::Batch before Filter::Column and DynamicColumn!
@@ -1613,7 +1628,10 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         let target = resolve_target(&ctx, &ColumnTarget::Name((*col).into())).unwrap();
         let err = compile_pred(&target, descr.column(target.leaf), false, pred, false).unwrap_err();
         assert!(
-            matches!(err, ParquetError::InvalidInput(_)),
+            matches!(
+                err.kind(),
+                par1_format::errors::ParquetErrorKind::InvalidInput(_)
+            ),
             "column {col}: expected InvalidInput for mismatched upper, got {err:?}"
         );
     }
@@ -1830,7 +1848,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         .is_ok()
     );
     assert!(matches!(
-        compile_pred(
+        (compile_pred(
             &t_s,
             descr.column(t_s.leaf),
             false,
@@ -1840,8 +1858,10 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
                 negated: false,
             },
             false,
-        ),
-        Err(ParquetError::InvalidInput(_))
+        ))
+        .as_ref()
+        .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
 
     // Non-bytes columns reject Contains / NotContains / Like.
@@ -1855,8 +1875,10 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         },
     ] {
         assert!(matches!(
-            compile_pred(&t_i, descr.column(t_i.leaf), false, &pred, false),
-            Err(ParquetError::InvalidInput(_))
+            (compile_pred(&t_i, descr.column(t_i.leaf), false, &pred, false))
+                .as_ref()
+                .map_err(|e| e.kind()),
+            Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
         ));
     }
 

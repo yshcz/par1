@@ -26,10 +26,7 @@ impl IrColumn {
 
 fn reserve<T>(vec: &mut Vec<T>, len: usize) -> Result<()> {
     vec.try_reserve_exact(len)
-        .map_err(|reason| IrError::Allocation {
-            requested: len,
-            reason,
-        })
+        .map_err(|reason| IrError::allocation(len, reason))
 }
 
 fn defaults<T: Copy + Default>(len: usize) -> Result<Values<T>> {
@@ -41,14 +38,14 @@ fn defaults<T: Copy + Default>(len: usize) -> Result<Values<T>> {
 
 fn offset_count(len: usize) -> Result<usize> {
     len.checked_add(1)
-        .ok_or(IrError::Invalid("too many null column offsets"))
+        .ok_or_else(|| IrError::invalid("too many null column offsets"))
 }
 
 fn scaled_len(len: usize, width: i32) -> Result<(usize, usize)> {
-    let width = usize::try_from(width).map_err(|_| IrError::Invalid("negative fixed width"))?;
+    let width = usize::try_from(width).map_err(|_| IrError::invalid("negative fixed width"))?;
     let total = width
         .checked_mul(len)
-        .ok_or(IrError::Invalid("null column fixed width overflows"))?;
+        .ok_or_else(|| IrError::invalid("null column fixed width overflows"))?;
     Ok((width, total))
 }
 
@@ -85,7 +82,7 @@ fn run_ends(data_type: &D, len: usize) -> Result<IrColumn> {
         D::Int16 => end!(Int16, i16),
         D::Int32 => end!(Int32, i32),
         D::Int64 => end!(Int64, i64),
-        _ => return Err(IrError::Invalid("run ends must be Int16, Int32, or Int64")),
+        _ => return Err(IrError::invalid("run ends must be Int16, Int32, or Int64")),
     };
     IrColumn::new(data, 0, usize::from(len > 0), None)
 }

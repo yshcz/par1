@@ -31,7 +31,7 @@ const MAP_KEY_NAME: &str = "key";
 const MAP_VALUE_NAME: &str = "value";
 
 fn invalid_input(message: String) -> ParquetError {
-    ParquetError::InvalidInput(message)
+    ParquetError::invalid_input(message)
 }
 
 /// Converts an Arrow schema to a Parquet schema whose root is named
@@ -687,12 +687,13 @@ pub(crate) mod tests {
     /// `parquet`'s counterpart of an error, for comparing the variant and the
     /// message (`InvalidInput` is `ArrowError` there).
     fn as_parquet_error(e: &ParquetError) -> parquet::errors::ParquetError {
+        use par1_format::errors::ParquetErrorKind as K;
         use parquet::errors::ParquetError as Pq;
-        match e {
-            ParquetError::General(m) => Pq::General(m.clone()),
-            ParquetError::NYI(m) => Pq::NYI(m.clone()),
-            ParquetError::EOF(m) => Pq::EOF(m.clone()),
-            ParquetError::InvalidInput(m) => Pq::ArrowError(m.clone()),
+        match e.kind() {
+            K::General(m) => Pq::General(m.clone().into_owned()),
+            K::NYI(m) => Pq::NYI(m.clone().into_owned()),
+            K::EOF(m) => Pq::EOF(m.clone().into_owned()),
+            K::InvalidInput(m) => Pq::ArrowError(m.clone().into_owned()),
             other => panic!("schema conversion returned {other:?}"),
         }
     }
@@ -1152,7 +1153,13 @@ pub(crate) mod tests {
             Field::new("deep", ty, true),
         ]);
         let error = arrow_to_parquet_schema(&schema, false, None).unwrap_err();
-        assert!(matches!(error, ParquetError::InvalidInput(_)), "{error}");
+        assert!(
+            matches!(
+                error.kind(),
+                par1_format::errors::ParquetErrorKind::InvalidInput(_)
+            ),
+            "{error}"
+        );
         assert!(error.to_string().contains("nested deeper"), "{error}");
     }
 
@@ -1176,7 +1183,10 @@ pub(crate) mod tests {
             assert!(theirs.is_err(), "parquet converts {schema:?}");
             let ours = arrow_to_parquet_schema(&schema, false, None);
             assert!(
-                matches!(ours, Err(ParquetError::InvalidInput(_))),
+                matches!(
+                    (ours).as_ref().map_err(|e| e.kind()),
+                    Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
+                ),
                 "{ours:?}"
             );
         }

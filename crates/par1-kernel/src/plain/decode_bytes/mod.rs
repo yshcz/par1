@@ -62,7 +62,7 @@ pub struct AvailableViews {
 }
 
 fn eof(n: usize, len: usize) -> ParquetError {
-    ParquetError::EOF(format!("{n} PLAIN byte array values in {len} bytes"))
+    ParquetError::eof_fmt(format_args!("{n} PLAIN byte array values in {len} bytes"))
 }
 
 /// The PLAIN byte array values at the front of a page, one at a time.
@@ -104,7 +104,7 @@ pub fn skip(input: &[u8], n: usize) -> Result<usize> {
 
 /// An error for invalid UTF-8.
 pub(crate) fn invalid_utf8() -> ParquetError {
-    ParquetError::General("invalid UTF-8 in a byte array value".to_string())
+    ParquetError::general("invalid UTF-8 in a byte array value")
 }
 
 /// Whether `b` is valid UTF-8, with an ASCII fast path.
@@ -820,7 +820,7 @@ fn view_from_plain(
             .checked_add(start)
             .and_then(|a| u32::try_from(a).ok())
             .ok_or_else(|| {
-                ParquetError::General(format!(
+                ParquetError::general_fmt(format_args!(
                     "byte array value at {base} + {start} past the u32 offsets of views"
                 ))
             })?;

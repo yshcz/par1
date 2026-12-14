@@ -88,7 +88,7 @@ impl Compressor {
             Compression::GZIP(level) => gzip(level)?,
             Compression::BROTLI(level) => brotli(level)?,
             Compression::LZO => {
-                return Err(ParquetError::NYI(format!(
+                return Err(ParquetError::nyi_fmt(format_args!(
                     "The codec type {codec} is not supported yet"
                 )));
             }
@@ -200,7 +200,7 @@ impl Compressor {
         grow: Grow,
     ) -> Result<bool> {
         if input.len() > MAX_PAGE_LEN {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Cannot compress a page of {} bytes, more than the maximum of {MAX_PAGE_LEN}",
                 input.len()
             )));
@@ -255,7 +255,7 @@ impl Compressor {
     )]
     fn compress_with(&mut self, input: &[u8], out: &mut Vec<u8>, grow: Grow) -> Result<bool> {
         if input.len() > MAX_PAGE_LEN {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Cannot compress a page of {} bytes, more than the maximum of {MAX_PAGE_LEN}",
                 input.len()
             )));
@@ -615,7 +615,7 @@ impl Gzip {
             let status = self
                 .deflate
                 .compress(&input[read..], &mut out[start..], flush)
-                .map_err(|e| ParquetError::External(Box::new(e)))?;
+                .map_err(|e| ParquetError::external(Box::new(e)))?;
             let consumed = (self.deflate.total_in() - in_before) as usize;
             let written = (self.deflate.total_out() - out_before) as usize;
             out.truncate(start + written);
@@ -626,9 +626,7 @@ impl Gzip {
             }
 
             if consumed == 0 && written == 0 {
-                return Err(ParquetError::General(
-                    "deflate stopped making progress".to_string(),
-                ));
+                return Err(ParquetError::general("deflate stopped making progress"));
             }
 
             finish |= read == input.len();
@@ -683,7 +681,7 @@ impl Gzip {
             let status = self
                 .deflate
                 .compress(&input[read..], out.tail_mut(window), flush)
-                .map_err(|e| ParquetError::External(Box::new(e)))?;
+                .map_err(|e| ParquetError::external(Box::new(e)))?;
             let consumed = (self.deflate.total_in() - in_before) as usize;
             let written = (self.deflate.total_out() - out_before) as usize;
             out.advance(written);
@@ -694,9 +692,7 @@ impl Gzip {
             }
 
             if consumed == 0 && written == 0 {
-                return Err(ParquetError::General(
-                    "deflate stopped making progress".to_string(),
-                ));
+                return Err(ParquetError::general("deflate stopped making progress"));
             }
 
             finish |= read == input.len();
@@ -832,7 +828,7 @@ impl Brotli {
                 );
 
                 if !ok {
-                    result = Err(ParquetError::General("brotli encoder failed".to_string()));
+                    result = Err(ParquetError::general("brotli encoder failed"));
                     break;
                 }
 

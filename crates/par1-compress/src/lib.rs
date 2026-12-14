@@ -39,7 +39,7 @@ pub const MAX_PAGE_LEN: usize = i32::MAX as usize;
 
 #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
 fn external(e: impl std::error::Error + Send + Sync + 'static) -> ParquetError {
-    ParquetError::External(Box::new(e))
+    ParquetError::external(Box::new(e))
 }
 
 #[cfg(not(all(
@@ -50,5 +50,5 @@ fn external(e: impl std::error::Error + Send + Sync + 'static) -> ParquetError {
     feature = "brotli"
 )))]
 fn disabled(feature: &str) -> ParquetError {
-    ParquetError::General(format!("Disabled feature at compile time: {feature}"))
+    ParquetError::general_fmt(format_args!("Disabled feature at compile time: {feature}"))
 }

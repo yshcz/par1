@@ -196,8 +196,8 @@ impl WideTable {
     /// Doubles the table, which holds the `len` values of `page`.
     fn grow(&mut self, page: &[u8], width: usize) -> Result<()> {
         if self.bits >= 31 {
-            return Err(ParquetError::General(
-                "too many distinct values for the dictionary".to_string(),
+            return Err(ParquetError::general(
+                "too many distinct values for the dictionary",
             ));
         }
 
@@ -364,7 +364,7 @@ impl FlbaDictionary {
             Kernel::U128(k) if self.width == 16 => {
                 k.intern_with(16, &mut self.page, |d| d.intern(values, None, keys))
             }
-            _ => Err(ParquetError::General(format!(
+            _ => Err(ParquetError::general_fmt(format_args!(
                 "cannot intern 16-byte decimals in a dictionary of {}-byte values",
                 self.width
             ))),

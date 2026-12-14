@@ -180,7 +180,7 @@ fn encoded_nullable(mut ty: &DataType) -> bool {
 }
 
 pub(crate) fn incompatible(field: &Field, actual: &DataType) -> ParquetError {
-    ParquetError::InvalidInput(format!(
+    ParquetError::invalid_input_fmt(format_args!(
         "Incompatible type. Field '{}' has type {}, array has type {actual}",
         field.name(),
         logical_type(field.data_type()),
@@ -212,7 +212,7 @@ pub(crate) fn types_compatible(expected: &DataType, actual: &DataType) -> bool {
 
 pub(crate) fn check_flat(ty: &DataType) -> Result<()> {
     if logical_type(ty).is_nested() {
-        return Err(ParquetError::NYI(format!(
+        return Err(ParquetError::nyi_fmt(format_args!(
             "par1 cannot write {ty} columns yet"
         )));
     }
@@ -758,7 +758,7 @@ impl Gathered<'_> {
 }
 
 fn null_in_required(field: &Field) -> ParquetError {
-    ParquetError::InvalidInput(format!(
+    ParquetError::invalid_input_fmt(format_args!(
         "Column '{}' is declared as non-nullable but contains null values",
         field.name()
     ))

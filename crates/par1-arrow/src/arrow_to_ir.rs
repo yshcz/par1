@@ -120,8 +120,8 @@ fn translate_type(data: &A, policy: Policy, remaining: usize) -> Result<I> {
         A::Union(..) => match policy {
             Policy::Hint => I::Null,
             Policy::Strict => {
-                return Err(ParquetError::NYI(
-                    "Arrow union types cannot be translated to IR".to_owned(),
+                return Err(ParquetError::nyi(
+                    "Arrow union types cannot be translated to IR",
                 ));
             }
         },

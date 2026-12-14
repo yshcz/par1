@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use par1_format::errors::ParquetError;
 use par1_format::types::{Encoding, PageType};
 use par1_ir::buffer::SharedBuffer;
 use par1_ir::column::{ColumnData, Values};
@@ -260,12 +259,12 @@ fn mixing_buffered_rows_and_pre_encoded_chunks_requires_flush_row_group() {
     w.write(&batch).unwrap();
     assert_eq!(w.metrics().buffered_rows, 10);
     assert!(matches!(
-        w.begin_row_group(),
-        Err(ParquetError::InvalidInput(_))
+        (w.begin_row_group()).as_ref().map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
     assert!(matches!(
-        w.write_row_group(&mut []),
-        Err(ParquetError::InvalidInput(_))
+        (w.write_row_group(&mut [])).as_ref().map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
     // Writer remains open and usable.
     w.flush_row_group().unwrap();
@@ -471,12 +470,18 @@ fn invalid_options_rejected_before_writing_bytes() {
     let bad = WriteOptions::new().with_max_row_group_rows(Some(0));
     let mut out = Vec::new();
     let err = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), bad.clone()).unwrap_err();
-    assert!(matches!(err, ParquetError::InvalidInput(_)));
+    assert!(matches!(
+        err.kind(),
+        par1_format::errors::ParquetErrorKind::InvalidInput(_)
+    ));
     assert!(out.is_empty());
 
     let mut async_out = Vec::new();
     let err = AsyncParquetWriter::try_new_with(&mut async_out, schema, bad).unwrap_err();
-    assert!(matches!(err, ParquetError::InvalidInput(_)));
+    assert!(matches!(
+        err.kind(),
+        par1_format::errors::ParquetErrorKind::InvalidInput(_)
+    ));
     assert!(async_out.is_empty());
 }
 

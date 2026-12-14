@@ -366,8 +366,8 @@ fn intern_missing(
             table[k as usize] = UNMAPPED;
         }
         out.truncate(at);
-        return result.and(Err(ParquetError::General(
-            "dictionary entries interned partly".to_string(),
+        return result.and(Err(ParquetError::general(
+            "dictionary entries interned partly",
         )));
     }
     for (&k, &p) in pending.iter().zip(interned.iter()) {

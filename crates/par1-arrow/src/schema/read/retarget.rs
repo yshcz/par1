@@ -26,7 +26,7 @@ pub(super) struct Context<'a> {
 impl Context<'_> {
     fn column(&self, leaf: usize) -> Result<&ColumnDescriptor> {
         self.columns.get(leaf).map(AsRef::as_ref).ok_or_else(|| {
-            ParquetError::General(format!(
+            ParquetError::general_fmt(format_args!(
                 "The Arrow tree has a leaf {leaf} the schema has not"
             ))
         })
@@ -164,7 +164,7 @@ fn apply_hint(
         }
         ParquetFieldKind::Map { key, value } => {
             let DataType::Map(base_entries, _) = base.data_type() else {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "The Arrow tree has a map '{}' of type {}",
                     base.name(),
                     base.data_type()
@@ -214,7 +214,7 @@ fn apply_hint(
 }
 
 fn invalid(message: String) -> ParquetError {
-    ParquetError::InvalidInput(message)
+    ParquetError::invalid_input(message)
 }
 
 /// The field id in `field`'s `PARQUET:field_id` metadata.

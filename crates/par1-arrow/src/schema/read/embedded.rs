@@ -12,7 +12,7 @@ use par1_format::errors::{ParquetError, Result};
 use super::MAX_NESTING_DEPTH;
 
 fn general(message: String) -> ParquetError {
-    ParquetError::General(message)
+    ParquetError::general(message)
 }
 
 /// The most bytes the flatbuffer verifier may visit per byte of the
