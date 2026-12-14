@@ -22,7 +22,7 @@ use super::values::{Decision, PageStats, Step, ValueEncoder, ValuesPage};
 use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
 use delta::{DeltaSource, Fallback};
-use input::{ByteSource, Gather, LEN_PREFIX, Limits, plan, with_source};
+use input::{Gather, LEN_PREFIX, Limits, plan, with_source};
 use par1_kernel::dict::ByteDictionary;
 use par1_kernel::plain::bytes::PLAIN_SLACK;
 use par1_kernel::stats::{Extremes, prefix_key};
@@ -99,9 +99,10 @@ impl ByteArrayEncoder {
         })
     }
 
-    fn step_with<'a, S: DeltaSource<'a>>(
+    #[inline(never)]
+    fn step_with(
         &mut self,
-        src: &S,
+        src: &dyn DeltaSource<'_>,
         nulls: Option<Mask<'_>>,
         offset: usize,
         rows: usize,
@@ -164,9 +165,10 @@ impl ByteArrayEncoder {
 
     /// A step of a `DELTA_BYTE_ARRAY` page: encodes the valid values of the
     /// longest prefix of the rows that fits the next cut.
-    fn delta_step<'a, S: DeltaSource<'a>>(
+    #[inline(never)]
+    fn delta_step(
         &mut self,
-        src: &S,
+        src: &dyn DeltaSource<'_>,
         nulls: Option<Mask<'_>>,
         offset: usize,
         rows: usize,
@@ -220,6 +222,48 @@ impl ByteArrayEncoder {
         })
     }
 
+    #[inline(never)]
+    fn encode_plain_segment<'a>(
+        &mut self,
+        src: &dyn DeltaSource<'a>,
+        nulls: Option<Mask<'_>>,
+        offset: usize,
+        len: usize,
+        out: &mut Vec<u8>,
+        acc: Option<&mut Option<Extremes<'a>>>,
+    ) -> Result<()> {
+        src.encode_valid(nulls, offset, len, out, acc, &mut self.gather)?;
+        if let Some(hashes) = &mut self.hashes {
+            src.insert_valid(nulls, offset, len, hashes)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments, reason = "shared segment helper")]
+    fn encode_length_segment<'a>(
+        encoder: &mut par1_kernel::delta::DeltaLengthEncoder,
+        gather: &mut Gather,
+        hashes: Option<&mut ChunkHashes>,
+        src: &dyn DeltaSource<'a>,
+        bytes: bool,
+        want_stats: bool,
+        nulls: Option<Mask<'_>>,
+        offset: usize,
+        len: usize,
+        out: &mut Vec<u8>,
+        acc: &mut Option<Extremes<'a>>,
+    ) -> Result<()> {
+        src.put_length(encoder, out, bytes, nulls, offset, len, gather)?;
+        if bytes && want_stats {
+            src.extremes(nulls, offset, len, acc)?;
+        }
+        if let Some(hashes) = hashes.filter(|_| bytes) {
+            src.insert_valid(nulls, offset, len, hashes)?;
+        }
+        Ok(())
+    }
+
     /// Encodes the open page's values in the fallback encoding to `out`,
     /// and returns its statistics.
     fn encode_fallback(
@@ -238,11 +282,14 @@ impl ByteArrayEncoder {
                 for seg in segments {
                     let nulls = validity(&seg.array).filter(|_| seg.nulls > 0);
                     with_source!(seg.array.as_ref(), src => {
-                        let acc = want_stats.then_some(&mut acc);
-                        src.encode_valid(nulls, seg.offset, seg.len, out, acc, &mut self.gather)?;
-                        if let Some(hashes) = &mut self.hashes {
-                            src.insert_valid(nulls, seg.offset, seg.len, hashes)?;
-                        }
+                        self.encode_plain_segment(
+                            src,
+                            nulls,
+                            seg.offset,
+                            seg.len,
+                            out,
+                            want_stats.then_some(&mut acc),
+                        )?;
                     });
                 }
             }
@@ -254,16 +301,19 @@ impl ByteArrayEncoder {
                         let nulls = validity(&seg.array).filter(|_| seg.nulls > 0);
 
                         with_source!(seg.array.as_ref(), src => {
-                            let (o, l) = (seg.offset, seg.len);
-                            src.put_length(encoder, out, bytes, nulls, o, l, &mut self.gather)?;
-
-                            if bytes && want_stats {
-                                src.extremes(nulls, o, l, &mut acc)?;
-                            }
-
-                            if let Some(hashes) = self.hashes.as_mut().filter(|_| bytes) {
-                                src.insert_valid(nulls, o, l, hashes)?;
-                            }
+                            Self::encode_length_segment(
+                                encoder,
+                                &mut self.gather,
+                                self.hashes.as_deref_mut(),
+                                src,
+                                bytes,
+                                want_stats,
+                                nulls,
+                                seg.offset,
+                                seg.len,
+                                out,
+                                &mut acc,
+                            )?;
                         });
                     }
                 }
@@ -327,7 +377,7 @@ impl ValueEncoder for ByteArrayEncoder {
 
     fn step(&mut self, array: &IrColumn, offset: usize, rows: usize, force: bool) -> Result<Step> {
         let nulls = validity(array);
-        with_source!(array, src => self.step_with(&src, nulls, offset, rows, force))
+        with_source!(array, src => self.step_with(src, nulls, offset, rows, force))
     }
 
     fn check_due(&self) -> bool {

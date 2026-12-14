@@ -16,7 +16,9 @@ use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnPath;
 use par1_kernel::bloom::hash_bytes;
-use par1_kernel::plain::{PlainValue, encode_mapped};
+use par1_kernel::plain::PlainValue;
+#[cfg(not(target_endian = "little"))]
+use par1_kernel::plain::encode_mapped;
 
 use crate::options::WriteOptions;
 
@@ -61,7 +63,8 @@ pub(crate) struct ChunkHashes {
     /// The distinct hashes, if the column counts distinct values.
     distinct: Option<HashesSet>,
     hashes: Box<[u64; BLOCK]>,
-    /// PLAIN bytes of a block of converted values.
+    /// PLAIN bytes of a block of converted values (big-endian hosts).
+    #[cfg(not(target_endian = "little"))]
     bytes: Vec<u8>,
 }
 
@@ -123,6 +126,7 @@ impl ChunkHashes {
             filter: None,
             distinct: distinct.then(HashesSet::default),
             hashes: Box::new([0; BLOCK]),
+            #[cfg(not(target_endian = "little"))]
             bytes: Vec::new(),
         })))
     }
@@ -168,36 +172,63 @@ impl ChunkHashes {
 
     /// Inserts `values`, physical values whose PLAIN encoding is their
     /// little-endian bytes.
+    #[inline]
     pub(crate) fn insert_plain<P: PlainValue>(&mut self, values: &[P]) -> Result<()> {
-        let mut bytes = std::mem::take(&mut self.bytes);
-        let mut result = Ok(());
-        for block in values.chunks(BLOCK) {
-            bytes.clear();
-            encode_mapped(block, None, &mut bytes, P::plain_bytes);
-            result = self.insert_fixed(&bytes, P::WIDTH);
-
-            if result.is_err() {
-                break;
-            }
+        #[cfg(target_endian = "little")]
+        {
+            const { assert!(size_of::<P>() == P::WIDTH) };
+            // SAFETY: `PlainValue` is implemented only for padding-free primitive
+            // numbers whose native little-endian bytes equal their PLAIN encoding.
+            let raw = unsafe {
+                std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values))
+            };
+            self.insert_fixed(raw, P::WIDTH)
         }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut bytes = std::mem::take(&mut self.bytes);
+            let mut result = Ok(());
+            for block in values.chunks(BLOCK) {
+                bytes.clear();
+                encode_mapped(block, None, &mut bytes, P::plain_bytes);
+                result = self.insert_fixed(&bytes, P::WIDTH);
 
-        self.bytes = bytes;
-        result
+                if result.is_err() {
+                    break;
+                }
+            }
+
+            self.bytes = bytes;
+            result
+        }
     }
 
     /// Inserts byte array values.
+    #[inline]
     pub(crate) fn insert_bytes<'a>(
         &mut self,
-        values: impl Iterator<Item = &'a [u8]>,
+        mut values: impl Iterator<Item = &'a [u8]>,
     ) -> Result<()> {
-        let mut values = values.peekable();
+        self.insert_bytes_erased(&mut values)
+    }
 
-        if values.peek().is_none() {
+    #[inline(never)]
+    fn insert_bytes_erased(&mut self, values: &mut dyn Iterator<Item = &[u8]>) -> Result<()> {
+        let Some(first) = values.next() else {
             return Ok(());
-        }
-
+        };
         let (mut sink, hashes) = self.parts()?;
-        insert_values(&mut sink, hashes, values);
+        hashes[0] = hash(first);
+        let mut n = 1usize;
+        for v in values {
+            if n == BLOCK {
+                sink.insert(&hashes[..BLOCK]);
+                n = 0;
+            }
+            hashes[n] = hash(v);
+            n += 1;
+        }
+        sink.insert(&hashes[..n]);
         Ok(())
     }
 
@@ -215,11 +246,27 @@ impl ChunkHashes {
     /// `dictionary` is the number of values of the chunk's dictionary, if
     /// it has one, and `insert_dictionary` inserts them: they are distinct,
     /// so a chunk without other values counts them without hashing them.
+    #[inline]
     pub(crate) fn finish(
         &mut self,
         bloom: bool,
         dictionary: Option<usize>,
         insert_dictionary: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<ChunkSummary> {
+        let mut insert_dictionary = Some(insert_dictionary);
+        self.finish_erased(bloom, dictionary, &mut |this| {
+            insert_dictionary
+                .take()
+                .expect("insert_dictionary called once")(this)
+        })
+    }
+
+    #[inline(never)]
+    fn finish_erased(
+        &mut self,
+        bloom: bool,
+        dictionary: Option<usize>,
+        insert_dictionary: &mut dyn FnMut(&mut Self) -> Result<()>,
     ) -> Result<ChunkSummary> {
         let settings = self.bloom;
 

@@ -67,18 +67,19 @@ fn shared<T>(values: &Values<T>) -> Option<&SharedBuffer> {
     }
 }
 
+#[inline(never)]
 fn visit_buffers<'a>(
     column: &'a IrColumn,
-    mut visit: impl FnMut(&'a SharedBuffer) -> bool,
+    visit: &mut dyn FnMut(&'a SharedBuffer) -> bool,
 ) -> bool {
     if let Some(nulls) = column.nulls()
-        && !shared(nulls.bits()).is_some_and(&mut visit)
+        && !shared(nulls.bits()).is_some_and(&mut *visit)
     {
         return false;
     }
     macro_rules! one {
         ($v:expr) => {
-            shared($v).is_some_and(&mut visit)
+            shared($v).is_some_and(&mut *visit)
         };
     }
     match column.data() {
@@ -157,7 +158,7 @@ impl Cached {
         let same = self.window.as_ref() == Some(&window)
             && {
                 let mut old = self.buffers.iter();
-                visit_buffers(values, |new| {
+                visit_buffers(values, &mut |new| {
                     old.next().is_some_and(|old| {
                     (old.is_empty() && new.is_empty()) || (
                         old.alloc_id() == new.alloc_id()
@@ -171,7 +172,7 @@ impl Cached {
             };
         if !same {
             self.clear();
-            if visit_buffers(values, |buffer| {
+            if visit_buffers(values, &mut |buffer| {
                 self.buffers.push(buffer.clone());
                 true
             }) {
@@ -188,6 +189,8 @@ impl Cached {
         self.buffers.clear();
     }
 }
+
+type InternEntriesFn<'a> = &'a mut dyn FnMut(&[u32], &mut Vec<u32>) -> Result<()>;
 
 /// Parquet keys for the input dictionary's entries.
 #[derive(Debug, Default)]
@@ -215,6 +218,7 @@ impl Remap {
         self.table.resize(values.len(), UNMAPPED);
     }
 
+    #[inline]
     pub(crate) fn map(
         &mut self,
         array: KeyedInput<'_>,
@@ -222,6 +226,21 @@ impl Remap {
         len: usize,
         out: &mut Vec<u32>,
         intern: impl FnOnce(&[u32], &mut Vec<u32>) -> Result<()>,
+    ) -> Result<()> {
+        let mut intern = Some(intern);
+        self.map_erased(array, start, len, out, &mut |pending, interned| {
+            intern.take().expect("intern called once")(pending, interned)
+        })
+    }
+
+    #[inline(never)]
+    fn map_erased(
+        &mut self,
+        array: KeyedInput<'_>,
+        start: usize,
+        len: usize,
+        out: &mut Vec<u32>,
+        intern: InternEntriesFn<'_>,
     ) -> Result<()> {
         self.load(array.values);
         let validity = mask_window(array.nulls, start, len)?;
@@ -249,6 +268,7 @@ impl Remap {
         )
     }
 
+    #[inline]
     #[expect(clippy::too_many_arguments, reason = "same as map, plus sizing")]
     pub(crate) fn map_within(
         &mut self,
@@ -259,6 +279,30 @@ impl Remap {
         entry_len: impl Fn(usize) -> u32,
         out: &mut Vec<u32>,
         intern: impl FnOnce(&[u32], &mut Vec<u32>) -> Result<()>,
+    ) -> Result<Option<usize>> {
+        let mut intern = Some(intern);
+        self.map_within_erased(
+            array,
+            start,
+            len,
+            budget,
+            &entry_len,
+            out,
+            &mut |pending, interned| intern.take().expect("intern called once")(pending, interned),
+        )
+    }
+
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments, reason = "same as map, plus sizing")]
+    fn map_within_erased(
+        &mut self,
+        array: KeyedInput<'_>,
+        start: usize,
+        len: usize,
+        budget: usize,
+        entry_len: &dyn Fn(usize) -> u32,
+        out: &mut Vec<u32>,
+        intern: InternEntriesFn<'_>,
     ) -> Result<Option<usize>> {
         let values = array.values;
         self.load(values);
@@ -297,6 +341,7 @@ impl Remap {
     }
 }
 
+#[inline(never)]
 fn intern_missing(
     table: &mut [u32],
     pending: &mut Vec<u32>,
@@ -304,7 +349,7 @@ fn intern_missing(
     keys: &[u32],
     at: usize,
     out: &mut Vec<u32>,
-    intern: impl FnOnce(&[u32], &mut Vec<u32>) -> Result<()>,
+    intern: InternEntriesFn<'_>,
 ) -> Result<()> {
     pending.clear();
     for &k in keys {

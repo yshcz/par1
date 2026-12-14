@@ -123,19 +123,28 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
         start: usize,
         len: usize,
         acc: &mut Option<Extremes<'a>>,
-    ) -> Result<()> {
-        for (s, e) in valid_runs(mask_window(nulls, start, len)?, len) {
-            let (s, e) = (start + s, start + e);
-            let ext = acc.get_or_insert_with(|| Extremes::new(self.value(s)));
-            let mut x = *ext;
-            for i in s..e {
-                x.push(self.value(i));
-            }
+    ) -> Result<()>;
+}
 
-            *ext = x;
+#[inline(never)]
+pub(super) fn extremes_erased<'a>(
+    src: &dyn ByteSource<'a>,
+    nulls: Option<Mask<'_>>,
+    start: usize,
+    len: usize,
+    acc: &mut Option<Extremes<'a>>,
+) -> Result<()> {
+    for (s, e) in valid_runs(mask_window(nulls, start, len)?, len) {
+        let (s, e) = (start + s, start + e);
+        let ext = acc.get_or_insert_with(|| Extremes::new(src.value(s)));
+        let mut x = *ext;
+        for i in s..e {
+            x.push(src.value(i));
         }
-        Ok(())
+
+        *ext = x;
     }
+    Ok(())
 }
 
 impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
@@ -192,6 +201,16 @@ impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
                 .try_for_each(|(s, e)| window(encoder, s, e)),
         }
     }
+
+    fn extremes(
+        &self,
+        nulls: Option<Mask<'_>>,
+        start: usize,
+        len: usize,
+        acc: &mut Option<Extremes<'a>>,
+    ) -> Result<()> {
+        extremes_erased(self, nulls, start, len, acc)
+    }
 }
 
 impl<'a> DeltaSource<'a> for Views<'a, '_> {
@@ -227,9 +246,19 @@ impl<'a> DeltaSource<'a> for Views<'a, '_> {
             }
         })
     }
+
+    fn extremes(
+        &self,
+        nulls: Option<Mask<'_>>,
+        start: usize,
+        len: usize,
+        acc: &mut Option<Extremes<'a>>,
+    ) -> Result<()> {
+        extremes_erased(self, nulls, start, len, acc)
+    }
 }
 
-impl<'a, S: ByteSource<'a>> DeltaSource<'a> for Keyed<'a, S> {
+impl<'a> DeltaSource<'a> for Keyed<'a, '_> {
     fn put_delta(
         &self,
         encoder: &mut DeltaByteArrayEncoder,
@@ -261,5 +290,15 @@ impl<'a, S: ByteSource<'a>> DeltaSource<'a> for Keyed<'a, S> {
                 true => encoder.put_bytes_slices(out, values),
             }
         })
+    }
+
+    fn extremes(
+        &self,
+        nulls: Option<Mask<'_>>,
+        start: usize,
+        len: usize,
+        acc: &mut Option<Extremes<'a>>,
+    ) -> Result<()> {
+        extremes_erased(self, nulls, start, len, acc)
     }
 }
