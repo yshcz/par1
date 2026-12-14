@@ -692,7 +692,53 @@ pub fn decode_map_spaced<P: PlainValue, T: Copy + Default>(
     Ok(bytes)
 }
 
+#[cfg(target_endian = "little")]
+#[inline(never)]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "scatter_dense reads src with unaligned pointer loads"
+)]
+unsafe fn decode_spaced_u16(input: &[u8], validity: &Mask<'_>, dst: *mut u16) -> Result<usize> {
+    let validity = &exact_mask(validity)?;
+    let bytes = bytes_of(input, validity.valid_count(), 2)?;
+    // SAFETY: caller reserved `validity.len()` aligned `u16` slots at `dst`,
+    // and `input` holds `validity.valid_count()` 2-byte LE values.
+    unsafe { scatter_dense(validity, dst, input.as_ptr().cast::<u16>()) };
+    Ok(bytes)
+}
+
+#[cfg(target_endian = "little")]
+#[inline(never)]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "scatter_dense reads src with unaligned pointer loads"
+)]
+unsafe fn decode_spaced_u32(input: &[u8], validity: &Mask<'_>, dst: *mut u32) -> Result<usize> {
+    let validity = &exact_mask(validity)?;
+    let bytes = bytes_of(input, validity.valid_count(), 4)?;
+    // SAFETY: caller reserved `validity.len()` aligned `u32` slots at `dst`,
+    // and `input` holds `validity.valid_count()` 4-byte LE values.
+    unsafe { scatter_dense(validity, dst, input.as_ptr().cast::<u32>()) };
+    Ok(bytes)
+}
+
+#[cfg(target_endian = "little")]
+#[inline(never)]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "scatter_dense reads src with unaligned pointer loads"
+)]
+unsafe fn decode_spaced_u64(input: &[u8], validity: &Mask<'_>, dst: *mut u64) -> Result<usize> {
+    let validity = &exact_mask(validity)?;
+    let bytes = bytes_of(input, validity.valid_count(), 8)?;
+    // SAFETY: caller reserved `validity.len()` aligned `u64` slots at `dst`,
+    // and `input` holds `validity.valid_count()` 8-byte LE values.
+    unsafe { scatter_dense(validity, dst, input.as_ptr().cast::<u64>()) };
+    Ok(bytes)
+}
+
 /// [`decode_map_spaced`] without a conversion.
+#[inline]
 pub fn decode_spaced<T: PlainValue + Default>(
     input: &[u8],
     validity: &Mask<'_>,
@@ -700,17 +746,25 @@ pub fn decode_spaced<T: PlainValue + Default>(
 ) -> Result<usize> {
     #[cfg(target_endian = "little")]
     {
-        const { assert!(size_of::<T>() == size_of::<T::PlainBytes>()) };
-        let validity = &exact_mask(validity)?;
-        let bytes = bytes_of(input, validity.valid_count(), size_of::<T>())?;
+        const {
+            assert!(size_of::<T>() == size_of::<T::PlainBytes>());
+            assert!(align_of::<T>() == size_of::<T>());
+        }
         let len = validity.len();
         reserve(out, len)?;
-        let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
-        // SAFETY: the reserve makes `dst` writable for `len` values, and
-        // `input` has `valid` values, whose little-endian bytes are their
-        // values, as any bytes are of the sealed `T`
-        unsafe { scatter_dense(validity, dst, input.as_ptr().cast::<T>()) };
-        // SAFETY: `scatter_dense` initialized `len` values after the length
+        let dst = out.spare_capacity_mut().as_mut_ptr();
+        // SAFETY: `PlainValue` is sealed to `{u16, i32, u32, f32, i64, u64, f64}`,
+        // all padding-free with zero `Default` and `align == size`, and `reserve`
+        // allocated `len` writable slots at `dst`.
+        let bytes = unsafe {
+            match size_of::<T>() {
+                2 => decode_spaced_u16(input, validity, dst.cast::<u16>())?,
+                4 => decode_spaced_u32(input, validity, dst.cast::<u32>())?,
+                8 => decode_spaced_u64(input, validity, dst.cast::<u64>())?,
+                _ => unreachable!("unsupported PlainValue width"),
+            }
+        };
+        // SAFETY: `decode_spaced_*` initialized `len` values after `out.len()`.
         unsafe { out.set_len(out.len() + len) };
         Ok(bytes)
     }
@@ -845,7 +899,7 @@ fn decode_wide<T: DecimalNative>(
 }
 
 macro_rules! decimal_native {
-    ($t:ty, [$($w:literal),*]) => {
+    ($t:ty) => {
         impl DecimalNative for $t {}
 
         impl private::Decimal for $t {
@@ -853,7 +907,11 @@ macro_rules! decimal_native {
             fn from_be_tail(b: &[u8]) -> Self {
                 const SIZE: usize = size_of::<$t>();
                 let b = &b[b.len().saturating_sub(SIZE)..];
-                let sign = if b.first().is_some_and(|&x| x & 0x80 != 0) { 0xff } else { 0 };
+                let sign = if b.first().is_some_and(|&x| x & 0x80 != 0) {
+                    0xff
+                } else {
+                    0
+                };
                 let mut buf = [sign; SIZE];
                 buf[SIZE - b.len()..].copy_from_slice(b);
                 <$t>::from_be_bytes(buf)
@@ -865,25 +923,48 @@ macro_rules! decimal_native {
                 width: usize,
                 out: &mut Vec<Self>,
             ) -> Result<usize> {
-                match width {
-                    $($w => decode_fixed_map::<$w, $t>(input, n, out, |b| {
-                        let mut buf = [0u8; size_of::<$t>()];
-                        buf[..$w].copy_from_slice(&b);
-                        <$t>::from_be_bytes(buf) >> (8 * (size_of::<$t>() - $w)) as u8
-                    }),)*
-                    _ => decode_wide(input, n, width, out),
+                const SIZE: usize = size_of::<$t>();
+                if width == 0 || width > SIZE {
+                    return decode_wide(input, n, width, out);
                 }
+                let bytes = bytes_of(input, n, width)?;
+                reserve(out, n)?;
+                let dst = &mut out.spare_capacity_mut()[..n];
+                if width == SIZE {
+                    for (d, raw) in dst.iter_mut().zip(input[..bytes].as_chunks::<SIZE>().0) {
+                        d.write(<$t>::from_be_bytes(*raw));
+                    }
+                } else {
+                    let shift = (8 * (SIZE - width)) as u32;
+                    let src = input.as_ptr();
+                    let safe = input
+                        .len()
+                        .checked_sub(SIZE)
+                        .map_or(0, |avail| (avail / width + 1).min(n));
+                    for (i, d) in dst[..safe].iter_mut().enumerate() {
+                        // SAFETY: `i < safe` guarantees `i * width + SIZE <= input.len()`.
+                        let raw =
+                            unsafe { src.add(i * width).cast::<[u8; SIZE]>().read_unaligned() };
+                        d.write(<$t>::from_be_bytes(raw) >> shift);
+                    }
+                    for (i, d) in dst.iter_mut().enumerate().skip(safe) {
+                        let mut buf = [0u8; SIZE];
+                        let at = i * width;
+                        buf[..width].copy_from_slice(&input[at..at + width]);
+                        d.write(<$t>::from_be_bytes(buf) >> shift);
+                    }
+                }
+                // SAFETY: all `n` slots after `out.len()` were written above.
+                unsafe { out.set_len(out.len() + n) };
+                Ok(bytes)
             }
         }
     };
 }
 
-decimal_native!(i32, [1, 2, 3, 4]);
-decimal_native!(i64, [1, 2, 3, 4, 5, 6, 7, 8]);
-decimal_native!(
-    i128,
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-);
+decimal_native!(i32);
+decimal_native!(i64);
+decimal_native!(i128);
 impl DecimalNative for [u8; 32] {}
 
 impl private::Decimal for [u8; 32] {

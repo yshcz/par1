@@ -95,7 +95,7 @@ impl<'a> Extremes<'a> {
     #[inline(always)]
     pub fn push_with_head(&mut self, value: &'a [u8], head: u64) {
         if !self.inside(head) {
-            self.push_edge(value, head, |d| prefix_key(&value[d..]));
+            self.push_edge(value, head, value);
         }
     }
 
@@ -112,10 +112,10 @@ impl<'a> Extremes<'a> {
         head > self.min_head && head < self.max_head
     }
 
-    /// Adds `value`, whose [`prefix_key`] is `head`, and whose [`prefix_key`] from
-    /// `depth` is `key(depth)` for a `depth` of at most its length.
+    /// Adds `value`, whose [`prefix_key`] is `head`. `backing` starts at
+    /// `value` and may include trailing slack bytes for fast 8-byte key loads.
     #[inline(always)]
-    pub(crate) fn push_edge(&mut self, value: &'a [u8], head: u64, key: impl FnOnce(usize) -> u64) {
+    pub(crate) fn push_edge(&mut self, value: &'a [u8], head: u64, backing: &[u8]) {
         if head > self.max_head {
             // The first 8 bytes of the new max and the min differ
             (self.max, self.max_head) = (value, head);
@@ -124,13 +124,13 @@ impl<'a> Extremes<'a> {
             (self.min, self.min_head) = (value, head);
             (self.depth, self.min_key, self.max_key) = (0, head, self.max_head);
         } else if head == self.max_head || head == self.min_head {
-            self.push_tied(value, key);
+            self.push_tied(value, head, backing);
         }
     }
 
     /// [`Self::push_edge`] of a value whose [`prefix_key`] equals that of `min` or `max`.
     #[inline(always)]
-    fn push_tied(&mut self, value: &'a [u8], key: impl FnOnce(usize) -> u64) {
+    fn push_tied(&mut self, value: &'a [u8], head: u64, backing: &[u8]) {
         let d = self.depth;
 
         if value.len() < d || !same_prefix(value, self.min, d) {
@@ -138,7 +138,13 @@ impl<'a> Extremes<'a> {
         }
 
         // With a `depth` of at least 8, the heads stay those of the common prefix
-        let k = key(d);
+        let k = if d == 0 {
+            head
+        } else if let Some(w) = backing.get(d..).and_then(|s| s.first_chunk::<8>()) {
+            prefix_of_head(u64::from_le_bytes(*w), value.len() - d)
+        } else {
+            prefix_key(&value[d..])
+        };
 
         // Keys that tie on 8 bytes of both values tie on those bytes
         let from = |other: &[u8]| {

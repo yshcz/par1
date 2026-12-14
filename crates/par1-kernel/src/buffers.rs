@@ -128,7 +128,7 @@ pub(crate) fn append_prefixed(
 
 /// Appends `prefix`, then `suffix`, to `values`, as [`append_prefixed`]
 /// does; on an error `values` is unchanged.
-#[inline(always)]
+#[inline(never)]
 pub(crate) fn append_two(values: &mut Vec<u8>, prefix: &[u8], suffix: &[u8]) -> Result<()> {
     let len = values.len();
     let total = prefix
