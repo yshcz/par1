@@ -79,6 +79,23 @@ pub trait Bits: Copy + Eq + Send + std::fmt::Debug + sealed::Sealed {
 
     /// The value of `WIDTH` little-endian bytes.
     fn get_le(bytes: &[u8]) -> Self;
+
+    /// Clears `dict` through a non-generic helper inside `par1-kernel`.
+    #[doc(hidden)]
+    fn clear_dict(dict: &mut FixedDictionary<Self>);
+
+    /// Reserves room in `dict` through a non-generic helper inside `par1-kernel`.
+    #[doc(hidden)]
+    fn reserve_dict(dict: &mut FixedDictionary<Self>, additional: usize);
+
+    /// Interns `values` into `dict` through a non-generic helper inside `par1-kernel`.
+    #[doc(hidden)]
+    fn intern_dict(
+        dict: &mut FixedDictionary<Self>,
+        values: &[Self],
+        range: Option<(Self, Self)>,
+        keys: &mut Vec<u32>,
+    ) -> Result<()>;
 }
 
 impl sealed::Sealed for u32 {}
@@ -117,6 +134,26 @@ impl Bits for u32 {
     fn get_le(bytes: &[u8]) -> Self {
         Self::from_le_bytes(bytes.try_into().unwrap())
     }
+
+    #[inline(always)]
+    fn clear_dict(dict: &mut FixedDictionary<Self>) {
+        clear_u32(dict);
+    }
+
+    #[inline(always)]
+    fn reserve_dict(dict: &mut FixedDictionary<Self>, additional: usize) {
+        reserve_u32(dict, additional);
+    }
+
+    #[inline(always)]
+    fn intern_dict(
+        dict: &mut FixedDictionary<Self>,
+        values: &[Self],
+        range: Option<(Self, Self)>,
+        keys: &mut Vec<u32>,
+    ) -> Result<()> {
+        intern_u32(dict, values, range, keys)
+    }
 }
 
 impl sealed::Sealed for u64 {}
@@ -154,6 +191,26 @@ impl Bits for u64 {
     #[inline(always)]
     fn get_le(bytes: &[u8]) -> Self {
         Self::from_le_bytes(bytes.try_into().unwrap())
+    }
+
+    #[inline(always)]
+    fn clear_dict(dict: &mut FixedDictionary<Self>) {
+        clear_u64(dict);
+    }
+
+    #[inline(always)]
+    fn reserve_dict(dict: &mut FixedDictionary<Self>, additional: usize) {
+        reserve_u64(dict, additional);
+    }
+
+    #[inline(always)]
+    fn intern_dict(
+        dict: &mut FixedDictionary<Self>,
+        values: &[Self],
+        range: Option<(Self, Self)>,
+        keys: &mut Vec<u32>,
+    ) -> Result<()> {
+        intern_u64(dict, values, range, keys)
     }
 }
 
@@ -198,6 +255,26 @@ impl Bits for u128 {
     fn get_le(bytes: &[u8]) -> Self {
         Self::from_le_bytes(bytes.try_into().unwrap())
     }
+
+    #[inline(always)]
+    fn clear_dict(dict: &mut FixedDictionary<Self>) {
+        clear_u128(dict);
+    }
+
+    #[inline(always)]
+    fn reserve_dict(dict: &mut FixedDictionary<Self>, additional: usize) {
+        reserve_u128(dict, additional);
+    }
+
+    #[inline(always)]
+    fn intern_dict(
+        dict: &mut FixedDictionary<Self>,
+        values: &[Self],
+        range: Option<(Self, Self)>,
+        keys: &mut Vec<u32>,
+    ) -> Result<()> {
+        intern_u128(dict, values, range, keys)
+    }
 }
 
 /// A value interned by its bit pattern: `i32`, `u32` and `f32` as `u32`, `i64`,
@@ -210,6 +287,15 @@ pub trait FixedValue: Copy + sealed::Sealed {
     /// The bit pattern, which for numbers is also their PLAIN encoding in
     /// little-endian order.
     fn bits(self) -> Self::Bits;
+
+    /// Interns `values` into `dict` via the shared `Self::Bits` implementation.
+    #[doc(hidden)]
+    fn intern_slice(
+        dict: &mut FixedDictionary<Self::Bits>,
+        values: &[Self],
+        range: Option<(Self, Self)>,
+        keys: &mut Vec<u32>,
+    ) -> Result<()>;
 }
 
 macro_rules! fixed_value {
@@ -220,6 +306,30 @@ macro_rules! fixed_value {
             #[inline(always)]
             fn bits(self) -> $bits {
                 $to(self)
+            }
+
+            #[inline]
+            fn intern_slice(
+                dict: &mut FixedDictionary<$bits>,
+                values: &[Self],
+                range: Option<(Self, Self)>,
+                keys: &mut Vec<u32>,
+            ) -> Result<()> {
+                const {
+                    assert!(size_of::<Self>() == size_of::<$bits>());
+                    assert!(align_of::<Self>() == align_of::<$bits>());
+                }
+                // SAFETY: `Self` and `$bits` have identical size, alignment,
+                // no padding, and bit-identical representation (`to_bits` / `cast_unsigned`).
+                let raw = unsafe {
+                    std::slice::from_raw_parts(values.as_ptr().cast::<$bits>(), values.len())
+                };
+                <$bits as Bits>::intern_dict(
+                    dict,
+                    raw,
+                    range.map(|(lo, hi)| (lo.bits(), hi.bits())),
+                    keys,
+                )
             }
         }
     )*};
@@ -255,11 +365,48 @@ macro_rules! fixed_bytes {
                 b[16 - $w..].copy_from_slice(&self);
                 u128::from_be_bytes(b)
             }
+
+            #[inline]
+            fn intern_slice(
+                dict: &mut FixedDictionary<u128>,
+                values: &[Self],
+                range: Option<(Self, Self)>,
+                keys: &mut Vec<u32>,
+            ) -> Result<()> {
+                intern_be_bytes_u128(
+                    dict,
+                    $w,
+                    values.as_flattened(),
+                    range.map(|(lo, hi)| (lo.bits(), hi.bits())),
+                    keys,
+                )
+            }
         }
     )*};
 }
 
-fixed_bytes!(9 10 11 12 13 14 15 16);
+fixed_bytes!(9 10 11 12 13 14 15);
+
+impl sealed::Sealed for [u8; 16] {}
+
+impl FixedValue for [u8; 16] {
+    type Bits = u128;
+
+    #[inline(always)]
+    fn bits(self) -> u128 {
+        u128::from_be_bytes(self)
+    }
+
+    #[inline]
+    fn intern_slice(
+        dict: &mut FixedDictionary<u128>,
+        values: &[Self],
+        range: Option<(Self, Self)>,
+        keys: &mut Vec<u32>,
+    ) -> Result<()> {
+        dict.intern_bits(values, range.map(|(lo, hi)| (lo.bits(), hi.bits())), keys)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Strategy {
@@ -770,6 +917,109 @@ impl<K: Bits> Default for FixedDictionary<K> {
     }
 }
 
+#[inline(never)]
+fn clear_u32(dict: &mut FixedDictionary<u32>) {
+    dict.clear_impl();
+}
+
+#[inline(never)]
+fn clear_u64(dict: &mut FixedDictionary<u64>) {
+    dict.clear_impl();
+}
+
+#[inline(never)]
+fn clear_u128(dict: &mut FixedDictionary<u128>) {
+    dict.clear_impl();
+}
+
+#[inline(never)]
+fn reserve_u32(dict: &mut FixedDictionary<u32>, additional: usize) {
+    dict.reserve_impl(additional);
+}
+
+#[inline(never)]
+fn reserve_u64(dict: &mut FixedDictionary<u64>, additional: usize) {
+    dict.reserve_impl(additional);
+}
+
+#[inline(never)]
+fn reserve_u128(dict: &mut FixedDictionary<u128>, additional: usize) {
+    dict.reserve_impl(additional);
+}
+
+#[inline(never)]
+fn intern_u32(
+    dict: &mut FixedDictionary<u32>,
+    values: &[u32],
+    range: Option<(u32, u32)>,
+    keys: &mut Vec<u32>,
+) -> Result<()> {
+    dict.intern_bits(values, range, keys)
+}
+
+#[inline(never)]
+fn intern_u64(
+    dict: &mut FixedDictionary<u64>,
+    values: &[u64],
+    range: Option<(u64, u64)>,
+    keys: &mut Vec<u32>,
+) -> Result<()> {
+    dict.intern_bits(values, range, keys)
+}
+
+#[inline(never)]
+fn intern_u128(
+    dict: &mut FixedDictionary<u128>,
+    values: &[u128],
+    range: Option<(u128, u128)>,
+    keys: &mut Vec<u32>,
+) -> Result<()> {
+    dict.intern_bits(values, range, keys)
+}
+
+#[inline(never)]
+fn intern_be_bytes_u128(
+    dict: &mut FixedDictionary<u128>,
+    width: usize,
+    bytes: &[u8],
+    range: Option<(u128, u128)>,
+    keys: &mut Vec<u32>,
+) -> Result<()> {
+    debug_assert!((9..=16).contains(&width));
+    debug_assert!(bytes.len().is_multiple_of(width));
+    let count = bytes.len() / width;
+    if count == 0 {
+        return Ok(());
+    }
+    dict.prepare_strategy(range)?;
+    let start = keys.len();
+    keys.resize(start + count, 0);
+    let mut staged = [0u128; BLOCK];
+    let pad = 16 - width;
+    let mut at = 0usize;
+    for out in keys[start..].chunks_mut(BLOCK) {
+        let n = out.len();
+        let chunk_bytes = &bytes[at..at + n * width];
+        if width == 16 {
+            for (dst, raw) in staged[..n].iter_mut().zip(chunk_bytes.as_chunks::<16>().0) {
+                *dst = u128::from_be_bytes(*raw);
+            }
+        } else {
+            for (dst, raw) in staged[..n].iter_mut().zip(chunk_bytes.chunks_exact(width)) {
+                let mut b = [0u8; 16];
+                b[pad..].copy_from_slice(raw);
+                *dst = u128::from_be_bytes(b);
+            }
+        }
+        if let Err(e) = dict.intern_blocks(&staged[..n], out) {
+            keys.truncate(start);
+            return Err(e);
+        }
+        at += n * width;
+    }
+    Ok(())
+}
+
 impl<K: Bits> FixedDictionary<K> {
     /// An empty dictionary with a fresh hash seed.
     pub fn new() -> Self {
@@ -790,7 +1040,12 @@ impl<K: Bits> FixedDictionary<K> {
     }
 
     /// Removes all values, keeping the allocations.
+    #[inline]
     pub fn clear(&mut self) {
+        K::clear_dict(self);
+    }
+
+    fn clear_impl(&mut self) {
         match self.strategy {
             Strategy::Empty => {}
             Strategy::Direct => self.reset_table(),
@@ -845,7 +1100,12 @@ impl<K: Bits> FixedDictionary<K> {
 
     /// Makes room for `additional` more distinct values without growing the page or,
     /// unless values are looked up directly, the hash table.
+    #[inline]
     pub fn reserve(&mut self, additional: usize) {
+        K::reserve_dict(self, additional);
+    }
+
+    fn reserve_impl(&mut self, additional: usize) {
         // Errors only for sizes that `intern` could not reach anyway
         let _ = self.page.try_reserve(additional.saturating_mul(K::WIDTH));
 
@@ -864,18 +1124,17 @@ impl<K: Bits> FixedDictionary<K> {
     /// interned correctly, just slower. Floats should pass `None`.
     ///
     /// On error `keys` is unchanged, and the dictionary holds some of the values.
+    #[inline]
     pub fn intern<T: FixedValue<Bits = K>>(
         &mut self,
         values: &[T],
         range: Option<(T, T)>,
         keys: &mut Vec<u32>,
     ) -> Result<()> {
-        if values.is_empty() {
-            return Ok(());
-        }
+        T::intern_slice(self, values, range, keys)
+    }
 
-        let range = range.map(|(lo, hi)| (lo.bits(), hi.bits()));
-
+    fn prepare_strategy(&mut self, range: Option<(K, K)>) -> Result<()> {
         match (self.strategy, range) {
             (Strategy::Empty, Some((lo, hi))) if hi.offset_from(lo) <= DIRECT_MAX_SPAN => {
                 self.start_direct(lo, hi);
@@ -887,15 +1146,25 @@ impl<K: Bits> FixedDictionary<K> {
             (Strategy::Direct, Some((lo, hi))) => self.cover(lo, hi),
             _ => {}
         }
+        Ok(())
+    }
 
+    fn intern_bits<T: FixedValue<Bits = K>>(
+        &mut self,
+        values: &[T],
+        range: Option<(K, K)>,
+        keys: &mut Vec<u32>,
+    ) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        self.prepare_strategy(range)?;
         let start = keys.len();
         keys.resize(start + values.len(), 0);
         let result = self.intern_blocks(values, &mut keys[start..]);
-
         if result.is_err() {
             keys.truncate(start);
         }
-
         result
     }
 
