@@ -23,37 +23,54 @@ use super::views::Views;
 use crate::selection::MaskSlice;
 use crate::value::{Batch, ByteValues, DictEmit};
 
+#[cold]
+#[inline(never)]
+fn plain_eof_prefix() -> ParquetError {
+    ParquetError::EOF("PLAIN byte array truncated in length prefix".to_string())
+}
+
+#[cold]
+#[inline(never)]
+fn plain_eof_value() -> ParquetError {
+    ParquetError::EOF("PLAIN byte array value extends past end of page".to_string())
+}
+
+#[cold]
+#[inline(never)]
+fn ensure_plain_slow(source: &mut dyn PlainSource, need: usize, is_prefix: bool) -> Result<()> {
+    if source.ensure(need)? {
+        Ok(())
+    } else if is_prefix {
+        Err(plain_eof_prefix())
+    } else {
+        Err(plain_eof_value())
+    }
+}
+
 /// Reads the next PLAIN `(val_start, val_end)` byte range starting at `p`,
 /// ensuring bytes exist in `source`.
-#[inline(always)]
-fn next_plain_range<S: PlainSource>(source: &mut S, p: usize) -> Result<(usize, usize)> {
-    let val_start = p.checked_add(4).ok_or_else(|| {
-        ParquetError::EOF("PLAIN byte array truncated in length prefix".to_string())
-    })?;
-    if !source.ensure(val_start)? {
-        return Err(ParquetError::EOF(
-            "PLAIN byte array truncated in length prefix".to_string(),
-        ));
+#[inline]
+fn next_plain_range(source: &mut dyn PlainSource, p: usize) -> Result<(usize, usize)> {
+    let val_start = p.checked_add(4).ok_or_else(plain_eof_prefix)?;
+    let mut avail = source.avail();
+    if val_start > avail.len() {
+        ensure_plain_slow(source, val_start, true)?;
+        avail = source.avail();
     }
-    let avail = source.avail();
     let len = u32::from_le_bytes([avail[p], avail[p + 1], avail[p + 2], avail[p + 3]]) as usize;
-    let val_end = val_start.checked_add(len).ok_or_else(|| {
-        ParquetError::EOF("PLAIN byte array value extends past end of page".to_string())
-    })?;
-    if !source.ensure(val_end)? {
-        return Err(ParquetError::EOF(
-            "PLAIN byte array value extends past end of page".to_string(),
-        ));
+    let val_end = val_start.checked_add(len).ok_or_else(plain_eof_value)?;
+    if val_end > avail.len() {
+        ensure_plain_slow(source, val_end, false)?;
     }
     Ok((val_start, val_end))
 }
 
 /// Skips `gap` unselected rows in `levels` and `source`.
 #[inline]
-fn skip_gap<S: PlainSource>(
+fn skip_gap(
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
-    source: &mut S,
+    source: &mut dyn PlainSource,
     pos: &mut usize,
     gap: usize,
 ) -> Result<()> {
@@ -88,51 +105,48 @@ fn rewind_levels<'a>(
 }
 
 /// Output sink driven by [`select_plain_with_sink`].
-///
-/// Sinks with `CAN_STOP == false` compile away level-decoder snapshotting and
-/// per-row stop tracking in the shared run loop.
 trait PlainSelectSink {
-    const CAN_STOP: bool;
+    /// Whether the sink may return early with `Some(stop_at)` or [`DictEmit::Stop`].
+    fn can_stop(&self) -> bool;
 
     /// Emits `count` consecutive valid rows, returning `Some(k)` if stopped at
-    /// row `k < count` (only possible when `CAN_STOP` is true).
-    fn emit_valid_run<S: PlainSource>(
+    /// row `k < count` (only possible when [`Self::can_stop`] is true).
+    fn emit_valid_run(
         &mut self,
-        source: &mut S,
+        source: &mut dyn PlainSource,
         pos: &mut usize,
         count: usize,
         batch: &mut Batch,
     ) -> Result<Option<usize>>;
 
     /// Emits `count` consecutive null rows, returning `Some(k)` if stopped at
-    /// row `k < count` (only possible when `CAN_STOP` is true).
+    /// row `k < count` (only possible when [`Self::can_stop`] is true).
     fn emit_null_run(&mut self, count: usize, batch: &mut Batch) -> Result<Option<usize>>;
 
     /// Emits one null row in a mixed-validity 64-row chunk.
     fn emit_null(&mut self) -> Result<DictEmit>;
 
     /// Emits one valid row from `source` at `*pos` in a mixed-validity chunk.
-    fn emit_valid_one<S: PlainSource>(
-        &mut self,
-        source: &mut S,
-        pos: &mut usize,
-    ) -> Result<DictEmit>;
+    fn emit_valid_one(&mut self, source: &mut dyn PlainSource, pos: &mut usize)
+    -> Result<DictEmit>;
 }
 
-/// Shared run-driven `PLAIN` `BYTE_ARRAY` selective scan over any
-/// [`PlainSource`] and [`PlainSelectSink`].
+/// Shared run-driven `PLAIN` `BYTE_ARRAY` selective scan over erased
+/// [`PlainSource`] and [`PlainSelectSink`] implementations.
+#[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "shared selective scan state")]
-fn select_plain_with_sink<S: PlainSource, K: PlainSelectSink>(
+fn select_plain_with_sink(
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
-    source: &mut S,
+    source: &mut dyn PlainSource,
     pos: &mut usize,
     sel: &MaskSlice<'_>,
     scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
-    sink: &mut K,
+    sink: &mut dyn PlainSelectSink,
 ) -> Result<usize> {
     let total = sel.len();
+    let can_stop = sink.can_stop();
     let mut row_pos = 0usize;
 
     for run in sel.runs_in(0, total) {
@@ -151,7 +165,7 @@ fn select_plain_with_sink<S: PlainSource, K: PlainSelectSink>(
         let mut run_row = run.start;
         while run_row < run.end {
             let rem = run.end - run_row;
-            let saved_levels = K::CAN_STOP.then(|| levels.clone());
+            let saved_levels = can_stop.then(|| levels.clone());
             let all_valid = levels.skip_max_runs(rem)?;
             if all_valid > 0 {
                 if let Some(stop_at) = sink.emit_valid_run(source, pos, all_valid, batch)? {
@@ -183,7 +197,7 @@ fn select_plain_with_sink<S: PlainSource, K: PlainSelectSink>(
             }
 
             let v_word = read_u64_le(scratch.as_slice(), 0) & low_bits(chunk_rows as u32);
-            if K::CAN_STOP {
+            if can_stop {
                 let mut out_valid_word = 0u64;
                 let mut out_count = 0usize;
                 let mut stopped_at: Option<usize> = None;
@@ -235,19 +249,23 @@ fn select_plain_with_sink<S: PlainSource, K: PlainSelectSink>(
     Ok(total)
 }
 
-struct EmitSink<'a, E> {
+type PlainEmitFn<'a> = &'a mut dyn FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>;
+type DeltaEmitFn<'a> = &'a mut dyn FnMut(Option<(Option<usize>, &[u8])>) -> Result<DictEmit>;
+
+struct EmitSink<'a> {
     validate_utf8: bool,
     staged: &'a mut StagedUtf8,
-    emit: E,
+    emit: PlainEmitFn<'a>,
 }
 
-impl<E: FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>> PlainSelectSink for EmitSink<'_, E> {
-    const CAN_STOP: bool = true;
+impl PlainSelectSink for EmitSink<'_> {
+    fn can_stop(&self) -> bool {
+        true
+    }
 
-    #[inline]
-    fn emit_valid_run<S: PlainSource>(
+    fn emit_valid_run(
         &mut self,
-        source: &mut S,
+        source: &mut dyn PlainSource,
         pos: &mut usize,
         count: usize,
         batch: &mut Batch,
@@ -264,7 +282,6 @@ impl<E: FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>> PlainSelectSink for E
         Ok(None)
     }
 
-    #[inline]
     fn emit_null_run(&mut self, count: usize, batch: &mut Batch) -> Result<Option<usize>> {
         for i in 0..count {
             if matches!(self.emit_null()?, DictEmit::Stop) {
@@ -278,15 +295,13 @@ impl<E: FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>> PlainSelectSink for E
         Ok(None)
     }
 
-    #[inline(always)]
     fn emit_null(&mut self) -> Result<DictEmit> {
         (self.emit)(None)
     }
 
-    #[inline(always)]
-    fn emit_valid_one<S: PlainSource>(
+    fn emit_valid_one(
         &mut self,
-        source: &mut S,
+        source: &mut dyn PlainSource,
         pos: &mut usize,
     ) -> Result<DictEmit> {
         let (val_start, val_end) = next_plain_range(source, *pos)?;
@@ -303,29 +318,21 @@ impl<E: FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>> PlainSelectSink for E
     }
 }
 
-/// `PLAIN` `BYTE_ARRAY` selective scan over any [`PlainSource`]:
-/// - Iterates selected runs directly via [`MaskSlice::runs_in`], skipping
-///   unselected gaps via [`PlainSource::skip_values`] without touching or
-///   validating skipped rows.
-/// - Invokes `emit` only for selected rows and rewinds `levels` on
-///   [`DictEmit::Stop`].
-/// - Stages scattered non-ASCII accepted values in [`StagedUtf8`] with
-///   Conditional-NUL Boundary Isolation and flushes before returning any
-///   framing, level, decompression, or emit error.
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "shared PLAIN byte-array selective scan reusing chunk scratch"
 )]
-pub(super) fn select_plain_bytes_from<S: PlainSource>(
+fn select_plain_bytes_erased(
     nullable: bool,
     validate_utf8: bool,
     levels: &mut LevelDecoder<'_>,
-    source: &mut S,
+    source: &mut dyn PlainSource,
     pos: &mut usize,
     sel: &MaskSlice<'_>,
     scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
-    emit: impl FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>,
+    emit: PlainEmitFn<'_>,
 ) -> Result<usize> {
     let mut staged = StagedUtf8::new();
     let mut sink = EmitSink {
@@ -342,6 +349,44 @@ pub(super) fn select_plain_bytes_from<S: PlainSource>(
         staged.flush()?;
     }
     result
+}
+
+/// `PLAIN` `BYTE_ARRAY` selective scan over any [`PlainSource`]:
+/// - Iterates selected runs directly via [`MaskSlice::runs_in`], skipping
+///   unselected gaps via [`PlainSource::skip_values`] without touching or
+///   validating skipped rows.
+/// - Invokes `emit` only for selected rows and rewinds `levels` on
+///   [`DictEmit::Stop`].
+/// - Stages scattered non-ASCII accepted values in [`StagedUtf8`] with
+///   Conditional-NUL Boundary Isolation and flushes before returning any
+///   framing, level, decompression, or emit error.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared PLAIN byte-array selective scan reusing chunk scratch"
+)]
+pub(super) fn select_plain_bytes_from<S: PlainSource>(
+    nullable: bool,
+    validate_utf8: bool,
+    levels: &mut LevelDecoder<'_>,
+    source: &mut S,
+    pos: &mut usize,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BitBufferBuilder,
+    batch: &mut Batch,
+    mut emit: impl FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>,
+) -> Result<usize> {
+    select_plain_bytes_erased(
+        nullable,
+        validate_utf8,
+        levels,
+        source,
+        pos,
+        sel,
+        scratch,
+        batch,
+        &mut emit,
+    )
 }
 
 /// `PLAIN` `BYTE_ARRAY` selective scan over a materialized page slice.
@@ -383,12 +428,13 @@ struct DirectPackSink<'a> {
 }
 
 impl PlainSelectSink for DirectPackSink<'_> {
-    const CAN_STOP: bool = false;
+    fn can_stop(&self) -> bool {
+        false
+    }
 
-    #[inline]
-    fn emit_valid_run<S: PlainSource>(
+    fn emit_valid_run(
         &mut self,
-        source: &mut S,
+        source: &mut dyn PlainSource,
         pos: &mut usize,
         count: usize,
         batch: &mut Batch,
@@ -415,23 +461,20 @@ impl PlainSelectSink for DirectPackSink<'_> {
         Ok(None)
     }
 
-    #[inline]
     fn emit_null_run(&mut self, count: usize, batch: &mut Batch) -> Result<Option<usize>> {
         self.views.push_null_views(count)?;
         batch.null(count);
         Ok(None)
     }
 
-    #[inline(always)]
     fn emit_null(&mut self) -> Result<DictEmit> {
         self.views.push_null_view()?;
         Ok(DictEmit::Continue)
     }
 
-    #[inline(always)]
-    fn emit_valid_one<S: PlainSource>(
+    fn emit_valid_one(
         &mut self,
-        source: &mut S,
+        source: &mut dyn PlainSource,
         pos: &mut usize,
     ) -> Result<DictEmit> {
         let (val_start, val_end) = next_plain_range(source, *pos)?;
@@ -448,18 +491,15 @@ impl PlainSelectSink for DirectPackSink<'_> {
     }
 }
 
-/// Run-driven `DirectPack` selective decoder over any [`PlainSource`] using
-/// Conditional-NUL Boundary Isolation bulk UTF-8 validation directly on
-/// `views.packed[packed_mark..]` and [`StagedUtf8`] for non-ASCII inline
-/// (`<= 12B`) strings.
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "run-driven DirectPack PLAIN selective decode reusing caller state"
 )]
-pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource>(
+fn select_plain_views_direct_pack_erased(
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
-    source: &mut S,
+    source: &mut dyn PlainSource,
     pos: &mut usize,
     sel: &MaskSlice<'_>,
     scratch: &mut BitBufferBuilder,
@@ -492,32 +532,52 @@ pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource>(
     result
 }
 
+/// Run-driven `DirectPack` selective decoder over any [`PlainSource`] using
+/// Conditional-NUL Boundary Isolation bulk UTF-8 validation directly on
+/// `views.packed[packed_mark..]` and [`StagedUtf8`] for non-ASCII inline
+/// (`<= 12B`) strings.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run-driven DirectPack PLAIN selective decode reusing caller state"
+)]
+pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource>(
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    source: &mut S,
+    pos: &mut usize,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BitBufferBuilder,
+    batch: &mut Batch,
+    views: &mut Views,
+    est: usize,
+) -> Result<usize> {
+    select_plain_views_direct_pack_erased(
+        nullable, levels, source, pos, sel, scratch, batch, views, est,
+    )
+}
+
 /// Decodes a dense non-null run of `rem` consecutive views via
 /// [`decode_views_available`] directly over `source`.
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal bulk zero-copy PLAIN view run decoder"
 )]
-fn decode_views_run_from<S: PlainSource>(
-    source: &mut S,
+fn decode_views_run_from(
+    source: &mut dyn PlainSource,
     pos: &mut usize,
     mut rem: usize,
     validate_utf8: bool,
     buf_idx: u32,
-    offset_of: &impl Fn(usize) -> usize,
+    offset_of: &dyn Fn(usize) -> usize,
     views_vec: &mut Vec<u128>,
     any_long: &mut bool,
 ) -> Result<()> {
     while rem > 0 {
         if source.avail().len().saturating_sub(*pos) < 4 {
-            let need = pos.checked_add(4).ok_or_else(|| {
-                ParquetError::EOF("PLAIN byte array truncated in length prefix".to_string())
-            })?;
-            if !source.ensure(need)? {
-                return Err(ParquetError::EOF(
-                    "PLAIN byte array truncated in length prefix".to_string(),
-                ));
-            }
+            let need = pos.checked_add(4).ok_or_else(plain_eof_prefix)?;
+            ensure_plain_slow(source, need, true)?;
         }
         let avail = source.avail();
         let decoded = decode_views_available(
@@ -534,39 +594,31 @@ fn decode_views_run_from<S: PlainSource>(
         if rem == 0 {
             break;
         }
-        let Some(abs_need) = pos.checked_add(decoded.next_needed) else {
-            return Err(ParquetError::EOF(
-                "PLAIN byte array value extends past end of page".to_string(),
-            ));
-        };
-        if !source.ensure(abs_need)? {
-            let msg = if decoded.next_needed <= 4 {
-                "PLAIN byte array truncated in length prefix"
-            } else {
-                "PLAIN byte array value extends past end of page"
-            };
-            return Err(ParquetError::EOF(msg.to_string()));
-        }
+        let abs_need = pos
+            .checked_add(decoded.next_needed)
+            .ok_or_else(plain_eof_value)?;
+        ensure_plain_slow(source, abs_need, decoded.next_needed <= 4)?;
     }
     Ok(())
 }
 
-struct ZeroCopySink<'a, F> {
+struct ZeroCopySink<'a> {
     validate_utf8: bool,
     buf_idx: u32,
-    offset_of: F,
+    offset_of: &'a dyn Fn(usize) -> usize,
     views_vec: &'a mut Vec<u128>,
     any_long: &'a mut bool,
     staged: &'a mut StagedUtf8,
 }
 
-impl<F: Fn(usize) -> usize> PlainSelectSink for ZeroCopySink<'_, F> {
-    const CAN_STOP: bool = false;
+impl PlainSelectSink for ZeroCopySink<'_> {
+    fn can_stop(&self) -> bool {
+        false
+    }
 
-    #[inline]
-    fn emit_valid_run<S: PlainSource>(
+    fn emit_valid_run(
         &mut self,
-        source: &mut S,
+        source: &mut dyn PlainSource,
         pos: &mut usize,
         count: usize,
         batch: &mut Batch,
@@ -582,7 +634,7 @@ impl<F: Fn(usize) -> usize> PlainSelectSink for ZeroCopySink<'_, F> {
                 count,
                 self.validate_utf8,
                 self.buf_idx,
-                &self.offset_of,
+                self.offset_of,
                 self.views_vec,
                 self.any_long,
             )?;
@@ -595,23 +647,20 @@ impl<F: Fn(usize) -> usize> PlainSelectSink for ZeroCopySink<'_, F> {
         Ok(None)
     }
 
-    #[inline]
     fn emit_null_run(&mut self, count: usize, batch: &mut Batch) -> Result<Option<usize>> {
         self.views_vec.resize(self.views_vec.len() + count, 0);
         batch.null(count);
         Ok(None)
     }
 
-    #[inline(always)]
     fn emit_null(&mut self) -> Result<DictEmit> {
         self.views_vec.push(0);
         Ok(DictEmit::Continue)
     }
 
-    #[inline(always)]
-    fn emit_valid_one<S: PlainSource>(
+    fn emit_valid_one(
         &mut self,
-        source: &mut S,
+        source: &mut dyn PlainSource,
         pos: &mut usize,
     ) -> Result<DictEmit> {
         let (val_start, val_end) = next_plain_range(source, *pos)?;
@@ -634,26 +683,22 @@ impl<F: Fn(usize) -> usize> PlainSelectSink for ZeroCopySink<'_, F> {
     }
 }
 
-/// Run-driven zero-copy selective view decoder over any [`PlainSource`]:
-/// - Invokes bulk [`decode_views_available`] directly on all-valid runs of
-///   length `>= 8`.
-/// - Stages scattered non-ASCII values across unselected gaps in a 4 KiB
-///   L1-resident [`StagedUtf8`] buffer using Conditional-NUL Boundary Isolation.
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "run-driven ZeroCopy PLAIN selective decode reusing caller state"
 )]
-pub(crate) fn select_plain_views_zero_copy_from<S: PlainSource>(
+fn select_plain_views_zero_copy_erased(
     nullable: bool,
     validate_utf8: bool,
     levels: &mut LevelDecoder<'_>,
-    source: &mut S,
+    source: &mut dyn PlainSource,
     pos: &mut usize,
     sel: &MaskSlice<'_>,
     scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
     buf_idx: u32,
-    offset_of: impl Fn(usize) -> usize,
+    offset_of: &dyn Fn(usize) -> usize,
     views_vec: &mut Vec<u128>,
     any_long: &mut bool,
 ) -> Result<usize> {
@@ -673,6 +718,46 @@ pub(crate) fn select_plain_views_zero_copy_from<S: PlainSource>(
         staged.flush()?;
     }
     result
+}
+
+/// Run-driven zero-copy selective view decoder over any [`PlainSource`]:
+/// - Invokes bulk [`decode_views_available`] directly on all-valid runs of
+///   length `>= 8`.
+/// - Stages scattered non-ASCII values across unselected gaps in a 4 KiB
+///   L1-resident [`StagedUtf8`] buffer using Conditional-NUL Boundary Isolation.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run-driven ZeroCopy PLAIN selective decode reusing caller state"
+)]
+pub(crate) fn select_plain_views_zero_copy_from<S: PlainSource>(
+    nullable: bool,
+    validate_utf8: bool,
+    levels: &mut LevelDecoder<'_>,
+    source: &mut S,
+    pos: &mut usize,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BitBufferBuilder,
+    batch: &mut Batch,
+    buf_idx: u32,
+    offset_of: impl Fn(usize) -> usize,
+    views_vec: &mut Vec<u128>,
+    any_long: &mut bool,
+) -> Result<usize> {
+    select_plain_views_zero_copy_erased(
+        nullable,
+        validate_utf8,
+        levels,
+        source,
+        pos,
+        sel,
+        scratch,
+        batch,
+        buf_idx,
+        &offset_of,
+        views_vec,
+        any_long,
+    )
 }
 
 /// Finds the next set bit in `valid_bits` at or after `from` (`from < len`).
@@ -700,6 +785,7 @@ fn next_valid_row(valid_bits: &[u8], nullable: bool, len: usize, from: usize) ->
 /// - Skips trailing unselected rows via `values.skip`.
 /// - Rewinds `levels` (leaving `values` positioned before the stopped item)
 ///   if `emit` returns [`DictEmit::Stop`].
+#[inline]
 pub(super) fn select_delta_bytes(
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
@@ -708,6 +794,19 @@ pub(super) fn select_delta_bytes(
     scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
     mut emit: impl FnMut(Option<(Option<usize>, &[u8])>) -> Result<DictEmit>,
+) -> Result<usize> {
+    select_delta_bytes_erased(nullable, levels, values, sel, scratch, batch, &mut emit)
+}
+
+#[inline(never)]
+fn select_delta_bytes_erased(
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    values: &mut ByteValues<'_>,
+    sel: &MaskSlice<'_>,
+    scratch: &mut BitBufferBuilder,
+    batch: &mut Batch,
+    emit: DeltaEmitFn<'_>,
 ) -> Result<usize> {
     let total = sel.len();
     let Some(bounds) = sel.selected_bounds() else {

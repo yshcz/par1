@@ -74,7 +74,9 @@ use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_in_place;
 
 use super::dict_filter::DictSelectCtl;
-use crate::gather::{Span, gather as gather_spans, null_count};
+use crate::gather::{
+    Span, gather as gather_spans, null_count, reinterpret_values, values_scalar_bytes,
+};
 use crate::page::{PageBuffer, Pages};
 
 use super::{
@@ -116,55 +118,52 @@ enum DictPageValues {
     Inner(ErasedValues),
 }
 
-/// The key buffer of a batch, in the type of the keys.
-pub(crate) enum KeyBuf {
-    I8(Vec<i8>),
-    I16(Vec<i16>),
-    I32(Vec<i32>),
-    I64(Vec<i64>),
+/// Unsigned key storage shared by signed and unsigned dictionary key widths.
+enum UnsignedKeys {
     U8(Vec<u8>),
     U16(Vec<u16>),
     U32(Vec<u32>),
     U64(Vec<u64>),
 }
 
-/// `$body` with `$v` the vector of `$keys`, of any key type, and `$k` its
-/// element type.
+/// The key buffer of a batch, stored in the unsigned integer of the key width
+/// and tagged with whether the logical Arrow dictionary key type is signed.
+pub(crate) struct KeyBuf {
+    signed: bool,
+    buf: UnsignedKeys,
+}
+
+/// `$body` with `$v` the unsigned key vector of `$keys` and `$k` its element type.
 macro_rules! with_keys {
     ($keys:expr, $v:ident: $k:ident => $body:expr) => {
-        match $keys {
-            KeyBuf::I8($v) => {
-                type $k = i8;
-                $body
-            }
-            KeyBuf::I16($v) => {
-                type $k = i16;
-                $body
-            }
-            KeyBuf::I32($v) => {
-                type $k = i32;
-                $body
-            }
-            KeyBuf::I64($v) => {
-                type $k = i64;
-                $body
-            }
-            KeyBuf::U8($v) => {
+        match &mut $keys.buf {
+            UnsignedKeys::U8($v) => {
                 type $k = u8;
                 $body
             }
-            KeyBuf::U16($v) => {
+            UnsignedKeys::U16($v) => {
                 type $k = u16;
                 $body
             }
-            KeyBuf::U32($v) => {
+            UnsignedKeys::U32($v) => {
                 type $k = u32;
                 $body
             }
-            KeyBuf::U64($v) => {
+            UnsignedKeys::U64($v) => {
                 type $k = u64;
                 $body
             }
+        }
+    };
+}
+
+macro_rules! with_keys_ref {
+    ($keys:expr, $v:ident => $body:expr) => {
+        match &$keys.buf {
+            UnsignedKeys::U8($v) => $body,
+            UnsignedKeys::U16($v) => $body,
+            UnsignedKeys::U32($v) => $body,
+            UnsignedKeys::U64($v) => $body,
         }
     };
 }
@@ -174,43 +173,58 @@ impl KeyBuf {
     /// dictionary key type.
     pub(crate) fn new(key: &IrType) -> Option<Self> {
         use IrType as D;
-        Some(match key {
-            D::Int8 => Self::I8(Vec::new()),
-            D::Int16 => Self::I16(Vec::new()),
-            D::Int32 => Self::I32(Vec::new()),
-            D::Int64 => Self::I64(Vec::new()),
-            D::UInt8 => Self::U8(Vec::new()),
-            D::UInt16 => Self::U16(Vec::new()),
-            D::UInt32 => Self::U32(Vec::new()),
-            D::UInt64 => Self::U64(Vec::new()),
+        let (signed, buf) = match key {
+            D::Int8 => (true, UnsignedKeys::U8(Vec::new())),
+            D::Int16 => (true, UnsignedKeys::U16(Vec::new())),
+            D::Int32 => (true, UnsignedKeys::U32(Vec::new())),
+            D::Int64 => (true, UnsignedKeys::U64(Vec::new())),
+            D::UInt8 => (false, UnsignedKeys::U8(Vec::new())),
+            D::UInt16 => (false, UnsignedKeys::U16(Vec::new())),
+            D::UInt32 => (false, UnsignedKeys::U32(Vec::new())),
+            D::UInt64 => (false, UnsignedKeys::U64(Vec::new())),
             _ => return None,
-        })
+        };
+        Some(Self { signed, buf })
     }
 
     /// The most values a dictionary of these keys holds.
     fn entries(&self) -> u64 {
-        with_keys!(self, _v: K => <K as Key>::ENTRIES)
+        match (self.signed, &self.buf) {
+            (true, UnsignedKeys::U8(_)) => i8::ENTRIES,
+            (false, UnsignedKeys::U8(_)) => u8::ENTRIES,
+            (true, UnsignedKeys::U16(_)) => i16::ENTRIES,
+            (false, UnsignedKeys::U16(_)) => u16::ENTRIES,
+            (true, UnsignedKeys::U32(_)) => i32::ENTRIES,
+            (false, UnsignedKeys::U32(_)) => u32::ENTRIES,
+            (true, UnsignedKeys::U64(_)) => i64::ENTRIES,
+            (false, UnsignedKeys::U64(_)) => u64::ENTRIES,
+        }
     }
 
     fn clear(&mut self) {
         with_keys!(self, v: _K => v.clear());
     }
 
+    #[inline(never)]
     fn reserve(&mut self, n: usize) -> Result<()> {
         with_keys!(self, v: _K => super::reserve(v, n))
     }
 
     /// Appends the next `n` indices of `indices` as keys of a dictionary of
     /// `len` values.
+    #[inline(never)]
     fn decode(&mut self, ix: &mut Indices<'_, DictPage>, n: usize) -> Result<()> {
         let len = ix.dict.len;
+        debug_assert!(len as u64 <= self.entries());
         with_keys!(self, v: _K => decode_keys(&mut ix.indices, len, n, v))
     }
 
     /// Appends one key per slot of `validity`: the next index of `indices`
     /// at a valid slot, 0 at a null one.
+    #[inline(never)]
     fn decode_spaced(&mut self, ix: &mut Indices<'_, DictPage>, validity: &Mask<'_>) -> Result<()> {
         let len = ix.dict.len;
+        debug_assert!(len as u64 <= self.entries());
         with_keys!(self, v: _K => {
             let start = v.len();
             decode_keys(&mut ix.indices, len, validity.valid_count(), v)?;
@@ -219,6 +233,7 @@ impl KeyBuf {
     }
 
     /// Appends `n` keys 0, of null slots.
+    #[inline(never)]
     fn nulls(&mut self, n: usize) -> Result<()> {
         with_keys!(self, v: K => {
             super::reserve(v, n)?;
@@ -249,6 +264,7 @@ impl KeyBuf {
 
     /// Interns the keys into `local`, a dictionary of indices of values in
     /// `range`, appending an id per key to `ids`.
+    #[inline(never)]
     fn intern(
         &self,
         local: &mut FixedDictionary<u32>,
@@ -256,10 +272,10 @@ impl KeyBuf {
         ids: &mut Vec<u32>,
     ) -> Result<()> {
         let mut block = [0u32; BLOCK];
-        with_keys!(self, v: _K => {
+        with_keys_ref!(self, v => {
             for keys in v.chunks(BLOCK) {
                 for (b, &k) in block.iter_mut().zip(keys) {
-                    // Keys are indices of a dictionary page, of `u32`
+                    // Keys are non-negative indices of a dictionary page, of `u32`.
                     *b = k as usize as u32;
                 }
                 local.intern(block.get(..keys.len()).unwrap_or_default(), range, ids)?;
@@ -269,6 +285,7 @@ impl KeyBuf {
     }
 
     /// Replaces the keys with `ids`, of at most [`Self::entries`] values.
+    #[inline(never)]
     fn set(&mut self, ids: &[u32]) -> Result<()> {
         with_keys!(self, v: K => {
             v.clear();
@@ -279,26 +296,30 @@ impl KeyBuf {
     }
 
     /// Moves checked keys into a dictionary column, clearing the key buffer.
+    #[inline(never)]
     fn finish(
         &mut self,
         len: usize,
         nulls: Option<IrNulls>,
         values: Arc<IrColumn>,
     ) -> Result<IrColumn> {
-        macro_rules! key {
-            ($v:expr, $variant:ident) => {
-                C::$variant(Storage::Owned(std::mem::take($v)))
-            };
-        }
-        let keys = match self {
-            Self::I8(v) => key!(v, Int8),
-            Self::I16(v) => key!(v, Int16),
-            Self::I32(v) => key!(v, Int32),
-            Self::I64(v) => key!(v, Int64),
-            Self::U8(v) => key!(v, UInt8),
-            Self::U16(v) => key!(v, UInt16),
-            Self::U32(v) => key!(v, UInt32),
-            Self::U64(v) => key!(v, UInt64),
+        let keys = match (self.signed, &mut self.buf) {
+            (true, UnsignedKeys::U8(v)) => {
+                C::Int8(reinterpret_values(Storage::Owned(std::mem::take(v))))
+            }
+            (false, UnsignedKeys::U8(v)) => C::UInt8(Storage::Owned(std::mem::take(v))),
+            (true, UnsignedKeys::U16(v)) => {
+                C::Int16(reinterpret_values(Storage::Owned(std::mem::take(v))))
+            }
+            (false, UnsignedKeys::U16(v)) => C::UInt16(Storage::Owned(std::mem::take(v))),
+            (true, UnsignedKeys::U32(v)) => {
+                C::Int32(reinterpret_values(Storage::Owned(std::mem::take(v))))
+            }
+            (false, UnsignedKeys::U32(v)) => C::UInt32(Storage::Owned(std::mem::take(v))),
+            (true, UnsignedKeys::U64(v)) => {
+                C::Int64(reinterpret_values(Storage::Owned(std::mem::take(v))))
+            }
+            (false, UnsignedKeys::U64(v)) => C::UInt64(Storage::Owned(std::mem::take(v))),
         };
         let keys = Box::new(IrColumn::new(keys, 0, len, nulls)?);
         let column = IrColumn::new(C::Dictionary { keys, values }, 0, len, None)?;
@@ -1077,23 +1098,14 @@ impl Interner {
         debug_assert!(matches!(column.data(), C::Null) || null_count(column) == 0);
         let end = offset + len;
         super::reserve(ids, len)?;
-        fn scalars<T: Scalar>(buffer: &Storage<T>, start: usize, end: usize) -> Result<&[u8]> {
-            Ok(T::as_bytes(&buffer.as_slice()?[start..end]))
+        fn scalar_slice<T: Scalar>(buffer: &Storage<T>) -> Result<(&[u8], usize)> {
+            Ok((values_scalar_bytes(buffer)?, size_of::<T>()))
         }
-        macro_rules! fixed {
-            ($v:expr) => {{
-                let bytes = scalars($v, offset, end)?;
-                self.fixed(bytes, lane_width($v), ids)
-            }};
-        }
-        fn lane_width<T>(_: &Storage<T>) -> usize {
-            size_of::<T>()
-        }
-        match column.data() {
+        let (raw, width) = match column.data() {
             C::Null => {
                 ids.resize(ids.len() + len, 0);
                 self.count = self.count.max(usize::from(len > 0));
-                Ok(self.count)
+                return Ok(self.count);
             }
             C::Boolean(bits) => {
                 for i in offset..end {
@@ -1108,7 +1120,7 @@ impl Interner {
                     };
                     ids.push(id);
                 }
-                Ok(self.count)
+                return Ok(self.count);
             }
             C::Binary { offsets, values } => {
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
@@ -1120,36 +1132,41 @@ impl Interner {
                         d.intern_offsets(&v.as_slice()?[offset..=end], values.bytes(), ids)?
                     }
                 }
-                Ok(d.len())
+                return Ok(d.len());
             }
             C::View { views, buffers } => {
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
                 d.intern_views(&views.as_slice()?[offset..end], buffers, ids)?;
-                Ok(d.len())
+                return Ok(d.len());
             }
-            C::FixedSizeBinary { width, values } if *width != 0 => self.fixed(
-                fixed_bytes(values.bytes(), offset, len, *width)?,
-                *width,
-                ids,
-            ),
-            C::Int8(v) => fixed!(v),
-            C::UInt8(v) => fixed!(v),
-            C::Int16(v) => fixed!(v),
-            C::UInt16(v) | C::Float16(v) => fixed!(v),
-            C::Int32(v) | C::YearMonth(v) => fixed!(v),
-            C::UInt32(v) => fixed!(v),
-            C::Float32(v) => fixed!(v),
-            C::Int64(v) => fixed!(v),
-            C::UInt64(v) => fixed!(v),
-            C::Float64(v) => fixed!(v),
-            C::DayTime(v) => fixed!(v),
-            C::MonthDayNano(v) => fixed!(v),
-            C::Decimal128(v) => fixed!(v),
-            C::Decimal256(v) => fixed!(v),
-            _ => Err(ParquetError::General(
-                "cannot intern this column layout".into(),
-            )),
-        }
+            C::FixedSizeBinary { width, values } if *width != 0 => {
+                return self.fixed(
+                    fixed_bytes(values.bytes(), offset, len, *width)?,
+                    *width,
+                    ids,
+                );
+            }
+            C::Int8(v) => scalar_slice(v)?,
+            C::UInt8(v) => scalar_slice(v)?,
+            C::Int16(v) => scalar_slice(v)?,
+            C::UInt16(v) | C::Float16(v) => scalar_slice(v)?,
+            C::Int32(v) | C::YearMonth(v) => scalar_slice(v)?,
+            C::UInt32(v) => scalar_slice(v)?,
+            C::Float32(v) => scalar_slice(v)?,
+            C::Int64(v) => scalar_slice(v)?,
+            C::UInt64(v) => scalar_slice(v)?,
+            C::Float64(v) => scalar_slice(v)?,
+            C::DayTime(v) => scalar_slice(v)?,
+            C::MonthDayNano(v) => scalar_slice(v)?,
+            C::Decimal128(v) => scalar_slice(v)?,
+            C::Decimal256(v) => scalar_slice(v)?,
+            _ => {
+                return Err(ParquetError::General(
+                    "cannot intern this column layout".into(),
+                ));
+            }
+        };
+        self.fixed(&raw[offset * width..end * width], width, ids)
     }
 
     /// Interns the values of `width` bytes of `bytes` to `ids`, a block at
