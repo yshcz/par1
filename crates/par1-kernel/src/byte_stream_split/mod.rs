@@ -93,13 +93,8 @@ impl ByteStreamSplitEncoder {
         match w {
             1 => page[at..at + n].copy_from_slice(values),
             2 => split2(values, page, count, at),
-            3 => split::<3>(values, page, count, at),
             4 => split4(values, page, count, at),
-            5 => split::<5>(values, page, count, at),
-            6 => split::<6>(values, page, count, at),
-            7 => split::<7>(values, page, count, at),
             8 => split8(values, page, count, at),
-            12 => split::<12>(values, page, count, at),
             16 => split::<16>(values, page, count, at),
             _ => split_any(values, page, w, count, at),
         }

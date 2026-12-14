@@ -116,7 +116,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     ///
     /// The caller checks that `dst.len()` is a multiple of the width and
     /// that the values are left.
-    #[inline]
+    #[inline(never)]
     fn gather(&mut self, dst: &mut [MaybeUninit<u8>]) {
         let n = dst.len() / self.width;
         debug_assert!(n * self.width == dst.len() && n <= self.len());
@@ -124,15 +124,9 @@ impl<'a> ByteStreamSplitDecoder<'a> {
         match self.width {
             1 => gather1(&page[at..at + n], dst),
             2 => gather2(page, count, at, dst),
-            3 => gather_w::<3>(page, count, at, dst),
             4 => gather4(page, count, at, dst),
-            5 => gather_w::<5>(page, count, at, dst),
-            6 => gather_w::<6>(page, count, at, dst),
-            7 => gather_w::<7>(page, count, at, dst),
             8 => gather8(page, count, at, dst),
-            12 => gather_w::<12>(page, count, at, dst),
             16 => gather_w::<16>(page, count, at, dst),
-            32 => gather_w::<32>(page, count, at, dst),
             w => gather_any(page, w, count, at, dst),
         }
         self.pos += n;
@@ -304,6 +298,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     /// the selected bytes directly from each plane without transposing
     /// unselected rows. Otherwise transposes active 256-value chunks on the
     /// stack and compacts selected lanes into `out`.
+    #[inline]
     pub fn select_dense_into<T: PlainValue + CompactPrimitive + Default>(
         &mut self,
         words: &[u64],
@@ -314,62 +309,127 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     ) -> Result<()> {
         #[cfg(target_endian = "little")]
         {
-            const { assert!(size_of::<T>() == size_of::<T::PlainBytes>()) };
-            self.check_width(T::WIDTH)?;
-            self.check_count(len)?;
-            if selected == 0 {
-                self.pos += len;
-                return Ok(());
+            const {
+                assert!(size_of::<T>() == size_of::<T::PlainBytes>());
+                assert!(align_of::<T>() == size_of::<T>());
             }
-            if selected.saturating_mul(8) <= len {
-                return self.select_sparse_into::<T, T>(
-                    words,
-                    bit_offset,
-                    len,
-                    selected,
-                    out,
-                    |v| v,
-                );
-            }
-            reserve(out, selected)?;
-            let start_out = out.len();
-            let mut buf = [T::default(); CHUNK];
-            let mut done = 0usize;
-            while done < len {
-                let k = (len - done).min(CHUNK);
-                let mut mwords = [0u64; CHUNK / 64];
-                let nw = k.div_ceil(64);
-                let mut any = 0u64;
-                for (wi, slot) in mwords[..nw].iter_mut().enumerate() {
-                    let wlen = (k - wi * 64).min(64);
-                    let w = mask_word_at(words, bit_offset + done + wi * 64, wlen);
-                    *slot = w;
-                    any |= w;
+            // SAFETY: `PlainValue` is sealed to `{u16, i32, u32, f32, i64, u64, f64}`,
+            // all with identical size/alignment and layout to `u16`/`u32`/`u64`.
+            unsafe {
+                match size_of::<T>() {
+                    2 => {
+                        let v: &mut Vec<u16> = &mut *std::ptr::from_mut(out).cast();
+                        self.select_dense_u16(words, bit_offset, len, selected, v)
+                    }
+                    4 => {
+                        let v: &mut Vec<u32> = &mut *std::ptr::from_mut(out).cast();
+                        self.select_dense_u32(words, bit_offset, len, selected, v)
+                    }
+                    8 => {
+                        let v: &mut Vec<u64> = &mut *std::ptr::from_mut(out).cast();
+                        self.select_dense_u64(words, bit_offset, len, selected, v)
+                    }
+                    _ => unreachable!("unsupported PlainValue width"),
                 }
-                if any == 0 {
-                    self.pos += k;
-                    done += k;
-                    continue;
-                }
-                // SAFETY: `buf` holds `k` values of `T` (`k * T::WIDTH` bytes);
-                // `gather` initializes every byte of `dst` and never writes
-                // uninitialized bytes.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        buf.as_mut_ptr().cast::<MaybeUninit<u8>>(),
-                        k * T::WIDTH,
-                    )
-                };
-                self.gather(dst);
-                T::compact_by_mask(&buf[..k], &mwords[..nw], out);
-                done += k;
             }
-            debug_assert_eq!(out.len() - start_out, selected);
-            Ok(())
         }
 
         #[cfg(not(target_endian = "little"))]
         self.select_dense_map_into(words, bit_offset, len, selected, out, |v: T| v)
+    }
+
+    #[cfg(target_endian = "little")]
+    #[inline(never)]
+    fn select_dense_u16(
+        &mut self,
+        words: &[u64],
+        bit_offset: usize,
+        len: usize,
+        selected: usize,
+        out: &mut Vec<u16>,
+    ) -> Result<()> {
+        self.select_dense_unit(words, bit_offset, len, selected, out)
+    }
+
+    #[cfg(target_endian = "little")]
+    #[inline(never)]
+    fn select_dense_u32(
+        &mut self,
+        words: &[u64],
+        bit_offset: usize,
+        len: usize,
+        selected: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<()> {
+        self.select_dense_unit(words, bit_offset, len, selected, out)
+    }
+
+    #[cfg(target_endian = "little")]
+    #[inline(never)]
+    fn select_dense_u64(
+        &mut self,
+        words: &[u64],
+        bit_offset: usize,
+        len: usize,
+        selected: usize,
+        out: &mut Vec<u64>,
+    ) -> Result<()> {
+        self.select_dense_unit(words, bit_offset, len, selected, out)
+    }
+
+    #[cfg(target_endian = "little")]
+    fn select_dense_unit<T: PlainValue + CompactPrimitive + Default>(
+        &mut self,
+        words: &[u64],
+        bit_offset: usize,
+        len: usize,
+        selected: usize,
+        out: &mut Vec<T>,
+    ) -> Result<()> {
+        self.check_width(T::WIDTH)?;
+        self.check_count(len)?;
+        if selected == 0 {
+            self.pos += len;
+            return Ok(());
+        }
+        if selected.saturating_mul(8) <= len {
+            return self.select_sparse_into::<T, T>(words, bit_offset, len, selected, out, |v| v);
+        }
+        reserve(out, selected)?;
+        let start_out = out.len();
+        let mut buf = [T::default(); CHUNK];
+        let mut done = 0usize;
+        while done < len {
+            let k = (len - done).min(CHUNK);
+            let mut mwords = [0u64; CHUNK / 64];
+            let nw = k.div_ceil(64);
+            let mut any = 0u64;
+            for (wi, slot) in mwords[..nw].iter_mut().enumerate() {
+                let wlen = (k - wi * 64).min(64);
+                let w = mask_word_at(words, bit_offset + done + wi * 64, wlen);
+                *slot = w;
+                any |= w;
+            }
+            if any == 0 {
+                self.pos += k;
+                done += k;
+                continue;
+            }
+            // SAFETY: `buf` holds `k` values of `T` (`k * T::WIDTH` bytes);
+            // `gather` initializes every byte of `dst` and never writes
+            // uninitialized bytes.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    buf.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                    k * T::WIDTH,
+                )
+            };
+            self.gather(dst);
+            T::compact_by_mask(&buf[..k], &mwords[..nw], out);
+            done += k;
+        }
+        debug_assert_eq!(out.len() - start_out, selected);
+        Ok(())
     }
 
     /// Appends `f(v)` for each value `v` of type `P` selected by `words` (`len`
