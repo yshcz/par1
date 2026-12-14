@@ -43,28 +43,41 @@ macro_rules! load_fn {
 load_fn!(load_u32, u32);
 load_fn!(load_u64, u64);
 
-/// Interns PLAIN values of a fixed width of 9 to 16 bytes.
-type InternFn = fn(&mut FixedDictionary<u128>, &[u8], &mut Vec<u32>) -> Result<()>;
-
-fn intern_big_endian<const W: usize>(
-    dict: &mut FixedDictionary<u128>,
-    values: &[u8],
-    keys: &mut Vec<u32>,
-) -> Result<()>
-where
-    [u8; W]: FixedValue<Bits = u128>,
-{
-    dict.intern(values.as_chunks::<W>().0, None, keys)
-}
-
 /// [`FixedDictionary`] of 9- to 16-byte values read as big-endian integers.
 #[derive(Debug)]
 struct BigEndian {
     dict: FixedDictionary<u128>,
-    intern: InternFn,
+    scratch: Vec<u128>,
 }
 
 impl BigEndian {
+    fn intern_bytes(
+        &mut self,
+        values: &[u8],
+        width: usize,
+        page: &mut Vec<u8>,
+        keys: &mut Vec<u32>,
+    ) -> Result<()> {
+        if width == 16 {
+            return self.intern_with(16, page, |d| {
+                d.intern(values.as_chunks::<16>().0, None, keys)
+            });
+        }
+        self.scratch.clear();
+        let pad = 16 - width;
+        self.scratch.extend(values.chunks_exact(width).map(|v| {
+            let mut b = [0u8; 16];
+            b[pad..].copy_from_slice(v);
+            u128::from_be_bytes(b)
+        }));
+        let before = self.dict.len();
+        let result = self.dict.intern(&self.scratch, None, keys);
+        for v in self.dict.page_bytes()[before * 16..].as_chunks::<16>().0 {
+            page.extend_from_slice(&u128::from_le_bytes(*v).to_be_bytes()[pad..]);
+        }
+        result
+    }
+
     /// Interns values with `intern`, appending the new ones to `page`.
     fn intern_with(
         &mut self,
@@ -299,8 +312,7 @@ impl FlbaDictionary {
         } else if width <= 16 {
             Kernel::U128(BigEndian {
                 dict: FixedDictionary::new(),
-                intern: by_width!(width, intern_big_endian, [9, 10, 11, 12, 13, 14, 15, 16])
-                    .unwrap(),
+                scratch: Vec::new(),
             })
         } else {
             Kernel::Wide(WideTable::new())
@@ -339,10 +351,7 @@ impl FlbaDictionary {
         match &mut self.kernel {
             Kernel::U32(k) => k.intern(values, w, page, keys),
             Kernel::U64(k) => k.intern(values, w, page, keys),
-            Kernel::U128(k) => {
-                let intern = k.intern;
-                k.intern_with(w, page, |d| intern(d, values, keys))
-            }
+            Kernel::U128(k) => k.intern_bytes(values, w, page, keys),
             Kernel::Wide(t) => t.intern(values, w, page, keys),
         }
     }
