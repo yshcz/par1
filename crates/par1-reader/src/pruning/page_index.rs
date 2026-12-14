@@ -13,7 +13,6 @@
 //! non-interval predicate falls back to linear page-by-page evaluation.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 use par1_format::metadata::{ColumnIndex, FileMetaData};
@@ -21,9 +20,7 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::BoundaryOrder;
 use par1_ir::column::Int256;
 
-use crate::filter::compile::{
-    BytesPred, CompiledPred, F16, FilterPlan, FloatPred, OrdPred, TypedPred,
-};
+use crate::filter::compile::{BytesPred, CompiledPred, FilterPlan, FloatPred, OrdPred, TypedPred};
 use crate::metadata::validate::{
     ValidatedOffsetIndex, chunk_range, pad_range, validate_column_index, validate_offset_index,
 };
@@ -93,6 +90,15 @@ pub(crate) fn prune_pages(
     initial_selection: Option<&RowSelection>,
     pad_parquet_816: bool,
 ) -> PageIndexPruning {
+    fn leaf_lt(a: &CompiledPred, b: &CompiledPred) -> bool {
+        a.target.leaf < b.target.leaf
+    }
+    fn leaf_slice(preds: &[CompiledPred], leaf: usize) -> &[CompiledPred] {
+        let start = preds.partition_point(|p| p.target.leaf < leaf);
+        let end = start + preds[start..].partition_point(|p| p.target.leaf == leaf);
+        &preds[start..end]
+    }
+
     let parquet = metadata.parquet_metadata();
     let Some(rg_meta) = parquet.row_groups().get(row_group) else {
         return PageIndexPruning::Unchanged;
@@ -104,28 +110,19 @@ pub(crate) fn prune_pages(
         return PageIndexPruning::Unchanged;
     }
 
-    // Group active predicates by Parquet leaf index, distinguishing static
-    // predicates from dynamic snapshots so `by_dynamic` is exact.
-    let mut static_by_leaf: BTreeMap<usize, Vec<CompiledPred>> = BTreeMap::new();
-    for compiled in compiled_filters.merged_static(skip_filter) {
-        static_by_leaf
-            .entry(compiled.target.leaf)
-            .or_default()
-            .push(compiled);
-    }
+    // Group active predicates by Parquet leaf index via sorted Vec slices,
+    // distinguishing static predicates from dynamic snapshots so `by_dynamic`
+    // is exact.
+    let mut all_static: Vec<CompiledPred> = compiled_filters.merged_static(skip_filter);
+    par1_ir::sort::sort_by(&mut all_static, leaf_lt);
+    let mut all_dynamic: Vec<CompiledPred> =
+        compiled_filters.dynamic_snapshots(skip_filter).collect();
+    par1_ir::sort::sort_by(&mut all_dynamic, leaf_lt);
 
-    let mut dynamic_by_leaf: BTreeMap<usize, Vec<CompiledPred>> = BTreeMap::new();
-    for compiled in compiled_filters.dynamic_snapshots(skip_filter) {
-        dynamic_by_leaf
-            .entry(compiled.target.leaf)
-            .or_default()
-            .push(compiled);
-    }
-
-    let mut candidate_leaves: Vec<usize> = static_by_leaf
-        .keys()
-        .chain(dynamic_by_leaf.keys())
-        .copied()
+    let mut candidate_leaves: Vec<usize> = all_static
+        .iter()
+        .chain(all_dynamic.iter())
+        .map(|p| p.target.leaf)
         .collect();
     par1_ir::sort::sort_usize(&mut candidate_leaves);
     candidate_leaves.dedup();
@@ -170,8 +167,8 @@ pub(crate) fn prune_pages(
             continue;
         }
 
-        let static_preds = static_by_leaf.get(&leaf).map(Vec::as_slice).unwrap_or(&[]);
-        let dynamic_preds = dynamic_by_leaf.get(&leaf).map(Vec::as_slice).unwrap_or(&[]);
+        let static_preds = leaf_slice(&all_static, leaf);
+        let dynamic_preds = leaf_slice(&all_dynamic, leaf);
 
         let (keep_static, keep_all) = eval_leaf_pages(
             parquet.file_metadata(),
@@ -548,82 +545,63 @@ pub(super) fn try_eval_predicate_binary_search(
                 if !matches!(pages[0].min, StatValueRef::Bool(_)) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Bool(x) => x.cmp(v),
-                    _ => unreachable!("validated Bool bounds"),
-                });
+                search_ord(pages, order, p, &mut mark_range, StatValueRef::Bool);
             }
             TypedPred::Int8(p) => {
                 if !matches!(pages[0].min, StatValueRef::Int32(_)) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Int32(x) => x.cmp(&i32::from(*v)),
-                    _ => unreachable!("validated Int32 bounds for Int8"),
+                search_ord(pages, order, p, &mut mark_range, |v| {
+                    StatValueRef::Int32(i32::from(v))
                 });
             }
             TypedPred::Int16(p) => {
                 if !matches!(pages[0].min, StatValueRef::Int32(_)) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Int32(x) => x.cmp(&i32::from(*v)),
-                    _ => unreachable!("validated Int32 bounds for Int16"),
+                search_ord(pages, order, p, &mut mark_range, |v| {
+                    StatValueRef::Int32(i32::from(v))
                 });
             }
             TypedPred::Int32(p) | TypedPred::Date64FromDays(p) => {
                 if !matches!(pages[0].min, StatValueRef::Int32(_)) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Int32(x) => x.cmp(v),
-                    _ => unreachable!("validated Int32 bounds"),
-                });
+                search_ord(pages, order, p, &mut mark_range, StatValueRef::Int32);
             }
             TypedPred::Int64(p) => {
                 if !matches!(pages[0].min, StatValueRef::Int64(_)) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Int64(x) => x.cmp(v),
-                    _ => unreachable!("validated Int64 bounds"),
-                });
+                search_ord(pages, order, p, &mut mark_range, StatValueRef::Int64);
             }
             TypedPred::UInt8(p) => {
                 if !matches!(pages[0].min, StatValueRef::UInt32(_)) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::UInt32(x) => x.cmp(&u32::from(*v)),
-                    _ => unreachable!("validated UInt32 bounds for UInt8"),
+                search_ord(pages, order, p, &mut mark_range, |v| {
+                    StatValueRef::UInt32(u32::from(v))
                 });
             }
             TypedPred::UInt16(p) => {
                 if !matches!(pages[0].min, StatValueRef::UInt32(_)) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::UInt32(x) => x.cmp(&u32::from(*v)),
-                    _ => unreachable!("validated UInt32 bounds for UInt16"),
+                search_ord(pages, order, p, &mut mark_range, |v| {
+                    StatValueRef::UInt32(u32::from(v))
                 });
             }
             TypedPred::UInt32(p) => {
                 if !matches!(pages[0].min, StatValueRef::UInt32(_)) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::UInt32(x) => x.cmp(v),
-                    _ => unreachable!("validated UInt32 bounds"),
-                });
+                search_ord(pages, order, p, &mut mark_range, StatValueRef::UInt32);
             }
             TypedPred::UInt64(p) => {
                 if !matches!(pages[0].min, StatValueRef::UInt64(_)) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::UInt64(x) => x.cmp(v),
-                    _ => unreachable!("validated UInt64 bounds"),
-                });
+                search_ord(pages, order, p, &mut mark_range, StatValueRef::UInt64);
             }
             TypedPred::Decimal32(p) => {
                 if !decimal_endpoints_fit(pages, order, |d| {
@@ -631,9 +609,8 @@ pub(super) fn try_eval_predicate_binary_search(
                 }) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Decimal(d) => d.cmp(&Int256::from_i128(i128::from(*v))),
-                    _ => unreachable!("validated Decimal32 bounds"),
+                search_ord(pages, order, p, &mut mark_range, |v| {
+                    StatValueRef::Decimal(Int256::from_i128(i128::from(v)))
                 });
             }
             TypedPred::Decimal64(p) => {
@@ -642,111 +619,85 @@ pub(super) fn try_eval_predicate_binary_search(
                 }) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Decimal(d) => d.cmp(&Int256::from_i128(i128::from(*v))),
-                    _ => unreachable!("validated Decimal64 bounds"),
+                search_ord(pages, order, p, &mut mark_range, |v| {
+                    StatValueRef::Decimal(Int256::from_i128(i128::from(v)))
                 });
             }
             TypedPred::Decimal128(p) => {
                 if !decimal_endpoints_fit(pages, order, |d| d.to_i128().is_some()) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Decimal(d) => d.cmp(&Int256::from_i128(*v)),
-                    _ => unreachable!("validated Decimal128 bounds"),
+                search_ord(pages, order, p, &mut mark_range, |v| {
+                    StatValueRef::Decimal(Int256::from_i128(v))
                 });
             }
             TypedPred::Decimal256(p) => {
                 if !matches!(pages[0].min, StatValueRef::Decimal(_)) {
                     return None;
                 }
-                search_ord(pages, order, p, &mut mark_range, |s, v| match s {
-                    StatValueRef::Decimal(d) => d.cmp(v),
-                    _ => unreachable!("validated Decimal256 bounds"),
-                });
+                search_ord(pages, order, p, &mut mark_range, StatValueRef::Decimal);
             }
             TypedPred::Float16(p) => {
                 if !matches!(pages[0].min, StatValueRef::Float16(_)) {
                     return None;
                 }
-                search_float(pages, order, p, &mut mark_range, |s, v: &F16| match s {
-                    StatValueRef::Float16(x) => x
-                        .partial_cmp(v)
-                        .expect("validated non-NaN Float16 bounds and predicate"),
-                    _ => unreachable!("validated Float16 bounds"),
-                });
+                search_float(pages, order, p, &mut mark_range, StatValueRef::Float16);
             }
             TypedPred::Float32(p) => {
                 if !matches!(pages[0].min, StatValueRef::Float32(_)) {
                     return None;
                 }
-                search_float(pages, order, p, &mut mark_range, |s, v: &f32| match s {
-                    StatValueRef::Float32(x) => x
-                        .partial_cmp(v)
-                        .expect("validated non-NaN Float32 bounds and predicate"),
-                    _ => unreachable!("validated Float32 bounds"),
-                });
+                search_float(pages, order, p, &mut mark_range, StatValueRef::Float32);
             }
             TypedPred::Float64(p) => {
                 if !matches!(pages[0].min, StatValueRef::Float64(_)) {
                     return None;
                 }
-                search_float(pages, order, p, &mut mark_range, |s, v: &f64| match s {
-                    StatValueRef::Float64(x) => x
-                        .partial_cmp(v)
-                        .expect("validated non-NaN Float64 bounds and predicate"),
-                    _ => unreachable!("validated Float64 bounds"),
-                });
+                search_float(pages, order, p, &mut mark_range, StatValueRef::Float64);
             }
             TypedPred::Bytes(p) => {
                 if !matches!(pages[0].min, StatValueRef::Bytes(_)) {
                     return None;
                 }
-                let cmp = |s: StatValueRef<'_>, v: &&[u8]| match s {
-                    StatValueRef::Bytes(b) => b.cmp(*v),
-                    _ => unreachable!("validated Bytes bounds"),
-                };
                 match p {
                     BytesPred::Eq(v) => {
-                        let b = v.as_ref();
+                        let b = StatValueRef::Bytes(v.as_ref());
                         mark_range(binary_search_interval(
                             pages,
                             order,
                             SearchBound::Inc(b),
                             SearchBound::Inc(b),
-                            cmp,
                         ));
                     }
                     BytesPred::Range { lower, upper } => {
                         let lo = match lower {
                             None => SearchBound::None,
-                            Some((b, true)) => SearchBound::Inc(b.as_ref()),
-                            Some((b, false)) => SearchBound::Exc(b.as_ref()),
+                            Some((b, true)) => SearchBound::Inc(StatValueRef::Bytes(b.as_ref())),
+                            Some((b, false)) => SearchBound::Exc(StatValueRef::Bytes(b.as_ref())),
                         };
                         let hi = match upper {
                             None => SearchBound::None,
-                            Some((b, true)) => SearchBound::Inc(b.as_ref()),
-                            Some((b, false)) => SearchBound::Exc(b.as_ref()),
+                            Some((b, true)) => SearchBound::Inc(StatValueRef::Bytes(b.as_ref())),
+                            Some((b, false)) => SearchBound::Exc(StatValueRef::Bytes(b.as_ref())),
                         };
-                        mark_range(binary_search_interval(pages, order, lo, hi, cmp));
+                        mark_range(binary_search_interval(pages, order, lo, hi));
                     }
                     BytesPred::In(set) => {
                         for v in set {
-                            let b = v.as_ref();
+                            let b = StatValueRef::Bytes(v.as_ref());
                             mark_range(binary_search_interval(
                                 pages,
                                 order,
                                 SearchBound::Inc(b),
                                 SearchBound::Inc(b),
-                                cmp,
                             ));
                         }
                     }
                     BytesPred::StartsWith(prefix) => {
-                        let p_bytes = prefix.as_ref();
-                        let upper = next_prefix(p_bytes);
+                        let p_bytes = StatValueRef::Bytes(prefix.as_ref());
+                        let upper = next_prefix(prefix.as_ref());
                         let hi = match upper.as_deref() {
-                            Some(u) => SearchBound::Exc(u),
+                            Some(u) => SearchBound::Exc(StatValueRef::Bytes(u)),
                             None => SearchBound::None,
                         };
                         mark_range(binary_search_interval(
@@ -754,7 +705,6 @@ pub(super) fn try_eval_predicate_binary_search(
                             order,
                             SearchBound::Inc(p_bytes),
                             hi,
-                            cmp,
                         ));
                     }
                     BytesPred::NotEq(_)
@@ -829,32 +779,32 @@ fn search_ord<T: Copy>(
     pages: &[OrderedPage<'_>],
     order: BoundaryOrder,
     pred: &OrdPred<T>,
-    mark: &mut impl FnMut(Range<usize>),
-    cmp: impl Fn(StatValueRef<'_>, &T) -> Ordering,
+    mark: &mut dyn FnMut(Range<usize>),
+    to_stat: impl Fn(T) -> StatValueRef<'static>,
 ) {
     match pred {
         OrdPred::Eq(v) => {
+            let s = to_stat(*v);
             mark(binary_search_interval(
                 pages,
                 order,
-                SearchBound::Inc(*v),
-                SearchBound::Inc(*v),
-                &cmp,
+                SearchBound::Inc(s),
+                SearchBound::Inc(s),
             ));
         }
         OrdPred::Range { lower, upper } => {
-            let lo = lower.map_or(SearchBound::None, SearchBound::Inc);
-            let hi = upper.map_or(SearchBound::None, SearchBound::Inc);
-            mark(binary_search_interval(pages, order, lo, hi, &cmp));
+            let lo = lower.map_or(SearchBound::None, |v| SearchBound::Inc(to_stat(v)));
+            let hi = upper.map_or(SearchBound::None, |v| SearchBound::Inc(to_stat(v)));
+            mark(binary_search_interval(pages, order, lo, hi));
         }
         OrdPred::In(set) => {
             for &v in set {
+                let s = to_stat(v);
                 mark(binary_search_interval(
                     pages,
                     order,
-                    SearchBound::Inc(v),
-                    SearchBound::Inc(v),
-                    &cmp,
+                    SearchBound::Inc(s),
+                    SearchBound::Inc(s),
                 ));
             }
         }
@@ -866,40 +816,40 @@ fn search_float<T: Copy>(
     pages: &[OrderedPage<'_>],
     order: BoundaryOrder,
     pred: &FloatPred<T>,
-    mark: &mut impl FnMut(Range<usize>),
-    cmp: impl Fn(StatValueRef<'_>, &T) -> Ordering,
+    mark: &mut dyn FnMut(Range<usize>),
+    to_stat: impl Fn(T) -> StatValueRef<'static>,
 ) {
     match pred {
         FloatPred::Eq(v) => {
+            let s = to_stat(*v);
             mark(binary_search_interval(
                 pages,
                 order,
-                SearchBound::Inc(*v),
-                SearchBound::Inc(*v),
-                &cmp,
+                SearchBound::Inc(s),
+                SearchBound::Inc(s),
             ));
         }
         FloatPred::Range { lower, upper } => {
             let lo = match *lower {
                 None => SearchBound::None,
-                Some((b, true)) => SearchBound::Inc(b),
-                Some((b, false)) => SearchBound::Exc(b),
+                Some((b, true)) => SearchBound::Inc(to_stat(b)),
+                Some((b, false)) => SearchBound::Exc(to_stat(b)),
             };
             let hi = match *upper {
                 None => SearchBound::None,
-                Some((b, true)) => SearchBound::Inc(b),
-                Some((b, false)) => SearchBound::Exc(b),
+                Some((b, true)) => SearchBound::Inc(to_stat(b)),
+                Some((b, false)) => SearchBound::Exc(to_stat(b)),
             };
-            mark(binary_search_interval(pages, order, lo, hi, &cmp));
+            mark(binary_search_interval(pages, order, lo, hi));
         }
         FloatPred::In(set) => {
             for &v in set {
+                let s = to_stat(v);
                 mark(binary_search_interval(
                     pages,
                     order,
-                    SearchBound::Inc(v),
-                    SearchBound::Inc(v),
-                    &cmp,
+                    SearchBound::Inc(s),
+                    SearchBound::Inc(s),
                 ));
             }
         }
@@ -910,23 +860,26 @@ fn search_float<T: Copy>(
 /// Overlapping `O(log P)` two-endpoint binary search over monotonicity-validated
 /// non-null pages: returns the exact index range `lo..hi` in `pages` whose
 /// `[min, max]` interval can intersect `(lower, upper)`.
-fn binary_search_interval<T>(
+#[inline(never)]
+fn binary_search_interval(
     pages: &[OrderedPage<'_>],
     order: BoundaryOrder,
-    lower: SearchBound<T>,
-    upper: SearchBound<T>,
-    cmp: impl Fn(StatValueRef<'_>, &T) -> Ordering,
+    lower: SearchBound<StatValueRef<'_>>,
+    upper: SearchBound<StatValueRef<'_>>,
 ) -> Range<usize> {
+    let cmp = |a: StatValueRef<'_>, b: StatValueRef<'_>| {
+        cmp_stat_sql(a, b).expect("validated non-NaN matching bounds and predicate")
+    };
     let (lo, hi) = match order {
         BoundaryOrder::ASCENDING => {
-            let lo = match &lower {
+            let lo = match lower {
                 SearchBound::None => 0,
                 SearchBound::Inc(l) => pages.partition_point(|p| cmp(p.max, l) == Ordering::Less),
                 SearchBound::Exc(l) => {
                     pages.partition_point(|p| cmp(p.max, l) != Ordering::Greater)
                 }
             };
-            let hi = match &upper {
+            let hi = match upper {
                 SearchBound::None => pages.len(),
                 SearchBound::Inc(u) => {
                     pages.partition_point(|p| cmp(p.min, u) != Ordering::Greater)
@@ -936,14 +889,14 @@ fn binary_search_interval<T>(
             (lo, hi)
         }
         BoundaryOrder::DESCENDING => {
-            let lo = match &upper {
+            let lo = match upper {
                 SearchBound::None => 0,
                 SearchBound::Inc(u) => {
                     pages.partition_point(|p| cmp(p.min, u) == Ordering::Greater)
                 }
                 SearchBound::Exc(u) => pages.partition_point(|p| cmp(p.min, u) != Ordering::Less),
             };
-            let hi = match &lower {
+            let hi = match lower {
                 SearchBound::None => pages.len(),
                 SearchBound::Inc(l) => pages.partition_point(|p| cmp(p.max, l) != Ordering::Less),
                 SearchBound::Exc(l) => {
