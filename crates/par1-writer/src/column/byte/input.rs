@@ -48,50 +48,95 @@ impl ByteKind {
     }
 }
 
-/// Calls `$body` with `$src` bound to the borrowed byte source.
+/// Calls `$body` with `$src` bound to `&dyn DeltaSource<'_>` for `$array`.
 macro_rules! with_source {
     ($array:expr, $src:ident => $body:expr) => {{
+        use par1_ir::column::{ColumnData, Offsets as IrOffsets};
+        use $crate::column::byte::delta::DeltaSource;
+        use $crate::column::byte::input::{Keyed, Offsets, PlainByteSource, Views};
         use $crate::column::dict_input::{downcast_keyed, is_keyed};
+        use $crate::column::input::{invalid, window};
         let array = $array;
         if is_keyed(array) {
             let keyed = downcast_keyed(array)?;
-            with_source!(@plain keyed.values, inner => {
-                let $src = $crate::column::byte::input::Keyed::new(keyed, inner);
-                $body
-            })
+            let values = keyed.values;
+            let start = values.offset();
+            let end = start + values.len();
+            match values.data() {
+                ColumnData::Binary {
+                    offsets: IrOffsets::I32(offsets),
+                    values,
+                } => {
+                    let s = Keyed::new(
+                        keyed,
+                        PlainByteSource::I32(Offsets::new(
+                            &offsets.as_slice()?[start..=end],
+                            values.bytes(),
+                        )),
+                    );
+                    let $src: &dyn DeltaSource<'_> = &s;
+                    $body
+                }
+                ColumnData::Binary {
+                    offsets: IrOffsets::I64(offsets),
+                    values,
+                } => {
+                    let s = Keyed::new(
+                        keyed,
+                        PlainByteSource::I64(Offsets::new(
+                            &offsets.as_slice()?[start..=end],
+                            values.bytes(),
+                        )),
+                    );
+                    let $src: &dyn DeltaSource<'_> = &s;
+                    $body
+                }
+                ColumnData::View { views, buffers } => {
+                    let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
+                    let s = Keyed::new(
+                        keyed,
+                        PlainByteSource::Views(Views::new(window(views, values)?, &buffers)),
+                    );
+                    let $src: &dyn DeltaSource<'_> = &s;
+                    $body
+                }
+                _ => return Err(invalid("byte array")),
+            }
         } else {
-            with_source!(@plain array, $src => $body)
-        }
-    }};
-    (@plain $array:expr, $src:ident => $body:expr) => {{
-        use $crate::column::byte::input::{Offsets, Views};
-        use $crate::column::input::{invalid, window};
-        use par1_ir::column::{ColumnData, Offsets as IrOffsets};
-        let array = $array;
-        let start = array.offset();
-        let end = start + array.len();
-        match array.data() {
-            ColumnData::Binary { offsets: IrOffsets::I32(offsets), values } => {
-                let $src = Offsets::new(&offsets.as_slice()?[start..=end], values.bytes());
-                $body
+            let start = array.offset();
+            let end = start + array.len();
+            match array.data() {
+                ColumnData::Binary {
+                    offsets: IrOffsets::I32(offsets),
+                    values,
+                } => {
+                    let s = Offsets::new(&offsets.as_slice()?[start..=end], values.bytes());
+                    let $src: &dyn DeltaSource<'_> = &s;
+                    $body
+                }
+                ColumnData::Binary {
+                    offsets: IrOffsets::I64(offsets),
+                    values,
+                } => {
+                    let s = Offsets::new(&offsets.as_slice()?[start..=end], values.bytes());
+                    let $src: &dyn DeltaSource<'_> = &s;
+                    $body
+                }
+                ColumnData::View { views, buffers } => {
+                    let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
+                    let s = Views::new(window(views, array)?, &buffers);
+                    let $src: &dyn DeltaSource<'_> = &s;
+                    $body
+                }
+                _ => return Err(invalid("byte array")),
             }
-            ColumnData::Binary { offsets: IrOffsets::I64(offsets), values } => {
-                let $src = Offsets::new(&offsets.as_slice()?[start..=end], values.bytes());
-                $body
-            }
-            ColumnData::View { views, buffers } => {
-                let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
-                let $src = Views::new(window(views, array)?, &buffers);
-                $body
-            }
-            _ => return Err(invalid("byte array")),
         }
     }};
 }
 pub(crate) use with_source;
 
 /// The values of a byte array. Indices are rows of the array.
-pub(crate) trait ByteSource<'a>: Copy {
+pub(crate) trait ByteSource<'a> {
     /// Checks that every value of an array of `len` rows with validity
     /// `nulls` lies within the array's buffers, and that every valid value
     /// fits a PLAIN length.
@@ -128,16 +173,7 @@ pub(crate) trait ByteSource<'a>: Copy {
         limits: Limits,
         keys: &mut Vec<u32>,
         gather: &mut Gather,
-    ) -> Result<Planned> {
-        let p = plan(self, nulls, offset, limits)?;
-
-        if p.rows > 0 {
-            let nulls = nulls.filter(|_| p.values < p.rows);
-            self.intern_valid(dict, nulls, offset, p.rows, keys, gather)?;
-        }
-
-        Ok(p)
-    }
+    ) -> Result<Planned>;
 
     /// Interns the values `entries`, rows of this source, appending their
     /// keys to `keys`.
@@ -170,11 +206,38 @@ pub(crate) trait ByteSource<'a>: Copy {
         start: usize,
         len: usize,
         hashes: &mut ChunkHashes,
-    ) -> Result<()> {
-        let rows = valid_runs(mask_window(nulls, start, len)?, len)
-            .flat_map(|(s, e)| start + s..start + e);
-        hashes.insert_bytes(rows.map(|i| self.value(i)))
+    ) -> Result<()>;
+}
+
+#[inline(never)]
+fn default_plan_intern(
+    src: &dyn ByteSource<'_>,
+    dict: &mut ByteDictionary,
+    nulls: Option<Mask<'_>>,
+    offset: usize,
+    limits: Limits,
+    keys: &mut Vec<u32>,
+    gather: &mut Gather,
+) -> Result<Planned> {
+    let p = plan(src, nulls, offset, limits)?;
+    if p.rows > 0 {
+        let nulls = nulls.filter(|_| p.values < p.rows);
+        src.intern_valid(dict, nulls, offset, p.rows, keys, gather)?;
     }
+    Ok(p)
+}
+
+#[inline(never)]
+fn default_insert_valid(
+    src: &dyn ByteSource<'_>,
+    nulls: Option<Mask<'_>>,
+    start: usize,
+    len: usize,
+    hashes: &mut ChunkHashes,
+) -> Result<()> {
+    let rows =
+        valid_runs(mask_window(nulls, start, len)?, len).flat_map(|(s, e)| start + s..start + e);
+    hashes.insert_bytes(rows.map(|i| src.value(i)))
 }
 
 /// Buffers for the valid values of rows with nulls, so that kernels take them in one
@@ -382,6 +445,28 @@ impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
 
         Ok(())
     }
+
+    fn plan_intern(
+        &self,
+        dict: &mut ByteDictionary,
+        nulls: Option<Mask<'_>>,
+        offset: usize,
+        limits: Limits,
+        keys: &mut Vec<u32>,
+        gather: &mut Gather,
+    ) -> Result<Planned> {
+        default_plan_intern(self, dict, nulls, offset, limits, keys, gather)
+    }
+
+    fn insert_valid(
+        &self,
+        nulls: Option<Mask<'_>>,
+        start: usize,
+        len: usize,
+        hashes: &mut ChunkHashes,
+    ) -> Result<()> {
+        default_insert_valid(self, nulls, start, len, hashes)
+    }
 }
 
 impl<O: par1_ir::Offset> Offsets<'_, O> {
@@ -546,12 +631,35 @@ impl<'a> ByteSource<'a> for Views<'a, '_> {
 
         Ok(())
     }
+
+    fn plan_intern(
+        &self,
+        dict: &mut ByteDictionary,
+        nulls: Option<Mask<'_>>,
+        offset: usize,
+        limits: Limits,
+        keys: &mut Vec<u32>,
+        gather: &mut Gather,
+    ) -> Result<Planned> {
+        default_plan_intern(self, dict, nulls, offset, limits, keys, gather)
+    }
+
+    fn insert_valid(
+        &self,
+        nulls: Option<Mask<'_>>,
+        start: usize,
+        len: usize,
+        hashes: &mut ChunkHashes,
+    ) -> Result<()> {
+        default_insert_valid(self, nulls, start, len, hashes)
+    }
 }
 
 /// [`ByteSource::encode_valid`] one value at a time, for values that are not
 /// in one buffer.
-fn encode_each<'a, S: ByteSource<'a>>(
-    src: &S,
+#[inline(never)]
+fn encode_each<'a>(
+    src: &dyn ByteSource<'a>,
     nulls: Option<Mask<'_>>,
     start: usize,
     len: usize,
@@ -581,17 +689,36 @@ fn encode_each<'a, S: ByteSource<'a>>(
     Ok(())
 }
 
+/// Borrowed non-dictionary byte source carried by [`Keyed`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PlainByteSource<'data, 'table> {
+    I32(Offsets<'data, i32>),
+    I64(Offsets<'data, i64>),
+    Views(Views<'data, 'table>),
+}
+
+impl<'a> PlainByteSource<'a, '_> {
+    #[inline]
+    fn as_source(&self) -> &dyn ByteSource<'a> {
+        match self {
+            Self::I32(s) => s,
+            Self::I64(s) => s,
+            Self::Views(s) => s,
+        }
+    }
+}
+
 /// The values of a dictionary array (see dictionary input):
 /// the entries of `values` that its keys refer to.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Keyed<'a, S> {
-    array: KeyedInput<'a>,
-    keys: &'a [u32],
-    pub(super) values: S,
+pub(crate) struct Keyed<'data, 'table> {
+    array: KeyedInput<'data>,
+    keys: &'data [u32],
+    values: PlainByteSource<'data, 'table>,
 }
 
-impl<'a, S> Keyed<'a, S> {
-    pub(crate) fn new(array: KeyedInput<'a>, values: S) -> Self {
+impl<'data, 'table> Keyed<'data, 'table> {
+    pub(crate) fn new(array: KeyedInput<'data>, values: PlainByteSource<'data, 'table>) -> Self {
         Self {
             array,
             keys: array.keys,
@@ -600,24 +727,28 @@ impl<'a, S> Keyed<'a, S> {
     }
 }
 
-impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
+impl<'a> ByteSource<'a> for Keyed<'a, '_> {
     /// The keys were checked when the leaf was made; the entries are.
     fn validate(&self, _len: usize, _nulls: Option<Mask<'_>>) -> Result<()> {
         let entries = self.array.values;
-        self.values.validate(entries.len(), validity(entries))
+        self.values
+            .as_source()
+            .validate(entries.len(), validity(entries))
     }
 
     fn data_len(&self, start: usize, end: usize) -> usize {
+        let values = self.values.as_source();
         self.keys[start..end]
             .iter()
-            .map(|&k| self.values.data_len(k as usize, k as usize + 1))
+            .map(|&k| values.data_len(k as usize, k as usize + 1))
             .sum()
     }
 
     fn fit(&self, start: usize, end: usize, budget: usize) -> usize {
+        let values = self.values.as_source();
         let mut total = 0;
         for (n, &k) in self.keys[start..end].iter().enumerate() {
-            total += self.values.data_len(k as usize, k as usize + 1) + LEN_PREFIX;
+            total += values.data_len(k as usize, k as usize + 1) + LEN_PREFIX;
             if total > budget {
                 return n;
             }
@@ -628,7 +759,12 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
 
     #[inline]
     fn value(&self, i: usize) -> &'a [u8] {
-        self.values.value(self.keys[i] as usize)
+        let k = self.keys[i] as usize;
+        match &self.values {
+            PlainByteSource::I32(s) => s.value(k),
+            PlainByteSource::I64(s) => s.value(k),
+            PlainByteSource::Views(s) => s.value(k),
+        }
     }
 
     /// Interns each entry once, when a row first refers to it, and maps the
@@ -645,7 +781,9 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
         let mut remap = std::mem::take(&mut gather.remap);
         let values = self.values;
         let result = remap.map(self.array, start, len, keys, |entries, out| {
-            values.intern_entries(dict, entries, out, gather)
+            values
+                .as_source()
+                .intern_entries(dict, entries, out, gather)
         });
 
         gather.remap = remap;
@@ -675,7 +813,12 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
         {
             let mut remap = std::mem::take(&mut gather.remap);
             let entries = self.values;
-            let entry_len = |i: usize| entries.data_len(i, i + 1).min(u32::MAX as usize) as u32;
+            let entry_len = |i: usize| {
+                entries
+                    .as_source()
+                    .data_len(i, i + 1)
+                    .min(u32::MAX as usize) as u32
+            };
             let result = remap.map_within(
                 self.array,
                 offset,
@@ -683,7 +826,7 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
                 budget,
                 entry_len,
                 keys,
-                |e, out| entries.intern_entries(dict, e, out, gather),
+                |e, out| entries.as_source().intern_entries(dict, e, out, gather),
             );
 
             gather.remap = remap;
@@ -717,7 +860,10 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
         let mut mapped = std::mem::take(&mut gather.entries);
         mapped.clear();
         mapped.extend(entries.iter().map(|&k| self.keys[k as usize]));
-        let result = self.values.intern_entries(dict, &mapped, keys, gather);
+        let result = self
+            .values
+            .as_source()
+            .intern_entries(dict, &mapped, keys, gather);
         gather.entries = mapped;
         result
     }
@@ -733,6 +879,16 @@ impl<'a, S: ByteSource<'a>> ByteSource<'a> for Keyed<'a, S> {
     ) -> Result<()> {
         encode_each(self, nulls, start, len, out, acc)
     }
+
+    fn insert_valid(
+        &self,
+        nulls: Option<Mask<'_>>,
+        start: usize,
+        len: usize,
+        hashes: &mut ChunkHashes,
+    ) -> Result<()> {
+        default_insert_valid(self, nulls, start, len, hashes)
+    }
 }
 
 /// The longest prefix of some rows within [`Limits`].
@@ -746,8 +902,9 @@ pub(crate) struct Planned {
 /// Plans the longest prefix of the rows `offset..offset + limits.rows` of
 /// `src` that fits `limits`. Null rows cost nothing, so a prefix that ends
 /// before a value that does not fit includes the nulls in front of it.
-pub(crate) fn plan<'a, S: ByteSource<'a>>(
-    src: &S,
+#[inline(never)]
+pub(crate) fn plan(
+    src: &dyn ByteSource<'_>,
     nulls: Option<Mask<'_>>,
     offset: usize,
     limits: Limits,
