@@ -26,14 +26,13 @@ use par1_ir::Mask;
 use par1_ir::bit::BitChunks as IrBitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::{
-    ColumnData, DayTime as IrDayTime, IrColumn, IrNulls, Scalar, Values as Storage,
-};
+use par1_ir::column::{ColumnData, IrColumn, IrNulls, Scalar, Values as Storage};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::DeltaByteArrayDecoder;
 use par1_kernel::dict::gather::{
-    decode_dict, decode_dict_fixed, decode_dict_spaced, select_dict_dense_counted,
+    decode_dict, decode_dict_fixed, decode_dict_spaced, gather as gather_dict_values,
+    select_dict_dense_counted,
 };
 use par1_kernel::filter::CompactPrimitive;
 use par1_kernel::levels::LevelDecoder;
@@ -70,26 +69,288 @@ fn fixed_len(input: &[u8], n: usize, width: usize) -> Result<usize> {
         .ok_or_else(|| eof(n, width, input.len()))
 }
 
-/// The decoding of one physical type to the values of an Arrow array:
+/// Reinterprets fixed-width column storage between two padding-free [`Scalar`]
+/// types with identical size and alignment (zero allocation, zero copy).
+pub(crate) fn reinterpret_storage<A: Scalar, B: Scalar>(storage: Storage<A>) -> Storage<B> {
+    const {
+        assert!(size_of::<A>() == size_of::<B>());
+        assert!(align_of::<A>() == align_of::<B>());
+    }
+    match storage {
+        Storage::Owned(v) => {
+            let mut v = std::mem::ManuallyDrop::new(v);
+            // SAFETY: `A` and `B` are sealed padding-free `Scalar` types with
+            // no invalid bit patterns or drop glue, and the const assertions
+            // guarantee identical element size and alignment.
+            Storage::Owned(unsafe {
+                Vec::from_raw_parts(v.as_mut_ptr().cast::<B>(), v.len(), v.capacity())
+            })
+        }
+        Storage::Shared(buf) => Storage::Shared(buf),
+    }
+}
+
+/// Static capabilities cached by [`Fixed`] so hot branches avoid virtual calls.
+#[derive(Clone, Copy)]
+pub(crate) struct PlainFlags {
+    fixed_width: Option<usize>,
+    gather_dense_plain: bool,
+    select_other: bool,
+    compact_simd: bool,
+    zero_copy_plain: bool,
+}
+
+impl PlainFlags {
+    const fn basic(fixed_width: Option<usize>) -> Self {
+        Self {
+            fixed_width,
+            gather_dense_plain: false,
+            select_other: false,
+            compact_simd: false,
+            zero_copy_plain: false,
+        }
+    }
+}
+
+/// Unified non-PLAIN, non-dictionary page decoder for [`Fixed`] so `Fixed<T>`
+/// does not monomorphize per `Other` decoder type.
+pub(crate) enum FixedOther<'a> {
+    Int32(IntValues<'a, i32>),
+    Int64(IntValues<'a, i64>),
+    Flba(FlbaValues<'a>),
+    Bytes(ByteValues<'a>),
+}
+
+impl<'a> FixedOther<'a> {
+    fn skip(&mut self, n: usize) -> Result<()> {
+        match self {
+            Self::Int32(d) => d.skip(n),
+            Self::Int64(d) => d.skip(n),
+            Self::Flba(d) => d.skip(n),
+            Self::Bytes(d) => d.skip(n),
+        }
+    }
+
+    fn as_int32_mut(&mut self) -> &mut IntValues<'a, i32> {
+        match self {
+            Self::Int32(d) => d,
+            _ => unreachable!("FixedOther variant matches Plain codec"),
+        }
+    }
+
+    fn as_int64_mut(&mut self) -> &mut IntValues<'a, i64> {
+        match self {
+            Self::Int64(d) => d,
+            _ => unreachable!("FixedOther variant matches Plain codec"),
+        }
+    }
+
+    fn as_flba_mut(&mut self) -> &mut FlbaValues<'a> {
+        match self {
+            Self::Flba(d) => d,
+            _ => unreachable!("FixedOther variant matches Plain codec"),
+        }
+    }
+
+    fn as_bytes_mut(&mut self) -> &mut ByteValues<'a> {
+        match self {
+            Self::Bytes(d) => d,
+            _ => unreachable!("FixedOther variant matches Plain codec"),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dict_index_oob(k: u32, len: usize) -> ParquetError {
+    ParquetError::General(format!(
+        "dictionary index {k} out of range for dictionary of {len} entries"
+    ))
+}
+
+#[inline(never)]
+fn open_sparse_fixed_dict(
+    pages: &mut crate::page::Pages,
+    dict_header: &crate::page::DictionaryHeader,
+    keys: &[u32],
+    width: usize,
+) -> Result<super::SparseDictCursor> {
+    let dict_len = dict_header.num_values as usize;
+    let max_key_u32 = *keys.iter().max().expect("keys non-empty");
+    let max_key = max_key_u32 as usize;
+    if max_key >= dict_len {
+        return Err(dict_index_oob(max_key_u32, dict_len));
+    }
+    let need_bytes = max_key
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(width))
+        .ok_or_else(|| ParquetError::EOF("dictionary byte offset overflow".to_string()))?;
+
+    let uncomp = dict_header.body.uncompressed_size();
+    let want_stream = pages.supports_streaming(&dict_header.body)
+        && if uncomp > (256 << 10) {
+            max_key.saturating_add(1).saturating_mul(16) < dict_len.saturating_mul(15)
+        } else {
+            max_key.saturating_add(1).saturating_mul(8) < dict_len.saturating_mul(7)
+        };
+
+    let src = if want_stream {
+        match pages.begin_decompress(&dict_header.body)? {
+            Some(mut dp) => {
+                if dp.must_finish() {
+                    pages.finish_decompressing(&mut dp)?;
+                } else {
+                    pages.fill_decompressing_to(&mut dp, need_bytes)?;
+                }
+                super::SparseDictCursor::Stream(Box::new(dp))
+            }
+            None => super::SparseDictCursor::Full(pages.body(&dict_header.body)?),
+        }
+    } else {
+        super::SparseDictCursor::Full(pages.body(&dict_header.body)?)
+    };
+
+    let avail_len = match &src {
+        super::SparseDictCursor::Full(b) => b.as_slice().len(),
+        super::SparseDictCursor::Stream(dp) => dp.avail().len(),
+    };
+    if avail_len < need_bytes {
+        return Err(ParquetError::EOF(format!(
+            "PLAIN fixed dictionary page holds {avail_len} bytes, need at least {need_bytes}",
+        )));
+    }
+    Ok(src)
+}
+
+#[inline(never)]
+fn finalize_sparse_cursor(
+    src: super::SparseDictCursor,
+    cursor_out: Option<&mut Option<super::SparseDictCursor>>,
+) -> Result<()> {
+    if let Some(slot) = cursor_out {
+        *slot = Some(match src {
+            super::SparseDictCursor::Full(b) => super::SparseDictCursor::Full(b),
+            super::SparseDictCursor::Stream(dp) if dp.is_done() => {
+                super::SparseDictCursor::Full(dp.into_page_buffer()?)
+            }
+            super::SparseDictCursor::Stream(dp) => super::SparseDictCursor::Stream(dp),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_endian = "little")]
+#[inline(never)]
+fn try_zero_copy_plain(
+    page: &PageCtl<'_>,
+    data: &[u8],
+    pos: &mut usize,
+    n: usize,
+    width: usize,
+    align: usize,
+) -> Result<Option<SharedBuffer>> {
+    let input = rest(data, *pos);
+    let bytes = fixed_len(input, n, width)?;
+    let slice_start = page.values_start.saturating_add(*pos);
+    let slice_end = slice_start.saturating_add(bytes);
+    let ptr = input.as_ptr();
+    let page_len = page.buffer.len();
+    let worth_zero_copy =
+        bytes >= 4096 || bytes.saturating_mul(4) >= page_len || page_len <= (64 << 10);
+    if worth_zero_copy
+        && (ptr as usize).is_multiple_of(align)
+        && slice_end <= page_len
+        && page.buffer.as_slice()[slice_start..slice_end].as_ptr() == ptr
+    {
+        *pos += bytes;
+        return Ok(Some(SharedBuffer::from(
+            page.buffer.bytes().slice(slice_start..slice_end),
+        )));
+    }
+    Ok(None)
+}
+
+#[cfg(target_endian = "little")]
+#[inline(never)]
+fn append_selected_validity_mask(sel: &MaskSlice<'_>, bits: &[u8], batch: &mut Batch) {
+    for_each_selected_validity(sel, &IrBitChunks::new(bits, 0, sel.len()), |word, n| {
+        batch.append_word(word, n);
+    });
+}
+
+#[inline(never)]
+fn probe_nullable_all_valid(levels: &mut LevelDecoder<'_>, len: usize) -> Result<bool> {
+    let saved = levels.clone();
+    if levels.skip_max_runs(len)? == len {
+        Ok(false)
+    } else {
+        *levels = saved;
+        Ok(true)
+    }
+}
+
+#[inline(never)]
+fn skip_other_rows(
+    nullable: bool,
+    levels: &mut LevelDecoder<'_>,
+    values: &mut FixedOther<'_>,
+    n: usize,
+) -> Result<()> {
+    if n != 0 {
+        let valid = if nullable { levels.count_max(n)? } else { n };
+        if valid != 0 {
+            values.skip(valid)?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn append_selected_validity_bits(
+    sel: &MaskSlice<'_>,
+    start: usize,
+    len: usize,
+    bits: &[u8],
+    batch: &mut Batch,
+) {
+    for row in (0..len).step_by(64) {
+        let (mut selected, _) = sel.word_at(start + row);
+        if selected == 0 {
+            continue;
+        }
+        let valid_w = read_u64_le(bits, row / 8);
+        let mut packed = 0u64;
+        let mut count = 0usize;
+        while selected != 0 {
+            let bit = selected.trailing_zeros();
+            selected &= selected - 1;
+            packed |= ((valid_w >> bit) & 1) << count;
+            count += 1;
+        }
+        batch.append_word(packed, count);
+    }
+}
+
+/// The decoding of one physical type to a canonical storage element `T`:
 /// PLAIN, and the DELTA encodings and BYTE_STREAM_SPLIT the type allows.
 /// The dictionary of a column is PLAIN values, decoded by the same methods.
-pub(crate) trait Plain: Send + Sync + 'static {
-    /// The value in the array.
-    type T: Scalar + Default;
+///
+/// Object-safe so [`Fixed<T>`] monomorphizes once per storage layout `T`
+/// rather than once per `(PhysicalType, DataType)` conversion.
+pub(crate) trait Plain<T: Scalar + Default>: Send + Sync + 'static {
+    /// Static capability flags cached by [`Fixed::new`].
+    fn flags(&self) -> PlainFlags {
+        PlainFlags::basic(None)
+    }
 
     /// Appends the `n` values at the front of `input` to `out`, and returns
     /// the bytes they took.
-    fn decode(&self, input: &[u8], n: usize, out: &mut Vec<Self::T>) -> Result<usize>;
+    fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize>;
 
     /// Appends one value per slot of `validity` to `out`: the next value of
     /// `input` at a valid slot, the default at a null slot. Returns the bytes
     /// taken.
-    fn decode_spaced(
-        &self,
-        input: &[u8],
-        validity: &Mask<'_>,
-        out: &mut Vec<Self::T>,
-    ) -> Result<usize> {
+    fn decode_spaced(&self, input: &[u8], validity: &Mask<'_>, out: &mut Vec<T>) -> Result<usize> {
         let start = out.len();
         let bytes = self.decode(input, validity.valid_count(), out)?;
         spread_in_place(out, start, validity)?;
@@ -107,47 +368,25 @@ pub(crate) trait Plain: Send + Sync + 'static {
         &self,
         page: &PageBuffer,
         n: usize,
-        out: &mut Vec<Self::T>,
+        out: &mut Vec<T>,
     ) -> Result<Option<Lossy>> {
         self.decode(page.as_slice(), n, out)?;
         Ok(None)
     }
 
-    /// The decoder of the DELTA encodings and BYTE_STREAM_SPLIT that the
-    /// physical type allows ([`Never`] for none).
-    type Other<'a>: Send;
-
-    /// The decoder of the values section `section` of a page in
-    /// `encoding`, a DELTA encoding or BYTE_STREAM_SPLIT, if the physical
-    /// type allows it.
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<Self::Other<'a>>>;
+    /// The decoder of the values section `section` of a page in `encoding`,
+    /// a DELTA encoding or BYTE_STREAM_SPLIT, if the physical type allows it.
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>>;
 
     /// Appends the next `n` values of `values` to `out`, with `scratch` for
     /// the decodings that need a buffer.
     fn decode_other(
         &self,
-        values: &mut Self::Other<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
-        out: &mut Vec<Self::T>,
+        out: &mut Vec<T>,
         scratch: &mut Scratch,
     ) -> Result<()>;
-
-    /// Skips the next `n` values of `values`.
-    fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()>;
-
-    /// Byte width of one PLAIN value when fixed-width (`None` for variable
-    /// `BYTE_ARRAY` decimals).
-    fn fixed_width(&self) -> Option<usize> {
-        None
-    }
-
-    /// Whether dense scattered PLAIN slices can use the fixed-width gather.
-    /// Native values do not need a per-value conversion; keep the existing
-    /// bulk path for types with conversion or validation costs. Returning
-    /// `true` requires [`Self::decode_compacted`] to support the type.
-    fn gather_dense_plain(&self) -> bool {
-        false
-    }
 
     /// Appends mask-selected, non-null PLAIN values if the type supports
     /// bulk selective decoding. `None` leaves the output unchanged.
@@ -155,20 +394,16 @@ pub(crate) trait Plain: Send + Sync + 'static {
         &self,
         _input: &[u8],
         _mask: &IrBitChunks<'_>,
-        _out: &mut Vec<Self::T>,
+        _out: &mut Vec<T>,
     ) -> Result<Option<usize>> {
         Ok(None)
     }
 
-    /// Decodes a single PLAIN value from `bytes` (length == `fixed_width()`),
+    /// Decodes a single PLAIN value from `bytes` (length == `fixed_width`),
     /// appending it to `out`.
-    #[inline]
-    fn decode_one(&self, bytes: &[u8], out: &mut Vec<Self::T>) -> Result<()> {
+    fn decode_one(&self, bytes: &[u8], out: &mut Vec<T>) -> Result<()> {
         self.decode(bytes, 1, out).map(drop)
     }
-
-    /// Whether encoded values can accumulate across pages in a selected batch.
-    const SELECT_OTHER: bool = false;
 
     /// Directly decodes selected values from a DELTA or BYTE_STREAM_SPLIT
     /// stream into `out` and `batch`, advancing `levels` and `values` through
@@ -181,36 +416,28 @@ pub(crate) trait Plain: Send + Sync + 'static {
         &self,
         _nullable: bool,
         _levels: &mut LevelDecoder<'_>,
-        _values: &mut Self::Other<'_>,
+        _values: &mut FixedOther<'_>,
         _sel: &MaskSlice<'_>,
         _scratch: &mut BitBufferBuilder,
         _batch: &mut Batch,
-        _out: &mut Vec<Self::T>,
+        _out: &mut Vec<T>,
     ) -> Result<bool> {
         Ok(false)
     }
 
-    /// Whether [`Self::compact_values_into`] compacts decoded values with SIMD
-    /// compress-store kernels instead of scalar in-place compaction.
-    const COMPACT_SIMD: bool = false;
-
     /// Compacts `values` (covering `sel[offset..offset + values.len()]`, with
     /// `selected` set bits) directly into `out`. Only called when
-    /// [`Self::COMPACT_SIMD`] is `true`.
+    /// `PlainFlags::compact_simd` is `true`.
     fn compact_values_into(
         &self,
-        _values: &[Self::T],
+        _values: &[T],
         _sel: &MaskSlice<'_>,
         _offset: usize,
         _selected: usize,
-        _out: &mut Vec<Self::T>,
+        _out: &mut Vec<T>,
     ) {
-        unreachable!("compact_values_into requires COMPACT_SIMD")
+        unreachable!("compact_values_into requires compact_simd")
     }
-
-    /// Whether little-endian `PLAIN` bytes match `Self::T` bit-for-bit with
-    /// no conversion or validation (`Native<P>`).
-    const ZERO_COPY_PLAIN: bool = false;
 }
 
 /// The buffers of the decodings that go through one, kept from page to
@@ -254,24 +481,23 @@ fn through_plain<T>(
     Ok(())
 }
 
-/// A physical type, in the type of its PLAIN values, and its decoding in the
-/// DELTA encodings and BYTE_STREAM_SPLIT it allows: `INT32` (`i32`, and
-/// `u32` for its bits), `INT64` (`i64`, `u64`), `FLOAT`, `DOUBLE`, and the
-/// `u16` bits of a `Float16`, a `FIXED_LEN_BYTE_ARRAY(2)`.
+/// A canonical physical storage type (`i32` for `INT32`/`FLOAT`, `i64` for
+/// `INT64`/`DOUBLE`, `u16` for `Float16` `FIXED_LEN_BYTE_ARRAY(2)`).
 pub(crate) trait Stored: PlainValue + CompactPrimitive {
     /// Native numeric values can be selected after decoding DELTA or BSS.
     const SELECT_OTHER: bool = false;
 
-    /// The decoder of the other encodings.
-    type Other<'a>: Send;
-
     /// See [`Plain::other`].
-    fn other(encoding: Encoding, section: &[u8]) -> Option<Result<Self::Other<'_>>>;
+    fn other(
+        encoding: Encoding,
+        section: &[u8],
+        allow_delta: bool,
+    ) -> Option<Result<FixedOther<'_>>>;
 
     /// Appends the next `n` values of `values` to `out`, with `scratch` for
     /// the decodings that need a buffer.
     fn decode(
-        values: &mut Self::Other<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
         out: &mut Vec<Self>,
         scratch: &mut Vec<u8>,
@@ -280,19 +506,17 @@ pub(crate) trait Stored: PlainValue + CompactPrimitive {
     /// Appends `f(v)` for each of the next `n` values `v` of `values` to
     /// `out`.
     fn decode_map<T: Copy>(
-        values: &mut Self::Other<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
         out: &mut Vec<T>,
         f: impl Fn(Self) -> T,
         scratch: &mut Vec<u8>,
     ) -> Result<()>;
 
-    fn skip(values: &mut Self::Other<'_>, n: usize) -> Result<()>;
-
     fn select_other(
         _nullable: bool,
         _levels: &mut LevelDecoder<'_>,
-        _values: &mut Self::Other<'_>,
+        _values: &mut FixedOther<'_>,
         _sel: &MaskSlice<'_>,
         _scratch: &mut BitBufferBuilder,
         _batch: &mut Batch,
@@ -302,62 +526,59 @@ pub(crate) trait Stored: PlainValue + CompactPrimitive {
     }
 }
 
-/// [`Stored`] for the integers of `INT32` (`$delta` = `i32`) or `INT64`,
-/// `$bits` converting a value of the delta decoder to `$t`.
 macro_rules! stored_int {
-    ($t:ty, $delta:ty, $bits:expr, $decode_delta:expr) => {
+    ($t:ty, $variant:ident, $as_mut:ident) => {
         impl Stored for $t {
-            type Other<'a> = IntValues<'a, $delta>;
             const SELECT_OTHER: bool = true;
 
-            fn other(encoding: Encoding, section: &[u8]) -> Option<Result<Self::Other<'_>>> {
-                IntValues::new(encoding, section)
+            fn other(
+                encoding: Encoding,
+                section: &[u8],
+                allow_delta: bool,
+            ) -> Option<Result<FixedOther<'_>>> {
+                if !allow_delta && encoding == Encoding::DELTA_BINARY_PACKED {
+                    return None;
+                }
+                IntValues::<$t>::new(encoding, section).map(|r| r.map(FixedOther::$variant))
             }
 
             #[inline]
             fn decode(
-                values: &mut Self::Other<'_>,
+                values: &mut FixedOther<'_>,
                 n: usize,
                 out: &mut Vec<$t>,
                 _scratch: &mut Vec<u8>,
             ) -> Result<()> {
-                match values {
-                    IntValues::Delta(d) => ($decode_delta)(d, n, out),
+                match values.$as_mut() {
+                    IntValues::Delta(d) => d.decode(n, out),
                     IntValues::Split(d) => d.decode(n, out),
                 }
             }
 
             #[inline]
             fn decode_map<T: Copy>(
-                values: &mut Self::Other<'_>,
+                values: &mut FixedOther<'_>,
                 n: usize,
                 out: &mut Vec<T>,
                 f: impl Fn($t) -> T,
                 _scratch: &mut Vec<u8>,
             ) -> Result<()> {
-                match values {
-                    IntValues::Delta(d) => {
-                        let bits = $bits;
-                        d.decode_map(n, out, |v| f(bits(v)))
-                    }
+                match values.$as_mut() {
+                    IntValues::Delta(d) => d.decode_map(n, out, f),
                     IntValues::Split(d) => d.decode_map::<$t, T>(n, out, f),
                 }
-            }
-
-            fn skip(values: &mut Self::Other<'_>, n: usize) -> Result<()> {
-                values.skip(n)
             }
 
             fn select_other(
                 nullable: bool,
                 levels: &mut LevelDecoder<'_>,
-                values: &mut Self::Other<'_>,
+                values: &mut FixedOther<'_>,
                 sel: &MaskSlice<'_>,
                 scratch: &mut BitBufferBuilder,
                 batch: &mut Batch,
                 out: &mut Vec<$t>,
             ) -> Result<bool> {
-                match values {
+                match values.$as_mut() {
                     IntValues::Delta(_) => Ok(false),
                     IntValues::Split(d) => {
                         select_bss_native(d, nullable, levels, sel, scratch, batch, out)?;
@@ -369,105 +590,27 @@ macro_rules! stored_int {
     };
 }
 
-stored_int!(
-    i32,
-    i32,
-    |v: i32| v,
-    |d: &mut par1_kernel::delta::DeltaBitPackDecoder<'_, i32>, n, out| d.decode(n, out)
-);
-stored_int!(
-    u32,
-    i32,
-    |v: i32| v as u32,
-    |d: &mut par1_kernel::delta::DeltaBitPackDecoder<'_, i32>, n, out| d
-        .decode_map(n, out, |v| v as u32)
-);
-stored_int!(
-    i64,
-    i64,
-    |v: i64| v,
-    |d: &mut par1_kernel::delta::DeltaBitPackDecoder<'_, i64>, n, out| d.decode(n, out)
-);
-stored_int!(
-    u64,
-    i64,
-    |v: i64| v as u64,
-    |d: &mut par1_kernel::delta::DeltaBitPackDecoder<'_, i64>, n, out| d
-        .decode_map(n, out, |v| v as u64)
-);
-
-/// [`Stored`] for the floats, whose only other encoding is BYTE_STREAM_SPLIT.
-macro_rules! stored_float {
-    ($t:ty) => {
-        impl Stored for $t {
-            type Other<'a> = ByteStreamSplitDecoder<'a>;
-            const SELECT_OTHER: bool = true;
-
-            fn other(encoding: Encoding, section: &[u8]) -> Option<Result<Self::Other<'_>>> {
-                (encoding == Encoding::BYTE_STREAM_SPLIT)
-                    .then(|| ByteStreamSplitDecoder::try_new(section, size_of::<$t>()))
-            }
-
-            #[inline]
-            fn decode(
-                values: &mut Self::Other<'_>,
-                n: usize,
-                out: &mut Vec<$t>,
-                _scratch: &mut Vec<u8>,
-            ) -> Result<()> {
-                values.decode(n, out)
-            }
-
-            #[inline]
-            fn decode_map<T: Copy>(
-                values: &mut Self::Other<'_>,
-                n: usize,
-                out: &mut Vec<T>,
-                f: impl Fn($t) -> T,
-                _scratch: &mut Vec<u8>,
-            ) -> Result<()> {
-                values.decode_map::<$t, T>(n, out, f)
-            }
-
-            fn skip(values: &mut Self::Other<'_>, n: usize) -> Result<()> {
-                values.skip(n)
-            }
-
-            fn select_other(
-                nullable: bool,
-                levels: &mut LevelDecoder<'_>,
-                values: &mut Self::Other<'_>,
-                sel: &MaskSlice<'_>,
-                scratch: &mut BitBufferBuilder,
-                batch: &mut Batch,
-                out: &mut Vec<$t>,
-            ) -> Result<bool> {
-                select_bss_native(values, nullable, levels, sel, scratch, batch, out)?;
-                Ok(true)
-            }
-        }
-    };
-}
-
-stored_float!(f32);
-stored_float!(f64);
+stored_int!(i32, Int32, as_int32_mut);
+stored_int!(i64, Int64, as_int64_mut);
 
 /// The bits of `Float16` values, `FIXED_LEN_BYTE_ARRAY(2)`: `DELTA_BYTE_ARRAY`
 /// values go through their PLAIN bytes.
 impl Stored for u16 {
-    type Other<'a> = FlbaValues<'a>;
-
-    fn other(encoding: Encoding, section: &[u8]) -> Option<Result<Self::Other<'_>>> {
-        FlbaValues::new(encoding, section, 2)
+    fn other(
+        encoding: Encoding,
+        section: &[u8],
+        _allow_delta: bool,
+    ) -> Option<Result<FixedOther<'_>>> {
+        FlbaValues::new(encoding, section, 2).map(|r| r.map(FixedOther::Flba))
     }
 
     fn decode(
-        values: &mut Self::Other<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
         out: &mut Vec<u16>,
         scratch: &mut Vec<u8>,
     ) -> Result<()> {
-        match values {
+        match values.as_flba_mut() {
             FlbaValues::Bytes(d) => through_plain(d, n, 2, scratch, out, |b, k, out| {
                 plain::decode(b, k, out).map(drop)
             }),
@@ -476,22 +619,18 @@ impl Stored for u16 {
     }
 
     fn decode_map<T: Copy>(
-        values: &mut Self::Other<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
         out: &mut Vec<T>,
         f: impl Fn(u16) -> T,
         scratch: &mut Vec<u8>,
     ) -> Result<()> {
-        match values {
+        match values.as_flba_mut() {
             FlbaValues::Bytes(d) => through_plain(d, n, 2, scratch, out, |b, k, out| {
                 plain::decode_map(b, k, out, &f).map(drop)
             }),
             FlbaValues::Split(d) => d.decode_map::<u16, T>(n, out, f),
         }
-    }
-
-    fn skip(values: &mut Self::Other<'_>, n: usize) -> Result<()> {
-        values.skip(n)
     }
 }
 
@@ -502,21 +641,41 @@ fn decimal_error(what: &str, e: ParquetError) -> ParquetError {
     ParquetError::General(format!("{what}: {e}"))
 }
 
-/// A physical type whose values are those of the array, as they are.
-pub(crate) struct Native<P>(PhantomData<fn() -> P>);
+/// A physical type whose values are stored verbatim in canonical type `P`.
+/// `FLOAT` and `DOUBLE` share `Native<i32>` and `Native<i64>` with
+/// `allow_delta = false` so `DELTA_BINARY_PACKED` remains rejected.
+pub(crate) struct Native<P> {
+    allow_delta: bool,
+    _p: PhantomData<fn() -> P>,
+}
 
 impl<P> Native<P> {
     pub(crate) fn new() -> Self {
-        Self(PhantomData)
+        Self {
+            allow_delta: true,
+            _p: PhantomData,
+        }
+    }
+
+    /// `BYTE_STREAM_SPLIT`-only variant for `FLOAT` / `DOUBLE`.
+    pub(crate) fn bss_only() -> Self {
+        Self {
+            allow_delta: false,
+            _p: PhantomData,
+        }
     }
 }
 
-impl<P: Stored + Scalar + Default> Plain for Native<P> {
-    type T = P;
-    type Other<'a> = P::Other<'a>;
-    const SELECT_OTHER: bool = P::SELECT_OTHER;
-    const COMPACT_SIMD: bool = true;
-    const ZERO_COPY_PLAIN: bool = cfg!(target_endian = "little");
+impl<P: Stored + Scalar + Default> Plain<P> for Native<P> {
+    fn flags(&self) -> PlainFlags {
+        PlainFlags {
+            fixed_width: Some(P::WIDTH),
+            gather_dense_plain: true,
+            select_other: P::SELECT_OTHER,
+            compact_simd: true,
+            zero_copy_plain: cfg!(target_endian = "little"),
+        }
+    }
 
     #[inline]
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<P>) -> Result<usize> {
@@ -532,14 +691,14 @@ impl<P: Stored + Scalar + Default> Plain for Native<P> {
         fixed_len(input, n, P::WIDTH)
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<P::Other<'a>>> {
-        P::other(encoding, section)
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
+        P::other(encoding, section, self.allow_delta)
     }
 
     #[inline]
     fn decode_other(
         &self,
-        values: &mut P::Other<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
         out: &mut Vec<P>,
         scratch: &mut Scratch,
@@ -547,31 +706,17 @@ impl<P: Stored + Scalar + Default> Plain for Native<P> {
         P::decode(values, n, out, &mut scratch.bytes)
     }
 
-    fn skip_other(&self, values: &mut P::Other<'_>, n: usize) -> Result<()> {
-        P::skip(values, n)
-    }
-
     fn select_other_direct(
         &self,
         nullable: bool,
         levels: &mut LevelDecoder<'_>,
-        values: &mut P::Other<'_>,
+        values: &mut FixedOther<'_>,
         sel: &MaskSlice<'_>,
         scratch: &mut BitBufferBuilder,
         batch: &mut Batch,
         out: &mut Vec<P>,
     ) -> Result<bool> {
         P::select_other(nullable, levels, values, sel, scratch, batch, out)
-    }
-
-    #[inline]
-    fn fixed_width(&self) -> Option<usize> {
-        Some(P::WIDTH)
-    }
-
-    #[inline]
-    fn gather_dense_plain(&self) -> bool {
-        true
     }
 
     fn decode_compacted(
@@ -599,67 +744,51 @@ impl<P: Stored + Scalar + Default> Plain for Native<P> {
 /// A physical type whose values convert to those of the array with `f`,
 /// which must be exact for every value of a conforming file (see
 /// `FlatLeafDecoder` for the conversions).
-pub(crate) struct Cast<P, F> {
-    f: F,
-    _p: PhantomData<fn(P)>,
+pub(crate) struct Cast<P, T> {
+    f: fn(P) -> T,
 }
 
-impl<P, F> Cast<P, F> {
-    pub(crate) fn new(f: F) -> Self {
-        Self { f, _p: PhantomData }
+impl<P, T> Cast<P, T> {
+    pub(crate) fn new(f: fn(P) -> T) -> Self {
+        Self { f }
     }
 }
 
-impl<P, T, F> Plain for Cast<P, F>
+impl<P, T> Plain<T> for Cast<P, T>
 where
     P: Stored,
     T: Scalar + Default,
-    F: Fn(P) -> T + Copy + Send + Sync + 'static,
 {
-    type T = T;
-    type Other<'a> = P::Other<'a>;
-
-    #[inline]
-    fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
-        plain::decode_map(input, n, out, self.f)
+    fn flags(&self) -> PlainFlags {
+        PlainFlags::basic(Some(P::WIDTH))
     }
 
-    #[inline]
-    fn decode_spaced(&self, input: &[u8], validity: &Mask<'_>, out: &mut Vec<T>) -> Result<usize> {
-        plain::decode_map_spaced(input, validity, out, self.f)
+    fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
+        plain::decode_map(input, n, out, self.f)
     }
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         fixed_len(input, n, P::WIDTH)
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<P::Other<'a>>> {
-        P::other(encoding, section)
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
+        P::other(encoding, section, true)
     }
 
-    #[inline]
     fn decode_other(
         &self,
-        values: &mut P::Other<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
         out: &mut Vec<T>,
         scratch: &mut Scratch,
     ) -> Result<()> {
         P::decode_map(values, n, out, self.f, &mut scratch.bytes)
     }
-
-    fn skip_other(&self, values: &mut P::Other<'_>, n: usize) -> Result<()> {
-        P::skip(values, n)
-    }
-
-    #[inline]
-    fn fixed_width(&self) -> Option<usize> {
-        Some(P::WIDTH)
-    }
 }
 
-/// Physical `INT32` values narrowed by low-bit truncation to `i8`, `u8`,
-/// `i16`, or `u16` using SIMD narrowing and bulk selective compaction.
+/// Physical `INT32` values narrowed by low-bit truncation to `u8` or `u16`
+/// (reinterpreted to `i8`/`i16` at finish time) using SIMD narrowing and bulk
+/// selective compaction.
 pub(crate) struct NarrowI32<T>(PhantomData<fn() -> T>);
 
 impl<T> NarrowI32<T> {
@@ -670,10 +799,16 @@ impl<T> NarrowI32<T> {
 
 macro_rules! impl_narrow_i32 {
     ($t:ty, $decode:ident, $compacted:ident) => {
-        impl Plain for NarrowI32<$t> {
-            type T = $t;
-            type Other<'a> = <i32 as Stored>::Other<'a>;
-            const SELECT_OTHER: bool = <i32 as Stored>::SELECT_OTHER;
+        impl Plain<$t> for NarrowI32<$t> {
+            fn flags(&self) -> PlainFlags {
+                PlainFlags {
+                    fixed_width: Some(4),
+                    gather_dense_plain: true,
+                    select_other: <i32 as Stored>::SELECT_OTHER,
+                    compact_simd: true,
+                    zero_copy_plain: false,
+                }
+            }
 
             #[inline]
             fn decode(&self, input: &[u8], n: usize, out: &mut Vec<$t>) -> Result<usize> {
@@ -701,26 +836,20 @@ macro_rules! impl_narrow_i32 {
                 &self,
                 encoding: Encoding,
                 section: &'a [u8],
-            ) -> Option<Result<Self::Other<'a>>> {
-                <i32 as Stored>::other(encoding, section)
+            ) -> Option<Result<FixedOther<'a>>> {
+                <i32 as Stored>::other(encoding, section, true)
             }
 
             #[inline]
             fn decode_other(
                 &self,
-                values: &mut Self::Other<'_>,
+                values: &mut FixedOther<'_>,
                 n: usize,
                 out: &mut Vec<$t>,
                 scratch: &mut Scratch,
             ) -> Result<()> {
                 <i32 as Stored>::decode_map(values, n, out, |v| v as $t, &mut scratch.bytes)
             }
-
-            fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()> {
-                <i32 as Stored>::skip(values, n)
-            }
-
-            const COMPACT_SIMD: bool = true;
 
             #[inline]
             fn compact_values_into(
@@ -732,44 +861,6 @@ macro_rules! impl_narrow_i32 {
                 out: &mut Vec<$t>,
             ) {
                 compact_primitive_slice(values, sel, offset, selected, out);
-            }
-
-            fn select_other_direct(
-                &self,
-                nullable: bool,
-                levels: &mut LevelDecoder<'_>,
-                values: &mut Self::Other<'_>,
-                sel: &MaskSlice<'_>,
-                scratch: &mut BitBufferBuilder,
-                batch: &mut Batch,
-                out: &mut Vec<$t>,
-            ) -> Result<bool> {
-                match values {
-                    IntValues::Delta(_) => Ok(false),
-                    IntValues::Split(d) => {
-                        select_bss_map::<i32, $t>(
-                            d,
-                            nullable,
-                            levels,
-                            sel,
-                            scratch,
-                            batch,
-                            out,
-                            |v: i32| v as $t,
-                        )?;
-                        Ok(true)
-                    }
-                }
-            }
-
-            #[inline]
-            fn fixed_width(&self) -> Option<usize> {
-                Some(4)
-            }
-
-            #[inline]
-            fn gather_dense_plain(&self) -> bool {
-                true
             }
 
             #[inline]
@@ -792,9 +883,7 @@ macro_rules! impl_narrow_i32 {
     };
 }
 
-impl_narrow_i32!(i8, decode_i32_to_i8, decode_compacted_i32_to_i8);
 impl_narrow_i32!(u8, decode_i32_to_u8, decode_compacted_i32_to_u8);
-impl_narrow_i32!(i16, decode_i32_to_i16, decode_compacted_i32_to_i16);
 impl_narrow_i32!(u16, decode_i32_to_u16, decode_compacted_i32_to_u16);
 
 /// INT64 values as `i32` (an INT64 decimal read as `Decimal32`): a value
@@ -851,24 +940,14 @@ fn out_of_range(what: &str, values: &[[u8; 8]]) -> ParquetError {
     ))
 }
 
-impl Plain for NarrowI64 {
-    type T = i32;
+impl Plain<i32> for NarrowI64 {
+    fn flags(&self) -> PlainFlags {
+        PlainFlags::basic(Some(8))
+    }
 
-    #[inline]
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<i32>) -> Result<usize> {
         self.check(input, n)?;
         plain::decode_map(input, n, out, |v: i64| v as i32)
-    }
-
-    #[inline]
-    fn decode_spaced(
-        &self,
-        input: &[u8],
-        validity: &Mask<'_>,
-        out: &mut Vec<i32>,
-    ) -> Result<usize> {
-        self.check(input, validity.valid_count())?;
-        plain::decode_map_spaced(input, validity, out, |v: i64| v as i32)
     }
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
@@ -898,15 +977,13 @@ impl Plain for NarrowI64 {
         }))
     }
 
-    type Other<'a> = IntValues<'a, i64>;
-
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<Self::Other<'a>>> {
-        IntValues::new(encoding, section)
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
+        IntValues::<i64>::new(encoding, section).map(|r| r.map(FixedOther::Int64))
     }
 
     fn decode_other(
         &self,
-        values: &mut Self::Other<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
         out: &mut Vec<i32>,
         _scratch: &mut Scratch,
@@ -920,7 +997,7 @@ impl Plain for NarrowI64 {
             v as i32
         };
         let start = out.len();
-        match values {
+        match values.as_int64_mut() {
             IntValues::Delta(d) => d.decode_map(n, out, narrow)?,
             IntValues::Split(d) => d.decode_map::<i64, i32>(n, out, narrow)?,
         }
@@ -930,15 +1007,6 @@ impl Plain for NarrowI64 {
             return Err(self.out_of_range(&[v.to_le_bytes()]));
         }
         Ok(())
-    }
-
-    fn skip_other(&self, values: &mut Self::Other<'_>, n: usize) -> Result<()> {
-        values.skip(n)
-    }
-
-    #[inline]
-    fn fixed_width(&self) -> Option<usize> {
-        Some(8)
     }
 }
 
@@ -953,13 +1021,15 @@ const JULIAN_DAY_OF_EPOCH: i64 = 2_440_588;
 pub(crate) struct Int96(pub(crate) Int96Unit);
 
 impl Int96 {
-    /// [`Plain::decode`] in the unit of `PER_DAY` units a day, of
-    /// `PER_UNIT` nanoseconds each.
-    #[inline]
-    fn decode_in<const PER_DAY: i64, const PER_UNIT: i64>(
+    /// [`Plain::decode`] in the unit of `per_day` units a day, of
+    /// `per_unit` nanoseconds each.
+    #[inline(never)]
+    fn decode_in(
         input: &[u8],
         n: usize,
         out: &mut Vec<i64>,
+        per_day: i64,
+        per_unit: i64,
     ) -> Result<usize> {
         let start = out.len();
         let mut fits = true;
@@ -967,61 +1037,56 @@ impl Int96 {
             let [n0, n1, n2, n3, n4, n5, n6, n7, d0, d1, d2, d3] = b;
             let nanos = i64::from_le_bytes([n0, n1, n2, n3, n4, n5, n6, n7]);
             let day = i64::from(i32::from_le_bytes([d0, d1, d2, d3])) - JULIAN_DAY_OF_EPOCH;
-            let exact =
-                i128::from(day) * i128::from(PER_DAY) + i128::from(nanos.div_euclid(PER_UNIT));
+            let sub = if per_unit == 1 {
+                nanos
+            } else {
+                nanos.div_euclid(per_unit)
+            };
+            let exact = i128::from(day) * i128::from(per_day) + i128::from(sub);
             fits &= i64::try_from(exact).is_ok();
             exact as i64
         })?;
         if !fits {
             out.truncate(start);
             return Err(ParquetError::General(format!(
-                "INT96 timestamp out of the range of i64 in units of {PER_UNIT} nanoseconds"
+                "INT96 timestamp out of the range of i64 in units of {per_unit} nanoseconds"
             )));
         }
         Ok(bytes)
     }
 }
 
-impl Plain for Int96 {
-    type T = i64;
+impl Plain<i64> for Int96 {
+    fn flags(&self) -> PlainFlags {
+        PlainFlags::basic(Some(12))
+    }
 
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<i64>) -> Result<usize> {
-        match self.0 {
-            Int96Unit::Second => Self::decode_in::<86_400, 1_000_000_000>(input, n, out),
-            Int96Unit::Millisecond => Self::decode_in::<86_400_000, 1_000_000>(input, n, out),
-            Int96Unit::Microsecond => Self::decode_in::<86_400_000_000, 1_000>(input, n, out),
-            Int96Unit::Nanosecond => Self::decode_in::<86_400_000_000_000, 1>(input, n, out),
-        }
+        let (per_day, per_unit) = match self.0 {
+            Int96Unit::Second => (86_400, 1_000_000_000),
+            Int96Unit::Millisecond => (86_400_000, 1_000_000),
+            Int96Unit::Microsecond => (86_400_000_000, 1_000),
+            Int96Unit::Nanosecond => (86_400_000_000_000, 1),
+        };
+        Self::decode_in(input, n, out, per_day, per_unit)
     }
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         fixed_len(input, n, 12)
     }
 
-    /// INT96 has PLAIN and dictionary encodings only.
-    type Other<'a> = Never;
-
-    fn other(&self, _encoding: Encoding, _section: &[u8]) -> Option<Result<Never>> {
+    fn other<'a>(&self, _encoding: Encoding, _section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
         None
     }
 
     fn decode_other(
         &self,
-        values: &mut Never,
+        _values: &mut FixedOther<'_>,
         _n: usize,
         _out: &mut Vec<i64>,
         _scratch: &mut Scratch,
     ) -> Result<()> {
-        values.absurd()
-    }
-
-    fn skip_other(&self, values: &mut Never, _n: usize) -> Result<()> {
-        values.absurd()
-    }
-
-    #[inline]
-    fn fixed_width(&self) -> Option<usize> {
-        Some(12)
+        unreachable!("INT96 has PLAIN and dictionary encodings only")
     }
 }
 
@@ -1070,17 +1135,19 @@ impl IntervalParts for YearMonth {
     }
 }
 
-/// `Interval(DayTime)`: the days and milliseconds.
+/// `Interval(DayTime)`: the days (low 32 bits) and milliseconds (high 32 bits)
+/// packed into `i64` so [`Fixed`] reuses the canonical 8-byte decoder.
 pub(crate) struct DayTime;
 
 impl IntervalParts for DayTime {
-    type T = IrDayTime;
+    type T = i64;
     const DROPPED: &'static str = "months";
 
     #[inline(always)]
-    fn keep(b: [u8; 12]) -> IrDayTime {
+    fn keep(b: [u8; 12]) -> i64 {
         let (_, days, milliseconds) = interval_parts(b);
-        IrDayTime { days, milliseconds }
+        (u64::from(days.cast_unsigned()) | (u64::from(milliseconds.cast_unsigned()) << 32))
+            .cast_signed()
     }
 
     #[inline(always)]
@@ -1125,20 +1192,19 @@ impl<U: IntervalParts> NarrowInterval<U> {
             return Ok(());
         }
         out.truncate(start);
-        Err(lost::<U>(&self.what, find()))
+        Err(lost(&self.what, find(), U::DROPPED))
     }
 }
 
-/// The error of the `INTERVAL` `value` of `what`, whose parts that `U` drops
-/// are not zero.
+/// The error of the `INTERVAL` `value` of `what`, whose parts `dropped` are
+/// not zero.
 #[cold]
 #[inline(never)]
-fn lost<U: IntervalParts>(what: &str, value: Option<[u8; 12]>) -> ParquetError {
+fn lost(what: &str, value: Option<[u8; 12]>, dropped: &'static str) -> ParquetError {
     let (months, days, millis) = interval_parts(value.unwrap_or_default());
     ParquetError::General(format!(
         "{what}: the INTERVAL of {months} months, {days} days and {millis} milliseconds would \
-         lose its {}",
-        U::DROPPED
+         lose its {dropped}"
     ))
 }
 
@@ -1149,8 +1215,10 @@ fn first_lost<U: IntervalParts>(values: &[u8]) -> Option<[u8; 12]> {
     values.iter().copied().find(|&b| U::dropped(b) != 0)
 }
 
-impl<U: IntervalParts> Plain for NarrowInterval<U> {
-    type T = U::T;
+impl<U: IntervalParts> Plain<U::T> for NarrowInterval<U> {
+    fn flags(&self) -> PlainFlags {
+        PlainFlags::basic(Some(12))
+    }
 
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<U::T>) -> Result<usize> {
         let (start, mut dropped) = (out.len(), 0);
@@ -1185,24 +1253,22 @@ impl<U: IntervalParts> Plain for NarrowInterval<U> {
         let (page, what) = (page.clone(), Arc::clone(&self.what));
         Ok(Lossy::new(refused, move |i| {
             let (entries, _) = page.as_slice().as_chunks::<12>();
-            lost::<U>(&what, entries.get(i).copied())
+            lost(&what, entries.get(i).copied(), U::DROPPED)
         }))
     }
 
-    type Other<'a> = FlbaValues<'a>;
-
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FlbaValues<'a>>> {
-        FlbaValues::new(encoding, section, 12)
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
+        FlbaValues::new(encoding, section, 12).map(|r| r.map(FixedOther::Flba))
     }
 
     fn decode_other(
         &self,
-        values: &mut FlbaValues<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
         out: &mut Vec<U::T>,
         scratch: &mut Scratch,
     ) -> Result<()> {
-        match values {
+        match values.as_flba_mut() {
             FlbaValues::Bytes(d) => {
                 through_plain(d, n, 12, &mut scratch.bytes, out, |b, k, out| {
                     self.decode(b, k, out).map(drop)
@@ -1226,21 +1292,13 @@ impl<U: IntervalParts> Plain for NarrowInterval<U> {
             }
         }
     }
-
-    fn skip_other(&self, values: &mut FlbaValues<'_>, n: usize) -> Result<()> {
-        values.skip(n)
-    }
-
-    #[inline]
-    fn fixed_width(&self) -> Option<usize> {
-        Some(12)
-    }
 }
 
 /// The error of the decimal `value` (big-endian bytes) of `what`, wider
-/// than `T`, or than any decimal.
+/// than `bits`, or than any decimal.
 #[cold]
-fn decimal_overflow<T>(what: &str, value: &[u8]) -> ParquetError {
+#[inline(never)]
+fn decimal_overflow(what: &str, value: &[u8], bits: usize) -> ParquetError {
     if value.len() > MAX_DECIMAL_LEN {
         return ParquetError::General(format!(
             "{what}: a decimal of {} bytes, more than the {MAX_DECIMAL_LEN} a decimal may take",
@@ -1253,9 +1311,8 @@ fn decimal_overflow<T>(what: &str, value: &[u8]) -> ParquetError {
     }
     let more = if value.len() > 64 { "…" } else { "" };
     ParquetError::General(format!(
-        "{what}: the decimal 0x{hex}{more} of {} bytes does not fit {} bits",
+        "{what}: the decimal 0x{hex}{more} of {} bytes does not fit {bits} bits",
         value.len(),
-        8 * size_of::<T>()
     ))
 }
 
@@ -1278,38 +1335,49 @@ impl<T> FlbaDecimal<T> {
     }
 }
 
-impl<T: DecimalNative + Scalar> Plain for FlbaDecimal<T> {
-    type T = T;
+#[cold]
+#[inline(never)]
+fn flba_decimal_err<T: DecimalNative>(
+    what: &str,
+    input: &[u8],
+    n: usize,
+    width: usize,
+    e: ParquetError,
+) -> ParquetError {
+    let mut one = Vec::new();
+    input
+        .chunks_exact(width)
+        .take(n)
+        .find(|v| plain::decode_decimal::<T>(v, 1, width, &mut one).is_err())
+        .map_or(e, |v| decimal_overflow(what, v, 8 * size_of::<T>()))
+}
+
+impl<T: DecimalNative + Scalar> Plain<T> for FlbaDecimal<T> {
+    fn flags(&self) -> PlainFlags {
+        PlainFlags::basic(Some(self.width))
+    }
 
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
-        plain::decode_decimal(input, n, self.width, out).map_err(|e| {
-            let mut one = Vec::new();
-            input
-                .chunks_exact(self.width)
-                .take(n)
-                .find(|v| plain::decode_decimal::<T>(v, 1, self.width, &mut one).is_err())
-                .map_or(e, |v| decimal_overflow::<T>(&self.what, v))
-        })
+        plain::decode_decimal(input, n, self.width, out)
+            .map_err(|e| flba_decimal_err::<T>(&self.what, input, n, self.width, e))
     }
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         fixed_len(input, n, self.width)
     }
 
-    type Other<'a> = FlbaValues<'a>;
-
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FlbaValues<'a>>> {
-        FlbaValues::new(encoding, section, self.width)
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
+        FlbaValues::new(encoding, section, self.width).map(|r| r.map(FixedOther::Flba))
     }
 
     fn decode_other(
         &self,
-        values: &mut FlbaValues<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
         out: &mut Vec<T>,
         scratch: &mut Scratch,
     ) -> Result<()> {
-        match values {
+        match values.as_flba_mut() {
             // Through the PLAIN bytes, whose decoding names a decimal that
             // does not fit
             FlbaValues::Bytes(d) => {
@@ -1323,26 +1391,19 @@ impl<T: DecimalNative + Scalar> Plain for FlbaDecimal<T> {
                 .map_err(|e| decimal_error(&self.what, e)),
         }
     }
-
-    fn skip_other(&self, values: &mut FlbaValues<'_>, n: usize) -> Result<()> {
-        values.skip(n)
-    }
-
-    #[inline]
-    fn fixed_width(&self) -> Option<usize> {
-        Some(self.width)
-    }
 }
 
 /// `FIXED_LEN_BYTE_ARRAY` values of `W` bytes, converted with `f`.
 pub(crate) struct FixedMap<const W: usize, F>(pub(crate) F);
 
-impl<const W: usize, T, F> Plain for FixedMap<W, F>
+impl<const W: usize, T, F> Plain<T> for FixedMap<W, F>
 where
     T: Scalar + Default,
     F: Fn([u8; W]) -> T + Copy + Send + Sync + 'static,
 {
-    type T = T;
+    fn flags(&self) -> PlainFlags {
+        PlainFlags::basic(Some(W))
+    }
 
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
         plain::decode_fixed_map::<W, T>(input, n, out, self.0)
@@ -1352,34 +1413,23 @@ where
         fixed_len(input, n, W)
     }
 
-    type Other<'a> = FlbaValues<'a>;
-
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FlbaValues<'a>>> {
-        FlbaValues::new(encoding, section, W)
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
+        FlbaValues::new(encoding, section, W).map(|r| r.map(FixedOther::Flba))
     }
 
     fn decode_other(
         &self,
-        values: &mut FlbaValues<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
         out: &mut Vec<T>,
         scratch: &mut Scratch,
     ) -> Result<()> {
-        match values {
+        match values.as_flba_mut() {
             FlbaValues::Bytes(d) => through_plain(d, n, W, &mut scratch.bytes, out, |b, k, out| {
                 plain::decode_fixed_map::<W, T>(b, k, out, self.0).map(drop)
             }),
             FlbaValues::Split(d) => d.decode_fixed_map::<W, T>(n, out, self.0),
         }
-    }
-
-    fn skip_other(&self, values: &mut FlbaValues<'_>, n: usize) -> Result<()> {
-        values.skip(n)
-    }
-
-    #[inline]
-    fn fixed_width(&self) -> Option<usize> {
-        Some(W)
     }
 }
 
@@ -1400,55 +1450,56 @@ impl<T> ByteDecimal<T> {
     }
 }
 
-impl<T: DecimalNative + Scalar> Plain for ByteDecimal<T> {
-    type T = T;
+#[cold]
+#[inline(never)]
+fn byte_decimal_err<T: DecimalNative>(
+    what: &str,
+    input: &[u8],
+    n: usize,
+    e: ParquetError,
+) -> ParquetError {
+    let mut one = Vec::new();
+    let mut pos = 0;
+    for _ in 0..n {
+        let value = rest(input, pos);
+        let Ok(len) = decode_bytes::skip(value, 1) else {
+            break;
+        };
+        if decode_bytes::decode_decimals::<T>(value, 1, &mut one).is_err() {
+            let bytes = value.get(4..len).unwrap_or_default();
+            return decimal_overflow(what, bytes, 8 * size_of::<T>());
+        }
+        pos += len;
+    }
+    e
+}
 
+impl<T: DecimalNative + Scalar> Plain<T> for ByteDecimal<T> {
     fn decode(&self, input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
-        decode_bytes::decode_decimals(input, n, out).map_err(|e| {
-            // The value that does not fit, read one at a time
-            let mut one = Vec::new();
-            let mut pos = 0;
-            for _ in 0..n {
-                let value = rest(input, pos);
-                let Ok(len) = decode_bytes::skip(value, 1) else {
-                    break;
-                };
-                if decode_bytes::decode_decimals::<T>(value, 1, &mut one).is_err() {
-                    let bytes = value.get(4..len).unwrap_or_default();
-                    return decimal_overflow::<T>(&self.what, bytes);
-                }
-                pos += len;
-            }
-            e
-        })
+        decode_bytes::decode_decimals(input, n, out)
+            .map_err(|e| byte_decimal_err::<T>(&self.what, input, n, e))
     }
 
     fn skip(&self, input: &[u8], n: usize) -> Result<usize> {
         decode_bytes::skip(input, n)
     }
 
-    type Other<'a> = ByteValues<'a>;
-
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<ByteValues<'a>>> {
-        ByteValues::new(encoding, section)
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
+        ByteValues::new(encoding, section).map(|r| r.map(FixedOther::Bytes))
     }
 
     fn decode_other(
         &self,
-        values: &mut ByteValues<'_>,
+        values: &mut FixedOther<'_>,
         n: usize,
         out: &mut Vec<T>,
         _scratch: &mut Scratch,
     ) -> Result<()> {
-        match values {
+        match values.as_bytes_mut() {
             ByteValues::Length(d) => d.decode_decimals(n, out),
             ByteValues::Bytes(d) => d.decode_decimals(n, out),
         }
         .map_err(|e| decimal_error(&self.what, e))
-    }
-
-    fn skip_other(&self, values: &mut ByteValues<'_>, n: usize) -> Result<()> {
-        values.skip(n)
     }
 }
 
@@ -1512,6 +1563,21 @@ impl<T: Scalar> FixedBatch<T> {
         pending_reserve: &mut usize,
         additional: usize,
     ) -> Result<&mut Vec<T>> {
+        if !matches!(self, Self::Owned(vec) if vec.capacity() - vec.len() >= additional) {
+            return self.ensure_owned_slow(pending_reserve, additional);
+        }
+        match self {
+            Self::Owned(vec) => Ok(vec),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn ensure_owned_slow(
+        &mut self,
+        pending_reserve: &mut usize,
+        additional: usize,
+    ) -> Result<&mut Vec<T>> {
         match self {
             Self::Empty => {
                 let cap = (*pending_reserve).max(additional);
@@ -1556,24 +1622,46 @@ impl<T: Scalar> FixedBatch<T> {
     }
 }
 
-/// A fixed-width column whose values `K` decodes.
-pub(crate) struct Fixed<K: Plain> {
-    kind: K,
-    batch: FixedBatch<K::T>,
-    pending_reserve: usize,
-    #[cfg(target_endian = "little")]
-    nullable_plain: Vec<K::T>,
-    scratch: Scratch,
-    layout: fn(Storage<K::T>) -> ColumnData,
+#[cold]
+#[inline(never)]
+fn select_dict_lossy<T: Copy + Default>(
+    ctx: &mut SelectCtl<'_, '_>,
+    indices: &mut HybridDecoder<'_>,
+    dict_values: &[T],
+    lossy: &Lossy,
+    out: &mut Vec<T>,
+) -> Result<usize> {
+    select_dict_indices_all(ctx, indices, dict_values.len(), |key| {
+        match key {
+            None => out.push(T::default()),
+            Some(k) => {
+                lossy.check(&[k])?;
+                out.push(dict_values[k as usize]);
+            }
+        }
+        Ok(())
+    })
 }
 
-impl<K: Plain> Fixed<K> {
-    pub(crate) fn new(kind: K, layout: fn(Storage<K::T>) -> ColumnData) -> Self {
+/// A fixed-width column stored in canonical [`Scalar`] type `T`.
+pub(crate) struct Fixed<T: Scalar + Default> {
+    kind: Box<dyn Plain<T>>,
+    flags: PlainFlags,
+    batch: FixedBatch<T>,
+    pending_reserve: usize,
+    nullable_plain: Vec<T>,
+    scratch: Scratch,
+    layout: fn(Storage<T>) -> ColumnData,
+}
+
+impl<T: Scalar + Default> Fixed<T> {
+    pub(crate) fn new(kind: impl Plain<T>, layout: fn(Storage<T>) -> ColumnData) -> Self {
+        let flags = kind.flags();
         Self {
-            kind,
+            kind: Box::new(kind),
+            flags,
             batch: FixedBatch::Empty,
             pending_reserve: 0,
-            #[cfg(target_endian = "little")]
             nullable_plain: Vec::new(),
             scratch: Scratch::default(),
             layout,
@@ -1581,21 +1669,23 @@ impl<K: Plain> Fixed<K> {
     }
 
     #[cfg(test)]
-    fn owned_values(&self) -> &[K::T] {
+    fn owned_values(&self) -> &[T] {
         match &self.batch {
             FixedBatch::Owned(v) => v,
             FixedBatch::Empty => &[],
             FixedBatch::ZeroCopy { .. } => panic!("expected Owned batch"),
         }
     }
-    fn decode_fixed_dict(&self, page: &PageBuffer, n: usize) -> Result<FixedDict<K::T>> {
+
+    fn decode_fixed_dict(&self, page: &PageBuffer, n: usize) -> Result<FixedDict<T>> {
         #[cfg(target_endian = "little")]
-        if K::ZERO_COPY_PLAIN
-            && let Some(byte_len) = n.checked_mul(size_of::<K::T>())
+        if Self::HAS_ZERO_COPY
+            && self.flags.zero_copy_plain
+            && let Some(byte_len) = n.checked_mul(size_of::<T>())
         {
             let raw = page.as_slice();
             if raw.len() >= byte_len
-                && (n == 0 || (raw.as_ptr() as usize).is_multiple_of(align_of::<K::T>()))
+                && (n == 0 || (raw.as_ptr() as usize).is_multiple_of(align_of::<T>()))
             {
                 return Ok(FixedDict {
                     values: FixedDictValues::Borrowed {
@@ -1615,10 +1705,10 @@ impl<K: Plain> Fixed<K> {
     }
 }
 
-impl<K: Plain> ValueDecoder for Fixed<K> {
-    type Dict = FixedDict<K::T>;
-    type Encoded<'a> = Indices<'a, FixedDict<K::T>>;
-    type Other<'a> = K::Other<'a>;
+impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
+    type Dict = FixedDict<T>;
+    type Encoded<'a> = Indices<'a, FixedDict<T>>;
+    type Other<'a> = FixedOther<'a>;
 
     fn encoded<'a>(
         &self,
@@ -1631,7 +1721,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         })
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<K::Other<'a>>> {
+    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
         self.kind.other(encoding, section)
     }
 
@@ -1645,7 +1735,6 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         }
     }
 
-    #[inline]
     fn dense<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
@@ -1655,36 +1744,17 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         match values {
             Values::Plain { data, pos } => {
                 #[cfg(target_endian = "little")]
-                if K::ZERO_COPY_PLAIN
+                if Self::HAS_ZERO_COPY
+                    && self.flags.zero_copy_plain
                     && n > 0
                     && matches!(self.batch, FixedBatch::Empty)
                     && page.buf_mode != BufMode::Pack
+                    && let Some(buffer) =
+                        try_zero_copy_plain(page, data, pos, n, size_of::<T>(), align_of::<T>())?
                 {
-                    let width = size_of::<K::T>();
-                    let input = rest(data, *pos);
-                    let bytes = fixed_len(input, n, width)?;
-                    let slice_start = page.values_start.saturating_add(*pos);
-                    let slice_end = slice_start.saturating_add(bytes);
-                    let ptr = input.as_ptr();
-                    let page_len = page.buffer.len();
-                    let worth_zero_copy = bytes >= 4096
-                        || bytes.saturating_mul(4) >= page_len
-                        || page_len <= (64 << 10);
-                    if worth_zero_copy
-                        && (ptr as usize).is_multiple_of(align_of::<K::T>())
-                        && slice_end <= page_len
-                        && page.buffer.as_slice()[slice_start..slice_end].as_ptr() == ptr
-                    {
-                        let shared =
-                            SharedBuffer::from(page.buffer.bytes().slice(slice_start..slice_end));
-                        self.batch = FixedBatch::ZeroCopy {
-                            buffer: shared,
-                            len: n,
-                        };
-                        self.pending_reserve = 0;
-                        *pos += bytes;
-                        return Ok(n);
-                    }
+                    self.batch = FixedBatch::ZeroCopy { buffer, len: n };
+                    self.pending_reserve = 0;
+                    return Ok(n);
                 }
                 let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
                 *pos += self.kind.decode(rest(data, *pos), n, out)?;
@@ -1704,7 +1774,6 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         Ok(n)
     }
 
-    #[inline]
     fn spaced<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
@@ -1737,7 +1806,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
 
     fn nulls(&mut self, n: usize) -> Result<()> {
         let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
-        out.resize(out.len() + n, K::T::default());
+        out.resize(out.len() + n, T::default());
         Ok(())
     }
 
@@ -1749,7 +1818,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         match values {
             Values::Plain { data, pos } => *pos += self.kind.skip(rest(data, *pos), n)?,
             Values::Encoded(Indices { indices, .. }) => indices.skip(n)?,
-            Values::Other(d) => self.kind.skip_other(d, n)?,
+            Values::Other(d) => d.skip(n)?,
         }
         Ok(())
     }
@@ -1774,7 +1843,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
     }
 
     fn supports_sparse_dict(&self) -> bool {
-        cfg!(target_endian = "little") && K::ZERO_COPY_PLAIN
+        cfg!(target_endian = "little") && Self::HAS_ZERO_COPY && self.flags.zero_copy_plain
     }
 
     fn resolve_sparse_dict(
@@ -1789,73 +1858,34 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         if keys.is_empty() {
             return self.nulls(slots);
         }
-        let dict_len = dict_header.num_values as usize;
-        let max_key_u32 = *keys.iter().max().expect("keys non-empty");
-        let max_key = max_key_u32 as usize;
-        if max_key >= dict_len {
-            return Err(ParquetError::General(format!(
-                "dictionary index {max_key_u32} out of range for dictionary of {dict_len} entries"
-            )));
-        }
-        let width = size_of::<K::T>();
-        let need_bytes = max_key
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(width))
-            .ok_or_else(|| ParquetError::EOF("dictionary byte offset overflow".to_string()))?;
-
-        let uncomp = dict_header.body.uncompressed_size();
-        let want_stream = pages.supports_streaming(&dict_header.body)
-            && if uncomp > (256 << 10) {
-                max_key.saturating_add(1).saturating_mul(16) < dict_len.saturating_mul(15)
-            } else {
-                max_key.saturating_add(1).saturating_mul(8) < dict_len.saturating_mul(7)
-            };
-
-        let src = if want_stream {
-            match pages.begin_decompress(&dict_header.body)? {
-                Some(mut dp) => {
-                    if dp.must_finish() {
-                        pages.finish_decompressing(&mut dp)?;
-                    } else {
-                        pages.fill_decompressing_to(&mut dp, need_bytes)?;
-                    }
-                    super::SparseDictCursor::Stream(Box::new(dp))
-                }
-                None => super::SparseDictCursor::Full(pages.body(&dict_header.body)?),
-            }
-        } else {
-            super::SparseDictCursor::Full(pages.body(&dict_header.body)?)
-        };
-
+        let width = size_of::<T>();
+        let src = open_sparse_fixed_dict(pages, dict_header, keys, width)?;
         let avail = match &src {
             super::SparseDictCursor::Full(b) => b.as_slice(),
             super::SparseDictCursor::Stream(dp) => dp.avail(),
         };
-        if avail.len() < need_bytes {
-            return Err(ParquetError::EOF(format!(
-                "PLAIN fixed dictionary page holds {} bytes, need at least {need_bytes}",
-                avail.len()
-            )));
-        }
-
         let out = self.batch.ensure_owned(&mut self.pending_reserve, slots)?;
         let start = out.len();
+        #[cfg(target_endian = "little")]
+        if Self::HAS_ZERO_COPY && self.flags.zero_copy_plain {
+            for &k in keys {
+                let off = (k as usize) * width;
+                // SAFETY: `open_sparse_fixed_dict` verified `off + width <= avail.len()`,
+                // and `T: Scalar` has no padding or invalid bit patterns.
+                out.push(unsafe { avail.as_ptr().add(off).cast::<T>().read_unaligned() });
+            }
+        } else {
+            for &k in keys {
+                let off = (k as usize) * width;
+                self.kind.decode_one(&avail[off..off + width], out)?;
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
         for &k in keys {
             let off = (k as usize) * width;
             self.kind.decode_one(&avail[off..off + width], out)?;
         }
-        if let Some(slot) = cursor_out {
-            *slot = Some(match src {
-                super::SparseDictCursor::Full(b) => super::SparseDictCursor::Full(b),
-                super::SparseDictCursor::Stream(dp) if dp.is_done() => {
-                    super::SparseDictCursor::Full(dp.into_page_buffer()?)
-                }
-                super::SparseDictCursor::Stream(dp) => super::SparseDictCursor::Stream(dp),
-            });
-        } else {
-            drop(src);
-        }
-
+        finalize_sparse_cursor(src, cursor_out)?;
         if let Some(bits) = slots_validity {
             let slots_spec = Slots {
                 bits,
@@ -1886,15 +1916,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         let dict_slice = dict.values.as_slice();
         let out = self.batch.ensure_owned(&mut self.pending_reserve, slots)?;
         let start = out.len();
-        for &k in keys {
-            let &v = dict_slice.get(k as usize).ok_or_else(|| {
-                ParquetError::General(format!(
-                    "dictionary index {k} out of range for dictionary of {} entries",
-                    dict_slice.len()
-                ))
-            })?;
-            out.push(v);
-        }
+        gather_dict_values(dict_slice, keys, out)?;
         if let Some(bits) = slots_validity {
             let slots_spec = Slots {
                 bits,
@@ -1934,19 +1956,19 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
             Values::Plain { data, pos } => {
                 // Native PLAIN gathers across page boundaries even for dense
                 // masks: the bulk fallback ends the output batch at one page.
-                if !self.kind.gather_dense_plain()
+                if !self.flags.gather_dense_plain
                     && ctx.sel.selected().saturating_mul(4) >= ctx.sel.len()
                 {
                     return Ok(MaskedStep::Fallback);
                 }
-                let Some(width) = self.kind.fixed_width() else {
+                let Some(width) = self.flags.fixed_width else {
                     return Ok(MaskedStep::Fallback);
                 };
                 self.batch
                     .ensure_owned(&mut self.pending_reserve, ctx.sel.selected())?;
                 let sel = *ctx.sel;
                 #[cfg(target_endian = "little")]
-                let sel = if ctx.nullable && self.kind.gather_dense_plain() {
+                let sel = if Self::HAS_FAST_PLAIN && ctx.nullable && self.flags.gather_dense_plain {
                     let mut sel = sel;
                     let leading = ctx.levels.skip_max_runs(sel.len())?;
                     if leading > 0 {
@@ -1982,7 +2004,11 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                 let FixedBatch::Owned(out) = &mut self.batch else {
                     unreachable!()
                 };
-                let kind = &self.kind;
+                let mut sink = FixedPlainSink {
+                    kind: self.kind.as_ref(),
+                    zero_copy_plain: self.flags.zero_copy_plain,
+                    out,
+                };
                 let consumed_rows = select_plain_fixed(
                     ctx.nullable,
                     ctx.levels,
@@ -1992,15 +2018,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                     &sel,
                     ctx.scratch,
                     ctx.batch,
-                    out,
-                    |out, input, mask| kind.decode_compacted(input, mask, out),
-                    |out, bytes| match bytes {
-                        None => {
-                            out.push(K::T::default());
-                            Ok(())
-                        }
-                        Some(b) => kind.decode_one(b, out),
-                    },
+                    &mut sink,
                 )?;
                 let consumed_rows = ctx.sel.len() - sel.len() + consumed_rows;
                 Ok(MaskedStep::Done(consumed_rows))
@@ -2011,16 +2029,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                     .batch
                     .ensure_owned(&mut self.pending_reserve, ctx.sel.selected())?;
                 let consumed_rows = if let Some(lossy) = dict.lossy.as_ref() {
-                    select_dict_indices_all(ctx, indices, dict_values.len(), |key| {
-                        match key {
-                            None => out.push(K::T::default()),
-                            Some(k) => {
-                                lossy.check(&[k])?;
-                                out.push(dict_values[k as usize]);
-                            }
-                        }
-                        Ok(())
-                    })?
+                    select_dict_lossy(ctx, indices, dict_values, lossy, out)?
                 } else {
                     select_dict_runs(ctx, indices, out, |idx, words, off, len, known, out| {
                         select_dict_dense_counted(idx, dict_values, words, off, len, known, out)
@@ -2028,7 +2037,7 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
                 };
                 Ok(MaskedStep::Done(consumed_rows))
             }
-            Values::Other(values) if K::SELECT_OTHER => {
+            Values::Other(values) if Self::HAS_FAST_PLAIN && self.flags.select_other => {
                 self.select_other(
                     ctx.nullable,
                     ctx.levels,
@@ -2063,14 +2072,13 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
         }
         match values {
             Values::Plain { .. } => {
-                if (!self.kind.gather_dense_plain()
-                    && sel_vals.saturating_mul(4) >= mask.vals.len())
-                    || self.kind.fixed_width().is_none()
+                if (!self.flags.gather_dense_plain && sel_vals.saturating_mul(4) >= mask.vals.len())
+                    || self.flags.fixed_width.is_none()
                 {
                     return Ok(MaskedStep::Fallback);
                 }
             }
-            Values::Other(_) if !K::SELECT_OTHER => return Ok(MaskedStep::Fallback),
+            Values::Other(_) if !self.flags.select_other => return Ok(MaskedStep::Fallback),
             _ => {}
         }
         let out_slots = mask.slots.as_ref().map_or(sel_vals, |s| s.len);
@@ -2132,7 +2140,15 @@ impl<K: Plain> ValueDecoder for Fixed<K> {
     }
 }
 
-impl<K: Plain> Fixed<K> {
+impl<T: Scalar + Default> Fixed<T> {
+    /// Only 1-, 2-, 4-, and 8-byte canonical storage types implement dense
+    /// PLAIN compaction or direct selective DELTA/BSS decoding.
+    const HAS_FAST_PLAIN: bool = size_of::<T>() <= 8;
+
+    /// Only 2-, 4-, and 8-byte native storage types support zero-copy PLAIN
+    /// page slicing.
+    const HAS_ZERO_COPY: bool = matches!(size_of::<T>(), 2 | 4 | 8);
+
     #[cfg(target_endian = "little")]
     fn skip_nullable_plain(
         &self,
@@ -2185,7 +2201,7 @@ impl<K: Plain> Fixed<K> {
             .batch
             .ensure_owned(&mut self.pending_reserve, sel.selected())?;
         if nulls == sel.len() {
-            out.resize(out.len() + sel.selected(), K::T::default());
+            out.resize(out.len() + sel.selected(), T::default());
             ctx.batch.null(sel.selected());
             return Ok(());
         }
@@ -2197,17 +2213,16 @@ impl<K: Plain> Fixed<K> {
             .kind
             .decode_spaced(rest(data, *pos), &validity, scratch)?;
         compact_copy_into(scratch, &sel.bit_chunks(), out);
-        for_each_selected_validity(sel, &IrBitChunks::new(bits, 0, sel.len()), |word, n| {
-            ctx.batch.append_word(word, n);
-        });
+        append_selected_validity_mask(sel, bits, ctx.batch);
         Ok(())
     }
 
+    #[inline(never)]
     fn select_other(
         &mut self,
         nullable: bool,
         levels: &mut LevelDecoder<'_>,
-        values: &mut K::Other<'_>,
+        values: &mut FixedOther<'_>,
         sel: &MaskSlice<'_>,
         scratch: &mut BitBufferBuilder,
         batch: &mut Batch,
@@ -2215,16 +2230,8 @@ impl<K: Plain> Fixed<K> {
         let out = self
             .batch
             .ensure_owned(&mut self.pending_reserve, sel.selected())?;
-        // Promote all-valid RLE spans of optional columns to non-null so
-        // specialized and bulk paths avoid per-chunk definition-level decoding.
         let nullable = if nullable {
-            let saved = levels.clone();
-            if levels.skip_max_runs(sel.len())? == sel.len() {
-                false
-            } else {
-                *levels = saved;
-                true
-            }
+            probe_nullable_all_valid(levels, sel.len())?
         } else {
             false
         };
@@ -2235,16 +2242,7 @@ impl<K: Plain> Fixed<K> {
             return Ok(());
         }
         let bounds = sel.selected_bounds().expect("nonempty page selection");
-        let skip = |levels: &mut LevelDecoder<'_>, values: &mut K::Other<'_>, n| -> Result<()> {
-            if n != 0 {
-                let valid = if nullable { levels.count_max(n)? } else { n };
-                if valid != 0 {
-                    self.kind.skip_other(values, valid)?;
-                }
-            }
-            Ok(())
-        };
-        skip(levels, values, bounds.start)?;
+        skip_other_rows(nullable, levels, values, bounds.start)?;
         let len = bounds.len();
         let nulls = if nullable {
             scratch.truncate(0);
@@ -2254,13 +2252,14 @@ impl<K: Plain> Fixed<K> {
         };
         let valid = len - nulls;
         if valid == 0 {
-            out.resize(out.len() + sel.selected(), K::T::default());
+            out.resize(out.len() + sel.selected(), T::default());
             batch.null(sel.selected());
         } else if nulls == 0 && sel.selected() == len {
             self.kind
                 .decode_other(values, valid, out, &mut self.scratch)?;
             batch.valid(len);
-        } else if K::COMPACT_SIMD {
+        } else {
+            debug_assert!(self.flags.compact_simd);
             let scratch_vals = &mut self.nullable_plain;
             scratch_vals.clear();
             self.kind
@@ -2274,38 +2273,10 @@ impl<K: Plain> Fixed<K> {
                 spread_in_place(scratch_vals, 0, &Mask::new(bits, 0, len)?)?;
                 self.kind
                     .compact_values_into(scratch_vals, sel, bounds.start, sel.selected(), out);
-                for row in (0..len).step_by(64) {
-                    let (mut selected, _) = sel.word_at(bounds.start + row);
-                    if selected == 0 {
-                        continue;
-                    }
-                    let valid_w = read_u64_le(bits, row / 8);
-                    let mut packed = 0u64;
-                    let mut count = 0usize;
-                    while selected != 0 {
-                        let bit = selected.trailing_zeros();
-                        selected &= selected - 1;
-                        packed |= ((valid_w >> bit) & 1) << count;
-                        count += 1;
-                    }
-                    batch.append_word(packed, count);
-                }
+                append_selected_validity_bits(sel, bounds.start, len, bits, batch);
             }
-        } else {
-            let start = out.len();
-            self.kind
-                .decode_other(values, valid, out, &mut self.scratch)?;
-            let validity = if nulls == 0 {
-                None
-            } else {
-                let bits = scratch.as_slice();
-                spread_in_place(out, start, &Mask::new(bits, 0, len)?)?;
-                Some(bits)
-            };
-            compact_other_selection(&mut out[start..], sel, bounds.start, validity, batch);
-            out.truncate(start + sel.selected());
         }
-        skip(levels, values, sel.len() - bounds.end)
+        skip_other_rows(nullable, levels, values, sel.len() - bounds.end)
     }
 }
 
@@ -2342,88 +2313,19 @@ fn select_bss_native<T: PlainValue + CompactPrimitive + Default>(
         }
         return Ok(());
     }
-    select_bss_nullable::<T, T>(
-        split,
-        levels,
-        sel,
-        scratch,
-        batch,
-        out,
-        |v| v,
-        |s, words, k, cs, out| s.select_dense_into(words, 0, k, cs, out),
-    )
+    select_bss_nullable(split, levels, sel, scratch, batch, out)
 }
 
-/// Decodes selected mapped `BYTE_STREAM_SPLIT` values (e.g. `NarrowI32`) via
-/// sparse per-plane byte gather (`<= 12.5%`) or L1-hot chunked transpose.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "selective BYTE_STREAM_SPLIT decoder sharing level, mask, and batch state"
-)]
-fn select_bss_map<P: PlainValue, T: Copy + Default>(
-    split: &mut ByteStreamSplitDecoder<'_>,
-    nullable: bool,
-    levels: &mut LevelDecoder<'_>,
-    sel: &MaskSlice<'_>,
-    scratch: &mut BitBufferBuilder,
-    batch: &mut Batch,
-    out: &mut Vec<T>,
-    f: impl Fn(P) -> T,
-) -> Result<()> {
-    let bounds = sel.selected_bounds().expect("nonempty page selection");
-    if !nullable {
-        if bounds.start > 0 {
-            split.skip(bounds.start)?;
-        }
-        split.select_dense_map_into(
-            sel.words(),
-            sel.bit_offset() + bounds.start,
-            bounds.len(),
-            sel.selected(),
-            out,
-            &f,
-        )?;
-        batch.valid(sel.selected());
-        let trailing = sel.len() - bounds.end;
-        if trailing > 0 {
-            split.skip(trailing)?;
-        }
-        return Ok(());
-    }
-    select_bss_nullable::<P, T>(
-        split,
-        levels,
-        sel,
-        scratch,
-        batch,
-        out,
-        &f,
-        |s, words, k, cs, out| s.select_dense_map_into(words, 0, k, cs, out, &f),
-    )
-}
-
-/// L1-resident chunked selective decoder for nullable `BYTE_STREAM_SPLIT`
+/// L1-resident chunked selective decoder for nullable native `BYTE_STREAM_SPLIT`
 /// columns, skipping dead chunks and using sparse per-plane gather on sparse
 /// dense selections.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "nullable BYTE_STREAM_SPLIT chunked decoder sharing level, mask, batch, and dense callbacks"
-)]
-fn select_bss_nullable<P: PlainValue, T: Copy + Default>(
+fn select_bss_nullable<T: PlainValue + CompactPrimitive + Default>(
     split: &mut ByteStreamSplitDecoder<'_>,
     levels: &mut LevelDecoder<'_>,
     sel: &MaskSlice<'_>,
     scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
     out: &mut Vec<T>,
-    f: impl Fn(P) -> T,
-    mut on_all_valid: impl FnMut(
-        &mut ByteStreamSplitDecoder<'_>,
-        &[u64],
-        usize,
-        usize,
-        &mut Vec<T>,
-    ) -> Result<()>,
 ) -> Result<()> {
     let bounds = sel.selected_bounds().expect("nonempty page selection");
     if bounds.start > 0 {
@@ -2464,7 +2366,7 @@ fn select_bss_nullable<P: PlainValue, T: Copy + Default>(
         scratch.truncate(0);
         let nulls = levels.decode_validity(k, scratch)?;
         if nulls == 0 {
-            on_all_valid(split, &swords[..nw], k, chunk_sel, out)?;
+            split.select_dense_into(&swords[..nw], 0, k, chunk_sel, out)?;
             batch.valid(chunk_sel);
         } else if nulls == k {
             out.resize(out.len() + chunk_sel, T::default());
@@ -2507,7 +2409,7 @@ fn select_bss_nullable<P: PlainValue, T: Copy + Default>(
                     valid,
                     dense_selected,
                     &mut tmp[..dense_selected],
-                    &f,
+                    |v| v,
                 )?;
                 let mut t = 0usize;
                 for wi in 0..nw {
@@ -2595,60 +2497,156 @@ fn compact_primitive_slice<T: CompactPrimitive>(
     unsafe { out.set_len(out.len() + written) };
 }
 
-/// Compacts the new page suffix forward; every target is at or before its
-/// source as the selection is visited in row order.
-fn compact_other_selection<T: Copy>(
-    values: &mut [T],
-    sel: &MaskSlice<'_>,
-    offset: usize,
-    validity: Option<&[u8]>,
-    batch: &mut Batch,
-) {
-    let mut write = 0;
-    let Some(bits) = validity else {
-        for row in (0..values.len()).step_by(64) {
-            let (mut selected, _) = sel.word_at(offset + row);
-            while selected != 0 {
-                let bit = selected.trailing_zeros();
-                selected &= selected - 1;
-                values[write] = values[row + bit as usize];
-                write += 1;
-            }
+trait PlainSelectSink {
+    fn compact(&mut self, input: &[u8], mask: &IrBitChunks<'_>) -> Result<Option<usize>>;
+    fn emit_dense_word(
+        &mut self,
+        data: &[u8],
+        base: usize,
+        row: usize,
+        bits: u64,
+        width: usize,
+    ) -> Result<()>;
+    fn emit_nullable_word(
+        &mut self,
+        block: &[u8],
+        w: u64,
+        v_word: u64,
+        width: usize,
+    ) -> Result<(u64, usize)>;
+}
+
+struct FixedPlainSink<'a, T: Scalar + Default> {
+    kind: &'a dyn Plain<T>,
+    zero_copy_plain: bool,
+    out: &'a mut Vec<T>,
+}
+
+impl<T: Scalar + Default> FixedPlainSink<'_, T> {
+    #[inline(always)]
+    fn push_raw(&mut self, slice: &[u8]) -> Result<()> {
+        #[cfg(target_endian = "little")]
+        if self.zero_copy_plain {
+            debug_assert_eq!(slice.len(), size_of::<T>());
+            // SAFETY: caller passes `width == size_of::<T>()` bytes in bounds
+            // when `zero_copy_plain` is true, and `T: Scalar` has no padding or
+            // invalid bit patterns.
+            self.out
+                .push(unsafe { slice.as_ptr().cast::<T>().read_unaligned() });
+            return Ok(());
         }
-        debug_assert_eq!(write, sel.selected());
-        batch.valid(write);
-        return;
-    };
-    for row in (0..values.len()).step_by(64) {
-        let (mut selected, _) = sel.word_at(offset + row);
-        if selected == 0 {
-            continue;
-        }
-        // Bits beyond the active span's end are zero: it ends immediately
-        // after the slice's last selected row.
-        let valid = read_u64_le(bits, row / 8);
-        let mut packed = 0;
-        let mut count = 0;
-        while selected != 0 {
-            let bit = selected.trailing_zeros();
-            selected &= selected - 1;
-            values[write] = values[row + bit as usize];
-            write += 1;
-            packed |= ((valid >> bit) & 1) << count;
-            count += 1;
-        }
-        batch.append_word(packed, count);
+        self.kind.decode_one(slice, self.out)
     }
-    debug_assert_eq!(write, sel.selected());
+}
+
+impl<T: Scalar + Default> PlainSelectSink for FixedPlainSink<'_, T> {
+    fn compact(&mut self, input: &[u8], mask: &IrBitChunks<'_>) -> Result<Option<usize>> {
+        self.kind.decode_compacted(input, mask, self.out)
+    }
+
+    fn emit_dense_word(
+        &mut self,
+        data: &[u8],
+        base: usize,
+        row: usize,
+        mut bits: u64,
+        width: usize,
+    ) -> Result<()> {
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let off = base + (row + bit) * width;
+            self.push_raw(&data[off..off + width])?;
+        }
+        Ok(())
+    }
+
+    fn emit_nullable_word(
+        &mut self,
+        block: &[u8],
+        mut bits: u64,
+        v_word: u64,
+        width: usize,
+    ) -> Result<(u64, usize)> {
+        let mut out_valid_word = 0u64;
+        let mut out_count = 0usize;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if ((v_word >> bit) & 1) == 0 {
+                self.out.push(T::default());
+            } else {
+                let dense_idx = (v_word & ((1u64 << bit) - 1)).count_ones() as usize;
+                let off = dense_idx * width;
+                self.push_raw(&block[off..off + width])?;
+                out_valid_word |= 1u64 << out_count;
+            }
+            out_count += 1;
+        }
+        Ok((out_valid_word, out_count))
+    }
+}
+
+struct BytesPlainSink<'a> {
+    out: &'a mut Vec<u8>,
+}
+
+impl PlainSelectSink for BytesPlainSink<'_> {
+    fn compact(&mut self, _input: &[u8], _mask: &IrBitChunks<'_>) -> Result<Option<usize>> {
+        Ok(None)
+    }
+
+    fn emit_dense_word(
+        &mut self,
+        data: &[u8],
+        base: usize,
+        row: usize,
+        mut bits: u64,
+        width: usize,
+    ) -> Result<()> {
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let off = base + (row + bit) * width;
+            self.out.extend_from_slice(&data[off..off + width]);
+        }
+        Ok(())
+    }
+
+    fn emit_nullable_word(
+        &mut self,
+        block: &[u8],
+        mut bits: u64,
+        v_word: u64,
+        width: usize,
+    ) -> Result<(u64, usize)> {
+        let mut out_valid_word = 0u64;
+        let mut out_count = 0usize;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if ((v_word >> bit) & 1) == 0 {
+                self.out.resize(self.out.len() + width, 0);
+            } else {
+                let dense_idx = (v_word & ((1u64 << bit) - 1)).count_ones() as usize;
+                let off = dense_idx * width;
+                self.out.extend_from_slice(&block[off..off + width]);
+                out_valid_word |= 1u64 << out_count;
+            }
+            out_count += 1;
+        }
+        Ok((out_valid_word, out_count))
+    }
 }
 
 /// Selects fixed-width PLAIN values, using bulk compaction for native
-/// values in all-valid spans and scalar gathering otherwise.
+/// values in all-valid spans and word-batched scalar gathering otherwise.
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "shared PLAIN selection reusing chunk scratch buffers"
 )]
-fn select_plain_fixed<O>(
+fn select_plain_fixed(
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
     data: &[u8],
@@ -2657,14 +2655,12 @@ fn select_plain_fixed<O>(
     sel: &MaskSlice<'_>,
     scratch: &mut BitBufferBuilder,
     batch: &mut Batch,
-    out: &mut O,
-    compact: impl Fn(&mut O, &[u8], &IrBitChunks<'_>) -> Result<Option<usize>>,
-    mut emit: impl FnMut(&mut O, Option<&[u8]>) -> Result<()>,
+    sink: &mut dyn PlainSelectSink,
 ) -> Result<usize> {
     let total = sel.len();
     if !nullable {
         #[cfg(target_endian = "little")]
-        if let Some(bytes) = compact(out, rest(data, *pos), &sel.bit_chunks())? {
+        if let Some(bytes) = sink.compact(rest(data, *pos), &sel.bit_chunks())? {
             *pos += bytes;
             batch.valid(sel.selected());
             return Ok(total);
@@ -2673,12 +2669,9 @@ fn select_plain_fixed<O>(
         let base = *pos;
         let mut row = 0usize;
         while row < total {
-            let (mut bits, w_len) = sel.word_at(row);
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let off = base + (row + bit) * width;
-                emit(out, Some(&data[off..off + width]))?;
+            let (bits, w_len) = sel.word_at(row);
+            if bits != 0 {
+                sink.emit_dense_word(data, base, row, bits, width)?;
             }
             row += w_len;
         }
@@ -2715,7 +2708,7 @@ fn select_plain_fixed<O>(
         if nulls == 0 {
             let mask = w.to_le_bytes();
             let chunks = IrBitChunks::new(&mask, 0, w_len);
-            if let Some(bytes) = compact(out, rest(data, *pos), &chunks)? {
+            if let Some(bytes) = sink.compact(rest(data, *pos), &chunks)? {
                 *pos += bytes;
                 batch.valid(w.count_ones() as usize);
                 row += w_len;
@@ -2733,22 +2726,7 @@ fn select_plain_fixed<O>(
         let block_bytes = fixed_len(rest(data, *pos), valid, width)?;
         let block = &data[*pos..*pos + block_bytes];
 
-        let mut bits = w;
-        let mut out_valid_word = 0u64;
-        let mut out_count = 0usize;
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if ((v_word >> bit) & 1) == 0 {
-                emit(out, None)?;
-            } else {
-                let dense_idx = (v_word & ((1u64 << bit) - 1)).count_ones() as usize;
-                let off = dense_idx * width;
-                emit(out, Some(&block[off..off + width]))?;
-                out_valid_word |= 1u64 << out_count;
-            }
-            out_count += 1;
-        }
+        let (out_valid_word, out_count) = sink.emit_nullable_word(block, w, v_word, width)?;
         batch.append_word(out_valid_word, out_count);
         *pos += block_bytes;
         row += w_len;
@@ -3183,6 +3161,9 @@ impl ValueDecoder for FixedBinary {
                 }
                 let bytes = self.bytes(ctx.sel.selected())?;
                 reserve(&mut self.values, bytes)?;
+                let mut sink = BytesPlainSink {
+                    out: &mut self.values,
+                };
                 let consumed_rows = select_plain_fixed(
                     ctx.nullable,
                     ctx.levels,
@@ -3192,15 +3173,7 @@ impl ValueDecoder for FixedBinary {
                     ctx.sel,
                     ctx.scratch,
                     ctx.batch,
-                    &mut self.values,
-                    |_, _, _| Ok(None),
-                    |out, src| {
-                        match src {
-                            None => out.resize(out.len() + width, 0),
-                            Some(b) => out.extend_from_slice(b),
-                        }
-                        Ok(())
-                    },
+                    &mut sink,
                 )?;
                 Ok(MaskedStep::Done(consumed_rows))
             }
@@ -3403,6 +3376,40 @@ mod tests {
                     let mut scalar_pos = 1;
                     let mut levels = LevelDecoder::rle(def.v2_block(), 1).unwrap();
                     let sel = mask.subslice(start, PAGE_ROWS);
+                    struct NoCompactSink<'a, T: Scalar + Default>(FixedPlainSink<'a, T>);
+                    impl<T: Scalar + Default> PlainSelectSink for NoCompactSink<'_, T> {
+                        fn compact(
+                            &mut self,
+                            _input: &[u8],
+                            _mask: &IrBitChunks<'_>,
+                        ) -> Result<Option<usize>> {
+                            Ok(None)
+                        }
+                        fn emit_dense_word(
+                            &mut self,
+                            data: &[u8],
+                            base: usize,
+                            row: usize,
+                            bits: u64,
+                            width: usize,
+                        ) -> Result<()> {
+                            self.0.emit_dense_word(data, base, row, bits, width)
+                        }
+                        fn emit_nullable_word(
+                            &mut self,
+                            block: &[u8],
+                            w: u64,
+                            v_word: u64,
+                            width: usize,
+                        ) -> Result<(u64, usize)> {
+                            self.0.emit_nullable_word(block, w, v_word, width)
+                        }
+                    }
+                    let mut scalar_sink = NoCompactSink(FixedPlainSink {
+                        kind: fixed.kind.as_ref(),
+                        zero_copy_plain: false,
+                        out: &mut scalar,
+                    });
                     let consumed = select_plain_fixed(
                         true,
                         &mut levels,
@@ -3412,16 +3419,7 @@ mod tests {
                         &sel,
                         &mut scratch,
                         &mut scalar_batch,
-                        &mut scalar,
-                        |_, _, _| Ok(None),
-                        |out, bytes| {
-                            if let Some(bytes) = bytes {
-                                fixed.kind.decode_one(bytes, out)
-                            } else {
-                                out.push(P::default());
-                                Ok(())
-                            }
-                        },
+                        &mut scalar_sink,
                     )
                     .unwrap();
                     assert_eq!(consumed, PAGE_ROWS);
@@ -3491,15 +3489,18 @@ mod tests {
         check_native_plain_selection(ColumnData::Int64, |i| {
             (i as i64).wrapping_mul(-0x1234_5678_9876)
         });
-        check_native_plain_selection(ColumnData::Float64, |i| {
-            f64::from_bits(match i % 5 {
-                0 => 0,
-                1 => 0x7FF0_0000_0000_0042,
-                2 => 1 << 63,
-                3 => 0xFFF8_0000_0000_1234,
-                _ => i as u64,
-            })
-        });
+        check_native_plain_selection(
+            |s| ColumnData::Float64(reinterpret_storage(s)),
+            |i| {
+                (match i % 5 {
+                    0 => 0u64,
+                    1 => 0x7FF0_0000_0000_0042,
+                    2 => 1 << 63,
+                    3 => 0xFFF8_0000_0000_1234,
+                    _ => i as u64,
+                }) as i64
+            },
+        );
     }
 
     /// Booleans spread to the valid slots of words of every density, against
@@ -3871,7 +3872,9 @@ mod tests {
             b_enc.put(&mut b_page, &b_raw).unwrap();
             b_enc.finish().unwrap();
             let b_buf = PageBuffer::from_vec(b_page);
-            let mut b_fixed = Fixed::new(Native::<f64>::new(), ColumnData::Float64);
+            let mut b_fixed = Fixed::new(Native::<i64>::bss_only(), |s| {
+                ColumnData::Float64(reinterpret_storage(s))
+            });
             let mut b_vals = Values::Other(
                 b_fixed
                     .other(Encoding::BYTE_STREAM_SPLIT, b_buf.as_slice())
@@ -3921,7 +3924,7 @@ mod tests {
                     valid(row)
                 );
                 let want = if valid(row) { f64_val(row) } else { 0.0 };
-                assert_eq!(b_fixed.owned_values()[out_i].to_bits(), want.to_bits());
+                assert_eq!(b_fixed.owned_values()[out_i] as u64, want.to_bits());
             }
         }
     }
@@ -3932,7 +3935,9 @@ mod tests {
         let vals: Vec<f64> = (0..128).map(|i| (i as f64) * 1.5 - 32.0).collect();
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let aligned_page = PageBuffer::from_vec(raw.clone());
-        let fixed = Fixed::new(Native::<f64>::new(), ColumnData::Float64);
+        let fixed = Fixed::new(Native::<i64>::bss_only(), |s| {
+            ColumnData::Float64(reinterpret_storage(s))
+        });
 
         // Aligned little-endian page borrows `PageBuffer` zero-copy.
         let borrowed = fixed.decode_fixed_dict(&aligned_page, vals.len()).unwrap();
@@ -3941,7 +3946,8 @@ mod tests {
             borrowed.values.as_slice().as_ptr().cast::<u8>(),
             aligned_page.as_slice().as_ptr()
         );
-        assert_eq!(borrowed.values.as_slice(), vals.as_slice());
+        let want_bits: Vec<i64> = vals.iter().map(|v| v.to_bits() as i64).collect();
+        assert_eq!(borrowed.values.as_slice(), want_bits.as_slice());
 
         // Unaligned byte offset falls back safely to owned decoding.
         let mut padded = vec![0xAAu8; 1];
@@ -3952,7 +3958,7 @@ mod tests {
             .decode_fixed_dict(&unaligned_page, vals.len())
             .unwrap();
         assert!(matches!(owned.values, FixedDictValues::Owned(_)));
-        assert_eq!(owned.values.as_slice(), vals.as_slice());
+        assert_eq!(owned.values.as_slice(), want_bits.as_slice());
 
         // Truncated dictionary page still returns EOF.
         let short_page = PageBuffer::from_vec(raw[..raw.len() - 4].to_vec());
