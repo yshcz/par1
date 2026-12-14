@@ -1017,7 +1017,7 @@ mod tests {
         use super::super::Segment;
         use super::super::values::{Step, ValueEncoder};
         use par1_format::schema::{ColumnDescriptor, ColumnPath, PrimitiveType};
-        use par1_format::types::{Encoding, Type as PhysicalType};
+        use par1_format::types::{Encoding, PhysicalType};
 
         let leaf = PrimitiveType::builder("s", PhysicalType::BYTE_ARRAY)
             .build()

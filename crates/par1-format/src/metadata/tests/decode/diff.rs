@@ -33,7 +33,7 @@ use crate::thrift::diff::tree::{
     run_cases,
 };
 use crate::thrift::{Decoder, ElementType, FieldType, MAX_SKIP_DEPTH};
-use crate::types::{Encoding, Type as PhysicalType};
+use crate::types::{Encoding, PhysicalType};
 
 const PAST_FOOTER_FAILURES: &[u64] = &[
     // `parquet` 60.2.0 decoded `Set` as `List` on `ColumnIndex.null_counts`.

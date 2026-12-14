@@ -111,7 +111,7 @@ use std::fmt;
 
 use crate::errors::ParquetError;
 use crate::thrift::{self, Decoder, ElementType, Fields, ThriftError};
-use crate::types::Type;
+use crate::types::PhysicalType;
 
 /// A decode error without heap data, for the hot paths. It converts into a
 /// [`ParquetError`] at the boundary, with context.
@@ -317,6 +317,6 @@ fn read_i64_list(r: &mut Decoder<'_>) -> DecodeResult<Vec<i64>> {
 }
 
 #[inline]
-fn physical_type(code: i32) -> DecodeResult<Type> {
-    Type::from_code(code).ok_or_else(|| invalid("unknown physical type"))
+fn physical_type(code: i32) -> DecodeResult<PhysicalType> {
+    PhysicalType::from_code(code).ok_or_else(|| invalid("unknown physical type"))
 }

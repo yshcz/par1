@@ -19,11 +19,11 @@ use par1_arrow::reader::*;
 use par1_format::metadata::{
     FileMetaData, MetadataOptions, RowGroupMetaData, decode_footer, encode_footer,
 };
-use par1_format::schema::{SchemaDescriptor, Type as SchemaType};
+use par1_format::schema::{SchemaDescriptor, SchemaType};
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
 use par1_format::types::{
-    ColumnOrder, ConvertedType, DecimalType, IntType, LogicalType, Repetition, SortOrder,
-    Type as PhysicalType,
+    ColumnOrder, ConvertedType, DecimalType, IntType, LogicalType, PhysicalType, Repetition,
+    SortOrder,
 };
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};

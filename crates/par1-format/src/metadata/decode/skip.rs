@@ -833,11 +833,11 @@ enum Mode {
 /// };
 /// use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
 /// use par1_format::thrift::{Decoder, FieldType};
-/// use par1_format::types::{Repetition, Type};
+/// use par1_format::types::{Repetition, PhysicalType};
 ///
 /// let fields = (0..4)
 ///     .map(|i| {
-///         PrimitiveType::builder(&format!("c{i}"), Type::FLOAT)
+///         PrimitiveType::builder(&format!("c{i}"), PhysicalType::FLOAT)
 ///             .with_repetition(Repetition::REQUIRED)
 ///             .build()
 ///             .unwrap()
@@ -1125,7 +1125,9 @@ mod tests {
     use crate::schema::{GroupType, PrimitiveType, SchemaDescriptor};
     use crate::statistics::{StatValue, Statistics};
     use crate::thrift::StructEncoder;
-    use crate::types::{CompressionCodec, Encoding, EncodingMask, PageType, Repetition, Type};
+    use crate::types::{
+        CompressionCodec, Encoding, EncodingMask, PageType, PhysicalType, Repetition,
+    };
 
     fn locate_rg_list(footer: &[u8]) -> usize {
         let mut r = Decoder::new(footer);
@@ -1224,7 +1226,7 @@ mod tests {
         assert_eq!(summary.num_row_groups(), expected_rgs);
     }
 
-    fn make_schema(names_and_types: &[(&str, Type, Repetition)]) -> Arc<SchemaDescriptor> {
+    fn make_schema(names_and_types: &[(&str, PhysicalType, Repetition)]) -> Arc<SchemaDescriptor> {
         let fields = names_and_types
             .iter()
             .map(|&(name, pt, rep)| {
@@ -1251,7 +1253,7 @@ mod tests {
         let names: Vec<String> = (0..cols).map(|i| i.to_string()).collect();
         let spec: Vec<_> = names
             .iter()
-            .map(|s| (s.as_str(), Type::FLOAT, Repetition::OPTIONAL))
+            .map(|s| (s.as_str(), PhysicalType::FLOAT, Repetition::OPTIONAL))
             .collect();
         let schema = make_schema(&spec);
 
@@ -1317,7 +1319,7 @@ mod tests {
             .collect();
         let spec: Vec<_> = names
             .iter()
-            .map(|s| (s.as_str(), Type::BYTE_ARRAY, Repetition::REQUIRED))
+            .map(|s| (s.as_str(), PhysicalType::BYTE_ARRAY, Repetition::REQUIRED))
             .collect();
         let schema = make_schema(&spec);
 
@@ -1511,7 +1513,7 @@ mod tests {
     #[test]
     fn deferred_row_groups_before_schema_roundtrips() {
         // Encode a FileMetaData where field 4 (`row_groups`) precedes field 2 (`schema`).
-        let schema = make_schema(&[("a", Type::INT32, Repetition::REQUIRED)]);
+        let schema = make_schema(&[("a", PhysicalType::INT32, Repetition::REQUIRED)]);
         let mut rg = RowGroupMetaData::with_capacity(1)
             .with_num_rows(7)
             .with_total_byte_size(28);

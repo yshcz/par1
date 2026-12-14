@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, FieldRef, Fields, IntervalUnit, Schema, TimeUnit};
 use par1_format::metadata::KeyValue;
-use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
-use par1_format::types::{ConvertedType, LogicalType, Repetition, Type as PhysicalType};
+use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
+use par1_format::types::{ConvertedType, LogicalType, PhysicalType, Repetition};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_field_levels, parquet_to_arrow_schema};
 use parquet::schema::parser::parse_message_type;
 
@@ -28,7 +28,8 @@ use crate::schema::{PARQUET_FIELD_ID_META_KEY, embed_arrow_schema};
 
 fn descriptor(message: &str) -> SchemaDescriptor {
     let parsed = parse_message_type(message).unwrap();
-    let Type::Group(root) = par1_compat::schema::schema_type_from_parquet(&parsed).unwrap() else {
+    let SchemaType::Group(root) = par1_compat::schema::schema_type_from_parquet(&parsed).unwrap()
+    else {
         panic!("not a group: {message}");
     };
     SchemaDescriptor::try_new(root).unwrap()
@@ -1379,7 +1380,7 @@ fn lookups_find_leaves() {
     let message = NESTED.replace("`dotted.name`", "dotted_name");
     let parquet = descriptor(&message);
     let mut root = parquet.root().clone();
-    let fields: Vec<Type> = root
+    let fields: Vec<SchemaType> = root
         .fields()
         .iter()
         .map(|f| match f.name() {
@@ -1553,7 +1554,7 @@ fn projections_of_maps_keep_the_key_and_prune_the_value() {
 
 #[cfg(feature = "ipc")]
 fn nested_structs(depth: usize, repetition: Repetition) -> SchemaDescriptor {
-    let mut node: Type = PrimitiveType::builder("leaf", PhysicalType::INT32)
+    let mut node: SchemaType = PrimitiveType::builder("leaf", PhysicalType::INT32)
         .build()
         .unwrap()
         .into();
@@ -1620,7 +1621,7 @@ fn deep_schemas_are_errors_not_overflows() {
 
 /// A random Parquet node of valid shape or not, built by the schema
 /// builders (which reject some).
-fn random_node(rng: &mut Rng, depth: usize, name: &str) -> Option<Type> {
+fn random_node(rng: &mut Rng, depth: usize, name: &str) -> Option<SchemaType> {
     use PhysicalType::*;
     let repetition = *rng.pick(&[
         Repetition::REQUIRED,
@@ -1663,7 +1664,7 @@ fn random_node(rng: &mut Rng, depth: usize, name: &str) -> Option<Type> {
             .with_id(id)
             .build()
             .ok()
-            .map(Type::from);
+            .map(SchemaType::from);
     }
     let names = [
         "list",
@@ -1685,7 +1686,7 @@ fn random_node(rng: &mut Rng, depth: usize, name: &str) -> Option<Type> {
         random_node(rng, depth - 1, child_name)
     };
     let n = *rng.pick(&[0, 1, 1, 1, 2, 2, 3]);
-    let fields: Vec<Type> = (0..n).filter_map(|_| child(rng)).collect();
+    let fields: Vec<SchemaType> = (0..n).filter_map(|_| child(rng)).collect();
     let (logical, converted) = rng
         .pick(&[
             (None, None),
@@ -1704,7 +1705,7 @@ fn random_node(rng: &mut Rng, depth: usize, name: &str) -> Option<Type> {
         .with_id(id)
         .build()
         .ok()
-        .map(Type::from)
+        .map(SchemaType::from)
 }
 
 /// Whether `node` has a shape this conversion reads differently from
@@ -1712,8 +1713,8 @@ fn random_node(rng: &mut Rng, depth: usize, name: &str) -> Option<Type> {
 /// named after it), a repeated map value, or a field id on the repeated
 /// field of a list or map (kept on a 2-level list element or the map
 /// entries).
-fn differs_on_purpose(node: &Type) -> bool {
-    let Type::Group(group) = node else {
+fn differs_on_purpose(node: &SchemaType) -> bool {
+    let SchemaType::Group(group) = node else {
         return false;
     };
     let annotated = |g: &GroupType, logical: LogicalType, converted: &[ConvertedType]| {
@@ -1729,7 +1730,7 @@ fn differs_on_purpose(node: &Type) -> bool {
         )
     };
     if (is_list(group) || is_map(group))
-        && let [Type::Group(r)] = group.fields()
+        && let [SchemaType::Group(r)] = group.fields()
         && let [child] = r.fields()
         && child.repetition() == Some(Repetition::REPEATED)
     {
@@ -1743,7 +1744,7 @@ fn differs_on_purpose(node: &Type) -> bool {
     }
     if is_map(group)
         && !is_list(group)
-        && let [Type::Group(kv)] = group.fields()
+        && let [SchemaType::Group(kv)] = group.fields()
         && let [_, value] = kv.fields()
         && value.repetition() == Some(Repetition::REPEATED)
     {
@@ -1757,7 +1758,7 @@ fn random_parquet_schemas_match_arrow_rs_or_differ_on_purpose() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let (mut agreed, mut both_failed, mut on_purpose) = (0, 0, 0);
     for i in 0..3000 {
-        let fields: Vec<Type> = (0..1 + rng.below(3))
+        let fields: Vec<SchemaType> = (0..1 + rng.below(3))
             .filter_map(|j| random_node(&mut rng, 4, &format!("c{j}")))
             .collect();
         let Ok(root) = GroupType::builder("m").with_fields(fields).build() else {
@@ -1897,15 +1898,15 @@ fn corrupt_embedded_schemas_are_ignored() {
 
 #[test]
 fn out_of_scope_annotations_read_as_their_storage() {
-    use par1_format::types::Type as P;
-    let primitive = |name: &str, physical, logical| -> Type {
+    use par1_format::types::PhysicalType as P;
+    let primitive = |name: &str, physical, logical| -> SchemaType {
         PrimitiveType::builder(name, physical)
             .with_logical_type(logical)
             .build()
             .unwrap()
             .into()
     };
-    let group = |name: &str, logical, fields| -> Type {
+    let group = |name: &str, logical, fields| -> SchemaType {
         GroupType::builder(name)
             .with_repetition(Repetition::OPTIONAL)
             .with_logical_type(logical)
@@ -2148,7 +2149,7 @@ fn matching_by_name_and_id_is_one_lookup_per_level() {
     // Wide levels: each requested field is found without scanning the
     // others, and duplicates are still found.
     let n = 3000;
-    let fields: Vec<Type> = (0..n)
+    let fields: Vec<SchemaType> = (0..n)
         .map(|i| {
             PrimitiveType::builder(&format!("c{i}"), PhysicalType::INT32)
                 .with_repetition(Repetition::OPTIONAL)

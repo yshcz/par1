@@ -20,7 +20,7 @@ use par1_arrow::writer::{
     ColumnOptions, DataPageVersion, ParquetWriter, StatisticsLevel, WriteOptions,
 };
 use par1_format::schema::ColumnPath;
-use par1_format::types::{Encoding, Type as PhysicalType};
+use par1_format::types::{Encoding, PhysicalType};
 
 fn write_par1(batches: &[RecordBatch], options: WriteOptions) -> Bytes {
     let mut out = Vec::new();

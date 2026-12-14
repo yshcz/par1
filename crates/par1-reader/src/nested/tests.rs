@@ -24,7 +24,7 @@ use par1_format::page_header::{
 };
 use par1_format::schema::{ColumnDescriptor, ColumnPath, PrimitiveType};
 use par1_format::types::{
-    Compression, CompressionCodec, Encoding, Repetition, Type as PhysicalType, ZstdLevel,
+    Compression, CompressionCodec, Encoding, PhysicalType, Repetition, ZstdLevel,
 };
 use par1_kernel::levels::count_eq;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;

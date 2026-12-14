@@ -8,9 +8,9 @@ use super::thrift_tree::*;
 use super::*;
 use crate::metadata::tests::fixtures::{Rng, footer_of, native_bytes, random_file};
 use crate::metadata::*;
-use crate::schema::{GroupType, PrimitiveType, Type as SchemaType};
+use crate::schema::{GroupType, PrimitiveType, SchemaType};
 use crate::thrift::ElementType;
-use crate::types::{Repetition, Type as PhysicalType};
+use crate::types::{PhysicalType, Repetition};
 
 /// The peak allocation a decode of `len` bytes may take: the decoded
 /// structs are larger than their encoding (a column chunk of 20 bytes is a

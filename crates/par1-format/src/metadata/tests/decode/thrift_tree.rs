@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use crate::metadata::*;
-use crate::schema::{GroupType, PrimitiveType, Type as SchemaType};
+use crate::schema::{GroupType, PrimitiveType, SchemaType};
 use crate::statistics::StatValue;
 use crate::thrift::{Decoder, ElementType, FieldType};
-use crate::types::{LogicalType, Repetition, TimeUnit, Type as PhysicalType};
+use crate::types::{LogicalType, PhysicalType, Repetition, TimeUnit};
 
 #[derive(Debug, Clone)]
 pub(super) enum V {

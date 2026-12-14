@@ -11,7 +11,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
-use par1_format::types::Type;
+use par1_format::types::PhysicalType;
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::statistics::{self as pq, ValueStatistics};
 
@@ -20,21 +20,24 @@ use parquet::file::statistics::{self as pq, ValueStatistics};
 /// As `parquet`'s footer decoder, a fixed-width value keeps its first bytes
 /// (a `BOOLEAN` is true unless its first byte is 0); a value shorter than its
 /// type, or an `INT96` of other than 12 bytes, is an error.
-pub fn statistics_to_parquet(stats: &Statistics, physical_type: Type) -> Result<pq::Statistics> {
+pub fn statistics_to_parquet(
+    stats: &Statistics,
+    physical_type: PhysicalType,
+) -> Result<pq::Statistics> {
     let (min, max) = (stats.min_bytes(), stats.max_bytes());
     Ok(match physical_type {
-        Type::BOOLEAN => {
+        PhysicalType::BOOLEAN => {
             pq::Statistics::Boolean(typed(stats, min_max(min, max, |b| b[0] != 0, 1)?))
         }
-        Type::INT32 => pq::Statistics::Int32(typed(
+        PhysicalType::INT32 => pq::Statistics::Int32(typed(
             stats,
             min_max(min, max, |b| i32::from_le_bytes(fixed(b)), 4)?,
         )),
-        Type::INT64 => pq::Statistics::Int64(typed(
+        PhysicalType::INT64 => pq::Statistics::Int64(typed(
             stats,
             min_max(min, max, |b| i64::from_le_bytes(fixed(b)), 8)?,
         )),
-        Type::INT96 => {
+        PhysicalType::INT96 => {
             for v in [min, max].into_iter().flatten() {
                 if v.len() != 12 {
                     return Err(ParquetError::general_fmt(format_args!(
@@ -45,19 +48,19 @@ pub fn statistics_to_parquet(stats: &Statistics, physical_type: Type) -> Result<
             }
             pq::Statistics::Int96(typed(stats, min_max(min, max, int96, 12)?))
         }
-        Type::FLOAT => pq::Statistics::Float(typed(
+        PhysicalType::FLOAT => pq::Statistics::Float(typed(
             stats,
             min_max(min, max, |b| f32::from_le_bytes(fixed(b)), 4)?,
         )),
-        Type::DOUBLE => pq::Statistics::Double(typed(
+        PhysicalType::DOUBLE => pq::Statistics::Double(typed(
             stats,
             min_max(min, max, |b| f64::from_le_bytes(fixed(b)), 8)?,
         )),
-        Type::BYTE_ARRAY => pq::Statistics::ByteArray(typed(
+        PhysicalType::BYTE_ARRAY => pq::Statistics::ByteArray(typed(
             stats,
             min_max(min, max, |b| ByteArray::from(b.to_vec()), 0)?,
         )),
-        Type::FIXED_LEN_BYTE_ARRAY => pq::Statistics::FixedLenByteArray(typed(
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => pq::Statistics::FixedLenByteArray(typed(
             stats,
             min_max(min, max, |b| FixedLenByteArray::from(b.to_vec()), 0)?,
         )),

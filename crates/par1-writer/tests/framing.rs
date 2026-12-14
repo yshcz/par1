@@ -23,8 +23,8 @@ use par1_format::page_header::{
 use par1_format::schema as ns;
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
 use par1_format::types::{
-    BoundaryOrder, CompressionCodec, Encoding, EncodingMask, LogicalType, PageType, Repetition,
-    Type,
+    BoundaryOrder, CompressionCodec, Encoding, EncodingMask, LogicalType, PageType, PhysicalType,
+    Repetition,
 };
 use par1_writer::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use parquet::arrow::arrow_reader::{
@@ -71,7 +71,7 @@ fn schema(message: &str) -> (SchemaDescPtr, Arc<ns::SchemaDescriptor>) {
             });
             ns::PrimitiveType::builder(
                 field.name(),
-                Type::try_from(field.get_physical_type() as i32).unwrap(),
+                PhysicalType::try_from(field.get_physical_type() as i32).unwrap(),
             )
             .with_repetition(Repetition::try_from(info.repetition() as i32).unwrap())
             .with_logical_type(logical_type)
@@ -235,7 +235,7 @@ fn min_max(index: &ColumnIndexMetaData, i: usize) -> (Option<Vec<u8>>, Option<Ve
     }
 }
 
-fn native_column_index(index: &ColumnIndexMetaData, physical_type: Type) -> ColumnIndex {
+fn native_column_index(index: &ColumnIndexMetaData, physical_type: PhysicalType) -> ColumnIndex {
     let mut builder = ColumnIndexBuilder::new(physical_type);
 
     for page in 0..index.num_pages() as usize {
@@ -293,7 +293,8 @@ impl Chunk {
         column: Arc<ns::ColumnDescriptor>,
     ) -> Self {
         let physical_type =
-            Type::try_from(reference.metadata.column_descr().physical_type() as i32).unwrap();
+            PhysicalType::try_from(reference.metadata.column_descr().physical_type() as i32)
+                .unwrap();
         let mut close = ColumnCloseResult::new(
             column,
             reference.bytes_written,

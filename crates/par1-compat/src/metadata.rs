@@ -45,7 +45,7 @@ use par1_format::metadata::{
     LevelHistogram, OffsetIndex, PageEncodingStats, PageIndexes, PageLocation, ParquetMetaData,
     RowGroupMetaData, SortingColumn, encode_column_index,
 };
-use par1_format::types::Type;
+use par1_format::types::PhysicalType;
 use parquet::column::writer as pqw;
 use parquet::data_type::AsBytes;
 use parquet::file::metadata as pqm;
@@ -469,7 +469,7 @@ fn per_chunk<T>(
 /// index; this allocates one buffer of the serialized size.
 pub fn column_index_to_parquet(
     index: &ColumnIndex,
-    physical_type: Type,
+    physical_type: PhysicalType,
 ) -> Result<ColumnIndexMetaData> {
     let mut bytes = Vec::new();
     encode_column_index(&mut bytes, index)?;
@@ -492,25 +492,27 @@ pub fn column_index_from_parquet(index: &ColumnIndexMetaData) -> Result<ColumnIn
         };
     }
     match index {
-        C::BOOLEAN(x) => primitive!(Type::BOOLEAN, x),
-        C::INT32(x) => primitive!(Type::INT32, x),
-        C::INT64(x) => primitive!(Type::INT64, x),
-        C::INT96(x) => primitive!(Type::INT96, x),
-        C::FLOAT(x) => primitive!(Type::FLOAT, x),
-        C::DOUBLE(x) => primitive!(Type::DOUBLE, x),
-        C::BYTE_ARRAY(x) => build_column_index(Type::BYTE_ARRAY, index, |i| {
+        C::BOOLEAN(x) => primitive!(PhysicalType::BOOLEAN, x),
+        C::INT32(x) => primitive!(PhysicalType::INT32, x),
+        C::INT64(x) => primitive!(PhysicalType::INT64, x),
+        C::INT96(x) => primitive!(PhysicalType::INT96, x),
+        C::FLOAT(x) => primitive!(PhysicalType::FLOAT, x),
+        C::DOUBLE(x) => primitive!(PhysicalType::DOUBLE, x),
+        C::BYTE_ARRAY(x) => build_column_index(PhysicalType::BYTE_ARRAY, index, |i| {
             (x.min_value(i), x.max_value(i))
         }),
-        C::FIXED_LEN_BYTE_ARRAY(x) => build_column_index(Type::FIXED_LEN_BYTE_ARRAY, index, |i| {
-            (x.min_value(i), x.max_value(i))
-        }),
+        C::FIXED_LEN_BYTE_ARRAY(x) => {
+            build_column_index(PhysicalType::FIXED_LEN_BYTE_ARRAY, index, |i| {
+                (x.min_value(i), x.max_value(i))
+            })
+        }
     }
 }
 
 /// Rebuilds `index` page by page, with `values` giving the min and max of a
 /// page.
 fn build_column_index<'a>(
-    physical_type: Type,
+    physical_type: PhysicalType,
     index: &ColumnIndexMetaData,
     values: impl Fn(usize) -> (Option<&'a [u8]>, Option<&'a [u8]>),
 ) -> Result<ColumnIndex> {

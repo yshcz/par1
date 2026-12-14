@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::schema::{ColumnDescriptor, GroupType, PrimitiveType, SchemaDescriptor, Type};
+use par1_format::schema::{
+    ColumnDescriptor, GroupType, PrimitiveType, SchemaDescriptor, SchemaType,
+};
 use par1_format::types::{ConvertedType, LogicalType, Repetition};
 use par1_ir::schema::{DataType, Field};
 
@@ -142,7 +144,7 @@ impl<'a> Visitor<'a> {
         Ok(fields)
     }
 
-    fn visit_fields(&mut self, fields: &[Type], levels: Levels) -> Result<Vec<ParquetField>> {
+    fn visit_fields(&mut self, fields: &[SchemaType], levels: Levels) -> Result<Vec<ParquetField>> {
         let mut out = Vec::new();
         for field in fields {
             if let Some(field) = self.visit_field(field, levels)? {
@@ -155,14 +157,14 @@ impl<'a> Visitor<'a> {
     /// A field of a struct (or of the root, or a map's key or value), below
     /// `parent`: its own repetition applies, and a repeated field is a
     /// non-nullable list of its non-nullable values.
-    fn visit_field(&mut self, node: &Type, parent: Levels) -> Result<Option<ParquetField>> {
+    fn visit_field(&mut self, node: &SchemaType, parent: Levels) -> Result<Option<ParquetField>> {
         let name = node.name();
         match node.repetition() {
             None => Err(general(format!("Field '{name}' has no repetition"))),
             Some(Repetition::REQUIRED) => self.visit_node(node, parent, false, true),
             Some(Repetition::OPTIONAL) => self.visit_node(node, parent.optional(name)?, true, true),
             Some(Repetition::REPEATED) => {
-                if let Type::Group(group) = node {
+                if let SchemaType::Group(group) = node {
                     let kind = group_kind(group)?;
                     if kind != GroupKind::Struct {
                         let kind = if kind == GroupKind::List {
@@ -189,15 +191,17 @@ impl<'a> Visitor<'a> {
     /// `nullable` when it is optional.
     fn visit_node(
         &mut self,
-        node: &Type,
+        node: &SchemaType,
         levels: Levels,
         nullable: bool,
         with_id: bool,
     ) -> Result<Option<ParquetField>> {
         let id = node.field_id().filter(|_| with_id);
         match node {
-            Type::Primitive(primitive) => self.visit_primitive(primitive, levels, nullable, id),
-            Type::Group(group) => {
+            SchemaType::Primitive(primitive) => {
+                self.visit_primitive(primitive, levels, nullable, id)
+            }
+            SchemaType::Group(group) => {
                 self.depth += 1;
                 if self.depth > MAX_NESTING_DEPTH {
                     return Err(general(format!(
@@ -305,8 +309,8 @@ impl<'a> Visitor<'a> {
         let inner = levels.repeated(repeated.name())?;
         let element = match repeated {
             // 1: a repeated primitive is the element.
-            Type::Primitive(_) => self.visit_node(repeated, inner, false, true)?,
-            Type::Group(r) => match r.fields() {
+            SchemaType::Primitive(_) => self.visit_node(repeated, inner, false, true)?,
+            SchemaType::Group(r) => match r.fields() {
                 // 2: a repeated group of several fields is a struct element.
                 [] | [_, _, ..] => self.visit_struct_element(r, inner)?,
                 // 3: so is one of a single repeated field, as what its own
@@ -388,7 +392,7 @@ impl<'a> Visitor<'a> {
                 key_value.name()
             )));
         }
-        let Type::Group(entries) = key_value else {
+        let SchemaType::Group(entries) = key_value else {
             return Err(general(format!(
                 "The field '{}' of MAP group '{name}' is not a group",
                 key_value.name()

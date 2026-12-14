@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, FieldRef, Fields};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::Type as PhysicalType;
+use par1_format::types::PhysicalType;
 
 use super::primitive::{
     accepts, binary_as_string, default_type, hinted_type, is_unannotated_binary, lossy, view_type,

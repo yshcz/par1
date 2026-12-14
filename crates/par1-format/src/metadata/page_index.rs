@@ -4,7 +4,7 @@
 
 use crate::errors::{ParquetError, Result};
 use crate::statistics::{cut_to_width, fixed_width};
-use crate::types::{BoundaryOrder, Type};
+use crate::types::{BoundaryOrder, PhysicalType};
 
 /// The column index of a column chunk (Thrift `ColumnIndex`).
 ///
@@ -146,7 +146,7 @@ impl ColumnIndex {
 #[derive(Debug, Clone)]
 pub struct ColumnIndexBuilder {
     index: ColumnIndex,
-    physical_type: Type,
+    physical_type: PhysicalType,
     nan_counts: Vec<i64>,
     pages_with_nan_count: usize,
     /// The length of the first value shorter than the width of the type.
@@ -156,7 +156,7 @@ pub struct ColumnIndexBuilder {
 
 impl ColumnIndexBuilder {
     /// An empty index of a column of type `physical_type`.
-    pub fn new(physical_type: Type) -> Self {
+    pub fn new(physical_type: PhysicalType) -> Self {
         Self {
             index: ColumnIndex::empty(),
             physical_type,
@@ -290,7 +290,7 @@ impl ColumnIndexBuilder {
 
         let may_have_nan = matches!(
             self.physical_type,
-            Type::FLOAT | Type::DOUBLE | Type::FIXED_LEN_BYTE_ARRAY
+            PhysicalType::FLOAT | PhysicalType::DOUBLE | PhysicalType::FIXED_LEN_BYTE_ARRAY
         );
         if may_have_nan && pages > 0 && self.pages_with_nan_count > 0 {
             index.nan_counts = Some(self.nan_counts);

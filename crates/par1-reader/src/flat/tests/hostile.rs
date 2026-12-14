@@ -14,7 +14,7 @@ use par1_format::page_header::{
     encode_data_page_v2_header, encode_dictionary_page_header,
 };
 use par1_format::schema::{ColumnDescriptor, ColumnPath, PrimitiveType};
-use par1_format::types::{CompressionCodec, Encoding, Repetition, Type as PhysicalType};
+use par1_format::types::{CompressionCodec, Encoding, PhysicalType, Repetition};
 use parquet::file::properties::{WriterProperties, WriterVersion};
 use rand::prelude::*;
 

@@ -31,7 +31,7 @@ use crate::leaf::{IrLeaf, check_flat, check_type, incompatible, leaf_fields, typ
 use par1_compress::SegmentBuf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
-use par1_format::types::Type as PhysicalType;
+use par1_format::types::PhysicalType;
 
 use crate::options::WriteOptions;
 

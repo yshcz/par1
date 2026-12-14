@@ -11,9 +11,7 @@ use std::cmp::Ordering;
 use par1_format::metadata::{ColumnChunkRef, ColumnIndex, FileMetaData};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::{MinMaxEncoding, Statistics};
-use par1_format::types::{
-    ColumnOrder, ConvertedType, LogicalType, SortOrder, Type as PhysicalType,
-};
+use par1_format::types::{ColumnOrder, ConvertedType, LogicalType, PhysicalType, SortOrder};
 use par1_ir::column::Int256;
 
 use super::StatisticsTrustPolicy;

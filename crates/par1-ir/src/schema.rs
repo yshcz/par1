@@ -17,7 +17,7 @@ use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::sync::Arc;
 
-use par1_format::schema::{SchemaDescriptor, Type};
+use par1_format::schema::{SchemaDescriptor, SchemaType};
 
 /// The metadata key whose integer value is a Parquet field id.
 pub const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
@@ -816,16 +816,16 @@ impl LeafLookup {
         lookup
     }
 
-    fn add_ids(&mut self, node: &Type, next_leaf: &mut usize) {
+    fn add_ids(&mut self, node: &SchemaType, next_leaf: &mut usize) {
         let start = *next_leaf;
         match node {
-            Type::Primitive(_) => {
+            SchemaType::Primitive(_) => {
                 if let Some(id) = node.field_id() {
                     self.leaf_ids.push((id, start));
                 }
                 *next_leaf += 1;
             }
-            Type::Group(group) => {
+            SchemaType::Group(group) => {
                 for field in group.fields() {
                     self.add_ids(field, next_leaf);
                 }
@@ -907,11 +907,11 @@ impl LeafLookup {
 #[cfg(test)]
 mod tests {
     use par1_format::schema::{GroupType, PrimitiveType};
-    use par1_format::types::{Repetition, Type as PhysicalType};
+    use par1_format::types::{PhysicalType, Repetition};
 
     use super::*;
 
-    fn leaf(name: &str, id: i32) -> Type {
+    fn leaf(name: &str, id: i32) -> SchemaType {
         PrimitiveType::builder(name, PhysicalType::INT32)
             .with_repetition(Repetition::OPTIONAL)
             .with_id(id)
@@ -1055,7 +1055,7 @@ mod tests {
         let group = GroupType::builder("m")
             .with_fields(vec![
                 leaf("a", 1),
-                Type::Group(
+                SchemaType::Group(
                     GroupType::builder("g")
                         .with_repetition(Repetition::OPTIONAL)
                         .with_id(1)

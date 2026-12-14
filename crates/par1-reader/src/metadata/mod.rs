@@ -24,7 +24,7 @@ use par1_format::metadata::{
     ParquetMetaData, column_index_range, decode_file_metadata, decode_leaf_column_index,
     decode_offset_index, locate_footer, offset_index_range,
 };
-use par1_format::schema::{ColumnDescriptor, SchemaDescriptor, Type};
+use par1_format::schema::{ColumnDescriptor, SchemaDescriptor, SchemaType};
 use par1_ir::schema::{self as ir, Field, Schema as IrSchema, TimeUnit};
 
 use crate::schema::{
@@ -637,8 +637,8 @@ fn page_indexes_heap_size<T>(
 /// The heap bytes of a schema descriptor: its tree and a descriptor with a
 /// path per leaf.
 fn schema_descriptor_heap_size(schema: &SchemaDescriptor) -> usize {
-    fn tree(ty: &Type) -> usize {
-        size_of::<Type>() + ty.name().len() + ty.fields().iter().map(tree).sum::<usize>()
+    fn tree(ty: &SchemaType) -> usize {
+        size_of::<SchemaType>() + ty.name().len() + ty.fields().iter().map(tree).sum::<usize>()
     }
     let root = schema.root();
     let leaves: usize = schema

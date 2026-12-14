@@ -35,7 +35,7 @@ use arrow_array::ArrayRef;
 use par1_arrow::convert::ArrowColumnConverter;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::Type as PhysicalType;
+use par1_format::types::PhysicalType;
 use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::schema::DataType;

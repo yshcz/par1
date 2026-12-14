@@ -16,12 +16,12 @@ use parquet::file::statistics as pqs;
 use parquet::schema::types as pqt;
 
 use crate::metadata::*;
-use crate::schema::{GroupType, PrimitiveType, Type as SchemaType};
+use crate::schema::{GroupType, PrimitiveType, SchemaType};
 use crate::statistics::{MinMaxEncoding, StatValue};
 use crate::test_util::{
     converted_from_parquet, logical_from_parquet, physical_from_parquet, repetition_from_parquet,
 };
-use crate::types::{BoundaryOrder, CompressionCodec, Type as PhysicalType};
+use crate::types::{BoundaryOrder, CompressionCodec, PhysicalType};
 
 /// SplitMix64: a small deterministic generator for the sweeps.
 pub(super) struct Rng(pub(super) u64);

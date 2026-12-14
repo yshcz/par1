@@ -2,7 +2,7 @@
 //! decoder must be able to produce from the same column.
 
 use par1_format::schema::PrimitiveType;
-use par1_format::types::{ConvertedType, IntType, LogicalType, TimeUnit, Type as PhysicalType};
+use par1_format::types::{ConvertedType, IntType, LogicalType, PhysicalType, TimeUnit};
 use par1_ir::schema::{DataType, IntervalUnit, TimeUnit as TargetTimeUnit};
 
 use par1_ir::schema::LossyTarget;

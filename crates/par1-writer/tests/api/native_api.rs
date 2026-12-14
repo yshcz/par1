@@ -14,8 +14,8 @@ use par1_arrow::writer::{
     SortingColumn, StatisticsLevel, WriteOptions, ZstdLevel,
 };
 use par1_format::metadata::{MetadataOptions, decode_footer, decode_page_indexes};
-use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
-use par1_format::types::{LogicalType, Repetition, Type as PhysicalType};
+use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
+use par1_format::types::{LogicalType, PhysicalType, Repetition};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 fn flat_schema() -> SchemaRef {
@@ -321,7 +321,7 @@ fn options_skip_arrow_metadata() {
 fn options_parquet_schema() {
     let batch = flat_batch(0, 500);
     let leaf = |name: &str, physical: PhysicalType, repetition, logical, id| {
-        Type::from(
+        SchemaType::from(
             PrimitiveType::builder(name, physical)
                 .with_repetition(repetition)
                 .with_logical_type(logical)

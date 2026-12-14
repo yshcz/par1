@@ -13,7 +13,7 @@ use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{ColumnChunkRef, FileMetaData, RowGroupMetaData};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{LogicalType, SortOrder, Type as PhysicalType};
+use par1_format::types::{LogicalType, PhysicalType, SortOrder};
 use par1_ir::column::Int256;
 use par1_kernel::bloom::hash_bytes;
 

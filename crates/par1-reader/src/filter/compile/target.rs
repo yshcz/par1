@@ -3,7 +3,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{ConvertedType, SortOrder, Type as PhysicalType};
+use par1_format::types::{ConvertedType, PhysicalType, SortOrder};
 use par1_ir::schema::{DataType, ParquetField, ParquetFieldKind};
 
 use super::super::{ColumnPred, ColumnTarget};

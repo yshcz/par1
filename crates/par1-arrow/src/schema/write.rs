@@ -12,8 +12,8 @@ use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
 use arrow_schema::{DataType, Field, Schema, TimeUnit as ArrowTimeUnit};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::KeyValue;
-use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
-use par1_format::types::{ConvertedType, LogicalType, Repetition, TimeUnit, Type as PhysicalType};
+use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
+use par1_format::types::{ConvertedType, LogicalType, PhysicalType, Repetition, TimeUnit};
 
 use super::depth::check_depth;
 
@@ -120,7 +120,7 @@ fn validate_map_key_type(data_type: &DataType) -> Result<()> {
     }
 }
 
-fn convert_field(field: &Field, coerce_types: bool) -> Result<Type> {
+fn convert_field(field: &Field, coerce_types: bool) -> Result<SchemaType> {
     convert(
         field,
         field.name(),
@@ -139,7 +139,7 @@ fn convert(
     data_type: &DataType,
     nullable: bool,
     coerce_types: bool,
-) -> Result<Type> {
+) -> Result<SchemaType> {
     let repetition = if nullable {
         Repetition::OPTIONAL
     } else {
@@ -151,7 +151,7 @@ fn convert(
             .with_repetition(repetition)
             .with_id(id)
     };
-    let group = |name, logical_type, child: Type| -> Result<Type> {
+    let group = |name, logical_type, child: SchemaType| -> Result<SchemaType> {
         Ok(GroupType::builder(name)
             .with_fields(vec![child])
             .with_logical_type(logical_type)
@@ -160,7 +160,7 @@ fn convert(
             .build()?
             .into())
     };
-    let integer = |physical_type, bit_width, is_signed| -> Result<Type> {
+    let integer = |physical_type, bit_width, is_signed| -> Result<SchemaType> {
         Ok(leaf(physical_type)
             .with_logical_type(LogicalType::integer(bit_width, is_signed))
             .build()?
@@ -580,7 +580,7 @@ pub(crate) mod tests {
         converter.convert(schema)
     }
 
-    fn assert_same_type(ours: &Type, theirs: &PqType, path: &str) {
+    fn assert_same_type(ours: &SchemaType, theirs: &PqType, path: &str) {
         let b = theirs.get_basic_info();
         assert_eq!(ours.name(), b.name(), "name at {path}");
         assert_eq!(
@@ -616,7 +616,7 @@ pub(crate) mod tests {
         );
         match (ours, theirs) {
             (
-                Type::Primitive(p),
+                SchemaType::Primitive(p),
                 PqType::PrimitiveType {
                     physical_type: their_physical_type,
                     type_length: their_type_length,
@@ -648,7 +648,7 @@ pub(crate) mod tests {
                 );
             }
             (
-                Type::Group(g),
+                SchemaType::Group(g),
                 PqType::GroupType {
                     fields: their_fields,
                     ..
@@ -666,7 +666,7 @@ pub(crate) mod tests {
     /// Asserts that every node and every leaf of `ours` equals `theirs`.
     fn assert_same_schema(ours: &SchemaDescriptor, theirs: &PqSchemaDescriptor) {
         assert_same_type(
-            &Type::Group(ours.root().clone()),
+            &SchemaType::Group(ours.root().clone()),
             theirs.root_schema(),
             ours.name(),
         );

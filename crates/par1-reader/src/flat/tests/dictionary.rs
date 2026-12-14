@@ -11,7 +11,7 @@ use arrow_array::{Array, ArrayRef, DictionaryArray, PrimitiveArray, make_array};
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::DataType;
 use bytes::Bytes;
-use par1_format::types::{CompressionCodec, Encoding, Type as PhysicalType};
+use par1_format::types::{CompressionCodec, Encoding, PhysicalType};
 use rand::prelude::*;
 
 use super::differential::write_arrow_rs;

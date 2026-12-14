@@ -8,11 +8,11 @@ use par1_format::metadata::{
     ColumnChunkMetaData, ColumnIndex, ColumnIndexBuilder, FileMetaData, OffsetIndex,
     OffsetIndexBuilder, ParquetMetaData, RowGroupMetaData,
 };
-use par1_format::schema::{SchemaDescriptor, Type as SchemaType};
+use par1_format::schema::{SchemaDescriptor, SchemaType};
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
 use par1_format::types::{
-    BoundaryOrder, ColumnOrder, ConvertedType, DecimalType, IntType, LogicalType, Repetition,
-    SortOrder, Type as PhysicalType,
+    BoundaryOrder, ColumnOrder, ConvertedType, DecimalType, IntType, LogicalType, PhysicalType,
+    Repetition, SortOrder,
 };
 use par1_ir::IrColumn;
 use par1_ir::column::ColumnData as C;
