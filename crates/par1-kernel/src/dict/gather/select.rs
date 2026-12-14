@@ -9,7 +9,7 @@ use crate::buffers::reserve;
 use crate::rle::{HybridDecoder, Run};
 use crate::validity::compact_u32_word;
 
-use super::{BLOCK, check_indices, check_max, eof, is_erased_pod, lut};
+use super::{BLOCK, check_indices, check_max, eof, is_erased_aligned, is_erased_pod, lut};
 
 /// LSB-first 64-bit word slice selection mask over `len` dense positions
 /// starting at bit `bit_offset`.
@@ -97,7 +97,7 @@ impl<'a> WordMask<'a> {
 }
 
 type FillFn = unsafe fn(*const u8, u32, *mut u8, usize);
-type GatherFn = unsafe fn(*const u8, usize, &lut::PreparedLut, &[u32], *mut u8, bool);
+type GatherFn = unsafe fn(*const u8, usize, &lut::PreparedLut, &[u32], *mut u8, bool, bool);
 
 /// Type-erased element fill and batch gather callbacks invoked once per RLE run
 /// or per 48–256-key bit-packed batch.
@@ -107,6 +107,7 @@ struct SelectOps {
     elem_size: usize,
     prepared: lut::PreparedLut,
     prefetch: bool,
+    aligned: bool,
     fill: FillFn,
     gather: GatherFn,
 }
@@ -129,10 +130,12 @@ unsafe fn gather_unit_prefetch<U: Copy>(
     indices: &[u32],
     dst: *mut u8,
     prefetch: bool,
+    aligned: bool,
 ) {
     const DIST: usize = 8;
-    // SAFETY: caller guarantees `dict` holds `dict_len` unaligned `U` entries,
-    // every index in `indices` is `< dict_len`, and `dst` holds `indices.len()` writable slots.
+    // SAFETY: caller guarantees `dict` holds `dict_len` unaligned `U` entries
+    // (aligned when `aligned` is true), every index in `indices` is `< dict_len`,
+    // and `dst` holds `indices.len()` writable slots.
     unsafe {
         let base = dict.cast::<U>();
         let out = dst.cast::<U>();
@@ -162,7 +165,7 @@ unsafe fn gather_unit_prefetch<U: Copy>(
         {
             return;
         }
-        super::gather_scalar_unit(base, dict_len, indices, out);
+        super::gather_scalar_unit(base, dict_len, indices, out, aligned);
     }
 }
 
@@ -182,6 +185,7 @@ unsafe fn gather_typed<T: Copy>(
     indices: &[u32],
     dst: *mut u8,
     _prefetch: bool,
+    _aligned: bool,
 ) {
     // SAFETY: caller guarantees every index `< dict_len` and `dst` holds aligned writable `T` slots.
     unsafe {
@@ -218,6 +222,7 @@ fn flush_sparse_keys(
             &keys_buf[..n],
             dst.add(*dst_pos * ops.elem_size),
             ops.prefetch,
+            ops.aligned,
         );
     }
     *dst_pos += n;
@@ -359,6 +364,7 @@ fn select_packed(
                         &block[..chunk_rows],
                         dst.add(dst_pos * ops.elem_size),
                         ops.prefetch,
+                        ops.aligned,
                     );
                 }
             } else {
@@ -399,6 +405,7 @@ fn select_packed(
                         &compact_buf[..chunk_sel],
                         dst.add(dst_pos * ops.elem_size),
                         ops.prefetch,
+                        ops.aligned,
                     );
                 }
             }
@@ -543,6 +550,7 @@ unsafe fn select_width_to(
     dict: *const u8,
     dict_len: usize,
     allow_lut: bool,
+    aligned: bool,
     mask: WordMask<'_>,
     dst: *mut u8,
     selected: usize,
@@ -570,6 +578,7 @@ unsafe fn select_width_to(
         elem_size: width,
         prepared,
         prefetch: dict_len.saturating_mul(width) > 128 * 1024,
+        aligned,
         fill,
         gather,
     };
@@ -591,6 +600,7 @@ fn select_fallback_to<T: Copy>(
         elem_size: size_of::<T>(),
         prepared: lut::PreparedLut::none(),
         prefetch: false,
+        aligned: true,
         fill: fill_typed::<T>,
         gather: gather_typed::<T>,
     };
@@ -629,6 +639,7 @@ pub(super) fn select_slice<T: Copy + 'static>(
                 dict.as_ptr().cast::<u8>(),
                 dict.len(),
                 lut::is_lut_primitive::<T>(),
+                is_erased_aligned::<T>(),
                 mask,
                 dst,
                 selected,

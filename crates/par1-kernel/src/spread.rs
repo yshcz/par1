@@ -590,18 +590,21 @@ pub fn spread_in_place<T: Copy + Default + 'static>(
 
     if crate::dict::gather::is_erased_pod::<T>() {
         let default = T::default();
+        let aligned = crate::dict::gather::is_erased_aligned::<T>();
         #[cfg(target_arch = "x86_64")]
-        let use_avx2 = align_of::<T>() >= size_of::<T>() && avx2::applies::<T>();
+        let use_avx2 = aligned && avx2::applies::<T>();
         #[cfg(not(target_arch = "x86_64"))]
         let use_avx2 = false;
         // SAFETY: `is_erased_pod::<T>()` guarantees padding-free layout matching
-        // `size_of::<T>()`, `p` holds `valid` dense values and `len` writable slots.
+        // `size_of::<T>()`, `aligned` reflects `align_of::<T>() >= align_of::<U>()`,
+        // and `p` holds `valid` dense values and `len` writable slots.
         unsafe {
             spread_in_place_width(
                 size_of::<T>(),
                 p.cast::<u8>(),
                 validity,
                 (&raw const default).cast::<u8>(),
+                aligned,
                 use_avx2,
             );
         }
@@ -837,18 +840,19 @@ unsafe fn spread_in_place_u128_sse2(p: *mut u128, validity: &Mask<'_>, default: 
 #[inline(never)]
 #[expect(
     clippy::cast_ptr_alignment,
-    reason = "spread_in_place_unit accesses p exclusively via unaligned reads and writes"
+    reason = "spread_in_place_unit only performs aligned accesses when aligned is true"
 )]
 unsafe fn spread_in_place_width(
     width: usize,
     p: *mut u8,
     validity: &Mask<'_>,
     default: *const u8,
+    aligned: bool,
     use_avx2: bool,
 ) {
     #[cfg(target_arch = "x86_64")]
     if use_avx2 {
-        // SAFETY: caller verified `avx2::applies::<T>()` (AVX2, POPCNT, zero default, width 4 or 8).
+        // SAFETY: caller verified `aligned` and `avx2::applies::<T>()` (AVX2, POPCNT, zero default, width 4 or 8).
         unsafe {
             match width {
                 4 => avx2::in_place4(validity, p.cast()),
@@ -861,41 +865,47 @@ unsafe fn spread_in_place_width(
     let _ = use_avx2;
 
     // SAFETY: caller verified `is_erased_pod`, so `width` is one of the seven
-    // scalar units and `p` / `default` are valid for unaligned accesses.
+    // scalar units and `p` / `default` are valid for unaligned accesses
+    // (and aligned for `U` when `aligned` is true).
     unsafe {
         match width {
-            1 => spread_in_place_unit(p, validity, default.read()),
+            1 => spread_in_place_unit(p, validity, default.read(), true),
             2 => spread_in_place_unit(
                 p.cast::<u16>(),
                 validity,
                 default.cast::<u16>().read_unaligned(),
+                aligned,
             ),
             4 => spread_in_place_unit(
                 p.cast::<u32>(),
                 validity,
                 default.cast::<u32>().read_unaligned(),
+                aligned,
             ),
             8 => spread_in_place_unit(
                 p.cast::<u64>(),
                 validity,
                 default.cast::<u64>().read_unaligned(),
+                aligned,
             ),
             12 => spread_in_place_unit(
                 p.cast::<[u8; 12]>(),
                 validity,
                 default.cast::<[u8; 12]>().read_unaligned(),
+                true,
             ),
             16 => {
                 let d = default.cast::<u128>().read_unaligned();
                 #[cfg(target_arch = "x86_64")]
                 spread_in_place_u128_sse2(p.cast::<u128>(), validity, d);
                 #[cfg(not(target_arch = "x86_64"))]
-                spread_in_place_unit(p.cast::<u128>(), validity, d);
+                spread_in_place_unit(p.cast::<u128>(), validity, d, aligned);
             }
             32 => spread_in_place_unit(
                 p.cast::<[u128; 2]>(),
                 validity,
                 default.cast::<[u128; 2]>().read_unaligned(),
+                aligned,
             ),
             _ => unreachable!("unsupported erased width {width}"),
         }
@@ -903,12 +913,13 @@ unsafe fn spread_in_place_width(
 }
 
 #[inline(never)]
-unsafe fn spread_in_place_unit<U: Copy>(p: *mut U, validity: &Mask<'_>, default: U) {
+unsafe fn spread_in_place_unit<U: Copy>(p: *mut U, validity: &Mask<'_>, default: U, aligned: bool) {
     let valid = validity.valid_count();
     let chunks = chunks(validity);
     let words = chunks.chunk_len();
     // SAFETY: `p` is writable for `validity.len()` unaligned `U` slots, of which
-    // the first `valid` hold initialized dense values.
+    // the first `valid` hold initialized dense values. When `aligned` is true
+    // (or `align_of::<U>() == 1`), `p` is aligned for `U`.
     unsafe {
         let mut k = spread_word_back_scalar(
             chunks.remainder_bits(),
@@ -919,7 +930,8 @@ unsafe fn spread_in_place_unit<U: Copy>(p: *mut U, validity: &Mask<'_>, default:
             default,
         );
         let mut w = words;
-        if align_of::<U>() == 1 || p.is_aligned() {
+        if align_of::<U>() == 1 || aligned {
+            debug_assert!(p.is_aligned());
             while w > 0 && k < 64 * w {
                 w -= 1;
                 k = spread_word_back_unit(chunks.chunk(w), p, 64 * w, k, default);
@@ -1348,5 +1360,69 @@ pub(crate) mod tests {
             let past = bad.len();
             assert!(spread_offsets_in_place(&mut bad, past, &validity).is_err());
         }
+    }
+
+    #[test]
+    fn spread_in_place_under_aligned_erased_types() {
+        use par1_ir::column::{DayTime, Int256, MonthDayNano};
+
+        // 3 full 64-slot words (all-valid, all-null, mixed) plus a partial tail.
+        let mut bits = vec![0u8; 26];
+        bits[0..8].fill(0xff);
+        bits[8..16].fill(0x00);
+        for b in &mut bits[16..24] {
+            *b = 0b1011_0101;
+        }
+        bits[24] = 0b0101_1011;
+        let len = 199usize;
+        let validity = Mask::new(&bits, 0, len).unwrap();
+        let valid: Vec<bool> = (0..len)
+            .map(|i| (bits[i / 8] >> (i % 8)) & 1 != 0)
+            .collect();
+        let dense_len = validity.valid_count();
+
+        fn check<T: Copy + Default + PartialEq + std::fmt::Debug + 'static>(
+            validity: &Mask<'_>,
+            valid: &[bool],
+            dense_len: usize,
+            make: impl Fn(usize) -> T,
+        ) {
+            let dense: Vec<T> = (0..dense_len).map(&make).collect();
+            let expected = model(&dense, valid);
+            // Try several start offsets and capacities to exercise both aligned
+            // and unaligned runtime addresses of under-aligned allocations.
+            for extra_cap in 0..4usize {
+                let mut buf = Vec::with_capacity(1 + validity.len() + extra_cap);
+                buf.push(make(999));
+                buf.extend_from_slice(&dense);
+                spread_in_place(&mut buf, 1, validity).unwrap();
+                assert_eq!(buf[0], make(999));
+                assert_eq!(&buf[1..], expected.as_slice());
+            }
+        }
+
+        check(&validity, &valid, dense_len, |i| [i as u8, (i >> 8) as u8]);
+        check(&validity, &valid, dense_len, |i| (i as u32).to_le_bytes());
+        check(&validity, &valid, dense_len, |i| (i as u64).to_le_bytes());
+        check(&validity, &valid, dense_len, |i| (i as u128).to_le_bytes());
+        check(&validity, &valid, dense_len, |i| {
+            let mut b = [0u8; 32];
+            b[..16].copy_from_slice(&(i as u128).to_le_bytes());
+            b[16..].copy_from_slice(&((i as u128) ^ 0xA55A).to_le_bytes());
+            b
+        });
+        check(&validity, &valid, dense_len, |i| DayTime {
+            days: i as i32,
+            milliseconds: (i * 11) as i32,
+        });
+        check(&validity, &valid, dense_len, |i| MonthDayNano {
+            months: i as i32,
+            days: (i * 5) as i32,
+            nanoseconds: (i as i64) * 100,
+        });
+        check(&validity, &valid, dense_len, |i| Int256 {
+            low: i as u128,
+            high: -(i as i128),
+        });
     }
 }
