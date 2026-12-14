@@ -214,7 +214,8 @@ fn is_plain(header: &DataHeader) -> bool {
     header.encoding.known() == Some(Encoding::PLAIN)
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn eof_fixed(pos: usize, count: usize, width: usize, total: usize) -> ParquetError {
     ParquetError::EOF(format!(
         "{count} PLAIN values of {width} bytes at offset {pos} exceed {total}-byte page"
@@ -260,90 +261,277 @@ impl<T> FixedSink<T> {
     }
 }
 
-/// Evaluates `count` (`<= CHUNK_ROWS`) contiguous non-null values from `raw`
-/// (`raw.len() == count * S::PHYS_WIDTH`) into `words`, optionally compacting
-/// surviving lanes straight into `sink` (with mask `sel_words` intersected if
-/// present).
-#[inline]
-fn eval_dense_chunk<S: PlainFixedSpec>(
-    raw: &[u8],
-    count: usize,
-    pred: Option<PrimPred<'_, S::Out>>,
-    tmp: &mut [S::Out; CHUNK_ROWS],
-    words: &mut [u64; 4],
-) -> bool {
-    let n_words = count.div_ceil(64);
-    let zero_copy_aligned = S::NATIVE_LE
-        && cfg!(target_endian = "little")
-        && (raw.as_ptr() as usize).is_multiple_of(align_of::<S::Out>());
+/// Object-safe per-chunk primitive evaluator so the page, extent, and
+/// validity-deposit drivers compile once instead of once per [`PlainFixedSpec`].
+trait FixedEval {
+    fn phys_width(&self) -> usize;
+    fn is_selecting(&self) -> bool;
 
-    if let Some(p) = pred {
-        if zero_copy_aligned {
-            // SAFETY: `S::NATIVE_LE` guarantees `size_of::<S::Out>() == S::PHYS_WIDTH`,
-            // `raw` is aligned to `align_of::<S::Out>()` and has `count * S::PHYS_WIDTH`
-            // bytes, and `S::Out` is a primitive with no invalid bit patterns.
-            let slice = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<S::Out>(), count) };
-            S::Out::match_words_into(slice, p, &mut words[..n_words]);
-            return true;
+    /// Evaluates `count` (`<= CHUNK_ROWS`) contiguous non-null values from `raw`
+    /// (`raw.len() == count * phys_width()`) into `words`. Returns `true` when
+    /// `raw` can be compacted zero-copy without reading the internal buffer.
+    fn eval_dense_chunk(&mut self, raw: &[u8], count: usize, words: &mut [u64; 4]) -> bool;
+
+    /// Compacts `hits > 0` values matched by `words` from either `raw`
+    /// (`used_zero_copy == true`) or the internal chunk buffer.
+    fn emit_dense_chunk(
+        &mut self,
+        raw: &[u8],
+        count: usize,
+        used_zero_copy: bool,
+        words: &[u64],
+        hits: usize,
+    );
+
+    /// Scalar-probes a sparse (`pop <= 8`) 64-row mask word `sel_w`, returning
+    /// `(hit_w, hits)` and pushing surviving values when selecting.
+    fn probe_sparse_word(&mut self, raw: &[u8], sel_w: u64) -> (u64, usize);
+
+    /// Emits `hits > 0` surviving rows for one 64-row word of a mixed-null chunk.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mixed-null word compaction parameters from evaluated chunk"
+    )]
+    fn emit_mixed_word(
+        &mut self,
+        raw: &[u8],
+        valid_count: usize,
+        used_zero_copy: bool,
+        dense_pos: usize,
+        w_len: usize,
+        ones: usize,
+        v_w: u64,
+        hit_w: u64,
+    );
+
+    fn push_nulls(&mut self, count: usize);
+    fn finish_selected(&mut self, expected_len: usize) -> Result<IrColumn>;
+    fn finish_empty(&mut self) -> Result<IrColumn>;
+}
+
+struct TypedFixedEval<'p, S: PlainFixedSpec> {
+    pred: Option<PrimPred<'p, S::Out>>,
+    sink: Option<FixedSink<S::Out>>,
+    tmp: [S::Out; CHUNK_ROWS],
+}
+
+impl<'p, S: PlainFixedSpec> TypedFixedEval<'p, S> {
+    fn new(pred: Option<PrimPred<'p, S::Out>>, select: bool) -> Self {
+        Self {
+            pred,
+            sink: select.then(FixedSink::<S::Out>::new),
+            tmp: [S::Out::default(); CHUNK_ROWS],
         }
-        S::decode_chunk(raw, &mut tmp[..count]);
-        S::Out::match_words_into(&tmp[..count], p, &mut words[..n_words]);
-        false
-    } else {
-        for (i, w) in words[..n_words].iter_mut().enumerate() {
-            let rem = count - i * 64;
-            *w = if rem >= 64 {
-                u64::MAX
+    }
+}
+
+impl<S: PlainFixedSpec> FixedEval for TypedFixedEval<'_, S> {
+    fn phys_width(&self) -> usize {
+        S::PHYS_WIDTH
+    }
+
+    fn is_selecting(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    fn eval_dense_chunk(&mut self, raw: &[u8], count: usize, words: &mut [u64; 4]) -> bool {
+        let n_words = count.div_ceil(64);
+        let zero_copy_aligned = S::NATIVE_LE
+            && cfg!(target_endian = "little")
+            && (raw.as_ptr() as usize).is_multiple_of(align_of::<S::Out>());
+
+        if let Some(p) = self.pred {
+            if zero_copy_aligned {
+                // SAFETY: `S::NATIVE_LE` guarantees `size_of::<S::Out>() == S::PHYS_WIDTH`,
+                // `raw` is aligned to `align_of::<S::Out>()` and has `count * S::PHYS_WIDTH`
+                // bytes, and `S::Out` is a primitive with no invalid bit patterns.
+                let slice =
+                    unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<S::Out>(), count) };
+                if n_words == 1 {
+                    words[0] = S::Out::match_word(slice, p);
+                } else {
+                    S::Out::match_words_into(slice, p, &mut words[..n_words]);
+                }
+                return true;
+            }
+            S::decode_chunk(raw, &mut self.tmp[..count]);
+            if n_words == 1 {
+                words[0] = S::Out::match_word(&self.tmp[..count], p);
             } else {
-                low_bits(rem as u32)
+                S::Out::match_words_into(&self.tmp[..count], p, &mut words[..n_words]);
+            }
+            false
+        } else {
+            for (i, w) in words[..n_words].iter_mut().enumerate() {
+                let rem = count - i * 64;
+                *w = if rem >= 64 {
+                    u64::MAX
+                } else {
+                    low_bits(rem as u32)
+                };
+            }
+            if !zero_copy_aligned && self.sink.is_some() {
+                S::decode_chunk(raw, &mut self.tmp[..count]);
+            }
+            zero_copy_aligned
+        }
+    }
+
+    fn emit_dense_chunk(
+        &mut self,
+        raw: &[u8],
+        count: usize,
+        used_zero_copy: bool,
+        words: &[u64],
+        hits: usize,
+    ) {
+        let Some(s) = self.sink.as_mut() else {
+            return;
+        };
+        let slice = if used_zero_copy {
+            // SAFETY: `eval_dense_chunk` verified native LE alignment and length.
+            unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<S::Out>(), count) }
+        } else {
+            &self.tmp[..count]
+        };
+        compact_by_mask(slice, words, &mut s.values);
+        s.batch.valid(hits);
+    }
+
+    fn probe_sparse_word(&mut self, raw: &[u8], sel_w: u64) -> (u64, usize) {
+        let mut m = sel_w;
+        let mut hit_w = 0u64;
+        let mut hits = 0usize;
+        let pred = self.pred;
+        while m != 0 {
+            let b = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let off = b * S::PHYS_WIDTH;
+            let v = S::read_one(&raw[off..off + S::PHYS_WIDTH]);
+            let ok = match pred {
+                Some(p) => S::match_scalar(v, p),
+                None => true,
             };
+            if ok {
+                hit_w |= 1u64 << b;
+                hits += 1;
+                if let Some(s) = self.sink.as_mut() {
+                    s.values.push(v);
+                }
+            }
         }
-        if !zero_copy_aligned {
-            S::decode_chunk(raw, &mut tmp[..count]);
+        if let Some(s) = self.sink.as_mut()
+            && hits > 0
+        {
+            s.batch.valid(hits);
         }
-        zero_copy_aligned
+        (hit_w, hits)
+    }
+
+    fn emit_mixed_word(
+        &mut self,
+        raw: &[u8],
+        valid_count: usize,
+        used_zero_copy: bool,
+        dense_pos: usize,
+        w_len: usize,
+        ones: usize,
+        v_w: u64,
+        hit_w: u64,
+    ) {
+        let Some(s) = self.sink.as_mut() else {
+            return;
+        };
+        let dense_slice: &[S::Out] = if used_zero_copy {
+            // SAFETY: `eval_dense_chunk` verified native LE alignment and length.
+            unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<S::Out>(), valid_count) }
+        } else {
+            &self.tmp[..valid_count]
+        };
+        let hits = hit_w.count_ones() as usize;
+        if ones == w_len {
+            compact_by_mask(
+                &dense_slice[dense_pos..dense_pos + w_len],
+                &[hit_w],
+                &mut s.values,
+            );
+            s.batch.valid(hits);
+        } else if (hit_w & v_w) == 0 {
+            s.values.resize(s.values.len() + hits, S::Out::default());
+            s.batch.null(hits);
+        } else {
+            s.values.reserve(hits);
+            let mut m = hit_w;
+            let mut packed_valid = 0u64;
+            let mut out_idx = 0usize;
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if (v_w >> b) & 1 != 0 {
+                    let d_off = (v_w & low_bits(b as u32)).count_ones() as usize;
+                    s.values.push(dense_slice[dense_pos + d_off]);
+                    packed_valid |= 1u64 << out_idx;
+                } else {
+                    s.values.push(S::Out::default());
+                }
+                out_idx += 1;
+            }
+            s.batch.append_word(packed_valid, hits);
+        }
+    }
+
+    fn push_nulls(&mut self, count: usize) {
+        if let Some(s) = self.sink.as_mut() {
+            s.values.resize(s.values.len() + count, S::Out::default());
+            s.batch.null(count);
+        }
+    }
+
+    fn finish_selected(&mut self, expected_len: usize) -> Result<IrColumn> {
+        let s = self.sink.as_mut().expect("select mode has sink");
+        let (len, nulls) = s.batch.take_ir();
+        debug_assert_eq!(len, expected_len);
+        let values = std::mem::take(&mut s.values);
+        debug_assert_eq!(values.len(), len);
+        S::wrap_column(values, nulls)
+    }
+
+    fn finish_empty(&mut self) -> Result<IrColumn> {
+        S::wrap_column(Vec::new(), None)
     }
 }
 
 /// Evaluates `n` contiguous non-null rows starting at `pos` with no prior
 /// selection mask (`ExtentMask::Full`).
-fn eval_all_non_null<S: PlainFixedSpec>(
+#[inline(never)]
+fn eval_all_non_null(
     data: &[u8],
     mut pos: usize,
     n: usize,
-    pred: Option<PrimPred<'_, S::Out>>,
+    eval: &mut dyn FixedEval,
     out: &mut BitBufferBuilder,
-    mut sink: Option<&mut FixedSink<S::Out>>,
 ) -> Result<usize> {
+    let width = eval.phys_width();
     let total = data.len();
-    let mut tmp = [S::Out::default(); CHUNK_ROWS];
     let mut words = [0u64; 4];
     let mut done = 0usize;
     while done < n {
         let count = (n - done).min(CHUNK_ROWS);
-        let end = checked_end(pos, count, S::PHYS_WIDTH, total)?;
+        let end = checked_end(pos, count, width, total)?;
         let raw = &data[pos..end];
-        let used_zero_copy = eval_dense_chunk::<S>(raw, count, pred, &mut tmp, &mut words);
+        let used_zero_copy = eval.eval_dense_chunk(raw, count, &mut words);
+        let n_words = count.div_ceil(64);
         let mut hits = 0usize;
         let mut rem = count;
-        for &w in &words[..count.div_ceil(64)] {
+        for &w in &words[..n_words] {
             let take = rem.min(64);
             let masked = w & low_bits(take as u32);
             out.append_word(masked, take);
             hits += masked.count_ones() as usize;
             rem -= take;
         }
-        if let Some(s) = sink.as_deref_mut()
-            && hits > 0
-        {
-            let slice = if used_zero_copy {
-                // SAFETY: `eval_dense_chunk` verified native LE alignment and length.
-                unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<S::Out>(), count) }
-            } else {
-                &tmp[..count]
-            };
-            compact_by_mask(slice, &words[..count.div_ceil(64)], &mut s.values);
-            s.batch.valid(hits);
+        if hits > 0 && eval.is_selecting() {
+            eval.emit_dense_chunk(raw, count, used_zero_copy, &words[..n_words], hits);
         }
         pos = end;
         done += count;
@@ -354,90 +542,45 @@ fn eval_all_non_null<S: PlainFixedSpec>(
 /// Evaluates `len` contiguous non-null rows under an active [`MaskSlice`]
 /// starting at `sel_off`, skipping `sel_w == 0` words and scalar-probing
 /// sparse (`pop <= 8`) words.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal fixed-width PLAIN narrowed-mask evaluator"
-)]
-fn eval_selected_non_null<S: PlainFixedSpec>(
+#[inline(never)]
+fn eval_selected_non_null(
     data: &[u8],
     mut pos: usize,
     active: MaskSlice<'_>,
     sel_off: usize,
     len: usize,
-    pred: Option<PrimPred<'_, S::Out>>,
+    eval: &mut dyn FixedEval,
     out: &mut BitBufferBuilder,
-    mut sink: Option<&mut FixedSink<S::Out>>,
 ) -> Result<usize> {
-    let _ = checked_end(pos, len, S::PHYS_WIDTH, data.len())?;
-    let mut tmp = [S::Out::default(); 64];
+    let width = eval.phys_width();
+    let _ = checked_end(pos, len, width, data.len())?;
+    let mut words = [0u64; 4];
     let mut row = 0usize;
     while row < len {
         let (sel_w, raw_w_len) = active.word_at(sel_off + row);
         let w_len = raw_w_len.min(len - row);
         let sel_w = sel_w & low_bits(w_len as u32);
-        let next_pos = pos + w_len * S::PHYS_WIDTH;
+        let next_pos = pos + w_len * width;
         if sel_w == 0 {
             out.append_n(w_len, false);
             pos = next_pos;
             row += w_len;
             continue;
         }
-        let pop = sel_w.count_ones();
-        if pop <= 8 {
-            let mut m = sel_w;
-            let mut hit_w = 0u64;
-            let mut hits = 0usize;
-            while m != 0 {
-                let b = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let off = pos + b * S::PHYS_WIDTH;
-                let v = S::read_one(&data[off..off + S::PHYS_WIDTH]);
-                let ok = match pred {
-                    Some(p) => S::match_scalar(v, p),
-                    None => true,
-                };
-                if ok {
-                    hit_w |= 1u64 << b;
-                    hits += 1;
-                    if let Some(s) = sink.as_deref_mut() {
-                        s.values.push(v);
-                    }
-                }
-            }
+        let raw = &data[pos..next_pos];
+        if sel_w.count_ones() <= 8 {
+            let (hit_w, _) = eval.probe_sparse_word(raw, sel_w);
             out.append_word(hit_w, w_len);
-            if let Some(s) = sink.as_deref_mut()
-                && hits > 0
-            {
-                s.batch.valid(hits);
-            }
             pos = next_pos;
             row += w_len;
             continue;
         }
-
-        let raw = &data[pos..next_pos];
-        let zero_copy_aligned = S::NATIVE_LE
-            && cfg!(target_endian = "little")
-            && (raw.as_ptr() as usize).is_multiple_of(align_of::<S::Out>());
-        let slice: &[S::Out] = if zero_copy_aligned {
-            // SAFETY: native LE, aligned, exact length `w_len`.
-            unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<S::Out>(), w_len) }
-        } else {
-            S::decode_chunk(raw, &mut tmp[..w_len]);
-            &tmp[..w_len]
-        };
-        let cmp_w = match pred {
-            Some(p) => S::Out::match_word(slice, p),
-            None => low_bits(w_len as u32),
-        };
-        let hit_w = cmp_w & sel_w;
+        let used_zero_copy = eval.eval_dense_chunk(raw, w_len, &mut words);
+        let hit_w = words[0] & sel_w;
         out.append_word(hit_w, w_len);
         let hits = hit_w.count_ones() as usize;
-        if let Some(s) = sink.as_deref_mut()
-            && hits > 0
-        {
-            compact_by_mask(slice, &[hit_w], &mut s.values);
-            s.batch.valid(hits);
+        if hits > 0 && eval.is_selecting() {
+            eval.emit_dense_chunk(raw, w_len, used_zero_copy, &[hit_w], hits);
         }
         pos = next_pos;
         row += w_len;
@@ -447,34 +590,28 @@ fn eval_selected_non_null<S: PlainFixedSpec>(
 
 /// Evaluates one nullable chunk of `chunk_rows` (`<= CHUNK_ROWS`) with
 /// pre-decoded `valid_bits` (`0 < nulls < chunk_rows`).
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal nullable fixed-width PLAIN chunk evaluator"
 )]
-fn eval_mixed_null_chunk<S: PlainFixedSpec>(
+fn eval_mixed_null_chunk(
     data: &[u8],
     pos: usize,
     chunk_rows: usize,
     valid_count: usize,
     valid_bits: &[u8],
     active: Option<(MaskSlice<'_>, usize)>,
-    pred: Option<PrimPred<'_, S::Out>>,
     null_allowed: bool,
     fast_bmi2: bool,
-    tmp: &mut [S::Out; CHUNK_ROWS],
     dense_words: &mut [u64; 4],
+    eval: &mut dyn FixedEval,
     out: &mut BitBufferBuilder,
-    mut sink: Option<&mut FixedSink<S::Out>>,
 ) -> Result<usize> {
-    let end = checked_end(pos, valid_count, S::PHYS_WIDTH, data.len())?;
+    let end = checked_end(pos, valid_count, eval.phys_width(), data.len())?;
     let raw = &data[pos..end];
-    let used_zero_copy = eval_dense_chunk::<S>(raw, valid_count, pred, tmp, dense_words);
-    let dense_slice: &[S::Out] = if used_zero_copy {
-        // SAFETY: `eval_dense_chunk` verified native LE alignment and length.
-        unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<S::Out>(), valid_count) }
-    } else {
-        &tmp[..valid_count]
-    };
+    let used_zero_copy = eval.eval_dense_chunk(raw, valid_count, dense_words);
+    let selecting = eval.is_selecting();
 
     let mut dense_pos = 0usize;
     let mut sub = 0usize;
@@ -500,40 +637,17 @@ fn eval_mixed_null_chunk<S: PlainFixedSpec>(
         }
         let hit_w = row_match & sel_w;
         out.append_word(hit_w, w_len);
-        if let Some(s) = sink.as_deref_mut()
-            && hit_w != 0
-        {
-            let hits = hit_w.count_ones() as usize;
-            if ones == w_len {
-                compact_by_mask(
-                    &dense_slice[dense_pos..dense_pos + w_len],
-                    &[hit_w],
-                    &mut s.values,
-                );
-                s.batch.valid(hits);
-            } else if (hit_w & v_w) == 0 {
-                // Every surviving row in this word is null.
-                s.values.resize(s.values.len() + hits, S::Out::default());
-                s.batch.null(hits);
-            } else {
-                s.values.reserve(hits);
-                let mut m = hit_w;
-                let mut packed_valid = 0u64;
-                let mut out_idx = 0usize;
-                while m != 0 {
-                    let b = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    if (v_w >> b) & 1 != 0 {
-                        let d_off = (v_w & low_bits(b as u32)).count_ones() as usize;
-                        s.values.push(dense_slice[dense_pos + d_off]);
-                        packed_valid |= 1u64 << out_idx;
-                    } else {
-                        s.values.push(S::Out::default());
-                    }
-                    out_idx += 1;
-                }
-                s.batch.append_word(packed_valid, hits);
-            }
+        if selecting && hit_w != 0 {
+            eval.emit_mixed_word(
+                raw,
+                valid_count,
+                used_zero_copy,
+                dense_pos,
+                w_len,
+                ones,
+                v_w,
+                hit_w,
+            );
         }
         dense_pos += ones;
         sub += w_len;
@@ -545,40 +659,40 @@ fn eval_mixed_null_chunk<S: PlainFixedSpec>(
 /// Evaluates `demand` rows over `data` starting at `pos`, returning
 /// `(new_pos, deferred_value_skips)` where `deferred_value_skips` counts any
 /// unselected non-page-tail dead tail values left for later deferral.
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal page-slice fixed PLAIN evaluator sharing caller scratch"
 )]
-fn eval_fixed_page_demand<S: PlainFixedSpec>(
+fn eval_fixed_page_demand(
     data: &[u8],
     mut pos: usize,
     demand: PageExtent<'_>,
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
     scratch: &mut BitBufferBuilder,
-    pred: Option<PrimPred<'_, S::Out>>,
     null_allowed: bool,
+    eval: &mut dyn FixedEval,
     out: &mut BitBufferBuilder,
-    mut sink: Option<&mut FixedSink<S::Out>>,
 ) -> Result<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
     let fast_bmi2 = par1_kernel::cpu::has_fast_bmi2();
     #[cfg(not(target_arch = "x86_64"))]
     let fast_bmi2 = false;
 
-    let mut tmp = [S::Out::default(); CHUNK_ROWS];
+    let width = eval.phys_width();
     let mut dense_words = [0u64; 4];
 
     match demand.mask {
         ExtentMask::Full => {
             let k = demand.len;
             if !nullable {
-                pos = eval_all_non_null::<S>(data, pos, k, pred, out, sink)?;
+                pos = eval_all_non_null(data, pos, k, eval, out)?;
                 return Ok((pos, 0));
             }
             let leading = levels.skip_max_runs(k)?;
             if leading > 0 {
-                pos = eval_all_non_null::<S>(data, pos, leading, pred, out, sink.as_deref_mut())?;
+                pos = eval_all_non_null(data, pos, leading, eval, out)?;
             }
             let mut rem = k - leading;
             while rem > 0 {
@@ -587,36 +701,25 @@ fn eval_fixed_page_demand<S: PlainFixedSpec>(
                 let nulls = levels.decode_validity(chunk_rows, scratch)?;
                 let valid_count = chunk_rows - nulls;
                 if nulls == 0 {
-                    pos = eval_all_non_null::<S>(
-                        data,
-                        pos,
-                        chunk_rows,
-                        pred,
-                        out,
-                        sink.as_deref_mut(),
-                    )?;
+                    pos = eval_all_non_null(data, pos, chunk_rows, eval, out)?;
                 } else if valid_count == 0 {
                     out.append_n(chunk_rows, null_allowed);
-                    if null_allowed && let Some(s) = sink.as_deref_mut() {
-                        s.values
-                            .resize(s.values.len() + chunk_rows, S::Out::default());
-                        s.batch.null(chunk_rows);
+                    if null_allowed {
+                        eval.push_nulls(chunk_rows);
                     }
                 } else {
-                    pos = eval_mixed_null_chunk::<S>(
+                    pos = eval_mixed_null_chunk(
                         data,
                         pos,
                         chunk_rows,
                         valid_count,
                         scratch.as_slice(),
                         None,
-                        pred,
                         null_allowed,
                         fast_bmi2,
-                        &mut tmp,
                         &mut dense_words,
+                        eval,
                         out,
-                        sink.as_deref_mut(),
                     )?;
                 }
                 rem -= chunk_rows;
@@ -626,15 +729,14 @@ fn eval_fixed_page_demand<S: PlainFixedSpec>(
         ExtentMask::Masked { active, dead_tail } => {
             let eval_rows = active.len();
             if !nullable {
-                pos =
-                    eval_selected_non_null::<S>(data, pos, active, 0, eval_rows, pred, out, sink)?;
+                pos = eval_selected_non_null(data, pos, active, 0, eval_rows, eval, out)?;
             } else {
                 let mut row = 0usize;
                 while row < eval_rows {
                     let chunk_rows = (eval_rows - row).min(CHUNK_ROWS);
                     if !active.any_in(row, chunk_rows) {
                         let skip_dense = levels.count_max(chunk_rows)?;
-                        pos = checked_end(pos, skip_dense, S::PHYS_WIDTH, data.len())?;
+                        pos = checked_end(pos, skip_dense, width, data.len())?;
                         out.append_n(chunk_rows, false);
                         row += chunk_rows;
                         continue;
@@ -643,16 +745,8 @@ fn eval_fixed_page_demand<S: PlainFixedSpec>(
                     let nulls = levels.decode_validity(chunk_rows, scratch)?;
                     let valid_count = chunk_rows - nulls;
                     if nulls == 0 {
-                        pos = eval_selected_non_null::<S>(
-                            data,
-                            pos,
-                            active,
-                            row,
-                            chunk_rows,
-                            pred,
-                            out,
-                            sink.as_deref_mut(),
-                        )?;
+                        pos =
+                            eval_selected_non_null(data, pos, active, row, chunk_rows, eval, out)?;
                     } else if valid_count == 0 {
                         let mut sub = 0usize;
                         while sub < chunk_rows {
@@ -662,11 +756,8 @@ fn eval_fixed_page_demand<S: PlainFixedSpec>(
                             if null_allowed {
                                 out.append_word(sel_w, w_len);
                                 let hits = sel_w.count_ones() as usize;
-                                if hits > 0
-                                    && let Some(s) = sink.as_deref_mut()
-                                {
-                                    s.values.resize(s.values.len() + hits, S::Out::default());
-                                    s.batch.null(hits);
+                                if hits > 0 {
+                                    eval.push_nulls(hits);
                                 }
                             } else {
                                 out.append_n(w_len, false);
@@ -674,20 +765,18 @@ fn eval_fixed_page_demand<S: PlainFixedSpec>(
                             sub += w_len;
                         }
                     } else {
-                        pos = eval_mixed_null_chunk::<S>(
+                        pos = eval_mixed_null_chunk(
                             data,
                             pos,
                             chunk_rows,
                             valid_count,
                             scratch.as_slice(),
                             Some((active, row)),
-                            pred,
                             null_allowed,
                             fast_bmi2,
-                            &mut tmp,
                             &mut dense_words,
+                            eval,
                             out,
-                            sink.as_deref_mut(),
                         )?;
                     }
                     row += chunk_rows;
@@ -723,52 +812,59 @@ impl FlatLeaf {
         null_allowed: bool,
         mode: FilterMode,
     ) -> Result<FilterStep> {
+        let select = mode == FilterMode::Select;
         match (kind, pred) {
             (PlainFixedKind::I32, TypedPred::Int32(p) | TypedPred::Decimal32(p)) => {
-                self.filter_fixed_typed::<SpecI32>(sel, ord_pred_to_prim(p), null_allowed, mode)
+                let mut ev = TypedFixedEval::<SpecI32>::new(ord_pred_to_prim(p), select);
+                self.filter_fixed_erased(sel, null_allowed, &mut ev)
             }
             (PlainFixedKind::U32, TypedPred::UInt32(p)) => {
-                self.filter_fixed_typed::<SpecU32>(sel, ord_pred_to_prim(p), null_allowed, mode)
+                let mut ev = TypedFixedEval::<SpecU32>::new(ord_pred_to_prim(p), select);
+                self.filter_fixed_erased(sel, null_allowed, &mut ev)
             }
             (PlainFixedKind::I64, TypedPred::Int64(p) | TypedPred::Decimal64(p)) => {
-                self.filter_fixed_typed::<SpecI64>(sel, ord_pred_to_prim(p), null_allowed, mode)
+                let mut ev = TypedFixedEval::<SpecI64>::new(ord_pred_to_prim(p), select);
+                self.filter_fixed_erased(sel, null_allowed, &mut ev)
             }
             (PlainFixedKind::U64, TypedPred::UInt64(p)) => {
-                self.filter_fixed_typed::<SpecU64>(sel, ord_pred_to_prim(p), null_allowed, mode)
+                let mut ev = TypedFixedEval::<SpecU64>::new(ord_pred_to_prim(p), select);
+                self.filter_fixed_erased(sel, null_allowed, &mut ev)
             }
-            (PlainFixedKind::F32, TypedPred::Float32(p)) => self.filter_fixed_typed::<SpecF32>(
-                sel,
-                Some(float_pred_to_prim(p)),
-                null_allowed,
-                mode,
-            ),
-            (PlainFixedKind::F64, TypedPred::Float64(p)) => self.filter_fixed_typed::<SpecF64>(
-                sel,
-                Some(float_pred_to_prim(p)),
-                null_allowed,
-                mode,
-            ),
-            (PlainFixedKind::I32ToI16, TypedPred::Int16(p)) => self
-                .filter_fixed_typed::<SpecI32ToI16>(sel, ord_pred_to_prim(p), null_allowed, mode),
-            (PlainFixedKind::I32ToU16, TypedPred::UInt16(p)) => self
-                .filter_fixed_typed::<SpecI32ToU16>(sel, ord_pred_to_prim(p), null_allowed, mode),
+            (PlainFixedKind::F32, TypedPred::Float32(p)) => {
+                let mut ev = TypedFixedEval::<SpecF32>::new(Some(float_pred_to_prim(p)), select);
+                self.filter_fixed_erased(sel, null_allowed, &mut ev)
+            }
+            (PlainFixedKind::F64, TypedPred::Float64(p)) => {
+                let mut ev = TypedFixedEval::<SpecF64>::new(Some(float_pred_to_prim(p)), select);
+                self.filter_fixed_erased(sel, null_allowed, &mut ev)
+            }
+            (PlainFixedKind::I32ToI16, TypedPred::Int16(p)) => {
+                let mut ev = TypedFixedEval::<SpecI32ToI16>::new(ord_pred_to_prim(p), select);
+                self.filter_fixed_erased(sel, null_allowed, &mut ev)
+            }
+            (PlainFixedKind::I32ToU16, TypedPred::UInt16(p)) => {
+                let mut ev = TypedFixedEval::<SpecI32ToU16>::new(ord_pred_to_prim(p), select);
+                self.filter_fixed_erased(sel, null_allowed, &mut ev)
+            }
             (PlainFixedKind::I32ToI8, TypedPred::Int8(p)) => {
-                self.filter_fixed_typed::<SpecI32ToI8>(sel, ord_pred_to_prim(p), null_allowed, mode)
+                let mut ev = TypedFixedEval::<SpecI32ToI8>::new(ord_pred_to_prim(p), select);
+                self.filter_fixed_erased(sel, null_allowed, &mut ev)
             }
             (PlainFixedKind::I32ToU8, TypedPred::UInt8(p)) => {
-                self.filter_fixed_typed::<SpecI32ToU8>(sel, ord_pred_to_prim(p), null_allowed, mode)
+                let mut ev = TypedFixedEval::<SpecI32ToU8>::new(ord_pred_to_prim(p), select);
+                self.filter_fixed_erased(sel, null_allowed, &mut ev)
             }
             _ => Ok(FilterStep::Fallback),
         }
     }
 
-    fn eval_loaded_fixed_page<S: PlainFixedSpec>(
+    #[inline(never)]
+    fn eval_loaded_fixed_page(
         &mut self,
         demand: PageExtent<'_>,
-        pred: Option<PrimPred<'_, S::Out>>,
         null_allowed: bool,
+        eval: &mut dyn FixedEval,
         out: &mut BitBufferBuilder,
-        sink: Option<&mut FixedSink<S::Out>>,
     ) -> Result<bool> {
         let k = demand.len;
         {
@@ -790,19 +886,18 @@ impl FlatLeaf {
                 return Ok(false);
             };
             if deferred_in > 0 {
-                *pos = checked_end(*pos, deferred_in, S::PHYS_WIDTH, data.len())?;
+                *pos = checked_end(*pos, deferred_in, eval.phys_width(), data.len())?;
             }
-            let (new_pos, deferred_out) = eval_fixed_page_demand::<S>(
+            let (new_pos, deferred_out) = eval_fixed_page_demand(
                 data,
                 *pos,
                 demand,
                 *max_def > 0,
                 &mut decoders.levels,
                 scratch,
-                pred,
                 null_allowed,
+                eval,
                 out,
-                sink,
             )?;
             *pos = new_pos;
             data_page.deferred_value_skips += deferred_out;
@@ -812,12 +907,12 @@ impl FlatLeaf {
         Ok(true)
     }
 
-    fn filter_fixed_typed<S: PlainFixedSpec>(
+    #[inline(never)]
+    fn filter_fixed_erased(
         &mut self,
         sel: &WindowSelection,
-        pred: Option<PrimPred<'_, S::Out>>,
         null_allowed: bool,
-        mode: FilterMode,
+        eval: &mut dyn FixedEval,
     ) -> Result<FilterStep> {
         debug_assert_eq!(self.batch.len(), 0, "no read in progress");
         let n = sel
@@ -826,7 +921,7 @@ impl FlatLeaf {
         if n == 0 {
             return Ok(FilterStep::Fallback);
         }
-        let select = mode == FilterMode::Select;
+        let select = eval.is_selecting();
         if sel.is_empty() {
             let skipped = self.skip_rows_deferred(n)?;
             if skipped == 0 {
@@ -836,7 +931,7 @@ impl FlatLeaf {
             out.append_n(skipped, false);
             let mask = out.finish_bitmap();
             if select {
-                let values = S::wrap_column(Vec::new(), None)?;
+                let values = eval.finish_empty()?;
                 return Ok(FilterStep::Selected { mask, values });
             }
             return Ok(FilterStep::Consumed(mask));
@@ -844,7 +939,6 @@ impl FlatLeaf {
 
         let sel_mask = sel.as_mask_slice().map(|m| m.subslice(0, n));
         let mut out = BitBufferBuilder::new(n);
-        let mut sink = select.then(FixedSink::<S::Out>::new);
         let mut done = 0usize;
 
         while done < n {
@@ -935,13 +1029,7 @@ impl FlatLeaf {
                 continue;
             }
 
-            if !self.eval_loaded_fixed_page::<S>(
-                demand,
-                pred,
-                null_allowed,
-                &mut out,
-                sink.as_mut(),
-            )? {
+            if !self.eval_loaded_fixed_page(demand, null_allowed, eval, &mut out)? {
                 break;
             }
             done += k;
@@ -954,15 +1042,11 @@ impl FlatLeaf {
         }
         let mask = out.finish_bitmap();
         debug_assert_eq!(mask.len(), done);
-        match sink {
-            Some(mut s) => {
-                let (len, nulls) = s.batch.take_ir();
-                debug_assert_eq!(len, mask.count_set());
-                debug_assert_eq!(s.values.len(), len);
-                let values = S::wrap_column(s.values, nulls)?;
-                Ok(FilterStep::Selected { mask, values })
-            }
-            None => Ok(FilterStep::Consumed(mask)),
+        if select {
+            let values = eval.finish_selected(mask.count_set())?;
+            Ok(FilterStep::Selected { mask, values })
+        } else {
+            Ok(FilterStep::Consumed(mask))
         }
     }
 }
