@@ -1,5 +1,5 @@
 use par1_format::schema::PrimitiveType;
-use par1_format::types::Type as Physical;
+use par1_format::types::PhysicalType as Physical;
 use par1_ir::schema::{DataType, LossyTarget, TimeUnit};
 
 use super::primitive;

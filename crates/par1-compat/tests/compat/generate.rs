@@ -14,7 +14,8 @@ use par1_format::metadata::{
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
 use par1_format::types::{
-    BoundaryOrder, ColumnOrder, CompressionCodec, Encoding, EncodingMask, PageType, SortOrder, Type,
+    BoundaryOrder, ColumnOrder, CompressionCodec, Encoding, EncodingMask, PageType, PhysicalType,
+    SortOrder,
 };
 use parquet::basic as pq;
 use parquet::schema::types as pqt;
@@ -260,29 +261,29 @@ fn random_node(rng: &mut Rng, templates: &[Leaf], depth: usize, counter: &mut us
 
 /// A PLAIN-encoded value of type `t`; never a NaN, so that `parquet`'s
 /// typed values compare equal.
-pub fn random_value(rng: &mut Rng, t: Type, type_length: i32) -> Vec<u8> {
+pub fn random_value(rng: &mut Rng, t: PhysicalType, type_length: i32) -> Vec<u8> {
     match t {
-        Type::BOOLEAN => vec![u8::from(rng.chance(50))],
-        Type::INT32 => rng.bytes(4),
-        Type::INT64 => rng.bytes(8),
-        Type::FLOAT => loop {
+        PhysicalType::BOOLEAN => vec![u8::from(rng.chance(50))],
+        PhysicalType::INT32 => rng.bytes(4),
+        PhysicalType::INT64 => rng.bytes(8),
+        PhysicalType::FLOAT => loop {
             let b = rng.bytes(4);
             if !f32::from_le_bytes(b[..].try_into().unwrap()).is_nan() {
                 break b;
             }
         },
-        Type::DOUBLE => loop {
+        PhysicalType::DOUBLE => loop {
             let b = rng.bytes(8);
             if !f64::from_le_bytes(b[..].try_into().unwrap()).is_nan() {
                 break b;
             }
         },
-        Type::INT96 => rng.bytes(12),
-        Type::BYTE_ARRAY => {
+        PhysicalType::INT96 => rng.bytes(12),
+        PhysicalType::BYTE_ARRAY => {
             let len = rng.below(40);
             rng.bytes(len)
         }
-        Type::FIXED_LEN_BYTE_ARRAY => {
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
             let len = if rng.chance(80) {
                 type_length.max(0) as usize
             } else {
@@ -296,7 +297,7 @@ pub fn random_value(rng: &mut Rng, t: Type, type_length: i32) -> Vec<u8> {
 /// Statistics present, partial or inexact, with NaN counts and counts that
 /// do not fit an `i64`. Deprecated statistics are backwards compatible, as
 /// `Statistics::new` makes them.
-pub fn random_stats(rng: &mut Rng, t: Type, type_length: i32) -> Statistics {
+pub fn random_stats(rng: &mut Rng, t: PhysicalType, type_length: i32) -> Statistics {
     let with_min_max = rng.chance(70);
     let min = (with_min_max || rng.chance(10)).then(|| random_value(rng, t, type_length));
     let max = (with_min_max || rng.chance(10)).then(|| random_value(rng, t, type_length));
@@ -372,7 +373,11 @@ pub fn random_chunk(rng: &mut Rng, leaf: &ColumnDescriptor) -> ColumnChunkMetaDa
 
 /// A column index with null pages, NaN counts and histograms, or `None`
 /// when it is made invalid.
-pub fn random_column_index(rng: &mut Rng, t: Type, type_length: i32) -> Option<ColumnIndex> {
+pub fn random_column_index(
+    rng: &mut Rng,
+    t: PhysicalType,
+    type_length: i32,
+) -> Option<ColumnIndex> {
     let mut b = ColumnIndexBuilder::new(t);
     let nan_counts = rng.chance(60);
     let rep_len = rng.chance(40).then(|| 1 + rng.below(4));
@@ -592,7 +597,7 @@ pub fn random_file(rng: &mut Rng) -> File {
 /// NaN counts are kept for `FLOAT`, `DOUBLE` and `FIXED_LEN_BYTE_ARRAY`, the
 /// exactness flags for `BYTE_ARRAY` and `FIXED_LEN_BYTE_ARRAY` only (other
 /// types read a present min or max as exact).
-pub fn statistics_as_read(stats: &Statistics, t: Type) -> Statistics {
+pub fn statistics_as_read(stats: &Statistics, t: PhysicalType) -> Statistics {
     let fit = |v: Option<u64>| v.filter(|&v| i64::try_from(v).is_ok());
     let (min, max) = (stats.min().cloned(), stats.max().cloned());
     let encoding = stats.min_max_encoding();
@@ -612,9 +617,12 @@ pub fn statistics_as_read(stats: &Statistics, t: Type) -> Statistics {
     } else {
         (new_min, new_max)
     };
-    let nan = matches!(t, Type::FLOAT | Type::DOUBLE | Type::FIXED_LEN_BYTE_ARRAY)
-        .then(|| fit(stats.nan_count()))
-        .flatten();
+    let nan = matches!(
+        t,
+        PhysicalType::FLOAT | PhysicalType::DOUBLE | PhysicalType::FIXED_LEN_BYTE_ARRAY
+    )
+    .then(|| fit(stats.nan_count()))
+    .flatten();
     let read = Statistics::new(min, max)
         .with_distinct_count(fit(stats.distinct_count()))
         .with_null_count(fit(stats.null_count()))
@@ -624,7 +632,10 @@ pub fn statistics_as_read(stats: &Statistics, t: Type) -> Statistics {
             MinMaxEncoding::Current
         })
         .with_nan_count(nan);
-    if matches!(t, Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY) {
+    if matches!(
+        t,
+        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
+    ) {
         read.with_min_is_exact(stats.min_is_exact())
             .with_max_is_exact(stats.max_is_exact())
     } else {

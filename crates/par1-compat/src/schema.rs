@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{
-    ColumnDescriptor, ColumnPath, GroupType, PrimitiveType, SchemaDescriptor, Type,
+    ColumnDescriptor, ColumnPath, GroupType, PrimitiveType, SchemaDescriptor, SchemaType,
 };
 use parquet::schema::types as pq;
 
@@ -69,10 +69,10 @@ pub fn group_type_to_parquet(g: &GroupType) -> Result<pq::Type> {
 /// tree the native builders accepted, or for a [`ConvertedType::_Unknown`].
 ///
 /// [`ConvertedType::_Unknown`]: par1_format::types::ConvertedType::_Unknown
-pub fn schema_type_to_parquet(t: &Type) -> Result<pq::Type> {
+pub fn schema_type_to_parquet(t: &SchemaType) -> Result<pq::Type> {
     match t {
-        Type::Primitive(p) => primitive_type_to_parquet(p),
-        Type::Group(g) => group_type_to_parquet(g),
+        SchemaType::Primitive(p) => primitive_type_to_parquet(p),
+        SchemaType::Group(g) => group_type_to_parquet(g),
     }
 }
 
@@ -80,7 +80,7 @@ pub fn schema_type_to_parquet(t: &Type) -> Result<pq::Type> {
 ///
 /// Fails where the native builders reject the node, which they do not for a
 /// tree `parquet`'s builders accepted.
-pub fn schema_type_from_parquet(t: &pq::Type) -> Result<Type> {
+pub fn schema_type_from_parquet(t: &pq::Type) -> Result<SchemaType> {
     let info = t.get_basic_info();
     let logical = info.logical_type_ref().map(logical_type_from_parquet);
     let converted = converted_type_from_parquet(info.converted_type());
@@ -142,7 +142,7 @@ pub fn schema_descriptor_to_parquet(schema: &SchemaDescriptor) -> Result<pq::Sch
 /// Converts a schema descriptor from `parquet`'s: the tree, then the native
 /// descriptor derives the leaves, their levels and paths.
 pub fn schema_descriptor_from_parquet(schema: &pq::SchemaDescriptor) -> Result<SchemaDescriptor> {
-    let Type::Group(root) = schema_type_from_parquet(schema.root_schema())? else {
+    let SchemaType::Group(root) = schema_type_from_parquet(schema.root_schema())? else {
         return Err(ParquetError::general("Root schema must be Group type"));
     };
     SchemaDescriptor::try_new(root)
@@ -163,7 +163,7 @@ pub fn column_path_from_parquet(path: &pq::ColumnPath) -> ColumnPath {
 /// `repeated_ancestor_def_level`, so that it equals the leaf of the schema
 /// converted with [`schema_descriptor_from_parquet`].
 pub fn column_descriptor_from_parquet(column: &pq::ColumnDescriptor) -> Result<ColumnDescriptor> {
-    let Type::Primitive(primitive) = schema_type_from_parquet(column.self_type())? else {
+    let SchemaType::Primitive(primitive) = schema_type_from_parquet(column.self_type())? else {
         return Err(ParquetError::general_fmt(format_args!(
             "Column '{}' must be a primitive type",
             column.name()

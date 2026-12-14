@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::Type as PhysicalType;
+use par1_format::types::PhysicalType;
 use par1_ir::schema::{DataType, Field};
 
 use super::primitive::{

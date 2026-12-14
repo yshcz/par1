@@ -11,7 +11,7 @@ use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkRef;
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{CompressionCodec, Type as PhysicalType};
+use par1_format::types::{CompressionCodec, PhysicalType};
 use par1_ir::column::{ColumnData, DayTime as IrDayTime, Int256, MonthDayNano, Values as Storage};
 use par1_ir::schema::{DataType, IntervalUnit, TimeUnit};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};

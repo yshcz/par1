@@ -14,7 +14,7 @@ use super::fixtures::*;
 use crate::metadata::*;
 use crate::schema::{GroupType, PrimitiveType};
 use crate::test_util::parquet_logical_types;
-use crate::types::{ConvertedType, EdgeInterpolationAlgorithm, LogicalType, Type as PhysicalType};
+use crate::types::{ConvertedType, EdgeInterpolationAlgorithm, LogicalType, PhysicalType};
 
 #[test]
 fn random_files_match_parquet() {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use par1_compat::*;
 use par1_format::metadata::{ColumnChunkMetaData, ColumnChunkRef, ParquetMetaData};
 use par1_format::statistics::{StatValue, Statistics};
-use par1_format::types::{CompressionCodec, Type};
+use par1_format::types::{CompressionCodec, PhysicalType};
 use parquet::bloom_filter::Sbbf as PqSbbf;
 use parquet::file::metadata as pqm;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataOptions, ParquetMetaDataReader};
@@ -161,7 +161,7 @@ fn native_metadata_converts_to_what_parquet_reads() {
 #[test]
 fn statistics_of_every_type_round_trip() {
     let mut rng = Rng(42);
-    for t in Type::VARIANTS.iter().copied() {
+    for t in PhysicalType::VARIANTS.iter().copied() {
         for _ in 0..500 {
             let n = random_stats(&mut rng, t, 7);
             let o = statistics_to_parquet(&n, t).unwrap();
@@ -195,36 +195,36 @@ fn statistics_keep_nan_bit_patterns_and_cut_like_the_reader() {
     let n = Statistics::new(Some(StatValue::from(nan)), Some(StatValue::from(f32::NAN)))
         .with_null_count(Some(3))
         .with_nan_count(Some(5));
-    let o = statistics_to_parquet(&n, Type::FLOAT).unwrap();
+    let o = statistics_to_parquet(&n, PhysicalType::FLOAT).unwrap();
     assert_eq!(o.min_bytes_opt(), Some(&nan.to_le_bytes()[..]));
     assert_eq!(o.nan_count_opt(), Some(5));
     assert_eq!(statistics_from_parquet(&o), n);
 
     // Longer values keep their first bytes, as the footer decoder does.
     let long = Statistics::new(Some(StatValue::new(&[1, 0, 0, 0, 9])), None);
-    let o = statistics_to_parquet(&long, Type::INT32).unwrap();
+    let o = statistics_to_parquet(&long, PhysicalType::INT32).unwrap();
     assert_eq!(o.min_bytes_opt(), Some(&[1, 0, 0, 0][..]));
     let b = Statistics::new(Some(StatValue::new(&[2])), None);
-    let o = statistics_to_parquet(&b, Type::BOOLEAN).unwrap();
+    let o = statistics_to_parquet(&b, PhysicalType::BOOLEAN).unwrap();
     assert_eq!(o.min_bytes_opt(), Some(&[1][..]));
 
     // Shorter ones, and INT96 of another length, are errors.
     let short = Statistics::new(Some(StatValue::new(&[1, 2, 3])), None);
-    assert!(statistics_to_parquet(&short, Type::INT32).is_err());
-    assert!(statistics_to_parquet(&short, Type::DOUBLE).is_err());
-    assert!(statistics_to_parquet(&short, Type::INT96).is_err());
+    assert!(statistics_to_parquet(&short, PhysicalType::INT32).is_err());
+    assert!(statistics_to_parquet(&short, PhysicalType::DOUBLE).is_err());
+    assert!(statistics_to_parquet(&short, PhysicalType::INT96).is_err());
     let empty = Statistics::new(None, Some(StatValue::new(&[])));
-    assert!(statistics_to_parquet(&empty, Type::BOOLEAN).is_err());
-    assert!(statistics_to_parquet(&empty, Type::BYTE_ARRAY).is_ok());
+    assert!(statistics_to_parquet(&empty, PhysicalType::BOOLEAN).is_err());
+    assert!(statistics_to_parquet(&empty, PhysicalType::BYTE_ARRAY).is_ok());
     let int96 = Statistics::new(Some(StatValue::new(&[7; 12])), None);
-    let o = statistics_to_parquet(&int96, Type::INT96).unwrap();
+    let o = statistics_to_parquet(&int96, PhysicalType::INT96).unwrap();
     assert_eq!(o.min_bytes_opt(), Some(&[7; 12][..]));
 
     let mut rng = Rng(7);
     for _ in 0..100 {
-        let v = random_value(&mut rng, Type::INT96, 0);
+        let v = random_value(&mut rng, PhysicalType::INT96, 0);
         let s = Statistics::new(Some(StatValue::new(&v)), None);
-        let o = statistics_to_parquet(&s, Type::INT96).unwrap();
+        let o = statistics_to_parquet(&s, PhysicalType::INT96).unwrap();
         assert_eq!(o.min_bytes_opt(), Some(&v[..]));
     }
 }
@@ -308,7 +308,7 @@ fn column_index_without_null_counts_round_trips() {
 
     let native = column_index_from_parquet(&pq).unwrap();
     assert_eq!(native.null_counts(), None);
-    let back = column_index_to_parquet(&native, Type::INT32).unwrap();
+    let back = column_index_to_parquet(&native, PhysicalType::INT32).unwrap();
     assert!(back.null_counts().is_none());
     assert_eq!(back, pq);
     let mut out = Vec::new();

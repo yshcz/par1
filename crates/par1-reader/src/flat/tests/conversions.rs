@@ -8,7 +8,7 @@ use arrow_array::{Array, ArrayRef};
 use arrow_buffer::IntervalMonthDayNano;
 use arrow_schema::{DataType, IntervalUnit};
 use par1_format::errors::ParquetError;
-use par1_format::types::{CompressionCodec, Encoding, Type as PhysicalType};
+use par1_format::types::{CompressionCodec, Encoding, PhysicalType};
 
 use super::hostile::{
     bytes_section, column, column_of_length, dictionary, int32s, meta, plain_v1, reader, rle_run,

@@ -15,7 +15,7 @@ mod tests;
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::Type as PhysicalType;
+use par1_format::types::PhysicalType;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{ColumnData, Values};
 use par1_ir::schema::{DataType as IrType, Field as IrField};

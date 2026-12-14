@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use par1_compress::snappy_variants;
 use par1_format::metadata::{MetadataOptions, decode_footer};
 use par1_format::page_header::{PageHeaderOptions, PageKind, decode_page_header};
-use par1_format::types::{CompressionCodec, Type as PhysicalType};
+use par1_format::types::{CompressionCodec, PhysicalType};
 
 struct Page {
     body: Vec<u8>,

@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use par1_format::metadata::{ColumnChunkRef, RowGroupMetaData};
 use par1_format::schema::SchemaDescriptor;
-use par1_format::types::{Encoding, PageType, Type as PhysicalType};
+use par1_format::types::{Encoding, PageType, PhysicalType};
 
 use super::FilterMetrics;
 use crate::filter::compile::{FilterPlan, FilterProg, TypedPred};

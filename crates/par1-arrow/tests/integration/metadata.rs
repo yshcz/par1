@@ -19,8 +19,8 @@ use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use par1_arrow::reader::*;
 use par1_format::metadata::{FileMetaData, ParquetMetaData, RowGroupMetaData};
-use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
-use par1_format::types::{Repetition, Type as PhysicalType};
+use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
+use par1_format::types::{PhysicalType, Repetition};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::file::metadata::PageIndexPolicy as TheirPageIndexPolicy;
@@ -404,8 +404,8 @@ fn schema_options_map_to_the_arrow_types() {
         .unwrap();
     let root = GroupType::builder("schema")
         .with_fields(vec![
-            Type::Primitive(Arc::new(leaf)),
-            Type::Primitive(Arc::new(bin)),
+            SchemaType::Primitive(Arc::new(leaf)),
+            SchemaType::Primitive(Arc::new(bin)),
         ])
         .build()
         .unwrap();

@@ -1,7 +1,7 @@
 //! Materialize validated bounds in native column storage.
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::types::Type as PhysicalType;
+use par1_format::types::PhysicalType;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{ColumnData as C, Offsets, Values};
 use par1_ir::schema::{DataType as T, TimeUnit};

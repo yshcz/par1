@@ -12,7 +12,7 @@ use crate::schema::{GroupType, PrimitiveType};
 use crate::statistics::{MinMaxEncoding, StatValue};
 use crate::thrift::ElementType;
 use crate::types::{
-    BoundaryOrder, ConvertedType, LogicalType, Repetition, SortOrder, Type as PhysicalType,
+    BoundaryOrder, ConvertedType, LogicalType, PhysicalType, Repetition, SortOrder,
 };
 
 #[test]

@@ -5,7 +5,7 @@ use par1_format::errors::ParquetError;
 use par1_format::types::{
     BoundaryOrder, BrotliLevel, ColumnOrder, Compression, CompressionCodec, ConvertedType,
     EdgeInterpolationAlgorithm, Encoding, EncodingMask, GzipLevel, LogicalType, PageType,
-    Repetition, SortOrder, TimeUnit, Type, ZstdLevel,
+    PhysicalType, Repetition, SortOrder, TimeUnit, ZstdLevel,
 };
 use parquet::basic as pq;
 use parquet::errors::ParquetError as PqError;
@@ -30,7 +30,7 @@ macro_rules! assert_closed_enum {
 #[test]
 fn closed_enums_convert_by_code() {
     assert_closed_enum!(
-        Type,
+        PhysicalType,
         pq::Type,
         physical_type_to_parquet,
         physical_type_from_parquet

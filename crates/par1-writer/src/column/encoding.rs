@@ -6,7 +6,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{Encoding, Type as PhysicalType};
+use par1_format::types::{Encoding, PhysicalType};
 use par1_kernel::delta::{DeltaInt, DeltaLayout};
 
 use crate::options::WriteOptions;
@@ -167,7 +167,7 @@ impl PageCut {
 mod tests {
     use super::*;
 
-    use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, Type};
+    use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
     use par1_format::types::Repetition;
 
     fn columns() -> SchemaDescriptor {
@@ -189,7 +189,7 @@ mod tests {
                     .with_length((name == "x").then_some(3))
                     .build()
                     .unwrap();
-                Type::from(leaf)
+                SchemaType::from(leaf)
             })
             .collect();
         let message = GroupType::builder("m").with_fields(fields).build().unwrap();

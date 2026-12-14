@@ -92,7 +92,7 @@ closed_enum!(
     /// These are combined with the encodings to define the stored data; the
     /// converted and logical types describe how to interpret it.
     #[expect(non_camel_case_types, reason = "spec names of the Parquet format")]
-    enum Type {
+    enum PhysicalType {
         /// 1-bit boolean.
         BOOLEAN = 0,
         /// 32-bit signed integer.
@@ -961,13 +961,13 @@ impl ColumnOrder {
     pub fn column_order_for_type(
         logical_type: Option<&LogicalType>,
         converted_type: Option<ConvertedType>,
-        physical_type: Type,
+        physical_type: PhysicalType,
     ) -> Self {
         if logical_type == Some(&LogicalType::Float16)
-            || matches!(physical_type, Type::FLOAT | Type::DOUBLE)
+            || matches!(physical_type, PhysicalType::FLOAT | PhysicalType::DOUBLE)
         {
             Self::IEEE_754_TOTAL_ORDER
-        } else if physical_type == Type::INT96 {
+        } else if physical_type == PhysicalType::INT96 {
             Self::INT96_TIMESTAMP_ORDER
         } else {
             Self::TYPE_DEFINED_ORDER(Self::sort_order_for_type(
@@ -984,7 +984,7 @@ impl ColumnOrder {
     pub fn sort_order_for_type(
         logical_type: Option<&LogicalType>,
         converted_type: Option<ConvertedType>,
-        physical_type: Type,
+        physical_type: PhysicalType,
         is_type_defined: bool,
     ) -> SortOrder {
         let Some(logical_type) = logical_type else {
@@ -1040,7 +1040,7 @@ display_as_debug!(ColumnOrder);
 /// The sort order of a column without a logical type.
 fn converted_sort_order(
     converted_type: Option<ConvertedType>,
-    physical_type: Type,
+    physical_type: PhysicalType,
     is_type_defined: bool,
 ) -> SortOrder {
     match converted_type {
@@ -1077,18 +1077,20 @@ fn converted_sort_order(
 }
 
 /// The sort order of a column without a logical or converted type.
-fn physical_sort_order(physical_type: Type, is_type_defined: bool) -> SortOrder {
+fn physical_sort_order(physical_type: PhysicalType, is_type_defined: bool) -> SortOrder {
     match physical_type {
-        Type::BOOLEAN | Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY => SortOrder::UNSIGNED,
-        Type::INT32 | Type::INT64 => SortOrder::SIGNED,
-        Type::INT96 => {
+        PhysicalType::BOOLEAN | PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+            SortOrder::UNSIGNED
+        }
+        PhysicalType::INT32 | PhysicalType::INT64 => SortOrder::SIGNED,
+        PhysicalType::INT96 => {
             if is_type_defined {
                 SortOrder::UNDEFINED
             } else {
                 SortOrder::INT96_TIMESTAMP
             }
         }
-        Type::FLOAT | Type::DOUBLE => {
+        PhysicalType::FLOAT | PhysicalType::DOUBLE => {
             if is_type_defined {
                 SortOrder::SIGNED
             } else {
@@ -1127,15 +1129,15 @@ mod tests {
 
     #[test]
     fn closed_enums_agree_with_parquet() {
-        assert_closed_enum!(Type, pq::Type);
+        assert_closed_enum!(PhysicalType, pq::Type);
         assert_closed_enum!(Repetition, pq::Repetition);
         assert_closed_enum!(Encoding, pq::Encoding);
         assert_closed_enum!(CompressionCodec, pq::CompressionCodec);
         assert_closed_enum!(PageType, pq::PageType);
         assert_closed_enum!(BoundaryOrder, pq::BoundaryOrder);
         assert_eq!(
-            Type::try_from(8).unwrap_err().to_string(),
-            "Parquet error: Unexpected Type 8"
+            PhysicalType::try_from(8).unwrap_err().to_string(),
+            "Parquet error: Unexpected PhysicalType 8"
         );
     }
 
@@ -1392,7 +1394,7 @@ mod tests {
             ColumnOrder::sort_order_for_type(
                 None,
                 Some(ConvertedType::_Unknown(30)),
-                Type::INT32,
+                PhysicalType::INT32,
                 true
             ),
             SortOrder::UNDEFINED

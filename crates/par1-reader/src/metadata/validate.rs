@@ -12,7 +12,7 @@ use std::ops::Range;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{ColumnChunkRef, ColumnIndex, FileMetaData, OffsetIndex};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{ColumnOrder, ConvertedType, SortOrder, Type as PhysicalType};
+use par1_format::types::{ColumnOrder, ConvertedType, PhysicalType, SortOrder};
 
 use par1_ir::column::Int256;
 
@@ -420,13 +420,13 @@ mod tests {
     use par1_format::metadata::{
         ColumnIndexBuilder, FileMetaData, OffsetIndex, OffsetIndexBuilder, PageLocation,
     };
-    use par1_format::schema::{SchemaDescriptor, Type as SchemaType};
-    use par1_format::types::{ColumnOrder, LogicalType, Repetition, SortOrder, Type};
+    use par1_format::schema::{SchemaDescriptor, SchemaType};
+    use par1_format::types::{ColumnOrder, LogicalType, PhysicalType, Repetition, SortOrder};
 
     use super::*;
 
     fn single_col_meta(
-        physical: Type,
+        physical: PhysicalType,
         logical: Option<LogicalType>,
         len: Option<i32>,
         orders: Option<Vec<ColumnOrder>>,
@@ -515,12 +515,12 @@ mod tests {
 
         // 1) null_pages[i] == true with null_counts[i] == 0 contradicts row_count == 5.
         let int_meta = single_col_meta(
-            Type::INT32,
+            PhysicalType::INT32,
             None,
             None,
             Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)]),
         );
-        let mut cib_contradict = ColumnIndexBuilder::new(Type::INT32);
+        let mut cib_contradict = ColumnIndexBuilder::new(PhysicalType::INT32);
         cib_contradict.append(true, &[], &[], Some(0), None);
         cib_contradict.append(
             false,
@@ -540,7 +540,7 @@ mod tests {
 
         // 1b) Non-repeated null page with 0 < null_count < row_count is also contradictory,
         //     whereas null_count == row_count (5) is valid.
-        let mut cib_partial_null = ColumnIndexBuilder::new(Type::INT32);
+        let mut cib_partial_null = ColumnIndexBuilder::new(PhysicalType::INT32);
         cib_partial_null.append(true, &[], &[], Some(2), None);
         cib_partial_null.append(
             false,
@@ -556,7 +556,7 @@ mod tests {
             0,
             int_meta.schema_descr().column(0)
         ));
-        let mut cib_exact_null = ColumnIndexBuilder::new(Type::INT32);
+        let mut cib_exact_null = ColumnIndexBuilder::new(PhysicalType::INT32);
         cib_exact_null.append(true, &[], &[], Some(5), None);
         cib_exact_null.append(
             false,
@@ -574,7 +574,7 @@ mod tests {
         ));
 
         // 2) Inverted min > max rejected.
-        let mut cib_inv = ColumnIndexBuilder::new(Type::INT32);
+        let mut cib_inv = ColumnIndexBuilder::new(PhysicalType::INT32);
         cib_inv.append(
             false,
             &10i32.to_le_bytes(),
@@ -599,12 +599,12 @@ mod tests {
 
         // 3) FLBA wrong width on non-null page rejected, while empty BYTE_ARRAY b"" on non-null page is valid!
         let flba_meta = single_col_meta(
-            Type::FIXED_LEN_BYTE_ARRAY,
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
             None,
             Some(4),
             Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)]),
         );
-        let mut cib_flba = ColumnIndexBuilder::new(Type::FIXED_LEN_BYTE_ARRAY);
+        let mut cib_flba = ColumnIndexBuilder::new(PhysicalType::FIXED_LEN_BYTE_ARRAY);
         cib_flba.append(false, b"abc", b"abcd", Some(0), None);
         cib_flba.append(true, b"", b"", Some(5), None);
         assert!(!validate_column_index(
@@ -616,12 +616,12 @@ mod tests {
         ));
 
         let ba_meta = single_col_meta(
-            Type::BYTE_ARRAY,
+            PhysicalType::BYTE_ARRAY,
             Some(LogicalType::String),
             None,
             Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)]),
         );
-        let mut cib_ba = ColumnIndexBuilder::new(Type::BYTE_ARRAY);
+        let mut cib_ba = ColumnIndexBuilder::new(PhysicalType::BYTE_ARRAY);
         cib_ba.append(false, b"", b"z", Some(0), None);
         cib_ba.append(true, b"", b"", Some(5), None);
         assert!(validate_column_index(
@@ -634,19 +634,19 @@ mod tests {
 
         // 4) Float NaN pollution rejected under TYPE_DEFINED_ORDER, accepted under IEEE_754_TOTAL_ORDER.
         let f_td_meta = single_col_meta(
-            Type::FLOAT,
+            PhysicalType::FLOAT,
             None,
             None,
             Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)]),
         );
         let f_ieee_meta = single_col_meta(
-            Type::FLOAT,
+            PhysicalType::FLOAT,
             None,
             None,
             Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
         );
         let neg_nan = f32::from_bits(0xffc0_0000);
-        let mut cib_nan = ColumnIndexBuilder::new(Type::FLOAT);
+        let mut cib_nan = ColumnIndexBuilder::new(PhysicalType::FLOAT);
         cib_nan.append(
             false,
             &neg_nan.to_le_bytes(),

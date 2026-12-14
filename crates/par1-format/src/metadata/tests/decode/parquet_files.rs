@@ -19,7 +19,7 @@ use crate::metadata::tests::fixtures::{
 };
 use crate::metadata::*;
 use crate::schema::ColumnDescriptor;
-use crate::types::Type as PhysicalType;
+use crate::types::PhysicalType;
 
 fn arrow_schema() -> Arc<Schema> {
     let entries = Field::new(

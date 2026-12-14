@@ -3,7 +3,7 @@
 
 use std::cmp::Ordering;
 
-use crate::types::Type;
+use crate::types::PhysicalType;
 
 /// The application and version that a `created_by` string names, parsed as
 /// Arrow C++'s `ApplicationVersion` (and parquet-java's `VersionParser`)
@@ -147,9 +147,11 @@ impl WriterVersion {
     /// be trusted also depends on its sort order: old writers compared
     /// every type as signed (PARQUET-686), which a reader checks
     /// separately, for any writer.
-    pub fn writes_corrupt_binary_min_max(&self, physical_type: Type) -> bool {
-        matches!(physical_type, Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY)
-            && self.corrupt_binary_min_max
+    pub fn writes_corrupt_binary_min_max(&self, physical_type: PhysicalType) -> bool {
+        matches!(
+            physical_type,
+            PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
+        ) && self.corrupt_binary_min_max
     }
 }
 
@@ -822,7 +824,7 @@ mod tests {
             (Some("imapla version 1.6.0 (build abcd)"), false),
         ] {
             let v = WriterVersion::of(created_by);
-            for t in [Type::BYTE_ARRAY, Type::FIXED_LEN_BYTE_ARRAY] {
+            for t in [PhysicalType::BYTE_ARRAY, PhysicalType::FIXED_LEN_BYTE_ARRAY] {
                 assert_eq!(
                     v.writes_corrupt_binary_min_max(t),
                     corrupt,
@@ -830,12 +832,12 @@ mod tests {
                 );
             }
             for t in [
-                Type::BOOLEAN,
-                Type::INT32,
-                Type::INT64,
-                Type::INT96,
-                Type::FLOAT,
-                Type::DOUBLE,
+                PhysicalType::BOOLEAN,
+                PhysicalType::INT32,
+                PhysicalType::INT64,
+                PhysicalType::INT96,
+                PhysicalType::FLOAT,
+                PhysicalType::DOUBLE,
             ] {
                 assert!(!v.writes_corrupt_binary_min_max(t), "{created_by:?} {t:?}");
             }

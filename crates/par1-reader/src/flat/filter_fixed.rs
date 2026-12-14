@@ -14,7 +14,7 @@
 //!   via [`PageExtent`], and defer trailing skips.
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::types::{Encoding, Type as PhysicalType};
+use par1_format::types::{Encoding, PhysicalType};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{ColumnData, IrColumn, IrNulls, Scalar, Values as Storage};
 use par1_ir::schema::{DataType, TimeUnit};

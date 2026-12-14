@@ -17,7 +17,7 @@ use crate::metadata::{ColumnIndex, PageEncodingStats, RowGroupMetaData, SortingC
 use crate::schema::{ColumnDescriptor, SchemaDescriptor};
 use crate::statistics::{MinMaxEncoding, StatValue, Statistics, fixed_width};
 use crate::thrift::{Decoder, ElementType, FieldType, ThriftError};
-use crate::types::{CompressionCodec, Encoding, EncodingMask, PageType, Type};
+use crate::types::{CompressionCodec, Encoding, EncodingMask, PageType, PhysicalType};
 
 /// Wire mask and expected bytes for a 7-byte `PageEncodingStats` struct
 /// (`0x15 <u7> 0x15 <u7> 0x15 <u7> 0x00`) inside an 8-byte little-endian load.
@@ -28,7 +28,7 @@ const PES_COMPACT_TAG: u64 = 0x0000_0015_0015_0015;
 /// across row groups to avoid repeated `Arc` pointer chasing on wide schemas.
 #[derive(Clone, Copy)]
 struct LeafSpec {
-    physical: Type,
+    physical: PhysicalType,
     max_rep: i16,
     max_def: i16,
 }
@@ -1095,7 +1095,7 @@ pub(super) fn fit_histograms(index: &mut ColumnIndex, leaf: &ColumnDescriptor) {
 #[inline(always)]
 #[expect(clippy::too_many_arguments)]
 fn build_statistics(
-    t: Type,
+    t: PhysicalType,
     max_old: Option<&[u8]>,
     min_old: Option<&[u8]>,
     max_new: Option<&[u8]>,
@@ -1148,7 +1148,7 @@ fn read_statistics_fast_into(
     pools: &mut RowGroupPools,
     index: usize,
     total_cols: usize,
-    t: Type,
+    t: PhysicalType,
 ) -> Option<()> {
     let (mut max_old, mut min_old, mut max_new, mut min_new) = (None, None, None, None);
     let (mut null_count, mut distinct_count, mut nan_count) = (None, None, None);
@@ -1240,7 +1240,7 @@ fn read_statistics_fast_into(
 
 #[cold]
 #[inline(never)]
-fn read_statistics(r: &mut Decoder<'_>, t: Type) -> DecodeResult<Statistics> {
+fn read_statistics(r: &mut Decoder<'_>, t: PhysicalType) -> DecodeResult<Statistics> {
     let (mut max_old, mut min_old, mut max_new, mut min_new) = (None, None, None, None);
     let (mut null_count, mut distinct_count, mut nan_count) = (None, None, None);
     let (mut max_exact, mut min_exact) = (None, None);
@@ -1283,15 +1283,15 @@ mod tests {
 
     const PAST_ROW_GROUP_FAILURES: &[u64] = &[];
 
-    const ALL_TYPES: &[Type] = &[
-        Type::BOOLEAN,
-        Type::INT32,
-        Type::INT64,
-        Type::INT96,
-        Type::FLOAT,
-        Type::DOUBLE,
-        Type::BYTE_ARRAY,
-        Type::FIXED_LEN_BYTE_ARRAY,
+    const ALL_TYPES: &[PhysicalType] = &[
+        PhysicalType::BOOLEAN,
+        PhysicalType::INT32,
+        PhysicalType::INT64,
+        PhysicalType::INT96,
+        PhysicalType::FLOAT,
+        PhysicalType::DOUBLE,
+        PhysicalType::BYTE_ARRAY,
+        PhysicalType::FIXED_LEN_BYTE_ARRAY,
     ];
 
     fn random_spec(rng: &mut DiffRng) -> LeafSpec {
@@ -1302,7 +1302,7 @@ mod tests {
         }
     }
 
-    fn stat_bytes(rng: &mut DiffRng, physical: Type) -> Vec<u8> {
+    fn stat_bytes(rng: &mut DiffRng, physical: PhysicalType) -> Vec<u8> {
         // Mix exact widths, short/long truncated widths, and values exceeding `INLINE_LEN`
         // so `StatisticsColumn` heap slots and `pools.rollback` are both exercised.
         let len = match rng.below(6) {

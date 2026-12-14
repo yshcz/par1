@@ -9,7 +9,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, StringArray, StringViewArray};
 use arrow_schema::DataType;
 use bytes::Bytes;
-use par1_format::types::{CompressionCodec, Encoding, Type as PhysicalType};
+use par1_format::types::{CompressionCodec, Encoding, PhysicalType};
 use rand::prelude::*;
 
 use super::differential::{arrow_rs_codec, page_bodies, write_arrow_rs};

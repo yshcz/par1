@@ -14,7 +14,7 @@
 use par1_format::errors::Result;
 use par1_format::schema::{ColumnDescriptor, ColumnPath};
 use par1_format::statistics::{StatValue, Statistics};
-use par1_format::types::{Encoding, SortOrder, Type as PhysicalType};
+use par1_format::types::{Encoding, PhysicalType, SortOrder};
 use par1_ir::IrColumn;
 use par1_ir::column::{ColumnData, Int256, Scalar, Values};
 use par1_ir::schema::{DataType, TimeUnit};

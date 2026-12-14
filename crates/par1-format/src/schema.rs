@@ -1,5 +1,5 @@
 //! The schema of a Parquet file: a tree of groups ([`GroupType`]) and
-//! primitive leaves ([`PrimitiveType`]) joined by [`Type`], the descriptor of
+//! primitive leaves ([`PrimitiveType`]) joined by [`SchemaType`], the descriptor of
 //! each leaf column ([`ColumnDescriptor`]), and the descriptor of the whole
 //! schema ([`SchemaDescriptor`]).
 //!
@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use crate::errors::{ParquetError, Result};
 use crate::types::{
-    ColumnOrder, ConvertedType, LogicalType, Repetition, SortOrder, TimeType, TimeUnit,
-    Type as PhysicalType, converted_type_of,
+    ColumnOrder, ConvertedType, LogicalType, PhysicalType, Repetition, SortOrder, TimeType,
+    TimeUnit, converted_type_of,
 };
 
 /// The deepest nesting [`schema_from_elements`] accepts, counting the root.
@@ -140,7 +140,7 @@ pub struct GroupType {
     converted_type: Option<ConvertedType>,
     logical_type: Option<LogicalType>,
     field_id: Option<i32>,
-    fields: Vec<Type>,
+    fields: Vec<SchemaType>,
 }
 
 impl GroupType {
@@ -188,7 +188,7 @@ impl GroupType {
 
     /// Returns the child fields in order.
     #[inline]
-    pub fn fields(&self) -> &[Type] {
+    pub fn fields(&self) -> &[SchemaType] {
         &self.fields
     }
 
@@ -213,32 +213,32 @@ impl GroupType {
 
 /// A node of a schema tree: a primitive leaf or a group of fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Type {
+pub enum SchemaType {
     /// A primitive leaf, shared with its [`ColumnDescriptor`].
     Primitive(Arc<PrimitiveType>),
     /// A group of fields.
     Group(GroupType),
 }
 
-impl From<PrimitiveType> for Type {
+impl From<PrimitiveType> for SchemaType {
     fn from(primitive: PrimitiveType) -> Self {
         Self::Primitive(Arc::new(primitive))
     }
 }
 
-impl From<Arc<PrimitiveType>> for Type {
+impl From<Arc<PrimitiveType>> for SchemaType {
     fn from(primitive: Arc<PrimitiveType>) -> Self {
         Self::Primitive(primitive)
     }
 }
 
-impl From<GroupType> for Type {
+impl From<GroupType> for SchemaType {
     fn from(group: GroupType) -> Self {
         Self::Group(group)
     }
 }
 
-impl Type {
+impl SchemaType {
     /// Creates a builder of a primitive leaf.
     pub fn primitive_builder(name: &str, physical_type: PhysicalType) -> PrimitiveTypeBuilder<'_> {
         PrimitiveType::builder(name, physical_type)
@@ -296,7 +296,7 @@ impl Type {
 
     /// Returns the child fields of a group, or an empty slice for a primitive.
     #[inline]
-    pub fn fields(&self) -> &[Type] {
+    pub fn fields(&self) -> &[SchemaType] {
         match self {
             Self::Group(g) => g.fields(),
             Self::Primitive(_) => &[],
@@ -672,7 +672,7 @@ pub struct GroupTypeBuilder<'a> {
     repetition: Option<Repetition>,
     converted_type: Option<ConvertedType>,
     logical_type: Option<LogicalType>,
-    fields: Vec<Type>,
+    fields: Vec<SchemaType>,
     field_id: Option<i32>,
 }
 
@@ -703,7 +703,7 @@ impl GroupTypeBuilder<'_> {
     }
 
     /// Sets the fields.
-    pub fn with_fields(self, fields: Vec<Type>) -> Self {
+    pub fn with_fields(self, fields: Vec<SchemaType>) -> Self {
         Self { fields, ..self }
     }
 
@@ -749,7 +749,7 @@ impl GroupTypeBuilder<'_> {
 /// Checks the fields of a FILE group: each is one of the fields its
 /// specification names, OPTIONAL, primitive, of the physical and logical type
 /// it gives.
-fn validate_file_type_fields(name: &str, fields: &[Type]) -> Result<()> {
+fn validate_file_type_fields(name: &str, fields: &[SchemaType]) -> Result<()> {
     const VALID_FIELDS: [(&str, PhysicalType, bool); 6] = [
         ("uri", PhysicalType::BYTE_ARRAY, true),
         ("offset", PhysicalType::INT64, false),
@@ -823,7 +823,7 @@ pub struct SchemaElement<'a> {
 #[derive(Clone, Debug)]
 pub struct SchemaElements<'a> {
     root: Option<&'a GroupType>,
-    stack: Vec<std::slice::Iter<'a, Type>>,
+    stack: Vec<std::slice::Iter<'a, SchemaType>>,
 }
 
 impl<'a> Iterator for SchemaElements<'a> {
@@ -840,7 +840,7 @@ impl<'a> Iterator for SchemaElements<'a> {
                 self.stack.pop();
                 continue;
             };
-            if let Type::Group(group) = node {
+            if let SchemaType::Group(group) = node {
                 self.stack.push(group.fields().iter());
             }
             return Some(node.schema_element());
@@ -852,7 +852,7 @@ impl<'a> Iterator for SchemaElements<'a> {
 struct PendingGroup<'a> {
     element: SchemaElement<'a>,
     remaining: usize,
-    fields: Vec<Type>,
+    fields: Vec<SchemaType>,
 }
 
 impl PendingGroup<'_> {
@@ -877,7 +877,7 @@ impl PendingGroup<'_> {
 }
 
 /// Builds a node without fields: a primitive, or an empty group.
-fn leaf_from_element(mut element: SchemaElement<'_>) -> Result<Type> {
+fn leaf_from_element(mut element: SchemaElement<'_>) -> Result<SchemaType> {
     let Some(repetition) = element.repetition else {
         return Err(general(
             "Repetition level must be defined for a primitive type".to_string(),
@@ -1103,7 +1103,7 @@ pub fn schema_from_elements(elements: Vec<SchemaElement<'_>>) -> Result<GroupTyp
                 }
                 return Ok(group);
             }
-            node = Type::Group(group);
+            node = SchemaType::Group(group);
         }
     }
     Err(general(format!(
@@ -1422,7 +1422,7 @@ struct LeafBuilder<'a> {
 }
 
 impl<'a> LeafBuilder<'a> {
-    fn visit(&mut self, node: &'a Type, mut levels: Levels) -> Result<()> {
+    fn visit(&mut self, node: &'a SchemaType, mut levels: Levels) -> Result<()> {
         let overflow = || {
             general(format!(
                 "Schema levels exceed {} at '{}'",
@@ -1449,7 +1449,7 @@ impl<'a> LeafBuilder<'a> {
             }
         }
         match node {
-            Type::Primitive(primitive) => {
+            SchemaType::Primitive(primitive) => {
                 let path = if self.path.is_empty() {
                     vec![primitive.name().to_string()]
                 } else {
@@ -1466,7 +1466,7 @@ impl<'a> LeafBuilder<'a> {
                     path: ColumnPath::new(path),
                 }));
             }
-            Type::Group(group) => {
+            SchemaType::Group(group) => {
                 self.path.push(node.name());
                 for field in group.fields() {
                     self.visit(field, levels)?;
@@ -1494,7 +1494,7 @@ mod tests {
     }
 
     /// Builds the native tree of a `parquet` tree through the builders.
-    pub(crate) fn native_from_parquet(t: &pqs::Type) -> Type {
+    pub(crate) fn native_from_parquet(t: &pqs::Type) -> SchemaType {
         let info = t.get_basic_info();
         let logical = info.logical_type_ref().map(logical_from_parquet);
         let converted = converted_from_parquet(info.converted_type());
@@ -1534,13 +1534,13 @@ mod tests {
 
     pub(crate) fn native_root_from_parquet(t: &pqs::Type) -> GroupType {
         match native_from_parquet(t) {
-            Type::Group(g) => g,
-            Type::Primitive(_) => panic!("expected group root"),
+            SchemaType::Group(g) => g,
+            SchemaType::Primitive(_) => panic!("expected group root"),
         }
     }
 
     /// Asserts that a native node has the annotations of a `parquet` node.
-    fn assert_same_node(n: &Type, o: &pqs::Type) {
+    fn assert_same_node(n: &SchemaType, o: &pqs::Type) {
         let oi = o.get_basic_info();
         assert_eq!(n.name(), oi.name());
         assert_eq!(
@@ -1611,7 +1611,7 @@ mod tests {
                 oc.logical_type_ref().map(logical_from_parquet).as_ref()
             );
             assert_eq!(nc.sort_order().to_string(), oc.sort_order().to_string());
-            assert_same_node(&Type::from(nc.primitive().clone()), oc.self_type());
+            assert_same_node(&SchemaType::from(nc.primitive().clone()), oc.self_type());
         }
     }
 
@@ -1937,7 +1937,7 @@ mod tests {
                             .build();
                         match (n, o) {
                             (Ok(n), Ok(o)) => {
-                                assert_same_node(&Type::from(n), &o);
+                                assert_same_node(&SchemaType::from(n), &o);
                                 built += 1;
                             }
                             (Err(_), Err(_)) => {}
@@ -1960,7 +1960,7 @@ mod tests {
 
     #[test]
     fn group_builder_agrees_with_parquet() {
-        let file_fields = |fields: Vec<pqs::Type>| -> (Vec<Type>, Vec<pqs::TypePtr>) {
+        let file_fields = |fields: Vec<pqs::Type>| -> (Vec<SchemaType>, Vec<pqs::TypePtr>) {
             let n = fields.iter().map(native_from_parquet).collect();
             (n, fields.into_iter().map(Arc::new).collect())
         };
@@ -2037,7 +2037,7 @@ mod tests {
                     .with_fields(o_fields.clone())
                     .build();
                 match (n, o) {
-                    (Ok(n), Ok(o)) => assert_same_node(&Type::from(n), &o),
+                    (Ok(n), Ok(o)) => assert_same_node(&SchemaType::from(n), &o),
                     (Err(n), Err(o)) => assert_eq!(n.to_string(), o.to_string()),
                     (n, o) => panic!("{n:?} vs {o:?}"),
                 }
@@ -2307,15 +2307,15 @@ mod tests {
 
     #[test]
     fn descriptor_rejects_invalid_trees() {
-        let a: Type = leaf("a", PhysicalType::INT32).build().unwrap().into();
-        let nested_root: Type = GroupType::builder("inner").build().unwrap().into();
+        let a: SchemaType = leaf("a", PhysicalType::INT32).build().unwrap().into();
+        let nested_root: SchemaType = GroupType::builder("inner").build().unwrap().into();
         let root = GroupType::builder("r")
             .with_fields(vec![a, nested_root])
             .build()
             .unwrap();
         assert!(SchemaDescriptor::try_new(root).is_err());
 
-        let mut node: Type = leaf("x", PhysicalType::INT32).build().unwrap().into();
+        let mut node: SchemaType = leaf("x", PhysicalType::INT32).build().unwrap().into();
         for _ in 0..i16::MAX {
             node = GroupType::builder("g")
                 .with_repetition(Repetition::OPTIONAL)

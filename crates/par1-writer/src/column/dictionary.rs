@@ -9,7 +9,7 @@
 
 use par1_format::errors::Result;
 use par1_format::schema::{ColumnDescriptor, ColumnPath};
-use par1_format::types::{Encoding, Type as PhysicalType};
+use par1_format::types::{Encoding, PhysicalType};
 
 use super::encoding::fallback_encoding;
 use super::values::{Decision, Step, page_row_limit};

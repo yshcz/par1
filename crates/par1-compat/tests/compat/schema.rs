@@ -177,7 +177,7 @@ fn every_annotation_round_trips() {
 
 #[test]
 fn unknown_converted_types_do_not_convert() {
-    let leaf = PrimitiveType::builder("x", par1_format::types::Type::INT32)
+    let leaf = PrimitiveType::builder("x", par1_format::types::PhysicalType::INT32)
         .with_converted_type(ConvertedType::_Unknown(50))
         .build();
     // The native builder may reject an unknown code; if it accepts it,

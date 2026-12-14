@@ -9,37 +9,37 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::{
     BoundaryOrder, BrotliLevel, ColumnOrder, Compression, CompressionCodec, ConvertedType,
     EdgeInterpolationAlgorithm, Encoding, EncodingMask, GzipLevel, LogicalType, PageType,
-    Repetition, SortOrder, TimeUnit, Type, ZstdLevel,
+    PhysicalType, Repetition, SortOrder, TimeUnit, ZstdLevel,
 };
 use parquet::basic as pq;
 
 use crate::errors::error_from_parquet;
 
 /// Converts a physical type to `parquet`'s.
-pub fn physical_type_to_parquet(t: Type) -> pq::Type {
+pub fn physical_type_to_parquet(t: PhysicalType) -> pq::Type {
     match t {
-        Type::BOOLEAN => pq::Type::BOOLEAN,
-        Type::INT32 => pq::Type::INT32,
-        Type::INT64 => pq::Type::INT64,
-        Type::INT96 => pq::Type::INT96,
-        Type::FLOAT => pq::Type::FLOAT,
-        Type::DOUBLE => pq::Type::DOUBLE,
-        Type::BYTE_ARRAY => pq::Type::BYTE_ARRAY,
-        Type::FIXED_LEN_BYTE_ARRAY => pq::Type::FIXED_LEN_BYTE_ARRAY,
+        PhysicalType::BOOLEAN => pq::Type::BOOLEAN,
+        PhysicalType::INT32 => pq::Type::INT32,
+        PhysicalType::INT64 => pq::Type::INT64,
+        PhysicalType::INT96 => pq::Type::INT96,
+        PhysicalType::FLOAT => pq::Type::FLOAT,
+        PhysicalType::DOUBLE => pq::Type::DOUBLE,
+        PhysicalType::BYTE_ARRAY => pq::Type::BYTE_ARRAY,
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => pq::Type::FIXED_LEN_BYTE_ARRAY,
     }
 }
 
 /// Converts a physical type from `parquet`'s.
-pub fn physical_type_from_parquet(t: pq::Type) -> Type {
+pub fn physical_type_from_parquet(t: pq::Type) -> PhysicalType {
     match t {
-        pq::Type::BOOLEAN => Type::BOOLEAN,
-        pq::Type::INT32 => Type::INT32,
-        pq::Type::INT64 => Type::INT64,
-        pq::Type::INT96 => Type::INT96,
-        pq::Type::FLOAT => Type::FLOAT,
-        pq::Type::DOUBLE => Type::DOUBLE,
-        pq::Type::BYTE_ARRAY => Type::BYTE_ARRAY,
-        pq::Type::FIXED_LEN_BYTE_ARRAY => Type::FIXED_LEN_BYTE_ARRAY,
+        pq::Type::BOOLEAN => PhysicalType::BOOLEAN,
+        pq::Type::INT32 => PhysicalType::INT32,
+        pq::Type::INT64 => PhysicalType::INT64,
+        pq::Type::INT96 => PhysicalType::INT96,
+        pq::Type::FLOAT => PhysicalType::FLOAT,
+        pq::Type::DOUBLE => PhysicalType::DOUBLE,
+        pq::Type::BYTE_ARRAY => PhysicalType::BYTE_ARRAY,
+        pq::Type::FIXED_LEN_BYTE_ARRAY => PhysicalType::FIXED_LEN_BYTE_ARRAY,
     }
 }
 

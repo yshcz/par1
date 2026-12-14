@@ -13,7 +13,7 @@ use crate::metadata::{
 use crate::schema::ColumnDescriptor;
 use crate::statistics::{cut_to_width, fixed_width};
 use crate::thrift::{Decoder, ElementType, FieldType, ThriftError};
-use crate::types::{BoundaryOrder, Type};
+use crate::types::{BoundaryOrder, PhysicalType};
 
 /// `PageLocation`: three integers and a stop.
 const MIN_PAGE_LOCATION_LEN: usize = 3 * 2 + 1;
@@ -25,7 +25,7 @@ const MIN_PAGE_LOCATION_LEN: usize = 3 * 2 + 1;
 /// `BOOLEAN` to 0 or 1); those of null pages are ignored.
 /// Errors if a value is shorter than its type, the page lists differ in
 /// length, or a level histogram list is not a multiple of the pages.
-pub fn decode_column_index(buf: &[u8], physical_type: Type) -> Result<ColumnIndex> {
+pub fn decode_column_index(buf: &[u8], physical_type: PhysicalType) -> Result<ColumnIndex> {
     column_index(&mut Decoder::new(buf), physical_type)
         .map_err(|e| e.into_parquet(format_args!("Column index")))
 }
@@ -185,18 +185,24 @@ impl Values {
     fn read_for_column(
         r: &mut Decoder<'_>,
         null_pages: Option<(&[u64], usize)>,
-        t: Type,
+        t: PhysicalType,
     ) -> DecodeResult<(Self, bool)> {
         let len = r.list_header()?.expect(ElementType::Binary)?;
         let Some((bits, _)) = null_pages.filter(|&(_, n)| n == len) else {
             return Ok((Self::read_raw(r, len)?, false));
         };
         let values = match t {
-            Type::BOOLEAN => Self::read_fixed::<1, true>(r, len, bits)?,
-            Type::INT32 | Type::FLOAT => Self::read_fixed::<4, false>(r, len, bits)?,
-            Type::INT64 | Type::DOUBLE => Self::read_fixed::<8, false>(r, len, bits)?,
-            Type::INT96 => Self::read_fixed::<12, false>(r, len, bits)?,
-            Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY => Self::read_varlen(r, len, bits)?,
+            PhysicalType::BOOLEAN => Self::read_fixed::<1, true>(r, len, bits)?,
+            PhysicalType::INT32 | PhysicalType::FLOAT => {
+                Self::read_fixed::<4, false>(r, len, bits)?
+            }
+            PhysicalType::INT64 | PhysicalType::DOUBLE => {
+                Self::read_fixed::<8, false>(r, len, bits)?
+            }
+            PhysicalType::INT96 => Self::read_fixed::<12, false>(r, len, bits)?,
+            PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+                Self::read_varlen(r, len, bits)?
+            }
         };
         Ok((values, true))
     }
@@ -212,9 +218,9 @@ impl Values {
     /// Cuts the values of non-null pages with [`cut_to_width`] and empties
     /// those of null pages, unless they are already so.
     #[cold]
-    fn normalize(self, is_null: impl Fn(usize) -> bool, t: Type) -> DecodeResult<Self> {
+    fn normalize(self, is_null: impl Fn(usize) -> bool, t: PhysicalType) -> DecodeResult<Self> {
         let width = fixed_width(t);
-        let is_bool = t == Type::BOOLEAN;
+        let is_bool = t == PhysicalType::BOOLEAN;
         let normal = (0..self.len()).all(|i| {
             let v = self.get(i);
             if is_null(i) {
@@ -261,7 +267,7 @@ fn read_null_pages(r: &mut Decoder<'_>) -> DecodeResult<(usize, Vec<u64>)> {
     Ok((num_pages, null_pages))
 }
 
-fn column_index(r: &mut Decoder<'_>, t: Type) -> DecodeResult<ColumnIndex> {
+fn column_index(r: &mut Decoder<'_>, t: PhysicalType) -> DecodeResult<ColumnIndex> {
     const REQUIRED: [&str; 4] = [
         "ColumnIndex.null_pages",
         "ColumnIndex.min_values",

@@ -6,7 +6,7 @@
 //! and on no other module of this crate.
 
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{ConvertedType, LogicalType, Type as PhysicalType};
+use par1_format::types::{ConvertedType, LogicalType, PhysicalType};
 use std::cmp::Ordering;
 
 /// IEEE 754 binary16 bits, with numeric comparison for predicates and

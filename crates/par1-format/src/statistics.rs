@@ -11,7 +11,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 
-use crate::types::Type;
+use crate::types::PhysicalType;
 
 /// The longest value a [`StatValue`] stores without allocating.
 pub const INLINE_LEN: usize = 16;
@@ -70,18 +70,18 @@ impl StatValue {
     /// buffer and partially overwriting it (which stalls store-to-load
     /// forwarding on x86_64).
     #[inline(always)]
-    pub(crate) fn from_typed(v: &[u8], t: Type) -> Option<Self> {
+    pub(crate) fn from_typed(v: &[u8], t: PhysicalType) -> Option<Self> {
         let (len, word) = match t {
-            Type::BOOLEAN => (1u8, u128::from(u8::from(*v.first()? != 0))),
-            Type::INT32 | Type::FLOAT => {
+            PhysicalType::BOOLEAN => (1u8, u128::from(u8::from(*v.first()? != 0))),
+            PhysicalType::INT32 | PhysicalType::FLOAT => {
                 let head: &[u8; 4] = v.first_chunk()?;
                 (4u8, u128::from(u32::from_le_bytes(*head)))
             }
-            Type::INT64 | Type::DOUBLE => {
+            PhysicalType::INT64 | PhysicalType::DOUBLE => {
                 let head: &[u8; 8] = v.first_chunk()?;
                 (8u8, u128::from(u64::from_le_bytes(*head)))
             }
-            Type::INT96 => {
+            PhysicalType::INT96 => {
                 let head: &[u8; 12] = v.first_chunk()?;
                 let lo = u64::from_le_bytes([
                     head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
@@ -89,7 +89,9 @@ impl StatValue {
                 let hi = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
                 (12u8, u128::from(lo) | (u128::from(hi) << 64))
             }
-            Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY => return Some(Self::new(v)),
+            PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+                return Some(Self::new(v));
+            }
         };
         Some(Self(Repr::Inline {
             len,
@@ -199,13 +201,13 @@ stat_value_from_number!(i32, i64, u32, u64, f32, f64);
 
 /// The width of the PLAIN values of a fixed-width type.
 #[inline(always)]
-pub(crate) const fn fixed_width(t: Type) -> Option<usize> {
+pub(crate) const fn fixed_width(t: PhysicalType) -> Option<usize> {
     match t {
-        Type::BOOLEAN => Some(1),
-        Type::INT32 | Type::FLOAT => Some(4),
-        Type::INT64 | Type::DOUBLE => Some(8),
-        Type::INT96 => Some(12),
-        Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY => None,
+        PhysicalType::BOOLEAN => Some(1),
+        PhysicalType::INT32 | PhysicalType::FLOAT => Some(4),
+        PhysicalType::INT64 | PhysicalType::DOUBLE => Some(8),
+        PhysicalType::INT96 => Some(12),
+        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => None,
     }
 }
 
@@ -213,14 +215,14 @@ pub(crate) const fn fixed_width(t: Type) -> Option<usize> {
 /// fixed-width type (0 or 1 for `BOOLEAN`), returning `None` if shorter than
 /// the width.
 #[inline(always)]
-pub(crate) fn cut_to_width(v: &[u8], t: Type) -> Option<&[u8]> {
+pub(crate) fn cut_to_width(v: &[u8], t: PhysicalType) -> Option<&[u8]> {
     let Some(width) = fixed_width(t) else {
         return Some(v);
     };
     let v = v.get(..width)?;
     Some(match t {
-        Type::BOOLEAN if v[0] != 0 => &[1],
-        Type::BOOLEAN => &[0],
+        PhysicalType::BOOLEAN if v[0] != 0 => &[1],
+        PhysicalType::BOOLEAN => &[0],
         _ => v,
     })
 }

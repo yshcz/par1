@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use par1_format::schema::{SchemaDescriptor, Type as SchemaType};
+use par1_format::schema::{SchemaDescriptor, SchemaType};
 use par1_format::types::{
-    ConvertedType, GeometryType, IntType, LogicalType, Repetition, Type as PhysicalType,
+    ConvertedType, GeometryType, IntType, LogicalType, PhysicalType, Repetition,
 };
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{ColumnData as C, Int256, Offsets, Scalar, Values};

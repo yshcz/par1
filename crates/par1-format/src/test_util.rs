@@ -9,7 +9,7 @@ use parquet::column::page::{CompressedPage, Page, PageWriter};
 use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
 
 use crate::types::{
-    ConvertedType, EdgeInterpolationAlgorithm, LogicalType, Repetition, TimeUnit, Type,
+    ConvertedType, EdgeInterpolationAlgorithm, LogicalType, PhysicalType, Repetition, TimeUnit,
 };
 
 /// Converts a `parquet` logical type into the native one.
@@ -58,8 +58,8 @@ pub(crate) fn logical_from_parquet(t: &pq::LogicalType) -> LogicalType {
     }
 }
 
-pub(crate) fn physical_from_parquet(t: pq::Type) -> Type {
-    Type::try_from(t as i32).unwrap()
+pub(crate) fn physical_from_parquet(t: pq::Type) -> PhysicalType {
+    PhysicalType::try_from(t as i32).unwrap()
 }
 
 pub(crate) fn converted_from_parquet(t: pq::ConvertedType) -> Option<ConvertedType> {
