@@ -390,98 +390,183 @@ pub(crate) struct DictSelectCtl<'a, 'l> {
     pub(crate) batch: &'a mut Batch,
 }
 
-/// Appends `words` to `out_mask` and gathers only the matching keys from
-/// `keys` (every key `< dict.len()`) directly into `out`'s spare capacity.
-///
-/// # Safety
-///
-/// Every key in `keys` is below `dict.len()`.
-#[inline]
-unsafe fn gather_matched_chunk<D: DictLookup + ?Sized>(
-    dict: &D,
-    keys: &[u32],
-    words: &[u64],
-    out_mask: &mut BitBufferBuilder,
-    out: &mut Vec<D::Out>,
-    batch: &mut Batch,
-) -> Result<()> {
-    let total_hits = append_mask_words(out_mask, words, keys.len());
-    if total_hits == 0 {
-        return Ok(());
+#[cold]
+#[inline(never)]
+fn dict_stream_eof(count: usize) -> ParquetError {
+    ParquetError::EOF(format!(
+        "dictionary index stream ends before {count} values"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn dict_index_oob(key: u32, dict_len: usize) -> ParquetError {
+    ParquetError::General(format!(
+        "dictionary index {key} out of bounds for dictionary of length {dict_len}"
+    ))
+}
+
+/// Per-chunk dictionary value sink so [`eval_select_dict_dense`] and the
+/// portable/BMI2 mixed-null drivers compile once across all element types.
+trait DictSelectSink {
+    /// # Safety
+    /// `key as usize < dict_len`.
+    unsafe fn push_repeated(&mut self, key: u32, count: usize) -> Result<()>;
+
+    fn push_nulls(&mut self, count: usize) -> Result<()>;
+
+    /// # Safety
+    /// Every key in `keys` is `< dict_len`, and `total_hits` equals the number
+    /// of set bits in the masked low `keys.len()` bits of `words`.
+    unsafe fn gather_matched(
+        &mut self,
+        keys: &[u32],
+        words: &[u64],
+        total_hits: usize,
+    ) -> Result<()>;
+
+    /// # Safety
+    /// Every key in `keys` is `< dict_len`, `keys.len() == v_word.count_ones()`,
+    /// and `total_hits` equals the total emitted rows (matched valid + null).
+    unsafe fn gather_mixed_nullable(
+        &mut self,
+        keys: &[u32],
+        v_word: u64,
+        dense_match: u64,
+        width: usize,
+        total_hits: usize,
+    ) -> Result<u64>;
+}
+
+struct TypedDictSelectSink<'a, D: DictLookup + ?Sized> {
+    dict: &'a D,
+    out: &'a mut Vec<D::Out>,
+}
+
+impl<D: DictLookup + ?Sized> DictSelectSink for TypedDictSelectSink<'_, D> {
+    unsafe fn push_repeated(&mut self, key: u32, count: usize) -> Result<()> {
+        // SAFETY: caller verified `key < dict.len()`.
+        let v = unsafe { self.dict.get_unchecked(key) };
+        reserve(self.out, count)?;
+        self.out.resize(self.out.len() + count, v);
+        Ok(())
     }
-    reserve(out, total_hits)?;
-    let start = out.len();
-    let dst = &mut out.spare_capacity_mut()[..total_hits];
-    let mut dst_pos = 0usize;
-    let mut base = 0usize;
-    let mut rem = keys.len();
-    for &raw_w in words {
-        let take = rem.min(64);
-        let full = low_bits(take as u32);
-        let w = raw_w & full;
-        if w == full {
-            for &k in &keys[base..base + take] {
-                // SAFETY: every key `< dict.len()` and `dst_pos < total_hits`.
-                unsafe {
-                    dst.get_unchecked_mut(dst_pos).write(dict.get_unchecked(k));
+
+    fn push_nulls(&mut self, count: usize) -> Result<()> {
+        reserve(self.out, count)?;
+        self.out.resize(self.out.len() + count, D::Out::default());
+        Ok(())
+    }
+
+    unsafe fn gather_matched(
+        &mut self,
+        keys: &[u32],
+        words: &[u64],
+        total_hits: usize,
+    ) -> Result<()> {
+        reserve(self.out, total_hits)?;
+        let start = self.out.len();
+        let dst = &mut self.out.spare_capacity_mut()[..total_hits];
+        let mut dst_pos = 0usize;
+        let mut base = 0usize;
+        let mut rem = keys.len();
+        for &raw_w in words {
+            let take = rem.min(64);
+            let full = low_bits(take as u32);
+            let w = raw_w & full;
+            if w == full {
+                for &k in &keys[base..base + take] {
+                    // SAFETY: every key `< dict.len()` and `dst_pos < total_hits`.
+                    unsafe {
+                        dst.get_unchecked_mut(dst_pos)
+                            .write(self.dict.get_unchecked(k));
+                    }
+                    dst_pos += 1;
                 }
-                dst_pos += 1;
+            } else {
+                let mut bits = w;
+                while bits != 0 {
+                    let i = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    // SAFETY: `base + i < keys.len()`, key `< dict.len()`, and `dst_pos < total_hits`.
+                    unsafe {
+                        let k = *keys.get_unchecked(base + i);
+                        dst.get_unchecked_mut(dst_pos)
+                            .write(self.dict.get_unchecked(k));
+                    }
+                    dst_pos += 1;
+                }
             }
-        } else {
-            let mut bits = w;
-            while bits != 0 {
-                let i = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                // SAFETY: `base + i < keys.len()`, key `< dict.len()`, and `dst_pos < total_hits`.
-                unsafe {
-                    let k = *keys.get_unchecked(base + i);
-                    dst.get_unchecked_mut(dst_pos).write(dict.get_unchecked(k));
+            base += take;
+            rem -= take;
+        }
+        debug_assert_eq!(dst_pos, total_hits);
+        // SAFETY: every slot in `out.spare_capacity_mut()[..total_hits]` was initialized.
+        unsafe { self.out.set_len(start + total_hits) };
+        Ok(())
+    }
+
+    unsafe fn gather_mixed_nullable(
+        &mut self,
+        keys: &[u32],
+        v_word: u64,
+        dense_match: u64,
+        width: usize,
+        total_hits: usize,
+    ) -> Result<u64> {
+        reserve(self.out, total_hits)?;
+        let mut d_idx = 0usize;
+        let mut valid_out_word = 0u64;
+        let mut out_pos = 0usize;
+        for row in 0..width {
+            if (v_word >> row) & 1 != 0 {
+                if (dense_match >> d_idx) & 1 != 0 {
+                    let k = keys[d_idx];
+                    // SAFETY: caller verified every key `< dict.len()`.
+                    self.out.push(unsafe { self.dict.get_unchecked(k) });
+                    valid_out_word |= 1u64 << out_pos;
+                    out_pos += 1;
                 }
-                dst_pos += 1;
+                d_idx += 1;
+            } else {
+                self.out.push(D::Out::default());
+                out_pos += 1;
             }
         }
-        base += take;
-        rem -= take;
+        debug_assert_eq!(d_idx, keys.len());
+        debug_assert_eq!(out_pos, total_hits);
+        Ok(valid_out_word)
     }
-    debug_assert_eq!(dst_pos, total_hits);
-    // SAFETY: every slot in `out.spare_capacity_mut()[..total_hits]` was initialized.
-    unsafe { out.set_len(start + total_hits) };
-    batch.valid(total_hits);
-    Ok(())
 }
 
 /// Evaluates `count` non-null dictionary indices against `cache` and gathers
-/// only the matching entries from `dict` into `out` and `batch` in one pass.
+/// only the matching entries through `sink` into `batch` in one pass.
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper reusing caller scratch buffers"
 )]
-fn eval_select_dict_dense<D: DictLookup + ?Sized>(
+fn eval_select_dict_dense(
     indices: &mut HybridDecoder<'_>,
-    dict: &D,
+    dict_len: usize,
     count: usize,
     cache: &DictMaskCache,
     scratch_keys: &mut Vec<u32>,
     out_mask: &mut BitBufferBuilder,
-    out: &mut Vec<D::Out>,
+    sink: &mut dyn DictSelectSink,
     batch: &mut Batch,
 ) -> Result<()> {
-    let dict_len = dict.len();
     debug_assert_eq!(cache.dict_len, dict_len);
     let mut left = count;
     let bit_width = indices.bit_width();
     while left > 0 {
         let Some(run) = indices.next_run(left)? else {
-            return Err(ParquetError::EOF(format!(
-                "dictionary index stream ends before {count} values"
-            )));
+            return Err(dict_stream_eof(count));
         };
         match run {
             Run::Rle { value, len } => {
                 if value as usize >= dict_len {
-                    return Err(ParquetError::General(format!(
-                        "dictionary index {value} out of bounds for dictionary of length {dict_len}"
-                    )));
+                    return Err(dict_index_oob(value, dict_len));
                 }
                 let matched = match cache.single_hit {
                     Some(needle) => value == needle,
@@ -491,9 +576,7 @@ fn eval_select_dict_dense<D: DictLookup + ?Sized>(
                 out_mask.append_n(len, matched);
                 if matched {
                     // SAFETY: `value < dict_len` was checked above.
-                    let v = unsafe { dict.get_unchecked(value) };
-                    reserve(out, len)?;
-                    out.resize(out.len() + len, v);
+                    unsafe { sink.push_repeated(value, len)? };
                     batch.valid(len);
                 }
                 left -= len;
@@ -506,36 +589,25 @@ fn eval_select_dict_dense<D: DictLookup + ?Sized>(
                     let max_key =
                         unpack_max_in_stream(bit_width, data, offset + pos, chunk, scratch_keys)?;
                     if max_key as usize >= dict_len {
-                        return Err(ParquetError::General(format!(
-                            "dictionary index {max_key} out of bounds for dictionary of length {dict_len}"
-                        )));
+                        return Err(dict_index_oob(max_key, dict_len));
                     }
                     if cache.match_count == 0 {
                         out_mask.append_n(chunk, false);
                     } else {
                         let mut words = [0u64; DICT_KEY_CHUNK.div_ceil(64)];
                         let n_words = match_key_chunk_words(scratch_keys, cache, &mut words);
-                        if let Some(needle) = cache.single_hit {
-                            let hits = append_mask_words(out_mask, &words[..n_words], chunk);
-                            if hits > 0 {
+                        let hits = append_mask_words(out_mask, &words[..n_words], chunk);
+                        if hits > 0 {
+                            if let Some(needle) = cache.single_hit {
                                 // SAFETY: `needle` was derived from a set bit `< dict_len`.
-                                let v = unsafe { dict.get_unchecked(needle) };
-                                reserve(out, hits)?;
-                                out.resize(out.len() + hits, v);
-                                batch.valid(hits);
+                                unsafe { sink.push_repeated(needle, hits)? };
+                            } else {
+                                // SAFETY: `max_key < dict_len` was checked above.
+                                unsafe {
+                                    sink.gather_matched(scratch_keys, &words[..n_words], hits)?;
+                                }
                             }
-                        } else {
-                            // SAFETY: `max_key < dict_len` was checked above.
-                            unsafe {
-                                gather_matched_chunk(
-                                    dict,
-                                    scratch_keys,
-                                    &words[..n_words],
-                                    out_mask,
-                                    out,
-                                    batch,
-                                )?;
-                            }
+                            batch.valid(hits);
                         }
                     }
                     pos += chunk;
@@ -547,28 +619,23 @@ fn eval_select_dict_dense<D: DictLookup + ?Sized>(
     Ok(())
 }
 
-/// Single-pass dictionary filter + gather driver shared by `Fixed` and `Views`.
-///
-/// Evaluates `ctl.rows` rows against `ctl.cache`, appending the full row-level
-/// predicate bitmap to `ctl.out_mask` and gathering ONLY the surviving values
-/// into `out` and `ctl.batch`.
-pub(super) fn filter_select_dict_rows<D: DictLookup + ?Sized>(
+#[inline(never)]
+fn filter_select_dict_rows_erased(
     indices: &mut HybridDecoder<'_>,
-    dict: &D,
-    out: &mut Vec<D::Out>,
+    dict_len: usize,
+    sink: &mut dyn DictSelectSink,
     ctl: &mut DictSelectCtl<'_, '_>,
 ) -> Result<()> {
-    let dict_len = dict.len();
     debug_assert_eq!(ctl.cache.dict_len, dict_len);
     if !ctl.nullable {
         return eval_select_dict_dense(
             indices,
-            dict,
+            dict_len,
             ctl.rows,
             ctl.cache,
             ctl.scratch_keys,
             ctl.out_mask,
-            out,
+            sink,
             ctl.batch,
         );
     }
@@ -577,12 +644,12 @@ pub(super) fn filter_select_dict_rows<D: DictLookup + ?Sized>(
     if m > 0 {
         eval_select_dict_dense(
             indices,
-            dict,
+            dict_len,
             m,
             ctl.cache,
             ctl.scratch_keys,
             ctl.out_mask,
-            out,
+            sink,
             ctl.batch,
         )?;
     }
@@ -597,20 +664,19 @@ pub(super) fn filter_select_dict_rows<D: DictLookup + ?Sized>(
     if nulls == 0 {
         return eval_select_dict_dense(
             indices,
-            dict,
+            dict_len,
             rem,
             ctl.cache,
             ctl.scratch_keys,
             ctl.out_mask,
-            out,
+            sink,
             ctl.batch,
         );
     }
     if valid == 0 {
         ctl.out_mask.append_n(rem, ctl.cache.passes_null);
         if ctl.cache.passes_null {
-            reserve(out, rem)?;
-            out.resize(out.len() + rem, D::Out::default());
+            sink.push_nulls(rem)?;
             ctl.batch.null(rem);
         }
         return Ok(());
@@ -619,9 +685,32 @@ pub(super) fn filter_select_dict_rows<D: DictLookup + ?Sized>(
     #[cfg(target_arch = "x86_64")]
     if par1_kernel::cpu::has_fast_bmi2() {
         // SAFETY: `has_fast_bmi2()` verified BMI2 support once for this call.
-        return unsafe { eval_select_dict_mixed_bmi2(indices, dict, out, ctl, rem) };
+        return unsafe { eval_select_dict_mixed_bmi2(indices, dict_len, sink, ctl, rem) };
     }
-    eval_select_dict_mixed_with(indices, dict, out, ctl, rem, deposit_dense_to_rows_portable)
+    eval_select_dict_mixed_with(
+        indices,
+        dict_len,
+        sink,
+        ctl,
+        rem,
+        deposit_dense_to_rows_portable,
+    )
+}
+
+/// Single-pass dictionary filter + gather driver shared by `Fixed` and `Views`.
+///
+/// Evaluates `ctl.rows` rows against `ctl.cache`, appending the full row-level
+/// predicate bitmap to `ctl.out_mask` and gathering ONLY the surviving values
+/// into `out` and `ctl.batch`.
+pub(super) fn filter_select_dict_rows<D: DictLookup + ?Sized>(
+    indices: &mut HybridDecoder<'_>,
+    dict: &D,
+    out: &mut Vec<D::Out>,
+    ctl: &mut DictSelectCtl<'_, '_>,
+) -> Result<()> {
+    let dict_len = dict.len();
+    let mut sink = TypedDictSelectSink { dict, out };
+    filter_select_dict_rows_erased(indices, dict_len, &mut sink, ctl)
 }
 
 /// [`eval_select_dict_mixed_with`] with one hardware `pdep` per mixed-null word.
@@ -631,14 +720,14 @@ pub(super) fn filter_select_dict_rows<D: DictLookup + ?Sized>(
 /// BMI2 is available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
-unsafe fn eval_select_dict_mixed_bmi2<D: DictLookup + ?Sized>(
+unsafe fn eval_select_dict_mixed_bmi2(
     indices: &mut HybridDecoder<'_>,
-    dict: &D,
-    out: &mut Vec<D::Out>,
+    dict_len: usize,
+    sink: &mut dyn DictSelectSink,
     ctl: &mut DictSelectCtl<'_, '_>,
     rem: usize,
 ) -> Result<()> {
-    eval_select_dict_mixed_with(indices, dict, out, ctl, rem, |dense_match, v_word| {
+    eval_select_dict_mixed_with(indices, dict_len, sink, ctl, rem, |dense_match, v_word| {
         std::arch::x86_64::_pdep_u64(dense_match, v_word)
     })
 }
@@ -647,15 +736,14 @@ unsafe fn eval_select_dict_mixed_bmi2<D: DictLookup + ?Sized>(
 /// so BMI2 `pdep` inlines directly into its `#[target_feature(enable = "bmi2")]`
 /// caller without per-word feature checks.
 #[inline(always)]
-fn eval_select_dict_mixed_with<D: DictLookup + ?Sized>(
+fn eval_select_dict_mixed_with(
     indices: &mut HybridDecoder<'_>,
-    dict: &D,
-    out: &mut Vec<D::Out>,
+    dict_len: usize,
+    sink: &mut dyn DictSelectSink,
     ctl: &mut DictSelectCtl<'_, '_>,
     rem: usize,
     mut deposit: impl FnMut(u64, u64) -> u64,
 ) -> Result<()> {
-    let dict_len = dict.len();
     let chunks = BitChunks::new(ctl.scratch_validity.as_slice(), 0, rem);
     let words = chunks.iter().map(|w| (w, 64)).chain(std::iter::once((
         chunks.remainder_bits(),
@@ -669,19 +757,18 @@ fn eval_select_dict_mixed_with<D: DictLookup + ?Sized>(
         if ones == width {
             eval_select_dict_dense(
                 indices,
-                dict,
+                dict_len,
                 width,
                 ctl.cache,
                 ctl.scratch_keys,
                 ctl.out_mask,
-                out,
+                sink,
                 ctl.batch,
             )?;
         } else if ones == 0 {
             ctl.out_mask.append_n(width, ctl.cache.passes_null);
             if ctl.cache.passes_null {
-                reserve(out, width)?;
-                out.resize(out.len() + width, D::Out::default());
+                sink.push_nulls(width)?;
                 ctl.batch.null(width);
             }
         } else {
@@ -693,25 +780,11 @@ fn eval_select_dict_mixed_with<D: DictLookup + ?Sized>(
                 ctl.out_mask.append_word(row_match, width);
                 let hits = dense_match.count_ones() as usize;
                 if hits > 0 {
-                    reserve(out, hits)?;
-                    let start = out.len();
-                    let dst = &mut out.spare_capacity_mut()[..hits];
-                    let mut dst_pos = 0usize;
-                    let mut bits = dense_match;
-                    while bits != 0 {
-                        let d = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        // SAFETY: `decode_checked` verified every key `< dict_len`,
-                        // `d < ones == scratch_keys.len()`, and `dst_pos < hits`.
-                        unsafe {
-                            let k = *ctl.scratch_keys.get_unchecked(d);
-                            dst.get_unchecked_mut(dst_pos).write(dict.get_unchecked(k));
-                        }
-                        dst_pos += 1;
+                    // SAFETY: `decode_checked` verified every key `< dict_len`,
+                    // and `dense_match` has zero bits at `>= ones == scratch_keys.len()`.
+                    unsafe {
+                        sink.gather_matched(ctl.scratch_keys, &[dense_match], hits)?;
                     }
-                    debug_assert_eq!(dst_pos, hits);
-                    // SAFETY: `hits` slots were initialized above.
-                    unsafe { out.set_len(start + hits) };
                     ctl.batch.valid(hits);
                 }
             } else {
@@ -719,27 +792,16 @@ fn eval_select_dict_mixed_with<D: DictLookup + ?Sized>(
                 row_match |= null_bits;
                 ctl.out_mask.append_word(row_match, width);
                 let total_hits = row_match.count_ones() as usize;
-                reserve(out, total_hits)?;
-                let mut d_idx = 0usize;
-                let mut valid_out_word = 0u64;
-                let mut out_pos = 0usize;
-                for row in 0..width {
-                    if (v_word >> row) & 1 != 0 {
-                        if (dense_match >> d_idx) & 1 != 0 {
-                            // SAFETY: `decode_checked` verified every key `< dict_len`.
-                            let k = ctl.scratch_keys[d_idx];
-                            out.push(unsafe { dict.get_unchecked(k) });
-                            valid_out_word |= 1u64 << out_pos;
-                            out_pos += 1;
-                        }
-                        d_idx += 1;
-                    } else {
-                        out.push(D::Out::default());
-                        out_pos += 1;
-                    }
-                }
-                debug_assert_eq!(d_idx, ones);
-                debug_assert_eq!(out_pos, total_hits);
+                // SAFETY: `decode_checked` verified every key `< dict_len`.
+                let valid_out_word = unsafe {
+                    sink.gather_mixed_nullable(
+                        ctl.scratch_keys,
+                        v_word,
+                        dense_match,
+                        width,
+                        total_hits,
+                    )?
+                };
                 ctl.batch.append_word(valid_out_word, total_hits);
             }
         }
