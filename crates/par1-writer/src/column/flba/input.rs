@@ -15,8 +15,18 @@ use par1_kernel::plain::encode_mapped;
 use par1_kernel::validity::valid_runs;
 
 use super::super::input::{Borrowed, borrow, borrow_bytes, invalid, validity, window};
-use super::super::values::AppendFn;
 use crate::column::known_mask_window;
+
+/// Appends the `valid` non-null values of `array[offset..offset + len]` to
+/// `out` as `width`-byte PLAIN `FIXED_LEN_BYTE_ARRAY` entries.
+type FlbaAppendFn = fn(
+    array: &IrColumn,
+    offset: usize,
+    len: usize,
+    valid: usize,
+    width: usize,
+    out: &mut Vec<u8>,
+) -> Result<()>;
 
 /// Returns the PLAIN values of `array[offset..offset + len]`, which has no
 /// nulls, if the array stores them as they are.
@@ -29,11 +39,27 @@ pub(crate) type NativeFn = for<'a> fn(&'a IrColumn, usize, usize) -> Result<&'a 
 /// How to read one input type into values of `width` bytes.
 #[derive(Clone, Copy)]
 pub(crate) struct FlbaInput {
-    pub(crate) append: AppendFn,
+    append_fn: FlbaAppendFn,
+    width: usize,
     pub(crate) borrow: Option<BorrowFn>,
     /// For `Decimal128` in 16 bytes, whose PLAIN values are the big-endian
     /// bytes of the `i128`s.
     pub(crate) native: Option<NativeFn>,
+}
+
+impl FlbaInput {
+    /// Appends the `valid` non-null values of `array[offset..offset + len]` to `out`.
+    #[inline]
+    pub(crate) fn append(
+        self,
+        array: &IrColumn,
+        offset: usize,
+        len: usize,
+        valid: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        (self.append_fn)(array, offset, len, valid, self.width, out)
+    }
 }
 
 /// Calls `$f::<W>` with the literal `W` that equals `$w`, among `$n`, or
@@ -57,48 +83,49 @@ impl FlbaInput {
     /// The input of `data_type` in a column of `width`-byte values, or `None`
     /// if this writer cannot store it there.
     pub(crate) fn of(data_type: &DataType, width: usize) -> Option<Self> {
-        let append: AppendFn = match data_type {
+        let append_fn: FlbaAppendFn = match data_type {
             DataType::FixedSizeBinary(w) if usize::try_from(*w).ok() == Some(width) => {
                 return Some(Self {
-                    append: append_fsb,
+                    append_fn: append_fsb,
+                    width,
                     borrow: Some(borrow_fsb),
                     native: None,
                 });
             }
             DataType::Float16 if width == 2 => {
                 return Some(Self {
-                    append: append_f16,
+                    append_fn: append_f16,
+                    width,
                     borrow: cfg!(target_endian = "little").then_some(borrow_f16 as BorrowFn),
                     native: None,
                 });
             }
             DataType::Decimal128(p, _) if decimal_length(*p) == width && width == 16 => {
                 return Some(Self {
-                    append: append_decimal128::<16>,
+                    append_fn: append_decimal128_16,
+                    width,
                     borrow: None,
                     native: Some(native_decimal128),
                 });
             }
-            DataType::Decimal128(p, _) if decimal_length(*p) == width => by_width!(
-                width,
-                append_decimal128,
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-            )?,
-            DataType::Decimal256(p, _) if decimal_length(*p) == width => by_width!(
-                width,
-                append_decimal256,
-                [
-                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                    23, 24, 25, 26, 27, 28, 29, 30, 31, 32
-                ]
-            )?,
+            DataType::Decimal128(p, _)
+                if decimal_length(*p) == width && (1..=15).contains(&width) =>
+            {
+                append_decimal128_narrow
+            }
+            DataType::Decimal256(p, _)
+                if decimal_length(*p) == width && (1..=32).contains(&width) =>
+            {
+                append_decimal256
+            }
             DataType::Interval(IntervalUnit::YearMonth) if width == 12 => append_year_month,
             DataType::Interval(IntervalUnit::DayTime) if width == 12 => append_day_time,
             _ => return None,
         };
 
         Some(Self {
-            append,
+            append_fn,
+            width,
             borrow: None,
             native: None,
         })
@@ -135,6 +162,7 @@ fn append_fsb(
     offset: usize,
     len: usize,
     valid: usize,
+    _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let (width, _) = downcast_fsb(array)?;
@@ -166,6 +194,7 @@ fn append_f16(
     offset: usize,
     len: usize,
     valid: usize,
+    _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let ColumnData::Float16(values) = array.data() else {
@@ -203,54 +232,154 @@ fn append_fixed<T: Copy, const W: usize>(
     Ok(())
 }
 
-fn append_decimal128<const W: usize>(
+fn append_decimal128_16(
     array: &IrColumn,
     offset: usize,
     len: usize,
     valid: usize,
+    _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let ColumnData::Decimal128(values) = array.data() else {
         return Err(invalid("Decimal128"));
     };
-    append_fixed::<_, W>(
+    append_fixed::<_, 16>(
         validity(array),
         window(values, array)?,
         offset,
         len,
         valid,
         out,
-        |v| {
-            // Keep the low `W` bytes (values exceeding the precision truncate).
-            v.to_be_bytes()[16 - W..].try_into().unwrap()
-        },
+        i128::to_be_bytes,
     )
 }
 
-fn append_decimal256<const W: usize>(
+/// Writes the low `width` (`1..=16`) big-endian bytes of each valid element
+/// produced by `to_be` into `out` without reserving beyond `valid * width`.
+///
+/// Uses overlapping 16-byte stores while at least 16 bytes remain before the
+/// end of the reserved output range, and exact `width`-byte copies for the
+/// final tail.
+#[inline(always)]
+fn append_shifted_be<T: Copy>(
+    slice: &[T],
+    selection: Option<Mask<'_>>,
+    valid: usize,
+    width: usize,
+    out: &mut Vec<u8>,
+    to_be: impl Fn(T) -> [u8; 16],
+) {
+    debug_assert!((1..=16).contains(&width));
+    let total_bytes = valid * width;
+    let start = out.len();
+    out.reserve(total_bytes);
+    let end = start + total_bytes;
+    // SAFETY: `end <= out.capacity()`. Fast iterations run only while at least
+    // 16 bytes remain before `end`, so each 16-byte store stays within
+    // `start..end` and later values overwrite the trailing `16 - width` bytes;
+    // the final tail (< 16 bytes remaining) copies exact `width` bytes.
+    unsafe {
+        let base = out.as_mut_ptr();
+        let mut pos = start;
+        for (s, e) in valid_runs(selection, slice.len()) {
+            let run = &slice[s..e];
+            let rem = end - pos;
+            let fast = if rem >= 16 {
+                ((rem - 16) / width + 1).min(run.len())
+            } else {
+                0
+            };
+            let mut dst = base.add(pos);
+            for &v in &run[..fast] {
+                dst.cast::<[u8; 16]>().write(to_be(v));
+                dst = dst.add(width);
+            }
+            for &v in &run[fast..] {
+                let bytes = to_be(v);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, width);
+                dst = dst.add(width);
+            }
+            pos += run.len() * width;
+        }
+        debug_assert_eq!(pos, end);
+        out.set_len(end);
+    }
+}
+
+fn append_decimal128_narrow(
     array: &IrColumn,
     offset: usize,
     len: usize,
     valid: usize,
+    width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    debug_assert!((1..=15).contains(&width));
+    let ColumnData::Decimal128(values) = array.data() else {
+        return Err(invalid("Decimal128"));
+    };
+    let slice = &window(values, array)?[offset..offset + len];
+    let selection = known_mask_window(validity(array), offset, len, valid)?;
+    if valid == 0 {
+        return Ok(());
+    }
+    let shift = ((16 - width) * 8) as u32;
+    append_shifted_be(slice, selection, valid, width, out, |v| {
+        v.wrapping_shl(shift).to_be_bytes()
+    });
+    Ok(())
+}
+
+fn append_decimal256(
+    array: &IrColumn,
+    offset: usize,
+    len: usize,
+    valid: usize,
+    width: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    debug_assert!((1..=32).contains(&width));
     let ColumnData::Decimal256(values) = array.data() else {
         return Err(invalid("Decimal256"));
     };
-    append_fixed::<_, W>(
-        validity(array),
-        window(values, array)?,
-        offset,
-        len,
-        valid,
-        out,
-        |v| {
-            let mut bytes = [0; 32];
-            bytes[..16].copy_from_slice(&v.high.to_be_bytes());
-            bytes[16..].copy_from_slice(&v.low.to_be_bytes());
-            bytes[32 - W..].try_into().unwrap()
-        },
-    )
+    let slice = &window(values, array)?[offset..offset + len];
+    let selection = known_mask_window(validity(array), offset, len, valid)?;
+    if valid == 0 {
+        return Ok(());
+    }
+    if width <= 16 {
+        let shift = ((16 - width) * 8) as u32;
+        append_shifted_be(slice, selection, valid, width, out, |v| {
+            v.low.wrapping_shl(shift).to_be_bytes()
+        });
+        return Ok(());
+    }
+    let total_bytes = valid * width;
+    let start = out.len();
+    out.reserve(total_bytes);
+    let hi_w = width - 16;
+    let shift = ((16 - hi_w) * 8) as u32;
+    // SAFETY: `start + total_bytes <= out.capacity()`; for `width` in `17..=32`,
+    // `hi_w` is in `1..=16`, so the high 16-byte store stays within `width`
+    // bytes and the low 16-byte store at `+ hi_w` covers the remaining bytes
+    // ending at `dst + width`.
+    unsafe {
+        let mut dst = out.as_mut_ptr().add(start);
+        for (s, e) in valid_runs(selection, len) {
+            for &v in &slice[s..e] {
+                dst.cast::<[u8; 16]>()
+                    .write(v.high.wrapping_shl(shift).to_be_bytes());
+                dst.add(hi_w).cast::<[u8; 16]>().write(v.low.to_be_bytes());
+                dst = dst.add(width);
+            }
+        }
+        debug_assert_eq!(
+            dst.offset_from(out.as_ptr().add(start)) as usize,
+            total_bytes
+        );
+        out.set_len(start + total_bytes);
+    }
+    Ok(())
 }
 
 fn append_year_month(
@@ -258,6 +387,7 @@ fn append_year_month(
     offset: usize,
     len: usize,
     valid: usize,
+    _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let ColumnData::YearMonth(values) = array.data() else {
@@ -283,6 +413,7 @@ fn append_day_time(
     offset: usize,
     len: usize,
     valid: usize,
+    _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let ColumnData::DayTime(values) = array.data() else {
@@ -346,25 +477,31 @@ mod tests {
 
         for w in 1..=16 {
             let mut out = vec![];
-            (FlbaInput::of(&DataType::Decimal128(38, 0), 16)
+            FlbaInput::of(&DataType::Decimal128(38, 0), 16)
                 .unwrap()
-                .append)(&array, 0, values.len(), values.len(), &mut out)
-            .unwrap();
-            let append: AppendFn = by_width!(
-                w,
-                append_decimal128,
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-            )
-            .unwrap();
+                .append(&array, 0, values.len(), values.len(), &mut out)
+                .unwrap();
 
             let mut truncated = vec![];
-            append(
-                &array,
-                1,
-                values.len() - 1,
-                values.len() - 1,
-                &mut truncated,
-            )
+            if w == 16 {
+                append_decimal128_16(
+                    &array,
+                    1,
+                    values.len() - 1,
+                    values.len() - 1,
+                    w,
+                    &mut truncated,
+                )
+            } else {
+                append_decimal128_narrow(
+                    &array,
+                    1,
+                    values.len() - 1,
+                    values.len() - 1,
+                    w,
+                    &mut truncated,
+                )
+            }
             .unwrap();
             let expected: Vec<u8> = values[1..]
                 .iter()
@@ -383,24 +520,79 @@ mod tests {
         }
 
         for w in 1..=32 {
-            let append: AppendFn = by_width!(
-                w,
-                append_decimal256,
-                [
-                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                    23, 24, 25, 26, 27, 28, 29, 30, 31, 32
-                ]
-            )
-            .unwrap();
-
             let mut out = vec![];
-            append(&wide, 0, values.len(), values.len(), &mut out).unwrap();
+            append_decimal256(&wide, 0, values.len(), values.len(), w, &mut out).unwrap();
             let expected: Vec<u8> = values
                 .iter()
                 .flat_map(|v| i256::from_i128(*v).to_be_bytes()[32 - w..].to_vec())
                 .collect();
 
             assert_eq!(out, expected, "{w}");
+        }
+    }
+
+    #[test]
+    fn decimals_fit_exact_capacity_without_reallocating() {
+        let mut input = InputAdapter::default();
+        let prefix = [0xAAu8, 0xBB, 0xCC];
+        for n in [1usize, 2, 3, 7, 15, 16, 17, 33] {
+            for nullable in [false, true] {
+                let d128_opts: Vec<Option<i128>> = (0..n)
+                    .map(|i| {
+                        (!nullable || i % 3 != 1).then(|| {
+                            let base = (i as i128 + 1).wrapping_mul(0x0102_0304_0506_0708_090a);
+                            if i % 2 == 0 { base } else { -base }
+                        })
+                    })
+                    .collect();
+                let d256_opts: Vec<Option<i256>> = d128_opts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, opt)| {
+                        opt.map(|v| {
+                            let low = (i as u128 + 1)
+                                .wrapping_mul(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01);
+                            i256::from_parts(low, v)
+                        })
+                    })
+                    .collect();
+                let valid = d128_opts.iter().filter(|v| v.is_some()).count();
+
+                let d128_arr = Decimal128Array::from(d128_opts.clone());
+                let d256_arr = Decimal256Array::from(d256_opts.clone());
+                let d128_col = input.column(&d128_arr).unwrap();
+                let d256_col = input.column(&d256_arr).unwrap();
+
+                for w in 1..=15 {
+                    let mut out = Vec::with_capacity(prefix.len() + valid * w);
+                    out.extend_from_slice(&prefix);
+                    let cap = out.capacity();
+                    append_decimal128_narrow(&d128_col, 0, n, valid, w, &mut out).unwrap();
+                    assert_eq!(out.capacity(), cap, "d128 n={n} nullable={nullable} w={w}");
+                    let expected: Vec<u8> = d128_opts
+                        .iter()
+                        .flatten()
+                        .flat_map(|v| v.to_be_bytes()[16 - w..].to_vec())
+                        .collect();
+                    assert_eq!(&out[..prefix.len()], &prefix);
+                    assert_eq!(&out[prefix.len()..], expected.as_slice());
+                }
+
+                for w in 1..=32 {
+                    let mut out = Vec::with_capacity(prefix.len() + valid * w);
+                    out.extend_from_slice(&prefix);
+                    let cap = out.capacity();
+                    append_decimal256(&d256_col, 0, n, valid, w, &mut out).unwrap();
+                    assert_eq!(out.capacity(), cap, "d256 n={n} nullable={nullable} w={w}");
+                    let expected: Vec<u8> = d256_opts
+                        .iter()
+                        .flatten()
+                        .flat_map(|v| v.to_be_bytes()[32 - w..].to_vec())
+                        .collect();
+                    assert_eq!(&out[..prefix.len()], &prefix);
+                    assert_eq!(&out[prefix.len()..], expected.as_slice());
+                }
+            }
         }
     }
 }

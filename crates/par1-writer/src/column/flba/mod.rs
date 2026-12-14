@@ -123,7 +123,7 @@ impl Keyed {
         }
 
         self.physical.clear();
-        let result = (input.append)(values, 0, values.len(), values.len(), &mut self.physical);
+        let result = input.append(values, 0, values.len(), values.len(), &mut self.physical);
 
         if result.is_err() {
             self.entries.clear();
@@ -292,7 +292,7 @@ impl FlbaEncoder {
             Some(borrow) if values == rows => Ok(borrow(array, offset, rows)?.bytes()),
             _ => {
                 scratch.clear();
-                (input.append)(array, offset, rows, values, scratch)?;
+                input.append(array, offset, rows, values, scratch)?;
                 Ok(scratch.as_slice())
             }
         }
@@ -471,7 +471,7 @@ impl FlbaEncoder {
                     let (array, values) = (s.array.as_ref(), s.len - s.nulls);
 
                     match keyed_state(&mut self.keyed, array) {
-                        None => (self.input.append)(array, s.offset, s.len, values, out)?,
+                        None => self.input.append(array, s.offset, s.len, values, out)?,
                         Some(keyed) => {
                             let array = downcast_keyed(array)?;
                             keyed.load(array, self.input)?;
@@ -575,7 +575,7 @@ impl ValueEncoder for FlbaEncoder {
             true => downcast_keyed(array)?.values,
         };
 
-        (self.input.append)(array, 0, 0, 0, &mut Vec::new())?;
+        self.input.append(array, 0, 0, 0, &mut Vec::new())?;
 
         if self.fixed_size_binary {
             let width = fsb_width(array)?;
@@ -660,7 +660,8 @@ impl ValueEncoder for FlbaEncoder {
                     Some(borrow) if !has_nulls => borrow(array, offset, rows)?.bytes(),
                     _ => {
                         self.scratch.clear();
-                        (self.input.append)(array, offset, rows, values, &mut self.scratch)?;
+                        self.input
+                            .append(array, offset, rows, values, &mut self.scratch)?;
                         self.scratch.as_slice()
                     }
                 };

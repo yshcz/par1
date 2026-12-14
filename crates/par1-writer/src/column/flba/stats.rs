@@ -12,7 +12,6 @@ use par1_format::types::{ConvertedType, LogicalType, SortOrder};
 
 use super::super::byte::stats::{ByteMinMax, Order, f16_is_nan, f16_key};
 use super::input::by_width;
-use par1_kernel::stats::Extremes;
 
 /// Merges the min and max of `values`, PLAIN values of `width` bytes, into
 /// the accumulator, and returns how many of them are NaN.
@@ -42,27 +41,13 @@ impl Order {
     pub(crate) fn kernel(self, width: usize) -> MinMaxFn {
         let kernel = match self {
             Self::Float16 => Some(min_max_f16 as MinMaxFn),
-            Self::Unsigned => by_width!(
-                width,
-                min_max_unsigned,
-                [
-                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                    23, 24, 25, 26, 27, 28, 29, 30, 31, 32
-                ]
-            ),
-            Self::Signed => by_width!(
-                width,
-                min_max_signed,
-                [
-                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                    23, 24, 25, 26, 27, 28, 29, 30, 31, 32
-                ]
-            ),
+            Self::Unsigned => by_width!(width, min_max_unsigned, [1, 2, 4, 8, 12, 16]),
+            Self::Signed => by_width!(width, min_max_signed, [1, 2, 4, 8, 12, 16]),
         };
 
         kernel.unwrap_or(match self {
-            Self::Signed => min_max_bytes::<true>,
-            _ => min_max_bytes::<false>,
+            Self::Signed => min_max_runtime_signed,
+            _ => min_max_runtime_unsigned,
         })
     }
 }
@@ -82,23 +67,23 @@ fn key8<const W: usize>(v: &[u8; W], flip: u64) -> u64 {
     u64::from_be_bytes(b) ^ flip
 }
 
-#[inline(always)]
-fn min_max_keys<const W: usize, const SIGNED: bool>(values: &[u8], acc: &mut ByteMinMax) -> u64 {
+#[inline(never)]
+fn min_max_keys<const W: usize>(values: &[u8], signed: bool, acc: &mut ByteMinMax) -> u64 {
     let (values, _) = values.as_chunks::<W>();
 
     if values.is_empty() {
         return 0;
     }
 
-    let order = if SIGNED {
+    let order = if signed {
         Order::Signed
     } else {
         Order::Unsigned
     };
 
-    // A single accumulator pair, which LLVM vectorizes for 8-byte keys
+    // A single accumulator pair, which LLVM vectorizes for 8-byte keys.
     if W <= 8 {
-        let flip = u64::from(SIGNED) << 63;
+        let flip = u64::from(signed) << 63;
         let (min, max) = values.iter().fold((u64::MAX, 0), |(lo, hi), v| {
             let k = key8(v, flip);
             (lo.min(k), hi.max(k))
@@ -106,14 +91,12 @@ fn min_max_keys<const W: usize, const SIGNED: bool>(values: &[u8], acc: &mut Byt
 
         let back = |k: u64| (k ^ flip).to_be_bytes();
         acc.merge(&back(min)[..W], &back(max)[..W], order);
-    } else if W <= 16 {
-        let flip = u128::from(SIGNED) << 127;
+    } else {
+        let flip = u128::from(signed) << 127;
         let (mut min, mut max) = (u128::MAX, 0);
-        // The high 8 bytes of the keys of `min` and `max`: a value whose
-        // high bytes lie strictly between them changes neither, which is the
-        // common case, so only the others are compared in full
+        // High 8 bytes filter out strictly interior values before a full compare.
         let (mut min_head, mut max_head) = (u64::MAX, 0);
-        let head_flip = u64::from(SIGNED) << 63;
+        let head_flip = u64::from(signed) << 63;
 
         for v in values {
             let head = key8::<8>(v[..8].try_into().expect("W > 8"), head_flip);
@@ -133,68 +116,77 @@ fn min_max_keys<const W: usize, const SIGNED: bool>(values: &[u8], acc: &mut Byt
 
         let back = |k: u128| (k ^ flip).to_be_bytes();
         acc.merge(&back(min)[..W], &back(max)[..W], order);
-    } else {
-        let flip = u128::from(SIGNED) << 127;
-        let key = |v: &[u8; W]| {
-            let mut tail = [0u8; 16];
-            tail[..W - 16].copy_from_slice(&v[16..]);
-            (key16::<16>(v, flip), u128::from_be_bytes(tail))
-        };
-
-        let (min, max) = values
-            .iter()
-            .fold(((u128::MAX, u128::MAX), (0, 0)), |(lo, hi), v| {
-                let k = key(v);
-                (lo.min(k), hi.max(k))
-            });
-
-        let back = |(head, tail): (u128, u128)| {
-            let mut out = [0u8; W];
-            out[..16].copy_from_slice(&(head ^ flip).to_be_bytes());
-            out[16..].copy_from_slice(&tail.to_be_bytes()[..W - 16]);
-            out
-        };
-
-        acc.merge(&back(min), &back(max), order);
     }
 
     0
 }
 
 fn min_max_unsigned<const W: usize>(values: &[u8], _width: usize, acc: &mut ByteMinMax) -> u64 {
-    min_max_keys::<W, false>(values, acc)
+    min_max_keys::<W>(values, false, acc)
 }
 
 fn min_max_signed<const W: usize>(values: &[u8], _width: usize, acc: &mut ByteMinMax) -> u64 {
-    min_max_keys::<W, true>(values, acc)
+    min_max_keys::<W>(values, true, acc)
 }
 
-/// For values longer than 32 bytes, which only fixed-size binary has.
-fn min_max_bytes<const SIGNED: bool>(values: &[u8], width: usize, acc: &mut ByteMinMax) -> u64 {
-    let mut values = values.chunks_exact(width);
-    let Some(first) = values.next() else {
+fn min_max_runtime_unsigned(values: &[u8], width: usize, acc: &mut ByteMinMax) -> u64 {
+    min_max_bytes(values, width, false, acc)
+}
+
+fn min_max_runtime_signed(values: &[u8], width: usize, acc: &mut ByteMinMax) -> u64 {
+    min_max_bytes(values, width, true, acc)
+}
+
+/// Runtime-width min/max for uncommon widths (`3, 5..=7, 9..=11, 13..=15, > 16`).
+#[inline(never)]
+fn min_max_bytes(values: &[u8], width: usize, signed: bool, acc: &mut ByteMinMax) -> u64 {
+    let mut chunks = values.chunks_exact(width);
+    let Some(first) = chunks.next() else {
         return 0;
     };
-
-    if SIGNED {
-        let (mut min, mut max) = (first, first);
-        for v in values {
-            if Order::Signed.greater(min, v) {
-                min = v;
-            }
-            if Order::Signed.greater(v, max) {
-                max = v;
-            }
-        }
-        acc.merge(min, max, Order::Signed);
+    let order = if signed {
+        Order::Signed
     } else {
-        let mut e = Extremes::new(first);
-        for v in values {
-            e.push(v);
+        Order::Unsigned
+    };
+    let (mut min, mut max) = (first, first);
+    if width >= 8 {
+        let head_flip = u64::from(signed) << 63;
+        let read_head =
+            |s: &[u8]| u64::from_be_bytes(s[..8].try_into().expect("w >= 8")) ^ head_flip;
+        let (mut min_head, mut max_head) = (read_head(first), read_head(first));
+        for v in chunks {
+            let head = read_head(v);
+            if head <= min_head && (head < min_head || v[8..] < min[8..]) {
+                min = v;
+                min_head = head;
+            }
+            if head >= max_head && (head > max_head || v[8..] > max[8..]) {
+                max = v;
+                max_head = head;
+            }
         }
-        acc.merge(e.min, e.max, Order::Unsigned);
+    } else {
+        let flip = u64::from(signed) << 63;
+        let read_small = |s: &[u8]| {
+            let mut b = [0u8; 8];
+            b[..width].copy_from_slice(s);
+            u64::from_be_bytes(b) ^ flip
+        };
+        let (mut min_k, mut max_k) = (read_small(first), read_small(first));
+        for v in chunks {
+            let k = read_small(v);
+            if k < min_k {
+                min = v;
+                min_k = k;
+            }
+            if k > max_k {
+                max = v;
+                max_k = k;
+            }
+        }
     }
-
+    acc.merge(min, max, order);
     0
 }
 
