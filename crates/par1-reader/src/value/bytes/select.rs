@@ -26,13 +26,13 @@ use crate::value::{Batch, ByteValues, DictEmit};
 #[cold]
 #[inline(never)]
 fn plain_eof_prefix() -> ParquetError {
-    ParquetError::EOF("PLAIN byte array truncated in length prefix".to_string())
+    ParquetError::eof("PLAIN byte array truncated in length prefix")
 }
 
 #[cold]
 #[inline(never)]
 fn plain_eof_value() -> ParquetError {
-    ParquetError::EOF("PLAIN byte array value extends past end of page".to_string())
+    ParquetError::eof("PLAIN byte array value extends past end of page")
 }
 
 #[cold]

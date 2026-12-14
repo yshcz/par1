@@ -102,7 +102,7 @@ pub(crate) fn is_erased_pod<T: 'static>() -> bool {
 #[cold]
 #[inline(never)]
 fn out_of_range(index: u32, len: usize) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "dictionary index {index} out of a dictionary of {len} values"
     ))
 }
@@ -110,13 +110,13 @@ fn out_of_range(index: u32, len: usize) -> ParquetError {
 #[cold]
 #[inline(never)]
 fn eof(n: usize) -> ParquetError {
-    ParquetError::EOF(format!("dictionary indices end before {n} values"))
+    ParquetError::eof_fmt(format_args!("dictionary indices end before {n} values"))
 }
 
 #[cold]
 #[inline(never)]
 fn size_overflow(n: usize, width: usize) -> ParquetError {
-    ParquetError::General(format!("{n} values of {width} bytes overflow"))
+    ParquetError::general_fmt(format_args!("{n} values of {width} bytes overflow"))
 }
 
 /// Returns an error unless `max`, the largest of some indices, is below `len`.
@@ -1294,9 +1294,7 @@ pub fn decode_dict_fixed(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     match width {
-        0 => Err(ParquetError::InvalidInput(
-            "fixed-size values of 0 bytes".to_string(),
-        )),
+        0 => Err(ParquetError::invalid_input("fixed-size values of 0 bytes")),
         1 | 2 | 4 | 8 | 12 | 16 | 32 => {
             let bytes = n
                 .checked_mul(width)
@@ -1384,7 +1382,7 @@ impl ViewDictionary {
                     .is_some_and(|value| value[..4] == ((v >> 32) as u32).to_le_bytes())
             };
             if !ok {
-                return Err(ParquetError::InvalidInput(format!(
+                return Err(ParquetError::invalid_input_fmt(format_args!(
                     "dictionary view {i} is invalid for its {} buffers",
                     buffers.len()
                 )));
@@ -1427,7 +1425,7 @@ fn check_view_shift(dict: &ViewDictionary, shift: u32) -> Result<bool> {
         return Ok(false);
     }
     if dict.buffers.len() as u64 + u64::from(shift) > 1 << 32 {
-        return Err(ParquetError::InvalidInput(format!(
+        return Err(ParquetError::invalid_input_fmt(format_args!(
             "buffer index of a dictionary view plus {shift} overflows u32"
         )));
     }

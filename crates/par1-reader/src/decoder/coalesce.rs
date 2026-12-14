@@ -16,13 +16,13 @@ use crate::gather::{
 #[cold]
 #[inline(never)]
 fn invalid_ir_concat() -> ParquetError {
-    ParquetError::InvalidInput("column layout or range does not match native concatenation".into())
+    ParquetError::invalid_input("column layout or range does not match native concatenation")
 }
 
 #[cold]
 #[inline(never)]
 fn dict_key_overflow(key: usize) -> ParquetError {
-    ParquetError::InvalidInput(format!("Dictionary key {key} overflows key type"))
+    ParquetError::invalid_input_fmt(format_args!("Dictionary key {key} overflows key type"))
 }
 
 fn sum_rows(lengths: impl IntoIterator<Item = usize>) -> Result<usize> {
@@ -1285,7 +1285,9 @@ mod ir_tests {
         let second = batch(dict_type(), tiny_dict(dict_values(vec![1]), vec![0], None));
         let schema = Arc::clone(first.schema_arc());
         let error = concat_ir_batches(&schema, vec![first, second]).unwrap_err();
-        assert!(matches!(error, ParquetError::InvalidInput(s) if s.contains("key 128 overflows")));
+        assert!(
+            matches!(error.kind(), par1_format::errors::ParquetErrorKind::InvalidInput(s) if s.contains("key 128 overflows"))
+        );
 
         // Endpoints are sufficient to reject the combined size; no 2 GiB
         // backing buffer is needed to exercise the checked offset path.
@@ -1310,7 +1312,7 @@ mod ir_tests {
         let schema = Arc::clone(first.schema_arc());
         let error = concat_ir_batches(&schema, vec![first, second]).unwrap_err();
         assert!(
-            matches!(error, ParquetError::InvalidInput(s) if s.contains("exceeds the 32-bit offset type"))
+            matches!(error.kind(), par1_format::errors::ParquetErrorKind::InvalidInput(s) if s.contains("exceeds the 32-bit offset type"))
         );
     }
 

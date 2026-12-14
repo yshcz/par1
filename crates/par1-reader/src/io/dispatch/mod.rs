@@ -141,7 +141,7 @@ impl DispatchCore {
     fn record_idle(&mut self) -> Result<()> {
         self.idle_rounds += 1;
         if self.idle_rounds >= 2 {
-            return Err(ParquetError::General(
+            return Err(ParquetError::general(
                 "The decoder waits for I/O, and two rounds in a row read nothing for it"
                     .to_string(),
             ));
@@ -203,7 +203,7 @@ impl SyncDispatcher {
                 let got = data.len();
                 let want = self.core.ranges.len();
                 self.core.abort_fetches();
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "read_ranges returned {got} buffers for {want} ranges"
                 )));
             }
@@ -372,7 +372,7 @@ impl AsyncDispatcher {
             let got = futures.len();
             let want = self.core.fetches.len();
             self.core.abort_fetches();
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "read_ranges returned {got} futures for {want} ranges"
             )));
         }
@@ -437,7 +437,7 @@ fn settle_fetch<D: Requester>(
     decoder: &mut D,
 ) -> Result<bool> {
     let result = bytes
-        .map_err(ParquetError::Io)
+        .map_err(ParquetError::io)
         .and_then(|bytes| scheduler.complete(id, bytes, completed));
 
     if let Err(e) = result {
@@ -453,10 +453,19 @@ fn settle_fetch<D: Requester>(
 /// The I/O error of a read that failed or returned a buffer of the wrong
 /// length.
 fn read_error(e: ParquetError) -> io::Error {
-    match e {
-        ParquetError::Io(e) => e,
-        ParquetError::EOF(message) => io::Error::new(io::ErrorKind::UnexpectedEof, message),
-        e => io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
+    use par1_format::errors::ParquetErrorKind;
+    match e.kind() {
+        ParquetErrorKind::Io(_) => match e.into_kind() {
+            ParquetErrorKind::Io(io) => io,
+            _ => unreachable!(),
+        },
+        ParquetErrorKind::EOF(_) => match e.into_kind() {
+            ParquetErrorKind::EOF(message) => {
+                io::Error::new(io::ErrorKind::UnexpectedEof, message.into_owned())
+            }
+            _ => unreachable!(),
+        },
+        _ => io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
     }
 }
 

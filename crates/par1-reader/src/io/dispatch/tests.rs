@@ -201,7 +201,10 @@ fn sync_read_ranges_wrong_len_cleans_up_scheduler() {
     };
     let mut dispatcher = SyncDispatcher::new(local(8), IoBudget::default());
     let err = dispatcher.round(&SyncWrongLen, &mut fake).unwrap_err();
-    assert!(matches!(err, ParquetError::General(_)));
+    assert!(matches!(
+        err.kind(),
+        par1_format::errors::ParquetErrorKind::General(_)
+    ));
     assert!(dispatcher.core.fetches.is_empty());
     assert_eq!(dispatcher.core.scheduler.in_flight_count(), 0);
     assert_eq!(dispatcher.core.scheduler.committed_bytes(), 0);
@@ -418,7 +421,9 @@ impl Requester for AsyncFake {
 
     fn decline(&mut self, id: RequestId) -> Result<()> {
         if self.fail_decline {
-            return Err(ParquetError::General(format!("cannot decline {id:?}")));
+            return Err(ParquetError::general_fmt(format_args!(
+                "cannot decline {id:?}"
+            )));
         }
         self.inner.decline(id)
     }
@@ -806,7 +811,10 @@ fn async_read_ranges_wrong_len_cleans_up_scheduler() {
         Poll::Ready(Err(e)) => e,
         other => panic!("expected Ready(Err), got {other:?}"),
     };
-    assert!(matches!(err, ParquetError::General(_)));
+    assert!(matches!(
+        err.kind(),
+        par1_format::errors::ParquetErrorKind::General(_)
+    ));
     assert_eq!(dispatcher.in_flight.len(), 1);
     assert_dispatcher_consistent(&dispatcher);
 
@@ -1049,7 +1057,10 @@ fn async_decline_error_aborts_unlaunched_fetches() {
         Poll::Ready(Err(e)) => e,
         other => panic!("expected Ready(Err), got {other:?}"),
     };
-    assert!(matches!(err, ParquetError::General(_)));
+    assert!(matches!(
+        err.kind(),
+        par1_format::errors::ParquetErrorKind::General(_)
+    ));
     assert_eq!(source.len(), 0);
     assert_eq!(dispatcher.in_flight.len(), 0);
     assert_eq!(dispatcher.core.scheduler.committed_bytes(), 0);

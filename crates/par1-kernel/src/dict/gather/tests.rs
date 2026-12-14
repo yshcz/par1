@@ -664,7 +664,10 @@ fn fixed_size_binaries() {
         for width in [15, 16] {
             let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
             let e = decode_dict_fixed(&mut dec, &[0; 32], width, n, &mut out).unwrap_err();
-            assert!(matches!(e, ParquetError::General(_)), "{e}");
+            assert!(
+                matches!(e.kind(), par1_format::errors::ParquetErrorKind::General(_)),
+                "{e}"
+            );
         }
     }
     assert!(out.is_empty());

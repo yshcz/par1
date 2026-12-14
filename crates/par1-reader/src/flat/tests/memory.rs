@@ -9,7 +9,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, StringArray, StringViewArray};
 use arrow_schema::DataType;
 use bytes::Bytes;
-use par1_format::errors::ParquetError;
 use par1_format::types::{CompressionCodec, Encoding, Type as PhysicalType};
 use rand::prelude::*;
 
@@ -53,7 +52,10 @@ fn wide_fixed_size_binaries_reserve_what_they_hold() {
     // for them, an end of the chunk
     let chunk = null_page(width, 64, 1 << 16);
     let err = chunk.reader(&target).unwrap().read(65536).unwrap_err();
-    assert!(matches!(err, ParquetError::EOF(_)), "{err}");
+    assert!(
+        matches!(err.kind(), par1_format::errors::ParquetErrorKind::EOF(_)),
+        "{err}"
+    );
 }
 
 #[test]

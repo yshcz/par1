@@ -154,8 +154,8 @@ impl ColumnEncoder {
     /// and a file writer appends them only where its schema has an equal
     /// leaf.
     ///
-    /// Returns [`ParquetError::InvalidInput`] for invalid [`WriteOptions`] and
-    /// [`ParquetError::NYI`] for column types and options this writer does not
+    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) for invalid [`WriteOptions`] and
+    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for column types and options this writer does not
     /// support yet.
     pub fn try_new(
         field: &Field,
@@ -203,7 +203,7 @@ impl ColumnEncoder {
             .collect();
 
         if leaves.len() != parquet.num_columns() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Input schema maps to {} leaf columns but Parquet schema has {}",
                 leaves.len(),
                 parquet.num_columns()
@@ -270,7 +270,7 @@ impl ColumnEncoder {
 
     fn check_usable(&self) -> Result<()> {
         if self.failed {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "an earlier error left the chunk of column '{}' incomplete",
                 self.descr.path()
             )));
@@ -368,14 +368,14 @@ impl ColumnEncoder {
         let expected = self.nested.map(|n| (n.max_def, n.max_rep));
 
         if levels != expected {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "Incompatible leaf: column '{}' has definition and repetition levels {expected:?}, the leaf {levels:?}",
                 self.descr.path()
             )));
         }
 
         if !self.nullable && array.nulls().is_some_and(|nulls| nulls.null_count() > 0) {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "Column '{}' is declared as non-nullable but contains null values",
                 self.descr.path()
             )));
@@ -487,13 +487,13 @@ impl ColumnEncoder {
     }
 }
 
-/// Returns [`ParquetError::NYI`] for a leaf column `descr` of `field`, or
+/// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for a leaf column `descr` of `field`, or
 /// for writer properties of it, that would change the output and are not
 /// implemented yet.
 fn check_supported(field: &Field, descr: &ColumnDescriptor, props: &WriteOptions) -> Result<()> {
     check_flat(field.data_type())?;
     let nyi = |what: &str| {
-        Err(ParquetError::NYI(format!(
+        Err(ParquetError::nyi_fmt(format_args!(
             "par1 does not support {what} yet"
         )))
     };
@@ -512,7 +512,7 @@ fn check_supported(field: &Field, descr: &ColumnDescriptor, props: &WriteOptions
 
     if descr.max_def_level() > i16::from(MAX_LEVEL) || descr.max_rep_level() > i16::from(MAX_LEVEL)
     {
-        return Err(ParquetError::NYI(format!(
+        return Err(ParquetError::nyi_fmt(format_args!(
             "par1 cannot write levels above {MAX_LEVEL}"
         )));
     }
@@ -522,7 +522,7 @@ fn check_supported(field: &Field, descr: &ColumnDescriptor, props: &WriteOptions
 
 /// The value encoder of `field` stored in the leaf column `descr`.
 ///
-/// Returns [`ParquetError::NYI`] for combinations this writer cannot encode.
+/// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for combinations this writer cannot encode.
 fn value_encoder(
     field: &Field,
     descr: &ColumnDescriptor,
@@ -530,7 +530,7 @@ fn value_encoder(
 ) -> Result<Box<dyn ValueEncoder>> {
     let data_type = field.data_type();
     let nyi = || {
-        ParquetError::NYI(format!(
+        ParquetError::nyi_fmt(format_args!(
             "par1 cannot write {data_type} as {} yet",
             descr.physical_type()
         ))

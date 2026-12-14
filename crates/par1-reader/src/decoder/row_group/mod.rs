@@ -685,7 +685,7 @@ fn compute_effective_batch_rows(
 fn checked_batch(schema: &Arc<IrSchema>, columns: Vec<IrColumn>, len: usize) -> Result<IrBatch> {
     for (field, column) in schema.fields().iter().zip(&columns) {
         if !field.is_nullable() && crate::gather::null_count(column) != 0 {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Cannot assemble a batch: Column '{}' is declared as non-nullable but contains null values",
                 field.name()
             )));
@@ -705,7 +705,7 @@ fn split_batch(batch: IrBatch, at: usize) -> Result<(IrBatch, IrBatch)> {
 
 /// The error of a column chunk that ends before the rows its footer gives.
 fn chunk_ended(column: &BoundColumn, row_group: usize) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "The column chunk of {} in row group {row_group} ends before its rows",
         column.name()
     ))

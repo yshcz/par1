@@ -273,7 +273,7 @@ pub fn row_group_to_parquet(
     schema: &pqt::SchemaDescPtr,
 ) -> Result<pqm::RowGroupMetaData> {
     if row_group.num_columns() != schema.num_columns() {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "Column length mismatch: {} != {}",
             schema.num_columns(),
             row_group.num_columns()
@@ -332,7 +332,7 @@ pub fn file_metadata_to_parquet(
     schema: &pqt::SchemaDescPtr,
 ) -> Result<pqm::FileMetaData> {
     if schema.num_columns() != file.schema_descr().num_columns() {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "Schema of {} columns given for a file of {} columns",
             schema.num_columns(),
             file.schema_descr().num_columns()
@@ -515,7 +515,7 @@ fn build_column_index<'a>(
     values: impl Fn(usize) -> (Option<&'a [u8]>, Option<&'a [u8]>),
 ) -> Result<ColumnIndex> {
     let pages = usize::try_from(index.num_pages())
-        .map_err(|e| ParquetError::General(format!("Integer overflow: {e}")))?;
+        .map_err(|e| ParquetError::general_fmt(format_args!("Integer overflow: {e}")))?;
     let null_counts = index.null_counts();
     let nan_counts = index.nan_counts();
     let mut b = ColumnIndexBuilder::new(physical_type);
@@ -583,7 +583,7 @@ fn page_index_to_parquet(
             for (col, index) in column_index.row_group(rg).iter().enumerate() {
                 let Some(index) = index else { continue };
                 let Some(column) = schema.columns().get(col) else {
-                    return Err(ParquetError::General(format!(
+                    return Err(ParquetError::general_fmt(format_args!(
                         "Column index of column {col} of a schema of {} columns",
                         schema.num_columns()
                     )));
@@ -629,7 +629,7 @@ pub fn column_close_result_to_parquet(
         || native.max_def_level() != column.max_def_level()
         || native.max_rep_level() != column.max_rep_level()
     {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "column descriptor mismatch, expected {native:?} got {column:?}"
         )));
     }

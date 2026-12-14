@@ -35,7 +35,7 @@ impl EncodingCode {
         Encoding::from_code(self.0)
     }
 
-    /// The encoding, or a [`ParquetError::NYI`] if this crate does not know
+    /// The encoding, or a [`ParquetErrorKind::NYI`](crate::errors::ParquetErrorKind::NYI) if this crate does not know
     /// the code.
     #[inline]
     pub fn encoding(self) -> Result<Encoding> {
@@ -45,7 +45,7 @@ impl EncodingCode {
     #[cold]
     #[inline(never)]
     fn unknown_error(self) -> ParquetError {
-        ParquetError::NYI(format!("Encoding {} is not supported", self.0))
+        ParquetError::nyi_fmt(format_args!("Encoding {} is not supported", self.0))
     }
 }
 
@@ -252,10 +252,10 @@ pub struct DataPageV2Fields<'a> {
 ///
 /// # Errors
 ///
-/// [`ParquetError::EOF`] when the slice ends before the header does, which
+/// [`ParquetErrorKind::EOF`](crate::errors::ParquetErrorKind::EOF) when the slice ends before the header does, which
 /// includes a binary field or a collection that claims more bytes than the
 /// slice has left: a caller that holds only a prefix of the page can come
-/// back with more bytes. Every other error is [`ParquetError::General`], and
+/// back with more bytes. Every other error is [`ParquetErrorKind::General`](crate::errors::ParquetErrorKind::General), and
 /// more bytes cannot change it: such an error depends only on the bytes read
 /// before it.
 ///
@@ -328,8 +328,8 @@ fn page_header_error(e: ThriftError) -> ParquetError {
         // may be a prefix: more bytes can make either read. The footer
         // reader, whose input is always whole, reports `TooManyElements` as
         // General instead (see `ThriftError::TooManyElements`).
-        ThriftError::Eof | ThriftError::TooManyElements => ParquetError::EOF(message),
-        _ => ParquetError::General(message),
+        ThriftError::Eof | ThriftError::TooManyElements => ParquetError::eof(message),
+        _ => ParquetError::general(message),
     }
 }
 

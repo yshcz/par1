@@ -762,7 +762,7 @@ const MIN_FILE_LEN: u64 = (PARQUET_MAGIC.len() + FOOTER_TAIL_LEN) as u64;
 /// Fails if a file of `file_size` bytes is too short to be a Parquet file.
 fn check_file_size(file_size: u64) -> Result<()> {
     if file_size < MIN_FILE_LEN {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "A Parquet file has at least {MIN_FILE_LEN} bytes (two magics and the footer length), this one has {file_size}"
         )));
     }
@@ -775,7 +775,7 @@ fn check_answer_len(id: RequestId, range: &Range<u64>, data: &Bytes) -> Result<(
     if data.len() as u64 == want {
         Ok(())
     } else {
-        Err(ParquetError::InvalidInput(format!(
+        Err(ParquetError::invalid_input_fmt(format_args!(
             "I/O request {id:?} for {range:?} answered with {} bytes instead of {want}",
             data.len()
         )))
@@ -883,7 +883,7 @@ impl MetadataDecoder {
     /// [`Self::new`] would.
     pub fn from_suffix(file_size: u64, tail: Bytes, options: OpenOptions) -> Result<Self> {
         let Some(offset) = file_size.checked_sub(tail.len() as u64) else {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "A {}-byte tail of a {file_size}-byte file",
                 tail.len()
             )));
@@ -927,7 +927,7 @@ impl MetadataDecoder {
                 Ok(())
             }
             Step::PageIndex { loader, .. } => loader.complete(id, data),
-            _ => Err(ParquetError::InvalidInput(format!(
+            _ => Err(ParquetError::invalid_input_fmt(format_args!(
                 "I/O request {id:?} does not await an answer from the metadata decoder"
             ))),
         }
@@ -935,14 +935,14 @@ impl MetadataDecoder {
 
     /// Reports that request `id` failed. A failed footer request fails the
     /// open: the next poll returns the error as
-    /// [`ParquetError::Io`]. A failed page index
+    /// [`ParquetErrorKind::Io`](par1_format::errors::ParquetErrorKind::Io). A failed page index
     /// request does so under [`PageIndexPolicy::Required`]; under
     /// [`PageIndexPolicy::Optional`] the page index is left out. An `id`
     /// not awaiting an answer is ignored.
     pub fn fail(&mut self, id: RequestId, error: io::Error) {
         match &mut self.step {
             Step::WaitTail { id: want, .. } | Step::WaitFooter { id: want, .. } if *want == id => {
-                self.step = Step::Failed(Some(ParquetError::Io(error)));
+                self.step = Step::Failed(Some(ParquetError::io(error)));
             }
             Step::PageIndex { loader, .. } => loader.fail(id, error),
             _ => {}
@@ -960,9 +960,9 @@ impl MetadataDecoder {
         }
         match &mut self.step {
             Step::Done(metadata) => Ok(Some(metadata.clone())),
-            Step::Failed(error) => Err(error.take().unwrap_or_else(|| {
-                ParquetError::General("The metadata decoder failed already".to_string())
-            })),
+            Step::Failed(error) => Err(error
+                .take()
+                .unwrap_or_else(|| ParquetError::general("The metadata decoder failed already"))),
             _ => Ok(None),
         }
     }
@@ -1045,9 +1045,7 @@ impl MetadataDecoder {
     /// Parses the footer from `head`, its start, and the tail.
     fn read_footer(&self, location: FooterLocation, head: &[u8]) -> Result<Step> {
         let Some((offset, tail)) = &self.tail else {
-            return Err(ParquetError::General(
-                "The metadata decoder lost its tail".to_string(),
-            ));
+            return Err(ParquetError::general("The metadata decoder lost its tail"));
         };
         // The footer ends `FOOTER_TAIL_LEN` bytes before the file, inside
         // the tail.
@@ -1058,7 +1056,7 @@ impl MetadataDecoder {
             .and_then(|end| usize::try_from(end).ok())
             .and_then(|end| tail.get(..end));
         let Some(in_tail) = in_tail else {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "The tail at {offset} does not hold the end of the footer at {:?}",
                 location.metadata_range()
             )));
@@ -1087,7 +1085,7 @@ impl MetadataDecoder {
         let loader = PageIndexLoader::for_all(&metadata);
         if loader.entries.is_empty() {
             if self.options.page_index == PageIndexPolicy::Required {
-                return Err(ParquetError::General(
+                return Err(ParquetError::general(
                     "The page index is required, and no column chunk of the file has one"
                         .to_string(),
                 ));
@@ -1132,7 +1130,7 @@ impl Requester for MetadataDecoder {
     }
 
     fn decline(&mut self, id: RequestId) -> Result<()> {
-        Err(ParquetError::General(format!(
+        Err(ParquetError::general_fmt(format_args!(
             "I/O request {id:?} of the metadata decoder is required and cannot be declined"
         )))
     }
@@ -1154,7 +1152,7 @@ fn check_targets(metadata: &ParquetMetaData, targets: &[(usize, usize)]) -> Resu
         .iter()
         .find(|&&(rg, col)| rg >= num_row_groups || col >= num_columns)
     {
-        Some((rg, col)) => Err(ParquetError::InvalidInput(format!(
+        Some((rg, col)) => Err(ParquetError::invalid_input_fmt(format_args!(
             "Row group {rg}, column {col} is not in a file of {num_row_groups} row groups and {num_columns} columns"
         ))),
         None => Ok(()),
@@ -1203,7 +1201,8 @@ impl IndexEntry {
     /// Decodes the index into `out`.
     fn decode_into(&self, bytes: &[u8], out: &mut ParquetPageIndex) -> Result<()> {
         let key = (self.row_group, self.column);
-        let context = |e: ParquetError| ParquetError::General(format!("{}: {e}", self.describe()));
+        let context =
+            |e: ParquetError| ParquetError::general_fmt(format_args!("{}: {e}", self.describe()));
         match &self.kind {
             IndexKind::Column(leaf) => {
                 let index = decode_leaf_column_index(bytes, leaf).map_err(context)?;
@@ -1328,7 +1327,7 @@ impl PageIndexLoader {
                     state: IndexState::Waiting,
                 };
                 if let Some(problem) = problem {
-                    entry.state = IndexState::Failed(ParquetError::General(format!(
+                    entry.state = IndexState::Failed(ParquetError::general_fmt(format_args!(
                         "{} {problem}",
                         entry.describe()
                     )));
@@ -1431,7 +1430,7 @@ impl PageIndexLoader {
                     state: IndexState::Waiting,
                 };
                 if let Some(problem) = problem {
-                    entry.state = IndexState::Failed(ParquetError::General(format!(
+                    entry.state = IndexState::Failed(ParquetError::general_fmt(format_args!(
                         "{} {problem}",
                         entry.describe()
                     )));
@@ -1487,7 +1486,7 @@ impl PageIndexLoader {
             .get(&id)
             .and_then(|&i| self.entries.get_mut(i))
             .ok_or_else(|| {
-                ParquetError::InvalidInput(format!(
+                ParquetError::invalid_input_fmt(format_args!(
                     "I/O request {id:?} does not await an answer from the page index loader"
                 ))
             })?;
@@ -1506,7 +1505,7 @@ impl PageIndexLoader {
             .remove(&id)
             .and_then(|i| self.entries.get_mut(i))
         {
-            entry.state = IndexState::Failed(ParquetError::Io(error));
+            entry.state = IndexState::Failed(ParquetError::io(error));
         }
     }
 
@@ -1519,7 +1518,7 @@ impl PageIndexLoader {
     /// still waiting, or an index is invalid or its read failed.
     pub fn finish(self) -> Result<ParquetPageIndex> {
         if self.is_waiting() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "{} page index requests await an answer",
                 self.awaiting.len()
             )));
@@ -1528,15 +1527,17 @@ impl PageIndexLoader {
         for mut entry in self.entries {
             match std::mem::replace(&mut entry.state, IndexState::Waiting) {
                 IndexState::Read(bytes) => entry.decode_into(&bytes, &mut out)?,
-                IndexState::Failed(ParquetError::Io(e)) => {
-                    return Err(ParquetError::Io(io::Error::new(
-                        e.kind(),
-                        format!("{}: {e}", entry.describe()),
-                    )));
+                IndexState::Failed(err) => {
+                    if let par1_format::errors::ParquetErrorKind::Io(e) = err.kind() {
+                        return Err(ParquetError::io(io::Error::new(
+                            e.kind(),
+                            format!("{}: {e}", entry.describe()),
+                        )));
+                    }
+                    return Err(err);
                 }
-                IndexState::Failed(e) => return Err(e),
                 IndexState::Waiting => {
-                    return Err(ParquetError::General(format!(
+                    return Err(ParquetError::general_fmt(format_args!(
                         "{} was not read",
                         entry.describe()
                     )));
@@ -1594,8 +1595,8 @@ fn fail_overlapping(entries: &mut [IndexEntry]) {
             entries[other].describe(),
             entries[i].range
         );
-        entries[i].state = IndexState::Failed(ParquetError::General(message));
-        entries[other].state = IndexState::Failed(ParquetError::General(other_message));
+        entries[i].state = IndexState::Failed(ParquetError::general(message));
+        entries[other].state = IndexState::Failed(ParquetError::general(other_message));
     }
 }
 
@@ -1803,7 +1804,7 @@ impl BloomFilterLoader {
     /// target rather than returning an error.
     pub fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
         let Some(&idx) = self.awaiting.get(&id) else {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "I/O request {id:?} does not await an answer from the bloom filter loader"
             )));
         };

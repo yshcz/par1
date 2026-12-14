@@ -116,12 +116,12 @@ pub struct HybridDecoder<'a> {
 
 #[cold]
 fn eof(what: &str) -> ParquetError {
-    ParquetError::EOF(format!("RLE / bit-packed stream ends before {what}"))
+    ParquetError::eof_fmt(format_args!("RLE / bit-packed stream ends before {what}"))
 }
 
 #[cold]
 fn value_too_wide(value: u32, bit_width: u8) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "RLE run value {value} exceeds bit width {bit_width}"
     ))
 }
@@ -138,7 +138,7 @@ pub(crate) fn split_length_prefixed<'a>(
     what: &str,
 ) -> Result<(&'a [u8], &'a [u8])> {
     let Some((len, rest)) = data.split_first_chunk::<4>() else {
-        return Err(ParquetError::EOF(format!(
+        return Err(ParquetError::eof_fmt(format_args!(
             "page ends before the length of its {what}"
         )));
     };
@@ -148,7 +148,7 @@ pub(crate) fn split_length_prefixed<'a>(
         .ok()
         .and_then(|len| rest.split_at_checked(len))
         .ok_or_else(|| {
-            ParquetError::EOF(format!(
+            ParquetError::eof_fmt(format_args!(
                 "{what} of {len} bytes overrun the {} bytes of the page",
                 rest.len()
             ))
@@ -159,14 +159,14 @@ impl<'a> HybridDecoder<'a> {
     /// A decoder of the stream `data` of values of `bit_width` bits.
     pub fn new(data: &'a [u8], bit_width: u8) -> Result<Self> {
         if bit_width > 32 {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "invalid RLE bit width {bit_width}"
             )));
         }
 
         // Bit positions within `data` must fit in `usize`
         if data.len() > usize::MAX / 8 {
-            return Err(ParquetError::General("RLE stream too long".to_string()));
+            return Err(ParquetError::general("RLE stream too long"));
         }
 
         Ok(Self {
@@ -210,17 +210,16 @@ impl<'a> HybridDecoder<'a> {
 
             if b & 0x80 == 0 {
                 self.data = self.data.get(i + 1..).unwrap_or_default();
-                return u32::try_from(v)
-                    .map_err(|_| ParquetError::General(format!("RLE run header {v} exceeds u32")));
+                return u32::try_from(v).map_err(|_| {
+                    ParquetError::general_fmt(format_args!("RLE run header {v} exceeds u32"))
+                });
             }
         }
 
         if self.data.len() < 10 && self.data.iter().all(|&b| b & 0x80 != 0) {
             Err(eof("a run header ends"))
         } else {
-            Err(ParquetError::General(
-                "RLE run header overflows u64".to_string(),
-            ))
+            Err(ParquetError::general("RLE run header overflows u64"))
         }
     }
 
@@ -338,9 +337,7 @@ impl<'a> HybridDecoder<'a> {
     #[inline(always)]
     pub fn next_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
         if max == 0 {
-            return Err(ParquetError::InvalidInput(
-                "next run of at most 0 values".to_string(),
-            ));
+            return Err(ParquetError::invalid_input("next run of at most 0 values"));
         }
 
         loop {
@@ -401,7 +398,7 @@ impl<'a> HybridDecoder<'a> {
     #[inline(always)]
     pub(crate) fn for_each_bit_run(&mut self, n: usize, to: &mut impl BitRuns) -> Result<()> {
         if self.bit_width != 1 {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "bit width {} is not 1",
                 self.bit_width
             )));
@@ -505,9 +502,7 @@ impl<'a> HybridDecoder<'a> {
     /// Peeks the next run of at most `max` values without consuming it.
     pub fn peek_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
         if max == 0 {
-            return Err(ParquetError::InvalidInput(
-                "peek run of at most 0 values".to_string(),
-            ));
+            return Err(ParquetError::invalid_input("peek run of at most 0 values"));
         }
 
         while self.rle_left == 0 && self.packed_left == 0 {
@@ -558,7 +553,7 @@ impl<'a> HybridDecoder<'a> {
     pub fn decode_checked(&mut self, n: usize, bound: u32, out: &mut Vec<u32>) -> Result<()> {
         self.decode_vec::<u32, true>(n, out, |max| {
             if n > 0 && max >= bound {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "RLE value {max} out of bounds of {bound}"
                 )));
             }
@@ -599,7 +594,7 @@ impl<'a> HybridDecoder<'a> {
         dst: &mut [MaybeUninit<T>],
     ) -> Result<u32> {
         if self.bit_width > T::MAX_WIDTH {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "bit width {} exceeds {} bits",
                 self.bit_width,
                 T::MAX_WIDTH
@@ -637,7 +632,7 @@ impl<'a> HybridDecoder<'a> {
     /// many are set.
     pub fn decode_bits(&mut self, n: usize, out: &mut BitBufferBuilder) -> Result<usize> {
         if self.bit_width != 1 {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "bit width {} is not 1",
                 self.bit_width
             )));

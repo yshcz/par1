@@ -104,7 +104,7 @@ pub(crate) fn append_prefixed(
 ) -> Result<()> {
     let len = values.len();
     if from.checked_add(p).is_none_or(|end| end > len) {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "prefix of {p} bytes at {from} past the {len} bytes of values"
         )));
     }
@@ -189,7 +189,7 @@ unsafe fn copy_any(value: &[u8], dst: *mut u8) {
 
 #[cold]
 fn alloc_error(what: std::fmt::Arguments<'_>) -> ParquetError {
-    ParquetError::General(format!("cannot allocate {what}"))
+    ParquetError::general_fmt(format_args!("cannot allocate {what}"))
 }
 
 /// Reserves room for `additional` more elements in `v`, or returns an error
@@ -503,11 +503,11 @@ impl<O: Offset> Drop for ByteOut<'_, O> {
 #[cold]
 fn stale_offsets<O>(last: Option<usize>, base: usize) -> ParquetError {
     match last {
-        Some(last) if last != base => ParquetError::InvalidInput(format!(
+        Some(last) if last != base => ParquetError::invalid_input_fmt(format_args!(
             "offsets end at {:?}, not at the {base} bytes of values",
             Some(last)
         )),
-        _ => ParquetError::InvalidInput(format!(
+        _ => ParquetError::invalid_input_fmt(format_args!(
             "{base} bytes of values overflow {}-bit offsets",
             8 * size_of::<O>()
         )),
@@ -516,7 +516,7 @@ fn stale_offsets<O>(last: Option<usize>, base: usize) -> ParquetError {
 
 #[cold]
 fn past_source(len: usize) -> ParquetError {
-    ParquetError::General(format!("value of {len} bytes past its source"))
+    ParquetError::general_fmt(format_args!("value of {len} bytes past its source"))
 }
 
 #[cfg(test)]

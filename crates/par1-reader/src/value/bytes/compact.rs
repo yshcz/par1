@@ -25,7 +25,7 @@ fn arena(pool: Option<&Arc<PagePool>>, need: usize, max_cap: usize) -> Result<Ve
     };
     let mut vec = Vec::new();
     vec.try_reserve_exact(room).map_err(|e| {
-        ParquetError::General(format!("cannot allocate {room} bytes of values: {e}"))
+        ParquetError::general_fmt(format_args!("cannot allocate {room} bytes of values: {e}"))
     })?;
     Ok(vec)
 }
@@ -130,7 +130,7 @@ impl Views {
                 self.keep_buffers.get(i).copied().unwrap_or(false) || keep_shared_dict(i, r, b_len);
             if keep || r.saturating_mul(4) >= b_len.saturating_mul(3) {
                 let new_idx = u32::try_from(new_buffers.len())
-                    .map_err(|_| ParquetError::General("too many view buffers".to_string()))?;
+                    .map_err(|_| ParquetError::general("too many view buffers"))?;
                 plans[i] = Plan::Keep(new_idx);
                 new_buffers.push(std::mem::replace(buf, Storage::Owned(Vec::new())));
                 continue;
@@ -169,7 +169,7 @@ impl Views {
             Vec::new()
         };
         let mut compact_buf_idx = u32::try_from(new_buffers.len())
-            .map_err(|_| ParquetError::General("too many view buffers".to_string()))?;
+            .map_err(|_| ParquetError::general("too many view buffers"))?;
 
         for v in &mut self.views {
             let len = *v as u32 as usize;
@@ -194,9 +194,8 @@ impl Views {
                     let slice = &self.buffers[old_idx].bytes()[old_off..old_off + len];
                     if compact_data.len().saturating_add(len) > u32::MAX as usize {
                         new_buffers.push(seal(pool.as_ref(), std::mem::take(&mut compact_data)));
-                        compact_buf_idx = u32::try_from(new_buffers.len()).map_err(|_| {
-                            ParquetError::General("too many view buffers".to_string())
-                        })?;
+                        compact_buf_idx = u32::try_from(new_buffers.len())
+                            .map_err(|_| ParquetError::general("too many view buffers"))?;
                     }
                     let new_off = compact_data.len() as u32;
                     compact_data.extend_from_slice(slice);

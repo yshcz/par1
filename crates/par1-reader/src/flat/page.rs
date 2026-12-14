@@ -119,7 +119,7 @@ impl OwnedLevels {
             PinnedSlice::try_new(bytes, |raw| {
                 let (_, def, end) = v2_levels(raw, rep_levels_len, def_levels_len)?;
                 if end > total_size {
-                    return Err(ParquetError::EOF(format!(
+                    return Err(ParquetError::eof_fmt(format_args!(
                         "levels of {rep_levels_len} and {def_levels_len} bytes overrun a page of {total_size} bytes"
                     )));
                 }
@@ -375,7 +375,7 @@ impl PageDecoder {
 /// Builds the standard error for a misaligned sparse data page.
 #[cold]
 pub(super) fn sparse_page_mismatch(loc: PageLocationMeta, cursor_row: u64) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "sparse page {} starts at row {}, expected row {cursor_row}",
         loc.page_ordinal, loc.first_row_index
     ))
@@ -441,24 +441,24 @@ fn decode_v1_level_bounds(
         Encoding::RLE => {
             if stream.avail_len() < 4 {
                 if total_size < 4 {
-                    return Err(ParquetError::EOF(
-                        "Data Page v1 RLE levels truncated in length prefix".to_string(),
+                    return Err(ParquetError::eof(
+                        "Data Page v1 RLE levels truncated in length prefix",
                     ));
                 }
                 pages.fill_decompressing_to(stream, tile_step.min(total_size))?;
             }
             let avail = stream.avail();
             if avail.len() < 4 {
-                return Err(ParquetError::EOF(
-                    "Data Page v1 RLE levels truncated in length prefix".to_string(),
+                return Err(ParquetError::eof(
+                    "Data Page v1 RLE levels truncated in length prefix",
                 ));
             }
             let rle_len = u32::from_le_bytes([avail[0], avail[1], avail[2], avail[3]]) as usize;
-            let end = 4usize.checked_add(rle_len).ok_or_else(|| {
-                ParquetError::EOF("Data Page v1 RLE levels length overflow".to_string())
-            })?;
+            let end = 4usize
+                .checked_add(rle_len)
+                .ok_or_else(|| ParquetError::eof("Data Page v1 RLE levels length overflow"))?;
             if end > total_size {
-                return Err(ParquetError::EOF(format!(
+                return Err(ParquetError::eof_fmt(format_args!(
                     "Data Page v1 RLE levels of {rle_len} bytes overrun page of {total_size} bytes"
                 )));
             }
@@ -466,7 +466,7 @@ fn decode_v1_level_bounds(
                 pages.fill_decompressing_to(stream, end.max(tile_step).min(total_size))?;
             }
             if end > stream.avail_len() {
-                return Err(ParquetError::EOF(format!(
+                return Err(ParquetError::eof_fmt(format_args!(
                     "Data Page v1 RLE levels of {rle_len} bytes overrun page of {} bytes",
                     stream.avail_len()
                 )));
@@ -477,10 +477,10 @@ fn decode_v1_level_bounds(
         Encoding::BIT_PACKED => {
             let bit_width = level_bit_width(max_def);
             let end = packed_len(num_values as usize, bit_width).ok_or_else(|| {
-                ParquetError::EOF("Data Page v1 BIT_PACKED levels length overflow".to_string())
+                ParquetError::eof("Data Page v1 BIT_PACKED levels length overflow")
             })?;
             if end > total_size {
-                return Err(ParquetError::EOF(format!(
+                return Err(ParquetError::eof_fmt(format_args!(
                     "Data Page v1 BIT_PACKED levels of {end} bytes overrun page of {total_size} bytes"
                 )));
             }
@@ -488,7 +488,7 @@ fn decode_v1_level_bounds(
                 pages.fill_decompressing_to(stream, end.max(tile_step).min(total_size))?;
             }
             if end > stream.avail_len() {
-                return Err(ParquetError::EOF(format!(
+                return Err(ParquetError::eof_fmt(format_args!(
                     "Data Page v1 BIT_PACKED levels of {end} bytes overrun page of {} bytes",
                     stream.avail_len()
                 )));

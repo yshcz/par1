@@ -47,7 +47,7 @@ pub fn max_encoded_len(num_values: usize, bit_width: u8) -> usize {
 /// Values must fit in `bit_width` bits.
 pub fn encode_hybrid(values: &[u32], bit_width: u8, out: &mut Vec<u8>) -> Result<()> {
     if bit_width > 32 {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "invalid RLE bit width {bit_width}"
         )));
     }
@@ -161,7 +161,7 @@ fn put_rle(bit_width: usize, out: &mut [u8], mut count: usize, v: u32) -> usize 
 /// Levels must fit in `bit_width` bits.
 pub fn encode_levels(levels: &[u8], bit_width: u8, out: &mut Vec<u8>) -> Result<()> {
     if !(1..=8).contains(&bit_width) {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "invalid level bit width {bit_width}"
         )));
     }

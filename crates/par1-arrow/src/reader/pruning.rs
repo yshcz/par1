@@ -8,7 +8,7 @@ use super::{ParquetError, PreparedMetadata, Result};
 pub use par1_reader::pruning::{StatisticsTrustPolicy, check_bloom_filter};
 
 fn wrong_type() -> ParquetError {
-    ParquetError::General("unexpected statistics type".to_owned())
+    ParquetError::general("unexpected statistics type")
 }
 
 /// Turns the statistics of one leaf column into Arrow arrays, one entry per
@@ -27,7 +27,9 @@ impl<'a> StatisticsConverter<'a> {
             .leaf_mapping()
             .arrow_field_for_leaf(leaf_index)
             .ok_or_else(|| {
-                ParquetError::InvalidInput(format!("The file has no leaf column {leaf_index}"))
+                ParquetError::invalid_input_fmt(format_args!(
+                    "The file has no leaf column {leaf_index}"
+                ))
             })?;
         let inner = par1_reader::StatisticsConverter::try_new(&metadata.native, leaf_index)?;
         Ok(Self { inner, field })
@@ -37,7 +39,9 @@ impl<'a> StatisticsConverter<'a> {
     /// (see [`LeafMapping::leaf_for_name`](super::LeafMapping::leaf_for_name)). Fails if there is none.
     pub fn for_name(metadata: &'a PreparedMetadata, name: &str) -> Result<Self> {
         let leaf = metadata.leaf_mapping().leaf_for_name(name).ok_or_else(|| {
-            ParquetError::InvalidInput(format!("The file has no primitive column {name:?}"))
+            ParquetError::invalid_input_fmt(format_args!(
+                "The file has no primitive column {name:?}"
+            ))
         })?;
         Self::try_new(metadata, leaf)
     }

@@ -135,7 +135,7 @@ impl<T> Values<T> {
     pub fn clone_shared(&self) -> Result<Self> {
         match self {
             Self::Shared(values) => Ok(Self::Shared(values.clone())),
-            Self::Owned(_) => Err(IrError::Invalid("cannot clone unshared values")),
+            Self::Owned(_) => Err(IrError::invalid("cannot clone unshared values")),
         }
     }
 }
@@ -336,7 +336,7 @@ impl ColumnData {
                 } else if owner.is_some() {
                     Arc::new(values.clone_pinned())
                 } else {
-                    return Err(IrError::Invalid("cannot clone unshared dictionary values"));
+                    return Err(IrError::invalid("cannot clone unshared dictionary values"));
                 },
             },
             Self::RunEndEncoded { run_ends, values } => Self::RunEndEncoded {

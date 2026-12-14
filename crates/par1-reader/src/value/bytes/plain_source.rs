@@ -156,8 +156,8 @@ pub(crate) fn skip_plain_bytes_streamed(
             let len =
                 u32::from_le_bytes([avail[p], avail[p + 1], avail[p + 2], avail[p + 3]]) as usize;
             let Some(end) = p.checked_add(4).and_then(|s| s.checked_add(len)) else {
-                return Err(ParquetError::EOF(
-                    "PLAIN byte array value extends past end of page".to_string(),
+                return Err(ParquetError::eof(
+                    "PLAIN byte array value extends past end of page",
                 ));
             };
             if end > avail.len() {
@@ -176,16 +176,15 @@ pub(crate) fn skip_plain_bytes_streamed(
             p.checked_add(4)
                 .and_then(|s| s.checked_add(len))
                 .ok_or_else(|| {
-                    ParquetError::EOF("PLAIN byte array value extends past end of page".to_string())
+                    ParquetError::eof("PLAIN byte array value extends past end of page")
                 })?
         } else {
-            p.checked_add(4).ok_or_else(|| {
-                ParquetError::EOF("PLAIN byte array truncated in length prefix".to_string())
-            })?
+            p.checked_add(4)
+                .ok_or_else(|| ParquetError::eof("PLAIN byte array truncated in length prefix"))?
         };
         if need > total_size {
-            return Err(ParquetError::EOF(
-                "PLAIN byte array value extends past end of page".to_string(),
+            return Err(ParquetError::eof(
+                "PLAIN byte array value extends past end of page",
             ));
         }
         let target = need
@@ -193,8 +192,8 @@ pub(crate) fn skip_plain_bytes_streamed(
             .min(total_size);
         pages.fill_decompressing_to(page, target)?;
         if need > page.avail_len() {
-            return Err(ParquetError::EOF(
-                "PLAIN byte array value extends past end of page".to_string(),
+            return Err(ParquetError::eof(
+                "PLAIN byte array value extends past end of page",
             ));
         }
     }

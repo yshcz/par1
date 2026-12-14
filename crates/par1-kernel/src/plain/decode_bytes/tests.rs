@@ -814,9 +814,9 @@ fn decode_views_available_matches_decode_views_long_across_tile_cuts() {
 #[test]
 fn utf8_error_precedes_truncation_and_offset_overflow() {
     fn assert_utf8_err(err: ParquetError) {
-        match err {
-            ParquetError::General(msg) => {
-                assert_eq!(msg, "invalid UTF-8 in a byte array value")
+        match err.kind() {
+            par1_format::errors::ParquetErrorKind::General(msg) => {
+                assert_eq!(msg.as_ref(), "invalid UTF-8 in a byte array value");
             }
             other => panic!("expected invalid UTF-8 error, got {other:?}"),
         }
@@ -836,8 +836,10 @@ fn utf8_error_precedes_truncation_and_offset_overflow() {
     // When all complete values before truncation are valid UTF-8, `EOF` wins.
     let good_short = page_of(&[b"valid-only".to_vec()]);
     assert!(matches!(
-        decode_views_long(&good_short, 50, true, 0, 0, &mut views),
-        Err(ParquetError::EOF(_))
+        (decode_views_long(&good_short, 50, true, 0, 0, &mut views))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::EOF(_))
     ));
 
     // 2. Invalid UTF-8 before a `u32` view-offset overflow must precede the
@@ -874,8 +876,10 @@ fn utf8_error_precedes_truncation_and_offset_overflow() {
     let mut offsets = Vec::<i32>::new();
     let mut values = Vec::new();
     assert!(matches!(
-        decode_offsets(&good_short, 50, true, usize::MAX, &mut offsets, &mut values),
-        Err(ParquetError::EOF(_))
+        (decode_offsets(&good_short, 50, true, usize::MAX, &mut offsets, &mut values))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::EOF(_))
     ));
 }
 
@@ -935,7 +939,7 @@ fn fixed_stride_long_blocks_match_view_of_and_validate_utf8() {
         let err = decode_views_long(&bad_page, EQUAL_BLOCK + 1, true, buf_id, base, &mut views)
             .unwrap_err();
         assert!(
-            matches!(err, ParquetError::General(ref m) if m == "invalid UTF-8 in a byte array value"),
+            matches!(err.kind(), par1_format::errors::ParquetErrorKind::General(m) if m == "invalid UTF-8 in a byte array value"),
             "expected UTF-8 error before EOF, got {err:?}"
         );
         assert!(views.is_empty());
@@ -944,7 +948,7 @@ fn fixed_stride_long_blocks_match_view_of_and_validate_utf8() {
             decode_views_available(&bad_page, EQUAL_BLOCK + 1, true, buf_id, base, &mut views)
                 .unwrap_err();
         assert!(
-            matches!(err, ParquetError::General(ref m) if m == "invalid UTF-8 in a byte array value"),
+            matches!(err.kind(), par1_format::errors::ParquetErrorKind::General(m) if m == "invalid UTF-8 in a byte array value"),
             "expected UTF-8 error in decode_views_available, got {err:?}"
         );
         assert!(views.is_empty());

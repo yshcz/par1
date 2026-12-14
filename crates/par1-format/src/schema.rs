@@ -21,7 +21,7 @@ use crate::types::{
 pub const MAX_SCHEMA_DEPTH: usize = 1024;
 
 fn general(message: String) -> ParquetError {
-    ParquetError::General(message)
+    ParquetError::general(message)
 }
 
 /// A primitive leaf node of a Parquet schema.

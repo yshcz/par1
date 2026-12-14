@@ -309,8 +309,8 @@ impl IoScheduler {
     /// [`IoRequest`] that now has all its bytes, each exactly once.
     ///
     /// Fails, and changes nothing, if `id` is not a fetch in flight, or
-    /// `data` is shorter than its range ([`ParquetError::EOF`]) or longer
-    /// ([`ParquetError::InvalidInput`]); the fetch can then be completed
+    /// `data` is shorter than its range ([`ParquetErrorKind::EOF`](par1_format::errors::ParquetErrorKind::EOF)) or longer
+    /// ([`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)); the fetch can then be completed
     /// again, or failed.
     pub fn complete(
         &mut self,
@@ -582,7 +582,7 @@ fn validate_and_register_live(live: &mut HashSet<RequestId>, requests: &[IoReque
             for prev in &requests[..idx] {
                 live.remove(&prev.id);
             }
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "I/O request {:?} has the reversed range {:?}",
                 r.id, r.range
             )));
@@ -591,7 +591,7 @@ fn validate_and_register_live(live: &mut HashSet<RequestId>, requests: &[IoReque
             for prev in &requests[..idx] {
                 live.remove(&prev.id);
             }
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "I/O request {:?} is registered twice",
                 r.id
             )));
@@ -602,12 +602,12 @@ fn validate_and_register_live(live: &mut HashSet<RequestId>, requests: &[IoReque
 
 fn validate_fetch_len(id: FetchId, expected: u64, got: u64) -> Result<()> {
     if got < expected {
-        return Err(ParquetError::EOF(format!(
+        return Err(ParquetError::eof_fmt(format_args!(
             "{id:?} returned {got} bytes, its range has {expected}"
         )));
     }
     if got > expected {
-        return Err(ParquetError::InvalidInput(format!(
+        return Err(ParquetError::invalid_input_fmt(format_args!(
             "{id:?} returned {got} bytes, more than the {expected} of its range"
         )));
     }
@@ -615,7 +615,7 @@ fn validate_fetch_len(id: FetchId, expected: u64, got: u64) -> Result<()> {
 }
 
 fn not_in_flight(id: FetchId) -> ParquetError {
-    ParquetError::InvalidInput(format!("{id:?} is not a fetch in flight"))
+    ParquetError::invalid_input_fmt(format_args!("{id:?} is not a fetch in flight"))
 }
 
 fn saturate_u64(bytes: u128) -> u64 {

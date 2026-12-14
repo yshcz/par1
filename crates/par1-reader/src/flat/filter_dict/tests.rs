@@ -918,8 +918,6 @@ fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
 
 #[test]
 fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
-    use par1_format::errors::ParquetError;
-
     use super::raw_bytes::{RawDictBytesMode, eval_raw_plain_dict_bytes};
     use crate::filter::compile::BytesPred;
 
@@ -963,7 +961,7 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
     )
     .unwrap_err();
     assert!(
-        !matches!(err, ParquetError::EOF(_)),
+        !matches!(err.kind(), par1_format::errors::ParquetErrorKind::EOF(_)),
         "invalid UTF-8 precedes truncation; got {err:?}"
     );
 
@@ -972,28 +970,32 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
     let mut trunc_hdr = encode_plain_byte_array_dict(&[b"Paris"]);
     trunc_hdr.extend_from_slice(&[1, 2]);
     assert!(matches!(
-        eval_raw_plain_dict_bytes(
+        (eval_raw_plain_dict_bytes(
             &trunc_hdr,
             2,
             &anchored,
             RawDictBytesMode::Utf8Strict,
             false
-        ),
-        Err(ParquetError::EOF(_))
+        ))
+        .as_ref()
+        .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::EOF(_))
     ));
 
     let mut trunc_payload = encode_plain_byte_array_dict(&[b"Paris"]);
     trunc_payload.extend_from_slice(&10u32.to_le_bytes());
     trunc_payload.extend_from_slice(b"abc");
     assert!(matches!(
-        eval_raw_plain_dict_bytes(
+        (eval_raw_plain_dict_bytes(
             &trunc_payload,
             2,
             &anchored,
             RawDictBytesMode::Binary,
             false
-        ),
-        Err(ParquetError::EOF(_))
+        ))
+        .as_ref()
+        .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::EOF(_))
     ));
 
     // Untrusted huge `dict_len` on a tiny body must fail before allocating
@@ -1010,13 +1012,15 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
     )
     .unwrap_err();
     assert!(
-        !matches!(err, ParquetError::EOF(_)),
+        !matches!(err.kind(), par1_format::errors::ParquetErrorKind::EOF(_)),
         "Utf8Strict must report invalid UTF-8 before EOF on huge dict_len; got {err:?}"
     );
     for mode in [RawDictBytesMode::Utf8Replace, RawDictBytesMode::Binary] {
         assert!(matches!(
-            eval_raw_plain_dict_bytes(&tiny_bad, huge_dict_len, &anchored, mode, false),
-            Err(ParquetError::EOF(_))
+            (eval_raw_plain_dict_bytes(&tiny_bad, huge_dict_len, &anchored, mode, false))
+                .as_ref()
+                .map_err(|e| e.kind()),
+            Err(par1_format::errors::ParquetErrorKind::EOF(_))
         ));
     }
 
@@ -1027,8 +1031,10 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
         RawDictBytesMode::Binary,
     ] {
         assert!(matches!(
-            eval_raw_plain_dict_bytes(&tiny_ok, huge_dict_len, &anchored, mode, false),
-            Err(ParquetError::EOF(_))
+            (eval_raw_plain_dict_bytes(&tiny_ok, huge_dict_len, &anchored, mode, false))
+                .as_ref()
+                .map_err(|e| e.kind()),
+            Err(par1_format::errors::ParquetErrorKind::EOF(_))
         ));
     }
 }

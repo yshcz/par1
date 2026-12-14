@@ -57,7 +57,7 @@ pub fn encoded_values_nullable(mut data_type: &DataType) -> bool {
 /// dictionary or run-end encoded array of one, through any layers of them.
 pub fn check_flat(data_type: &DataType) -> Result<()> {
     if logical_type(data_type).is_nested() {
-        return Err(ParquetError::NYI(format!(
+        return Err(ParquetError::nyi_fmt(format_args!(
             "par1 cannot write {data_type} columns yet"
         )));
     }
@@ -151,7 +151,7 @@ fn wide_keys<K: ArrowNativeType>(keys: &ScalarBuffer<K>, len: usize) -> ScalarBu
 /// [`DictionaryArray::try_new`], wrapping any Arrow error in
 /// [`ParquetError::External`].
 fn dictionary_array(keys: UInt32Array, values: ArrayRef) -> Result<DictionaryArray<UInt32Type>> {
-    DictionaryArray::try_new(keys, values).map_err(|e| ParquetError::External(Box::new(e)))
+    DictionaryArray::try_new(keys, values).map_err(|e| ParquetError::external(Box::new(e)))
 }
 
 /// The rows of `keys` with validity `nulls` into `inner`, a normalized
@@ -288,8 +288,8 @@ fn runs_at<R: RunEndIndexType>(
     };
 
     if !ok {
-        return Err(ParquetError::General(
-            "run ends not positive and increasing up to the length of the run array".to_string(),
+        return Err(ParquetError::general(
+            "run ends not positive and increasing up to the length of the run array",
         ));
     }
 
@@ -308,8 +308,8 @@ fn runs_at<R: RunEndIndexType>(
 /// Only those run ends are read, so that a slice costs its own runs.
 pub fn runs_as_dictionary<R: RunEndIndexType>(runs: &RunArray<R>) -> Result<ArrayRef> {
     let invalid = || {
-        ParquetError::General(
-            "run ends not positive and increasing up to the length of the run array".to_string(),
+        ParquetError::general(
+            "run ends not positive and increasing up to the length of the run array",
         )
     };
 
@@ -351,7 +351,7 @@ pub fn runs_as_dictionary<R: RunEndIndexType>(runs: &RunArray<R>) -> Result<Arra
 /// Returns an error unless the validity of `array`, if any, has its length.
 pub fn check_nulls(array: &dyn Array) -> Result<()> {
     if array.nulls().is_some_and(|n| n.len() != array.len()) {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "validity of another length than its {} array",
             array.data_type()
         )));
@@ -374,8 +374,8 @@ fn check_keys<K: ArrowNativeType>(
     }
 
     if !ok {
-        return Err(ParquetError::General(
-            "dictionary key out of bounds of its dictionary".to_string(),
+        return Err(ParquetError::general(
+            "dictionary key out of bounds of its dictionary",
         ));
     }
 
@@ -389,7 +389,7 @@ fn downcast_keyed(array: &dyn Array) -> Result<&DictionaryArray<UInt32Type>> {
         .as_any()
         .downcast_ref::<DictionaryArray<UInt32Type>>()
         .ok_or_else(|| {
-            ParquetError::InvalidInput(format!(
+            ParquetError::invalid_input_fmt(format_args!(
                 "Incompatible type: column expects dictionary values, got {}",
                 array.data_type()
             ))

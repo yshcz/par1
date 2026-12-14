@@ -333,8 +333,8 @@ impl FlatLeaf {
             eval(arr)?
         };
         if buf.len() != arr.len() {
-            return Err(ParquetError::General(
-                "dictionary predicate returned a mask of the wrong length".into(),
+            return Err(ParquetError::general(
+                "dictionary predicate returned a mask of the wrong length",
             ));
         }
         let entry = Arc::new(DictMaskCache::from_mask(&buf, null_matches));

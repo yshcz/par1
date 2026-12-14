@@ -212,7 +212,7 @@ pub(crate) fn run_batch_filter(batch: &IrBatch, filter: &dyn BatchFilter) -> Res
 
 fn check_mask_len(pass: &Bitmap, expected: usize) -> Result<()> {
     if pass.len() != expected {
-        return Err(ParquetError::InvalidInput(format!(
+        return Err(ParquetError::invalid_input_fmt(format_args!(
             "Predicate returned {} rows, expected {expected}",
             pass.len()
         )));
@@ -221,7 +221,7 @@ fn check_mask_len(pass: &Bitmap, expected: usize) -> Result<()> {
 }
 
 fn layout_error() -> ParquetError {
-    ParquetError::General("Filter input does not match its native column layout".into())
+    ParquetError::general("Filter input does not match its native column layout")
 }
 
 fn validity(column: &IrColumn, start: usize, len: usize) -> Result<Option<Mask<'_>>> {

@@ -961,8 +961,14 @@ fn error_is_small_copy_and_converts() {
     assert!(std::mem::size_of::<ThriftError>() <= 24);
     let e = ThriftError::Eof;
     let (a, b) = (e, e);
-    assert!(matches!(ParquetError::from(a), ParquetError::EOF(_)));
-    assert!(matches!(ParquetError::from(b), ParquetError::EOF(_)));
+    assert!(matches!(
+        ParquetError::from(a).kind(),
+        crate::errors::ParquetErrorKind::EOF(_)
+    ));
+    assert!(matches!(
+        ParquetError::from(b).kind(),
+        crate::errors::ParquetErrorKind::EOF(_)
+    ));
     for e in [
         ThriftError::VarintOverflow,
         ThriftError::IntOverflow,
@@ -982,8 +988,8 @@ fn error_is_small_copy_and_converts() {
         ThriftError::Invalid("negative length"),
     ] {
         let message = e.to_string();
-        match ParquetError::from(e) {
-            ParquetError::General(m) => assert_eq!(m, message),
+        match ParquetError::from(e).kind() {
+            crate::errors::ParquetErrorKind::General(m) => assert_eq!(m.as_ref(), message),
             other => panic!("{other:?}"),
         }
     }

@@ -418,11 +418,14 @@ impl PreparedMetadata {
 
     /// Attempts to read the file with the caller's Arrow schema.
     pub fn with_requested_schema(&self, schema: SchemaRef) -> Result<Self> {
-        let requested = schema_from_arrow(&schema).map_err(|error| match error {
-            ParquetError::NYI(message) => ParquetError::InvalidInput(format!(
-                "Requested schema cannot be read from Parquet: {message}"
-            )),
-            other => other,
+        let requested = schema_from_arrow(&schema).map_err(|error| {
+            if let par1_format::errors::ParquetErrorKind::NYI(message) = error.kind() {
+                ParquetError::invalid_input_fmt(format_args!(
+                    "Requested schema cannot be read from Parquet: {message}"
+                ))
+            } else {
+                error
+            }
         })?;
         Self::from_native(self.native.with_requested_schema(&requested)?)
     }

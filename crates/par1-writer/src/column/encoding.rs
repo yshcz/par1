@@ -47,9 +47,7 @@ pub(crate) fn check_encoding(descr: &ColumnDescriptor, props: &WriteOptions) -> 
         ),
         PhysicalType::FLOAT | PhysicalType::DOUBLE => {
             if encoding == Encoding::ALP {
-                return Err(ParquetError::NYI(
-                    "par1 does not support ALP encoding yet".to_string(),
-                ));
+                return Err(ParquetError::nyi("par1 does not support ALP encoding yet"));
             }
 
             matches!(encoding, Encoding::PLAIN | Encoding::BYTE_STREAM_SPLIT)
@@ -61,7 +59,7 @@ pub(crate) fn check_encoding(descr: &ColumnDescriptor, props: &WriteOptions) -> 
                 Encoding::PLAIN
                 | Encoding::DELTA_LENGTH_BYTE_ARRAY
                 | Encoding::DELTA_BYTE_ARRAY => Ok(()),
-                _ => Err(ParquetError::General(format!(
+                _ => Err(ParquetError::general_fmt(format_args!(
                     "unsupported encoding {encoding} for byte array"
                 ))),
             };
@@ -78,14 +76,16 @@ pub(crate) fn check_encoding(descr: &ColumnDescriptor, props: &WriteOptions) -> 
 
     #[expect(deprecated, reason = "BIT_PACKED is rejected here")]
     let error = match encoding {
-        Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => ParquetError::General(
-            "Cannot initialize this encoding through this function".to_string(),
-        ),
-        Encoding::ALP => ParquetError::General(format!(
+        Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
+            ParquetError::general("Cannot initialize this encoding through this function")
+        }
+        Encoding::ALP => ParquetError::general_fmt(format_args!(
             "Encoding {encoding} only supports FLOAT and DOUBLE, got {physical}"
         )),
-        Encoding::BIT_PACKED => ParquetError::NYI(format!("Encoding {encoding} is not supported")),
-        _ => ParquetError::NYI(format!(
+        Encoding::BIT_PACKED => {
+            ParquetError::nyi_fmt(format_args!("Encoding {encoding} is not supported"))
+        }
+        _ => ParquetError::nyi_fmt(format_args!(
             "Encoding {encoding} is not supported for physical type {physical:?}"
         )),
     };

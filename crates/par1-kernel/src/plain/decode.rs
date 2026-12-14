@@ -53,7 +53,7 @@ fn bytes_of(input: &[u8], n: usize, width: usize) -> Result<usize> {
     n.checked_mul(width)
         .filter(|&b| b <= input.len())
         .ok_or_else(|| {
-            ParquetError::EOF(format!(
+            ParquetError::eof_fmt(format_args!(
                 "{n} PLAIN values of {width} bytes in {} bytes",
                 input.len()
             ))
@@ -865,10 +865,10 @@ pub(crate) fn decimal_from_be<T: DecimalNative>(b: &[u8]) -> Option<T> {
 #[cold]
 pub(crate) fn decimal_error<T>(len: usize) -> ParquetError {
     match len > MAX_DECIMAL_LEN {
-        true => ParquetError::General(format!(
+        true => ParquetError::general_fmt(format_args!(
             "decimal of {len} bytes, longer than the {MAX_DECIMAL_LEN} a decimal may take"
         )),
-        false => ParquetError::General(format!(
+        false => ParquetError::general_fmt(format_args!(
             "decimal of {len} bytes overflows {} bytes",
             size_of::<T>()
         )),
@@ -883,7 +883,7 @@ fn decode_wide<T: DecimalNative>(
     out: &mut Vec<T>,
 ) -> Result<usize> {
     if width == 0 {
-        return Err(ParquetError::General("decimal of 0 bytes".to_string()));
+        return Err(ParquetError::general("decimal of 0 bytes"));
     }
 
     let bytes = bytes_of(input, n, width)?;
@@ -1099,7 +1099,7 @@ pub fn decode_bool(
         .checked_add(n)
         .filter(|&end| end.div_ceil(8) <= input.len())
         .ok_or_else(|| {
-            ParquetError::EOF(format!(
+            ParquetError::eof_fmt(format_args!(
                 "{n} PLAIN booleans from bit {bit_offset} of {} bytes",
                 input.len()
             ))

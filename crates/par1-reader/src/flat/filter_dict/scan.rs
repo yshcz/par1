@@ -60,14 +60,14 @@ fn eval_dense_keys(
     let mut words = [0u64; DICT_EVAL_CHUNK.div_ceil(64)];
     while left > 0 {
         let Some(run) = indices.next_run(left)? else {
-            return Err(ParquetError::EOF(format!(
+            return Err(ParquetError::eof_fmt(format_args!(
                 "dictionary index stream ends before {count} values"
             )));
         };
         match run {
             Run::Rle { value, len } => {
                 if value as usize >= cache.dict_len {
-                    return Err(ParquetError::General(format!(
+                    return Err(ParquetError::general_fmt(format_args!(
                         "dictionary index {value} out of bounds for dictionary of length {}",
                         cache.dict_len
                     )));
@@ -185,7 +185,7 @@ fn eval_dense_keys_selected(
     while left > 0 {
         let cur_row = count - left;
         let Some(run) = indices.next_run(left)? else {
-            return Err(ParquetError::EOF(format!(
+            return Err(ParquetError::eof_fmt(format_args!(
                 "dictionary index stream ends before {count} values"
             )));
         };
@@ -197,7 +197,7 @@ fn eval_dense_keys_selected(
                     continue;
                 }
                 if value as usize >= dict_len {
-                    return Err(ParquetError::General(format!(
+                    return Err(ParquetError::general_fmt(format_args!(
                         "dictionary index {value} out of bounds for dictionary of length {dict_len}"
                     )));
                 }
@@ -404,8 +404,8 @@ fn eval_sparse_bitpacked_word(
 ) -> Result<u64> {
     if bit_width == 0 {
         if dict_len == 0 {
-            return Err(ParquetError::General(
-                "dictionary index 0 out of bounds for dictionary of length 0".to_string(),
+            return Err(ParquetError::general(
+                "dictionary index 0 out of bounds for dictionary of length 0",
             ));
         }
         return Ok(if cache.matches_key(0) { sel_word } else { 0 });
@@ -423,7 +423,7 @@ fn eval_sparse_bitpacked_word(
             let raw = u64::from_le(unsafe { ptr.add(byte).cast::<u64>().read_unaligned() });
             let k = ((raw >> shift) & mask_w) as u32;
             if k as usize >= dict_len {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "dictionary index {k} out of bounds for dictionary of length {dict_len}"
                 )));
             }
@@ -441,7 +441,7 @@ fn eval_sparse_bitpacked_word(
             let raw = read_u64_le(src_stream, byte);
             let k = ((raw >> shift) & mask_w) as u32;
             if k as usize >= dict_len {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "dictionary index {k} out of bounds for dictionary of length {dict_len}"
                 )));
             }

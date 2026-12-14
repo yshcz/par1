@@ -749,7 +749,7 @@ impl FlatLeaf {
         }
 
         if done == 0 && n > 0 {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "column chunk read no row of the {} it has left",
                 self.rows_left
             )));
@@ -1221,8 +1221,8 @@ impl FlatLeafDecoder {
         f: impl FnOnce(&mut dyn FlatLeafDecode, &DataType) -> Result<T>,
     ) -> Result<T> {
         if self.spent {
-            return Err(ParquetError::General(
-                "column chunk reader used after an error".to_string(),
+            return Err(ParquetError::general(
+                "column chunk reader used after an error",
             ));
         }
         self.spent = true;

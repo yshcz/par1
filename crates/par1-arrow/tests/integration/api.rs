@@ -104,7 +104,7 @@ fn the_usage_example_runs() {
 
     let missing = read_all(Path::new("/nonexistent/par1-reader"));
     assert!(
-        matches!(&missing, Err(ParquetError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound),
+        matches!(missing.as_ref().map_err(|e| e.kind()), Err(par1_arrow::reader::ParquetErrorKind::Io(e)) if e.kind() == std::io::ErrorKind::NotFound),
         "{missing:?}"
     );
 }
@@ -118,7 +118,13 @@ fn metadata_opens_through_any_source() {
         assert_eq!(meta.arrow_schema().fields().len(), 2);
     }
     let e = MetadataDecoder::from_suffix(3, bytes.slice(..4), OpenOptions::default()).unwrap_err();
-    assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
+    assert!(
+        matches!(
+            e.kind(),
+            par1_arrow::reader::ParquetErrorKind::InvalidInput(_)
+        ),
+        "{e}"
+    );
 }
 
 struct Lowercase;

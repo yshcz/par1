@@ -133,9 +133,9 @@ impl Outcome {
 }
 
 fn ours_end(e: ParquetError) -> End {
-    match e {
-        ParquetError::NYI(m) => End::Nyi(m),
-        e => End::Failed(e.to_string()),
+    match e.kind() {
+        par1_arrow::reader::ParquetErrorKind::NYI(m) => End::Nyi(m.clone().into_owned()),
+        _ => End::Failed(e.to_string()),
     }
 }
 

@@ -97,7 +97,7 @@ pub fn schema_type_from_parquet(t: &pq::Type) -> Result<Type> {
             ..
         } => {
             let Some(repetition) = repetition else {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "Primitive type '{}' has no repetition",
                     t.name()
                 )));
@@ -143,9 +143,7 @@ pub fn schema_descriptor_to_parquet(schema: &SchemaDescriptor) -> Result<pq::Sch
 /// descriptor derives the leaves, their levels and paths.
 pub fn schema_descriptor_from_parquet(schema: &pq::SchemaDescriptor) -> Result<SchemaDescriptor> {
     let Type::Group(root) = schema_type_from_parquet(schema.root_schema())? else {
-        return Err(ParquetError::General(
-            "Root schema must be Group type".to_string(),
-        ));
+        return Err(ParquetError::general("Root schema must be Group type"));
     };
     SchemaDescriptor::try_new(root)
 }
@@ -166,7 +164,7 @@ pub fn column_path_from_parquet(path: &pq::ColumnPath) -> ColumnPath {
 /// converted with [`schema_descriptor_from_parquet`].
 pub fn column_descriptor_from_parquet(column: &pq::ColumnDescriptor) -> Result<ColumnDescriptor> {
     let Type::Primitive(primitive) = schema_type_from_parquet(column.self_type())? else {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "Column '{}' must be a primitive type",
             column.name()
         )));

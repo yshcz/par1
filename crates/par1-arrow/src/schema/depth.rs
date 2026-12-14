@@ -9,7 +9,7 @@ pub(crate) const MAX_TYPE_DEPTH: usize = 2 * super::MAX_NESTING_DEPTH + 2;
 
 pub(crate) fn next_depth(remaining: usize) -> Result<usize> {
     remaining.checked_sub(1).ok_or_else(|| {
-        ParquetError::InvalidInput(format!(
+        ParquetError::invalid_input_fmt(format_args!(
             "Schema types are nested deeper than {MAX_TYPE_DEPTH}"
         ))
     })

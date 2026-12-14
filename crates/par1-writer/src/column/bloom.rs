@@ -116,7 +116,7 @@ impl ChunkHashes {
         if let Some((_, fpp)) = bloom
             && !(0.0..1.0).contains(&fpp)
         {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "False positive probability must be between 0.0 and 1.0, got {fpp}"
             )));
         }

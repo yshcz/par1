@@ -1,20 +1,22 @@
 //! The error type of par1.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
+use std::mem::ManuallyDrop;
 
-/// An error of reading or writing Parquet.
+/// The category and payload of a [`ParquetError`].
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum ParquetError {
+pub enum ParquetErrorKind {
     /// An invalid argument, input or file.
-    General(String),
+    General(Cow<'static, str>),
     /// A part of the format, or a setting, that is not implemented yet.
-    NYI(String),
+    NYI(Cow<'static, str>),
     /// The input ended before the value did.
-    EOF(String),
+    EOF(Cow<'static, str>),
     /// An invalid input value, buffer or schema supplied by the caller.
-    InvalidInput(String),
+    InvalidInput(Cow<'static, str>),
     /// An I/O error of a source or a sink, kept as it was so that the caller
     /// can inspect its [`kind`](std::io::Error::kind) or the error it wraps.
     Io(std::io::Error),
@@ -31,18 +33,189 @@ pub enum ParquetError {
     External(Box<dyn Error + Send + Sync>),
 }
 
+/// An error of reading or writing Parquet.
+///
+/// The payload is heap-allocated behind a single pointer so that `Result<T>`
+/// stays compact (`size_of::<Result<()>>() == size_of::<usize>()`) and error
+/// returns stay in registers.
+pub struct ParquetError(ManuallyDrop<Box<ParquetErrorKind>>);
+
+const _: () = {
+    assert!(size_of::<ParquetError>() == size_of::<usize>());
+    assert!(size_of::<Result<()>>() == size_of::<usize>());
+};
+
 /// A result with a [`ParquetError`].
 pub type Result<T, E = ParquetError> = std::result::Result<T, E>;
 
-impl fmt::Display for ParquetError {
+impl ParquetError {
+    /// Boxes `kind` into a [`ParquetError`].
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn from_kind(kind: ParquetErrorKind) -> Self {
+        Self(ManuallyDrop::new(Box::new(kind)))
+    }
+
+    /// Returns a reference to the underlying [`ParquetErrorKind`].
+    #[inline]
+    #[must_use]
+    pub fn kind(&self) -> &ParquetErrorKind {
+        &self.0
+    }
+
+    /// Consumes the error and returns its [`ParquetErrorKind`].
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn into_kind(self) -> ParquetErrorKind {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, so `Drop::drop` will
+        // not run and the inner `Box` is taken exactly once.
+        *unsafe { ManuallyDrop::take(&mut this.0) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn general_cow(message: Cow<'static, str>) -> Self {
+        Self::from_kind(ParquetErrorKind::General(message))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn nyi_cow(message: Cow<'static, str>) -> Self {
+        Self::from_kind(ParquetErrorKind::NYI(message))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eof_cow(message: Cow<'static, str>) -> Self {
+        Self::from_kind(ParquetErrorKind::EOF(message))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_input_cow(message: Cow<'static, str>) -> Self {
+        Self::from_kind(ParquetErrorKind::InvalidInput(message))
+    }
+
+    /// Constructs a [`ParquetErrorKind::General`] error.
+    #[inline]
+    #[must_use]
+    pub fn general(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::general_cow(message.into())
+    }
+
+    /// Constructs a [`ParquetErrorKind::General`] error from formatted arguments.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn general_fmt(args: fmt::Arguments<'_>) -> Self {
+        Self::from_kind(ParquetErrorKind::General(Cow::Owned(fmt::format(args))))
+    }
+
+    /// Constructs a [`ParquetErrorKind::NYI`] error.
+    #[inline]
+    #[must_use]
+    pub fn nyi(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::nyi_cow(message.into())
+    }
+
+    /// Constructs a [`ParquetErrorKind::NYI`] error from formatted arguments.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn nyi_fmt(args: fmt::Arguments<'_>) -> Self {
+        Self::from_kind(ParquetErrorKind::NYI(Cow::Owned(fmt::format(args))))
+    }
+
+    /// Constructs a [`ParquetErrorKind::EOF`] error.
+    #[inline]
+    #[must_use]
+    pub fn eof(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::eof_cow(message.into())
+    }
+
+    /// Constructs a [`ParquetErrorKind::EOF`] error from formatted arguments.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn eof_fmt(args: fmt::Arguments<'_>) -> Self {
+        Self::from_kind(ParquetErrorKind::EOF(Cow::Owned(fmt::format(args))))
+    }
+
+    /// Constructs a [`ParquetErrorKind::InvalidInput`] error.
+    #[inline]
+    #[must_use]
+    pub fn invalid_input(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::invalid_input_cow(message.into())
+    }
+
+    /// Constructs a [`ParquetErrorKind::InvalidInput`] error from formatted arguments.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn invalid_input_fmt(args: fmt::Arguments<'_>) -> Self {
+        Self::from_kind(ParquetErrorKind::InvalidInput(Cow::Owned(fmt::format(
+            args,
+        ))))
+    }
+
+    /// Constructs a [`ParquetErrorKind::Io`] error.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn io(error: std::io::Error) -> Self {
+        Self::from_kind(ParquetErrorKind::Io(error))
+    }
+
+    /// Constructs a [`ParquetErrorKind::ChecksumMismatch`] error.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn checksum_mismatch(offset: u64, expected: u32, actual: u32) -> Self {
+        Self::from_kind(ParquetErrorKind::ChecksumMismatch {
+            offset,
+            expected,
+            actual,
+        })
+    }
+
+    /// Constructs a [`ParquetErrorKind::External`] error.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn external(error: Box<dyn Error + Send + Sync>) -> Self {
+        Self::from_kind(ParquetErrorKind::External(error))
+    }
+}
+
+impl Drop for ParquetError {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is always initialized until dropped here or moved
+        // out in `into_kind` (which suppresses `Drop`).
+        unsafe { ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
+impl fmt::Debug for ParquetError {
+    #[inline(never)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::General(message) => write!(f, "Parquet error: {message}"),
-            Self::NYI(message) => write!(f, "NYI: {message}"),
-            Self::EOF(message) => write!(f, "EOF: {message}"),
-            Self::InvalidInput(message) => write!(f, "Invalid input: {message}"),
-            Self::Io(e) => write!(f, "IO error: {e}"),
-            Self::ChecksumMismatch {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl fmt::Display for ParquetError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind() {
+            ParquetErrorKind::General(message) => write!(f, "Parquet error: {message}"),
+            ParquetErrorKind::NYI(message) => write!(f, "NYI: {message}"),
+            ParquetErrorKind::EOF(message) => write!(f, "EOF: {message}"),
+            ParquetErrorKind::InvalidInput(message) => write!(f, "Invalid input: {message}"),
+            ParquetErrorKind::Io(e) => write!(f, "IO error: {e}"),
+            ParquetErrorKind::ChecksumMismatch {
                 offset,
                 expected,
                 actual,
@@ -50,35 +223,44 @@ impl fmt::Display for ParquetError {
                 f,
                 "Page checksum mismatch at offset {offset}: expected {expected:#010x}, computed {actual:#010x}"
             ),
-            Self::External(e) => write!(f, "External: {e}"),
+            ParquetErrorKind::External(e) => write!(f, "External: {e}"),
         }
     }
 }
 
 impl Error for ParquetError {
+    #[inline(never)]
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            Self::External(e) => Some(e.as_ref()),
+        match self.kind() {
+            ParquetErrorKind::Io(e) => Some(e),
+            ParquetErrorKind::External(e) => Some(e.as_ref()),
             _ => None,
         }
     }
 }
 
 impl From<std::io::Error> for ParquetError {
+    #[cold]
+    #[inline(never)]
     fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
+        Self::io(e)
     }
 }
 
-/// [`ParquetError::Io`] gives back the I/O error it holds; every other
+/// [`ParquetErrorKind::Io`] gives back the I/O error it holds; every other
 /// variant becomes an error of kind [`Other`](std::io::ErrorKind::Other)
 /// that wraps it.
 impl From<ParquetError> for std::io::Error {
+    #[cold]
+    #[inline(never)]
     fn from(e: ParquetError) -> Self {
-        match e {
-            ParquetError::Io(e) => e,
-            e => Self::other(e),
+        if matches!(e.kind(), ParquetErrorKind::Io(_)) {
+            match e.into_kind() {
+                ParquetErrorKind::Io(io) => io,
+                _ => unreachable!("checked Io variant"),
+            }
+        } else {
+            Self::other(e)
         }
     }
 }
@@ -94,7 +276,7 @@ mod tests {
             "short",
         ));
         assert!(
-            matches!(&e, ParquetError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof)
+            matches!(e.kind(), ParquetErrorKind::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof)
         );
         assert_eq!(e.to_string(), "IO error: short");
         let source = e.source().unwrap();
@@ -106,18 +288,14 @@ mod tests {
                 .is_some_and(|inner| inner.to_string() == "short")
         );
 
-        let other = std::io::Error::from(ParquetError::General("g".to_string()));
+        let other = std::io::Error::from(ParquetError::general("g"));
         assert_eq!(other.kind(), std::io::ErrorKind::Other);
         assert_eq!(other.to_string(), "Parquet error: g");
     }
 
     #[test]
     fn checksum_mismatch_names_the_page() {
-        let e = ParquetError::ChecksumMismatch {
-            offset: 4,
-            expected: 0xdead_beef,
-            actual: 1,
-        };
+        let e = ParquetError::checksum_mismatch(4, 0xdead_beef, 1);
         assert_eq!(
             e.to_string(),
             "Page checksum mismatch at offset 4: expected 0xdeadbeef, computed 0x00000001"

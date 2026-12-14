@@ -20,8 +20,8 @@
 //! ([`Utf8Mode`]). Untrusted inputs are bounded against file size, codec
 //! expansion claims, and per-row nested memory limits.
 //!
-//! Virtual columns return [`ParquetError::NYI`] when configured; `ALP` returns
-//! [`ParquetError::NYI`] when decoded.
+//! Virtual columns return [`ParquetErrorKind::NYI`] when configured; `ALP` returns
+//! [`ParquetErrorKind::NYI`] when decoded.
 //!
 //! # Example
 //!
@@ -97,14 +97,16 @@ pub use value::Utf8Mode;
 
 // The types of the format that the reader's API takes and returns, so that a
 // user need not name `par1_format`.
-pub use par1_format::errors::{ParquetError, Result};
+pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 
 use std::fmt::Display;
 
 /// The error of a body that is not built yet. Every such body calls this,
 /// so that `grep nyi` finds the remaining work.
 fn nyi<T>(what: impl Display) -> Result<T> {
-    Err(ParquetError::NYI(format!("{what} is not implemented yet")))
+    Err(ParquetError::nyi_fmt(format_args!(
+        "{what} is not implemented yet"
+    )))
 }
 
 /// Compile-time `Send` / `Sync` / `Clone` trait assertions for the public API.

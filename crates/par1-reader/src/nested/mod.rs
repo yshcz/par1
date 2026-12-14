@@ -245,7 +245,7 @@ impl BatchBudget {
 
 /// The error of a row whose estimated bytes are past the limit on one row.
 fn row_too_large(bytes: u64, max_row: u64, row: &dyn std::fmt::Display) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "{row} holds an estimated {bytes} bytes or more of nested levels and values, past the \
          limit of {max_row} bytes on one row"
     ))
@@ -269,7 +269,7 @@ fn levels(field: &ParquetField) -> Result<(u8, u8)> {
 }
 
 fn bad_tree(field: &ParquetField) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "The levels of field {:?} do not fit the fields above it",
         field.field().name()
     ))
@@ -858,7 +858,7 @@ fn plan_selected_run(
 ) -> Result<SelectedRunPlan> {
     let row = || format!("A row of field {field_name:?}");
     let rows_differ = |counts: &[usize]| {
-        ParquetError::General(format!(
+        ParquetError::general_fmt(format_args!(
             "The leaves of field {field_name:?} hold different numbers of rows: {counts:?}"
         ))
     };
@@ -1225,7 +1225,7 @@ impl NestedDecoder {
 
     /// The error of leaves that disagree on their rows.
     fn rows_differ(&self, rows: &[usize]) -> ParquetError {
-        ParquetError::General(format!(
+        ParquetError::general_fmt(format_args!(
             "The leaves of field {:?} hold different numbers of rows: {rows:?}",
             self.name()
         ))
@@ -1280,7 +1280,7 @@ impl NestedDecoder {
         )?;
         let most = levels.iter().map(|l| l.len).max().unwrap_or(0);
         if array.len() != rows {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "The levels of field {:?} make {} values of {rows} rows",
                 self.name(),
                 array.len()
@@ -1380,7 +1380,7 @@ impl NestedDecoder {
         let field = Arc::clone(&self.field);
         let field_name = field.root.field.name();
         let rows_differ = |counts: &[usize]| {
-            ParquetError::General(format!(
+            ParquetError::general_fmt(format_args!(
                 "The leaves of field {field_name:?} hold different numbers of rows: {counts:?}"
             ))
         };
@@ -1653,7 +1653,7 @@ impl NestedDecoder {
         )?;
         let most = levels.iter().map(|l| l.len).max().unwrap_or(0);
         if array.len() != emitted_rows {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "The levels of field {:?} make {} values of {emitted_rows} rows",
                 self.name(),
                 array.len()

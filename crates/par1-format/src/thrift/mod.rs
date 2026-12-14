@@ -254,9 +254,9 @@ pub enum ThriftError {
     /// Whether that is truncation or corruption depends on whether the input
     /// is whole, which only the struct decoder knows. A page header may be
     /// parsed from a prefix, so its reader reports this as
-    /// [`ParquetError::EOF`] (more bytes may hold the elements); a footer or
+    /// [`ParquetErrorKind::EOF`](crate::errors::ParquetErrorKind::EOF) (more bytes may hold the elements); a footer or
     /// page index is always parsed whole, so its reader, like the `From`
-    /// conversion here, reports it as [`ParquetError::General`]. A `binary`
+    /// conversion here, reports it as [`ParquetErrorKind::General`](crate::errors::ParquetErrorKind::General). A `binary`
     /// longer than the input is [`ThriftError::Eof`] on both paths.
     TooManyElements,
     /// Values nested deeper than [`MAX_SKIP_DEPTH`].
@@ -313,8 +313,8 @@ impl From<ThriftError> for ParquetError {
     #[inline(never)]
     fn from(e: ThriftError) -> Self {
         match e {
-            ThriftError::Eof => Self::EOF(e.to_string()),
-            _ => Self::General(e.to_string()),
+            ThriftError::Eof => Self::eof(e.to_string()),
+            _ => Self::general(e.to_string()),
         }
     }
 }

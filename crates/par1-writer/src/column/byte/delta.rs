@@ -55,7 +55,7 @@ impl Fallback {
                 }
             }
             e => {
-                return Err(ParquetError::NYI(format!(
+                return Err(ParquetError::nyi_fmt(format_args!(
                     "par1 cannot write BYTE_ARRAY as {e}"
                 )));
             }

@@ -37,7 +37,7 @@ pub fn statistics_to_parquet(stats: &Statistics, physical_type: Type) -> Result<
         Type::INT96 => {
             for v in [min, max].into_iter().flatten() {
                 if v.len() != 12 {
-                    return Err(ParquetError::General(format!(
+                    return Err(ParquetError::general_fmt(format_args!(
                         "Incorrect Int96 statistics: {} bytes",
                         v.len()
                     )));
@@ -110,7 +110,7 @@ fn min_max<T>(
     let decode = |v: Option<&[u8]>, what: &str| {
         v.map(|b| {
             if b.len() < width {
-                Err(ParquetError::General(format!(
+                Err(ParquetError::general_fmt(format_args!(
                     "Insufficient bytes to parse {what} statistic"
                 )))
             } else {

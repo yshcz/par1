@@ -1387,8 +1387,8 @@ impl<K: Bits> FixedDictionary<K> {
         }
 
         if needed > slots(bits) / 2 {
-            return Err(ParquetError::General(
-                "too many distinct values for the dictionary".to_string(),
+            return Err(ParquetError::general(
+                "too many distinct values for the dictionary",
             ));
         }
 

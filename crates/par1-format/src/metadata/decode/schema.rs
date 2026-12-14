@@ -89,7 +89,7 @@ fn check_path_budget(elements: &[SchemaElement<'_>], footer_len: usize) -> Resul
             total = total.saturating_add(leaf);
         }
         if total > budget {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Parquet footer: the column paths of a schema of {footer_len} bytes would take {total} bytes"
             )));
         }
@@ -128,7 +128,7 @@ fn check_path_budget(elements: &[SchemaElement<'_>], footer_len: usize) -> Resul
     }
 
     if total > budget {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "Parquet footer: the column paths of a schema of {footer_len} bytes would take {total} bytes"
         )));
     }

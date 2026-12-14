@@ -11,7 +11,7 @@ use std::str::FromStr;
 use crate::errors::{ParquetError, Result};
 
 fn general(message: String) -> ParquetError {
-    ParquetError::General(message)
+    ParquetError::general(message)
 }
 
 /// Implements `Display` as the `Debug` text: the variant name, followed by

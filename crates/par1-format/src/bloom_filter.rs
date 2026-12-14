@@ -141,7 +141,7 @@ impl BloomFilterHeader {
                 (BITSET_MIN_LENGTH..=BITSET_MAX_LENGTH).contains(&n) && n.is_multiple_of(BLOCK_LEN)
             })
             .ok_or_else(|| {
-                ParquetError::General(format!(
+                ParquetError::general_fmt(format_args!(
                     "Bloom filter bitset length must be a multiple of 32 from \
                      {BITSET_MIN_LENGTH} to {BITSET_MAX_LENGTH}, got {}",
                     self.num_bytes
@@ -181,7 +181,7 @@ impl BloomFilterHeader {
     /// Decodes a header in the Thrift compact protocol from the start of
     /// `bytes`, returning it with the number of bytes consumed. Unknown
     /// fields are skipped, repeated field ids (`0..64`) are rejected, and
-    /// unknown union variants return [`ParquetError::NYI`]. The bitset length
+    /// unknown union variants return [`ParquetErrorKind::NYI`](crate::errors::ParquetErrorKind::NYI). The bitset length
     /// is not checked here (see [`Self::bitset_length`]).
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize)> {
         let mut r = Decoder::new(bytes);
@@ -204,7 +204,7 @@ impl BloomFilterHeader {
                     compression = Some(BloomFilterCompression::UNCOMPRESSED);
                 }
                 (1..=4, ty) => {
-                    return Err(ParquetError::General(format!(
+                    return Err(ParquetError::general_fmt(format_args!(
                         "Bloom filter header field {} has the Thrift type {}",
                         f.id, ty as u8
                     )));
@@ -213,8 +213,9 @@ impl BloomFilterHeader {
             }
         }
 
-        let missing =
-            |name: &str| ParquetError::General(format!("Bloom filter header has no {name}"));
+        let missing = |name: &str| {
+            ParquetError::general_fmt(format_args!("Bloom filter header has no {name}"))
+        };
 
         let header = Self {
             num_bytes: num_bytes.ok_or_else(|| missing("num_bytes"))?,
@@ -237,7 +238,7 @@ fn decode_union(r: &mut Decoder<'_>, name: &str) -> Result<()> {
     let mut found = false;
     while let Some(f) = fields.next(r)? {
         if (f.id, f.ty) != (1, FieldType::Struct) {
-            return Err(ParquetError::NYI(format!(
+            return Err(ParquetError::nyi_fmt(format_args!(
                 "Bloom filter {name} with field {} of Thrift type {}",
                 f.id, f.ty as u8
             )));
@@ -247,7 +248,7 @@ fn decode_union(r: &mut Decoder<'_>, name: &str) -> Result<()> {
     }
 
     if !found {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "Bloom filter {name} has no variant"
         )));
     }
@@ -271,7 +272,7 @@ impl Sbbf {
     /// probability `fpp`. Returns an error unless `0.0 <= fpp < 1.0`.
     pub fn new_with_ndv_fpp(ndv: u64, fpp: f64) -> Result<Self> {
         if !(0.0..1.0).contains(&fpp) {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "False positive probability must be between 0.0 and 1.0, got {fpp}"
             )));
         }
@@ -307,7 +308,7 @@ impl Sbbf {
     pub fn from_header_and_bitset(header: &BloomFilterHeader, bitset: &[u8]) -> Result<Self> {
         let length = header.bitset_length()?;
         if length != bitset.len() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Bloom filter header gives {length} bytes, the bitset has {}",
                 bitset.len()
             )));

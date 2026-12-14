@@ -140,7 +140,7 @@ impl<O: ByteOffset> Offsets<O> {
             &mut values,
         )?;
         if taken.values < n {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "dictionary of {n} values overflows 32-bit offsets"
             )));
         }
@@ -178,7 +178,7 @@ impl<O: ByteOffset> Offsets<O> {
                 return Ok(DictEmit::Stop);
             }
             if len > max_offset::<O>().saturating_sub(self.values.len()) {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "byte array value of {len} bytes overflows array offsets"
                 )));
             }

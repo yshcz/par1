@@ -81,7 +81,7 @@ impl DeltaLayout {
             && (block_size / miniblocks).is_multiple_of(32);
 
         if !valid {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "invalid DELTA_BINARY_PACKED layout: {miniblocks} miniblocks per block of {block_size} values"
             )));
         }
@@ -318,8 +318,8 @@ impl<T: DeltaInt> DeltaBitPackEncoder<T> {
     pub fn finish(&mut self, out: &mut Vec<u8>) -> Result<()> {
         if self.open {
             self.begin(0);
-            return Err(ParquetError::General(
-                "DELTA_BINARY_PACKED page begun open finished as closed".to_string(),
+            return Err(ParquetError::general(
+                "DELTA_BINARY_PACKED page begun open finished as closed",
             ));
         }
 
@@ -335,7 +335,7 @@ impl<T: DeltaInt> DeltaBitPackEncoder<T> {
         self.begin(0);
 
         if declared != seen {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "DELTA_BINARY_PACKED page of {declared} values got {seen}"
             )));
         }

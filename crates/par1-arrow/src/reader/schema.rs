@@ -125,7 +125,7 @@ fn type_to_arrow_at(data: &I, remaining: usize) -> Result<A> {
             field_to_arrow_at(values, remaining)?,
         ),
         _ => {
-            return Err(ParquetError::NYI("unsupported IR logical type".to_owned()));
+            return Err(ParquetError::nyi("unsupported IR logical type"));
         }
     })
 }

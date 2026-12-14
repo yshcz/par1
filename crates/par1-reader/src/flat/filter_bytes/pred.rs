@@ -12,7 +12,7 @@ use crate::page::DataHeader;
 
 #[cold]
 pub(in super::super) fn truncated(len: usize) -> ParquetError {
-    ParquetError::EOF(format!(
+    ParquetError::eof_fmt(format_args!(
         "PLAIN byte array value past the end of a page of {len} bytes"
     ))
 }

@@ -73,7 +73,10 @@ impl ChunkMeta {
     /// them too, and the bound on a page is [`ChunkOptions::max_page_size`].
     pub(crate) fn from_metadata(meta: ColumnChunkRef<'_>, file_offset: u64) -> Result<Self> {
         let num_values = u64::try_from(meta.num_values()).map_err(|_| {
-            ParquetError::General(format!("column chunk with {} values", meta.num_values()))
+            ParquetError::general_fmt(format_args!(
+                "column chunk with {} values",
+                meta.num_values()
+            ))
         })?;
         Ok(Self {
             codec: meta.compression(),
@@ -87,7 +90,7 @@ impl ChunkMeta {
     /// error.
     pub(crate) fn with_rows(self, rows: i64) -> Result<Self> {
         let num_rows = u64::try_from(rows)
-            .map_err(|_| ParquetError::General(format!("row group with {rows} rows")))?;
+            .map_err(|_| ParquetError::general_fmt(format_args!("row group with {rows} rows")))?;
         Ok(Self { num_rows, ..self })
     }
 }
@@ -226,7 +229,7 @@ pub(crate) fn build_decoder(
         || -> Arc<str> { format!("column {} as {target}", column.path().parts().join(".")).into() };
     let width = || match column.type_length() {
         Some(w) if w > 0 => Ok(w as usize),
-        w => Err(ParquetError::General(format!(
+        w => Err(ParquetError::general_fmt(format_args!(
             "FIXED_LEN_BYTE_ARRAY column of length {w:?}"
         ))),
     };
@@ -234,7 +237,7 @@ pub(crate) fn build_decoder(
     // No writer writes a decimal of more bytes, and a reader that took one
     // would convert values of any length
     let decimal_width = || match width()? {
-        w if w > MAX_DECIMAL_LEN => Err(ParquetError::General(format!(
+        w if w > MAX_DECIMAL_LEN => Err(ParquetError::general_fmt(format_args!(
             "{}: a FIXED_LEN_BYTE_ARRAY decimal of {w} bytes, more than the \
              {MAX_DECIMAL_LEN} a decimal may take",
             what()
@@ -247,12 +250,12 @@ pub(crate) fn build_decoder(
         (_, D::Dictionary(key, value)) => {
             let what = what();
             let Some(keys) = KeyBuf::new(key) else {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "cannot read {what}: {key} is not a dictionary key type"
                 )));
             };
             if matches!(value.as_ref(), D::Dictionary(..)) {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "cannot read {what}: its values are a dictionary"
                 )));
             }
@@ -466,7 +469,7 @@ pub(crate) fn build_decoder(
             )))),
         },
 
-        _ => Err(ParquetError::General(format!(
+        _ => Err(ParquetError::general_fmt(format_args!(
             "cannot read the {physical} column {} as {target}",
             column.path().parts().join(".")
         ))),

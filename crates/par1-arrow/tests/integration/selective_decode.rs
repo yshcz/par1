@@ -1168,7 +1168,7 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
         .unwrap();
         let error = reader.next().unwrap().unwrap_err();
         assert!(
-            matches!(error, ParquetError::General(ref msg) if msg == "invalid UTF-8 in string column"),
+            matches!(error.kind(), par1_arrow::reader::ParquetErrorKind::General(msg) if msg == "invalid UTF-8 in string column"),
             "{name}: {error}"
         );
     }
@@ -1585,7 +1585,7 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
                 .find_map(Result::err)
                 .unwrap_or_else(|| panic!("empty={want_empty} {projection:?}: no error"));
             assert!(
-                matches!(error, ParquetError::General(ref msg) if msg.starts_with("invalid UTF-8")),
+                matches!(error.kind(), par1_arrow::reader::ParquetErrorKind::General(msg) if msg.starts_with("invalid UTF-8")),
                 "empty={want_empty} {projection:?}: {error}"
             );
         }

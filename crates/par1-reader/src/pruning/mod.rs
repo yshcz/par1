@@ -86,7 +86,9 @@ impl<'a> StatisticsConverter<'a> {
             .leaf_mapping()
             .field_for_leaf(leaf_index)
             .ok_or_else(|| {
-                ParquetError::InvalidInput(format!("The file has no leaf column {leaf_index}"))
+                ParquetError::invalid_input_fmt(format_args!(
+                    "The file has no leaf column {leaf_index}"
+                ))
             })?;
         Ok(Self {
             metadata,
@@ -101,7 +103,9 @@ impl<'a> StatisticsConverter<'a> {
     /// (see [`LeafMapping::leaf_for_name`](crate::LeafMapping::leaf_for_name)). Fails if there is none.
     pub fn for_name(metadata: &'a PreparedMetadata, name: &str) -> Result<Self> {
         let leaf = metadata.leaf_mapping().leaf_for_name(name).ok_or_else(|| {
-            ParquetError::InvalidInput(format!("The file has no primitive column {name:?}"))
+            ParquetError::invalid_input_fmt(format_args!(
+                "The file has no primitive column {name:?}"
+            ))
         })?;
         Self::try_new(metadata, leaf)
     }
@@ -273,7 +277,7 @@ impl<'a> StatisticsConverter<'a> {
     fn row_group(&self, rg: usize) -> Result<&'a par1_format::metadata::RowGroupMetaData> {
         let rgs = self.metadata.parquet_metadata().row_groups();
         rgs.get(rg).ok_or_else(|| {
-            ParquetError::InvalidInput(format!(
+            ParquetError::invalid_input_fmt(format_args!(
                 "Row group {rg} out of range (file has {} row groups)",
                 rgs.len()
             ))
@@ -393,7 +397,7 @@ impl<'a> StatisticsConverter<'a> {
 /// conservatively returns `Ok(true)`, and `±0.0` dual-probes both `+0.0` and
 /// `-0.0` bit patterns so SQL `-0.0 == +0.0` equality holds.
 ///
-/// Returns [`ParquetError::InvalidInput`] for `BOOLEAN` columns or if `value`
+/// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) for `BOOLEAN` columns or if `value`
 /// does not fit `descr`.
 pub fn check_bloom_filter(
     filter: &Sbbf,

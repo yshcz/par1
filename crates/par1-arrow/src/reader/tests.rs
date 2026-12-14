@@ -45,7 +45,7 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
     )]));
     let error = metadata.with_requested_schema(requested).unwrap_err();
     assert!(
-        matches!(error, ParquetError::InvalidInput(message) if message.contains("cannot be read from Parquet"))
+        matches!(error.kind(), par1_format::errors::ParquetErrorKind::InvalidInput(message) if message.contains("cannot be read from Parquet"))
     );
 
     let stats = StatisticsConverter::for_name(&metadata, "word").unwrap();

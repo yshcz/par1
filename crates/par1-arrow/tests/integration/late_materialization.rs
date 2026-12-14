@@ -1370,7 +1370,10 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
     .collect::<Result<Vec<_>>>()
     .unwrap_err();
     assert!(
-        matches!(err, ParquetError::ChecksumMismatch { .. }),
+        matches!(
+            err.kind(),
+            par1_arrow::reader::ParquetErrorKind::ChecksumMismatch { .. }
+        ),
         "expected ChecksumMismatch, got {err:?}"
     );
 
@@ -1636,7 +1639,10 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
         .unwrap()
         .collect::<Result<Vec<_>>>()
         .unwrap_err();
-        assert!(matches!(err, ParquetError::ChecksumMismatch { .. }));
+        assert!(matches!(
+            err.kind(),
+            par1_arrow::reader::ParquetErrorKind::ChecksumMismatch { .. }
+        ));
 
         let expected = evaluate_file(
             &clean,

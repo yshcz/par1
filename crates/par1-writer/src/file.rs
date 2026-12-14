@@ -268,7 +268,7 @@ impl FramerCore {
 
         let ordinal = self.row_groups.len();
         if i32::try_from(ordinal).is_err() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Parquet does not support more than {} row groups per file (currently: {ordinal})",
                 i32::MAX
             )));
@@ -316,7 +316,7 @@ impl FramerCore {
         let got = &close.column_descr;
 
         if !Arc::ptr_eq(got, desc) && got != desc {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "column descriptor mismatch, expected {desc:?} got {got:?}"
             )));
         }
@@ -324,7 +324,7 @@ impl FramerCore {
         if let Some(rows) = open.rows
             && rows != close.rows_written
         {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Incorrect number of rows, expected {rows} != {} rows",
                 close.rows_written
             )));
@@ -334,7 +334,7 @@ impl FramerCore {
         let src_length = metadata.total_compressed_size();
 
         if u64::try_from(src_length).ok() != Some(write_length) {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Failed to splice column data, expected {src_length} got {write_length}"
             )));
         }
@@ -381,7 +381,7 @@ impl FramerCore {
             .ok_or_else(|| general("No open row group"))?;
 
         if open.columns.len() != self.descr.num_columns() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Column length mismatch: {} != {}",
                 self.descr.num_columns(),
                 open.columns.len()
@@ -988,14 +988,14 @@ fn check_chunk_offsets(close: &ColumnCloseResult, start: i64, length: i64) -> Re
         .checked_add(length)
         .filter(|_| start >= 0 && length >= 0)
         .ok_or_else(|| {
-            ParquetError::General(format!(
+            ParquetError::general_fmt(format_args!(
                 "invalid column chunk range: offset {start}, length {length}"
             ))
         })?;
     let data = close.metadata.data_page_offset();
 
     if data < start || data > end {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "data page offset {data} outside of column chunk {start}..{end}"
         )));
     }
@@ -1007,7 +1007,7 @@ fn check_chunk_offsets(close: &ColumnCloseResult, start: i64, length: i64) -> Re
                 .checked_add(i64::from(location.compressed_page_size()));
 
             if location.offset() < start || page_end.is_none_or(|e| e > end) {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "page at offset {} outside of column chunk {start}..{end}",
                     location.offset()
                 )));
@@ -1028,5 +1028,5 @@ fn to_i64(v: u64) -> Result<i64> {
 }
 
 fn general(msg: &str) -> ParquetError {
-    ParquetError::General(msg.to_string())
+    ParquetError::general(msg.to_string())
 }

@@ -13,7 +13,7 @@ const MAP_KEY_NAME: &str = "key";
 const MAP_VALUE_NAME: &str = "value";
 
 fn invalid_input(message: String) -> ParquetError {
-    ParquetError::InvalidInput(message)
+    ParquetError::invalid_input(message)
 }
 
 /// Converts an IR schema to a Parquet schema whose root is named
@@ -337,7 +337,7 @@ fn convert(
             nullable || values.is_nullable(),
             coerce_types,
         ),
-        _ => Err(ParquetError::NYI(format!(
+        _ => Err(ParquetError::nyi_fmt(format_args!(
             "par1 cannot write {data_type} columns yet"
         ))),
     }

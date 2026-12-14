@@ -499,10 +499,9 @@ impl PageWriter {
 
         self.header.clear();
         let count = |n: usize, what: &str| {
-            i32::try_from(n)
-                .map(|n| n as u32)
-                .ok()
-                .ok_or_else(|| ParquetError::General(format!("too many {what} in a page: {n}")))
+            i32::try_from(n).map(|n| n as u32).ok().ok_or_else(|| {
+                ParquetError::general_fmt(format_args!("too many {what} in a page: {n}"))
+            })
         };
 
         let rows = count(page.rows, "rows")?;
@@ -541,7 +540,7 @@ impl PageWriter {
         let page_len = header_len + stored;
 
         if i32::try_from(page_len).is_err() {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Page size overflow: {page_len}"
             )));
         }

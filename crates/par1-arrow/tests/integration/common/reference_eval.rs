@@ -124,7 +124,10 @@ pub fn evaluate_file<R: ReadAt>(
             .row_groups()
             .get(spec.row_group)
             .ok_or_else(|| {
-                ParquetError::InvalidInput(format!("row group {} out of range", spec.row_group))
+                ParquetError::invalid_input_fmt(format_args!(
+                    "row group {} out of range",
+                    spec.row_group
+                ))
             })?
             .num_rows() as usize;
         let reader = ParquetReader::from_metadata(
@@ -159,7 +162,7 @@ pub fn evaluate_batches(
     let mut rg_cache: HashMap<usize, RecordBatch> = HashMap::new();
     for spec in &plan {
         let batch = row_group_batches.get(spec.row_group).ok_or_else(|| {
-            ParquetError::InvalidInput(format!(
+            ParquetError::invalid_input_fmt(format_args!(
                 "missing baseline batch for row group {}",
                 spec.row_group
             ))
@@ -180,7 +183,7 @@ fn effective_plan(
     };
     for spec in &plan {
         if spec.row_group >= num_rgs {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "row group {} out of range (file has {num_rgs})",
                 spec.row_group
             )));
@@ -211,7 +214,7 @@ fn evaluate_rg_map(
         let mut keep = match &spec.selection {
             Some(sel) => {
                 if sel.total_rows() != num_rows {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "row group {} selection length {} != row count {num_rows}",
                         spec.row_group,
                         sel.total_rows()
@@ -299,7 +302,7 @@ fn eval_filter(
             let effective = apply_ancestor_nulls(&array, ancestor_nulls.as_ref());
             let mask = evaluator.filter(effective.as_ref())?;
             if mask.len() != array.len() {
-                return Err(ParquetError::InvalidInput(format!(
+                return Err(ParquetError::invalid_input_fmt(format_args!(
                     "ArrayFilter returned {} rows, expected {}",
                     mask.len(),
                     array.len()
@@ -331,7 +334,7 @@ fn eval_filter(
             let proj_batch = project_batch(full_batch, &proj_schema)?;
             let mask = evaluator.filter(&proj_batch)?;
             if mask.len() != full_batch.num_rows() {
-                return Err(ParquetError::InvalidInput(format!(
+                return Err(ParquetError::invalid_input_fmt(format_args!(
                     "BatchFilter returned {} rows, expected {}",
                     mask.len(),
                     full_batch.num_rows()
@@ -341,7 +344,7 @@ fn eval_filter(
                 .map(|i| mask.is_valid(i) && mask.value(i))
                 .collect())
         }
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "unsupported Filter variant in reference evaluator: {other:?}"
         ))),
     }
@@ -359,26 +362,26 @@ fn resolve_target_array(
     let leaf = match target {
         ColumnTarget::Leaf(idx) => {
             if mapping.arrow_field_for_leaf(*idx).is_none() {
-                return Err(ParquetError::InvalidInput(format!(
+                return Err(ParquetError::invalid_input_fmt(format_args!(
                     "leaf {idx} is not in the Arrow schema"
                 )));
             }
             *idx
         }
-        ColumnTarget::Name(name) => mapping
-            .leaf_for_name(name)
-            .ok_or_else(|| ParquetError::InvalidInput(format!("no flat column named {name:?}")))?,
+        ColumnTarget::Name(name) => mapping.leaf_for_name(name).ok_or_else(|| {
+            ParquetError::invalid_input_fmt(format_args!("no flat column named {name:?}"))
+        })?,
         ColumnTarget::Path(path) => {
             let parts: Vec<&str> = path.iter().map(String::as_str).collect();
             mapping.leaf_for_path(&parts).ok_or_else(|| {
-                ParquetError::InvalidInput(format!("no leaf column at path {path:?}"))
+                ParquetError::invalid_input_fmt(format_args!("no leaf column at path {path:?}"))
             })?
         }
         ColumnTarget::FieldId(id) => mapping.leaf_for_field_id(*id).ok_or_else(|| {
-            ParquetError::InvalidInput(format!("no leaf column with field id {id}"))
+            ParquetError::invalid_input_fmt(format_args!("no leaf column with field id {id}"))
         })?,
         other => {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "unsupported ColumnTarget variant: {other:?}"
             )));
         }
@@ -386,7 +389,7 @@ fn resolve_target_array(
 
     let descriptor = metadata.parquet_schema().column(leaf);
     if descriptor.max_rep_level() > 0 {
-        return Err(ParquetError::InvalidInput(format!(
+        return Err(ParquetError::invalid_input_fmt(format_args!(
             "leaf {leaf} ({}) is repeated (max_rep_level = {}); single-column row filter requires max_rep_level == 0",
             descriptor.path().parts().join("."),
             descriptor.max_rep_level()
@@ -405,7 +408,9 @@ fn resolve_target_array(
         }
     }
     let root_idx = owning_root.ok_or_else(|| {
-        ParquetError::InvalidInput(format!("leaf {leaf} has no owning root in Arrow schema"))
+        ParquetError::invalid_input_fmt(format_args!(
+            "leaf {leaf} has no owning root in Arrow schema"
+        ))
     })?;
 
     let parts = descriptor.path().parts();
@@ -421,7 +426,7 @@ fn resolve_target_array(
         ancestor_nulls = NullBuffer::union(ancestor_nulls.as_ref(), struct_arr.nulls());
 
         let child_name = parts.get(depth).ok_or_else(|| {
-            ParquetError::InvalidInput(format!(
+            ParquetError::invalid_input_fmt(format_args!(
                 "Parquet path {parts:?} ended inside Struct at depth {depth}"
             ))
         })?;
@@ -429,7 +434,7 @@ fn resolve_target_array(
             .iter()
             .position(|f| f.name() == child_name)
             .ok_or_else(|| {
-                ParquetError::InvalidInput(format!(
+                ParquetError::invalid_input_fmt(format_args!(
                     "Struct child {child_name:?} not found while resolving leaf {leaf}"
                 ))
             })?;
@@ -554,7 +559,7 @@ pub fn eval_predicate_on_array(
             DataType::UInt64 => {
                 eval_dict::<UInt64Type>(array, ancestor_nulls, predicate, null_allowed)
             }
-            other => Err(ParquetError::InvalidInput(format!(
+            other => Err(ParquetError::invalid_input_fmt(format_args!(
                 "unsupported Dictionary key type: {other:?}"
             ))),
         };
@@ -853,7 +858,7 @@ pub fn eval_predicate_on_array(
             }
             Ok(out)
         }
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "reference evaluator does not support ColumnPred on DataType::{other:?}"
         ))),
     }
@@ -944,14 +949,14 @@ fn eval_ord_col<V: Ord>(
         | ColumnPred::Contains(_)
         | ColumnPred::NotContains(_)
         | ColumnPred::Like { .. } => {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
         other => {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "unsupported ColumnPred: {other:?}"
             )));
         }
@@ -1029,14 +1034,14 @@ fn eval_float_col(
         | ColumnPred::Contains(_)
         | ColumnPred::NotContains(_)
         | ColumnPred::Like { .. } => {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
         other => {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "unsupported ColumnPred: {other:?}"
             )));
         }
@@ -1135,7 +1140,7 @@ fn scalar_as_decimal(s: &ScalarValue) -> Result<DecimalScalar> {
         ScalarValue::Int64(v) => Ok(DecimalScalar::InRange(i256::from_i128(i128::from(*v)))),
         ScalarValue::Int128(v) => Ok(DecimalScalar::InRange(i256::from_i128(*v))),
         ScalarValue::Bytes(b) => Ok(parse_be_signed_decimal(b)),
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "cannot compare Decimal column against {other:?}"
         ))),
     }
@@ -1184,14 +1189,14 @@ fn eval_decimal_col(
         | ColumnPred::Contains(_)
         | ColumnPred::NotContains(_)
         | ColumnPred::Like { .. } => {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
         other => {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "unsupported ColumnPred: {other:?}"
             )));
         }
@@ -1277,20 +1282,20 @@ fn validate_bytes_pred(predicate: &ColumnPred, utf8: bool) -> Result<()> {
         } => {
             if utf8 {
                 if escape.is_some_and(|e| e >= 0x80) {
-                    return Err(ParquetError::InvalidInput(
-                        "LIKE escape byte must be ASCII for UTF-8 columns".into(),
+                    return Err(ParquetError::invalid_input(
+                        "LIKE escape byte must be ASCII for UTF-8 columns",
                     ));
                 }
                 if std::str::from_utf8(pattern).is_err() {
-                    return Err(ParquetError::InvalidInput(
-                        "LIKE pattern must be valid UTF-8 for UTF-8 columns".into(),
+                    return Err(ParquetError::invalid_input(
+                        "LIKE pattern must be valid UTF-8 for UTF-8 columns",
                     ));
                 }
             }
         }
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
         other => {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "unsupported ColumnPred: {other:?}"
             )));
         }
@@ -1342,7 +1347,7 @@ fn eval_bytes_pred(val: &[u8], predicate: &ColumnPred, utf8: bool) -> Result<boo
         } => ref_like_matches(val, pattern.as_ref(), *escape, utf8) != *negated,
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
         other => {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "unsupported ColumnPred: {other:?}"
             )));
         }
@@ -1457,7 +1462,7 @@ fn ref_like_matches(haystack: &[u8], pattern: &[u8], escape: Option<u8>, utf8: b
 fn scalar_as_bool(s: &ScalarValue) -> Result<bool> {
     match s {
         ScalarValue::Bool(b) => Ok(*b),
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "cannot compare Boolean column against {other:?}"
         ))),
     }
@@ -1468,7 +1473,7 @@ fn scalar_as_i128(s: &ScalarValue) -> Result<i128> {
         ScalarValue::Int32(v) => Ok(i128::from(*v)),
         ScalarValue::Int64(v) => Ok(i128::from(*v)),
         ScalarValue::Int128(v) => Ok(*v),
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "cannot compare integer/temporal column against {other:?}"
         ))),
     }
@@ -1479,7 +1484,7 @@ fn scalar_as_f64(s: &ScalarValue) -> Result<f64> {
         ScalarValue::Float32(v) => Ok(f64::from(*v)),
         ScalarValue::Float64(v) => Ok(*v),
         ScalarValue::Bytes(b) if b.len() == 2 => Ok(F16::from_le_bytes([b[0], b[1]]).to_f64()),
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "cannot compare float column against {other:?}"
         ))),
     }
@@ -1488,7 +1493,7 @@ fn scalar_as_f64(s: &ScalarValue) -> Result<f64> {
 fn scalar_as_bytes(s: &ScalarValue) -> Result<&[u8]> {
     match s {
         ScalarValue::Bytes(b) => Ok(b.as_ref()),
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "cannot compare string/binary column against {other:?}"
         ))),
     }
@@ -1515,7 +1520,7 @@ fn project_batch(full: &RecordBatch, target_schema: &SchemaRef) -> Result<Record
             Vec::new(),
             &RecordBatchOptions::new().with_row_count(Some(full.num_rows())),
         )
-        .map_err(|e| ParquetError::General(e.to_string()));
+        .map_err(|e| ParquetError::general(e.to_string()));
     }
 
     let full_schema = full.schema();
@@ -1527,7 +1532,7 @@ fn project_batch(full: &RecordBatch, target_schema: &SchemaRef) -> Result<Record
             .position(|f| f.name() == target_field.name())
             .map(|rel| cursor + rel)
             .ok_or_else(|| {
-                ParquetError::InvalidInput(format!(
+                ParquetError::invalid_input_fmt(format_args!(
                     "projected field {:?} not found in full batch schema",
                     target_field.name()
                 ))
@@ -1537,7 +1542,7 @@ fn project_batch(full: &RecordBatch, target_schema: &SchemaRef) -> Result<Record
     }
 
     RecordBatch::try_new(Arc::clone(target_schema), columns)
-        .map_err(|e| ParquetError::General(e.to_string()))
+        .map_err(|e| ParquetError::general(e.to_string()))
 }
 
 fn project_array(array: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
@@ -1555,7 +1560,7 @@ fn project_array(array: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
                     .position(|f| f.name() == dst_f.name())
                     .map(|rel| cursor + rel)
                     .ok_or_else(|| {
-                        ParquetError::InvalidInput(format!(
+                        ParquetError::invalid_input_fmt(format_args!(
                             "projected struct child {:?} not found",
                             dst_f.name()
                         ))
@@ -1564,7 +1569,7 @@ fn project_array(array: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
                 children.push(project_array(s.column(pos), dst_f.data_type())?);
             }
             let out = StructArray::try_new(dst_fields.clone(), children, s.nulls().cloned())
-                .map_err(|e| ParquetError::General(e.to_string()))?;
+                .map_err(|e| ParquetError::general(e.to_string()))?;
             Ok(Arc::new(out))
         }
         (DataType::List(_), DataType::List(dst_item)) => {
@@ -1576,7 +1581,7 @@ fn project_array(array: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
                 values,
                 list.nulls().cloned(),
             )
-            .map_err(|e| ParquetError::General(e.to_string()))?;
+            .map_err(|e| ParquetError::general(e.to_string()))?;
             Ok(Arc::new(out))
         }
         (DataType::LargeList(_), DataType::LargeList(dst_item)) => {
@@ -1588,7 +1593,7 @@ fn project_array(array: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
                 values,
                 list.nulls().cloned(),
             )
-            .map_err(|e| ParquetError::General(e.to_string()))?;
+            .map_err(|e| ParquetError::general(e.to_string()))?;
             Ok(Arc::new(out))
         }
         (DataType::FixedSizeList(_, src_n), DataType::FixedSizeList(dst_item, dst_n))
@@ -1602,7 +1607,7 @@ fn project_array(array: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
                 values,
                 list.nulls().cloned(),
             )
-            .map_err(|e| ParquetError::General(e.to_string()))?;
+            .map_err(|e| ParquetError::general(e.to_string()))?;
             Ok(Arc::new(out))
         }
         (DataType::Map(_, _), DataType::Map(dst_entries, dst_sorted)) => {
@@ -1621,10 +1626,10 @@ fn project_array(array: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
                 map.nulls().cloned(),
                 *dst_sorted,
             )
-            .map_err(|e| ParquetError::General(e.to_string()))?;
+            .map_err(|e| ParquetError::general(e.to_string()))?;
             Ok(Arc::new(out))
         }
-        (src, dst) => Err(ParquetError::InvalidInput(format!(
+        (src, dst) => Err(ParquetError::invalid_input_fmt(format_args!(
             "cannot project array from {src:?} to {dst:?}"
         ))),
     }
@@ -1637,14 +1642,14 @@ fn take_batch(batch: &RecordBatch, indices: &[usize]) -> Result<RecordBatch> {
             Vec::new(),
             &RecordBatchOptions::new().with_row_count(Some(indices.len())),
         )
-        .map_err(|e| ParquetError::General(e.to_string()));
+        .map_err(|e| ParquetError::general(e.to_string()));
     }
     let cols: Vec<ArrayRef> = batch
         .columns()
         .iter()
         .map(|col| take_array(col, indices))
         .collect();
-    RecordBatch::try_new(batch.schema(), cols).map_err(|e| ParquetError::General(e.to_string()))
+    RecordBatch::try_new(batch.schema(), cols).map_err(|e| ParquetError::general(e.to_string()))
 }
 
 /// Gathers rows at `indices` from `array`, preserving float bit patterns

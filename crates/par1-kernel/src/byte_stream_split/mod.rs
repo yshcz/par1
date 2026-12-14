@@ -37,8 +37,8 @@ impl ByteStreamSplitEncoder {
     /// An encoder of values of `width` (at least 1) bytes.
     pub fn try_new(width: usize) -> Result<Self> {
         if width == 0 {
-            return Err(ParquetError::General(
-                "BYTE_STREAM_SPLIT of zero-width values".to_string(),
+            return Err(ParquetError::general(
+                "BYTE_STREAM_SPLIT of zero-width values",
             ));
         }
 
@@ -75,7 +75,7 @@ impl ByteStreamSplitEncoder {
         let end = self.start + self.count * w;
 
         if !values.len().is_multiple_of(w) || self.written + n > self.count || out.len() != end {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "BYTE_STREAM_SPLIT page of {} values of {w} bytes got {} more bytes after {} values",
                 self.count,
                 values.len(),
@@ -110,9 +110,8 @@ impl ByteStreamSplitEncoder {
             return Err(width_mismatch(self.width, size_of::<T>()));
         }
 
-        let bytes = T::le_slice(values).ok_or_else(|| {
-            ParquetError::NYI("BYTE_STREAM_SPLIT on big-endian targets".to_string())
-        })?;
+        let bytes = T::le_slice(values)
+            .ok_or_else(|| ParquetError::nyi("BYTE_STREAM_SPLIT on big-endian targets"))?;
         self.put(out, bytes)
     }
 
@@ -145,7 +144,7 @@ impl ByteStreamSplitEncoder {
         self.written = 0;
 
         if count != written {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "BYTE_STREAM_SPLIT page of {count} values got {written}"
             )));
         }
@@ -155,7 +154,7 @@ impl ByteStreamSplitEncoder {
 }
 
 fn width_mismatch(width: usize, got: usize) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "BYTE_STREAM_SPLIT of {width}-byte values got {got}-byte values"
     ))
 }

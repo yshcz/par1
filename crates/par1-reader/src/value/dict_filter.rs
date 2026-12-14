@@ -393,7 +393,7 @@ pub(crate) struct DictSelectCtl<'a, 'l> {
 #[cold]
 #[inline(never)]
 fn dict_stream_eof(count: usize) -> ParquetError {
-    ParquetError::EOF(format!(
+    ParquetError::eof_fmt(format_args!(
         "dictionary index stream ends before {count} values"
     ))
 }
@@ -401,7 +401,7 @@ fn dict_stream_eof(count: usize) -> ParquetError {
 #[cold]
 #[inline(never)]
 fn dict_index_oob(key: u32, dict_len: usize) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "dictionary index {key} out of bounds for dictionary of length {dict_len}"
     ))
 }

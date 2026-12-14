@@ -111,7 +111,7 @@ impl<T: Scalar> Values<T> {
                 if head.is_empty() && tail.is_empty() {
                     Ok(values)
                 } else {
-                    Err(IrError::Invalid("misaligned or partial shared scalars"))
+                    Err(IrError::invalid("misaligned or partial shared scalars"))
                 }
             }
         }
@@ -651,7 +651,7 @@ impl IrColumn {
             }
             (T::Struct(fields), C::Struct(children)) => {
                 if fields.len() != children.len() {
-                    return Err(IrError::Invalid("struct child count does not match schema"));
+                    return Err(IrError::invalid("struct child count does not match schema"));
                 }
                 for (field, child) in fields.iter().zip(children) {
                     child.validate_layout(field.data_type())?;
@@ -722,7 +722,7 @@ impl IrColumn {
                 run_ends.validate_layout(end.data_type())?;
                 values.validate_layout(value.data_type())
             }
-            _ => Err(IrError::Invalid(
+            _ => Err(IrError::invalid(
                 "column storage does not match schema type",
             )),
         }
@@ -801,7 +801,7 @@ impl ColumnData {
             } => offsets
                 .len()?
                 .checked_sub(1)
-                .ok_or(IrError::Invalid("missing terminal offset"))?,
+                .ok_or_else(|| IrError::invalid("missing terminal offset"))?,
             Self::List {
                 offsets,
                 sizes: Some(sizes),
@@ -840,7 +840,7 @@ impl ColumnData {
                         Self::Int64(v) => usize::try_from(v.as_slice()?[last]).ok(),
                         _ => None,
                     };
-                    end.ok_or(IrError::Invalid("invalid terminal run end"))?
+                    end.ok_or_else(|| IrError::invalid("invalid terminal run end"))?
                 }
             }
         })

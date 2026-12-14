@@ -543,7 +543,7 @@ fn a_failed_read_fails_the_open() {
     decoder.fail(requests[0].id, std::io::Error::other("disk on fire"));
     let e = decoder.poll_metadata().unwrap_err();
     assert!(
-        matches!(&e, ParquetError::Io(e) if e.to_string() == "disk on fire"),
+        matches!(e.kind(), par1_arrow::reader::ParquetErrorKind::Io(e) if e.to_string() == "disk on fire"),
         "{e}"
     );
     assert!(decoder.poll_metadata().is_err());
@@ -581,7 +581,7 @@ fn hostile_trailers_are_errors() {
             assert!(source.reads() <= 2, "{what}: {} reads", source.reads());
             if what == "encrypted" {
                 assert!(
-                    matches!(&e, ParquetError::NYI(m) if m.contains("encrypt")),
+                    matches!(e.kind(), par1_arrow::reader::ParquetErrorKind::NYI(m) if m.contains("encrypt")),
                     "{what}: {e}"
                 );
             }
@@ -598,7 +598,10 @@ fn hostile_trailers_are_errors() {
     // A file size larger than the source: the read fails, as I/O.
     let lying = OpenOptions::new().with_file_size(file.len() as u64 + 100);
     let e = ParquetReader::open_metadata(&file, lying).unwrap_err();
-    assert!(matches!(e, ParquetError::Io(_)), "{e}");
+    assert!(
+        matches!(e.kind(), par1_arrow::reader::ParquetErrorKind::Io(_)),
+        "{e}"
+    );
 }
 
 /// Opens `bytes` with every policy and a short and a long hint: Ok or Err,
@@ -879,7 +882,10 @@ fn the_loader_reads_only_its_targets() {
     let mut requests = Vec::new();
     loader.drain_requests(&mut requests);
     loader.fail(requests[0].id, std::io::Error::other("gone"));
-    assert!(matches!(loader.finish(), Err(ParquetError::Io(_))));
+    assert!(matches!(
+        (loader.finish()).as_ref().map_err(|e| e.kind()),
+        Err(par1_arrow::reader::ParquetErrorKind::Io(_))
+    ));
 }
 
 #[test]
@@ -1114,12 +1120,24 @@ fn projections_resolve_like_projection_masks() {
     ];
     for (projection, named) in errors {
         let e = resolve(&meta, projection.clone()).unwrap_err();
-        assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
+        assert!(
+            matches!(
+                e.kind(),
+                par1_arrow::reader::ParquetErrorKind::InvalidInput(_)
+            ),
+            "{e}"
+        );
         assert!(e.to_string().contains(named), "{projection:?}: {e}");
         // The decoder checks the projection before anything else.
         let e = FileDecoder::try_new(meta.clone(), ReadOptions::new().with_projection(projection))
             .unwrap_err();
-        assert!(matches!(e, ParquetError::InvalidInput(_)), "{e}");
+        assert!(
+            matches!(
+                e.kind(),
+                par1_arrow::reader::ParquetErrorKind::InvalidInput(_)
+            ),
+            "{e}"
+        );
     }
     // A nested projection builds.
     FileDecoder::try_new(
@@ -1601,12 +1619,16 @@ fn bloom_loader_rejects_protocol_errors_and_handles_empty_targets() {
 
     // Out-of-bounds targets fail `new`.
     assert!(matches!(
-        BloomFilterLoader::new(&meta, &[(2, 0)]),
-        Err(ParquetError::InvalidInput(_))
+        (BloomFilterLoader::new(&meta, &[(2, 0)]))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_arrow::reader::ParquetErrorKind::InvalidInput(_))
     ));
     assert!(matches!(
-        BloomFilterLoader::new(&meta, &[(0, 3)]),
-        Err(ParquetError::InvalidInput(_))
+        (BloomFilterLoader::new(&meta, &[(0, 3)]))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_arrow::reader::ParquetErrorKind::InvalidInput(_))
     ));
 
     // Empty targets finish immediately with zero requests.
@@ -1625,19 +1647,25 @@ fn bloom_loader_rejects_protocol_errors_and_handles_empty_targets() {
     let req = &reqs[0];
 
     assert!(matches!(
-        loader.complete(RequestId::fresh(), Bytes::new()),
-        Err(ParquetError::InvalidInput(_))
+        (loader.complete(RequestId::fresh(), Bytes::new()))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_arrow::reader::ParquetErrorKind::InvalidInput(_))
     ));
     let exact = Bytes::copy_from_slice(&file[req.range.start as usize..req.range.end as usize]);
     assert!(matches!(
-        loader.complete(req.id, exact.slice(..exact.len() - 1)),
-        Err(ParquetError::InvalidInput(_))
+        (loader.complete(req.id, exact.slice(..exact.len() - 1)))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_arrow::reader::ParquetErrorKind::InvalidInput(_))
     ));
     // Wrong length did not drop the pending request; valid completion still works.
     loader.complete(req.id, exact).unwrap();
     assert!(matches!(
-        loader.complete(req.id, Bytes::new()),
-        Err(ParquetError::InvalidInput(_))
+        (loader.complete(req.id, Bytes::new()))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_arrow::reader::ParquetErrorKind::InvalidInput(_))
     ));
     let filters = loader.poll_filters().unwrap().unwrap();
     assert_eq!(filters.len(), 1);

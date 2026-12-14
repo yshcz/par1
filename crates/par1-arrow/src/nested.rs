@@ -107,9 +107,8 @@ impl Levels {
             present += i64::from(def == self.max_def);
         }
         starts.push(present);
-        let invalid = || {
-            ParquetError::InvalidInput("Nested levels do not match the Arrow leaf's slots".into())
-        };
+        let invalid =
+            || ParquetError::invalid_input("Nested levels do not match the Arrow leaf's slots");
         if starts.len() != self.rows + 1
             || self.slot(self.rows) != slots
             || nulls.is_some_and(|nulls| nulls.len() != slots)
@@ -308,7 +307,9 @@ impl Frontier {
         self.level
             .checked_add(by)
             .filter(|l| *l <= MAX_LEVEL)
-            .ok_or_else(|| ParquetError::NYI(format!("definition levels above {MAX_LEVEL}")))
+            .ok_or_else(|| {
+                ParquetError::nyi_fmt(format_args!("definition levels above {MAX_LEVEL}"))
+            })
     }
 
     /// Visits a nullable struct with `validity`.
@@ -380,7 +381,7 @@ impl Frontier {
         let rep_level = self
             .rep_level
             .checked_add(1)
-            .ok_or_else(|| ParquetError::NYI("repetition levels above 255".to_string()))?;
+            .ok_or_else(|| ParquetError::nyi("repetition levels above 255"))?;
         let validity = self.slice_validity(validity);
         let (start, end) = (offsets.at(self.start), offsets.at(self.end));
         let child_len = end - start;
@@ -942,8 +943,8 @@ static SPREAD: [u64; 256] = {
 /// `array` with validity `mask`, which only nulls valid slots of `array`.
 fn with_validity(array: ArrayRef, mask: BooleanBuffer) -> Result<ArrayRef> {
     if mask.len() != array.len() {
-        return Err(ParquetError::General(
-            "leaf validity of another length than the leaf".to_string(),
+        return Err(ParquetError::general(
+            "leaf validity of another length than the leaf",
         ));
     }
 
@@ -972,7 +973,7 @@ fn gather_views<O: OffsetSizeTrait>(
 ) -> Result<(OffsetBuffer<O>, ArrayRef)> {
     let values = view.values();
     let (offsets, sizes) = (view.value_offsets(), view.value_sizes());
-    let invalid = || ParquetError::General("list view outside of its values".to_string());
+    let invalid = || ParquetError::general("list view outside of its values");
     let mut lengths = Vec::with_capacity(view.len());
     let mut total = 0usize;
     let (mut lo, mut hi) = (usize::MAX, 0);
@@ -999,8 +1000,8 @@ fn gather_views<O: OffsetSizeTrait>(
     }
 
     if O::from_usize(total).is_none() {
-        return Err(ParquetError::General(
-            "list view values overflow the offsets of a list".to_string(),
+        return Err(ParquetError::general(
+            "list view values overflow the offsets of a list",
         ));
     }
 
@@ -1014,7 +1015,7 @@ fn gather_views<O: OffsetSizeTrait>(
         let start = offsets[i].as_usize() - lo;
         gathered
             .try_extend(0, start, start + lengths[i])
-            .map_err(|e| ParquetError::General(e.to_string()))?;
+            .map_err(|e| ParquetError::general(e.to_string()))?;
     }
 
     Ok((
@@ -1027,7 +1028,7 @@ fn gather_views<O: OffsetSizeTrait>(
 fn slots<'a, O>(offsets: &'a [O], frontier: &Frontier) -> Result<&'a [O]> {
     offsets
         .get(frontier.start..=frontier.end)
-        .ok_or_else(|| ParquetError::General("list offsets shorter than the list".to_string()))
+        .ok_or_else(|| ParquetError::general("list offsets shorter than the list"))
 }
 
 /// Returns an error unless `array` can be sliced: its validity has its
@@ -1062,7 +1063,10 @@ fn check_node(array: &dyn Array) -> Result<()> {
 }
 
 fn invalid_layout(array: &dyn Array) -> ParquetError {
-    ParquetError::General(format!("invalid layout of a {} array", array.data_type()))
+    ParquetError::general_fmt(format_args!(
+        "invalid layout of a {} array",
+        array.data_type()
+    ))
 }
 
 /// Returns an error unless `offsets` start at 0 or above, do not decrease,
@@ -1081,8 +1085,8 @@ fn check_offsets<O: OffsetSizeTrait>(offsets: &[O], child_len: usize) -> Result<
 
     match first && last && ordered {
         true => Ok(()),
-        false => Err(ParquetError::General(
-            "list offsets out of order or outside of the list values".to_string(),
+        false => Err(ParquetError::general(
+            "list offsets out of order or outside of the list values",
         )),
     }
 }
@@ -1102,7 +1106,7 @@ fn gatherable(array: &ArrayRef) -> Result<Option<ArrayRef>> {
         Arc::new(f.as_ref().clone().with_data_type(child.data_type().clone()))
     };
 
-    let err = |e: arrow_schema::ArrowError| ParquetError::General(e.to_string());
+    let err = |e: arrow_schema::ArrowError| ParquetError::general(e.to_string());
 
     Ok(match array.data_type() {
         DataType::RunEndEncoded(..) => Some(downcast_run_array!(
@@ -1212,7 +1216,7 @@ fn gatherable_list<O: OffsetSizeTrait>(
     );
 
     let list = GenericListArray::<O>::try_new(field, offsets, child, list.nulls().cloned())
-        .map_err(|e| ParquetError::General(e.to_string()))?;
+        .map_err(|e| ParquetError::general(e.to_string()))?;
 
     Ok(Some(Arc::new(list)))
 }
@@ -1264,7 +1268,7 @@ fn gatherable_view<O: OffsetSizeTrait>(
     let nulls = view.nulls().cloned();
     let sizes = view.sizes().clone();
     let view = GenericListViewArray::<O>::try_new(field, offsets, sizes, child, nulls)
-        .map_err(|e| ParquetError::General(e.to_string()))?;
+        .map_err(|e| ParquetError::general(e.to_string()))?;
 
     Ok(Some(Arc::new(view)))
 }
@@ -1277,7 +1281,7 @@ fn check_byte_offsets<T: ByteArrayType>(array: &GenericByteArray<T>) -> Result<O
 }
 
 fn incompatible(field: &Field, array: &dyn Array) -> ParquetError {
-    ParquetError::InvalidInput(format!(
+    ParquetError::invalid_input_fmt(format_args!(
         "Incompatible type. Field '{}' has type {}, array has type {}",
         field.name(),
         field.data_type(),
@@ -1436,7 +1440,7 @@ fn visit(
                 layer,
             )
         }
-        d if d.is_nested() => Err(ParquetError::NYI(format!(
+        d if d.is_nested() => Err(ParquetError::nyi_fmt(format_args!(
             "par1 cannot write {d} columns yet"
         ))),
         d => {

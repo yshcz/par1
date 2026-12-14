@@ -8,7 +8,7 @@ use arrow_array::types::Int32Type;
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::DataType;
 use bytes::Bytes;
-use par1_format::errors::{ParquetError, Result};
+use par1_format::errors::Result;
 use par1_format::page_header::{
     DataPageV1Header, DataPageV2Header, DictionaryPageHeader, encode_data_page_v1_header,
     encode_data_page_v2_header, encode_dictionary_page_header,
@@ -248,7 +248,10 @@ fn values_beyond_the_footer() {
     )
     .unwrap();
     assert_eq!(r.read(20).unwrap().len(), 20);
-    assert!(matches!(r.read(10), Err(ParquetError::EOF(_))));
+    assert!(matches!(
+        (r.read(10)).as_ref().map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::EOF(_))
+    ));
     let mut r = reader(
         chunk,
         &required,
@@ -342,7 +345,10 @@ fn huge_claims_allocate_nothing() {
         &int32,
     )
     .unwrap();
-    assert!(matches!(r.read(2), Err(ParquetError::EOF(_))));
+    assert!(matches!(
+        (r.read(2)).as_ref().map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::EOF(_))
+    ));
 }
 
 #[test]
@@ -359,7 +365,10 @@ fn pages_without_values_end() {
         &DataType::Int32,
     )
     .unwrap();
-    assert!(matches!(r.read(5), Err(ParquetError::EOF(_))));
+    assert!(matches!(
+        (r.read(5)).as_ref().map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::EOF(_))
+    ));
     let mut r = reader(
         chunk,
         &required,
@@ -367,7 +376,10 @@ fn pages_without_values_end() {
         &DataType::Null,
     )
     .unwrap();
-    assert!(matches!(r.read(5), Err(ParquetError::EOF(_))));
+    assert!(matches!(
+        (r.read(5)).as_ref().map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::EOF(_))
+    ));
 }
 
 #[test]
@@ -516,8 +528,11 @@ fn invalid_page_sequences() {
         .unwrap();
         let err = r.read(1).unwrap_err();
         let kind = match nyi {
-            true => matches!(err, ParquetError::NYI(_)),
-            false => matches!(err, ParquetError::General(_)),
+            true => matches!(err.kind(), par1_format::errors::ParquetErrorKind::NYI(_)),
+            false => matches!(
+                err.kind(),
+                par1_format::errors::ParquetErrorKind::General(_)
+            ),
         };
         assert!(kind, "{physical} {encoding}: {err}");
         assert!(err.to_string().contains(&encoding.to_string()), "{err}");
@@ -531,7 +546,13 @@ fn invalid_page_sequences() {
     unknown[at] = 2 * 42;
     let mut r = reader(unknown, &required, &meta(1, none), &int32).unwrap();
     let err = r.read(1).unwrap_err();
-    assert!(matches!(err, ParquetError::General(_)), "{err}");
+    assert!(
+        matches!(
+            err.kind(),
+            par1_format::errors::ParquetErrorKind::General(_)
+        ),
+        "{err}"
+    );
     assert!(err.to_string().contains("42"), "{err}");
 
     // A boolean dictionary, which the format allows
@@ -543,7 +564,10 @@ fn invalid_page_sequences() {
     .concat();
     let mut r = reader(chunk, &boolean, &meta(1, none), &DataType::Boolean).unwrap();
     let err = r.read(1).unwrap_err();
-    assert!(matches!(err, ParquetError::NYI(_)), "{err}");
+    assert!(
+        matches!(err.kind(), par1_format::errors::ParquetErrorKind::NYI(_)),
+        "{err}"
+    );
 
     // Repeated columns and definition levels above u8::MAX
     for (def, rep) in [(256, 0), (1, 1), (3, 1)] {
@@ -554,7 +578,10 @@ fn invalid_page_sequences() {
             &int32,
         )
         .unwrap_err();
-        assert!(matches!(err, ParquetError::NYI(_)), "{err}");
+        assert!(
+            matches!(err.kind(), par1_format::errors::ParquetErrorKind::NYI(_)),
+            "{err}"
+        );
     }
 
     // A v2 page that claims fewer rows than values: the rows of a flat
@@ -1536,7 +1563,10 @@ fn delta_counts_are_checked_against_the_page() {
                     let a = r.read(10).unwrap();
                     assert_eq!(a.as_primitive::<Int32Type>().values(), &ints[..5]);
                 }
-                false => assert!(matches!(r.read(10), Err(ParquetError::EOF(_)))),
+                false => assert!(matches!(
+                    (r.read(10)).as_ref().map_err(|e| e.kind()),
+                    Err(par1_format::errors::ParquetErrorKind::EOF(_))
+                )),
             }
             // A skip of the whole page does not decode it; one within it does
             let mut r = reader(chunk, &required, &meta(5, none), &DataType::Int32).unwrap();
@@ -1715,8 +1745,8 @@ fn truncated_plain_utf8_precedes_eof() {
     for target in [DataType::Utf8View, DataType::Utf8, DataType::LargeUtf8] {
         let mut r = reader(chunk.clone(), &col, &m, &target).unwrap();
         let err = r.read(1000).unwrap_err();
-        match err {
-            ParquetError::General(msg) => assert!(
+        match err.kind() {
+            par1_format::errors::ParquetErrorKind::General(msg) => assert!(
                 msg.contains("invalid UTF-8"),
                 "target {target:?} must report invalid UTF-8 before EOF, got {msg:?}"
             ),

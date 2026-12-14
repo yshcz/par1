@@ -23,7 +23,7 @@ pub(super) const INLINE_HIGH_MASK: u128 = 0x8080_8080_8080_8080_8080_8080_0000_0
 
 /// Error returned when strict UTF-8 validation fails on a string column.
 pub(crate) fn invalid_utf8() -> ParquetError {
-    ParquetError::General("invalid UTF-8 in string column".to_string())
+    ParquetError::general("invalid UTF-8 in string column")
 }
 
 /// 4 KiB L1-resident staging buffer batching scattered non-ASCII strings with

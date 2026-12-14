@@ -143,9 +143,7 @@ impl FileDecoder {
 
     fn check_failed(&self) -> Result<()> {
         if self.failed {
-            Err(super::ParquetError::General(
-                "The read failed already".into(),
-            ))
+            Err(super::ParquetError::general("The read failed already"))
         } else {
             Ok(())
         }
@@ -186,7 +184,7 @@ impl FileDecoder {
 
     /// Reports that request `id` failed. A failed prefetch counts as
     /// declined; a failed required request fails the read, and the next poll
-    /// returns the error as [`ParquetError::Io`](super::ParquetError::Io).
+    /// returns the error as [`ParquetErrorKind::Io`](par1_format::errors::ParquetErrorKind::Io).
     ///
     /// Unlike [`Self::complete`] and [`Self::decline`], an `id` not awaiting
     /// an answer is ignored, not an error: a failure carries no bytes that
@@ -452,7 +450,7 @@ impl ReadOptions {
     }
 
     /// Verifies the CRC-32 of the pages that have one (default: `false`); a
-    /// mismatch is [`ParquetError::ChecksumMismatch`](super::ParquetError::ChecksumMismatch).
+    /// mismatch is [`ParquetErrorKind::ChecksumMismatch`](par1_format::errors::ParquetErrorKind::ChecksumMismatch).
     pub fn with_verify_checksums(mut self, verify: bool) -> Self {
         self.native = self.native.with_verify_checksums(verify);
         self

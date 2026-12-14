@@ -209,7 +209,7 @@ pub fn converted_type_to_parquet(t: Option<ConvertedType>) -> Result<pq::Convert
         Some(ConvertedType::BSON) => pq::ConvertedType::BSON,
         Some(ConvertedType::INTERVAL) => pq::ConvertedType::INTERVAL,
         Some(ConvertedType::_Unknown(code)) => {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "Unexpected ConvertedType {code}: parquet cannot represent it"
             )));
         }

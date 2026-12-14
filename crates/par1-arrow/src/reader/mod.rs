@@ -31,7 +31,7 @@ pub use settings_impl::{
     ArrayFilter, BatchFilter, Filter, RowGroupSpec, RowSelection, VirtualColumn,
 };
 
-pub use par1_format::errors::{ParquetError, Result};
+pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 pub use par1_reader::decoder::{
     DecodeMetrics, FilterMetrics, MemoryUsage, PollDecode, RowGroupReport, SkipReason,
 };

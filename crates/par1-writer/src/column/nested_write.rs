@@ -79,7 +79,7 @@ impl ColumnEncoder {
         mut level: usize,
     ) -> Result<()> {
         let Some(config) = self.nested else {
-            return Err(ParquetError::General(format!(
+            return Err(ParquetError::general_fmt(format_args!(
                 "nested leaf for the flat column '{}'",
                 self.descr.path()
             )));
@@ -141,7 +141,7 @@ impl ColumnEncoder {
                                     valid += values;
                                 }
                                 s => {
-                                    return Err(ParquetError::General(format!(
+                                    return Err(ParquetError::general_fmt(format_args!(
                                         "value encoder did not take a whole row: {s:?}"
                                     )));
                                 }

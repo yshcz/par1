@@ -82,9 +82,7 @@ pub(super) fn resolve_file(
 /// length.
 pub(super) fn chunk_byte_len(chunk: &EncodedChunk) -> Result<u64> {
     if chunk.close_result().is_none() {
-        return Err(ParquetError::General(
-            "column chunk already appended".to_string(),
-        ));
+        return Err(ParquetError::general("column chunk already appended"));
     }
     Ok(chunk.slices().map(|s| s.len() as u64).sum())
 }
@@ -132,7 +130,7 @@ impl EncoderState {
 
     pub(super) fn check_no_buffered_rows(&self) -> Result<()> {
         if self.buffered_rows > 0 {
-            return Err(ParquetError::InvalidInput(
+            return Err(ParquetError::invalid_input(
                 "flush buffered rows with flush_row_group() before appending pre-encoded row groups"
                     .to_string(),
             ));
@@ -155,8 +153,8 @@ impl EncoderState {
     ) -> Result<()> {
         if leaves.len() != parquet.num_columns() || leaves.iter().any(|leaf| leaf.len() != num_rows)
         {
-            return Err(ParquetError::InvalidInput(
-                "Leaf count or row count does not match the writer".into(),
+            return Err(ParquetError::invalid_input(
+                "Leaf count or row count does not match the writer",
             ));
         }
         let encoders = match &mut self.encoders {
@@ -260,7 +258,7 @@ impl EncoderState {
 
     fn check_schema(&self, schema: &Schema) -> Result<()> {
         if schema.len() != self.schema.len() {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "Incompatible schema: writer has {} top-level fields but batch has {} columns",
                 self.schema.len(),
                 schema.len()

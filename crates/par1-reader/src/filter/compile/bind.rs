@@ -48,9 +48,8 @@ pub(super) fn null_fold_no_points(negated: bool, null_allowed: bool) -> TypedPre
 #[cold]
 #[inline(never)]
 pub(super) fn string_pred_invalid() -> ParquetError {
-    ParquetError::InvalidInput(
-        "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns"
-            .to_string(),
+    ParquetError::invalid_input(
+        "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns",
     )
 }
 
@@ -182,7 +181,7 @@ pub(super) fn bind_predicate(
         DataType::Interval(IntervalUnit::DayTime) => {
             bind_bytes(predicate, null_allowed, Some(8), false)
         }
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "ColumnPred is not supported for column type {other:?}"
         ))),
     }
@@ -194,7 +193,7 @@ pub(super) fn bind_predicate(
 fn scalar_as_bool(s: &ScalarValue) -> Result<bool> {
     match s {
         ScalarValue::Bool(b) => Ok(*b),
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "Cannot compare Boolean column against scalar {other:?}"
         ))),
     }
@@ -265,7 +264,7 @@ fn scalar_as_i128(s: &ScalarValue) -> Result<i128> {
         ScalarValue::Int32(v) => Ok(i128::from(*v)),
         ScalarValue::Int64(v) => Ok(i128::from(*v)),
         ScalarValue::Int128(v) => Ok(*v),
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "Cannot compare integer/temporal column against scalar {other:?}"
         ))),
     }
@@ -434,7 +433,7 @@ fn scalar_as_decimal(s: &ScalarValue) -> Result<DecimalScalar> {
         ScalarValue::Int64(v) => Ok(DecimalScalar::InRange(Int256::from_i128(i128::from(*v)))),
         ScalarValue::Int128(v) => Ok(DecimalScalar::InRange(Int256::from_i128(*v))),
         ScalarValue::Bytes(b) => Ok(parse_be_signed_decimal(b)),
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "Cannot compare Decimal column against scalar {other:?}"
         ))),
     }
@@ -563,7 +562,7 @@ fn bind_ord_int256(
 fn scalar_as_bytes(s: &ScalarValue) -> Result<Bytes> {
     match s {
         ScalarValue::Bytes(b) => Ok(b.clone()),
-        other => Err(ParquetError::InvalidInput(format!(
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
             "Cannot compare string/binary column against scalar {other:?}"
         ))),
     }

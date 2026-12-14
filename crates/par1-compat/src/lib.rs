@@ -127,7 +127,7 @@
 //!   `parquet` cannot hold.
 //! - Writer properties ([`properties`]): `parquet`'s `write_batch_size`
 //!   (dropped), content-defined chunking and encryption
-//!   ([`ParquetError::NYI`](par1_format::errors::ParquetError::NYI)),
+//!   ([`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI)),
 //!   settings of paths that are not leaf columns of the schema given, and
 //!   what a builder remembers beyond its accessors.
 //! - Column descriptors ([`schema`]): `repeated_ancestor_def_level`.

@@ -1,6 +1,6 @@
 use bytes::Bytes;
 
-use par1_format::errors::{ParquetError, Result};
+use par1_format::errors::Result;
 use par1_format::types::Encoding;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::{Bitmap, IrColumn};
@@ -977,9 +977,10 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                 FilterMode::Select,
             )
             .unwrap_err();
-        match err {
-            ParquetError::General(msg) => assert_eq!(
-                msg, "invalid UTF-8 in string column",
+        match err.kind() {
+            par1_format::errors::ParquetErrorKind::General(msg) => assert_eq!(
+                msg.as_ref(),
+                "invalid UTF-8 in string column",
                 "{codec:?} must report invalid UTF-8 before stream error"
             ),
             other => panic!("{codec:?}: expected invalid UTF-8 error, got {other:?}"),

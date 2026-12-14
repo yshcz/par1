@@ -100,7 +100,7 @@ fn slot_levels<'a>(node: &Node, leaf: &NestedLeaf, levels: &LeafLevels<'a>) -> S
 }
 
 fn disagree(node: &Node, what: &str) -> ParquetError {
-    ParquetError::General(format!(
+    ParquetError::general_fmt(format_args!(
         "The leaves of field {:?} disagree on its {what}",
         node.field.name()
     ))
@@ -187,7 +187,7 @@ fn leaves_of<'a, 'b>(
         (Some([leaf, rest @ ..]), Some([batch, others @ ..])) => {
             Ok(((leaf, batch), rest.iter().zip(others)))
         }
-        _ => Err(ParquetError::General(format!(
+        _ => Err(ParquetError::general_fmt(format_args!(
             "The field {:?} has no leaf",
             node.field.name()
         ))),
@@ -208,7 +208,10 @@ pub(super) fn assemble(
             .get_mut(*index)
             .and_then(|b| b.values.take())
             .ok_or_else(|| {
-                ParquetError::General(format!("The leaf {:?} has no array", node.field.name()))
+                ParquetError::general_fmt(format_args!(
+                    "The leaf {:?} has no array",
+                    node.field.name()
+                ))
             }),
         NodeKind::Struct { children } => {
             let DataType::Struct(fields) = node.field.data_type() else {
@@ -240,7 +243,7 @@ pub(super) fn assemble(
             let keys = assemble(key, leaves, levels, batches, scratch)?;
             let values = assemble(value, leaves, levels, batches, scratch)?;
             if null_count(&keys) > 0 {
-                return Err(ParquetError::General(format!(
+                return Err(ParquetError::general_fmt(format_args!(
                     "The map {:?} has a null key",
                     node.field.name()
                 )));
@@ -412,7 +415,7 @@ fn lists<O: Offset>(
 fn check_elements<O: Offset>(node: &Node, offsets: &[O], values: &IrColumn) -> Result<()> {
     let elements = offsets.last().copied().map_or(0, par1_ir::Offset::as_usize);
     if elements != values.len() {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "The lists of field {:?} hold {elements} elements, their leaves {}",
             node.field.name(),
             values.len()
@@ -448,7 +451,7 @@ fn list_array(
                 let mut sizes = Vec::new();
                 sizes
                     .try_reserve_exact(len)
-                    .map_err(|e| ParquetError::General(e.to_string()))?;
+                    .map_err(|e| ParquetError::general(e.to_string()))?;
                 sizes.extend(offsets.windows(2).map(|w| w[1] - w[0]));
                 Some($offsets(sizes))
             } else {
@@ -512,7 +515,7 @@ fn fixed_size_list(
 ) -> Result<IrColumn> {
     let size = fixed.size;
     let misaligned = |len: i32| {
-        ParquetError::General(format!(
+        ParquetError::general_fmt(format_args!(
             "A list of field {:?} has {len} elements, not {size}",
             node.field.name()
         ))
@@ -542,7 +545,7 @@ fn fixed_size_list(
 
     let bytes = (padded as u64).checked_mul(fixed.pad);
     if bytes.is_none_or(|b| b > fixed.max_padding) {
-        return Err(ParquetError::General(format!(
+        return Err(ParquetError::general_fmt(format_args!(
             "The {padded} null or empty lists of the fixed-size list {:?} of size {size} are \
              padded with an estimated {} bytes or more of null elements, past the limit of {} \
              bytes on one row",
@@ -568,7 +571,7 @@ fn fixed_size_list(
         } else {
             spans
                 .try_reserve(1)
-                .map_err(|e| ParquetError::General(e.to_string()))?;
+                .map_err(|e| ParquetError::general(e.to_string()))?;
             spans.push(Span {
                 source,
                 len: size_len,

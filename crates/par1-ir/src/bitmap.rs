@@ -598,7 +598,7 @@ mod tests {
         let fail = builder.try_append_with(65, |bytes, prefix| {
             assert_eq!(prefix, 3);
             bytes.fill(0xff);
-            Err::<(), _>(IrError::Invalid("aborted bitmap fill"))
+            Err::<(), _>(IrError::invalid("aborted bitmap fill"))
         });
         assert!(fail.is_err());
         assert_eq!(builder.len(), 3);

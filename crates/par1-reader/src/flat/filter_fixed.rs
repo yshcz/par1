@@ -217,7 +217,7 @@ fn is_plain(header: &DataHeader) -> bool {
 #[cold]
 #[inline(never)]
 fn eof_fixed(pos: usize, count: usize, width: usize, total: usize) -> ParquetError {
-    ParquetError::EOF(format!(
+    ParquetError::eof_fmt(format_args!(
         "{count} PLAIN values of {width} bytes at offset {pos} exceed {total}-byte page"
     ))
 }

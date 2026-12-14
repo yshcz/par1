@@ -410,12 +410,16 @@ fn invalid_input_is_an_error_and_changes_nothing() {
     let mut out = Vec::new();
     assert!(p.complete(FetchId(99), Bytes::new(), &mut out).is_err());
     assert!(matches!(
-        p.complete(reads[0].id, Bytes::from_static(b"short"), &mut out),
-        Err(ParquetError::EOF(_))
+        (p.complete(reads[0].id, Bytes::from_static(b"short"), &mut out))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::EOF(_))
     ));
     assert!(matches!(
-        p.complete(reads[0].id, file(11), &mut out),
-        Err(ParquetError::InvalidInput(_))
+        (p.complete(reads[0].id, file(11), &mut out))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
     assert!(out.is_empty());
     assert_eq!(p.in_flight_count(), 1);
@@ -1110,12 +1114,16 @@ fn in_memory_validates_inputs_and_preserves_state_on_error() {
     let mut out = Vec::new();
     assert!(p.complete(FetchId(99), Bytes::new(), &mut out).is_err());
     assert!(matches!(
-        p.complete(reads[0].id, Bytes::from_static(b"short"), &mut out),
-        Err(ParquetError::EOF(_))
+        (p.complete(reads[0].id, Bytes::from_static(b"short"), &mut out))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::EOF(_))
     ));
     assert!(matches!(
-        p.complete(reads[0].id, file(11), &mut out),
-        Err(ParquetError::InvalidInput(_))
+        (p.complete(reads[0].id, file(11), &mut out))
+            .as_ref()
+            .map_err(|e| e.kind()),
+        Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
     assert_eq!(p.in_flight_count(), 2);
     check_invariants(&p);

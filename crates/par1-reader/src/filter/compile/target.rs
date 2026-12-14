@@ -23,7 +23,7 @@ pub(crate) fn resolve_target(
     let leaf = match target {
         ColumnTarget::Leaf(idx) => {
             if mapping.field_for_leaf(*idx).is_none() {
-                return Err(ParquetError::InvalidInput(format!(
+                return Err(ParquetError::invalid_input_fmt(format_args!(
                     "Filter target leaf {idx} is not in the output schema (of {} Parquet leaves)",
                     mapping.num_parquet_leaves()
                 )));
@@ -44,18 +44,18 @@ pub(crate) fn resolve_target(
             match flat_matches.as_slice() {
                 [leaf] => *leaf,
                 [] if nested_match => {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "Filter target column {name:?} is a nested column; use ColumnTarget::Path \
                          for struct leaves or Filter::Batch for List/Map columns"
                     )));
                 }
                 [] => {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "The schema has no flat column named {name:?}"
                     )));
                 }
                 _ => {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "Filter target column name {name:?} is ambiguous ({} matching columns)",
                         flat_matches.len()
                     )));
@@ -77,17 +77,17 @@ pub(crate) fn resolve_target(
             match exact.as_slice() {
                 [leaf] => *leaf,
                 [] if !candidates.is_empty() => {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "Filter target path {path:?} names a group, not a leaf column"
                     )));
                 }
                 [] => {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "The schema has no leaf column at path {path:?}"
                     )));
                 }
                 _ => {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "Filter target path {path:?} is ambiguous ({} matching leaves)",
                         exact.len()
                     )));
@@ -108,17 +108,17 @@ pub(crate) fn resolve_target(
             match exact.as_slice() {
                 [leaf] => *leaf,
                 [] if !candidates.is_empty() => {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "Filter target field_id {id} names a group, not a leaf column"
                     )));
                 }
                 [] => {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "The schema has no leaf column with field_id {id}"
                     )));
                 }
                 _ => {
-                    return Err(ParquetError::InvalidInput(format!(
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
                         "Filter target field_id {id} is ambiguous ({} matching leaves)",
                         exact.len()
                     )));
@@ -129,7 +129,7 @@ pub(crate) fn resolve_target(
 
     let descriptor = ctl.parquet_schema.column(leaf);
     if descriptor.max_rep_level() > 0 {
-        return Err(ParquetError::InvalidInput(format!(
+        return Err(ParquetError::invalid_input_fmt(format_args!(
             "Single-column filter cannot target repeated leaf '{}' (max_rep_level = {}); \
              use Filter::Batch over the assembled List/Map column instead",
             descriptor.path(),
@@ -138,11 +138,13 @@ pub(crate) fn resolve_target(
     }
 
     let root_index = mapping.root_for_leaf(leaf).ok_or_else(|| {
-        ParquetError::InvalidInput(format!("Leaf column {leaf} is not in the output schema"))
+        ParquetError::invalid_input_fmt(format_args!(
+            "Leaf column {leaf} is not in the output schema"
+        ))
     })?;
     let root_field = &mapping.fields()[root_index];
     let leaf_field = find_struct_leaf(root_field, leaf, &mut Vec::new()).ok_or_else(|| {
-        ParquetError::InvalidInput(format!(
+        ParquetError::invalid_input_fmt(format_args!(
             "Single-column filter cannot target leaf '{}' inside a List/Map; \
              use Filter::Batch over the assembled column instead",
             descriptor.path()

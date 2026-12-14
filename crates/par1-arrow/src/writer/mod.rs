@@ -38,7 +38,7 @@ pub use par1_writer::{
 
 fn check_batch_schema(expected: &Schema, batch: &RecordBatch) -> Result<()> {
     if expected.fields().len() != batch.num_columns() {
-        return Err(ParquetError::InvalidInput(format!(
+        return Err(ParquetError::invalid_input_fmt(format_args!(
             "Incompatible schema: writer has {} top-level fields but batch has {} columns",
             expected.fields().len(),
             batch.num_columns(),
@@ -549,7 +549,7 @@ impl ColumnEncoder {
     /// encoder, or if the chunk cannot be encoded.
     pub fn write(&mut self, leaf: &LeafColumn) -> Result<()> {
         if let Some(error) = leaf.error() {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "{error} (column '{}')",
                 self.column_descr().path()
             )));
@@ -646,7 +646,13 @@ mod tests {
                 .unwrap_err(),
             ColumnEncoder::try_new_for_schema(&schema, &descr, &options).unwrap_err(),
         ] {
-            assert!(matches!(error, ParquetError::InvalidInput(_)), "{error}");
+            assert!(
+                matches!(
+                    error.kind(),
+                    par1_format::errors::ParquetErrorKind::InvalidInput(_)
+                ),
+                "{error}"
+            );
             assert!(error.to_string().contains("nested deeper"), "{error}");
         }
         assert!(sink.is_empty());

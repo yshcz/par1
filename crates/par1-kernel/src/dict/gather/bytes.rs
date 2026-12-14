@@ -38,8 +38,8 @@ impl<O: Offset> OffsetDictionary<O> {
             (ok & (a <= b), eq & (b.wrapping_sub(a) == first))
         });
         if !ascending || offsets.last().is_none_or(|o| o.as_usize() > values.len()) {
-            return Err(ParquetError::InvalidInput(
-                "dictionary offsets out of its values".to_string(),
+            return Err(ParquetError::invalid_input(
+                "dictionary offsets out of its values",
             ));
         }
         Ok(Self {
@@ -101,7 +101,7 @@ impl<O: Offset> OffsetDictionary<O> {
                 u128::from_le_bytes(b)
             } else {
                 let (Ok(at), Ok(len)) = (u32::try_from(start), u32::try_from(v.len())) else {
-                    return Err(ParquetError::General(format!(
+                    return Err(ParquetError::general_fmt(format_args!(
                         "dictionary value at {start} past the u32 offsets of views"
                     )));
                 };

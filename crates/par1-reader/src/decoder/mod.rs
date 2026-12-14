@@ -515,7 +515,7 @@ impl FileDecoder {
             return Err(unknown_request(id));
         };
         if data.len() as u64 != request.len {
-            return Err(ParquetError::InvalidInput(format!(
+            return Err(ParquetError::invalid_input_fmt(format_args!(
                 "I/O request {id:?} of {} bytes answered with {} bytes",
                 request.len,
                 data.len()
@@ -542,12 +542,12 @@ impl FileDecoder {
             }
             RequestStage::FetchAll => {
                 let Some(LoadingRowGroup::FetchAll(fetch)) = &mut self.head else {
-                    return Err(ParquetError::General(format!(
+                    return Err(ParquetError::general_fmt(format_args!(
                         "I/O request {id:?} has no row group to go to"
                     )));
                 };
                 if fetch.plan_idx != request.plan_idx {
-                    return Err(ParquetError::General(format!(
+                    return Err(ParquetError::general_fmt(format_args!(
                         "I/O request {id:?} has no row group to go to"
                     )));
                 }
@@ -626,8 +626,8 @@ impl FileDecoder {
             }
             IoIntent::Required => {
                 let message = format!("I/O request {id:?} is required and cannot be declined");
-                self.set_error(ParquetError::InvalidInput(message.clone()));
-                Err(ParquetError::InvalidInput(message))
+                self.set_error(ParquetError::invalid_input(message.clone()));
+                Err(ParquetError::invalid_input(message))
             }
         }
     }
@@ -635,7 +635,7 @@ impl FileDecoder {
     /// Reports that request `id` failed. A failed prefetch counts as
     /// declined; a failed optional pruning request (bloom filter or page index)
     /// is omitted leniently; a failed required data request fails the read,
-    /// and the next poll returns the error as [`ParquetError::Io`].
+    /// and the next poll returns the error as [`ParquetErrorKind::Io`](par1_format::errors::ParquetErrorKind::Io).
     ///
     /// Unlike [`Self::complete`] and [`Self::decline`], an `id` not awaiting
     /// an answer is ignored, not an error.
@@ -663,7 +663,7 @@ impl FileDecoder {
                 }
                 RequestStage::FetchAll | RequestStage::FilterFirst => match request.intent {
                     IoIntent::Prefetch => self.mark_prefetch_declined(request, id),
-                    IoIntent::Required => self.set_error(ParquetError::Io(error)),
+                    IoIntent::Required => self.set_error(ParquetError::io(error)),
                 },
             }
         }
@@ -1121,7 +1121,7 @@ impl FileDecoder {
         Err(self
             .error
             .take()
-            .unwrap_or_else(|| ParquetError::General("The read failed already".to_string())))
+            .unwrap_or_else(|| ParquetError::general("The read failed already")))
     }
 
     /// Ends the read with the error of `result`, if it is one.
@@ -1130,7 +1130,7 @@ impl FileDecoder {
             self.set_error(e);
             self.error
                 .take()
-                .unwrap_or_else(|| ParquetError::General("The read failed already".to_string()))
+                .unwrap_or_else(|| ParquetError::general("The read failed already"))
         })
     }
 
@@ -1531,8 +1531,8 @@ impl FileDecoder {
                         return Ok(PollDecode::NeedIo);
                     }
                     let Some(planned) = self.pop_planned_row_group() else {
-                        return Err(ParquetError::General(
-                            "The decoder fetched a row group not in its plan".to_string(),
+                        return Err(ParquetError::general(
+                            "The decoder fetched a row group not in its plan",
                         ));
                     };
                     debug_assert_eq!(fetch.plan_idx, planned.plan_idx);
@@ -2156,10 +2156,11 @@ impl FileDecoder {
             .get(row_group)
             .map(|rg| rg.num_rows())
             .ok_or_else(|| {
-                ParquetError::General(format!("The file has no row group {row_group}"))
+                ParquetError::general_fmt(format_args!("The file has no row group {row_group}"))
             })?;
-        usize::try_from(rows)
-            .map_err(|_| ParquetError::General(format!("Row group {row_group} has {rows} rows")))
+        usize::try_from(rows).map_err(|_| {
+            ParquetError::general_fmt(format_args!("Row group {row_group} has {rows} rows"))
+        })
     }
 
     /// Applies static `offset_left` and `limit_left` to `selection`, returning
@@ -2205,14 +2206,15 @@ impl FileDecoder {
             .plan
             .front()
             .cloned()
-            .ok_or_else(|| ParquetError::General("empty plan".to_string()))?;
+            .ok_or_else(|| ParquetError::general("empty plan"))?;
         let rg_rows = self.row_count(planned.row_group)?;
         let base_sel = planned
             .selection
             .unwrap_or_else(|| RowSelection::all(rg_rows));
-        let (sliced, offset_taken, limit_taken) = self
-            .reserve_static(base_sel)
-            .map_err(|reason| ParquetError::General(format!("row group skipped: {reason:?}")))?;
+        let (sliced, offset_taken, limit_taken) =
+            self.reserve_static(base_sel).map_err(|reason| {
+                ParquetError::general_fmt(format_args!("row group skipped: {reason:?}"))
+            })?;
         let leaves = prepare_leaf_plans(
             &self.metadata,
             planned.row_group,
@@ -2269,7 +2271,7 @@ fn payload_page_indexes_of(
 /// The error of an answer to a request the decoder did not make or no
 /// longer awaits.
 fn unknown_request(id: RequestId) -> ParquetError {
-    ParquetError::InvalidInput(format!(
+    ParquetError::invalid_input_fmt(format_args!(
         "I/O request {id:?} does not await an answer from the decoder"
     ))
 }

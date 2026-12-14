@@ -53,9 +53,11 @@ fn scan(
 }
 
 fn assert_invalid_utf8(error: ParquetError) {
-    match error {
-        ParquetError::General(s) => assert_eq!(s, "invalid UTF-8 in string column"),
-        other => panic!("unexpected error: {other}"),
+    match error.kind() {
+        par1_format::errors::ParquetErrorKind::General(s) => {
+            assert_eq!(s.as_ref(), "invalid UTF-8 in string column");
+        }
+        other => panic!("unexpected error: {other:?}"),
     }
 }
 
@@ -253,7 +255,9 @@ fn plain_utf8_run_flushes_before_later_errors() {
             data.extend_from_slice(suffix);
             let err = scan(&data, 0, &keep, None, true).err().unwrap();
             if std::str::from_utf8(value).is_ok() {
-                assert!(matches!(err, ParquetError::EOF(s) if s == message));
+                assert!(
+                    matches!(err.kind(), par1_format::errors::ParquetErrorKind::EOF(s) if s == message)
+                );
             } else {
                 assert_invalid_utf8(err);
             }
@@ -284,7 +288,7 @@ fn plain_utf8_run_flushes_before_later_errors() {
             if calls == 1 {
                 Ok(DictEmit::Continue)
             } else {
-                Err(ParquetError::General("emit failed".into()))
+                Err(ParquetError::general("emit failed"))
             }
         },
     )
@@ -627,7 +631,7 @@ fn select_plain_views_streamed_corrupt_tail_and_utf8_precedence() {
                 assert_invalid_utf8(err);
             } else {
                 assert!(
-                    matches!(err, ParquetError::General(ref m) if m.starts_with("Corrupt ")),
+                    matches!(err.kind(), par1_format::errors::ParquetErrorKind::General(m) if m.starts_with("Corrupt ")),
                     "expected corrupt stream error for {codec:?}, got {err:?}"
                 );
             }

@@ -9,6 +9,7 @@
 use std::collections::TryReserveError;
 use std::error::Error;
 use std::fmt;
+use std::mem::ManuallyDrop;
 
 use par1_format::errors::ParquetError;
 
@@ -18,7 +19,7 @@ pub type Result<T, E = IrError> = std::result::Result<T, E>;
 /// What an [`IrError`] reports.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum IrError {
+pub enum IrErrorKind {
     /// Invalid physical storage or levels.
     Invalid(&'static str),
     /// A bit range does not fit the bitmap it indexes.
@@ -86,75 +87,145 @@ pub enum IrError {
     },
 }
 
+/// An error produced by the intermediate representation, boxed so that
+/// `size_of::<Result<()>>() == size_of::<usize>()`.
+pub struct IrError(ManuallyDrop<Box<IrErrorKind>>);
+
+const _: () = {
+    assert!(size_of::<IrError>() == size_of::<usize>());
+    assert!(size_of::<Result<()>>() == size_of::<usize>());
+};
+
 impl IrError {
+    #[cold]
+    #[inline(never)]
+    fn from_kind(kind: IrErrorKind) -> Self {
+        Self(ManuallyDrop::new(Box::new(kind)))
+    }
+
+    /// Returns a reference to the underlying [`IrErrorKind`].
+    #[inline]
+    #[must_use]
+    pub fn kind(&self) -> &IrErrorKind {
+        &self.0
+    }
+
+    /// Consumes the error and returns its [`IrErrorKind`].
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn into_kind(self) -> IrErrorKind {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, suppressing `Drop`.
+        *unsafe { ManuallyDrop::take(&mut this.0) }
+    }
+
+    /// Invalid physical storage or levels.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn invalid(reason: &'static str) -> Self {
+        Self::from_kind(IrErrorKind::Invalid(reason))
+    }
+
     /// The error of a bit range `offset..offset + len` that does not fit a
     /// bitmap of `available` bits.
     #[cold]
+    #[inline(never)]
+    #[must_use]
     pub fn bit_range(what: &'static str, offset: usize, len: usize, available: usize) -> Self {
-        Self::BitRange {
+        Self::from_kind(IrErrorKind::BitRange {
             what,
             offset,
             len,
             available,
-        }
+        })
     }
 
     /// The error of a window `start..start + len` that does not fit a mask of
     /// `mask_len` rows.
     #[cold]
+    #[inline(never)]
+    #[must_use]
     pub fn window(start: usize, len: usize, mask_len: usize) -> Self {
-        Self::Window {
+        Self::from_kind(IrErrorKind::Window {
             start,
             len,
             mask_len,
-        }
+        })
     }
 
     /// The error of rows `start..start + len` past `available` rows.
     #[cold]
+    #[inline(never)]
+    #[must_use]
     pub fn row_range(what: &'static str, start: usize, len: usize, available: usize) -> Self {
-        Self::RowRange {
+        Self::from_kind(IrErrorKind::RowRange {
             what,
             start,
             len,
             available,
-        }
+        })
     }
 
     /// The error of a count that does not fit `max`.
     #[cold]
+    #[inline(never)]
+    #[must_use]
     pub fn count(what: &'static str, count: usize, max: usize) -> Self {
-        Self::Count { what, count, max }
+        Self::from_kind(IrErrorKind::Count { what, count, max })
     }
 
     /// The error of a value past the largest offset of `bits` bits.
     #[cold]
+    #[inline(never)]
+    #[must_use]
     pub fn offset_overflow(value: usize, bits: u32) -> Self {
-        Self::OffsetOverflow { value, bits }
+        Self::from_kind(IrErrorKind::OffsetOverflow { value, bits })
     }
 
     /// The error of two lengths that should agree.
     #[cold]
+    #[inline(never)]
+    #[must_use]
     pub fn length_mismatch(what: &'static str, expected: usize, actual: usize) -> Self {
-        Self::LengthMismatch {
+        Self::from_kind(IrErrorKind::LengthMismatch {
             what,
             expected,
             actual,
-        }
+        })
     }
 
     /// The error of a failed allocation of `requested` bytes or elements.
     #[cold]
+    #[inline(never)]
+    #[must_use]
     pub fn allocation(requested: usize, reason: TryReserveError) -> Self {
-        Self::Allocation { requested, reason }
+        Self::from_kind(IrErrorKind::Allocation { requested, reason })
+    }
+}
+
+impl Drop for IrError {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is initialized until dropped here or taken in `into_kind`.
+        unsafe { ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
+impl fmt::Debug for IrError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
     }
 }
 
 impl fmt::Display for IrError {
+    #[inline(never)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(reason) => f.write_str(reason),
-            Self::BitRange {
+        match self.kind() {
+            IrErrorKind::Invalid(reason) => f.write_str(reason),
+            IrErrorKind::BitRange {
                 what,
                 offset,
                 len,
@@ -163,7 +234,7 @@ impl fmt::Display for IrError {
                 f,
                 "{what}: bits {offset}..{offset} + {len} are past the {available} bits of the bitmap"
             ),
-            Self::Window {
+            IrErrorKind::Window {
                 start,
                 len,
                 mask_len,
@@ -171,7 +242,7 @@ impl fmt::Display for IrError {
                 f,
                 "window {start}..{start} + {len} is past the {mask_len} rows of the mask"
             ),
-            Self::RowRange {
+            IrErrorKind::RowRange {
                 what,
                 start,
                 len,
@@ -180,18 +251,18 @@ impl fmt::Display for IrError {
                 f,
                 "{what}: rows {start}..{start} + {len} are past the {available} rows available"
             ),
-            Self::Count { what, count, max } => {
+            IrErrorKind::Count { what, count, max } => {
                 write!(f, "{what}: {count} exceeds the maximum of {max}")
             }
-            Self::OffsetOverflow { value, bits } => {
+            IrErrorKind::OffsetOverflow { value, bits } => {
                 write!(f, "offset {value} exceeds the {bits}-bit offset type")
             }
-            Self::LengthMismatch {
+            IrErrorKind::LengthMismatch {
                 what,
                 expected,
                 actual,
             } => write!(f, "{what}: expected {expected} rows, found {actual}"),
-            Self::Allocation { requested, reason } => {
+            IrErrorKind::Allocation { requested, reason } => {
                 write!(f, "cannot allocate {requested} values: {reason}")
             }
         }
@@ -199,19 +270,22 @@ impl fmt::Display for IrError {
 }
 
 impl Error for IrError {
+    #[inline(never)]
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Allocation { reason, .. } => Some(reason),
+        match self.kind() {
+            IrErrorKind::Allocation { reason, .. } => Some(reason),
             _ => None,
         }
     }
 }
 
 impl From<IrError> for ParquetError {
+    #[cold]
+    #[inline(never)]
     fn from(e: IrError) -> Self {
-        match e {
-            IrError::Allocation { .. } => Self::General(e.to_string()),
-            e => Self::InvalidInput(e.to_string()),
+        match e.kind() {
+            IrErrorKind::Allocation { .. } => Self::general(e.to_string()),
+            _ => Self::invalid_input(e.to_string()),
         }
     }
 }
@@ -219,6 +293,7 @@ impl From<IrError> for ParquetError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use par1_format::errors::ParquetErrorKind;
 
     #[test]
     fn bounds_errors_name_the_range() {
@@ -228,12 +303,12 @@ mod tests {
             "mask: bits 4..4 + 8 are past the 10 bits of the bitmap"
         );
         assert!(matches!(
-            ParquetError::from(e),
-            ParquetError::InvalidInput(_)
+            ParquetError::from(e).kind(),
+            ParquetErrorKind::InvalidInput(_)
         ));
         assert!(matches!(
-            ParquetError::from(IrError::allocation(8, overflow_error())),
-            ParquetError::General(_)
+            ParquetError::from(IrError::allocation(8, overflow_error())).kind(),
+            ParquetErrorKind::General(_)
         ));
     }
 
