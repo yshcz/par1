@@ -7,7 +7,7 @@ use par1_ir::{Bitmap, IrColumn};
 
 use super::super::{FilterMode, FilterStep, FlatLeaf};
 use super::pred::match_bytes_pred;
-use super::scan::{eval_plain_chunked, walk_plain};
+use super::scan::{eval_plain_chunked, walk_plain_empty};
 use super::sink::{ChunkViewSink, plain_view};
 use crate::filter::compile::BytesPred;
 use crate::filter::pattern::{CompiledContains, LoweredLike, compile_like};
@@ -62,9 +62,19 @@ fn empty_bits(
 ) -> Result<(usize, Vec<bool>)> {
     let mut out = BitBufferBuilder::new(0);
     let mut source = SliceSource::new(data);
-    let end = walk_plain(&mut source, 0, rows, valid, utf8, &mut out, |_, value| {
-        Ok(value.map_or(null_allowed, |(_, len)| (len == 0) == want_empty))
-    })?;
+    let mut batch = Batch::default();
+    let end = walk_plain_empty(
+        &mut source,
+        0,
+        rows,
+        valid,
+        want_empty,
+        null_allowed,
+        utf8,
+        &mut ChunkViewSink::None,
+        &mut batch,
+        &mut out,
+    )?;
     Ok((end, bits(&out.finish_bitmap())))
 }
 

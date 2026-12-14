@@ -11,7 +11,7 @@ use super::pred::{
     AnchorSpec, WordWriter, anchor_spec, count_valid_bits, empty_comparison, load_valid_word64,
     match_bytes_pred, truncated,
 };
-use super::sink::{ChunkViewSink, plain_view};
+use super::sink::ChunkViewSink;
 use crate::filter::compile::BytesPred;
 use crate::selection::MaskSlice;
 use crate::value::Batch;
@@ -26,8 +26,8 @@ use crate::value::bytes::utf8_run::{StagedUtf8, invalid_utf8};
 /// register across the hot loop.
 #[cold]
 #[inline(never)]
-fn walk_refill<S: PlainSource>(
-    source: &mut S,
+fn walk_refill(
+    source: &mut dyn PlainSource,
     run: usize,
     pos: usize,
     utf8: bool,
@@ -57,20 +57,29 @@ fn walk_refill<S: PlainSource>(
     Ok((pos, len_u32, start, end))
 }
 
-/// Walks `rows` rows of `PLAIN` byte-array values from `pos` of `source` with
-/// L1-hot `validate_run` (preserving the 128B/iter ASCII fast path), a 16-byte
-/// all-zero fast path for empty-string comparisons, and strict UTF-8 error
-/// precedence across tile refills, truncation, and sink errors.
-#[inline(always)]
-pub(super) fn walk_plain<S: PlainSource>(
-    source: &mut S,
+/// Walks `rows` rows of `PLAIN` byte-array values from `pos` of `source` for
+/// `= ''` / `<> ''` predicates with L1-hot `validate_run` (preserving the
+/// 128B/iter ASCII fast path), a 16-byte all-zero fast path for four empty
+/// strings at once, and strict UTF-8 error precedence across tile refills,
+/// truncation, and sink errors.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared empty-string PLAIN walker reusing caller source and sink"
+)]
+pub(super) fn walk_plain_empty(
+    source: &mut dyn PlainSource,
     mut pos: usize,
     rows: usize,
     valid: Option<&[u8]>,
+    want_empty: bool,
+    null_allowed: bool,
     utf8: bool,
+    sink: &mut ChunkViewSink<'_>,
+    batch: &mut Batch,
     out: &mut BitBufferBuilder,
-    mut pass: impl FnMut(&[u8], Option<(usize, usize)>) -> Result<bool>,
 ) -> Result<usize> {
+    let has_sink = !matches!(sink, ChunkViewSink::None);
     let mut avail = source.avail();
     let mut run = pos;
     let mut word = 0u64;
@@ -78,78 +87,75 @@ pub(super) fn walk_plain<S: PlainSource>(
     let mut row = 0usize;
     while row < rows {
         if valid.is_some_and(|v| (v[row / 8] >> (row % 8)) & 1 == 0) {
-            let ok = match pass(avail, None) {
-                Ok(ok) => ok,
-                Err(e) => {
+            if null_allowed {
+                if has_sink && let Err(e) = sink.push_null(batch) {
                     if utf8 && !validate_run(&avail[run..pos]) {
                         return Err(invalid_utf8());
                     }
                     return Err(e);
                 }
-            };
-            word |= u64::from(ok) << bits;
+                word |= 1u64 << bits;
+            }
             bits += 1;
             row += 1;
-        } else {
-            // Four empty values in a row: sixteen zero bytes.
-            if valid.is_none()
-                && bits <= 60
-                && rows - row >= 4
-                && let Some(&block) = avail.get(pos..).and_then(<[u8]>::first_chunk::<16>)
-                && u128::from_le_bytes(block) == 0
-            {
-                for j in 0..4 {
-                    let ok = match pass(avail, Some((pos + 4 * j + 4, 0))) {
-                        Ok(ok) => ok,
-                        Err(e) => {
+        } else if valid.is_none()
+            && bits <= 60
+            && rows - row >= 4
+            && let Some(&block) = avail.get(pos..).and_then(<[u8]>::first_chunk::<16>)
+            && u128::from_le_bytes(block) == 0
+        {
+            if want_empty {
+                if has_sink {
+                    for j in 0..4 {
+                        if let Err(e) = sink.push_value(avail, pos + 4 * j + 4, 0, batch) {
                             if utf8 && !validate_run(&avail[run..pos + 4 * j]) {
                                 return Err(invalid_utf8());
                             }
                             return Err(e);
                         }
-                    };
-                    word |= u64::from(ok) << (bits + j);
-                }
-                bits += 4;
-                pos += 16;
-                row += 4;
-            } else {
-                let (len_u32, start, end) = 'frame: {
-                    if let Some(&hdr) = avail.get(pos..).and_then(<[u8]>::first_chunk::<4>) {
-                        let len_u32 = u32::from_le_bytes(hdr);
-                        let start = pos + 4;
-                        if let Some(end) = start
-                            .checked_add(len_u32 as usize)
-                            .filter(|&e| e <= avail.len())
-                        {
-                            break 'frame (len_u32, start, end);
-                        }
                     }
-                    let (new_run, len_u32, start, end) = walk_refill(source, run, pos, utf8)?;
-                    run = new_run;
-                    avail = source.avail();
-                    (len_u32, start, end)
-                };
-                if utf8 && len_u32 & 0x8080_8080 != 0 {
-                    if !validate_run(&avail[run..pos]) {
+                }
+                word |= 0xFu64 << bits;
+            }
+            bits += 4;
+            pos += 16;
+            row += 4;
+        } else {
+            let (len_u32, start, end) = 'frame: {
+                if let Some(&hdr) = avail.get(pos..).and_then(<[u8]>::first_chunk::<4>) {
+                    let len_u32 = u32::from_le_bytes(hdr);
+                    let start = pos + 4;
+                    if let Some(end) = start
+                        .checked_add(len_u32 as usize)
+                        .filter(|&e| e <= avail.len())
+                    {
+                        break 'frame (len_u32, start, end);
+                    }
+                }
+                let (new_run, len_u32, start, end) = walk_refill(source, run, pos, utf8)?;
+                run = new_run;
+                avail = source.avail();
+                (len_u32, start, end)
+            };
+            if utf8 && len_u32 & 0x8080_8080 != 0 {
+                if !validate_run(&avail[run..pos]) {
+                    return Err(invalid_utf8());
+                }
+                run = start;
+            }
+            pos = end;
+            let ok = (len_u32 == 0) == want_empty;
+            if ok {
+                if has_sink && let Err(e) = sink.push_value(avail, start, len_u32 as usize, batch) {
+                    if utf8 && !validate_run(&avail[run..pos]) {
                         return Err(invalid_utf8());
                     }
-                    run = start;
+                    return Err(e);
                 }
-                pos = end;
-                let ok = match pass(avail, Some((start, len_u32 as usize))) {
-                    Ok(ok) => ok,
-                    Err(e) => {
-                        if utf8 && !validate_run(&avail[run..pos]) {
-                            return Err(invalid_utf8());
-                        }
-                        return Err(e);
-                    }
-                };
-                word |= u64::from(ok) << bits;
-                bits += 1;
-                row += 1;
+                word |= 1u64 << bits;
             }
+            bits += 1;
+            row += 1;
         }
         if bits == 64 {
             out.append_word(word, 64);
@@ -166,18 +172,39 @@ pub(super) fn walk_plain<S: PlainSource>(
     Ok(pos)
 }
 
+#[cold]
+#[inline(never)]
+fn refill_one_value(source: &mut dyn PlainSource, pos: usize) -> Result<(usize, usize, usize)> {
+    let start = pos
+        .checked_add(4)
+        .ok_or_else(|| truncated(source.total_len()))?;
+    if start > source.avail().len() && !source.ensure(start)? {
+        return Err(truncated(source.total_len()));
+    }
+    let avail = source.avail();
+    let len =
+        u32::from_le_bytes([avail[pos], avail[pos + 1], avail[pos + 2], avail[pos + 3]]) as usize;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| truncated(source.total_len()))?;
+    if end > source.avail().len() && !source.ensure(end)? {
+        return Err(truncated(source.total_len()));
+    }
+    Ok((start, len, end))
+}
+
 /// Cold tile-refill and UTF-8 error-precedence boundary for
 /// [`eval_plain_chunked`]'s 256-row framing loop.
 #[cold]
 #[inline(never)]
-fn refill_chunk_value<S: PlainSource>(
-    source: &mut S,
+fn refill_chunk_value(
+    source: &mut dyn PlainSource,
     chunk_start: usize,
     pos: usize,
     masked_prefixes: &[usize],
     utf8: bool,
 ) -> Result<(u32, usize)> {
-    let fail_utf8_first = |source: &S, err| {
+    let fail_utf8_first = |source: &dyn PlainSource, err| {
         if utf8 && !validate_masked_u32(&source.avail()[chunk_start..pos], masked_prefixes) {
             return invalid_utf8();
         }
@@ -215,7 +242,7 @@ fn refill_chunk_value<S: PlainSource>(
 
 /// Evaluates one already-framed 256-row L1-hot chunk (`data[chunk_start..pos]`):
 /// fused UTF-8 validation + anchor-pair search, mask emission, and view gather.
-#[inline(always)]
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal L1-chunk evaluator sharing caller stack arrays"
@@ -373,12 +400,13 @@ fn eval_framed_chunk(
 /// Evaluates `pred` on `rows` consecutive active `PLAIN` byte-array rows from
 /// `source` in 256-row L1-hot chunks, validating UTF-8 and running the fused
 /// anchor-pair inverted engine when `pred` has an anchor.
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal L1-chunk evaluator reusing caller source and scratch vectors"
 )]
-pub(super) fn eval_plain_chunked<S: PlainSource>(
-    source: &mut S,
+pub(super) fn eval_plain_chunked(
+    source: &mut dyn PlainSource,
     mut pos: usize,
     rows: usize,
     valid: Option<&[u8]>,
@@ -489,12 +517,13 @@ pub(super) fn eval_plain_chunked<S: PlainSource>(
 /// predicate work, staging scattered non-ASCII UTF-8 checks across gaps in
 /// [`StagedUtf8`], packing output bits into 64-bit words, and returning
 /// `(new_pos, deferred_trailing_value_skips)`.
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal selective plain evaluator reusing source and scratch"
 )]
-pub(super) fn eval_plain_selected_mask<S: PlainSource>(
-    source: &mut S,
+pub(super) fn eval_plain_selected_mask(
+    source: &mut dyn PlainSource,
     pos: usize,
     rows: usize,
     page_sel: MaskSlice<'_>,
@@ -535,8 +564,8 @@ pub(super) fn eval_plain_selected_mask<S: PlainSource>(
     clippy::too_many_arguments,
     reason = "inner loop for eval_plain_selected_mask with guaranteed StagedUtf8 flush"
 )]
-fn eval_plain_selected_mask_inner<S: PlainSource>(
-    source: &mut S,
+fn eval_plain_selected_mask_inner(
+    source: &mut dyn PlainSource,
     mut pos: usize,
     rows: usize,
     page_sel: MaskSlice<'_>,
@@ -603,86 +632,23 @@ fn eval_plain_selected_mask_inner<S: PlainSource>(
                 staged.flush()?;
             }
             writer.flush();
-            pos = match sink {
-                ChunkViewSink::None => {
-                    walk_plain(source, pos, run_len, None, utf8, writer.out, |_, value| {
-                        Ok(value.map_or(null_allowed, |(_, len)| (len == 0) == want_empty))
-                    })?
-                }
-                ChunkViewSink::ZeroCopy {
-                    dst,
-                    base,
-                    index,
-                    long,
-                } => {
-                    let base = *base;
-                    let index = *index;
-                    walk_plain(
-                        source,
-                        pos,
-                        run_len,
-                        None,
-                        utf8,
-                        writer.out,
-                        |avail, value| {
-                            let Some((start, len)) = value else {
-                                if null_allowed {
-                                    dst.push(0);
-                                    batch.null(1);
-                                }
-                                return Ok(null_allowed);
-                            };
-                            let ok = (len == 0) == want_empty;
-                            if ok {
-                                *long |= len > 12;
-                                dst.push(plain_view(
-                                    avail,
-                                    start,
-                                    len,
-                                    index,
-                                    (base + start) as u32,
-                                ));
-                                batch.valid(1);
-                            }
-                            Ok(ok)
-                        },
-                    )?
-                }
-                ChunkViewSink::DirectPack { views, est } => {
-                    let est = *est;
-                    walk_plain(
-                        source,
-                        pos,
-                        run_len,
-                        None,
-                        utf8,
-                        writer.out,
-                        |avail, value| {
-                            let Some((start, len)) = value else {
-                                if null_allowed {
-                                    views.push_null_view()?;
-                                    batch.null(1);
-                                }
-                                return Ok(null_allowed);
-                            };
-                            let ok = (len == 0) == want_empty;
-                            if ok {
-                                views.push_direct_pack_bytes(
-                                    &avail[start..start + len],
-                                    est.max(len),
-                                )?;
-                                batch.valid(1);
-                            }
-                            Ok(ok)
-                        },
-                    )?
-                }
-                ChunkViewSink::Adaptive { .. } => unreachable!(),
-            };
+            pos = walk_plain_empty(
+                source,
+                pos,
+                run_len,
+                None,
+                want_empty,
+                null_allowed,
+                utf8,
+                sink,
+                batch,
+                writer.out,
+            )?;
             row_pos = run_end;
             continue;
         }
 
+        let mut avail = source.avail();
         for r in run {
             if valid.is_some_and(|v| (v[r / 8] >> (r % 8)) & 1 == 0) {
                 writer.push_bit(null_allowed);
@@ -691,23 +657,18 @@ fn eval_plain_selected_mask_inner<S: PlainSource>(
                 }
                 continue;
             }
-            let start = pos
-                .checked_add(4)
-                .ok_or_else(|| truncated(source.total_len()))?;
-            if !source.ensure(start)? {
-                return Err(truncated(source.total_len()));
-            }
-            let avail = source.avail();
-            let len =
-                u32::from_le_bytes([avail[pos], avail[pos + 1], avail[pos + 2], avail[pos + 3]])
-                    as usize;
-            let end = start
-                .checked_add(len)
-                .ok_or_else(|| truncated(source.total_len()))?;
-            if !source.ensure(end)? {
-                return Err(truncated(source.total_len()));
-            }
-            let avail = source.avail();
+            let (start, len, end) = 'frame: {
+                if let Some(&hdr) = avail.get(pos..).and_then(<[u8]>::first_chunk::<4>) {
+                    let len = u32::from_le_bytes(hdr) as usize;
+                    let start = pos + 4;
+                    if let Some(end) = start.checked_add(len).filter(|&e| e <= avail.len()) {
+                        break 'frame (start, len, end);
+                    }
+                }
+                let res = refill_one_value(source, pos)?;
+                avail = source.avail();
+                res
+            };
             if utf8 {
                 staged.push(&avail[start..end])?;
             }

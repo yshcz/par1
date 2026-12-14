@@ -36,8 +36,8 @@ use crate::value::extent::{ExtentMask, PageExtent, decide_buf_mode, estimate_pin
 use crate::value::{BufMode, PageCtl, reserve};
 use plan::{PlainPagePlan, plan_plain_page};
 use pred::{empty_comparison, is_dense_survival_pred, is_plain, keep_not_empty_zero_copy};
-use scan::{eval_plain_chunked, eval_plain_selected_mask, walk_plain};
-use sink::{ChunkViewSink, plain_view};
+use scan::{eval_plain_chunked, eval_plain_selected_mask, walk_plain_empty};
+use sink::ChunkViewSink;
 
 /// Immutable per-call predicate control block passed across page matchers.
 #[derive(Clone, Copy)]
@@ -74,6 +74,7 @@ impl<'a> PlainFilterCtl<'a> {
 impl FlatLeaf {
     /// Evaluates one page slice of an open [`PageStage::Decompressing`] page
     /// using [`StreamSource`] and [`PageExtent`].
+    #[inline(never)]
     fn eval_stream_page(
         &mut self,
         demand: PageExtent<'_>,
@@ -128,49 +129,25 @@ impl FlatLeaf {
                     );
                     let mut source = StreamSource::new(pages, stream, tile_step);
                     if let Some(want_empty) = cfg.want_empty {
-                        *val_pos = if let Some(views) = decoder.as_views().filter(|_| select) {
-                            let est = if want_empty { 0 } else { supply.min(16 << 10) };
-                            walk_plain(
-                                &mut source,
-                                *val_pos,
-                                k,
-                                valid,
-                                cfg.utf8,
-                                out,
-                                |avail, value| {
-                                    let Some((start, len)) = value else {
-                                        if cfg.null_allowed {
-                                            views.push_null_view()?;
-                                            batch.null(1);
-                                        }
-                                        return Ok(cfg.null_allowed);
-                                    };
-                                    let ok = (len == 0) == want_empty;
-                                    if ok {
-                                        views.push_direct_pack_bytes(
-                                            &avail[start..start + len],
-                                            est.max(len),
-                                        )?;
-                                        batch.valid(1);
-                                    }
-                                    Ok(ok)
-                                },
-                            )?
-                        } else {
-                            walk_plain(
-                                &mut source,
-                                *val_pos,
-                                k,
-                                valid,
-                                cfg.utf8,
-                                out,
-                                |_, value| {
-                                    Ok(value.map_or(cfg.null_allowed, |(_, len)| {
-                                        (len == 0) == want_empty
-                                    }))
-                                },
-                            )?
+                        let mut sink = match decoder.as_views().filter(|_| select) {
+                            Some(views) => {
+                                let est = if want_empty { 0 } else { supply.min(16 << 10) };
+                                ChunkViewSink::DirectPack { views, est }
+                            }
+                            None => ChunkViewSink::None,
                         };
+                        *val_pos = walk_plain_empty(
+                            &mut source,
+                            *val_pos,
+                            k,
+                            valid,
+                            want_empty,
+                            cfg.null_allowed,
+                            cfg.utf8,
+                            &mut sink,
+                            batch,
+                            out,
+                        )?;
                     } else {
                         let mut sink = match decoder.as_views().filter(|_| select) {
                             Some(views) => {
@@ -265,6 +242,7 @@ impl FlatLeaf {
     /// using [`SliceSource`] and [`PageExtent`]. Returns `Ok(false)` without
     /// advancing levels if the page is not `PLAIN` or exceeds `u32` view
     /// offsets.
+    #[inline(never)]
     fn eval_loaded_page(
         &mut self,
         demand: PageExtent<'_>,
@@ -336,32 +314,27 @@ impl FlatLeaf {
                             let mut end = *pos;
                             views.page_views(&ctx, |dst, index| {
                                 reserve(dst, k)?;
-                                let mut long = false;
-                                end = walk_plain(
+                                let mut sink = ChunkViewSink::ZeroCopy {
+                                    dst,
+                                    base,
+                                    index,
+                                    long: false,
+                                };
+                                end = walk_plain_empty(
                                     &mut source,
                                     *pos,
                                     k,
                                     valid,
+                                    want_empty,
+                                    cfg.null_allowed,
                                     cfg.utf8,
+                                    &mut sink,
+                                    batch,
                                     out,
-                                    |avail, value| {
-                                        let Some((start, len)) = value else {
-                                            if cfg.null_allowed {
-                                                dst.push(0);
-                                                batch.null(1);
-                                            }
-                                            return Ok(cfg.null_allowed);
-                                        };
-                                        let ok = (len == 0) == want_empty;
-                                        if ok {
-                                            long |= len > 12;
-                                            let at = (base + start) as u32;
-                                            dst.push(plain_view(avail, start, len, index, at));
-                                            batch.valid(1);
-                                        }
-                                        Ok(ok)
-                                    },
                                 )?;
+                                let ChunkViewSink::ZeroCopy { long, .. } = sink else {
+                                    unreachable!()
+                                };
                                 Ok(Some(long))
                             })?;
                             if keep_not_empty_zero_copy(
@@ -377,10 +350,18 @@ impl FlatLeaf {
                             }
                             end
                         } else {
-                            walk_plain(&mut source, *pos, k, valid, cfg.utf8, out, |_, value| {
-                                Ok(value
-                                    .map_or(cfg.null_allowed, |(_, len)| (len == 0) == want_empty))
-                            })?
+                            walk_plain_empty(
+                                &mut source,
+                                *pos,
+                                k,
+                                valid,
+                                want_empty,
+                                cfg.null_allowed,
+                                cfg.utf8,
+                                &mut ChunkViewSink::None,
+                                batch,
+                                out,
+                            )?
                         };
                         (end, 0)
                     } else {
