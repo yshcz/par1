@@ -903,8 +903,7 @@ fn model_check_seed(seed: u64, seen: &mut Seen) {
                         assert!(
                             state
                                 .merged
-                                .ready
-                                .iter()
+                                .ready_keys()
                                 .all(|k| k.class == IoClass::Prefetch),
                             "seed {seed}"
                         );

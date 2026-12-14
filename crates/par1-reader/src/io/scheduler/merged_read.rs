@@ -7,7 +7,8 @@
 //! covering [`Waiter`]s finish, slicing or assembling bytes back to each
 //! [`RequestId`], and releasing buffers promptly on failure.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -21,8 +22,8 @@ use super::{
 #[derive(Debug, Default)]
 pub(super) struct MergedReads {
     pub(super) entries: HashMap<MergedId, MergedRead>,
-    /// Merged reads with splits not yet dispatched, in dispatch order.
-    pub(super) ready: BTreeSet<DispatchKey>,
+    /// Lazy min-heap of merged reads with splits not yet dispatched.
+    pub(super) ready: BinaryHeap<Reverse<DispatchKey>>,
     /// Exact sum of `read.held` across `entries`.
     held_bytes: u128,
     pub(super) next_id: u64,
@@ -40,12 +41,32 @@ impl MergedReads {
         self.next_id += 1;
         let read = MergedRead::new(id, class, prio, extent, entries);
         self.held_bytes += u128::from(read.held);
-        self.ready.insert(read.dispatch_key);
+        self.ready.push(Reverse(read.dispatch_key));
         self.entries.insert(id, read);
     }
 
-    pub(super) fn next_ready(&self) -> Option<DispatchKey> {
-        self.ready.first().copied()
+    fn is_live_ready(&self, key: DispatchKey) -> bool {
+        self.entries
+            .get(&key.merged)
+            .is_some_and(MergedRead::has_more_splits)
+    }
+
+    pub(super) fn next_ready(&mut self) -> Option<DispatchKey> {
+        while let Some(&Reverse(key)) = self.ready.peek() {
+            if self.is_live_ready(key) {
+                return Some(key);
+            }
+            self.ready.pop();
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(super) fn ready_keys(&self) -> impl Iterator<Item = DispatchKey> + '_ {
+        self.ready
+            .iter()
+            .map(|r| r.0)
+            .filter(|&k| self.is_live_ready(k))
     }
 
     pub(super) fn held_bytes(&self) -> u128 {
@@ -62,18 +83,22 @@ impl MergedReads {
         let read = self.entries.get_mut(&id)?;
         let before = u128::from(read.held);
         let result = f(read);
-        let key = read.dispatch_key;
-        let more = read.has_more_splits();
         let empty = read.undelivered == 0;
         if empty {
             self.held_bytes -= before;
-            self.ready.remove(&key);
             self.entries.remove(&id);
         } else {
             self.held_bytes = self.held_bytes - before + u128::from(read.held);
-            if !more {
-                self.ready.remove(&key);
-            }
+        }
+        if self.entries.is_empty() {
+            self.ready.clear();
+        } else if self.ready.len() > self.entries.len() * 2 + 64 {
+            self.ready = self
+                .entries
+                .values()
+                .filter(|r| r.has_more_splits())
+                .map(|r| Reverse(r.dispatch_key))
+                .collect();
         }
         Some(result)
     }
@@ -81,16 +106,17 @@ impl MergedReads {
     #[cfg(test)]
     pub(super) fn assert_invariants(&self, expected_live: &mut HashSet<RequestId>) {
         let mut held: u128 = 0;
+        let live_ready: HashSet<DispatchKey> = self.ready_keys().collect();
         for (&id, read) in &self.entries {
             assert_eq!(read.dispatch_key.merged, id);
             let mut completed_bytes = 0u64;
-            for (&index, split) in &read.completed {
-                let expected_len = read.extent.split_bytes(index);
+            for (index, split) in &read.completed {
+                let expected_len = read.extent.split_bytes(*index);
                 assert_eq!(split.bytes.len() as u64, expected_len, "merged {id:?}");
                 let expected_rem = read
                     .waiters
                     .iter()
-                    .filter(|w| !w.done && w.covers(index))
+                    .filter(|w| !w.done && w.covers(*index))
                     .count();
                 assert!(
                     split.remaining > 0,
@@ -115,14 +141,14 @@ impl MergedReads {
                 assert!(expected_live.insert(w.id));
             }
             assert_eq!(
-                self.ready.contains(&read.dispatch_key),
+                live_ready.contains(&read.dispatch_key),
                 read.has_more_splits(),
                 "merged {id:?}"
             );
         }
         assert_eq!(self.held_bytes, held);
         assert_eq!(
-            self.ready.len(),
+            live_ready.len(),
             self.entries
                 .values()
                 .filter(|r| r.has_more_splits())
@@ -133,7 +159,13 @@ impl MergedReads {
     #[cfg(test)]
     pub(super) fn assert_split_in_flight(&self, merged: MergedId, index: SplitIndex) {
         if let Some(read) = self.entries.get(&merged) {
-            assert!(index < read.next_split && !read.completed.contains_key(&index));
+            assert!(
+                index < read.next_split
+                    && read
+                        .completed
+                        .binary_search_by_key(&index, |(k, _)| *k)
+                        .is_err()
+            );
         }
     }
 }
@@ -213,8 +245,9 @@ pub(super) struct MergedRead {
     pub(super) extent: Extent,
     /// The next split to dispatch.
     next_split: SplitIndex,
-    /// Completed splits still needed by at least one undone waiter.
-    pub(super) completed: BTreeMap<SplitIndex, CompletedSplit>,
+    /// Completed splits still needed by at least one undone waiter, sorted by
+    /// `SplitIndex`.
+    pub(super) completed: Vec<(SplitIndex, CompletedSplit)>,
     /// Exact sum of undispatched split lengths and retained `completed` bytes.
     /// Always bounded by `extent.len() <= u64::MAX`.
     held: u64,
@@ -263,7 +296,7 @@ impl MergedRead {
             held: extent.len(),
             extent,
             next_split: SplitIndex::ZERO,
-            completed: BTreeMap::new(),
+            completed: Vec::new(),
             undelivered: waiters.len(),
             waiters,
             prio,
@@ -342,13 +375,18 @@ impl MergedRead {
         }
         if remaining > 0 {
             self.held += data.len() as u64;
-            self.completed.insert(
-                index,
-                CompletedSplit {
-                    bytes: data,
-                    remaining,
-                },
-            );
+            let entry = CompletedSplit {
+                bytes: data,
+                remaining,
+            };
+            if self.completed.last().is_none_or(|(k, _)| *k < index) {
+                self.completed.push((index, entry));
+            } else {
+                match self.completed.binary_search_by_key(&index, |(k, _)| *k) {
+                    Ok(pos) => self.completed[pos].1 = entry,
+                    Err(pos) => self.completed.insert(pos, (index, entry)),
+                }
+            }
         }
         visited
     }
@@ -379,27 +417,38 @@ impl MergedRead {
 /// Decrements the refcount of every buffered split in `first..=last` (except
 /// `exclude`) and drops those no remaining waiter needs.
 fn release_splits(
-    completed: &mut BTreeMap<SplitIndex, CompletedSplit>,
+    completed: &mut Vec<(SplitIndex, CompletedSplit)>,
     held: &mut u64,
     first: SplitIndex,
     last: SplitIndex,
     exclude: Option<SplitIndex>,
 ) {
-    let mut dropped = Vec::new();
-    for (&index, split) in completed.range_mut(first..=last) {
-        if Some(index) == exclude {
-            continue;
+    let lo = completed.partition_point(|(k, _)| *k < first);
+    let mut read = lo;
+    let mut write = lo;
+    let len = completed.len();
+    while read < len {
+        let index = completed[read].0;
+        let keep = if index <= last && Some(index) != exclude {
+            completed[read].1.remaining -= 1;
+            if completed[read].1.remaining == 0 {
+                *held -= completed[read].1.bytes.len() as u64;
+                false
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if keep {
+            if write != read {
+                completed.swap(write, read);
+            }
+            write += 1;
         }
-        split.remaining -= 1;
-        if split.remaining == 0 {
-            dropped.push(index);
-        }
+        read += 1;
     }
-    for index in dropped {
-        if let Some(removed) = completed.remove(&index) {
-            *held -= removed.bytes.len() as u64;
-        }
-    }
+    completed.truncate(write);
 }
 
 /// One original [`IoRequest`](super::IoRequest) waiting inside a
@@ -439,7 +488,7 @@ fn needed(waiters: &[Waiter], index: SplitIndex) -> bool {
 /// arrived.
 fn assemble(
     extent: &Extent,
-    completed: &BTreeMap<SplitIndex, CompletedSplit>,
+    completed: &[(SplitIndex, CompletedSplit)],
     current: (SplitIndex, &Bytes),
     waiter: &Waiter,
 ) -> Bytes {
@@ -460,10 +509,10 @@ fn assemble(
         let bytes = if index == current.0 {
             current.1
         } else {
-            &completed
-                .get(&index)
-                .expect("a waiter is assembled once all its splits are complete")
-                .bytes
+            let pos = completed
+                .binary_search_by_key(&index, |(k, _)| *k)
+                .expect("a waiter is assembled once all its splits are complete");
+            &completed[pos].1.bytes
         };
         let from = (waiter.start.0.max(range.start) - range.start) as usize;
         let to = (waiter.end.0.min(range.end) - range.start) as usize;

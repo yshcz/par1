@@ -2,7 +2,8 @@
 //! declines prefetches over budget, coalesces nearby ranges around each
 //! initial request, and hands resulting extents to [`MergedReads`].
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
 
@@ -71,28 +72,42 @@ impl CoalescingPolicy {
 }
 
 /// Pending requests of one [`IoClass`], indexed by offset for front/back
-/// merging and by priority for picking the initial request.
+/// merging and by a lazy min-heap on priority for picking the initial request.
 #[derive(Debug, Default)]
 pub(super) struct PendingQueue {
     pub(super) by_offset: BTreeMap<SortKey, IoPrio>,
-    by_prio: BTreeSet<PrioKey>,
+    by_prio: BinaryHeap<Reverse<PrioKey>>,
 }
 
 impl PendingQueue {
     fn insert(&mut self, sort: SortKey, prio: IoPrio) {
         self.by_offset.insert(sort, prio);
-        self.by_prio.insert(PrioKey { prio, sort });
+        self.by_prio.push(Reverse(PrioKey { prio, sort }));
     }
 
     fn remove(&mut self, sort: SortKey) -> Option<IoPrio> {
         let prio = self.by_offset.remove(&sort)?;
-        self.by_prio.remove(&PrioKey { prio, sort });
+        if self.by_offset.is_empty() {
+            self.by_prio.clear();
+        } else if self.by_prio.len() > self.by_offset.len() * 2 + 64 {
+            self.by_prio = self
+                .by_offset
+                .iter()
+                .map(|(&sort, &prio)| Reverse(PrioKey { prio, sort }))
+                .collect();
+        }
         Some(prio)
     }
 
     /// The request selected next: smallest priority, then offset.
-    fn first(&self) -> Option<PrioKey> {
-        self.by_prio.first().copied()
+    fn first(&mut self) -> Option<PrioKey> {
+        while let Some(&Reverse(key)) = self.by_prio.peek() {
+            if self.by_offset.get(&key.sort) == Some(&key.prio) {
+                return Some(key);
+            }
+            self.by_prio.pop();
+        }
+        None
     }
 }
 
@@ -367,9 +382,15 @@ impl CoalescingState {
                 .assert_split_in_flight(split.merged, split.index);
         }
         for q in [&self.required, &self.prefetch] {
-            assert_eq!(q.by_offset.len(), q.by_prio.len());
+            let live_in_heap: HashSet<PrioKey> = q
+                .by_prio
+                .iter()
+                .map(|r| r.0)
+                .filter(|k| q.by_offset.get(&k.sort) == Some(&k.prio))
+                .collect();
+            assert_eq!(q.by_offset.len(), live_in_heap.len());
             for (&sort, &prio) in &q.by_offset {
-                assert!(q.by_prio.contains(&PrioKey { prio, sort }));
+                assert!(live_in_heap.contains(&PrioKey { prio, sort }));
                 assert!(expected_live.insert(sort.id));
             }
         }
