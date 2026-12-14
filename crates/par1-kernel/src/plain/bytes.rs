@@ -5,7 +5,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
 use par1_ir::Offset;
 
-use crate::stats::{Extremes, MinMax, prefix_key, prefix_of_head};
+use crate::stats::{Extremes, MinMax, prefix_of_head};
 
 /// Validates an offsets window over `data`, returning the byte range it spans.
 pub fn check_offsets<O: Offset>(offsets: &[O], data: &[u8]) -> Result<(usize, usize)> {
@@ -461,16 +461,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8>(
         let head = prefix_of_head(head, len);
 
         if STATS && !(head > lo && head < hi) {
-            acc.push_edge(&data[s..e], head, move |d| match d {
-                0 => head,
-                // SAFETY: `d <= len`, and the 8 bytes at `s + d` are in `data`
-                _ if s + d + 8 <= dlen => unsafe {
-                    debug_assert!(d <= len);
-                    let w = u64::from_le(src.add(s + d).cast::<u64>().read_unaligned());
-                    prefix_of_head(w, len - d)
-                },
-                _ => prefix_key(&data[s + d..e]),
-            });
+            acc.push_edge(&data[s..e], head, &data[s..]);
 
             (lo, hi) = acc.heads();
         }

@@ -238,7 +238,7 @@ impl<'a> Lengths<'a> {
     /// Decodes the next lengths into `buf`, `want` of them or fewer
     /// ([`LENGTHS`], or those left), and returns them, all at most
     /// `i32::MAX`: empty only after the last.
-    #[inline(always)]
+    #[inline(never)]
     fn next<'b>(&mut self, buf: &'b mut LengthBuf, want: usize) -> Result<&'b [u32]> {
         let k = want.min(LENGTHS).min(self.decoder.len());
         let dst = &mut buf[..k];
@@ -269,7 +269,6 @@ impl<'a> Lengths<'a> {
 /// the lengths of each entry until it returns `false`, and gives the entries
 /// from that one on back to the streams. Returns the number of entries `f`
 /// took; an error if the streams run out first.
-#[inline(always)]
 fn take_lengths<const K: usize>(
     mut streams: [&mut Lengths<'_>; K],
     n: usize,
@@ -612,10 +611,20 @@ impl<'a> DeltaLengthDecoder<'a> {
     /// `false`: the values from that one on are left for the next call.
     /// Returns the number of values `f` took; an error if the values run out
     /// first.
+    #[inline]
     pub fn each(
         &mut self,
         n: usize,
         mut f: impl FnMut(usize, &[u8]) -> Result<bool>,
+    ) -> Result<usize> {
+        self.each_dyn(n, &mut f)
+    }
+
+    #[inline(never)]
+    fn each_dyn(
+        &mut self,
+        n: usize,
+        f: &mut dyn FnMut(usize, &[u8]) -> Result<bool>,
     ) -> Result<usize> {
         let start = self.start;
         let (taken, _) = self.walk(n, usize::MAX, |at, v| f(start + at, v))?;
@@ -719,8 +728,13 @@ impl<'a> DeltaByteArrayDecoder<'a> {
 
     /// Takes the next `n` values, building each in `prev` and calling `f`
     /// with it.
-    #[inline(always)]
+    #[inline]
     fn built(&mut self, n: usize, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        self.built_dyn(n, &mut f)
+    }
+
+    #[inline(never)]
+    fn built_dyn(&mut self, n: usize, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let prev = &mut self.prev;
         let prev_len = prev.len();
         walk(
@@ -1016,7 +1030,13 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     ///
     /// Each value is built whole for `f`, which costs a copy of its prefix
     /// as well as its suffix.
+    #[inline]
     pub fn each(&mut self, n: usize, mut f: impl FnMut(&[u8]) -> Result<bool>) -> Result<usize> {
+        self.each_dyn(n, &mut f)
+    }
+
+    #[inline(never)]
+    fn each_dyn(&mut self, n: usize, f: &mut dyn FnMut(&[u8]) -> Result<bool>) -> Result<usize> {
         let prev = &mut self.prev;
         let mut value = Vec::new();
         walk(
