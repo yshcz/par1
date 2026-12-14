@@ -1,7 +1,7 @@
 //! Row-group fetch-stage planning and state machine (`Bloom` -> `PageIndex` ->
 //! `FetchAll` / `FilterFirst`) used by [`FileDecoder`](super::FileDecoder).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -36,6 +36,41 @@ pub(crate) enum RequestStage {
     FetchAll,
     /// Incremental `FilterFirst` window or hand-off fetch ([`FilterFirstStage`]).
     FilterFirst,
+}
+
+/// Compact sorted-vector map of pending page ordinals to [`IoState`].
+/// Avoids instantiating `BTreeMap<usize, IoState>` for small active page windows.
+#[derive(Debug, Default)]
+pub(crate) struct PageIo(Vec<(usize, IoState)>);
+
+impl PageIo {
+    #[inline(never)]
+    pub(crate) fn get(&self, key: &usize) -> Option<&IoState> {
+        let idx = self.0.binary_search_by_key(key, |(k, _)| *k).ok()?;
+        Some(&self.0[idx].1)
+    }
+
+    pub(crate) fn contains_key(&self, key: &usize) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[inline(never)]
+    pub(crate) fn insert(&mut self, key: usize, value: IoState) {
+        if self.0.last().is_none_or(|(k, _)| *k < key) {
+            self.0.push((key, value));
+            return;
+        }
+        match self.0.binary_search_by_key(&key, |(k, _)| *k) {
+            Ok(idx) => self.0[idx].1 = value,
+            Err(idx) => self.0.insert(idx, (key, value)),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn remove(&mut self, key: &usize) -> Option<IoState> {
+        let idx = self.0.binary_search_by_key(key, |(k, _)| *k).ok()?;
+        Some(self.0.remove(idx).1)
+    }
 }
 
 /// Lifecycle state of one byte-range [`IoRequest`](crate::IoRequest).
@@ -228,7 +263,7 @@ pub(crate) struct FetchingLeaf {
     pub(crate) contiguous_io: Option<IoState>,
     pub(crate) contiguous_delivered: bool,
     /// Per-page request states for pages not yet delivered into `rg`.
-    pub(crate) page_io: BTreeMap<usize, IoState>,
+    pub(crate) page_io: PageIo,
 }
 
 impl FetchingLeaf {
@@ -241,7 +276,7 @@ impl FetchingLeaf {
             dict_delivered: false,
             contiguous_io: None,
             contiguous_delivered: false,
-            page_io: BTreeMap::new(),
+            page_io: PageIo::default(),
         }
     }
 
