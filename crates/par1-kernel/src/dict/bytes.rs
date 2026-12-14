@@ -328,14 +328,88 @@ impl ByteDictionary {
 
     /// Interns `data[offsets[i]..offsets[i + 1]]` for every `i`, appending one key per
     /// value to `keys`.
+    #[inline]
     pub fn intern_offsets<O: Offset>(
         &mut self,
         offsets: &[O],
         data: &[u8],
         keys: &mut Vec<u32>,
     ) -> Result<()> {
+        match size_of::<O>() {
+            4 => {
+                // SAFETY: `Offset` is sealed to `i32` (size 4) and `i64` (size 8).
+                let raw = unsafe {
+                    std::slice::from_raw_parts(offsets.as_ptr().cast::<i32>(), offsets.len())
+                };
+                self.intern_offsets_i32(raw, data, keys)
+            }
+            8 => {
+                // SAFETY: `Offset` is sealed to `i32` (size 4) and `i64` (size 8).
+                let raw = unsafe {
+                    std::slice::from_raw_parts(offsets.as_ptr().cast::<i64>(), offsets.len())
+                };
+                self.intern_offsets_i64(raw, data, keys)
+            }
+            _ => unreachable!("unsupported offset width"),
+        }
+    }
+
+    #[inline(never)]
+    fn intern_offsets_i32(
+        &mut self,
+        offsets: &[i32],
+        data: &[u8],
+        keys: &mut Vec<u32>,
+    ) -> Result<()> {
         check_offsets(offsets, data)?;
         self.intern_spans(Window(offsets), data, keys)
+    }
+
+    #[inline(never)]
+    fn intern_offsets_i64(
+        &mut self,
+        offsets: &[i64],
+        data: &[u8],
+        keys: &mut Vec<u32>,
+    ) -> Result<()> {
+        check_offsets(offsets, data)?;
+        if offsets.len() <= 1 {
+            return Ok(());
+        }
+        let n = offsets.len() - 1;
+        let orig_keys = keys.len();
+        keys.reserve(n);
+        let mut rebased = [0i32; BLOCK + 1];
+        let mut i = 0usize;
+        while i < n {
+            let base = offsets[i];
+            let first = base as usize;
+            let limit = (i + BLOCK).min(n);
+            let mut end = i;
+            while end < limit && offsets[end + 1] - base <= i64::from(i32::MAX) {
+                end += 1;
+            }
+            let res = if end > i {
+                let count = end - i;
+                for (dst, &off) in rebased[..=count].iter_mut().zip(&offsets[i..=end]) {
+                    *dst = (off - base) as i32;
+                }
+                i = end;
+                self.intern_spans(Window(&rebased[..=count]), &data[first..], keys)
+            } else {
+                let len = (offsets[i + 1] - base) as usize;
+                i += 1;
+                match u32::try_from(len) {
+                    Ok(len_u32) => self.intern_spans(Pairs(&[[0, len_u32]]), &data[first..], keys),
+                    Err(_) => self.ensure_page(len.saturating_add(4)),
+                }
+            };
+            if let Err(e) = res {
+                keys.truncate(orig_keys);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Interns `data[s..e]` for every `[s, e]` of `pairs`, appending one key per value
@@ -1472,11 +1546,21 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     }
 
     let r16 = |v: &[u8], at: usize| u128::from_le_bytes(v[at..at + 16].try_into().unwrap());
-    let x32 = |p: usize| (r16(a, p) ^ r16(b, p)) | (r16(a, p + 16) ^ r16(b, p + 16));
 
     if len <= 32 {
         return ((r16(a, 0) ^ r16(b, 0)) | (r16(a, len - 16) ^ r16(b, len - 16))) == 0;
     }
+
+    bytes_eq_long(a, b)
+}
+
+#[inline(always)]
+fn bytes_eq_long(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    debug_assert_eq!(len, b.len());
+    debug_assert!(len > 32);
+    let r16 = |v: &[u8], at: usize| u128::from_le_bytes(v[at..at + 16].try_into().unwrap());
+    let x32 = |p: usize| (r16(a, p) ^ r16(b, p)) | (r16(a, p + 16) ^ r16(b, p + 16));
 
     if len <= 64 {
         return (x32(0) | x32(len - 32)) == 0;

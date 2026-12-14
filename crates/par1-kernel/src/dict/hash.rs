@@ -137,7 +137,13 @@ pub(crate) fn hash_long(v: &[u8], seed: &Seed, full: bool) -> u64 {
     if !(full && len > 32) {
         return hash_head_tail([r64(v, 0), r64(v, 8)], tail, len, seed);
     }
+    hash_long_full(v, tail, seed)
+}
 
+#[cold]
+#[inline(never)]
+fn hash_long_full(v: &[u8], tail: [u64; 2], seed: &Seed) -> u64 {
+    let len = v.len();
     let [k0, k1, k2, k3] = seed.0;
     let mut s0 = k2 ^ len as u64;
     let mut s1 = k3;
