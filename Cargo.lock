@@ -1223,8 +1223,18 @@ dependencies = [
  "par1-format",
  "par1-ir",
  "par1-kernel",
+ "par1-row",
  "parquet",
  "rand",
+]
+
+[[package]]
+name = "par1-row"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "par1-format",
+ "par1-ir",
 ]
 
 [[package]]

@@ -257,6 +257,7 @@ fn bind_float_f64(
         | ColumnPred::NotContains(_)
         | ColumnPred::Like { .. } => Err(string_pred_invalid()),
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
+        _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),
     }
 }
 

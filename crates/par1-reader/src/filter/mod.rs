@@ -23,107 +23,12 @@ mod tests;
 use std::fmt;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use par1_format::errors::Result;
 use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrBatch, IrColumn};
+pub use par1_row::{ColFilter, ColumnPred, ColumnTarget, ScalarValue};
 
 use crate::settings::Projection;
-
-/// Identifies the leaf column targeted by a single-column filter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ColumnTarget {
-    /// A Parquet leaf column by index.
-    Leaf(usize),
-    /// A flat top-level column by its name in the output schema of the read
-    /// (the Parquet name, unless a requested schema renamed it), as
-    /// [`LeafMapping::leaf_for_name`](crate::LeafMapping::leaf_for_name)
-    /// finds it.
-    Name(String),
-    /// A leaf column by Parquet path, one Parquet name per level.
-    Path(Vec<String>),
-    /// A leaf column by Parquet `field_id`.
-    FieldId(i32),
-}
-
-/// A typed literal in the domain of a column.
-///
-/// Floats compare with SQL semantics: `-0.0 == +0.0`, and `NaN` satisfies
-/// neither [`ColumnPred::Eq`] nor [`ColumnPred::Range`]. Decimals carry their
-/// unscaled integer value (`Int32`, `Int64`, or `Int128`) or big-endian
-/// `Bytes`.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum ScalarValue {
-    /// A `BOOLEAN`.
-    Bool(bool),
-    /// An `INT32`, or a logical type stored as one.
-    Int32(i32),
-    /// An `INT64`, or a logical type stored as one.
-    Int64(i64),
-    /// A `FLOAT`.
-    Float32(f32),
-    /// A `DOUBLE`.
-    Float64(f64),
-    /// A decimal's unscaled value.
-    Int128(i128),
-    /// A `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY`.
-    Bytes(Bytes),
-}
-
-/// A structured single-column predicate understood by the reader across every
-/// tier: metadata pruning (statistics, page index, bloom filters), dictionary
-/// mask caching, and raw-buffer page offload.
-///
-/// A NULL value satisfies only [`Self::IsNull`] unless `null_allowed` is set
-/// on [`Filter::Pred`].
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum ColumnPred {
-    /// The value is NULL.
-    IsNull,
-    /// The value is not NULL.
-    IsNotNull,
-    /// The value equals this literal.
-    Eq(ScalarValue),
-    /// The value differs from this literal.
-    NotEq(ScalarValue),
-    /// The value lies between optional bounds; `true` makes a bound inclusive.
-    Range {
-        /// Optional lower bound and inclusivity flag.
-        lower: Option<(ScalarValue, bool)>,
-        /// Optional upper bound and inclusivity flag.
-        upper: Option<(ScalarValue, bool)>,
-    },
-    /// The value belongs to this set.
-    In(Arc<[ScalarValue]>),
-    /// The value does not belong to this set.
-    NotIn(Arc<[ScalarValue]>),
-    /// The byte representation starts with this prefix.
-    StartsWith(Bytes),
-    /// The byte representation ends with this suffix.
-    EndsWith(Bytes),
-    /// The byte representation contains this substring.
-    Contains(Bytes),
-    /// The byte representation does not contain this substring.
-    NotContains(Bytes),
-    /// Matches (or, when `negated`, rejects) a SQL `LIKE` pattern where `%`
-    /// matches zero or more elements, `_` matches one Unicode scalar value on
-    /// UTF-8 columns or one byte on binary columns, and an optional `escape`
-    /// byte quotes the following element.
-    ///
-    /// UTF-8 columns require an ASCII `escape` byte (`< 0x80`); binary columns
-    /// accept any byte. A trailing `escape` byte matches itself literally.
-    Like {
-        /// Raw pattern bytes.
-        pattern: Bytes,
-        /// Optional escape byte (for example, `Some(b'\\')`).
-        escape: Option<u8>,
-        /// Whether the match result is inverted (`NOT LIKE`).
-        negated: bool,
-    },
-}
 
 /// Opaque single-column filter hook over a native [`IrColumn`].
 ///
@@ -216,6 +121,33 @@ pub enum Filter {
         /// Filter hook.
         filter: Arc<dyn BatchFilter>,
     },
+}
+
+impl Filter {
+    /// Allows logically NULL rows to pass a [`Filter::Pred`] predicate.
+    ///
+    /// Leaves non-predicate filter variants unchanged.
+    #[must_use]
+    pub fn or_null(self) -> Self {
+        match self {
+            Self::Pred { target, pred, .. } => Self::Pred {
+                target,
+                pred,
+                null_allowed: true,
+            },
+            other => other,
+        }
+    }
+}
+
+impl From<ColFilter> for Filter {
+    fn from(filter: ColFilter) -> Self {
+        Self::Pred {
+            target: filter.target,
+            pred: filter.pred,
+            null_allowed: filter.null_allowed,
+        }
+    }
 }
 
 impl fmt::Debug for Filter {

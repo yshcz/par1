@@ -253,6 +253,7 @@ fn bind_bool(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
         | ColumnPred::NotContains(_)
         | ColumnPred::Like { .. } => Err(string_pred_invalid()),
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
+        _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),
     }
 }
 
@@ -404,6 +405,7 @@ fn bind_date64_from_days(predicate: &ColumnPred, null_allowed: bool) -> Result<T
         | ColumnPred::NotContains(_)
         | ColumnPred::Like { .. } => Err(string_pred_invalid()),
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
+        _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),
     }
 }
 
@@ -553,6 +555,7 @@ fn bind_ord_int256(
         | ColumnPred::NotContains(_)
         | ColumnPred::Like { .. } => Err(string_pred_invalid()),
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
+        _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),
     }
 }
 
@@ -746,5 +749,6 @@ fn bind_bytes(
             }
         }
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
+        _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),
     }
 }

@@ -125,6 +125,7 @@ pub(crate) fn resolve_target(
                 }
             }
         }
+        _ => return crate::nyi(format_args!("ColumnTarget variant {target:?}")),
     };
 
     let descriptor = ctl.parquet_schema.column(leaf);

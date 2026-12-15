@@ -1,0 +1,29 @@
+[package]
+name = "par1-row"
+version = { workspace = true }
+license = { workspace = true }
+description = "Row-oriented struct mapping, column codecs, and typed predicates for par1"
+repository = { workspace = true }
+documentation = "https://docs.rs/par1-row"
+categories = { workspace = true }
+keywords = ["parquet", "row"]
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lib]
+name = "par1_row"
+bench = false
+
+[features]
+default = []
+
+[dependencies]
+bytes = { version = "1.10", default-features = false, features = ["std"] }
+par1-format = { workspace = true }
+par1-ir = { workspace = true }
+
+[lints]
+workspace = true
