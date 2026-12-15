@@ -57,7 +57,7 @@ pub(super) fn stat_column(
         T::UInt16 => lanes!(UInt16, |v| u16::try_from(v.as_u32()?).ok()),
         T::UInt32 => lanes!(UInt32, StatValueRef::as_u32),
         T::UInt64 => lanes!(UInt64, StatValueRef::as_u64),
-        T::Float16 => lanes!(Float16, |v| Some(v.as_f16()?.to_bits())),
+        T::Float16 => lanes!(UInt16, |v| Some(v.as_f16()?.to_bits())),
         T::Float32 => lanes!(Float32, StatValueRef::as_f32),
         T::Float64 => lanes!(Float64, StatValueRef::as_f64),
         T::Date64 => lanes!(Int64, |v| match (physical, v) {
@@ -68,8 +68,8 @@ pub(super) fn stat_column(
         T::Timestamp(..) => lanes!(Int64, |v| v.as_i64().or_else(|| v.as_i32().map(i64::from))),
         T::Decimal32(..) => lanes!(Int32, |v| i32::try_from(v.as_decimal()?.to_i128()?).ok()),
         T::Decimal64(..) => lanes!(Int64, |v| i64::try_from(v.as_decimal()?.to_i128()?).ok()),
-        T::Decimal128(..) => lanes!(Decimal128, |v| v.as_decimal()?.to_i128()),
-        T::Decimal256(..) => lanes!(Decimal256, StatValueRef::as_decimal),
+        T::Decimal128(..) => lanes!(Int128, |v| v.as_decimal()?.to_i128()),
+        T::Decimal256(..) => lanes!(Int256, StatValueRef::as_decimal),
         T::Binary | T::LargeBinary | T::Utf8 | T::LargeUtf8 | T::Utf8View | T::BinaryView => {
             let bytes = values.iter().map(|v| {
                 v.and_then(StatValueRef::as_bytes)
@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(lanes.as_slice().unwrap(), [0, 0, -5]);
         assert_eq!(narrow.nulls().unwrap().null_count(), 2);
         let wide = stat_column(&values, &T::Decimal256(76, 2), PhysicalType::BYTE_ARRAY).unwrap();
-        let C::Decimal256(lanes) = wide.data() else {
+        let C::Int256(lanes) = wide.data() else {
             panic!("decimal256 storage")
         };
         assert_eq!(lanes.as_slice().unwrap()[0], huge);

@@ -357,18 +357,14 @@ pub enum IrData {
     UInt32(Values<u32>),
     /// Unsigned 64-bit integers.
     UInt64(Values<u64>),
-    /// The bit patterns of binary16 floats.
-    Float16(Values<u16>),
     /// Single-precision floats.
     Float32(Values<f32>),
     /// Double-precision floats.
     Float64(Values<f64>),
-    /// Signed 128-bit decimals.
-    Decimal128(Values<i128>),
-    /// Signed 256-bit decimals.
-    Decimal256(Values<Int256>),
-    /// Intervals represented as months.
-    YearMonth(Values<i32>),
+    /// Signed 128-bit integers, including 128-bit decimals.
+    Int128(Values<i128>),
+    /// Signed 256-bit integers, including 256-bit decimals.
+    Int256(Values<Int256>),
     /// Intervals represented as days and milliseconds.
     DayTime(Values<DayTime>),
     /// Intervals represented as months, days, and nanoseconds.
@@ -443,12 +439,10 @@ impl Clone for IrData {
             Self::UInt16(v) => Self::UInt16(v.clone()),
             Self::UInt32(v) => Self::UInt32(v.clone()),
             Self::UInt64(v) => Self::UInt64(v.clone()),
-            Self::Float16(v) => Self::Float16(v.clone()),
             Self::Float32(v) => Self::Float32(v.clone()),
             Self::Float64(v) => Self::Float64(v.clone()),
-            Self::Decimal128(v) => Self::Decimal128(v.clone()),
-            Self::Decimal256(v) => Self::Decimal256(v.clone()),
-            Self::YearMonth(v) => Self::YearMonth(v.clone()),
+            Self::Int128(v) => Self::Int128(v.clone()),
+            Self::Int256(v) => Self::Int256(v.clone()),
             Self::DayTime(v) => Self::DayTime(v.clone()),
             Self::MonthDayNano(v) => Self::MonthDayNano(v.clone()),
             Self::Binary { offsets, values } => Self::Binary {
@@ -599,7 +593,14 @@ impl IrColumn {
             | (T::Boolean, C::Boolean(_))
             | (T::Int8, C::Int8(_))
             | (T::Int16, C::Int16(_))
-            | (T::Int32 | T::Date32 | T::Time32(_) | T::Decimal32(..), C::Int32(_))
+            | (
+                T::Int32
+                | T::Date32
+                | T::Time32(_)
+                | T::Decimal32(..)
+                | T::Interval(IntervalUnit::YearMonth),
+                C::Int32(_),
+            )
             | (
                 T::Int64
                 | T::Date64
@@ -610,15 +611,13 @@ impl IrColumn {
                 C::Int64(_),
             )
             | (T::UInt8, C::UInt8(_))
-            | (T::UInt16, C::UInt16(_))
+            | (T::UInt16 | T::Float16, C::UInt16(_))
             | (T::UInt32, C::UInt32(_))
             | (T::UInt64, C::UInt64(_))
-            | (T::Float16, C::Float16(_))
             | (T::Float32, C::Float32(_))
             | (T::Float64, C::Float64(_))
-            | (T::Decimal128(..), C::Decimal128(_))
-            | (T::Decimal256(..), C::Decimal256(_))
-            | (T::Interval(IntervalUnit::YearMonth), C::YearMonth(_))
+            | (T::Decimal128(..), C::Int128(_))
+            | (T::Decimal256(..), C::Int256(_))
             | (T::Interval(IntervalUnit::DayTime), C::DayTime(_))
             | (T::Interval(IntervalUnit::MonthDayNano), C::MonthDayNano(_))
             | (
@@ -776,16 +775,16 @@ impl IrData {
             Self::Boolean(v) => v.bytes().len().saturating_mul(8),
             Self::Int8(v) => v.as_slice()?.len(),
             Self::Int16(v) => v.as_slice()?.len(),
-            Self::Int32(v) | Self::YearMonth(v) => v.as_slice()?.len(),
+            Self::Int32(v) => v.as_slice()?.len(),
             Self::Int64(v) => v.as_slice()?.len(),
             Self::UInt8(v) => v.bytes().len(),
-            Self::UInt16(v) | Self::Float16(v) => v.as_slice()?.len(),
+            Self::UInt16(v) => v.as_slice()?.len(),
             Self::UInt32(v) => v.as_slice()?.len(),
             Self::UInt64(v) => v.as_slice()?.len(),
             Self::Float32(v) => v.as_slice()?.len(),
             Self::Float64(v) => v.as_slice()?.len(),
-            Self::Decimal128(v) => v.as_slice()?.len(),
-            Self::Decimal256(v) => v.as_slice()?.len(),
+            Self::Int128(v) => v.as_slice()?.len(),
+            Self::Int256(v) => v.as_slice()?.len(),
             Self::DayTime(v) => v.as_slice()?.len(),
             Self::MonthDayNano(v) => v.as_slice()?.len(),
             Self::Binary { offsets, .. }

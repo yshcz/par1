@@ -36,11 +36,6 @@ impl IrBatch {
         Ok(batch)
     }
 
-    /// A batch of `columns` with `schema` and `row_count` rows.
-    pub fn with_schema(schema: IrSchema, columns: Vec<IrColumn>, row_count: usize) -> Result<Self> {
-        Self::new(Arc::new(schema), columns, row_count)
-    }
-
     /// Checks storage against each field's type, including widths and
     /// the layouts of nested children.
     ///
@@ -182,7 +177,7 @@ mod tests {
 
     fn batch_with_column(data_type: IrType, column: IrColumn) -> IrBatch {
         let schema = IrSchema::new(vec![IrField::new("x", data_type, false)]);
-        IrBatch::with_schema(schema, vec![column], 1).unwrap()
+        IrBatch::new(Arc::new(schema), vec![column], 1).unwrap()
     }
 
     fn field(data_type: IrType) -> IrField {
@@ -370,7 +365,7 @@ mod tests {
 
     #[test]
     fn zero_columns_can_hold_rows() {
-        let batch = IrBatch::with_schema(IrSchema::default(), vec![], 5).unwrap();
+        let batch = IrBatch::new(Arc::new(IrSchema::default()), vec![], 5).unwrap();
         assert_eq!(batch.slice(1, 2).unwrap().row_count(), 2);
     }
 }

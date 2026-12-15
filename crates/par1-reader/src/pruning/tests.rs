@@ -700,8 +700,8 @@ fn empty_byte_array_decimal_decodes_as_zero_without_panic() {
     let conv = StatisticsConverter::try_new(&meta, 0).unwrap();
     let mins = conv.row_group_mins(&[0]).unwrap();
     let maxes = conv.row_group_maxes(&[0]).unwrap();
-    assert_eq!(stat_lanes!(mins, Decimal128), [Some(0)]);
-    assert_eq!(stat_lanes!(maxes, Decimal128), [Some(5)]);
+    assert_eq!(stat_lanes!(mins, Int128), [Some(0)]);
+    assert_eq!(stat_lanes!(maxes, Int128), [Some(5)]);
     assert_eq!(
         eval_single_predicate(
             &meta,

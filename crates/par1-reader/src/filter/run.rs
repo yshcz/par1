@@ -928,7 +928,7 @@ fn eval_predicate(
         }
         (P::Int8(p), C::Int8(v)) => prim_lanes!(v, p),
         (P::Int16(p), C::Int16(v)) => prim_lanes!(v, p),
-        (P::Int32(p), C::Int32(v) | C::YearMonth(v)) | (P::Decimal32(p), C::Int32(v)) => {
+        (P::Int32(p) | P::Decimal32(p), C::Int32(v)) => {
             prim_lanes!(v, p)
         }
         (P::Int64(p) | P::Decimal64(p), C::Int64(v)) => prim_lanes!(v, p),
@@ -937,11 +937,11 @@ fn eval_predicate(
         (P::UInt16(p), C::UInt16(v)) => prim_lanes!(v, p),
         (P::UInt32(p), C::UInt32(v)) => prim_lanes!(v, p),
         (P::UInt64(p), C::UInt64(v)) => prim_lanes!(v, p),
-        (P::Float16(p), C::Float16(v)) => eval_f16(slice(v, offset, len)?, valid, p),
+        (P::Float16(p), C::UInt16(v)) => eval_f16(slice(v, offset, len)?, valid, p),
         (P::Float32(p), C::Float32(v)) => eval_prim_float(slice(v, offset, len)?, valid, p),
         (P::Float64(p), C::Float64(v)) => eval_prim_float(slice(v, offset, len)?, valid, p),
-        (P::Decimal128(p), C::Decimal128(v)) => lanes!(v, p),
-        (P::Decimal256(p), C::Decimal256(v)) => lanes!(v, p),
+        (P::Decimal128(p), C::Int128(v)) => lanes!(v, p),
+        (P::Decimal256(p), C::Int256(v)) => lanes!(v, p),
         (P::Bytes(p), C::Binary { offsets, values }) => {
             let size = len.checked_add(1).ok_or_else(layout_error)?;
             let values = values.bytes();
@@ -1506,7 +1506,7 @@ mod tests {
     #[test]
     fn float16_comparison_keeps_both_zeroes_and_excludes_nan_from_range() {
         let col = IrColumn::new(
-            C::Float16(Values::Owned(vec![0, 0x8000, 0x7e00, 1, 0x8001])),
+            C::UInt16(Values::Owned(vec![0, 0x8000, 0x7e00, 1, 0x8001])),
             0,
             5,
             None,
@@ -1555,7 +1555,7 @@ mod tests {
         );
         let short = |_: &IrColumn, _: &IrType| Ok(constant(1, true));
         assert!(run_column_filter(&col, &IrType::Date64, 0, 2, None, &short).is_err());
-        let batch = IrBatch::with_schema(IrSchema::new(vec![]), vec![], 2).unwrap();
+        let batch = IrBatch::new(Arc::new(IrSchema::new(vec![])), vec![], 2).unwrap();
         let short = |_: &IrBatch| Ok(constant(1, true));
         assert!(run_batch_filter(&batch, &short).is_err());
     }

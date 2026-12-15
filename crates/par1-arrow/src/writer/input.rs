@@ -171,12 +171,12 @@ impl InputAdapter {
             A::UInt16 => C::UInt16(self.values(data, 0)?),
             A::UInt32 => C::UInt32(self.values(data, 0)?),
             A::UInt64 => C::UInt64(self.values(data, 0)?),
-            A::Float16 => C::Float16(self.values(data, 0)?),
+            A::Float16 => C::UInt16(self.values(data, 0)?),
             A::Float32 => C::Float32(self.values(data, 0)?),
             A::Float64 => C::Float64(self.values(data, 0)?),
-            A::Decimal128(..) => C::Decimal128(self.values(data, 0)?),
-            A::Decimal256(..) => C::Decimal256(self.values(data, 0)?),
-            A::Interval(arrow::IntervalUnit::YearMonth) => C::YearMonth(self.values(data, 0)?),
+            A::Decimal128(..) => C::Int128(self.values(data, 0)?),
+            A::Decimal256(..) => C::Int256(self.values(data, 0)?),
+            A::Interval(arrow::IntervalUnit::YearMonth) => C::Int32(self.values(data, 0)?),
             A::Interval(arrow::IntervalUnit::DayTime) => C::DayTime(self.values(data, 0)?),
             A::Interval(arrow::IntervalUnit::MonthDayNano) => {
                 C::MonthDayNano(self.values(data, 0)?)

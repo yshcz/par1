@@ -1149,8 +1149,8 @@ impl Interner {
             C::Int8(v) => scalar_slice(v)?,
             C::UInt8(v) => scalar_slice(v)?,
             C::Int16(v) => scalar_slice(v)?,
-            C::UInt16(v) | C::Float16(v) => scalar_slice(v)?,
-            C::Int32(v) | C::YearMonth(v) => scalar_slice(v)?,
+            C::UInt16(v) => scalar_slice(v)?,
+            C::Int32(v) => scalar_slice(v)?,
             C::UInt32(v) => scalar_slice(v)?,
             C::Float32(v) => scalar_slice(v)?,
             C::Int64(v) => scalar_slice(v)?,
@@ -1158,8 +1158,8 @@ impl Interner {
             C::Float64(v) => scalar_slice(v)?,
             C::DayTime(v) => scalar_slice(v)?,
             C::MonthDayNano(v) => scalar_slice(v)?,
-            C::Decimal128(v) => scalar_slice(v)?,
-            C::Decimal256(v) => scalar_slice(v)?,
+            C::Int128(v) => scalar_slice(v)?,
+            C::Int256(v) => scalar_slice(v)?,
             _ => {
                 return Err(ParquetError::general("cannot intern this column layout"));
             }

@@ -1122,7 +1122,7 @@ fn convert_leaf_planned<const TRUSTED: bool>(
         (LeafPlan::UInt16, C::UInt16(v)) => flat_prim!(UInt16Type, v),
         (LeafPlan::UInt32, C::UInt32(v)) => flat_prim!(UInt32Type, v),
         (LeafPlan::UInt64, C::UInt64(v)) => flat_prim!(UInt64Type, v),
-        (LeafPlan::Float16, C::Float16(v)) => {
+        (LeafPlan::Float16, C::UInt16(v)) => {
             flat_prim!(Float16Type, buffer = buffer_cached(v, buf_cache))
         }
         (LeafPlan::Float32, C::Float32(v)) => flat_prim!(Float32Type, v),
@@ -1163,8 +1163,8 @@ fn convert_leaf_planned<const TRUSTED: bool>(
         }
         (LeafPlan::Decimal32, C::Int32(v)) => flat_prim!(Decimal32Type, param = v),
         (LeafPlan::Decimal64, C::Int64(v)) => flat_prim!(Decimal64Type, param = v),
-        (LeafPlan::Decimal128, C::Decimal128(v)) => flat_prim!(Decimal128Type, param = v),
-        (LeafPlan::Decimal256, C::Decimal256(v)) => {
+        (LeafPlan::Decimal128, C::Int128(v)) => flat_prim!(Decimal128Type, param = v),
+        (LeafPlan::Decimal256, C::Int256(v)) => {
             const {
                 assert!(size_of::<Int256>() == size_of::<i256>());
                 assert!(align_of::<Int256>() == align_of::<i256>());
@@ -1176,7 +1176,7 @@ fn convert_leaf_planned<const TRUSTED: bool>(
                 param_buffer = layout_buffer_cached(v, buf_cache)
             )
         }
-        (LeafPlan::IntervalYearMonth, C::YearMonth(v)) => flat_prim!(IntervalYearMonthType, v),
+        (LeafPlan::IntervalYearMonth, C::Int32(v)) => flat_prim!(IntervalYearMonthType, v),
         (LeafPlan::IntervalDayTime, C::DayTime(v)) => {
             const {
                 assert!(size_of::<DayTime>() == size_of::<IntervalDayTime>());
@@ -1340,7 +1340,7 @@ fn convert<const TRUSTED: bool>(
         (A::UInt16, C::UInt16(v)) => prim!(UInt16Type, v),
         (A::UInt32, C::UInt32(v)) => prim!(UInt32Type, v),
         (A::UInt64, C::UInt64(v)) => prim!(UInt64Type, v),
-        (A::Float16, C::Float16(v)) => {
+        (A::Float16, C::UInt16(v)) => {
             prim!(Float16Type, buffer = buffer_cached(v, buf_cache))
         }
         (A::Float32, C::Float32(v)) => prim!(Float32Type, v),
@@ -1349,8 +1349,8 @@ fn convert<const TRUSTED: bool>(
         (A::Date64, C::Int64(v)) => prim!(Date64Type, v),
         (A::Decimal32(..), C::Int32(v)) => prim!(Decimal32Type, v),
         (A::Decimal64(..), C::Int64(v)) => prim!(Decimal64Type, v),
-        (A::Decimal128(..), C::Decimal128(v)) => prim!(Decimal128Type, v),
-        (A::Decimal256(..), C::Decimal256(v)) => {
+        (A::Decimal128(..), C::Int128(v)) => prim!(Decimal128Type, v),
+        (A::Decimal256(..), C::Int256(v)) => {
             // Both layouts are repr(C), with an unsigned low limb followed
             // by a signed high limb. No byte swap or allocation retyping.
             const {
@@ -1361,7 +1361,7 @@ fn convert<const TRUSTED: bool>(
             }
             prim!(Decimal256Type, buffer = layout_buffer_cached(v, buf_cache))
         }
-        (A::Interval(IntervalUnit::YearMonth), C::YearMonth(v)) => {
+        (A::Interval(IntervalUnit::YearMonth), C::Int32(v)) => {
             prim!(IntervalYearMonthType, v)
         }
         (A::Interval(IntervalUnit::DayTime), C::DayTime(v)) => {
@@ -1725,7 +1725,7 @@ mod tests {
             },
         ];
         let ptr = data.as_ptr().wrapping_add(1);
-        let column = IrColumn::new(C::Decimal256(Values::Owned(data)), 1, 3, None).unwrap();
+        let column = IrColumn::new(C::Int256(Values::Owned(data)), 1, 3, None).unwrap();
         let array = column_to_arrow(column, &A::Decimal256(76, 0)).unwrap();
         let array = array.as_any().downcast_ref::<Decimal256Array>().unwrap();
         assert_eq!(array.values().as_ptr().cast::<Int256>(), ptr);

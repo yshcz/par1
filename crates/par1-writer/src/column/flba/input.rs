@@ -133,7 +133,7 @@ impl FlbaInput {
 }
 
 fn native_decimal128(array: &IrColumn, offset: usize, len: usize) -> Result<&[i128]> {
-    let IrData::Decimal128(values) = array.data() else {
+    let IrData::Int128(values) = array.data() else {
         return Err(invalid("Decimal128"));
     };
     Ok(&window(values, array)?[offset..offset + len])
@@ -176,7 +176,7 @@ fn append_fsb(
 }
 
 fn borrow_f16(array: &IrColumn, offset: usize, len: usize) -> Result<Borrowed<'_>> {
-    let IrData::Float16(values) = array.data() else {
+    let IrData::UInt16(values) = array.data() else {
         return Err(invalid("Float16"));
     };
     let start = (array.offset() + offset) * 2;
@@ -197,7 +197,7 @@ fn append_f16(
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let IrData::Float16(values) = array.data() else {
+    let IrData::UInt16(values) = array.data() else {
         return Err(invalid("Float16"));
     };
     if valid == len && cfg!(target_endian = "little") {
@@ -240,7 +240,7 @@ fn append_decimal128_16(
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let IrData::Decimal128(values) = array.data() else {
+    let IrData::Int128(values) = array.data() else {
         return Err(invalid("Decimal128"));
     };
     append_fixed::<_, 16>(
@@ -315,7 +315,7 @@ fn append_decimal128_narrow(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     debug_assert!((1..=15).contains(&width));
-    let IrData::Decimal128(values) = array.data() else {
+    let IrData::Int128(values) = array.data() else {
         return Err(invalid("Decimal128"));
     };
     let slice = &window(values, array)?[offset..offset + len];
@@ -339,7 +339,7 @@ fn append_decimal256(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     debug_assert!((1..=32).contains(&width));
-    let IrData::Decimal256(values) = array.data() else {
+    let IrData::Int256(values) = array.data() else {
         return Err(invalid("Decimal256"));
     };
     let slice = &window(values, array)?[offset..offset + len];
@@ -390,7 +390,7 @@ fn append_year_month(
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let IrData::YearMonth(values) = array.data() else {
+    let IrData::Int32(values) = array.data() else {
         return Err(invalid("YearMonth"));
     };
     append_fixed(
