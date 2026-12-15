@@ -23,12 +23,11 @@
 //! # #[cfg(all(feature = "writer", feature = "snap"))]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use std::sync::Arc;
-//! use par1::ir::{IrBatch, IrColumn, IrField, IrSchema, IrType};
-//! use par1::ir::column::{IrData, Values};
+//! use par1::ir::{IrBatch, IrBuf, IrColumn, IrData, IrField, IrSchema, IrType};
 //! use par1::writer::{Compression, ParquetWriter, WriteOptions};
 //!
 //! let schema = Arc::new(IrSchema::new(vec![IrField::new("id", IrType::Int64, false)]));
-//! let column = IrColumn::new(IrData::Int64(Values::Owned(vec![1, 2, 3])), 0, 3, None)?;
+//! let column = IrColumn::new(IrData::Int64(IrBuf::from_vec(vec![1, 2, 3])), 0, 3, None)?;
 //! let batch = IrBatch::new(Arc::clone(&schema), vec![column], 3)?;
 //! let options = WriteOptions::new().with_compression(Compression::SNAPPY);
 //! let mut file = Vec::new();

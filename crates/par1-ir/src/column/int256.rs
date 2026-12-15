@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use crate::column::Int256;
+use super::Int256;
 
 impl Ord for Int256 {
     fn cmp(&self, other: &Self) -> Ordering {

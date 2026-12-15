@@ -8,8 +8,8 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use par1_format::types::{Encoding, PageType};
-use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::{IrData, Values};
+use par1_ir::buffer::IrBuf;
+use par1_ir::column::IrData;
 use par1_ir::schema::{IrField, IrSchema, IrType};
 use par1_ir::{IrBatch, IrColumn};
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -38,8 +38,8 @@ fn sample_schema() -> Arc<IrSchema> {
 fn sample_batch(schema: &Arc<IrSchema>, start: i64, len: usize) -> IrBatch {
     let ids: Vec<i64> = (0..len).map(|i| start + i as i64).collect();
     let scores: Vec<i32> = (0..len).map(|i| ((start + i as i64) * 7) as i32).collect();
-    let c0 = IrColumn::new(IrData::Int64(Values::Owned(ids)), 0, len, None).unwrap();
-    let c1 = IrColumn::new(IrData::Int32(Values::Owned(scores)), 0, len, None).unwrap();
+    let c0 = IrColumn::new(IrData::Int64(IrBuf::from_vec(ids)), 0, len, None).unwrap();
+    let c1 = IrColumn::new(IrData::Int32(IrBuf::from_vec(scores)), 0, len, None).unwrap();
     IrBatch::new(Arc::clone(schema), vec![c0, c1], len).unwrap()
 }
 
@@ -338,11 +338,11 @@ fn async_referred_plain_page_is_zero_copy() {
     let schema = Arc::new(IrSchema::new(vec![IrField::new("v", IrType::Int64, false)]));
     let len = 20_000;
     let raw: Vec<u8> = (0..len as i64).flat_map(i64::to_le_bytes).collect();
-    let shared = SharedBuffer::from_vec(raw);
+    let shared = IrBuf::from_vec(raw);
     let orig_start = shared.bytes().as_ptr() as usize;
     let orig_end = orig_start + shared.len();
 
-    let col = IrColumn::new(IrData::Int64(Values::Shared(shared)), 0, len, None).unwrap();
+    let col = IrColumn::new(IrData::Int64(shared.try_cast().unwrap()), 0, len, None).unwrap();
     let batch = IrBatch::new(Arc::clone(&schema), vec![col], len).unwrap();
 
     let options = WriteOptions::new().with_dictionary(false);
@@ -357,7 +357,7 @@ fn async_referred_plain_page_is_zero_copy() {
     });
     assert!(
         found_zero_copy,
-        "expected zero-copy Bytes slice from SharedBuffer"
+        "expected zero-copy Bytes slice from IrBuf<u8>"
     );
 }
 

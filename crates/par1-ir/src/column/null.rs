@@ -2,17 +2,17 @@
 
 use std::sync::Arc;
 
-use crate::column::{IrColumn, IrData as C, IrNulls, Offsets, Values};
+use super::{IrBuf, IrColumn, IrData as C, IrNulls, Offsets, Scalar};
 use crate::error::{IrError, Result};
 use crate::schema::{IntervalUnit, IrField, IrType as D};
 
 impl IrColumn {
-    /// Creates an empty column with storage for the given logical type.
+    /// Creates an empty column whose [`IrData`](super::IrData) matches `data_type`.
     pub fn new_empty(data_type: &D) -> Result<Self> {
         Self::new_null(data_type, 0)
     }
 
-    /// Creates `len` null rows with storage for the given logical type.
+    /// Creates `len` null rows whose [`IrData`](super::IrData) matches `data_type`.
     ///
     /// Only nonempty ordinary columns carry a validity bitmap. A dictionary
     /// stores nulls on its keys, and a run-end column encodes nulls in its
@@ -29,11 +29,11 @@ fn reserve<T>(vec: &mut Vec<T>, len: usize) -> Result<()> {
         .map_err(|reason| IrError::allocation(len, reason))
 }
 
-fn defaults<T: Copy + Default>(len: usize) -> Result<Values<T>> {
+fn defaults<T: Scalar + Default>(len: usize) -> Result<IrBuf<T>> {
     let mut values = Vec::new();
     reserve(&mut values, len)?;
     values.resize(len, T::default());
-    Ok(Values::Owned(values))
+    Ok(IrBuf::from_vec(values))
 }
 
 fn offset_count(len: usize) -> Result<usize> {
@@ -69,12 +69,12 @@ fn run_ends(data_type: &D, len: usize) -> Result<IrColumn> {
     macro_rules! end {
         ($variant:ident, $t:ty) => {
             C::$variant(if len == 0 {
-                Values::Owned(Vec::new())
+                IrBuf::empty()
             } else {
                 let end = <$t>::try_from(len).map_err(|_| {
                     IrError::count("terminal null run end", len, <$t>::MAX as usize)
                 })?;
-                Values::Owned(vec![end])
+                IrBuf::from_vec(vec![end])
             })
         };
     }
@@ -93,7 +93,11 @@ fn null_column(data_type: &D, len: usize) -> Result<IrColumn> {
         D::Boolean => C::Boolean(defaults(len.div_ceil(8))?),
         D::Int8 => C::Int8(defaults(len)?),
         D::Int16 => C::Int16(defaults(len)?),
-        D::Int32 | D::Date32 | D::Time32(_) | D::Decimal32(..) => C::Int32(defaults(len)?),
+        D::Int32
+        | D::Date32
+        | D::Time32(_)
+        | D::Decimal32(..)
+        | D::Interval(IntervalUnit::YearMonth) => C::Int32(defaults(len)?),
         D::Int64
         | D::Date64
         | D::Time64(_)
@@ -101,24 +105,22 @@ fn null_column(data_type: &D, len: usize) -> Result<IrColumn> {
         | D::Duration(_)
         | D::Decimal64(..) => C::Int64(defaults(len)?),
         D::UInt8 => C::UInt8(defaults(len)?),
-        D::UInt16 => C::UInt16(defaults(len)?),
+        D::UInt16 | D::Float16 => C::UInt16(defaults(len)?),
         D::UInt32 => C::UInt32(defaults(len)?),
         D::UInt64 => C::UInt64(defaults(len)?),
-        D::Float16 => C::UInt16(defaults(len)?),
         D::Float32 => C::Float32(defaults(len)?),
         D::Float64 => C::Float64(defaults(len)?),
         D::Decimal128(..) => C::Int128(defaults(len)?),
         D::Decimal256(..) => C::Int256(defaults(len)?),
-        D::Interval(IntervalUnit::YearMonth) => C::Int32(defaults(len)?),
         D::Interval(IntervalUnit::DayTime) => C::DayTime(defaults(len)?),
         D::Interval(IntervalUnit::MonthDayNano) => C::MonthDayNano(defaults(len)?),
         D::Binary | D::Utf8 => C::Binary {
             offsets: Offsets::I32(defaults(offset_count(len)?)?),
-            values: Values::Owned(Vec::new()),
+            values: IrBuf::empty(),
         },
         D::LargeBinary | D::LargeUtf8 => C::Binary {
             offsets: Offsets::I64(defaults(offset_count(len)?)?),
-            values: Values::Owned(Vec::new()),
+            values: IrBuf::empty(),
         },
         D::BinaryView | D::Utf8View => C::View {
             views: defaults(len)?,
@@ -284,7 +286,7 @@ mod tests {
         else {
             panic!("expected map")
         };
-        assert_eq!(offsets.as_slice().unwrap(), &[0, 0, 0, 0]);
+        assert_eq!(offsets.as_slice(), &[0, 0, 0, 0]);
         assert!(child.nulls().is_none());
         let C::Struct(children) = child.data() else {
             panic!("expected entries")
@@ -301,8 +303,8 @@ mod tests {
         else {
             panic!("expected large list view")
         };
-        assert_eq!(offsets.as_slice().unwrap(), &[0, 0, 0]);
-        assert_eq!(sizes.as_slice().unwrap(), &[0, 0, 0]);
+        assert_eq!(offsets.as_slice(), &[0, 0, 0]);
+        assert_eq!(sizes.as_slice(), &[0, 0, 0]);
         assert!(child.is_empty());
     }
 
@@ -323,7 +325,7 @@ mod tests {
         let C::Int32(run_ends) = run_ends.data() else {
             panic!("expected i32 ends")
         };
-        assert_eq!(run_ends.as_slice().unwrap(), &[4]);
+        assert_eq!(run_ends.as_slice(), &[4]);
         assert_eq!(values.nulls().unwrap().null_count(), 1);
     }
 

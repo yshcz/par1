@@ -31,14 +31,12 @@
 //! ```
 //! use std::sync::Arc;
 //!
-//! use par1_ir::{IrBatch, IrColumn};
-//! use par1_ir::column::{IrData, Values};
-//! use par1_ir::schema::{IrType, IrField, IrSchema};
+//! use par1_ir::{IrBatch, IrBuf, IrColumn, IrData, IrField, IrSchema, IrType};
 //! use par1_writer::{ParquetWriter, WriteOptions};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let schema = Arc::new(IrSchema::new(vec![IrField::new("id", IrType::Int64, false)]));
-//! let column = IrColumn::new(IrData::Int64(Values::Owned(vec![1, 2, 3])), 0, 3, None)?;
+//! let column = IrColumn::new(IrData::Int64(IrBuf::from_vec(vec![1, 2, 3])), 0, 3, None)?;
 //! let batch = IrBatch::new(Arc::clone(&schema), vec![column], 3)?;
 //!
 //! let options = WriteOptions::new().with_max_row_group_rows(Some(1024));

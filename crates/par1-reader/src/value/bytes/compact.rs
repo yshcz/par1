@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::column::Values as Storage;
+use par1_ir::column::IrBuf;
 
 use super::fit;
 use super::views::Views;
@@ -31,10 +31,10 @@ fn arena(pool: Option<&Arc<PagePool>>, need: usize, max_cap: usize) -> Result<Ve
 }
 
 /// `vec` as an array buffer, returned to `pool` on its last drop.
-fn seal(pool: Option<&Arc<PagePool>>, vec: Vec<u8>) -> Storage<u8> {
+fn seal(pool: Option<&Arc<PagePool>>, vec: Vec<u8>) -> IrBuf<u8> {
     match pool {
-        Some(pool) => Storage::Shared(pooled_bytes(vec, pool).into()),
-        None => Storage::Owned(vec),
+        Some(pool) => pooled_bytes(vec, pool).into(),
+        None => IrBuf::from_vec(vec),
     }
 }
 
@@ -63,7 +63,7 @@ impl Views {
         }
         let built_idx = self.built_index.take().map(|i| i as usize);
         if let Some(index) = built_idx {
-            let built = Storage::Owned(fit(std::mem::take(&mut self.built)));
+            let built = IrBuf::from_vec(fit(std::mem::take(&mut self.built)));
             if let Some(slot) = self.buffers.get_mut(index) {
                 *slot = built;
             }
@@ -132,7 +132,7 @@ impl Views {
                 let new_idx = u32::try_from(new_buffers.len())
                     .map_err(|_| ParquetError::general("too many view buffers"))?;
                 plans[i] = Plan::Keep(new_idx);
-                new_buffers.push(std::mem::replace(buf, Storage::Owned(Vec::new())));
+                new_buffers.push(std::mem::replace(buf, IrBuf::from_vec(Vec::new())));
                 continue;
             }
             let is_dict = dict_start

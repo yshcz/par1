@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use par1::ir::column::{IrData, Values};
+use par1::ir::column::{IrBuf, IrData};
 use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrColumn};
 use par1::{
@@ -22,8 +22,8 @@ fn native_facade_projects_and_filters() -> Result<()> {
     let batch = IrBatch::new(
         Arc::clone(&schema),
         vec![
-            IrColumn::new(IrData::Int32(Values::Owned(vec![1, 2, 1])), 0, 3, None)?,
-            IrColumn::new(IrData::Int64(Values::Owned(vec![15, 20, 35])), 0, 3, None)?,
+            IrColumn::new(IrData::Int32(IrBuf::from_vec(vec![1, 2, 1])), 0, 3, None)?,
+            IrColumn::new(IrData::Int64(IrBuf::from_vec(vec![15, 20, 35])), 0, 3, None)?,
         ],
         3,
     )?;
@@ -50,7 +50,7 @@ fn native_facade_projects_and_filters() -> Result<()> {
     let IrData::Int64(values) = output.columns()[0].data() else {
         panic!("expected an i64 column");
     };
-    assert_eq!(values.as_slice()?, &[15, 35]);
+    assert_eq!(values.as_slice(), &[15, 35]);
     assert!(reader.next().is_none());
     Ok(())
 }

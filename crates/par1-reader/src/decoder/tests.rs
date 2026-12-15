@@ -220,7 +220,7 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
             panic!("expected INT64")
         };
         let mut selected = BitBufferBuilder::new(column.len());
-        for value in &values.as_slice()?[column.offset()..column.offset() + column.len()] {
+        for value in &values.as_slice()[column.offset()..column.offset() + column.len()] {
             selected.append(value % 2 == 0);
         }
         Ok(selected.finish_bitmap())
@@ -246,9 +246,7 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
         let IrData::Int64(lanes) = values.data() else {
             panic!("expected INT64")
         };
-        seen.extend_from_slice(
-            &lanes.as_slice().unwrap()[values.offset()..values.offset() + values.len()],
-        );
+        seen.extend_from_slice(&lanes.as_slice()[values.offset()..values.offset() + values.len()]);
     }
     assert_eq!(
         seen,
@@ -1168,7 +1166,7 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
             let IrData::View { views, buffers } = column.data() else {
                 panic!("expected View column");
             };
-            let slice = views.as_slice().unwrap();
+            let slice = views.as_slice();
             let offset = column.offset();
             let len = column.len();
             let mut out = par1_ir::bitmap::BitBufferBuilder::new(len);

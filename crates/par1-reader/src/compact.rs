@@ -6,7 +6,7 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{DayTime, Int256, IrData as C, MonthDayNano, Offsets, Scalar, Values};
+use par1_ir::column::{DayTime, Int256, IrBuf, IrData as C, MonthDayNano, Offsets, Scalar};
 use par1_ir::schema::IrType as D;
 use par1_ir::{IrColumn, IrNulls, Offset};
 use par1_kernel::bitpack::low_bits;
@@ -61,7 +61,7 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
         C::Null => C::Null,
         C::Boolean(values) => {
             let bits = par1_ir::bit::BitChunks::new(values.bytes(), offset, len);
-            C::Boolean(Values::Owned(
+            C::Boolean(IrBuf::from_vec(
                 pack_selected_bits(bits.iter_padded(), sel)?.into_vec(),
             ))
         }
@@ -97,7 +97,7 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
             }
             C::FixedSizeBinary {
                 width,
-                values: Values::Owned(out),
+                values: IrBuf::from_vec(out),
             }
         }
         C::Binary { offsets, values } => match offsets {
@@ -158,13 +158,13 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
             macro_rules! compact_list {
                 ($variant:ident, $values:expr) => {{
                     let source = $values
-                        .as_slice()?
+                        .as_slice()
                         .get(offset..=end)
                         .ok_or_else(invalid_layout)?;
                     let plan =
                         list_ranges(source, child.len(), sel.selected_count(), sel.iter_runs())?;
                     (
-                        Offsets::$variant(Values::Owned(plan.offsets)),
+                        Offsets::$variant(IrBuf::from_vec(plan.offsets)),
                         plan.child_runs,
                         plan.child_len,
                     )
@@ -212,7 +212,7 @@ pub(crate) fn compact_shared_column(
     if sel.is_empty() {
         return Ok(IrColumn::new_empty(ty)?);
     }
-    compact_column(column.clone_shared()?, ty, sel)
+    compact_column(column.clone(), ty, sel)
 }
 
 #[cold]
@@ -392,45 +392,48 @@ unsafe fn copy_selected_bytes(
 
 #[inline(never)]
 fn compact_lanes_unit<U: Scalar>(
-    values: Values<U>,
+    values: IrBuf<U>,
     window: std::ops::Range<usize>,
     sel: &WindowSelection,
-) -> Result<Values<U>> {
+) -> Result<IrBuf<U>> {
     let selected = sel.selected_count();
     let width = size_of::<U>();
     let aligned_to_width = align_of::<U>() == width;
-    if let Values::Owned(mut vec) = values {
-        if window.start > window.end || window.end > vec.len() {
-            return Err(invalid_layout());
-        }
-        let cap_bytes = vec.capacity().saturating_mul(width);
-        if cap_bytes <= INPLACE_SHRINK_BYTES || selected.saturating_mul(4) >= vec.capacity() {
-            // SAFETY: `window` is within `vec.len()` and `sel.len() == window.len()`.
-            unsafe {
-                compact_inplace_bytes(vec.as_mut_ptr().cast::<u8>(), width, window.start, sel);
+    let values = match values.try_into_vec() {
+        Ok(mut vec) => {
+            if window.start > window.end || window.end > vec.len() {
+                return Err(invalid_layout());
             }
-            vec.truncate(selected);
-            return Ok(Values::Owned(vec));
+            let cap_bytes = vec.capacity().saturating_mul(width);
+            if cap_bytes <= INPLACE_SHRINK_BYTES || selected.saturating_mul(4) >= vec.capacity() {
+                // SAFETY: `window` is within `vec.len()` and `sel.len() == window.len()`.
+                unsafe {
+                    compact_inplace_bytes(vec.as_mut_ptr().cast::<u8>(), width, window.start, sel);
+                }
+                vec.truncate(selected);
+                return Ok(IrBuf::from_vec(vec));
+            }
+            let mut out = Vec::<U>::new();
+            reserve_compact(&mut out, selected)?;
+            let writable = out.spare_capacity_mut().len();
+            // SAFETY: `out` is disjoint from `vec` and has `writable >= selected` slots.
+            let written = unsafe {
+                copy_selected_bytes(
+                    U::as_bytes(&vec),
+                    width,
+                    aligned_to_width,
+                    window,
+                    sel,
+                    out.as_mut_ptr().cast::<u8>(),
+                    writable,
+                )?
+            };
+            // SAFETY: `copy_selected_bytes` initialized `written` elements.
+            unsafe { out.set_len(written) };
+            return Ok(IrBuf::from_vec(out));
         }
-        let mut out = Vec::<U>::new();
-        reserve_compact(&mut out, selected)?;
-        let writable = out.spare_capacity_mut().len();
-        // SAFETY: `out` is disjoint from `vec` and has `writable >= selected` slots.
-        let written = unsafe {
-            copy_selected_bytes(
-                U::as_bytes(&vec),
-                width,
-                aligned_to_width,
-                window,
-                sel,
-                out.as_mut_ptr().cast::<u8>(),
-                writable,
-            )?
-        };
-        // SAFETY: `copy_selected_bytes` initialized `written` elements.
-        unsafe { out.set_len(written) };
-        return Ok(Values::Owned(out));
-    }
+        Err(values) => values,
+    };
 
     let src = values_scalar_bytes(&values)?;
     let mut out = Vec::<U>::new();
@@ -450,21 +453,21 @@ fn compact_lanes_unit<U: Scalar>(
     };
     // SAFETY: `copy_selected_bytes` initialized `written` elements.
     unsafe { out.set_len(written) };
-    Ok(Values::Owned(out))
+    Ok(IrBuf::from_vec(out))
 }
 
-type CompactedBytes<O> = (Values<O>, Values<u8>);
+type CompactedBytes<O> = (IrBuf<O>, IrBuf<u8>);
 
 fn compact_ir_bytes<O: Offset + Scalar>(
-    offsets: &Values<O>,
-    values: &Values<u8>,
+    offsets: &IrBuf<O>,
+    values: &IrBuf<u8>,
     offset: usize,
     sel: &WindowSelection,
 ) -> Result<CompactedBytes<O>>
 where
     usize: TryFrom<O>,
 {
-    let offsets = offsets.as_slice()?;
+    let offsets = offsets.as_slice();
     let values = values.bytes();
     let read = |index| {
         offsets
@@ -506,7 +509,7 @@ where
             previous = next;
         }
     }
-    Ok((Values::Owned(rebased), Values::Owned(out)))
+    Ok((IrBuf::from_vec(rebased), IrBuf::from_vec(out)))
 }
 
 /// Compacts validity independently of the value window. Drops an all-valid
@@ -539,7 +542,7 @@ pub(crate) fn compact_ir_nulls(nulls: IrNulls, sel: &WindowSelection) -> Result<
         return Ok(None);
     }
     Ok(Some(IrNulls::new(
-        Values::Owned(bits),
+        IrBuf::from_vec(bits),
         0,
         len,
         Some(null_count),
@@ -630,7 +633,7 @@ pub(crate) fn compact_sparse_view_column(
             if new_buf_bytes == 0 {
                 None
             } else {
-                let slice = views.as_slice()?;
+                let slice = views.as_slice();
                 let active = slice
                     .get(col.offset()..col.offset() + col.len())
                     .ok_or_else(invalid_layout)?;
@@ -689,11 +692,11 @@ pub(crate) fn compact_sparse_view_column(
             nulls,
         )?);
     }
-    let slice = views.as_slice()?;
+    let slice = views.as_slice();
     let active = slice.get(offset..offset + len).ok_or_else(invalid_layout)?;
     let valid = nulls.as_ref().map(IrNulls::mask);
     let mut new_views = Vec::with_capacity(len);
-    let mut new_buffers: Vec<Values<u8>> = Vec::new();
+    let mut new_buffers: Vec<IrBuf<u8>> = Vec::new();
     let mut seen_remap: Vec<Option<u32>> = vec![None; buffers.len()];
     let mut packed = Vec::new();
     let mut packed_idx: Option<u32> = None;
@@ -714,7 +717,7 @@ pub(crate) fn compact_sparse_view_column(
                 idx
             } else {
                 let idx = u32::try_from(new_buffers.len()).map_err(|_| invalid_layout())?;
-                new_buffers.push(buffers[old_idx].clone_shared()?);
+                new_buffers.push(buffers[old_idx].clone());
                 seen_remap[old_idx] = Some(idx);
                 idx
             };
@@ -732,7 +735,7 @@ pub(crate) fn compact_sparse_view_column(
             .ok_or_else(invalid_layout)?;
         if packed_idx.is_some() && u32::try_from(packed.len().saturating_add(v_len)).is_err() {
             let slot = packed_idx.take().expect("checked") as usize;
-            new_buffers[slot] = Values::Owned(std::mem::take(&mut packed));
+            new_buffers[slot] = IrBuf::from_vec(std::mem::take(&mut packed));
         }
         let buf_idx = match packed_idx {
             Some(idx) => idx,
@@ -741,7 +744,7 @@ pub(crate) fn compact_sparse_view_column(
                     packed.reserve(new_live_bytes.min(u32::MAX as usize));
                 }
                 let idx = u32::try_from(new_buffers.len()).map_err(|_| invalid_layout())?;
-                new_buffers.push(Values::Owned(Vec::new()));
+                new_buffers.push(IrBuf::from_vec(Vec::new()));
                 packed_idx = Some(idx);
                 idx
             }
@@ -753,11 +756,11 @@ pub(crate) fn compact_sparse_view_column(
             .push(u128::from(low64) | (u128::from(buf_idx) << 64) | (u128::from(new_off) << 96));
     }
     if let Some(slot) = packed_idx {
-        new_buffers[slot as usize] = Values::Owned(packed);
+        new_buffers[slot as usize] = IrBuf::from_vec(packed);
     }
     Ok(IrColumn::new(
         C::View {
-            views: Values::Owned(new_views),
+            views: IrBuf::from_vec(new_views),
             buffers: new_buffers,
         },
         0,
@@ -784,7 +787,7 @@ mod tests {
 
     fn ir_i32(values: Vec<i32>) -> IrColumn {
         let len = values.len();
-        IrColumn::new(C::Int32(Values::Owned(values)), 0, len, None).unwrap()
+        IrColumn::new(C::Int32(IrBuf::from_vec(values)), 0, len, None).unwrap()
     }
 
     #[test]
@@ -796,7 +799,7 @@ mod tests {
         builder.append_slice(&bits);
         let child_nulls: Vec<_> = (0..137).map(|i| i % 5 != 2).collect();
         let child = IrColumn::new(
-            C::Boolean(Values::Owned(builder.into_vec())),
+            C::Boolean(IrBuf::from_vec(builder.into_vec())),
             4,
             133,
             Some(ir_validity(&child_nulls).slice(3, 133).unwrap()),
@@ -854,12 +857,12 @@ mod tests {
         let C::Int32(values) = child.data() else {
             panic!("expected Int32")
         };
-        assert_eq!(values.as_slice().unwrap(), &[2, 3, 6, 7]);
+        assert_eq!(values.as_slice(), &[2, 3, 6, 7]);
 
         let views = IrColumn::new(
             C::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 3, 0, 2])),
-                sizes: Some(Offsets::I32(Values::Owned(vec![1, 2, 1, 3]))),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 3, 0, 2])),
+                sizes: Some(Offsets::I32(IrBuf::from_vec(vec![1, 2, 1, 3]))),
                 child: Box::new(ir_i32((0..5).collect())),
             },
             1,
@@ -876,12 +879,12 @@ mod tests {
         else {
             panic!("expected list view")
         };
-        assert_eq!(offsets.get(1).unwrap(), Some(2));
-        assert_eq!(sizes.as_ref().unwrap().get(1).unwrap(), Some(3));
+        assert_eq!(offsets.get(1), Some(2));
+        assert_eq!(sizes.as_ref().unwrap().get(1), Some(3));
         let C::Int32(values) = child.data() else {
             panic!("expected Int32")
         };
-        assert_eq!(values.as_slice().unwrap(), &[3, 4, 2, 3, 4]);
+        assert_eq!(values.as_slice(), &[3, 4, 2, 3, 4]);
     }
 
     #[test]
@@ -895,8 +898,8 @@ mod tests {
         let ty = D::Map(Box::new(IrField::new("entries", entries_ty, false)), false);
         let keys = IrColumn::new(
             C::Binary {
-                offsets: Offsets::I32(Values::Owned((0..=7).collect())),
-                values: Values::Owned(b"abcdefg".to_vec()),
+                offsets: Offsets::I32(IrBuf::from_vec((0..=7).collect())),
+                values: IrBuf::from_vec(b"abcdefg".to_vec()),
             },
             0,
             7,
@@ -904,7 +907,7 @@ mod tests {
         )
         .unwrap();
         let values = IrColumn::new(
-            C::Int64(Values::Owned((10..17).collect())),
+            C::Int64(IrBuf::from_vec((10..17).collect())),
             0,
             7,
             Some(ir_validity(&[true, true, false, true, false, true, false])),
@@ -913,7 +916,7 @@ mod tests {
         let entries = IrColumn::new(C::Struct(vec![keys, values]), 1, 6, None).unwrap();
         let map = IrColumn::new(
             C::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 1, 3, 4, 6])),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 1, 3, 4, 6])),
                 sizes: None,
                 child: Box::new(entries),
             },
@@ -928,11 +931,7 @@ mod tests {
         let C::List { offsets, child, .. } = out.data() else {
             panic!("expected map")
         };
-        assert!(
-            (0..3)
-                .map(|i| offsets.get(i).unwrap().unwrap())
-                .eq([0, 2, 4])
-        );
+        assert!((0..3).map(|i| offsets.get(i).unwrap()).eq([0, 2, 4]));
         let C::Struct(entries) = child.data() else {
             panic!("expected entries")
         };
@@ -943,7 +942,7 @@ mod tests {
         let C::Int64(values) = entries[1].data() else {
             panic!("expected values");
         };
-        assert_eq!(values.as_slice().unwrap(), &[12, 13, 15, 16]);
+        assert_eq!(values.as_slice(), &[12, 13, 15, 16]);
         let valid = entries[1].nulls().unwrap().mask();
         assert!(
             (0..4)
@@ -960,10 +959,10 @@ mod tests {
         for selected in [false, true] {
             let values = vec![10, 11, 12, 13];
             let ptr = values.as_ptr();
-            let child = IrColumn::new(C::Int32(Values::Owned(values)), 0, 4, None).unwrap();
+            let child = IrColumn::new(C::Int32(IrBuf::from_vec(values)), 0, 4, None).unwrap();
             let input = IrColumn::new(
                 C::List {
-                    offsets: Offsets::I32(Values::Owned(vec![0, 1, 3, 4])),
+                    offsets: Offsets::I32(IrBuf::from_vec(vec![0, 1, 3, 4])),
                     sizes: None,
                     child: Box::new(child),
                 },
@@ -982,11 +981,11 @@ mod tests {
                 };
                 assert_eq!(out.len(), 2);
                 assert_eq!(out.offset(), 1);
-                assert_eq!(values.as_slice().unwrap().as_ptr(), ptr);
+                assert_eq!(values.as_slice().as_ptr(), ptr);
             } else {
                 assert!(out.is_empty());
                 assert!(child.is_empty());
-                assert_eq!(offsets.get(0).unwrap(), Some(0));
+                assert_eq!(offsets.get(0), Some(0));
             }
         }
     }
@@ -996,7 +995,7 @@ mod tests {
         use par1_ir::schema::IrField;
 
         let child = IrColumn::new(
-            C::Int32(Values::Owned(vec![10, 11, 12, 13, 14])),
+            C::Int32(IrBuf::from_vec(vec![10, 11, 12, 13, 14])),
             0,
             5,
             Some(ir_validity(&[true, false, true, true, false])),
@@ -1004,7 +1003,7 @@ mod tests {
         .unwrap();
         let input = IrColumn::new(
             C::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 2, 3, 5])),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 2, 3, 5])),
                 sizes: None,
                 child: Box::new(child),
             },
@@ -1019,15 +1018,11 @@ mod tests {
             panic!("expected list");
         };
         assert!(!out.nulls().unwrap().mask().is_valid(0));
-        assert!(
-            (0..=2)
-                .map(|i| offsets.get(i).unwrap().unwrap())
-                .eq([0, 2, 4])
-        );
+        assert!((0..=2).map(|i| offsets.get(i).unwrap()).eq([0, 2, 4]));
         let C::Int32(values) = child.data() else {
             panic!("expected Int32");
         };
-        assert_eq!(values.as_slice().unwrap(), &[10, 11, 13, 14]);
+        assert_eq!(values.as_slice(), &[10, 11, 13, 14]);
         let valid = child.nulls().unwrap().mask();
         assert!(
             (0..4)
@@ -1046,8 +1041,8 @@ mod tests {
         let view = view_of(&buffer, 0, 0);
         let child = IrColumn::new(
             C::View {
-                views: Values::Owned(vec![view, 0, 0, view]),
-                buffers: vec![Values::Owned(buffer)],
+                views: IrBuf::from_vec(vec![view, 0, 0, view]),
+                buffers: vec![IrBuf::from_vec(buffer)],
             },
             0,
             4,
@@ -1056,7 +1051,7 @@ mod tests {
         .unwrap();
         let input = IrColumn::new(
             C::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 1, 3, 4])),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 1, 3, 4])),
                 sizes: None,
                 child: Box::new(child),
             },
@@ -1073,7 +1068,7 @@ mod tests {
         let C::View { views, buffers } = child.data() else {
             panic!("expected view");
         };
-        assert_eq!(views.as_slice().unwrap(), &[view; 2]);
+        assert_eq!(views.as_slice(), &[view; 2]);
         assert_eq!(buffers.len(), 1);
         assert_eq!(buffers[0].bytes().as_ptr(), ptr);
     }
@@ -1129,16 +1124,16 @@ mod tests {
                 let source = IrColumn::new(
                     C::List {
                         offsets: if large {
-                            Offsets::I64(Values::Owned(
+                            Offsets::I64(IrBuf::from_vec(
                                 offsets.iter().map(|&v| i64::from(v)).collect(),
                             ))
                         } else {
-                            Offsets::I32(Values::Owned(offsets.clone()))
+                            Offsets::I32(IrBuf::from_vec(offsets.clone()))
                         },
                         sizes: None,
                         child: Box::new(
                             IrColumn::new(
-                                C::Int32(Values::Owned(
+                                C::Int32(IrBuf::from_vec(
                                     (0..(child_len + CHILD_OFFSET) as i32).collect(),
                                 )),
                                 CHILD_OFFSET,
@@ -1178,7 +1173,7 @@ mod tests {
                 let mut expected_parent = Vec::new();
                 let mut expected_child = Vec::new();
                 for (dst, row) in keep.selected_indices().enumerate() {
-                    assert_eq!(rebased.get(dst).unwrap(), Some(expected_lanes.len()));
+                    assert_eq!(rebased.get(dst), Some(expected_lanes.len()));
                     expected_parent.push(parent_valid[row + PARENT_VALIDITY_OFFSET]);
                     let i = row + PARENT_OFFSET;
                     for lane in offsets[i] as usize..offsets[i + 1] as usize {
@@ -1186,8 +1181,8 @@ mod tests {
                         expected_child.push(child_valid[lane + CHILD_VALIDITY_OFFSET]);
                     }
                 }
-                assert_eq!(values.as_slice().unwrap(), expected_lanes);
-                assert_eq!(rebased.get(out.len()).unwrap(), Some(expected_lanes.len()));
+                assert_eq!(values.as_slice(), expected_lanes);
+                assert_eq!(rebased.get(out.len()), Some(expected_lanes.len()));
                 for (column, expected) in
                     [(&out, expected_parent), (child.as_ref(), expected_child)]
                 {
@@ -1224,7 +1219,7 @@ mod tests {
         let keep = selection((0..133).map(|i| i % 3 != 1).collect());
         let expected: Vec<_> = keep.selected_indices().collect();
         let source = IrColumn::new(
-            C::Float32(Values::Owned(floats.clone())),
+            C::Float32(IrBuf::from_vec(floats.clone())),
             7,
             133,
             Some(nulls),
@@ -1237,7 +1232,6 @@ mod tests {
         assert!(
             values
                 .as_slice()
-                .unwrap()
                 .iter()
                 .map(|x| x.to_bits())
                 .eq(expected.iter().map(|i| floats[i + 7].to_bits()))
@@ -1255,23 +1249,27 @@ mod tests {
     fn ir_compaction_moves_or_shares_single_runs() {
         let values = vec![7i64, 8, 9, 10, 11];
         let ptr = values.as_ptr();
-        let source = IrColumn::new(C::Int64(Values::Owned(values)), 1, 4, None).unwrap();
+        let source = IrColumn::new(C::Int64(IrBuf::from_vec(values)), 1, 4, None).unwrap();
         let all = compact_column(source, &D::Int64, &WindowSelection::All(4)).unwrap();
         let sel = selection(vec![false, true, true, false]);
-        assert!(compact_shared_column(&all, &D::Int64, &sel).is_err());
+        let shared_run = compact_shared_column(&all, &D::Int64, &sel).unwrap();
+        let C::Int64(shared_values) = shared_run.data() else {
+            panic!("not Int64")
+        };
+        assert_eq!(shared_values.as_slice().as_ptr(), ptr);
+        drop(shared_run);
         let run = compact_column(all, &D::Int64, &sel).unwrap();
         assert_eq!(run.offset(), 2);
         let C::Int64(values) = run.data() else {
             panic!("not Int64")
         };
-        assert_eq!(values.as_slice().unwrap().as_ptr(), ptr);
-        let run = run.into_shared();
+        assert_eq!(values.as_slice().as_ptr(), ptr);
         let smaller =
             compact_shared_column(&run, &D::Int64, &selection(vec![true, false])).unwrap();
-        let C::Int64(Values::Shared(values)) = smaller.data() else {
-            panic!("not shared Int64")
+        let C::Int64(values) = smaller.data() else {
+            panic!("not Int64")
         };
-        assert_eq!(values.bytes().as_ptr(), ptr.cast());
+        assert_eq!(values.as_slice().as_ptr(), ptr);
         let empty = compact_shared_column(&run, &D::Int64, &WindowSelection::None(2)).unwrap();
         assert!(empty.is_empty());
         empty.validate_layout(&D::Int64).unwrap();
@@ -1291,7 +1289,7 @@ mod tests {
         let column = IrColumn::new(
             C::FixedSizeBinary {
                 width: 2,
-                values: Values::Owned(b"0123456789".to_vec()),
+                values: IrBuf::from_vec(b"0123456789".to_vec()),
             },
             1,
             4,
@@ -1314,15 +1312,15 @@ mod tests {
     #[test]
     fn ir_bytes_rebase_multiple_runs_of_a_sliced_column() {
         for offsets in [
-            Offsets::I32(Values::Owned(vec![0, 1, 3, 3, 6, 8, 9])),
-            Offsets::I64(Values::Owned(vec![0, 1, 3, 3, 6, 8, 9])),
+            Offsets::I32(IrBuf::from_vec(vec![0, 1, 3, 3, 6, 8, 9])),
+            Offsets::I64(IrBuf::from_vec(vec![0, 1, 3, 3, 6, 8, 9])),
         ] {
             let large = matches!(offsets, Offsets::I64(_));
             let ty = if large { D::LargeBinary } else { D::Binary };
             let column = IrColumn::new(
                 C::Binary {
                     offsets,
-                    values: Values::Owned(b"abcdefghi".to_vec()),
+                    values: IrBuf::from_vec(b"abcdefghi".to_vec()),
                 },
                 1,
                 5,
@@ -1336,11 +1334,7 @@ mod tests {
             };
             assert_eq!(matches!(offsets, Offsets::I64(_)), large);
             assert_eq!(values.bytes(), b"bcghi");
-            assert!(
-                (0..5)
-                    .map(|i| offsets.get(i).unwrap().unwrap())
-                    .eq([0, 2, 2, 4, 5])
-            );
+            assert!((0..5).map(|i| offsets.get(i).unwrap()).eq([0, 2, 2, 4, 5]));
         }
     }
 
@@ -1348,8 +1342,8 @@ mod tests {
     fn ir_offsets_preserve_bytes_in_selected_null_slots() {
         let input = IrColumn::new(
             C::Binary {
-                offsets: Offsets::I32(Values::Owned(vec![0, 1, 4, 7, 7, 8, 12, 13])),
-                values: Values::Owned("a鶴xyz!🦀z".as_bytes().to_vec()),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 1, 4, 7, 7, 8, 12, 13])),
+                values: IrBuf::from_vec("a鶴xyz!🦀z".as_bytes().to_vec()),
             },
             1,
             6,
@@ -1369,7 +1363,7 @@ mod tests {
         else {
             panic!("expected native UTF-8 layout")
         };
-        assert_eq!(offsets.as_slice().unwrap(), [0, 3, 6, 6, 10]);
+        assert_eq!(offsets.as_slice(), [0, 3, 6, 6, 10]);
         assert_eq!(values.bytes(), "鶴xyz🦀".as_bytes());
         let validity = output.nulls().unwrap().mask();
         assert!(
@@ -1386,8 +1380,8 @@ mod tests {
         let view = buffer.len() as u128 | (u128::from(u32::from_le_bytes(*b"four")) << 32);
         let column = IrColumn::new(
             C::View {
-                views: Values::Owned(vec![0, view, 0, view]),
-                buffers: vec![Values::Owned(buffer)],
+                views: IrBuf::from_vec(vec![0, view, 0, view]),
+                buffers: vec![IrBuf::from_vec(buffer)],
             },
             1,
             3,
@@ -1399,7 +1393,7 @@ mod tests {
         let C::View { views, buffers } = actual.data() else {
             panic!("expected views")
         };
-        assert_eq!(views.as_slice().unwrap(), &[view, view]);
+        assert_eq!(views.as_slice(), &[view, view]);
         assert_eq!(buffers[0].bytes().as_ptr(), ptr);
     }
 
@@ -1408,9 +1402,9 @@ mod tests {
         use par1_ir::schema::IrField;
 
         let dict = D::Dictionary(Box::new(D::UInt8), Box::new(D::Int32));
-        let values = Arc::new(ir_i32(vec![15, 25]).into_shared());
+        let values = Arc::new(ir_i32(vec![15, 25]));
         let keys = IrColumn::new(
-            C::UInt8(Values::Owned(vec![0, 1, 0, 1, 0])),
+            C::UInt8(IrBuf::from_vec(vec![0, 1, 0, 1, 0])),
             0,
             5,
             Some(ir_validity(&[true, true, false, true, false])),
@@ -1428,7 +1422,7 @@ mod tests {
         .unwrap();
         let input = IrColumn::new(
             C::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 2, 3, 5])),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 2, 3, 5])),
                 sizes: None,
                 child: Box::new(child),
             },
@@ -1443,7 +1437,7 @@ mod tests {
             panic!("expected list");
         };
         assert!(!out.nulls().unwrap().mask().is_valid(1));
-        assert_eq!(offsets.get(2).unwrap(), Some(4));
+        assert_eq!(offsets.get(2), Some(4));
         let C::Dictionary {
             keys,
             values: actual,
@@ -1466,13 +1460,15 @@ mod tests {
         use par1_ir::schema::IrField;
 
         let ty = D::Dictionary(Box::new(D::UInt8), Box::new(D::Int32));
-        let values = Arc::new(
-            IrColumn::new(C::Int32(Values::Owned(vec![15, 25])), 0, 2, None)
-                .unwrap()
-                .into_shared(),
-        );
-        let keys =
-            IrColumn::new(C::UInt8(Values::Owned(vec![0, 1, 0, 1, 0, 1])), 0, 6, None).unwrap();
+        let values =
+            Arc::new(IrColumn::new(C::Int32(IrBuf::from_vec(vec![15, 25])), 0, 2, None).unwrap());
+        let keys = IrColumn::new(
+            C::UInt8(IrBuf::from_vec(vec![0, 1, 0, 1, 0, 1])),
+            0,
+            6,
+            None,
+        )
+        .unwrap();
         let dictionary = IrColumn::new(
             C::Dictionary {
                 keys: Box::new(keys),
@@ -1488,7 +1484,7 @@ mod tests {
         let child = Box::new(record);
         let lists = IrColumn::new(
             C::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 0, 1, 2, 4])),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 0, 1, 2, 4])),
                 sizes: None,
                 child,
             },
@@ -1503,11 +1499,7 @@ mod tests {
         let C::List { offsets, child, .. } = actual.data() else {
             panic!("expected list")
         };
-        assert!(
-            (0..3)
-                .map(|i| offsets.get(i).unwrap().unwrap())
-                .eq([0, 1, 3])
-        );
+        assert!((0..3).map(|i| offsets.get(i).unwrap()).eq([0, 1, 3]));
         let C::Struct(children) = child.data() else {
             panic!("expected struct")
         };
@@ -1529,6 +1521,6 @@ mod tests {
         let C::UInt8(keys) = keys.data() else {
             panic!("expected keys")
         };
-        assert_eq!(keys.as_slice().unwrap(), &[0, 0, 1]);
+        assert_eq!(keys.as_slice(), &[0, 0, 1]);
     }
 }

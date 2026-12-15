@@ -3,7 +3,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::PhysicalType;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrData as C, Offsets, Values};
+use par1_ir::column::{IrBuf, IrData as C, Offsets};
 use par1_ir::schema::{IrType as T, TimeUnit};
 use par1_ir::{IrColumn, IrNulls};
 use par1_kernel::plain::decode_bytes::view_of;
@@ -23,7 +23,7 @@ pub(super) fn stat_column(
     let mut push_valid = |ok| valid.append(ok);
     macro_rules! lanes {
         ($variant:ident, $get:expr) => {
-            C::$variant(Values::Owned(
+            C::$variant(IrBuf::from_vec(
                 values
                     .iter()
                     .map(|v| {
@@ -43,7 +43,7 @@ pub(super) fn stat_column(
                 push_valid(v.is_some());
                 bits.append(v.unwrap_or_default());
             }
-            C::Boolean(Values::Owned(bits.into_vec()))
+            C::Boolean(IrBuf::from_vec(bits.into_vec()))
         }
         T::Int8 => lanes!(Int8, |v| i8::try_from(v.as_i32()?).ok()),
         T::Int16 => lanes!(Int16, |v| i16::try_from(v.as_i32()?).ok()),
@@ -101,7 +101,7 @@ pub(super) fn stat_column(
             }
             C::FixedSizeBinary {
                 width,
-                values: Values::Owned(bytes),
+                values: IrBuf::from_vec(bytes),
             }
         }
         _ => return Ok(IrColumn::new_null(target, len)?),
@@ -111,10 +111,10 @@ pub(super) fn stat_column(
     Ok(IrColumn::new(data, 0, len, nulls)?)
 }
 
-fn offset_bytes<'a, O: TryFrom<usize> + Default>(
+fn offset_bytes<'a, O: par1_ir::column::Scalar + TryFrom<usize> + Default>(
     values: impl ExactSizeIterator<Item = Option<&'a [u8]>>,
     valid: &mut BitBufferBuilder,
-    offsets: impl FnOnce(Values<O>) -> Offsets,
+    offsets: impl FnOnce(IrBuf<O>) -> Offsets,
 ) -> Result<C> {
     let mut ends = Vec::with_capacity(values.len() + 1);
     ends.push(O::default());
@@ -127,8 +127,8 @@ fn offset_bytes<'a, O: TryFrom<usize> + Default>(
         bytes.extend_from_slice(b);
     }
     Ok(C::Binary {
-        offsets: offsets(Values::Owned(ends)),
-        values: Values::Owned(bytes),
+        offsets: offsets(IrBuf::from_vec(ends)),
+        values: IrBuf::from_vec(bytes),
     })
 }
 
@@ -148,17 +148,17 @@ fn view_bytes<'a>(
         }
         let len = i32::try_from(b.len()).map_err(|_| size_error())? as usize;
         if bytes.len() > i32::MAX as usize - len {
-            buffers.push(Values::Owned(std::mem::take(&mut bytes)));
+            buffers.push(IrBuf::from_vec(std::mem::take(&mut bytes)));
         }
         let buffer = u32::try_from(buffers.len()).map_err(|_| size_error())?;
         views.push(view_of(b, buffer, bytes.len() as u32));
         bytes.extend_from_slice(b);
     }
     if !bytes.is_empty() {
-        buffers.push(Values::Owned(bytes));
+        buffers.push(IrBuf::from_vec(bytes));
     }
     Ok(C::View {
-        views: Values::Owned(views),
+        views: IrBuf::from_vec(views),
         buffers,
     })
 }
@@ -184,13 +184,13 @@ mod tests {
         let C::Int32(lanes) = narrow.data() else {
             panic!("decimal32 storage")
         };
-        assert_eq!(lanes.as_slice().unwrap(), [0, 0, -5]);
+        assert_eq!(lanes.as_slice(), [0, 0, -5]);
         assert_eq!(narrow.nulls().unwrap().null_count(), 2);
         let wide = stat_column(&values, &T::Decimal256(76, 2), PhysicalType::BYTE_ARRAY).unwrap();
         let C::Int256(lanes) = wide.data() else {
             panic!("decimal256 storage")
         };
-        assert_eq!(lanes.as_slice().unwrap()[0], huge);
+        assert_eq!(lanes.as_slice()[0], huge);
         assert_eq!(wide.nulls().unwrap().null_count(), 1);
     }
 
@@ -213,11 +213,11 @@ mod tests {
             );
             match col.data() {
                 C::Binary { offsets, values } => {
-                    assert_eq!(offsets.get(2).unwrap(), Some(1));
+                    assert_eq!(offsets.get(2), Some(1));
                     assert_eq!(&values.bytes()[1..], long);
                 }
                 C::View { views, buffers } => {
-                    assert_eq!(views.as_slice().unwrap()[2], view_of(long, 0, 0));
+                    assert_eq!(views.as_slice()[2], view_of(long, 0, 0));
                     assert_eq!(buffers[0].bytes(), long);
                 }
                 _ => panic!("UTF8 bounds storage"),

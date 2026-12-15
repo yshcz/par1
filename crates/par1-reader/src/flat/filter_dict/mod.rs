@@ -192,7 +192,7 @@ impl FlatLeaf {
             let state = DictFilterState {
                 body: keep_body.then_some(body),
                 len: dict_len,
-                array: Some(array.into_shared()),
+                array: Some(array),
                 array_bytes,
                 body_bytes,
                 cache: HashMap::new(),
@@ -291,7 +291,7 @@ impl FlatLeaf {
                     return Ok(None);
                 };
                 let (array_bytes, shares_body) = retained_dictionary_bytes(&array, body_ref);
-                (array.into_shared(), array_bytes, shares_body)
+                (array, array_bytes, shares_body)
             };
             let eval_state = self.dictionary.filter.as_mut().expect("checked");
             let new_body_bytes = if eval_state.body.is_some() && !shares_body {
@@ -892,7 +892,7 @@ impl FlatLeaf {
             debug_assert_eq!(len, mask.count_set());
             let array = self.values.finish_ir(len, nulls)?;
             return Ok(FilterStep::Selected {
-                values: array,
+                values: Box::new(array),
                 mask,
             });
         }

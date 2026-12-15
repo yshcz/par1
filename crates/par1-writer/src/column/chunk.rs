@@ -5,17 +5,17 @@
 //! [`ColumnEncoder`](crate::ColumnEncoder).
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::buffer::SharedBuffer;
+use par1_ir::buffer::IrBuf;
 
 use super::store::{ChunkParts, Span};
 use crate::file::ColumnCloseResult;
 
-/// A slice of an [`EncodedChunk`], keeping zero-copy [`SharedBuffer`] ownership
+/// A slice of an [`EncodedChunk`], keeping zero-copy [`IrBuf`] ownership
 /// for referred uncompressed pages so async sinks avoid extra copies while
 /// callers still recycle the chunk.
 pub(crate) enum ChunkSlice<'a> {
     Borrowed(&'a [u8]),
-    Shared(&'a SharedBuffer),
+    Shared(&'a IrBuf<u8>),
 }
 
 /// An encoded column chunk produced by
@@ -109,7 +109,7 @@ impl EncodedChunk {
         (self.dictionary, self.pages)
     }
 
-    /// Chunk segments in file order, exposing referred [`SharedBuffer`]s directly
+    /// Chunk segments in file order, exposing referred [`IrBuf`]s directly
     /// so async writers can convert them to [`bytes::Bytes`] without copying.
     pub(crate) fn async_slices(&self) -> impl Iterator<Item = ChunkSlice<'_>> {
         let dictionary = Some(&self.dictionary[self.dictionary_range.clone()])

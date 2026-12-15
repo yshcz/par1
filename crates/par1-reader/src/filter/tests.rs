@@ -7,7 +7,7 @@ use par1_format::types::{
     ConvertedType, GeometryType, IntType, LogicalType, PhysicalType, Repetition,
 };
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{Int256, IrData as C, Offsets, Scalar, Values};
+use par1_ir::column::{Int256, IrBuf, IrData as C, Offsets, Scalar};
 use par1_ir::schema::{FieldMatching, IrField, IrSchema, IrType, TimeUnit};
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls};
 
@@ -72,12 +72,12 @@ fn bools(buf: &Bitmap) -> Vec<bool> {
     (0..mask.len()).map(|i| mask.is_valid(i)).collect()
 }
 
-fn lanes<T: Scalar + Default>(values: &[Option<T>], data: impl FnOnce(Values<T>) -> C) -> IrColumn {
+fn lanes<T: Scalar + Default>(values: &[Option<T>], data: impl FnOnce(IrBuf<T>) -> C) -> IrColumn {
     let validity = values
         .iter()
         .any(Option::is_none)
         .then(|| IrNulls::from_valid_bits(bits(values.iter().map(Option::is_some))));
-    let slots = Values::Owned(values.iter().map(|v| v.unwrap_or_default()).collect());
+    let slots = IrBuf::from_vec(values.iter().map(|v| v.unwrap_or_default()).collect());
     IrColumn::new(data(slots), 0, values.len(), validity).unwrap()
 }
 
@@ -94,8 +94,8 @@ fn strings(values: &[Option<&str>]) -> IrColumn {
         .then(|| IrNulls::from_valid_bits(bits(values.iter().map(Option::is_some))));
     IrColumn::new(
         C::Binary {
-            offsets: Offsets::I32(Values::Owned(offsets)),
-            values: Values::Owned(bytes),
+            offsets: Offsets::I32(IrBuf::from_vec(offsets)),
+            values: IrBuf::from_vec(bytes),
         },
         0,
         values.len(),
@@ -394,7 +394,7 @@ fn float_sql_semantics_f16_f32_f64() {
     // Exhaustive Float16 Range check against ALL 65,536 f16 bit patterns!
     let all_f16: Vec<F16> = (0u16..=u16::MAX).map(F16::from_bits).collect();
     let all_f16_arr = IrColumn::new(
-        C::UInt16(Values::Owned((0u16..=u16::MAX).collect())),
+        C::UInt16(IrBuf::from_vec((0u16..=u16::MAX).collect())),
         0,
         65536,
         None,
@@ -1069,7 +1069,7 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
     let C::Int32(values) = leaf.column.data() else {
         panic!("expected INT32")
     };
-    assert_eq!(values.as_slice().unwrap()[1], 0);
+    assert_eq!(values.as_slice()[1], 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1203,7 +1203,7 @@ fn int32_pass(column: &IrColumn, passes: impl Fn(i32) -> bool) -> Result<Bitmap>
     let C::Int32(values) = column.data() else {
         panic!("expected INT32")
     };
-    let values = values.as_slice()?;
+    let values = values.as_slice();
     let validity = column.nulls().map(IrNulls::mask);
     Ok(bits((0..column.len()).map(|i| {
         validity.is_none_or(|mask| mask.is_valid(i)) && passes(values[column.offset() + i])
@@ -1316,7 +1316,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     );
 
     // The core overrides callback pass bits at logical nulls and checks length.
-    let x = lanes(&[Some(2), Some(99), None, Some(4)], C::Int32).into_shared();
+    let x = lanes(&[Some(2), Some(99), None, Some(4)], C::Int32);
     let ancestor_x = bits([true, true, true, false]);
     for (allow_null, expected) in [
         (false, [true, false, false, false]),
@@ -1356,7 +1356,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
 
     let batch = IrBatch::new(
         Arc::new(IrSchema::new(vec![IrField::new("x", IrType::Int32, true)])),
-        vec![x.clone_shared().unwrap()],
+        vec![x.clone()],
         4,
     )
     .unwrap();
@@ -1429,12 +1429,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         ..
     } = &compiled.filters()[0]
     {
-        let batch = IrBatch::new(
-            Arc::clone(projection.schema()),
-            vec![x.clone_shared().unwrap()],
-            4,
-        )
-        .unwrap();
+        let batch = IrBatch::new(Arc::clone(projection.schema()), vec![x.clone()], 4).unwrap();
         assert_eq!(
             bools(&run_batch_filter(&batch, evaluator.as_ref()).unwrap()),
             vec![false, true, false, true]

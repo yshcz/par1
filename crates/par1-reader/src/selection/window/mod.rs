@@ -14,7 +14,7 @@ use par1_ir::Mask;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 #[cfg(any(test, not(target_endian = "little")))]
-use par1_ir::column::Values;
+use par1_ir::column::IrBuf;
 
 pub(crate) use cursor::OwnedSelectionCursor;
 pub(crate) use mask_slice::{MaskSlice, MaskSliceRuns};
@@ -627,7 +627,7 @@ impl WindowSelection {
                 bytes
             }
         };
-        Bitmap::new_trusted(Values::Owned(bytes), 0, self.len(), self.selected_count())
+        Bitmap::new_trusted(IrBuf::from_vec(bytes), 0, self.len(), self.selected_count())
             .expect("window fits its bitmap")
     }
 

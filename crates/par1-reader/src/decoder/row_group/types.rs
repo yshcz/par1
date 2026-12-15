@@ -95,7 +95,6 @@ pub(crate) struct BoundColumn {
     pub(crate) leaves: Vec<BoundLeaf>,
     /// The type of the field in the projected/filter schema.
     pub(crate) ir_type: IrType,
-    pub(crate) share_for_callbacks: bool,
     /// The tree of a nested field; `None` for a flat column.
     pub(crate) nested: Option<Arc<NestedField>>,
     /// Whether this column is used for filtering, output, or both.
@@ -109,7 +108,6 @@ impl BoundColumn {
         Self {
             leaves: vec![BoundLeaf { leaf, descriptor }],
             ir_type,
-            share_for_callbacks: false,
             nested: None,
             usage: ColumnUsage::OUTPUT,
         }

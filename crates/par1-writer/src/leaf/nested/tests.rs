@@ -12,17 +12,11 @@ pub(super) fn ints(
     len: usize,
     nulls: Option<IrNulls>,
 ) -> IrColumn {
-    IrColumn::new(
-        C::Int32(Values::Owned(values).into_shared()),
-        offset,
-        len,
-        nulls,
-    )
-    .unwrap()
+    IrColumn::new(C::Int32(IrBuf::from_vec(values)), offset, len, nulls).unwrap()
 }
 
 pub(super) fn bits(byte: u8, offset: usize, len: usize) -> IrNulls {
-    IrNulls::new(Values::Owned(vec![byte]), offset, len, None).unwrap()
+    IrNulls::new(IrBuf::from_vec(vec![byte]), offset, len, None).unwrap()
 }
 
 pub(super) fn fixed(
@@ -52,7 +46,7 @@ pub(super) fn list(
 ) -> IrColumn {
     IrColumn::new(
         C::List {
-            offsets: Offsets::I32(Values::Owned(offsets).into_shared()),
+            offsets: Offsets::I32(IrBuf::from_vec(offsets)),
             sizes: None,
             child: Box::new(child),
         },
@@ -66,9 +60,10 @@ pub(super) fn list(
 #[test]
 fn physical_mapping_composes_sliced_lists_structs_and_fixed_lists() {
     let payload = ints((0..15).collect(), 1, 14, None);
-    let C::Int32(Values::Shared(original)) = payload.data() else {
+    let C::Int32(original) = payload.data() else {
         panic!("shared input")
     };
+    let original = original.as_byte_buf();
     let item = IrField::new("element", D::Int32, false);
     let fixed_ty = D::FixedSizeList(Box::new(item.clone()), 2);
     let list_ty = D::List(Box::new(item));
@@ -78,7 +73,7 @@ fn physical_mapping_composes_sliced_lists_structs_and_fixed_lists() {
         false,
     );
     let column = IrColumn::new(
-        C::Struct(vec![fixed(payload.clone_shared().unwrap(), 1, 5, None)]),
+        C::Struct(vec![fixed(payload.clone(), 1, 5, None)]),
         1,
         2,
         None,
@@ -89,20 +84,14 @@ fn physical_mapping_composes_sliced_lists_structs_and_fixed_lists() {
         D::List(Box::new(IrField::new("element", fixed_ty, false))),
         false,
     );
-    let child = fixed(payload.clone_shared().unwrap(), 1, 4, None);
+    let child = fixed(payload.clone(), 1, 4, None);
     let lists = list(child, vec![0, 1, 3, 4], 1, 2, None);
     let f = IrField::new(
         "f",
         D::FixedSizeList(Box::new(IrField::new("element", list_ty, false)), 2),
         false,
     );
-    let child = list(
-        payload.clone_shared().unwrap(),
-        vec![0, 1, 2, 3, 5, 5, 6, 8],
-        1,
-        6,
-        None,
-    );
+    let child = list(payload.clone(), vec![0, 1, 2, 3, 5, 5, 6, 8], 1, 6, None);
     let fixed_lists = fixed(child, 1, 2, None);
 
     for (column, field, ends, offset) in [
@@ -116,9 +105,10 @@ fn physical_mapping_composes_sliced_lists_structs_and_fixed_lists() {
         let levels = leaf.levels().unwrap();
         assert_eq!([levels.slot(0), levels.slot(1), levels.slot(2)], ends);
         assert_eq!(leaf.array().offset(), offset);
-        let C::Int32(Values::Shared(backing)) = leaf.array().data() else {
+        let C::Int32(backing) = leaf.array().data() else {
             panic!("shared output")
         };
+        let backing = backing.as_byte_buf();
         assert_eq!(backing.alloc_id(), original.alloc_id());
         assert_eq!(backing.bytes().as_ptr(), original.bytes().as_ptr());
     }
@@ -164,8 +154,8 @@ fn nulls_on_required_children_must_be_hidden_by_a_parent() {
 fn overlapping_and_empty_list_views_keep_wire_order() {
     let column = IrColumn::new(
         C::List {
-            offsets: Offsets::I32(Values::Owned(vec![1, 0, 1])),
-            sizes: Some(Offsets::I32(Values::Owned(vec![2, 2, 0]))),
+            offsets: Offsets::I32(IrBuf::from_vec(vec![1, 0, 1])),
+            sizes: Some(Offsets::I32(IrBuf::from_vec(vec![2, 2, 0]))),
             child: Box::new(ints(vec![10, 20, 30], 0, 3, None)),
         },
         0,
@@ -192,7 +182,7 @@ fn overlapping_and_empty_list_views_keep_wire_order() {
     let C::UInt32(keys) = keys.data() else {
         panic!("projected view indices")
     };
-    assert_eq!(keys.as_slice().unwrap(), &[1, 2, 0, 1]);
+    assert_eq!(keys.as_slice(), &[1, 2, 0, 1]);
 }
 
 fn nested_file(ty: D, column: IrColumn, dictionary: bool) -> Bytes {
@@ -219,20 +209,20 @@ fn nested_non_integer_masks_exclude_hidden_values() {
         (
             D::Utf8,
             C::Binary {
-                offsets: Offsets::I32(Values::Owned(vec![0, 1, 2, 3])),
-                values: Values::Owned(b"zab".to_vec()),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 1, 2, 3])),
+                values: IrBuf::from_vec(b"zab".to_vec()),
             },
             b'a',
         ),
         (
             D::Utf8View,
             C::View {
-                views: Values::Owned(vec![inline(b'z'), inline(b'a'), inline(b'b')]),
+                views: IrBuf::from_vec(vec![inline(b'z'), inline(b'a'), inline(b'b')]),
                 buffers: vec![],
             },
             b'a',
         ),
-        (D::Boolean, C::Boolean(Values::Owned(vec![0b101])), 0),
+        (D::Boolean, C::Boolean(IrBuf::from_vec(vec![0b101])), 0),
     ] {
         let leaf = IrColumn::new(data, 0, 3, Some(bits(0b011, 0, 3))).unwrap();
         let nested = IrColumn::new(C::Struct(vec![leaf]), 0, 3, Some(bits(0b110, 0, 3))).unwrap();
@@ -261,13 +251,7 @@ fn nested_non_integer_masks_exclude_hidden_values() {
 #[test]
 fn hidden_out_of_range_dictionary_key_preserves_dictionary_identity() {
     let values = Arc::new(ints(vec![9, i32::MAX], 0, 2, None));
-    let keys = IrColumn::new(
-        C::UInt32(Values::Owned(vec![u32::MAX, 0]).into_shared()),
-        0,
-        2,
-        None,
-    )
-    .unwrap();
+    let keys = IrColumn::new(C::UInt32(IrBuf::from_vec(vec![u32::MAX, 0])), 0, 2, None).unwrap();
     let dict = IrColumn::new(
         C::Dictionary {
             keys: Box::new(keys),
@@ -368,7 +352,7 @@ fn hidden_values_do_not_reach_dictionary_statistics_or_bloom() {
             ),
             4 => IrColumn::new(
                 C::List {
-                    offsets: Offsets::I64(Values::Owned(vec![0, 2, 4])),
+                    offsets: Offsets::I64(IrBuf::from_vec(vec![0, 2, 4])),
                     sizes: None,
                     child: Box::new(ints(vec![hidden, hidden, 9, 11], 0, 4, None)),
                 },

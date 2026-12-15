@@ -8,8 +8,8 @@ use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
 use arrow_schema as arrow;
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::buffer::{AllocId, BufferOwner, SharedBuffer};
-use par1_ir::column::{IrData as C, Offsets, Values};
+use par1_ir::buffer::{AllocId, BufOwner, IrBuf};
+use par1_ir::column::{IrData as C, Offsets};
 use par1_ir::schema::IrSchema;
 
 use crate::arrow_to_ir::schema_from_arrow;
@@ -17,7 +17,7 @@ use par1_ir::{IrBatch, IrColumn, IrNulls};
 
 struct ArrowBufferOwner(Buffer, Arc<AllocId>);
 
-impl BufferOwner for ArrowBufferOwner {
+impl BufOwner for ArrowBufferOwner {
     fn bytes(&self) -> &[u8] {
         self.0.as_slice()
     }
@@ -77,7 +77,7 @@ impl InputAdapter {
         self.convert(&array.to_data())
     }
 
-    fn buffer(&mut self, buffer: &Buffer) -> Result<SharedBuffer> {
+    fn buffer(&mut self, buffer: &Buffer) -> Result<IrBuf<u8>> {
         let id = if buffer.is_empty() {
             Arc::new(AllocId::fresh())
         } else {
@@ -96,7 +96,7 @@ impl InputAdapter {
             }
         };
         let owner = ArrowBufferOwner(buffer.clone(), id);
-        Ok(SharedBuffer::from_owner(
+        Ok(IrBuf::from_owner_range(
             buffer.as_ptr(),
             buffer.len(),
             *owner.1,
@@ -104,19 +104,24 @@ impl InputAdapter {
         )?)
     }
 
-    fn values<T>(&mut self, data: &ArrayData, index: usize) -> Result<Values<T>> {
-        data.buffers()
+    fn values<T: par1_ir::column::Scalar>(
+        &mut self,
+        data: &ArrayData,
+        index: usize,
+    ) -> Result<IrBuf<T>> {
+        let buffer = data
+            .buffers()
             .get(index)
             .ok_or_else(layout_error)
-            .and_then(|b| self.buffer(b))
-            .map(Values::Shared)
+            .and_then(|b| self.buffer(b))?;
+        Ok(buffer.try_cast()?)
     }
 
     fn nulls(&mut self, data: &ArrayData) -> Result<Option<IrNulls>> {
         data.nulls()
             .filter(|n| n.null_count() != 0)
             .map(|n| {
-                let bits = Values::Shared(self.buffer(n.buffer())?);
+                let bits = self.buffer(n.buffer())?;
                 Ok(IrNulls::new(
                     bits,
                     n.offset(),
@@ -195,7 +200,7 @@ impl InputAdapter {
                     .buffers()
                     .iter()
                     .skip(1)
-                    .map(|b| self.buffer(b).map(Values::Shared))
+                    .map(|b| self.buffer(b))
                     .collect::<Result<_>>()?,
             },
             A::FixedSizeBinary(width) => C::FixedSizeBinary {
@@ -275,7 +280,7 @@ mod tests {
         let C::View { views, buffers } = column.data() else {
             panic!("expected byte views")
         };
-        assert_eq!(views.as_slice().unwrap().as_ptr(), view_ptr);
+        assert_eq!(views.as_slice().as_ptr(), view_ptr);
         assert_eq!(buffers[0].bytes().as_ptr(), data_ptr);
         assert_eq!(buffers[0].bytes(), b"a long string stored outside the view");
     }

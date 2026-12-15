@@ -10,7 +10,7 @@
 //! with too. The arrays are valid for the checked constructors.
 
 use par1_ir::bit::BitChunks;
-use par1_ir::column::{IrColumn, IrData as C, IrNulls, Values};
+use par1_ir::column::{IrBuf, IrColumn, IrData as C, IrNulls};
 use par1_ir::schema::{IrField, IrType};
 
 use crate::gather::{Span, gather, null_count, offsets32, offsets64};
@@ -165,7 +165,7 @@ fn at_least(x: &[u8], cap: u8) -> bool {
 /// The validity of `bits` (of `len` slots), `None` without a null.
 fn nulls(bits: BitBufferBuilder) -> Option<IrNulls> {
     let (bytes, len) = bits.finish();
-    Some(IrNulls::new(Values::Owned(bytes), 0, len, None).expect("bitmap covers its slots"))
+    Some(IrNulls::new(IrBuf::from_vec(bytes), 0, len, None).expect("bitmap covers its slots"))
         .filter(|n| n.null_count() > 0)
 }
 
@@ -555,7 +555,6 @@ fn fixed_size_list(
         )));
     }
     lists.checked_mul(size_len).ok_or_else(|| misaligned(0))?;
-    let values = values.into_shared();
     let mut spans: Vec<Span<'_>> = Vec::new();
     for w in offsets.windows(2) {
         let (start, end) = (w[0] as usize, w[1] as usize);

@@ -10,7 +10,7 @@ use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrData as C, Offsets, Values};
+use par1_ir::column::{IrBuf, IrData as C, Offsets};
 use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::bitpack::{low_bits, unpack_max_in_stream};
@@ -127,11 +127,8 @@ pub(crate) struct DictFilterState {
 }
 
 pub(crate) fn retained_dictionary_bytes(column: &IrColumn, body: &PageBuffer) -> (usize, bool) {
-    fn capacity<T>(values: &Values<T>) -> usize {
-        match values {
-            Values::Owned(v) => v.capacity() * size_of::<T>(),
-            Values::Shared(v) => v.allocation_size(),
-        }
+    fn capacity<T: par1_ir::column::Scalar>(values: &IrBuf<T>) -> usize {
+        values.allocation_size()
     }
     let mut shares_body = false;
     let bytes = match column.data() {
@@ -158,7 +155,7 @@ pub(crate) fn retained_dictionary_bytes(column: &IrColumn, body: &PageBuffer) ->
                 }
         }
         C::View { views, buffers } => {
-            let mut bytes = capacity(views) + buffers.capacity() * size_of::<Values<u8>>();
+            let mut bytes = capacity(views) + buffers.capacity() * size_of::<IrBuf<u8>>();
             for v in buffers {
                 let data = v.bytes();
                 if !data.is_empty() && data.as_ptr() == body.as_ptr() && data.len() == body.len() {

@@ -17,7 +17,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::PhysicalType;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrData, Values};
+use par1_ir::column::{IrBuf, IrData};
 use par1_ir::schema::{IrField, IrType};
 use par1_ir::{IrColumn, IrNulls};
 
@@ -42,7 +42,7 @@ fn counts_column(counts: Vec<Option<u64>>) -> Result<IrColumn> {
     }
     let nulls = (set != len).then(|| IrNulls::from_valid_bits(bits.finish_bitmap()));
     Ok(IrColumn::new(
-        IrData::UInt64(Values::Owned(slots)),
+        IrData::UInt64(IrBuf::from_vec(slots)),
         0,
         len,
         nulls,

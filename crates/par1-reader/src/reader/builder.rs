@@ -285,11 +285,6 @@ impl DecoderBuilder {
                 FilterProg::Column { target, .. } | FilterProg::Dynamic { target, .. } => {
                     let binding =
                         self.bind_single_leaf(target.leaf, mapping, &mut columns, &mut col_fields)?;
-                    if matches!(prog, FilterProg::Column { .. })
-                        && let FilterBinding::Single { col_idx, .. } = &binding
-                    {
-                        columns[*col_idx].share_for_callbacks = true;
-                    }
                     bindings.push(binding);
                 }
                 FilterProg::Batch {
@@ -316,7 +311,6 @@ impl DecoderBuilder {
                                 idx
                             }
                         };
-                        columns[col_idx].share_for_callbacks = true;
                         col_indices.push(col_idx);
                     }
                     bindings.push(FilterBinding::Batch {
@@ -473,7 +467,6 @@ impl DecoderBuilder {
         Ok(BoundColumn {
             leaves: bound_leaves,
             ir_type: field.data_type().clone(),
-            share_for_callbacks: false,
             nested: Some(Arc::new(nested)),
             usage,
         })

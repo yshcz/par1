@@ -3,8 +3,8 @@
 use super::input::{dictionary_values, invalid, validity, window};
 use super::mask_window;
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::{IrData, Offsets, Values};
+use par1_ir::buffer::IrBuf;
+use par1_ir::column::{IrData, Offsets};
 use par1_ir::mask::valid_runs;
 use par1_ir::schema::IrType;
 use par1_ir::{IrColumn, Mask};
@@ -60,26 +60,16 @@ pub(crate) fn downcast_keyed(array: &IrColumn) -> Result<KeyedInput<'_>> {
     })
 }
 
-fn shared<T>(values: &Values<T>) -> Option<&SharedBuffer> {
-    match values {
-        Values::Shared(buffer) => Some(buffer),
-        Values::Owned(_) => None,
-    }
-}
-
 #[inline(never)]
-fn visit_buffers<'a>(
-    column: &'a IrColumn,
-    visit: &mut dyn FnMut(&'a SharedBuffer) -> bool,
-) -> bool {
+fn visit_buffers(column: &IrColumn, visit: &mut dyn FnMut(IrBuf<u8>) -> bool) -> bool {
     if let Some(nulls) = column.nulls()
-        && !shared(nulls.bits()).is_some_and(&mut *visit)
+        && !visit(nulls.bits().as_byte_buf())
     {
         return false;
     }
     macro_rules! one {
         ($v:expr) => {
-            shared($v).is_some_and(&mut *visit)
+            visit($v.as_byte_buf())
         };
     }
     match column.data() {
@@ -116,7 +106,7 @@ fn visit_buffers<'a>(
 #[derive(Debug, Default)]
 pub(crate) struct Cached {
     window: Option<Window>,
-    buffers: Vec<SharedBuffer>,
+    buffers: Vec<IrBuf<u8>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -173,7 +163,7 @@ impl Cached {
         if !same {
             self.clear();
             if visit_buffers(values, &mut |buffer| {
-                self.buffers.push(buffer.clone());
+                self.buffers.push(buffer);
                 true
             }) {
                 self.window = Some(window);

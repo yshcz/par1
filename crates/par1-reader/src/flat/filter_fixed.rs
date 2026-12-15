@@ -16,7 +16,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::{Encoding, PhysicalType};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrColumn, IrData, IrNulls, Scalar, Values as Storage};
+use par1_ir::column::{IrBuf, IrColumn, IrData, IrNulls, Scalar};
 use par1_ir::schema::{IrType, TimeUnit};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::filter::{
@@ -150,7 +150,7 @@ macro_rules! impl_native_spec {
             fn wrap_column(values: Vec<$t>, nulls: Option<IrNulls>) -> Result<IrColumn> {
                 let len = values.len();
                 Ok(IrColumn::new(
-                    IrData::$col_variant(Storage::Owned(values)),
+                    IrData::$col_variant(IrBuf::from_vec(values)),
                     0,
                     len,
                     nulls,
@@ -194,7 +194,7 @@ macro_rules! impl_narrow_spec {
             fn wrap_column(values: Vec<$t>, nulls: Option<IrNulls>) -> Result<IrColumn> {
                 let len = values.len();
                 Ok(IrColumn::new(
-                    IrData::$col_variant(Storage::Owned(values)),
+                    IrData::$col_variant(IrBuf::from_vec(values)),
                     0,
                     len,
                     nulls,
@@ -932,7 +932,10 @@ impl FlatLeaf {
             let mask = out.finish_bitmap();
             if select {
                 let values = eval.finish_empty()?;
-                return Ok(FilterStep::Selected { mask, values });
+                return Ok(FilterStep::Selected {
+                    mask,
+                    values: Box::new(values),
+                });
             }
             return Ok(FilterStep::Consumed(mask));
         }
@@ -1044,7 +1047,10 @@ impl FlatLeaf {
         debug_assert_eq!(mask.len(), done);
         if select {
             let values = eval.finish_selected(mask.count_set())?;
-            Ok(FilterStep::Selected { mask, values })
+            Ok(FilterStep::Selected {
+                mask,
+                values: Box::new(values),
+            })
         } else {
             Ok(FilterStep::Consumed(mask))
         }
@@ -1071,7 +1077,7 @@ mod tests {
     fn unwrap_fixed_step(step: FilterStep) -> (Bitmap, Option<IrColumn>) {
         match step {
             FilterStep::Consumed(mask) => (mask, None),
-            FilterStep::Selected { mask, values } => (mask, Some(values)),
+            FilterStep::Selected { mask, values } => (mask, Some(*values)),
             _ => panic!("expected Consumed or Selected"),
         }
     }
@@ -1300,7 +1306,7 @@ mod tests {
                                 let IrData::Int16(vals) = col.data() else {
                                     panic!("expected Int16");
                                 };
-                                let slice = vals.as_slice().unwrap();
+                                let slice = vals.as_slice();
                                 for (idx, &exp) in exp_vals.iter().enumerate() {
                                     let is_valid =
                                         col.nulls().is_none_or(|n| n.mask().is_valid(idx));
@@ -1365,13 +1371,7 @@ mod tests {
             .map(f64::to_bits)
             .collect();
         assert_eq!(mask.count_set(), exp.len());
-        let got: Vec<u64> = vals
-            .as_slice()
-            .unwrap()
-            .iter()
-            .copied()
-            .map(f64::to_bits)
-            .collect();
+        let got: Vec<u64> = vals.as_slice().iter().copied().map(f64::to_bits).collect();
         assert_eq!(got, exp);
     }
 
@@ -1439,7 +1439,7 @@ mod tests {
                     panic!("expected Int32");
                 };
                 let exp: Vec<i32> = (10..=40).step_by(2).map(|i| i * 10).collect();
-                assert_eq!(vals.as_slice().unwrap(), exp.as_slice());
+                assert_eq!(vals.as_slice(), exp.as_slice());
             }
         }
     }

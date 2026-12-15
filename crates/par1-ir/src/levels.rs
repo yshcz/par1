@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use crate::column::{Offsets, Values};
+use crate::column::{IrBuf, Offsets};
 use crate::error::{IrError, Result};
 
 /// Largest supported level; the next value is reserved for intermediate work.
@@ -21,7 +21,7 @@ pub enum Layer {
 impl Layer {
     fn try_map(&self, slot: usize) -> Result<usize> {
         match self {
-            Self::List(offsets) => offsets.get(slot)?,
+            Self::List(offsets) => offsets.get(slot),
             Self::Fixed(size) => slot.checked_mul(*size),
         }
         .ok_or_else(|| IrError::invalid("list slot does not have a child offset"))
@@ -52,9 +52,9 @@ pub struct Levels {
     row_index: OnceLock<Vec<usize>>,
 }
 
-fn monotone<T: crate::column::Scalar + Ord + Default>(values: &Values<T>) -> Result<bool> {
-    let values = values.as_slice()?;
-    Ok(values.first().is_some_and(|v| *v >= T::default()) && values.is_sorted())
+fn monotone<T: crate::column::Scalar + Ord + Default>(values: &IrBuf<T>) -> bool {
+    let values = values.as_slice();
+    values.first().is_some_and(|v| *v >= T::default()) && values.is_sorted()
 }
 
 impl Levels {
@@ -94,8 +94,8 @@ impl Levels {
         for layer in &layers {
             let ordered = match layer {
                 Layer::List(offsets) => match offsets.as_ref() {
-                    Offsets::I32(values) => monotone(values)?,
-                    Offsets::I64(values) => monotone(values)?,
+                    Offsets::I32(values) => monotone(values),
+                    Offsets::I64(values) => monotone(values),
                 },
                 Layer::Fixed(_) => true,
             };
@@ -352,7 +352,7 @@ mod tests {
     fn row_indexes_and_leaf_offsets_are_independent() {
         let rows = 600;
         let rep: Vec<_> = [0, 1].into_iter().cycle().take(2 * rows).collect();
-        let offsets = Offsets::I32(Values::Owned(
+        let offsets = Offsets::I32(IrBuf::from_vec(
             (0..=rows).map(|row| 10 + 2 * row as i32).collect(),
         ));
         let levels = Levels::new(
@@ -382,7 +382,7 @@ mod tests {
                 2,
                 1,
                 3,
-                vec![Layer::List(Arc::new(Offsets::I32(Values::Owned(vec![
+                vec![Layer::List(Arc::new(Offsets::I32(IrBuf::from_vec(vec![
                     2, 2, 4, 5,
                 ]))))],
                 2,
@@ -402,14 +402,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "valid planner levels and slot mapping")]
     fn debug_unchecked_levels_still_check_offsets() {
-        let offsets = Layer::List(Arc::new(Offsets::I32(Values::Owned(vec![0, 2, 1]))));
+        let offsets = Layer::List(Arc::new(Offsets::I32(IrBuf::from_vec(vec![0, 2, 1]))));
         // SAFETY: intentionally malformed under debug assertions to verify the debug check fires.
         let _ = unsafe { Levels::new_unchecked(vec![1; 2], None, 1, 0, 2, vec![offsets], 0) };
     }
 
     #[test]
     fn malformed_levels_and_offsets_are_rejected() {
-        let offsets = Layer::List(Arc::new(Offsets::I32(Values::Owned(vec![0, 2, 1]))));
+        let offsets = Layer::List(Arc::new(Offsets::I32(IrBuf::from_vec(vec![0, 2, 1]))));
         assert!(Levels::new(vec![1; 2], None, 1, 0, 2, vec![offsets], 0).is_err());
         assert!(Levels::new(vec![1; 2], Some(Arc::new(vec![1, 0])), 1, 1, 1, vec![], 0).is_err());
     }

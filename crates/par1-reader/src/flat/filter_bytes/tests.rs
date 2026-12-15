@@ -28,7 +28,7 @@ impl FlatLeaf {
     ) -> Result<Option<(Bitmap, Option<IrColumn>)>> {
         match self.filter_bytes_rows(sel, pred, null_allowed, utf8, mode)? {
             FilterStep::Consumed(mask) => Ok(Some((mask, None))),
-            FilterStep::Selected { mask, values } => Ok(Some((mask, Some(values)))),
+            FilterStep::Selected { mask, values } => Ok(Some((mask, Some(*values)))),
             FilterStep::Fallback => Ok(None),
             FilterStep::Peeked(_) => unreachable!("PLAIN bytes never peeks"),
         }
@@ -316,7 +316,6 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         };
         views
             .as_slice()
-            .unwrap()
             .iter()
             .map(|&v| {
                 let len = v as u32 as usize;
@@ -670,7 +669,6 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         let mask = col.nulls().map(|n| n.mask());
         views
             .as_slice()
-            .unwrap()
             .iter()
             .enumerate()
             .map(|(i, &v)| {

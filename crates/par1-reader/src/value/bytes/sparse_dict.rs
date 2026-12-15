@@ -624,7 +624,7 @@ mod tests {
         let IrData::View { views, buffers } = col.data() else {
             panic!("expected View column");
         };
-        let slice = &views.as_slice().unwrap()[col.offset()..col.offset() + col.len()];
+        let slice = &views.as_slice()[col.offset()..col.offset() + col.len()];
         let nulls = col.nulls().map(|n| n.mask());
         (0..col.len())
             .map(|i| {
@@ -1009,7 +1009,7 @@ mod tests {
             panic!("expected Int32");
         };
         assert_eq!(
-            vals0.as_slice().unwrap(),
+            vals0.as_slice(),
             &[dict_vals[3], dict_vals[17], dict_vals[42], dict_vals[95]]
         );
 
@@ -1021,7 +1021,7 @@ mod tests {
             panic!("expected Int32");
         };
         let expected1: Vec<i32> = (100..600).map(|i| dict_vals[i % 512]).collect();
-        assert_eq!(vals1.as_slice().unwrap(), expected1.as_slice());
+        assert_eq!(vals1.as_slice(), expected1.as_slice());
 
         // 2. NestedLeaf (non-repeated nullable leaf): sparse window selecting
         //    only null rows skips dictionary decompression completely.
@@ -1083,7 +1083,7 @@ mod tests {
         let IrData::Int32(dense_vals) = col_dense.data() else {
             panic!("expected Int32");
         };
-        let dense_slice = dense_vals.as_slice().unwrap();
+        let dense_slice = dense_vals.as_slice();
         for (idx, row) in (5usize..15).enumerate() {
             if row % 2 == 1 {
                 assert_eq!(dense_slice[idx], dict_vals[row / 2]);

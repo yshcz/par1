@@ -9,7 +9,7 @@ use super::{IrLeaf, encoded_nullable, invalid, normalize, null_in_required};
 use par1_format::errors::Result;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrData as C, Offsets, Scalar, Values};
+use par1_ir::column::{IrBuf, IrData as C, Offsets, Scalar};
 use par1_ir::levels::{Layer, Levels, MAX_LEVEL};
 use par1_ir::schema::{IrField, IrType as D};
 use par1_ir::{IrColumn, IrNulls, Mask, Offset};
@@ -92,7 +92,7 @@ impl Frontier {
                 let (combined, lost) = intersect(self.reach(), validity)?;
                 if lost != 0 {
                     self.fill_reached([self.level, REACHED], validity);
-                    self.reach = combined.map(|n| Arc::new(n.into_shared()));
+                    self.reach = combined.map(Arc::new);
                 }
             } else if bitmap_loss(self.reach(), validity) != 0 {
                 return Err(null_in_required(field));
@@ -141,13 +141,13 @@ impl Frontier {
         column: &IrColumn,
         field: &IrField,
         child: &IrColumn,
-        offsets: &Values<O>,
-        wrap: impl FnOnce(Values<O>) -> Offsets,
+        offsets: &IrBuf<O>,
+        wrap: impl FnOnce(IrBuf<O>) -> Offsets,
     ) -> Result<Self> {
         let start = column.offset() + self.start;
         let end = column.offset() + self.end;
         let offsets_window = offsets
-            .as_slice()?
+            .as_slice()
             .get(start..=end)
             .ok_or_else(|| invalid("list offset window"))?;
         let first = offsets_window[0];
@@ -164,17 +164,15 @@ impl Frontier {
             ));
         }
         let layer = if first == O::ZERO {
-            match offsets {
-                Values::Shared(buffer) => {
-                    Values::Shared(buffer.try_slice(start * O::BYTES..(end + 1) * O::BYTES)?)
-                }
-                Values::Owned(_) => Values::Owned(offsets_window.to_vec()),
-            }
+            offsets
+                .as_byte_buf()
+                .try_slice(start * O::BYTES..(end + 1) * O::BYTES)?
+                .try_cast()?
         } else {
             // Only rebase the mapped span; including earlier offsets here
             // makes repeatedly writing slices scan an ever-growing prefix.
             let first = first.as_usize();
-            Values::Owned(
+            IrBuf::from_vec(
                 offsets_window
                     .iter()
                     .map(|o| O::usize_as(o.as_usize() - first))
@@ -317,7 +315,7 @@ impl Frontier {
                 bits.append_n(at(i + 1) - at(i), reached);
             }
             Some(Arc::new(IrNulls::new(
-                Values::Owned(bits.into_vec()).into_shared(),
+                IrBuf::from_vec(bits.into_vec()),
                 0,
                 end - start,
                 Some(end - start - reached),
@@ -363,10 +361,7 @@ impl Frontier {
     fn leaf(mut self, column: &IrColumn, actual: &D, expected: &IrField) -> Result<IrLeaf> {
         let nullable = expected.is_nullable() || encoded_nullable(expected.data_type());
         let max_def = self.deeper(u8::from(nullable))?;
-        let retained = column
-            .clone_shared()
-            .unwrap_or_else(|_| column.clone())
-            .slice(self.start, self.len())?;
+        let retained = column.clone().slice(self.start, self.len())?;
         let retained = if let Some(reach) = &self.reach {
             let effective = match retained
                 .nulls()
@@ -374,7 +369,7 @@ impl Frontier {
                 .filter(|m| m.null_count() != 0)
             {
                 Some(valid) => intersect(Some(reach.mask()), valid)?.0,
-                None => Some(reach.clone_shared()?),
+                None => Some((**reach).clone()),
             };
             let (data, offset, len, _) = retained.into_parts();
             IrColumn::new(data, offset, len, effective)?
@@ -578,7 +573,7 @@ fn intersect(reach: Option<Mask<'_>>, valid: Mask<'_>) -> Result<(Option<IrNulls
     }
     let lost = reach.map_or(len, |m| m.valid_count()) - count;
     let mask = (count != len)
-        .then(|| IrNulls::new(Values::Owned(bits.into_vec()), 0, len, Some(len - count)))
+        .then(|| IrNulls::new(IrBuf::from_vec(bits.into_vec()), 0, len, Some(len - count)))
         .transpose()?;
     Ok((mask, lost))
 }

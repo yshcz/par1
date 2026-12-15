@@ -809,7 +809,7 @@ mod tests {
 
     #[test]
     fn invalid_view_ranges_are_rejected_before_writing() {
-        use par1_ir::column::{IrData, Values};
+        use par1_ir::column::{IrBuf, IrData};
         use par1_ir::schema::{IrField, IrSchema, IrType};
         use par1_ir::{IrBatch, IrColumn};
 
@@ -821,8 +821,8 @@ mod tests {
         let make = |view| {
             let column = IrColumn::new(
                 IrData::View {
-                    views: Values::Owned(vec![view]),
-                    buffers: vec![Values::Owned(b"abcdefghijklmn".to_vec())],
+                    views: IrBuf::from_vec(vec![view]),
+                    buffers: vec![IrBuf::from_vec(b"abcdefghijklmn".to_vec())],
                 },
                 0,
                 1,

@@ -12,7 +12,7 @@ fn dictionary_type() -> I {
 }
 
 fn dictionary(values: Arc<IrColumn>) -> IrColumn {
-    let keys = IrColumn::new(C::Int8(Values::Owned(vec![0, 1])), 0, 2, None).unwrap();
+    let keys = IrColumn::new(C::Int8(IrBuf::from_vec(vec![0, 1])), 0, 2, None).unwrap();
     IrColumn::new(
         C::Dictionary {
             keys: Box::new(keys),
@@ -27,9 +27,13 @@ fn dictionary(values: Arc<IrColumn>) -> IrColumn {
 
 fn values(start: i32) -> Arc<IrColumn> {
     Arc::new(
-        IrColumn::new(C::Int32(Values::Owned(vec![start, start + 1])), 0, 2, None)
-            .unwrap()
-            .into_shared(),
+        IrColumn::new(
+            C::Int32(IrBuf::from_vec(vec![start, start + 1])),
+            0,
+            2,
+            None,
+        )
+        .unwrap(),
     )
 }
 
@@ -63,7 +67,7 @@ fn flat_and_nested_dictionaries_keep_identity_until_replaced() {
         let child = IrColumn::new(C::Struct(vec![dictionary(nested)]), 0, 2, None).unwrap();
         let list = IrColumn::new(
             C::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 1, 2])),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 1, 2])),
                 sizes: None,
                 child: Box::new(child),
             },
@@ -125,7 +129,7 @@ fn an_outer_dictionary_hit_skips_its_descendant_slots() {
     let mut cache = DictionaryCache::default();
     let scalar = values(1);
     let sibling = values(3);
-    let outer = Arc::new(dictionary(Arc::clone(&scalar)).into_shared());
+    let outer = Arc::new(dictionary(Arc::clone(&scalar)));
     let ty = crate::convert::type_to_arrow(&dictionary_type()).unwrap();
     let mut pass = |outer: &Arc<IrColumn>| {
         cache.begin();
@@ -142,7 +146,7 @@ fn an_outer_dictionary_hit_skips_its_descendant_slots() {
     assert!(Arc::ptr_eq(&first, &hit));
     assert!(Arc::ptr_eq(&later, &later_hit));
 
-    let replacement = Arc::new(dictionary(scalar).into_shared());
+    let replacement = Arc::new(dictionary(scalar));
     let (changed, later_hit) = pass(&replacement);
     assert!(!Arc::ptr_eq(&first, &changed));
     assert!(Arc::ptr_eq(
@@ -156,7 +160,7 @@ fn an_outer_dictionary_hit_skips_its_descendant_slots() {
 fn bitmap_round_trip_shares_storage_and_sliced_bit_offset() {
     let values = vec![0b1011_0101, 0b0101_0110];
     let address = values.as_ptr();
-    let bitmap = Bitmap::new(Values::Owned(values), 5, 8).unwrap();
+    let bitmap = Bitmap::new(IrBuf::from_vec(values), 5, 8).unwrap();
     let array = bitmap_to_boolean_array(bitmap);
     assert_eq!(array.values().inner().as_ptr(), address);
     let sliced = array.slice(2, 4);
@@ -217,7 +221,7 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
         }
     }
     let page1 = Bytes::from_owner(ArcVec(backing));
-    let page1_sb = SharedBuffer::from(page1.clone());
+    let page1_sb = IrBuf::from(page1.clone());
 
     let schema = Arc::new(IrSchema::new(vec![
         IrField::new("s", I::Utf8View, false),
@@ -237,22 +241,23 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     let mut converter = ArrowBatchConverter::try_new(Arc::clone(&schema)).unwrap();
 
     // Batch 1: view pointing into full `page1` and UInt8 slicing `page1[0..16]`.
-    let make_batch = |view_sb: SharedBuffer, u8_sb: SharedBuffer, s_slice: &[u8], off: u32| {
+    let make_batch = |view_sb: IrBuf<u8>, u8_sb: IrBuf<u8>, s_slice: &[u8], off: u32| {
         let view = view_of(s_slice, 0, off);
         let col_s = IrColumn::new(
             C::View {
-                views: Values::Owned(vec![view]),
-                buffers: vec![Values::Shared(view_sb)],
+                views: IrBuf::from_vec(vec![view]),
+                buffers: vec![view_sb],
             },
             0,
             1,
             None,
         )
         .unwrap();
-        let col_b = IrColumn::new(C::UInt8(Values::Shared(u8_sb)), 0, 1, None).unwrap();
-        let col_ts_utc = IrColumn::new(C::Int64(Values::Owned(vec![1_000])), 0, 1, None).unwrap();
-        let col_ts_naive = IrColumn::new(C::Int64(Values::Owned(vec![2_000])), 0, 1, None).unwrap();
-        let col_dec = IrColumn::new(C::Int128(Values::Owned(vec![123_456])), 0, 1, None).unwrap();
+        let col_b = IrColumn::new(C::UInt8(u8_sb), 0, 1, None).unwrap();
+        let col_ts_utc = IrColumn::new(C::Int64(IrBuf::from_vec(vec![1_000])), 0, 1, None).unwrap();
+        let col_ts_naive =
+            IrColumn::new(C::Int64(IrBuf::from_vec(vec![2_000])), 0, 1, None).unwrap();
+        let col_dec = IrColumn::new(C::Int128(IrBuf::from_vec(vec![123_456])), 0, 1, None).unwrap();
         IrBatch::new(
             Arc::clone(&schema),
             vec![col_s, col_b, col_ts_utc, col_ts_naive, col_dec],
@@ -262,15 +267,15 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     };
 
     let b1 = make_batch(
-        SharedBuffer::from(page1.clone()),
+        IrBuf::from(page1.clone()),
         page1_sb.slice(0..16),
         &page1[0..16],
         0,
     );
     let r1 = converter.convert(b1).unwrap();
-    // Batch 2: fresh `SharedBuffer` over the same `page1` AND disjoint slice `page1[16..32]`.
+    // Batch 2: fresh `IrBuf<u8>` over the same `page1` AND disjoint slice `page1[16..32]`.
     let b2 = make_batch(
-        SharedBuffer::from(page1.clone()),
+        IrBuf::from(page1.clone()),
         page1_sb.slice(16..32),
         &page1[17..33],
         17,
@@ -327,8 +332,8 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     // Transition to a new page2: cache must drop page1 immediately.
     let page2 = Bytes::from_static(b"NEW_PAGE_PAYLOAD_LONG_ENOUGH_FOR_VIEW");
     let b3 = make_batch(
-        SharedBuffer::from(page2.clone()),
-        SharedBuffer::from(page2.clone()),
+        IrBuf::from(page2.clone()),
+        IrBuf::from(page2.clone()),
         &page2[0..16],
         0,
     );
@@ -344,7 +349,7 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     let fsb_col = IrColumn::new(
         C::FixedSizeBinary {
             width: 4,
-            values: Values::Owned(vec![0u8; 4]),
+            values: IrBuf::from_vec(vec![0u8; 4]),
         },
         0,
         1,
@@ -354,7 +359,7 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     assert!(bad_fsb.convert(fsb_col).is_err());
 
     let mut dec_conv = ArrowColumnConverter::new(DataType::Decimal128(18, 4));
-    let wrong_col = IrColumn::new(C::Int32(Values::Owned(vec![1])), 0, 1, None).unwrap();
+    let wrong_col = IrColumn::new(C::Int32(IrBuf::from_vec(vec![1])), 0, 1, None).unwrap();
     assert!(dec_conv.convert(wrong_col).is_err());
 }
 
@@ -414,8 +419,8 @@ fn nested_column_plan_reuses_per_leaf_shared_buf_cache_across_batches() {
         let view = view_of(&bytes[start..start + len], 0, start as u32);
         IrColumn::new(
             C::View {
-                views: Values::Owned(vec![view]),
-                buffers: vec![Values::Shared(SharedBuffer::from(bytes.clone()))],
+                views: IrBuf::from_vec(vec![view]),
+                buffers: vec![IrBuf::from(bytes.clone())],
             },
             0,
             1,
@@ -430,7 +435,7 @@ fn nested_column_plan_reuses_per_leaf_shared_buf_cache_across_batches() {
         let entries = IrColumn::new(C::Struct(vec![keys, vals]), 0, 1, None).unwrap();
         let map = IrColumn::new(
             C::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 1])),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 1])),
                 sizes: None,
                 child: Box::new(entries),
             },
@@ -440,9 +445,7 @@ fn nested_column_plan_reuses_per_leaf_shared_buf_cache_across_batches() {
         )
         .unwrap();
         let prim_child = IrColumn::new(
-            C::UInt8(Values::Shared(
-                SharedBuffer::from(pp.clone()).slice(off..off + 2),
-            )),
+            C::UInt8(IrBuf::from(pp.clone()).slice(off..off + 2)),
             0,
             2,
             None,
@@ -450,7 +453,7 @@ fn nested_column_plan_reuses_per_leaf_shared_buf_cache_across_batches() {
         .unwrap();
         let lst = IrColumn::new(
             C::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 2])),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 2])),
                 sizes: None,
                 child: Box::new(prim_child),
             },

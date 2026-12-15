@@ -207,7 +207,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             panic!("expected Int32 dictionary")
         };
         let mut b = BitBufferBuilder::new(dict.len());
-        for &v in &ints.as_slice()?[dict.offset()..dict.offset() + dict.len()] {
+        for &v in &ints.as_slice()[dict.offset()..dict.offset() + dict.len()] {
             b.append(v == value);
         }
         Ok(b.finish_bitmap())
@@ -706,7 +706,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
                     panic!("expected Int32");
                 };
                 let mut b = BitBufferBuilder::new(dict.len());
-                for &v in ints.as_slice()? {
+                for &v in ints.as_slice() {
                     b.append(v == 20);
                 }
                 Ok(b.finish_bitmap())
@@ -1245,7 +1245,7 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
                 let C::View { views, buffers } = dict.data() else {
                     panic!("expected View dictionary column");
                 };
-                let views_slice = &views.as_slice()?[dict.offset()..dict.offset() + dict.len()];
+                let views_slice = &views.as_slice()[dict.offset()..dict.offset() + dict.len()];
                 let mut b = BitBufferBuilder::new(dict.len());
                 for &v in views_slice {
                     let len = (v as u32) as usize;

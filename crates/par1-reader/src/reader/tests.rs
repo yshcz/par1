@@ -213,7 +213,7 @@ fn collect_ids(batch: &par1_ir::IrBatch) -> Vec<i64> {
     let IrData::Int64(vals) = col.data() else {
         panic!("expected INT64 column 0");
     };
-    vals.as_slice().unwrap()[col.offset()..col.offset() + col.len()].to_vec()
+    vals.as_slice()[col.offset()..col.offset() + col.len()].to_vec()
 }
 
 #[test]

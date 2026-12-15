@@ -12,7 +12,7 @@
 //!   scratch bytes of headroom for 64-bit stores.
 //! - [`mask`]: a borrowed validity window with an optional known count.
 //! - [`offset`]: the sealed `i32` / `i64` offset trait.
-//! - [`buffer`]: refcounted byte buffers with a stable allocation identity.
+//! - [`buffer`]: immutable buffers that defer reference counting until shared.
 //! - [`schema`]: Arrow-free field and data types and the Parquet-to-field
 //!   tree a decoder follows.
 //! - [`levels`]: definition and repetition levels of nested columns.
@@ -22,13 +22,14 @@
 //!
 //! # Copying
 //!
-//! A batch that comes from the read path owns plain `Vec<T>` and `Vec<u8>`
-//! buffers, which `arrow_buffer::Buffer::from_vec` takes over without a copy.
-//! A batch that comes from a writer holds input buffers behind
-//! [`SharedBuffer`](buffer::SharedBuffer), which can wrap an
-//! `arrow_buffer::Buffer` zero-copy, and slices of both keep their
-//! [`AllocId`](buffer::AllocId) so that the Arrow layer knows when a copy can
-//! be avoided.
+//! [`IrBuf`] holds plain `Vec<T>` allocations inline with no control block or
+//! atomic operations until a column is cloned, sliced, retyped, or queried for
+//! an [`AllocId`](buffer::AllocId). Cloning is always O(1) without copying
+//! payloads. When a batch reaches `arrow-buffer` with sole ownership,
+//! [`IrBuf::try_into_vec`] hands the `Vec<T>` straight to
+//! `arrow_buffer::Buffer::from_vec`. External writer buffers enter behind
+//! [`BufOwner`] and keep their
+//! [`AllocId`](buffer::AllocId) across slices so copies are avoided.
 
 #![doc(test(attr(deny(warnings))))]
 
@@ -38,19 +39,17 @@ pub mod bitmap;
 pub mod buffer;
 pub mod column;
 pub mod error;
-mod int256;
 pub mod levels;
 pub mod mask;
-mod null_column;
 pub mod offset;
 pub mod schema;
 #[doc(hidden)]
 pub mod sort;
-mod storage;
 
 pub use batch::IrBatch;
 pub use bitmap::Bitmap;
-pub use column::{IrColumn, IrNulls};
+pub use buffer::{BufOwner, IrBuf};
+pub use column::{IrColumn, IrData, IrNulls};
 pub use error::{IrError, IrErrorKind, Result};
 pub use mask::Mask;
 pub use offset::Offset;

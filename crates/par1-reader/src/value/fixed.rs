@@ -25,8 +25,8 @@ use par1_format::types::Encoding;
 use par1_ir::Mask;
 use par1_ir::bit::BitChunks as IrBitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::{IrColumn, IrData, IrNulls, Scalar, Values as Storage};
+use par1_ir::buffer::IrBuf;
+use par1_ir::column::{IrColumn, IrData, IrNulls, Scalar};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::DeltaByteArrayDecoder;
@@ -71,23 +71,8 @@ fn fixed_len(input: &[u8], n: usize, width: usize) -> Result<usize> {
 
 /// Reinterprets fixed-width column storage between two padding-free [`Scalar`]
 /// types with identical size and alignment (zero allocation, zero copy).
-pub(crate) fn reinterpret_storage<A: Scalar, B: Scalar>(storage: Storage<A>) -> Storage<B> {
-    const {
-        assert!(size_of::<A>() == size_of::<B>());
-        assert!(align_of::<A>() == align_of::<B>());
-    }
-    match storage {
-        Storage::Owned(v) => {
-            let mut v = std::mem::ManuallyDrop::new(v);
-            // SAFETY: `A` and `B` are sealed padding-free `Scalar` types with
-            // no invalid bit patterns or drop glue, and the const assertions
-            // guarantee identical element size and alignment.
-            Storage::Owned(unsafe {
-                Vec::from_raw_parts(v.as_mut_ptr().cast::<B>(), v.len(), v.capacity())
-            })
-        }
-        Storage::Shared(buf) => Storage::Shared(buf),
-    }
+pub(crate) fn reinterpret_storage<A: Scalar, B: Scalar>(storage: IrBuf<A>) -> IrBuf<B> {
+    crate::gather::reinterpret_values(storage)
 }
 
 /// Static capabilities cached by [`Fixed`] so hot branches avoid virtual calls.
@@ -248,7 +233,7 @@ fn try_zero_copy_plain(
     n: usize,
     width: usize,
     align: usize,
-) -> Result<Option<SharedBuffer>> {
+) -> Result<Option<IrBuf<u8>>> {
     let input = rest(data, *pos);
     let bytes = fixed_len(input, n, width)?;
     let slice_start = page.values_start.saturating_add(*pos);
@@ -263,7 +248,7 @@ fn try_zero_copy_plain(
         && page.buffer.as_slice()[slice_start..slice_end].as_ptr() == ptr
     {
         *pos += bytes;
-        return Ok(Some(SharedBuffer::from(
+        return Ok(Some(IrBuf::from(
             page.buffer.bytes().slice(slice_start..slice_end),
         )));
     }
@@ -1549,7 +1534,7 @@ pub(crate) struct FixedDict<T> {
 /// selective compaction.
 enum FixedBatch<T> {
     Empty,
-    ZeroCopy { buffer: SharedBuffer, len: usize },
+    ZeroCopy { buffer: IrBuf<u8>, len: usize },
     Owned(Vec<T>),
 }
 
@@ -1651,11 +1636,11 @@ pub(crate) struct Fixed<T: Scalar + Default> {
     pending_reserve: usize,
     nullable_plain: Vec<T>,
     scratch: Scratch,
-    layout: fn(Storage<T>) -> IrData,
+    layout: fn(IrBuf<T>) -> IrData,
 }
 
 impl<T: Scalar + Default> Fixed<T> {
-    pub(crate) fn new(kind: impl Plain<T>, layout: fn(Storage<T>) -> IrData) -> Self {
+    pub(crate) fn new(kind: impl Plain<T>, layout: fn(IrBuf<T>) -> IrData) -> Self {
         let flags = kind.flags();
         Self {
             kind: Box::new(kind),
@@ -1828,15 +1813,15 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         let storage = match std::mem::replace(&mut self.batch, FixedBatch::Empty) {
             FixedBatch::Empty => {
                 debug_assert_eq!(len, 0);
-                Storage::Owned(Vec::new())
+                IrBuf::from_vec(Vec::new())
             }
             FixedBatch::ZeroCopy { buffer, len: zlen } => {
                 debug_assert_eq!(zlen, len);
-                Storage::Shared(buffer)
+                buffer.try_cast()?
             }
             FixedBatch::Owned(values) => {
                 debug_assert_eq!(values.len(), len);
-                Storage::Owned(values)
+                IrBuf::from_vec(values)
             }
         };
         Ok(IrColumn::new((self.layout)(storage), 0, len, nulls)?)
@@ -2847,7 +2832,7 @@ impl ValueDecoder for Bool {
         let (values, written) = std::mem::take(&mut self.values).finish();
         debug_assert_eq!(written, len);
         Ok(IrColumn::new(
-            IrData::Boolean(Storage::Owned(values)),
+            IrData::Boolean(IrBuf::from_vec(values)),
             0,
             len,
             nulls,
@@ -3098,7 +3083,7 @@ impl ValueDecoder for FixedBinary {
     }
 
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
-        let values = Storage::Owned(std::mem::take(&mut self.values));
+        let values = IrBuf::from_vec(std::mem::take(&mut self.values));
         Ok(IrColumn::new(
             IrData::FixedSizeBinary {
                 width: self.width,
@@ -3290,7 +3275,7 @@ fn spread_fixed(values: &mut Vec<u8>, start: usize, width: usize, slots: &Slots<
 mod tests {
     use super::*;
 
-    fn check_native_plain_selection<P>(layout: fn(Storage<P>) -> IrData, value: impl Fn(usize) -> P)
+    fn check_native_plain_selection<P>(layout: fn(IrBuf<P>) -> IrData, value: impl Fn(usize) -> P)
     where
         P: Stored + Scalar + Default,
         P::PlainBytes: std::fmt::Debug + Eq + AsRef<[u8]>,
@@ -3597,7 +3582,7 @@ mod tests {
         let expected: Vec<i64> = (0..256i64).map(|i| i.wrapping_mul(17) - 500).collect();
 
         // 1. Aligned buffer (64B-aligned `AlignedBuf` / `PageBuffer`): `dense` produces
-        //    `Storage::Shared` pointing directly into the page buffer and converts into
+        //    `IrBuf::Shared` pointing directly into the page buffer and converts into
         //    Arrow `ScalarBuffer<i64>` with the exact same pointer (zero copy).
         let mut aligned = crate::page::AlignedBuf::try_with_capacity(expected.len() * 8).unwrap();
         let raw_bytes: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -3624,9 +3609,10 @@ mod tests {
             expected.len()
         );
         let col = fixed.finish_ir(expected.len(), None).unwrap();
-        let IrData::Int64(Storage::Shared(shared)) = col.data() else {
-            panic!("expected zero-copy Storage::Shared for aligned PLAIN i64");
+        let IrData::Int64(shared) = col.data() else {
+            panic!("expected zero-copy Int64 for aligned PLAIN i64");
         };
+        let shared = shared.as_byte_buf();
         assert_eq!(shared.bytes().as_ptr(), page_ptr);
         assert_eq!(col.data().as_i64_slice(), expected.as_slice());
 
@@ -3637,7 +3623,7 @@ mod tests {
         assert_eq!(int64_arr.values().as_ref(), expected.as_slice());
 
         // 2. Misaligned values_start (e.g. odd byte offset from nullable V1 levels):
-        //    falls back cleanly to `Storage::Owned` with identical values.
+        //    falls back cleanly to `IrBuf::Owned` with identical values.
         let mut misaligned_bytes = vec![0xAAu8; 3];
         misaligned_bytes.extend_from_slice(&raw_bytes);
         let misaligned_page = PageBuffer::from_vec(misaligned_bytes);
@@ -3657,11 +3643,16 @@ mod tests {
             expected.len()
         );
         let col_unaligned = fixed.finish_ir(expected.len(), None).unwrap();
-        assert!(matches!(
-            col_unaligned.data(),
-            IrData::Int64(Storage::Owned(_))
-        ));
         assert_eq!(col_unaligned.data().as_i64_slice(), expected.as_slice());
+        let (IrData::Int64(unaligned_vals), _, _, _) = col_unaligned.into_parts() else {
+            panic!("expected Int64 column");
+        };
+        assert_eq!(
+            unaligned_vals
+                .try_into_vec()
+                .expect("owned copy for misaligned PLAIN i64"),
+            expected
+        );
 
         // 3. Page-boundary straddle (`dense` -> `dense`): promotes `ZeroCopy -> Owned`.
         let mut vals_a = Values::Plain {
@@ -3983,7 +3974,7 @@ mod tests {
             let IrData::Int64(v) = self else {
                 panic!("expected Int64");
             };
-            v.as_slice().unwrap()
+            v.as_slice()
         }
     }
 }
