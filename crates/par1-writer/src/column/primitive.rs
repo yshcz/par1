@@ -16,7 +16,7 @@ use par1_format::schema::{ColumnDescriptor, ColumnPath};
 use par1_format::statistics::{StatValue, Statistics};
 use par1_format::types::{Encoding, PhysicalType, SortOrder};
 use par1_ir::IrColumn;
-use par1_ir::column::{Int256, IrData, Scalar, Values};
+use par1_ir::column::{Int256 as IrInt256, IrData, Scalar, Values};
 use par1_ir::schema::{IrType, TimeUnit};
 
 use super::Segment;
@@ -954,7 +954,7 @@ macro_rules! primitives {
 primitives!(
     Int8: i8, Int16: i16, Int32: i32, Int64: i64,
     UInt8: u8, UInt16: u16, UInt32: u32, UInt64: u64,
-    Float32: f32, Float64: f64, Decimal128: i128, Decimal256: Int256,
+    Float32: f32, Float64: f64, Int128: i128, Int256: IrInt256,
 );
 
 #[inline(never)]
@@ -1244,9 +1244,9 @@ fn int32_kernels(data_type: &IrType) -> Option<Kernels<i32>> {
         IrType::Time32(TimeUnit::Millisecond) => native!(Int32),
         IrType::Decimal32(_, _) => native!(Int32),
         IrType::Decimal64(_, _) => converted!(Int64 => i32, |v| v as i32),
-        IrType::Decimal128(_, _) => converted!(Decimal128 => i32, |v| v as i32),
+        IrType::Decimal128(_, _) => converted!(Int128 => i32, |v| v as i32),
         IrType::Decimal256(_, _) => {
-            converted!(Decimal256 => i32, |v| v.low as i32)
+            converted!(Int256 => i32, |v| v.low as i32)
         }
         _ => return None,
     })
@@ -1270,9 +1270,9 @@ fn int64_kernels(data_type: &IrType) -> Option<Kernels<i64>> {
         IrType::Duration(TimeUnit::Nanosecond) => native!(Int64),
         IrType::Decimal32(_, _) => converted!(Int32 => i64, |v| v as i64),
         IrType::Decimal64(_, _) => native!(Int64),
-        IrType::Decimal128(_, _) => converted!(Decimal128 => i64, |v| v as i64),
+        IrType::Decimal128(_, _) => converted!(Int128 => i64, |v| v as i64),
         IrType::Decimal256(_, _) => {
-            converted!(Decimal256 => i64, |v| v.low as i64)
+            converted!(Int256 => i64, |v| v.low as i64)
         }
         _ => return None,
     })

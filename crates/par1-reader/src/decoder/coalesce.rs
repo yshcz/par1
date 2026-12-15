@@ -62,15 +62,15 @@ pub(crate) fn retained_column_bytes(col: &IrColumn) -> usize {
         C::Boolean(v) | C::UInt8(v) | C::FixedSizeBinary { values: v, .. } => values_bytes(v),
         C::Int8(v) => values_bytes(v),
         C::Int16(v) => values_bytes(v),
-        C::Int32(v) | C::YearMonth(v) => values_bytes(v),
+        C::Int32(v) => values_bytes(v),
         C::Int64(v) => values_bytes(v),
-        C::UInt16(v) | C::Float16(v) => values_bytes(v),
+        C::UInt16(v) => values_bytes(v),
         C::UInt32(v) => values_bytes(v),
         C::UInt64(v) => values_bytes(v),
         C::Float32(v) => values_bytes(v),
         C::Float64(v) => values_bytes(v),
-        C::Decimal128(v) => values_bytes(v),
-        C::Decimal256(v) => values_bytes(v),
+        C::Int128(v) => values_bytes(v),
+        C::Int256(v) => values_bytes(v),
         C::DayTime(v) => values_bytes(v),
         C::MonthDayNano(v) => values_bytes(v),
         C::Binary { offsets, values } => {
@@ -984,8 +984,8 @@ mod ir_tests {
 
     fn batch(ty: D, column: IrColumn) -> IrBatch {
         let len = column.len();
-        IrBatch::with_schema(
-            IrSchema::new(vec![IrField::new("c", ty, true)]),
+        IrBatch::new(
+            Arc::new(IrSchema::new(vec![IrField::new("c", ty, true)])),
             vec![column],
             len,
         )

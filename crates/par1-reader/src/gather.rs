@@ -239,12 +239,10 @@ enum ScalarTag {
     UInt16,
     UInt32,
     UInt64,
-    Float16,
     Float32,
     Float64,
-    Decimal128,
-    Decimal256,
-    YearMonth,
+    Int128,
+    Int256,
     DayTime,
     MonthDayNano,
 }
@@ -260,12 +258,10 @@ fn scalar_column_bytes(data: &C, tag: ScalarTag) -> Result<&[u8]> {
         (ScalarTag::UInt16, C::UInt16(v)) => values_scalar_bytes(v),
         (ScalarTag::UInt32, C::UInt32(v)) => values_scalar_bytes(v),
         (ScalarTag::UInt64, C::UInt64(v)) => values_scalar_bytes(v),
-        (ScalarTag::Float16, C::Float16(v)) => values_scalar_bytes(v),
         (ScalarTag::Float32, C::Float32(v)) => values_scalar_bytes(v),
         (ScalarTag::Float64, C::Float64(v)) => values_scalar_bytes(v),
-        (ScalarTag::Decimal128, C::Decimal128(v)) => values_scalar_bytes(v),
-        (ScalarTag::Decimal256, C::Decimal256(v)) => values_scalar_bytes(v),
-        (ScalarTag::YearMonth, C::YearMonth(v)) => values_scalar_bytes(v),
+        (ScalarTag::Int128, C::Int128(v)) => values_scalar_bytes(v),
+        (ScalarTag::Int256, C::Int256(v)) => values_scalar_bytes(v),
         (ScalarTag::DayTime, C::DayTime(v)) => values_scalar_bytes(v),
         (ScalarTag::MonthDayNano, C::MonthDayNano(v)) => values_scalar_bytes(v),
         _ => Err(invalid()),
@@ -949,12 +945,10 @@ pub(crate) fn gather_child(
             | C::UInt16(_)
             | C::UInt32(_)
             | C::UInt64(_)
-            | C::Float16(_)
             | C::Float32(_)
             | C::Float64(_)
-            | C::Decimal128(_)
-            | C::Decimal256(_)
-            | C::YearMonth(_)
+            | C::Int128(_)
+            | C::Int256(_)
             | C::DayTime(_)
             | C::MonthDayNano(_)
             | C::View { .. }
@@ -1035,12 +1029,10 @@ pub(crate) fn gather_child(
                     C::UInt16(v) => lanes!(UInt16, u16, v),
                     C::UInt32(v) => lanes!(UInt32, u32, v),
                     C::UInt64(v) => lanes!(UInt64, u64, v),
-                    C::Float16(v) => lanes!(Float16, u16, v),
                     C::Float32(v) => lanes!(Float32, u32, v),
                     C::Float64(v) => lanes!(Float64, u64, v),
-                    C::Decimal128(v) => lanes!(Decimal128, u128, v),
-                    C::Decimal256(v) => lanes!(Decimal256, Int256, v),
-                    C::YearMonth(v) => lanes!(YearMonth, u32, v),
+                    C::Int128(v) => lanes!(Int128, u128, v),
+                    C::Int256(v) => lanes!(Int256, Int256, v),
                     C::DayTime(v) => lanes!(DayTime, DayTime, v),
                     C::MonthDayNano(v) => lanes!(MonthDayNano, MonthDayNano, v),
                     C::View { views, buffers } => C::View {
@@ -1278,12 +1270,12 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
         D::UInt16 => scalar!(UInt16, u16),
         D::UInt32 => scalar!(UInt32, u32),
         D::UInt64 => scalar!(UInt64, u64),
-        D::Float16 => scalar!(Float16, u16),
+        D::Float16 => scalar!(UInt16, u16),
         D::Float32 => scalar!(Float32, u32),
         D::Float64 => scalar!(Float64, u64),
-        D::Decimal128(..) => scalar!(Decimal128, u128),
-        D::Decimal256(..) => scalar!(Decimal256, Int256),
-        D::Interval(IntervalUnit::YearMonth) => scalar!(YearMonth, u32),
+        D::Decimal128(..) => scalar!(Int128, u128),
+        D::Decimal256(..) => scalar!(Int256, Int256),
+        D::Interval(IntervalUnit::YearMonth) => scalar!(Int32, u32),
         D::Interval(IntervalUnit::DayTime) => scalar!(DayTime, DayTime),
         D::Interval(IntervalUnit::MonthDayNano) => scalar!(MonthDayNano, MonthDayNano),
         D::Binary | D::Utf8 => {

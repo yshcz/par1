@@ -394,7 +394,7 @@ fn float_sql_semantics_f16_f32_f64() {
     // Exhaustive Float16 Range check against ALL 65,536 f16 bit patterns!
     let all_f16: Vec<F16> = (0u16..=u16::MAX).map(F16::from_bits).collect();
     let all_f16_arr = IrColumn::new(
-        C::Float16(Values::Owned((0u16..=u16::MAX).collect())),
+        C::UInt16(Values::Owned((0u16..=u16::MAX).collect())),
         0,
         65536,
         None,
@@ -650,7 +650,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
     assert!(!eq_empty_zero.caps.bloom);
     assert!(eq_empty_zero.caps.stats_eq);
 
-    let d128_arr = lanes(&[Some(-128), Some(0), Some(128), None], C::Decimal128);
+    let d128_arr = lanes(&[Some(-128), Some(0), Some(128), None], C::Int128);
     assert_eq!(
         bools(&filter_column(&d128_arr, None, &eq_empty_zero).unwrap()),
         vec![false, true, false, false]
@@ -690,7 +690,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
     )
     .unwrap();
     assert!(eq_256.caps.bloom);
-    let d256_arr = lanes(&[Some(Int256::ZERO), Some(huge), None], C::Decimal256);
+    let d256_arr = lanes(&[Some(Int256::ZERO), Some(huge), None], C::Int256);
     assert_eq!(
         bools(&filter_column(&d256_arr, None, &eq_256).unwrap()),
         vec![false, true, false]
@@ -1354,8 +1354,8 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
 
-    let batch = IrBatch::with_schema(
-        IrSchema::new(vec![IrField::new("x", IrType::Int32, true)]),
+    let batch = IrBatch::new(
+        Arc::new(IrSchema::new(vec![IrField::new("x", IrType::Int32, true)])),
         vec![x.clone_shared().unwrap()],
         4,
     )

@@ -194,7 +194,7 @@ fn empty_projection_keeps_row_count_and_rejects_a_different_schema() {
     let other = IrSchema::new_with_metadata(vec![], [("source".into(), "other".into())]);
     assert!(
         converter
-            .convert(IrBatch::with_schema(other, vec![], 7).unwrap())
+            .convert(IrBatch::new(Arc::new(other), vec![], 7).unwrap())
             .is_err()
     );
 }
@@ -252,8 +252,7 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
         let col_b = IrColumn::new(C::UInt8(Values::Shared(u8_sb)), 0, 1, None).unwrap();
         let col_ts_utc = IrColumn::new(C::Int64(Values::Owned(vec![1_000])), 0, 1, None).unwrap();
         let col_ts_naive = IrColumn::new(C::Int64(Values::Owned(vec![2_000])), 0, 1, None).unwrap();
-        let col_dec =
-            IrColumn::new(C::Decimal128(Values::Owned(vec![123_456])), 0, 1, None).unwrap();
+        let col_dec = IrColumn::new(C::Int128(Values::Owned(vec![123_456])), 0, 1, None).unwrap();
         IrBatch::new(
             Arc::clone(&schema),
             vec![col_s, col_b, col_ts_utc, col_ts_naive, col_dec],

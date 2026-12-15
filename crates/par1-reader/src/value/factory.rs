@@ -294,9 +294,9 @@ pub(crate) fn build_decoder(
             fixed!(Cast::new(|v: i32| i64::from(v)), Int64)
         }
         (P::INT32, D::Date64) => fixed!(Cast::new(|v: i32| i64::from(v) * 86_400_000), Int64),
-        (P::INT32, D::Decimal128(..)) => fixed!(Cast::new(|v: i32| i128::from(v)), Decimal128),
+        (P::INT32, D::Decimal128(..)) => fixed!(Cast::new(|v: i32| i128::from(v)), Int128),
         (P::INT32, D::Decimal256(..)) => {
-            fixed!(Cast::new(|v: i32| Int256::from_i128(v.into())), Decimal256)
+            fixed!(Cast::new(|v: i32| Int256::from_i128(v.into())), Int256)
         }
 
         (
@@ -312,9 +312,9 @@ pub(crate) fn build_decoder(
             IrData::UInt64(reinterpret_storage(s))
         })))),
         (P::INT64, D::Decimal32(..)) => fixed!(NarrowI64::new(what()), Int32),
-        (P::INT64, D::Decimal128(..)) => fixed!(Cast::new(|v: i64| i128::from(v)), Decimal128),
+        (P::INT64, D::Decimal128(..)) => fixed!(Cast::new(|v: i64| i128::from(v)), Int128),
         (P::INT64, D::Decimal256(..)) => {
-            fixed!(Cast::new(|v: i64| Int256::from_i128(v.into())), Decimal256)
+            fixed!(Cast::new(|v: i64| Int256::from_i128(v.into())), Int256)
         }
 
         (P::INT96, D::Timestamp(unit, _)) => fixed!(Int96(int96_unit(*unit)), Int64),
@@ -381,10 +381,10 @@ pub(crate) fn build_decoder(
             fixed!(ByteDecimal::<i64>::new(what()), Int64)
         }
         (P::BYTE_ARRAY, D::Decimal128(_, _)) => {
-            fixed!(ByteDecimal::<i128>::new(what()), Decimal128)
+            fixed!(ByteDecimal::<i128>::new(what()), Int128)
         }
         (P::BYTE_ARRAY, D::Decimal256(_, _)) => {
-            fixed!(ByteDecimal::<Int256>::new(what()), Decimal256)
+            fixed!(ByteDecimal::<Int256>::new(what()), Int256)
         }
 
         (P::FIXED_LEN_BYTE_ARRAY, D::FixedSizeBinary(w))
@@ -396,7 +396,7 @@ pub(crate) fn build_decoder(
             })))
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Float16) if width()? == 2 => {
-            fixed!(Native::<u16>::new(), Float16)
+            fixed!(Native::<u16>::new(), UInt16)
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal32(_, _)) => {
             fixed!(FlbaDecimal::<i32>::new(decimal_width()?, what()), Int32)
@@ -405,22 +405,16 @@ pub(crate) fn build_decoder(
             fixed!(FlbaDecimal::<i64>::new(decimal_width()?, what()), Int64)
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal128(_, _)) => {
-            fixed!(
-                FlbaDecimal::<i128>::new(decimal_width()?, what()),
-                Decimal128
-            )
+            fixed!(FlbaDecimal::<i128>::new(decimal_width()?, what()), Int128)
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal256(_, _)) => {
-            fixed!(
-                FlbaDecimal::<Int256>::new(decimal_width()?, what()),
-                Decimal256
-            )
+            fixed!(FlbaDecimal::<Int256>::new(decimal_width()?, what()), Int256)
         }
         // Months, days and milliseconds, little-endian, as arrow-rs reads
         // them (as `i32`); `YearMonth` and `DayTime` fail on a value whose
         // other parts are not zero
         (P::FIXED_LEN_BYTE_ARRAY, D::Interval(unit)) if width()? == 12 => match unit {
-            IntervalUnit::YearMonth => fixed!(NarrowInterval::<YearMonth>::new(what()), YearMonth),
+            IntervalUnit::YearMonth => fixed!(NarrowInterval::<YearMonth>::new(what()), Int32),
             IntervalUnit::DayTime => Ok(Some(Box::new(Fixed::new(
                 NarrowInterval::<DayTime>::new(what()),
                 |s| {
