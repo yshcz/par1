@@ -1161,6 +1161,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "par1-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "par1-format"
 version = "0.1.0"
 dependencies = [
@@ -1233,6 +1242,7 @@ name = "par1-row"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "par1-derive",
  "par1-format",
  "par1-ir",
 ]

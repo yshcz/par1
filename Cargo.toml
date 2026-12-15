@@ -5,6 +5,7 @@ members = [
     "crates/par1-arrow",
     "crates/par1-compat",
     "crates/par1-compress",
+    "crates/par1-derive",
     "crates/par1-format",
     "crates/par1-ir",
     "crates/par1-kernel",
@@ -35,6 +36,7 @@ crc32fast = { version = "1.5", default-features = false }
 criterion = { version = "0.8.0", default-features = false }
 par1-arrow = { version = "0.1.0", path = "./crates/par1-arrow", default-features = false }
 par1-compress = { version = "0.1.0", path = "./crates/par1-compress", default-features = false }
+par1-derive = { version = "=0.1.0", path = "./crates/par1-derive" }
 par1-format = { version = "0.1.0", path = "./crates/par1-format" }
 par1-ir = { version = "0.1.0", path = "./crates/par1-ir" }
 par1-kernel = { version = "0.1.0", path = "./crates/par1-kernel" }

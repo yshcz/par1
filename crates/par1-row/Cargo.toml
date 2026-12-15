@@ -19,9 +19,12 @@ bench = false
 
 [features]
 default = []
+# Enable procedural derive macros (`ParquetRow`, `ParquetRead`, `ParquetWrite`, `ParquetSchema`)
+derive = ["dep:par1-derive"]
 
 [dependencies]
 bytes = { version = "1.10", default-features = false, features = ["std"] }
+par1-derive = { workspace = true, optional = true }
 par1-format = { workspace = true }
 par1-ir = { workspace = true }
 
