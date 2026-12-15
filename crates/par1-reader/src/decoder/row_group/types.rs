@@ -9,7 +9,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::RowGroupMetaData;
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_ir::IrColumn;
-use par1_ir::schema::{DataType as IrType, Schema as IrSchema};
+use par1_ir::schema::{IrSchema, IrType};
 
 use super::super::adaptive::{AdaptiveFeedback, ColdFilterKey, FilterFeedback, cold_filter_keys};
 use super::super::ranges::pages_for_row_range;

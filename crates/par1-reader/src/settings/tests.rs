@@ -174,7 +174,7 @@ fn projections_of_a_requested_schema() {
     assert_eq!(first.leaves, [8]);
     assert_eq!(
         first.schema().field(0).unwrap().data_type(),
-        &par1_ir::schema::DataType::Utf8View
+        &par1_ir::schema::IrType::Utf8View
     );
     assert!(resolve_projection(mapping, &Projection::roots([2])).is_err());
     assert!(resolve_projection(mapping, &Projection::names(["a"])).is_err());

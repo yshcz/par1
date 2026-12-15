@@ -6,7 +6,7 @@ use arrow_schema::{DataType, SchemaRef};
 use par1_format::errors::Result;
 use par1_ir::buffer::{BufferOwner, SharedBuffer};
 use par1_ir::column::Values;
-use par1_ir::schema::Schema;
+use par1_ir::schema::IrSchema;
 use par1_ir::{Bitmap, IrBatch, IrColumn};
 
 use super::{
@@ -126,7 +126,7 @@ impl ArrowColumnConverter {
 /// slicing the same page avoid repeated wrapper heap allocations.
 #[derive(Debug)]
 pub struct ArrowBatchConverter {
-    native: Arc<Schema>,
+    native: Arc<IrSchema>,
     arrow: SchemaRef,
     plans: Vec<ColumnPlan>,
     cache: DictionaryCache,
@@ -135,7 +135,7 @@ pub struct ArrowBatchConverter {
 
 impl ArrowBatchConverter {
     /// Creates a converter for a read's native output schema.
-    pub fn try_new(schema: Arc<Schema>) -> Result<Self> {
+    pub fn try_new(schema: Arc<IrSchema>) -> Result<Self> {
         let arrow = schema_to_arrow(&schema)?;
         Ok(Self::from_parts(schema, arrow))
     }
@@ -144,12 +144,12 @@ impl ArrowBatchConverter {
     ///
     /// The caller must pass the matching schema, including field and schema
     /// metadata. A debug assertion checks that the two schemas agree.
-    pub fn with_schemas(native: Arc<Schema>, arrow: SchemaRef) -> Self {
+    pub fn with_schemas(native: Arc<IrSchema>, arrow: SchemaRef) -> Self {
         debug_assert!(schema_to_arrow(&native).is_ok_and(|expected| expected == arrow));
         Self::from_parts(native, arrow)
     }
 
-    fn from_parts(native: Arc<Schema>, arrow: SchemaRef) -> Self {
+    fn from_parts(native: Arc<IrSchema>, arrow: SchemaRef) -> Self {
         let mut n_caches = 0;
         let plans: Vec<ColumnPlan> = arrow
             .fields()

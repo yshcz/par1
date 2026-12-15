@@ -5,7 +5,7 @@ fn structure(child: IrColumn, offset: usize, len: usize, mask: Option<IrNulls>) 
     IrColumn::new(C::Struct(vec![child]), offset, len, mask).unwrap()
 }
 
-fn assert_same_as_gather(column: &IrColumn, field: &Field) {
+fn assert_same_as_gather(column: &IrColumn, field: &IrField) {
     use crate::leaf::{collect, terminal, value_row};
     let mut bulk = Vec::new();
     let mut gathered = Vec::new();
@@ -49,11 +49,11 @@ fn assert_same_as_gather(column: &IrColumn, field: &Field) {
 #[test]
 fn randomized_sliced_and_nullable_composition_matches_gather() {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    let leaf = Field::new("element", D::Int32, true);
+    let leaf = IrField::new("element", D::Int32, true);
     let list_ty = |field| D::List(Box::new(field));
     let fixed_ty = |field| D::FixedSizeList(Box::new(field), 2);
     let structure_ty = |field| D::Struct(vec![field]);
-    let f = |ty| Field::new("element", ty, true);
+    let f = |ty| IrField::new("element", ty, true);
     let mut rng = StdRng::seed_from_u64(0xda3f);
     for _ in 0..96 {
         let mut mask = |len: usize| {
@@ -133,8 +133,8 @@ fn randomized_sliced_and_nullable_composition_matches_gather() {
 
 #[test]
 fn required_repeated_values_and_map_keys_are_checked_only_when_reached() {
-    let item = Field::new("element", D::Int32, false);
-    let field = |ty| Field::new("root", ty, true);
+    let item = IrField::new("element", D::Int32, false);
+    let field = |ty| IrField::new("root", ty, true);
     for fixed_size in [false, true] {
         let field = field(if fixed_size {
             D::FixedSizeList(Box::new(item.clone()), 2)
@@ -155,11 +155,11 @@ fn required_repeated_values_and_map_keys_are_checked_only_when_reached() {
             );
         }
     }
-    let entries = Field::new(
+    let entries = IrField::new(
         "entries",
         D::Struct(vec![
-            Field::new("key", D::Int32, false),
-            Field::new("value", D::Int32, true),
+            IrField::new("key", D::Int32, false),
+            IrField::new("value", D::Int32, true),
         ]),
         false,
     );

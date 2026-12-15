@@ -21,7 +21,7 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
 use par1_format::types::{Encoding, LogicalType};
 use par1_ir::IrColumn;
-use par1_ir::schema::DataType;
+use par1_ir::schema::IrType;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
@@ -207,7 +207,7 @@ impl FlbaEncoder {
     /// Returns the encoder for `data_type` stored in the column `descr`, or
     /// `None` if this writer cannot encode that combination.
     pub(crate) fn try_new(
-        data_type: &DataType,
+        data_type: &IrType,
         descr: &ColumnDescriptor,
         props: &WriteOptions,
     ) -> Option<Self> {
@@ -251,7 +251,7 @@ impl FlbaEncoder {
         Some(Self {
             input,
             min_max: order.map(|o| (o.kernel(width), o)),
-            fixed_size_binary: matches!(data_type, DataType::FixedSizeBinary(_)),
+            fixed_size_binary: matches!(data_type, IrType::FixedSizeBinary(_)),
             config,
             dict: Dictionary::new(dict, props, path, max_probe_len(width), policy),
             fallback,

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::PhysicalType;
 use par1_ir::column::Int256;
-use par1_ir::schema::{DataType, IntervalUnit};
+use par1_ir::schema::{IntervalUnit, IrType};
 
 use super::super::pattern::{CompiledContains, LoweredLike, compile_like};
 use super::super::{ColumnPred, ScalarValue};
@@ -66,53 +66,52 @@ pub(super) fn bind_bound<T>(
 /// Binds a non-`IsNull`/non-`IsNotNull` [`ColumnPred`] to `val_ty` and
 /// `physical`.
 pub(super) fn bind_predicate(
-    val_ty: &DataType,
+    val_ty: &IrType,
     physical: PhysicalType,
     predicate: &ColumnPred,
     null_allowed: bool,
 ) -> Result<TypedPred> {
     match val_ty {
-        DataType::Null => Ok(if null_allowed {
+        IrType::Null => Ok(if null_allowed {
             TypedPred::AlwaysTrue
         } else {
             TypedPred::AlwaysFalse
         }),
-        DataType::Boolean => bind_bool(predicate, null_allowed),
-        DataType::Int8 => bind_int(
+        IrType::Boolean => bind_bool(predicate, null_allowed),
+        IrType::Int8 => bind_int(
             predicate,
             null_allowed,
             i128::from(i8::MIN),
             i128::from(i8::MAX),
             |p| TypedPred::Int8(p.map(|v| v.low as i8)),
         ),
-        DataType::Int16 => bind_int(
+        IrType::Int16 => bind_int(
             predicate,
             null_allowed,
             i128::from(i16::MIN),
             i128::from(i16::MAX),
             |p| TypedPred::Int16(p.map(|v| v.low as i16)),
         ),
-        DataType::Int32
-        | DataType::Date32
-        | DataType::Time32(_)
-        | DataType::Interval(IntervalUnit::YearMonth) => bind_int(
+        IrType::Int32
+        | IrType::Date32
+        | IrType::Time32(_)
+        | IrType::Interval(IntervalUnit::YearMonth) => bind_int(
             predicate,
             null_allowed,
             i128::from(i32::MIN),
             i128::from(i32::MAX),
             |p| TypedPred::Int32(p.map(|v| v.low as i32)),
         ),
-        DataType::Int64
-        | DataType::Time64(_)
-        | DataType::Timestamp(_, _)
-        | DataType::Duration(_) => bind_int(
-            predicate,
-            null_allowed,
-            i128::from(i64::MIN),
-            i128::from(i64::MAX),
-            |p| TypedPred::Int64(p.map(|v| v.low as i64)),
-        ),
-        DataType::Date64 => {
+        IrType::Int64 | IrType::Time64(_) | IrType::Timestamp(_, _) | IrType::Duration(_) => {
+            bind_int(
+                predicate,
+                null_allowed,
+                i128::from(i64::MIN),
+                i128::from(i64::MAX),
+                |p| TypedPred::Int64(p.map(|v| v.low as i64)),
+            )
+        }
+        IrType::Date64 => {
             if physical == PhysicalType::INT32 {
                 bind_date64_from_days(predicate, null_allowed)
             } else {
@@ -126,59 +125,59 @@ pub(super) fn bind_predicate(
                 )
             }
         }
-        DataType::UInt8 => bind_int(predicate, null_allowed, 0, i128::from(u8::MAX), |p| {
+        IrType::UInt8 => bind_int(predicate, null_allowed, 0, i128::from(u8::MAX), |p| {
             TypedPred::UInt8(p.map(|v| v.low as u8))
         }),
-        DataType::UInt16 => bind_int(predicate, null_allowed, 0, i128::from(u16::MAX), |p| {
+        IrType::UInt16 => bind_int(predicate, null_allowed, 0, i128::from(u16::MAX), |p| {
             TypedPred::UInt16(p.map(|v| v.low as u16))
         }),
-        DataType::UInt32 => bind_int(predicate, null_allowed, 0, i128::from(u32::MAX), |p| {
+        IrType::UInt32 => bind_int(predicate, null_allowed, 0, i128::from(u32::MAX), |p| {
             TypedPred::UInt32(p.map(|v| v.low as u32))
         }),
-        DataType::UInt64 => bind_int(predicate, null_allowed, 0, i128::from(u64::MAX), |p| {
+        IrType::UInt64 => bind_int(predicate, null_allowed, 0, i128::from(u64::MAX), |p| {
             TypedPred::UInt64(p.map(|v| v.low as u64))
         }),
-        DataType::Float16 => bind_float16(predicate, null_allowed),
-        DataType::Float32 => bind_float32(predicate, null_allowed),
-        DataType::Float64 => bind_float64(predicate, null_allowed),
-        DataType::Decimal32(_, _) => bind_dec(
+        IrType::Float16 => bind_float16(predicate, null_allowed),
+        IrType::Float32 => bind_float32(predicate, null_allowed),
+        IrType::Float64 => bind_float64(predicate, null_allowed),
+        IrType::Decimal32(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::from_i128(i128::from(i32::MIN)),
             Int256::from_i128(i128::from(i32::MAX)),
             |p| TypedPred::Decimal32(p.map(|v| v.low as i32)),
         ),
-        DataType::Decimal64(_, _) => bind_dec(
+        IrType::Decimal64(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::from_i128(i128::from(i64::MIN)),
             Int256::from_i128(i128::from(i64::MAX)),
             |p| TypedPred::Decimal64(p.map(|v| v.low as i64)),
         ),
-        DataType::Decimal128(_, _) => bind_dec(
+        IrType::Decimal128(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::from_i128(i128::MIN),
             Int256::from_i128(i128::MAX),
             |p| TypedPred::Decimal128(p.map(|v| v.low.cast_signed())),
         ),
-        DataType::Decimal256(_, _) => bind_dec(
+        IrType::Decimal256(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::MIN,
             Int256::MAX,
             TypedPred::Decimal256,
         ),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+        IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => {
             bind_bytes(predicate, null_allowed, None, true)
         }
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+        IrType::Binary | IrType::LargeBinary | IrType::BinaryView => {
             bind_bytes(predicate, null_allowed, None, false)
         }
-        DataType::FixedSizeBinary(width) => {
+        IrType::FixedSizeBinary(width) => {
             bind_bytes(predicate, null_allowed, usize::try_from(*width).ok(), false)
         }
-        DataType::Interval(IntervalUnit::DayTime) => {
+        IrType::Interval(IntervalUnit::DayTime) => {
             bind_bytes(predicate, null_allowed, Some(8), false)
         }
         other => Err(ParquetError::invalid_input_fmt(format_args!(

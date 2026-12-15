@@ -15,7 +15,7 @@ use par1_format::types::{
     Repetition, SortOrder,
 };
 use par1_ir::IrColumn;
-use par1_ir::column::ColumnData as C;
+use par1_ir::column::IrData as C;
 
 use super::stats::{
     PruningResult, RowGroupStatsOutcome, next_prefix, prune_row_group, prune_stats_pred,
@@ -1513,7 +1513,7 @@ fn statistics_converter_rg_and_page_arrays() {
     assert_eq!(dict_conv.leaf_index(), 0);
     assert!(matches!(
         dict_conv.field().data_type(),
-        par1_ir::schema::DataType::Dictionary(..)
+        par1_ir::schema::IrType::Dictionary(..)
     ));
     assert!(dict_conv.row_group_mins(&[5]).is_err());
     assert!(dict_conv.page_mins(5).is_err());
@@ -1522,7 +1522,7 @@ fn statistics_converter_rg_and_page_arrays() {
 
     // Dictionary unwrapping to Utf8.
     let mins = dict_conv.row_group_mins(&[1, 0]).unwrap();
-    mins.validate_layout(&par1_ir::schema::DataType::Utf8)
+    mins.validate_layout(&par1_ir::schema::IrType::Utf8)
         .unwrap();
     assert_eq!(stat_strings(&mins), [Some("gamma"), Some("alpha")]);
 

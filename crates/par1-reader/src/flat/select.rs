@@ -18,7 +18,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::IrColumn;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::schema::DataType;
+use par1_ir::schema::IrType;
 
 use super::page::{PageDecoder, PageStage, sparse_page_mismatch};
 use super::{FlatLeaf, read_page_on};
@@ -169,7 +169,7 @@ impl FlatLeaf {
     pub(super) fn read_selected_rows(
         &mut self,
         sel: &WindowSelection,
-        data_type: &DataType,
+        data_type: &IrType,
         compact_views: bool,
     ) -> Result<(IrColumn, usize)> {
         match sel {
@@ -608,7 +608,7 @@ impl FlatLeaf {
         &mut self,
         full_mask: MaskSlice<'_>,
         total: usize,
-        data_type: &DataType,
+        data_type: &IrType,
         compact_views: bool,
         clustered: bool,
     ) -> Result<(IrColumn, usize)> {

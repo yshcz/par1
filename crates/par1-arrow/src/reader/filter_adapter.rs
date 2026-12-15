@@ -9,7 +9,7 @@ use crate::convert::{
 };
 use arrow_schema::{DataType as ArrowType, SchemaRef};
 use par1_format::errors::Result;
-use par1_ir::schema::DataType;
+use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrBatch, IrColumn};
 
 use super::{ArrayFilter, BatchFilter};
@@ -35,7 +35,7 @@ struct ColumnAdapter {
 }
 
 impl NativeColumnFilter for ColumnAdapter {
-    fn filter(&self, values: &IrColumn, data_type: &DataType) -> Result<Bitmap> {
+    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<Bitmap> {
         let arrow_type = match self.data_type.get() {
             Some(arrow_type) => arrow_type,
             None => {

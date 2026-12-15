@@ -16,8 +16,8 @@ use par1_format::schema::{ColumnDescriptor, ColumnPath};
 use par1_format::statistics::{StatValue, Statistics};
 use par1_format::types::{Encoding, PhysicalType, SortOrder};
 use par1_ir::IrColumn;
-use par1_ir::column::{ColumnData, Int256, Scalar, Values};
-use par1_ir::schema::{DataType, TimeUnit};
+use par1_ir::column::{Int256, IrData, Scalar, Values};
+use par1_ir::schema::{IrType, TimeUnit};
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
@@ -943,7 +943,7 @@ macro_rules! primitives {
             type Native = $native;
             fn values(array: &IrColumn) -> Result<&Values<Self::Native>> {
                 match array.data() {
-                    ColumnData::$storage(values) => Ok(values),
+                    IrData::$storage(values) => Ok(values),
                     _ => Err(invalid(stringify!($storage))),
                 }
             }
@@ -1229,23 +1229,23 @@ macro_rules! reinterpreted {
 }
 
 /// The INT32 conversion kernels for `data_type`.
-fn int32_kernels(data_type: &DataType) -> Option<Kernels<i32>> {
+fn int32_kernels(data_type: &IrType) -> Option<Kernels<i32>> {
     Some(match data_type {
-        DataType::Int8 => converted!(Int8 => i32, |v| v as i32),
-        DataType::Int16 => converted!(Int16 => i32, |v| v as i32),
-        DataType::Int32 => native!(Int32),
-        DataType::UInt8 => converted!(UInt8 => i32, |v| v as i32),
-        DataType::UInt16 => converted!(UInt16 => i32, |v| v as i32),
+        IrType::Int8 => converted!(Int8 => i32, |v| v as i32),
+        IrType::Int16 => converted!(Int16 => i32, |v| v as i32),
+        IrType::Int32 => native!(Int32),
+        IrType::UInt8 => converted!(UInt8 => i32, |v| v as i32),
+        IrType::UInt16 => converted!(UInt16 => i32, |v| v as i32),
         // Reinterpreted, as the C++ and Rust writers do.
-        DataType::UInt32 => reinterpreted!(UInt32 => i32),
-        DataType::Date32 => native!(Int32),
-        DataType::Date64 => converted!(Int64 => i32, |v| (v / 86_400_000) as i32),
-        DataType::Time32(TimeUnit::Second) => native!(Int32),
-        DataType::Time32(TimeUnit::Millisecond) => native!(Int32),
-        DataType::Decimal32(_, _) => native!(Int32),
-        DataType::Decimal64(_, _) => converted!(Int64 => i32, |v| v as i32),
-        DataType::Decimal128(_, _) => converted!(Decimal128 => i32, |v| v as i32),
-        DataType::Decimal256(_, _) => {
+        IrType::UInt32 => reinterpreted!(UInt32 => i32),
+        IrType::Date32 => native!(Int32),
+        IrType::Date64 => converted!(Int64 => i32, |v| (v / 86_400_000) as i32),
+        IrType::Time32(TimeUnit::Second) => native!(Int32),
+        IrType::Time32(TimeUnit::Millisecond) => native!(Int32),
+        IrType::Decimal32(_, _) => native!(Int32),
+        IrType::Decimal64(_, _) => converted!(Int64 => i32, |v| v as i32),
+        IrType::Decimal128(_, _) => converted!(Decimal128 => i32, |v| v as i32),
+        IrType::Decimal256(_, _) => {
             converted!(Decimal256 => i32, |v| v.low as i32)
         }
         _ => return None,
@@ -1253,25 +1253,25 @@ fn int32_kernels(data_type: &DataType) -> Option<Kernels<i32>> {
 }
 
 /// The INT64 conversion kernels for `data_type`.
-fn int64_kernels(data_type: &DataType) -> Option<Kernels<i64>> {
+fn int64_kernels(data_type: &IrType) -> Option<Kernels<i64>> {
     Some(match data_type {
-        DataType::Int64 => native!(Int64),
-        DataType::UInt64 => reinterpreted!(UInt64 => i64),
-        DataType::Date64 => native!(Int64),
-        DataType::Time64(TimeUnit::Microsecond) => native!(Int64),
-        DataType::Time64(TimeUnit::Nanosecond) => native!(Int64),
-        DataType::Timestamp(TimeUnit::Second, _) => native!(Int64),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => native!(Int64),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => native!(Int64),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => native!(Int64),
-        DataType::Duration(TimeUnit::Second) => native!(Int64),
-        DataType::Duration(TimeUnit::Millisecond) => native!(Int64),
-        DataType::Duration(TimeUnit::Microsecond) => native!(Int64),
-        DataType::Duration(TimeUnit::Nanosecond) => native!(Int64),
-        DataType::Decimal32(_, _) => converted!(Int32 => i64, |v| v as i64),
-        DataType::Decimal64(_, _) => native!(Int64),
-        DataType::Decimal128(_, _) => converted!(Decimal128 => i64, |v| v as i64),
-        DataType::Decimal256(_, _) => {
+        IrType::Int64 => native!(Int64),
+        IrType::UInt64 => reinterpreted!(UInt64 => i64),
+        IrType::Date64 => native!(Int64),
+        IrType::Time64(TimeUnit::Microsecond) => native!(Int64),
+        IrType::Time64(TimeUnit::Nanosecond) => native!(Int64),
+        IrType::Timestamp(TimeUnit::Second, _) => native!(Int64),
+        IrType::Timestamp(TimeUnit::Millisecond, _) => native!(Int64),
+        IrType::Timestamp(TimeUnit::Microsecond, _) => native!(Int64),
+        IrType::Timestamp(TimeUnit::Nanosecond, _) => native!(Int64),
+        IrType::Duration(TimeUnit::Second) => native!(Int64),
+        IrType::Duration(TimeUnit::Millisecond) => native!(Int64),
+        IrType::Duration(TimeUnit::Microsecond) => native!(Int64),
+        IrType::Duration(TimeUnit::Nanosecond) => native!(Int64),
+        IrType::Decimal32(_, _) => converted!(Int32 => i64, |v| v as i64),
+        IrType::Decimal64(_, _) => native!(Int64),
+        IrType::Decimal128(_, _) => converted!(Decimal128 => i64, |v| v as i64),
+        IrType::Decimal256(_, _) => {
             converted!(Decimal256 => i64, |v| v.low as i64)
         }
         _ => return None,
@@ -1299,7 +1299,7 @@ fn encoder<P: PhysicalValue>(
 /// `descr`, or `None` if
 /// this writer cannot encode that combination yet.
 pub(crate) fn try_new(
-    data_type: &DataType,
+    data_type: &IrType,
     descr: &ColumnDescriptor,
     props: &WriteOptions,
 ) -> Option<Box<dyn ValueEncoder>> {
@@ -1314,10 +1314,10 @@ pub(crate) fn try_new(
             let kernels = int64_kernels(data_type)?;
             encoder(kernels, unsigned, false, descr, props)
         }
-        (PhysicalType::FLOAT, DataType::Float32) => {
+        (PhysicalType::FLOAT, IrType::Float32) => {
             encoder(reinterpreted!(Float32 => i32), false, true, descr, props)
         }
-        (PhysicalType::DOUBLE, DataType::Float64) => {
+        (PhysicalType::DOUBLE, IrType::Float64) => {
             encoder(reinterpreted!(Float64 => i64), false, true, descr, props)
         }
         _ => None,
@@ -1333,7 +1333,7 @@ mod tests {
     /// dictionary ended up hashed.
     fn intern(e: &mut PrimitiveEncoder<i64>, values: &[i64]) -> bool {
         let array = IrColumn::new(
-            ColumnData::Int64(Values::Owned(values.to_vec())),
+            IrData::Int64(Values::Owned(values.to_vec())),
             0,
             values.len(),
             None,

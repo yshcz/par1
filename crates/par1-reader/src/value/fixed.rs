@@ -26,7 +26,7 @@ use par1_ir::Mask;
 use par1_ir::bit::BitChunks as IrBitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::{ColumnData, IrColumn, IrNulls, Scalar, Values as Storage};
+use par1_ir::column::{IrColumn, IrData, IrNulls, Scalar, Values as Storage};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::DeltaByteArrayDecoder;
@@ -1651,11 +1651,11 @@ pub(crate) struct Fixed<T: Scalar + Default> {
     pending_reserve: usize,
     nullable_plain: Vec<T>,
     scratch: Scratch,
-    layout: fn(Storage<T>) -> ColumnData,
+    layout: fn(Storage<T>) -> IrData,
 }
 
 impl<T: Scalar + Default> Fixed<T> {
-    pub(crate) fn new(kind: impl Plain<T>, layout: fn(Storage<T>) -> ColumnData) -> Self {
+    pub(crate) fn new(kind: impl Plain<T>, layout: fn(Storage<T>) -> IrData) -> Self {
         let flags = kind.flags();
         Self {
             kind: Box::new(kind),
@@ -2847,7 +2847,7 @@ impl ValueDecoder for Bool {
         let (values, written) = std::mem::take(&mut self.values).finish();
         debug_assert_eq!(written, len);
         Ok(IrColumn::new(
-            ColumnData::Boolean(Storage::Owned(values)),
+            IrData::Boolean(Storage::Owned(values)),
             0,
             len,
             nulls,
@@ -3100,7 +3100,7 @@ impl ValueDecoder for FixedBinary {
     fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
         let values = Storage::Owned(std::mem::take(&mut self.values));
         Ok(IrColumn::new(
-            ColumnData::FixedSizeBinary {
+            IrData::FixedSizeBinary {
                 width: self.width,
                 values,
             },
@@ -3290,10 +3290,8 @@ fn spread_fixed(values: &mut Vec<u8>, start: usize, width: usize, slots: &Slots<
 mod tests {
     use super::*;
 
-    fn check_native_plain_selection<P>(
-        layout: fn(Storage<P>) -> ColumnData,
-        value: impl Fn(usize) -> P,
-    ) where
+    fn check_native_plain_selection<P>(layout: fn(Storage<P>) -> IrData, value: impl Fn(usize) -> P)
+    where
         P: Stored + Scalar + Default,
         P::PlainBytes: std::fmt::Debug + Eq + AsRef<[u8]>,
     {
@@ -3489,12 +3487,12 @@ mod tests {
 
     #[test]
     fn native_plain_selection_appends_across_unaligned_pages() {
-        check_native_plain_selection(ColumnData::Int32, |i| (i as i32).wrapping_mul(-1729));
-        check_native_plain_selection(ColumnData::Int64, |i| {
+        check_native_plain_selection(IrData::Int32, |i| (i as i32).wrapping_mul(-1729));
+        check_native_plain_selection(IrData::Int64, |i| {
             (i as i64).wrapping_mul(-0x1234_5678_9876)
         });
         check_native_plain_selection(
-            |s| ColumnData::Float64(reinterpret_storage(s)),
+            |s| IrData::Float64(reinterpret_storage(s)),
             |i| {
                 (match i % 5 {
                     0 => 0u64,
@@ -3608,7 +3606,7 @@ mod tests {
         let aligned_page = PageBuffer::from_pooled_aligned(aligned, raw_bytes.len(), &pool);
         let page_ptr = aligned_page.as_ptr();
 
-        let mut fixed = Fixed::new(Native::<i64>::new(), ColumnData::Int64);
+        let mut fixed = Fixed::new(Native::<i64>::new(), IrData::Int64);
         fixed.reserve(expected.len()).unwrap();
         let mut vals = Values::Plain {
             data: aligned_page.as_slice(),
@@ -3626,7 +3624,7 @@ mod tests {
             expected.len()
         );
         let col = fixed.finish_ir(expected.len(), None).unwrap();
-        let ColumnData::Int64(Storage::Shared(shared)) = col.data() else {
+        let IrData::Int64(Storage::Shared(shared)) = col.data() else {
             panic!("expected zero-copy Storage::Shared for aligned PLAIN i64");
         };
         assert_eq!(shared.bytes().as_ptr(), page_ptr);
@@ -3661,7 +3659,7 @@ mod tests {
         let col_unaligned = fixed.finish_ir(expected.len(), None).unwrap();
         assert!(matches!(
             col_unaligned.data(),
-            ColumnData::Int64(Storage::Owned(_))
+            IrData::Int64(Storage::Owned(_))
         ));
         assert_eq!(col_unaligned.data().as_i64_slice(), expected.as_slice());
 
@@ -3810,7 +3808,7 @@ mod tests {
             d_enc.put(&mut d_page, &dense_i64);
             d_enc.finish(&mut d_page).unwrap();
             let d_buf = PageBuffer::from_vec(d_page);
-            let mut d_fixed = Fixed::new(Native::<i64>::new(), ColumnData::Int64);
+            let mut d_fixed = Fixed::new(Native::<i64>::new(), IrData::Int64);
             let mut d_vals = Values::Other(
                 d_fixed
                     .other(Encoding::DELTA_BINARY_PACKED, d_buf.as_slice())
@@ -3877,7 +3875,7 @@ mod tests {
             b_enc.finish().unwrap();
             let b_buf = PageBuffer::from_vec(b_page);
             let mut b_fixed = Fixed::new(Native::<i64>::bss_only(), |s| {
-                ColumnData::Float64(reinterpret_storage(s))
+                IrData::Float64(reinterpret_storage(s))
             });
             let mut b_vals = Values::Other(
                 b_fixed
@@ -3940,7 +3938,7 @@ mod tests {
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let aligned_page = PageBuffer::from_vec(raw.clone());
         let fixed = Fixed::new(Native::<i64>::bss_only(), |s| {
-            ColumnData::Float64(reinterpret_storage(s))
+            IrData::Float64(reinterpret_storage(s))
         });
 
         // Aligned little-endian page borrows `PageBuffer` zero-copy.
@@ -3980,9 +3978,9 @@ mod tests {
     }
 
     #[cfg(target_endian = "little")]
-    impl Int64SliceExt for ColumnData {
+    impl Int64SliceExt for IrData {
         fn as_i64_slice(&self) -> &[i64] {
-            let ColumnData::Int64(v) = self else {
+            let IrData::Int64(v) = self else {
                 panic!("expected Int64");
             };
             v.as_slice().unwrap()

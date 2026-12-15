@@ -7,8 +7,8 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, get_bit};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
-use par1_ir::schema::DataType;
+use par1_ir::column::{IrData as C, Offsets, Scalar, Values};
+use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls, Mask};
 use par1_kernel::filter::{MatchPrimitive, PrimPred};
 
@@ -107,7 +107,7 @@ impl LeafWindow<'_> {
 /// column with its own window and validity without mutating the decoder's copy.
 pub(crate) fn run_column_filter(
     column: &IrColumn,
-    data_type: &DataType,
+    data_type: &IrType,
     start: usize,
     len: usize,
     ancestor: Option<Mask<'_>>,
@@ -1042,7 +1042,7 @@ fn map_dictionary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use par1_ir::schema::Schema;
+    use par1_ir::schema::IrSchema;
     use std::sync::Arc;
 
     fn bits(input: impl IntoIterator<Item = bool>) -> Bitmap {
@@ -1426,8 +1426,8 @@ mod tests {
             unreachable!()
         };
         let before = backing.as_slice().unwrap().as_ptr() as usize;
-        let callback = |input: &IrColumn, ty: &DataType| {
-            assert_eq!(*ty, DataType::Int32);
+        let callback = |input: &IrColumn, ty: &IrType| {
+            assert_eq!(*ty, IrType::Int32);
             let C::Int32(v) = input.data() else {
                 unreachable!()
             };
@@ -1447,7 +1447,7 @@ mod tests {
         };
         let pass = run_column_filter(
             view.column,
-            &DataType::Int32,
+            &IrType::Int32,
             view.start,
             view.len,
             view.ancestor_mask(),
@@ -1491,9 +1491,9 @@ mod tests {
         let eq = TypedPred::Int32(OrdPred::Eq(7));
         let pass = eval_predicate(&col, 0, 4, Some(ancestor.mask()), &eq, false).unwrap();
         assert_eq!(actual(&pass), [false, false, false, true]);
-        let dtype = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32));
-        let callback = |input: &IrColumn, dtype: &DataType| {
-            assert!(matches!(dtype, DataType::Dictionary(..)));
+        let dtype = IrType::Dictionary(Box::new(IrType::Int8), Box::new(IrType::Int32));
+        let callback = |input: &IrColumn, dtype: &IrType| {
+            assert!(matches!(dtype, IrType::Dictionary(..)));
             assert!(
                 matches!(input.data(), C::Dictionary { keys, .. } if keys.nulls().unwrap().null_count() == 2)
             );
@@ -1531,8 +1531,8 @@ mod tests {
     fn callback_masks_check_length_and_override_logical_nulls() {
         struct Select;
         impl ColumnFilter for Select {
-            fn filter(&self, values: &IrColumn, dtype: &DataType) -> Result<Bitmap> {
-                assert_eq!(*dtype, DataType::Date64);
+            fn filter(&self, values: &IrColumn, dtype: &IrType) -> Result<Bitmap> {
+                assert_eq!(*dtype, IrType::Date64);
                 assert_eq!(values.nulls().unwrap().null_count(), 1);
                 bits([true, false, false, true])
                     .slice(1, 2)
@@ -1550,12 +1550,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            actual(&run_column_filter(&col, &DataType::Date64, 0, 2, None, &Select).unwrap()),
+            actual(&run_column_filter(&col, &IrType::Date64, 0, 2, None, &Select).unwrap()),
             [false, true]
         );
-        let short = |_: &IrColumn, _: &DataType| Ok(constant(1, true));
-        assert!(run_column_filter(&col, &DataType::Date64, 0, 2, None, &short).is_err());
-        let batch = IrBatch::with_schema(Schema::new(vec![]), vec![], 2).unwrap();
+        let short = |_: &IrColumn, _: &IrType| Ok(constant(1, true));
+        assert!(run_column_filter(&col, &IrType::Date64, 0, 2, None, &short).is_err());
+        let batch = IrBatch::with_schema(IrSchema::new(vec![]), vec![], 2).unwrap();
         let short = |_: &IrBatch| Ok(constant(1, true));
         assert!(run_batch_filter(&batch, &short).is_err());
     }

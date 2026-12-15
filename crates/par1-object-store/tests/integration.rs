@@ -26,8 +26,8 @@ use par1_arrow::reader::AsyncParquetReader as ArrowAsyncReader;
 use par1_arrow::writer::{
     AsyncParquetWriter as ArrowAsyncWriter, Compression, WriteOptions as ArrowWriteOptions,
 };
-use par1_ir::column::{ColumnData, Values};
-use par1_ir::schema::{DataType, Field, Schema};
+use par1_ir::column::{IrData, Values};
+use par1_ir::schema::{IrField, IrSchema, IrType};
 use par1_ir::{IrBatch, IrColumn};
 use par1_object_store::{
     DEFAULT_MAX_CONCURRENCY, DEFAULT_PART_SIZE, ObjectStoreReader, ObjectStoreWriter,
@@ -686,15 +686,13 @@ fn native_and_arrow_async_parquet_roundtrip_without_tokio() {
 
     // Native round-trip across multipart upload (small part_size to force multiple parts).
     let native_path = Path::from("native.parquet");
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let schema = Arc::new(IrSchema::new(vec![IrField::new(
+        "id",
+        IrType::Int64,
+        false,
+    )]));
     let vals: Vec<i64> = (0..2_000).collect();
-    let col = IrColumn::new(
-        ColumnData::Int64(Values::Owned(vals.clone())),
-        0,
-        2_000,
-        None,
-    )
-    .unwrap();
+    let col = IrColumn::new(IrData::Int64(Values::Owned(vals.clone())), 0, 2_000, None).unwrap();
     let batch = IrBatch::new(Arc::clone(&schema), vec![col], 2_000).unwrap();
 
     let sink = ObjectStoreWriter::new(Arc::clone(&dyn_store), native_path.clone())
@@ -713,7 +711,7 @@ fn native_and_arrow_async_parquet_roundtrip_without_tokio() {
     assert_eq!(metrics.suffix_calls.load(Ordering::Acquire), 1);
     let mut read_vals = Vec::new();
     while let Some(out) = block_on(reader.next_batch()).unwrap() {
-        let ColumnData::Int64(column) = out.columns()[0].data() else {
+        let IrData::Int64(column) = out.columns()[0].data() else {
             panic!("expected Int64 column");
         };
         read_vals.extend_from_slice(column.as_slice().unwrap());

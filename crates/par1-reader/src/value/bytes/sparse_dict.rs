@@ -563,8 +563,8 @@ mod tests {
     };
     use par1_format::types::{Compression, CompressionCodec, Encoding};
     use par1_ir::bitmap::BitBufferBuilder;
-    use par1_ir::column::ColumnData;
-    use par1_ir::schema::DataType;
+    use par1_ir::column::IrData;
+    use par1_ir::schema::IrType;
 
     use super::*;
     use crate::flat::{FlatLeaf, FlatLeafDecode};
@@ -621,7 +621,7 @@ mod tests {
     }
 
     fn view_bytes(col: &par1_ir::IrColumn) -> Vec<Option<Vec<u8>>> {
-        let ColumnData::View { views, buffers } = col.data() else {
+        let IrData::View { views, buffers } = col.data() else {
             panic!("expected View column");
         };
         let slice = &views.as_slice().unwrap()[col.offset()..col.offset() + col.len()];
@@ -734,7 +734,7 @@ mod tests {
             ]
         );
         // Compact DirectPack: duplicate key 3 packed ONCE, zero full dict pinned.
-        if let ColumnData::View { buffers, .. } = col.data() {
+        if let IrData::View { buffers, .. } = col.data() {
             let total_buf_bytes: usize = buffers.iter().map(|b| b.bytes().len()).sum();
             assert!(
                 total_buf_bytes < 512,
@@ -994,7 +994,7 @@ mod tests {
             pages,
             num_rows as u64,
             0,
-            Fixed::new(Native::<i32>::new(), ColumnData::Int32),
+            Fixed::new(Native::<i32>::new(), IrData::Int32),
         );
         let sparse_sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(
             (0..100)
@@ -1002,10 +1002,10 @@ mod tests {
                 .collect::<Vec<_>>(),
         ));
         let (col0, consumed0) = flat
-            .read_selected(&sparse_sel, &DataType::Int32, true)
+            .read_selected(&sparse_sel, &IrType::Int32, true)
             .unwrap();
         assert_eq!(consumed0, 100);
-        let ColumnData::Int32(vals0) = col0.data() else {
+        let IrData::Int32(vals0) = col0.data() else {
             panic!("expected Int32");
         };
         assert_eq!(
@@ -1014,10 +1014,10 @@ mod tests {
         );
 
         let (col1, consumed1) = flat
-            .read_selected(&WindowSelection::All(500), &DataType::Int32, true)
+            .read_selected(&WindowSelection::All(500), &IrType::Int32, true)
             .unwrap();
         assert_eq!(consumed1, 500);
-        let ColumnData::Int32(vals1) = col1.data() else {
+        let IrData::Int32(vals1) = col1.data() else {
             panic!("expected Int32");
         };
         let expected1: Vec<i32> = (100..600).map(|i| dict_vals[i % 512]).collect();
@@ -1054,7 +1054,7 @@ mod tests {
             pages,
             100,
             shape,
-            Box::new(Fixed::new(Native::<i32>::new(), ColumnData::Int32)),
+            Box::new(Fixed::new(Native::<i32>::new(), IrData::Int32)),
         );
         // Select even rows 0, 2, 4 (all def == 0 -> all NULL).
         nested.begin_selected(true, 3, 100);
@@ -1080,7 +1080,7 @@ mod tests {
         let col_dense = batch.values.take().unwrap();
         assert_eq!(col_dense.len(), 10);
         assert_eq!(col_dense.nulls().map_or(0, |n| n.null_count()), 5);
-        let ColumnData::Int32(dense_vals) = col_dense.data() else {
+        let IrData::Int32(dense_vals) = col_dense.data() else {
             panic!("expected Int32");
         };
         let dense_slice = dense_vals.as_slice().unwrap();

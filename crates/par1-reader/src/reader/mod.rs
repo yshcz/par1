@@ -20,7 +20,7 @@ use bytes::Bytes;
 use par1_format::errors::Result;
 use par1_format::metadata::FOOTER_TAIL_LEN;
 use par1_ir::IrBatch;
-use par1_ir::schema::Schema as IrSchema;
+use par1_ir::schema::IrSchema;
 
 use crate::decoder::{DecodeMetrics, FileDecoder, PollDecode};
 use crate::io::{

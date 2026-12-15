@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::{ColumnData, Scalar, Values};
+use par1_ir::column::{IrData, Scalar, Values};
 use par1_ir::{IrColumn, Mask};
 
 pub(crate) fn invalid(expected: &str) -> ParquetError {
@@ -71,7 +71,7 @@ pub(crate) fn borrow_bytes(values: &Values<u8>, range: Range<usize>) -> Borrowed
 
 pub(crate) fn dictionary_values(column: &IrColumn) -> Option<&IrColumn> {
     match column.data() {
-        ColumnData::Dictionary { values, .. } => Some(values),
+        IrData::Dictionary { values, .. } => Some(values),
         _ => None,
     }
 }

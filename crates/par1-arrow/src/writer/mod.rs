@@ -556,9 +556,9 @@ impl ColumnEncoder {
         }
         let (ty, array) =
             if crate::dict_input::logical_type(leaf.data_type()) == &arrow_schema::DataType::Null {
-                let data = par1_ir::column::ColumnData::Null;
+                let data = par1_ir::column::IrData::Null;
                 (
-                    par1_ir::schema::DataType::Null,
+                    par1_ir::schema::IrType::Null,
                     par1_ir::IrColumn::new(data, 0, leaf.array().len(), None)?,
                 )
             } else {

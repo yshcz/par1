@@ -209,14 +209,14 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
 fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
     use crate::{ColumnTarget, Filter, ParquetReader, Projection, ReadOptions};
     use par1_ir::bitmap::BitBufferBuilder;
-    use par1_ir::column::ColumnData;
-    use par1_ir::schema::DataType as IrType;
+    use par1_ir::column::IrData;
+    use par1_ir::schema::IrType;
 
     let (file, _) = two_rg_file();
     let meta = ParquetReader::open_metadata(&file, Default::default()).unwrap();
     let evaluator = |column: &par1_ir::IrColumn, ty: &IrType| {
         assert_eq!(*ty, IrType::Int64);
-        let ColumnData::Int64(values) = column.data() else {
+        let IrData::Int64(values) = column.data() else {
             panic!("expected INT64")
         };
         let mut selected = BitBufferBuilder::new(column.len());
@@ -243,7 +243,7 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
         let batch = batch.unwrap();
         assert!(Arc::ptr_eq(&schema, batch.schema_arc()));
         let values = batch.column(0).unwrap();
-        let ColumnData::Int64(lanes) = values.data() else {
+        let IrData::Int64(lanes) = values.data() else {
             panic!("expected INT64")
         };
         seen.extend_from_slice(
@@ -788,7 +788,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use par1_format::metadata::{ColumnChunkMetaData, PageEncodingStats, RowGroupMetaData};
     use par1_format::types::{Encoding, PageType};
     use par1_ir::bitmap::BitBufferBuilder;
-    use par1_ir::schema::DataType as IrType;
+    use par1_ir::schema::IrType;
     use par1_ir::{Bitmap, IrBatch, IrColumn};
 
     use super::FilterMetrics;
@@ -1070,7 +1070,7 @@ fn sparse_filter_file(rows: i64) -> Bytes {
 #[test]
 fn sparse_filtered_windows_read_output_columns_once_per_batch() {
     use arrow_array::{Int64Array, StringViewArray};
-    use par1_ir::column::ColumnData;
+    use par1_ir::column::IrData;
 
     use crate::filter::{ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
     use crate::metadata::{OpenOptions, SchemaOptions};
@@ -1114,7 +1114,7 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
             for batch in reader.by_ref() {
                 let batch = batch.unwrap();
                 assert!(batch.row_count() <= BATCH);
-                let ColumnData::View { buffers, .. } = batch.column(1).unwrap().data() else {
+                let IrData::View { buffers, .. } = batch.column(1).unwrap().data() else {
                     panic!("expected views")
                 };
                 if limit.is_none() {
@@ -1151,7 +1151,7 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
 fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     use arrow_array::{Int32Array, Int64Array, StringViewArray};
     use par1_arrow::writer::{ParquetWriter, WriteOptions};
-    use par1_ir::column::ColumnData;
+    use par1_ir::column::IrData;
 
     use crate::filter::{ColumnFilter, ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
     use crate::metadata::{OpenOptions, SchemaOptions};
@@ -1163,9 +1163,9 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
         fn filter(
             &self,
             column: &par1_ir::IrColumn,
-            _data_type: &par1_ir::schema::DataType,
+            _data_type: &par1_ir::schema::IrType,
         ) -> par1_format::errors::Result<par1_ir::Bitmap> {
-            let ColumnData::View { views, buffers } = column.data() else {
+            let IrData::View { views, buffers } = column.data() else {
                 panic!("expected View column");
             };
             let slice = views.as_slice().unwrap();
@@ -1293,7 +1293,7 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
                 let batch = batch.unwrap();
                 batches_seen += 1;
                 if batch_bytes == (64 << 20) {
-                    let ColumnData::View {
+                    let IrData::View {
                         buffers: p_bufs, ..
                     } = batch.column(2).unwrap().data()
                     else {
@@ -1305,7 +1305,7 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
                         "case1 {order:?}: payload had {} buffers",
                         p_bufs.len()
                     );
-                    let ColumnData::View {
+                    let IrData::View {
                         buffers: u_bufs, ..
                     } = batch.column(0).unwrap().data()
                     else {
@@ -1388,7 +1388,7 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     for batch in reader.by_ref() {
         let batch = batch.unwrap();
         batches_seen += 1;
-        let ColumnData::View {
+        let IrData::View {
             buffers: p_bufs, ..
         } = batch.column(2).unwrap().data()
         else {

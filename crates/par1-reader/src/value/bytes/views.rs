@@ -19,7 +19,7 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::{ColumnData, IrColumn, IrNulls, Values as Storage};
+use par1_ir::column::{IrColumn, IrData, IrNulls, Values as Storage};
 use par1_kernel::dict::gather::{
     ViewDictionary, decode_dict_views, decode_dict_views_spaced, select_dict_views_dense_counted,
 };
@@ -1033,7 +1033,7 @@ impl ValueDecoder for Views {
         self.dict_buf_count = 0;
         self.retention = ViewRetentionBudget::default();
         debug_assert_eq!(views.len(), len);
-        let data = ColumnData::View {
+        let data = IrData::View {
             views: Storage::Owned(views),
             buffers,
         };

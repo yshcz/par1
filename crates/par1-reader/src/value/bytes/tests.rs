@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData, Values as Storage};
+use par1_ir::column::{IrData, Values as Storage};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::view_of;
 
@@ -421,7 +421,7 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
             .unwrap();
         assert_eq!(pos, data.len());
         let col = views.finish_selected_ir(count, None).unwrap();
-        let ColumnData::View {
+        let IrData::View {
             views: raw_views,
             buffers,
         } = col.data()
@@ -798,7 +798,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
         let (n, nulls) = batch.take_ir();
         assert_eq!(n, expected.len());
         let col = views.finish_selected_ir(n, nulls).unwrap();
-        let ColumnData::View {
+        let IrData::View {
             views: out_views,
             buffers,
         } = col.data()

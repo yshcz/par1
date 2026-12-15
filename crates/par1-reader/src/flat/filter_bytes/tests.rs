@@ -275,7 +275,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
     use par1_compress::{Compressor, Decompressor};
     use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
     use par1_format::types::{Compression, CompressionCodec};
-    use par1_ir::column::ColumnData;
+    use par1_ir::column::IrData;
 
     let build_chunk = |raw: &[u8], rows: usize, codec: Compression, corrupt_tail: bool| -> Bytes {
         let mut compressed = Vec::new();
@@ -311,7 +311,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
     };
 
     let extract_strings = |col: &IrColumn| -> Vec<String> {
-        let ColumnData::View { views, buffers } = col.data() else {
+        let IrData::View { views, buffers } = col.data() else {
             panic!("expected View");
         };
         views
@@ -401,7 +401,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
                 .unwrap();
             all_mask.extend(bits(&m));
             let col = col.unwrap();
-            let ColumnData::View { buffers, .. } = col.data() else {
+            let IrData::View { buffers, .. } = col.data() else {
                 panic!("expected View");
             };
             let pinned: usize = buffers.iter().map(|b| b.bytes().len()).sum();
@@ -563,7 +563,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         assert_eq!(m0.count_set() + m1.count_set(), rows);
         let c0 = c0.unwrap();
         let c1 = c1.unwrap();
-        let (ColumnData::View { buffers: b0, .. }, ColumnData::View { buffers: b1, .. }) =
+        let (IrData::View { buffers: b0, .. }, IrData::View { buffers: b1, .. }) =
             (c0.data(), c1.data())
         else {
             panic!("expected View columns");
@@ -622,7 +622,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
     };
     use par1_format::types::{Compression, CompressionCodec};
-    use par1_ir::column::ColumnData;
+    use par1_ir::column::IrData;
 
     fn encode_v2_rle_def(valid: &[bool]) -> Vec<u8> {
         let mut body = Vec::new();
@@ -664,7 +664,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
     }
 
     fn extract_opt_strings(col: &IrColumn) -> Vec<Option<String>> {
-        let ColumnData::View { views, buffers } = col.data() else {
+        let IrData::View { views, buffers } = col.data() else {
             panic!("expected View");
         };
         let mask = col.nulls().map(|n| n.mask());
@@ -1037,7 +1037,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         .unwrap();
     assert_eq!(m.count_set(), 2);
     let col = col.unwrap();
-    let ColumnData::View { buffers, .. } = col.data() else {
+    let IrData::View { buffers, .. } = col.data() else {
         panic!("expected View");
     };
     let pinned: usize = buffers.iter().map(|b| b.bytes().len()).sum();
@@ -1053,7 +1053,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     use par1_compress::{Compressor, Decompressor};
     use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
     use par1_format::types::{Compression, CompressionCodec};
-    use par1_ir::column::ColumnData;
+    use par1_ir::column::IrData;
 
     fn v1_chunk(raw: &[u8], rows: usize, codec: Option<Compression>) -> Bytes {
         let body = if let Some(c) = codec {
@@ -1087,7 +1087,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     }
 
     fn single_buf(col: &IrColumn) -> (*const u8, usize) {
-        let ColumnData::View { buffers, .. } = col.data() else {
+        let IrData::View { buffers, .. } = col.data() else {
             panic!("expected View column");
         };
         assert_eq!(buffers.len(), 1, "expected 1 backing buffer");
@@ -1368,7 +1368,7 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
 
     use super::super::FlatLeafDecode;
     use crate::value::bytes::Offsets;
-    use par1_ir::schema::DataType;
+    use par1_ir::schema::IrType;
 
     let build_v1 = |raw: &[u8], rows: usize, codec: Compression| -> Bytes {
         let mut comp = Compressor::try_new(codec).unwrap().unwrap();
@@ -1611,7 +1611,7 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                 );
                 let mut leaf = FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
                 assert!(
-                    leaf.read_selected_rows(&sel_bad, &DataType::Utf8View, true)
+                    leaf.read_selected_rows(&sel_bad, &IrType::Utf8View, true)
                         .is_err(),
                     "{codec:?} v2={v2} {name} read_selected_rows must reject invalid UTF-8"
                 );

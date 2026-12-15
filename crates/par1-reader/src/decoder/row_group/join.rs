@@ -3,7 +3,7 @@
 
 use par1_format::errors::Result;
 use par1_ir::IrColumn;
-use par1_ir::schema::DataType as IrType;
+use par1_ir::schema::IrType;
 
 use super::super::coalesce::{IrColumnBudget, concat_ir_columns, unique_retained_column_bytes};
 use super::RowGroupDecoder;

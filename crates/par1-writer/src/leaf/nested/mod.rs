@@ -9,9 +9,9 @@ use super::{IrLeaf, encoded_nullable, invalid, normalize, null_in_required};
 use par1_format::errors::Result;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
+use par1_ir::column::{IrData as C, Offsets, Scalar, Values};
 use par1_ir::levels::{Layer, Levels, MAX_LEVEL};
-use par1_ir::schema::{DataType as D, Field};
+use par1_ir::schema::{IrField, IrType as D};
 use par1_ir::{IrColumn, IrNulls, Mask, Offset};
 use par1_kernel::bitpack::low_bits;
 use std::sync::Arc;
@@ -85,7 +85,7 @@ impl Frontier {
             .filter(|m| m.null_count() != 0))
     }
 
-    fn apply_struct(&mut self, column: &IrColumn, field: &Field, nullable: bool) -> Result<()> {
+    fn apply_struct(&mut self, column: &IrColumn, field: &IrField, nullable: bool) -> Result<()> {
         let validity = self.validity(column)?;
         if let Some(validity) = validity {
             if nullable {
@@ -139,7 +139,7 @@ impl Frontier {
     fn list<O: Offset + Scalar>(
         &self,
         column: &IrColumn,
-        field: &Field,
+        field: &IrField,
         child: &IrColumn,
         offsets: &Values<O>,
         wrap: impl FnOnce(Values<O>) -> Offsets,
@@ -192,7 +192,7 @@ impl Frontier {
     fn fixed_list(
         &self,
         column: &IrColumn,
-        field: &Field,
+        field: &IrField,
         child: &IrColumn,
         size: usize,
     ) -> Result<Self> {
@@ -209,7 +209,7 @@ impl Frontier {
     fn expand(
         &self,
         column: &IrColumn,
-        field: &Field,
+        field: &IrField,
         at: impl Fn(usize) -> usize,
         layer: Layer,
     ) -> Result<Self> {
@@ -360,7 +360,7 @@ impl Frontier {
         }
     }
 
-    fn leaf(mut self, column: &IrColumn, actual: &D, expected: &Field) -> Result<IrLeaf> {
+    fn leaf(mut self, column: &IrColumn, actual: &D, expected: &IrField) -> Result<IrLeaf> {
         let nullable = expected.is_nullable() || encoded_nullable(expected.data_type());
         let max_def = self.deeper(u8::from(nullable))?;
         let retained = column
@@ -625,8 +625,8 @@ fn debug_assert_spaced(levels: &Levels, mask: Option<Mask<'_>>, slots: usize) {
 
 pub(super) fn visit_root(
     column: &IrColumn,
-    expected: &Field,
-    actual: &Field,
+    expected: &IrField,
+    actual: &IrField,
     rows: usize,
     leaves: &mut Vec<IrLeaf>,
 ) -> Result<()> {
@@ -642,8 +642,8 @@ pub(super) fn visit_root(
 
 fn visit(
     column: &IrColumn,
-    expected: &Field,
-    actual: &Field,
+    expected: &IrField,
+    actual: &IrField,
     entries: bool,
     mut frontier: Frontier,
     leaves: &mut Vec<IrLeaf>,

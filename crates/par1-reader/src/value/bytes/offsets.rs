@@ -3,7 +3,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::column::{ColumnData, IrColumn, IrNulls, Offsets as IrOffsets, Values as Storage};
+use par1_ir::column::{IrColumn, IrData, IrNulls, Offsets as IrOffsets, Values as Storage};
 use par1_kernel::dict::gather::{OffsetDictionary, decode_dict_bytes};
 use par1_kernel::plain::decode_bytes::decode_offsets;
 use par1_kernel::rle::HybridDecoder;
@@ -289,7 +289,7 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         let offsets = fit(std::mem::replace(&mut self.offsets, vec![O::ZERO]));
         let values = fit(std::mem::take(&mut self.values));
         debug_assert_eq!(offsets.len(), len + 1);
-        let data = ColumnData::Binary {
+        let data = IrData::Binary {
             offsets: O::storage(offsets),
             values: Storage::Owned(values),
         };

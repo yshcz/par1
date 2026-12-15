@@ -87,7 +87,7 @@ use arrow_array::ArrayRef;
 use par1_arrow::convert::ArrowColumnConverter;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrColumn;
-use par1_ir::schema::{DataType, Field, IntervalUnit, ParquetField, ParquetFieldKind};
+use par1_ir::schema::{IntervalUnit, IrField, IrType, ParquetField, ParquetFieldKind};
 
 use crate::page::{PageMetrics, SparsePage};
 use crate::selection::WindowSelection;
@@ -146,7 +146,7 @@ pub(crate) enum NodeKind {
 /// [`ParquetField`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Node {
-    pub(crate) field: Field,
+    pub(crate) field: IrField,
     pub(crate) nullable: bool,
     pub(crate) def: u8,
     pub(crate) rep: u8,
@@ -163,7 +163,7 @@ pub(crate) struct NestedLeaf {
     /// The index of the leaf column in the Parquet schema.
     pub(crate) column: usize,
     /// The type of the leaf's array.
-    pub(crate) data_type: DataType,
+    pub(crate) data_type: IrType,
     pub(crate) shape: LeafShape,
 }
 
@@ -345,8 +345,8 @@ const DISTINCT_BYTES: u64 = 120;
 /// in bytes: the value of a fixed-width type, the offset or view of a byte
 /// array, and for a dictionary all that a slot can hold at once while its
 /// batch is built; at least 1.
-fn slot_bytes(data_type: &DataType) -> u64 {
-    use DataType as D;
+fn slot_bytes(data_type: &IrType) -> u64 {
+    use IrType as D;
     let width = match data_type {
         D::Utf8 | D::Binary => 4,
         D::LargeUtf8 | D::LargeBinary => 8,
@@ -358,8 +358,8 @@ fn slot_bytes(data_type: &DataType) -> u64 {
     (width as u64).max(1)
 }
 
-fn primitive_width(data_type: &DataType) -> Option<usize> {
-    use DataType as D;
+fn primitive_width(data_type: &IrType) -> Option<usize> {
+    use IrType as D;
     Some(match data_type {
         D::Int8 | D::UInt8 => 1,
         D::Int16 | D::UInt16 | D::Float16 => 2,
@@ -393,7 +393,7 @@ fn primitive_width(data_type: &DataType) -> Option<usize> {
 /// distinct values kept or gathered) and, a distinct value at most a slot,
 /// [`DISTINCT_BYTES`]. A slot of keys alone holds its key: this bounds
 /// every mix of pages a batch can have.
-fn dictionary_slot_bytes(key: &DataType, value: &DataType) -> u64 {
+fn dictionary_slot_bytes(key: &IrType, value: &IrType) -> u64 {
     let key = primitive_width(key).unwrap_or(8) as u64;
     key.saturating_add(12)
         .saturating_add(slot_bytes(value).saturating_mul(2))
@@ -403,18 +403,18 @@ fn dictionary_slot_bytes(key: &DataType, value: &DataType) -> u64 {
 /// The bits of a slot of an array of `data_type`, a leaf type, in its
 /// buffers but its validity: as [`slot_bytes`], but a bit for a boolean and
 /// none for a null.
-fn slot_bits(data_type: &DataType) -> u64 {
+fn slot_bits(data_type: &IrType) -> u64 {
     match data_type {
-        DataType::Null => 0,
-        DataType::Boolean => 1,
+        IrType::Null => 0,
+        IrType::Boolean => 1,
         t => slot_bytes(t).saturating_mul(8),
     }
 }
 
 /// Whether the leaf type `data_type` holds value bytes besides its slots: a
 /// byte array, or a dictionary of them.
-fn byte_values(data_type: &DataType) -> bool {
-    use DataType as D;
+fn byte_values(data_type: &IrType) -> bool {
+    use IrType as D;
     match data_type {
         D::Utf8 | D::Binary | D::LargeUtf8 | D::LargeBinary | D::Utf8View | D::BinaryView => true,
         D::Dictionary(_, value) => byte_values(value),
@@ -577,7 +577,7 @@ fn compile(
             NodeKind::Leaf(first)
         }
         ParquetFieldKind::Struct { children } => {
-            let DataType::Struct(fields) = field.data_type() else {
+            let IrType::Struct(fields) = field.data_type() else {
                 return Err(bad_tree(field));
             };
             if rep != slot_rep || children.is_empty() || children.len() != fields.len() {
@@ -595,11 +595,11 @@ fn compile(
         }
         ParquetFieldKind::List { element } => {
             let layout = match field.data_type() {
-                DataType::List(_) => ListLayout::List,
-                DataType::LargeList(_) => ListLayout::LargeList,
-                DataType::ListView(_) => ListLayout::ListView,
-                DataType::LargeListView(_) => ListLayout::LargeListView,
-                DataType::FixedSizeList(_, size) => ListLayout::FixedSizeList(*size),
+                IrType::List(_) => ListLayout::List,
+                IrType::LargeList(_) => ListLayout::LargeList,
+                IrType::ListView(_) => ListLayout::ListView,
+                IrType::LargeListView(_) => ListLayout::LargeListView,
+                IrType::FixedSizeList(_, size) => ListLayout::FixedSizeList(*size),
                 _ => return Err(bad_tree(field)),
             };
             node.kind = match layout {
@@ -624,7 +624,7 @@ fn compile(
             }
         }
         ParquetFieldKind::Map { key, value } => {
-            let DataType::Map(_, _) = field.data_type() else {
+            let IrType::Map(_, _) = field.data_type() else {
                 return Err(bad_tree(field));
             };
             node.kind = PathKind::Offsets { bits: 32 };

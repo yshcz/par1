@@ -10,8 +10,8 @@
 //! with too. The arrays are valid for the checked constructors.
 
 use par1_ir::bit::BitChunks;
-use par1_ir::column::{ColumnData as C, IrColumn, IrNulls, Values};
-use par1_ir::schema::{DataType, Field};
+use par1_ir::column::{IrColumn, IrData as C, IrNulls, Values};
+use par1_ir::schema::{IrField, IrType};
 
 use crate::gather::{Span, gather, null_count, offsets32, offsets64};
 use par1_format::errors::{ParquetError, Result};
@@ -214,7 +214,7 @@ pub(super) fn assemble(
                 ))
             }),
         NodeKind::Struct { children } => {
-            let DataType::Struct(fields) = node.field.data_type() else {
+            let IrType::Struct(fields) = node.field.data_type() else {
                 return Err(disagree(node, "type"));
             };
             let nulls = match node.nullable {
@@ -248,10 +248,10 @@ pub(super) fn assemble(
                     node.field.name()
                 )));
             }
-            let DataType::Map(entries, _) = node.field.data_type() else {
+            let IrType::Map(entries, _) = node.field.data_type() else {
                 return Err(disagree(node, "type"));
             };
-            let DataType::Struct(fields) = entries.data_type() else {
+            let IrType::Struct(fields) = entries.data_type() else {
                 return Err(disagree(node, "type"));
             };
             if fields.len() != 2 || keys.len() != values.len() {
@@ -593,19 +593,19 @@ fn fixed_size_list(
 
 /// Required storage nodes get valid defaults, even if the requested schema
 /// relaxes their nullability. Padding does not create elements of a variable list.
-fn padding_field(node: &Node) -> Field {
+fn padding_field(node: &Node) -> IrField {
     let data_type = match &node.kind {
         NodeKind::Struct { children } => {
-            DataType::Struct(children.iter().map(padding_field).collect())
+            IrType::Struct(children.iter().map(padding_field).collect())
         }
         NodeKind::List {
             layout: ListLayout::FixedSizeList(size),
             element,
             ..
-        } => DataType::FixedSizeList(Box::new(padding_field(element)), *size),
+        } => IrType::FixedSizeList(Box::new(padding_field(element)), *size),
         _ => node.field.data_type().clone(),
     };
-    Field::new(node.field.name(), data_type, node.nullable)
+    IrField::new(node.field.name(), data_type, node.nullable)
 }
 
 #[cfg(test)]
@@ -701,7 +701,7 @@ mod tests {
 
         let make_leaf = |max_def: u8, list_defs: Vec<u8>| NestedLeaf {
             column: 0,
-            data_type: DataType::Int32,
+            data_type: IrType::Int32,
             shape: LeafShape {
                 max_def,
                 list_defs: list_defs.clone(),
@@ -720,7 +720,7 @@ mod tests {
 
         // Struct node at def=1, slot_def=0, slot_rep=0 with two leaves (flat + repeated).
         let struct_node = Node {
-            field: Field::new("s", DataType::Struct(vec![]), true),
+            field: IrField::new("s", IrType::Struct(vec![]), true),
             def: 1,
             rep: 0,
             slot_def: 0,
@@ -776,9 +776,9 @@ mod tests {
 
         // List node at elem_def=2, slot_def=0, rep=1 with two repeated leaves.
         let list_node = Node {
-            field: Field::new(
+            field: IrField::new(
                 "l",
-                DataType::List(Box::new(Field::new("item", DataType::Int32, true))),
+                IrType::List(Box::new(IrField::new("item", IrType::Int32, true))),
                 true,
             ),
             def: 2,
@@ -790,7 +790,7 @@ mod tests {
             kind: NodeKind::List {
                 layout: ListLayout::List,
                 element: Box::new(Node {
-                    field: Field::new("item", DataType::Int32, true),
+                    field: IrField::new("item", IrType::Int32, true),
                     def: 3,
                     rep: 1,
                     slot_def: 2,

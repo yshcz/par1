@@ -102,7 +102,7 @@ fn reader_root_paths() {
 
 #[test]
 fn reader_native_signatures() {
-    use par1::ir::schema::Schema;
+    use par1::ir::schema::IrSchema;
 
     type Reader = par1::ParquetReader<File>;
     type DecodeBatch = par1::Result<par1::PollDecode<IrBatch>>;
@@ -110,7 +110,7 @@ fn reader_native_signatures() {
     let _: fn(&mut Reader) -> NextBatch = Reader::next;
     let _: fn(&mut par1::RowGroupDecoder) -> NextBatch = par1::RowGroupDecoder::next_batch;
     let _: fn(&mut par1::FileDecoder) -> DecodeBatch = par1::FileDecoder::poll_batch;
-    let _: fn(&par1::PreparedMetadata, &Schema) -> par1::Result<par1::PreparedMetadata> =
+    let _: fn(&par1::PreparedMetadata, &IrSchema) -> par1::Result<par1::PreparedMetadata> =
         par1::PreparedMetadata::with_requested_schema;
     let _: fn(Mask<'_>) -> par1::RowSelection = par1::RowSelection::from_mask;
     let _: fn(&par1::RowSelection) -> Bitmap = par1::RowSelection::to_mask;

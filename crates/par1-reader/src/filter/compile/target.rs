@@ -4,7 +4,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{ConvertedType, PhysicalType, SortOrder};
-use par1_ir::schema::{DataType, ParquetField, ParquetFieldKind};
+use par1_ir::schema::{IrType, ParquetField, ParquetFieldKind};
 
 use super::super::{ColumnPred, ColumnTarget};
 use super::bind::bind_predicate;
@@ -200,7 +200,7 @@ pub(crate) fn compile_pred(
     // Fast path for IsNull / IsNotNull (valid on every non-repeated leaf type).
     match pred {
         ColumnPred::IsNull => {
-            let typed = if matches!(val_ty, DataType::Null) {
+            let typed = if matches!(val_ty, IrType::Null) {
                 TypedPred::AlwaysTrue
             } else {
                 TypedPred::IsNull
@@ -213,7 +213,7 @@ pub(crate) fn compile_pred(
             });
         }
         ColumnPred::IsNotNull => {
-            let typed = if matches!(val_ty, DataType::Null) {
+            let typed = if matches!(val_ty, IrType::Null) {
                 if null_allowed {
                     TypedPred::AlwaysTrue
                 } else {
@@ -291,21 +291,18 @@ fn compute_caps(
     // inside the target's exact domain `[lo, hi]`.
     let domain_guard = if physical == PhysicalType::INT32 {
         match val_ty {
-            DataType::Int8 => Some((i32::from(i8::MIN), i32::from(i8::MAX))),
-            DataType::Int16 => Some((i32::from(i16::MIN), i32::from(i16::MAX))),
-            DataType::UInt8 => Some((0, i32::from(u8::MAX))),
-            DataType::UInt16 => Some((0, i32::from(u16::MAX))),
+            IrType::Int8 => Some((i32::from(i8::MIN), i32::from(i8::MAX))),
+            IrType::Int16 => Some((i32::from(i16::MIN), i32::from(i16::MAX))),
+            IrType::UInt8 => Some((0, i32::from(u8::MAX))),
+            IrType::UInt16 => Some((0, i32::from(u16::MAX))),
             _ => None,
         }
     } else {
         None
     };
 
-    let is_utf8_replace = utf8_replace
-        && matches!(
-            val_ty,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        );
+    let is_utf8_replace =
+        utf8_replace && matches!(val_ty, IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View);
 
     let mut stats_order = !is_utf8_replace;
     let mut stats_eq = true;
@@ -315,10 +312,10 @@ fn compute_caps(
     let is_variable_byte_array_decimal = physical == PhysicalType::BYTE_ARRAY
         && matches!(
             val_ty,
-            DataType::Decimal32(_, _)
-                | DataType::Decimal64(_, _)
-                | DataType::Decimal128(_, _)
-                | DataType::Decimal256(_, _)
+            IrType::Decimal32(_, _)
+                | IrType::Decimal64(_, _)
+                | IrType::Decimal128(_, _)
+                | IrType::Decimal256(_, _)
         );
     let mut bloom = physical != PhysicalType::BOOLEAN
         && !is_variable_byte_array_decimal

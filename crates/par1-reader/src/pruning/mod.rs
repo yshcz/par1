@@ -17,8 +17,8 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::PhysicalType;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData, Values};
-use par1_ir::schema::{DataType as IrType, Field as IrField};
+use par1_ir::column::{IrData, Values};
+use par1_ir::schema::{IrField, IrType};
 use par1_ir::{IrColumn, IrNulls};
 
 use crate::filter::ScalarValue;
@@ -42,7 +42,7 @@ fn counts_column(counts: Vec<Option<u64>>) -> Result<IrColumn> {
     }
     let nulls = (set != len).then(|| IrNulls::from_valid_bits(bits.finish_bitmap()));
     Ok(IrColumn::new(
-        ColumnData::UInt64(Values::Owned(slots)),
+        IrData::UInt64(Values::Owned(slots)),
         0,
         len,
         nulls,
@@ -344,7 +344,7 @@ impl<'a> StatisticsConverter<'a> {
         // Bounds that cannot be materialized, such as out-of-range narrow
         // integers and invalid UTF-8, also report NULL exactness.
         let converted = stat_column(&values, self.ir_value_type(), descr.physical_type())?;
-        let is_null_type = matches!(converted.data(), ColumnData::Null);
+        let is_null_type = matches!(converted.data(), IrData::Null);
         let validity = converted.nulls().map(par1_ir::IrNulls::mask);
         let flags: Vec<Option<StatValueRef<'_>>> = meta_flags
             .into_iter()

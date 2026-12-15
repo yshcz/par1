@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType as A, Field as ArrowField, Schema as ArrowSchema};
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::schema::{DataType as I, Field, IntervalUnit, Schema, TimeUnit};
+use par1_ir::schema::{IntervalUnit, IrField, IrSchema, IrType as I, TimeUnit};
 
 use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
 
 /// Translates an IR schema to Arrow without touching any column data.
-pub fn schema_to_arrow(schema: &Schema) -> Result<arrow_schema::SchemaRef> {
+pub fn schema_to_arrow(schema: &IrSchema) -> Result<arrow_schema::SchemaRef> {
     let fields = schema
         .fields()
         .iter()
@@ -26,11 +26,11 @@ pub fn schema_to_arrow(schema: &Schema) -> Result<arrow_schema::SchemaRef> {
 }
 
 /// Translates an IR field to Arrow.
-pub fn field_to_arrow(field: &Field) -> Result<arrow_schema::FieldRef> {
+pub fn field_to_arrow(field: &IrField) -> Result<arrow_schema::FieldRef> {
     field_to_arrow_at(field, MAX_TYPE_DEPTH)
 }
 
-fn field_to_arrow_at(field: &Field, remaining: usize) -> Result<arrow_schema::FieldRef> {
+fn field_to_arrow_at(field: &IrField, remaining: usize) -> Result<arrow_schema::FieldRef> {
     Ok(Arc::new(
         ArrowField::new(
             field.name(),
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn translates_field_metadata_and_schema_shape() {
-        let native_field = Field::new("id", I::Int32, false);
+        let native_field = IrField::new("id", I::Int32, false);
         let arrow_field = field_to_arrow(&native_field).unwrap();
         let arrow = ArrowSchema::new_with_metadata(
             vec![arrow_field],
@@ -158,13 +158,13 @@ mod tests {
                     arrow = A::Dictionary(Box::new(A::Int32), Box::new(arrow));
                 }
                 1 => {
-                    native = I::List(Box::new(Field::new("item", native, true)));
+                    native = I::List(Box::new(IrField::new("item", native, true)));
                     arrow = A::List(Arc::new(ArrowField::new("item", arrow, true)));
                 }
                 _ => {
                     native = I::RunEndEncoded(
-                        Box::new(Field::new("ends", I::Int32, false)),
-                        Box::new(Field::new("values", native, true)),
+                        Box::new(IrField::new("ends", I::Int32, false)),
+                        Box::new(IrField::new("values", native, true)),
                     );
                     arrow = A::RunEndEncoded(
                         Arc::new(ArrowField::new("ends", A::Int32, false)),

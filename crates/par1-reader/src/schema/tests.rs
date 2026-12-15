@@ -1,6 +1,6 @@
 use par1_format::schema::PrimitiveType;
 use par1_format::types::PhysicalType as Physical;
-use par1_ir::schema::{DataType, LossyTarget, TimeUnit};
+use par1_ir::schema::{IrType, LossyTarget, TimeUnit};
 
 use super::primitive;
 
@@ -10,13 +10,13 @@ fn primitive_defaults_and_compatible_hints() {
         .build()
         .unwrap();
     let default = primitive::default_type(&binary);
-    assert_eq!(default, DataType::Binary);
+    assert_eq!(default, IrType::Binary);
     assert!(primitive::is_unannotated_binary(&binary));
     let text = primitive::binary_as_string(default.clone());
-    assert_eq!(primitive::view_type(text), DataType::Utf8View);
+    assert_eq!(primitive::view_type(text), IrType::Utf8View);
 
-    let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
-    assert!(primitive::is_dictionary_value(&DataType::Utf8));
+    let dictionary = IrType::Dictionary(Box::new(IrType::Int8), Box::new(IrType::Utf8));
+    assert!(primitive::is_dictionary_value(&IrType::Utf8));
     assert_eq!(
         primitive::hinted_type(&default, Physical::BYTE_ARRAY, &dictionary),
         dictionary
@@ -24,7 +24,7 @@ fn primitive_defaults_and_compatible_hints() {
     assert!(!primitive::accepts(
         &default,
         Physical::BYTE_ARRAY,
-        &DataType::Int32
+        &IrType::Int32
     ));
 
     let timestamp = PrimitiveType::builder("t", Physical::INT96)
@@ -34,7 +34,7 @@ fn primitive_defaults_and_compatible_hints() {
         primitive::lossy(
             &primitive::default_type(&timestamp),
             Physical::INT96,
-            &DataType::Timestamp(TimeUnit::Microsecond, None),
+            &IrType::Timestamp(TimeUnit::Microsecond, None),
         ),
         Some(LossyTarget::Int96BelowUnit)
     );
@@ -56,7 +56,7 @@ fn native_metadata_remaps_keep_the_footer_and_page_provider() {
     let metadata = PreparedMetadata::try_new(Arc::clone(&parquet), 100, Default::default())
         .unwrap()
         .with_page_index(Arc::new(ParquetPageIndex::default()));
-    let requested = par1_ir::schema::Schema::new(vec![metadata.schema().fields()[1].clone()]);
+    let requested = par1_ir::schema::IrSchema::new(vec![metadata.schema().fields()[1].clone()]);
     let remapped = metadata.with_requested_schema(&requested).unwrap();
     assert_eq!(remapped.schema().as_ref(), &requested);
     assert!(remapped.leaf_mapping().field_for_leaf(0).is_none());
@@ -127,7 +127,7 @@ fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
         let remapped = metadata.with_requested_schema(requested).unwrap();
         assert_eq!(remapped.schema(), requested);
 
-        let hint = par1_ir::schema::Schema::new_with_metadata(
+        let hint = par1_ir::schema::IrSchema::new_with_metadata(
             requested.fields().to_vec(),
             [("test_hint".into(), "present".into())],
         );
@@ -185,13 +185,13 @@ fn hints_change_native_types_but_keep_levels() {
         retarget::{Context, apply_hints},
         visitor::Visitor,
     };
-    use par1_ir::schema::Field;
+    use par1_ir::schema::IrField;
 
     let schema = nested_schema();
     let roots = Visitor::visit_schema(&schema).unwrap();
     let hints = [
         roots[0].field().clone(),
-        Field::new("b", DataType::LargeUtf8, false),
+        IrField::new("b", IrType::LargeUtf8, false),
     ];
     let options = SchemaOptions {
         force_view_types: true,
@@ -202,7 +202,7 @@ fn hints_change_native_types_but_keep_levels() {
         options: &options,
     };
     let fields = apply_hints(&roots, Some(&hints), &context).unwrap();
-    assert_eq!(fields[1].field().data_type(), &DataType::Utf8View);
+    assert_eq!(fields[1].field().data_type(), &IrType::Utf8View);
     assert_eq!(fields[0].def_level(), roots[0].def_level());
 }
 
@@ -213,13 +213,13 @@ fn requested_fields_match_by_id_or_position_across_names() {
         retarget::{Context, retarget_fields},
         visitor::Visitor,
     };
-    use par1_ir::schema::{Field, FieldMatching, PARQUET_FIELD_ID_META_KEY};
+    use par1_ir::schema::{FieldMatching, IrField, PARQUET_FIELD_ID_META_KEY};
 
     let schema = nested_schema();
     let roots = Visitor::visit_schema(&schema).unwrap();
-    let item = Field::new("renamed_item", DataType::Int32, true);
+    let item = IrField::new("renamed_item", IrType::Int32, true);
     let requested = [
-        Field::new("renamed_list", DataType::List(Box::new(item)), true)
+        IrField::new("renamed_list", IrType::List(Box::new(item)), true)
             .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_owned(), "3".to_owned())]),
     ];
     let options = SchemaOptions::default();

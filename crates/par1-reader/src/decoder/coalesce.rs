@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, Offsets, Scalar, Values};
-use par1_ir::schema::{DataType as D, Field as IrField, Schema};
+use par1_ir::column::{IrData as C, Offsets, Scalar, Values};
+use par1_ir::schema::{IrField, IrSchema, IrType as D};
 use par1_ir::{IrBatch, IrColumn, IrNulls, Offset};
 
 use crate::gather::{
@@ -145,7 +145,7 @@ pub(crate) fn unique_retained_column_bytes(
 
 /// Concatenates batches without duplicating a single batch's owned buffers.
 pub(crate) fn concat_ir_batches(
-    schema: &Arc<Schema>,
+    schema: &Arc<IrSchema>,
     mut batches: Vec<IrBatch>,
 ) -> Result<IrBatch> {
     if batches
@@ -985,7 +985,7 @@ mod ir_tests {
     fn batch(ty: D, column: IrColumn) -> IrBatch {
         let len = column.len();
         IrBatch::with_schema(
-            Schema::new(vec![IrField::new("c", ty, true)]),
+            IrSchema::new(vec![IrField::new("c", ty, true)]),
             vec![column],
             len,
         )
@@ -1035,7 +1035,7 @@ mod ir_tests {
         };
         assert_eq!(values.as_slice().unwrap().as_ptr(), ptr);
 
-        let schema = Arc::new(Schema::new(vec![]));
+        let schema = Arc::new(IrSchema::new(vec![]));
         let batches = [2, 3].map(|len| IrBatch::new(Arc::clone(&schema), vec![], len).unwrap());
         let result = concat_ir_batches(&schema, batches.into()).unwrap();
         assert_eq!(result.row_count(), 5);

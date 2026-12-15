@@ -1,6 +1,6 @@
 //! Project a field tree onto a set of leaves.
 
-use par1_ir::schema::{DataType, Field};
+use par1_ir::schema::{IrField, IrType};
 
 use super::{ParquetField, ParquetFieldKind};
 
@@ -17,8 +17,9 @@ fn any_selected(node: &ParquetField, selected: &[bool]) -> bool {
     }
 }
 
-fn with_type(field: &Field, data_type: DataType) -> Field {
-    Field::new(field.name(), data_type, field.is_nullable()).with_metadata(field.metadata().clone())
+fn with_type(field: &IrField, data_type: IrType) -> IrField {
+    IrField::new(field.name(), data_type, field.is_nullable())
+        .with_metadata(field.metadata().clone())
 }
 
 /// `node` with the leaves `selected` and the groups above them; `None`
@@ -37,13 +38,13 @@ pub(super) fn project(node: &ParquetField, selected: &[bool]) -> Option<ParquetF
                 return None;
             }
             let value = project(value, selected).unwrap_or_else(|| value.as_ref().clone());
-            let DataType::Map(entries, sorted) = node.field().data_type() else {
+            let IrType::Map(entries, sorted) = node.field().data_type() else {
                 return Some(node.clone());
             };
             let kv = vec![key.field().clone(), value.field().clone()];
-            let entries = with_type(entries, DataType::Struct(kv));
+            let entries = with_type(entries, IrType::Struct(kv));
             (
-                with_type(node.field(), DataType::Map(Box::new(entries), *sorted)),
+                with_type(node.field(), IrType::Map(Box::new(entries), *sorted)),
                 ParquetFieldKind::Map {
                     key: key.clone(),
                     value: Box::new(value),
@@ -58,9 +59,9 @@ pub(super) fn project(node: &ParquetField, selected: &[bool]) -> Option<ParquetF
             if children.is_empty() {
                 return None;
             }
-            let fields: Vec<Field> = children.iter().map(|c| c.field().clone()).collect();
+            let fields: Vec<IrField> = children.iter().map(|c| c.field().clone()).collect();
             (
-                with_type(node.field(), DataType::Struct(fields)),
+                with_type(node.field(), IrType::Struct(fields)),
                 ParquetFieldKind::Struct { children },
             )
         }
@@ -68,11 +69,11 @@ pub(super) fn project(node: &ParquetField, selected: &[bool]) -> Option<ParquetF
             let element = project(element, selected)?;
             let item = Box::new(element.field().clone());
             let data_type = match node.field().data_type() {
-                DataType::LargeList(_) => DataType::LargeList(item),
-                DataType::ListView(_) => DataType::ListView(item),
-                DataType::LargeListView(_) => DataType::LargeListView(item),
-                DataType::FixedSizeList(_, size) => DataType::FixedSizeList(item, *size),
-                _ => DataType::List(item),
+                IrType::LargeList(_) => IrType::LargeList(item),
+                IrType::ListView(_) => IrType::ListView(item),
+                IrType::LargeListView(_) => IrType::LargeListView(item),
+                IrType::FixedSizeList(_, size) => IrType::FixedSizeList(item, *size),
+                _ => IrType::List(item),
             };
             (
                 with_type(node.field(), data_type),

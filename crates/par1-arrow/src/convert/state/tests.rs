@@ -1,8 +1,8 @@
 use arrow_array::types::Int8Type;
 use arrow_array::{DictionaryArray, Int32Array, ListArray, StructArray};
 use arrow_buffer::NullBuffer;
-use par1_ir::column::{ColumnData as C, Offsets};
-use par1_ir::schema::{DataType as I, Field};
+use par1_ir::column::{IrData as C, Offsets};
+use par1_ir::schema::{IrField, IrType as I};
 
 use super::*;
 use crate::schema::depth::MAX_TYPE_DEPTH;
@@ -53,11 +53,11 @@ fn nested_values(array: &dyn Array) -> &ArrayRef {
 
 #[test]
 fn flat_and_nested_dictionaries_keep_identity_until_replaced() {
-    let dictionary_field = Field::new("dict", dictionary_type(), false);
-    let list_item = Field::new("item", I::Struct(vec![dictionary_field.clone()]), false);
-    let schema = Arc::new(Schema::new(vec![
+    let dictionary_field = IrField::new("dict", dictionary_type(), false);
+    let list_item = IrField::new("item", I::Struct(vec![dictionary_field.clone()]), false);
+    let schema = Arc::new(IrSchema::new(vec![
         dictionary_field,
-        Field::new("list", I::List(Box::new(list_item)), false),
+        IrField::new("list", I::List(Box::new(list_item)), false),
     ]));
     let batch = |flat, nested| {
         let child = IrColumn::new(C::Struct(vec![dictionary(nested)]), 0, 2, None).unwrap();
@@ -183,7 +183,7 @@ fn nullable_mask_intersects_independently_sliced_windows() {
 
 #[test]
 fn empty_projection_keeps_row_count_and_rejects_a_different_schema() {
-    let schema = Arc::new(Schema::new(vec![]));
+    let schema = Arc::new(IrSchema::new(vec![]));
     let mut converter = ArrowBatchConverter::try_new(Arc::clone(&schema)).unwrap();
     let batch = IrBatch::new(schema, vec![], 7).unwrap();
     let output = converter.convert(batch).unwrap();
@@ -191,7 +191,7 @@ fn empty_projection_keeps_row_count_and_rejects_a_different_schema() {
     assert_eq!(output.num_rows(), 7);
     assert!(Arc::ptr_eq(output.schema_ref(), converter.schema()));
 
-    let other = Schema::new_with_metadata(vec![], [("source".into(), "other".into())]);
+    let other = IrSchema::new_with_metadata(vec![], [("source".into(), "other".into())]);
     assert!(
         converter
             .convert(IrBatch::with_schema(other, vec![], 7).unwrap())
@@ -219,20 +219,20 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     let page1 = Bytes::from_owner(ArcVec(backing));
     let page1_sb = SharedBuffer::from(page1.clone());
 
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("s", I::Utf8View, false),
-        Field::new("b", I::UInt8, false),
-        Field::new(
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("s", I::Utf8View, false),
+        IrField::new("b", I::UInt8, false),
+        IrField::new(
             "ts_utc",
             I::Timestamp(IrTimeUnit::Microsecond, Some(Arc::from("UTC"))),
             false,
         ),
-        Field::new(
+        IrField::new(
             "ts_naive",
             I::Timestamp(IrTimeUnit::Millisecond, None),
             false,
         ),
-        Field::new("dec128", I::Decimal128(18, 4), false),
+        IrField::new("dec128", I::Decimal128(18, 4), false),
     ]));
     let mut converter = ArrowBatchConverter::try_new(Arc::clone(&schema)).unwrap();
 
@@ -382,30 +382,30 @@ fn nested_column_plan_reuses_per_leaf_shared_buf_cache_across_batches() {
     let (page_p, weak_p) = make_tracked(b"prim_page_payload_0123456789abcdef".to_vec());
     let (page_f, weak_f) = make_tracked(b"fsl_long_enough_0_fsl_long_enough_1".to_vec());
 
-    let map_entries = Field::new(
+    let map_entries = IrField::new(
         "entries",
         I::Struct(vec![
-            Field::new("key", I::Utf8View, false),
-            Field::new("value", I::Utf8View, true),
+            IrField::new("key", I::Utf8View, false),
+            IrField::new("value", I::Utf8View, true),
         ]),
         false,
     );
-    let schema = Arc::new(Schema::new(vec![
-        Field::new(
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new(
             "nested_struct",
             I::Struct(vec![
-                Field::new("m", I::Map(Box::new(map_entries), false), true),
-                Field::new(
+                IrField::new("m", I::Map(Box::new(map_entries), false), true),
+                IrField::new(
                     "lst",
-                    I::List(Box::new(Field::new("item", I::UInt8, false))),
+                    I::List(Box::new(IrField::new("item", I::UInt8, false))),
                     true,
                 ),
             ]),
             true,
         ),
-        Field::new(
+        IrField::new(
             "fsl",
-            I::FixedSizeList(Box::new(Field::new("item", I::Utf8View, true)), 1),
+            I::FixedSizeList(Box::new(IrField::new("item", I::Utf8View, true)), 1),
             true,
         ),
     ]));

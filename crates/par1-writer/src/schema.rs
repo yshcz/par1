@@ -3,7 +3,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
 use par1_format::types::{ConvertedType, LogicalType, PhysicalType, Repetition, TimeUnit};
-use par1_ir::schema::{DataType, Field, Schema, TimeUnit as IrTimeUnit};
+use par1_ir::schema::{IrField, IrSchema, IrType, TimeUnit as IrTimeUnit};
 
 const DEFAULT_SCHEMA_ROOT: &str = "par1_schema";
 
@@ -31,7 +31,7 @@ fn invalid_input(message: String) -> ParquetError {
 /// values), a decimal that Parquet cannot annotate (precision 0, negative
 /// scale, scale above precision), a negative `FixedSizeBinary` length, or a `Time32`/`Time64` of an unsupported unit.
 pub(crate) fn ir_to_parquet_schema(
-    schema: &Schema,
+    schema: &IrSchema,
     coerce_types: bool,
     schema_root: Option<&str>,
 ) -> Result<SchemaDescriptor> {
@@ -52,25 +52,25 @@ pub(crate) fn ir_to_parquet_schema(
 /// Rejects map keys that are nullable once dictionary and run-end encoding
 /// are looked through, and map entries that are not a struct of two fields,
 /// anywhere in `data_type`.
-fn validate_map_key_type(data_type: &DataType) -> Result<()> {
+fn validate_map_key_type(data_type: &IrType) -> Result<()> {
     match data_type {
-        DataType::Map(entries, _) => {
-            let DataType::Struct(fields) = entries.data_type() else {
+        IrType::Map(entries, _) => {
+            let IrType::Struct(fields) = entries.data_type() else {
                 return Err(invalid_input(
-                    "DataType::Map should contain a struct field child".to_string(),
+                    "IrType::Map should contain a struct field child".to_string(),
                 ));
             };
             let [key, _] = fields.as_slice() else {
                 return Err(invalid_input(
-                    "DataType::Map entries must contain two fields".to_string(),
+                    "IrType::Map entries must contain two fields".to_string(),
                 ));
             };
             let mut key_type = key.data_type();
             let mut nullable = key.is_nullable();
             loop {
                 match key_type {
-                    DataType::Dictionary(_, value) => key_type = value,
-                    DataType::RunEndEncoded(_, value) => {
+                    IrType::Dictionary(_, value) => key_type = value,
+                    IrType::RunEndEncoded(_, value) => {
                         nullable |= value.is_nullable();
                         key_type = value.data_type();
                     }
@@ -85,21 +85,21 @@ fn validate_map_key_type(data_type: &DataType) -> Result<()> {
             }
             validate_map_key_type(entries.data_type())
         }
-        DataType::Struct(fields) => fields
+        IrType::Struct(fields) => fields
             .iter()
             .try_for_each(|field| validate_map_key_type(field.data_type())),
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::RunEndEncoded(_, field) => validate_map_key_type(field.data_type()),
-        DataType::Dictionary(_, value) => validate_map_key_type(value),
+        IrType::List(field)
+        | IrType::LargeList(field)
+        | IrType::FixedSizeList(field, _)
+        | IrType::ListView(field)
+        | IrType::LargeListView(field)
+        | IrType::RunEndEncoded(_, field) => validate_map_key_type(field.data_type()),
+        IrType::Dictionary(_, value) => validate_map_key_type(value),
         _ => Ok(()),
     }
 }
 
-fn convert_field(field: &Field, coerce_types: bool) -> Result<SchemaType> {
+fn convert_field(field: &IrField, coerce_types: bool) -> Result<SchemaType> {
     convert(
         field,
         field.name(),
@@ -113,9 +113,9 @@ fn convert_field(field: &Field, coerce_types: bool) -> Result<SchemaType> {
 /// nullable when `nullable`; its metadata (field id, `adjusted_to_utc`) is
 /// taken as it is.
 fn convert(
-    field: &Field,
+    field: &IrField,
     name: &str,
-    data_type: &DataType,
+    data_type: &IrType,
     nullable: bool,
     coerce_types: bool,
 ) -> Result<SchemaType> {
@@ -146,28 +146,28 @@ fn convert(
             .into())
     };
     match data_type {
-        DataType::Null => Ok(leaf(PhysicalType::INT32)
+        IrType::Null => Ok(leaf(PhysicalType::INT32)
             .with_logical_type(LogicalType::Unknown)
             .build()?
             .into()),
-        DataType::Boolean => Ok(leaf(PhysicalType::BOOLEAN).build()?.into()),
-        DataType::Int8 => integer(PhysicalType::INT32, 8, true),
-        DataType::Int16 => integer(PhysicalType::INT32, 16, true),
-        DataType::Int32 => Ok(leaf(PhysicalType::INT32).build()?.into()),
-        DataType::Int64 => Ok(leaf(PhysicalType::INT64).build()?.into()),
-        DataType::UInt8 => integer(PhysicalType::INT32, 8, false),
-        DataType::UInt16 => integer(PhysicalType::INT32, 16, false),
-        DataType::UInt32 => integer(PhysicalType::INT32, 32, false),
-        DataType::UInt64 => integer(PhysicalType::INT64, 64, false),
-        DataType::Float16 => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
+        IrType::Boolean => Ok(leaf(PhysicalType::BOOLEAN).build()?.into()),
+        IrType::Int8 => integer(PhysicalType::INT32, 8, true),
+        IrType::Int16 => integer(PhysicalType::INT32, 16, true),
+        IrType::Int32 => Ok(leaf(PhysicalType::INT32).build()?.into()),
+        IrType::Int64 => Ok(leaf(PhysicalType::INT64).build()?.into()),
+        IrType::UInt8 => integer(PhysicalType::INT32, 8, false),
+        IrType::UInt16 => integer(PhysicalType::INT32, 16, false),
+        IrType::UInt32 => integer(PhysicalType::INT32, 32, false),
+        IrType::UInt64 => integer(PhysicalType::INT64, 64, false),
+        IrType::Float16 => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
             .with_logical_type(LogicalType::Float16)
             .with_length(2)
             .build()?
             .into()),
-        DataType::Float32 => Ok(leaf(PhysicalType::FLOAT).build()?.into()),
-        DataType::Float64 => Ok(leaf(PhysicalType::DOUBLE).build()?.into()),
-        DataType::Duration(_) => Ok(leaf(PhysicalType::INT64).build()?.into()),
-        DataType::Timestamp(unit, tz) => {
+        IrType::Float32 => Ok(leaf(PhysicalType::FLOAT).build()?.into()),
+        IrType::Float64 => Ok(leaf(PhysicalType::DOUBLE).build()?.into()),
+        IrType::Duration(_) => Ok(leaf(PhysicalType::INT64).build()?.into()),
+        IrType::Timestamp(unit, tz) => {
             let unit = match unit {
                 // A logical timestamp or time cannot be in seconds.
                 IrTimeUnit::Second => return Ok(leaf(PhysicalType::INT64).build()?.into()),
@@ -182,50 +182,50 @@ fn convert(
                 .build()?
                 .into())
         }
-        DataType::Date32 => Ok(leaf(PhysicalType::INT32)
+        IrType::Date32 => Ok(leaf(PhysicalType::INT32)
             .with_logical_type(LogicalType::Date)
             .build()?
             .into()),
-        DataType::Date64 if coerce_types => Ok(leaf(PhysicalType::INT32)
+        IrType::Date64 if coerce_types => Ok(leaf(PhysicalType::INT32)
             .with_logical_type(LogicalType::Date)
             .build()?
             .into()),
-        DataType::Date64 => Ok(leaf(PhysicalType::INT64).build()?.into()),
-        DataType::Time32(IrTimeUnit::Second) => Ok(leaf(PhysicalType::INT32).build()?.into()),
-        DataType::Time32(IrTimeUnit::Millisecond) => Ok(leaf(PhysicalType::INT32)
+        IrType::Date64 => Ok(leaf(PhysicalType::INT64).build()?.into()),
+        IrType::Time32(IrTimeUnit::Second) => Ok(leaf(PhysicalType::INT32).build()?.into()),
+        IrType::Time32(IrTimeUnit::Millisecond) => Ok(leaf(PhysicalType::INT32)
             .with_logical_type(time_type(field, TimeUnit::MILLIS))
             .build()?
             .into()),
-        DataType::Time64(IrTimeUnit::Microsecond) => Ok(leaf(PhysicalType::INT64)
+        IrType::Time64(IrTimeUnit::Microsecond) => Ok(leaf(PhysicalType::INT64)
             .with_logical_type(time_type(field, TimeUnit::MICROS))
             .build()?
             .into()),
-        DataType::Time64(IrTimeUnit::Nanosecond) => Ok(leaf(PhysicalType::INT64)
+        IrType::Time64(IrTimeUnit::Nanosecond) => Ok(leaf(PhysicalType::INT64)
             .with_logical_type(time_type(field, TimeUnit::NANOS))
             .build()?
             .into()),
-        DataType::Time32(unit) => Err(invalid_input(format!(
+        IrType::Time32(unit) => Err(invalid_input(format!(
             "Invalid unit for Time32: {unit:?} of field '{name}'"
         ))),
-        DataType::Time64(unit) => Err(invalid_input(format!(
+        IrType::Time64(unit) => Err(invalid_input(format!(
             "Invalid unit for Time64: {unit:?} of field '{name}'"
         ))),
-        DataType::Interval(_) => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
+        IrType::Interval(_) => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
             .with_converted_type(ConvertedType::INTERVAL)
             .with_length(12)
             .build()?
             .into()),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+        IrType::Binary | IrType::LargeBinary | IrType::BinaryView => {
             Ok(leaf(PhysicalType::BYTE_ARRAY).build()?.into())
         }
-        DataType::FixedSizeBinary(length) => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
+        IrType::FixedSizeBinary(length) => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
             .with_length(*length)
             .build()?
             .into()),
-        DataType::Decimal32(precision, scale)
-        | DataType::Decimal64(precision, scale)
-        | DataType::Decimal128(precision, scale)
-        | DataType::Decimal256(precision, scale) => {
+        IrType::Decimal32(precision, scale)
+        | IrType::Decimal64(precision, scale)
+        | IrType::Decimal128(precision, scale)
+        | IrType::Decimal256(precision, scale) => {
             // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#decimal
             let (physical_type, length) = match precision {
                 1..=9 => (PhysicalType::INT32, None),
@@ -244,17 +244,15 @@ fn convert(
                 .build()?
                 .into())
         }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            Ok(leaf(PhysicalType::BYTE_ARRAY)
-                .with_logical_type(LogicalType::String)
-                .build()?
-                .into())
-        }
-        DataType::List(element)
-        | DataType::FixedSizeList(element, _)
-        | DataType::LargeList(element)
-        | DataType::ListView(element)
-        | DataType::LargeListView(element) => {
+        IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => Ok(leaf(PhysicalType::BYTE_ARRAY)
+            .with_logical_type(LogicalType::String)
+            .build()?
+            .into()),
+        IrType::List(element)
+        | IrType::FixedSizeList(element, _)
+        | IrType::LargeList(element)
+        | IrType::ListView(element)
+        | IrType::LargeListView(element) => {
             let element_name = if coerce_types {
                 LIST_ELEMENT_NAME
             } else {
@@ -273,7 +271,7 @@ fn convert(
                 .build()?;
             group(name, LogicalType::List, list.into())
         }
-        DataType::Struct(fields) => {
+        IrType::Struct(fields) => {
             if fields.is_empty() {
                 return Err(invalid_input(
                     "Parquet does not support writing empty structs".to_string(),
@@ -290,15 +288,15 @@ fn convert(
                 .build()?
                 .into())
         }
-        DataType::Map(entries, _) => {
-            let DataType::Struct(entry_fields) = entries.data_type() else {
+        IrType::Map(entries, _) => {
+            let IrType::Struct(entry_fields) = entries.data_type() else {
                 return Err(invalid_input(
-                    "DataType::Map should contain a struct field child".to_string(),
+                    "IrType::Map should contain a struct field child".to_string(),
                 ));
             };
             let [key, value] = entry_fields.as_slice() else {
                 return Err(invalid_input(
-                    "DataType::Map entries must contain two fields".to_string(),
+                    "IrType::Map entries must contain two fields".to_string(),
                 ));
             };
             let (entries_name, key_name, value_name) = if coerce_types {
@@ -327,10 +325,10 @@ fn convert(
             group(name, LogicalType::Map, entries.into())
         }
         // Dictionary encoding is not part of the schema.
-        DataType::Dictionary(_, value) => convert(field, name, value, nullable, coerce_types),
+        IrType::Dictionary(_, value) => convert(field, name, value, nullable, coerce_types),
         // Run-end encoding is a physical layout: the column has the type of
         // the values, and is optional when the runs or the values are.
-        DataType::RunEndEncoded(_, values) => convert(
+        IrType::RunEndEncoded(_, values) => convert(
             field,
             name,
             values.data_type(),
@@ -345,7 +343,7 @@ fn convert(
 
 /// A `TIME` of `unit`, adjusted to UTC when the field's metadata has the key
 /// `adjusted_to_utc` (whatever its value).
-fn time_type(field: &Field, unit: TimeUnit) -> LogicalType {
+fn time_type(field: &IrField, unit: TimeUnit) -> LogicalType {
     LogicalType::time(field.metadata().contains_key("adjusted_to_utc"), unit)
 }
 

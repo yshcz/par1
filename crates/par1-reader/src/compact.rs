@@ -6,8 +6,8 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, DayTime, Int256, MonthDayNano, Offsets, Scalar, Values};
-use par1_ir::schema::DataType as D;
+use par1_ir::column::{DayTime, Int256, IrData as C, MonthDayNano, Offsets, Scalar, Values};
+use par1_ir::schema::IrType as D;
 use par1_ir::{IrColumn, IrNulls, Offset};
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::validity::compact_copy_width;
@@ -791,7 +791,7 @@ mod tests {
 
     #[test]
     fn ir_compact_boolean_and_struct_keep_separate_validity() {
-        use par1_ir::schema::Field;
+        use par1_ir::schema::IrField;
 
         let bits: Vec<_> = (0..141).map(|i| i % 3 == 1).collect();
         let mut builder = BitBufferBuilder::new(bits.len());
@@ -812,7 +812,7 @@ mod tests {
             Some(ir_validity(&parent_nulls).slice(9, 130).unwrap()),
         )
         .unwrap();
-        let ty = D::Struct(vec![Field::new("flag", D::Boolean, true)]);
+        let ty = D::Struct(vec![IrField::new("flag", D::Boolean, true)]);
         let pick = selection((0..130).map(|i| i % 4 != 1).collect());
         let out = compact_column(source, &ty, &pick).unwrap();
         let C::Struct(children) = out.data() else {
@@ -835,10 +835,10 @@ mod tests {
 
     #[test]
     fn ir_compact_list_views_and_fixed_size_lists_follow_child_windows() {
-        use par1_ir::schema::Field;
+        use par1_ir::schema::IrField;
 
         let pick = selection(vec![true, false, true]);
-        let field = Box::new(Field::new("item", D::Int32, true));
+        let field = Box::new(IrField::new("item", D::Int32, true));
         let fixed = IrColumn::new(
             C::FixedSizeList {
                 size: 2,
@@ -888,13 +888,13 @@ mod tests {
 
     #[test]
     fn ir_compact_map_rebases_a_sliced_parent_and_keeps_nulls() {
-        use par1_ir::schema::Field;
+        use par1_ir::schema::IrField;
 
         let entries_ty = D::Struct(vec![
-            Field::new("key", D::Utf8, false),
-            Field::new("value", D::Int64, true),
+            IrField::new("key", D::Utf8, false),
+            IrField::new("value", D::Int64, true),
         ]);
-        let ty = D::Map(Box::new(Field::new("entries", entries_ty, false)), false);
+        let ty = D::Map(Box::new(IrField::new("entries", entries_ty, false)), false);
         let keys = IrColumn::new(
             C::Binary {
                 offsets: Offsets::I32(Values::Owned((0..=7).collect())),
@@ -956,9 +956,9 @@ mod tests {
 
     #[test]
     fn ir_compact_sliced_list_with_no_or_all_rows_selected() {
-        use par1_ir::schema::Field;
+        use par1_ir::schema::IrField;
 
-        let ty = D::List(Box::new(Field::new("item", D::Int32, true)));
+        let ty = D::List(Box::new(IrField::new("item", D::Int32, true)));
         for selected in [false, true] {
             let values = vec![10, 11, 12, 13];
             let ptr = values.as_ptr();
@@ -995,7 +995,7 @@ mod tests {
 
     #[test]
     fn ir_compact_null_list_keeps_its_partly_valid_child_range() {
-        use par1_ir::schema::Field;
+        use par1_ir::schema::IrField;
 
         let child = IrColumn::new(
             C::Int32(Values::Owned(vec![10, 11, 12, 13, 14])),
@@ -1015,7 +1015,7 @@ mod tests {
             Some(ir_validity(&[false, true, true])),
         )
         .unwrap();
-        let ty = D::List(Box::new(Field::new("item", D::Int32, true)));
+        let ty = D::List(Box::new(IrField::new("item", D::Int32, true)));
         let out = compact_column(input, &ty, &selection(vec![true, false, true])).unwrap();
         let C::List { offsets, child, .. } = out.data() else {
             panic!("expected list");
@@ -1040,7 +1040,7 @@ mod tests {
 
     #[test]
     fn ir_compact_lists_keep_owned_view_backing() {
-        use par1_ir::schema::Field;
+        use par1_ir::schema::IrField;
         use par1_kernel::plain::decode_bytes::view_of;
 
         let buffer = b"this view is external".to_vec();
@@ -1067,7 +1067,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let ty = D::List(Box::new(Field::new("item", D::Utf8View, true)));
+        let ty = D::List(Box::new(IrField::new("item", D::Utf8View, true)));
         let out = compact_column(input, &ty, &selection(vec![true, false, true])).unwrap();
         let C::List { child, .. } = out.data() else {
             panic!("expected list");
@@ -1082,7 +1082,7 @@ mod tests {
 
     #[test]
     fn ir_compact_lists_match_selected_rows_across_words() {
-        use par1_ir::schema::Field;
+        use par1_ir::schema::IrField;
 
         const ROWS: usize = 257;
         const PARENT_OFFSET: usize = 3;
@@ -1103,7 +1103,7 @@ mod tests {
         let child_valid: Vec<_> = (0..child_len + CHILD_VALIDITY_OFFSET)
             .map(|i| i % 5 > 1)
             .collect();
-        let field = Box::new(Field::new("item", D::Int32, true));
+        let field = Box::new(IrField::new("item", D::Int32, true));
         for large in [false, true] {
             let ty = if large {
                 D::LargeList(field.clone())
@@ -1407,7 +1407,7 @@ mod tests {
 
     #[test]
     fn ir_compact_list_of_dictionaries_keeps_validity_on_keys() {
-        use par1_ir::schema::Field;
+        use par1_ir::schema::IrField;
 
         let dict = D::Dictionary(Box::new(D::UInt8), Box::new(D::Int32));
         let values = Arc::new(ir_i32(vec![15, 25]).into_shared());
@@ -1439,7 +1439,7 @@ mod tests {
             Some(ir_validity(&[true, true, false])),
         )
         .unwrap();
-        let ty = D::List(Box::new(Field::new("item", dict, true)));
+        let ty = D::List(Box::new(IrField::new("item", dict, true)));
         let out = compact_column(input, &ty, &selection(vec![true, false, true])).unwrap();
         let C::List { child, offsets, .. } = out.data() else {
             panic!("expected list");
@@ -1465,7 +1465,7 @@ mod tests {
 
     #[test]
     fn ir_compact_nested_dictionary_retains_values_identity() {
-        use par1_ir::schema::Field;
+        use par1_ir::schema::IrField;
 
         let ty = D::Dictionary(Box::new(D::UInt8), Box::new(D::Int32));
         let values = Arc::new(
@@ -1485,7 +1485,7 @@ mod tests {
             Some(ir_validity(&[true, false, true, false, true])),
         )
         .unwrap();
-        let fields = vec![Field::new("dict", ty, true)];
+        let fields = vec![IrField::new("dict", ty, true)];
         let record = IrColumn::new(C::Struct(vec![dictionary]), 1, 4, None).unwrap();
         let child = Box::new(record);
         let lists = IrColumn::new(
@@ -1499,7 +1499,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let ty = D::List(Box::new(Field::new("item", D::Struct(fields), false)));
+        let ty = D::List(Box::new(IrField::new("item", D::Struct(fields), false)));
         let actual = compact_column(lists, &ty, &selection(vec![true, false, true])).unwrap();
         actual.validate_layout(&ty).unwrap();
         let C::List { offsets, child, .. } = actual.data() else {

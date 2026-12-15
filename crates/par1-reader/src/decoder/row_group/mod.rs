@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::schema::Schema as IrSchema;
+use par1_ir::schema::IrSchema;
 use par1_ir::{IrBatch, IrColumn};
 
 use super::adaptive::FilterFeedback;

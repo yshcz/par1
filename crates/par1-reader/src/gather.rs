@@ -7,9 +7,9 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{
-    ColumnData as C, DayTime, Int256, IrColumn, IrNulls, MonthDayNano, Offsets, Scalar, Values,
+    DayTime, Int256, IrColumn, IrData as C, IrNulls, MonthDayNano, Offsets, Scalar, Values,
 };
-use par1_ir::schema::{DataType as D, Field, IntervalUnit};
+use par1_ir::schema::{IntervalUnit, IrField, IrType as D};
 use par1_ir::{Mask, Offset};
 use par1_kernel::bitpack::low_bits;
 
@@ -525,7 +525,7 @@ fn fixed_binary(spans: &[Span<'_>], len: usize, width: usize) -> Result<C> {
     })
 }
 
-fn structure(fields: &[Field], spans: &[Span<'_>]) -> Result<C> {
+fn structure(fields: &[IrField], spans: &[Span<'_>]) -> Result<C> {
     let mut children = Vec::with_capacity(fields.len());
     for (index, field) in fields.iter().enumerate() {
         let mut child_spans = Vec::new();
@@ -556,7 +556,7 @@ fn structure(fields: &[Field], spans: &[Span<'_>]) -> Result<C> {
     Ok(C::Struct(children))
 }
 
-fn fixed_list(field: &Field, size: usize, spans: &[Span<'_>]) -> Result<C> {
+fn fixed_list(field: &IrField, size: usize, spans: &[Span<'_>]) -> Result<C> {
     let mut child_spans = Vec::new();
     reserve(&mut child_spans, spans.len())?;
     for &span in spans {
@@ -591,7 +591,7 @@ fn fixed_list(field: &Field, size: usize, spans: &[Span<'_>]) -> Result<C> {
 }
 
 fn list<O: GatherOffset>(
-    field: &Field,
+    field: &IrField,
     view: bool,
     spans: &[Span<'_>],
     len: usize,
@@ -932,7 +932,7 @@ fn gather_child_lanes<T: Scalar, U: Scalar>(
 /// multi-source span vectors or view-buffer remapping.
 pub(crate) fn gather_child(
     child: IrColumn,
-    field: &Field,
+    field: &IrField,
     runs: &[Range<usize>],
     len: usize,
 ) -> Result<IrColumn> {
@@ -1559,7 +1559,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let list_ty = D::List(Box::new(Field::new("item", D::Int32, false)));
+            let list_ty = D::List(Box::new(IrField::new("item", D::Int32, false)));
             for (ty, column) in [(D::Binary, binary), (list_ty, list)] {
                 assert!(
                     gather(
@@ -1633,7 +1633,7 @@ mod tests {
 
     #[test]
     fn gathers_list_views_and_large_list_spans_in_requested_order() {
-        let field = Box::new(Field::new("item", D::Int32, false));
+        let field = Box::new(IrField::new("item", D::Int32, false));
         for (ty, offsets, sizes, expected_offsets, expected_values) in [
             (
                 D::LargeList(field.clone()),
@@ -1729,7 +1729,7 @@ mod tests {
                 len: 1,
             },
         ];
-        let ty = D::List(Box::new(Field::new("element", D::Int32, false)));
+        let ty = D::List(Box::new(IrField::new("element", D::Int32, false)));
         let result = gather(&ty, false, &spans).unwrap();
         let C::List {
             offsets: Offsets::I32(offsets),

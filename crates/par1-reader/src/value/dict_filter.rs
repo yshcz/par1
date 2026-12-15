@@ -10,8 +10,8 @@ use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, Offsets, Values};
-use par1_ir::schema::DataType;
+use par1_ir::column::{IrData as C, Offsets, Values};
+use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::bitpack::{low_bits, unpack_max_in_stream};
 use par1_kernel::dict::{match_keys_bitset64, match_keys_bitset64_words};
@@ -33,7 +33,7 @@ pub(crate) struct DictCacheKey {
     /// Registration index of the filter.
     pub(crate) filter_id: usize,
     /// Target type of the decoded column.
-    pub(crate) target_type: DataType,
+    pub(crate) target_type: IrType,
 }
 
 /// Pre-matched bitset over every entry of a column chunk's dictionary page.

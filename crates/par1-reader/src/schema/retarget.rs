@@ -9,7 +9,7 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::PhysicalType;
-use par1_ir::schema::{DataType, Field};
+use par1_ir::schema::{IrField, IrType};
 
 use super::primitive::{
     accepts, binary_as_string, default_type, hinted_type, is_unannotated_binary, lossy, view_type,
@@ -34,7 +34,7 @@ impl Context<'_> {
 }
 
 /// Whether `hints` name `nodes` one by one, in order.
-fn same_names(nodes: &[ParquetField], hints: &[Field]) -> bool {
+fn same_names(nodes: &[ParquetField], hints: &[IrField]) -> bool {
     nodes.len() == hints.len()
         && nodes
             .iter()
@@ -44,11 +44,11 @@ fn same_names(nodes: &[ParquetField], hints: &[Field]) -> bool {
 
 /// `base` with type `data_type`, and the metadata (and dictionary order) of
 /// `hint` when there is one.
-fn rebuild(base: &Field, data_type: DataType, hint: Option<&Field>) -> Field {
+fn rebuild(base: &IrField, data_type: IrType, hint: Option<&IrField>) -> IrField {
     let metadata = hint.map_or_else(|| base.metadata(), |hint| hint.metadata());
     let mut field =
-        Field::new(base.name(), data_type, base.is_nullable()).with_metadata(metadata.clone());
-    if let Some(ordered) = hint.and_then(Field::dict_is_ordered) {
+        IrField::new(base.name(), data_type, base.is_nullable()).with_metadata(metadata.clone());
+    if let Some(ordered) = hint.and_then(IrField::dict_is_ordered) {
         field = field.with_dict_is_ordered(ordered);
     }
     field
@@ -58,7 +58,7 @@ fn rebuild(base: &Field, data_type: DataType, hint: Option<&Field>) -> Field {
 /// which apply only when they name the fields one by one, and the options.
 pub(super) fn apply_hints(
     nodes: &[ParquetField],
-    hints: Option<&[Field]>,
+    hints: Option<&[IrField]>,
     context: &Context<'_>,
 ) -> Result<Vec<ParquetField>> {
     let hints = hints.filter(|hints| same_names(nodes, hints));
@@ -75,7 +75,7 @@ pub(super) fn apply_hints(
 /// list hint for a struct, ...) is ignored, with the hints below it.
 fn apply_hint(
     node: &ParquetField,
-    hint: Option<&Field>,
+    hint: Option<&IrField>,
     context: &Context<'_>,
 ) -> Result<ParquetField> {
     let base = node.field();
@@ -90,7 +90,7 @@ fn apply_hint(
                     if options.int96_time_unit != par1_ir::schema::TimeUnit::Nanosecond
                         || options.int96_timezone.is_some() =>
                 {
-                    DataType::Timestamp(options.int96_time_unit, options.int96_timezone.clone())
+                    IrType::Timestamp(options.int96_time_unit, options.int96_timezone.clone())
                 }
                 _ => match hint {
                     Some(hint) => hinted_type(base.data_type(), physical, hint.data_type()),
@@ -107,8 +107,8 @@ fn apply_hint(
             (rebuild(base, data_type, hint), node.kind().clone())
         }
         ParquetFieldKind::Struct { children } => {
-            let hints = match hint.map(Field::data_type) {
-                Some(DataType::Struct(hints)) if same_names(children, hints) => Some(hints),
+            let hints = match hint.map(IrField::data_type) {
+                Some(IrType::Struct(hints)) if same_names(children, hints) => Some(hints),
                 _ => None,
             };
             let hint = hint.filter(|_| hints.is_some());
@@ -117,9 +117,9 @@ fn apply_hint(
                 .enumerate()
                 .map(|(i, child)| apply_hint(child, hints.and_then(|h| h.get(i)), context))
                 .collect::<Result<Vec<_>>>()?;
-            let fields: Vec<Field> = children.iter().map(|c| c.field().clone()).collect();
+            let fields: Vec<IrField> = children.iter().map(|c| c.field().clone()).collect();
             (
-                rebuild(base, DataType::Struct(fields), hint),
+                rebuild(base, IrType::Struct(fields), hint),
                 ParquetFieldKind::Struct { children },
             )
         }
@@ -127,24 +127,24 @@ fn apply_hint(
             let (hint, element_hint) = match hint.map(|h| (h, h.data_type())) {
                 Some((
                     hint,
-                    DataType::List(e)
-                    | DataType::LargeList(e)
-                    | DataType::ListView(e)
-                    | DataType::LargeListView(e),
+                    IrType::List(e)
+                    | IrType::LargeList(e)
+                    | IrType::ListView(e)
+                    | IrType::LargeListView(e),
                 )) => (Some(hint), Some(e.as_ref())),
-                Some((hint, DataType::FixedSizeList(e, size))) if *size >= 0 => {
+                Some((hint, IrType::FixedSizeList(e, size))) if *size >= 0 => {
                     (Some(hint), Some(e.as_ref()))
                 }
                 _ => (None, None),
             };
             let element = apply_hint(element, element_hint, context)?;
             let item = Box::new(element.field().clone());
-            let data_type = match hint.map(Field::data_type) {
-                Some(DataType::LargeList(_)) => DataType::LargeList(item),
-                Some(DataType::ListView(_)) => DataType::ListView(item),
-                Some(DataType::LargeListView(_)) => DataType::LargeListView(item),
-                Some(DataType::FixedSizeList(_, size)) => DataType::FixedSizeList(item, *size),
-                _ => DataType::List(item),
+            let data_type = match hint.map(IrField::data_type) {
+                Some(IrType::LargeList(_)) => IrType::LargeList(item),
+                Some(IrType::ListView(_)) => IrType::ListView(item),
+                Some(IrType::LargeListView(_)) => IrType::LargeListView(item),
+                Some(IrType::FixedSizeList(_, size)) => IrType::FixedSizeList(item, *size),
+                _ => IrType::List(item),
             };
             (
                 rebuild(base, data_type, hint),
@@ -154,7 +154,7 @@ fn apply_hint(
             )
         }
         ParquetFieldKind::Map { key, value } => {
-            let DataType::Map(base_entries, _) = base.data_type() else {
+            let IrType::Map(base_entries, _) = base.data_type() else {
                 return Err(ParquetError::general_fmt(format_args!(
                     "The assembly tree has a map '{}' of type {}",
                     base.name(),
@@ -163,8 +163,8 @@ fn apply_hint(
             };
             let (hint, entries_hint, sorted, key_hint, value_hint) =
                 match hint.map(|h| (h, h.data_type())) {
-                    Some((hint, DataType::Map(entries, sorted))) => match entries.data_type() {
-                        DataType::Struct(kv) if kv.len() == 2 => (
+                    Some((hint, IrType::Map(entries, sorted))) => match entries.data_type() {
+                        IrType::Struct(kv) if kv.len() == 2 => (
                             Some(hint),
                             Some(entries.as_ref()),
                             *sorted,
@@ -179,11 +179,11 @@ fn apply_hint(
             let value = apply_hint(value, value_hint, context)?;
             let entries = rebuild(
                 base_entries,
-                DataType::Struct(vec![key.field().clone(), value.field().clone()]),
+                IrType::Struct(vec![key.field().clone(), value.field().clone()]),
                 entries_hint,
             );
             (
-                rebuild(base, DataType::Map(Box::new(entries), sorted), hint),
+                rebuild(base, IrType::Map(Box::new(entries), sorted), hint),
                 ParquetFieldKind::Map {
                     key: Box::new(key),
                     value: Box::new(value),
@@ -206,7 +206,7 @@ fn invalid(message: String) -> ParquetError {
 }
 
 /// The field id in `field`'s `PARQUET:field_id` metadata.
-fn field_id(field: &Field) -> Option<i32> {
+fn field_id(field: &IrField) -> Option<i32> {
     field
         .metadata()
         .get(PARQUET_FIELD_ID_META_KEY)?
@@ -254,7 +254,7 @@ impl<'a> NodeIndex<'a> {
     /// The node `requested`, at `position` among the requested fields,
     /// matches; `None` when none does. Errors when several do, or when it
     /// has no field id to match by.
-    fn find(&self, requested: &Field, position: usize, place: &str) -> Result<Option<usize>> {
+    fn find(&self, requested: &IrField, position: usize, place: &str) -> Result<Option<usize>> {
         let several = |what: String| {
             invalid(format!(
                 "Requested field '{}'{what} matches several fields of {place}",
@@ -290,7 +290,7 @@ impl<'a> NodeIndex<'a> {
 /// requested are left out.
 pub(super) fn retarget_fields(
     nodes: &[ParquetField],
-    requested: &[Field],
+    requested: &[IrField],
     matching: FieldMatching,
     context: &Context<'_>,
     path: &str,
@@ -334,7 +334,7 @@ pub(super) fn retarget_fields(
 /// `node` read as `requested`, the Parquet field at `path`.
 fn retarget(
     node: &ParquetField,
-    requested: &Field,
+    requested: &IrField,
     matching: FieldMatching,
     context: &Context<'_>,
     path: &str,
@@ -373,14 +373,14 @@ fn retarget(
             leaf_lossy = lossy(&default, primitive.physical_type(), target);
             node.kind().clone()
         }
-        (ParquetFieldKind::Struct { .. }, DataType::Struct(fields)) if fields.is_empty() => {
+        (ParquetFieldKind::Struct { .. }, IrType::Struct(fields)) if fields.is_empty() => {
             return Err(invalid(format!(
                 "Requested struct field '{}' selects no column of Parquet group '{path}': a \
                  struct needs a leaf to read its length and nulls from",
                 requested.name()
             )));
         }
-        (ParquetFieldKind::Struct { children }, DataType::Struct(fields)) => {
+        (ParquetFieldKind::Struct { children }, IrType::Struct(fields)) => {
             ParquetFieldKind::Struct {
                 children: retarget_fields(children, fields, matching, context, path)?,
             }
@@ -388,21 +388,21 @@ fn retarget(
         (ParquetFieldKind::Struct { .. }, _) => return Err(mismatch("struct")),
         (
             ParquetFieldKind::List { element },
-            DataType::List(item)
-            | DataType::LargeList(item)
-            | DataType::ListView(item)
-            | DataType::LargeListView(item),
+            IrType::List(item)
+            | IrType::LargeList(item)
+            | IrType::ListView(item)
+            | IrType::LargeListView(item),
         ) => ParquetFieldKind::List {
             element: Box::new(retarget(element, item, matching, context, path)?),
         },
-        (ParquetFieldKind::List { element }, DataType::FixedSizeList(item, size)) if *size >= 0 => {
+        (ParquetFieldKind::List { element }, IrType::FixedSizeList(item, size)) if *size >= 0 => {
             ParquetFieldKind::List {
                 element: Box::new(retarget(element, item, matching, context, path)?),
             }
         }
         (ParquetFieldKind::List { .. }, _) => return Err(mismatch("list")),
-        (ParquetFieldKind::Map { key, value }, DataType::Map(entries, _)) => {
-            let DataType::Struct(kv) = entries.data_type() else {
+        (ParquetFieldKind::Map { key, value }, IrType::Map(entries, _)) => {
+            let IrType::Struct(kv) = entries.data_type() else {
                 return Err(mismatch("map"));
             };
             let [requested_key, requested_value] = kv.as_slice() else {

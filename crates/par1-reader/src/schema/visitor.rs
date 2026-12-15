@@ -9,7 +9,7 @@ use par1_format::schema::{
     ColumnDescriptor, GroupType, PrimitiveType, SchemaDescriptor, SchemaType,
 };
 use par1_format::types::{ConvertedType, LogicalType, Repetition};
-use par1_ir::schema::{DataType, Field};
+use par1_ir::schema::{IrField, IrType};
 
 use super::primitive::default_type;
 use super::{MAX_NESTING_DEPTH, ParquetField, ParquetFieldKind};
@@ -90,8 +90,8 @@ fn group_kind(group: &GroupType) -> Result<GroupKind> {
 
 /// A field named `name` with the metadata `PARQUET:field_id` when `id` is
 /// set.
-pub(super) fn new_field(name: &str, data_type: DataType, nullable: bool, id: Option<i32>) -> Field {
-    let mut field = Field::new(name, data_type, nullable);
+pub(super) fn new_field(name: &str, data_type: IrType, nullable: bool, id: Option<i32>) -> IrField {
+    let mut field = IrField::new(name, data_type, nullable);
     if let Some(id) = id {
         field
             .metadata_mut()
@@ -105,7 +105,7 @@ fn list_of(name: &str, id: Option<i32>, element: ParquetField, nullable: bool) -
     ParquetField::new(
         new_field(
             name,
-            DataType::List(Box::new(element.field().clone())),
+            IrType::List(Box::new(element.field().clone())),
             nullable,
             id,
         ),
@@ -160,7 +160,7 @@ impl<'a> Visitor<'a> {
     fn visit_field(&mut self, node: &SchemaType, parent: Levels) -> Result<Option<ParquetField>> {
         let name = node.name();
         match node.repetition() {
-            None => Err(general(format!("Field '{name}' has no repetition"))),
+            None => Err(general(format!("IrField '{name}' has no repetition"))),
             Some(Repetition::REQUIRED) => self.visit_node(node, parent, false, true),
             Some(Repetition::OPTIONAL) => self.visit_node(node, parent.optional(name)?, true, true),
             Some(Repetition::REPEATED) => {
@@ -271,9 +271,9 @@ impl<'a> Visitor<'a> {
         if children.is_empty() {
             return Ok(None);
         }
-        let fields: Vec<Field> = children.iter().map(|c| c.field().clone()).collect();
+        let fields: Vec<IrField> = children.iter().map(|c| c.field().clone()).collect();
         Ok(Some(ParquetField::new(
-            new_field(group.name(), DataType::Struct(fields), nullable, id),
+            new_field(group.name(), IrType::Struct(fields), nullable, id),
             levels.rep,
             levels.def,
             nullable,
@@ -338,7 +338,7 @@ impl<'a> Visitor<'a> {
         Ok(Some(ParquetField::new(
             new_field(
                 name,
-                DataType::List(Box::new(element.field().clone())),
+                IrType::List(Box::new(element.field().clone())),
                 nullable,
                 id,
             ),
@@ -425,7 +425,7 @@ impl<'a> Visitor<'a> {
         // an optional one.
         let key = if key.field().is_nullable() {
             let field = key.field();
-            let required = Field::new(field.name(), field.data_type().clone(), false)
+            let required = IrField::new(field.name(), field.data_type().clone(), false)
                 .with_metadata(field.metadata().clone());
             ParquetField::new(
                 required,
@@ -439,14 +439,14 @@ impl<'a> Visitor<'a> {
         };
         let entries_field = new_field(
             entries.name(),
-            DataType::Struct(vec![key.field().clone(), value.field().clone()]),
+            IrType::Struct(vec![key.field().clone(), value.field().clone()]),
             false,
             entries.field_id(),
         );
         Ok(Some(ParquetField::new(
             new_field(
                 name,
-                DataType::Map(Box::new(entries_field), false),
+                IrType::Map(Box::new(entries_field), false),
                 nullable,
                 id,
             ),

@@ -54,3 +54,4 @@ pub use column::{IrColumn, IrNulls};
 pub use error::{IrError, IrErrorKind, Result};
 pub use mask::Mask;
 pub use offset::Offset;
+pub use schema::{IrField, IrSchema, IrType};
