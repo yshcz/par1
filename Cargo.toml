@@ -10,6 +10,7 @@ members = [
     "crates/par1-kernel",
     "crates/par1-object-store",
     "crates/par1-reader",
+    "crates/par1-row",
     "crates/par1-writer",
 ]
 resolver = "3"
@@ -38,6 +39,7 @@ par1-format = { version = "0.1.0", path = "./crates/par1-format" }
 par1-ir = { version = "0.1.0", path = "./crates/par1-ir" }
 par1-kernel = { version = "0.1.0", path = "./crates/par1-kernel" }
 par1-reader = { version = "0.1.0", path = "./crates/par1-reader", default-features = false }
+par1-row = { version = "0.1.0", path = "./crates/par1-row", default-features = false }
 par1-writer = { version = "0.1.0", path = "./crates/par1-writer", default-features = false }
 parquet = { version = "60.2.0", default-features = false }
 twox-hash = { version = "2.0", default-features = false, features = ["xxhash64"] }

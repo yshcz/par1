@@ -78,8 +78,8 @@ pub use decoder::{
     RowGroupReport, SkipReason,
 };
 pub use filter::{
-    BatchFilter, ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder,
-    ScalarValue,
+    BatchFilter, ColFilter, ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter,
+    FilterOrder, ScalarValue,
 };
 pub use io::{
     AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
