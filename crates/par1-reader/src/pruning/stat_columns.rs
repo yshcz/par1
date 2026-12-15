@@ -83,8 +83,12 @@ pub(super) fn stat_column(
                 _ => view_bytes(bytes, &mut valid)?,
             }
         }
-        T::FixedSizeBinary(width) => {
-            let width = usize::try_from(*width).map_err(|_| size_error())?;
+        T::FixedSizeBinary(_) | T::Uuid => {
+            let width = match target {
+                T::FixedSizeBinary(w) => usize::try_from(*w).map_err(|_| size_error())?,
+                T::Uuid => 16,
+                _ => unreachable!(),
+            };
             let size = len.checked_mul(width).ok_or_else(size_error)?;
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(size).map_err(|_| size_error())?;

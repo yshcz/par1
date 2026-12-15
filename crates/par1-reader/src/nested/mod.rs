@@ -352,6 +352,7 @@ fn slot_bytes(data_type: &IrType) -> u64 {
         D::LargeUtf8 | D::LargeBinary => 8,
         D::Utf8View | D::BinaryView => 16,
         D::FixedSizeBinary(w) => usize::try_from(*w).unwrap_or(0),
+        D::Uuid => 16,
         D::Dictionary(key, value) => return dictionary_slot_bytes(key, value),
         t => primitive_width(t).unwrap_or(1),
     };

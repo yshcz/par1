@@ -222,6 +222,11 @@ fn convert(
             .with_length(*length)
             .build()?
             .into()),
+        IrType::Uuid => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
+            .with_logical_type(LogicalType::Uuid)
+            .with_length(16)
+            .build()?
+            .into()),
         IrType::Decimal32(precision, scale)
         | IrType::Decimal64(precision, scale)
         | IrType::Decimal128(precision, scale)

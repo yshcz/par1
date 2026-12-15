@@ -141,6 +141,7 @@ fn fixed_len_byte_array_type(leaf: &PrimitiveType) -> IrType {
             IrType::Interval(IntervalUnit::MonthDayNano)
         }
         (Some(LogicalType::Float16), _) if length == 2 => IrType::Float16,
+        (Some(LogicalType::Uuid), _) if length == 16 => IrType::Uuid,
         _ => binary,
     }
 }
@@ -197,6 +198,7 @@ fn arrow_time_unit(unit: TimeUnit) -> TargetTimeUnit {
 /// | `Timestamp(u, _)` | `Timestamp(u, Some(_))`; from `INT96`, `Timestamp(_, _)` (see [`lossy`]) |
 /// | `Utf8` | `LargeUtf8`, `Utf8View` |
 /// | `Binary` | `LargeBinary`, `BinaryView`, `Utf8`, `LargeUtf8`, `Utf8View` |
+/// | `Uuid` | `FixedSizeBinary(16)` |
 /// | `Interval(MonthDayNano)` | `Interval(YearMonth)`, `Interval(DayTime)` (see [`lossy`]) |
 /// | `Decimal128(p, s)`, `Decimal256(p, s)` | `Decimal32(p, s)`, `Decimal64(p, s)`, `Decimal128(p, s)`, `Decimal256(p, s)` that hold `p` digits |
 /// | any | `Dictionary(k, v)` with an integer `k`, `v` accepted and one of [`is_dictionary_value`] |
@@ -222,6 +224,7 @@ pub(crate) fn accepts(default: &IrType, physical: PhysicalType, target: &IrType)
         | (Date32, Date64)
         | (Utf8, LargeUtf8 | Utf8View)
         | (Binary, LargeBinary | BinaryView | Utf8 | LargeUtf8 | Utf8View)
+        | (Uuid, FixedSizeBinary(16))
         | (Interval(_), Interval(_)) => true,
         (Timestamp(unit, _), Timestamp(target_unit, tz)) => {
             physical == PhysicalType::INT96 || (unit == target_unit && tz.is_some())
@@ -277,6 +280,7 @@ pub(crate) fn is_dictionary_value(data_type: &IrType) -> bool {
             | LargeBinary
             | BinaryView
             | FixedSizeBinary(_)
+            | Uuid
     )
 }
 

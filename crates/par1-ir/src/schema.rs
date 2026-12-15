@@ -120,6 +120,8 @@ pub enum IrType {
     Binary,
     /// Opaque bytes of a fixed width.
     FixedSizeBinary(i32),
+    /// A 16-byte UUID (`FIXED_LEN_BYTE_ARRAY(16)` with Parquet logical type `UUID`).
+    Uuid,
     /// Opaque bytes with 64-bit offsets.
     LargeBinary,
     /// Opaque bytes as views.
@@ -184,6 +186,7 @@ impl Clone for IrType {
             Self::Interval(u) => Self::Interval(*u),
             Self::Binary => Self::Binary,
             Self::FixedSizeBinary(w) => Self::FixedSizeBinary(*w),
+            Self::Uuid => Self::Uuid,
             Self::LargeBinary => Self::LargeBinary,
             Self::BinaryView => Self::BinaryView,
             Self::Utf8 => Self::Utf8,
@@ -274,6 +277,7 @@ impl fmt::Display for IrType {
             Self::Interval(unit) => write!(f, "Interval({unit})"),
             Self::Binary => f.write_str("Binary"),
             Self::FixedSizeBinary(width) => write!(f, "FixedSizeBinary({width})"),
+            Self::Uuid => f.write_str("Uuid"),
             Self::LargeBinary => f.write_str("LargeBinary"),
             Self::BinaryView => f.write_str("BinaryView"),
             Self::Utf8 => f.write_str("Utf8"),

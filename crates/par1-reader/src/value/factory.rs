@@ -395,6 +395,12 @@ pub(crate) fn build_decoder(
                 None => FixedBinary::new(width()?),
             })))
         }
+        (P::FIXED_LEN_BYTE_ARRAY, D::Uuid) if width().ok() == Some(16) => {
+            Ok(Some(Box::new(match max_batch_bytes {
+                Some(limit) => FixedBinary::with_max_bytes(16, limit),
+                None => FixedBinary::new(16),
+            })))
+        }
         (P::FIXED_LEN_BYTE_ARRAY, D::Float16) if width()? == 2 => {
             fixed!(Native::<u16>::new(), UInt16)
         }

@@ -251,7 +251,7 @@ impl FlbaEncoder {
         Some(Self {
             input,
             min_max: order.map(|o| (o.kernel(width), o)),
-            fixed_size_binary: matches!(data_type, IrType::FixedSizeBinary(_)),
+            fixed_size_binary: matches!(data_type, IrType::FixedSizeBinary(_) | IrType::Uuid),
             config,
             dict: Dictionary::new(dict, props, path, max_probe_len(width), policy),
             fallback,
