@@ -554,6 +554,7 @@ impl IrColumn {
             {
                 Ok(())
             }
+            (T::Uuid, C::FixedSizeBinary { width: 16, .. }) => Ok(()),
             (T::FixedSizeList(field, expected), C::FixedSizeList { size, child })
                 if usize::try_from(*expected) == Ok(*size) =>
             {

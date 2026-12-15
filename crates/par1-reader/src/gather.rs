@@ -1287,6 +1287,7 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
         D::FixedSizeBinary(width) => {
             fixed_binary(spans, len, usize::try_from(*width).map_err(|_| invalid())?)?
         }
+        D::Uuid => fixed_binary(spans, len, 16)?,
         D::Struct(fields) => structure(fields, spans)?,
         D::FixedSizeList(field, size) => {
             fixed_list(field, usize::try_from(*size).map_err(|_| invalid())?, spans)?

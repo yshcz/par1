@@ -133,6 +133,13 @@ fn null_column(data_type: &D, len: usize) -> Result<IrColumn> {
                 values: defaults(bytes)?,
             }
         }
+        D::Uuid => {
+            let (width, bytes) = scaled_len(len, 16)?;
+            C::FixedSizeBinary {
+                width,
+                values: defaults(bytes)?,
+            }
+        }
         D::Struct(fields) => {
             let mut children = Vec::new();
             reserve(&mut children, fields.len())?;

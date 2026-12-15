@@ -101,6 +101,7 @@ fn type_to_arrow_at(data: &I, remaining: usize) -> Result<A> {
         I::Decimal128(precision, scale) => A::Decimal128(*precision, *scale),
         I::Decimal256(precision, scale) => A::Decimal256(*precision, *scale),
         I::FixedSizeBinary(width) => A::FixedSizeBinary(*width),
+        I::Uuid => A::FixedSizeBinary(16),
         I::List(field) => A::List(field_to_arrow_at(field, remaining)?),
         I::ListView(field) => A::ListView(field_to_arrow_at(field, remaining)?),
         I::LargeList(field) => A::LargeList(field_to_arrow_at(field, remaining)?),

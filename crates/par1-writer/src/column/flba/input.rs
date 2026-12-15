@@ -92,6 +92,14 @@ impl FlbaInput {
                     native: None,
                 });
             }
+            IrType::Uuid if width == 16 => {
+                return Some(Self {
+                    append_fn: append_fsb,
+                    width,
+                    borrow: Some(borrow_fsb),
+                    native: None,
+                });
+            }
             IrType::Float16 if width == 2 => {
                 return Some(Self {
                     append_fn: append_f16,

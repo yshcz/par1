@@ -177,6 +177,7 @@ pub(super) fn bind_predicate(
         IrType::FixedSizeBinary(width) => {
             bind_bytes(predicate, null_allowed, usize::try_from(*width).ok(), false)
         }
+        IrType::Uuid => bind_bytes(predicate, null_allowed, Some(16), false),
         IrType::Interval(IntervalUnit::DayTime) => {
             bind_bytes(predicate, null_allowed, Some(8), false)
         }
