@@ -127,7 +127,7 @@ impl RowGroupDecoder {
             FilterStep::Fallback => return Ok(false),
             FilterStep::Consumed(mask) => (mask, None, false),
             FilterStep::Peeked(mask) => (mask, None, true),
-            FilterStep::Selected { mask, values } => (mask, Some(values), false),
+            FilterStep::Selected { mask, values } => (mask, Some(*values), false),
         };
         if mask.is_empty() {
             return Err(chunk_ended(&self.columns[col_idx], self.row_group));
@@ -607,10 +607,9 @@ impl RowGroupDecoder {
                                 self.apply_window_mask(win, mask.mask())?;
                             } else {
                                 let leaf_column =
-                                    leaf.column.clone_shared()?.slice(leaf.start, leaf.len)?;
+                                    leaf.column.clone().slice(leaf.start, leaf.len)?;
                                 let compact_leaf =
-                                    compact_column(leaf_column, &target.data_type, &win.sel)?
-                                        .into_shared();
+                                    compact_column(leaf_column, &target.data_type, &win.sel)?;
                                 let compact_ancestor = if let Some(mask) = leaf.ancestor_mask() {
                                     let mut bits = BitBufferBuilder::new(mask.len());
                                     bits.append_bitmap(mask.bytes(), mask.offset(), mask.len());
@@ -674,11 +673,10 @@ impl RowGroupDecoder {
                         let col = match &win.columns[c] {
                             WindowColumn::Dense(col) => {
                                 compact_shared_column(col, field.data_type(), &win.sel)?
-                                    .into_shared()
                             }
                             WindowColumn::Selected(col) => {
                                 debug_assert_eq!(col.len(), win.sel.selected_count());
-                                col.clone_shared()?
+                                col.clone()
                             }
                             WindowColumn::Undecoded | WindowColumn::Consumed => {
                                 unreachable!("Batch column decoded")
@@ -711,27 +709,19 @@ impl RowGroupDecoder {
     }
 
     pub(super) fn dense_window_column(
-        column: &BoundColumn,
-        filters_active: bool,
+        _column: &BoundColumn,
+        _filters_active: bool,
         data: IrColumn,
     ) -> WindowColumn {
-        if filters_active && column.share_for_callbacks {
-            WindowColumn::Dense(data.into_shared())
-        } else {
-            WindowColumn::Dense(data)
-        }
+        WindowColumn::Dense(data)
     }
 
     pub(super) fn selected_window_column(
-        column: &BoundColumn,
-        filters_active: bool,
+        _column: &BoundColumn,
+        _filters_active: bool,
         data: IrColumn,
     ) -> WindowColumn {
-        if filters_active && column.share_for_callbacks {
-            WindowColumn::Selected(data.into_shared())
-        } else {
-            WindowColumn::Selected(data)
-        }
+        WindowColumn::Selected(data)
     }
 
     /// Drops any `WindowColumn::Selected` entries once `win.sel` becomes empty.

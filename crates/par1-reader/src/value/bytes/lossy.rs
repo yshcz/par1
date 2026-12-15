@@ -24,8 +24,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::Values as Storage;
+use par1_ir::buffer::IrBuf;
 use par1_ir::{IrColumn, IrNulls};
 use par1_kernel::dict::gather::{OffsetDictionary, ViewDictionary};
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
@@ -469,7 +468,7 @@ impl LossyViews {
             built,
             ..
         } = &mut *inner;
-        let next = |buffers: &[Storage<u8>]| {
+        let next = |buffers: &[IrBuf<u8>]| {
             u32::try_from(buffers.len()).map_err(|_| ParquetError::general("too many view buffers"))
         };
         let taken = each_value(values, n, |at, v| {
@@ -487,7 +486,7 @@ impl LossyViews {
                         Some(index) => index,
                         None => {
                             let index = next(buffers)?;
-                            buffers.push(Storage::Shared(page.buffer.bytes().into()));
+                            buffers.push(page.buffer.bytes().into());
                             page_index = Some(index);
                             index
                         }
@@ -519,7 +518,7 @@ impl LossyViews {
                         Some(index) => index,
                         None => {
                             let index = next(buffers)?;
-                            buffers.push(Storage::Owned(Vec::new()));
+                            buffers.push(IrBuf::from_vec(Vec::new()));
                             built_index = Some(index);
                             index
                         }
@@ -576,9 +575,9 @@ impl LossyViews {
             Ok(true)
         })?;
         debug_assert_eq!(taken, n);
-        let mut buffers = vec![SharedBuffer::from(bytes::Bytes::from(repaired))];
+        let mut buffers = vec![IrBuf::from(bytes::Bytes::from(repaired))];
         if in_page {
-            buffers.push(SharedBuffer::from(page.bytes()));
+            buffers.push(IrBuf::from(page.bytes()));
         }
         ViewDictionary::try_new(views, buffers)
     }

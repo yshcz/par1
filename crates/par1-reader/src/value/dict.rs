@@ -65,7 +65,7 @@ use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrData as C, Offsets, Scalar, Values as Storage};
+use par1_ir::column::{IrBuf, IrData as C, Offsets, Scalar};
 use par1_ir::schema::IrType;
 use par1_ir::{IrColumn, IrNulls, Mask};
 use par1_kernel::dict::keys::{Key, decode_keys};
@@ -305,21 +305,21 @@ impl KeyBuf {
     ) -> Result<IrColumn> {
         let keys = match (self.signed, &mut self.buf) {
             (true, UnsignedKeys::U8(v)) => {
-                C::Int8(reinterpret_values(Storage::Owned(std::mem::take(v))))
+                C::Int8(reinterpret_values(IrBuf::from_vec(std::mem::take(v))))
             }
-            (false, UnsignedKeys::U8(v)) => C::UInt8(Storage::Owned(std::mem::take(v))),
+            (false, UnsignedKeys::U8(v)) => C::UInt8(IrBuf::from_vec(std::mem::take(v))),
             (true, UnsignedKeys::U16(v)) => {
-                C::Int16(reinterpret_values(Storage::Owned(std::mem::take(v))))
+                C::Int16(reinterpret_values(IrBuf::from_vec(std::mem::take(v))))
             }
-            (false, UnsignedKeys::U16(v)) => C::UInt16(Storage::Owned(std::mem::take(v))),
+            (false, UnsignedKeys::U16(v)) => C::UInt16(IrBuf::from_vec(std::mem::take(v))),
             (true, UnsignedKeys::U32(v)) => {
-                C::Int32(reinterpret_values(Storage::Owned(std::mem::take(v))))
+                C::Int32(reinterpret_values(IrBuf::from_vec(std::mem::take(v))))
             }
-            (false, UnsignedKeys::U32(v)) => C::UInt32(Storage::Owned(std::mem::take(v))),
+            (false, UnsignedKeys::U32(v)) => C::UInt32(IrBuf::from_vec(std::mem::take(v))),
             (true, UnsignedKeys::U64(v)) => {
-                C::Int64(reinterpret_values(Storage::Owned(std::mem::take(v))))
+                C::Int64(reinterpret_values(IrBuf::from_vec(std::mem::take(v))))
             }
-            (false, UnsignedKeys::U64(v)) => C::UInt64(Storage::Owned(std::mem::take(v))),
+            (false, UnsignedKeys::U64(v)) => C::UInt64(IrBuf::from_vec(std::mem::take(v))),
         };
         let keys = Box::new(IrColumn::new(keys, 0, len, nulls)?);
         let column = IrColumn::new(C::Dictionary { keys, values }, 0, len, None)?;
@@ -420,13 +420,9 @@ impl DictFamily {
                 self.what, dict.len
             )));
         };
-        Ok(dict.values.get_or_init(|| {
-            let array = array.into_shared();
-            debug_assert!(array.clone_shared().is_ok());
-            DictValues {
-                array: Arc::new(array),
-                lossy,
-            }
+        Ok(dict.values.get_or_init(|| DictValues {
+            array: Arc::new(array),
+            lossy,
         }))
     }
 
@@ -520,7 +516,7 @@ impl DictFamily {
         match kind {
             Kind::Values => {
                 // Sized for the batch, not the segment: copied if kept
-                let values = self.inner.finish_ir(n, None)?.into_shared();
+                let values = self.inner.finish_ir(n, None)?;
                 let mut ids = std::mem::take(&mut self.segments.ids);
                 let added = self.segments.add(
                     &mut self.interner,
@@ -681,15 +677,13 @@ impl DictFamily {
                     self.indices = indices;
                     self.indices.clear();
                     match &self.dict {
-                        Some((_, values)) => {
-                            Arc::new(take(values, &entries, &self.value_type)?.into_shared())
-                        }
+                        Some((_, values)) => Arc::new(take(values, &entries, &self.value_type)?),
                         None => Arc::new(IrColumn::new_empty(&self.value_type)?),
                     }
                 }
                 Some(Kind::Values) => {
-                    let values = self.inner.finish_ir(len, None)?.into_shared();
-                    Arc::new(self.pack(&values, held)?.into_shared())
+                    let values = self.inner.finish_ir(len, None)?;
+                    Arc::new(self.pack(&values, held)?)
                 }
             }
         } else {
@@ -710,7 +704,7 @@ impl DictFamily {
                 return Err(lost_slots(&self.what, ids.len(), len));
             }
             let olds = self.keys_of(ids, distinct, held)?;
-            Arc::new(gather(values, &olds, distinct, &self.value_type)?.into_shared())
+            Arc::new(gather(values, &olds, distinct, &self.value_type)?)
         };
         self.kind = None;
         self.dict = None;
@@ -735,7 +729,7 @@ impl DictFamily {
         // inner family's default when the batch has no value of its own
         let values = if len > 0 && nulls.is_none() && values.is_empty() {
             self.inner.nulls(1)?;
-            Arc::new(self.inner.finish_ir(1, None)?.into_shared())
+            Arc::new(self.inner.finish_ir(1, None)?)
         } else {
             values
         };
@@ -964,11 +958,8 @@ fn built(array: IrColumn) -> IrColumn {
 
 #[cfg(test)]
 fn test_buffer_size(data: &C) -> usize {
-    fn bytes<T>(v: &Storage<T>) -> usize {
-        match v {
-            Storage::Owned(v) => v.capacity() * size_of::<T>(),
-            Storage::Shared(v) => v.len(),
-        }
+    fn bytes<T: Scalar>(v: &IrBuf<T>) -> usize {
+        v.allocation_size()
     }
     match data {
         C::Binary { offsets, values } => {
@@ -1098,7 +1089,7 @@ impl Interner {
         debug_assert!(matches!(column.data(), C::Null) || null_count(column) == 0);
         let end = offset + len;
         super::reserve(ids, len)?;
-        fn scalar_slice<T: Scalar>(buffer: &Storage<T>) -> Result<(&[u8], usize)> {
+        fn scalar_slice<T: Scalar>(buffer: &IrBuf<T>) -> Result<(&[u8], usize)> {
             Ok((values_scalar_bytes(buffer)?, size_of::<T>()))
         }
         let (raw, width) = match column.data() {
@@ -1126,17 +1117,17 @@ impl Interner {
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
                 match offsets {
                     Offsets::I32(v) => {
-                        d.intern_offsets(&v.as_slice()?[offset..=end], values.bytes(), ids)?
+                        d.intern_offsets(&v.as_slice()[offset..=end], values.bytes(), ids)?
                     }
                     Offsets::I64(v) => {
-                        d.intern_offsets(&v.as_slice()?[offset..=end], values.bytes(), ids)?
+                        d.intern_offsets(&v.as_slice()[offset..=end], values.bytes(), ids)?
                     }
                 }
                 return Ok(d.len());
             }
             C::View { views, buffers } => {
                 let d = self.bytes.get_or_insert_with(ByteDictionary::new);
-                d.intern_views(&views.as_slice()?[offset..end], buffers, ids)?;
+                d.intern_views(&views.as_slice()[offset..end], buffers, ids)?;
                 return Ok(d.len());
             }
             C::FixedSizeBinary { width, values } if *width != 0 => {

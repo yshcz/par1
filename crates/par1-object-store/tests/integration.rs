@@ -26,7 +26,7 @@ use par1_arrow::reader::AsyncParquetReader as ArrowAsyncReader;
 use par1_arrow::writer::{
     AsyncParquetWriter as ArrowAsyncWriter, Compression, WriteOptions as ArrowWriteOptions,
 };
-use par1_ir::column::{IrData, Values};
+use par1_ir::column::{IrBuf, IrData};
 use par1_ir::schema::{IrField, IrSchema, IrType};
 use par1_ir::{IrBatch, IrColumn};
 use par1_object_store::{
@@ -692,7 +692,7 @@ fn native_and_arrow_async_parquet_roundtrip_without_tokio() {
         false,
     )]));
     let vals: Vec<i64> = (0..2_000).collect();
-    let col = IrColumn::new(IrData::Int64(Values::Owned(vals.clone())), 0, 2_000, None).unwrap();
+    let col = IrColumn::new(IrData::Int64(IrBuf::from_vec(vals.clone())), 0, 2_000, None).unwrap();
     let batch = IrBatch::new(Arc::clone(&schema), vec![col], 2_000).unwrap();
 
     let sink = ObjectStoreWriter::new(Arc::clone(&dyn_store), native_path.clone())
@@ -714,7 +714,7 @@ fn native_and_arrow_async_parquet_roundtrip_without_tokio() {
         let IrData::Int64(column) = out.columns()[0].data() else {
             panic!("expected Int64 column");
         };
-        read_vals.extend_from_slice(column.as_slice().unwrap());
+        read_vals.extend_from_slice(column.as_slice());
     }
     assert_eq!(read_vals, vals);
 

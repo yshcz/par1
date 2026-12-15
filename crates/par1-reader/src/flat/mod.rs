@@ -97,7 +97,7 @@ pub(crate) enum FilterStep {
     Peeked(Bitmap),
     /// Consumed `mask.len()` rows (cursor advanced) and materialized only the
     /// passing rows into `values` in the same pass.
-    Selected { mask: Bitmap, values: IrColumn },
+    Selected { mask: Bitmap, values: Box<IrColumn> },
     /// Offload did not apply (zero rows consumed); caller falls back to
     /// decoding and host-side [`crate::filter::run`].
     Fallback,

@@ -754,7 +754,7 @@ fn hostile_dictionaries() {
 
     // Views out of their buffers, with a wrong prefix or padding, and buffer
     // indices that overflow
-    let buffer = SharedBuffer::from_vec(values.to_vec());
+    let buffer = IrBuf::from_vec(values.to_vec());
     let long = |len: u128, b: u128, at: u128, head: &[u8; 4]| {
         len | (u128::from(u32::from_le_bytes(*head)) << 32) | (b << 64) | (at << 96)
     };
@@ -816,7 +816,7 @@ fn page_dictionary_to_views() {
     decode_views(&page, 3, true, 0, 0, &mut dict_views).unwrap();
     let page = Buffer::from(page);
     let dict_views =
-        ViewDictionary::try_new(dict_views, vec![SharedBuffer::from_vec(page.to_vec())]).unwrap();
+        ViewDictionary::try_new(dict_views, vec![IrBuf::from_vec(page.to_vec())]).unwrap();
     let mut views = Vec::new();
     gather_views(&dict_views, &[1, 0, 2, 1], 4, &mut views).unwrap();
     let empty = Buffer::from_vec(Vec::<u8>::new());
@@ -1313,16 +1313,14 @@ fn view_dictionary_from_plain_buffer_matches_try_new() {
     };
 
     // 1. Empty dictionary.
-    let empty =
-        ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(Vec::new()), 0, true).unwrap();
+    let empty = ViewDictionary::from_plain_buffer(IrBuf::from_vec(Vec::new()), 0, true).unwrap();
     assert!(empty.is_empty());
     assert!(empty.buffers().is_empty());
 
     // 2. Inline-only dictionary drops its backing buffer.
     let inline_raw = encode_plain(&[b"", b"a", b"123456789012"]);
     let inline_fast =
-        ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(inline_raw.clone()), 3, true)
-            .unwrap();
+        ViewDictionary::from_plain_buffer(IrBuf::from_vec(inline_raw.clone()), 3, true).unwrap();
     assert!(inline_fast.buffers().is_empty());
     let mut ref_views = Vec::new();
     let (_, long) =
@@ -1341,8 +1339,7 @@ fn view_dictionary_from_plain_buffer_matches_try_new() {
         b"0123456789abcdef0123456789abcdef0123",
     ]);
     let mixed_fast =
-        ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(mixed_raw.clone()), 4, true)
-            .unwrap();
+        ViewDictionary::from_plain_buffer(IrBuf::from_vec(mixed_raw.clone()), 4, true).unwrap();
     assert_eq!(mixed_fast.buffers().len(), 1);
     let mut ref_views = Vec::new();
     let (_, long) =
@@ -1350,8 +1347,7 @@ fn view_dictionary_from_plain_buffer_matches_try_new() {
             .unwrap();
     assert!(long);
     let mixed_ref =
-        ViewDictionary::try_new(ref_views, vec![SharedBuffer::from_vec(mixed_raw.clone())])
-            .unwrap();
+        ViewDictionary::try_new(ref_views, vec![IrBuf::from_vec(mixed_raw.clone())]).unwrap();
     assert_eq!(mixed_fast.views(), mixed_ref.views());
     // Also verify `from_plain_buffer` passes `try_new` validation.
     let (v, b) = mixed_fast.into_parts();
@@ -1360,15 +1356,12 @@ fn view_dictionary_from_plain_buffer_matches_try_new() {
     // 4. Truncated input errors.
     let mut trunc = mixed_raw.clone();
     trunc.pop();
-    assert!(ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(trunc), 4, false).is_err());
+    assert!(ViewDictionary::from_plain_buffer(IrBuf::from_vec(trunc), 4, false).is_err());
 
     // 5. Invalid UTF-8 errors when `utf8 == true`, succeeds when `utf8 == false`.
     let bad_utf8 = encode_plain(&[b"ok", b"\xff\xfe_invalid_utf8_long_payload"]);
-    assert!(
-        ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(bad_utf8.clone()), 2, true)
-            .is_err()
-    );
-    assert!(ViewDictionary::from_plain_buffer(SharedBuffer::from_vec(bad_utf8), 2, false).is_ok());
+    assert!(ViewDictionary::from_plain_buffer(IrBuf::from_vec(bad_utf8.clone()), 2, true).is_err());
+    assert!(ViewDictionary::from_plain_buffer(IrBuf::from_vec(bad_utf8), 2, false).is_ok());
 }
 
 /// Under-aligned buffers (`Vec<u8>`, `[u8; N]`, `DayTime`, `MonthDayNano`)

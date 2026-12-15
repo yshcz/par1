@@ -587,7 +587,10 @@ impl FlatLeaf {
             let mask = out.finish_bitmap();
             if cfg.select() {
                 let values = self.values.finish_ir(0, None)?;
-                return Ok(FilterStep::Selected { mask, values });
+                return Ok(FilterStep::Selected {
+                    mask,
+                    values: Box::new(values),
+                });
             }
             return Ok(FilterStep::Consumed(mask));
         }
@@ -756,7 +759,10 @@ impl FlatLeaf {
             let (len, nulls) = self.batch.take_ir();
             debug_assert_eq!(len, mask.count_set());
             let values = self.values.finish_selected_ir(len, nulls)?;
-            return Ok(FilterStep::Selected { mask, values });
+            return Ok(FilterStep::Selected {
+                mask,
+                values: Box::new(values),
+            });
         }
         Ok(FilterStep::Consumed(mask))
     }

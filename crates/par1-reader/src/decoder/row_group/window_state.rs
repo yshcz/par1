@@ -673,10 +673,8 @@ pub(super) fn split_window(
 }
 
 pub(super) fn split_column(col: IrColumn, at: usize) -> (IrColumn, IrColumn) {
-    let col = col.into_shared();
     let tail = col
-        .clone_shared()
-        .expect("shared column")
+        .clone()
         .slice(at, col.len() - at)
         .expect("tail fits column");
     let head = col.slice(0, at).expect("head fits column");

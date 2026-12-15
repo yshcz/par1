@@ -16,7 +16,7 @@ use par1_format::schema::{ColumnDescriptor, ColumnPath};
 use par1_format::statistics::{StatValue, Statistics};
 use par1_format::types::{Encoding, PhysicalType, SortOrder};
 use par1_ir::IrColumn;
-use par1_ir::column::{Int256 as IrInt256, IrData, Scalar, Values};
+use par1_ir::column::{Int256 as IrInt256, IrBuf, IrData, Scalar};
 use par1_ir::schema::{IrType, TimeUnit};
 
 use super::Segment;
@@ -933,7 +933,7 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
 
 trait InputPrimitive {
     type Native: Scalar;
-    fn values(array: &IrColumn) -> Result<&Values<Self::Native>>;
+    fn values(array: &IrColumn) -> Result<&IrBuf<Self::Native>>;
 }
 
 macro_rules! primitives {
@@ -941,7 +941,7 @@ macro_rules! primitives {
         struct $storage;
         impl InputPrimitive for $storage {
             type Native = $native;
-            fn values(array: &IrColumn) -> Result<&Values<Self::Native>> {
+            fn values(array: &IrColumn) -> Result<&IrBuf<Self::Native>> {
                 match array.data() {
                     IrData::$storage(values) => Ok(values),
                     _ => Err(invalid(stringify!($storage))),
@@ -1333,7 +1333,7 @@ mod tests {
     /// dictionary ended up hashed.
     fn intern(e: &mut PrimitiveEncoder<i64>, values: &[i64]) -> bool {
         let array = IrColumn::new(
-            IrData::Int64(Values::Owned(values.to_vec())),
+            IrData::Int64(IrBuf::from_vec(values.to_vec())),
             0,
             values.len(),
             None,

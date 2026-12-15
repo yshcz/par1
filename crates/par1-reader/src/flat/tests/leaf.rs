@@ -99,7 +99,7 @@ fn zero_copy_plain_views_multi_batch_and_nullable() {
         let IrData::View { views, buffers } = col.data() else {
             panic!("expected View column");
         };
-        let vs = views.as_slice().unwrap();
+        let vs = views.as_slice();
         let nulls = col.nulls();
         (0..col.len())
             .map(|i| {
@@ -435,11 +435,7 @@ fn prefix_bounded_select_fixed_and_views_skips_dead_tail_across_codecs() {
                 panic!("expected Int64");
             };
             let expected_ints: Vec<i64> = expected_rows.iter().map(|&r| ints[r]).collect();
-            assert_eq!(
-                vals.as_slice().unwrap(),
-                expected_ints.as_slice(),
-                "{codec:?}"
-            );
+            assert_eq!(vals.as_slice(), expected_ints.as_slice(), "{codec:?}");
 
             let pages = Pages::new(
                 str_chunk.clone(),
@@ -457,7 +453,7 @@ fn prefix_bounded_select_fixed_and_views_skips_dead_tail_across_codecs() {
             let IrData::View { views, buffers } = col.data() else {
                 panic!("expected View");
             };
-            let view_slice = views.as_slice().unwrap();
+            let view_slice = views.as_slice();
             assert_eq!(view_slice.len(), expected_rows.len());
             // DirectPack must never pin the full >800 KiB page buffer.
             let pinned_bytes: usize = buffers.iter().map(|b| b.bytes().len()).sum();
@@ -528,7 +524,7 @@ fn prefix_bounded_select_fixed_and_views_skips_dead_tail_across_codecs() {
         let IrData::Int64(vals) = col.data() else {
             panic!("expected Int64");
         };
-        let vals = vals.as_slice().unwrap();
+        let vals = vals.as_slice();
         assert_eq!(vals[5], ints[999 - 500]);
         assert_eq!(vals[6], ints[1500 - 500]);
     }
@@ -540,7 +536,6 @@ fn materialized_fixed_width_zero_copy_multi_batch_nullable_and_skip() {
     use arrow_array::cast::AsArray;
     use arrow_schema::DataType as ArrowType;
     use par1_arrow::convert::column_to_arrow;
-    use par1_ir::column::Values as Storage;
 
     let rows = 16_384usize;
     let ints: Vec<i64> = (0..rows as i64)
@@ -579,15 +574,16 @@ fn materialized_fixed_width_zero_copy_multi_batch_nullable_and_skip() {
         let b2 = leaf.read_rows(4096).unwrap();
         assert!(leaf.page.as_ref().is_none_or(PageDecoder::is_exhausted));
 
-        let IrData::Int64(Storage::Shared(s0)) = b0.data() else {
-            panic!("{codec:?}: batch 0 expected Storage::Shared");
+        let IrData::Int64(s0) = b0.data() else {
+            panic!("{codec:?}: batch 0 expected Int64");
         };
-        let IrData::Int64(Storage::Shared(s1)) = b1.data() else {
-            panic!("{codec:?}: batch 1 expected Storage::Shared");
+        let IrData::Int64(s1) = b1.data() else {
+            panic!("{codec:?}: batch 1 expected Int64");
         };
-        let IrData::Int64(Storage::Shared(s2)) = b2.data() else {
-            panic!("{codec:?}: batch 2 expected Storage::Shared");
+        let IrData::Int64(s2) = b2.data() else {
+            panic!("{codec:?}: batch 2 expected Int64");
         };
+        let (s0, s1, s2) = (s0.as_byte_buf(), s1.as_byte_buf(), s2.as_byte_buf());
         assert_eq!(s0.bytes().as_ptr() as usize % 64, 0);
         // SAFETY: `s0`, `s1`, `s2` are sub-slices of the same contiguous PageBuffer.
         assert_eq!(
@@ -669,12 +665,12 @@ fn materialized_fixed_width_zero_copy_multi_batch_nullable_and_skip() {
         let IrData::Int64(v0) = c0.data() else {
             panic!("expected Int64");
         };
-        assert_eq!(v0.as_slice().unwrap(), &ints[..8192]);
+        assert_eq!(v0.as_slice(), &ints[..8192]);
         assert_eq!(c1.nulls().unwrap().null_count(), 1024);
         let IrData::Int64(v1) = c1.data() else {
             panic!("expected Int64");
         };
-        let s1 = v1.as_slice().unwrap();
+        let s1 = v1.as_slice();
         assert!(s1[..1024].iter().all(|&x| x == 0));
         assert_eq!(&s1[1024..], &ints[8192..valid_count]);
     }
@@ -795,7 +791,6 @@ fn multi_batch_selective_views_direct_pack_streams_and_defers_skip() {
         let pinned: usize = buffers.iter().map(|b| b.bytes().len()).sum();
         let vals = views
             .as_slice()
-            .unwrap()
             .iter()
             .map(|&v| {
                 let len = v as u32 as usize;
@@ -1087,7 +1082,7 @@ fn multi_batch_selective_fixed_materialized_and_deferred_parsed() {
         let IrData::Int64(v1) = c1.data() else {
             panic!("expected Int64");
         };
-        assert_eq!(v1.as_slice().unwrap(), &ints[4096..8192]);
+        assert_eq!(v1.as_slice(), &ints[4096..8192]);
 
         let w2 = make_window_sel(4096, |i| i == 8 || i == 808);
         let (c2, n2) = leaf.read_selected_rows(&w2, &IrType::Int64, true).unwrap();
@@ -1095,7 +1090,7 @@ fn multi_batch_selective_fixed_materialized_and_deferred_parsed() {
         let IrData::Int64(v2) = c2.data() else {
             panic!("expected Int64");
         };
-        assert_eq!(v2.as_slice().unwrap(), &[ints[8200], ints[9000]]);
+        assert_eq!(v2.as_slice(), &[ints[8200], ints[9000]]);
 
         let w3 = make_window_sel(4096, |i| i == 712 || i == 4095);
         let (c3, n3) = leaf.read_selected_rows(&w3, &IrType::Int64, true).unwrap();
@@ -1104,7 +1099,7 @@ fn multi_batch_selective_fixed_materialized_and_deferred_parsed() {
         let IrData::Int64(v3) = c3.data() else {
             panic!("expected Int64");
         };
-        assert_eq!(v3.as_slice().unwrap(), &[ints[13_000], ints[16_383]]);
+        assert_eq!(v3.as_slice(), &[ints[13_000], ints[16_383]]);
 
         // B. Nullable Data Page v2 across all-null, valid, and empty tail windows.
         let mut def_rle = Vec::new();
@@ -1151,7 +1146,7 @@ fn multi_batch_selective_fixed_materialized_and_deferred_parsed() {
         let IrData::Int64(v1) = c1.data() else {
             panic!("expected Int64");
         };
-        assert_eq!(v1.as_slice().unwrap(), &[ints[0], ints[404], ints[904]]);
+        assert_eq!(v1.as_slice(), &[ints[0], ints[404], ints[904]]);
 
         let empty_8k = make_window_sel(8192, |_| false);
         let (c2, n2) = leaf
@@ -1309,7 +1304,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                 let IrData::Int32(vals) = col.data() else {
                     panic!("expected Int32");
                 };
-                let slice = vals.as_slice().unwrap();
+                let slice = vals.as_slice();
                 if is_all_max {
                     assert!(col.nulls().is_none(), "all-max must omit nulls");
                 }
@@ -1380,7 +1375,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                         .unwrap()
                     {
                         FilterStep::Consumed(mask) => (mask, None),
-                        FilterStep::Selected { mask, values } => (mask, Some(values)),
+                        FilterStep::Selected { mask, values } => (mask, Some(*values)),
                         _ => panic!("expected Consumed/Selected"),
                     };
                     let got: Vec<bool> = (0..rows).map(|i| mask.mask().is_valid(i)).collect();
@@ -1401,7 +1396,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                         let IrData::Int32(vs) = out_col.data() else {
                             panic!("expected Int32");
                         };
-                        assert_eq!(vs.as_slice().unwrap(), want_vals.as_slice());
+                        assert_eq!(vs.as_slice(), want_vals.as_slice());
                     }
                 }
             }
@@ -1536,11 +1531,15 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                 panic!("expected Int32");
             };
             let mut b = BitBufferBuilder::new(col.len());
-            for &v in vs.as_slice().unwrap() {
+            for &v in vs.as_slice() {
                 b.append(v == 20);
             }
             let (bytes, len) = b.finish();
-            Ok(Bitmap::new(par1_ir::column::Values::Owned(bytes), 0, len)?)
+            Ok(Bitmap::new(
+                par1_ir::column::IrBuf::from_vec(bytes),
+                0,
+                len,
+            )?)
         };
         for mode in [DictFilterMode::Consume, DictFilterMode::Select] {
             let pages = Pages::new(dict_chunk.clone(), 0, rows as u64, None, 4 << 20, false);
@@ -1563,7 +1562,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                 .unwrap();
             let (mask, selected) = match outcome {
                 FilterStep::Consumed(mask) => (mask, None),
-                FilterStep::Selected { values, mask } => (mask, Some(values)),
+                FilterStep::Selected { values, mask } => (mask, Some(*values)),
                 _ => panic!("expected Consumed/Selected for max_def={max_def} mode={mode:?}"),
             };
             let got: Vec<bool> = (0..rows).map(|i| mask.mask().is_valid(i)).collect();
@@ -1574,7 +1573,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                 let IrData::Int32(vs) = col.data() else {
                     panic!("expected Int32");
                 };
-                assert!(vs.as_slice().unwrap().iter().all(|&v| v == 20));
+                assert!(vs.as_slice().iter().all(|&v| v == 20));
                 assert_eq!(col.len(), want.iter().filter(|&&b| b).count());
             }
         }

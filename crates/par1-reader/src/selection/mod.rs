@@ -8,7 +8,7 @@ pub(crate) use window::{MaskSlice, MaskSliceRuns, OwnedSelectionCursor, WindowSe
 use std::ops::Range;
 
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::Values;
+use par1_ir::column::IrBuf;
 use par1_ir::{Bitmap, Mask};
 
 /// One run of a [`RowSelection`]: `count` rows, skipped or selected.
@@ -203,7 +203,7 @@ impl RowSelection {
             builder.append_n(run.count, !run.skip);
         }
         let (bits, len) = builder.finish();
-        Bitmap::new_trusted(Values::Owned(bits), 0, len, self.selected)
+        Bitmap::new_trusted(IrBuf::from_vec(bits), 0, len, self.selected)
             .expect("selection fits its bitmap")
     }
 

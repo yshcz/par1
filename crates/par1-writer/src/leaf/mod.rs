@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{count_set_bits, get_bit, set_bit};
-use par1_ir::column::{IrData, Offsets, Values};
+use par1_ir::column::{IrBuf, IrData, Offsets};
 use par1_ir::levels::{Layer, Levels, MAX_LEVEL};
 use par1_ir::mask::valid_runs;
 use par1_ir::schema::{IrField, IrSchema, IrType};
@@ -291,8 +291,8 @@ fn terminal(mut column: &IrColumn) -> (&IrColumn, Option<&Arc<IrColumn>>) {
     }
 }
 
-fn clone_terminal(column: &IrColumn, shared: Option<&Arc<IrColumn>>) -> IrColumn {
-    shared.map_or_else(|| column.clone(), IrColumn::clone_pinned)
+fn clone_terminal(column: &IrColumn, _shared: Option<&Arc<IrColumn>>) -> IrColumn {
+    column.clone()
 }
 
 fn run_at(ends: &IrColumn, row: usize) -> Result<usize> {
@@ -372,13 +372,13 @@ fn bitmap(len: usize, mut is_valid: impl FnMut(usize) -> bool) -> Result<Option<
         nulls += usize::from(!valid);
     }
     Ok((nulls != 0)
-        .then(|| IrNulls::new(Values::Owned(bits), 0, len, Some(nulls)))
+        .then(|| IrNulls::new(IrBuf::from_vec(bits), 0, len, Some(nulls)))
         .transpose()?)
 }
 
 fn null_int32(len: usize) -> Result<IrColumn> {
     Ok(IrColumn::new(
-        IrData::Int32(Values::Owned(vec![0; len])),
+        IrData::Int32(IrBuf::from_vec(vec![0; len])),
         0,
         len,
         bitmap(len, |_| false)?,
@@ -413,7 +413,7 @@ fn projected(column: &IrColumn, selected: &[Option<usize>]) -> Result<IrColumn> 
             }
         }
         return Ok(IrColumn::new(
-            IrData::Boolean(Values::Owned(packed)),
+            IrData::Boolean(IrBuf::from_vec(packed)),
             0,
             len,
             nulls,
@@ -424,7 +424,7 @@ fn projected(column: &IrColumn, selected: &[Option<usize>]) -> Result<IrColumn> 
         .map(|at| u32::try_from(at.unwrap_or(0)))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| invalid("dictionary indices fitting in u32"))?;
-    let keys = IrColumn::new(IrData::UInt32(Values::Owned(keys)), 0, len, None)?;
+    let keys = IrColumn::new(IrData::UInt32(IrBuf::from_vec(keys)), 0, len, None)?;
     let data = IrData::Dictionary {
         keys: Box::new(keys),
         values: shared.map_or_else(|| Arc::new(values.clone()), Arc::clone),
@@ -463,7 +463,7 @@ fn normalize(column: IrColumn) -> Result<IrColumn> {
         IrData::Null => null_int32(column.len()),
         IrData::Dictionary { keys, values }
             if (matches!(keys.data(), IrData::UInt32(_))
-                || matches!(keys.data(), IrData::Int32(Values::Shared(_)))
+                || matches!(keys.data(), IrData::Int32(_))
                     && i32::try_from(values.len()).is_ok())
                 && keys.nulls().is_none()
                 && values.nulls().is_none()
@@ -476,14 +476,16 @@ fn normalize(column: IrColumn) -> Result<IrColumn> {
                 ) =>
         {
             let as_unsigned = |keys: &IrColumn| match keys.data() {
-                IrData::Int32(Values::Shared(buffer)) => Some(buffer.clone()),
+                IrData::Int32(buffer) => Some(buffer.as_byte_buf()),
                 _ => None,
             };
             let converted;
             let raw = match keys.data() {
                 IrData::UInt32(raw) => raw,
                 _ => {
-                    converted = Values::Shared(as_unsigned(keys).expect("key storage was checked"));
+                    converted = as_unsigned(keys)
+                        .expect("key storage was checked")
+                        .try_cast()?;
                     &converted
                 }
             };
@@ -502,7 +504,9 @@ fn normalize(column: IrColumn) -> Result<IrColumn> {
                 let IrData::Dictionary { keys, values } = data else {
                     unreachable!()
                 };
-                let raw = Values::Shared(as_unsigned(&keys).expect("key storage was checked"));
+                let raw = as_unsigned(&keys)
+                    .expect("key storage was checked")
+                    .try_cast()?;
                 let keys = IrColumn::new(IrData::UInt32(raw), keys.offset(), keys.len(), None)?;
                 return Ok(IrColumn::new(
                     IrData::Dictionary {
@@ -561,7 +565,7 @@ pub(crate) fn compute_leaves(schema: &IrSchema, batch: &IrBatch) -> Result<Vec<I
         ) {
             nested::visit_root(column, expected, actual, batch.row_count(), &mut leaves)?;
         } else {
-            let column = column.clone_shared().unwrap_or_else(|_| column.clone());
+            let column = column.clone();
             leaves.push(IrLeaf {
                 array: Arc::new(normalize(column)?),
                 data_type: actual.data_type().clone(),
@@ -667,13 +671,13 @@ fn child_range(node: Ancestor<'_>, row: usize) -> Result<std::ops::Range<usize>>
             child,
         } => {
             let start = offsets
-                .get(at)?
+                .get(at)
                 .ok_or_else(|| invalid("valid list offset"))?;
             let end = if let Some(sizes) = sizes {
-                let size = sizes.get(at)?.ok_or_else(|| invalid("valid list size"))?;
+                let size = sizes.get(at).ok_or_else(|| invalid("valid list size"))?;
                 start.checked_add(size)
             } else {
-                offsets.get(at + 1)?
+                offsets.get(at + 1)
             };
             (start, end, child.len())
         }
@@ -827,7 +831,7 @@ fn nested_leaf(
     let levels = if flat {
         None
     } else {
-        let offsets = Arc::new(Offsets::I64(Values::Owned(starts)));
+        let offsets = Arc::new(Offsets::I64(IrBuf::from_vec(starts)));
         let rep = (max_rep != 0).then(|| Arc::new(gathered.rep));
         Some(Arc::new(Levels::new(
             gathered.def,
@@ -849,20 +853,14 @@ fn nested_leaf(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use par1_ir::buffer::SharedBuffer;
+    use par1_ir::buffer::IrBuf;
 
     #[test]
     fn compact_projection_of_a_contiguous_range_keeps_the_pin() {
-        let buffer = SharedBuffer::from(vec![0b100u8]);
+        let buffer = IrBuf::from(vec![0b100u8]);
         let id = buffer.alloc_id();
-        let validity = IrNulls::new(Values::Owned(vec![0b110]), 0, 3, Some(1)).unwrap();
-        let column = IrColumn::new(
-            IrData::Boolean(Values::Shared(buffer)),
-            0,
-            3,
-            Some(validity),
-        )
-        .unwrap();
+        let validity = IrNulls::new(IrBuf::from_vec(vec![0b110]), 0, 3, Some(1)).unwrap();
+        let column = IrColumn::new(IrData::Boolean(buffer), 0, 3, Some(validity)).unwrap();
         let levels = Levels::new(
             vec![1, 2, 2],
             Some(Arc::new(vec![0, 1, 1])),
@@ -876,9 +874,10 @@ mod tests {
         let leaf = IrLeaf::try_project(IrType::Boolean, &column, Arc::new(levels), [1, 2]).unwrap();
         drop(column);
         let array = leaf.array();
-        let IrData::Boolean(Values::Shared(pin)) = array.data() else {
+        let IrData::Boolean(pin) = array.data() else {
             panic!("expected a shared bitmap")
         };
+        let pin = pin.as_byte_buf();
         assert_eq!(pin.alloc_id(), id);
         assert_eq!(pin.bytes(), &[0b100]);
         assert_eq!(array.offset(), 1);

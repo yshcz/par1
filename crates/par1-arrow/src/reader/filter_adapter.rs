@@ -47,7 +47,7 @@ impl NativeColumnFilter for ColumnAdapter {
         // it runs on dictionary values. Do not serialize column hooks from
         // independent row groups on a second cache.
         let mut converter = ArrowColumnConverter::new(arrow_type.clone());
-        let values = values.clone_shared()?;
+        let values = values.clone();
         // SAFETY: only the Arrow builder can install this private adapter,
         // and its native filter is never exposed to callers. The decoder
         // supplies validated, possibly compacted columns of the resolved
@@ -77,11 +77,7 @@ impl NativeBatchFilter for BatchAdapter {
         };
         let mut converter =
             ArrowBatchConverter::with_schemas(Arc::clone(batch.schema_arc()), Arc::clone(schema));
-        let columns = batch
-            .columns()
-            .iter()
-            .map(IrColumn::clone_shared)
-            .collect::<par1_ir::Result<Vec<_>>>()?;
+        let columns = batch.columns().to_vec();
         let batch = IrBatch::new(Arc::clone(batch.schema_arc()), columns, batch.row_count())?;
         // SAFETY: only the Arrow builder installs this private adapter,
         // which callers cannot invoke directly through a native filter.

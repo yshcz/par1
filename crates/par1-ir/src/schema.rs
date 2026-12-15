@@ -71,9 +71,8 @@ impl fmt::Display for IntervalUnit {
 
 /// The type of a field.
 ///
-/// The variants mirror `arrow_schema::DataType`. The physical storage of a
-/// column is in [`crate::column`]; this type is the logical type of the
-/// schema.
+/// The variants mirror `arrow_schema::DataType`. The column data layout lives
+/// in [`crate::column`]; this type is the logical type of the schema.
 #[derive(Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum IrType {
@@ -519,7 +518,7 @@ impl IrSchema {
         &self.fields
     }
 
-    /// IrField `index`, or `None` past the end.
+    /// Field `index`, or `None` past the end.
     #[inline]
     #[must_use]
     pub fn field(&self, index: usize) -> Option<&IrField> {

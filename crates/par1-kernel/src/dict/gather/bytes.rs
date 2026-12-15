@@ -2,7 +2,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
-use par1_ir::buffer::SharedBuffer;
+use par1_ir::buffer::IrBuf;
 
 use crate::bitpack::Lane;
 use crate::buffers::{ByteOut, as_uninit, offset_room, reserve};
@@ -15,7 +15,7 @@ use super::{BLOCK, ViewDictionary, check_indices, check_max, decode_dict_fixed, 
 #[derive(Debug, Clone)]
 pub struct OffsetDictionary<O: Offset> {
     offsets: Vec<O>,
-    values: SharedBuffer,
+    values: IrBuf<u8>,
     /// The length of every value, if they all have the same, of at least
     /// one byte.
     pub(super) width: Option<usize>,
@@ -26,7 +26,7 @@ impl<O: Offset> OffsetDictionary<O> {
     /// [`crate::plain::decode_bytes::decode_offsets`] decodes from a dictionary
     /// page, or an error unless there is at least one offset and the offsets
     /// ascend within `values`.
-    pub fn try_new(offsets: Vec<O>, values: impl Into<SharedBuffer>) -> Result<Self> {
+    pub fn try_new(offsets: Vec<O>, values: impl Into<IrBuf<u8>>) -> Result<Self> {
         let values = values.into();
         // A negative offset is above any length as a `usize`
         let first = match &*offsets {
@@ -70,7 +70,7 @@ impl<O: Offset> OffsetDictionary<O> {
     }
 
     /// Takes ownership of the offsets and their shared data buffer.
-    pub fn into_parts(self) -> (Vec<O>, SharedBuffer) {
+    pub fn into_parts(self) -> (Vec<O>, IrBuf<u8>) {
         (self.offsets, self.values)
     }
 

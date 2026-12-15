@@ -14,7 +14,7 @@ use par1_format::statistics::Statistics;
 use par1_format::types::Encoding;
 use par1_ir::IrColumn;
 use par1_ir::bit::{BitChunks, count_set_bits};
-use par1_ir::column::{IrData, Values};
+use par1_ir::column::{IrBuf, IrData};
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
@@ -73,7 +73,7 @@ impl BoolEncoder {
     }
 }
 
-fn downcast_bool(array: &IrColumn) -> Result<&Values<u8>> {
+fn downcast_bool(array: &IrColumn) -> Result<&IrBuf<u8>> {
     match array.data() {
         IrData::Boolean(values) => Ok(values),
         _ => Err(invalid("Boolean")),

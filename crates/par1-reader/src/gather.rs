@@ -7,7 +7,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::column::{
-    DayTime, Int256, IrColumn, IrData as C, IrNulls, MonthDayNano, Offsets, Scalar, Values,
+    DayTime, Int256, IrBuf, IrColumn, IrData as C, IrNulls, MonthDayNano, Offsets, Scalar,
 };
 use par1_ir::schema::{IntervalUnit, IrField, IrType as D};
 use par1_ir::{Mask, Offset};
@@ -41,42 +41,30 @@ fn reserve<T>(values: &mut Vec<T>, additional: usize) -> Result<()> {
         .map_err(|e| reserve_err(additional, e))
 }
 
-#[inline(never)]
-pub(crate) fn shared_scalar_bytes(buffer: &[u8], size: usize, align: usize) -> Result<&[u8]> {
-    if buffer.is_empty() {
-        return Ok(&[]);
-    }
-    if (buffer.as_ptr() as usize).is_multiple_of(align) && buffer.len().is_multiple_of(size) {
-        Ok(buffer)
-    } else {
-        Err(par1_ir::IrError::invalid("misaligned or partial shared scalars").into())
-    }
+#[inline]
+pub(crate) fn values_scalar_bytes<T: Scalar>(values: &IrBuf<T>) -> Result<&[u8]> {
+    Ok(T::as_bytes(values.as_slice()))
 }
 
 #[inline]
-pub(crate) fn values_scalar_bytes<T: Scalar>(values: &Values<T>) -> Result<&[u8]> {
-    match values {
-        Values::Owned(v) => Ok(T::as_bytes(v)),
-        Values::Shared(b) => shared_scalar_bytes(b.bytes(), size_of::<T>(), align_of::<T>()),
-    }
-}
-
-#[inline]
-pub(crate) fn reinterpret_values<T: Scalar, U: Scalar>(values: Values<T>) -> Values<U> {
+pub(crate) fn reinterpret_values<T: Scalar, U: Scalar>(values: IrBuf<T>) -> IrBuf<U> {
     const {
         assert!(size_of::<T>() == size_of::<U>());
         assert!(align_of::<T>() == align_of::<U>());
     }
-    match values {
-        Values::Owned(v) => {
+    match values.try_into_vec() {
+        Ok(v) => {
             let mut v = std::mem::ManuallyDrop::new(v);
             // SAFETY: `Scalar` is sealed to padding-free types with all bit
             // patterns valid, and the const asserts ensure identical layout.
-            Values::Owned(unsafe {
+            IrBuf::from_vec(unsafe {
                 Vec::from_raw_parts(v.as_mut_ptr().cast::<U>(), v.len(), v.capacity())
             })
         }
-        Values::Shared(b) => Values::Shared(b),
+        Err(b) => b
+            .into_byte_buf()
+            .try_cast::<U>()
+            .expect("matching scalar size and alignment"),
     }
 }
 
@@ -197,7 +185,7 @@ impl Validity {
         }
         let (bits, len) = self.bits.finish();
         Ok(Some(IrNulls::new(
-            Values::Owned(bits),
+            IrBuf::from_vec(bits),
             0,
             len,
             Some(self.nulls),
@@ -304,7 +292,7 @@ fn gather_scalar_values<U: Scalar>(
     spans: &[Span<'_>],
     len: usize,
     tag: ScalarTag,
-) -> Result<Values<U>> {
+) -> Result<IrBuf<U>> {
     let mut out = Vec::<U>::new();
     reserve(&mut out, len)?;
     // SAFETY: `out` has capacity for at least `len` elements of `U`, and all
@@ -313,7 +301,7 @@ fn gather_scalar_values<U: Scalar>(
         gather_scalar_bytes(spans, tag, size_of::<U>(), out.as_mut_ptr().cast::<u8>())?;
         out.set_len(len);
     }
-    Ok(Values::Owned(out))
+    Ok(IrBuf::from_vec(out))
 }
 
 pub(crate) trait GatherOffset: Offset + Scalar {
@@ -329,7 +317,7 @@ macro_rules! gather_offset {
                 let Offsets::$variant(values) = offsets else {
                     return Err(invalid());
                 };
-                Ok(values.as_slice()?)
+                Ok(values.as_slice())
             }
 
             fn checked_usize(self) -> Result<usize> {
@@ -369,7 +357,7 @@ fn binary_source<O: GatherOffset>(span: Span<'_>) -> Result<Option<BinarySource<
     }))
 }
 
-fn binary<O: GatherOffset>(spans: &[Span<'_>], len: usize) -> Result<(Vec<O>, Values<u8>)> {
+fn binary<O: GatherOffset>(spans: &[Span<'_>], len: usize) -> Result<(Vec<O>, IrBuf<u8>)> {
     let mut total = 0usize;
     for &span in spans {
         if let Some(source) = binary_source::<O>(span)? {
@@ -402,7 +390,7 @@ fn binary<O: GatherOffset>(spans: &[Span<'_>], len: usize) -> Result<(Vec<O>, Va
             offsets.resize(offsets.len() + span.len, O::usize_as(base));
         }
     }
-    Ok((offsets, Values::Owned(values)))
+    Ok((offsets, IrBuf::from_vec(values)))
 }
 
 /// Checks signed offsets as they are rebased, without a branch per value.
@@ -448,7 +436,7 @@ fn views(spans: &[Span<'_>], len: usize) -> Result<C> {
         };
         let start = column.offset() + start;
         let source_views = source_views
-            .as_slice()?
+            .as_slice()
             .get(start..start + span.len)
             .ok_or_else(invalid)?;
         let index = sources
@@ -473,7 +461,7 @@ fn views(spans: &[Span<'_>], len: usize) -> Result<C> {
                 Some(new) => new,
                 None => {
                     let new = u32::try_from(buffers.len()).map_err(|_| invalid())?;
-                    buffers.push(source[old].clone_shared()?);
+                    buffers.push(source[old].clone());
                     *slot = Some(new);
                     new
                 }
@@ -482,7 +470,7 @@ fn views(spans: &[Span<'_>], len: usize) -> Result<C> {
         }
     }
     Ok(C::View {
-        views: Values::Owned(views),
+        views: IrBuf::from_vec(views),
         buffers,
     })
 }
@@ -517,7 +505,7 @@ fn fixed_binary(spans: &[Span<'_>], len: usize, width: usize) -> Result<C> {
     }
     Ok(C::FixedSizeBinary {
         width,
-        values: Values::Owned(out),
+        values: IrBuf::from_vec(out),
     })
 }
 
@@ -845,46 +833,56 @@ unsafe fn copy_runs_bytes(
 
 #[inline(never)]
 fn gather_child_lanes_unit<U: Scalar>(
-    values: Values<U>,
+    values: IrBuf<U>,
     offset: usize,
     child_len: usize,
     runs: &[Range<usize>],
     len: usize,
     monotonic: bool,
-) -> Result<Values<U>> {
+) -> Result<IrBuf<U>> {
     let width = size_of::<U>();
-    if let Values::Owned(mut vec) = values {
-        if offset.saturating_add(child_len) > vec.len() {
-            return Err(invalid());
-        }
-        let cap_bytes = vec.capacity().saturating_mul(width);
-        if monotonic
-            && (cap_bytes <= INPLACE_CHILD_SHRINK_BYTES || len.saturating_mul(4) >= vec.capacity())
-        {
-            // SAFETY: `runs` are monotonic and within `child_len`, and
-            // `offset + child_len <= vec.len()`.
-            unsafe {
-                compact_runs_inplace_bytes(vec.as_mut_ptr().cast::<u8>(), width, offset, runs, len);
+    let values = match values.try_into_vec() {
+        Ok(mut vec) => {
+            if offset.saturating_add(child_len) > vec.len() {
+                return Err(invalid());
             }
-            vec.truncate(len);
-            return Ok(Values::Owned(vec));
+            let cap_bytes = vec.capacity().saturating_mul(width);
+            if monotonic
+                && (cap_bytes <= INPLACE_CHILD_SHRINK_BYTES
+                    || len.saturating_mul(4) >= vec.capacity())
+            {
+                // SAFETY: `runs` are monotonic and within `child_len`, and
+                // `offset + child_len <= vec.len()`.
+                unsafe {
+                    compact_runs_inplace_bytes(
+                        vec.as_mut_ptr().cast::<u8>(),
+                        width,
+                        offset,
+                        runs,
+                        len,
+                    );
+                }
+                vec.truncate(len);
+                return Ok(IrBuf::from_vec(vec));
+            }
+            let mut out = Vec::<U>::new();
+            reserve(&mut out, len)?;
+            // SAFETY: `out` has capacity for at least `len` elements of `U`.
+            unsafe {
+                copy_runs_bytes(
+                    U::as_bytes(&vec),
+                    width,
+                    offset,
+                    child_len,
+                    runs,
+                    out.as_mut_ptr().cast::<u8>(),
+                )?;
+                out.set_len(len);
+            }
+            return Ok(IrBuf::from_vec(out));
         }
-        let mut out = Vec::<U>::new();
-        reserve(&mut out, len)?;
-        // SAFETY: `out` has capacity for at least `len` elements of `U`.
-        unsafe {
-            copy_runs_bytes(
-                U::as_bytes(&vec),
-                width,
-                offset,
-                child_len,
-                runs,
-                out.as_mut_ptr().cast::<u8>(),
-            )?;
-            out.set_len(len);
-        }
-        return Ok(Values::Owned(out));
-    }
+        Err(values) => values,
+    };
 
     let src = values_scalar_bytes(&values)?;
     let mut out = Vec::<U>::new();
@@ -901,18 +899,18 @@ fn gather_child_lanes_unit<U: Scalar>(
         )?;
         out.set_len(len);
     }
-    Ok(Values::Owned(out))
+    Ok(IrBuf::from_vec(out))
 }
 
 #[inline]
 fn gather_child_lanes<T: Scalar, U: Scalar>(
-    values: Values<T>,
+    values: IrBuf<T>,
     offset: usize,
     child_len: usize,
     runs: &[Range<usize>],
     len: usize,
     monotonic: bool,
-) -> Result<Values<T>> {
+) -> Result<IrBuf<T>> {
     Ok(reinterpret_values(gather_child_lanes_unit::<U>(
         reinterpret_values(values),
         offset,
@@ -990,10 +988,10 @@ pub(crate) fn gather_child(
                 let end = offset + child_len;
                 macro_rules! gather_nested_list {
                     ($variant:ident, $values:expr) => {{
-                        let source = $values.as_slice()?.get(offset..=end).ok_or_else(invalid)?;
+                        let source = $values.as_slice().get(offset..=end).ok_or_else(invalid)?;
                         let plan = list_ranges(source, inner.len(), len, runs.iter().cloned())?;
                         (
-                            Offsets::$variant(Values::Owned(plan.offsets)),
+                            Offsets::$variant(IrBuf::from_vec(plan.offsets)),
                             plan.child_runs,
                             plan.child_len,
                         )
@@ -1069,11 +1067,7 @@ pub(crate) fn share_view_backing(column: IrColumn) -> Result<IrColumn> {
     }
     let (data, offset, len, nulls) = column.into_parts();
     let data = match data {
-        // Collecting into the same element type reuses the vector in place.
-        C::View { views, buffers } => C::View {
-            views,
-            buffers: buffers.into_iter().map(Values::into_shared).collect(),
-        },
+        C::View { views, buffers } => C::View { views, buffers },
         C::Struct(children) => C::Struct(
             children
                 .into_iter()
@@ -1154,21 +1148,18 @@ fn dictionary(key: &D, value: &D, spans: &[Span<'_>], nullable: bool) -> Result<
     let needs_default = padding && !nullable && *value != D::Null;
     let values = match source_values {
         Some(v) if !v.is_empty() || !needs_default => Arc::clone(v),
-        _ => Arc::new(
-            if needs_default {
-                gather(
-                    value,
-                    false,
-                    &[Span {
-                        source: None,
-                        len: 1,
-                    }],
-                )?
-            } else {
-                IrColumn::new_empty(value)?
-            }
-            .into_shared(),
-        ),
+        _ => Arc::new(if needs_default {
+            gather(
+                value,
+                false,
+                &[Span {
+                    source: None,
+                    len: 1,
+                }],
+            )?
+        } else {
+            IrColumn::new_empty(value)?
+        }),
     };
     Ok(C::Dictionary {
         keys: Box::new(keys),
@@ -1215,7 +1206,7 @@ fn merge_dictionary_validity(keys: IrColumn, spans: &[Span<'_>]) -> Result<IrCol
         return Ok(keys);
     }
     let (data, offset, len, _) = keys.into_parts();
-    let nulls = IrNulls::new(Values::Owned(bits.into_vec()), 0, len, Some(count))?;
+    let nulls = IrNulls::new(IrBuf::from_vec(bits.into_vec()), 0, len, Some(count))?;
     Ok(IrColumn::new(data, offset, len, Some(nulls))?)
 }
 
@@ -1255,7 +1246,7 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
                     out.try_append_n(span.len, false)?;
                 }
             }
-            C::Boolean(Values::Owned(out.into_vec()))
+            C::Boolean(IrBuf::from_vec(out.into_vec()))
         }
         D::Int8 => scalar!(Int8, u8),
         D::Int16 => scalar!(Int16, u16),
@@ -1322,11 +1313,11 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
 }
 
 pub(crate) fn offsets32(values: Vec<i32>) -> Offsets {
-    Offsets::I32(Values::Owned(values))
+    Offsets::I32(IrBuf::from_vec(values))
 }
 
 pub(crate) fn offsets64(values: Vec<i64>) -> Offsets {
-    Offsets::I64(Values::Owned(values))
+    Offsets::I64(IrBuf::from_vec(values))
 }
 
 #[cfg(test)]
@@ -1353,7 +1344,7 @@ mod tests {
 
     #[test]
     fn gathers_a_sliced_scalar_window_with_nullable_padding() {
-        let values = IrColumn::new(C::Int32(Values::Owned(vec![4, 7, 9])), 1, 2, None).unwrap();
+        let values = IrColumn::new(C::Int32(IrBuf::from_vec(vec![4, 7, 9])), 1, 2, None).unwrap();
         let spans = [
             Span {
                 source: None,
@@ -1368,7 +1359,7 @@ mod tests {
         let C::Int32(values) = result.data() else {
             panic!("expected integer storage")
         };
-        assert_eq!(values.as_slice().unwrap(), &[0, 9]);
+        assert_eq!(values.as_slice(), &[0, 9]);
         assert_eq!(null_count(&result), 1);
         assert!(!result.nulls().unwrap().mask().is_valid(0));
     }
@@ -1378,14 +1369,13 @@ mod tests {
         use par1_kernel::plain::decode_bytes::view_of;
 
         let text = b"a long string to back the view";
-        let backing = par1_ir::buffer::SharedBuffer::from_vec(text.to_vec());
+        let backing = par1_ir::buffer::IrBuf::from_vec(text.to_vec());
         let source = |text: &[u8], backing, old_id| {
-            let mut buffers =
-                vec![Values::Shared(par1_ir::buffer::SharedBuffer::empty()); old_id as usize];
-            buffers.push(Values::Shared(backing));
+            let mut buffers = vec![par1_ir::buffer::IrBuf::<u8>::empty(); old_id as usize];
+            buffers.push(backing);
             IrColumn::new(
                 C::View {
-                    views: Values::Owned(vec![0, view_of(text, old_id, 0), view_of(b"ok", 0, 0)]),
+                    views: IrBuf::from_vec(vec![0, view_of(text, old_id, 0), view_of(b"ok", 0, 0)]),
                     buffers,
                 },
                 1,
@@ -1396,7 +1386,7 @@ mod tests {
         };
         let a = source(text, backing.clone(), 3);
         let b_text = b"another string to back the view";
-        let b_buf = par1_ir::buffer::SharedBuffer::from_vec(b_text.to_vec());
+        let b_buf = par1_ir::buffer::IrBuf::from_vec(b_text.to_vec());
         let b = source(b_text, b_buf.clone(), 0);
         let result = gather(
             &D::Utf8View,
@@ -1425,7 +1415,7 @@ mod tests {
             panic!("expected views")
         };
         assert_eq!(
-            views.as_slice().unwrap(),
+            views.as_slice(),
             &[
                 view_of(text, 0, 0),
                 view_of(b"ok", 0, 0),
@@ -1436,9 +1426,7 @@ mod tests {
         );
         assert_eq!(buffers.len(), 2);
         for (got, expected) in buffers.iter().zip([backing, b_buf]) {
-            let Values::Shared(got) = got else {
-                panic!("expected shared buffer")
-            };
+            let got = got.as_byte_buf();
             assert_eq!(got.alloc_id(), expected.alloc_id());
             assert_eq!(got.bytes().as_ptr(), expected.bytes().as_ptr());
         }
@@ -1446,14 +1434,12 @@ mod tests {
 
     #[test]
     fn gathers_both_levels_of_dictionary_nulls_onto_keys() {
-        let values = Arc::new(
-            IrColumn::new(C::Int32(Values::Owned(vec![9])), 0, 1, None)
-                .unwrap()
-                .into_shared(),
-        );
-        let key_bits = IrNulls::new(Values::Owned(vec![0b0110_1100]), 2, 5, Some(1)).unwrap();
-        let keys = IrColumn::new(C::Int8(Values::Owned(vec![0; 6])), 1, 5, Some(key_bits)).unwrap();
-        let outer_bits = IrNulls::new(Values::Owned(vec![0b0011_0000]), 3, 4, Some(2)).unwrap();
+        let values =
+            Arc::new(IrColumn::new(C::Int32(IrBuf::from_vec(vec![9])), 0, 1, None).unwrap());
+        let key_bits = IrNulls::new(IrBuf::from_vec(vec![0b0110_1100]), 2, 5, Some(1)).unwrap();
+        let keys =
+            IrColumn::new(C::Int8(IrBuf::from_vec(vec![0; 6])), 1, 5, Some(key_bits)).unwrap();
+        let outer_bits = IrNulls::new(IrBuf::from_vec(vec![0b0011_0000]), 3, 4, Some(2)).unwrap();
         let dict = IrColumn::new(
             C::Dictionary {
                 keys: Box::new(keys),
@@ -1508,7 +1494,7 @@ mod tests {
         let column = IrColumn::new(
             C::Binary {
                 offsets: offsets32(vec![0, BYTES as i32]),
-                values: Values::Owned(vec![0; BYTES]),
+                values: IrBuf::from_vec(vec![0; BYTES]),
             },
             0,
             1,
@@ -1532,14 +1518,15 @@ mod tests {
             let binary = IrColumn::new(
                 C::Binary {
                     offsets: offsets32(bad.clone()),
-                    values: Values::Owned(b"abc".to_vec()),
+                    values: IrBuf::from_vec(b"abc".to_vec()),
                 },
                 0,
                 3,
                 None,
             )
             .unwrap();
-            let child = IrColumn::new(C::Int32(Values::Owned(vec![1, 2, 3])), 0, 3, None).unwrap();
+            let child =
+                IrColumn::new(C::Int32(IrBuf::from_vec(vec![1, 2, 3])), 0, 3, None).unwrap();
             let list = IrColumn::new(
                 C::List {
                     offsets: offsets32(bad),
@@ -1583,7 +1570,7 @@ mod tests {
             let source = IrColumn::new(
                 C::Binary {
                     offsets,
-                    values: Values::Owned(b"abcdefgh".to_vec()),
+                    values: IrBuf::from_vec(b"abcdefgh".to_vec()),
                 },
                 1,
                 4,
@@ -1615,7 +1602,7 @@ mod tests {
             assert_eq!(matches!(offsets, Offsets::I64(_)), large);
             assert!(
                 (0..6)
-                    .map(|i| offsets.get(i).unwrap().unwrap())
+                    .map(|i| offsets.get(i).unwrap())
                     .eq([0, 3, 5, 5, 7, 7])
             );
             assert_eq!(values.bytes(), b"defghbc");
@@ -1643,7 +1630,7 @@ mod tests {
             ),
         ] {
             let child =
-                IrColumn::new(C::Int32(Values::Owned((0..6).collect())), 0, 6, None).unwrap();
+                IrColumn::new(C::Int32(IrBuf::from_vec((0..6).collect())), 0, 6, None).unwrap();
             let source = IrColumn::new(
                 C::List {
                     offsets,
@@ -1680,26 +1667,22 @@ mod tests {
             };
             assert!(
                 (0..expected_offsets.len())
-                    .map(|i| offsets.get(i).unwrap().unwrap())
+                    .map(|i| offsets.get(i).unwrap())
                     .eq(expected_offsets)
             );
             if let Some(sizes) = sizes {
-                assert!(
-                    (0..4)
-                        .map(|i| sizes.get(i).unwrap().unwrap())
-                        .eq([1, 2, 2, 2])
-                );
+                assert!((0..4).map(|i| sizes.get(i).unwrap()).eq([1, 2, 2, 2]));
             }
             let C::Int32(values) = child.data() else {
                 panic!("expected Int32")
             };
-            assert_eq!(values.as_slice().unwrap(), expected_values);
+            assert_eq!(values.as_slice(), expected_values);
         }
     }
 
     #[test]
     fn gathers_list_children_in_span_order() {
-        let child = IrColumn::new(C::Int32(Values::Owned(vec![1, 2, 3])), 0, 3, None).unwrap();
+        let child = IrColumn::new(C::Int32(IrBuf::from_vec(vec![1, 2, 3])), 0, 3, None).unwrap();
         let list = IrColumn::new(
             C::List {
                 offsets: offsets32(vec![0, 2, 3]),
@@ -1734,7 +1717,7 @@ mod tests {
         let C::Int32(values) = child.data() else {
             panic!("expected integer storage")
         };
-        assert_eq!(offsets.as_slice().unwrap(), &[0, 1, 3]);
-        assert_eq!(values.as_slice().unwrap(), &[3, 1, 2]);
+        assert_eq!(offsets.as_slice(), &[0, 1, 3]);
+        assert_eq!(values.as_slice(), &[3, 1, 2]);
     }
 }

@@ -7,7 +7,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, get_bit};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrData as C, Offsets, Scalar, Values};
+use par1_ir::column::{IrBuf, IrData as C, Offsets, Scalar};
 use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls, Mask};
 use par1_kernel::filter::{MatchPrimitive, PrimPred};
@@ -120,12 +120,7 @@ pub(crate) fn run_column_filter(
     let ancestor = ancestor.filter(|v| v.null_count() != 0);
     let overlay = ancestor.filter(|_| !matches!(column.data(), C::Null));
     let effective = if start != 0 || len != column.len() || overlay.is_some() {
-        let shared = column.clone_shared();
-        debug_assert!(
-            shared.is_ok(),
-            "callback window input must have shared storage"
-        );
-        let window = shared?.slice(start, len)?;
+        let window = column.clone().slice(start, len)?;
         Some(match overlay {
             Some(v) => apply_ancestor(window, v)?,
             None => window,
@@ -179,12 +174,7 @@ fn apply_ancestor(column: IrColumn, ancestor: Mask<'_>) -> Result<IrColumn> {
                 .zip(words(key_valid.as_ref().map(IrNulls::mask)))
                 .map(|(a, b)| a & b),
         );
-        let keys = IrColumn::new(
-            keys,
-            key_at,
-            len,
-            Some(IrNulls::from_valid_bits(combined).into_shared()),
-        )?;
+        let keys = IrColumn::new(keys, key_at, len, Some(IrNulls::from_valid_bits(combined)))?;
         return Ok(IrColumn::new(
             C::Dictionary {
                 keys: Box::new(keys),
@@ -200,7 +190,7 @@ fn apply_ancestor(column: IrColumn, ancestor: Mask<'_>) -> Result<IrColumn> {
         data,
         offset,
         len,
-        Some(IrNulls::from_valid_bits(combined).into_shared()),
+        Some(IrNulls::from_valid_bits(combined)),
     )?)
 }
 
@@ -336,9 +326,9 @@ impl Validity<'_> {
     }
 }
 
-fn slice<T: Scalar>(values: &Values<T>, offset: usize, len: usize) -> Result<&[T]> {
+fn slice<T: Scalar>(values: &IrBuf<T>, offset: usize, len: usize) -> Result<&[T]> {
     values
-        .as_slice()?
+        .as_slice()
         .get(offset..offset + len)
         .ok_or_else(layout_error)
 }
@@ -761,7 +751,7 @@ fn eval_offsets<O: Copy + PartialEq + TryInto<usize>>(
 
 fn eval_views(
     views: &[u128],
-    buffers: &[Values<u8>],
+    buffers: &[IrBuf<u8>],
     valid: Validity<'_>,
     pred: &BytesPred,
 ) -> Result<Bitmap> {
@@ -928,9 +918,7 @@ fn eval_predicate(
         }
         (P::Int8(p), C::Int8(v)) => prim_lanes!(v, p),
         (P::Int16(p), C::Int16(v)) => prim_lanes!(v, p),
-        (P::Int32(p) | P::Decimal32(p), C::Int32(v)) => {
-            prim_lanes!(v, p)
-        }
+        (P::Int32(p) | P::Decimal32(p), C::Int32(v)) => prim_lanes!(v, p),
         (P::Int64(p) | P::Decimal64(p), C::Int64(v)) => prim_lanes!(v, p),
         (P::Date64FromDays(p), C::Int64(v)) => prim_lanes!(v, &scale_ord_pred_days_to_ms(p)),
         (P::UInt8(p), C::UInt8(v)) => prim_lanes!(v, p),
@@ -1072,7 +1060,7 @@ mod tests {
             .slice(7, len)
             .unwrap();
         let column = IrColumn::new(
-            C::Int32(Values::Owned((0..200).collect())),
+            C::Int32(IrBuf::from_vec((0..200).collect())),
             13,
             len,
             Some(IrNulls::from_valid_bits(own)),
@@ -1120,16 +1108,16 @@ mod tests {
         }
         let layouts = [
             C::Binary {
-                offsets: Offsets::I32(Values::Owned(ends.clone())),
-                values: Values::Owned(values.clone()),
+                offsets: Offsets::I32(IrBuf::from_vec(ends.clone())),
+                values: IrBuf::from_vec(values.clone()),
             },
             C::Binary {
-                offsets: Offsets::I64(Values::Owned(ends.into_iter().map(i64::from).collect())),
-                values: Values::Owned(values.clone()),
+                offsets: Offsets::I64(IrBuf::from_vec(ends.into_iter().map(i64::from).collect())),
+                values: IrBuf::from_vec(values.clone()),
             },
             C::View {
-                views: Values::Owned(views),
-                buffers: vec![Values::Owned(values)],
+                views: IrBuf::from_vec(views),
+                buffers: vec![IrBuf::from_vec(values)],
             },
         ];
         for layout in layouts {
@@ -1366,7 +1354,7 @@ mod tests {
         let col = IrColumn::new(
             C::FixedSizeBinary {
                 width: 2,
-                values: Values::Owned(b"aaaaabbbcc".to_vec()),
+                values: IrBuf::from_vec(b"aaaaabbbcc".to_vec()),
             },
             1,
             4,
@@ -1387,7 +1375,8 @@ mod tests {
 
     #[test]
     fn struct_windows_accumulate_offsets_and_parent_validity() {
-        let leaf = IrColumn::new(C::Int32(Values::Owned((10..20).collect())), 1, 7, None).unwrap();
+        let leaf =
+            IrColumn::new(C::Int32(IrBuf::from_vec((10..20).collect())), 1, 7, None).unwrap();
         let inner = IrColumn::new(
             C::Struct(vec![leaf]),
             1,
@@ -1420,20 +1409,19 @@ mod tests {
         .unwrap();
         assert_eq!(actual(&nulls), [true, true, false]);
 
-        let outer = outer.into_shared();
         let view = struct_leaf(&outer, &[0, 0]).unwrap();
         let C::Int32(backing) = view.column.data() else {
             unreachable!()
         };
-        let before = backing.as_slice().unwrap().as_ptr() as usize;
+        let before = backing.as_slice().as_ptr() as usize;
         let callback = |input: &IrColumn, ty: &IrType| {
             assert_eq!(*ty, IrType::Int32);
             let C::Int32(v) = input.data() else {
                 unreachable!()
             };
-            assert_eq!(v.as_slice().unwrap().as_ptr() as usize, before);
+            assert_eq!(v.as_slice().as_ptr() as usize, before);
             assert_eq!(
-                &v.as_slice().unwrap()[input.offset()..input.offset() + input.len()],
+                &v.as_slice()[input.offset()..input.offset() + input.len()],
                 [14, 15, 16]
             );
             let own = input.nulls().unwrap().mask();
@@ -1460,14 +1448,14 @@ mod tests {
     #[test]
     fn dictionary_logical_nulls_include_ancestor_key_and_value() {
         let keys = IrColumn::new(
-            C::Int8(Values::Owned(vec![0, 0, -1, 1, 0])),
+            C::Int8(IrBuf::from_vec(vec![0, 0, -1, 1, 0])),
             0,
             5,
             valid([true, true, false, true, true]),
         )
         .unwrap();
         let values = IrColumn::new(
-            C::Int32(Values::Owned(vec![7, 99])),
+            C::Int32(IrBuf::from_vec(vec![7, 99])),
             0,
             2,
             valid([true, false]),
@@ -1482,8 +1470,7 @@ mod tests {
             4,
             None,
         )
-        .unwrap()
-        .into_shared();
+        .unwrap();
         let ancestor = bits([false, true, true, true]);
         let nulls =
             eval_predicate(&col, 0, 4, Some(ancestor.mask()), &TypedPred::IsNull, false).unwrap();
@@ -1506,7 +1493,7 @@ mod tests {
     #[test]
     fn float16_comparison_keeps_both_zeroes_and_excludes_nan_from_range() {
         let col = IrColumn::new(
-            C::UInt16(Values::Owned(vec![0, 0x8000, 0x7e00, 1, 0x8001])),
+            C::UInt16(IrBuf::from_vec(vec![0, 0x8000, 0x7e00, 1, 0x8001])),
             0,
             5,
             None,
@@ -1543,7 +1530,7 @@ mod tests {
             }
         }
         let col = IrColumn::new(
-            C::Int64(Values::Owned(vec![0, 0])),
+            C::Int64(IrBuf::from_vec(vec![0, 0])),
             0,
             2,
             valid([true, false]),

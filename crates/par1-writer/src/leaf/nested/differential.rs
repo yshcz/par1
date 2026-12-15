@@ -37,7 +37,7 @@ fn assert_same_as_gather(column: &IrColumn, field: &IrField) {
             };
             (levels.slot(row)..levels.slot(row + 1))
                 .filter_map(|i| value_row(column, i).unwrap())
-                .map(|i| data.as_slice().unwrap()[values.offset() + i])
+                .map(|i| data.as_slice()[values.offset() + i])
                 .collect::<Vec<_>>()
         };
         for row in 0..column.len() {
@@ -59,11 +59,11 @@ fn randomized_sliced_and_nullable_composition_matches_gather() {
         let mut mask = |len: usize| {
             let mut bytes = vec![0; (len + 3).div_ceil(8)];
             rng.fill(&mut bytes[..]);
-            Some(IrNulls::new(Values::Owned(bytes), 3, len, None).unwrap())
+            Some(IrNulls::new(IrBuf::from_vec(bytes), 3, len, None).unwrap())
         };
         let payload = ints((0..28).collect(), 1, 27, mask(27));
         for kind in 0..5 {
-            let payload = payload.clone_shared().unwrap_or_else(|_| payload.clone());
+            let payload = payload.clone();
             let (column, ty) = match kind {
                 0 => (
                     structure(fixed(payload, 1, 6, mask(6)), 1, 4, mask(4)),

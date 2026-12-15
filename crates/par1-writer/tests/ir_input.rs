@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use par1_ir::column::{IrData, Offsets, Values};
+use par1_ir::column::{IrBuf, IrData, Offsets};
 use par1_ir::levels::{Layer, Levels};
 use par1_ir::schema::{IrField, IrSchema, IrType};
 use par1_ir::{IrBatch, IrColumn, IrNulls};
@@ -16,13 +16,13 @@ fn layout_and_semantic_failures_do_not_buffer_rows() {
         false,
     )]));
     let mut writer = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
-    let wrong_layout = IrColumn::new(IrData::Int64(Values::Owned(vec![1])), 0, 1, None).unwrap();
+    let wrong_layout = IrColumn::new(IrData::Int64(IrBuf::from_vec(vec![1])), 0, 1, None).unwrap();
     assert!(IrLeaf::try_new(IrType::Binary, wrong_layout.clone(), None).is_err());
     let byte_array = |end: i32| {
         IrColumn::new(
             IrData::Binary {
-                offsets: Offsets::I32(Values::Owned(vec![1, end])),
-                values: Values::Owned(vec![0, 1, 2]),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![1, end])),
+                values: IrBuf::from_vec(vec![0, 1, 2]),
             },
             0,
             1,
@@ -42,8 +42,8 @@ fn layout_and_semantic_failures_do_not_buffer_rows() {
 
 #[test]
 fn leaf_rejects_key_outside_the_dictionary() {
-    let keys = IrColumn::new(IrData::Int8(Values::Owned(vec![0, -1])), 0, 2, None).unwrap();
-    let values = IrColumn::new(IrData::Int32(Values::Owned(vec![42])), 0, 1, None).unwrap();
+    let keys = IrColumn::new(IrData::Int8(IrBuf::from_vec(vec![0, -1])), 0, 2, None).unwrap();
+    let values = IrColumn::new(IrData::Int32(IrBuf::from_vec(vec![42])), 0, 1, None).unwrap();
     let dictionary = IrData::Dictionary {
         keys: Box::new(keys),
         values: Arc::new(values),
@@ -55,9 +55,9 @@ fn leaf_rejects_key_outside_the_dictionary() {
 
 #[test]
 fn equal_counts_cannot_relocate_a_nested_value() {
-    let validity = IrNulls::new(Values::Owned(vec![0b10]), 0, 2, Some(1)).unwrap();
+    let validity = IrNulls::new(IrBuf::from_vec(vec![0b10]), 0, 2, Some(1)).unwrap();
     let column = IrColumn::new(
-        IrData::Int32(Values::Owned(vec![10, 20])),
+        IrData::Int32(IrBuf::from_vec(vec![10, 20])),
         0,
         2,
         Some(validity),
@@ -87,9 +87,9 @@ fn false_all_valid_count_is_rejected() {
         IrType::Int32,
         true,
     )]));
-    let validity = IrNulls::new(Values::Owned(vec![0b10]), 0, 2, Some(0)).unwrap();
+    let validity = IrNulls::new(IrBuf::from_vec(vec![0b10]), 0, 2, Some(0)).unwrap();
     let column = IrColumn::new(
-        IrData::Int32(Values::Owned(vec![10, 20])),
+        IrData::Int32(IrBuf::from_vec(vec![10, 20])),
         0,
         2,
         Some(validity),
@@ -106,15 +106,15 @@ fn false_all_valid_count_is_rejected() {
 fn cached_counts_in_dictionary_values_are_checked() {
     let ty = IrType::Dictionary(Box::new(IrType::UInt32), Box::new(IrType::Int32));
     let schema = Arc::new(IrSchema::new(vec![IrField::new("keys", ty.clone(), true)]));
-    let validity = IrNulls::new(Values::Owned(vec![0b10]), 0, 2, Some(0)).unwrap();
+    let validity = IrNulls::new(IrBuf::from_vec(vec![0b10]), 0, 2, Some(0)).unwrap();
     let values = IrColumn::new(
-        IrData::Int32(Values::Owned(vec![10, 20])),
+        IrData::Int32(IrBuf::from_vec(vec![10, 20])),
         0,
         2,
         Some(validity),
     )
     .unwrap();
-    let keys = IrColumn::new(IrData::UInt32(Values::Owned(vec![1])), 0, 1, None).unwrap();
+    let keys = IrColumn::new(IrData::UInt32(IrBuf::from_vec(vec![1])), 0, 1, None).unwrap();
     let dictionary = IrData::Dictionary {
         keys: Box::new(keys),
         values: Arc::new(values),

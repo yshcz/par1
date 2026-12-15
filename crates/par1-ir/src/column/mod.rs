@@ -1,26 +1,23 @@
-//! Physical column storage and logical row windows.
+//! Column data layouts and logical row windows.
 //!
-//! Owned buffers retain their typed vectors so an adapter can take over the
-//! allocations. Shared buffers can refer to external input without copying.
-//! The logical data type and child field metadata live in the schema.
+//! [`IrBuf`] keeps `Vec<T>` allocations inline until cloned, sliced, retyped,
+//! or queried for an allocation identity, so cloning a column is always O(1)
+//! without copying payloads while unique buffers can still be reclaimed via
+//! [`IrBuf::try_into_vec`]. The logical data type and child field metadata
+//! live in the schema.
+
+mod int256;
+mod null;
 
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
-use crate::buffer::SharedBuffer;
+pub use crate::buffer::IrBuf;
+
 use crate::error::{IrError, Result};
 use crate::mask::Mask;
 use crate::schema::{IntervalUnit, IrType};
-
-/// Storage for contiguous values in native byte order.
-#[derive(Debug, Clone)]
-pub enum Values<T> {
-    /// Values owned by the decoder.
-    Owned(Vec<T>),
-    /// Values kept alive by a shared byte allocation.
-    Shared(SharedBuffer),
-}
 
 mod sealed {
     pub trait Sealed {}
@@ -97,47 +94,9 @@ scalars!(
     MonthDayNano
 );
 
-impl<T: Scalar> Values<T> {
-    /// Borrows the values, rejecting misaligned or partial shared scalars.
-    #[inline]
-    pub fn as_slice(&self) -> Result<&[T]> {
-        match self {
-            Self::Owned(values) => Ok(values),
-            Self::Shared(buffer) if buffer.is_empty() => Ok(&[]),
-            Self::Shared(buffer) => {
-                // SAFETY: Scalar is sealed to types with no padding or
-                // invalid bit patterns. align_to returns aligned values.
-                let (head, values, tail) = unsafe { buffer.bytes().align_to::<T>() };
-                if head.is_empty() && tail.is_empty() {
-                    Ok(values)
-                } else {
-                    Err(IrError::invalid("misaligned or partial shared scalars"))
-                }
-            }
-        }
-    }
-}
-
-impl Values<u8> {
-    /// The bytes, regardless of their owner.
-    #[inline]
-    pub fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Owned(values) => values,
-            Self::Shared(buffer) => buffer.bytes(),
-        }
-    }
-}
-
-impl AsRef<[u8]> for Values<u8> {
-    fn as_ref(&self) -> &[u8] {
-        self.bytes()
-    }
-}
-
 /// A validity bitmap, with its own bit offset independent of the values.
 pub struct IrNulls {
-    bits: ManuallyDrop<Values<u8>>,
+    bits: ManuallyDrop<IrBuf<u8>>,
     offset: usize,
     len: usize,
     null_count: Option<usize>,
@@ -168,7 +127,7 @@ impl IrNulls {
     ///
     /// A supplied count must match the bitmap; it is not recomputed.
     pub fn new(
-        bits: Values<u8>,
+        bits: IrBuf<u8>,
         offset: usize,
         len: usize,
         null_count: Option<usize>,
@@ -214,12 +173,12 @@ impl IrNulls {
     }
 
     /// The backing bitmap, before applying the logical bit window.
-    pub fn bits(&self) -> &Values<u8> {
+    pub fn bits(&self) -> &IrBuf<u8> {
         &self.bits
     }
 
     /// Moves out the bitmap, offset, length, and any known null count.
-    pub fn into_parts(self) -> (Values<u8>, usize, usize, Option<usize>) {
+    pub fn into_parts(self) -> (IrBuf<u8>, usize, usize, Option<usize>) {
         let mut this = ManuallyDrop::new(self);
         // SAFETY: `this` is prevented from running `Drop`, so `bits` is moved out once.
         let bits = unsafe { ManuallyDrop::take(&mut this.bits) };
@@ -237,28 +196,6 @@ impl IrNulls {
             len,
             null_count,
         }
-    }
-
-    /// Makes the bitmap storage shareable without copying it.
-    #[must_use]
-    pub fn into_shared(self) -> Self {
-        let (bits, offset, len, null_count) = self.into_parts();
-        Self {
-            bits: ManuallyDrop::new(bits.into_shared()),
-            offset,
-            len,
-            null_count,
-        }
-    }
-
-    /// Shares the bitmap storage. Returns an error if the bitmap is owned.
-    pub fn clone_shared(&self) -> Result<Self> {
-        Ok(Self {
-            bits: ManuallyDrop::new(self.bits.clone_shared()?),
-            offset: self.offset,
-            len: self.len,
-            null_count: self.null_count,
-        })
     }
 
     /// Narrows the logical window without copying the bitmap.
@@ -289,9 +226,9 @@ impl Clone for IrNulls {
 #[derive(Debug)]
 pub enum Offsets {
     /// 32-bit offsets.
-    I32(Values<i32>),
+    I32(IrBuf<i32>),
     /// 64-bit offsets.
-    I64(Values<i64>),
+    I64(IrBuf<i64>),
 }
 
 impl Clone for Offsets {
@@ -306,24 +243,25 @@ impl Clone for Offsets {
 
 impl Offsets {
     /// Returns an offset when the index is in bounds and the value fits `usize`.
-    pub fn get(&self, index: usize) -> Result<Option<usize>> {
-        Ok(match self {
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<usize> {
+        match self {
             Self::I32(v) => v
-                .as_slice()?
+                .as_slice()
                 .get(index)
                 .and_then(|&v| usize::try_from(v).ok()),
             Self::I64(v) => v
-                .as_slice()?
+                .as_slice()
                 .get(index)
                 .and_then(|&v| usize::try_from(v).ok()),
-        })
+        }
     }
 
-    fn len(&self) -> Result<usize> {
-        Ok(match self {
-            Self::I32(v) => v.as_slice()?.len(),
-            Self::I64(v) => v.as_slice()?.len(),
-        })
+    fn len(&self) -> usize {
+        match self {
+            Self::I32(v) => v.len(),
+            Self::I64(v) => v.len(),
+        }
     }
 }
 
@@ -331,7 +269,7 @@ impl Offsets {
 ///
 /// [`IrColumn::new`] checks buffer lengths and alignment.
 /// [`IrBatch::validate_layout`](crate::batch::IrBatch::validate_layout)
-/// checks storage against the schema. Producers must also ensure
+/// checks column data against the schema. Producers must also ensure
 /// semantic invariants such as monotone offsets, valid keys, valid byte
 /// views, and UTF-8 when required. Consumers must not rely on length or
 /// layout checks alone to justify unchecked access.
@@ -340,56 +278,57 @@ pub enum IrData {
     /// An all-null column, with no buffers.
     Null,
     /// Packed LSB-first boolean values.
-    Boolean(Values<u8>),
+    Boolean(IrBuf<u8>),
     /// Signed 8-bit integers.
-    Int8(Values<i8>),
+    Int8(IrBuf<i8>),
     /// Signed 16-bit integers.
-    Int16(Values<i16>),
-    /// Signed 32-bit integers, including date, time, and decimal values.
-    Int32(Values<i32>),
+    Int16(IrBuf<i16>),
+    /// Signed 32-bit integers, including date, time, year-month interval, and
+    /// 32-bit decimal values.
+    Int32(IrBuf<i32>),
     /// Signed 64-bit integers, including timestamps and durations.
-    Int64(Values<i64>),
+    Int64(IrBuf<i64>),
     /// Unsigned 8-bit integers.
-    UInt8(Values<u8>),
-    /// Unsigned 16-bit integers.
-    UInt16(Values<u16>),
+    UInt8(IrBuf<u8>),
+    /// Unsigned 16-bit integers, including binary16 float bit patterns.
+    UInt16(IrBuf<u16>),
     /// Unsigned 32-bit integers.
-    UInt32(Values<u32>),
+    UInt32(IrBuf<u32>),
     /// Unsigned 64-bit integers.
-    UInt64(Values<u64>),
+    UInt64(IrBuf<u64>),
     /// Single-precision floats.
-    Float32(Values<f32>),
+    Float32(IrBuf<f32>),
     /// Double-precision floats.
-    Float64(Values<f64>),
+    Float64(IrBuf<f64>),
     /// Signed 128-bit integers, including 128-bit decimals.
-    Int128(Values<i128>),
+    Int128(IrBuf<i128>),
     /// Signed 256-bit integers, including 256-bit decimals.
-    Int256(Values<Int256>),
+    Int256(IrBuf<Int256>),
     /// Intervals represented as days and milliseconds.
-    DayTime(Values<DayTime>),
+    DayTime(IrBuf<DayTime>),
     /// Intervals represented as months, days, and nanoseconds.
-    MonthDayNano(Values<MonthDayNano>),
+    MonthDayNano(IrBuf<MonthDayNano>),
     /// Variable-length binary or UTF-8 strings.
     Binary {
         /// One more offset than there are rows.
         offsets: Offsets,
         /// The bytes indexed by the offsets.
-        values: Values<u8>,
+        values: IrBuf<u8>,
     },
     /// Fixed-width binary values.
     FixedSizeBinary {
         /// The width of a value in bytes.
         width: usize,
         /// Contiguous value bytes.
-        values: Values<u8>,
+        values: IrBuf<u8>,
     },
     /// Binary or UTF-8 strings described by 16-byte views.
     View {
         /// Length in the low 32 bits, then inline bytes, or the prefix,
         /// buffer index and byte offset for values longer than 12 bytes.
-        views: Values<u128>,
+        views: IrBuf<u128>,
         /// Buffers that hold the non-inline bytes.
-        buffers: Vec<Values<u8>>,
+        buffers: Vec<IrBuf<u8>>,
     },
     /// Variable-length lists, list views, or maps.
     List {
@@ -413,7 +352,7 @@ pub enum IrData {
     Dictionary {
         /// One integer key per backing row, with its own optional validity.
         keys: Box<IrColumn>,
-        /// Values indexed by the keys, shared by columns with the same dictionary.
+        /// IrBuf indexed by the keys, shared by columns with the same dictionary.
         values: Arc<IrColumn>,
     },
     /// Runs of repeated values, accepted as writer input.
@@ -483,7 +422,7 @@ impl Clone for IrData {
     }
 }
 
-/// A column composed of its backing storage and a logical row window.
+/// A column pairing its [`IrData`] with a logical row window and optional validity.
 pub struct IrColumn {
     data: ManuallyDrop<IrData>,
     offset: usize,
@@ -527,29 +466,6 @@ impl Clone for IrColumn {
 }
 
 impl IrColumn {
-    /// Makes this column's backing buffers shareable without copying values.
-    #[must_use]
-    pub fn into_shared(self) -> Self {
-        let (data, offset, len, nulls) = self.into_parts();
-        Self {
-            data: ManuallyDrop::new(data.into_shared()),
-            offset,
-            len,
-            nulls: ManuallyDrop::new(nulls.map(IrNulls::into_shared)),
-        }
-    }
-
-    /// Shares this column's buffers, including validity and child buffers.
-    /// Returns an error if any of those buffers still has owned storage.
-    pub fn clone_shared(&self) -> Result<Self> {
-        Ok(Self {
-            data: ManuallyDrop::new(self.data.clone_shared()?),
-            offset: self.offset,
-            len: self.len,
-            nulls: ManuallyDrop::new(self.nulls.as_ref().map(IrNulls::clone_shared).transpose()?),
-        })
-    }
-
     /// Builds a column, checking that the logical window fits its buffers.
     /// Offsets, keys, and view contents are not validated here.
     pub fn new(data: IrData, offset: usize, len: usize, nulls: Option<IrNulls>) -> Result<Self> {
@@ -577,12 +493,12 @@ impl IrColumn {
         })
     }
 
-    /// Checks that the storage, including nested children, matches the type.
+    /// Checks that this column's [`IrData`], including nested children, matches `data_type`.
     /// This does not validate element contents such as offsets or keys.
     ///
     /// # Errors
     ///
-    /// Returns an error for storage that does not match `data_type`.
+    /// Returns an error if the data layout does not match `data_type`.
     pub fn validate_layout(&self, data_type: &IrType) -> Result<()> {
         use IrData as C;
         use IrType as T;
@@ -722,7 +638,7 @@ impl IrColumn {
         }
     }
 
-    /// Physical storage, including any values outside the logical window.
+    /// The underlying [`IrData`], including any values outside the logical window.
     pub fn data(&self) -> &IrData {
         &self.data
     }
@@ -773,40 +689,40 @@ impl IrData {
         Ok(match self {
             Self::Null => usize::MAX,
             Self::Boolean(v) => v.bytes().len().saturating_mul(8),
-            Self::Int8(v) => v.as_slice()?.len(),
-            Self::Int16(v) => v.as_slice()?.len(),
-            Self::Int32(v) => v.as_slice()?.len(),
-            Self::Int64(v) => v.as_slice()?.len(),
-            Self::UInt8(v) => v.bytes().len(),
-            Self::UInt16(v) => v.as_slice()?.len(),
-            Self::UInt32(v) => v.as_slice()?.len(),
-            Self::UInt64(v) => v.as_slice()?.len(),
-            Self::Float32(v) => v.as_slice()?.len(),
-            Self::Float64(v) => v.as_slice()?.len(),
-            Self::Int128(v) => v.as_slice()?.len(),
-            Self::Int256(v) => v.as_slice()?.len(),
-            Self::DayTime(v) => v.as_slice()?.len(),
-            Self::MonthDayNano(v) => v.as_slice()?.len(),
+            Self::Int8(v) => v.len(),
+            Self::Int16(v) => v.len(),
+            Self::Int32(v) => v.len(),
+            Self::Int64(v) => v.len(),
+            Self::UInt8(v) => v.len(),
+            Self::UInt16(v) => v.len(),
+            Self::UInt32(v) => v.len(),
+            Self::UInt64(v) => v.len(),
+            Self::Float32(v) => v.len(),
+            Self::Float64(v) => v.len(),
+            Self::Int128(v) => v.len(),
+            Self::Int256(v) => v.len(),
+            Self::DayTime(v) => v.len(),
+            Self::MonthDayNano(v) => v.len(),
             Self::Binary { offsets, .. }
             | Self::List {
                 offsets,
                 sizes: None,
                 ..
             } => offsets
-                .len()?
+                .len()
                 .checked_sub(1)
                 .ok_or_else(|| IrError::invalid("missing terminal offset"))?,
             Self::List {
                 offsets,
                 sizes: Some(sizes),
                 ..
-            } => offsets.len()?.min(sizes.len()?),
+            } => offsets.len().min(sizes.len()),
             Self::FixedSizeBinary { width, values } => values
                 .bytes()
                 .len()
                 .checked_div(*width)
                 .unwrap_or(usize::MAX),
-            Self::View { views, .. } => views.as_slice()?.len(),
+            Self::View { views, .. } => views.len(),
             Self::FixedSizeList { size, child } => {
                 child.len().checked_div(*size).unwrap_or(usize::MAX)
             }
@@ -829,9 +745,9 @@ impl IrData {
                 } else {
                     let last = run_ends.offset() + run_ends.len() - 1;
                     let end = match run_ends.data() {
-                        Self::Int16(v) => usize::try_from(v.as_slice()?[last]).ok(),
-                        Self::Int32(v) => usize::try_from(v.as_slice()?[last]).ok(),
-                        Self::Int64(v) => usize::try_from(v.as_slice()?[last]).ok(),
+                        Self::Int16(v) => usize::try_from(v.as_slice()[last]).ok(),
+                        Self::Int32(v) => usize::try_from(v.as_slice()[last]).ok(),
+                        Self::Int64(v) => usize::try_from(v.as_slice()[last]).ok(),
                         _ => None,
                     };
                     end.ok_or_else(|| IrError::invalid("invalid terminal run end"))?
@@ -849,13 +765,13 @@ mod tests {
     fn owned_column_slice_keeps_allocations_and_independent_offsets() {
         let values = vec![10, 20, 30, 40, 50];
         let ptr = values.as_ptr();
-        let nulls = IrNulls::new(Values::Owned(vec![0b0010_1000]), 3, 3, Some(1)).unwrap();
-        let c = IrColumn::new(IrData::Int32(Values::Owned(values)), 1, 3, Some(nulls)).unwrap();
+        let nulls = IrNulls::new(IrBuf::from_vec(vec![0b0010_1000]), 3, 3, Some(1)).unwrap();
+        let c = IrColumn::new(IrData::Int32(IrBuf::from_vec(values)), 1, 3, Some(nulls)).unwrap();
         let c = c.slice(1, 2).unwrap();
-        let (IrData::Int32(Values::Owned(values)), offset, len, Some(nulls)) = c.into_parts()
-        else {
+        let (IrData::Int32(values), offset, len, Some(nulls)) = c.into_parts() else {
             panic!("wrong layout")
         };
+        let values = values.try_into_vec().expect("unshared values");
         assert_eq!(values.as_ptr(), ptr);
         assert_eq!(&values[offset..offset + len], [30, 40]);
         assert_eq!(nulls.mask().offset(), 4);
@@ -878,11 +794,9 @@ mod tests {
     }
 
     #[test]
-    fn shared_bytes_require_aligned_complete_values() {
-        let shared = SharedBuffer::from(vec![1; 9]);
-        let values = Values::<i32>::Shared(shared.slice(0..3));
-        assert!(values.as_slice().is_err());
-        let nulls = IrNulls::new(Values::Shared(shared), 2, 6, Some(6))
+    fn shared_bytes_nulls_slice_clears_count() {
+        let shared = IrBuf::from(vec![1; 9]);
+        let nulls = IrNulls::new(shared, 2, 6, Some(6))
             .unwrap()
             .slice(1, 2)
             .unwrap();
@@ -892,10 +806,10 @@ mod tests {
     #[test]
     fn slicing_nested_rows_keeps_child_coordinates() {
         let child =
-            IrColumn::new(IrData::Int32(Values::Owned(vec![10, 20, 30])), 0, 3, None).unwrap();
+            IrColumn::new(IrData::Int32(IrBuf::from_vec(vec![10, 20, 30])), 0, 3, None).unwrap();
         let c = IrColumn::new(
             IrData::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 2, 3])),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 2, 3])),
                 sizes: None,
                 child: Box::new(child),
             },
@@ -909,8 +823,8 @@ mod tests {
         let IrData::List { offsets, child, .. } = c.data() else {
             panic!("wrong layout")
         };
-        assert_eq!(offsets.get(c.offset()).unwrap(), Some(2));
-        assert_eq!(offsets.get(c.offset() + c.len()).unwrap(), Some(3));
+        assert_eq!(offsets.get(c.offset()), Some(2));
+        assert_eq!(offsets.get(c.offset() + c.len()), Some(3));
         assert_eq!(child.len(), 3);
         assert!(c.slice(1, 1).is_err());
     }

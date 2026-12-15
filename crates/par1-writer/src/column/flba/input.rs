@@ -7,7 +7,7 @@
 //! byte swap and fixed-size stores.
 
 use par1_format::errors::Result;
-use par1_ir::column::{IrData, Values};
+use par1_ir::column::{IrBuf, IrData};
 use par1_ir::schema::{IntervalUnit, IrType};
 use par1_ir::{IrColumn, Mask};
 
@@ -139,7 +139,7 @@ fn native_decimal128(array: &IrColumn, offset: usize, len: usize) -> Result<&[i1
     Ok(&window(values, array)?[offset..offset + len])
 }
 
-fn downcast_fsb(array: &IrColumn) -> Result<(usize, &Values<u8>)> {
+fn downcast_fsb(array: &IrColumn) -> Result<(usize, &IrBuf<u8>)> {
     match array.data() {
         IrData::FixedSizeBinary { width, values } => Ok((*width, values)),
         _ => Err(invalid("FixedSizeBinary")),
@@ -180,13 +180,7 @@ fn borrow_f16(array: &IrColumn, offset: usize, len: usize) -> Result<Borrowed<'_
         return Err(invalid("Float16"));
     };
     let start = (array.offset() + offset) * 2;
-    if let Some(bytes) = borrow(values, start..start + 2 * len) {
-        return Ok(bytes);
-    }
-    let values = &window(values, array)?[offset..offset + len];
-    // SAFETY: Every byte of a u16 is initialized, and byte alignment is 1.
-    let (_, bytes, _) = unsafe { values.align_to::<u8>() };
-    Ok(Borrowed::Owned(bytes))
+    Ok(borrow(values, start..start + 2 * len).expect("values are shareable"))
 }
 
 fn append_f16(

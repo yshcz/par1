@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::{IrColumn, IrData, IrNulls, Values as Storage};
+use par1_ir::buffer::IrBuf;
+use par1_ir::column::{IrColumn, IrData, IrNulls};
 use par1_kernel::dict::gather::{
     ViewDictionary, decode_dict_views, decode_dict_views_spaced, select_dict_views_dense_counted,
 };
@@ -61,7 +61,7 @@ pub(crate) struct ViewRetentionBudget {
 /// page. The array keeps a buffer only if a value points into it.
 pub(crate) struct Views {
     pub(super) views: Vec<u128>,
-    pub(super) buffers: Vec<Storage<u8>>,
+    pub(super) buffers: Vec<IrBuf<u8>>,
     /// Parallel to `buffers` when non-empty: buffers already approved for
     /// zero-copy or direct-pack retention that `compact_sparse_buffers` skips.
     pub(super) keep_buffers: Vec<bool>,
@@ -160,7 +160,7 @@ impl Views {
         self.keep_buffers[i] = true;
     }
 
-    fn push_buffer(&mut self, storage: Storage<u8>, keep: bool) -> Result<u32> {
+    fn push_buffer(&mut self, storage: IrBuf<u8>, keep: bool) -> Result<u32> {
         let idx = self.next_buffer()?;
         if keep {
             if self.keep_buffers.len() < self.buffers.len() {
@@ -191,7 +191,7 @@ impl Views {
         let start = self.views.len();
         let long = decode(&mut self.views, index)?;
         if !registered && long.unwrap_or_else(|| any_long(&self.views[start..])) {
-            let pushed = self.push_buffer(Storage::Shared(page.buffer.bytes().into()), keep)?;
+            let pushed = self.push_buffer(page.buffer.bytes().into(), keep)?;
             debug_assert_eq!(pushed, index);
             self.page = Some((page.id, index));
         } else if registered && keep {
@@ -226,7 +226,7 @@ impl Views {
         if let Some(index) = self.built_index {
             return Ok(index);
         }
-        let index = self.push_buffer(Storage::Owned(Vec::new()), false)?;
+        let index = self.push_buffer(IrBuf::from_vec(Vec::new()), false)?;
         self.built_index = Some(index);
         Ok(index)
     }
@@ -263,7 +263,7 @@ impl Views {
             };
             reserve(&mut self.packed, room)?;
         }
-        let idx = self.push_buffer(Storage::Owned(Vec::new()), true)?;
+        let idx = self.push_buffer(IrBuf::from_vec(Vec::new()), true)?;
         self.packed_index = Some(idx);
         Ok(idx)
     }
@@ -640,9 +640,9 @@ impl Views {
         let storage = if let Some(pool) = self.pool.as_ref()
             && packed.capacity() >= 4096
         {
-            Storage::Shared(pooled_bytes(packed, pool).into())
+            pooled_bytes(packed, pool).into()
         } else {
-            Storage::Owned(packed)
+            IrBuf::from_vec(packed)
         };
         if let Some(slot) = self.buffers.get_mut(index as usize) {
             *slot = storage;
@@ -803,7 +803,7 @@ impl Views {
         let shift = self.next_buffer()?;
         let dict_bufs = dict.buffers();
         for buf in dict_bufs {
-            self.push_buffer(Storage::Shared(buf.clone()), keep)?;
+            self.push_buffer(buf.clone(), keep)?;
         }
         self.dict_shift = Some(shift);
         self.dict_buf_count = dict_bufs.len();
@@ -813,7 +813,7 @@ impl Views {
     /// The dictionary of the `n` PLAIN values of `page`, which keeps the
     /// page only if a value points into it.
     pub(super) fn dictionary(&self, page: &PageBuffer, n: usize) -> Result<ViewDictionary> {
-        ViewDictionary::from_plain_buffer(SharedBuffer::from(page.bytes()), n, self.utf8)
+        ViewDictionary::from_plain_buffer(IrBuf::from(page.bytes()), n, self.utf8)
     }
 
     /// Ensures `page.buffer` is registered in `self.buffers` and returns its
@@ -828,7 +828,7 @@ impl Views {
             }
             return Ok(idx);
         }
-        let idx = self.push_buffer(Storage::Shared(page.buffer.bytes().into()), keep)?;
+        let idx = self.push_buffer(page.buffer.bytes().into(), keep)?;
         self.page = Some((page.id, idx));
         Ok(idx)
     }
@@ -1016,17 +1016,12 @@ impl ValueDecoder for Views {
         let views = fit(std::mem::take(&mut self.views));
         self.seal_packed();
         if let Some(index) = self.built_index.take() {
-            let built = Storage::Owned(fit(std::mem::take(&mut self.built)));
+            let built = IrBuf::from_vec(fit(std::mem::take(&mut self.built)));
             if let Some(slot) = self.buffers.get_mut(index as usize) {
                 *slot = built;
             }
         }
-        // Gather and batch concatenation may retain these buffers more than
-        // once. Freeze built buffers here without copying their contents.
-        let buffers = std::mem::take(&mut self.buffers)
-            .into_iter()
-            .map(Storage::into_shared)
-            .collect();
+        let buffers = std::mem::take(&mut self.buffers);
         self.keep_buffers.clear();
         self.page = None;
         self.dict_shift = None;
@@ -1034,7 +1029,7 @@ impl ValueDecoder for Views {
         self.retention = ViewRetentionBudget::default();
         debug_assert_eq!(views.len(), len);
         let data = IrData::View {
-            views: Storage::Owned(views),
+            views: IrBuf::from_vec(views),
             buffers,
         };
         Ok(IrColumn::new(data, 0, len, nulls)?)

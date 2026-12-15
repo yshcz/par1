@@ -6,7 +6,7 @@
 //! copying and discards the scratch bytes from the logical view.
 
 use crate::bit::{bytes_for_bits, low_bits};
-use crate::column::Values;
+use crate::column::IrBuf;
 use crate::error::{IrError, Result};
 use crate::mask::Mask;
 
@@ -15,7 +15,7 @@ use crate::mask::Mask;
 /// indicate a passing row, independently of that row's validity.
 #[derive(Debug, Clone)]
 pub struct Bitmap {
-    bits: Values<u8>,
+    bits: IrBuf<u8>,
     offset: usize,
     len: usize,
     set_count: Option<usize>,
@@ -26,8 +26,8 @@ impl Bitmap {
     ///
     /// # Errors
     ///
-    /// Returns an error if the window exceeds the backing storage.
-    pub fn new(bits: Values<u8>, offset: usize, len: usize) -> Result<Self> {
+    /// Returns an error if the window exceeds the backing buffer.
+    pub fn new(bits: IrBuf<u8>, offset: usize, len: usize) -> Result<Self> {
         Mask::new(bits.bytes(), offset, len)?;
         Ok(Self {
             bits,
@@ -42,10 +42,10 @@ impl Bitmap {
     ///
     /// # Errors
     ///
-    /// Returns an error if the window exceeds the backing storage or
+    /// Returns an error if the window exceeds the backing buffer or
     /// `set_count` exceeds `len`.
     pub fn new_trusted(
-        bits: Values<u8>,
+        bits: IrBuf<u8>,
         offset: usize,
         len: usize,
         set_count: usize,
@@ -88,9 +88,9 @@ impl Bitmap {
         self.mask().valid_count()
     }
 
-    /// Moves out the backing storage, bit offset, and bit length.
+    /// Moves out the backing buffer, bit offset, and bit length.
     #[must_use]
-    pub fn into_parts(self) -> (Values<u8>, usize, usize) {
+    pub fn into_parts(self) -> (IrBuf<u8>, usize, usize) {
         (self.bits, self.offset, self.len)
     }
 
@@ -498,7 +498,7 @@ impl BitBufferBuilder {
     pub fn finish_bitmap(self) -> Bitmap {
         let (bits, len) = self.finish();
         Bitmap {
-            bits: Values::Owned(bits),
+            bits: IrBuf::from_vec(bits),
             offset: 0,
             len,
             set_count: None,
@@ -625,11 +625,11 @@ mod tests {
 
     #[test]
     fn bitmap_checks_window_and_known_count() {
-        assert!(Bitmap::new(Values::Owned(vec![0]), 7, 2).is_err());
-        assert!(Bitmap::new(Values::Owned(vec![0]), usize::MAX, 2).is_err());
-        assert!(Bitmap::new_trusted(Values::Owned(vec![0]), 0, 8, 9).is_err());
-        assert!(Bitmap::new_trusted(Values::Owned(vec![0]), 7, 2, 1).is_err());
-        let bitmap = Bitmap::new(Values::Owned(vec![0xff]), 8, 0).unwrap();
+        assert!(Bitmap::new(IrBuf::from_vec(vec![0]), 7, 2).is_err());
+        assert!(Bitmap::new(IrBuf::from_vec(vec![0]), usize::MAX, 2).is_err());
+        assert!(Bitmap::new_trusted(IrBuf::from_vec(vec![0]), 0, 8, 9).is_err());
+        assert!(Bitmap::new_trusted(IrBuf::from_vec(vec![0]), 7, 2, 1).is_err());
+        let bitmap = Bitmap::new(IrBuf::from_vec(vec![0xff]), 8, 0).unwrap();
         assert!(bitmap.is_empty());
         assert_eq!(bitmap.count_set(), 0);
     }
@@ -638,7 +638,7 @@ mod tests {
     fn bitmap_slices_keep_backing_and_drop_stale_counts() {
         let bits = vec![0xff, 0x15];
         let ptr = bits.as_ptr();
-        let bitmap = Bitmap::new_trusted(Values::Owned(bits), 6, 7, 5).unwrap();
+        let bitmap = Bitmap::new_trusted(IrBuf::from_vec(bits), 6, 7, 5).unwrap();
         let whole = bitmap.slice(0, 7).unwrap();
         assert_eq!(whole.mask().known_valid_count(), Some(5));
         let slice = whole.slice(3, 4).unwrap();
@@ -652,7 +652,7 @@ mod tests {
         );
         assert_eq!(slice.count_set(), 2);
         assert!(
-            Bitmap::new(Values::Owned(vec![0xff]), 0, 4)
+            Bitmap::new(IrBuf::from_vec(vec![0xff]), 0, 4)
                 .unwrap()
                 .slice(3, 2)
                 .is_err()
@@ -664,7 +664,7 @@ mod tests {
 
     #[test]
     fn explicit_validity_conversion_preserves_window_and_count() {
-        let bitmap = Bitmap::new_trusted(Values::Owned(vec![0x0a]), 1, 4, 2).unwrap();
+        let bitmap = Bitmap::new_trusted(IrBuf::from_vec(vec![0x0a]), 1, 4, 2).unwrap();
         let ptr = bitmap.mask().bytes().as_ptr();
         let nulls = crate::IrNulls::from_valid_bits(bitmap);
         let mask = nulls.mask();

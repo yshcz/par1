@@ -12,7 +12,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkRef;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, PhysicalType};
-use par1_ir::column::{DayTime as IrDayTime, Int256, IrData, MonthDayNano, Values as Storage};
+use par1_ir::column::{DayTime as IrDayTime, Int256, IrBuf, IrData, MonthDayNano};
 use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
@@ -418,10 +418,10 @@ pub(crate) fn build_decoder(
             IntervalUnit::DayTime => Ok(Some(Box::new(Fixed::new(
                 NarrowInterval::<DayTime>::new(what()),
                 |s| {
-                    let Storage::Owned(v) = s else {
+                    let Ok(v) = s.try_into_vec() else {
                         unreachable!("interval decoder never yields zero-copy storage")
                     };
-                    IrData::DayTime(Storage::Owned(
+                    IrData::DayTime(IrBuf::from_vec(
                         v.into_iter()
                             .map(|bits| {
                                 let u = bits.cast_unsigned();
@@ -444,10 +444,10 @@ pub(crate) fn build_decoder(
                         .cast_signed()
                 }),
                 |s| {
-                    let Storage::Owned(v) = s else {
+                    let Ok(v) = s.try_into_vec() else {
                         unreachable!("interval decoder never yields zero-copy storage")
                     };
-                    IrData::MonthDayNano(Storage::Owned(
+                    IrData::MonthDayNano(IrBuf::from_vec(
                         v.into_iter()
                             .map(|bits| {
                                 let u = bits.cast_unsigned();

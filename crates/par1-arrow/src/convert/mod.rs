@@ -6,7 +6,7 @@
 //! per-column state (`state`):
 //! - [`ArrowBatchConverter`] / [`ArrowColumnConverter`]: drive conversion along
 //!   a precomputed schema plan (`MAX_TYPE_DEPTH`-bounded for nested types).
-//! - `SharedBufCache`: caches the `SharedBuffer -> arrow_buffer::Buffer`
+//! - `SharedBufCache`: caches the `IrBuf<u8> -> arrow_buffer::Buffer`
 //!   wrapper across consecutive batches that slice the same backing page,
 //!   preventing repeated wrapper allocation and ABA reuse.
 //! - `DictionaryCache`: retains converted Arrow dictionary values arrays so
@@ -29,8 +29,8 @@ use arrow_schema::{
     ArrowError, DataType as A, FieldRef, Fields, IntervalUnit, SchemaRef, TimeUnit,
 };
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::{DayTime, Int256, IrData as C, MonthDayNano, Offsets, Scalar, Values};
+use par1_ir::buffer::IrBuf;
+use par1_ir::column::{DayTime, Int256, IrData as C, MonthDayNano, Offsets, Scalar};
 use par1_ir::{IrBatch, IrColumn, IrNulls};
 
 use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
@@ -51,14 +51,14 @@ fn invalid() -> ParquetError {
     ParquetError::general("IR column storage does not match the Arrow type")
 }
 
-fn shared(values: SharedBuffer) -> Buffer {
+fn shared(values: IrBuf<u8>) -> Buffer {
     let bytes = values
         .as_bytes_if_bytes()
         .unwrap_or_else(|| bytes::Bytes::from_owner(values));
     Buffer::from(bytes)
 }
 
-/// One-entry per-column cache for `SharedBuffer -> arrow_buffer::Buffer`
+/// One-entry per-column cache for `IrBuf<u8> -> arrow_buffer::Buffer`
 /// wrappers across consecutive batches sharing a backing page allocation.
 ///
 /// Retaining the cached `Buffer` keeps `[base_ptr .. base_ptr + base_len)`
@@ -72,7 +72,7 @@ struct SharedBufCache {
 
 impl SharedBufCache {
     #[inline]
-    fn get_or_insert(&mut self, values: SharedBuffer) -> Buffer {
+    fn get_or_insert(&mut self, values: IrBuf<u8>) -> Buffer {
         let slice = values.bytes();
         let len = slice.len();
         if len == 0 {
@@ -111,24 +111,28 @@ impl SharedBufCache {
     }
 }
 
-fn buffer<T: ArrowNativeType>(values: Values<T>) -> Buffer {
-    match values {
-        Values::Owned(values) => Buffer::from_vec(values),
-        Values::Shared(values) => shared(values),
+fn shared_cached(values: IrBuf<u8>, buf_cache: Option<&mut SharedBufCache>) -> Buffer {
+    match buf_cache {
+        Some(cache) => cache.get_or_insert(values),
+        None => shared(values),
+    }
+}
+
+fn buffer<T: ArrowNativeType + Scalar>(values: IrBuf<T>) -> Buffer {
+    match values.try_into_vec() {
+        Ok(values) => Buffer::from_vec(values),
+        Err(values) => shared(values.into_byte_buf()),
     }
 }
 
 #[inline]
-fn buffer_cached<T: ArrowNativeType>(
-    values: Values<T>,
+fn buffer_cached<T: ArrowNativeType + Scalar>(
+    values: IrBuf<T>,
     buf_cache: Option<&mut SharedBufCache>,
 ) -> Buffer {
-    match values {
-        Values::Owned(values) => Buffer::from_vec(values),
-        Values::Shared(values) => match buf_cache {
-            Some(cache) => cache.get_or_insert(values),
-            None => shared(values),
-        },
+    match values.try_into_vec() {
+        Ok(values) => Buffer::from_vec(values),
+        Err(values) => shared_cached(values.into_byte_buf(), buf_cache),
     }
 }
 
@@ -142,37 +146,40 @@ impl<T: Scalar> AsRef<[u8]> for NativeOwner<T> {
 
 #[inline]
 fn layout_buffer_cached<T: Scalar>(
-    values: Values<T>,
+    values: IrBuf<T>,
     buf_cache: Option<&mut SharedBufCache>,
 ) -> Buffer {
-    match values {
-        Values::Owned(values) => Buffer::from(bytes::Bytes::from_owner(NativeOwner(values))),
-        Values::Shared(values) => match buf_cache {
-            Some(cache) => cache.get_or_insert(values),
-            None => shared(values),
-        },
+    match values.try_into_vec() {
+        Ok(values) => Buffer::from(bytes::Bytes::from_owner(NativeOwner(values))),
+        Err(values) => shared_cached(values.into_byte_buf(), buf_cache),
     }
 }
 
 #[inline]
-fn scalar_cached<T: ArrowNativeType>(
-    values: Values<T>,
+fn scalar_cached<T: ArrowNativeType + Scalar>(
+    values: IrBuf<T>,
     offset: usize,
     len: usize,
     buf_cache: Option<&mut SharedBufCache>,
 ) -> Result<ScalarBuffer<T>> {
-    match values {
-        Values::Owned(values) if offset == 0 && len == values.len() => {
-            Ok(ScalarBuffer::from(values))
+    if offset == 0 && len == values.len() {
+        match values.try_into_vec() {
+            Ok(values) => Ok(ScalarBuffer::from(values)),
+            Err(values) => scalar_from_buffer(
+                shared_cached(values.into_byte_buf(), buf_cache),
+                offset,
+                len,
+            ),
         }
-        values => scalar_from_buffer(buffer_cached(values, buf_cache), offset, len),
+    } else {
+        scalar_from_buffer(buffer_cached(values, buf_cache), offset, len)
     }
 }
 
 #[cfg(test)]
 #[inline]
-fn scalar<T: ArrowNativeType>(
-    values: Values<T>,
+fn scalar<T: ArrowNativeType + Scalar>(
+    values: IrBuf<T>,
     offset: usize,
     len: usize,
 ) -> Result<ScalarBuffer<T>> {
@@ -216,8 +223,8 @@ fn validity<const TRUSTED: bool>(
     }
 }
 
-fn offsets<const TRUSTED: bool, O: OffsetSizeTrait>(
-    values: Values<O>,
+fn offsets<const TRUSTED: bool, O: OffsetSizeTrait + Scalar>(
+    values: IrBuf<O>,
     offset: usize,
     len: usize,
     buf_cache: Option<&mut SharedBufCache>,
@@ -271,13 +278,16 @@ fn primitive<const TRUSTED: bool, T: ArrowPrimitiveType>(
 }
 
 fn byte_array<const TRUSTED: bool, T: ByteArrayType>(
-    offsets: Values<T::Offset>,
-    values: Values<u8>,
+    offsets: IrBuf<T::Offset>,
+    values: IrBuf<u8>,
     offset: usize,
     len: usize,
     nulls: Option<NullBuffer>,
     mut buf_cache: Option<&mut SharedBufCache>,
-) -> Result<ArrayRef> {
+) -> Result<ArrayRef>
+where
+    T::Offset: Scalar,
+{
     let offsets = self::offsets::<TRUSTED, _>(offsets, offset, len, buf_cache.as_deref_mut())?;
     let values = buffer_cached(values, buf_cache);
     let array = if TRUSTED {
@@ -294,8 +304,8 @@ fn byte_array<const TRUSTED: bool, T: ByteArrayType>(
 }
 
 fn view_array<const TRUSTED: bool, T: ByteViewType>(
-    views: Values<u128>,
-    buffers: Vec<Values<u8>>,
+    views: IrBuf<u128>,
+    buffers: Vec<IrBuf<u8>>,
     offset: usize,
     len: usize,
     nulls: Option<NullBuffer>,
@@ -333,10 +343,10 @@ struct Window {
     nulls: Option<NullBuffer>,
 }
 
-fn build_list<const TRUSTED: bool, O: OffsetSizeTrait>(
+fn build_list<const TRUSTED: bool, O: OffsetSizeTrait + Scalar>(
     field: &FieldRef,
-    offsets: Values<O>,
-    sizes: Option<Values<O>>,
+    offsets: IrBuf<O>,
+    sizes: Option<IrBuf<O>>,
     values: ArrayRef,
     offset: usize,
     len: usize,
@@ -482,10 +492,10 @@ fn build_map<const TRUSTED: bool>(
     Ok(Arc::new(array))
 }
 
-fn list<const TRUSTED: bool, O: OffsetSizeTrait>(
+fn list<const TRUSTED: bool, O: OffsetSizeTrait + Scalar>(
     field: &FieldRef,
-    offsets: Values<O>,
-    sizes: Option<Values<O>>,
+    offsets: IrBuf<O>,
+    sizes: Option<IrBuf<O>>,
     child: IrColumn,
     window: Window,
     cache: &mut DictionaryCache,
@@ -1690,11 +1700,11 @@ mod tests {
             let source = vec![1i64, 2, 3, 4];
             let ptr = source[offset..].as_ptr();
             let want = source[offset..offset + len].to_vec();
-            let array = scalar(Values::Owned(source), offset, len).unwrap();
+            let array = scalar(IrBuf::from_vec(source), offset, len).unwrap();
             assert_eq!(array.as_ptr(), ptr);
             assert_eq!(array.as_ref(), want);
         }
-        let empty = scalar(Values::Owned(Vec::<i64>::new()), 0, 0).unwrap();
+        let empty = scalar(IrBuf::from_vec(Vec::<i64>::new()), 0, 0).unwrap();
         assert!(empty.is_empty());
     }
 
@@ -1725,7 +1735,7 @@ mod tests {
             },
         ];
         let ptr = data.as_ptr().wrapping_add(1);
-        let column = IrColumn::new(C::Int256(Values::Owned(data)), 1, 3, None).unwrap();
+        let column = IrColumn::new(C::Int256(IrBuf::from_vec(data)), 1, 3, None).unwrap();
         let array = column_to_arrow(column, &A::Decimal256(76, 0)).unwrap();
         let array = array.as_any().downcast_ref::<Decimal256Array>().unwrap();
         assert_eq!(array.values().as_ptr().cast::<Int256>(), ptr);
@@ -1737,11 +1747,11 @@ mod tests {
 
     #[test]
     fn sliced_binary_values_keep_a_shared_non_bytes_owner() {
-        let buffer = SharedBuffer::from_vec(b"-abxyz-".to_vec()).slice(1..6);
+        let buffer = IrBuf::from_vec(b"-abxyz-".to_vec()).slice(1..6);
         let ptr = buffer.bytes().as_ptr();
         let data = C::Binary {
-            offsets: Offsets::I32(Values::Owned(vec![0, 2, 5])),
-            values: Values::Shared(buffer),
+            offsets: Offsets::I32(IrBuf::from_vec(vec![0, 2, 5])),
+            values: buffer,
         };
         let column = IrColumn::new(data, 1, 1, None).unwrap();
         let array = column_to_arrow(column, &A::Binary).unwrap();
@@ -1755,7 +1765,7 @@ mod tests {
         let child = IrColumn::new(C::Null, 0, 1, None).unwrap();
         let column = IrColumn::new(
             C::List {
-                offsets: Offsets::I32(Values::Owned(vec![0, 1])),
+                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 1])),
                 sizes: None,
                 child: Box::new(child),
             },
@@ -1781,8 +1791,8 @@ mod tests {
     fn dictionary_conversion_pins_multiply_owned_values_without_copying() {
         let data = vec![10, 20, 30];
         let ptr = data.as_ptr().wrapping_add(1);
-        let values = Arc::new(IrColumn::new(C::Int32(Values::Owned(data)), 1, 2, None).unwrap());
-        let keys = IrColumn::new(C::UInt8(Values::Owned(vec![1, 0])), 0, 2, None).unwrap();
+        let values = Arc::new(IrColumn::new(C::Int32(IrBuf::from_vec(data)), 1, 2, None).unwrap());
+        let keys = IrColumn::new(C::UInt8(IrBuf::from_vec(vec![1, 0])), 0, 2, None).unwrap();
         let column = IrColumn::new(
             C::Dictionary {
                 keys: Box::new(keys),
@@ -1865,8 +1875,8 @@ mod tests {
             (vec![0, 2], vec![b'a']),
         ] {
             let data = C::Binary {
-                offsets: Offsets::I32(Values::Owned(offsets)),
-                values: Values::Owned(bytes),
+                offsets: Offsets::I32(IrBuf::from_vec(offsets)),
+                values: IrBuf::from_vec(bytes),
             };
             let column = IrColumn::new(data, 0, 1, None).unwrap();
             assert!(column_to_arrow(column, &A::Utf8).is_err());

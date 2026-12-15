@@ -9,7 +9,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{KeyValue, PARQUET_MAGIC, ParquetMetaData, RowGroupMetaData};
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
-use par1_ir::buffer::SharedBuffer;
+use par1_ir::buffer::IrBuf;
 use par1_ir::schema::IrSchema;
 
 use crate::column::{ChunkSlice, ColumnEncoder, EncodedChunk};
@@ -30,7 +30,7 @@ use super::{EncoderState, SplitDecision, WriteMetrics, chunk_byte_len, resolve_f
 ///   gather buffer until the first chunk flush or finish.
 /// - **Streaming per-chunk I/O:** column chunks are flushed directly rather
 ///   than concatenating an entire row group into one contiguous `Vec<u8>`.
-///   Referred uncompressed `PLAIN` pages backed by [`SharedBuffer`] are handed
+///   Referred uncompressed `PLAIN` pages backed by [`IrBuf`] are handed
 ///   to [`AsyncWriteSink::write`] as zero-copy [`Bytes`] while still letting
 ///   callers reuse chunk buffers via [`ColumnEncoder::recycle`].
 /// - **Cancellation & failure safety:** dropping a pending async write, flush,
@@ -542,7 +542,7 @@ impl<W: AsyncWriteSink> AsyncGather<W> {
         self.push_short(buf).await
     }
 
-    async fn write_shared(&mut self, buf: &SharedBuffer) -> Result<()> {
+    async fn write_shared(&mut self, buf: &IrBuf<u8>) -> Result<()> {
         self.check()?;
         if buf.len() >= DIRECT_WRITE_MIN {
             self.drain().await?;

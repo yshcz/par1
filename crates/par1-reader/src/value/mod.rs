@@ -1,6 +1,6 @@
 //! Value-decoding contracts ([`ValueDecoder`]), encoding families ([`fixed`],
 //! [`bytes`], [`dict`]), page-local selection extents ([`extent`]), dictionary
-//! filter contracts ([`dict_filter`]), and `(PhysicalType, DataType)` decoder
+//! filter contracts ([`dict_filter`]), and `(PhysicalType, IrType)` decoder
 //! construction ([`factory`]) shared by [`crate::flat`] and [`crate::nested`].
 
 pub(crate) mod bytes;
@@ -812,7 +812,7 @@ impl Batch {
         let validity = self.validity.take().map(|b| {
             let (bits, written) = b.finish();
             debug_assert_eq!(written, len);
-            IrNulls::new(par1_ir::column::Values::Owned(bits), 0, len, Some(nulls))
+            IrNulls::new(par1_ir::column::IrBuf::from_vec(bits), 0, len, Some(nulls))
                 .expect("count and width match the constructed bitmap")
         });
         (len, validity)

@@ -95,7 +95,7 @@ impl Levels {
         slots: usize,
         nulls: Option<&NullBuffer>,
     ) -> Result<(par1_ir::levels::Levels, Vec<usize>)> {
-        use par1_ir::column::{Offsets, Values};
+        use par1_ir::column::{IrBuf, Offsets};
         use par1_ir::levels::{Layer as IrLayer, Levels as IrLevels};
         let mut starts = Vec::with_capacity(self.rows + 1);
         let mut present = 0_i64;
@@ -126,7 +126,7 @@ impl Levels {
                 return Err(invalid());
             }
         }
-        let slots = IrLayer::List(Arc::new(Offsets::I64(Values::Owned(starts))));
+        let slots = IrLayer::List(Arc::new(Offsets::I64(IrBuf::from_vec(starts))));
         let levels = IrLevels::new(
             self.def.clone(),
             self.rep.clone(),

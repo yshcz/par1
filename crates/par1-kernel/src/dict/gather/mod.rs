@@ -36,7 +36,7 @@ use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
-use par1_ir::buffer::SharedBuffer;
+use par1_ir::buffer::IrBuf;
 use par1_ir::column::{DayTime, Int256, MonthDayNano};
 
 use crate::bitpack::{BitPackedSlice, Lane, read_u64_le, with_bit_width};
@@ -1348,7 +1348,7 @@ pub fn decode_dict_fixed(
 #[derive(Debug, Clone)]
 pub struct ViewDictionary {
     views: Vec<u128>,
-    buffers: Vec<SharedBuffer>,
+    buffers: Vec<IrBuf<u8>>,
 }
 
 impl ViewDictionary {
@@ -1357,7 +1357,7 @@ impl ViewDictionary {
     ///
     /// Retains `page` in [`Self::buffers`] only when at least one entry exceeds
     /// the 12-byte inline limit.
-    pub fn from_plain_buffer(page: SharedBuffer, n: usize, utf8: bool) -> Result<Self> {
+    pub fn from_plain_buffer(page: IrBuf<u8>, n: usize, utf8: bool) -> Result<Self> {
         let mut views = Vec::new();
         let (_, long) =
             crate::plain::decode_bytes::decode_views_long(page.bytes(), n, utf8, 0, 0, &mut views)?;
@@ -1368,8 +1368,8 @@ impl ViewDictionary {
     /// Builds a dictionary of `views` into `buffers`. Inline views must
     /// have zeros past the value. Long views must fit in their buffer
     /// and start with the stored prefix.
-    pub fn try_new(views: Vec<u128>, buffers: Vec<SharedBuffer>) -> Result<Self> {
-        let slices: Vec<&[u8]> = buffers.iter().map(SharedBuffer::bytes).collect();
+    pub fn try_new(views: Vec<u128>, buffers: Vec<IrBuf<u8>>) -> Result<Self> {
+        let slices: Vec<&[u8]> = buffers.iter().map(IrBuf::bytes).collect();
         for (i, &v) in views.iter().enumerate() {
             let len = v as u32;
             let ok = if len <= 12 {
@@ -1407,12 +1407,12 @@ impl ViewDictionary {
     }
 
     /// Takes ownership of the descriptors and their shared data buffers.
-    pub fn into_parts(self) -> (Vec<u128>, Vec<SharedBuffer>) {
+    pub fn into_parts(self) -> (Vec<u128>, Vec<IrBuf<u8>>) {
         (self.views, self.buffers)
     }
 
     /// The data buffers the views point into.
-    pub fn buffers(&self) -> &[SharedBuffer] {
+    pub fn buffers(&self) -> &[IrBuf<u8>] {
         &self.buffers
     }
 }

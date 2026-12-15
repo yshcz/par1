@@ -14,7 +14,7 @@
 //! of a Data Page v2, its uncompressed levels and its values, compressed or
 //! not. The gap bounds of the headers include the CRC field.
 
-use par1_ir::buffer::SharedBuffer;
+use par1_ir::buffer::IrBuf;
 
 use super::input::{Borrowed, validity};
 use par1_format::errors::{ParquetError, Result};
@@ -103,7 +103,7 @@ struct PageBody {
     values: ValuesPage,
     /// The values of the body, if they are not in the segment but in the
     /// input array: the body is the segment's bytes, then these.
-    referred: Option<SharedBuffer>,
+    referred: Option<IrBuf<u8>>,
 }
 
 /// The levels of a column's data pages.
@@ -206,7 +206,7 @@ impl PageWriter {
         self.levels.clear();
         let body = body?;
         let buf = store.current();
-        let referred = body.referred.as_ref().map_or(&[][..], SharedBuffer::bytes);
+        let referred = body.referred.as_ref().map_or(&[][..], IrBuf::bytes);
         let stored = buf.len() - body.body_start + referred.len();
         // Every body path ends here with the stored body at the end of the
         // segment, just written, followed by the referred values if any.
@@ -359,8 +359,7 @@ impl PageWriter {
             offset,
             start,
             body_start,
-            uncompressed_len: seg.len() - body_start
-                + referred.as_ref().map_or(0, SharedBuffer::len),
+            uncompressed_len: seg.len() - body_start + referred.as_ref().map_or(0, IrBuf::len),
             levels_v2,
             is_compressed: false,
             values,
@@ -615,7 +614,7 @@ fn page_crc(body: &[u8]) -> u32 {
 /// allocation that the buffer keeps alive: a small slice of a large array
 /// is copied rather than keeping the whole array until the row group is
 /// written.
-fn referable(segment: &Segment, bytes: &Borrowed<'_>) -> Option<SharedBuffer> {
+fn referable(segment: &Segment, bytes: &Borrowed<'_>) -> Option<IrBuf<u8>> {
     let covered =
         segment.array.len() as u128 * bytes.bytes().len() as u128 / segment.len.max(1) as u128;
     bytes.refer(covered)

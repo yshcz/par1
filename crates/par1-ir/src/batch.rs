@@ -24,20 +24,22 @@ impl IrBatch {
     /// This is a shape-only check: the schema must have one field per
     /// column, aligned by position, and every column must have
     /// `row_count` rows. Trusted readers do not pay for a second pass
-    /// over nested layouts. Use [`Self::validate_layout`] to check
-    /// storage against the field types.
+    /// over nested layouts. Use [`Self::validate_layout`] to check each
+    /// column's data layout against the field types.
     pub fn new(schema: Arc<IrSchema>, columns: Vec<IrColumn>, row_count: usize) -> Result<Self> {
         let batch = Self {
             schema,
             columns,
             row_count,
         };
+
         batch.validate_shape()?;
+
         Ok(batch)
     }
 
-    /// Checks storage against each field's type, including widths and
-    /// the layouts of nested children.
+    /// Checks each column's data layout against its field type, including
+    /// widths and the layouts of nested children.
     ///
     /// This does not inspect element contents. Checking nullability,
     /// offset monotonicity, dictionary key bounds, view bounds, and
@@ -61,6 +63,7 @@ impl IrBatch {
                 self.columns.len(),
             ));
         }
+
         for column in &self.columns {
             if column.len() != self.row_count {
                 return Err(IrError::length_mismatch(
@@ -70,6 +73,7 @@ impl IrBatch {
                 ));
             }
         }
+
         Ok(())
     }
 
@@ -153,14 +157,14 @@ impl IrBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::column::{IrData, Offsets, Values};
+    use crate::column::{IrBuf, IrData, Offsets};
     use crate::schema::{IrField, IrType};
 
     #[test]
     fn batch_slices_owned_columns() {
         let schema = Arc::new(IrSchema::new(vec![IrField::new("x", IrType::Int32, false)]));
         let column =
-            IrColumn::new(IrData::Int32(Values::Owned(vec![1, 2, 3])), 0, 3, None).unwrap();
+            IrColumn::new(IrData::Int32(IrBuf::from_vec(vec![1, 2, 3])), 0, 3, None).unwrap();
         assert!(IrBatch::new(Arc::clone(&schema), vec![], 0).is_err());
         let batch = IrBatch::new(Arc::clone(&schema), vec![column], 3)
             .unwrap()
@@ -185,7 +189,7 @@ mod tests {
     }
 
     fn int32() -> IrData {
-        IrData::Int32(Values::Owned(vec![0]))
+        IrData::Int32(IrBuf::from_vec(vec![0]))
     }
 
     #[test]
@@ -209,7 +213,7 @@ mod tests {
         let binary = || {
             one_row(IrData::FixedSizeBinary {
                 width: 2,
-                values: Values::Owned(vec![0, 0]),
+                values: IrBuf::from_vec(vec![0, 0]),
             })
         };
         for (width, expected) in [(2, true), (1, false), (-2, false)] {
@@ -242,7 +246,7 @@ mod tests {
         let column = || {
             one_row(IrData::Struct(vec![
                 one_row(int32()),
-                one_row(IrData::Float32(Values::Owned(vec![0.0]))),
+                one_row(IrData::Float32(IrBuf::from_vec(vec![0.0]))),
             ]))
         };
         for (children, expected) in [
@@ -258,9 +262,9 @@ mod tests {
 
     fn offsets(large: bool) -> Offsets {
         if large {
-            Offsets::I64(Values::Owned(vec![0, 1]))
+            Offsets::I64(IrBuf::from_vec(vec![0, 1]))
         } else {
-            Offsets::I32(Values::Owned(vec![0, 1]))
+            Offsets::I32(IrBuf::from_vec(vec![0, 1]))
         }
     }
 
@@ -330,7 +334,7 @@ mod tests {
             (IrType::Int16, IrType::Int64, false),
         ] {
             let data = IrData::RunEndEncoded {
-                run_ends: Box::new(one_row(IrData::Int16(Values::Owned(vec![1])))),
+                run_ends: Box::new(one_row(IrData::Int16(IrBuf::from_vec(vec![1])))),
                 values: Box::new(one_row(int32())),
             };
             let data_type =
@@ -351,10 +355,10 @@ mod tests {
             // Neither the out-of-bounds key nor malformed UTF-8 affects
             // whether the buffers have the required physical layout.
             let data = IrData::Dictionary {
-                keys: Box::new(one_row(IrData::UInt8(Values::Owned(vec![255])))),
+                keys: Box::new(one_row(IrData::UInt8(IrBuf::from_vec(vec![255])))),
                 values: Arc::new(one_row(IrData::Binary {
                     offsets: offsets(false),
-                    values: Values::Owned(vec![255]),
+                    values: IrBuf::from_vec(vec![255]),
                 })),
             };
             let data_type = IrType::Dictionary(Box::new(key), Box::new(value));

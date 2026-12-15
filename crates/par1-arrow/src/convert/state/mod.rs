@@ -4,8 +4,7 @@ use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
 use arrow_buffer::{BooleanBuffer, Buffer};
 use arrow_schema::{DataType, SchemaRef};
 use par1_format::errors::Result;
-use par1_ir::buffer::{BufferOwner, SharedBuffer};
-use par1_ir::column::Values;
+use par1_ir::buffer::{BufOwner, IrBuf};
 use par1_ir::schema::IrSchema;
 use par1_ir::{Bitmap, IrBatch, IrColumn};
 
@@ -41,7 +40,7 @@ impl DictionaryCache {
         remaining: usize,
     ) -> Result<ArrayRef> {
         let Some(slot) = self.next else {
-            let values = Arc::try_unwrap(values).unwrap_or_else(|values| values.clone_pinned());
+            let values = Arc::try_unwrap(values).unwrap_or_else(|values| (*values).clone());
             return convert::<TRUSTED>(values, data_type, remaining, self, None);
         };
         if slot == self.entries.len() {
@@ -55,7 +54,7 @@ impl DictionaryCache {
         }
         self.entries[slot] = None;
         self.next = Some(slot + 1);
-        let arrow = convert::<TRUSTED>(values.clone_pinned(), data_type, remaining, self, None)?;
+        let arrow = convert::<TRUSTED>((*values).clone(), data_type, remaining, self, None)?;
         self.entries[slot] = Some(DictionaryEntry {
             native: values,
             arrow: Arc::clone(&arrow),
@@ -205,7 +204,7 @@ impl ArrowBatchConverter {
 
 struct BitmapOwner(Buffer);
 
-impl BufferOwner for BitmapOwner {
+impl BufOwner for BitmapOwner {
     fn bytes(&self) -> &[u8] {
         self.0.as_slice()
     }
@@ -234,12 +233,8 @@ pub fn bitmap_to_boolean_array(bitmap: Bitmap) -> BooleanArray {
 
 /// Shares an Arrow boolean buffer with a packed bitmap, retaining its bit offset.
 pub fn boolean_buffer_to_bitmap(bits: &BooleanBuffer) -> Result<Bitmap> {
-    let values = SharedBuffer::new(Arc::new(BitmapOwner(bits.inner().clone())));
-    Ok(Bitmap::new(
-        Values::Shared(values),
-        bits.offset(),
-        bits.len(),
-    )?)
+    let values = IrBuf::from_owner(Arc::new(BitmapOwner(bits.inner().clone())));
+    Ok(Bitmap::new(values, bits.offset(), bits.len())?)
 }
 
 /// Converts an Arrow boolean array to a pass mask, treating NULL as false.

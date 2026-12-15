@@ -3,7 +3,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::column::{IrColumn, IrData, IrNulls, Offsets as IrOffsets, Values as Storage};
+use par1_ir::column::{IrBuf, IrColumn, IrData, IrNulls, Offsets as IrOffsets};
 use par1_kernel::dict::gather::{OffsetDictionary, decode_dict_bytes};
 use par1_kernel::plain::decode_bytes::decode_offsets;
 use par1_kernel::rle::HybridDecoder;
@@ -29,13 +29,13 @@ pub(crate) trait ByteOffset: par1_ir::Offset {
 
 impl ByteOffset for i32 {
     fn storage(offsets: Vec<Self>) -> IrOffsets {
-        IrOffsets::I32(Storage::Owned(offsets))
+        IrOffsets::I32(IrBuf::from_vec(offsets))
     }
 }
 
 impl ByteOffset for i64 {
     fn storage(offsets: Vec<Self>) -> IrOffsets {
-        IrOffsets::I64(Storage::Owned(offsets))
+        IrOffsets::I64(IrBuf::from_vec(offsets))
     }
 }
 
@@ -291,7 +291,7 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         debug_assert_eq!(offsets.len(), len + 1);
         let data = IrData::Binary {
             offsets: O::storage(offsets),
-            values: Storage::Owned(values),
+            values: IrBuf::from_vec(values),
         };
         Ok(IrColumn::new(data, 0, len, nulls)?)
     }

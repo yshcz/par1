@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrData, Values as Storage};
+use par1_ir::column::{IrBuf, IrData};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::view_of;
 
@@ -85,7 +85,7 @@ fn sparse_views(pool: &Arc<PagePool>, step: usize, span: bool) -> (Views, Vec<Ve
     }
     let mut family = Views::new(true).with_page_pool(Some(Arc::clone(pool)));
     family.views = views;
-    family.buffers = vec![Storage::Owned(page)];
+    family.buffers = vec![IrBuf::from_vec(page)];
     (family, kept)
 }
 
@@ -428,7 +428,7 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
         else {
             panic!("expected views");
         };
-        let raw_views = raw_views.as_slice().unwrap();
+        let raw_views = raw_views.as_slice();
         let mut live_long = 0usize;
         for (i, &v) in raw_views.iter().enumerate() {
             let len = v as u32 as usize;
@@ -807,7 +807,6 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
         };
         let got: Vec<String> = out_views
             .as_slice()
-            .unwrap()
             .iter()
             .map(|&v| {
                 let len = v as u32 as usize;

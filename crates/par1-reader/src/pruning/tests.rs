@@ -40,7 +40,7 @@ macro_rules! stat_lanes {
         let C::$variant(values) = col.data() else {
             panic!("wrong statistics storage")
         };
-        let values = values.as_slice().unwrap();
+        let values = values.as_slice();
         stat_slots(col, |i| values[i])
     }};
 }
@@ -57,8 +57,8 @@ fn stat_strings(column: &IrColumn) -> Vec<Option<&str>> {
         panic!("wrong UTF-8 storage")
     };
     stat_slots(column, |i| {
-        let start = offsets.get(i).unwrap().unwrap();
-        let end = offsets.get(i + 1).unwrap().unwrap();
+        let start = offsets.get(i).unwrap();
+        let end = offsets.get(i + 1).unwrap();
         std::str::from_utf8(&values.bytes()[start..end]).unwrap()
     })
 }

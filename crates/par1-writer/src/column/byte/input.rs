@@ -70,7 +70,7 @@ macro_rules! with_source {
                     let s = Keyed::new(
                         keyed,
                         PlainByteSource::I32(Offsets::new(
-                            &offsets.as_slice()?[start..=end],
+                            &offsets.as_slice()[start..=end],
                             values.bytes(),
                         )),
                     );
@@ -84,7 +84,7 @@ macro_rules! with_source {
                     let s = Keyed::new(
                         keyed,
                         PlainByteSource::I64(Offsets::new(
-                            &offsets.as_slice()?[start..=end],
+                            &offsets.as_slice()[start..=end],
                             values.bytes(),
                         )),
                     );
@@ -110,7 +110,7 @@ macro_rules! with_source {
                     offsets: IrOffsets::I32(offsets),
                     values,
                 } => {
-                    let s = Offsets::new(&offsets.as_slice()?[start..=end], values.bytes());
+                    let s = Offsets::new(&offsets.as_slice()[start..=end], values.bytes());
                     let $src: &dyn DeltaSource<'_> = &s;
                     $body
                 }
@@ -118,7 +118,7 @@ macro_rules! with_source {
                     offsets: IrOffsets::I64(offsets),
                     values,
                 } => {
-                    let s = Offsets::new(&offsets.as_slice()?[start..=end], values.bytes());
+                    let s = Offsets::new(&offsets.as_slice()[start..=end], values.bytes());
                     let $src: &dyn DeltaSource<'_> = &s;
                     $body
                 }

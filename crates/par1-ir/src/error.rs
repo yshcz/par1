@@ -20,7 +20,7 @@ pub type Result<T, E = IrError> = std::result::Result<T, E>;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum IrErrorKind {
-    /// Invalid physical storage or levels.
+    /// Invalid column data layout or levels.
     Invalid(&'static str),
     /// A bit range does not fit the bitmap it indexes.
     BitRange {
