@@ -2,7 +2,7 @@
 
 use arrow_schema::{DataType as A, Field as ArrowField, Schema as ArrowSchema};
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::schema::{DataType as I, Field, IntervalUnit, Schema, TimeUnit};
+use par1_ir::schema::{IntervalUnit, IrField, IrSchema, IrType as I, TimeUnit};
 
 use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
 
@@ -13,32 +13,35 @@ enum Policy {
 }
 
 /// Translates an Arrow schema to IR without touching any column data.
-pub fn schema_from_arrow(schema: &ArrowSchema) -> Result<Schema> {
+pub fn schema_from_arrow(schema: &ArrowSchema) -> Result<IrSchema> {
     translate_schema(schema, Policy::Strict)
 }
 
 /// Translates a schema hint, leaving unsupported annotations unspecified.
-pub fn schema_hint(schema: &ArrowSchema) -> Result<Schema> {
+pub fn schema_hint(schema: &ArrowSchema) -> Result<IrSchema> {
     translate_schema(schema, Policy::Hint)
 }
 
-fn translate_schema(schema: &ArrowSchema, policy: Policy) -> Result<Schema> {
+fn translate_schema(schema: &ArrowSchema, policy: Policy) -> Result<IrSchema> {
     let fields = schema
         .fields()
         .iter()
         .map(|f| translate_field(f, policy, MAX_TYPE_DEPTH))
         .collect::<Result<_>>()?;
-    Ok(Schema::new_with_metadata(fields, schema.metadata().clone()))
+    Ok(IrSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
 }
 
 /// Translates an Arrow field to IR.
 #[cfg(feature = "writer")]
-pub fn field_from_arrow(field: &ArrowField) -> Result<Field> {
+pub fn field_from_arrow(field: &ArrowField) -> Result<IrField> {
     translate_field(field, Policy::Strict, MAX_TYPE_DEPTH)
 }
 
-fn translate_field(field: &ArrowField, policy: Policy, remaining: usize) -> Result<Field> {
-    Ok(Field::new(
+fn translate_field(field: &ArrowField, policy: Policy, remaining: usize) -> Result<IrField> {
+    Ok(IrField::new(
         field.name(),
         translate_type(field.data_type(), policy, remaining)?,
         field.is_nullable(),

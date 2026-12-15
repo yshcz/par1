@@ -4,23 +4,23 @@ use super::input::{dictionary_values, invalid, validity, window};
 use super::mask_window;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::{ColumnData, Offsets, Values};
+use par1_ir::column::{IrData, Offsets, Values};
 use par1_ir::mask::valid_runs;
-use par1_ir::schema::DataType;
+use par1_ir::schema::IrType;
 use par1_ir::{IrColumn, Mask};
 
 const UNMAPPED: u32 = u32::MAX;
 const PENDING: u32 = u32::MAX - 1;
 
-pub(crate) fn keyed_values(mut data_type: &DataType) -> (&DataType, bool) {
-    static INT32: DataType = DataType::Int32;
+pub(crate) fn keyed_values(mut data_type: &IrType) -> (&IrType, bool) {
+    static INT32: IrType = IrType::Int32;
     let mut keyed = false;
     loop {
         match data_type {
-            DataType::Dictionary(_, values) => data_type = values,
-            DataType::RunEndEncoded(_, values) => data_type = values.data_type(),
-            DataType::Null => return (&INT32, keyed),
-            DataType::Boolean => return (data_type, false),
+            IrType::Dictionary(_, values) => data_type = values,
+            IrType::RunEndEncoded(_, values) => data_type = values.data_type(),
+            IrType::Null => return (&INT32, keyed),
+            IrType::Boolean => return (data_type, false),
             _ => return (data_type, keyed),
         }
         keyed = true;
@@ -46,10 +46,10 @@ pub(crate) struct KeyedInput<'a> {
 }
 
 pub(crate) fn downcast_keyed(array: &IrColumn) -> Result<KeyedInput<'_>> {
-    let ColumnData::Dictionary { keys, values } = array.data() else {
+    let IrData::Dictionary { keys, values } = array.data() else {
         return Err(invalid("a dictionary"));
     };
-    let ColumnData::UInt32(raw) = keys.data() else {
+    let IrData::UInt32(raw) = keys.data() else {
         return Err(invalid("u32 dictionary keys"));
     };
     let keys = window(raw, keys)?;
@@ -83,30 +83,30 @@ fn visit_buffers<'a>(
         };
     }
     match column.data() {
-        ColumnData::Null => true,
-        ColumnData::Boolean(v) | ColumnData::UInt8(v) => one!(v),
-        ColumnData::Int8(v) => one!(v),
-        ColumnData::Int16(v) => one!(v),
-        ColumnData::Int32(v) | ColumnData::YearMonth(v) => one!(v),
-        ColumnData::Int64(v) => one!(v),
-        ColumnData::UInt16(v) | ColumnData::Float16(v) => one!(v),
-        ColumnData::UInt32(v) => one!(v),
-        ColumnData::UInt64(v) => one!(v),
-        ColumnData::Float32(v) => one!(v),
-        ColumnData::Float64(v) => one!(v),
-        ColumnData::Decimal128(v) => one!(v),
-        ColumnData::Decimal256(v) => one!(v),
-        ColumnData::DayTime(v) => one!(v),
-        ColumnData::MonthDayNano(v) => one!(v),
-        ColumnData::FixedSizeBinary { values, .. } => one!(values),
-        ColumnData::Binary { offsets, values } => {
+        IrData::Null => true,
+        IrData::Boolean(v) | IrData::UInt8(v) => one!(v),
+        IrData::Int8(v) => one!(v),
+        IrData::Int16(v) => one!(v),
+        IrData::Int32(v) | IrData::YearMonth(v) => one!(v),
+        IrData::Int64(v) => one!(v),
+        IrData::UInt16(v) | IrData::Float16(v) => one!(v),
+        IrData::UInt32(v) => one!(v),
+        IrData::UInt64(v) => one!(v),
+        IrData::Float32(v) => one!(v),
+        IrData::Float64(v) => one!(v),
+        IrData::Decimal128(v) => one!(v),
+        IrData::Decimal256(v) => one!(v),
+        IrData::DayTime(v) => one!(v),
+        IrData::MonthDayNano(v) => one!(v),
+        IrData::FixedSizeBinary { values, .. } => one!(values),
+        IrData::Binary { offsets, values } => {
             let offsets = match offsets {
                 Offsets::I32(v) => one!(v),
                 Offsets::I64(v) => one!(v),
             };
             offsets && one!(values)
         }
-        ColumnData::View { views, buffers } => one!(views) && buffers.iter().all(|v| one!(v)),
+        IrData::View { views, buffers } => one!(views) && buffers.iter().all(|v| one!(v)),
         _ => false,
     }
 }
@@ -121,7 +121,7 @@ pub(crate) struct Cached {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Window {
-    kind: std::mem::Discriminant<ColumnData>,
+    kind: std::mem::Discriminant<IrData>,
     offset: usize,
     rows: usize,
     nulls_offset: Option<usize>,
@@ -131,15 +131,15 @@ struct Window {
 impl Window {
     fn of(values: &IrColumn) -> Self {
         let width = match values.data() {
-            ColumnData::Binary {
+            IrData::Binary {
                 offsets: Offsets::I32(_),
                 ..
             } => 4,
-            ColumnData::Binary {
+            IrData::Binary {
                 offsets: Offsets::I64(_),
                 ..
             } => 8,
-            ColumnData::FixedSizeBinary { width, .. } => *width,
+            IrData::FixedSizeBinary { width, .. } => *width,
             _ => 0,
         };
         Self {

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::buffer::SharedBuffer;
 use crate::error::{IrError, Result};
 use crate::mask::Mask;
-use crate::schema::{DataType, IntervalUnit};
+use crate::schema::{IntervalUnit, IrType};
 
 /// Storage for contiguous values in native byte order.
 #[derive(Debug, Clone)]
@@ -336,7 +336,7 @@ impl Offsets {
 /// views, and UTF-8 when required. Consumers must not rely on length or
 /// layout checks alone to justify unchecked access.
 #[derive(Debug)]
-pub enum ColumnData {
+pub enum IrData {
     /// An all-null column, with no buffers.
     Null,
     /// Packed LSB-first boolean values.
@@ -429,7 +429,7 @@ pub enum ColumnData {
     },
 }
 
-impl Clone for ColumnData {
+impl Clone for IrData {
     #[inline(never)]
     fn clone(&self) -> Self {
         match self {
@@ -491,7 +491,7 @@ impl Clone for ColumnData {
 
 /// A column composed of its backing storage and a logical row window.
 pub struct IrColumn {
-    data: ManuallyDrop<ColumnData>,
+    data: ManuallyDrop<IrData>,
     offset: usize,
     len: usize,
     nulls: ManuallyDrop<Option<IrNulls>>,
@@ -558,12 +558,7 @@ impl IrColumn {
 
     /// Builds a column, checking that the logical window fits its buffers.
     /// Offsets, keys, and view contents are not validated here.
-    pub fn new(
-        data: ColumnData,
-        offset: usize,
-        len: usize,
-        nulls: Option<IrNulls>,
-    ) -> Result<Self> {
+    pub fn new(data: IrData, offset: usize, len: usize, nulls: Option<IrNulls>) -> Result<Self> {
         let end = offset
             .checked_add(len)
             .ok_or_else(|| IrError::row_range("column", offset, len, usize::MAX))?;
@@ -594,9 +589,9 @@ impl IrColumn {
     /// # Errors
     ///
     /// Returns an error for storage that does not match `data_type`.
-    pub fn validate_layout(&self, data_type: &DataType) -> Result<()> {
-        use ColumnData as C;
-        use DataType as T;
+    pub fn validate_layout(&self, data_type: &IrType) -> Result<()> {
+        use IrData as C;
+        use IrType as T;
         use Offsets::{I32, I64};
 
         match (data_type, &*self.data) {
@@ -729,7 +724,7 @@ impl IrColumn {
     }
 
     /// Physical storage, including any values outside the logical window.
-    pub fn data(&self) -> &ColumnData {
+    pub fn data(&self) -> &IrData {
         &self.data
     }
 
@@ -754,7 +749,7 @@ impl IrColumn {
     }
 
     /// Moves out the data and the window without copying any buffers.
-    pub fn into_parts(self) -> (ColumnData, usize, usize, Option<IrNulls>) {
+    pub fn into_parts(self) -> (IrData, usize, usize, Option<IrNulls>) {
         let mut this = ManuallyDrop::new(self);
         // SAFETY: `this` is prevented from running `Drop`, so each field is moved out once.
         let data = unsafe { ManuallyDrop::take(&mut this.data) };
@@ -774,7 +769,7 @@ impl IrColumn {
     }
 }
 
-impl ColumnData {
+impl IrData {
     fn rows(&self) -> Result<usize> {
         Ok(match self {
             Self::Null => usize::MAX,
@@ -856,9 +851,9 @@ mod tests {
         let values = vec![10, 20, 30, 40, 50];
         let ptr = values.as_ptr();
         let nulls = IrNulls::new(Values::Owned(vec![0b0010_1000]), 3, 3, Some(1)).unwrap();
-        let c = IrColumn::new(ColumnData::Int32(Values::Owned(values)), 1, 3, Some(nulls)).unwrap();
+        let c = IrColumn::new(IrData::Int32(Values::Owned(values)), 1, 3, Some(nulls)).unwrap();
         let c = c.slice(1, 2).unwrap();
-        let (ColumnData::Int32(Values::Owned(values)), offset, len, Some(nulls)) = c.into_parts()
+        let (IrData::Int32(Values::Owned(values)), offset, len, Some(nulls)) = c.into_parts()
         else {
             panic!("wrong layout")
         };
@@ -897,15 +892,10 @@ mod tests {
 
     #[test]
     fn slicing_nested_rows_keeps_child_coordinates() {
-        let child = IrColumn::new(
-            ColumnData::Int32(Values::Owned(vec![10, 20, 30])),
-            0,
-            3,
-            None,
-        )
-        .unwrap();
+        let child =
+            IrColumn::new(IrData::Int32(Values::Owned(vec![10, 20, 30])), 0, 3, None).unwrap();
         let c = IrColumn::new(
-            ColumnData::List {
+            IrData::List {
                 offsets: Offsets::I32(Values::Owned(vec![0, 2, 3])),
                 sizes: None,
                 child: Box::new(child),
@@ -917,7 +907,7 @@ mod tests {
         .unwrap()
         .slice(1, 1)
         .unwrap();
-        let ColumnData::List { offsets, child, .. } = c.data() else {
+        let IrData::List { offsets, child, .. } = c.data() else {
             panic!("wrong layout")
         };
         assert_eq!(offsets.get(c.offset()).unwrap(), Some(2));

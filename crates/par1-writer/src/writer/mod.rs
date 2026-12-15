@@ -21,7 +21,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::RowGroupMetaData;
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
-use par1_ir::schema::Schema;
+use par1_ir::schema::IrSchema;
 
 use crate::column::{ColumnEncoder, EncodedChunk};
 use crate::file::FramerOptions;
@@ -54,7 +54,7 @@ pub struct WriteMetrics {
 /// Validates `options` and `schema`, resolves the Parquet [`SchemaDescriptor`],
 /// verifies column encoder support eagerly, and builds [`FramerOptions`].
 pub(super) fn resolve_file(
-    schema: &Schema,
+    schema: &IrSchema,
     options: &WriteOptions,
 ) -> Result<(Arc<SchemaDescriptor>, FramerOptions)> {
     options.validate()?;
@@ -98,7 +98,7 @@ pub(super) enum SplitDecision {
 /// Shared sequential encoding state used by both [`ParquetWriter`] and
 /// [`AsyncParquetWriter`].
 pub(super) struct EncoderState {
-    pub(super) schema: Arc<Schema>,
+    pub(super) schema: Arc<IrSchema>,
     pub(super) options: WriteOptions,
     /// Lazily allocated on the first sequential `write` / `write_leaves` call
     /// so pure parallel chunk assembly keeps zero encoder memory.
@@ -110,7 +110,7 @@ pub(super) struct EncoderState {
 }
 
 impl EncoderState {
-    pub(super) fn new(schema: Arc<Schema>, options: WriteOptions) -> Self {
+    pub(super) fn new(schema: Arc<IrSchema>, options: WriteOptions) -> Self {
         let max_row_group_rows = options.max_row_group_rows();
         let max_row_group_bytes = options.max_row_group_bytes();
         Self {
@@ -256,7 +256,7 @@ impl EncoderState {
         }
     }
 
-    fn check_schema(&self, schema: &Schema) -> Result<()> {
+    fn check_schema(&self, schema: &IrSchema) -> Result<()> {
         if schema.len() != self.schema.len() {
             return Err(ParquetError::invalid_input_fmt(format_args!(
                 "Incompatible schema: writer has {} top-level fields but batch has {} columns",

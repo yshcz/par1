@@ -23,7 +23,7 @@ mod values;
 use std::sync::Arc;
 
 use par1_ir::levels::{Levels, MAX_LEVEL};
-use par1_ir::schema::{DataType, Field, Schema};
+use par1_ir::schema::{IrField, IrSchema, IrType};
 use par1_ir::{IrColumn, Mask};
 
 use self::dict_input::keyed_values;
@@ -66,7 +66,7 @@ use values::{Decision, Step, ValueEncoder};
 pub struct ColumnEncoder {
     descr: Arc<ColumnDescriptor>,
     /// The leaf field the encoder writes, whose type the leaves must have.
-    field: Field,
+    field: IrField,
     /// Whether an error left the chunk incomplete.
     failed: bool,
     nullable: bool,
@@ -158,7 +158,7 @@ impl ColumnEncoder {
     /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for column types and options this writer does not
     /// support yet.
     pub fn try_new(
-        field: &Field,
+        field: &IrField,
         descr: Arc<ColumnDescriptor>,
         options: &WriteOptions,
     ) -> Result<Self> {
@@ -187,7 +187,7 @@ impl ColumnEncoder {
     /// Creates the encoders for every leaf column of `parquet`, which must be
     /// the Parquet schema of `schema`.
     pub fn try_new_for_schema(
-        schema: &Schema,
+        schema: &IrSchema,
         parquet: &SchemaDescriptor,
         options: &WriteOptions,
     ) -> Result<Vec<Self>> {
@@ -196,7 +196,7 @@ impl ColumnEncoder {
             check_type(field.data_type())?;
         }
 
-        let leaves: Vec<&Field> = schema
+        let leaves: Vec<&IrField> = schema
             .fields()
             .iter()
             .flat_map(|f| leaf_fields(f))
@@ -221,7 +221,7 @@ impl ColumnEncoder {
     /// under `options`, without retaining encoder buffers for callers that only
     /// assemble pre-encoded chunks.
     pub(crate) fn validate_for_schema(
-        schema: &Schema,
+        schema: &IrSchema,
         parquet: &SchemaDescriptor,
         options: &WriteOptions,
     ) -> Result<()> {
@@ -490,7 +490,7 @@ impl ColumnEncoder {
 /// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for a leaf column `descr` of `field`, or
 /// for writer properties of it, that would change the output and are not
 /// implemented yet.
-fn check_supported(field: &Field, descr: &ColumnDescriptor, props: &WriteOptions) -> Result<()> {
+fn check_supported(field: &IrField, descr: &ColumnDescriptor, props: &WriteOptions) -> Result<()> {
     check_flat(field.data_type())?;
     let nyi = |what: &str| {
         Err(ParquetError::nyi_fmt(format_args!(
@@ -502,7 +502,7 @@ fn check_supported(field: &Field, descr: &ColumnDescriptor, props: &WriteOptions
     let (values, _) = keyed_values(field.data_type());
 
     if props.row_group_distinct_counts()
-        && *values == DataType::Date64
+        && *values == IrType::Date64
         && descr.physical_type() == PhysicalType::INT32
     {
         return nyi("distinct value counts of Date64 stored as INT32");
@@ -524,7 +524,7 @@ fn check_supported(field: &Field, descr: &ColumnDescriptor, props: &WriteOptions
 ///
 /// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for combinations this writer cannot encode.
 fn value_encoder(
-    field: &Field,
+    field: &IrField,
     descr: &ColumnDescriptor,
     props: &WriteOptions,
 ) -> Result<Box<dyn ValueEncoder>> {
@@ -540,7 +540,7 @@ fn value_encoder(
     let mut encoder: Box<dyn ValueEncoder> = match (ByteKind::of(values), descr.physical_type()) {
         (Some(_), PhysicalType::BYTE_ARRAY) => Box::new(ByteArrayEncoder::try_new(descr, props)?),
         (Some(_), _) => return Err(nyi()),
-        (None, PhysicalType::BOOLEAN) if *values == DataType::Boolean => {
+        (None, PhysicalType::BOOLEAN) if *values == IrType::Boolean => {
             Box::new(BoolEncoder::try_new(descr, props)?)
         }
         (None, PhysicalType::FIXED_LEN_BYTE_ARRAY) => {

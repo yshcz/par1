@@ -15,16 +15,18 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::KeyValue;
 use par1_format::schema::SchemaDescriptor;
-use par1_ir::schema::{Field, FieldMatching, LeafLookup, ParquetField, ParquetFieldKind, Schema};
+use par1_ir::schema::{
+    FieldMatching, IrField, IrSchema, LeafLookup, ParquetField, ParquetFieldKind,
+};
 
 use retarget::Context;
 use visitor::Visitor;
 
-type SchemaRef = Arc<Schema>;
+type SchemaRef = Arc<IrSchema>;
 const MAX_NESTING_DEPTH: usize = 256;
 const ARROW_SCHEMA_META_KEY: &str = "ARROW:schema";
 
-fn record_leaves(node: &ParquetField, root: usize, info: &mut [Option<(Field, usize)>]) {
+fn record_leaves(node: &ParquetField, root: usize, info: &mut [Option<(IrField, usize)>]) {
     match node.kind() {
         ParquetFieldKind::Primitive { leaf } => info[*leaf] = Some((node.field().clone(), root)),
         ParquetFieldKind::Struct { children } => {
@@ -47,7 +49,7 @@ pub(crate) struct SchemaMapping {
     fields: Vec<ParquetField>,
     /// The field of each leaf of the Parquet schema in this mapping, and its
     /// top-level field.
-    leaf_info: Vec<Option<(Field, usize)>>,
+    leaf_info: Vec<Option<(IrField, usize)>>,
     lookup: Arc<LeafLookup>,
 }
 
@@ -58,7 +60,7 @@ impl SchemaMapping {
         num_leaves: usize,
         lookup: Arc<LeafLookup>,
     ) -> Self {
-        let schema = Arc::new(Schema::new_with_metadata(
+        let schema = Arc::new(IrSchema::new_with_metadata(
             fields.iter().map(|f| f.field().clone()).collect::<Vec<_>>(),
             metadata,
         ));
@@ -128,7 +130,7 @@ impl SchemaMapping {
 
     /// The output field leaf `leaf` is read as (for a list of integers, its
     /// element field); `None` when this mapping does not read it.
-    pub(crate) fn field_for_leaf(&self, leaf: usize) -> Option<&Field> {
+    pub(crate) fn field_for_leaf(&self, leaf: usize) -> Option<&IrField> {
         self.leaf_info.get(leaf)?.as_ref().map(|(field, _)| field)
     }
 
@@ -179,7 +181,7 @@ impl SchemaMapping {
         for &root in roots {
             let Some(slot) = selected.get_mut(root) else {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
-                    "Field {root} is not in a schema of {} fields",
+                    "IrField {root} is not in a schema of {} fields",
                     self.fields.len()
                 )));
             };
@@ -205,7 +207,7 @@ pub(crate) fn parquet_to_schema(
     schema: &SchemaDescriptor,
     key_value_metadata: Option<&[KeyValue]>,
     options: &SchemaOptions,
-    hint: Option<&Schema>,
+    hint: Option<&IrSchema>,
 ) -> Result<SchemaMapping> {
     let mut metadata = BTreeMap::new();
     for kv in key_value_metadata.unwrap_or_default() {
@@ -225,7 +227,7 @@ pub(crate) fn parquet_to_schema(
         columns: schema.columns(),
         options,
     };
-    let fields = retarget::apply_hints(&defaults, hint.map(Schema::fields), &context)?;
+    let fields = retarget::apply_hints(&defaults, hint.map(IrSchema::fields), &context)?;
     Ok(SchemaMapping::new(
         fields,
         metadata,
@@ -236,7 +238,7 @@ pub(crate) fn parquet_to_schema(
 
 pub(crate) fn parquet_to_requested(
     schema: &SchemaDescriptor,
-    requested: &Schema,
+    requested: &IrSchema,
     matching: FieldMatching,
 ) -> Result<SchemaMapping> {
     let defaults = Visitor::visit_schema(schema)?;

@@ -30,7 +30,7 @@ use arrow_schema::{
 };
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::SharedBuffer;
-use par1_ir::column::{ColumnData as C, DayTime, Int256, MonthDayNano, Offsets, Scalar, Values};
+use par1_ir::column::{DayTime, Int256, IrData as C, MonthDayNano, Offsets, Scalar, Values};
 use par1_ir::{IrBatch, IrColumn, IrNulls};
 
 use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
@@ -1700,7 +1700,7 @@ mod tests {
 
     #[test]
     fn preserves_row_count_in_an_empty_projection() {
-        let schema = Arc::new(par1_ir::schema::Schema::new(vec![]));
+        let schema = Arc::new(par1_ir::schema::IrSchema::new(vec![]));
         let batch = IrBatch::new(schema, vec![], 7).unwrap();
         let converted = batch_to_arrow(batch).unwrap();
         assert_eq!(converted.num_columns(), 0);
@@ -1812,23 +1812,23 @@ mod tests {
 
     #[test]
     fn typed_null_columns_match_arrow_arrays() {
-        use par1_ir::schema::{DataType as D, Field};
+        use par1_ir::schema::{IrField, IrType as D};
 
-        let field = |name, ty, nullable| Box::new(Field::new(name, ty, nullable));
-        let schema = par1_ir::schema::Schema::new(
+        let field = |name, ty, nullable| Box::new(IrField::new(name, ty, nullable));
+        let schema = par1_ir::schema::IrSchema::new(
             [
                 D::Null,
                 D::Decimal256(76, 1),
                 D::Utf8View,
                 D::FixedSizeList(field("item", D::Int32, false), 2),
-                D::Struct(vec![Field::new("child", D::Utf8, false)]),
+                D::Struct(vec![IrField::new("child", D::Utf8, false)]),
                 D::ListView(field("item", D::UInt16, true)),
                 D::Map(
                     field(
                         "entries",
                         D::Struct(vec![
-                            Field::new("key", D::Utf8, false),
-                            Field::new("value", D::Int32, true),
+                            IrField::new("key", D::Utf8, false),
+                            IrField::new("value", D::Int32, true),
                         ]),
                         false,
                     ),
@@ -1841,7 +1841,7 @@ mod tests {
                 ),
             ]
             .into_iter()
-            .map(|ty| Field::new("column", ty, true))
+            .map(|ty| IrField::new("column", ty, true))
             .collect(),
         );
         let arrow_schema = schema_to_arrow(&schema).unwrap();

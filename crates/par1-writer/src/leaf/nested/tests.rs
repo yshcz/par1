@@ -1,7 +1,7 @@
 use super::*;
 use crate::{BloomFilterOptions, ParquetWriter, WriteOptions};
 use bytes::Bytes;
-use par1_ir::{IrBatch, schema::Schema};
+use par1_ir::{IrBatch, schema::IrSchema};
 use parquet::bloom_filter::Sbbf;
 use parquet::column::page::Page;
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -69,12 +69,12 @@ fn physical_mapping_composes_sliced_lists_structs_and_fixed_lists() {
     let C::Int32(Values::Shared(original)) = payload.data() else {
         panic!("shared input")
     };
-    let item = Field::new("element", D::Int32, false);
+    let item = IrField::new("element", D::Int32, false);
     let fixed_ty = D::FixedSizeList(Box::new(item.clone()), 2);
     let list_ty = D::List(Box::new(item));
-    let s = Field::new(
+    let s = IrField::new(
         "s",
-        D::Struct(vec![Field::new("f", fixed_ty.clone(), false)]),
+        D::Struct(vec![IrField::new("f", fixed_ty.clone(), false)]),
         false,
     );
     let column = IrColumn::new(
@@ -84,16 +84,16 @@ fn physical_mapping_composes_sliced_lists_structs_and_fixed_lists() {
         None,
     )
     .unwrap();
-    let l = Field::new(
+    let l = IrField::new(
         "l",
-        D::List(Box::new(Field::new("element", fixed_ty, false))),
+        D::List(Box::new(IrField::new("element", fixed_ty, false))),
         false,
     );
     let child = fixed(payload.clone_shared().unwrap(), 1, 4, None);
     let lists = list(child, vec![0, 1, 3, 4], 1, 2, None);
-    let f = Field::new(
+    let f = IrField::new(
         "f",
-        D::FixedSizeList(Box::new(Field::new("element", list_ty, false)), 2),
+        D::FixedSizeList(Box::new(IrField::new("element", list_ty, false)), 2),
         false,
     );
     let child = list(
@@ -126,9 +126,9 @@ fn physical_mapping_composes_sliced_lists_structs_and_fixed_lists() {
 
 #[test]
 fn sliced_inner_list_only_uses_mapped_offset_window() {
-    let item = Field::new("item", D::Int32, false);
-    let inner = Field::new("inner", D::List(Box::new(item)), false);
-    let field = Field::new("outer", D::List(Box::new(inner)), false);
+    let item = IrField::new("item", D::Int32, false);
+    let inner = IrField::new("inner", D::List(Box::new(item)), false);
+    let field = IrField::new("outer", D::List(Box::new(inner)), false);
     let payload = ints((0..10).collect(), 1, 9, None);
     // Only the offset interval [3, 5] is used. Earlier offsets need not
     // participate in the checked row mapping for this outer window.
@@ -143,8 +143,8 @@ fn sliced_inner_list_only_uses_mapped_offset_window() {
 
 #[test]
 fn nulls_on_required_children_must_be_hidden_by_a_parent() {
-    let element = Field::new("i", D::Int32, false);
-    let field = Field::new("s", D::Struct(vec![element]), true);
+    let element = IrField::new("i", D::Int32, false);
+    let field = IrField::new("s", D::Struct(vec![element]), true);
     let parent = |validity| {
         IrColumn::new(
             C::Struct(vec![ints(vec![10, 20], 0, 2, Some(bits(0b10, 0, 2)))]),
@@ -173,12 +173,12 @@ fn overlapping_and_empty_list_views_keep_wire_order() {
         None,
     )
     .unwrap();
-    let field = Field::new(
+    let field = IrField::new(
         "views",
-        D::ListView(Box::new(Field::new("element", D::Int32, false))),
+        D::ListView(Box::new(IrField::new("element", D::Int32, false))),
         false,
     );
-    let schema = Arc::new(Schema::new(vec![field]));
+    let schema = Arc::new(IrSchema::new(vec![field]));
     let batch = IrBatch::new(Arc::clone(&schema), vec![column], 3).unwrap();
     let leaves = crate::leaf::compute_leaves(&schema, &batch).unwrap();
     let leaf = &leaves[0];
@@ -196,7 +196,7 @@ fn overlapping_and_empty_list_views_keep_wire_order() {
 }
 
 fn nested_file(ty: D, column: IrColumn, dictionary: bool) -> Bytes {
-    let schema = Arc::new(Schema::new(vec![Field::new("root", ty, true)]));
+    let schema = Arc::new(IrSchema::new(vec![IrField::new("root", ty, true)]));
     let len = column.len();
     let batch = IrBatch::new(Arc::clone(&schema), vec![column], len).unwrap();
     let props = WriteOptions::new()
@@ -236,7 +236,11 @@ fn nested_non_integer_masks_exclude_hidden_values() {
     ] {
         let leaf = IrColumn::new(data, 0, 3, Some(bits(0b011, 0, 3))).unwrap();
         let nested = IrColumn::new(C::Struct(vec![leaf]), 0, 3, Some(bits(0b110, 0, 3))).unwrap();
-        let bytes = nested_file(D::Struct(vec![Field::new("value", ty, true)]), nested, true);
+        let bytes = nested_file(
+            D::Struct(vec![IrField::new("value", ty, true)]),
+            nested,
+            true,
+        );
         let reader = SerializedFileReader::new(bytes.clone()).unwrap();
         let group = reader.get_row_group(0).unwrap();
         let metadata = group.metadata().column(0);
@@ -274,12 +278,12 @@ fn hidden_out_of_range_dictionary_key_preserves_dictionary_identity() {
         None,
     )
     .unwrap();
-    let ty = D::Struct(vec![Field::new(
+    let ty = D::Struct(vec![IrField::new(
         "d",
         D::Dictionary(Box::new(D::UInt32), Box::new(D::Int32)),
         false,
     )]);
-    let field = Field::new("s", ty.clone(), true);
+    let field = IrField::new("s", ty.clone(), true);
     let column = IrColumn::new(C::Struct(vec![dict]), 0, 2, Some(bits(0b10, 0, 2))).unwrap();
     let mut leaves = Vec::new();
     visit_root(&column, &field, &field, 2, &mut leaves).unwrap();
@@ -302,13 +306,13 @@ fn hidden_out_of_range_dictionary_key_preserves_dictionary_identity() {
 
 #[test]
 fn hidden_values_do_not_reach_dictionary_statistics_or_bloom() {
-    let item = Field::new("element", D::Int32, false);
+    let item = IrField::new("element", D::Int32, false);
     for (ty, make) in [
         (D::Struct(vec![item.clone()]), 0),
         (D::List(Box::new(item.clone())), 1),
         (D::FixedSizeList(Box::new(item.clone()), 2), 2),
         (
-            D::List(Box::new(Field::new(
+            D::List(Box::new(IrField::new(
                 "inner",
                 D::List(Box::new(item.clone())),
                 false,
@@ -318,11 +322,11 @@ fn hidden_values_do_not_reach_dictionary_statistics_or_bloom() {
         (D::LargeList(Box::new(item)), 4),
         (
             D::Map(
-                Box::new(Field::new(
+                Box::new(IrField::new(
                     "entries",
                     D::Struct(vec![
-                        Field::new("key", D::Int32, false),
-                        Field::new("value", D::Int32, true),
+                        IrField::new("key", D::Int32, false),
+                        IrField::new("value", D::Int32, true),
                     ]),
                     false,
                 )),

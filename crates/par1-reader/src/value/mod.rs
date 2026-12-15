@@ -24,7 +24,7 @@ use par1_format::types::Encoding;
 use par1_ir::Mask;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::ColumnData;
+use par1_ir::column::IrData;
 use par1_ir::{IrColumn, IrNulls};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
@@ -2093,7 +2093,7 @@ impl ValueDecoder for NullValues {
     }
 
     fn finish_ir(&mut self, len: usize, _nulls: Option<IrNulls>) -> Result<IrColumn> {
-        Ok(IrColumn::new(ColumnData::Null, 0, len, None)?)
+        Ok(IrColumn::new(IrData::Null, 0, len, None)?)
     }
 }
 

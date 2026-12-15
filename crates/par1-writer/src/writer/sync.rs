@@ -9,7 +9,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
-use par1_ir::schema::Schema;
+use par1_ir::schema::IrSchema;
 
 use crate::column::{ColumnEncoder, EncodedChunk};
 use crate::file::{FileFramer, State};
@@ -85,7 +85,7 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for unsupported column types or options,
     /// or an error if writing the leading `PAR1` magic fails.
-    pub fn try_new(sink: W, schema: Arc<Schema>) -> Result<Self> {
+    pub fn try_new(sink: W, schema: Arc<IrSchema>) -> Result<Self> {
         Self::try_new_with(sink, schema, WriteOptions::default())
     }
 
@@ -96,7 +96,7 @@ impl<W: Write> ParquetWriter<W> {
     /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) for invalid `options`,
     /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for unsupported column types or options, or an
     /// error if initializing the file fails.
-    pub fn try_new_with(sink: W, schema: Arc<Schema>, options: WriteOptions) -> Result<Self> {
+    pub fn try_new_with(sink: W, schema: Arc<IrSchema>, options: WriteOptions) -> Result<Self> {
         let (parquet, framer_options) = resolve_file(&schema, &options)?;
         let framer = FileFramer::try_new(sink, parquet, framer_options)?;
         Ok(Self {
@@ -120,7 +120,7 @@ impl<W: Write> ParquetWriter<W> {
     }
 
     /// The input IR schema of this writer.
-    pub fn schema(&self) -> &Arc<Schema> {
+    pub fn schema(&self) -> &Arc<IrSchema> {
         &self.enc.schema
     }
 

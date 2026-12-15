@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use par1::ir::column::{ColumnData, Values};
-use par1::ir::schema::{DataType, Field, Schema};
+use par1::ir::column::{IrData, Values};
+use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrColumn};
 use par1::{
     ColumnPred, ColumnTarget, Filter, ParquetReader, ParquetWriter, Projection, ReadOptions,
@@ -15,20 +15,15 @@ use par1::{
 
 #[test]
 fn native_facade_projects_and_filters() -> Result<()> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new("payload", DataType::Int64, false),
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int32, false),
+        IrField::new("payload", IrType::Int64, false),
     ]));
     let batch = IrBatch::new(
         Arc::clone(&schema),
         vec![
-            IrColumn::new(ColumnData::Int32(Values::Owned(vec![1, 2, 1])), 0, 3, None)?,
-            IrColumn::new(
-                ColumnData::Int64(Values::Owned(vec![15, 20, 35])),
-                0,
-                3,
-                None,
-            )?,
+            IrColumn::new(IrData::Int32(Values::Owned(vec![1, 2, 1])), 0, 3, None)?,
+            IrColumn::new(IrData::Int64(Values::Owned(vec![15, 20, 35])), 0, 3, None)?,
         ],
         3,
     )?;
@@ -50,9 +45,9 @@ fn native_facade_projects_and_filters() -> Result<()> {
     assert_eq!(output.row_count(), 2);
     assert_eq!(
         output.schema().fields(),
-        &[Field::new("payload", DataType::Int64, false)]
+        &[IrField::new("payload", IrType::Int64, false)]
     );
-    let ColumnData::Int64(values) = output.columns()[0].data() else {
+    let IrData::Int64(values) = output.columns()[0].data() else {
         panic!("expected an i64 column");
     };
     assert_eq!(values.as_slice()?, &[15, 35]);

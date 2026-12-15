@@ -7,8 +7,8 @@
 //! byte swap and fixed-size stores.
 
 use par1_format::errors::Result;
-use par1_ir::column::{ColumnData, Values};
-use par1_ir::schema::{DataType, IntervalUnit};
+use par1_ir::column::{IrData, Values};
+use par1_ir::schema::{IntervalUnit, IrType};
 use par1_ir::{IrColumn, Mask};
 
 use par1_kernel::plain::encode_mapped;
@@ -82,9 +82,9 @@ pub(crate) fn decimal_length(precision: u8) -> usize {
 impl FlbaInput {
     /// The input of `data_type` in a column of `width`-byte values, or `None`
     /// if this writer cannot store it there.
-    pub(crate) fn of(data_type: &DataType, width: usize) -> Option<Self> {
+    pub(crate) fn of(data_type: &IrType, width: usize) -> Option<Self> {
         let append_fn: FlbaAppendFn = match data_type {
-            DataType::FixedSizeBinary(w) if usize::try_from(*w).ok() == Some(width) => {
+            IrType::FixedSizeBinary(w) if usize::try_from(*w).ok() == Some(width) => {
                 return Some(Self {
                     append_fn: append_fsb,
                     width,
@@ -92,7 +92,7 @@ impl FlbaInput {
                     native: None,
                 });
             }
-            DataType::Float16 if width == 2 => {
+            IrType::Float16 if width == 2 => {
                 return Some(Self {
                     append_fn: append_f16,
                     width,
@@ -100,7 +100,7 @@ impl FlbaInput {
                     native: None,
                 });
             }
-            DataType::Decimal128(p, _) if decimal_length(*p) == width && width == 16 => {
+            IrType::Decimal128(p, _) if decimal_length(*p) == width && width == 16 => {
                 return Some(Self {
                     append_fn: append_decimal128_16,
                     width,
@@ -108,18 +108,18 @@ impl FlbaInput {
                     native: Some(native_decimal128),
                 });
             }
-            DataType::Decimal128(p, _)
+            IrType::Decimal128(p, _)
                 if decimal_length(*p) == width && (1..=15).contains(&width) =>
             {
                 append_decimal128_narrow
             }
-            DataType::Decimal256(p, _)
+            IrType::Decimal256(p, _)
                 if decimal_length(*p) == width && (1..=32).contains(&width) =>
             {
                 append_decimal256
             }
-            DataType::Interval(IntervalUnit::YearMonth) if width == 12 => append_year_month,
-            DataType::Interval(IntervalUnit::DayTime) if width == 12 => append_day_time,
+            IrType::Interval(IntervalUnit::YearMonth) if width == 12 => append_year_month,
+            IrType::Interval(IntervalUnit::DayTime) if width == 12 => append_day_time,
             _ => return None,
         };
 
@@ -133,7 +133,7 @@ impl FlbaInput {
 }
 
 fn native_decimal128(array: &IrColumn, offset: usize, len: usize) -> Result<&[i128]> {
-    let ColumnData::Decimal128(values) = array.data() else {
+    let IrData::Decimal128(values) = array.data() else {
         return Err(invalid("Decimal128"));
     };
     Ok(&window(values, array)?[offset..offset + len])
@@ -141,7 +141,7 @@ fn native_decimal128(array: &IrColumn, offset: usize, len: usize) -> Result<&[i1
 
 fn downcast_fsb(array: &IrColumn) -> Result<(usize, &Values<u8>)> {
     match array.data() {
-        ColumnData::FixedSizeBinary { width, values } => Ok((*width, values)),
+        IrData::FixedSizeBinary { width, values } => Ok((*width, values)),
         _ => Err(invalid("FixedSizeBinary")),
     }
 }
@@ -176,7 +176,7 @@ fn append_fsb(
 }
 
 fn borrow_f16(array: &IrColumn, offset: usize, len: usize) -> Result<Borrowed<'_>> {
-    let ColumnData::Float16(values) = array.data() else {
+    let IrData::Float16(values) = array.data() else {
         return Err(invalid("Float16"));
     };
     let start = (array.offset() + offset) * 2;
@@ -197,7 +197,7 @@ fn append_f16(
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let ColumnData::Float16(values) = array.data() else {
+    let IrData::Float16(values) = array.data() else {
         return Err(invalid("Float16"));
     };
     if valid == len && cfg!(target_endian = "little") {
@@ -240,7 +240,7 @@ fn append_decimal128_16(
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let ColumnData::Decimal128(values) = array.data() else {
+    let IrData::Decimal128(values) = array.data() else {
         return Err(invalid("Decimal128"));
     };
     append_fixed::<_, 16>(
@@ -315,7 +315,7 @@ fn append_decimal128_narrow(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     debug_assert!((1..=15).contains(&width));
-    let ColumnData::Decimal128(values) = array.data() else {
+    let IrData::Decimal128(values) = array.data() else {
         return Err(invalid("Decimal128"));
     };
     let slice = &window(values, array)?[offset..offset + len];
@@ -339,7 +339,7 @@ fn append_decimal256(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     debug_assert!((1..=32).contains(&width));
-    let ColumnData::Decimal256(values) = array.data() else {
+    let IrData::Decimal256(values) = array.data() else {
         return Err(invalid("Decimal256"));
     };
     let slice = &window(values, array)?[offset..offset + len];
@@ -390,7 +390,7 @@ fn append_year_month(
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let ColumnData::YearMonth(values) = array.data() else {
+    let IrData::YearMonth(values) = array.data() else {
         return Err(invalid("YearMonth"));
     };
     append_fixed(
@@ -416,7 +416,7 @@ fn append_day_time(
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let ColumnData::DayTime(values) = array.data() else {
+    let IrData::DayTime(values) = array.data() else {
         return Err(invalid("DayTime"));
     };
     append_fixed(
@@ -477,7 +477,7 @@ mod tests {
 
         for w in 1..=16 {
             let mut out = vec![];
-            FlbaInput::of(&DataType::Decimal128(38, 0), 16)
+            FlbaInput::of(&IrType::Decimal128(38, 0), 16)
                 .unwrap()
                 .append(&array, 0, values.len(), values.len(), &mut out)
                 .unwrap();

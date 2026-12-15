@@ -6,7 +6,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{Field, Schema as ArrowSchema};
 use par1_arrow::writer::{InputAdapter, LeafColumn, ir_data_type, ir_schema};
 use par1_ir::IrBatch;
-use par1_ir::schema::Schema;
+use par1_ir::schema::IrSchema;
 
 use crate::IrLeaf;
 
@@ -14,7 +14,7 @@ pub(crate) fn batch(batch: &RecordBatch) -> IrBatch {
     InputAdapter::default().batch(batch).unwrap()
 }
 
-pub(crate) fn schema(schema: &ArrowSchema) -> Arc<Schema> {
+pub(crate) fn schema(schema: &ArrowSchema) -> Arc<IrSchema> {
     Arc::new(ir_schema(schema).unwrap())
 }
 

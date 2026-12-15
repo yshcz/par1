@@ -29,7 +29,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrBatch;
-use par1_ir::schema::Schema as IrSchema;
+use par1_ir::schema::IrSchema;
 
 use crate::filter::compile::FilterPlan;
 use crate::filter::{Filter, FilterOrder};

@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{count_set_bits, get_bit, set_bit};
-use par1_ir::column::{ColumnData, Offsets, Values};
+use par1_ir::column::{IrData, Offsets, Values};
 use par1_ir::levels::{Layer, Levels, MAX_LEVEL};
 use par1_ir::mask::valid_runs;
-use par1_ir::schema::{DataType, Field, Schema};
+use par1_ir::schema::{IrField, IrSchema, IrType};
 use par1_ir::{IrBatch, IrColumn, IrNulls};
 
 use crate::column::input::{invalid, window};
@@ -18,7 +18,7 @@ use crate::column::input::{invalid, window};
 #[derive(Debug)]
 pub struct IrLeaf {
     array: Arc<IrColumn>,
-    data_type: DataType,
+    data_type: IrType,
     levels: Option<Arc<Levels>>,
 }
 
@@ -35,7 +35,7 @@ impl IrLeaf {
     /// Returns an error for incompatible storage, invalid encoded values,
     /// or levels inconsistent with the column's slots and validity.
     pub fn try_new(
-        data_type: DataType,
+        data_type: IrType,
         column: IrColumn,
         levels: Option<Arc<Levels>>,
     ) -> Result<Self> {
@@ -64,7 +64,7 @@ impl IrLeaf {
     /// Returns an error for incompatible storage, invalid or null selected
     /// rows, or levels inconsistent with the compact projection.
     pub fn try_project(
-        data_type: DataType,
+        data_type: IrType,
         column: &IrColumn,
         levels: Arc<Levels>,
         rows: impl IntoIterator<Item = usize>,
@@ -106,7 +106,7 @@ impl IrLeaf {
         &self.array
     }
 
-    pub(crate) fn data_type(&self) -> &DataType {
+    pub(crate) fn data_type(&self) -> &IrType {
         &self.data_type
     }
 
@@ -154,21 +154,21 @@ fn check_levels(levels: &Levels, array: &IrColumn) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn logical_type(mut ty: &DataType) -> &DataType {
+pub(crate) fn logical_type(mut ty: &IrType) -> &IrType {
     loop {
         match ty {
-            DataType::Dictionary(_, v) => ty = v,
-            DataType::RunEndEncoded(_, v) => ty = v.data_type(),
+            IrType::Dictionary(_, v) => ty = v,
+            IrType::RunEndEncoded(_, v) => ty = v.data_type(),
             _ => return ty,
         }
     }
 }
 
-fn encoded_nullable(mut ty: &DataType) -> bool {
+fn encoded_nullable(mut ty: &IrType) -> bool {
     loop {
         match ty {
-            DataType::Dictionary(_, values) => ty = values,
-            DataType::RunEndEncoded(_, values) => {
+            IrType::Dictionary(_, values) => ty = values,
+            IrType::RunEndEncoded(_, values) => {
                 if values.is_nullable() {
                     return true;
                 }
@@ -179,16 +179,16 @@ fn encoded_nullable(mut ty: &DataType) -> bool {
     }
 }
 
-pub(crate) fn incompatible(field: &Field, actual: &DataType) -> ParquetError {
+pub(crate) fn incompatible(field: &IrField, actual: &IrType) -> ParquetError {
     ParquetError::invalid_input_fmt(format_args!(
-        "Incompatible type. Field '{}' has type {}, array has type {actual}",
+        "Incompatible type. IrField '{}' has type {}, array has type {actual}",
         field.name(),
         logical_type(field.data_type()),
     ))
 }
 
-pub(crate) fn types_compatible(expected: &DataType, actual: &DataType) -> bool {
-    use DataType::*;
+pub(crate) fn types_compatible(expected: &IrType, actual: &IrType) -> bool {
+    use IrType::*;
     match (logical_type(expected), logical_type(actual)) {
         (Struct(f), Struct(a)) => {
             f.len() == a.len()
@@ -210,7 +210,7 @@ pub(crate) fn types_compatible(expected: &DataType, actual: &DataType) -> bool {
     }
 }
 
-pub(crate) fn check_flat(ty: &DataType) -> Result<()> {
+pub(crate) fn check_flat(ty: &IrType) -> Result<()> {
     if logical_type(ty).is_nested() {
         return Err(ParquetError::nyi_fmt(format_args!(
             "par1 cannot write {ty} columns yet"
@@ -219,12 +219,12 @@ pub(crate) fn check_flat(ty: &DataType) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_type(ty: &DataType) -> Result<()> {
+pub(crate) fn check_type(ty: &IrType) -> Result<()> {
     match ty {
-        DataType::Struct(fields) => fields
+        IrType::Struct(fields) => fields
             .iter()
             .try_for_each(|field| check_type(field.data_type())),
-        DataType::Map(field, _) => check_type(field.data_type()),
+        IrType::Map(field, _) => check_type(field.data_type()),
         _ => match ty.list_element() {
             Some(field) => check_type(field.data_type()),
             None => check_flat(ty),
@@ -232,11 +232,11 @@ pub(crate) fn check_type(ty: &DataType) -> Result<()> {
     }
 }
 
-pub(crate) fn leaf_fields(field: &Field) -> Vec<&Field> {
-    fn visit<'a>(field: &'a Field, leaves: &mut Vec<&'a Field>) {
+pub(crate) fn leaf_fields(field: &IrField) -> Vec<&IrField> {
+    fn visit<'a>(field: &'a IrField, leaves: &mut Vec<&'a IrField>) {
         match field.data_type() {
-            DataType::Struct(fields) => fields.iter().for_each(|field| visit(field, leaves)),
-            DataType::Map(entries, _) => visit(entries, leaves),
+            IrType::Struct(fields) => fields.iter().for_each(|field| visit(field, leaves)),
+            IrType::Map(entries, _) => visit(entries, leaves),
             ty => match ty.list_element() {
                 Some(element) => visit(element, leaves),
                 None => leaves.push(field),
@@ -261,14 +261,14 @@ fn integer(column: &IrColumn, row: usize) -> Result<usize> {
         };
     }
     let value = match column.data() {
-        ColumnData::Int8(v) => get!(v),
-        ColumnData::Int16(v) => get!(v),
-        ColumnData::Int32(v) => get!(v),
-        ColumnData::Int64(v) => get!(v),
-        ColumnData::UInt8(v) => get!(v),
-        ColumnData::UInt16(v) => get!(v),
-        ColumnData::UInt32(v) => get!(v),
-        ColumnData::UInt64(v) => get!(v),
+        IrData::Int8(v) => get!(v),
+        IrData::Int16(v) => get!(v),
+        IrData::Int32(v) => get!(v),
+        IrData::Int64(v) => get!(v),
+        IrData::UInt8(v) => get!(v),
+        IrData::UInt16(v) => get!(v),
+        IrData::UInt32(v) => get!(v),
+        IrData::UInt64(v) => get!(v),
         _ => None,
     };
     value.ok_or_else(|| invalid("a nonnegative integer index"))
@@ -278,11 +278,11 @@ fn terminal(mut column: &IrColumn) -> (&IrColumn, Option<&Arc<IrColumn>>) {
     let mut shared = None;
     loop {
         match column.data() {
-            ColumnData::Dictionary { values, .. } => {
+            IrData::Dictionary { values, .. } => {
                 column = values;
                 shared = Some(values);
             }
-            ColumnData::RunEndEncoded { values, .. } => {
+            IrData::RunEndEncoded { values, .. } => {
                 column = values;
                 shared = None;
             }
@@ -302,9 +302,9 @@ fn run_at(ends: &IrColumn, row: usize) -> Result<usize> {
         };
     }
     let run = match ends.data() {
-        ColumnData::Int16(v) => search!(v),
-        ColumnData::Int32(v) => search!(v),
-        ColumnData::Int64(v) => search!(v),
+        IrData::Int16(v) => search!(v),
+        IrData::Int32(v) => search!(v),
+        IrData::Int64(v) => search!(v),
         _ => return Err(invalid("signed run ends")),
     };
     if !valid(ends, run) || integer(ends, run)? <= row {
@@ -320,7 +320,7 @@ fn run_at(ends: &IrColumn, row: usize) -> Result<usize> {
 }
 
 fn validate_runs(column: &IrColumn) -> Result<()> {
-    if let ColumnData::RunEndEncoded { run_ends, .. } = column.data()
+    if let IrData::RunEndEncoded { run_ends, .. } = column.data()
         && !column.is_empty()
     {
         // A slice only traverses the runs that overlap it. Run ends in a
@@ -351,14 +351,14 @@ fn value_row(column: &IrColumn, row: usize) -> Result<Option<usize>> {
     }
     let at = column.offset() + row;
     match column.data() {
-        ColumnData::Null => Ok(None),
-        ColumnData::Dictionary { keys, values } => {
+        IrData::Null => Ok(None),
+        IrData::Dictionary { keys, values } => {
             if !valid(keys, at) {
                 return Ok(None);
             }
             value_row(values, integer(keys, at)?)
         }
-        ColumnData::RunEndEncoded { run_ends, values } => value_row(values, run_at(run_ends, at)?),
+        IrData::RunEndEncoded { run_ends, values } => value_row(values, run_at(run_ends, at)?),
         _ => Ok(Some(row)),
     }
 }
@@ -378,7 +378,7 @@ fn bitmap(len: usize, mut is_valid: impl FnMut(usize) -> bool) -> Result<Option<
 
 fn null_int32(len: usize) -> Result<IrColumn> {
     Ok(IrColumn::new(
-        ColumnData::Int32(Values::Owned(vec![0; len])),
+        IrData::Int32(Values::Owned(vec![0; len])),
         0,
         len,
         bitmap(len, |_| false)?,
@@ -388,7 +388,7 @@ fn null_int32(len: usize) -> Result<IrColumn> {
 fn projected(column: &IrColumn, selected: &[Option<usize>]) -> Result<IrColumn> {
     let len = selected.len();
     let (values, shared) = terminal(column);
-    if matches!(values.data(), ColumnData::Null) {
+    if matches!(values.data(), IrData::Null) {
         return null_int32(len);
     }
     let first = selected.first().and_then(|at| *at).unwrap_or(0);
@@ -401,7 +401,7 @@ fn projected(column: &IrColumn, selected: &[Option<usize>]) -> Result<IrColumn> 
         return Ok(IrColumn::new(layout, offset + first, len, None)?);
     }
     let nulls = bitmap(len, |row| selected[row].is_some())?;
-    if let ColumnData::Boolean(bits) = values.data() {
+    if let IrData::Boolean(bits) = values.data() {
         let mut packed = vec![0; len.div_ceil(8)];
         for (row, at) in selected.iter().enumerate() {
             if let Some(at) = *at {
@@ -413,7 +413,7 @@ fn projected(column: &IrColumn, selected: &[Option<usize>]) -> Result<IrColumn> 
             }
         }
         return Ok(IrColumn::new(
-            ColumnData::Boolean(Values::Owned(packed)),
+            IrData::Boolean(Values::Owned(packed)),
             0,
             len,
             nulls,
@@ -424,8 +424,8 @@ fn projected(column: &IrColumn, selected: &[Option<usize>]) -> Result<IrColumn> 
         .map(|at| u32::try_from(at.unwrap_or(0)))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| invalid("dictionary indices fitting in u32"))?;
-    let keys = IrColumn::new(ColumnData::UInt32(Values::Owned(keys)), 0, len, None)?;
-    let data = ColumnData::Dictionary {
+    let keys = IrColumn::new(IrData::UInt32(Values::Owned(keys)), 0, len, None)?;
+    let data = IrData::Dictionary {
         keys: Box::new(keys),
         values: shared.map_or_else(|| Arc::new(values.clone()), Arc::clone),
     };
@@ -442,15 +442,15 @@ pub(crate) fn verify_null_counts(column: &IrColumn) -> Result<()> {
         ));
     }
     match column.data() {
-        ColumnData::Struct(children) => children.iter().try_for_each(verify_null_counts),
-        ColumnData::List { child, .. } | ColumnData::FixedSizeList { child, .. } => {
+        IrData::Struct(children) => children.iter().try_for_each(verify_null_counts),
+        IrData::List { child, .. } | IrData::FixedSizeList { child, .. } => {
             verify_null_counts(child)
         }
-        ColumnData::Dictionary { keys, values } => {
+        IrData::Dictionary { keys, values } => {
             verify_null_counts(keys)?;
             verify_null_counts(values)
         }
-        ColumnData::RunEndEncoded { run_ends, values } => {
+        IrData::RunEndEncoded { run_ends, values } => {
             verify_null_counts(run_ends)?;
             verify_null_counts(values)
         }
@@ -460,28 +460,28 @@ pub(crate) fn verify_null_counts(column: &IrColumn) -> Result<()> {
 
 fn normalize(column: IrColumn) -> Result<IrColumn> {
     match column.data() {
-        ColumnData::Null => null_int32(column.len()),
-        ColumnData::Dictionary { keys, values }
-            if (matches!(keys.data(), ColumnData::UInt32(_))
-                || matches!(keys.data(), ColumnData::Int32(Values::Shared(_)))
+        IrData::Null => null_int32(column.len()),
+        IrData::Dictionary { keys, values }
+            if (matches!(keys.data(), IrData::UInt32(_))
+                || matches!(keys.data(), IrData::Int32(Values::Shared(_)))
                     && i32::try_from(values.len()).is_ok())
                 && keys.nulls().is_none()
                 && values.nulls().is_none()
                 && !matches!(
                     values.data(),
-                    ColumnData::Null
-                        | ColumnData::Boolean(_)
-                        | ColumnData::Dictionary { .. }
-                        | ColumnData::RunEndEncoded { .. }
+                    IrData::Null
+                        | IrData::Boolean(_)
+                        | IrData::Dictionary { .. }
+                        | IrData::RunEndEncoded { .. }
                 ) =>
         {
             let as_unsigned = |keys: &IrColumn| match keys.data() {
-                ColumnData::Int32(Values::Shared(buffer)) => Some(buffer.clone()),
+                IrData::Int32(Values::Shared(buffer)) => Some(buffer.clone()),
                 _ => None,
             };
             let converted;
             let raw = match keys.data() {
-                ColumnData::UInt32(raw) => raw,
+                IrData::UInt32(raw) => raw,
                 _ => {
                     converted = Values::Shared(as_unsigned(keys).expect("key storage was checked"));
                     &converted
@@ -499,13 +499,13 @@ fn normalize(column: IrColumn) -> Result<IrColumn> {
             }
             if as_unsigned(keys).is_some() {
                 let (data, offset, len, nulls) = column.into_parts();
-                let ColumnData::Dictionary { keys, values } = data else {
+                let IrData::Dictionary { keys, values } = data else {
                     unreachable!()
                 };
                 let raw = Values::Shared(as_unsigned(&keys).expect("key storage was checked"));
-                let keys = IrColumn::new(ColumnData::UInt32(raw), keys.offset(), keys.len(), None)?;
+                let keys = IrColumn::new(IrData::UInt32(raw), keys.offset(), keys.len(), None)?;
                 return Ok(IrColumn::new(
-                    ColumnData::Dictionary {
+                    IrData::Dictionary {
                         keys: Box::new(keys),
                         values,
                     },
@@ -516,7 +516,7 @@ fn normalize(column: IrColumn) -> Result<IrColumn> {
             }
             Ok(column)
         }
-        ColumnData::Dictionary { .. } | ColumnData::RunEndEncoded { .. } => {
+        IrData::Dictionary { .. } | IrData::RunEndEncoded { .. } => {
             validate_runs(&column)?;
             let selected = (0..column.len())
                 .map(|row| value_row(&column, row))
@@ -530,12 +530,12 @@ fn normalize(column: IrColumn) -> Result<IrColumn> {
 #[derive(Clone, Copy)]
 struct Ancestor<'a> {
     column: &'a IrColumn,
-    field: &'a Field,
+    field: &'a IrField,
     repeated: bool,
     nullable: bool,
 }
 
-pub(crate) fn compute_leaves(schema: &Schema, batch: &IrBatch) -> Result<Vec<IrLeaf>> {
+pub(crate) fn compute_leaves(schema: &IrSchema, batch: &IrBatch) -> Result<Vec<IrLeaf>> {
     let mut leaves = Vec::new();
     for ((expected, actual), column) in schema
         .fields()
@@ -557,7 +557,7 @@ pub(crate) fn compute_leaves(schema: &Schema, batch: &IrBatch) -> Result<Vec<IrL
             )?;
         } else if matches!(
             column.data(),
-            ColumnData::Struct(_) | ColumnData::List { .. } | ColumnData::FixedSizeList { .. }
+            IrData::Struct(_) | IrData::List { .. } | IrData::FixedSizeList { .. }
         ) {
             nested::visit_root(column, expected, actual, batch.row_count(), &mut leaves)?;
         } else {
@@ -572,11 +572,11 @@ pub(crate) fn compute_leaves(schema: &Schema, batch: &IrBatch) -> Result<Vec<IrL
     Ok(leaves)
 }
 
-fn has_list_view(ty: &DataType) -> bool {
+fn has_list_view(ty: &IrType) -> bool {
     match ty {
-        DataType::ListView(_) | DataType::LargeListView(_) => true,
-        DataType::Struct(fields) => fields.iter().any(|f| has_list_view(f.data_type())),
-        DataType::Map(field, _) => has_list_view(field.data_type()),
+        IrType::ListView(_) | IrType::LargeListView(_) => true,
+        IrType::Struct(fields) => fields.iter().any(|f| has_list_view(f.data_type())),
+        IrType::Map(field, _) => has_list_view(field.data_type()),
         ty => ty
             .list_element()
             .is_some_and(|f| has_list_view(f.data_type())),
@@ -585,8 +585,8 @@ fn has_list_view(ty: &DataType) -> bool {
 
 fn collect<'a>(
     column: &'a IrColumn,
-    expected: &'a Field,
-    actual: &'a Field,
+    expected: &'a IrField,
+    actual: &'a IrField,
     rows: usize,
     map_entries: bool,
     path: &mut Vec<Ancestor<'a>>,
@@ -596,7 +596,7 @@ fn collect<'a>(
     let actual_type = actual.data_type();
     let nullable = !map_entries && expected.is_nullable();
     match (expected_type, actual_type, column.data()) {
-        (DataType::Struct(e), DataType::Struct(a), ColumnData::Struct(children)) => {
+        (IrType::Struct(e), IrType::Struct(a), IrData::Struct(children)) => {
             path.push(Ancestor {
                 column,
                 field: expected,
@@ -608,7 +608,7 @@ fn collect<'a>(
             }
             path.pop();
         }
-        (DataType::Map(e, _), DataType::Map(a, _), ColumnData::List { child, .. }) => {
+        (IrType::Map(e, _), IrType::Map(a, _), IrData::List { child, .. }) => {
             path.push(Ancestor {
                 column,
                 field: expected,
@@ -618,7 +618,7 @@ fn collect<'a>(
             collect(child, e, a, rows, true, path, leaves)?;
             path.pop();
         }
-        (_, _, ColumnData::List { child, .. } | ColumnData::FixedSizeList { child, .. }) => {
+        (_, _, IrData::List { child, .. } | IrData::FixedSizeList { child, .. }) => {
             let e = expected_type
                 .list_element()
                 .ok_or_else(|| invalid("list field"))?;
@@ -661,7 +661,7 @@ fn collect<'a>(
 fn child_range(node: Ancestor<'_>, row: usize) -> Result<std::ops::Range<usize>> {
     let at = node.column.offset() + row;
     let (start, end, len) = match node.column.data() {
-        ColumnData::List {
+        IrData::List {
             offsets,
             sizes,
             child,
@@ -677,7 +677,7 @@ fn child_range(node: Ancestor<'_>, row: usize) -> Result<std::ops::Range<usize>>
             };
             (start, end, child.len())
         }
-        ColumnData::FixedSizeList { size, child } => {
+        IrData::FixedSizeList { size, child } => {
             (at * size, (at + 1).checked_mul(*size), child.len())
         }
         _ => return Err(invalid("list storage")),
@@ -690,7 +690,7 @@ fn child_range(node: Ancestor<'_>, row: usize) -> Result<std::ops::Range<usize>>
 
 struct Gathered<'a> {
     leaf: &'a IrColumn,
-    field: &'a Field,
+    field: &'a IrField,
     nullable: bool,
     def: Vec<u8>,
     rep: Vec<u8>,
@@ -757,7 +757,7 @@ impl Gathered<'_> {
     }
 }
 
-fn null_in_required(field: &Field) -> ParquetError {
+fn null_in_required(field: &IrField) -> ParquetError {
     ParquetError::invalid_input_fmt(format_args!(
         "Column '{}' is declared as non-nullable but contains null values",
         field.name()
@@ -766,8 +766,8 @@ fn null_in_required(field: &Field) -> ParquetError {
 
 fn nested_leaf(
     column: &IrColumn,
-    actual: &DataType,
-    expected: &Field,
+    actual: &IrType,
+    expected: &IrField,
     nullable: bool,
     path: &[Ancestor<'_>],
     rows: usize,
@@ -799,12 +799,12 @@ fn nested_leaf(
     let len = gathered.slots.len();
     starts.push(i64::try_from(len).map_err(|_| invalid("supported leaf length"))?);
     let first = gathered.slots.first().and_then(|at| *at).unwrap_or(0);
-    let values = if matches!(values.data(), ColumnData::Null) {
+    let values = if matches!(values.data(), IrData::Null) {
         null_int32(len)?
     } else if flat
         && !matches!(
             column.data(),
-            ColumnData::Dictionary { .. } | ColumnData::RunEndEncoded { .. }
+            IrData::Dictionary { .. } | IrData::RunEndEncoded { .. }
         )
     {
         // Struct-only paths preserve row order, even when a parent null
@@ -857,7 +857,7 @@ mod tests {
         let id = buffer.alloc_id();
         let validity = IrNulls::new(Values::Owned(vec![0b110]), 0, 3, Some(1)).unwrap();
         let column = IrColumn::new(
-            ColumnData::Boolean(Values::Shared(buffer)),
+            IrData::Boolean(Values::Shared(buffer)),
             0,
             3,
             Some(validity),
@@ -873,11 +873,10 @@ mod tests {
             0,
         )
         .unwrap();
-        let leaf =
-            IrLeaf::try_project(DataType::Boolean, &column, Arc::new(levels), [1, 2]).unwrap();
+        let leaf = IrLeaf::try_project(IrType::Boolean, &column, Arc::new(levels), [1, 2]).unwrap();
         drop(column);
         let array = leaf.array();
-        let ColumnData::Boolean(Values::Shared(pin)) = array.data() else {
+        let IrData::Boolean(Values::Shared(pin)) = array.data() else {
             panic!("expected a shared bitmap")
         };
         assert_eq!(pin.alloc_id(), id);

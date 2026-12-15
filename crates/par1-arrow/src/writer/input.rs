@@ -9,8 +9,8 @@ use arrow_data::ArrayData;
 use arrow_schema as arrow;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::{AllocId, BufferOwner, SharedBuffer};
-use par1_ir::column::{ColumnData as C, Offsets, Values};
-use par1_ir::schema::Schema;
+use par1_ir::column::{IrData as C, Offsets, Values};
+use par1_ir::schema::IrSchema;
 
 use crate::arrow_to_ir::schema_from_arrow;
 use par1_ir::{IrBatch, IrColumn, IrNulls};
@@ -41,7 +41,7 @@ impl BufferOwner for ArrowBufferOwner {
 pub struct InputAdapter {
     ids: HashMap<usize, Weak<AllocId>>,
     insertions: usize,
-    schema: Option<(arrow::SchemaRef, Arc<Schema>)>,
+    schema: Option<(arrow::SchemaRef, Arc<IrSchema>)>,
 }
 
 impl InputAdapter {

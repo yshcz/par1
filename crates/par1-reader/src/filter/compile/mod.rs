@@ -17,7 +17,7 @@ use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_ir::column::Int256;
-use par1_ir::schema::{DataType, LossyTarget};
+use par1_ir::schema::{IrType, LossyTarget};
 
 use super::pattern::{CompiledContains, CompiledLike};
 use super::{BatchFilter, ColumnFilter, ColumnPred, DynamicFilter, Filter, FilterOrder};
@@ -52,23 +52,23 @@ pub(crate) struct ResolvedTarget {
     /// Parquet leaf column index.
     pub(crate) leaf: usize,
     /// Decoded type of this leaf (may be `Dictionary(K, V)`).
-    pub(crate) data_type: DataType,
+    pub(crate) data_type: IrType,
     /// Lossy target conversion marker from `ParquetField::lossy()`, if any.
     pub(crate) lossy: Option<LossyTarget>,
 }
 
 impl ResolvedTarget {
-    /// The underlying value `DataType`, unwrapping any `Dictionary(K, V)`
+    /// The underlying value `IrType`, unwrapping any `Dictionary(K, V)`
     /// wrapper to `V`.
     #[inline]
-    pub(crate) fn value_type(&self) -> &DataType {
+    pub(crate) fn value_type(&self) -> &IrType {
         unwrap_dictionary_value(&self.data_type)
     }
 }
 
 /// Unwraps nested `Dictionary(K, V)` layers to the underlying value type `V`.
-pub(crate) fn unwrap_dictionary_value(mut dt: &DataType) -> &DataType {
-    while let DataType::Dictionary(_, value) = dt {
+pub(crate) fn unwrap_dictionary_value(mut dt: &IrType) -> &IrType {
+    while let IrType::Dictionary(_, value) = dt {
         dt = value;
     }
     dt

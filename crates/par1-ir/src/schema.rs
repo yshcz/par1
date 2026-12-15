@@ -2,7 +2,7 @@
 //! the fields of a batch.
 //!
 //! The types here mirror the parts of `arrow_schema` that the reader and the
-//! writer need, without depending on it: [`DataType`], [`Field`], [`Schema`],
+//! writer need, without depending on it: [`IrType`], [`IrField`], [`IrSchema`],
 //! and the units. [`ParquetField`] is the same tree as
 //! `par1_arrow::ParquetField`: one node per field of the batch, with the
 //! definition and repetition levels of each node, and [`LeafLookup`] finds the
@@ -76,7 +76,7 @@ impl fmt::Display for IntervalUnit {
 /// schema.
 #[derive(Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum DataType {
+pub enum IrType {
     /// No values, only nulls.
     Null,
     /// A boolean.
@@ -132,19 +132,19 @@ pub enum DataType {
     /// UTF-8 as views.
     Utf8View,
     /// A variable list with 32-bit offsets.
-    List(Box<Field>),
+    List(Box<IrField>),
     /// A variable list as views.
-    ListView(Box<Field>),
+    ListView(Box<IrField>),
     /// A list of a fixed number of elements.
-    FixedSizeList(Box<Field>, i32),
+    FixedSizeList(Box<IrField>, i32),
     /// A variable list with 64-bit offsets.
-    LargeList(Box<Field>),
+    LargeList(Box<IrField>),
     /// A variable list as views, with 64-bit offsets.
-    LargeListView(Box<Field>),
+    LargeListView(Box<IrField>),
     /// A struct of fields.
-    Struct(Vec<Field>),
+    Struct(Vec<IrField>),
     /// A dictionary of `(key type, value type)`.
-    Dictionary(Box<DataType>, Box<DataType>),
+    Dictionary(Box<IrType>, Box<IrType>),
     /// A decimal with a precision and a scale, 32 bits wide.
     Decimal32(u8, i8),
     /// A decimal with a precision and a scale, 64 bits wide.
@@ -154,12 +154,12 @@ pub enum DataType {
     /// A decimal with a precision and a scale, 256 bits wide.
     Decimal256(u8, i8),
     /// A map of a key and a value.
-    Map(Box<Field>, bool),
+    Map(Box<IrField>, bool),
     /// Run-end encoded values.
-    RunEndEncoded(Box<Field>, Box<Field>),
+    RunEndEncoded(Box<IrField>, Box<IrField>),
 }
 
-impl Clone for DataType {
+impl Clone for IrType {
     #[inline(never)]
     fn clone(&self) -> Self {
         match self {
@@ -208,9 +208,9 @@ impl Clone for DataType {
 }
 
 /// The type a decoder produces for a field.
-pub type Target = DataType;
+pub type Target = IrType;
 
-impl DataType {
+impl IrType {
     /// Whether the type has children.
     #[must_use]
     pub fn is_nested(&self) -> bool {
@@ -235,7 +235,7 @@ impl DataType {
 
     /// The child field of a list type.
     #[must_use]
-    pub fn list_element(&self) -> Option<&Field> {
+    pub fn list_element(&self) -> Option<&IrField> {
         match self {
             Self::List(field)
             | Self::ListView(field)
@@ -247,7 +247,7 @@ impl DataType {
     }
 }
 
-impl fmt::Display for DataType {
+impl fmt::Display for IrType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Null => f.write_str("Null"),
@@ -310,18 +310,18 @@ impl fmt::Display for DataType {
 
 /// One field of a batch: name, type, nullability, dictionary ordering, and metadata.
 #[derive(PartialEq, Eq, Hash)]
-pub struct Field {
+pub struct IrField {
     name: ManuallyDrop<String>,
-    data_type: ManuallyDrop<DataType>,
+    data_type: ManuallyDrop<IrType>,
     nullable: bool,
     dict_is_ordered: Option<bool>,
     metadata: ManuallyDrop<BTreeMap<String, String>>,
 }
 
-impl fmt::Debug for Field {
+impl fmt::Debug for IrField {
     #[inline(never)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Field")
+        f.debug_struct("IrField")
             .field("name", &*self.name)
             .field("data_type", &*self.data_type)
             .field("nullable", &self.nullable)
@@ -331,10 +331,10 @@ impl fmt::Debug for Field {
     }
 }
 
-impl Drop for Field {
+impl Drop for IrField {
     #[inline(never)]
     fn drop(&mut self) {
-        // SAFETY: fields are initialized for the lifetime of `Field` and dropped once here.
+        // SAFETY: fields are initialized for the lifetime of `IrField` and dropped once here.
         unsafe {
             ManuallyDrop::drop(&mut self.name);
             ManuallyDrop::drop(&mut self.data_type);
@@ -343,7 +343,7 @@ impl Drop for Field {
     }
 }
 
-impl Clone for Field {
+impl Clone for IrField {
     #[inline(never)]
     fn clone(&self) -> Self {
         Self {
@@ -356,11 +356,11 @@ impl Clone for Field {
     }
 }
 
-impl Field {
+impl IrField {
     /// A field named `name` of `data_type`, nullable when `nullable`.
     #[must_use]
-    pub fn new(name: impl Into<String>, data_type: DataType, nullable: bool) -> Self {
-        let dict_is_ordered = matches!(data_type, DataType::Dictionary(_, _)).then_some(false);
+    pub fn new(name: impl Into<String>, data_type: IrType, nullable: bool) -> Self {
+        let dict_is_ordered = matches!(data_type, IrType::Dictionary(_, _)).then_some(false);
         Self {
             name: ManuallyDrop::new(name.into()),
             data_type: ManuallyDrop::new(data_type),
@@ -380,7 +380,7 @@ impl Field {
     /// The type.
     #[inline]
     #[must_use]
-    pub fn data_type(&self) -> &DataType {
+    pub fn data_type(&self) -> &IrType {
         &self.data_type
     }
 
@@ -442,7 +442,7 @@ impl Field {
     }
 }
 
-impl fmt::Display for Field {
+impl fmt::Display for IrField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", *self.name, *self.data_type)
     }
@@ -450,22 +450,22 @@ impl fmt::Display for Field {
 
 /// The fields of a batch and their metadata.
 #[derive(Default, PartialEq, Eq)]
-pub struct Schema {
-    fields: ManuallyDrop<Vec<Field>>,
+pub struct IrSchema {
+    fields: ManuallyDrop<Vec<IrField>>,
     metadata: ManuallyDrop<BTreeMap<String, String>>,
 }
 
-impl fmt::Debug for Schema {
+impl fmt::Debug for IrSchema {
     #[inline(never)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Schema")
+        f.debug_struct("IrSchema")
             .field("fields", &*self.fields)
             .field("metadata", &*self.metadata)
             .finish()
     }
 }
 
-impl Clone for Schema {
+impl Clone for IrSchema {
     #[inline(never)]
     fn clone(&self) -> Self {
         Self {
@@ -475,10 +475,10 @@ impl Clone for Schema {
     }
 }
 
-impl Drop for Schema {
+impl Drop for IrSchema {
     #[inline(never)]
     fn drop(&mut self) {
-        // SAFETY: fields are initialized for the lifetime of `Schema` and dropped once here.
+        // SAFETY: fields are initialized for the lifetime of `IrSchema` and dropped once here.
         unsafe {
             ManuallyDrop::drop(&mut self.fields);
             ManuallyDrop::drop(&mut self.metadata);
@@ -486,10 +486,10 @@ impl Drop for Schema {
     }
 }
 
-impl Schema {
+impl IrSchema {
     /// A schema of `fields`, without metadata.
     #[must_use]
-    pub fn new(fields: Vec<Field>) -> Self {
+    pub fn new(fields: Vec<IrField>) -> Self {
         Self {
             fields: ManuallyDrop::new(fields),
             metadata: ManuallyDrop::new(BTreeMap::new()),
@@ -499,7 +499,7 @@ impl Schema {
     /// A schema of `fields` with `metadata`.
     #[must_use]
     pub fn new_with_metadata(
-        fields: Vec<Field>,
+        fields: Vec<IrField>,
         metadata: impl IntoIterator<Item = (String, String)>,
     ) -> Self {
         let mut map = BTreeMap::new();
@@ -515,20 +515,20 @@ impl Schema {
     /// The fields.
     #[inline]
     #[must_use]
-    pub fn fields(&self) -> &[Field] {
+    pub fn fields(&self) -> &[IrField] {
         &self.fields
     }
 
-    /// Field `index`, or `None` past the end.
+    /// IrField `index`, or `None` past the end.
     #[inline]
     #[must_use]
-    pub fn field(&self, index: usize) -> Option<&Field> {
+    pub fn field(&self, index: usize) -> Option<&IrField> {
         self.fields.get(index)
     }
 
     /// The first field named `name`.
     #[must_use]
-    pub fn field_with_name(&self, name: &str) -> Option<&Field> {
+    pub fn field_with_name(&self, name: &str) -> Option<&IrField> {
         self.fields.iter().find(|field| field.name() == name)
     }
 
@@ -634,7 +634,7 @@ pub enum ParquetFieldKind {
 ///   `r > R` continues an element containing repeated descendants.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParquetField {
-    field: Field,
+    field: IrField,
     rep_level: i16,
     def_level: i16,
     nullable: bool,
@@ -646,7 +646,7 @@ impl ParquetField {
     /// A node of the tree.
     #[must_use]
     pub fn new(
-        field: Field,
+        field: IrField,
         rep_level: i16,
         def_level: i16,
         nullable: bool,
@@ -672,14 +672,14 @@ impl ParquetField {
     /// The field: name, type, nullability, and metadata.
     #[inline]
     #[must_use]
-    pub fn field(&self) -> &Field {
+    pub fn field(&self) -> &IrField {
         &self.field
     }
 
     /// The type the decoder produces.
     #[inline]
     #[must_use]
-    pub fn data_type(&self) -> &DataType {
+    pub fn data_type(&self) -> &IrType {
         self.field.data_type()
     }
 
@@ -922,43 +922,43 @@ mod tests {
 
     #[test]
     fn data_types_display_like_arrow() {
-        assert_eq!(DataType::Int32.to_string(), "Int32");
+        assert_eq!(IrType::Int32.to_string(), "Int32");
         assert_eq!(
-            DataType::Timestamp(TimeUnit::Microsecond, None).to_string(),
+            IrType::Timestamp(TimeUnit::Microsecond, None).to_string(),
             "Timestamp(Microsecond, None)"
         );
         assert_eq!(
-            DataType::Timestamp(TimeUnit::Second, Some("UTC".into())).to_string(),
+            IrType::Timestamp(TimeUnit::Second, Some("UTC".into())).to_string(),
             "Timestamp(Second, Some(\"UTC\"))"
         );
         assert_eq!(
-            DataType::List(Box::new(Field::new("item", DataType::Int32, true))).to_string(),
+            IrType::List(Box::new(IrField::new("item", IrType::Int32, true))).to_string(),
             "List(item: Int32)"
         );
         assert_eq!(
-            DataType::Struct(vec![Field::new("a", DataType::Utf8, false)]).to_string(),
+            IrType::Struct(vec![IrField::new("a", IrType::Utf8, false)]).to_string(),
             "Struct(a: Utf8)"
         );
-        assert!(DataType::List(Box::new(Field::new("x", DataType::Int32, true))).is_nested());
-        assert!(DataType::LargeUtf8.is_utf8());
+        assert!(IrType::List(Box::new(IrField::new("x", IrType::Int32, true))).is_nested());
+        assert!(IrType::LargeUtf8.is_utf8());
     }
 
     #[test]
     fn cloned_schemas_preserve_nested_dictionary_ordering() {
-        let dict = Field::new(
+        let dict = IrField::new(
             "item",
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            IrType::Dictionary(Box::new(IrType::Int32), Box::new(IrType::Utf8)),
             true,
         );
         assert_eq!(dict.dict_is_ordered(), Some(false));
-        let list = Field::new(
+        let list = IrField::new(
             "items",
-            DataType::List(Box::new(dict.with_dict_is_ordered(true))),
+            IrType::List(Box::new(dict.with_dict_is_ordered(true))),
             false,
         )
         .with_dict_is_ordered(true);
         assert_eq!(list.dict_is_ordered(), None);
-        let schema = Schema::new(vec![list]);
+        let schema = IrSchema::new(vec![list]);
         let cloned = schema.clone();
         let element = cloned.field(0).unwrap().data_type().list_element().unwrap();
         assert_eq!(element.dict_is_ordered(), Some(true));
@@ -966,7 +966,7 @@ mod tests {
 
     #[test]
     fn fields_keep_their_metadata_and_id() {
-        let field = Field::new("a", DataType::Int32, true).with_metadata([
+        let field = IrField::new("a", IrType::Int32, true).with_metadata([
             ("k".to_string(), "v".to_string()),
             (PARQUET_FIELD_ID_META_KEY.to_string(), "7".to_string()),
         ]);
@@ -979,16 +979,16 @@ mod tests {
             .metadata_mut()
             .insert("x".to_string(), "y".to_string());
         assert_eq!(field.metadata().len(), 3);
-        assert_eq!(field.data_type(), &DataType::Int32);
+        assert_eq!(field.data_type(), &IrType::Int32);
         assert_eq!(field.to_string(), "a: Int32");
     }
 
     #[test]
     fn schemas_share_fields_and_metadata() {
-        let schema = Schema::new_with_metadata(
+        let schema = IrSchema::new_with_metadata(
             vec![
-                Field::new("a", DataType::Int32, true),
-                Field::new("b", DataType::Utf8, true),
+                IrField::new("a", IrType::Int32, true),
+                IrField::new("b", IrType::Utf8, true),
             ],
             [("x".to_string(), "y".to_string())],
         );
@@ -1005,21 +1005,21 @@ mod tests {
     #[test]
     fn parquet_fields_expose_their_leaves() {
         let struct_field = ParquetField::new(
-            Field::new("s", DataType::Struct(vec![]), true),
+            IrField::new("s", IrType::Struct(vec![]), true),
             0,
             1,
             true,
             ParquetFieldKind::Struct {
                 children: vec![
                     ParquetField::new(
-                        Field::new("a", DataType::Int32, true),
+                        IrField::new("a", IrType::Int32, true),
                         0,
                         2,
                         true,
                         ParquetFieldKind::Primitive { leaf: 3 },
                     ),
                     ParquetField::new(
-                        Field::new("b", DataType::Int32, true),
+                        IrField::new("b", IrType::Int32, true),
                         0,
                         2,
                         true,

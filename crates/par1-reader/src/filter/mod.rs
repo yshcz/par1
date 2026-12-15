@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::errors::Result;
-use par1_ir::schema::DataType;
+use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrBatch, IrColumn};
 
 use crate::settings::Projection;
@@ -130,7 +130,7 @@ pub enum ColumnPred {
 /// `data_type` supplies the resolved logical type not carried by raw buffers.
 pub trait ColumnFilter: Send + Sync {
     /// Runs the filter and returns one pass bit per input row.
-    fn filter(&self, values: &IrColumn, data_type: &DataType) -> Result<Bitmap>;
+    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<Bitmap>;
 
     /// Whether a logically NULL input row passes. Defaults to `false`.
     fn passes_null(&self) -> bool {
@@ -140,9 +140,9 @@ pub trait ColumnFilter: Send + Sync {
 
 impl<F> ColumnFilter for F
 where
-    F: Fn(&IrColumn, &DataType) -> Result<Bitmap> + Send + Sync,
+    F: Fn(&IrColumn, &IrType) -> Result<Bitmap> + Send + Sync,
 {
-    fn filter(&self, values: &IrColumn, data_type: &DataType) -> Result<Bitmap> {
+    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<Bitmap> {
         self(values, data_type)
     }
 }

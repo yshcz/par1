@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use crate::column::{ColumnData as C, IrColumn, IrNulls, Offsets, Values};
+use crate::column::{IrColumn, IrData as C, IrNulls, Offsets, Values};
 use crate::error::{IrError, Result};
-use crate::schema::{DataType as D, Field, IntervalUnit};
+use crate::schema::{IntervalUnit, IrField, IrType as D};
 
 impl IrColumn {
     /// Creates an empty column with storage for the given logical type.
@@ -49,7 +49,7 @@ fn scaled_len(len: usize, width: i32) -> Result<(usize, usize)> {
     Ok((width, total))
 }
 
-fn list(field: &Field, len: usize, large: bool, views: bool) -> Result<C> {
+fn list(field: &IrField, len: usize, large: bool, views: bool) -> Result<C> {
     let count = if views { len } else { offset_count(len)? };
     let offsets = |n| {
         if large {
@@ -176,14 +176,14 @@ mod tests {
     use super::*;
     use crate::schema::TimeUnit;
 
-    fn field(ty: D, nullable: bool) -> Field {
-        Field::new("item", ty, nullable)
+    fn field(ty: D, nullable: bool) -> IrField {
+        IrField::new("item", ty, nullable)
     }
 
     fn map() -> D {
         let fields = vec![
-            Field::new("key", D::Utf8, false),
-            Field::new("value", D::BinaryView, true),
+            IrField::new("key", D::Utf8, false),
+            IrField::new("value", D::BinaryView, true),
         ];
         D::Map(field(D::Struct(fields), false).into(), false)
     }
@@ -228,7 +228,7 @@ mod tests {
             D::LargeListView(field(D::Int8, false).into()),
             D::FixedSizeList(field(D::Int8, false).into(), 3),
             D::FixedSizeList(field(D::Int8, false).into(), 0),
-            D::Struct(vec![Field::new("required", D::Boolean, false)]),
+            D::Struct(vec![IrField::new("required", D::Boolean, false)]),
             D::Struct(vec![]),
             D::Dictionary(Box::new(D::UInt8), Box::new(D::Utf8)),
             D::Decimal32(9, 1),
@@ -258,7 +258,7 @@ mod tests {
     fn builds_null_children_and_zero_offsets() {
         let ty = D::FixedSizeList(
             field(
-                D::Struct(vec![Field::new("required", D::Int32, false)]),
+                D::Struct(vec![IrField::new("required", D::Int32, false)]),
                 false,
             )
             .into(),

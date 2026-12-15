@@ -6,7 +6,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
 use par1_ir::bit::BitChunks;
 use par1_ir::column::Scalar;
-use par1_ir::schema::DataType;
+use par1_ir::schema::IrType;
 
 use super::super::bloom::ChunkHashes;
 use super::super::dict_input::{KeyedInput, Remap};
@@ -35,14 +35,14 @@ pub(crate) enum ByteKind {
 }
 
 impl ByteKind {
-    pub(crate) fn of(data_type: &DataType) -> Option<Self> {
+    pub(crate) fn of(data_type: &IrType) -> Option<Self> {
         Some(match data_type {
-            DataType::Utf8 => Self::Utf8,
-            DataType::LargeUtf8 => Self::LargeUtf8,
-            DataType::Binary => Self::Binary,
-            DataType::LargeBinary => Self::LargeBinary,
-            DataType::Utf8View => Self::Utf8View,
-            DataType::BinaryView => Self::BinaryView,
+            IrType::Utf8 => Self::Utf8,
+            IrType::LargeUtf8 => Self::LargeUtf8,
+            IrType::Binary => Self::Binary,
+            IrType::LargeBinary => Self::LargeBinary,
+            IrType::Utf8View => Self::Utf8View,
+            IrType::BinaryView => Self::BinaryView,
             _ => return None,
         })
     }
@@ -51,7 +51,7 @@ impl ByteKind {
 /// Calls `$body` with `$src` bound to `&dyn DeltaSource<'_>` for `$array`.
 macro_rules! with_source {
     ($array:expr, $src:ident => $body:expr) => {{
-        use par1_ir::column::{ColumnData, Offsets as IrOffsets};
+        use par1_ir::column::{IrData, Offsets as IrOffsets};
         use $crate::column::byte::delta::DeltaSource;
         use $crate::column::byte::input::{Keyed, Offsets, PlainByteSource, Views};
         use $crate::column::dict_input::{downcast_keyed, is_keyed};
@@ -63,7 +63,7 @@ macro_rules! with_source {
             let start = values.offset();
             let end = start + values.len();
             match values.data() {
-                ColumnData::Binary {
+                IrData::Binary {
                     offsets: IrOffsets::I32(offsets),
                     values,
                 } => {
@@ -77,7 +77,7 @@ macro_rules! with_source {
                     let $src: &dyn DeltaSource<'_> = &s;
                     $body
                 }
-                ColumnData::Binary {
+                IrData::Binary {
                     offsets: IrOffsets::I64(offsets),
                     values,
                 } => {
@@ -91,7 +91,7 @@ macro_rules! with_source {
                     let $src: &dyn DeltaSource<'_> = &s;
                     $body
                 }
-                ColumnData::View { views, buffers } => {
+                IrData::View { views, buffers } => {
                     let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
                     let s = Keyed::new(
                         keyed,
@@ -106,7 +106,7 @@ macro_rules! with_source {
             let start = array.offset();
             let end = start + array.len();
             match array.data() {
-                ColumnData::Binary {
+                IrData::Binary {
                     offsets: IrOffsets::I32(offsets),
                     values,
                 } => {
@@ -114,7 +114,7 @@ macro_rules! with_source {
                     let $src: &dyn DeltaSource<'_> = &s;
                     $body
                 }
-                ColumnData::Binary {
+                IrData::Binary {
                     offsets: IrOffsets::I64(offsets),
                     values,
                 } => {
@@ -122,7 +122,7 @@ macro_rules! with_source {
                     let $src: &dyn DeltaSource<'_> = &s;
                     $body
                 }
-                ColumnData::View { views, buffers } => {
+                IrData::View { views, buffers } => {
                     let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
                     let s = Views::new(window(views, array)?, &buffers);
                     let $src: &dyn DeltaSource<'_> = &s;

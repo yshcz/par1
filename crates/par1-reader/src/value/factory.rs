@@ -1,6 +1,6 @@
 //! Chunk configuration ([`ChunkMeta`], [`ChunkOptions`], [`Utf8Mode`]),
 //! page-stream construction helpers, and [`build_decoder`], which maps
-//! `(PhysicalType, DataType)` pairs to boxed [`DynValueDecoder`]
+//! `(PhysicalType, IrType)` pairs to boxed [`DynValueDecoder`]
 //! implementations.
 
 use std::collections::VecDeque;
@@ -12,8 +12,8 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkRef;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, PhysicalType};
-use par1_ir::column::{ColumnData, DayTime as IrDayTime, Int256, MonthDayNano, Values as Storage};
-use par1_ir::schema::{DataType, IntervalUnit, TimeUnit};
+use par1_ir::column::{DayTime as IrDayTime, Int256, IrData, MonthDayNano, Values as Storage};
+use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
 use crate::metadata::validate::ValidatedOffsetIndex;
@@ -205,21 +205,21 @@ pub(crate) fn open_sparse_pages(
 }
 
 /// Builds the boxed [`DynValueDecoder`] for leaf `column` into `target`, with
-/// strings checked as `utf8` says. Returns `Ok(None)` for [`DataType::Null`].
+/// strings checked as `utf8` says. Returns `Ok(None)` for [`IrType::Null`].
 pub(crate) fn build_decoder(
     column: &ColumnDescriptor,
-    target: &DataType,
+    target: &IrType,
     utf8: Utf8Mode,
     max_batch_bytes: Option<usize>,
     short_reads: bool,
     page_pool: Option<Arc<PagePool>>,
 ) -> Result<Option<Box<dyn DynValueDecoder>>> {
-    use DataType as D;
+    use IrType as D;
     use PhysicalType as P;
 
     macro_rules! fixed {
         ($kind:expr, $layout:ident) => {
-            Ok(Some(Box::new(Fixed::new($kind, ColumnData::$layout))))
+            Ok(Some(Box::new(Fixed::new($kind, IrData::$layout))))
         };
     }
 
@@ -280,13 +280,13 @@ pub(crate) fn build_decoder(
             | D::Decimal32(..),
         ) => fixed!(Native::<i32>::new(), Int32),
         (P::INT32, D::UInt32) => Ok(Some(Box::new(Fixed::new(Native::<i32>::new(), |s| {
-            ColumnData::UInt32(reinterpret_storage(s))
+            IrData::UInt32(reinterpret_storage(s))
         })))),
         (P::INT32, D::Int8) => Ok(Some(Box::new(Fixed::new(NarrowI32::<u8>::new(), |s| {
-            ColumnData::Int8(reinterpret_storage(s))
+            IrData::Int8(reinterpret_storage(s))
         })))),
         (P::INT32, D::Int16) => Ok(Some(Box::new(Fixed::new(NarrowI32::<u16>::new(), |s| {
-            ColumnData::Int16(reinterpret_storage(s))
+            IrData::Int16(reinterpret_storage(s))
         })))),
         (P::INT32, D::UInt8) => fixed!(NarrowI32::<u8>::new(), UInt8),
         (P::INT32, D::UInt16) => fixed!(NarrowI32::<u16>::new(), UInt16),
@@ -309,7 +309,7 @@ pub(crate) fn build_decoder(
             | D::Decimal64(..),
         ) => fixed!(Native::<i64>::new(), Int64),
         (P::INT64, D::UInt64) => Ok(Some(Box::new(Fixed::new(Native::<i64>::new(), |s| {
-            ColumnData::UInt64(reinterpret_storage(s))
+            IrData::UInt64(reinterpret_storage(s))
         })))),
         (P::INT64, D::Decimal32(..)) => fixed!(NarrowI64::new(what()), Int32),
         (P::INT64, D::Decimal128(..)) => fixed!(Cast::new(|v: i64| i128::from(v)), Decimal128),
@@ -320,10 +320,10 @@ pub(crate) fn build_decoder(
         (P::INT96, D::Timestamp(unit, _)) => fixed!(Int96(int96_unit(*unit)), Int64),
 
         (P::FLOAT, D::Float32) => Ok(Some(Box::new(Fixed::new(Native::<i32>::bss_only(), |s| {
-            ColumnData::Float32(reinterpret_storage(s))
+            IrData::Float32(reinterpret_storage(s))
         })))),
         (P::DOUBLE, D::Float64) => Ok(Some(Box::new(Fixed::new(Native::<i64>::bss_only(), |s| {
-            ColumnData::Float64(reinterpret_storage(s))
+            IrData::Float64(reinterpret_storage(s))
         })))),
 
         (P::BYTE_ARRAY, D::Utf8) => Ok(Some(match utf8 {
@@ -427,7 +427,7 @@ pub(crate) fn build_decoder(
                     let Storage::Owned(v) = s else {
                         unreachable!("interval decoder never yields zero-copy storage")
                     };
-                    ColumnData::DayTime(Storage::Owned(
+                    IrData::DayTime(Storage::Owned(
                         v.into_iter()
                             .map(|bits| {
                                 let u = bits.cast_unsigned();
@@ -453,7 +453,7 @@ pub(crate) fn build_decoder(
                     let Storage::Owned(v) = s else {
                         unreachable!("interval decoder never yields zero-copy storage")
                     };
-                    ColumnData::MonthDayNano(Storage::Owned(
+                    IrData::MonthDayNano(Storage::Owned(
                         v.into_iter()
                             .map(|bits| {
                                 let u = bits.cast_unsigned();

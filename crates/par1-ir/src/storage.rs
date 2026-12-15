@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use crate::buffer::{BufferOwner, SharedBuffer};
-use crate::column::{ColumnData, IrColumn, IrNulls, Offsets, Scalar, Values};
+use crate::column::{IrColumn, IrData, IrNulls, Offsets, Scalar, Values};
 use crate::error::{IrError, Result};
 
 /// Type-erased owner for a `Vec<T>` allocation transferred into a [`SharedBuffer`].
@@ -207,7 +207,7 @@ fn buffers_are_shared(column: &IrColumn) -> bool {
         && column.data().buffers_are_shared()
 }
 
-impl ColumnData {
+impl IrData {
     pub(super) fn into_shared(self) -> Self {
         match self {
             Self::Null => Self::Null,
@@ -411,7 +411,7 @@ mod tests {
         let bits_ptr = bits.as_ptr();
         let bits_capacity = bits.capacity();
         let nulls = IrNulls::new(Values::Owned(bits), 1, 5, Some(2)).unwrap();
-        let column = IrColumn::new(ColumnData::Int32(Values::Owned(values)), 1, 5, Some(nulls))
+        let column = IrColumn::new(IrData::Int32(Values::Owned(values)), 1, 5, Some(nulls))
             .unwrap()
             .into_shared();
         let front = column.clone_shared().unwrap().slice(0, 2).unwrap();
@@ -421,7 +421,7 @@ mod tests {
             (front, 1, vec![Some(10), None]),
             (tail, 3, vec![Some(30), None, Some(50)]),
         ] {
-            let ColumnData::Int32(Values::Shared(values)) = column.data() else {
+            let IrData::Int32(Values::Shared(values)) = column.data() else {
                 panic!("expected shared integer storage");
             };
             let nulls = column.nulls().unwrap();
@@ -435,7 +435,7 @@ mod tests {
             assert_eq!(bits.bytes().as_ptr(), bits_ptr);
             assert_eq!(column.offset(), start);
             assert_eq!(nulls.mask().offset(), start);
-            let ColumnData::Int32(values) = column.data() else {
+            let IrData::Int32(values) = column.data() else {
                 unreachable!();
             };
             let actual: Vec<_> = values.as_slice().unwrap()[start..start + column.len()]
@@ -450,11 +450,11 @@ mod tests {
 
     #[test]
     fn shared_dictionary_keeps_its_value_column_identity() {
-        let values = IrColumn::new(ColumnData::Int32(Values::Owned(vec![42])), 0, 1, None).unwrap();
+        let values = IrColumn::new(IrData::Int32(Values::Owned(vec![42])), 0, 1, None).unwrap();
         let values = Arc::new(values.into_shared());
-        let keys = IrColumn::new(ColumnData::UInt8(Values::Owned(vec![0, 0])), 0, 2, None).unwrap();
+        let keys = IrColumn::new(IrData::UInt8(Values::Owned(vec![0, 0])), 0, 2, None).unwrap();
         let dict = IrColumn::new(
-            ColumnData::Dictionary {
+            IrData::Dictionary {
                 keys: Box::new(keys),
                 values: Arc::clone(&values),
             },
@@ -465,7 +465,7 @@ mod tests {
         .unwrap()
         .into_shared();
         let sliced = dict.clone_shared().unwrap().slice(1, 1).unwrap();
-        let ColumnData::Dictionary {
+        let IrData::Dictionary {
             values: selected, ..
         } = sliced.data()
         else {
@@ -481,15 +481,14 @@ mod tests {
         let data_ptr = data.as_ptr();
         let bits_ptr = bits.as_ptr();
         let nulls = IrNulls::new(Values::Owned(bits), 0, 2, Some(1)).unwrap();
-        let child =
-            IrColumn::new(ColumnData::Int32(Values::Owned(data)), 0, 2, Some(nulls)).unwrap();
-        let column = Arc::new(IrColumn::new(ColumnData::Struct(vec![child]), 0, 2, None).unwrap());
+        let child = IrColumn::new(IrData::Int32(Values::Owned(data)), 0, 2, Some(nulls)).unwrap();
+        let column = Arc::new(IrColumn::new(IrData::Struct(vec![child]), 0, 2, None).unwrap());
         let pinned = column.clone_pinned();
         drop(column);
-        let ColumnData::Struct(children) = pinned.data() else {
+        let IrData::Struct(children) = pinned.data() else {
             panic!("expected struct storage");
         };
-        let ColumnData::Int32(data) = children[0].data() else {
+        let IrData::Int32(data) = children[0].data() else {
             panic!("expected integer storage");
         };
         assert_eq!(data.as_slice().unwrap().as_ptr(), data_ptr);
@@ -504,13 +503,13 @@ mod tests {
 
     #[test]
     fn shared_clone_rejects_owned_descendants_and_validity() {
-        let column = IrColumn::new(ColumnData::Int32(Values::Owned(vec![42])), 0, 1, None).unwrap();
+        let column = IrColumn::new(IrData::Int32(Values::Owned(vec![42])), 0, 1, None).unwrap();
         assert!(column.clone_shared().is_err());
-        let parent = IrColumn::new(ColumnData::Struct(vec![column]), 0, 1, None).unwrap();
+        let parent = IrColumn::new(IrData::Struct(vec![column]), 0, 1, None).unwrap();
         assert!(parent.clone_shared().is_err());
         assert!(parent.into_shared().clone_shared().is_ok());
         let nulls = IrNulls::new(Values::Owned(vec![0]), 0, 1, Some(1)).unwrap();
-        let data = ColumnData::Boolean(Values::Shared(SharedBuffer::from_vec(vec![0])));
+        let data = IrData::Boolean(Values::Shared(SharedBuffer::from_vec(vec![0])));
         let column = IrColumn::new(data, 0, 1, Some(nulls)).unwrap();
         assert!(column.clone_shared().is_err());
         assert!(column.into_shared().clone_shared().is_ok());

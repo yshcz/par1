@@ -43,7 +43,7 @@
 //! let path = Path::from("events.parquet");
 //!
 //! let sink = ObjectStoreWriter::new(Arc::clone(&store), path.clone());
-//! # let schema = Arc::new(par1_ir::schema::Schema::new(vec![]));
+//! # let schema = Arc::new(par1_ir::schema::IrSchema::new(vec![]));
 //! let writer = AsyncParquetWriter::try_new(sink, schema)?;
 //! let (_meta, sink) = writer.finish_into_inner().await?;
 //! let _etag = sink.put_result().and_then(|r| r.e_tag.as_deref());

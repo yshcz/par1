@@ -38,7 +38,7 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::PhysicalType;
 use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::schema::DataType;
+use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::levels::LevelDecoder;
 
@@ -138,7 +138,7 @@ pub(crate) trait FlatLeafDecode: Send {
     fn read_selected(
         &mut self,
         sel: &WindowSelection,
-        data_type: &DataType,
+        data_type: &IrType,
         compact_views: bool,
     ) -> Result<(IrColumn, usize)>;
     fn skip(&mut self, n: usize) -> Result<usize>;
@@ -912,7 +912,7 @@ impl FlatLeafDecode for FlatLeaf {
     fn read_selected(
         &mut self,
         sel: &WindowSelection,
-        data_type: &DataType,
+        data_type: &IrType,
         compact_views: bool,
     ) -> Result<(IrColumn, usize)> {
         self.read_selected_rows(sel, data_type, compact_views)
@@ -1069,7 +1069,7 @@ impl FlatLeafDecode for FlatLeaf {
 /// spent: any further call fails.
 pub(crate) struct FlatLeafDecoder {
     inner: Box<dyn FlatLeafDecode>,
-    data_type: DataType,
+    data_type: IrType,
     /// For a `BYTE_ARRAY` column read as plain byte arrays (not a
     /// dictionary, nor strings whose invalid UTF-8 is replaced), whether its
     /// values are checked for UTF-8; `None` for any other column.
@@ -1118,7 +1118,7 @@ impl FlatLeafDecoder {
         data: ::bytes::Bytes,
         column: &ColumnDescriptor,
         chunk: &ChunkMeta,
-        data_type: &DataType,
+        data_type: &IrType,
         options: &ChunkOptions,
     ) -> Result<Self> {
         let max_def = match (column.max_rep_level(), u8::try_from(column.max_def_level())) {
@@ -1164,7 +1164,7 @@ impl FlatLeafDecoder {
         sparse_pages: std::collections::VecDeque<SparsePage>,
         column: &ColumnDescriptor,
         chunk: &ChunkMeta,
-        data_type: &DataType,
+        data_type: &IrType,
         options: &ChunkOptions,
     ) -> Result<Self> {
         let max_def = match (column.max_rep_level(), u8::try_from(column.max_def_level())) {
@@ -1198,7 +1198,7 @@ impl FlatLeafDecoder {
     }
 
     /// The reader of `inner`, into arrays of `data_type`.
-    fn from_inner(inner: Box<dyn FlatLeafDecode>, data_type: &DataType) -> Self {
+    fn from_inner(inner: Box<dyn FlatLeafDecode>, data_type: &IrType) -> Self {
         Self {
             inner,
             data_type: data_type.clone(),
@@ -1218,7 +1218,7 @@ impl FlatLeafDecoder {
     /// (or a panic) leaves the decoders at unspecified positions.
     fn guard<T>(
         &mut self,
-        f: impl FnOnce(&mut dyn FlatLeafDecode, &DataType) -> Result<T>,
+        f: impl FnOnce(&mut dyn FlatLeafDecode, &IrType) -> Result<T>,
     ) -> Result<T> {
         if self.spent {
             return Err(ParquetError::general(
@@ -1369,7 +1369,7 @@ impl FlatLeafDecoder {
     }
 
     /// The type of the arrays read.
-    pub(crate) fn data_type(&self) -> &DataType {
+    pub(crate) fn data_type(&self) -> &IrType {
         &self.data_type
     }
 
@@ -1393,15 +1393,15 @@ impl FlatLeafDecoder {
 /// whose `PLAIN` pages [`FlatLeafDecoder::filter_pred`] can match directly, and
 /// if so whether their values are checked for UTF-8. Replaced strings are left
 /// out: the decoder is the one to tell what a replaced value becomes.
-fn plain_bytes(column: &ColumnDescriptor, target: &DataType, utf8: Utf8Mode) -> Option<bool> {
+fn plain_bytes(column: &ColumnDescriptor, target: &IrType, utf8: Utf8Mode) -> Option<bool> {
     if column.physical_type() != PhysicalType::BYTE_ARRAY {
         return None;
     }
     match target {
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+        IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => {
             (utf8 == Utf8Mode::Strict).then_some(true)
         }
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Some(false),
+        IrType::Binary | IrType::LargeBinary | IrType::BinaryView => Some(false),
         _ => None,
     }
 }
@@ -1411,24 +1411,22 @@ fn plain_bytes(column: &ColumnDescriptor, target: &DataType, utf8: Utf8Mode) -> 
 /// materializing a dictionary `IrColumn`.
 fn raw_dict_bytes(
     column: &ColumnDescriptor,
-    target: &DataType,
+    target: &IrType,
     utf8: Utf8Mode,
 ) -> Option<RawDictBytesMode> {
     if column.physical_type() != PhysicalType::BYTE_ARRAY {
         return None;
     }
     let value_type = match target {
-        DataType::Dictionary(_, value) => value.as_ref(),
+        IrType::Dictionary(_, value) => value.as_ref(),
         other => other,
     };
     match value_type {
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Some(match utf8 {
+        IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => Some(match utf8 {
             Utf8Mode::Strict => RawDictBytesMode::Utf8Strict,
             Utf8Mode::Replace => RawDictBytesMode::Utf8Replace,
         }),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
-            Some(RawDictBytesMode::Binary)
-        }
+        IrType::Binary | IrType::LargeBinary | IrType::BinaryView => Some(RawDictBytesMode::Binary),
         _ => None,
     }
 }

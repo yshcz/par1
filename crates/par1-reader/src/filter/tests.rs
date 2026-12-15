@@ -7,8 +7,8 @@ use par1_format::types::{
     ConvertedType, GeometryType, IntType, LogicalType, PhysicalType, Repetition,
 };
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, Int256, Offsets, Scalar, Values};
-use par1_ir::schema::{DataType, Field, FieldMatching, Schema, TimeUnit};
+use par1_ir::column::{Int256, IrData as C, Offsets, Scalar, Values};
+use par1_ir::schema::{FieldMatching, IrField, IrSchema, IrType, TimeUnit};
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls};
 
 use super::compile::{
@@ -30,7 +30,7 @@ fn make_schema(fields: Vec<SchemaType>) -> (SchemaDescriptor, SchemaMapping) {
     (descr, mapping)
 }
 
-fn requested_mapping(descr: &SchemaDescriptor, schema: &Schema) -> SchemaMapping {
+fn requested_mapping(descr: &SchemaDescriptor, schema: &IrSchema) -> SchemaMapping {
     parquet_to_requested(descr, schema, FieldMatching::Name).unwrap()
 }
 
@@ -623,11 +623,11 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
             .build()
             .unwrap(),
     );
-    let req = Schema::new(vec![
-        Field::new("d_ba", DataType::Decimal128(30, 2), true),
-        Field::new("d_flba", DataType::Decimal256(60, 4), true),
-        Field::new("d_i32", DataType::Decimal32(7, 2), true),
-        Field::new("d_i64", DataType::Decimal64(15, 3), true),
+    let req = IrSchema::new(vec![
+        IrField::new("d_ba", IrType::Decimal128(30, 2), true),
+        IrField::new("d_flba", IrType::Decimal256(60, 4), true),
+        IrField::new("d_i32", IrType::Decimal32(7, 2), true),
+        IrField::new("d_i64", IrType::Decimal64(15, 3), true),
     ]);
     let mapping = requested_mapping(&descr, &req);
     let ctx = CompileCtl {
@@ -758,9 +758,9 @@ fn date64_from_int32_days_and_int64_ms() {
             .build()
             .unwrap(),
     );
-    let req = Schema::new(vec![
-        Field::new("d_from_i32", DataType::Date64, true),
-        Field::new("d_from_i64", DataType::Date64, true),
+    let req = IrSchema::new(vec![
+        IrField::new("d_from_i32", IrType::Date64, true),
+        IrField::new("d_from_i64", IrType::Date64, true),
     ]);
     let mapping = requested_mapping(&descr, &req);
     let ctx = CompileCtl {
@@ -1211,8 +1211,8 @@ fn int32_pass(column: &IrColumn, passes: impl Fn(i32) -> bool) -> Result<Bitmap>
 }
 
 impl ColumnFilter for Mod2Eval {
-    fn filter(&self, values: &IrColumn, ty: &DataType) -> Result<Bitmap> {
-        assert_eq!(*ty, DataType::Int32);
+    fn filter(&self, values: &IrColumn, ty: &IrType) -> Result<Bitmap> {
+        assert_eq!(*ty, IrType::Int32);
         if self.wrong_len {
             return Ok(bits([true]));
         }
@@ -1266,11 +1266,11 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
             .build()
             .unwrap(),
     );
-    let req = Schema::new(vec![
-        Field::new("x", DataType::Int32, true),
-        Field::new(
+    let req = IrSchema::new(vec![
+        IrField::new("x", IrType::Int32, true),
+        IrField::new(
             "s",
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            IrType::Dictionary(Box::new(IrType::Int32), Box::new(IrType::Utf8)),
             true,
         ),
     ]);
@@ -1328,7 +1328,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         };
         let pass = run_column_filter(
             &x,
-            &DataType::Int32,
+            &IrType::Int32,
             0,
             4,
             Some(ancestor_x.mask()),
@@ -1340,7 +1340,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     assert!(matches!(
         (run_column_filter(
             &x,
-            &DataType::Int32,
+            &IrType::Int32,
             0,
             4,
             None,
@@ -1355,7 +1355,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     ));
 
     let batch = IrBatch::with_schema(
-        Schema::new(vec![Field::new("x", DataType::Int32, true)]),
+        IrSchema::new(vec![IrField::new("x", IrType::Int32, true)]),
         vec![x.clone_shared().unwrap()],
         4,
     )

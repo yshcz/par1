@@ -16,8 +16,8 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::{Encoding, PhysicalType};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData, IrColumn, IrNulls, Scalar, Values as Storage};
-use par1_ir::schema::{DataType, TimeUnit};
+use par1_ir::column::{IrColumn, IrData, IrNulls, Scalar, Values as Storage};
+use par1_ir::schema::{IrType, TimeUnit};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::filter::{
     CompactPrimitive, MatchPrimitive, PrimPred, compact_by_mask, match_float_scalar,
@@ -62,8 +62,8 @@ impl PlainFixedKind {
     /// Returns the raw-buffer fixed `PLAIN` kind for `(physical, target)`, or
     /// `None` if the column uses widening/checked conversion, variable bytes,
     /// booleans, decimals from `INT64`/`FLBA`, or dictionaries.
-    pub(crate) fn from_column(physical: PhysicalType, target: &DataType) -> Option<Self> {
-        use DataType as D;
+    pub(crate) fn from_column(physical: PhysicalType, target: &IrType) -> Option<Self> {
+        use IrType as D;
         use PhysicalType as P;
         match (physical, target) {
             (
@@ -150,7 +150,7 @@ macro_rules! impl_native_spec {
             fn wrap_column(values: Vec<$t>, nulls: Option<IrNulls>) -> Result<IrColumn> {
                 let len = values.len();
                 Ok(IrColumn::new(
-                    ColumnData::$col_variant(Storage::Owned(values)),
+                    IrData::$col_variant(Storage::Owned(values)),
                     0,
                     len,
                     nulls,
@@ -194,7 +194,7 @@ macro_rules! impl_narrow_spec {
             fn wrap_column(values: Vec<$t>, nulls: Option<IrNulls>) -> Result<IrColumn> {
                 let len = values.len();
                 Ok(IrColumn::new(
-                    ColumnData::$col_variant(Storage::Owned(values)),
+                    IrData::$col_variant(Storage::Owned(values)),
                     0,
                     len,
                     nulls,
@@ -1060,7 +1060,7 @@ mod tests {
         DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
     };
     use par1_format::types::{Compression, CompressionCodec, Encoding};
-    use par1_ir::column::ColumnData;
+    use par1_ir::column::IrData;
 
     use super::*;
     use crate::filter::compile::{FloatPred, OrdPred};
@@ -1251,7 +1251,7 @@ mod tests {
                                 rows as u64,
                                 u8::from(nullable),
                                 Fixed::new(NarrowI32::<u16>::new(), |s| {
-                                    ColumnData::Int16(crate::value::fixed::reinterpret_storage(s))
+                                    IrData::Int16(crate::value::fixed::reinterpret_storage(s))
                                 }),
                             );
                             let (mask, col) = unwrap_fixed_step(
@@ -1297,7 +1297,7 @@ mod tests {
                             if mode == FilterMode::Select {
                                 let col = col.unwrap();
                                 assert_eq!(col.len(), exp_vals.len());
-                                let ColumnData::Int16(vals) = col.data() else {
+                                let IrData::Int16(vals) = col.data() else {
                                     panic!("expected Int16");
                                 };
                                 let slice = vals.as_slice().unwrap();
@@ -1341,7 +1341,7 @@ mod tests {
             f64_vals.len() as u64,
             0,
             Fixed::new(Native::<i64>::bss_only(), |s| {
-                ColumnData::Float64(crate::value::fixed::reinterpret_storage(s))
+                IrData::Float64(crate::value::fixed::reinterpret_storage(s))
             }),
         );
         let (mask, col) = unwrap_fixed_step(
@@ -1355,7 +1355,7 @@ mod tests {
             .unwrap(),
         );
         let col = col.unwrap();
-        let ColumnData::Float64(vals) = col.data() else {
+        let IrData::Float64(vals) = col.data() else {
             panic!("expected Float64");
         };
         let exp: Vec<u64> = f64_vals
@@ -1422,7 +1422,7 @@ mod tests {
                 pages,
                 total_rows as u64,
                 0,
-                Fixed::new(Native::<i32>::new(), ColumnData::Int32),
+                Fixed::new(Native::<i32>::new(), IrData::Int32),
             );
             let (mask, col) = unwrap_fixed_step(
                 leaf.filter_fixed_rows(&sel, PlainFixedKind::I32, &pred, false, mode)
@@ -1435,7 +1435,7 @@ mod tests {
             assert_eq!(metrics.pages_skipped, 1);
             if mode == FilterMode::Select {
                 let col = col.unwrap();
-                let ColumnData::Int32(vals) = col.data() else {
+                let IrData::Int32(vals) = col.data() else {
                     panic!("expected Int32");
                 };
                 let exp: Vec<i32> = (10..=40).step_by(2).map(|i| i * 10).collect();

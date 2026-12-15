@@ -25,7 +25,7 @@ use par1_format::metadata::{
     decode_offset_index, locate_footer, offset_index_range,
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor, SchemaType};
-use par1_ir::schema::{self as ir, Field, Schema as IrSchema, TimeUnit};
+use par1_ir::schema::{self as ir, IrField, IrSchema, TimeUnit};
 
 use crate::schema::{
     SchemaMapping, SchemaOptions as IrOptions, parquet_to_requested, parquet_to_schema,
@@ -119,7 +119,7 @@ impl LeafMapping {
     }
 
     /// The native field leaf `leaf` is read as, if this mapping reads it.
-    pub fn field_for_leaf(&self, leaf: usize) -> Option<&Field> {
+    pub fn field_for_leaf(&self, leaf: usize) -> Option<&IrField> {
         self.mapping.field_for_leaf(leaf)
     }
 
@@ -660,7 +660,7 @@ fn path_heap_size(parts: &[String]) -> usize {
 
 /// The heap bytes of the mapped schema, assembly trees and lookups.
 fn native_mapping_heap_size(mapping: &SchemaMapping, parquet: &SchemaDescriptor) -> usize {
-    use ir::{DataType as D, ParquetFieldKind as K};
+    use ir::{IrType as D, ParquetFieldKind as K};
 
     fn metadata_size(meta: &std::collections::BTreeMap<String, String>) -> usize {
         meta.iter()
@@ -684,15 +684,15 @@ fn native_mapping_heap_size(mapping: &SchemaMapping, parquet: &SchemaDescriptor)
         }
     }
 
-    fn field_size(field: &Field) -> usize {
-        size_of::<Field>()
+    fn field_size(field: &IrField) -> usize {
+        size_of::<IrField>()
             + field.name().len()
             + type_size(field.data_type())
             + metadata_size(field.metadata())
     }
 
     fn tree(node: &ir::ParquetField) -> usize {
-        size_of::<ir::ParquetField>() - size_of::<Field>()
+        size_of::<ir::ParquetField>() - size_of::<IrField>()
             + field_size(node.field())
             + match node.kind() {
                 K::Primitive { .. } => 0,
@@ -705,7 +705,7 @@ fn native_mapping_heap_size(mapping: &SchemaMapping, parquet: &SchemaDescriptor)
     let schema = mapping.schema();
     let leaf_fields = (0..mapping.num_parquet_leaves())
         .filter_map(|leaf| mapping.field_for_leaf(leaf))
-        .map(|field| field_size(field) - size_of::<Field>())
+        .map(|field| field_size(field) - size_of::<IrField>())
         .sum::<usize>();
     // The lookups hold each leaf's path, field id, and position.
     let lookups: usize = parquet
@@ -718,7 +718,7 @@ fn native_mapping_heap_size(mapping: &SchemaMapping, parquet: &SchemaDescriptor)
         + schema.fields().iter().map(field_size).sum::<usize>()
         + metadata_size(schema.metadata())
         + mapping.fields().iter().map(tree).sum::<usize>()
-        + mapping.num_parquet_leaves() * size_of::<Option<(Field, usize)>>()
+        + mapping.num_parquet_leaves() * size_of::<Option<(IrField, usize)>>()
         + leaf_fields
 }
 

@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::schema::DataType as IrType;
+use par1_ir::schema::IrType;
 use par1_ir::{IrColumn, IrNulls, Mask};
 
 use super::super::adaptive::{FilterFeedback, rank_adaptive_filters};

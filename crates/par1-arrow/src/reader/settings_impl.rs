@@ -6,7 +6,7 @@ use crate::convert::bitmap_to_boolean_buffer;
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, FieldRef};
-use par1_ir::schema::{DataType as IrType, Field as IrField};
+use par1_ir::schema::{IrField, IrType};
 
 use super::{
     ColumnPred, ColumnTarget, DynamicFilter, Projection, Result, RowSelector, filter_adapter,

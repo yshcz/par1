@@ -3,7 +3,7 @@
 
 use par1_format::schema::PrimitiveType;
 use par1_format::types::{ConvertedType, IntType, LogicalType, PhysicalType, TimeUnit};
-use par1_ir::schema::{DataType, IntervalUnit, TimeUnit as TargetTimeUnit};
+use par1_ir::schema::{IntervalUnit, IrType, TimeUnit as TargetTimeUnit};
 
 use par1_ir::schema::LossyTarget;
 
@@ -19,24 +19,24 @@ const DECIMAL256_MAX_PRECISION: u8 = 76;
 /// Never fails: a logical or converted type that is unknown, or that Arrow
 /// cannot represent (a decimal wider than 76 digits), leaves the type of the
 /// physical type.
-pub(crate) fn default_type(leaf: &PrimitiveType) -> DataType {
+pub(crate) fn default_type(leaf: &PrimitiveType) -> IrType {
     // UNKNOWN (always null) may annotate any physical type.
     if leaf.logical_type() == Some(&LogicalType::Unknown) {
-        return DataType::Null;
+        return IrType::Null;
     }
     match leaf.physical_type() {
-        PhysicalType::BOOLEAN => DataType::Boolean,
+        PhysicalType::BOOLEAN => IrType::Boolean,
         PhysicalType::INT32 => int32_type(leaf),
         PhysicalType::INT64 => int64_type(leaf),
-        PhysicalType::INT96 => DataType::Timestamp(TargetTimeUnit::Nanosecond, None),
-        PhysicalType::FLOAT => DataType::Float32,
-        PhysicalType::DOUBLE => DataType::Float64,
+        PhysicalType::INT96 => IrType::Timestamp(TargetTimeUnit::Nanosecond, None),
+        PhysicalType::FLOAT => IrType::Float32,
+        PhysicalType::DOUBLE => IrType::Float64,
         PhysicalType::BYTE_ARRAY => byte_array_type(leaf),
         PhysicalType::FIXED_LEN_BYTE_ARRAY => fixed_len_byte_array_type(leaf),
     }
 }
 
-fn int32_type(leaf: &PrimitiveType) -> DataType {
+fn int32_type(leaf: &PrimitiveType) -> IrType {
     match (leaf.logical_type(), leaf.converted_type()) {
         (
             Some(LogicalType::Integer(IntType {
@@ -45,34 +45,34 @@ fn int32_type(leaf: &PrimitiveType) -> DataType {
             })),
             _,
         ) => match (bit_width, is_signed) {
-            (8, true) => DataType::Int8,
-            (16, true) => DataType::Int16,
-            (8, false) => DataType::UInt8,
-            (16, false) => DataType::UInt16,
-            (32, false) => DataType::UInt32,
-            _ => DataType::Int32,
+            (8, true) => IrType::Int8,
+            (16, true) => IrType::Int16,
+            (8, false) => IrType::UInt8,
+            (16, false) => IrType::UInt16,
+            (32, false) => IrType::UInt32,
+            _ => IrType::Int32,
         },
         (Some(LogicalType::Decimal(decimal)), _) => {
-            decimal_type(leaf, decimal.precision, decimal.scale).unwrap_or(DataType::Int32)
+            decimal_type(leaf, decimal.precision, decimal.scale).unwrap_or(IrType::Int32)
         }
-        (Some(LogicalType::Date), _) | (None, Some(ConvertedType::DATE)) => DataType::Date32,
+        (Some(LogicalType::Date), _) | (None, Some(ConvertedType::DATE)) => IrType::Date32,
         (Some(LogicalType::Time(time)), _) if time.unit == TimeUnit::MILLIS => {
-            DataType::Time32(TargetTimeUnit::Millisecond)
+            IrType::Time32(TargetTimeUnit::Millisecond)
         }
-        (None, Some(ConvertedType::TIME_MILLIS)) => DataType::Time32(TargetTimeUnit::Millisecond),
-        (None, Some(ConvertedType::UINT_8)) => DataType::UInt8,
-        (None, Some(ConvertedType::UINT_16)) => DataType::UInt16,
-        (None, Some(ConvertedType::UINT_32)) => DataType::UInt32,
-        (None, Some(ConvertedType::INT_8)) => DataType::Int8,
-        (None, Some(ConvertedType::INT_16)) => DataType::Int16,
+        (None, Some(ConvertedType::TIME_MILLIS)) => IrType::Time32(TargetTimeUnit::Millisecond),
+        (None, Some(ConvertedType::UINT_8)) => IrType::UInt8,
+        (None, Some(ConvertedType::UINT_16)) => IrType::UInt16,
+        (None, Some(ConvertedType::UINT_32)) => IrType::UInt32,
+        (None, Some(ConvertedType::INT_8)) => IrType::Int8,
+        (None, Some(ConvertedType::INT_16)) => IrType::Int16,
         (None, Some(ConvertedType::DECIMAL)) => {
-            converted_decimal_type(leaf).unwrap_or(DataType::Int32)
+            converted_decimal_type(leaf).unwrap_or(IrType::Int32)
         }
-        _ => DataType::Int32,
+        _ => IrType::Int32,
     }
 }
 
-fn int64_type(leaf: &PrimitiveType) -> DataType {
+fn int64_type(leaf: &PrimitiveType) -> IrType {
     let utc = || Some("UTC".into());
     match (leaf.logical_type(), leaf.converted_type()) {
         (
@@ -82,13 +82,13 @@ fn int64_type(leaf: &PrimitiveType) -> DataType {
             })),
             _,
         )
-        | (None, Some(ConvertedType::UINT_64)) => DataType::UInt64,
+        | (None, Some(ConvertedType::UINT_64)) => IrType::UInt64,
         (Some(LogicalType::Time(time)), _) => match time.unit {
-            TimeUnit::MICROS => DataType::Time64(TargetTimeUnit::Microsecond),
-            TimeUnit::NANOS => DataType::Time64(TargetTimeUnit::Nanosecond),
-            TimeUnit::MILLIS => DataType::Int64,
+            TimeUnit::MICROS => IrType::Time64(TargetTimeUnit::Microsecond),
+            TimeUnit::NANOS => IrType::Time64(TargetTimeUnit::Nanosecond),
+            TimeUnit::MILLIS => IrType::Int64,
         },
-        (Some(LogicalType::Timestamp(timestamp)), _) => DataType::Timestamp(
+        (Some(LogicalType::Timestamp(timestamp)), _) => IrType::Timestamp(
             arrow_time_unit(timestamp.unit),
             if timestamp.is_adjusted_to_utc {
                 utc()
@@ -97,40 +97,40 @@ fn int64_type(leaf: &PrimitiveType) -> DataType {
             },
         ),
         (Some(LogicalType::Decimal(decimal)), _) => {
-            decimal_type(leaf, decimal.precision, decimal.scale).unwrap_or(DataType::Int64)
+            decimal_type(leaf, decimal.precision, decimal.scale).unwrap_or(IrType::Int64)
         }
-        (None, Some(ConvertedType::TIME_MICROS)) => DataType::Time64(TargetTimeUnit::Microsecond),
+        (None, Some(ConvertedType::TIME_MICROS)) => IrType::Time64(TargetTimeUnit::Microsecond),
         (None, Some(ConvertedType::TIMESTAMP_MILLIS)) => {
-            DataType::Timestamp(TargetTimeUnit::Millisecond, utc())
+            IrType::Timestamp(TargetTimeUnit::Millisecond, utc())
         }
         (None, Some(ConvertedType::TIMESTAMP_MICROS)) => {
-            DataType::Timestamp(TargetTimeUnit::Microsecond, utc())
+            IrType::Timestamp(TargetTimeUnit::Microsecond, utc())
         }
         (None, Some(ConvertedType::DECIMAL)) => {
-            converted_decimal_type(leaf).unwrap_or(DataType::Int64)
+            converted_decimal_type(leaf).unwrap_or(IrType::Int64)
         }
-        _ => DataType::Int64,
+        _ => IrType::Int64,
     }
 }
 
-fn byte_array_type(leaf: &PrimitiveType) -> DataType {
+fn byte_array_type(leaf: &PrimitiveType) -> IrType {
     match (leaf.logical_type(), leaf.converted_type()) {
         (Some(LogicalType::String | LogicalType::Json), _)
-        | (None, Some(ConvertedType::UTF8 | ConvertedType::JSON)) => DataType::Utf8,
+        | (None, Some(ConvertedType::UTF8 | ConvertedType::JSON)) => IrType::Utf8,
         (Some(LogicalType::Decimal(decimal)), _) => {
-            decimal_type(leaf, decimal.precision, decimal.scale).unwrap_or(DataType::Binary)
+            decimal_type(leaf, decimal.precision, decimal.scale).unwrap_or(IrType::Binary)
         }
         (None, Some(ConvertedType::DECIMAL)) => {
-            converted_decimal_type(leaf).unwrap_or(DataType::Binary)
+            converted_decimal_type(leaf).unwrap_or(IrType::Binary)
         }
-        _ => DataType::Binary,
+        _ => IrType::Binary,
     }
 }
 
-fn fixed_len_byte_array_type(leaf: &PrimitiveType) -> DataType {
+fn fixed_len_byte_array_type(leaf: &PrimitiveType) -> IrType {
     // The schema builder requires a non-negative length.
     let length = leaf.type_length().unwrap_or(0);
-    let binary = DataType::FixedSizeBinary(length);
+    let binary = IrType::FixedSizeBinary(length);
     match (leaf.logical_type(), leaf.converted_type()) {
         (Some(LogicalType::Decimal(decimal)), _) => {
             decimal_type(leaf, decimal.precision, decimal.scale).unwrap_or(binary)
@@ -138,14 +138,14 @@ fn fixed_len_byte_array_type(leaf: &PrimitiveType) -> DataType {
         (None, Some(ConvertedType::DECIMAL)) => converted_decimal_type(leaf).unwrap_or(binary),
         // Months, days and milliseconds: `MonthDayNano` holds all three.
         (None, Some(ConvertedType::INTERVAL)) if length == 12 => {
-            DataType::Interval(IntervalUnit::MonthDayNano)
+            IrType::Interval(IntervalUnit::MonthDayNano)
         }
-        (Some(LogicalType::Float16), _) if length == 2 => DataType::Float16,
+        (Some(LogicalType::Float16), _) if length == 2 => IrType::Float16,
         _ => binary,
     }
 }
 
-fn converted_decimal_type(leaf: &PrimitiveType) -> Option<DataType> {
+fn converted_decimal_type(leaf: &PrimitiveType) -> Option<IrType> {
     decimal_type(leaf, leaf.precision()?, leaf.scale()?)
 }
 
@@ -154,7 +154,7 @@ fn converted_decimal_type(leaf: &PrimitiveType) -> Option<DataType> {
 /// for `FIXED_LEN_BYTE_ARRAY` (up to 16 bytes `Decimal128`, up to 32
 /// `Decimal256`), by the precision for `BYTE_ARRAY`. `None` when no Arrow
 /// decimal holds it.
-fn decimal_type(leaf: &PrimitiveType, precision: i32, scale: i32) -> Option<DataType> {
+fn decimal_type(leaf: &PrimitiveType, precision: i32, scale: i32) -> Option<IrType> {
     let precision = u8::try_from(precision).ok().filter(|&p| p >= 1)?;
     let scale = i8::try_from(scale).ok().filter(|&s| s >= 0)?;
     if scale.unsigned_abs() > precision {
@@ -171,9 +171,9 @@ fn decimal_type(leaf: &PrimitiveType, precision: i32, scale: i32) -> Option<Data
         _ => return None,
     };
     if wide {
-        (precision <= DECIMAL256_MAX_PRECISION).then_some(DataType::Decimal256(precision, scale))
+        (precision <= DECIMAL256_MAX_PRECISION).then_some(IrType::Decimal256(precision, scale))
     } else {
-        (precision <= DECIMAL128_MAX_PRECISION).then_some(DataType::Decimal128(precision, scale))
+        (precision <= DECIMAL128_MAX_PRECISION).then_some(IrType::Decimal128(precision, scale))
     }
 }
 
@@ -200,8 +200,8 @@ fn arrow_time_unit(unit: TimeUnit) -> TargetTimeUnit {
 /// | `Interval(MonthDayNano)` | `Interval(YearMonth)`, `Interval(DayTime)` (see [`lossy`]) |
 /// | `Decimal128(p, s)`, `Decimal256(p, s)` | `Decimal32(p, s)`, `Decimal64(p, s)`, `Decimal128(p, s)`, `Decimal256(p, s)` that hold `p` digits |
 /// | any | `Dictionary(k, v)` with an integer `k`, `v` accepted and one of [`is_dictionary_value`] |
-pub(crate) fn accepts(default: &DataType, physical: PhysicalType, target: &DataType) -> bool {
-    use DataType::*;
+pub(crate) fn accepts(default: &IrType, physical: PhysicalType, target: &IrType) -> bool {
+    use IrType::*;
     if default == target {
         return true;
     }
@@ -243,8 +243,8 @@ pub(crate) fn accepts(default: &DataType, physical: PhysicalType, target: &DataT
 /// timestamps, durations, intervals, strings, binaries, fixed-size
 /// binaries). Not a nested type, a dictionary or run-end encoding: the
 /// writers flatten those.
-pub(crate) fn is_dictionary_value(data_type: &DataType) -> bool {
-    use DataType::*;
+pub(crate) fn is_dictionary_value(data_type: &IrType) -> bool {
+    use IrType::*;
     matches!(
         data_type,
         Null | Boolean
@@ -284,21 +284,21 @@ pub(crate) fn is_dictionary_value(data_type: &DataType) -> bool {
 /// `physical` type whose [`default_type`] is `default`) drops, in a
 /// dictionary too.
 pub(crate) fn lossy(
-    default: &DataType,
+    default: &IrType,
     physical: PhysicalType,
-    target: &DataType,
+    target: &IrType,
 ) -> Option<LossyTarget> {
     let mut target = target;
-    while let DataType::Dictionary(_, value) = target {
+    while let IrType::Dictionary(_, value) = target {
         target = value;
     }
     match (default, target) {
-        (DataType::Interval(IntervalUnit::MonthDayNano), DataType::Interval(unit)) => match unit {
+        (IrType::Interval(IntervalUnit::MonthDayNano), IrType::Interval(unit)) => match unit {
             IntervalUnit::YearMonth => Some(LossyTarget::IntervalDaysAndMillis),
             IntervalUnit::DayTime => Some(LossyTarget::IntervalMonths),
             IntervalUnit::MonthDayNano => None,
         },
-        (DataType::Timestamp(..), DataType::Timestamp(unit, _))
+        (IrType::Timestamp(..), IrType::Timestamp(unit, _))
             if physical == PhysicalType::INT96 && *unit != TargetTimeUnit::Nanosecond =>
         {
             Some(LossyTarget::Int96BelowUnit)
@@ -310,14 +310,14 @@ pub(crate) fn lossy(
 /// The type of a leaf whose embedded Arrow schema says `hint`: the hint
 /// when [`accepts`] does, the hint's dictionary values when only the
 /// dictionary is not, and `default` otherwise.
-pub(crate) fn hinted_type(default: &DataType, physical: PhysicalType, hint: &DataType) -> DataType {
+pub(crate) fn hinted_type(default: &IrType, physical: PhysicalType, hint: &IrType) -> IrType {
     let mut hint = hint;
     loop {
         if accepts(default, physical, hint) {
             return hint.clone();
         }
         match hint {
-            DataType::Dictionary(_, value) => hint = value,
+            IrType::Dictionary(_, value) => hint = value,
             _ => return default.clone(),
         }
     }
@@ -325,23 +325,23 @@ pub(crate) fn hinted_type(default: &DataType, physical: PhysicalType, hint: &Dat
 
 /// `data_type` read as a string: binaries become the string type of the
 /// same layout, in a dictionary too.
-pub(crate) fn binary_as_string(data_type: DataType) -> DataType {
+pub(crate) fn binary_as_string(data_type: IrType) -> IrType {
     match data_type {
-        DataType::Binary => DataType::Utf8,
-        DataType::LargeBinary => DataType::LargeUtf8,
-        DataType::BinaryView => DataType::Utf8View,
-        DataType::Dictionary(key, value) => {
-            DataType::Dictionary(key, Box::new(binary_as_string(*value)))
+        IrType::Binary => IrType::Utf8,
+        IrType::LargeBinary => IrType::LargeUtf8,
+        IrType::BinaryView => IrType::Utf8View,
+        IrType::Dictionary(key, value) => {
+            IrType::Dictionary(key, Box::new(binary_as_string(*value)))
         }
         other => other,
     }
 }
 
 /// `data_type` with strings and binaries as views; a dictionary is kept.
-pub(crate) fn view_type(data_type: DataType) -> DataType {
+pub(crate) fn view_type(data_type: IrType) -> IrType {
     match data_type {
-        DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8View,
-        DataType::Binary | DataType::LargeBinary => DataType::BinaryView,
+        IrType::Utf8 | IrType::LargeUtf8 => IrType::Utf8View,
+        IrType::Binary | IrType::LargeBinary => IrType::BinaryView,
         other => other,
     }
 }

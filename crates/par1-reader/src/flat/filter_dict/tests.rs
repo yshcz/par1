@@ -9,8 +9,8 @@ use par1_format::page_header::{
 };
 use par1_format::types::{Compression, CompressionCodec, Encoding};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{ColumnData as C, ColumnData};
-use par1_ir::schema::DataType;
+use par1_ir::column::{IrData as C, IrData};
+use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrColumn};
 
 use super::super::{DictFilterMode, FilterStep, FlatLeaf};
@@ -137,7 +137,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             1 << 20,
             false,
         );
-        let values = Fixed::new(Native::<i32>::new(), ColumnData::Int32);
+        let values = Fixed::new(Native::<i32>::new(), IrData::Int32);
         FlatLeaf::new(pages, 8, 0, values)
     };
 
@@ -153,11 +153,11 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
 
     let key0 = DictCacheKey {
         filter_id: 0,
-        target_type: DataType::Int32,
+        target_type: IrType::Int32,
     };
     let key1 = DictCacheKey {
         filter_id: 1,
-        target_type: DataType::Int32,
+        target_type: IrType::Int32,
     };
     let entry_bytes = DictMaskCache::entry_bytes(3);
     let mut never_eval = |_: &IrColumn| -> Result<Bitmap> {
@@ -681,7 +681,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
         pages,
         128,
         0,
-        Fixed::new(Native::<i32>::new(), ColumnData::Int32),
+        Fixed::new(Native::<i32>::new(), IrData::Int32),
     );
     // Select ONLY rows in page 1 (rows 64..128); page 0 has zero active rows.
     let sel = WindowSelection::from_boolean_buffer(
@@ -691,7 +691,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
     );
     let key = DictCacheKey {
         filter_id: 0,
-        target_type: DataType::Int32,
+        target_type: IrType::Int32,
     };
     let outcome = leaf
         .filter_dict_rows(
@@ -1064,15 +1064,15 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     let pred2 = BytesPred::StartsWith(Bytes::from_static(b"place_1234"));
     let key1 = DictCacheKey {
         filter_id: 1,
-        target_type: DataType::Utf8View,
+        target_type: IrType::Utf8View,
     };
     let key2 = DictCacheKey {
         filter_id: 2,
-        target_type: DataType::Utf8View,
+        target_type: IrType::Utf8View,
     };
     let key3 = DictCacheKey {
         filter_id: 3,
-        target_type: DataType::Utf8View,
+        target_type: IrType::Utf8View,
     };
     let mut never_eval = |_: &IrColumn| -> Result<Bitmap> {
         panic!("raw-bytes path must not invoke materialized eval closure");
@@ -1231,7 +1231,7 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
     let pred = BytesPred::Eq(Bytes::copy_from_slice(target.as_bytes()));
     let key = DictCacheKey {
         filter_id: 9,
-        target_type: DataType::Utf8View,
+        target_type: IrType::Utf8View,
     };
     let out = leaf
         .filter_dict_rows(

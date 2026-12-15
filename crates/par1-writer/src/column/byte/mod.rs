@@ -809,18 +809,18 @@ mod tests {
 
     #[test]
     fn invalid_view_ranges_are_rejected_before_writing() {
-        use par1_ir::column::{ColumnData, Values};
-        use par1_ir::schema::{DataType, Field, Schema};
+        use par1_ir::column::{IrData, Values};
+        use par1_ir::schema::{IrField, IrSchema, IrType};
         use par1_ir::{IrBatch, IrColumn};
 
-        let schema = Arc::new(Schema::new(vec![Field::new(
+        let schema = Arc::new(IrSchema::new(vec![IrField::new(
             "v",
-            DataType::BinaryView,
+            IrType::BinaryView,
             false,
         )]));
         let make = |view| {
             let column = IrColumn::new(
-                ColumnData::View {
+                IrData::View {
                     views: Values::Owned(vec![view]),
                     buffers: vec![Values::Owned(b"abcdefghijklmn".to_vec())],
                 },

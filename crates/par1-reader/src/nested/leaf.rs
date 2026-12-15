@@ -38,7 +38,7 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::Encoding;
 use par1_ir::IrColumn;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::schema::DataType;
+use par1_ir::schema::IrType;
 use par1_kernel::levels::nested::{
     RepDecoder, SlotLevels, check_nesting_bounded, count_ge, slot_bits,
 };
@@ -4398,7 +4398,7 @@ impl NestedLeafDecoder {
         data: ::bytes::Bytes,
         column: &ColumnDescriptor,
         chunk: &ChunkMeta,
-        data_type: &DataType,
+        data_type: &IrType,
         options: &ChunkOptions,
         shape: LeafShape,
     ) -> Result<Self> {
@@ -4429,7 +4429,7 @@ impl NestedLeafDecoder {
         sparse_pages: VecDeque<SparsePage>,
         column: &ColumnDescriptor,
         chunk: &ChunkMeta,
-        data_type: &DataType,
+        data_type: &IrType,
         options: &ChunkOptions,
         shape: LeafShape,
     ) -> Result<Self> {
