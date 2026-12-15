@@ -1,0 +1,23 @@
+[package]
+name = "par1-derive"
+version = { workspace = true }
+license = { workspace = true }
+description = "Procedural derive macros for par1-row Parquet traits"
+repository = { workspace = true }
+documentation = "https://docs.rs/par1-derive"
+categories = { workspace = true }
+keywords = ["parquet", "derive"]
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[lib]
+proc-macro = true
+bench = false
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", default-features = false, features = ["clone-impls", "derive", "parsing", "printing", "proc-macro"] }
+
+[lints]
+workspace = true

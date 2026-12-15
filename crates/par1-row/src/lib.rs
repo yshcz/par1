@@ -67,6 +67,8 @@ use par1_ir::schema::{IrField, IrSchema, IrType, PARQUET_FIELD_ID_META_KEY, Time
 use par1_ir::{IrBatch, IrColumn};
 
 pub use cols::{BytesColType, Col, IntoColScalar, OpaqueCol, ParquetEnumStr, ParquetFieldCol};
+#[cfg(feature = "derive")]
+pub use par1_derive::{ParquetRead, ParquetRow, ParquetSchema, ParquetWrite};
 pub use par1_format::errors::{ParquetError, Result};
 pub use pred::{ColFilter, ColumnPred, ColumnTarget, ScalarValue};
 
