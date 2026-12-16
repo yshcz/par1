@@ -96,14 +96,20 @@ impl ReadOptions {
     }
 
     /// Adds a filter; a row is returned if it passes every filter.
-    pub fn with_filter(mut self, filter: Filter) -> Self {
-        self.settings.filters.push(filter);
+    pub fn with_filter(mut self, filter: impl Into<Filter>) -> Self {
+        self.settings.filters.push(filter.into());
         self
     }
 
     /// Adds filters; a row is returned if it passes every filter.
-    pub fn with_filters(mut self, filters: impl IntoIterator<Item = Filter>) -> Self {
-        self.settings.filters.extend(filters);
+    pub fn with_filters<I, F>(mut self, filters: I) -> Self
+    where
+        I: IntoIterator<Item = F>,
+        F: Into<Filter>,
+    {
+        self.settings
+            .filters
+            .extend(filters.into_iter().map(Into::into));
         self
     }
 
