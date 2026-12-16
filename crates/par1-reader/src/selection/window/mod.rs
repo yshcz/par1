@@ -149,7 +149,7 @@ impl WindowSelection {
     #[cfg(test)]
     pub(crate) fn from_boolean_buffer(mask: &BooleanBuffer) -> Self {
         Self::from_mask(
-            Mask::new(mask.values(), mask.offset(), mask.len()).expect("Arrow bitmap bounds"),
+            Mask::try_new(mask.values(), mask.offset(), mask.len()).expect("Arrow bitmap bounds"),
         )
     }
 
@@ -627,7 +627,7 @@ impl WindowSelection {
                 bytes
             }
         };
-        Bitmap::new_trusted(IrBuf::from_vec(bytes), 0, self.len(), self.selected_count())
+        Bitmap::with_valid(IrBuf::from_vec(bytes), 0, self.len(), self.selected_count())
             .expect("window fits its bitmap")
     }
 

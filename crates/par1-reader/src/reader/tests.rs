@@ -11,7 +11,7 @@ use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_arrow::writer::{ParquetWriter as ArrowWriter, StatisticsLevel, WriteOptions};
-use par1_ir::column::IrData;
+use par1_ir::IrData;
 
 use super::{AsyncParquetReader, ParquetReader, ReadOptions};
 use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
@@ -210,10 +210,10 @@ impl AsyncReadAt for GatedAsyncSource {
 
 fn collect_ids(batch: &par1_ir::IrBatch) -> Vec<i64> {
     let col = batch.column(0).unwrap();
-    let IrData::Int64(vals) = col.data() else {
+    let IrData::Int64(buf) = col.data() else {
         panic!("expected INT64 column 0");
     };
-    vals.as_slice()[col.offset()..col.offset() + col.len()].to_vec()
+    buf.as_slice()[col.offset()..col.offset() + col.len()].to_vec()
 }
 
 #[test]

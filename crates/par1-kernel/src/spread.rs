@@ -1161,14 +1161,14 @@ pub(crate) mod tests {
 
     #[test]
     fn validity_bounds() {
-        assert!(Mask::new(&[0xff], 0, 8).is_ok());
-        assert!(Mask::new(&[0xff], 1, 8).is_err());
-        assert!(Mask::new(&[], 0, 0).is_ok());
-        assert!(Mask::new(&[], usize::MAX, 1).is_err());
-        assert!(Mask::new(&[0xff; 2], 3, usize::MAX).is_err());
-        assert_eq!(Mask::new(&[0b1011], 1, 3).unwrap().valid_count(), 2);
+        assert!(Mask::try_new(&[0xff], 0, 8).is_ok());
+        assert!(Mask::try_new(&[0xff], 1, 8).is_err());
+        assert!(Mask::try_new(&[], 0, 0).is_ok());
+        assert!(Mask::try_new(&[], usize::MAX, 1).is_err());
+        assert!(Mask::try_new(&[0xff; 2], 3, usize::MAX).is_err());
+        assert_eq!(Mask::try_new(&[0b1011], 1, 3).unwrap().valid_count(), 2);
         assert_eq!(
-            Mask::new(&[0b101], 0, 3)
+            Mask::try_new(&[0b101], 0, 3)
                 .unwrap()
                 .window(1, 2)
                 .unwrap()
@@ -1191,7 +1191,7 @@ pub(crate) mod tests {
         for _ in 0..or_miri(600, 12) {
             let n = lengths(&mut rng);
             let (bits, shift, valid) = random_validity(&mut rng, n);
-            let validity = Mask::new(&bits, shift, n).unwrap();
+            let validity = Mask::try_new(&bits, shift, n).unwrap();
             let count = valid.iter().filter(|&&v| v).count();
             assert_eq!(validity.valid_count(), count);
             let dense: Vec<u64> = (0..count).map(|_| rng.random_range(1..u64::MAX)).collect();
@@ -1235,7 +1235,7 @@ pub(crate) mod tests {
         ) {
             let n = rng.random_range(0..or_miri(5000, 1500));
             let (bits, shift, valid) = random_validity(rng, n);
-            let validity = Mask::new(&bits, shift, n).unwrap();
+            let validity = Mask::try_new(&bits, shift, n).unwrap();
             let dense: Vec<T> = (0..validity.valid_count()).map(&value).collect();
             let expected = model(&dense, &valid);
             let mut out = vec![value(9999)];
@@ -1266,7 +1266,7 @@ pub(crate) mod tests {
             let buffer = crate::validity::tests::bitmap(&all);
             let start = rng.random_range(0..=total);
             let len = rng.random_range(0..=total - start);
-            let validity = Mask::new(buffer.as_slice(), 0, total)
+            let validity = Mask::try_new(buffer.as_slice(), 0, total)
                 .unwrap()
                 .window(start, len)
                 .unwrap();
@@ -1309,7 +1309,7 @@ pub(crate) mod tests {
     #[test]
     fn errors_leave_outputs_unchanged() {
         let bits = [0b1011_0110u8; 4];
-        let validity = Mask::new(&bits, 1, 30).unwrap();
+        let validity = Mask::try_new(&bits, 1, 30).unwrap();
         let mut out = vec![1u64, 2];
         assert!(spread(&[5; 3], &validity, &mut out).is_err());
         assert_eq!(out, [1, 2]);
@@ -1329,7 +1329,7 @@ pub(crate) mod tests {
         for _ in 0..or_miri(600, 20) {
             let n = lengths(&mut rng);
             let (bits, shift, valid) = random_validity(&mut rng, n);
-            let validity = Mask::new(&bits, shift, n).unwrap();
+            let validity = Mask::try_new(&bits, shift, n).unwrap();
             let count = validity.valid_count();
             let base = rng.random_range(0..100i32);
             let mut dense = vec![base];
@@ -1375,7 +1375,7 @@ pub(crate) mod tests {
         }
         bits[24] = 0b0101_1011;
         let len = 199usize;
-        let validity = Mask::new(&bits, 0, len).unwrap();
+        let validity = Mask::try_new(&bits, 0, len).unwrap();
         let valid: Vec<bool> = (0..len)
             .map(|i| (bits[i / 8] >> (i % 8)) & 1 != 0)
             .collect();

@@ -85,7 +85,7 @@ fn standalone_batch_roundtrip_and_cols() {
     ];
 
     let batch = Record::to_batch(&rows).expect("encode batch");
-    assert_eq!(batch.row_count(), 2);
+    assert_eq!(batch.num_rows(), 2);
 
     let owned: Vec<Record> = iter_batch::<Record>(&batch)
         .expect("bind owned")
@@ -119,7 +119,7 @@ fn standalone_batch_roundtrip_and_cols() {
         status: Status::InProgress,
     }];
     let insert_batch = RecordInsert::to_batch(&inserts).expect("encode insert");
-    assert_eq!(insert_batch.row_count(), 1);
+    assert_eq!(insert_batch.num_rows(), 1);
 
     assert_eq!(SchemaOnly::schema().fields().len(), 2);
     assert_eq!(Record::column_settings().len(), 1);

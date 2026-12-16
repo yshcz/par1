@@ -260,11 +260,11 @@ fn check_read(r: &Rows, row: usize, batch: &LeafBatch, levels: LeafLevels<'_>) {
         value += usize::from(d == 3);
     }
     let got = batch.values.as_ref().unwrap();
-    let par1_ir::column::IrData::Int32(values) = got.data() else {
+    let par1_ir::IrData::Int32(buf) = got.data() else {
         panic!("expected Int32 leaf storage");
     };
-    let values = &values.as_slice()[got.offset()..got.offset() + got.len()];
-    let mask = got.nulls().map(par1_ir::IrNulls::mask);
+    let values = &buf.as_slice()[got.offset()..got.offset() + got.len()];
+    let mask = got.mask();
     assert!(
         values
             .iter()

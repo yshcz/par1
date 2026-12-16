@@ -176,6 +176,46 @@ impl<R: ReadAt> ParquetReader<R> {
         self.source
     }
 
+    /// Recycles any uniquely owned allocations in `*slot` into the reader's
+    /// internal buffer pool and decodes the next batch into `*slot`.
+    ///
+    /// Returns `Ok(true)` when `*slot` holds the next batch, or `Ok(false)` at
+    /// end-of-stream (or after a prior error), leaving `*slot` empty.
+    pub fn next_batch_into(&mut self, slot: &mut Option<IrBatch>) -> Result<bool> {
+        if self.done {
+            slot.take();
+            return Ok(false);
+        }
+        let result = loop {
+            match self.decoder.poll_batch_into(slot) {
+                Ok(PollDecode::Ready(())) => {
+                    self.dispatcher.progressed();
+                    break Ok(true);
+                }
+                Ok(PollDecode::RowGroupSkipped { .. }) => self.dispatcher.progressed(),
+                Ok(PollDecode::NeedIo) => {
+                    if let Err(err) = self.dispatcher.round(&self.source, &mut self.decoder) {
+                        break Err(err);
+                    }
+                }
+                Ok(PollDecode::Finished) => break Ok(false),
+                Err(err) => break Err(err),
+            }
+        };
+        if !matches!(result, Ok(true)) {
+            self.done = true;
+            *slot = None;
+            self.decoder.clear_pool();
+        }
+        result
+    }
+
+    pub(crate) fn recycle_batch(&mut self, batch: IrBatch) {
+        if !self.done {
+            self.decoder.recycle_batch(batch);
+        }
+    }
+
     fn step(&mut self) -> Result<Option<IrBatch>> {
         loop {
             match self.decoder.poll_batch()? {
@@ -357,6 +397,51 @@ impl<R: AsyncReadAt> AsyncParquetReader<R> {
             self.done = true;
         }
         result
+    }
+
+    /// Recycles any uniquely owned allocations in `*slot` into the reader's
+    /// internal buffer pool and asynchronously decodes the next batch into
+    /// `*slot`.
+    ///
+    /// Returns `Ok(true)` when `*slot` holds the next batch, or `Ok(false)` at
+    /// end-of-stream (or after a prior error), leaving `*slot` empty.
+    ///
+    /// Cancellation-safe: the previous batch is recycled on the first poll and
+    /// dropping the returned future while pending preserves all in-flight
+    /// fetches inside this reader.
+    pub async fn next_batch_into(&mut self, slot: &mut Option<IrBatch>) -> Result<bool> {
+        if self.done {
+            slot.take();
+            return Ok(false);
+        }
+        let result = loop {
+            match self.decoder.poll_batch_into(slot) {
+                Ok(PollDecode::Ready(())) => {
+                    self.dispatcher.progressed();
+                    break Ok(true);
+                }
+                Ok(PollDecode::RowGroupSkipped { .. }) => self.dispatcher.progressed(),
+                Ok(PollDecode::NeedIo) => {
+                    if let Err(err) = self.dispatcher.round(&self.source, &mut self.decoder).await {
+                        break Err(err);
+                    }
+                }
+                Ok(PollDecode::Finished) => break Ok(false),
+                Err(err) => break Err(err),
+            }
+        };
+        if !matches!(result, Ok(true)) {
+            self.done = true;
+            *slot = None;
+            self.decoder.clear_pool();
+        }
+        result
+    }
+
+    pub(crate) fn recycle_batch(&mut self, batch: IrBatch) {
+        if !self.done {
+            self.decoder.recycle_batch(batch);
+        }
     }
 
     async fn step(&mut self) -> Result<Option<IrBatch>> {

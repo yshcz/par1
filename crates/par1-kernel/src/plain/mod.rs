@@ -258,7 +258,7 @@ mod tests {
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<[u8; N]> = (0..n).map(|_| rng.random()).collect();
             let bits = bitmap(&valid);
-            let nulls = Mask::new(bits.as_slice(), 0, n).unwrap();
+            let nulls = Mask::try_new(bits.as_slice(), 0, n).unwrap();
             let offset = match rng.random_bool(0.5) {
                 true => shift.min(n),
                 false => rng.random_range(0..=n),
@@ -307,7 +307,7 @@ mod tests {
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<T> = (0..n).map(|_| value(&mut rng)).collect();
             let bits = bitmap(&valid);
-            let nulls = Mask::new(bits.as_slice(), 0, n).unwrap();
+            let nulls = Mask::try_new(bits.as_slice(), 0, n).unwrap();
             let offset = rng.random_range(0..=n);
             let len = rng.random_range(0..=n - offset);
             let count = valid[offset..offset + len].iter().filter(|&&v| v).count();
@@ -365,7 +365,7 @@ mod tests {
     fn compaction_bytes_matches_native() {
         let values: Vec<i64> = (0..200).collect();
         let bits = bitmap(&(0..200).map(|i| i % 3 != 0).collect::<Vec<_>>());
-        let nulls = Mask::new(bits.as_slice(), 0, 200).unwrap();
+        let nulls = Mask::try_new(bits.as_slice(), 0, 200).unwrap();
         let expected: Vec<i64> = (1..150).filter(|i| i % 3 != 0).collect();
 
         let mut bytes = Vec::new();
@@ -386,7 +386,7 @@ mod tests {
     fn sliced_selections_use_precomputed_counts() {
         let bits: Vec<bool> = (0..300).map(|i| i % 5 != 0 && i % 11 != 0).collect();
         let packed = bitmap(&bits);
-        let whole = Mask::new(packed.as_slice(), 0, bits.len()).unwrap();
+        let whole = Mask::try_new(packed.as_slice(), 0, bits.len()).unwrap();
         let values: Vec<i32> = (0..300).collect();
 
         for shift in [0usize, 1, 7, 63, 64, 65, 129] {

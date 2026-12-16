@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType as A, Field as ArrowField, Schema as ArrowSchema};
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::schema::{IntervalUnit, IrField, IrSchema, IrType as I, TimeUnit};
+use par1_ir::schema::{DictKey, IntervalUnit, IrField, IrMap, IrSchema, IrType as I, TimeUnit};
 
 use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
 
@@ -25,27 +25,154 @@ pub fn schema_to_arrow(schema: &IrSchema) -> Result<arrow_schema::SchemaRef> {
     )))
 }
 
-/// Translates an IR field to Arrow.
+/// Translates an IR field to Arrow iteratively within [`MAX_TYPE_DEPTH`].
 pub fn field_to_arrow(field: &IrField) -> Result<arrow_schema::FieldRef> {
-    field_to_arrow_at(field, MAX_TYPE_DEPTH)
+    let (mut fields_out, _) = translate_to_arrow(vec![Step::EnterField(field, MAX_TYPE_DEPTH)])?;
+    Ok(fields_out.pop().expect("root field built"))
 }
 
-fn field_to_arrow_at(field: &IrField, remaining: usize) -> Result<arrow_schema::FieldRef> {
-    Ok(Arc::new(
-        ArrowField::new(
-            field.name(),
-            type_to_arrow_at(field.data_type(), remaining)?,
-            field.is_nullable(),
-        )
-        .with_metadata(
-            field
-                .metadata()
-                .clone()
-                .into_iter()
-                .collect::<std::collections::HashMap<_, _>>(),
-        )
-        .with_dict_is_ordered(field.dict_is_ordered().unwrap_or_default()),
-    ))
+enum Step<'a> {
+    EnterField(&'a IrField, usize),
+    EnterType(&'a I, usize),
+    BuildField(&'a IrField),
+    BuildMapEntry(&'a IrMap),
+    Struct(usize),
+    Wrap(WrapArrow),
+    Dict(DictKey),
+}
+
+enum WrapArrow {
+    List,
+    ListView,
+    LargeList,
+    LargeListView,
+    FixedSizeList(i32),
+    Map(bool),
+}
+
+fn translate_to_arrow(mut stack: Vec<Step<'_>>) -> Result<(Vec<arrow_schema::FieldRef>, Vec<A>)> {
+    let mut fields_out: Vec<arrow_schema::FieldRef> = Vec::new();
+    let mut types_out: Vec<A> = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::EnterField(field, rem) => {
+                stack.push(Step::BuildField(field));
+                stack.push(Step::EnterType(field.data_type(), rem));
+            }
+            Step::EnterType(data, rem) => {
+                let rem = next_depth(rem)?;
+                match data {
+                    I::List(field) => {
+                        stack.push(Step::Wrap(WrapArrow::List));
+                        stack.push(Step::EnterField(field, rem));
+                    }
+                    I::ListView(field) => {
+                        stack.push(Step::Wrap(WrapArrow::ListView));
+                        stack.push(Step::EnterField(field, rem));
+                    }
+                    I::LargeList(field) => {
+                        stack.push(Step::Wrap(WrapArrow::LargeList));
+                        stack.push(Step::EnterField(field, rem));
+                    }
+                    I::LargeListView(field) => {
+                        stack.push(Step::Wrap(WrapArrow::LargeListView));
+                        stack.push(Step::EnterField(field, rem));
+                    }
+                    I::FixedSizeList(field, size) => {
+                        let size = i32::try_from(*size).map_err(|_| {
+                            ParquetError::invalid_input("fixed-size list length exceeds i32::MAX")
+                        })?;
+                        stack.push(Step::Wrap(WrapArrow::FixedSizeList(size)));
+                        stack.push(Step::EnterField(field, rem));
+                    }
+                    I::Map(map) => {
+                        let entry_rem = next_depth(rem)?;
+                        stack.push(Step::Wrap(WrapArrow::Map(map.sorted)));
+                        stack.push(Step::BuildMapEntry(map));
+                        stack.push(Step::EnterField(&map.value, entry_rem));
+                        stack.push(Step::EnterField(&map.key, entry_rem));
+                    }
+                    I::Struct(fields) => {
+                        stack.push(Step::Struct(fields.len()));
+                        for field in fields.iter().rev() {
+                            stack.push(Step::EnterField(field, rem));
+                        }
+                    }
+                    I::Dict { key, value, .. } => {
+                        let _ = next_depth(rem)?;
+                        stack.push(Step::Dict(*key));
+                        stack.push(Step::EnterType(value, rem));
+                    }
+                    scalar => types_out.push(scalar_type_to_arrow(scalar)?),
+                }
+            }
+            Step::BuildField(field) => {
+                let data_type = types_out.pop().expect("field type built");
+                let mut out = ArrowField::new(field.name(), data_type, field.is_nullable())
+                    .with_metadata(
+                        field
+                            .metadata()
+                            .clone()
+                            .into_iter()
+                            .collect::<std::collections::HashMap<_, _>>(),
+                    );
+                if let I::Dict { ordered, .. } = field.data_type() {
+                    out = out.with_dict_is_ordered(*ordered);
+                }
+                fields_out.push(Arc::new(out));
+            }
+            Step::BuildMapEntry(map) => {
+                let value = fields_out.pop().expect("map value built");
+                let key = fields_out.pop().expect("map key built");
+                let entry = ArrowField::new(
+                    map.entries_name.as_ref(),
+                    A::Struct(vec![key, value].into()),
+                    false,
+                )
+                .with_metadata(
+                    map.entries_meta
+                        .clone()
+                        .into_iter()
+                        .collect::<std::collections::HashMap<_, _>>(),
+                );
+                fields_out.push(Arc::new(entry));
+            }
+            Step::Struct(count) => {
+                let start = fields_out.len() - count;
+                let children = fields_out.split_off(start);
+                types_out.push(A::Struct(children.into()));
+            }
+            Step::Wrap(kind) => {
+                let child = fields_out.pop().expect("child field built");
+                types_out.push(match kind {
+                    WrapArrow::List => A::List(child),
+                    WrapArrow::ListView => A::ListView(child),
+                    WrapArrow::LargeList => A::LargeList(child),
+                    WrapArrow::LargeListView => A::LargeListView(child),
+                    WrapArrow::FixedSizeList(size) => A::FixedSizeList(child, size),
+                    WrapArrow::Map(sorted) => A::Map(child, sorted),
+                });
+            }
+            Step::Dict(key) => {
+                let value = Box::new(types_out.pop().expect("dict value built"));
+                types_out.push(A::Dictionary(Box::new(dict_key_to_arrow(key)), value));
+            }
+        }
+    }
+    Ok((fields_out, types_out))
+}
+
+const fn dict_key_to_arrow(key: DictKey) -> A {
+    match key {
+        DictKey::I8 => A::Int8,
+        DictKey::I16 => A::Int16,
+        DictKey::I32 => A::Int32,
+        DictKey::I64 => A::Int64,
+        DictKey::U8 => A::UInt8,
+        DictKey::U16 => A::UInt16,
+        DictKey::U32 => A::UInt32,
+        DictKey::U64 => A::UInt64,
+    }
 }
 
 fn arrow_time(unit: TimeUnit) -> arrow_schema::TimeUnit {
@@ -58,13 +185,14 @@ fn arrow_time(unit: TimeUnit) -> arrow_schema::TimeUnit {
     }
 }
 
-/// Translates an IR logical type to Arrow.
+/// Translates an IR logical type to Arrow iteratively within [`MAX_TYPE_DEPTH`].
 pub fn type_to_arrow(data: &I) -> Result<A> {
-    type_to_arrow_at(data, MAX_TYPE_DEPTH)
+    let (_, mut types_out) = translate_to_arrow(vec![Step::EnterType(data, MAX_TYPE_DEPTH)])?;
+    Ok(types_out.pop().expect("root type built"))
 }
 
-fn type_to_arrow_at(data: &I, remaining: usize) -> Result<A> {
-    let remaining = next_depth(remaining)?;
+#[inline(never)]
+fn scalar_type_to_arrow(data: &I) -> Result<A> {
     Ok(match data {
         I::Null => A::Null,
         I::Boolean => A::Boolean,
@@ -100,31 +228,10 @@ fn type_to_arrow_at(data: &I, remaining: usize) -> Result<A> {
         I::Decimal64(precision, scale) => A::Decimal64(*precision, *scale),
         I::Decimal128(precision, scale) => A::Decimal128(*precision, *scale),
         I::Decimal256(precision, scale) => A::Decimal256(*precision, *scale),
-        I::FixedSizeBinary(width) => A::FixedSizeBinary(*width),
+        I::FixedSizeBinary(width) => A::FixedSizeBinary(i32::try_from(*width).map_err(|_| {
+            ParquetError::invalid_input("fixed-size binary width exceeds i32::MAX")
+        })?),
         I::Uuid => A::FixedSizeBinary(16),
-        I::List(field) => A::List(field_to_arrow_at(field, remaining)?),
-        I::ListView(field) => A::ListView(field_to_arrow_at(field, remaining)?),
-        I::LargeList(field) => A::LargeList(field_to_arrow_at(field, remaining)?),
-        I::LargeListView(field) => A::LargeListView(field_to_arrow_at(field, remaining)?),
-        I::FixedSizeList(field, size) => {
-            A::FixedSizeList(field_to_arrow_at(field, remaining)?, *size)
-        }
-        I::Map(field, sorted) => A::Map(field_to_arrow_at(field, remaining)?, *sorted),
-        I::Struct(fields) => A::Struct(
-            fields
-                .iter()
-                .map(|f| field_to_arrow_at(f, remaining))
-                .collect::<Result<Vec<_>>>()?
-                .into(),
-        ),
-        I::Dictionary(keys, values) => A::Dictionary(
-            Box::new(type_to_arrow_at(keys, remaining)?),
-            Box::new(type_to_arrow_at(values, remaining)?),
-        ),
-        I::RunEndEncoded(ends, values) => A::RunEndEncoded(
-            field_to_arrow_at(ends, remaining)?,
-            field_to_arrow_at(values, remaining)?,
-        ),
         _ => {
             return Err(ParquetError::nyi("unsupported IR logical type"));
         }
@@ -153,25 +260,16 @@ mod tests {
         let mut native = I::Int32;
         let mut arrow = A::Int32;
         for i in 0..MAX_TYPE_DEPTH {
-            match i % 3 {
-                0 => {
-                    native = I::Dictionary(Box::new(I::Int32), Box::new(native));
-                    arrow = A::Dictionary(Box::new(A::Int32), Box::new(arrow));
-                }
-                1 => {
-                    native = I::List(Box::new(IrField::new("item", native, true)));
-                    arrow = A::List(Arc::new(ArrowField::new("item", arrow, true)));
-                }
-                _ => {
-                    native = I::RunEndEncoded(
-                        Box::new(IrField::new("ends", I::Int32, false)),
-                        Box::new(IrField::new("values", native, true)),
-                    );
-                    arrow = A::RunEndEncoded(
-                        Arc::new(ArrowField::new("ends", A::Int32, false)),
-                        Arc::new(ArrowField::new("values", arrow, true)),
-                    );
-                }
+            if i % 2 == 0 {
+                native = I::Dict {
+                    key: DictKey::I32,
+                    value: Box::new(native),
+                    ordered: false,
+                };
+                arrow = A::Dictionary(Box::new(A::Int32), Box::new(arrow));
+            } else {
+                native = I::List(Box::new(IrField::new("item", native, true)));
+                arrow = A::List(Arc::new(ArrowField::new("item", arrow, true)));
             }
         }
         for error in [

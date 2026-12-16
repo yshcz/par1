@@ -112,7 +112,7 @@ pub(crate) enum ListLayout {
     LargeList,
     ListView,
     LargeListView,
-    FixedSizeList(i32),
+    FixedSizeList(u32),
 }
 
 /// The shape of a [`Node`] and its children.
@@ -351,9 +351,9 @@ fn slot_bytes(data_type: &IrType) -> u64 {
         D::Utf8 | D::Binary => 4,
         D::LargeUtf8 | D::LargeBinary => 8,
         D::Utf8View | D::BinaryView => 16,
-        D::FixedSizeBinary(w) => usize::try_from(*w).unwrap_or(0),
+        D::FixedSizeBinary(w) => *w as usize,
         D::Uuid => 16,
-        D::Dictionary(key, value) => return dictionary_slot_bytes(key, value),
+        D::Dict { key, value, .. } => return dictionary_slot_bytes(&key.to_ir_type(), value),
         t => primitive_width(t).unwrap_or(1),
     };
     (width as u64).max(1)
@@ -418,7 +418,7 @@ fn byte_values(data_type: &IrType) -> bool {
     use IrType as D;
     match data_type {
         D::Utf8 | D::Binary | D::LargeUtf8 | D::LargeBinary | D::Utf8View | D::BinaryView => true,
-        D::Dictionary(_, value) => byte_values(value),
+        D::Dict { value, .. } => byte_values(value),
         _ => false,
     }
 }
@@ -605,7 +605,7 @@ fn compile(
             };
             node.kind = match layout {
                 ListLayout::FixedSizeList(size) => PathKind::Fixed {
-                    size: u64::try_from(size).unwrap_or(0),
+                    size: u64::from(size),
                 },
                 ref other => PathKind::Offsets {
                     bits: list_slot_bytes(other) * 8,
@@ -613,9 +613,9 @@ fn compile(
             };
             let element = list_child(field, node, rep, element, path, leaves)?;
             let pad = match layout {
-                ListLayout::FixedSizeList(size) => u64::try_from(size)
-                    .unwrap_or(0)
-                    .saturating_mul(padded_bytes(&element)),
+                ListLayout::FixedSizeList(size) => {
+                    u64::from(size).saturating_mul(padded_bytes(&element))
+                }
                 _ => 0,
             };
             NodeKind::List {
@@ -625,7 +625,7 @@ fn compile(
             }
         }
         ParquetFieldKind::Map { key, value } => {
-            let IrType::Map(_, _) = field.data_type() else {
+            let IrType::Map(_) = field.data_type() else {
                 return Err(bad_tree(field));
             };
             node.kind = PathKind::Offsets { bits: 32 };
@@ -1247,10 +1247,7 @@ impl NestedDecoder {
     #[cfg(test)]
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
         let column = self.read_ir(n)?;
-        // SAFETY: the leaves validated offsets, views, UTF-8, and keys.
-        // Assembly checks the level streams agree, builds bounded offsets,
-        // validates child lengths and map keys, and fills absent slots.
-        unsafe { self.converter.convert_trusted(column) }
+        self.converter.convert(column)
     }
 
     pub(crate) fn read_ir(&mut self, n: usize) -> Result<IrColumn> {
@@ -1301,10 +1298,7 @@ impl NestedDecoder {
         compact_views: bool,
     ) -> Result<(ArrayRef, usize)> {
         let (column, consumed) = self.read_selected_ir(sel, compact_views)?;
-        // SAFETY: the leaves validated offsets, views, UTF-8, and keys.
-        // Assembly checks the level streams agree, builds bounded offsets,
-        // validates child lengths and map keys, and fills absent slots.
-        let array = unsafe { self.converter.convert_trusted(column) }?;
+        let array = self.converter.convert(column)?;
         Ok((array, consumed))
     }
 

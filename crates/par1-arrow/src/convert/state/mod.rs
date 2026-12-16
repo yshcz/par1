@@ -6,22 +6,26 @@ use arrow_schema::{DataType, SchemaRef};
 use par1_format::errors::Result;
 use par1_ir::buffer::{BufOwner, IrBuf};
 use par1_ir::schema::IrSchema;
+use par1_ir::values::{DictId, SharedDict};
 use par1_ir::{Bitmap, IrBatch, IrColumn};
 
 use super::{
-    ColumnPlan, SharedBufCache, batch_with_plans, buffer, convert, convert_planned, invalid,
-    schema_to_arrow,
+    ColumnPlan, SharedBufCache, batch_with_plans, convert, convert_planned, invalid,
+    raw_buffer_cached, schema_to_arrow,
 };
 
 #[derive(Debug)]
 struct DictionaryEntry {
-    native: Arc<IrColumn>,
+    id: DictId,
     arrow: ArrayRef,
     end: usize,
 }
 
 /// A fixed schema gives every dictionary node a stable preorder slot. A hit
 /// skips the dictionaries inside its values; a miss visits them in order.
+///
+/// Keying by monotonic [`DictId`] avoids pinning the native dictionary storage
+/// once its Arrow array has been materialized.
 #[derive(Debug, Default)]
 pub(super) struct DictionaryCache {
     entries: Vec<Option<DictionaryEntry>>,
@@ -33,30 +37,44 @@ impl DictionaryCache {
         self.next = Some(0);
     }
 
-    pub(super) fn values<const TRUSTED: bool>(
+    pub(super) fn values(
         &mut self,
-        values: Arc<IrColumn>,
+        values: &SharedDict,
         data_type: &DataType,
         remaining: usize,
     ) -> Result<ArrayRef> {
         let Some(slot) = self.next else {
-            let values = Arc::try_unwrap(values).unwrap_or_else(|values| (*values).clone());
-            return convert::<TRUSTED>(values, data_type, remaining, self, None);
+            return convert(
+                values.values().clone(),
+                data_type,
+                remaining,
+                None,
+                self,
+                None,
+            );
         };
         if slot == self.entries.len() {
             self.entries.push(None);
         }
+        let id = values.id();
         if let Some(entry) = &self.entries[slot]
-            && Arc::ptr_eq(&entry.native, &values)
+            && entry.id == id
         {
             self.next = Some(entry.end);
             return Ok(Arc::clone(&entry.arrow));
         }
         self.entries[slot] = None;
         self.next = Some(slot + 1);
-        let arrow = convert::<TRUSTED>((*values).clone(), data_type, remaining, self, None)?;
+        let arrow = convert(
+            values.values().clone(),
+            data_type,
+            remaining,
+            None,
+            self,
+            None,
+        )?;
         self.entries[slot] = Some(DictionaryEntry {
-            native: values,
+            id,
             arrow: Arc::clone(&arrow),
             end: self.next.expect("dictionary traversal stays enabled"),
         });
@@ -88,29 +106,15 @@ impl ArrowColumnConverter {
         }
     }
 
-    /// Converts a column using Arrow's checked constructors.
+    /// Converts a validated IR column to an Arrow array without copying or
+    /// rescanning its leaf payloads.
     pub fn convert(&mut self, column: IrColumn) -> Result<ArrayRef> {
-        self.convert_inner::<false>(column)
-    }
-
-    /// Converts validated decoder output without rescanning its buffers in release builds.
-    ///
-    /// # Safety
-    ///
-    /// The decoder must guarantee the checked Arrow constructors' invariants,
-    /// including accurate null counts, valid UTF-8 (checked or substituted),
-    /// monotonic in-bounds offsets, valid view/list spans, and in-range valid
-    /// dictionary keys. These requirements apply recursively.
-    pub unsafe fn convert_trusted(&mut self, column: IrColumn) -> Result<ArrayRef> {
-        self.convert_inner::<true>(column)
-    }
-
-    fn convert_inner<const TRUSTED: bool>(&mut self, column: IrColumn) -> Result<ArrayRef> {
         self.cache.begin();
-        convert_planned::<TRUSTED>(
+        convert_planned(
             &self.plan,
             column,
             &self.data_type,
+            None,
             &mut self.cache,
             &mut self.buf_caches,
         )
@@ -120,9 +124,10 @@ impl ArrowColumnConverter {
 /// Converts successive batches of one projected schema.
 ///
 /// The Arrow schema and per-column conversion plans are computed once. Each
-/// dictionary slot retains its most recent values, and each top-level column
-/// caches its most recent shared page buffer wrapper so consecutive batches
-/// slicing the same page avoid repeated wrapper heap allocations.
+/// dictionary slot retains its most recent converted values keyed by
+/// [`DictId`], and each leaf column caches its most recent shared page buffer
+/// wrapper so consecutive batches slicing the same page avoid repeated wrapper
+/// heap allocations.
 #[derive(Debug)]
 pub struct ArrowBatchConverter {
     native: Arc<IrSchema>,
@@ -170,29 +175,16 @@ impl ArrowBatchConverter {
         &self.arrow
     }
 
-    /// Converts a batch of the configured schema using checked constructors.
+    /// Converts a validated IR batch of the configured schema into an Arrow
+    /// [`RecordBatch`] without copying or rescanning leaf payloads.
     pub fn convert(&mut self, batch: IrBatch) -> Result<RecordBatch> {
-        self.convert_inner::<false>(batch)
-    }
-
-    /// Converts validated decoder output using the cached schema.
-    ///
-    /// # Safety
-    ///
-    /// Each column must meet the requirements of
-    /// [`ArrowColumnConverter::convert_trusted`]. The batch must also match
-    /// its schema, row count and nullability, including required top-level fields.
-    pub unsafe fn convert_trusted(&mut self, batch: IrBatch) -> Result<RecordBatch> {
-        self.convert_inner::<true>(batch)
-    }
-
-    fn convert_inner<const TRUSTED: bool>(&mut self, batch: IrBatch) -> Result<RecordBatch> {
-        if !Arc::ptr_eq(batch.schema_arc(), &self.native) && batch.schema() != self.native.as_ref()
+        if !std::ptr::eq(batch.schema(), self.native.as_ref())
+            && batch.schema() != self.native.as_ref()
         {
             return Err(invalid());
         }
         self.cache.begin();
-        batch_with_plans::<TRUSTED>(
+        batch_with_plans(
             batch,
             Arc::clone(&self.arrow),
             &self.plans,
@@ -225,7 +217,11 @@ unsafe impl BufOwner for BitmapOwner {
 /// Transfers a packed bitmap's backing buffer and bit window to Arrow.
 pub fn bitmap_to_boolean_buffer(bitmap: Bitmap) -> BooleanBuffer {
     let (values, offset, len) = bitmap.into_parts();
-    BooleanBuffer::new(buffer(values), offset, len)
+    BooleanBuffer::new(
+        raw_buffer_cached::<u8>(values.into_raw(), None),
+        offset,
+        len,
+    )
 }
 
 /// Converts a packed bitmap to a non-null Arrow boolean array without copying.
@@ -235,8 +231,8 @@ pub fn bitmap_to_boolean_array(bitmap: Bitmap) -> BooleanArray {
 
 /// Shares an Arrow boolean buffer with a packed bitmap, retaining its bit offset.
 pub fn boolean_buffer_to_bitmap(bits: &BooleanBuffer) -> Result<Bitmap> {
-    let values = IrBuf::from_owner(Arc::new(BitmapOwner(bits.inner().clone())));
-    Ok(Bitmap::new(values, bits.offset(), bits.len())?)
+    let values = IrBuf::from_typed_owner(BitmapOwner(bits.inner().clone()));
+    Ok(Bitmap::try_new(values, bits.offset(), bits.len())?)
 }
 
 /// Converts an Arrow boolean array to a pass mask, treating NULL as false.

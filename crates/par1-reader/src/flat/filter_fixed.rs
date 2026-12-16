@@ -15,8 +15,9 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::{Encoding, PhysicalType};
+use par1_ir::Validity;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrBuf, IrColumn, IrData, IrNulls, Scalar};
+use par1_ir::column::{IrBuf, IrColumn, Scalar};
 use par1_ir::schema::{IrType, TimeUnit};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::filter::{
@@ -104,7 +105,7 @@ trait PlainFixedSpec {
     fn read_one(bytes: &[u8]) -> Self::Out;
     fn decode_chunk(raw: &[u8], out: &mut [Self::Out]);
     fn match_scalar(v: Self::Out, pred: PrimPred<'_, Self::Out>) -> bool;
-    fn wrap_column(values: Vec<Self::Out>, nulls: Option<IrNulls>) -> Result<IrColumn>;
+    fn wrap_column(values: Vec<Self::Out>, nulls: Option<Validity>) -> Result<IrColumn>;
 }
 
 macro_rules! impl_native_spec {
@@ -147,10 +148,11 @@ macro_rules! impl_native_spec {
                 $matcher(v, pred)
             }
 
-            fn wrap_column(values: Vec<$t>, nulls: Option<IrNulls>) -> Result<IrColumn> {
+            fn wrap_column(values: Vec<$t>, nulls: Option<Validity>) -> Result<IrColumn> {
                 let len = values.len();
-                Ok(IrColumn::new(
-                    IrData::$col_variant(IrBuf::from_vec(values)),
+                Ok(IrColumn::from_typed(
+                    &IrType::$col_variant,
+                    IrBuf::from_vec(values),
                     0,
                     len,
                     nulls,
@@ -191,10 +193,11 @@ macro_rules! impl_narrow_spec {
                 match_int_scalar(v, pred)
             }
 
-            fn wrap_column(values: Vec<$t>, nulls: Option<IrNulls>) -> Result<IrColumn> {
+            fn wrap_column(values: Vec<$t>, nulls: Option<Validity>) -> Result<IrColumn> {
                 let len = values.len();
-                Ok(IrColumn::new(
-                    IrData::$col_variant(IrBuf::from_vec(values)),
+                Ok(IrColumn::from_typed(
+                    &IrType::$col_variant,
+                    IrBuf::from_vec(values),
                     0,
                     len,
                     nulls,
@@ -1066,7 +1069,9 @@ mod tests {
         DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
     };
     use par1_format::types::{Compression, CompressionCodec, Encoding};
-    use par1_ir::column::IrData;
+    use par1_ir::IrData;
+    use par1_ir::buffer::IrBuf;
+    use par1_ir::schema::IrType;
 
     use super::*;
     use crate::filter::compile::{FloatPred, OrdPred};
@@ -1256,8 +1261,9 @@ mod tests {
                                 pages,
                                 rows as u64,
                                 u8::from(nullable),
-                                Fixed::new(NarrowI32::<u16>::new(), |s| {
-                                    IrData::Int16(crate::value::fixed::reinterpret_storage(s))
+                                Fixed::new(NarrowI32::<u16>::new(), IrType::Int16, |s| {
+                                    crate::value::fixed::reinterpret_storage::<u16, i16>(s)
+                                        .into_raw()
                                 }),
                             );
                             let (mask, col) = unwrap_fixed_step(
@@ -1303,13 +1309,12 @@ mod tests {
                             if mode == FilterMode::Select {
                                 let col = col.unwrap();
                                 assert_eq!(col.len(), exp_vals.len());
-                                let IrData::Int16(vals) = col.data() else {
+                                let IrData::Int16(buf) = col.data() else {
                                     panic!("expected Int16");
                                 };
-                                let slice = vals.as_slice();
+                                let slice = &buf.as_slice()[col.offset()..col.offset() + col.len()];
                                 for (idx, &exp) in exp_vals.iter().enumerate() {
-                                    let is_valid =
-                                        col.nulls().is_none_or(|n| n.mask().is_valid(idx));
+                                    let is_valid = col.mask().is_none_or(|n| n.is_valid(idx));
                                     assert_eq!(is_valid, exp.is_some());
                                     if let Some(ev) = exp {
                                         assert_eq!(slice[idx], ev);
@@ -1346,8 +1351,8 @@ mod tests {
             pages,
             f64_vals.len() as u64,
             0,
-            Fixed::new(Native::<i64>::bss_only(), |s| {
-                IrData::Float64(crate::value::fixed::reinterpret_storage(s))
+            Fixed::new(Native::<i64>::bss_only(), IrType::Float64, |s| {
+                crate::value::fixed::reinterpret_storage::<i64, f64>(s).into_raw()
             }),
         );
         let (mask, col) = unwrap_fixed_step(
@@ -1361,9 +1366,10 @@ mod tests {
             .unwrap(),
         );
         let col = col.unwrap();
-        let IrData::Float64(vals) = col.data() else {
+        let IrData::Float64(buf) = col.data() else {
             panic!("expected Float64");
         };
+        let vals = &buf.as_slice()[col.offset()..col.offset() + col.len()];
         let exp: Vec<u64> = f64_vals
             .iter()
             .copied()
@@ -1371,7 +1377,7 @@ mod tests {
             .map(f64::to_bits)
             .collect();
         assert_eq!(mask.count_set(), exp.len());
-        let got: Vec<u64> = vals.as_slice().iter().copied().map(f64::to_bits).collect();
+        let got: Vec<u64> = vals.iter().copied().map(f64::to_bits).collect();
         assert_eq!(got, exp);
     }
 
@@ -1422,7 +1428,7 @@ mod tests {
                 pages,
                 total_rows as u64,
                 0,
-                Fixed::new(Native::<i32>::new(), IrData::Int32),
+                Fixed::new(Native::<i32>::new(), IrType::Int32, IrBuf::into_raw),
             );
             let (mask, col) = unwrap_fixed_step(
                 leaf.filter_fixed_rows(&sel, PlainFixedKind::I32, &pred, false, mode)
@@ -1435,11 +1441,12 @@ mod tests {
             assert_eq!(metrics.pages_skipped, 1);
             if mode == FilterMode::Select {
                 let col = col.unwrap();
-                let IrData::Int32(vals) = col.data() else {
+                let IrData::Int32(buf) = col.data() else {
                     panic!("expected Int32");
                 };
+                let vals = &buf.as_slice()[col.offset()..col.offset() + col.len()];
                 let exp: Vec<i32> = (10..=40).step_by(2).map(|i| i * 10).collect();
-                assert_eq!(vals.as_slice(), exp.as_slice());
+                assert_eq!(vals, exp.as_slice());
             }
         }
     }

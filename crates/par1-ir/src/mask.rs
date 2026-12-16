@@ -1,14 +1,18 @@
-//! A borrowed validity mask with optional known counts.
+//! Borrowed row-level bitmasks shared across decoding, encoding, and filtering.
 //!
-//! [`Mask`] is a `Copy` window over a bitmap: a byte slice, a bit
-//! offset, and a row count. It checks its bounds on construction and
-//! counts the set bits on demand. A caller that knows the count can
-//! give it to [`Mask::with_valid`] to avoid scanning the bitmap.
+//! Within `par1-ir`, [`Mask`] is the common read-only view for passing either
+//! nullability (which rows hold values) or row selection (which rows survived a
+//! filter) into kernels and codec pipelines without tying them to how the
+//! buffer is owned. Owned counterparts live in [`crate::Bitmap`]
+//! (general-purpose bit windows such as filter outputs) and [`crate::Validity`]
+//! (normalized column null bitmaps).
+//!
+//! A [`Mask`] is a bounds-checked `Copy` window over LSB-first bytes with a bit
+//! offset, row count, and an optional cached valid-row count supplied via
+//! [`Mask::with_valid`] when the caller already computed it.
 
 use crate::bit::{BitSliceIterator, Runs, count_set_bits};
 use crate::error::{IrError, Result};
-
-pub use crate::levels::skip_rows;
 
 /// A window of a validity bitmap.
 ///
@@ -27,7 +31,7 @@ impl<'a> Mask<'a> {
     /// The `len` rows of `bits` from bit `offset` on, without a known valid
     /// count.
     #[inline]
-    pub fn new(bits: &'a [u8], offset: usize, len: usize) -> Result<Self> {
+    pub fn try_new(bits: &'a [u8], offset: usize, len: usize) -> Result<Self> {
         let available = bits.len().saturating_mul(8);
         match offset.checked_add(len) {
             Some(end) if end <= available => Ok(Self {
@@ -40,11 +44,13 @@ impl<'a> Mask<'a> {
         }
     }
 
-    /// As [`Self::new`], with `valid` rows of the window known to be valid.
-    /// The count must match the bitmap and is not recomputed.
+    /// As [`Self::try_new`], with `valid` rows of the window known to be valid.
+    /// The count is not recomputed; passing a count that disagrees with the
+    /// bitmap cannot cause UB, but may produce wrong counts or skipped runs and
+    /// may panic in kernels that expect an exact count.
     #[inline]
     pub fn with_valid(bits: &'a [u8], offset: usize, len: usize, valid: usize) -> Result<Self> {
-        let mask = Self::new(bits, offset, len)?;
+        let mask = Self::try_new(bits, offset, len)?;
         if valid > len {
             return Err(IrError::count("mask valid rows", valid, len));
         }
@@ -76,7 +82,8 @@ impl<'a> Mask<'a> {
     }
 
     /// As [`Self::window`], with `valid` rows of the window known to be
-    /// valid.
+    /// valid. Like [`Self::with_valid`], the count is not recomputed; a
+    /// mismatch cannot cause UB, but may yield wrong results or a panic.
     #[inline]
     pub fn window_with_valid(&self, start: usize, len: usize, valid: usize) -> Result<Self> {
         let mask = self.window(start, len)?;
@@ -224,6 +231,53 @@ pub fn prefix_with_values(mask: Option<Mask<'_>>, len: usize, max_values: usize)
     (len, taken)
 }
 
+/// Position of the `k`th row start after `from`, or `rep.len()` if there
+/// are fewer. Level `from` starts the first row skipped; `k == 0` returns
+/// `from` unchanged.
+pub fn skip_rows(rep: &[u8], from: usize, k: usize) -> usize {
+    if k == 0 {
+        return from;
+    }
+    const BLOCK: usize = 256;
+    let start = from.saturating_add(1).min(rep.len());
+    let (blocks, tail) = rep[start..].as_chunks::<BLOCK>();
+    let (mut pos, mut left) = (start, k - 1);
+    for block in blocks {
+        let zeros = block
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| count_zero_bytes(u64::from_ne_bytes(*word)))
+            .sum::<usize>();
+        if zeros > left {
+            return pos + find_zero(block, left).expect("counted row starts");
+        }
+        pos += BLOCK;
+        left -= zeros;
+    }
+    find_zero(tail, left).map_or(rep.len(), |index| pos + index)
+}
+
+// Adding 0x7f to the low seven bits of each byte sets its high bit iff
+// those low bits are nonzero, without any carry into the next byte. OR
+// with the original word to account for bytes that already had bit 7 set.
+#[inline]
+fn count_zero_bytes(word: u64) -> usize {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let nonzero = ((word & LOW) + LOW) | word;
+    ((!nonzero) & !LOW).count_ones() as usize
+}
+
+/// Finds the zero byte with the given zero-based rank in a block.
+fn find_zero(block: &[u8], rank: usize) -> Option<usize> {
+    block
+        .iter()
+        .enumerate()
+        .filter(|&(_, &v)| v == 0)
+        .nth(rank)
+        .map(|(i, _)| i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,20 +309,20 @@ mod tests {
     #[test]
     fn construction_validates_bounds() {
         let bits = [0xFFu8; 2];
-        assert!(Mask::new(&bits, 0, 16).is_ok());
-        assert!(Mask::new(&bits, 16, 0).is_ok());
-        assert!(Mask::new(&bits, 16, 1).is_err());
-        assert!(Mask::new(&bits, usize::MAX, 1).is_err());
-        assert!(Mask::new(&bits, 0, 17).is_err());
+        assert!(Mask::try_new(&bits, 0, 16).is_ok());
+        assert!(Mask::try_new(&bits, 16, 0).is_ok());
+        assert!(Mask::try_new(&bits, 16, 1).is_err());
+        assert!(Mask::try_new(&bits, usize::MAX, 1).is_err());
+        assert!(Mask::try_new(&bits, 0, 17).is_err());
         assert!(Mask::with_valid(&bits, 0, 8, 9).is_err());
         assert!(Mask::with_valid(&bits, 0, 8, 8).is_ok());
-        assert!(Mask::new(&[], 0, 0).is_ok());
+        assert!(Mask::try_new(&[], 0, 0).is_ok());
     }
 
     #[test]
     fn windows_validate_logical_bounds() {
         let bits = [0b1010_1010u8; 3];
-        let mask = Mask::new(&bits, 2, 20).unwrap();
+        let mask = Mask::try_new(&bits, 2, 20).unwrap();
         assert!(mask.known_valid_count().is_none());
         let window = mask.window(3, 10).unwrap();
         assert_eq!(window.offset(), 5);
@@ -307,7 +361,7 @@ mod tests {
             }
             let offset = rng.random_range(0..=bytes_len * 8);
             let len = rng.random_range(0..=bytes_len * 8 - offset);
-            let mask = Mask::new(&bytes, offset, len).unwrap();
+            let mask = Mask::try_new(&bytes, offset, len).unwrap();
             let bits = bits_of(mask);
             let valid = bits.iter().filter(|&&b| b).count();
             assert_eq!(mask.valid_count(), valid);
@@ -359,7 +413,7 @@ mod tests {
             let offset = rng.random_range(0..=n);
             let rows = rng.random_range(0..=n - offset);
             let max_values = rng.random_range(0..50);
-            let mask = Mask::new(&bytes, offset, rows).unwrap();
+            let mask = Mask::try_new(&bytes, offset, rows).unwrap();
 
             let (mut r, mut v) = (0, 0);
             for &is_valid in &valid[offset..offset + rows] {
@@ -379,11 +433,81 @@ mod tests {
 
     #[test]
     fn empty_masks_have_no_runs() {
-        let mask = Mask::new(&[], 0, 0).unwrap();
+        let mask = Mask::try_new(&[], 0, 0).unwrap();
         assert!(mask.is_empty());
         assert_eq!(mask.null_count(), 0);
         assert_eq!(mask.valid_runs().next(), None);
         assert_eq!(prefix_with_values(Some(mask), 0, 0), (0, 0));
         assert_eq!(mask.chunks().count_ones(), 0);
+    }
+
+    #[test]
+    fn skips_rows_from_nonzero_positions() {
+        let rep = [0, 1, 0, 0, 1, 0];
+        assert_eq!(skip_rows(&rep, 2, 0), 2);
+        assert_eq!(skip_rows(&rep, 2, 1), 3);
+        assert_eq!(skip_rows(&rep, 2, 2), 5);
+        assert_eq!(skip_rows(&rep, 2, 3), 6);
+        assert_eq!(skip_rows(&rep, 6, 1), 6);
+    }
+
+    #[test]
+    fn zero_byte_count_handles_every_adjacent_byte_pair() {
+        // Subtracting a repeated 0x01 can wrongly flag a 0x01 next to a
+        // zero, so exercise every pair inside a word, not just the ends.
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let word = [0xff, a, b, 1, 0, 1, 0x80, 0x7f];
+                let zeros = 1 + usize::from(a == 0) + usize::from(b == 0);
+                assert_eq!(count_zero_bytes(u64::from_ne_bytes(word)), zeros);
+            }
+        }
+    }
+
+    #[test]
+    fn block_row_skips_match_the_scalar_model() {
+        for len in [0usize, 1, 7, 8, 9, 255, 256, 257, 258, 511, 512, 513, 1025] {
+            for pattern in 0..5 {
+                let rep: Vec<u8> = (0..len)
+                    .map(|i| match pattern {
+                        0 => 0,
+                        1 => 1,
+                        2 => (i % 2 != 0).into(),
+                        3 => (i % 263 != 0).into(),
+                        _ => {
+                            if i % 7 < 3 {
+                                0
+                            } else {
+                                u8::MAX
+                            }
+                        }
+                    })
+                    .collect();
+                for from in (0..=10).chain(250..=262).chain(505..=519).chain([
+                    len.saturating_sub(1),
+                    len,
+                    len + 1,
+                    usize::MAX,
+                ]) {
+                    let starts: Vec<_> = rep
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &level)| (i > from && level == 0).then_some(i))
+                        .collect();
+                    for k in (0..=starts.len() + 2).chain([usize::MAX]) {
+                        let expected = if k == 0 {
+                            from
+                        } else {
+                            starts.get(k - 1).copied().unwrap_or(len)
+                        };
+                        assert_eq!(
+                            skip_rows(&rep, from, k),
+                            expected,
+                            "len={len}, pattern={pattern}, from={from}, k={k}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

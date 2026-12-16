@@ -16,7 +16,6 @@ use jiff::Timestamp as JiffTimestamp;
 use jiff::civil::{Date as JiffDate, DateTime as JiffDateTime, Time as JiffTime, date, time};
 use par1::format::bloom_filter::Sbbf;
 use par1::format::types::{LogicalType, PhysicalType, TimeUnit as FormatTimeUnit};
-use par1::ir::column::{IrBuf, IrData};
 use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrColumn};
 use par1::reader::{OpenOptions, ParquetReader, ReadOptions, check_bloom_filter};
@@ -413,8 +412,15 @@ fn unit_overrides_cross_unit_reads_and_error_cases() {
         IrType::Date32,
         false,
     )]));
-    let col = IrColumn::new(IrData::Int32(IrBuf::from_vec(vec![i32::MAX])), 0, 1, None).unwrap();
-    let batch = IrBatch::new(schema, vec![col], 1).unwrap();
+    let col = IrColumn::from_typed(
+        &IrType::Date32,
+        par1::ir::IrBuf::from_vec(vec![i32::MAX]),
+        0,
+        1,
+        None,
+    )
+    .unwrap();
+    let batch = IrBatch::try_new(schema, vec![col], 1).unwrap();
     let reader = JiffDateOnly::bind_batch(&batch).unwrap();
     assert!(par1::row::RowBatchReader::read_row(&reader, 0).is_err());
 }

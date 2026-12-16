@@ -423,6 +423,10 @@ pub(crate) enum WindowFilterStep {
     NeedsPayload { row_range: Range<usize> },
 }
 
+/// Maximum source window length when a filter chain is active so deferred
+/// per-column survivor positions always fit in `u16`.
+pub(super) const MAX_FILTER_WINDOW_ROWS: usize = u16::MAX as usize + 1;
+
 /// Per-column decode state within a [`RowWindow`].
 #[derive(Debug)]
 pub(super) enum WindowColumn {
@@ -431,9 +435,15 @@ pub(super) enum WindowColumn {
     /// `columns[c].decoder` has decoded past `sel` end and holds the dense
     /// column of length `sel.len()`.
     Dense(IrColumn),
-    /// `columns[c].decoder` has selectively decoded past `sel` end and holds
-    /// only the `sel.selected_count()` selected rows of `sel`.
-    Selected(IrColumn),
+    /// `columns[c].decoder` has selectively decoded past `sel` end. When
+    /// `rel_pos` is `None`, `col` aligns 1:1 with `sel.selected_count()`. When
+    /// `rel_pos` is `Some(pos)`, `pos` stores strictly ascending `u16` indices
+    /// into `col` of length `sel.selected_count()`, deferring physical gather
+    /// across chained filters.
+    Selected {
+        col: IrColumn,
+        rel_pos: Option<Vec<u16>>,
+    },
     /// `columns[c].decoder` has consumed `sel` via a non-materializing filter
     /// offload (`filter_nulls`, dictionary key matching, or `PLAIN` consume);
     /// no column was materialized and `pending_skips` must not be incremented
@@ -446,6 +456,37 @@ impl WindowColumn {
     pub(super) fn is_undecoded(&self) -> bool {
         matches!(self, Self::Undecoded)
     }
+
+    pub(super) fn materialize_selected(
+        col: IrColumn,
+        ty: &IrType,
+        rel_pos: Option<Vec<u16>>,
+    ) -> Result<IrColumn> {
+        match rel_pos {
+            Some(pos) => crate::gather::gather_u16_indices(&col, ty, &pos),
+            None => Ok(col),
+        }
+    }
+
+    pub(super) fn materialize(&mut self, ty: &IrType) -> Result<()> {
+        if matches!(
+            self,
+            Self::Selected {
+                rel_pos: Some(_),
+                ..
+            }
+        ) {
+            let Self::Selected { col, rel_pos } = std::mem::replace(self, Self::Consumed) else {
+                unreachable!();
+            };
+            let gathered = Self::materialize_selected(col, ty, rel_pos)?;
+            *self = Self::Selected {
+                col: gathered,
+                rel_pos: None,
+            };
+        }
+        Ok(())
+    }
 }
 
 /// One row window being evaluated or queued after a short read or nested batch
@@ -453,7 +494,8 @@ impl WindowColumn {
 ///
 /// Invariant: for every column `c`, either `columns[c]` is
 /// [`WindowColumn::Dense`] with `col.len() == sel.len()`,
-/// [`WindowColumn::Selected`] with `col.len() == sel.selected_count()`,
+/// [`WindowColumn::Selected`] whose active length (`rel_pos.len()`, or
+/// `col.len()` when `rel_pos` is `None`) equals `sel.selected_count()`,
 /// [`WindowColumn::Consumed`] (meaning `columns[c].decoder` has already
 /// consumed past `sel` end), or [`WindowColumn::Undecoded`] (meaning
 /// `columns[c]` is positioned at `sel` start).

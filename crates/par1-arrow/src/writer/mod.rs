@@ -16,14 +16,13 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 use par1_writer::{WriteLeaf, shred_column_into};
 
-use crate::schema::depth::check_depth;
 use input::{incompatible, types_compatible};
 
 pub use crate::arrow_to_ir::{
-    field_from_arrow as ir_field, schema_from_arrow as ir_schema,
-    type_from_arrow_checked as ir_data_type,
+    write_field_from_arrow as ir_field, write_schema_from_arrow as ir_schema,
+    write_type_from_arrow as ir_data_type,
 };
-pub use input::{AllocIdTable, ArrayInput};
+pub use input::ArrayInput;
 pub use leaf::LeafColumn;
 pub use options::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion,
@@ -58,7 +57,6 @@ fn shred_batch(
     expected_arrow: &Schema,
     expected_ir: &par1_ir::schema::IrSchema,
     batch: &RecordBatch,
-    allocs: &mut AllocIdTable,
     out: &mut Vec<WriteLeaf>,
 ) -> Result<()> {
     if !std::ptr::eq(expected_arrow, batch.schema_ref().as_ref()) {
@@ -73,7 +71,7 @@ fn shred_batch(
                 "Column length does not match batch row count",
             ));
         }
-        shred_column_into(field, ArrayInput::new(&data), rows, allocs, false, out)?;
+        shred_column_into(field, ArrayInput::new(&data), rows, false, out)?;
     }
     Ok(())
 }
@@ -87,7 +85,6 @@ fn shred_batch(
 pub struct ParquetWriter<W> {
     inner: par1_writer::ParquetWriter<W>,
     schema: SchemaRef,
-    allocs: AllocIdTable,
     leaves: Vec<WriteLeaf>,
 }
 
@@ -124,7 +121,6 @@ impl<W: Write> ParquetWriter<W> {
         Ok(Self {
             inner,
             schema,
-            allocs: AllocIdTable::default(),
             leaves: Vec::new(),
         })
     }
@@ -182,13 +178,7 @@ impl<W: Write> ParquetWriter<W> {
     /// Returns an error for incompatible input, failed encoding, or failed I/O.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         self.inner.check_open()?;
-        let shred = shred_batch(
-            &self.schema,
-            self.inner.schema(),
-            batch,
-            &mut self.allocs,
-            &mut self.leaves,
-        );
+        let shred = shred_batch(&self.schema, self.inner.schema(), batch, &mut self.leaves);
         let result = shred.and_then(|()| self.inner.write_leaves(batch.num_rows(), &self.leaves));
         self.leaves.clear();
         result
@@ -276,7 +266,6 @@ impl<W: Write> ParquetWriter<W> {
         self,
     ) -> std::result::Result<(ParquetMetaData, W, u64), (ParquetError, Self)> {
         let schema = self.schema;
-        let allocs = self.allocs;
         let leaves = self.leaves;
         self.inner
             .finish_into_inner_or_self()
@@ -286,7 +275,6 @@ impl<W: Write> ParquetWriter<W> {
                     Self {
                         inner,
                         schema,
-                        allocs,
                         leaves,
                     },
                 )
@@ -326,7 +314,6 @@ impl<W: Write> RowGroupWriter<'_, W> {
 pub struct AsyncParquetWriter<W> {
     inner: par1_writer::AsyncParquetWriter<W>,
     schema: SchemaRef,
-    allocs: AllocIdTable,
     leaves: Vec<WriteLeaf>,
 }
 
@@ -363,7 +350,6 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
         Ok(Self {
             inner,
             schema,
-            allocs: AllocIdTable::default(),
             leaves: Vec::new(),
         })
     }
@@ -423,13 +409,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     pub async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         self.inner.check_open()?;
         let mut leaves = std::mem::take(&mut self.leaves);
-        let shred = shred_batch(
-            &self.schema,
-            self.inner.schema(),
-            batch,
-            &mut self.allocs,
-            &mut leaves,
-        );
+        let shred = shred_batch(&self.schema, self.inner.schema(), batch, &mut leaves);
         let result = match shred {
             Ok(()) => self.inner.write_leaves(batch.num_rows(), &leaves).await,
             Err(err) => Err(err),
@@ -559,7 +539,6 @@ impl ColumnEncoder {
         descr: Arc<ColumnDescriptor>,
         options: &WriteOptions,
     ) -> Result<Self> {
-        check_depth([field.data_type()])?;
         par1_writer::ColumnEncoder::try_new(&ir_field(field)?, descr, &options.native)
             .map(Self::from_ir)
     }
@@ -575,7 +554,6 @@ impl ColumnEncoder {
         parquet: &SchemaDescriptor,
         options: &WriteOptions,
     ) -> Result<Vec<Self>> {
-        check_depth(schema.fields().iter().map(|f| f.data_type()))?;
         Ok(par1_writer::ColumnEncoder::try_new_for_schema(
             &ir_schema(schema)?,
             parquet,

@@ -14,9 +14,10 @@ use par1_format::schema::ColumnPath;
 use par1_ir::schema::{IrField, IrType};
 use par1_row::{DEFAULT_ROW_BATCH_SIZE, ParquetSchema, ParquetWrite, RowBatchBuilder, StatsMode};
 
+use crate::leaf::shred_column_into;
 use crate::{
     AsyncParquetWriter, AsyncWriteSink, BloomFilterOptions, ColumnOptions, ParquetWriter,
-    StatisticsLevel, WriteMetrics, WriteOptions,
+    StatisticsLevel, WriteLeaf, WriteMetrics, WriteOptions,
 };
 
 fn collect_leaf_paths(field: &IrField, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
@@ -27,8 +28,11 @@ fn collect_leaf_paths(field: &IrField, prefix: &mut Vec<String>, out: &mut Vec<V
                 collect_leaf_paths(child, prefix, out);
             }
         }
-        IrType::Map(entries, _) => {
-            collect_leaf_paths(entries, prefix, out);
+        IrType::Map(map) => {
+            prefix.push(map.entries_name.to_string());
+            collect_leaf_paths(&map.key, prefix, out);
+            collect_leaf_paths(&map.value, prefix, out);
+            prefix.pop();
         }
         ty => match ty.list_element() {
             Some(elem) => {
@@ -133,6 +137,7 @@ pub fn write_to_bytes<T: ParquetWrite>(rows: &[T]) -> Result<Bytes> {
 pub struct RowWriter<T: ParquetWrite, W> {
     writer: ParquetWriter<W>,
     builder: T::BatchBuilder,
+    leaves: Vec<WriteLeaf>,
     batch_size: usize,
     _ty: PhantomData<fn(&T)>,
 }
@@ -172,12 +177,12 @@ impl<T: ParquetWrite, W: Write> RowWriter<T, W> {
     /// Start from [`write_options::<T>()`](write_options) to keep field
     /// attributes while overriding file-level settings.
     pub fn try_new_with(sink: W, options: WriteOptions) -> Result<Self> {
-        let schema = Arc::new(T::schema());
-        let writer = ParquetWriter::try_new_with(sink, schema, options)?;
+        let writer = ParquetWriter::try_new_with(sink, Arc::new(T::schema()), options)?;
         let batch_size = DEFAULT_ROW_BATCH_SIZE;
         Ok(Self {
             writer,
             builder: T::new_batch_builder(batch_size),
+            leaves: Vec::new(),
             batch_size,
             _ty: PhantomData,
         })
@@ -236,8 +241,35 @@ impl<T: ParquetWrite, W: Write> RowWriter<T, W> {
         if self.builder.is_empty() {
             return Ok(());
         }
-        let batch = self.builder.finish()?;
-        self.writer.write(&batch)
+        self.writer.check_open()?;
+        let (columns, rows) = self.builder.finish_columns()?;
+        if columns.len() != self.writer.schema().len() {
+            return Err(ParquetError::invalid_input(
+                "row batch builder column count does not match schema",
+            ));
+        }
+        self.leaves.clear();
+        let shred = self
+            .writer
+            .schema()
+            .fields()
+            .iter()
+            .zip(&columns)
+            .try_for_each(|(field, col)| {
+                shred_column_into(
+                    field,
+                    crate::input::IrColumnInput::new(col, field.data_type()),
+                    rows,
+                    false,
+                    &mut self.leaves,
+                )
+            });
+        let result = match shred {
+            Ok(()) => self.writer.write_leaves(rows, &self.leaves),
+            Err(err) => Err(err),
+        };
+        self.leaves.clear();
+        result
     }
 
     /// Flushes pending rows and closes the current Parquet row group.
@@ -293,6 +325,7 @@ impl<T: ParquetWrite, W: Write> RowWriter<T, W> {
 pub struct AsyncRowWriter<T: ParquetWrite, W> {
     writer: AsyncParquetWriter<W>,
     builder: T::BatchBuilder,
+    leaves: Vec<WriteLeaf>,
     batch_size: usize,
     _ty: PhantomData<fn(&T)>,
 }
@@ -317,12 +350,12 @@ impl<T: ParquetWrite, W: AsyncWriteSink> AsyncRowWriter<T, W> {
     /// Creates an async writer targeting `sink` with explicit `options`.
     /// Performs no I/O.
     pub fn try_new_with(sink: W, options: WriteOptions) -> Result<Self> {
-        let schema = Arc::new(T::schema());
-        let writer = AsyncParquetWriter::try_new_with(sink, schema, options)?;
+        let writer = AsyncParquetWriter::try_new_with(sink, Arc::new(T::schema()), options)?;
         let batch_size = DEFAULT_ROW_BATCH_SIZE;
         Ok(Self {
             writer,
             builder: T::new_batch_builder(batch_size),
+            leaves: Vec::new(),
             batch_size,
             _ty: PhantomData,
         })
@@ -371,8 +404,37 @@ impl<T: ParquetWrite, W: AsyncWriteSink> AsyncRowWriter<T, W> {
         if self.builder.is_empty() {
             return Ok(());
         }
-        let batch = self.builder.finish()?;
-        self.writer.write(&batch).await
+        self.writer.check_open()?;
+        let (columns, rows) = self.builder.finish_columns()?;
+        if columns.len() != self.writer.schema().len() {
+            return Err(ParquetError::invalid_input(
+                "row batch builder column count does not match schema",
+            ));
+        }
+        let mut leaves = std::mem::take(&mut self.leaves);
+        leaves.clear();
+        let shred = self
+            .writer
+            .schema()
+            .fields()
+            .iter()
+            .zip(&columns)
+            .try_for_each(|(field, col)| {
+                shred_column_into(
+                    field,
+                    crate::input::IrColumnInput::new(col, field.data_type()),
+                    rows,
+                    false,
+                    &mut leaves,
+                )
+            });
+        let result = match shred {
+            Ok(()) => self.writer.write_leaves(rows, &leaves).await,
+            Err(err) => Err(err),
+        };
+        leaves.clear();
+        self.leaves = leaves;
+        result
     }
 
     /// Flushes staged rows and closes the current Parquet row group.

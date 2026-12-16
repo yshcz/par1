@@ -1,35 +1,29 @@
-//! The Arrow-free columnar representation that `par1`'s reader and writer
-//! share.
+//! Native columnar intermediate representation shared by `par1`'s reader,
+//! writer, row codecs, and adapters.
 //!
-//! Validity bitmaps, offsets, buffers, levels, and columns describe a batch
-//! independently of any array library. Owned and shared buffer layouts let
-//! adapters exchange data without copying it. The crate has no `arrow-*`
-//! dependency in any feature combination, and its normal dependencies are
-//! only [`par1_format`] and [`bytes`].
+//! - **Schemas** ([`schema`]): [`IrSchema`], [`IrField`], and [`IrType`]
+//!   describe logical column types and Parquet-to-batch field mappings.
+//! - **Data** ([`batch`], [`column`](mod@column), [`values`], [`offset`]): [`IrBatch`]
+//!   pairs a shared schema with owned [`IrColumn`] trees backed by typed
+//!   payloads (`BinaryValues`, `Utf8Values`, `BinaryViews`, `Utf8Views`,
+//!   `Dictionary`) and indexing buffers (`Offsets`, `ListViewRanges`).
+//!   Structural and content invariants are checked on construction via
+//!   `try_new`.
+//! - **Buffers** ([`buffer`]): [`RawBuf`] and [`IrBuf`] hold immutable
+//!   contiguous memory with deferred reference counting, alongside [`BufPool`]
+//!   for buffer reuse.
+//! - **Bitmasks** ([`mask`], [`bitmap`], [`validity`], [`bit`]):
+//!   - [`Mask`] borrows a row-level bit window (validity or filter selection)
+//!     independently of ownership.
+//!   - [`Bitmap`] owns a general-purpose packed bit window (such as a filter
+//!     result), constructed with [`bitmap::BitBufferBuilder`].
+//!   - [`Validity`] owns a column's null bitmap, normalized to `None` when a
+//!     column has no nulls.
+//!   - [`bit`] holds low-level word-chunk and run iterators.
 //!
-//! - [`bit`]: bit chunks, runs of set bits, and set-bit counts.
-//! - [`bitmap`]: owned packed bitmaps and a fallible builder with eight
-//!   scratch bytes of headroom for 64-bit stores.
-//! - [`mask`]: a borrowed validity window with an optional known count.
-//! - [`offset`]: the sealed `i32` / `i64` offset trait.
-//! - [`buffer`]: immutable buffers that defer reference counting until shared.
-//! - [`schema`]: Arrow-free field and data types and the Parquet-to-field
-//!   tree a decoder follows.
-//! - [`levels`]: definition and repetition levels of nested columns.
-//! - [`mod@column`]: the columns of a batch, including nested ones.
-//! - [`batch`]: a schema and the columns of a run of rows.
-//! - [`error`]: [`IrError`], the error of every fallible operation here.
-//!
-//! # Copying
-//!
-//! [`IrBuf`] holds plain `Vec<T>` allocations inline with no control block or
-//! atomic operations until a column is cloned, sliced, retyped, or queried for
-//! an [`AllocId`](buffer::AllocId). Cloning is always O(1) without copying
-//! payloads. When a batch reaches `arrow-buffer` with sole ownership,
-//! [`IrBuf::try_into_vec`] hands the `Vec<T>` straight to
-//! `arrow_buffer::Buffer::from_vec`. External writer buffers enter behind
-//! [`BufOwner`] and keep their
-//! [`AllocId`](buffer::AllocId) across slices so copies are avoided.
+//! Runtime dependencies are limited to [`par1_format`] and [`bytes`]. External
+//! adapters such as `par1-arrow` sit above this crate and share its buffers
+//! without copying.
 
 #![doc(test(attr(deny(warnings))))]
 
@@ -39,20 +33,24 @@ pub mod bitmap;
 pub mod buffer;
 pub mod column;
 pub mod error;
-pub mod levels;
 pub mod mask;
 pub mod offset;
 pub mod schema;
 #[doc(hidden)]
 pub mod sort;
 pub mod validity;
+pub mod values;
 
 pub use batch::IrBatch;
 pub use bitmap::Bitmap;
-pub use buffer::{BufOwner, BufPool, DictId, IrBuf, MutRawBuf, RawBuf};
-pub use column::{IrColumn, IrData, IrNulls};
+pub use buffer::{BufOwner, BufPool, IrBuf, MutRawBuf, RawBuf};
+pub use column::{IrColumn, IrData};
 pub use error::{IrError, IrErrorKind, Result};
 pub use mask::Mask;
-pub use offset::Offset;
-pub use schema::{DictKey, IrField, IrSchema, IrType};
+pub use offset::{ListViewRanges, Offset, Offsets};
+pub use schema::{DictKey, IrField, IrMap, IrSchema, IrType};
 pub use validity::Validity;
+pub use values::{
+    BinaryValues, BinaryViews, DictId, DictKeys, DictKeysRef, Dictionary, SharedDict, Utf8Values,
+    Utf8Views,
+};

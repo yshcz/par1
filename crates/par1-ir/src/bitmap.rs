@@ -27,8 +27,8 @@ impl Bitmap {
     /// # Errors
     ///
     /// Returns an error if the window exceeds the backing buffer.
-    pub fn new(bits: IrBuf<u8>, offset: usize, len: usize) -> Result<Self> {
-        Mask::new(bits.bytes(), offset, len)?;
+    pub fn try_new(bits: IrBuf<u8>, offset: usize, len: usize) -> Result<Self> {
+        Mask::try_new(bits.bytes(), offset, len)?;
         Ok(Self {
             bits,
             offset,
@@ -37,25 +37,21 @@ impl Bitmap {
         })
     }
 
-    /// As [`Self::new`], with a known set count. `set_count` must equal
-    /// the number of set bits in the window; the bits are not recounted.
+    /// As [`Self::try_new`], with a known valid (set) bit count. The bits are
+    /// not recounted; passing a count that disagrees with the bitmap cannot
+    /// cause UB, but may produce wrong counts or a panic in downstream kernels.
     ///
     /// # Errors
     ///
-    /// Returns an error if the window exceeds the backing buffer or
-    /// `set_count` exceeds `len`.
-    pub fn new_trusted(
-        bits: IrBuf<u8>,
-        offset: usize,
-        len: usize,
-        set_count: usize,
-    ) -> Result<Self> {
-        Mask::with_valid(bits.bytes(), offset, len, set_count)?;
+    /// Returns an error if the window exceeds the backing buffer or `valid`
+    /// exceeds `len`.
+    pub fn with_valid(bits: IrBuf<u8>, offset: usize, len: usize, valid: usize) -> Result<Self> {
+        Mask::with_valid(bits.bytes(), offset, len, valid)?;
         Ok(Self {
             bits,
             offset,
             len,
-            set_count: Some(set_count),
+            set_count: Some(valid),
         })
     }
 
@@ -65,7 +61,7 @@ impl Bitmap {
         let bits = self.bits.bytes();
         match self.set_count {
             Some(count) => Mask::with_valid(bits, self.offset, self.len, count),
-            None => Mask::new(bits, self.offset, self.len),
+            None => Mask::try_new(bits, self.offset, self.len),
         }
         .expect("bitmap window was checked")
     }
@@ -167,6 +163,14 @@ impl BitBufferBuilder {
             builder.try_reserve(capacity_bits)?;
         }
         Ok(builder)
+    }
+
+    /// An empty builder reusing the cleared heap allocation of `buf`.
+    #[inline]
+    #[must_use]
+    pub fn from_vec(mut buf: Vec<u8>) -> Self {
+        buf.clear();
+        Self { data: buf, len: 0 }
     }
 
     /// The number of written bits.
@@ -315,11 +319,14 @@ impl BitBufferBuilder {
         if n == 0 {
             return write(&mut [], 0);
         }
+
         let start = self.len;
         let end = start
             .checked_add(n)
             .ok_or_else(|| IrError::count("bitmap append", n, usize::MAX - start))?;
+
         self.try_ensure(end)?;
+
         let at = start / 8;
         let lead = start % 8;
         let prefix = self.data[at] & low_bits(lead as u32) as u8;
@@ -328,6 +335,7 @@ impl BitBufferBuilder {
             start,
             prefix,
         };
+
         let result = write(&mut guard.builder.data[at..bytes_for_bits(end)], lead);
         if result.is_ok() {
             guard.builder.len = end;
@@ -479,9 +487,8 @@ impl BitBufferBuilder {
         self.truncate(0);
     }
 
-    /// The written bytes and the number of written bits, as an owned `Vec`
-    /// with no headroom in its length, for
-    /// `arrow_buffer::Buffer::from_vec`.
+    /// Returns the written bytes and bit count as an owned `Vec` trimmed to the
+    /// exact packed byte length, with no trailing headroom.
     #[must_use]
     pub fn finish(mut self) -> (Vec<u8>, usize) {
         let len = self.len;
@@ -505,12 +512,12 @@ impl BitBufferBuilder {
         }
     }
 
-    /// Finishes the bitmap and converts it into a verified [`crate::validity::Validity`],
+    /// Finishes the bitmap and converts it into a [`crate::validity::Validity`],
     /// returning `None` when every bit is set.
     #[must_use]
     pub fn finish_validity(self) -> Option<crate::validity::Validity> {
         let (bits, len) = self.finish();
-        crate::validity::Validity::new(crate::buffer::RawBuf::from_vec(bits), 0, len)
+        crate::validity::Validity::try_new(crate::buffer::RawBuf::from_vec(bits), 0, len)
             .expect("finished bitmap length matches buffer capacity")
     }
 
@@ -634,11 +641,11 @@ mod tests {
 
     #[test]
     fn bitmap_checks_window_and_known_count() {
-        assert!(Bitmap::new(IrBuf::from_vec(vec![0]), 7, 2).is_err());
-        assert!(Bitmap::new(IrBuf::from_vec(vec![0]), usize::MAX, 2).is_err());
-        assert!(Bitmap::new_trusted(IrBuf::from_vec(vec![0]), 0, 8, 9).is_err());
-        assert!(Bitmap::new_trusted(IrBuf::from_vec(vec![0]), 7, 2, 1).is_err());
-        let bitmap = Bitmap::new(IrBuf::from_vec(vec![0xff]), 8, 0).unwrap();
+        assert!(Bitmap::try_new(IrBuf::from_vec(vec![0]), 7, 2).is_err());
+        assert!(Bitmap::try_new(IrBuf::from_vec(vec![0]), usize::MAX, 2).is_err());
+        assert!(Bitmap::with_valid(IrBuf::from_vec(vec![0]), 0, 8, 9).is_err());
+        assert!(Bitmap::with_valid(IrBuf::from_vec(vec![0]), 7, 2, 1).is_err());
+        let bitmap = Bitmap::try_new(IrBuf::from_vec(vec![0xff]), 8, 0).unwrap();
         assert!(bitmap.is_empty());
         assert_eq!(bitmap.count_set(), 0);
     }
@@ -647,7 +654,7 @@ mod tests {
     fn bitmap_slices_keep_backing_and_drop_stale_counts() {
         let bits = vec![0xff, 0x15];
         let ptr = bits.as_ptr();
-        let bitmap = Bitmap::new_trusted(IrBuf::from_vec(bits), 6, 7, 5).unwrap();
+        let bitmap = Bitmap::with_valid(IrBuf::from_vec(bits), 6, 7, 5).unwrap();
         let whole = bitmap.slice(0, 7).unwrap();
         assert_eq!(whole.mask().known_valid_count(), Some(5));
         let slice = whole.slice(3, 4).unwrap();
@@ -661,7 +668,7 @@ mod tests {
         );
         assert_eq!(slice.count_set(), 2);
         assert!(
-            Bitmap::new(IrBuf::from_vec(vec![0xff]), 0, 4)
+            Bitmap::try_new(IrBuf::from_vec(vec![0xff]), 0, 4)
                 .unwrap()
                 .slice(3, 2)
                 .is_err()
@@ -673,9 +680,9 @@ mod tests {
 
     #[test]
     fn explicit_validity_conversion_preserves_window_and_count() {
-        let bitmap = Bitmap::new_trusted(IrBuf::from_vec(vec![0x0a]), 1, 4, 2).unwrap();
+        let bitmap = Bitmap::with_valid(IrBuf::from_vec(vec![0x0a]), 1, 4, 2).unwrap();
         let ptr = bitmap.mask().bytes().as_ptr();
-        let nulls = crate::IrNulls::from_valid_bits(bitmap);
+        let nulls = crate::Validity::from_bitmap(bitmap).unwrap();
         let mask = nulls.mask();
         assert_eq!(mask.bytes().as_ptr(), ptr);
         assert_eq!(mask.offset(), 1);

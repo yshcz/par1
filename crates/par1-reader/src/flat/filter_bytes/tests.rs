@@ -275,7 +275,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
     use par1_compress::{Compressor, Decompressor};
     use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
     use par1_format::types::{Compression, CompressionCodec};
-    use par1_ir::column::IrData;
+    use par1_ir::IrData;
 
     let build_chunk = |raw: &[u8], rows: usize, codec: Compression, corrupt_tail: bool| -> Bytes {
         let mut compressed = Vec::new();
@@ -311,11 +311,12 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
     };
 
     let extract_strings = |col: &IrColumn| -> Vec<String> {
-        let IrData::View { views, buffers } = col.data() else {
-            panic!("expected View");
+        let (views, buffers) = match col.data() {
+            IrData::BinaryView(leaf) => (leaf.as_slice(), leaf.buffers()),
+            IrData::Utf8View(leaf) => (leaf.as_slice(), leaf.buffers()),
+            _ => panic!("expected View"),
         };
         views
-            .as_slice()
             .iter()
             .map(|&v| {
                 let len = v as u32 as usize;
@@ -325,7 +326,8 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
                 } else {
                     let bi = (v >> 64) as u32 as usize;
                     let off = (v >> 96) as u32 as usize;
-                    std::str::from_utf8(&buffers[bi].bytes()[off..off + len])
+                    let raw = buffers[bi].as_bytes();
+                    std::str::from_utf8(&raw[off..off + len])
                         .unwrap()
                         .to_string()
                 }
@@ -400,10 +402,12 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
                 .unwrap();
             all_mask.extend(bits(&m));
             let col = col.unwrap();
-            let IrData::View { buffers, .. } = col.data() else {
-                panic!("expected View");
+            let buffers = match col.data() {
+                IrData::BinaryView(leaf) => leaf.buffers(),
+                IrData::Utf8View(leaf) => leaf.buffers(),
+                _ => panic!("expected View"),
             };
-            let pinned: usize = buffers.iter().map(|b| b.bytes().len()).sum();
+            let pinned: usize = buffers.iter().map(|b| b.len()).sum();
             assert!(pinned < url_raw.len() / 4, "{codec:?} pinned {pinned}");
             all_strings.extend(extract_strings(&col));
         }
@@ -562,10 +566,10 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         assert_eq!(m0.count_set() + m1.count_set(), rows);
         let c0 = c0.unwrap();
         let c1 = c1.unwrap();
-        let (IrData::View { buffers: b0, .. }, IrData::View { buffers: b1, .. }) =
-            (c0.data(), c1.data())
-        else {
-            panic!("expected View columns");
+        let (b0, b1) = match (c0.data(), c1.data()) {
+            (IrData::Utf8View(l0), IrData::Utf8View(l1)) => (l0.buffers(), l1.buffers()),
+            (IrData::BinaryView(l0), IrData::BinaryView(l1)) => (l0.buffers(), l1.buffers()),
+            _ => panic!("expected View columns"),
         };
         assert_eq!(
             b0.len(),
@@ -578,12 +582,12 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             "{codec:?} batch 1 must keep 1 zero-copy buffer"
         );
         assert_eq!(
-            b0[0].bytes().as_ptr(),
-            b1[0].bytes().as_ptr(),
+            b0[0].as_bytes().as_ptr(),
+            b1[0].as_bytes().as_ptr(),
             "{codec:?} dense URL <> '' batches must share one zero-copy PageBuffer"
         );
-        assert_eq!(b0[0].bytes().len(), url_raw.len());
-        assert_eq!(b1[0].bytes().len(), url_raw.len());
+        assert_eq!(b0[0].len(), url_raw.len());
+        assert_eq!(b1[0].len(), url_raw.len());
         let mut got_urls = extract_strings(&c0);
         got_urls.extend(extract_strings(&c1));
         assert_eq!(got_urls, urls, "{codec:?} URL <> '' zero-copy");
@@ -621,7 +625,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
     };
     use par1_format::types::{Compression, CompressionCodec};
-    use par1_ir::column::IrData;
+    use par1_ir::IrData;
 
     fn encode_v2_rle_def(valid: &[bool]) -> Vec<u8> {
         let mut body = Vec::new();
@@ -663,12 +667,13 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
     }
 
     fn extract_opt_strings(col: &IrColumn) -> Vec<Option<String>> {
-        let IrData::View { views, buffers } = col.data() else {
-            panic!("expected View");
+        let (views, buffers) = match col.data() {
+            IrData::BinaryView(leaf) => (leaf.as_slice(), leaf.buffers()),
+            IrData::Utf8View(leaf) => (leaf.as_slice(), leaf.buffers()),
+            _ => panic!("expected View"),
         };
-        let mask = col.nulls().map(|n| n.mask());
+        let mask = col.mask();
         views
-            .as_slice()
             .iter()
             .enumerate()
             .map(|(i, &v)| {
@@ -682,8 +687,9 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                 } else {
                     let bi = (v >> 64) as u32 as usize;
                     let off = (v >> 96) as u32 as usize;
+                    let raw = buffers[bi].as_bytes();
                     Some(
-                        std::str::from_utf8(&buffers[bi].bytes()[off..off + len])
+                        std::str::from_utf8(&raw[off..off + len])
                             .unwrap()
                             .to_string(),
                     )
@@ -1035,10 +1041,12 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         .unwrap();
     assert_eq!(m.count_set(), 2);
     let col = col.unwrap();
-    let IrData::View { buffers, .. } = col.data() else {
-        panic!("expected View");
+    let buffers = match col.data() {
+        IrData::BinaryView(leaf) => leaf.buffers(),
+        IrData::Utf8View(leaf) => leaf.buffers(),
+        _ => panic!("expected View"),
     };
-    let pinned: usize = buffers.iter().map(|b| b.bytes().len()).sum();
+    let pinned: usize = buffers.iter().map(|b| b.len()).sum();
     assert!(
         pinned < 1024,
         "sparse adaptive selection pinned {pinned} bytes of {}B page",
@@ -1051,7 +1059,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     use par1_compress::{Compressor, Decompressor};
     use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
     use par1_format::types::{Compression, CompressionCodec};
-    use par1_ir::column::IrData;
+    use par1_ir::IrData;
 
     fn v1_chunk(raw: &[u8], rows: usize, codec: Option<Compression>) -> Bytes {
         let body = if let Some(c) = codec {
@@ -1085,11 +1093,13 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     }
 
     fn single_buf(col: &IrColumn) -> (*const u8, usize) {
-        let IrData::View { buffers, .. } = col.data() else {
-            panic!("expected View column");
+        let buffers = match col.data() {
+            IrData::BinaryView(leaf) => leaf.buffers(),
+            IrData::Utf8View(leaf) => leaf.buffers(),
+            _ => panic!("expected View column"),
         };
         assert_eq!(buffers.len(), 1, "expected 1 backing buffer");
-        (buffers[0].bytes().as_ptr(), buffers[0].bytes().len())
+        (buffers[0].as_bytes().as_ptr(), buffers[0].len())
     }
 
     let not_empty = BytesPred::NotEq(Bytes::new());

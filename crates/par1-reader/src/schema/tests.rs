@@ -10,7 +10,7 @@ fn primitive_defaults_and_dictionary_value_predicate() {
         .unwrap();
     assert_eq!(default_primitive_type(&binary), IrType::Binary);
     assert!(is_dictionary_value(&IrType::Utf8));
-    assert!(!is_dictionary_value(&IrType::Struct(Vec::new())));
+    assert!(!is_dictionary_value(&IrType::Struct(Box::new([]))));
 }
 
 #[test]

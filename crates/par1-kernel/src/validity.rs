@@ -28,11 +28,13 @@ pub fn compact_into<T: Copy, O: Copy>(
             let valid = mask.valid_count();
             out.reserve(valid);
             let dst = out.spare_capacity_mut().as_mut_ptr().cast::<O>();
-            // SAFETY: the reserve makes `dst` writable for the `valid` set bits
-            // of `chunks`
+            // SAFETY: `chunks` covers `values`, and the reserve makes `dst`
+            // writable for `valid` slots; `compact` panics if `valid` is smaller
+            // than the set-bit count, and the assertion below catches the
+            // reverse before `set_len`.
             let written = unsafe { compact::<T, O, false>(&chunks, valid, values, dst, map) };
-            debug_assert_eq!(written, valid);
-            // SAFETY: `compact` initialized the `valid` values after the length
+            assert_eq!(written, valid, "valid count larger than set bits");
+            // SAFETY: `compact` initialized the `valid` values after the length.
             unsafe { out.set_len(out.len() + valid) };
         }
         None => {
@@ -760,7 +762,7 @@ pub(crate) mod tests {
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<[u8; N]> = (0..n).map(|_| rng.random()).collect();
             let bits = bitmap(&valid);
-            let nulls = Mask::new(bits.as_slice(), 0, n).unwrap();
+            let nulls = Mask::try_new(bits.as_slice(), 0, n).unwrap();
             let offset = match rng.random_bool(0.5) {
                 true => shift.min(n),
                 false => rng.random_range(0..=n),
@@ -803,7 +805,7 @@ pub(crate) mod tests {
     fn compaction_converts() {
         let values: Vec<i64> = (0..200).collect();
         let bits = bitmap(&(0..200).map(|i| i % 3 != 0).collect::<Vec<_>>());
-        let nulls = Mask::new(bits.as_slice(), 0, 200).unwrap();
+        let nulls = Mask::try_new(bits.as_slice(), 0, 200).unwrap();
         let expected: Vec<i32> = (1i32..150).filter(|i| i % 3 != 0).collect();
 
         let mut got = Vec::new();

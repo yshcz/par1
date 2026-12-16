@@ -73,7 +73,7 @@ pub fn arrow_to_parquet_schema(
 /// Rejects map keys that are nullable once dictionary and run-end encoding
 /// are looked through, and map entries that are not a struct of two fields,
 /// anywhere in `data_type`.
-fn validate_map_key_type(data_type: &DataType) -> Result<()> {
+pub(crate) fn validate_map_key_type(data_type: &DataType) -> Result<()> {
     match data_type {
         DataType::Map(entries, _) => {
             let DataType::Struct(fields) = entries.data_type() else {

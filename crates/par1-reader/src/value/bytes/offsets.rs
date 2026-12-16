@@ -3,7 +3,8 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::column::{IrBuf, IrColumn, IrData, IrNulls, Offsets as IrOffsets};
+use par1_ir::buffer::{BufPool, MutRawBuf, RawBuf};
+use par1_ir::{IrColumn, Validity};
 use par1_kernel::dict::gather::{OffsetDictionary, decode_dict_bytes};
 use par1_kernel::plain::decode_bytes::decode_offsets;
 use par1_kernel::rle::HybridDecoder;
@@ -23,21 +24,10 @@ use crate::value::{
     ValueDecoder, Values, indices, reserve, rest, select_dict_indices,
 };
 
-pub(crate) trait ByteOffset: par1_ir::Offset {
-    fn storage(offsets: Vec<Self>) -> IrOffsets;
-}
+pub(crate) trait ByteOffset: par1_ir::Offset + par1_ir::column::Scalar {}
 
-impl ByteOffset for i32 {
-    fn storage(offsets: Vec<Self>) -> IrOffsets {
-        IrOffsets::I32(IrBuf::from_vec(offsets))
-    }
-}
-
-impl ByteOffset for i64 {
-    fn storage(offsets: Vec<Self>) -> IrOffsets {
-        IrOffsets::I64(IrBuf::from_vec(offsets))
-    }
-}
+impl ByteOffset for i32 {}
+impl ByteOffset for i64 {}
 
 /// Largest offset `O` can represent.
 #[inline]
@@ -55,6 +45,7 @@ pub(crate) struct Offsets<O: ByteOffset> {
     utf8: bool,
     /// The most bytes of values in a batch, besides the limit of `O`.
     pub(super) max_bytes: usize,
+    pooled: bool,
 }
 
 impl<O: ByteOffset> Offsets<O> {
@@ -70,6 +61,7 @@ impl<O: ByteOffset> Offsets<O> {
             values: Vec::new(),
             utf8,
             max_bytes,
+            pooled: false,
         }
     }
 
@@ -285,15 +277,68 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         skip_values(values, n)
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
-        let offsets = fit(std::mem::replace(&mut self.offsets, vec![O::ZERO]));
-        let values = fit(std::mem::take(&mut self.values));
-        debug_assert_eq!(offsets.len(), len + 1);
-        let data = IrData::Binary {
-            offsets: O::storage(offsets),
-            values: IrBuf::from_vec(values),
+    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        self.pooled = true;
+        if self.offsets.len() == 1
+            && let Some(spare) = pool.take(base_slot)
+        {
+            match spare.into_cleared_vec::<O>() {
+                Ok(mut vec) => {
+                    vec.push(O::ZERO);
+                    self.offsets = vec;
+                }
+                Err(spare) => {
+                    let _ = pool.put(base_slot, spare);
+                }
+            }
+        }
+        if self.values.is_empty() && self.values.capacity() == 0 {
+            let values = pool.take_vec::<u8>(base_slot + 1);
+            if values.capacity() > 0 {
+                self.values = values;
+            }
+        }
+    }
+
+    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        self.pooled = false;
+        if self.offsets.len() == 1
+            && self.offsets.capacity() > 4
+            && let Some(spare) =
+                MutRawBuf::from_vec(std::mem::replace(&mut self.offsets, vec![O::ZERO]))
+        {
+            pool.put(base_slot, spare);
+        }
+        if self.values.is_empty()
+            && let Some(spare) = MutRawBuf::from_vec(std::mem::take(&mut self.values))
+        {
+            pool.put(base_slot + 1, spare);
+        }
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
+        let pooled = std::mem::replace(&mut self.pooled, false);
+        let raw_offsets = std::mem::replace(&mut self.offsets, vec![O::ZERO]);
+        let raw_values = std::mem::take(&mut self.values);
+        let offsets = if pooled {
+            raw_offsets
+        } else {
+            fit(raw_offsets)
         };
-        Ok(IrColumn::new(data, 0, len, nulls)?)
+        let values = if pooled { raw_values } else { fit(raw_values) };
+        debug_assert_eq!(offsets.len(), len + 1);
+        // SAFETY: the offset decoder appends monotonically non-decreasing offsets
+        // starting from zero and bounded by `values.len()`; when `self.utf8`,
+        // every value was already validated and split on UTF-8 boundaries.
+        unsafe {
+            crate::gather::build_bytes_column(
+                self.utf8,
+                offsets,
+                RawBuf::from_vec(values),
+                len,
+                nulls,
+            )
+        }
     }
 
     fn dictionary_indices_mut<'a, 'b>(

@@ -2,9 +2,8 @@
 
 use std::{io, sync::Arc};
 
-use crate::arrow_to_ir::hint_schema_from_arrow;
 use crate::convert::{field_to_arrow, schema_to_arrow};
-use crate::schema::{ARROW_SCHEMA_META_KEY, decode_arrow_schema};
+use crate::schema::read::embedded_hint_schema;
 use crate::schema_from_arrow;
 use arrow_schema::{FieldRef, SchemaRef, TimeUnit};
 use bytes::Bytes;
@@ -321,20 +320,15 @@ impl PreparedMetadata {
         native: par1_reader::PreparedMetadata,
         use_embedded_arrow_schema: bool,
     ) -> Result<Self> {
-        let native = if use_embedded_arrow_schema {
-            let embedded = native
-                .parquet_metadata()
-                .file_metadata()
-                .key_value_metadata()
-                .unwrap_or_default()
-                .iter()
-                .rfind(|kv| kv.key() == ARROW_SCHEMA_META_KEY && kv.value().is_some())
-                .and_then(par1_format::metadata::KeyValue::value)
-                .and_then(|value| decode_arrow_schema(value).ok());
-            match embedded.and_then(|schema| hint_schema_from_arrow(&schema).ok()) {
-                Some(hint) => native.with_hint_schema(&hint)?,
-                None => native,
-            }
+        let native = if use_embedded_arrow_schema
+            && let Some(hint) = embedded_hint_schema(
+                native
+                    .parquet_metadata()
+                    .file_metadata()
+                    .key_value_metadata()
+                    .unwrap_or_default(),
+            ) {
+            native.with_hint_schema(&hint)?
         } else {
             native
         };

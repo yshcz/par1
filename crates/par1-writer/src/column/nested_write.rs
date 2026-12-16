@@ -17,7 +17,7 @@ use par1_format::schema::ColumnDescriptor;
 
 use crate::leaf::LeafColumnData;
 
-use par1_ir::levels::Levels;
+use crate::levels::Levels;
 use par1_kernel::levels::{PageBudget, Planned, level_bit_width, plan, skip_rows};
 
 use super::values::{Decision, Step, page_row_limit};

@@ -92,7 +92,7 @@ impl FlbaInput {
     /// if this writer cannot store it there.
     pub(crate) fn of(data_type: &IrType, width: usize) -> Option<Self> {
         let (append_fn, plain_slack): (FlbaAppendFn, usize) = match data_type {
-            IrType::FixedSizeBinary(w) if usize::try_from(*w).ok() == Some(width) => {
+            IrType::FixedSizeBinary(w) if *w as usize == width => {
                 return Some(Self {
                     append_fn: append_fsb,
                     width,

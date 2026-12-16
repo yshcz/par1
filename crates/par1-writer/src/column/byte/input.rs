@@ -9,7 +9,7 @@ use par1_ir::column::Scalar;
 use par1_ir::schema::IrType;
 
 use super::super::bloom::ChunkHashes;
-use super::super::dict_input::{KeyedInput, Remap};
+use super::super::dict_input::{KeyedLeafView, Remap};
 pub(crate) use super::super::dictionary::Limits;
 use crate::column::mask_window;
 use par1_kernel::dict::ByteDictionary;
@@ -713,13 +713,13 @@ impl<'a> PlainByteSource<'a, '_> {
 /// the entries of `values` that its keys refer to.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Keyed<'data, 'table> {
-    array: KeyedInput<'data>,
+    array: KeyedLeafView<'data>,
     keys: &'data [u32],
     values: PlainByteSource<'data, 'table>,
 }
 
 impl<'data, 'table> Keyed<'data, 'table> {
-    pub(crate) fn new(array: KeyedInput<'data>, values: PlainByteSource<'data, 'table>) -> Self {
+    pub(crate) fn new(array: KeyedLeafView<'data>, values: PlainByteSource<'data, 'table>) -> Self {
         Self {
             array,
             keys: array.keys,

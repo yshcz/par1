@@ -7,7 +7,7 @@ use std::path::Path;
 
 use bytes::Bytes;
 use par1_format::errors::Result;
-use par1_row::{ParquetRead, ParquetSchema, RowBatchReader, iter_batch};
+use par1_row::{ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, iter_batch};
 
 use crate::{
     AsyncParquetReader, AsyncReadAt, DecodeMetrics, OpenOptions, ParquetReader, PreparedMetadata,
@@ -51,6 +51,39 @@ pub fn read_file<T: for<'a> ParquetRead<'a>>(path: impl AsRef<Path>) -> Result<V
 /// projecting only `T`'s fields.
 pub fn read_from_bytes<T: for<'a> ParquetRead<'a>>(bytes: impl Into<Bytes>) -> Result<Vec<T>> {
     RowReader::<T, Bytes>::open(bytes.into())?.collect()
+}
+
+/// Streams every row from `source` into `f`, automatically projecting `T`'s
+/// fields and reusing decoded batch buffers across iterations via
+/// [`ParquetReader::next_batch_into`].
+///
+/// Works for both owned structs and zero-copy borrowed `#[derive(ParquetRead)]`
+/// views (`for_each_row::<RowView<'_>, _, _>(...)`). Each batch stays alive
+/// only across its callback invocations so the borrow checker forbids borrowed
+/// fields from outliving recycled buffers.
+pub fn for_each_row<T, R, F>(
+    source: R,
+    open_options: OpenOptions,
+    read_options: ReadOptions,
+    mut f: F,
+) -> Result<()>
+where
+    T: ParquetRowView,
+    R: ReadAt,
+    F: for<'a> FnMut(T::View<'a>) -> Result<()>,
+{
+    let mut reader = open_batches::<T, R>(source, open_options, read_options)?;
+    let mut slot = None;
+    while reader.next_batch_into(&mut slot)? {
+        let batch = slot.as_ref().expect("next_batch_into populated batch slot");
+        if batch.is_empty() {
+            continue;
+        }
+        for row in iter_batch::<T::View<'_>>(batch)? {
+            f(row?)?;
+        }
+    }
+    Ok(())
 }
 
 /// Opens `source` as a [`ParquetReader`] pre-projected for `T` (useful when
@@ -165,20 +198,25 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
     }
 
     fn refill(&mut self) -> Result<bool> {
+        let mut slot = None;
         loop {
-            let Some(batch) = self.reader.next() else {
+            if !self.reader.next_batch_into(&mut slot)? {
                 return Ok(false);
-            };
-            let batch = batch?;
+            }
+            let batch = slot.take().expect("next_batch_into populated batch slot");
             if batch.is_empty() {
+                self.reader.recycle_batch(batch);
                 continue;
             }
-            let bound = T::bind_batch(&batch)?;
-            let len = bound.len();
-            self.buffered.reserve(len);
-            for i in 0..len {
-                self.buffered.push_back(bound.read_row(i)?);
+            {
+                let bound = T::bind_batch(&batch)?;
+                let len = bound.len();
+                self.buffered.reserve(len);
+                for i in 0..len {
+                    self.buffered.push_back(bound.read_row(i)?);
+                }
             }
+            self.reader.recycle_batch(batch);
             return Ok(true);
         }
     }
@@ -276,10 +314,11 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
         if self.done {
             return Ok(None);
         }
+        let mut slot = None;
         loop {
-            let batch = match self.reader.next_batch().await {
-                Ok(Some(batch)) => batch,
-                Ok(None) => {
+            match self.reader.next_batch_into(&mut slot).await {
+                Ok(true) => {}
+                Ok(false) => {
                     self.done = true;
                     return Ok(None);
                 }
@@ -287,19 +326,24 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
                     self.done = true;
                     return Err(err);
                 }
-            };
+            }
+            let batch = slot.take().expect("next_batch_into populated batch slot");
             if batch.is_empty() {
+                self.reader.recycle_batch(batch);
                 continue;
             }
-            let rows = iter_batch::<T>(&batch);
-            match rows.and_then(|iter| {
+            let filled = iter_batch::<T>(&batch).and_then(|iter| {
                 self.buffered.reserve(iter.len());
                 for item in iter {
                     self.buffered.push_back(item?);
                 }
                 Ok(())
-            }) {
-                Ok(()) => return Ok(self.buffered.pop_front()),
+            });
+            match filled {
+                Ok(()) => {
+                    self.reader.recycle_batch(batch);
+                    return Ok(self.buffered.pop_front());
+                }
                 Err(err) => {
                     self.done = true;
                     return Err(err);

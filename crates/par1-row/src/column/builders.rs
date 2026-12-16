@@ -12,9 +12,9 @@ use std::hash::BuildHasher;
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrBuf, IrData, Offsets, Scalar};
+use par1_ir::column::IrBuf;
 use par1_ir::schema::{IrField, IrType};
-use par1_ir::{IrColumn, IrNulls};
+use par1_ir::{BinaryValues, IrColumn, IrMap, Offsets, RawBuf, Utf8Values, Validity};
 
 use crate::{
     ColumnBuilder, ParquetListElement, ParquetType, ParquetValueWrite, assert_non_null_map_key,
@@ -38,7 +38,7 @@ impl<T> Default for PrimitiveBuilder<T> {
 }
 
 macro_rules! impl_primitive {
-    ($($ty:ty => ($data_type:expr, $variant:ident, $list_elem:tt)),+ $(,)?) => {$(
+    ($($ty:ty => ($data_type:expr, $list_elem:tt)),+ $(,)?) => {$(
         impl ParquetType for $ty {
             fn data_type() -> IrType {
                 $data_type
@@ -72,12 +72,7 @@ macro_rules! impl_primitive {
             fn finish(&mut self) -> Result<IrColumn> {
                 let values = std::mem::take(&mut self.values);
                 let len = values.len();
-                Ok(IrColumn::new(
-                    IrData::$variant(IrBuf::from_vec(values)),
-                    0,
-                    len,
-                    None,
-                )?)
+                Ok(IrColumn::from_typed(&$data_type, IrBuf::from_vec(values), 0, len, None)?)
             }
         }
 
@@ -95,21 +90,18 @@ macro_rules! impl_list_elem {
 }
 
 impl_primitive!(
-    i8   => (IrType::Int8, Int8, yes),
-    i16  => (IrType::Int16, Int16, yes),
-    i32  => (IrType::Int32, Int32, yes),
-    i64  => (IrType::Int64, Int64, yes),
-    u8   => (IrType::UInt8, UInt8, no),
-    u16  => (IrType::UInt16, UInt16, yes),
-    u32  => (IrType::UInt32, UInt32, yes),
-    u64  => (IrType::UInt64, UInt64, yes),
-    f32  => (IrType::Float32, Float32, yes),
-    f64  => (IrType::Float64, Float64, yes),
-    i128 => (IrType::Decimal128(38, 0), Int128, yes),
+    i8   => (IrType::Int8, yes),
+    i16  => (IrType::Int16, yes),
+    i32  => (IrType::Int32, yes),
+    i64  => (IrType::Int64, yes),
+    u8   => (IrType::UInt8, no),
+    u16  => (IrType::UInt16, yes),
+    u32  => (IrType::UInt32, yes),
+    u64  => (IrType::UInt64, yes),
+    f32  => (IrType::Float32, yes),
+    f64  => (IrType::Float64, yes),
+    i128 => (IrType::Decimal128(38, 0), yes),
 );
-
-/// Keep `Scalar` imported to guarantee alignment with `par1_ir` scalar layouts.
-const _: fn(&[i64]) -> &[u8] = Scalar::as_bytes;
 
 /// Builder for packed LSB-first boolean values.
 #[derive(Debug, Default)]
@@ -151,7 +143,7 @@ impl ColumnBuilder<bool> for BoolBuilder {
         let len = self.bits.len();
         let bitmap = std::mem::take(&mut self.bits).finish_bitmap();
         let (bits, offset, _) = bitmap.into_parts();
-        Ok(IrColumn::new(IrData::Boolean(bits), offset, len, None)?)
+        Ok(IrColumn::from_bool(bits.into_raw(), offset, len, None)?)
     }
 }
 
@@ -199,15 +191,13 @@ impl StrBuilder {
         let len = self.offsets.len().saturating_sub(1);
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
         let values = std::mem::take(&mut self.values);
-        Ok(IrColumn::new(
-            IrData::Binary {
-                offsets: Offsets::I32(IrBuf::from_vec(offsets)),
-                values: IrBuf::from_vec(values),
-            },
-            0,
-            len,
-            None,
-        )?)
+        // SAFETY: `offsets` begins with `0` and appends only monotonically
+        // non-decreasing `i32` end positions after appending valid `&str` UTF-8 bytes.
+        let offsets = unsafe { Offsets::new_unchecked(IrBuf::from_vec(offsets), 0, len) };
+        // SAFETY: every appended slice came from Rust `&str`, so `values` is valid
+        // UTF-8 and every offset lies on a UTF-8 character boundary.
+        let leaf = unsafe { Utf8Values::new_unchecked(offsets, RawBuf::from_vec(values)) };
+        Ok(IrColumn::from_utf8(leaf, None)?)
     }
 }
 
@@ -325,15 +315,12 @@ impl BytesBuilder {
         let len = self.offsets.len().saturating_sub(1);
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
         let values = std::mem::take(&mut self.values);
-        Ok(IrColumn::new(
-            IrData::Binary {
-                offsets: Offsets::I32(IrBuf::from_vec(offsets)),
-                values: IrBuf::from_vec(values),
-            },
-            0,
-            len,
-            None,
-        )?)
+        // SAFETY: `offsets` begins with `0` and appends only monotonically
+        // non-decreasing `i32` end positions bounded by `values.len()`.
+        let offsets = unsafe { Offsets::new_unchecked(IrBuf::from_vec(offsets), 0, len) };
+        // SAFETY: the final offset equals `values.len()`.
+        let leaf = unsafe { BinaryValues::new_unchecked(offsets, RawBuf::from_vec(values)) };
+        Ok(IrColumn::from_binary(leaf, None)?)
     }
 }
 
@@ -457,7 +444,7 @@ pub struct FixedBytesBuilder<const N: usize> {
 
 impl<const N: usize> ParquetType for [u8; N] {
     fn data_type() -> IrType {
-        let width = i32::try_from(N).expect("fixed-size binary width exceeds i32::MAX");
+        let width = u32::try_from(N).expect("fixed-size binary width exceeds u32::MAX");
         IrType::FixedSizeBinary(width)
     }
 }
@@ -490,11 +477,12 @@ impl<const N: usize> ColumnBuilder<[u8; N]> for FixedBytesBuilder<N> {
     fn finish(&mut self) -> Result<IrColumn> {
         let len = std::mem::take(&mut self.len);
         let values = std::mem::take(&mut self.values);
-        Ok(IrColumn::new(
-            IrData::FixedSizeBinary {
-                width: N,
-                values: IrBuf::from_vec(values),
-            },
+        let width = u32::try_from(N).map_err(|_| {
+            ParquetError::invalid_input(format!("fixed-size binary width {N} exceeds u32::MAX"))
+        })?;
+        Ok(IrColumn::from_fixed(
+            &IrType::FixedSizeBinary(width),
+            RawBuf::from_vec(values),
             0,
             len,
             None,
@@ -582,27 +570,16 @@ where
         if null_count == 0 {
             return Ok(inner);
         }
-        let (data, offset, len, inner_nulls) = inner.into_parts();
-        let nulls = match inner_nulls {
-            None => {
-                let (bits, bit_offset, bit_len) = bitmap.into_parts();
-                IrNulls::new(bits, bit_offset, bit_len, Some(null_count))?
-            }
-            Some(existing) => {
-                let outer_mask = bitmap.mask();
-                let inner_mask = existing.mask();
-                let mut combined = BitBufferBuilder::new(len);
-                let mut total_nulls = 0;
-                for i in 0..len {
-                    let is_valid = outer_mask.is_valid(i) && inner_mask.is_valid(i);
-                    combined.append(is_valid);
-                    total_nulls += usize::from(!is_valid);
-                }
-                let (bits, bit_offset, bit_len) = combined.finish_bitmap().into_parts();
-                IrNulls::new(bits, bit_offset, bit_len, Some(total_nulls))?
-            }
+        let (bits, bit_offset, len) = bitmap.into_parts();
+        // SAFETY: `self.null_count` increments once for every `append(false)`
+        // call in `push` and `push_null_slot`, and resets together with `valid`.
+        let validity = unsafe {
+            Validity::with_null_count_unchecked(bits.into_raw(), bit_offset, len, null_count)?
         };
-        Ok(IrColumn::new(data, offset, len, Some(nulls))?)
+        Ok(match validity {
+            Some(v) => inner.and_validity(v)?,
+            None => inner,
+        })
     }
 }
 
@@ -671,16 +648,8 @@ where
         let len = self.offsets.len().saturating_sub(1);
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
         let child = self.child.finish()?;
-        Ok(IrColumn::new(
-            IrData::List {
-                offsets: Offsets::I32(IrBuf::from_vec(offsets)),
-                sizes: None,
-                child: Box::new(child),
-            },
-            0,
-            len,
-            None,
-        )?)
+        let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
+        Ok(IrColumn::from_list(offsets, child, None)?)
     }
 }
 
@@ -733,16 +702,8 @@ where
         let len = self.offsets.len().saturating_sub(1);
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
         let child = self.child.finish()?;
-        Ok(IrColumn::new(
-            IrData::List {
-                offsets: Offsets::I32(IrBuf::from_vec(offsets)),
-                sizes: None,
-                child: Box::new(child),
-            },
-            0,
-            len,
-            None,
-        )?)
+        let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
+        Ok(IrColumn::from_list(offsets, child, None)?)
     }
 }
 
@@ -770,15 +731,12 @@ impl<KB: Default, VB: Default> Default for MapBuilder<KB, VB> {
 
 fn map_data_type<K: ParquetType, V: ParquetType>(keys_sorted: bool) -> IrType {
     const { assert_non_null_map_key::<K>() };
-    let entries = IrField::new(
+    IrType::Map(Box::new(IrMap::new(
         "key_value",
-        IrType::Struct(vec![
-            IrField::new("key", K::data_type(), false),
-            IrField::new("value", V::data_type(), V::NULLABLE),
-        ]),
-        false,
-    );
-    IrType::Map(Box::new(entries), keys_sorted)
+        IrField::new("key", K::data_type(), false),
+        IrField::new("value", V::data_type(), V::NULLABLE),
+        keys_sorted,
+    )))
 }
 
 impl<KB, VB> MapBuilder<KB, VB> {
@@ -808,7 +766,7 @@ impl<KB, VB> MapBuilder<KB, VB> {
         self.offsets.push(last);
     }
 
-    fn finish_col<K, V>(&mut self) -> Result<IrColumn>
+    fn finish_col<K: ParquetType, V: ParquetType>(&mut self) -> Result<IrColumn>
     where
         KB: ColumnBuilder<K>,
         VB: ColumnBuilder<V>,
@@ -818,17 +776,9 @@ impl<KB, VB> MapBuilder<KB, VB> {
         let keys = self.keys.finish()?;
         let values = self.values.finish()?;
         let entries_len = keys.len();
-        let entries = IrColumn::new(IrData::Struct(vec![keys, values]), 0, entries_len, None)?;
-        Ok(IrColumn::new(
-            IrData::List {
-                offsets: Offsets::I32(IrBuf::from_vec(offsets)),
-                sizes: None,
-                child: Box::new(entries),
-            },
-            0,
-            len,
-            None,
-        )?)
+        let entries = IrColumn::from_struct(vec![keys, values], 0, entries_len, None)?;
+        let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
+        Ok(IrColumn::from_list(offsets, entries, None)?)
     }
 }
 
@@ -842,6 +792,8 @@ impl<K: ParquetType, V: ParquetType> ParquetListElement for BTreeMap<K, V> {}
 
 impl<K, V, KB, VB> ColumnBuilder<BTreeMap<K, V>> for MapBuilder<KB, VB>
 where
+    K: ParquetType,
+    V: ParquetType,
     KB: ColumnBuilder<K>,
     VB: ColumnBuilder<V>,
 {
@@ -880,6 +832,8 @@ impl<K: ParquetType, V: ParquetType, S> ParquetListElement for HashMap<K, V, S> 
 
 impl<K, V, S, KB, VB> ColumnBuilder<HashMap<K, V, S>> for MapBuilder<KB, VB>
 where
+    K: ParquetType,
+    V: ParquetType,
     S: BuildHasher,
     KB: ColumnBuilder<K>,
     VB: ColumnBuilder<V>,

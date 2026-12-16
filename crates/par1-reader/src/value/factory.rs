@@ -12,7 +12,8 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::ColumnChunkRef;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, PhysicalType};
-use par1_ir::column::{DayTime as IrDayTime, Int256, IrBuf, IrData, MonthDayNano};
+use par1_ir::buffer::RawBuf;
+use par1_ir::column::{DayTime as IrDayTime, Int256, IrBuf, MonthDayNano};
 use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
@@ -23,7 +24,7 @@ use super::bytes::{LossyOffsets, LossyViews, Offsets, Views};
 use super::dict::{DictFamily, KeyBuf};
 use super::fixed::{
     Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI32,
-    NarrowI64, NarrowInterval, Native, YearMonth, interval_parts, reinterpret_storage,
+    NarrowI64, NarrowInterval, Native, YearMonth, interval_parts,
 };
 use super::{DynValueDecoder, NullValues};
 
@@ -218,8 +219,12 @@ pub(crate) fn build_decoder(
     use PhysicalType as P;
 
     macro_rules! fixed {
-        ($kind:expr, $layout:ident) => {
-            Ok(Some(Box::new(Fixed::new($kind, IrData::$layout))))
+        ($kind:expr) => {
+            Ok(Some(Box::new(Fixed::new(
+                $kind,
+                target.clone(),
+                IrBuf::into_raw,
+            ))))
         };
     }
 
@@ -247,14 +252,10 @@ pub(crate) fn build_decoder(
 
     match (physical, target) {
         (_, D::Null) => Ok(None),
-        (_, D::Dictionary(key, value)) => {
+        (_, D::Dict { key, value, .. }) => {
             let what = what();
-            let Some(keys) = KeyBuf::new(key) else {
-                return Err(ParquetError::general_fmt(format_args!(
-                    "cannot read {what}: {key} is not a dictionary key type"
-                )));
-            };
-            if matches!(value.as_ref(), D::Dictionary(..)) {
+            let keys = KeyBuf::from_dict_key(*key);
+            if matches!(value.as_ref(), D::Dict { .. }) {
                 return Err(ParquetError::general_fmt(format_args!(
                     "cannot read {what}: its values are a dictionary"
                 )));
@@ -275,56 +276,42 @@ pub(crate) fn build_decoder(
         (
             P::INT32,
             D::Int32
+            | D::UInt32
             | D::Date32
             | D::Time32(TimeUnit::Second | TimeUnit::Millisecond)
             | D::Decimal32(..),
-        ) => fixed!(Native::<i32>::new(), Int32),
-        (P::INT32, D::UInt32) => Ok(Some(Box::new(Fixed::new(Native::<i32>::new(), |s| {
-            IrData::UInt32(reinterpret_storage(s))
-        })))),
-        (P::INT32, D::Int8) => Ok(Some(Box::new(Fixed::new(NarrowI32::<u8>::new(), |s| {
-            IrData::Int8(reinterpret_storage(s))
-        })))),
-        (P::INT32, D::Int16) => Ok(Some(Box::new(Fixed::new(NarrowI32::<u16>::new(), |s| {
-            IrData::Int16(reinterpret_storage(s))
-        })))),
-        (P::INT32, D::UInt8) => fixed!(NarrowI32::<u8>::new(), UInt8),
-        (P::INT32, D::UInt16) => fixed!(NarrowI32::<u16>::new(), UInt16),
+        ) => fixed!(Native::<i32>::new()),
+        (P::INT32, D::Int8 | D::UInt8) => fixed!(NarrowI32::<u8>::new()),
+        (P::INT32, D::Int16 | D::UInt16) => fixed!(NarrowI32::<u16>::new()),
         (P::INT32, D::Int64 | D::Timestamp(..) | D::Decimal64(..)) => {
-            fixed!(Cast::new(|v: i32| i64::from(v)), Int64)
+            fixed!(Cast::new(|v: i32| i64::from(v)))
         }
-        (P::INT32, D::Date64) => fixed!(Cast::new(|v: i32| i64::from(v) * 86_400_000), Int64),
-        (P::INT32, D::Decimal128(..)) => fixed!(Cast::new(|v: i32| i128::from(v)), Int128),
+        (P::INT32, D::Date64) => fixed!(Cast::new(|v: i32| i64::from(v) * 86_400_000)),
+        (P::INT32, D::Decimal128(..)) => fixed!(Cast::new(|v: i32| i128::from(v))),
         (P::INT32, D::Decimal256(..)) => {
-            fixed!(Cast::new(|v: i32| Int256::from_i128(v.into())), Int256)
+            fixed!(Cast::new(|v: i32| Int256::from_i128(v.into())))
         }
 
         (
             P::INT64,
             D::Int64
+            | D::UInt64
             | D::Date64
             | D::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
             | D::Timestamp(..)
             | D::Duration(_)
             | D::Decimal64(..),
-        ) => fixed!(Native::<i64>::new(), Int64),
-        (P::INT64, D::UInt64) => Ok(Some(Box::new(Fixed::new(Native::<i64>::new(), |s| {
-            IrData::UInt64(reinterpret_storage(s))
-        })))),
-        (P::INT64, D::Decimal32(..)) => fixed!(NarrowI64::new(what()), Int32),
-        (P::INT64, D::Decimal128(..)) => fixed!(Cast::new(|v: i64| i128::from(v)), Int128),
+        ) => fixed!(Native::<i64>::new()),
+        (P::INT64, D::Decimal32(..)) => fixed!(NarrowI64::new(what())),
+        (P::INT64, D::Decimal128(..)) => fixed!(Cast::new(|v: i64| i128::from(v))),
         (P::INT64, D::Decimal256(..)) => {
-            fixed!(Cast::new(|v: i64| Int256::from_i128(v.into())), Int256)
+            fixed!(Cast::new(|v: i64| Int256::from_i128(v.into())))
         }
 
-        (P::INT96, D::Timestamp(unit, _)) => fixed!(Int96(int96_unit(*unit)), Int64),
+        (P::INT96, D::Timestamp(unit, _)) => fixed!(Int96(int96_unit(*unit))),
 
-        (P::FLOAT, D::Float32) => Ok(Some(Box::new(Fixed::new(Native::<i32>::bss_only(), |s| {
-            IrData::Float32(reinterpret_storage(s))
-        })))),
-        (P::DOUBLE, D::Float64) => Ok(Some(Box::new(Fixed::new(Native::<i64>::bss_only(), |s| {
-            IrData::Float64(reinterpret_storage(s))
-        })))),
+        (P::FLOAT, D::Float32) => fixed!(Native::<i32>::bss_only()),
+        (P::DOUBLE, D::Float64) => fixed!(Native::<i64>::bss_only()),
 
         (P::BYTE_ARRAY, D::Utf8) => Ok(Some(match utf8 {
             Utf8Mode::Strict => Box::new(match max_batch_bytes {
@@ -375,59 +362,60 @@ pub(crate) fn build_decoder(
             .with_page_pool(page_pool),
         ))),
         (P::BYTE_ARRAY, D::Decimal32(_, _)) => {
-            fixed!(ByteDecimal::<i32>::new(what()), Int32)
+            fixed!(ByteDecimal::<i32>::new(what()))
         }
         (P::BYTE_ARRAY, D::Decimal64(_, _)) => {
-            fixed!(ByteDecimal::<i64>::new(what()), Int64)
+            fixed!(ByteDecimal::<i64>::new(what()))
         }
         (P::BYTE_ARRAY, D::Decimal128(_, _)) => {
-            fixed!(ByteDecimal::<i128>::new(what()), Int128)
+            fixed!(ByteDecimal::<i128>::new(what()))
         }
         (P::BYTE_ARRAY, D::Decimal256(_, _)) => {
-            fixed!(ByteDecimal::<Int256>::new(what()), Int256)
+            fixed!(ByteDecimal::<Int256>::new(what()))
         }
 
         (P::FIXED_LEN_BYTE_ARRAY, D::FixedSizeBinary(w))
-            if usize::try_from(*w).ok() == width().ok() =>
+            if *w as usize == width().unwrap_or(usize::MAX) =>
         {
             Ok(Some(Box::new(match max_batch_bytes {
-                Some(limit) => FixedBinary::with_max_bytes(width()?, limit),
-                None => FixedBinary::new(width()?),
+                Some(limit) => FixedBinary::with_max_bytes(width()?, target.clone(), limit),
+                None => FixedBinary::new(width()?, target.clone()),
             })))
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Uuid) if width().ok() == Some(16) => {
             Ok(Some(Box::new(match max_batch_bytes {
-                Some(limit) => FixedBinary::with_max_bytes(16, limit),
-                None => FixedBinary::new(16),
+                Some(limit) => FixedBinary::with_max_bytes(16, D::Uuid, limit),
+                None => FixedBinary::new(16, D::Uuid),
             })))
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Float16) if width()? == 2 => {
-            fixed!(Native::<u16>::new(), UInt16)
+            fixed!(Native::<u16>::new())
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal32(_, _)) => {
-            fixed!(FlbaDecimal::<i32>::new(decimal_width()?, what()), Int32)
+            fixed!(FlbaDecimal::<i32>::new(decimal_width()?, what()))
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal64(_, _)) => {
-            fixed!(FlbaDecimal::<i64>::new(decimal_width()?, what()), Int64)
+            fixed!(FlbaDecimal::<i64>::new(decimal_width()?, what()))
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal128(_, _)) => {
-            fixed!(FlbaDecimal::<i128>::new(decimal_width()?, what()), Int128)
+            fixed!(FlbaDecimal::<i128>::new(decimal_width()?, what()))
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal256(_, _)) => {
-            fixed!(FlbaDecimal::<Int256>::new(decimal_width()?, what()), Int256)
+            fixed!(FlbaDecimal::<Int256>::new(decimal_width()?, what()))
         }
         // Months, days and milliseconds, little-endian, as arrow-rs reads
         // them (as `i32`); `YearMonth` and `DayTime` fail on a value whose
         // other parts are not zero
         (P::FIXED_LEN_BYTE_ARRAY, D::Interval(unit)) if width()? == 12 => match unit {
-            IntervalUnit::YearMonth => fixed!(NarrowInterval::<YearMonth>::new(what()), Int32),
+            IntervalUnit::YearMonth => fixed!(NarrowInterval::<YearMonth>::new(what())),
             IntervalUnit::DayTime => Ok(Some(Box::new(Fixed::new(
                 NarrowInterval::<DayTime>::new(what()),
+                target.clone(),
                 |s| {
                     let Ok(v) = s.try_into_vec() else {
                         unreachable!("interval decoder never yields zero-copy storage")
                     };
-                    IrData::DayTime(IrBuf::from_vec(
+                    RawBuf::from_vec(
                         v.into_iter()
                             .map(|bits| {
                                 let u = bits.cast_unsigned();
@@ -436,8 +424,8 @@ pub(crate) fn build_decoder(
                                     milliseconds: ((u >> 32) as u32).cast_signed(),
                                 }
                             })
-                            .collect(),
-                    ))
+                            .collect::<Vec<_>>(),
+                    )
                 },
             )))),
             IntervalUnit::MonthDayNano => Ok(Some(Box::new(Fixed::new(
@@ -449,11 +437,12 @@ pub(crate) fn build_decoder(
                         | (u128::from(nanos) << 64))
                         .cast_signed()
                 }),
+                target.clone(),
                 |s| {
                     let Ok(v) = s.try_into_vec() else {
                         unreachable!("interval decoder never yields zero-copy storage")
                     };
-                    IrData::MonthDayNano(IrBuf::from_vec(
+                    RawBuf::from_vec(
                         v.into_iter()
                             .map(|bits| {
                                 let u = bits.cast_unsigned();
@@ -463,8 +452,8 @@ pub(crate) fn build_decoder(
                                     nanoseconds: ((u >> 64) as u64).cast_signed(),
                                 }
                             })
-                            .collect(),
-                    ))
+                            .collect::<Vec<_>>(),
+                    )
                 },
             )))),
         },

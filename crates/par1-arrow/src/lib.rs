@@ -141,7 +141,8 @@ pub mod writer;
 mod arrow_to_ir;
 pub use arrow_to_ir::{schema_from_arrow, schema_hint, type_from_arrow_checked};
 
-pub use par1_ir::levels::Levels;
+#[cfg(feature = "writer")]
+pub use par1_writer::levels::Levels;
 #[cfg(feature = "writer")]
 pub use writer::LeafColumn;
 

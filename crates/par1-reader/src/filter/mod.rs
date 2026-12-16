@@ -30,9 +30,7 @@ pub use par1_row::{ColFilter, ColumnPred, ColumnTarget, ScalarValue};
 
 use crate::settings::Projection;
 
-/// Opaque single-column filter hook over a native [`IrColumn`].
-///
-/// `data_type` supplies the resolved logical type not carried by raw buffers.
+/// Opaque single-column filter hook over a borrowed validated [`IrColumn`].
 pub trait ColumnFilter: Send + Sync {
     /// Runs the filter and returns one pass bit per input row.
     fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<Bitmap>;

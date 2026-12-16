@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::buffer::IrBuf;
-use par1_ir::column::{IrColumn, IrData, IrNulls};
+use par1_ir::buffer::{BufPool, IrBuf, MutRawBuf};
+use par1_ir::{BinaryViews, IrColumn, RawBuf, Utf8Views, Validity};
 use par1_kernel::dict::gather::{
     ViewDictionary, decode_dict_views, decode_dict_views_spaced, select_dict_views_dense_counted,
 };
@@ -78,7 +78,7 @@ pub(crate) struct Views {
     pub(super) built: Vec<u8>,
     pub(super) built_index: Option<u32>,
     /// Direct-packed long (`> 12B`) string arena for sparse selective scans,
-    /// sealed into `buffers[packed_index]` at batch finish (or on `u32` wrap).
+    /// moved into `buffers[packed_index]` when the batch finishes (or on `u32` wrap).
     packed: Vec<u8>,
     packed_index: Option<u32>,
     /// The most bytes of `built` in a batch.
@@ -89,6 +89,8 @@ pub(crate) struct Views {
     pub(super) pool: Option<Arc<PagePool>>,
     /// Per-batch zero-copy retention accounting reset at `finish_ir`.
     retention: ViewRetentionBudget,
+    pooled: bool,
+    pool_max_slot_bytes: usize,
 }
 
 impl Views {
@@ -114,6 +116,8 @@ impl Views {
             utf8,
             pool: None,
             retention: ViewRetentionBudget::default(),
+            pooled: false,
+            pool_max_slot_bytes: 0,
         }
     }
 
@@ -143,7 +147,8 @@ impl Views {
     }
 
     fn next_buffer(&self) -> Result<u32> {
-        u32::try_from(self.buffers.len())
+        i32::try_from(self.buffers.len())
+            .map(|idx| idx as u32)
             .map_err(|_| ParquetError::general("too many view buffers"))
     }
 
@@ -249,7 +254,8 @@ impl Views {
             return Ok(idx);
         }
         let target = need.max(est).min(u32::MAX as usize);
-        if target >= 4096
+        if self.packed.capacity() == 0
+            && target >= 4096
             && let Some(pool) = self.pool.as_ref()
             && let Some(mut vec) = pool.acquire_within(target, target.saturating_mul(4) / 3)
         {
@@ -619,6 +625,12 @@ impl Views {
             return;
         };
         let mut packed = std::mem::take(&mut self.packed);
+        if self.pooled && packed.capacity() <= self.pool_max_slot_bytes {
+            if let Some(slot) = self.buffers.get_mut(index as usize) {
+                *slot = IrBuf::from_vec(packed);
+            }
+            return;
+        }
         let len = packed.len();
         let cap = packed.capacity();
         if cap.saturating_sub(len) > len.saturating_add(KEPT_ROOM) {
@@ -1012,30 +1024,75 @@ impl ValueDecoder for Views {
         skip_values(values, n)
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
-        let views = fit(std::mem::take(&mut self.views));
+    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        self.pooled = true;
+        self.pool_max_slot_bytes = pool.max_slot_bytes();
+        if self.views.is_empty() && self.views.capacity() == 0 {
+            let views = pool.take_vec::<u128>(base_slot);
+            if views.capacity() > 0 {
+                self.views = views;
+            }
+        }
+        if self.packed.is_empty() && self.packed.capacity() == 0 {
+            let packed = pool.take_vec::<u8>(base_slot + 3);
+            if packed.capacity() > 0 {
+                self.packed = packed;
+            }
+        }
+    }
+
+    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        self.pooled = false;
+        self.pool_max_slot_bytes = 0;
+        if self.views.is_empty()
+            && let Some(spare) = MutRawBuf::from_vec(std::mem::take(&mut self.views))
+        {
+            pool.put(base_slot, spare);
+        }
+        if self.packed.is_empty()
+            && let Some(spare) = MutRawBuf::from_vec(std::mem::take(&mut self.packed))
+        {
+            pool.put(base_slot + 3, spare);
+        }
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
+        let pooled = self.pooled;
+        let raw_views = std::mem::take(&mut self.views);
+        let views = if pooled { raw_views } else { fit(raw_views) };
         self.seal_packed();
+        self.pooled = false;
+        self.pool_max_slot_bytes = 0;
         if let Some(index) = self.built_index.take() {
             let built = IrBuf::from_vec(fit(std::mem::take(&mut self.built)));
             if let Some(slot) = self.buffers.get_mut(index as usize) {
                 *slot = built;
             }
         }
-        let buffers = std::mem::take(&mut self.buffers);
+        let buffers: Box<[RawBuf]> = std::mem::take(&mut self.buffers)
+            .into_iter()
+            .map(IrBuf::into_raw)
+            .collect();
         self.keep_buffers.clear();
         self.page = None;
         self.dict_shift = None;
         self.dict_buf_count = 0;
         self.retention = ViewRetentionBudget::default();
         debug_assert_eq!(views.len(), len);
-        let data = IrData::View {
-            views: IrBuf::from_vec(views),
-            buffers,
-        };
-        Ok(IrColumn::new(data, 0, len, nulls)?)
+        let views = IrBuf::from_vec(views);
+        if self.utf8 {
+            // SAFETY: view decoder already validated prefix, bounds, and UTF-8 for
+            // every emitted descriptor (and emits zero descriptors for null rows).
+            let leaf = unsafe { Utf8Views::new_unchecked(views, buffers, 0, len) };
+            Ok(IrColumn::from_utf8_view(leaf, nulls)?)
+        } else {
+            // SAFETY: view decoder emits in-bounds view descriptors referencing `buffers`.
+            let leaf = unsafe { BinaryViews::new_unchecked(views, buffers, 0, len) };
+            Ok(IrColumn::from_binary_view(leaf, nulls)?)
+        }
     }
 
-    fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+    fn finish_selected_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
         self.compact_sparse_buffers()?;
         self.finish_ir(len, nulls)
     }

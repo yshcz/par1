@@ -7,9 +7,12 @@ use par1_format::types::{
     ConvertedType, GeometryType, IntType, LogicalType, PhysicalType, Repetition,
 };
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{Int256, IrBuf, IrData as C, Offsets, Scalar};
-use par1_ir::schema::{FieldMatching, IrField, IrSchema, IrType, TimeUnit};
-use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls};
+use par1_ir::buffer::{IrBuf, RawBuf};
+use par1_ir::column::{Int256, Scalar};
+use par1_ir::offset::Offsets;
+use par1_ir::schema::{DictKey, FieldMatching, IrField, IrSchema, IrType, TimeUnit};
+use par1_ir::values::{DictKeys, Dictionary, SharedDict, Utf8Values};
+use par1_ir::{Bitmap, IrBatch, IrColumn, IrData, Validity};
 
 use super::compile::{
     BytesPred, CompileCtl, F16, FilterPlan, FilterProg, MS_PER_DAY_I64, OrdPred, PruneCaps,
@@ -72,36 +75,23 @@ fn bools(buf: &Bitmap) -> Vec<bool> {
     (0..mask.len()).map(|i| mask.is_valid(i)).collect()
 }
 
-fn lanes<T: Scalar + Default>(values: &[Option<T>], data: impl FnOnce(IrBuf<T>) -> C) -> IrColumn {
-    let validity = values
-        .iter()
-        .any(Option::is_none)
-        .then(|| IrNulls::from_valid_bits(bits(values.iter().map(Option::is_some))));
+fn lanes<T: Scalar + Default>(values: &[Option<T>], data_type: IrType) -> IrColumn {
+    let validity = Validity::from_bitmap(bits(values.iter().map(Option::is_some)));
     let slots = IrBuf::from_vec(values.iter().map(|v| v.unwrap_or_default()).collect());
-    IrColumn::new(data(slots), 0, values.len(), validity).unwrap()
+    IrColumn::from_typed(&data_type, slots, 0, values.len(), validity).unwrap()
 }
 
 fn strings(values: &[Option<&str>]) -> IrColumn {
-    let mut offsets = vec![0];
+    let mut offsets = vec![0i32];
     let mut bytes = Vec::new();
     for value in values {
         bytes.extend_from_slice(value.unwrap_or_default().as_bytes());
         offsets.push(i32::try_from(bytes.len()).unwrap());
     }
-    let validity = values
-        .iter()
-        .any(Option::is_none)
-        .then(|| IrNulls::from_valid_bits(bits(values.iter().map(Option::is_some))));
-    IrColumn::new(
-        C::Binary {
-            offsets: Offsets::I32(IrBuf::from_vec(offsets)),
-            values: IrBuf::from_vec(bytes),
-        },
-        0,
-        values.len(),
-        validity,
-    )
-    .unwrap()
+    let validity = Validity::from_bitmap(bits(values.iter().map(Option::is_some)));
+    let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, values.len()).unwrap();
+    let leaf = Utf8Values::try_new(offsets, RawBuf::from_vec(bytes)).unwrap();
+    IrColumn::from_utf8(leaf, validity).unwrap()
 }
 
 fn eval_dynamic_snapshot(
@@ -164,7 +154,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     assert!(!compiled_false.passes_null());
 
     // Evaluate both against [0, NULL, 255, NULL].
-    let arr = lanes(&[Some(0), None, Some(255), None], C::UInt8);
+    let arr = lanes(&[Some(0u8), None, Some(255), None], IrType::UInt8);
     assert_eq!(
         bools(&filter_column(&arr, None, &compiled_true).unwrap()),
         vec![false, true, false, true]
@@ -238,7 +228,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
             domain_guard: Some((0, 255)),
         }
     );
-    let arr2 = lanes(&[Some(0), Some(7), None], C::UInt8);
+    let arr2 = lanes(&[Some(0u8), Some(7), None], IrType::UInt8);
     assert_eq!(
         bools(&filter_column(&arr2, None, &eq_7).unwrap()),
         vec![false, true, false]
@@ -288,8 +278,8 @@ fn float_sql_semantics_f16_f32_f64() {
     // f64: [-0.0, +0.0, NaN, 5.0, NULL]
     let t64 = resolve_target(&ctx, &ColumnTarget::Name("f64".into())).unwrap();
     let arr64 = lanes(
-        &[Some(-0.0), Some(0.0), Some(f64::NAN), Some(5.0), None],
-        C::Float64,
+        &[Some(-0.0f64), Some(0.0), Some(f64::NAN), Some(5.0), None],
+        IrType::Float64,
     );
 
     let eval64 = |pred: ColumnPred, null_allowed: bool| {
@@ -393,8 +383,9 @@ fn float_sql_semantics_f16_f32_f64() {
 
     // Exhaustive Float16 Range check against ALL 65,536 f16 bit patterns!
     let all_f16: Vec<F16> = (0u16..=u16::MAX).map(F16::from_bits).collect();
-    let all_f16_arr = IrColumn::new(
-        C::UInt16(IrBuf::from_vec((0u16..=u16::MAX).collect())),
+    let all_f16_arr = IrColumn::from_typed(
+        &IrType::Float16,
+        IrBuf::from_vec((0u16..=u16::MAX).collect()),
         0,
         65536,
         None,
@@ -650,7 +641,10 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
     assert!(!eq_empty_zero.caps.bloom);
     assert!(eq_empty_zero.caps.stats_eq);
 
-    let d128_arr = lanes(&[Some(-128), Some(0), Some(128), None], C::Int128);
+    let d128_arr = lanes(
+        &[Some(-128i128), Some(0), Some(128), None],
+        IrType::Decimal128(30, 2),
+    );
     assert_eq!(
         bools(&filter_column(&d128_arr, None, &eq_empty_zero).unwrap()),
         vec![false, true, false, false]
@@ -690,7 +684,10 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
     )
     .unwrap();
     assert!(eq_256.caps.bloom);
-    let d256_arr = lanes(&[Some(Int256::ZERO), Some(huge), None], C::Int256);
+    let d256_arr = lanes(
+        &[Some(Int256::ZERO), Some(huge), None],
+        IrType::Decimal256(60, 4),
+    );
     assert_eq!(
         bools(&filter_column(&d256_arr, None, &eq_256).unwrap()),
         vec![false, true, false]
@@ -706,7 +703,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         false,
     )
     .unwrap();
-    let d32_arr = lanes(&[Some(-1), Some(0), Some(1)], C::Int32);
+    let d32_arr = lanes(&[Some(-1i32), Some(0), Some(1)], IrType::Decimal32(7, 2));
     assert_eq!(
         bools(&filter_column(&d32_arr, None, &c32).unwrap()),
         vec![false, true, false]
@@ -721,7 +718,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         false,
     )
     .unwrap();
-    let d64_arr = lanes(&[Some(-1), Some(0), Some(1)], C::Int64);
+    let d64_arr = lanes(&[Some(-1i64), Some(0), Some(1)], IrType::Decimal64(15, 3));
     assert_eq!(
         bools(&filter_column(&d64_arr, None, &c64).unwrap()),
         vec![true, false, false]
@@ -780,7 +777,7 @@ fn date64_from_int32_days_and_int64_ms() {
             Some(2 * MS_PER_DAY_I64),
             None,
         ],
-        C::Int64,
+        IrType::Date64,
     );
 
     // Non-multiple of MS_PER_DAY: Eq(-1) folds to AlwaysFalse (or IsNull when null_allowed=true).
@@ -899,7 +896,7 @@ fn date64_from_int32_days_and_int64_ms() {
     )
     .unwrap();
     assert_eq!(eq_i64.pred, TypedPred::Int64(OrdPred::Eq(-1)));
-    let arr_ms = lanes(&[Some(-1), Some(0), None], C::Int64);
+    let arr_ms = lanes(&[Some(-1i64), Some(0), None], IrType::Date64);
     assert_eq!(
         bools(&filter_column(&arr_ms, None, &eq_i64).unwrap()),
         vec![true, false, false]
@@ -1036,11 +1033,11 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
     assert_eq!(resolve_target(&ctx, &ColumnTarget::FieldId(42)).unwrap(), t);
 
     // Row 1 is null in the parent, even though its child holds a zero.
-    let s = IrColumn::new(
-        C::Struct(vec![lanes(&[Some(0), Some(0), Some(5)], C::Int32)]),
+    let s = IrColumn::from_struct(
+        vec![lanes(&[Some(0i32), Some(0), Some(5)], IrType::Int32)],
         0,
         3,
-        Some(IrNulls::from_valid_bits(bits([true, false, true]))),
+        Validity::from_bitmap(bits([true, false, true])),
     )
     .unwrap();
     let leaf = struct_leaf(&s, &struct_path).unwrap();
@@ -1065,11 +1062,13 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
     );
 
     // The child's original storage is unchanged.
-    assert!(leaf.column.nulls().is_none());
-    let C::Int32(values) = leaf.column.data() else {
+    assert!(leaf.column().validity().is_none());
+    let IrData::Int32(buf) = leaf.column().data() else {
         panic!("expected INT32")
     };
-    assert_eq!(values.as_slice()[1], 0);
+    let values =
+        &buf.as_slice()[leaf.column().offset()..leaf.column().offset() + leaf.column().len()];
+    assert_eq!(values[1], 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1200,19 +1199,19 @@ struct Mod2Eval {
 }
 
 fn int32_pass(column: &IrColumn, passes: impl Fn(i32) -> bool) -> Result<Bitmap> {
-    let C::Int32(values) = column.data() else {
+    let IrData::Int32(buf) = column.data() else {
         panic!("expected INT32")
     };
-    let values = values.as_slice();
-    let validity = column.nulls().map(IrNulls::mask);
+    let values = &buf.as_slice()[column.offset()..column.offset() + column.len()];
+    let validity = column.mask();
     Ok(bits((0..column.len()).map(|i| {
-        validity.is_none_or(|mask| mask.is_valid(i)) && passes(values[column.offset() + i])
+        validity.is_none_or(|mask| mask.is_valid(i)) && passes(values[i])
     })))
 }
 
 impl ColumnFilter for Mod2Eval {
-    fn filter(&self, values: &IrColumn, ty: &IrType) -> Result<Bitmap> {
-        assert_eq!(*ty, IrType::Int32);
+    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<Bitmap> {
+        assert_eq!(*data_type, IrType::Int32);
         if self.wrong_len {
             return Ok(bits([true]));
         }
@@ -1270,7 +1269,11 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         IrField::new("x", IrType::Int32, true),
         IrField::new(
             "s",
-            IrType::Dictionary(Box::new(IrType::Int32), Box::new(IrType::Utf8)),
+            IrType::Dict {
+                key: DictKey::I32,
+                value: Box::new(IrType::Utf8),
+                ordered: false,
+            },
             true,
         ),
     ]);
@@ -1291,18 +1294,16 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         false,
     )
     .unwrap();
-    let dict_vals = Arc::new(strings(&[Some("alpha"), Some("beta"), None]));
-    let dict_keys = lanes(&[Some(0), Some(1), Some(2), None, Some(0)], C::Int32);
-    let dict_arr = IrColumn::new(
-        C::Dictionary {
-            keys: Box::new(dict_keys),
-            values: dict_vals,
-        },
+    let dict_vals = SharedDict::new(strings(&[Some("alpha"), Some("beta"), None]));
+    let dict_leaf = Dictionary::try_new(
+        DictKeys::I32(IrBuf::from_vec(vec![0, 1, 2, 0, 0])),
+        dict_vals,
         0,
         5,
-        None,
+        Validity::from_bitmap(bits([true, true, true, false, true])),
     )
     .unwrap();
+    let dict_arr = IrColumn::from_dict(dict_leaf);
     let ancestor = bits([true, true, true, true, false]);
     assert_eq!(
         bools(&filter_column(&dict_arr, Some(ancestor.mask()), &pred_sw).unwrap()),
@@ -1316,7 +1317,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     );
 
     // The core overrides callback pass bits at logical nulls and checks length.
-    let x = lanes(&[Some(2), Some(99), None, Some(4)], C::Int32);
+    let x = lanes(&[Some(2i32), Some(99), None, Some(4)], IrType::Int32);
     let ancestor_x = bits([true, true, true, false]);
     for (allow_null, expected) in [
         (false, [true, false, false, false]),
@@ -1326,23 +1327,14 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
             allow_null,
             wrong_len: false,
         };
-        let pass = run_column_filter(
-            &x,
-            &IrType::Int32,
-            0,
-            4,
-            Some(ancestor_x.mask()),
-            &evaluator,
-        )
-        .unwrap();
+        let pass =
+            run_column_filter(&x, &IrType::Int32, Some(ancestor_x.mask()), &evaluator).unwrap();
         assert_eq!(bools(&pass), expected);
     }
     assert!(matches!(
         (run_column_filter(
             &x,
             &IrType::Int32,
-            0,
-            4,
             None,
             &Mod2Eval {
                 allow_null: false,
@@ -1354,12 +1346,8 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
 
-    let batch = IrBatch::new(
-        Arc::new(IrSchema::new(vec![IrField::new("x", IrType::Int32, true)])),
-        vec![x.clone()],
-        4,
-    )
-    .unwrap();
+    let schema = Arc::new(IrSchema::new(vec![IrField::new("x", IrType::Int32, true)]));
+    let batch = IrBatch::try_new(schema, vec![x.clone()], 4).unwrap();
     let batch_ok = |b: &IrBatch| int32_pass(b.column(0).unwrap(), |i| i >= 4);
     assert_eq!(
         bools(&run_batch_filter(&batch, &batch_ok).unwrap()),
@@ -1429,7 +1417,8 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         ..
     } = &compiled.filters()[0]
     {
-        let batch = IrBatch::new(Arc::clone(projection.schema()), vec![x.clone()], 4).unwrap();
+        let schema = Arc::clone(projection.schema());
+        let batch = IrBatch::try_new(schema, vec![x.clone()], 4).unwrap();
         assert_eq!(
             bools(&run_batch_filter(&batch, evaluator.as_ref()).unwrap()),
             vec![false, true, false, true]
@@ -1438,15 +1427,11 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         panic!("expected Batch filter at index 0");
     }
     if let FilterProg::Column {
-        filter: evaluator,
-        target,
-        ..
+        filter: evaluator, ..
     } = &compiled.filters()[3]
     {
         assert_eq!(
-            bools(
-                &run_column_filter(&x, &target.data_type, 0, 4, None, evaluator.as_ref()).unwrap()
-            ),
+            bools(&run_column_filter(&x, &IrType::Int32, None, evaluator.as_ref()).unwrap()),
             vec![true, false, false, true]
         );
     } else {

@@ -36,14 +36,8 @@ impl<'a> Borrowed<'a> {
         if covered * 2 < self.source.allocation_size() as u128 {
             return None;
         }
-        let source = self.source.clone();
-        let referred = source.try_slice(self.range.clone()).ok()?;
-        let source_range = source.allocation_range()?;
-        let target = referred.allocation_range()?;
-        (source.alloc_id() == referred.alloc_id()
-            && target.start >= source_range.start
-            && target.end <= source_range.end)
-            .then(|| IrBuf::from(referred))
+        let referred = self.source.try_slice(self.range.clone()).ok()?;
+        Some(IrBuf::from(referred))
     }
 }
 

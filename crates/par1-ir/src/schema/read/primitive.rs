@@ -1,22 +1,21 @@
-//! The Arrow type of a Parquet leaf: the default one, and the other types a
-//! decoder must be able to produce from the same column.
+//! Default and target [`IrType`] resolution for Parquet primitive leaves.
 
 use crate::schema::{IntervalUnit, IrType, LossyTarget, TimeUnit as TargetTimeUnit};
 use par1_format::schema::PrimitiveType;
 use par1_format::types::{ConvertedType, IntType, LogicalType, PhysicalType, TimeUnit};
 
-/// The largest precision of each Arrow decimal type.
+/// Maximum decimal precision supported by each [`IrType`] decimal width.
 const DECIMAL32_MAX_PRECISION: u8 = 9;
 const DECIMAL64_MAX_PRECISION: u8 = 18;
 const DECIMAL128_MAX_PRECISION: u8 = 38;
 const DECIMAL256_MAX_PRECISION: u8 = 76;
 
-/// The default Arrow type of `leaf`, without options or hints: `INT96` is
-/// `Timestamp(Nanosecond, None)`, strings are `Utf8`, binaries `Binary`.
+/// Returns the default [`IrType`] for `leaf` without options or hints: `INT96`
+/// maps to `Timestamp(Nanosecond, None)`, strings to `Utf8`, and byte arrays to
+/// `Binary`.
 ///
-/// Never fails: a logical or converted type that is unknown, or that Arrow
-/// cannot represent (a decimal wider than 76 digits), leaves the type of the
-/// physical type.
+/// Never fails: an unknown logical or converted annotation, or a decimal wider
+/// than 76 digits, falls back to the unannotated physical type mapping.
 pub(crate) fn default_type(leaf: &PrimitiveType) -> IrType {
     // UNKNOWN (always null) may annotate any physical type.
     if leaf.logical_type() == Some(&LogicalType::Unknown) {
@@ -127,7 +126,7 @@ fn byte_array_type(leaf: &PrimitiveType) -> IrType {
 
 fn fixed_len_byte_array_type(leaf: &PrimitiveType) -> IrType {
     // The schema builder requires a non-negative length.
-    let length = leaf.type_length().unwrap_or(0);
+    let length = u32::try_from(leaf.type_length().unwrap_or(0)).unwrap_or(0);
     let binary = IrType::FixedSizeBinary(length);
     match (leaf.logical_type(), leaf.converted_type()) {
         (Some(LogicalType::Decimal(decimal)), _) => {
@@ -148,11 +147,11 @@ fn converted_decimal_type(leaf: &PrimitiveType) -> Option<IrType> {
     decimal_type(leaf, leaf.precision()?, leaf.scale()?)
 }
 
-/// The Arrow decimal of `precision` and `scale` stored in `leaf`, chosen as
-/// arrow-rs chooses it: `Decimal128` for `INT32` and `INT64`, by the length
-/// for `FIXED_LEN_BYTE_ARRAY` (up to 16 bytes `Decimal128`, up to 32
-/// `Decimal256`), by the precision for `BYTE_ARRAY`. `None` when no Arrow
-/// decimal holds it.
+/// Maps a Parquet decimal `(precision, scale)` onto an [`IrType`] decimal
+/// variant following `arrow-rs` conventions: `Decimal128` for `INT32` and
+/// `INT64`, width-based selection for `FIXED_LEN_BYTE_ARRAY` (up to 16 bytes
+/// `Decimal128`, up to 32 `Decimal256`), and precision-based selection for
+/// `BYTE_ARRAY`. Returns `None` when no variant fits.
 fn decimal_type(leaf: &PrimitiveType, precision: i32, scale: i32) -> Option<IrType> {
     let precision = u8::try_from(precision).ok().filter(|&p| p >= 1)?;
     let scale = i8::try_from(scale).ok().filter(|&s| s >= 0)?;
@@ -184,9 +183,9 @@ fn arrow_time_unit(unit: TimeUnit) -> TargetTimeUnit {
     }
 }
 
-/// Whether a decoder must produce `target` from a leaf of `physical` type
-/// whose [`default_type`] is `default`: the conversions an embedded Arrow
-/// schema may ask for, and the only ones a requested schema may.
+/// Whether a decoder must produce `target` from a leaf of `physical` type whose
+/// [`default_type`] is `default`, constraining both embedded and
+/// caller-supplied schema hints.
 ///
 /// | Default type | Accepted targets besides itself |
 /// | --- | --- |
@@ -206,13 +205,7 @@ pub(crate) fn accepts(default: &IrType, physical: PhysicalType, target: &IrType)
         return true;
     }
     match (default, target) {
-        (_, Dictionary(key, value)) => {
-            matches!(
-                key.as_ref(),
-                Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64
-            ) && is_dictionary_value(value)
-                && accepts(default, physical, value)
-        }
+        (_, Dict { value, .. }) => is_dictionary_value(value) && accepts(default, physical, value),
         (Int32 | Int64, Timestamp(_, _))
         | (Int32, Time32(TargetTimeUnit::Second | TargetTimeUnit::Millisecond))
         | (
@@ -291,7 +284,7 @@ pub(crate) fn lossy(
     target: &IrType,
 ) -> Option<LossyTarget> {
     let mut target = target;
-    while let IrType::Dictionary(_, value) = target {
+    while let IrType::Dict { value, .. } = target {
         target = value;
     }
     match (default, target) {
@@ -309,9 +302,9 @@ pub(crate) fn lossy(
     }
 }
 
-/// The type of a leaf whose embedded Arrow schema says `hint`: the hint
-/// when [`accepts`] does, the hint's dictionary values when only the
-/// dictionary is not, and `default` otherwise.
+/// Resolves a leaf's target type from a schema `hint`: returns `hint` when
+/// [`accepts`] allows it, falls back to the hint's dictionary value type when
+/// only the dictionary wrapper is unsupported, and returns `default` otherwise.
 pub(crate) fn hinted_type(default: &IrType, physical: PhysicalType, hint: &IrType) -> IrType {
     let mut hint = hint;
     loop {
@@ -319,7 +312,7 @@ pub(crate) fn hinted_type(default: &IrType, physical: PhysicalType, hint: &IrTyp
             return hint.clone();
         }
         match hint {
-            IrType::Dictionary(_, value) => hint = value,
+            IrType::Dict { value, .. } => hint = value,
             _ => return default.clone(),
         }
     }
@@ -327,16 +320,18 @@ pub(crate) fn hinted_type(default: &IrType, physical: PhysicalType, hint: &IrTyp
 
 /// `data_type` read as a string: binaries become the string type of the
 /// same layout, in a dictionary too.
-pub(crate) fn binary_as_string(data_type: IrType) -> IrType {
-    match data_type {
-        IrType::Binary => IrType::Utf8,
-        IrType::LargeBinary => IrType::LargeUtf8,
-        IrType::BinaryView => IrType::Utf8View,
-        IrType::Dictionary(key, value) => {
-            IrType::Dictionary(key, Box::new(binary_as_string(*value)))
-        }
-        other => other,
+pub(crate) fn binary_as_string(mut data_type: IrType) -> IrType {
+    let mut cur = &mut data_type;
+    while let IrType::Dict { value, .. } = cur {
+        cur = value;
     }
+    match cur {
+        IrType::Binary => *cur = IrType::Utf8,
+        IrType::LargeBinary => *cur = IrType::LargeUtf8,
+        IrType::BinaryView => *cur = IrType::Utf8View,
+        _ => {}
+    }
+    data_type
 }
 
 /// `data_type` with strings and binaries as views; a dictionary is kept.

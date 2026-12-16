@@ -634,7 +634,7 @@ fn window_selection_and_mask_and_relative_and_slice_model() {
         let m: Vec<bool> = (0..len).map(|_| rng.below(2) == 0).collect();
         let mut w_and = w.clone();
         let mask = offset_bool_buf(&m, rng.below(13));
-        w_and.and_mask(Mask::new(mask.values(), mask.offset(), mask.len()).unwrap());
+        w_and.and_mask(Mask::try_new(mask.values(), mask.offset(), mask.len()).unwrap());
         let expected_and: Vec<bool> = base.iter().zip(&m).map(|(&a, &b)| a && b).collect();
         check_window(&w_and, &expected_and);
 
@@ -648,7 +648,7 @@ fn window_selection_and_mask_and_relative_and_slice_model() {
         };
         let mut w_rel = w.clone();
         let mask = offset_bool_buf(&rel, rng.below(13));
-        w_rel.and_relative(Mask::new(mask.values(), mask.offset(), mask.len()).unwrap());
+        w_rel.and_relative(Mask::try_new(mask.values(), mask.offset(), mask.len()).unwrap());
         let mut rel_iter = rel.iter().copied();
         let expected_rel: Vec<bool> = base
             .iter()

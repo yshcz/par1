@@ -772,7 +772,7 @@ fn rejects_unexpected_null_and_wrong_logical_type_and_unknown_enum() -> Result<(
 
     // Direct to_batch helper sanity check.
     let batch = PlainI32::to_batch(&[PlainI32 { n_i32: 7 }, PlainI32 { n_i32: 9 }])?;
-    assert_eq!(batch.row_count(), 2);
+    assert_eq!(batch.num_rows(), 2);
     Ok(())
 }
 

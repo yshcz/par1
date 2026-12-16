@@ -22,14 +22,14 @@ fn invalid_input(message: String) -> ParquetError {
 /// With `coerce_types`, `Date64` is stored as a 32-bit `DATE`, and the
 /// children of lists and maps take the names the Parquet specification
 /// prescribes (`element`; `key_value`, `key`, `value`) instead of their
-/// field names. Dictionary and run-end encoded fields take the type of their
-/// values. The `PARQUET:field_id` metadata of a field, when it is an
-/// integer, becomes its field id.
+/// field names. Dictionary fields take the type of their values. The
+/// `PARQUET:field_id` metadata of a field, when it is an integer, becomes its
+/// field id.
 ///
-/// Errors on an empty struct, a map whose entries are not a struct of two
-/// fields, a nullable map key (including nullable run-end encoded key
-/// values), a decimal that Parquet cannot annotate (precision 0, negative
-/// scale, scale above precision), a negative `FixedSizeBinary` length, or a `Time32`/`Time64` of an unsupported unit.
+/// Errors on an empty struct, a nullable map key, a decimal that Parquet cannot
+/// annotate (precision 0, negative scale, scale above precision), a
+/// `FixedSizeBinary` length exceeding `i32::MAX`, or a `Time32`/`Time64` of an
+/// unsupported unit.
 pub(crate) fn ir_to_parquet_schema(
     schema: &IrSchema,
     coerce_types: bool,
@@ -49,41 +49,20 @@ pub(crate) fn ir_to_parquet_schema(
     SchemaDescriptor::try_new(root)
 }
 
-/// Rejects map keys that are nullable once dictionary and run-end encoding
-/// are looked through, and map entries that are not a struct of two fields,
-/// anywhere in `data_type`.
+/// Rejects map keys that are nullable once dictionary encoding is looked
+/// through anywhere in `data_type`.
 fn validate_map_key_type(data_type: &IrType) -> Result<()> {
     match data_type {
-        IrType::Map(entries, _) => {
-            let IrType::Struct(fields) = entries.data_type() else {
-                return Err(invalid_input(
-                    "IrType::Map should contain a struct field child".to_string(),
-                ));
-            };
-            let [key, _] = fields.as_slice() else {
-                return Err(invalid_input(
-                    "IrType::Map entries must contain two fields".to_string(),
-                ));
-            };
-            let mut key_type = key.data_type();
-            let mut nullable = key.is_nullable();
-            loop {
-                match key_type {
-                    IrType::Dictionary(_, value) => key_type = value,
-                    IrType::RunEndEncoded(_, value) => {
-                        nullable |= value.is_nullable();
-                        key_type = value.data_type();
-                    }
-                    _ => break,
-                }
-            }
-            if nullable {
+        IrType::Map(map) => {
+            let key = &map.key;
+            if key.is_nullable() {
                 return Err(invalid_input(format!(
                     "Map key field '{}' must be non-nullable, including its encoded values",
                     key.name()
                 )));
             }
-            validate_map_key_type(entries.data_type())
+            validate_map_key_type(key.data_type())?;
+            validate_map_key_type(map.value.data_type())
         }
         IrType::Struct(fields) => fields
             .iter()
@@ -92,9 +71,8 @@ fn validate_map_key_type(data_type: &IrType) -> Result<()> {
         | IrType::LargeList(field)
         | IrType::FixedSizeList(field, _)
         | IrType::ListView(field)
-        | IrType::LargeListView(field)
-        | IrType::RunEndEncoded(_, field) => validate_map_key_type(field.data_type()),
-        IrType::Dictionary(_, value) => validate_map_key_type(value),
+        | IrType::LargeListView(field) => validate_map_key_type(field.data_type()),
+        IrType::Dict { value, .. } => validate_map_key_type(value),
         _ => Ok(()),
     }
 }
@@ -218,10 +196,17 @@ fn convert(
         IrType::Binary | IrType::LargeBinary | IrType::BinaryView => {
             Ok(leaf(PhysicalType::BYTE_ARRAY).build()?.into())
         }
-        IrType::FixedSizeBinary(length) => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
-            .with_length(*length)
-            .build()?
-            .into()),
+        IrType::FixedSizeBinary(length) => {
+            let length = i32::try_from(*length).map_err(|_| {
+                invalid_input(format!(
+                    "FixedSizeBinary length {length} exceeds i32::MAX for field '{name}'"
+                ))
+            })?;
+            Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
+                .with_length(length)
+                .build()?
+                .into())
+        }
         IrType::Uuid => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
             .with_logical_type(LogicalType::Uuid)
             .with_length(16)
@@ -293,34 +278,24 @@ fn convert(
                 .build()?
                 .into())
         }
-        IrType::Map(entries, _) => {
-            let IrType::Struct(entry_fields) = entries.data_type() else {
-                return Err(invalid_input(
-                    "IrType::Map should contain a struct field child".to_string(),
-                ));
-            };
-            let [key, value] = entry_fields.as_slice() else {
-                return Err(invalid_input(
-                    "IrType::Map entries must contain two fields".to_string(),
-                ));
-            };
+        IrType::Map(map) => {
             let (entries_name, key_name, value_name) = if coerce_types {
                 (MAP_ENTRIES_NAME, MAP_KEY_NAME, MAP_VALUE_NAME)
             } else {
-                (entries.name(), key.name(), value.name())
+                (map.entries_name.as_ref(), map.key.name(), map.value.name())
             };
             let key = convert(
-                key,
+                &map.key,
                 key_name,
-                key.data_type(),
-                key.is_nullable(),
+                map.key.data_type(),
+                map.key.is_nullable(),
                 coerce_types,
             )?;
             let value = convert(
-                value,
+                &map.value,
                 value_name,
-                value.data_type(),
-                value.is_nullable(),
+                map.value.data_type(),
+                map.value.is_nullable(),
                 coerce_types,
             )?;
             let entries = GroupType::builder(entries_name)
@@ -330,16 +305,7 @@ fn convert(
             group(name, LogicalType::Map, entries.into())
         }
         // Dictionary encoding is not part of the schema.
-        IrType::Dictionary(_, value) => convert(field, name, value, nullable, coerce_types),
-        // Run-end encoding is a physical layout: the column has the type of
-        // the values, and is optional when the runs or the values are.
-        IrType::RunEndEncoded(_, values) => convert(
-            field,
-            name,
-            values.data_type(),
-            nullable || values.is_nullable(),
-            coerce_types,
-        ),
+        IrType::Dict { value, .. } => convert(field, name, value, nullable, coerce_types),
         _ => Err(ParquetError::nyi_fmt(format_args!(
             "par1 cannot write {data_type} columns yet"
         ))),

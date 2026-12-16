@@ -56,12 +56,7 @@ pub(crate) fn parquet_to_schema(
     hint: Option<&IrSchema>,
 ) -> Result<SchemaMapping> {
     let hint = hint.map(HintSchema::from);
-    par1_ir::schema::read::parquet_to_schema(
-        schema,
-        key_value_metadata,
-        &options.to_read_options(),
-        hint.as_ref(),
-    )
+    parquet_to_schema_with_hint(schema, key_value_metadata, options, hint.as_ref())
 }
 
 pub(crate) fn parquet_to_schema_with_hint(

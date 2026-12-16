@@ -687,11 +687,15 @@ fn native_mapping_heap_size(mapping: &SchemaMapping, parquet: &SchemaDescriptor)
             | D::LargeList(field)
             | D::ListView(field)
             | D::LargeListView(field)
-            | D::FixedSizeList(field, _)
-            | D::Map(field, _) => field_size(field),
+            | D::FixedSizeList(field, _) => field_size(field),
+            D::Map(map) => {
+                size_of::<par1_ir::IrMap>()
+                    + map.entries_name.len()
+                    + field_size(&map.key)
+                    + field_size(&map.value)
+            }
             D::Struct(fields) => fields.iter().map(field_size).sum(),
-            D::Dictionary(key, value) => 2 * size_of::<D>() + type_size(key) + type_size(value),
-            D::RunEndEncoded(ends, values) => field_size(ends) + field_size(values),
+            D::Dict { value, .. } => size_of::<D>() + type_size(value),
             D::Timestamp(_, Some(tz)) => tz.len(),
             _ => 0,
         }

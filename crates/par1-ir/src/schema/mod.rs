@@ -1,15 +1,15 @@
-//! Arrow-free schemas and the tree a decoder follows from a Parquet schema to
-//! the fields of a batch.
+//! Logical batch schemas and Parquet-to-batch field mapping trees.
 //!
-//! The types here mirror the parts of `arrow_schema` that the reader and the
-//! writer need, without depending on it: [`IrType`], [`IrField`], [`IrSchema`],
-//! and the units. [`ParquetField`] is the same tree as
-//! `par1_arrow::ParquetField`: one node per field of the batch, with the
-//! definition and repetition levels of each node, and [`LeafLookup`] finds the
-//! leaves of a `par1_format::SchemaDescriptor` by path and by field id.
+//! [`IrType`], [`IrField`], [`IrSchema`], and the temporal and interval unit
+//! enums describe the logical shape of a batch, while physical buffer layouts
+//! live in [`crate::column`]. [`ParquetField`] pairs each batch node with the
+//! definition and repetition levels used during decoding and nested assembly,
+//! and [`LeafLookup`] resolves leaves of a `par1_format::SchemaDescriptor` by
+//! path or Parquet field id.
 //!
-//! The Arrow layer converts between these types and `arrow_schema`'s; the
-//! Parquet layer converts between [`ParquetField`] and the Parquet schema.
+//! [`read`] maps Parquet metadata (with optional caller-supplied or embedded
+//! schema hints) into [`ParquetField`] trees; adapters such as `par1-arrow`
+//! translate between these schema types and their external representations.
 
 pub mod read;
 
@@ -19,6 +19,7 @@ use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::column::{DayTime, Int256, MonthDayNano};
 use par1_format::schema::{SchemaDescriptor, SchemaType};
 
 /// The metadata key whose integer value is a Parquet field id.
@@ -33,6 +34,11 @@ pub const MAX_NESTING_DEPTH: usize = 256;
 /// struct entry field, so twice [`MAX_NESTING_DEPTH`] plus two frames leaves
 /// headroom for valid mapped trees while bounding arbitrary caller inputs.
 pub const MAX_TYPE_DEPTH: usize = 2 * MAX_NESTING_DEPTH + 2;
+
+#[inline]
+pub(crate) const fn align_log2_of<T>() -> u8 {
+    align_of::<T>().trailing_zeros() as u8
+}
 
 /// Supported integer key widths for dictionary-encoded columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,24 +62,6 @@ pub enum DictKey {
 }
 
 impl DictKey {
-    /// Converts an [`IrType`] into its matching [`DictKey`], or `None` if it is
-    /// not an integer key type.
-    #[inline]
-    #[must_use]
-    pub const fn from_ir_type(ty: &IrType) -> Option<Self> {
-        match ty {
-            IrType::Int8 => Some(Self::I8),
-            IrType::Int16 => Some(Self::I16),
-            IrType::Int32 => Some(Self::I32),
-            IrType::Int64 => Some(Self::I64),
-            IrType::UInt8 => Some(Self::U8),
-            IrType::UInt16 => Some(Self::U16),
-            IrType::UInt32 => Some(Self::U32),
-            IrType::UInt64 => Some(Self::U64),
-            _ => None,
-        }
-    }
-
     /// Returns the corresponding integer [`IrType`].
     #[inline]
     #[must_use]
@@ -101,6 +89,18 @@ impl DictKey {
             Self::I64 | Self::U64 => 8,
         }
     }
+
+    /// Base-2 logarithm of the native alignment of this key type.
+    #[inline]
+    #[must_use]
+    pub const fn align_log2(self) -> u8 {
+        match self {
+            Self::I8 | Self::U8 => align_log2_of::<i8>(),
+            Self::I16 | Self::U16 => align_log2_of::<i16>(),
+            Self::I32 | Self::U32 => align_log2_of::<i32>(),
+            Self::I64 | Self::U64 => align_log2_of::<i64>(),
+        }
+    }
 }
 
 impl fmt::Display for DictKey {
@@ -115,6 +115,92 @@ impl fmt::Display for DictKey {
             Self::U32 => "UInt32",
             Self::U64 => "UInt64",
         })
+    }
+}
+
+/// Metadata describing a map field's entry struct, key field, value field, and
+/// key ordering.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IrMap {
+    /// Name of the map's synthetic entry struct field (commonly `"entries"`).
+    pub entries_name: Box<str>,
+    /// Metadata attached to the entry struct field.
+    pub entries_meta: BTreeMap<String, String>,
+    /// Map key field.
+    pub key: IrField,
+    /// Map value field.
+    pub value: IrField,
+    /// Whether entries within each map value are declared sorted by key.
+    pub sorted: bool,
+}
+
+impl IrMap {
+    /// Creates an [`IrMap`] with empty entry metadata.
+    #[must_use]
+    pub fn new(
+        entries_name: impl Into<Box<str>>,
+        key: IrField,
+        value: IrField,
+        sorted: bool,
+    ) -> Self {
+        Self {
+            entries_name: entries_name.into(),
+            entries_meta: BTreeMap::new(),
+            key,
+            value,
+            sorted,
+        }
+    }
+
+    /// Materializes the synthetic non-nullable entry struct [`IrField`].
+    #[must_use]
+    pub fn entries_field(&self) -> IrField {
+        IrField::new(
+            self.entries_name.as_ref(),
+            IrType::Struct(vec![self.key.clone(), self.value.clone()].into_boxed_slice()),
+            false,
+        )
+        .with_metadata(self.entries_meta.clone())
+    }
+
+    /// Attaches `metadata` to the synthetic entry struct field.
+    #[must_use]
+    pub fn with_entries_meta(mut self, metadata: BTreeMap<String, String>) -> Self {
+        self.entries_meta = metadata;
+        self
+    }
+}
+
+/// Returns `(byte_width, align_log2)` for fixed-width leaf [`IrType`] variants,
+/// or `None` for non-fixed types.
+#[inline]
+#[must_use]
+pub const fn fixed_layout_of(ty: &IrType) -> Option<(u32, u8)> {
+    match ty {
+        IrType::Int8 | IrType::UInt8 => Some((1, align_log2_of::<i8>())),
+        IrType::Int16 | IrType::UInt16 | IrType::Float16 => Some((2, align_log2_of::<i16>())),
+        IrType::Int32
+        | IrType::UInt32
+        | IrType::Float32
+        | IrType::Date32
+        | IrType::Time32(_)
+        | IrType::Interval(IntervalUnit::YearMonth)
+        | IrType::Decimal32(_, _) => Some((4, align_log2_of::<i32>())),
+        IrType::Int64
+        | IrType::UInt64
+        | IrType::Float64
+        | IrType::Timestamp(_, _)
+        | IrType::Date64
+        | IrType::Time64(_)
+        | IrType::Duration(_)
+        | IrType::Decimal64(_, _) => Some((8, align_log2_of::<i64>())),
+        IrType::Interval(IntervalUnit::DayTime) => Some((8, align_log2_of::<DayTime>())),
+        IrType::Interval(IntervalUnit::MonthDayNano) => Some((16, align_log2_of::<MonthDayNano>())),
+        IrType::Decimal128(_, _) => Some((16, align_log2_of::<i128>())),
+        IrType::Decimal256(_, _) => Some((32, align_log2_of::<Int256>())),
+        IrType::Uuid => Some((16, 0)),
+        IrType::FixedSizeBinary(width) => Some((*width, 0)),
+        _ => None,
     }
 }
 
@@ -215,7 +301,7 @@ pub enum IrType {
     /// Opaque bytes with 32-bit offsets.
     Binary,
     /// Opaque bytes of a fixed width.
-    FixedSizeBinary(i32),
+    FixedSizeBinary(u32),
     /// A 16-byte UUID (`FIXED_LEN_BYTE_ARRAY(16)` with Parquet logical type `UUID`).
     Uuid,
     /// Opaque bytes with 64-bit offsets.
@@ -233,15 +319,22 @@ pub enum IrType {
     /// A variable list as views.
     ListView(Box<IrField>),
     /// A list of a fixed number of elements.
-    FixedSizeList(Box<IrField>, i32),
+    FixedSizeList(Box<IrField>, u32),
     /// A variable list with 64-bit offsets.
     LargeList(Box<IrField>),
     /// A variable list as views, with 64-bit offsets.
     LargeListView(Box<IrField>),
     /// A struct of fields.
-    Struct(Vec<IrField>),
-    /// A dictionary of `(key type, value type)`.
-    Dictionary(Box<IrType>, Box<IrType>),
+    Struct(Box<[IrField]>),
+    /// A dictionary with typed integer keys, value type, and ordering flag.
+    Dict {
+        /// Integer key width and signedness.
+        key: DictKey,
+        /// Dictionary values logical type.
+        value: Box<IrType>,
+        /// Whether dictionary entries are declared sorted (unverified schema metadata).
+        ordered: bool,
+    },
     /// A decimal with a precision and a scale, 32 bits wide.
     Decimal32(u8, i8),
     /// A decimal with a precision and a scale, 64 bits wide.
@@ -250,14 +343,13 @@ pub enum IrType {
     Decimal128(u8, i8),
     /// A decimal with a precision and a scale, 256 bits wide.
     Decimal256(u8, i8),
-    /// A map of a key and a value.
-    Map(Box<IrField>, bool),
-    /// Run-end encoded values.
-    RunEndEncoded(Box<IrField>, Box<IrField>),
+    /// A map of key-value entry metadata.
+    Map(Box<IrMap>),
 }
 
+const _: () = assert!(size_of::<IrType>() == 24);
+
 impl Clone for IrType {
-    #[inline(never)]
     fn clone(&self) -> Self {
         match self {
             Self::Null => Self::Null,
@@ -288,27 +380,174 @@ impl Clone for IrType {
             Self::Utf8 => Self::Utf8,
             Self::LargeUtf8 => Self::LargeUtf8,
             Self::Utf8View => Self::Utf8View,
-            Self::List(f) => Self::List(f.clone()),
-            Self::ListView(f) => Self::ListView(f.clone()),
-            Self::FixedSizeList(f, n) => Self::FixedSizeList(f.clone(), *n),
-            Self::LargeList(f) => Self::LargeList(f.clone()),
-            Self::LargeListView(f) => Self::LargeListView(f.clone()),
-            Self::Struct(fs) => Self::Struct(fs.clone()),
-            Self::Dictionary(k, v) => Self::Dictionary(k.clone(), v.clone()),
             Self::Decimal32(p, s) => Self::Decimal32(*p, *s),
             Self::Decimal64(p, s) => Self::Decimal64(*p, *s),
             Self::Decimal128(p, s) => Self::Decimal128(*p, *s),
             Self::Decimal256(p, s) => Self::Decimal256(*p, *s),
-            Self::Map(f, sorted) => Self::Map(f.clone(), *sorted),
-            Self::RunEndEncoded(r, v) => Self::RunEndEncoded(r.clone(), v.clone()),
+            Self::Dict {
+                key,
+                value,
+                ordered,
+            } if !value.is_nested() && !matches!(value.as_ref(), Self::Dict { .. }) => Self::Dict {
+                key: *key,
+                value: Box::new((**value).clone()),
+                ordered: *ordered,
+            },
+            nested => clone_nested_ir_type(nested),
         }
     }
+}
+
+#[inline(never)]
+fn clone_nested_ir_type(root: &IrType) -> IrType {
+    enum Step<'a> {
+        Enter(&'a IrType),
+        WrapField(&'a IrField),
+        List,
+        ListView,
+        FixedSizeList(u32),
+        LargeList,
+        LargeListView,
+        Struct(usize),
+        Dict { key: DictKey, ordered: bool },
+        Map(&'a IrMap),
+    }
+    let mut stack = vec![Step::Enter(root)];
+    let mut types = Vec::new();
+    let mut fields = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(ty) => match ty {
+                IrType::List(f) => {
+                    stack.push(Step::List);
+                    stack.push(Step::WrapField(f));
+                    stack.push(Step::Enter(&f.data_type));
+                }
+                IrType::ListView(f) => {
+                    stack.push(Step::ListView);
+                    stack.push(Step::WrapField(f));
+                    stack.push(Step::Enter(&f.data_type));
+                }
+                IrType::FixedSizeList(f, n) => {
+                    stack.push(Step::FixedSizeList(*n));
+                    stack.push(Step::WrapField(f));
+                    stack.push(Step::Enter(&f.data_type));
+                }
+                IrType::LargeList(f) => {
+                    stack.push(Step::LargeList);
+                    stack.push(Step::WrapField(f));
+                    stack.push(Step::Enter(&f.data_type));
+                }
+                IrType::LargeListView(f) => {
+                    stack.push(Step::LargeListView);
+                    stack.push(Step::WrapField(f));
+                    stack.push(Step::Enter(&f.data_type));
+                }
+                IrType::Struct(fs) => {
+                    stack.push(Step::Struct(fs.len()));
+                    for f in fs.iter().rev() {
+                        stack.push(Step::WrapField(f));
+                        stack.push(Step::Enter(&f.data_type));
+                    }
+                }
+                IrType::Dict {
+                    key,
+                    value,
+                    ordered,
+                } => {
+                    stack.push(Step::Dict {
+                        key: *key,
+                        ordered: *ordered,
+                    });
+                    stack.push(Step::Enter(value));
+                }
+                IrType::Map(map) => {
+                    stack.push(Step::Map(map));
+                    stack.push(Step::WrapField(&map.value));
+                    stack.push(Step::Enter(&map.value.data_type));
+                    stack.push(Step::WrapField(&map.key));
+                    stack.push(Step::Enter(&map.key.data_type));
+                }
+                leaf => types.push(leaf.clone()),
+            },
+            Step::WrapField(f) => {
+                let data_type = types.pop().expect("cloned field type");
+                fields.push(IrField {
+                    name: f.name.clone(),
+                    data_type: ManuallyDrop::new(data_type),
+                    nullable: f.nullable,
+                    metadata: f.metadata.clone(),
+                });
+            }
+            Step::List => types.push(IrType::List(Box::new(fields.pop().expect("list field")))),
+            Step::ListView => {
+                types.push(IrType::ListView(Box::new(
+                    fields.pop().expect("list field"),
+                )));
+            }
+            Step::FixedSizeList(n) => {
+                types.push(IrType::FixedSizeList(
+                    Box::new(fields.pop().expect("fixed list field")),
+                    n,
+                ));
+            }
+            Step::LargeList => {
+                types.push(IrType::LargeList(Box::new(
+                    fields.pop().expect("list field"),
+                )));
+            }
+            Step::LargeListView => {
+                types.push(IrType::LargeListView(Box::new(
+                    fields.pop().expect("list field"),
+                )));
+            }
+            Step::Struct(n) => {
+                let start = fields.len() - n;
+                types.push(IrType::Struct(fields.split_off(start).into_boxed_slice()));
+            }
+            Step::Dict { key, ordered } => {
+                let value = Box::new(types.pop().expect("dict value"));
+                types.push(IrType::Dict {
+                    key,
+                    value,
+                    ordered,
+                });
+            }
+            Step::Map(map) => {
+                let value = fields.pop().expect("map value");
+                let key = fields.pop().expect("map key");
+                types.push(IrType::Map(Box::new(
+                    IrMap::new(map.entries_name.clone(), key, value, map.sorted)
+                        .with_entries_meta(map.entries_meta.clone()),
+                )));
+            }
+        }
+    }
+    types.pop().expect("cloned root type")
 }
 
 /// The type a decoder produces for a field.
 pub type Target = IrType;
 
 impl IrType {
+    /// Constructs a struct [`IrType`] from any sequence of fields.
+    #[inline]
+    #[must_use]
+    pub fn struct_type(fields: impl Into<Box<[IrField]>>) -> Self {
+        Self::Struct(fields.into())
+    }
+
+    /// Constructs an unordered dictionary [`IrType`].
+    #[inline]
+    #[must_use]
+    pub fn dict(key: DictKey, value: Self) -> Self {
+        Self::Dict {
+            key,
+            value: Box::new(value),
+            ordered: false,
+        }
+    }
+
     /// Whether the type has children.
     #[must_use]
     pub fn is_nested(&self) -> bool {
@@ -320,8 +559,7 @@ impl IrType {
                 | Self::LargeList(_)
                 | Self::LargeListView(_)
                 | Self::Struct(_)
-                | Self::Map(_, _)
-                | Self::RunEndEncoded(_, _)
+                | Self::Map(_)
         )
     }
 
@@ -394,26 +632,22 @@ impl fmt::Display for IrType {
                 }
                 f.write_str(")")
             }
-            Self::Dictionary(key, value) => write!(f, "Dictionary({key}, {value})"),
+            Self::Dict { key, value, .. } => write!(f, "Dict({key}, {value})"),
             Self::Decimal32(precision, scale) => write!(f, "Decimal32({precision}, {scale})"),
             Self::Decimal64(precision, scale) => write!(f, "Decimal64({precision}, {scale})"),
             Self::Decimal128(precision, scale) => write!(f, "Decimal128({precision}, {scale})"),
             Self::Decimal256(precision, scale) => write!(f, "Decimal256({precision}, {scale})"),
-            Self::Map(entries, sorted) => write!(f, "Map({entries}, {sorted})"),
-            Self::RunEndEncoded(run_ends, values) => {
-                write!(f, "RunEndEncoded({run_ends}, {values})")
-            }
+            Self::Map(map) => write!(f, "Map({}, {})", map.entries_field(), map.sorted),
         }
     }
 }
 
-/// One field of a batch: name, type, nullability, dictionary ordering, and metadata.
+/// One field of a batch: name, type, nullability, and metadata.
 #[derive(PartialEq, Eq, Hash)]
 pub struct IrField {
     name: ManuallyDrop<String>,
     data_type: ManuallyDrop<IrType>,
     nullable: bool,
-    dict_is_ordered: Option<bool>,
     metadata: ManuallyDrop<BTreeMap<String, String>>,
 }
 
@@ -424,21 +658,93 @@ impl fmt::Debug for IrField {
             .field("name", &*self.name)
             .field("data_type", &*self.data_type)
             .field("nullable", &self.nullable)
-            .field("dict_is_ordered", &self.dict_is_ordered.unwrap_or(false))
             .field("metadata", &*self.metadata)
             .finish()
     }
 }
 
-impl Drop for IrField {
-    #[inline(never)]
+const fn is_compound_ir_type(ty: &IrType) -> bool {
+    matches!(
+        ty,
+        IrType::List(_)
+            | IrType::ListView(_)
+            | IrType::FixedSizeList(..)
+            | IrType::LargeList(_)
+            | IrType::LargeListView(_)
+            | IrType::Struct(_)
+            | IrType::Dict { .. }
+            | IrType::Map(_)
+    )
+}
+
+fn has_compound_child(ty: &IrType) -> bool {
+    match ty {
+        IrType::List(f)
+        | IrType::ListView(f)
+        | IrType::FixedSizeList(f, _)
+        | IrType::LargeList(f)
+        | IrType::LargeListView(f) => is_compound_ir_type(&f.data_type),
+        IrType::Struct(fields) => fields.iter().any(|f| is_compound_ir_type(&f.data_type)),
+        IrType::Dict { value, .. } => is_compound_ir_type(value),
+        IrType::Map(map) => {
+            is_compound_ir_type(&map.key.data_type) || is_compound_ir_type(&map.value.data_type)
+        }
+        _ => false,
+    }
+}
+
+impl Drop for IrType {
     fn drop(&mut self) {
-        // SAFETY: fields are initialized for the lifetime of `IrField` and dropped once here.
+        if has_compound_child(self) {
+            let root = std::mem::replace(self, Self::Null);
+            drop_nested_ir_type(root);
+        }
+    }
+}
+
+impl Drop for IrField {
+    fn drop(&mut self) {
+        // SAFETY: `name`, `metadata`, and `data_type` are initialized for the
+        // lifetime of `IrField` and dropped exactly once here; `IrType::drop`
+        // drains compound trees iteratively.
         unsafe {
             ManuallyDrop::drop(&mut self.name);
-            ManuallyDrop::drop(&mut self.data_type);
             ManuallyDrop::drop(&mut self.metadata);
+            ManuallyDrop::drop(&mut self.data_type);
         }
+    }
+}
+
+#[inline(never)]
+fn drop_nested_ir_type(root: IrType) {
+    fn push_if_compound(stack: &mut Vec<IrType>, slot: &mut IrType) {
+        let inner = std::mem::replace(slot, IrType::Null);
+        if is_compound_ir_type(&inner) {
+            stack.push(inner);
+        }
+    }
+    let mut stack = vec![root];
+    while let Some(mut ty) = stack.pop() {
+        match &mut ty {
+            IrType::List(f)
+            | IrType::ListView(f)
+            | IrType::FixedSizeList(f, _)
+            | IrType::LargeList(f)
+            | IrType::LargeListView(f) => push_if_compound(&mut stack, &mut f.data_type),
+            IrType::Struct(fields) => {
+                for f in fields.iter_mut() {
+                    push_if_compound(&mut stack, &mut f.data_type);
+                }
+            }
+            IrType::Dict { value, .. } => push_if_compound(&mut stack, value),
+            IrType::Map(map) => {
+                push_if_compound(&mut stack, &mut map.key.data_type);
+                push_if_compound(&mut stack, &mut map.value.data_type);
+            }
+            _ => {}
+        }
+        // Every direct child of `ty` is now `IrType::Null`, so dropping `ty`
+        // sees `has_compound_child(&ty) == false` and frees only its shell.
     }
 }
 
@@ -449,7 +755,6 @@ impl Clone for IrField {
             name: ManuallyDrop::new((*self.name).clone()),
             data_type: ManuallyDrop::new((*self.data_type).clone()),
             nullable: self.nullable,
-            dict_is_ordered: self.dict_is_ordered,
             metadata: ManuallyDrop::new((*self.metadata).clone()),
         }
     }
@@ -459,12 +764,10 @@ impl IrField {
     /// A field named `name` of `data_type`, nullable when `nullable`.
     #[must_use]
     pub fn new(name: impl Into<String>, data_type: IrType, nullable: bool) -> Self {
-        let dict_is_ordered = matches!(data_type, IrType::Dictionary(_, _)).then_some(false);
         Self {
             name: ManuallyDrop::new(name.into()),
             data_type: ManuallyDrop::new(data_type),
             nullable,
-            dict_is_ordered,
             metadata: ManuallyDrop::new(BTreeMap::new()),
         }
     }
@@ -502,19 +805,6 @@ impl IrField {
     #[must_use]
     pub fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata
-    }
-
-    /// Whether the dictionary values are ordered, or `None` for other types.
-    pub const fn dict_is_ordered(&self) -> Option<bool> {
-        self.dict_is_ordered
-    }
-
-    /// Sets dictionary ordering; leaves a non-dictionary field unchanged.
-    pub fn with_dict_is_ordered(mut self, ordered: bool) -> Self {
-        if self.dict_is_ordered.is_some() {
-            self.dict_is_ordered = Some(ordered);
-        }
-        self
     }
 
     /// The metadata, mutable.
@@ -704,7 +994,8 @@ pub enum ParquetFieldKind {
         /// The fields.
         children: Vec<ParquetField>,
     },
-    /// A list of any Arrow list type of the element.
+    /// A list of any list representation (`List`, `LargeList`, `ListView`,
+    /// `LargeListView`, or `FixedSizeList`).
     List {
         /// The element.
         element: Box<ParquetField>,
@@ -720,10 +1011,8 @@ pub enum ParquetFieldKind {
 
 /// One field of a batch and how a decoder assembles it from Parquet leaves.
 ///
-/// The levels are those of `par1_arrow::ParquetField`: the definition level
-/// `D` of a node and its repetition level `R` say for each of its slots what
-/// a definition level `d` and a repetition level `r` mean. The documentation
-/// of the Arrow conversion has the full table; the invariants are:
+/// The definition level `D` of a node and its repetition level `R` specify what
+/// each slot's definition level `d` and repetition level `r` mean:
 ///
 /// - a primitive leaf has the maximum levels of its column;
 /// - a struct is present at `D` and repeats with its parent's `R`;
@@ -1035,7 +1324,7 @@ mod tests {
             "List(item: Int32)"
         );
         assert_eq!(
-            IrType::Struct(vec![IrField::new("a", IrType::Utf8, false)]).to_string(),
+            IrType::Struct(vec![IrField::new("a", IrType::Utf8, false)].into()).to_string(),
             "Struct(a: Utf8)"
         );
         assert!(IrType::List(Box::new(IrField::new("x", IrType::Int32, true))).is_nested());
@@ -1046,21 +1335,21 @@ mod tests {
     fn cloned_schemas_preserve_nested_dictionary_ordering() {
         let dict = IrField::new(
             "item",
-            IrType::Dictionary(Box::new(IrType::Int32), Box::new(IrType::Utf8)),
+            IrType::Dict {
+                key: DictKey::I32,
+                value: Box::new(IrType::Utf8),
+                ordered: true,
+            },
             true,
         );
-        assert_eq!(dict.dict_is_ordered(), Some(false));
-        let list = IrField::new(
-            "items",
-            IrType::List(Box::new(dict.with_dict_is_ordered(true))),
-            false,
-        )
-        .with_dict_is_ordered(true);
-        assert_eq!(list.dict_is_ordered(), None);
+        let list = IrField::new("items", IrType::List(Box::new(dict)), false);
         let schema = IrSchema::new(vec![list]);
         let cloned = schema.clone();
         let element = cloned.field(0).unwrap().data_type().list_element().unwrap();
-        assert_eq!(element.dict_is_ordered(), Some(true));
+        assert!(matches!(
+            element.data_type(),
+            IrType::Dict { ordered: true, .. }
+        ));
     }
 
     #[test]
@@ -1104,7 +1393,7 @@ mod tests {
     #[test]
     fn parquet_fields_expose_their_leaves() {
         let struct_field = ParquetField::new(
-            IrField::new("s", IrType::Struct(vec![]), true),
+            IrField::new("s", IrType::Struct(vec![].into()), true),
             0,
             1,
             true,

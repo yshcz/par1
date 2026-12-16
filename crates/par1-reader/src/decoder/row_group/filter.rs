@@ -8,13 +8,15 @@ use std::time::Instant;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::schema::IrType;
-use par1_ir::{IrColumn, IrNulls, Mask};
+use std::sync::Arc;
+
+use par1_ir::{IrBatch, Mask, Validity};
 
 use super::super::adaptive::{FilterFeedback, rank_adaptive_filters};
-use super::types::{BoundColumn, FilterBinding, FilterChain, RowWindow, WindowColumn};
-use super::{RowGroupDecoder, checked_batch, chunk_ended};
+use super::types::{FilterBinding, FilterChain, MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn};
+use super::{RowGroupDecoder, chunk_ended};
 use crate::compact::{
-    compact_column, compact_ir_nulls, compact_shared_column, compact_sparse_view_column,
+    compact_column, compact_shared_column, compact_sparse_view_column, compact_validity,
 };
 use crate::filter::FilterOrder;
 use crate::filter::compile::{CompiledPred, FilterProg, TypedPred};
@@ -148,7 +150,10 @@ impl RowGroupDecoder {
             win.columns[col_idx] = match values {
                 Some(values) if !win.sel.is_empty() => {
                     debug_assert_eq!(values.len(), win.sel.selected_count());
-                    Self::selected_window_column(&self.columns[col_idx], self.dynamic, values)
+                    WindowColumn::Selected {
+                        col: values,
+                        rel_pos: None,
+                    }
                 }
                 _ => WindowColumn::Consumed,
             };
@@ -276,10 +281,12 @@ impl RowGroupDecoder {
         if win.sel.is_empty() {
             return Ok(());
         }
+        win.columns[col_idx].materialize(&self.columns[col_idx].ir_type)?;
         let rows_in = win.sel.selected_count() as u64;
         let start = Instant::now();
         match &win.columns[col_idx] {
-            WindowColumn::Selected(arr) => {
+            WindowColumn::Selected { col: arr, rel_pos } => {
+                debug_assert!(rel_pos.is_none());
                 debug_assert!(struct_path.is_empty());
                 debug_assert_eq!(arr.len(), win.sel.selected_count());
                 let rel_mask = filter_column(arr, None, compiled)?;
@@ -521,7 +528,7 @@ impl RowGroupDecoder {
                     // layout, not just the values column.
                     if self.dictionary_pruning
                         && flat_undecoded
-                        && !matches!(self.columns[col_idx].ir_type, IrType::Dictionary(_, _))
+                        && !matches!(self.columns[col_idx].ir_type, IrType::Dict { .. })
                     {
                         self.open_and_flush_column(col_idx)?;
                         let dict_key = DictCacheKey {
@@ -540,20 +547,14 @@ impl RowGroupDecoder {
                             key: &dict_key,
                             budget_bytes: self.dict_filter_budget,
                         };
+                        let col_ty = self.columns[col_idx].ir_type.clone();
                         let start = Instant::now();
                         let step = self.flat_decoder_mut(col_idx)?.filter_dict_hook(
                             &win.sel,
                             &dict,
                             filter.passes_null(),
                             &mut |dict_col| {
-                                run_column_filter(
-                                    dict_col,
-                                    &target.data_type,
-                                    0,
-                                    dict_col.len(),
-                                    None,
-                                    filter.as_ref(),
-                                )
+                                run_column_filter(dict_col, &col_ty, None, filter.as_ref())
                             },
                         )?;
                         if self.apply_filter_step(win, col_idx, *id, step, false, start)? {
@@ -574,20 +575,16 @@ impl RowGroupDecoder {
                         win.next_filter_pos = num_filters;
                         break;
                     }
+                    win.columns[col_idx].materialize(&self.columns[col_idx].ir_type)?;
                     let rows_in = win.sel.selected_count() as u64;
                     let start = Instant::now();
                     match &win.columns[col_idx] {
-                        WindowColumn::Selected(arr) => {
+                        WindowColumn::Selected { col: arr, rel_pos } => {
+                            debug_assert!(rel_pos.is_none());
                             debug_assert!(struct_path.is_empty());
                             debug_assert_eq!(arr.len(), win.sel.selected_count());
-                            let rel_mask = run_column_filter(
-                                arr,
-                                &target.data_type,
-                                0,
-                                arr.len(),
-                                None,
-                                filter.as_ref(),
-                            )?;
+                            let rel_mask =
+                                run_column_filter(arr, &target.data_type, None, filter.as_ref())?;
                             if exclusive_filter_only {
                                 win.columns[col_idx] = WindowColumn::Consumed;
                             }
@@ -597,35 +594,30 @@ impl RowGroupDecoder {
                             let leaf = struct_leaf(arr, struct_path)?;
                             if win.sel.is_all() {
                                 let mask = run_column_filter(
-                                    leaf.column,
+                                    leaf.column(),
                                     &target.data_type,
-                                    leaf.start,
-                                    leaf.len,
                                     leaf.ancestor_mask(),
                                     filter.as_ref(),
                                 )?;
                                 self.apply_window_mask(win, mask.mask())?;
                             } else {
-                                let leaf_column =
-                                    leaf.column.clone().slice(leaf.start, leaf.len)?;
+                                let leaf_column = leaf.column().clone();
                                 let compact_leaf =
                                     compact_column(leaf_column, &target.data_type, &win.sel)?;
                                 let compact_ancestor = if let Some(mask) = leaf.ancestor_mask() {
                                     let mut bits = BitBufferBuilder::new(mask.len());
                                     bits.append_bitmap(mask.bytes(), mask.offset(), mask.len());
-                                    compact_ir_nulls(
-                                        IrNulls::from_valid_bits(bits.finish_bitmap()),
-                                        &win.sel,
-                                    )?
+                                    match Validity::from_bitmap(bits.finish_bitmap()) {
+                                        Some(v) => compact_validity(v, &win.sel)?,
+                                        None => None,
+                                    }
                                 } else {
                                     None
                                 };
                                 let rel_mask = run_column_filter(
                                     &compact_leaf,
                                     &target.data_type,
-                                    0,
-                                    compact_leaf.len(),
-                                    compact_ancestor.as_ref().map(IrNulls::mask),
+                                    compact_ancestor.as_ref().map(Validity::mask),
                                     filter.as_ref(),
                                 )?;
                                 self.apply_relative_mask(win, rel_mask.mask())?;
@@ -666,6 +658,9 @@ impl RowGroupDecoder {
                         win.next_filter_pos = num_filters;
                         break;
                     }
+                    for &c in col_indices {
+                        win.columns[c].materialize(&self.columns[c].ir_type)?;
+                    }
                     let rows_in = win.sel.selected_count() as u64;
                     let start = Instant::now();
                     let mut cols = Vec::with_capacity(col_indices.len());
@@ -674,7 +669,8 @@ impl RowGroupDecoder {
                             WindowColumn::Dense(col) => {
                                 compact_shared_column(col, field.data_type(), &win.sel)?
                             }
-                            WindowColumn::Selected(col) => {
+                            WindowColumn::Selected { col, rel_pos } => {
+                                debug_assert!(rel_pos.is_none());
                                 debug_assert_eq!(col.len(), win.sel.selected_count());
                                 col.clone()
                             }
@@ -684,7 +680,8 @@ impl RowGroupDecoder {
                         };
                         cols.push(col);
                     }
-                    let batch = checked_batch(schema, cols, win.sel.selected_count())?;
+                    let batch =
+                        IrBatch::try_new(Arc::clone(schema), cols, win.sel.selected_count())?;
                     let mask = run_batch_filter(&batch, filter.as_ref())?;
                     if win.sel.is_all() {
                         self.apply_window_mask(win, mask.mask())?;
@@ -708,33 +705,20 @@ impl RowGroupDecoder {
         Ok(())
     }
 
-    pub(super) fn dense_window_column(
-        _column: &BoundColumn,
-        _filters_active: bool,
-        data: IrColumn,
-    ) -> WindowColumn {
-        WindowColumn::Dense(data)
-    }
-
-    pub(super) fn selected_window_column(
-        _column: &BoundColumn,
-        _filters_active: bool,
-        data: IrColumn,
-    ) -> WindowColumn {
-        WindowColumn::Selected(data)
-    }
-
     /// Drops any `WindowColumn::Selected` entries once `win.sel` becomes empty.
     fn drop_selected_columns(win: &mut RowWindow) {
         for col in &mut win.columns {
-            if matches!(col, WindowColumn::Selected(_)) {
+            if matches!(col, WindowColumn::Selected { .. }) {
                 *col = WindowColumn::Consumed;
             }
         }
     }
 
-    /// Compacts any existing `WindowColumn::Selected` columns in `win`
-    /// according to `rel_sel` (whose length equals the prior `selected_count`).
+    /// Narrows any existing `WindowColumn::Selected` columns in `win` according
+    /// to `rel_sel` (whose length equals the prior `selected_count`), deferring
+    /// physical gathering via ascending `u16` positions when `col.len() <= 65_536`.
+    /// Sparse byte-view columns dropping below 25% cumulative survival are still
+    /// compacted eagerly so dead page buffers are released right away.
     fn compact_selected_columns(
         &self,
         win: &mut RowWindow,
@@ -747,19 +731,75 @@ impl RowGroupDecoder {
         if rel_sel.is_all() {
             return Ok(());
         }
-        let release_sparse_views = rel_sel.selected_count().saturating_mul(4) < rel_sel.len();
+        let next_len = rel_sel.selected_count();
+        let eager_release_views = next_len.saturating_mul(4) < rel_sel.len();
         for (c, win_col) in win.columns.iter_mut().enumerate() {
-            if matches!(win_col, WindowColumn::Selected(_)) {
-                let WindowColumn::Selected(col) =
-                    std::mem::replace(win_col, WindowColumn::Consumed)
-                else {
-                    unreachable!();
+            if !matches!(win_col, WindowColumn::Selected { .. }) {
+                continue;
+            }
+            let WindowColumn::Selected { col, rel_pos } =
+                std::mem::replace(win_col, WindowColumn::Consumed)
+            else {
+                unreachable!();
+            };
+            if col.len() <= MAX_FILTER_WINDOW_ROWS {
+                let next_pos = match rel_pos {
+                    Some(mut pos) => {
+                        debug_assert_eq!(pos.len(), rel_sel.len());
+                        let mut write = 0usize;
+                        for run in rel_sel.iter_runs() {
+                            for r in run {
+                                pos[write] = pos[r];
+                                write += 1;
+                            }
+                        }
+                        pos.truncate(write);
+                        pos
+                    }
+                    None => {
+                        debug_assert_eq!(col.len(), rel_sel.len());
+                        let mut pos = Vec::with_capacity(next_len);
+                        for run in rel_sel.iter_runs() {
+                            for r in run {
+                                pos.push(r as u16);
+                            }
+                        }
+                        pos
+                    }
                 };
-                let mut compacted = compact_column(col, &self.columns[c].ir_type, rel_sel)?;
-                if release_sparse_views {
+                let is_view = matches!(
+                    self.columns[c].ir_type,
+                    IrType::Utf8View | IrType::BinaryView
+                );
+                if is_view && next_len.saturating_mul(4) < col.len() {
+                    let gathered = crate::gather::gather_u16_indices(
+                        &col,
+                        &self.columns[c].ir_type,
+                        &next_pos,
+                    )?;
+                    let compacted = compact_sparse_view_column(gathered, &[], 0, false)?;
+                    *win_col = WindowColumn::Selected {
+                        col: compacted,
+                        rel_pos: None,
+                    };
+                } else {
+                    *win_col = WindowColumn::Selected {
+                        col,
+                        rel_pos: Some(next_pos),
+                    };
+                }
+            } else {
+                let materialized =
+                    WindowColumn::materialize_selected(col, &self.columns[c].ir_type, rel_pos)?;
+                let mut compacted =
+                    compact_column(materialized, &self.columns[c].ir_type, rel_sel)?;
+                if eager_release_views {
                     compacted = compact_sparse_view_column(compacted, &[], 0, false)?;
                 }
-                *win_col = Self::selected_window_column(&self.columns[c], self.dynamic, compacted);
+                *win_col = WindowColumn::Selected {
+                    col: compacted,
+                    rel_pos: None,
+                };
             }
         }
         Ok(())
@@ -771,7 +811,7 @@ impl RowGroupDecoder {
         let has_selected = win
             .columns
             .iter()
-            .any(|col| matches!(col, WindowColumn::Selected(_)));
+            .any(|col| matches!(col, WindowColumn::Selected { .. }));
         if !has_selected {
             win.sel.and_mask(mask);
             return Ok(());
@@ -796,7 +836,7 @@ impl RowGroupDecoder {
         let has_selected = win
             .columns
             .iter()
-            .any(|col| matches!(col, WindowColumn::Selected(_)));
+            .any(|col| matches!(col, WindowColumn::Selected { .. }));
         if has_selected {
             let rel_sel = WindowSelection::from_mask(rel_mask);
             self.compact_selected_columns(win, &rel_sel)?;

@@ -221,7 +221,7 @@ impl FlatLeaf {
     fn finish_selected(
         &mut self,
         len: usize,
-        nulls: Option<par1_ir::IrNulls>,
+        nulls: Option<par1_ir::Validity>,
         compact_views: bool,
     ) -> Result<IrColumn> {
         if compact_views {

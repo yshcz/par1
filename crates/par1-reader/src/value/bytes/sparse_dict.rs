@@ -562,8 +562,9 @@ mod tests {
         encode_dictionary_page_header,
     };
     use par1_format::types::{Compression, CompressionCodec, Encoding};
+    use par1_ir::IrData;
     use par1_ir::bitmap::BitBufferBuilder;
-    use par1_ir::column::IrData;
+    use par1_ir::buffer::IrBuf;
     use par1_ir::schema::IrType;
 
     use super::*;
@@ -621,17 +622,18 @@ mod tests {
     }
 
     fn view_bytes(col: &par1_ir::IrColumn) -> Vec<Option<Vec<u8>>> {
-        let IrData::View { views, buffers } = col.data() else {
-            panic!("expected View column");
+        let (views, buffers) = match col.data() {
+            IrData::BinaryView(leaf) => (leaf.as_slice(), leaf.buffers()),
+            IrData::Utf8View(leaf) => (leaf.as_slice(), leaf.buffers()),
+            _ => panic!("expected View column"),
         };
-        let slice = &views.as_slice()[col.offset()..col.offset() + col.len()];
-        let nulls = col.nulls().map(|n| n.mask());
+        let nulls = col.mask();
         (0..col.len())
             .map(|i| {
-                if nulls.as_ref().is_some_and(|m| !m.is_valid(i)) {
+                if nulls.is_some_and(|m| !m.is_valid(i)) {
                     return None;
                 }
-                let v = slice[i];
+                let v = views[i];
                 let len = (v as u32) as usize;
                 if len <= 12 {
                     let raw = v.to_le_bytes();
@@ -639,7 +641,7 @@ mod tests {
                 } else {
                     let buf_idx = ((v >> 64) as u32) as usize;
                     let off = ((v >> 96) as u32) as usize;
-                    Some(buffers[buf_idx].bytes()[off..off + len].to_vec())
+                    Some(buffers[buf_idx].as_bytes()[off..off + len].to_vec())
                 }
             })
             .collect()
@@ -715,10 +717,7 @@ mod tests {
             nulls_b.append(b);
         }
         let col = v_strict
-            .finish_selected_ir(
-                7,
-                Some(par1_ir::IrNulls::from_valid_bits(nulls_b.finish_bitmap())),
-            )
+            .finish_selected_ir(7, par1_ir::Validity::from_bitmap(nulls_b.finish_bitmap()))
             .unwrap();
         let got = view_bytes(&col);
         assert_eq!(
@@ -734,8 +733,13 @@ mod tests {
             ]
         );
         // Compact DirectPack: duplicate key 3 packed ONCE, zero full dict pinned.
-        if let IrData::View { buffers, .. } = col.data() {
-            let total_buf_bytes: usize = buffers.iter().map(|b| b.bytes().len()).sum();
+        let buffers = match col.data() {
+            IrData::BinaryView(leaf) => Some(leaf.buffers()),
+            IrData::Utf8View(leaf) => Some(leaf.buffers()),
+            _ => None,
+        };
+        if let Some(buffers) = buffers {
+            let total_buf_bytes: usize = buffers.iter().map(|b| b.len()).sum();
             assert!(
                 total_buf_bytes < 512,
                 "expected compact DirectPack arena, got {total_buf_bytes} bytes"
@@ -994,7 +998,7 @@ mod tests {
             pages,
             num_rows as u64,
             0,
-            Fixed::new(Native::<i32>::new(), IrData::Int32),
+            Fixed::new(Native::<i32>::new(), IrType::Int32, IrBuf::into_raw),
         );
         let sparse_sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(
             (0..100)
@@ -1005,11 +1009,12 @@ mod tests {
             .read_selected(&sparse_sel, &IrType::Int32, true)
             .unwrap();
         assert_eq!(consumed0, 100);
-        let IrData::Int32(vals0) = col0.data() else {
+        let IrData::Int32(buf0) = col0.data() else {
             panic!("expected Int32");
         };
+        let vals0 = &buf0.as_slice()[col0.offset()..col0.offset() + col0.len()];
         assert_eq!(
-            vals0.as_slice(),
+            vals0,
             &[dict_vals[3], dict_vals[17], dict_vals[42], dict_vals[95]]
         );
 
@@ -1017,11 +1022,12 @@ mod tests {
             .read_selected(&WindowSelection::All(500), &IrType::Int32, true)
             .unwrap();
         assert_eq!(consumed1, 500);
-        let IrData::Int32(vals1) = col1.data() else {
+        let IrData::Int32(buf1) = col1.data() else {
             panic!("expected Int32");
         };
+        let vals1 = &buf1.as_slice()[col1.offset()..col1.offset() + col1.len()];
         let expected1: Vec<i32> = (100..600).map(|i| dict_vals[i % 512]).collect();
-        assert_eq!(vals1.as_slice(), expected1.as_slice());
+        assert_eq!(vals1, expected1.as_slice());
 
         // 2. NestedLeaf (non-repeated nullable leaf): sparse window selecting
         //    only null rows skips dictionary decompression completely.
@@ -1054,7 +1060,11 @@ mod tests {
             pages,
             100,
             shape,
-            Box::new(Fixed::new(Native::<i32>::new(), IrData::Int32)),
+            Box::new(Fixed::new(
+                Native::<i32>::new(),
+                IrType::Int32,
+                IrBuf::into_raw,
+            )),
         );
         // Select even rows 0, 2, 4 (all def == 0 -> all NULL).
         nested.begin_selected(true, 3, 100);
@@ -1068,7 +1078,7 @@ mod tests {
         assert_eq!(batch.rows, 3);
         let col = batch.values.take().unwrap();
         assert_eq!(col.len(), 3);
-        assert_eq!(col.nulls().map_or(0, |n| n.null_count()), 3);
+        assert_eq!(col.null_count(), 3);
         // Only the 1 data page was decompressed; the ZSTD dictionary page was
         // never decompressed.
         assert_eq!(nested.take_page_metrics().pages_decompressed, 1);
@@ -1079,11 +1089,12 @@ mod tests {
         assert_eq!(batch.rows, 10);
         let col_dense = batch.values.take().unwrap();
         assert_eq!(col_dense.len(), 10);
-        assert_eq!(col_dense.nulls().map_or(0, |n| n.null_count()), 5);
-        let IrData::Int32(dense_vals) = col_dense.data() else {
+        assert_eq!(col_dense.null_count(), 5);
+        let IrData::Int32(dense_buf) = col_dense.data() else {
             panic!("expected Int32");
         };
-        let dense_slice = dense_vals.as_slice();
+        let dense_slice =
+            &dense_buf.as_slice()[col_dense.offset()..col_dense.offset() + col_dense.len()];
         for (idx, row) in (5usize..15).enumerate() {
             if row % 2 == 1 {
                 assert_eq!(dense_slice[idx], dict_vals[row / 2]);

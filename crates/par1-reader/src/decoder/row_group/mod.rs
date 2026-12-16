@@ -13,8 +13,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::IrBatch;
+use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrSchema;
-use par1_ir::{IrBatch, IrColumn};
 
 use super::adaptive::FilterFeedback;
 use super::{DecodeMetrics, FilterMetrics, RowGroupReport};
@@ -36,7 +37,6 @@ pub(crate) use types::{
     RowGroupInit, RowWindow, WindowFilterStep,
 };
 use types::{ColumnCursor, OpenRowGroup, PayloadPageTracker, RowGroupStage};
-use window_state::split_column;
 
 /// Window size used to evaluate `FilterOnly` columns when `Projection::None`
 /// emits one coalesced 0-column batch per row group.
@@ -153,6 +153,10 @@ pub struct RowGroupDecoder {
     /// present in both a `FilterOnly` flat column and an `OutputOnly` nested
     /// column (`None` for all other row groups).
     shared_pages: Option<(Arc<SharedPageCache>, Vec<usize>)>,
+    /// Reusable batch payload and validity buffers for [`Self::next_batch_into`].
+    pool: BufPool,
+    /// Whether flat leaf decodes inside the active call lease from [`Self::pool`].
+    pooled: bool,
 }
 
 impl RowGroupDecoder {
@@ -278,6 +282,8 @@ impl RowGroupDecoder {
             scratch_to_decode: Vec::with_capacity(active_columns),
             has_nested_columns,
             shared_pages,
+            pool: BufPool::new(),
+            pooled: false,
         }
     }
 
@@ -460,7 +466,7 @@ impl RowGroupDecoder {
     pub(crate) fn ready_rows(&self) -> usize {
         self.ready_batches
             .iter()
-            .map(|(b, _)| b.row_count())
+            .map(|(b, _)| b.num_rows())
             .sum::<usize>()
             + self.carried_proj_none_rows
     }
@@ -581,11 +587,12 @@ impl RowGroupDecoder {
                 if keep == 0 {
                     break;
                 }
-                if batch.row_count() <= keep {
-                    keep -= batch.row_count();
+                if batch.num_rows() <= keep {
+                    keep -= batch.num_rows();
                     trimmed.push_back((batch, end_pos));
                 } else {
-                    trimmed.push_back((batch.slice(0, keep).expect("trim fits batch"), end_pos));
+                    trimmed
+                        .push_back((batch.into_slice(0, keep).expect("trim fits batch"), end_pos));
                     keep = 0;
                 }
             }
@@ -682,27 +689,6 @@ fn compute_effective_batch_rows(
     batch_size.min(by_bytes.max(1)).max(1)
 }
 
-fn checked_batch(schema: &Arc<IrSchema>, columns: Vec<IrColumn>, len: usize) -> Result<IrBatch> {
-    for (field, column) in schema.fields().iter().zip(&columns) {
-        if !field.is_nullable() && crate::gather::null_count(column) != 0 {
-            return Err(ParquetError::general_fmt(format_args!(
-                "Cannot assemble a batch: Column '{}' is declared as non-nullable but contains null values",
-                field.name()
-            )));
-        }
-    }
-    Ok(IrBatch::new(Arc::clone(schema), columns, len)?)
-}
-
-fn split_batch(batch: IrBatch, at: usize) -> Result<(IrBatch, IrBatch)> {
-    let (schema, cols, rows) = batch.into_parts();
-    let (heads, tails) = cols.into_iter().map(|col| split_column(col, at)).unzip();
-    Ok((
-        IrBatch::new(Arc::clone(&schema), heads, at)?,
-        IrBatch::new(schema, tails, rows - at)?,
-    ))
-}
-
 /// The error of a column chunk that ends before the rows its footer gives.
 fn chunk_ended(column: &BoundColumn, row_group: usize) -> ParquetError {
     ParquetError::general_fmt(format_args!(
@@ -712,6 +698,89 @@ fn chunk_ended(column: &BoundColumn, row_group: usize) -> ParquetError {
 }
 
 impl RowGroupDecoder {
+    /// Runs `f` with `self.pooled` enabled (and `pool` temporarily swapped in
+    /// when `Some`), restoring both even if `f` unwinds.
+    pub(crate) fn with_pool<R>(
+        &mut self,
+        pool: Option<&mut BufPool>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        struct PoolGuard<'a, 'b> {
+            rg: &'a mut RowGroupDecoder,
+            external: Option<&'b mut BufPool>,
+            prev_pooled: bool,
+        }
+        impl Drop for PoolGuard<'_, '_> {
+            fn drop(&mut self) {
+                self.rg.pooled = self.prev_pooled;
+                if let Some(ext) = self.external.as_deref_mut() {
+                    std::mem::swap(ext, &mut self.rg.pool);
+                }
+            }
+        }
+        let prev_pooled = self.pooled;
+        if let Some(ext) = pool {
+            std::mem::swap(ext, &mut self.pool);
+            self.pooled = true;
+            let guard = PoolGuard {
+                rg: self,
+                external: Some(ext),
+                prev_pooled,
+            };
+            f(guard.rg)
+        } else {
+            self.pooled = false;
+            let guard = PoolGuard {
+                rg: self,
+                external: None,
+                prev_pooled,
+            };
+            f(guard.rg)
+        }
+    }
+
+    /// Recycles any uniquely owned allocations held by `*slot` into this
+    /// decoder's pool and decodes the next batch into `*slot`.
+    ///
+    /// Returns `Ok(true)` when `*slot` holds the next batch, `Ok(false)` at
+    /// end-of-row-group (leaving `*slot` as `None`), or `Err(e)` on decode
+    /// failure (leaving `*slot` as `None`).
+    pub fn next_batch_into(&mut self, slot: &mut Option<IrBatch>) -> Result<bool> {
+        if self.is_done() {
+            slot.take();
+            self.pool.clear();
+            return Ok(false);
+        }
+        if let Some(prev) = slot.take() {
+            prev.recycle_into(&mut self.pool);
+        }
+        struct FlagGuard<'a>(&'a mut RowGroupDecoder, bool);
+        impl Drop for FlagGuard<'_> {
+            fn drop(&mut self) {
+                self.0.pooled = self.1;
+            }
+        }
+        let prev_pooled = self.pooled;
+        self.pooled = true;
+        let guard = FlagGuard(self, prev_pooled);
+        let next = guard.0.next_batch();
+        drop(guard);
+        match next {
+            Some(Ok(batch)) => {
+                *slot = Some(batch);
+                Ok(true)
+            }
+            Some(Err(err)) => {
+                self.pool.clear();
+                Err(err)
+            }
+            None => {
+                self.pool.clear();
+                Ok(false)
+            }
+        }
+    }
+
     /// Yields the next batch in row order.
     pub fn next_batch(&mut self) -> Option<Result<IrBatch>> {
         if self.is_done() {
@@ -730,7 +799,7 @@ impl RowGroupDecoder {
         self.drain_page_metrics();
         match result {
             Ok(Some((batch, rg_end))) => {
-                let rows = batch.row_count();
+                let rows = batch.num_rows();
                 self.rows_emitted += rows;
                 self.total_emitted_ever += rows;
                 self.emitted_rg_end = self.emitted_rg_end.max(rg_end);

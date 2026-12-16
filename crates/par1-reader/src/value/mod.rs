@@ -24,8 +24,8 @@ use par1_format::types::Encoding;
 use par1_ir::Mask;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::IrData;
-use par1_ir::{IrColumn, IrNulls};
+use par1_ir::buffer::{BufPool, MutRawBuf};
+use par1_ir::{IrColumn, RawBuf, Validity};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::{
@@ -687,7 +687,7 @@ impl Slots<'_> {
         if rows >= self.len {
             Ok(Mask::with_valid(self.bits, 0, self.len, self.valid)?)
         } else {
-            Ok(Mask::new(self.bits, 0, rows)?)
+            Ok(Mask::try_new(self.bits, 0, rows)?)
         }
     }
 
@@ -724,16 +724,45 @@ fn rows_for(bits: &[u8], len: usize, t: usize) -> usize {
 #[derive(Default)]
 pub(crate) struct Batch {
     validity: Option<BitBufferBuilder>,
+    pending_validity: Option<Vec<u8>>,
     nulls: usize,
     len: usize,
     pub(crate) capacity: usize,
 }
 
 impl Batch {
+    pub(crate) fn prepare_pool(&mut self, pool: &mut BufPool, slot: usize) {
+        if self.validity.is_none() && self.pending_validity.is_none() {
+            let buf = pool.take_vec::<u8>(slot);
+            if buf.capacity() > 0 {
+                self.pending_validity = Some(buf);
+            }
+        }
+    }
+
+    pub(crate) fn release_pool(&mut self, pool: &mut BufPool, slot: usize) {
+        if let Some(buf) = self.pending_validity.take()
+            && let Some(spare) = MutRawBuf::from_vec(buf)
+        {
+            pool.put(slot, spare);
+        }
+    }
+
     fn validity(&mut self) -> &mut BitBufferBuilder {
         let (len, capacity) = (self.len, self.capacity);
+        let pending = &mut self.pending_validity;
         self.validity.get_or_insert_with(|| {
-            let mut b = BitBufferBuilder::new(capacity.max(len));
+            let mut b = match pending.take() {
+                Some(buf) => {
+                    let mut b = BitBufferBuilder::from_vec(buf);
+                    let need = capacity.max(len);
+                    if need > 0 {
+                        b.try_reserve(need).expect("cannot allocate bitmap");
+                    }
+                    b
+                }
+                None => BitBufferBuilder::new(capacity.max(len)),
+            };
             b.append_n(len, true);
             b
         })
@@ -806,13 +835,14 @@ impl Batch {
         Ok(b.try_reserve(n)?)
     }
 
-    pub(crate) fn take_ir(&mut self) -> (usize, Option<IrNulls>) {
+    pub(crate) fn take_ir(&mut self) -> (usize, Option<Validity>) {
         let len = std::mem::take(&mut self.len);
         let nulls = std::mem::take(&mut self.nulls);
-        let validity = self.validity.take().map(|b| {
+        let validity = self.validity.take().and_then(|b| {
             let (bits, written) = b.finish();
             debug_assert_eq!(written, len);
-            IrNulls::new(par1_ir::column::IrBuf::from_vec(bits), 0, len, Some(nulls))
+            // SAFETY: `nulls` counts every zero bit written into `self.validity`.
+            unsafe { Validity::with_null_count_unchecked(RawBuf::from_vec(bits), 0, len, nulls) }
                 .expect("count and width match the constructed bitmap")
         });
         (len, validity)
@@ -926,8 +956,17 @@ pub(crate) trait ValueDecoder: Send + 'static {
         n: usize,
     ) -> Result<()>;
 
+    /// Leases optional reusable allocations for the next batch starting at
+    /// `base_slot` inside `pool` and disables output shrink-to-fit until the
+    /// batch finishes or [`Self::release_pool`] runs.
+    fn prepare_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
+
+    /// Disables pooled mode and returns any untouched leased allocation to
+    /// `pool` starting at `base_slot`.
+    fn release_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
+
     /// Takes the batch of `len` slots, leaving the buffers empty.
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
+    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn>;
 
     /// The `n` PLAIN values of `body` and entries that must not be returned.
     /// Returns `None` when the values cannot fit one column. The decoder
@@ -1020,7 +1059,7 @@ pub(crate) trait ValueDecoder: Send + 'static {
     }
 
     /// Finishes a selective batch (e.g. compacting sparse byte-view buffers).
-    fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+    fn finish_selected_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
         self.finish_ir(len, nulls)
     }
 
@@ -1097,7 +1136,9 @@ pub(crate) trait DynValueDecoder: Send + 'static {
     ) -> Result<usize>;
     fn nulls(&mut self, n: usize) -> Result<()>;
     fn skip(&mut self, values: &mut dyn Any, n: usize) -> Result<()>;
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
+    fn prepare_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
+    fn release_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
+    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn>;
     fn dictionary_column(
         &mut self,
         body: &PageBuffer,
@@ -1125,7 +1166,7 @@ pub(crate) trait DynValueDecoder: Send + 'static {
         mask: &ValueMask<'_>,
         ctl: &mut DecodeCtl<'_>,
     ) -> Result<MaskedStep>;
-    fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn>;
+    fn finish_selected_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn>;
     fn supports_sparse_dict(&self) -> bool;
     fn resolve_sparse_dict(
         &mut self,
@@ -1197,7 +1238,15 @@ impl<F: ValueDecoder> DynValueDecoder for F {
         ValueDecoder::skip(self, values, n)
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        ValueDecoder::prepare_pool(self, pool, base_slot);
+    }
+
+    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        ValueDecoder::release_pool(self, pool, base_slot);
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
         ValueDecoder::finish_ir(self, len, nulls)
     }
 
@@ -1267,7 +1316,7 @@ impl<F: ValueDecoder> DynValueDecoder for F {
         ValueDecoder::decode_masked(self, values, mask, ctl)
     }
 
-    fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+    fn finish_selected_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
         ValueDecoder::finish_selected_ir(self, len, nulls)
     }
 
@@ -2092,8 +2141,8 @@ impl ValueDecoder for NullValues {
         Ok(())
     }
 
-    fn finish_ir(&mut self, len: usize, _nulls: Option<IrNulls>) -> Result<IrColumn> {
-        Ok(IrColumn::new(IrData::Null, 0, len, None)?)
+    fn finish_ir(&mut self, len: usize, _nulls: Option<Validity>) -> Result<IrColumn> {
+        Ok(IrColumn::from_null(len))
     }
 }
 

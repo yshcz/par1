@@ -25,7 +25,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::buffer::IrBuf;
-use par1_ir::{IrColumn, IrNulls};
+use par1_ir::{IrColumn, Validity};
 use par1_kernel::dict::gather::{OffsetDictionary, ViewDictionary};
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
 use par1_kernel::rle::HybridDecoder;
@@ -261,7 +261,7 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
         self.inner.skip(values, n)
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
         self.inner.finish_ir(len, nulls)
     }
 
@@ -381,6 +381,14 @@ impl<O: ByteOffset> ValueDecoder for LossyOffsets<O> {
             Values::Encoded(_) => unreachable!(),
         };
         Ok(MaskedStep::Done(consumed_rows))
+    }
+
+    fn prepare_pool(&mut self, pool: &mut par1_ir::buffer::BufPool, base_slot: usize) {
+        self.inner.prepare_pool(pool, base_slot);
+    }
+
+    fn release_pool(&mut self, pool: &mut par1_ir::buffer::BufPool, base_slot: usize) {
+        self.inner.release_pool(pool, base_slot);
     }
 }
 
@@ -659,11 +667,11 @@ impl ValueDecoder for LossyViews {
         self.inner.skip(values, n)
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
         self.inner.finish_ir(len, nulls)
     }
 
-    fn finish_selected_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+    fn finish_selected_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
         self.inner.finish_selected_ir(len, nulls)
     }
 
@@ -855,5 +863,13 @@ impl ValueDecoder for LossyViews {
         ctx: &mut DictSelectCtl<'_, '_>,
     ) -> Result<bool> {
         self.inner.eval_select_dict_page(values, ctx)
+    }
+
+    fn prepare_pool(&mut self, pool: &mut par1_ir::buffer::BufPool, base_slot: usize) {
+        self.inner.prepare_pool(pool, base_slot);
+    }
+
+    fn release_pool(&mut self, pool: &mut par1_ir::buffer::BufPool, base_slot: usize) {
+        self.inner.release_pool(pool, base_slot);
     }
 }

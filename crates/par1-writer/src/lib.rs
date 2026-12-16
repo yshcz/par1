@@ -31,13 +31,13 @@
 //! ```
 //! use std::sync::Arc;
 //!
-//! use par1_ir::{IrBatch, IrBuf, IrColumn, IrData, IrField, IrSchema, IrType};
+//! use par1_ir::{IrBatch, IrBuf, IrColumn, IrField, IrSchema, IrType};
 //! use par1_writer::{ParquetWriter, WriteOptions};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let schema = Arc::new(IrSchema::new(vec![IrField::new("id", IrType::Int64, false)]));
-//! let column = IrColumn::new(IrData::Int64(IrBuf::from_vec(vec![1, 2, 3])), 0, 3, None)?;
-//! let batch = IrBatch::new(Arc::clone(&schema), vec![column], 3)?;
+//! let column = IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1i64, 2, 3]), 0, 3, None)?;
+//! let batch = IrBatch::try_new(Arc::clone(&schema), vec![column], 3)?;
 //!
 //! let options = WriteOptions::new().with_max_row_group_rows(Some(1024));
 //!
@@ -57,6 +57,7 @@ pub mod file;
 pub mod input;
 pub mod io;
 mod leaf;
+pub mod levels;
 pub mod options;
 pub mod row;
 mod schema;
@@ -67,9 +68,10 @@ mod writer;
 
 pub use column::{ColumnEncoder, EncodedChunk};
 pub use file::ColumnCloseResult;
-pub use input::{ColumnInput, InputKind, RunEndWidth, VerifiedDictId, VerifiedToken};
+pub use input::{ColumnInput, InputKind, IrColumnInput, RunEndWidth};
 pub use io::{AsyncWriteSink, WriteFuture};
-pub use leaf::{FlatLeafValues, IrLeaf, LeafPayload, WriteLeaf, shred_column, shred_column_into};
+pub use leaf::{FlatLeafValues, LeafPayload, WriteLeaf, shred_column, shred_column_into};
+pub use levels::{Layer, Levels, ListOffsets};
 pub use options::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion,
     DeltaBinaryPackedOptions, StatisticsLevel, WriteOptions,

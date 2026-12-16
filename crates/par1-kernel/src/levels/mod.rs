@@ -15,7 +15,7 @@ pub mod mask;
 pub mod nested;
 
 pub use decode::LevelDecoder;
-pub use par1_ir::levels::skip_rows;
+pub use par1_ir::mask::skip_rows;
 
 /// Streaming RLE / bit-packed hybrid encoder of 1-bit definition levels.
 ///

@@ -1,10 +1,10 @@
 //! Remapping normalized dictionary input to the Parquet dictionary.
 
 use super::mask_window;
-use crate::leaf::{FlatLeafValues, FlatValuesView, KeyedLeafView, LeafColumnData};
+pub(crate) use crate::leaf::KeyedLeafView;
+use crate::leaf::{FlatLeafValues, FlatValuesView, LeafColumnData};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
-use par1_ir::buffer::DictId;
 use par1_ir::buffer::RawBuf;
 use par1_ir::mask::valid_runs;
 use par1_ir::schema::IrType;
@@ -17,8 +17,7 @@ pub(crate) fn keyed_values(mut data_type: &IrType) -> (&IrType, bool) {
     let mut keyed = false;
     loop {
         match data_type {
-            IrType::Dictionary(_, values) => data_type = values,
-            IrType::RunEndEncoded(_, values) => data_type = values.data_type(),
+            IrType::Dict { value, .. } => data_type = value,
             IrType::Null => return (&INT32, keyed),
             IrType::Boolean => return (data_type, false),
             _ => return (data_type, keyed),
@@ -36,8 +35,6 @@ pub(crate) fn keyed_state<'a, T: Default>(
         .is_keyed()
         .then(|| &mut **slot.get_or_insert_with(Box::default))
 }
-
-pub(crate) type KeyedInput<'a> = KeyedLeafView<'a>;
 
 #[inline(never)]
 fn visit_buffers(values: FlatValuesView<'_>, visit: &mut dyn FnMut(&RawBuf) -> bool) -> bool {
@@ -60,7 +57,6 @@ fn visit_buffers(values: FlatValuesView<'_>, visit: &mut dyn FnMut(&RawBuf) -> b
 /// the lifetime of the memoized conversion or remapping table.
 #[derive(Debug, Default)]
 pub(crate) struct Cached {
-    dict_id: Option<(DictId, usize, usize)>,
     window: Option<Window>,
     buffers: Vec<RawBuf>,
 }
@@ -94,28 +90,15 @@ impl Window {
 
 impl Cached {
     pub(crate) fn is_of(&mut self, values: FlatValuesView<'_>) -> bool {
-        if let Some(id) = values.dict_id() {
-            let key = (id, values.offset(), values.len());
-            if self.dict_id == Some(key) {
-                return true;
-            }
-            self.clear();
-            self.dict_id = Some(key);
-            return false;
-        }
         let window = Window::of(values);
-        let same = self.dict_id.is_none() && self.window.as_ref() == Some(&window) && {
+        let same = self.window.as_ref() == Some(&window) && {
             let mut old = self.buffers.iter();
             visit_buffers(values, &mut |new| {
                 old.next().is_some_and(|old| {
+                    // `self.buffers` holds strong references to the prior immutable buffers,
+                    // so their backing allocations stay live and addresses cannot be reused.
                     (old.is_empty() && new.is_empty())
-                        || (old.alloc_id() == new.alloc_id()
-                                && old
-                                    .allocation_range()
-                                    .is_some_and(|range| Some(range) == new.allocation_range())
-                                // Claimed coordinates do not authorize skipping layout
-                                // validation when the adapter supplies different bytes.
-                                && std::ptr::eq(old.as_bytes(), new.as_bytes()))
+                        || std::ptr::eq(old.as_bytes(), new.as_bytes())
                 })
             }) && old.next().is_none()
         };
@@ -131,7 +114,6 @@ impl Cached {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.dict_id = None;
         self.window = None;
         self.buffers.clear();
     }
@@ -168,7 +150,7 @@ impl Remap {
     #[inline]
     pub(crate) fn map(
         &mut self,
-        array: KeyedInput<'_>,
+        array: KeyedLeafView<'_>,
         start: usize,
         len: usize,
         out: &mut Vec<u32>,
@@ -183,7 +165,7 @@ impl Remap {
     #[inline(never)]
     fn map_erased(
         &mut self,
-        array: KeyedInput<'_>,
+        array: KeyedLeafView<'_>,
         start: usize,
         len: usize,
         out: &mut Vec<u32>,
@@ -219,7 +201,7 @@ impl Remap {
     #[expect(clippy::too_many_arguments, reason = "same as map, plus sizing")]
     pub(crate) fn map_within(
         &mut self,
-        array: KeyedInput<'_>,
+        array: KeyedLeafView<'_>,
         start: usize,
         len: usize,
         budget: usize,
@@ -243,7 +225,7 @@ impl Remap {
     #[expect(clippy::too_many_arguments, reason = "same as map, plus sizing")]
     fn map_within_erased(
         &mut self,
-        array: KeyedInput<'_>,
+        array: KeyedLeafView<'_>,
         start: usize,
         len: usize,
         budget: usize,
@@ -368,7 +350,6 @@ mod tests {
                 values_offset: 0,
                 values_len,
                 values_validity: None,
-                dict_id: None,
             },
             0,
             keys.len(),

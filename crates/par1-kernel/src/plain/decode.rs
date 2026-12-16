@@ -1340,7 +1340,7 @@ mod tests {
         for _ in 0..or_miri(300, 12) {
             let n = rng.random_range(0..400);
             let (bits, shift, valid) = random_validity(&mut rng, n);
-            let validity = Mask::new(&bits, shift, n).unwrap();
+            let validity = Mask::try_new(&bits, shift, n).unwrap();
             let dense: Vec<i32> = (0..validity.valid_count()).map(|_| rng.random()).collect();
             let page = encoded(&dense);
             let mut out = vec![3i64];
@@ -1538,7 +1538,7 @@ mod tests {
     fn errors_leave_outputs_unchanged() {
         let page = [0u8; 50];
         let validity_bits = [0xffu8; 16];
-        let validity = Mask::new(&validity_bits, 0, 100).unwrap();
+        let validity = Mask::try_new(&validity_bits, 0, 100).unwrap();
         for n in [26, 51, usize::MAX / 16, usize::MAX / 4, usize::MAX] {
             let mut a = vec![1i64];
             assert!(decode::<i64>(&page, n, &mut a).is_err());

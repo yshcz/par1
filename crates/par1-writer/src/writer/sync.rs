@@ -13,7 +13,7 @@ use par1_ir::schema::IrSchema;
 
 use crate::column::{ColumnEncoder, EncodedChunk};
 use crate::file::{FileFramer, State};
-use crate::leaf::IrLeaf;
+use crate::leaf::WriteLeaf;
 use crate::options::WriteOptions;
 
 use super::{EncoderState, SplitDecision, WriteMetrics, chunk_byte_len, resolve_file};
@@ -36,8 +36,8 @@ use super::{EncoderState, SplitDecision, WriteMetrics, chunk_byte_len, resolve_f
 ///
 /// Finalization consumes `self` via [`Self::finish`] or
 /// [`Self::finish_into_inner`], eliminating any post-finish state at compile
-/// time. Input validation errors (schema mismatch, invalid batch layout,
-/// attempting to append pre-encoded chunks while rows are buffered) leave the
+/// time. Input validation errors (schema mismatch, row-count or leaf-count
+/// mismatch on [`Self::write_leaves`], attempting to append pre-encoded chunks while rows are buffered) leave the
 /// writer open and unchanged. Any sink or encoding error transitions the writer
 /// to *Failed*, after which every writing call returns an error without
 /// emitting further bytes.
@@ -170,7 +170,7 @@ impl<W: Write> ParquetWriter<W> {
     pub fn write(&mut self, batch: &IrBatch) -> Result<()> {
         self.check_usable()?;
         let leaves = self.enc.validate_batch(batch)?;
-        self.write_leaves(batch.row_count(), &leaves)
+        self.write_leaves(batch.num_rows(), &leaves)
     }
 
     /// Encodes pre-computed leaf columns sequentially in schema order.
@@ -179,7 +179,7 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// Returns an error for incompatible leaves, mismatched row counts, failed
     /// encoding, or failed sink I/O.
-    pub fn write_leaves(&mut self, num_rows: usize, leaves: &[IrLeaf]) -> Result<()> {
+    pub fn write_leaves(&mut self, num_rows: usize, leaves: &[WriteLeaf]) -> Result<()> {
         self.check_usable()?;
         self.enc
             .prepare_leaves(self.framer.schema_descr(), num_rows, leaves)?;
@@ -347,7 +347,7 @@ impl<W: Write> ParquetWriter<W> {
         }
     }
 
-    fn write_checked(&mut self, num_rows: usize, leaves: &[IrLeaf]) -> Result<()> {
+    fn write_checked(&mut self, num_rows: usize, leaves: &[WriteLeaf]) -> Result<()> {
         let mut start = 0;
         while start < num_rows {
             match self.enc.decide_split(num_rows - start) {
