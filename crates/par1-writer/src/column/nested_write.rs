@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
-use par1_ir::IrColumn;
+
+use crate::leaf::LeafColumnData;
 
 use par1_ir::levels::Levels;
 use par1_kernel::levels::{PageBudget, Planned, level_bit_width, plan, skip_rows};
@@ -72,7 +73,7 @@ impl ColumnEncoder {
     /// row `row` starts at level `level`.
     pub(super) fn write_nested(
         &mut self,
-        array: &Arc<IrColumn>,
+        array: &Arc<LeafColumnData>,
         levels: &Arc<Levels>,
         mut row: usize,
         end: usize,
@@ -251,7 +252,7 @@ impl ColumnEncoder {
     /// the leaf slots `slots`, `written` of which are valid, to the open page.
     fn take(
         &mut self,
-        array: &Arc<IrColumn>,
+        array: &Arc<LeafColumnData>,
         levels: &Arc<Levels>,
         rows: std::ops::Range<usize>,
         level_range: std::ops::Range<usize>,

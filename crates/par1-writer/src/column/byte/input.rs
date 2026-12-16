@@ -11,7 +11,6 @@ use par1_ir::schema::IrType;
 use super::super::bloom::ChunkHashes;
 use super::super::dict_input::{KeyedInput, Remap};
 pub(crate) use super::super::dictionary::Limits;
-use super::super::input::validity;
 use crate::column::mask_window;
 use par1_kernel::dict::ByteDictionary;
 use par1_kernel::plain::bytes::{
@@ -48,54 +47,79 @@ impl ByteKind {
     }
 }
 
+/// Calls `$body` with `$src` bound to `&dyn DeltaSource<'_>` for flat `$values`.
+macro_rules! with_flat_source {
+    ($values:expr, $src:ident => $body:expr) => {{
+        use $crate::column::byte::delta::DeltaSource;
+        use $crate::column::byte::input::{Offsets, Views};
+        use $crate::column::input::invalid;
+        use $crate::leaf::FlatLeafValues;
+        let view = $values;
+        let start = view.offset();
+        let end = start + view.len();
+        match view.values() {
+            FlatLeafValues::Bytes32 { offsets, values } => {
+                let s = Offsets::new(&offsets.as_slice()[start..=end], values.as_bytes());
+                let $src: &dyn DeltaSource<'_> = &s;
+                $body
+            }
+            FlatLeafValues::Bytes64 { offsets, values } => {
+                let s = Offsets::new(&offsets.as_slice()[start..=end], values.as_bytes());
+                let $src: &dyn DeltaSource<'_> = &s;
+                $body
+            }
+            FlatLeafValues::ByteView { views, buffers } => {
+                let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
+                let s = Views::new(&views.as_slice()[start..end], &buffers);
+                let $src: &dyn DeltaSource<'_> = &s;
+                $body
+            }
+            _ => return Err(invalid("byte array")),
+        }
+    }};
+}
+pub(crate) use with_flat_source;
+
 /// Calls `$body` with `$src` bound to `&dyn DeltaSource<'_>` for `$array`.
 macro_rules! with_source {
     ($array:expr, $src:ident => $body:expr) => {{
-        use par1_ir::column::{IrData, Offsets as IrOffsets};
         use $crate::column::byte::delta::DeltaSource;
-        use $crate::column::byte::input::{Keyed, Offsets, PlainByteSource, Views};
-        use $crate::column::dict_input::{downcast_keyed, is_keyed};
-        use $crate::column::input::{invalid, window};
+        use $crate::column::byte::input::{Keyed, Offsets, PlainByteSource, Views, with_flat_source};
+        use $crate::column::input::invalid;
+        use $crate::leaf::FlatLeafValues;
         let array = $array;
-        if is_keyed(array) {
-            let keyed = downcast_keyed(array)?;
+        if let Some(keyed) = array.as_keyed() {
             let values = keyed.values;
             let start = values.offset();
             let end = start + values.len();
-            match values.data() {
-                IrData::Binary {
-                    offsets: IrOffsets::I32(offsets),
-                    values,
-                } => {
+            match values.values() {
+                FlatLeafValues::Bytes32 { offsets, values } => {
                     let s = Keyed::new(
                         keyed,
                         PlainByteSource::I32(Offsets::new(
                             &offsets.as_slice()[start..=end],
-                            values.bytes(),
+                            values.as_bytes(),
                         )),
                     );
                     let $src: &dyn DeltaSource<'_> = &s;
                     $body
                 }
-                IrData::Binary {
-                    offsets: IrOffsets::I64(offsets),
-                    values,
-                } => {
+                FlatLeafValues::Bytes64 { offsets, values } => {
                     let s = Keyed::new(
                         keyed,
                         PlainByteSource::I64(Offsets::new(
                             &offsets.as_slice()[start..=end],
-                            values.bytes(),
+                            values.as_bytes(),
                         )),
                     );
                     let $src: &dyn DeltaSource<'_> = &s;
                     $body
                 }
-                IrData::View { views, buffers } => {
+                FlatLeafValues::ByteView { views, buffers } => {
                     let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
                     let s = Keyed::new(
                         keyed,
-                        PlainByteSource::Views(Views::new(window(views, values)?, &buffers)),
+                        PlainByteSource::Views(Views::new(&views.as_slice()[start..end], &buffers)),
                     );
                     let $src: &dyn DeltaSource<'_> = &s;
                     $body
@@ -103,33 +127,8 @@ macro_rules! with_source {
                 _ => return Err(invalid("byte array")),
             }
         } else {
-            let start = array.offset();
-            let end = start + array.len();
-            match array.data() {
-                IrData::Binary {
-                    offsets: IrOffsets::I32(offsets),
-                    values,
-                } => {
-                    let s = Offsets::new(&offsets.as_slice()[start..=end], values.bytes());
-                    let $src: &dyn DeltaSource<'_> = &s;
-                    $body
-                }
-                IrData::Binary {
-                    offsets: IrOffsets::I64(offsets),
-                    values,
-                } => {
-                    let s = Offsets::new(&offsets.as_slice()[start..=end], values.bytes());
-                    let $src: &dyn DeltaSource<'_> = &s;
-                    $body
-                }
-                IrData::View { views, buffers } => {
-                    let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
-                    let s = Views::new(window(views, array)?, &buffers);
-                    let $src: &dyn DeltaSource<'_> = &s;
-                    $body
-                }
-                _ => return Err(invalid("byte array")),
-            }
+            let view = array.as_flat()?;
+            with_flat_source!(view, $src => $body)
         }
     }};
 }
@@ -735,7 +734,7 @@ impl<'a> ByteSource<'a> for Keyed<'a, '_> {
         let entries = self.array.values;
         self.values
             .as_source()
-            .validate(entries.len(), validity(entries))
+            .validate(entries.len(), entries.validity())
     }
 
     fn data_len(&self, start: usize, end: usize) -> usize {

@@ -1,10 +1,27 @@
 use super::*;
+use crate::input::LegacyColumn;
+use crate::leaf::{FlatLeafValues, LeafPayload};
 use crate::{BloomFilterOptions, ParquetWriter, WriteOptions};
 use bytes::Bytes;
-use par1_ir::{IrBatch, schema::IrSchema};
+use par1_ir::column::{IrData as C, Offsets};
+use par1_ir::schema::IrSchema;
+use par1_ir::{IrBatch, IrColumn, IrNulls};
 use parquet::bloom_filter::Sbbf;
 use parquet::column::page::Page;
 use parquet::file::reader::{FileReader, SerializedFileReader};
+
+pub(super) fn visit_legacy(
+    column: &IrColumn,
+    field: &IrField,
+    rows: usize,
+    leaves: &mut Vec<WriteLeaf>,
+) -> Result<()> {
+    let input = LegacyColumn {
+        col: column,
+        ty: field.data_type(),
+    };
+    visit_root(input, field, rows, false, &mut (), leaves)
+}
 
 pub(super) fn ints(
     values: Vec<i32>,
@@ -100,17 +117,16 @@ fn physical_mapping_composes_sliced_lists_structs_and_fixed_lists() {
         (fixed_lists, f, [0, 2, 5], 4),
     ] {
         let mut leaves = Vec::new();
-        visit_root(&column, &field, &field, 2, &mut leaves).unwrap();
+        visit_legacy(&column, &field, 2, &mut leaves).unwrap();
         let leaf = &leaves[0];
         let levels = leaf.levels().unwrap();
         assert_eq!([levels.slot(0), levels.slot(1), levels.slot(2)], ends);
-        assert_eq!(leaf.array().offset(), offset);
-        let C::Int32(backing) = leaf.array().data() else {
+        assert_eq!(leaf.offset(), offset);
+        let LeafPayload::Flat(FlatLeafValues::Fixed { data: backing, .. }) = leaf.payload() else {
             panic!("shared output")
         };
-        let backing = backing.as_byte_buf();
         assert_eq!(backing.alloc_id(), original.alloc_id());
-        assert_eq!(backing.bytes().as_ptr(), original.bytes().as_ptr());
+        assert_eq!(backing.as_bytes().as_ptr(), original.bytes().as_ptr());
     }
 }
 
@@ -125,10 +141,10 @@ fn sliced_inner_list_only_uses_mapped_offset_window() {
     let inner = list(payload, vec![0, 7, 1, 3, 4, 6], 1, 4, None);
     let outer = list(inner, vec![0, 2, 3, 4], 1, 2, None);
     let mut leaves = Vec::new();
-    visit_root(&outer, &field, &field, 2, &mut leaves).unwrap();
+    visit_legacy(&outer, &field, 2, &mut leaves).unwrap();
     let levels = leaves[0].levels().unwrap();
     assert_eq!([levels.slot(0), levels.slot(1), levels.slot(2)], [0, 1, 3]);
-    assert_eq!(leaves[0].array().offset(), 4);
+    assert_eq!(leaves[0].offset(), 4);
 }
 
 #[test]
@@ -145,9 +161,9 @@ fn nulls_on_required_children_must_be_hidden_by_a_parent() {
         .unwrap()
     };
     let mut leaves = Vec::new();
-    visit_root(&parent(bits(0b100, 1, 2)), &field, &field, 2, &mut leaves).unwrap();
-    assert_eq!(leaves[0].array().nulls().unwrap().null_count(), 1);
-    assert!(visit_root(&parent(bits(0b110, 1, 2)), &field, &field, 2, &mut leaves).is_err());
+    visit_legacy(&parent(bits(0b100, 1, 2)), &field, 2, &mut leaves).unwrap();
+    assert_eq!(leaves[0].validity().unwrap().null_count(), 1);
+    assert!(visit_legacy(&parent(bits(0b110, 1, 2)), &field, 2, &mut leaves).is_err());
 }
 
 #[test]
@@ -176,11 +192,8 @@ fn overlapping_and_empty_list_views_keep_wire_order() {
     assert_eq!(levels.def, [1, 1, 1, 1, 0]);
     assert_eq!(levels.rep().unwrap(), [0, 1, 0, 1, 0]);
     assert_eq!(levels.slot(3), 4);
-    let C::Dictionary { keys, .. } = leaf.array().data() else {
+    let LeafPayload::Dict { keys, .. } = leaf.payload() else {
         panic!("indexed view leaf")
-    };
-    let C::UInt32(keys) = keys.data() else {
-        panic!("projected view indices")
     };
     assert_eq!(keys.as_slice(), &[1, 2, 0, 1]);
 }
@@ -270,11 +283,22 @@ fn hidden_out_of_range_dictionary_key_preserves_dictionary_identity() {
     let field = IrField::new("s", ty.clone(), true);
     let column = IrColumn::new(C::Struct(vec![dict]), 0, 2, Some(bits(0b10, 0, 2))).unwrap();
     let mut leaves = Vec::new();
-    visit_root(&column, &field, &field, 2, &mut leaves).unwrap();
-    let C::Dictionary { values: shared, .. } = leaves[0].array().data() else {
+    visit_legacy(&column, &field, 2, &mut leaves).unwrap();
+    let LeafPayload::Dict {
+        values: FlatLeafValues::Fixed { data: shared, .. },
+        ..
+    } = leaves[0].payload()
+    else {
         panic!("dictionary leaf")
     };
-    assert!(Arc::ptr_eq(&values, shared));
+    let C::Int32(orig_vals) = values.data() else {
+        panic!("int32 values")
+    };
+    assert_eq!(shared.alloc_id(), orig_vals.alloc_id());
+    assert_eq!(
+        shared.as_bytes().as_ptr(),
+        orig_vals.as_raw().as_bytes().as_ptr()
+    );
     let bytes = nested_file(ty, column, false);
     let reader = SerializedFileReader::new(bytes.clone()).unwrap();
     let group = reader.get_row_group(0).unwrap();

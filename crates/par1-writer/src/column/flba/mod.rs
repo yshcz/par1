@@ -20,15 +20,12 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
 use par1_format::types::{Encoding, LogicalType};
-use par1_ir::IrColumn;
 use par1_ir::schema::IrType;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::byte::stats::{ByteMinMax, Order, truncate_max, truncate_min, truncated_statistics};
-use super::dict_input::{
-    Cached, KeyedInput, Remap, downcast_keyed, is_keyed, keyed_state, keyed_values,
-};
+use super::dict_input::{Cached, KeyedInput, Remap, keyed_state, keyed_values};
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
 use super::input::{Borrowed, validity};
@@ -37,6 +34,7 @@ use super::values::{
     valid_values,
 };
 use crate::column::mask_window;
+use crate::leaf::LeafColumnData;
 use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
 use dict::{FlbaDictionary, max_probe_len};
@@ -275,24 +273,24 @@ impl FlbaEncoder {
         keyed: Option<&mut Keyed>,
         width: usize,
         scratch: &'a mut Vec<u8>,
-        array: &'a IrColumn,
+        array: &'a LeafColumnData,
         offset: usize,
         rows: usize,
         values: usize,
     ) -> Result<&'a [u8]> {
-        if let Some(keyed) = keyed {
-            let array = downcast_keyed(array)?;
-            keyed.load(array, input)?;
+        if let (Some(keyed), Some(dict)) = (keyed, array.as_keyed()) {
+            keyed.load(dict, input)?;
             scratch.clear();
-            keyed.gather(array, offset, rows, width, scratch)?;
+            keyed.gather(dict, offset, rows, width, scratch)?;
             return Ok(scratch.as_slice());
         }
 
+        let flat = array.as_flat()?;
         match input.borrow {
-            Some(borrow) if values == rows => Ok(borrow(array, offset, rows)?.bytes()),
+            Some(borrow) if values == rows => Ok(borrow(flat, offset, rows)?.bytes()),
             _ => {
                 scratch.clear();
-                input.append(array, offset, rows, values, scratch)?;
+                input.append(flat, offset, rows, values, scratch)?;
                 Ok(scratch.as_slice())
             }
         }
@@ -300,8 +298,7 @@ impl FlbaEncoder {
 
     /// A dictionary step of `DictionaryArray` input: maps the keys of the
     /// valid rows `offset..offset + rows` to Parquet keys.
-    fn keyed_step(&mut self, array: &IrColumn, offset: usize, rows: usize) -> Result<()> {
-        let array = downcast_keyed(array)?;
+    fn keyed_step(&mut self, array: KeyedInput<'_>, offset: usize, rows: usize) -> Result<()> {
         let width = self.config.width;
         let keyed = &mut **self.keyed.get_or_insert_with(Box::default);
         keyed.load(array, self.input)?;
@@ -408,7 +405,7 @@ impl FlbaEncoder {
     /// longest prefix of the rows that fits the next cut.
     fn delta_step(
         &mut self,
-        array: &IrColumn,
+        array: &LeafColumnData,
         offset: usize,
         rows: usize,
         force: bool,
@@ -470,12 +467,15 @@ impl FlbaEncoder {
                 for s in segments {
                     let (array, values) = (s.array.as_ref(), s.len - s.nulls);
 
-                    match keyed_state(&mut self.keyed, array) {
-                        None => self.input.append(array, s.offset, s.len, values, out)?,
-                        Some(keyed) => {
-                            let array = downcast_keyed(array)?;
-                            keyed.load(array, self.input)?;
-                            keyed.gather(array, s.offset, s.len, self.config.width, out)?;
+                    match array.as_keyed() {
+                        None => {
+                            self.input
+                                .append(array.as_flat()?, s.offset, s.len, values, out)?
+                        }
+                        Some(dict) => {
+                            let keyed = &mut **self.keyed.get_or_insert_with(Box::default);
+                            keyed.load(dict, self.input)?;
+                            keyed.gather(dict, s.offset, s.len, self.config.width, out)?;
                         }
                     }
                 }
@@ -569,10 +569,10 @@ impl FlbaEncoder {
 }
 
 impl ValueEncoder for FlbaEncoder {
-    fn check_array(&mut self, array: &IrColumn) -> Result<()> {
-        let array = match is_keyed(array) {
-            false => array,
-            true => downcast_keyed(array)?.values,
+    fn check_array(&mut self, array: &LeafColumnData) -> Result<()> {
+        let array = match array.as_keyed() {
+            None => array.as_flat()?,
+            Some(dict) => dict.values,
         };
 
         self.input.append(array, 0, 0, 0, &mut Vec::new())?;
@@ -599,7 +599,13 @@ impl ValueEncoder for FlbaEncoder {
         }
     }
 
-    fn step(&mut self, array: &IrColumn, offset: usize, rows: usize, force: bool) -> Result<Step> {
+    fn step(
+        &mut self,
+        array: &LeafColumnData,
+        offset: usize,
+        rows: usize,
+        force: bool,
+    ) -> Result<Step> {
         if self.dict.is_fallback() {
             return match self.fallback {
                 Fallback::Delta { .. } => self.delta_step(array, offset, rows, force),
@@ -628,11 +634,13 @@ impl ValueEncoder for FlbaEncoder {
             return Ok(self.dict.blocked());
         }
 
-        if is_keyed(array) {
-            self.keyed_step(array, offset, rows)?;
+        if let Some(dict) = array.as_keyed() {
+            self.keyed_step(dict, offset, rows)?;
             self.dict.took(rows, values, values * width);
             return Ok(Step::Took { rows, values });
         }
+
+        let flat = array.as_flat()?;
 
         let has_nulls = values < rows;
         let mut per_row = None;
@@ -652,16 +660,16 @@ impl ValueEncoder for FlbaEncoder {
 
         match self.input.native {
             Some(native) if !has_nulls && per_row.is_none() => {
-                let native = native(array, offset, rows)?;
+                let native = native(flat, offset, rows)?;
                 self.dict.values.intern_i128(native, &mut self.dict.keys)?;
             }
             _ => {
                 let bytes = match self.input.borrow {
-                    Some(borrow) if !has_nulls => borrow(array, offset, rows)?.bytes(),
+                    Some(borrow) if !has_nulls => borrow(flat, offset, rows)?.bytes(),
                     _ => {
                         self.scratch.clear();
                         self.input
-                            .append(array, offset, rows, values, &mut self.scratch)?;
+                            .append(flat, offset, rows, values, &mut self.scratch)?;
                         self.scratch.as_slice()
                     }
                 };
@@ -723,6 +731,17 @@ impl ValueEncoder for FlbaEncoder {
         }
     }
 
+    /// Accounts for the trailing slack reserved by narrowed decimal PLAIN
+    /// encoders that emit overlapping 16-byte stores.
+    fn encoded_page_bound(&self, values: usize) -> usize {
+        match &self.fallback {
+            Fallback::Plain if self.dict.is_fallback() && values > 0 => {
+                self.estimated_page_bytes(values) + self.input.plain_slack
+            }
+            _ => self.estimated_page_bytes(values),
+        }
+    }
+
     fn estimated_dictionary_bytes(&self) -> usize {
         self.dict.page_len()
     }
@@ -775,11 +794,11 @@ impl ValueEncoder for FlbaEncoder {
             return Ok(None);
         };
 
-        if s.nulls > 0 || is_keyed(s.array.as_ref()) {
+        if s.nulls > 0 || s.array.is_keyed() {
             return Ok(None);
         }
 
-        let bytes = borrow(s.array.as_ref(), s.offset, s.len)?;
+        let bytes = borrow(s.array.as_flat()?, s.offset, s.len)?;
         self.dict.fallback_page_written();
 
         if let Some((min_max, _)) = self.min_max

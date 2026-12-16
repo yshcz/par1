@@ -1,13 +1,13 @@
 //! Remapping normalized dictionary input to the Parquet dictionary.
 
-use super::input::{dictionary_values, invalid, validity, window};
 use super::mask_window;
+use crate::leaf::{FlatLeafValues, FlatValuesView, KeyedLeafView, LeafColumnData};
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::buffer::IrBuf;
-use par1_ir::column::{IrData, Offsets};
+use par1_ir::Mask;
+use par1_ir::buffer::DictId;
+use par1_ir::buffer::RawBuf;
 use par1_ir::mask::valid_runs;
 use par1_ir::schema::IrType;
-use par1_ir::{IrColumn, Mask};
 
 const UNMAPPED: u32 = u32::MAX;
 const PENDING: u32 = u32::MAX - 1;
@@ -27,77 +27,32 @@ pub(crate) fn keyed_values(mut data_type: &IrType) -> (&IrType, bool) {
     }
 }
 
-pub(crate) fn is_keyed(array: &IrColumn) -> bool {
-    dictionary_values(array).is_some()
-}
-
+#[inline]
 pub(crate) fn keyed_state<'a, T: Default>(
     slot: &'a mut Option<Box<T>>,
-    array: &IrColumn,
+    array: &LeafColumnData,
 ) -> Option<&'a mut T> {
-    is_keyed(array).then(|| &mut **slot.get_or_insert_with(Box::default))
+    array
+        .is_keyed()
+        .then(|| &mut **slot.get_or_insert_with(Box::default))
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct KeyedInput<'a> {
-    pub(crate) keys: &'a [u32],
-    pub(crate) values: &'a IrColumn,
-    pub(crate) nulls: Option<Mask<'a>>,
-}
-
-pub(crate) fn downcast_keyed(array: &IrColumn) -> Result<KeyedInput<'_>> {
-    let IrData::Dictionary { keys, values } = array.data() else {
-        return Err(invalid("a dictionary"));
-    };
-    let IrData::UInt32(raw) = keys.data() else {
-        return Err(invalid("u32 dictionary keys"));
-    };
-    let keys = window(raw, keys)?;
-    Ok(KeyedInput {
-        keys: &keys[array.offset()..array.offset() + array.len()],
-        values,
-        nulls: validity(array),
-    })
-}
+pub(crate) type KeyedInput<'a> = KeyedLeafView<'a>;
 
 #[inline(never)]
-fn visit_buffers(column: &IrColumn, visit: &mut dyn FnMut(IrBuf<u8>) -> bool) -> bool {
-    if let Some(nulls) = column.nulls()
-        && !visit(nulls.bits().as_byte_buf())
+fn visit_buffers(values: FlatValuesView<'_>, visit: &mut dyn FnMut(&RawBuf) -> bool) -> bool {
+    if let Some(validity) = values.validity_obj()
+        && !visit(validity.bits())
     {
         return false;
     }
-    macro_rules! one {
-        ($v:expr) => {
-            visit($v.as_byte_buf())
-        };
-    }
-    match column.data() {
-        IrData::Null => true,
-        IrData::Boolean(v) | IrData::UInt8(v) => one!(v),
-        IrData::Int8(v) => one!(v),
-        IrData::Int16(v) => one!(v),
-        IrData::Int32(v) => one!(v),
-        IrData::Int64(v) => one!(v),
-        IrData::UInt16(v) => one!(v),
-        IrData::UInt32(v) => one!(v),
-        IrData::UInt64(v) => one!(v),
-        IrData::Float32(v) => one!(v),
-        IrData::Float64(v) => one!(v),
-        IrData::Int128(v) => one!(v),
-        IrData::Int256(v) => one!(v),
-        IrData::DayTime(v) => one!(v),
-        IrData::MonthDayNano(v) => one!(v),
-        IrData::FixedSizeBinary { values, .. } => one!(values),
-        IrData::Binary { offsets, values } => {
-            let offsets = match offsets {
-                Offsets::I32(v) => one!(v),
-                Offsets::I64(v) => one!(v),
-            };
-            offsets && one!(values)
+    match values.values() {
+        FlatLeafValues::Bool(raw) | FlatLeafValues::Fixed { data: raw, .. } => visit(raw),
+        FlatLeafValues::Bytes32 { offsets, values } => visit(offsets.as_raw()) && visit(values),
+        FlatLeafValues::Bytes64 { offsets, values } => visit(offsets.as_raw()) && visit(values),
+        FlatLeafValues::ByteView { views, buffers } => {
+            visit(views.as_raw()) && buffers.iter().all(visit)
         }
-        IrData::View { views, buffers } => one!(views) && buffers.iter().all(|v| one!(v)),
-        _ => false,
     }
 }
 
@@ -105,76 +60,78 @@ fn visit_buffers(column: &IrColumn, visit: &mut dyn FnMut(IrBuf<u8>) -> bool) ->
 /// the lifetime of the memoized conversion or remapping table.
 #[derive(Debug, Default)]
 pub(crate) struct Cached {
+    dict_id: Option<(DictId, usize, usize)>,
     window: Option<Window>,
-    buffers: Vec<IrBuf<u8>>,
+    buffers: Vec<RawBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Window {
-    kind: std::mem::Discriminant<IrData>,
+    kind: std::mem::Discriminant<FlatLeafValues>,
     offset: usize,
     rows: usize,
     nulls_offset: Option<usize>,
-    width: usize,
+    width: u32,
 }
 
 impl Window {
-    fn of(values: &IrColumn) -> Self {
-        let width = match values.data() {
-            IrData::Binary {
-                offsets: Offsets::I32(_),
-                ..
-            } => 4,
-            IrData::Binary {
-                offsets: Offsets::I64(_),
-                ..
-            } => 8,
-            IrData::FixedSizeBinary { width, .. } => *width,
-            _ => 0,
+    fn of(values: FlatValuesView<'_>) -> Self {
+        let width = match values.values() {
+            FlatLeafValues::Fixed { width, .. } => *width,
+            FlatLeafValues::Bytes32 { .. } => 4,
+            FlatLeafValues::Bytes64 { .. } => 8,
+            FlatLeafValues::Bool(_) | FlatLeafValues::ByteView { .. } => 0,
         };
         Self {
-            kind: std::mem::discriminant(values.data()),
+            kind: std::mem::discriminant(values.values()),
             offset: values.offset(),
             rows: values.len(),
-            nulls_offset: validity(values).map(|mask| mask.offset()),
+            nulls_offset: values.validity().map(|mask| mask.offset()),
             width,
         }
     }
 }
 
 impl Cached {
-    pub(crate) fn is_of(&mut self, values: &IrColumn) -> bool {
+    pub(crate) fn is_of(&mut self, values: FlatValuesView<'_>) -> bool {
+        if let Some(id) = values.dict_id() {
+            let key = (id, values.offset(), values.len());
+            if self.dict_id == Some(key) {
+                return true;
+            }
+            self.clear();
+            self.dict_id = Some(key);
+            return false;
+        }
         let window = Window::of(values);
-        let same = self.window.as_ref() == Some(&window)
-            && {
-                let mut old = self.buffers.iter();
-                visit_buffers(values, &mut |new| {
-                    old.next().is_some_and(|old| {
-                    (old.is_empty() && new.is_empty()) || (
-                        old.alloc_id() == new.alloc_id()
-                        && old.allocation_range().is_some_and(|range| Some(range) == new.allocation_range())
-                        // Claimed coordinates do not authorize skipping layout
-                        // validation when the adapter supplies different bytes.
-                        && std::ptr::eq(old.bytes(), new.bytes())
-                    )
+        let same = self.dict_id.is_none() && self.window.as_ref() == Some(&window) && {
+            let mut old = self.buffers.iter();
+            visit_buffers(values, &mut |new| {
+                old.next().is_some_and(|old| {
+                    (old.is_empty() && new.is_empty())
+                        || (old.alloc_id() == new.alloc_id()
+                                && old
+                                    .allocation_range()
+                                    .is_some_and(|range| Some(range) == new.allocation_range())
+                                // Claimed coordinates do not authorize skipping layout
+                                // validation when the adapter supplies different bytes.
+                                && std::ptr::eq(old.as_bytes(), new.as_bytes()))
                 })
-                }) && old.next().is_none()
-            };
+            }) && old.next().is_none()
+        };
         if !same {
             self.clear();
-            if visit_buffers(values, &mut |buffer| {
-                self.buffers.push(buffer);
+            visit_buffers(values, &mut |buffer| {
+                self.buffers.push(buffer.clone());
                 true
-            }) {
-                self.window = Some(window);
-            } else {
-                self.buffers.clear();
-            }
+            });
+            self.window = Some(window);
         }
         same
     }
 
     pub(crate) fn clear(&mut self) {
+        self.dict_id = None;
         self.window = None;
         self.buffers.clear();
     }
@@ -200,7 +157,7 @@ impl Remap {
         self.lens.clear();
     }
 
-    fn load(&mut self, values: &IrColumn) {
+    fn load(&mut self, values: FlatValuesView<'_>) {
         if !self.dictionary.is_of(values) {
             self.table.clear();
             self.lens.clear();
@@ -389,32 +346,49 @@ fn valid_keys<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use crate::leaf::LeafPayload;
+    use par1_ir::bitmap::BitBufferBuilder;
+    use par1_ir::buffer::IrBuf;
 
-    use arrow_array::types::UInt32Type;
-    use arrow_array::{ArrayRef, DictionaryArray, Int64Array, StringArray, UInt32Array};
-    use par1_arrow::writer::InputAdapter;
-
-    fn dictionary(keys: &[Option<u32>], values: &ArrayRef, input: &mut InputAdapter) -> IrColumn {
-        let array = DictionaryArray::<UInt32Type>::try_new(
-            UInt32Array::from(keys.to_vec()),
-            Arc::clone(values),
+    fn dictionary(
+        keys: &[Option<u32>],
+        values: FlatLeafValues,
+        values_len: usize,
+    ) -> LeafColumnData {
+        let raw_keys: Vec<u32> = keys.iter().map(|k| k.unwrap_or(0)).collect();
+        let mut bits = BitBufferBuilder::new(keys.len());
+        for k in keys {
+            bits.append(k.is_some());
+        }
+        let validity = bits.finish_validity();
+        LeafColumnData::new(
+            LeafPayload::Dict {
+                keys: IrBuf::from_vec(raw_keys),
+                values,
+                values_offset: 0,
+                values_len,
+                values_validity: None,
+                dict_id: None,
+            },
+            0,
+            keys.len(),
+            validity,
         )
-        .unwrap();
-        input.column(&array).unwrap()
     }
 
     #[test]
     fn entries_are_interned_once_when_first_referred_to() {
-        let values: ArrayRef = Arc::new(Int64Array::from(vec![10, 11, 12, 13]));
-        let mut input = InputAdapter::default();
+        let values = FlatLeafValues::Fixed {
+            width: 8,
+            data: IrBuf::from_vec(vec![10i64, 11, 12, 13]).into_raw(),
+        };
         let mut remap = Remap::default();
         let mut interned = vec![];
         let mut next = 0;
         let mut out = vec![];
         let mut run = |remap: &mut Remap, keys: &[Option<u32>], out: &mut Vec<u32>| {
-            let a = dictionary(keys, &values, &mut input);
-            let a = downcast_keyed(&a).unwrap();
+            let a = dictionary(keys, values.clone(), 4);
+            let a = a.as_keyed().unwrap();
 
             remap
                 .map(a, 0, keys.len(), out, |entries, keys| {
@@ -438,13 +412,12 @@ mod tests {
 
     #[test]
     fn mapping_within_a_budget_is_all_or_nothing() {
-        let values: ArrayRef = Arc::new(StringArray::from(vec!["aaa", "b", "cc", "dddd"]));
-        let a = dictionary(
-            &[Some(3), None, Some(1), Some(3), Some(2)],
-            &values,
-            &mut InputAdapter::default(),
-        );
-        let a = downcast_keyed(&a).unwrap();
+        let values = FlatLeafValues::Bytes32 {
+            offsets: IrBuf::from_vec(vec![0i32, 3, 4, 6, 10]),
+            values: RawBuf::from_vec(b"aaabccdddd".to_vec()),
+        };
+        let a = dictionary(&[Some(3), None, Some(1), Some(3), Some(2)], values, 4);
+        let a = a.as_keyed().unwrap();
         let len = |i: usize| [3, 1, 2, 4][i];
         let mut remap = Remap::default();
         let mut out = vec![7];

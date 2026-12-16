@@ -293,6 +293,13 @@ impl<W: Write> ParquetWriter<W> {
             .map_err(|(err, _)| err)
     }
 
+    /// Returns an error if the writer is no longer open (used by facades before
+    /// shredding external inputs).
+    #[doc(hidden)]
+    pub fn check_open(&self) -> Result<()> {
+        self.check_usable()
+    }
+
     /// Appends opaque bytes between row groups that Parquet readers skip (used
     /// by `par1-compat` to implement `ArrowWriter::write_all`).
     #[doc(hidden)]

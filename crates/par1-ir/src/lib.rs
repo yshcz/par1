@@ -45,6 +45,7 @@ pub mod offset;
 pub mod schema;
 #[doc(hidden)]
 pub mod sort;
+pub mod validity;
 
 pub use batch::IrBatch;
 pub use bitmap::Bitmap;
@@ -54,3 +55,4 @@ pub use error::{IrError, IrErrorKind, Result};
 pub use mask::Mask;
 pub use offset::Offset;
 pub use schema::{DictKey, IrField, IrSchema, IrType};
+pub use validity::Validity;

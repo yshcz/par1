@@ -163,7 +163,9 @@ fn write(
     let mut observed = vec![];
 
     for batch in batches {
-        writer.write(&test_input::batch(batch)).unwrap();
+        writer
+            .write_leaves(batch.num_rows(), &test_input::batch_leaves(batch))
+            .unwrap();
         let metrics = writer.metrics();
         observed.push(Observed {
             rows: metrics.buffered_rows,
@@ -268,7 +270,9 @@ fn input_is_released_when_its_row_group_is_written() {
 
     // Rows 0..60,000 were written as the first row group; the second holds
     // two pages of the batch.
-    writer.write(&test_input::batch(&batch)).unwrap();
+    writer
+        .write_leaves(batch.num_rows(), &test_input::batch_leaves(&batch))
+        .unwrap();
     assert_eq!(writer.row_groups().len(), 1);
     assert_eq!(buffer.strong_count(), 3);
     drop(batch);
@@ -326,7 +330,9 @@ fn small_slices_of_large_arrays_are_copied() {
         let mut writer =
             ParquetWriter::try_new_with(Vec::new(), test_input::schema(&batch.schema()), props)
                 .unwrap();
-        writer.write(&test_input::batch(&batch)).unwrap();
+        writer
+            .write_leaves(batch.num_rows(), &test_input::batch_leaves(&batch))
+            .unwrap();
         drop(batch);
         let expected = if referred { 3 } else { 2 };
         assert_eq!(buffer.strong_count(), expected, "{offset} {len}");
@@ -353,7 +359,9 @@ fn boolean_pages_are_referred_from_byte_boundaries() {
         let mut writer =
             ParquetWriter::try_new_with(Vec::new(), test_input::schema(&schema), props.clone())
                 .unwrap();
-        writer.write(&test_input::batch(&batch)).unwrap();
+        writer
+            .write_leaves(batch.num_rows(), &test_input::batch_leaves(&batch))
+            .unwrap();
         drop(batch);
         assert_eq!(
             buffer.strong_count(),
@@ -401,7 +409,11 @@ fn fail_after(batches: &[RecordBatch], limit: usize, refer: bool) -> (Vec<bool>,
     .unwrap();
     let mut results: Vec<bool> = batches
         .iter()
-        .map(|b| writer.write(&test_input::batch(b)).is_ok())
+        .map(|b| {
+            writer
+                .write_leaves(b.num_rows(), &test_input::batch_leaves(b))
+                .is_ok()
+        })
         .collect();
     results.push(writer.flush_row_group().is_ok());
     let written_before_finish = writer.metrics().bytes_written;

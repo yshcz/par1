@@ -12,17 +12,17 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
 use par1_format::types::Encoding;
-use par1_ir::IrColumn;
 use par1_ir::bit::{BitChunks, count_set_bits};
-use par1_ir::column::{IrBuf, IrData};
+use par1_ir::buffer::RawBuf;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::encoding::fallback_encoding;
-use super::input::{Borrowed, borrow, invalid, validity};
+use super::input::{Borrowed, borrow_raw, validity};
 use super::values::{
     PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows, valid_values,
 };
+use crate::leaf::LeafColumnData;
 use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
 use par1_kernel::bitpack::low_bits;
@@ -73,15 +73,12 @@ impl BoolEncoder {
     }
 }
 
-fn downcast_bool(array: &IrColumn) -> Result<&IrBuf<u8>> {
-    match array.data() {
-        IrData::Boolean(values) => Ok(values),
-        _ => Err(invalid("Boolean")),
-    }
+fn downcast_bool(array: &LeafColumnData) -> Result<&RawBuf> {
+    array.as_flat()?.as_bool_raw()
 }
 
 impl ValueEncoder for BoolEncoder {
-    fn check_array(&mut self, array: &IrColumn) -> Result<()> {
+    fn check_array(&mut self, array: &LeafColumnData) -> Result<()> {
         downcast_bool(array).map(drop)
     }
 
@@ -89,7 +86,13 @@ impl ValueEncoder for BoolEncoder {
         self.page_rows
     }
 
-    fn step(&mut self, array: &IrColumn, offset: usize, rows: usize, _force: bool) -> Result<Step> {
+    fn step(
+        &mut self,
+        array: &LeafColumnData,
+        offset: usize,
+        rows: usize,
+        _force: bool,
+    ) -> Result<Step> {
         Ok(Step::Took {
             rows,
             values: valid_values(validity(array), offset, rows),
@@ -190,9 +193,7 @@ impl ValueEncoder for BoolEncoder {
             return Ok(None);
         }
 
-        let Some(bytes) = borrow(values, start / 8..(start + s.len) / 8) else {
-            return Ok(None);
-        };
+        let bytes = borrow_raw(values, start / 8..(start + s.len) / 8);
         let valid = s.len;
         let ones = count_ones(bytes.bytes());
 
@@ -284,7 +285,7 @@ impl ValueEncoder for BoolEncoder {
 fn encode_plain(segments: &[Segment], out: &mut Vec<u8>) -> Result<(usize, usize)> {
     let mut bits = BitAppender::new(out);
     for s in segments {
-        let values = downcast_bool(&s.array)?.bytes();
+        let values = downcast_bool(&s.array)?.as_bytes();
         let start = s.array.offset() + s.offset;
 
         match validity(&s.array).filter(|_| s.nulls > 0) {
@@ -306,7 +307,7 @@ fn encode_rle(
     rle.begin(out);
     let mut ones = 0;
     for s in segments {
-        let values = downcast_bool(&s.array)?.bytes();
+        let values = downcast_bool(&s.array)?.as_bytes();
         let start = s.array.offset() + s.offset;
 
         match validity(&s.array).filter(|_| s.nulls > 0) {

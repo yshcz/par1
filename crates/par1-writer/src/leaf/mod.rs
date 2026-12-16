@@ -1,39 +1,216 @@
-//! Leaf preparation and definition and repetition levels for columnar input.
+//! Unified leaf shredding, normalization, and level computation over [`ColumnInput`].
 
 mod nested;
+pub(crate) mod payload;
 
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{count_set_bits, get_bit, set_bit};
-use par1_ir::column::{IrBuf, IrData, Offsets};
+use par1_ir::buffer::DictId;
+use par1_ir::buffer::{IrBuf, RawBuf};
+use par1_ir::column::{IrData, Offsets, Scalar};
 use par1_ir::levels::{Layer, Levels, MAX_LEVEL};
 use par1_ir::mask::valid_runs;
+use par1_ir::schema::DictKey;
 use par1_ir::schema::{IrField, IrSchema, IrType};
-use par1_ir::{IrBatch, IrColumn, IrNulls};
+use par1_ir::{IrBatch, IrColumn, IrNulls, Mask, Offset, Validity};
 
-use crate::column::input::{invalid, window};
+use crate::column::input::invalid;
+use crate::input::{ColumnInput, InputKind, LegacyColumn, RunEndWidth};
+pub use payload::{FlatLeafValues, LeafPayload, WriteLeaf};
+pub(crate) use payload::{FlatValuesView, KeyedLeafView, LeafColumnData};
 
-/// A columnar leaf and its top-level row mapping when nested.
-#[derive(Debug)]
-pub struct IrLeaf {
-    array: Arc<IrColumn>,
-    data_type: IrType,
-    levels: Option<Arc<Levels>>,
+/// Backward-compatible alias during incremental migration.
+pub type IrLeaf = WriteLeaf;
+
+/// Internal error marker allowing nested shredding to either abort immediately
+/// or attach required-field null messages to each descendant leaf (used by
+/// `par1_arrow::LeafColumn::compute`).
+pub(super) enum ShredError {
+    RequiredNull(String),
+    Fatal(ParquetError),
 }
 
-impl IrLeaf {
-    /// Prepares a primitive, byte, dictionary or run-end encoded leaf.
-    ///
-    /// If `levels` is provided, `column` must contain only the present
-    /// values, in definition-stream order. Each row's slot range corresponds
-    /// to its entries at the maximum definition level; absent entries have
-    /// no slots. Use [`Self::try_project`] for an explicitly indexed source.
+impl From<ParquetError> for ShredError {
+    fn from(err: ParquetError) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+impl From<par1_ir::IrError> for ShredError {
+    fn from(err: par1_ir::IrError) -> Self {
+        Self::Fatal(err.into())
+    }
+}
+
+impl ShredError {
+    fn into_parquet(self) -> ParquetError {
+        match self {
+            Self::RequiredNull(msg) => ParquetError::invalid_input(msg),
+            Self::Fatal(err) => err,
+        }
+    }
+}
+
+pub(super) fn required_null_message(field: &IrField) -> String {
+    format!("Found null for required field '{}'", field.name())
+}
+
+pub(super) fn push_deferred_errors(
+    expected: &IrField,
+    rows: usize,
+    message: &str,
+    leaves: &mut Vec<WriteLeaf>,
+) {
+    for leaf_field in leaf_fields(expected) {
+        leaves.push(WriteLeaf::deferred_error(
+            leaf_field.data_type().clone(),
+            rows,
+            message.to_owned(),
+        ));
+    }
+}
+
+/// Shreds a single top-level column matching `expected` into normalized
+/// [`WriteLeaf`] outputs in Parquet schema order.
+///
+/// When `defer_required_null_errors` is `true`, nulls encountered in reached
+/// positions of non-nullable fields are recorded on the affected descendant
+/// [`WriteLeaf`] entries (reported later when passed to [`crate::ColumnEncoder::write`])
+/// rather than aborting shredding immediately.
+///
+/// # Errors
+///
+/// Returns an error for unsupported or incompatible storage layouts, malformed
+/// dictionary keys or run ends, out-of-range list coordinates, or (when
+/// `defer_required_null_errors` is `false`) nulls in reached required fields.
+pub fn shred_column<C: ColumnInput>(
+    expected: &IrField,
+    input: C,
+    ctx: &mut C::Ctx,
+    defer_required_null_errors: bool,
+) -> Result<Vec<WriteLeaf>> {
+    let mut leaves = Vec::new();
+    shred_column_into(
+        expected,
+        input,
+        input.len(),
+        ctx,
+        defer_required_null_errors,
+        &mut leaves,
+    )?;
+    Ok(leaves)
+}
+
+/// Appends the shredded [`WriteLeaf`] outputs of `input` into `leaves` in
+/// Parquet schema order without allocating a temporary `Vec` per column.
+pub fn shred_column_into<C: ColumnInput>(
+    expected: &IrField,
+    input: C,
+    rows: usize,
+    ctx: &mut C::Ctx,
+    defer_required_null_errors: bool,
+    leaves: &mut Vec<WriteLeaf>,
+) -> Result<()> {
+    if input.len() != rows {
+        return Err(invalid("column length matching batch row count"));
+    }
+    let kind = input.kind()?;
+    if input.has_list_view() {
+        collect(
+            input,
+            expected,
+            rows,
+            false,
+            defer_required_null_errors,
+            &mut Vec::new(),
+            ctx,
+            leaves,
+        )
+    } else if matches!(
+        kind,
+        InputKind::Struct { .. }
+            | InputKind::List32 { .. }
+            | InputKind::List64 { .. }
+            | InputKind::FixedList { .. }
+    ) {
+        nested::visit_root(
+            input,
+            expected,
+            rows,
+            defer_required_null_errors,
+            ctx,
+            leaves,
+        )
+    } else {
+        push_flat_leaf(
+            expected,
+            input,
+            rows,
+            defer_required_null_errors,
+            ctx,
+            leaves,
+        )
+    }
+}
+
+fn push_flat_leaf<C: ColumnInput>(
+    expected: &IrField,
+    input: C,
+    rows: usize,
+    defer_required_null_errors: bool,
+    ctx: &mut C::Ctx,
+    leaves: &mut Vec<WriteLeaf>,
+) -> Result<()> {
+    let leaf_type = input.leaf_type()?;
+    check_flat(&leaf_type)?;
+    let data = normalize_window(input, 0, rows, None, ctx)?;
+    if !expected.is_nullable()
+        && !encoded_nullable(expected.data_type())
+        && data.validity().is_some_and(|m| m.valid_count() < m.len())
+    {
+        let msg = required_null_message(expected);
+        if defer_required_null_errors {
+            leaves.push(WriteLeaf::deferred_error(leaf_type, rows, msg));
+            return Ok(());
+        }
+        return Err(ParquetError::invalid_input(msg));
+    }
+    leaves.push(WriteLeaf::new(data, leaf_type, None));
+    Ok(())
+}
+
+impl WriteLeaf {
+    /// Prepares a flat or compact nested leaf directly from a [`ColumnInput`].
     ///
     /// # Errors
     ///
-    /// Returns an error for incompatible storage, invalid encoded values,
-    /// or levels inconsistent with the column's slots and validity.
+    /// Returns an error for incompatible storage, invalid dictionary keys or
+    /// run ends, or levels inconsistent with the leaf's slots and validity.
+    pub fn try_from_input<C: ColumnInput>(
+        data_type: IrType,
+        input: C,
+        levels: Option<Arc<Levels>>,
+        ctx: &mut C::Ctx,
+    ) -> Result<Self> {
+        check_flat(&data_type)?;
+        if !types_compatible(&data_type, &input.leaf_type()?) {
+            return Err(invalid("leaf storage compatible with field type"));
+        }
+        let data = normalize_window(input, 0, input.len(), None, ctx)?;
+        if let Some(levels) = &levels {
+            check_levels(levels, &data)?;
+        }
+        Ok(Self::new(data, data_type, levels))
+    }
+
+    /// Prepares a flat or compact nested leaf from a legacy [`IrColumn`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible storage, invalid encoded values, or
+    /// levels inconsistent with the column's slots and validity.
     pub fn try_new(
         data_type: IrType,
         column: IrColumn,
@@ -42,22 +219,19 @@ impl IrLeaf {
         column.validate_layout(&data_type)?;
         check_flat(&data_type)?;
         verify_null_counts(&column)?;
-        let array = normalize(column)?;
+        let input = LegacyColumn {
+            col: &column,
+            ty: &data_type,
+        };
+        let data = normalize_window(input, 0, input.len(), None, &mut ())?;
         if let Some(levels) = &levels {
-            check_levels(levels, &array)?;
+            check_levels(levels, &data)?;
         }
-        Ok(Self {
-            array: Arc::new(array),
-            data_type,
-            levels,
-        })
+        Ok(Self::new(data, data_type, levels))
     }
 
     /// Prepares a nested leaf using an explicit source row for each present
     /// entry in `levels`, in definition-stream order.
-    ///
-    /// The row-to-slot mapping in `levels` is compact, as in [`Self::try_new`].
-    /// Projection keeps value buffers shared where the encoding allows it.
     ///
     /// # Errors
     ///
@@ -72,61 +246,38 @@ impl IrLeaf {
         column.validate_layout(&data_type)?;
         check_flat(&data_type)?;
         verify_null_counts(column)?;
+        let input = LegacyColumn {
+            col: column,
+            ty: &data_type,
+        };
         let selected = rows
             .into_iter()
             .map(|row| {
-                let value = value_row(column, row)?;
+                let value = value_row(input, row)?;
                 value
                     .ok_or_else(|| invalid("a present value at every selected row"))
                     .map(Some)
             })
             .collect::<Result<Vec<_>>>()?;
-        let array = projected(column, &selected)?;
-        check_levels(&levels, &array)?;
-        Ok(Self {
-            array: Arc::new(array),
-            data_type,
-            levels: Some(levels),
-        })
-    }
-
-    /// Top-level row count.
-    pub fn len(&self) -> usize {
-        self.levels
-            .as_ref()
-            .map_or(self.array.len(), |levels| levels.rows())
-    }
-
-    /// Whether the leaf has no top-level rows.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub(crate) fn array(&self) -> &Arc<IrColumn> {
-        &self.array
-    }
-
-    pub(crate) fn data_type(&self) -> &IrType {
-        &self.data_type
-    }
-
-    pub(crate) fn levels(&self) -> Option<&Arc<Levels>> {
-        self.levels.as_ref()
+        let data = projected(input, &selected, &mut ())?;
+        check_levels(&levels, &data)?;
+        Ok(Self::new(data, data_type, Some(levels)))
     }
 }
 
-fn check_levels(levels: &Levels, array: &IrColumn) -> Result<()> {
+/// Checks `levels` against a compact normalized [`LeafColumnData`].
+fn check_levels(levels: &Levels, data: &LeafColumnData) -> Result<()> {
     let mut from = levels.slot(0);
     let rep = levels.rep();
     if from != 0
-        || levels.slot(levels.rows()) != array.len()
+        || levels.slot(levels.rows()) != data.len()
         || levels.def.len() != rep.map_or_else(|| levels.rows(), <[u8]>::len)
         || rep.is_some_and(|rep| rep.iter().any(|&value| value > levels.max_rep))
         || levels.def.iter().any(|&def| def > levels.max_def)
     {
         return Err(invalid("levels matching the leaf window"));
     }
-    if let Some(mask) = array.nulls().map(IrNulls::mask)
+    if let Some(mask) = data.validity()
         && mask.null_count() != 0
     {
         return Err(invalid("only present values in a compact nested leaf"));
@@ -164,7 +315,7 @@ pub(crate) fn logical_type(mut ty: &IrType) -> &IrType {
     }
 }
 
-fn encoded_nullable(mut ty: &IrType) -> bool {
+pub(super) fn encoded_nullable(mut ty: &IrType) -> bool {
     loop {
         match ty {
             IrType::Dictionary(_, values) => ty = values,
@@ -181,7 +332,7 @@ fn encoded_nullable(mut ty: &IrType) -> bool {
 
 pub(crate) fn incompatible(field: &IrField, actual: &IrType) -> ParquetError {
     ParquetError::invalid_input_fmt(format_args!(
-        "Incompatible type. IrField '{}' has type {}, array has type {actual}",
+        "Incompatible type. Field '{}' has type {}, array has type {actual}",
         field.name(),
         logical_type(field.data_type()),
     ))
@@ -248,89 +399,148 @@ pub(crate) fn leaf_fields(field: &IrField) -> Vec<&IrField> {
     leaves
 }
 
-fn valid(column: &IrColumn, row: usize) -> bool {
-    column.nulls().is_none_or(|n| n.mask().is_valid(row))
+pub(crate) fn has_list_view(ty: &IrType) -> bool {
+    match ty {
+        IrType::ListView(_) | IrType::LargeListView(_) => true,
+        IrType::Struct(fields) => fields.iter().any(|f| has_list_view(f.data_type())),
+        IrType::Map(field, _) => has_list_view(field.data_type()),
+        ty => ty
+            .list_element()
+            .is_some_and(|f| has_list_view(f.data_type())),
+    }
 }
 
-fn integer(column: &IrColumn, row: usize) -> Result<usize> {
+/// Views a raw little/native-endian scalar slice from `bytes` checking alignment
+/// and range `[offset..offset + len]`.
+pub(super) fn typed_slice<T: Scalar>(bytes: &[u8], offset: usize, len: usize) -> Result<&[T]> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let end = offset
+        .checked_add(len)
+        .and_then(|e| e.checked_mul(size_of::<T>()))
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| invalid("typed scalar buffer window"))?;
+    let start = offset * size_of::<T>();
+    // SAFETY: `T: Scalar` is sealed to padding-free native types.
+    let (head, slice, tail) = unsafe { bytes[start..end].align_to::<T>() };
+    if !head.is_empty() || !tail.is_empty() {
+        return Err(invalid("aligned scalar buffer"));
+    }
+    Ok(slice)
+}
+
+fn read_dict_key(
+    key: DictKey,
+    bytes: &[u8],
+    offset: usize,
+    len: usize,
+    row: usize,
+) -> Result<usize> {
     macro_rules! get {
-        ($v:expr) => {
-            window($v, column)?
+        ($t:ty) => {
+            typed_slice::<$t>(bytes, offset, len)?
                 .get(row)
                 .and_then(|&v| usize::try_from(v).ok())
         };
     }
-    let value = match column.data() {
-        IrData::Int8(v) => get!(v),
-        IrData::Int16(v) => get!(v),
-        IrData::Int32(v) => get!(v),
-        IrData::Int64(v) => get!(v),
-        IrData::UInt8(v) => get!(v),
-        IrData::UInt16(v) => get!(v),
-        IrData::UInt32(v) => get!(v),
-        IrData::UInt64(v) => get!(v),
-        _ => None,
+    let value = match key {
+        DictKey::I8 => get!(i8),
+        DictKey::I16 => get!(i16),
+        DictKey::I32 => get!(i32),
+        DictKey::I64 => get!(i64),
+        DictKey::U8 => get!(u8),
+        DictKey::U16 => get!(u16),
+        DictKey::U32 => get!(u32),
+        DictKey::U64 => get!(u64),
     };
     value.ok_or_else(|| invalid("a nonnegative integer index"))
 }
 
-fn terminal(mut column: &IrColumn) -> (&IrColumn, Option<&Arc<IrColumn>>) {
-    let mut shared = None;
-    loop {
-        match column.data() {
-            IrData::Dictionary { values, .. } => {
-                column = values;
-                shared = Some(values);
-            }
-            IrData::RunEndEncoded { values, .. } => {
-                column = values;
-                shared = None;
-            }
-            _ => return (column, shared),
-        }
-    }
-}
-
-fn clone_terminal(column: &IrColumn, _shared: Option<&Arc<IrColumn>>) -> IrColumn {
-    column.clone()
-}
-
-fn run_at(ends: &IrColumn, row: usize) -> Result<usize> {
-    macro_rules! search {
-        ($v:expr) => {
-            window($v, ends)?.partition_point(|&v| usize::try_from(v).is_ok_and(|v| v <= row))
+fn run_end_at(
+    width: RunEndWidth,
+    bytes: &[u8],
+    offset: usize,
+    len: usize,
+    idx: usize,
+) -> Result<usize> {
+    macro_rules! get {
+        ($t:ty) => {
+            typed_slice::<$t>(bytes, offset, len)?
+                .get(idx)
+                .and_then(|&v| usize::try_from(v).ok())
         };
     }
-    let run = match ends.data() {
-        IrData::Int16(v) => search!(v),
-        IrData::Int32(v) => search!(v),
-        IrData::Int64(v) => search!(v),
-        _ => return Err(invalid("signed run ends")),
+    let value = match width {
+        RunEndWidth::I16 => get!(i16),
+        RunEndWidth::I32 => get!(i32),
+        RunEndWidth::I64 => get!(i64),
     };
-    if !valid(ends, run) || integer(ends, run)? <= row {
+    value.ok_or_else(|| invalid("a nonnegative integer run end"))
+}
+
+fn run_at(
+    width: RunEndWidth,
+    bytes: &[u8],
+    offset: usize,
+    len: usize,
+    validity: Option<Mask<'_>>,
+    row: usize,
+) -> Result<usize> {
+    macro_rules! search {
+        ($t:ty) => {
+            typed_slice::<$t>(bytes, offset, len)?
+                .partition_point(|&v| usize::try_from(v).is_ok_and(|v| v <= row))
+        };
+    }
+    let run = match width {
+        RunEndWidth::I16 => search!(i16),
+        RunEndWidth::I32 => search!(i32),
+        RunEndWidth::I64 => search!(i64),
+    };
+    if run >= len
+        || validity.is_some_and(|m| !m.is_valid(run))
+        || run_end_at(width, bytes, offset, len, run)? <= row
+    {
         return Err(invalid("run end covering the requested row"));
     }
     if run > 0 {
-        let start = integer(ends, run - 1)?;
-        if start == 0 || start > row || !valid(ends, run - 1) {
+        let start = run_end_at(width, bytes, offset, len, run - 1)?;
+        if start == 0 || start > row || validity.is_some_and(|m| !m.is_valid(run - 1)) {
             return Err(invalid("positive and increasing run ends"));
         }
     }
     Ok(run)
 }
 
-fn validate_runs(column: &IrColumn) -> Result<()> {
-    if let IrData::RunEndEncoded { run_ends, .. } = column.data()
-        && !column.is_empty()
+fn validate_runs_window<C: ColumnInput>(input: C, start: usize, len: usize) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    if let InputKind::RunEnd {
+        width,
+        ends,
+        ends_offset,
+        ends_len,
+        ..
+    } = input.kind()?
     {
-        // A slice only traverses the runs that overlap it. Run ends in a
-        // dictionary child are instead checked at each referenced row.
-        let mut covered = column.offset();
-        let target = covered + column.len();
-        let mut run = run_at(run_ends, covered)?;
+        let bytes = input.bytes(ends);
+        let validity = input.ends_validity();
+        let mut covered = input
+            .offset()
+            .checked_add(start)
+            .ok_or_else(|| invalid("run-end slice offset"))?;
+        let target = covered
+            .checked_add(len)
+            .ok_or_else(|| invalid("run-end slice end"))?;
+        let mut run = run_at(width, bytes, ends_offset, ends_len, validity, covered)?;
         while covered < target {
-            let end = integer(run_ends, run)?;
-            if !valid(run_ends, run) || end <= covered {
+            if validity.is_some_and(|m| !m.is_valid(run)) {
+                return Err(invalid("positive and increasing run ends"));
+            }
+            let end = run_end_at(width, bytes, ends_offset, ends_len, run)?;
+            if end <= covered {
                 return Err(invalid("positive and increasing run ends"));
             }
             covered = end;
@@ -340,56 +550,223 @@ fn validate_runs(column: &IrColumn) -> Result<()> {
     Ok(())
 }
 
-fn value_row(column: &IrColumn, row: usize) -> Result<Option<usize>> {
-    if row >= column.len() {
+fn terminal<C: ColumnInput>(mut input: C) -> Result<(C, Option<DictId>)> {
+    let mut dict_id = None;
+    loop {
+        match input.kind()? {
+            InputKind::Dict {
+                values,
+                dict_id: id,
+                ..
+            } => {
+                input = values;
+                dict_id = id.map(crate::input::VerifiedDictId::get);
+            }
+            InputKind::RunEnd { values, .. } => {
+                input = values;
+                dict_id = None;
+            }
+            _ => return Ok((input, dict_id)),
+        }
+    }
+}
+
+fn value_row<C: ColumnInput>(input: C, row: usize) -> Result<Option<usize>> {
+    if row >= input.len() {
         return Err(invalid(
             "dictionary key within its values or run end covering its row",
         ));
     }
-    if !valid(column, row) {
-        return Ok(None);
+    if let Some(m) = input.validity() {
+        if m.len() != input.len() {
+            return Err(invalid("validity mask matching column length"));
+        }
+        if !m.is_valid(row) {
+            return Ok(None);
+        }
     }
-    let at = column.offset() + row;
-    match column.data() {
-        IrData::Null => Ok(None),
-        IrData::Dictionary { keys, values } => {
-            if !valid(keys, at) {
+    let at = input.offset() + row;
+    match input.kind()? {
+        InputKind::Null => Ok(None),
+        InputKind::Dict {
+            key,
+            keys,
+            keys_offset,
+            keys_len,
+            values,
+            ..
+        } => {
+            if input.keys_validity().is_some_and(|m| !m.is_valid(at)) {
                 return Ok(None);
             }
-            value_row(values, integer(keys, at)?)
+            let idx = read_dict_key(key, input.bytes(keys), keys_offset, keys_len, at)?;
+            value_row(values, idx)
         }
-        IrData::RunEndEncoded { run_ends, values } => value_row(values, run_at(run_ends, at)?),
+        InputKind::RunEnd {
+            width,
+            ends,
+            ends_offset,
+            ends_len,
+            values,
+        } => {
+            let run = run_at(
+                width,
+                input.bytes(ends),
+                ends_offset,
+                ends_len,
+                input.ends_validity(),
+                at,
+            )?;
+            value_row(values, run)
+        }
         _ => Ok(Some(row)),
     }
 }
 
-fn bitmap(len: usize, mut is_valid: impl FnMut(usize) -> bool) -> Result<Option<IrNulls>> {
-    let mut bits = vec![0; len.div_ceil(8)];
-    let mut nulls = 0;
+fn build_validity(len: usize, mut is_valid: impl FnMut(usize) -> bool) -> Result<Option<Validity>> {
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut bits = vec![0_u8; len.div_ceil(8)];
+    let mut nulls = 0_usize;
     for row in 0..len {
         let valid = is_valid(row);
         set_bit(&mut bits, row, valid);
         nulls += usize::from(!valid);
     }
-    Ok((nulls != 0)
-        .then(|| IrNulls::new(IrBuf::from_vec(bits), 0, len, Some(nulls)))
-        .transpose()?)
+    // SAFETY: `nulls` was just tallied over every row in `0..len`.
+    Ok(unsafe { Validity::new_with_trusted_null_count(RawBuf::from_vec(bits), 0, len, nulls)? })
 }
 
-fn null_int32(len: usize) -> Result<IrColumn> {
-    Ok(IrColumn::new(
-        IrData::Int32(IrBuf::from_vec(vec![0; len])),
-        0,
-        len,
-        bitmap(len, |_| false)?,
-    )?)
+fn pin_validity_window<C: ColumnInput>(
+    input: C,
+    start: usize,
+    len: usize,
+    ctx: &mut C::Ctx,
+) -> Result<Option<Validity>> {
+    if len == 0 {
+        return Ok(None);
+    }
+    let Some((buf, bit_offset)) = input.validity_buf() else {
+        return Ok(None);
+    };
+    let mask = input
+        .validity()
+        .expect("validity_buf implies validity mask");
+    let windowed = mask.window(start, len)?;
+    if windowed.null_count() == 0 {
+        return Ok(None);
+    }
+    let raw = input.pin(buf, ctx)?;
+    let shifted = bit_offset
+        .checked_add(start)
+        .ok_or_else(|| invalid("validity bit offset overflow"))?;
+    Ok(Validity::new(raw, shifted, len)?)
 }
 
-fn projected(column: &IrColumn, selected: &[Option<usize>]) -> Result<IrColumn> {
+fn pin_flat<C: ColumnInput>(
+    input: C,
+    offset: usize,
+    len: usize,
+    ctx: &mut C::Ctx,
+) -> Result<FlatLeafValues> {
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| invalid("flat leaf row window"))?;
+    let verified = input.verified_token().is_some();
+    match input.kind()? {
+        InputKind::Bool(buf) => {
+            let raw = input.pin(buf, ctx)?;
+            if !verified && end.div_ceil(8) > raw.len() {
+                return Err(invalid("boolean buffer covering row window"));
+            }
+            Ok(FlatLeafValues::Bool(raw))
+        }
+        InputKind::Fixed {
+            width,
+            align_log2,
+            data,
+        } => {
+            let raw = input.pin(data, ctx)?;
+            if !verified {
+                let needed = end
+                    .checked_mul(width as usize)
+                    .ok_or_else(|| invalid("fixed leaf byte window"))?;
+                if needed > raw.len() {
+                    return Err(invalid("fixed buffer covering row window"));
+                }
+                let align = 1_usize
+                    .checked_shl(u32::from(align_log2))
+                    .ok_or_else(|| invalid("aligned fixed leaf buffer"))?;
+                if len != 0 && width != 0 && raw.as_bytes().as_ptr().align_offset(align) != 0 {
+                    return Err(invalid("aligned fixed leaf buffer"));
+                }
+            }
+            Ok(FlatLeafValues::Fixed { width, data: raw })
+        }
+        InputKind::Bytes32 { offsets, values } => {
+            let off_raw = input.pin(offsets, ctx)?;
+            let off_buf = off_raw.try_into_typed::<i32>()?;
+            let val_raw = input.pin(values, ctx)?;
+            if !verified {
+                let count = end
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("byte offsets window"))?;
+                if count > off_buf.len() {
+                    return Err(invalid("i32 offset buffer covering row window"));
+                }
+            }
+            Ok(FlatLeafValues::Bytes32 {
+                offsets: off_buf,
+                values: val_raw,
+            })
+        }
+        InputKind::Bytes64 { offsets, values } => {
+            let off_raw = input.pin(offsets, ctx)?;
+            let off_buf = off_raw.try_into_typed::<i64>()?;
+            let val_raw = input.pin(values, ctx)?;
+            if !verified {
+                let count = end
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("byte offsets window"))?;
+                if count > off_buf.len() {
+                    return Err(invalid("i64 offset buffer covering row window"));
+                }
+            }
+            Ok(FlatLeafValues::Bytes64 {
+                offsets: off_buf,
+                values: val_raw,
+            })
+        }
+        InputKind::ByteView { views } => {
+            let view_raw = input.pin(views, ctx)?;
+            let view_buf = view_raw.try_into_typed::<u128>()?;
+            if !verified && end > view_buf.len() {
+                return Err(invalid("byte view buffer covering row window"));
+            }
+            let count = input.variadic_len();
+            let mut buffers = Vec::with_capacity(count);
+            for i in 0..count {
+                buffers.push(input.pin(input.variadic_buf(i), ctx)?);
+            }
+            Ok(FlatLeafValues::ByteView {
+                views: view_buf,
+                buffers: buffers.into_boxed_slice(),
+            })
+        }
+        _ => Err(invalid("flat leaf payload")),
+    }
+}
+
+fn projected<C: ColumnInput>(
+    input: C,
+    selected: &[Option<usize>],
+    ctx: &mut C::Ctx,
+) -> Result<LeafColumnData> {
     let len = selected.len();
-    let (values, shared) = terminal(column);
-    if matches!(values.data(), IrData::Null) {
-        return null_int32(len);
+    let (values, dict_id) = terminal(input)?;
+    if matches!(values.kind()?, InputKind::Null) {
+        return LeafColumnData::null(len);
     }
     let first = selected.first().and_then(|at| *at).unwrap_or(0);
     if selected
@@ -397,41 +774,207 @@ fn projected(column: &IrColumn, selected: &[Option<usize>]) -> Result<IrColumn> 
         .enumerate()
         .all(|(i, &at)| at == Some(first + i))
     {
-        let (layout, offset, _, _) = clone_terminal(values, shared).into_parts();
-        return Ok(IrColumn::new(layout, offset + first, len, None)?);
+        let flat = pin_flat(values, values.offset() + first, len, ctx)?;
+        return Ok(LeafColumnData::new(
+            LeafPayload::Flat(flat),
+            values.offset() + first,
+            len,
+            None,
+        ));
     }
-    let nulls = bitmap(len, |row| selected[row].is_some())?;
-    if let IrData::Boolean(bits) = values.data() {
-        let mut packed = vec![0; len.div_ceil(8)];
+    let validity = build_validity(len, |row| selected[row].is_some())?;
+    if let InputKind::Bool(bits_buf) = values.kind()? {
+        let bits = values.bytes(bits_buf);
+        let val_off = values.offset();
+        let val_end = val_off
+            .checked_add(values.len())
+            .ok_or_else(|| invalid("boolean dictionary values window"))?;
+        if val_end.div_ceil(8) > bits.len() {
+            return Err(invalid("boolean buffer covering row window"));
+        }
+        let mut packed = vec![0_u8; len.div_ceil(8)];
         for (row, at) in selected.iter().enumerate() {
             if let Some(at) = *at {
-                set_bit(
-                    &mut packed,
-                    row,
-                    get_bit(bits.bytes(), values.offset() + at),
-                );
+                if at >= values.len() {
+                    return Err(invalid("boolean value index within bounds"));
+                }
+                set_bit(&mut packed, row, get_bit(bits, val_off + at));
             }
         }
-        return Ok(IrColumn::new(
-            IrData::Boolean(IrBuf::from_vec(packed)),
+        return Ok(LeafColumnData::new(
+            LeafPayload::Flat(FlatLeafValues::Bool(RawBuf::from_vec(packed))),
             0,
             len,
-            nulls,
-        )?);
+            validity,
+        ));
     }
     let keys = selected
         .iter()
         .map(|at| u32::try_from(at.unwrap_or(0)))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| invalid("dictionary indices fitting in u32"))?;
-    let keys = IrColumn::new(IrData::UInt32(IrBuf::from_vec(keys)), 0, len, None)?;
-    let data = IrData::Dictionary {
-        keys: Box::new(keys),
-        values: shared.map_or_else(|| Arc::new(values.clone()), Arc::clone),
-    };
-    Ok(IrColumn::new(data, 0, len, nulls)?)
+    let flat_values = pin_flat(values, values.offset(), values.len(), ctx)?;
+    let values_validity = pin_validity_window(values, 0, values.len(), ctx)?;
+    Ok(LeafColumnData::new(
+        LeafPayload::Dict {
+            keys: IrBuf::from_vec(keys),
+            values: flat_values,
+            values_offset: values.offset(),
+            values_len: values.len(),
+            values_validity,
+            dict_id,
+        },
+        0,
+        len,
+        validity,
+    ))
 }
 
+/// Normalizes logical subwindow `[start, start + len)` of leaf `input`, applying
+/// an optional pre-computed `override_validity` mask (which already intersects
+/// reachability with `input`'s outer validity when called from nested shredding).
+pub(super) fn normalize_window<C: ColumnInput>(
+    input: C,
+    start: usize,
+    len: usize,
+    override_validity: Option<Validity>,
+    ctx: &mut C::Ctx,
+) -> Result<LeafColumnData> {
+    if start.checked_add(len).is_none_or(|end| end > input.len()) {
+        return Err(invalid("leaf row window"));
+    }
+    let kind = input.kind()?;
+    match kind {
+        InputKind::Null => LeafColumnData::null(len),
+        InputKind::Dict {
+            key,
+            keys,
+            keys_offset,
+            keys_len,
+            values,
+            dict_id,
+        } => {
+            let val_kind = values.kind()?;
+            let flat_dict_values = !matches!(
+                val_kind,
+                InputKind::Null
+                    | InputKind::Bool(_)
+                    | InputKind::Dict { .. }
+                    | InputKind::RunEnd { .. }
+            );
+            let no_inner_nulls = input.keys_validity().is_none()
+                && values.validity().is_none_or(|m| m.null_count() == 0);
+            let fast_key_width =
+                key == DictKey::U32 || (key == DictKey::I32 && i32::try_from(values.len()).is_ok());
+            if flat_dict_values && no_inner_nulls && fast_key_width {
+                let key_start = keys_offset
+                    .checked_add(input.offset())
+                    .and_then(|v| v.checked_add(start))
+                    .ok_or_else(|| invalid("dictionary key offset overflow"))?;
+                let rel_end = input
+                    .offset()
+                    .checked_add(start)
+                    .and_then(|v| v.checked_add(len))
+                    .ok_or_else(|| invalid("dictionary key end overflow"))?;
+                if rel_end > keys_len {
+                    return Err(invalid("dictionary key buffer covering row window"));
+                }
+                let validity = match override_validity {
+                    Some(v) => v.into_normalized(),
+                    None => pin_validity_window(input, start, len, ctx)?,
+                };
+                let (pinned_keys, out_offset) = if len == 0 {
+                    (IrBuf::empty(), 0)
+                } else {
+                    let borrowed_keys = input.bytes(keys);
+                    let verified = input.verified_token().is_some();
+                    if !verified {
+                        let raw = typed_slice::<u32>(borrowed_keys, key_start, len)?;
+                        let val_len = values.len();
+                        let in_bounds = |(s, e): (usize, usize)| {
+                            raw[s..e]
+                                .iter()
+                                .fold(true, |ok, &k| ok & ((k as usize) < val_len))
+                        };
+                        if !valid_runs(validity.as_ref().map(Validity::mask), len).all(in_bounds) {
+                            return Err(invalid("dictionary key within its values"));
+                        }
+                    }
+                    // Zero-copy and zero-promotion for both `UInt32` and non-negative `Int32` keys.
+                    let pinned_raw = input.pin(keys, ctx)?;
+                    if !verified && !std::ptr::eq(pinned_raw.as_bytes(), borrowed_keys) {
+                        return Err(invalid(
+                            "consistent dictionary key buffer between bytes and pin",
+                        ));
+                    }
+                    let rem = pinned_raw.len() % size_of::<u32>();
+                    let trimmed = if rem == 0 {
+                        pinned_raw
+                    } else {
+                        pinned_raw.try_slice(0..pinned_raw.len() - rem)?
+                    };
+                    (trimmed.try_into_typed::<u32>()?, key_start)
+                };
+                let flat_values = pin_flat(values, values.offset(), values.len(), ctx)?;
+                return Ok(LeafColumnData::new(
+                    LeafPayload::Dict {
+                        keys: pinned_keys,
+                        values: flat_values,
+                        values_offset: values.offset(),
+                        values_len: values.len(),
+                        values_validity: None,
+                        dict_id: dict_id.map(crate::input::VerifiedDictId::get),
+                    },
+                    out_offset,
+                    len,
+                    validity,
+                ));
+            }
+            let selected = (0..len)
+                .map(|i| {
+                    if override_validity.as_ref().is_some_and(|v| !v.is_valid(i)) {
+                        Ok(None)
+                    } else {
+                        value_row(input, start + i)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            projected(input, &selected, ctx)
+        }
+        InputKind::RunEnd { .. } => {
+            validate_runs_window(input, start, len)?;
+            let selected = (0..len)
+                .map(|i| {
+                    if override_validity.as_ref().is_some_and(|v| !v.is_valid(i)) {
+                        Ok(None)
+                    } else {
+                        value_row(input, start + i)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            projected(input, &selected, ctx)
+        }
+        _ => {
+            let eff_offset = input
+                .offset()
+                .checked_add(start)
+                .ok_or_else(|| invalid("leaf offset overflow"))?;
+            let flat = pin_flat(input, eff_offset, len, ctx)?;
+            let validity = match override_validity {
+                Some(v) => v.into_normalized(),
+                None => pin_validity_window(input, start, len, ctx)?,
+            };
+            Ok(LeafColumnData::new(
+                LeafPayload::Flat(flat),
+                eff_offset,
+                len,
+                validity,
+            ))
+        }
+    }
+}
+
+/// Validates legacy `IrNulls` cached counts while `IrNulls` still exists.
 pub(crate) fn verify_null_counts(column: &IrColumn) -> Result<()> {
     if let Some(mask) = column.nulls().map(IrNulls::mask)
         && let Some(expected) = mask.known_valid_count()
@@ -458,88 +1001,7 @@ pub(crate) fn verify_null_counts(column: &IrColumn) -> Result<()> {
     }
 }
 
-fn normalize(column: IrColumn) -> Result<IrColumn> {
-    match column.data() {
-        IrData::Null => null_int32(column.len()),
-        IrData::Dictionary { keys, values }
-            if (matches!(keys.data(), IrData::UInt32(_))
-                || matches!(keys.data(), IrData::Int32(_))
-                    && i32::try_from(values.len()).is_ok())
-                && keys.nulls().is_none()
-                && values.nulls().is_none()
-                && !matches!(
-                    values.data(),
-                    IrData::Null
-                        | IrData::Boolean(_)
-                        | IrData::Dictionary { .. }
-                        | IrData::RunEndEncoded { .. }
-                ) =>
-        {
-            let as_unsigned = |keys: &IrColumn| match keys.data() {
-                IrData::Int32(buffer) => Some(buffer.as_byte_buf()),
-                _ => None,
-            };
-            let converted;
-            let raw = match keys.data() {
-                IrData::UInt32(raw) => raw,
-                _ => {
-                    converted = as_unsigned(keys)
-                        .expect("key storage was checked")
-                        .try_cast()?;
-                    &converted
-                }
-            };
-            let raw = window(raw, keys)?;
-            let raw = &raw[column.offset()..column.offset() + column.len()];
-            let in_bounds = |(start, end)| {
-                raw[start..end]
-                    .iter()
-                    .fold(true, |ok, &k| ok & ((k as usize) < values.len()))
-            };
-            if !valid_runs(crate::column::input::validity(&column), column.len()).all(in_bounds) {
-                return Err(invalid("dictionary key within its values"));
-            }
-            if as_unsigned(keys).is_some() {
-                let (data, offset, len, nulls) = column.into_parts();
-                let IrData::Dictionary { keys, values } = data else {
-                    unreachable!()
-                };
-                let raw = as_unsigned(&keys)
-                    .expect("key storage was checked")
-                    .try_cast()?;
-                let keys = IrColumn::new(IrData::UInt32(raw), keys.offset(), keys.len(), None)?;
-                return Ok(IrColumn::new(
-                    IrData::Dictionary {
-                        keys: Box::new(keys),
-                        values,
-                    },
-                    offset,
-                    len,
-                    nulls,
-                )?);
-            }
-            Ok(column)
-        }
-        IrData::Dictionary { .. } | IrData::RunEndEncoded { .. } => {
-            validate_runs(&column)?;
-            let selected = (0..column.len())
-                .map(|row| value_row(&column, row))
-                .collect::<Result<Vec<_>>>()?;
-            projected(&column, &selected)
-        }
-        _ => Ok(column),
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Ancestor<'a> {
-    column: &'a IrColumn,
-    field: &'a IrField,
-    repeated: bool,
-    nullable: bool,
-}
-
-pub(crate) fn compute_leaves(schema: &IrSchema, batch: &IrBatch) -> Result<Vec<IrLeaf>> {
+pub(crate) fn compute_leaves(schema: &IrSchema, batch: &IrBatch) -> Result<Vec<WriteLeaf>> {
     let mut leaves = Vec::new();
     for ((expected, actual), column) in schema
         .fields()
@@ -547,142 +1009,235 @@ pub(crate) fn compute_leaves(schema: &IrSchema, batch: &IrBatch) -> Result<Vec<I
         .zip(batch.schema().fields())
         .zip(batch.columns())
     {
-        if has_list_view(actual.data_type()) {
-            // List views may reorder or duplicate their backing slots.
-            // Such a subtree needs the checked indexed planner.
-            collect(
-                column,
-                expected,
-                actual,
-                batch.row_count(),
-                false,
-                &mut Vec::new(),
-                &mut leaves,
-            )?;
-        } else if matches!(
-            column.data(),
-            IrData::Struct(_) | IrData::List { .. } | IrData::FixedSizeList { .. }
-        ) {
-            nested::visit_root(column, expected, actual, batch.row_count(), &mut leaves)?;
-        } else {
-            let column = column.clone();
-            leaves.push(IrLeaf {
-                array: Arc::new(normalize(column)?),
-                data_type: actual.data_type().clone(),
-                levels: None,
-            });
-        }
+        let input = LegacyColumn {
+            col: column,
+            ty: actual.data_type(),
+        };
+        shred_column_into(
+            expected,
+            input,
+            batch.row_count(),
+            &mut (),
+            false,
+            &mut leaves,
+        )?;
     }
     Ok(leaves)
 }
 
-fn has_list_view(ty: &IrType) -> bool {
-    match ty {
-        IrType::ListView(_) | IrType::LargeListView(_) => true,
-        IrType::Struct(fields) => fields.iter().any(|f| has_list_view(f.data_type())),
-        IrType::Map(field, _) => has_list_view(field.data_type()),
-        ty => ty
-            .list_element()
-            .is_some_and(|f| has_list_view(f.data_type())),
-    }
+#[derive(Clone, Copy)]
+struct Ancestor<'a, C: ColumnInput> {
+    input: C,
+    field: &'a IrField,
+    repeated: bool,
+    nullable: bool,
 }
 
-fn collect<'a>(
-    column: &'a IrColumn,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal recursive list-view shredder"
+)]
+fn collect<'a, C: ColumnInput>(
+    input: C,
     expected: &'a IrField,
-    actual: &'a IrField,
     rows: usize,
     map_entries: bool,
-    path: &mut Vec<Ancestor<'a>>,
-    leaves: &mut Vec<IrLeaf>,
+    defer_null_errors: bool,
+    path: &mut Vec<Ancestor<'a, C>>,
+    ctx: &mut C::Ctx,
+    leaves: &mut Vec<WriteLeaf>,
 ) -> Result<()> {
     let expected_type = expected.data_type();
-    let actual_type = actual.data_type();
     let nullable = !map_entries && expected.is_nullable();
-    match (expected_type, actual_type, column.data()) {
-        (IrType::Struct(e), IrType::Struct(a), IrData::Struct(children)) => {
+    match (expected_type, input.kind()?) {
+        (IrType::Struct(fields), InputKind::Struct { child_count })
+            if fields.len() == child_count =>
+        {
             path.push(Ancestor {
-                column,
+                input,
                 field: expected,
                 repeated: false,
                 nullable,
             });
-            for ((e, a), child) in e.iter().zip(a).zip(children) {
-                collect(child, e, a, rows, false, path, leaves)?;
+            for (i, child_field) in fields.iter().enumerate() {
+                collect(
+                    input.child(i),
+                    child_field,
+                    rows,
+                    false,
+                    defer_null_errors,
+                    path,
+                    ctx,
+                    leaves,
+                )?;
             }
             path.pop();
         }
-        (IrType::Map(e, _), IrType::Map(a, _), IrData::List { child, .. }) => {
+        (IrType::Map(entries, _), InputKind::List32 { child, .. }) => {
             path.push(Ancestor {
-                column,
+                input,
                 field: expected,
                 repeated: true,
                 nullable,
             });
-            collect(child, e, a, rows, true, path, leaves)?;
+            collect(
+                child,
+                entries,
+                rows,
+                true,
+                defer_null_errors,
+                path,
+                ctx,
+                leaves,
+            )?;
             path.pop();
         }
-        (_, _, IrData::List { child, .. } | IrData::FixedSizeList { child, .. }) => {
-            let e = expected_type
-                .list_element()
-                .ok_or_else(|| invalid("list field"))?;
-            let a = actual_type
-                .list_element()
-                .ok_or_else(|| invalid("list field"))?;
+        (IrType::List(elem), InputKind::List32 { child, .. })
+        | (IrType::LargeList(elem), InputKind::List64 { child, .. })
+        | (IrType::ListView(elem), InputKind::ListView32 { child, .. })
+        | (IrType::LargeListView(elem), InputKind::ListView64 { child, .. }) => {
             path.push(Ancestor {
-                column,
+                input,
                 field: expected,
                 repeated: true,
                 nullable,
             });
-            collect(child, e, a, rows, false, path, leaves)?;
+            collect(
+                child,
+                elem,
+                rows,
+                false,
+                defer_null_errors,
+                path,
+                ctx,
+                leaves,
+            )?;
+            path.pop();
+        }
+        (IrType::FixedSizeList(elem, expected_size), InputKind::FixedList { size, child })
+            if usize::try_from(*expected_size).ok() == Some(size as usize) =>
+        {
+            path.push(Ancestor {
+                input,
+                field: expected,
+                repeated: true,
+                nullable,
+            });
+            collect(
+                child,
+                elem,
+                rows,
+                false,
+                defer_null_errors,
+                path,
+                ctx,
+                leaves,
+            )?;
             path.pop();
         }
         _ => {
-            let nullable = nullable || encoded_nullable(expected_type);
             if path.is_empty() {
-                let leaf = IrLeaf {
-                    array: Arc::new(normalize(column.clone())?),
-                    data_type: actual_type.clone(),
-                    levels: None,
-                };
-                leaves.push(leaf);
+                push_flat_leaf(expected, input, rows, defer_null_errors, ctx, leaves)?;
             } else {
-                leaves.push(nested_leaf(
-                    column,
-                    actual_type,
-                    expected,
-                    nullable,
-                    path,
-                    rows,
-                )?);
+                let leaf_type = input.leaf_type()?;
+                check_flat(&leaf_type)?;
+                let nullable = nullable || encoded_nullable(expected_type);
+                match nested_leaf(input, &leaf_type, expected, nullable, path, rows, ctx) {
+                    Ok(leaf) => leaves.push(leaf),
+                    Err(ShredError::RequiredNull(msg)) if defer_null_errors => {
+                        leaves.push(WriteLeaf::deferred_error(leaf_type, rows, msg));
+                    }
+                    Err(err) => return Err(err.into_parquet()),
+                }
             }
         }
     }
     Ok(())
 }
 
-fn child_range(node: Ancestor<'_>, row: usize) -> Result<std::ops::Range<usize>> {
-    let at = node.column.offset() + row;
-    let (start, end, len) = match node.column.data() {
-        IrData::List {
+fn read_offset<O: par1_ir::Offset + Scalar>(bytes: &[u8], index: usize) -> Result<usize> {
+    typed_slice::<O>(bytes, index, 1)?[0]
+        .try_as_usize()
+        .ok_or_else(|| invalid("valid list offset"))
+}
+
+fn read_list_view_range<O: par1_ir::Offset + Scalar>(
+    offsets: &[u8],
+    sizes: &[u8],
+    index: usize,
+) -> Result<(usize, Option<usize>)> {
+    let raw_o = typed_slice::<O>(offsets, index, 1)?[0];
+    let raw_s = typed_slice::<O>(sizes, index, 1)?[0];
+    let start = raw_o
+        .try_as_usize()
+        .ok_or_else(|| invalid("valid list offset"))?;
+    let end = raw_o.checked_add(raw_s).and_then(Offset::try_as_usize);
+    Ok((start, end))
+}
+
+fn child_range<C: ColumnInput>(
+    node: Ancestor<'_, C>,
+    row: usize,
+) -> Result<std::ops::Range<usize>> {
+    let at = node
+        .input
+        .offset()
+        .checked_add(row)
+        .ok_or_else(|| invalid("list offset overflow"))?;
+    let next = at
+        .checked_add(1)
+        .ok_or_else(|| invalid("list offset overflow"))?;
+    let (start, end, len) = match node.input.kind()? {
+        InputKind::List32 { offsets, child } => {
+            let b = node.input.bytes(offsets);
+            (
+                read_offset::<i32>(b, at)?,
+                Some(read_offset::<i32>(b, next)?),
+                child.len(),
+            )
+        }
+        InputKind::List64 { offsets, child } => {
+            let b = node.input.bytes(offsets);
+            (
+                read_offset::<i64>(b, at)?,
+                Some(read_offset::<i64>(b, next)?),
+                child.len(),
+            )
+        }
+        InputKind::ListView32 {
             offsets,
             sizes,
             child,
         } => {
-            let start = offsets
-                .get(at)
-                .ok_or_else(|| invalid("valid list offset"))?;
-            let end = if let Some(sizes) = sizes {
-                let size = sizes.get(at).ok_or_else(|| invalid("valid list size"))?;
-                start.checked_add(size)
-            } else {
-                offsets.get(at + 1)
-            };
-            (start, end, child.len())
+            let (s, e) = read_list_view_range::<i32>(
+                node.input.bytes(offsets),
+                node.input.bytes(sizes),
+                at,
+            )?;
+            (s, e, child.len())
         }
-        IrData::FixedSizeList { size, child } => {
-            (at * size, (at + 1).checked_mul(*size), child.len())
+        InputKind::ListView64 {
+            offsets,
+            sizes,
+            child,
+        } => {
+            let (s, e) = read_list_view_range::<i64>(
+                node.input.bytes(offsets),
+                node.input.bytes(sizes),
+                at,
+            )?;
+            (s, e, child.len())
+        }
+        InputKind::FixedList { size, child } => {
+            let s = size as usize;
+            let start = at
+                .checked_mul(s)
+                .ok_or_else(|| invalid("fixed list offset overflow"))?;
+            (
+                start,
+                at.checked_add(1).and_then(|e| e.checked_mul(s)),
+                child.len(),
+            )
         }
         _ => return Err(invalid("list storage")),
     };
@@ -692,8 +1247,8 @@ fn child_range(node: Ancestor<'_>, row: usize) -> Result<std::ops::Range<usize>>
     Ok(start..end)
 }
 
-struct Gathered<'a> {
-    leaf: &'a IrColumn,
+struct Gathered<'a, C: ColumnInput> {
+    leaf: C,
     field: &'a IrField,
     nullable: bool,
     def: Vec<u8>,
@@ -702,8 +1257,8 @@ struct Gathered<'a> {
     flat: bool,
 }
 
-impl Gathered<'_> {
-    fn push(&mut self, def: u8, rep: u8, slot: Option<usize>) -> Result<()> {
+impl<C: ColumnInput> Gathered<'_, C> {
+    fn push(&mut self, def: u8, rep: u8, slot: Option<usize>) {
         self.def.push(def);
         self.rep.push(rep);
         if self.flat {
@@ -711,29 +1266,33 @@ impl Gathered<'_> {
         } else if let Some(slot) = slot {
             self.slots.push(Some(slot));
         }
-        Ok(())
     }
 
     fn row(
         &mut self,
-        path: &[Ancestor<'_>],
+        path: &[Ancestor<'_, C>],
         row: usize,
         def: u8,
         rep: u8,
         depth: u8,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), ShredError> {
         if let Some((&node, rest)) = path.split_first() {
-            if !valid(node.column, row) {
+            if row >= node.input.len() {
+                return Err(invalid("ancestor column covering all reached slots").into());
+            }
+            if node.input.validity().is_some_and(|m| !m.is_valid(row)) {
                 if !node.nullable {
-                    return Err(null_in_required(node.field));
+                    return Err(ShredError::RequiredNull(required_null_message(node.field)));
                 }
-                return self.push(def, rep, None);
+                self.push(def, rep, None);
+                return Ok(());
             }
             let def = def + u8::from(node.nullable);
             if node.repeated {
                 let range = child_range(node, row)?;
                 if range.is_empty() {
-                    return self.push(def, rep, None);
+                    self.push(def, rep, None);
+                    return Ok(());
                 }
                 for (i, slot) in range.enumerate() {
                     self.row(
@@ -746,46 +1305,46 @@ impl Gathered<'_> {
                 }
                 Ok(())
             } else {
-                self.row(rest, node.column.offset() + row, def, rep, depth)
+                let child_row = node
+                    .input
+                    .offset()
+                    .checked_add(row)
+                    .ok_or_else(|| invalid("struct child offset overflow"))?;
+                self.row(rest, child_row, def, rep, depth)
             }
         } else {
             if row >= self.leaf.len() {
-                return Err(invalid("leaf window covering all reached slots"));
+                return Err(invalid("leaf window covering all reached slots").into());
             }
             let slot = value_row(self.leaf, row)?;
             if !self.nullable && slot.is_none() {
-                return Err(null_in_required(self.field));
+                return Err(ShredError::RequiredNull(required_null_message(self.field)));
             }
-            self.push(def + u8::from(slot.is_some() && self.nullable), rep, slot)
+            self.push(def + u8::from(slot.is_some() && self.nullable), rep, slot);
+            Ok(())
         }
     }
 }
 
-fn null_in_required(field: &IrField) -> ParquetError {
-    ParquetError::invalid_input_fmt(format_args!(
-        "Column '{}' is declared as non-nullable but contains null values",
-        field.name()
-    ))
-}
-
-fn nested_leaf(
-    column: &IrColumn,
+fn nested_leaf<C: ColumnInput>(
+    input: C,
     actual: &IrType,
     expected: &IrField,
     nullable: bool,
-    path: &[Ancestor<'_>],
+    path: &[Ancestor<'_, C>],
     rows: usize,
-) -> Result<IrLeaf> {
+    ctx: &mut C::Ctx,
+) -> std::result::Result<WriteLeaf, ShredError> {
     let max_rep = path.iter().filter(|node| node.repeated).count();
     let max_def =
         max_rep + path.iter().filter(|node| node.nullable).count() + usize::from(nullable);
     if max_def > usize::from(MAX_LEVEL) {
-        return Err(invalid("supported nesting depth"));
+        return Err(invalid("supported nesting depth").into());
     }
     let flat = max_rep == 0 && max_def <= 1;
-    let (values, shared) = terminal(column);
+    let (values, _) = terminal(input)?;
     let mut gathered = Gathered {
-        leaf: column,
+        leaf: input,
         field: expected,
         nullable,
         def: Vec::new(),
@@ -803,30 +1362,37 @@ fn nested_leaf(
     let len = gathered.slots.len();
     starts.push(i64::try_from(len).map_err(|_| invalid("supported leaf length"))?);
     let first = gathered.slots.first().and_then(|at| *at).unwrap_or(0);
-    let values = if matches!(values.data(), IrData::Null) {
-        null_int32(len)?
+    let data = if matches!(values.kind()?, InputKind::Null) {
+        LeafColumnData::null(len)?
     } else if flat
         && !matches!(
-            column.data(),
-            IrData::Dictionary { .. } | IrData::RunEndEncoded { .. }
+            input.kind()?,
+            InputKind::Dict { .. } | InputKind::RunEnd { .. }
         )
     {
-        // Struct-only paths preserve row order, even when a parent null
-        // hides a child value. Replace validity without gathering values.
-        let first = path.iter().map(|node| node.column.offset()).sum::<usize>();
-        let (layout, offset, _, _) = values.clone().into_parts();
-        let nulls = bitmap(len, |row| gathered.slots[row].is_some())?;
-        IrColumn::new(layout, offset + first, len, nulls)?
+        let shift = path
+            .iter()
+            .try_fold(0_usize, |acc, node| acc.checked_add(node.input.offset()))
+            .and_then(|s| values.offset().checked_add(s))
+            .ok_or_else(|| invalid("nested leaf offset overflow"))?;
+        let flat_values = pin_flat(values, shift, len, ctx)?;
+        let validity = build_validity(len, |row| gathered.slots[row].is_some())?;
+        LeafColumnData::new(LeafPayload::Flat(flat_values), shift, len, validity)
     } else if gathered
         .slots
         .iter()
         .enumerate()
         .all(|(i, &at)| at == Some(first + i))
     {
-        let (layout, offset, _, _) = clone_terminal(values, shared).into_parts();
-        IrColumn::new(layout, offset + first, len, None)?
+        let flat_values = pin_flat(values, values.offset() + first, len, ctx)?;
+        LeafColumnData::new(
+            LeafPayload::Flat(flat_values),
+            values.offset() + first,
+            len,
+            None,
+        )
     } else {
-        projected(column, &gathered.slots)?
+        projected(input, &gathered.slots, ctx)?
     };
     let levels = if flat {
         None
@@ -843,11 +1409,7 @@ fn nested_leaf(
             0,
         )?))
     };
-    Ok(IrLeaf {
-        array: Arc::new(values),
-        data_type: actual.clone(),
-        levels,
-    })
+    Ok(WriteLeaf::new(data, actual.clone(), levels))
 }
 
 #[cfg(test)]
@@ -871,16 +1433,15 @@ mod tests {
             0,
         )
         .unwrap();
-        let leaf = IrLeaf::try_project(IrType::Boolean, &column, Arc::new(levels), [1, 2]).unwrap();
+        let leaf =
+            WriteLeaf::try_project(IrType::Boolean, &column, Arc::new(levels), [1, 2]).unwrap();
         drop(column);
-        let array = leaf.array();
-        let IrData::Boolean(pin) = array.data() else {
-            panic!("expected a shared bitmap")
+        let LeafPayload::Flat(FlatLeafValues::Bool(pin)) = leaf.payload() else {
+            panic!("expected a shared bitmap");
         };
-        let pin = pin.as_byte_buf();
         assert_eq!(pin.alloc_id(), id);
-        assert_eq!(pin.bytes(), &[0b100]);
-        assert_eq!(array.offset(), 1);
-        assert_eq!(array.len(), 2);
+        assert_eq!(pin.as_bytes(), &[0b100]);
+        assert_eq!(leaf.offset(), 1);
+        assert_eq!(leaf.value_len(), 2);
     }
 }

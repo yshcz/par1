@@ -5,6 +5,7 @@
 //! [`WriteOptions::with_embed_arrow_schema`].
 
 mod input;
+mod leaf;
 pub mod options;
 
 use std::fmt;
@@ -13,16 +14,17 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
+use par1_writer::{WriteLeaf, shred_column_into};
 
-use crate::leaf::{incompatible, types_compatible};
 use crate::schema::depth::check_depth;
+use input::{incompatible, types_compatible};
 
-pub use crate::LeafColumn;
 pub use crate::arrow_to_ir::{
     field_from_arrow as ir_field, schema_from_arrow as ir_schema,
     type_from_arrow_checked as ir_data_type,
 };
-pub use input::InputAdapter;
+pub use input::{AllocIdTable, ArrayInput};
+pub use leaf::LeafColumn;
 pub use options::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion,
     DeltaBinaryPackedOptions, StatisticsLevel, WriteOptions,
@@ -52,15 +54,41 @@ fn check_batch_schema(expected: &Schema, batch: &RecordBatch) -> Result<()> {
     Ok(())
 }
 
+fn shred_batch(
+    expected_arrow: &Schema,
+    expected_ir: &par1_ir::schema::IrSchema,
+    batch: &RecordBatch,
+    allocs: &mut AllocIdTable,
+    out: &mut Vec<WriteLeaf>,
+) -> Result<()> {
+    if !std::ptr::eq(expected_arrow, batch.schema_ref().as_ref()) {
+        check_batch_schema(expected_arrow, batch)?;
+    }
+    out.clear();
+    let rows = batch.num_rows();
+    for (field, column) in expected_ir.fields().iter().zip(batch.columns()) {
+        let data = column.to_data();
+        if data.len() != rows {
+            return Err(ParquetError::invalid_input(
+                "Column length does not match batch row count",
+            ));
+        }
+        shred_column_into(field, ArrayInput::new(&data), rows, allocs, false, out)?;
+    }
+    Ok(())
+}
+
 /// Writes Arrow [`RecordBatch`]es or pre-encoded [`EncodedChunk`]s
 /// synchronously to any [`std::io::Write`] sink.
 ///
-/// Mirrors [`par1_writer::ParquetWriter`] 1:1, pinning input Arrow buffers that
-/// are still needed for open pages or referred uncompressed pages.
+/// Mirrors [`par1_writer::ParquetWriter`] 1:1, shredding columns directly via
+/// [`ArrayInput`] and pinning only the leaf Arrow buffers kept for open or
+/// referred uncompressed pages.
 pub struct ParquetWriter<W> {
     inner: par1_writer::ParquetWriter<W>,
     schema: SchemaRef,
-    input: InputAdapter,
+    allocs: AllocIdTable,
+    leaves: Vec<WriteLeaf>,
 }
 
 impl<W> fmt::Debug for ParquetWriter<W> {
@@ -96,7 +124,8 @@ impl<W: Write> ParquetWriter<W> {
         Ok(Self {
             inner,
             schema,
-            input: InputAdapter::default(),
+            allocs: AllocIdTable::default(),
+            leaves: Vec::new(),
         })
     }
 
@@ -152,9 +181,17 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// Returns an error for incompatible input, failed encoding, or failed I/O.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        check_batch_schema(&self.schema, batch)?;
-        let batch = self.input.batch(batch)?;
-        self.inner.write(&batch)
+        self.inner.check_open()?;
+        let shred = shred_batch(
+            &self.schema,
+            self.inner.schema(),
+            batch,
+            &mut self.allocs,
+            &mut self.leaves,
+        );
+        let result = shred.and_then(|()| self.inner.write_leaves(batch.num_rows(), &self.leaves));
+        self.leaves.clear();
+        result
     }
 
     /// Closes currently buffered rows as a row group, if any.
@@ -239,7 +276,8 @@ impl<W: Write> ParquetWriter<W> {
         self,
     ) -> std::result::Result<(ParquetMetaData, W, u64), (ParquetError, Self)> {
         let schema = self.schema;
-        let input = self.input;
+        let allocs = self.allocs;
+        let leaves = self.leaves;
         self.inner
             .finish_into_inner_or_self()
             .map_err(|(err, inner)| {
@@ -248,7 +286,8 @@ impl<W: Write> ParquetWriter<W> {
                     Self {
                         inner,
                         schema,
-                        input,
+                        allocs,
+                        leaves,
                     },
                 )
             })
@@ -287,7 +326,8 @@ impl<W: Write> RowGroupWriter<'_, W> {
 pub struct AsyncParquetWriter<W> {
     inner: par1_writer::AsyncParquetWriter<W>,
     schema: SchemaRef,
-    input: InputAdapter,
+    allocs: AllocIdTable,
+    leaves: Vec<WriteLeaf>,
 }
 
 impl<W> fmt::Debug for AsyncParquetWriter<W> {
@@ -323,7 +363,8 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
         Ok(Self {
             inner,
             schema,
-            input: InputAdapter::default(),
+            allocs: AllocIdTable::default(),
+            leaves: Vec::new(),
         })
     }
 
@@ -380,9 +421,22 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     ///
     /// Returns an error for incompatible input, failed encoding, or failed I/O.
     pub async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        check_batch_schema(&self.schema, batch)?;
-        let batch = self.input.batch(batch)?;
-        self.inner.write(&batch).await
+        self.inner.check_open()?;
+        let mut leaves = std::mem::take(&mut self.leaves);
+        let shred = shred_batch(
+            &self.schema,
+            self.inner.schema(),
+            batch,
+            &mut self.allocs,
+            &mut leaves,
+        );
+        let result = match shred {
+            Ok(()) => self.inner.write_leaves(batch.num_rows(), &leaves).await,
+            Err(err) => Err(err),
+        };
+        leaves.clear();
+        self.leaves = leaves;
+        result
     }
 
     /// Closes currently buffered rows as a row group and streams its chunks to
@@ -488,15 +542,11 @@ impl<W: AsyncWriteSink> AsyncRowGroupWriter<'_, W> {
 #[derive(Debug)]
 pub struct ColumnEncoder {
     inner: par1_writer::ColumnEncoder,
-    input: InputAdapter,
 }
 
 impl ColumnEncoder {
     fn from_ir(inner: par1_writer::ColumnEncoder) -> Self {
-        Self {
-            inner,
-            input: InputAdapter::default(),
-        }
+        Self { inner }
     }
 
     /// Creates an encoder for an Arrow leaf field, given its Parquet column.
@@ -548,32 +598,7 @@ impl ColumnEncoder {
     /// Returns an error for incompatible input, invalid levels or a failed
     /// encoder, or if the chunk cannot be encoded.
     pub fn write(&mut self, leaf: &LeafColumn) -> Result<()> {
-        if let Some(error) = leaf.error() {
-            return Err(ParquetError::invalid_input_fmt(format_args!(
-                "{error} (column '{}')",
-                self.column_descr().path()
-            )));
-        }
-        let (ty, array) =
-            if crate::dict_input::logical_type(leaf.data_type()) == &arrow_schema::DataType::Null {
-                let data = par1_ir::column::IrData::Null;
-                (
-                    par1_ir::schema::IrType::Null,
-                    par1_ir::IrColumn::new(data, 0, leaf.array().len(), None)?,
-                )
-            } else {
-                (
-                    ir_data_type(leaf.array().data_type())?,
-                    self.input.column(leaf.array().as_ref())?,
-                )
-            };
-        let leaf = if let Some(levels) = leaf.levels() {
-            let (levels, rows) = levels.to_compact_ir(array.len(), leaf.array().nulls())?;
-            par1_writer::IrLeaf::try_project(ty, &array, Arc::new(levels), rows)?
-        } else {
-            par1_writer::IrLeaf::try_new(ty, array, None)?
-        };
-        self.inner.write(&leaf)
+        self.inner.write(&leaf.inner)
     }
 
     /// Estimates the encoded size including the currently buffered page.

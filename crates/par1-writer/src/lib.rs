@@ -54,6 +54,7 @@
 
 mod column;
 pub mod file;
+pub mod input;
 pub mod io;
 mod leaf;
 pub mod options;
@@ -66,8 +67,9 @@ mod writer;
 
 pub use column::{ColumnEncoder, EncodedChunk};
 pub use file::ColumnCloseResult;
+pub use input::{ColumnInput, InputKind, RunEndWidth, VerifiedDictId, VerifiedToken};
 pub use io::{AsyncWriteSink, WriteFuture};
-pub use leaf::IrLeaf;
+pub use leaf::{FlatLeafValues, IrLeaf, LeafPayload, WriteLeaf, shred_column, shred_column_into};
 pub use options::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion,
     DeltaBinaryPackedOptions, StatisticsLevel, WriteOptions,

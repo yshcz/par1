@@ -301,6 +301,13 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
         }
     }
 
+    /// Returns an error if the writer is no longer open (used by facades before
+    /// shredding external inputs).
+    #[doc(hidden)]
+    pub fn check_open(&self) -> Result<()> {
+        self.check_usable()
+    }
+
     /// Aborts an incomplete write by calling [`AsyncWriteSink::abort`] and
     /// consumes the writer.
     ///
