@@ -1,0 +1,803 @@
+//! Integration tests for `#[derive(ParquetRow, ParquetRead, ParquetWrite, ParquetSchema)]`.
+
+#![cfg(all(feature = "reader", feature = "writer", feature = "derive"))]
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::io;
+use std::ops::Range;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use bytes::Bytes;
+use par1::format::errors::ParquetErrorKind;
+use par1::format::metadata::SortingColumn;
+use par1::format::types::{
+    Compression, Encoding, LogicalType, PhysicalType, TimeUnit as FmtTimeUnit,
+};
+use par1::ir::schema::{IrType, TimeUnit};
+use par1::row::{
+    AsyncRowReader, AsyncRowWriter, ParquetSchema, ParquetWrite, RowReader, RowWriter, iter_batch,
+    open_batches, read_from_bytes, write_file, write_options, write_to_bytes, write_to_vec,
+};
+use par1::{
+    AsyncReadAt, IoFuture, OpenOptions, ParquetRead, ParquetReader, ParquetRow,
+    ParquetWrite as DeriveParquetWrite, ReadOptions, Result, SchemaOptions, StatisticsLevel,
+    read_file,
+};
+
+fn block_ready<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("unexpected Pending future"),
+    }
+}
+
+#[derive(Clone)]
+struct MemAsyncSource(Bytes);
+
+impl AsyncReadAt for MemAsyncSource {
+    fn size(&self) -> IoFuture<u64> {
+        let len = self.0.len() as u64;
+        Box::pin(std::future::ready(Ok(len)))
+    }
+
+    fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+        let end = range.end as usize;
+        let start = range.start as usize;
+        let result = if range.start > range.end || end > self.0.len() {
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "out of range"))
+        } else {
+            Ok(self.0.slice(start..end))
+        };
+        Box::pin(std::future::ready(result))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+#[parquet(transparent)]
+struct UserId(i64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+#[parquet(rename_all = "snake_case")]
+enum EventKind {
+    PageView,
+    ButtonClick,
+    #[parquet(rename = "checkout_done")]
+    Purchase,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct Address {
+    city: String,
+    zip: Option<String>,
+    country_code: [u8; 2],
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct FullRecord {
+    flag: bool,
+    n_i8: i8,
+    n_i16: i16,
+    n_i32: i32,
+    n_i64: i64,
+    n_u8: u8,
+    n_u16: u16,
+    n_u32: u32,
+    n_u64: u64,
+    n_f32: f32,
+    n_f64: f64,
+    text: String,
+    opt_text: Option<String>,
+    payload: Vec<u8>,
+    raw_bytes: Bytes,
+    digest: [u8; 16],
+    user_id: UserId,
+    opt_user_id: Option<UserId>,
+    kind: EventKind,
+    opt_kind: Option<EventKind>,
+    tags: Vec<String>,
+    blobs: Vec<Vec<u8>>,
+    nested_nums: Option<Vec<Option<i32>>>,
+    opt_u8_list: Vec<Option<u8>>,
+    address: Address,
+    opt_address: Option<Address>,
+    history: Vec<Address>,
+    scores: BTreeMap<String, i64>,
+    labels: HashMap<String, Option<String>>,
+}
+
+#[test]
+fn full_types_and_nested_roundtrip() -> Result<()> {
+    let addr1 = Address {
+        city: "Seoul".into(),
+        zip: Some("06000".into()),
+        country_code: *b"KR",
+    };
+    let addr2 = Address {
+        city: "Busan".into(),
+        zip: None,
+        country_code: *b"KR",
+    };
+    let rows = vec![
+        FullRecord {
+            flag: true,
+            n_i8: -8,
+            n_i16: -16,
+            n_i32: -32,
+            n_i64: -64,
+            n_u8: 250,
+            n_u16: 65000,
+            n_u32: 4_000_000_000,
+            n_u64: u64::MAX - 5,
+            n_f32: 1.5,
+            n_f64: -2.25,
+            text: "short".into(),
+            opt_text: Some("a string longer than twelve bytes".into()),
+            payload: vec![0, 1, 2, 255],
+            raw_bytes: Bytes::from_static(b"hello-bytes"),
+            digest: [7u8; 16],
+            user_id: UserId(101),
+            opt_user_id: Some(UserId(202)),
+            kind: EventKind::PageView,
+            opt_kind: Some(EventKind::Purchase),
+            tags: vec!["rust".into(), "parquet".into()],
+            blobs: vec![vec![1, 2], vec![], vec![9]],
+            nested_nums: Some(vec![Some(10), None, Some(30)]),
+            opt_u8_list: vec![Some(1), None, Some(255)],
+            address: addr1.clone(),
+            opt_address: Some(addr2.clone()),
+            history: vec![addr1.clone(), addr2.clone()],
+            scores: BTreeMap::from([("a".into(), 1), ("b".into(), 2)]),
+            labels: HashMap::from([("env".into(), Some("prod".into())), ("empty".into(), None)]),
+        },
+        FullRecord {
+            flag: false,
+            n_i8: 127,
+            n_i16: 1024,
+            n_i32: 0,
+            n_i64: i64::MAX,
+            n_u8: 0,
+            n_u16: 0,
+            n_u32: 0,
+            n_u64: 42,
+            n_f32: 0.0,
+            n_f64: 99.5,
+            text: "another string longer than twelve bytes!".into(),
+            opt_text: None,
+            payload: vec![],
+            raw_bytes: Bytes::new(),
+            digest: [0u8; 16],
+            user_id: UserId(303),
+            opt_user_id: None,
+            kind: EventKind::ButtonClick,
+            opt_kind: None,
+            tags: vec![],
+            blobs: vec![],
+            nested_nums: None,
+            opt_u8_list: vec![],
+            address: addr2,
+            opt_address: None,
+            history: vec![],
+            scores: BTreeMap::new(),
+            labels: HashMap::new(),
+        },
+    ];
+
+    // Confirm Vec<u8> maps to Binary (not List<u8>) and [u8; 16] to FixedSizeBinary(16).
+    let schema = FullRecord::schema();
+    let payload_field = schema
+        .fields()
+        .iter()
+        .find(|f| f.name() == "payload")
+        .unwrap();
+    assert_eq!(payload_field.data_type(), &IrType::Binary);
+    let digest_field = schema
+        .fields()
+        .iter()
+        .find(|f| f.name() == "digest")
+        .unwrap();
+    assert_eq!(digest_field.data_type(), &IrType::FixedSizeBinary(16));
+
+    let bytes = write_to_bytes(&rows)?;
+    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default())?;
+    let payload_leaf = meta.leaf_mapping().leaf_for_name("payload").unwrap();
+    assert_eq!(
+        meta.parquet_schema().column(payload_leaf).physical_type(),
+        PhysicalType::BYTE_ARRAY
+    );
+    let digest_leaf = meta.leaf_mapping().leaf_for_name("digest").unwrap();
+    let digest_descr = meta.parquet_schema().column(digest_leaf);
+    assert_eq!(
+        digest_descr.physical_type(),
+        PhysicalType::FIXED_LEN_BYTE_ARRAY
+    );
+    assert_eq!(digest_descr.type_length(), Some(16));
+
+    // Roundtrip with default offset strings and with force_view_types(true).
+    let decoded: Vec<FullRecord> = read_from_bytes(bytes.clone())?;
+    assert_eq!(decoded, rows);
+
+    let view_open =
+        OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
+    let decoded_views: Vec<FullRecord> =
+        RowReader::open_with(bytes, view_open, ReadOptions::default())?.collect::<Result<_>>()?;
+    assert_eq!(decoded_views, rows);
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct LogicalRow {
+    #[parquet(date)]
+    day: i32,
+    #[parquet(time_ms)]
+    t_ms: i32,
+    #[parquet(time_us)]
+    t_us: i64,
+    #[parquet(time_ns)]
+    t_ns: Option<i64>,
+    #[parquet(timestamp_ms)]
+    ts_ms: i64,
+    #[parquet(timestamp_us, tz = "UTC")]
+    ts_us_utc: i64,
+    #[parquet(timestamp_ns, tz = "UTC")]
+    ts_ns_utc: Option<i64>,
+    #[parquet(decimal(9, 2))]
+    price_32: i32,
+    #[parquet(decimal(18, 4))]
+    price_64: i64,
+    #[parquet(decimal(30, 6))]
+    price_128: Option<i128>,
+    #[parquet(float16)]
+    half_bits: u16,
+}
+
+#[test]
+fn logical_types_metadata_and_roundtrip() -> Result<()> {
+    let schema = LogicalRow::schema();
+    assert_eq!(schema.field(0).unwrap().data_type(), &IrType::Date32);
+    assert_eq!(
+        schema.field(1).unwrap().data_type(),
+        &IrType::Time32(TimeUnit::Millisecond)
+    );
+    assert_eq!(
+        schema.field(2).unwrap().data_type(),
+        &IrType::Time64(TimeUnit::Microsecond)
+    );
+    assert_eq!(
+        schema.field(4).unwrap().data_type(),
+        &IrType::Timestamp(TimeUnit::Millisecond, None)
+    );
+    assert_eq!(
+        schema.field(5).unwrap().data_type(),
+        &IrType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+    );
+    assert_eq!(
+        schema.field(7).unwrap().data_type(),
+        &IrType::Decimal32(9, 2)
+    );
+    assert_eq!(
+        schema.field(8).unwrap().data_type(),
+        &IrType::Decimal64(18, 4)
+    );
+    assert_eq!(
+        schema.field(9).unwrap().data_type(),
+        &IrType::Decimal128(30, 6)
+    );
+    assert_eq!(schema.field(10).unwrap().data_type(), &IrType::Float16);
+
+    let rows = vec![
+        LogicalRow {
+            day: 19_800,
+            t_ms: 43_200_000,
+            t_us: 1_234_567,
+            t_ns: Some(9_999_999_999),
+            ts_ms: 1_700_000_000_000,
+            ts_us_utc: 1_700_000_000_123_456,
+            ts_ns_utc: Some(1_700_000_000_123_456_789),
+            price_32: 12_345,
+            price_64: -987_654_321,
+            price_128: Some(123_456_789_012_345_678_901_234),
+            half_bits: 0x3c00, // 1.0 in binary16
+        },
+        LogicalRow {
+            day: 19_801,
+            t_ms: 0,
+            t_us: 0,
+            t_ns: None,
+            ts_ms: 0,
+            ts_us_utc: 0,
+            ts_ns_utc: None,
+            price_32: 0,
+            price_64: 0,
+            price_128: None,
+            half_bits: 0x4000, // 2.0 in binary16
+        },
+    ];
+
+    let bytes = write_to_bytes(&rows)?;
+    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default())?;
+    let cols = meta.parquet_schema().columns();
+    assert_eq!(cols[0].logical_type(), Some(&LogicalType::Date));
+    assert_eq!(
+        cols[5].logical_type(),
+        Some(&LogicalType::timestamp(true, FmtTimeUnit::MICROS))
+    );
+    assert_eq!(cols[7].logical_type(), Some(&LogicalType::decimal(2, 9)));
+    assert_eq!(cols[10].logical_type(), Some(&LogicalType::Float16));
+
+    let back: Vec<LogicalRow> = read_from_bytes(bytes)?;
+    assert_eq!(back, rows);
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+#[parquet(sort_by(ts, id desc nulls_first))]
+struct TunedLog {
+    #[parquet(timestamp_us, delta)]
+    ts: i64,
+    #[parquet(field_id = 10, delta, no_dict)]
+    id: u64,
+    #[parquet(field_id = 20, rename = "uid", dict, bloom(fpp = 0.01, ndv = 256))]
+    user_id: String,
+    #[parquet(byte_stream_split, stats = "chunk")]
+    latency: f32,
+    #[parquet(stats = "none", uncompressed)]
+    raw: Vec<u8>,
+    bbox: Bbox,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct Bbox {
+    xmin: f32,
+    ymin: f32,
+    xmax: f32,
+    ymax: f32,
+}
+
+#[test]
+fn storage_options_and_sort_by_are_applied() -> Result<()> {
+    let opts = write_options::<TunedLog>();
+    assert_eq!(
+        opts.column_encoding(&"ts".into()),
+        Some(Encoding::DELTA_BINARY_PACKED)
+    );
+    assert_eq!(
+        opts.column_encoding(&"id".into()),
+        Some(Encoding::DELTA_BINARY_PACKED)
+    );
+    assert_eq!(
+        opts.column_statistics(&"latency".into()),
+        StatisticsLevel::Chunk
+    );
+    assert_eq!(opts.column_statistics(&"raw".into()), StatisticsLevel::None);
+    assert_eq!(
+        opts.column_compression(&"raw".into()),
+        Compression::UNCOMPRESSED
+    );
+    let bloom = opts.column_bloom_filter(&"uid".into()).expect("bloom set");
+    assert!((bloom.fpp() - 0.01).abs() < 1e-12);
+    assert_eq!(bloom.ndv(), Some(256));
+    assert_eq!(
+        opts.sorting_columns(),
+        &[
+            SortingColumn::new(0, false, false),
+            SortingColumn::new(1, true, true),
+        ]
+    );
+
+    let rows = vec![
+        TunedLog {
+            ts: 100,
+            id: 2,
+            user_id: "alice".into(),
+            latency: 12.5,
+            raw: b"abc".to_vec(),
+            bbox: Bbox {
+                xmin: -5.0,
+                ymin: 1.0,
+                xmax: 5.0,
+                ymax: 2.0,
+            },
+        },
+        TunedLog {
+            ts: 200,
+            id: 1,
+            user_id: "bob-with-a-longer-id".into(),
+            latency: 45.0,
+            raw: b"xyz".to_vec(),
+            bbox: Bbox {
+                xmin: 10.0,
+                ymin: 3.0,
+                xmax: 20.0,
+                ymax: 4.0,
+            },
+        },
+    ];
+
+    let bytes = write_to_bytes(&rows)?;
+    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default())?;
+    let rg = &meta.parquet_metadata().row_groups()[0];
+    assert_eq!(
+        rg.sorting_columns(),
+        Some(
+            [
+                SortingColumn::new(0, false, false),
+                SortingColumn::new(1, true, true),
+            ]
+            .as_slice()
+        )
+    );
+    assert!(rg.column(2).bloom_filter_offset().is_some());
+
+    let back: Vec<TunedLog> = read_from_bytes(bytes)?;
+    assert_eq!(back, rows);
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRead)]
+struct BboxXOnly {
+    xmin: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRead)]
+struct PartialLog {
+    #[parquet(field_id = 20)]
+    renamed_user: String,
+    bbox: BboxXOnly,
+    #[parquet(default)]
+    missing_count: i32,
+    #[parquet(default = "99")]
+    missing_version: i32,
+    #[parquet(skip, default = "true")]
+    local_flag: bool,
+}
+
+#[test]
+fn partial_projection_field_id_default_and_skip() -> Result<()> {
+    let rows = vec![
+        TunedLog {
+            ts: 10,
+            id: 1,
+            user_id: "alice".into(),
+            latency: 1.0,
+            raw: vec![1],
+            bbox: Bbox {
+                xmin: -12.0,
+                ymin: 2.0,
+                xmax: 3.0,
+                ymax: 4.0,
+            },
+        },
+        TunedLog {
+            ts: 20,
+            id: 2,
+            user_id: "carol".into(),
+            latency: 2.0,
+            raw: vec![2],
+            bbox: Bbox {
+                xmin: 42.0,
+                ymin: 5.0,
+                xmax: 6.0,
+                ymax: 7.0,
+            },
+        },
+    ];
+    let bytes = write_to_bytes(&rows)?;
+
+    // Verify only 2 leaf columns are projected (`uid` and `bbox.xmin`).
+    let reader = open_batches::<PartialLog, _>(
+        bytes.clone(),
+        OpenOptions::default(),
+        ReadOptions::default(),
+    )?;
+    assert_eq!(reader.schema().fields().len(), 2);
+    assert_eq!(reader.schema().field(0).unwrap().name(), "uid");
+    assert_eq!(reader.schema().field(1).unwrap().name(), "bbox");
+    let IrType::Struct(bbox_children) = reader.schema().field(1).unwrap().data_type() else {
+        panic!("expected struct");
+    };
+    assert_eq!(bbox_children.len(), 1);
+    assert_eq!(bbox_children[0].name(), "xmin");
+
+    let decoded: Vec<PartialLog> = read_from_bytes(bytes)?;
+    assert_eq!(
+        decoded,
+        vec![
+            PartialLog {
+                renamed_user: "alice".into(),
+                bbox: BboxXOnly { xmin: -12.0 },
+                missing_count: 0,
+                missing_version: 99,
+                local_flag: true,
+            },
+            PartialLog {
+                renamed_user: "carol".into(),
+                bbox: BboxXOnly { xmin: 42.0 },
+                missing_count: 0,
+                missing_version: 99,
+                local_flag: true,
+            },
+        ]
+    );
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, DeriveParquetWrite)]
+struct BorrowedWrite<'a> {
+    id: i64,
+    label: &'a str,
+    opt_label: Option<&'a str>,
+    data: &'a [u8],
+    tags: Vec<&'a str>,
+    meta: BTreeMap<&'a str, i32>,
+}
+
+#[derive(Debug, PartialEq, ParquetRead)]
+struct BorrowedRead<'a> {
+    id: i64,
+    label: &'a str,
+    opt_label: Option<&'a str>,
+    data: &'a [u8],
+    tags: Vec<&'a str>,
+    meta: BTreeMap<&'a str, i32>,
+}
+
+#[test]
+fn borrowed_zero_copy_read_and_write_across_offsets_and_views() -> Result<()> {
+    let input = vec![
+        BorrowedWrite {
+            id: 1,
+            label: "inline",
+            opt_label: Some("this string exceeds twelve bytes inline limit"),
+            data: b"bin-1",
+            tags: vec!["a", "long-tag-value-here"],
+            meta: BTreeMap::from([("k1", 10), ("k2", 20)]),
+        },
+        BorrowedWrite {
+            id: 2,
+            label: "long-label-over-12-bytes",
+            opt_label: None,
+            data: b"0123456789abcdef",
+            tags: vec![],
+            meta: BTreeMap::new(),
+        },
+    ];
+    let bytes = write_to_bytes(&input)?;
+
+    for force_views in [false, true] {
+        let open_opts =
+            OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(force_views));
+        let reader =
+            open_batches::<BorrowedRead<'_>, _>(bytes.clone(), open_opts, ReadOptions::default())?;
+        let mut seen = Vec::new();
+        for batch in reader {
+            let batch = batch?;
+            for row in iter_batch::<BorrowedRead<'_>>(&batch)? {
+                let row = row?;
+                seen.push((
+                    row.id,
+                    row.label.to_owned(),
+                    row.opt_label.map(str::to_owned),
+                    row.data.to_vec(),
+                    row.tags.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+                    row.meta
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), *v))
+                        .collect::<BTreeMap<_, _>>(),
+                ));
+            }
+        }
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].1, "inline");
+        assert_eq!(
+            seen[0].2.as_deref(),
+            Some("this string exceeds twelve bytes inline limit")
+        );
+        assert_eq!(seen[1].1, "long-label-over-12-bytes");
+        assert_eq!(seen[1].2, None);
+        assert_eq!(seen[1].3, b"0123456789abcdef");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct FilterRow {
+    id: i64,
+    #[parquet(field_id = 7)]
+    region: Option<String>,
+    kind: EventKind,
+    user: Address,
+}
+
+#[test]
+fn typed_column_handles_build_filters() -> Result<()> {
+    let rows = vec![
+        FilterRow {
+            id: 1,
+            region: Some("ap-northeast-2".into()),
+            kind: EventKind::PageView,
+            user: Address {
+                city: "Seoul".into(),
+                zip: None,
+                country_code: *b"KR",
+            },
+        },
+        FilterRow {
+            id: 2,
+            region: None,
+            kind: EventKind::Purchase,
+            user: Address {
+                city: "Seoul".into(),
+                zip: None,
+                country_code: *b"KR",
+            },
+        },
+        FilterRow {
+            id: 3,
+            region: Some("us-east-1".into()),
+            kind: EventKind::Purchase,
+            user: Address {
+                city: "New York".into(),
+                zip: None,
+                country_code: *b"US",
+            },
+        },
+    ];
+    let bytes = write_to_bytes(&rows)?;
+    let c = FilterRow::cols();
+
+    let opts = ReadOptions::new()
+        .with_filter(c.id.in_range(1..=3))
+        .with_filter(c.region.starts_with("ap-").or_null())
+        .with_filter(c.user.city.eq("Seoul"))
+        .with_filter(c.kind.eq(EventKind::Purchase));
+
+    let matched: Vec<FilterRow> =
+        RowReader::open_with(bytes, OpenOptions::default(), opts)?.collect::<Result<_>>()?;
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].id, 2);
+    Ok(())
+}
+
+#[test]
+fn streaming_multi_batch_and_async_and_empty_roundtrip() -> Result<()> {
+    let data: Vec<Address> = (0..250)
+        .map(|i| Address {
+            city: format!("city-{i}"),
+            zip: (i % 3 == 0).then(|| format!("{i:05}")),
+            country_code: *b"KR",
+        })
+        .collect();
+
+    // Sync streaming with tiny internal batch size and tiny row groups.
+    let opts = write_options::<Address>().with_max_row_group_rows(Some(60));
+    let mut writer =
+        RowWriter::<Address, Vec<u8>>::try_new_with(Vec::new(), opts)?.with_batch_size(17)?;
+    writer.write(&data[0])?;
+    writer.write_slice(&data[1..120])?;
+    writer.write_iter(data[120..].iter().cloned())?;
+    let (meta, buf) = writer.finish_into_inner()?;
+    assert_eq!(meta.file_metadata().num_rows(), 250);
+    assert!(meta.row_groups().len() >= 4);
+
+    let back: Vec<Address> = read_from_bytes(buf)?;
+    assert_eq!(back, data);
+
+    // Async streaming write + read.
+    let mut async_w =
+        AsyncRowWriter::<Address, Vec<u8>>::try_new(Vec::new())?.with_batch_size(32)?;
+    block_ready(async_w.write_slice(&data))?;
+    let (_, async_buf) = block_ready(async_w.finish_into_inner())?;
+    let mut async_r = block_ready(AsyncRowReader::<Address, _>::open(MemAsyncSource(
+        Bytes::from(async_buf),
+    )))?;
+    let mut async_back = Vec::new();
+    while let Some(row) = block_ready(async_r.next())? {
+        async_back.push(row);
+    }
+    assert_eq!(async_back, data);
+
+    // Empty 0-row file roundtrip.
+    let empty_buf = write_to_vec::<Address>(&[])?;
+    let empty_back: Vec<Address> = read_from_bytes(empty_buf)?;
+    assert!(empty_back.is_empty());
+
+    // Local file 1-liner roundtrip.
+    let tmp = std::env::temp_dir().join(format!("par1-derive-test-{}.parquet", std::process::id()));
+    write_file(&tmp, &data[..5])?;
+    let from_disk: Vec<Address> = read_file(&tmp)?;
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(from_disk, &data[..5]);
+    Ok(())
+}
+
+#[derive(Debug, ParquetRead)]
+struct StrictNonNull {
+    #[expect(dead_code, reason = "negative test expects deserialization error")]
+    opt_text: String,
+}
+
+#[derive(Debug, ParquetRow)]
+struct NullableSrc {
+    opt_text: Option<String>,
+}
+
+#[test]
+fn rejects_unexpected_null_and_wrong_logical_type_and_unknown_enum() -> Result<()> {
+    let bytes = write_to_bytes(&[NullableSrc { opt_text: None }])?;
+    let err = read_from_bytes::<StrictNonNull>(bytes).unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+        "{err}"
+    );
+
+    #[derive(Debug, ParquetRead)]
+    struct ExpectDate {
+        #[expect(dead_code, reason = "negative test expects deserialization error")]
+        #[parquet(date)]
+        n_i32: i32,
+    }
+    #[derive(Debug, ParquetRow)]
+    struct PlainI32 {
+        n_i32: i32,
+    }
+    let plain_bytes = write_to_bytes(&[PlainI32 { n_i32: 1 }])?;
+    let err = read_from_bytes::<ExpectDate>(plain_bytes).unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+        "{err}"
+    );
+
+    #[derive(Debug, ParquetRow)]
+    struct StrKind {
+        kind: String,
+    }
+    #[derive(Debug, ParquetRead)]
+    struct EnumHolder {
+        #[expect(dead_code, reason = "negative test expects deserialization error")]
+        kind: EventKind,
+    }
+    let bad_enum = write_to_bytes(&[StrKind {
+        kind: "bogus".into(),
+    }])?;
+    let err = read_from_bytes::<EnumHolder>(bad_enum).unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+        "{err}"
+    );
+    assert!(err.to_string().contains("bogus"), "{err}");
+
+    // Direct to_batch helper sanity check.
+    let batch = PlainI32::to_batch(&[PlainI32 { n_i32: 7 }, PlainI32 { n_i32: 9 }])?;
+    assert_eq!(batch.row_count(), 2);
+    Ok(())
+}
+
+#[cfg(all(feature = "zstd", feature = "snap"))]
+#[test]
+fn codec_attributes_write_and_read() -> Result<()> {
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct CompressedRow {
+        #[parquet(zstd = 3)]
+        a: String,
+        #[parquet(snappy)]
+        b: i64,
+    }
+    let rows = vec![
+        CompressedRow {
+            a: "compressible-value-repeated-repeated".into(),
+            b: 123,
+        },
+        CompressedRow {
+            a: "compressible-value-repeated-repeated".into(),
+            b: 456,
+        },
+    ];
+    let bytes = write_to_bytes(&rows)?;
+    let back: Vec<CompressedRow> = read_from_bytes(bytes)?;
+    assert_eq!(back, rows);
+    Ok(())
+}

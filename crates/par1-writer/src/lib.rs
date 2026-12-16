@@ -57,6 +57,7 @@ pub mod file;
 pub mod io;
 mod leaf;
 pub mod options;
+pub mod row;
 mod schema;
 mod stats;
 #[cfg(test)]

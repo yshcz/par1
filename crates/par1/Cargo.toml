@@ -16,12 +16,14 @@ all-features = true
 
 [features]
 default = []
-full = ["reader", "writer", "codecs"]
+full = ["reader", "writer", "codecs", "derive"]
 codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 # Enable the Parquet writer
 writer = ["dep:par1-writer"]
 # Enable the Parquet reader
 reader = ["dep:par1-reader"]
+# Enable procedural derive macros (`ParquetRow`, `ParquetRead`, `ParquetWrite`, `ParquetSchema`)
+derive = ["par1-row/derive"]
 # Enable Snappy compression
 snap = [
     "par1-compress/snap",
@@ -65,6 +67,7 @@ par1-format = { workspace = true }
 par1-ir = { workspace = true }
 par1-kernel = { workspace = true }
 par1-reader = { workspace = true, optional = true }
+par1-row = { workspace = true }
 par1-writer = { workspace = true, optional = true }
 
 [dev-dependencies]

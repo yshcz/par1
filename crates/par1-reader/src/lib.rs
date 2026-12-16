@@ -68,6 +68,7 @@ mod nested;
 mod page;
 pub mod pruning;
 pub mod reader;
+pub mod row;
 mod schema;
 pub mod selection;
 pub mod settings;

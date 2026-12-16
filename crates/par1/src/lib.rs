@@ -1,5 +1,6 @@
 //! A standalone [Apache Parquet] implementation in Rust using native columnar
-//! batches, with zero Arrow, async-runtime, or proc-macro dependencies.
+//! batches, with zero Arrow or async-runtime dependencies (and zero proc-macro
+//! dependencies unless the `derive` feature, included in `full`, is enabled).
 //!
 //! `par1` provides a Parquet writer ([`ParquetWriter`], [`AsyncParquetWriter`],
 //! [`ColumnEncoder`]) and a runtime-agnostic Parquet reader ([`ParquetReader`],
@@ -91,6 +92,11 @@
 //! - [`reader`]: runtime-agnostic Parquet decoder with sync and async readers
 //!   ([`ParquetReader`], [`AsyncParquetReader`], [`FileDecoder`],
 //!   [`RowGroupDecoder`]).
+//! - [`row`]: typed row mapping, column codecs ([`row::column`]), and
+//!   compile-time predicate handles re-exported from `par1-row`, together with
+//!   `par1-reader::row` / `par1-writer::row` drivers when enabled (`derive`
+//!   enables `#[derive(ParquetRow)]`, `#[derive(ParquetRead)]`,
+//!   `#[derive(ParquetWrite)]`, and `#[derive(ParquetSchema)]`).
 //! - [`ir`]: native columnar batch, column, schema, and bitmap types.
 //! - [`kernel`]: encoding, decoding, compaction, dictionary, and byte
 //!   statistics kernels (`PLAIN`, `RLE`, bit packing, `DELTA_*`,
@@ -102,15 +108,17 @@
 //!
 //! # Feature flags
 //!
-//! No features are enabled by default. `format`, `ir`, `kernel`, and
-//! `compress` are always available. Every feature stays free of Arrow,
-//! async runtimes, and proc-macros.
+//! No features are enabled by default. `format`, `ir`, `kernel`, `compress`,
+//! and [`row`] are always available. Every feature stays free of Arrow and
+//! async runtimes. For all runtime capabilities without proc-macro
+//! dependencies, enable `["reader", "writer", "codecs"]` instead of `full`.
 //!
 //! | Feature | Enables |
 //! |---|---|
-//! | `full` | `reader`, `writer`, and `codecs` |
+//! | `full` | `reader`, `writer`, `codecs`, and `derive` |
 //! | `reader` | Native file, metadata, and row-group reader APIs |
 //! | `writer` | Native sequential and column-parallel writer APIs |
+//! | `derive` | `#[derive(ParquetRow, ParquetRead, ParquetWrite, ParquetSchema)]` |
 //! | `codecs` | `snap`, `brotli`, `lz4`, `zstd`, and `flate2-zlib-rs` |
 //! | `snap` | `SNAPPY` |
 //! | `zstd` | `ZSTD` |
@@ -130,6 +138,20 @@
     allow(rustdoc::broken_intra_doc_links)
 )]
 
+/// Typed row mapping, column codecs, predicate handles, and typed reader and
+/// writer drivers.
+///
+/// Re-exports `par1-row` (always available) plus `par1-reader::row` when the
+/// `reader` feature is enabled and `par1-writer::row` when the `writer` feature
+/// is enabled.
+pub mod row {
+    #[cfg(feature = "reader")]
+    pub use par1_reader::row::*;
+    pub use par1_row::*;
+    #[cfg(feature = "writer")]
+    pub use par1_writer::row::*;
+}
+
 pub use par1_compress as compress;
 pub use par1_format as format;
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
@@ -137,8 +159,14 @@ pub use par1_ir as ir;
 pub use par1_kernel as kernel;
 #[cfg(feature = "reader")]
 pub use par1_reader as reader;
+#[cfg(feature = "derive")]
+pub use par1_row::{ParquetRead, ParquetRow, ParquetSchema, ParquetWrite};
 #[cfg(feature = "writer")]
 pub use par1_writer as writer;
+#[cfg(feature = "reader")]
+pub use row::{AsyncRowReader, RowReader, read_file, read_from_bytes};
+#[cfg(feature = "writer")]
+pub use row::{AsyncRowWriter, RowWriter, write_file, write_to_bytes, write_to_vec};
 // The writer and the types of the format that its API takes and returns.
 #[cfg(feature = "writer")]
 pub use writer::{
