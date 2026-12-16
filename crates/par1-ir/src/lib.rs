@@ -48,7 +48,7 @@ pub mod sort;
 
 pub use batch::IrBatch;
 pub use bitmap::Bitmap;
-pub use buffer::{BufOwner, IrBuf};
+pub use buffer::{BufOwner, BufPool, DictId, IrBuf, MutRawBuf, RawBuf};
 pub use column::{IrColumn, IrData, IrNulls};
 pub use error::{IrError, IrErrorKind, Result};
 pub use mask::Mask;

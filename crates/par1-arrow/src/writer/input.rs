@@ -17,7 +17,9 @@ use par1_ir::{IrBatch, IrColumn, IrNulls};
 
 struct ArrowBufferOwner(Buffer, Arc<AllocId>);
 
-impl BufOwner for ArrowBufferOwner {
+// SAFETY: `arrow_buffer::Buffer` stores a reference-counted immutable heap
+// allocation whose pointer and length stay unchanged across moves and calls.
+unsafe impl BufOwner for ArrowBufferOwner {
     fn bytes(&self) -> &[u8] {
         self.0.as_slice()
     }

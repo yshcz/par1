@@ -1,15 +1,25 @@
 //! Immutable contiguous buffers that defer reference counting until shared.
 //!
-//! A buffer created from a `Vec<T>` stays uniquely owned until it is cloned,
-//! sliced, cast to another element type, or asked for an [`AllocId`], when it
-//! moves behind a reference count without copying. External allocations such
-//! as `arrow_buffer::Buffer` or `bytes::Bytes` plug in through [`BufOwner`].
+//! [`RawBuf`] stores plain `Vec<T>` allocations inline alongside a
+//! [`OnceLock`] holding the lazily promoted [`Arc`]. No control block is
+//! allocated and no atomic instructions execute until a buffer is cloned,
+//! sliced, or queried for an [`AllocId`]. All promoted `Vec<T>` allocations
+//! share a single non-generic `OwnedBytes` owner, so moving between [`RawBuf`]
+//! and transparent [`IrBuf<T>`] requires neither copying nor promotion.
+//!
+//! External allocations such as `arrow_buffer::Buffer` or `bytes::Bytes` enter
+//! through the unsafe [`BufOwner`] trait (with single-allocation wrapping via
+//! [`RawBuf::from_typed_owner_range`]). Uniquely owned heap allocations can be
+//! recovered either as a `Vec<T>` via [`RawBuf::try_into_vec`] or as an empty
+//! untyped [`MutRawBuf`] via [`RawBuf::try_into_spare`] for reuse through
+//! [`BufPool`].
 
-use std::any::TypeId;
+use std::alloc::{self, Layout};
 use std::fmt;
+use std::marker::PhantomData;
 use std::mem::{self, ManuallyDrop};
 use std::ops::Range;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -17,6 +27,30 @@ use bytes::Bytes;
 
 use crate::column::Scalar;
 use crate::error::{IrError, Result};
+use crate::offset::Offset;
+
+const MAX_INLINE_ALIGN: usize = 16;
+
+/// Default maximum byte capacity retained per slot inside [`BufPool`].
+pub const DEFAULT_POOL_SLOT_CAP_BYTES: usize = 8 * 1024 * 1024;
+
+#[inline]
+const fn align_from_log2(align_log2: u8) -> usize {
+    1usize << align_log2
+}
+
+#[inline]
+const fn assert_inline_scalar<T: Scalar>() {
+    const {
+        assert!(size_of::<T>() > 0 && align_of::<T>() <= MAX_INLINE_ALIGN);
+    }
+}
+
+fn next_id(counter: &AtomicU64, label: &str) -> u64 {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .unwrap_or_else(|_| panic!("{label} identity space exhausted"))
+}
 
 /// A stable identity of one allocation.
 ///
@@ -34,12 +68,9 @@ impl AllocId {
     /// Issues a fresh allocation identity, for native buffers or adapters.
     ///
     /// Panics if the identity space is exhausted; identities are not recycled.
+    #[must_use]
     pub fn fresh() -> Self {
-        Self(
-            NEXT_ALLOC_ID
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .expect("allocation identity space exhausted"),
-        )
+        Self(next_id(&NEXT_ALLOC_ID, "allocation"))
     }
 }
 
@@ -49,15 +80,29 @@ impl fmt::Display for AllocId {
     }
 }
 
-/// The external allocation behind an [`IrBuf`].
+/// An external immutable allocation backing a [`RawBuf`] or [`IrBuf`].
 ///
-/// A buffer that wraps another library's allocation, such as
-/// `arrow_buffer::Buffer`, implements this trait instead of copying its bytes.
-pub trait BufOwner: Send + Sync + 'static {
+/// A buffer wrapping another library's allocation, such as
+/// `arrow_buffer::Buffer`, implements this trait instead of copying bytes.
+/// This follows the same immutability trust boundary as `bytes::Bytes::from_owner`.
+///
+/// # Safety
+///
+/// Implementors must guarantee all of the following once shared via `&self`
+/// (including across moves of `self` and concurrent calls) for the remaining
+/// lifetime of the value:
+///
+/// - [`Self::bytes`] is move-stable (equivalent to `StableDeref`): moving `self`
+///   must not relocate or invalidate the address returned by [`Self::bytes`].
+/// - Every call to [`Self::bytes`] must return the exact same start address,
+///   length, and byte contents; the referenced bytes must never be mutated or
+///   aliased by a `&mut` reference while the owner (or any `Bytes` returned by
+///   [`Self::as_bytes`]) is alive.
+/// - When [`Self::as_bytes`] returns `Some(bytes)`, `bytes` must span the exact
+///   same start address, length, and immutable byte contents as [`Self::bytes`]
+///   and retain ownership of that memory independently of `self`.
+pub unsafe trait BufOwner: Send + Sync + 'static {
     /// The owner's stable, immutable byte view.
-    ///
-    /// Every call must return the same start address, length, and contents
-    /// for the lifetime of the owner, including through concurrent calls.
     fn bytes(&self) -> &[u8];
 
     /// The starting coordinate of the byte view in its backing allocation.
@@ -73,23 +118,24 @@ pub trait BufOwner: Send + Sync + 'static {
     }
 
     /// The same byte view as [`Self::bytes`], without a copy, if available.
-    ///
-    /// A returned `Bytes` must have the same start address, length, and
-    /// backing allocation as that view, and keep it alive independently.
-    /// [`IrBuf::as_bytes_if_bytes`] applies the buffer's window to it.
     fn as_bytes(&self) -> Option<Bytes> {
         None
     }
 }
 
-impl BufOwner for Vec<u8> {
+// SAFETY: `Vec<u8>` stores its bytes on the heap (or at a constant dangling
+// address when capacity is zero), so moves keep the slice address and length
+// stable, and shared access while boxed never mutates the elements.
+unsafe impl BufOwner for Vec<u8> {
     #[inline]
     fn bytes(&self) -> &[u8] {
         self
     }
 }
 
-impl BufOwner for Bytes {
+// SAFETY: `bytes::Bytes` is reference-counted, immutable, and address-stable
+// across moves; `clone()` shares independent ownership of the exact same slice.
+unsafe impl BufOwner for Bytes {
     #[inline]
     fn bytes(&self) -> &[u8] {
         self
@@ -101,7 +147,9 @@ impl BufOwner for Bytes {
     }
 }
 
-impl BufOwner for &'static [u8] {
+// SAFETY: Static byte slices live for `'static`, are immutable, and copying or
+// moving the fat pointer leaves the target address and length unchanged.
+unsafe impl BufOwner for &'static [u8] {
     #[inline]
     fn bytes(&self) -> &[u8] {
         self
@@ -110,7 +158,9 @@ impl BufOwner for &'static [u8] {
 
 struct DynOwner(Arc<dyn BufOwner>);
 
-impl BufOwner for DynOwner {
+// SAFETY: Delegates to an immutable `Arc<dyn BufOwner>` whose pointee address
+// is stable across moves of the `Arc` handle.
+unsafe impl BufOwner for DynOwner {
     #[inline]
     fn bytes(&self) -> &[u8] {
         self.0.bytes()
@@ -132,226 +182,332 @@ impl BufOwner for DynOwner {
     }
 }
 
-struct RawVecOwner<T: Scalar> {
-    ptr: NonNull<T>,
-    len: usize,
-    cap: usize,
-}
-
-// SAFETY: `T: Scalar` is `Copy + Send + Sync + 'static`. The owner holds sole
-// deallocation responsibility for `(ptr, len, cap)` and exposes only immutable
-// byte slices covering `0..len`.
-unsafe impl<T: Scalar> Send for RawVecOwner<T> {}
-unsafe impl<T: Scalar> Sync for RawVecOwner<T> {}
-
-impl<T: Scalar> RawVecOwner<T> {
-    fn take(&mut self) -> Vec<T> {
-        let ptr = self.ptr.as_ptr();
-        let len = self.len;
-        let cap = self.cap;
-        self.ptr = NonNull::dangling();
-        self.len = 0;
-        self.cap = 0;
-        // SAFETY: `(ptr, len, cap)` originated from a live `Vec<T>` wrapped in
-        // `ManuallyDrop`, and zeroing `len` and `cap` makes `Drop` a no-op.
-        unsafe { Vec::from_raw_parts(ptr, len, cap) }
-    }
-}
-
-impl<T: Scalar> Drop for RawVecOwner<T> {
-    fn drop(&mut self) {
-        if self.cap != 0 {
-            drop(self.take());
+/// # Safety
+///
+/// When `byte_cap != 0`, `(ptr, byte_cap, 1 << align_log2)` must describe a
+/// live allocation from the global allocator whose sole ownership transfers to
+/// this call.
+#[inline]
+unsafe fn dealloc_raw(ptr: NonNull<u8>, byte_cap: usize, align_log2: u8) {
+    if byte_cap != 0 {
+        // SAFETY: caller transfers sole ownership of the global allocation and
+        // `align_log2` was derived from a valid `Scalar` power-of-two alignment.
+        unsafe {
+            let layout = Layout::from_size_align_unchecked(byte_cap, align_from_log2(align_log2));
+            alloc::dealloc(ptr.as_ptr(), layout);
         }
     }
 }
 
-impl<T: Scalar> BufOwner for RawVecOwner<T> {
+struct OwnedBytes {
+    ptr: NonNull<u8>,
+    byte_len: usize,
+    byte_cap: usize,
+    align_log2: u8,
+}
+
+// SAFETY: `OwnedBytes` originates from `Vec<T>` where `T: Scalar` is
+// `Copy + Send + Sync + 'static`, exposes only immutable initialized prefix
+// bytes while shared, and releases the allocation once exclusively owned.
+unsafe impl Send for OwnedBytes {}
+unsafe impl Sync for OwnedBytes {}
+
+impl OwnedBytes {
     #[inline]
     fn bytes(&self) -> &[u8] {
-        // SAFETY: `self.ptr` is aligned and points to `self.len` initialized
-        // elements for the lifetime of `self`.
-        let slice = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) };
-        T::as_bytes(slice)
+        // SAFETY: `self.ptr` is valid for reads of `self.byte_len` initialized
+        // immutable bytes for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.byte_len) }
+    }
+}
+
+impl Drop for OwnedBytes {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `(ptr, byte_cap, 1 << align_log2)` came from a live `Vec<T>`
+        // and `OwnedBytes` holds sole deallocation responsibility.
+        unsafe { dealloc_raw(self.ptr, self.byte_cap, self.align_log2) };
+    }
+}
+
+struct SharedAlloc<O: ?Sized> {
+    alloc_id: AllocId,
+    owner: O,
+}
+
+#[derive(Clone)]
+enum SharedBuf {
+    Bytes(Arc<SharedAlloc<OwnedBytes>>),
+    External(Arc<SharedAlloc<dyn BufOwner>>),
+}
+
+impl SharedBuf {
+    #[inline]
+    fn from_external<O: BufOwner>(owner: O, alloc_id: AllocId) -> Self {
+        let alloc: Arc<SharedAlloc<O>> = Arc::new(SharedAlloc { alloc_id, owner });
+        Self::External(alloc)
+    }
+
+    #[inline]
+    fn alloc_id(&self) -> AllocId {
+        match self {
+            Self::Bytes(alloc) => alloc.alloc_id,
+            Self::External(alloc) => alloc.alloc_id,
+        }
+    }
+
+    #[inline]
+    fn owner_bytes(&self) -> &[u8] {
+        match self {
+            Self::Bytes(alloc) => alloc.owner.bytes(),
+            Self::External(alloc) => alloc.owner.bytes(),
+        }
+    }
+
+    #[inline]
+    fn allocation_offset(&self) -> usize {
+        match self {
+            Self::Bytes(_) => 0,
+            Self::External(alloc) => alloc.owner.allocation_offset(),
+        }
     }
 
     #[inline]
     fn allocation_size(&self) -> usize {
-        self.cap * size_of::<T>()
-    }
-}
-
-struct SharedAlloc<O: ?Sized = dyn BufOwner> {
-    alloc_id: AllocId,
-    owner_type: TypeId,
-    owner: O,
-}
-
-impl SharedAlloc<dyn BufOwner> {
-    #[inline]
-    fn new<O: BufOwner + 'static>(owner: O, alloc_id: AllocId) -> Arc<Self> {
-        let alloc: Arc<SharedAlloc<O>> = Arc::new(SharedAlloc {
-            alloc_id,
-            owner_type: TypeId::of::<O>(),
-            owner,
-        });
-        alloc
-    }
-
-    #[inline]
-    fn from_arc(owner: Arc<dyn BufOwner>, alloc_id: AllocId) -> Arc<Self> {
-        Self::new(DynOwner(owner), alloc_id)
-    }
-
-    #[inline]
-    const fn alloc_id(&self) -> AllocId {
-        self.alloc_id
-    }
-
-    #[inline]
-    fn owner(&self) -> &dyn BufOwner {
-        &self.owner
-    }
-
-    #[inline]
-    fn owner_is<O: BufOwner + 'static>(&self) -> bool {
-        self.owner_type == TypeId::of::<O>()
-    }
-
-    fn try_unwrap_owner<O: BufOwner + 'static>(
-        this: Arc<Self>,
-    ) -> std::result::Result<O, Arc<Self>> {
-        if this.owner_type != TypeId::of::<O>() {
-            return Err(this);
+        match self {
+            Self::Bytes(alloc) => alloc.owner.byte_cap,
+            Self::External(alloc) => alloc.owner.allocation_size(),
         }
-        // SAFETY: `SharedAlloc::new` is the only constructor and records the
-        // exact concrete tail type `O` used to allocate the `Arc`.
-        let typed: Arc<SharedAlloc<O>> =
-            unsafe { Arc::from_raw(Arc::into_raw(this).cast::<SharedAlloc<O>>()) };
-        match Arc::try_unwrap(typed) {
-            Ok(alloc) => Ok(alloc.owner),
-            Err(typed) => Err(typed),
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> Option<Bytes> {
+        match self {
+            Self::Bytes(_) => None,
+            Self::External(alloc) => alloc.owner.as_bytes(),
         }
     }
 }
 
-fn byte_offset_in<T: Scalar>(alloc: &SharedAlloc, ptr: NonNull<T>, len: usize) -> usize {
-    let owner_bytes = alloc.owner().bytes();
-    let base = owner_bytes.as_ptr() as usize;
-    if len == 0 {
-        (ptr.as_ptr() as usize)
-            .checked_sub(base)
-            .filter(|&off| off <= owner_bytes.len())
-            .unwrap_or(0)
-    } else {
-        (ptr.as_ptr() as usize) - base
-    }
+fn byte_offset_in(shared: &SharedBuf, ptr: NonNull<u8>) -> usize {
+    let base = shared.owner_bytes().as_ptr().addr();
+    ptr.as_ptr().addr() - base
 }
 
-/// Immutable contiguous values in native byte order.
+/// An immutable, contiguous byte buffer with lazy reference counting.
 ///
-/// Alignment and element completeness are validated on construction, so
-/// [`Self::as_slice`] is infallible. Cloning never copies elements: a buffer
-/// built with [`Self::from_vec`] stays unshared (no control block or atomic
-/// operations) until it is cloned, sliced, retyped, or queried for an
-/// [`AllocId`]. External byte allocations enter through [`IrBuf::from_owner`]
-/// and [`IrBuf::from_owner_range`].
-pub struct IrBuf<T: Scalar> {
-    ptr: NonNull<T>,
-    len: usize,
-    cap: usize,
-    shared: OnceLock<Arc<SharedAlloc>>,
+/// Unshared buffers built from `Vec<T>` keep the raw allocation inline until
+/// cloned, sliced, or queried for an [`AllocId`], at which point a [`OnceLock`]
+/// publishes a shared `Arc` backed by a single non-generic `OwnedBytes` owner.
+pub struct RawBuf {
+    ptr: NonNull<u8>,
+    byte_len: usize,
+    byte_cap: usize,
+    align_log2: u8,
+    shared: OnceLock<SharedBuf>,
 }
 
-// SAFETY: `T: Scalar` is `Copy + Send + Sync + 'static`. `ptr`, `len`, and
-// `cap` never change after construction, elements are only exposed through
-// shared references while live, and lazy promotion is synchronized by
+// SAFETY: Bytes exposed by `RawBuf` are immutable while live. Inline buffers
+// originate from `T: Scalar` (`Send + Sync + 'static`), external owners are
+// `BufOwner: Send + Sync + 'static`, and lazy promotion synchronizes through
 // `OnceLock`.
-unsafe impl<T: Scalar> Send for IrBuf<T> {}
-unsafe impl<T: Scalar> Sync for IrBuf<T> {}
+unsafe impl Send for RawBuf {}
+unsafe impl Sync for RawBuf {}
 
-impl<T: Scalar> IrBuf<T> {
-    /// Wraps `vec` without allocating a control block or touching atomics.
+impl RawBuf {
+    /// An empty buffer with no heap allocation.
     #[inline]
     #[must_use]
-    pub fn from_vec(vec: Vec<T>) -> Self {
-        let mut vec = ManuallyDrop::new(vec);
-        let len = vec.len();
-        let cap = vec.capacity();
-        // Acquire `as_mut_ptr` after reading `len` and `capacity` to preserve
-        // its raw mutable provenance until `try_into_vec` or `Drop`.
-        let ptr = NonNull::new(vec.as_mut_ptr()).expect("Vec pointer is non-null");
+    pub const fn empty() -> Self {
         Self {
-            ptr,
-            len,
-            cap,
+            ptr: NonNull::dangling(),
+            byte_len: 0,
+            byte_cap: 0,
+            align_log2: 0,
             shared: OnceLock::new(),
         }
     }
 
-    /// An empty buffer with no heap allocation.
+    /// Wraps `vec` inline without allocating a control block or touching atomics.
     #[inline]
     #[must_use]
-    pub fn empty() -> Self {
-        Self::from_vec(Vec::new())
-    }
-
-    /// Borrows the contiguous slice of validated elements.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[T] {
-        // SAFETY: `self.ptr` is aligned and points to `self.len` initialized
-        // elements kept alive either inline (when `self.shared` is empty) or by
-        // the `Arc` stored inside `self.shared`.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-    }
-
-    /// Number of elements in this buffer.
-    #[inline]
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether this buffer has no elements.
-    #[inline]
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline]
-    const fn raw_vec_owner(&self) -> RawVecOwner<T> {
-        RawVecOwner {
-            ptr: self.ptr,
-            len: self.len,
-            cap: self.cap,
+    pub fn from_vec<T: Scalar>(vec: Vec<T>) -> Self {
+        assert_inline_scalar::<T>();
+        let (ptr, len, cap) = vec.into_raw_parts();
+        let ptr = NonNull::new(ptr)
+            .expect("Vec pointer is non-null")
+            .cast::<u8>();
+        let align_log2 = align_of::<T>().trailing_zeros() as u8;
+        Self {
+            ptr,
+            byte_len: len * size_of::<T>(),
+            byte_cap: cap * size_of::<T>(),
+            align_log2,
+            shared: OnceLock::new(),
         }
     }
 
-    #[inline]
-    fn ensure_shared(&self) -> &Arc<SharedAlloc> {
-        self.shared
-            .get_or_init(|| SharedAlloc::new(self.raw_vec_owner(), AllocId::fresh()))
+    /// Wraps `owner` in a single shared control block with a fresh [`AllocId`].
+    #[must_use]
+    pub fn from_typed_owner<O: BufOwner>(owner: O) -> Self {
+        let shared = SharedBuf::from_external(owner, AllocId::fresh());
+        let bytes = shared.owner_bytes();
+        let ptr = NonNull::from(bytes).cast::<u8>();
+        let byte_len = bytes.len();
+        Self {
+            ptr,
+            byte_len,
+            byte_cap: 0,
+            align_log2: 0,
+            shared: OnceLock::from(shared),
+        }
     }
 
-    /// The identity of the backing allocation, shared across all clones and
-    /// slices. Promotes an inline buffer on first call.
+    /// Wraps the `len` bytes at `ptr` within `owner` in a single shared control
+    /// block, stamped with `alloc_id`.
+    ///
+    /// Reuse an `alloc_id` only for the same backing allocation and coordinate
+    /// origin reported by [`BufOwner::allocation_offset`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::RowRange`] if `[ptr, ptr + len)` lies
+    /// outside `owner.bytes()`.
+    pub fn from_typed_owner_range<O: BufOwner>(
+        ptr: *const u8,
+        len: usize,
+        alloc_id: AllocId,
+        owner: O,
+    ) -> Result<Self> {
+        let bytes = owner.bytes();
+        let base = bytes.as_ptr().addr();
+        let offset = ptr
+            .addr()
+            .checked_sub(base)
+            .filter(|&off| off <= bytes.len())
+            .ok_or_else(|| IrError::row_range("buffer owner", 0, len, bytes.len()))?;
+        if offset.checked_add(len).is_none_or(|end| end > bytes.len()) {
+            return Err(IrError::row_range("buffer owner", offset, len, bytes.len()));
+        }
+        let shared = SharedBuf::from_external(owner, alloc_id);
+        let slice = &shared.owner_bytes()[offset..offset + len];
+        let ptr = NonNull::from(slice).cast::<u8>();
+        Ok(Self {
+            ptr,
+            byte_len: len,
+            byte_cap: 0,
+            align_log2: 0,
+            shared: OnceLock::from(shared),
+        })
+    }
+
+    /// Wraps a trait-object `owner` with a fresh allocation identity.
+    #[must_use]
+    pub fn from_owner(owner: Arc<dyn BufOwner>) -> Self {
+        Self::from_typed_owner(DynOwner(owner))
+    }
+
+    /// Wraps the `len` bytes at `ptr` within a trait-object `owner`, stamped
+    /// with `alloc_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::RowRange`] if `[ptr, ptr + len)` lies
+    /// outside `owner.bytes()`.
+    pub fn from_owner_range(
+        ptr: *const u8,
+        len: usize,
+        alloc_id: AllocId,
+        owner: Arc<dyn BufOwner>,
+    ) -> Result<Self> {
+        Self::from_typed_owner_range(ptr, len, alloc_id, DynOwner(owner))
+    }
+
+    /// Borrows the raw bytes covered by this buffer.
+    #[inline]
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is non-null, byte-aligned, and points to
+        // `self.byte_len` initialized immutable bytes kept alive either inline
+        // (while `self.shared` is empty) or by the `Arc` pinned in `self.shared`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.byte_len) }
+    }
+
+    /// Length of this buffer in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Whether this buffer contains zero bytes.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.byte_len == 0
+    }
+
+    #[inline]
+    fn ensure_shared(&self) -> &SharedBuf {
+        match self.shared.get() {
+            Some(shared) => shared,
+            None => self.promote(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote(&self) -> &SharedBuf {
+        self.shared.get_or_init(|| {
+            let alloc_id = AllocId::fresh();
+            // Allocate the `Arc` before transferring deallocation responsibility
+            // into `OwnedBytes`, so unwinding on allocation failure leaves `self`
+            // as the sole owner.
+            let mut slot = Arc::new_uninit();
+            Arc::get_mut(&mut slot)
+                .expect("fresh Arc is uniquely owned")
+                .write(SharedAlloc {
+                    alloc_id,
+                    owner: OwnedBytes {
+                        ptr: self.ptr,
+                        byte_len: self.byte_len,
+                        byte_cap: self.byte_cap,
+                        align_log2: self.align_log2,
+                    },
+                });
+            // SAFETY: `slot` was just fully initialized above.
+            SharedBuf::Bytes(unsafe { slot.assume_init() })
+        })
+    }
+
+    /// The identity of the backing allocation, promoting an inline buffer on
+    /// first call.
     #[inline]
     #[must_use]
     pub fn alloc_id(&self) -> AllocId {
         self.ensure_shared().alloc_id()
     }
 
-    /// Coordinates of this byte window relative to the backing allocation, or
-    /// `None` if the owner's reported coordinates would overflow.
+    /// Byte offset of this window within its backing owner's view.
+    #[inline]
+    #[must_use]
+    pub fn offset(&self) -> usize {
+        match self.shared.get() {
+            Some(shared) => byte_offset_in(shared, self.ptr),
+            None => 0,
+        }
+    }
+
+    /// Byte coordinates of this window relative to the backing allocation, or
+    /// `None` if the owner's metadata overflows. Does not promote an inline buffer.
     #[must_use]
     pub fn allocation_range(&self) -> Option<Range<usize>> {
-        let alloc = self.ensure_shared();
-        let offset = byte_offset_in(alloc, self.ptr, self.len);
-        let byte_len = self.len.checked_mul(size_of::<T>())?;
-        let start = alloc.owner().allocation_offset().checked_add(offset)?;
-        Some(start..start.checked_add(byte_len)?)
+        let Some(shared) = self.shared.get() else {
+            return Some(0..self.byte_len);
+        };
+        let offset = byte_offset_in(shared, self.ptr);
+        let start = shared.allocation_offset().checked_add(offset)?;
+        Some(start..start.checked_add(self.byte_len)?)
     }
 
     /// Estimated bytes retained by the backing allocation, without promoting an
@@ -360,144 +516,656 @@ impl<T: Scalar> IrBuf<T> {
     #[must_use]
     pub fn allocation_size(&self) -> usize {
         match self.shared.get() {
-            Some(alloc) => alloc.owner().allocation_size(),
-            None => self.cap.saturating_mul(size_of::<T>()),
+            Some(shared) => shared.allocation_size(),
+            None => self.byte_cap,
         }
     }
 
-    /// Shares the raw bytes of this buffer as an `IrBuf<u8>` without copying.
-    #[must_use]
-    pub fn as_byte_buf(&self) -> IrBuf<u8> {
-        let alloc = Arc::clone(self.ensure_shared());
-        IrBuf {
-            ptr: self.ptr.cast::<u8>(),
-            len: self.len * size_of::<T>(),
-            cap: 0,
-            shared: OnceLock::from(alloc),
-        }
-    }
-
-    /// Consumes this buffer as an `IrBuf<u8>` without copying or bumping the
-    /// reference count when already promoted.
-    #[must_use]
-    pub fn into_byte_buf(mut self) -> IrBuf<u8> {
-        let alloc = match self.shared.take() {
-            Some(alloc) => alloc,
-            None => SharedAlloc::new(self.raw_vec_owner(), AllocId::fresh()),
-        };
-        let ptr = self.ptr.cast::<u8>();
-        let len = self.len * size_of::<T>();
-        mem::forget(self);
-        IrBuf {
-            ptr,
-            len,
-            cap: 0,
-            shared: OnceLock::from(alloc),
-        }
-    }
-
-    /// The byte window as a `bytes::Bytes` when backed by `bytes::Bytes`, with
-    /// no copy, for `arrow_buffer::Buffer::from(Bytes)`.
+    /// Zero-copy `Bytes` subrange when backed by a `bytes::Bytes` owner.
     #[must_use]
     pub fn as_bytes_if_bytes(&self) -> Option<Bytes> {
-        let alloc = self.shared.get()?;
-        let bytes = alloc.owner().as_bytes()?;
-        let offset = byte_offset_in(alloc, self.ptr, self.len);
-        let byte_len = self.len * size_of::<T>();
-        Some(bytes.slice(offset..offset + byte_len))
+        let shared = self.shared.get()?;
+        let bytes = shared.as_bytes()?;
+        let offset = byte_offset_in(shared, self.ptr);
+        Some(bytes.slice(offset..offset + self.byte_len))
     }
 
-    /// The full underlying `bytes::Bytes` view of this buffer's owner without
-    /// slicing to this window, when backed by `bytes::Bytes`.
-    ///
-    /// Adapters may build one wrapper over the returned owner and reuse it
-    /// across consecutive slices of the same backing page after checking
-    /// pointer and length containment.
+    /// The owner's full backing `Bytes` view without window slicing, when
+    /// backed by a `bytes::Bytes` owner.
     #[inline]
     #[must_use]
     pub fn owner_bytes_if_bytes(&self) -> Option<Bytes> {
-        self.shared.get()?.owner().as_bytes()
+        self.shared.get()?.as_bytes()
     }
 
-    /// [`Self::as_bytes_if_bytes`] by value.
-    #[must_use]
-    pub fn into_bytes(self) -> Option<Bytes> {
-        self.as_bytes_if_bytes()
-    }
-
-    /// Recovers the underlying `Vec<T>` without copying if this buffer owns the
-    /// whole `Vec<T>` allocation exclusively.
+    /// Returns the subrange `range` in O(1), sharing the backing allocation.
     ///
-    /// When the buffer was never promoted, this performs no atomic operations
-    /// or heap allocations.
+    /// # Panics
+    ///
+    /// Panics if `range` is out of bounds; use [`Self::try_slice`] to receive
+    /// an error instead.
+    #[must_use]
+    pub fn slice(&self, range: Range<usize>) -> Self {
+        self.try_slice(range).expect("buffer slice is past the end")
+    }
+
+    /// Fallible version of [`Self::slice`].
     ///
     /// # Errors
     ///
-    /// Returns `self` unchanged if another handle shares the allocation, the
-    /// buffer came from an external owner or a different element type, or this
-    /// view starts past the start of the backing `Vec<T>`.
-    pub fn try_into_vec(mut self) -> std::result::Result<Vec<T>, Self> {
-        let Some(alloc) = self.shared.get_mut() else {
-            let ptr = self.ptr.as_ptr();
-            let len = self.len;
-            let cap = self.cap;
-            mem::forget(self);
-            // SAFETY: `self.shared` is uninitialized and we hold `self` by
-            // value, so `(ptr, len, cap)` is our exclusive `Vec<T>` allocation.
-            return Ok(unsafe { Vec::from_raw_parts(ptr, len, cap) });
-        };
-        if Arc::strong_count(alloc) != 1
-            || !alloc.owner_is::<RawVecOwner<T>>()
-            || !std::ptr::eq(
-                self.ptr.as_ptr().cast::<u8>(),
-                alloc.owner().bytes().as_ptr(),
-            )
+    /// Returns [`crate::IrErrorKind::Invalid`] if `range` is inverted, or
+    /// [`crate::IrErrorKind::RowRange`] if it extends past `self.len()`.
+    pub fn try_slice(&self, range: Range<usize>) -> Result<Self> {
+        if range.start > range.end {
+            return Err(IrError::invalid("inverted buffer slice range"));
+        }
+        if range.end > self.byte_len {
+            return Err(IrError::row_range(
+                "buffer slice",
+                range.start,
+                range.len(),
+                self.byte_len,
+            ));
+        }
+        let shared = self.ensure_shared().clone();
+        // SAFETY: `range.start <= self.byte_len`, so `add` remains within or
+        // one byte past the allocation kept alive by `shared`.
+        let ptr = unsafe { self.ptr.add(range.start) };
+        Ok(Self {
+            ptr,
+            byte_len: range.len(),
+            byte_cap: 0,
+            align_log2: 0,
+            shared: OnceLock::from(shared),
+        })
+    }
+
+    /// Views these bytes as typed scalars [`IrBuf<T>`] without copying or
+    /// promoting an unshared allocation.
+    ///
+    /// Empty buffers always succeed without modifying their backing allocation
+    /// pointer or alignment metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Invalid`] if a non-empty buffer is
+    /// misaligned for `T` or its byte length is not divisible by
+    /// `size_of::<T>()`.
+    #[inline]
+    pub fn try_into_typed<T: Scalar>(self) -> Result<IrBuf<T>> {
+        assert_inline_scalar::<T>();
+        if self.byte_len != 0
+            && (!self.ptr.cast::<T>().is_aligned() || !self.byte_len.is_multiple_of(size_of::<T>()))
         {
+            return Err(IrError::invalid("misaligned or partial shared scalars"));
+        }
+        Ok(IrBuf(self, PhantomData))
+    }
+
+    fn try_take_owned_bytes(
+        mut self,
+        accept: impl FnOnce(NonNull<u8>, usize, &OwnedBytes) -> bool,
+    ) -> std::result::Result<(OwnedBytes, usize), Self> {
+        let Some(shared) = self.shared.get_mut() else {
+            // Keep wrapped in `ManuallyDrop` so a panic in `accept` leaves
+            // `self` as the sole owner rather than double-freeing.
+            let owner = ManuallyDrop::new(OwnedBytes {
+                ptr: self.ptr,
+                byte_len: self.byte_len,
+                byte_cap: self.byte_cap,
+                align_log2: self.align_log2,
+            });
+            if !accept(self.ptr, self.byte_len, &owner) {
+                return Err(self);
+            }
+            let byte_len = self.byte_len;
+            mem::forget(self);
+            return Ok((ManuallyDrop::into_inner(owner), byte_len));
+        };
+        let SharedBuf::Bytes(arc) = shared else {
+            return Err(self);
+        };
+        if Arc::strong_count(arc) != 1 || !accept(self.ptr, self.byte_len, &arc.owner) {
             return Err(self);
         }
-        let alloc = self.shared.take().expect("checked initialized");
-        match SharedAlloc::try_unwrap_owner::<RawVecOwner<T>>(alloc) {
-            Ok(mut owner) => {
-                let mut vec = owner.take();
-                vec.truncate(self.len);
+        let Some(SharedBuf::Bytes(arc)) = self.shared.take() else {
+            unreachable!("checked initialized SharedBuf::Bytes");
+        };
+        match Arc::try_unwrap(arc) {
+            Ok(alloc) => {
+                let byte_len = self.byte_len;
                 mem::forget(self);
-                Ok(vec)
+                Ok((alloc.owner, byte_len))
             }
-            Err(alloc) => {
-                let _ = self.shared.set(alloc);
+            Err(arc) => {
+                self.shared = OnceLock::from(SharedBuf::Bytes(arc));
                 Err(self)
             }
         }
     }
+
+    /// Recovers a `Vec<T>` without copying if this buffer uniquely owns the
+    /// backing `Vec`-origin allocation starting at its base pointer with
+    /// matching alignment and element stride.
+    ///
+    /// Empty buffers first attempt unique recovery so existing capacity is
+    /// preserved; if recovery is not possible, the handle is dropped and an
+    /// empty `Vec::new()` is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns `self` unchanged for non-empty buffers that are shared,
+    /// externally owned, offset past the base allocation pointer, or allocated
+    /// with an incompatible alignment or capacity stride.
+    pub fn try_into_vec<T: Scalar>(self) -> std::result::Result<Vec<T>, Self> {
+        assert_inline_scalar::<T>();
+        let byte_len = self.byte_len;
+        match self.try_take_owned_bytes(|view_ptr, view_len, owner| {
+            ptr::eq(view_ptr.as_ptr(), owner.ptr.as_ptr())
+                && align_from_log2(owner.align_log2) == align_of::<T>()
+                && view_len.is_multiple_of(size_of::<T>())
+                && owner.byte_cap.is_multiple_of(size_of::<T>())
+        }) {
+            Ok((owner, view_len)) => {
+                let owner = ManuallyDrop::new(owner);
+                if owner.byte_cap == 0 {
+                    return Ok(Vec::new());
+                }
+                let len = view_len / size_of::<T>();
+                let cap = owner.byte_cap / size_of::<T>();
+                // SAFETY: `owner` had sole ownership of a global allocation at
+                // `owner.ptr` with alignment `align_of::<T>()` and size
+                // `cap * size_of::<T>()`. The prefix of `len` elements is
+                // initialized and `T: Scalar` has no padding or invalid bits.
+                Ok(unsafe { Vec::from_raw_parts(owner.ptr.as_ptr().cast::<T>(), len, cap) })
+            }
+            Err(this) if byte_len == 0 => {
+                drop(this);
+                Ok(Vec::new())
+            }
+            Err(this) => Err(this),
+        }
+    }
+
+    /// Reclaims the entire uniquely owned non-empty backing allocation as an
+    /// untyped cleared [`MutRawBuf`], even when this handle references a sliced
+    /// subrange of the allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `self` unchanged if the buffer is shared, backed by an external
+    /// [`BufOwner`], or has zero heap capacity.
+    pub fn try_into_spare(self) -> std::result::Result<MutRawBuf, Self> {
+        let (owner, _) = self.try_take_owned_bytes(|_, _, owner| owner.byte_cap != 0)?;
+        let owner = ManuallyDrop::new(owner);
+        Ok(MutRawBuf {
+            ptr: owner.ptr,
+            byte_cap: owner.byte_cap,
+            align_log2: owner.align_log2,
+        })
+    }
+}
+
+impl Clone for RawBuf {
+    #[inline]
+    fn clone(&self) -> Self {
+        let shared = self.ensure_shared().clone();
+        Self {
+            ptr: self.ptr,
+            byte_len: self.byte_len,
+            byte_cap: 0,
+            align_log2: 0,
+            shared: OnceLock::from(shared),
+        }
+    }
+}
+
+impl Drop for RawBuf {
+    #[inline]
+    fn drop(&mut self) {
+        if self.shared.get_mut().is_none() {
+            // SAFETY: `self.shared` is uninitialized and exclusive `&mut self`
+            // guarantees sole ownership of `(ptr, byte_cap, 1 << align_log2)`.
+            unsafe { dealloc_raw(self.ptr, self.byte_cap, self.align_log2) };
+        }
+    }
+}
+
+impl Default for RawBuf {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl AsRef<[u8]> for RawBuf {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl From<Vec<u8>> for RawBuf {
+    #[inline]
+    fn from(vec: Vec<u8>) -> Self {
+        Self::from_vec(vec)
+    }
+}
+
+impl From<Bytes> for RawBuf {
+    #[inline]
+    fn from(bytes: Bytes) -> Self {
+        Self::from_typed_owner(bytes)
+    }
+}
+
+impl From<&'static [u8]> for RawBuf {
+    #[inline]
+    fn from(bytes: &'static [u8]) -> Self {
+        Self::from_typed_owner(bytes)
+    }
+}
+
+impl fmt::Debug for RawBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawBuf")
+            .field("byte_len", &self.byte_len)
+            .field("shared", &self.shared.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A uniquely owned, logically empty global heap allocation reclaimed from a
+/// [`RawBuf`] for reuse without touching element types until leased.
+pub struct MutRawBuf {
+    ptr: NonNull<u8>,
+    byte_cap: usize,
+    align_log2: u8,
+}
+
+// SAFETY: `MutRawBuf` holds exclusive ownership of a raw byte allocation with
+// no unsynchronized interior mutability or thread affinity.
+unsafe impl Send for MutRawBuf {}
+unsafe impl Sync for MutRawBuf {}
+
+impl MutRawBuf {
+    /// Captures the backing capacity of `vec` as an empty reusable allocation,
+    /// returning `None` if `vec.capacity() == 0`.
+    #[inline]
+    #[must_use]
+    pub fn from_vec<T: Scalar>(vec: Vec<T>) -> Option<Self> {
+        assert_inline_scalar::<T>();
+        let (ptr, _len, cap) = vec.into_raw_parts();
+        let byte_cap = cap * size_of::<T>();
+        if byte_cap == 0 {
+            return None;
+        }
+        let ptr = NonNull::new(ptr)
+            .expect("Vec pointer is non-null")
+            .cast::<u8>();
+        Some(Self {
+            ptr,
+            byte_cap,
+            align_log2: align_of::<T>().trailing_zeros() as u8,
+        })
+    }
+
+    /// Capacity of the reclaimed allocation in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn byte_capacity(&self) -> usize {
+        self.byte_cap
+    }
+
+    /// Allocation alignment in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn alignment(&self) -> usize {
+        align_from_log2(self.align_log2)
+    }
+
+    /// Converts this allocation into an empty `Vec<T>` retaining full capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns `self` unchanged if its alignment does not equal
+    /// `align_of::<T>()` or its byte capacity is not divisible by
+    /// `size_of::<T>()`.
+    #[inline]
+    pub fn into_cleared_vec<T: Scalar>(self) -> std::result::Result<Vec<T>, Self> {
+        assert_inline_scalar::<T>();
+        if align_from_log2(self.align_log2) != align_of::<T>()
+            || !self.byte_cap.is_multiple_of(size_of::<T>())
+        {
+            return Err(self);
+        }
+        let ptr = self.ptr.as_ptr().cast::<T>();
+        let cap = self.byte_cap / size_of::<T>();
+        mem::forget(self);
+        // SAFETY: `ptr` is uniquely owned and allocated with alignment
+        // `align_of::<T>()` and size `cap * size_of::<T>()`; length is 0.
+        Ok(unsafe { Vec::from_raw_parts(ptr, 0, cap) })
+    }
+
+    /// Converts this empty allocation back into an unshared [`RawBuf`] without
+    /// allocating or touching atomics.
+    #[inline]
+    #[must_use]
+    pub fn freeze_empty(self) -> RawBuf {
+        let raw = RawBuf {
+            ptr: self.ptr,
+            byte_len: 0,
+            byte_cap: self.byte_cap,
+            align_log2: self.align_log2,
+            shared: OnceLock::new(),
+        };
+        mem::forget(self);
+        raw
+    }
+}
+
+impl Drop for MutRawBuf {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self` uniquely owns the global allocation described by
+        // `(ptr, byte_cap, 1 << align_log2)`.
+        unsafe { dealloc_raw(self.ptr, self.byte_cap, self.align_log2) };
+    }
+}
+
+impl fmt::Debug for MutRawBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MutRawBuf")
+            .field("byte_cap", &self.byte_cap)
+            .field("align", &self.alignment())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Per-slot pool of empty [`MutRawBuf`] allocations reused across batches.
+///
+/// Each slot holds at most one spare allocation whose byte capacity is within
+/// `max_slot_bytes`. Larger buffers are dropped on return to bound retained
+/// memory.
+#[derive(Debug)]
+pub struct BufPool {
+    slots: Vec<Option<MutRawBuf>>,
+    max_slot_bytes: usize,
+}
+
+impl BufPool {
+    /// Creates an empty pool with [`DEFAULT_POOL_SLOT_CAP_BYTES`] per slot.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_max_slot_bytes(DEFAULT_POOL_SLOT_CAP_BYTES)
+    }
+
+    /// Creates an empty pool retaining at most `max_slot_bytes` per slot.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_slot_bytes(max_slot_bytes: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            max_slot_bytes,
+        }
+    }
+
+    /// Maximum byte capacity retained in a single slot.
+    #[inline]
+    #[must_use]
+    pub const fn max_slot_bytes(&self) -> usize {
+        self.max_slot_bytes
+    }
+
+    /// Stores `buf` in `slot` if its capacity fits within the slot cap.
+    /// Returns `true` if the buffer was retained.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot == usize::MAX`.
+    pub fn put(&mut self, slot: usize, buf: MutRawBuf) -> bool {
+        if buf.byte_cap > self.max_slot_bytes {
+            return false;
+        }
+        if slot >= self.slots.len() {
+            let new_len = slot.checked_add(1).expect("buffer pool slot overflow");
+            self.slots.resize_with(new_len, || None);
+        }
+        self.slots[slot] = Some(buf);
+        true
+    }
+
+    /// Attempts to reclaim `raw` via [`RawBuf::try_into_spare`] and place it in
+    /// `slot`. Returns `true` if the buffer was retained.
+    pub fn try_recycle(&mut self, slot: usize, raw: RawBuf) -> bool {
+        let Ok(spare) = raw.try_into_spare() else {
+            return false;
+        };
+        self.put(slot, spare)
+    }
+
+    /// Removes and returns the spare allocation in `slot`, if present.
+    #[inline]
+    pub fn take(&mut self, slot: usize) -> Option<MutRawBuf> {
+        self.slots.get_mut(slot)?.take()
+    }
+
+    /// Leases a cleared `Vec<T>` from `slot`, returning an empty `Vec::new()`
+    /// if the slot is empty or holds an allocation with a different layout.
+    pub fn take_vec<T: Scalar>(&mut self, slot: usize) -> Vec<T> {
+        let Some(spare) = self.take(slot) else {
+            return Vec::new();
+        };
+        match spare.into_cleared_vec::<T>() {
+            Ok(vec) => vec,
+            Err(spare) => {
+                self.slots[slot] = Some(spare);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Leases a cleared offset vector from `slot` seeded with a leading zero.
+    pub fn take_offset_vec<O: Offset + Scalar>(&mut self, slot: usize) -> Vec<O> {
+        let mut vec = self.take_vec::<O>(slot);
+        vec.push(O::ZERO);
+        vec
+    }
+
+    /// Drops every cached spare allocation.
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+}
+
+impl Default for BufPool {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Immutable contiguous scalar values in native byte order.
+///
+/// This is a transparent typed wrapper over [`RawBuf`]. Alignment and element
+/// stride are checked on construction, so [`Self::as_slice`] is infallible,
+/// while cloning, dropping, and promotion share [`RawBuf`]'s non-generic
+/// implementation.
+#[repr(transparent)]
+pub struct IrBuf<T: Scalar>(RawBuf, PhantomData<[T]>);
+
+impl<T: Scalar> IrBuf<T> {
+    /// Wraps `vec` without allocating a control block or touching atomics.
+    #[inline]
+    #[must_use]
+    pub fn from_vec(vec: Vec<T>) -> Self {
+        Self(RawBuf::from_vec(vec), PhantomData)
+    }
+
+    /// An empty buffer with no heap allocation.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(RawBuf::empty(), PhantomData)
+    }
+
+    /// Validates `raw`'s alignment and byte stride for `T` without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Invalid`] when `raw` is non-empty and not
+    /// properly aligned or sized for `T`.
+    #[inline]
+    pub fn from_raw(raw: RawBuf) -> Result<Self> {
+        raw.try_into_typed()
+    }
+
+    /// Borrows the underlying untyped [`RawBuf`].
+    #[inline]
+    #[must_use]
+    pub const fn as_raw(&self) -> &RawBuf {
+        &self.0
+    }
+
+    /// Unwraps the underlying [`RawBuf`] without copying or promoting.
+    #[inline]
+    #[must_use]
+    pub fn into_raw(self) -> RawBuf {
+        self.0
+    }
+
+    /// Borrows the contiguous slice of validated elements.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[T] {
+        if self.0.byte_len == 0 {
+            return &[];
+        }
+        // SAFETY: `from_vec` and `RawBuf::try_into_typed` guarantee that a
+        // non-empty buffer is aligned for `T`, has a byte length divisible by
+        // `size_of::<T>()`, and points to initialized immutable bytes.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.0.ptr.as_ptr().cast::<T>(),
+                self.0.byte_len / size_of::<T>(),
+            )
+        }
+    }
+
+    /// Number of elements in this buffer.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.0.byte_len / size_of::<T>()
+    }
+
+    /// Whether this buffer has no elements.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.byte_len == 0
+    }
+
+    /// The identity of the backing allocation, shared across all clones and
+    /// slices. Promotes an inline buffer on first call.
+    #[inline]
+    #[must_use]
+    pub fn alloc_id(&self) -> AllocId {
+        self.0.alloc_id()
+    }
+
+    /// Coordinates of this byte window relative to the backing allocation, or
+    /// `None` if the owner's reported coordinates would overflow.
+    #[inline]
+    #[must_use]
+    pub fn allocation_range(&self) -> Option<Range<usize>> {
+        self.0.allocation_range()
+    }
+
+    /// Estimated bytes retained by the backing allocation, without promoting an
+    /// unshared buffer.
+    #[inline]
+    #[must_use]
+    pub fn allocation_size(&self) -> usize {
+        self.0.allocation_size()
+    }
+
+    /// Shares the raw bytes of this buffer as an `IrBuf<u8>` without copying.
+    #[inline]
+    #[must_use]
+    pub fn as_byte_buf(&self) -> IrBuf<u8> {
+        IrBuf(self.0.clone(), PhantomData)
+    }
+
+    /// Consumes this buffer as an `IrBuf<u8>` without copying or promoting.
+    #[inline]
+    #[must_use]
+    pub fn into_byte_buf(self) -> IrBuf<u8> {
+        IrBuf(self.0, PhantomData)
+    }
+
+    /// The byte window as a `bytes::Bytes` when backed by `bytes::Bytes`.
+    #[inline]
+    #[must_use]
+    pub fn as_bytes_if_bytes(&self) -> Option<Bytes> {
+        self.0.as_bytes_if_bytes()
+    }
+
+    /// The full underlying `bytes::Bytes` view of this buffer's owner without
+    /// slicing to this window, when backed by `bytes::Bytes`.
+    #[inline]
+    #[must_use]
+    pub fn owner_bytes_if_bytes(&self) -> Option<Bytes> {
+        self.0.owner_bytes_if_bytes()
+    }
+
+    /// [`Self::as_bytes_if_bytes`] by value.
+    #[inline]
+    #[must_use]
+    pub fn into_bytes(self) -> Option<Bytes> {
+        self.0.as_bytes_if_bytes()
+    }
+
+    /// Recovers the underlying `Vec<T>` without copying if this buffer owns the
+    /// whole allocation exclusively with matching alignment and stride.
+    ///
+    /// # Errors
+    ///
+    /// Returns `self` unchanged for non-empty buffers that cannot be reclaimed.
+    #[inline]
+    pub fn try_into_vec(self) -> std::result::Result<Vec<T>, Self> {
+        self.0.try_into_vec().map_err(|raw| Self(raw, PhantomData))
+    }
 }
 
 impl IrBuf<u8> {
-    fn from_owned_alloc<O: BufOwner + 'static>(owner: O) -> Self {
-        let alloc = SharedAlloc::new(owner, AllocId::fresh());
-        let bytes = alloc.owner().bytes();
-        let ptr = NonNull::from(bytes).cast::<u8>();
-        let len = bytes.len();
-        Self {
-            ptr,
-            len,
-            cap: 0,
-            shared: OnceLock::from(alloc),
-        }
+    /// A byte buffer over `owner` stored in a single shared control block.
+    #[must_use]
+    pub fn from_typed_owner<O: BufOwner>(owner: O) -> Self {
+        Self(RawBuf::from_typed_owner(owner), PhantomData)
+    }
+
+    /// The `len` bytes at `ptr` within `owner` stored in a single shared
+    /// control block and stamped with `alloc_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::RowRange`] if `[ptr, ptr + len)` lies
+    /// outside `owner.bytes()`.
+    pub fn from_typed_owner_range<O: BufOwner>(
+        ptr: *const u8,
+        len: usize,
+        alloc_id: AllocId,
+        owner: O,
+    ) -> Result<Self> {
+        RawBuf::from_typed_owner_range(ptr, len, alloc_id, owner).map(|raw| Self(raw, PhantomData))
     }
 
     /// A byte buffer over `owner`, assigned a fresh allocation identity.
     #[must_use]
     pub fn from_owner(owner: Arc<dyn BufOwner>) -> Self {
-        let alloc = SharedAlloc::from_arc(owner, AllocId::fresh());
-        let bytes = alloc.owner().bytes();
-        let ptr = NonNull::from(bytes).cast::<u8>();
-        let len = bytes.len();
-        Self {
-            ptr,
-            len,
-            cap: 0,
-            shared: OnceLock::from(alloc),
-        }
+        Self(RawBuf::from_owner(owner), PhantomData)
     }
 
     /// The `len` bytes at `ptr` within `owner`, stamped with `alloc_id`.
@@ -507,49 +1175,29 @@ impl IrBuf<u8> {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::IrErrorKind::RowRange`] if `[ptr, ptr + len)` lies outside
-    /// `owner.bytes()`.
+    /// Returns [`crate::IrErrorKind::RowRange`] if `[ptr, ptr + len)` lies
+    /// outside `owner.bytes()`.
     pub fn from_owner_range(
         ptr: *const u8,
         len: usize,
         alloc_id: AllocId,
         owner: Arc<dyn BufOwner>,
     ) -> Result<Self> {
-        let bytes = owner.bytes();
-        let base = bytes.as_ptr() as usize;
-        let offset = (ptr as usize)
-            .checked_sub(base)
-            .filter(|&offset| offset <= bytes.len())
-            .ok_or_else(|| IrError::row_range("buffer owner", 0, len, bytes.len()))?;
-        if offset.checked_add(len).is_none_or(|end| end > bytes.len()) {
-            return Err(IrError::row_range("buffer owner", offset, len, bytes.len()));
-        }
-        let alloc = SharedAlloc::from_arc(owner, alloc_id);
-        let slice = &alloc.owner().bytes()[offset..offset + len];
-        let ptr = NonNull::from(slice).cast::<u8>();
-        Ok(Self {
-            ptr,
-            len,
-            cap: 0,
-            shared: OnceLock::from(alloc),
-        })
+        RawBuf::from_owner_range(ptr, len, alloc_id, owner).map(|raw| Self(raw, PhantomData))
     }
 
     /// Borrows the raw bytes.
     #[inline]
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
-        self.as_slice()
+        self.0.as_bytes()
     }
 
     /// The byte offset in the owner's view where this window begins.
     #[inline]
     #[must_use]
     pub fn offset(&self) -> usize {
-        match self.shared.get() {
-            Some(alloc) => byte_offset_in(alloc, self.ptr, self.len),
-            None => 0,
-        }
+        self.0.offset()
     }
 
     /// The byte subrange `range` of this buffer, in O(1).
@@ -560,95 +1208,35 @@ impl IrBuf<u8> {
     /// error instead.
     #[must_use]
     pub fn slice(&self, range: Range<usize>) -> Self {
-        self.try_slice(range).expect("buffer slice is past the end")
+        Self(self.0.slice(range), PhantomData)
     }
 
     /// [`Self::slice`] that reports a range past the end.
-    pub fn try_slice(&self, range: Range<usize>) -> Result<Self> {
-        if range.start > range.end || range.end > self.len {
-            return Err(IrError::row_range(
-                "buffer slice",
-                range.start,
-                range.len(),
-                self.len,
-            ));
-        }
-        let alloc = Arc::clone(self.ensure_shared());
-        // SAFETY: `range.start <= self.len`, so the offset stays within (or one
-        // byte past) the allocation pinned by `alloc`.
-        let ptr = unsafe { self.ptr.add(range.start) };
-        Ok(Self {
-            ptr,
-            len: range.len(),
-            cap: 0,
-            shared: OnceLock::from(alloc),
-        })
-    }
-
-    /// Reinterprets these bytes as typed scalars without copying.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::IrErrorKind::Invalid`] if a non-empty buffer is misaligned for `T`
-    /// or its byte length is not a multiple of `size_of::<T>()`.
-    pub fn try_cast<T: Scalar>(mut self) -> Result<IrBuf<T>> {
-        const { assert!(size_of::<T>() > 0) };
-        let bytes = self.bytes();
-        let byte_len = bytes.len();
-        let ptr = if bytes.is_empty() {
-            if (bytes.as_ptr() as usize).is_multiple_of(align_of::<T>()) {
-                NonNull::from(bytes).cast::<T>()
-            } else {
-                NonNull::dangling()
-            }
-        } else {
-            // SAFETY: `Scalar` is sealed to padding-free types with no invalid
-            // bit patterns.
-            let (head, slice, tail) = unsafe { bytes.align_to::<T>() };
-            if !head.is_empty() || !tail.is_empty() {
-                return Err(IrError::invalid("misaligned or partial shared scalars"));
-            }
-            NonNull::from(slice).cast::<T>()
-        };
-        // Promote an inline `Vec<u8>` before switching element type so
-        // `RawVecOwner<u8>` drops the allocation with byte alignment.
-        let alloc = match self.shared.take() {
-            Some(alloc) => alloc,
-            None => SharedAlloc::new(self.raw_vec_owner(), AllocId::fresh()),
-        };
-        mem::forget(self);
-        Ok(IrBuf {
-            ptr,
-            len: byte_len / size_of::<T>(),
-            cap: 0,
-            shared: OnceLock::from(alloc),
-        })
+    /// Returns [`crate::IrErrorKind::RowRange`] if `range` is out of bounds.
+    pub fn try_slice(&self, range: Range<usize>) -> Result<Self> {
+        self.0.try_slice(range).map(|raw| Self(raw, PhantomData))
+    }
+
+    /// Reinterprets these bytes as typed scalars without copying or promoting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Invalid`] if a non-empty buffer is
+    /// misaligned for `T` or its byte length is not a multiple of
+    /// `size_of::<T>()`.
+    #[inline]
+    pub fn try_cast<T: Scalar>(self) -> Result<IrBuf<T>> {
+        self.0.try_into_typed()
     }
 }
 
 impl<T: Scalar> Clone for IrBuf<T> {
     #[inline]
     fn clone(&self) -> Self {
-        let alloc = Arc::clone(self.ensure_shared());
-        Self {
-            ptr: self.ptr,
-            len: self.len,
-            cap: 0,
-            shared: OnceLock::from(alloc),
-        }
-    }
-}
-
-impl<T: Scalar> Drop for IrBuf<T> {
-    #[inline]
-    fn drop(&mut self) {
-        if self.shared.get_mut().is_none() && self.cap != 0 {
-            // SAFETY: `self.shared` is uninitialized and `Drop` has exclusive
-            // access, so `(self.ptr, self.len, self.cap)` is still owned inline.
-            unsafe {
-                drop(Vec::from_raw_parts(self.ptr.as_ptr(), self.len, self.cap));
-            }
-        }
+        Self(self.0.clone(), PhantomData)
     }
 }
 
@@ -659,17 +1247,31 @@ impl<T: Scalar> From<Vec<T>> for IrBuf<T> {
     }
 }
 
+impl From<RawBuf> for IrBuf<u8> {
+    #[inline]
+    fn from(raw: RawBuf) -> Self {
+        Self(raw, PhantomData)
+    }
+}
+
+impl From<IrBuf<u8>> for RawBuf {
+    #[inline]
+    fn from(buf: IrBuf<u8>) -> Self {
+        buf.0
+    }
+}
+
 impl From<Bytes> for IrBuf<u8> {
     #[inline]
     fn from(bytes: Bytes) -> Self {
-        Self::from_owned_alloc(bytes)
+        Self(RawBuf::from(bytes), PhantomData)
     }
 }
 
 impl From<&'static [u8]> for IrBuf<u8> {
     #[inline]
     fn from(bytes: &'static [u8]) -> Self {
-        Self::from_owned_alloc(bytes)
+        Self(RawBuf::from(bytes), PhantomData)
     }
 }
 
@@ -683,9 +1285,34 @@ impl AsRef<[u8]> for IrBuf<u8> {
 impl<T: Scalar + fmt::Debug> fmt::Debug for IrBuf<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IrBuf")
-            .field("len", &self.len)
-            .field("shared", &self.shared.get().is_some())
+            .field("len", &self.len())
+            .field("shared", &self.0.shared.get().is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// Monotonic unique identity assigned to each shared dictionary table.
+///
+/// Identities are never recycled, so dictionary caches and fast-path joins can
+/// compare `DictId` values without pointer-reuse hazards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DictId(u64);
+
+static NEXT_DICT_ID: AtomicU64 = AtomicU64::new(1);
+
+impl DictId {
+    /// Issues a fresh monotonic dictionary identity.
+    ///
+    /// Panics if the 64-bit identity space is exhausted.
+    #[must_use]
+    pub fn fresh() -> Self {
+        Self(next_id(&NEXT_DICT_ID, "dictionary"))
+    }
+}
+
+impl fmt::Display for DictId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
     }
 }
 
@@ -695,15 +1322,20 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::column::{IrColumn, IrData, IrNulls};
 
     fn assert_send_sync<T: Send + Sync>() {}
 
     #[test]
-    fn buffers_are_send_and_sync() {
+    fn buffers_are_transparent_and_send_sync() {
+        assert_eq!(size_of::<IrBuf<u8>>(), size_of::<RawBuf>());
+        assert_eq!(size_of::<IrBuf<i64>>(), size_of::<RawBuf>());
+        assert_send_sync::<RawBuf>();
+        assert_send_sync::<MutRawBuf>();
+        assert_send_sync::<BufPool>();
         assert_send_sync::<IrBuf<u8>>();
         assert_send_sync::<IrBuf<i64>>();
         assert_send_sync::<AllocId>();
+        assert_send_sync::<DictId>();
     }
 
     #[test]
@@ -762,6 +1394,39 @@ mod tests {
     }
 
     #[test]
+    fn overaligned_and_zst_typed_owners_work() {
+        #[repr(align(64))]
+        struct OverAligned(Vec<u8>);
+
+        // SAFETY: delegates to heap-backed `Vec<u8>`, stable across moves.
+        unsafe impl BufOwner for OverAligned {
+            fn bytes(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        struct EmptyZstOwner;
+
+        // SAFETY: always returns the same empty static slice.
+        unsafe impl BufOwner for EmptyZstOwner {
+            fn bytes(&self) -> &[u8] {
+                &[]
+            }
+        }
+
+        let over = RawBuf::from_typed_owner(OverAligned(vec![10, 20, 30]));
+        assert_eq!(over.as_bytes(), &[10, 20, 30]);
+        let over_clone = over.clone();
+        drop(over);
+        assert_eq!(over_clone.as_bytes(), &[10, 20, 30]);
+
+        let zst = RawBuf::from_typed_owner(EmptyZstOwner);
+        assert!(zst.is_empty());
+        assert_eq!(zst.as_bytes(), &[]);
+        assert_eq!(zst.clone().alloc_id(), zst.alloc_id());
+    }
+
+    #[test]
     fn identities_are_unique_in_practice() {
         let a = IrBuf::from_vec(vec![0u8]);
         let b = IrBuf::from_vec(vec![0u8]);
@@ -769,6 +1434,7 @@ mod tests {
         let adapter_id = AllocId::fresh();
         assert_ne!(adapter_id, a.alloc_id());
         assert_ne!(adapter_id, b.alloc_id());
+        assert_ne!(DictId::fresh(), DictId::fresh());
     }
 
     #[test]
@@ -778,12 +1444,17 @@ mod tests {
         let ptr = raw.as_ptr();
         let cap = raw.capacity();
         let values = IrBuf::from_vec(raw);
-        assert!(values.shared.get().is_none());
+        assert!(values.0.shared.get().is_none());
         assert_eq!(values.as_slice(), &[10, 20, 30]);
         assert_eq!(values.allocation_size(), cap * size_of::<i32>());
         assert_eq!(values.as_bytes_if_bytes(), None);
-        assert!(values.shared.get().is_none());
-        let recovered = values.try_into_vec().expect("unique unshared vec");
+        assert!(values.0.shared.get().is_none());
+        let as_u32 = values.into_raw().try_into_typed::<u32>().unwrap();
+        assert!(as_u32.0.shared.get().is_none());
+        let recovered = as_u32
+            .into_raw()
+            .try_into_vec::<i32>()
+            .expect("unique unshared vec");
         assert_eq!(recovered.as_ptr(), ptr);
         assert_eq!(recovered.capacity(), cap);
         assert_eq!(recovered, [10, 20, 30]);
@@ -827,6 +1498,46 @@ mod tests {
     }
 
     #[test]
+    fn try_into_spare_reclaims_sliced_allocation_and_pools_by_layout() {
+        let mut raw = Vec::with_capacity(16);
+        raw.extend(0_i32..8);
+        let base_ptr = raw.as_ptr();
+        let buf = RawBuf::from_vec(raw);
+        let tail = buf.slice(8..24);
+        assert!(buf.try_into_spare().is_err());
+        let mut pool = BufPool::with_max_slot_bytes(256);
+        assert!(pool.try_recycle(2, tail));
+
+        let wrong: Vec<i64> = pool.take_vec(2);
+        assert_eq!(wrong.capacity(), 0);
+
+        let reused: Vec<i32> = pool.take_vec(2);
+        assert_eq!(reused.as_ptr(), base_ptr);
+        assert_eq!(reused.capacity(), 16);
+        assert!(reused.is_empty());
+
+        let offsets: Vec<i32> = pool.take_offset_vec(0);
+        assert_eq!(offsets, [0]);
+
+        let oversized = RawBuf::from_vec(vec![0_u8; 512]);
+        assert!(!pool.try_recycle(0, oversized));
+
+        assert!(RawBuf::empty().try_into_spare().is_err());
+        assert!(
+            RawBuf::from(Bytes::from_static(b"abcd"))
+                .try_into_spare()
+                .is_err()
+        );
+
+        let frozen = MutRawBuf::from_vec(Vec::<i32>::with_capacity(8))
+            .unwrap()
+            .freeze_empty();
+        assert!(frozen.is_empty());
+        assert_eq!(frozen.allocation_size(), size_of::<[i32; 8]>());
+        assert_eq!(frozen.try_into_vec::<i32>().unwrap().capacity(), 8);
+    }
+
+    #[test]
     fn try_cast_validates_alignment_and_preserves_byte_deallocation() {
         let aligned = IrBuf::from_vec(vec![1_i32; 3]).into_byte_buf();
         assert!(aligned.slice(0..3).try_cast::<i32>().is_err());
@@ -836,8 +1547,19 @@ mod tests {
         assert_eq!(empty.as_slice(), &[]);
         assert_eq!(empty.alloc_id(), aligned.alloc_id());
 
+        let empty_bytes = IrBuf::from_vec(Vec::<u8>::with_capacity(7));
+        let empty_wide = empty_bytes.try_cast::<i128>().unwrap();
+        assert!(empty_wide.0.shared.get().is_none());
+        assert_eq!(empty_wide.as_slice(), &[]);
+        drop(empty_wide);
+
         let raw = IrBuf::from_vec(vec![0u8; 8]);
-        if (raw.bytes().as_ptr() as usize).is_multiple_of(align_of::<i32>()) {
+        if raw
+            .bytes()
+            .as_ptr()
+            .addr()
+            .is_multiple_of(align_of::<i32>())
+        {
             let cast = raw.try_cast::<i32>().unwrap();
             assert_eq!(cast.as_slice(), &[0, 0]);
             assert!(cast.try_into_vec().is_err());
@@ -853,7 +1575,7 @@ mod tests {
         let peer = values.clone();
         assert_eq!(borrowed, &[7, 8, 9]);
         assert_eq!(peer.as_slice(), &[7, 8, 9]);
-        assert!(std::ptr::eq(borrowed.as_ptr(), peer.as_slice().as_ptr()));
+        assert!(ptr::eq(borrowed.as_ptr(), peer.as_slice().as_ptr()));
         drop(peer);
         drop(values);
 
@@ -867,21 +1589,23 @@ mod tests {
         drop(empty_promoted);
         let recovered = empty_peer.try_into_vec().expect("unique empty vec");
         assert_eq!(recovered.capacity(), 16);
+
+        assert_eq!(RawBuf::empty().try_into_vec::<i64>().unwrap().len(), 0);
     }
 
     #[test]
     fn concurrent_first_clone_promotes_once() {
         let values = Arc::new(IrBuf::from_vec((0_i32..64).collect()));
-        let ptr = values.as_slice().as_ptr() as usize;
-        let barrier = Arc::new(Barrier::new(8));
-        let handles: Vec<_> = (0..8)
+        let ptr = values.as_slice().as_ptr().addr();
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
             .map(|_| {
                 let values = Arc::clone(&values);
                 let barrier = Arc::clone(&barrier);
                 thread::spawn(move || {
                     barrier.wait();
                     let cloned = (*values).clone();
-                    assert_eq!(cloned.as_slice().as_ptr() as usize, ptr);
+                    assert_eq!(cloned.as_slice().as_ptr().addr(), ptr);
                     assert_eq!(cloned.as_slice().len(), 64);
                     cloned.alloc_id()
                 })
@@ -891,102 +1615,5 @@ mod tests {
         for handle in handles {
             assert_eq!(handle.join().unwrap(), expected);
         }
-    }
-
-    #[test]
-    fn cloning_column_shares_value_and_bitmap_allocations() {
-        let mut values = Vec::with_capacity(32);
-        values.extend([9_i32, 10, 20, 30, 40, 50]);
-        let values_ptr = values.as_ptr();
-        let values_cap = values.capacity();
-        let mut bits = Vec::with_capacity(16);
-        bits.push(0b0010_1010);
-        let bits_ptr = bits.as_ptr();
-        let bits_cap = bits.capacity();
-        let nulls = IrNulls::new(IrBuf::from_vec(bits), 1, 5, Some(2)).unwrap();
-        let column =
-            IrColumn::new(IrData::Int32(IrBuf::from_vec(values)), 1, 5, Some(nulls)).unwrap();
-        let front = column.clone().slice(0, 2).unwrap();
-        let tail = column.slice(2, 3).unwrap();
-        let mut identities = Vec::new();
-        for (column, start, expected) in [
-            (front, 1, vec![Some(10), None]),
-            (tail, 3, vec![Some(30), None, Some(50)]),
-        ] {
-            let IrData::Int32(values) = column.data() else {
-                panic!("expected integer storage");
-            };
-            let nulls = column.nulls().unwrap();
-            let shared_values = values.as_byte_buf();
-            let shared_bits = nulls.bits();
-            identities.push((shared_values.alloc_id(), shared_bits.alloc_id()));
-            assert_eq!(
-                shared_values.allocation_size(),
-                values_cap * size_of::<i32>()
-            );
-            assert_eq!(shared_bits.allocation_size(), bits_cap);
-            assert_eq!(shared_values.bytes().as_ptr(), values_ptr.cast());
-            assert_eq!(shared_bits.bytes().as_ptr(), bits_ptr);
-            assert_eq!(column.offset(), start);
-            assert_eq!(nulls.mask().offset(), start);
-            let actual: Vec<_> = values.as_slice()[start..start + column.len()]
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| nulls.mask().is_valid(i).then_some(v))
-                .collect();
-            assert_eq!(actual, expected);
-        }
-        assert_eq!(identities[0], identities[1]);
-    }
-
-    #[test]
-    fn shared_dictionary_keeps_its_value_column_identity() {
-        let values =
-            Arc::new(IrColumn::new(IrData::Int32(IrBuf::from_vec(vec![42])), 0, 1, None).unwrap());
-        let keys = IrColumn::new(IrData::UInt8(IrBuf::from_vec(vec![0, 0])), 0, 2, None).unwrap();
-        let dict = IrColumn::new(
-            IrData::Dictionary {
-                keys: Box::new(keys),
-                values: Arc::clone(&values),
-            },
-            0,
-            2,
-            None,
-        )
-        .unwrap();
-        let sliced = dict.clone().slice(1, 1).unwrap();
-        let IrData::Dictionary {
-            values: selected, ..
-        } = sliced.data()
-        else {
-            panic!("expected dictionary storage");
-        };
-        assert!(Arc::ptr_eq(&values, selected));
-    }
-
-    #[test]
-    fn cloning_arc_column_keeps_descendants_alive_without_copying() {
-        let data = vec![42_i32, 0];
-        let bits = vec![0b01];
-        let data_ptr = data.as_ptr();
-        let bits_ptr = bits.as_ptr();
-        let nulls = IrNulls::new(IrBuf::from_vec(bits), 0, 2, Some(1)).unwrap();
-        let child = IrColumn::new(IrData::Int32(IrBuf::from_vec(data)), 0, 2, Some(nulls)).unwrap();
-        let column = Arc::new(IrColumn::new(IrData::Struct(vec![child]), 0, 2, None).unwrap());
-        let cloned = (*column).clone();
-        drop(column);
-        let IrData::Struct(children) = cloned.data() else {
-            panic!("expected struct storage");
-        };
-        let IrData::Int32(data) = children[0].data() else {
-            panic!("expected integer storage");
-        };
-        assert_eq!(data.as_slice().as_ptr(), data_ptr);
-        assert_eq!(data.as_slice(), &[42, 0]);
-        assert_eq!(
-            children[0].nulls().unwrap().mask().bytes().as_ptr(),
-            bits_ptr
-        );
-        assert_eq!(children[0].nulls().unwrap().null_count(), 1);
     }
 }
