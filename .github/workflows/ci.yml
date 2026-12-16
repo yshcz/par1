@@ -38,6 +38,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked
       - name: Check native dependency graphs and feature combinations
         run: scripts/check-feature-matrix
+      - name: Check module layers and acyclicity
+        run: python3 -B scripts/check_reader_layers.py --strict-allowlist
       - name: Docs
         run: cargo doc --workspace --no-deps --all-features --locked
       - name: Typos
