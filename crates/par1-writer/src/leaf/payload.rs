@@ -15,7 +15,7 @@ use par1_ir::column::Scalar;
 use par1_ir::schema::IrType;
 use par1_ir::{BitSlice, Validity};
 
-use crate::column::input::invalid;
+use crate::invalid;
 
 /// Contiguous payload buffers of a non-dictionary, non-null write leaf.
 #[derive(Debug, Clone)]

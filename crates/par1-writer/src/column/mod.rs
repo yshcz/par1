@@ -25,7 +25,6 @@ mod values;
 use std::sync::Arc;
 
 use crate::levels::{Levels, MAX_LEVEL};
-use par1_ir::BitSlice;
 use par1_ir::schema::{IrField, IrSchema, IrType};
 
 use self::dict_input::keyed_values;
@@ -631,36 +630,6 @@ fn value_encoder(
     }
 
     Ok(encoder)
-}
-
-/// Selects a window of a validity bitmap, omitting null-free input.
-fn mask_window(
-    nulls: Option<BitSlice<'_>>,
-    offset: usize,
-    len: usize,
-) -> par1_format::errors::Result<Option<par1_ir::BitSlice<'_>>> {
-    Ok(nulls
-        .filter(|m| m.known_valid_count() != Some(m.len()))
-        .map(|m| m.window(offset, len))
-        .transpose()?)
-}
-
-/// As `mask_window`, reusing the exact valid count computed by the page planner
-/// for `[offset, offset + len)`.
-fn known_mask_window(
-    nulls: Option<BitSlice<'_>>,
-    offset: usize,
-    len: usize,
-    valid: usize,
-) -> par1_format::errors::Result<Option<par1_ir::BitSlice<'_>>> {
-    Ok(nulls
-        .filter(|_| valid != len)
-        .map(|m| {
-            // SAFETY: crate-internal page planners derive `valid` directly from
-            // `m`'s verified window `[offset, offset + len)` immediately prior.
-            unsafe { m.window_with_valid_unchecked(offset, len, valid) }
-        })
-        .transpose()?)
 }
 
 #[cfg(test)]

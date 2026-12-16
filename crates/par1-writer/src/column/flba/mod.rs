@@ -31,9 +31,8 @@ use super::dict_input::{Cached, KeyedLeafView, Remap, keyed_state, keyed_values}
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{delta_layout, fallback_encoding};
 use super::fixed::{FallbackEncoding, FixedCodec, FixedColumnEncoder, PageObserver};
-use super::input::Borrowed;
+use super::input::{Borrowed, mask_window};
 use super::values::{PageStats, mark_seen_keys, min_max_encoding, page_row_limit, plain_page_rows};
-use crate::column::mask_window;
 use crate::leaf::{FlatValuesView, LeafColumnData};
 use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};

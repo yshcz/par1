@@ -5,7 +5,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::schema::read::{HintField, HintSchema, HintType};
 use par1_ir::schema::{DictKey, IntervalUnit, IrField, IrMap, IrSchema, IrType as I, TimeUnit};
 
-use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
+use super::depth::{MAX_TYPE_DEPTH, next_depth};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
@@ -33,7 +33,7 @@ pub fn write_schema_from_arrow(schema: &ArrowSchema) -> Result<IrSchema> {
 }
 
 pub(crate) fn write_schema_inner(schema: &ArrowSchema) -> Result<IrSchema> {
-    crate::schema::depth::check_depth(schema.fields().iter().map(|f| f.data_type()))?;
+    super::depth::check_depth(schema.fields().iter().map(|f| f.data_type()))?;
     let ir = translate_schema(schema, Policy::Write)?;
     for field in ir.fields() {
         par1_ir::schema::validate_map_key_type(field.data_type())?;
@@ -45,7 +45,7 @@ pub(crate) fn write_schema_inner(schema: &ArrowSchema) -> Result<IrSchema> {
 /// unwrapping run-end encoded wrappers while hoisting value nullability.
 #[cfg(feature = "writer")]
 pub fn write_field_from_arrow(field: &ArrowField) -> Result<IrField> {
-    crate::schema::depth::check_depth([field.data_type()])?;
+    super::depth::check_depth([field.data_type()])?;
     let ir = translate_field(field, Policy::Write, MAX_TYPE_DEPTH)?;
     par1_ir::schema::validate_map_key_type(ir.data_type())?;
     Ok(ir)
@@ -55,7 +55,7 @@ pub fn write_field_from_arrow(field: &ArrowField) -> Result<IrField> {
 /// keys and unwrapping run-end encoded wrappers.
 #[cfg(feature = "writer")]
 pub fn write_type_from_arrow(data: &A) -> Result<I> {
-    crate::schema::depth::check_depth([data])?;
+    super::depth::check_depth([data])?;
     let ir = translate_type(data, Policy::Write, MAX_TYPE_DEPTH)?;
     par1_ir::schema::validate_map_key_type(&ir)?;
     Ok(ir)

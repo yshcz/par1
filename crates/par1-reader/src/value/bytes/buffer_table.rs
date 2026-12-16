@@ -92,7 +92,9 @@ pub(super) struct TableCheckpoint {
     slots_len: usize,
     active_page: Option<(u64, u32)>,
     active_page_retention: Option<Retention>,
+    dict_range: Option<(u32, usize)>,
     built_index: Option<u32>,
+    packed_index: Option<u32>,
 }
 
 /// Per-batch registry of byte-view backing buffers enforcing
@@ -118,12 +120,20 @@ impl ViewBufferTable {
             slots_len: self.slots.len(),
             active_page: self.active_page,
             active_page_retention,
+            dict_range: self.dict_range,
             built_index: self.built_index,
+            packed_index: self.packed_index,
         }
     }
 
     #[cold]
     pub(super) fn rollback(&mut self, cp: TableCheckpoint) {
+        assert!(
+            cp.slots_len <= self.slots.len(),
+            "cannot roll back ViewBufferTable from {} slots to {}",
+            self.slots.len(),
+            cp.slots_len
+        );
         self.slots.truncate(cp.slots_len);
         self.active_page = cp.active_page;
         if let (Some((_, idx)), Some(ret)) = (cp.active_page, cp.active_page_retention)
@@ -131,7 +141,15 @@ impl ViewBufferTable {
         {
             slot.retention = ret;
         }
+        self.dict_range = cp.dict_range;
         self.built_index = cp.built_index;
+        debug_assert!(cp.packed_index.is_none_or(|idx| {
+            matches!(
+                self.slots.get(idx as usize).map(|slot| &slot.storage),
+                Some(SlotStorage::OpenPacked)
+            )
+        }));
+        self.packed_index = cp.packed_index;
     }
 
     #[inline]

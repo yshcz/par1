@@ -15,9 +15,9 @@ use par1_ir::schema::{self as ir, LeafLookup};
 pub use embedded::decode_arrow_schema;
 pub use par1_ir::schema::{FieldMatching, LossyTarget, MAX_NESTING_DEPTH};
 
-use crate::arrow_to_ir::{hint_schema_from_arrow, ir_time, schema_from_arrow};
-use crate::schema::ARROW_SCHEMA_META_KEY;
-use crate::schema::native_schema::field_to_arrow;
+use super::arrow_to_ir::{hint_schema_from_arrow, ir_time, schema_from_arrow};
+use super::ir_to_arrow::field_to_arrow;
+use super::write::ARROW_SCHEMA_META_KEY;
 
 /// How [`parquet_to_arrow`] chooses Arrow types.
 #[derive(Debug, Clone, PartialEq, Eq)]

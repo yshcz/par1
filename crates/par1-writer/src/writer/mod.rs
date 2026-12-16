@@ -191,13 +191,15 @@ impl EncoderState {
                 // No row size to extrapolate from yet: start with one row.
                 None => take = take.min(1),
                 Some(_) if bytes >= max => return SplitDecision::FlushFirst,
+                // Average size rounds down to zero bytes per row: cap growth to the
+                // buffered row count and the remaining byte budget.
+                Some(0) => take = take.min(self.buffered_rows.max(1).min(max - bytes)),
                 Some(avg) => {
-                    if let Some(fit) = (max - bytes).checked_div(avg) {
-                        if fit == 0 {
-                            return SplitDecision::FlushFirst;
-                        }
-                        take = take.min(fit);
+                    let fit = (max - bytes) / avg;
+                    if fit == 0 {
+                        return SplitDecision::FlushFirst;
                     }
+                    take = take.min(fit);
                 }
             }
         }

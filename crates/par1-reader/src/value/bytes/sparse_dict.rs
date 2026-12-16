@@ -1,5 +1,5 @@
 //! Sparse streaming resolution of `PLAIN` `BYTE_ARRAY` dictionary pages into
-//! `DirectPack` byte views ([`Views`]).
+//! `DirectPack` byte views (`Views`).
 //!
 //! When a selective read references only a small fraction of a large
 //! dictionary page, resolves only the referenced keys in a single framing walk
@@ -18,7 +18,6 @@ use super::plain_source::{
     PlainFrameCursor, PlainSource, SliceSource, StreamSource, try_read_frame,
 };
 use super::utf8_run::{invalid_utf8, replaced_len, write_replaced};
-use super::views::Views;
 use crate::page::{DictionaryHeader, Pages};
 use crate::value::{Slots, SparseDictCursor, reserve};
 
@@ -129,9 +128,24 @@ fn skip_plain_entries<S: PlainSource>(
     Ok(())
 }
 
+/// Output sink required by sparse dictionary byte-view resolution, implemented
+/// by `Views` so `sparse_dict` stays strictly below `views`.
+pub(super) trait SparseViewTarget {
+    fn push_null_views(&mut self, n: usize) -> Result<()>;
+    fn views_len(&self) -> usize;
+    fn reserve_and_extend_zero_views(
+        &mut self,
+        total_slots: usize,
+        init_count: usize,
+    ) -> Result<()>;
+    fn pack_direct_view(&mut self, slice: &[u8], est: usize) -> Result<u128>;
+    fn views_tail_mut(&mut self, start: usize) -> &mut [u128];
+    fn views_vec_mut(&mut self) -> &mut Vec<u128>;
+}
+
 #[inline]
-fn pack_sparse_entry(
-    views: &mut Views,
+fn pack_sparse_entry<V: SparseViewTarget + ?Sized>(
+    views: &mut V,
     val: &[u8],
     est_bytes: usize,
     utf8_mode: Utf8Policy,
@@ -167,8 +181,8 @@ struct SparseResolveSpec<'a> {
     utf8_mode: Utf8Policy,
 }
 
-fn resolve_from_source<S: PlainSource>(
-    views: &mut Views,
+fn resolve_from_source<S: PlainSource, V: SparseViewTarget + ?Sized>(
+    views: &mut V,
     source: &mut S,
     spec: SparseResolveSpec<'_>,
 ) -> Result<()> {
@@ -246,8 +260,8 @@ fn key_out_of_range(key: u32, dict_len: usize) -> ParquetError {
     clippy::too_many_arguments,
     reason = "sparse resolution context with optional resumable cursor output"
 )]
-pub(super) fn resolve_sparse_dict_views(
-    views: &mut Views,
+pub(super) fn resolve_sparse_dict_views<V: SparseViewTarget + ?Sized>(
+    views: &mut V,
     pages: &mut Pages,
     dict_header: &DictionaryHeader,
     keys: &[u32],
@@ -353,6 +367,7 @@ mod tests {
     use par1_ir::buffer::IrBuf;
     use par1_ir::schema::IrType;
 
+    use super::super::views::Views;
     use super::*;
     use crate::leaf::FlatLeaf;
     use crate::nested::leaf::{LeafBatch, LeafShape, LevelCost, NestedLeaf};

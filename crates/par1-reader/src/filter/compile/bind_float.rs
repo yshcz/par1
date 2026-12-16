@@ -5,7 +5,7 @@
 use par1_format::errors::{ParquetError, Result};
 
 use super::super::{ColumnPred, ScalarValue};
-use super::bind::{bind_bound, string_pred_invalid};
+use super::bound::{bind_bound, string_pred_invalid};
 use super::{CompiledPredKind, F16, FloatPred, TypedPred};
 
 // ---------------------------------------------------------------------------

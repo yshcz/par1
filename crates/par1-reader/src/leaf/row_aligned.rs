@@ -1,6 +1,7 @@
-//! Row-aligned (`max_rep == 0`) leaf column cursor ([`RowAlignedLeaf`]), shared
-//! non-generic page-slot driver ([`LeafCore`]), and its three zero-cost
-//! definition-level sinks ([`Required`], [`Bitmask`], [`RawLevels`]).
+//! Row-aligned (`max_rep == 0`) leaf column cursors ([`RowAlignedLeaf`] for
+//! flat leaves parameterized on [`Required`] / [`Bitmask`], and
+//! [`RawLevelLeaf`] for non-repeated nested leaves) over the shared non-generic
+//! page-slot driver ([`LeafCore`]).
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrColumn;
@@ -13,7 +14,6 @@ use super::header::{
     ChunkRows, GapOutcome, PageHeaderStream, no_row_read, validate_sparse_location,
 };
 use super::mask::{copy_selected_bytes, count_mask_runs};
-use super::select::CLUSTERED_RUN_MIN;
 use super::slot::{
     DataDecoders, DataPage, DictKeysPage, LevelScratch, LevelsPage, MaskedScratch, PageSlot,
     PageStage, ParsedPage, SlotValuesSink, StreamPage, decode_masked_slot_slice, emit_slot_values,
@@ -27,6 +27,11 @@ use crate::value::extent::PageExtent;
 use crate::value::{
     Batch, BufMode, DynValueDecoder, MAX_RESERVE, PageCtl, PendingSparseDict, Slots, rest,
 };
+
+/// Minimum average selected run length before switching from masked value
+/// decoding to per-run skip-and-decode across both flat and non-repeated nested
+/// leaves.
+pub(super) const CLUSTERED_RUN_MIN: usize = 32;
 
 /// Level buffers retaining room above this threshold and above four times their
 /// active length are shrunk.
@@ -333,6 +338,7 @@ impl LeafCore {
                     data.levels_mut().skip(rows_consumed)?;
                 }
                 if let Some((_, pos)) = self.values.plain_mut(data.values_mut()) {
+                    debug_assert!(val_pos >= values_start);
                     *pos = val_pos - values_start;
                 }
                 data.deferred_value_skips = deferred_value_skips;
@@ -501,7 +507,7 @@ impl LeafCore {
                     self.rows.cursor,
                     n - done,
                     false,
-                    false,
+                    true,
                     |_| skipping,
                 )? {
                     GapOutcome::Aligned(h) => h,
@@ -590,7 +596,7 @@ impl LeafCore {
                     self.rows.cursor,
                     n - done,
                     mode.only_if_sparse,
-                    false,
+                    true,
                     |_| true,
                 )? {
                     GapOutcome::Aligned(h) => h,
@@ -889,11 +895,11 @@ impl DefSink for Bitmask {
     }
 }
 
-/// Definition-level sink for non-repeated nested leaves (`max_rep == 0`),
+/// Definition-level state for non-repeated nested leaves (`max_rep == 0`),
 /// lazily capturing raw `u8` definition levels once a level below `max_def` is
 /// observed so struct assembly can distinguish null leaf slots from null
 /// enclosing structs.
-pub(crate) struct RawLevels {
+struct RawLevels {
     max_def: u8,
     slot_def: u8,
     nullable: bool,
@@ -1018,37 +1024,8 @@ fn take_raw_levels_from_open(
     Ok(valid)
 }
 
-impl DefSink for RawLevels {
-    const HAS_LEVELS: bool = true;
-
-    fn read_page(&mut self, core: &mut LeafCore, want: usize, buf_mode: BufMode) -> Result<usize> {
-        take_raw_levels_from_open(
-            core,
-            self,
-            want,
-            !self.compact_views,
-            buf_mode,
-            self.selected_active,
-        )?;
-        core.page.as_mut().expect("open page").advance(want);
-        Ok(want)
-    }
-
-    fn collect_dict_run(&mut self, core: &mut LeafCore, run_len: usize, _bound: u32) -> Result<()> {
-        take_raw_levels_from_open(
-            core,
-            self,
-            run_len,
-            !self.compact_views,
-            self.buf_mode,
-            true,
-        )?;
-        Ok(())
-    }
-}
-
-/// Unified column-chunk cursor for every non-repeated (`max_rep == 0`) leaf,
-/// specialized solely on [`DefSink`].
+/// Column-chunk cursor for non-repeated (`max_rep == 0`) flat leaves,
+/// specialized on [`DefSink`].
 pub(crate) struct RowAlignedLeaf<S: DefSink> {
     pub(crate) core: LeafCore,
     pub(crate) sink: S,
@@ -1182,7 +1159,14 @@ impl<S: DefSink> RowAlignedLeaf<S> {
     }
 }
 
-impl RowAlignedLeaf<RawLevels> {
+/// Column-chunk cursor for non-repeated (`max_rep == 0`) nested leaves,
+/// pairing [`LeafCore`] directly with raw `u8` definition-level buffering.
+pub(crate) struct RawLevelLeaf {
+    pub(crate) core: LeafCore,
+    raw: RawLevels,
+}
+
+impl RawLevelLeaf {
     pub(crate) fn new_raw(
         pages: Pages,
         rows: u64,
@@ -1192,10 +1176,10 @@ impl RowAlignedLeaf<RawLevels> {
         row_bits: u64,
         values: Box<dyn DynValueDecoder>,
     ) -> Self {
-        Self::new(
-            LeafCore::new(pages, rows, max_def, values, false),
-            RawLevels::new(max_def, slot_def, nullable, row_bits, rows),
-        )
+        Self {
+            core: LeafCore::new(pages, rows, max_def, values, false),
+            raw: RawLevels::new(max_def, slot_def, nullable, row_bits, rows),
+        }
     }
 
     pub(crate) fn begin_selected(
@@ -1204,7 +1188,7 @@ impl RowAlignedLeaf<RawLevels> {
         selected_rows: usize,
         window_rows: usize,
     ) {
-        let raw = &mut self.sink;
+        let raw = &mut self.raw;
         raw.sel_def.clear();
         if raw.sel_def.capacity() > KEEP_LEVEL_BYTES {
             raw.sel_def.shrink_to(KEEP_LEVEL_BYTES);
@@ -1228,9 +1212,9 @@ impl RowAlignedLeaf<RawLevels> {
 
     pub(crate) fn take_selected(&mut self, n: usize) -> Result<usize> {
         let n = self.core.rows.clamp(n);
-        let prefer_cached = !self.sink.compact_views;
-        let buf_mode = self.sink.buf_mode;
-        let hint = self.sink.sparse_hint;
+        let prefer_cached = !self.raw.compact_views;
+        let buf_mode = self.raw.buf_mode;
+        let hint = self.raw.sparse_hint;
         let mut rows = 0usize;
         while rows < n {
             if !self.core.ensure_loaded_for_nested(hint)? {
@@ -1240,7 +1224,7 @@ impl RowAlignedLeaf<RawLevels> {
             let take = (n - rows).min(avail);
             take_raw_levels_from_open(
                 &mut self.core,
-                &mut self.sink,
+                &mut self.raw,
                 take,
                 prefer_cached,
                 buf_mode,
@@ -1249,7 +1233,7 @@ impl RowAlignedLeaf<RawLevels> {
             self.core.advance_open_page(take)?;
             rows += take;
         }
-        self.sink.finish_selected_step(rows);
+        self.raw.finish_selected_step(rows);
         Ok(rows)
     }
 
@@ -1261,11 +1245,11 @@ impl RowAlignedLeaf<RawLevels> {
         if n == 0 {
             return Ok(0);
         }
-        let max_def = self.sink.max_def;
-        let slot_def = self.sink.slot_def;
-        let buf_mode = self.sink.buf_mode;
-        let prefer_cached = !self.sink.compact_views;
-        let hint = self.sink.sparse_hint;
+        let max_def = self.raw.max_def;
+        let slot_def = self.raw.slot_def;
+        let buf_mode = self.raw.buf_mode;
+        let prefer_cached = !self.raw.compact_views;
+        let hint = self.raw.sparse_hint;
         let start_cursor = self.core.rows.cursor;
         let mut row = 0usize;
         let mut taken_rows = 0usize;
@@ -1278,6 +1262,12 @@ impl RowAlignedLeaf<RawLevels> {
                 let Some(header) = self.core.stream.next_data_page()? else {
                     if self.core.stream.is_sparse() {
                         let rem = n - row;
+                        if mask.any_in(row, rem) {
+                            return Err(ParquetError::general_fmt(format_args!(
+                                "sparse page stream ended at row {} with selected rows remaining",
+                                self.core.rows.cursor
+                            )));
+                        }
                         row += rem;
                         self.core.rows.advance(rem);
                     }
@@ -1291,8 +1281,8 @@ impl RowAlignedLeaf<RawLevels> {
                     self.core.rows.cursor,
                     n - row,
                     true,
-                    false,
-                    |_| true,
+                    true,
+                    |gap_in_win| !mask.any_in(row, gap_in_win),
                 )? {
                     GapOutcome::Aligned(h) => h,
                     GapOutcome::Covered(adv) => {
@@ -1339,7 +1329,7 @@ impl RowAlignedLeaf<RawLevels> {
             if sel_rows == active_len {
                 take_raw_levels_from_open(
                     &mut self.core,
-                    &mut self.sink,
+                    &mut self.raw,
                     active_len,
                     prefer_cached,
                     buf_mode,
@@ -1354,10 +1344,10 @@ impl RowAlignedLeaf<RawLevels> {
                     active_sub,
                     None,
                     (0, slot_def),
-                    &mut self.sink.scratch,
+                    &mut self.raw.scratch,
                     &mut sink,
                 )?;
-                self.sink.record_rows(sel_rows, sel_rows);
+                self.raw.record_rows(sel_rows, sel_rows);
                 self.core.advance_open_page(active_len)?;
             } else if sel_rows >= count_mask_runs(&active_sub).saturating_mul(CLUSTERED_RUN_MIN) {
                 let mut page_pos = 0usize;
@@ -1368,7 +1358,7 @@ impl RowAlignedLeaf<RawLevels> {
                     let run_len = run.end - run.start;
                     take_raw_levels_from_open(
                         &mut self.core,
-                        &mut self.sink,
+                        &mut self.raw,
                         run_len,
                         prefer_cached,
                         buf_mode,
@@ -1381,7 +1371,7 @@ impl RowAlignedLeaf<RawLevels> {
                     self.core.skip_in_loaded_page(active_len - page_pos)?;
                 }
             } else {
-                let raw = &mut self.sink;
+                let raw = &mut self.raw;
                 let (slot, mut sink) = self.core.open_slot_sink(prefer_cached, buf_mode, true);
                 let k = if raw.all_max {
                     slot.levels_mut()
@@ -1437,28 +1427,28 @@ impl RowAlignedLeaf<RawLevels> {
             row += span;
         }
         debug_assert_eq!(self.core.rows.cursor, start_cursor + row as u64);
-        self.sink.finish_selected_step(taken_rows);
+        self.raw.finish_selected_step(taken_rows);
         Ok(row)
     }
 
     #[inline]
     pub(crate) fn selected_bytes(&self) -> u64 {
-        self.sink.retained_bytes
+        self.raw.retained_bytes
     }
 
     pub(crate) fn finish_selected(&mut self) -> Result<(usize, IrColumn)> {
         let retain_cursor = self.core.rows.left > 0;
         self.core
-            .flush_pending_dict(!self.sink.compact_views, retain_cursor)?;
+            .flush_pending_dict(!self.raw.compact_views, retain_cursor)?;
         let values = self
             .core
-            .finish_batch(self.sink.compact_views, self.sink.nullable)?;
-        Ok((self.sink.rows, values))
+            .finish_batch(self.raw.compact_views, self.raw.nullable)?;
+        Ok((self.raw.rows, values))
     }
 
     pub(crate) fn read_nested(&mut self, n: usize) -> Result<(usize, IrColumn)> {
         let n = self.core.rows.clamp(n);
-        let raw = &mut self.sink;
+        let raw = &mut self.raw;
         raw.selected_active = false;
         let prev_len = raw.def.len();
         shrink_level_buf(&mut raw.def, prev_len);
@@ -1479,7 +1469,7 @@ impl RowAlignedLeaf<RawLevels> {
             let take = (n - rows).min(avail);
             take_raw_levels_from_open(
                 &mut self.core,
-                &mut self.sink,
+                &mut self.raw,
                 take,
                 true,
                 BufMode::Auto,
@@ -1490,10 +1480,10 @@ impl RowAlignedLeaf<RawLevels> {
         }
         #[cfg(test)]
         {
-            self.sink.decoded += rows as u64;
+            self.raw.decoded += rows as u64;
         }
         self.core.flush_pending_dict(true, false)?;
-        let values = self.core.finish_batch(false, self.sink.nullable)?;
+        let values = self.core.finish_batch(false, self.raw.nullable)?;
         Ok((rows, values))
     }
 
@@ -1503,7 +1493,7 @@ impl RowAlignedLeaf<RawLevels> {
 
     #[inline]
     pub(crate) fn raw_levels(&self) -> (&[u8], usize, usize) {
-        let raw = &self.sink;
+        let raw = &self.raw;
         let def = if raw.max_def > 0 && !raw.all_max {
             if raw.selected_active {
                 raw.sel_def.as_slice()
@@ -1518,18 +1508,140 @@ impl RowAlignedLeaf<RawLevels> {
 
     #[inline]
     pub(crate) fn bytes(&self, rows: usize) -> u64 {
-        (rows as u64).saturating_mul(self.sink.row_bits).div_ceil(8)
+        (rows as u64).saturating_mul(self.raw.row_bits).div_ceil(8)
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn decoded(&self) -> u64 {
-        self.sink.decoded
+        self.raw.decoded
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn def_buffer(&self) -> (usize, usize) {
-        (self.sink.def.len(), self.sink.def.capacity())
+        (self.raw.def.len(), self.raw.def.capacity())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use bytes::Bytes;
+    use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
+    use par1_format::types::{CompressionCodec, Encoding};
+    use par1_ir::buffer::IrBuf;
+    use par1_ir::schema::IrType;
+
+    use super::*;
+    use crate::value::fixed::{Fixed, Native};
+
+    fn sparse_i32_page(ordinal: u32, first_row: u64, values: &[i32]) -> SparsePage {
+        let mut body = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut buf = Vec::new();
+        encode_data_page_v1_header(
+            &mut buf,
+            &DataPageV1Header {
+                uncompressed_size: body.len(),
+                compressed_size: body.len(),
+                crc: None,
+                num_values: values.len() as u32,
+                encoding: Encoding::PLAIN,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        buf.extend_from_slice(&body);
+        SparsePage {
+            page_ordinal: ordinal,
+            file_offset: u64::from(ordinal) * 64,
+            first_row_index: first_row,
+            row_count: values.len() as u64,
+            bytes: Bytes::from(buf),
+        }
+    }
+
+    fn make_raw_leaf(pages: Vec<SparsePage>, total_rows: u64) -> RawLevelLeaf {
+        let stream = Pages::try_new_sparse(
+            None,
+            VecDeque::from(pages),
+            CompressionCodec::UNCOMPRESSED,
+            1 << 20,
+            false,
+        )
+        .unwrap();
+        let decoder = Box::new(Fixed::new(
+            Native::<i32>::new(),
+            IrType::Int32,
+            IrBuf::into_raw,
+        ));
+        RawLevelLeaf::new_raw(stream, total_rows, 0, 0, false, 32, decoder)
+    }
+
+    #[test]
+    fn sparse_gap_allows_unselected_and_rejects_selected_and_behind() {
+        // Forward gap over unselected rows 2..6 and trailing gap 8..10 succeed.
+        let mut leaf = make_raw_leaf(
+            vec![
+                sparse_i32_page(0, 0, &[10, 20]),
+                sparse_i32_page(2, 6, &[60, 70]),
+            ],
+            10,
+        );
+        let words = [0b1000_0010u64];
+        let mask = MaskSlice::from_words(&words, 10);
+        leaf.begin_selected(false, 2, 10);
+        assert_eq!(leaf.take_selected_mask(mask).unwrap(), 10);
+        let (rows, col) = leaf.finish_selected().unwrap();
+        assert_eq!(rows, 2);
+        assert_eq!(col.as_scalar_slice::<i32>().unwrap(), &[20, 70]);
+
+        // Forward gap overlapping selected row 4 returns an error.
+        let mut leaf = make_raw_leaf(
+            vec![
+                sparse_i32_page(0, 0, &[10, 20]),
+                sparse_i32_page(2, 6, &[60, 70]),
+            ],
+            8,
+        );
+        let bad_words = [0b0101_0001u64];
+        let bad_mask = MaskSlice::from_words(&bad_words, 8);
+        leaf.begin_selected(false, 3, 8);
+        assert!(leaf.take_selected_mask(bad_mask).is_err());
+
+        // Sparse EOF covering selected tail row 5 returns an error.
+        let mut leaf = make_raw_leaf(vec![sparse_i32_page(0, 0, &[10, 20])], 6);
+        let eof_words = [0b0010_0001u64];
+        let eof_mask = MaskSlice::from_words(&eof_words, 6);
+        leaf.begin_selected(false, 2, 6);
+        assert!(leaf.take_selected_mask(eof_mask).is_err());
+
+        // Behind-cursor sparse page returns an error during masked select and skip.
+        let mut leaf = make_raw_leaf(
+            vec![
+                sparse_i32_page(0, 0, &[10, 20, 30, 40]),
+                sparse_i32_page(1, 2, &[99, 100]),
+            ],
+            6,
+        );
+        let all_words = [0b0011_1111u64];
+        let all_mask = MaskSlice::from_words(&all_words, 6);
+        leaf.begin_selected(false, 6, 6);
+        assert!(leaf.take_selected_mask(all_mask).is_err());
+
+        let mut leaf = make_raw_leaf(
+            vec![
+                sparse_i32_page(0, 0, &[10, 20, 30, 40]),
+                sparse_i32_page(1, 2, &[99, 100]),
+            ],
+            6,
+        );
+        assert!(leaf.skip_nested(6).is_err());
     }
 }

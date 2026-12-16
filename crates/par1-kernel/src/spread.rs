@@ -28,7 +28,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::BitChunks;
 use par1_ir::{BitSlice, Offset, Pod};
 
-use crate::buffers::reserve;
+use crate::buffers::{is_erased_aligned, is_erased_width, reserve};
 use crate::compact::SPARSE_WORD;
 
 /// Ensures `mask` carries a verified valid-row count before unchecked dense
@@ -228,7 +228,7 @@ unsafe fn scatter_word_default<T: Copy>(
 /// unaligned, for `validity.valid_count()`. A cached count must match
 /// the bitmap.
 #[inline]
-pub(crate) unsafe fn scatter_dense<T: Copy + Default>(
+pub(crate) unsafe fn scatter_dense<T: Pod + Default>(
     validity: &BitSlice<'_>,
     dst: *mut T,
     src: *const T,
@@ -252,7 +252,7 @@ pub(crate) unsafe fn scatter_dense<T: Copy + Default>(
 /// Whether [`scatter_dense`] spreads values of `T` a vector at a time.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-pub(crate) fn spreads_vectors<T: Copy + Default>() -> bool {
+pub(crate) fn spreads_vectors<T: Pod + Default>() -> bool {
     avx2::applies::<T>()
 }
 
@@ -267,7 +267,9 @@ mod avx2 {
         _mm256_loadu_si256, _mm256_permutevar8x32_epi32, _mm256_storeu_si256,
     };
 
-    use super::{BitSlice, chunks, scatter_word, spread_word_back_scalar, spread_word_back_unit};
+    use super::{
+        BitSlice, Pod, chunks, scatter_word, spread_word_back_scalar, spread_word_back_unit,
+    };
 
     /// For each 8-bit group, byte `j` is the number of set bits below bit `j`:
     /// the dense value of slot `j` if it is valid.
@@ -338,9 +340,10 @@ mod avx2 {
     /// Whether `T` spreads here: AVX2 and POPCNT are available, `T` is of 4
     /// or 8 bytes, and its default is all zero bytes.
     #[inline]
-    pub(super) fn applies<T: Copy + Default>() -> bool {
+    pub(super) fn applies<T: Pod + Default>() -> bool {
         let zero = match size_of::<T>() {
-            // SAFETY: `T` is `Copy` and of 4 (or 8) bytes, read as bytes
+            // SAFETY: `T: Pod` is padding-free with every byte initialized and
+            // matches the byte width of `u32` (or `u64`).
             4 => unsafe { std::mem::transmute_copy::<T, u32>(&T::default()) == 0 },
             8 => unsafe { std::mem::transmute_copy::<T, u64>(&T::default()) == 0 },
             _ => false,
@@ -557,7 +560,7 @@ mod avx2 {
 /// at the valid slots and `T::default()` at the null ones.
 ///
 /// Returns an error unless `dense` has one value per valid slot.
-pub fn spread<T: Copy + Default>(
+pub fn spread<T: Pod + Default>(
     dense: &[T],
     validity: &BitSlice<'_>,
     out: &mut Vec<T>,
@@ -597,9 +600,9 @@ pub fn spread_in_place<T: Pod + Default>(
     // SAFETY: `start <= values.len()`
     let p = unsafe { values.as_mut_ptr().add(start) };
 
-    if crate::dict::gather::is_erased_width::<T>() {
+    if is_erased_width::<T>() {
         let default = T::default();
-        let aligned = crate::dict::gather::is_erased_aligned::<T>();
+        let aligned = is_erased_aligned::<T>();
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = aligned && avx2::applies::<T>();
         #[cfg(not(target_arch = "x86_64"))]
@@ -1568,5 +1571,46 @@ pub(crate) mod tests {
         assert!(spread_bytes_in_place(&mut buf, 4, 2, &mask).is_err());
         assert!(spread_bytes_in_place(&mut buf, 0, 2, &mask).is_err());
         assert_eq!(buf, [1, 2, 3]);
+    }
+
+    #[test]
+    fn spread_preserves_prefix_and_float_bits() {
+        let dense_f32 = [-0.0f32, f32::from_bits(0x7FC0_1234), f32::INFINITY];
+        let mask = BitSlice::try_new(&[0b010_110u8], 0, 6).unwrap();
+        let mut out_f32 = vec![1.5f32];
+        spread(&dense_f32, &mask, &mut out_f32).unwrap();
+        let got_f32: Vec<u32> = out_f32.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(
+            got_f32,
+            [
+                1.5f32.to_bits(),
+                0,
+                0x8000_0000,
+                0x7FC0_1234,
+                0,
+                f32::INFINITY.to_bits(),
+                0,
+            ]
+        );
+
+        let dense_f64 = [-0.0f64, f64::from_bits(0x7FF8_0000_0000_00AB)];
+        let mask64 = BitSlice::try_new(&[0b1001u8], 0, 4).unwrap();
+        let mut out_f64 = vec![-2.0f64];
+        spread(&dense_f64, &mask64, &mut out_f64).unwrap();
+        let got_f64: Vec<u64> = out_f64.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(
+            got_f64,
+            [
+                (-2.0f64).to_bits(),
+                0x8000_0000_0000_0000,
+                0,
+                0,
+                0x7FF8_0000_0000_00AB
+            ]
+        );
+
+        let empty = BitSlice::try_new(&[], 0, 0).unwrap();
+        spread(&[] as &[f64], &empty, &mut out_f64).unwrap();
+        assert_eq!(out_f64.len(), 5);
     }
 }

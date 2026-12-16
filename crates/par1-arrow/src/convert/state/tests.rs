@@ -2,9 +2,10 @@ use arrow_array::types::Int8Type;
 use arrow_array::{DictionaryArray, Int32Array, ListArray, StructArray};
 use arrow_buffer::NullBuffer;
 use par1_ir::buffer::{IrBuf, RawBuf};
+use par1_ir::column::{DictKeys, Dictionary, SharedDict};
 use par1_ir::offset::Offsets;
 use par1_ir::schema::{DictKey, IrField, IrMap, IrType as I};
-use par1_ir::values::{DictKeys, Dictionary, SharedDict, Utf8Views};
+use par1_ir::values::Utf8Views;
 
 use super::*;
 

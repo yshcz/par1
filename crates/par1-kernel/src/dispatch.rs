@@ -308,3 +308,54 @@ macro_rules! dispatch_tiers {
 pub(crate) fn has_avx2() -> bool {
     Avx2Popcnt::detect().is_some()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitops::pext_u64_portable;
+
+    #[test]
+    fn dispatched_pext_u64_matches_bit_by_bit() {
+        struct Pext(u64, u64);
+        impl KernelRunner for Pext {
+            type Output = u64;
+
+            #[inline(always)]
+            fn run<T: CpuToken>(self, token: T) -> u64 {
+                token.pext_u64(self.0, self.1)
+            }
+        }
+
+        let cases = [
+            (0u64, 0u64),
+            (u64::MAX, u64::MAX),
+            (0b10011, 0b10110),
+            (0xAAAA_AAAA_AAAA_AAAA, 0x5555_5555_5555_5555),
+            (0xF0F0_F0F0_F0F0_F0F0, 0xFF00_FF00_FF00_FF00),
+            (0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
+            (0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210),
+        ];
+        for (sel, valid) in cases {
+            let mut expected = 0u64;
+            let mut d = 0u32;
+            for bit in 0..64 {
+                if (valid >> bit) & 1 != 0 {
+                    if (sel >> bit) & 1 != 0 {
+                        expected |= 1u64 << d;
+                    }
+                    d += 1;
+                }
+            }
+            assert_eq!(
+                pext_u64_portable(sel, valid),
+                expected,
+                "portable sel={sel:#x} valid={valid:#x}"
+            );
+            assert_eq!(
+                dispatch_tiers!(Pext(sel, valid); Avx2FastBmi2, Baseline),
+                expected,
+                "dispatched sel={sel:#x} valid={valid:#x}"
+            );
+        }
+    }
+}

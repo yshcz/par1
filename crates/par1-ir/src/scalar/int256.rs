@@ -1,6 +1,14 @@
 use std::cmp::Ordering;
 
-use super::Int256;
+/// A signed 256-bit integer, as a low unsigned and a high signed limb.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Int256 {
+    /// Low 128 bits.
+    pub low: u128,
+    /// High 128 bits.
+    pub high: i128,
+}
 
 impl Ord for Int256 {
     fn cmp(&self, other: &Self) -> Ordering {

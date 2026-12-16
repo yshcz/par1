@@ -7,6 +7,7 @@
 
 mod bind;
 mod bind_float;
+mod bound;
 mod intersect;
 mod target;
 

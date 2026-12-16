@@ -92,6 +92,12 @@ pub use par1_format::types::{
     BrotliLevel, Compression, CompressionCodec, Encoding, GzipLevel, ZstdLevel,
 };
 
+pub(crate) fn invalid(expected: &str) -> ParquetError {
+    ParquetError::invalid_input_fmt(format_args!(
+        "Incompatible column storage: expected {expected}"
+    ))
+}
+
 const _: () = {
     const fn assert_send<T: Send>() {}
     const fn assert_clone<T: Clone>() {}

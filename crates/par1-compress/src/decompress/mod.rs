@@ -324,7 +324,9 @@ impl Decompressor {
         self.check_claim(input, uncompressed_len)?;
         out.try_reserve(uncompressed_len)
             .map_err(|e| reserve_failed(uncompressed_len, &e))?;
-        let (spare, initialized) = out.spare_mut(uncompressed_len);
+        // SAFETY: `decompress_dst` restores any previously initialized prefix
+        // on failure and only writes initialized bytes into `spare`.
+        let (spare, initialized) = unsafe { out.spare_mut(uncompressed_len) };
 
         // SAFETY: `spare_mut` reports how many of the bytes are initialized.
         let mut dst = unsafe { Dst::partly_init(spare, initialized) };

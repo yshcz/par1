@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use par1_ir::buffer::{IrBuf, RawBuf};
+use par1_ir::column::{DictKeys, Dictionary, SharedDict};
 use par1_ir::offset::Offsets;
 use par1_ir::schema::{IrField, IrSchema, IrType};
-use par1_ir::values::{BinaryValues, DictKeys, Dictionary, SharedDict};
+use par1_ir::values::BinaryValues;
 use par1_ir::{IrBatch, IrColumn, Validity};
 use par1_writer::{IrColumnInput, ParquetWriter, shred_column};
 

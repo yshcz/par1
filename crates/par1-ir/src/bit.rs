@@ -529,18 +529,6 @@ impl BitWordSink for Vec<u8> {
     }
 }
 
-impl BitWordSink for crate::bitmap::BitBuilder {
-    #[inline(always)]
-    fn write_word(&mut self, word: u64) {
-        self.append_word(word, 64);
-    }
-
-    #[inline(always)]
-    fn write_tail(&mut self, word: u64, bits: u32) {
-        self.append_word(word, bits as usize);
-    }
-}
-
 impl<S: BitWordSink> BitWordSink for &mut S {
     #[inline(always)]
     fn write_word(&mut self, word: u64) {
@@ -647,9 +635,9 @@ impl<S: BitWordSink> BitWordWriter<S> {
 
     /// Flushes any trailing partial word (`1..64` bits) via
     /// [`BitWordSink::write_tail`] and returns the underlying sink together
-    /// with the verified count of set bits pushed through this writer.
+    /// with the number of set bits pushed through this writer.
     #[inline(always)]
-    pub fn finish_with_count(mut self) -> (S, BitCount) {
+    pub fn finish_with_count(mut self) -> (S, usize) {
         if self.pending > 0 {
             let tail = self.acc & low_bits(self.pending);
             self.ones += tail.count_ones() as usize;
@@ -657,16 +645,18 @@ impl<S: BitWordSink> BitWordWriter<S> {
             self.acc = 0;
             self.pending = 0;
         }
-        (self.sink, BitCount::new_verified(self.ones))
+        (self.sink, self.ones)
     }
 }
 
-/// Borrowed LSB-first bit window backed by packed `u64` words.
+/// Borrowed LSB-first bit window backed by packed `u64` words with a sound
+/// optional cached set-bit count.
 #[derive(Debug, Clone, Copy)]
 pub struct WordMask<'a> {
     words: &'a [u64],
     bit_offset: usize,
     len: usize,
+    count: BitCount,
 }
 
 impl<'a> WordMask<'a> {
@@ -685,6 +675,11 @@ impl<'a> WordMask<'a> {
                 words,
                 bit_offset,
                 len,
+                count: if len == 0 {
+                    BitCount::new_verified(0)
+                } else {
+                    BitCount::unknown()
+                },
             }),
             _ => Err(crate::error::IrError::bit_range(
                 "word_mask",
@@ -693,6 +688,40 @@ impl<'a> WordMask<'a> {
                 total_bits,
             )),
         }
+    }
+
+    /// Attaches a caller-verified count of set (`1`) bits for this window
+    /// without recounting in release builds.
+    ///
+    /// # Safety
+    ///
+    /// `valid` must equal the exact number of set (`1`) bits in this window
+    /// (`self.count_range(0, self.len())`).
+    #[inline]
+    #[must_use]
+    pub unsafe fn with_valid_unchecked(self, valid: usize) -> Self {
+        debug_assert_eq!(valid, self.count_range(0, self.len));
+        Self {
+            count: BitCount::new_verified(valid),
+            ..self
+        }
+    }
+
+    /// Returns the verified set-bit count if already cached.
+    #[inline(always)]
+    #[must_use]
+    pub const fn known_valid_count(&self) -> Option<usize> {
+        self.count.verified()
+    }
+
+    /// Returns the exact number of set (`1`) bits in this window, reading the
+    /// cached count when verified or scanning the window otherwise.
+    #[inline(always)]
+    #[must_use]
+    pub fn valid_count(&self) -> usize {
+        self.count
+            .verified()
+            .unwrap_or_else(|| self.count_range(0, self.len))
     }
 
     /// Backing `u64` word slice.
@@ -735,6 +764,13 @@ impl<'a> WordMask<'a> {
                 words: self.words,
                 bit_offset: self.bit_offset + start,
                 len,
+                count: if len == 0 {
+                    BitCount::new_verified(0)
+                } else if start == 0 && len == self.len {
+                    self.count
+                } else {
+                    BitCount::unknown()
+                },
             }),
             _ => Err(crate::error::IrError::window(start, len, self.len)),
         }
@@ -1479,8 +1515,11 @@ mod tests {
                 byte_writer.push_bits(word, take as u32);
                 pos += take;
             }
-            slice_writer.finish();
-            byte_writer.finish();
+            let (_, slice_ones) = slice_writer.finish_with_count();
+            let (_, byte_ones) = byte_writer.finish_with_count();
+            let expected_ones = bits.iter().filter(|&&b| b).count();
+            assert_eq!(slice_ones, expected_ones);
+            assert_eq!(byte_ones, expected_ones);
             assert_eq!(byte_out.len(), total_len.div_ceil(8));
             for (i, &want) in bits.iter().enumerate() {
                 assert_eq!((slice_out[i / 64] >> (i % 64)) & 1 != 0, want);
@@ -1518,11 +1557,24 @@ mod tests {
                 assert_eq!(got, want, "offset={offset} len={len}");
                 let ones = want.iter().filter(|&&b| b).count();
                 assert_eq!(mask.count_ones(), ones);
+                assert_eq!(mask.known_valid_count(), (len == 0).then_some(0));
+                assert_eq!(mask.valid_count(), ones);
+                // SAFETY: `ones` equals the exact set-bit count for `offset..offset + len`.
+                let counted = unsafe { mask.with_valid_unchecked(ones) };
+                assert_eq!(counted.known_valid_count(), Some(ones));
+                assert_eq!(counted.valid_count(), ones);
+                assert_eq!(
+                    counted.slice(0, len).unwrap().known_valid_count(),
+                    Some(ones)
+                );
+                assert_eq!(counted.slice(len, 0).unwrap().known_valid_count(), Some(0));
                 assert_eq!(mask.any_in(0, len), ones > 0);
                 if len >= 2 {
-                    let sub = mask.slice(1, len - 2).unwrap();
+                    let sub = counted.slice(1, len - 2).unwrap();
+                    assert_eq!(sub.known_valid_count(), (len == 2).then_some(0));
                     let sub_ones = want[1..len - 1].iter().filter(|&&b| b).count();
                     assert_eq!(sub.count_ones(), sub_ones);
+                    assert_eq!(sub.valid_count(), sub_ones);
                     assert_eq!(mask.any_in(1, len - 2), sub_ones > 0);
                 }
             }

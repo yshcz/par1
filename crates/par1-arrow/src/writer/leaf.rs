@@ -9,7 +9,7 @@ use par1_writer::levels::Levels;
 use par1_writer::{ShredMode, WriteLeaf, shred_column_with_mode};
 
 use super::input::{ArrayInput, check_no_encoded_nested, incompatible, types_compatible};
-use crate::arrow_to_ir::write_field_from_arrow;
+use crate::schema::arrow_to_ir::write_field_from_arrow;
 use crate::schema::depth::check_depth;
 
 #[derive(Debug, Clone)]

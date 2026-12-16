@@ -1521,7 +1521,14 @@ impl BloomFilterLoader {
         let mut awaiting = HashMap::new();
 
         for (row_group, column) in targets {
-            let chunk = parquet.row_group(row_group).column(column);
+            let rg = parquet.row_group(row_group);
+            let Some(chunk) = rg.get_column(column) else {
+                return Err(ParquetError::general_fmt(format_args!(
+                    "Row group {row_group} has {} column chunks, the schema {} leaves",
+                    rg.num_columns(),
+                    metadata.parquet_schema().num_columns()
+                )));
+            };
             let Some(raw_offset) = chunk.bloom_filter_offset() else {
                 continue;
             };
@@ -1701,5 +1708,43 @@ impl BloomFilterLoader {
             }
         }
         Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use par1_format::errors::ParquetErrorKind;
+    use par1_format::metadata::{
+        ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData,
+    };
+    use par1_format::schema::{GroupType, PrimitiveType};
+    use par1_format::types::{PhysicalType, Repetition};
+
+    use super::*;
+
+    #[test]
+    fn bloom_filter_loader_rejects_truncated_row_group_column_chunk() {
+        let c0 = PrimitiveType::builder("a", PhysicalType::INT32)
+            .with_repetition(Repetition::REQUIRED)
+            .build()
+            .unwrap()
+            .into();
+        let c1 = PrimitiveType::builder("b", PhysicalType::INT32)
+            .with_repetition(Repetition::REQUIRED)
+            .build()
+            .unwrap()
+            .into();
+        let root = GroupType::builder("root")
+            .with_fields(vec![c0, c1])
+            .build()
+            .unwrap();
+        let schema = Arc::new(SchemaDescriptor::new(root));
+        let file = FileMetaData::new(2, 1, None, None, schema, None);
+        let rg = RowGroupMetaData::from_columns([ColumnChunkMetaData::default()]);
+        let parquet = Arc::new(ParquetMetaData::new(file, Arc::from(vec![rg])));
+        let metadata = PreparedMetadata::try_new(parquet, 100, SchemaOptions::default()).unwrap();
+
+        let err = BloomFilterLoader::new(&metadata, &[(0, 1)]).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::General(_)));
     }
 }

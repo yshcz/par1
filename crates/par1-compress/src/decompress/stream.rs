@@ -341,7 +341,11 @@ impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
 
         #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
         {
-            let dst = self.buf.range_uninit_mut(self.prefix_len, self.values_len);
+            // SAFETY: `prepare_with_prefix` reserved `prefix_len + values_len`;
+            // when `self.wholly_init` is true every byte in `dst` is already
+            // initialized, and otherwise `into_parts` clears the high-water
+            // mark on failure.
+            let dst = unsafe { self.buf.range_uninit_mut(self.prefix_len, self.values_len) };
             let result: std::result::Result<(usize, usize, bool), String> =
                 match (&mut self.decompressor.inner, kind) {
                     #[cfg(feature = "snap")]

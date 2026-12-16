@@ -21,7 +21,7 @@ use par1_ir::bitmap::BitBuilder;
 use par1_ir::schema::IrType;
 
 use super::header::{GapOutcome, is_plain, no_row_read};
-use super::row_aligned::{DefSink, RowAlignedLeaf, SkipMode, read_page_on};
+use super::row_aligned::{CLUSTERED_RUN_MIN, DefSink, RowAlignedLeaf, SkipMode, read_page_on};
 use super::slot::{LevelsPage, PageSlot, PageStage, ParsedPage};
 use super::sparse_dict::SparseDictHint;
 use crate::col_ops::compact::compact_column_view;
@@ -29,11 +29,6 @@ use crate::selection::{MaskSlice, MaskSliceRuns, SelectionView, WindowSelection}
 use crate::value::bytes::{page_supply, select_plain_views_direct_pack_from};
 use crate::value::extent::{ExtentMask, PageExtent};
 use crate::value::{Batch, BufMode, DynValueDecoder, MAX_RESERVE, MaskedStep, PageCtl, SelectCtl};
-
-/// Minimum average selected run length before switching from masked value
-/// decoding to per-run skip-and-decode across both flat and non-repeated nested
-/// leaves (matches flat benchmark tuning).
-pub(super) const CLUSTERED_RUN_MIN: usize = 32;
 
 /// Decodes selected runs (`avg_run >= 32`) directly against a materialized
 /// [`PageSlot`]. Returns `(consumed_in_page, short_read)`.

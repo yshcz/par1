@@ -436,12 +436,27 @@ impl ByteDictionary {
         keys.resize(base + n, 0);
         let mut prev = Prev::default();
         let mut last = 0;
-        for (b, out) in keys[base..].chunks_mut(BLOCK).enumerate() {
-            let spans = spans.sub(b * BLOCK, b * BLOCK + out.len());
-            self.ensure_capacity(out.len())?;
-            let data_len = spans.data_len();
-            let bytes = data_len + 4 * out.len();
-            self.ensure_page(bytes)?;
+        let mut offset = 0usize;
+        while offset < n {
+            let chunk_len = (n - offset).min(BLOCK);
+            let spans = spans.sub(offset, offset + chunk_len);
+            if let Err(e) = self.ensure_capacity(chunk_len) {
+                keys.truncate(base);
+                return Err(e);
+            }
+            let Some(data_len) = spans.try_data_len() else {
+                keys.truncate(base);
+                return Err(ParquetError::general("dictionary page larger than 4 GiB"));
+            };
+            let Some(bytes) = data_len.checked_add(4 * chunk_len) else {
+                keys.truncate(base);
+                return Err(ParquetError::general("dictionary page larger than 4 GiB"));
+            };
+            if let Err(e) = self.ensure_page(bytes) {
+                keys.truncate(base);
+                return Err(e);
+            }
+            let out = &mut keys[base + offset..base + offset + chunk_len];
             self.page.reserve(bytes);
             let runs = looks_like_runs(spans, data);
 
@@ -496,6 +511,7 @@ impl ByteDictionary {
             }
 
             last = out[out.len() - 1];
+            offset += chunk_len;
         }
 
         Ok(())
@@ -1090,7 +1106,12 @@ impl ByteDictionary {
 
     /// Page offsets are stored in 32 bits.
     fn ensure_page(&self, additional: usize) -> Result<()> {
-        if self.page.len() + additional > u32::MAX as usize {
+        if self
+            .page
+            .len()
+            .checked_add(additional)
+            .is_none_or(|total| total > u32::MAX as usize)
+        {
             return Err(ParquetError::general("dictionary page larger than 4 GiB"));
         }
 
@@ -2596,5 +2617,57 @@ mod tests {
         );
         assert!(dict.intern_offsets::<i32>(&[], &[], &mut keys).is_ok());
         assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn intern_spans_truncates_keys_on_error() {
+        #[derive(Clone, Copy)]
+        struct OverflowSpans {
+            start: usize,
+            end: usize,
+        }
+        impl super::Spans for OverflowSpans {
+            fn count(&self) -> usize {
+                self.end - self.start
+            }
+            fn span(&self, _i: usize) -> (usize, usize) {
+                (0, 0)
+            }
+            fn sub(&self, start: usize, end: usize) -> Self {
+                Self {
+                    start: self.start + start,
+                    end: self.start + end,
+                }
+            }
+            fn iter(&self) -> impl Iterator<Item = (usize, usize)> {
+                std::iter::repeat_n((0, 0), self.count())
+            }
+            fn data_len(&self) -> usize {
+                if self.start == 0 {
+                    0
+                } else {
+                    u32::MAX as usize
+                }
+            }
+            fn start_bound(&self) -> usize {
+                0
+            }
+        }
+
+        let data = b"0123456789abcdef";
+        let mut dict = ByteDictionary::new();
+        let mut keys = vec![42u32, 99];
+        assert!(
+            dict.intern_spans(OverflowSpans { start: 1, end: 5 }, data, &mut keys)
+                .is_err()
+        );
+        assert_eq!(keys, [42, 99]);
+
+        let multi_block = OverflowSpans {
+            start: 0,
+            end: super::BLOCK + 1,
+        };
+        assert!(dict.intern_spans(multi_block, data, &mut keys).is_err());
+        assert_eq!(keys, [42, 99]);
     }
 }

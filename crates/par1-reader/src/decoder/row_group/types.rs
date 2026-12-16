@@ -12,8 +12,8 @@ use par1_ir::schema::{IrSchema, IrType};
 use par1_ir::{IrBatch, IrColumn};
 
 use super::super::adaptive::{AdaptiveFeedback, ColdFilterKey, FilterFeedback, cold_filter_keys};
+use super::super::metrics::{DecodeMetrics, FilterMetrics};
 use super::super::ranges::pages_for_row_range;
-use super::super::{DecodeMetrics, FilterMetrics};
 use crate::filter::FilterOrder;
 use crate::filter::compile::{FilterPlan, FilterProg};
 use crate::leaf::FlatLeafDecoder;
@@ -675,9 +675,9 @@ impl Resident {
 
 /// Missing leaf range emitted internally by on-demand stepping.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct LeafDemand {
-    pub(super) usage: ColumnUsage,
-    pub(super) rows: Range<usize>,
+pub(in crate::decoder) struct LeafDemand {
+    pub(in crate::decoder) usage: ColumnUsage,
+    pub(in crate::decoder) rows: Range<usize>,
 }
 
 /// Outcome of one demand-driven step of [`RowGroupStepper`](super::RowGroupStepper).
@@ -946,7 +946,6 @@ pub(crate) struct RowGroupInit {
     pub(crate) window_rows: usize,
     pub(crate) options: ChunkOptions,
     pub(crate) filters: Option<FilterRuntime>,
-    pub(crate) budget: RowBudget,
     /// Validated `OffsetIndex`es of active indexed leaves so window extraction
     /// stops before any skipped run that omits a sparse page.
     pub(crate) leaf_page_indexes: Vec<ValidatedOffsetIndex>,

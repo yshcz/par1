@@ -1478,3 +1478,87 @@ fn under_aligned_erased_buffers_match_reference() {
         nanoseconds: (i as i64) * 1000,
     });
 }
+
+#[test]
+fn select_dict_dense_mask_and_views_mask_match_reference() {
+    let dict = [11i32, 22, 33, 44];
+    let keys: Vec<u32> = (0..140)
+        .map(|i| {
+            if (20..60).contains(&i) {
+                2
+            } else {
+                (i % 4) as u32
+            }
+        })
+        .collect();
+    let mut stream = Vec::new();
+    encode_hybrid(&keys, 2, &mut stream).unwrap();
+    let mask_words = [0x0F0F_0011_AAAA_5555u64, 0xFFFF_0000_1234_5678, 0x00FF];
+    let offset = 3usize;
+    let expected = reference_select(&keys, &dict, &mask_words, offset, keys.len());
+    let uncounted = WordMask::try_new(&mask_words, offset, keys.len()).unwrap();
+    // SAFETY: `expected.len()` equals the set-bit count of `uncounted`.
+    let counted = unsafe { uncounted.with_valid_unchecked(expected.len()) };
+    assert_eq!(counted.known_valid_count(), Some(expected.len()));
+
+    for mask in [uncounted, counted] {
+        let mut dec = HybridDecoder::new(&stream, 2).unwrap();
+        let mut out = vec![-1i32];
+        let written = select_dict_dense_mask(&mut dec, &dict, mask, &mut out).unwrap();
+        assert_eq!(written, expected.len());
+        assert_eq!(out[0], -1);
+        assert_eq!(&out[1..], expected);
+    }
+
+    let empty = WordMask::try_new(&mask_words, offset, 0).unwrap();
+    let mut dec = HybridDecoder::new(&stream, 2).unwrap();
+    let mut out = vec![9i32];
+    assert_eq!(
+        select_dict_dense_mask(&mut dec, &dict, empty, &mut out).unwrap(),
+        0
+    );
+    assert_eq!(out, [9]);
+
+    let zeros = [0u64; 3];
+    let zero_mask = WordMask::try_new(&zeros, 0, keys.len()).unwrap();
+    let mut dec = HybridDecoder::new(&stream, 2).unwrap();
+    assert_eq!(
+        select_dict_dense_mask(&mut dec, &dict, zero_mask, &mut out).unwrap(),
+        0
+    );
+    assert_eq!(out, [9]);
+
+    // Selected out-of-range key leaves `out` unchanged.
+    let mut dec = HybridDecoder::new(&stream, 2).unwrap();
+    assert!(select_dict_dense_mask(&mut dec, &dict[..3], counted, &mut out).is_err());
+    assert_eq!(out, [9]);
+
+    let raw_views = [
+        b"short".to_vec(),
+        b"entry_longer_than_twelve_bytes_a".to_vec(),
+        b"".to_vec(),
+        b"entry_longer_than_twelve_bytes_b".to_vec(),
+    ];
+    let view_dict = offset_dict(&raw_views, 0).to_views().unwrap();
+    let shift = 3u32;
+    let expected_views: Vec<u128> =
+        reference_select(&keys, view_dict.views(), &mask_words, offset, keys.len())
+            .into_iter()
+            .map(|v| {
+                if v as u32 > 12 {
+                    v + (u128::from(shift) << 64)
+                } else {
+                    v
+                }
+            })
+            .collect();
+    for mask in [uncounted, counted] {
+        let mut dec = HybridDecoder::new(&stream, 2).unwrap();
+        let mut views = vec![5u128];
+        let written =
+            select_dict_views_dense_mask(&mut dec, &view_dict, shift, mask, &mut views).unwrap();
+        assert_eq!(written, expected_views.len());
+        assert_eq!(views[0], 5);
+        assert_eq!(&views[1..], expected_views);
+    }
+}

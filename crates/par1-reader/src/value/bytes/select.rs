@@ -22,7 +22,6 @@ use super::plain_source::{
     plain_eof_value, try_read_frame,
 };
 use super::utf8_run::StagedUtf8;
-use super::views::Views;
 use crate::selection::MaskSlice;
 use crate::value::{Batch, ByteValues, DictEmit, nth_set_in_mask};
 
@@ -417,15 +416,39 @@ pub(super) fn select_plain_bytes(
     })
 }
 
-struct DirectPackSink<'a> {
+/// Output operations required by the run-driven `DirectPack` selective byte
+/// scanner, implemented by `Views` so `select` stays strictly below `views`.
+pub(crate) trait DirectPackTarget {
+    fn is_utf8(&self) -> bool;
+    fn packed_len(&self) -> usize;
+    fn flush_packed_utf8(&self, mark: &mut usize) -> Result<()>;
+    fn decode_plain_direct_pack_slice(
+        &mut self,
+        input: &[u8],
+        n: usize,
+        est: usize,
+    ) -> Result<usize>;
+    fn push_direct_pack_isolated(
+        &mut self,
+        slice: &[u8],
+        est: usize,
+        need_utf8: bool,
+        packed_mark: &mut usize,
+        staged_inline: &mut StagedUtf8,
+    ) -> Result<()>;
+    fn push_null_views(&mut self, n: usize) -> Result<()>;
+    fn push_null_view(&mut self) -> Result<()>;
+}
+
+struct DirectPackSink<'a, V: ?Sized> {
     validate_utf8: bool,
-    views: &'a mut Views,
+    views: &'a mut V,
     est: usize,
     packed_mark: &'a mut usize,
     staged_inline: &'a mut StagedUtf8,
 }
 
-impl PlainValueSink for DirectPackSink<'_> {
+impl<V: DirectPackTarget + ?Sized> PlainValueSink for DirectPackSink<'_, V> {
     #[inline]
     fn emit_valid_run<S: PlainSource>(
         &mut self,
@@ -494,7 +517,7 @@ impl PlainValueSink for DirectPackSink<'_> {
     }
 }
 
-impl PlainSelectSink for DirectPackSink<'_> {
+impl<V: DirectPackTarget + ?Sized> PlainSelectSink for DirectPackSink<'_, V> {
     #[inline]
     fn emit_null_run(&mut self, count: usize) -> Result<Option<usize>> {
         self.views.push_null_views(count)?;
@@ -509,10 +532,10 @@ impl PlainSelectSink for DirectPackSink<'_> {
 }
 
 #[inline]
-fn run_direct_pack(
-    views: &mut Views,
+fn run_direct_pack<V: DirectPackTarget + ?Sized>(
+    views: &mut V,
     est: usize,
-    run: impl FnOnce(&mut DirectPackSink<'_>) -> Result<usize>,
+    run: impl FnOnce(&mut DirectPackSink<'_, V>) -> Result<usize>,
 ) -> Result<usize> {
     let validate_utf8 = views.is_utf8();
     let mut packed_mark = views.packed_len();
@@ -541,7 +564,7 @@ fn run_direct_pack(
     clippy::too_many_arguments,
     reason = "run-driven DirectPack PLAIN selective decode reusing caller state"
 )]
-pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource>(
+pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource, V: DirectPackTarget + ?Sized>(
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
     source: &mut S,
@@ -549,7 +572,7 @@ pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource>(
     sel: &MaskSlice<'_>,
     scratch: &mut BitBuilder,
     batch: &mut Batch,
-    views: &mut Views,
+    views: &mut V,
     est: usize,
 ) -> Result<usize> {
     run_direct_pack(views, est, |sink| {
@@ -562,11 +585,11 @@ pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource>(
 /// Value-space `DirectPack` selective decoder over a materialized `PLAIN` page
 /// slice, returning the number of decoded selected values.
 #[inline]
-pub(super) fn select_plain_views_direct_pack_values(
+pub(super) fn select_plain_views_direct_pack_values<V: DirectPackTarget + ?Sized>(
     data: &[u8],
     pos: &mut usize,
     vals: &MaskSlice<'_>,
-    views: &mut Views,
+    views: &mut V,
     est: usize,
 ) -> Result<usize> {
     let mut source = SliceSource::new(data);

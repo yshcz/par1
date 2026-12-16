@@ -508,3 +508,38 @@ fn async_writer_futures_are_send() {
     let f = w.finish_into_inner();
     assert_send(&f);
 }
+
+#[test]
+fn decide_split_caps_take_when_average_row_size_is_zero() {
+    use super::{EncoderState, SplitDecision};
+
+    let make_state = |buffered_rows, max_row_group_bytes| EncoderState {
+        schema: sample_schema(),
+        options: WriteOptions::new(),
+        encoders: None,
+        buffered_rows,
+        max_row_group_rows: None,
+        max_row_group_bytes: Some(max_row_group_bytes),
+    };
+
+    assert!(matches!(
+        make_state(4, 100).decide_split(10_000),
+        SplitDecision::Take(4)
+    ));
+    assert!(matches!(
+        make_state(50, 10).decide_split(10_000),
+        SplitDecision::Take(10)
+    ));
+    assert!(matches!(
+        make_state(50, 1).decide_split(10_000),
+        SplitDecision::Take(1)
+    ));
+    assert!(matches!(
+        make_state(4, 100).decide_split(2),
+        SplitDecision::Take(2)
+    ));
+    assert!(matches!(
+        make_state(4, 0).decide_split(10),
+        SplitDecision::FlushFirst
+    ));
+}

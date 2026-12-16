@@ -1,11 +1,11 @@
 use crate::bit::bytes_for_bits;
 use crate::buffer::RawBuf;
-use crate::column::IrColumn;
+use crate::column::{Dictionary, IrColumn, SharedDict};
 use crate::error::{IrError, Result};
 use crate::offset::{ListViewRanges, Offsets, alloc_zero_typed};
 use crate::schema::{DictKey, IrType, MAX_TYPE_DEPTH, fixed_layout_of};
 use crate::validity::Validity;
-use crate::values::{BinaryValues, BinaryViews, Dictionary, SharedDict, Utf8Values, Utf8Views};
+use crate::values::{BinaryValues, BinaryViews, Utf8Values, Utf8Views};
 
 fn alloc_zero_raw(bytes: usize) -> Result<RawBuf> {
     let mut vec = Vec::new();

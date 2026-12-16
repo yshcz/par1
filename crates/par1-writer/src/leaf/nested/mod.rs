@@ -26,8 +26,8 @@ use super::{
     LeafSink, ShredError, WriteLeaf, build_validity, check_flat, normalize_window, projected,
     required_null_message, typed_slice, value_row,
 };
-use crate::column::input::invalid;
 use crate::input::{ColumnInput, InputKind};
+use crate::invalid;
 
 /// Entries at this node in wire order; `REACHED` consumes the next physical slot.
 const REACHED: u8 = u8::MAX;

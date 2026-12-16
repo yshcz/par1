@@ -14,8 +14,7 @@ use par1_ir::schema::{IntervalUnit, IrType, decimal_length_from_precision};
 use par1_kernel::plain::encode_mapped;
 use par1_kernel::validity::valid_runs;
 
-use super::super::input::{Borrowed, borrow_raw};
-use crate::column::known_mask_window;
+use super::super::input::{Borrowed, borrow_raw, known_mask_window};
 use crate::leaf::FlatValuesView;
 
 /// Appends the `valid` non-null values of `array[offset..offset + len]` to

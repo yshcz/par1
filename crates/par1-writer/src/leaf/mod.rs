@@ -15,8 +15,8 @@ use par1_ir::schema::DictKey;
 use par1_ir::schema::{IrField, IrSchema, IrType};
 use par1_ir::{BitSlice, IrBatch, Validity};
 
-use crate::column::input::invalid;
 use crate::input::{ColumnInput, InputKind, RunEndWidth};
+use crate::invalid;
 pub use payload::{FlatLeafValues, LeafPayload, WriteLeaf};
 pub(crate) use payload::{FlatValuesView, KeyedLeafView, LeafColumnData};
 

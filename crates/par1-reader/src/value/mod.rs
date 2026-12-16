@@ -22,7 +22,7 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
-use par1_ir::bit::BitChunks;
+use par1_ir::bit::{BitChunks, WordMask};
 use par1_ir::buffer::ColumnPool;
 use par1_ir::{BitBuilder, BitSlice, IrColumn, RawBuf, Validity};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
@@ -247,6 +247,10 @@ impl LazyValidity {
         }
     }
 
+    /// Appends the first `rows` packed validity bits of `src`.
+    ///
+    /// Callers must pass the exact number of set bits in `src[0..rows]` as
+    /// `valid`.
     #[inline]
     pub(crate) fn append_packed(
         &mut self,
@@ -256,8 +260,19 @@ impl LazyValidity {
         capacity_hint: usize,
     ) {
         if rows == 0 {
+            assert_eq!(valid, 0, "valid count ({valid}) exceeds empty row slice");
             return;
         }
+        assert!(
+            valid <= rows,
+            "valid count ({valid}) exceeds appended row count ({rows})"
+        );
+        assert!(
+            rows.div_ceil(8) <= src.len(),
+            "packed validity slice of {} bytes is shorter than {rows} bits",
+            src.len()
+        );
+        debug_assert_eq!(valid, BitChunks::new(src, 0, rows).count_ones());
         if valid == rows {
             self.push_valid_n(rows);
             return;
@@ -317,6 +332,8 @@ impl LazyValidity {
 /// batch.
 #[derive(Default)]
 pub(crate) struct PendingSparseDict {
+    /// Non-null dictionary keys staged in slot order; `keys.len()` must match
+    /// the exact number of valid slots recorded in `validity` when flushed.
     pub(crate) keys: Vec<u32>,
     validity: LazyValidity,
 }
@@ -365,6 +382,13 @@ impl PendingSparseDict {
             return Ok(());
         }
         if self.keys.is_empty() {
+            debug_assert_eq!(
+                self.validity
+                    .mixed_bytes()
+                    .map_or(slots, |bytes| BitChunks::new(bytes, 0, slots).count_ones()),
+                0,
+                "PendingSparseDict flushed empty keys with valid slots recorded"
+            );
             family.nulls(slots)?;
             batch.null(slots);
         } else {
@@ -377,6 +401,25 @@ impl PendingSparseDict {
                 }
             };
             let slots_val = self.validity.mixed_bytes();
+            match slots_val {
+                None => assert_eq!(
+                    self.keys.len(),
+                    slots,
+                    "PendingSparseDict key count ({}) disagrees with all-valid slot count ({slots})",
+                    self.keys.len()
+                ),
+                Some(bytes) => {
+                    assert!(
+                        self.keys.len() <= slots,
+                        "PendingSparseDict key count ({}) exceeds slot count ({slots})",
+                        self.keys.len()
+                    );
+                    debug_assert_eq!(
+                        self.keys.len(),
+                        BitChunks::new(bytes, 0, slots).count_ones()
+                    );
+                }
+            }
             assert!(
                 family.supports_sparse_dict(),
                 "PendingSparseDict flushed against decoder without sparse dict support"
@@ -1179,9 +1222,22 @@ impl Slots<'_> {
     /// The validity of the first `rows` slots.
     pub(crate) fn validity(&self, rows: usize) -> Result<BitSlice<'_>> {
         if rows >= self.len {
-            // SAFETY: every internal constructor of `Slots` populates `valid`
-            // from the exact level-decoder count, `project_mask` output, or
-            // materialized key count matching the set bits in `bits[0..len]`.
+            assert!(
+                self.valid <= self.len,
+                "Slots valid count ({}) exceeds slot length ({})",
+                self.valid,
+                self.len
+            );
+            if self.len.div_ceil(8) <= self.bits.len() {
+                debug_assert_eq!(
+                    self.valid,
+                    BitChunks::new(self.bits, 0, self.len).count_ones()
+                );
+            }
+            // SAFETY: `self.valid <= self.len` is asserted above, and every
+            // internal constructor populates `valid` from the exact level
+            // count, mask projection count, or materialized key count matching
+            // the set bits in `bits[0..len]` (checked via `debug_assert_eq!`).
             Ok(unsafe { BitSlice::with_valid_unchecked(self.bits, 0, self.len, self.valid)? })
         } else {
             Ok(BitSlice::try_new(self.bits, 0, rows)?)
@@ -1252,7 +1308,8 @@ impl Batch {
         self.validity.append_word(word, width, self.capacity);
     }
 
-    /// Appends the first `rows` bits of `bits`, of which `valid` are set.
+    /// Appends the first `rows` packed bits of `bits`, where `valid` must equal
+    /// the exact number of set bits in `bits[0..rows]`.
     pub(crate) fn bits(&mut self, bits: &[u8], rows: usize, valid: usize) {
         self.validity
             .append_packed(bits, rows, valid, self.capacity);
@@ -2273,21 +2330,14 @@ pub(crate) enum DictEmit {
 
 /// Value-space dictionary selection helper for decoders that gather fixed-width
 /// or view values directly through a `par1_kernel` dense selector
-/// (`select_dict_dense_counted` / `select_dict_views_dense_counted`) without
+/// (`select_dict_dense_mask` / `select_dict_views_dense_mask`) without
 /// stopping early. Skips leading and trailing unselected value spans using
 /// cached [`MaskSlice::selected_bounds`].
 pub(super) fn select_dict_dense_runs<T: Copy + Default>(
     vals: &MaskSlice<'_>,
     indices: &mut HybridDecoder<'_>,
     out: &mut Vec<T>,
-    mut select_dense: impl FnMut(
-        &mut HybridDecoder<'_>,
-        &[u64],
-        usize,
-        usize,
-        Option<usize>,
-        &mut Vec<T>,
-    ) -> Result<usize>,
+    mut select_dense: impl FnMut(&mut HybridDecoder<'_>, WordMask<'_>, &mut Vec<T>) -> Result<usize>,
 ) -> Result<usize> {
     let total = vals.len();
     let selected = vals.selected();
@@ -2300,14 +2350,11 @@ pub(super) fn select_dict_dense_runs<T: Copy + Default>(
     if bounds.start > 0 {
         indices.skip(bounds.start)?;
     }
-    let emitted = select_dense(
-        indices,
-        vals.words(),
-        vals.bit_offset() + bounds.start,
-        bounds.len(),
-        Some(selected),
-        out,
-    )?;
+    let mask = WordMask::try_new(vals.words(), vals.bit_offset() + bounds.start, bounds.len())?;
+    // SAFETY: `MaskSlice::selected_bounds` encloses every set bit of `vals`, so
+    // the sub-window `bounds.start..bounds.end` has exact popcount `selected`.
+    let mask = unsafe { mask.with_valid_unchecked(selected) };
+    let emitted = select_dense(indices, mask, out)?;
     debug_assert_eq!(emitted, selected);
     let tail = total - bounds.end;
     if tail > 0 {
@@ -2495,53 +2542,5 @@ mod tests {
         assert_eq!(rows_for(&wide, 320, 0), 162);
         assert_eq!(rows_for(&wide, 320, 1), 264);
         assert_eq!(rows_for(&wide, 320, 2), 320);
-    }
-
-    #[test]
-    fn compress_selected_to_dense_matches_bit_by_bit() {
-        use par1_kernel::bitops::pext_u64_portable;
-        use par1_kernel::dispatch::{CpuToken, KernelRunner};
-        use par1_kernel::dispatch_tiers;
-
-        struct Pext(u64, u64);
-        impl KernelRunner for Pext {
-            type Output = u64;
-            #[inline(always)]
-            fn run<T: CpuToken>(self, token: T) -> u64 {
-                token.pext_u64(self.0, self.1)
-            }
-        }
-
-        let cases = [
-            (0u64, 0u64),
-            (u64::MAX, u64::MAX),
-            (0b10011, 0b10110),
-            (0xAAAA_AAAA_AAAA_AAAA, 0x5555_5555_5555_5555),
-            (0xF0F0_F0F0_F0F0_F0F0, 0xFF00_FF00_FF00_FF00),
-            (0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
-            (0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210),
-        ];
-        for (sel, valid) in cases {
-            let mut expected = 0u64;
-            let mut d = 0u32;
-            for bit in 0..64 {
-                if (valid >> bit) & 1 != 0 {
-                    if (sel >> bit) & 1 != 0 {
-                        expected |= 1u64 << d;
-                    }
-                    d += 1;
-                }
-            }
-            assert_eq!(
-                pext_u64_portable(sel, valid),
-                expected,
-                "portable sel={sel:#x} valid={valid:#x}"
-            );
-            assert_eq!(
-                dispatch_tiers!(Pext(sel, valid); Avx2FastBmi2, Baseline),
-                expected,
-                "dispatched sel={sel:#x} valid={valid:#x}"
-            );
-        }
     }
 }

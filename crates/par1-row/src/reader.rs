@@ -6,7 +6,7 @@ use std::fs::File;
 use std::path::Path;
 
 use bytes::Bytes;
-use par1_format::errors::Result;
+use par1_format::errors::{ParquetErrorKind, Result};
 use par1_reader::{
     AsyncParquetReader, AsyncReadAt, DecodeMetrics, OpenOptions, ParquetReader, PreparedMetadata,
     Projection, ReadAt, ReadOptions,
@@ -28,7 +28,8 @@ pub fn resolve_projection<T: ParquetSchema>(metadata: &PreparedMetadata) -> Resu
         };
         match mapping.resolve_projection(&sub) {
             Ok(found) => leaves.extend(found),
-            Err(_) if spec.has_default => {}
+            Err(err)
+                if spec.has_default && matches!(err.kind(), ParquetErrorKind::InvalidInput(_)) => {}
             Err(err) => return Err(err),
         }
     }

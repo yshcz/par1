@@ -37,6 +37,7 @@ pub mod error;
 pub mod mask;
 pub mod offset;
 pub mod pred;
+pub mod scalar;
 pub mod schema;
 #[doc(hidden)]
 pub mod sort;
@@ -46,14 +47,12 @@ pub mod values;
 pub use batch::IrBatch;
 pub use bit::BitCount;
 pub use bitmap::{BitBuf, BitBuilder};
-pub use buffer::{BufOwner, BufPool, ColumnPool, InitBuf, IrBuf, RawBuf};
-pub use column::{IrColumn, IrData, Pod};
+pub use buffer::{BufOwner, BufPool, ColumnPool, DictId, InitBuf, IrBuf, RawBuf};
+pub use column::{DictKeys, DictKeysRef, Dictionary, IrColumn, IrData, SharedDict};
 pub use error::{IrError, IrErrorKind, Result};
 pub use mask::BitSlice;
 pub use offset::{ListViewRanges, Offset, Offsets};
+pub use scalar::Pod;
 pub use schema::{DictKey, IrField, IrMap, IrSchema, IrType};
 pub use validity::Validity;
-pub use values::{
-    BinaryValues, BinaryViews, DictId, DictKeys, DictKeysRef, Dictionary, SharedDict, Utf8Values,
-    Utf8Views,
-};
+pub use values::{BinaryValues, BinaryViews, Utf8Values, Utf8Views};

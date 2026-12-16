@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use crate::buffer::RawBuf;
+use crate::buffer::{BufPool, RawBuf};
 use crate::column::IrColumn;
 use crate::error::{IrError, Result};
 use crate::schema::IrSchema;
@@ -231,14 +231,6 @@ impl IrBatch {
         }
     }
 
-    /// Consumes the batch and recycles each top-level leaf column's reclaimable
-    /// buffers into `pool`'s typed slots.
-    pub(crate) fn recycle_into(self, pool: &mut crate::buffer::BufPool) {
-        for (col_idx, column) in self.columns.into_iter().enumerate() {
-            pool.recycle_column(col_idx, column);
-        }
-    }
-
     /// Consumes the batch into its shared schema, column vector, and row count.
     #[inline]
     #[must_use]
@@ -247,15 +239,25 @@ impl IrBatch {
     }
 }
 
+impl BufPool {
+    /// Consumes `batch` and reclaims uniquely owned leaf buffers into each
+    /// top-level column's typed pool slots.
+    pub fn recycle_batch(&mut self, batch: IrBatch) {
+        for (col_idx, column) in batch.columns.into_iter().enumerate() {
+            self.recycle_column(col_idx, column);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::buffer::{IrBuf, RawBuf};
-    use crate::column::IrData;
+    use crate::column::{DictKeys, Dictionary, IrData, SharedDict};
     use crate::offset::Offsets;
     use crate::schema::{DictKey, IrField, IrMap, IrType, MAX_TYPE_DEPTH};
     use crate::validity::Validity;
-    use crate::values::{BinaryValues, DictKeys, Dictionary, SharedDict, Utf8Values};
+    use crate::values::{BinaryValues, Utf8Values};
 
     #[test]
     fn batch_slices_owned_columns_without_revalidating() {
@@ -391,7 +393,6 @@ mod tests {
 
     #[test]
     fn recycle_batch_reclaims_unique_buffers_via_column_pool() {
-        use crate::buffer::BufPool;
         use crate::values::BinaryViews;
 
         let schema = Arc::new(IrSchema::new(vec![

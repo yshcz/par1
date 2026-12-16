@@ -21,7 +21,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::column::{DayTime, Int256, MonthDayNano};
+use crate::scalar::{DayTime, Int256, MonthDayNano};
 use par1_format::schema::{SchemaDescriptor, SchemaType};
 
 /// The metadata key whose integer value is a Parquet field id.

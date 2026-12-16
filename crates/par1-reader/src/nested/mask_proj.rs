@@ -189,8 +189,14 @@ pub(super) fn rows_before_zero_word(
 /// Packs selected `rep` (and optional `def`) bytes directly from aligned
 /// 64-bit mask words into pre-reserved output buffers, handling full words in
 /// one 64-byte copy and partial words via intra-word run copies.
+///
+/// # Safety
+/// - When `src_def` is `Some(def)`, `def.len()` must equal `src_rep.len()`.
+/// - Every set bit in `words` must address an index strictly less than
+///   `src_rep.len()`.
+/// - The total number of set bits across `words` must equal `expected`.
 #[inline(never)]
-pub(super) fn pack_levels(
+pub(super) unsafe fn pack_levels(
     src_rep: &[u8],
     src_def: Option<&[u8]>,
     words: &[u64],
@@ -325,14 +331,18 @@ mod tests {
 
             let mut dst_rep = Vec::new();
             let mut dst_def = Vec::new();
-            pack_levels(
-                &src_rep,
-                Some(&src_def),
-                &words,
-                expected_rep.len(),
-                &mut dst_rep,
-                &mut dst_def,
-            );
+            // SAFETY: `src_def.len() == src_rep.len() == len`, `words` only sets
+            // bits in `0..len`, and `expected_rep.len()` counts those set bits.
+            unsafe {
+                pack_levels(
+                    &src_rep,
+                    Some(&src_def),
+                    &words,
+                    expected_rep.len(),
+                    &mut dst_rep,
+                    &mut dst_def,
+                );
+            }
             assert_eq!(dst_rep, expected_rep);
             assert_eq!(dst_def, expected_def);
 

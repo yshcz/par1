@@ -409,6 +409,16 @@ impl Validity {
     }
 }
 
+impl BitBuilder {
+    /// Finishes the bitmap and converts it into a [`Validity`], reusing the
+    /// verified count without rescanning and returning `None` when every bit is
+    /// set.
+    #[must_use]
+    pub fn finish_validity(self) -> Option<Validity> {
+        Validity::from_bit_buf(self.finish_bit_buf())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

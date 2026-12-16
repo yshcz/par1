@@ -6,129 +6,562 @@
 //! every other non-`Null` variant, so `Null` cannot carry a bitmap and
 //! self-windowed variants share a single windowing contract.
 
-mod int256;
 mod null;
 
 use std::fmt;
 use std::mem;
+use std::sync::Arc;
 
-pub use crate::buffer::IrBuf;
-use crate::buffer::{PoolSlot, RawBuf};
+use crate::bit::get_bit;
+use crate::buffer::{BufPool, PoolSlot, RawBuf};
+pub use crate::buffer::{DictId, IrBuf};
 use crate::error::{IrError, Result};
 use crate::mask::BitSlice;
-use crate::offset::{ListViewRanges, Offset, Offsets};
-use crate::schema::{IrField, IrType, MAX_TYPE_DEPTH, align_log2_of, fixed_layout_of};
+use crate::offset::{ListViewRanges, Offset, Offsets, alloc_zero_typed};
+pub use crate::scalar::{DayTime, Int256, MonthDayNano, Pod, Scalar};
+use crate::schema::{DictKey, IrField, IrType, MAX_TYPE_DEPTH, align_log2_of, fixed_layout_of};
 use crate::validity::{Validity, check_bit_range};
-use crate::values::{
-    BinaryValues, BinaryViews, DictKeys, Dictionary, SharedDict, Utf8Values, Utf8Views,
-};
+use crate::values::{BinaryValues, BinaryViews, Utf8Values, Utf8Views};
 
-mod sealed {
-    pub trait Sealed {}
+#[derive(Debug)]
+struct DictBody {
+    id: DictId,
+    values: IrColumn,
 }
 
-/// Plain-old-data representations with no padding bytes and where every bit
-/// pattern is a valid value.
-///
-/// # Safety
-///
-/// Every byte of every initialized value of `Self` must be initialized (no
-/// padding), and any sequence of `size_of::<Self>()` initialized bytes must
-/// represent a valid value of `Self`.
-pub unsafe trait Pod: Copy + Send + Sync + 'static {
-    /// Borrows the initialized bytes of `values` in native byte order.
+/// An immutable, reference-counted dictionary values column paired with a
+/// monotonic [`DictId`].
+#[derive(Clone, Debug)]
+pub struct SharedDict(Arc<DictBody>);
+
+impl SharedDict {
+    /// Wraps a column as a shared dictionary table with a fresh
+    /// [`DictId`].
+    #[must_use]
+    pub fn new(values: IrColumn) -> Self {
+        Self(Arc::new(DictBody {
+            id: DictId::fresh(),
+            values,
+        }))
+    }
+
+    /// Monotonic identity unique to this dictionary instance.
     #[inline]
     #[must_use]
-    fn as_pod_bytes(values: &[Self]) -> &[u8] {
-        // SAFETY: `Pod` guarantees `Self` has no padding bytes. The byte slice
-        // covers only initialized bytes and inherits `values`'s lifetime.
-        unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
+    pub fn id(&self) -> DictId {
+        self.0.id
+    }
+
+    /// Number of entries in the dictionary table.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.values.len()
+    }
+
+    /// Whether the dictionary table holds zero entries.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.values.is_empty()
+    }
+
+    /// Whether two handles reference the same underlying dictionary table.
+    #[inline]
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Borrows the dictionary values column.
+    #[inline]
+    #[must_use]
+    pub fn values(&self) -> &IrColumn {
+        &self.0.values
+    }
+
+    #[inline]
+    fn try_unwrap_values(self) -> Option<IrColumn> {
+        Arc::into_inner(self.0).map(|body| body.values)
     }
 }
 
-// SAFETY: Fixed-size byte arrays have no padding and accept all bit patterns.
-unsafe impl<const N: usize> Pod for [u8; N] {}
-// SAFETY: Fixed-size `u128` arrays have no padding and accept all bit patterns.
-unsafe impl<const N: usize> Pod for [u128; N] {}
+macro_rules! dispatch_dict_keys {
+    ($enum:ident, $val:expr, |$inner:ident| $body:expr) => {
+        match $val {
+            $enum::I8($inner) => $body,
+            $enum::I16($inner) => $body,
+            $enum::I32($inner) => $body,
+            $enum::I64($inner) => $body,
+            $enum::U8($inner) => $body,
+            $enum::U16($inner) => $body,
+            $enum::U32($inner) => $body,
+            $enum::U64($inner) => $body,
+        }
+    };
+    (tag $from:ident => $to:ident, $val:expr, $body:expr) => {
+        match $val {
+            $from::I8 => $to::I8($body),
+            $from::I16 => $to::I16($body),
+            $from::I32 => $to::I32($body),
+            $from::I64 => $to::I64($body),
+            $from::U8 => $to::U8($body),
+            $from::U16 => $to::U16($body),
+            $from::U32 => $to::U32($body),
+            $from::U64 => $to::U64($body),
+        }
+    };
+    (to_tag $from:ident => $to:ident, $val:expr) => {
+        match $val {
+            $from::I8(_) => $to::I8,
+            $from::I16(_) => $to::I16,
+            $from::I32(_) => $to::I32,
+            $from::I64(_) => $to::I64,
+            $from::U8(_) => $to::U8,
+            $from::U16(_) => $to::U16,
+            $from::U32(_) => $to::U32,
+            $from::U64(_) => $to::U64,
+        }
+    };
+    (map $from:ident => $to:ident, $val:expr, |$inner:ident| $body:expr) => {
+        match $val {
+            $from::I8($inner) => $to::I8($body),
+            $from::I16($inner) => $to::I16($body),
+            $from::I32($inner) => $to::I32($body),
+            $from::I64($inner) => $to::I64($body),
+            $from::U8($inner) => $to::U8($body),
+            $from::U16($inner) => $to::U16($body),
+            $from::U32($inner) => $to::U32($body),
+            $from::U64($inner) => $to::U64($body),
+        }
+    };
+}
 
-/// Scalar representations with no padding or invalid bit patterns.
-///
-/// This trait is sealed so shared bytes can be reinterpreted as these values.
-pub trait Scalar: sealed::Sealed + Pod {
-    /// Borrows the initialized bytes of `values` in native byte order.
+/// Borrowed active slice of typed dictionary keys.
+#[derive(Debug, Clone, Copy)]
+pub enum DictKeysRef<'a> {
+    /// Signed 8-bit keys.
+    I8(&'a [i8]),
+    /// Signed 16-bit keys.
+    I16(&'a [i16]),
+    /// Signed 32-bit keys.
+    I32(&'a [i32]),
+    /// Signed 64-bit keys.
+    I64(&'a [i64]),
+    /// Unsigned 8-bit keys.
+    U8(&'a [u8]),
+    /// Unsigned 16-bit keys.
+    U16(&'a [u16]),
+    /// Unsigned 32-bit keys.
+    U32(&'a [u32]),
+    /// Unsigned 64-bit keys.
+    U64(&'a [u64]),
+}
+
+impl DictKeysRef<'_> {
+    /// Number of key entries in the slice.
     #[inline]
     #[must_use]
-    fn as_bytes(values: &[Self]) -> &[u8] {
-        <Self as Pod>::as_pod_bytes(values)
+    pub const fn len(&self) -> usize {
+        dispatch_dict_keys!(DictKeysRef, self, |s| s.len())
+    }
+
+    /// Whether the slice has zero entries.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Converts key `index` to `usize`, returning `None` if out of bounds,
+    /// negative, or wider than `usize`.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::unnecessary_fallible_conversions,
+        reason = "uniform dispatch across signed and unsigned integer key widths"
+    )]
+    pub fn get_usize(&self, index: usize) -> Option<usize> {
+        dispatch_dict_keys!(DictKeysRef, self, |s| usize::try_from(*s.get(index)?).ok())
     }
 }
 
-macro_rules! scalars {
-    ($($t:ty),+ $(,)?) => {$(
-        // SAFETY: Every listed scalar type is padding-free and valid for all
-        // bit patterns.
-        unsafe impl Pod for $t {}
-        impl sealed::Sealed for $t {}
-        impl Scalar for $t {}
-    )+};
+/// Owned integer key buffer paired with its [`DictKey`] width.
+#[derive(Debug, Clone)]
+pub enum DictKeys {
+    /// Signed 8-bit keys.
+    I8(IrBuf<i8>),
+    /// Signed 16-bit keys.
+    I16(IrBuf<i16>),
+    /// Signed 32-bit keys.
+    I32(IrBuf<i32>),
+    /// Signed 64-bit keys.
+    I64(IrBuf<i64>),
+    /// Unsigned 8-bit keys.
+    U8(IrBuf<u8>),
+    /// Unsigned 16-bit keys.
+    U16(IrBuf<u16>),
+    /// Unsigned 32-bit keys.
+    U32(IrBuf<u32>),
+    /// Unsigned 64-bit keys.
+    U64(IrBuf<u64>),
 }
 
-/// A signed 256-bit integer, as a low unsigned and a high signed limb.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct Int256 {
-    /// Low 128 bits.
-    pub low: u128,
-    /// High 128 bits.
-    pub high: i128,
+impl DictKeys {
+    /// Allocates `len` zeroed dictionary keys of width `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] if allocation fails.
+    pub fn zeros(key: DictKey, len: usize) -> Result<Self> {
+        Ok(dispatch_dict_keys!(
+            tag DictKey => DictKeys,
+            key,
+            alloc_zero_typed(len)?
+        ))
+    }
+
+    /// Wraps a raw buffer as typed dictionary keys matching `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Invalid`] on alignment or stride mismatch.
+    pub fn from_raw(key: DictKey, raw: RawBuf) -> Result<Self> {
+        Ok(dispatch_dict_keys!(
+            tag DictKey => DictKeys,
+            key,
+            raw.try_into_typed()?
+        ))
+    }
+
+    /// Key integer tag.
+    #[inline]
+    #[must_use]
+    pub const fn key_type(&self) -> DictKey {
+        dispatch_dict_keys!(to_tag DictKeys => DictKey, self)
+    }
+
+    /// Number of key elements in the backing buffer.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        dispatch_dict_keys!(DictKeys, self, |b| b.len())
+    }
+
+    /// Whether the backing buffer contains zero keys.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrows the backing [`RawBuf`] without copying or promoting.
+    #[inline]
+    #[must_use]
+    pub const fn as_raw(&self) -> &RawBuf {
+        dispatch_dict_keys!(DictKeys, self, |b| b.as_raw())
+    }
+
+    /// Unwraps the backing [`RawBuf`] without copying or promoting.
+    #[inline]
+    #[must_use]
+    pub fn into_raw(self) -> RawBuf {
+        dispatch_dict_keys!(DictKeys, self, |b| b.into_raw())
+    }
 }
 
-/// A calendar interval of days and milliseconds.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct DayTime {
-    /// Days.
-    pub days: i32,
-    /// Milliseconds.
-    pub milliseconds: i32,
+fn check_key_slice<T: Copy>(keys: &[T], validity: Option<&Validity>, dict_len: usize) -> Result<()>
+where
+    usize: TryFrom<T>,
+{
+    match validity {
+        None => {
+            for &k in keys {
+                let idx = usize::try_from(k)
+                    .map_err(|_| IrError::invalid("dictionary key is negative or exceeds usize"))?;
+                if idx >= dict_len {
+                    return Err(IrError::invalid("dictionary key exceeds dictionary length"));
+                }
+            }
+        }
+        Some(v) => {
+            let bits = v.bits().as_bytes();
+            let bit_off = v.bit_offset();
+            for (i, &k) in keys.iter().enumerate() {
+                if get_bit(bits, bit_off + i) {
+                    let idx = usize::try_from(k).map_err(|_| {
+                        IrError::invalid("dictionary key is negative or exceeds usize")
+                    })?;
+                    if idx >= dict_len {
+                        return Err(IrError::invalid("dictionary key exceeds dictionary length"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
-/// A calendar interval of months, days, and nanoseconds.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct MonthDayNano {
-    /// Months.
-    pub months: i32,
-    /// Days.
-    pub days: i32,
-    /// Nanoseconds.
-    pub nanoseconds: i64,
+/// Dictionary-encoded column payload pairing `keys`, shared `values`, and a
+/// row window (`offset`, `len`).
+///
+/// Row-level validity lives on the enclosing [`IrColumn`], keeping a single
+/// source of truth shared with every other non-`Null` column variant. Every
+/// valid row's key converts cleanly via `usize::try_from` into
+/// `0..values.len()`.
+#[derive(Debug, Clone)]
+pub struct Dictionary {
+    keys: DictKeys,
+    values: SharedDict,
+    offset: usize,
+    len: usize,
+    all_keys_in_bounds: bool,
 }
 
-scalars!(
-    u8,
-    i8,
-    u16,
-    i16,
-    u32,
-    i32,
-    u64,
-    i64,
-    u128,
-    i128,
-    f32,
-    f64,
-    Int256,
-    DayTime,
-    MonthDayNano
-);
+impl Dictionary {
+    fn check_window(keys: &DictKeys, offset: usize, len: usize) -> Result<usize> {
+        let Some(end) = offset.checked_add(len) else {
+            return Err(IrError::row_range(
+                "dictionary keys",
+                offset,
+                len,
+                keys.len(),
+            ));
+        };
+        if end > keys.len() {
+            return Err(IrError::row_range(
+                "dictionary keys",
+                offset,
+                len,
+                keys.len(),
+            ));
+        }
+        Ok(end)
+    }
+
+    fn validate(
+        keys: &DictKeys,
+        values: &SharedDict,
+        offset: usize,
+        len: usize,
+        validity: Option<&Validity>,
+    ) -> Result<()> {
+        let end = Self::check_window(keys, offset, len)?;
+        if let Some(v) = validity
+            && v.len() != len
+        {
+            return Err(IrError::length_mismatch(
+                "dictionary validity",
+                len,
+                v.len(),
+            ));
+        }
+        let dict_len = values.len();
+        dispatch_dict_keys!(DictKeys, keys, |b| {
+            check_key_slice(&b.as_slice()[offset..end], validity, dict_len)
+        })
+    }
+
+    /// Validates bounds and ensures every key in `offset..offset + len` indexes
+    /// `values`. For nullable dictionary columns whose null slots may contain
+    /// arbitrary keys, construct directly with [`IrColumn::try_new_dict`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::RowRange`] or [`crate::IrErrorKind::Invalid`].
+    pub fn try_new(keys: DictKeys, values: SharedDict, offset: usize, len: usize) -> Result<Self> {
+        Self::validate(&keys, &values, offset, len, None)?;
+        Ok(Self {
+            keys,
+            values,
+            offset,
+            len,
+            all_keys_in_bounds: true,
+        })
+    }
+
+    fn try_new_for_column(
+        keys: DictKeys,
+        values: SharedDict,
+        offset: usize,
+        len: usize,
+        validity: Option<&Validity>,
+    ) -> Result<Self> {
+        Self::validate(&keys, &values, offset, len, validity)?;
+        Ok(Self {
+            keys,
+            values,
+            offset,
+            len,
+            all_keys_in_bounds: validity.is_none() || len == 0,
+        })
+    }
+
+    #[inline]
+    unsafe fn new_for_column_unchecked(
+        keys: DictKeys,
+        values: SharedDict,
+        offset: usize,
+        len: usize,
+        validity: Option<&Validity>,
+    ) -> Self {
+        debug_assert!(
+            Self::validate(&keys, &values, offset, len, validity).is_ok(),
+            "IrColumn::from_dict_unchecked precondition violated"
+        );
+        Self {
+            keys,
+            values,
+            offset,
+            len,
+            all_keys_in_bounds: validity.is_none() || len == 0,
+        }
+    }
+
+    pub(super) fn zeros(
+        key: DictKey,
+        values: SharedDict,
+        len: usize,
+        all_null: bool,
+    ) -> Result<Self> {
+        let all_keys_in_bounds = len == 0 || !values.is_empty();
+        if !all_null && !all_keys_in_bounds {
+            return Err(IrError::invalid(
+                "non-null zero-filled dictionary requires at least one dictionary entry",
+            ));
+        }
+        let keys = DictKeys::zeros(key, len)?;
+        Ok(Self {
+            keys,
+            values,
+            offset: 0,
+            len,
+            all_keys_in_bounds,
+        })
+    }
+
+    #[inline]
+    fn ensure_keys_valid(&mut self, validity: Option<&Validity>) -> Result<()> {
+        if self.all_keys_in_bounds {
+            return Ok(());
+        }
+        Self::validate(&self.keys, &self.values, self.offset, self.len, validity)?;
+        if validity.is_none() || self.len == 0 {
+            self.all_keys_in_bounds = true;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn mark_all_keys_in_bounds(&mut self) {
+        debug_assert!(
+            Self::validate(&self.keys, &self.values, self.offset, self.len, None).is_ok()
+        );
+        self.all_keys_in_bounds = true;
+    }
+
+    /// Narrows the active key window in O(1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::RowRange`] if `[start, start + len)` exceeds
+    /// `self.len()`.
+    pub fn slice(&self, start: usize, len: usize) -> Result<Self> {
+        if start.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(IrError::row_range("dictionary slice", start, len, self.len));
+        }
+        Ok(Self {
+            keys: self.keys.clone(),
+            values: self.values.clone(),
+            offset: self.offset + start,
+            len,
+            all_keys_in_bounds: self.all_keys_in_bounds || len == 0,
+        })
+    }
+
+    /// Narrows the active key window by value in O(1) without promoting buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::RowRange`] if `[start, start + len)` exceeds
+    /// `self.len()`.
+    pub fn into_slice(mut self, start: usize, len: usize) -> Result<Self> {
+        if start.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(IrError::row_range("dictionary slice", start, len, self.len));
+        }
+        self.offset += start;
+        self.len = len;
+        if len == 0 {
+            self.all_keys_in_bounds = true;
+        }
+        Ok(self)
+    }
+
+    /// Integer key representation.
+    #[inline]
+    #[must_use]
+    pub const fn key_type(&self) -> DictKey {
+        self.keys.key_type()
+    }
+
+    /// Borrows the active window of typed dictionary keys.
+    #[inline]
+    #[must_use]
+    pub fn keys_ref(&self) -> DictKeysRef<'_> {
+        let range = self.offset..self.offset + self.len;
+        dispatch_dict_keys!(map DictKeys => DictKeysRef, &self.keys, |b| &b.as_slice()[range])
+    }
+
+    /// Underlying typed keys buffer.
+    #[inline]
+    #[must_use]
+    pub const fn keys(&self) -> &DictKeys {
+        &self.keys
+    }
+
+    /// Shared dictionary values table.
+    #[inline]
+    #[must_use]
+    pub const fn values(&self) -> &SharedDict {
+        &self.values
+    }
+
+    /// Starting element index inside [`Self::keys`].
+    #[inline]
+    #[must_use]
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Number of logical rows.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are zero logical rows.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Releases the keys, shared values, offset, and length.
+    #[inline]
+    #[must_use]
+    pub fn into_parts(self) -> (DictKeys, SharedDict, usize, usize) {
+        (self.keys, self.values, self.offset, self.len)
+    }
+}
 
 /// Physical storage payload of an [`IrColumn`].
 ///
 /// Distinct variants separate UTF-8 string payloads from raw binary payloads,
 /// 32-bit from 64-bit offsets, and list offsets from list-view ranges.
-/// Variable-width, view, and dictionary payloads wrap types from
-/// [`crate::values`], while list indices wrap types from [`crate::offset`].
+/// Variable-width and view payloads wrap types from [`crate::values`],
+/// dictionary payloads use [`Dictionary`], and list indices wrap types from
+/// [`crate::offset`].
 #[derive(Debug, Default)]
 pub enum IrData {
     /// An all-null column with no payload buffers (stored directly in
@@ -1028,6 +1461,13 @@ impl IrColumn {
         len: usize,
         validity: Option<Validity>,
     ) -> Result<Self> {
+        let (width, align_log2) = fixed_layout_of(data_type)
+            .ok_or_else(|| IrError::invalid("expected fixed-width IR type"))?;
+        if width as usize != size_of::<T>() || align_log2 != align_log2_of::<T>() {
+            return Err(IrError::invalid(
+                "typed buffer layout does not match IR type",
+            ));
+        }
         Self::from_fixed(data_type, data.into_raw(), offset, len, validity)
     }
 
@@ -1526,7 +1966,7 @@ impl IrColumn {
         }
     }
 
-    pub(crate) fn drain_slots(mut self, f: &mut impl FnMut(PoolSlot, RawBuf) -> bool) {
+    fn drain_slots(mut self, f: &mut impl FnMut(PoolSlot, RawBuf) -> bool) {
         fn drain_offsets<O: Offset + Scalar>(
             leaf: BinaryValues<O>,
             f: &mut impl FnMut(PoolSlot, RawBuf) -> bool,
@@ -1806,6 +2246,14 @@ impl IrColumn {
     }
 }
 
+impl BufPool {
+    /// Consumes `col` and reclaims its uniquely owned leaf buffers into
+    /// `column`'s typed pool slots.
+    pub fn recycle_column(&mut self, column: usize, col: IrColumn) {
+        col.drain_slots(&mut |slot, raw| self.try_recycle_slot(column, slot, raw));
+    }
+}
+
 #[inline]
 fn next_depth(remaining: usize) -> Result<usize> {
     remaining
@@ -2055,8 +2503,6 @@ fn validate_tree<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::DictKey;
-    use crate::values::SharedDict;
 
     #[test]
     fn scalar_bytes_borrow_only_the_slice_window() {
@@ -2104,7 +2550,7 @@ mod tests {
         );
         let validity = Validity::try_new(RawBuf::from_vec(vec![0b01_u8]), 0, 2).unwrap();
         let col = IrColumn::try_new_dict(
-            crate::values::DictKeys::U8(IrBuf::from_vec(vec![1, 99])),
+            DictKeys::U8(IrBuf::from_vec(vec![1, 99])),
             values.clone(),
             0,
             2,
@@ -2157,13 +2603,8 @@ mod tests {
         let values = SharedDict::new(
             IrColumn::try_new(IrData::from_scalar(IrBuf::from_vec(vec![1])), 0, 1, None).unwrap(),
         );
-        let leaf = Dictionary::try_new(
-            crate::values::DictKeys::U8(IrBuf::from_vec(vec![0])),
-            values,
-            0,
-            1,
-        )
-        .unwrap();
+        let leaf =
+            Dictionary::try_new(DictKeys::U8(IrBuf::from_vec(vec![0])), values, 0, 1).unwrap();
         let dict_with_validity = IrColumn::from_dict(leaf, v).unwrap();
         assert_eq!(dict_with_validity.null_count(), 1);
     }
@@ -2255,5 +2696,52 @@ mod tests {
         );
         assert!(i32_data.as_scalar_slice::<i64>().is_none());
         assert!(i32_data.as_scalar_slice::<DayTime>().is_none());
+    }
+
+    #[test]
+    fn from_typed_validates_width_and_alignment() {
+        assert!(
+            IrColumn::from_typed(&IrType::Utf8, IrBuf::from_vec(vec![0_u8; 4]), 0, 1, None)
+                .is_err()
+        );
+        assert!(
+            IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![0_i32; 2]), 0, 1, None)
+                .is_err()
+        );
+        assert!(IrColumn::from_typed(&IrType::Int64, IrBuf::<i32>::empty(), 0, 0, None).is_err());
+        assert!(
+            IrColumn::from_typed(
+                &IrType::FixedSizeBinary(4),
+                IrBuf::from_vec(vec![0_i32; 2]),
+                0,
+                1,
+                None,
+            )
+            .is_err()
+        );
+        if align_log2_of::<DayTime>() != align_log2_of::<i64>() {
+            assert!(
+                IrColumn::from_typed(
+                    &IrType::Int64,
+                    IrBuf::from_vec(vec![DayTime::default(); 2]),
+                    0,
+                    1,
+                    None,
+                )
+                .is_err()
+            );
+        }
+        let ok = IrColumn::from_typed(&IrType::Int32, IrBuf::from_vec(vec![1_i32, 2]), 0, 2, None)
+            .unwrap();
+        assert_eq!(ok.as_scalar_slice::<i32>(), Some(&[1, 2][..]));
+        let same_layout = IrColumn::from_typed(
+            &IrType::Float32,
+            IrBuf::from_vec(vec![0_u32; 2]),
+            0,
+            2,
+            None,
+        )
+        .unwrap();
+        assert_eq!(same_layout.as_scalar_slice::<u32>(), Some(&[0, 0][..]));
     }
 }

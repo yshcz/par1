@@ -44,6 +44,8 @@ use crate::buffers::reserve;
 #[cfg(target_endian = "little")]
 use crate::compact::CompactPrimitive;
 use crate::compact::{compact, count_set_bits};
+#[cfg(target_endian = "little")]
+use crate::dispatch::{CpuToken, KernelRunner};
 use crate::spread::{exact_mask, scatter, scatter_dense};
 
 /// The number of bytes of `n` values of `width` bytes, or an error if
@@ -529,44 +531,79 @@ fn decode_compacted_i32_narrow<T: CompactPrimitive + Default>(
     reserve(out, selected + 8)?;
     let spare = out.spare_capacity_mut();
     let spare_cap = spare.len();
-    let mut dst = spare.as_mut_ptr().cast::<T>();
-    let mut written = 0usize;
+    let base_dst = spare.as_mut_ptr().cast::<T>();
     let src = input.as_ptr();
-    let mut tmp = [T::default(); 64];
 
-    for (chunk_idx, mut w) in mask.iter().enumerate() {
-        if w == 0 {
-            continue;
-        }
-        // SAFETY: `chunk_idx < mask.chunk_len()`, so `chunk_idx * 64 + 64 <= n`.
-        let block_src = unsafe { src.add(chunk_idx * 64 * 4) };
-        if w == u64::MAX {
-            // SAFETY: `block_src` has 256 bytes and `dst` has room for 64 elements.
-            unsafe { narrow_block(block_src, dst, 64) };
-            // SAFETY: `written + 64 <= selected <= spare_cap`.
-            dst = unsafe { dst.add(64) };
-            written += 64;
-        } else if w.count_ones() <= 12 {
-            while w != 0 {
-                let b = w.trailing_zeros() as usize;
-                w &= w - 1;
-                // SAFETY: `b < 64` and `written < selected`.
-                unsafe {
-                    dst.write(read_one(block_src.add(b * 4)));
-                    dst = dst.add(1);
+    struct Runner<'a, T> {
+        mask: BitChunks<'a>,
+        src: *const u8,
+        dst: *mut T,
+        spare_cap: usize,
+        narrow_block: unsafe fn(*const u8, *mut T, usize),
+        read_one: unsafe fn(*const u8) -> T,
+    }
+    impl<T: CompactPrimitive + Default> KernelRunner for Runner<'_, T> {
+        type Output = usize;
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, token: C) -> usize {
+            let mut dst = self.dst;
+            let mut written = 0usize;
+            let mut tmp = [T::default(); 64];
+
+            for (chunk_idx, mut w) in self.mask.iter().enumerate() {
+                if w == 0 {
+                    continue;
                 }
-                written += 1;
+                // SAFETY: `chunk_idx < mask.chunk_len()`, so `chunk_idx * 64 + 64 <= n`.
+                let block_src = unsafe { self.src.add(chunk_idx * 64 * 4) };
+                if w == u64::MAX {
+                    // SAFETY: `block_src` has 256 bytes and `dst` has room for 64 elements.
+                    unsafe { (self.narrow_block)(block_src, dst, 64) };
+                    // SAFETY: `written + 64 <= selected <= spare_cap`.
+                    dst = unsafe { dst.add(64) };
+                    written += 64;
+                } else if w.count_ones() <= 12 {
+                    while w != 0 {
+                        let b = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        // SAFETY: `b < 64` and `written < selected`.
+                        unsafe {
+                            dst.write((self.read_one)(block_src.add(b * 4)));
+                            dst = dst.add(1);
+                        }
+                        written += 1;
+                    }
+                } else {
+                    // SAFETY: `block_src` has 256 bytes; `tmp` holds 64 elements.
+                    unsafe { (self.narrow_block)(block_src, tmp.as_mut_ptr(), 64) };
+                    // SAFETY: `dst` has `spare_cap - written >= w.count_ones()` capacity.
+                    let wrote = unsafe {
+                        T::compact_chunk_with(&tmp, w, dst, self.spare_cap - written, token)
+                    };
+                    // SAFETY: `written + wrote <= selected <= spare_cap`.
+                    dst = unsafe { dst.add(wrote) };
+                    written += wrote;
+                }
             }
-        } else {
-            // SAFETY: `block_src` has 256 bytes; `tmp` holds 64 elements.
-            unsafe { narrow_block(block_src, tmp.as_mut_ptr(), 64) };
-            // SAFETY: `dst` has `spare_cap - written >= w.count_ones()` capacity.
-            let wrote = unsafe { T::compact_chunk_into(&tmp, w, dst, spare_cap - written) };
-            // SAFETY: `written + wrote <= selected <= spare_cap`.
-            dst = unsafe { dst.add(wrote) };
-            written += wrote;
+            written
         }
     }
+
+    let mut written = crate::dispatch_tiers!(
+        Runner {
+            mask: *mask,
+            src,
+            dst: base_dst,
+            spare_cap,
+            narrow_block,
+            read_one,
+        };
+        when cfg!(not(miri)) => Avx2Popcnt,
+        Baseline
+    );
+    // SAFETY: `written <= selected <= spare_cap`.
+    let mut dst = unsafe { base_dst.add(written) };
 
     let rem_len = mask.remainder_len();
     if rem_len > 0 {

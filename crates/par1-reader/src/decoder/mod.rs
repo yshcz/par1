@@ -16,13 +16,13 @@
 
 mod adaptive;
 mod builder;
+mod metrics;
 mod plan;
 mod ranges;
 mod row_group;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -33,7 +33,7 @@ use par1_ir::schema::IrSchema;
 
 use crate::filter::compile::FilterPlan;
 use crate::filter::{Filter, FilterOrder};
-use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId};
+use crate::io::{IoHints, IoIntent, IoRequest, RequestId};
 use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider, PreparedMetadata};
 use crate::page::PagePool;
 use crate::pruning::StatisticsTrustPolicy;
@@ -45,10 +45,12 @@ use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, Vir
 use crate::value::ChunkOptions;
 use adaptive::AdaptiveFeedback;
 pub use builder::ReadOptions;
+pub use metrics::{DecodeMetrics, FilterMetrics, RowGroupReport};
 use plan::{
-    ActiveRowGroup, ActiveRowGroupDecode, BloomStage, FetchStrategy, LeafFetchPlan, LeafFetchStore,
-    LeafSlot, PageIndexStage, active_column_index_leaves, active_rg_leaves,
-    compute_footer_batch_rows, compute_window_rows, prepare_leaf_plans, resolve_fetch_strategy,
+    ActiveRowGroup, ActiveRowGroupDecode, BloomStage, DecodePhase, FetchStrategy, LeafFetchPlan,
+    LeafFetchStore, PageIndexStage, ReqKey, RequestLedger, active_column_index_leaves,
+    active_rg_leaves, compute_footer_batch_rows, compute_window_rows, prepare_leaf_plans,
+    resident_row_range, resolve_fetch_strategy, step_on_demand,
 };
 pub use row_group::RowGroupDecoder;
 pub(crate) use row_group::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding};
@@ -166,104 +168,6 @@ pub struct MemoryUsage {
     pub decode_state_bytes: u64,
 }
 
-/// Counters of a read.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct DecodeMetrics {
-    /// Row groups decoded.
-    pub row_groups_read: u64,
-    /// Row groups skipped without decoding any page.
-    pub row_groups_pruned: u64,
-    /// Pages decompressed.
-    pub pages_decompressed: u64,
-    /// Pages skipped without decompressing them.
-    pub pages_skipped: u64,
-    /// Rows decoded, before filters.
-    pub rows_decoded: u64,
-    /// Rows in the batches returned.
-    pub rows_emitted: u64,
-    /// Compressed bytes the decoder consumed.
-    pub compressed_bytes_consumed: u64,
-}
-
-impl DecodeMetrics {
-    /// Adds `other` to these counters.
-    ///
-    /// The counters saturate: row counts come from the footer, and an empty
-    /// projection emits a row group's claimed rows without decoding them.
-    fn add(&mut self, other: &Self) {
-        let add = |a: &mut u64, b: u64| *a = a.saturating_add(b);
-        add(&mut self.row_groups_read, other.row_groups_read);
-        add(&mut self.row_groups_pruned, other.row_groups_pruned);
-        add(&mut self.pages_decompressed, other.pages_decompressed);
-        add(&mut self.pages_skipped, other.pages_skipped);
-        add(&mut self.rows_decoded, other.rows_decoded);
-        add(&mut self.rows_emitted, other.rows_emitted);
-        add(
-            &mut self.compressed_bytes_consumed,
-            other.compressed_bytes_consumed,
-        );
-    }
-}
-
-/// Runtime counters for one filter over a row group.
-///
-/// Run time excludes one-time column initialization (opening the column
-/// decoder, decoding its dictionary page, and reading column chunks or pages)
-/// so [`FilterOrder::Adaptive`] compares steady-state filter cost per row
-/// dropped.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct FilterMetrics {
-    /// Selected rows entering this filter before it runs.
-    pub rows_in: u64,
-    /// Selected rows still surviving after this filter ran.
-    pub rows_out: u64,
-    /// Accumulated filter execution time in nanoseconds, excluding one-time
-    /// column initialization overhead.
-    pub run_nanos: u64,
-}
-
-impl FilterMetrics {
-    /// Rows eliminated by this filter (`rows_in.saturating_sub(rows_out)`).
-    #[inline]
-    pub fn rows_dropped(&self) -> u64 {
-        self.rows_in.saturating_sub(self.rows_out)
-    }
-}
-
-/// What a finished [`RowGroupDecoder`] tells its [`FileDecoder`]
-/// ([`FileDecoder::report_row_group`]): counters, per-filter evaluation
-/// metrics, and observed page survival ratio for adaptive scheduling.
-///
-/// Reporting is optional and strictly advisory for metrics and adaptive
-/// feedback; dropping, duplicating, or reordering reports never affects
-/// global `offset` or `limit` accounting.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct RowGroupReport {
-    /// The row group index.
-    pub row_group: usize,
-    /// Rows in the batches the row group decoder returned (since it was handed
-    /// out: not those [`FileDecoder::poll_batch`] returned of its row group
-    /// before).
-    pub rows_emitted: usize,
-    /// The row group decoder's counters.
-    pub metrics: DecodeMetrics,
-    /// Per-filter evaluation counters in caller registration order
-    /// (`0..num_filters`), or empty when no filters ran on this row group.
-    pub filter_metrics: Vec<FilterMetrics>,
-    /// Observed fraction of candidate payload pages (or decoded rows when no
-    /// payload offset index is available) that survived filtering (`0.0..=1.0`),
-    /// or `None` when no filtered rows were decoded.
-    pub pages_survival_ratio: Option<f64>,
-    /// Whether a complete filtered row group had survivors before offset and limit.
-    pub(crate) predicate_hit: Option<bool>,
-    /// Internal per-filter scanned row counts aligned with `filter_metrics`
-    /// for unbiased per-row cost estimation across row groups.
-    pub(crate) filter_input_rows: Vec<u64>,
-}
-
 /// One row group occurrence scheduled in a read plan, not handed out or
 /// reported yet. Each occurrence gets a stable [`plan_idx`](Self::plan_idx) so
 /// duplicate or reordered plans (such as `[1, 1, 2, 1, 0]`) identify ownership
@@ -280,214 +184,6 @@ pub(crate) struct PlannedRowGroup {
     pub(crate) apply_filters: bool,
     /// Why it produces nothing, if that is known already.
     pub(crate) skip: Option<SkipReason>,
-}
-
-/// Typed owner and target key for one [`IoRequest`] tracked by [`RequestLedger`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReqKey {
-    Bloom { plan_idx: usize },
-    PageIndex { plan_idx: usize },
-    Leaf { plan_idx: usize, slot: LeafSlot },
-}
-
-impl ReqKey {
-    #[inline]
-    pub(super) fn plan_idx(self) -> usize {
-        match self {
-            Self::Bloom { plan_idx }
-            | Self::PageIndex { plan_idx }
-            | Self::Leaf { plan_idx, .. } => plan_idx,
-        }
-    }
-}
-
-/// Metadata recorded for an active request awaiting completion in [`RequestLedger`].
-#[derive(Debug, Clone, Copy)]
-pub(super) struct LedgerEntry<K> {
-    pub(super) key: K,
-    intent: IoIntent,
-    len: u64,
-    drained: bool,
-}
-
-/// Tracks queued, drained in-flight, and abandoned byte-range requests with
-/// O(1) `pending_bytes` and `in_flight_bytes` totals.
-#[derive(Debug)]
-pub(super) struct RequestLedger<K> {
-    pending: Vec<IoRequest>,
-    outstanding: HashMap<RequestId, LedgerEntry<K>>,
-    abandoned: HashMap<RequestId, u64>,
-    pending_bytes: u64,
-    in_flight_bytes: u64,
-    next_priority: u64,
-}
-
-impl<K: Copy> RequestLedger<K> {
-    pub(super) fn new() -> Self {
-        Self {
-            pending: Vec::new(),
-            outstanding: HashMap::new(),
-            abandoned: HashMap::new(),
-            pending_bytes: 0,
-            in_flight_bytes: 0,
-            next_priority: 0,
-        }
-    }
-
-    #[inline]
-    pub(super) fn pending_len(&self) -> usize {
-        self.pending.len()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn pending_bytes(&self) -> u64 {
-        self.pending_bytes
-    }
-
-    #[inline]
-    pub(super) fn in_flight_bytes(&self) -> u64 {
-        self.in_flight_bytes
-    }
-
-    #[inline]
-    pub(super) fn total_committed_bytes(&self) -> u64 {
-        self.pending_bytes.saturating_add(self.in_flight_bytes)
-    }
-
-    fn push_existing(&mut self, key: K, intent: IoIntent, mut req: IoRequest) {
-        let len = req.range.end - req.range.start;
-        req.priority = self.next_priority;
-        self.next_priority += 1;
-        self.pending_bytes += len;
-        self.outstanding.insert(
-            req.id,
-            LedgerEntry {
-                key,
-                intent,
-                len,
-                drained: false,
-            },
-        );
-        self.pending.push(req);
-    }
-
-    fn push_forwarded(&mut self, key: K, reqs: Vec<IoRequest>) {
-        for req in reqs {
-            self.push_existing(key, IoIntent::Required, req);
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper registering one fresh logical byte-range request"
-    )]
-    pub(super) fn issue(
-        &mut self,
-        key: K,
-        range: Range<u64>,
-        intent: IoIntent,
-        kind: RangeKind,
-        row_group: usize,
-        leaf: usize,
-        page: Option<u32>,
-    ) -> RequestId {
-        let id = RequestId::fresh();
-        self.push_existing(
-            key,
-            intent,
-            IoRequest {
-                id,
-                range,
-                intent,
-                priority: 0,
-                kind,
-                row_group: u32::try_from(row_group).ok(),
-                column: u32::try_from(leaf).ok(),
-                page,
-            },
-        );
-        id
-    }
-
-    fn drain(&mut self, out: &mut Vec<IoRequest>) {
-        for request in self.pending.drain(..) {
-            if let Some(entry) = self.outstanding.get_mut(&request.id) {
-                entry.drained = true;
-                self.pending_bytes -= entry.len;
-                self.in_flight_bytes += entry.len;
-            }
-            out.push(request);
-        }
-    }
-
-    pub(super) fn get(&self, id: RequestId) -> Option<&LedgerEntry<K>> {
-        self.outstanding.get(&id)
-    }
-
-    fn take_abandoned(&mut self, id: RequestId) -> bool {
-        if let Some(len) = self.abandoned.remove(&id) {
-            self.in_flight_bytes -= len;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn complete(&mut self, id: RequestId) -> Option<LedgerEntry<K>> {
-        let entry = self.outstanding.remove(&id)?;
-        if entry.drained {
-            self.in_flight_bytes -= entry.len;
-        } else {
-            self.pending_bytes -= entry.len;
-            self.pending.retain(|r| r.id != id);
-        }
-        Some(entry)
-    }
-
-    fn has_matching(&self, pred: impl Fn(&K) -> bool) -> bool {
-        self.outstanding.values().any(|entry| pred(&entry.key))
-    }
-
-    fn abandon_where(&mut self, drop_key: impl Fn(&K) -> bool) {
-        self.pending.retain(|r| {
-            self.outstanding
-                .get(&r.id)
-                .is_none_or(|entry| !drop_key(&entry.key))
-        });
-        let abandoned = &mut self.abandoned;
-        let pending_bytes = &mut self.pending_bytes;
-        self.outstanding.retain(|&id, entry| {
-            if drop_key(&entry.key) {
-                if entry.drained {
-                    abandoned.insert(id, entry.len);
-                } else {
-                    *pending_bytes -= entry.len;
-                }
-                false
-            } else {
-                true
-            }
-        });
-    }
-
-    fn abandon_all(&mut self) {
-        self.pending.clear();
-        self.pending_bytes = 0;
-        for (id, entry) in self.outstanding.drain() {
-            if entry.drained {
-                self.abandoned.insert(id, entry.len);
-            }
-        }
-    }
-
-    fn clear_abandoned(&mut self) {
-        debug_assert!(
-            self.outstanding.is_empty() && self.pending.is_empty() && self.pending_bytes == 0
-        );
-        self.abandoned.clear();
-        self.in_flight_bytes = 0;
-    }
 }
 
 /// Internal step result of [`FileDecoder::advance`].
@@ -509,7 +205,11 @@ fn committed_bytes(
     ledger
         .total_committed_bytes()
         .saturating_add(active.store.buffered_bytes())
-        .saturating_add(active.stepper.buffered_bytes_with(budget))
+        .saturating_add(
+            active
+                .stepper
+                .buffered_bytes_with(active.effective_budget(budget)),
+        )
 }
 
 /// File-level read state machine: coordinates row-group plans, pruning stages
@@ -823,61 +523,58 @@ impl FileDecoder {
                     self.check_failed()?;
                 }
                 ActiveRowGroup::RowGroup(mut active) => {
-                    let res = match active.resident {
-                        Some(res) => res,
-                        None => {
-                            active.stepper.requeue_active_window();
-                            let row_range = active.handoff_range.clone().unwrap_or_else(|| {
-                                if active.strategy == FetchStrategy::RowGroup {
-                                    0..active.rg_rows
-                                } else {
-                                    active.stepper.orig_rg_cursor()..active.rg_rows
-                                }
-                            });
-                            let Some(res) = active
-                                .store
-                                .flush_all_resident(row_range.clone(), &mut active.stepper)
-                            else {
-                                if active.strategy == FetchStrategy::FilterFirst {
-                                    let mut projected =
-                                        committed_bytes(&active, &self.ledger, self.budget);
-                                    active.store.request_range(
-                                        &mut self.ledger,
-                                        active.plan_idx,
-                                        active.row_group,
-                                        ColumnUsage::ALL,
-                                        row_range.clone(),
-                                        IoIntent::Required,
-                                        self.settings.prefetch_bytes,
-                                        &mut projected,
-                                    );
-                                    active.handoff_range = Some(row_range);
-                                }
-                                self.active = ActiveRowGroup::RowGroup(active);
-                                return Ok(PollDecode::NeedIo);
-                            };
-                            active.handoff_range = None;
-                            active.pending_static_selection = None;
-                            active
-                                .stepper
-                                .record_sparse_skipped_pages(active.store.total_omitted_pages());
-                            res
+                    if active.try_promote_resident().is_none() {
+                        if matches!(active.phase, DecodePhase::OnDemand { .. }) {
+                            let row_range = resident_row_range(&active.stepper, active.rg_rows);
+                            let mut projected = committed_bytes(&active, &self.ledger, self.budget);
+                            active.store.request_range(
+                                &mut self.ledger,
+                                active.plan_idx,
+                                active.row_group,
+                                ColumnUsage::ALL,
+                                row_range,
+                                IoIntent::Required,
+                                self.settings.prefetch_bytes,
+                                &mut projected,
+                            );
+                            if let DecodePhase::OnDemand {
+                                handoff_requested, ..
+                            } = &mut active.phase
+                            {
+                                *handoff_requested = true;
+                            }
                         }
+                        self.active = ActiveRowGroup::RowGroup(active);
+                        return Ok(PollDecode::NeedIo);
+                    }
+                    let DecodePhase::Resident {
+                        resident,
+                        static_budget,
+                        had_batch_poll,
+                        from_on_demand,
+                    } = &active.phase
+                    else {
+                        unreachable!("try_promote_resident transitions phase to Resident");
                     };
+                    let (resident, static_budget, had_batch_poll, from_on_demand) =
+                        (*resident, *static_budget, *had_batch_poll, *from_on_demand);
+                    let rg_budget = static_budget.unwrap_or(self.budget);
                     self.abandon_plan_requests(active.plan_idx);
                     if !active.plan_popped {
                         self.pop_planned_row_group();
                     }
-                    if active.had_batch_poll && self.rg_is_done(&active.stepper) {
+                    if had_batch_poll && active.stepper.is_done_with(rg_budget) {
                         self.record_rg_feedback(&active.stepper);
                         self.metrics.add(&active.stepper.metrics());
                         continue;
                     }
-                    if active.had_batch_poll || active.strategy == FetchStrategy::FilterFirst {
+                    if had_batch_poll || from_on_demand {
                         let done = active.stepper.hand_off();
                         self.record_handoff_stats(done);
                     }
-                    let rg = active.stepper.into_decoder(res);
+                    let rg = active
+                        .stepper
+                        .into_decoder(resident, static_budget.unwrap_or_default());
                     if let Some(poll) = self.finish_poll_row_group_handoff(rg)? {
                         return Ok(poll);
                     }
@@ -941,7 +638,7 @@ impl FileDecoder {
         &mut self,
         mut active: ActiveRowGroupDecode,
     ) -> Option<(usize, SkipReason)> {
-        if active.resident.is_none() {
+        if !active.is_resident() {
             active
                 .stepper
                 .record_sparse_skipped_pages(active.store.total_omitted_pages());
@@ -962,6 +659,7 @@ impl FileDecoder {
     ) -> Result<Option<PollDecode<RowGroupDecoder>>> {
         if rg.stepper().is_dynamic() && (self.budget.offset > 0 || self.budget.limit.is_some()) {
             if let Err(e) = rg.resolve_remaining_for_handoff(&mut self.budget) {
+                self.metrics.add(&rg.stepper().metrics());
                 return self.guard(Err(e));
             }
             if rg.stepper().is_done_with(self.budget) {
@@ -1024,29 +722,23 @@ impl FileDecoder {
     ) -> Result<Option<PollDecode<IrBatch>>> {
         let prefetch_budget = self.settings.prefetch_bytes;
         let in_memory = self.effective_io_hints().in_memory();
-        if active.resident.is_none() {
-            if active.strategy == FetchStrategy::RowGroup {
-                let Some(res) = active
-                    .store
-                    .flush_all_resident(0..active.rg_rows, &mut active.stepper)
-                else {
+        match &active.phase {
+            DecodePhase::LoadingStatic { .. } | DecodePhase::LoadingDynamic => {
+                if active.try_promote_resident().is_none() {
                     self.active = ActiveRowGroup::RowGroup(active);
                     return Ok(Some(PollDecode::NeedIo));
-                };
-                active.pending_static_selection = None;
-                active
-                    .stepper
-                    .record_sparse_skipped_pages(active.store.total_omitted_pages());
-                active.resident = Some(res);
+                }
                 if !active.plan_popped {
                     active.plan_popped = true;
                     self.pop_planned_row_group();
                 }
-            } else if let Some(row_range) = active.handoff_range.clone() {
-                let Some(res) = active
-                    .store
-                    .flush_all_resident(row_range.clone(), &mut active.stepper)
-                else {
+            }
+            DecodePhase::OnDemand {
+                handoff_requested: true,
+                ..
+            } => {
+                if active.try_promote_resident().is_none() {
+                    let row_range = resident_row_range(&active.stepper, active.rg_rows);
                     let mut projected = committed_bytes(&active, &self.ledger, self.budget);
                     active.store.request_range(
                         &mut self.ledger,
@@ -1060,97 +752,124 @@ impl FileDecoder {
                     );
                     self.active = ActiveRowGroup::RowGroup(active);
                     return Ok(Some(PollDecode::NeedIo));
-                };
-                active.handoff_range = None;
-                active
-                    .stepper
-                    .record_sparse_skipped_pages(active.store.total_omitted_pages());
-                active.resident = Some(res);
+                }
                 self.abandon_plan_requests(active.plan_idx);
             }
+            DecodePhase::OnDemand {
+                handoff_requested: false,
+                ..
+            }
+            | DecodePhase::Resident { .. } => {}
         }
 
-        active.had_batch_poll = true;
         let pool = pooled.then_some(&mut self.pool);
-        if let Some(res) = active.resident {
-            let budget = active.is_dynamic().then_some(&mut self.budget);
-            match active.stepper.step_resident(res, budget, pool) {
-                Some(Ok(batch)) => {
-                    if !active.plan_popped && batch.num_rows() > 0 {
-                        active.plan_popped = true;
-                        self.pop_planned_row_group();
+        match &mut active.phase {
+            DecodePhase::Resident {
+                resident,
+                static_budget,
+                had_batch_poll,
+                ..
+            } => {
+                *had_batch_poll = true;
+                let resident = *resident;
+                let budget = static_budget.as_mut().unwrap_or(&mut self.budget);
+                match active.stepper.step_resident(resident, budget, pool) {
+                    Some(Ok(batch)) => {
+                        if !active.plan_popped && batch.num_rows() > 0 {
+                            active.plan_popped = true;
+                            self.pop_planned_row_group();
+                        }
+                        self.active = ActiveRowGroup::RowGroup(active);
+                        Ok(Some(PollDecode::Ready(batch)))
                     }
-                    self.active = ActiveRowGroup::RowGroup(active);
-                    Ok(Some(PollDecode::Ready(batch)))
+                    Some(Err(err)) => {
+                        self.metrics.add(&active.stepper.metrics());
+                        Err(err)
+                    }
+                    None => Ok(self
+                        .finish_active_row_group(*active)
+                        .map(|(row_group, reason)| PollDecode::RowGroupSkipped {
+                            row_group,
+                            reason,
+                        })),
                 }
-                Some(Err(err)) => {
-                    self.metrics.add(&active.stepper.metrics());
-                    Err(err)
-                }
-                None => Ok(self
-                    .finish_active_row_group(*active)
-                    .map(|(row_group, reason)| PollDecode::RowGroupSkipped { row_group, reason })),
             }
-        } else {
-            match active
-                .stepper
-                .step_on_demand(&mut active.store, &mut self.budget, pool)?
-            {
-                RowGroupStep::Batch(batch) => {
-                    if !active.plan_popped && batch.num_rows() > 0 {
-                        active.plan_popped = true;
-                        self.pop_planned_row_group();
+            DecodePhase::OnDemand { had_batch_poll, .. } => {
+                *had_batch_poll = true;
+                match step_on_demand(
+                    &mut active.stepper,
+                    &mut active.store,
+                    &mut self.budget,
+                    pool,
+                ) {
+                    Ok(RowGroupStep::Batch(batch)) => {
+                        if !active.plan_popped && batch.num_rows() > 0 {
+                            active.plan_popped = true;
+                            self.pop_planned_row_group();
+                        }
+                        self.active = ActiveRowGroup::RowGroup(active);
+                        Ok(Some(PollDecode::Ready(batch)))
                     }
-                    self.active = ActiveRowGroup::RowGroup(active);
-                    Ok(Some(PollDecode::Ready(batch)))
-                }
-                RowGroupStep::NeedLeaves { usage, rows } => {
-                    let mut projected = committed_bytes(&active, &self.ledger, self.budget);
-                    let missing = active.store.request_range(
-                        &mut self.ledger,
-                        active.plan_idx,
-                        active.row_group,
-                        usage,
-                        rows,
-                        IoIntent::Required,
-                        prefetch_budget,
-                        &mut projected,
-                    );
-                    if usage == ColumnUsage::FILTER
-                        && !in_memory
-                        && prefetch_budget > 0
-                        && let Some(next_range) =
-                            active.stepper.peek_next_filter_window_range(self.budget)
-                        && !next_range.is_empty()
-                    {
-                        active.store.request_range(
+                    Ok(RowGroupStep::NeedLeaves { usage, rows }) => {
+                        let mut projected = committed_bytes(&active, &self.ledger, self.budget);
+                        let missing = active.store.request_range(
                             &mut self.ledger,
                             active.plan_idx,
                             active.row_group,
-                            ColumnUsage::FILTER,
-                            next_range,
-                            IoIntent::Prefetch,
+                            usage,
+                            rows,
+                            IoIntent::Required,
                             prefetch_budget,
                             &mut projected,
                         );
-                    } else if usage == ColumnUsage::OUTPUT && missing {
-                        active.store.prefetch_payload_tail(
-                            &active.stepper,
-                            &mut self.ledger,
-                            active.plan_idx,
-                            active.row_group,
-                            self.budget,
-                            prefetch_budget,
-                            &mut projected,
-                            in_memory,
-                        );
+                        if usage == ColumnUsage::FILTER
+                            && !in_memory
+                            && prefetch_budget > 0
+                            && let Some(next_range) =
+                                active.stepper.peek_next_filter_window_range(self.budget)
+                            && !next_range.is_empty()
+                        {
+                            active.store.request_range(
+                                &mut self.ledger,
+                                active.plan_idx,
+                                active.row_group,
+                                ColumnUsage::FILTER,
+                                next_range,
+                                IoIntent::Prefetch,
+                                prefetch_budget,
+                                &mut projected,
+                            );
+                        } else if usage == ColumnUsage::OUTPUT && missing {
+                            active.store.prefetch_payload_tail(
+                                &active.stepper,
+                                &mut self.ledger,
+                                active.plan_idx,
+                                active.row_group,
+                                self.budget,
+                                prefetch_budget,
+                                &mut projected,
+                                in_memory,
+                            );
+                        }
+                        self.active = ActiveRowGroup::RowGroup(active);
+                        Ok(Some(PollDecode::NeedIo))
                     }
-                    self.active = ActiveRowGroup::RowGroup(active);
-                    Ok(Some(PollDecode::NeedIo))
+                    Ok(RowGroupStep::Done) => {
+                        Ok(self
+                            .finish_active_row_group(*active)
+                            .map(|(row_group, reason)| PollDecode::RowGroupSkipped {
+                                row_group,
+                                reason,
+                            }))
+                    }
+                    Err(err) => {
+                        self.metrics.add(&active.stepper.metrics());
+                        Err(err)
+                    }
                 }
-                RowGroupStep::Done => Ok(self
-                    .finish_active_row_group(*active)
-                    .map(|(row_group, reason)| PollDecode::RowGroupSkipped { row_group, reason })),
+            }
+            DecodePhase::LoadingStatic { .. } | DecodePhase::LoadingDynamic => {
+                unreachable!("loading phases either promote to Resident or return NeedIo above")
             }
         }
     }
@@ -1231,29 +950,16 @@ impl FileDecoder {
         self.plan.front().map(|entry| entry.row_group)
     }
 
-    fn rg_is_done(&self, stepper: &RowGroupStepper) -> bool {
-        if stepper.is_dynamic() {
-            stepper.is_done_with(self.budget)
-        } else {
-            stepper.rows_left() == 0
-        }
-    }
-
-    fn rg_buffered_bytes(&self, stepper: &RowGroupStepper) -> u64 {
-        if self.rg_is_done(stepper) {
-            0
-        } else {
-            stepper.buffered_bytes_with(RowBudget::default())
-        }
-    }
-
     /// Whether no row group is partly handed out, so that a plan change
     /// applies from the next row group on: [`Self::poll_batch`] has not
     /// returned some, but not all, of the batches of a row group.
     pub fn is_at_row_group_boundary(&self) -> bool {
         match &self.active {
-            ActiveRowGroup::RowGroup(active) if active.resident.is_some() => {
-                !active.plan_popped || self.rg_is_done(&active.stepper)
+            ActiveRowGroup::RowGroup(active) if active.is_resident() => {
+                !active.plan_popped
+                    || active
+                        .stepper
+                        .is_done_with(active.effective_budget(self.budget))
             }
             ActiveRowGroup::RowGroup(active) => !active.plan_popped,
             ActiveRowGroup::Idle
@@ -1336,49 +1042,55 @@ impl FileDecoder {
     pub fn tighten_limit(&mut self, remaining_rows: usize) {
         let mut budget = remaining_rows;
         match &mut self.active {
-            ActiveRowGroup::RowGroup(active) if active.resident.is_some() => {
-                if active.is_dynamic() {
-                    active
-                        .stepper
-                        .tighten_dynamic(remaining_rows, &mut self.budget);
+            ActiveRowGroup::RowGroup(active) => match &mut active.phase {
+                DecodePhase::Resident {
+                    static_budget: None,
+                    ..
+                } => {
+                    active.stepper.tighten(remaining_rows, &mut self.budget);
                     return;
                 }
-                let keep = active.stepper.rows_left().min(budget);
-                active.stepper.tighten_static(keep);
-                budget -= keep;
-            }
-            ActiveRowGroup::RowGroup(active) if active.strategy == FetchStrategy::FilterFirst => {
-                active
-                    .stepper
-                    .tighten_dynamic(remaining_rows, &mut self.budget);
-                if self.budget.limit == Some(0)
-                    && active.stepper.ready_rows() == 0
-                    && !active.plan_popped
-                {
-                    self.abandon_head_limit_reached();
+                DecodePhase::Resident {
+                    static_budget: Some(static_budget),
+                    ..
+                } => {
+                    let keep = active.stepper.rows_left_with(*static_budget).min(budget);
+                    active.stepper.tighten(keep, static_budget);
+                    budget -= keep;
                 }
-                return;
-            }
-            ActiveRowGroup::RowGroup(active) if active.is_dynamic() => {
-                if budget == 0 {
-                    self.abandon_head_limit_reached();
-                }
-            }
-            ActiveRowGroup::RowGroup(active) => {
-                let keep = active.limit_taken.min(budget);
-                if keep < active.limit_taken {
-                    if let Some(sel) = &mut active.pending_static_selection {
-                        let sliced = sel.slice_selected(0, keep);
-                        active.stepper.replace_unstarted_selection(&sliced);
-                        *sel = sliced;
+                DecodePhase::OnDemand { .. } => {
+                    active.stepper.tighten(remaining_rows, &mut self.budget);
+                    if self.budget.limit == Some(0)
+                        && active.stepper.ready_rows() == 0
+                        && !active.plan_popped
+                    {
+                        self.abandon_head_limit_reached();
                     }
-                    active.limit_taken = keep;
+                    return;
                 }
-                budget -= keep;
-                if keep == 0 {
-                    self.abandon_head_limit_reached();
+                DecodePhase::LoadingDynamic => {
+                    if budget == 0 {
+                        self.abandon_head_limit_reached();
+                    }
                 }
-            }
+                DecodePhase::LoadingStatic {
+                    limit_taken,
+                    pending_selection,
+                    ..
+                } => {
+                    let keep = (*limit_taken).min(budget);
+                    if keep < *limit_taken {
+                        let sliced = pending_selection.slice_selected(0, keep);
+                        active.stepper.replace_unstarted_selection(&sliced);
+                        *pending_selection = sliced;
+                        *limit_taken = keep;
+                    }
+                    budget -= keep;
+                    if keep == 0 {
+                        self.abandon_head_limit_reached();
+                    }
+                }
+            },
             ActiveRowGroup::Bloom(_) | ActiveRowGroup::PageIndex(_) if budget == 0 => {
                 self.abandon_head_limit_reached();
             }
@@ -1396,7 +1108,9 @@ impl FileDecoder {
         let buffered_compressed_bytes = match &self.active {
             ActiveRowGroup::RowGroup(active) => {
                 let stepper_bytes = if active.has_live_stepper() {
-                    self.rg_buffered_bytes(&active.stepper)
+                    active
+                        .stepper
+                        .buffered_bytes_with(active.effective_budget(self.budget))
                 } else {
                     0
                 };
@@ -1407,11 +1121,17 @@ impl FileDecoder {
             | ActiveRowGroup::PageIndex(_)
             | ActiveRowGroup::Failed(_) => 0,
         };
-        let decode_state_bytes = self
-            .active
-            .active_stepper()
-            .filter(|stepper| !self.rg_is_done(stepper))
-            .map_or(0, |stepper| stepper.estimated_decode_state_bytes() as u64);
+        let decode_state_bytes = match &self.active {
+            ActiveRowGroup::RowGroup(active)
+                if active.has_live_stepper()
+                    && !active
+                        .stepper
+                        .is_done_with(active.effective_budget(self.budget)) =>
+            {
+                active.stepper.estimated_decode_state_bytes() as u64
+            }
+            _ => 0,
+        };
         MemoryUsage {
             buffered_compressed_bytes,
             in_flight_request_bytes: self.ledger.in_flight_bytes(),
@@ -1437,15 +1157,36 @@ impl FileDecoder {
         }
         let prev = std::mem::replace(&mut self.active, ActiveRowGroup::Idle);
         if let ActiveRowGroup::RowGroup(active) = &prev {
-            if !active.is_dynamic() {
-                self.budget.offset += active.offset_taken;
-                if let Some(limit) = &mut self.budget.limit {
-                    *limit = limit.saturating_add(active.limit_taken);
+            match &active.phase {
+                DecodePhase::LoadingStatic {
+                    offset_taken,
+                    limit_taken,
+                    ..
+                } => {
+                    self.budget.offset += *offset_taken;
+                    if let Some(limit) = &mut self.budget.limit {
+                        *limit = limit.saturating_add(*limit_taken);
+                    }
                 }
-            } else {
-                self.budget.offset += active.stepper.offset_consumed();
-                if let Some(limit) = &mut self.budget.limit {
-                    *limit = limit.saturating_add(active.stepper.ready_rows());
+                DecodePhase::Resident {
+                    static_budget: Some(_),
+                    ..
+                } => {
+                    debug_assert!(
+                        active.plan_popped,
+                        "static resident row group has already been popped from the plan"
+                    );
+                }
+                DecodePhase::LoadingDynamic
+                | DecodePhase::OnDemand { .. }
+                | DecodePhase::Resident {
+                    static_budget: None,
+                    ..
+                } => {
+                    self.budget.offset += active.stepper.offset_consumed();
+                    if let Some(limit) = &mut self.budget.limit {
+                        *limit = limit.saturating_add(active.stepper.ready_rows());
+                    }
                 }
             }
         }
@@ -1950,8 +1691,18 @@ impl FileDecoder {
             .collect();
         let payload_page_indexes = payload_page_indexes_of(leaves.iter());
         let mut store = LeafFetchStore::for_strategy(strategy, leaves, &selection);
-        let pending_static_selection =
-            (strategy == FetchStrategy::RowGroup && !dynamic).then(|| selection.clone());
+        let phase = match strategy {
+            FetchStrategy::RowGroup if !dynamic => DecodePhase::LoadingStatic {
+                offset_taken,
+                limit_taken,
+                pending_selection: selection.clone(),
+            },
+            FetchStrategy::RowGroup => DecodePhase::LoadingDynamic,
+            FetchStrategy::FilterFirst => DecodePhase::OnDemand {
+                handoff_requested: false,
+                had_batch_poll: false,
+            },
+        };
         let stepper = RowGroupStepper::new(self.build_row_group_init(
             row_group,
             selection,
@@ -1961,7 +1712,10 @@ impl FileDecoder {
             leaf_page_indexes,
             payload_page_indexes,
         ));
-        let missing = if strategy == FetchStrategy::RowGroup {
+        let missing = if matches!(
+            phase,
+            DecodePhase::LoadingStatic { .. } | DecodePhase::LoadingDynamic
+        ) {
             let mut projected = self.ledger.total_committed_bytes();
             store.request_range(
                 &mut self.ledger,
@@ -1980,14 +1734,8 @@ impl FileDecoder {
             plan_idx,
             row_group,
             rg_rows,
-            strategy,
-            offset_taken,
-            limit_taken,
-            pending_static_selection,
             plan_popped: false,
-            had_batch_poll: false,
-            handoff_range: None,
-            resident: None,
+            phase,
             stepper,
             store,
         }));
@@ -2083,7 +1831,6 @@ impl FileDecoder {
             window_rows,
             options: self.chunk_options.clone(),
             filters,
-            budget: RowBudget::default(),
             leaf_page_indexes,
             payload_page_indexes,
             dictionary_pruning: self.settings.pruning.dictionary_pages,

@@ -13,8 +13,9 @@
 //!   flushing helpers over [`PendingSparseDict`](crate::value::PendingSparseDict).
 //! - [`spent`]: single error/panic-poisoning guard shared by
 //!   [`FlatLeafDecoder`] and [`NestedLeafDecoder`](crate::nested::leaf::NestedLeafDecoder).
-//! - [`row_aligned`] / [`select`]: unified `max_rep == 0` cursor parameterized
-//!   on [`Required`], [`Bitmask`], or [`RawLevels`].
+//! - [`row_aligned`] / [`select`]: `max_rep == 0` cursor ([`RowAlignedLeaf`])
+//!   parameterized on [`Required`] or [`Bitmask`], plus `RawLevelLeaf` for
+//!   non-repeated nested columns.
 
 pub(crate) mod header;
 pub(crate) mod mask;

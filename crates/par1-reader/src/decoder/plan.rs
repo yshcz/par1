@@ -8,19 +8,21 @@ use std::ops::Range;
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::RowGroupMetaData;
+use par1_ir::buffer::BufPool;
 
 use super::adaptive::AdaptiveFeedback;
 use super::ranges::{
     chunk_range, dict_prefix_range, pad_range, page_byte_range, pages_for_row_range,
     pages_for_selection,
 };
+use super::row_group::window_state::ResidencySource;
 use super::row_group::{
-    BoundColumn, ChunkBytes, ColumnUsage, FilterRuntime, LeafChunk, PROJECTION_NONE_FILTER_WINDOW,
-    Resident, RowBudget, RowGroupState, RowGroupStepper,
+    BoundColumn, ChunkBytes, ColumnUsage, FilterRuntime, LeafChunk, LeafDemand,
+    PROJECTION_NONE_FILTER_WINDOW, Resident, RowBudget, RowGroupState, RowGroupStep,
+    RowGroupStepper,
 };
-use super::{ReqKey, RequestLedger};
 use crate::filter::compile::FilterProg;
-use crate::io::{IoHints, IoIntent, RangeKind, RequestId};
+use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId};
 use crate::metadata::validate::{ValidatedOffsetIndex, validate_offset_index};
 use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider, PreparedMetadata};
 use crate::page::SparsePage;
@@ -113,6 +115,214 @@ impl SlotKind {
 pub(crate) struct LeafSlot {
     pub(crate) leaf_idx: usize,
     pub(crate) kind: SlotKind,
+}
+
+/// Typed owner and target key for one [`IoRequest`] tracked by [`RequestLedger`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReqKey {
+    Bloom { plan_idx: usize },
+    PageIndex { plan_idx: usize },
+    Leaf { plan_idx: usize, slot: LeafSlot },
+}
+
+impl ReqKey {
+    #[inline]
+    pub(super) fn plan_idx(self) -> usize {
+        match self {
+            Self::Bloom { plan_idx }
+            | Self::PageIndex { plan_idx }
+            | Self::Leaf { plan_idx, .. } => plan_idx,
+        }
+    }
+}
+
+/// Metadata recorded for an active request awaiting completion in [`RequestLedger`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LedgerEntry<K> {
+    pub(super) key: K,
+    pub(super) intent: IoIntent,
+    pub(super) len: u64,
+    drained: bool,
+}
+
+/// Tracks queued, drained in-flight, and abandoned byte-range requests with
+/// O(1) `pending_bytes` and `in_flight_bytes` totals.
+#[derive(Debug)]
+pub(super) struct RequestLedger<K> {
+    pending: Vec<IoRequest>,
+    outstanding: HashMap<RequestId, LedgerEntry<K>>,
+    abandoned: HashMap<RequestId, u64>,
+    pending_bytes: u64,
+    in_flight_bytes: u64,
+    next_priority: u64,
+}
+
+impl<K: Copy> RequestLedger<K> {
+    pub(super) fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            outstanding: HashMap::new(),
+            abandoned: HashMap::new(),
+            pending_bytes: 0,
+            in_flight_bytes: 0,
+            next_priority: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn pending_bytes(&self) -> u64 {
+        self.pending_bytes
+    }
+
+    #[inline]
+    pub(super) fn in_flight_bytes(&self) -> u64 {
+        self.in_flight_bytes
+    }
+
+    #[inline]
+    pub(super) fn total_committed_bytes(&self) -> u64 {
+        self.pending_bytes.saturating_add(self.in_flight_bytes)
+    }
+
+    fn push_existing(&mut self, key: K, intent: IoIntent, mut req: IoRequest) {
+        let len = req.range.end - req.range.start;
+        req.priority = self.next_priority;
+        self.next_priority += 1;
+        self.pending_bytes += len;
+        self.outstanding.insert(
+            req.id,
+            LedgerEntry {
+                key,
+                intent,
+                len,
+                drained: false,
+            },
+        );
+        self.pending.push(req);
+    }
+
+    pub(super) fn push_forwarded(&mut self, key: K, reqs: Vec<IoRequest>) {
+        for req in reqs {
+            self.push_existing(key, IoIntent::Required, req);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper registering one fresh logical byte-range request"
+    )]
+    pub(super) fn issue(
+        &mut self,
+        key: K,
+        range: Range<u64>,
+        intent: IoIntent,
+        kind: RangeKind,
+        row_group: usize,
+        leaf: usize,
+        page: Option<u32>,
+    ) -> RequestId {
+        let id = RequestId::fresh();
+        self.push_existing(
+            key,
+            intent,
+            IoRequest {
+                id,
+                range,
+                intent,
+                priority: 0,
+                kind,
+                row_group: u32::try_from(row_group).ok(),
+                column: u32::try_from(leaf).ok(),
+                page,
+            },
+        );
+        id
+    }
+
+    pub(super) fn drain(&mut self, out: &mut Vec<IoRequest>) {
+        for request in self.pending.drain(..) {
+            if let Some(entry) = self.outstanding.get_mut(&request.id) {
+                entry.drained = true;
+                self.pending_bytes -= entry.len;
+                self.in_flight_bytes += entry.len;
+            }
+            out.push(request);
+        }
+    }
+
+    pub(super) fn get(&self, id: RequestId) -> Option<&LedgerEntry<K>> {
+        self.outstanding.get(&id)
+    }
+
+    pub(super) fn take_abandoned(&mut self, id: RequestId) -> bool {
+        if let Some(len) = self.abandoned.remove(&id) {
+            self.in_flight_bytes -= len;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn complete(&mut self, id: RequestId) -> Option<LedgerEntry<K>> {
+        let entry = self.outstanding.remove(&id)?;
+        if entry.drained {
+            self.in_flight_bytes -= entry.len;
+        } else {
+            self.pending_bytes -= entry.len;
+            self.pending.retain(|r| r.id != id);
+        }
+        Some(entry)
+    }
+
+    pub(super) fn has_matching(&self, pred: impl Fn(&K) -> bool) -> bool {
+        self.outstanding.values().any(|entry| pred(&entry.key))
+    }
+
+    pub(super) fn abandon_where(&mut self, drop_key: impl Fn(&K) -> bool) {
+        self.pending.retain(|r| {
+            self.outstanding
+                .get(&r.id)
+                .is_none_or(|entry| !drop_key(&entry.key))
+        });
+        let abandoned = &mut self.abandoned;
+        let pending_bytes = &mut self.pending_bytes;
+        self.outstanding.retain(|&id, entry| {
+            if drop_key(&entry.key) {
+                if entry.drained {
+                    abandoned.insert(id, entry.len);
+                } else {
+                    *pending_bytes -= entry.len;
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub(super) fn abandon_all(&mut self) {
+        self.pending.clear();
+        self.pending_bytes = 0;
+        for (id, entry) in self.outstanding.drain() {
+            if entry.drained {
+                self.abandoned.insert(id, entry.len);
+            }
+        }
+    }
+
+    pub(super) fn clear_abandoned(&mut self) {
+        debug_assert!(
+            self.outstanding.is_empty() && self.pending.is_empty() && self.pending_bytes == 0
+        );
+        self.abandoned.clear();
+        self.in_flight_bytes = 0;
+    }
 }
 
 /// Validated per-leaf fetch plan (usage, chunk metadata, byte ranges, and
@@ -789,14 +999,16 @@ impl LeafFetchStore {
         true
     }
 
-    /// Flushes every required leaf slot covering `row_range` into `stepper`,
-    /// minting a compile-time [`Resident`] marker only once all required bytes
-    /// are delivered.
+    /// Flushes every required leaf slot covering the stepper's remaining row
+    /// span (`0..rg_rows` before stepping starts, otherwise
+    /// `stepper.orig_rg_cursor()..rg_rows`), minting a compile-time
+    /// [`Resident`] marker only once all required bytes are delivered.
     pub(crate) fn flush_all_resident(
         &mut self,
-        row_range: Range<usize>,
+        rg_rows: usize,
         stepper: &mut RowGroupStepper,
     ) -> Option<Resident> {
+        let row_range = resident_row_range(stepper, rg_rows);
         self.flush_range_into(row_range, ColumnUsage::ALL, stepper.state_mut())
             .then(Resident::from_flushed_store)
     }
@@ -831,6 +1043,99 @@ impl LeafFetchStore {
     }
 }
 
+/// Computes the row-group-local span whose remaining required leaf bytes must
+/// be delivered before `stepper` may transition to resident decoding.
+#[inline]
+pub(crate) fn resident_row_range(stepper: &RowGroupStepper, rg_rows: usize) -> Range<usize> {
+    let start = if stepper.is_started() {
+        stepper.orig_rg_cursor().min(rg_rows)
+    } else {
+        debug_assert_eq!(stepper.orig_rg_cursor(), 0);
+        0
+    };
+    start..rg_rows
+}
+
+/// On-demand [`ResidencySource`] backed by a row group's [`LeafFetchStore`].
+struct OnDemandSource<'a> {
+    store: &'a mut LeafFetchStore,
+}
+
+impl ResidencySource for OnDemandSource<'_> {
+    type Missing = LeafDemand;
+
+    fn ensure(
+        &mut self,
+        state: &mut RowGroupState,
+        usage: ColumnUsage,
+        rows: Range<usize>,
+    ) -> std::result::Result<(), LeafDemand> {
+        if self.store.flush_range_into(rows.clone(), usage, state) {
+            Ok(())
+        } else {
+            Err(LeafDemand { usage, rows })
+        }
+    }
+
+    fn is_on_demand(&self) -> bool {
+        true
+    }
+
+    fn gap_skips_payload_page(&self, gap: Range<usize>) -> bool {
+        self.store.gap_skips_payload_page(gap)
+    }
+}
+
+/// Advances an on-demand row group, pulling resident bytes from `store` and
+/// yielding [`RowGroupStep::NeedLeaves`] whenever required filter or output
+/// leaves are not yet available.
+pub(super) fn step_on_demand(
+    stepper: &mut RowGroupStepper,
+    store: &mut LeafFetchStore,
+    budget: &mut RowBudget,
+    pool: Option<&mut BufPool>,
+) -> Result<RowGroupStep> {
+    let mut source = OnDemandSource { store };
+    stepper.step_with_source(&mut source, budget, pool)
+}
+
+/// Mutually exclusive fetch and decode phase for an [`ActiveRowGroupDecode`].
+#[derive(Debug)]
+pub(crate) enum DecodePhase {
+    /// Awaiting initial bulk fetch for an unfiltered (or statically matched)
+    /// row group whose `offset` and `limit` were reserved upfront.
+    LoadingStatic {
+        offset_taken: usize,
+        limit_taken: usize,
+        /// Unstarted static selection kept so `tighten_limit` trims even
+        /// discontinuous `row_range()` bounds before decoding begins.
+        pending_selection: RowSelection,
+    },
+    /// Awaiting initial bulk fetch for a dynamically filtered row group.
+    LoadingDynamic,
+    /// Demand-driven per-window fetching (`FetchStrategy::FilterFirst`) for a
+    /// dynamically filtered row group governed by `FileDecoder::budget`.
+    OnDemand {
+        /// Whether a row-group hand-off has requested flushing the remaining
+        /// span (`resident_row_range`) before continuing.
+        handoff_requested: bool,
+        /// Whether `poll_batch` has begun driving this row group.
+        had_batch_poll: bool,
+    },
+    /// Every remaining required byte range has been flushed into `stepper`.
+    Resident {
+        resident: Resident,
+        /// Isolated budget owned by a static row group; `None` for dynamic row
+        /// groups, which are governed by `FileDecoder::budget`.
+        static_budget: Option<RowBudget>,
+        /// Whether `poll_batch` has begun driving this row group.
+        had_batch_poll: bool,
+        /// Whether this row group transitioned into resident decoding from
+        /// [`DecodePhase::OnDemand`].
+        from_on_demand: bool,
+    },
+}
+
 /// Active data-fetch and decode state unified across
 /// [`FetchStrategy::RowGroup`] and [`FetchStrategy::FilterFirst`].
 #[derive(Debug)]
@@ -838,26 +1143,10 @@ pub(crate) struct ActiveRowGroupDecode {
     pub(crate) plan_idx: usize,
     pub(crate) row_group: usize,
     pub(crate) rg_rows: usize,
-    pub(crate) strategy: FetchStrategy,
-    /// Global `offset` and `limit` reserved statically for an unfiltered row
-    /// group, restored if the unemitted front plan entry is cancelled.
-    pub(crate) offset_taken: usize,
-    pub(crate) limit_taken: usize,
-    /// Unstarted static selection kept while [`FetchStrategy::RowGroup`] awaits
-    /// its initial 1-RTT fetch so `tighten_limit` tightens even discontinuous
-    /// `row_range()` bounds before decoding begins.
-    pub(crate) pending_static_selection: Option<RowSelection>,
     /// Whether the matching entry at the front of `FileDecoder::plan` has
     /// already been popped.
     pub(crate) plan_popped: bool,
-    /// Whether `poll_batch` has begun driving this row group.
-    pub(crate) had_batch_poll: bool,
-    /// Remaining row span requested for a mid-row-group transition to a
-    /// standalone [`RowGroupDecoder`](super::RowGroupDecoder).
-    pub(crate) handoff_range: Option<Range<usize>>,
-    /// Residency witness minted once all remaining required bytes have been
-    /// flushed from `store` into `stepper`.
-    pub(crate) resident: Option<Resident>,
+    pub(crate) phase: DecodePhase,
     pub(crate) stepper: RowGroupStepper,
     pub(crate) store: LeafFetchStore,
 }
@@ -870,31 +1159,78 @@ impl ActiveRowGroupDecode {
         stepper: RowGroupStepper,
         resident: Resident,
     ) -> Self {
+        let static_budget = (!stepper.is_dynamic()).then(RowBudget::default);
         Self {
             plan_idx,
             row_group,
             rg_rows,
-            strategy: FetchStrategy::RowGroup,
-            offset_taken: 0,
-            limit_taken: 0,
-            pending_static_selection: None,
             plan_popped: true,
-            had_batch_poll: false,
-            handoff_range: None,
-            resident: Some(resident),
+            phase: DecodePhase::Resident {
+                resident,
+                static_budget,
+                had_batch_poll: false,
+                from_on_demand: false,
+            },
             stepper,
             store: LeafFetchStore::empty(),
         }
     }
 
     #[inline]
-    pub(crate) fn is_dynamic(&self) -> bool {
-        self.stepper.is_dynamic()
+    pub(crate) fn is_resident(&self) -> bool {
+        matches!(self.phase, DecodePhase::Resident { .. })
     }
 
     #[inline]
     pub(crate) fn has_live_stepper(&self) -> bool {
-        self.resident.is_some() || self.strategy == FetchStrategy::FilterFirst
+        matches!(
+            self.phase,
+            DecodePhase::Resident { .. } | DecodePhase::OnDemand { .. }
+        )
+    }
+
+    /// Returns the active [`RowBudget`] governing this row group: its isolated
+    /// static budget when resident and static (unbounded before stepping begins
+    /// because static offset/limit are already applied to the selection), or
+    /// `file_budget` when dynamic.
+    #[inline]
+    pub(crate) fn effective_budget(&self, file_budget: RowBudget) -> RowBudget {
+        match &self.phase {
+            DecodePhase::LoadingStatic { .. } => RowBudget::default(),
+            DecodePhase::LoadingDynamic | DecodePhase::OnDemand { .. } => file_budget,
+            DecodePhase::Resident { static_budget, .. } => static_budget.unwrap_or(file_budget),
+        }
+    }
+
+    /// Requeues any suspended window and flushes all remaining required leaf
+    /// bytes covering [`resident_row_range`], transitioning `self.phase` to
+    /// [`DecodePhase::Resident`] and recording omitted sparse pages once.
+    ///
+    /// Returns the existing witness untouched when already resident.
+    pub(crate) fn try_promote_resident(&mut self) -> Option<Resident> {
+        if let DecodePhase::Resident { resident, .. } = &self.phase {
+            return Some(*resident);
+        }
+        self.stepper.requeue_active_window();
+        let resident = self
+            .store
+            .flush_all_resident(self.rg_rows, &mut self.stepper)?;
+        self.stepper
+            .record_sparse_skipped_pages(self.store.total_omitted_pages());
+        let (static_budget, had_batch_poll, from_on_demand) = match &self.phase {
+            DecodePhase::LoadingStatic { .. } => (Some(RowBudget::default()), false, false),
+            DecodePhase::LoadingDynamic => (None, false, false),
+            DecodePhase::OnDemand { had_batch_poll, .. } => (None, *had_batch_poll, true),
+            DecodePhase::Resident { .. } => unreachable!(),
+        };
+        debug_assert_eq!(static_budget.is_none(), self.stepper.is_dynamic());
+        self.phase = DecodePhase::Resident {
+            resident,
+            static_budget,
+            had_batch_poll,
+            from_on_demand,
+        };
+        Some(resident)
     }
 }
 
@@ -913,7 +1249,7 @@ impl ActiveRowGroup {
         match self {
             Self::Bloom(s) => Some(s.plan_idx),
             Self::PageIndex(s) => Some(s.plan_idx),
-            Self::RowGroup(s) if s.resident.is_none() => Some(s.plan_idx),
+            Self::RowGroup(s) if !s.is_resident() => Some(s.plan_idx),
             Self::Idle | Self::RowGroup(_) | Self::Failed(_) => None,
         }
     }
