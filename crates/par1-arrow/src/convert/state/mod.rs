@@ -204,7 +204,9 @@ impl ArrowBatchConverter {
 
 struct BitmapOwner(Buffer);
 
-impl BufOwner for BitmapOwner {
+// SAFETY: `arrow_buffer::Buffer` stores a reference-counted immutable heap
+// allocation whose pointer and length stay unchanged across moves and calls.
+unsafe impl BufOwner for BitmapOwner {
     fn bytes(&self) -> &[u8] {
         self.0.as_slice()
     }

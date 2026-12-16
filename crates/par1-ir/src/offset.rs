@@ -48,6 +48,15 @@ pub trait Offset: sealed::Sealed + Copy + Ord + Default + Send + Sync + 'static 
     #[must_use]
     fn as_usize(self) -> usize;
 
+    /// The offset as a `usize`, returning `None` if it is negative or overflows
+    /// `usize`.
+    #[must_use]
+    fn try_as_usize(self) -> Option<usize>;
+
+    /// Checked addition within the offset's signed integer range.
+    #[must_use]
+    fn checked_add(self, rhs: Self) -> Option<Self>;
+
     /// The offset zero, as a function for generic contexts.
     #[inline]
     fn zero() -> Self {
@@ -83,6 +92,16 @@ impl Offset for i32 {
     #[inline]
     fn as_usize(self) -> usize {
         self as usize
+    }
+
+    #[inline]
+    fn try_as_usize(self) -> Option<usize> {
+        usize::try_from(self).ok()
+    }
+
+    #[inline]
+    fn checked_add(self, rhs: Self) -> Option<Self> {
+        Self::checked_add(self, rhs)
     }
 
     #[inline]
@@ -122,6 +141,16 @@ impl Offset for i64 {
     #[inline]
     fn as_usize(self) -> usize {
         self as usize
+    }
+
+    #[inline]
+    fn try_as_usize(self) -> Option<usize> {
+        usize::try_from(self).ok()
+    }
+
+    #[inline]
+    fn checked_add(self, rhs: Self) -> Option<Self> {
+        Self::checked_add(self, rhs)
     }
 
     #[inline]
