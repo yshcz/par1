@@ -46,6 +46,24 @@ pub enum ScalarValue {
     Int128(i128),
     /// A `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY`.
     Bytes(Bytes),
+    /// A timestamp measured in nanoseconds since the Unix epoch (`1970-01-01T00:00:00`).
+    ///
+    /// When `utc` is `true`, the literal is an instant matching UTC-adjusted
+    /// `Timestamp(_, Some(_))` columns; when `false`, it is a civil wall-clock
+    /// value matching `Timestamp(_, None)` columns. Converted to the target
+    /// column's unit using exact Euclidean bound tightening during filter
+    /// compilation.
+    TimestampNanos {
+        /// Nanoseconds relative to `1970-01-01T00:00:00`.
+        nanos: i128,
+        /// Whether this timestamp represents a UTC-adjusted instant.
+        utc: bool,
+    },
+    /// A wall-clock time of day in nanoseconds since midnight (`0..86_400_000_000_000`).
+    ///
+    /// Converted to the target `Time32` / `Time64` column's unit using exact
+    /// Euclidean bound tightening during filter compilation.
+    TimeNanos(i64),
 }
 
 /// A structured single-column predicate understood by the reader across every
