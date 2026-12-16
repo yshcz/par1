@@ -16,10 +16,10 @@
 use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::bit::{BitChunks, BitWordWriter, WordMask, low_bits, read_bits64_at, read_u64_le};
+use par1_ir::bitmap::BitBufferBuilder;
 
-use crate::bitpack::{
-    BitPackedSlice, Whole32, low_bits, packed_len, read_u64_le, unpack_groups_u32,
-};
+use crate::bitpack::{BitPackedSlice, Whole32, packed_len, unpack_groups_u32};
 
 /// Evaluates whether each dictionary key in `keys` (`keys.len() <= 64`, every
 /// key `< 64`) has its bit set in `mask`, returning a packed little-endian
@@ -47,7 +47,7 @@ pub fn match_keys_bitset64(keys: &[u32], mask: u64) -> u64 {
             return unsafe { match_keys_bitset64_avx2(keys, mask) };
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         if keys.len() >= 16 {
             return match_keys_bitset64_neon(keys, mask);
@@ -90,7 +90,7 @@ pub fn match_keys_bitset64_words(keys: &[u32], mask: u64, out: &mut [u64]) {
         }
     }
 
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         for (dst, chunk) in out[..need].iter_mut().zip(keys.chunks(64)) {
             *dst = if chunk.len() >= 16 {
@@ -101,7 +101,7 @@ pub fn match_keys_bitset64_words(keys: &[u32], mask: u64, out: &mut [u64]) {
         }
     }
 
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     for (dst, chunk) in out[..need].iter_mut().zip(keys.chunks(64)) {
         *dst = match_keys_bitset64_scalar(chunk, mask);
     }
@@ -139,10 +139,10 @@ unsafe fn match_keys_bitset64_words_avx2(keys: &[u32], mask: u64, out: &mut [u64
     let (full, tail) = keys.as_chunks::<64>();
     for (dst, block) in out.iter_mut().zip(full) {
         // SAFETY: AVX2 is active and `block` has 64 keys (`2 * 32`).
-        let lo = unsafe { eval32_avx2(block.as_ptr(), mask_lut, bit_lut, low3, fix_order) as u64 };
+        let lo = unsafe { match32_avx2(block.as_ptr(), mask_lut, bit_lut, low3, fix_order) as u64 };
         // SAFETY: `block[32..64]` has 32 keys.
         let hi = unsafe {
-            eval32_avx2(block.as_ptr().add(32), mask_lut, bit_lut, low3, fix_order) as u64
+            match32_avx2(block.as_ptr().add(32), mask_lut, bit_lut, low3, fix_order) as u64
         };
         *dst = lo | (hi << 32);
     }
@@ -151,7 +151,7 @@ unsafe fn match_keys_bitset64_words_avx2(keys: &[u32], mask: u64, out: &mut [u64
         if tail.len() >= 32 {
             // SAFETY: `tail` has at least 32 keys.
             let lo =
-                unsafe { eval32_avx2(tail.as_ptr(), mask_lut, bit_lut, low3, fix_order) as u64 };
+                unsafe { match32_avx2(tail.as_ptr(), mask_lut, bit_lut, low3, fix_order) as u64 };
             let hi = match_keys_bitset64_scalar(&tail[32..], mask);
             *last = lo | (hi << 32);
         } else {
@@ -178,7 +178,7 @@ unsafe fn match_keys_bitset64_avx2(keys: &[u32], mask: u64) -> u64 {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn eval32_avx2(
+unsafe fn match32_avx2(
     ptr: *const u32,
     mask_lut: std::arch::x86_64::__m256i,
     bit_lut: std::arch::x86_64::__m256i,
@@ -218,12 +218,11 @@ unsafe fn eval32_avx2(
 }
 
 /// Evaluates up to 64 keys (`< 64`) using aarch64 NEON `vqtbl4q_u8`.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline]
 fn match_keys_bitset64_neon(keys: &[u32], mask: u64) -> u64 {
     use std::arch::aarch64::{
-        uint8x16x4_t, vaddv_u8, vandq_u8, vcombine_u8, vcombine_u16, vget_high_u8, vget_low_u8,
-        vld1q_u8, vld1q_u32, vmovn_u16, vmovn_u32, vqtbl4q_u8,
+        uint8x16x4_t, vaddv_u8, vandq_u8, vget_high_u8, vget_low_u8, vld1q_u8, vqtbl4q_u8,
     };
 
     const POS_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
@@ -250,14 +249,7 @@ fn match_keys_bitset64_neon(keys: &[u32], mask: u64) -> u64 {
         let (chunks, tail) = keys.as_chunks::<16>();
         let mut out = 0u64;
         for (c, chunk) in chunks.iter().enumerate() {
-            let ptr = chunk.as_ptr();
-            let k0 = vld1q_u32(ptr);
-            let k1 = vld1q_u32(ptr.add(4));
-            let k2 = vld1q_u32(ptr.add(8));
-            let k3 = vld1q_u32(ptr.add(12));
-            let p01 = vcombine_u16(vmovn_u32(k0), vmovn_u32(k1));
-            let p23 = vcombine_u16(vmovn_u32(k2), vmovn_u32(k3));
-            let b = vcombine_u8(vmovn_u16(p01), vmovn_u16(p23));
+            let b = super::gather::pack_16_u32_to_u8(chunk.as_ptr());
             let hit = vqtbl4q_u8(tbl, b);
             let weighted = vandq_u8(hit, pos_weights);
             let lo = u64::from(vaddv_u8(vget_low_u8(weighted)));
@@ -292,8 +284,15 @@ pub enum DictKeyPred<'a> {
 }
 
 impl DictKeyPred<'_> {
+    /// Returns whether a pre-validated dictionary `key` satisfies this
+    /// predicate.
+    ///
+    /// Callers must ensure `key` lies within the variant's domain (`< 16` for
+    /// [`Self::Small16`], `< 64` for [`Self::Small64`], and `< words.len() * 64`
+    /// for [`Self::Wide`]).
     #[inline(always)]
-    fn matches(self, key: u32) -> bool {
+    #[must_use]
+    pub fn matches(self, key: u32) -> bool {
         match self {
             Self::None => false,
             Self::Single(needle) => key == needle,
@@ -304,6 +303,66 @@ impl DictKeyPred<'_> {
                 ((words[i / 64] >> (i % 64)) & 1) != 0
             }
         }
+    }
+
+    /// Evaluates pre-validated dictionary `keys` against `self`, writing
+    /// `keys.len().div_ceil(64)` packed little-endian match words into `out`
+    /// (clearing trailing bits at positions `>= keys.len()`) and returning the
+    /// number of words written.
+    ///
+    /// Callers must ensure every key lies within the variant's domain (`< 16`
+    /// for [`Self::Small16`], `< 64` for [`Self::Small64`], and
+    /// `< words.len() * 64` for [`Self::Wide`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `out.len() < keys.len().div_ceil(64)`.
+    pub fn match_slice(self, keys: &[u32], out: &mut [u64]) -> usize {
+        let n_words = keys.len().div_ceil(64);
+        assert!(
+            out.len() >= n_words,
+            "output word slice of {} words is shorter than required {n_words}",
+            out.len()
+        );
+        if keys.is_empty() {
+            return 0;
+        }
+        let dst = &mut out[..n_words];
+        match self {
+            Self::None => dst.fill(0),
+            Self::Single(needle) => {
+                crate::filter::MatchPrimitive::match_words_into(
+                    keys,
+                    crate::filter::PrimPred::Eq(needle),
+                    dst,
+                );
+            }
+            Self::Small16(mask) => {
+                debug_assert!(keys.iter().all(|&k| k < 16));
+                match_keys_bitset64_words(keys, u64::from(mask), dst);
+            }
+            Self::Small64(mask) => match_keys_bitset64_words(keys, mask, dst),
+            Self::Wide(words) => {
+                let (blocks, tail) = keys.as_chunks::<64>();
+                for (slot, block) in dst.iter_mut().zip(blocks) {
+                    let mut flags = [0u8; 64];
+                    for (flag, &k) in flags.iter_mut().zip(block) {
+                        let i = k as usize;
+                        *flag = ((words[i / 64] >> (i % 64)) & 1) as u8;
+                    }
+                    *slot = crate::bitops::pack_flags64(&flags);
+                }
+                if !tail.is_empty() {
+                    let mut flags = [0u8; 64];
+                    for (flag, &k) in flags.iter_mut().zip(tail) {
+                        let i = k as usize;
+                        *flag = ((words[i / 64] >> (i % 64)) & 1) as u8;
+                    }
+                    dst[blocks.len()] = crate::bitops::pack_flags64(&flags);
+                }
+            }
+        }
+        n_words
     }
 }
 
@@ -321,82 +380,6 @@ fn short_bitpack(bit_width: u8, need: usize, have: usize) -> ParquetError {
     ParquetError::eof_fmt(format_args!(
         "bit-packed dictionary run of width {bit_width} needs {need} bytes, got {have}"
     ))
-}
-
-/// Bit-aligned writer packing `1..=64`-bit chunks into `&mut [u64]`.
-struct WordWriter<'a> {
-    out: &'a mut [u64],
-    word_idx: usize,
-    bit_pos: u32,
-    cur: u64,
-}
-
-impl<'a> WordWriter<'a> {
-    #[inline(always)]
-    fn new(out: &'a mut [u64]) -> Self {
-        Self {
-            out,
-            word_idx: 0,
-            bit_pos: 0,
-            cur: 0,
-        }
-    }
-
-    /// Appends the low `n` (`1..=64`) bits of `bits` (bits `>= n` must be 0).
-    #[inline(always)]
-    fn push_bits(&mut self, bits: u64, n: u32) {
-        debug_assert!((1..=64).contains(&n));
-        debug_assert!(n == 64 || (bits >> n) == 0);
-        if self.bit_pos == 0 {
-            if n == 64 {
-                self.out[self.word_idx] = bits;
-                self.word_idx += 1;
-            } else {
-                self.cur = bits;
-                self.bit_pos = n;
-            }
-            return;
-        }
-        self.cur |= bits << self.bit_pos;
-        let sum = self.bit_pos + n;
-        if sum >= 64 {
-            self.out[self.word_idx] = self.cur;
-            self.word_idx += 1;
-            let rem = sum - 64;
-            self.cur = if rem == 0 {
-                0
-            } else {
-                bits >> (64 - self.bit_pos)
-            };
-            self.bit_pos = rem;
-        } else {
-            self.bit_pos = sum;
-        }
-    }
-
-    #[inline(always)]
-    fn finish(self) {
-        if self.bit_pos > 0 {
-            self.out[self.word_idx] = self.cur;
-        }
-    }
-}
-
-/// Reads `num_bits` (`1..=64`) LSB-first bits starting at bit index `start_bit`
-/// from `stream`, masking high bits `>= num_bits` to zero.
-///
-/// Callers must have already verified that `start_bit + num_bits` lies within
-/// the valid bit-packed payload prefix of `stream`.
-#[inline(always)]
-fn read_bits64(stream: &[u8], start_bit: usize, num_bits: usize) -> u64 {
-    debug_assert!((1..=64).contains(&num_bits));
-    let byte = start_bit >> 3;
-    let shift = (start_bit & 7) as u32;
-    let mut raw = read_u64_le(stream, byte) >> shift;
-    if shift as usize + num_bits > 64 {
-        raw |= read_u64_le(stream, byte + 8) << (64 - shift);
-    }
-    raw & low_bits(num_bits as u32)
 }
 
 /// Compacts the 32 even-indexed bits (`0, 2, ..., 62`) of `x` (with all odd
@@ -435,7 +418,7 @@ fn pred_mask16(pred: DictKeyPred<'_>, dict_len: usize, max_keys: usize) -> u16 {
 
 /// Evaluates `count` (`1..=64`) 1-bit keys using one word read and bitwise ops.
 #[inline(always)]
-fn eval_w1_range(
+fn match_w1_range(
     stream: &[u8],
     start_idx: usize,
     count: usize,
@@ -444,7 +427,7 @@ fn eval_w1_range(
     pred: DictKeyPred<'_>,
 ) -> Result<u64> {
     debug_assert!((1..=64).contains(&count));
-    let bits = read_bits64(stream, start_idx, count);
+    let bits = read_bits64_at(stream, start_idx, count);
     if need_bounds && bits != 0 {
         return Err(key_oob(1, dict_len));
     }
@@ -459,7 +442,7 @@ fn eval_w1_range(
 
 /// Evaluates `count` (`1..=32`) 2-bit keys in parallel via SWAR bit-plane ops.
 #[inline(always)]
-fn eval_w2_chunk32(
+fn match_w2_chunk32(
     stream: &[u8],
     start_idx: usize,
     count: usize,
@@ -469,7 +452,7 @@ fn eval_w2_chunk32(
 ) -> Result<u64> {
     const EVEN: u64 = 0x5555_5555_5555_5555;
     debug_assert!((1..=32).contains(&count));
-    let x = read_bits64(stream, start_idx * 2, count * 2);
+    let x = read_bits64_at(stream, start_idx * 2, count * 2);
     let valid = if count == 32 {
         EVEN
     } else {
@@ -513,7 +496,7 @@ fn eval_w2_chunk32(
 
 /// Evaluates `count` (`1..=64`) 2-bit keys via up to two SWAR 32-key passes.
 #[inline(always)]
-fn eval_w2_range(
+fn match_w2_range(
     stream: &[u8],
     start_idx: usize,
     count: usize,
@@ -524,17 +507,17 @@ fn eval_w2_range(
     debug_assert!((1..=64).contains(&count));
     let m = pred_mask16(pred, dict_len, 4);
     if count <= 32 {
-        return eval_w2_chunk32(stream, start_idx, count, dict_len, need_bounds, m);
+        return match_w2_chunk32(stream, start_idx, count, dict_len, need_bounds, m);
     }
-    let lo = eval_w2_chunk32(stream, start_idx, 32, dict_len, need_bounds, m)?;
-    let hi = eval_w2_chunk32(stream, start_idx + 32, count - 32, dict_len, need_bounds, m)?;
+    let lo = match_w2_chunk32(stream, start_idx, 32, dict_len, need_bounds, m)?;
+    let hi = match_w2_chunk32(stream, start_idx + 32, count - 32, dict_len, need_bounds, m)?;
     Ok(lo | (hi << 32))
 }
 
 /// Evaluates `count` (`1..=64`) 3- or 4-bit keys in register-resident 16-key
 /// chunks with hoisted match mask and deferred bounds validation.
 #[inline(always)]
-fn eval_w3_or_w4_range<const W: usize>(
+fn match_w3_or_w4_range<const W: usize>(
     stream: &[u8],
     start_idx: usize,
     count: usize,
@@ -551,7 +534,7 @@ fn eval_w3_or_w4_range<const W: usize>(
     let mut max_k = 0u64;
     while done < count {
         let take = (count - done).min(16);
-        let mut x = read_bits64(stream, (start_idx + done) * W, take * W);
+        let mut x = read_bits64_at(stream, (start_idx + done) * W, take * W);
         let mut chunk_bits = 0u64;
         if need_bounds {
             for i in 0..take {
@@ -584,7 +567,7 @@ fn eval_w3_or_w4_range<const W: usize>(
     clippy::too_many_arguments,
     reason = "internal helper matching the bit-packed range evaluation arguments"
 )]
-fn eval_range_dyn(
+fn match_range_dyn(
     w: usize,
     stream: &[u8],
     start_idx: usize,
@@ -596,13 +579,27 @@ fn eval_range_dyn(
 ) -> Result<u64> {
     debug_assert!((1..=64).contains(&count));
     match w {
-        1 => return eval_w1_range(stream, start_idx, count, dict_len, need_bounds, pred),
-        2 => return eval_w2_range(stream, start_idx, count, dict_len, need_bounds, pred),
+        1 => return match_w1_range(stream, start_idx, count, dict_len, need_bounds, pred),
+        2 => return match_w2_range(stream, start_idx, count, dict_len, need_bounds, pred),
         3 => {
-            return eval_w3_or_w4_range::<3>(stream, start_idx, count, dict_len, need_bounds, pred);
+            return match_w3_or_w4_range::<3>(
+                stream,
+                start_idx,
+                count,
+                dict_len,
+                need_bounds,
+                pred,
+            );
         }
         4 => {
-            return eval_w3_or_w4_range::<4>(stream, start_idx, count, dict_len, need_bounds, pred);
+            return match_w3_or_w4_range::<4>(
+                stream,
+                start_idx,
+                count,
+                dict_len,
+                need_bounds,
+                pred,
+            );
         }
         _ => {}
     }
@@ -695,13 +692,13 @@ fn pack_2x16_u8_to_u32_neon(
 /// `max_key` when `need_bounds` is true and emitting 32 match bits per block
 /// into `writer`. Hoists predicate setup / SIMD LUTs outside the block loop.
 #[inline(never)]
-fn eval_unpacked_blocks32(
+fn match_unpacked_blocks32(
     keys: &[u32],
     dict_len: usize,
     need_bounds: bool,
     pred: DictKeyPred<'_>,
     max_key: &mut u32,
-    writer: &mut WordWriter<'_>,
+    writer: &mut BitWordWriter<&mut [u64]>,
 ) -> Result<()> {
     debug_assert_eq!(keys.len() % 32, 0);
     if need_bounds {
@@ -775,10 +772,7 @@ fn eval_unpacked_blocks32(
         DictKeyPred::Small16(mask16) => {
             #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
             {
-                use std::arch::aarch64::{
-                    vcombine_u8, vcombine_u16, vld1q_u8, vld1q_u32, vmovn_u16, vmovn_u32,
-                    vqtbl1q_u8,
-                };
+                use std::arch::aarch64::{vld1q_u8, vqtbl1q_u8};
                 const WEIGHTS: [u8; 16] =
                     [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
                 let mut lut = [0u8; 16];
@@ -792,26 +786,8 @@ fn eval_unpacked_blocks32(
                     let w = vld1q_u8(WEIGHTS.as_ptr());
                     for block in blocks {
                         let p = block.as_ptr();
-                        let lo_b = vcombine_u8(
-                            vmovn_u16(vcombine_u16(
-                                vmovn_u32(vld1q_u32(p)),
-                                vmovn_u32(vld1q_u32(p.add(4))),
-                            )),
-                            vmovn_u16(vcombine_u16(
-                                vmovn_u32(vld1q_u32(p.add(8))),
-                                vmovn_u32(vld1q_u32(p.add(12))),
-                            )),
-                        );
-                        let hi_b = vcombine_u8(
-                            vmovn_u16(vcombine_u16(
-                                vmovn_u32(vld1q_u32(p.add(16))),
-                                vmovn_u32(vld1q_u32(p.add(20))),
-                            )),
-                            vmovn_u16(vcombine_u16(
-                                vmovn_u32(vld1q_u32(p.add(24))),
-                                vmovn_u32(vld1q_u32(p.add(28))),
-                            )),
-                        );
+                        let lo_b = super::gather::pack_16_u32_to_u8(p);
+                        let hi_b = super::gather::pack_16_u32_to_u8(p.add(16));
                         let bits32 = pack_2x16_u8_to_u32_neon(
                             vqtbl1q_u8(tbl, lo_b),
                             vqtbl1q_u8(tbl, hi_b),
@@ -834,10 +810,7 @@ fn eval_unpacked_blocks32(
         DictKeyPred::Small64(mask64) => {
             #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
             {
-                use std::arch::aarch64::{
-                    uint8x16x4_t, vcombine_u8, vcombine_u16, vld1q_u8, vld1q_u32, vmovn_u16,
-                    vmovn_u32, vqtbl4q_u8,
-                };
+                use std::arch::aarch64::{uint8x16x4_t, vld1q_u8, vqtbl4q_u8};
                 const WEIGHTS: [u8; 16] =
                     [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
                 let mut lut = [0u8; 64];
@@ -856,26 +829,8 @@ fn eval_unpacked_blocks32(
                     let w = vld1q_u8(WEIGHTS.as_ptr());
                     for block in blocks {
                         let p = block.as_ptr();
-                        let lo_b = vcombine_u8(
-                            vmovn_u16(vcombine_u16(
-                                vmovn_u32(vld1q_u32(p)),
-                                vmovn_u32(vld1q_u32(p.add(4))),
-                            )),
-                            vmovn_u16(vcombine_u16(
-                                vmovn_u32(vld1q_u32(p.add(8))),
-                                vmovn_u32(vld1q_u32(p.add(12))),
-                            )),
-                        );
-                        let hi_b = vcombine_u8(
-                            vmovn_u16(vcombine_u16(
-                                vmovn_u32(vld1q_u32(p.add(16))),
-                                vmovn_u32(vld1q_u32(p.add(20))),
-                            )),
-                            vmovn_u16(vcombine_u16(
-                                vmovn_u32(vld1q_u32(p.add(24))),
-                                vmovn_u32(vld1q_u32(p.add(28))),
-                            )),
-                        );
+                        let lo_b = super::gather::pack_16_u32_to_u8(p);
+                        let hi_b = super::gather::pack_16_u32_to_u8(p.add(16));
                         let bits32 = pack_2x16_u8_to_u32_neon(
                             vqtbl4q_u8(tbl, lo_b),
                             vqtbl4q_u8(tbl, hi_b),
@@ -920,14 +875,14 @@ fn eval_unpacked_blocks32(
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-unsafe fn eval_groups32_fused_avx2(
+unsafe fn match_groups32_fused_avx2(
     width: usize,
     src: *const u8,
     groups32: usize,
     dict_len: usize,
     need_bounds: bool,
     pred: DictKeyPred<'_>,
-    writer: &mut WordWriter<'_>,
+    writer: &mut BitWordWriter<&mut [u64]>,
 ) -> Result<u32> {
     use std::arch::x86_64::{
         _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi256_ps,
@@ -1090,7 +1045,7 @@ unsafe fn eval_groups32_fused_avx2(
     clippy::too_many_arguments,
     reason = "internal helper mirroring match_bitpacked_keys plus precomputed need_bounds"
 )]
-fn eval_bitpacked(
+fn match_bitpacked(
     bit_width: u8,
     slice: BitPackedSlice<'_>,
     offset: usize,
@@ -1103,12 +1058,55 @@ fn eval_bitpacked(
     let w = usize::from(bit_width);
     let data = slice.data();
     let stream = slice.stream();
+    if bit_width == 1 {
+        let chunks = BitChunks::new(stream, offset, len);
+        let mask = pred_mask16(pred, dict_len, 2);
+        for (slot, (bits, width)) in out.iter_mut().zip(chunks.iter_sized()) {
+            if need_bounds && bits != 0 {
+                return Err(key_oob(1, dict_len));
+            }
+            let valid = low_bits(width as u32);
+            *slot = match mask {
+                0 => 0,
+                1 => (!bits) & valid,
+                2 => bits,
+                _ => valid,
+            };
+        }
+        return Ok(());
+    }
+    if bit_width == 2 {
+        let m = pred_mask16(pred, dict_len, 4);
+        let mut pos = 0usize;
+        for slot in out.iter_mut() {
+            let take = (len - pos).min(64);
+            if take == 0 {
+                break;
+            }
+            *slot = if take <= 32 {
+                match_w2_chunk32(stream, offset + pos, take, dict_len, need_bounds, m)?
+            } else {
+                let lo = match_w2_chunk32(stream, offset + pos, 32, dict_len, need_bounds, m)?;
+                let hi = match_w2_chunk32(
+                    stream,
+                    offset + pos + 32,
+                    take - 32,
+                    dict_len,
+                    need_bounds,
+                    m,
+                )?;
+                lo | (hi << 32)
+            };
+            pos += take;
+        }
+        return Ok(());
+    }
     let split = Whole32::new_dyn(w, data, offset, len);
-    let mut writer = WordWriter::new(out);
+    let mut writer = BitWordWriter::new(out);
     let mut max_key = 0u32;
 
     if split.head > 0 {
-        let bits = eval_range_dyn(
+        let bits = match_range_dyn(
             w,
             stream,
             offset,
@@ -1135,7 +1133,7 @@ fn eval_bitpacked(
                 // SAFETY: `safe_groups32_dyn` verified AVX2 support and readable
                 // slack bytes in `slice.stream()[first_byte..]`.
                 let amax = unsafe {
-                    eval_groups32_fused_avx2(
+                    match_groups32_fused_avx2(
                         w,
                         slice.stream().as_ptr().add(first_byte),
                         avx_groups,
@@ -1174,7 +1172,7 @@ fn eval_bitpacked(
             // SAFETY: `unpack_groups_u32` initialized all `batch * 32` slots.
             let keys =
                 unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u32>(), batch * 32) };
-            eval_unpacked_blocks32(keys, dict_len, need_bounds, pred, &mut max_key, &mut writer)?;
+            match_unpacked_blocks32(keys, dict_len, need_bounds, pred, &mut max_key, &mut writer)?;
             src_at += bytes;
             rem -= batch;
         }
@@ -1185,7 +1183,7 @@ fn eval_bitpacked(
     let mut cur = tail_start;
     while tail_rem > 0 {
         let take = tail_rem.min(64);
-        let bits = eval_range_dyn(
+        let bits = match_range_dyn(
             w,
             stream,
             cur,
@@ -1207,10 +1205,216 @@ fn eval_bitpacked(
     Ok(())
 }
 
+fn validate_bitpacked_range(
+    bit_width: u8,
+    slice_len: usize,
+    offset: usize,
+    len: usize,
+) -> Result<()> {
+    if bit_width > 32 {
+        return Err(ParquetError::general_fmt(format_args!(
+            "dictionary bit width {bit_width} exceeds 32"
+        )));
+    }
+    let end_idx = offset
+        .checked_add(len)
+        .ok_or_else(|| ParquetError::eof("bit-packed dictionary run index overflow"))?;
+    let need_bytes = packed_len(end_idx, bit_width)
+        .ok_or_else(|| ParquetError::eof("bit-packed dictionary run byte overflow"))?;
+    if need_bytes > slice_len {
+        return Err(short_bitpack(bit_width, need_bytes, slice_len));
+    }
+    Ok(())
+}
+
+/// Evaluates only the set positions of `sel_word` starting at `base_idx`,
+/// bounds-checking selected keys against `dict_len`.
+#[inline]
+fn match_sparse_selected_word(
+    bit_width: u8,
+    slice: BitPackedSlice<'_>,
+    base_idx: usize,
+    sel_word: u64,
+    dict_len: usize,
+    pred: DictKeyPred<'_>,
+) -> Result<u64> {
+    if sel_word == 0 {
+        return Ok(0);
+    }
+    if bit_width == 0 {
+        if dict_len == 0 {
+            return Err(key_oob(0, 0));
+        }
+        return Ok(if pred.matches(0) { sel_word } else { 0 });
+    }
+    let mut hit_w = 0u64;
+    slice.for_each_selected(bit_width, base_idx, sel_word, |i, k| {
+        if k as usize >= dict_len {
+            return Err(key_oob(k, dict_len));
+        }
+        if pred.matches(k) {
+            hit_w |= 1u64 << i;
+        }
+        Ok(())
+    })?;
+    Ok(hit_w)
+}
+
+/// Matches the selected subset of `len` bit-packed dictionary keys of
+/// `bit_width` bits starting at value index `offset` in `slice`, governed by
+/// `sel`, appending `len` match bits (cleared on unselected positions) to
+/// `out`.
+///
+/// Only selected keys are bounds-checked against `dict_len`. Zero words in
+/// `sel` are skipped without reading keys, sparse words (`popcount <= 4`) use
+/// [`BitPackedSlice::for_each_selected`], and up to four consecutive dense
+/// words coalesce into [`match_bitpacked_keys`] with a sparse fallback when an
+/// unselected key is out of bounds.
+///
+/// # Errors
+///
+/// Returns an error if `bit_width > 32`, `offset + len` overflows or exceeds
+/// `slice.len()`, or any selected key is `>= dict_len`.
+///
+/// # Panics
+///
+/// Panics if `sel.len() != len`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors match_bitpacked_keys with an additional selection mask"
+)]
+pub fn match_bitpacked_keys_selected(
+    bit_width: u8,
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    len: usize,
+    sel: WordMask<'_>,
+    dict_len: usize,
+    pred: DictKeyPred<'_>,
+    out: &mut BitBufferBuilder,
+) -> Result<()> {
+    const SPARSE_THRESH: u32 = 4;
+    assert_eq!(sel.len(), len, "selection mask length mismatch");
+    if len == 0 {
+        return Ok(());
+    }
+    validate_bitpacked_range(bit_width, slice.len(), offset, len)?;
+
+    let need_bounds = (1u64 << bit_width) > (dict_len as u64);
+    if matches!(pred, DictKeyPred::None) && !need_bounds {
+        out.append_n(len, false);
+        return Ok(());
+    }
+    if bit_width == 1 && !need_bounds {
+        match pred_mask16(pred, dict_len, 2) {
+            0 => out.append_n(len, false),
+            3 => {
+                let mut pos = 0usize;
+                while pos < len {
+                    let (sw, width) = sel.word_at_bounded(pos, len - pos);
+                    out.append_word(sw, width);
+                    pos += width;
+                }
+            }
+            2 => {
+                let mut pos = 0usize;
+                for (kw, width) in BitChunks::new(slice.data(), offset, len).iter_sized() {
+                    let (sw, _) = sel.word_at_bounded(pos, width);
+                    out.append_word(kw & sw, width);
+                    pos += width;
+                }
+            }
+            _ => {
+                let mut pos = 0usize;
+                for (kw, width) in BitChunks::new(slice.data(), offset, len).iter_sized() {
+                    let (sw, _) = sel.word_at_bounded(pos, width);
+                    out.append_word((!kw) & sw, width);
+                    pos += width;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let mut pos = 0usize;
+    let mut words = [0u64; 4];
+    while pos < len {
+        let (w, width) = sel.word_at_bounded(pos, len - pos);
+        if w == 0 {
+            out.append_n(width, false);
+            pos += width;
+            continue;
+        }
+        let pop = w.count_ones();
+        if pop <= SPARSE_THRESH {
+            let hit_w =
+                match_sparse_selected_word(bit_width, slice, offset + pos, w, dict_len, pred)?;
+            out.append_word(hit_w, width);
+            pos += width;
+            continue;
+        }
+        let mut dense_words = [(0u64, 0usize); 4];
+        dense_words[0] = (w, width);
+        let mut n_dense = 1usize;
+        let mut chunk_rows = width;
+        let mut chunk_sel = pop as usize;
+        while n_dense < dense_words.len() && pos + chunk_rows < len {
+            let (nw, nwidth) = sel.word_at_bounded(pos + chunk_rows, len - (pos + chunk_rows));
+            let npop = nw.count_ones();
+            if npop <= SPARSE_THRESH {
+                break;
+            }
+            dense_words[n_dense] = (nw, nwidth);
+            n_dense += 1;
+            chunk_rows += nwidth;
+            chunk_sel += npop as usize;
+        }
+        let n_words = chunk_rows.div_ceil(64);
+        match match_bitpacked_keys(
+            bit_width,
+            slice,
+            offset + pos,
+            chunk_rows,
+            dict_len,
+            pred,
+            &mut words[..n_words],
+        ) {
+            Ok(()) => {
+                for (wi, &(dw, dwidth)) in dense_words[..n_dense].iter().enumerate() {
+                    out.append_word(words[wi] & dw, dwidth);
+                }
+            }
+            Err(e) if chunk_sel == chunk_rows => return Err(e),
+            Err(_) => {
+                let mut sub_off = 0usize;
+                for &(dw, dwidth) in &dense_words[..n_dense] {
+                    let hit_w = match_sparse_selected_word(
+                        bit_width,
+                        slice,
+                        offset + pos + sub_off,
+                        dw,
+                        dict_len,
+                        pred,
+                    )?;
+                    out.append_word(hit_w, dwidth);
+                    sub_off += dwidth;
+                }
+            }
+        }
+        pos += chunk_rows;
+    }
+    Ok(())
+}
+
 /// Matches `len` bit-packed dictionary keys of `bit_width` bits starting at
 /// value index `offset` in `slice`, validating that every key is `< dict_len`
 /// and writing `len.div_ceil(64)` little-endian match words into `out` (with
 /// trailing bits `>= len` zeroed).
+///
+/// # Errors
+///
+/// Returns an error if `bit_width > 32`, `offset + len` overflows or exceeds
+/// `slice.len()`, or any key in the range is `>= dict_len`.
 ///
 /// # Panics
 ///
@@ -1233,19 +1437,7 @@ pub fn match_bitpacked_keys(
     if len == 0 {
         return Ok(());
     }
-    if bit_width > 32 {
-        return Err(ParquetError::general_fmt(format_args!(
-            "dictionary bit width {bit_width} exceeds 32"
-        )));
-    }
-    let end_idx = offset
-        .checked_add(len)
-        .ok_or_else(|| ParquetError::eof("bit-packed dictionary run index overflow"))?;
-    let need_bytes = packed_len(end_idx, bit_width)
-        .ok_or_else(|| ParquetError::eof("bit-packed dictionary run byte overflow"))?;
-    if need_bytes > slice.len() {
-        return Err(short_bitpack(bit_width, need_bytes, slice.len()));
-    }
+    validate_bitpacked_range(bit_width, slice.len(), offset, len)?;
     if dict_len == 0 {
         return Err(key_oob(0, 0));
     }
@@ -1275,28 +1467,28 @@ pub fn match_bitpacked_keys(
         let stream = slice.stream();
         match bit_width {
             1 => {
-                out[0] = eval_w1_range(stream, offset, len, dict_len, need_bounds, pred)?;
+                out[0] = match_w1_range(stream, offset, len, dict_len, need_bounds, pred)?;
                 return Ok(());
             }
             2 => {
-                out[0] = eval_w2_range(stream, offset, len, dict_len, need_bounds, pred)?;
+                out[0] = match_w2_range(stream, offset, len, dict_len, need_bounds, pred)?;
                 return Ok(());
             }
             3 => {
                 out[0] =
-                    eval_w3_or_w4_range::<3>(stream, offset, len, dict_len, need_bounds, pred)?;
+                    match_w3_or_w4_range::<3>(stream, offset, len, dict_len, need_bounds, pred)?;
                 return Ok(());
             }
             4 => {
                 out[0] =
-                    eval_w3_or_w4_range::<4>(stream, offset, len, dict_len, need_bounds, pred)?;
+                    match_w3_or_w4_range::<4>(stream, offset, len, dict_len, need_bounds, pred)?;
                 return Ok(());
             }
             _ => {}
         }
     }
 
-    eval_bitpacked(
+    match_bitpacked(
         bit_width,
         slice,
         offset,
@@ -1428,7 +1620,7 @@ mod tests {
                         }
                     }
 
-                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
                     if len <= 64 {
                         assert_eq!(
                             match_keys_bitset64_neon(keys, mask),
@@ -1645,5 +1837,182 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn pack_keys_lsb(bw: u8, keys: &[u32]) -> Vec<u8> {
+        let mut out = vec![0u8; (keys.len() * usize::from(bw)).div_ceil(8)];
+        for (i, &k) in keys.iter().enumerate() {
+            for b in 0..usize::from(bw) {
+                if (k >> b) & 1 != 0 {
+                    let bit = i * usize::from(bw) + b;
+                    out[bit / 8] |= 1u8 << (bit % 8);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn long_narrow_w1_w2_and_match_slice_match_scalar() {
+        let mut rng = StdRng::seed_from_u64(0x1200_CAFE);
+        for bw in [1u8, 2] {
+            let domain = 1u32 << bw;
+            for dict_len in [1usize, domain as usize] {
+                let valid_max = dict_len.min(domain as usize) as u32;
+                let mask16 = rng.random::<u16>();
+                let pred = DictKeyPred::Small16(mask16);
+                for offset in [0usize, 1, 5, 7] {
+                    for len in [63usize, 64, 65, 128, 193] {
+                        let keys: Vec<u32> = (0..offset + len)
+                            .map(|_| rng.random_range(0..valid_max))
+                            .collect();
+                        let packed = pack_keys_lsb(bw, &keys);
+                        let mut got = vec![0xAAAA_AAAAu64; len.div_ceil(64)];
+                        match_bitpacked_keys(
+                            bw,
+                            BitPackedSlice::new(&packed),
+                            offset,
+                            len,
+                            dict_len,
+                            pred,
+                            &mut got,
+                        )
+                        .unwrap();
+                        let mut from_slice = vec![0u64; len.div_ceil(64)];
+                        assert_eq!(
+                            pred.match_slice(&keys[offset..offset + len], &mut from_slice),
+                            len.div_ceil(64)
+                        );
+                        assert_eq!(got, from_slice, "bw={bw} off={offset} len={len}");
+                    }
+                }
+            }
+        }
+        let wide = [0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210];
+        let preds = [
+            (16u32, DictKeyPred::None),
+            (16, DictKeyPred::Single(9)),
+            (16, DictKeyPred::Small16(0xA55A)),
+            (64, DictKeyPred::Small64(wide[0])),
+            (128, DictKeyPred::Wide(&wide)),
+        ];
+        for (limit, pred) in preds {
+            for len in [0usize, 1, 63, 64, 65, 128] {
+                let keys: Vec<u32> = (0..len).map(|_| rng.random_range(0..limit)).collect();
+                let mut got = vec![u64::MAX; len.div_ceil(64)];
+                assert_eq!(pred.match_slice(&keys, &mut got), len.div_ceil(64));
+                for (i, &k) in keys.iter().enumerate() {
+                    assert_eq!((got[i / 64] >> (i % 64)) & 1 != 0, pred.matches(k));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn for_each_selected_and_match_selected_cover_slack_and_unselected_oob() {
+        let mut rng = StdRng::seed_from_u64(0x5E1E_C701);
+        for bw in [0u8, 1, 3, 7, 13, 32] {
+            let mask_w = low_bits(u32::from(bw));
+            let keys: Vec<u32> = (0..80)
+                .map(|_| (u64::from(rng.random::<u32>()) & mask_w) as u32)
+                .collect();
+            let packed = pack_keys_lsb(bw, &keys);
+            let mut with_slack = packed.clone();
+            with_slack.extend_from_slice(&[0xFF; 16]);
+            let sel = 0x8000_1004_0020_0005u64;
+            for slice in [
+                BitPackedSlice::new(&packed),
+                BitPackedSlice::from_stream(&with_slack, packed.len()),
+            ] {
+                let mut seen = Vec::new();
+                let Ok(()) =
+                    slice.for_each_selected::<std::convert::Infallible>(bw, 9, sel, |i, v| {
+                        seen.push((i, v));
+                        Ok(())
+                    });
+                let want: Vec<(usize, u32)> = (0..64)
+                    .filter(|&i| (sel >> i) & 1 != 0)
+                    .map(|i| (i, keys[9 + i]))
+                    .collect();
+                assert_eq!(seen, want, "bw={bw}");
+            }
+        }
+
+        let sel_words = [
+            0x0000_0001_0000_0010u64,
+            0xFFFF_FFFF_FFFF_FFFF,
+            0x0000_0000_0000_0000,
+            0xF0F0_F0F0_0F0F_0F0F,
+            0x0000_0000_00FF_00FF,
+            0x5555_5555_5555_5555,
+        ];
+        for bw in [0u8, 1, 2, 5, 13] {
+            let dict_len = if bw == 0 { 1 } else { (1usize << bw) - 1 };
+            let pred = DictKeyPred::Single(0);
+            for offset in [0usize, 3] {
+                for sel_off in [0usize, 5, 63] {
+                    for len in [0usize, 1, 63, 64, 65, 128, 300] {
+                        let sel = WordMask::try_new(&sel_words, sel_off, len).unwrap();
+                        let mut keys = vec![0u32; offset + len];
+                        for i in 0..len {
+                            let selected = (sel.word_at_bounded(i, 1).0 & 1) != 0;
+                            keys[offset + i] = if !selected && bw > 0 {
+                                dict_len as u32
+                            } else {
+                                rng.random_range(0..dict_len as u32)
+                            };
+                        }
+                        let packed = pack_keys_lsb(bw, &keys);
+                        let mut out = BitBufferBuilder::new(len);
+                        match_bitpacked_keys_selected(
+                            bw,
+                            BitPackedSlice::new(&packed),
+                            offset,
+                            len,
+                            sel,
+                            dict_len,
+                            pred,
+                            &mut out,
+                        )
+                        .unwrap();
+                        assert_eq!(out.len(), len);
+                        for i in 0..len {
+                            let selected = (sel.word_at_bounded(i, 1).0 & 1) != 0;
+                            assert_eq!(out.get_bit(i), selected && pred.matches(keys[offset + i]));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Empty selection succeeds even when `dict_len == 0`; selecting any row fails.
+        let zero_sel = WordMask::try_new(&[0u64], 0, 8).unwrap();
+        let one_sel = WordMask::try_new(&[1u64 << 3], 0, 8).unwrap();
+        let mut out = BitBufferBuilder::new(8);
+        match_bitpacked_keys_selected(
+            0,
+            BitPackedSlice::new(&[]),
+            0,
+            8,
+            zero_sel,
+            0,
+            DictKeyPred::None,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.iter().filter(|&b| b).count(), 0);
+        assert!(
+            match_bitpacked_keys_selected(
+                0,
+                BitPackedSlice::new(&[]),
+                0,
+                8,
+                one_sel,
+                0,
+                DictKeyPred::None,
+                &mut out,
+            )
+            .is_err()
+        );
     }
 }

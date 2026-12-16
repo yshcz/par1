@@ -63,237 +63,150 @@ pub struct Int96Timestamp {
 }
 
 /// One Arrow field and how a decoder assembles it from Parquet leaf columns.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParquetField {
-    field: FieldRef,
-    rep_level: i16,
-    def_level: i16,
-    nullable: bool,
-    kind: ParquetFieldKind,
-    lossy: Option<LossyTarget>,
-}
+pub type ParquetField = ir::ParquetField<FieldRef>;
 
 /// The shape of a [`ParquetField`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum ParquetFieldKind {
-    /// A leaf column, decoded to the type of the field.
-    Primitive {
-        /// The index of the leaf column in the Parquet schema.
-        leaf: usize,
-    },
-    /// A struct of the fields, in the order of the Arrow struct.
-    Struct {
-        /// The fields.
-        children: Vec<ParquetField>,
-    },
-    /// A list (of any Arrow list type) of the element.
-    List {
-        /// The element.
-        element: Box<ParquetField>,
-    },
-    /// A map of the key and the value.
-    Map {
-        /// The key.
-        key: Box<ParquetField>,
-        /// The value.
-        value: Box<ParquetField>,
-    },
-}
+pub type ParquetFieldKind = ir::ParquetFieldKind<FieldRef>;
 
-impl ParquetField {
-    fn from_ir(root: &ir::ParquetField) -> Result<Self> {
-        fn wrap_field(base: &ir::IrField, data_type: DataType) -> FieldRef {
-            let field = arrow_schema::Field::new(base.name(), data_type, base.is_nullable())
-                .with_metadata(
-                    base.metadata()
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect::<Metadata>(),
-                );
-            Arc::new(field)
-        }
-        enum Step<'a> {
-            Enter(&'a ir::ParquetField),
-            Struct(&'a ir::ParquetField, usize),
-            List(&'a ir::ParquetField),
-            Map(&'a ir::ParquetField),
-        }
-        let mut stack = vec![Step::Enter(root)];
-        let mut out: Vec<Self> = Vec::new();
-        while let Some(step) = stack.pop() {
-            match step {
-                Step::Enter(node) => match node.kind() {
-                    ir::ParquetFieldKind::Primitive { leaf } => out.push(Self {
-                        field: field_to_arrow(node.field())?,
-                        rep_level: node.rep_level(),
-                        def_level: node.def_level(),
-                        nullable: node.nullable(),
-                        kind: ParquetFieldKind::Primitive { leaf: *leaf },
-                        lossy: node.lossy(),
-                    }),
-                    ir::ParquetFieldKind::Struct { children } => {
-                        stack.push(Step::Struct(node, children.len()));
-                        for child in children.iter().rev() {
-                            stack.push(Step::Enter(child));
-                        }
+fn arrow_field_from_ir(root: &ir::ParquetField) -> Result<ParquetField> {
+    fn wrap_field(base: &ir::IrField, data_type: DataType) -> FieldRef {
+        let field = arrow_schema::Field::new(base.name(), data_type, base.is_nullable())
+            .with_metadata(
+                base.metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<Metadata>(),
+            );
+        Arc::new(field)
+    }
+    enum Step<'a> {
+        Enter(&'a ir::ParquetField),
+        Struct(&'a ir::ParquetField, usize),
+        List(&'a ir::ParquetField),
+        Map(&'a ir::ParquetField),
+    }
+    let mut stack = vec![Step::Enter(root)];
+    let mut out: Vec<ParquetField> = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(node) => match node.kind() {
+                ir::ParquetFieldKind::Primitive { leaf } => out.push(
+                    ParquetField::new(
+                        field_to_arrow(node.field())?,
+                        node.rep_level(),
+                        node.def_level(),
+                        node.nullable(),
+                        ParquetFieldKind::Primitive { leaf: *leaf },
+                    )
+                    .with_lossy(node.lossy()),
+                ),
+                ir::ParquetFieldKind::Struct { children } => {
+                    stack.push(Step::Struct(node, children.len()));
+                    for child in children.iter().rev() {
+                        stack.push(Step::Enter(child));
                     }
-                    ir::ParquetFieldKind::List { element } => {
-                        stack.push(Step::List(node));
-                        stack.push(Step::Enter(element));
-                    }
-                    ir::ParquetFieldKind::Map { key, value } => {
-                        stack.push(Step::Map(node));
-                        stack.push(Step::Enter(value));
-                        stack.push(Step::Enter(key));
-                    }
-                },
-                Step::Struct(node, count) => {
-                    let start = out.len() - count;
-                    let children = out.split_off(start);
-                    let fields = children.iter().map(|c| Arc::clone(&c.field)).collect();
-                    out.push(Self {
-                        field: wrap_field(node.field(), DataType::Struct(fields)),
-                        rep_level: node.rep_level(),
-                        def_level: node.def_level(),
-                        nullable: node.nullable(),
-                        kind: ParquetFieldKind::Struct { children },
-                        lossy: node.lossy(),
-                    });
                 }
-                Step::List(node) => {
-                    let element = out.pop().expect("list element built");
-                    let item = Arc::clone(&element.field);
-                    let dt = match node.field().data_type() {
-                        ir::IrType::LargeList(_) => DataType::LargeList(item),
-                        ir::IrType::ListView(_) => DataType::ListView(item),
-                        ir::IrType::LargeListView(_) => DataType::LargeListView(item),
-                        ir::IrType::FixedSizeList(_, n) => DataType::FixedSizeList(
-                            item,
-                            i32::try_from(*n).map_err(|_| {
-                                ParquetError::invalid_input(
-                                    "fixed-size list length exceeds i32::MAX",
-                                )
-                            })?,
-                        ),
-                        _ => DataType::List(item),
-                    };
-                    out.push(Self {
-                        field: wrap_field(node.field(), dt),
-                        rep_level: node.rep_level(),
-                        def_level: node.def_level(),
-                        nullable: node.nullable(),
-                        kind: ParquetFieldKind::List {
+                ir::ParquetFieldKind::List { element } => {
+                    stack.push(Step::List(node));
+                    stack.push(Step::Enter(element));
+                }
+                ir::ParquetFieldKind::Map { key, value } => {
+                    stack.push(Step::Map(node));
+                    stack.push(Step::Enter(value));
+                    stack.push(Step::Enter(key));
+                }
+            },
+            Step::Struct(node, count) => {
+                let start = out.len() - count;
+                let children = out.split_off(start);
+                let fields = children.iter().map(|c| Arc::clone(c.field())).collect();
+                out.push(
+                    ParquetField::new(
+                        wrap_field(node.field(), DataType::Struct(fields)),
+                        node.rep_level(),
+                        node.def_level(),
+                        node.nullable(),
+                        ParquetFieldKind::Struct { children },
+                    )
+                    .with_lossy(node.lossy()),
+                );
+            }
+            Step::List(node) => {
+                let element = out.pop().expect("list element built");
+                let item = Arc::clone(element.field());
+                let dt = match node.field().data_type() {
+                    ir::IrType::LargeList(_) => DataType::LargeList(item),
+                    ir::IrType::ListView(_) => DataType::ListView(item),
+                    ir::IrType::LargeListView(_) => DataType::LargeListView(item),
+                    ir::IrType::FixedSizeList(_, n) => DataType::FixedSizeList(
+                        item,
+                        i32::try_from(*n).map_err(|_| {
+                            ParquetError::invalid_input("fixed-size list length exceeds i32::MAX")
+                        })?,
+                    ),
+                    _ => DataType::List(item),
+                };
+                out.push(
+                    ParquetField::new(
+                        wrap_field(node.field(), dt),
+                        node.rep_level(),
+                        node.def_level(),
+                        node.nullable(),
+                        ParquetFieldKind::List {
                             element: Box::new(element),
                         },
-                        lossy: node.lossy(),
-                    });
-                }
-                Step::Map(node) => {
-                    let value = out.pop().expect("map value built");
-                    let key = out.pop().expect("map key built");
-                    let ir::IrType::Map(map) = node.field().data_type() else {
-                        return Err(ParquetError::general("expected Map IR field"));
-                    };
-                    let entries_base = map.entries_field();
-                    let entries = wrap_field(
-                        &entries_base,
-                        DataType::Struct(
-                            vec![Arc::clone(&key.field), Arc::clone(&value.field)].into(),
-                        ),
-                    );
-                    out.push(Self {
-                        field: wrap_field(node.field(), DataType::Map(entries, map.sorted)),
-                        rep_level: node.rep_level(),
-                        def_level: node.def_level(),
-                        nullable: node.nullable(),
-                        kind: ParquetFieldKind::Map {
+                    )
+                    .with_lossy(node.lossy()),
+                );
+            }
+            Step::Map(node) => {
+                let value = out.pop().expect("map value built");
+                let key = out.pop().expect("map key built");
+                let ir::IrType::Map(map) = node.field().data_type() else {
+                    return Err(ParquetError::general("expected Map IR field"));
+                };
+                let entries_base = map.entries_field();
+                let entries = wrap_field(
+                    &entries_base,
+                    DataType::Struct(
+                        vec![Arc::clone(key.field()), Arc::clone(value.field())].into(),
+                    ),
+                );
+                out.push(
+                    ParquetField::new(
+                        wrap_field(node.field(), DataType::Map(entries, map.sorted)),
+                        node.rep_level(),
+                        node.def_level(),
+                        node.nullable(),
+                        ParquetFieldKind::Map {
                             key: Box::new(key),
                             value: Box::new(value),
                         },
-                        lossy: node.lossy(),
-                    });
-                }
-            }
-        }
-        Ok(out.pop().expect("root field built"))
-    }
-
-    /// The Arrow field: name, type the decoder produces, nullability, and metadata.
-    #[inline]
-    pub fn field(&self) -> &FieldRef {
-        &self.field
-    }
-
-    /// The Arrow type the decoder produces.
-    #[inline]
-    pub fn data_type(&self) -> &DataType {
-        self.field.data_type()
-    }
-
-    /// The repetition level.
-    #[inline]
-    pub fn rep_level(&self) -> i16 {
-        self.rep_level
-    }
-
-    /// The definition level.
-    #[inline]
-    pub fn def_level(&self) -> i16 {
-        self.def_level
-    }
-
-    /// Whether the Parquet field itself is optional.
-    #[inline]
-    pub fn nullable(&self) -> bool {
-        self.nullable
-    }
-
-    /// The shape and children of this field.
-    #[inline]
-    pub fn kind(&self) -> &ParquetFieldKind {
-        &self.kind
-    }
-
-    /// Dropped component for lossy target types, if any.
-    #[inline]
-    pub fn lossy(&self) -> Option<LossyTarget> {
-        self.lossy
-    }
-
-    /// Appends the leaf columns under this field to `out`, in schema order.
-    pub fn leaves(&self, out: &mut Vec<usize>) {
-        match &self.kind {
-            ParquetFieldKind::Primitive { leaf } => out.push(*leaf),
-            ParquetFieldKind::Struct { children } => {
-                for child in children {
-                    child.leaves(out);
-                }
-            }
-            ParquetFieldKind::List { element } => element.leaves(out),
-            ParquetFieldKind::Map { key, value } => {
-                key.leaves(out);
-                value.leaves(out);
+                    )
+                    .with_lossy(node.lossy()),
+                );
             }
         }
     }
+    Ok(out.pop().expect("root field built"))
+}
 
-    fn record_leaves(&self, root: usize, info: &mut [Option<(FieldRef, usize)>]) {
-        match &self.kind {
-            ParquetFieldKind::Primitive { leaf } => {
-                if let Some(slot) = info.get_mut(*leaf) {
-                    *slot = Some((Arc::clone(&self.field), root));
-                }
+fn record_leaves(node: &ParquetField, root: usize, info: &mut [Option<(FieldRef, usize)>]) {
+    match node.kind() {
+        ParquetFieldKind::Primitive { leaf } => {
+            if let Some(slot) = info.get_mut(*leaf) {
+                *slot = Some((Arc::clone(node.field()), root));
             }
-            ParquetFieldKind::Struct { children } => {
-                for child in children {
-                    child.record_leaves(root, info);
-                }
+        }
+        ParquetFieldKind::Struct { children } => {
+            for child in children {
+                record_leaves(child, root, info);
             }
-            ParquetFieldKind::List { element } => element.record_leaves(root, info),
-            ParquetFieldKind::Map { key, value } => {
-                key.record_leaves(root, info);
-                value.record_leaves(root, info);
-            }
+        }
+        ParquetFieldKind::List { element } => record_leaves(element, root, info),
+        ParquetFieldKind::Map { key, value } => {
+            record_leaves(key, root, info);
+            record_leaves(value, root, info);
         }
     }
 }
@@ -313,7 +226,7 @@ impl ArrowSchemaMapping {
         let fields = inner
             .fields()
             .iter()
-            .map(ParquetField::from_ir)
+            .map(arrow_field_from_ir)
             .collect::<Result<Vec<_>>>()?;
         let metadata: Metadata = inner
             .schema()
@@ -324,13 +237,13 @@ impl ArrowSchemaMapping {
         let schema = Arc::new(Schema::new_with_metadata(
             fields
                 .iter()
-                .map(|f| Arc::clone(&f.field))
+                .map(|f| Arc::clone(f.field()))
                 .collect::<Vec<_>>(),
             metadata,
         ));
         let mut leaf_info = vec![None; inner.num_parquet_leaves()];
         for (root, field) in fields.iter().enumerate() {
-            field.record_leaves(root, &mut leaf_info);
+            record_leaves(field, root, &mut leaf_info);
         }
         Ok(Self {
             inner,

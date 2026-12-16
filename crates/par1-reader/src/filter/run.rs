@@ -8,13 +8,17 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, get_bit};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::RawBuf;
-use par1_ir::column::Scalar;
+use par1_ir::column::{DayTime, Int256, Scalar};
 use par1_ir::schema::IrType;
 use par1_ir::values::{DictKeysRef, Dictionary};
 use par1_ir::{Bitmap, IrBatch, IrColumn, IrData, Mask};
+use par1_kernel::bitops::pack_flags64;
 use par1_kernel::filter::{MatchPrimitive, PrimPred};
 
-use super::compile::{BytesPred, CompiledPred, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPred};
+use super::compile::{
+    BytesPred, CompiledPred, CompiledPredKind, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPred,
+    for_each_int_pred,
+};
 use super::{BatchFilter, ColumnFilter};
 use crate::metadata::value_types::F16;
 
@@ -86,7 +90,7 @@ pub(crate) fn filter_column(
     ancestor: Option<Mask<'_>>,
     compiled: &CompiledPred,
 ) -> Result<Bitmap> {
-    eval_predicate(column, ancestor, &compiled.pred, compiled.null_allowed)
+    match_predicate(column, ancestor, &compiled.kind)
 }
 
 impl LeafWindow<'_> {
@@ -102,12 +106,7 @@ impl LeafWindow<'_> {
     }
 
     pub(crate) fn filter(&self, compiled: &CompiledPred) -> Result<Bitmap> {
-        eval_predicate(
-            self.column(),
-            self.ancestor_mask(),
-            &compiled.pred,
-            compiled.null_allowed,
-        )
+        match_predicate(self.column(), self.ancestor_mask(), &compiled.kind)
     }
 }
 
@@ -136,7 +135,7 @@ pub(crate) fn run_column_filter(
     check_mask_len(&pass, len)?;
     let fill = if filter.passes_null() { u64::MAX } else { 0 };
     if matches!(column.data(), IrData::Dict(_)) {
-        let is_null = eval_predicate(column, ancestor, &TypedPred::IsNull, false)?;
+        let is_null = match_predicate(column, ancestor, &CompiledPredKind::IsNull)?;
         if is_null.count_set() == 0 {
             return Ok(pass);
         }
@@ -284,64 +283,7 @@ impl Validity<'_> {
 }
 
 fn scale_ord_pred_days_to_ms(pred: &OrdPred<i32>) -> OrdPred<i64> {
-    let scale = |d: i32| i64::from(d) * MS_PER_DAY_I64;
-    match pred {
-        OrdPred::Eq(d) => OrdPred::Eq(scale(*d)),
-        OrdPred::NotEq(d) => OrdPred::NotEq(scale(*d)),
-        OrdPred::Range { lower, upper } => OrdPred::Range {
-            lower: lower.map(scale),
-            upper: upper.map(scale),
-        },
-        OrdPred::In(ds) => OrdPred::In(ds.iter().copied().map(scale).collect()),
-        OrdPred::NotIn(ds) => OrdPred::NotIn(ds.iter().copied().map(scale).collect()),
-    }
-}
-
-/// Packs 64 `0`/`1` flags into a 64-bit little-endian bitmask.
-#[inline]
-pub(crate) fn pack_flags64(flags: &[u8; 64]) -> u64 {
-    debug_assert!(flags.iter().all(|&b| b <= 1));
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::{
-            __m128i, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_setzero_si128,
-        };
-        // SAFETY: SSE2 is baseline on x86_64 and `flags` is 64 readable bytes;
-        // `_mm_loadu_si128` permits unaligned loads.
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "_mm_loadu_si128 explicitly supports unaligned addresses"
-        )]
-        unsafe {
-            let zero = _mm_setzero_si128();
-            let ptr = flags.as_ptr().cast::<__m128i>();
-            let m0 = _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr), zero)) as u32 as u64;
-            let m1 =
-                _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(1)), zero)) as u32 as u64;
-            let m2 =
-                _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(2)), zero)) as u32 as u64;
-            let m3 =
-                _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(3)), zero)) as u32 as u64;
-            m0 | (m1 << 16) | (m2 << 32) | (m3 << 48)
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        pack_flags64_portable(flags)
-    }
-}
-
-#[cfg(any(test, not(target_arch = "x86_64")))]
-#[inline]
-fn pack_flags64_portable(flags: &[u8; 64]) -> u64 {
-    const MAGIC: u64 = 0x0102_0408_1020_4080;
-    let mut word = 0u64;
-    let (chunks, _) = flags.as_chunks::<8>();
-    for (i, chunk) in chunks.iter().enumerate() {
-        let bits = u64::from_le_bytes(*chunk).wrapping_mul(MAGIC) >> 56;
-        word |= bits << (i * 8);
-    }
-    word
+    pred.map(|d| i64::from(d) * MS_PER_DAY_I64)
 }
 
 #[inline]
@@ -427,7 +369,7 @@ pub(crate) fn float_pred_to_prim<T: Copy>(p: &FloatPred<T>) -> PrimPred<'_, T> {
     }
 }
 
-fn eval_prim_words<T: MatchPrimitive>(
+fn match_prim_words<T: MatchPrimitive>(
     values: &[T],
     valid: Validity<'_>,
     pred: PrimPred<'_, T>,
@@ -446,23 +388,23 @@ fn eval_prim_words<T: MatchPrimitive>(
     }
 }
 
-fn eval_prim_ord<T: MatchPrimitive + Ord>(
+fn match_prim_ord<T: MatchPrimitive + Ord>(
     values: &[T],
     valid: Validity<'_>,
     predicate: &OrdPred<T>,
 ) -> Bitmap {
     match ord_pred_to_prim(predicate) {
-        Some(pred) => eval_prim_words(values, valid, pred),
+        Some(pred) => match_prim_words(values, valid, pred),
         None => valid.apply_const(values.len(), u64::MAX),
     }
 }
 
-fn eval_prim_float<T: MatchPrimitive + PartialOrd>(
+fn match_prim_float<T: MatchPrimitive + PartialOrd>(
     values: &[T],
     valid: Validity<'_>,
     predicate: &FloatPred<T>,
 ) -> Bitmap {
-    eval_prim_words(values, valid, float_pred_to_prim(predicate))
+    match_prim_words(values, valid, float_pred_to_prim(predicate))
 }
 
 #[inline(never)]
@@ -495,7 +437,11 @@ fn compare_words_inv<T: Copy>(
     }
 }
 
-fn eval_ord<T: Ord + Copy>(values: &[T], valid: Validity<'_>, predicate: &OrdPred<T>) -> Bitmap {
+fn match_ord_words<T: Ord + Copy>(
+    values: &[T],
+    valid: Validity<'_>,
+    predicate: &OrdPred<T>,
+) -> Bitmap {
     match predicate {
         OrdPred::Eq(v) => compare_words_inv(values, valid, false, |x| x == *v),
         OrdPred::NotEq(v) => compare_words_inv(values, valid, true, |x| x == *v),
@@ -518,33 +464,9 @@ fn eval_ord<T: Ord + Copy>(values: &[T], valid: Validity<'_>, predicate: &OrdPre
 /// Evaluates a `Float16` predicate by exact widening to `f64` in 64-element
 /// chunks and reusing `f64`'s SIMD matcher.
 #[inline(never)]
-fn eval_f16(values: &[u16], valid: Validity<'_>, p: &FloatPred<F16>) -> Bitmap {
-    let owned_set: Vec<f64>;
-    let prim = match p {
-        FloatPred::Eq(v) => PrimPred::Eq(v.to_f64()),
-        FloatPred::NotEq(v) => PrimPred::NotEq(v.to_f64()),
-        FloatPred::Range { lower, upper } => match (lower, upper) {
-            (Some((lo, lo_inc)), Some((hi, hi_inc))) => PrimPred::Between {
-                lo: lo.to_f64(),
-                lo_inc: *lo_inc,
-                hi: hi.to_f64(),
-                hi_inc: *hi_inc,
-            },
-            (Some((lo, true)), None) => PrimPred::GtEq(lo.to_f64()),
-            (Some((lo, false)), None) => PrimPred::Gt(lo.to_f64()),
-            (None, Some((hi, true))) => PrimPred::LtEq(hi.to_f64()),
-            (None, Some((hi, false))) => PrimPred::Lt(hi.to_f64()),
-            (None, None) => PrimPred::NotNan,
-        },
-        FloatPred::In(set) => {
-            owned_set = set.iter().map(|v| v.to_f64()).collect();
-            PrimPred::In(&owned_set)
-        }
-        FloatPred::NotIn(set) => {
-            owned_set = set.iter().map(|v| v.to_f64()).collect();
-            PrimPred::NotIn(&owned_set)
-        }
-    };
+fn match_f16(values: &[u16], valid: Validity<'_>, p: &FloatPred<F16>) -> Bitmap {
+    let widened = p.map(F16::to_f64);
+    let prim = float_pred_to_prim(&widened);
     let n_words = values.len().div_ceil(64);
     let mut words = vec![0u64; n_words];
     let mut chunk = [0.0f64; 64];
@@ -557,87 +479,18 @@ fn eval_f16(values: &[u16], valid: Validity<'_>, p: &FloatPred<F16>) -> Bitmap {
     valid.apply_slice(values.len(), &words, false)
 }
 
-fn empty_comparison(pred: &BytesPred) -> Option<bool> {
-    match pred {
-        BytesPred::Eq(bytes) if bytes.is_empty() => Some(true),
-        BytesPred::NotEq(bytes) if bytes.is_empty() => Some(false),
-        _ => None,
-    }
-}
-
 #[inline(never)]
-fn match_bytes_chunk(slices: &[&[u8]; 64], active: u64, pred: &BytesPred) -> u64 {
+fn match_bytes_chunk(slices: &[&[u8]; 64], mut active: u64, pred: &BytesPred) -> u64 {
     let mut word = 0u64;
-    macro_rules! scan {
-        ($test:expr) => {{
-            let mut m = active;
-            while m != 0 {
-                let i = m.trailing_zeros() as usize;
-                m &= m - 1;
-                word |= u64::from(($test)(slices[i])) << i;
-            }
-        }};
+    while active != 0 {
+        let i = active.trailing_zeros() as usize;
+        active &= active - 1;
+        word |= u64::from(pred.matches_slice(slices[i])) << i;
     }
-    let invert = match pred {
-        BytesPred::Eq(rhs) => {
-            scan!(|b: &[u8]| b == rhs.as_ref());
-            false
-        }
-        BytesPred::NotEq(rhs) => {
-            scan!(|b: &[u8]| b == rhs.as_ref());
-            true
-        }
-        BytesPred::StartsWith(prefix) => {
-            scan!(|b: &[u8]| b.starts_with(prefix));
-            false
-        }
-        BytesPred::EndsWith(suffix) => {
-            scan!(|b: &[u8]| b.ends_with(suffix));
-            false
-        }
-        BytesPred::Contains(c) => {
-            scan!(|b: &[u8]| c.matches(b));
-            false
-        }
-        BytesPred::NotContains(c) => {
-            scan!(|b: &[u8]| c.matches(b));
-            true
-        }
-        BytesPred::Like(like) => {
-            scan!(|b: &[u8]| like.matches(b));
-            false
-        }
-        BytesPred::In(set) => {
-            scan!(|b: &[u8]| set.binary_search_by(|v| v.as_ref().cmp(b)).is_ok());
-            false
-        }
-        BytesPred::NotIn(set) => {
-            scan!(|b: &[u8]| set.binary_search_by(|v| v.as_ref().cmp(b)).is_ok());
-            true
-        }
-        BytesPred::Range { lower, upper } => {
-            scan!(|b: &[u8]| {
-                lower.as_ref().is_none_or(|(lo, inc)| {
-                    if *inc {
-                        b >= lo.as_ref()
-                    } else {
-                        b > lo.as_ref()
-                    }
-                }) && upper.as_ref().is_none_or(|(hi, inc)| {
-                    if *inc {
-                        b <= hi.as_ref()
-                    } else {
-                        b < hi.as_ref()
-                    }
-                })
-            });
-            false
-        }
-    };
-    if invert { (!word) & active } else { word }
+    word
 }
 
-fn eval_bytes_borrowed<'a>(
+fn match_bytes_borrowed<'a>(
     len: usize,
     valid: Validity<'_>,
     pred: &BytesPred,
@@ -661,7 +514,7 @@ fn eval_bytes_borrowed<'a>(
     Ok(builder.finish_bitmap())
 }
 
-fn eval_offsets<O: Copy + PartialEq + TryInto<usize>>(
+fn match_offsets<O: Copy + PartialEq + TryInto<usize>>(
     offsets: &[O],
     values: &[u8],
     valid: Validity<'_>,
@@ -669,7 +522,7 @@ fn eval_offsets<O: Copy + PartialEq + TryInto<usize>>(
 ) -> Result<Bitmap> {
     let len = offsets.len() - 1;
     let (starts, ends) = (&offsets[..len], &offsets[1..]);
-    if let Some(want_empty) = empty_comparison(pred) {
+    if let Some(want_empty) = pred.empty_comparison() {
         let n_words = len.div_ceil(64);
         let mut words = vec![0u64; n_words];
         for (dst, start) in words.iter_mut().zip((0..len).step_by(64)) {
@@ -686,7 +539,7 @@ fn eval_offsets<O: Copy + PartialEq + TryInto<usize>>(
         }
         return Ok(valid.apply_slice(len, &words, false));
     }
-    eval_bytes_borrowed(len, valid, pred, |base, mut active, slices| {
+    match_bytes_borrowed(len, valid, pred, |base, mut active, slices| {
         while active != 0 {
             let i = active.trailing_zeros() as usize;
             active &= active - 1;
@@ -699,20 +552,20 @@ fn eval_offsets<O: Copy + PartialEq + TryInto<usize>>(
     })
 }
 
-fn eval_views(
+fn match_views(
     views: &[u128],
     buffers: &[RawBuf],
     valid: Validity<'_>,
     pred: &BytesPred,
 ) -> Result<Bitmap> {
-    if let Some(want_empty) = empty_comparison(pred) {
+    if let Some(want_empty) = pred.empty_comparison() {
         return Ok(compare_words_inv(views, valid, !want_empty, |v| {
             v as u32 == 0
         }));
     }
     #[cfg(target_endian = "little")]
     {
-        eval_bytes_borrowed(views.len(), valid, pred, |base, mut active, slices| {
+        match_bytes_borrowed(views.len(), valid, pred, |base, mut active, slices| {
             while active != 0 {
                 let i = active.trailing_zeros() as usize;
                 active &= active - 1;
@@ -780,7 +633,7 @@ fn eval_views(
 }
 
 #[inline(never)]
-fn eval_daytime(
+fn match_daytime(
     values: &[par1_ir::column::DayTime],
     valid: Validity<'_>,
     pred: &BytesPred,
@@ -815,22 +668,22 @@ fn eval_daytime(
     Ok(builder.finish_bitmap())
 }
 
-fn eval_predicate(
+fn match_predicate(
     column: &IrColumn,
     ancestor: Option<Mask<'_>>,
-    pred: &TypedPred,
-    null_allowed: bool,
+    kind: &CompiledPredKind,
 ) -> Result<Bitmap> {
+    use CompiledPredKind as K;
     use TypedPred as P;
     let len = column.len();
     if ancestor.is_some_and(|v| v.len() != len) {
         return Err(layout_error());
     }
-    match pred {
-        P::AlwaysTrue => return Ok(constant(len, true)),
-        P::AlwaysFalse => return Ok(constant(len, false)),
-        P::IsNotNull if null_allowed => return Ok(constant(len, true)),
-        _ => {}
+    let null_allowed = kind.passes_null();
+    match kind {
+        K::AlwaysTrue => return Ok(constant(len, true)),
+        K::AlwaysFalse => return Ok(constant(len, false)),
+        K::IsNull | K::IsNotNull | K::Value { .. } => {}
     }
     let mut dicts: Vec<(&Dictionary, usize, Validity<'_>)> = Vec::new();
     let mut column = column;
@@ -850,88 +703,129 @@ fn eval_predicate(
     }
     let off = column.offset();
     let len = column.len();
-    let end = off + len;
     let valid = Validity {
         own: column.mask().filter(|m| m.null_count() != 0),
         ancestor: cur_ancestor,
         null_allowed,
     };
     let mut pass = if matches!(column.data(), IrData::Null) {
-        constant(len, matches!(pred, P::IsNull) || null_allowed)
+        constant(len, null_allowed)
     } else {
-        match (pred, column.data()) {
-            (P::IsNull, _) => pack_words(len, valid.words().map(|word| !word)),
-            (P::IsNotNull, _) => pack_words(len, valid.words()),
-            (P::Bool(p), IrData::Boolean(bits)) => {
-                let bytes = bits.as_slice();
-                valid.rows(len, |i| Ok(match_ord(get_bit(bytes, off + i), p)))?
-            }
-            (P::Int8(p), IrData::Int8(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
-            (P::Int16(p), IrData::Int16(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
-            (P::Int32(p) | P::Decimal32(p), IrData::Int32(v)) => {
-                eval_prim_ord(&v.as_slice()[off..end], valid, p)
-            }
-            (P::Int64(p) | P::Decimal64(p), IrData::Int64(v)) => {
-                eval_prim_ord(&v.as_slice()[off..end], valid, p)
-            }
-            (P::Date64FromDays(p), IrData::Int64(v)) => eval_prim_ord(
-                &v.as_slice()[off..end],
-                valid,
-                &scale_ord_pred_days_to_ms(p),
-            ),
-            (P::UInt8(p), IrData::UInt8(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
-            (P::UInt16(p), IrData::UInt16(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
-            (P::UInt32(p), IrData::UInt32(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
-            (P::UInt64(p), IrData::UInt64(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
-            (P::Float16(p), IrData::UInt16(v)) => eval_f16(&v.as_slice()[off..end], valid, p),
-            (P::Float32(p), IrData::Float32(v)) => {
-                eval_prim_float(&v.as_slice()[off..end], valid, p)
-            }
-            (P::Float64(p), IrData::Float64(v)) => {
-                eval_prim_float(&v.as_slice()[off..end], valid, p)
-            }
-            (P::Decimal128(p), IrData::Int128(v)) => eval_ord(&v.as_slice()[off..end], valid, p),
-            (P::Decimal256(p), IrData::Int256(v)) => eval_ord(&v.as_slice()[off..end], valid, p),
-            (P::Bytes(p), IrData::Binary(s)) => {
-                eval_offsets(s.offsets().as_slice(), s.values().as_bytes(), valid, p)?
-            }
-            (P::Bytes(p), IrData::Utf8(s)) => {
-                eval_offsets(s.offsets().as_slice(), s.values().as_bytes(), valid, p)?
-            }
-            (P::Bytes(p), IrData::LargeBinary(s)) => {
-                eval_offsets(s.offsets().as_slice(), s.values().as_bytes(), valid, p)?
-            }
-            (P::Bytes(p), IrData::LargeUtf8(s)) => {
-                eval_offsets(s.offsets().as_slice(), s.values().as_bytes(), valid, p)?
-            }
-            (P::Bytes(p), IrData::BinaryView(s)) => {
-                eval_views(s.as_slice(), s.buffers(), valid, p)?
-            }
-            (P::Bytes(p), IrData::Utf8View(s)) => eval_views(s.as_slice(), s.buffers(), valid, p)?,
-            (P::Bytes(p), IrData::FixedSizeBinary { width, values }) => {
-                let width = *width as usize;
-                if let Some(want_empty) = empty_comparison(p) {
-                    let pass = u64::from((width == 0) == want_empty).wrapping_neg();
-                    return Ok(valid.apply_const(len, pass));
+        match kind {
+            K::IsNull => pack_words(len, valid.words().map(|word| !word)),
+            K::IsNotNull => pack_words(len, valid.words()),
+            K::Value { pred, .. } => {
+                macro_rules! dispatch {
+                    ($(($variant:ident, $ty:ty)),* $(,)?) => {
+                        match pred {
+                            P::Bool(p) => {
+                                let IrData::Boolean(bits) = column.data() else {
+                                    return Err(layout_error());
+                                };
+                                let bytes = bits.as_slice();
+                                valid.rows(len, |i| Ok(match_ord(get_bit(bytes, off + i), p)))?
+                            }
+                            $(P::$variant(p) => match_prim_ord(
+                                column.as_scalar_slice::<$ty>().ok_or_else(layout_error)?,
+                                valid,
+                                p,
+                            ),)*
+                            P::Date64FromDays(p) => match_prim_ord(
+                                column.as_scalar_slice::<i64>().ok_or_else(layout_error)?,
+                                valid,
+                                &scale_ord_pred_days_to_ms(p),
+                            ),
+                            P::Float16(p) => match_f16(
+                                column.as_scalar_slice::<u16>().ok_or_else(layout_error)?,
+                                valid,
+                                p,
+                            ),
+                            P::Float32(p) => match_prim_float(
+                                column.as_scalar_slice::<f32>().ok_or_else(layout_error)?,
+                                valid,
+                                p,
+                            ),
+                            P::Float64(p) => match_prim_float(
+                                column.as_scalar_slice::<f64>().ok_or_else(layout_error)?,
+                                valid,
+                                p,
+                            ),
+                            P::Decimal128(p) => match_ord_words(
+                                column.as_scalar_slice::<i128>().ok_or_else(layout_error)?,
+                                valid,
+                                p,
+                            ),
+                            P::Decimal256(p) => match_ord_words(
+                                column.as_scalar_slice::<Int256>().ok_or_else(layout_error)?,
+                                valid,
+                                p,
+                            ),
+                            P::Bytes(p) => match column.data() {
+                                IrData::Binary(s) => match_offsets(
+                                    s.offsets().as_slice(),
+                                    s.values().as_bytes(),
+                                    valid,
+                                    p,
+                                )?,
+                                IrData::Utf8(s) => match_offsets(
+                                    s.offsets().as_slice(),
+                                    s.values().as_bytes(),
+                                    valid,
+                                    p,
+                                )?,
+                                IrData::LargeBinary(s) => match_offsets(
+                                    s.offsets().as_slice(),
+                                    s.values().as_bytes(),
+                                    valid,
+                                    p,
+                                )?,
+                                IrData::LargeUtf8(s) => match_offsets(
+                                    s.offsets().as_slice(),
+                                    s.values().as_bytes(),
+                                    valid,
+                                    p,
+                                )?,
+                                IrData::BinaryView(s) => {
+                                    match_views(s.as_slice(), s.buffers(), valid, p)?
+                                }
+                                IrData::Utf8View(s) => {
+                                    match_views(s.as_slice(), s.buffers(), valid, p)?
+                                }
+                                IrData::Fixed { align_log2: 0, .. } => {
+                                    let (width, bytes) =
+                                        column.as_fixed_bytes().ok_or_else(layout_error)?;
+                                    if let Some(want_empty) = p.empty_comparison() {
+                                        let pass =
+                                            u64::from((width == 0) == want_empty).wrapping_neg();
+                                        return Ok(valid.apply_const(len, pass));
+                                    }
+                                    match_bytes_borrowed(len, valid, p, |base, mut active, slices| {
+                                        while active != 0 {
+                                            let i = active.trailing_zeros() as usize;
+                                            active &= active - 1;
+                                            let at = (base + i) * width;
+                                            slices[i] = &bytes[at..at + width];
+                                        }
+                                        Ok(())
+                                    })?
+                                }
+                                IrData::Fixed { .. } => match_daytime(
+                                    column.as_scalar_slice::<DayTime>().ok_or_else(layout_error)?,
+                                    valid,
+                                    p,
+                                )?,
+                                _ => return Err(layout_error()),
+                            },
+                        }
+                    };
                 }
-                let bytes = &values.as_bytes()[off * width..end * width];
-                eval_bytes_borrowed(len, valid, p, |base, mut active, slices| {
-                    while active != 0 {
-                        let i = active.trailing_zeros() as usize;
-                        active &= active - 1;
-                        let at = (base + i) * width;
-                        slices[i] = &bytes[at..at + width];
-                    }
-                    Ok(())
-                })?
+                for_each_int_pred!(dispatch)
             }
-            (P::Bytes(p), IrData::DayTime(v)) => eval_daytime(&v.as_slice()[off..end], valid, p)?,
-            _ => return Err(layout_error()),
+            K::AlwaysTrue | K::AlwaysFalse => unreachable!(),
         }
     };
-    let dict_null_passes = matches!(pred, P::IsNull) || null_allowed;
     for (dict, dict_len, dict_valid) in dicts.into_iter().rev() {
-        pass = map_dictionary(dict, dict_len, dict_valid, &pass, dict_null_passes)?;
+        pass = map_dictionary(dict, dict_len, dict_valid, &pass, null_allowed)?;
     }
     Ok(pass)
 }
@@ -989,7 +883,12 @@ fn map_dictionary(
 
 #[cfg(test)]
 mod tests {
+    use super::super::compile::CmpPred;
     use super::*;
+
+    fn val_kind(pred: TypedPred, null_allowed: bool) -> CompiledPredKind {
+        CompiledPredKind::Value { pred, null_allowed }
+    }
     use par1_ir::buffer::IrBuf;
     use par1_ir::schema::{IrSchema, IrType};
     use std::sync::Arc;
@@ -1033,7 +932,12 @@ mod tests {
             upper: Some(110),
         });
         for null_passes in [false, true] {
-            let pass = eval_predicate(&column, Some(ancestor.mask()), &pred, null_passes).unwrap();
+            let pass = match_predicate(
+                &column,
+                Some(ancestor.mask()),
+                &val_kind(pred.clone(), null_passes),
+            )
+            .unwrap();
             let expected: Vec<_> = (0..len)
                 .map(|i| {
                     if (i + 3) % 5 == 0 || (i + 7) % 11 == 0 {
@@ -1108,23 +1012,27 @@ mod tests {
             let b = Bytes::from_static;
             type Case = (BytesPred, fn(&[u8]) -> bool);
             let cases: [Case; 9] = [
-                (BytesPred::Eq(Bytes::new()), <[u8]>::is_empty),
-                (BytesPred::NotEq(Bytes::new()), |v| !v.is_empty()),
-                (BytesPred::Eq(b(b"xyz")), |v| v == b"xyz"),
-                (BytesPred::NotEq(b(b"xyz")), |v| v != b"xyz"),
+                (BytesPred::Cmp(CmpPred::Eq(Bytes::new())), <[u8]>::is_empty),
+                (BytesPred::Cmp(CmpPred::NotEq(Bytes::new())), |v| {
+                    !v.is_empty()
+                }),
+                (BytesPred::Cmp(CmpPred::Eq(b(b"xyz"))), |v| v == b"xyz"),
+                (BytesPred::Cmp(CmpPred::NotEq(b(b"xyz"))), |v| v != b"xyz"),
                 (BytesPred::StartsWith(b(b"x")), |v| v.starts_with(b"x")),
                 (BytesPred::EndsWith(b(b"value")), |v| v.ends_with(b"value")),
-                (BytesPred::In(vec![Bytes::new(), b(b"xyz")]), |v| {
-                    v.is_empty() || v == b"xyz"
-                }),
-                (BytesPred::NotIn(vec![Bytes::new(), b(b"xyz")]), |v| {
-                    !v.is_empty() && v != b"xyz"
-                }),
                 (
-                    BytesPred::Range {
+                    BytesPred::Cmp(CmpPred::In(vec![Bytes::new(), b(b"xyz")])),
+                    |v| v.is_empty() || v == b"xyz",
+                ),
+                (
+                    BytesPred::Cmp(CmpPred::NotIn(vec![Bytes::new(), b(b"xyz")])),
+                    |v| !v.is_empty() && v != b"xyz",
+                ),
+                (
+                    BytesPred::Cmp(CmpPred::Range {
                         lower: Some((b(b"x"), false)),
                         upper: Some((b(b"xyz"), true)),
-                    },
+                    }),
                     |v| v.len() > 1 && v.starts_with(b"x"),
                 ),
             ];
@@ -1133,11 +1041,10 @@ mod tests {
                 for (pred, reference) in &cases {
                     for null_passes in [false, true] {
                         let sliced = col.slice(5, len).unwrap();
-                        let pass = eval_predicate(
+                        let pass = match_predicate(
                             &sliced,
                             Some(mask),
-                            &TypedPred::Bytes(pred.clone()),
-                            null_passes,
+                            &val_kind(TypedPred::Bytes(pred.clone()), null_passes),
                         )
                         .unwrap();
                         let expected = (0..len)
@@ -1228,7 +1135,7 @@ mod tests {
             check_windows(
                 pattern,
                 |v| match_ord(v, &pred),
-                |v, mask| eval_ord(v, mask, &pred),
+                |v, mask| match_ord_words(v, mask, &pred),
             );
         }
     }
@@ -1295,7 +1202,7 @@ mod tests {
             F16::is_nan,
             |v, mask, pred| {
                 let raw: Vec<u16> = v.iter().map(|x| x.to_bits()).collect();
-                eval_f16(&raw, mask, pred)
+                match_f16(&raw, mask, pred)
             },
         );
         check_float(
@@ -1310,7 +1217,7 @@ mod tests {
                 f32::from_bits(0xff80_0123),
             ],
             f32::is_nan,
-            eval_prim_float,
+            match_prim_float,
         );
         check_float(
             &[
@@ -1324,7 +1231,7 @@ mod tests {
                 f64::from_bits(0xfff0_0000_0000_0123),
             ],
             f64::is_nan,
-            eval_prim_float,
+            match_prim_float,
         );
     }
 
@@ -1340,14 +1247,20 @@ mod tests {
         )
         .unwrap();
         let slice = col.slice(1, 3).unwrap();
-        let eq = TypedPred::Bytes(BytesPred::Eq(Bytes::new()));
+        let eq = val_kind(
+            TypedPred::Bytes(BytesPred::Cmp(CmpPred::Eq(Bytes::new()))),
+            true,
+        );
         assert_eq!(
-            actual(&eval_predicate(&slice, None, &eq, true).unwrap()),
+            actual(&match_predicate(&slice, None, &eq).unwrap()),
             [true, false, false]
         );
-        let prefix = TypedPred::Bytes(BytesPred::StartsWith(Bytes::from_static(b"b")));
+        let prefix = val_kind(
+            TypedPred::Bytes(BytesPred::StartsWith(Bytes::from_static(b"b"))),
+            false,
+        );
         assert_eq!(
-            actual(&eval_predicate(&slice, None, &prefix, false).unwrap()),
+            actual(&match_predicate(&slice, None, &prefix).unwrap()),
             [false, true, false]
         );
     }
@@ -1371,29 +1284,22 @@ mod tests {
         .unwrap();
         let outer = IrColumn::from_struct(vec![inner], 2, 3, valid([true, false, true])).unwrap();
         let view = struct_leaf(&outer, &[0, 0]).unwrap();
-        let pred = TypedPred::Int32(OrdPred::Eq(16));
-        let pass = eval_predicate(view.column(), view.ancestor_mask(), &pred, false).unwrap();
+        let pred = val_kind(TypedPred::Int32(OrdPred::Eq(16)), false);
+        let pass = match_predicate(view.column(), view.ancestor_mask(), &pred).unwrap();
         assert_eq!(actual(&pass), [false, false, true]);
-        let nulls = eval_predicate(
+        let nulls = match_predicate(
             view.column(),
             view.ancestor_mask(),
-            &TypedPred::IsNull,
-            false,
+            &CompiledPredKind::IsNull,
         )
         .unwrap();
         assert_eq!(actual(&nulls), [true, true, false]);
 
         let view = struct_leaf(&outer, &[0, 0]).unwrap();
-        let IrData::Int32(backing) = view.column().data() else {
-            unreachable!()
-        };
-        let before = backing.as_slice()[view.column().offset()..].as_ptr() as usize;
+        let before = view.column().as_scalar_slice::<i32>().unwrap().as_ptr() as usize;
         let callback = |input: &IrColumn, data_type: &IrType| {
             assert_eq!(*data_type, IrType::Int32);
-            let IrData::Int32(v) = input.data() else {
-                unreachable!()
-            };
-            let slice = &v.as_slice()[input.offset()..input.offset() + input.len()];
+            let slice = input.as_scalar_slice::<i32>().unwrap();
             assert_eq!(slice.as_ptr() as usize, before);
             assert_eq!(slice, [14, 15, 16]);
             let own = input.mask().unwrap();
@@ -1443,10 +1349,11 @@ mod tests {
             ordered: false,
         };
         let ancestor = bits([false, true, true, true]);
-        let nulls = eval_predicate(&col, Some(ancestor.mask()), &TypedPred::IsNull, false).unwrap();
+        let nulls =
+            match_predicate(&col, Some(ancestor.mask()), &CompiledPredKind::IsNull).unwrap();
         assert_eq!(actual(&nulls), [true, true, true, false]);
-        let eq = TypedPred::Int32(OrdPred::Eq(7));
-        let pass = eval_predicate(&col, Some(ancestor.mask()), &eq, false).unwrap();
+        let eq = val_kind(TypedPred::Int32(OrdPred::Eq(7)), false);
+        let pass = match_predicate(&col, Some(ancestor.mask()), &eq).unwrap();
         assert_eq!(actual(&pass), [false, false, false, true]);
         let callback = |input: &IrColumn, data_type: &IrType| {
             assert!(matches!(data_type, IrType::Dict { .. }));
@@ -1467,17 +1374,20 @@ mod tests {
             None,
         )
         .unwrap();
-        let eq = TypedPred::Float16(FloatPred::Eq(F16::ZERO));
+        let eq = val_kind(TypedPred::Float16(FloatPred::Eq(F16::ZERO)), false);
         assert_eq!(
-            actual(&eval_predicate(&col, None, &eq, false).unwrap()),
+            actual(&match_predicate(&col, None, &eq).unwrap()),
             [true, true, false, false, false]
         );
-        let range = TypedPred::Float16(FloatPred::Range {
-            lower: None,
-            upper: None,
-        });
+        let range = val_kind(
+            TypedPred::Float16(FloatPred::Range {
+                lower: None,
+                upper: None,
+            }),
+            false,
+        );
         assert_eq!(
-            actual(&eval_predicate(&col, None, &range, false).unwrap()),
+            actual(&match_predicate(&col, None, &range).unwrap()),
             [true, true, false, true, true]
         );
     }
@@ -1527,7 +1437,6 @@ mod tests {
                 expected |= u64::from(b) << i;
             }
             assert_eq!(pack_flags64(&flags), expected, "byte={byte:#04x}");
-            assert_eq!(pack_flags64_portable(&flags), expected, "byte={byte:#04x}");
         }
         // Single-bit positions and alternating patterns.
         for bit in 0..64 {
@@ -1535,7 +1444,6 @@ mod tests {
             flags[bit] = 1;
             let expected = 1u64 << bit;
             assert_eq!(pack_flags64(&flags), expected, "bit={bit}");
-            assert_eq!(pack_flags64_portable(&flags), expected, "bit={bit}");
         }
     }
 }

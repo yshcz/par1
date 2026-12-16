@@ -16,8 +16,131 @@ use syn::{
 
 use crate::attrs::{
     BloomAttr, CompressionAttr, ContainerAttrs, DefaultSpec, EncodingAttr, FieldAttrs, LogicalAttr,
-    StatsAttr, VariantAttrs, single_lifetime,
+    RenameRule, StatsAttr, VariantAttrs, single_lifetime,
 };
+
+fn wire_name(ident: &Ident, rename: Option<&str>, rename_all: Option<RenameRule>) -> String {
+    let raw = ident.to_string();
+    let trimmed = raw.strip_prefix("r#").unwrap_or(&raw);
+    if let Some(renamed) = rename {
+        renamed.to_owned()
+    } else if let Some(rule) = rename_all {
+        rule.apply(trimmed)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "code-generation template parameters for delegating column builders"
+)]
+fn expand_delegating_builder(
+    doc: &str,
+    vis: &syn::Visibility,
+    name: &Ident,
+    generics: &syn::Generics,
+    krate: &Path,
+    field_ty: TokenStream,
+    builder_ty: TokenStream,
+    elem_ty: TokenStream,
+    push_body: TokenStream,
+) -> TokenStream {
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let builder_ident = format_ident!("__Par1{name}Builder");
+    quote! {
+        #[doc = #doc]
+        #[doc(hidden)]
+        #vis struct #builder_ident(#field_ty);
+
+        impl ::std::default::Default for #builder_ident {
+            fn default() -> Self {
+                Self(::std::default::Default::default())
+            }
+        }
+
+        impl #impl_generics #krate::ColumnBuilder<#name #ty_generics> for #builder_ident #where_clause {
+            fn reserve(&mut self, additional: usize) {
+                <#builder_ty as #krate::ColumnBuilder<#elem_ty>>::reserve(&mut self.0, additional);
+            }
+
+            fn push(&mut self, value: &#name #ty_generics) -> #krate::__rt::Result<()> {
+                #push_body
+            }
+
+            fn push_null_slot(&mut self) {
+                <#builder_ty as #krate::ColumnBuilder<#elem_ty>>::push_null_slot(&mut self.0);
+            }
+
+            fn len(&self) -> usize {
+                <#builder_ty as #krate::ColumnBuilder<#elem_ty>>::len(&self.0)
+            }
+
+            fn finish(&mut self) -> #krate::__rt::Result<#krate::__rt::ir::IrColumn> {
+                <#builder_ty as #krate::ColumnBuilder<#elem_ty>>::finish(&mut self.0)
+            }
+        }
+
+        impl #impl_generics #krate::ParquetValueWrite for #name #ty_generics #where_clause {
+            type Builder = #builder_ident;
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "code-generation template parameters for delegating column readers"
+)]
+fn expand_delegating_reader(
+    doc: &str,
+    vis: &syn::Visibility,
+    name: &Ident,
+    generics: &syn::Generics,
+    lt: &Lifetime,
+    krate: &Path,
+    reader_ty: TokenStream,
+    elem_ty: TokenStream,
+    bind_ty: TokenStream,
+    map_value: TokenStream,
+) -> TokenStream {
+    let (_, ty_generics, where_clause) = generics.split_for_impl();
+    let reader_ident = format_ident!("__Par1{name}Reader");
+    quote! {
+        #[doc = #doc]
+        #[doc(hidden)]
+        #vis struct #reader_ident<#lt>(#reader_ty);
+
+        impl<#lt> #krate::ColumnReader<#lt, #name #ty_generics> for #reader_ident<#lt> #where_clause {
+            #[inline]
+            fn len(&self) -> usize {
+                <#reader_ty as #krate::ColumnReader<#lt, #elem_ty>>::len(&self.0)
+            }
+
+            #[inline]
+            fn is_null(&self, index: usize) -> bool {
+                <#reader_ty as #krate::ColumnReader<#lt, #elem_ty>>::is_null(&self.0, index)
+            }
+
+            #[inline]
+            fn read(&self, index: usize) -> #krate::__rt::Result<#name #ty_generics> {
+                let __value = <#reader_ty as #krate::ColumnReader<#lt, #elem_ty>>::read(&self.0, index)?;
+                #map_value
+            }
+        }
+
+        impl<#lt> #krate::ParquetValueRead<#lt> for #name #ty_generics #where_clause {
+            type Reader = #reader_ident<#lt>;
+
+            fn bind(
+                field: &#lt #krate::__rt::ir::schema::IrField,
+                column: &#lt #krate::__rt::ir::IrColumn,
+            ) -> #krate::__rt::Result<Self::Reader> {
+                <#bind_ty as #krate::ParquetValueRead<#lt>>::bind(field, column)
+                    .map(#reader_ident)
+            }
+        }
+    }
+}
 
 /// Which trait families a derive invocation emits.
 #[derive(Clone, Copy)]
@@ -134,15 +257,7 @@ fn expand_named_struct(
             .as_ref()
             .ok_or_else(|| Error::new(field.span(), "expected named field"))?;
         let attrs = FieldAttrs::parse(&field.attrs)?;
-        let raw_name = ident.to_string();
-        let trimmed = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
-        let col_name = if let Some(ref renamed) = attrs.rename {
-            renamed.clone()
-        } else if let Some(rule) = container.rename_all {
-            rule.apply(trimmed)
-        } else {
-            trimmed.to_string()
-        };
+        let col_name = wire_name(ident, attrs.rename.as_deref(), container.rename_all);
         all_fields.push(ParsedField {
             ident,
             ty: &field.ty,
@@ -946,88 +1061,36 @@ fn expand_transparent_struct(
     };
 
     let write_tokens = if mode.write {
-        let builder_ident = format_ident!("__Par1{name}Builder");
-        quote! {
-            /// Generated transparent newtype column builder.
-            #[doc(hidden)]
-            #vis struct #builder_ident(<#static_inner_ty as #krate::ParquetValueWrite>::Builder);
-
-            impl ::std::default::Default for #builder_ident {
-                fn default() -> Self {
-                    Self(::std::default::Default::default())
-                }
-            }
-
-            impl #impl_generics #krate::ColumnBuilder<#name #ty_generics> for #builder_ident #where_clause {
-                fn reserve(&mut self, additional: usize) {
-                    <<#inner_ty as #krate::ParquetValueWrite>::Builder as #krate::ColumnBuilder<#inner_ty>>::reserve(&mut self.0, additional);
-                }
-
-                fn push(&mut self, value: &#name #ty_generics) -> #krate::__rt::Result<()> {
-                    #krate::ColumnBuilder::push(&mut self.0, &value.0)
-                }
-
-                fn push_null_slot(&mut self) {
-                    <<#inner_ty as #krate::ParquetValueWrite>::Builder as #krate::ColumnBuilder<#inner_ty>>::push_null_slot(&mut self.0);
-                }
-
-                fn len(&self) -> usize {
-                    <<#inner_ty as #krate::ParquetValueWrite>::Builder as #krate::ColumnBuilder<#inner_ty>>::len(&self.0)
-                }
-
-                fn finish(&mut self) -> #krate::__rt::Result<#krate::__rt::ir::IrColumn> {
-                    <<#inner_ty as #krate::ParquetValueWrite>::Builder as #krate::ColumnBuilder<#inner_ty>>::finish(&mut self.0)
-                }
-            }
-
-            impl #impl_generics #krate::ParquetValueWrite for #name #ty_generics #where_clause {
-                type Builder = #builder_ident;
-            }
-        }
+        expand_delegating_builder(
+            "Generated transparent newtype column builder.",
+            vis,
+            name,
+            &input.generics,
+            krate,
+            quote! { <#static_inner_ty as #krate::ParquetValueWrite>::Builder },
+            quote! { <#inner_ty as #krate::ParquetValueWrite>::Builder },
+            quote! { #inner_ty },
+            quote! { #krate::ColumnBuilder::push(&mut self.0, &value.0) },
+        )
     } else {
         quote! {}
     };
 
     let read_tokens = if mode.read {
-        let lt = match single_lifetime(&input.generics)? {
-            Some(lt) => lt,
-            None => Lifetime::new("'__par1", Span::call_site()),
-        };
-        let reader_ident = format_ident!("__Par1{name}Reader");
-        quote! {
-            /// Generated transparent newtype column reader.
-            #[doc(hidden)]
-            #vis struct #reader_ident<#lt>(<#inner_ty as #krate::ParquetValueRead<#lt>>::Reader);
-
-            impl<#lt> #krate::ColumnReader<#lt, #name #ty_generics> for #reader_ident<#lt> #where_clause {
-                #[inline]
-                fn len(&self) -> usize {
-                    #krate::ColumnReader::len(&self.0)
-                }
-
-                #[inline]
-                fn is_null(&self, index: usize) -> bool {
-                    #krate::ColumnReader::is_null(&self.0, index)
-                }
-
-                #[inline]
-                fn read(&self, index: usize) -> #krate::__rt::Result<#name #ty_generics> {
-                    #krate::ColumnReader::read(&self.0, index).map(#name)
-                }
-            }
-
-            impl<#lt> #krate::ParquetValueRead<#lt> for #name #ty_generics #where_clause {
-                type Reader = #reader_ident<#lt>;
-
-                fn bind(
-                    field: &#lt #krate::__rt::ir::schema::IrField,
-                    column: &#lt #krate::__rt::ir::IrColumn,
-                ) -> #krate::__rt::Result<Self::Reader> {
-                    <#inner_ty as #krate::ParquetValueRead<#lt>>::bind(field, column)
-                        .map(#reader_ident)
-                }
-            }
-        }
+        let lt = single_lifetime(&input.generics)?
+            .unwrap_or_else(|| Lifetime::new("'__par1", Span::call_site()));
+        expand_delegating_reader(
+            "Generated transparent newtype column reader.",
+            vis,
+            name,
+            &input.generics,
+            &lt,
+            krate,
+            quote! { <#inner_ty as #krate::ParquetValueRead<#lt>>::Reader },
+            quote! { #inner_ty },
+            quote! { #inner_ty },
+            quote! { ::std::result::Result::Ok(#name(__value)) },
+        )
     } else {
         quote! {}
     };
@@ -1066,15 +1129,11 @@ fn expand_unit_enum(
             ));
         }
         let vattrs = VariantAttrs::parse(&variant.attrs)?;
-        let raw = variant.ident.to_string();
-        let trimmed = raw.strip_prefix("r#").unwrap_or(&raw);
-        let wire = if let Some(renamed) = vattrs.rename {
-            renamed
-        } else if let Some(rule) = container.rename_all {
-            rule.apply(trimmed)
-        } else {
-            trimmed.to_string()
-        };
+        let wire = wire_name(
+            &variant.ident,
+            vattrs.rename.as_deref(),
+            container.rename_all,
+        );
         variants.push((&variant.ident, wire));
     }
 
@@ -1136,97 +1195,49 @@ fn expand_unit_enum(
     };
 
     let write_tokens = if mode.write {
-        let builder_ident = format_ident!("__Par1{name}Builder");
-        quote! {
-            /// Generated unit enum column builder.
-            #[doc(hidden)]
-            #[derive(::std::default::Default)]
-            #vis struct #builder_ident(#krate::column::StrBuilder);
-
-            impl #krate::ColumnBuilder<#name> for #builder_ident {
-                fn reserve(&mut self, additional: usize) {
-                    <#krate::column::StrBuilder as #krate::ColumnBuilder<&str>>::reserve(
-                        &mut self.0,
-                        additional,
-                    );
-                }
-
-                fn push(&mut self, value: &#name) -> #krate::__rt::Result<()> {
-                    let s = value.as_parquet_str();
-                    <#krate::column::StrBuilder as #krate::ColumnBuilder<&str>>::push(
-                        &mut self.0,
-                        &s,
-                    )
-                }
-
-                fn push_null_slot(&mut self) {
-                    <#krate::column::StrBuilder as #krate::ColumnBuilder<&str>>::push_null_slot(
-                        &mut self.0,
-                    );
-                }
-
-                fn len(&self) -> usize {
-                    <#krate::column::StrBuilder as #krate::ColumnBuilder<&str>>::len(&self.0)
-                }
-
-                fn finish(&mut self) -> #krate::__rt::Result<#krate::__rt::ir::IrColumn> {
-                    <#krate::column::StrBuilder as #krate::ColumnBuilder<&str>>::finish(
-                        &mut self.0,
-                    )
-                }
-            }
-
-            impl #krate::ParquetValueWrite for #name {
-                type Builder = #builder_ident;
-            }
-        }
+        expand_delegating_builder(
+            "Generated unit enum column builder.",
+            vis,
+            name,
+            &input.generics,
+            krate,
+            quote! { #krate::column::StrBuilder },
+            quote! { #krate::column::StrBuilder },
+            quote! { &str },
+            quote! {
+                let s = value.as_parquet_str();
+                <#krate::column::StrBuilder as #krate::ColumnBuilder<&str>>::push(
+                    &mut self.0,
+                    &s,
+                )
+            },
+        )
     } else {
         quote! {}
     };
 
     let read_tokens = if mode.read {
-        let reader_ident = format_ident!("__Par1{name}Reader");
+        let lt = Lifetime::new("'__par1", Span::call_site());
         let enum_name = name.to_string();
-        quote! {
-            /// Generated unit enum column reader.
-            #[doc(hidden)]
-            #vis struct #reader_ident<'__par1>(#krate::column::StrReader<'__par1>);
-
-            impl<'__par1> #krate::ColumnReader<'__par1, #name> for #reader_ident<'__par1> {
-                #[inline]
-                fn len(&self) -> usize {
-                    <#krate::column::StrReader<'__par1> as #krate::ColumnReader<'__par1, &'__par1 str>>::len(&self.0)
+        expand_delegating_reader(
+            "Generated unit enum column reader.",
+            vis,
+            name,
+            &input.generics,
+            &lt,
+            krate,
+            quote! { #krate::column::StrReader<#lt> },
+            quote! { &#lt str },
+            quote! { &str },
+            quote! {
+                match __value {
+                    #(#from_str_arms,)*
+                    other => ::std::result::Result::Err(#krate::__rt::ParquetError::invalid_input(
+                        ::std::format!("unknown {} variant {:?}", #enum_name, other),
+                    )),
                 }
-
-                #[inline]
-                fn is_null(&self, index: usize) -> bool {
-                    <#krate::column::StrReader<'__par1> as #krate::ColumnReader<'__par1, &'__par1 str>>::is_null(&self.0, index)
-                }
-
-                #[inline]
-                fn read(&self, index: usize) -> #krate::__rt::Result<#name> {
-                    let s = <#krate::column::StrReader<'__par1> as #krate::ColumnReader<'__par1, &'__par1 str>>::read(&self.0, index)?;
-                    match s {
-                        #(#from_str_arms,)*
-                        other => ::std::result::Result::Err(#krate::__rt::ParquetError::invalid_input(
-                            ::std::format!("unknown {} variant {:?}", #enum_name, other),
-                        )),
-                    }
-                }
-            }
-
-            impl<'__par1> #krate::ParquetValueRead<'__par1> for #name {
-                type Reader = #reader_ident<'__par1>;
-
-                fn bind(
-                    field: &'__par1 #krate::__rt::ir::schema::IrField,
-                    column: &'__par1 #krate::__rt::ir::IrColumn,
-                ) -> #krate::__rt::Result<Self::Reader> {
-                    <&str as #krate::ParquetValueRead<'__par1>>::bind(field, column)
-                        .map(#reader_ident)
-                }
-            }
-        }
+            },
+        )
     } else {
         quote! {}
     };

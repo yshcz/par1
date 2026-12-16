@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use crate::buffer::{BufPool, POOL_SLOTS_PER_COLUMN};
+use crate::buffer::RawBuf;
 use crate::column::IrColumn;
 use crate::error::{IrError, Result};
 use crate::schema::IrSchema;
@@ -223,14 +223,13 @@ impl IrBatch {
         Ok((head, tail))
     }
 
-    /// Consumes the batch and returns each top-level leaf column's uniquely
-    /// owned buffers (and a top-level dictionary column's validity buffer;
-    /// dictionary keys are skipped) to deterministic slots inside `pool`.
-    pub fn recycle_into(self, pool: &mut BufPool) {
+    /// Consumes the batch and yields `(column_index, role, buffer)` for each
+    /// top-level leaf column via [`IrColumn::drain_buffers`]. Returning `true`
+    /// indicates the caller retained `buffer`, ending iteration over further
+    /// variadic byte-view slabs for that column.
+    pub fn drain_buffers(self, f: &mut impl FnMut(usize, usize, RawBuf) -> bool) {
         for (col_idx, column) in self.columns.into_iter().enumerate() {
-            if let Some(base) = col_idx.checked_mul(POOL_SLOTS_PER_COLUMN) {
-                column.recycle_into(pool, base);
-            }
+            column.drain_buffers(&mut |role, buf| f(col_idx, role, buf));
         }
     }
 
@@ -255,8 +254,13 @@ mod tests {
     #[test]
     fn batch_slices_owned_columns_without_revalidating() {
         let schema = Arc::new(IrSchema::new(vec![IrField::new("x", IrType::Int32, false)]));
-        let column =
-            IrColumn::try_new(IrData::Int32(IrBuf::from_vec(vec![1, 2, 3])), 0, 3, None).unwrap();
+        let column = IrColumn::try_new(
+            IrData::from_scalar(IrBuf::from_vec(vec![1, 2, 3])),
+            0,
+            3,
+            None,
+        )
+        .unwrap();
 
         assert!(IrBatch::try_new(Arc::clone(&schema), vec![], 0).is_err());
 
@@ -273,22 +277,31 @@ mod tests {
     #[test]
     fn rejects_type_nullability_utf8_and_depth_violations_at_construction() {
         let schema = Arc::new(IrSchema::new(vec![IrField::new("x", IrType::Int32, false)]));
-        let wrong_type =
-            IrColumn::try_new(IrData::Int64(IrBuf::from_vec(vec![1])), 0, 1, None).unwrap();
+        let wrong_type = IrColumn::try_new(
+            IrData::from_scalar(IrBuf::from_vec(vec![1_i64])),
+            0,
+            1,
+            None,
+        )
+        .unwrap();
         assert!(IrBatch::try_new(Arc::clone(&schema), vec![wrong_type], 1).is_err());
 
         let nulls = Validity::try_new(RawBuf::from_vec(vec![0_u8]), 0, 1).unwrap();
         let with_null =
-            IrColumn::try_new(IrData::Int32(IrBuf::from_vec(vec![1])), 0, 1, nulls).unwrap();
+            IrColumn::try_new(IrData::from_scalar(IrBuf::from_vec(vec![1])), 0, 1, nulls).unwrap();
         assert!(IrBatch::try_new(Arc::clone(&schema), vec![with_null], 1).is_err());
 
         // A lazily sliced window with zero actual nulls normalizes to `None`.
         let mixed = Validity::try_new(RawBuf::from_vec(vec![0b10_u8]), 0, 2).unwrap();
-        let clean_slice =
-            IrColumn::try_new(IrData::Int32(IrBuf::from_vec(vec![1, 2])), 0, 2, mixed)
-                .unwrap()
-                .into_slice(1, 1)
-                .unwrap();
+        let clean_slice = IrColumn::try_new(
+            IrData::from_scalar(IrBuf::from_vec(vec![1, 2])),
+            0,
+            2,
+            mixed,
+        )
+        .unwrap()
+        .into_slice(1, 1)
+        .unwrap();
         let batch = IrBatch::try_new(schema, vec![clean_slice], 1).unwrap();
         assert!(batch.column(0).unwrap().validity().is_none());
 
@@ -365,8 +378,8 @@ mod tests {
     }
 
     #[test]
-    fn recycle_into_reclaims_unique_buffers_and_caps_variadic() {
-        use crate::buffer::column_pool_slot;
+    fn drain_buffers_reclaims_unique_buffers_and_caps_variadic() {
+        use crate::buffer::{BufPool, POOL_SLOTS_PER_COLUMN, column_pool_slot};
         use crate::values::BinaryViews;
 
         let schema = Arc::new(IrSchema::new(vec![
@@ -404,7 +417,12 @@ mod tests {
 
         let mut pool = BufPool::new();
 
-        batch.recycle_into(&mut pool);
+        batch.drain_buffers(&mut |col_idx, role, raw| {
+            col_idx
+                .checked_mul(POOL_SLOTS_PER_COLUMN)
+                .and_then(|base| base.checked_add(role))
+                .is_some_and(|slot| pool.try_recycle(slot, raw))
+        });
 
         let r_nums: Vec<i32> = pool.take_vec(column_pool_slot(0, 0));
         let r_bits: Vec<u8> = pool.take_vec(column_pool_slot(0, 2));

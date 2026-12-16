@@ -19,9 +19,10 @@
 //! [`try_count_set_bits`] or build the range from an [`crate::mask::Mask`],
 //! which validates it.
 
-/// The low `n` bits of a 64-bit word; `n` must be at most 64.
+/// The low `n` bits of a 64-bit word, or `u64::MAX` when `n >= 64`.
 #[inline(always)]
-pub(crate) const fn low_bits(n: u32) -> u64 {
+#[must_use]
+pub const fn low_bits(n: u32) -> u64 {
     if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
 }
 
@@ -56,16 +57,94 @@ pub fn set_bit(bytes: &mut [u8], index: usize, value: bool) {
     }
 }
 
-/// Reads the up to eight bytes at `at` as a little-endian word, zero-padded
-/// past the end.
+/// Reads up to eight bytes starting at byte offset `at` as a little-endian
+/// `u64`, zero-padding any bytes past the end of `bytes`.
 #[inline(always)]
-pub(crate) fn read_u64_le(bytes: &[u8], at: usize) -> u64 {
-    let mut buf = [0u8; 8];
-    let available = bytes.len().saturating_sub(at).min(8);
-    if let Some(src) = bytes.get(at..at + available) {
-        buf[..available].copy_from_slice(src);
+#[must_use]
+pub fn read_u64_le(bytes: &[u8], at: usize) -> u64 {
+    match bytes.get(at..).and_then(<[u8]>::first_chunk::<8>) {
+        Some(chunk) => u64::from_le_bytes(*chunk),
+        None => {
+            let mut buf = [0u8; 8];
+            if let Some(tail) = bytes.get(at..) {
+                buf[..tail.len()].copy_from_slice(tail);
+            }
+            u64::from_le_bytes(buf)
+        }
     }
-    u64::from_le_bytes(buf)
+}
+
+/// Reads `count` LSB-first bits from `data` starting at bit `bit_offset`,
+/// clearing bits at positions `>= count` and zero-padding past the end of
+/// `data`.
+///
+/// Returns `0` when `count == 0`.
+///
+/// # Panics
+///
+/// Panics if `count > 64`.
+#[inline(always)]
+#[must_use]
+pub fn read_bits64_at(data: &[u8], bit_offset: usize, count: usize) -> u64 {
+    assert!(count <= 64, "bit count {count} exceeds 64");
+    if count == 0 {
+        return 0;
+    }
+    let byte = bit_offset >> 3;
+    let shift = (bit_offset & 7) as u32;
+    let mut raw = read_u64_le(data, byte) >> shift;
+    if shift as usize + count > 64 {
+        raw |= read_u64_le(data, byte + 8) << (64 - shift);
+    }
+    raw & low_bits(count as u32)
+}
+
+/// Returns the zero-based LSB-first index (`0..64`) of the `n`th set bit in
+/// `word`, or `64` if `word` contains at most `n` set bits.
+#[inline]
+#[must_use]
+pub const fn select_nth_set(word: u64, n: u32) -> u32 {
+    if n >= word.count_ones() {
+        return 64;
+    }
+    let mut w = word;
+    let mut rem = n;
+    let mut pos = 0u32;
+
+    let lo32 = (w as u32).count_ones();
+    if rem >= lo32 {
+        rem -= lo32;
+        pos += 32;
+        w >>= 32;
+    }
+    let lo16 = (w as u16).count_ones();
+    if rem >= lo16 {
+        rem -= lo16;
+        pos += 16;
+        w >>= 16;
+    }
+    let lo8 = (w as u8).count_ones();
+    if rem >= lo8 {
+        rem -= lo8;
+        pos += 8;
+        w >>= 8;
+    }
+    let lo4 = (w & 0x0F).count_ones();
+    if rem >= lo4 {
+        rem -= lo4;
+        pos += 4;
+        w >>= 4;
+    }
+    let lo2 = (w & 0x03).count_ones();
+    if rem >= lo2 {
+        rem -= lo2;
+        pos += 2;
+        w >>= 2;
+    }
+    if rem >= (w & 1) as u32 {
+        pos += 1;
+    }
+    pos
 }
 
 /// The number of set bits in bits `offset..offset + len` of `bytes`.
@@ -205,6 +284,31 @@ impl<'a> BitChunks<'a> {
         self.iter().chain(std::iter::once(self.remainder_bits()))
     }
 
+    /// Iterates over `(word, width)` pairs for each whole 64-bit chunk followed
+    /// by the trailing partial chunk when [`Self::remainder_len`] is non-zero.
+    ///
+    /// Every yielded `width` lies in `1..=64`, and bits of `word` at positions
+    /// `>= width` are zero.
+    #[inline]
+    #[must_use]
+    pub fn iter_sized(&self) -> BitSizedChunkIterator<'a> {
+        BitSizedChunkIterator {
+            chunks: *self,
+            index: 0,
+        }
+    }
+
+    /// The number of set bits in this chunk window.
+    #[inline]
+    #[must_use]
+    pub fn count_ones(&self) -> usize {
+        count_set_bits(
+            self.buffer,
+            self.bit_offset,
+            self.chunk_len * 64 + self.remainder_len,
+        )
+    }
+
     /// The number of `u64` values that hold the range, including a padded
     /// remainder.
     #[inline]
@@ -279,6 +383,386 @@ impl Iterator for BitChunkIterator<'_> {
 }
 
 impl ExactSizeIterator for BitChunkIterator<'_> {}
+
+/// Iterates over `(word, width)` pairs of a [`BitChunks`], omitting an empty
+/// trailing remainder.
+#[derive(Debug, Clone)]
+pub struct BitSizedChunkIterator<'a> {
+    chunks: BitChunks<'a>,
+    index: usize,
+}
+
+impl Iterator for BitSizedChunkIterator<'_> {
+    type Item = (u64, usize);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index < self.chunks.chunk_len {
+            let word = read_chunk(self.chunks.buffer, self.chunks.bit_offset, self.index);
+            self.index += 1;
+            Some((word, 64))
+        } else if self.index == self.chunks.chunk_len && self.chunks.remainder_len > 0 {
+            self.index += 1;
+            Some((self.chunks.remainder_bits(), self.chunks.remainder_len))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.chunks.num_u64s() - self.index;
+        (left, Some(left))
+    }
+}
+
+impl ExactSizeIterator for BitSizedChunkIterator<'_> {}
+
+impl std::iter::FusedIterator for BitSizedChunkIterator<'_> {}
+
+/// Receiver for LSB-first 64-bit bitmap words flushed by [`BitWordWriter`].
+pub trait BitWordSink {
+    /// Writes a completed 64-bit word.
+    fn write_word(&mut self, word: u64);
+
+    /// Writes the trailing partial word containing `bits` (`1..64`) low bits,
+    /// with bits at positions `>= bits` cleared to zero.
+    ///
+    /// The default implementation forwards the zero-padded word to
+    /// [`Self::write_word`].
+    #[inline(always)]
+    fn write_tail(&mut self, word: u64, _bits: u32) {
+        self.write_word(word);
+    }
+}
+
+impl BitWordSink for &mut [u64] {
+    #[inline(always)]
+    fn write_word(&mut self, word: u64) {
+        let slot = self
+            .split_off_first_mut()
+            .expect("bit word sink capacity exceeded");
+        *slot = word;
+    }
+}
+
+impl BitWordSink for Vec<u64> {
+    #[inline(always)]
+    fn write_word(&mut self, word: u64) {
+        self.push(word);
+    }
+}
+
+impl BitWordSink for Vec<u8> {
+    #[inline(always)]
+    fn write_word(&mut self, word: u64) {
+        self.extend_from_slice(&word.to_le_bytes());
+    }
+
+    #[inline(always)]
+    fn write_tail(&mut self, word: u64, bits: u32) {
+        debug_assert!((1..64).contains(&bits));
+        self.extend_from_slice(&word.to_le_bytes()[..bytes_for_bits(bits as usize)]);
+    }
+}
+
+impl BitWordSink for crate::bitmap::BitBufferBuilder {
+    #[inline(always)]
+    fn write_word(&mut self, word: u64) {
+        self.append_word(word, 64);
+    }
+
+    #[inline(always)]
+    fn write_tail(&mut self, word: u64, bits: u32) {
+        self.append_word(word, bits as usize);
+    }
+}
+
+impl<S: BitWordSink> BitWordSink for &mut S {
+    #[inline(always)]
+    fn write_word(&mut self, word: u64) {
+        (**self).write_word(word);
+    }
+
+    #[inline(always)]
+    fn write_tail(&mut self, word: u64, bits: u32) {
+        (**self).write_tail(word, bits);
+    }
+}
+
+/// Buffers `0..=64`-bit LSB-first fragments and flushes full 64-bit words to a
+/// [`BitWordSink`].
+#[derive(Debug, Clone)]
+pub struct BitWordWriter<S> {
+    sink: S,
+    acc: u64,
+    pending: u32,
+}
+
+impl<S: BitWordSink> BitWordWriter<S> {
+    /// Creates an empty writer targeting `sink`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(sink: S) -> Self {
+        Self {
+            sink,
+            acc: 0,
+            pending: 0,
+        }
+    }
+
+    /// Number of buffered bits awaiting a full word or [`Self::finish`]
+    /// (`0..64`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn pending_bits(&self) -> u32 {
+        self.pending
+    }
+
+    /// Borrows the underlying sink.
+    #[inline(always)]
+    #[must_use]
+    pub const fn sink(&self) -> &S {
+        &self.sink
+    }
+
+    /// Mutably borrows the underlying sink.
+    #[inline(always)]
+    pub fn sink_mut(&mut self) -> &mut S {
+        &mut self.sink
+    }
+
+    /// Appends the low `count` (`0..=64`) bits of `bits`.
+    ///
+    /// Bits at positions `>= count` must be zero (checked with `debug_assert!`).
+    #[inline(always)]
+    pub fn push_bits(&mut self, bits: u64, count: u32) {
+        debug_assert!(count <= 64);
+        debug_assert!(count == 64 || (bits >> count) == 0);
+        if count == 0 {
+            return;
+        }
+        let have = self.pending;
+        if have == 0 {
+            if count == 64 {
+                self.sink.write_word(bits);
+            } else {
+                self.acc = bits;
+                self.pending = count;
+            }
+            return;
+        }
+        self.acc |= bits << have;
+        let total = have + count;
+        if total >= 64 {
+            self.sink.write_word(self.acc);
+            let rem = total - 64;
+            self.acc = if rem == 0 { 0 } else { bits >> (64 - have) };
+            self.pending = rem;
+        } else {
+            self.pending = total;
+        }
+    }
+
+    /// Flushes any trailing partial word (`1..64` bits) via
+    /// [`BitWordSink::write_tail`] and returns the underlying sink.
+    #[inline(always)]
+    pub fn finish(mut self) -> S {
+        if self.pending > 0 {
+            self.sink.write_tail(self.acc, self.pending);
+            self.acc = 0;
+            self.pending = 0;
+        }
+        self.sink
+    }
+}
+
+/// Borrowed LSB-first bit window backed by packed `u64` words.
+#[derive(Debug, Clone, Copy)]
+pub struct WordMask<'a> {
+    words: &'a [u64],
+    bit_offset: usize,
+    len: usize,
+}
+
+impl<'a> WordMask<'a> {
+    /// Creates a bounds-checked bit window covering `len` bits of `words`
+    /// starting at `bit_offset`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `bit_offset + len` overflows or exceeds
+    /// `words.len() * 64`.
+    #[inline]
+    pub fn try_new(words: &'a [u64], bit_offset: usize, len: usize) -> crate::error::Result<Self> {
+        let total_bits = words.len().saturating_mul(64);
+        match bit_offset.checked_add(len) {
+            Some(end) if end <= total_bits => Ok(Self {
+                words,
+                bit_offset,
+                len,
+            }),
+            _ => Err(crate::error::IrError::bit_range(
+                "word_mask",
+                bit_offset,
+                len,
+                total_bits,
+            )),
+        }
+    }
+
+    /// Backing `u64` word slice.
+    #[inline(always)]
+    #[must_use]
+    pub const fn words(&self) -> &'a [u64] {
+        self.words
+    }
+
+    /// Starting bit index within [`Self::words`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn bit_offset(&self) -> usize {
+        self.bit_offset
+    }
+
+    /// Logical length of the mask in bits.
+    #[inline(always)]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this mask has zero bits.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the sub-window covering `start..start + len`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `start + len` overflows or exceeds [`Self::len`].
+    #[inline]
+    pub fn slice(&self, start: usize, len: usize) -> crate::error::Result<Self> {
+        match start.checked_add(len) {
+            Some(end) if end <= self.len => Ok(Self {
+                words: self.words,
+                bit_offset: self.bit_offset + start,
+                len,
+            }),
+            _ => Err(crate::error::IrError::window(start, len, self.len)),
+        }
+    }
+
+    /// Returns up to 64 LSB-first bits starting at `pos` as `(word, width)`,
+    /// with bits at positions `>= width` cleared to zero. Returns `(0, 0)`
+    /// when `pos >= self.len()`.
+    #[inline(always)]
+    #[must_use]
+    pub fn word_at(&self, pos: usize) -> (u64, usize) {
+        self.word_at_bounded(pos, 64)
+    }
+
+    /// Returns up to `max_bits.min(64)` LSB-first bits starting at `pos` as
+    /// `(word, width)`, with bits at positions `>= width` cleared to zero.
+    /// Returns `(0, 0)` when `pos >= self.len()` or `max_bits == 0`.
+    #[inline(always)]
+    #[must_use]
+    pub fn word_at_bounded(&self, pos: usize, max_bits: usize) -> (u64, usize) {
+        let width = self.len.saturating_sub(pos).min(max_bits).min(64);
+        if width == 0 {
+            return (0, 0);
+        }
+        let bit = self.bit_offset + pos;
+        let wi = bit / 64;
+        let bi = bit % 64;
+        let raw = if bi == 0 {
+            self.words[wi]
+        } else {
+            let lo = self.words[wi] >> bi;
+            if bi + width <= 64 {
+                lo
+            } else {
+                lo | (self.words[wi + 1] << (64 - bi))
+            }
+        };
+        (raw & low_bits(width as u32), width)
+    }
+
+    /// Counts set bits in `start..start + count`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `start + count` overflows or exceeds [`Self::len`].
+    #[inline]
+    #[must_use]
+    pub fn count_range(&self, start: usize, count: usize) -> usize {
+        assert!(
+            start.checked_add(count).is_some_and(|end| end <= self.len),
+            "word mask range {start}..+{count} exceeds length {}",
+            self.len
+        );
+        if count == 0 {
+            return 0;
+        }
+        let mut pos = start;
+        let end = start + count;
+        let mut total = 0usize;
+        let first_bit = self.bit_offset + pos;
+        let rem_in_word = 64 - (first_bit % 64);
+        if !first_bit.is_multiple_of(64) || count < 64 {
+            let take = rem_in_word.min(count);
+            let w = (self.words[first_bit / 64] >> (first_bit % 64)) & low_bits(take as u32);
+            total += w.count_ones() as usize;
+            pos += take;
+        }
+        let mut wi = (self.bit_offset + pos) / 64;
+        while end - pos >= 64 {
+            total += self.words[wi].count_ones() as usize;
+            wi += 1;
+            pos += 64;
+        }
+        let tail = end - pos;
+        if tail > 0 {
+            total += (self.words[wi] & low_bits(tail as u32)).count_ones() as usize;
+        }
+        total
+    }
+
+    /// Counts all set bits in this window.
+    #[inline]
+    #[must_use]
+    pub fn count_ones(&self) -> usize {
+        self.count_range(0, self.len)
+    }
+
+    /// Returns whether any bit in `start..start + count` is set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `start + count` overflows or exceeds [`Self::len`].
+    #[inline]
+    #[must_use]
+    pub fn any_in(&self, start: usize, count: usize) -> bool {
+        assert!(
+            start.checked_add(count).is_some_and(|end| end <= self.len),
+            "word mask range {start}..+{count} exceeds length {}",
+            self.len
+        );
+        let mut pos = start;
+        let end = start + count;
+        while pos < end {
+            let (word, width) = self.word_at_bounded(pos, end - pos);
+            if word != 0 {
+                return true;
+            }
+            pos += width;
+        }
+        false
+    }
+}
 
 impl<'a> IntoIterator for BitChunks<'a> {
     type Item = u64;
@@ -826,5 +1310,138 @@ mod tests {
         assert_eq!(padded[1], chunks.remainder_bits());
         assert_eq!(chunks.num_u64s(), 2);
         assert_eq!(chunks.num_bytes(), 9);
+    }
+
+    #[test]
+    fn read_bits64_at_and_iter_sized_cover_boundaries() {
+        let bytes = random_bitmap(&mut StdRng::seed_from_u64(15), 25);
+        for offset in [0usize, 1, 7, 8, 13, 63, 64, 65] {
+            for len in [0usize, 1, 63, 64, 65, 128] {
+                let expected = reference_bits(&bytes, offset, len);
+                let chunks = BitChunks::new(&bytes, offset, len);
+                let sized: Vec<_> = chunks.iter_sized().collect();
+                assert_eq!(sized.len(), chunks.num_u64s());
+                let mut got = Vec::new();
+                for (word, width) in sized {
+                    assert!((1..=64).contains(&width));
+                    if width < 64 {
+                        assert_eq!(word >> width, 0);
+                    }
+                    for bit in 0..width {
+                        got.push((word >> bit) & 1 != 0);
+                    }
+                }
+                assert_eq!(got, expected, "offset={offset} len={len}");
+                assert_eq!(
+                    chunks.count_ones(),
+                    expected.iter().filter(|&&b| b).count(),
+                    "offset={offset} len={len}"
+                );
+                if len <= 64 {
+                    let word = read_bits64_at(&bytes, offset, len);
+                    if len < 64 {
+                        assert_eq!(word >> len, 0);
+                    }
+                    for (bit, &want) in expected.iter().enumerate() {
+                        assert_eq!((word >> bit) & 1 != 0, want, "offset={offset} len={len}");
+                    }
+                }
+            }
+        }
+        // Reading past the slice tail zero-pads cleanly.
+        assert_eq!(read_bits64_at(&[0xFF], 4, 16), 0x0F);
+        assert_eq!(read_bits64_at(&[], 0, 0), 0);
+        assert_eq!(read_bits64_at(&[], 8, 64), 0);
+    }
+
+    #[test]
+    fn select_nth_set_matches_linear_scan() {
+        let mut rng = StdRng::seed_from_u64(16);
+        let samples = [
+            0u64,
+            1,
+            1u64 << 63,
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            u64::MAX,
+        ];
+        for word in samples.into_iter().chain((0..500).map(|_| rng.random())) {
+            let set: Vec<u32> = (0..64).filter(|&i| (word >> i) & 1 != 0).collect();
+            for (rank, &bit) in set.iter().enumerate() {
+                assert_eq!(select_nth_set(word, rank as u32), bit, "word={word:#x}");
+            }
+            assert_eq!(select_nth_set(word, set.len() as u32), 64);
+            assert_eq!(select_nth_set(word, 64), 64);
+        }
+    }
+
+    #[test]
+    fn bit_word_writer_flushes_words_and_tails() {
+        let mut rng = StdRng::seed_from_u64(17);
+        for total_len in [0usize, 1, 63, 64, 65, 128] {
+            let bits: Vec<bool> = (0..total_len).map(|_| rng.random()).collect();
+            let mut slice_out = vec![0u64; total_len.div_ceil(64)];
+            let mut slice_writer = BitWordWriter::new(slice_out.as_mut_slice());
+            let mut byte_out = Vec::new();
+            let mut byte_writer = BitWordWriter::new(&mut byte_out);
+            let mut pos = 0;
+            while pos < total_len {
+                let take = rng.random_range(0..=64).min(total_len - pos);
+                let mut word = 0u64;
+                for i in 0..take {
+                    word |= u64::from(bits[pos + i]) << i;
+                }
+                slice_writer.push_bits(word, take as u32);
+                byte_writer.push_bits(word, take as u32);
+                pos += take;
+            }
+            slice_writer.finish();
+            byte_writer.finish();
+            assert_eq!(byte_out.len(), total_len.div_ceil(8));
+            for (i, &want) in bits.iter().enumerate() {
+                assert_eq!((slice_out[i / 64] >> (i % 64)) & 1 != 0, want);
+                assert_eq!(get_bit(&byte_out, i), want);
+            }
+        }
+    }
+
+    #[test]
+    fn word_mask_matches_reference_at_boundaries() {
+        let words = [
+            0x0123_4567_89AB_CDEFu64,
+            0xFEDC_BA98_7654_3210,
+            0xA5A5_5A5A_00FF_FF00,
+            0x8000_0000_0000_0001,
+        ];
+        assert!(WordMask::try_new(&words, 256, 0).is_ok());
+        assert!(WordMask::try_new(&words, 256, 1).is_err());
+        assert!(WordMask::try_new(&words, usize::MAX, 1).is_err());
+        let bit_of = |i: usize| (words[i / 64] >> (i % 64)) & 1 != 0;
+        for offset in [0usize, 1, 7, 63, 64, 65] {
+            for len in [0usize, 1, 63, 64, 65, 128] {
+                let mask = WordMask::try_new(&words, offset, len).unwrap();
+                let mut pos = 0;
+                let mut got = Vec::new();
+                while pos < len {
+                    let (w, width) = mask.word_at(pos);
+                    assert!((1..=64).contains(&width));
+                    for b in 0..width {
+                        got.push((w >> b) & 1 != 0);
+                    }
+                    pos += width;
+                }
+                let want: Vec<bool> = (offset..offset + len).map(bit_of).collect();
+                assert_eq!(got, want, "offset={offset} len={len}");
+                let ones = want.iter().filter(|&&b| b).count();
+                assert_eq!(mask.count_ones(), ones);
+                assert_eq!(mask.any_in(0, len), ones > 0);
+                if len >= 2 {
+                    let sub = mask.slice(1, len - 2).unwrap();
+                    let sub_ones = want[1..len - 1].iter().filter(|&&b| b).count();
+                    assert_eq!(sub.count_ones(), sub_ones);
+                    assert_eq!(mask.any_in(1, len - 2), sub_ones > 0);
+                }
+            }
+        }
     }
 }

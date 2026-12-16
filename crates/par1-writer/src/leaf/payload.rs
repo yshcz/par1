@@ -316,8 +316,6 @@ pub struct WriteLeaf {
     pub(crate) data: Arc<LeafColumnData>,
     pub(crate) data_type: IrType,
     pub(crate) levels: Option<Arc<Levels>>,
-    pub(crate) error: Option<String>,
-    pub(crate) error_rows: usize,
 }
 
 impl WriteLeaf {
@@ -330,19 +328,6 @@ impl WriteLeaf {
             data: Arc::new(data),
             data_type,
             levels,
-            error: None,
-            error_rows: 0,
-        }
-    }
-
-    pub(crate) fn deferred_error(data_type: IrType, rows: usize, message: String) -> Self {
-        let data = LeafColumnData::new(LeafPayload::Null, 0, 0, None);
-        Self {
-            data: Arc::new(data),
-            data_type,
-            levels: None,
-            error: Some(message),
-            error_rows: rows,
         }
     }
 
@@ -350,9 +335,6 @@ impl WriteLeaf {
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        if self.error.is_some() {
-            return self.error_rows;
-        }
         self.levels.as_deref().map_or(self.data.len, Levels::rows)
     }
 
@@ -403,13 +385,6 @@ impl WriteLeaf {
     #[must_use]
     pub fn levels(&self) -> Option<&Arc<Levels>> {
         self.levels.as_ref()
-    }
-
-    /// Deferred required-field null error recorded when shredding in deferred mode.
-    #[inline]
-    #[must_use]
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
     }
 
     #[inline]

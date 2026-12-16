@@ -10,6 +10,7 @@ mod bind_float;
 mod intersect;
 mod target;
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_ir::column::Int256;
-use par1_ir::schema::{IrType, LossyTarget};
+use par1_ir::schema::{IntervalUnit, IrType, LossyTarget};
 
 use super::pattern::{CompiledContains, CompiledLike};
 use super::{BatchFilter, ColumnFilter, ColumnPred, DynamicFilter, Filter, FilterOrder};
@@ -26,6 +27,11 @@ use crate::settings::{ResolvedProjection, resolve_projection};
 
 // The filter code names `F16` through this module.
 pub(crate) use crate::metadata::value_types::F16;
+pub(crate) use bind::{
+    exact_scaled_tick, format_time_unit_nanos, scalar_as_time_scaled, scalar_as_timestamp_scaled,
+    try_scalar_as_i128,
+};
+pub(crate) use bind_float::exact_f16;
 #[cfg(test)]
 pub(crate) use target::find_struct_leaf;
 pub(crate) use target::{compile_pred, resolve_target};
@@ -72,6 +78,16 @@ pub(crate) fn unwrap_dictionary_value(mut dt: &IrType) -> &IrType {
         dt = value;
     }
     dt
+}
+
+/// Fixed byte width of fixed-length byte-ordered target types, if any.
+pub(super) fn fixed_byte_width(val_ty: &IrType) -> Option<usize> {
+    match val_ty {
+        IrType::FixedSizeBinary(width) => usize::try_from(*width).ok(),
+        IrType::Uuid => Some(16),
+        IrType::Interval(IntervalUnit::DayTime) => Some(8),
+        _ => None,
+    }
 }
 
 /// Explicit metadata-pruning eligibility flags computed at compile time.
@@ -125,24 +141,29 @@ impl PruneCaps {
     }
 }
 
-/// Ordered predicate on a discrete, totally ordered domain (`bool`, integers,
-/// decimals, `INT32 DATE` days).
+/// Core comparison predicate (`Eq`, `NotEq`, `Range`, `In`, `NotIn`) shared
+/// across discrete ordered domains (`B = T`, inclusive bounds), floating-point
+/// domains (`B = (T, bool)`), and byte-string domains (`B = (Bytes, bool)`).
 ///
-/// Exclusive bounds are already normalized to inclusive bounds during
-/// compilation, and `In`/`NotIn` lists are sorted, deduplicated, and
-/// non-empty.
+/// Invariants:
+/// - `In` and `NotIn` lists are sorted ascending, deduplicated, and have
+///   length `>= 2` (length `0` folds away; length `1` folds to `Eq`/`NotEq`).
+/// - For floating-point instantiations ([`FloatPred`]), no bound or set member
+///   is `NaN`, `-0.0` literals are canonicalized to `+0.0`, and `Range` never
+///   folds to `AlwaysTrue`/`IsNotNull`, because `NaN` fails every `Range` even
+///   when both bounds are unbounded (`[-inf, +inf]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OrdPred<T> {
+pub(crate) enum CmpPred<T, B = T> {
     /// `x == v`
     Eq(T),
     /// `x != v`
     NotEq(T),
-    /// Inclusive bounds `[lower, upper]`; at least one bound is `Some`.
+    /// Lower and upper range bounds.
     Range {
-        /// Inclusive lower bound.
-        lower: Option<T>,
-        /// Inclusive upper bound.
-        upper: Option<T>,
+        /// Optional lower bound.
+        lower: Option<B>,
+        /// Optional upper bound.
+        upper: Option<B>,
     },
     /// `x IN set` (sorted, deduplicated, len >= 2; len == 1 folds to `Eq`).
     In(Vec<T>),
@@ -150,10 +171,17 @@ pub(crate) enum OrdPred<T> {
     NotIn(Vec<T>),
 }
 
-impl<T> OrdPred<T> {
+/// Ordered predicate on a discrete, totally ordered domain (`bool`, integers,
+/// decimals, `INT32 DATE` days) with inclusive range bounds.
+pub(crate) type OrdPred<T> = CmpPred<T>;
+
+/// SQL floating-point predicate on `F16`, `f32`, or `f64` with `(bound, inclusive)` bounds.
+pub(crate) type FloatPred<T> = CmpPred<T, (T, bool)>;
+
+impl<T, B> CmpPred<T, B> {
     /// `x IN values`, or `x NOT IN values` when `negated`, of sorted and
     /// deduplicated `values`: an `Eq` or `NotEq` of one value, and `None` of
-    /// no value (see [`null_fold_no_points`]).
+    /// no value (see [`CompiledPredKind::fold_no_points`]).
     pub(super) fn of_set(mut values: Vec<T>, negated: bool) -> Option<Self> {
         Some(match (values.len(), negated) {
             (0, _) => return None,
@@ -164,28 +192,29 @@ impl<T> OrdPred<T> {
         })
     }
 
-    /// Maps every stored value with `f`, preserving the predicate shape.
-    #[inline(never)]
-    pub(super) fn map<B>(&self, f: fn(T) -> B) -> OrdPred<B>
-    where
-        T: Copy,
-    {
-        let map_vec = |vs: &[T]| {
+    /// Maps every point value via `fv` and every range bound via `fb`,
+    /// preserving the predicate shape.
+    pub(crate) fn map_with<U, C>(
+        &self,
+        mut fv: impl FnMut(&T) -> U,
+        mut fb: impl FnMut(&B) -> C,
+    ) -> CmpPred<U, C> {
+        let mut map_vec = |vs: &[T]| {
             let mut out = Vec::with_capacity(vs.len());
-            for &v in vs {
-                out.push(f(v));
+            for v in vs {
+                out.push(fv(v));
             }
             out
         };
         match self {
-            Self::Eq(v) => OrdPred::Eq(f(*v)),
-            Self::NotEq(v) => OrdPred::NotEq(f(*v)),
-            Self::Range { lower, upper } => OrdPred::Range {
-                lower: lower.map(f),
-                upper: upper.map(f),
+            Self::Eq(v) => CmpPred::Eq(fv(v)),
+            Self::NotEq(v) => CmpPred::NotEq(fv(v)),
+            Self::Range { lower, upper } => CmpPred::Range {
+                lower: lower.as_ref().map(&mut fb),
+                upper: upper.as_ref().map(fb),
             },
-            Self::In(vs) => OrdPred::In(map_vec(vs)),
-            Self::NotIn(vs) => OrdPred::NotIn(map_vec(vs)),
+            Self::In(vs) => CmpPred::In(map_vec(vs)),
+            Self::NotIn(vs) => CmpPred::NotIn(map_vec(vs)),
         }
     }
 
@@ -197,56 +226,64 @@ impl<T> OrdPred<T> {
             _ => None,
         }
     }
+
+    /// Whether this is a negated equality/membership predicate (`NotEq` or `NotIn`).
+    #[inline]
+    pub(crate) const fn is_negated(&self) -> bool {
+        matches!(self, Self::NotEq(_) | Self::NotIn(_))
+    }
 }
 
-/// SQL floating-point predicate on `f16`, `f32`, or `f64`.
-///
-/// Invariants:
-/// - No bound or set member is `NaN` (`NaN` literals are folded during
-///   compilation).
-/// - `-0.0` literals are canonicalized to `+0.0` (SQL `-0.0 == +0.0`).
-/// - `In`/`NotIn` lists are non-empty and deduplicated.
-/// - `Range` never folds to `AlwaysTrue`/`IsNotNull`, because `NaN` fails
-///   `Range` even when both bounds are unbounded (`[-inf, +inf]`).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum FloatPred<T> {
-    /// `x == v`
-    Eq(T),
-    /// `x != v`
-    NotEq(T),
-    /// Bounds `(bound, inclusive)`.
-    Range {
-        /// Lower bound and inclusivity.
-        lower: Option<(T, bool)>,
-        /// Upper bound and inclusivity.
-        upper: Option<(T, bool)>,
-    },
-    /// `x IN set` (non-empty, deduplicated, no NaN).
-    In(Vec<T>),
-    /// `x NOT IN set` (non-empty, deduplicated, no NaN).
-    NotIn(Vec<T>),
+impl<T: Copy> OrdPred<T> {
+    /// Maps every stored value with `f`, preserving the predicate shape.
+    #[inline(never)]
+    pub(crate) fn map<U>(&self, f: fn(T) -> U) -> OrdPred<U> {
+        self.map_with(|v| f(*v), |b| f(*b))
+    }
 }
 
-impl<T> FloatPred<T> {
-    /// `x IN values`, or `x NOT IN values` when `negated`, of sorted and
-    /// deduplicated `values`: an `Eq` or `NotEq` of one value, and `None` of
-    /// no value (see [`null_fold_no_points`]).
-    pub(super) fn of_set(mut values: Vec<T>, negated: bool) -> Option<Self> {
-        Some(match (values.len(), negated) {
-            (0, _) => return None,
-            (1, false) => Self::Eq(values.pop()?),
-            (1, true) => Self::NotEq(values.pop()?),
-            (_, false) => Self::In(values),
-            (_, true) => Self::NotIn(values),
+impl<T: Copy> FloatPred<T> {
+    /// Maps every stored value with `f`, preserving the predicate shape.
+    #[inline(never)]
+    pub(crate) fn map<U>(&self, f: fn(T) -> U) -> FloatPred<U> {
+        self.map_with(|v| f(*v), |&(v, inc)| (f(v), inc))
+    }
+}
+
+impl<T> CmpPred<T, (T, bool)> {
+    /// Returns whether `value` lies within `(lower, upper)` under `cmp(bound, value)`.
+    #[inline]
+    pub(crate) fn matches_range_by<Q: ?Sized>(
+        lower: Option<&(T, bool)>,
+        upper: Option<&(T, bool)>,
+        value: &Q,
+        cmp: impl Fn(&T, &Q) -> Ordering,
+    ) -> bool {
+        lower.is_none_or(|(lo, inc)| {
+            let ord = cmp(lo, value);
+            if *inc { ord.is_le() } else { ord.is_lt() }
+        }) && upper.is_none_or(|(hi, inc)| {
+            let ord = cmp(hi, value);
+            if *inc { ord.is_ge() } else { ord.is_gt() }
         })
     }
 
-    /// The values an `Eq` or `In` predicate accepts; `None` for the others.
-    pub(crate) fn points(&self) -> Option<&[T]> {
+    /// Matches a non-NaN `value` against `self` under `cmp(stored, value)`
+    /// (consistent with the sorted order of `In`/`NotIn`).
+    #[inline]
+    pub(crate) fn matches_by<Q: ?Sized>(
+        &self,
+        value: &Q,
+        cmp: impl Fn(&T, &Q) -> Ordering,
+    ) -> bool {
         match self {
-            Self::Eq(value) => Some(std::slice::from_ref(value)),
-            Self::In(set) => Some(set),
-            _ => None,
+            Self::Eq(rhs) => cmp(rhs, value).is_eq(),
+            Self::NotEq(rhs) => !cmp(rhs, value).is_eq(),
+            Self::Range { lower, upper } => {
+                Self::matches_range_by(lower.as_ref(), upper.as_ref(), value, cmp)
+            }
+            Self::In(set) => set.binary_search_by(|v| cmp(v, value)).is_ok(),
+            Self::NotIn(set) => set.binary_search_by(|v| cmp(v, value)).is_err(),
         }
     }
 }
@@ -255,21 +292,8 @@ impl<T> FloatPred<T> {
 /// binaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BytesPred {
-    /// `x == v`
-    Eq(Bytes),
-    /// `x != v`
-    NotEq(Bytes),
-    /// Unsigned lexicographical bounds `(bound, inclusive)`.
-    Range {
-        /// Lower bound and inclusivity.
-        lower: Option<(Bytes, bool)>,
-        /// Upper bound and inclusivity.
-        upper: Option<(Bytes, bool)>,
-    },
-    /// `x IN set` (sorted, deduplicated, non-empty).
-    In(Vec<Bytes>),
-    /// `x NOT IN set` (sorted, deduplicated, non-empty).
-    NotIn(Vec<Bytes>),
+    /// Equality, inequality, unsigned lexicographical range, or set membership.
+    Cmp(CmpPred<Bytes, (Bytes, bool)>),
     /// `x.starts_with(prefix)` (non-empty prefix).
     StartsWith(Bytes),
     /// `x.ends_with(suffix)` (non-empty suffix).
@@ -284,51 +308,73 @@ pub(crate) enum BytesPred {
 }
 
 impl BytesPred {
-    /// [`OrdPred::of_set`] of byte strings.
-    pub(super) fn of_set(mut values: Vec<Bytes>, negated: bool) -> Option<Self> {
-        Some(match (values.len(), negated) {
-            (0, _) => return None,
-            (1, false) => Self::Eq(values.pop()?),
-            (1, true) => Self::NotEq(values.pop()?),
-            (_, false) => Self::In(values),
-            (_, true) => Self::NotIn(values),
-        })
-    }
-
     /// The values an `Eq` or `In` predicate accepts; `None` for the others.
     pub(crate) fn points(&self) -> Option<&[Bytes]> {
         match self {
-            Self::Eq(value) => Some(std::slice::from_ref(value)),
-            Self::In(set) => Some(set),
+            Self::Cmp(cmp) => cmp.points(),
             _ => None,
+        }
+    }
+
+    /// Returns `Some(true)` for `= b""`, `Some(false)` for `!= b""`, and `None`
+    /// otherwise.
+    #[inline]
+    pub(crate) fn empty_comparison(&self) -> Option<bool> {
+        match self {
+            Self::Cmp(CmpPred::Eq(bytes)) if bytes.is_empty() => Some(true),
+            Self::Cmp(CmpPred::NotEq(bytes)) if bytes.is_empty() => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Evaluates this predicate against raw unsigned byte slice `slice`.
+    #[inline]
+    pub(crate) fn matches_slice(&self, slice: &[u8]) -> bool {
+        match self {
+            Self::Cmp(cmp) => cmp.matches_by(slice, |a, b| a.as_ref().cmp(b)),
+            Self::StartsWith(prefix) => slice.starts_with(prefix),
+            Self::EndsWith(suffix) => slice.ends_with(suffix),
+            Self::Contains(c) => c.matches(slice),
+            Self::NotContains(c) => !c.matches(slice),
+            Self::Like(like) => like.matches(slice),
         }
     }
 }
 
-/// Bound, domain-normalized predicate for a compiled single-column filter.
+/// Invokes `$mac!` with the eight integer `(TypedPred variant, scalar type)` pairs.
+macro_rules! for_each_int_pred {
+    ($mac:ident) => {
+        $mac!(
+            (Int8, i8),
+            (Int16, i16),
+            (Int32, i32),
+            (Int64, i64),
+            (UInt8, u8),
+            (UInt16, u16),
+            (UInt32, u32),
+            (UInt64, u64),
+        )
+    };
+}
+pub(crate) use for_each_int_pred;
+
+/// Bound, domain-normalized non-terminal value predicate for a compiled
+/// single-column filter.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TypedPred {
-    /// Every row passes (including NULLs).
-    AlwaysTrue,
-    /// No row passes (including NULLs).
-    AlwaysFalse,
-    /// Only logically NULL rows pass.
-    IsNull,
-    /// Only logically non-NULL rows pass.
-    IsNotNull,
     /// Boolean predicate.
     Bool(OrdPred<bool>),
     /// Signed 8-bit integer.
     Int8(OrdPred<i8>),
     /// Signed 16-bit integer.
     Int16(OrdPred<i16>),
-    /// Signed 32-bit integer (also `Date32`, `Time32`, `Interval(YearMonth)`).
+    /// Signed 32-bit integer (also `Date32`, `Time32`, `Interval(YearMonth)`, unscaled `Decimal32`).
     Int32(OrdPred<i32>),
-    /// Signed 64-bit integer (also `INT64 -> Date64`, `Time64`, `Timestamp`, `Duration`).
+    /// Signed 64-bit integer (also `INT64 -> Date64`, `Time64`, `Timestamp`, `Duration`, unscaled `Decimal64`).
     Int64(OrdPred<i64>),
     /// `INT32 DATE` read as `Date64`: bounds are stored in exact physical
     /// `i32` days for direct stats/page-index/bloom pruning, and scaled by
-    /// `MS_PER_DAY` during residual evaluation on `Date64Array`.
+    /// `MS_PER_DAY` during residual evaluation on `Date64`.
     Date64FromDays(OrdPred<i32>),
     /// Unsigned 8-bit integer.
     UInt8(OrdPred<u8>),
@@ -344,10 +390,6 @@ pub(crate) enum TypedPred {
     Float32(FloatPred<f32>),
     /// IEEE 754 binary64.
     Float64(FloatPred<f64>),
-    /// Unscaled `Decimal32`.
-    Decimal32(OrdPred<i32>),
-    /// Unscaled `Decimal64`.
-    Decimal64(OrdPred<i64>),
     /// Unscaled `Decimal128`.
     Decimal128(OrdPred<i128>),
     /// Unscaled `Decimal256`.
@@ -363,23 +405,86 @@ impl TypedPred {
         fn len<T>(points: Option<&[T]>) -> Option<usize> {
             points.map(<[T]>::len)
         }
+        macro_rules! dispatch {
+            ($(($variant:ident, $_ty:ty)),* $(,)?) => {
+                match self {
+                    $(Self::$variant(p) => len(p.points()),)*
+                    Self::Bool(p) => len(p.points()),
+                    Self::Date64FromDays(p) => len(p.points()),
+                    Self::Float16(p) => len(p.points()),
+                    Self::Float32(p) => len(p.points()),
+                    Self::Float64(p) => len(p.points()),
+                    Self::Decimal128(p) => len(p.points()),
+                    Self::Decimal256(p) => len(p.points()),
+                    Self::Bytes(p) => len(p.points()),
+                }
+            };
+        }
+        for_each_int_pred!(dispatch)
+    }
+}
+
+/// Canonical normalized form of a [`CompiledPred`].
+///
+/// Terminal predicates (`AlwaysTrue`, `AlwaysFalse`, `IsNull`, `IsNotNull`)
+/// omit `null_allowed` so contradictory pairings cannot be constructed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CompiledPredKind {
+    /// Every row passes (including NULLs).
+    AlwaysTrue,
+    /// No row passes (including NULLs).
+    AlwaysFalse,
+    /// Only logically NULL rows pass.
+    IsNull,
+    /// Only logically non-NULL rows pass.
+    IsNotNull,
+    /// Domain-bound value predicate paired with logically NULL acceptance.
+    Value {
+        /// Bound value predicate.
+        pred: TypedPred,
+        /// Whether a logically NULL row passes.
+        null_allowed: bool,
+    },
+}
+
+impl CompiledPredKind {
+    #[inline]
+    pub(super) const fn fold_empty(null_allowed: bool) -> Self {
+        if null_allowed {
+            Self::IsNull
+        } else {
+            Self::AlwaysFalse
+        }
+    }
+
+    #[inline]
+    pub(super) const fn fold_non_null_tautology(null_allowed: bool) -> Self {
+        if null_allowed {
+            Self::AlwaysTrue
+        } else {
+            Self::IsNotNull
+        }
+    }
+
+    /// The fold of an `IN`, or of a `NOT IN` when `negated`, none of whose
+    /// values the column can hold: no non-NULL row passes the first, and all
+    /// pass the second.
+    #[inline]
+    pub(super) const fn fold_no_points(negated: bool, null_allowed: bool) -> Self {
+        if negated {
+            Self::fold_non_null_tautology(null_allowed)
+        } else {
+            Self::fold_empty(null_allowed)
+        }
+    }
+
+    /// Whether a logically NULL row passes this predicate kind.
+    #[inline]
+    pub(crate) const fn passes_null(&self) -> bool {
         match self {
-            Self::AlwaysTrue | Self::AlwaysFalse | Self::IsNull | Self::IsNotNull => None,
-            Self::Bool(p) => len(p.points()),
-            Self::Int8(p) => len(p.points()),
-            Self::Int16(p) => len(p.points()),
-            Self::Int32(p) | Self::Date64FromDays(p) | Self::Decimal32(p) => len(p.points()),
-            Self::Int64(p) | Self::Decimal64(p) => len(p.points()),
-            Self::UInt8(p) => len(p.points()),
-            Self::UInt16(p) => len(p.points()),
-            Self::UInt32(p) => len(p.points()),
-            Self::UInt64(p) => len(p.points()),
-            Self::Float16(p) => len(p.points()),
-            Self::Float32(p) => len(p.points()),
-            Self::Float64(p) => len(p.points()),
-            Self::Decimal128(p) => len(p.points()),
-            Self::Decimal256(p) => len(p.points()),
-            Self::Bytes(p) => len(p.points()),
+            Self::AlwaysTrue | Self::IsNull => true,
+            Self::AlwaysFalse | Self::IsNotNull => false,
+            Self::Value { null_allowed, .. } => *null_allowed,
         }
     }
 }
@@ -390,24 +495,34 @@ impl TypedPred {
 pub(crate) struct CompiledPred {
     /// Resolved leaf target and logical type.
     pub(crate) target: ResolvedTarget,
-    /// Domain-bound, NULL-aware folded predicate.
-    pub(crate) pred: TypedPred,
-    /// Whether a logically NULL value passes (`false` for canonical
-    /// `AlwaysFalse`/`IsNull`/`IsNotNull`, `true` for `AlwaysTrue`).
-    pub(crate) null_allowed: bool,
+    /// Canonical domain-bound, NULL-aware folded predicate.
+    pub(crate) kind: CompiledPredKind,
     /// Metadata pruning eligibility flags (stats, page index, bloom filters).
     pub(crate) caps: PruneCaps,
 }
 
 impl CompiledPred {
+    /// Constructs a folded terminal predicate with [`PruneCaps::NONE`].
+    #[inline]
+    pub(super) const fn terminal(target: ResolvedTarget, kind: CompiledPredKind) -> Self {
+        debug_assert!(!matches!(kind, CompiledPredKind::Value { .. }));
+        Self {
+            target,
+            kind,
+            caps: PruneCaps::NONE,
+        }
+    }
+
+    /// Whether this predicate is constant or nullability-only.
+    #[inline]
+    pub(crate) const fn is_terminal(&self) -> bool {
+        !matches!(self.kind, CompiledPredKind::Value { .. })
+    }
+
     /// Whether a logically NULL row passes this predicate.
     #[inline]
-    pub(crate) fn passes_null(&self) -> bool {
-        match self.pred {
-            TypedPred::AlwaysTrue | TypedPred::IsNull => true,
-            TypedPred::AlwaysFalse | TypedPred::IsNotNull => false,
-            _ => self.null_allowed,
-        }
+    pub(crate) const fn passes_null(&self) -> bool {
+        self.kind.passes_null()
     }
 }
 
@@ -577,7 +692,7 @@ impl FilterPlan {
                     let descriptor = ctl.parquet_schema.column(resolved.leaf);
                     let pred =
                         compile_pred(&resolved, descriptor, ctl.utf8_replace, pred, *null_allowed)?;
-                    if matches!(pred.pred, TypedPred::AlwaysFalse) {
+                    if matches!(pred.kind, CompiledPredKind::AlwaysFalse) {
                         statically_false = true;
                     }
                     compiled.push(FilterProg::Pred { id, pred });
@@ -618,7 +733,7 @@ impl FilterPlan {
         let statically_false = statically_false
             || merged_static
                 .iter()
-                .any(|p| matches!(p.pred, TypedPred::AlwaysFalse));
+                .any(|p| matches!(p.kind, CompiledPredKind::AlwaysFalse));
 
         Ok(Self {
             filters: compiled,

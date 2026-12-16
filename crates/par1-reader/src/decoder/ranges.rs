@@ -23,22 +23,16 @@ pub(crate) fn page_byte_range(page: &ValidatedPage) -> Range<u64> {
 }
 
 /// Returns ascending page ordinals in `oi` whose row span overlaps `rows`.
-pub(crate) fn pages_for_row_range(oi: &ValidatedOffsetIndex, rows: Range<usize>) -> Vec<usize> {
+pub(crate) fn pages_for_row_range(oi: &ValidatedOffsetIndex, rows: Range<usize>) -> Range<usize> {
     if rows.start >= rows.end || oi.pages.is_empty() {
-        return Vec::new();
+        return 0..0;
     }
     // First page whose end (`first_row_index + row_count`) > `rows.start`.
     let first = oi
         .pages
         .partition_point(|p| p.first_row_index.saturating_add(p.row_count) <= rows.start);
-    let mut out = Vec::new();
-    for (ord, p) in oi.pages.iter().enumerate().skip(first) {
-        if p.first_row_index >= rows.end {
-            break;
-        }
-        out.push(ord);
-    }
-    out
+    let end = first + oi.pages[first..].partition_point(|p| p.first_row_index < rows.end);
+    if first < end { first..end } else { 0..0 }
 }
 
 /// Returns sorted, deduplicated page ordinals in `oi` overlapping any range in
@@ -104,16 +98,6 @@ pub(crate) fn pages_for_selection(
     pages_for_row_ranges(oi, &ranges)
 }
 
-/// Filters `ordinals` to only pages not yet fetched/loaded for this leaf
-/// (`ord > last_loaded`), avoiding re-fetching or re-decompressing boundary
-/// pages across adjacent row windows.
-pub(crate) fn newly_needed_pages(ordinals: &[usize], last_loaded: Option<usize>) -> Vec<usize> {
-    match last_loaded {
-        None => ordinals.to_vec(),
-        Some(last) => ordinals.iter().copied().filter(|&o| o > last).collect(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,14 +132,10 @@ mod tests {
         assert_eq!(page_byte_range(&oi.pages[1]), 150..230);
 
         // Window 0 [0..100) touches pages 0 and 1.
-        let w0 = pages_for_row_range(&oi, 0..100);
-        assert_eq!(w0, vec![0, 1]);
-        assert_eq!(newly_needed_pages(&w0, None), vec![0, 1]);
+        assert_eq!(pages_for_row_range(&oi, 0..100), 0..2);
 
-        // Window 1 [100..200) touches pages 1 and 2; page 1 is already loaded -> only page 2!
-        let w1 = pages_for_row_range(&oi, 100..200);
-        assert_eq!(w1, vec![1, 2]);
-        assert_eq!(newly_needed_pages(&w1, Some(1)), vec![2]);
+        // Window 1 [100..200) touches pages 1 and 2.
+        assert_eq!(pages_for_row_range(&oi, 100..200), 1..3);
 
         // Discontinuous selection touching only rows 10..20 and 250..260 -> pages 0 and 2 only.
         let sel = RowSelection::from_ranges(300, [10..20, 250..260]);

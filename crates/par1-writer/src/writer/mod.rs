@@ -7,6 +7,7 @@
 //! [`EncodedChunk`] assembly (via `column_encoders`, `write_row_group`, or
 //! scoped [`RowGroupWriter`] / [`AsyncRowGroupWriter`] guards).
 
+mod async_framer;
 mod async_writer;
 mod sync;
 #[cfg(test)]
@@ -21,13 +22,12 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::RowGroupMetaData;
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
-use par1_ir::schema::IrSchema;
+use par1_ir::schema::{IrSchema, ir_to_parquet_schema};
 
 use crate::column::{ColumnEncoder, EncodedChunk};
 use crate::file::FramerOptions;
 use crate::leaf::{WriteLeaf, compute_leaves, incompatible, types_compatible};
 use crate::options::WriteOptions;
-use crate::schema::ir_to_parquet_schema;
 
 /// Snapshot of progress and memory usage for a [`ParquetWriter`] or
 /// [`AsyncParquetWriter`].
@@ -78,6 +78,17 @@ pub(super) fn resolve_file(
     Ok((Arc::new(parquet), framer_options))
 }
 
+/// Validates that `got` matches the leaf column count of `descr`.
+pub(super) fn check_row_group_columns(descr: &SchemaDescriptor, got: usize) -> Result<()> {
+    let expected = descr.num_columns();
+    if got != expected {
+        return Err(ParquetError::general_fmt(format_args!(
+            "Column length mismatch: {expected} != {got}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates that `chunk` has not been appended yet and returns its total byte
 /// length.
 pub(super) fn chunk_byte_len(chunk: &EncodedChunk) -> Result<u64> {
@@ -106,7 +117,6 @@ pub(super) struct EncoderState {
     pub(super) buffered_rows: usize,
     max_row_group_rows: Option<usize>,
     max_row_group_bytes: Option<usize>,
-    pub(super) failed: bool,
 }
 
 impl EncoderState {
@@ -120,7 +130,6 @@ impl EncoderState {
             buffered_rows: 0,
             max_row_group_rows,
             max_row_group_bytes,
-            failed: false,
         }
     }
 

@@ -12,7 +12,10 @@ use std::mem::MaybeUninit;
 use std::ptr;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_kernel::plain::decode_bytes::view_of;
 use par1_kernel::utf8::validate_run;
+
+use crate::value::reserve;
 
 /// High-bit mask covering the 12 inline byte positions (`bits 32..128`) of a
 /// `BinaryView` / `Utf8View` `u128` whose length is `<= 12`.
@@ -24,6 +27,58 @@ pub(super) const INLINE_HIGH_MASK: u128 = 0x8080_8080_8080_8080_8080_8080_0000_0
 /// Error returned when strict UTF-8 validation fails on a string column.
 pub(crate) fn invalid_utf8() -> ParquetError {
     ParquetError::general("invalid UTF-8 in string column")
+}
+
+/// Error returned when replacing invalid UTF-8 with `U+FFFD` expands a value
+/// past the array offset limit named by `of`.
+#[cold]
+pub(super) fn utf8_replace_overflow(bytes: usize, of: &str) -> ParquetError {
+    ParquetError::general_fmt(format_args!(
+        "replacing invalid UTF-8 makes a value of {bytes} bytes, past the {of}"
+    ))
+}
+
+/// Feeds the valid slices of `value` with every maximal invalid UTF-8 subpart
+/// substituted by `U+FFFD` in order to `put`, matching `String::from_utf8_lossy`.
+fn replaced(value: &[u8], mut put: impl FnMut(&[u8])) {
+    let mut repl = [0u8; 4];
+    let repl = char::REPLACEMENT_CHARACTER
+        .encode_utf8(&mut repl)
+        .as_bytes();
+    for chunk in value.utf8_chunks() {
+        put(chunk.valid().as_bytes());
+        if !chunk.invalid().is_empty() {
+            put(repl);
+        }
+    }
+}
+
+/// Byte length of `value` after replacing invalid UTF-8 sequences with `U+FFFD`.
+#[cold]
+pub(super) fn replaced_len(value: &[u8]) -> usize {
+    let mut len = 0;
+    replaced(value, |piece| len += piece.len());
+    len
+}
+
+/// Appends the `len` UTF-8-repaired bytes of `value` to `out`.
+#[cold]
+pub(super) fn write_replaced(value: &[u8], len: usize, out: &mut Vec<u8>) -> Result<()> {
+    reserve(out, len)?;
+    replaced(value, |piece| out.extend_from_slice(piece));
+    Ok(())
+}
+
+/// Builds an inline 16-byte view word for `value`, whose repaired UTF-8 length
+/// is at most 12 bytes.
+#[cold]
+pub(super) fn inline_replaced(value: &[u8]) -> u128 {
+    let (mut buf, mut len) = ([0u8; 12], 0);
+    replaced(value, |piece| {
+        buf[len..len + piece.len()].copy_from_slice(piece);
+        len += piece.len();
+    });
+    view_of(&buf[..len], 0, 0)
 }
 
 /// 4 KiB L1-resident staging buffer batching scattered non-ASCII strings with
@@ -60,6 +115,19 @@ impl StagedUtf8 {
             buf: [MaybeUninit::uninit(); Self::CAP],
             len: 0,
         }
+    }
+
+    /// Runs `f` with a fresh staging buffer, flushing when `enabled` even if
+    /// `f` returned `Err` so an earlier invalid UTF-8 value takes precedence
+    /// over a later framing, level, decompression, or emit error.
+    #[inline]
+    pub(crate) fn scope<R>(enabled: bool, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let mut staged = Self::new();
+        let result = f(&mut staged);
+        if enabled {
+            staged.flush()?;
+        }
+        result
     }
 
     /// Validates and clears any accumulated staged bytes.

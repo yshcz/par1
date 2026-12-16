@@ -1,11 +1,11 @@
 //! Execution planning for newly opened `PLAIN` byte-array pages in
 //! [`super::FlatLeaf::filter_bytes_rows`].
 
+use super::super::page::ActiveDemand;
 use super::{FilterMode, PlainFilterCtl};
 use crate::page::DataHeader;
 use crate::value::BufMode;
 use crate::value::bytes::ViewRetentionBudget;
-use crate::value::extent::PageExtent;
 
 /// Execution strategy for a newly opened `PLAIN` byte-array page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub(super) enum PlainPagePlan {
 /// control block.
 pub(super) fn plan_plain_page(
     header: &DataHeader,
-    extent: &PageExtent<'_>,
+    extent: ActiveDemand<'_>,
     supports_streaming: bool,
     has_sel_mask: bool,
     cfg: PlainFilterCtl<'_>,
@@ -40,7 +40,7 @@ pub(super) fn plan_plain_page(
         && cfg.want_empty != Some(true)
         && (cfg.want_empty.is_none() || extent.is_page_tail)
         && has_sel_mask
-        && extent.buf_mode(true, header.rows, false, uncompressed, budget) == BufMode::Pack;
+        && extent.buf_mode(header.rows, false, uncompressed, budget) == BufMode::Pack;
 
     let tiny_not_empty_prefix = cfg.want_empty == Some(false)
         && !has_sel_mask

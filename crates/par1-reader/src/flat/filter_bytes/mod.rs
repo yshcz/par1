@@ -11,14 +11,14 @@
 //! - Narrowed [`WindowSelection::Mask`] windows skip zero-selected pages
 //!   without decompression, skip unselected gaps without UTF-8 or predicate
 //!   work, stage scattered UTF-8 checks across gaps via `StagedUtf8`,
-//!   truncate dead page tails via [`PageExtent`], and defer trailing skips.
+//!   truncate dead page tails via [`PageExtent`](crate::value::extent::PageExtent), and defer trailing skips.
 //! - In [`FilterMode::Select`], dense surviving pages stay zero-copy via
 //!   `Views::page_views`, while sparse passing chunks direct-pack long
 //!   (`> 12B`) surviving strings into a pooled arena.
 
 mod plan;
 pub(super) mod pred;
-mod scan;
+pub(super) mod scan;
 mod sink;
 #[cfg(test)]
 mod tests;
@@ -26,18 +26,23 @@ mod tests;
 use par1_format::errors::Result;
 use par1_ir::bitmap::BitBufferBuilder;
 
-use super::page::{PageDecoder, PageStage};
+use super::page::{
+    ActiveDemand, ActiveMask, DataPage, LevelScratch, PageByteWindow, PageDecoder, PageStage,
+    StreamPage,
+};
 use super::{FilterMode, FilterStep, FlatLeaf};
 use crate::filter::compile::BytesPred;
 use crate::selection::WindowSelection;
-use crate::value::bytes::plain_source::{SliceSource, StreamSource};
-use crate::value::bytes::{ViewRetentionBudget, page_supply, skip_plain_bytes_streamed};
-use crate::value::extent::{ExtentMask, PageExtent, decide_buf_mode, estimate_pinned_bytes};
-use crate::value::{BufMode, PageCtl, reserve};
+use crate::value::bytes::plain_source::{ByteCursor, SliceSource};
+use crate::value::bytes::{ViewRetentionBudget, Views};
+use crate::value::{Batch, BufMode, DynValueDecoder, PageCtl, reserve};
 use plan::{PlainPagePlan, plan_plain_page};
-use pred::{empty_comparison, is_dense_survival_pred, is_plain, keep_not_empty_zero_copy};
-use scan::{eval_plain_chunked, eval_plain_selected_mask, walk_plain_empty};
-use sink::ChunkViewSink;
+use pred::{is_dense_survival_pred, keep_not_empty_zero_copy};
+use scan::{
+    filter_plain_chunked, filter_plain_chunked_adaptive, filter_plain_selected_mask,
+    walk_plain_empty,
+};
+use sink::{AdaptiveSink, ChunkViewSink};
 
 /// Immutable per-call predicate control block passed across page matchers.
 #[derive(Clone, Copy)]
@@ -53,7 +58,7 @@ pub(super) struct PlainFilterCtl<'a> {
 impl<'a> PlainFilterCtl<'a> {
     #[inline]
     fn new(pred: &'a BytesPred, null_allowed: bool, utf8: bool, mode: FilterMode) -> Self {
-        let want_empty = empty_comparison(pred);
+        let want_empty = pred.empty_comparison();
         let dense_survival = is_dense_survival_pred(pred, want_empty);
         Self {
             pred,
@@ -69,489 +74,315 @@ impl<'a> PlainFilterCtl<'a> {
     fn select(self) -> bool {
         self.mode == FilterMode::Select
     }
+
+    #[inline]
+    fn pack_est(self, window: PageByteWindow, demand: ActiveDemand<'_>) -> usize {
+        let empty_full = demand.is_full() && self.want_empty.is_some();
+        let supply = window.supply(demand.selected_rows());
+        if empty_full {
+            if self.want_empty == Some(true) {
+                0
+            } else {
+                supply.min(16 << 10)
+            }
+        } else if self.dense_survival {
+            supply
+        } else {
+            supply.min(4096)
+        }
+    }
+
+    fn direct_pack_sink<'v>(
+        self,
+        views: Option<&'v mut Views>,
+        window: PageByteWindow,
+        demand: ActiveDemand<'_>,
+    ) -> Result<ChunkViewSink<'v>> {
+        let Some(views) = views.filter(|_| self.select()) else {
+            return Ok(ChunkViewSink::None);
+        };
+        let est = self.pack_est(window, demand);
+        if !demand.is_full() {
+            let rows = demand.selected_rows();
+            let n = if self.dense_survival {
+                rows
+            } else {
+                rows.min(64)
+            };
+            views.reserve_views(n)?;
+        }
+        Ok(ChunkViewSink::DirectPack { views, est })
+    }
 }
 
-impl FlatLeaf {
-    /// Evaluates one page slice of an open [`PageStage::Decompressing`] page
-    /// using [`StreamSource`] and [`PageExtent`].
-    #[inline(never)]
-    fn eval_stream_page(
-        &mut self,
-        demand: PageExtent<'_>,
-        cfg: PlainFilterCtl<'_>,
-        out: &mut BitBufferBuilder,
-        hits: &mut Vec<usize>,
-    ) -> Result<()> {
-        let k = demand.len;
-        let select = cfg.select();
-        {
-            let Self {
-                pages,
-                page,
-                values: decoder,
-                scratch,
-                batch,
-                max_def,
-                ..
-            } = self;
-            let nullable = *max_def > 0;
-            let page = page.as_mut().expect("caller guarantees Decompressing");
-            let rows_left = page.rows_left();
-            let PageStage::Decompressing {
-                stream,
-                levels,
-                val_pos,
-                deferred_value_skips,
-                ..
-            } = &mut page.stage
-            else {
-                unreachable!()
-            };
-            let tile_step = (stream.preferred_tile_bytes() * 2).clamp(64 << 10, 128 << 10);
-            if *deferred_value_skips > 0 {
-                let skip = std::mem::take(deferred_value_skips);
-                skip_plain_bytes_streamed(pages, stream, val_pos, skip, tile_step)?;
-            }
+struct PlainScanner<'a> {
+    cfg: PlainFilterCtl<'a>,
+    batch: &'a mut Batch,
+    out: &'a mut BitBufferBuilder,
+    hits: &'a mut Vec<usize>,
+}
 
-            match demand.mask {
-                ExtentMask::Full => {
-                    let valid = if nullable {
-                        scratch.truncate(0);
-                        let nulls = levels.decoder_mut().decode_validity(k, scratch)?;
-                        (nulls > 0).then(|| scratch.as_slice())
-                    } else {
-                        None
-                    };
-                    let supply = page_supply(
-                        stream.uncompressed_size().saturating_sub(*val_pos),
-                        k,
-                        rows_left,
-                    );
-                    let mut source = StreamSource::new(pages, stream, tile_step);
-                    if let Some(want_empty) = cfg.want_empty {
-                        let mut sink = match decoder.as_views().filter(|_| select) {
-                            Some(views) => {
-                                let est = if want_empty { 0 } else { supply.min(16 << 10) };
-                                ChunkViewSink::DirectPack { views, est }
-                            }
-                            None => ChunkViewSink::None,
-                        };
-                        *val_pos = walk_plain_empty(
-                            &mut source,
-                            *val_pos,
-                            k,
-                            valid,
-                            want_empty,
-                            cfg.null_allowed,
-                            cfg.utf8,
-                            &mut sink,
-                            batch,
-                            out,
-                        )?;
-                    } else {
-                        let mut sink = match decoder.as_views().filter(|_| select) {
-                            Some(views) => {
-                                let est = if cfg.dense_survival {
-                                    supply
-                                } else {
-                                    supply.min(4096)
-                                };
-                                ChunkViewSink::DirectPack { views, est }
-                            }
-                            None => ChunkViewSink::None,
-                        };
-                        *val_pos = eval_plain_chunked(
-                            &mut source,
-                            *val_pos,
-                            k,
-                            valid,
-                            cfg.pred,
-                            cfg.null_allowed,
-                            cfg.utf8,
-                            &mut sink,
-                            batch,
-                            out,
-                            hits,
-                        )?;
-                    }
-                }
-                ExtentMask::Masked {
-                    active: active_sel,
-                    dead_tail,
-                } => {
-                    let eval_rows = demand.active_rows();
-                    debug_assert_eq!(eval_rows, active_sel.len());
-                    let valid = if nullable {
-                        scratch.truncate(0);
-                        let nulls = levels.decoder_mut().decode_validity(eval_rows, scratch)?;
-                        (nulls > 0).then(|| scratch.as_slice())
-                    } else {
-                        None
-                    };
-                    let selected = active_sel.selected();
-                    let mut sink = match decoder.as_views().filter(|_| select) {
-                        Some(views) => {
-                            let supply = page_supply(
-                                stream.uncompressed_size().saturating_sub(*val_pos),
-                                selected,
-                                rows_left,
-                            );
-                            let (est, reserve_n) = if cfg.dense_survival {
-                                (supply, selected)
-                            } else {
-                                (supply.min(4096), selected.min(64))
-                            };
-                            views.reserve_views(reserve_n)?;
-                            ChunkViewSink::DirectPack { views, est }
-                        }
-                        None => ChunkViewSink::None,
-                    };
-                    let mut source = StreamSource::new(pages, stream, tile_step);
-                    let (new_pos, deferred) = eval_plain_selected_mask(
-                        &mut source,
-                        *val_pos,
-                        eval_rows,
-                        active_sel,
+impl PlainScanner<'_> {
+    fn scan(
+        &mut self,
+        cursor: &mut ByteCursor<'_>,
+        demand: ActiveDemand<'_>,
+        valid: Option<&[u8]>,
+        sink: &mut ChunkViewSink<'_>,
+    ) -> Result<()> {
+        let cfg = self.cfg;
+        let pos = cursor.pos();
+        let (end, deferred) = match demand.mask {
+            ActiveMask::Full => {
+                let end = match cfg.want_empty {
+                    Some(want_empty) => walk_plain_empty(
+                        cursor.source,
+                        pos,
+                        demand.len,
+                        valid,
+                        want_empty,
+                        cfg.null_allowed,
+                        cfg.utf8,
+                        sink,
+                        self.batch,
+                        self.out,
+                    )?,
+                    None => filter_plain_chunked(
+                        cursor.source,
+                        pos,
+                        demand.len,
                         valid,
                         cfg.pred,
                         cfg.null_allowed,
                         cfg.utf8,
-                        &mut sink,
-                        batch,
-                        out,
-                        hits,
-                    )?;
-                    if dead_tail > 0 {
-                        out.append_n(dead_tail, false);
-                    }
-                    *val_pos = new_pos;
-                    if !demand.is_page_tail {
-                        *deferred_value_skips += deferred;
-                    }
-                }
-                ExtentMask::Hole | ExtentMask::Runs { .. } => unreachable!(),
+                        sink,
+                        self.batch,
+                        self.out,
+                        self.hits,
+                    )?,
+                };
+                (end, 0)
             }
-            page.advance(k);
-        }
-
-        self.retire_page_if_empty()?;
+            ActiveMask::Masked { active, dead_tail } => {
+                let (end, deferred) = filter_plain_selected_mask(
+                    cursor.source,
+                    pos,
+                    active.len(),
+                    active,
+                    valid,
+                    cfg.pred,
+                    cfg.null_allowed,
+                    cfg.utf8,
+                    sink,
+                    self.batch,
+                    self.out,
+                    self.hits,
+                )?;
+                if dead_tail > 0 {
+                    self.out.append_n(dead_tail, false);
+                }
+                (end, if demand.is_page_tail { 0 } else { deferred })
+            }
+        };
+        cursor.advance(end, deferred);
         Ok(())
     }
 
-    /// Evaluates one page slice of an open [`PageStage::Materialized`] page
-    /// using [`SliceSource`] and [`PageExtent`]. Returns `Ok(false)` without
-    /// advancing levels if the page is not `PLAIN` or exceeds `u32` view
-    /// offsets.
-    #[inline(never)]
-    fn eval_loaded_page(
+    fn scan_adaptive(
         &mut self,
-        demand: PageExtent<'_>,
-        cfg: PlainFilterCtl<'_>,
-        out: &mut BitBufferBuilder,
-        hits: &mut Vec<usize>,
-    ) -> Result<bool> {
-        let k = demand.len;
-        let select = cfg.select();
-        self.flush_deferred_value_skips()?;
+        cursor: &mut ByteCursor<'_>,
+        rows: usize,
+        valid: Option<&[u8]>,
+        sink: &mut AdaptiveSink<'_>,
+    ) -> Result<()> {
+        let cfg = self.cfg;
+        let pos = cursor.pos();
+        let end = filter_plain_chunked_adaptive(
+            cursor.source,
+            pos,
+            rows,
+            valid,
+            cfg.pred,
+            cfg.null_allowed,
+            cfg.utf8,
+            sink,
+            self.batch,
+            self.out,
+            self.hits,
+        )?;
+        cursor.advance(end, 0);
+        Ok(())
+    }
+}
 
-        {
-            let Self {
-                page,
-                values: decoder,
-                scratch,
-                batch,
-                max_def,
-                ..
-            } = self;
-            let nullable = *max_def > 0;
-            let page = page.as_mut().expect("materialized above");
-            let page_total_rows = page.total_rows;
-            let page_rows_left = page.rows_left();
-            let data_page = page.as_materialized_mut().expect("materialized above");
-            let (decoders, buffer) = data_page.pinned.split_mut();
-            let Some((data, pos)) = decoder.plain_mut(decoders.values.as_mut()) else {
-                return Ok(false);
-            };
-            // Guard `u32` view offsets BEFORE advancing `decoders.levels`.
-            if matches!(demand.mask, ExtentMask::Full)
-                && cfg.want_empty.is_some()
-                && select
-                && decoder.as_views().is_some()
-                && data_page
-                    .values_start
-                    .checked_add(data.len())
-                    .is_none_or(|end| u32::try_from(end).is_err())
-            {
-                return Ok(false);
-            }
+fn run_zero_copy(
+    views: &mut Views,
+    ctx: &PageCtl<'_>,
+    reserve_len: usize,
+    scan: impl FnOnce(&mut ChunkViewSink<'_>) -> Result<()>,
+) -> Result<bool> {
+    let mut any_long = false;
+    views.page_views(ctx, |dst, index| {
+        reserve(dst, reserve_len)?;
+        let mut sink = ChunkViewSink::ZeroCopy {
+            dst,
+            base: ctx.values_start,
+            index,
+            long: false,
+        };
+        scan(&mut sink)?;
+        let ChunkViewSink::ZeroCopy { long, .. } = sink else {
+            unreachable!()
+        };
+        any_long = long;
+        Ok(Some(long))
+    })?;
+    Ok(any_long)
+}
 
-            let eval_rows = demand.active_rows();
-            let valid = if nullable {
-                scratch.truncate(0);
-                let nulls = decoders.levels.decode_validity(eval_rows, scratch)?;
-                (nulls > 0).then(|| scratch.as_slice())
-            } else {
-                None
-            };
+/// Evaluates one active slice of an open [`PageStage::Decompressing`] page
+/// using [`StreamSource`](crate::value::bytes::plain_source::StreamSource).
+#[inline(never)]
+fn filter_stream_page(
+    stream: &mut StreamPage,
+    rows_left: usize,
+    views: Option<&mut Views>,
+    levels: &mut LevelScratch,
+    scanner: &mut PlainScanner<'_>,
+    demand: ActiveDemand<'_>,
+) -> Result<()> {
+    let tile_step = stream.filter_tile_step();
+    stream.flush_skips(0, levels, tile_step)?;
+    let valid = stream.decode_validity(demand.active_rows(), levels)?;
+    let window = stream.window(rows_left);
+    let mut sink = scanner.cfg.direct_pack_sink(views, window, demand)?;
+    let mut cursor = stream.cursor(tile_step);
+    scanner.scan(&mut cursor.as_byte_cursor(), demand, valid, &mut sink)
+}
 
-            let mut source = SliceSource::new(data);
-            let (end, deferred) = match demand.mask {
-                ExtentMask::Full => {
-                    if let Some(want_empty) = cfg.want_empty {
-                        let end = if let Some(views) = decoder.as_views().filter(|_| select) {
-                            let base = data_page.values_start;
-                            debug_assert!(
-                                base.checked_add(data.len())
-                                    .is_some_and(|end| u32::try_from(end).is_ok())
-                            );
-                            let ctx = PageCtl {
-                                buffer,
-                                values_start: base,
-                                id: data_page.id,
-                                rows_left: page_rows_left,
-                                buf_mode: BufMode::Auto,
-                            };
-                            let mut end = *pos;
-                            views.page_views(&ctx, |dst, index| {
-                                reserve(dst, k)?;
-                                let mut sink = ChunkViewSink::ZeroCopy {
-                                    dst,
-                                    base,
-                                    index,
-                                    long: false,
-                                };
-                                end = walk_plain_empty(
-                                    &mut source,
-                                    *pos,
-                                    k,
-                                    valid,
-                                    want_empty,
-                                    cfg.null_allowed,
-                                    cfg.utf8,
-                                    &mut sink,
-                                    batch,
-                                    out,
-                                )?;
-                                let ChunkViewSink::ZeroCopy { long, .. } = sink else {
-                                    unreachable!()
-                                };
-                                Ok(Some(long))
-                            })?;
-                            if keep_not_empty_zero_copy(
-                                want_empty,
-                                end - *pos,
-                                k,
-                                page_total_rows,
-                                buffer.bytes().len(),
-                                data_page.shared_zero_copy,
-                            ) && views.mark_page_kept(data_page.id)
-                            {
-                                data_page.shared_zero_copy = true;
-                            }
-                            end
-                        } else {
-                            walk_plain_empty(
-                                &mut source,
-                                *pos,
-                                k,
-                                valid,
-                                want_empty,
-                                cfg.null_allowed,
-                                cfg.utf8,
-                                &mut ChunkViewSink::None,
-                                batch,
-                                out,
-                            )?
-                        };
-                        (end, 0)
-                    } else {
-                        let ctx = PageCtl {
-                            buffer,
-                            values_start: data_page.values_start,
-                            id: data_page.id,
-                            rows_left: page_rows_left,
-                            buf_mode: BufMode::Auto,
-                        };
-                        let supply =
-                            page_supply(data.len().saturating_sub(*pos), k, page_rows_left);
-                        let batch_start = batch.len();
-                        let mut sink = match decoder.as_views().filter(|_| select) {
-                            Some(views) => {
-                                let est = if cfg.dense_survival {
-                                    supply
-                                } else {
-                                    supply.min(4096)
-                                };
-                                ChunkViewSink::Adaptive {
-                                    views,
-                                    ctx: &ctx,
-                                    est,
-                                }
-                            }
-                            None => ChunkViewSink::None,
-                        };
-                        let end = eval_plain_chunked(
-                            &mut source,
-                            *pos,
-                            k,
-                            valid,
-                            cfg.pred,
-                            cfg.null_allowed,
-                            cfg.utf8,
-                            &mut sink,
-                            batch,
-                            out,
-                            hits,
-                        )?;
-                        if select {
-                            let passed = batch.len() - batch_start;
-                            let views = decoder.as_views().expect("checked above");
-                            let page_bytes = buffer.len();
-                            let was_shared = data_page.shared_zero_copy;
-                            if decide_buf_mode(
-                                true,
-                                passed,
-                                k,
-                                page_total_rows,
-                                was_shared,
-                                page_bytes,
-                                views.retention_budget(),
-                            ) == BufMode::Pin
-                                && views.mark_page_kept(data_page.id)
-                            {
-                                data_page.shared_zero_copy = true;
-                                let (live, waste) = estimate_pinned_bytes(
-                                    page_bytes,
-                                    passed,
-                                    page_total_rows,
-                                    was_shared,
-                                );
-                                views.record_pinned_bytes(live, waste);
-                            }
-                        }
-                        (end, 0)
-                    }
-                }
-                ExtentMask::Masked {
-                    active: active_sel,
-                    dead_tail,
-                } => {
-                    let selected = active_sel.selected();
-                    let can_zero_copy = data_page
-                        .values_start
-                        .checked_add(data.len())
-                        .is_some_and(|e| u32::try_from(e).is_ok());
-                    let page_bytes = buffer.len();
-                    let was_shared = data_page.shared_zero_copy;
-                    let pack_mode = if select && can_zero_copy && cfg.dense_survival {
-                        let budget = decoder
-                            .as_views()
-                            .map_or_else(ViewRetentionBudget::default, |v| v.retention_budget());
-                        demand.buf_mode(true, page_total_rows, was_shared, page_bytes, budget)
-                    } else {
-                        BufMode::Pack
-                    };
-                    let res = if select && pack_mode == BufMode::Pin {
-                        let base = data_page.values_start;
-                        let ctx = PageCtl {
-                            buffer,
-                            values_start: base,
-                            id: data_page.id,
-                            rows_left: page_rows_left,
-                            buf_mode: BufMode::Pin,
-                        };
-                        let views = decoder.as_views().expect("views checked above");
-                        let mut result = (*pos, 0usize);
-                        let mut any_long = false;
-                        views.page_views(&ctx, |dst, index| {
-                            reserve(dst, selected)?;
-                            let mut sink = ChunkViewSink::ZeroCopy {
-                                dst,
-                                base,
-                                index,
-                                long: false,
-                            };
-                            result = eval_plain_selected_mask(
-                                &mut source,
-                                *pos,
-                                eval_rows,
-                                active_sel,
-                                valid,
-                                cfg.pred,
-                                cfg.null_allowed,
-                                cfg.utf8,
-                                &mut sink,
-                                batch,
-                                out,
-                                hits,
-                            )?;
-                            let ChunkViewSink::ZeroCopy { long, .. } = sink else {
-                                unreachable!();
-                            };
-                            any_long = long;
-                            Ok(Some(long))
-                        })?;
-                        if any_long {
-                            data_page.shared_zero_copy = true;
-                            let (live, waste) = estimate_pinned_bytes(
-                                page_bytes,
-                                selected,
-                                page_total_rows,
-                                was_shared,
-                            );
-                            views.record_pinned_bytes(live, waste);
-                        }
-                        result
-                    } else {
-                        let mut sink = match decoder.as_views().filter(|_| select) {
-                            Some(views) => {
-                                let supply = page_supply(
-                                    data.len().saturating_sub(*pos),
-                                    selected,
-                                    page_rows_left,
-                                );
-                                let (est, reserve_n) = if cfg.dense_survival {
-                                    (supply, selected)
-                                } else {
-                                    (supply.min(4096), selected.min(64))
-                                };
-                                views.reserve_views(reserve_n)?;
-                                ChunkViewSink::DirectPack { views, est }
-                            }
-                            None => ChunkViewSink::None,
-                        };
-                        eval_plain_selected_mask(
-                            &mut source,
-                            *pos,
-                            eval_rows,
-                            active_sel,
-                            valid,
-                            cfg.pred,
-                            cfg.null_allowed,
-                            cfg.utf8,
-                            &mut sink,
-                            batch,
-                            out,
-                            hits,
-                        )?
-                    };
-                    if dead_tail > 0 {
-                        out.append_n(dead_tail, false);
-                    }
-                    if demand.is_page_tail { (res.0, 0) } else { res }
-                }
-                ExtentMask::Hole | ExtentMask::Runs { .. } => unreachable!(),
-            };
-
-            *pos = end;
-            data_page.deferred_value_skips += deferred;
-            page.advance(k);
-        }
-
-        self.retire_page_if_empty()?;
-        Ok(true)
+/// Evaluates one active slice of an open [`PageStage::Materialized`] page
+/// using [`SliceSource`]. Returns `Ok(false)` without advancing levels if
+/// the page is not `PLAIN` or exceeds `u32` view offsets.
+#[inline(never)]
+fn filter_loaded_page(
+    data_page: &mut DataPage,
+    total_rows: usize,
+    rows_left: usize,
+    values: &mut dyn DynValueDecoder,
+    levels: &mut LevelScratch,
+    scanner: &mut PlainScanner<'_>,
+    demand: ActiveDemand<'_>,
+) -> Result<bool> {
+    data_page.flush_skips(values)?;
+    let cfg = scanner.cfg;
+    let Some(data_len) = values
+        .plain_mut(data_page.values_mut())
+        .map(|(data, _)| data.len())
+    else {
+        return Ok(false);
+    };
+    let fits_u32 = data_page.values_fit_view_offset(data_len);
+    // Guard byte-view `i32` offsets BEFORE advancing `decoders.levels`.
+    if demand.is_full()
+        && cfg.want_empty.is_some()
+        && cfg.select()
+        && values.as_views().is_some()
+        && !fits_u32
+    {
+        return Ok(false);
     }
 
+    let (values_start, page_id) = (data_page.values_start, data_page.id);
+    let (decoders, buffer) = data_page.pinned.split_mut();
+    let Some((data, pos)) = values.plain_mut(decoders.values.as_mut()) else {
+        return Ok(false);
+    };
+    let valid = levels.decode(&mut decoders.levels, demand.active_rows())?;
+    let page_bytes = buffer.len();
+    let start_pos = *pos;
+    let window = PageByteWindow {
+        remaining: data.len().saturating_sub(start_pos),
+        rows_left,
+    };
+    let page_ctl = |buf_mode| PageCtl {
+        buffer,
+        values_start,
+        id: page_id,
+        rows_left,
+        buf_mode,
+    };
+    let mut slice = SliceSource::new(data);
+    let mut cursor = ByteCursor::new(&mut slice, pos, &mut data_page.deferred_value_skips);
+    match (demand.mask, cfg.want_empty) {
+        (ActiveMask::Full, Some(want_empty)) => {
+            if let Some(views) = values.as_views().filter(|_| cfg.select()) {
+                let ctx = page_ctl(BufMode::Auto);
+                run_zero_copy(views, &ctx, demand.len, |sink| {
+                    scanner.scan(&mut cursor, demand, valid, sink)
+                })?;
+                let consumed = cursor.pos() - start_pos;
+                views.try_keep_not_empty_page(page_id, |shared| {
+                    keep_not_empty_zero_copy(
+                        want_empty, consumed, demand.len, total_rows, page_bytes, shared,
+                    )
+                });
+            } else {
+                let mut sink = ChunkViewSink::None;
+                scanner.scan(&mut cursor, demand, valid, &mut sink)?;
+            }
+        }
+        (ActiveMask::Full, None) => {
+            let ctx = page_ctl(BufMode::Auto);
+            let batch_start = scanner.batch.len();
+            if let Some(views) = values.as_views().filter(|_| cfg.select()) {
+                let mut sink = AdaptiveSink {
+                    views,
+                    ctx: &ctx,
+                    est: cfg.pack_est(window, demand),
+                };
+                scanner.scan_adaptive(&mut cursor, demand.len, valid, &mut sink)?;
+                let passed = scanner.batch.len() - batch_start;
+                views.try_keep_filtered_page(page_id, passed, demand.len, total_rows, page_bytes);
+            } else {
+                let mut sink = ChunkViewSink::None;
+                scanner.scan(&mut cursor, demand, valid, &mut sink)?;
+            }
+        }
+        (ActiveMask::Masked { active, .. }, _) => {
+            let selected = active.selected();
+            let views = values.as_views().filter(|_| cfg.select());
+            let pin_zero_copy = fits_u32
+                && cfg.dense_survival
+                && views.as_ref().is_some_and(|v| {
+                    v.page_buf_mode(
+                        Some(page_id),
+                        true,
+                        selected,
+                        demand.len,
+                        total_rows,
+                        page_bytes,
+                    ) == BufMode::Pin
+                });
+            if pin_zero_copy {
+                let views = views.expect("checked above");
+                let ctx = page_ctl(BufMode::Pin);
+                let any_long = run_zero_copy(views, &ctx, selected, |sink| {
+                    scanner.scan(&mut cursor, demand, valid, sink)
+                })?;
+                if any_long {
+                    views.record_page_pin(page_id, page_bytes, selected, total_rows);
+                }
+            } else {
+                let mut sink = cfg.direct_pack_sink(views, window, demand)?;
+                scanner.scan(&mut cursor, demand, valid, &mut sink)?;
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+impl FlatLeaf {
     /// Matches a byte-array predicate `pred` on active rows of `sel` while
     /// their pages are `PLAIN`, consuming the matched prefix.
     ///
@@ -571,199 +402,96 @@ impl FlatLeaf {
             return Ok(FilterStep::Fallback);
         }
         debug_assert_eq!(self.batch.len(), 0, "no read in progress");
-        let n = sel
-            .len()
-            .min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
-        if n == 0 {
-            return Ok(FilterStep::Fallback);
-        }
-        if sel.is_empty() {
-            let skipped = self.skip_rows_deferred(n)?;
-            if skipped == 0 {
-                return Ok(FilterStep::Fallback);
-            }
-            let mut out = BitBufferBuilder::new(skipped);
-            out.append_n(skipped, false);
-            let mask = out.finish_bitmap();
-            if cfg.select() {
-                let values = self.values.finish_ir(0, None)?;
-                return Ok(FilterStep::Selected {
-                    mask,
-                    values: Box::new(values),
-                });
-            }
-            return Ok(FilterStep::Consumed(mask));
-        }
-
-        let sel_mask = sel.as_mask_slice().map(|m| m.subslice(0, n));
-        let mut out = BitBufferBuilder::new(n);
+        let has_sel_mask = sel.as_mask_slice().is_some();
         let mut hits: Vec<usize> = Vec::new();
-        let mut done = 0usize;
-
-        while done < n {
-            if self.retire_page_if_empty()? {
-                continue;
-            }
-
-            if let Some(page) = self.page.as_ref()
-                && let Some(header) = page.unmaterialized_header()
-            {
-                if !is_plain(header) {
-                    break;
-                }
-                let fp_left = page.rows_left();
-                let span = fp_left.min(n - done);
-                let is_decompressing = page.is_decompressing();
-                let demand =
-                    PageExtent::classify(sel_mask, done, span, span == fp_left, false, true);
-                if demand.is_hole() {
-                    let s = self.skip_rows(span)?;
-                    out.append_n(s, false);
-                    done += s;
-                    if s < span {
-                        break;
-                    }
-                    continue;
-                }
-                if is_decompressing {
-                    self.eval_stream_page(demand, cfg, &mut out, &mut hits)?;
-                    done += span;
-                    self.cursor_row += span as u64;
-                    self.rows_left -= span as u64;
-                    continue;
-                }
-                if let Some((deferred_header, rows_consumed)) =
-                    self.page.as_ref().and_then(|p| match &p.stage {
-                        PageStage::Parsed { header, .. }
-                        | PageStage::LevelsOpened { header, .. } => {
-                            Some((header.clone(), p.rows_consumed))
-                        }
-                        _ => None,
-                    })
-                {
-                    let budget = self
-                        .values
-                        .as_views()
-                        .map_or_else(ViewRetentionBudget::default, |v| v.retention_budget());
-                    let plan = plan_plain_page(
-                        &deferred_header,
-                        &demand,
-                        self.pages.supports_streaming(&deferred_header.body),
-                        sel_mask.is_some(),
-                        cfg,
-                        budget,
-                    );
-                    if plan == PlainPagePlan::StreamDirectPack
-                        && self.open_plain_stream_at(deferred_header, rows_consumed)?
-                    {
-                        continue;
-                    }
-                }
-                self.materialize_page()?;
-                continue;
-            }
-
-            if self.page.is_none() {
-                let Some(header) = self.next_data_page()? else {
-                    break;
+        let Some((mask, empty_sel)) = self.filter_plain_rows(sel, |leaf, demand, out| {
+            if let Some((header, rows_consumed)) = leaf.page.as_ref().and_then(|p| {
+                let header = match &p.stage {
+                    PageStage::Parsed(parsed) => &parsed.header,
+                    PageStage::LevelsOpened(levels) => &levels.header,
+                    _ => return None,
                 };
-                if header.rows == 0 {
-                    continue;
-                }
-                // A page of another encoding, or a sparse page after a gap
-                // of rows that were never read, is left to the reads that
-                // know them.
-                let gap = header
-                    .location
-                    .is_some_and(|loc| loc.first_row_index != self.cursor_row);
-                if gap || !is_plain(&header) {
-                    self.stashed = Some(header);
-                    break;
-                }
-
-                let k = header.rows.min(n - done);
-                let demand = PageExtent::classify(sel_mask, done, k, k == header.rows, false, true);
-                if demand.is_hole() {
-                    if demand.is_page_tail {
-                        out.append_n(header.rows, false);
-                        done += header.rows;
-                        self.cursor_row += header.rows as u64;
-                        self.rows_left -= header.rows as u64;
-                        self.pages.record_page_skipped();
-                        continue;
-                    }
-                    self.page = Some(PageDecoder::parsed(header, k, true));
-                    out.append_n(k, false);
-                    done += k;
-                    self.cursor_row += k as u64;
-                    self.rows_left -= k as u64;
-                    break;
-                }
-
-                let budget = self
+                Some((header.clone(), p.rows_consumed))
+            }) {
+                let budget = leaf
                     .values
                     .as_views()
                     .map_or_else(ViewRetentionBudget::default, |v| v.retention_budget());
                 let plan = plan_plain_page(
                     &header,
-                    &demand,
-                    self.pages.supports_streaming(&header.body),
-                    sel_mask.is_some(),
+                    demand,
+                    leaf.pages.supports_streaming(&header.body),
+                    has_sel_mask,
                     cfg,
                     budget,
                 );
-                if plan == PlainPagePlan::StreamDirectPack
-                    && self.open_plain_stream(header.clone())?
-                {
-                    continue;
+                if plan == PlainPagePlan::StreamDirectPack {
+                    let _ = leaf.open_plain_stream_at(header, rows_consumed)?;
                 }
-                self.load(&header)?;
-                continue;
             }
-
-            let page_rows = self.page.as_ref().expect("materialized above").rows_left();
-            let k = (n - done).min(page_rows);
-            let demand = PageExtent::classify(sel_mask, done, k, k == page_rows, false, true);
-            if demand.is_hole() {
-                if demand.is_page_tail {
-                    self.retire_page_now()?;
-                    out.append_n(k, false);
-                    done += k;
-                    self.cursor_row += k as u64;
-                    self.rows_left -= k as u64;
-                    continue;
+            if !matches!(
+                leaf.page,
+                Some(PageDecoder {
+                    stage: PageStage::Decompressing(_),
+                    ..
+                })
+            ) {
+                leaf.materialize_page()?;
+            }
+            let page = leaf
+                .page
+                .as_mut()
+                .expect("promoted to Decompressing or Materialized above");
+            let total_rows = page.total_rows;
+            let rows_left = page.rows_left();
+            let mut scanner = PlainScanner {
+                cfg,
+                batch: &mut leaf.batch,
+                out,
+                hits: &mut hits,
+            };
+            match &mut page.stage {
+                PageStage::Decompressing(stream) => {
+                    filter_stream_page(
+                        stream,
+                        rows_left,
+                        leaf.values.as_views(),
+                        &mut leaf.levels,
+                        &mut scanner,
+                        demand,
+                    )?;
+                    Ok(true)
                 }
-                let s = self.skip_rows(k)?;
-                out.append_n(s, false);
-                done += s;
-                if s < k {
-                    break;
-                }
-                continue;
+                PageStage::Materialized(data) => filter_loaded_page(
+                    data,
+                    total_rows,
+                    rows_left,
+                    leaf.values.as_mut(),
+                    &mut leaf.levels,
+                    &mut scanner,
+                    demand,
+                ),
+                _ => unreachable!("promoted to Decompressing or Materialized above"),
             }
-
-            if !self.eval_loaded_page(demand, cfg, &mut out, &mut hits)? {
-                break;
-            }
-            done += k;
-            self.cursor_row += k as u64;
-            self.rows_left -= k as u64;
-        }
-
-        if done == 0 {
+        })?
+        else {
             return Ok(FilterStep::Fallback);
+        };
+        if !cfg.select() {
+            return Ok(FilterStep::Consumed(mask));
         }
-        let mask = out.finish_bitmap();
-        debug_assert_eq!(mask.len(), done);
-        if cfg.select() {
+        let values = if empty_sel {
+            self.values.finish_ir(None)?
+        } else {
             let (len, nulls) = self.batch.take_ir();
             debug_assert_eq!(len, mask.count_set());
-            let values = self.values.finish_selected_ir(len, nulls)?;
-            return Ok(FilterStep::Selected {
-                mask,
-                values: Box::new(values),
-            });
-        }
-        Ok(FilterStep::Consumed(mask))
+            let col = self.values.finish_selected_ir(nulls)?;
+            debug_assert_eq!(col.len(), len);
+            col
+        };
+        Ok(FilterStep::Selected {
+            mask,
+            values: Box::new(values),
+        })
     }
 }

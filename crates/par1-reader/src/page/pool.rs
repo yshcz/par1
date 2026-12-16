@@ -7,15 +7,15 @@
 //! - [`AlignedBuf`]: 64-byte-aligned heap allocation (required for zero-copy
 //!   fixed-width `PLAIN` slices and aligned SIMD loads) that tracks an
 //!   initialized high-water mark so recycled buffers skip re-zeroing.
-//! - [`PagePool`] & [`LocalPageCache`]: a reader-scoped, 22-bucket size-classed
-//!   sharded LIFO pool (with headroom rounded and capped below `128 KiB` for
-//!   small pages to stay under glibc's `mmap` threshold), fronted by a 2-slot
-//!   lock-free per-chunk cache.
+//! - [`PagePool`]: a reader-scoped, 22-bucket size-classed sharded LIFO pool
+//!   (with headroom rounded and capped below `128 KiB` for small pages to stay
+//!   under glibc's `mmap` threshold).
 //! - [`PageBuffer`], [`PinnedPage`], and [`PinnedSlice`]: ref-counted shared
 //!   handles that return buffers to [`PagePool`] on last drop while letting
 //!   page/level decoders borrow slices from their own backing buffer safely.
 
 use std::alloc::{Layout, alloc, dealloc};
+use std::borrow::Borrow;
 use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
@@ -309,8 +309,10 @@ const _: () = {
     assert!(bucket_for(usize::MAX) == NUM_BUCKETS - 1);
 };
 
-trait PoolItem {
+trait PoolItem: Default {
     fn cap(&self) -> usize;
+    fn as_init_bytes(&self, len: usize) -> &[u8];
+    fn release_to(self, pool: &PagePool);
 }
 
 impl PoolItem for AlignedBuf {
@@ -318,12 +320,32 @@ impl PoolItem for AlignedBuf {
     fn cap(&self) -> usize {
         self.capacity()
     }
+
+    #[inline]
+    fn as_init_bytes(&self, len: usize) -> &[u8] {
+        self.as_init_slice(len)
+    }
+
+    #[inline]
+    fn release_to(self, pool: &PagePool) {
+        pool.release_aligned(self);
+    }
 }
 
 impl PoolItem for Vec<u8> {
     #[inline]
     fn cap(&self) -> usize {
         self.capacity()
+    }
+
+    #[inline]
+    fn as_init_bytes(&self, len: usize) -> &[u8] {
+        &self[..len]
+    }
+
+    #[inline]
+    fn release_to(self, pool: &PagePool) {
+        pool.release(self);
     }
 }
 
@@ -519,10 +541,7 @@ impl PagePool {
 
     /// Acquires a [`Decompressor`] for `codec`, reusing a pooled stateful
     /// context (`ZSTD` or `GZIP`) when available.
-    pub(super) fn acquire_decompressor(
-        &self,
-        codec: CompressionCodec,
-    ) -> Result<Option<Decompressor>> {
+    fn acquire_decompressor(&self, codec: CompressionCodec) -> Result<Option<Decompressor>> {
         match codec {
             CompressionCodec::UNCOMPRESSED => return Ok(None),
             CompressionCodec::ZSTD => {
@@ -552,7 +571,7 @@ impl PagePool {
 
     /// Returns a stateful [`Decompressor`] to the pool, dropping it if the
     /// per-codec cache is already at capacity.
-    pub(super) fn release_decompressor(&self, dec: Decompressor) {
+    fn release_decompressor(&self, dec: Decompressor) {
         let slot = match dec.codec() {
             CompressionCodec::ZSTD => &self.zstd_dctxs,
             CompressionCodec::GZIP => &self.gzip_decompressors,
@@ -564,19 +583,32 @@ impl PagePool {
         }
     }
 
+    fn acquire_compressed_decompressor(&self, codec: CompressionCodec) -> Result<Decompressor> {
+        self.acquire_decompressor(codec)?
+            .ok_or_else(|| ParquetError::general("expected a compressed codec for decompression"))
+    }
+
     /// Checks out a [`Decompressor`] for a compressed `codec` wrapped in an
     /// RAII guard that returns stateful codecs to this pool on drop.
     pub(super) fn checkout_decompressor(
         &self,
         codec: CompressionCodec,
-    ) -> Result<PooledDecompressor<'_>> {
-        let dec = self.acquire_decompressor(codec)?.ok_or_else(|| {
-            ParquetError::general("expected a compressed codec for decompression")
-        })?;
-        let pool = matches!(codec, CompressionCodec::ZSTD | CompressionCodec::GZIP).then_some(self);
+    ) -> Result<PooledDecompressor<&Self>> {
         Ok(PooledDecompressor {
-            pool,
-            decompressor: Some(dec),
+            pool: self,
+            decompressor: Some(self.acquire_compressed_decompressor(codec)?),
+        })
+    }
+
+    /// Checks out a [`Decompressor`] paired with an owned [`Arc`]`<`[`PagePool`]`>`
+    /// so streaming page handles return stateful codecs to this pool on drop.
+    pub(super) fn checkout_decompressor_owned(
+        self: &Arc<Self>,
+        codec: CompressionCodec,
+    ) -> Result<PooledDecompressor<Arc<Self>>> {
+        Ok(PooledDecompressor {
+            pool: Arc::clone(self),
+            decompressor: Some(self.acquire_compressed_decompressor(codec)?),
         })
     }
 
@@ -736,25 +768,20 @@ impl PagePool {
 
 /// RAII handle returning a checked-out stateful [`Decompressor`] to its
 /// [`PagePool`] on drop (including early error returns).
-pub(super) struct PooledDecompressor<'a> {
-    pool: Option<&'a PagePool>,
+pub(super) struct PooledDecompressor<P: Borrow<PagePool>> {
+    pool: P,
     decompressor: Option<Decompressor>,
 }
 
-impl PooledDecompressor<'_> {
-    /// Consumes the guard and transfers ownership of the [`Decompressor`] to
-    /// the caller, which becomes responsible for returning it via
-    /// [`PagePool::release_decompressor`].
+impl<P: Borrow<PagePool>> PooledDecompressor<P> {
+    /// Returns the pool handle that this decompressor checks back into on drop.
     #[inline]
-    pub(super) fn into_inner(mut self) -> Decompressor {
-        self.pool = None;
-        self.decompressor
-            .take()
-            .expect("PooledDecompressor always holds a Decompressor")
+    pub(super) fn pool(&self) -> &P {
+        &self.pool
     }
 }
 
-impl Deref for PooledDecompressor<'_> {
+impl<P: Borrow<PagePool>> Deref for PooledDecompressor<P> {
     type Target = Decompressor;
 
     #[inline]
@@ -765,7 +792,7 @@ impl Deref for PooledDecompressor<'_> {
     }
 }
 
-impl DerefMut for PooledDecompressor<'_> {
+impl<P: Borrow<PagePool>> DerefMut for PooledDecompressor<P> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.decompressor
@@ -774,131 +801,38 @@ impl DerefMut for PooledDecompressor<'_> {
     }
 }
 
-impl Drop for PooledDecompressor<'_> {
+impl<P: Borrow<PagePool>> Drop for PooledDecompressor<P> {
     fn drop(&mut self) {
-        if let (Some(pool), Some(dec)) = (self.pool, self.decompressor.take()) {
-            pool.release_decompressor(dec);
+        if let Some(dec) = self.decompressor.take()
+            && matches!(dec.codec(), CompressionCodec::ZSTD | CompressionCodec::GZIP)
+        {
+            self.pool.borrow().release_decompressor(dec);
         }
     }
 }
 
-/// Small unsynchronized LIFO cache of 64-byte-aligned buffers owned by one
-/// [`super::Pages`] cursor and backed by the shared [`PagePool`].
-///
-/// Avoids all mutex and atomic operations when a single column recycles its
-/// own unshared buffers in place, flushing any retained buffers back to the
-/// shared pool on drop.
-#[derive(Debug, Default)]
-pub(super) struct LocalPageCache {
-    slots: [Option<AlignedBuf>; 2],
-}
-
-impl LocalPageCache {
-    /// Takes the tightest-fitting cached aligned buffer with `len <= cap <= max_cap`.
-    #[inline]
-    pub(super) fn acquire_within(&mut self, len: usize, max_cap: usize) -> Option<AlignedBuf> {
-        if len == 0 || max_cap < len {
-            return None;
-        }
-        let mut best: Option<(usize, usize)> = None;
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if let Some(buf) = slot {
-                let cap = buf.capacity();
-                if cap >= len && cap <= max_cap && best.is_none_or(|(_, best_cap)| cap < best_cap) {
-                    best = Some((idx, cap));
-                }
-            }
-        }
-        let (idx, _) = best?;
-        self.slots[idx].take()
-    }
-
-    /// Parks `buf` in a local slot (pushing the oldest evicted local buffer to
-    /// `pool` if both slots are occupied).
-    #[inline]
-    pub(super) fn release(&mut self, buf: AlignedBuf, pool: &PagePool) {
-        if buf.capacity() == 0 {
-            return;
-        }
-        if self.slots[0].is_none() {
-            self.slots[0] = Some(buf);
-        } else if self.slots[1].is_none() {
-            self.slots[1] = Some(buf);
-        } else {
-            let newest_prev = self.slots[1].replace(buf).expect("occupied");
-            let older = self.slots[0].replace(newest_prev);
-            if let Some(evicted) = older {
-                pool.release_aligned(evicted);
-            }
-        }
-    }
-
-    /// Flushes any locally cached buffers back into `pool`.
-    pub(super) fn drain_into(&mut self, pool: &PagePool) {
-        for slot in &mut self.slots {
-            if let Some(buf) = slot.take() {
-                pool.release_aligned(buf);
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn total_bytes(&self) -> usize {
-        self.slots
-            .iter()
-            .filter_map(|s| s.as_ref().map(AlignedBuf::capacity))
-            .sum()
-    }
-}
-
-/// Owner backing a pooled [`Bytes`] page buffer backed by a `Vec<u8>`; returns
-/// its `Vec<u8>` to [`PagePool`] once the last slice referencing the page drops.
-struct PooledPage {
-    vec: Vec<u8>,
+/// Owner backing a pooled [`Bytes`] page buffer; returns its allocation to
+/// [`PagePool`] once the last slice referencing the page drops.
+struct PooledOwner<T: PoolItem> {
+    buf: T,
     len: usize,
     pool: Weak<PagePool>,
 }
 
-impl AsRef<[u8]> for PooledPage {
+impl<T: PoolItem> AsRef<[u8]> for PooledOwner<T> {
     fn as_ref(&self) -> &[u8] {
-        &self.vec[..self.len]
+        self.buf.as_init_bytes(self.len)
     }
 }
 
-impl Drop for PooledPage {
-    fn drop(&mut self) {
-        let vec = std::mem::take(&mut self.vec);
-        if vec.capacity() == 0 {
-            return;
-        }
-        if let Some(pool) = self.pool.upgrade() {
-            pool.release(vec);
-        }
-    }
-}
-
-/// Owner backing a pooled 64-byte-aligned [`Bytes`] page buffer; returns its
-/// [`AlignedBuf`] to [`PagePool`] once the last slice referencing the page drops.
-struct PooledAlignedPage {
-    buf: AlignedBuf,
-    len: usize,
-    pool: Weak<PagePool>,
-}
-
-impl AsRef<[u8]> for PooledAlignedPage {
-    fn as_ref(&self) -> &[u8] {
-        self.buf.as_init_slice(self.len)
-    }
-}
-
-impl Drop for PooledAlignedPage {
+impl<T: PoolItem> Drop for PooledOwner<T> {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.buf);
-        if buf.capacity() == 0 {
+        if buf.cap() == 0 {
             return;
         }
         if let Some(pool) = self.pool.upgrade() {
-            pool.release_aligned(buf);
+            buf.release_to(&pool);
         }
     }
 }
@@ -907,8 +841,8 @@ impl Drop for PooledAlignedPage {
 /// last slice of them drops.
 pub(crate) fn pooled_bytes(vec: Vec<u8>, pool: &Arc<PagePool>) -> Bytes {
     let len = vec.len();
-    Bytes::from_owner(PooledPage {
-        vec,
+    Bytes::from_owner(PooledOwner {
+        buf: vec,
         len,
         pool: Arc::downgrade(pool),
     })
@@ -919,9 +853,8 @@ pub(crate) fn pooled_bytes(vec: Vec<u8>, pool: &Arc<PagePool>) -> Bytes {
 pub(crate) struct PageBuffer {
     pub(super) bytes: Bytes,
     pub(super) capacity: usize,
-    /// True when `bytes` is backed by a pooled owner (`PooledPage` /
-    /// `PooledAlignedPage`), which returns its allocation to [`PagePool`]
-    /// automatically on last drop.
+    /// True when `bytes` is backed by a [`PooledOwner`], which returns its
+    /// allocation to [`PagePool`] automatically on last drop.
     pub(super) pooled: bool,
 }
 
@@ -942,11 +875,14 @@ impl PageBuffer {
         }
     }
 
-    pub(super) fn from_pooled(vec: Vec<u8>, len: usize, pool: &Arc<PagePool>) -> Self {
-        debug_assert!(len <= vec.len());
-        let capacity = vec.capacity();
-        let bytes = Bytes::from_owner(PooledPage {
-            vec,
+    fn from_pooled_item<T: PoolItem + Send + 'static>(
+        buf: T,
+        len: usize,
+        pool: &Arc<PagePool>,
+    ) -> Self {
+        let capacity = buf.cap();
+        let bytes = Bytes::from_owner(PooledOwner {
+            buf,
             len,
             pool: Arc::downgrade(pool),
         });
@@ -957,19 +893,14 @@ impl PageBuffer {
         }
     }
 
+    pub(super) fn from_pooled(vec: Vec<u8>, len: usize, pool: &Arc<PagePool>) -> Self {
+        debug_assert!(len <= vec.len());
+        Self::from_pooled_item(vec, len, pool)
+    }
+
     pub(crate) fn from_pooled_aligned(buf: AlignedBuf, len: usize, pool: &Arc<PagePool>) -> Self {
         debug_assert!(len <= buf.init_len());
-        let capacity = buf.capacity();
-        let bytes = Bytes::from_owner(PooledAlignedPage {
-            buf,
-            len,
-            pool: Arc::downgrade(pool),
-        });
-        Self {
-            bytes,
-            capacity,
-            pooled: true,
-        }
+        Self::from_pooled_item(buf, len, pool)
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {

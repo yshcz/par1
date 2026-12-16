@@ -7,7 +7,6 @@ use par1_ir::schema::{DictKey, IrField, IrMap, IrType as I};
 use par1_ir::values::{DictKeys, Dictionary, SharedDict, Utf8Views};
 
 use super::*;
-use crate::schema::depth::MAX_TYPE_DEPTH;
 
 fn dictionary_type() -> I {
     I::Dict {
@@ -131,11 +130,13 @@ fn an_outer_dictionary_hit_skips_its_descendant_slots() {
     let sibling = values(3);
     let outer = SharedDict::new(dictionary(scalar.clone()));
     let ty = crate::convert::type_to_arrow(&dictionary_type()).unwrap();
+    let nested_plan = ColumnPlan::for_type(&ty, &mut 0);
+    let scalar_plan = ColumnPlan::for_type(&DataType::Int32, &mut 0);
     let mut pass = |outer: &SharedDict| {
         cache.begin();
-        let nested = cache.values(outer, &ty, MAX_TYPE_DEPTH).unwrap();
+        let nested = cache.values(outer, &ty, &nested_plan).unwrap();
         let later = cache
-            .values(&sibling, &DataType::Int32, MAX_TYPE_DEPTH)
+            .values(&sibling, &DataType::Int32, &scalar_plan)
             .unwrap();
         (nested, later)
     };

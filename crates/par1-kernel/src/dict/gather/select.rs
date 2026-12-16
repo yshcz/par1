@@ -3,98 +3,14 @@
 use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::bit::{WordMask, low_bits};
 
-use crate::bitpack::{BitPackedSlice, low_bits, read_u64_le, unpack_stream_max};
+use crate::bitpack::{BitPackedSlice, unpack_stream_max};
 use crate::buffers::reserve;
 use crate::rle::{HybridDecoder, Run};
 use crate::validity::compact_u32_word;
 
 use super::{BLOCK, check_indices, check_max, eof, is_erased_aligned, is_erased_pod, lut};
-
-/// LSB-first 64-bit word slice selection mask over `len` dense positions
-/// starting at bit `bit_offset`.
-#[derive(Debug, Clone, Copy)]
-struct WordMask<'a> {
-    words: &'a [u64],
-    bit_offset: usize,
-    len: usize,
-}
-
-impl<'a> WordMask<'a> {
-    fn try_new(words: &'a [u64], bit_offset: usize, len: usize) -> Result<Self> {
-        let total_bits = words.len().saturating_mul(64);
-        if bit_offset
-            .checked_add(len)
-            .is_none_or(|end| end > total_bits)
-        {
-            return Err(ParquetError::invalid_input_fmt(format_args!(
-                "selection mask range {bit_offset}..+{len} exceeds {total_bits} bits"
-            )));
-        }
-        Ok(Self {
-            words,
-            bit_offset,
-            len,
-        })
-    }
-
-    /// Returns up to `max_bits` (`1..=64`) selection bits starting at `pos`
-    /// (`pos < self.len`), packed into the low `width` bits with high bits zeroed.
-    #[inline(always)]
-    fn word_at_bounded(&self, pos: usize, max_bits: usize) -> (u64, usize) {
-        let width = (self.len - pos).min(max_bits).min(64);
-        debug_assert!(width > 0);
-        let bit = self.bit_offset + pos;
-        let wi = bit / 64;
-        let bi = bit % 64;
-        let raw = if bi == 0 {
-            self.words[wi]
-        } else {
-            let lo = self.words[wi] >> bi;
-            if bi + width <= 64 {
-                lo
-            } else {
-                lo | (self.words[wi + 1] << (64 - bi))
-            }
-        };
-        let word = if width == 64 {
-            raw
-        } else {
-            raw & ((1u64 << width) - 1)
-        };
-        (word, width)
-    }
-
-    /// Counts set bits in `start..start + count`.
-    #[inline]
-    fn count_range(&self, start: usize, count: usize) -> usize {
-        if count == 0 {
-            return 0;
-        }
-        let mut pos = start;
-        let end = start + count;
-        let mut total = 0usize;
-        let first_bit = self.bit_offset + pos;
-        let rem_in_word = 64 - (first_bit % 64);
-        if !first_bit.is_multiple_of(64) || count < 64 {
-            let take = rem_in_word.min(count);
-            let w = (self.words[first_bit / 64] >> (first_bit % 64)) & low_bits(take as u32);
-            total += w.count_ones() as usize;
-            pos += take;
-        }
-        let mut wi = (self.bit_offset + pos) / 64;
-        while end - pos >= 64 {
-            total += self.words[wi].count_ones() as usize;
-            wi += 1;
-            pos += 64;
-        }
-        let tail = end - pos;
-        if tail > 0 {
-            total += (self.words[wi] & low_bits(tail as u32)).count_ones() as usize;
-        }
-        total
-    }
-}
 
 type FillFn = unsafe fn(*const u8, u32, *mut u8, usize);
 type GatherFn = unsafe fn(*const u8, usize, &lut::PreparedLut, &[u32], *mut u8, bool, bool);
@@ -254,12 +170,7 @@ fn select_packed(
     const SPARSE_THRESH: u32 = 12;
     const FLUSH_LEN: usize = 48;
 
-    let bw = usize::from(bit_width);
-    debug_assert!((1..=32).contains(&bw));
-    let src_stream = slice.stream();
-    let mask_w = low_bits(u32::from(bit_width));
-    let max_byte = (offset + len - 1).saturating_mul(bw) >> 3;
-    let all_fast = src_stream.len() >= 8 && max_byte <= src_stream.len() - 8;
+    debug_assert!((1..=32).contains(&bit_width));
 
     let mut pos = 0usize;
     let mut dst_pos = 0usize;
@@ -284,37 +195,17 @@ fn select_packed(
                     &mut dst_pos,
                 )?;
             }
-            let mut bits = w;
-            if all_fast {
-                let ptr = src_stream.as_ptr();
-                while bits != 0 {
-                    let i = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let bit = (offset + pos + i) * bw;
-                    let byte = bit >> 3;
-                    let shift = (bit & 7) as u32;
-                    // SAFETY: `pos + i < len`, so `byte <= max_byte <= src_stream.len() - 8`,
-                    // and `shift + bw <= 7 + 32 = 39 <= 64`.
-                    let raw = u64::from_le(unsafe { ptr.add(byte).cast::<u64>().read_unaligned() });
-                    let k = ((raw >> shift) & mask_w) as u32;
+            let Ok(()) = slice.for_each_selected::<std::convert::Infallible>(
+                bit_width,
+                offset + pos,
+                w,
+                |_, k| {
                     keys_buf[batch_len] = k;
                     batch_max = batch_max.max(k);
                     batch_len += 1;
-                }
-            } else {
-                while bits != 0 {
-                    let i = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let bit = (offset + pos + i) * bw;
-                    let byte = bit >> 3;
-                    let shift = (bit & 7) as u32;
-                    let raw = read_u64_le(src_stream, byte);
-                    let k = ((raw >> shift) & mask_w) as u32;
-                    keys_buf[batch_len] = k;
-                    batch_max = batch_max.max(k);
-                    batch_len += 1;
-                }
-            }
+                    Ok(())
+                },
+            );
             if batch_len >= FLUSH_LEN {
                 flush_sparse_keys(
                     ops,
@@ -434,7 +325,7 @@ fn select_dict_to(
     dst: *mut u8,
     selected: usize,
 ) -> Result<()> {
-    let total = mask.len;
+    let total = mask.len();
     let bit_width = indices.bit_width();
     let mut block = [0u32; BLOCK];
     let mut compact_buf = [0u32; BLOCK + 64];

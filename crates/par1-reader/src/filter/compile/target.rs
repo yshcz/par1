@@ -8,7 +8,10 @@ use par1_ir::schema::{IrType, ParquetField, ParquetFieldKind};
 
 use super::super::{ColumnPred, ColumnTarget};
 use super::bind::bind_predicate;
-use super::{BytesPred, CompileCtl, CompiledPred, PruneCaps, ResolvedTarget, TypedPred};
+use super::{
+    BytesPred, CmpPred, CompileCtl, CompiledPred, CompiledPredKind, PruneCaps, ResolvedTarget,
+    TypedPred,
+};
 
 // ---------------------------------------------------------------------------
 // Target resolution & nested target policy
@@ -201,77 +204,49 @@ pub(crate) fn compile_pred(
     // Fast path for IsNull / IsNotNull (valid on every non-repeated leaf type).
     match pred {
         ColumnPred::IsNull => {
-            let typed = if matches!(val_ty, IrType::Null) {
-                TypedPred::AlwaysTrue
+            let kind = if matches!(val_ty, IrType::Null) {
+                CompiledPredKind::AlwaysTrue
             } else {
-                TypedPred::IsNull
+                CompiledPredKind::IsNull
             };
-            return Ok(CompiledPred {
-                target: target.clone(),
-                pred: typed,
-                null_allowed: false,
-                caps: PruneCaps::NONE,
-            });
+            return Ok(CompiledPred::terminal(target.clone(), kind));
         }
         ColumnPred::IsNotNull => {
-            let typed = if matches!(val_ty, IrType::Null) {
-                if null_allowed {
-                    TypedPred::AlwaysTrue
-                } else {
-                    TypedPred::AlwaysFalse
-                }
-            } else if null_allowed {
-                TypedPred::AlwaysTrue
+            let kind = if null_allowed {
+                CompiledPredKind::AlwaysTrue
+            } else if matches!(val_ty, IrType::Null) {
+                CompiledPredKind::AlwaysFalse
             } else {
-                TypedPred::IsNotNull
+                CompiledPredKind::IsNotNull
             };
-            let is_always_true = matches!(typed, TypedPred::AlwaysTrue);
-            return Ok(CompiledPred {
-                target: target.clone(),
-                pred: typed,
-                null_allowed: is_always_true,
-                caps: PruneCaps::NONE,
-            });
+            return Ok(CompiledPred::terminal(target.clone(), kind));
         }
         _ => {}
     }
 
     // Bind scalar(s) to the target value domain with NULL-aware constant folding.
-    let typed = bind_predicate(val_ty, physical, pred, null_allowed)?;
-
-    // Canonicalize null_allowed on folded terminal predicates.
-    let effective_null_allowed = match typed {
-        TypedPred::AlwaysTrue => true,
-        TypedPred::AlwaysFalse | TypedPred::IsNull | TypedPred::IsNotNull => false,
-        _ => null_allowed,
+    let kind = bind_predicate(val_ty, physical, pred, null_allowed)?;
+    let caps = match &kind {
+        CompiledPredKind::Value { pred, .. } => {
+            compute_caps(target, descriptor, utf8_replace, pred)
+        }
+        _ => PruneCaps::NONE,
     };
-
-    let caps = compute_caps(target, descriptor, utf8_replace, &typed);
 
     Ok(CompiledPred {
         target: target.clone(),
-        pred: typed,
-        null_allowed: effective_null_allowed,
+        kind,
         caps,
     })
 }
 
-/// Computes explicit metadata-pruning eligibility flags for a compiled predicate.
+/// Computes explicit metadata-pruning eligibility flags for a non-terminal value predicate.
 fn compute_caps(
     target: &ResolvedTarget,
     descriptor: &ColumnDescriptor,
     utf8_replace: bool,
     typed: &TypedPred,
 ) -> PruneCaps {
-    // Folded terminal predicates do not need value-based stats or Bloom pruning
-    // (IsNull/IsNotNull use null_count directly; AlwaysTrue/AlwaysFalse are constant).
-    if matches!(
-        typed,
-        TypedPred::AlwaysTrue | TypedPred::AlwaysFalse | TypedPred::IsNull | TypedPred::IsNotNull
-    ) {
-        return PruneCaps::NONE;
-    }
-
     let val_ty = target.value_type();
     let physical = descriptor.physical_type();
 
@@ -335,19 +310,19 @@ fn compute_caps(
                 stats_eq = false;
                 bloom = false;
             }
-            BytesPred::Eq(b) | BytesPred::NotEq(b) => {
+            BytesPred::Cmp(CmpPred::Eq(b) | CmpPred::NotEq(b)) => {
                 if is_utf8_replace && has_ambiguous_utf8_replace_preimage(b) {
                     stats_eq = false;
                     bloom = false;
                 }
             }
-            BytesPred::In(vs) | BytesPred::NotIn(vs) => {
+            BytesPred::Cmp(CmpPred::In(vs) | CmpPred::NotIn(vs)) => {
                 if is_utf8_replace && vs.iter().any(|b| has_ambiguous_utf8_replace_preimage(b)) {
                     stats_eq = false;
                     bloom = false;
                 }
             }
-            BytesPred::Range { .. } => {
+            BytesPred::Cmp(CmpPred::Range { .. }) => {
                 stats_eq = false;
                 bloom = false;
             }

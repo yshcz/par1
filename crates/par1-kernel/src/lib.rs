@@ -4,6 +4,8 @@
 //! Pure Rust and SIMD kernels with no compression codec or C dependencies:
 //!
 //! - [`validity`]: validity bitmap run iteration and branchless compaction.
+//! - [`bitops`]: parallel bit extract/deposit dispatch, mask scatter/compact,
+//!   and 64-byte flag packing.
 //! - [`bitpack`]: LSB-first bit packing and unpacking of `u32` values.
 //! - [`bloom`]: xxHash64 (seed 0) hashing for Parquet split block bloom filters.
 //! - [`rle`]: Parquet RLE / bit-packing hybrid encoding and decoding
@@ -50,6 +52,7 @@
 //!   of 0, a run of bit width 0), so the caller bounds every count it asks for,
 //!   and every validity it spreads, by its batch size.
 
+pub mod bitops;
 pub mod bitpack;
 pub mod bloom;
 mod buffers;

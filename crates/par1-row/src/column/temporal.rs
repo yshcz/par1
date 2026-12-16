@@ -165,12 +165,16 @@ pub struct DateReader<'a, T> {
 
 impl<'a, T: DateRepr> DateReader<'a, T> {
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self> {
-        if unwrap_dict(field.data_type()) != &IrType::Date32 {
-            return Err(type_mismatch(field, T::LABEL));
-        }
+        let inner = PrimitiveReader::bind_with(field, column, T::LABEL, |ty, col| {
+            if matches!(ty, IrType::Date32) {
+                col.as_scalar_slice::<i32>()
+            } else {
+                None
+            }
+        })?;
         Ok(Self {
             name: field.name(),
-            inner: <i32 as ParquetValueRead<'a>>::bind(field, column)?,
+            inner,
             _ty: PhantomData,
         })
     }
@@ -316,21 +320,39 @@ pub struct TimeReader<'a, T> {
 
 impl<'a, T: TimeRepr> TimeReader<'a, T> {
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self> {
+        let bind_i32 = || {
+            PrimitiveReader::bind_with(field, column, T::LABEL, |ty, col| {
+                if matches!(ty, IrType::Time32(_)) {
+                    col.as_scalar_slice::<i32>()
+                } else {
+                    None
+                }
+            })
+        };
+        let bind_i64 = || {
+            PrimitiveReader::bind_with(field, column, T::LABEL, |ty, col| {
+                if matches!(ty, IrType::Time64(_)) {
+                    col.as_scalar_slice::<i64>()
+                } else {
+                    None
+                }
+            })
+        };
         let kind = match unwrap_dict(field.data_type()) {
             IrType::Time32(TimeUnit::Second) => TimeReaderKind::I32 {
-                inner: <i32 as ParquetValueRead<'a>>::bind(field, column)?,
+                inner: bind_i32()?,
                 scale: NANOS_PER_SEC,
             },
             IrType::Time32(TimeUnit::Millisecond) => TimeReaderKind::I32 {
-                inner: <i32 as ParquetValueRead<'a>>::bind(field, column)?,
+                inner: bind_i32()?,
                 scale: NANOS_PER_MILLI,
             },
             IrType::Time64(TimeUnit::Microsecond) => TimeReaderKind::I64 {
-                inner: <i64 as ParquetValueRead<'a>>::bind(field, column)?,
+                inner: bind_i64()?,
                 scale: NANOS_PER_MICRO,
             },
             IrType::Time64(TimeUnit::Nanosecond) => TimeReaderKind::I64 {
-                inner: <i64 as ParquetValueRead<'a>>::bind(field, column)?,
+                inner: bind_i64()?,
                 scale: 1,
             },
             _ => return Err(type_mismatch(field, T::LABEL)),
@@ -458,9 +480,16 @@ impl<'a, T: TimestampRepr> TimestampReader<'a, T> {
             TimeUnit::Microsecond => i128::from(NANOS_PER_MICRO),
             TimeUnit::Nanosecond => 1,
         };
+        let inner = PrimitiveReader::bind_with(field, column, T::LABEL, |ty, col| {
+            if matches!(ty, IrType::Timestamp(..)) {
+                col.as_scalar_slice::<i64>()
+            } else {
+                None
+            }
+        })?;
         Ok(Self {
             name: field.name(),
-            inner: <i64 as ParquetValueRead<'a>>::bind(field, column)?,
+            inner,
             scale,
             _ty: PhantomData,
         })

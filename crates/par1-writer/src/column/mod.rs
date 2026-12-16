@@ -9,6 +9,7 @@ mod chunk;
 pub(crate) mod dict_input;
 mod dictionary;
 mod encoding;
+mod fixed;
 mod flba;
 pub(crate) mod input;
 mod metadata;
@@ -30,10 +31,10 @@ use self::dict_input::keyed_values;
 use crate::leaf::{
     LeafColumnData, WriteLeaf, check_flat, check_type, incompatible, leaf_fields, types_compatible,
 };
-use par1_compress::SegmentBuf;
+use par1_compress::{Compressor, SegmentBuf};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
-use par1_format::types::PhysicalType;
+use par1_format::types::{Compression, Encoding, PhysicalType};
 
 use crate::options::WriteOptions;
 
@@ -44,7 +45,7 @@ use bloom::ChunkHashes;
 use boolean::BoolEncoder;
 use byte::ByteArrayEncoder;
 use byte::input::ByteKind;
-use encoding::check_encoding;
+use encoding::{check_encoding, fallback_encoding};
 use flba::FlbaEncoder;
 use metadata::{ChunkMetrics, MetadataSettings, PageCounts};
 use nested_write::NestedConfig;
@@ -193,25 +194,7 @@ impl ColumnEncoder {
         parquet: &SchemaDescriptor,
         options: &WriteOptions,
     ) -> Result<Vec<Self>> {
-        options.validate()?;
-        for field in schema.fields() {
-            check_type(field.data_type())?;
-        }
-
-        let leaves: Vec<&IrField> = schema
-            .fields()
-            .iter()
-            .flat_map(|f| leaf_fields(f))
-            .collect();
-
-        if leaves.len() != parquet.num_columns() {
-            return Err(ParquetError::general_fmt(format_args!(
-                "Input schema maps to {} leaf columns but Parquet schema has {}",
-                leaves.len(),
-                parquet.num_columns()
-            )));
-        }
-
+        let leaves = schema_leaves(schema, parquet, options)?;
         leaves
             .into_iter()
             .zip(parquet.columns())
@@ -220,14 +203,25 @@ impl ColumnEncoder {
     }
 
     /// Validates that every leaf column of `schema` and `parquet` is supported
-    /// under `options`, without retaining encoder buffers for callers that only
-    /// assemble pre-encoded chunks.
+    /// under `options`, without constructing per-column encoders or allocating
+    /// encoder buffers.
     pub(crate) fn validate_for_schema(
         schema: &IrSchema,
         parquet: &SchemaDescriptor,
         options: &WriteOptions,
     ) -> Result<()> {
-        let _ = Self::try_new_for_schema(schema, parquet, options)?;
+        let leaves = schema_leaves(schema, parquet, options)?;
+        let mut checked_codecs: Vec<Compression> = Vec::new();
+        for (field, descr) in leaves.into_iter().zip(parquet.columns()) {
+            check_supported(field, descr, options)?;
+            check_value_encoder(field, descr, options)?;
+            ChunkHashes::validate(options, descr.path())?;
+            let codec = options.column_compression(descr.path());
+            if codec != Compression::UNCOMPRESSED && !checked_codecs.contains(&codec) {
+                let _ = Compressor::try_new(codec)?;
+                checked_codecs.push(codec);
+            }
+        }
         Ok(())
     }
 
@@ -268,6 +262,13 @@ impl ColumnEncoder {
 
         self.failed = result.is_err();
         result
+    }
+
+    /// Returns an error if an earlier encoding error poisoned this encoder
+    /// (used by facades checking deferred leaf errors before calling `write`).
+    #[doc(hidden)]
+    pub fn check_open(&self) -> Result<()> {
+        self.check_usable()
     }
 
     fn check_usable(&self) -> Result<()> {
@@ -365,13 +366,6 @@ impl ColumnEncoder {
 
     /// Returns the error [`Self::write`] would return for `leaf`, if any.
     pub(crate) fn check(&mut self, leaf: &WriteLeaf) -> Result<()> {
-        if let Some(error) = leaf.error() {
-            return Err(ParquetError::invalid_input_fmt(format_args!(
-                "{error} (column '{}')",
-                self.descr.path()
-            )));
-        }
-
         let array = leaf.data().as_ref();
 
         if !types_compatible(self.field.data_type(), leaf.data_type()) {
@@ -538,6 +532,75 @@ fn check_supported(field: &IrField, descr: &ColumnDescriptor, props: &WriteOptio
     Ok(())
 }
 
+fn schema_leaves<'a>(
+    schema: &'a IrSchema,
+    parquet: &SchemaDescriptor,
+    options: &WriteOptions,
+) -> Result<Vec<&'a IrField>> {
+    options.validate()?;
+    for field in schema.fields() {
+        check_type(field.data_type())?;
+    }
+
+    let leaves: Vec<&IrField> = schema
+        .fields()
+        .iter()
+        .flat_map(|f| leaf_fields(f))
+        .collect();
+
+    if leaves.len() != parquet.num_columns() {
+        return Err(ParquetError::general_fmt(format_args!(
+            "Input schema maps to {} leaf columns but Parquet schema has {}",
+            leaves.len(),
+            parquet.num_columns()
+        )));
+    }
+
+    Ok(leaves)
+}
+
+fn unsupported_pair(data_type: &IrType, descr: &ColumnDescriptor) -> ParquetError {
+    ParquetError::nyi_fmt(format_args!(
+        "par1 cannot write {data_type} as {} yet",
+        descr.physical_type()
+    ))
+}
+
+fn check_value_encoder(
+    field: &IrField,
+    descr: &ColumnDescriptor,
+    props: &WriteOptions,
+) -> Result<()> {
+    let data_type = field.data_type();
+    let nyi = || unsupported_pair(data_type, descr);
+    let (values, _) = keyed_values(data_type);
+    match (ByteKind::of(values), descr.physical_type()) {
+        (Some(_), PhysicalType::BYTE_ARRAY) => match fallback_encoding(descr, props) {
+            Encoding::PLAIN | Encoding::DELTA_LENGTH_BYTE_ARRAY | Encoding::DELTA_BYTE_ARRAY => {
+                Ok(())
+            }
+            e => Err(ParquetError::nyi_fmt(format_args!(
+                "par1 cannot write BYTE_ARRAY as {e}"
+            ))),
+        },
+        (Some(_), _) => Err(nyi()),
+        (None, PhysicalType::BOOLEAN) if *values == IrType::Boolean => {
+            match fallback_encoding(descr, props) {
+                Encoding::PLAIN | Encoding::RLE => Ok(()),
+                e => Err(ParquetError::nyi_fmt(format_args!(
+                    "par1 cannot write BOOLEAN as {e}"
+                ))),
+            }
+        }
+        (None, PhysicalType::FIXED_LEN_BYTE_ARRAY) => flba::is_supported(data_type, descr, props)
+            .then_some(())
+            .ok_or_else(nyi),
+        (None, _) => primitive::is_supported(data_type, descr, props)
+            .then_some(())
+            .ok_or_else(nyi),
+    }
+}
+
 /// The value encoder of `field` stored in the leaf column `descr`.
 ///
 /// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for combinations this writer cannot encode.
@@ -547,12 +610,7 @@ fn value_encoder(
     props: &WriteOptions,
 ) -> Result<Box<dyn ValueEncoder>> {
     let data_type = field.data_type();
-    let nyi = || {
-        ParquetError::nyi_fmt(format_args!(
-            "par1 cannot write {data_type} as {} yet",
-            descr.physical_type()
-        ))
-    };
+    let nyi = || unsupported_pair(data_type, descr);
 
     let (values, _) = keyed_values(data_type);
     let mut encoder: Box<dyn ValueEncoder> = match (ByteKind::of(values), descr.physical_type()) {

@@ -10,8 +10,9 @@
 //! internal encoder buffers when only pre-encoded chunks are written.
 //!
 //! Each encoder reuses its buffers across row groups via
-//! [`ColumnEncoder::recycle`] and remembers whether dictionary encoding paid
-//! off for its column.
+//! [`ColumnEncoder::recycle`] and resets its dictionary decision independently
+//! for each row group, presizing table allocations when the prior row group
+//! kept its dictionary.
 //!
 //! Supports Data Page v1 and v2 ([`DataPageVersion`], orthogonal to fallback
 //! encodings; `FileMetaData.version` is always written as `1` per the Parquet
@@ -60,7 +61,6 @@ mod leaf;
 pub mod levels;
 pub mod options;
 pub mod row;
-mod schema;
 mod stats;
 #[cfg(test)]
 mod test_input;
@@ -70,6 +70,8 @@ pub use column::{ColumnEncoder, EncodedChunk};
 pub use file::ColumnCloseResult;
 pub use input::{ColumnInput, InputKind, IrColumnInput, RunEndWidth};
 pub use io::{AsyncWriteSink, WriteFuture};
+#[doc(hidden)]
+pub use leaf::shred_column_deferred;
 pub use leaf::{FlatLeafValues, LeafPayload, WriteLeaf, shred_column, shred_column_into};
 pub use levels::{Layer, Levels, ListOffsets};
 pub use options::{

@@ -4,6 +4,7 @@
 //! implementations.
 
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -13,14 +14,14 @@ use par1_format::metadata::ColumnChunkRef;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, PhysicalType};
 use par1_ir::buffer::RawBuf;
-use par1_ir::column::{DayTime as IrDayTime, Int256, IrBuf, MonthDayNano};
+use par1_ir::column::{DayTime as IrDayTime, Int256, IrBuf, MonthDayNano, Scalar};
 use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
 use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::page::{PagePool, Pages, SharedPageCache, SparsePage};
 
-use super::bytes::{LossyOffsets, LossyViews, Offsets, Views};
+use super::bytes::{ByteOffset, Offsets, Utf8Policy, Views};
 use super::dict::{DictFamily, KeyBuf};
 use super::fixed::{
     Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI32,
@@ -158,27 +159,31 @@ impl Default for ChunkOptions {
     }
 }
 
-/// Opens a contiguous [`Pages`] cursor for `data` with `chunk` and `options`.
-pub(crate) fn open_pages(data: Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Result<Pages> {
-    let mut pages = Pages::try_new(
-        data,
-        chunk.file_offset,
-        chunk.num_values,
-        chunk.codec,
-        options.max_page_size,
-        options.verify_checksums,
-    )?
-    .with_v2_always_compressed(options.v2_always_compressed);
+fn configure_pages(mut pages: Pages, options: &ChunkOptions, with_offset_index: bool) -> Pages {
+    pages = pages.with_v2_always_compressed(options.v2_always_compressed);
     if let Some(pool) = &options.page_pool {
         pages = pages.with_page_pool(Arc::clone(pool));
     }
     if let Some((cache, leaf)) = &options.shared_pages {
         pages = pages.with_shared_pages(Arc::clone(cache), *leaf);
     }
-    if let Some(oi) = &options.offset_index {
+    if with_offset_index && let Some(oi) = &options.offset_index {
         pages = pages.with_offset_index(oi.clone());
     }
-    Ok(pages)
+    pages
+}
+
+/// Opens a contiguous [`Pages`] cursor for `data` with `chunk` and `options`.
+pub(crate) fn open_pages(data: Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Result<Pages> {
+    let pages = Pages::try_new(
+        data,
+        chunk.file_offset,
+        chunk.num_values,
+        chunk.codec,
+        options.max_page_size,
+        options.verify_checksums,
+    )?;
+    Ok(configure_pages(pages, options, true))
 }
 
 /// Opens a sparse [`Pages`] cursor for `dict_prefix` and `sparse_pages`.
@@ -188,21 +193,61 @@ pub(crate) fn open_sparse_pages(
     chunk: &ChunkMeta,
     options: &ChunkOptions,
 ) -> Result<Pages> {
-    let mut pages = Pages::try_new_sparse(
+    let pages = Pages::try_new_sparse(
         dict_prefix,
         sparse_pages,
         chunk.codec,
         options.max_page_size,
         options.verify_checksums,
-    )?
-    .with_v2_always_compressed(options.v2_always_compressed);
-    if let Some(pool) = &options.page_pool {
-        pages = pages.with_page_pool(Arc::clone(pool));
-    }
-    if let Some((cache, leaf)) = &options.shared_pages {
-        pages = pages.with_shared_pages(Arc::clone(cache), *leaf);
-    }
-    Ok(pages)
+    )?;
+    Ok(configure_pages(pages, options, false))
+}
+
+fn offsets_dec<O: ByteOffset>(
+    utf8: bool,
+    mode: Utf8Mode,
+    max_batch_bytes: Option<usize>,
+) -> Box<dyn DynValueDecoder> {
+    let policy = Utf8Policy::from_mode(utf8, mode);
+    Box::new(match max_batch_bytes {
+        Some(limit) => Offsets::<O>::with_max_bytes(policy, limit),
+        None => Offsets::<O>::new(policy),
+    })
+}
+
+fn views_dec(
+    utf8: bool,
+    mode: Utf8Mode,
+    max_batch_bytes: Option<usize>,
+    page_pool: Option<Arc<PagePool>>,
+) -> Box<dyn DynValueDecoder> {
+    let policy = Utf8Policy::from_mode(utf8, mode);
+    let capped = max_batch_bytes.map(|limit| limit.min(MAX_PAGE_LEN));
+    Box::new(
+        match capped {
+            Some(limit) => Views::with_max_built(policy, limit),
+            None => Views::new(policy),
+        }
+        .with_page_pool(page_pool),
+    )
+}
+
+fn fixed_binary_dec(
+    width: NonZeroUsize,
+    target: IrType,
+    max_batch_bytes: Option<usize>,
+) -> Box<dyn DynValueDecoder> {
+    Box::new(match max_batch_bytes {
+        Some(limit) => FixedBinary::with_max_bytes(width, target, limit),
+        None => FixedBinary::new(width, target),
+    })
+}
+
+fn map_fixed_storage<T: Scalar, U: Scalar>(storage: IrBuf<T>, map: impl FnMut(T) -> U) -> RawBuf {
+    let Ok(v) = storage.try_into_vec() else {
+        unreachable!("interval decoder never yields zero-copy storage")
+    };
+    RawBuf::from_vec(v.into_iter().map(map).collect::<Vec<_>>())
 }
 
 /// Builds the boxed [`DynValueDecoder`] for leaf `column` into `target`, with
@@ -232,16 +277,21 @@ pub(crate) fn build_decoder(
     // The column and the target, for the errors of checked conversions
     let what =
         || -> Arc<str> { format!("column {} as {target}", column.path().parts().join(".")).into() };
-    let width = || match column.type_length() {
-        Some(w) if w > 0 => Ok(w as usize),
-        w => Err(ParquetError::general_fmt(format_args!(
-            "FIXED_LEN_BYTE_ARRAY column of length {w:?}"
+    let width = || match column
+        .type_length()
+        .and_then(|w| usize::try_from(w).ok())
+        .and_then(NonZeroUsize::new)
+    {
+        Some(w) => Ok(w),
+        None => Err(ParquetError::general_fmt(format_args!(
+            "FIXED_LEN_BYTE_ARRAY column of length {:?}",
+            column.type_length()
         ))),
     };
 
     // No writer writes a decimal of more bytes, and a reader that took one
     // would convert values of any length
-    let decimal_width = || match width()? {
+    let decimal_width = || match width()?.get() {
         w if w > MAX_DECIMAL_LEN => Err(ParquetError::general_fmt(format_args!(
             "{}: a FIXED_LEN_BYTE_ARRAY decimal of {w} bytes, more than the \
              {MAX_DECIMAL_LEN} a decimal may take",
@@ -261,7 +311,7 @@ pub(crate) fn build_decoder(
                 )));
             }
             let inner = build_decoder(column, value, utf8, None, short_reads, page_pool)?
-                .unwrap_or_else(|| Box::new(NullValues));
+                .unwrap_or_else(|| Box::new(NullValues::default()));
             Ok(Some(Box::new(DictFamily::new(
                 inner,
                 keys,
@@ -313,53 +363,24 @@ pub(crate) fn build_decoder(
         (P::FLOAT, D::Float32) => fixed!(Native::<i32>::bss_only()),
         (P::DOUBLE, D::Float64) => fixed!(Native::<i64>::bss_only()),
 
-        (P::BYTE_ARRAY, D::Utf8) => Ok(Some(match utf8 {
-            Utf8Mode::Strict => Box::new(match max_batch_bytes {
-                Some(limit) => Offsets::<i32>::with_max_bytes(true, limit),
-                None => Offsets::<i32>::new(true),
-            }),
-            Utf8Mode::Replace => Box::new(match max_batch_bytes {
-                Some(limit) => LossyOffsets::<i32>::with_max_bytes(limit),
-                None => LossyOffsets::<i32>::new(),
-            }),
-        })),
-        (P::BYTE_ARRAY, D::LargeUtf8) => Ok(Some(match utf8 {
-            Utf8Mode::Strict => Box::new(match max_batch_bytes {
-                Some(limit) => Offsets::<i64>::with_max_bytes(true, limit),
-                None => Offsets::<i64>::new(true),
-            }),
-            Utf8Mode::Replace => Box::new(match max_batch_bytes {
-                Some(limit) => LossyOffsets::<i64>::with_max_bytes(limit),
-                None => LossyOffsets::<i64>::new(),
-            }),
-        })),
-        (P::BYTE_ARRAY, D::Binary) => Ok(Some(Box::new(match max_batch_bytes {
-            Some(limit) => Offsets::<i32>::with_max_bytes(false, limit),
-            None => Offsets::<i32>::new(false),
-        }))),
-        (P::BYTE_ARRAY, D::LargeBinary) => Ok(Some(Box::new(match max_batch_bytes {
-            Some(limit) => Offsets::<i64>::with_max_bytes(false, limit),
-            None => Offsets::<i64>::new(false),
-        }))),
-        (P::BYTE_ARRAY, D::Utf8View) => Ok(Some(match utf8 {
-            Utf8Mode::Strict => Box::new(
-                match max_batch_bytes {
-                    Some(limit) => Views::with_max_built(true, limit.min(MAX_PAGE_LEN)),
-                    None => Views::new(true),
-                }
-                .with_page_pool(page_pool),
-            ),
-            Utf8Mode::Replace => Box::new(match max_batch_bytes {
-                Some(limit) => LossyViews::with_max_built(limit.min(MAX_PAGE_LEN)),
-                None => LossyViews::new(),
-            }),
-        })),
-        (P::BYTE_ARRAY, D::BinaryView) => Ok(Some(Box::new(
-            match max_batch_bytes {
-                Some(limit) => Views::with_max_built(false, limit.min(MAX_PAGE_LEN)),
-                None => Views::new(false),
-            }
-            .with_page_pool(page_pool),
+        (P::BYTE_ARRAY, D::Utf8) => Ok(Some(offsets_dec::<i32>(true, utf8, max_batch_bytes))),
+        (P::BYTE_ARRAY, D::LargeUtf8) => Ok(Some(offsets_dec::<i64>(true, utf8, max_batch_bytes))),
+        (P::BYTE_ARRAY, D::Binary) => Ok(Some(offsets_dec::<i32>(
+            false,
+            Utf8Mode::Strict,
+            max_batch_bytes,
+        ))),
+        (P::BYTE_ARRAY, D::LargeBinary) => Ok(Some(offsets_dec::<i64>(
+            false,
+            Utf8Mode::Strict,
+            max_batch_bytes,
+        ))),
+        (P::BYTE_ARRAY, D::Utf8View) => Ok(Some(views_dec(true, utf8, max_batch_bytes, page_pool))),
+        (P::BYTE_ARRAY, D::BinaryView) => Ok(Some(views_dec(
+            false,
+            Utf8Mode::Strict,
+            max_batch_bytes,
+            page_pool,
         ))),
         (P::BYTE_ARRAY, D::Decimal32(_, _)) => {
             fixed!(ByteDecimal::<i32>::new(what()))
@@ -375,20 +396,22 @@ pub(crate) fn build_decoder(
         }
 
         (P::FIXED_LEN_BYTE_ARRAY, D::FixedSizeBinary(w))
-            if *w as usize == width().unwrap_or(usize::MAX) =>
+            if width().is_ok_and(|len| len.get() == *w as usize) =>
         {
-            Ok(Some(Box::new(match max_batch_bytes {
-                Some(limit) => FixedBinary::with_max_bytes(width()?, target.clone(), limit),
-                None => FixedBinary::new(width()?, target.clone()),
-            })))
+            Ok(Some(fixed_binary_dec(
+                width()?,
+                target.clone(),
+                max_batch_bytes,
+            )))
         }
-        (P::FIXED_LEN_BYTE_ARRAY, D::Uuid) if width().ok() == Some(16) => {
-            Ok(Some(Box::new(match max_batch_bytes {
-                Some(limit) => FixedBinary::with_max_bytes(16, D::Uuid, limit),
-                None => FixedBinary::new(16, D::Uuid),
-            })))
+        (P::FIXED_LEN_BYTE_ARRAY, D::Uuid) if width().is_ok_and(|len| len.get() == 16) => {
+            Ok(Some(fixed_binary_dec(
+                const { NonZeroUsize::new(16).unwrap() },
+                D::Uuid,
+                max_batch_bytes,
+            )))
         }
-        (P::FIXED_LEN_BYTE_ARRAY, D::Float16) if width()? == 2 => {
+        (P::FIXED_LEN_BYTE_ARRAY, D::Float16) if width()?.get() == 2 => {
             fixed!(Native::<u16>::new())
         }
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal32(_, _)) => {
@@ -406,26 +429,19 @@ pub(crate) fn build_decoder(
         // Months, days and milliseconds, little-endian, as arrow-rs reads
         // them (as `i32`); `YearMonth` and `DayTime` fail on a value whose
         // other parts are not zero
-        (P::FIXED_LEN_BYTE_ARRAY, D::Interval(unit)) if width()? == 12 => match unit {
+        (P::FIXED_LEN_BYTE_ARRAY, D::Interval(unit)) if width()?.get() == 12 => match unit {
             IntervalUnit::YearMonth => fixed!(NarrowInterval::<YearMonth>::new(what())),
             IntervalUnit::DayTime => Ok(Some(Box::new(Fixed::new(
                 NarrowInterval::<DayTime>::new(what()),
                 target.clone(),
                 |s| {
-                    let Ok(v) = s.try_into_vec() else {
-                        unreachable!("interval decoder never yields zero-copy storage")
-                    };
-                    RawBuf::from_vec(
-                        v.into_iter()
-                            .map(|bits| {
-                                let u = bits.cast_unsigned();
-                                IrDayTime {
-                                    days: (u as u32).cast_signed(),
-                                    milliseconds: ((u >> 32) as u32).cast_signed(),
-                                }
-                            })
-                            .collect::<Vec<_>>(),
-                    )
+                    map_fixed_storage(s, |bits: i64| {
+                        let u = bits.cast_unsigned();
+                        IrDayTime {
+                            days: (u as u32).cast_signed(),
+                            milliseconds: ((u >> 32) as u32).cast_signed(),
+                        }
+                    })
                 },
             )))),
             IntervalUnit::MonthDayNano => Ok(Some(Box::new(Fixed::new(
@@ -439,21 +455,14 @@ pub(crate) fn build_decoder(
                 }),
                 target.clone(),
                 |s| {
-                    let Ok(v) = s.try_into_vec() else {
-                        unreachable!("interval decoder never yields zero-copy storage")
-                    };
-                    RawBuf::from_vec(
-                        v.into_iter()
-                            .map(|bits| {
-                                let u = bits.cast_unsigned();
-                                MonthDayNano {
-                                    months: (u as u32).cast_signed(),
-                                    days: ((u >> 32) as u32).cast_signed(),
-                                    nanoseconds: ((u >> 64) as u64).cast_signed(),
-                                }
-                            })
-                            .collect::<Vec<_>>(),
-                    )
+                    map_fixed_storage(s, |bits: i128| {
+                        let u = bits.cast_unsigned();
+                        MonthDayNano {
+                            months: (u as u32).cast_signed(),
+                            days: ((u >> 32) as u32).cast_signed(),
+                            nanoseconds: ((u >> 64) as u64).cast_signed(),
+                        }
+                    })
                 },
             )))),
         },

@@ -139,12 +139,33 @@ pub mod schema;
 pub mod writer;
 
 mod arrow_to_ir;
-pub use arrow_to_ir::{schema_from_arrow, schema_hint, type_from_arrow_checked};
+pub use arrow_to_ir::{schema_from_arrow, type_from_arrow_checked};
 
 #[cfg(feature = "writer")]
 pub use par1_writer::levels::Levels;
 #[cfg(feature = "writer")]
 pub use writer::LeafColumn;
+
+/// `par1_ir::BufOwner` wrapper retaining an immutable `arrow_buffer::Buffer`.
+pub(crate) struct ArrowBufferOwner(pub(crate) arrow_buffer::Buffer);
+
+// SAFETY: `arrow_buffer::Buffer` stores a reference-counted immutable heap
+// allocation whose pointer and length stay unchanged across moves and calls.
+unsafe impl par1_ir::BufOwner for ArrowBufferOwner {
+    fn bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    fn allocation_offset(&self) -> usize {
+        self.0.ptr_offset()
+    }
+
+    fn allocation_size(&self) -> usize {
+        self.0
+            .capacity()
+            .max(self.0.ptr_offset().saturating_add(self.0.len()))
+    }
+}
 
 /// Borrows a validity mask from Arrow, omitting an absent or all-valid bitmap.
 /// Use [`par1_ir::Mask::window`] to select rows relative to the array.

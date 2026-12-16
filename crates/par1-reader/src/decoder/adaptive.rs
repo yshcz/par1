@@ -7,7 +7,7 @@ use par1_format::schema::SchemaDescriptor;
 use par1_format::types::{Encoding, PageType, PhysicalType};
 
 use super::FilterMetrics;
-use crate::filter::compile::{FilterPlan, FilterProg, TypedPred};
+use crate::filter::compile::{FilterPlan, FilterProg};
 
 /// Minimum input rows a filter must observe before adaptive filter ordering
 /// overrides its cold-start static ordering with runtime cost-per-drop stats.
@@ -99,13 +99,7 @@ pub(super) fn cold_filter_keys(
         .map(|prog| match prog {
             FilterProg::Pred { id, pred: compiled } => {
                 let leaf = compiled.target.leaf;
-                let tier = if matches!(
-                    compiled.pred,
-                    TypedPred::IsNull
-                        | TypedPred::IsNotNull
-                        | TypedPred::AlwaysTrue
-                        | TypedPred::AlwaysFalse
-                ) {
+                let tier = if compiled.is_terminal() {
                     0
                 } else {
                     single_col_tier(leaf)
@@ -317,7 +311,7 @@ impl AdaptiveFeedback {
     }
 
     /// Merges per-filter measurements from a finished or reported row group.
-    pub(super) fn record_filter_metrics(&mut self, metrics: &[FilterMetrics], eval_rows: &[u64]) {
+    pub(super) fn record_filter_metrics(&mut self, metrics: &[FilterMetrics], input_rows: &[u64]) {
         if metrics.is_empty() {
             return;
         }
@@ -326,8 +320,8 @@ impl AdaptiveFeedback {
                 .resize(metrics.len(), FilterFeedback::default());
         }
         for (idx, m) in metrics.iter().enumerate() {
-            let evaluated = eval_rows.get(idx).copied().unwrap_or(m.rows_in);
-            self.filters[idx].merge_row_group(m, evaluated);
+            let input = input_rows.get(idx).copied().unwrap_or(m.rows_in);
+            self.filters[idx].merge_row_group(m, input);
         }
     }
 

@@ -16,7 +16,10 @@ use crate::file::{FileFramer, State};
 use crate::leaf::WriteLeaf;
 use crate::options::WriteOptions;
 
-use super::{EncoderState, SplitDecision, WriteMetrics, chunk_byte_len, resolve_file};
+use super::{
+    EncoderState, SplitDecision, WriteMetrics, check_row_group_columns, chunk_byte_len,
+    resolve_file,
+};
 
 /// Writes a Parquet file synchronously to any [`std::io::Write`] sink.
 ///
@@ -58,10 +61,7 @@ impl<W> fmt::Debug for ParquetWriter<W> {
 
 impl<W> ParquetWriter<W> {
     fn state(&self) -> State {
-        match (self.enc.failed, self.framer.state()) {
-            (true, _) | (_, State::Failed) => State::Failed,
-            (false, state) => state,
-        }
+        self.framer.state()
     }
 
     fn check_usable(&self) -> Result<()> {
@@ -70,7 +70,6 @@ impl<W> ParquetWriter<W> {
 
     fn fail_on_err<T>(&mut self, result: Result<T>) -> Result<T> {
         if result.is_err() {
-            self.enc.failed = true;
             self.framer.mark_failed();
         }
         result
@@ -228,13 +227,7 @@ impl<W: Write> ParquetWriter<W> {
     pub fn write_row_group(&mut self, chunks: &mut [EncodedChunk]) -> Result<()> {
         self.check_usable()?;
         self.enc.check_no_buffered_rows()?;
-        let expected = self.framer.schema_descr().num_columns();
-        if chunks.len() != expected {
-            return Err(ParquetError::general_fmt(format_args!(
-                "Column length mismatch: {expected} != {}",
-                chunks.len()
-            )));
-        }
+        check_row_group_columns(self.framer.schema_descr(), chunks.len())?;
         let mut rg = self.begin_row_group()?;
         for chunk in chunks {
             rg.append(chunk)?;
@@ -340,7 +333,6 @@ impl<W: Write> ParquetWriter<W> {
                 Ok((metadata, self.framer.into_sink(), written))
             }
             Err(err) => {
-                self.enc.failed = true;
                 self.framer.mark_failed();
                 Err((err, self))
             }
@@ -392,7 +384,11 @@ fn append_chunk_sync<W: Write>(framer: &mut FileFramer<W>, chunk: &mut EncodedCh
     framer.check_chunk(len, close)?;
     let close = chunk.take_close()?;
     let slices: Vec<&[u8]> = chunk.slices().collect();
-    framer.append_chunk(&slices, close)
+    let result = framer.append_chunk(&slices, close);
+    if result.is_err() {
+        framer.mark_failed();
+    }
+    result
 }
 
 /// Scoped guard for appending the pre-encoded column chunks of one row group to
@@ -430,13 +426,7 @@ impl<W: Write> RowGroupWriter<'_, W> {
     ///
     /// Returns an error if validation fails or writing to the sink fails.
     pub fn append(&mut self, chunk: &mut EncodedChunk) -> Result<()> {
-        let len = chunk_byte_len(chunk)?;
-        let close = chunk.close_result().expect("checked by chunk_byte_len");
-        self.writer.framer.check_chunk(len, close)?;
-        let close = chunk.take_close()?;
-        let slices: Vec<&[u8]> = chunk.slices().collect();
-        let result = self.writer.framer.append_chunk(&slices, close);
-        self.writer.fail_on_err(result)
+        append_chunk_sync(&mut self.writer.framer, chunk)
     }
 
     /// Closes this row group, writing any `AfterRowGroup` Bloom filters and
@@ -463,7 +453,6 @@ impl<W> Drop for RowGroupWriter<'_, W> {
         if self.writer.state() == State::Open && self.writer.framer.open_row_group_columns() == 0 {
             self.writer.framer.abort_empty_row_group();
         } else {
-            self.writer.enc.failed = true;
             self.writer.framer.mark_failed();
         }
     }

@@ -10,7 +10,7 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::Encoding;
 use par1_ir::Mask;
 
-use super::super::encoding::{PageCut, delta_layout, fallback_encoding};
+use super::super::encoding::{OpenDelta, delta_layout, fallback_encoding};
 use super::input::{ByteSource, Gather, Keyed, Offsets, Views};
 use super::stats::ByteMinMax;
 use crate::column::mask_window;
@@ -25,11 +25,9 @@ use par1_kernel::validity::valid_runs;
 pub(crate) enum Fallback {
     Plain,
     Length(Box<DeltaLengthEncoder>),
-    /// Encoded as the rows are taken, the prefix lengths to `staged`.
+    /// Encoded as the rows are taken, with prefix lengths buffered in `open`.
     Delta {
-        encoder: Box<DeltaByteArrayEncoder>,
-        staged: Vec<u8>,
-        cut: PageCut,
+        open: OpenDelta<DeltaByteArrayEncoder>,
         /// Min and max of the open page.
         page: ByteMinMax,
     },
@@ -44,16 +42,13 @@ impl Fallback {
             Encoding::DELTA_LENGTH_BYTE_ARRAY => {
                 Self::Length(Box::new(DeltaLengthEncoder::new(layout)))
             }
-            Encoding::DELTA_BYTE_ARRAY => {
-                let mut encoder = DeltaByteArrayEncoder::new(layout);
-                encoder.begin_open();
-                Self::Delta {
-                    encoder: Box::new(encoder),
-                    staged: Vec::new(),
-                    cut: PageCut::new(props.column_data_page_bytes(descr.path())),
-                    page: ByteMinMax::default(),
-                }
-            }
+            Encoding::DELTA_BYTE_ARRAY => Self::Delta {
+                open: OpenDelta::new(
+                    DeltaByteArrayEncoder::new(layout),
+                    props.column_data_page_bytes(descr.path()),
+                ),
+                page: ByteMinMax::default(),
+            },
             e => {
                 return Err(ParquetError::nyi_fmt(format_args!(
                     "par1 cannot write BYTE_ARRAY as {e}"
@@ -72,16 +67,8 @@ impl Fallback {
 
     /// Drops the open page.
     pub(crate) fn clear(&mut self) {
-        if let Self::Delta {
-            encoder,
-            staged,
-            cut,
-            page,
-        } = self
-        {
-            encoder.begin_open();
-            staged.clear();
-            cut.reset();
+        if let Self::Delta { open, page } = self {
+            open.clear();
             page.clear();
         }
     }
@@ -213,92 +200,76 @@ impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
     }
 }
 
-impl<'a> DeltaSource<'a> for Views<'a, '_> {
-    fn put_delta(
-        &self,
-        encoder: &mut DeltaByteArrayEncoder,
-        staged: &mut Vec<u8>,
-        nulls: Option<Mask<'_>>,
-        start: usize,
-        len: usize,
-        _gather: &mut Gather,
-    ) -> Result<()> {
-        valid_runs(mask_window(nulls, start, len)?, len).try_for_each(|(s, e)| {
-            encoder.put_slices(staged, (start + s..start + e).map(|i| self.value(i)))
-        })
-    }
-
-    fn put_length(
-        &self,
-        encoder: &mut DeltaLengthEncoder,
-        out: &mut Vec<u8>,
-        bytes: bool,
-        nulls: Option<Mask<'_>>,
-        start: usize,
-        len: usize,
-        _gather: &mut Gather,
-    ) -> Result<()> {
-        valid_runs(mask_window(nulls, start, len)?, len).try_for_each(|(s, e)| {
-            let values = (start + s..start + e).map(|i| self.value(i));
-            match bytes {
-                false => encoder.put_lengths_slices(out, values),
-                true => encoder.put_bytes_slices(out, values),
-            }
-        })
-    }
-
-    fn extremes(
-        &self,
-        nulls: Option<Mask<'_>>,
-        start: usize,
-        len: usize,
-        acc: &mut Option<Extremes<'a>>,
-    ) -> Result<()> {
-        extremes_erased(self, nulls, start, len, acc)
-    }
+fn put_delta_slices<'a, S: ByteSource<'a>>(
+    src: &S,
+    encoder: &mut DeltaByteArrayEncoder,
+    staged: &mut Vec<u8>,
+    nulls: Option<Mask<'_>>,
+    start: usize,
+    len: usize,
+) -> Result<()> {
+    valid_runs(mask_window(nulls, start, len)?, len).try_for_each(|(s, e)| {
+        encoder.put_slices(staged, (start + s..start + e).map(|i| src.value(i)))
+    })
 }
 
-impl<'a> DeltaSource<'a> for Keyed<'a, '_> {
-    fn put_delta(
-        &self,
-        encoder: &mut DeltaByteArrayEncoder,
-        staged: &mut Vec<u8>,
-        nulls: Option<Mask<'_>>,
-        start: usize,
-        len: usize,
-        _gather: &mut Gather,
-    ) -> Result<()> {
-        valid_runs(mask_window(nulls, start, len)?, len).try_for_each(|(s, e)| {
-            encoder.put_slices(staged, (start + s..start + e).map(|i| self.value(i)))
-        })
-    }
-
-    fn put_length(
-        &self,
-        encoder: &mut DeltaLengthEncoder,
-        out: &mut Vec<u8>,
-        bytes: bool,
-        nulls: Option<Mask<'_>>,
-        start: usize,
-        len: usize,
-        _gather: &mut Gather,
-    ) -> Result<()> {
-        valid_runs(mask_window(nulls, start, len)?, len).try_for_each(|(s, e)| {
-            let values = (start + s..start + e).map(|i| self.value(i));
-            match bytes {
-                false => encoder.put_lengths_slices(out, values),
-                true => encoder.put_bytes_slices(out, values),
-            }
-        })
-    }
-
-    fn extremes(
-        &self,
-        nulls: Option<Mask<'_>>,
-        start: usize,
-        len: usize,
-        acc: &mut Option<Extremes<'a>>,
-    ) -> Result<()> {
-        extremes_erased(self, nulls, start, len, acc)
-    }
+fn put_length_slices<'a, S: ByteSource<'a>>(
+    src: &S,
+    encoder: &mut DeltaLengthEncoder,
+    out: &mut Vec<u8>,
+    bytes: bool,
+    nulls: Option<Mask<'_>>,
+    start: usize,
+    len: usize,
+) -> Result<()> {
+    valid_runs(mask_window(nulls, start, len)?, len).try_for_each(|(s, e)| {
+        let values = (start + s..start + e).map(|i| src.value(i));
+        match bytes {
+            false => encoder.put_lengths_slices(out, values),
+            true => encoder.put_bytes_slices(out, values),
+        }
+    })
 }
+
+macro_rules! impl_slice_delta_source {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl<'a> DeltaSource<'a> for $ty {
+            fn put_delta(
+                &self,
+                encoder: &mut DeltaByteArrayEncoder,
+                staged: &mut Vec<u8>,
+                nulls: Option<Mask<'_>>,
+                start: usize,
+                len: usize,
+                _gather: &mut Gather,
+            ) -> Result<()> {
+                put_delta_slices(self, encoder, staged, nulls, start, len)
+            }
+
+            fn put_length(
+                &self,
+                encoder: &mut DeltaLengthEncoder,
+                out: &mut Vec<u8>,
+                bytes: bool,
+                nulls: Option<Mask<'_>>,
+                start: usize,
+                len: usize,
+                _gather: &mut Gather,
+            ) -> Result<()> {
+                put_length_slices(self, encoder, out, bytes, nulls, start, len)
+            }
+
+            fn extremes(
+                &self,
+                nulls: Option<Mask<'_>>,
+                start: usize,
+                len: usize,
+                acc: &mut Option<Extremes<'a>>,
+            ) -> Result<()> {
+                extremes_erased(self, nulls, start, len, acc)
+            }
+        }
+    )+};
+}
+
+impl_slice_delta_source!(Views<'a, '_>, Keyed<'a, '_>);

@@ -195,87 +195,76 @@ impl Default for ContainerAttrs {
 impl ContainerAttrs {
     pub fn parse(attrs: &[Attribute]) -> Result<Self> {
         let mut out = Self::default();
-        let mut seen_crate = false;
-        let mut seen_rename_all = false;
-        let mut seen_sort_by = false;
-        for attr in attrs {
-            if !attr.path().is_ident("parquet") {
-                continue;
-            }
-            attr.parse_args_with(|input: ParseStream<'_>| {
-                while !input.is_empty() {
-                    if input.peek(Token![crate]) {
-                        let kw: Token![crate] = input.parse()?;
-                        if seen_crate {
-                            return Err(Error::new(kw.span(), "duplicate `crate` attribute"));
-                        }
-                        seen_crate = true;
+        let mut crate_path = None;
+        let mut sort_by = None;
+        for_each_parquet_arg(attrs, |input: ParseStream<'_>| {
+            if input.peek(Token![crate]) {
+                let kw: Token![crate] = input.parse()?;
+                parse_once(
+                    &mut crate_path,
+                    kw.span(),
+                    "duplicate `crate` attribute",
+                    || {
                         let _: Token![=] = input.parse()?;
                         if input.peek(LitStr) {
-                            let lit: LitStr = input.parse()?;
-                            out.crate_path = lit.parse()?;
+                            input.parse::<LitStr>()?.parse()
                         } else {
-                            out.crate_path = input.parse()?;
+                            input.parse()
                         }
-                    } else {
-                        let key: Ident = input.parse()?;
-                        match key.to_string().as_str() {
-                            "transparent" => {
-                                if out.transparent {
-                                    return Err(Error::new(
-                                        key.span(),
-                                        "duplicate `transparent` attribute",
-                                    ));
-                                }
-                                out.transparent = true;
-                            }
-                            "rename_all" => {
-                                if seen_rename_all {
-                                    return Err(Error::new(
-                                        key.span(),
-                                        "duplicate `rename_all` attribute",
-                                    ));
-                                }
-                                seen_rename_all = true;
-                                let _: Token![=] = input.parse()?;
-                                let lit: LitStr = input.parse()?;
-                                out.rename_all = Some(RenameRule::parse(&lit)?);
-                            }
-                            "sort_by" => {
-                                if seen_sort_by {
-                                    return Err(Error::new(
-                                        key.span(),
-                                        "duplicate `sort_by` attribute",
-                                    ));
-                                }
-                                seen_sort_by = true;
-                                let content;
-                                parenthesized!(content in input);
-                                let items = content.parse_terminated(SortItem::parse, Token![,])?;
-                                if items.is_empty() {
-                                    return Err(Error::new(
-                                        key.span(),
-                                        "`sort_by(...)` requires at least one column",
-                                    ));
-                                }
-                                out.sort_by.extend(items);
-                            }
-                            other => {
+                    },
+                )
+            } else {
+                let key: Ident = input.parse()?;
+                match key.to_string().as_str() {
+                    "transparent" => {
+                        if out.transparent {
+                            return Err(Error::new(
+                                key.span(),
+                                "duplicate `transparent` attribute",
+                            ));
+                        }
+                        out.transparent = true;
+                        Ok(())
+                    }
+                    "rename_all" => parse_once(
+                        &mut out.rename_all,
+                        key.span(),
+                        "duplicate `rename_all` attribute",
+                        || {
+                            let _: Token![=] = input.parse()?;
+                            let lit: LitStr = input.parse()?;
+                            RenameRule::parse(&lit)
+                        },
+                    ),
+                    "sort_by" => parse_once(
+                        &mut sort_by,
+                        key.span(),
+                        "duplicate `sort_by` attribute",
+                        || {
+                            let content;
+                            parenthesized!(content in input);
+                            let items = content.parse_terminated(SortItem::parse, Token![,])?;
+                            if items.is_empty() {
                                 return Err(Error::new(
                                     key.span(),
-                                    format!("unknown container attribute `parquet({other})`"),
+                                    "`sort_by(...)` requires at least one column",
                                 ));
                             }
-                        }
-                    }
-                    if input.peek(Token![,]) {
-                        let _: Token![,] = input.parse()?;
-                    } else if !input.is_empty() {
-                        return Err(input.error("expected `,` between parquet attributes"));
-                    }
+                            Ok(items.into_iter().collect())
+                        },
+                    ),
+                    other => Err(Error::new(
+                        key.span(),
+                        format!("unknown container attribute `parquet({other})`"),
+                    )),
                 }
-                Ok(())
-            })?;
+            }
+        })?;
+        if let Some(path) = crate_path {
+            out.crate_path = path;
+        }
+        if let Some(items) = sort_by {
+            out.sort_by = items;
         }
         Ok(out)
     }
@@ -290,39 +279,24 @@ pub struct VariantAttrs {
 impl VariantAttrs {
     pub fn parse(attrs: &[Attribute]) -> Result<Self> {
         let mut out = Self::default();
-        for attr in attrs {
-            if !attr.path().is_ident("parquet") {
-                continue;
+        for_each_parquet_arg(attrs, |input: ParseStream<'_>| {
+            let key: Ident = input.parse()?;
+            match key.to_string().as_str() {
+                "rename" => parse_once(
+                    &mut out.rename,
+                    key.span(),
+                    "duplicate `rename` attribute",
+                    || {
+                        let _: Token![=] = input.parse()?;
+                        Ok(input.parse::<LitStr>()?.value())
+                    },
+                ),
+                other => Err(Error::new(
+                    key.span(),
+                    format!("unknown enum variant attribute `parquet({other})`"),
+                )),
             }
-            attr.parse_args_with(|input: ParseStream<'_>| {
-                while !input.is_empty() {
-                    let key: Ident = input.parse()?;
-                    match key.to_string().as_str() {
-                        "rename" => {
-                            if out.rename.is_some() {
-                                return Err(Error::new(key.span(), "duplicate `rename` attribute"));
-                            }
-                            let _: Token![=] = input.parse()?;
-                            let lit: LitStr = input.parse()?;
-                            out.rename = Some(lit.value());
-                        }
-                        other => {
-                            return Err(Error::new(
-                                key.span(),
-                                format!("unknown enum variant attribute `parquet({other})`"),
-                            ));
-                        }
-                    }
-
-                    if input.peek(Token![,]) {
-                        let _: Token![,] = input.parse()?;
-                    } else if !input.is_empty() {
-                        return Err(input.error("expected `,` between parquet attributes"));
-                    }
-                }
-                Ok(())
-            })?;
-        }
+        })?;
         Ok(out)
     }
 }
@@ -448,334 +422,299 @@ impl FieldAttrs {
         let mut out = Self::default();
         let mut tz_span = None;
         let mut skip_span = None;
-        for attr in attrs {
-            if !attr.path().is_ident("parquet") {
-                continue;
-            }
-            attr.parse_args_with(|input: ParseStream<'_>| {
-                while !input.is_empty() {
-                    let key: Ident = input.parse()?;
-                    let span = key.span();
-                    match key.to_string().as_str() {
-                        "rename" => {
-                            if out.rename.is_some() {
-                                return Err(Error::new(span, "duplicate `rename` attribute"));
-                            }
+        for_each_parquet_arg(attrs, |input: ParseStream<'_>| {
+            let key: Ident = input.parse()?;
+            let span = key.span();
+            match key.to_string().as_str() {
+                "rename" => parse_once(
+                    &mut out.rename,
+                    span,
+                    "duplicate `rename` attribute",
+                    || {
+                        let _: Token![=] = input.parse()?;
+                        Ok(input.parse::<LitStr>()?.value())
+                    },
+                )?,
+                "field_id" => {
+                    parse_once(
+                        &mut out.field_id,
+                        span,
+                        "duplicate `field_id` attribute",
+                        || {
                             let _: Token![=] = input.parse()?;
-                            let lit: LitStr = input.parse()?;
-                            out.rename = Some(lit.value());
+                            input.parse::<LitInt>()?.base10_parse()
+                        },
+                    )?;
+                }
+                "default" => {
+                    if out.default.is_some() {
+                        return Err(Error::new(span, "duplicate `default` attribute"));
+                    }
+                    if input.peek(Token![=]) {
+                        let _: Token![=] = input.parse()?;
+                        let expr = if input.peek(LitStr) {
+                            input.parse::<LitStr>()?.parse::<Expr>()?
+                        } else {
+                            input.parse::<Expr>()?
+                        };
+                        out.default = DefaultSpec::Expr(expr);
+                    } else {
+                        out.default = DefaultSpec::Trait;
+                    }
+                }
+                "skip" => {
+                    if out.skip {
+                        return Err(Error::new(span, "duplicate `skip` attribute"));
+                    }
+                    out.skip = true;
+                    skip_span = Some(span);
+                }
+                "date" => set_once(&mut out.logical, LogicalAttr::Date, span, DUP_LOGICAL)?,
+                "time_ms" => set_once(&mut out.logical, LogicalAttr::TimeMs, span, DUP_LOGICAL)?,
+                "time_us" => set_once(&mut out.logical, LogicalAttr::TimeUs, span, DUP_LOGICAL)?,
+                "time_ns" => set_once(&mut out.logical, LogicalAttr::TimeNs, span, DUP_LOGICAL)?,
+                "timestamp_ms" => {
+                    set_once(
+                        &mut out.logical,
+                        LogicalAttr::TimestampMs,
+                        span,
+                        DUP_LOGICAL,
+                    )?;
+                }
+                "timestamp_us" => {
+                    set_once(
+                        &mut out.logical,
+                        LogicalAttr::TimestampUs,
+                        span,
+                        DUP_LOGICAL,
+                    )?;
+                }
+                "timestamp_ns" => {
+                    set_once(
+                        &mut out.logical,
+                        LogicalAttr::TimestampNs,
+                        span,
+                        DUP_LOGICAL,
+                    )?;
+                }
+                "float16" => set_once(&mut out.logical, LogicalAttr::Float16, span, DUP_LOGICAL)?,
+                "uuid" => set_once(&mut out.logical, LogicalAttr::Uuid, span, DUP_LOGICAL)?,
+                "decimal" => parse_once(&mut out.logical, span, DUP_LOGICAL, || {
+                    let content;
+                    parenthesized!(content in input);
+                    let p_lit: LitInt = content.parse()?;
+                    let _: Token![,] = content.parse()?;
+                    let s_lit: LitInt = content.parse()?;
+                    if content.peek(Token![,]) {
+                        let _: Token![,] = content.parse()?;
+                    }
+                    if !content.is_empty() {
+                        return Err(content.error("expected `decimal(precision, scale)`"));
+                    }
+                    let precision: u8 = p_lit.base10_parse()?;
+                    let scale: i8 = s_lit.base10_parse()?;
+                    if precision == 0 || precision > 38 {
+                        return Err(Error::new(
+                            p_lit.span(),
+                            "decimal precision must be in 1..=38",
+                        ));
+                    }
+                    if scale < 0 || (scale as u8) > precision {
+                        return Err(Error::new(
+                            s_lit.span(),
+                            format!("decimal scale must be in 0..={precision}"),
+                        ));
+                    }
+                    Ok(LogicalAttr::Decimal { precision, scale })
+                })?,
+                "tz" => {
+                    parse_once(&mut out.tz, span, "duplicate `tz` attribute", || {
+                        let _: Token![=] = input.parse()?;
+                        let lit: LitStr = input.parse()?;
+                        if lit.value().is_empty() {
+                            return Err(Error::new(
+                                lit.span(),
+                                "`tz` must not be empty; omit `tz` for a timezone-naive timestamp",
+                            ));
                         }
-                        "field_id" => {
-                            if out.field_id.is_some() {
-                                return Err(Error::new(span, "duplicate `field_id` attribute"));
-                            }
-                            let _: Token![=] = input.parse()?;
-                            let lit: LitInt = input.parse()?;
-                            out.field_id = Some(lit.base10_parse()?);
-                        }
-                        "default" => {
-                            if out.default.is_some() {
-                                return Err(Error::new(span, "duplicate `default` attribute"));
-                            }
-                            if input.peek(Token![=]) {
-                                let _: Token![=] = input.parse()?;
-                                let expr = if input.peek(LitStr) {
-                                    let lit: LitStr = input.parse()?;
-                                    lit.parse::<Expr>()?
-                                } else {
-                                    input.parse::<Expr>()?
-                                };
-                                out.default = DefaultSpec::Expr(expr);
-                            } else {
-                                out.default = DefaultSpec::Trait;
-                            }
-                        }
-                        "skip" => {
-                            if out.skip {
-                                return Err(Error::new(span, "duplicate `skip` attribute"));
-                            }
-                            out.skip = true;
-                            skip_span = Some(span);
-                        }
-                        "date" => set_logical(&mut out.logical, LogicalAttr::Date, span)?,
-                        "time_ms" => set_logical(&mut out.logical, LogicalAttr::TimeMs, span)?,
-                        "time_us" => set_logical(&mut out.logical, LogicalAttr::TimeUs, span)?,
-                        "time_ns" => set_logical(&mut out.logical, LogicalAttr::TimeNs, span)?,
-                        "timestamp_ms" => {
-                            set_logical(&mut out.logical, LogicalAttr::TimestampMs, span)?;
-                        }
-                        "timestamp_us" => {
-                            set_logical(&mut out.logical, LogicalAttr::TimestampUs, span)?;
-                        }
-                        "timestamp_ns" => {
-                            set_logical(&mut out.logical, LogicalAttr::TimestampNs, span)?;
-                        }
-                        "float16" => set_logical(&mut out.logical, LogicalAttr::Float16, span)?,
-                        "uuid" => set_logical(&mut out.logical, LogicalAttr::Uuid, span)?,
-                        "decimal" => {
-                            let content;
-                            parenthesized!(content in input);
-                            let p_lit: LitInt = content.parse()?;
-                            let _: Token![,] = content.parse()?;
-                            let s_lit: LitInt = content.parse()?;
-                            if content.peek(Token![,]) {
-                                let _: Token![,] = content.parse()?;
-                            }
-                            if !content.is_empty() {
-                                return Err(content.error("expected `decimal(precision, scale)`"));
-                            }
-                            let precision: u8 = p_lit.base10_parse()?;
-                            let scale: i8 = s_lit.base10_parse()?;
-                            if precision == 0 || precision > 38 {
-                                return Err(Error::new(
-                                    p_lit.span(),
-                                    "decimal precision must be in 1..=38",
-                                ));
-                            }
-                            if scale < 0 || (scale as u8) > precision {
-                                return Err(Error::new(
-                                    s_lit.span(),
-                                    format!("decimal scale must be in 0..={precision}"),
-                                ));
-                            }
-                            set_logical(
-                                &mut out.logical,
-                                LogicalAttr::Decimal { precision, scale },
-                                span,
-                            )?;
-                        }
-                        "tz" => {
-                            if out.tz.is_some() {
-                                return Err(Error::new(span, "duplicate `tz` attribute"));
-                            }
-                            let _: Token![=] = input.parse()?;
-                            let lit: LitStr = input.parse()?;
-                            if lit.value().is_empty() {
-                                return Err(Error::new(
-                                    lit.span(),
-                                    "`tz` must not be empty; omit `tz` for a timezone-naive timestamp",
-                                ));
-                            }
-                            out.tz = Some(lit.value());
-                            tz_span = Some(span);
-                        }
-                        "uncompressed" => {
-                            set_compression(
-                                &mut out.compression,
-                                CompressionAttr::Uncompressed,
-                                span,
-                            )?;
-                        }
-                        "snappy" => {
-                            set_compression(&mut out.compression, CompressionAttr::Snappy, span)?;
-                        }
-                        "lz4" => {
-                            set_compression(&mut out.compression, CompressionAttr::Lz4, span)?;
-                        }
-                        "lz4_raw" => {
-                            set_compression(&mut out.compression, CompressionAttr::Lz4Raw, span)?;
-                        }
-                        "zstd" => {
-                            let level = if input.peek(Token![=]) {
-                                let _: Token![=] = input.parse()?;
-                                let lit: LitInt = input.parse()?;
-                                let level: i32 = lit.base10_parse()?;
-                                if !(-131_072..=22).contains(&level) {
-                                    return Err(Error::new(
-                                        lit.span(),
-                                        "zstd compression level must be in -131072..=22",
-                                    ));
-                                }
-                                Some(level)
-                            } else {
-                                None
-                            };
-                            set_compression(
-                                &mut out.compression,
-                                CompressionAttr::Zstd(level),
-                                span,
-                            )?;
-                        }
-                        "gzip" => {
-                            let level = if input.peek(Token![=]) {
-                                let _: Token![=] = input.parse()?;
-                                let lit: LitInt = input.parse()?;
-                                let level: u32 = lit.base10_parse()?;
-                                if level > 9 {
-                                    return Err(Error::new(
-                                        lit.span(),
-                                        "gzip compression level must be in 0..=9",
-                                    ));
-                                }
-                                Some(level)
-                            } else {
-                                None
-                            };
-                            set_compression(
-                                &mut out.compression,
-                                CompressionAttr::Gzip(level),
-                                span,
-                            )?;
-                        }
-                        "brotli" => {
-                            let level = if input.peek(Token![=]) {
-                                let _: Token![=] = input.parse()?;
-                                let lit: LitInt = input.parse()?;
-                                let level: u32 = lit.base10_parse()?;
-                                if level > 11 {
-                                    return Err(Error::new(
-                                        lit.span(),
-                                        "brotli compression level must be in 0..=11",
-                                    ));
-                                }
-                                Some(level)
-                            } else {
-                                None
-                            };
-                            set_compression(
-                                &mut out.compression,
-                                CompressionAttr::Brotli(level),
-                                span,
-                            )?;
-                        }
-                        "plain" => set_encoding(&mut out.encoding, EncodingAttr::Plain, span)?,
-                        "rle" => set_encoding(&mut out.encoding, EncodingAttr::Rle, span)?,
-                        "delta" => {
-                            set_encoding(&mut out.encoding, EncodingAttr::DeltaBinaryPacked, span)?;
-                        }
-                        "delta_length" => {
-                            set_encoding(
-                                &mut out.encoding,
-                                EncodingAttr::DeltaLengthByteArray,
-                                span,
-                            )?;
-                        }
-                        "delta_byte_array" => {
-                            set_encoding(&mut out.encoding, EncodingAttr::DeltaByteArray, span)?;
-                        }
-                        "byte_stream_split" => {
-                            set_encoding(&mut out.encoding, EncodingAttr::ByteStreamSplit, span)?;
-                        }
-                        "dict" => {
-                            if out.dictionary.is_some() {
-                                return Err(Error::new(
-                                    span,
-                                    "conflicting or duplicate `dict`/`no_dict` attribute",
-                                ));
-                            }
-                            out.dictionary = Some(true);
-                        }
-                        "no_dict" => {
-                            if out.dictionary.is_some() {
-                                return Err(Error::new(
-                                    span,
-                                    "conflicting or duplicate `dict`/`no_dict` attribute",
-                                ));
-                            }
-                            out.dictionary = Some(false);
-                        }
-                        "bloom" => {
-                            if out.bloom.is_some() {
-                                return Err(Error::new(span, "duplicate `bloom` attribute"));
-                            }
-                            let mut bloom = BloomAttr::default();
-                            if input.peek(syn::token::Paren) {
-                                let content;
-                                parenthesized!(content in input);
-                                while !content.is_empty() {
-                                    let bkey: Ident = content.parse()?;
-                                    let _: Token![=] = content.parse()?;
-                                    match bkey.to_string().as_str() {
-                                        "fpp" => {
-                                            if bloom.fpp.is_some() {
-                                                return Err(Error::new(
-                                                    bkey.span(),
-                                                    "duplicate `fpp` in `bloom(...)`",
-                                                ));
-                                            }
-                                            let lit: LitFloat = content.parse()?;
-                                            let fpp: f64 = lit.base10_parse()?;
-                                            if !(fpp > 0.0 && fpp < 1.0 && fpp.is_finite()) {
-                                                return Err(Error::new(
-                                                    lit.span(),
-                                                    "bloom `fpp` must satisfy 0.0 < fpp < 1.0",
-                                                ));
-                                            }
-                                            bloom.fpp = Some(fpp);
-                                        }
-                                        "ndv" => {
-                                            if bloom.ndv.is_some() {
-                                                return Err(Error::new(
-                                                    bkey.span(),
-                                                    "duplicate `ndv` in `bloom(...)`",
-                                                ));
-                                            }
-                                            let lit: LitInt = content.parse()?;
-                                            let ndv: u64 = lit.base10_parse()?;
-                                            if ndv == 0 {
-                                                return Err(Error::new(
-                                                    lit.span(),
-                                                    "bloom `ndv` must be at least 1",
-                                                ));
-                                            }
-                                            bloom.ndv = Some(ndv);
-                                        }
-                                        other => {
+                        Ok(lit.value())
+                    })?;
+                    tz_span = Some(span);
+                }
+                "uncompressed" => {
+                    set_once(
+                        &mut out.compression,
+                        CompressionAttr::Uncompressed,
+                        span,
+                        DUP_COMPRESSION,
+                    )?;
+                }
+                "snappy" => {
+                    set_once(
+                        &mut out.compression,
+                        CompressionAttr::Snappy,
+                        span,
+                        DUP_COMPRESSION,
+                    )?;
+                }
+                "lz4" => {
+                    set_once(
+                        &mut out.compression,
+                        CompressionAttr::Lz4,
+                        span,
+                        DUP_COMPRESSION,
+                    )?;
+                }
+                "lz4_raw" => {
+                    set_once(
+                        &mut out.compression,
+                        CompressionAttr::Lz4Raw,
+                        span,
+                        DUP_COMPRESSION,
+                    )?;
+                }
+                "zstd" => parse_once(&mut out.compression, span, DUP_COMPRESSION, || {
+                    Ok(CompressionAttr::Zstd(parse_opt_level(
+                        input,
+                        "zstd",
+                        -131_072..=22,
+                    )?))
+                })?,
+                "gzip" => parse_once(&mut out.compression, span, DUP_COMPRESSION, || {
+                    Ok(CompressionAttr::Gzip(parse_opt_level(
+                        input,
+                        "gzip",
+                        0..=9,
+                    )?))
+                })?,
+                "brotli" => parse_once(&mut out.compression, span, DUP_COMPRESSION, || {
+                    Ok(CompressionAttr::Brotli(parse_opt_level(
+                        input,
+                        "brotli",
+                        0..=11,
+                    )?))
+                })?,
+                "plain" => set_once(&mut out.encoding, EncodingAttr::Plain, span, DUP_ENCODING)?,
+                "rle" => set_once(&mut out.encoding, EncodingAttr::Rle, span, DUP_ENCODING)?,
+                "delta" => {
+                    set_once(
+                        &mut out.encoding,
+                        EncodingAttr::DeltaBinaryPacked,
+                        span,
+                        DUP_ENCODING,
+                    )?;
+                }
+                "delta_length" => {
+                    set_once(
+                        &mut out.encoding,
+                        EncodingAttr::DeltaLengthByteArray,
+                        span,
+                        DUP_ENCODING,
+                    )?;
+                }
+                "delta_byte_array" => {
+                    set_once(
+                        &mut out.encoding,
+                        EncodingAttr::DeltaByteArray,
+                        span,
+                        DUP_ENCODING,
+                    )?;
+                }
+                "byte_stream_split" => {
+                    set_once(
+                        &mut out.encoding,
+                        EncodingAttr::ByteStreamSplit,
+                        span,
+                        DUP_ENCODING,
+                    )?;
+                }
+                "dict" => set_once(&mut out.dictionary, true, span, DUP_DICT)?,
+                "no_dict" => set_once(&mut out.dictionary, false, span, DUP_DICT)?,
+                "bloom" => parse_once(&mut out.bloom, span, "duplicate `bloom` attribute", || {
+                    let mut bloom = BloomAttr::default();
+                    if input.peek(syn::token::Paren) {
+                        let content;
+                        parenthesized!(content in input);
+                        while !content.is_empty() {
+                            let bkey: Ident = content.parse()?;
+                            let _: Token![=] = content.parse()?;
+                            match bkey.to_string().as_str() {
+                                "fpp" => parse_once(
+                                    &mut bloom.fpp,
+                                    bkey.span(),
+                                    "duplicate `fpp` in `bloom(...)`",
+                                    || {
+                                        let lit: LitFloat = content.parse()?;
+                                        let fpp: f64 = lit.base10_parse()?;
+                                        if !(fpp > 0.0 && fpp < 1.0 && fpp.is_finite()) {
                                             return Err(Error::new(
-                                                bkey.span(),
-                                                format!(
-                                                    "unknown `bloom` option {other:?}; expected \
-                                                     `fpp` or `ndv`"
-                                                ),
+                                                lit.span(),
+                                                "bloom `fpp` must satisfy 0.0 < fpp < 1.0",
                                             ));
                                         }
-                                    }
-                                    if content.peek(Token![,]) {
-                                        let _: Token![,] = content.parse()?;
-                                    } else if !content.is_empty() {
-                                        return Err(content.error("expected `,` in `bloom(...)`"));
-                                    }
-                                }
-                            }
-                            out.bloom = Some(bloom);
-                        }
-                        "stats" => {
-                            if out.stats.is_some() {
-                                return Err(Error::new(span, "duplicate `stats` attribute"));
-                            }
-                            let _: Token![=] = input.parse()?;
-                            let lit: LitStr = input.parse()?;
-                            out.stats = Some(match lit.value().as_str() {
-                                "none" => StatsAttr::None,
-                                "chunk" => StatsAttr::Chunk,
-                                "page" => StatsAttr::Page,
+                                        Ok(fpp)
+                                    },
+                                )?,
+                                "ndv" => parse_once(
+                                    &mut bloom.ndv,
+                                    bkey.span(),
+                                    "duplicate `ndv` in `bloom(...)`",
+                                    || {
+                                        let lit: LitInt = content.parse()?;
+                                        let ndv: u64 = lit.base10_parse()?;
+                                        if ndv == 0 {
+                                            return Err(Error::new(
+                                                lit.span(),
+                                                "bloom `ndv` must be at least 1",
+                                            ));
+                                        }
+                                        Ok(ndv)
+                                    },
+                                )?,
                                 other => {
                                     return Err(Error::new(
-                                        lit.span(),
+                                        bkey.span(),
                                         format!(
-                                            "unknown stats level {other:?}; expected \"none\", \
-                                             \"chunk\", or \"page\""
+                                            "unknown `bloom` option {other:?}; expected \
+                                             `fpp` or `ndv`"
                                         ),
                                     ));
                                 }
-                            });
-                        }
-                        other => {
-                            return Err(Error::new(
-                                span,
-                                format!("unknown field attribute `parquet({other})`"),
-                            ));
+                            }
+                            if content.peek(Token![,]) {
+                                let _: Token![,] = content.parse()?;
+                            } else if !content.is_empty() {
+                                return Err(content.error("expected `,` in `bloom(...)`"));
+                            }
                         }
                     }
-                    if input.peek(Token![,]) {
-                        let _: Token![,] = input.parse()?;
-                    } else if !input.is_empty() {
-                        return Err(input.error("expected `,` between parquet attributes"));
+                    Ok(bloom)
+                })?,
+                "stats" => parse_once(&mut out.stats, span, "duplicate `stats` attribute", || {
+                    let _: Token![=] = input.parse()?;
+                    let lit: LitStr = input.parse()?;
+                    match lit.value().as_str() {
+                        "none" => Ok(StatsAttr::None),
+                        "chunk" => Ok(StatsAttr::Chunk),
+                        "page" => Ok(StatsAttr::Page),
+                        other => Err(Error::new(
+                            lit.span(),
+                            format!(
+                                "unknown stats level {other:?}; expected \"none\", \
+                                 \"chunk\", or \"page\""
+                            ),
+                        )),
                     }
+                })?,
+                other => {
+                    return Err(Error::new(
+                        span,
+                        format!("unknown field attribute `parquet({other})`"),
+                    ));
                 }
-                Ok(())
-            })?;
-        }
+            }
+            Ok(())
+        })?;
 
         if let Some(span) = tz_span
             && !out.logical.as_ref().is_some_and(LogicalAttr::is_timestamp)
@@ -802,41 +741,81 @@ impl FieldAttrs {
     }
 }
 
-fn set_logical(slot: &mut Option<LogicalAttr>, value: LogicalAttr, span: Span) -> Result<()> {
+const DUP_LOGICAL: &str = "conflicting or duplicate logical type attribute";
+const DUP_COMPRESSION: &str = "conflicting or duplicate compression attribute";
+const DUP_ENCODING: &str = "conflicting or duplicate encoding attribute";
+const DUP_DICT: &str = "conflicting or duplicate `dict`/`no_dict` attribute";
+
+fn for_each_parquet_arg(
+    attrs: &[Attribute],
+    mut parse_one: impl FnMut(ParseStream<'_>) -> Result<()>,
+) -> Result<()> {
+    for attr in attrs {
+        if !attr.path().is_ident("parquet") {
+            continue;
+        }
+        attr.parse_args_with(|input: ParseStream<'_>| {
+            while !input.is_empty() {
+                parse_one(input)?;
+                if input.peek(Token![,]) {
+                    let _: Token![,] = input.parse()?;
+                } else if !input.is_empty() {
+                    return Err(input.error("expected `,` between parquet attributes"));
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, span: Span, message: &str) -> Result<()> {
     if slot.is_some() {
-        return Err(Error::new(
-            span,
-            "conflicting or duplicate logical type attribute",
-        ));
+        return Err(Error::new(span, message));
     }
     *slot = Some(value);
     Ok(())
 }
 
-fn set_compression(
-    slot: &mut Option<CompressionAttr>,
-    value: CompressionAttr,
+fn parse_once<T>(
+    slot: &mut Option<T>,
     span: Span,
+    message: &str,
+    parse: impl FnOnce() -> Result<T>,
 ) -> Result<()> {
     if slot.is_some() {
-        return Err(Error::new(
-            span,
-            "conflicting or duplicate compression attribute",
-        ));
+        return Err(Error::new(span, message));
     }
-    *slot = Some(value);
+    *slot = Some(parse()?);
     Ok(())
 }
 
-fn set_encoding(slot: &mut Option<EncodingAttr>, value: EncodingAttr, span: Span) -> Result<()> {
-    if slot.is_some() {
+fn parse_opt_level<T>(
+    input: ParseStream<'_>,
+    codec: &str,
+    range: std::ops::RangeInclusive<T>,
+) -> Result<Option<T>>
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display,
+    T::Err: std::fmt::Display,
+{
+    if !input.peek(Token![=]) {
+        return Ok(None);
+    }
+    let _: Token![=] = input.parse()?;
+    let lit: LitInt = input.parse()?;
+    let level: T = lit.base10_parse()?;
+    if !range.contains(&level) {
         return Err(Error::new(
-            span,
-            "conflicting or duplicate encoding attribute",
+            lit.span(),
+            format!(
+                "{codec} compression level must be in {}..={}",
+                range.start(),
+                range.end()
+            ),
         ));
     }
-    *slot = Some(value);
-    Ok(())
+    Ok(Some(level))
 }
 
 /// Checks if a [`syn::GenericParam`] list exceeds the single-lifetime bound

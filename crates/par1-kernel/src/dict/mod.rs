@@ -22,7 +22,8 @@ pub mod keys;
 
 pub use bytes::ByteDictionary;
 pub use filter::{
-    DictKeyPred, match_bitpacked_keys, match_keys_bitset64, match_keys_bitset64_words,
+    DictKeyPred, match_bitpacked_keys, match_bitpacked_keys_selected, match_keys_bitset64,
+    match_keys_bitset64_words,
 };
 pub use fixed::{Bits, FixedDictionary, FixedValue};
 

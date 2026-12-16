@@ -6,11 +6,17 @@ use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field};
 use par1_format::errors::Result;
 use par1_writer::levels::Levels;
-use par1_writer::{WriteLeaf, shred_column};
+use par1_writer::{WriteLeaf, shred_column_deferred};
 
 use super::input::{ArrayInput, check_no_encoded_nested, incompatible, types_compatible};
 use crate::arrow_to_ir::write_field_from_arrow;
 use crate::schema::depth::check_depth;
+
+#[derive(Debug, Clone)]
+pub(super) enum LeafState {
+    Ready(WriteLeaf),
+    Error { message: String, rows: usize },
+}
 
 /// Prepared input for one Parquet leaf column shredded from an Arrow array.
 ///
@@ -18,7 +24,7 @@ use crate::schema::depth::check_depth;
 /// any nested definition/repetition [`Levels`].
 #[derive(Debug, Clone)]
 pub struct LeafColumn {
-    pub(super) inner: WriteLeaf,
+    pub(super) state: LeafState,
     data_type: DataType,
 }
 
@@ -45,14 +51,21 @@ impl LeafColumn {
         check_no_encoded_nested(array.data_type())?;
         let ir_field = write_field_from_arrow(field)?;
         let data = array.to_data();
-        let leaves = shred_column(&ir_field, ArrayInput::new(&data), true)?;
+        let rows = data.len();
+        let leaves = shred_column_deferred(&ir_field, ArrayInput::new(&data))?;
         let mut arrow_types = Vec::with_capacity(leaves.len());
         collect_leaf_types(array.data_type(), &mut arrow_types);
         debug_assert_eq!(leaves.len(), arrow_types.len());
         Ok(leaves
             .into_iter()
             .zip(arrow_types)
-            .map(|(inner, data_type)| Self { inner, data_type })
+            .map(|(leaf, data_type)| {
+                let state = match leaf {
+                    Ok(inner) => LeafState::Ready(inner),
+                    Err(message) => LeafState::Error { message, rows },
+                };
+                Self { state, data_type }
+            })
             .collect())
     }
 
@@ -60,28 +73,37 @@ impl LeafColumn {
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.len()
+        match &self.state {
+            LeafState::Ready(inner) => inner.len(),
+            LeafState::Error { rows, .. } => *rows,
+        }
     }
 
     /// Returns `true` if this leaf has no rows.
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.len() == 0
     }
 
     /// Definition and repetition levels for a nested leaf, or `None` when flat.
     #[inline]
     #[must_use]
     pub fn levels(&self) -> Option<&Arc<Levels>> {
-        self.inner.levels()
+        match &self.state {
+            LeafState::Ready(inner) => inner.levels(),
+            LeafState::Error { .. } => None,
+        }
     }
 
     /// Deferred validation error recorded while shredding a nested column, if any.
     #[inline]
     #[must_use]
     pub fn error(&self) -> Option<&str> {
-        self.inner.error()
+        match &self.state {
+            LeafState::Ready(_) => None,
+            LeafState::Error { message, .. } => Some(message.as_str()),
+        }
     }
 
     /// The original Arrow data type of the leaf array before normalization.

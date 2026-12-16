@@ -5,31 +5,11 @@ use arrow_data::ArrayData;
 use arrow_schema::{self as arrow, DataType, Field};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
-use par1_ir::buffer::{BufOwner, RawBuf};
+use par1_ir::buffer::RawBuf;
 use par1_ir::schema::IrType;
 use par1_writer::{ColumnInput, InputKind, RunEndWidth};
 
 use crate::arrow_to_ir::write_type_from_arrow;
-
-struct ArrowBufferOwner(Buffer);
-
-// SAFETY: `arrow_buffer::Buffer` stores a reference-counted immutable heap
-// allocation whose pointer and length stay unchanged across moves and calls.
-unsafe impl BufOwner for ArrowBufferOwner {
-    fn bytes(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-
-    fn allocation_offset(&self) -> usize {
-        self.0.ptr_offset()
-    }
-
-    fn allocation_size(&self) -> usize {
-        self.0
-            .capacity()
-            .max(self.0.ptr_offset().saturating_add(self.0.len()))
-    }
-}
 
 /// Borrowed zero-allocation [`ColumnInput`] viewing an Arrow [`ArrayData`].
 ///
@@ -94,10 +74,6 @@ impl<'a> ColumnInput for ArrayInput<'a> {
                 .and_then(|child| crate::mask(child.nulls())),
             _ => None,
         }
-    }
-
-    fn has_list_view(&self) -> bool {
-        arrow_has_list_view(self.0.data_type())
     }
 
     fn leaf_type(&self) -> Result<IrType> {
@@ -268,7 +244,7 @@ impl<'a> ColumnInput for ArrayInput<'a> {
         if buf.is_empty() {
             return RawBuf::empty();
         }
-        RawBuf::from_typed_owner(ArrowBufferOwner(buf.clone()))
+        RawBuf::from_typed_owner(crate::ArrowBufferOwner(buf.clone()))
     }
 }
 
@@ -339,22 +315,6 @@ pub(crate) fn check_no_encoded_nested(root: &DataType) -> Result<()> {
     Ok(())
 }
 
-fn arrow_has_list_view(root: &DataType) -> bool {
-    let mut stack = vec![root];
-    while let Some(ty) = stack.pop() {
-        match ty {
-            DataType::ListView(_) | DataType::LargeListView(_) => return true,
-            DataType::Struct(fields) => stack.extend(fields.iter().map(|f| f.data_type())),
-            DataType::List(f)
-            | DataType::LargeList(f)
-            | DataType::FixedSizeList(f, _)
-            | DataType::Map(f, _) => stack.push(f.data_type()),
-            _ => {}
-        }
-    }
-    false
-}
-
 fn layout_error() -> ParquetError {
     ParquetError::invalid_input("Inconsistent Arrow buffer layout")
 }
@@ -384,7 +344,7 @@ mod tests {
         let field =
             crate::arrow_to_ir::write_field_from_arrow(&Field::new("s", DataType::Utf8View, false))
                 .unwrap();
-        let leaves = shred_column(&field, ArrayInput::new(&data), false).unwrap();
+        let leaves = shred_column(&field, ArrayInput::new(&data)).unwrap();
         drop((data, array, sliced));
         let LeafPayload::Flat(FlatLeafValues::ByteView { views, buffers }) = leaves[0].payload()
         else {

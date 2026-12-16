@@ -19,17 +19,17 @@ use par1_ir::buffer::RawBuf;
 use par1_ir::column::{Int256 as IrInt256, Scalar};
 use par1_ir::schema::{IrType, TimeUnit};
 
-use super::Segment;
-use super::bloom::{ChunkHashes, ChunkSummary};
+use super::bloom::ChunkHashes;
 use super::dict_input::{Cached, KeyedLeafView, Remap, keyed_state, keyed_values};
 use super::dictionary::{AbandonPolicy, Dictionary};
-use super::encoding::{PageCut, delta_layout, fallback_encoding};
+use super::encoding::{delta_layout, fallback_encoding};
+use super::fixed::{FallbackEncoding, FixedCodec, FixedColumnEncoder, PageObserver};
+use super::input::Borrowed;
 #[cfg(target_endian = "little")]
 use super::input::borrow_raw;
-use super::input::{Borrowed, validity};
 use super::values::{
-    AppendFn, Decision, PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows,
-    valid_values,
+    AppendFn, PageStats, ValueEncoder, mark_seen_keys, min_max_encoding, page_row_limit,
+    plain_page_rows,
 };
 use crate::column::{known_mask_window, mask_window};
 use crate::leaf::{FlatValuesView, LeafColumnData};
@@ -39,7 +39,7 @@ use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
 use par1_kernel::delta::{DeltaBitPackEncoder, DeltaInt};
 use par1_kernel::dict::{FixedDictionary, FixedValue};
 use par1_kernel::plain::{self, PlainValue};
-use par1_kernel::validity::{compact_copy_width, prefix_with_values, valid_runs};
+use par1_kernel::validity::{compact_mask_copy_into, valid_runs};
 
 /// Probe length, in buckets, that signals colliding input, abandoning the
 /// dictionary. The table picks new hash multipliers first.
@@ -171,68 +171,35 @@ impl PhysicalValue for i64 {
     }
 }
 
-/// The encoding of the pages that do not use the dictionary.
-#[derive(Debug)]
-pub(crate) enum Fallback<D: DeltaInt> {
-    Plain,
-    Split(ByteStreamSplitEncoder),
-    /// Encoded as the rows are taken, the blocks to `blocks`, so that pages
-    /// end where the running size estimate reaches the page size limit.
-    Delta {
-        encoder: Box<DeltaBitPackEncoder<D>>,
-        blocks: Vec<u8>,
-        cut: PageCut,
-    },
+type Fallback<D> = FallbackEncoding<DeltaBitPackEncoder<D>>;
+
+fn fallback_supported(is_float: bool, descr: &ColumnDescriptor, props: &WriteOptions) -> bool {
+    match fallback_encoding(descr, props) {
+        Encoding::PLAIN | Encoding::BYTE_STREAM_SPLIT => true,
+        Encoding::DELTA_BINARY_PACKED => !is_float,
+        _ => false,
+    }
 }
 
-impl<D: DeltaInt> Fallback<D> {
-    /// The fallback of the column `descr`, or `None` for an encoding this
-    /// writer cannot write it in.
-    fn try_new(
-        width: usize,
-        is_float: bool,
-        descr: &ColumnDescriptor,
-        props: &WriteOptions,
-    ) -> Option<Self> {
-        Some(match fallback_encoding(descr, props) {
-            Encoding::PLAIN => Self::Plain,
-            Encoding::BYTE_STREAM_SPLIT => {
-                Self::Split(ByteStreamSplitEncoder::try_new(width).ok()?)
-            }
-            Encoding::DELTA_BINARY_PACKED if !is_float => {
-                let mut encoder = DeltaBitPackEncoder::new(delta_layout::<D>(descr, props));
-                encoder.begin_open();
-                Self::Delta {
-                    encoder: Box::new(encoder),
-                    blocks: Vec::new(),
-                    cut: PageCut::new(props.column_data_page_bytes(descr.path())),
-                }
-            }
-            _ => return None,
-        })
-    }
-
-    fn encoding(&self) -> Encoding {
-        match self {
-            Self::Plain => Encoding::PLAIN,
-            Self::Split(_) => Encoding::BYTE_STREAM_SPLIT,
-            Self::Delta { .. } => Encoding::DELTA_BINARY_PACKED,
+/// The fallback of the column `descr`, or `None` for an encoding this
+/// writer cannot write it in.
+fn new_fallback<D: DeltaInt>(
+    width: usize,
+    is_float: bool,
+    descr: &ColumnDescriptor,
+    props: &WriteOptions,
+) -> Option<Fallback<D>> {
+    Some(match fallback_encoding(descr, props) {
+        Encoding::PLAIN => Fallback::Plain,
+        Encoding::BYTE_STREAM_SPLIT => {
+            Fallback::Split(ByteStreamSplitEncoder::try_new(width).ok()?)
         }
-    }
-
-    /// Drops the open page.
-    fn clear(&mut self) {
-        if let Self::Delta {
-            encoder,
-            blocks,
-            cut,
-        } = self
-        {
-            encoder.begin_open();
-            blocks.clear();
-            cut.reset();
-        }
-    }
+        Encoding::DELTA_BINARY_PACKED if !is_float => Fallback::new_delta(
+            DeltaBitPackEncoder::new(delta_layout::<D>(descr, props)),
+            props.column_data_page_bytes(descr.path()),
+        ),
+        _ => return None,
+    })
 }
 
 /// The entries of a dictionary array, as
@@ -292,55 +259,191 @@ impl<P: PhysicalValue> Keyed<P> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Config {
+/// Encoder of a fixed-width physical type stored as `P`, reading one input type.
+#[cfg(test)]
+type PrimitiveEncoder<P> = FixedColumnEncoder<PrimitiveCodec<P>>;
+
+struct PrimitiveObserver<P: PhysicalValue> {
     unsigned: bool,
     is_float: bool,
-    /// Rows per page in the fallback encoding, from the row count limit and,
-    /// for encodings of known size, the byte limit.
-    fallback_rows: usize,
     statistics: StatisticsLevel,
     header_statistics: bool,
-}
-
-/// Encoder of a fixed-width physical type stored as `P`, reading one input type.
-pub(crate) struct PrimitiveEncoder<P: PhysicalValue> {
-    kernels: Kernels<P>,
-    config: Config,
-    dict: Dictionary<FixedDictionary<P::Bits>>,
-    fallback: Fallback<P>,
-    /// For `DictionaryArray` input, made on its first array.
-    keyed: Option<Box<Keyed<P>>>,
-    /// Gathered or converted values of one step, or of one segment of a
-    /// `BYTE_STREAM_SPLIT` page.
-    scratch: Vec<P>,
-    /// Min, max and NaN count of the open page, if dictionary-encoded or
-    /// `DELTA_BINARY_PACKED`.
     page: MinMax<P>,
     page_nans: u64,
-    /// Whether the min and max of the open dictionary-encoded page's keys
-    /// are still to be merged into [`Self::page`], as for `DictionaryArray`
-    /// input of a type without NaNs.
+    /// Whether the open dictionary-encoded page's distinct key min/max still
+    /// need to be merged into `page` when the page closes.
     page_keyed: bool,
-    /// Which keys the open page refers to, while finding their min and max.
     seen: Vec<bool>,
+    scratch: Vec<P>,
     chunk: MinMax<P>,
     chunk_nans: Option<u64>,
-    hashes: Option<Box<ChunkHashes>>,
 }
 
-impl<P: PhysicalValue> std::fmt::Debug for PrimitiveEncoder<P> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PrimitiveEncoder")
-            .field("config", &self.config)
-            .field("dict", &self.dict)
-            .field("fallback", &self.fallback.encoding())
-            .finish_non_exhaustive()
+impl<P: PhysicalValue> PrimitiveObserver<P> {
+    fn new(unsigned: bool, is_float: bool, path: &ColumnPath, props: &WriteOptions) -> Self {
+        let statistics = props.column_statistics(path);
+        Self {
+            unsigned,
+            is_float,
+            statistics,
+            header_statistics: statistics == StatisticsLevel::Page
+                && props.column_page_header_statistics(path),
+            page: MinMax::default(),
+            page_nans: 0,
+            page_keyed: false,
+            seen: Vec::new(),
+            scratch: Vec::new(),
+            chunk: MinMax::default(),
+            chunk_nans: None,
+        }
+    }
+
+    fn record_min_max(&mut self, min: P, max: P, nans: u64) {
+        P::update_min_max(&mut self.page, min, max, self.unsigned, self.is_float);
+        self.page_nans += nans;
+    }
+
+    fn mark_keyed(&mut self) {
+        if self.statistics != StatisticsLevel::None {
+            self.page_keyed = true;
+        }
     }
 }
 
-impl<P: PhysicalValue> PrimitiveEncoder<P> {
-    fn new(
+impl<P: PhysicalValue> PageObserver for PrimitiveObserver<P> {
+    type Values = [P];
+    type Interner = FixedDictionary<P::Bits>;
+
+    fn header_value_len(&self) -> Option<usize> {
+        self.header_statistics.then_some(P::WIDTH)
+    }
+
+    fn index_order(&self) -> IndexOrder {
+        P::index_order(self.unsigned, self.is_float)
+    }
+
+    fn is_float(&self) -> bool {
+        self.is_float
+    }
+
+    fn observe_plain_bytes(&mut self, bytes: &[u8]) {
+        if self.statistics != StatisticsLevel::None
+            && let Some((min, max, nans)) = P::min_max_mode(bytes, self.unsigned, self.is_float)
+        {
+            self.record_min_max(min, max, nans);
+        }
+    }
+
+    fn observe_values(&mut self, values: &[P]) {
+        if self.statistics != StatisticsLevel::None
+            && let Some((min, max, nans)) =
+                P::min_max_values_mode(values, self.unsigned, self.is_float)
+        {
+            self.record_min_max(min, max, nans);
+        }
+    }
+
+    fn finish_dict_page(&mut self, dict: &Dictionary<Self::Interner>) {
+        if !std::mem::take(&mut self.page_keyed) {
+            return;
+        }
+
+        let keys = dict.keys.as_slice();
+        let distinct = dict.values.len();
+        let page = dict.values.page_bytes();
+        let value = |k: u32| {
+            let at = k as usize * P::WIDTH;
+            P::from_le(&page[at..at + P::WIDTH])
+        };
+
+        self.scratch.clear();
+        if 2 * distinct < keys.len() {
+            // One store per value, after which each distinct key is read once.
+            let seen = mark_seen_keys(&mut self.seen, distinct, keys);
+            let referred = (0..distinct as u32).filter(|&k| seen[k as usize]);
+            self.scratch.extend(referred.map(value));
+        } else {
+            self.scratch.extend(keys.iter().map(|&k| value(k)));
+        }
+
+        if let Some((min, max, _)) = P::min_max_values(&self.scratch, self.unsigned) {
+            self.page.update(min, max, self.unsigned);
+        }
+    }
+
+    fn take_page_stats(&mut self, null_count: u64) -> Option<PageStats> {
+        let page = std::mem::take(&mut self.page);
+        let nans = std::mem::take(&mut self.page_nans);
+        self.page_keyed = false;
+        if self.statistics == StatisticsLevel::None {
+            return None;
+        }
+        let (min, max) = page.min.zip(page.max)?;
+        P::update_min_max(&mut self.chunk, min, max, self.unsigned, self.is_float);
+        let nan_count = self.is_float.then_some(nans);
+        if let Some(n) = nan_count {
+            *self.chunk_nans.get_or_insert(0) += n;
+        }
+        let header = self.header_statistics.then(|| {
+            Statistics::new(
+                Some(min.to_stat(self.is_float)),
+                Some(max.to_stat(self.is_float)),
+            )
+            .with_null_count(Some(null_count))
+            .with_nan_count(nan_count)
+        });
+        Some(PageStats {
+            min: min.to_le_vec(),
+            max: max.to_le_vec(),
+            nan_count,
+            header,
+        })
+    }
+
+    fn clear_page(&mut self) {
+        self.page = MinMax::default();
+        self.page_nans = 0;
+        self.page_keyed = false;
+    }
+
+    fn take_chunk_statistics(
+        &mut self,
+        null_count: u64,
+        signed: bool,
+        distinct: Option<u64>,
+    ) -> Statistics {
+        let chunk = std::mem::take(&mut self.chunk);
+        let is_float = self.is_float;
+        let (min, max) = (
+            chunk.min.map(|v| v.to_stat(is_float)),
+            chunk.max.map(|v| v.to_stat(is_float)),
+        );
+        Statistics::new(min, max)
+            .with_distinct_count(distinct)
+            .with_null_count(Some(null_count))
+            .with_nan_count(self.chunk_nans.take())
+            .with_min_max_encoding(min_max_encoding(signed))
+    }
+
+    fn reset(&mut self) {
+        self.chunk = MinMax::default();
+        self.chunk_nans = None;
+        self.clear_page();
+    }
+}
+
+struct PrimitiveCodec<P: PhysicalValue> {
+    kernels: Kernels<P>,
+    unsigned: bool,
+    is_float: bool,
+    /// For dictionary input, allocated on its first batch.
+    keyed: Option<Box<Keyed<P>>>,
+    /// Gathered or converted values of one step or `BYTE_STREAM_SPLIT` segment.
+    scratch: Vec<P>,
+}
+
+impl<P: PhysicalValue> PrimitiveCodec<P> {
+    fn new_encoder(
         kernels: Kernels<P>,
         unsigned: bool,
         is_float: bool,
@@ -348,35 +451,21 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
         policy: AbandonPolicy,
         path: &ColumnPath,
         props: &WriteOptions,
-    ) -> Self {
-        let statistics = props.column_statistics(path);
+    ) -> FixedColumnEncoder<Self> {
         let fallback_rows = match fallback {
-            Fallback::Delta { .. } => page_row_limit(props, path),
+            Fallback::Delta(_) => page_row_limit(props, path),
             _ => plain_page_rows(props, path, 8 * P::WIDTH),
         };
-
-        Self {
+        let codec = Self {
             kernels,
-            config: Config {
-                unsigned,
-                is_float,
-                fallback_rows,
-                statistics,
-                header_statistics: statistics == StatisticsLevel::Page
-                    && props.column_page_header_statistics(path),
-            },
-            dict: Dictionary::new(FixedDictionary::new(), props, path, MAX_PROBE_LEN, policy),
-            fallback,
+            unsigned,
+            is_float,
             keyed: None,
             scratch: Vec::new(),
-            page: MinMax::default(),
-            page_nans: 0,
-            page_keyed: false,
-            seen: Vec::new(),
-            chunk: MinMax::default(),
-            chunk_nans: None,
-            hashes: None,
-        }
+        };
+        let dict = Dictionary::new(FixedDictionary::new(), props, path, MAX_PROBE_LEN, policy);
+        let observer = PrimitiveObserver::new(unsigned, is_float, path, props);
+        FixedColumnEncoder::new(codec, fallback_rows, dict, fallback, observer)
     }
 
     /// The valid physical values of the rows `offset..offset + len` of
@@ -399,26 +488,27 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
         }
     }
 
-    /// A dictionary step of `DictionaryArray` input: maps the keys of the
-    /// valid rows `offset..offset + rows` to Parquet keys.
-    fn keyed_step(&mut self, array: KeyedLeafView<'_>, offset: usize, rows: usize) -> Result<()> {
-        let unsigned = self.config.unsigned;
-        let is_float = self.config.is_float;
+    fn keyed_step(
+        &mut self,
+        dict: &mut Dictionary<FixedDictionary<P::Bits>>,
+        observer: &mut PrimitiveObserver<P>,
+        array: KeyedLeafView<'_>,
+        offset: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let unsigned = self.unsigned;
+        let is_float = self.is_float;
         let keyed = &mut **self.keyed.get_or_insert_with(Box::default);
         keyed.load(array, self.kernels.gather)?;
 
-        if self.config.statistics != StatisticsLevel::None {
-            if is_float {
-                // NaNs are counted per row
+        if is_float {
+            if observer.statistics != StatisticsLevel::None {
+                // NaNs are counted per row.
                 let physical = keyed.gather(array, offset, rows, &mut self.scratch)?;
-                if let Some((min, max, nans)) = P::min_max_values_mode(physical, false, true) {
-                    P::update_min_max(&mut self.page, min, max, false, true);
-                    self.page_nans += nans;
-                }
-            } else {
-                // The min and max of the page's distinct keys, once it is complete
-                self.page_keyed = true;
+                observer.observe_values(physical);
             }
+        } else {
+            observer.mark_keyed();
         }
 
         let Keyed {
@@ -427,239 +517,32 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
             pending,
             ..
         } = keyed;
-        let dict = &mut self.dict;
 
         remap.map(array, offset, rows, &mut dict.keys, |entries, out| {
             pending.clear();
             pending.extend(entries.iter().map(|&k| physical[k as usize]));
-            let range = match is_float {
-                true => None,
-                false => P::min_max_values(pending, unsigned).map(|(min, max, _)| (min, max)),
-            };
-
+            let range = (!is_float)
+                .then(|| P::min_max_values(pending, unsigned).map(|(min, max, _)| (min, max)))
+                .flatten();
             dict.values.intern(pending, range, out)
         })
     }
-
-    /// Merges the min and max of the values of the open dictionary-encoded
-    /// page's keys into the page's, if [`Self::page_keyed`].
-    fn merge_key_min_max(&mut self) {
-        if !std::mem::take(&mut self.page_keyed) {
-            return;
-        }
-
-        let keys = self.dict.keys.as_slice();
-        let distinct = self.dict.values.len();
-        let page = self.dict.values.page_bytes();
-        let value = |k: u32| {
-            let at = k as usize * P::WIDTH;
-            P::from_le(&page[at..at + P::WIDTH])
-        };
-
-        self.scratch.clear();
-
-        if 2 * distinct < keys.len() {
-            // One store per value, after which each distinct key is read once
-            self.seen.clear();
-            self.seen.resize(distinct, false);
-
-            for &k in keys {
-                self.seen[k as usize] = true;
-            }
-
-            let seen = self.seen.as_slice();
-            let referred = (0..distinct as u32).filter(|&k| seen[k as usize]);
-            self.scratch.extend(referred.map(value));
-        } else {
-            self.scratch.extend(keys.iter().map(|&k| value(k)));
-        }
-
-        let unsigned = self.config.unsigned;
-
-        if let Some((min, max, _)) = P::min_max_values(&self.scratch, unsigned) {
-            self.page.update(min, max, unsigned);
-        }
-    }
-
-    /// The min, max and NaN count of the open page, if it has values,
-    /// leaving them empty for the next page.
-    fn take_page_min_max(&mut self) -> Option<(P, P, u64)> {
-        let page = std::mem::take(&mut self.page);
-        let nans = std::mem::take(&mut self.page_nans);
-        page.min.zip(page.max).map(|(min, max)| (min, max, nans))
-    }
-
-    /// Merges a page's min, max and NaN count into the chunk statistics, and
-    /// returns the page statistics.
-    fn page_stats(&mut self, (min, max, nans): (P, P, u64), null_count: u64) -> PageStats {
-        let unsigned = self.config.unsigned;
-        let is_float = self.config.is_float;
-        P::update_min_max(&mut self.chunk, min, max, unsigned, is_float);
-        let nan_count = is_float.then_some(nans);
-
-        if let Some(n) = nan_count {
-            *self.chunk_nans.get_or_insert(0) += n;
-        }
-
-        let header = self.config.header_statistics.then(|| {
-            Statistics::new(Some(min.to_stat(is_float)), Some(max.to_stat(is_float)))
-                .with_null_count(Some(null_count))
-                .with_nan_count(nan_count)
-        });
-
-        PageStats {
-            min: min.to_le_vec(),
-            max: max.to_le_vec(),
-            nan_count,
-            header,
-        }
-    }
-
-    /// A step of a `DELTA_BINARY_PACKED` page: encodes the valid values of
-    /// the longest prefix of the rows that fits the next cut.
-    fn delta_step(
-        &mut self,
-        array: &LeafColumnData,
-        offset: usize,
-        rows: usize,
-        force: bool,
-    ) -> Result<Step> {
-        let Fallback::Delta {
-            encoder,
-            blocks,
-            cut,
-        } = &mut self.fallback
-        else {
-            unreachable!("not DELTA_BINARY_PACKED");
-        };
-
-        let cap = if force { usize::MAX } else { cut.step_values() };
-        let (rows, values) =
-            prefix_with_values(mask_window(validity(array), offset, rows)?, rows, cap);
-
-        if rows == 0 {
-            return Ok(Step::FlushPage);
-        }
-
-        let keyed = keyed_state(&mut self.keyed, array);
-        let has_nulls = values < rows;
-        let scratch = &mut self.scratch;
-        let physical =
-            Self::gather_rows(self.kernels, keyed, array, offset, rows, has_nulls, scratch)?;
-        debug_assert_eq!(physical.len(), values);
-
-        if self.config.statistics != StatisticsLevel::None
-            && let Some((min, max, nans)) = P::min_max_values(physical, self.config.unsigned)
-        {
-            self.page.update(min, max, self.config.unsigned);
-            self.page_nans += nans;
-        }
-
-        if let Some(hashes) = &mut self.hashes {
-            hashes.insert_plain(physical)?;
-        }
-
-        encoder.put(blocks, physical);
-
-        cut.took(values, encoder.estimated_len());
-
-        Ok(Step::Took { rows, values })
-    }
-
-    /// Encodes the open page's values in the fallback encoding to `out`,
-    /// returning their min, max and NaN count, if any.
-    fn encode_fallback(
-        &mut self,
-        segments: &[Segment],
-        out: &mut Vec<u8>,
-    ) -> Result<Option<(P, P, u64)>> {
-        let stats = self.config.statistics != StatisticsLevel::None;
-        let unsigned = self.config.unsigned;
-        let is_float = self.config.is_float;
-
-        match &mut self.fallback {
-            Fallback::Plain => {
-                let values_start = out.len();
-
-                for s in segments {
-                    let (array, values) = (s.array.as_ref(), s.len - s.nulls);
-
-                    match keyed_state(&mut self.keyed, array) {
-                        None => {
-                            (self.kernels.append)(array.as_flat()?, s.offset, s.len, values, out)?
-                        }
-                        keyed => {
-                            let (o, l) = (s.offset, s.len);
-                            let scratch = &mut self.scratch;
-                            let physical =
-                                Self::gather_rows(self.kernels, keyed, array, o, l, true, scratch)?;
-                            plain::encode(physical, None, out);
-                        }
-                    }
-                }
-
-                if let Some(hashes) = &mut self.hashes {
-                    hashes.insert_fixed(&out[values_start..], P::WIDTH)?;
-                }
-
-                Ok(stats
-                    .then(|| P::min_max_mode(&out[values_start..], unsigned, is_float))
-                    .flatten())
-            }
-            Fallback::Split(split) => {
-                let values = segments.iter().map(|s| s.len - s.nulls).sum::<usize>();
-                split.begin(out, values);
-
-                for s in segments {
-                    let (array, has_nulls) = (s.array.as_ref(), s.nulls > 0);
-                    let keyed = keyed_state(&mut self.keyed, array);
-                    let scratch = &mut self.scratch;
-                    let physical = Self::gather_rows(
-                        self.kernels,
-                        keyed,
-                        array,
-                        s.offset,
-                        s.len,
-                        has_nulls,
-                        scratch,
-                    )?;
-
-                    if stats
-                        && let Some((min, max, nans)) =
-                            P::min_max_values_mode(physical, unsigned, is_float)
-                    {
-                        P::update_min_max(&mut self.page, min, max, unsigned, is_float);
-                        self.page_nans += nans;
-                    }
-
-                    if let Some(hashes) = &mut self.hashes {
-                        hashes.insert_plain(physical)?;
-                    }
-
-                    split.put_values(out, physical)?;
-                }
-
-                split.finish()?;
-
-                Ok(self.take_page_min_max())
-            }
-            Fallback::Delta {
-                encoder,
-                blocks,
-                cut,
-            } => {
-                encoder.finish_open(blocks, out);
-                out.extend_from_slice(blocks);
-                blocks.clear();
-                cut.reset();
-                encoder.begin_open();
-                Ok(self.take_page_min_max())
-            }
-        }
-    }
 }
 
-impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
+impl<P: PhysicalValue> FixedCodec for PrimitiveCodec<P> {
+    type Values = [P];
+    type Interner = FixedDictionary<P::Bits>;
+    type Delta = DeltaBitPackEncoder<P>;
+    type Observer = PrimitiveObserver<P>;
+
+    fn debug_name(&self) -> &'static str {
+        "PrimitiveEncoder"
+    }
+
+    fn width(&self) -> usize {
+        P::WIDTH
+    }
+
     fn check_array(&mut self, array: &LeafColumnData) -> Result<()> {
         let array = match array.as_keyed() {
             None => array.as_flat()?,
@@ -668,56 +551,20 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         (self.kernels.append)(array, 0, 0, 0, &mut Vec::new())
     }
 
-    fn page_rows(&self) -> usize {
-        if self.dict.is_fallback() {
-            self.config.fallback_rows
-        } else {
-            self.dict.page_rows()
-        }
-    }
-
-    fn step(
+    fn dict_step(
         &mut self,
+        dict: &mut Dictionary<Self::Interner>,
+        observer: &mut Self::Observer,
         array: &LeafColumnData,
         offset: usize,
         rows: usize,
-        force: bool,
-    ) -> Result<Step> {
-        if self.dict.is_fallback() {
-            return match self.fallback {
-                Fallback::Delta { .. } => self.delta_step(array, offset, rows, force),
-                _ => Ok(Step::Took {
-                    rows,
-                    values: valid_values(validity(array), offset, rows),
-                }),
-            };
+        values: usize,
+    ) -> Result<()> {
+        if let Some(keyed) = array.as_keyed() {
+            return self.keyed_step(dict, observer, keyed, offset, rows);
         }
 
-        let limits = self.dict.limits(rows, force);
-        let mut by_bytes = limits.bytes / P::WIDTH;
-
-        if by_bytes == 0 && limits.force_first {
-            by_bytes = 1;
-        }
-
-        let (rows, values) = prefix_with_values(
-            mask_window(validity(array), offset, limits.rows)?,
-            limits.rows,
-            limits.values.min(by_bytes),
-        );
-
-        if rows == 0 {
-            return Ok(self.dict.blocked());
-        }
-
-        if let Some(dict) = array.as_keyed() {
-            self.keyed_step(dict, offset, rows)?;
-            self.dict.took(rows, values, values * P::WIDTH);
-            return Ok(Step::Took { rows, values });
-        }
-
-        let gather = self.kernels.gather;
-        let physical = gather(
+        let physical = (self.kernels.gather)(
             array.as_flat()?,
             offset,
             rows,
@@ -725,220 +572,103 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
             &mut self.scratch,
         )?;
         debug_assert_eq!(physical.len(), values);
-        let unsigned = self.config.unsigned;
-        let is_float = self.config.is_float;
 
-        if let Some((min, max, nans)) = P::min_max_values_mode(physical, unsigned, is_float) {
-            P::update_min_max(&mut self.page, min, max, unsigned, is_float);
-            self.page_nans += nans;
-            let range = (!is_float).then_some((min, max));
-            self.dict
-                .values
-                .intern(physical, range, &mut self.dict.keys)?;
+        if let Some((min, max, nans)) =
+            P::min_max_values_mode(physical, self.unsigned, self.is_float)
+        {
+            observer.record_min_max(min, max, nans);
+            let range = (!self.is_float).then_some((min, max));
+            dict.values.intern(physical, range, &mut dict.keys)?;
         }
-
-        self.dict.took(rows, values, values * P::WIDTH);
-
-        Ok(Step::Took { rows, values })
+        Ok(())
     }
 
-    fn plain_value_bits(&self) -> u64 {
-        match (self.dict.is_fallback(), &self.fallback) {
-            (true, Fallback::Plain | Fallback::Split(_)) => 8 * P::WIDTH as u64,
-            _ => 0,
-        }
-    }
-
-    fn check_due(&self) -> bool {
-        self.dict.check_due()
-    }
-
-    fn check(&mut self) -> Decision {
-        self.dict.check()
-    }
-
-    fn switch_to_fallback(&mut self) {
-        self.dict.switch_to_fallback();
-    }
-
-    fn discard_dictionary(&mut self) {
-        self.dict.discard();
-
-        if let Some(keyed) = &mut self.keyed {
-            keyed.remap.clear();
-        }
-
-        self.page = MinMax::default();
-        self.page_nans = 0;
-        self.page_keyed = false;
-    }
-
-    fn estimated_page_bytes(&self, values: usize) -> usize {
-        if !self.dict.is_fallback() {
-            return self.dict.keys_bound();
-        }
-
-        match &self.fallback {
-            Fallback::Delta { encoder, .. } => encoder.estimated_len(),
-            _ => values * P::WIDTH,
-        }
-    }
-
-    fn estimated_dictionary_bytes(&self) -> usize {
-        self.dict.page_len()
-    }
-
-    fn header_value_len(&self) -> Option<usize> {
-        self.config.header_statistics.then_some(P::WIDTH)
-    }
-
-    fn encode_page(
+    fn with_gathered_values<R>(
         &mut self,
-        segments: &[Segment],
-        null_count: usize,
+        array: &LeafColumnData,
+        offset: usize,
+        rows: usize,
+        values: usize,
+        f: impl FnOnce(&[P]) -> Result<R>,
+    ) -> Result<R> {
+        let keyed = keyed_state(&mut self.keyed, array);
+        let physical = Self::gather_rows(
+            self.kernels,
+            keyed,
+            array,
+            offset,
+            rows,
+            values < rows,
+            &mut self.scratch,
+        )?;
+        debug_assert_eq!(physical.len(), values);
+        f(physical)
+    }
+
+    fn append_plain_segment(
+        &mut self,
+        array: &LeafColumnData,
+        offset: usize,
+        rows: usize,
+        values: usize,
         out: &mut Vec<u8>,
-    ) -> Result<ValuesPage> {
-        let (min_max, encoding) = if self.dict.is_fallback() {
-            self.dict.fallback_page_written();
-            let min_max = self.encode_fallback(segments, out)?;
-            (min_max, self.fallback.encoding())
-        } else {
-            self.merge_key_min_max();
-            self.dict.encode_keys(out)?;
-            (self.take_page_min_max(), Encoding::RLE_DICTIONARY)
-        };
-
-        let stats = match self.config.statistics {
-            StatisticsLevel::None => None,
-            _ => min_max.map(|m| self.page_stats(m, null_count as u64)),
-        };
-
-        Ok(ValuesPage {
-            encoding,
-            stats,
-            unencoded_bytes: None,
-        })
-    }
-
-    fn borrow_page<'a>(
-        &mut self,
-        segments: &'a [Segment],
-        null_count: usize,
-    ) -> Result<Option<(Borrowed<'a>, ValuesPage)>> {
-        if !self.dict.is_fallback() || !matches!(self.fallback, Fallback::Plain) {
-            return Ok(None);
+    ) -> Result<()> {
+        match keyed_state(&mut self.keyed, array) {
+            None => (self.kernels.append)(array.as_flat()?, offset, rows, values, out),
+            keyed => {
+                let physical = Self::gather_rows(
+                    self.kernels,
+                    keyed,
+                    array,
+                    offset,
+                    rows,
+                    values < rows,
+                    &mut self.scratch,
+                )?;
+                plain::encode(physical, None, out);
+                Ok(())
+            }
         }
+    }
 
-        let Some(borrow) = self.kernels.borrow else {
-            return Ok(None);
-        };
-
-        let [s] = segments else {
-            return Ok(None);
-        };
-
-        if s.nulls > 0 || s.array.is_keyed() {
-            return Ok(None);
+    fn borrow_plain<'a>(
+        &self,
+        array: FlatValuesView<'a>,
+        offset: usize,
+        len: usize,
+    ) -> Result<Option<Borrowed<'a>>> {
+        match self.kernels.borrow {
+            Some(borrow) => borrow(array, offset, len),
+            None => Ok(None),
         }
-
-        let Some(bytes) = borrow(s.array.as_flat()?, s.offset, s.len)? else {
-            return Ok(None);
-        };
-        self.dict.fallback_page_written();
-
-        if let Some(hashes) = &mut self.hashes {
-            hashes.insert_fixed(bytes.bytes(), P::WIDTH)?;
-        }
-
-        let stats = match self.config.statistics {
-            StatisticsLevel::None => None,
-            _ => P::min_max_mode(bytes.bytes(), self.config.unsigned, self.config.is_float)
-                .map(|m| self.page_stats(m, null_count as u64)),
-        };
-
-        Ok(Some((
-            bytes,
-            ValuesPage {
-                encoding: Encoding::PLAIN,
-                stats,
-                unencoded_bytes: None,
-            },
-        )))
     }
 
-    fn dictionary_page(&self) -> Option<(&[u8], usize)> {
-        self.dict.dictionary_page()
+    fn put_split(
+        split: &mut ByteStreamSplitEncoder,
+        out: &mut Vec<u8>,
+        values: &[P],
+    ) -> Result<()> {
+        split.put_values(out, values)
     }
 
-    fn index_order(&self) -> IndexOrder {
-        P::index_order(self.config.unsigned, self.config.is_float)
+    fn put_delta(
+        _width: usize,
+        encoder: &mut DeltaBitPackEncoder<P>,
+        staged: &mut Vec<u8>,
+        values: &[P],
+    ) -> Result<()> {
+        encoder.put(staged, values);
+        Ok(())
     }
 
-    fn is_float(&self) -> bool {
-        self.config.is_float
+    fn hash_values(_width: usize, hashes: &mut ChunkHashes, values: &[P]) -> Result<()> {
+        hashes.insert_plain(values)
     }
 
-    fn take_chunk_statistics(
-        &mut self,
-        null_count: u64,
-        signed: bool,
-        distinct: Option<u64>,
-    ) -> Statistics {
-        let chunk = std::mem::take(&mut self.chunk);
-        let is_float = self.config.is_float;
-        let (min, max) = (
-            chunk.min.map(|v| v.to_stat(is_float)),
-            chunk.max.map(|v| v.to_stat(is_float)),
-        );
-        let encoding = if signed {
-            par1_format::statistics::MinMaxEncoding::CurrentAndDeprecated
-        } else {
-            par1_format::statistics::MinMaxEncoding::Current
-        };
-        Statistics::new(min, max)
-            .with_distinct_count(distinct)
-            .with_null_count(Some(null_count))
-            .with_nan_count(self.chunk_nans.take())
-            .with_min_max_encoding(encoding)
-    }
-
-    fn set_hashes(&mut self, hashes: Box<ChunkHashes>) {
-        self.hashes = Some(hashes);
-    }
-
-    fn hashes(&self) -> Option<&ChunkHashes> {
-        self.hashes.as_deref()
-    }
-
-    fn take_summary(&mut self, bloom: bool) -> Result<ChunkSummary> {
-        let Some(hashes) = &mut self.hashes else {
-            return Ok(ChunkSummary::default());
-        };
-
-        let dictionary = self.dict.dictionary_page();
-        hashes.finish(bloom, dictionary.map(|(_, n)| n), |h| match dictionary {
-            Some((values, _)) => h.insert_fixed(values, P::WIDTH),
-            None => Ok(()),
-        })
-    }
-
-    fn reset(&mut self) {
-        if let Some(hashes) = &mut self.hashes {
-            hashes.clear();
-        }
-
-        self.chunk = MinMax::default();
-        self.chunk_nans = None;
-        self.dict.reset();
-        self.fallback.clear();
-
+    fn clear_remap(&mut self) {
         if let Some(keyed) = &mut self.keyed {
             keyed.remap.clear();
         }
-
-        self.page = MinMax::default();
-        self.page_nans = 0;
-        self.page_keyed = false;
     }
 }
 
@@ -1081,21 +811,6 @@ where
     Ok(())
 }
 
-#[inline(never)]
-unsafe fn compact_mask_width(
-    width: usize,
-    src: *const u8,
-    len: usize,
-    mask: par1_ir::Mask<'_>,
-    writable: usize,
-    dst: *mut u8,
-) -> usize {
-    let chunks = par1_ir::bit::BitChunks::new(mask.bytes(), mask.offset(), mask.len());
-    // SAFETY: caller guarantees `src` and `dst` are non-overlapping, aligned to
-    // `width` (4 or 8), and valid for `len` / `writable` elements.
-    unsafe { compact_copy_width(width, src, len, &chunks, writable, dst) }
-}
-
 /// Gathers Arrow values whose bits are already physical values `P`, see [`GatherFn`].
 fn gather_native_as<'a, S, P>(
     array: FlatValuesView<'a>,
@@ -1124,24 +839,7 @@ where
     match mask_window(array.validity().filter(|_| has_nulls), offset, len)? {
         Some(mask) => {
             scratch.clear();
-            let valid = mask.valid_count();
-            scratch.reserve(valid);
-            let spare = scratch.spare_capacity_mut();
-            // SAFETY: `values` and `spare` are disjoint, aligned to `size_of::<P>()`,
-            // and `spare.len() >= valid`.
-            let written = unsafe {
-                compact_mask_width(
-                    size_of::<P>(),
-                    values.as_ptr().cast::<u8>(),
-                    values.len(),
-                    mask,
-                    spare.len(),
-                    spare.as_mut_ptr().cast::<u8>(),
-                )
-            };
-            debug_assert_eq!(written, valid);
-            // SAFETY: `compact_mask_width` initialized `written` slots.
-            unsafe { scratch.set_len(written) };
+            compact_mask_copy_into(values, mask, scratch);
             Ok(scratch)
         }
         None => Ok(values),
@@ -1321,11 +1019,34 @@ fn encoder<P: PhysicalValue>(
     descr: &ColumnDescriptor,
     props: &WriteOptions,
 ) -> Option<Box<dyn ValueEncoder>> {
-    let fallback = Fallback::try_new(P::WIDTH, is_float, descr, props)?;
+    let fallback = new_fallback(P::WIDTH, is_float, descr, props)?;
     let policy = AbandonPolicy::of(descr, props);
     let path = descr.path();
-    let encoder = PrimitiveEncoder::new(kernels, unsigned, is_float, fallback, policy, path, props);
+    let encoder =
+        PrimitiveCodec::new_encoder(kernels, unsigned, is_float, fallback, policy, path, props);
     Some(Box::new(encoder))
+}
+
+/// Whether `data_type` (or a dictionary of it) can be encoded into `descr`
+/// under `props` as a primitive column, without allocating encoder state.
+pub(crate) fn is_supported(
+    data_type: &IrType,
+    descr: &ColumnDescriptor,
+    props: &WriteOptions,
+) -> bool {
+    let (data_type, _) = keyed_values(data_type);
+    match (descr.physical_type(), data_type) {
+        (PhysicalType::INT32, _) => {
+            int32_kernels(data_type).is_some() && fallback_supported(false, descr, props)
+        }
+        (PhysicalType::INT64, _) => {
+            int64_kernels(data_type).is_some() && fallback_supported(false, descr, props)
+        }
+        (PhysicalType::FLOAT, IrType::Float32) | (PhysicalType::DOUBLE, IrType::Float64) => {
+            fallback_supported(true, descr, props)
+        }
+        _ => false,
+    }
 }
 
 /// The encoder for `data_type`, or a dictionary of it, stored in the column
@@ -1359,6 +1080,7 @@ pub(crate) fn try_new(
 
 #[cfg(test)]
 mod tests {
+    use super::super::values::{Decision, Step};
     use super::*;
     use rand::prelude::*;
 
@@ -1386,23 +1108,24 @@ mod tests {
             }
         }
 
-        let keys = &e.dict.keys;
-        assert_eq!(keys.len(), values.len());
+        let dict = e.dict_mut();
+        assert_eq!(dict.keys.len(), values.len());
 
-        for (k, v) in keys.iter().zip(values) {
-            assert_eq!(e.dict.values.value(*k), *v as u64);
+        for (k, v) in dict.keys.iter().zip(values) {
+            assert_eq!(dict.values.value(*k), *v as u64);
         }
 
-        e.dict.encode_keys(&mut Vec::new()).unwrap();
-        e.take_page_min_max();
-        e.dict.values.is_hashed()
+        dict.encode_keys(&mut Vec::new()).unwrap();
+        let hashed = dict.values.is_hashed();
+        e.observer_mut().clear_page();
+        hashed
     }
 
     #[test]
     fn strategies_follow_the_value_range() {
         let props = WriteOptions::default();
         let path = ColumnPath::from("c");
-        let mut e = PrimitiveEncoder::new(
+        let mut e = PrimitiveCodec::new_encoder(
             native!(Int64),
             false,
             false,

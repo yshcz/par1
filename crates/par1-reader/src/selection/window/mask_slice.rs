@@ -1,14 +1,39 @@
-//! Zero-allocation bit-sliced views ([`MaskSlice`]) and run iterators
-//! ([`MaskSliceRuns`]) over packed 64-bit selection masks.
+//! Zero-allocation bit-sliced views ([`MaskSlice`], [`SelectionView`]) and run
+//! iterators ([`MaskSliceRuns`], [`SelectionRuns`]) over packed 64-bit
+//! selection masks.
 
 use std::ops::Range;
 
 #[cfg(target_endian = "little")]
 use par1_ir::bit::BitChunks;
+use par1_ir::bit::select_nth_set;
 #[cfg(target_endian = "little")]
 use par1_ir::column::Scalar;
 
-use super::{WindowSelection, tail_mask};
+use super::tail_mask;
+
+/// Reads up to 64 bits starting at slice-local index `rel` (`rel < len`) from
+/// `words` anchored at `bit_offset`, clearing bits at positions `>= width`.
+#[inline]
+fn read_word_at(words: &[u64], bit_offset: usize, len: usize, rel: usize) -> (u64, usize) {
+    debug_assert!(rel < len);
+    let width = (len - rel).min(64);
+    let abs = bit_offset + rel;
+    let wi = abs / 64;
+    let bi = abs % 64;
+    let lo = words[wi] >> bi;
+    let hi = if bi != 0 && wi + 1 < words.len() {
+        words[wi + 1] << (64 - bi)
+    } else {
+        0
+    };
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        tail_mask(width)
+    };
+    ((lo | hi) & mask, width)
+}
 
 /// Zero-allocation bit-sliced view over a [`WindowSelection::Mask`]'s packed
 /// 64-bit words for per-page selective decoding.
@@ -73,6 +98,27 @@ impl<'a> MaskSlice<'a> {
         BitChunks::new(Scalar::as_bytes(self.words), self.bit_offset, self.len)
     }
 
+    /// Packs this slice into little-endian bitmap bytes on targets whose native
+    /// `u64` byte order differs from the Parquet/IR bitmap layout.
+    #[cfg(not(target_endian = "little"))]
+    pub(crate) fn to_le_bitmap(&self) -> par1_ir::Bitmap {
+        let mut bytes = Vec::with_capacity(self.len.div_ceil(64) * 8);
+        let mut pos = 0usize;
+        while pos < self.len {
+            let (word, width) = self.word_at(pos);
+            bytes.extend_from_slice(&word.to_le_bytes());
+            pos += width;
+        }
+        bytes.truncate(self.len.div_ceil(8));
+        par1_ir::Bitmap::with_valid(
+            par1_ir::column::IrBuf::from_vec(bytes),
+            0,
+            self.len,
+            self.selected,
+        )
+        .expect("mask slice fits its bitmap")
+    }
+
     /// Packed 64-bit word slice backing this selection mask.
     #[inline]
     pub(crate) fn words(&self) -> &'a [u64] {
@@ -115,23 +161,27 @@ impl<'a> MaskSlice<'a> {
     /// at positions `>= width` cleared to 0.
     #[inline]
     pub(crate) fn word_at(&self, rel: usize) -> (u64, usize) {
-        debug_assert!(rel < self.len);
-        let width = (self.len - rel).min(64);
-        let abs = self.bit_offset + rel;
-        let wi = abs / 64;
-        let bi = abs % 64;
-        let lo = self.words[wi] >> bi;
-        let hi = if bi != 0 && wi + 1 < self.words.len() {
-            self.words[wi + 1] << (64 - bi)
-        } else {
-            0
-        };
-        let mask = if width == 64 {
-            u64::MAX
-        } else {
-            tail_mask(width)
-        };
-        ((lo | hi) & mask, width)
+        read_word_at(self.words, self.bit_offset, self.len, rel)
+    }
+
+    /// Average length of maximal contiguous selected runs in this slice
+    /// (`0.0` when empty).
+    pub(crate) fn avg_run_len(&self) -> f64 {
+        if self.selected == 0 {
+            return 0.0;
+        }
+        let mut runs = 0usize;
+        let mut prev_msb = 0u64;
+        let mut pos = self.first_set & !63;
+        let end = self.last_set + 1;
+        while pos < end {
+            let (w, width) = read_word_at(self.words, self.bit_offset, end, pos);
+            let shifted = (w << 1) | prev_msb;
+            runs += (w & !shifted).count_ones() as usize;
+            prev_msb = if width == 64 { w >> 63 } else { 0 };
+            pos += width;
+        }
+        self.selected as f64 / runs.max(1) as f64
     }
 
     /// Returns the subslice covering `offset..offset + len` (clamped).
@@ -327,11 +377,7 @@ impl<'a> MaskSlice<'a> {
             let (w, width) = self.word_at(pos);
             let ones = w.count_ones() as usize;
             if ones >= left {
-                let mut m = w;
-                for _ in 1..left {
-                    m &= m - 1;
-                }
-                return pos + m.trailing_zeros() as usize + 1;
+                return pos + select_nth_set(w, (left - 1) as u32) as usize + 1;
             }
             left -= ones;
             pos += width;
@@ -384,30 +430,13 @@ impl<'a> MaskSlice<'a> {
             || start + actual_len <= self.first_set
             || start > self.last_set
         {
-            return MaskSliceRuns {
-                slice: Self {
-                    words: self.words,
-                    bit_offset: self.bit_offset + start,
-                    len: 0,
-                    selected: 0,
-                    first_set: 0,
-                    last_set: 0,
-                },
-                pos: 0,
-            };
+            return MaskSliceRuns::Empty;
         }
-        let pos = self.first_set.saturating_sub(start);
-        let eff_len = (self.last_set + 1 - start).min(actual_len);
-        MaskSliceRuns {
-            slice: Self {
-                words: self.words,
-                bit_offset: self.bit_offset + start,
-                len: eff_len,
-                selected: 0,
-                first_set: 0,
-                last_set: 0,
-            },
-            pos,
+        MaskSliceRuns::Active {
+            words: self.words,
+            bit_offset: self.bit_offset + start,
+            end: (self.last_set + 1 - start).min(actual_len),
+            pos: self.first_set.saturating_sub(start),
         }
     }
 
@@ -416,79 +445,210 @@ impl<'a> MaskSlice<'a> {
     #[inline]
     pub(crate) fn iter_runs(&self) -> MaskSliceRuns<'a> {
         if self.selected == 0 {
-            return MaskSliceRuns {
-                slice: Self { len: 0, ..*self },
-                pos: 0,
-            };
+            return MaskSliceRuns::Empty;
         }
-        MaskSliceRuns {
-            slice: Self {
-                len: self.last_set + 1,
-                ..*self
-            },
+        MaskSliceRuns::Active {
+            words: self.words,
+            bit_offset: self.bit_offset,
+            end: self.last_set + 1,
             pos: self.first_set,
         }
     }
+}
 
-    /// Materializes this slice as a [`WindowSelection`] (used only on fallback
-    /// compaction paths).
-    pub(crate) fn to_window_selection(self) -> WindowSelection {
-        if self.selected == 0 {
-            return WindowSelection::None(self.len);
+/// Canonical zero-allocation borrowed view over a row (or level) selection.
+///
+/// Constructors normalize degenerate inputs:
+/// - `len == 0` and `selected == 0` yield [`Self::Empty`], so [`Self::All`]
+///   always holds a strictly positive row count (`n > 0`).
+/// - `selected == len` with `len > 0` yields [`Self::All`].
+/// - [`Self::Mask`] always satisfies `0 < mask.selected() < mask.len()`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SelectionView<'a> {
+    /// Zero rows selected out of `len`.
+    Empty(usize),
+    /// Every row selected out of `len` (`len > 0`).
+    All(usize),
+    /// Strictly mixed selection (`0 < mask.selected() < mask.len()`).
+    Mask(MaskSlice<'a>),
+}
+
+impl<'a> SelectionView<'a> {
+    /// Returns a normalized all-selected view, mapping length `0` to
+    /// [`Self::Empty`]`(0)`.
+    #[inline]
+    pub(crate) const fn all(len: usize) -> Self {
+        if len == 0 {
+            Self::Empty(0)
+        } else {
+            Self::All(len)
         }
-        if self.selected == self.len {
-            return WindowSelection::All(self.len);
+    }
+
+    /// Normalizes a [`MaskSlice`] into [`Self::Empty`], [`Self::All`], or
+    /// [`Self::Mask`].
+    #[inline]
+    pub(crate) const fn from_mask_slice(mask: MaskSlice<'a>) -> Self {
+        if mask.selected == 0 {
+            Self::Empty(mask.len)
+        } else if mask.selected == mask.len {
+            Self::All(mask.len)
+        } else {
+            Self::Mask(mask)
         }
-        let mut out_words = Vec::with_capacity(self.len.div_ceil(64));
-        let mut pos = 0usize;
-        while pos < self.len {
-            let (w, width) = self.word_at(pos);
-            out_words.push(w);
-            pos += width;
+    }
+
+    /// Total number of rows covered by this view.
+    #[inline]
+    pub(crate) const fn len(self) -> usize {
+        match self {
+            Self::Empty(n) | Self::All(n) => n,
+            Self::Mask(mask) => mask.len,
         }
-        WindowSelection::from_words(out_words, self.len, self.selected)
+    }
+
+    /// Number of selected rows in this view.
+    #[inline]
+    pub(crate) const fn selected_count(self) -> usize {
+        match self {
+            Self::Empty(_) => 0,
+            Self::All(n) => n,
+            Self::Mask(mask) => mask.selected,
+        }
+    }
+
+    /// Returns a normalized zero-allocation sub-view covering
+    /// `offset..offset + len` (clamped to `self.len()`).
+    #[inline]
+    pub(crate) fn subslice(self, offset: usize, len: usize) -> Self {
+        let total = self.len();
+        let start = offset.min(total);
+        let actual_len = len.min(total - start);
+        if actual_len == 0 {
+            return Self::Empty(0);
+        }
+        match self {
+            Self::Empty(_) => Self::Empty(actual_len),
+            Self::All(_) => Self::All(actual_len),
+            Self::Mask(mask) => Self::from_mask_slice(mask.subslice(start, actual_len)),
+        }
+    }
+
+    /// Average length of maximal contiguous selected runs (`0.0` when empty).
+    #[inline]
+    pub(crate) fn avg_run_len(self) -> f64 {
+        match self {
+            Self::Empty(_) => 0.0,
+            Self::All(n) => n as f64,
+            Self::Mask(mask) => mask.avg_run_len(),
+        }
+    }
+
+    /// Iterates maximal contiguous selected runs in view-local coordinates.
+    #[inline]
+    pub(crate) fn iter_runs(self) -> SelectionRuns<'a> {
+        match self {
+            Self::Empty(_) => SelectionRuns::Empty,
+            Self::All(n) => SelectionRuns::Single(Some(0..n)),
+            Self::Mask(mask) => SelectionRuns::Mask(mask.iter_runs()),
+        }
+    }
+
+    /// Iterates maximal contiguous selected runs within the first `rows`
+    /// positions without counting bits in the prefix.
+    #[inline]
+    pub(crate) fn iter_runs_in_prefix(self, rows: usize) -> SelectionRuns<'a> {
+        if rows == 0 {
+            return SelectionRuns::Empty;
+        }
+        match self {
+            Self::Empty(_) => SelectionRuns::Empty,
+            Self::All(n) => SelectionRuns::Single(Some(0..n.min(rows))),
+            Self::Mask(mask) => SelectionRuns::Mask(mask.runs_in(0, rows)),
+        }
     }
 }
 
 /// Iterator over maximal contiguous selected runs (`Range<usize>`) of a
 /// [`MaskSlice`] in slice-local coordinates.
 #[derive(Debug, Clone)]
-pub(crate) struct MaskSliceRuns<'a> {
-    slice: MaskSlice<'a>,
-    pos: usize,
+pub(crate) enum MaskSliceRuns<'a> {
+    Empty,
+    Active {
+        words: &'a [u64],
+        bit_offset: usize,
+        end: usize,
+        pos: usize,
+    },
 }
 
 impl Iterator for MaskSliceRuns<'_> {
     type Item = Range<usize>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let len = self.slice.len;
-        let mut p = self.pos;
+        let Self::Active {
+            words,
+            bit_offset,
+            end: limit,
+            pos,
+        } = self
+        else {
+            return None;
+        };
+        let limit = *limit;
+        let bit_offset = *bit_offset;
+        let mut p = *pos;
         // Find the next set bit at or after `p`.
         let start = loop {
-            if p >= len {
-                self.pos = len;
+            if p >= limit {
+                *self = Self::Empty;
                 return None;
             }
-            let (w, width) = self.slice.word_at(p);
+            let (w, width) = read_word_at(words, bit_offset, limit, p);
             if w != 0 {
                 break p + w.trailing_zeros() as usize;
             }
             p += width;
         };
         // Find the next clear bit at or after `start`.
-        let mut end = start;
-        while end < len {
-            let (w, width) = self.slice.word_at(end);
+        let mut run_end = start;
+        while run_end < limit {
+            let (w, width) = read_word_at(words, bit_offset, limit, run_end);
             let ones = w.trailing_ones() as usize;
             if ones < width {
-                end += ones;
+                run_end += ones;
                 break;
             }
-            end += width;
+            run_end += width;
         }
-        self.pos = end;
-        Some(start..end)
+        if run_end >= limit {
+            *self = Self::Empty;
+        } else {
+            *pos = run_end;
+        }
+        Some(start..run_end)
+    }
+}
+
+/// Iterator over maximal contiguous selected runs (`Range<usize>`) of a
+/// [`SelectionView`] or [`super::WindowSelection`].
+#[derive(Debug, Clone)]
+pub(crate) enum SelectionRuns<'a> {
+    Empty,
+    Single(Option<Range<usize>>),
+    Mask(MaskSliceRuns<'a>),
+}
+
+impl Iterator for SelectionRuns<'_> {
+    type Item = Range<usize>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Single(range) => range.take(),
+            Self::Mask(runs) => runs.next(),
+        }
     }
 }
 
@@ -533,5 +693,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn selection_view_normalization_runs_and_avg_run_len() {
+        use super::super::WindowSelection;
+
+        assert!(matches!(SelectionView::all(0), SelectionView::Empty(0)));
+        assert!(matches!(SelectionView::all(5), SelectionView::All(5)));
+        assert!(matches!(
+            WindowSelection::All(0).as_view(),
+            SelectionView::Empty(0)
+        ));
+
+        let words = [0b111_10110_11111u64, u64::MAX];
+        let zero = MaskSlice::from_words(&words, 0);
+        assert!(matches!(
+            SelectionView::from_mask_slice(zero),
+            SelectionView::Empty(0)
+        ));
+
+        // Bits 5..10 are `10110` (indices 1, 2, 4 set -> runs 1..3 and 4..5).
+        let sub = MaskSlice::from_words(&words, 64).subslice(5, 5);
+        assert_eq!(sub.avg_run_len(), 1.5);
+        let mut runs = sub.iter_runs();
+        assert_eq!(runs.next(), Some(1..3));
+        assert_eq!(runs.next(), Some(4..5));
+        assert_eq!(runs.next(), None);
+        assert_eq!(runs.next(), None);
+
+        // Bits 0..5 are all set; normalizing must yield `All(5)`.
+        let all_sub = MaskSlice::from_words(&words, 64).subslice(0, 5);
+        assert!(matches!(
+            SelectionView::from_mask_slice(all_sub),
+            SelectionView::All(5)
+        ));
+        assert!(matches!(
+            SelectionView::from_mask_slice(MaskSlice::from_words(&[0u64], 5)),
+            SelectionView::Empty(5)
+        ));
+        assert_eq!(SelectionView::all(4).iter_runs_in_prefix(0).next(), None);
+        assert_eq!(
+            SelectionView::all(4)
+                .iter_runs_in_prefix(2)
+                .collect::<Vec<_>>(),
+            vec![0..2]
+        );
+        let sliced = WindowSelection::All(130).slice_selected(3, 70);
+        assert_eq!(sliced.iter_runs().collect::<Vec<_>>(), vec![3..73]);
     }
 }

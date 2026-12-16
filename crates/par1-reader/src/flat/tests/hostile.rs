@@ -18,8 +18,6 @@ use par1_format::types::{CompressionCodec, Encoding, PhysicalType, Repetition};
 use parquet::file::properties::{WriterProperties, WriterVersion};
 use rand::prelude::*;
 
-use crate::value::dict_filter::DictCacheKey;
-
 use super::generate::{CODECS, array};
 use super::{ChunkMeta, ChunkOptions, FlatLeafDecoder, chunks, drain};
 
@@ -695,78 +693,12 @@ fn a_reader_is_spent_after_an_error() {
     }
 }
 
-/// A chunk reader that panics.
-struct Panics;
-
-impl crate::flat::FlatLeafDecode for Panics {
-    fn read(&mut self, _: usize) -> Result<par1_ir::IrColumn> {
-        panic!("read")
-    }
-    fn read_selected(
-        &mut self,
-        _: &crate::selection::WindowSelection,
-        _: &par1_ir::schema::IrType,
-        _: bool,
-    ) -> Result<(par1_ir::IrColumn, usize)> {
-        panic!("read_selected")
-    }
-    fn skip(&mut self, _: usize) -> Result<usize> {
-        Ok(0)
-    }
-    fn filter_nulls(&mut self, _: usize, _: bool) -> Result<par1_ir::Bitmap> {
-        Ok(par1_ir::bitmap::BitBufferBuilder::new(0).finish_bitmap())
-    }
-    fn filter_bytes(
-        &mut self,
-        _: &crate::selection::WindowSelection,
-        _: &crate::filter::compile::BytesPred,
-        _: bool,
-        _: bool,
-        _: crate::flat::FilterMode,
-    ) -> Result<crate::flat::FilterStep> {
-        Ok(crate::flat::FilterStep::Fallback)
-    }
-    fn filter_fixed(
-        &mut self,
-        _: &crate::selection::WindowSelection,
-        _: crate::flat::PlainFixedKind,
-        _: &crate::filter::compile::TypedPred,
-        _: bool,
-        _: crate::flat::FilterMode,
-    ) -> Result<crate::flat::FilterStep> {
-        Ok(crate::flat::FilterStep::Fallback)
-    }
-    fn filter_dict(
-        &mut self,
-        _: &crate::selection::WindowSelection,
-        _: crate::flat::DictFilterMode,
-        _: &DictCacheKey,
-        _: bool,
-        _: usize,
-        _: Option<(
-            &crate::filter::compile::BytesPred,
-            crate::flat::RawDictBytesMode,
-        )>,
-        _: &mut dyn FnMut(&par1_ir::IrColumn) -> Result<par1_ir::Bitmap>,
-    ) -> Result<crate::flat::FilterStep> {
-        Ok(crate::flat::FilterStep::Fallback)
-    }
-    fn rows_left(&self) -> u64 {
-        1
-    }
-    fn take_page_metrics(&mut self) -> crate::page::PageMetrics {
-        crate::page::PageMetrics::default()
-    }
-    fn push_sparse_pages(&mut self, _: Vec<crate::page::SparsePage>) {}
-    fn record_pages_skipped(&mut self, _: u64) {}
-    fn page_address(&self) -> Option<usize> {
-        None
-    }
-}
-
 #[test]
 fn a_reader_is_spent_after_a_panic() {
-    let mut r = FlatLeafDecoder::from_inner(Box::new(Panics), &par1_ir::schema::IrType::Int32);
+    let mut r = FlatLeafDecoder::from_inner(
+        crate::flat::LeafInner::Panic,
+        &par1_ir::schema::IrType::Int32,
+    );
     assert_eq!(r.skip(1).unwrap(), 0);
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.read(1)));
     assert!(caught.is_err());

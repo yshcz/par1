@@ -11,7 +11,7 @@
 //! offset, row count, and an optional cached valid-row count supplied via
 //! [`Mask::with_valid`] when the caller already computed it.
 
-use crate::bit::{BitSliceIterator, Runs, count_set_bits};
+use crate::bit::{BitChunks, BitSliceIterator, Runs, count_set_bits, select_nth_set};
 use crate::error::{IrError, Result};
 
 /// A window of a validity bitmap.
@@ -163,6 +163,13 @@ impl<'a> Mask<'a> {
         crate::bit::UnalignedBitChunk::new(self.bits, self.offset, self.len)
     }
 
+    /// The bits of the window as logical LSB-first 64-bit chunks plus remainder.
+    #[inline]
+    #[must_use]
+    pub fn bit_chunks(&self) -> BitChunks<'a> {
+        BitChunks::new(self.bits, self.offset, self.len)
+    }
+
     /// The contiguous runs of valid rows.
     #[must_use]
     pub fn valid_runs(&self) -> Runs<'a> {
@@ -172,15 +179,6 @@ impl<'a> Mask<'a> {
             Some(n) if n == self.len => Runs::All(Some((0, n))),
             _ => Runs::Some(BitSliceIterator::new(self.bits, self.offset, self.len)),
         }
-    }
-}
-
-/// The valid count of the first `len` rows of `mask`.
-fn valid_in(mask: &Mask<'_>, len: usize) -> usize {
-    if len == mask.len() {
-        mask.valid_count()
-    } else {
-        count_set_bits(mask.bytes(), mask.offset(), len)
     }
 }
 
@@ -213,21 +211,26 @@ pub fn prefix_with_values(mask: Option<Mask<'_>>, len: usize, max_values: usize)
     };
 
     assert!(len <= mask.len(), "invalid validity prefix");
-    let valid = valid_in(&mask, len);
-    if valid <= max_values {
+    if len == mask.len()
+        && let Some(valid) = mask.known_valid_count()
+        && valid <= max_values
+    {
         return (len, valid);
     }
 
+    let chunks = BitChunks::new(mask.bytes(), mask.offset(), len);
+    let mut rows = 0;
     let mut taken = 0;
-    for (start, end) in BitSliceIterator::new(mask.bytes(), mask.offset(), len) {
-        let run = end - start;
-        if taken + run > max_values {
-            return (start + (max_values - taken), max_values);
+    for (word, width) in chunks.iter_sized() {
+        let ones = word.count_ones() as usize;
+        if taken + ones > max_values {
+            let rank = (max_values - taken) as u32;
+            return (rows + select_nth_set(word, rank) as usize, max_values);
         }
-        taken += run;
+        taken += ones;
+        rows += width;
     }
 
-    // Not reached: the runs hold `valid > max_values` values
     (len, taken)
 }
 
@@ -439,6 +442,28 @@ mod tests {
         assert_eq!(mask.valid_runs().next(), None);
         assert_eq!(prefix_with_values(Some(mask), 0, 0), (0, 0));
         assert_eq!(mask.chunks().count_ones(), 0);
+        assert_eq!(mask.bit_chunks().count_ones(), 0);
+        assert_eq!(mask.bit_chunks().iter_sized().next(), None);
+    }
+
+    #[test]
+    fn bit_chunks_matches_unaligned_and_offset_windows() {
+        let bytes = [0xD3u8; 25];
+        for offset in [0usize, 1, 7, 63, 64, 65] {
+            for len in [0usize, 1, 63, 64, 65, 128] {
+                let mask = Mask::try_new(&bytes, offset, len).unwrap();
+                let chunks = mask.bit_chunks();
+                assert_eq!(chunks.count_ones(), mask.valid_count());
+                let mut bit_idx = 0;
+                for (word, width) in chunks.iter_sized() {
+                    for b in 0..width {
+                        assert_eq!((word >> b) & 1 != 0, mask.is_valid(bit_idx));
+                        bit_idx += 1;
+                    }
+                }
+                assert_eq!(bit_idx, len);
+            }
+        }
     }
 
     #[test]

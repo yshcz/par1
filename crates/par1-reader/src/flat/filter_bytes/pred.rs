@@ -2,13 +2,11 @@
 //! retention heuristics for PLAIN byte-array evaluation.
 
 use par1_format::errors::ParquetError;
-use par1_format::types::Encoding;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 
-use crate::filter::compile::BytesPred;
+use crate::filter::compile::{BytesPred, CmpPred};
 use crate::filter::pattern::{CompiledLike, RarePair};
-use crate::page::DataHeader;
 
 #[cold]
 pub(in super::super) fn truncated(len: usize) -> ParquetError {
@@ -18,85 +16,72 @@ pub(in super::super) fn truncated(len: usize) -> ParquetError {
 }
 
 #[inline]
-pub(super) fn empty_comparison(pred: &BytesPred) -> Option<bool> {
-    match pred {
-        BytesPred::Eq(v) if v.is_empty() => Some(true),
-        BytesPred::NotEq(v) if v.is_empty() => Some(false),
-        _ => None,
-    }
-}
-
-#[inline]
 pub(super) fn is_dense_survival_pred(pred: &BytesPred, want_empty_opt: Option<bool>) -> bool {
     want_empty_opt.is_some()
         || matches!(
             pred,
-            BytesPred::NotEq(_)
+            BytesPred::Cmp(CmpPred::NotEq(_) | CmpPred::NotIn(_) | CmpPred::Range { .. })
                 | BytesPred::NotContains(_)
-                | BytesPred::NotIn(_)
-                | BytesPred::Range { .. }
         )
+}
+
+#[derive(Clone, Copy)]
+pub(in super::super) enum AnchorKind<'a> {
+    StartsWith,
+    EndsWith,
+    Contains,
+    Like(&'a CompiledLike),
 }
 
 pub(in super::super) struct AnchorSpec<'a> {
     pub(in super::super) needle: &'a [u8],
     pub(in super::super) pair: RarePair,
     pub(in super::super) negated: bool,
-    pub(in super::super) full_like: Option<&'a CompiledLike>,
+    pub(in super::super) kind: AnchorKind<'a>,
 }
 
 #[inline]
-pub(in super::super) fn anchor_spec(pred: &BytesPred) -> Option<AnchorSpec<'_>> {
+pub(in super::super) fn anchor_spec(
+    pred: &BytesPred,
+    include_affixes: bool,
+) -> Option<AnchorSpec<'_>> {
     match pred {
-        BytesPred::Contains(c) => Some(AnchorSpec {
+        BytesPred::StartsWith(prefix) if include_affixes && !prefix.is_empty() => {
+            Some(AnchorSpec {
+                needle: prefix.as_ref(),
+                pair: RarePair::from_needle(prefix.as_ref()),
+                negated: false,
+                kind: AnchorKind::StartsWith,
+            })
+        }
+        BytesPred::EndsWith(suffix) if include_affixes && !suffix.is_empty() => Some(AnchorSpec {
+            needle: suffix.as_ref(),
+            pair: RarePair::from_needle(suffix.as_ref()),
+            negated: false,
+            kind: AnchorKind::EndsWith,
+        }),
+        BytesPred::Contains(c) if !include_affixes || !c.needle.is_empty() => Some(AnchorSpec {
             needle: &c.needle,
             pair: c.pair,
             negated: false,
-            full_like: None,
+            kind: AnchorKind::Contains,
         }),
-        BytesPred::NotContains(c) => Some(AnchorSpec {
+        BytesPred::NotContains(c) if !include_affixes || !c.needle.is_empty() => Some(AnchorSpec {
             needle: &c.needle,
             pair: c.pair,
             negated: true,
-            full_like: None,
+            kind: AnchorKind::Contains,
         }),
-        BytesPred::Like(like) => like.anchor().map(|a| AnchorSpec {
-            needle: &a.needle,
-            pair: a.pair,
-            negated: like.negated,
-            full_like: Some(like.as_ref()),
-        }),
+        BytesPred::Like(like) => like
+            .anchor()
+            .filter(|a| !include_affixes || !a.needle.is_empty())
+            .map(|a| AnchorSpec {
+                needle: &a.needle,
+                pair: a.pair,
+                negated: like.negated,
+                kind: AnchorKind::Like(like.as_ref()),
+            }),
         _ => None,
-    }
-}
-
-#[inline]
-pub(in super::super) fn match_bytes_pred(slice: &[u8], pred: &BytesPred) -> bool {
-    match pred {
-        BytesPred::Eq(rhs) => slice == rhs.as_ref(),
-        BytesPred::NotEq(rhs) => slice != rhs.as_ref(),
-        BytesPred::StartsWith(prefix) => slice.starts_with(prefix),
-        BytesPred::EndsWith(suffix) => slice.ends_with(suffix),
-        BytesPred::Contains(c) => c.matches(slice),
-        BytesPred::NotContains(c) => !c.matches(slice),
-        BytesPred::Like(like) => like.matches(slice),
-        BytesPred::In(set) => set.binary_search_by(|v| v.as_ref().cmp(slice)).is_ok(),
-        BytesPred::NotIn(set) => set.binary_search_by(|v| v.as_ref().cmp(slice)).is_err(),
-        BytesPred::Range { lower, upper } => {
-            lower.as_ref().is_none_or(|(lo, inc)| {
-                if *inc {
-                    slice >= lo.as_ref()
-                } else {
-                    slice > lo.as_ref()
-                }
-            }) && upper.as_ref().is_none_or(|(hi, inc)| {
-                if *inc {
-                    slice <= hi.as_ref()
-                } else {
-                    slice < hi.as_ref()
-                }
-            })
-        }
     }
 }
 
@@ -185,11 +170,6 @@ impl<'a> WordWriter<'a> {
             self.bits = 0;
         }
     }
-}
-
-#[inline]
-pub(super) fn is_plain(header: &DataHeader) -> bool {
-    header.encoding.known() == Some(Encoding::PLAIN)
 }
 
 /// Whether a `PLAIN` `<> ''` zero-copy slice in [`super::FilterMode::Select`]

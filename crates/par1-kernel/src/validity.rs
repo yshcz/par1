@@ -5,6 +5,8 @@ use par1_ir::bit::BitChunks;
 pub use par1_ir::bit::Runs;
 pub use par1_ir::mask::{prefix_with_values, valid_runs};
 
+pub use crate::bitops::{pext_u64, pext_u64_portable};
+
 /// Appends `map(v)` for each valid value `v` of `values` to `out`, in order.
 ///
 /// When `mask` is present, its row `i` selects `values[i]`; otherwise every
@@ -24,7 +26,7 @@ pub fn compact_into<T: Copy, O: Copy>(
     match mask {
         Some(mask) => {
             assert_eq!(mask.len(), values.len(), "selection length mismatch");
-            let chunks = BitChunks::new(mask.bytes(), mask.offset(), mask.len());
+            let chunks = mask.bit_chunks();
             let valid = mask.valid_count();
             out.reserve(valid);
             let dst = out.spare_capacity_mut().as_mut_ptr().cast::<O>();
@@ -67,12 +69,13 @@ pub(crate) fn compact_u32_word(w: u64, src: &[u32; 64], dst: &mut [u32]) -> usiz
     unsafe { compact_word::<u32, u32, true>(w, src, dst.as_mut_ptr(), &|v| v) }
 }
 
-/// Appends the values selected by `mask` in order, without converting them.
-/// The mask must have one bit per value in `values`.
 #[inline]
-pub fn compact_copy_into<T: Copy + 'static>(values: &[T], mask: &BitChunks<'_>, out: &mut Vec<T>) {
-    assert_eq!(values.len(), mask.chunk_len() * 64 + mask.remainder_len());
-    let selected = count_set_bits(mask);
+fn compact_copy_with_count<T: Copy + 'static>(
+    values: &[T],
+    mask: &BitChunks<'_>,
+    selected: usize,
+    out: &mut Vec<T>,
+) {
     out.reserve(selected);
     let spare = out.spare_capacity_mut();
     let writable = spare.len();
@@ -83,7 +86,8 @@ pub fn compact_copy_into<T: Copy + 'static>(values: &[T], mask: &BitChunks<'_>, 
     {
         // SAFETY: `is_erased_pod::<T>()` guarantees padding-free layout,
         // `align == size` matches the target unsigned integer, and `dst` has
-        // `writable >= selected` disjoint slots.
+        // `writable >= selected` disjoint slots; `compact_copy_width` panics if
+        // the mask has more than `writable` set bits.
         unsafe {
             compact_copy_width(
                 size_of::<T>(),
@@ -95,12 +99,39 @@ pub fn compact_copy_into<T: Copy + 'static>(values: &[T], mask: &BitChunks<'_>, 
             )
         }
     } else {
-        // SAFETY: `mask` covers `values` with `selected <= writable` set bits.
+        // SAFETY: `mask` covers `values`, `dst` is writable for `writable`
+        // disjoint slots, and `compact` panics before writing past `writable`.
         unsafe { compact::<T, T, true>(mask, writable, values, dst.cast::<T>(), |v| v) }
     };
-    debug_assert_eq!(written, selected);
+    assert_eq!(written, selected, "valid count does not match set bits");
     // SAFETY: `compact` initialized the `written` values after the length.
     unsafe { out.set_len(out.len() + written) };
+}
+
+/// Appends the values selected by `mask` in order, without converting them.
+/// The mask must have one bit per value in `values`.
+///
+/// # Panics
+///
+/// Panics if the logical bit length of `mask` differs from `values.len()`.
+#[inline]
+pub fn compact_copy_into<T: Copy + 'static>(values: &[T], mask: &BitChunks<'_>, out: &mut Vec<T>) {
+    assert_eq!(values.len(), mask.chunk_len() * 64 + mask.remainder_len());
+    compact_copy_with_count(values, mask, mask.count_ones(), out);
+}
+
+/// Appends the values selected by `mask` in order without converting them,
+/// reusing [`Mask::valid_count`] when already known.
+///
+/// # Panics
+///
+/// Panics if `mask.len() != values.len()` or if a cached valid count on `mask`
+/// disagrees with its set bits.
+#[inline]
+pub fn compact_mask_copy_into<T: Copy + 'static>(values: &[T], mask: Mask<'_>, out: &mut Vec<T>) {
+    assert_eq!(mask.len(), values.len(), "selection length mismatch");
+    let chunks = mask.bit_chunks();
+    compact_copy_with_count(values, &chunks, mask.valid_count(), out);
 }
 
 /// Compacts `len` tightly packed elements of byte width `width` (`1`, `2`, `4`,
@@ -168,90 +199,8 @@ pub unsafe fn compact_copy_width(
     }
 }
 
-/// Compresses the bits of `src` at positions where `mask` is `1` into the low
-/// `mask.count_ones()` bits of the result using a portable three-way
-/// smallest-loop algorithm: deletes `0`-bits of `mask` when near-full,
-/// otherwise iterates whichever of `src & mask` or `mask & !src` has fewer set
-/// bits.
-#[inline(always)]
-pub fn pext_u64_portable(src: u64, mask: u64) -> u64 {
-    let sv = src & mask;
-    if sv == 0 {
-        return 0;
-    }
-    let ones = mask.count_ones();
-    let all = if ones == 64 {
-        u64::MAX
-    } else {
-        (1u64 << ones) - 1
-    };
-    if sv == mask {
-        return all;
-    }
-    let zeros_in_mask = 64 - ones;
-    let sv_ones = sv.count_ones();
-    let sv_zeros = ones - sv_ones;
-    if zeros_in_mask <= sv_ones && zeros_in_mask <= sv_zeros {
-        pext_u64_delete_zeros(src, mask)
-    } else if sv_ones <= sv_zeros {
-        pext_u64_loop(sv, mask)
-    } else {
-        all & !pext_u64_loop(mask & !src, mask)
-    }
-}
-
-/// Compresses the bits of `src` at positions where `mask` is `1` into the low
-/// `mask.count_ones()` bits of the result, using BMI2 `_pext_u64` on `x86_64`
-/// CPUs with fast BMI2 and [`pext_u64_portable`] elsewhere.
-#[inline(always)]
-pub fn pext_u64(src: u64, mask: u64) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    if crate::cpu::has_fast_bmi2() {
-        // SAFETY: `has_fast_bmi2()` verified BMI2 support.
-        return unsafe { pext_u64_bmi2(src, mask) };
-    }
-    pext_u64_portable(src, mask)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2")]
-#[inline]
-unsafe fn pext_u64_bmi2(src: u64, mask: u64) -> u64 {
-    std::arch::x86_64::_pext_u64(src, mask)
-}
-
-#[inline(always)]
-fn pext_u64_delete_zeros(mut out: u64, mask: u64) -> u64 {
-    let mut zeros = !mask;
-    let mut removed = 0u32;
-    while zeros != 0 {
-        let k = zeros.trailing_zeros() - removed;
-        zeros &= zeros - 1;
-        let lo = (1u64 << k) - 1;
-        out = (out & lo) | ((out >> 1) & !lo);
-        removed += 1;
-    }
-    out
-}
-
-#[inline(always)]
-fn pext_u64_loop(mut active: u64, mask: u64) -> u64 {
-    let mut out = 0u64;
-    while active != 0 {
-        let tz = active.trailing_zeros();
-        let dense_idx = (mask & ((1u64 << tz) - 1)).count_ones();
-        out |= 1u64 << dense_idx;
-        active &= active - 1;
-    }
-    out
-}
-
 pub(crate) fn count_set_bits(chunks: &BitChunks<'_>) -> usize {
-    let words = chunks
-        .iter()
-        .map(|w| w.count_ones() as usize)
-        .sum::<usize>();
-    words + chunks.remainder_bits().count_ones() as usize
+    chunks.count_ones()
 }
 /// For each byte value, the positions of its set bits in ascending order,
 /// one per byte from the low byte, and zero after them.
@@ -889,48 +838,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pext_u64_matches_scalar_reference() {
-        let scalar = |src: u64, mask: u64| -> u64 {
-            let mut out = 0u64;
-            let mut dst = 0u32;
-            for bit in 0..64u32 {
-                if (mask >> bit) & 1 != 0 {
-                    if (src >> bit) & 1 != 0 {
-                        out |= 1u64 << dst;
-                    }
-                    dst += 1;
-                }
-            }
-            out
-        };
-        let edges = [
-            0u64,
-            u64::MAX,
-            1,
-            1u64 << 63,
-            0x5555_5555_5555_5555,
-            0xAAAA_AAAA_AAAA_AAAA,
-            u64::MAX - 1,
-            u64::MAX ^ (1u64 << 63),
-        ];
-        for &m in &edges {
-            for &s in &edges {
-                let want = scalar(s, m);
-                assert_eq!(pext_u64_portable(s, m), want);
-                assert_eq!(pext_u64(s, m), want);
+    fn compact_mask_copy_reuses_known_count_and_covers_boundaries() {
+        let mut rng = StdRng::seed_from_u64(204);
+        for offset in [0usize, 1, 7, 63] {
+            for len in [0usize, 1, 63, 64, 65, 128] {
+                let valid = mixed_validity(&mut rng, offset + len, offset);
+                let bits = bitmap(&valid);
+                let values: Vec<u64> = (0..len as u64).collect();
+                let expected: Vec<u64> = (0..len)
+                    .filter(|&i| valid[offset + i])
+                    .map(|i| i as u64)
+                    .collect();
+                let mask = Mask::with_valid(bits.as_slice(), offset, len, expected.len()).unwrap();
+                let mut out = Vec::with_capacity(expected.len());
+                let cap = out.capacity();
+                compact_mask_copy_into(&values, mask, &mut out);
+                assert_eq!(out.capacity(), cap);
+                assert_eq!(out, expected, "offset={offset} len={len}");
             }
         }
-        let mut rng = StdRng::seed_from_u64(42);
-        for _ in 0..2000 {
-            let s: u64 = rng.random();
-            let m: u64 = match rng.random_range(0..5) {
-                0 => rng.random::<u64>() & rng.random::<u64>() & rng.random::<u64>(),
-                1 => rng.random::<u64>() | rng.random::<u64>() | rng.random::<u64>(),
-                _ => rng.random(),
-            };
-            let want = scalar(s, m);
-            assert_eq!(pext_u64_portable(s, m), want);
-            assert_eq!(pext_u64(s, m), want);
-        }
+    }
+
+    #[test]
+    #[should_panic(expected = "valid count")]
+    fn compact_mask_copy_rejects_mismatched_known_count() {
+        let bits = [0b0000_0101u8];
+        let mask = Mask::with_valid(&bits, 0, 4, 3).unwrap();
+        let mut out = Vec::new();
+        compact_mask_copy_into(&[10u32, 20, 30, 40], mask, &mut out);
     }
 }

@@ -7,7 +7,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{Encoding, PhysicalType};
-use par1_kernel::delta::{DeltaInt, DeltaLayout};
+use par1_kernel::delta::{DeltaBitPackEncoder, DeltaByteArrayEncoder, DeltaInt, DeltaLayout};
 
 use crate::options::WriteOptions;
 
@@ -52,7 +52,8 @@ pub(crate) fn check_encoding(descr: &ColumnDescriptor, props: &WriteOptions) -> 
 
             matches!(encoding, Encoding::PLAIN | Encoding::BYTE_STREAM_SPLIT)
         }
-        PhysicalType::INT96 => encoding == Encoding::PLAIN,
+        // `INT96` writing is unsupported, matching `primitive::try_new`.
+        PhysicalType::INT96 => false,
         // `ArrowWriter` encodes byte arrays itself
         PhysicalType::BYTE_ARRAY => {
             return match encoding {
@@ -163,6 +164,103 @@ impl PageCut {
     }
 }
 
+/// Open-ended delta encoder fed incrementally per page step.
+pub(crate) trait OpenDeltaEncoder {
+    const ENCODING: Encoding;
+
+    fn begin_open(&mut self);
+    fn finish_open(&mut self, staged: &mut Vec<u8>, out: &mut Vec<u8>);
+    fn estimated_len(&self) -> usize;
+}
+
+impl<D: DeltaInt> OpenDeltaEncoder for DeltaBitPackEncoder<D> {
+    const ENCODING: Encoding = Encoding::DELTA_BINARY_PACKED;
+
+    fn begin_open(&mut self) {
+        DeltaBitPackEncoder::begin_open(self);
+    }
+
+    fn finish_open(&mut self, staged: &mut Vec<u8>, out: &mut Vec<u8>) {
+        DeltaBitPackEncoder::finish_open(self, staged, out);
+        out.extend_from_slice(staged);
+        staged.clear();
+    }
+
+    fn estimated_len(&self) -> usize {
+        DeltaBitPackEncoder::estimated_len(self)
+    }
+}
+
+impl OpenDeltaEncoder for DeltaByteArrayEncoder {
+    const ENCODING: Encoding = Encoding::DELTA_BYTE_ARRAY;
+
+    fn begin_open(&mut self) {
+        DeltaByteArrayEncoder::begin_open(self);
+    }
+
+    fn finish_open(&mut self, staged: &mut Vec<u8>, out: &mut Vec<u8>) {
+        DeltaByteArrayEncoder::finish_open(self, staged, out);
+    }
+
+    fn estimated_len(&self) -> usize {
+        DeltaByteArrayEncoder::estimated_len(self)
+    }
+}
+
+/// Incremental page state for an open-ended delta encoder whose encoded size
+/// is checked every [`CUT_STEP`] values.
+#[derive(Debug)]
+pub(crate) struct OpenDelta<E> {
+    pub(crate) encoder: Box<E>,
+    pub(crate) staged: Vec<u8>,
+    cut: PageCut,
+}
+
+impl<E: OpenDeltaEncoder> OpenDelta<E> {
+    pub(crate) fn new(mut encoder: E, page_bytes: usize) -> Self {
+        encoder.begin_open();
+        Self {
+            encoder: Box::new(encoder),
+            staged: Vec::new(),
+            cut: PageCut::new(page_bytes),
+        }
+    }
+
+    /// Maximum values accepted by the next incremental step, or `usize::MAX`
+    /// when `force` finishes an in-progress nested row.
+    pub(crate) fn step_values(&self, force: bool) -> usize {
+        if force {
+            usize::MAX
+        } else {
+            self.cut.step_values()
+        }
+    }
+
+    /// Advances the page cut tracker after appending `values` valid entries.
+    pub(crate) fn took(&mut self, values: usize) {
+        self.cut.took(values, self.encoder.estimated_len());
+    }
+
+    /// Estimated encoded length of the open delta page in bytes.
+    pub(crate) fn estimated_len(&self) -> usize {
+        self.encoder.estimated_len()
+    }
+
+    /// Finalizes the open delta page into `out` and immediately opens the next.
+    pub(crate) fn finish(&mut self, out: &mut Vec<u8>) {
+        self.encoder.finish_open(&mut self.staged, out);
+        self.encoder.begin_open();
+        self.cut.reset();
+    }
+
+    /// Drops the open page without emitting bytes.
+    pub(crate) fn clear(&mut self) {
+        self.encoder.begin_open();
+        self.staged.clear();
+        self.cut.reset();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,7 +309,7 @@ mod tests {
             ("b", &[0, 1][..]),
             ("i", &[0, 2, 5]),
             ("l", &[0, 2, 5]),
-            ("t", &[0]),
+            ("t", &[]),
             ("f", &[0, 5]),
             ("d", &[0, 5]),
             ("s", &[0, 3, 4]),

@@ -15,25 +15,19 @@
 //!    one pass.
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::types::Encoding;
 use par1_ir::IrColumn;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::schema::IrType;
 
-use super::page::{PageDecoder, PageStage, sparse_page_mismatch};
+use super::page::{LevelsPage, PageDecoder, PageStage, ParsedPage, is_plain, sparse_page_mismatch};
 use super::{FlatLeaf, read_page_on};
-use crate::compact::compact_column;
-use crate::page::DataHeader;
-use crate::selection::{MaskSlice, MaskSliceRuns, WindowSelection};
-use crate::value::bytes::plain_source::StreamSource;
-use crate::value::bytes::{
-    ViewRetentionBudget, page_supply, select_plain_views_direct_pack_from,
-    skip_plain_bytes_streamed,
-};
-use crate::value::extent::{ExtentMask, PageExtent, estimate_pinned_bytes};
+use crate::compact::compact_column_view;
+use crate::selection::{MaskSlice, MaskSliceRuns, SelectionView, WindowSelection};
+use crate::value::bytes::{page_supply, select_plain_views_direct_pack_from};
+use crate::value::dict_filter::is_dict_encoding;
+use crate::value::extent::{ExtentMask, PageExtent};
 use crate::value::{
-    Batch, BufMode, DynValueDecoder, MAX_RESERVE, MaskedStep, PageCtl, PendingSparseDict,
-    SPARSE_DICT_MIN_ENTRIES, SelectCtl, known,
+    Batch, BufMode, DynValueDecoder, MAX_RESERVE, MaskedStep, PageCtl, PendingSparseDict, SelectCtl,
 };
 
 /// Decodes selected runs (`avg_run >= 32`) directly against the materialized
@@ -172,34 +166,35 @@ impl FlatLeaf {
         data_type: &IrType,
         compact_views: bool,
     ) -> Result<(IrColumn, usize)> {
-        match sel {
-            WindowSelection::All(n) => {
-                let arr = self.read_rows_with(*n, compact_views)?;
+        let full_mask = match sel.as_view() {
+            SelectionView::All(n) => {
+                let arr = self.read_rows_with(n, compact_views)?;
                 let consumed = arr.len();
                 return Ok((arr, consumed));
             }
-            WindowSelection::None(n) => {
-                let skipped = self.skip_rows_deferred(*n)?;
-                let arr = self.values.finish_ir(0, None)?;
+            SelectionView::Empty(n) => {
+                let skipped = self.skip_rows_deferred(n)?;
+                let arr = self.values.finish_ir(None)?;
+                debug_assert_eq!(arr.len(), 0);
                 return Ok((arr, skipped));
             }
-            WindowSelection::Mask { .. } => {}
-        }
+            SelectionView::Mask(mask) => mask,
+        };
 
-        let avail = usize::try_from(self.rows_left).unwrap_or(usize::MAX);
-        let mut total = sel.len().min(avail);
-        if total == 0 {
-            return Ok((self.values.finish_ir(0, None)?, 0));
-        }
-
-        let mut full_mask = sel
-            .as_mask_slice()
-            .expect("Mask variant")
-            .subslice(0, total);
-        if full_mask.is_empty() {
-            let skipped = self.skip_rows_deferred(total)?;
-            return Ok((self.values.finish_ir(0, None)?, skipped));
-        }
+        let mut total = self.rows.clamp(full_mask.len());
+        let mut full_mask = match SelectionView::from_mask_slice(full_mask.subslice(0, total)) {
+            SelectionView::Empty(0) => return Ok((self.values.finish_ir(None)?, 0)),
+            SelectionView::Empty(n) => {
+                let skipped = self.skip_rows_deferred(n)?;
+                return Ok((self.values.finish_ir(None)?, skipped));
+            }
+            SelectionView::All(n) => {
+                let arr = self.read_rows_with(n, compact_views)?;
+                let consumed = arr.len();
+                return Ok((arr, consumed));
+            }
+            SelectionView::Mask(mask) => mask,
+        };
 
         let max_rows = self.values.max_rows();
         if full_mask.selected() > max_rows {
@@ -224,71 +219,29 @@ impl FlatLeaf {
         nulls: Option<par1_ir::Validity>,
         compact_views: bool,
     ) -> Result<IrColumn> {
-        if compact_views {
-            self.values.finish_selected_ir(len, nulls)
+        let col = if compact_views {
+            self.values.finish_selected_ir(nulls)?
         } else {
-            self.values.finish_ir(len, nulls)
-        }
+            self.values.finish_ir(nulls)?
+        };
+        debug_assert_eq!(col.len(), len);
+        Ok(col)
     }
 
-    /// Whether `header` should open [`PageStage::Decompressing`] for tiled
-    /// `DirectPack` selective view decoding (skipping dead tails without
-    /// decompressing them).
-    fn can_stream_plain_direct_pack(
+    fn flush_pending_dict(
         &mut self,
-        header: &DataHeader,
-        demand: &PageExtent<'_>,
+        pending_dict: &mut PendingSparseDict,
         compact_views: bool,
-    ) -> bool {
-        if !compact_views
-            || header.encoding.known() != Some(Encoding::PLAIN)
-            || !self.pages.supports_streaming(&header.body)
-        {
-            return false;
-        }
-        let page_bytes = header.body.uncompressed_size();
-        if page_bytes < (16 << 10) {
-            return false;
-        }
-        let Some(views) = self.values.as_views() else {
-            return false;
-        };
-        let budget = views.retention_budget();
-        demand.buf_mode(true, header.rows, false, page_bytes, budget) == BufMode::Pack
-    }
-
-    /// Promotes a deferred [`PageStage::Parsed`] or [`PageStage::LevelsOpened`]
-    /// page into [`PageStage::Decompressing`] when the current selective window
-    /// targets `DirectPack` views, avoiding eager whole-page materialization.
-    fn try_open_plain_stream_from_deferred(
-        &mut self,
-        full_mask: MaskSlice<'_>,
-        consumed: usize,
-        span: usize,
-        clustered: bool,
-    ) -> Result<bool> {
-        let Some((header, rows_consumed, page_rows_left)) =
-            self.page.as_ref().and_then(|page| match &page.stage {
-                PageStage::Parsed { header, .. } | PageStage::LevelsOpened { header, .. } => {
-                    Some((header.clone(), page.rows_consumed, page.rows_left()))
-                }
-                _ => None,
-            })
-        else {
-            return Ok(false);
-        };
-        let demand = PageExtent::classify(
-            Some(full_mask),
-            consumed,
-            span,
-            span == page_rows_left,
-            clustered,
-            true,
-        );
-        if !self.can_stream_plain_direct_pack(&header, &demand, true) {
-            return Ok(false);
-        }
-        self.open_plain_stream_at(header, rows_consumed)
+        retain_cursor: bool,
+    ) -> Result<()> {
+        pending_dict.flush(
+            self.values.as_mut(),
+            &mut self.pages,
+            &mut self.dictionary,
+            &mut self.batch,
+            !compact_views,
+            retain_cursor,
+        )
     }
 
     /// Decodes a selected window directly from an open
@@ -302,30 +255,21 @@ impl FlatLeaf {
         span: usize,
         compact_views: bool,
         clustered: bool,
-        need_view_pack_count: bool,
     ) -> Result<bool> {
-        if !need_view_pack_count {
+        let page = self.page.as_mut().expect("caller guarantees Decompressing");
+        let page_rows_left = page.rows_left();
+        let total_rows = page.total_rows;
+        let PageStage::Decompressing(stream) = &mut page.stage else {
             return Ok(false);
-        }
-        let (page_rows_left, total_rows, page_bytes, is_plain) = {
-            let page = self.page.as_ref().expect("caller guarantees Decompressing");
-            let PageStage::Decompressing { header, stream, .. } = &page.stage else {
-                return Ok(false);
-            };
-            (
-                page.rows_left(),
-                page.total_rows,
-                stream.uncompressed_size(),
-                header.encoding.known() == Some(Encoding::PLAIN),
-            )
         };
-        if !is_plain {
+        if !is_plain(&stream.header) {
             return Ok(false);
         }
+        let page_bytes = stream.uncompressed_size();
 
         let is_page_tail = span == page_rows_left;
         let demand = PageExtent::classify(
-            Some(full_mask),
+            SelectionView::from_mask_slice(full_mask),
             consumed,
             span,
             is_page_tail,
@@ -337,17 +281,18 @@ impl FlatLeaf {
         let Some(views) = self.values.as_views() else {
             return Ok(false);
         };
-        let budget = views.retention_budget();
-        let pack_mode = demand.buf_mode(compact_views, total_rows, false, page_bytes, budget);
-        if pack_mode != BufMode::Pack {
+        if views.extent_buf_mode(&demand, None, compact_views, total_rows, page_bytes)
+            != BufMode::Pack
+        {
             return Ok(false);
         }
 
         let active = match demand.mask {
             ExtentMask::Masked { active, .. } => active,
-            ExtentMask::Runs { full, offset } => full.subslice(offset, span),
             ExtentMask::Full => full_mask.subslice(consumed, span),
-            ExtentMask::Hole => unreachable!("caller verifies any_in"),
+            ExtentMask::Hole | ExtentMask::Runs { .. } => {
+                unreachable!("caller verifies any_in and classify sets need_selected_count = true")
+            }
         };
         let bounds = active.selected_bounds().expect("caller verifies any_in");
         let selected = active.selected();
@@ -360,71 +305,31 @@ impl FlatLeaf {
             active.subslice(lead, active_end - lead)
         };
 
-        {
-            let Self {
-                pages,
-                page,
-                values: decoder,
-                scratch,
-                batch,
-                max_def,
-                ..
-            } = self;
-            let nullable = *max_def > 0;
-            let page = page.as_mut().expect("caller guarantees Decompressing");
-            let PageStage::Decompressing {
-                stream,
-                levels,
-                values_start,
-                val_pos,
-                deferred_value_skips,
-                ..
-            } = &mut page.stage
-            else {
-                unreachable!()
-            };
-            let tile_step = stream.preferred_tile_bytes().max(32 << 10);
-            let lead_vals = if lead == 0 {
-                0
-            } else if nullable {
-                levels.decoder_mut().count_max(lead)?
-            } else {
-                lead
-            };
-            let pre_skip = std::mem::take(deferred_value_skips) + lead_vals;
-            if pre_skip > 0 {
-                skip_plain_bytes_streamed(pages, stream, val_pos, pre_skip, tile_step)?;
-            }
-            let views = decoder.as_views().expect("checked above");
-            views.reserve_views(selected)?;
-            let est = page_supply(
-                page_bytes.saturating_sub(*values_start),
-                selected,
-                total_rows,
-            );
-            let mut source = StreamSource::new(pages, stream, tile_step);
-            select_plain_views_direct_pack_from(
-                nullable,
-                levels.decoder_mut(),
-                &mut source,
-                val_pos,
-                &sub_active,
-                scratch,
-                batch,
-                views,
-                est,
-            )?;
-            if trail_rows > 0 && !is_page_tail {
-                let trail_vals = if nullable {
-                    levels.decoder_mut().count_max(trail_rows)?
-                } else {
-                    trail_rows
-                };
-                *deferred_value_skips += trail_vals;
-            }
-            page.advance(span);
+        let tile_step = stream.read_tile_step();
+        stream.flush_skips(lead, &self.levels, tile_step)?;
+        views.reserve_views(selected)?;
+        let est = page_supply(
+            page_bytes.saturating_sub(stream.values_start),
+            selected,
+            total_rows,
+        );
+        let nullable = self.levels.is_nullable();
+        let (level_dec, mut source, val_pos) = stream.split_for_read(tile_step);
+        select_plain_views_direct_pack_from(
+            nullable,
+            level_dec,
+            &mut source,
+            val_pos,
+            &sub_active,
+            self.levels.bits_mut(),
+            &mut self.batch,
+            views,
+            est,
+        )?;
+        if trail_rows > 0 && !is_page_tail {
+            stream.defer_trailing_rows(trail_rows, &self.levels)?;
         }
-        self.retire_page_if_empty()?;
+        self.advance_open_page(span)?;
         Ok(true)
     }
 
@@ -439,37 +344,11 @@ impl FlatLeaf {
         window_rows: usize,
         initial_rows_left: u64,
     ) -> Option<usize> {
-        if !compact_views
-            || !self.values.supports_sparse_dict()
-            || self.dictionary.decoded.is_some()
-            || self.dictionary.filter.is_some()
-        {
+        if !compact_views || !self.values.supports_sparse_dict() {
             return None;
         }
-        let dict_hdr = self.dictionary.pending.as_ref()?;
-        if !matches!(
-            known(dict_hdr.encoding).ok()?,
-            Encoding::PLAIN | Encoding::PLAIN_DICTIONARY
-        ) {
-            return None;
-        }
-        let dict_len = dict_hdr.num_values as usize;
-        if dict_len < SPARSE_DICT_MIN_ENTRIES {
-            return None;
-        }
-        if window_selected == 0 {
-            return Some(dict_len);
-        }
-        if self.dictionary.sparse_resolved {
-            return None;
-        }
-        let rows_left = usize::try_from(initial_rows_left).unwrap_or(usize::MAX);
-        let est_rg_selected = if window_rows > 0 && rows_left > window_rows {
-            window_selected.saturating_mul(rows_left.div_ceil(window_rows))
-        } else {
-            window_selected
-        };
-        (est_rg_selected.saturating_mul(8) <= dict_len).then_some(dict_len)
+        self.dictionary
+            .sparse_dict_len(window_selected, window_rows, initial_rows_left)
     }
 
     /// Collects surviving dictionary keys and validity for `span` rows of a
@@ -494,7 +373,7 @@ impl FlatLeaf {
         if self
             .batch
             .len()
-            .saturating_add(pending.slots)
+            .saturating_add(pending.len())
             .saturating_add(selected_in_span)
             > self.values.max_rows()
         {
@@ -509,93 +388,70 @@ impl FlatLeaf {
         };
         let active_span = span - dead_tail;
         let bound = dict_len as u32;
-        let max_def = self.max_def;
-        {
-            let Self { page, scratch, .. } = self;
-            let page = page.as_mut().expect("DictKeysOpened page present");
-            let PageStage::DictKeysOpened {
-                pinned,
-                values_consumed,
-                ..
-            } = &mut page.stage
-            else {
-                unreachable!("caller verified DictKeysOpened");
-            };
-            let dk = pinned.get_mut();
-            let mut pos = 0usize;
-            for run in full_mask.runs_in(consumed, active_span) {
-                if run.start > pos {
-                    let gap = run.start - pos;
-                    let dense = if max_def > 0 {
-                        dk.levels.count_max(gap)?
-                    } else {
-                        gap
-                    };
-                    if dense > 0 {
-                        dk.indices.skip(dense)?;
-                        *values_consumed += dense;
-                    }
+        let nullable = self.levels.is_nullable();
+        let page = self.page.as_mut().expect("DictKeysOpened page present");
+        let PageStage::DictKeysOpened(dk) = &mut page.stage else {
+            unreachable!("caller verified DictKeysOpened");
+        };
+        let mut pos = 0usize;
+        for run in full_mask.runs_in(consumed, active_span) {
+            if run.start > pos {
+                let gap = run.start - pos;
+                let dense = self
+                    .levels
+                    .count_valid(&mut dk.pinned.get_mut().levels, gap)?;
+                if dense > 0 {
+                    dk.skip_values(dense)?;
                 }
-                let run_len = run.end - run.start;
-                if max_def == 0 {
-                    dk.indices
-                        .decode_checked(run_len, bound, &mut pending.keys)?;
+            }
+            let (levels, indices, values_consumed) = dk.split_mut();
+            let run_len = run.end - run.start;
+            if !nullable {
+                indices.decode_checked(run_len, bound, &mut pending.keys)?;
+                *values_consumed += run_len;
+                pending.push_valid(run_len);
+            } else {
+                let k = levels.skip_max_runs(run_len)?;
+                if k == run_len {
+                    indices.decode_checked(run_len, bound, &mut pending.keys)?;
                     *values_consumed += run_len;
                     pending.push_valid(run_len);
                 } else {
-                    let k = dk.levels.skip_max_runs(run_len)?;
-                    if k == run_len {
-                        dk.indices
-                            .decode_checked(run_len, bound, &mut pending.keys)?;
-                        *values_consumed += run_len;
-                        pending.push_valid(run_len);
+                    if k > 0 {
+                        indices.decode_checked(k, bound, &mut pending.keys)?;
+                        *values_consumed += k;
+                        pending.push_valid(k);
+                    }
+                    let rem = run_len - k;
+                    let scratch = self.levels.bits_mut();
+                    scratch.truncate(0);
+                    let nulls = levels.decode_validity(rem, scratch)?;
+                    let valid = rem - nulls;
+                    if valid > 0 {
+                        indices.decode_checked(valid, bound, &mut pending.keys)?;
+                        *values_consumed += valid;
+                    }
+                    if nulls == 0 {
+                        pending.push_valid(rem);
+                    } else if valid == 0 {
+                        pending.push_nulls(rem);
                     } else {
-                        if k > 0 {
-                            dk.indices.decode_checked(k, bound, &mut pending.keys)?;
-                            *values_consumed += k;
-                            pending.push_valid(k);
-                        }
-                        let rem = run_len - k;
-                        scratch.truncate(0);
-                        let nulls = dk.levels.decode_validity(rem, scratch)?;
-                        let valid = rem - nulls;
-                        if valid > 0 {
-                            dk.indices.decode_checked(valid, bound, &mut pending.keys)?;
-                            *values_consumed += valid;
-                        }
-                        if nulls == 0 {
-                            pending.push_valid(rem);
-                        } else if valid == 0 {
-                            pending.push_nulls(rem);
-                        } else {
-                            pending.push_bits(scratch.as_slice(), rem);
-                        }
+                        pending.push_bits(scratch.as_slice(), rem);
                     }
                 }
-                pos = run.end;
             }
-            if pos < active_span {
-                let trail = active_span - pos;
-                let dense = if max_def > 0 {
-                    dk.levels.count_max(trail)?
-                } else {
-                    trail
-                };
-                if dense > 0 {
-                    dk.indices.skip(dense)?;
-                    *values_consumed += dense;
-                }
+            pos = run.end;
+        }
+        if pos < active_span {
+            let trail = active_span - pos;
+            let dense = self
+                .levels
+                .count_valid(&mut dk.pinned.get_mut().levels, trail)?;
+            if dense > 0 {
+                dk.skip_values(dense)?;
             }
         }
-        if dead_tail > 0 {
-            self.retire_page_now()?;
-        } else {
-            self.page
-                .as_mut()
-                .expect("DictKeysOpened page present")
-                .advance(span);
-            self.retire_page_if_empty()?;
-        }
+        self.advance_open_page(span)?;
         Ok(true)
     }
 
@@ -615,7 +471,7 @@ impl FlatLeaf {
         let mut consumed = 0usize;
         let need_view_pack_count = compact_views && self.values.as_views().is_some();
         let window_selected = full_mask.selected();
-        let initial_rows_left = self.rows_left;
+        let initial_rows_left = self.rows.left;
         let mut pending_dict = PendingSparseDict::default();
 
         while consumed < total {
@@ -623,105 +479,20 @@ impl FlatLeaf {
                 continue;
             }
 
-            if let Some(page) = self.page.as_ref()
-                && !page.is_materialized()
-            {
-                let span = page.rows_left().min(total - consumed);
-                let is_dict_keys = matches!(page.stage, PageStage::DictKeysOpened { .. });
-                let is_deferred_dict = matches!(
-                    page.stage,
-                    PageStage::Parsed { .. } | PageStage::LevelsOpened { .. }
-                ) && page.unmaterialized_header().is_some_and(|h| {
-                    matches!(
-                        known(h.encoding).ok(),
-                        Some(Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY)
-                    )
-                });
-                let is_decompressing = page.is_decompressing();
-                if !full_mask.any_in(consumed, span) {
-                    let s = self.skip_rows(span)?;
-                    consumed += s;
-                    if s < span {
-                        break;
-                    }
-                    continue;
-                }
-                if let Some(dict_len) =
-                    self.sparse_dict_len(compact_views, window_selected, total, initial_rows_left)
-                {
-                    if is_dict_keys {
-                        if self.collect_selected_dict_keys(
-                            full_mask,
-                            consumed,
-                            span,
-                            dict_len,
-                            &mut pending_dict,
-                        )? {
-                            consumed += span;
-                            self.cursor_row += span as u64;
-                            self.rows_left -= span as u64;
-                            continue;
-                        }
-                    } else if is_deferred_dict {
-                        let old = self.page.take().expect("checked");
-                        let rows_consumed = old.rows_consumed;
-                        let (PageStage::Parsed { header, .. }
-                        | PageStage::LevelsOpened { header, .. }) = old.stage
-                        else {
-                            unreachable!()
-                        };
-                        self.load_dict_keys_only(header, rows_consumed)?;
-                        continue;
-                    }
-                }
-                pending_dict.flush(
-                    self.values.as_mut(),
-                    &mut self.pages,
-                    &mut self.dictionary,
-                    &mut self.batch,
-                    !compact_views,
-                    true,
-                )?;
-                if is_decompressing
-                    && self.read_selected_stream_page(
-                        full_mask,
-                        consumed,
-                        span,
-                        compact_views,
-                        clustered,
-                        need_view_pack_count,
-                    )?
-                {
-                    consumed += span;
-                    self.cursor_row += span as u64;
-                    self.rows_left -= span as u64;
-                    continue;
-                }
-                if need_view_pack_count
-                    && self
-                        .try_open_plain_stream_from_deferred(full_mask, consumed, span, clustered)?
-                {
-                    continue;
-                }
-                self.materialize_page()?;
-                continue;
-            }
-
-            let demand = if self.page.is_none() {
+            if self.page.is_none() {
                 let Some(header) = self.next_data_page()? else {
                     if self.pages.is_sparse() && !full_mask.any_in(consumed, total - consumed) {
-                        let s = self.skip_rows(total - consumed)?;
-                        consumed += s;
+                        consumed += self.skip_rows(total - consumed)?;
                     }
                     break;
                 };
                 if let Some(loc) = header.location {
-                    if loc.first_row_index > self.cursor_row {
-                        let gap = usize::try_from(loc.first_row_index - self.cursor_row)
+                    if loc.first_row_index > self.rows.cursor {
+                        let gap = usize::try_from(loc.first_row_index - self.rows.cursor)
                             .unwrap_or(usize::MAX);
                         let gap_in_win = gap.min(total - consumed);
                         if full_mask.any_in(consumed, gap_in_win) {
-                            return Err(sparse_page_mismatch(loc, self.cursor_row));
+                            return Err(sparse_page_mismatch(loc, self.rows.cursor));
                         }
                         self.stashed = Some(header);
                         let s = self.skip_rows(gap_in_win)?;
@@ -730,84 +501,23 @@ impl FlatLeaf {
                             break;
                         }
                         continue;
-                    } else if loc.first_row_index < self.cursor_row {
-                        return Err(sparse_page_mismatch(loc, self.cursor_row));
+                    } else if loc.first_row_index < self.rows.cursor {
+                        return Err(sparse_page_mismatch(loc, self.rows.cursor));
                     }
                 }
                 if header.rows == 0 {
                     continue;
                 }
+                self.page = Some(PageDecoder::parsed(header, 0, true));
+                continue;
+            }
 
-                let span = header.rows.min(total - consumed);
-                let demand = PageExtent::classify(
-                    Some(full_mask),
-                    consumed,
-                    span,
-                    span == header.rows,
-                    clustered,
-                    need_view_pack_count,
-                );
-                if demand.is_hole() {
-                    if demand.is_page_tail {
-                        consumed += header.rows;
-                        self.cursor_row += header.rows as u64;
-                        self.rows_left -= header.rows as u64;
-                        self.pages.record_page_skipped();
-                        continue;
-                    }
-                    self.page = Some(PageDecoder::parsed(header, span, true));
-                    consumed += span;
-                    self.cursor_row += span as u64;
-                    self.rows_left -= span as u64;
-                    break;
-                }
-
-                if matches!(
-                    known(header.encoding)?,
-                    Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-                ) && self
-                    .sparse_dict_len(compact_views, window_selected, total, initial_rows_left)
-                    .is_some()
-                {
-                    self.load_dict_keys_only(header, 0)?;
-                    continue;
-                }
-
-                pending_dict.flush(
-                    self.values.as_mut(),
-                    &mut self.pages,
-                    &mut self.dictionary,
-                    &mut self.batch,
-                    !compact_views,
-                    true,
-                )?;
-                if self.can_stream_plain_direct_pack(&header, &demand, compact_views)
-                    && self.open_plain_stream(header.clone())?
-                {
-                    continue;
-                }
-                self.load(&header)?;
-                demand
-            } else {
-                pending_dict.flush(
-                    self.values.as_mut(),
-                    &mut self.pages,
-                    &mut self.dictionary,
-                    &mut self.batch,
-                    !compact_views,
-                    true,
-                )?;
-                let page_rows = self.page.as_ref().expect("materialized above").rows_left();
-                let span = page_rows.min(total - consumed);
-                let demand = PageExtent::classify(
-                    Some(full_mask),
-                    consumed,
-                    span,
-                    span == page_rows,
-                    clustered,
-                    need_view_pack_count,
-                );
-                if demand.is_hole() {
+            if let Some(page) = self.page.as_ref()
+                && !page.is_materialized()
+            {
+                let page_rows_left = page.rows_left();
+                let span = page_rows_left.min(total - consumed);
+                if !full_mask.any_in(consumed, span) {
                     let s = self.skip_rows(span)?;
                     consumed += s;
                     if s < span {
@@ -815,49 +525,148 @@ impl FlatLeaf {
                     }
                     continue;
                 }
-                demand
-            };
+                match &page.stage {
+                    PageStage::DictKeysOpened(_) => {
+                        if let Some(dict_len) = self.sparse_dict_len(
+                            compact_views,
+                            window_selected,
+                            total,
+                            initial_rows_left,
+                        ) && self.collect_selected_dict_keys(
+                            full_mask,
+                            consumed,
+                            span,
+                            dict_len,
+                            &mut pending_dict,
+                        )? {
+                            consumed += span;
+                            continue;
+                        }
+                        self.flush_pending_dict(&mut pending_dict, compact_views, true)?;
+                    }
+                    PageStage::Parsed(ParsedPage { header, .. })
+                    | PageStage::LevelsOpened(LevelsPage { header, .. }) => {
+                        if is_dict_encoding(header.encoding)
+                            && self
+                                .sparse_dict_len(
+                                    compact_views,
+                                    window_selected,
+                                    total,
+                                    initial_rows_left,
+                                )
+                                .is_some()
+                        {
+                            let old = self.page.take().expect("checked");
+                            let rows_consumed = old.rows_consumed;
+                            let (PageStage::Parsed(ParsedPage { header, .. })
+                            | PageStage::LevelsOpened(LevelsPage { header, .. })) = old.stage
+                            else {
+                                unreachable!()
+                            };
+                            self.load_dict_keys_only(header, rows_consumed)?;
+                            continue;
+                        }
+                        let stream_candidate = compact_views
+                            && is_plain(header)
+                            && self.pages.supports_streaming(&header.body)
+                            && header.body.uncompressed_size() >= (16 << 10);
+                        self.flush_pending_dict(&mut pending_dict, compact_views, true)?;
+                        if stream_candidate && let Some(views) = self.values.as_views() {
+                            let page = self.page.as_ref().expect("checked");
+                            let header = page.unmaterialized_header().expect("checked");
+                            let demand = PageExtent::classify(
+                                SelectionView::from_mask_slice(full_mask),
+                                consumed,
+                                span,
+                                span == page_rows_left,
+                                clustered,
+                                true,
+                            );
+                            if views.extent_buf_mode(
+                                &demand,
+                                None,
+                                true,
+                                header.rows,
+                                header.body.uncompressed_size(),
+                            ) == BufMode::Pack
+                            {
+                                let header = header.clone();
+                                let rows_consumed = page.rows_consumed;
+                                if self.open_plain_stream_at(header, rows_consumed)? {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    PageStage::Decompressing(_) => {
+                        self.flush_pending_dict(&mut pending_dict, compact_views, true)?;
+                        if need_view_pack_count
+                            && self.read_selected_stream_page(
+                                full_mask,
+                                consumed,
+                                span,
+                                compact_views,
+                                clustered,
+                            )?
+                        {
+                            consumed += span;
+                            continue;
+                        }
+                    }
+                    PageStage::Materialized(_) => unreachable!("checked !is_materialized"),
+                }
+                self.materialize_page()?;
+                continue;
+            }
+
+            self.flush_pending_dict(&mut pending_dict, compact_views, true)?;
+            let page_rows = self.page.as_ref().expect("materialized above").rows_left();
+            let span = page_rows.min(total - consumed);
+            let demand = PageExtent::classify(
+                SelectionView::from_mask_slice(full_mask),
+                consumed,
+                span,
+                span == page_rows,
+                clustered,
+                need_view_pack_count,
+            );
+            if demand.is_hole() {
+                let s = self.skip_rows(span)?;
+                consumed += s;
+                if s < span {
+                    break;
+                }
+                continue;
+            }
 
             self.flush_deferred_value_skips()?;
-            let pack_mode = if need_view_pack_count {
-                let budget = self
-                    .values
-                    .as_views()
-                    .map_or_else(ViewRetentionBudget::default, |v| v.retention_budget());
+            let pack_mode = {
                 let page = self.page.as_mut().expect("materialized above");
                 let total_rows = page.total_rows;
                 let data = page.as_materialized_mut().expect("materialized above");
-                let page_bytes = data.buffer().len();
-                let was_shared = data.shared_zero_copy;
-                let mode =
-                    demand.buf_mode(compact_views, total_rows, was_shared, page_bytes, budget);
-                if mode == BufMode::Pin {
-                    data.shared_zero_copy = true;
-                    let selected = demand.selected_count().unwrap_or(demand.len);
-                    let (live, waste) =
-                        estimate_pinned_bytes(page_bytes, selected, total_rows, was_shared);
-                    if let Some(views) = self.values.as_views() {
-                        views.record_pinned_bytes(live, waste);
+                let (page_id, page_bytes) = (data.id, data.buffer().len());
+                match self.values.as_views() {
+                    Some(views) if compact_views => {
+                        views.acquire_extent_buf_mode(&demand, page_id, total_rows, page_bytes)
+                    }
+                    Some(views) => {
+                        views.mark_page_shared(page_id);
+                        BufMode::Auto
+                    }
+                    None => {
+                        if !compact_views {
+                            self.shared_page = Some(page_id);
+                        }
+                        BufMode::Auto
                     }
                 }
-                mode
-            } else {
-                if !compact_views {
-                    self.page
-                        .as_mut()
-                        .and_then(PageDecoder::as_materialized_mut)
-                        .expect("materialized above")
-                        .shared_zero_copy = true;
-                }
-                BufMode::Auto
             };
 
             // Fast path when every row in the page slice is selected.
             if matches!(demand.mask, ExtentMask::Full) {
                 let got = self.read_page(demand.len, pack_mode)?;
                 consumed += got;
-                self.cursor_row += got as u64;
-                self.rows_left -= got as u64;
+                self.rows.advance(got);
                 self.retire_page_if_empty()?;
                 if got < demand.len {
                     break;
@@ -871,31 +680,21 @@ impl FlatLeaf {
                 let runs = demand
                     .clustered_runs(active_span)
                     .expect("non-empty non-All clustered demand");
-                let (got, short_read) = {
-                    let Self {
-                        page,
-                        values: decoder,
-                        scratch,
-                        batch,
-                        max_def,
-                        ..
-                    } = self;
-                    let page = page.as_mut().expect("materialized above");
-                    read_page_clustered(
-                        page,
-                        decoder.as_mut(),
-                        scratch,
-                        batch,
-                        *max_def > 0,
-                        active_span,
-                        runs,
-                        pack_mode,
-                    )?
-                };
+                let nullable = self.levels.is_nullable();
+                let page = self.page.as_mut().expect("materialized above");
+                let (got, short_read) = read_page_clustered(
+                    page,
+                    self.values.as_mut(),
+                    self.levels.bits_mut(),
+                    &mut self.batch,
+                    nullable,
+                    active_span,
+                    runs,
+                    pack_mode,
+                )?;
                 if got > 0 {
                     consumed += got;
-                    self.cursor_row += got as u64;
-                    self.rows_left -= got as u64;
+                    self.rows.advance(got);
                     self.retire_page_if_empty()?;
                 }
                 if short_read {
@@ -903,10 +702,8 @@ impl FlatLeaf {
                 }
                 if tail_rows > 0 {
                     debug_assert!(demand.is_page_tail);
-                    self.retire_page_now()?;
+                    self.advance_open_page(tail_rows)?;
                     consumed += tail_rows;
-                    self.cursor_row += tail_rows as u64;
-                    self.rows_left -= tail_rows as u64;
                 }
                 continue;
             }
@@ -922,16 +719,8 @@ impl FlatLeaf {
             debug_assert_eq!(active_span, page_mask.len());
 
             let outcome = {
-                let Self {
-                    page,
-                    values: decoder,
-                    scratch,
-                    scratch_keys,
-                    batch,
-                    max_def,
-                    ..
-                } = self;
-                let page = page.as_mut().expect("materialized above");
+                let nullable = self.levels.is_nullable();
+                let page = self.page.as_mut().expect("materialized above");
                 let page_rows_left = page.rows_left();
                 let data = page.as_materialized_mut().expect("materialized above");
                 let (decoders, buffer) = data.pinned.split_mut();
@@ -943,38 +732,31 @@ impl FlatLeaf {
                     buf_mode: pack_mode,
                 };
                 let mut select_ctx = SelectCtl {
-                    nullable: *max_def > 0,
+                    nullable,
                     levels: &mut decoders.levels,
                     page: &page_ctx,
                     sel: &page_mask,
-                    scratch,
-                    scratch_keys,
-                    batch,
+                    scratch: self.levels.bits_mut(),
+                    scratch_keys: &mut self.scratch_keys,
+                    batch: &mut self.batch,
                 };
-                decoder.select_page(decoders.values.as_mut(), &mut select_ctx)?
+                self.values
+                    .select_page(decoders.values.as_mut(), &mut select_ctx)?
             };
 
             match outcome {
                 MaskedStep::Done(consumed_rows) => {
                     if consumed_rows > 0 {
-                        self.page
-                            .as_mut()
-                            .expect("materialized above")
-                            .advance(consumed_rows);
+                        self.advance_open_page(consumed_rows)?;
                         consumed += consumed_rows;
-                        self.cursor_row += consumed_rows as u64;
-                        self.rows_left -= consumed_rows as u64;
-                        self.retire_page_if_empty()?;
                     }
                     if consumed_rows < active_span {
                         break;
                     }
                     if dead_tail > 0 {
                         debug_assert!(demand.is_page_tail);
-                        self.retire_page_now()?;
+                        self.advance_open_page(dead_tail)?;
                         consumed += dead_tail;
-                        self.cursor_row += dead_tail as u64;
-                        self.rows_left -= dead_tail as u64;
                     }
                 }
                 MaskedStep::Fallback => {
@@ -994,22 +776,21 @@ impl FlatLeaf {
                     let active_len = bounds.end - bounds.start;
                     let got = self.read_page(active_len, BufMode::Auto)?;
                     consumed += got;
-                    self.cursor_row += got as u64;
-                    self.rows_left -= got as u64;
+                    self.rows.advance(got);
                     self.retire_page_if_empty()?;
                     let (raw_len, nulls) = self.batch.take_ir();
                     debug_assert_eq!(raw_len, got);
-                    let raw = self.values.finish_ir(raw_len, nulls)?;
-                    let active_sel = page_mask.subslice(bounds.start, got).to_window_selection();
-                    let compacted = compact_column(raw, data_type, &active_sel)?;
+                    let raw = self.values.finish_ir(nulls)?;
+                    debug_assert_eq!(raw.len(), raw_len);
+                    let active_sel =
+                        SelectionView::from_mask_slice(page_mask.subslice(bounds.start, got));
+                    let compacted = compact_column_view(raw, data_type, active_sel)?;
                     if got == active_len {
                         let trail = demand.len - bounds.end;
                         if trail > 0 {
                             if demand.is_page_tail {
-                                self.retire_page_now()?;
+                                self.advance_open_page(trail)?;
                                 consumed += trail;
-                                self.cursor_row += trail as u64;
-                                self.rows_left -= trail as u64;
                             } else {
                                 let s = self.skip_rows(trail)?;
                                 consumed += s;
@@ -1021,19 +802,12 @@ impl FlatLeaf {
             }
         }
 
-        let retain_cursor = self.rows_left > 0;
-        pending_dict.flush(
-            self.values.as_mut(),
-            &mut self.pages,
-            &mut self.dictionary,
-            &mut self.batch,
-            !compact_views,
-            retain_cursor,
-        )?;
+        let retain_cursor = self.rows.left > 0;
+        self.flush_pending_dict(&mut pending_dict, compact_views, retain_cursor)?;
         if consumed == 0 && total > 0 {
             return Err(ParquetError::general_fmt(format_args!(
                 "column chunk read no row of the {} it has left",
-                self.rows_left
+                self.rows.left
             )));
         }
         let (len, nulls) = self.batch.take_ir();

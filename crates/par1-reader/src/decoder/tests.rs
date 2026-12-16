@@ -208,7 +208,6 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
 #[test]
 fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
     use crate::{ColumnTarget, Filter, ParquetReader, Projection, ReadOptions};
-    use par1_ir::IrData;
     use par1_ir::bitmap::BitBufferBuilder;
     use par1_ir::schema::IrType;
 
@@ -216,10 +215,7 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
     let meta = ParquetReader::open_metadata(&file, Default::default()).unwrap();
     let evaluator = |column: &par1_ir::IrColumn, data_type: &IrType| {
         assert_eq!(*data_type, IrType::Int64);
-        let IrData::Int64(buf) = column.data() else {
-            panic!("expected INT64")
-        };
-        let values = &buf.as_slice()[column.offset()..column.offset() + column.len()];
+        let values = column.as_scalar_slice::<i64>().expect("expected INT64");
         let mut selected = BitBufferBuilder::new(column.len());
         for value in values {
             selected.append(value % 2 == 0);
@@ -244,10 +240,7 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
         let batch = batch.unwrap();
         assert_eq!(schema.as_ref(), batch.schema());
         let values = batch.column(0).unwrap();
-        let IrData::Int64(buf) = values.data() else {
-            panic!("expected INT64")
-        };
-        let lanes = &buf.as_slice()[values.offset()..values.offset() + values.len()];
+        let lanes = values.as_scalar_slice::<i64>().expect("expected INT64");
         seen.extend_from_slice(lanes);
     }
     assert_eq!(
@@ -311,7 +304,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     use arrow_array::{BooleanArray, Int32Array};
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
 
-    use super::{LoadingRowGroup, PollDecode};
+    use super::{ActiveRowGroup, PollDecode};
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::metadata::{OpenOptions, PageIndexPolicy};
     use crate::reader::{ParquetReader, ReadOptions};
@@ -388,7 +381,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
             other => panic!("expected first batch, got {other:?}"),
         }
     }
-    let Some(LoadingRowGroup::FilterFirst(stage)) = &decoder.head else {
+    let ActiveRowGroup::FilterFirst(stage) = &decoder.active else {
         panic!("expected active filter-first stage");
     };
     assert_eq!(stage.rg.filter_metrics()[0].rows_out, (ROWS / 8) as u64);
@@ -399,61 +392,134 @@ fn slice_for(file: &Bytes, range: &std::ops::Range<u64>) -> Bytes {
     file.slice(range.start as usize..range.end as usize)
 }
 
+/// A 2-row-group, 3-column (`id`, `a`, `b`) uncompressed-dictionary-off Parquet
+/// file with 2 data pages (10 rows each) per column chunk and attached page
+/// indexes for `FilterFirst` request/prefetch tests.
+fn two_rg_indexed_file() -> (Bytes, Vec<RecordBatch>) {
+    use arrow_array::Int64Array;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Utf8, false),
+    ]));
+    let options = WriteOptions::new()
+        .with_dictionary(false)
+        .with_max_row_group_rows(Some(20))
+        .with_data_page_rows(10)
+        .with_statistics(StatisticsLevel::Page);
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), options).unwrap();
+    let mut expected = Vec::new();
+    for rg in 0..2i64 {
+        let base = rg * 100;
+        let ids: Int64Array = (0..20).map(|i| base + i).collect();
+        let a: Int64Array = (0..20).map(|i| (base + i) * 3).collect();
+        let b: StringArray = (0..20).map(|i| Some(format!("rg{rg}-v{i}"))).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(ids), Arc::new(a), Arc::new(b)],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        expected.push(batch);
+    }
+    writer.finish().unwrap();
+    (Bytes::from(out), expected)
+}
+
+fn filter_first_prefetch_options(filter_a: bool) -> crate::reader::ReadOptions {
+    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::io::IoHints;
+    use crate::{FetchPolicy, Projection, PruningOptions, ReadOptions};
+
+    let mut filters = vec![Filter::Pred {
+        target: ColumnTarget::Name("id".into()),
+        pred: ColumnPred::NotEq(ScalarValue::Int64(-1)),
+        null_allowed: false,
+    }];
+    if filter_a {
+        filters.push(Filter::Pred {
+            target: ColumnTarget::Name("a".into()),
+            pred: ColumnPred::NotEq(ScalarValue::Int64(-1)),
+            null_allowed: false,
+        });
+    }
+    ReadOptions::new()
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_io_hints(IoHints::LOCAL)
+        .with_batch_size(10)
+        .with_window_bytes(10 * 1024)
+        .with_prefetch_bytes(1024 * 1024)
+        .with_projection(Projection::names(["id", "a", "b"]))
+        .with_filters(filters)
+}
+
 #[test]
 fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() {
     use super::PollDecode;
     use crate::FileDecoder;
     use crate::io::{IoBudget, IoHints, IoIntent, SyncDispatcher};
-    use crate::metadata::OpenOptions;
-    use crate::reader::{ParquetReader, ReadOptions};
+    use crate::metadata::{OpenOptions, PageIndexPolicy};
+    use crate::reader::ParquetReader;
 
-    let (file, expected) = two_rg_file();
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let (file, expected) = two_rg_indexed_file();
+    let meta = ParquetReader::open_metadata(
+        &file,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    assert_eq!(
+        meta.page_index()
+            .unwrap()
+            .offset_index(0, 0)
+            .unwrap()
+            .page_locations()
+            .len(),
+        2
+    );
 
-    // 1. Manual protocol: decline slot 0 (Prefetch), verify no immediate re-issue,
-    //    complete slots 1 & 2, verify single fresh Required upgrade on poll.
-    let mut decoder = FileDecoder::try_new(meta.clone(), ReadOptions::default()).unwrap();
-    decoder.start_head_with_prefetch(&[0, 1]).unwrap();
+    // 1. Manual protocol: decline window-1 filter Prefetch, verify no immediate
+    //    re-issue, complete window-0 Required page, verify single fresh Required
+    //    upgrade on hand-off poll without duplicating before drain.
+    let mut decoder =
+        FileDecoder::try_new(meta.clone(), filter_first_prefetch_options(false)).unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
-    assert_eq!(reqs.len(), 3);
-    assert_eq!(reqs[0].intent, IoIntent::Prefetch);
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].intent, IoIntent::Required);
+    assert_eq!(reqs[0].column, Some(0));
+    assert_eq!(reqs[0].page, Some(0));
     assert_eq!(reqs[1].intent, IoIntent::Prefetch);
-    assert_eq!(reqs[2].intent, IoIntent::Required);
+    assert_eq!(reqs[1].column, Some(0));
+    assert_eq!(reqs[1].page, Some(1));
     let len0 = reqs[0].range.end - reqs[0].range.start;
     let len1 = reqs[1].range.end - reqs[1].range.start;
-    let len2 = reqs[2].range.end - reqs[2].range.start;
-    assert_eq!(
-        decoder.memory_usage().in_flight_request_bytes,
-        len0 + len1 + len2
-    );
+    assert_eq!(decoder.memory_usage().in_flight_request_bytes, len0 + len1);
 
     // Declining a Prefetch succeeds without failing the decoder and does NOT
     // enqueue a replacement Prefetch immediately.
-    decoder.decline(reqs[0].id).unwrap();
+    decoder.decline(reqs[1].id).unwrap();
     let mut immediate = Vec::new();
     decoder.drain_requests(&mut immediate);
     assert!(
         immediate.is_empty(),
         "declined prefetch must not immediately re-issue: {immediate:?}"
     );
-    assert_eq!(decoder.memory_usage().in_flight_request_bytes, len1 + len2);
+    assert_eq!(decoder.memory_usage().in_flight_request_bytes, len0);
 
-    // Complete slots 1 and 2.
+    // Complete window-0 filter page.
     decoder
-        .complete(reqs[1].id, slice_for(&file, &reqs[1].range))
-        .unwrap();
-    decoder
-        .complete(reqs[2].id, slice_for(&file, &reqs[2].range))
+        .complete(reqs[0].id, slice_for(&file, &reqs[0].range))
         .unwrap();
     assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
-    assert_eq!(
-        decoder.memory_usage().buffered_compressed_bytes,
-        len1 + len2
-    );
+    assert_eq!(decoder.memory_usage().buffered_compressed_bytes, len0);
 
-    // Polling upgrades slot 0 once to a fresh Required request; a second poll
-    // before draining must not enqueue a duplicate.
+    // Polling upgrades declined `id` page 1 once to a fresh Required request; a
+    // second poll before draining must not enqueue a duplicate.
     assert!(matches!(
         decoder.poll_row_group().unwrap(),
         PollDecode::NeedIo
@@ -464,26 +530,35 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
     ));
     let mut upgraded = Vec::new();
     decoder.drain_requests(&mut upgraded);
-    assert_eq!(upgraded.len(), 1);
-    assert_ne!(upgraded[0].id, reqs[0].id);
-    assert_eq!(upgraded[0].intent, IoIntent::Required);
-    assert_eq!(upgraded[0].range, reqs[0].range);
-    assert_eq!(decoder.memory_usage().in_flight_request_bytes, len0);
+    let id_p1: Vec<_> = upgraded
+        .iter()
+        .filter(|r| r.column == Some(0) && r.page == Some(1))
+        .collect();
+    assert_eq!(id_p1.len(), 1);
+    assert_ne!(id_p1[0].id, reqs[1].id);
+    assert_eq!(id_p1[0].intent, IoIntent::Required);
+    assert_eq!(id_p1[0].range, reqs[1].range);
+    let upgraded_bytes: u64 = upgraded.iter().map(|r| r.range.end - r.range.start).sum();
+    assert_eq!(
+        decoder.memory_usage().in_flight_request_bytes,
+        upgraded_bytes
+    );
 
-    decoder
-        .complete(upgraded[0].id, slice_for(&file, &upgraded[0].range))
-        .unwrap();
+    for r in &upgraded {
+        decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+    }
     let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
         panic!("expected Ready after upgraded Required request completed");
     };
     let got = as_arrow_batches(rg);
-    assert_eq!(got, vec![expected[0].clone()]);
+    assert_eq!(
+        got,
+        vec![expected[0].slice(0, 10), expected[0].slice(10, 10)]
+    );
 
     // 2. Real SyncDispatcher + IoScheduler with `max_buffered_bytes = 0`
-    //    (declines every prefetch): must recover on round 2 without hitting
-    //    `idle_rounds >= 2`.
-    let mut decoder = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
-    decoder.start_head_with_prefetch(&[0, 1, 2]).unwrap();
+    //    (declines every prefetch): must recover without stalling.
+    let mut decoder = FileDecoder::try_new(meta, filter_first_prefetch_options(false)).unwrap();
     let mut dispatcher =
         SyncDispatcher::new(IoHints::LOCAL, IoBudget::new().with_max_buffered_bytes(0));
     let mut batches = Vec::new();
@@ -498,7 +573,15 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
             PollDecode::Finished => break,
         }
     }
-    assert_eq!(batches, expected);
+    assert_eq!(
+        batches,
+        vec![
+            expected[0].slice(0, 10),
+            expected[0].slice(10, 10),
+            expected[1].slice(0, 10),
+            expected[1].slice(10, 10),
+        ]
+    );
     assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
     assert_eq!(decoder.memory_usage().buffered_compressed_bytes, 0);
 }
@@ -510,51 +593,61 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     use super::PollDecode;
     use crate::FileDecoder;
     use crate::io::IoIntent;
-    use crate::metadata::OpenOptions;
+    use crate::metadata::{OpenOptions, PageIndexPolicy};
     use crate::reader::{ParquetReader, ReadOptions};
 
-    let (file, expected) = two_rg_file();
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let (file, expected) = two_rg_indexed_file();
+    let meta = ParquetReader::open_metadata(
+        &file,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
 
     // 1. Failed Prefetch counts as declined: no error, no immediate re-issue,
     //    upgrades to fresh Required on next poll, and completes without error.
-    let mut decoder = FileDecoder::try_new(meta.clone(), ReadOptions::default()).unwrap();
-    decoder.start_head_with_prefetch(&[0]).unwrap();
+    let mut decoder =
+        FileDecoder::try_new(meta.clone(), filter_first_prefetch_options(false)).unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
-    assert_eq!(reqs[0].intent, IoIntent::Prefetch);
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].intent, IoIntent::Required);
+    assert_eq!(reqs[1].intent, IoIntent::Prefetch);
     let len0 = reqs[0].range.end - reqs[0].range.start;
-    let total_in_flight = decoder.memory_usage().in_flight_request_bytes;
 
-    decoder.fail(reqs[0].id, io::Error::other("transient prefetch failure"));
-    assert_eq!(
-        decoder.memory_usage().in_flight_request_bytes,
-        total_in_flight - len0
-    );
+    decoder.fail(reqs[1].id, io::Error::other("transient prefetch failure"));
+    assert_eq!(decoder.memory_usage().in_flight_request_bytes, len0);
     let mut immediate = Vec::new();
     decoder.drain_requests(&mut immediate);
     assert!(immediate.is_empty());
 
-    for r in &reqs[1..] {
-        decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
-    }
+    decoder
+        .complete(reqs[0].id, slice_for(&file, &reqs[0].range))
+        .unwrap();
     assert!(matches!(
         decoder.poll_row_group().unwrap(),
         PollDecode::NeedIo
     ));
     let mut upgraded = Vec::new();
     decoder.drain_requests(&mut upgraded);
-    assert_eq!(upgraded.len(), 1);
-    assert_ne!(upgraded[0].id, reqs[0].id);
-    assert_eq!(upgraded[0].intent, IoIntent::Required);
-    decoder
-        .complete(upgraded[0].id, slice_for(&file, &upgraded[0].range))
-        .unwrap();
+    let id_p1: Vec<_> = upgraded
+        .iter()
+        .filter(|r| r.column == Some(0) && r.page == Some(1))
+        .collect();
+    assert_eq!(id_p1.len(), 1);
+    assert_ne!(id_p1[0].id, reqs[1].id);
+    assert_eq!(id_p1[0].intent, IoIntent::Required);
+    for r in &upgraded {
+        decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+    }
     let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
         panic!("expected Ready after failed prefetch upgraded to Required");
     };
     let got = as_arrow_batches(rg);
-    assert_eq!(got, vec![expected[0].clone()]);
+    assert_eq!(
+        got,
+        vec![expected[0].slice(0, 10), expected[0].slice(10, 10)]
+    );
 
     // 2. Declined Required still fails the read immediately and on next poll.
     let mut dec_req = FileDecoder::try_new(meta.clone(), ReadOptions::default()).unwrap();
@@ -594,49 +687,79 @@ fn abandoned_prefetch_and_required_requests_preserve_memory_accounting() {
 
     use super::{PollDecode, SkipReason};
     use crate::FileDecoder;
-    use crate::metadata::OpenOptions;
-    use crate::reader::{ParquetReader, ReadOptions};
+    use crate::io::IoIntent;
+    use crate::metadata::{OpenOptions, PageIndexPolicy};
+    use crate::reader::ParquetReader;
 
-    let (file, _) = two_rg_file();
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let (file, _) = two_rg_indexed_file();
+    let meta = ParquetReader::open_metadata(
+        &file,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
 
     // Case 1: skip_row_group abandons both Prefetch and Required in-flight
     // requests and drops buffered bytes from already-completed slots.
-    let mut decoder = FileDecoder::try_new(meta.clone(), ReadOptions::default()).unwrap();
-    decoder.start_head_with_prefetch(&[0]).unwrap();
+    let mut decoder =
+        FileDecoder::try_new(meta.clone(), filter_first_prefetch_options(true)).unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
-    let len0 = reqs[0].range.end - reqs[0].range.start;
-    let len1 = reqs[1].range.end - reqs[1].range.start;
-    let len2 = reqs[2].range.end - reqs[2].range.start;
-    // Complete slot 2 so `buffered_compressed_bytes` is non-zero before skip.
+    assert_eq!(reqs.len(), 4);
+    let req_id = &reqs[0];
+    let req_a = &reqs[1];
+    let pre_id = &reqs[2];
+    let pre_a = &reqs[3];
+    assert_eq!(req_id.intent, IoIntent::Required);
+    assert_eq!(req_a.intent, IoIntent::Required);
+    assert_eq!(pre_id.intent, IoIntent::Prefetch);
+    assert_eq!(pre_a.intent, IoIntent::Prefetch);
+    let len_req_id = req_id.range.end - req_id.range.start;
+    let len_req_a = req_a.range.end - req_a.range.start;
+    let len_pre_id = pre_id.range.end - pre_id.range.start;
+    let len_pre_a = pre_a.range.end - pre_a.range.start;
+
+    // Complete one required slot so `buffered_compressed_bytes` is non-zero before skip.
     decoder
-        .complete(reqs[2].id, slice_for(&file, &reqs[2].range))
+        .complete(req_a.id, slice_for(&file, &req_a.range))
         .unwrap();
-    assert_eq!(decoder.memory_usage().buffered_compressed_bytes, len2);
-    assert_eq!(decoder.memory_usage().in_flight_request_bytes, len0 + len1);
+    assert_eq!(decoder.memory_usage().buffered_compressed_bytes, len_req_a);
+    assert_eq!(
+        decoder.memory_usage().in_flight_request_bytes,
+        len_req_id + len_pre_id + len_pre_a
+    );
 
     assert!(decoder.skip_row_group(0));
     assert_eq!(decoder.memory_usage().buffered_compressed_bytes, 0);
-    assert_eq!(decoder.memory_usage().in_flight_request_bytes, len0 + len1);
+    assert_eq!(
+        decoder.memory_usage().in_flight_request_bytes,
+        len_req_id + len_pre_id + len_pre_a
+    );
 
-    // Abandoned Prefetch answered via `decline` and abandoned Required via `fail`.
-    decoder.decline(reqs[0].id).unwrap();
-    assert_eq!(decoder.memory_usage().in_flight_request_bytes, len1);
-    decoder.fail(reqs[1].id, io::Error::other("late failure"));
+    // Abandoned Prefetch answered via `decline`/`complete` and abandoned Required via `fail`.
+    decoder.decline(pre_id.id).unwrap();
+    assert_eq!(
+        decoder.memory_usage().in_flight_request_bytes,
+        len_req_id + len_pre_a
+    );
+    decoder.fail(req_id.id, io::Error::other("late failure"));
+    assert_eq!(decoder.memory_usage().in_flight_request_bytes, len_pre_a);
+    decoder
+        .complete(pre_a.id, slice_for(&file, &pre_a.range))
+        .unwrap();
     assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
     assert!(matches!(
-        decoder.poll_row_group().unwrap(),
+        decoder.poll_batch().unwrap(),
         PollDecode::RowGroupSkipped {
             row_group: 0,
             reason: SkipReason::CallerSkipped
         }
     ));
 
-    // Case 2: tighten_limit(0) abandons undrained + drained requests without error
-    // and accepts `complete` on abandoned Prefetch/Required requests.
-    let mut decoder = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
-    decoder.start_head_with_prefetch(&[0, 1]).unwrap();
+    // Case 2: tighten_limit(0) abandons requests without error and accepts
+    // late `complete` replies on abandoned Prefetch/Required requests.
+    let mut decoder = FileDecoder::try_new(meta, filter_first_prefetch_options(false)).unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
     let total: u64 = reqs.iter().map(|r| r.range.end - r.range.start).sum();
@@ -658,64 +781,66 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     use super::{PollDecode, SkipReason};
     use crate::FileDecoder;
     use crate::io::IoIntent;
-    use crate::metadata::OpenOptions;
-    use crate::reader::{ParquetReader, ReadOptions};
+    use crate::metadata::{OpenOptions, PageIndexPolicy};
+    use crate::reader::ParquetReader;
 
-    let (file, expected) = two_rg_file();
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let (file, expected) = two_rg_indexed_file();
+    let meta = ParquetReader::open_metadata(
+        &file,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
 
     // Plan [0, 1, 1]: abandon plan_idx=0 (RG 0) while keeping its drained
     // requests in flight, then process plan_idx=1 (first RG 1) and plan_idx=2
     // (second RG 1) with independent `plan_idx` ownership and late answers to
     // plan_idx=0's abandoned requests arriving mid-flight.
-    let mut decoder =
-        FileDecoder::try_new(meta, ReadOptions::new().with_row_groups([0, 1, 1])).unwrap();
-    decoder.start_head_with_prefetch(&[0]).unwrap();
-    assert_eq!(decoder.head.as_ref().unwrap().plan_idx(), 0);
+    let mut decoder = FileDecoder::try_new(
+        meta,
+        filter_first_prefetch_options(true).with_row_groups([0, 1, 1]),
+    )
+    .unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert_eq!(decoder.active.plan_idx(), Some(0));
     let mut rg0_reqs = Vec::new();
     decoder.drain_requests(&mut rg0_reqs);
+    assert_eq!(rg0_reqs.len(), 4);
     assert!(decoder.skip_row_group(0));
     assert!(matches!(
-        decoder.poll_row_group().unwrap(),
+        decoder.poll_batch().unwrap(),
         PollDecode::RowGroupSkipped {
             row_group: 0,
             reason: SkipReason::CallerSkipped
         }
     ));
 
-    // Occurrence 1 (plan_idx = 1, row_group = 1): Prefetch slot 0 declined.
-    decoder.start_head_with_prefetch(&[0]).unwrap();
-    assert_eq!(decoder.head.as_ref().unwrap().plan_idx(), 1);
+    // Occurrence 1 (plan_idx = 1, row_group = 1).
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert_eq!(decoder.active.plan_idx(), Some(1));
     let mut occ1_reqs = Vec::new();
     decoder.drain_requests(&mut occ1_reqs);
+    assert_eq!(occ1_reqs.len(), 4);
     assert!(
         occ1_reqs
             .iter()
-            .all(|r| decoder.outstanding[&r.id].plan_idx == 1)
+            .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 1)
     );
 
-    // Late answer to abandoned plan_idx=0 arrives while plan_idx=1 is in flight:
-    // must NOT touch plan_idx=1's Fetch.
-    let occ1_missing_before = match decoder.head.as_ref().unwrap() {
-        super::plan::LoadingRowGroup::FetchAll(f) => f.missing,
-        other => panic!("expected FetchAll, got {other:?}"),
-    };
+    // Late answers to abandoned plan_idx=0 must NOT mutate plan_idx=1.
     decoder
         .complete(rg0_reqs[0].id, slice_for(&file, &rg0_reqs[0].range))
         .unwrap();
-    decoder.decline(rg0_reqs[1].id).unwrap();
-    decoder.fail(rg0_reqs[2].id, io::Error::other("stale"));
-    match decoder.head.as_ref().unwrap() {
-        super::plan::LoadingRowGroup::FetchAll(f) => {
-            assert_eq!(f.missing, occ1_missing_before);
-            assert_eq!(f.buffered, 0);
-        }
-        other => panic!("expected FetchAll, got {other:?}"),
-    }
+    decoder.decline(rg0_reqs[2].id).unwrap();
+    decoder.fail(rg0_reqs[1].id, io::Error::other("stale"));
+    decoder
+        .complete(rg0_reqs[3].id, slice_for(&file, &rg0_reqs[3].range))
+        .unwrap();
+    assert_eq!(decoder.memory_usage().buffered_compressed_bytes, 0);
 
-    // Decline slot 0 (Prefetch), complete slots 1 & 2, upgrade slot 0.
-    decoder.decline(occ1_reqs[0].id).unwrap();
-    for r in &occ1_reqs[1..] {
+    // Decline prefetches (page 1), complete required (page 0), upgrade via hand-off.
+    decoder.decline(occ1_reqs[2].id).unwrap();
+    decoder.decline(occ1_reqs[3].id).unwrap();
+    for r in &occ1_reqs[..2] {
         decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
     }
     assert!(matches!(
@@ -724,59 +849,187 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     ));
     let mut up1 = Vec::new();
     decoder.drain_requests(&mut up1);
-    assert_eq!(up1.len(), 1);
-    assert_eq!(decoder.outstanding[&up1[0].id].plan_idx, 1);
-    assert_eq!(up1[0].intent, IoIntent::Required);
-    decoder
-        .complete(up1[0].id, slice_for(&file, &up1[0].range))
-        .unwrap();
+    assert!(
+        up1.iter()
+            .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 1)
+    );
+    assert!(up1.iter().any(|r| r.column == Some(0)
+        && r.page == Some(1)
+        && r.intent == IoIntent::Required
+        && r.id != occ1_reqs[2].id));
+    for r in &up1 {
+        decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+    }
     let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
         panic!("expected Ready for plan_idx=1");
     };
-    let got1 = as_arrow_batches(rg);
-    assert_eq!(got1, vec![expected[1].clone()]);
+    assert_eq!(
+        as_arrow_batches(rg),
+        vec![expected[1].slice(0, 10), expected[1].slice(10, 10)]
+    );
 
-    // Occurrence 2 (plan_idx = 2, row_group = 1): independent plan_idx=2, fail
-    // slot 1 (Prefetch), upgrade and complete.
-    decoder.start_head_with_prefetch(&[1]).unwrap();
-    assert_eq!(decoder.head.as_ref().unwrap().plan_idx(), 2);
+    // Occurrence 2 (plan_idx = 2, row_group = 1): fail prefetch, upgrade and complete.
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert_eq!(decoder.active.plan_idx(), Some(2));
     let mut occ2_reqs = Vec::new();
     decoder.drain_requests(&mut occ2_reqs);
+    assert_eq!(occ2_reqs.len(), 4);
     assert!(
         occ2_reqs
             .iter()
-            .all(|r| decoder.outstanding[&r.id].plan_idx == 2)
+            .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 2)
     );
-    decoder.fail(occ2_reqs[1].id, io::Error::other("prefetch fail"));
-    decoder
-        .complete(occ2_reqs[0].id, slice_for(&file, &occ2_reqs[0].range))
-        .unwrap();
-    decoder
-        .complete(occ2_reqs[2].id, slice_for(&file, &occ2_reqs[2].range))
-        .unwrap();
+    decoder.fail(occ2_reqs[2].id, io::Error::other("prefetch fail"));
+    decoder.decline(occ2_reqs[3].id).unwrap();
+    for r in &occ2_reqs[..2] {
+        decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+    }
     assert!(matches!(
         decoder.poll_row_group().unwrap(),
         PollDecode::NeedIo
     ));
     let mut up2 = Vec::new();
     decoder.drain_requests(&mut up2);
-    assert_eq!(up2.len(), 1);
-    assert_eq!(decoder.outstanding[&up2[0].id].plan_idx, 2);
-    assert_eq!(up2[0].intent, IoIntent::Required);
-    decoder
-        .complete(up2[0].id, slice_for(&file, &up2[0].range))
-        .unwrap();
+    assert!(
+        up2.iter()
+            .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 2)
+    );
+    assert!(up2.iter().any(|r| r.column == Some(0)
+        && r.page == Some(1)
+        && r.intent == IoIntent::Required
+        && r.id != occ2_reqs[2].id));
+    for r in &up2 {
+        decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+    }
     let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
         panic!("expected Ready for plan_idx=2");
     };
-    let got2 = as_arrow_batches(rg);
-    assert_eq!(got2, vec![expected[1].clone()]);
+    assert_eq!(
+        as_arrow_batches(rg),
+        vec![expected[1].slice(0, 10), expected[1].slice(10, 10)]
+    );
     assert!(matches!(
         decoder.poll_row_group().unwrap(),
         PollDecode::Finished
     ));
     assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
     assert_eq!(decoder.memory_usage().buffered_compressed_bytes, 0);
+}
+
+#[test]
+fn filter_first_request_ledger_counts_undrained_and_in_flight_bytes() {
+    use super::PollDecode;
+    use crate::FileDecoder;
+    use crate::io::IoIntent;
+    use crate::metadata::{OpenOptions, PageIndexPolicy};
+    use crate::reader::ParquetReader;
+
+    let (file, _) = two_rg_indexed_file();
+    let meta = ParquetReader::open_metadata(
+        &file,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    let oi = meta.page_index().unwrap().offset_index(0, 0).unwrap();
+    let locs = oi.page_locations();
+    let len0 = locs[0].compressed_page_size() as u64;
+    let len1 = locs[1].compressed_page_size() as u64;
+    assert!(len0 > 0 && len1 > 0);
+
+    // Budget fits page 1 alone, but NOT undrained required page 0 + prefetched page 1.
+    let mut tight = FileDecoder::try_new(
+        meta.clone(),
+        filter_first_prefetch_options(false).with_prefetch_bytes(len0 + len1 - 1),
+    )
+    .unwrap();
+    assert!(matches!(tight.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert_eq!(tight.ledger.pending_bytes(), len0);
+    assert_eq!(tight.ledger.in_flight_bytes(), 0);
+    assert_eq!(tight.ledger.total_committed_bytes(), len0);
+    let mut reqs = Vec::new();
+    tight.drain_requests(&mut reqs);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].intent, IoIntent::Required);
+    assert_eq!(tight.ledger.pending_bytes(), 0);
+    assert_eq!(tight.ledger.in_flight_bytes(), len0);
+
+    // Increasing the budget by 1 byte admits window 1's prefetch alongside undrained page 0.
+    let mut exact = FileDecoder::try_new(
+        meta,
+        filter_first_prefetch_options(false).with_prefetch_bytes(len0 + len1),
+    )
+    .unwrap();
+    assert!(matches!(exact.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert_eq!(exact.ledger.pending_bytes(), len0 + len1);
+    assert_eq!(exact.ledger.total_committed_bytes(), len0 + len1);
+    let mut reqs = Vec::new();
+    exact.drain_requests(&mut reqs);
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].intent, IoIntent::Required);
+    assert_eq!(reqs[1].intent, IoIntent::Prefetch);
+    assert_eq!(exact.ledger.pending_bytes(), 0);
+    assert_eq!(exact.ledger.in_flight_bytes(), len0 + len1);
+}
+
+#[test]
+fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
+    use super::{ActiveRowGroup, PollDecode};
+    use crate::FileDecoder;
+    use crate::metadata::{OpenOptions, PageIndexPolicy};
+    use crate::reader::ParquetReader;
+
+    let (file, _) = two_rg_indexed_file();
+    let meta = ParquetReader::open_metadata(
+        &file,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    let mut decoder = FileDecoder::try_new(
+        meta,
+        filter_first_prefetch_options(false).with_prefetch_bytes(0),
+    )
+    .unwrap();
+
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    let mut filter_reqs = Vec::new();
+    decoder.drain_requests(&mut filter_reqs);
+    assert_eq!(filter_reqs.len(), 1);
+    let id_len0 = filter_reqs[0].range.end - filter_reqs[0].range.start;
+    decoder
+        .complete(filter_reqs[0].id, slice_for(&file, &filter_reqs[0].range))
+        .unwrap();
+
+    // Flushing window 0's filter page leaves it accounted until window 0 commits.
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    let ActiveRowGroup::FilterFirst(stage) = &decoder.active else {
+        panic!("expected active FilterFirst stage");
+    };
+    assert_eq!(stage.rg.buffered_bytes_with(decoder.budget), id_len0);
+
+    let mut payload_reqs = Vec::new();
+    decoder.drain_requests(&mut payload_reqs);
+    assert_eq!(payload_reqs.len(), 2);
+    let payload_len0: u64 = payload_reqs
+        .iter()
+        .map(|r| r.range.end - r.range.start)
+        .sum();
+    for r in &payload_reqs {
+        decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+    }
+
+    let PollDecode::Ready(batch) = decoder.poll_batch().unwrap() else {
+        panic!("expected window 0 batch");
+    };
+    assert_eq!(batch.num_rows(), 10);
+    assert_eq!(decoder.next_row_group(), Some(1));
+    let ActiveRowGroup::FilterFirst(stage) = &decoder.active else {
+        panic!("expected FilterFirst stage paused before window 1");
+    };
+    assert_eq!(stage.rg.buffered_bytes_with(decoder.budget), 0);
+    assert_eq!(
+        stage.rg.metrics().compressed_bytes_consumed,
+        id_len0 + payload_len0
+    );
 }
 
 #[test]

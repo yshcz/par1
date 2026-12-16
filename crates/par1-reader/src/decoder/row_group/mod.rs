@@ -17,7 +17,6 @@ use par1_ir::IrBatch;
 use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrSchema;
 
-use super::adaptive::FilterFeedback;
 use super::{DecodeMetrics, FilterMetrics, RowGroupReport};
 #[cfg(test)]
 use crate::flat::FlatLeafDecoder;
@@ -31,16 +30,138 @@ use crate::value::ChunkOptions;
 
 #[cfg(test)]
 use types::ColumnDecoder;
-pub(super) use types::FilterChain;
 pub(crate) use types::{
     BoundColumn, BoundLeaf, ChunkBytes, ColumnUsage, FilterBinding, HandoffStats, LeafChunk,
     RowGroupInit, RowWindow, WindowFilterStep,
 };
-use types::{ColumnCursor, OpenRowGroup, PayloadPageTracker, RowGroupStage};
+use types::{
+    ColumnCursor, OpenRowGroup, OutputBuffer, PayloadPageTracker, RowGroupMetrics, RowGroupStage,
+};
+pub(super) use types::{FilterRuntime, RowBudget};
 
 /// Window size used to evaluate `FilterOnly` columns when `Projection::None`
 /// emits one coalesced 0-column batch per row group.
 pub(super) const PROJECTION_NONE_FILTER_WINDOW: usize = 8192;
+
+/// Column, cursor, output-buffer, and counter state of a [`RowGroupDecoder`],
+/// stored separately from [`FilterRuntime`] so filter execution can borrow both
+/// disjointly.
+#[derive(Debug)]
+struct RowGroupState {
+    row_group: usize,
+    /// Bounding RG-local row span reported by [`RowGroupDecoder::row_range`].
+    row_range: Range<usize>,
+    /// Row-group-local cursor of the next unfinalized window.
+    orig_rg_cursor: usize,
+    /// Initial-selection rows finalized before `orig_rg_cursor`.
+    selected_ordinal: usize,
+    /// Streaming cursor over the row group's initial [`RowSelection`].
+    cursor: OwnedSelectionCursor,
+    schema: Arc<IrSchema>,
+    estimated_memory_bytes: usize,
+    estimated_decode_state_bytes: usize,
+    metrics: RowGroupMetrics,
+    batch_size: usize,
+    batch_bytes: usize,
+    window_rows: usize,
+    columns: Arc<[BoundColumn]>,
+    /// Number of output columns (`0..output_columns`); columns at
+    /// `output_columns..` are filter-only.
+    output_columns: usize,
+    /// Number of columns actually opened for this RG (`columns.len()` when
+    /// filters are attached, else `output_columns`).
+    active_columns: usize,
+    options: ChunkOptions,
+    stage: RowGroupStage,
+    /// Buffered ready batches (or coalesced `Projection::None` count) waiting
+    /// to be emitted.
+    output: OutputBuffer,
+    /// Compressed bytes currently held by this decoder, for memory accounting.
+    chunk_bytes: u64,
+    /// Validated `OffsetIndex`es of active indexed leaves so window extraction
+    /// stops before any skipped run that omits a sparse page.
+    leaf_page_indexes: Vec<ValidatedOffsetIndex>,
+    /// Per-leaf payload page survival trackers for
+    /// [`RowGroupReport::pages_survival_ratio`].
+    payload_page_trackers: Vec<PayloadPageTracker>,
+    /// Validated `OffsetIndex` per payload leaf so contiguous chunks can skip
+    /// whole unselected V1 data pages without decoding levels or bodies.
+    leaf_offset_indexes: HashMap<usize, ValidatedOffsetIndex>,
+    /// Whether dictionary-page filter pre-evaluation and whole-page skipping
+    /// are enabled.
+    dictionary_pruning: bool,
+    /// Memory budget (bytes) for dictionary-page filter pre-evaluation.
+    dict_filter_budget: usize,
+    /// Reusable per-batch column-index scratch buffer for `ensure_*_decoded`.
+    scratch_to_decode: Vec<usize>,
+    /// Whether any active column (`0..active_columns`) is nested.
+    has_nested_columns: bool,
+    /// Row-group-scoped decompressed page cache shared ONLY by physical leaves
+    /// present in both a `FilterOnly` flat column and an `OutputOnly` nested
+    /// column (`None` for all other row groups).
+    shared_pages: Option<(Arc<SharedPageCache>, Vec<usize>)>,
+}
+
+impl RowGroupState {
+    #[inline]
+    fn clear_shared_pages(&self) {
+        if let Some((cache, _)) = &self.shared_pages {
+            cache.clear();
+        }
+    }
+
+    fn rows_left_with(&self, budget: RowBudget) -> usize {
+        if matches!(self.stage, RowGroupStage::Failed) {
+            return 0;
+        }
+        let ready = self.output.ready_rows();
+        if matches!(self.stage, RowGroupStage::Drained) {
+            return ready;
+        }
+        let pending_sel: usize = match &self.stage {
+            RowGroupStage::Open(open) => open
+                .pending_windows
+                .iter()
+                .map(|w| w.sel.selected_count())
+                .sum(),
+            _ => 0,
+        };
+        let remaining = pending_sel + self.cursor.remaining_selected();
+        let capped = match budget.limit {
+            Some(lim) => remaining.min(lim),
+            None => remaining,
+        };
+        ready + capped
+    }
+
+    #[inline]
+    fn is_done_with(&self, budget: RowBudget) -> bool {
+        self.rows_left_with(budget) == 0
+    }
+
+    fn tighten(&mut self, rows: usize, budget: &mut RowBudget, dynamic: bool) {
+        let ready = self.output.ready_rows();
+        if rows <= ready {
+            self.output.trim(rows);
+            budget.limit = Some(0);
+        } else {
+            let extra = rows - ready;
+            budget.limit = Some(budget.limit.map_or(extra, |existing| existing.min(extra)));
+        }
+        if !dynamic
+            && self.output.is_empty()
+            && self.cursor.is_remaining_contiguous()
+            && self.metrics.emitted_rg_end == self.orig_rg_cursor
+        {
+            // Keep contiguous `row_range` tight for static contiguous ranges.
+            let left = self.rows_left_with(*budget);
+            let candidate_end = self.metrics.emitted_rg_end.saturating_add(left);
+            if candidate_end < self.row_range.end {
+                self.row_range.end = candidate_end;
+            }
+        }
+    }
+}
 
 /// Decodes selected rows of one row group from owned column-chunk bytes into
 /// [`IrBatch`]es.
@@ -60,117 +181,18 @@ pub(super) const PROJECTION_NONE_FILTER_WINDOW: usize = 8192;
 /// one row is an error.
 #[derive(Debug)]
 pub struct RowGroupDecoder {
-    row_group: usize,
-    /// Bounding RG-local row span reported by [`Self::row_range`].
-    row_range: Range<usize>,
-    /// Row-group-local cursor of the next unfinalized window (coordinate 1).
-    orig_rg_cursor: usize,
-    /// Initial-selection rows finalized before `orig_rg_cursor` (coordinate 2).
-    selected_ordinal: usize,
-    /// Post-filter survivors consumed by global `offset` since hand-off
-    /// (coordinate 3).
-    offset_consumed: usize,
-    /// Rows yielded by [`Iterator::next`] since hand-off (coordinate 4).
-    rows_emitted: usize,
-    /// Total rows emitted across the lifetime of this row group (not reset by
-    /// `hand_off`, used by `FileDecoder` to distinguish 0-row filtered RGs).
-    total_emitted_ever: usize,
-    /// Total post-filter surviving rows seen across this row group (used to
-    /// distinguish `FilteredOut` from `OffsetSkipped`).
-    total_survivors: usize,
-    /// Post-filter surviving rows seen since hand-off (fallback numerator for
-    /// `pages_survival_ratio` when no payload offset index is present).
-    handoff_survivors: usize,
-    /// RG-local cursor just past the last batch yielded to the caller.
-    emitted_rg_end: usize,
-    /// Streaming cursor over the row group's initial [`RowSelection`].
-    cursor: OwnedSelectionCursor,
-    /// Remaining global offset to consume inside this RG (0 for static RGs).
-    offset_remaining: usize,
-    /// Remaining row limit for this RG (`None` if unbounded).
-    limit_remaining: Option<usize>,
-    /// Whether this decoder runs row filters dynamically.
-    dynamic: bool,
-    filter_chain: Option<FilterChain>,
-    /// Per-filter runtime counters since hand-off, indexed by registration
-    /// order (`0..num_filters`), reported in [`RowGroupReport::filter_metrics`].
-    filter_metrics: Vec<FilterMetrics>,
-    /// Per-filter scanned row counts aligned with `filter_metrics`.
-    filter_eval_rows: Vec<u64>,
-    /// Intra-RG cumulative adaptive stats per filter (not reset on hand-off;
-    /// reset per filter when a `DynamicFilter` generation changes).
-    rg_adaptive_stats: Vec<FilterFeedback>,
-    /// Last observed `DynamicFilter::generation()` per filter index.
-    dynamic_generations: Vec<Option<u64>>,
-    /// Number of filtered windows processed in this row group (controls
-    /// periodic reordering cadence under [`FilterOrder::Adaptive`]).
-    windows_filtered: u64,
-    schema: Arc<IrSchema>,
-    estimated_memory_bytes: usize,
-    metrics: DecodeMetrics,
-    batch_size: usize,
-    batch_bytes: usize,
-    window_rows: usize,
-    columns: Arc<[BoundColumn]>,
-    /// Number of output columns (`0..output_columns`); columns at
-    /// `output_columns..` are filter-only.
-    output_columns: usize,
-    /// Number of columns actually opened for this RG (`columns.len()` when
-    /// `filter_chain.is_some()`, else `output_columns`).
-    active_columns: usize,
-    options: ChunkOptions,
-    stage: RowGroupStage,
-    /// Ready batches buffered from coalescing overflow or pre-resolution for
-    /// `poll_row_group()`, paired with the RG-local cursor after each batch.
-    ready_batches: VecDeque<(IrBatch, usize)>,
-
-    /// Compressed bytes held by this decoder, for memory accounting.
-    chunk_bytes: u64,
-    /// Validated `OffsetIndex`es of active indexed leaves so window extraction
-    /// stops before any skipped run that omits a sparse page.
-    leaf_page_indexes: Vec<ValidatedOffsetIndex>,
-    /// Per-leaf payload page survival trackers for
-    /// [`RowGroupReport::pages_survival_ratio`].
-    payload_page_trackers: Vec<PayloadPageTracker>,
-    /// Validated `OffsetIndex` per payload leaf so contiguous chunks can skip
-    /// whole unselected V1 data pages without decoding levels or bodies.
-    pub(super) leaf_offset_indexes: HashMap<usize, ValidatedOffsetIndex>,
-    /// Accumulated `Projection::None` rows carried from earlier `FilterFirst`
-    /// windows when handing off mid-RG to [`Iterator::next`].
-    carried_proj_none_rows: usize,
-    /// RG-local cursor end corresponding to `carried_proj_none_rows`.
-    carried_proj_none_rg_end: usize,
-    /// Whether dictionary-page filter pre-evaluation and whole-page skipping
-    /// are enabled.
-    dictionary_pruning: bool,
-    /// Memory budget (bytes) for dictionary-page filter pre-evaluation.
-    dict_filter_budget: usize,
-    /// Reusable per-batch column-index scratch buffer for `ensure_*_decoded`.
-    scratch_to_decode: Vec<usize>,
-    /// Whether any active column (`0..active_columns`) is nested.
-    has_nested_columns: bool,
-    /// Row-group-scoped decompressed page cache shared ONLY by physical leaves
-    /// present in both a `FilterOnly` flat column and an `OutputOnly` nested
-    /// column (`None` for all other row groups).
-    shared_pages: Option<(Arc<SharedPageCache>, Vec<usize>)>,
+    state: RowGroupState,
+    filters: Option<FilterRuntime>,
+    /// Owned offset/limit budget for standalone calls on this decoder.
+    budget: RowBudget,
     /// Reusable batch payload and validity buffers for [`Self::next_batch_into`].
     pool: BufPool,
-    /// Whether flat leaf decodes inside the active call lease from [`Self::pool`].
-    pooled: bool,
 }
 
 impl RowGroupDecoder {
     /// Creates a row group decoder from a [`RowGroupInit`].
     pub(crate) fn new(init: RowGroupInit) -> Self {
-        let dynamic = init.filter_chain.is_some();
-        let num_filters = init
-            .filter_chain
-            .as_ref()
-            .map_or(0, |chain| chain.plan.filters().len());
-        let dynamic_generations = init
-            .filter_chain
-            .as_ref()
-            .map_or_else(Vec::new, |chain| chain.initial_dynamic_generations.clone());
+        let dynamic = init.filters.is_some();
         let active_columns = if dynamic {
             init.columns.len()
         } else {
@@ -223,67 +245,51 @@ impl RowGroupDecoder {
             })
             .fold(0, usize::saturating_add);
         let emitted_rg_end = row_range.start;
-        let effective_batch_size = compute_effective_batch_rows(
-            init.batch_size,
-            init.batch_bytes,
-            init.output_columns,
-            &init.columns,
-            &init.chunks,
-        );
+        let batch_size = if init.output_columns == 0 {
+            init.batch_size
+        } else {
+            init.batch_size.max(1)
+        };
         let window_rows = init.window_rows.max(1);
 
         Self {
-            row_group: init.row_group,
-            row_range,
-            orig_rg_cursor: 0,
-            selected_ordinal: 0,
-            offset_consumed: 0,
-            rows_emitted: 0,
-            total_emitted_ever: 0,
-            total_survivors: 0,
-            handoff_survivors: 0,
-            emitted_rg_end,
-            cursor: OwnedSelectionCursor::new(init.selection),
-            offset_remaining: init.offset_remaining,
-            limit_remaining: init.limit_remaining,
-            dynamic,
-            filter_chain: init.filter_chain,
-            filter_metrics: vec![FilterMetrics::default(); num_filters],
-            filter_eval_rows: vec![0; num_filters],
-            rg_adaptive_stats: vec![FilterFeedback::default(); num_filters],
-            dynamic_generations,
-            windows_filtered: 0,
-            schema: init.schema,
-            estimated_memory_bytes: usize::try_from(chunk_bytes)
-                .unwrap_or(usize::MAX)
-                .saturating_add(batches),
-            metrics: DecodeMetrics::default(),
-            batch_size: effective_batch_size,
-            batch_bytes: init.batch_bytes,
-            window_rows,
-            columns: init.columns,
-            output_columns: init.output_columns,
-            active_columns,
-            options: ChunkOptions {
-                max_batch_bytes: Some(init.batch_bytes.max(1)),
-                ..init.options
+            state: RowGroupState {
+                row_group: init.row_group,
+                row_range,
+                orig_rg_cursor: 0,
+                selected_ordinal: 0,
+                cursor: OwnedSelectionCursor::new(init.selection),
+                schema: init.schema,
+                estimated_memory_bytes: usize::try_from(chunk_bytes)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(batches),
+                estimated_decode_state_bytes: batches,
+                metrics: RowGroupMetrics::new(emitted_rg_end),
+                batch_size,
+                batch_bytes: init.batch_bytes,
+                window_rows,
+                columns: init.columns,
+                output_columns: init.output_columns,
+                active_columns,
+                options: ChunkOptions {
+                    max_batch_bytes: Some(init.batch_bytes.max(1)),
+                    ..init.options
+                },
+                stage: RowGroupStage::Staged(init.chunks),
+                output: OutputBuffer::new(init.output_columns),
+                chunk_bytes,
+                leaf_page_indexes: init.leaf_page_indexes,
+                payload_page_trackers,
+                leaf_offset_indexes,
+                dictionary_pruning: init.dictionary_pruning,
+                dict_filter_budget: init.dict_filter_budget,
+                scratch_to_decode: Vec::with_capacity(active_columns),
+                has_nested_columns,
+                shared_pages,
             },
-            stage: RowGroupStage::Staged(init.chunks),
-            ready_batches: VecDeque::new(),
-
-            chunk_bytes,
-            leaf_page_indexes: init.leaf_page_indexes,
-            payload_page_trackers,
-            leaf_offset_indexes,
-            carried_proj_none_rows: 0,
-            carried_proj_none_rg_end: 0,
-            dictionary_pruning: init.dictionary_pruning,
-            dict_filter_budget: init.dict_filter_budget,
-            scratch_to_decode: Vec::with_capacity(active_columns),
-            has_nested_columns,
-            shared_pages,
+            filters: init.filters,
+            budget: init.budget,
             pool: BufPool::new(),
-            pooled: false,
         }
     }
 
@@ -293,7 +299,7 @@ impl RowGroupDecoder {
     /// open across windows (zero boundary page re-decompressions).
     pub(crate) fn new_incremental(init: RowGroupInit) -> Self {
         let mut decoder = Self::new(init);
-        let active_slice = &decoder.columns[..decoder.active_columns];
+        let active_slice = &decoder.state.columns[..decoder.state.active_columns];
         let weight = active_slice
             .iter()
             .filter_map(|c| c.nested.as_ref())
@@ -301,15 +307,16 @@ impl RowGroupDecoder {
             .fold(0, u64::saturating_add);
         let budget = BatchBudget::with_batch_bytes(
             weight,
-            decoder.batch_bytes,
-            decoder.options.max_row_bytes,
+            decoder.state.batch_bytes,
+            decoder.state.options.max_row_bytes,
         );
-        decoder.metrics.row_groups_read = 1;
-        decoder.stage = RowGroupStage::Open(OpenRowGroup {
-            columns: (0..decoder.active_columns)
+        decoder.state.metrics.handoff.decode.row_groups_read = 1;
+        decoder.state.stage = RowGroupStage::Open(OpenRowGroup {
+            columns: (0..decoder.state.active_columns)
                 .map(|_| ColumnCursor::unopened())
                 .collect(),
             staged_chunks: HashMap::new(),
+            live_sparse_pages: HashMap::new(),
             budget,
             pending_windows: VecDeque::new(),
         });
@@ -339,23 +346,23 @@ impl RowGroupDecoder {
             batch_bytes: 16 * 1024 * 1024,
             window_rows: batch_size.max(1),
             options: ChunkOptions::default(),
-            filter_chain: None,
-            offset_remaining: 0,
-            limit_remaining: None,
+            filters: None,
+            budget: RowBudget::default(),
             leaf_page_indexes: Vec::new(),
             payload_page_indexes: Vec::new(),
             dictionary_pruning: true,
             dict_filter_budget: 16 * 1024 * 1024,
         });
-        decoder.row_range = row_range.clone();
-        decoder.orig_rg_cursor = row_range.start;
-        decoder.emitted_rg_end = row_range.start;
-        decoder.stage = RowGroupStage::Open(OpenRowGroup {
+        decoder.state.row_range = row_range.clone();
+        decoder.state.orig_rg_cursor = row_range.start;
+        decoder.state.metrics.emitted_rg_end = row_range.start;
+        decoder.state.stage = RowGroupStage::Open(OpenRowGroup {
             columns: decoders
                 .into_iter()
                 .map(|d| ColumnCursor::open(ColumnDecoder::Flat(d)))
                 .collect(),
             staged_chunks: HashMap::new(),
+            live_sparse_pages: HashMap::new(),
             budget: BatchBudget::with_batch_bytes(
                 0,
                 16 * 1024 * 1024,
@@ -368,7 +375,7 @@ impl RowGroupDecoder {
 
     /// The row group this decoder decodes.
     pub fn row_group(&self) -> usize {
-        self.row_group
+        self.state.row_group
     }
 
     /// The rows of the row group this decoder yields, in row-group-local
@@ -376,18 +383,24 @@ impl RowGroupDecoder {
     /// a row group ([`FileDecoder::poll_row_group`](crate::FileDecoder::poll_row_group)
     /// after [`poll_batch`](crate::FileDecoder::poll_batch)), the rest only.
     pub fn row_range(&self) -> Range<usize> {
-        self.row_range.clone()
+        self.state.row_range.clone()
     }
 
     /// The schema of the batches this decoder yields.
     pub fn schema(&self) -> &Arc<IrSchema> {
-        &self.schema
+        &self.state.schema
     }
 
     /// An estimate of this decoder's peak working memory in bytes: its chunks,
     /// and a batch of every column at the chunk's average decoded row size.
     pub fn estimated_memory_bytes(&self) -> usize {
-        self.estimated_memory_bytes
+        self.state.estimated_memory_bytes
+    }
+
+    /// Estimated decoded batch working-state bytes computed at decoder
+    /// construction, independent of live compressed `chunk_bytes` shrinkage.
+    pub(crate) fn estimated_decode_state_bytes(&self) -> usize {
+        self.state.estimated_decode_state_bytes
     }
 
     /// Consumes this decoder, finished or not, and returns its report: the
@@ -395,15 +408,19 @@ impl RowGroupDecoder {
     /// survival ratio since it was handed out.
     pub fn into_report(self) -> RowGroupReport {
         let pages_survival_ratio = self.pages_survival_ratio();
-        let predicate_hit = self.complete_predicate_hit();
+        let predicate_hit = self.complete_predicate_hit_with(self.budget);
+        let (filter_metrics, filter_input_rows) = match self.filters {
+            Some(filters) => (filters.stats.metrics, filters.stats.input_rows),
+            None => (Vec::new(), Vec::new()),
+        };
         RowGroupReport {
-            row_group: self.row_group,
-            rows_emitted: self.rows_emitted,
-            metrics: self.metrics,
-            filter_metrics: self.filter_metrics,
+            row_group: self.state.row_group,
+            rows_emitted: self.state.metrics.handoff.rows_emitted,
+            metrics: self.state.metrics.handoff.decode,
+            filter_metrics,
             pages_survival_ratio,
             predicate_hit,
-            filter_eval_rows: self.filter_eval_rows,
+            filter_input_rows,
         }
     }
 
@@ -411,142 +428,95 @@ impl RowGroupDecoder {
     /// payload offset index is available) for this filtered row group since
     /// hand-off.
     pub(crate) fn pages_survival_ratio(&self) -> Option<f64> {
-        if !self.dynamic || self.metrics.rows_decoded == 0 {
+        let rows_decoded = self.state.metrics.handoff.decode.rows_decoded;
+        if !self.is_dynamic() || rows_decoded == 0 {
             return None;
         }
-        let total_evaluated: usize = self
+        let total_candidates: usize = self
+            .state
             .payload_page_trackers
             .iter()
-            .map(|t| t.evaluated_pages)
+            .map(|t| t.candidate_pages)
             .sum();
-        if total_evaluated > 0 {
+        if total_candidates > 0 {
             let touched: usize = self
+                .state
                 .payload_page_trackers
                 .iter()
                 .map(|t| t.touched_pages)
                 .sum();
-            return Some((touched as f64 / total_evaluated as f64).clamp(0.0, 1.0));
+            return Some((touched as f64 / total_candidates as f64).clamp(0.0, 1.0));
         }
-        Some((self.handoff_survivors as f64 / self.metrics.rows_decoded as f64).clamp(0.0, 1.0))
+        Some((self.state.metrics.handoff.survivors as f64 / rows_decoded as f64).clamp(0.0, 1.0))
     }
 
     /// Whether a completely evaluated row group had any survivors, before
     /// offset and limit. Partial, failed and limit-ended scans are not samples.
-    pub(crate) fn complete_predicate_hit(&self) -> Option<bool> {
-        if !self.dynamic || self.limit_remaining == Some(0) || !self.cursor.is_finished() {
+    pub(crate) fn complete_predicate_hit_with(&self, budget: RowBudget) -> Option<bool> {
+        if !self.is_dynamic() || budget.limit == Some(0) || !self.state.cursor.is_finished() {
             return None;
         }
-        let complete = match &self.stage {
+        let complete = match &self.state.stage {
             RowGroupStage::Open(open) => open.pending_windows.is_empty(),
             RowGroupStage::Drained => true,
             RowGroupStage::Staged(_) | RowGroupStage::Failed => false,
         };
-        complete.then_some(self.total_survivors != 0)
+        complete.then_some(self.state.metrics.total_survivors != 0)
     }
 
     /// Per-filter evaluation metrics accumulated since hand-off.
     pub(crate) fn filter_metrics(&self) -> &[FilterMetrics] {
-        &self.filter_metrics
+        self.filters.as_ref().map_or(&[], |f| &f.stats.metrics)
     }
 
     /// Per-filter scanned row counts aligned with [`Self::filter_metrics`].
-    pub(crate) fn filter_eval_rows(&self) -> &[u64] {
-        &self.filter_eval_rows
+    pub(crate) fn filter_input_rows(&self) -> &[u64] {
+        self.filters.as_ref().map_or(&[], |f| &f.stats.input_rows)
     }
 
     /// Whether this decoder runs dynamic row filters.
     #[inline]
     pub(crate) fn is_dynamic(&self) -> bool {
-        self.dynamic
+        self.filters.is_some()
     }
 
-    /// Rows currently buffered in `ready_batches` or carried from earlier
-    /// `Projection::None` windows (already deducted from `limit_remaining`).
+    /// Rows currently buffered in `output` (already deducted from the active
+    /// row limit).
     #[inline]
     pub(crate) fn ready_rows(&self) -> usize {
-        self.ready_batches
-            .iter()
-            .map(|(b, _)| b.num_rows())
-            .sum::<usize>()
-            + self.carried_proj_none_rows
+        self.state.output.ready_rows()
     }
 
     /// Post-filter survivors consumed by global `offset` since construction
     /// (or last `hand_off`).
     #[inline]
     pub(crate) fn offset_consumed(&self) -> usize {
-        self.offset_consumed
+        self.state.metrics.handoff.offset_consumed
     }
 
-    /// Carries accumulated `Projection::None` rows from incremental
-    /// `FilterFirst` windows into this decoder before hand-off so
-    /// [`Iterator::next`] coalesces and emits them.
-    pub(crate) fn carry_projection_none(&mut self, rows: usize, rg_end: usize) {
-        self.carried_proj_none_rows += rows;
-        self.carried_proj_none_rg_end = self.carried_proj_none_rg_end.max(rg_end);
-    }
-
-    /// Remaining rows in `ready_batches` + unconsumed selection (exact for
-    /// static RGs; upper bound for dynamic RGs).
+    /// Remaining rows in buffered output plus unconsumed selection under this
+    /// decoder's owned budget (exact for static RGs; upper bound for dynamic
+    /// RGs).
     pub(crate) fn rows_left(&self) -> usize {
-        if matches!(self.stage, RowGroupStage::Failed) {
-            return 0;
-        }
-        let ready = self.ready_rows();
-        if matches!(self.stage, RowGroupStage::Drained) {
-            return ready;
-        }
-        let pending_sel: usize = match &self.stage {
-            RowGroupStage::Open(open) => open
-                .pending_windows
-                .iter()
-                .map(|w| w.sel.selected_count())
-                .sum(),
-            _ => 0,
-        };
-        let remaining = pending_sel + self.cursor.remaining_selected();
-        let capped = match self.limit_remaining {
-            Some(lim) => remaining.min(lim),
-            None => remaining,
-        };
-        ready + capped
+        self.state.rows_left_with(self.budget)
     }
 
-    /// Whether this decoder returns nothing more.
-    pub(crate) fn is_done(&self) -> bool {
-        self.rows_left() == 0
-    }
-
-    /// Remaining global offset not yet consumed by this RG.
-    #[inline]
-    pub(crate) fn offset_remaining(&self) -> usize {
-        self.offset_remaining
-    }
-
-    /// Remaining global limit not yet consumed by this RG.
-    #[inline]
-    pub(crate) fn limit_remaining(&self) -> Option<usize> {
-        self.limit_remaining
+    /// Whether this decoder returns nothing more under `budget`.
+    pub(crate) fn is_done_with(&self, budget: RowBudget) -> bool {
+        self.state.is_done_with(budget)
     }
 
     /// Total rows emitted across the entire lifetime of this RG (even before
     /// `hand_off`).
     #[inline]
     pub(crate) fn total_emitted_ever(&self) -> usize {
-        self.total_emitted_ever
+        self.state.metrics.total_emitted_ever
     }
 
     /// Total post-filter surviving rows seen across this RG.
     #[inline]
     pub(crate) fn total_survivors(&self) -> usize {
-        self.total_survivors
-    }
-
-    /// Updates this dynamic RG's remaining offset and limit budget from
-    /// `FileDecoder`.
-    pub(crate) fn sync_budget(&mut self, offset_remaining: usize, limit_remaining: Option<usize>) {
-        self.offset_remaining = offset_remaining;
-        self.limit_remaining = limit_remaining;
+        self.state.metrics.total_survivors
     }
 
     /// Makes the rows returned so far the file decoder's, for a row group
@@ -554,139 +524,71 @@ impl RowGroupDecoder {
     /// their counters are returned and no longer this decoder's.
     pub(crate) fn hand_off(&mut self) -> HandoffStats {
         let pages_survival_ratio = self.pages_survival_ratio();
-        let start = self.row_range.start.max(self.emitted_rg_end);
-        self.row_range.start = start.min(self.row_range.end);
-        self.rows_emitted = 0;
-        self.offset_consumed = 0;
-        self.handoff_survivors = 0;
-        for tracker in &mut self.payload_page_trackers {
+        let start = self
+            .state
+            .row_range
+            .start
+            .max(self.state.metrics.emitted_rg_end);
+        self.state.row_range.start = start.min(self.state.row_range.end);
+        let handoff = std::mem::take(&mut self.state.metrics.handoff);
+        for tracker in &mut self.state.payload_page_trackers {
             tracker.reset();
         }
-        let num_filters = self.filter_metrics.len();
-        let filter_metrics = std::mem::replace(
-            &mut self.filter_metrics,
-            vec![FilterMetrics::default(); num_filters],
-        );
-        let filter_eval_rows = std::mem::replace(&mut self.filter_eval_rows, vec![0; num_filters]);
+        let (filter_metrics, filter_input_rows) = self
+            .filters
+            .as_mut()
+            .map_or_else(|| (Vec::new(), Vec::new()), FilterRuntime::take_handoff);
         HandoffStats {
-            metrics: std::mem::take(&mut self.metrics),
+            metrics: handoff.decode,
             filter_metrics,
-            filter_eval_rows,
+            filter_input_rows,
             pages_survival_ratio,
         }
     }
 
-    /// Returns at most `rows` more rows (used by static `tighten_limit`).
-    pub(crate) fn tighten(&mut self, rows: usize) {
-        let ready = self.ready_rows();
-        if rows <= ready {
-            // Trim buffered ready batches and stop decoding any further rows.
-            let mut keep = rows;
-            let mut trimmed = VecDeque::new();
-            while let Some((batch, end_pos)) = self.ready_batches.pop_front() {
-                if keep == 0 {
-                    break;
-                }
-                if batch.num_rows() <= keep {
-                    keep -= batch.num_rows();
-                    trimmed.push_back((batch, end_pos));
-                } else {
-                    trimmed
-                        .push_back((batch.into_slice(0, keep).expect("trim fits batch"), end_pos));
-                    keep = 0;
-                }
-            }
-            self.ready_batches = trimmed;
-            self.carried_proj_none_rows = self.carried_proj_none_rows.min(keep);
-            self.limit_remaining = Some(0);
-        } else {
-            let extra = rows - ready;
-            self.limit_remaining = Some(
-                self.limit_remaining
-                    .map_or(extra, |existing| existing.min(extra)),
-            );
-        }
-        if !self.dynamic
-            && self.ready_batches.is_empty()
-            && self.cursor.is_remaining_contiguous()
-            && self.emitted_rg_end == self.orig_rg_cursor
-        {
-            // Keep contiguous `row_range` tight for static contiguous ranges.
-            let left = self.rows_left();
-            let candidate_end = self.emitted_rg_end.saturating_add(left);
-            if candidate_end < self.row_range.end {
-                self.row_range.end = candidate_end;
-            }
-        }
+    /// Caps this decoder's owned budget to return at most `rows` more rows.
+    pub(crate) fn tighten_static(&mut self, rows: usize) {
+        let dynamic = self.is_dynamic();
+        self.state.tighten(rows, &mut self.budget, dynamic);
+    }
+
+    /// Caps `budget` and any buffered output to return at most `remaining_rows`
+    /// more rows.
+    pub(crate) fn tighten_dynamic(&mut self, remaining_rows: usize, budget: &mut RowBudget) {
+        let dynamic = self.is_dynamic();
+        self.state.tighten(remaining_rows, budget, dynamic);
     }
 
     /// Resolves all remaining batches of a dynamic RG in place (used by
     /// `FileDecoder::poll_row_group()` when global `offset`/`limit` is active),
-    /// buffering them in `ready_batches` so the handed-out `RowGroupDecoder`
-    /// yields them without double-decoding while returning exact consumed
-    /// offset/limit to `FileDecoder`.
-    pub(crate) fn resolve_remaining_for_handoff(&mut self) -> Result<()> {
-        let mut resolved = VecDeque::new();
-        while let Some(batch_res) = self.next_batch() {
-            let batch = batch_res?;
-            resolved.push_back((batch, self.emitted_rg_end));
+    /// buffering them in `output` without bumping emission counters so the
+    /// handed-out `RowGroupDecoder` yields and counts them once while updating
+    /// `budget` with the exact consumed offset and limit.
+    pub(crate) fn resolve_remaining_for_handoff(&mut self, budget: &mut RowBudget) -> Result<()> {
+        let mut resolved = OutputBuffer::new(self.state.output_columns);
+        while let Some(batch_res) = self.step_window_batch(budget, None) {
+            let (batch, rg_end) = batch_res?;
+            resolved.push_batch(batch, rg_end);
         }
-        // Reset per-handoff emission counters so iterating the handed-out
-        // `RowGroupDecoder` counts `rows_emitted` and `metrics.rows_emitted`
-        // exactly once.
-        self.rows_emitted = 0;
-        self.metrics.rows_emitted = 0;
-        self.ready_batches = resolved;
-        self.stage = RowGroupStage::Drained;
-        if let Some((cache, _)) = &self.shared_pages {
-            cache.clear();
-        }
+        self.state.output = resolved;
+        self.state.stage = RowGroupStage::Drained;
+        self.budget = *budget;
+        self.state.clear_shared_pages();
         Ok(())
     }
 
     /// The counters so far.
     pub(crate) fn metrics(&self) -> DecodeMetrics {
-        self.metrics
+        self.state.metrics.handoff.decode
     }
 
-    /// The compressed bytes this decoder holds, until it is done.
-    pub(crate) fn buffered_bytes(&self) -> u64 {
-        match (&self.stage, self.is_done()) {
+    /// The compressed bytes this decoder holds, until it is done under `budget`.
+    pub(crate) fn buffered_bytes_with(&self, budget: RowBudget) -> u64 {
+        match (&self.state.stage, self.state.is_done_with(budget)) {
             (RowGroupStage::Failed | RowGroupStage::Drained, _) | (_, true) => 0,
-            _ => self.chunk_bytes,
+            _ => self.state.chunk_bytes,
         }
     }
-}
-
-/// Computes the effective row cap per output batch from `batch_size` and
-/// `batch_bytes`, using footer uncompressed-size estimates across output leaves
-/// when available (always returning at least 1 row).
-fn compute_effective_batch_rows(
-    batch_size: usize,
-    batch_bytes: usize,
-    output_columns: usize,
-    columns: &[BoundColumn],
-    chunks: &HashMap<usize, LeafChunk>,
-) -> usize {
-    if output_columns == 0 {
-        return batch_size;
-    }
-    let mut est_row_bytes: u64 = 0;
-    for col in columns.iter().take(output_columns) {
-        for leaf in &col.leaves {
-            if let Some(chunk) = chunks.get(&leaf.leaf)
-                && chunk.meta.num_rows > 0
-            {
-                let per_row = chunk.uncompressed_size.div_ceil(chunk.meta.num_rows).max(1);
-                est_row_bytes = est_row_bytes.saturating_add(per_row);
-            }
-        }
-    }
-    if est_row_bytes == 0 {
-        return batch_size.max(1);
-    }
-    let by_bytes = usize::try_from((batch_bytes as u64) / est_row_bytes).unwrap_or(usize::MAX);
-    batch_size.min(by_bytes.max(1)).max(1)
 }
 
 /// The error of a column chunk that ends before the rows its footer gives.
@@ -698,47 +600,6 @@ fn chunk_ended(column: &BoundColumn, row_group: usize) -> ParquetError {
 }
 
 impl RowGroupDecoder {
-    /// Runs `f` with `self.pooled` enabled (and `pool` temporarily swapped in
-    /// when `Some`), restoring both even if `f` unwinds.
-    pub(crate) fn with_pool<R>(
-        &mut self,
-        pool: Option<&mut BufPool>,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        struct PoolGuard<'a, 'b> {
-            rg: &'a mut RowGroupDecoder,
-            external: Option<&'b mut BufPool>,
-            prev_pooled: bool,
-        }
-        impl Drop for PoolGuard<'_, '_> {
-            fn drop(&mut self) {
-                self.rg.pooled = self.prev_pooled;
-                if let Some(ext) = self.external.as_deref_mut() {
-                    std::mem::swap(ext, &mut self.rg.pool);
-                }
-            }
-        }
-        let prev_pooled = self.pooled;
-        if let Some(ext) = pool {
-            std::mem::swap(ext, &mut self.pool);
-            self.pooled = true;
-            let guard = PoolGuard {
-                rg: self,
-                external: Some(ext),
-                prev_pooled,
-            };
-            f(guard.rg)
-        } else {
-            self.pooled = false;
-            let guard = PoolGuard {
-                rg: self,
-                external: None,
-                prev_pooled,
-            };
-            f(guard.rg)
-        }
-    }
-
     /// Recycles any uniquely owned allocations held by `*slot` into this
     /// decoder's pool and decodes the next batch into `*slot`.
     ///
@@ -746,77 +607,95 @@ impl RowGroupDecoder {
     /// end-of-row-group (leaving `*slot` as `None`), or `Err(e)` on decode
     /// failure (leaving `*slot` as `None`).
     pub fn next_batch_into(&mut self, slot: &mut Option<IrBatch>) -> Result<bool> {
-        if self.is_done() {
+        if self.is_done_with(self.budget) {
             slot.take();
             self.pool.clear();
             return Ok(false);
         }
+        let mut pool = std::mem::replace(&mut self.pool, BufPool::new());
         if let Some(prev) = slot.take() {
-            prev.recycle_into(&mut self.pool);
+            super::recycle_batch_into(prev, &mut pool);
         }
-        struct FlagGuard<'a>(&'a mut RowGroupDecoder, bool);
-        impl Drop for FlagGuard<'_> {
-            fn drop(&mut self) {
-                self.0.pooled = self.1;
-            }
-        }
-        let prev_pooled = self.pooled;
-        self.pooled = true;
-        let guard = FlagGuard(self, prev_pooled);
-        let next = guard.0.next_batch();
-        drop(guard);
-        match next {
+        match self.next_batch_with(None, Some(&mut pool)) {
             Some(Ok(batch)) => {
+                self.pool = pool;
                 *slot = Some(batch);
                 Ok(true)
             }
-            Some(Err(err)) => {
-                self.pool.clear();
-                Err(err)
-            }
+            Some(Err(err)) => Err(err),
+            None => Ok(false),
+        }
+    }
+
+    /// Yields the next batch in row order using `budget` (or this decoder's
+    /// owned budget when `None`) and leasing flat output buffers from `pool`
+    /// when supplied.
+    pub(crate) fn next_batch_with(
+        &mut self,
+        budget: Option<&mut RowBudget>,
+        pool: Option<&mut BufPool>,
+    ) -> Option<Result<IrBatch>> {
+        match budget {
+            Some(budget) => self.next_batch_inner(budget, pool),
             None => {
-                self.pool.clear();
-                Ok(false)
+                let mut budget = self.budget;
+                let res = self.next_batch_inner(&mut budget, pool);
+                self.budget = budget;
+                res
             }
         }
     }
 
     /// Yields the next batch in row order.
     pub fn next_batch(&mut self) -> Option<Result<IrBatch>> {
-        if self.is_done() {
+        self.next_batch_with(None, None)
+    }
+
+    fn next_batch_inner(
+        &mut self,
+        budget: &mut RowBudget,
+        pool: Option<&mut BufPool>,
+    ) -> Option<Result<IrBatch>> {
+        let (batch, rg_end) = match self.step_window_batch(budget, pool)? {
+            Ok(pair) => pair,
+            Err(err) => return Some(Err(err)),
+        };
+        self.state.metrics.record_emitted(batch.num_rows(), rg_end);
+        Some(Ok(batch))
+    }
+
+    /// Advances decoding by one batch without recording emission counters, so
+    /// [`Self::resolve_remaining_for_handoff`] can buffer batches for later
+    /// iteration without double counting.
+    fn step_window_batch(
+        &mut self,
+        budget: &mut RowBudget,
+        pool: Option<&mut BufPool>,
+    ) -> Option<Result<(IrBatch, usize)>> {
+        if self.state.is_done_with(*budget) {
+            self.state.clear_shared_pages();
             return None;
         }
-        let stage = std::mem::replace(&mut self.stage, RowGroupStage::Failed);
+        let stage = std::mem::replace(&mut self.state.stage, RowGroupStage::Failed);
         let opened = match stage {
-            RowGroupStage::Staged(chunks) => self.open(chunks),
+            RowGroupStage::Staged(chunks) => self.state.open(chunks),
             RowGroupStage::Failed => return None,
             open @ (RowGroupStage::Open(_) | RowGroupStage::Drained) => {
-                self.stage = open;
+                self.state.stage = open;
                 Ok(())
             }
         };
-        let result = opened.and_then(|()| self.next_window_batch());
-        self.drain_page_metrics();
+        let result = opened.and_then(|()| self.next_window_batch(budget, pool));
+        self.state.drain_page_metrics();
         match result {
-            Ok(Some((batch, rg_end))) => {
-                let rows = batch.num_rows();
-                self.rows_emitted += rows;
-                self.total_emitted_ever += rows;
-                self.emitted_rg_end = self.emitted_rg_end.max(rg_end);
-                self.metrics.rows_emitted += rows as u64;
-                Some(Ok(batch))
-            }
+            Ok(Some(pair)) => Some(Ok(pair)),
             Ok(None) => {
-                if let Some((cache, _)) = &self.shared_pages {
-                    cache.clear();
-                }
+                self.state.clear_shared_pages();
                 None
             }
             Err(e) => {
-                self.stage = RowGroupStage::Failed;
-                if let Some((cache, _)) = &self.shared_pages {
-                    cache.clear();
-                }
+                self.state.stage = RowGroupStage::Failed;
+                self.state.clear_shared_pages();
                 Some(Err(e))
             }
         }

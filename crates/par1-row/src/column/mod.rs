@@ -13,11 +13,11 @@ mod temporal;
 mod uuid;
 
 pub use builders::{
-    BoolBuilder, BytesBuilder, FixedBytesBuilder, ListBuilder, MapBuilder, OptionBuilder,
-    PrimitiveBuilder, StrBuilder,
+    BoolBuilder, BytesBuilder, FixedBytesBuilder, ListBuilder, MapBuilder, OffsetBytesBuilder,
+    OptionBuilder, PrimitiveBuilder, StrBuilder,
 };
 pub use readers::{
-    BoolReader, BytesReader, FixedBytesReader, ListReader, MapReader, OptionReader,
+    BoolReader, BytesReader, DecimalReader, FixedBytesReader, ListReader, MapReader, OptionReader,
     PrimitiveReader, StrReader, find_child_field,
 };
 #[cfg(any(feature = "jiff", feature = "chrono"))]

@@ -6,17 +6,14 @@
 //! external [`PageIndexProvider`](super::PageIndexProvider). Any invalid index
 //! is discarded for its column only so other columns continue pruning.
 
-use std::cmp::Ordering;
 use std::ops::Range;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{ColumnChunkRef, ColumnIndex, FileMetaData, OffsetIndex};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{ColumnOrder, ConvertedType, PhysicalType, SortOrder};
+use par1_format::types::ColumnOrder;
 
-use par1_ir::column::Int256;
-
-use super::value_types::{F16, is_decimal_column, is_float_column};
+use crate::pruning::trust::validate_stat_bounds;
 
 /// Validated metadata for one data page in an [`OffsetIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,10 +276,10 @@ pub(crate) fn validate_column_index(
         }
     }
 
-    let order = file_meta.column_order(leaf);
-    let is_float = is_float_column(descr);
-    let is_decimal = is_decimal_column(descr);
-    let expected_fixed_len = expected_fixed_width(descr);
+    let ieee_total = matches!(
+        file_meta.column_order(leaf),
+        Some(ColumnOrder::IEEE_754_TOTAL_ORDER)
+    );
 
     for i in 0..n {
         if column_index.is_null_page(i) {
@@ -292,125 +289,12 @@ pub(crate) fn validate_column_index(
         else {
             return false;
         };
-
-        // Fixed-width and FLBA length check (BYTE_ARRAY allows empty b"").
-        if let Some(expected) = expected_fixed_len {
-            if expected == 0 || min_b.len() != expected || max_b.len() != expected {
-                return false;
-            }
-        } else if descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY {
-            return false;
-        }
-
-        // Floating-point NaN pollution and min <= max validation.
-        if is_float {
-            let ieee_total = matches!(order, Some(ColumnOrder::IEEE_754_TOTAL_ORDER));
-            if !validate_float_page_bounds(descr.physical_type(), min_b, max_b, ieee_total) {
-                return false;
-            }
-            continue;
-        }
-
-        // Non-float min <= max check for columns with defined order.
-        if !validate_non_float_page_bounds(descr, is_decimal, min_b, max_b) {
+        if !validate_stat_bounds(descr, min_b, max_b, ieee_total) {
             return false;
         }
     }
 
     true
-}
-
-fn expected_fixed_width(descr: &ColumnDescriptor) -> Option<usize> {
-    match descr.physical_type() {
-        PhysicalType::BOOLEAN => Some(1),
-        PhysicalType::INT32 | PhysicalType::FLOAT => Some(4),
-        PhysicalType::INT64 | PhysicalType::DOUBLE => Some(8),
-        PhysicalType::INT96 => Some(12),
-        PhysicalType::FIXED_LEN_BYTE_ARRAY => usize::try_from(descr.type_length()?).ok(),
-        PhysicalType::BYTE_ARRAY => None,
-    }
-}
-
-fn validate_float_page_bounds(
-    physical: PhysicalType,
-    min_b: &[u8],
-    max_b: &[u8],
-    ieee_total: bool,
-) -> bool {
-    macro_rules! ordered {
-        ($float:ty) => {{
-            let (Ok(a), Ok(b)) = (min_b.try_into(), max_b.try_into()) else {
-                return false;
-            };
-            let (mn, mx) = (<$float>::from_le_bytes(a), <$float>::from_le_bytes(b));
-            if ieee_total {
-                mn.total_cmp(&mx) != Ordering::Greater
-            } else {
-                !mn.is_nan() && !mx.is_nan() && mn <= mx
-            }
-        }};
-    }
-    match physical {
-        PhysicalType::FLOAT => ordered!(f32),
-        PhysicalType::DOUBLE => ordered!(f64),
-        PhysicalType::FIXED_LEN_BYTE_ARRAY => ordered!(F16),
-        _ => false,
-    }
-}
-
-fn validate_non_float_page_bounds(
-    descr: &ColumnDescriptor,
-    is_decimal: bool,
-    min_b: &[u8],
-    max_b: &[u8],
-) -> bool {
-    let sort = ColumnOrder::sort_order_for_type(
-        descr.logical_type(),
-        descr.converted_type(),
-        descr.physical_type(),
-        true,
-    );
-    if sort == SortOrder::UNDEFINED
-        || descr.physical_type() == PhysicalType::INT96
-        || descr.converted_type() == Some(ConvertedType::INTERVAL)
-    {
-        return true;
-    }
-
-    match descr.physical_type() {
-        PhysicalType::BOOLEAN => (min_b[0] != 0) <= (max_b[0] != 0),
-        PhysicalType::INT32 => {
-            let (Ok(a), Ok(b)) = (<[u8; 4]>::try_from(min_b), <[u8; 4]>::try_from(max_b)) else {
-                return false;
-            };
-            if !is_decimal && sort == SortOrder::UNSIGNED {
-                u32::from_le_bytes(a) <= u32::from_le_bytes(b)
-            } else {
-                i32::from_le_bytes(a) <= i32::from_le_bytes(b)
-            }
-        }
-        PhysicalType::INT64 => {
-            let (Ok(a), Ok(b)) = (<[u8; 8]>::try_from(min_b), <[u8; 8]>::try_from(max_b)) else {
-                return false;
-            };
-            if !is_decimal && sort == SortOrder::UNSIGNED {
-                u64::from_le_bytes(a) <= u64::from_le_bytes(b)
-            } else {
-                i64::from_le_bytes(a) <= i64::from_le_bytes(b)
-            }
-        }
-        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-            if is_decimal {
-                match (Int256::from_be_signed(min_b), Int256::from_be_signed(max_b)) {
-                    (Some(mn), Some(mx)) => mn <= mx,
-                    _ => false,
-                }
-            } else {
-                min_b <= max_b
-            }
-        }
-        _ => true,
-    }
 }
 
 #[cfg(test)]

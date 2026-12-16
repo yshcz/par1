@@ -1,5 +1,5 @@
 //! Sparse streaming resolution of `PLAIN` `BYTE_ARRAY` dictionary pages into
-//! `DirectPack` byte views ([`Views`] and [`LossyViews`]).
+//! `DirectPack` byte views ([`Views`]).
 //!
 //! When a selective read references only a small fraction of a large
 //! dictionary page, resolves only the referenced keys in a single framing walk
@@ -13,58 +13,18 @@ use par1_format::errors::{ParquetError, Result};
 use par1_kernel::spread::spread_in_place;
 use par1_kernel::utf8::validate_run;
 
-use super::lossy::{replaced_len, write_replaced};
-use super::utf8_run::invalid_utf8;
+use super::Utf8Policy;
+use super::plain_source::{
+    PlainFrameCursor, PlainSource, SliceSource, StreamSource, try_read_frame,
+};
+use super::utf8_run::{invalid_utf8, replaced_len, write_replaced};
 use super::views::Views;
-use crate::page::{DecompressingPage, DictionaryHeader, Pages};
+use crate::page::{DictionaryHeader, Pages};
 use crate::value::{Slots, SparseDictCursor, reserve};
-
-/// UTF-8 handling policy for sparse `PLAIN` byte-array dictionary resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SparseUtf8Mode {
-    /// Binary views: no UTF-8 check.
-    Binary,
-    /// Strict UTF-8: invalid bytes on a referenced entry return an error.
-    Strict,
-    /// Lossy UTF-8 replacement: valid referenced entries pack directly; invalid
-    /// sequences become `U+FFFD`.
-    Replace,
-}
 
 #[inline(always)]
 fn read_u32_le(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[cold]
-fn refill_stream(
-    pages: &Pages,
-    dp: &mut DecompressingPage,
-    need: usize,
-    entry: usize,
-    dict_len: usize,
-) -> Result<()> {
-    let tile = dp.preferred_tile_bytes().max(64 << 10);
-    let target = need.max(dp.avail_len().saturating_add(tile));
-    pages.fill_decompressing_to(dp, target)?;
-    if need > dp.avail_len() {
-        return Err(truncated_dict(entry, dict_len, dp.avail_len()));
-    }
-    Ok(())
-}
-
-#[inline]
-fn ensure_stream(
-    pages: &Pages,
-    dp: &mut DecompressingPage,
-    need: usize,
-    entry: usize,
-    dict_len: usize,
-) -> Result<()> {
-    if need > dp.avail_len() {
-        refill_stream(pages, dp, need, entry, dict_len)?;
-    }
-    Ok(())
 }
 
 /// Sticky per-dictionary stride classification shared across all gaps of a
@@ -82,95 +42,8 @@ enum StrideMode {
 }
 
 #[inline(always)]
-fn skip_plain_entries_slice(
-    buf: &[u8],
-    pos: &mut usize,
-    cur_entry: &mut usize,
-    mut rem: usize,
-    dict_len: usize,
-    stride_mode: &mut StrideMode,
-) -> Result<()> {
-    let mut p = *pos;
-    let start_entry = *cur_entry;
-    let start_rem = rem;
-    let buf_len = buf.len();
-
-    if *stride_mode == StrideMode::Probe && rem >= 8 && buf_len - p >= 4 {
-        let w = read_u32_le(buf, p);
-        if let Some(stride) = (w as usize).checked_add(4)
-            && let Some(step) = stride.checked_mul(8)
-            && buf_len - p >= step
-        {
-            if read_u32_le(buf, p + stride) == w {
-                *stride_mode = StrideMode::Fixed(w);
-            } else {
-                *stride_mode = StrideMode::Variable;
-                p += stride;
-                rem -= 1;
-            }
-        }
-    }
-
-    if let StrideMode::Fixed(w) = *stride_mode
-        && rem >= 8
-        && let Some(stride) = (w as usize).checked_add(4)
-        && let Some(step) = stride.checked_mul(8)
-    {
-        let s2 = stride + stride;
-        let s3 = s2 + stride;
-        let s4 = s2 + s2;
-        let s5 = s4 + stride;
-        let s6 = s4 + s2;
-        let s7 = s4 + s3;
-        while rem >= 8 && buf_len - p >= step {
-            let win = &buf[p..p + step];
-            let diff = (read_u32_le(win, 0) ^ w)
-                | (read_u32_le(win, stride) ^ w)
-                | (read_u32_le(win, s2) ^ w)
-                | (read_u32_le(win, s3) ^ w)
-                | (read_u32_le(win, s4) ^ w)
-                | (read_u32_le(win, s5) ^ w)
-                | (read_u32_le(win, s6) ^ w)
-                | (read_u32_le(win, s7) ^ w);
-            if diff != 0 {
-                *stride_mode = StrideMode::Variable;
-                break;
-            }
-            p += step;
-            rem -= 8;
-        }
-    }
-
-    while rem > 0 {
-        let avail = buf_len - p;
-        if avail < 4 {
-            return Err(truncated_dict(
-                start_entry + (start_rem - rem),
-                dict_len,
-                buf_len,
-            ));
-        }
-        let len = read_u32_le(buf, p) as usize;
-        if len > avail - 4 {
-            return Err(truncated_dict(
-                start_entry + (start_rem - rem),
-                dict_len,
-                buf_len,
-            ));
-        }
-        p += 4 + len;
-        rem -= 1;
-    }
-
-    *pos = p;
-    *cur_entry = start_entry + start_rem;
-    Ok(())
-}
-
-#[inline(always)]
-fn skip_plain_entries_stream(
-    pages: &Pages,
-    dp: &mut DecompressingPage,
+fn skip_plain_entries<S: PlainSource>(
+    cursor: &mut PlainFrameCursor<'_, S>,
     pos: &mut usize,
     cur_entry: &mut usize,
     mut rem: usize,
@@ -182,70 +55,63 @@ fn skip_plain_entries_stream(
     let start_rem = rem;
 
     while rem > 0 {
-        {
-            let avail = dp.avail();
-            let avail_len = avail.len();
+        let avail = cursor.avail();
+        let avail_len = avail.len();
 
-            if *stride_mode == StrideMode::Probe && rem >= 8 && avail_len - p >= 4 {
-                let w = read_u32_le(avail, p);
-                if let Some(stride) = (w as usize).checked_add(4)
-                    && let Some(step) = stride.checked_mul(8)
-                    && avail_len - p >= step
-                {
-                    if read_u32_le(avail, p + stride) == w {
-                        *stride_mode = StrideMode::Fixed(w);
-                    } else {
-                        *stride_mode = StrideMode::Variable;
-                        p += stride;
-                        rem -= 1;
-                    }
-                }
-            }
-
-            if let StrideMode::Fixed(w) = *stride_mode
-                && rem >= 8
-                && let Some(stride) = (w as usize).checked_add(4)
+        if *stride_mode == StrideMode::Probe && rem >= 8 && avail_len - p >= 4 {
+            let w = read_u32_le(avail, p);
+            if let Some(stride) = (w as usize).checked_add(4)
                 && let Some(step) = stride.checked_mul(8)
+                && avail_len - p >= step
             {
-                let s2 = stride + stride;
-                let s3 = s2 + stride;
-                let s4 = s2 + s2;
-                let s5 = s4 + stride;
-                let s6 = s4 + s2;
-                let s7 = s4 + s3;
-                while rem >= 8 && avail_len - p >= step {
-                    let win = &avail[p..p + step];
-                    let diff = (read_u32_le(win, 0) ^ w)
-                        | (read_u32_le(win, stride) ^ w)
-                        | (read_u32_le(win, s2) ^ w)
-                        | (read_u32_le(win, s3) ^ w)
-                        | (read_u32_le(win, s4) ^ w)
-                        | (read_u32_le(win, s5) ^ w)
-                        | (read_u32_le(win, s6) ^ w)
-                        | (read_u32_le(win, s7) ^ w);
-                    if diff != 0 {
-                        *stride_mode = StrideMode::Variable;
-                        break;
-                    }
-                    p += step;
-                    rem -= 8;
+                if read_u32_le(avail, p + stride) == w {
+                    *stride_mode = StrideMode::Fixed(w);
+                } else {
+                    *stride_mode = StrideMode::Variable;
+                    p += stride;
+                    rem -= 1;
                 }
             }
+        }
 
-            // Tight in-buffer variable-length loop across the entire already-
-            // decompressed tile before touching cold stream refill.
-            while rem > 0 {
-                let left = avail_len - p;
-                if left < 4 {
+        if let StrideMode::Fixed(w) = *stride_mode
+            && rem >= 8
+            && let Some(stride) = (w as usize).checked_add(4)
+            && let Some(step) = stride.checked_mul(8)
+        {
+            let s2 = stride + stride;
+            let s3 = s2 + stride;
+            let s4 = s2 + s2;
+            let s5 = s4 + stride;
+            let s6 = s4 + s2;
+            let s7 = s4 + s3;
+            while rem >= 8 && avail_len - p >= step {
+                let win = &avail[p..p + step];
+                let diff = (read_u32_le(win, 0) ^ w)
+                    | (read_u32_le(win, stride) ^ w)
+                    | (read_u32_le(win, s2) ^ w)
+                    | (read_u32_le(win, s3) ^ w)
+                    | (read_u32_le(win, s4) ^ w)
+                    | (read_u32_le(win, s5) ^ w)
+                    | (read_u32_le(win, s6) ^ w)
+                    | (read_u32_le(win, s7) ^ w);
+                if diff != 0 {
+                    *stride_mode = StrideMode::Variable;
                     break;
                 }
-                let len = read_u32_le(avail, p) as usize;
-                if len > left - 4 {
-                    break;
-                }
-                p += 4 + len;
-                rem -= 1;
+                p += step;
+                rem -= 8;
             }
+        }
+
+        // Tight in-buffer variable-length loop across the entire currently
+        // available slice or tile before touching cold stream refill.
+        while rem > 0 {
+            let Some(frame) = try_read_frame(avail, p) else {
+                break;
+            };
+            p = frame.end;
+            rem -= 1;
         }
 
         if rem == 0 {
@@ -253,16 +119,8 @@ fn skip_plain_entries_stream(
         }
 
         let entry = start_entry + (start_rem - rem);
-        let Some(header_end) = p.checked_add(4) else {
-            return Err(truncated_dict(entry, dict_len, dp.avail_len()));
-        };
-        ensure_stream(pages, dp, header_end, entry, dict_len)?;
-        let len = read_u32_le(dp.avail(), p) as usize;
-        let Some(val_end) = header_end.checked_add(len) else {
-            return Err(truncated_dict(entry, dict_len, dp.avail_len()));
-        };
-        ensure_stream(pages, dp, val_end, entry, dict_len)?;
-        p = val_end;
+        let frame = cursor.refill_at(p, |a, _, _| truncated_dict(entry, dict_len, a.len()))?;
+        p = frame.end;
         rem -= 1;
     }
 
@@ -276,18 +134,18 @@ fn pack_sparse_entry(
     views: &mut Views,
     val: &[u8],
     est_bytes: usize,
-    utf8_mode: SparseUtf8Mode,
+    utf8_mode: Utf8Policy,
     replaced_scratch: &mut Vec<u8>,
 ) -> Result<u128> {
     match utf8_mode {
-        SparseUtf8Mode::Binary => views.pack_direct_view(val, est_bytes),
-        SparseUtf8Mode::Strict => {
+        Utf8Policy::Binary => views.pack_direct_view(val, est_bytes),
+        Utf8Policy::Strict => {
             if !validate_run(val) {
                 return Err(invalid_utf8());
             }
             views.pack_direct_view(val, est_bytes)
         }
-        SparseUtf8Mode::Replace => {
+        Utf8Policy::Replace => {
             if validate_run(val) {
                 views.pack_direct_view(val, est_bytes)
             } else {
@@ -306,69 +164,16 @@ struct SparseResolveSpec<'a> {
     order: &'a [(u32, u32)],
     start_view: usize,
     est_bytes: usize,
-    utf8_mode: SparseUtf8Mode,
+    utf8_mode: Utf8Policy,
 }
 
-fn resolve_from_slice(views: &mut Views, buf: &[u8], spec: SparseResolveSpec<'_>) -> Result<()> {
-    let mut pos = 0usize;
-    let mut cur_entry = 0usize;
-    let mut oi = 0usize;
-    let mut stride_mode = StrideMode::Probe;
-    let mut replaced_scratch = Vec::new();
-    let buf_len = buf.len();
-
-    while oi < spec.order.len() {
-        let key_u32 = spec.order[oi].0;
-        let target_key = key_u32 as usize;
-        let gap = target_key - cur_entry;
-        if gap > 0 {
-            skip_plain_entries_slice(
-                buf,
-                &mut pos,
-                &mut cur_entry,
-                gap,
-                spec.dict_len,
-                &mut stride_mode,
-            )?;
-        }
-
-        if buf_len - pos < 4 {
-            return Err(truncated_dict(cur_entry, spec.dict_len, buf_len));
-        }
-        let len = read_u32_le(buf, pos) as usize;
-        let val_start = pos + 4;
-        let Some(val_end) = val_start.checked_add(len) else {
-            return Err(truncated_dict(cur_entry, spec.dict_len, buf_len));
-        };
-        if val_end > buf_len {
-            return Err(truncated_dict(cur_entry, spec.dict_len, buf_len));
-        }
-
-        let val = &buf[val_start..val_end];
-        let view = pack_sparse_entry(
-            views,
-            val,
-            spec.est_bytes,
-            spec.utf8_mode,
-            &mut replaced_scratch,
-        )?;
-        let dst = views.views_tail_mut(spec.start_view);
-        while oi < spec.order.len() && spec.order[oi].0 == key_u32 {
-            dst[spec.order[oi].1 as usize] = view;
-            oi += 1;
-        }
-        pos = val_end;
-        cur_entry += 1;
-    }
-    Ok(())
-}
-
-fn resolve_from_stream(
+fn resolve_from_source<S: PlainSource>(
     views: &mut Views,
-    pages: &Pages,
-    dp: &mut DecompressingPage,
+    source: &mut S,
     spec: SparseResolveSpec<'_>,
 ) -> Result<()> {
+    let mut cursor = PlainFrameCursor::new(source, 0);
+    let mut avail = cursor.avail();
     let mut pos = 0usize;
     let mut cur_entry = 0usize;
     let mut oi = 0usize;
@@ -380,29 +185,28 @@ fn resolve_from_stream(
         let target_key = key_u32 as usize;
         let gap = target_key - cur_entry;
         if gap > 0 {
-            skip_plain_entries_stream(
-                pages,
-                dp,
+            skip_plain_entries(
+                &mut cursor,
                 &mut pos,
                 &mut cur_entry,
                 gap,
                 spec.dict_len,
                 &mut stride_mode,
             )?;
+            avail = cursor.avail();
         }
 
-        let Some(header_end) = pos.checked_add(4) else {
-            return Err(truncated_dict(cur_entry, spec.dict_len, dp.avail_len()));
+        let frame = match try_read_frame(avail, pos) {
+            Some(frame) => frame,
+            None => {
+                let frame = cursor.refill_at(pos, |a, _, _| {
+                    truncated_dict(cur_entry, spec.dict_len, a.len())
+                })?;
+                avail = cursor.avail();
+                frame
+            }
         };
-        ensure_stream(pages, dp, header_end, cur_entry, spec.dict_len)?;
-        let len = read_u32_le(dp.avail(), pos) as usize;
-        let val_start = header_end;
-        let Some(val_end) = val_start.checked_add(len) else {
-            return Err(truncated_dict(cur_entry, spec.dict_len, dp.avail_len()));
-        };
-        ensure_stream(pages, dp, val_end, cur_entry, spec.dict_len)?;
-
-        let val = &dp.avail()[val_start..val_end];
+        let val = &avail[frame.start..frame.end];
         let view = pack_sparse_entry(
             views,
             val,
@@ -415,7 +219,7 @@ fn resolve_from_stream(
             dst[spec.order[oi].1 as usize] = view;
             oi += 1;
         }
-        pos = val_end;
+        pos = frame.end;
         cur_entry += 1;
     }
     Ok(())
@@ -449,11 +253,11 @@ pub(super) fn resolve_sparse_dict_views(
     keys: &[u32],
     slots: usize,
     slots_validity: Option<&[u8]>,
-    utf8_mode: SparseUtf8Mode,
+    utf8_mode: Utf8Policy,
     cursor_out: Option<&mut Option<SparseDictCursor>>,
 ) -> Result<()> {
     if keys.is_empty() {
-        return views.nulls_raw(slots);
+        return views.push_null_views(slots);
     }
 
     let dict_len = dict_header.num_values as usize;
@@ -505,38 +309,20 @@ pub(super) fn resolve_sparse_dict_views(
     // the specialized slice resolver directly on `avail`. Retain the cursor
     // only when `cursor_out` is provided (more rows remain in the chunk);
     // otherwise release transient buffers immediately to the pool.
-    let uncomp = dict_header.body.uncompressed_size();
-    let want_stream = pages.supports_streaming(&dict_header.body)
-        && if uncomp > (256 << 10) {
-            max_key.saturating_add(1).saturating_mul(16) < dict_len.saturating_mul(15)
-        } else {
-            max_key.saturating_add(1).saturating_mul(8) < dict_len.saturating_mul(7)
-        };
-    if want_stream && let Some(mut dp) = pages.begin_decompress(&dict_header.body)? {
-        if dp.must_finish() {
-            pages.finish_decompressing(&mut dp)?;
-            resolve_from_slice(views, dp.avail(), spec)?;
-        } else {
-            resolve_from_stream(views, pages, &mut dp, spec)?;
+    let mut src = SparseDictCursor::open(pages, dict_header, max_key, dict_len, None)?;
+    match &mut src {
+        SparseDictCursor::Full(buf) => {
+            resolve_from_source(views, &mut SliceSource::new(buf.as_slice()), spec)?;
         }
-        if let Some(slot) = cursor_out {
-            *slot = Some(if dp.is_done() {
-                SparseDictCursor::Full(dp.into_page_buffer()?)
-            } else {
-                SparseDictCursor::Stream(Box::new(dp))
-            });
-        } else {
-            drop(dp);
+        SparseDictCursor::Stream(dp) if dp.is_done() => {
+            resolve_from_source(views, &mut SliceSource::new(dp.avail()), spec)?;
         }
-    } else {
-        let buf = pages.body(&dict_header.body)?;
-        resolve_from_slice(views, buf.as_slice(), spec)?;
-        if let Some(slot) = cursor_out {
-            *slot = Some(SparseDictCursor::Full(buf));
-        } else {
-            drop(buf);
+        SparseDictCursor::Stream(dp) => {
+            let tile = dp.preferred_tile_bytes().max(64 << 10);
+            resolve_from_source(views, &mut StreamSource::new(dp, tile), spec)?;
         }
     }
+    src.finalize(cursor_out)?;
 
     if let Some(bits) = slots_validity {
         let slots_spec = Slots {
@@ -568,12 +354,11 @@ mod tests {
     use par1_ir::schema::IrType;
 
     use super::*;
-    use crate::flat::{FlatLeaf, FlatLeafDecode};
-    use crate::nested::leaf::{LeafBatch, LeafShape, LevelCost, NestedLeaf, NestedLeafDecode};
+    use crate::flat::FlatLeaf;
+    use crate::nested::leaf::{LeafBatch, LeafShape, LevelCost, NestedLeaf};
     use crate::page::Page;
     use crate::selection::WindowSelection;
     use crate::value::ValueDecoder;
-    use crate::value::bytes::LossyViews;
     use crate::value::fixed::{Fixed, Native};
 
     fn encode_plain_bytes(entries: &[&[u8]]) -> Vec<u8> {
@@ -679,12 +464,12 @@ mod tests {
             CompressionCodec::ZSTD,
             false,
         );
-        let mut v_zero = Views::new(true);
+        let mut v_zero = Views::new(Utf8Policy::Strict);
         v_zero
             .resolve_sparse_dict(&mut pages, &hdr, &[], 5, None, None)
             .unwrap();
         assert_eq!(pages.take_metrics().pages_decompressed, 0);
-        let col_zero = v_zero.finish_selected_ir(5, None).unwrap();
+        let col_zero = v_zero.finish_selected_ir(None).unwrap();
         assert_eq!(col_zero.len(), 5);
 
         // 2. Strict UTF-8 with valid referenced keys (duplicate keys + nulls),
@@ -701,7 +486,7 @@ mod tests {
             CompressionCodec::ZSTD,
             false,
         );
-        let mut v_strict = Views::new(true);
+        let mut v_strict = Views::new(Utf8Policy::Strict);
         v_strict
             .resolve_sparse_dict(
                 &mut pages,
@@ -717,7 +502,7 @@ mod tests {
             nulls_b.append(b);
         }
         let col = v_strict
-            .finish_selected_ir(7, par1_ir::Validity::from_bitmap(nulls_b.finish_bitmap()))
+            .finish_selected_ir(par1_ir::Validity::from_bitmap(nulls_b.finish_bitmap()))
             .unwrap();
         let got = view_bytes(&col);
         assert_eq!(
@@ -749,7 +534,7 @@ mod tests {
         // 3. Referenced invalid UTF-8 entry (key 25):
         //    - Strict rejects,
         //    - Binary keeps raw bytes,
-        //    - LossyViews replaces with U+FFFD.
+        //    - Replace substitutes U+FFFD.
         let keys_bad = [3u32, 25, 25];
         let (mut pages, hdr) = make_dict_header_pages(
             zstd_body.clone(),
@@ -758,7 +543,7 @@ mod tests {
             CompressionCodec::ZSTD,
             false,
         );
-        let mut v_strict_err = Views::new(true);
+        let mut v_strict_err = Views::new(Utf8Policy::Strict);
         assert!(
             v_strict_err
                 .resolve_sparse_dict(&mut pages, &hdr, &keys_bad, 3, None, None)
@@ -772,11 +557,11 @@ mod tests {
             CompressionCodec::ZSTD,
             false,
         );
-        let mut v_bin = Views::new(false);
+        let mut v_bin = Views::new(Utf8Policy::Binary);
         v_bin
             .resolve_sparse_dict(&mut pages, &hdr, &keys_bad, 3, None, None)
             .unwrap();
-        let col_bin = v_bin.finish_selected_ir(3, None).unwrap();
+        let col_bin = v_bin.finish_selected_ir(None).unwrap();
         assert_eq!(
             view_bytes(&col_bin),
             vec![
@@ -793,11 +578,11 @@ mod tests {
             CompressionCodec::ZSTD,
             false,
         );
-        let mut v_lossy = LossyViews::new();
+        let mut v_lossy = Views::new(Utf8Policy::Replace);
         v_lossy
             .resolve_sparse_dict(&mut pages, &hdr, &keys_bad, 3, None, None)
             .unwrap();
-        let col_lossy = v_lossy.finish_selected_ir(3, None).unwrap();
+        let col_lossy = v_lossy.finish_selected_ir(None).unwrap();
         let replaced = "selected_\u{FFFD}_bad_utf8_long_payload"
             .as_bytes()
             .to_vec();
@@ -834,7 +619,7 @@ mod tests {
             CompressionCodec::ZSTD,
             false,
         );
-        let mut v = Views::new(true);
+        let mut v = Views::new(Utf8Policy::Strict);
         assert!(
             v.resolve_sparse_dict(&mut pages, &hdr, &[2048], 1, None, None)
                 .is_err()
@@ -861,11 +646,11 @@ mod tests {
             CompressionCodec::ZSTD,
             true,
         );
-        let mut v_stream = Views::new(true);
+        let mut v_stream = Views::new(Utf8Policy::Strict);
         v_stream
             .resolve_sparse_dict(&mut pages, &hdr, &[5], 1, None, None)
             .unwrap();
-        let col = v_stream.finish_selected_ir(1, None).unwrap();
+        let col = v_stream.finish_selected_ir(None).unwrap();
         assert_eq!(view_bytes(&col), vec![Some(owned[5].clone())]);
 
         // 3. Checksummed ZSTD frame (`Content_Checksum_flag` bit 2 set in
@@ -883,7 +668,7 @@ mod tests {
             CompressionCodec::ZSTD,
             true,
         );
-        let mut v_must = Views::new(true);
+        let mut v_must = Views::new(Utf8Policy::Strict);
         assert!(
             v_must
                 .resolve_sparse_dict(&mut pages, &hdr, &[5], 1, None, None)
@@ -900,7 +685,7 @@ mod tests {
             CompressionCodec::UNCOMPRESSED,
             false,
         );
-        let mut v_eof = Views::new(true);
+        let mut v_eof = Views::new(Utf8Policy::Strict);
         assert!(matches!(
             (v_eof.resolve_sparse_dict(&mut pages, &hdr, &[50], 1, None, None))
                 .as_ref()
@@ -1009,10 +794,7 @@ mod tests {
             .read_selected(&sparse_sel, &IrType::Int32, true)
             .unwrap();
         assert_eq!(consumed0, 100);
-        let IrData::Int32(buf0) = col0.data() else {
-            panic!("expected Int32");
-        };
-        let vals0 = &buf0.as_slice()[col0.offset()..col0.offset() + col0.len()];
+        let vals0 = col0.as_scalar_slice::<i32>().expect("expected Int32");
         assert_eq!(
             vals0,
             &[dict_vals[3], dict_vals[17], dict_vals[42], dict_vals[95]]
@@ -1022,10 +804,7 @@ mod tests {
             .read_selected(&WindowSelection::All(500), &IrType::Int32, true)
             .unwrap();
         assert_eq!(consumed1, 500);
-        let IrData::Int32(buf1) = col1.data() else {
-            panic!("expected Int32");
-        };
-        let vals1 = &buf1.as_slice()[col1.offset()..col1.offset() + col1.len()];
+        let vals1 = col1.as_scalar_slice::<i32>().expect("expected Int32");
         let expected1: Vec<i32> = (100..600).map(|i| dict_vals[i % 512]).collect();
         assert_eq!(vals1, expected1.as_slice());
 
@@ -1090,11 +869,7 @@ mod tests {
         let col_dense = batch.values.take().unwrap();
         assert_eq!(col_dense.len(), 10);
         assert_eq!(col_dense.null_count(), 5);
-        let IrData::Int32(dense_buf) = col_dense.data() else {
-            panic!("expected Int32");
-        };
-        let dense_slice =
-            &dense_buf.as_slice()[col_dense.offset()..col_dense.offset() + col_dense.len()];
+        let dense_slice = col_dense.as_scalar_slice::<i32>().expect("expected Int32");
         for (idx, row) in (5usize..15).enumerate() {
             if row % 2 == 1 {
                 assert_eq!(dense_slice[idx], dict_vals[row / 2]);
@@ -1185,7 +960,8 @@ mod tests {
             16 << 20,
             false,
         );
-        let mut nested = NestedLeaf::new(pages, 200, shape, Box::new(Views::new(true)));
+        let mut nested =
+            NestedLeaf::new(pages, 200, shape, Box::new(Views::new(Utf8Policy::Strict)));
 
         // Simulate 6 selective batches splitting mid-page from the same
         // retained `LeafValues::DictKeys` page, followed by a dense `read()`.
@@ -1271,10 +1047,10 @@ mod tests {
                 ] {
                     let (mut pages, hdr) =
                         make_dict_header_pages(body, raw.len(), dict_len as u32, codec, false);
-                    let mut v = Views::new(true);
+                    let mut v = Views::new(Utf8Policy::Strict);
                     v.resolve_sparse_dict(&mut pages, &hdr, keys, keys.len(), None, None)
                         .unwrap();
-                    let col = v.finish_selected_ir(keys.len(), None).unwrap();
+                    let col = v.finish_selected_ir(None).unwrap();
                     let expected: Vec<Option<Vec<u8>>> = keys
                         .iter()
                         .map(|&k| Some(owned[k as usize].clone()))
@@ -1353,10 +1129,10 @@ mod tests {
         ] {
             let (mut pages, hdr) =
                 make_dict_header_pages(body.clone(), raw.len(), dict_len as u32, codec, false);
-            let mut v = Views::new(true);
+            let mut v = Views::new(Utf8Policy::Strict);
             v.resolve_sparse_dict(&mut pages, &hdr, &valid_keys, valid_keys.len(), None, None)
                 .unwrap();
-            let col = v.finish_selected_ir(valid_keys.len(), None).unwrap();
+            let col = v.finish_selected_ir(None).unwrap();
             let expected: Vec<Option<Vec<u8>>> = valid_keys
                 .iter()
                 .map(|&k| Some(owned[k as usize].clone()))
@@ -1367,7 +1143,7 @@ mod tests {
             let keys_with_bad = [39u32, bad_key, 96, bad_key];
             let (mut pages, hdr) =
                 make_dict_header_pages(body.clone(), raw.len(), dict_len as u32, codec, false);
-            let mut v_strict = Views::new(true);
+            let mut v_strict = Views::new(Utf8Policy::Strict);
             assert!(
                 v_strict
                     .resolve_sparse_dict(
@@ -1383,7 +1159,7 @@ mod tests {
 
             let (mut pages, hdr) =
                 make_dict_header_pages(body.clone(), raw.len(), dict_len as u32, codec, false);
-            let mut v_bin = Views::new(false);
+            let mut v_bin = Views::new(Utf8Policy::Binary);
             v_bin
                 .resolve_sparse_dict(
                     &mut pages,
@@ -1394,7 +1170,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let col_bin = v_bin.finish_selected_ir(keys_with_bad.len(), None).unwrap();
+            let col_bin = v_bin.finish_selected_ir(None).unwrap();
             assert_eq!(
                 view_bytes(&col_bin),
                 vec![
@@ -1407,7 +1183,7 @@ mod tests {
 
             let (mut pages, hdr) =
                 make_dict_header_pages(body.clone(), raw.len(), dict_len as u32, codec, false);
-            let mut v_lossy = LossyViews::new();
+            let mut v_lossy = Views::new(Utf8Policy::Replace);
             v_lossy
                 .resolve_sparse_dict(
                     &mut pages,
@@ -1418,9 +1194,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let col_lossy = v_lossy
-                .finish_selected_ir(keys_with_bad.len(), None)
-                .unwrap();
+            let col_lossy = v_lossy.finish_selected_ir(None).unwrap();
             let replaced = "mixed_tail_\u{FFFD}_invalid_utf8_payload"
                 .as_bytes()
                 .to_vec();
@@ -1487,7 +1261,7 @@ mod tests {
                 CompressionCodec::UNCOMPRESSED,
                 false,
             );
-            let mut v = Views::new(true);
+            let mut v = Views::new(Utf8Policy::Strict);
             let err = v
                 .resolve_sparse_dict(&mut pages, &hdr, &[target_key], 1, None, None)
                 .unwrap_err();
@@ -1507,7 +1281,7 @@ mod tests {
                 CompressionCodec::ZSTD,
                 false,
             );
-            let mut v = Views::new(true);
+            let mut v = Views::new(Utf8Policy::Strict);
             let err = v
                 .resolve_sparse_dict(&mut pages, &hdr, &[target_key], 1, None, None)
                 .unwrap_err();

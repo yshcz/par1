@@ -5,14 +5,9 @@ use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrColumn};
 
-use super::filter_dict::RawDictBytesMode;
-use super::filter_fixed::PlainFixedKind;
 use super::page::sparse_page_mismatch;
-use super::{DictFilterMode, FilterMode, FilterStep, FlatLeafDecode};
-use crate::filter::compile::{BytesPred, TypedPred};
 use crate::page::{DataHeader, Page, PageMetrics, Pages, SparsePage};
 use crate::selection::WindowSelection;
-use crate::value::dict_filter::DictCacheKey;
 
 /// The reader of a top-level flat leaf read as `Null`: it counts rows, and
 /// decompresses and decodes nothing.
@@ -102,93 +97,46 @@ impl NullFlatLeaf {
         self.rows_left -= done as u64;
         Ok(done)
     }
-}
-
-impl FlatLeafDecode for NullFlatLeaf {
-    fn read(&mut self, n: usize) -> Result<IrColumn> {
+    pub(super) fn read(&mut self, n: usize) -> Result<IrColumn> {
         let rows = self.advance(n, false)?;
         Ok(IrColumn::from_null(rows))
     }
 
-    fn read_selected(
+    pub(super) fn read_selected(
         &mut self,
         sel: &WindowSelection,
         _: &IrType,
         _: bool,
     ) -> Result<(IrColumn, usize)> {
         let consumed = self.advance(sel.len(), sel.is_empty())?;
-        let selected = if consumed == sel.len() {
-            sel.selected_count()
-        } else {
-            sel.slice(0, consumed).selected_count()
-        };
+        let selected = sel.as_view().subslice(0, consumed).selected_count();
         Ok((IrColumn::from_null(selected), consumed))
     }
 
-    fn skip(&mut self, n: usize) -> Result<usize> {
+    pub(super) fn skip(&mut self, n: usize) -> Result<usize> {
         self.advance(n, true)
     }
 
-    fn filter_bytes(
-        &mut self,
-        _: &WindowSelection,
-        _: &BytesPred,
-        _: bool,
-        _: bool,
-        _: FilterMode,
-    ) -> Result<FilterStep> {
-        Ok(FilterStep::Fallback)
-    }
-
-    fn filter_fixed(
-        &mut self,
-        _: &WindowSelection,
-        _: PlainFixedKind,
-        _: &TypedPred,
-        _: bool,
-        _: FilterMode,
-    ) -> Result<FilterStep> {
-        Ok(FilterStep::Fallback)
-    }
-
-    fn filter_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
+    pub(super) fn filter_nulls(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
         let rows = self.advance(n, true)?;
         let mut out = BitBufferBuilder::new(rows);
         out.append_n(rows, keep_nulls);
         Ok(out.finish_bitmap())
     }
 
-    fn filter_dict(
-        &mut self,
-        _sel: &WindowSelection,
-        _mode: DictFilterMode,
-        _key: &DictCacheKey,
-        _passes_null: bool,
-        _dict_budget_bytes: usize,
-        _raw_bytes: Option<(&BytesPred, RawDictBytesMode)>,
-        _match_dict: &mut dyn FnMut(&IrColumn) -> Result<Bitmap>,
-    ) -> Result<FilterStep> {
-        Ok(FilterStep::Fallback)
-    }
-
-    fn rows_left(&self) -> u64 {
+    pub(super) fn rows_left(&self) -> u64 {
         self.rows_left
     }
 
-    fn take_page_metrics(&mut self) -> PageMetrics {
+    pub(super) fn take_page_metrics(&mut self) -> PageMetrics {
         self.pages.take_metrics()
     }
 
-    fn push_sparse_pages(&mut self, pages: Vec<SparsePage>) {
+    pub(super) fn push_sparse_pages(&mut self, pages: Vec<SparsePage>) {
         self.pages.extend_pages(pages);
     }
 
-    fn record_pages_skipped(&mut self, count: u64) {
+    pub(super) fn record_pages_skipped(&mut self, count: u64) {
         self.pages.record_pages_skipped(count);
-    }
-
-    #[cfg(test)]
-    fn page_address(&self) -> Option<usize> {
-        None
     }
 }

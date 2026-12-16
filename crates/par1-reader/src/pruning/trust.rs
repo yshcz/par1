@@ -436,77 +436,109 @@ fn apply_bounds<'a>(
     out.converter_max = max_val;
 }
 
+/// Floating-point bound operations shared across `F16`, `f32`, and `f64`.
+trait FloatBound: Copy + PartialOrd {
+    const ZERO: Self;
+    const NEG_ZERO: Self;
+
+    fn is_nan(self) -> bool;
+    fn is_sign_negative(self) -> bool;
+    fn total_cmp(&self, other: &Self) -> Ordering;
+    fn from_stat(value: StatValueRef<'_>) -> Option<Self>;
+    fn into_stat<'a>(self) -> StatValueRef<'a>;
+}
+
+macro_rules! impl_float_bound {
+    ($float:ty, $variant:ident, $of_bound:ident, $zero:expr, $neg_zero:expr) => {
+        impl FloatBound for $float {
+            const ZERO: Self = $zero;
+            const NEG_ZERO: Self = $neg_zero;
+
+            #[inline]
+            fn is_nan(self) -> bool {
+                <$float>::is_nan(self)
+            }
+
+            #[inline]
+            fn is_sign_negative(self) -> bool {
+                <$float>::is_sign_negative(self)
+            }
+
+            #[inline]
+            fn total_cmp(&self, other: &Self) -> Ordering {
+                <$float>::total_cmp(self, other)
+            }
+
+            #[inline]
+            fn from_stat(value: StatValueRef<'_>) -> Option<Self> {
+                value.$of_bound()
+            }
+
+            #[inline]
+            fn into_stat<'a>(self) -> StatValueRef<'a> {
+                StatValueRef::$variant(self)
+            }
+        }
+    };
+}
+
+impl_float_bound!(F16, Float16, as_f16, F16::ZERO, F16::NEG_ZERO);
+impl_float_bound!(f32, Float32, as_f32, 0.0, -0.0);
+impl_float_bound!(f64, Float64, as_f64, 0.0, -0.0);
+
 fn apply_float_bounds<'a>(
     order: TrustedOrder,
     min_val: Option<StatValueRef<'a>>,
     max_val: Option<StatValueRef<'a>>,
     out: &mut ResolvedStats<'a>,
 ) {
-    macro_rules! typed {
-        ($float:ty, $variant:ident, $of_bound:ident, $zero:expr, $neg_zero:expr) => {
-            apply_typed_float_bounds(
-                order,
-                min_val,
-                max_val,
-                &FloatOps {
-                    is_nan: <$float>::is_nan,
-                    is_sign_negative: <$float>::is_sign_negative,
-                    total_cmp: <$float>::total_cmp,
-                    zero: $zero,
-                    neg_zero: $neg_zero,
-                    of_bound: StatValueRef::$of_bound,
-                    bound: StatValueRef::$variant,
-                },
-                out,
-            )
-        };
-    }
     match min_val.or(max_val) {
-        Some(StatValueRef::Float16(_)) => typed!(F16, Float16, as_f16, F16::ZERO, F16::NEG_ZERO),
-        Some(StatValueRef::Float32(_)) => typed!(f32, Float32, as_f32, 0.0, -0.0),
-        Some(StatValueRef::Float64(_)) => typed!(f64, Float64, as_f64, 0.0, -0.0),
+        Some(StatValueRef::Float16(_)) => {
+            apply_typed_float_bounds::<F16>(order, min_val, max_val, out)
+        }
+        Some(StatValueRef::Float32(_)) => {
+            apply_typed_float_bounds::<f32>(order, min_val, max_val, out)
+        }
+        Some(StatValueRef::Float64(_)) => {
+            apply_typed_float_bounds::<f64>(order, min_val, max_val, out)
+        }
         _ => {}
     }
 }
 
-/// What [`apply_typed_float_bounds`] needs of the float type `T`.
-///
-/// Functions rather than a trait of `F16`, `f32` and `f64`: `F16` has no name
-/// here but `Float16Type::Native`, an implementation for which conflicts with
-/// those for `f32` and `f64`.
-struct FloatOps<'a, T> {
-    is_nan: fn(T) -> bool,
-    is_sign_negative: fn(T) -> bool,
-    total_cmp: fn(&T, &T) -> Ordering,
-    zero: T,
-    neg_zero: T,
-    /// The value of a bound of `T`; `None` for a bound of another type.
-    of_bound: fn(StatValueRef<'a>) -> Option<T>,
-    bound: fn(T) -> StatValueRef<'a>,
+fn float_bounds_ordered<T: FloatBound>(
+    min_val: StatValueRef<'_>,
+    max_val: StatValueRef<'_>,
+    ieee_total: bool,
+) -> bool {
+    let (Some(mn), Some(mx)) = (T::from_stat(min_val), T::from_stat(max_val)) else {
+        return false;
+    };
+    if ieee_total {
+        mn.total_cmp(&mx) != Ordering::Greater
+    } else {
+        !mn.is_nan() && !mx.is_nan() && mn <= mx
+    }
 }
 
-fn apply_typed_float_bounds<'a, T: Copy + PartialOrd>(
+fn apply_typed_float_bounds<'a, T: FloatBound>(
     order: TrustedOrder,
     min_val: Option<StatValueRef<'a>>,
     max_val: Option<StatValueRef<'a>>,
-    ops: &FloatOps<'a, T>,
     out: &mut ResolvedStats<'a>,
 ) {
     let (min_v, max_v) = (
-        min_val.and_then(ops.of_bound),
-        max_val.and_then(ops.of_bound),
+        min_val.and_then(T::from_stat),
+        max_val.and_then(T::from_stat),
     );
     // A bound of another type than `T`: neither bound is trusted.
     if min_v.is_some() != min_val.is_some() || max_v.is_some() != max_val.is_some() {
         return;
     }
-    let is_nan = ops.is_nan;
-    let is_neg = ops.is_sign_negative;
-    let bound = ops.bound;
     match order {
         TrustedOrder::TypeDefined(_) => {
             // TYPE_DEFINED_ORDER forbids NaN in min or max.
-            if min_v.is_some_and(is_nan) || max_v.is_some_and(is_nan) {
+            if min_v.is_some_and(T::is_nan) || max_v.is_some_and(T::is_nan) {
                 return;
             }
             if let (Some(mn), Some(mx)) = (min_v, max_v)
@@ -516,42 +548,42 @@ fn apply_typed_float_bounds<'a, T: Copy + PartialOrd>(
             }
             // Widen min == +0.0 -> -0.0 and max == -0.0 -> +0.0 per Parquet spec.
             let norm_min = min_v.map(|v| {
-                if v == ops.zero && !is_neg(v) {
+                if v == T::ZERO && !v.is_sign_negative() {
                     out.min_synthesized = true;
-                    ops.neg_zero
+                    T::NEG_ZERO
                 } else {
                     v
                 }
             });
             let norm_max = max_v.map(|v| {
-                if v == ops.zero && is_neg(v) {
+                if v == T::ZERO && v.is_sign_negative() {
                     out.max_synthesized = true;
-                    ops.zero
+                    T::ZERO
                 } else {
                     v
                 }
             });
-            out.min = norm_min.map(bound);
-            out.max = norm_max.map(bound);
+            out.min = norm_min.map(T::into_stat);
+            out.max = norm_max.map(T::into_stat);
             out.converter_min = out.min;
             out.converter_max = out.max;
         }
         TrustedOrder::IeeeTotalOrder => {
             if let (Some(mn), Some(mx)) = (min_v, max_v)
-                && (ops.total_cmp)(&mn, &mx) == Ordering::Greater
+                && mn.total_cmp(&mx) == Ordering::Greater
             {
                 return;
             }
-            out.converter_min = min_v.map(bound);
-            out.converter_max = max_v.map(bound);
+            out.converter_min = min_v.map(T::into_stat);
+            out.converter_max = max_v.map(T::into_stat);
             // In IEEE 754 total order:
             //   -NaN < -inf < ... < -0.0 < +0.0 < ... < +inf < +NaN.
             // If min or max is NaN, at least one NaN exists (do not trust a
             // contradictory `nan_count == Some(0)`). Conversely, if both min
             // and max are non-NaN under total order, every non-null value lies
             // between them, proving zero NaNs.
-            let min_is_nan = min_v.is_some_and(is_nan);
-            let max_is_nan = max_v.is_some_and(is_nan);
+            let min_is_nan = min_v.is_some_and(T::is_nan);
+            let max_is_nan = max_v.is_some_and(T::is_nan);
             if (min_is_nan || max_is_nan) && out.nan_count == Some(0) {
                 out.nan_count = None;
             } else if min_v.is_some()
@@ -564,17 +596,47 @@ fn apply_typed_float_bounds<'a, T: Copy + PartialOrd>(
             }
             // If min is +NaN (every value >= +NaN) or max is -NaN (every value <= -NaN),
             // every non-null value is NaN.
-            if min_v.is_some_and(|v| is_nan(v) && !is_neg(v))
-                || max_v.is_some_and(|v| is_nan(v) && is_neg(v))
+            if min_v.is_some_and(|v| v.is_nan() && !v.is_sign_negative())
+                || max_v.is_some_and(|v| v.is_nan() && v.is_sign_negative())
             {
                 out.all_non_null_are_nan = true;
                 return;
             }
             // If min is -NaN, finite/inf values down to -inf may exist, so
             // regular-value lower bound is unknown; similarly +NaN upper bound.
-            out.min = min_v.filter(|&v| !is_nan(v)).map(bound);
-            out.max = max_v.filter(|&v| !is_nan(v)).map(bound);
+            out.min = min_v.filter(|&v| !v.is_nan()).map(T::into_stat);
+            out.max = max_v.filter(|&v| !v.is_nan()).map(T::into_stat);
         }
+    }
+}
+
+/// Validates that a non-null `ColumnIndex` page's raw `min_b` and `max_b`
+/// payloads match `descr`'s width and encoding rules and, for columns with a
+/// defined ordering, satisfy `min <= max` (rejecting `NaN` floats unless
+/// `ieee_total` is `true`).
+pub(crate) fn validate_stat_bounds(
+    descr: &ColumnDescriptor,
+    min_b: &[u8],
+    max_b: &[u8],
+    ieee_total: bool,
+) -> bool {
+    if descr.physical_type() == PhysicalType::INT96 {
+        return min_b.len() == 12 && max_b.len() == 12;
+    }
+    let (Some(min_val), Some(max_val)) = (
+        decode_stat_bytes(descr, min_b),
+        decode_stat_bytes(descr, max_b),
+    ) else {
+        return false;
+    };
+    if has_undefined_order(descr) {
+        return true;
+    }
+    match min_val {
+        StatValueRef::Float16(_) => float_bounds_ordered::<F16>(min_val, max_val, ieee_total),
+        StatValueRef::Float32(_) => float_bounds_ordered::<f32>(min_val, max_val, ieee_total),
+        StatValueRef::Float64(_) => float_bounds_ordered::<f64>(min_val, max_val, ieee_total),
+        _ => cmp_non_float_bounds(min_val, max_val) != Ordering::Greater,
     }
 }
 

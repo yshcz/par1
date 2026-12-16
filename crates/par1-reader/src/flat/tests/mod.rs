@@ -223,63 +223,66 @@ pub(crate) fn byte_limited_reader(
     target: &arrow_schema::DataType,
     max_bytes: usize,
 ) -> FlatLeafDecoder {
-    use super::{FlatLeaf, FlatLeafDecode};
-    use crate::value::bytes::{Offsets, Views};
+    use super::{FlatLeaf, LeafInner};
+    use crate::value::bytes::{Offsets, Utf8Policy, Views};
     use crate::value::fixed::FixedBinary;
     use arrow_schema::DataType as D;
 
     let (pages, nullable, rows) = test_pages(chunk);
     let max_def = u8::from(nullable);
-    let inner: Box<dyn FlatLeafDecode> = match target {
-        D::Utf8 => Box::new(FlatLeaf::new(
+    let leaf = match target {
+        D::Utf8 => FlatLeaf::new(
             pages,
             rows,
             max_def,
-            Offsets::<i32>::with_max_bytes(true, max_bytes),
-        )),
-        D::Binary => Box::new(FlatLeaf::new(
+            Offsets::<i32>::with_max_bytes(Utf8Policy::Strict, max_bytes),
+        ),
+        D::Binary => FlatLeaf::new(
             pages,
             rows,
             max_def,
-            Offsets::<i32>::with_max_bytes(false, max_bytes),
-        )),
-        D::LargeBinary => Box::new(FlatLeaf::new(
+            Offsets::<i32>::with_max_bytes(Utf8Policy::Binary, max_bytes),
+        ),
+        D::LargeBinary => FlatLeaf::new(
             pages,
             rows,
             max_def,
-            Offsets::<i64>::with_max_bytes(false, max_bytes),
-        )),
-        D::FixedSizeBinary(w) => Box::new(FlatLeaf::new(
+            Offsets::<i64>::with_max_bytes(Utf8Policy::Binary, max_bytes),
+        ),
+        D::FixedSizeBinary(w) => FlatLeaf::new(
             pages,
             rows,
             max_def,
             FixedBinary::with_max_bytes(
-                *w as usize,
+                std::num::NonZeroUsize::new(*w as usize).expect("positive FixedSizeBinary width"),
                 par1_ir::schema::IrType::FixedSizeBinary(*w as u32),
                 max_bytes,
             ),
-        )),
-        D::LargeUtf8 => Box::new(FlatLeaf::new(
+        ),
+        D::LargeUtf8 => FlatLeaf::new(
             pages,
             rows,
             max_def,
-            Offsets::<i64>::with_max_bytes(true, max_bytes),
-        )),
-        D::Utf8View => Box::new(FlatLeaf::new(
+            Offsets::<i64>::with_max_bytes(Utf8Policy::Strict, max_bytes),
+        ),
+        D::Utf8View => FlatLeaf::new(
             pages,
             rows,
             max_def,
-            Views::with_max_built(true, max_bytes),
-        )),
-        D::BinaryView => Box::new(FlatLeaf::new(
+            Views::with_max_built(Utf8Policy::Strict, max_bytes),
+        ),
+        D::BinaryView => FlatLeaf::new(
             pages,
             rows,
             max_def,
-            Views::with_max_built(false, max_bytes),
-        )),
+            Views::with_max_built(Utf8Policy::Binary, max_bytes),
+        ),
         other => panic!("{other}"),
     };
-    FlatLeafDecoder::from_inner(inner, &par1_arrow::type_from_arrow_checked(target).unwrap())
+    FlatLeafDecoder::from_inner(
+        LeafInner::Data(Box::new(leaf)),
+        &par1_arrow::type_from_arrow_checked(target).unwrap(),
+    )
 }
 
 /// [`byte_limited_reader`] of strings with invalid UTF-8 replaced, into
@@ -289,34 +292,37 @@ pub(crate) fn lossy_limited_reader(
     target: &arrow_schema::DataType,
     max_bytes: usize,
 ) -> FlatLeafDecoder {
-    use super::{FlatLeaf, FlatLeafDecode};
-    use crate::value::bytes::{LossyOffsets, LossyViews};
+    use super::{FlatLeaf, LeafInner};
+    use crate::value::bytes::{Offsets, Utf8Policy, Views};
     use arrow_schema::DataType as D;
 
     let (pages, nullable, rows) = test_pages(chunk);
     let max_def = u8::from(nullable);
-    let inner: Box<dyn FlatLeafDecode> = match target {
-        D::Utf8 => Box::new(FlatLeaf::new(
+    let leaf = match target {
+        D::Utf8 => FlatLeaf::new(
             pages,
             rows,
             max_def,
-            LossyOffsets::<i32>::with_max_bytes(max_bytes),
-        )),
-        D::LargeUtf8 => Box::new(FlatLeaf::new(
+            Offsets::<i32>::with_max_bytes(Utf8Policy::Replace, max_bytes),
+        ),
+        D::LargeUtf8 => FlatLeaf::new(
             pages,
             rows,
             max_def,
-            LossyOffsets::<i64>::with_max_bytes(max_bytes),
-        )),
-        D::Utf8View => Box::new(FlatLeaf::new(
+            Offsets::<i64>::with_max_bytes(Utf8Policy::Replace, max_bytes),
+        ),
+        D::Utf8View => FlatLeaf::new(
             pages,
             rows,
             max_def,
-            LossyViews::with_max_built(max_bytes),
-        )),
+            Views::with_max_built(Utf8Policy::Replace, max_bytes),
+        ),
         other => panic!("{other}"),
     };
-    FlatLeafDecoder::from_inner(inner, &par1_arrow::type_from_arrow_checked(target).unwrap())
+    FlatLeafDecoder::from_inner(
+        LeafInner::Data(Box::new(leaf)),
+        &par1_arrow::type_from_arrow_checked(target).unwrap(),
+    )
 }
 
 /// Reads the whole chunk with random batches, for malformed input: returns

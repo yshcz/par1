@@ -6,212 +6,43 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use par1_format::errors::Result;
+use par1_ir::buffer::BufPool;
 use par1_ir::{IrBatch, IrColumn};
 
 use super::super::coalesce::{IrCoalesceBudget, concat_ir_batches, retained_batch_bytes};
 use super::types::{
-    MAX_FILTER_WINDOW_ROWS, RowGroupStage, RowWindow, WindowColumn, WindowFilterStep,
+    FilterProgress, FilterRuntime, MAX_FILTER_WINDOW_ROWS, RowBudget, RowGroupStage, RowWindow,
+    WindowColumn, WindowFilterStep,
 };
-use super::{PROJECTION_NONE_FILTER_WINDOW, RowGroupDecoder};
+use super::{PROJECTION_NONE_FILTER_WINDOW, RowGroupDecoder, RowGroupState};
 use crate::compact::compact_column;
 use crate::gather::gather_u16_indices;
 use crate::selection::WindowSelection;
 
-impl RowGroupDecoder {
-    /// Bounds newly pulled filter windows to [`MAX_FILTER_WINDOW_ROWS`] so
-    /// deferred relative survivor positions fit in `u16`, leaving unfiltered
-    /// scans at the caller's configured batch length.
-    #[inline]
-    pub(super) fn cap_window_len(&self, max_len: usize) -> usize {
-        if self.filter_chain.is_some() {
-            max_len.min(MAX_FILTER_WINDOW_ROWS)
-        } else {
-            max_len
-        }
-    }
+/// Result of committing the active [`RowBudget`] to a decoded window and
+/// compacting its surviving rows.
+enum WindowOutcome {
+    Empty,
+    Skipped,
+    ProjectionNone { rows: usize, rg_end: usize },
+    Batch { batch: IrBatch, rg_end: usize },
+}
 
-    /// Pops the next buffered ready batch, updating emission counters.
-    pub(crate) fn pop_ready_batch(&mut self) -> Option<IrBatch> {
-        let (batch, rg_end) = self.ready_batches.pop_front()?;
-        let rows = batch.num_rows();
-        self.rows_emitted += rows;
-        self.total_emitted_ever += rows;
-        self.emitted_rg_end = self.emitted_rg_end.max(rg_end);
-        self.metrics.rows_emitted += rows as u64;
-        Some(batch)
-    }
-
-    /// Pulls the next window for incremental `FilterFirst` execution (skipping
-    /// leading unselected runs in O(1)), returning `None` when the RG or
-    /// `limit_remaining` is exhausted.
-    pub(crate) fn take_next_filter_window(&mut self) -> Option<RowWindow> {
-        if self.limit_remaining == Some(0)
-            || matches!(self.stage, RowGroupStage::Drained | RowGroupStage::Failed)
-        {
-            return None;
-        }
-        self.pop_or_take_window(0)
-    }
-
-    /// Peeks the row-group-local span of the next filter window without
-    /// mutating decoder state, skipping Page Index / `RowSelection` gaps so
-    /// `FilterFirst` prefetches never touch already-skipped filter pages.
-    pub(crate) fn peek_next_filter_window_range(&self) -> Option<Range<usize>> {
-        if self.limit_remaining == Some(0) {
-            return None;
-        }
-        let open = self.stage.as_open()?;
-        if let Some(pending) = open.pending_windows.front() {
-            let needs_filter = self
-                .filter_chain
-                .as_ref()
-                .is_some_and(|chain| pending.next_filter_pos < chain.run_order.len());
-            if !needs_filter {
-                return None;
-            }
-            return pending
-                .sel
-                .selected_bounds()
-                .map(|b| pending.rg_start + b.start..pending.rg_start + b.end);
-        }
-        let max_len = self.cap_window_len(if self.output_columns == 0 {
-            self.window_rows.clamp(1, PROJECTION_NONE_FILTER_WINDOW)
-        } else {
-            self.window_rows.max(1)
-        });
-        if self.leaf_page_indexes.is_empty() {
-            self.cursor.peek_next_selected_range(max_len, |_| false)
-        } else {
-            let indexes = &self.leaf_page_indexes;
-            self.cursor.peek_next_selected_range(max_len, |gap| {
-                indexes.iter().any(|oi| oi.has_page_within(&gap))
-            })
-        }
-    }
-
-    /// Visits surviving row runs in the already evaluated tail of `head`.
-    /// The incremental payload phase only queues fragments of this window via
-    /// `split_window`; it has not pulled the next source window from the cursor.
-    /// Apply OFFSET and LIMIT on copies, since delivery still owns the budget.
-    pub(crate) fn visit_filtered_payload_tail(
-        &self,
-        head: &RowWindow,
-        max_rows: usize,
-        mut visit: impl FnMut(Range<usize>) -> bool,
-    ) {
-        let Some(open) = self.stage.as_open() else {
-            return;
-        };
-        let filters = self
-            .filter_chain
-            .as_ref()
-            .map_or(0, |chain| chain.run_order.len());
-        let head_selected = head.sel.selected_count();
-        let mut offset = self.offset_remaining.saturating_sub(head_selected);
-        let mut limit = self
-            .limit_remaining
-            .unwrap_or(usize::MAX)
-            .saturating_sub(head_selected.saturating_sub(self.offset_remaining));
-        let mut next_start = head.rg_start + head.sel.len();
-        let end = next_start.saturating_add(max_rows);
-        for tail in &open.pending_windows {
-            if limit == 0
-                || next_start >= end
-                || tail.rg_start != next_start
-                || tail.next_filter_pos < filters
-            {
-                break;
-            }
-            let len = tail.sel.len();
-            let survivors = tail.sel.selected_count();
-            if offset >= survivors {
-                offset -= survivors;
-            } else {
-                for run in tail.sel.iter_runs_in_prefix(end - next_start) {
-                    let skip = offset.min(run.len());
-                    offset -= skip;
-                    let take = limit.min(run.len() - skip);
-                    if take != 0 {
-                        let start = tail.rg_start + run.start + skip;
-                        limit -= take;
-                        if !visit(start..start + take) || limit == 0 {
-                            return;
-                        }
-                    }
-                }
-            }
-            next_start += len;
-        }
-    }
-
-    /// Pushes an in-progress window back onto the front of `pending_windows`
-    /// (used when transitioning a `FilterFirst` RG to `poll_row_group()`).
-    pub(crate) fn push_front_pending_window(&mut self, win: RowWindow) {
-        if let Some(open) = self.stage.as_open_mut() {
-            open.pending_windows.push_front(win);
-        }
-    }
-
-    /// Evaluates active filters on `win` in incremental `FilterFirst` mode,
-    /// trimming leading/trailing unselected rows and splitting before any
-    /// unselected gap that skips a full payload page.
-    pub(crate) fn run_filter_step(
-        &mut self,
-        win: &mut RowWindow,
-        mut gap_skips_payload_page: impl FnMut(Range<usize>) -> bool,
-    ) -> Result<WindowFilterStep> {
-        self.run_active_filters_on_window(win)?;
-        self.drain_page_metrics();
-
-        let cur_len = win.sel.len();
-        let survivors = win.sel.selected_count();
-        if survivors == 0 {
-            self.skip_undecoded_and_advance(win, cur_len, 0);
-            return Ok(WindowFilterStep::Eliminated);
-        }
-        if self.offset_remaining >= survivors {
-            self.commit_window_survivors(survivors);
-            self.skip_undecoded_and_advance(win, cur_len, survivors);
-            return Ok(WindowFilterStep::Eliminated);
-        }
-
-        // Projection::None: commit offset/limit without any payload I/O.
-        if self.output_columns == 0 {
-            let (_, take_n) = self.commit_window_survivors(survivors);
-            self.skip_undecoded_and_advance(win, cur_len, survivors);
-            return Ok(WindowFilterStep::ProjectionNone {
-                rows: take_n,
-                rg_end: self.orig_rg_cursor,
-            });
-        }
-
-        self.truncate_terminal_payload_window(win);
-        if let Some(bounds) = win.sel.selected_bounds() {
-            self.trim_payload_window(win, bounds);
-        }
-        let win_rg_start = win.rg_start;
-        if let Some(split_at) = win.sel.find_page_skipping_gap(|g| {
-            gap_skips_payload_page(win_rg_start + g.start..win_rg_start + g.end)
-        }) && let Some(open) = self.stage.as_open_mut()
-        {
-            split_window(win, split_at, &mut open.pending_windows);
-        }
-
-        Ok(WindowFilterStep::NeedsPayload {
-            row_range: win.rg_start..win.rg_start + win.sel.len(),
-        })
-    }
-
+impl RowGroupState {
     /// Commits the final survivor count after any window splitting and returns
     /// how many survivors to skip and emit.
-    fn commit_window_survivors(&mut self, survivors: usize) -> (usize, usize) {
-        self.total_survivors += survivors;
-        self.handoff_survivors += survivors;
-        let skip = self.offset_remaining.min(survivors);
-        self.offset_remaining -= skip;
-        self.offset_consumed += skip;
+    fn commit_window_survivors(
+        &mut self,
+        survivors: usize,
+        budget: &mut RowBudget,
+    ) -> (usize, usize) {
+        self.metrics.total_survivors += survivors;
+        self.metrics.handoff.survivors += survivors;
+        let skip = budget.offset.min(survivors);
+        budget.offset -= skip;
+        self.metrics.handoff.offset_consumed += skip;
         let after_offset = survivors - skip;
-        let take = if let Some(limit) = &mut self.limit_remaining {
+        let take = if let Some(limit) = &mut budget.limit {
             let take = after_offset.min(*limit);
             *limit -= take;
             take
@@ -221,52 +52,35 @@ impl RowGroupDecoder {
         (skip, take)
     }
 
-    /// Materializes output-only columns for `win`, commits offset/limit,
-    /// compacts output columns once, and emits an [`IrBatch`] (pushing any
-    /// overflow slice to `ready_batches`).
-    pub(crate) fn materialize_window_payload(
+    /// Commits `budget` against `win`, advances undecoded columns and row-group
+    /// coordinates, and materializes surviving projected columns once.
+    fn commit_and_emit_window(
         &mut self,
-        mut win: RowWindow,
-    ) -> Result<Option<IrBatch>> {
-        if self.output_columns > 0 {
-            self.ensure_output_columns_decoded(&mut win)?;
-        }
-        self.drain_page_metrics();
-
+        win: RowWindow,
+        budget: &mut RowBudget,
+    ) -> Result<WindowOutcome> {
         let cur_len = win.sel.len();
         let survivors = win.sel.selected_count();
         if survivors == 0 {
             self.skip_undecoded_and_advance(&win, cur_len, 0);
-            return Ok(None);
+            return Ok(WindowOutcome::Empty);
         }
-
-        let (skip_off, take_n) = self.commit_window_survivors(survivors);
-        if take_n == 0 {
-            self.skip_undecoded_and_advance(&win, cur_len, survivors);
-            return Ok(None);
-        }
-
+        let (skip_off, take_n) = self.commit_window_survivors(survivors, budget);
         self.skip_undecoded_and_advance(&win, cur_len, survivors);
-        let window_rg_end = self.orig_rg_cursor;
-
+        if take_n == 0 {
+            return Ok(WindowOutcome::Skipped);
+        }
+        let rg_end = self.orig_rg_cursor;
+        if self.output_columns == 0 {
+            return Ok(WindowOutcome::ProjectionNone {
+                rows: take_n,
+                rg_end,
+            });
+        }
         let emit_sel = win.sel.slice_selected(skip_off, take_n);
         debug_assert_eq!(emit_sel.selected_count(), take_n);
-
         let batch = self.emit_window(win, &emit_sel, skip_off, take_n, survivors)?;
-
-        let out = if batch.num_rows() > self.batch_size {
-            let (head, tail) = batch.split_at(self.batch_size)?;
-            self.ready_batches.push_back((tail, window_rg_end));
-            head
-        } else {
-            batch
-        };
-        let rows = out.num_rows();
-        self.rows_emitted += rows;
-        self.total_emitted_ever += rows;
-        self.emitted_rg_end = self.emitted_rg_end.max(window_rg_end);
-        self.metrics.rows_emitted += rows as u64;
-        Ok(Some(out))
+        Ok(WindowOutcome::Batch { batch, rg_end })
     }
 
     /// Takes decoded columns and compacts them once into a native batch.
@@ -306,24 +120,6 @@ impl RowGroupDecoder {
         Ok(IrBatch::try_new(Arc::clone(&self.schema), columns, take)?)
     }
 
-    /// Emits a single coalesced 0-column batch for `Projection::None` after
-    /// incremental filtering finishes.
-    pub(crate) fn finalize_projection_none(
-        &mut self,
-        rows: usize,
-        rg_end: usize,
-    ) -> Result<Option<IrBatch>> {
-        if rows == 0 {
-            return Ok(None);
-        }
-        let batch = IrBatch::try_new(Arc::clone(&self.schema), Vec::new(), rows)?;
-        self.rows_emitted += rows;
-        self.total_emitted_ever += rows;
-        self.emitted_rg_end = self.emitted_rg_end.max(rg_end);
-        self.metrics.rows_emitted += rows as u64;
-        Ok(Some(batch))
-    }
-
     /// Keeps the supplied bounds, preserving filter progress in any tail.
     fn trim_payload_window(&mut self, win: &mut RowWindow, bounds: Range<usize>) {
         let end = bounds.end - bounds.start;
@@ -342,7 +138,7 @@ impl RowGroupDecoder {
     fn trim_window_leading(&mut self, win: &mut RowWindow, lead: usize) {
         debug_assert!(lead > 0 && lead < win.sel.len());
         if win.peeked || win.columns.iter().any(|c| !c.is_undecoded()) {
-            self.metrics.rows_decoded += lead as u64;
+            self.metrics.handoff.decode.rows_decoded += lead as u64;
         }
         if let Some(open) = self.stage.as_open_mut() {
             for (cursor, col) in open.columns.iter_mut().zip(&mut win.columns) {
@@ -366,254 +162,7 @@ impl RowGroupDecoder {
         win.sel = win.sel.slice(lead, win.sel.len() - lead);
         win.rg_start += lead;
         self.orig_rg_cursor += lead;
-    }
-
-    /// Produces the next non-empty [`IrBatch`] (coalescing small surviving
-    /// windows up to `self.batch_size`), or `Ok(None)` when the row group or
-    /// `limit_remaining` is exhausted.
-    pub(super) fn next_window_batch(&mut self) -> Result<Option<(IrBatch, usize)>> {
-        if let Some(ready) = self.ready_batches.pop_front() {
-            return Ok(Some(ready));
-        }
-        if matches!(self.stage, RowGroupStage::Drained) || self.limit_remaining == Some(0) {
-            if self.carried_proj_none_rows > 0 {
-                let rows = std::mem::take(&mut self.carried_proj_none_rows);
-                let rg_end = self.carried_proj_none_rg_end.max(self.orig_rg_cursor);
-                let batch = IrBatch::try_new(Arc::clone(&self.schema), Vec::new(), rows)?;
-                return Ok(Some((batch, rg_end)));
-            }
-            return Ok(None);
-        }
-
-        // Fast path: Projection::None without active filters emits one 0-column
-        // batch for all selected rows in the row group (subject to limit).
-        if self.output_columns == 0 && self.filter_chain.is_none() {
-            let available = self.cursor.remaining_selected();
-            let take = match self.limit_remaining {
-                Some(lim) => available.min(lim),
-                None => available,
-            };
-            if let Some(lim) = &mut self.limit_remaining {
-                *lim -= take;
-            }
-            // Advance cursor to end in O(1) without allocating a bitmask.
-            let rem = self.cursor.remaining_rows();
-            self.cursor.finish();
-            self.orig_rg_cursor += rem;
-            self.selected_ordinal += available;
-            self.total_survivors += take;
-            self.stage = RowGroupStage::Drained;
-            let total_rows = take + std::mem::take(&mut self.carried_proj_none_rows);
-            if total_rows == 0 {
-                return Ok(None);
-            }
-            self.metrics.rows_decoded += take as u64;
-            let batch = IrBatch::try_new(Arc::clone(&self.schema), Vec::new(), total_rows)?;
-            return Ok(Some((batch, self.row_range.end)));
-        }
-
-        let mut accum: Vec<IrBatch> = Vec::new();
-        let mut budget: Option<IrCoalesceBudget> = None;
-        let mut accum_rows = 0usize;
-        let mut accum_bytes = 0usize;
-        let mut accum_rg_end = self.orig_rg_cursor.max(self.carried_proj_none_rg_end);
-        let mut proj_none_rows = std::mem::take(&mut self.carried_proj_none_rows);
-
-        loop {
-            if self.limit_remaining == Some(0) {
-                break;
-            }
-            if self.output_columns > 0
-                && (accum_rows >= self.batch_size || accum_bytes >= self.batch_bytes)
-            {
-                break;
-            }
-
-            // Pop a pending short-read window, or pull the next window from cursor.
-            let Some(mut win) = self.pop_or_take_window(accum_rows) else {
-                break;
-            };
-
-            // If filters are active and haven't all run yet on `win`, evaluate them.
-            self.run_active_filters_on_window(&mut win)?;
-
-            let cur_len = win.sel.len();
-            let survivors = win.sel.selected_count();
-
-            // Zero survivors (from initial RowSelection or filters): skip all
-            // undecoded columns in O(1) and move to the next window.
-            if survivors == 0 {
-                self.skip_undecoded_and_advance(&win, cur_len, 0);
-                continue;
-            }
-
-            // Check if all survivors are consumed by global `offset_remaining`
-            // BEFORE decoding any OutputOnly columns (saves all payload decode!).
-            if self.offset_remaining >= survivors {
-                self.commit_window_survivors(survivors);
-                self.skip_undecoded_and_advance(&win, cur_len, survivors);
-                continue;
-            }
-
-            // Some rows survive past `offset_remaining`: decode any remaining
-            // OutputOnly columns (`0..self.output_columns`) BEFORE mutating
-            // `offset_remaining`/`limit_remaining` so a short read in an
-            // OutputOnly column splits `win` without double-counting.
-            if self.output_columns > 0 {
-                self.join_following_windows(&mut win, self.batch_size.saturating_sub(accum_rows))?;
-                if self.dynamic {
-                    self.truncate_terminal_payload_window(&mut win);
-                }
-                self.ensure_output_columns_decoded(&mut win)?;
-            }
-
-            // Recompute lengths after any possible OutputOnly short-read split!
-            let cur_len = win.sel.len();
-            let survivors = win.sel.selected_count();
-            if survivors == 0 {
-                self.skip_undecoded_and_advance(&win, cur_len, 0);
-                continue;
-            }
-
-            let (skip_off, take_n) = self.commit_window_survivors(survivors);
-            if skip_off == survivors {
-                self.skip_undecoded_and_advance(&win, cur_len, survivors);
-                continue;
-            }
-            if take_n == 0 {
-                self.skip_undecoded_and_advance(&win, cur_len, survivors);
-                break;
-            }
-
-            // Advance `pending_skips` for any undecoded FilterOnly columns and
-            // advance RG coordinates.
-            self.skip_undecoded_and_advance(&win, cur_len, survivors);
-            let window_rg_end = self.orig_rg_cursor;
-
-            // Projection::None with active filters: just accumulate surviving row count.
-            if self.output_columns == 0 {
-                proj_none_rows += take_n;
-                accum_rg_end = window_rg_end;
-                continue;
-            }
-
-            let emit_sel = win.sel.slice_selected(skip_off, take_n);
-            debug_assert_eq!(emit_sel.selected_count(), take_n);
-
-            let batch = self.emit_window(win, &emit_sel, skip_off, take_n, survivors)?;
-
-            // Fast path: full-size, near-full (> half batch_size), or single-shot
-            // unfiltered batch -> return immediately without split+concat copying.
-            if accum.is_empty() && (batch.num_rows() > self.batch_size / 2 || !self.dynamic) {
-                if batch.num_rows() > self.batch_size {
-                    let (head, tail) = batch.split_at(self.batch_size)?;
-                    self.ready_batches.push_back((tail, window_rg_end));
-                    return Ok(Some((head, window_rg_end)));
-                }
-                return Ok(Some((batch, window_rg_end)));
-            }
-
-            // Coalesce small surviving windows up to `self.batch_size` / `self.batch_bytes`.
-            let batch_mem = retained_batch_bytes(&batch);
-            if let Some(budget) = &budget
-                && (!budget.admits(&batch)
-                    || accum_bytes.saturating_add(batch_mem) > self.batch_bytes)
-            {
-                self.ready_batches.push_back((batch, window_rg_end));
-                break;
-            }
-            if accum_rows + batch.num_rows() <= self.batch_size {
-                accum_rows += batch.num_rows();
-                accum_bytes = accum_bytes.saturating_add(batch_mem);
-                accum_rg_end = window_rg_end;
-                match &mut budget {
-                    Some(budget) => budget.add(&batch)?,
-                    None => budget = Some(IrCoalesceBudget::new(&batch)?),
-                }
-                accum.push(batch);
-            } else {
-                let need = self.batch_size - accum_rows;
-                let (head, tail) = batch.split_at(need)?;
-                accum_rg_end = window_rg_end;
-                accum.push(head);
-                self.ready_batches.push_back((tail, window_rg_end));
-                break;
-            }
-        }
-
-        if self.output_columns == 0 {
-            if proj_none_rows == 0 {
-                return Ok(None);
-            }
-            let batch = IrBatch::try_new(Arc::clone(&self.schema), Vec::new(), proj_none_rows)?;
-            return Ok(Some((batch, accum_rg_end)));
-        }
-
-        if accum.is_empty() {
-            return Ok(None);
-        }
-        let combined = concat_ir_batches(&self.schema, accum)?;
-        Ok(Some((combined, accum_rg_end)))
-    }
-
-    /// Pops the next [`RowWindow`] or pulls a new window from `self.cursor`
-    /// (skipping leading unselected runs in O(1)).
-    fn pop_or_take_window(&mut self, accum_rows: usize) -> Option<RowWindow> {
-        let open = self.stage.as_open_mut()?;
-        if let Some(win) = open.pending_windows.pop_front() {
-            return Some(win);
-        }
-        // Skip leading unselected runs without allocating a bitmask.
-        let lead_skip = self.cursor.take_leading_skip();
-        if lead_skip > 0 {
-            for cursor in &mut open.columns {
-                cursor.pending_skips += lead_skip;
-            }
-            self.orig_rg_cursor += lead_skip;
-        }
-        if self.cursor.is_finished() {
-            return None;
-        }
-        let max_len = self.cap_window_len(if self.output_columns == 0 {
-            self.window_rows.clamp(1, PROJECTION_NONE_FILTER_WINDOW)
-        } else if !self.dynamic {
-            let need = self.batch_size.saturating_sub(accum_rows).max(1);
-            match self.limit_remaining {
-                Some(lim) => need.min(lim.max(1)),
-                None => need,
-            }
-        } else {
-            self.window_rows.max(1)
-        });
-        let rg_start = self.orig_rg_cursor;
-        Some(self.take_cursor_window(rg_start, max_len))
-    }
-
-    /// Takes the next window of at most `max_len` rows from `self.cursor`,
-    /// starting at the row-group-local row `rg_start`, with every column
-    /// undecoded and no filter run.
-    pub(super) fn take_cursor_window(&mut self, rg_start: usize, max_len: usize) -> RowWindow {
-        let sel = if self.leaf_page_indexes.is_empty() {
-            self.cursor.take_window(max_len)
-        } else {
-            let indexes = &self.leaf_page_indexes;
-            self.cursor.take_window_stopping_at(max_len, |gap| {
-                indexes.iter().any(|oi| oi.has_page_within(&gap))
-            })
-        };
-        debug_assert_ne!(sel.len(), 0);
-        let pre_filter_sel = (!self.payload_page_trackers.is_empty()).then(|| sel.clone());
-        RowWindow {
-            rg_start,
-            sel,
-            pre_filter_sel,
-            columns: (0..self.active_columns)
-                .map(|_| WindowColumn::Undecoded)
-                .collect(),
-            next_filter_pos: 0,
-            peeked: false,
-            shared_view_columns: Vec::new(),
-        }
+        self.reclaim_consumed_sparse_pages();
     }
 
     /// Splits `win` at `keep` (`0 < keep < win.sel.len()`), queuing the tail on
@@ -627,11 +176,11 @@ impl RowGroupDecoder {
     /// Bounds a filtered window to the last survivor needed for OFFSET and
     /// LIMIT, before any payload fetch or decode. Keep the tail queued so a
     /// payload short read can split the retained prefix in the normal order.
-    fn truncate_terminal_payload_window(&mut self, win: &mut RowWindow) {
-        let Some(limit) = self.limit_remaining.filter(|&limit| limit != 0) else {
+    fn truncate_terminal_payload_window(&mut self, win: &mut RowWindow, budget: RowBudget) {
+        let Some(limit) = budget.limit.filter(|&limit| limit != 0) else {
             return;
         };
-        let needed = self.offset_remaining.saturating_add(limit);
+        let needed = budget.offset.saturating_add(limit);
         if needed >= win.sel.selected_count() {
             return;
         }
@@ -640,6 +189,494 @@ impl RowGroupDecoder {
             .as_mask_slice()
             .map_or(needed, |mask| mask.prefix_for_selected(needed));
         self.split_open_window(win, prefix);
+    }
+}
+
+impl RowGroupDecoder {
+    /// Bounds newly pulled filter windows to [`MAX_FILTER_WINDOW_ROWS`] so
+    /// deferred relative survivor positions fit in `u16`, leaving unfiltered
+    /// scans at the caller's configured batch length.
+    #[inline]
+    pub(super) fn cap_window_len(&self, max_len: usize) -> usize {
+        if self.is_dynamic() {
+            max_len.min(MAX_FILTER_WINDOW_ROWS)
+        } else {
+            max_len
+        }
+    }
+
+    /// Pops the next buffered ready batch, updating emission counters.
+    pub(crate) fn pop_ready_batch(&mut self) -> Option<IrBatch> {
+        let (batch, rg_end) = self.state.output.pop_batch()?;
+        self.state.metrics.record_emitted(batch.num_rows(), rg_end);
+        Some(batch)
+    }
+
+    /// Pulls the next window for incremental `FilterFirst` execution (skipping
+    /// leading unselected runs in O(1)), returning `None` when the RG or
+    /// `budget.limit` is exhausted.
+    pub(crate) fn take_next_filter_window(&mut self, budget: RowBudget) -> Option<RowWindow> {
+        if budget.limit == Some(0)
+            || matches!(
+                self.state.stage,
+                RowGroupStage::Drained | RowGroupStage::Failed
+            )
+        {
+            return None;
+        }
+        self.pop_or_take_window(0, budget)
+    }
+
+    /// Peeks the row-group-local span of the next filter window without
+    /// mutating decoder state, skipping Page Index / `RowSelection` gaps so
+    /// `FilterFirst` prefetches never touch already-skipped filter pages.
+    pub(crate) fn peek_next_filter_window_range(&self, budget: RowBudget) -> Option<Range<usize>> {
+        if budget.limit == Some(0) {
+            return None;
+        }
+        let open = self.state.stage.as_open()?;
+        if let Some(pending) = open.pending_windows.front() {
+            if pending.filters_done() {
+                return None;
+            }
+            return pending
+                .sel
+                .selected_bounds()
+                .map(|b| pending.rg_start + b.start..pending.rg_start + b.end);
+        }
+        let max_len = self.cap_window_len(if self.state.output_columns == 0 {
+            self.state
+                .window_rows
+                .clamp(1, PROJECTION_NONE_FILTER_WINDOW)
+        } else {
+            self.state.window_rows.max(1)
+        });
+        if self.state.leaf_page_indexes.is_empty() {
+            self.state
+                .cursor
+                .peek_next_selected_range(max_len, |_| false)
+        } else {
+            let indexes = &self.state.leaf_page_indexes;
+            self.state.cursor.peek_next_selected_range(max_len, |gap| {
+                indexes.iter().any(|oi| oi.has_page_within(&gap))
+            })
+        }
+    }
+
+    /// Visits surviving row runs in the already evaluated tail of `head`.
+    /// The incremental payload phase only queues fragments of this window via
+    /// `split_window`; it has not pulled the next source window from the cursor.
+    /// Apply OFFSET and LIMIT on copies, since delivery still owns the budget.
+    pub(crate) fn visit_filtered_payload_tail(
+        &self,
+        head: &RowWindow,
+        budget: RowBudget,
+        max_rows: usize,
+        mut visit: impl FnMut(Range<usize>) -> bool,
+    ) {
+        let Some(open) = self.state.stage.as_open() else {
+            return;
+        };
+        let head_selected = head.sel.selected_count();
+        let mut offset = budget.offset.saturating_sub(head_selected);
+        let mut limit = budget
+            .limit
+            .unwrap_or(usize::MAX)
+            .saturating_sub(head_selected.saturating_sub(budget.offset));
+        let mut next_start = head.rg_start + head.sel.len();
+        let end = next_start.saturating_add(max_rows);
+        for tail in &open.pending_windows {
+            if limit == 0
+                || next_start >= end
+                || tail.rg_start != next_start
+                || !tail.filters_done()
+            {
+                break;
+            }
+            let len = tail.sel.len();
+            let survivors = tail.sel.selected_count();
+            if offset >= survivors {
+                offset -= survivors;
+            } else {
+                for run in tail.sel.iter_runs_in_prefix(end - next_start) {
+                    let skip = offset.min(run.len());
+                    offset -= skip;
+                    let take = limit.min(run.len() - skip);
+                    if take != 0 {
+                        let start = tail.rg_start + run.start + skip;
+                        limit -= take;
+                        if !visit(start..start + take) || limit == 0 {
+                            return;
+                        }
+                    }
+                }
+            }
+            next_start += len;
+        }
+    }
+
+    /// Pushes an in-progress window back onto the front of `pending_windows`
+    /// (used when transitioning a `FilterFirst` RG to `poll_row_group()`).
+    pub(crate) fn push_front_pending_window(&mut self, win: RowWindow) {
+        if let Some(open) = self.state.stage.as_open_mut() {
+            open.pending_windows.push_front(win);
+        }
+    }
+
+    /// Evaluates active filters on `win` in incremental `FilterFirst` mode,
+    /// trimming leading/trailing unselected rows and splitting before any
+    /// unselected gap that skips a full payload page.
+    pub(crate) fn run_filter_step(
+        &mut self,
+        win: &mut RowWindow,
+        budget: &mut RowBudget,
+        pool: Option<&mut BufPool>,
+        mut gap_skips_payload_page: impl FnMut(Range<usize>) -> bool,
+    ) -> Result<WindowFilterStep> {
+        self.run_active_filters_on_window(win, pool)?;
+        self.state.drain_page_metrics();
+
+        let cur_len = win.sel.len();
+        let survivors = win.sel.selected_count();
+        if survivors == 0 {
+            self.state.skip_undecoded_and_advance(win, cur_len, 0);
+            return Ok(WindowFilterStep::Eliminated);
+        }
+        if budget.offset >= survivors {
+            self.state.commit_window_survivors(survivors, budget);
+            self.state
+                .skip_undecoded_and_advance(win, cur_len, survivors);
+            return Ok(WindowFilterStep::Eliminated);
+        }
+
+        // Projection::None: commit offset/limit without any payload I/O.
+        if self.state.output_columns == 0 {
+            let (_, take_n) = self.state.commit_window_survivors(survivors, budget);
+            self.state
+                .skip_undecoded_and_advance(win, cur_len, survivors);
+            self.state
+                .output
+                .carry_projection_none(take_n, self.state.orig_rg_cursor);
+            return Ok(WindowFilterStep::Eliminated);
+        }
+
+        self.state.truncate_terminal_payload_window(win, *budget);
+        if let Some(bounds) = win.sel.selected_bounds() {
+            self.state.trim_payload_window(win, bounds);
+        }
+        let win_rg_start = win.rg_start;
+        if let Some(split_at) = win.sel.find_page_skipping_gap(|g| {
+            gap_skips_payload_page(win_rg_start + g.start..win_rg_start + g.end)
+        }) && let Some(open) = self.state.stage.as_open_mut()
+        {
+            split_window(win, split_at, &mut open.pending_windows);
+        }
+
+        Ok(WindowFilterStep::NeedsPayload {
+            row_range: win.row_range(),
+        })
+    }
+
+    /// Materializes output-only columns for `win`, commits `budget`, compacts
+    /// output columns once, and emits an [`IrBatch`] (pushing any overflow
+    /// slice to `output`).
+    pub(crate) fn materialize_window_payload(
+        &mut self,
+        mut win: RowWindow,
+        budget: &mut RowBudget,
+        pool: Option<&mut BufPool>,
+    ) -> Result<Option<IrBatch>> {
+        if self.state.output_columns > 0 {
+            let dynamic = self.is_dynamic();
+            self.state
+                .ensure_output_columns_decoded(&mut win, dynamic, pool)?;
+        }
+        self.state.drain_page_metrics();
+
+        let (batch, window_rg_end) = match self.state.commit_and_emit_window(win, budget)? {
+            WindowOutcome::Empty | WindowOutcome::Skipped => return Ok(None),
+            WindowOutcome::ProjectionNone { rows, rg_end } => {
+                let batch = IrBatch::try_new(Arc::clone(&self.state.schema), Vec::new(), rows)?;
+                (batch, rg_end)
+            }
+            WindowOutcome::Batch { batch, rg_end } => (batch, rg_end),
+        };
+        let out = if self.state.output_columns > 0 && batch.num_rows() > self.state.batch_size {
+            let (head, tail) = batch.split_at(self.state.batch_size)?;
+            self.state.output.push_batch(tail, window_rg_end);
+            head
+        } else {
+            batch
+        };
+        self.state
+            .metrics
+            .record_emitted(out.num_rows(), window_rg_end);
+        Ok(Some(out))
+    }
+
+    /// Emits a single coalesced 0-column batch for any carried
+    /// `Projection::None` rows after incremental filtering finishes.
+    pub(crate) fn finalize_projection_none(&mut self) -> Result<Option<IrBatch>> {
+        let Some((batch, rg_end)) = self
+            .state
+            .output
+            .take_projection_none(&self.state.schema, 0)?
+        else {
+            return Ok(None);
+        };
+        self.state.metrics.record_emitted(batch.num_rows(), rg_end);
+        Ok(Some(batch))
+    }
+
+    /// Produces the next non-empty [`IrBatch`] (coalescing small surviving
+    /// windows up to `self.state.batch_size`), or `Ok(None)` when the row group
+    /// or `budget.limit` is exhausted.
+    pub(super) fn next_window_batch(
+        &mut self,
+        budget: &mut RowBudget,
+        mut pool: Option<&mut BufPool>,
+    ) -> Result<Option<(IrBatch, usize)>> {
+        if let Some(ready) = self.state.output.pop_batch() {
+            return Ok(Some(ready));
+        }
+        if matches!(self.state.stage, RowGroupStage::Drained) || budget.limit == Some(0) {
+            return self
+                .state
+                .output
+                .take_projection_none(&self.state.schema, self.state.orig_rg_cursor);
+        }
+
+        // Fast path: Projection::None without active filters emits one 0-column
+        // batch for all selected rows in the row group (subject to limit).
+        if self.state.output_columns == 0 && !self.is_dynamic() {
+            let available = self.state.cursor.remaining_selected();
+            let take = match budget.limit {
+                Some(lim) => available.min(lim),
+                None => available,
+            };
+            if let Some(lim) = &mut budget.limit {
+                *lim -= take;
+            }
+            // Advance cursor to end in O(1) without allocating a bitmask.
+            let rem = self.state.cursor.remaining_rows();
+            self.state.cursor.finish();
+            self.state.orig_rg_cursor += rem;
+            self.state.selected_ordinal += available;
+            self.state.metrics.total_survivors += take;
+            self.state.stage = RowGroupStage::Drained;
+            let (carried, _) = self.state.output.take_projection_none_raw(0);
+            let total_rows = take + carried;
+            if total_rows == 0 {
+                return Ok(None);
+            }
+            self.state.metrics.handoff.decode.rows_decoded += take as u64;
+            let batch = IrBatch::try_new(Arc::clone(&self.state.schema), Vec::new(), total_rows)?;
+            return Ok(Some((batch, self.state.row_range.end)));
+        }
+
+        let mut accum: Vec<IrBatch> = Vec::new();
+        let mut coalesce_budget: Option<IrCoalesceBudget> = None;
+        let mut accum_rows = 0usize;
+        let mut accum_bytes = 0usize;
+        let (mut proj_none_rows, mut accum_rg_end) = self
+            .state
+            .output
+            .take_projection_none_raw(self.state.orig_rg_cursor);
+
+        loop {
+            if budget.limit == Some(0) {
+                break;
+            }
+            if self.state.output_columns > 0
+                && (accum_rows >= self.state.batch_size || accum_bytes >= self.state.batch_bytes)
+            {
+                break;
+            }
+
+            // Pop a pending short-read window, or pull the next window from cursor.
+            let Some(mut win) = self.pop_or_take_window(accum_rows, *budget) else {
+                break;
+            };
+
+            // If filters are active and haven't all run yet on `win`, evaluate them.
+            self.run_active_filters_on_window(&mut win, pool.as_deref_mut())?;
+
+            let cur_len = win.sel.len();
+            let survivors = win.sel.selected_count();
+
+            // Zero survivors (from initial RowSelection or filters): skip all
+            // undecoded columns in O(1) and move to the next window.
+            if survivors == 0 {
+                self.state.skip_undecoded_and_advance(&win, cur_len, 0);
+                continue;
+            }
+
+            // Check if all survivors are consumed by global `budget.offset`
+            // BEFORE decoding any OutputOnly columns (saves all payload decode!).
+            if budget.offset >= survivors {
+                self.state.commit_window_survivors(survivors, budget);
+                self.state
+                    .skip_undecoded_and_advance(&win, cur_len, survivors);
+                continue;
+            }
+
+            // Some rows survive past `budget.offset`: decode any remaining
+            // OutputOnly columns (`0..self.state.output_columns`) BEFORE
+            // mutating `budget` so a short read in an OutputOnly column splits
+            // `win` without double-counting.
+            if self.state.output_columns > 0 {
+                self.join_following_windows(
+                    &mut win,
+                    *budget,
+                    self.state.batch_size.saturating_sub(accum_rows),
+                    pool.as_deref_mut(),
+                )?;
+                let dynamic = self.is_dynamic();
+                if dynamic {
+                    self.state
+                        .truncate_terminal_payload_window(&mut win, *budget);
+                }
+                self.state
+                    .ensure_output_columns_decoded(&mut win, dynamic, pool.as_deref_mut())?;
+            }
+
+            let (batch, window_rg_end) = match self.state.commit_and_emit_window(win, budget)? {
+                WindowOutcome::Empty | WindowOutcome::Skipped => continue,
+                WindowOutcome::ProjectionNone { rows, rg_end } => {
+                    proj_none_rows += rows;
+                    accum_rg_end = rg_end;
+                    continue;
+                }
+                WindowOutcome::Batch { batch, rg_end } => (batch, rg_end),
+            };
+
+            // Fast path: full-size, near-full (> half batch_size), or single-shot
+            // unfiltered batch -> return immediately without split+concat copying.
+            if accum.is_empty()
+                && (batch.num_rows() > self.state.batch_size / 2 || !self.is_dynamic())
+            {
+                if batch.num_rows() > self.state.batch_size {
+                    let (head, tail) = batch.split_at(self.state.batch_size)?;
+                    self.state.output.push_batch(tail, window_rg_end);
+                    return Ok(Some((head, window_rg_end)));
+                }
+                return Ok(Some((batch, window_rg_end)));
+            }
+
+            // Coalesce small surviving windows up to `self.state.batch_size` /
+            // `self.state.batch_bytes`.
+            let batch_mem = retained_batch_bytes(&batch);
+            if let Some(cb) = &coalesce_budget
+                && (!cb.admits(&batch)
+                    || accum_bytes.saturating_add(batch_mem) > self.state.batch_bytes)
+            {
+                self.state.output.push_batch(batch, window_rg_end);
+                break;
+            }
+            if accum_rows + batch.num_rows() <= self.state.batch_size {
+                accum_rows += batch.num_rows();
+                accum_bytes = accum_bytes.saturating_add(batch_mem);
+                accum_rg_end = window_rg_end;
+                match &mut coalesce_budget {
+                    Some(cb) => cb.add(&batch)?,
+                    None => coalesce_budget = Some(IrCoalesceBudget::new(&batch)?),
+                }
+                accum.push(batch);
+            } else {
+                let need = self.state.batch_size - accum_rows;
+                let (head, tail) = batch.split_at(need)?;
+                accum_rg_end = window_rg_end;
+                accum.push(head);
+                self.state.output.push_batch(tail, window_rg_end);
+                break;
+            }
+        }
+
+        if self.state.output_columns == 0 {
+            if proj_none_rows == 0 {
+                return Ok(None);
+            }
+            let batch =
+                IrBatch::try_new(Arc::clone(&self.state.schema), Vec::new(), proj_none_rows)?;
+            return Ok(Some((batch, accum_rg_end)));
+        }
+
+        if accum.is_empty() {
+            return Ok(None);
+        }
+        let combined = concat_ir_batches(&self.state.schema, accum)?;
+        Ok(Some((combined, accum_rg_end)))
+    }
+
+    /// Pops the next [`RowWindow`] or pulls a new window from `self.state.cursor`
+    /// (skipping leading unselected runs in O(1)).
+    fn pop_or_take_window(&mut self, accum_rows: usize, budget: RowBudget) -> Option<RowWindow> {
+        let open = self.state.stage.as_open_mut()?;
+        if let Some(win) = open.pending_windows.pop_front() {
+            return Some(win);
+        }
+        // Skip leading unselected runs without allocating a bitmask.
+        let lead_skip = self.state.cursor.take_leading_skip();
+        if lead_skip > 0 {
+            for cursor in &mut open.columns {
+                cursor.pending_skips += lead_skip;
+            }
+            self.state.orig_rg_cursor += lead_skip;
+        }
+        if self.state.cursor.is_finished() {
+            return None;
+        }
+        let max_len = self.cap_window_len(if self.state.output_columns == 0 {
+            self.state
+                .window_rows
+                .clamp(1, PROJECTION_NONE_FILTER_WINDOW)
+        } else if !self.is_dynamic() {
+            let need = self.state.batch_size.saturating_sub(accum_rows).max(1);
+            match budget.limit {
+                Some(lim) => need.min(lim.max(1)),
+                None => need,
+            }
+        } else {
+            self.state.window_rows.max(1)
+        });
+        let rg_start = self.state.orig_rg_cursor;
+        Some(self.take_cursor_window(rg_start, max_len))
+    }
+
+    /// Takes the next window of at most `max_len` rows from `self.state.cursor`,
+    /// starting at the row-group-local row `rg_start`, with every column
+    /// undecoded and `FilterProgress::At(0)` when filters are non-empty.
+    pub(super) fn take_cursor_window(&mut self, rg_start: usize, max_len: usize) -> RowWindow {
+        let sel = if self.state.leaf_page_indexes.is_empty() {
+            self.state.cursor.take_window(max_len)
+        } else {
+            let indexes = &self.state.leaf_page_indexes;
+            self.state.cursor.take_window_stopping_at(max_len, |gap| {
+                indexes.iter().any(|oi| oi.has_page_within(&gap))
+            })
+        };
+        debug_assert_ne!(sel.len(), 0);
+        let pre_filter_sel = (!self.state.payload_page_trackers.is_empty()).then(|| sel.clone());
+        let filter_progress = if self
+            .filters
+            .as_ref()
+            .is_some_and(FilterRuntime::has_filters)
+        {
+            FilterProgress::At(0)
+        } else {
+            FilterProgress::Done
+        };
+        RowWindow {
+            rg_start,
+            sel,
+            pre_filter_sel,
+            columns: (0..self.state.active_columns)
+                .map(|_| WindowColumn::Undecoded)
+                .collect(),
+            filter_progress,
+            peeked: false,
+            shared_view_columns: Vec::new(),
+        }
     }
 }
 
@@ -730,7 +767,7 @@ pub(super) fn split_window(
         sel: tail_sel,
         pre_filter_sel: tail_pre_filter_sel,
         columns: tail_cols,
-        next_filter_pos: win.next_filter_pos,
+        filter_progress: win.filter_progress,
         peeked: win.peeked,
         shared_view_columns: win.shared_view_columns.clone(),
     });

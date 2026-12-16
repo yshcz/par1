@@ -6,12 +6,14 @@
 //! UTF-8 validation with SIMD rare-pair scanning via
 //! [`validate_masked_u32_and_find_pair`].
 
-use par1_format::errors::Result;
-use par1_kernel::utf8::{find_pair, validate_masked_u32, validate_masked_u32_and_find_pair};
+use par1_format::errors::{ParquetError, Result};
+use par1_kernel::utf8::validate_masked_u32;
 
-use super::super::filter_bytes::pred::{anchor_spec, match_bytes_pred, truncated};
-use crate::filter::compile::BytesPred;
-use crate::filter::pattern::{CompiledLike, RarePair};
+use super::super::filter_bytes::pred::{anchor_spec, truncated};
+use super::super::filter_bytes::scan::match_anchored_chunk;
+use crate::filter::compile::{BytesPred, CmpPred};
+use crate::value::bytes::Utf8Policy;
+use crate::value::bytes::plain_source::{PlainFrame, try_read_frame};
 use crate::value::bytes::utf8_run::invalid_utf8;
 use crate::value::dict_filter::DictMaskCache;
 
@@ -19,58 +21,41 @@ use crate::value::dict_filter::DictMaskCache;
 /// Must be a multiple of 64 so chunk masks align directly with `u64` words.
 const CHUNK: usize = 256;
 
-/// UTF-8 validation policy for raw `PLAIN` byte-array dictionary evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RawDictBytesMode {
-    /// Binary column: no UTF-8 validation required.
-    Binary,
-    /// Strict UTF-8 column: invalid UTF-8 returns an error.
-    Utf8Strict,
-    /// Lossy UTF-8 replacement column: valid UTF-8 stays on the raw fast
-    /// path; any invalid UTF-8 falls back to `dictionary_column` so `U+FFFD`
-    /// replacement semantics stay exact.
-    Utf8Replace,
+#[cold]
+#[inline(never)]
+fn frame_trunc_err(
+    body: &[u8],
+    chunk_start: usize,
+    pos: usize,
+    masked_prefixes: &[usize],
+    utf8_mode: Utf8Policy,
+) -> ParquetError {
+    if utf8_mode == Utf8Policy::Strict
+        && !validate_masked_u32(&body[chunk_start..pos], masked_prefixes)
+    {
+        return invalid_utf8();
+    }
+    truncated(body.len())
 }
 
-enum DictAnchorKind<'a> {
-    StartsWith,
-    EndsWith,
-    Contains,
-    Like(&'a CompiledLike),
+#[inline(always)]
+fn read_plain_entry(
+    body: &[u8],
+    chunk_start: usize,
+    pos: usize,
+    masked_prefixes: &[usize],
+    utf8_mode: Utf8Policy,
+) -> Result<PlainFrame> {
+    try_read_frame(body, pos)
+        .ok_or_else(|| frame_trunc_err(body, chunk_start, pos, masked_prefixes, utf8_mode))
 }
 
-struct DictAnchor<'a> {
-    needle: &'a [u8],
-    pair: RarePair,
-    negated: bool,
-    kind: DictAnchorKind<'a>,
-}
-
-fn dict_anchor(pred: &BytesPred) -> Option<DictAnchor<'_>> {
-    match pred {
-        BytesPred::StartsWith(prefix) if !prefix.is_empty() => Some(DictAnchor {
-            needle: prefix.as_ref(),
-            pair: RarePair::from_needle(prefix.as_ref()),
-            negated: false,
-            kind: DictAnchorKind::StartsWith,
-        }),
-        BytesPred::EndsWith(suffix) if !suffix.is_empty() => Some(DictAnchor {
-            needle: suffix.as_ref(),
-            pair: RarePair::from_needle(suffix.as_ref()),
-            negated: false,
-            kind: DictAnchorKind::EndsWith,
-        }),
-        _ => anchor_spec(pred)
-            .filter(|spec| !spec.needle.is_empty())
-            .map(|spec| DictAnchor {
-                needle: spec.needle,
-                pair: spec.pair,
-                negated: spec.negated,
-                kind: match spec.full_like {
-                    Some(like) => DictAnchorKind::Like(like),
-                    None => DictAnchorKind::Contains,
-                },
-            }),
+#[cold]
+fn invalid_dict_utf8(utf8_mode: Utf8Policy) -> Result<Option<DictMaskCache>> {
+    match utf8_mode {
+        Utf8Policy::Strict => Err(invalid_utf8()),
+        Utf8Policy::Replace => Ok(None),
+        Utf8Policy::Binary => unreachable!(),
     }
 }
 
@@ -100,37 +85,37 @@ fn write_chunk_words(
 ///
 /// Returns:
 /// - `Ok(Some(cache))` when evaluation succeeded directly on `body`.
-/// - `Ok(None)` only when `utf8_mode == RawDictBytesMode::Utf8Replace` and an
+/// - `Ok(None)` only when `utf8_mode == Utf8Policy::Replace` and an
 ///   entry contains invalid UTF-8, instructing the caller to fall back to
 ///   lossy `dictionary_column` materialization.
 /// - `Err(_)` on truncated/corrupt framing or invalid UTF-8 under
-///   `RawDictBytesMode::Utf8Strict`.
-pub(super) fn eval_raw_plain_dict_bytes(
+///   `Utf8Policy::Strict`.
+pub(super) fn match_raw_plain_dict_bytes(
     body: &[u8],
     dict_len: usize,
     pred: &BytesPred,
-    utf8_mode: RawDictBytesMode,
+    utf8_mode: Utf8Policy,
     null_matches: bool,
 ) -> Result<Option<DictMaskCache>> {
     if dict_len == 0 {
         return Ok(Some(DictMaskCache::from_words(Vec::new(), 0, null_matches)));
     }
     if dict_len > body.len() / 4 {
-        if utf8_mode == RawDictBytesMode::Utf8Strict {
+        if utf8_mode == Utf8Policy::Strict {
             par1_kernel::plain::decode_bytes::check_truncated_plain_utf8(body, dict_len)?;
         }
         return Err(truncated(body.len()));
     }
 
     let direct_eq: Option<(&[u8], bool)> = match pred {
-        BytesPred::Eq(rhs) => Some((rhs.as_ref(), false)),
-        BytesPred::NotEq(rhs) => Some((rhs.as_ref(), true)),
+        BytesPred::Cmp(CmpPred::Eq(rhs)) => Some((rhs.as_ref(), false)),
+        BytesPred::Cmp(CmpPred::NotEq(rhs)) => Some((rhs.as_ref(), true)),
         _ => None,
     };
     let anchor = if direct_eq.is_some() {
         None
     } else {
-        dict_anchor(pred)
+        anchor_spec(pred, true)
     };
     let mut mask = vec![0u64; dict_len.div_ceil(64)];
     let mut val_ends = [0usize; CHUNK];
@@ -148,41 +133,18 @@ pub(super) fn eval_raw_plain_dict_bytes(
             let mut raw_match = [0u64; CHUNK / 64];
             let rhs_len = rhs.len();
             for i in 0..count {
-                let Some(hdr) = body.get(pos..).and_then(<[u8]>::first_chunk::<4>) else {
-                    if utf8_mode == RawDictBytesMode::Utf8Strict
-                        && !validate_masked_u32(&body[chunk_start..pos], &masked_prefixes[..nm])
-                    {
-                        return Err(invalid_utf8());
-                    }
-                    return Err(truncated(body.len()));
-                };
-                let len_u32 = u32::from_le_bytes(*hdr);
-                let len = len_u32 as usize;
-                let start = pos + 4;
-                let Some(end) = start.checked_add(len).filter(|&e| e <= body.len()) else {
-                    if utf8_mode == RawDictBytesMode::Utf8Strict
-                        && !validate_masked_u32(&body[chunk_start..pos], &masked_prefixes[..nm])
-                    {
-                        return Err(invalid_utf8());
-                    }
-                    return Err(truncated(body.len()));
-                };
-                if len == rhs_len && &body[start..end] == rhs {
+                let frame =
+                    read_plain_entry(body, chunk_start, pos, &masked_prefixes[..nm], utf8_mode)?;
+                if frame.len as usize == rhs_len && &body[frame.start..frame.end] == rhs {
                     raw_match[i / 64] |= 1u64 << (i % 64);
                 }
                 masked_prefixes[nm] = pos - chunk_start;
-                nm += usize::from(len_u32 & 0x8080_8080 != 0);
-                pos = end;
+                nm += usize::from(frame.len & 0x8080_8080 != 0);
+                pos = frame.end;
             }
             let chunk = &body[chunk_start..pos];
-            if utf8_mode != RawDictBytesMode::Binary
-                && !validate_masked_u32(chunk, &masked_prefixes[..nm])
-            {
-                return match utf8_mode {
-                    RawDictBytesMode::Utf8Strict => Err(invalid_utf8()),
-                    RawDictBytesMode::Utf8Replace => Ok(None),
-                    RawDictBytesMode::Binary => unreachable!(),
-                };
+            if utf8_mode.is_utf8() && !validate_masked_u32(chunk, &masked_prefixes[..nm]) {
+                return invalid_dict_utf8(utf8_mode);
             }
             let neg_xor = if negated { u64::MAX } else { 0 };
             write_chunk_words(&mut mask, chunk_base, count, &raw_match, neg_xor);
@@ -191,131 +153,37 @@ pub(super) fn eval_raw_plain_dict_bytes(
         }
 
         for slot in &mut val_ends[..count] {
-            let Some(hdr) = body.get(pos..).and_then(<[u8]>::first_chunk::<4>) else {
-                if utf8_mode == RawDictBytesMode::Utf8Strict
-                    && !validate_masked_u32(&body[chunk_start..pos], &masked_prefixes[..nm])
-                {
-                    return Err(invalid_utf8());
-                }
-                return Err(truncated(body.len()));
-            };
-            let len_u32 = u32::from_le_bytes(*hdr);
-            let len = len_u32 as usize;
-            let start = pos + 4;
-            let Some(end) = start.checked_add(len).filter(|&e| e <= body.len()) else {
-                if utf8_mode == RawDictBytesMode::Utf8Strict
-                    && !validate_masked_u32(&body[chunk_start..pos], &masked_prefixes[..nm])
-                {
-                    return Err(invalid_utf8());
-                }
-                return Err(truncated(body.len()));
-            };
-            *slot = end - chunk_start;
+            let frame =
+                read_plain_entry(body, chunk_start, pos, &masked_prefixes[..nm], utf8_mode)?;
+            *slot = frame.end - chunk_start;
             masked_prefixes[nm] = pos - chunk_start;
-            nm += usize::from(len_u32 & 0x8080_8080 != 0);
-            pos = end;
+            nm += usize::from(frame.len & 0x8080_8080 != 0);
+            pos = frame.end;
         }
 
         let chunk = &body[chunk_start..pos];
         let mut raw_match = [0u64; CHUNK / 64];
         let neg_xor = if let Some(spec) = &anchor {
-            hits.clear();
-            if utf8_mode != RawDictBytesMode::Binary {
-                if !validate_masked_u32_and_find_pair(
-                    chunk,
-                    &masked_prefixes[..nm],
-                    spec.pair.c0,
-                    spec.pair.c1,
-                    spec.pair.delta,
-                    &mut hits,
-                ) {
-                    return match utf8_mode {
-                        RawDictBytesMode::Utf8Strict => Err(invalid_utf8()),
-                        RawDictBytesMode::Utf8Replace => Ok(None),
-                        RawDictBytesMode::Binary => unreachable!(),
-                    };
-                }
-            } else {
-                find_pair(
-                    chunk,
-                    spec.pair.c0,
-                    spec.pair.c1,
-                    spec.pair.delta,
-                    &mut hits,
-                );
-            }
-
-            let mut last_val_idx = 0usize;
-            let mut last_checked_val: Option<usize> = None;
-            for &hit_rel in &hits {
-                let Some(cand_start) = hit_rel.checked_sub(spec.pair.offset) else {
-                    continue;
-                };
-                let Some(cand_end) = cand_start.checked_add(spec.needle.len()) else {
-                    continue;
-                };
-                let rel = val_ends[last_val_idx..count].partition_point(|&e| e <= hit_rel);
-                let val_idx = last_val_idx + rel;
-                if val_idx >= count {
-                    break;
-                }
-                last_val_idx = val_idx;
-                if (raw_match[val_idx / 64] >> (val_idx % 64)) & 1 != 0 {
-                    continue;
-                }
-                let val_end = val_ends[val_idx];
-                let val_start = if val_idx == 0 {
-                    4
-                } else {
-                    val_ends[val_idx - 1] + 4
-                };
-                let matched = match spec.kind {
-                    DictAnchorKind::StartsWith => {
-                        cand_start == val_start
-                            && cand_end <= val_end
-                            && &chunk[cand_start..cand_end] == spec.needle
-                    }
-                    DictAnchorKind::EndsWith => {
-                        cand_start >= val_start
-                            && cand_end == val_end
-                            && &chunk[cand_start..cand_end] == spec.needle
-                    }
-                    DictAnchorKind::Contains => {
-                        cand_start >= val_start
-                            && cand_end <= val_end
-                            && &chunk[cand_start..cand_end] == spec.needle
-                    }
-                    DictAnchorKind::Like(like) => {
-                        if last_checked_val == Some(val_idx)
-                            || cand_start < val_start
-                            || cand_end > val_end
-                            || &chunk[cand_start..cand_end] != spec.needle
-                        {
-                            false
-                        } else {
-                            last_checked_val = Some(val_idx);
-                            like.matches_raw(&chunk[val_start..val_end])
-                        }
-                    }
-                };
-                if matched {
-                    raw_match[val_idx / 64] |= 1u64 << (val_idx % 64);
-                }
+            if !match_anchored_chunk(
+                chunk,
+                &masked_prefixes[..nm],
+                &val_ends[..count],
+                None,
+                spec,
+                utf8_mode.is_utf8(),
+                &mut hits,
+                &mut raw_match,
+            ) {
+                return invalid_dict_utf8(utf8_mode);
             }
             if spec.negated { u64::MAX } else { 0 }
         } else {
-            if utf8_mode != RawDictBytesMode::Binary
-                && !validate_masked_u32(chunk, &masked_prefixes[..nm])
-            {
-                return match utf8_mode {
-                    RawDictBytesMode::Utf8Strict => Err(invalid_utf8()),
-                    RawDictBytesMode::Utf8Replace => Ok(None),
-                    RawDictBytesMode::Binary => unreachable!(),
-                };
+            if utf8_mode.is_utf8() && !validate_masked_u32(chunk, &masked_prefixes[..nm]) {
+                return invalid_dict_utf8(utf8_mode);
             }
             let mut val_start = 4usize;
             for (i, &val_end) in val_ends[..count].iter().enumerate() {
-                if match_bytes_pred(&chunk[val_start..val_end], pred) {
+                if pred.matches_slice(&chunk[val_start..val_end]) {
                     raw_match[i / 64] |= 1u64 << (i % 64);
                 }
                 val_start = val_end + 4;

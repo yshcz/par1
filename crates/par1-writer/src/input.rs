@@ -169,9 +169,6 @@ pub trait ColumnInput: Copy {
         None
     }
 
-    /// Whether this subtree contains any `ListView` or `LargeListView` node.
-    fn has_list_view(&self) -> bool;
-
     /// Logical [`IrType`] describing a leaf column (used for encoder type matching).
     ///
     /// # Errors
@@ -273,16 +270,6 @@ impl<'a> ColumnInput for IrColumnInput<'a> {
         self.col.validity().map(|v| (v.bits(), v.bit_offset()))
     }
 
-    fn has_list_view(&self) -> bool {
-        match self.node {
-            SchemaNode::Type(ty) => crate::leaf::has_list_view(ty),
-            SchemaNode::MapEntries(map) => {
-                crate::leaf::has_list_view(map.key.data_type())
-                    || crate::leaf::has_list_view(map.value.data_type())
-            }
-        }
-    }
-
     fn leaf_type(&self) -> Result<IrType> {
         match self.node {
             SchemaNode::Type(ty) => Ok(ty.clone()),
@@ -300,16 +287,18 @@ impl<'a> ColumnInput for IrColumnInput<'a> {
                 "column storage does not match schema type",
             ));
         }
-        if let Some((data, width, align_log2)) = data.as_fixed_raw() {
-            return Ok(InputKind::Fixed {
-                width,
-                align_log2,
-                data,
-            });
-        }
         Ok(match data {
             IrData::Null => InputKind::Null,
             IrData::Boolean(b) => InputKind::Bool(b.as_raw()),
+            IrData::Fixed {
+                width,
+                align_log2,
+                values,
+            } => InputKind::Fixed {
+                width: *width,
+                align_log2: *align_log2,
+                data: values,
+            },
             IrData::Binary(leaf) => InputKind::Bytes32 {
                 offsets: leaf.offsets().buffer().as_raw(),
                 values: leaf.values(),
@@ -423,7 +412,6 @@ impl<'a> ColumnInput for IrColumnInput<'a> {
                     child: Self::new(child, f.data_type()),
                 }
             }
-            _ => unreachable!("fixed-width variants handled above"),
         })
     }
 

@@ -9,7 +9,7 @@
 use par1_format::errors::Result;
 use par1_ir::Mask;
 use par1_ir::column::{DayTime, Int256};
-use par1_ir::schema::{IntervalUnit, IrType};
+use par1_ir::schema::{IntervalUnit, IrType, decimal_length_from_precision};
 
 use par1_kernel::plain::encode_mapped;
 use par1_kernel::validity::valid_runs;
@@ -83,8 +83,8 @@ macro_rules! by_width {
 pub(crate) use by_width;
 
 /// Byte width required for a decimal of `precision` digits.
-pub(crate) fn decimal_length(precision: u8) -> usize {
-    (((10.0_f64.powi(precision as i32) + 1.0).log2() + 1.0) / 8.0).ceil() as usize
+fn decimal_length(precision: u8) -> usize {
+    decimal_length_from_precision(precision) as usize
 }
 
 impl FlbaInput {

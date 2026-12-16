@@ -98,10 +98,25 @@ pub(crate) struct ChunkSummary {
 }
 
 impl ChunkHashes {
+    /// Validates bloom-filter options for `path` without allocating hash state.
+    pub(crate) fn validate(props: &WriteOptions, path: &ColumnPath) -> Result<()> {
+        // `Sbbf::new_with_ndv_fpp`'s check, before the first filter is made.
+        if let Some(bloom) = props.column_bloom_filter(path) {
+            let fpp = bloom.fpp();
+            if !(0.0..1.0).contains(&fpp) {
+                return Err(ParquetError::general_fmt(format_args!(
+                    "False positive probability must be between 0.0 and 1.0, got {fpp}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The hashes the column at `path` keeps, or `None` if it has no bloom
     /// filter and counts no distinct values. Returns an error for an `fpp`
     /// that [`Sbbf::new_with_ndv_fpp`] rejects.
     pub(crate) fn try_new(props: &WriteOptions, path: &ColumnPath) -> Result<Option<Box<Self>>> {
+        Self::validate(props, path)?;
         let bloom = props
             .column_bloom_filter(path)
             .map(|p| (p.ndv().expect("column_bloom_filter resolves ndv"), p.fpp()));
@@ -110,15 +125,6 @@ impl ChunkHashes {
 
         if bloom.is_none() && !distinct {
             return Ok(None);
-        }
-
-        // `Sbbf::new_with_ndv_fpp`'s check, before the first filter is made
-        if let Some((_, fpp)) = bloom
-            && !(0.0..1.0).contains(&fpp)
-        {
-            return Err(ParquetError::general_fmt(format_args!(
-                "False positive probability must be between 0.0 and 1.0, got {fpp}"
-            )));
         }
 
         Ok(Some(Box::new(Self {
@@ -258,6 +264,20 @@ impl ChunkHashes {
             insert_dictionary
                 .take()
                 .expect("insert_dictionary called once")(this)
+        })
+    }
+
+    /// Finishes a fixed-width column chunk whose dictionary page (if any) stores
+    /// contiguous `PLAIN` values of `width` bytes each.
+    pub(super) fn finish_fixed(
+        &mut self,
+        bloom: bool,
+        dictionary: Option<(&[u8], usize)>,
+        width: usize,
+    ) -> Result<ChunkSummary> {
+        self.finish(bloom, dictionary.map(|(_, n)| n), |h| match dictionary {
+            Some((values, _)) => h.insert_fixed(values, width),
+            None => Ok(()),
         })
     }
 

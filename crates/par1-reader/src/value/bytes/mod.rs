@@ -1,14 +1,14 @@
 //! Byte-array `ValueDecoder` families for variable-length binary and UTF-8
 //! columns.
 //!
-//! Supports both Arrow layouts and strict vs lossy UTF-8 semantics:
+//! Supports both Arrow layouts under [`Utf8Policy`] (`Binary`, `Strict`, and
+//! `Replace`, which runs the strict SIMD path first and substitutes `U+FFFD`
+//! only when strict validation rejects bytes):
 //! - [`Offsets`] (`Utf8`, `Binary`, `LargeUtf8`, `LargeBinary`): contiguous
 //!   offset and payload buffers.
 //! - [`Views`] (`Utf8View`, `BinaryView`): 16-byte inline/out-of-line views
 //!   that share page/dictionary buffers zero-copy when dense and pack into a
 //!   compact arena when sparse.
-//! - [`lossy`] (`LossyOffsets`, `LossyViews`): U+FFFD replacement variants for
-//!   callers opting out of strict UTF-8 rejection.
 //!
 //! Submodules separate buffer construction (`offsets`, `views`), selective
 //! scanning (`select`), raw page streaming (`plain_source`), UTF-8 staging
@@ -16,8 +16,8 @@
 //! capped by `MAX_BUILT_BYTES` so dictionary or `DELTA_BYTE_ARRAY` expansion
 //! cannot blow up memory from a tiny compressed page.
 
+mod buffer_table;
 mod compact;
-mod lossy;
 mod offsets;
 pub(crate) mod plain_source;
 mod select;
@@ -27,19 +27,115 @@ mod tests;
 pub(crate) mod utf8_run;
 mod views;
 
-pub(crate) use lossy::{LossyOffsets, LossyViews};
-use offsets::max_offset;
+#[cfg(test)]
+pub(crate) use crate::value::extent::MAX_BATCH_PINNED_WASTE_BYTES;
 pub(crate) use offsets::{ByteOffset, Offsets};
-pub(crate) use plain_source::skip_plain_bytes_streamed;
+#[cfg(test)]
+use select::select_plain_bytes;
 pub(crate) use select::select_plain_views_direct_pack_from;
-use select::{select_delta_bytes, select_plain_bytes};
-pub(crate) use views::{MAX_BATCH_PINNED_WASTE_BYTES, ViewRetentionBudget, Views};
+pub(crate) use views::{ViewRetentionBudget, Views};
 
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::Result;
-use par1_kernel::plain::decode_bytes::skip;
+use par1_kernel::plain::decode_bytes::{each, skip};
 
-use super::{ByteValues, Indices, Slots, Values, rest};
+use super::{ByteValues, Indices, Slots, Utf8Mode, Values, rest};
+
+/// UTF-8 validation and replacement policy shared by [`Offsets`], [`Views`],
+/// sparse dictionary resolution, and raw `PLAIN` dictionary predicate scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Utf8Policy {
+    /// Raw binary bytes with no UTF-8 validation.
+    Binary,
+    /// Strict UTF-8 validation; invalid byte sequences return an error.
+    Strict,
+    /// Valid bytes stay on the strict SIMD fast path; when validation rejects
+    /// bytes, each maximal invalid subpart is replaced with `U+FFFD`.
+    Replace,
+}
+
+impl Utf8Policy {
+    /// Combines whether the target Arrow type is UTF-8 with the reader's
+    /// [`Utf8Mode`].
+    #[inline]
+    pub(crate) const fn from_mode(utf8: bool, mode: Utf8Mode) -> Self {
+        if !utf8 {
+            Self::Binary
+        } else {
+            match mode {
+                Utf8Mode::Strict => Self::Strict,
+                Utf8Mode::Replace => Self::Replace,
+            }
+        }
+    }
+
+    /// Whether output slots carry UTF-8 guarantees (`Strict` or `Replace`).
+    #[inline]
+    pub(crate) const fn is_utf8(self) -> bool {
+        !matches!(self, Self::Binary)
+    }
+
+    /// Whether invalid UTF-8 sequences are replaced with `U+FFFD`.
+    #[inline]
+    pub(crate) const fn is_replace(self) -> bool {
+        matches!(self, Self::Replace)
+    }
+}
+
+/// Saved cursor for rewinding a non-dictionary byte stream when the strict
+/// SIMD UTF-8 attempt fails under [`Utf8Policy::Replace`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack-local checkpoint kept unboxed to avoid heap allocation on masked Replace decode"
+)]
+pub(super) enum ValueSnapshot<'a> {
+    Plain(usize),
+    Delta(ByteValues<'a>),
+}
+
+impl<'a> ValueSnapshot<'a> {
+    #[inline]
+    pub(super) fn capture<D>(values: &Values<'a, Indices<'a, D>, ByteValues<'a>>) -> Self {
+        match values {
+            Values::Plain { pos, .. } => Self::Plain(*pos),
+            Values::Other(d) => Self::Delta(d.clone()),
+            Values::Encoded(_) => unreachable!("dictionary entries are repaired on load"),
+        }
+    }
+
+    #[cold]
+    pub(super) fn restore<D>(self, values: &mut Values<'a, Indices<'a, D>, ByteValues<'a>>) {
+        match (self, values) {
+            (Self::Plain(saved), Values::Plain { pos, .. }) => *pos = saved,
+            (Self::Delta(saved), Values::Other(d)) => *d = saved,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Calls `f` with up to `n` decoded byte slices from `values` (plus the byte
+/// offset inside the page section for `PLAIN` and `DELTA_LENGTH_BYTE_ARRAY`)
+/// until `f` returns `false`, returning the count accepted. Returns `None` for
+/// dictionary-encoded values, whose dictionary entries are repaired on load.
+#[cold]
+fn each_value<D>(
+    values: &mut Values<'_, Indices<'_, D>, ByteValues<'_>>,
+    n: usize,
+    mut f: impl FnMut(Option<usize>, &[u8]) -> Result<bool>,
+) -> Option<Result<usize>> {
+    Some(match values {
+        Values::Plain { data, pos } => {
+            let at = *pos;
+            each(rest(data, at), n, |start, v| f(Some(at + start), v)).map(|t| {
+                *pos += t.bytes;
+                t.values
+            })
+        }
+        Values::Other(ByteValues::Length(d)) => d.each(n, |at, v| f(Some(at), v)),
+        Values::Other(ByteValues::Bytes(d)) => d.each(n, |v| f(None, v)),
+        Values::Encoded(_) => return None,
+    })
+}
 
 /// Skips `n` byte array values.
 fn skip_values<D>(values: &mut Values<'_, Indices<'_, D>, ByteValues<'_>>, n: usize) -> Result<()> {

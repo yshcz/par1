@@ -3,8 +3,9 @@
 
 use arrow_schema::Schema;
 
-use crate::schema::depth::check_depth;
-use crate::schema::{arrow_to_parquet_schema, embed_arrow_schema};
+use par1_ir::schema::{IrSchema, ir_to_parquet_schema};
+
+use crate::schema::{DEFAULT_SCHEMA_ROOT, embed_arrow_schema};
 
 pub use par1_writer::options::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, DEFAULT_BLOOM_FILTER_FOR_DICTIONARY,
@@ -472,18 +473,21 @@ impl WriteOptions {
     }
 
     /// Converts Arrow-level options into native [`par1_writer::WriteOptions`],
-    /// validating schema depth and embedding `ARROW:schema` when requested.
+    /// resolving the Parquet schema from `ir` and embedding `ARROW:schema` when
+    /// requested.
     pub(super) fn into_native_for_schema(
         self,
         schema: &Schema,
+        ir: &IrSchema,
     ) -> Result<par1_writer::WriteOptions> {
         let mut native = self.native;
         let parquet = match native.parquet_schema() {
-            Some(parquet) => {
-                check_depth(schema.fields().iter().map(|f| f.data_type()))?;
-                parquet.clone()
-            }
-            None => arrow_to_parquet_schema(schema, native.coerce_types(), native.schema_root())?,
+            Some(parquet) => parquet.clone(),
+            None => ir_to_parquet_schema(
+                ir,
+                native.coerce_types(),
+                Some(native.schema_root().unwrap_or(DEFAULT_SCHEMA_ROOT)),
+            )?,
         };
         if self.embed_arrow_schema {
             let kvs = native.key_value_metadata();

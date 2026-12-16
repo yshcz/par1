@@ -21,7 +21,10 @@ use super::StatisticsTrustPolicy;
 use super::stats::stats_in_domain;
 use super::trust::resolve_row_group_stats;
 use crate::filter::ScalarValue;
-use crate::filter::compile::{CompiledPred, FilterPlan, TypedPred};
+use crate::filter::compile::{
+    CompiledPred, CompiledPredKind, FilterPlan, TypedPred, exact_f16, exact_scaled_tick,
+    format_time_unit_nanos, scalar_as_time_scaled, scalar_as_timestamp_scaled, try_scalar_as_i128,
+};
 use crate::metadata::value_types::{F16, is_decimal_column};
 
 /// Maximum `IN (...)` set cardinality probed against a bloom filter.
@@ -69,26 +72,40 @@ pub(crate) fn check_bloom_filter_impl(
             let v: u32 = scalar_int(value, "unsigned INT32")?;
             Ok(probe_bytes(filter, &v.to_le_bytes()))
         }
-        PhysicalType::INT32 => match scalar_temporal_tick::<i32>(value, descr)? {
-            TemporalTick::Exact(tick) => Ok(probe_bytes(filter, &tick.to_le_bytes())),
-            TemporalTick::Unrepresentable => Ok(false),
-            TemporalTick::NotTemporal => {
-                let v: i32 = scalar_int(value, "INT32")?;
-                Ok(probe_bytes(filter, &v.to_le_bytes()))
+        PhysicalType::INT32 => {
+            match scalar_temporal_tick::<i32>(
+                value,
+                descr,
+                i128::from(i32::MIN),
+                i128::from(i32::MAX),
+            )? {
+                TemporalTick::Exact(tick) => Ok(probe_bytes(filter, &tick.to_le_bytes())),
+                TemporalTick::Unrepresentable => Ok(false),
+                TemporalTick::NotTemporal => {
+                    let v: i32 = scalar_int(value, "INT32")?;
+                    Ok(probe_bytes(filter, &v.to_le_bytes()))
+                }
             }
-        },
+        }
         PhysicalType::INT64 if unsigned => {
             let v: u64 = scalar_int(value, "unsigned INT64")?;
             Ok(probe_bytes(filter, &v.to_le_bytes()))
         }
-        PhysicalType::INT64 => match scalar_temporal_tick::<i64>(value, descr)? {
-            TemporalTick::Exact(tick) => Ok(probe_bytes(filter, &tick.to_le_bytes())),
-            TemporalTick::Unrepresentable => Ok(false),
-            TemporalTick::NotTemporal => {
-                let v: i64 = scalar_int(value, "INT64")?;
-                Ok(probe_bytes(filter, &v.to_le_bytes()))
+        PhysicalType::INT64 => {
+            match scalar_temporal_tick::<i64>(
+                value,
+                descr,
+                i128::from(i64::MIN),
+                i128::from(i64::MAX),
+            )? {
+                TemporalTick::Exact(tick) => Ok(probe_bytes(filter, &tick.to_le_bytes())),
+                TemporalTick::Unrepresentable => Ok(false),
+                TemporalTick::NotTemporal => {
+                    let v: i64 = scalar_int(value, "INT64")?;
+                    Ok(probe_bytes(filter, &v.to_le_bytes()))
+                }
             }
-        },
+        }
         PhysicalType::FLOAT => match *value {
             ScalarValue::Float32(v) => Ok(probe_f32(filter, v)),
             _ => Err(invalid(format!(
@@ -137,12 +154,8 @@ pub(crate) fn check_bloom_filter_impl(
                     if v.is_nan() {
                         return Ok(true);
                     }
-                    if v == 0.0 {
-                        return Ok(probe_f16(filter, F16::ZERO));
-                    }
-                    let f16 = F16::from_f64(v);
                     // A value `f16` cannot represent equals no stored value.
-                    return Ok(f16.to_f64() == v && probe_f16(filter, f16));
+                    return Ok(exact_f16(v).is_some_and(|f16| probe_f16(filter, f16)));
                 }
                 return match value {
                     ScalarValue::Bytes(b) if b.len() == 2 => {
@@ -181,14 +194,6 @@ pub(crate) fn check_bloom_filter_impl(
     }
 }
 
-fn format_time_unit_nanos(unit: TimeUnit) -> i128 {
-    match unit {
-        TimeUnit::MILLIS => 1_000_000,
-        TimeUnit::MICROS => 1_000,
-        TimeUnit::NANOS => 1,
-    }
-}
-
 enum TemporalTick<T> {
     NotTemporal,
     Unrepresentable,
@@ -199,9 +204,11 @@ enum TemporalTick<T> {
 fn scalar_temporal_tick<T: TryFrom<i128>>(
     value: &ScalarValue,
     descr: &ColumnDescriptor,
+    dom_min: i128,
+    dom_max: i128,
 ) -> Result<TemporalTick<T>> {
     let (nanos, scale) = match *value {
-        ScalarValue::TimeNanos(ns) => {
+        ScalarValue::TimeNanos(_) => {
             let unit = match (descr.logical_type(), descr.converted_type()) {
                 (Some(LogicalType::Time(t)), _) => Some(t.unit),
                 (None, Some(ConvertedType::TIME_MILLIS)) => Some(TimeUnit::MILLIS),
@@ -213,9 +220,9 @@ fn scalar_temporal_tick<T: TryFrom<i128>>(
                     "Scalar {value:?} does not match non-TIME column"
                 )));
             };
-            (i128::from(ns), format_time_unit_nanos(unit))
+            scalar_as_time_scaled(value, format_time_unit_nanos(unit))?
         }
-        ScalarValue::TimestampNanos { nanos, utc } => {
+        ScalarValue::TimestampNanos { .. } => {
             let info = match (descr.logical_type(), descr.converted_type()) {
                 (Some(LogicalType::Timestamp(t)), _) => Some((t.unit, t.is_adjusted_to_utc)),
                 (None, Some(ConvertedType::TIMESTAMP_MILLIS)) => Some((TimeUnit::MILLIS, true)),
@@ -227,34 +234,22 @@ fn scalar_temporal_tick<T: TryFrom<i128>>(
                     "Scalar {value:?} does not match non-TIMESTAMP column"
                 )));
             };
-            if utc != col_utc {
-                return Err(ParquetError::invalid_input(format!(
-                    "Scalar {value:?} UTC adjustment does not match column"
-                )));
-            }
-            (nanos, format_time_unit_nanos(unit))
+            scalar_as_timestamp_scaled(value, format_time_unit_nanos(unit), col_utc)?
         }
         _ => return Ok(TemporalTick::NotTemporal),
     };
-    if nanos.rem_euclid(scale) != 0 {
-        return Ok(TemporalTick::Unrepresentable);
-    }
-    Ok(T::try_from(nanos.div_euclid(scale))
+    Ok(exact_scaled_tick(nanos, scale, dom_min, dom_max)
+        .and_then(|tick| T::try_from(tick).ok())
         .map_or(TemporalTick::Unrepresentable, TemporalTick::Exact))
 }
 
 /// The integer scalar `value` as the `T` of a `what` column.
 fn scalar_int<T: TryFrom<i128>>(value: &ScalarValue, what: &str) -> Result<T> {
-    let wide = match *value {
-        ScalarValue::Int32(v) => i128::from(v),
-        ScalarValue::Int64(v) => i128::from(v),
-        ScalarValue::Int128(v) => v,
-        _ => {
-            return Err(ParquetError::invalid_input_fmt(format_args!(
-                "Scalar {value:?} does not match {what} column"
-            )));
-        }
-    };
+    let wide = try_scalar_as_i128(value).ok_or_else(|| {
+        ParquetError::invalid_input_fmt(format_args!(
+            "Scalar {value:?} does not match {what} column"
+        ))
+    })?;
     T::try_from(wide).map_err(|_| {
         ParquetError::invalid_input_fmt(format_args!("Scalar {value:?} out of range for {what}"))
     })
@@ -353,7 +348,10 @@ fn probe_compiled_excluded(
     if !is_bloom_eligible(pred, file_meta, leaf, descr, chunk, policy) {
         return false;
     }
-    !eval_bloom_predicate_any_hit(sbbf, descr, &pred.pred)
+    let CompiledPredKind::Value { pred: typed, .. } = &pred.kind else {
+        return false;
+    };
+    !probe_bloom_any_hit(sbbf, descr, typed)
 }
 
 /// Whether `pred` is eligible for bloom filter pruning given the chunk's
@@ -384,16 +382,18 @@ fn is_bloom_eligible(
             return false;
         }
     }
-    !matches!(pred.pred, TypedPred::Bool(_))
-        && pred
-            .pred
+    let CompiledPredKind::Value { pred: typed, .. } = &pred.kind else {
+        return false;
+    };
+    !matches!(typed, TypedPred::Bool(_))
+        && typed
             .point_count()
             .is_some_and(|n| (1..=MAX_BLOOM_IN_VALUES).contains(&n))
 }
 
 /// Returns `true` if ANY candidate value of `pred` hits `sbbf` (or cannot be
 /// canonically encoded), and `false` only when ALL candidates miss.
-fn eval_bloom_predicate_any_hit(sbbf: &Sbbf, descr: &ColumnDescriptor, pred: &TypedPred) -> bool {
+fn probe_bloom_any_hit(sbbf: &Sbbf, descr: &ColumnDescriptor, pred: &TypedPred) -> bool {
     /// Whether `hit` holds for any of `points`, the values of an `Eq` or
     /// `In`; `true` for a predicate of another kind, which has none.
     fn any<T>(points: Option<&[T]>, hit: impl Fn(&T) -> bool) -> bool {
@@ -401,52 +401,41 @@ fn eval_bloom_predicate_any_hit(sbbf: &Sbbf, descr: &ColumnDescriptor, pred: &Ty
     }
     let phys = descr.physical_type();
     let type_length = descr.type_length();
+    let is_dec = is_decimal_column(descr);
     let decimal = |v: Int256| probe_decimal(sbbf, phys, type_length, v);
+    macro_rules! probe_int {
+        ($p:expr, $phys:expr) => {
+            phys != $phys || any($p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
+        };
+        ($p:expr, $phys:expr, $wide:ty) => {
+            phys != $phys
+                || any($p.points(), |&v| {
+                    probe_bytes(sbbf, &<$wide>::from(v).to_le_bytes())
+                })
+        };
+    }
     match pred {
-        TypedPred::Int8(p) => {
-            phys != PhysicalType::INT32
-                || any(p.points(), |&v| {
-                    probe_bytes(sbbf, &i32::from(v).to_le_bytes())
-                })
+        TypedPred::Bool(_) => true,
+        TypedPred::Int8(p) => probe_int!(p, PhysicalType::INT32, i32),
+        TypedPred::Int16(p) => probe_int!(p, PhysicalType::INT32, i32),
+        TypedPred::Int32(p) if is_dec => {
+            any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v))))
         }
-        TypedPred::Int16(p) => {
-            phys != PhysicalType::INT32
-                || any(p.points(), |&v| {
-                    probe_bytes(sbbf, &i32::from(v).to_le_bytes())
-                })
-        }
-        TypedPred::Int32(p) | TypedPred::Date64FromDays(p) => {
-            phys != PhysicalType::INT32 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
+        TypedPred::Int32(p) | TypedPred::Date64FromDays(p) => probe_int!(p, PhysicalType::INT32),
+        TypedPred::Int64(p) if is_dec => {
+            any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v))))
         }
         TypedPred::Int64(p) => any(p.points(), |&v| probe_int64_physical(sbbf, phys, v)),
-        TypedPred::UInt8(p) => {
-            phys != PhysicalType::INT32
-                || any(p.points(), |&v| {
-                    probe_bytes(sbbf, &u32::from(v).to_le_bytes())
-                })
-        }
-        TypedPred::UInt16(p) => {
-            phys != PhysicalType::INT32
-                || any(p.points(), |&v| {
-                    probe_bytes(sbbf, &u32::from(v).to_le_bytes())
-                })
-        }
-        TypedPred::UInt32(p) => {
-            phys != PhysicalType::INT32 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
-        }
-        TypedPred::UInt64(p) => {
-            phys != PhysicalType::INT64 || any(p.points(), |v| probe_bytes(sbbf, &v.to_le_bytes()))
-        }
+        TypedPred::UInt8(p) => probe_int!(p, PhysicalType::INT32, u32),
+        TypedPred::UInt16(p) => probe_int!(p, PhysicalType::INT32, u32),
+        TypedPred::UInt32(p) => probe_int!(p, PhysicalType::INT32),
+        TypedPred::UInt64(p) => probe_int!(p, PhysicalType::INT64),
         TypedPred::Float16(p) => any(p.points(), |&v| probe_f16(sbbf, v)),
         TypedPred::Float32(p) => any(p.points(), |&v| probe_f32(sbbf, v)),
         TypedPred::Float64(p) => any(p.points(), |&v| probe_f64(sbbf, v)),
-        TypedPred::Decimal32(p) => any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v)))),
-        TypedPred::Decimal64(p) => any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v)))),
         TypedPred::Decimal128(p) => any(p.points(), |&v| decimal(Int256::from_i128(v))),
         TypedPred::Decimal256(p) => any(p.points(), |&v| decimal(v)),
         TypedPred::Bytes(p) => any(p.points(), |b| probe_bytes(sbbf, b.as_ref())),
-        // Any unexpected variant conservatively reports hit (`true`).
-        _ => true,
     }
 }
 

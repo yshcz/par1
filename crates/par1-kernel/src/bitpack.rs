@@ -66,26 +66,85 @@ impl<'a> BitPackedSlice<'a> {
     pub const fn is_empty(self) -> bool {
         self.data_len == 0
     }
-}
 
-/// The low `n` bits set, all 64 if `n >= 64`.
-#[inline(always)]
-pub fn low_bits(n: u32) -> u64 {
-    if n >= 64 { u64::MAX } else { (1 << n) - 1 }
-}
-
-/// The little-endian word of the 8 bytes of `data` from byte `at` on, zeros
-/// past its end.
-#[inline(always)]
-pub fn read_u64_le(data: &[u8], at: usize) -> u64 {
-    match data.get(at..).and_then(|d| d.first_chunk::<8>()) {
-        Some(b) => u64::from_le_bytes(*b),
-        None => {
-            let tail = data.get(at..).unwrap_or_default();
-            tail.iter().rev().fold(0, |v, &b| (v << 8) | u64::from(b))
+    /// Invokes `f(bit_index, value)` in ascending bit order for each set bit in
+    /// `sel_word`, reading the `bit_width`-bit (`0..=32`) value at index
+    /// `base_idx + bit_index`.
+    ///
+    /// Uses unaligned 8-byte little-endian loads from [`Self::stream`] without
+    /// per-element bounds checks whenever the highest selected value lies at
+    /// least 8 bytes before the end of [`Self::stream`]; positions beyond the
+    /// stream zero-pad like [`read_u64_le`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first error returned by `f`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bit_width > 32`.
+    #[inline(always)]
+    pub fn for_each_selected<E>(
+        self,
+        bit_width: u8,
+        base_idx: usize,
+        mut sel_word: u64,
+        mut f: impl FnMut(usize, u32) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        assert!(bit_width <= 32, "bit width {bit_width} exceeds 32");
+        if sel_word == 0 {
+            return Ok(());
         }
+        if bit_width == 0 {
+            while sel_word != 0 {
+                let i = sel_word.trailing_zeros() as usize;
+                sel_word &= sel_word - 1;
+                f(i, 0)?;
+            }
+            return Ok(());
+        }
+        let bw = usize::from(bit_width);
+        let mask_w = low_bits(u32::from(bit_width));
+        let max_bit_idx = 63 - sel_word.leading_zeros() as usize;
+        let all_fast = base_idx
+            .checked_add(max_bit_idx)
+            .and_then(|last| last.checked_mul(bw))
+            .is_some_and(|bit| {
+                (bit >> 3)
+                    .checked_add(8)
+                    .is_some_and(|end| end <= self.backing.len())
+            });
+        if all_fast {
+            let ptr = self.backing.as_ptr();
+            while sel_word != 0 {
+                let i = sel_word.trailing_zeros() as usize;
+                sel_word &= sel_word - 1;
+                let bit = (base_idx + i) * bw;
+                let byte = bit >> 3;
+                let shift = (bit & 7) as u32;
+                // SAFETY: `i <= max_bit_idx`, so `bit` does not overflow,
+                // `byte + 8 <= self.backing.len()`, and `shift + bw <= 39 <= 64`.
+                let raw = u64::from_le(unsafe { ptr.add(byte).cast::<u64>().read_unaligned() });
+                f(i, ((raw >> shift) & mask_w) as u32)?;
+            }
+        } else {
+            while sel_word != 0 {
+                let i = sel_word.trailing_zeros() as usize;
+                sel_word &= sel_word - 1;
+                let value = base_idx
+                    .checked_add(i)
+                    .and_then(|idx| idx.checked_mul(bw))
+                    .map_or(0, |bit| {
+                        ((read_u64_le(self.backing, bit >> 3) >> (bit & 7)) & mask_w) as u32
+                    });
+                f(i, value)?;
+            }
+        }
+        Ok(())
     }
 }
+
+pub use par1_ir::bit::{low_bits, read_u64_le};
 
 /// Expands `$body` once for each `$i` in `0..32`, so that every index is a constant.
 macro_rules! unroll32 {
@@ -201,28 +260,8 @@ pub(crate) fn unpack32_with<const W: usize>(input: &[u8], mut put: impl FnMut(us
 /// [`unpack32`] narrowed to `T` and written straight to `out`.
 #[inline(always)]
 fn unpack32_to<const W: usize, T: Lane>(input: &[u8], out: &mut [MaybeUninit<T>; 32]) {
-    if W == 0 {
-        out.fill(MaybeUninit::new(T::from_u32(0)));
-        return;
-    }
-
-    let input = &input[..4 * W];
-    let mut words = [0u32; W];
-    for (w, c) in words.iter_mut().zip(input.as_chunks::<4>().0) {
-        *w = u32::from_le_bytes(*c);
-    }
-
-    let mask = low_bits(W as u32) as u32;
-    unroll32!(i => {
-        let bit = i * W;
-        let (w, s) = (bit / 32, bit % 32);
-        let mut v = words[w] >> s;
-
-        if s + W > 32 {
-            v |= words[w + 1] << (32 - s);
-        }
-
-        out[i].write(T::from_u32(v & mask));
+    unpack32_with::<W>(input, |i, v| {
+        out[i].write(T::from_u32(v));
     });
 }
 

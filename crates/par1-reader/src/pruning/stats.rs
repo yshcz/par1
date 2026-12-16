@@ -1,13 +1,16 @@
 //! Unified 3-value statistics pruning
 //! (`AllExcluded` / `AllMatched` / `Partial`) for row groups and pages.
 
-use bytes::Bytes;
+use std::cmp::Ordering;
+
 use par1_format::metadata::{FileMetaData, RowGroupMetaData};
+use par1_ir::column::Int256;
 
 use super::StatisticsTrustPolicy;
 use super::trust::{ResolvedStats, StatValueRef, resolve_row_group_stats};
 use crate::filter::compile::{
-    BytesPred, CompiledPred, FilterPlan, FilterProg, FloatPred, OrdPred, PruneCaps, TypedPred,
+    BytesPred, CmpPred, CompiledPred, CompiledPredKind, FilterPlan, FilterProg, FloatPred, OrdPred,
+    PruneCaps, TypedPred,
 };
 
 /// 3-value metadata pruning outcome for one predicate on a row group or page.
@@ -60,9 +63,9 @@ pub(crate) fn prune_stats_pred(
     compiled: &CompiledPred,
     stats: &ResolvedStats<'_>,
 ) -> PruningResult {
-    match &compiled.pred {
-        TypedPred::AlwaysTrue => return PruningResult::AllMatched,
-        TypedPred::AlwaysFalse => return PruningResult::AllExcluded,
+    match &compiled.kind {
+        CompiledPredKind::AlwaysTrue => return PruningResult::AllMatched,
+        CompiledPredKind::AlwaysFalse => return PruningResult::AllExcluded,
         _ => {}
     }
 
@@ -74,7 +77,7 @@ pub(crate) fn prune_stats_pred(
     let (non_null_can_pass, non_null_can_fail) = if stats.all_null {
         (false, false)
     } else {
-        eval_non_null(compiled, stats)
+        classify_non_null(compiled, stats)
     };
 
     let any_can_pass = null_can_pass || non_null_can_pass;
@@ -209,39 +212,60 @@ pub(super) fn stats_in_domain(stats: &ResolvedStats<'_>, (lo, hi): (i32, i32)) -
 }
 
 /// Evaluates `(non_null_can_pass, non_null_can_fail)` assuming `!stats.all_null`.
-fn eval_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (bool, bool) {
+fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (bool, bool) {
+    let pred = match &compiled.kind {
+        CompiledPredKind::AlwaysTrue | CompiledPredKind::IsNotNull => return (true, false),
+        CompiledPredKind::AlwaysFalse | CompiledPredKind::IsNull => return (false, true),
+        CompiledPredKind::Value { pred, .. } => pred,
+    };
     let caps = compiled.caps;
     if let Some(guard) = caps.domain_guard
         && !stats_in_domain(stats, guard)
     {
         return (true, true);
     }
-    fn ord_i128<'a, T: Copy>(
+    fn classify_cmp_pred<'a, T, B>(
+        pred: &'a CmpPred<T, B>,
+        min: Option<BoundVal<'a>>,
+        max: Option<BoundVal<'a>>,
+        caps: PruneCaps,
+        point: impl Fn(&'a T) -> BoundVal<'a>,
+        bound: impl Fn(&'a B) -> (BoundVal<'a>, bool),
+    ) -> (bool, bool) {
+        match pred {
+            CmpPred::Eq(v) | CmpPred::NotEq(v) => {
+                classify_bounds_eq(point(v), min, max, caps.stats_eq)
+            }
+            CmpPred::Range { lower, upper } => classify_bounds_range(
+                lower.as_ref().map(&bound),
+                upper.as_ref().map(&bound),
+                min,
+                max,
+                caps.stats_order,
+            ),
+            CmpPred::In(set) | CmpPred::NotIn(set) => {
+                classify_bounds_in(min, max, caps.stats_eq, set.len(), &|i| point(&set[i]))
+            }
+        }
+    }
+    fn ord_int<'a, T: Copy>(
         pred: &OrdPred<T>,
         stats: &ResolvedStats<'a>,
         caps: PruneCaps,
-        get: impl Fn(StatValueRef<'a>) -> Option<i128>,
-        widen: impl Fn(T) -> i128,
+        get: impl Fn(StatValueRef<'a>) -> Option<Int256>,
+        widen: impl Fn(T) -> Int256,
     ) -> (bool, bool) {
-        let min = stats.min.and_then(&get);
-        let max = stats.max.and_then(&get);
-        let erased = match pred {
-            OrdPred::Eq(v) => ErasedOrdPred::Eq(widen(*v), false),
-            OrdPred::NotEq(v) => ErasedOrdPred::Eq(widen(*v), true),
-            OrdPred::Range { lower, upper } => ErasedOrdPred::Range {
-                lower: lower.map(&widen),
-                upper: upper.map(&widen),
-            },
-            OrdPred::In(set) => {
-                return eval_i128_in(min, max, caps.stats_eq, set.len(), &|i| widen(set[i]));
-            }
-            OrdPred::NotIn(set) => {
-                return negated(eval_i128_in(min, max, caps.stats_eq, set.len(), &|i| {
-                    widen(set[i])
-                }));
-            }
-        };
-        eval_i128_non_null(erased, min, max, caps.stats_order, caps.stats_eq)
+        let min = stats.min.and_then(&get).map(BoundVal::Int);
+        let max = stats.max.and_then(&get).map(BoundVal::Int);
+        let res = classify_cmp_pred(
+            pred,
+            min,
+            max,
+            caps,
+            |v| BoundVal::Int(widen(*v)),
+            |v| (BoundVal::Int(widen(*v)), true),
+        );
+        if pred.is_negated() { negated(res) } else { res }
     }
     fn float_f64<'a, T: Copy>(
         pred: &FloatPred<T>,
@@ -250,126 +274,73 @@ fn eval_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (bool, b
         get: impl Fn(StatValueRef<'a>) -> Option<f64>,
         widen: impl Fn(T) -> f64,
     ) -> (bool, bool) {
-        let min = stats.min.and_then(&get);
-        let max = stats.max.and_then(&get);
+        let min = stats
+            .min
+            .and_then(&get)
+            .filter(|v| !v.is_nan())
+            .map(BoundVal::Float);
+        let max = stats
+            .max
+            .and_then(&get)
+            .filter(|v| !v.is_nan())
+            .map(BoundVal::Float);
         let has_nans = stats.nan_count != Some(0);
         let all_nans = stats.all_non_null_are_nan;
-        match pred {
-            FloatPred::Eq(v) => eval_f64_eq(widen(*v), min, max, has_nans, all_nans, caps.stats_eq),
-            FloatPred::NotEq(v) => negated(eval_f64_eq(
-                widen(*v),
+        let base = if all_nans {
+            (false, false)
+        } else {
+            classify_cmp_pred(
+                pred,
                 min,
                 max,
-                has_nans,
-                all_nans,
-                caps.stats_eq,
-            )),
-            FloatPred::Range { lower, upper } => eval_f64_range(
-                lower.map(|(v, inc)| (widen(v), inc)),
-                upper.map(|(v, inc)| (widen(v), inc)),
-                min,
-                max,
-                has_nans,
-                all_nans,
-                caps.stats_order,
-            ),
-            FloatPred::In(set) => eval_f64_in(
-                min,
-                max,
-                has_nans,
-                all_nans,
-                caps.stats_eq,
-                set.len(),
-                &|i| widen(set[i]),
-            ),
-            FloatPred::NotIn(set) => negated(eval_f64_in(
-                min,
-                max,
-                has_nans,
-                all_nans,
-                caps.stats_eq,
-                set.len(),
-                &|i| widen(set[i]),
-            )),
-        }
+                caps,
+                |v| BoundVal::Float(widen(*v)),
+                |&(v, inc)| (BoundVal::Float(widen(v)), inc),
+            )
+        };
+        let res = with_nan(has_nans, all_nans, base);
+        if pred.is_negated() { negated(res) } else { res }
     }
-    match &compiled.pred {
-        TypedPred::AlwaysTrue | TypedPred::IsNotNull => (true, false),
-        TypedPred::AlwaysFalse | TypedPred::IsNull => (false, true),
-        TypedPred::Bool(p) => ord_i128(p, stats, caps, |v| v.as_bool().map(i128::from), i128::from),
-        TypedPred::Int8(p) => ord_i128(
+    macro_rules! int_pred {
+        ($pred:expr, |$v:ident| $get:expr) => {
+            ord_int(
+                $pred,
+                stats,
+                caps,
+                |$v| ($get).map(|x| Int256::from_i128(i128::from(x))),
+                |x| Int256::from_i128(i128::from(x)),
+            )
+        };
+    }
+    match pred {
+        TypedPred::Bool(p) => int_pred!(p, |v| v.as_bool()),
+        TypedPred::Int8(p) => int_pred!(p, |v| i8::try_from(v.as_i32()?).ok()),
+        TypedPred::Int16(p) => int_pred!(p, |v| i16::try_from(v.as_i32()?).ok()),
+        TypedPred::Int32(p) | TypedPred::Date64FromDays(p) => int_pred!(p, |v| {
+            v.as_i32()
+                .or_else(|| i32::try_from(v.as_decimal()?.to_i128()?).ok())
+        }),
+        TypedPred::Int64(p) => int_pred!(p, |v| {
+            v.as_i64()
+                .or_else(|| i64::try_from(v.as_decimal()?.to_i128()?).ok())
+        }),
+        TypedPred::UInt8(p) => int_pred!(p, |v| u8::try_from(v.as_u32()?).ok()),
+        TypedPred::UInt16(p) => int_pred!(p, |v| u16::try_from(v.as_u32()?).ok()),
+        TypedPred::UInt32(p) => int_pred!(p, |v| v.as_u32()),
+        TypedPred::UInt64(p) => int_pred!(p, |v| v.as_u64()),
+        TypedPred::Decimal128(p) => ord_int(
             p,
             stats,
             caps,
-            |v| i8::try_from(v.as_i32()?).ok().map(i128::from),
-            i128::from,
+            |v| v.as_decimal()?.to_i128().map(Int256::from_i128),
+            Int256::from_i128,
         ),
-        TypedPred::Int16(p) => ord_i128(
+        TypedPred::Decimal256(p) => ord_int(
             p,
             stats,
             caps,
-            |v| i16::try_from(v.as_i32()?).ok().map(i128::from),
-            i128::from,
-        ),
-        TypedPred::Int32(p) | TypedPred::Date64FromDays(p) => {
-            ord_i128(p, stats, caps, |v| v.as_i32().map(i128::from), i128::from)
-        }
-        TypedPred::Int64(p) => ord_i128(p, stats, caps, |v| v.as_i64().map(i128::from), i128::from),
-        TypedPred::UInt8(p) => ord_i128(
-            p,
-            stats,
-            caps,
-            |v| u8::try_from(v.as_u32()?).ok().map(i128::from),
-            i128::from,
-        ),
-        TypedPred::UInt16(p) => ord_i128(
-            p,
-            stats,
-            caps,
-            |v| u16::try_from(v.as_u32()?).ok().map(i128::from),
-            i128::from,
-        ),
-        TypedPred::UInt32(p) => {
-            ord_i128(p, stats, caps, |v| v.as_u32().map(i128::from), i128::from)
-        }
-        TypedPred::UInt64(p) => {
-            ord_i128(p, stats, caps, |v| v.as_u64().map(i128::from), i128::from)
-        }
-        TypedPred::Decimal32(p) => ord_i128(
-            p,
-            stats,
-            caps,
-            |v| {
-                i32::try_from(v.as_decimal()?.to_i128()?)
-                    .ok()
-                    .map(i128::from)
-            },
-            i128::from,
-        ),
-        TypedPred::Decimal64(p) => ord_i128(
-            p,
-            stats,
-            caps,
-            |v| {
-                i64::try_from(v.as_decimal()?.to_i128()?)
-                    .ok()
-                    .map(i128::from)
-            },
-            i128::from,
-        ),
-        TypedPred::Decimal128(p) => ord_i128(
-            p,
-            stats,
-            caps,
-            |v| v.as_decimal()?.to_i128(),
+            StatValueRef::as_decimal,
             std::convert::identity,
-        ),
-        TypedPred::Decimal256(p) => eval_ord_non_null(
-            p,
-            stats.min.and_then(StatValueRef::as_decimal),
-            stats.max.and_then(StatValueRef::as_decimal),
-            caps.stats_order,
-            caps.stats_eq,
         ),
         TypedPred::Float16(p) => float_f64(
             p,
@@ -387,13 +358,44 @@ fn eval_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (bool, b
         TypedPred::Float64(p) => {
             float_f64(p, stats, caps, StatValueRef::as_f64, std::convert::identity)
         }
-        TypedPred::Bytes(p) => eval_bytes_non_null(
-            p,
-            stats.min.and_then(StatValueRef::as_bytes),
-            stats.max.and_then(StatValueRef::as_bytes),
-            caps.stats_order,
-            caps.stats_eq,
-        ),
+        TypedPred::Bytes(p) => {
+            let min = stats
+                .min
+                .and_then(StatValueRef::as_bytes)
+                .map(BoundVal::Bytes);
+            let max = stats
+                .max
+                .and_then(StatValueRef::as_bytes)
+                .map(BoundVal::Bytes);
+            match p {
+                BytesPred::Cmp(cmp) => {
+                    let res = classify_cmp_pred(
+                        cmp,
+                        min,
+                        max,
+                        caps,
+                        |v| BoundVal::Bytes(v.as_ref()),
+                        |(b, inc)| (BoundVal::Bytes(b.as_ref()), *inc),
+                    );
+                    if cmp.is_negated() { negated(res) } else { res }
+                }
+                BytesPred::StartsWith(prefix) => {
+                    let p = prefix.as_ref();
+                    let upper = next_prefix(p);
+                    classify_bounds_range(
+                        Some((BoundVal::Bytes(p), true)),
+                        upper.as_deref().map(|u| (BoundVal::Bytes(u), false)),
+                        min,
+                        max,
+                        caps.stats_order,
+                    )
+                }
+                BytesPred::EndsWith(_)
+                | BytesPred::Contains(_)
+                | BytesPred::NotContains(_)
+                | BytesPred::Like(_) => (true, true),
+            }
+        }
     }
 }
 
@@ -403,62 +405,106 @@ fn negated((can_pass, can_fail): (bool, bool)) -> (bool, bool) {
     (can_fail, can_pass)
 }
 
-enum ErasedOrdPred {
-    Eq(i128, bool),
-    Range {
-        lower: Option<i128>,
-        upper: Option<i128>,
-    },
+/// Widened validated non-NaN bound shared across integer, float, and byte
+/// statistics evaluation.
+#[derive(Clone, Copy)]
+enum BoundVal<'a> {
+    Int(Int256),
+    Float(f64),
+    Bytes(&'a [u8]),
 }
 
-#[inline(never)]
-fn eval_i128_non_null(
-    pred: ErasedOrdPred,
-    min: Option<i128>,
-    max: Option<i128>,
-    can_order: bool,
-    can_eq: bool,
-) -> (bool, bool) {
-    match pred {
-        ErasedOrdPred::Eq(v, inv) => {
-            let res = if !can_eq {
-                (true, true)
-            } else if min.is_some_and(|mn| v < mn) || max.is_some_and(|mx| v > mx) {
-                (false, true)
-            } else if min == Some(v) && max == Some(v) {
-                (true, false)
-            } else {
-                (true, true)
-            };
-            if inv { negated(res) } else { res }
-        }
-        ErasedOrdPred::Range { lower, upper } => {
-            if !can_order {
-                return (true, true);
-            }
-            let excluded = lower.is_some_and(|lo| max.is_some_and(|mx| mx < lo))
-                || upper.is_some_and(|hi| min.is_some_and(|mn| mn > hi));
-            if excluded {
-                return (false, true);
-            }
-            let lo_matched = lower.is_none_or(|lo| min.is_some_and(|mn| mn >= lo));
-            let hi_matched = upper.is_none_or(|hi| max.is_some_and(|mx| mx <= hi));
-            if lo_matched && hi_matched {
-                (true, false)
-            } else {
-                (true, true)
-            }
+impl BoundVal<'_> {
+    fn cmp(self, other: Self) -> Ordering {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a.cmp(&b),
+            // Uses IEEE `partial_cmp` on non-NaN values so `-0.0 == +0.0`
+            // holds even under `IEEE_754_TOTAL_ORDER`.
+            (Self::Float(a), Self::Float(b)) => a
+                .partial_cmp(&b)
+                .expect("validated non-NaN float bound and predicate"),
+            (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
+            _ => unreachable!("mismatched BoundVal variants"),
         }
     }
 }
 
+/// Incorporates possible or universal `NaN` values into a positive float
+/// comparison outcome `(reg_pass, reg_fail)` before any `NotEq`/`NotIn`
+/// negation.
+fn with_nan(has_nans: bool, all_nans: bool, res: (bool, bool)) -> (bool, bool) {
+    let (reg_pass, reg_fail) = if all_nans { (false, false) } else { res };
+    (reg_pass, has_nans || reg_fail)
+}
+
 #[inline(never)]
-fn eval_i128_in(
-    min: Option<i128>,
-    max: Option<i128>,
+fn classify_bounds_eq(
+    v: BoundVal<'_>,
+    min: Option<BoundVal<'_>>,
+    max: Option<BoundVal<'_>>,
+    can_eq: bool,
+) -> (bool, bool) {
+    if !can_eq {
+        (true, true)
+    } else if min.is_some_and(|mn| v.cmp(mn).is_lt()) || max.is_some_and(|mx| v.cmp(mx).is_gt()) {
+        (false, true)
+    } else if min.is_some_and(|mn| mn.cmp(v).is_eq()) && max.is_some_and(|mx| mx.cmp(v).is_eq()) {
+        (true, false)
+    } else {
+        (true, true)
+    }
+}
+
+#[inline(never)]
+fn classify_bounds_range(
+    lower: Option<(BoundVal<'_>, bool)>,
+    upper: Option<(BoundVal<'_>, bool)>,
+    min: Option<BoundVal<'_>>,
+    max: Option<BoundVal<'_>>,
+    can_order: bool,
+) -> (bool, bool) {
+    if !can_order {
+        return (true, true);
+    }
+    let lo_excluded = match (lower, max) {
+        (Some((lo, true)), Some(mx)) => mx.cmp(lo).is_lt(),
+        (Some((lo, false)), Some(mx)) => mx.cmp(lo).is_le(),
+        _ => false,
+    };
+    let hi_excluded = match (upper, min) {
+        (Some((hi, true)), Some(mn)) => mn.cmp(hi).is_gt(),
+        (Some((hi, false)), Some(mn)) => mn.cmp(hi).is_ge(),
+        _ => false,
+    };
+    if lo_excluded || hi_excluded {
+        return (false, true);
+    }
+    let lo_matched = match (lower, min) {
+        (None, _) => true,
+        (Some((lo, true)), Some(mn)) => mn.cmp(lo).is_ge(),
+        (Some((lo, false)), Some(mn)) => mn.cmp(lo).is_gt(),
+        (Some(_), None) => false,
+    };
+    let hi_matched = match (upper, max) {
+        (None, _) => true,
+        (Some((hi, true)), Some(mx)) => mx.cmp(hi).is_le(),
+        (Some((hi, false)), Some(mx)) => mx.cmp(hi).is_lt(),
+        (Some(_), None) => false,
+    };
+    if lo_matched && hi_matched {
+        (true, false)
+    } else {
+        (true, true)
+    }
+}
+
+#[inline(never)]
+fn classify_bounds_in<'a>(
+    min: Option<BoundVal<'_>>,
+    max: Option<BoundVal<'_>>,
     can_eq: bool,
     len: usize,
-    at: &dyn Fn(usize) -> i128,
+    at: &(dyn Fn(usize) -> BoundVal<'a> + '_),
 ) -> (bool, bool) {
     if !can_eq {
         return (true, true);
@@ -469,7 +515,7 @@ fn eval_i128_in(
             let (mut lo, mut hi) = (0usize, len);
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                if at(mid) < mn {
+                if at(mid).cmp(mn).is_lt() {
                     lo = mid + 1;
                 } else {
                     hi = mid;
@@ -478,187 +524,17 @@ fn eval_i128_in(
             lo
         }
     };
-    let any_in_bounds = first < len && max.is_none_or(|mx| at(first) <= mx);
+    let any_in_bounds = first < len && max.is_none_or(|mx| at(first).cmp(mx).is_le());
     if !any_in_bounds {
         (false, true)
     } else if let (Some(mn), Some(mx)) = (min, max)
-        && mn == mx
-        && at(first) == mn
+        && mn.cmp(mx).is_eq()
+        && at(first).cmp(mn).is_eq()
     {
         (true, false)
     } else {
         (true, true)
     }
-}
-
-#[inline(never)]
-fn eval_ord_non_null<T: Ord + Copy>(
-    pred: &OrdPred<T>,
-    min: Option<T>,
-    max: Option<T>,
-    can_order: bool,
-    can_eq: bool,
-) -> (bool, bool) {
-    let eq = |v: T| {
-        if !can_eq {
-            (true, true)
-        } else if min.is_some_and(|mn| v < mn) || max.is_some_and(|mx| v > mx) {
-            (false, true)
-        } else if min == Some(v) && max == Some(v) {
-            (true, false)
-        } else {
-            (true, true)
-        }
-    };
-    let in_set = |set: &[T]| {
-        if !can_eq {
-            return (true, true);
-        }
-        let first = min.map_or(0, |mn| set.partition_point(|v| *v < mn));
-        let any_in_bounds = set
-            .get(first)
-            .is_some_and(|v| max.is_none_or(|mx| *v <= mx));
-        if !any_in_bounds {
-            (false, true)
-        } else if let (Some(mn), Some(mx)) = (min, max)
-            && mn == mx
-            && set.binary_search(&mn).is_ok()
-        {
-            (true, false)
-        } else {
-            (true, true)
-        }
-    };
-    match pred {
-        OrdPred::Eq(v) => eq(*v),
-        OrdPred::NotEq(v) => negated(eq(*v)),
-        OrdPred::Range { lower, upper } => {
-            if !can_order {
-                return (true, true);
-            }
-            let excluded = lower.is_some_and(|lo| max.is_some_and(|mx| mx < lo))
-                || upper.is_some_and(|hi| min.is_some_and(|mn| mn > hi));
-            if excluded {
-                return (false, true);
-            }
-            let lo_matched = lower.is_none_or(|lo| min.is_some_and(|mn| mn >= lo));
-            let hi_matched = upper.is_none_or(|hi| max.is_some_and(|mx| mx <= hi));
-            if lo_matched && hi_matched {
-                (true, false)
-            } else {
-                (true, true)
-            }
-        }
-        OrdPred::In(set) => in_set(set),
-        OrdPred::NotIn(set) => negated(in_set(set)),
-    }
-}
-
-#[inline(never)]
-fn eval_f64_eq(
-    v: f64,
-    min: Option<f64>,
-    max: Option<f64>,
-    has_nans: bool,
-    all_nans: bool,
-    can_eq: bool,
-) -> (bool, bool) {
-    let (reg_pass, reg_fail) = if all_nans {
-        (false, false)
-    } else if !can_eq {
-        (true, true)
-    } else if min.is_some_and(|mn| v < mn) || max.is_some_and(|mx| v > mx) {
-        (false, true)
-    } else if min.is_some_and(|mn| mn == v) && max.is_some_and(|mx| mx == v) {
-        // Uses IEEE `==`, so `-0.0 == +0.0` holds even under IEEE_754_TOTAL_ORDER.
-        (true, false)
-    } else {
-        (true, true)
-    };
-    (reg_pass, has_nans || reg_fail)
-}
-
-#[inline(never)]
-fn eval_f64_range(
-    lower: Option<(f64, bool)>,
-    upper: Option<(f64, bool)>,
-    min: Option<f64>,
-    max: Option<f64>,
-    has_nans: bool,
-    all_nans: bool,
-    can_order: bool,
-) -> (bool, bool) {
-    let (reg_pass, reg_fail) = if all_nans {
-        (false, false)
-    } else if !can_order {
-        (true, true)
-    } else {
-        let lo_excluded = match (lower, max) {
-            (Some((lo, true)), Some(mx)) => mx < lo,
-            (Some((lo, false)), Some(mx)) => mx <= lo,
-            _ => false,
-        };
-        let hi_excluded = match (upper, min) {
-            (Some((hi, true)), Some(mn)) => mn > hi,
-            (Some((hi, false)), Some(mn)) => mn >= hi,
-            _ => false,
-        };
-        if lo_excluded || hi_excluded {
-            (false, true)
-        } else {
-            let lo_matched = match (lower, min) {
-                (None, _) => true,
-                (Some((lo, true)), Some(mn)) => mn >= lo,
-                (Some((lo, false)), Some(mn)) => mn > lo,
-                (Some(_), None) => false,
-            };
-            let hi_matched = match (upper, max) {
-                (None, _) => true,
-                (Some((hi, true)), Some(mx)) => mx <= hi,
-                (Some((hi, false)), Some(mx)) => mx < hi,
-                (Some(_), None) => false,
-            };
-            if lo_matched && hi_matched {
-                (true, false)
-            } else {
-                (true, true)
-            }
-        }
-    };
-    (reg_pass, has_nans || reg_fail)
-}
-
-#[inline(never)]
-fn eval_f64_in(
-    min: Option<f64>,
-    max: Option<f64>,
-    has_nans: bool,
-    all_nans: bool,
-    can_eq: bool,
-    len: usize,
-    at: &dyn Fn(usize) -> f64,
-) -> (bool, bool) {
-    let (reg_pass, reg_fail) = if all_nans {
-        (false, false)
-    } else if !can_eq {
-        (true, true)
-    } else {
-        let any_in_bounds = (0..len).any(|i| {
-            let v = at(i);
-            !min.is_some_and(|mn| v < mn) && !max.is_some_and(|mx| v > mx)
-        });
-        if !any_in_bounds {
-            (false, true)
-        } else if let (Some(mn), Some(mx)) = (min, max)
-            && mn == mx
-            && (0..len).any(|i| at(i) == mn)
-        {
-            (true, false)
-        } else {
-            (true, true)
-        }
-    };
-    (reg_pass, has_nans || reg_fail)
 }
 
 /// Returns the smallest byte slice strictly greater than every slice starting
@@ -668,111 +544,4 @@ pub(crate) fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut next = prefix[..=pos].to_vec();
     next[pos] += 1;
     Some(next)
-}
-
-fn eval_bytes_non_null(
-    pred: &BytesPred,
-    min: Option<&[u8]>,
-    max: Option<&[u8]>,
-    can_order: bool,
-    can_eq: bool,
-) -> (bool, bool) {
-    let eq = |v: &[u8]| {
-        if !can_eq {
-            (true, true)
-        } else if min.is_some_and(|mn| v < mn) || max.is_some_and(|mx| v > mx) {
-            (false, true)
-        } else if min == Some(v) && max == Some(v) {
-            (true, false)
-        } else {
-            (true, true)
-        }
-    };
-    let in_set = |set: &[Bytes]| {
-        if !can_eq {
-            return (true, true);
-        }
-        // `set` is sorted: its first value not below `min` is the one that
-        // can be within the bounds.
-        let first = min.map_or(0, |mn| set.partition_point(|v| v.as_ref() < mn));
-        let any_in_bounds = set
-            .get(first)
-            .is_some_and(|v| max.is_none_or(|mx| v.as_ref() <= mx));
-        if !any_in_bounds {
-            (false, true)
-        } else if let (Some(mn), Some(mx)) = (min, max)
-            && mn == mx
-            && set.binary_search_by(|b| b.as_ref().cmp(mn)).is_ok()
-        {
-            (true, false)
-        } else {
-            (true, true)
-        }
-    };
-    match pred {
-        BytesPred::Eq(v) => eq(v),
-        BytesPred::NotEq(v) => negated(eq(v)),
-        BytesPred::Range { lower, upper } => {
-            if !can_order {
-                return (true, true);
-            }
-            let lo_excluded = match (lower, max) {
-                (Some((lo, true)), Some(mx)) => mx < lo.as_ref(),
-                (Some((lo, false)), Some(mx)) => mx <= lo.as_ref(),
-                _ => false,
-            };
-            let hi_excluded = match (upper, min) {
-                (Some((hi, true)), Some(mn)) => mn > hi.as_ref(),
-                (Some((hi, false)), Some(mn)) => mn >= hi.as_ref(),
-                _ => false,
-            };
-            if lo_excluded || hi_excluded {
-                return (false, true);
-            }
-            let lo_matched = match (lower, min) {
-                (None, _) => true,
-                (Some((lo, true)), Some(mn)) => mn >= lo.as_ref(),
-                (Some((lo, false)), Some(mn)) => mn > lo.as_ref(),
-                (Some(_), None) => false,
-            };
-            let hi_matched = match (upper, max) {
-                (None, _) => true,
-                (Some((hi, true)), Some(mx)) => mx <= hi.as_ref(),
-                (Some((hi, false)), Some(mx)) => mx < hi.as_ref(),
-                (Some(_), None) => false,
-            };
-            if lo_matched && hi_matched {
-                (true, false)
-            } else {
-                (true, true)
-            }
-        }
-        BytesPred::In(set) => in_set(set),
-        BytesPred::NotIn(set) => negated(in_set(set)),
-        BytesPred::StartsWith(prefix) => {
-            if !can_order {
-                return (true, true);
-            }
-            let p = prefix.as_ref();
-            if max.is_some_and(|mx| mx < p) {
-                return (false, true);
-            }
-            if let Some(upper) = next_prefix(p)
-                && min.is_some_and(|mn| mn >= upper.as_slice())
-            {
-                return (false, true);
-            }
-            if let (Some(mn), Some(mx)) = (min, max)
-                && mn.starts_with(p)
-                && mx.starts_with(p)
-            {
-                return (true, false);
-            }
-            (true, true)
-        }
-        BytesPred::EndsWith(_)
-        | BytesPred::Contains(_)
-        | BytesPred::NotContains(_)
-        | BytesPred::Like(_) => (true, true),
-    }
 }

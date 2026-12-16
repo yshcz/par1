@@ -5,7 +5,7 @@
 //! strings reference a backing buffer registered once per batch in
 //! `Views::buffers`. On selective reads, [`Views`] chooses between two
 //! retention strategies per page (bounded by [`ViewRetentionBudget`] and
-//! [`MAX_BATCH_PINNED_WASTE_BYTES`]):
+//! [`MAX_BATCH_PINNED_WASTE_BYTES`](crate::value::extent::MAX_BATCH_PINNED_WASTE_BYTES)):
 //!
 //! - **Zero-copy pinning**: point views directly into the materialized
 //!   [`PageBuffer`] (or dictionary page) when survivor density is high enough
@@ -19,164 +19,263 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::buffer::{BufPool, IrBuf, MutRawBuf};
-use par1_ir::{BinaryViews, IrColumn, RawBuf, Utf8Views, Validity};
+use par1_ir::{BinaryViews, IrColumn, Utf8Views, Validity};
 use par1_kernel::dict::gather::{
     ViewDictionary, decode_dict_views, decode_dict_views_spaced, select_dict_views_dense_counted,
 };
-use par1_kernel::plain::decode_bytes::{check_truncated_plain_utf8, decode_views_long, view_of};
+use par1_kernel::plain::decode_bytes::{
+    Taken, check_truncated_plain_utf8, decode_views_long, each, view_of,
+};
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_in_place;
 use par1_kernel::utf8::{validate_masked_u32, validate_run};
 
-use super::plain_source::SliceSource;
+use super::buffer_table::{PooledArena, Retention, ViewBufferTable, packed_overflow};
+use super::plain_source::{FrameEof, plain_eof_error, try_read_frame};
 use super::select::{
-    select_delta_bytes, select_plain_bytes_from, select_plain_views_direct_pack_from,
-    select_plain_views_zero_copy_from,
+    select_delta_values, select_plain_bytes_values, select_plain_views_direct_pack_values,
+    select_plain_views_zero_copy_values,
 };
-use super::utf8_run::{INLINE_HIGH_MASK, StagedUtf8, invalid_utf8};
+use super::utf8_run::{
+    INLINE_HIGH_MASK, StagedUtf8, inline_replaced, invalid_utf8, replaced_len,
+    utf8_replace_overflow, write_replaced,
+};
 use super::{
-    KEPT_ROOM, MAX_BUILT_BYTES, any_long, fit, page_supply, rows_taken, skip_values, takes_one,
+    MAX_BUILT_BYTES, Utf8Policy, ValueSnapshot, any_long, each_value, fit, page_supply, rows_taken,
+    skip_values, takes_one,
 };
-use crate::page::{PageBuffer, PagePool, pooled_bytes};
+use crate::page::{PageBuffer, PagePool};
+use crate::selection::MaskSlice;
 use crate::value::dict_filter::{DictLookup, DictSelectCtl, filter_select_dict_rows};
-use crate::value::{
-    BufMode, ByteValues, DecodeCtl, DictCtl, DictEmit, Indices, Lossy, MaskedStep, PageCtl,
-    SelectCtl, Slots, ValueDecoder, ValueMask, Values, indices, reserve, rest, select_dict_runs,
+use crate::value::extent::{
+    MAX_VIEW_OFFSET, PageExtent, checked_view_offset, choose_nested_buf_mode, decide_buf_mode,
+    estimate_pinned_bytes,
 };
-
-/// Maximum cumulative unselected bytes a single column may pin across
-/// `ZeroCopy` page buffers within one selective batch (`4 MiB`).
-pub(crate) const MAX_BATCH_PINNED_WASTE_BYTES: usize = 4 << 20;
+use crate::value::{
+    BufMode, ByteValues, DecodeCtl, DictCtl, DictEmit, Indices, Lossy, MaskedStep, PageCtl, Slots,
+    ValueDecoder, ValueMask, Values, check_nulls_len, default_dictionary_column,
+    finish_masked_slots, indices, reserve, rest, select_dict_dense_runs, skip_empty_masked,
+};
 
 /// Per-column-per-batch zero-copy retention counters used by
-/// `decide_view_buf_mode` to bound cumulative pinned waste bytes.
+/// [`decide_buf_mode`](crate::value::extent::decide_buf_mode) to bound
+/// cumulative pinned waste bytes.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ViewRetentionBudget {
     pub(crate) pinned_live_bytes: usize,
     pub(crate) pinned_waste_bytes: usize,
 }
 
-/// Byte arrays as views (`Utf8View` with `utf8`, `BinaryView`): values of
-/// more than 12 bytes point into the page buffers, and into the dictionary
-/// page. The array keeps a buffer only if a value points into it.
+#[derive(Debug, Clone, Copy, Default)]
+struct ViewRetention {
+    budget: ViewRetentionBudget,
+    /// Most recently pinned/shared materialized page id, retained across
+    /// `finish_ir` so later batches from the same page incur zero extra waste.
+    shared_page: Option<u64>,
+}
+
+/// Byte arrays as views (`Utf8View` / `BinaryView`) under [`Utf8Policy`]:
+/// values of more than 12 bytes point into the page buffers, and into the
+/// dictionary page. The array keeps a buffer only if a value points into it.
 pub(crate) struct Views {
     pub(super) views: Vec<u128>,
-    pub(super) buffers: Vec<IrBuf<u8>>,
-    /// Parallel to `buffers` when non-empty: buffers already approved for
-    /// zero-copy or direct-pack retention that `compact_sparse_buffers` skips.
-    pub(super) keep_buffers: Vec<bool>,
-    /// The page whose buffer is in `buffers`, and its index.
-    pub(super) page: Option<(u64, u32)>,
-    /// The index of the first dictionary buffer in `buffers`, once added, and
-    /// how many buffers that dictionary added.
-    pub(super) dict_shift: Option<u32>,
-    pub(super) dict_buf_count: usize,
-    /// The values of more than 12 bytes of `DELTA_BYTE_ARRAY` pages, which
-    /// are built rather than in a page, and the index in `buffers` that
-    /// their views name, whose buffer is a placeholder until the batch is
-    /// finished.
-    pub(super) built: Vec<u8>,
-    pub(super) built_index: Option<u32>,
+    pub(super) buffers: ViewBufferTable,
+    /// The values of more than 12 bytes of `DELTA_BYTE_ARRAY` (or lossily
+    /// replaced) pages, sealed into their open `Built` slot in `buffers` when
+    /// the batch finishes or compacts.
+    built: Vec<u8>,
     /// Direct-packed long (`> 12B`) string arena for sparse selective scans,
-    /// moved into `buffers[packed_index]` when the batch finishes (or on `u32` wrap).
-    packed: Vec<u8>,
-    packed_index: Option<u32>,
+    /// sealed into its open `Packed` slot in `buffers` when the batch finishes
+    /// or rolls over at `MAX_VIEW_OFFSET`.
+    packed: PooledArena,
     /// The most bytes of `built` in a batch.
-    pub(super) max_built: usize,
-    utf8: bool,
+    max_built: usize,
+    utf8: Utf8Policy,
     /// The reader's page pool, which the buffers that compaction copies
     /// surviving values into are taken from and returned to.
     pub(super) pool: Option<Arc<PagePool>>,
-    /// Per-batch zero-copy retention accounting reset at `finish_ir`.
-    retention: ViewRetentionBudget,
-    pooled: bool,
-    pool_max_slot_bytes: usize,
+    /// Per-column zero-copy retention accounting (batch waste counters reset
+    /// at `finish_ir`; `shared_page` survives across batches of one page).
+    retention: ViewRetention,
+    views_pooled: bool,
 }
 
 impl Views {
-    pub(crate) fn new(utf8: bool) -> Self {
+    pub(crate) fn new(utf8: Utf8Policy) -> Self {
         Self::with_max_built(utf8, MAX_BUILT_BYTES)
     }
 
     /// The family whose batches hold at most `max_built` bytes of built
     /// values (and at least one value).
-    pub(crate) fn with_max_built(utf8: bool, max_built: usize) -> Self {
+    pub(crate) fn with_max_built(utf8: Utf8Policy, max_built: usize) -> Self {
         Self {
             views: Vec::new(),
-            buffers: Vec::new(),
-            keep_buffers: Vec::new(),
-            page: None,
-            dict_shift: None,
-            dict_buf_count: 0,
+            buffers: ViewBufferTable::default(),
             built: Vec::new(),
-            built_index: None,
-            packed: Vec::new(),
-            packed_index: None,
+            packed: PooledArena::default(),
             max_built,
             utf8,
             pool: None,
-            retention: ViewRetentionBudget::default(),
-            pooled: false,
-            pool_max_slot_bytes: 0,
+            retention: ViewRetention::default(),
+            views_pooled: false,
         }
     }
 
-    /// Snapshot of cumulative zero-copy live and waste bytes pinned by this
-    /// column in the current batch.
     #[inline]
     pub(crate) fn retention_budget(&self) -> ViewRetentionBudget {
-        self.retention
+        self.retention.budget
     }
 
-    /// Records additional estimated `(live_bytes, waste_bytes)` pinned by a
-    /// `ZeroCopy` page or slab slice in the current batch.
     #[inline]
-    pub(crate) fn record_pinned_bytes(&mut self, live_bytes: usize, waste_bytes: usize) {
-        self.retention.pinned_live_bytes =
-            self.retention.pinned_live_bytes.saturating_add(live_bytes);
-        self.retention.pinned_waste_bytes = self
-            .retention
-            .pinned_waste_bytes
-            .saturating_add(waste_bytes);
+    pub(crate) fn mark_page_shared(&mut self, page_id: u64) {
+        self.retention.shared_page = Some(page_id);
+    }
+
+    #[inline]
+    pub(crate) fn page_buf_mode(
+        &self,
+        page_id: Option<u64>,
+        compact_views: bool,
+        selected: usize,
+        consumed: usize,
+        total_rows: usize,
+        page_bytes: usize,
+    ) -> BufMode {
+        let shared = page_id.is_some_and(|id| self.retention.shared_page == Some(id));
+        decide_buf_mode(
+            compact_views,
+            selected,
+            consumed,
+            total_rows,
+            shared,
+            page_bytes,
+            self.retention.budget,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn extent_buf_mode(
+        &self,
+        demand: &PageExtent<'_>,
+        page_id: Option<u64>,
+        compact_views: bool,
+        total_rows: usize,
+        page_bytes: usize,
+    ) -> BufMode {
+        let shared = page_id.is_some_and(|id| self.retention.shared_page == Some(id));
+        demand.buf_mode(
+            compact_views,
+            total_rows,
+            shared,
+            page_bytes,
+            self.retention.budget,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn acquire_extent_buf_mode(
+        &mut self,
+        demand: &PageExtent<'_>,
+        page_id: u64,
+        total_rows: usize,
+        page_bytes: usize,
+    ) -> BufMode {
+        let mode = self.extent_buf_mode(demand, Some(page_id), true, total_rows, page_bytes);
+        if mode == BufMode::Pin {
+            let selected = demand.selected_count().unwrap_or(demand.len);
+            self.record_page_pin(page_id, page_bytes, selected, total_rows);
+        }
+        mode
+    }
+
+    #[inline]
+    pub(crate) fn record_page_pin(
+        &mut self,
+        page_id: u64,
+        page_bytes: usize,
+        kept_rows: usize,
+        total_rows: usize,
+    ) {
+        let was_shared = self.retention.shared_page.replace(page_id) == Some(page_id);
+        let (live, waste) = estimate_pinned_bytes(page_bytes, kept_rows, total_rows, was_shared);
+        let b = &mut self.retention.budget;
+        b.pinned_live_bytes = b.pinned_live_bytes.saturating_add(live);
+        b.pinned_waste_bytes = b.pinned_waste_bytes.saturating_add(waste);
+    }
+
+    #[inline]
+    pub(crate) fn try_keep_not_empty_page(
+        &mut self,
+        page_id: u64,
+        should_keep: impl FnOnce(bool) -> bool,
+    ) {
+        if should_keep(self.retention.shared_page == Some(page_id))
+            && self.buffers.mark_page_kept(page_id)
+        {
+            self.retention.shared_page = Some(page_id);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_keep_filtered_page(
+        &mut self,
+        page_id: u64,
+        passed: usize,
+        consumed: usize,
+        total_rows: usize,
+        page_bytes: usize,
+    ) {
+        let mode = self.page_buf_mode(
+            Some(page_id),
+            true,
+            passed,
+            consumed,
+            total_rows,
+            page_bytes,
+        );
+        if mode == BufMode::Pin && self.buffers.mark_page_kept(page_id) {
+            self.record_page_pin(page_id, page_bytes, passed, total_rows);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn choose_unbudgeted_buf_mode(
+        shared_page: &mut Option<u64>,
+        page_id: u64,
+        compact_views: bool,
+        want: usize,
+        total_rows: usize,
+        page_bytes: usize,
+    ) -> BufMode {
+        let was_shared = *shared_page == Some(page_id);
+        let mode = decide_buf_mode(
+            compact_views,
+            want,
+            want,
+            total_rows,
+            was_shared,
+            page_bytes,
+            ViewRetentionBudget::default(),
+        );
+        if !compact_views || mode == BufMode::Pin {
+            *shared_page = Some(page_id);
+        }
+        mode
+    }
+
+    #[inline]
+    pub(crate) fn nested_buf_mode(
+        compact_views: bool,
+        selected_rows: usize,
+        window_rows: usize,
+    ) -> BufMode {
+        choose_nested_buf_mode(compact_views, selected_rows, window_rows)
     }
 
     /// The family whose compaction buffers come from, and return to, `pool`.
     pub(crate) fn with_page_pool(mut self, pool: Option<Arc<PagePool>>) -> Self {
         self.pool = pool;
         self
-    }
-
-    fn next_buffer(&self) -> Result<u32> {
-        i32::try_from(self.buffers.len())
-            .map(|idx| idx as u32)
-            .map_err(|_| ParquetError::general("too many view buffers"))
-    }
-
-    #[inline]
-    pub(super) fn is_kept(&self, index: usize) -> bool {
-        self.keep_buffers.get(index).copied().unwrap_or(false)
-    }
-
-    fn mark_kept(&mut self, index: u32) {
-        let i = index as usize;
-        if self.keep_buffers.len() <= i {
-            self.keep_buffers.resize(i + 1, false);
-        }
-        self.keep_buffers[i] = true;
-    }
-
-    fn push_buffer(&mut self, storage: IrBuf<u8>, keep: bool) -> Result<u32> {
-        let idx = self.next_buffer()?;
-        if keep {
-            if self.keep_buffers.len() < self.buffers.len() {
-                self.keep_buffers.resize(self.buffers.len(), false);
-            }
-            self.keep_buffers.push(true);
-        } else if !self.keep_buffers.is_empty() {
-            self.keep_buffers.resize(self.buffers.len() + 1, false);
-        }
-        self.buffers.push(storage);
-        Ok(idx)
     }
 
     /// Appends the views that `decode` makes of values of `page`, to which
@@ -188,120 +287,105 @@ impl Views {
         page: &PageCtl<'_>,
         decode: impl FnOnce(&mut Vec<u128>, u32) -> Result<Option<bool>>,
     ) -> Result<()> {
-        let keep = page.buf_mode == BufMode::Pin;
-        let (index, registered) = match self.page {
-            Some((id, index)) if id == page.id => (index, true),
-            _ => (self.next_buffer()?, false),
-        };
+        let retention = Retention::from_keep(page.buf_mode == BufMode::Pin);
+        let (index, registered) = self.buffers.page_slot(page.id)?;
         let start = self.views.len();
         let long = decode(&mut self.views, index)?;
         if !registered && long.unwrap_or_else(|| any_long(&self.views[start..])) {
-            let pushed = self.push_buffer(page.buffer.bytes().into(), keep)?;
+            let pushed =
+                self.buffers
+                    .register_page(page.id, page.buffer.bytes().into(), retention)?;
             debug_assert_eq!(pushed, index);
-            self.page = Some((page.id, index));
-        } else if registered && keep {
-            self.mark_kept(index);
+        } else if registered && retention == Retention::Keep {
+            self.buffers.mark_kept(index);
         }
         Ok(())
     }
 
-    /// Whether this view decoder validates UTF-8.
+    /// Whether this view decoder carries UTF-8 guarantees.
     #[inline]
     pub(super) fn is_utf8(&self) -> bool {
-        self.utf8
+        self.utf8.is_utf8()
     }
 
-    /// Marks the currently registered page buffer for `page_id` as kept so
-    /// `compact_sparse_buffers` skips scanning and copying it at batch finish.
-    /// Returns `true` if `page_id` is registered in this batch's buffers.
-    pub(crate) fn mark_page_kept(&mut self, page_id: u64) -> bool {
-        if let Some((id, index)) = self.page
-            && id == page_id
-        {
-            self.mark_kept(index);
-            true
-        } else {
-            false
-        }
+    /// Seals `self.built` into its open slot in `self.buffers`, if open.
+    pub(super) fn seal_built(&mut self) {
+        let built = &mut self.built;
+        self.buffers
+            .seal_built(|| IrBuf::from_vec(fit(std::mem::take(built))));
     }
 
-    /// The index in `buffers` of the values built in `built`, which the
-    /// batch gets the first time.
-    pub(super) fn built_buffer(&mut self) -> Result<u32> {
-        if let Some(index) = self.built_index {
-            return Ok(index);
+    /// Reserves one view slot and appends `view`.
+    #[inline]
+    pub(super) fn push_view(&mut self, view: u128) -> Result<()> {
+        reserve(&mut self.views, 1)?;
+        self.views.push(view);
+        Ok(())
+    }
+
+    /// Appends a long (`> 12B`) view pointing to `section_offset` inside
+    /// `page.buffer`, enforcing [`MAX_VIEW_OFFSET`] and registering the page
+    /// slot via [`ViewBufferTable`].
+    pub(super) fn push_page_view(
+        &mut self,
+        page: &PageCtl<'_>,
+        section_offset: usize,
+        slice: &[u8],
+        on_overflow: impl FnOnce(usize) -> ParquetError,
+    ) -> Result<()> {
+        let offset = page
+            .values_start
+            .checked_add(section_offset)
+            .and_then(|o| checked_view_offset(o, slice.len()))
+            .ok_or_else(|| on_overflow(slice.len()))?;
+        reserve(&mut self.views, 1)?;
+        let buf_idx = self.ensure_page_buffer(page)?;
+        self.views.push(view_of(slice, buf_idx, offset));
+        Ok(())
+    }
+
+    /// Writes a `len`-byte payload into `self.built` when it fits within
+    /// `max_built` bytes and appends its view descriptor; returns `Ok(false)`
+    /// without mutating state when `max_built` would be exceeded.
+    pub(super) fn push_built_with(
+        &mut self,
+        len: usize,
+        max_built: usize,
+        write: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+        on_overflow: impl FnOnce(usize) -> ParquetError,
+    ) -> Result<bool> {
+        let start = self.built.len();
+        if len > max_built.saturating_sub(start) {
+            return Ok(false);
         }
-        let index = self.push_buffer(IrBuf::from_vec(Vec::new()), false)?;
-        self.built_index = Some(index);
-        Ok(index)
+        let offset = ViewBufferTable::checked_range(start, len).ok_or_else(|| on_overflow(len))?;
+        let _ = self.buffers.built_or_next_index()?;
+        reserve(&mut self.views, 1)?;
+        write(&mut self.built)?;
+        let buf_idx = self.buffers.open_built()?;
+        self.views
+            .push(view_of(&self.built[start..], buf_idx, offset));
+        Ok(true)
     }
 
     /// Ensures `self.packed` has a kept buffer slot in `self.buffers` and room
     /// for `need` additional bytes, acquiring a pooled arena on first use when
     /// the estimated or requested size is at least 4 KiB.
     pub(super) fn ensure_packed_room(&mut self, need: usize, est: usize) -> Result<u32> {
-        if u32::try_from(need).is_err() {
-            return Err(ParquetError::general_fmt(format_args!(
-                "packed view value of {need} bytes overflows u32"
-            )));
-        }
-        if self.packed_index.is_some() && self.packed.len().saturating_add(need) > u32::MAX as usize
-        {
-            self.seal_packed();
-        }
-        if let Some(idx) = self.packed_index {
-            reserve(&mut self.packed, need)?;
-            return Ok(idx);
-        }
-        let target = need.max(est).min(u32::MAX as usize);
-        if self.packed.capacity() == 0
-            && target >= 4096
-            && let Some(pool) = self.pool.as_ref()
-            && let Some(mut vec) = pool.acquire_within(target, target.saturating_mul(4) / 3)
-        {
-            vec.clear();
-            self.packed = vec;
-        } else {
-            let room = if target >= 4096 && self.pool.is_some() {
-                target.saturating_add(target / 8).min(u32::MAX as usize)
-            } else {
-                target
-            };
-            reserve(&mut self.packed, room)?;
-        }
-        let idx = self.push_buffer(IrBuf::from_vec(Vec::new()), true)?;
-        self.packed_index = Some(idx);
-        Ok(idx)
+        self.packed
+            .ensure_room(&mut self.buffers, self.pool.as_ref(), need, est)
     }
 
     /// Copies a `> 12B` value into the batch's direct-pack arena and returns
     /// its final 16-byte view (inline without touching the arena for `<= 12B`).
     #[inline]
     pub(super) fn pack_direct_view(&mut self, slice: &[u8], est: usize) -> Result<u128> {
-        let len = slice.len();
-        if len <= 12 {
+        if slice.len() <= 12 {
             return Ok(view_of(slice, 0, 0));
         }
-        if u32::try_from(len).is_err() {
-            return Err(ParquetError::general_fmt(format_args!(
-                "packed view value of {len} bytes overflows u32"
-            )));
-        }
-        let buf_idx = self.ensure_packed_room(len, est)?;
-        let start = self.packed.len();
-        let offset = u32::try_from(start)
-            .ok()
-            .filter(|_| {
-                start
-                    .checked_add(len)
-                    .is_some_and(|e| u32::try_from(e).is_ok())
-            })
-            .ok_or_else(|| {
-                ParquetError::general_fmt(format_args!(
-                    "packed view value of {len} bytes overflows u32"
-                ))
-            })?;
-        self.packed.extend_from_slice(slice);
+        let (buf_idx, offset) =
+            self.packed
+                .append(&mut self.buffers, self.pool.as_ref(), slice, est)?;
         Ok(view_of(slice, buf_idx, offset))
     }
 
@@ -336,18 +420,10 @@ impl Views {
         &mut self.views
     }
 
-    /// Appends `n` zero (null) view slots.
-    #[inline]
-    pub(super) fn nulls_raw(&mut self, n: usize) -> Result<()> {
-        reserve(&mut self.views, n)?;
-        self.views.resize(self.views.len() + n, 0);
-        Ok(())
-    }
-
     /// Gathers `keys` (valid indices for `slots` output slots) from a cached
     /// [`ViewDictionary`] into `self.views`, spreading nulls in place when
     /// `slots_validity` is provided.
-    pub(super) fn gather_from_view_dict(
+    fn gather_from_view_dict(
         &mut self,
         dict: &ViewDictionary,
         keys: &[u32],
@@ -355,7 +431,7 @@ impl Views {
         slots_validity: Option<&[u8]>,
     ) -> Result<()> {
         if keys.is_empty() {
-            return self.nulls_raw(slots);
+            return self.push_null_views(slots);
         }
         let shift = self.dict_buffers(dict, false)?;
         let shift_hi = u128::from(shift) << 64;
@@ -387,27 +463,9 @@ impl Views {
     /// its final view.
     #[inline]
     fn push_packed_long(&mut self, slice: &[u8], est: usize) -> Result<()> {
-        let len = slice.len();
-        if u32::try_from(len).is_err() {
-            return Err(ParquetError::general_fmt(format_args!(
-                "packed view value of {len} bytes overflows u32"
-            )));
-        }
-        let buf_idx = self.ensure_packed_room(len, est)?;
-        let start = self.packed.len();
-        let offset = u32::try_from(start)
-            .ok()
-            .filter(|_| {
-                start
-                    .checked_add(len)
-                    .is_some_and(|e| u32::try_from(e).is_ok())
-            })
-            .ok_or_else(|| {
-                ParquetError::general_fmt(format_args!(
-                    "packed view value of {len} bytes overflows u32"
-                ))
-            })?;
-        self.packed.extend_from_slice(slice);
+        let (buf_idx, offset) =
+            self.packed
+                .append(&mut self.buffers, self.pool.as_ref(), slice, est)?;
         self.views.push(view_of(slice, buf_idx, offset));
         Ok(())
     }
@@ -444,7 +502,7 @@ impl Views {
     pub(super) fn flush_packed_utf8(&self, mark: &mut usize) -> Result<()> {
         let end = self.packed.len();
         if end > *mark {
-            let ok = validate_run(&self.packed[*mark..end]);
+            let ok = validate_run(&self.packed.as_slice()[*mark..end]);
             *mark = end;
             if !ok {
                 return Err(invalid_utf8());
@@ -481,14 +539,15 @@ impl Views {
         let need_nul = need_utf8 && slice[len - 1] >= 0x80;
         let alloc_len = len + usize::from(need_nul);
         let start = self.packed.len();
-        if let Some(buf_idx) = self.packed_index
+        if let Some(buf_idx) = self.buffers.packed_index()
             && self.packed.capacity() - start >= alloc_len
             && self.views.len() < self.views.capacity()
-            && u32::try_from(start.saturating_add(alloc_len)).is_ok()
+            && start.saturating_add(alloc_len) <= MAX_VIEW_OFFSET
         {
             // SAFETY: `self.packed` has at least `alloc_len` bytes of spare
-            // capacity, `slice` does not alias `self.packed`, and `self.views`
-            // has spare capacity for at least one `u128`.
+            // capacity, `slice` does not alias `self.packed`, `self.views` has
+            // spare capacity for at least one `u128`, and
+            // `start + alloc_len <= MAX_VIEW_OFFSET`.
             unsafe {
                 let dst = self.packed.as_mut_ptr().add(start);
                 std::ptr::copy_nonoverlapping(slice.as_ptr(), dst, len);
@@ -528,41 +587,25 @@ impl Views {
         }
         let need_nul = need_utf8 && slice.last().is_some_and(|&b| b >= 0x80);
         let alloc_len = slice.len().checked_add(usize::from(need_nul));
-        let will_roll = alloc_len.is_none_or(|n| {
-            self.packed_index.is_some() && self.packed.len().saturating_add(n) > u32::MAX as usize
-        });
+        let will_roll = alloc_len.is_none_or(|n| self.packed.would_overflow(&self.buffers, n));
         if will_roll {
             staged_inline.flush()?;
             self.flush_packed_utf8(packed_mark)?;
-            if self.packed_index.is_some() {
+            if self.buffers.packed_index().is_some() {
                 self.seal_packed();
                 *packed_mark = 0;
             }
         }
-        let Some(alloc_len) = alloc_len.filter(|&n| u32::try_from(n).is_ok()) else {
+        let Some(alloc_len) = alloc_len.filter(|&n| n <= MAX_VIEW_OFFSET) else {
             if need_utf8 && !validate_run(slice) {
                 return Err(invalid_utf8());
             }
-            return Err(ParquetError::general_fmt(format_args!(
-                "packed view value of {} bytes overflows u32",
-                slice.len()
-            )));
+            return Err(packed_overflow(slice.len()));
         };
         let buf_idx = self.ensure_packed_room(alloc_len, est)?;
         let start = self.packed.len();
-        let offset = u32::try_from(start)
-            .ok()
-            .filter(|_| {
-                start
-                    .checked_add(slice.len())
-                    .is_some_and(|e| u32::try_from(e).is_ok())
-            })
-            .ok_or_else(|| {
-                ParquetError::general_fmt(format_args!(
-                    "packed view value of {} bytes overflows u32",
-                    slice.len()
-                ))
-            })?;
+        let offset = ViewBufferTable::checked_range(start, slice.len())
+            .ok_or_else(|| packed_overflow(slice.len()))?;
         let was_clean = !need_utf8 && *packed_mark == start;
         self.packed.extend_from_slice(slice);
         if need_nul {
@@ -617,48 +660,11 @@ impl Views {
         Ok(DictEmit::Continue)
     }
 
-    /// Seals the current `self.packed` arena into its reserved slot in
+    /// Seals the current `self.packed` arena into its open slot in
     /// `self.buffers`, shrinking oversized allocations and returning warm
     /// oversized buffers to `self.pool` immediately.
     pub(super) fn seal_packed(&mut self) {
-        let Some(index) = self.packed_index.take() else {
-            return;
-        };
-        let mut packed = std::mem::take(&mut self.packed);
-        if self.pooled && packed.capacity() <= self.pool_max_slot_bytes {
-            if let Some(slot) = self.buffers.get_mut(index as usize) {
-                *slot = IrBuf::from_vec(packed);
-            }
-            return;
-        }
-        let len = packed.len();
-        let cap = packed.capacity();
-        if cap.saturating_sub(len) > len.saturating_add(KEPT_ROOM) {
-            let max_cap = len.saturating_add(KEPT_ROOM);
-            let mut exact = self
-                .pool
-                .as_ref()
-                .and_then(|pool| pool.acquire_within(len, max_cap))
-                .unwrap_or_else(|| Vec::with_capacity(len));
-            exact.clear();
-            exact.extend_from_slice(&packed);
-            if let Some(pool) = self.pool.as_ref()
-                && cap >= 4096
-            {
-                pool.release(packed);
-            }
-            packed = exact;
-        }
-        let storage = if let Some(pool) = self.pool.as_ref()
-            && packed.capacity() >= 4096
-        {
-            pooled_bytes(packed, pool).into()
-        } else {
-            IrBuf::from_vec(packed)
-        };
-        if let Some(slot) = self.buffers.get_mut(index as usize) {
-            *slot = storage;
-        }
+        self.packed.seal(&mut self.buffers, self.pool.as_ref());
     }
 
     /// Decodes `n` consecutive PLAIN values starting at `*pos` of `data` in
@@ -689,7 +695,7 @@ impl Views {
     ) -> Result<usize> {
         const CHUNK: usize = 256;
         if n > input.len() / 4 {
-            if self.utf8 {
+            if self.utf8.is_utf8() {
                 check_truncated_plain_utf8(input, n).map_err(|_| invalid_utf8())?;
             }
             return Err(ParquetError::eof_fmt(format_args!(
@@ -698,7 +704,7 @@ impl Views {
             )));
         }
         reserve(&mut self.views, n)?;
-        let utf8 = self.utf8;
+        let utf8 = self.utf8.is_utf8();
         let mut cur = 0usize;
         let mut left = n;
         let mut spans = [(0usize, 0usize); CHUNK];
@@ -711,39 +717,33 @@ impl Views {
             let mut chunk_long_bytes = 0usize;
             for span in &mut spans[..k] {
                 let p = cur;
-                let Some(hdr) = input.get(p..p + 4) else {
+                let Some(frame) = try_read_frame(input, p) else {
                     if utf8 && !validate_masked_u32(&input[run..p], &masked_prefixes[..nm]) {
                         return Err(invalid_utf8());
                     }
-                    return Err(ParquetError::eof(
-                        "PLAIN byte array truncated in length prefix",
-                    ));
+                    let kind = if p.checked_add(4).is_none_or(|s| s > input.len()) {
+                        FrameEof::Prefix
+                    } else {
+                        FrameEof::Value
+                    };
+                    return Err(plain_eof_error(kind));
                 };
-                let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                let start = p + 4;
-                let Some(end) = start.checked_add(len).filter(|&e| e <= input.len()) else {
-                    if utf8 && !validate_masked_u32(&input[run..p], &masked_prefixes[..nm]) {
-                        return Err(invalid_utf8());
-                    }
-                    return Err(ParquetError::eof(
-                        "PLAIN byte array value extends past end of page",
-                    ));
-                };
-                *span = (start, len);
+                let len = frame.len as usize;
+                *span = (frame.start, len);
                 if len > 12 {
                     chunk_long_bytes = chunk_long_bytes.saturating_add(len);
                 }
                 if utf8 {
                     masked_prefixes[nm] = p - run;
-                    nm += usize::from((len as u32) & 0x8080_8080 != 0);
+                    nm += usize::from(frame.len & 0x8080_8080 != 0);
                 }
-                cur = end;
+                cur = frame.end;
             }
             if utf8 && !validate_masked_u32(&input[run..cur], &masked_prefixes[..nm]) {
                 return Err(invalid_utf8());
             }
             if chunk_long_bytes > 0
-                && u32::try_from(self.packed.len().saturating_add(chunk_long_bytes)).is_ok()
+                && self.packed.len().saturating_add(chunk_long_bytes) <= MAX_VIEW_OFFSET
             {
                 let buf_idx = self.ensure_packed_room(chunk_long_bytes, est)?;
                 let mut dst_len = self.packed.len();
@@ -752,7 +752,8 @@ impl Views {
                 debug_assert!(self.views.capacity() - vlen >= k);
                 // SAFETY: `ensure_packed_room` reserved `chunk_long_bytes` in
                 // `self.packed`, `reserve(&mut self.views, n)` reserved `k`
-                // slots in `self.views`, and `dst_len + chunk_long_bytes <= u32::MAX`.
+                // slots in `self.views`, and
+                // `dst_len + chunk_long_bytes <= MAX_VIEW_OFFSET`.
                 unsafe {
                     let pbase = self.packed.as_mut_ptr();
                     let vbase = self.views.as_mut_ptr();
@@ -804,45 +805,335 @@ impl Views {
     /// marks the dictionary's backing buffers so `compact_sparse_buffers`
     /// keeps them zero-copy instead of copying surviving strings per batch.
     fn dict_buffers(&mut self, dict: &ViewDictionary, keep: bool) -> Result<u32> {
-        if let Some(shift) = self.dict_shift {
-            if keep {
-                for i in 0..self.dict_buf_count {
-                    self.mark_kept(shift + i as u32);
+        self.buffers
+            .ensure_dict(dict.buffers(), Retention::from_keep(keep))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dictionary_replace(page: &PageBuffer, n: usize) -> Result<ViewDictionary> {
+        // Buffer 0 holds repaired values; buffer 1 is the source page if referenced.
+        let (mut views, mut repaired, mut in_page) = (Vec::new(), Vec::new(), false);
+        let Taken { values: taken, .. } = each(page.as_slice(), n, |at, v| {
+            reserve(&mut views, 1)?;
+            let view = if std::str::from_utf8(v).is_ok() {
+                if v.len() <= 12 {
+                    view_of(v, 0, 0)
+                } else {
+                    in_page = true;
+                    let offset = checked_view_offset(at, v.len())
+                        .ok_or_else(|| utf8_replace_overflow(v.len(), "offsets of views"))?;
+                    view_of(v, 1, offset)
                 }
-            }
-            return Ok(shift);
+            } else {
+                let len = replaced_len(v);
+                if len <= 12 {
+                    inline_replaced(v)
+                } else {
+                    let start = repaired.len();
+                    let offset = checked_view_offset(start, len)
+                        .ok_or_else(|| utf8_replace_overflow(len, "offsets of views"))?;
+                    write_replaced(v, len, &mut repaired)?;
+                    view_of(&repaired[start..], 0, offset)
+                }
+            };
+            views.push(view);
+            Ok(true)
+        })?;
+        debug_assert_eq!(taken, n);
+        let mut buffers = vec![IrBuf::from(bytes::Bytes::from(repaired))];
+        if in_page {
+            buffers.push(IrBuf::from(page.bytes()));
         }
-        let shift = self.next_buffer()?;
-        let dict_bufs = dict.buffers();
-        for buf in dict_bufs {
-            self.push_buffer(buf.clone(), keep)?;
-        }
-        self.dict_shift = Some(shift);
-        self.dict_buf_count = dict_bufs.len();
-        Ok(shift)
+        ViewDictionary::try_new(views, buffers)
     }
 
     /// The dictionary of the `n` PLAIN values of `page`, which keeps the
     /// page only if a value points into it.
-    pub(super) fn dictionary(&self, page: &PageBuffer, n: usize) -> Result<ViewDictionary> {
-        ViewDictionary::from_plain_buffer(IrBuf::from(page.bytes()), n, self.utf8)
+    fn dictionary(&self, page: &PageBuffer, n: usize) -> Result<ViewDictionary> {
+        match ViewDictionary::from_plain_buffer(IrBuf::from(page.bytes()), n, self.utf8.is_utf8()) {
+            Ok(dict) => Ok(dict),
+            Err(_) if self.utf8.is_replace() => Self::dictionary_replace(page, n),
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cold]
+    fn push_replaced_view(
+        &mut self,
+        page: &PageCtl<'_>,
+        at: Option<usize>,
+        slice: &[u8],
+        max_built: usize,
+    ) -> Result<bool> {
+        let valid = std::str::from_utf8(slice).is_ok();
+        if valid && slice.len() <= 12 {
+            self.push_view(view_of(slice, 0, 0))?;
+            return Ok(true);
+        }
+        if valid && let Some(at) = at {
+            self.push_page_view(page, at, slice, |len| {
+                utf8_replace_overflow(len, "offsets of views")
+            })?;
+            return Ok(true);
+        }
+        let len = if valid {
+            slice.len()
+        } else {
+            replaced_len(slice)
+        };
+        if !valid && len <= 12 {
+            self.push_view(inline_replaced(slice))?;
+            return Ok(true);
+        }
+        self.push_built_with(
+            len,
+            max_built,
+            |built| {
+                if valid {
+                    reserve(built, len)?;
+                    built.extend_from_slice(slice);
+                    Ok(())
+                } else {
+                    write_replaced(slice, len, built)
+                }
+            },
+            |n| utf8_replace_overflow(n, "offsets of views"),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn replace_dense(
+        &mut self,
+        values: &mut Values<'_, Indices<'_, ViewDictionary>, ByteValues<'_>>,
+        page: &PageCtl<'_>,
+        n: usize,
+        error: ParquetError,
+    ) -> Result<usize> {
+        let slots = self.views.len();
+        let max_built = self.max_built;
+        let Some(taken) = each_value(values, n, |at, v| {
+            self.push_replaced_view(page, at, v, max_built)
+        }) else {
+            // Dictionary values were already replaced when loaded.
+            return Err(error);
+        };
+        let taken = taken?;
+        if !takes_one(taken, n, slots) {
+            return Ok(taken);
+        }
+        match each_value(values, 1, |at, v| {
+            self.push_replaced_view(page, at, v, MAX_VIEW_OFFSET)
+        }) {
+            Some(Ok(0)) => Err(utf8_replace_overflow(MAX_VIEW_OFFSET, "offsets of views")),
+            Some(r) => r,
+            None => Err(error),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn replace_masked(
+        &mut self,
+        values: &mut Values<'_, Indices<'_, ViewDictionary>, ByteValues<'_>>,
+        page: &PageCtl<'_>,
+        vals: &MaskSlice<'_>,
+    ) -> Result<usize> {
+        let mut push = |at: Option<usize>, slice: &[u8]| -> Result<DictEmit> {
+            let limit = if self.views.is_empty() {
+                MAX_VIEW_OFFSET
+            } else {
+                self.max_built
+            };
+            if self.push_replaced_view(page, at, slice, limit)? {
+                Ok(DictEmit::Continue)
+            } else if !self.views.is_empty() {
+                Ok(DictEmit::Stop)
+            } else {
+                Err(utf8_replace_overflow(
+                    replaced_len(slice),
+                    "offsets of views",
+                ))
+            }
+        };
+        match values {
+            Values::Plain { data, pos } => {
+                select_plain_bytes_values(false, data, pos, vals, |at, slice| push(Some(at), slice))
+            }
+            Values::Other(d) => select_delta_values(d, vals, push),
+            Values::Encoded(_) => unreachable!(),
+        }
+    }
+
+    /// Downgrades `BufMode::Pack` to `BufMode::Auto` during the strict attempt
+    /// for [`Utf8Policy::Replace`] so failure unwinds cleanly without rolling
+    /// back direct-packed arena rollovers.
+    #[inline]
+    fn strict_page_ctl<'a>(&self, page: &PageCtl<'a>) -> PageCtl<'a> {
+        if self.utf8.is_replace() && page.buf_mode == BufMode::Pack {
+            PageCtl {
+                buf_mode: BufMode::Auto,
+                ..*page
+            }
+        } else {
+            PageCtl { ..*page }
+        }
+    }
+
+    fn dense_strict(
+        &mut self,
+        values: &mut Values<'_, Indices<'_, ViewDictionary>, ByteValues<'_>>,
+        page: &PageCtl<'_>,
+        n: usize,
+    ) -> Result<usize> {
+        let utf8 = self.utf8.is_utf8();
+        match values {
+            Values::Plain { data, pos } => {
+                if page.buf_mode == BufMode::Pack {
+                    self.decode_plain_direct_pack(data, pos, n, page)?;
+                } else {
+                    let (base, input) = (page.values_start + *pos, rest(data, *pos));
+                    self.page_views(page, |views, index| {
+                        let (bytes, long) = decode_views_long(input, n, utf8, index, base, views)?;
+                        *pos += bytes;
+                        Ok(Some(long))
+                    })?;
+                }
+            }
+            Values::Encoded(Indices { indices, dict }) => {
+                let shift = self.dict_buffers(dict, page.buf_mode == BufMode::Pin)?;
+                decode_dict_views(indices, dict, shift, n, &mut self.views)?;
+            }
+            Values::Other(ByteValues::Length(d)) => {
+                self.page_views(page, |views, index| {
+                    d.decode_views(n, utf8, index, page.values_start, views)
+                        .map(|()| None)
+                })?;
+            }
+            Values::Other(ByteValues::Bytes(d)) => {
+                let index = self.buffers.built_or_next_index()?;
+                let had = self.built.len();
+                let room = self.max_built.saturating_sub(had);
+                let slots = self.views.len();
+                let (built, views) = (&mut self.built, &mut self.views);
+                let mut taken = d.decode_views(n, utf8, room, index, built, views)?;
+                if takes_one(taken, n, slots) {
+                    taken = d.decode_views(1, utf8, usize::MAX, index, built, views)?;
+                }
+                if self.built.len() > had {
+                    self.buffers.open_built()?;
+                }
+                return Ok(taken);
+            }
+        }
+        Ok(n)
+    }
+
+    fn decode_masked_strict(
+        &mut self,
+        values: &mut Values<'_, Indices<'_, ViewDictionary>, ByteValues<'_>>,
+        page: &PageCtl<'_>,
+        vals: &MaskSlice<'_>,
+    ) -> Result<usize> {
+        let utf8 = self.utf8.is_utf8();
+        match values {
+            Values::Plain { data, pos } => {
+                if page.buf_mode == BufMode::Pack {
+                    let est = page_supply(rest(data, *pos).len(), vals.selected(), page.rows_left);
+                    select_plain_views_direct_pack_values(data, pos, vals, self, est)
+                } else if page
+                    .values_start
+                    .checked_add(data.len())
+                    .is_some_and(|end| end <= MAX_VIEW_OFFSET)
+                {
+                    let base = page.values_start;
+                    let mut taken = 0usize;
+                    self.page_views(page, |views_vec, buf_idx| {
+                        let mut any_long = false;
+                        taken = select_plain_views_zero_copy_values(
+                            utf8,
+                            data,
+                            pos,
+                            vals,
+                            buf_idx,
+                            base,
+                            views_vec,
+                            &mut any_long,
+                        )?;
+                        Ok(Some(any_long))
+                    })?;
+                    Ok(taken)
+                } else {
+                    select_plain_bytes_values(utf8, data, pos, vals, |at, slice| {
+                        self.push_strict_view(page, Some(at), slice, false)
+                            .map_err(|error| {
+                                if utf8 && !validate_run(slice) {
+                                    invalid_utf8()
+                                } else {
+                                    error
+                                }
+                            })
+                    })
+                }
+            }
+            Values::Encoded(Indices { indices, dict }) => {
+                let shift = self.dict_buffers(dict, page.buf_mode == BufMode::Pin)?;
+                select_dict_dense_runs(
+                    vals,
+                    indices,
+                    &mut self.views,
+                    |idx, words, off, len, known, out| {
+                        select_dict_views_dense_counted(
+                            idx, dict, shift, words, off, len, known, out,
+                        )
+                    },
+                )
+            }
+            Values::Other(d) => {
+                let direct_pack = page.buf_mode == BufMode::Pack;
+                let est = if direct_pack {
+                    page_supply(
+                        page.buffer
+                            .as_slice()
+                            .len()
+                            .saturating_sub(page.values_start),
+                        vals.selected(),
+                        page.rows_left,
+                    )
+                } else {
+                    0
+                };
+                StagedUtf8::scope(utf8, |staged| {
+                    select_delta_values(d, vals, |at_opt, slice| {
+                        let emit = if direct_pack && at_opt.is_some() {
+                            self.push_direct_pack_view(slice, est, false)
+                        } else {
+                            self.push_strict_view(page, at_opt, slice, false)
+                        }
+                        .map_err(|error| {
+                            if utf8 && !validate_run(slice) {
+                                invalid_utf8()
+                            } else {
+                                error
+                            }
+                        })?;
+                        if utf8 && matches!(emit, DictEmit::Continue) {
+                            staged.push(slice)?;
+                        }
+                        Ok(emit)
+                    })
+                })
+            }
+        }
     }
 
     /// Ensures `page.buffer` is registered in `self.buffers` and returns its
     /// buffer index.
     pub(crate) fn ensure_page_buffer(&mut self, page: &PageCtl<'_>) -> Result<u32> {
-        let keep = page.buf_mode == BufMode::Pin;
-        if let Some((id, idx)) = self.page
-            && id == page.id
-        {
-            if keep {
-                self.mark_kept(idx);
-            }
-            return Ok(idx);
-        }
-        let idx = self.push_buffer(page.buffer.bytes().into(), keep)?;
-        self.page = Some((page.id, idx));
-        Ok(idx)
+        let retention = Retention::from_keep(page.buf_mode == BufMode::Pin);
+        self.buffers
+            .ensure_page(page.id, || page.buffer.bytes().into(), retention)
     }
 
     /// Appends a value (validating UTF-8 when `check_utf8` is set) either
@@ -858,53 +1149,47 @@ impl Views {
         if check_utf8 && std::str::from_utf8(slice).is_err() {
             return Err(invalid_utf8());
         }
-        reserve(&mut self.views, 1)?;
         if slice.len() <= 12 {
-            self.views.push(view_of(slice, 0, 0));
+            self.push_view(view_of(slice, 0, 0))?;
             return Ok(DictEmit::Continue);
         }
         if let Some(at) = section_offset {
-            let offset = page
-                .values_start
-                .checked_add(at)
-                .and_then(|o| u32::try_from(o).ok())
-                .ok_or_else(|| {
-                    ParquetError::general_fmt(format_args!(
-                        "view offset overflows u32 for value of {} bytes",
-                        slice.len()
-                    ))
-                })?;
-            let buf_idx = self.ensure_page_buffer(page)?;
-            self.views.push(view_of(slice, buf_idx, offset));
+            self.push_page_view(page, at, slice, |len| {
+                ParquetError::general_fmt(format_args!(
+                    "view offset overflows i32 for value of {len} bytes"
+                ))
+            })?;
             return Ok(DictEmit::Continue);
         }
         // `DELTA_BYTE_ARRAY` long value: copy into `self.built` respecting `self.max_built`.
         let len = slice.len();
-        if len > self.max_built.saturating_sub(self.built.len()) {
-            if !self.views.is_empty() {
-                return Ok(DictEmit::Stop);
-            }
-            if len > (u32::MAX as usize).saturating_sub(self.built.len()) {
-                return Err(ParquetError::general_fmt(format_args!(
-                    "built view value of {len} bytes overflows u32 offset"
-                )));
-            }
+        let limit = if self.views.is_empty() {
+            MAX_VIEW_OFFSET
+        } else {
+            self.max_built
+        };
+        let on_overflow = |n| {
+            ParquetError::general_fmt(format_args!(
+                "built view value of {n} bytes overflows i32 offset"
+            ))
+        };
+        let pushed = self.push_built_with(
+            len,
+            limit,
+            |built| {
+                reserve(built, len)?;
+                built.extend_from_slice(slice);
+                Ok(())
+            },
+            on_overflow,
+        )?;
+        if pushed {
+            Ok(DictEmit::Continue)
+        } else if !self.views.is_empty() {
+            Ok(DictEmit::Stop)
+        } else {
+            Err(on_overflow(len))
         }
-        let start = self.built.len();
-        let offset = u32::try_from(start)
-            .ok()
-            .filter(|_| u32::try_from(start + len).is_ok())
-            .ok_or_else(|| {
-                ParquetError::general_fmt(format_args!(
-                    "built view value of {len} bytes overflows u32"
-                ))
-            })?;
-        reserve(&mut self.built, len)?;
-        self.built.extend_from_slice(slice);
-        let buf_idx = self.built_buffer()?;
-        self.views
-            .push(view_of(&self.built[start..], buf_idx, offset));
-        Ok(DictEmit::Continue)
     }
 }
 
@@ -914,7 +1199,9 @@ impl ValueDecoder for Views {
     type Other<'a> = ByteValues<'a>;
 
     fn as_views(&mut self) -> Option<&mut Views> {
-        Some(self)
+        // Raw `PLAIN` filter offload and streaming `DirectPack` enforce strict
+        // UTF-8 directly without `U+FFFD` repair, so exclude `Replace`.
+        (!self.utf8.is_replace()).then_some(self)
     }
 
     fn encoded<'a>(
@@ -942,50 +1229,12 @@ impl ValueDecoder for Views {
         page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
-        let utf8 = self.utf8;
-        match values {
-            Values::Plain { data, pos } => {
-                if page.buf_mode == BufMode::Pack {
-                    self.decode_plain_direct_pack(data, pos, n, page)?;
-                } else {
-                    let (base, input) = (page.values_start + *pos, rest(data, *pos));
-                    self.page_views(page, |views, index| {
-                        let (bytes, long) = decode_views_long(input, n, utf8, index, base, views)?;
-                        *pos += bytes;
-                        Ok(Some(long))
-                    })?;
-                }
-            }
-            Values::Encoded(Indices { indices, dict }) => {
-                let shift = self.dict_buffers(dict, page.buf_mode == BufMode::Pin)?;
-                decode_dict_views(indices, dict, shift, n, &mut self.views)?;
-            }
-            Values::Other(ByteValues::Length(d)) => {
-                self.page_views(page, |views, index| {
-                    d.decode_views(n, utf8, index, page.values_start, views)
-                        .map(|()| None)
-                })?;
-            }
-            Values::Other(ByteValues::Bytes(d)) => {
-                let index = match self.built_index {
-                    Some(index) => index,
-                    None => self.next_buffer()?,
-                };
-                let had = self.built.len();
-                let room = self.max_built.saturating_sub(had);
-                let slots = self.views.len();
-                let (built, views) = (&mut self.built, &mut self.views);
-                let mut taken = d.decode_views(n, utf8, room, index, built, views)?;
-                if takes_one(taken, n, slots) {
-                    taken = d.decode_views(1, utf8, usize::MAX, index, built, views)?;
-                }
-                if self.built.len() > had {
-                    self.built_buffer()?;
-                }
-                return Ok(taken);
-            }
+        let strict_page = self.strict_page_ctl(page);
+        match self.dense_strict(values, &strict_page, n) {
+            Ok(taken) => Ok(taken),
+            Err(err) if self.utf8.is_replace() => self.replace_dense(values, page, n, err),
+            Err(err) => Err(err),
         }
-        Ok(n)
     }
 
     fn spaced<'a>(
@@ -1011,9 +1260,7 @@ impl ValueDecoder for Views {
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {
-        reserve(&mut self.views, n)?;
-        self.views.resize(self.views.len() + n, 0);
-        Ok(())
+        self.push_null_views(n)
     }
 
     fn skip<'a>(
@@ -1025,62 +1272,39 @@ impl ValueDecoder for Views {
     }
 
     fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
-        self.pooled = true;
-        self.pool_max_slot_bytes = pool.max_slot_bytes();
+        self.views_pooled = true;
         if self.views.is_empty() && self.views.capacity() == 0 {
             let views = pool.take_vec::<u128>(base_slot);
             if views.capacity() > 0 {
                 self.views = views;
             }
         }
-        if self.packed.is_empty() && self.packed.capacity() == 0 {
-            let packed = pool.take_vec::<u8>(base_slot + 3);
-            if packed.capacity() > 0 {
-                self.packed = packed;
-            }
-        }
+        self.packed.prepare_pool(pool, base_slot + 3);
     }
 
     fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
-        self.pooled = false;
-        self.pool_max_slot_bytes = 0;
+        self.views_pooled = false;
         if self.views.is_empty()
             && let Some(spare) = MutRawBuf::from_vec(std::mem::take(&mut self.views))
         {
             pool.put(base_slot, spare);
         }
-        if self.packed.is_empty()
-            && let Some(spare) = MutRawBuf::from_vec(std::mem::take(&mut self.packed))
-        {
-            pool.put(base_slot + 3, spare);
-        }
+        self.packed.release_pool(pool, base_slot + 3);
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
-        let pooled = self.pooled;
+    fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
+        let pooled = std::mem::replace(&mut self.views_pooled, false);
         let raw_views = std::mem::take(&mut self.views);
         let views = if pooled { raw_views } else { fit(raw_views) };
         self.seal_packed();
-        self.pooled = false;
-        self.pool_max_slot_bytes = 0;
-        if let Some(index) = self.built_index.take() {
-            let built = IrBuf::from_vec(fit(std::mem::take(&mut self.built)));
-            if let Some(slot) = self.buffers.get_mut(index as usize) {
-                *slot = built;
-            }
-        }
-        let buffers: Box<[RawBuf]> = std::mem::take(&mut self.buffers)
-            .into_iter()
-            .map(IrBuf::into_raw)
-            .collect();
-        self.keep_buffers.clear();
-        self.page = None;
-        self.dict_shift = None;
-        self.dict_buf_count = 0;
-        self.retention = ViewRetentionBudget::default();
-        debug_assert_eq!(views.len(), len);
+        self.packed.clear_pool_mode();
+        self.seal_built();
+        let buffers = self.buffers.take_raw_buffers();
+        self.retention.budget = ViewRetentionBudget::default();
+        let len = views.len();
+        check_nulls_len(len, nulls.as_ref())?;
         let views = IrBuf::from_vec(views);
-        if self.utf8 {
+        if self.utf8.is_utf8() {
             // SAFETY: view decoder already validated prefix, bounds, and UTF-8 for
             // every emitted descriptor (and emits zero descriptors for null rows).
             let leaf = unsafe { Utf8Views::new_unchecked(views, buffers, 0, len) };
@@ -1092,9 +1316,9 @@ impl ValueDecoder for Views {
         }
     }
 
-    fn finish_selected_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
+    fn finish_selected_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
         self.compact_sparse_buffers()?;
-        self.finish_ir(len, nulls)
+        self.finish_ir(nulls)
     }
 
     fn supports_sparse_dict(&self) -> bool {
@@ -1110,11 +1334,7 @@ impl ValueDecoder for Views {
         slots_validity: Option<&[u8]>,
         cursor_out: Option<&mut Option<crate::value::SparseDictCursor>>,
     ) -> Result<()> {
-        let mode = if self.utf8 {
-            super::sparse_dict::SparseUtf8Mode::Strict
-        } else {
-            super::sparse_dict::SparseUtf8Mode::Binary
-        };
+        let policy = self.utf8;
         super::sparse_dict::resolve_sparse_dict_views(
             self,
             pages,
@@ -1122,7 +1342,7 @@ impl ValueDecoder for Views {
             keys,
             slots,
             slots_validity,
-            mode,
+            policy,
             cursor_out,
         )
     }
@@ -1155,176 +1375,17 @@ impl ValueDecoder for Views {
     ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
         let saved = self.max_built;
         self.max_built = MAX_BUILT_BYTES;
-        let res = (|| {
-            let mut values = Values::Plain {
-                data: body.as_slice(),
-                pos: 0,
-            };
-            let page = PageCtl {
-                buffer: body,
-                values_start: 0,
-                id: u64::MAX,
-                rows_left: n,
-                buf_mode: BufMode::Auto,
-            };
-            let taken = self.dense(&mut values, &page, n)?;
-            if taken < n {
-                let _ = self.finish_ir(taken, None);
-                return Ok(None);
-            }
-            Ok(Some((self.finish_ir(n, None)?, None)))
-        })();
+        let res = default_dictionary_column(self, body, n);
         self.max_built = saved;
         res
     }
 
-    fn select_page<'a>(
-        &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut SelectCtl<'_, '_>,
-    ) -> Result<MaskedStep> {
-        reserve(&mut self.views, ctx.sel.selected())?;
-        let page = ctx.page;
-        let utf8 = self.utf8;
-        let consumed_rows = match values {
-            Values::Plain { data, pos } => {
-                let direct_pack = page.buf_mode == BufMode::Pack;
-                let mut source = SliceSource::new(data);
-                if direct_pack {
-                    let est =
-                        page_supply(rest(data, *pos).len(), ctx.sel.selected(), page.rows_left);
-                    select_plain_views_direct_pack_from(
-                        ctx.nullable,
-                        ctx.levels,
-                        &mut source,
-                        pos,
-                        ctx.sel,
-                        ctx.scratch,
-                        ctx.batch,
-                        self,
-                        est,
-                    )?
-                } else if page
-                    .values_start
-                    .checked_add(data.len())
-                    .is_some_and(|end| u32::try_from(end).is_ok())
-                {
-                    let base = page.values_start;
-                    let mut consumed = 0usize;
-                    self.page_views(page, |views_vec, buf_idx| {
-                        let mut any_long = false;
-                        consumed = select_plain_views_zero_copy_from(
-                            ctx.nullable,
-                            utf8,
-                            ctx.levels,
-                            &mut source,
-                            pos,
-                            ctx.sel,
-                            ctx.scratch,
-                            ctx.batch,
-                            buf_idx,
-                            |p| base + p,
-                            views_vec,
-                            &mut any_long,
-                        )?;
-                        Ok(Some(any_long))
-                    })?;
-                    consumed
-                } else {
-                    select_plain_bytes_from(
-                        ctx.nullable,
-                        utf8,
-                        ctx.levels,
-                        &mut source,
-                        pos,
-                        ctx.sel,
-                        ctx.scratch,
-                        ctx.batch,
-                        |row| match row {
-                            None => {
-                                self.views.push(0);
-                                Ok(DictEmit::Continue)
-                            }
-                            Some((at, slice)) => self
-                                .push_strict_view(page, Some(at), slice, false)
-                                .map_err(|error| {
-                                    if utf8 && !validate_run(slice) {
-                                        invalid_utf8()
-                                    } else {
-                                        error
-                                    }
-                                }),
-                        },
-                    )?
-                }
-            }
-            Values::Encoded(Indices { indices, dict }) => {
-                let shift = self.dict_buffers(dict, page.buf_mode == BufMode::Pin)?;
-                select_dict_runs(
-                    ctx,
-                    indices,
-                    &mut self.views,
-                    |idx, words, off, len, known, out| {
-                        select_dict_views_dense_counted(
-                            idx, dict, shift, words, off, len, known, out,
-                        )
-                    },
-                )?
-            }
-            Values::Other(d) => {
-                let direct_pack = page.buf_mode == BufMode::Pack;
-                let est = if direct_pack {
-                    page_supply(
-                        page.buffer
-                            .as_slice()
-                            .len()
-                            .saturating_sub(page.values_start),
-                        ctx.sel.selected(),
-                        page.rows_left,
-                    )
-                } else {
-                    0
-                };
-                let mut staged = StagedUtf8::new();
-                let res = select_delta_bytes(
-                    ctx.nullable,
-                    ctx.levels,
-                    d,
-                    ctx.sel,
-                    ctx.scratch,
-                    ctx.batch,
-                    |row| match row {
-                        None => {
-                            self.views.push(0);
-                            Ok(DictEmit::Continue)
-                        }
-                        Some((at_opt, slice)) => {
-                            let emit = if direct_pack && at_opt.is_some() {
-                                self.push_direct_pack_view(slice, est, false)
-                            } else {
-                                self.push_strict_view(page, at_opt, slice, false)
-                            }
-                            .map_err(|error| {
-                                if utf8 && !validate_run(slice) {
-                                    invalid_utf8()
-                                } else {
-                                    error
-                                }
-                            })?;
-                            if utf8 && matches!(emit, DictEmit::Continue) {
-                                staged.push(slice)?;
-                            }
-                            Ok(emit)
-                        }
-                    },
-                );
-                if utf8 {
-                    staged.flush()?;
-                }
-                res?
-            }
-        };
-        Ok(MaskedStep::Done(consumed_rows))
+    fn can_select_masked<'a>(
+        &self,
+        _values: &Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        _sel: &MaskSlice<'_>,
+    ) -> bool {
+        true
     }
 
     fn decode_masked<'a>(
@@ -1333,58 +1394,39 @@ impl ValueDecoder for Views {
         mask: &ValueMask<'_>,
         ctl: &mut DecodeCtl<'_>,
     ) -> Result<MaskedStep> {
-        let sel_vals = mask.vals.selected();
-        if sel_vals == 0 {
-            let total_vals = mask.vals.len();
-            if total_vals > 0 {
-                self.skip(values, total_vals)?;
-            }
-            if let Some(slots) = mask.slots.as_ref() {
-                self.nulls(slots.len)?;
-                ctl.batch.null(slots.len);
-            }
-            return Ok(MaskedStep::Done(0));
+        if mask.vals.selected() == 0 {
+            return skip_empty_masked(self, values, mask, ctl);
         }
-        let out_slots = mask.slots.as_ref().map_or(sel_vals, |s| s.len);
-        reserve(&mut self.views, out_slots)?;
+        reserve(&mut self.views, mask.out_slots())?;
         let start = self.views.len();
-        let mut empty_levels = par1_kernel::levels::LevelDecoder::rle(&[], 0)?;
-        let mut tmp_batch = crate::value::Batch::default();
-        let outcome = self.select_page(
-            values,
-            &mut SelectCtl {
-                nullable: false,
-                levels: &mut empty_levels,
-                page: ctl.page,
-                sel: &mask.vals,
-                scratch: ctl.scratch,
-                scratch_keys: ctl.scratch_keys,
-                batch: &mut tmp_batch,
-            },
-        )?;
-        let MaskedStep::Done(consumed_rows) = outcome else {
-            return Ok(MaskedStep::Fallback);
-        };
-        if consumed_rows < mask.vals.len() {
-            return Err(ParquetError::general(
-                "nested byte-view batch exceeded 2 GiB buffer limit during selective decode"
-                    .to_string(),
-            ));
-        }
-        if let Some(slots) = mask.slots.as_ref() {
-            self.spread(start, slots, sel_vals)?;
-            ctl.batch.bits(slots.bits, slots.len, slots.valid);
+        let page = ctl.page;
+        let strict_page = self.strict_page_ctl(page);
+        let vals = &mask.vals;
+        let taken = if self.utf8.is_replace() && !matches!(values, Values::Encoded(_)) {
+            let saved_built = self.built.len();
+            let saved_table = self.buffers.checkpoint();
+            let snap = ValueSnapshot::capture(values);
+            match self.decode_masked_strict(values, &strict_page, vals) {
+                Ok(taken) => taken,
+                Err(_) => {
+                    self.views.truncate(start);
+                    self.built.truncate(saved_built);
+                    self.buffers.rollback(saved_table);
+                    snap.restore(values);
+                    self.replace_masked(values, page, vals)?
+                }
+            }
         } else {
-            ctl.batch.valid(sel_vals);
-        }
-        Ok(MaskedStep::Done(sel_vals))
+            self.decode_masked_strict(values, &strict_page, vals)?
+        };
+        finish_masked_slots(mask, ctl, taken, |slots, t| self.spread(start, slots, t))
     }
 
     fn supports_dict_select(&self) -> bool {
         true
     }
 
-    fn eval_select_dict_page<'a>(
+    fn select_matching_dict_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         ctx: &mut DictSelectCtl<'_, '_>,
