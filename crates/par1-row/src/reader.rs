@@ -7,12 +7,12 @@ use std::path::Path;
 
 use bytes::Bytes;
 use par1_format::errors::Result;
-use par1_row::{ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, iter_batch};
-
-use crate::{
+use par1_reader::{
     AsyncParquetReader, AsyncReadAt, DecodeMetrics, OpenOptions, ParquetReader, PreparedMetadata,
     Projection, ReadAt, ReadOptions,
 };
+
+use crate::{ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, iter_batch};
 
 /// Resolves the Parquet [`Projection`] required to read `T` from
 /// `metadata`, honoring `field_id`, nested partial struct paths, and

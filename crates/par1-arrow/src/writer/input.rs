@@ -2,7 +2,7 @@
 
 use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
-use arrow_schema::{self as arrow, DataType, Field};
+use arrow_schema::{DataType, Field};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
 use par1_ir::buffer::RawBuf;
@@ -85,64 +85,38 @@ impl<'a> ColumnInput for ArrayInput<'a> {
         Ok(match self.0.data_type() {
             A::Null => InputKind::Null,
             A::Boolean => InputKind::Bool(self.buf(0)?),
-            A::Int8 | A::UInt8 => InputKind::Fixed {
-                width: 1,
-                align_log2: 0,
-                data: self.buf(0)?,
-            },
-            A::Int16 | A::UInt16 | A::Float16 => InputKind::Fixed {
-                width: 2,
-                align_log2: 1,
-                data: self.buf(0)?,
-            },
-            A::Int32
+            A::Int8
+            | A::UInt8
+            | A::Int16
+            | A::UInt16
+            | A::Float16
+            | A::Int32
             | A::UInt32
             | A::Float32
             | A::Date32
             | A::Time32(_)
             | A::Decimal32(..)
-            | A::Interval(arrow::IntervalUnit::YearMonth) => InputKind::Fixed {
-                width: 4,
-                align_log2: 2,
-                data: self.buf(0)?,
-            },
-            A::Int64
+            | A::Int64
             | A::UInt64
             | A::Float64
             | A::Date64
             | A::Time64(_)
             | A::Timestamp(..)
             | A::Duration(_)
-            | A::Decimal64(..) => InputKind::Fixed {
-                width: 8,
-                align_log2: 3,
-                data: self.buf(0)?,
-            },
-            A::Interval(arrow::IntervalUnit::DayTime) => InputKind::Fixed {
-                width: 8,
-                align_log2: 2,
-                data: self.buf(0)?,
-            },
-            A::Interval(arrow::IntervalUnit::MonthDayNano) => InputKind::Fixed {
-                width: 16,
-                align_log2: align_of::<par1_ir::column::MonthDayNano>().trailing_zeros() as u8,
-                data: self.buf(0)?,
-            },
-            A::Decimal128(..) => InputKind::Fixed {
-                width: 16,
-                align_log2: align_of::<i128>().trailing_zeros() as u8,
-                data: self.buf(0)?,
-            },
-            A::Decimal256(..) => InputKind::Fixed {
-                width: 32,
-                align_log2: align_of::<par1_ir::column::Int256>().trailing_zeros() as u8,
-                data: self.buf(0)?,
-            },
-            A::FixedSizeBinary(width) => InputKind::Fixed {
-                width: u32::try_from(*width).map_err(|_| layout_error())?,
-                align_log2: 0,
-                data: self.buf(0)?,
-            },
+            | A::Decimal64(..)
+            | A::Interval(_)
+            | A::Decimal128(..)
+            | A::Decimal256(..)
+            | A::FixedSizeBinary(_) => {
+                let ir = write_type_from_arrow(self.0.data_type()).map_err(|_| layout_error())?;
+                let (width, align_log2) =
+                    par1_ir::schema::fixed_layout_of(&ir).ok_or_else(layout_error)?;
+                InputKind::Fixed {
+                    width,
+                    align_log2,
+                    data: self.buf(0)?,
+                }
+            }
             A::Binary | A::Utf8 => InputKind::Bytes32 {
                 offsets: self.buf(0)?,
                 values: self.buf(1)?,
@@ -212,7 +186,7 @@ impl<'a> ColumnInput for ArrayInput<'a> {
                     values: Self(vals_data),
                 }
             }
-            ty => return Err(unsupported(ty)),
+            ty @ A::Union(..) => return Err(unsupported(ty)),
         })
     }
 

@@ -34,14 +34,14 @@ flate2-rust_backend = ["par1-compress/flate2-rust_backend"]
 flate2-zlib-rs = ["par1-compress/flate2-zlib-rs"]
 
 [dependencies]
-bytes = { version = "1.1", default-features = false, features = ["std"] }
+bytes = { workspace = true }
 # CRC-32 of the page checksums; `std` detects the CRC instructions at run time.
 crc32fast = { workspace = true, features = ["std"] }
 par1-compress = { workspace = true }
 par1-format = { workspace = true }
+par1-io = { workspace = true }
 par1-ir = { workspace = true }
 par1-kernel = { workspace = true }
-par1-row = { workspace = true }
 
 [dev-dependencies]
 arrow-array = { workspace = true }

@@ -12,11 +12,10 @@ use par1_ir::offset::{ListViewRanges, Offsets};
 use par1_ir::schema::{DictKey, IrField, IrType as D, fixed_layout_of};
 use par1_ir::values::{
     BinaryValues, BinaryViews, DictId, DictKeys, Dictionary, SharedDict, Utf8Values, Utf8Views,
+    checked_view_buf_index,
 };
 use par1_ir::{IrColumn, IrData, Mask, Offset, Validity};
 use par1_kernel::bitpack::low_bits;
-
-use crate::value::extent::checked_view_buf_index;
 
 /// A contiguous slice of rows from a validated column, or `None` for padding.
 #[derive(Clone, Copy)]

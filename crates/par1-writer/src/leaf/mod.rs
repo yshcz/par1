@@ -112,22 +112,53 @@ pub fn shred_column_into<C: ColumnInput>(
     shred_with(expected, input, rows, &mut LeafSink::Strict(leaves))
 }
 
-/// Shreds a single top-level column like [`shred_column`], returning nulls in
-/// reached required fields as per-leaf `Err(message)` entries instead of
-/// aborting sibling leaves (used by `par1-arrow::LeafColumn`).
-#[doc(hidden)]
-pub fn shred_column_deferred<C: ColumnInput>(
+/// Policy for handling NULL values in reached non-nullable (required) schema
+/// fields while shredding a column with [`shred_column_with_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShredMode {
+    /// Fail immediately on the first required-field NULL, aborting sibling
+    /// leaves.
+    #[default]
+    Strict,
+    /// Record required-field NULL diagnostics per affected leaf as
+    /// `Err(message)` so sibling leaves still finish shredding.
+    DeferRequiredNulls,
+}
+
+/// Shreds a single top-level column matching `expected` into Parquet schema
+/// order under the required-null handling policy selected by `mode`.
+///
+/// Under [`ShredMode::Strict`], every returned item is `Ok(leaf)` and the
+/// first required-field NULL fails the call. Under
+/// [`ShredMode::DeferRequiredNulls`], required-field NULL violations are
+/// reported per leaf as `Err(message)` without aborting sibling leaves.
+///
+/// # Errors
+///
+/// Returns an error for unsupported or incompatible storage layouts, malformed
+/// dictionary keys or run ends, out-of-range list coordinates, or (under
+/// [`ShredMode::Strict`]) nulls in reached required fields.
+pub fn shred_column_with_mode<C: ColumnInput>(
     expected: &IrField,
     input: C,
+    mode: ShredMode,
 ) -> Result<Vec<std::result::Result<WriteLeaf, String>>> {
-    let mut leaves = Vec::new();
-    shred_with(
-        expected,
-        input,
-        input.len(),
-        &mut LeafSink::Deferred(&mut leaves),
-    )?;
-    Ok(leaves)
+    match mode {
+        ShredMode::Strict => {
+            let leaves = shred_column(expected, input)?;
+            Ok(leaves.into_iter().map(Ok).collect())
+        }
+        ShredMode::DeferRequiredNulls => {
+            let mut leaves = Vec::new();
+            shred_with(
+                expected,
+                input,
+                input.len(),
+                &mut LeafSink::Deferred(&mut leaves),
+            )?;
+            Ok(leaves)
+        }
+    }
 }
 
 fn shred_with<C: ColumnInput>(

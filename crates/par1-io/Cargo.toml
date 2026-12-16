@@ -1,0 +1,24 @@
+[package]
+name = "par1-io"
+version = { workspace = true }
+license = { workspace = true }
+description = "Runtime-agnostic synchronous and asynchronous storage I/O traits for par1"
+repository = { workspace = true }
+documentation = "https://docs.rs/par1-io"
+categories = { workspace = true }
+keywords = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lib]
+name = "par1_io"
+bench = false
+
+[dependencies]
+bytes = { workspace = true }
+
+[lints]
+workspace = true

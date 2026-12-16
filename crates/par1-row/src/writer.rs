@@ -12,13 +12,13 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{ParquetMetaData, SortingColumn};
 use par1_format::schema::ColumnPath;
 use par1_ir::schema::{IrSchema, ir_to_parquet_schema};
-use par1_row::{DEFAULT_ROW_BATCH_SIZE, ParquetSchema, ParquetWrite, RowBatchBuilder, StatsMode};
-
-use crate::leaf::shred_column_into;
-use crate::{
+use par1_writer::input::IrColumnInput;
+use par1_writer::{
     AsyncParquetWriter, AsyncWriteSink, BloomFilterOptions, ColumnOptions, ParquetWriter,
-    StatisticsLevel, WriteLeaf, WriteMetrics, WriteOptions,
+    StatisticsLevel, WriteLeaf, WriteMetrics, WriteOptions, shred_column_into,
 };
+
+use crate::{DEFAULT_ROW_BATCH_SIZE, ParquetSchema, ParquetWrite, RowBatchBuilder, StatsMode};
 
 /// Builds [`WriteOptions`] pre-populated with every field-level compression,
 /// encoding, dictionary, bloom filter, statistics, and container `sort_by`
@@ -152,7 +152,7 @@ impl<T: ParquetWrite> RowStage<T> {
             .try_for_each(|(field, col)| {
                 shred_column_into(
                     field,
-                    crate::input::IrColumnInput::new(col, field.data_type()),
+                    IrColumnInput::new(col, field.data_type()),
                     rows,
                     &mut leaves,
                 )

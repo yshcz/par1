@@ -185,7 +185,7 @@ mod tests {
             assert_eq!(base64_decode(encoded).unwrap(), expected.as_bytes());
         }
         let all: Vec<u8> = (0..=255).collect();
-        let encoded = crate::schema::base64_encode(&all);
+        let encoded = crate::schema::write::base64_encode(&all);
         assert_eq!(base64_decode(&encoded).unwrap(), all);
         for bad in ["Z", "Zm9vY", "Zm9v!", "Zm=v", "====", "Zg==="] {
             assert!(base64_decode(bad).is_err(), "{bad}");

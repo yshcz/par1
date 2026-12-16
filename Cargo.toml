@@ -7,11 +7,13 @@ members = [
     "crates/par1-compress",
     "crates/par1-derive",
     "crates/par1-format",
+    "crates/par1-io",
     "crates/par1-ir",
     "crates/par1-kernel",
     "crates/par1-object-store",
     "crates/par1-reader",
     "crates/par1-row",
+    "crates/par1-tests",
     "crates/par1-writer",
 ]
 resolver = "3"
@@ -32,14 +34,17 @@ arrow-buffer = "60.2.0"
 arrow-data = "60.2.0"
 arrow-ipc = "60.2.0"
 arrow-schema = "60.2.0"
+bytes = { version = "1.10", default-features = false, features = ["std"] }
 chrono = { version = "0.4", default-features = false }
 crc32fast = { version = "1.5", default-features = false }
 criterion = { version = "0.8.0", default-features = false }
 jiff = { version = "1.1", default-features = false }
 par1-arrow = { version = "0.1.0", path = "./crates/par1-arrow", default-features = false }
+par1-compat = { version = "0.1.0", path = "./crates/par1-compat", default-features = false }
 par1-compress = { version = "0.1.0", path = "./crates/par1-compress", default-features = false }
 par1-derive = { version = "=0.1.0", path = "./crates/par1-derive" }
 par1-format = { version = "0.1.0", path = "./crates/par1-format" }
+par1-io = { version = "0.1.0", path = "./crates/par1-io" }
 par1-ir = { version = "0.1.0", path = "./crates/par1-ir" }
 par1-kernel = { version = "0.1.0", path = "./crates/par1-kernel" }
 par1-reader = { version = "0.1.0", path = "./crates/par1-reader", default-features = false }

@@ -346,11 +346,8 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
             p,
             stats,
             caps,
-            |v| {
-                v.as_f16()
-                    .map(super::super::metadata::value_types::F16::to_f64)
-            },
-            super::super::metadata::value_types::F16::to_f64,
+            |v| v.as_f16().map(par1_format::F16::to_f64),
+            par1_format::F16::to_f64,
         ),
         TypedPred::Float32(p) => {
             float_f64(p, stats, caps, |v| v.as_f32().map(f64::from), f64::from)

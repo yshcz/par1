@@ -16,68 +16,75 @@ all-features = true
 
 [features]
 default = []
-full = ["reader", "writer", "codecs", "derive"]
+full = ["reader", "writer", "row", "codecs", "derive"]
 codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+# Enable typed row mapping, column codecs, and typed reader/writer drivers
+row = ["dep:par1-row"]
 # Enable the Parquet writer
-writer = ["dep:par1-writer"]
+writer = ["dep:par1-writer", "par1-row?/writer"]
 # Enable the Parquet reader
-reader = ["dep:par1-reader"]
+reader = ["dep:par1-reader", "par1-row?/reader"]
+# Enable the `compress` module re-export (`par1-compress`)
+compress = ["dep:par1-compress"]
+# Enable the `kernel` module re-export (`par1-kernel`)
+kernel = ["dep:par1-kernel"]
 # Enable procedural derive macros (`ParquetRow`, `ParquetRead`, `ParquetWrite`, `ParquetSchema`)
-derive = ["par1-row/derive"]
+derive = ["row", "par1-row/derive"]
 # Enable `uuid::Uuid` column mapping (Parquet logical type `UUID`)
-uuid = ["par1-row/uuid"]
+uuid = ["row", "par1-row/uuid"]
 # Enable `jiff` date, time, civil datetime, and UTC timestamp column mapping
-jiff = ["par1-row/jiff"]
+jiff = ["row", "par1-row/jiff"]
 # Enable `chrono` date, time, naive datetime, and UTC datetime column mapping
-chrono = ["par1-row/chrono"]
+chrono = ["row", "par1-row/chrono"]
 # Enable Snappy compression
 snap = [
-    "par1-compress/snap",
+    "par1-compress?/snap",
     "par1-writer?/snap",
     "par1-reader?/snap",
 ]
 # Enable Brotli compression
 brotli = [
-    "par1-compress/brotli",
+    "par1-compress?/brotli",
     "par1-writer?/brotli",
     "par1-reader?/brotli",
 ]
 # Enable LZ4 and LZ4_RAW compression
 lz4 = [
-    "par1-compress/lz4",
+    "par1-compress?/lz4",
     "par1-writer?/lz4",
     "par1-reader?/lz4",
 ]
 # Enable ZSTD compression
 zstd = [
-    "par1-compress/zstd",
+    "par1-compress?/zstd",
     "par1-writer?/zstd",
     "par1-reader?/zstd",
 ]
 # Enable GZIP with flate2's default Rust backend
 flate2-rust_backend = [
-    "par1-compress/flate2-rust_backend",
+    "par1-compress?/flate2-rust_backend",
     "par1-writer?/flate2-rust_backend",
     "par1-reader?/flate2-rust_backend",
 ]
 # Enable GZIP with flate2's zlib-rs backend
 flate2-zlib-rs = [
-    "par1-compress/flate2-zlib-rs",
+    "par1-compress?/flate2-zlib-rs",
     "par1-writer?/flate2-zlib-rs",
     "par1-reader?/flate2-zlib-rs",
 ]
 
 [dependencies]
-par1-compress = { workspace = true }
+par1-compress = { workspace = true, optional = true }
 par1-format = { workspace = true }
+par1-io = { workspace = true }
 par1-ir = { workspace = true }
-par1-kernel = { workspace = true }
+par1-kernel = { workspace = true, optional = true }
 par1-reader = { workspace = true, optional = true }
-par1-row = { workspace = true }
+par1-row = { workspace = true, optional = true }
 par1-writer = { workspace = true, optional = true }
 
 [dev-dependencies]
-bytes = { version = "1.10", default-features = false, features = ["std"] }
+bytes = { workspace = true }
 chrono = { workspace = true }
 jiff = { workspace = true }
 uuid = { workspace = true }

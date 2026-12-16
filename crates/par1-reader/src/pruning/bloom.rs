@@ -25,7 +25,8 @@ use crate::filter::compile::{
     CompiledPred, CompiledPredKind, FilterPlan, TypedPred, exact_f16, exact_scaled_tick,
     format_time_unit_nanos, scalar_as_time_scaled, scalar_as_timestamp_scaled, try_scalar_as_i128,
 };
-use crate::metadata::value_types::{F16, is_decimal_column};
+use crate::metadata::value_types::is_decimal_column;
+use par1_format::F16;
 
 /// Maximum `IN (...)` set cardinality probed against a bloom filter.
 pub(crate) const MAX_BLOOM_IN_VALUES: usize = 100;

@@ -4,7 +4,10 @@
 
 use std::cell::Cell;
 
-#[cfg(any(feature = "lz4", feature = "flate2"))]
+#[cfg(any(
+    feature = "lz4",
+    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
+))]
 use super::*;
 
 thread_local! {
@@ -12,13 +15,20 @@ thread_local! {
 }
 
 /// Called by [`Dst::init_to`] with the bytes it zero-fills.
-#[cfg(any(feature = "lz4", feature = "flate2", feature = "brotli"))]
+#[cfg(any(
+    feature = "lz4",
+    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
+    feature = "brotli"
+))]
 pub(super) fn count_zeroed(n: usize) {
     ZEROED.with(|z| z.set(z.get() + n));
 }
 
 /// The bytes zero-filled by `f`, on this thread.
-#[cfg(any(feature = "lz4", feature = "flate2"))]
+#[cfg(any(
+    feature = "lz4",
+    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
+))]
 fn zeroed_by<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let before = ZEROED.with(Cell::get);
     let result = f();
@@ -134,7 +144,7 @@ fn lz4_rejects_before_zero_filling() {
 }
 
 /// An empty gzip member, as `flate2` writes it: 20 bytes.
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 fn empty_member() -> Vec<u8> {
     flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default())
         .finish()
@@ -143,7 +153,7 @@ fn empty_member() -> Vec<u8> {
 
 /// `decompress_gzip` into `len` uninitialised bytes, in both ways, and the
 /// bytes each zero-fills.
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 fn gzip_both_ways(input: &[u8], len: usize) -> [(Option<Vec<u8>>, usize); 2] {
     let mut inflate = flate2::Decompress::new(false);
     [true, false].map(|uninit| {
@@ -159,7 +169,7 @@ fn gzip_both_ways(input: &[u8], len: usize) -> [(Option<Vec<u8>>, usize); 2] {
 
 /// Both ways of calling inflate decode the same members, and only the
 /// initialized one zero-fills, once.
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 #[test]
 fn gzip_uninit_and_initialized_agree() {
     use std::io::Write;
@@ -194,7 +204,7 @@ fn gzip_uninit_and_initialized_agree() {
 
 /// A page of many empty members that claims the most they may hold fails
 /// having zero-filled the page at most once, however many members it has.
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 #[test]
 fn gzip_many_members_zero_fill_once() {
     let member = empty_member();
@@ -221,7 +231,7 @@ fn decompressor_is_send() {
     feature = "snap",
     feature = "lz4",
     feature = "zstd",
-    feature = "flate2",
+    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
     feature = "brotli"
 ))]
 #[test]

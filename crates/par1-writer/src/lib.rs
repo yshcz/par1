@@ -54,13 +54,13 @@
 //! [Apache Parquet]: https://parquet.apache.org/
 
 mod column;
+pub mod compat;
 pub mod file;
 pub mod input;
 pub mod io;
 mod leaf;
 pub mod levels;
 pub mod options;
-pub mod row;
 mod stats;
 #[cfg(test)]
 mod test_input;
@@ -70,9 +70,10 @@ pub use column::{ColumnEncoder, EncodedChunk};
 pub use file::ColumnCloseResult;
 pub use input::{ColumnInput, InputKind, IrColumnInput, RunEndWidth};
 pub use io::{AsyncWriteSink, WriteFuture};
-#[doc(hidden)]
-pub use leaf::shred_column_deferred;
-pub use leaf::{FlatLeafValues, LeafPayload, WriteLeaf, shred_column, shred_column_into};
+pub use leaf::{
+    FlatLeafValues, LeafPayload, ShredMode, WriteLeaf, shred_column, shred_column_into,
+    shred_column_with_mode,
+};
 pub use levels::{Layer, Levels, ListOffsets};
 pub use options::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion,

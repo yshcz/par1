@@ -120,6 +120,21 @@ impl ColumnIndex {
         self.page_histogram(self.repetition_level_histograms.as_deref(), i)
     }
 
+    /// Approximate heap bytes owned by this column index, excluding
+    /// `size_of::<Self>()`.
+    pub fn heap_size(&self) -> usize {
+        let opt_i64 = |v: &Option<Vec<i64>>| v.as_deref().map_or(0, size_of_val);
+        size_of_val(self.null_pages.as_slice())
+            + size_of_val(self.min_bytes.as_slice())
+            + size_of_val(self.min_offsets.as_slice())
+            + size_of_val(self.max_bytes.as_slice())
+            + size_of_val(self.max_offsets.as_slice())
+            + opt_i64(&self.null_counts)
+            + opt_i64(&self.nan_counts)
+            + opt_i64(&self.repetition_level_histograms)
+            + opt_i64(&self.definition_level_histograms)
+    }
+
     /// The definition level histogram of page `i`.
     pub fn definition_level_histogram(&self, i: usize) -> Option<&[i64]> {
         self.page_histogram(self.definition_level_histograms.as_deref(), i)
@@ -420,6 +435,16 @@ impl OffsetIndex {
     pub fn with_unencoded_byte_array_data_bytes(mut self, bytes: Option<Vec<i64>>) -> Self {
         self.unencoded_byte_array_data_bytes = bytes;
         self
+    }
+
+    /// Approximate heap bytes owned by this offset index, excluding
+    /// `size_of::<Self>()`.
+    pub fn heap_size(&self) -> usize {
+        size_of_val(self.page_locations.as_slice())
+            + self
+                .unencoded_byte_array_data_bytes
+                .as_deref()
+                .map_or(0, size_of_val)
     }
 
     /// Adds `shift` to the offset of every page, such as to rebase them from

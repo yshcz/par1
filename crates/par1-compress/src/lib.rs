@@ -11,7 +11,7 @@
         feature = "snap",
         feature = "zstd",
         feature = "lz4",
-        feature = "flate2",
+        any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
         feature = "brotli"
     )),
     expect(
@@ -46,7 +46,7 @@ fn external(e: impl std::error::Error + Send + Sync + 'static) -> ParquetError {
     feature = "snap",
     feature = "zstd",
     feature = "lz4",
-    feature = "flate2",
+    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
     feature = "brotli"
 )))]
 fn disabled(feature: &str) -> ParquetError {

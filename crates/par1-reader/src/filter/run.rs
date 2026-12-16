@@ -20,7 +20,7 @@ use super::compile::{
     for_each_int_pred,
 };
 use super::{BatchFilter, ColumnFilter};
-use crate::metadata::value_types::F16;
+use par1_format::F16;
 
 enum LeafColumn<'a> {
     Borrowed(&'a IrColumn),

@@ -1,4 +1,4 @@
-//! Predicate data types shared between [`crate::Col`] and `par1-reader`.
+//! Predicate data types shared between `par1-row` (`Col`) and `par1-reader`.
 //!
 //! `par1-reader::filter` re-exports these types directly and implements
 //! `From<ColFilter> for Filter`, so model crates can build filters that pass
@@ -118,7 +118,7 @@ pub enum ColumnPred {
     },
 }
 
-/// A single-column structured filter built from a typed [`crate::Col`] handle.
+/// A single-column structured filter built from a typed `par1-row` `Col` handle.
 ///
 /// Converts directly into `par1_reader::Filter` via `From` / `Into`.
 #[derive(Debug, Clone, PartialEq)]

@@ -19,7 +19,7 @@ arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 brotli = { version = "9.0", default-features = false, features = ["std"] }
 # The `Bytes` the readers read from.
-bytes = { version = "1.1", default-features = false, features = ["std"] }
+bytes = { workspace = true }
 criterion = { workspace = true, default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }

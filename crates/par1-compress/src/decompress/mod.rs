@@ -28,7 +28,7 @@ use crate::{MAX_PAGE_LEN, SegmentBuf};
 
 #[cfg(feature = "brotli")]
 mod brotli;
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 mod gzip;
 #[cfg(feature = "lz4")]
 mod lz4;
@@ -154,7 +154,7 @@ enum Codec {
     Lz4Raw,
     #[cfg(feature = "lz4")]
     Lz4Hadoop,
-    #[cfg(feature = "flate2")]
+    #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
     Gzip(flate2::Decompress),
     #[cfg(feature = "brotli")]
     Brotli,
@@ -206,11 +206,11 @@ impl Decompressor {
                 }
             }
             CompressionCodec::GZIP => {
-                #[cfg(feature = "flate2")]
+                #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
                 {
                     Ok(())
                 }
-                #[cfg(not(feature = "flate2"))]
+                #[cfg(not(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")))]
                 {
                     Err(crate::disabled("flate2"))
                 }
@@ -448,7 +448,11 @@ impl Decompressor {
             Codec::Zstd(_) => zstd::check_frames(input, len).map(|_| ()),
             #[cfg(feature = "lz4")]
             Codec::Lz4Hadoop => lz4::check_lz4_len(input, len),
-            #[cfg(any(feature = "lz4", feature = "flate2", feature = "brotli"))]
+            #[cfg(any(
+                feature = "lz4",
+                any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
+                feature = "brotli"
+            ))]
             _ => Ok(()),
         };
 
@@ -478,7 +482,7 @@ impl Decompressor {
             #[cfg(feature = "lz4")]
             Codec::Lz4Raw | Codec::Lz4Hadoop => Some(255),
             // A match of 258 bytes takes at least 2 bits.
-            #[cfg(feature = "flate2")]
+            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
             Codec::Gzip(_) => Some(1032),
             // A metablock of 16 MiB with one-symbol Huffman codes takes a
             // few bytes.
@@ -492,7 +496,7 @@ impl Decompressor {
             feature = "snap",
             feature = "zstd",
             feature = "lz4",
-            feature = "flate2",
+            any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
             feature = "brotli"
         )),
         expect(
@@ -517,7 +521,7 @@ impl Decompressor {
             Codec::Lz4Raw => decompress_lz4_raw_dst(input, dst),
             #[cfg(feature = "lz4")]
             Codec::Lz4Hadoop => lz4::decompress_lz4(input, dst),
-            #[cfg(feature = "flate2")]
+            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
             Codec::Gzip(ref mut inflate) => {
                 gzip::decompress_gzip(inflate, input, dst, gzip::INFLATE_UNINIT)
             }
@@ -592,7 +596,10 @@ impl<'a> Dst<'a> {
 
     /// The whole space, for a codec library that writes into uninitialised
     /// memory. It must only ever write initialized bytes.
-    #[cfg(any(feature = "zstd", feature = "flate2"))]
+    #[cfg(any(
+        feature = "zstd",
+        any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
+    ))]
     fn uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
         self.buf
     }
@@ -606,7 +613,7 @@ impl<'a> Dst<'a> {
         feature = "snap",
         feature = "lz4",
         feature = "zstd",
-        feature = "flate2"
+        any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
     ))]
     unsafe fn assume_init(&mut self, n: usize) {
         self.init = self.init.max(n.min(self.buf.len()));
@@ -614,7 +621,11 @@ impl<'a> Dst<'a> {
 
     /// The first `n` bytes (at most the length), zero-filling those not yet
     /// initialized.
-    #[cfg(any(feature = "lz4", feature = "flate2", feature = "brotli"))]
+    #[cfg(any(
+        feature = "lz4",
+        any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
+        feature = "brotli"
+    ))]
     fn init_to(&mut self, n: usize) -> &mut [u8] {
         let n = n.min(self.buf.len());
         if self.init < n {
@@ -638,7 +649,10 @@ impl<'a> Dst<'a> {
 }
 
 /// Splits the first `n` bytes off `input`.
-#[cfg(any(feature = "lz4", feature = "flate2"))]
+#[cfg(any(
+    feature = "lz4",
+    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
+))]
 fn take<'a>(input: &mut &'a [u8], n: usize) -> std::result::Result<&'a [u8], String> {
     let (head, rest) = input
         .split_at_checked(n)
@@ -647,7 +661,10 @@ fn take<'a>(input: &mut &'a [u8], n: usize) -> std::result::Result<&'a [u8], Str
     Ok(head)
 }
 
-#[cfg(any(feature = "lz4", feature = "flate2"))]
+#[cfg(any(
+    feature = "lz4",
+    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
+))]
 fn take_array<const N: usize>(input: &mut &[u8]) -> std::result::Result<[u8; N], String> {
     let (head, rest) = input
         .split_first_chunk::<N>()
@@ -746,12 +763,12 @@ fn lz4(_hadoop: bool) -> Result<Codec> {
     Err(crate::disabled("lz4"))
 }
 
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 fn gzip() -> Result<Codec> {
     Ok(Codec::Gzip(flate2::Decompress::new(false)))
 }
 
-#[cfg(not(feature = "flate2"))]
+#[cfg(not(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")))]
 fn gzip() -> Result<Codec> {
     Err(crate::disabled("flate2"))
 }

@@ -26,12 +26,12 @@ use crate::schema::SchemaMapping;
 use crate::settings::{ResolvedProjection, resolve_projection};
 
 // The filter code names `F16` through this module.
-pub(crate) use crate::metadata::value_types::F16;
 pub(crate) use bind::{
     exact_scaled_tick, format_time_unit_nanos, scalar_as_time_scaled, scalar_as_timestamp_scaled,
     try_scalar_as_i128,
 };
 pub(crate) use bind_float::exact_f16;
+pub(crate) use par1_format::F16;
 #[cfg(test)]
 pub(crate) use target::find_struct_leaf;
 pub(crate) use target::{compile_pred, resolve_target};

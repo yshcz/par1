@@ -24,7 +24,7 @@ use par1_format::metadata::{
     ParquetMetaData, column_index_range, decode_file_metadata, decode_leaf_column_index,
     decode_offset_index, locate_footer, offset_index_range,
 };
-use par1_format::schema::{ColumnDescriptor, SchemaDescriptor, SchemaType};
+use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_ir::schema::{self as ir, IrField, IrSchema, TimeUnit};
 
 use crate::schema::{
@@ -593,11 +593,18 @@ impl PreparedMetadata {
     pub fn memory_size(&self) -> usize {
         let page_index = self.page_index.as_ref().map_or(0, |p| p.memory_size());
         size_of::<ParquetMetaData>()
-            + parquet_metadata_heap_size(&self.parquet)
+            + self.parquet.heap_size()
             + self.leaf_mapping.mapping.heap_size()
             + self.leaf_mapping.lookup_heap_size()
             + size_of::<SchemaOptions>()
             + page_index
+    }
+}
+
+impl AsRef<Self> for PreparedMetadata {
+    #[inline]
+    fn as_ref(&self) -> &Self {
+        self
     }
 }
 
@@ -608,100 +615,6 @@ fn ir_options(options: &SchemaOptions) -> IrOptions {
         int96_time_unit: options.int96_time_unit,
         int96_timezone: options.int96_timezone.clone(),
     }
-}
-
-/// The heap bytes of `metadata`, about.
-fn parquet_metadata_heap_size(metadata: &ParquetMetaData) -> usize {
-    let file = metadata.file_metadata();
-    let key_values = file.key_value_metadata().unwrap_or_default();
-    let mut size = file.created_by().map_or(0, str::len)
-        + key_values
-            .iter()
-            .map(|kv| size_of_val(kv) + kv.key().len() + kv.value().map_or(0, str::len))
-            .sum::<usize>()
-        + file.column_orders().map_or(0, size_of_val)
-        + schema_descriptor_heap_size(file.schema_descr());
-    for row_group in metadata.row_groups() {
-        size += size_of_val(row_group) + row_group.sorting_columns().map_or(0, size_of_val);
-        size += row_group.chunks_heap_size();
-    }
-    if let Some(indexes) = metadata.column_indexes() {
-        size += page_indexes_heap_size(indexes, column_index_heap_size);
-    }
-    if let Some(indexes) = metadata.offset_indexes() {
-        size += page_indexes_heap_size(indexes, offset_index_heap_size);
-    }
-    size
-}
-
-fn page_indexes_heap_size<T>(
-    indexes: &par1_format::metadata::PageIndexes<T>,
-    heap_size: fn(&T) -> usize,
-) -> usize {
-    let mut size = 0;
-    for rg in 0..indexes.num_row_groups() {
-        for col in 0..indexes.num_columns() {
-            size += size_of::<Option<T>>() + indexes.get(rg, col).map_or(0, heap_size);
-        }
-    }
-    size
-}
-
-/// The heap bytes of a schema descriptor: its tree and a descriptor with a
-/// path per leaf.
-fn schema_descriptor_heap_size(schema: &SchemaDescriptor) -> usize {
-    fn tree(ty: &SchemaType) -> usize {
-        size_of::<SchemaType>() + ty.name().len() + ty.fields().iter().map(tree).sum::<usize>()
-    }
-    let root = schema.root();
-    let leaves: usize = schema
-        .columns()
-        .iter()
-        .map(|leaf| {
-            // An `Arc` holds two counts besides its value.
-            2 * size_of::<usize>()
-                + size_of_val(leaf.as_ref())
-                + path_heap_size(leaf.path().parts())
-        })
-        .sum();
-    root.name().len() + root.fields().iter().map(tree).sum::<usize>() + leaves
-}
-
-fn path_heap_size(parts: &[String]) -> usize {
-    size_of_val(parts) + parts.iter().map(String::len).sum::<usize>()
-}
-
-/// The heap bytes of a column index, about.
-fn column_index_heap_size(index: &ColumnIndex) -> usize {
-    let pages = index.num_pages();
-    let values: usize = (0..pages)
-        .map(|i| {
-            index.min_value(i).map_or(0, <[u8]>::len) + index.max_value(i).map_or(0, <[u8]>::len)
-        })
-        .sum();
-    let counts: usize = [
-        index.null_counts(),
-        index.nan_counts(),
-        index.repetition_level_histograms(),
-        index.definition_level_histograms(),
-    ]
-    .iter()
-    .map(|c| c.map_or(0, <[i64]>::len) * size_of::<i64>())
-    .sum();
-    size_of::<ColumnIndex>()
-        + values
-        + 2 * (pages + 1) * size_of::<usize>()
-        + pages.div_ceil(64) * size_of::<u64>()
-        + counts
-}
-
-/// The heap bytes of an offset index.
-fn offset_index_heap_size(index: &OffsetIndex) -> usize {
-    size_of::<OffsetIndex>()
-        + size_of_val(index.page_locations())
-        + index
-            .unencoded_byte_array_data_bytes()
-            .map_or(0, size_of_val)
 }
 
 /// The shortest Parquet file: the leading magic, then the footer's length
@@ -1155,12 +1068,14 @@ impl IndexEntry {
         match &self.kind {
             IndexKind::Column(leaf) => {
                 let index = decode_leaf_column_index(bytes, leaf).map_err(context)?;
-                out.memory_size += column_index_heap_size(&index) + PAGE_INDEX_ENTRY_SIZE;
+                out.memory_size +=
+                    size_of::<ColumnIndex>() + index.heap_size() + PAGE_INDEX_ENTRY_SIZE;
                 out.column_indexes.insert(key, Arc::new(index));
             }
             IndexKind::Offset => {
                 let index = decode_offset_index(bytes).map_err(context)?;
-                out.memory_size += offset_index_heap_size(&index) + PAGE_INDEX_ENTRY_SIZE;
+                out.memory_size +=
+                    size_of::<OffsetIndex>() + index.heap_size() + PAGE_INDEX_ENTRY_SIZE;
                 out.offset_indexes.insert(key, Arc::new(index));
             }
         }
@@ -1206,12 +1121,13 @@ impl PageIndexLoader {
     /// pairs of `(row group, leaf column)` of `metadata`, whose ranges are
     /// checked against its [`PreparedMetadata::file_size`]. Fails if a target
     /// does not exist. A target named twice is loaded once.
-    pub fn new(
-        metadata: &PreparedMetadata,
+    pub fn new<M: AsRef<PreparedMetadata> + ?Sized>(
+        metadata: &M,
         targets: &[(usize, usize)],
         load_column_index: bool,
         load_offset_index: bool,
     ) -> Result<Self> {
+        let metadata = metadata.as_ref();
         check_targets(&metadata.parquet, targets)?;
         let mut targets = targets.to_vec();
         par1_ir::sort::sort(&mut targets);
@@ -1582,7 +1498,11 @@ impl BloomFilterLoader {
     /// `(row group, leaf column)` of `metadata`, whose ranges are checked
     /// against [`PreparedMetadata::file_size`]. Fails if a target does not
     /// exist. A target named twice is loaded once.
-    pub fn new(metadata: &PreparedMetadata, targets: &[(usize, usize)]) -> Result<Self> {
+    pub fn new<M: AsRef<PreparedMetadata> + ?Sized>(
+        metadata: &M,
+        targets: &[(usize, usize)],
+    ) -> Result<Self> {
+        let metadata = metadata.as_ref();
         check_targets(&metadata.parquet, targets)?;
         let mut targets = targets.to_vec();
         par1_ir::sort::sort(&mut targets);

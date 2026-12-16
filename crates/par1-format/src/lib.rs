@@ -167,12 +167,15 @@
 
 pub mod bloom_filter;
 pub mod errors;
+mod float16;
 pub mod metadata;
 pub mod page_header;
 pub mod schema;
 pub mod statistics;
 pub mod thrift;
 pub mod types;
+
+pub use float16::F16;
 
 #[cfg(test)]
 mod test_util;

@@ -24,9 +24,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use par1_format::errors::Result;
+pub use par1_ir::pred::{ColFilter, ColumnPred, ColumnTarget, ScalarValue};
 use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrBatch, IrColumn};
-pub use par1_row::{ColFilter, ColumnPred, ColumnTarget, ScalarValue};
 
 use crate::settings::Projection;
 

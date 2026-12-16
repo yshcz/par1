@@ -1,0 +1,1 @@
+//! Cross-crate differential and integration tests for the `par1` workspace.

@@ -19,7 +19,7 @@ impl TempFile {
     fn new(data: &[u8]) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let name = format!(
-            "par1-reader-io-{}-{}",
+            "par1-io-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );

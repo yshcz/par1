@@ -3,9 +3,6 @@
 
 mod embedded;
 
-#[cfg(test)]
-mod tests;
-
 use std::sync::Arc;
 
 use arrow_schema::{DataType, FieldRef, Metadata, Schema, SchemaRef, TimeUnit};

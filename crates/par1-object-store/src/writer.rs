@@ -12,7 +12,7 @@ use object_store::{
     Attributes, Extensions, MultipartUpload, ObjectStore, PutMultipartOptions, PutOptions,
     PutPayload, PutResult, TagSet, UploadPart,
 };
-use par1_writer::io::{AsyncWriteSink, WriteFuture};
+use par1_io::{AsyncWriteSink, WriteFuture};
 
 use crate::error::to_io_error;
 

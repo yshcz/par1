@@ -66,8 +66,7 @@ impl ColumnCloseResult {
 pub const DIRECT_WRITE_MIN: usize = 32 << 10;
 
 /// Capacity of the buffer that gathers short writes.
-#[doc(hidden)]
-pub const GATHER_CAPACITY: usize = 64 << 10;
+pub(crate) const GATHER_CAPACITY: usize = 64 << 10;
 
 /// Where in the file bloom filters are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,8 +131,7 @@ pub struct FileFramer<W> {
 
 /// Pure, I/O-free Parquet file framing state machine shared by sync
 /// [`FileFramer`] and async file writers.
-#[doc(hidden)]
-pub struct FramerCore {
+pub(crate) struct FramerCore {
     offset: u64,
     descr: Arc<SchemaDescriptor>,
     options: FramerOptions,
@@ -151,8 +149,7 @@ pub struct FramerCore {
 
 /// Tail metadata assembled by [`FramerCore::prepare_tail`] and finalized by
 /// [`FramerCore::commit_finish`] once the serialized bytes reach the sink.
-#[doc(hidden)]
-pub struct PendingTail {
+pub(crate) struct PendingTail {
     file_metadata: FileMetaData,
     num_columns: usize,
     column_indexes: Vec<Option<ColumnIndex>>,
@@ -659,26 +656,22 @@ impl<W> FileFramer<W> {
     }
 
     /// Number of column chunks recorded in the open row group, or `0`.
-    #[doc(hidden)]
-    pub fn open_row_group_columns(&self) -> usize {
+    pub(crate) fn open_row_group_columns(&self) -> usize {
         self.core.open_row_group_columns()
     }
 
     /// Drops an empty open row group without changing [`State::Open`].
-    #[doc(hidden)]
-    pub fn abort_empty_row_group(&mut self) {
+    pub(crate) fn abort_empty_row_group(&mut self) {
         self.core.abort_empty_row_group();
     }
 
     /// Marks the framer as [`State::Failed`].
-    #[doc(hidden)]
-    pub fn mark_failed(&mut self) {
+    pub(crate) fn mark_failed(&mut self) {
         self.core.set_failed();
     }
 
     /// Returns the underlying sink regardless of writer state.
-    #[doc(hidden)]
-    pub fn into_sink(self) -> W {
+    pub(crate) fn into_sink(self) -> W {
         self.sink.inner
     }
 }

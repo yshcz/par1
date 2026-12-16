@@ -223,6 +223,14 @@ impl IrBatch {
         Ok((head, tail))
     }
 
+    /// Visits every backing [`RawBuf`] across all columns of this batch via
+    /// [`IrColumn::visit_buffers`] without deduplicating shared allocations.
+    pub fn visit_buffers(&self, f: &mut impl FnMut(&RawBuf)) {
+        for column in &self.columns {
+            column.visit_buffers(f);
+        }
+    }
+
     /// Consumes the batch and yields `(column_index, role, buffer)` for each
     /// top-level leaf column via [`IrColumn::drain_buffers`]. Returning `true`
     /// indicates the caller retained `buffer`, ending iteration over further

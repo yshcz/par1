@@ -824,7 +824,10 @@ fn codec(rng: &mut StdRng) -> Compression {
         codecs.extend([Compression::LZ4, Compression::LZ4_RAW]);
     }
 
-    if cfg!(feature = "flate2") {
+    if cfg!(any(
+        feature = "flate2-rust_backend",
+        feature = "flate2-zlib-rs"
+    )) {
         let level = pick(rng, &[0, 1, 6, 9]);
         codecs.push(Compression::GZIP(GzipLevel::try_new(level).unwrap()));
     }

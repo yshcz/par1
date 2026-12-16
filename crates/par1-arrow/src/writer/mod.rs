@@ -239,43 +239,48 @@ impl<W: Write> ParquetWriter<W> {
     pub fn finish_into_inner(self) -> Result<(ParquetMetaData, W)> {
         self.inner.finish_into_inner()
     }
+}
 
-    /// Appends opaque bytes between row groups (for `par1-compat`).
-    #[doc(hidden)]
-    pub fn write_raw(&mut self, buf: &[u8]) -> Result<()> {
-        self.inner.write_raw(buf)
+/// Internal accessor bridge letting `par1-compat` reach [`par1_writer::compat`]
+/// without duplicating compatibility shims on Arrow wrapper types.
+#[doc(hidden)]
+pub mod compat {
+    use arrow_schema::SchemaRef;
+
+    use super::{ParquetWriter, WriteOptions};
+
+    /// Borrows the underlying native writer options.
+    pub fn options(opts: &WriteOptions) -> &par1_writer::WriteOptions {
+        &opts.native
     }
 
-    /// Mutably borrows the sink (for `par1-compat`).
-    #[doc(hidden)]
-    pub fn inner_mut_compat(&mut self) -> &mut W {
-        self.inner.inner_mut_compat()
+    /// Mutably borrows the underlying native writer options.
+    pub fn options_mut(opts: &mut WriteOptions) -> &mut par1_writer::WriteOptions {
+        &mut opts.native
     }
 
-    /// Finalizes the file, returning `(metadata, sink, bytes_written)` on
-    /// success or `(err, self)` on error (for `par1-compat`).
-    #[doc(hidden)]
-    #[expect(
-        clippy::result_large_err,
-        reason = "doc-hidden compat shim returns writer by value on finish failure"
-    )]
-    pub fn finish_into_inner_or_self(
-        self,
-    ) -> std::result::Result<(ParquetMetaData, W, u64), (ParquetError, Self)> {
-        let schema = self.schema;
-        let leaves = self.leaves;
-        self.inner
-            .finish_into_inner_or_self()
-            .map_err(|(err, inner)| {
-                (
-                    err,
-                    Self {
-                        inner,
-                        schema,
-                        leaves,
-                    },
-                )
-            })
+    /// Mutably borrows the underlying native writer.
+    pub fn writer_mut<W>(writer: &mut ParquetWriter<W>) -> &mut par1_writer::ParquetWriter<W> {
+        &mut writer.inner
+    }
+
+    /// Unwraps the underlying native writer and Arrow schema for compatibility finalization.
+    pub fn into_writer_parts<W>(
+        writer: ParquetWriter<W>,
+    ) -> (par1_writer::ParquetWriter<W>, SchemaRef) {
+        (writer.inner, writer.schema)
+    }
+
+    /// Reconstructs an Arrow writer wrapper after a failed compatibility finalization.
+    pub fn from_writer_parts<W>(
+        inner: par1_writer::ParquetWriter<W>,
+        schema: SchemaRef,
+    ) -> ParquetWriter<W> {
+        ParquetWriter {
+            inner,
+            schema,
+            leaves: Vec::new(),
+        }
     }
 }
 

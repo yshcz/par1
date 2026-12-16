@@ -35,6 +35,7 @@ pub mod column;
 pub mod error;
 pub mod mask;
 pub mod offset;
+pub mod pred;
 pub mod schema;
 #[doc(hidden)]
 pub mod sort;

@@ -210,7 +210,9 @@ impl<R: ReadAt> ParquetReader<R> {
         result
     }
 
-    pub(crate) fn recycle_batch(&mut self, batch: IrBatch) {
+    /// Returns a previously decoded batch to this reader's internal buffer pool
+    /// for reuse by subsequent reads. Has no effect once iteration has ended.
+    pub fn recycle_batch(&mut self, batch: IrBatch) {
         if !self.done {
             self.decoder.recycle_batch(batch);
         }
@@ -438,7 +440,9 @@ impl<R: AsyncReadAt> AsyncParquetReader<R> {
         result
     }
 
-    pub(crate) fn recycle_batch(&mut self, batch: IrBatch) {
+    /// Returns a previously decoded batch to this reader's internal buffer pool
+    /// for reuse by subsequent reads. Has no effect once iteration has ended.
+    pub fn recycle_batch(&mut self, batch: IrBatch) {
         if !self.done {
             self.decoder.recycle_batch(batch);
         }

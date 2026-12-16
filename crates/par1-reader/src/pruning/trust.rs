@@ -15,7 +15,8 @@ use par1_format::types::{ColumnOrder, ConvertedType, LogicalType, PhysicalType, 
 use par1_ir::column::Int256;
 
 use super::StatisticsTrustPolicy;
-use crate::metadata::value_types::{F16, is_decimal_column, is_float_column};
+use crate::metadata::value_types::{is_decimal_column, is_float_column};
+use par1_format::F16;
 
 /// Validated ordering contract governing a column's `min`/`max` bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

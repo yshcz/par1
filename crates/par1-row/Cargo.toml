@@ -19,6 +19,10 @@ bench = false
 
 [features]
 default = []
+# Enable typed row readers (`RowReader`, `AsyncRowReader`, `read_file`, `for_each_row`)
+reader = ["dep:par1-reader"]
+# Enable typed row writers (`RowWriter`, `AsyncRowWriter`, `write_file`, `write_to_vec`)
+writer = ["dep:par1-writer"]
 # Enable procedural derive macros (`ParquetRow`, `ParquetRead`, `ParquetWrite`, `ParquetSchema`)
 derive = ["dep:par1-derive"]
 # Enable `uuid::Uuid` column mapping (Parquet logical type `UUID`)
@@ -29,12 +33,14 @@ jiff = ["dep:jiff"]
 chrono = ["dep:chrono"]
 
 [dependencies]
-bytes = { version = "1.10", default-features = false, features = ["std"] }
+bytes = { workspace = true }
 chrono = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
 par1-derive = { workspace = true, optional = true }
 par1-format = { workspace = true }
 par1-ir = { workspace = true }
+par1-reader = { workspace = true, optional = true }
+par1-writer = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [lints]

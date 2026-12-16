@@ -828,34 +828,25 @@ impl WriteOptions {
         self
     }
 
-    /// Overrides the Thrift `FileMetaData.version` integer (used only by
-    /// `par1-compat` to match `parquet`'s `WriterVersion::PARQUET_2_0`).
-    #[doc(hidden)]
-    pub fn with_file_version(mut self, version: i32) -> Self {
-        self.file_version = version;
-        self
+    pub(crate) fn set_compat(&mut self, file_version: i32, legacy_v2_default_encodings: bool) {
+        self.file_version = file_version;
+        self.legacy_v2_default_encodings = legacy_v2_default_encodings;
     }
 
-    /// Enables `parquet` crate's legacy `PARQUET_2_0` default fallback
-    /// encodings (`RLE` / `DELTA_BINARY_PACKED` / `DELTA_BYTE_ARRAY`) for
-    /// columns without an explicit encoding override (used only by
-    /// `par1-compat`).
-    #[doc(hidden)]
-    pub fn with_legacy_v2_default_encodings(mut self, enabled: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_legacy_v2_default_encodings(mut self, enabled: bool) -> Self {
         self.legacy_v2_default_encodings = enabled;
         self
     }
 
     /// Thrift `FileMetaData.version` written in the footer (always `1` unless
-    /// overridden via [`Self::with_file_version`]).
-    #[doc(hidden)]
-    pub fn file_version(&self) -> i32 {
+    /// overridden via [`crate::compat`]).
+    pub(crate) fn file_version(&self) -> i32 {
         self.file_version
     }
 
     /// Whether legacy `PARQUET_2_0` fallback encoding defaults are active.
-    #[doc(hidden)]
-    pub fn legacy_v2_default_encodings(&self) -> bool {
+    pub(crate) fn legacy_v2_default_encodings(&self) -> bool {
         self.legacy_v2_default_encodings
     }
 

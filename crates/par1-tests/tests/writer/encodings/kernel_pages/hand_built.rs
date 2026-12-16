@@ -163,7 +163,8 @@ fn hand_file(columns: &[HandColumn], pages: &[(Range<usize>, u8)]) -> Bytes {
     let kvs = props.key_value_metadata();
     let sorting = props.sorting_columns();
     let options = FramerOptions {
-        writer_version: props.file_version(),
+        writer_version: par1_writer::compat::options(par1_arrow::writer::compat::options(&props))
+            .file_version,
         created_by: props.created_by().to_string(),
         key_value_metadata: (!kvs.is_empty()).then(|| kvs.to_vec()),
         sorting_columns: (!sorting.is_empty()).then(|| sorting.to_vec()),

@@ -5,14 +5,94 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
-use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-use par1_arrow::writer::{ir_data_type, ir_field, ir_schema};
+use arrow_schema::{
+    DataType, Field, IntervalUnit as ArrowInterval, Schema as ArrowSchema, TimeUnit as ArrowTime,
+};
 use par1_format::errors::Result;
 use par1_ir::Mask;
 use par1_ir::buffer::{BufOwner, RawBuf};
-use par1_ir::schema::{IrSchema, IrType};
+use par1_ir::schema::{IntervalUnit, IrField, IrSchema, IrType, TimeUnit};
 
 use crate::{ColumnInput, InputKind, WriteLeaf, shred_column};
+
+fn ir_time(unit: ArrowTime) -> TimeUnit {
+    match unit {
+        ArrowTime::Second => TimeUnit::Second,
+        ArrowTime::Millisecond => TimeUnit::Millisecond,
+        ArrowTime::Microsecond => TimeUnit::Microsecond,
+        ArrowTime::Nanosecond => TimeUnit::Nanosecond,
+    }
+}
+
+fn ir_data_type(data_type: &DataType) -> Result<IrType> {
+    Ok(match data_type {
+        DataType::Null => IrType::Null,
+        DataType::Boolean => IrType::Boolean,
+        DataType::Int8 => IrType::Int8,
+        DataType::Int16 => IrType::Int16,
+        DataType::Int32 => IrType::Int32,
+        DataType::Int64 => IrType::Int64,
+        DataType::UInt8 => IrType::UInt8,
+        DataType::UInt16 => IrType::UInt16,
+        DataType::UInt32 => IrType::UInt32,
+        DataType::UInt64 => IrType::UInt64,
+        DataType::Float16 => IrType::Float16,
+        DataType::Float32 => IrType::Float32,
+        DataType::Float64 => IrType::Float64,
+        DataType::Date32 => IrType::Date32,
+        DataType::Date64 => IrType::Date64,
+        DataType::Time32(u) => IrType::Time32(ir_time(*u)),
+        DataType::Time64(u) => IrType::Time64(ir_time(*u)),
+        DataType::Timestamp(u, tz) => IrType::Timestamp(ir_time(*u), tz.clone()),
+        DataType::Duration(u) => IrType::Duration(ir_time(*u)),
+        DataType::Interval(ArrowInterval::YearMonth) => IrType::Interval(IntervalUnit::YearMonth),
+        DataType::Interval(ArrowInterval::DayTime) => IrType::Interval(IntervalUnit::DayTime),
+        DataType::Interval(ArrowInterval::MonthDayNano) => {
+            IrType::Interval(IntervalUnit::MonthDayNano)
+        }
+        DataType::Decimal32(p, s) => IrType::Decimal32(*p, *s),
+        DataType::Decimal64(p, s) => IrType::Decimal64(*p, *s),
+        DataType::Decimal128(p, s) => IrType::Decimal128(*p, *s),
+        DataType::Decimal256(p, s) => IrType::Decimal256(*p, *s),
+        DataType::FixedSizeBinary(w) => IrType::FixedSizeBinary(u32::try_from(*w).unwrap()),
+        DataType::Binary => IrType::Binary,
+        DataType::LargeBinary => IrType::LargeBinary,
+        DataType::BinaryView => IrType::BinaryView,
+        DataType::Utf8 => IrType::Utf8,
+        DataType::LargeUtf8 => IrType::LargeUtf8,
+        DataType::Utf8View => IrType::Utf8View,
+        DataType::List(c) => IrType::List(Box::new(ir_field(c)?)),
+        DataType::Struct(fields) => IrType::Struct(
+            fields
+                .iter()
+                .map(|f| ir_field(f))
+                .collect::<Result<Vec<_>>>()?
+                .into_boxed_slice(),
+        ),
+        other => panic!("unsupported test fixture Arrow type: {other}"),
+    })
+}
+
+fn ir_field(field: &Field) -> Result<IrField> {
+    Ok(IrField::new(
+        field.name(),
+        ir_data_type(field.data_type())?,
+        field.is_nullable(),
+    )
+    .with_metadata(field.metadata().clone()))
+}
+
+fn ir_schema(schema: &ArrowSchema) -> Result<IrSchema> {
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|f| ir_field(f))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(IrSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
+}
 
 struct TestBufOwner(Buffer);
 

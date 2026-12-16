@@ -10,8 +10,10 @@
 //! There are three features (`reader`, `writer`, and `full`), with none enabled
 //! by default; `full` is recommended for most users:
 //!
-//! - `reader`: `ObjectStoreReader` implementing `par1_reader::io::AsyncReadAt`.
-//! - `writer`: `ObjectStoreWriter` implementing `par1_writer::io::AsyncWriteSink`.
+//! - `reader`: `ObjectStoreReader` implementing `par1_io::AsyncReadAt`
+//!   (re-exported at `par1_reader::io::AsyncReadAt`).
+//! - `writer`: `ObjectStoreWriter` implementing `par1_io::AsyncWriteSink`
+//!   (re-exported at `par1_writer::io::AsyncWriteSink`).
 //! - `full`: enables both `reader` and `writer`.
 //!
 //! # Sharing and state

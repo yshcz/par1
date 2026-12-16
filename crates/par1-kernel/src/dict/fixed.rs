@@ -48,11 +48,41 @@ const RESEED_PROBE: usize = 8;
 const MAX_RESEEDS: u32 = 3;
 
 mod sealed {
-    pub trait Sealed {}
+    use par1_format::errors::Result;
+
+    use super::{Bits, FixedDictionary, FixedValue};
+
+    pub trait BitsSealed: Sized {
+        fn clear_dict(dict: &mut FixedDictionary<Self>)
+        where
+            Self: Bits;
+        fn reserve_dict(dict: &mut FixedDictionary<Self>, additional: usize)
+        where
+            Self: Bits;
+        fn intern_dict(
+            dict: &mut FixedDictionary<Self>,
+            values: &[Self],
+            range: Option<(Self, Self)>,
+            keys: &mut Vec<u32>,
+        ) -> Result<()>
+        where
+            Self: Bits;
+    }
+
+    pub trait FixedValueSealed: Sized {
+        fn intern_slice(
+            dict: &mut FixedDictionary<Self::Bits>,
+            values: &[Self],
+            range: Option<(Self, Self)>,
+            keys: &mut Vec<u32>,
+        ) -> Result<()>
+        where
+            Self: FixedValue;
+    }
 }
 
 /// The bit pattern of a 4-, 8- or 16-byte value: `u32`, `u64` or `u128`.
-pub trait Bits: Copy + Eq + Send + std::fmt::Debug + sealed::Sealed {
+pub trait Bits: Copy + Eq + Send + std::fmt::Debug + sealed::BitsSealed {
     /// Bytes per value.
     const WIDTH: usize;
 
@@ -79,26 +109,29 @@ pub trait Bits: Copy + Eq + Send + std::fmt::Debug + sealed::Sealed {
 
     /// The value of `WIDTH` little-endian bytes.
     fn get_le(bytes: &[u8]) -> Self;
+}
 
-    /// Clears `dict` through a non-generic helper inside `par1-kernel`.
-    #[doc(hidden)]
-    fn clear_dict(dict: &mut FixedDictionary<Self>);
+impl sealed::BitsSealed for u32 {
+    #[inline(always)]
+    fn clear_dict(dict: &mut FixedDictionary<Self>) {
+        clear_u32(dict);
+    }
 
-    /// Reserves room in `dict` through a non-generic helper inside `par1-kernel`.
-    #[doc(hidden)]
-    fn reserve_dict(dict: &mut FixedDictionary<Self>, additional: usize);
+    #[inline(always)]
+    fn reserve_dict(dict: &mut FixedDictionary<Self>, additional: usize) {
+        reserve_u32(dict, additional);
+    }
 
-    /// Interns `values` into `dict` through a non-generic helper inside `par1-kernel`.
-    #[doc(hidden)]
+    #[inline(always)]
     fn intern_dict(
         dict: &mut FixedDictionary<Self>,
         values: &[Self],
         range: Option<(Self, Self)>,
         keys: &mut Vec<u32>,
-    ) -> Result<()>;
+    ) -> Result<()> {
+        intern_u32(dict, values, range, keys)
+    }
 }
-
-impl sealed::Sealed for u32 {}
 
 impl Bits for u32 {
     const WIDTH: usize = 4;
@@ -134,15 +167,17 @@ impl Bits for u32 {
     fn get_le(bytes: &[u8]) -> Self {
         Self::from_le_bytes(bytes.try_into().unwrap())
     }
+}
 
+impl sealed::BitsSealed for u64 {
     #[inline(always)]
     fn clear_dict(dict: &mut FixedDictionary<Self>) {
-        clear_u32(dict);
+        clear_u64(dict);
     }
 
     #[inline(always)]
     fn reserve_dict(dict: &mut FixedDictionary<Self>, additional: usize) {
-        reserve_u32(dict, additional);
+        reserve_u64(dict, additional);
     }
 
     #[inline(always)]
@@ -152,11 +187,9 @@ impl Bits for u32 {
         range: Option<(Self, Self)>,
         keys: &mut Vec<u32>,
     ) -> Result<()> {
-        intern_u32(dict, values, range, keys)
+        intern_u64(dict, values, range, keys)
     }
 }
-
-impl sealed::Sealed for u64 {}
 
 impl Bits for u64 {
     const WIDTH: usize = 8;
@@ -192,15 +225,17 @@ impl Bits for u64 {
     fn get_le(bytes: &[u8]) -> Self {
         Self::from_le_bytes(bytes.try_into().unwrap())
     }
+}
 
+impl sealed::BitsSealed for u128 {
     #[inline(always)]
     fn clear_dict(dict: &mut FixedDictionary<Self>) {
-        clear_u64(dict);
+        clear_u128(dict);
     }
 
     #[inline(always)]
     fn reserve_dict(dict: &mut FixedDictionary<Self>, additional: usize) {
-        reserve_u64(dict, additional);
+        reserve_u128(dict, additional);
     }
 
     #[inline(always)]
@@ -210,11 +245,9 @@ impl Bits for u64 {
         range: Option<(Self, Self)>,
         keys: &mut Vec<u32>,
     ) -> Result<()> {
-        intern_u64(dict, values, range, keys)
+        intern_u128(dict, values, range, keys)
     }
 }
-
-impl sealed::Sealed for u128 {}
 
 /// For 9- to 16-byte values. Only the hash table is meant for them: callers pass no
 /// ranges, so offsets past `u64::MAX` saturate rather than wrap.
@@ -255,59 +288,23 @@ impl Bits for u128 {
     fn get_le(bytes: &[u8]) -> Self {
         Self::from_le_bytes(bytes.try_into().unwrap())
     }
-
-    #[inline(always)]
-    fn clear_dict(dict: &mut FixedDictionary<Self>) {
-        clear_u128(dict);
-    }
-
-    #[inline(always)]
-    fn reserve_dict(dict: &mut FixedDictionary<Self>, additional: usize) {
-        reserve_u128(dict, additional);
-    }
-
-    #[inline(always)]
-    fn intern_dict(
-        dict: &mut FixedDictionary<Self>,
-        values: &[Self],
-        range: Option<(Self, Self)>,
-        keys: &mut Vec<u32>,
-    ) -> Result<()> {
-        intern_u128(dict, values, range, keys)
-    }
 }
 
 /// A value interned by its bit pattern: `i32`, `u32` and `f32` as `u32`, `i64`,
 /// `u64` and `f64` as `u64`, `u128` and `i128` as `u128`, and byte arrays of 9 to
 /// 16 bytes as the `u128` they are in big-endian order.
-pub trait FixedValue: Copy + sealed::Sealed {
+pub trait FixedValue: Copy + sealed::FixedValueSealed {
     /// The bit pattern type.
     type Bits: Bits;
 
     /// The bit pattern, which for numbers is also their PLAIN encoding in
     /// little-endian order.
     fn bits(self) -> Self::Bits;
-
-    /// Interns `values` into `dict` via the shared `Self::Bits` implementation.
-    #[doc(hidden)]
-    fn intern_slice(
-        dict: &mut FixedDictionary<Self::Bits>,
-        values: &[Self],
-        range: Option<(Self, Self)>,
-        keys: &mut Vec<u32>,
-    ) -> Result<()>;
 }
 
 macro_rules! fixed_value {
     ($($t:ty => $bits:ty, $to:expr;)*) => {$(
-        impl FixedValue for $t {
-            type Bits = $bits;
-
-            #[inline(always)]
-            fn bits(self) -> $bits {
-                $to(self)
-            }
-
+        impl sealed::FixedValueSealed for $t {
             #[inline]
             fn intern_slice(
                 dict: &mut FixedDictionary<$bits>,
@@ -324,7 +321,7 @@ macro_rules! fixed_value {
                 let raw = unsafe {
                     std::slice::from_raw_parts(values.as_ptr().cast::<$bits>(), values.len())
                 };
-                <$bits as Bits>::intern_dict(
+                <$bits as sealed::BitsSealed>::intern_dict(
                     dict,
                     raw,
                     range.map(|(lo, hi)| (lo.bits(), hi.bits())),
@@ -332,14 +329,17 @@ macro_rules! fixed_value {
                 )
             }
         }
+
+        impl FixedValue for $t {
+            type Bits = $bits;
+
+            #[inline(always)]
+            fn bits(self) -> $bits {
+                $to(self)
+            }
+        }
     )*};
 }
-
-impl sealed::Sealed for i32 {}
-impl sealed::Sealed for i64 {}
-impl sealed::Sealed for f32 {}
-impl sealed::Sealed for f64 {}
-impl sealed::Sealed for i128 {}
 
 fixed_value! {
     u32 => u32, |v| v;
@@ -354,18 +354,7 @@ fixed_value! {
 
 macro_rules! fixed_bytes {
     ($($w:literal)*) => {$(
-        impl sealed::Sealed for [u8; $w] {}
-
-        impl FixedValue for [u8; $w] {
-            type Bits = u128;
-
-            #[inline(always)]
-            fn bits(self) -> u128 {
-                let mut b = [0u8; 16];
-                b[16 - $w..].copy_from_slice(&self);
-                u128::from_be_bytes(b)
-            }
-
+        impl sealed::FixedValueSealed for [u8; $w] {
             #[inline]
             fn intern_slice(
                 dict: &mut FixedDictionary<u128>,
@@ -382,21 +371,23 @@ macro_rules! fixed_bytes {
                 )
             }
         }
+
+        impl FixedValue for [u8; $w] {
+            type Bits = u128;
+
+            #[inline(always)]
+            fn bits(self) -> u128 {
+                let mut b = [0u8; 16];
+                b[16 - $w..].copy_from_slice(&self);
+                u128::from_be_bytes(b)
+            }
+        }
     )*};
 }
 
 fixed_bytes!(9 10 11 12 13 14 15);
 
-impl sealed::Sealed for [u8; 16] {}
-
-impl FixedValue for [u8; 16] {
-    type Bits = u128;
-
-    #[inline(always)]
-    fn bits(self) -> u128 {
-        u128::from_be_bytes(self)
-    }
-
+impl sealed::FixedValueSealed for [u8; 16] {
     #[inline]
     fn intern_slice(
         dict: &mut FixedDictionary<u128>,
@@ -405,6 +396,15 @@ impl FixedValue for [u8; 16] {
         keys: &mut Vec<u32>,
     ) -> Result<()> {
         dict.intern_bits(values, range.map(|(lo, hi)| (lo.bits(), hi.bits())), keys)
+    }
+}
+
+impl FixedValue for [u8; 16] {
+    type Bits = u128;
+
+    #[inline(always)]
+    fn bits(self) -> u128 {
+        u128::from_be_bytes(self)
     }
 }
 

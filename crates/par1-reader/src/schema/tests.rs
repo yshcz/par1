@@ -1,17 +1,6 @@
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
 use par1_format::types::{ConvertedType, PhysicalType as Physical, Repetition};
-use par1_ir::schema::read::{default_primitive_type, is_dictionary_value, visit_default_schema};
-use par1_ir::schema::{IrType, ParquetFieldKind};
-
-#[test]
-fn primitive_defaults_and_dictionary_value_predicate() {
-    let binary = PrimitiveType::builder("b", Physical::BYTE_ARRAY)
-        .build()
-        .unwrap();
-    assert_eq!(default_primitive_type(&binary), IrType::Binary);
-    assert!(is_dictionary_value(&IrType::Utf8));
-    assert!(!is_dictionary_value(&IrType::Struct(Box::new([]))));
-}
+use par1_ir::schema::IrType;
 
 #[test]
 fn native_metadata_remaps_keep_the_footer_and_page_provider() {
@@ -136,25 +125,14 @@ fn nested_schema() -> SchemaDescriptor {
 }
 
 #[test]
-fn optional_list_and_element_have_distinct_levels() {
-    let schema = nested_schema();
-    let roots = visit_default_schema(&schema).unwrap();
-    let list = &roots[0];
-    let ParquetFieldKind::List { element } = list.kind() else {
-        panic!("expected an optional list");
-    };
-    assert_eq!(list.def_level(), 2);
-    assert_eq!((element.rep_level(), element.def_level()), (1, 3));
-    assert!(element.field().is_nullable());
-}
-
-#[test]
 fn hints_change_native_types_but_keep_levels() {
     use super::{SchemaOptions, parquet_to_schema};
     use par1_ir::schema::{IrField, IrSchema};
 
     let schema = nested_schema();
-    let roots = visit_default_schema(&schema).unwrap();
+    let default_mapping =
+        parquet_to_schema(&schema, None, &SchemaOptions::default(), None).unwrap();
+    let roots = default_mapping.fields();
     let hint = IrSchema::new(vec![
         roots[0].field().clone(),
         IrField::new("b", IrType::LargeUtf8, false),

@@ -4,14 +4,11 @@
 //! Canonical extension types (JSON, UUID), Variant, File, and geospatial
 //! logical types are not mapped.
 
-#[cfg(any(feature = "ipc", test))]
 use std::sync::Arc;
 
 #[cfg(feature = "ipc")]
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
-use arrow_schema::Schema;
-#[cfg(any(feature = "ipc", test))]
-use arrow_schema::{DataType, Field};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::KeyValue;
 use par1_format::schema::SchemaDescriptor;
@@ -45,28 +42,132 @@ pub fn arrow_to_parquet_schema(
     coerce_types: bool,
     schema_root: Option<&str>,
 ) -> Result<SchemaDescriptor> {
-    let (ir, neg_fsb) = crate::arrow_to_ir::write_schema_for_parquet(schema)?;
-    let root = Some(schema_root.unwrap_or(DEFAULT_SCHEMA_ROOT));
-    if neg_fsb.is_empty() {
-        return par1_ir::schema::ir_to_parquet_schema(&ir, coerce_types, root);
+    crate::schema::depth::check_depth(schema.fields().iter().map(|f| f.data_type()))?;
+    if schema
+        .fields()
+        .iter()
+        .any(|f| has_negative_fsb(f.data_type()))
+    {
+        return Err(negative_fsb_error(schema, coerce_types));
     }
-    let mut fsb_index = 0_usize;
-    let mut remaining = neg_fsb.as_slice();
-    par1_ir::schema::ir_to_parquet_schema_with_fsb(&ir, coerce_types, root, |name, length| {
-        let ordinal = fsb_index;
-        fsb_index += 1;
-        if let Some((&(idx, width), tail)) = remaining.split_first()
-            && idx == ordinal
-        {
-            remaining = tail;
-            return Ok(width);
+    let ir = crate::arrow_to_ir::write_schema_inner(schema)?;
+    let root = Some(schema_root.unwrap_or(DEFAULT_SCHEMA_ROOT));
+    par1_ir::schema::ir_to_parquet_schema(&ir, coerce_types, root)
+}
+
+fn has_negative_fsb(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::FixedSizeBinary(width) => *width < 0,
+        DataType::Dictionary(_, inner) => has_negative_fsb(inner),
+        DataType::RunEndEncoded(_, values)
+        | DataType::List(values)
+        | DataType::LargeList(values)
+        | DataType::ListView(values)
+        | DataType::LargeListView(values)
+        | DataType::FixedSizeList(values, _)
+        | DataType::Map(values, _) => has_negative_fsb(values.data_type()),
+        DataType::Struct(children) => children.iter().any(|c| has_negative_fsb(c.data_type())),
+        _ => false,
+    }
+}
+
+fn zero_negative_fsb_field(field: &Field) -> Field {
+    field
+        .clone()
+        .with_data_type(zero_negative_fsb_type(field.data_type()))
+}
+
+fn zero_negative_fsb_type(data_type: &DataType) -> DataType {
+    let map_field = |f: &Arc<Field>| Arc::new(zero_negative_fsb_field(f));
+    match data_type {
+        DataType::FixedSizeBinary(width) if *width < 0 => DataType::FixedSizeBinary(0),
+        DataType::Dictionary(k, v) => {
+            DataType::Dictionary(k.clone(), Box::new(zero_negative_fsb_type(v)))
         }
-        i32::try_from(length).map_err(|_| {
-            ParquetError::invalid_input_fmt(format_args!(
-                "FixedSizeBinary length {length} exceeds i32::MAX for field '{name}'"
-            ))
-        })
-    })
+        DataType::RunEndEncoded(r, v) => DataType::RunEndEncoded(r.clone(), map_field(v)),
+        DataType::List(f) => DataType::List(map_field(f)),
+        DataType::LargeList(f) => DataType::LargeList(map_field(f)),
+        DataType::ListView(f) => DataType::ListView(map_field(f)),
+        DataType::LargeListView(f) => DataType::LargeListView(map_field(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(map_field(f), *n),
+        DataType::Map(f, sorted) => DataType::Map(map_field(f), *sorted),
+        DataType::Struct(children) => {
+            DataType::Struct(children.iter().map(map_field).collect::<Fields>())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Validates a depth-checked Arrow schema that contains at least one negative
+/// `FixedSizeBinary` width, preserving Arrow translation errors, map-key checks,
+/// depth-first field error precedence, and coerced Parquet child names.
+#[cold]
+#[inline(never)]
+fn negative_fsb_error(schema: &Schema, coerce_types: bool) -> ParquetError {
+    let sanitized = Schema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .map(|f| Arc::new(zero_negative_fsb_field(f)))
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    );
+    if let Err(err) = crate::arrow_to_ir::write_schema_inner(&sanitized) {
+        return err;
+    }
+    for field in schema.fields() {
+        if let Err(err) = check_field_negative_fsb(field, field.name(), coerce_types) {
+            return err;
+        }
+    }
+    unreachable!("caller verified schema contains a negative FixedSizeBinary width")
+}
+
+fn check_field_negative_fsb(field: &Field, effective_name: &str, coerce_types: bool) -> Result<()> {
+    let mut data_type = field.data_type();
+    loop {
+        match data_type {
+            DataType::Dictionary(_, inner) => data_type = inner,
+            DataType::RunEndEncoded(_, values) => data_type = values.data_type(),
+            _ => break,
+        }
+    }
+    match data_type {
+        DataType::FixedSizeBinary(width) if *width < 0 => {
+            Err(ParquetError::general_fmt(format_args!(
+                "Invalid FIXED_LEN_BYTE_ARRAY length: {width} for field '{effective_name}'"
+            )))
+        }
+        DataType::Struct(children) if !children.is_empty() => children
+            .iter()
+            .try_for_each(|c| check_field_negative_fsb(c, c.name(), coerce_types)),
+        DataType::List(el)
+        | DataType::LargeList(el)
+        | DataType::ListView(el)
+        | DataType::LargeListView(el)
+        | DataType::FixedSizeList(el, _) => {
+            let name = if coerce_types { "element" } else { el.name() };
+            check_field_negative_fsb(el, name, coerce_types)
+        }
+        DataType::Map(entries, _) => {
+            let DataType::Struct(pair) = entries.data_type() else {
+                unreachable!("sanitized write schema validated map entries struct");
+            };
+            let key_name = if coerce_types { "key" } else { pair[0].name() };
+            let val_name = if coerce_types {
+                "value"
+            } else {
+                pair[1].name()
+            };
+            check_field_negative_fsb(&pair[0], key_name, coerce_types)?;
+            check_field_negative_fsb(&pair[1], val_name, coerce_types)
+        }
+        _ => {
+            let single = Schema::new(vec![field.clone().with_name(effective_name)]);
+            let ir = crate::arrow_to_ir::write_schema_inner(&single)?;
+            par1_ir::schema::ir_to_parquet_schema(&ir, coerce_types, None).map(|_| ())
+        }
+    }
 }
 
 /// Embeds `schema` in the file's `key_value_metadata`: removes the first pair
@@ -231,12 +332,13 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::test_gen::{Rng, leaf_types, random_schema};
     use super::*;
 
     use std::collections::HashMap;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use arrow_schema::{Fields, IntervalUnit, TimeUnit as ArrowTimeUnit, UnionFields, UnionMode};
+    use arrow_schema::{UnionFields, UnionMode};
     use par1_format::schema::SchemaType;
     use parquet::arrow::ArrowSchemaConverter;
     #[cfg(feature = "ipc")]
@@ -429,227 +531,6 @@ pub(crate) mod tests {
 
     #[cfg(not(feature = "ipc"))]
     fn check_encoded(_schema: &Schema) {}
-
-    /// A xorshift generator, so that the generated schemas are the same on
-    /// every run.
-    pub(crate) struct Rng(pub(crate) u64);
-
-    impl Rng {
-        pub(crate) fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        pub(crate) fn below(&mut self, n: usize) -> usize {
-            (self.next() % n as u64) as usize
-        }
-
-        pub(crate) fn one_in(&mut self, n: usize) -> bool {
-            self.below(n) == 0
-        }
-
-        pub(crate) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-            &items[self.below(items.len())]
-        }
-    }
-
-    fn decimal_types() -> Vec<DataType> {
-        let mut types = Vec::new();
-        for precision in 0..=80_u8 {
-            for scale in [0, (precision / 2) as i8, precision as i8, -1] {
-                if precision <= 9 {
-                    types.push(DataType::Decimal32(precision, scale));
-                }
-                if precision <= 18 {
-                    types.push(DataType::Decimal64(precision, scale));
-                }
-                if precision <= 38 {
-                    types.push(DataType::Decimal128(precision, scale));
-                }
-                types.push(DataType::Decimal256(precision, scale));
-            }
-        }
-        types.push(DataType::Decimal128(10, 11));
-        types.push(DataType::Decimal256(u8::MAX, 0));
-        types
-    }
-
-    /// Every type without children that `parquet` converts (or rejects)
-    /// without panicking.
-    pub(crate) fn leaf_types() -> Vec<DataType> {
-        use ArrowTimeUnit::*;
-        let mut types = vec![
-            DataType::Null,
-            DataType::Boolean,
-            DataType::Int8,
-            DataType::Int16,
-            DataType::Int32,
-            DataType::Int64,
-            DataType::UInt8,
-            DataType::UInt16,
-            DataType::UInt32,
-            DataType::UInt64,
-            DataType::Float16,
-            DataType::Float32,
-            DataType::Float64,
-            DataType::Date32,
-            DataType::Date64,
-            DataType::Time32(Second),
-            DataType::Time32(Millisecond),
-            DataType::Time64(Microsecond),
-            DataType::Time64(Nanosecond),
-            DataType::Interval(IntervalUnit::YearMonth),
-            DataType::Interval(IntervalUnit::DayTime),
-            DataType::Interval(IntervalUnit::MonthDayNano),
-            DataType::Binary,
-            DataType::LargeBinary,
-            DataType::BinaryView,
-            DataType::Utf8,
-            DataType::LargeUtf8,
-            DataType::Utf8View,
-            DataType::FixedSizeBinary(0),
-            DataType::FixedSizeBinary(1),
-            DataType::FixedSizeBinary(2),
-            DataType::FixedSizeBinary(12),
-            DataType::FixedSizeBinary(16),
-            DataType::FixedSizeBinary(1000),
-            DataType::FixedSizeBinary(-1),
-        ];
-        for unit in [Second, Millisecond, Microsecond, Nanosecond] {
-            types.push(DataType::Duration(unit));
-            for tz in [None, Some(""), Some("UTC"), Some("+01:00")] {
-                types.push(DataType::Timestamp(unit, tz.map(Into::into)));
-            }
-        }
-        types.extend(decimal_types());
-        types
-    }
-
-    const NAMES: [&str; 9] = [
-        "a",
-        "item",
-        "element",
-        "list",
-        "key",
-        "value",
-        "entries",
-        "key_value",
-        "",
-    ];
-
-    fn random_metadata(rng: &mut Rng) -> HashMap<String, String> {
-        let mut metadata = HashMap::new();
-        if rng.one_in(3) {
-            let id = rng.pick(&["0", "7", "-3", "2147483647", "2147483648", "x", " 1"]);
-            metadata.insert(PARQUET_FIELD_ID_META_KEY.to_string(), (*id).to_string());
-        }
-        if rng.one_in(4) {
-            metadata.insert("adjusted_to_utc".to_string(), String::new());
-        }
-        if rng.one_in(6) {
-            metadata.insert("other".to_string(), "x".to_string());
-        }
-        metadata
-    }
-
-    fn random_field(rng: &mut Rng, depth: usize, leaves: &[DataType]) -> Field {
-        let name = *rng.pick(&NAMES);
-        let data_type = random_type(rng, depth, leaves);
-        Field::new(name, data_type, rng.one_in(2)).with_metadata(random_metadata(rng))
-    }
-
-    fn random_key(rng: &mut Rng) -> DataType {
-        rng.pick(&[
-            DataType::Int8,
-            DataType::Int16,
-            DataType::Int32,
-            DataType::Int64,
-            DataType::UInt8,
-            DataType::UInt16,
-            DataType::UInt32,
-            DataType::UInt64,
-        ])
-        .clone()
-    }
-
-    fn random_run_ends(rng: &mut Rng) -> Arc<Field> {
-        let data_type = rng
-            .pick(&[DataType::Int16, DataType::Int32, DataType::Int64])
-            .clone();
-        Arc::new(Field::new("run_ends", data_type, false))
-    }
-
-    fn random_type(rng: &mut Rng, depth: usize, leaves: &[DataType]) -> DataType {
-        if depth == 0 || rng.one_in(4) {
-            let leaf = rng.pick(leaves).clone();
-            return match rng.below(8) {
-                0 => DataType::Dictionary(Box::new(random_key(rng)), Box::new(leaf)),
-                1 => DataType::RunEndEncoded(
-                    random_run_ends(rng),
-                    Arc::new(Field::new("values", leaf, rng.one_in(2))),
-                ),
-                _ => leaf,
-            };
-        }
-        let child = |rng: &mut Rng| Arc::new(random_field(rng, depth - 1, leaves));
-        match rng.below(11) {
-            0 | 1 => {
-                let n = if rng.one_in(40) { 0 } else { 1 + rng.below(3) };
-                DataType::Struct((0..n).map(|_| child(rng)).collect::<Fields>())
-            }
-            2 => DataType::List(child(rng)),
-            3 => DataType::LargeList(child(rng)),
-            4 => DataType::ListView(child(rng)),
-            5 => DataType::LargeListView(child(rng)),
-            6 => DataType::FixedSizeList(child(rng), 1 + rng.below(3) as i32),
-            7 | 8 => {
-                let key_name = *rng.pick(&["key", "keys", "k"]);
-                let key_type = match rng.below(4) {
-                    0 => DataType::Dictionary(Box::new(random_key(rng)), Box::new(DataType::Utf8)),
-                    1 => DataType::RunEndEncoded(
-                        random_run_ends(rng),
-                        Arc::new(Field::new("values", DataType::Int32, rng.one_in(4))),
-                    ),
-                    _ => rng.pick(leaves).clone(),
-                };
-                let key = Field::new(key_name, key_type, rng.one_in(10))
-                    .with_metadata(random_metadata(rng));
-                let mut value = random_field(rng, depth - 1, leaves);
-                if rng.one_in(2) {
-                    value = value.with_name("value");
-                }
-                let entries_name = *rng.pick(&["entries", "key_value", "kv"]);
-                let entries = Field::new(
-                    entries_name,
-                    DataType::Struct(Fields::from(vec![key, value])),
-                    rng.one_in(4),
-                );
-                DataType::Map(Arc::new(entries), rng.one_in(2))
-            }
-            9 => DataType::Dictionary(
-                Box::new(random_key(rng)),
-                Box::new(random_type(rng, depth - 1, leaves)),
-            ),
-            _ => DataType::RunEndEncoded(
-                random_run_ends(rng),
-                Arc::new(random_field(rng, depth - 1, leaves).with_name("values")),
-            ),
-        }
-    }
-
-    pub(crate) fn random_schema(rng: &mut Rng, leaves: &[DataType]) -> Schema {
-        let n = rng.below(5);
-        let depth = rng.below(5);
-        let fields: Vec<Field> = (0..n).map(|_| random_field(rng, depth, leaves)).collect();
-        let mut metadata = HashMap::new();
-        if rng.one_in(3) {
-            metadata.insert("schema_key".to_string(), "schema_value".to_string());
-            metadata.insert("other_key".to_string(), String::new());
-        }
-        Schema::new_with_metadata(fields, metadata)
-    }
 
     #[test]
     fn every_leaf_type_matches_parquet() {
@@ -844,7 +725,7 @@ pub(crate) mod tests {
 
     #[test]
     fn panics_of_parquet_are_errors() {
-        use ArrowTimeUnit::*;
+        use arrow_schema::TimeUnit::*;
         let union = DataType::Union(
             UnionFields::try_new(vec![0], vec![Field::new("a", DataType::Int32, true)]).unwrap(),
             UnionMode::Dense,

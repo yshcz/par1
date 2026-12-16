@@ -668,7 +668,7 @@ mod tests {
         feature = "snap",
         feature = "zstd",
         feature = "lz4",
-        feature = "flate2",
+        any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
         feature = "brotli"
     ))]
     use par1_format::types::Compression;
@@ -821,7 +821,7 @@ mod tests {
             Compression::ZSTD(Default::default()),
             #[cfg(feature = "lz4")]
             Compression::LZ4_RAW,
-            #[cfg(feature = "flate2")]
+            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
             Compression::GZIP(Default::default()),
             #[cfg(feature = "brotli")]
             Compression::BROTLI(Default::default()),

@@ -176,8 +176,6 @@ pub(crate) fn write_options_from_parquet_for<'a>(
     let is_v2 = props.writer_version() == pq::WriterVersion::PARQUET_2_0;
     let mut opts = WriteOptions::new()
         .with_data_page_version(data_page_version_from_parquet(props.writer_version()))
-        .with_file_version(props.writer_version().as_num())
-        .with_legacy_v2_default_encodings(is_v2)
         .with_data_page_bytes(props.data_page_size_limit())
         .with_dictionary_page_bytes(props.dictionary_page_size_limit())
         .with_data_page_rows(props.data_page_row_count_limit())
@@ -195,6 +193,13 @@ pub(crate) fn write_options_from_parquet_for<'a>(
         .with_coerce_types(props.coerce_types())
         .with_row_group_distinct_counts(props.write_row_group_number_distinct_values())
         .with_write_path_in_schema(props.write_path_in_schema());
+    par1_writer::compat::set_options(
+        par1_arrow::writer::compat::options_mut(&mut opts),
+        par1_writer::compat::CompatOptions {
+            file_version: props.writer_version().as_num(),
+            legacy_v2_default_encodings: is_v2,
+        },
+    );
 
     if let Some(kvs) = props.key_value_metadata() {
         opts = opts.with_key_value_metadata(kvs.iter().map(key_value_from_parquet));
