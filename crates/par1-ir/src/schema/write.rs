@@ -4,7 +4,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
 use par1_format::types::{ConvertedType, LogicalType, PhysicalType, Repetition, TimeUnit};
 
-use crate::schema::{IrField, IrSchema, IrType, TimeUnit as IrTimeUnit};
+use crate::schema::{IrField, IrSchema, IrType, PARQUET_FIELD_ID_META_KEY, TimeUnit as IrTimeUnit};
 
 const DEFAULT_SCHEMA_ROOT: &str = "par1_schema";
 
@@ -299,9 +299,14 @@ fn convert(
                 map.value.is_nullable(),
                 coerce_types,
             )?;
+            let entries_id = map
+                .entries_meta
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .and_then(|v| v.parse::<i32>().ok());
             let entries = GroupType::builder(entries_name)
                 .with_fields(vec![key, value])
                 .with_repetition(Repetition::REPEATED)
+                .with_id(entries_id)
                 .build()?;
             group(name, LogicalType::Map, entries.into())
         }
@@ -322,4 +327,52 @@ fn time_type(field: &IrField, unit: TimeUnit) -> LogicalType {
 pub fn decimal_length_from_precision(precision: u8) -> i32 {
     // digits = floor(log10(2^(8 * n - 1) - 1)), solved for n.
     (((10.0_f64.powi(i32::from(precision)) + 1.0).log2() + 1.0) / 8.0).ceil() as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::schema::IrMap;
+
+    #[test]
+    fn map_entries_field_id_is_forwarded() {
+        let key = IrField::new("k", IrType::Utf8, false)
+            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "12".to_string())]);
+        let value = IrField::new("v", IrType::Int32, true)
+            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "13".to_string())]);
+        let map = IrMap::new("entries", key.clone(), value.clone(), false).with_entries_meta(
+            BTreeMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "11".to_string())]),
+        );
+        let field = IrField::new("m", IrType::Map(Box::new(map)), true)
+            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "10".to_string())]);
+        let schema = IrSchema::new(vec![field]);
+
+        for coerce_types in [false, true] {
+            let desc = ir_to_parquet_schema(&schema, coerce_types, None).unwrap();
+            let root_field = &desc.root().fields()[0];
+            assert_eq!(root_field.field_id(), Some(10));
+            let SchemaType::Group(map_group) = root_field else {
+                panic!("expected map group");
+            };
+            assert_eq!(map_group.fields()[0].field_id(), Some(11));
+        }
+
+        let invalid =
+            IrMap::new("entries", key, value, false).with_entries_meta(BTreeMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "invalid".to_string(),
+            )]));
+        let invalid_schema = IrSchema::new(vec![IrField::new(
+            "m",
+            IrType::Map(Box::new(invalid)),
+            true,
+        )]);
+        let desc = ir_to_parquet_schema(&invalid_schema, false, None).unwrap();
+        let SchemaType::Group(map_group) = &desc.root().fields()[0] else {
+            panic!("expected map group");
+        };
+        assert_eq!(map_group.fields()[0].field_id(), None);
+    }
 }

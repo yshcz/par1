@@ -74,7 +74,12 @@ impl SegmentBuf {
     /// Mutable slice within `0..self.len()`.
     #[inline]
     pub fn slice_mut(&mut self, range: std::ops::Range<usize>) -> &mut [u8] {
-        debug_assert!(range.end <= self.len);
+        assert!(
+            range.end <= self.len,
+            "slice end {} exceeds logical length {}",
+            range.end,
+            self.len
+        );
         &mut self.buf[range]
     }
 
@@ -102,7 +107,11 @@ impl SegmentBuf {
     /// Shortens the logical length to `len` without lowering the high-water mark.
     #[inline]
     pub fn truncate(&mut self, len: usize) {
-        debug_assert!(len <= self.len);
+        assert!(
+            len <= self.len,
+            "truncate length {len} exceeds logical length {}",
+            self.len
+        );
         self.len = len;
     }
 
@@ -139,7 +148,13 @@ impl SegmentBuf {
 
     /// The `len` bytes past `self.len()`, which must be within the capacity,
     /// and how many of them, from the start, are initialized.
-    pub(crate) fn spare_mut(&mut self, len: usize) -> (&mut [MaybeUninit<u8>], usize) {
+    ///
+    /// # Safety
+    ///
+    /// Callers must keep the first `initialized` returned bytes initialized
+    /// before exposing them through `self`, unless [`Self::reset_init`] clears
+    /// the high-water mark first.
+    pub(crate) unsafe fn spare_mut(&mut self, len: usize) -> (&mut [MaybeUninit<u8>], usize) {
         assert!(len <= self.spare_capacity());
         let initialized = (self.buf.len() - self.len).min(len);
 
@@ -185,6 +200,7 @@ impl SegmentBuf {
                 false
             }
         } else {
+            self.len = 0;
             self.buf = Vec::new();
             self.buf
                 .try_reserve_exact(total)
@@ -199,14 +215,23 @@ impl SegmentBuf {
     /// Mutable uninitialized view over `[start..start + len]` inside allocated
     /// capacity.
     ///
+    /// # Safety
+    ///
     /// Callers must never write `MaybeUninit::uninit()` into bytes below
-    /// `self.init_len()`.
+    /// `self.init_len()` unless [`Self::reset_init`] clears the high-water mark
+    /// before those bytes are read through `self`.
     #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
-    pub(crate) fn range_uninit_mut(&mut self, start: usize, len: usize) -> &mut [MaybeUninit<u8>] {
-        debug_assert!(
+    pub(crate) unsafe fn range_uninit_mut(
+        &mut self,
+        start: usize,
+        len: usize,
+    ) -> &mut [MaybeUninit<u8>] {
+        assert!(
             start
                 .checked_add(len)
-                .is_some_and(|end| end <= self.buf.capacity())
+                .is_some_and(|end| end <= self.buf.capacity()),
+            "range {start}..+{len} exceeds capacity {}",
+            self.buf.capacity()
         );
         // SAFETY: `start + len <= self.buf.capacity()`, `&mut self` provides
         // exclusive access, and `MaybeUninit<u8>` matches the layout of `u8`.
@@ -246,7 +271,16 @@ impl SegmentBuf {
     /// The `n` bytes past `self.len()` must be initialized and within the
     /// capacity.
     pub(crate) unsafe fn assume_appended(&mut self, n: usize) {
-        self.len += n;
+        let new_len = self
+            .len
+            .checked_add(n)
+            .expect("segment buffer length overflow");
+        assert!(
+            new_len <= self.buf.capacity(),
+            "appended length {new_len} exceeds capacity {}",
+            self.buf.capacity()
+        );
+        self.len = new_len;
         if self.len > self.buf.len() {
             // SAFETY: the caller guarantees the bytes up to `self.len` are
             // initialized and within the capacity.
@@ -272,8 +306,16 @@ impl SegmentBuf {
     /// [`Self::tail_mut`].
     #[inline]
     pub fn advance(&mut self, n: usize) {
-        debug_assert!(self.len + n <= self.buf.len());
-        self.len += n;
+        let new_len = self
+            .len
+            .checked_add(n)
+            .expect("segment buffer length overflow");
+        assert!(
+            new_len <= self.buf.len(),
+            "advance length {new_len} exceeds initialized length {}",
+            self.buf.len()
+        );
+        self.len = new_len;
     }
 
     /// Advances the logical length by `gap` bytes for a header to be filled in
@@ -351,5 +393,36 @@ mod tests {
         let recycled = SegmentBuf::from_vec(buf.into_vec());
         assert_eq!(recycled.len(), 0);
         assert_eq!(recycled.buf.len(), 32);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds initialized length")]
+    fn advance_past_init_len_panics() {
+        let mut buf = SegmentBuf::with_capacity(32);
+        buf.advance(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "length overflow")]
+    fn advance_overflow_panics() {
+        let mut buf = SegmentBuf::with_capacity(32);
+        buf.extend_from_slice(b"ab");
+        buf.advance(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds logical length")]
+    fn truncate_past_len_panics() {
+        let mut buf = SegmentBuf::with_capacity(32);
+        buf.tail_mut(16);
+        buf.truncate(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds logical length")]
+    fn slice_mut_past_len_panics() {
+        let mut buf = SegmentBuf::with_capacity(32);
+        buf.tail_mut(16);
+        let _ = buf.slice_mut(0..1);
     }
 }

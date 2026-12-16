@@ -6,7 +6,7 @@ use par1_format::metadata::{ColumnChunkRef, RowGroupMetaData};
 use par1_format::schema::SchemaDescriptor;
 use par1_format::types::{Encoding, PageType, PhysicalType};
 
-use super::FilterMetrics;
+use super::metrics::FilterMetrics;
 use crate::filter::compile::{FilterPlan, FilterProg};
 
 /// Minimum input rows a filter must observe before adaptive filter ordering

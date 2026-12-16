@@ -231,20 +231,22 @@ impl DefLevelEncoder {
     }
 
     fn flush_rle(&mut self) {
-        if self.rle_len > 0 {
-            write_uleb128(&mut self.out, (self.rle_len as u64) << 1);
-            self.out.push(self.rle_value as u8);
-            self.rle_len = 0;
+        let value = u8::from(self.rle_value);
+        while self.rle_len > 0 {
+            let run = self.rle_len.min(crate::rle::MAX_RUN);
+            write_uleb128(&mut self.out, (run as u64) << 1);
+            self.out.push(value);
+            self.rle_len -= run;
         }
     }
 
     fn flush_packed(&mut self) {
-        if !self.packed.is_empty() {
+        for chunk in self.packed.chunks(crate::rle::MAX_RUN) {
             // One byte holds one group of 8 values at bit width 1.
-            write_uleb128(&mut self.out, ((self.packed.len() as u64) << 1) | 1);
-            self.out.extend_from_slice(&self.packed);
-            self.packed.clear();
+            write_uleb128(&mut self.out, ((chunk.len() as u64) << 1) | 1);
+            self.out.extend_from_slice(chunk);
         }
+        self.packed.clear();
     }
 }
 
@@ -726,6 +728,14 @@ mod tests {
         let mut expected = vec![true; 7040];
         expected.extend(vec![false; 70]);
         assert_eq!(decode(&block, expected.len()), expected);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn def_level_encoder_splits_rle_runs_at_max_run() {
+        let mut enc = DefLevelEncoder::default();
+        enc.push_constant(true, crate::rle::MAX_RUN + 5);
+        assert_eq!(enc.v2_block(), [0xFE, 0xFF, 0xFF, 0xFF, 0x0F, 1, 0x0A, 1]);
     }
 
     #[test]

@@ -121,6 +121,7 @@ struct Template {
     pat: AlignedBuf,
     len: usize,
     padded_len: usize,
+    min_depth: u8,
 }
 
 impl Template {
@@ -130,15 +131,17 @@ impl Template {
             pat: AlignedBuf::zeroed(),
             len: 0,
             padded_len: 0,
+            min_depth: 0,
         }
     }
 
-    fn finalize(&mut self, len: usize) {
+    fn finalize(&mut self, len: usize, min_depth: u8) {
         let padded = (len + 15) & !15;
         self.mask.0[len..padded].fill(0);
         self.pat.0[len..padded].fill(0);
         self.len = len;
         self.padded_len = padded;
+        self.min_depth = min_depth;
     }
 
     /// Returns `true` iff `buf` begins with a syntactically valid Thrift
@@ -294,14 +297,25 @@ fn matches_unrolled_16(
 struct Recorder {
     tmpl: Template,
     pos: usize,
+    initial_depth: u8,
+    min_remaining: u8,
 }
 
 impl Recorder {
-    fn new() -> Self {
+    fn new(depth: u8) -> Self {
         Self {
             tmpl: Template::empty(),
             pos: 0,
+            initial_depth: depth,
+            min_remaining: depth,
         }
+    }
+
+    #[inline(always)]
+    fn enter_container(&mut self, depth: u8) -> Option<u8> {
+        let inner = depth.checked_sub(1)?;
+        self.min_remaining = self.min_remaining.min(inner);
+        Some(inner)
     }
 
     #[inline(always)]
@@ -331,7 +345,8 @@ impl Recorder {
         if self.pos == 0 {
             return None;
         }
-        self.tmpl.finalize(self.pos);
+        let min_depth = self.initial_depth.saturating_sub(self.min_remaining);
+        self.tmpl.finalize(self.pos, min_depth);
         Some(self.tmpl)
     }
 }
@@ -394,7 +409,7 @@ fn record_binary(buf: &mut &[u8], rec: &mut Recorder) -> Option<()> {
 }
 
 fn record_list(buf: &mut &[u8], rec: &mut Recorder, depth: u8) -> Option<()> {
-    let inner = depth.checked_sub(1)?;
+    let inner = rec.enter_container(depth)?;
     let header = next_byte(buf)?;
     rec.push(0xff, header)?;
     // Fastparquet writes an empty list as a single `0x00` byte.
@@ -458,7 +473,7 @@ fn record_list(buf: &mut &[u8], rec: &mut Recorder, depth: u8) -> Option<()> {
 }
 
 fn record_struct(buf: &mut &[u8], rec: &mut Recorder, depth: u8) -> Option<()> {
-    let inner = depth.checked_sub(1)?;
+    let inner = rec.enter_container(depth)?;
     loop {
         let header = next_byte(buf)?;
         rec.push(0xff, header)?;
@@ -504,7 +519,7 @@ fn record_struct(buf: &mut &[u8], rec: &mut Recorder, depth: u8) -> Option<()> {
 fn skip_and_record(r: &mut Decoder<'_>, depth: u8) -> ThriftResult<Option<Template>> {
     let start = r.as_slice();
     let mut cursor = start;
-    let mut rec = Recorder::new();
+    let mut rec = Recorder::new(depth);
     if record_struct(&mut cursor, &mut rec, depth).is_some()
         && let Some(tmpl) = rec.finish()
     {
@@ -936,6 +951,7 @@ impl ColumnChunkSkipper {
     pub fn reset(&mut self) {
         self.template.len = 0;
         self.template.padded_len = 0;
+        self.template.min_depth = 0;
         self.batch_count = 0;
         self.batch_hits = 0;
         self.miss_streak = 0;
@@ -1044,6 +1060,7 @@ impl ColumnChunkSkipper {
                         // current region of the footer fresh.
                         self.template.len = 0;
                         self.template.padded_len = 0;
+                        self.template.min_depth = 0;
                         self.batch_count = 0;
                         self.batch_hits = 0;
                         self.miss_streak = 0;
@@ -1065,7 +1082,9 @@ impl ColumnChunkSkipper {
                     // Hoist buffer lookups across the batch without closure
                     // indirection so LLVM vectorizes `Template::matches` in place.
                     for _ in 0..take {
-                        if self.template.matches(decoder.as_slice()) {
+                        if depth >= self.template.min_depth
+                            && self.template.matches(decoder.as_slice())
+                        {
                             let _ = decoder.take(self.template.len);
                             hits += 1;
                             streak = 0;
@@ -1506,6 +1525,39 @@ mod tests {
             ColumnChunkSkipper::new().skip_row_group(&mut Decoder::new(&rg)),
             Err(ThriftError::DepthLimit)
         );
+    }
+
+    #[test]
+    fn template_replay_enforces_recorded_min_depth() {
+        let levels = usize::from(MAX_SKIP_DEPTH);
+        let mut chunk = vec![0x1c; levels - 1];
+        chunk.extend(std::iter::repeat_n(0x00, levels));
+
+        let mut skipper = ColumnChunkSkipper::new();
+        let mut d_top = Decoder::new(&chunk);
+        skipper.skip_chunk(&mut d_top).unwrap();
+        assert_eq!(d_top.remaining(), 0);
+        assert_eq!(skipper.template.len, chunk.len());
+        assert_eq!(skipper.template.min_depth, MAX_SKIP_DEPTH);
+
+        let mut rg = vec![0x19, 0x1c];
+        rg.extend_from_slice(&chunk);
+        rg.push(0x00);
+        assert_eq!(
+            skipper.skip_row_group(&mut Decoder::new(&rg)),
+            Err(ThriftError::DepthLimit)
+        );
+        assert_eq!(
+            skipper.skip_chunks_depth(&mut Decoder::new(&chunk), 1, MAX_SKIP_DEPTH - 1),
+            Err(ThriftError::DepthLimit)
+        );
+
+        let mut d_exact = Decoder::new(&chunk);
+        skipper
+            .skip_chunks_depth(&mut d_exact, 1, MAX_SKIP_DEPTH)
+            .unwrap();
+        assert_eq!(d_exact.remaining(), 0);
+        assert_eq!(skipper.batch_hits, 1);
     }
 
     #[test]

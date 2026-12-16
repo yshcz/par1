@@ -16,7 +16,7 @@ use par1_format::errors::Result;
 use par1_format::thrift::{encode_varint, varint_len};
 
 use crate::bitpack::low_bits;
-use crate::rle::{HybridDecoder, split_length_prefixed};
+use crate::rle::{HybridDecoder, MAX_RUN, split_length_prefixed};
 
 /// Maximum number of 8-value groups in a single bit-packed run.
 const MAX_GROUPS: usize = 63;
@@ -81,7 +81,10 @@ impl RleBoolEncoder {
     /// actual size by at most 1 byte.
     pub fn estimated_len(&self, out_len: usize) -> usize {
         let rle = if self.rle_len > 0 {
-            varint_len((self.rle_len as u64) << 1) + 1
+            let full = self.rle_len / MAX_RUN;
+            let rem = self.rle_len % MAX_RUN;
+            full * (varint_len((MAX_RUN as u64) << 1) + 1)
+                + usize::from(rem > 0) * (varint_len((rem as u64) << 1) + 1)
         } else {
             0
         };
@@ -236,8 +239,14 @@ impl RleBoolEncoder {
     }
 
     fn close_rle(&mut self, out: &mut Vec<u8>) {
-        encode_varint(out, (self.rle_len as u64) << 1);
-        out.push(u8::from(self.rle_value));
+        let value = u8::from(self.rle_value);
+        let mut remaining = self.rle_len;
+        while remaining > 0 {
+            let run = remaining.min(MAX_RUN);
+            encode_varint(out, (run as u64) << 1);
+            out.push(value);
+            remaining -= run;
+        }
         self.rle_len = 0;
     }
 }
@@ -424,5 +433,17 @@ mod tests {
         for b in 1..255u64 {
             assert!(!has_uniform_byte(b * 0x0101_0101_0101_0101), "{b}");
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn splits_rle_runs_at_max_run() {
+        let mut enc = RleBoolEncoder::new();
+        let mut out = Vec::new();
+        enc.begin(&mut out);
+        enc.push_constant(&mut out, true, MAX_RUN + 5);
+        assert_eq!(enc.estimated_len(out.len()), 12);
+        enc.finish(&mut out);
+        assert_eq!(out, [8, 0, 0, 0, 0xFE, 0xFF, 0xFF, 0xFF, 0x0F, 1, 0x0A, 1]);
     }
 }

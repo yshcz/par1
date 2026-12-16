@@ -11,7 +11,7 @@ use par1_ir::schema::IrType;
 use super::super::bloom::ChunkHashes;
 use super::super::dict_input::{KeyedLeafView, Remap};
 pub(crate) use super::super::dictionary::Limits;
-use crate::column::mask_window;
+use crate::column::input::mask_window;
 use par1_kernel::dict::ByteDictionary;
 use par1_kernel::plain::bytes::{
     self, check_array_offsets, encode_min_max, encode_pairs, encode_pairs_min_max, encode_views,
@@ -46,93 +46,6 @@ impl ByteKind {
         })
     }
 }
-
-/// Calls `$body` with `$src` bound to `&dyn DeltaSource<'_>` for flat `$values`.
-macro_rules! with_flat_source {
-    ($values:expr, $src:ident => $body:expr) => {{
-        use $crate::column::byte::delta::DeltaSource;
-        use $crate::column::byte::input::{Offsets, Views};
-        use $crate::column::input::invalid;
-        use $crate::leaf::FlatLeafValues;
-        let view = $values;
-        let start = view.offset();
-        let end = start + view.len();
-        match view.values() {
-            FlatLeafValues::Bytes32 { offsets, values } => {
-                let s = Offsets::new(&offsets.as_slice()[start..=end], values.as_bytes());
-                let $src: &dyn DeltaSource<'_> = &s;
-                $body
-            }
-            FlatLeafValues::Bytes64 { offsets, values } => {
-                let s = Offsets::new(&offsets.as_slice()[start..=end], values.as_bytes());
-                let $src: &dyn DeltaSource<'_> = &s;
-                $body
-            }
-            FlatLeafValues::ByteView { views, buffers } => {
-                let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
-                let s = Views::new(&views.as_slice()[start..end], &buffers);
-                let $src: &dyn DeltaSource<'_> = &s;
-                $body
-            }
-            _ => return Err(invalid("byte array")),
-        }
-    }};
-}
-pub(crate) use with_flat_source;
-
-/// Calls `$body` with `$src` bound to `&dyn DeltaSource<'_>` for `$array`.
-macro_rules! with_source {
-    ($array:expr, $src:ident => $body:expr) => {{
-        use $crate::column::byte::delta::DeltaSource;
-        use $crate::column::byte::input::{Keyed, Offsets, PlainByteSource, Views, with_flat_source};
-        use $crate::column::input::invalid;
-        use $crate::leaf::FlatLeafValues;
-        let array = $array;
-        if let Some(keyed) = array.as_keyed() {
-            let values = keyed.values;
-            let start = values.offset();
-            let end = start + values.len();
-            match values.values() {
-                FlatLeafValues::Bytes32 { offsets, values } => {
-                    let s = Keyed::new(
-                        keyed,
-                        PlainByteSource::I32(Offsets::new(
-                            &offsets.as_slice()[start..=end],
-                            values.as_bytes(),
-                        )),
-                    );
-                    let $src: &dyn DeltaSource<'_> = &s;
-                    $body
-                }
-                FlatLeafValues::Bytes64 { offsets, values } => {
-                    let s = Keyed::new(
-                        keyed,
-                        PlainByteSource::I64(Offsets::new(
-                            &offsets.as_slice()[start..=end],
-                            values.as_bytes(),
-                        )),
-                    );
-                    let $src: &dyn DeltaSource<'_> = &s;
-                    $body
-                }
-                FlatLeafValues::ByteView { views, buffers } => {
-                    let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
-                    let s = Keyed::new(
-                        keyed,
-                        PlainByteSource::Views(Views::new(&views.as_slice()[start..end], &buffers)),
-                    );
-                    let $src: &dyn DeltaSource<'_> = &s;
-                    $body
-                }
-                _ => return Err(invalid("byte array")),
-            }
-        } else {
-            let view = array.as_flat()?;
-            with_flat_source!(view, $src => $body)
-        }
-    }};
-}
-pub(crate) use with_source;
 
 /// The values of a byte array. Indices are rows of the array.
 pub(crate) trait ByteSource<'a> {

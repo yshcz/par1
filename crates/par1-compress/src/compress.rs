@@ -150,6 +150,22 @@ impl Compressor {
     /// capacity. With [`Self::max_compressed_len`] of spare capacity this
     /// only happens if a `GZIP` or `BROTLI` encoder exceeds its bound.
     pub fn compress_within(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        self.compress_within_out(input, out)
+    }
+
+    /// Compresses `input` into `out`, reusing its initialized tail without
+    /// zero-filling previously initialized bytes.
+    pub fn compress_buf(&mut self, input: &[u8], out: &mut SegmentBuf) -> Result<()> {
+        self.compress_with(input, out, Grow::Yes).map(|_| ())
+    }
+
+    /// [`Self::compress_within`] into a [`SegmentBuf`], avoiding repeated
+    /// zero-fills on bytes below the segment's high-water mark.
+    pub fn compress_within_buf(&mut self, input: &[u8], out: &mut SegmentBuf) -> Result<bool> {
+        self.compress_within_out(input, out)
+    }
+
+    fn compress_within_out<O: CompressOut>(&mut self, input: &[u8], out: &mut O) -> Result<bool> {
         #[cfg(any(test, feature = "test-utils"))]
         if self.never_fits {
             return Ok(false);
@@ -161,42 +177,23 @@ impl Compressor {
         Ok(fits)
     }
 
-    /// Compresses `input` into `out`, reusing its initialized tail without
-    /// zero-filling previously initialized bytes.
-    pub fn compress_buf(&mut self, input: &[u8], out: &mut SegmentBuf) -> Result<()> {
-        self.compress_with_buf(input, out, Grow::Yes).map(|_| ())
-    }
-
-    /// [`Self::compress_within`] into a [`SegmentBuf`], avoiding repeated
-    /// zero-fills on bytes below the segment's high-water mark.
-    pub fn compress_within_buf(&mut self, input: &[u8], out: &mut SegmentBuf) -> Result<bool> {
-        #[cfg(any(test, feature = "test-utils"))]
-        if self.never_fits {
-            return Ok(false);
-        }
-
-        let capacity = out.capacity();
-        let fits = self.compress_with_buf(input, out, Grow::No)?;
-        debug_assert_eq!(out.capacity(), capacity);
-        Ok(fits)
-    }
-
     #[cfg_attr(
         not(any(
             feature = "snap",
             feature = "zstd",
             feature = "lz4",
-            any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
+            feature = "flate2-rust_backend",
+            feature = "flate2-zlib-rs"
         )),
         expect(
             clippy::needless_pass_by_ref_mut,
             reason = "the enabled codecs keep no state between pages"
         )
     )]
-    fn compress_with_buf(
+    fn compress_with<O: CompressOut>(
         &mut self,
         input: &[u8],
-        out: &mut SegmentBuf,
+        out: &mut O,
         grow: Grow,
     ) -> Result<bool> {
         if input.len() > MAX_PAGE_LEN {
@@ -217,61 +214,6 @@ impl Compressor {
 
         let result: Result<bool> = match self.inner {
             #[cfg(feature = "snap")]
-            Codec::Snappy(ref mut encoder) => {
-                compress_snappy_buf(encoder, input, out).map(|()| true)
-            }
-            #[cfg(feature = "zstd")]
-            Codec::Zstd(ref mut compressor) => {
-                compress_zstd_buf(compressor, input, out).map(|()| true)
-            }
-            #[cfg(feature = "lz4")]
-            Codec::Lz4Raw(ref mut lz4) => lz4.compress_raw_buf(input, out).map(|()| true),
-            #[cfg(feature = "lz4")]
-            Codec::Lz4Hadoop(ref mut lz4) => lz4.compress_hadoop_buf(input, out).map(|()| true),
-            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
-            Codec::Gzip(ref mut gzip) => gzip.compress_buf(input, out, grow),
-            #[cfg(feature = "brotli")]
-            Codec::Brotli(ref brotli) => brotli.compress_buf(input, out, grow),
-        };
-
-        if !matches!(result, Ok(true)) {
-            out.truncate(start);
-        }
-
-        result
-    }
-
-    #[cfg_attr(
-        not(any(
-            feature = "snap",
-            feature = "zstd",
-            feature = "lz4",
-            any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
-        )),
-        expect(
-            clippy::needless_pass_by_ref_mut,
-            reason = "the enabled codecs keep no state between pages"
-        )
-    )]
-    fn compress_with(&mut self, input: &[u8], out: &mut Vec<u8>, grow: Grow) -> Result<bool> {
-        if input.len() > MAX_PAGE_LEN {
-            return Err(ParquetError::general_fmt(format_args!(
-                "Cannot compress a page of {} bytes, more than the maximum of {MAX_PAGE_LEN}",
-                input.len()
-            )));
-        }
-
-        let start = out.len();
-
-        if grow == Grow::No && self.bound_is_guaranteed() {
-            let bound = self.max_compressed_len(input.len());
-            if out.capacity() - start < bound {
-                return Ok(false);
-            }
-        }
-
-        let result: Result<bool> = match self.inner {
-            #[cfg(feature = "snap")]
             Codec::Snappy(ref mut encoder) => compress_snappy(encoder, input, out).map(|()| true),
             #[cfg(feature = "zstd")]
             Codec::Zstd(ref mut compressor) => compress_zstd(compressor, input, out).map(|()| true),
@@ -282,7 +224,7 @@ impl Compressor {
             #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
             Codec::Gzip(ref mut gzip) => gzip.compress(input, out, grow),
             #[cfg(feature = "brotli")]
-            Codec::Brotli(ref brotli) => brotli.compress(input, out, grow),
+            Codec::Brotli(ref brotli) => brotli.compress_into(input, out, grow),
         };
 
         if !matches!(result, Ok(true)) {
@@ -321,12 +263,190 @@ enum Grow {
     No,
 }
 
-/// Grows `out` by `len` zeros and returns them.
-#[cfg(any(feature = "snap", feature = "lz4", feature = "brotli"))]
-fn zeroed_tail(out: &mut Vec<u8>, len: usize) -> &mut [u8] {
-    let start = out.len();
-    out.resize(start + len, 0);
-    &mut out[start..]
+/// Output sink shared across `Vec<u8>` and [`SegmentBuf`] compression paths.
+trait CompressOut {
+    fn len(&self) -> usize;
+    fn capacity(&self) -> usize;
+    fn spare_capacity(&self) -> usize;
+    fn truncate(&mut self, len: usize);
+
+    #[cfg(any(
+        feature = "zstd",
+        feature = "flate2-rust_backend",
+        feature = "flate2-zlib-rs",
+        feature = "brotli"
+    ))]
+    fn reserve(&mut self, additional: usize);
+
+    #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
+    fn extend_from_slice(&mut self, src: &[u8]);
+
+    #[cfg(any(
+        feature = "snap",
+        feature = "lz4",
+        feature = "flate2-rust_backend",
+        feature = "flate2-zlib-rs",
+        feature = "brotli"
+    ))]
+    fn tail_from_mut(&mut self, start: usize, len: usize) -> &mut [u8];
+
+    #[cfg(any(
+        feature = "snap",
+        feature = "lz4",
+        feature = "flate2-rust_backend",
+        feature = "flate2-zlib-rs",
+        feature = "brotli"
+    ))]
+    fn commit_tail(&mut self, start: usize, written: usize);
+
+    #[cfg(feature = "zstd")]
+    fn with_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R;
+}
+
+impl CompressOut for Vec<u8> {
+    #[inline]
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        Self::capacity(self)
+    }
+
+    #[inline]
+    fn spare_capacity(&self) -> usize {
+        Self::capacity(self) - Self::len(self)
+    }
+
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        Self::truncate(self, len);
+    }
+
+    #[cfg(any(
+        feature = "zstd",
+        feature = "flate2-rust_backend",
+        feature = "flate2-zlib-rs",
+        feature = "brotli"
+    ))]
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        Self::reserve(self, additional);
+    }
+
+    #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
+    #[inline]
+    fn extend_from_slice(&mut self, src: &[u8]) {
+        Self::extend_from_slice(self, src);
+    }
+
+    #[cfg(any(
+        feature = "snap",
+        feature = "lz4",
+        feature = "flate2-rust_backend",
+        feature = "flate2-zlib-rs",
+        feature = "brotli"
+    ))]
+    #[inline]
+    fn tail_from_mut(&mut self, start: usize, len: usize) -> &mut [u8] {
+        let end = start + len;
+        if end > Self::len(self) {
+            self.resize(end, 0);
+        }
+        &mut self[start..end]
+    }
+
+    #[cfg(any(
+        feature = "snap",
+        feature = "lz4",
+        feature = "flate2-rust_backend",
+        feature = "flate2-zlib-rs",
+        feature = "brotli"
+    ))]
+    #[inline]
+    fn commit_tail(&mut self, start: usize, written: usize) {
+        Self::truncate(self, start + written);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[inline]
+    fn with_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        f(self)
+    }
+}
+
+impl CompressOut for SegmentBuf {
+    #[inline]
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        Self::capacity(self)
+    }
+
+    #[inline]
+    fn spare_capacity(&self) -> usize {
+        Self::spare_capacity(self)
+    }
+
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        Self::truncate(self, len);
+    }
+
+    #[cfg(any(
+        feature = "zstd",
+        feature = "flate2-rust_backend",
+        feature = "flate2-zlib-rs",
+        feature = "brotli"
+    ))]
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        Self::reserve(self, additional);
+    }
+
+    #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
+    #[inline]
+    fn extend_from_slice(&mut self, src: &[u8]) {
+        Self::extend_from_slice(self, src);
+    }
+
+    #[cfg(any(
+        feature = "snap",
+        feature = "lz4",
+        feature = "flate2-rust_backend",
+        feature = "flate2-zlib-rs",
+        feature = "brotli"
+    ))]
+    #[inline]
+    fn tail_from_mut(&mut self, start: usize, len: usize) -> &mut [u8] {
+        debug_assert_eq!(start, Self::len(self));
+        self.tail_mut(len)
+    }
+
+    #[cfg(any(
+        feature = "snap",
+        feature = "lz4",
+        feature = "flate2-rust_backend",
+        feature = "flate2-zlib-rs",
+        feature = "brotli"
+    ))]
+    #[inline]
+    fn commit_tail(&mut self, start: usize, written: usize) {
+        debug_assert_eq!(start, Self::len(self));
+        self.advance(written);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[inline]
+    fn with_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        let res = f(self.as_vec_mut());
+        self.sync_len();
+        res
+    }
 }
 
 #[cfg(feature = "snap")]
@@ -345,27 +465,15 @@ fn snappy_bound(input_len: usize) -> usize {
 }
 
 #[cfg(feature = "snap")]
-fn compress_snappy(
+fn compress_snappy<O: CompressOut>(
     encoder: &mut snap::raw::Encoder,
     input: &[u8],
-    out: &mut Vec<u8>,
+    out: &mut O,
 ) -> Result<()> {
     let start = out.len();
-    let dst = zeroed_tail(out, snappy_bound(input.len()));
+    let dst = out.tail_from_mut(start, snappy_bound(input.len()));
     let len = encoder.compress(input, dst).map_err(external)?;
-    out.truncate(start + len);
-    Ok(())
-}
-
-#[cfg(feature = "snap")]
-fn compress_snappy_buf(
-    encoder: &mut snap::raw::Encoder,
-    input: &[u8],
-    out: &mut SegmentBuf,
-) -> Result<()> {
-    let dst = out.tail_mut(snappy_bound(input.len()));
-    let len = encoder.compress(input, dst).map_err(external)?;
-    out.advance(len);
+    out.commit_tail(start, len);
     Ok(())
 }
 
@@ -381,42 +489,23 @@ fn zstd(_level: ZstdLevel) -> Result<Codec> {
 }
 
 #[cfg(feature = "zstd")]
-fn compress_zstd(
+fn compress_zstd<O: CompressOut>(
     compressor: &mut zstd::bulk::Compressor<'static>,
     input: &[u8],
-    out: &mut Vec<u8>,
+    out: &mut O,
 ) -> Result<()> {
     let start = out.len();
     out.reserve(zstd::zstd_safe::compress_bound(input.len()));
-
-    // The cursor makes zstd write after the existing bytes, into the
-    // uninitialised spare capacity, and set the length to what it wrote.
-    let mut cursor = std::io::Cursor::new(&mut *out);
-    cursor.set_position(start as u64);
-    compressor
-        .compress_to_buffer(input, &mut cursor)
-        .map_err(external)?;
-
-    Ok(())
-}
-
-#[cfg(feature = "zstd")]
-fn compress_zstd_buf(
-    compressor: &mut zstd::bulk::Compressor<'static>,
-    input: &[u8],
-    out: &mut SegmentBuf,
-) -> Result<()> {
-    let start = out.len();
-    out.reserve(zstd::zstd_safe::compress_bound(input.len()));
-    let vec = out.as_vec_mut();
-    let mut cursor = std::io::Cursor::new(&mut *vec);
-    cursor.set_position(start as u64);
-    compressor
-        .compress_to_buffer(input, &mut cursor)
-        .map_err(external)?;
-    out.sync_len();
-
-    Ok(())
+    out.with_vec_mut(|vec| {
+        // The cursor makes zstd write after the existing bytes, into the
+        // uninitialised spare capacity, and set the length to what it wrote.
+        let mut cursor = std::io::Cursor::new(vec);
+        cursor.set_position(start as u64);
+        compressor
+            .compress_to_buffer(input, &mut cursor)
+            .map_err(external)?;
+        Ok(())
+    })
 }
 
 #[cfg(feature = "lz4")]
@@ -464,20 +553,20 @@ impl Lz4 {
         lz4_flex::block::compress_into_with_table(input, dst, table).map_err(external)
     }
 
-    fn compress_raw(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    fn compress_raw<O: CompressOut>(&mut self, input: &[u8], out: &mut O) -> Result<()> {
         let start = out.len();
         let bound = lz4_flex::block::get_maximum_output_size(input.len());
-        let len = self.compress_into(input, zeroed_tail(out, bound))?;
-        out.truncate(start + len);
+        let len = self.compress_into(input, out.tail_from_mut(start, bound))?;
+        out.commit_tail(start, len);
         Ok(())
     }
 
     /// Hadoop LZ4 framing: one frame with big-endian uncompressed and
     /// compressed sizes followed by one LZ4 block.
-    fn compress_hadoop(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    fn compress_hadoop<O: CompressOut>(&mut self, input: &[u8], out: &mut O) -> Result<()> {
         let start = out.len();
         let bound = lz4_flex::block::get_maximum_output_size(input.len());
-        let dst = zeroed_tail(out, HADOOP_PREFIX_LEN + bound);
+        let dst = out.tail_from_mut(start, HADOOP_PREFIX_LEN + bound);
         let len = self.compress_into(input, &mut dst[HADOOP_PREFIX_LEN..])?;
 
         // Both fit: `compress` limits the input to `MAX_PAGE_LEN` and the
@@ -485,26 +574,8 @@ impl Lz4 {
         let sizes = [input.len(), len].map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         dst[..4].copy_from_slice(&sizes[0].to_be_bytes());
         dst[4..HADOOP_PREFIX_LEN].copy_from_slice(&sizes[1].to_be_bytes());
-        out.truncate(start + HADOOP_PREFIX_LEN + len);
+        out.commit_tail(start, HADOOP_PREFIX_LEN + len);
 
-        Ok(())
-    }
-
-    fn compress_raw_buf(&mut self, input: &[u8], out: &mut SegmentBuf) -> Result<()> {
-        let bound = lz4_flex::block::get_maximum_output_size(input.len());
-        let len = self.compress_into(input, out.tail_mut(bound))?;
-        out.advance(len);
-        Ok(())
-    }
-
-    fn compress_hadoop_buf(&mut self, input: &[u8], out: &mut SegmentBuf) -> Result<()> {
-        let bound = lz4_flex::block::get_maximum_output_size(input.len());
-        let dst = out.tail_mut(HADOOP_PREFIX_LEN + bound);
-        let len = self.compress_into(input, &mut dst[HADOOP_PREFIX_LEN..])?;
-        let sizes = [input.len(), len].map(|n| u32::try_from(n).unwrap_or(u32::MAX));
-        dst[..4].copy_from_slice(&sizes[0].to_be_bytes());
-        dst[4..HADOOP_PREFIX_LEN].copy_from_slice(&sizes[1].to_be_bytes());
-        out.advance(HADOOP_PREFIX_LEN + len);
         Ok(())
     }
 }
@@ -578,73 +649,7 @@ impl Gzip {
     ///
     /// Without [`Grow::Yes`], returns `Ok(false)` where the output space
     /// would have to grow.
-    fn compress(&mut self, input: &[u8], out: &mut Vec<u8>, grow: Grow) -> Result<bool> {
-        use flate2::{FlushCompress, Status};
-
-        let spare = |out: &Vec<u8>| out.capacity() - out.len();
-
-        match grow {
-            Grow::Yes => out.reserve(gzip_bound(input.len())),
-            Grow::No if spare(out) < GZIP_HEADER_LEN => return Ok(false),
-            Grow::No => {}
-        }
-
-        out.extend_from_slice(&self.header);
-        self.deflate.reset();
-        let bound = deflate_bound(input.len());
-        let mut read = 0;
-        let mut finish = input.is_empty();
-        loop {
-            let start = out.len();
-            let left = bound.saturating_sub(self.deflate.total_out() as usize);
-            let window = match out.capacity() - start {
-                0 if grow == Grow::No => return Ok(false),
-                0 => GZ_ENCODER_WINDOW,
-                spare => spare.min(GZ_ENCODER_WINDOW),
-            }
-            .min(left.max(64));
-
-            out.resize(start + window, 0);
-            let (in_before, out_before) = (self.deflate.total_in(), self.deflate.total_out());
-            let flush = if finish {
-                FlushCompress::Finish
-            } else {
-                FlushCompress::None
-            };
-
-            let status = self
-                .deflate
-                .compress(&input[read..], &mut out[start..], flush)
-                .map_err(|e| ParquetError::external(Box::new(e)))?;
-            let consumed = (self.deflate.total_in() - in_before) as usize;
-            let written = (self.deflate.total_out() - out_before) as usize;
-            out.truncate(start + written);
-            read += consumed;
-
-            if status == Status::StreamEnd {
-                break;
-            }
-
-            if consumed == 0 && written == 0 {
-                return Err(ParquetError::general("deflate stopped making progress"));
-            }
-
-            finish |= read == input.len();
-        }
-
-        if grow == Grow::No && spare(out) < GZIP_TRAILER_LEN {
-            return Ok(false);
-        }
-
-        let mut crc = flate2::Crc::new();
-        crc.update(input);
-        out.extend_from_slice(&crc.sum().to_le_bytes());
-        out.extend_from_slice(&crc.amount().to_le_bytes());
-
-        Ok(true)
-    }
-
-    fn compress_buf(&mut self, input: &[u8], out: &mut SegmentBuf, grow: Grow) -> Result<bool> {
+    fn compress<O: CompressOut>(&mut self, input: &[u8], out: &mut O, grow: Grow) -> Result<bool> {
         use flate2::{FlushCompress, Status};
 
         match grow {
@@ -659,6 +664,7 @@ impl Gzip {
         let mut read = 0;
         let mut finish = input.is_empty();
         loop {
+            let start = out.len();
             let left = bound.saturating_sub(self.deflate.total_out() as usize);
             let window = match out.spare_capacity() {
                 0 if grow == Grow::No => return Ok(false),
@@ -680,11 +686,11 @@ impl Gzip {
 
             let status = self
                 .deflate
-                .compress(&input[read..], out.tail_mut(window), flush)
+                .compress(&input[read..], out.tail_from_mut(start, window), flush)
                 .map_err(|e| ParquetError::external(Box::new(e)))?;
             let consumed = (self.deflate.total_in() - in_before) as usize;
             let written = (self.deflate.total_out() - out_before) as usize;
-            out.advance(written);
+            out.commit_tail(start, written);
             read += consumed;
 
             if status == Status::StreamEnd {
@@ -745,55 +751,27 @@ fn brotli_bound(input_len: usize) -> usize {
 }
 
 #[cfg(feature = "brotli")]
-enum BrotliOut<'a> {
-    Vec {
-        out: &'a mut Vec<u8>,
-        start: usize,
-    },
-    Buf {
-        out: &'a mut SegmentBuf,
-        window: usize,
-    },
-}
-
-#[cfg(feature = "brotli")]
-impl BrotliOut<'_> {
-    fn slice_mut(&mut self) -> &mut [u8] {
-        match self {
-            Self::Vec { out, start } => &mut out[*start..],
-            Self::Buf { out, window } => out.tail_mut(*window),
-        }
-    }
-
-    fn grow_by(&mut self, more: usize) {
-        match self {
-            Self::Vec { out, .. } => {
-                zeroed_tail(out, more);
-            }
-            Self::Buf { out, window } => {
-                out.reserve(*window + more);
-                *window += more;
-            }
-        }
-    }
-}
-
-#[cfg(feature = "brotli")]
 impl Brotli {
     /// Runs the operations `parquet`'s codec runs, so that the output is the
     /// same: `PROCESS` over all of `input`, `FLUSH`, then `FINISH` (from
     /// dropping the writer). Without [`Grow::Yes`], returns `Ok(false)`
     /// where the output space would have to grow.
+    #[cold]
     #[inline(never)]
-    fn compress_into(
-        &self,
-        input: &[u8],
-        out: &mut BrotliOut<'_>,
-        grow: Grow,
-    ) -> Result<(bool, usize)> {
+    fn compress_into<O: CompressOut>(&self, input: &[u8], out: &mut O, grow: Grow) -> Result<bool> {
         use brotli::enc::encode::{
             BrotliEncoderDestroyInstance, BrotliEncoderOperation, BrotliEncoderParameter,
             BrotliEncoderStateStruct,
+        };
+
+        let start = out.len();
+        let mut window = match grow {
+            Grow::Yes => {
+                let bound = brotli_bound(input.len());
+                out.reserve(bound);
+                bound
+            }
+            Grow::No => brotli_bound(input.len()).min(out.spare_capacity()),
         };
 
         let mut state = BrotliEncoderStateStruct::new(brotli::enc::StandardAlloc::default());
@@ -812,7 +790,7 @@ impl Brotli {
             BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
         ] {
             loop {
-                let dst = out.slice_mut();
+                let dst = out.tail_from_mut(start, window);
                 let mut available_in = input.len() - read;
                 let mut available_out = dst.len() - written;
                 let ok = state.compress_stream(
@@ -849,7 +827,7 @@ impl Brotli {
                     }
 
                     let more = (input.len() >> 3).max(4096);
-                    out.grow_by(more);
+                    window += more;
                 }
             }
 
@@ -859,38 +837,10 @@ impl Brotli {
         }
 
         BrotliEncoderDestroyInstance(&mut state);
-        result.map(|ok| (ok, written))
-    }
-
-    fn compress(&self, input: &[u8], out: &mut Vec<u8>, grow: Grow) -> Result<bool> {
-        let start = out.len();
-        let first = match grow {
-            Grow::Yes => brotli_bound(input.len()),
-            Grow::No => brotli_bound(input.len()).min(out.capacity() - start),
-        };
-        zeroed_tail(out, first);
-        let mut target = BrotliOut::Vec { out, start };
-        let res = self.compress_into(input, &mut target, grow);
-        let written = res.as_ref().map_or(0, |&(_, w)| w);
-        out.truncate(start + written);
-        res.map(|(ok, _)| ok)
-    }
-
-    fn compress_buf(&self, input: &[u8], out: &mut SegmentBuf, grow: Grow) -> Result<bool> {
-        let window = match grow {
-            Grow::Yes => {
-                let bound = brotli_bound(input.len());
-                out.reserve(bound);
-                bound
-            }
-            Grow::No => brotli_bound(input.len()).min(out.spare_capacity()),
-        };
-        let mut target = BrotliOut::Buf { out, window };
-        let res = self.compress_into(input, &mut target, grow);
-        if let Ok((true, written)) = res {
-            out.advance(written);
+        if matches!(result, Ok(true)) {
+            out.commit_tail(start, written);
         }
-        res.map(|(ok, _)| ok)
+        result
     }
 }
 

@@ -6,15 +6,13 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{WordMask, low_bits};
 
 use crate::bitpack::{BitPackedSlice, read_u64_le, unpack_stream_max};
-use crate::buffers::reserve;
+use crate::buffers::{is_erased_aligned, is_erased_width, reserve};
 use crate::rle::{HybridDecoder, Run};
 use par1_ir::Pod;
 
 use crate::compact::compact_u32_word;
 
-use super::{
-    BLOCK, check_indices, check_max, eof, is_erased_aligned, is_erased_width, is_lut_width, lut,
-};
+use super::{BLOCK, check_indices, check_max, eof, is_lut_width, lut};
 
 type FillFn = unsafe fn(*const u8, u32, *mut u8, usize);
 type GatherFn = unsafe fn(*const u8, usize, &lut::PreparedLut, &[u32], *mut u8, bool, bool);
@@ -305,7 +303,10 @@ fn select_packed(
                         let chunk: &[u32; 64] = block[base..base + 64]
                             .try_into()
                             .expect("dwidth == 64 fits in block");
-                        out_k += compact_u32_word(dw, chunk, &mut compact_buf[out_k..]);
+                        // SAFETY: `compact_buf` holds `BLOCK + 64` slots and
+                        // `out_k <= base <= BLOCK - 64`, leaving at least 128 (>= 64)
+                        // writable `u32` slots for SIMD overshoot.
+                        out_k += unsafe { compact_u32_word(dw, chunk, &mut compact_buf[out_k..]) };
                     } else {
                         let mut bits = dw;
                         while bits != 0 {
@@ -429,32 +430,20 @@ fn select_dict_to(
     Ok(())
 }
 
-/// Validates `mask_words` and computes how many entries are selected, skipping
+/// Returns the verified count of selected entries in `mask`, skipping
 /// `indices` immediately when zero rows match.
 #[inline(never)]
-fn prepare_mask<'a>(
-    indices: &mut HybridDecoder<'_>,
-    mask_words: &'a [u64],
-    mask_bit_offset: usize,
-    len: usize,
-    known_selected: Option<usize>,
-) -> Result<Option<(WordMask<'a>, usize)>> {
-    let mask = WordMask::try_new(mask_words, mask_bit_offset, len)?;
+fn prepare_mask(indices: &mut HybridDecoder<'_>, mask: WordMask<'_>) -> Result<usize> {
+    let len = mask.len();
     if len == 0 {
-        return Ok(None);
+        return Ok(0);
     }
-    let selected = match known_selected {
-        Some(k) => {
-            debug_assert_eq!(k, mask.count_range(0, len));
-            k
-        }
-        None => mask.count_range(0, len),
-    };
+    let selected = mask.valid_count();
     if selected == 0 {
         indices.skip(len)?;
-        return Ok(None);
+        return Ok(0);
     }
-    Ok(Some((mask, selected)))
+    Ok(selected)
 }
 
 /// Non-generic width dispatcher compiled once inside `par1-kernel`.
@@ -532,24 +521,20 @@ fn select_fallback_to<T: Copy>(
     select_dict_to(indices, &ops, mask, dst, selected)
 }
 
-/// Appends the values selected by the `len` bits starting at `mask_bit_offset`
-/// in `mask_words` from the next `len` dense indices of `indices` to `out`,
-/// returning the number of selected values appended.
+/// Appends the values selected by `mask` from the next `mask.len()` dense
+/// indices of `indices` to `out`, returning the number of selected values
+/// appended.
 #[inline]
 pub(super) fn select_slice<T: Pod>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
-    mask_words: &[u64],
-    mask_bit_offset: usize,
-    len: usize,
-    known_selected: Option<usize>,
+    mask: WordMask<'_>,
     out: &mut Vec<T>,
 ) -> Result<usize> {
-    let Some((mask, selected)) =
-        prepare_mask(indices, mask_words, mask_bit_offset, len, known_selected)?
-    else {
+    let selected = prepare_mask(indices, mask)?;
+    if selected == 0 {
         return Ok(0);
-    };
+    }
     reserve(out, selected)?;
     let start = out.len();
     let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
@@ -592,27 +577,22 @@ pub fn select_dict_dense<T: Pod>(
     len: usize,
     out: &mut Vec<T>,
 ) -> Result<usize> {
-    select_slice(indices, dict, mask_words, mask_bit_offset, len, None, out)
+    let mask = WordMask::try_new(mask_words, mask_bit_offset, len)?;
+    select_slice(indices, dict, mask, out)
 }
 
-/// Like [`select_dict_dense`], skipping the upfront popcount scan when the
-/// caller already knows `known_selected`.
-pub fn select_dict_dense_counted<T: Pod>(
+/// Appends `dict[k]` for each position whose bit is set in `mask` (LSB-first),
+/// consuming `mask.len()` dense indices from `indices` and returning the number
+/// of values appended.
+///
+/// Reuses any verified set-bit count carried by `mask` without rescanning the
+/// bitmap. Only selected indices are bounds-checked against `dict.len()`. On
+/// error, `out` is left unchanged.
+pub fn select_dict_dense_mask<T: Pod>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
-    mask_words: &[u64],
-    mask_bit_offset: usize,
-    len: usize,
-    known_selected: Option<usize>,
+    mask: WordMask<'_>,
     out: &mut Vec<T>,
 ) -> Result<usize> {
-    select_slice(
-        indices,
-        dict,
-        mask_words,
-        mask_bit_offset,
-        len,
-        known_selected,
-        out,
-    )
+    select_slice(indices, dict, mask, out)
 }

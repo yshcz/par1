@@ -13,27 +13,10 @@ use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 use super::super::pattern::{CompiledContains, LoweredLike, compile_like};
 use super::super::{ColumnPred, ScalarValue};
 use super::bind_float::{bind_float16, bind_float32, bind_float64};
+use super::bound::{bind_bound, string_pred_invalid};
 use super::{
     BytesPred, CmpPred, CompiledPredKind, MS_PER_DAY, OrdPred, TypedPred, fixed_byte_width,
 };
-
-#[cold]
-#[inline(never)]
-pub(super) fn string_pred_invalid() -> ParquetError {
-    ParquetError::invalid_input(
-        "StartsWith/EndsWith/Contains/NotContains/Like is only valid on string or binary columns",
-    )
-}
-
-/// A bound of a [`ColumnPred::Range`] with its scalar read by `scalar`.
-pub(super) fn bind_bound<T>(
-    bound: Option<&(ScalarValue, bool)>,
-    scalar: impl Fn(&ScalarValue) -> Result<T>,
-) -> Result<Option<(T, bool)>> {
-    bound
-        .map(|(value, inclusive)| Ok((scalar(value)?, *inclusive)))
-        .transpose()
-}
 
 /// Binds a non-`IsNull`/non-`IsNotNull` [`ColumnPred`] to `val_ty` and
 /// `physical`.

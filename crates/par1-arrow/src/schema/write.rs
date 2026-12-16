@@ -42,7 +42,7 @@ pub fn arrow_to_parquet_schema(
     coerce_types: bool,
     schema_root: Option<&str>,
 ) -> Result<SchemaDescriptor> {
-    crate::schema::depth::check_depth(schema.fields().iter().map(|f| f.data_type()))?;
+    super::depth::check_depth(schema.fields().iter().map(|f| f.data_type()))?;
     if schema
         .fields()
         .iter()
@@ -50,7 +50,7 @@ pub fn arrow_to_parquet_schema(
     {
         return Err(negative_fsb_error(schema, coerce_types));
     }
-    let ir = crate::arrow_to_ir::write_schema_inner(schema)?;
+    let ir = super::arrow_to_ir::write_schema_inner(schema)?;
     let root = Some(schema_root.unwrap_or(DEFAULT_SCHEMA_ROOT));
     par1_ir::schema::ir_to_parquet_schema(&ir, coerce_types, root)
 }
@@ -112,7 +112,7 @@ fn negative_fsb_error(schema: &Schema, coerce_types: bool) -> ParquetError {
             .collect::<Vec<_>>(),
         schema.metadata().clone(),
     );
-    if let Err(err) = crate::arrow_to_ir::write_schema_inner(&sanitized) {
+    if let Err(err) = super::arrow_to_ir::write_schema_inner(&sanitized) {
         return err;
     }
     for field in schema.fields() {
@@ -164,7 +164,7 @@ fn check_field_negative_fsb(field: &Field, effective_name: &str, coerce_types: b
         }
         _ => {
             let single = Schema::new(vec![field.clone().with_name(effective_name)]);
-            let ir = crate::arrow_to_ir::write_schema_inner(&single)?;
+            let ir = super::arrow_to_ir::write_schema_inner(&single)?;
             par1_ir::schema::ir_to_parquet_schema(&ir, coerce_types, None).map(|_| ())
         }
     }

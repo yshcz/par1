@@ -63,12 +63,17 @@ impl WriteOptions {
 
     /// Whether to embed the Arrow schema under the `ARROW:schema` key in file
     /// metadata (defaults to `true`).
+    ///
+    /// Requires the `ipc` feature; when `ipc` is disabled, this option is a
+    /// no-op and no `ARROW:schema` metadata entry is written.
     pub fn with_embed_arrow_schema(mut self, embed: bool) -> Self {
         self.embed_arrow_schema = embed;
         self
     }
 
-    /// Whether the Arrow schema is embedded in file metadata.
+    /// Whether embedding the Arrow schema in file metadata is enabled.
+    ///
+    /// Embedding is a no-op when the `ipc` feature is disabled.
     pub fn embed_arrow_schema(&self) -> bool {
         self.embed_arrow_schema
     }
@@ -462,6 +467,7 @@ impl WriteOptions {
                 Some(native.schema_root().unwrap_or(DEFAULT_SCHEMA_ROOT)),
             )?,
         };
+        // Embedding is a no-op when the `ipc` feature is disabled.
         if self.embed_arrow_schema {
             let kvs = native.key_value_metadata();
             let mut metadata = (!kvs.is_empty()).then(|| kvs.to_vec());

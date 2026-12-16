@@ -158,13 +158,14 @@ impl PageQueue {
     }
 
     /// Ensures the front page holds unread levels, stepping `advanced` over
-    /// sparse gaps and whole data pages accepted by `skip_page`.
+    /// sparse gaps accepted by `allow_gap` and whole data pages accepted by
+    /// `skip_page`, and rejecting sparse pages positioned behind the cursor.
     pub(super) fn ensure_front_page_or_gap(
         &mut self,
         stream: &mut PageHeaderStream,
-        (base_row, target): (u64, usize),
-        advanced: &mut usize,
-        (level_stream, fresh, num_rows): (&mut u64, &mut bool, u64),
+        (base_row, target, num_rows): (u64, usize, u64),
+        (advanced, level_stream, fresh): (&mut usize, &mut u64, &mut bool),
+        mut allow_gap: impl FnMut(usize) -> bool,
         mut skip_page: impl FnMut(&DataHeader, usize) -> Option<usize>,
         mut load_page: impl FnMut(&mut PageHeaderStream, &DataHeader, (u64, u64)) -> Result<LeafPage>,
     ) -> Result<FrontPage> {
@@ -177,6 +178,13 @@ impl PageQueue {
                 None => {
                     let Some(header) = stream.next_data_page()? else {
                         if stream.is_sparse() {
+                            let rem = target - *advanced;
+                            if rem > 0 && !allow_gap(rem) {
+                                return Err(ParquetError::general_fmt(format_args!(
+                                    "sparse page stream ended at row {} before requested row",
+                                    base_row + *advanced as u64
+                                )));
+                            }
                             *advanced = target;
                         }
                         return Ok(FrontPage::Eof);
@@ -186,20 +194,26 @@ impl PageQueue {
                     }
                     let current_row = base_row + *advanced as u64;
                     let rem = target - *advanced;
-                    let header =
-                        match stream.step_gap(header, current_row, rem, true, false, |_| true)? {
-                            GapOutcome::Aligned(h) => h,
-                            GapOutcome::Covered(adv) => {
-                                *fresh = true;
-                                *advanced += adv;
-                                return Ok(FrontPage::ReachedTarget);
-                            }
-                            GapOutcome::Crossed { header, gap } => {
-                                *fresh = true;
-                                *advanced += gap;
-                                header
-                            }
-                        };
+                    let header = match stream.step_gap(
+                        header,
+                        current_row,
+                        rem,
+                        true,
+                        true,
+                        &mut allow_gap,
+                    )? {
+                        GapOutcome::Aligned(h) => h,
+                        GapOutcome::Covered(adv) => {
+                            *fresh = true;
+                            *advanced += adv;
+                            return Ok(FrontPage::ReachedTarget);
+                        }
+                        GapOutcome::Crossed { header, gap } => {
+                            *fresh = true;
+                            *advanced += gap;
+                            header
+                        }
+                    };
                     let rem = target - *advanced;
                     if let Some(skipped_rows) = skip_page(&header, rem) {
                         *advanced += skipped_rows;
@@ -254,4 +268,109 @@ pub(super) fn load_repeated_page(
         held: PAGE_BYTES + body as u64,
         row_bounded,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
+    use par1_format::types::{CompressionCodec, Encoding};
+
+    use super::*;
+    use crate::page::{Pages, SparsePage};
+
+    fn sparse_page(first_row: u64, rows: u32) -> SparsePage {
+        let body = vec![0u8; rows as usize * 4];
+        let mut buf = Vec::new();
+        encode_data_page_v1_header(
+            &mut buf,
+            &DataPageV1Header {
+                uncompressed_size: body.len(),
+                compressed_size: body.len(),
+                crc: None,
+                num_values: rows,
+                encoding: Encoding::PLAIN,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        buf.extend_from_slice(&body);
+        SparsePage {
+            page_ordinal: 1,
+            file_offset: 64,
+            first_row_index: first_row,
+            row_count: u64::from(rows),
+            bytes: Bytes::from(buf),
+        }
+    }
+
+    fn sparse_stream(pages: Vec<SparsePage>) -> PageHeaderStream {
+        PageHeaderStream::new(
+            Pages::try_new_sparse(
+                None,
+                VecDeque::from(pages),
+                CompressionCodec::UNCOMPRESSED,
+                1 << 20,
+                false,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn ensure_front_page_checks_sparse_gap_predicate_and_behind_cursor() {
+        let mut queue = PageQueue::new();
+        let mut stream = sparse_stream(vec![sparse_page(4, 2)]);
+        let (mut advanced, mut level_stream, mut fresh) = (0, 0, false);
+        let res = queue.ensure_front_page_or_gap(
+            &mut stream,
+            (0, 6, 6),
+            (&mut advanced, &mut level_stream, &mut fresh),
+            |_| false,
+            |_, _| None,
+            |_, _, _| unreachable!("gap rejection precedes page load"),
+        );
+        assert!(res.is_err());
+
+        let mut stream = sparse_stream(vec![sparse_page(4, 2)]);
+        let (mut advanced, mut level_stream, mut fresh) = (0, 0, false);
+        let front = queue
+            .ensure_front_page_or_gap(
+                &mut stream,
+                (0, 4, 6),
+                (&mut advanced, &mut level_stream, &mut fresh),
+                |_| true,
+                |_, _| None,
+                |_, _, _| unreachable!("covered gap precedes page load"),
+            )
+            .unwrap();
+        assert!(matches!(front, FrontPage::ReachedTarget));
+        assert_eq!(advanced, 4);
+
+        let mut stream = sparse_stream(vec![sparse_page(4, 2)]);
+        let (mut advanced, mut level_stream, mut fresh) = (0, 0, false);
+        let behind = queue.ensure_front_page_or_gap(
+            &mut stream,
+            (6, 2, 8),
+            (&mut advanced, &mut level_stream, &mut fresh),
+            |_| true,
+            |_, _| None,
+            |_, _, _| unreachable!("behind-cursor page must be rejected"),
+        );
+        assert!(behind.is_err());
+
+        let mut stream = sparse_stream(Vec::new());
+        let (mut advanced, mut level_stream, mut fresh) = (0, 0, false);
+        let eof = queue.ensure_front_page_or_gap(
+            &mut stream,
+            (0, 2, 2),
+            (&mut advanced, &mut level_stream, &mut fresh),
+            |_| false,
+            |_, _| None,
+            |_, _, _| unreachable!("empty stream has no page to load"),
+        );
+        assert!(eof.is_err());
+    }
 }

@@ -5,7 +5,35 @@
 use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::Offset;
+use par1_ir::{Offset, Pod};
+
+/// Alignment of the erased scalar unit chosen for `width` bytes.
+#[inline(always)]
+pub(crate) const fn erased_unit_align(width: usize) -> usize {
+    match width {
+        1 => align_of::<u8>(),
+        2 => align_of::<u16>(),
+        4 => align_of::<u32>(),
+        8 => align_of::<u64>(),
+        12 => align_of::<[u8; 12]>(),
+        16 => align_of::<u128>(),
+        32 => align_of::<[u128; 2]>(),
+        _ => usize::MAX,
+    }
+}
+
+/// Whether `T` satisfies the alignment of its erased scalar unit.
+#[inline(always)]
+pub(crate) const fn is_erased_aligned<T>() -> bool {
+    align_of::<T>() >= erased_unit_align(size_of::<T>())
+}
+
+/// Returns `true` when `T`'s byte width matches one of the width-erased
+/// scalar kernels (`1, 2, 4, 8, 12, 16, 32` bytes).
+#[inline(always)]
+pub(crate) const fn is_erased_width<T: Pod>() -> bool {
+    matches!(size_of::<T>(), 1 | 2 | 4 | 8 | 12 | 16 | 32)
+}
 
 /// Bytes past the values that [`ByteOut`] keeps reserved and may write, to
 /// copy a value of up to 64 bytes in one move of 16 or 64.
@@ -476,8 +504,21 @@ impl<'a, O: Offset> ByteOut<'a, O> {
     /// appended, and the offsets of their starts.
     pub(crate) fn appended(&mut self) -> (usize, &[u8], &[O]) {
         self.set_lens();
-        let starts = &self.offsets[self.first..self.len - 1];
-        (self.base, &self.values[self.base..], starts)
+        // Refresh cached raw pointers after updating vector lengths, then
+        // derive the returned shared slices from them so any subsequent push
+        // through `self.dst` and `self.off` keeps valid provenance.
+        // SAFETY: `self.base + self.used <= self.values.capacity()` with
+        // `self.used` initialized bytes starting at `self.base`, and
+        // `self.first < self.len <= self.cap` with `self.len` initialized
+        // offsets starting at `self.off`.
+        unsafe {
+            self.dst = self.values.as_mut_ptr().add(self.base);
+            self.off = self.offsets.as_mut_ptr();
+            let values = std::slice::from_raw_parts(self.dst, self.used);
+            let starts =
+                std::slice::from_raw_parts(self.off.add(self.first), self.len - 1 - self.first);
+            (self.base, values, starts)
+        }
     }
 
     /// Keeps the values appended, and returns their number.
@@ -621,6 +662,7 @@ mod tests {
             assert!(out.push(&[7; 30], 20).unwrap());
             assert!(out.push(&[8; 5], 5).unwrap());
             assert!(!out.push(&[9; 16], 16).unwrap());
+            assert_eq!(out.appended().2, [2, 22]);
             assert!(out.push(&[9; 15], 15).unwrap());
             assert_eq!(out.appended().2, [2, 22, 27]);
             assert_eq!(out.finish(), 3);

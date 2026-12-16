@@ -22,7 +22,7 @@ use par1_format::errors::{ParquetError, Result};
 const MAX_GROUPS: usize = 60;
 
 /// Largest run length the format allows.
-const MAX_RUN: usize = i32::MAX as usize;
+pub(crate) const MAX_RUN: usize = i32::MAX as usize;
 
 /// Bits of the largest of the keys `0..n`.
 pub fn key_bit_width(n: usize) -> u8 {

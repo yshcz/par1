@@ -71,7 +71,8 @@ pub struct FileDecoder {
 impl FileDecoder {
     /// Builds a pull-driven Arrow decoder for `metadata` with `options`.
     pub fn try_new(metadata: PreparedMetadata, options: ReadOptions) -> Result<Self> {
-        let native = par1_reader::FileDecoder::try_new(metadata.native.clone(), options.native)?;
+        let native =
+            par1_reader::FileDecoder::try_new(metadata.native.clone(), options.into_native())?;
 
         // An unprojected read retains the native metadata's schema. Its
         // Arrow counterpart was already assembled when opening that metadata.
@@ -326,6 +327,7 @@ impl Iterator for RowGroupDecoder {
 #[derive(Debug, Clone, Default)]
 pub struct ReadOptions {
     native: par1_reader::ReadOptions,
+    filters: Vec<Filter>,
 }
 
 impl ReadOptions {
@@ -382,15 +384,13 @@ impl ReadOptions {
 
     /// Adds a filter; a row is returned if it passes every filter.
     pub fn with_filter(mut self, filter: Filter) -> Self {
-        self.native = self.native.with_filter(filter.into_native());
+        self.filters.push(filter);
         self
     }
 
     /// Adds filters; a row is returned if it passes every filter.
     pub fn with_filters(mut self, filters: impl IntoIterator<Item = Filter>) -> Self {
-        self.native = self
-            .native
-            .with_filters(filters.into_iter().map(Filter::into_native));
+        self.filters.extend(filters);
         self
     }
 
@@ -452,6 +452,15 @@ impl ReadOptions {
     pub fn with_verify_checksums(mut self, verify: bool) -> Self {
         self.native = self.native.with_verify_checksums(verify);
         self
+    }
+
+    fn into_native(self) -> par1_reader::ReadOptions {
+        if self.filters.is_empty() {
+            self.native
+        } else {
+            self.native
+                .with_filters(self.filters.into_iter().map(Filter::into_native))
+        }
     }
 }
 
@@ -889,5 +898,180 @@ mod tests {
             panic!("ready source must complete immediately");
         };
         assert_eq!(next.unwrap().unwrap().num_rows(), 3);
+    }
+
+    #[test]
+    fn cloned_read_options_adapts_arrow_filters_per_file_schema() {
+        use std::future::ready;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        use arrow_array::{Array, BooleanArray, Float32Array};
+
+        use super::super::{ArrayFilter, ColumnTarget};
+
+        struct ReadyAsync(Bytes);
+
+        impl AsyncReadAt for ReadyAsync {
+            fn size(&self) -> IoFuture<u64> {
+                Box::pin(ready(Ok(self.0.len() as u64)))
+            }
+
+            fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+                Box::pin(ready(self.0.read_at(range)))
+            }
+
+            fn read_suffix(&self, len: u64) -> Option<IoFuture<(u64, Bytes)>> {
+                let size = self.0.len() as u64;
+                let start = size.saturating_sub(len);
+                Some(Box::pin(ready(
+                    self.0.read_at(start..size).map(|tail| (size, tail)),
+                )))
+            }
+        }
+
+        fn eval_values(
+            values: &dyn Array,
+            int_pred: fn(i32) -> bool,
+            float_pred: fn(f32) -> bool,
+        ) -> BooleanArray {
+            let mask = if let Some(ints) = values.as_any().downcast_ref::<Int32Array>() {
+                ints.values()
+                    .iter()
+                    .copied()
+                    .map(int_pred)
+                    .collect::<Vec<_>>()
+            } else if let Some(floats) = values.as_any().downcast_ref::<Float32Array>() {
+                floats
+                    .values()
+                    .iter()
+                    .copied()
+                    .map(float_pred)
+                    .collect::<Vec<_>>()
+            } else {
+                panic!("unexpected array type: {:?}", values.data_type());
+            };
+            BooleanArray::from(mask)
+        }
+
+        struct PositiveFilter;
+
+        impl ArrayFilter for PositiveFilter {
+            fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
+                Ok(eval_values(values, |v| v > 0, |v| v > 0.0))
+            }
+        }
+
+        fn write_batch(batch: &RecordBatch) -> Bytes {
+            let mut buf = Vec::new();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
+            writer.write(batch).unwrap();
+            writer.close().unwrap();
+            Bytes::from(buf)
+        }
+
+        fn read_async(bytes: Bytes, options: ReadOptions) -> Vec<RecordBatch> {
+            let mut cx = Context::from_waker(Waker::noop());
+            let Poll::Ready(reader) =
+                pin!(AsyncParquetReader::open_with(ReadyAsync(bytes), options)).poll(&mut cx)
+            else {
+                panic!("ready source must complete immediately");
+            };
+            let mut reader = reader.unwrap();
+            let mut out = Vec::new();
+            loop {
+                let Poll::Ready(next) = pin!(reader.next_batch()).poll(&mut cx) else {
+                    panic!("ready source must complete immediately");
+                };
+                match next.unwrap() {
+                    Some(batch) => out.push(batch),
+                    None => return out,
+                }
+            }
+        }
+
+        let int_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![-5_i32, 3, 12]))],
+        )
+        .unwrap();
+        let float_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Float32, false)])),
+            vec![Arc::new(Float32Array::from(vec![-1.5_f32, 4.5, 20.0]))],
+        )
+        .unwrap();
+        let int_file = write_batch(&int_batch);
+        let float_file = write_batch(&float_batch);
+
+        let options = ReadOptions::new()
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Name("v".to_owned()),
+                filter: Arc::new(PositiveFilter),
+            })
+            .with_filter(Filter::Batch {
+                projection: Projection::Leaves(vec![0]),
+                filter: Arc::new(|batch: &RecordBatch| {
+                    Ok(eval_values(
+                        batch.column(0).as_ref(),
+                        |v| v < 10,
+                        |v| v < 10.0,
+                    ))
+                }),
+            });
+
+        let sync_int: Vec<i32> = ParquetReader::open_with(int_file.clone(), options.clone())
+            .unwrap()
+            .flat_map(|b| {
+                b.unwrap()
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        let sync_float: Vec<f32> = ParquetReader::open_with(float_file.clone(), options.clone())
+            .unwrap()
+            .flat_map(|b| {
+                b.unwrap()
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(sync_int, vec![3]);
+        assert_eq!(sync_float, vec![4.5]);
+
+        let async_int: Vec<i32> = read_async(int_file, options.clone())
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let async_float: Vec<f32> = read_async(float_file, options)
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(async_int, vec![3]);
+        assert_eq!(async_float, vec![4.5]);
     }
 }

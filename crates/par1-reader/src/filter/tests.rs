@@ -8,13 +8,13 @@ use par1_format::types::{
 };
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::{IrBuf, RawBuf};
-use par1_ir::column::{Int256, Scalar};
+use par1_ir::column::{DictKeys, Int256, Scalar, SharedDict};
 use par1_ir::offset::Offsets;
 use par1_ir::schema::read::{
     Int96Timestamp, ReadSchemaOptions, SchemaMapping, parquet_to_requested, parquet_to_schema,
 };
 use par1_ir::schema::{DictKey, FieldMatching, IrField, IrSchema, IrType, TimeUnit};
-use par1_ir::values::{DictKeys, SharedDict, Utf8Values};
+use par1_ir::values::Utf8Values;
 use par1_ir::{BitBuf, IrBatch, IrColumn, Validity};
 
 use super::compile::{

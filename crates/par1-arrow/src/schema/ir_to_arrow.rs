@@ -6,7 +6,7 @@ use arrow_schema::{DataType as A, Field as ArrowField, Schema as ArrowSchema};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::schema::{DictKey, IntervalUnit, IrField, IrMap, IrSchema, IrType as I, TimeUnit};
 
-use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
+use super::depth::{MAX_TYPE_DEPTH, next_depth};
 
 /// Translates an IR schema to Arrow without touching any column data.
 pub fn schema_to_arrow(schema: &IrSchema) -> Result<arrow_schema::SchemaRef> {
@@ -240,8 +240,8 @@ fn scalar_type_to_arrow(data: &I) -> Result<A> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::arrow_to_ir::{schema_from_arrow, type_from_arrow_checked};
     use super::*;
-    use crate::arrow_to_ir::type_from_arrow_checked;
 
     #[test]
     fn translates_field_metadata_and_schema_shape() {
@@ -251,7 +251,7 @@ mod tests {
             vec![arrow_field],
             [("source".to_owned(), "test".to_owned())],
         );
-        let native = crate::arrow_to_ir::schema_from_arrow(&arrow).unwrap();
+        let native = schema_from_arrow(&arrow).unwrap();
         assert_eq!(schema_to_arrow(&native).unwrap().as_ref(), &arrow);
     }
 

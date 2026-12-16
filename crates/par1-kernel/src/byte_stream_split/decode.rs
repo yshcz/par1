@@ -30,10 +30,12 @@
 use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::bit::WordMask;
 
-use crate::bitpack::low_bits;
 use crate::buffers::{as_uninit, reserve};
 use crate::compact::CompactPrimitive;
+#[cfg(target_endian = "little")]
+use crate::dispatch::{CpuToken, KernelRunner};
 use crate::plain::PlainValue;
 use crate::plain::decode::{DecimalNative, MAX_DECIMAL_LEN, decimal_error, decode_decimal};
 
@@ -290,21 +292,17 @@ impl<'a> ByteStreamSplitDecoder<'a> {
         Ok(())
     }
 
-    /// Appends the values selected by `words` (`len` bits starting at
-    /// `bit_offset`, with `selected` set bits) to `out` and advances `self` by
-    /// `len` values.
+    /// Appends the values selected by `mask` to `out` and advances `self` by
+    /// `mask.len()` values.
     ///
     /// When selectivity is at most 12.5% (`selected * 8 <= len`), gathers only
     /// the selected bytes directly from each plane without transposing
     /// unselected rows. Otherwise transposes active 256-value chunks on the
-    /// stack and compacts selected lanes into `out`.
+    /// stack and compacts selected lanes directly into `out`'s spare capacity.
     #[inline]
     pub fn select_dense_into<T: PlainValue + CompactPrimitive + Default>(
         &mut self,
-        words: &[u64],
-        bit_offset: usize,
-        len: usize,
-        selected: usize,
+        mask: WordMask<'_>,
         out: &mut Vec<T>,
     ) -> Result<()> {
         #[cfg(target_endian = "little")]
@@ -313,211 +311,246 @@ impl<'a> ByteStreamSplitDecoder<'a> {
                 assert!(size_of::<T>() == size_of::<T::PlainBytes>());
                 assert!(align_of::<T>() == size_of::<T>());
             }
+            let len = mask.len();
+            self.check_width(T::WIDTH)?;
+            self.check_count(len)?;
+            let selected = mask.valid_count();
+            if selected == 0 {
+                self.pos += len;
+                return Ok(());
+            }
+            // Reserve 8 extra slack slots for dense SIMD compaction so wide
+            // compress-store writes stay within spare capacity on every block.
+            let extra = if selected.saturating_mul(8) <= len {
+                selected
+            } else {
+                selected.saturating_add(8)
+            };
+            reserve(out, extra)?;
+            let spare = out.spare_capacity_mut();
+            let spare_cap = spare.len();
+            let dst = spare.as_mut_ptr();
             // SAFETY: `PlainValue` is sealed to `{u16, i32, u32, f32, i64, u64, f64}`,
-            // all with identical size/alignment and layout to `u16`/`u32`/`u64`.
+            // all padding-free with `align == size`. `check_width` and `check_count`
+            // succeeded above, `selected == mask.valid_count()`, and `dst` holds
+            // `spare_cap >= selected` writable aligned slots.
             unsafe {
                 match size_of::<T>() {
-                    2 => {
-                        let v: &mut Vec<u16> = &mut *std::ptr::from_mut(out).cast();
-                        self.select_dense_u16(words, bit_offset, len, selected, v)
-                    }
-                    4 => {
-                        let v: &mut Vec<u32> = &mut *std::ptr::from_mut(out).cast();
-                        self.select_dense_u32(words, bit_offset, len, selected, v)
-                    }
-                    8 => {
-                        let v: &mut Vec<u64> = &mut *std::ptr::from_mut(out).cast();
-                        self.select_dense_u64(words, bit_offset, len, selected, v)
-                    }
+                    2 => self.select_dense_u16(mask, selected, dst.cast::<u16>(), spare_cap),
+                    4 => self.select_dense_u32(mask, selected, dst.cast::<u32>(), spare_cap),
+                    8 => self.select_dense_u64(mask, selected, dst.cast::<u64>(), spare_cap),
                     _ => unreachable!("unsupported PlainValue width"),
                 }
             }
+            // SAFETY: `select_dense_*` initialized exactly `selected` elements after `out.len()`.
+            unsafe { out.set_len(out.len() + selected) };
+            Ok(())
         }
 
         #[cfg(not(target_endian = "little"))]
-        self.select_dense_map_into(words, bit_offset, len, selected, out, |v: T| v)
+        self.select_dense_map_into(mask, out, |v: T| v)
     }
 
     #[cfg(target_endian = "little")]
     #[inline(never)]
-    fn select_dense_u16(
+    unsafe fn select_dense_u16(
         &mut self,
-        words: &[u64],
-        bit_offset: usize,
-        len: usize,
+        mask: WordMask<'_>,
         selected: usize,
-        out: &mut Vec<u16>,
-    ) -> Result<()> {
-        self.select_dense_unit(words, bit_offset, len, selected, out)
+        dst: *mut u16,
+        spare_cap: usize,
+    ) {
+        // SAFETY: forwarded from `select_dense_into`.
+        unsafe { self.select_dense_unit(mask, selected, dst, spare_cap) };
     }
 
     #[cfg(target_endian = "little")]
     #[inline(never)]
-    fn select_dense_u32(
+    unsafe fn select_dense_u32(
         &mut self,
-        words: &[u64],
-        bit_offset: usize,
-        len: usize,
+        mask: WordMask<'_>,
         selected: usize,
-        out: &mut Vec<u32>,
-    ) -> Result<()> {
-        self.select_dense_unit(words, bit_offset, len, selected, out)
+        dst: *mut u32,
+        spare_cap: usize,
+    ) {
+        // SAFETY: forwarded from `select_dense_into`.
+        unsafe { self.select_dense_unit(mask, selected, dst, spare_cap) };
     }
 
     #[cfg(target_endian = "little")]
     #[inline(never)]
-    fn select_dense_u64(
+    unsafe fn select_dense_u64(
         &mut self,
-        words: &[u64],
-        bit_offset: usize,
-        len: usize,
+        mask: WordMask<'_>,
         selected: usize,
-        out: &mut Vec<u64>,
-    ) -> Result<()> {
-        self.select_dense_unit(words, bit_offset, len, selected, out)
+        dst: *mut u64,
+        spare_cap: usize,
+    ) {
+        // SAFETY: forwarded from `select_dense_into`.
+        unsafe { self.select_dense_unit(mask, selected, dst, spare_cap) };
     }
 
+    /// Writes the `selected == mask.valid_count()` values selected by `mask`
+    /// into `dst` (writable for `spare_cap >= selected` aligned elements) and
+    /// advances `self` by `mask.len()` values.
     #[cfg(target_endian = "little")]
-    fn select_dense_unit<T: PlainValue + CompactPrimitive + Default>(
+    unsafe fn select_dense_unit<T: PlainValue + CompactPrimitive + Default>(
         &mut self,
-        words: &[u64],
-        bit_offset: usize,
-        len: usize,
+        mask: WordMask<'_>,
         selected: usize,
-        out: &mut Vec<T>,
-    ) -> Result<()> {
-        self.check_width(T::WIDTH)?;
-        self.check_count(len)?;
-        if selected == 0 {
-            self.pos += len;
-            return Ok(());
-        }
+        dst: *mut T,
+        spare_cap: usize,
+    ) {
+        let len = mask.len();
+        debug_assert_eq!(self.width, T::WIDTH);
+        debug_assert!(len <= self.len());
+        debug_assert!(spare_cap >= selected);
         if selected.saturating_mul(8) <= len {
-            return self.select_sparse_into::<T, T>(words, bit_offset, len, selected, out, |v| v);
-        }
-        reserve(out, selected)?;
-        let start_out = out.len();
-        let mut buf = [T::default(); CHUNK];
-        let mut done = 0usize;
-        while done < len {
-            let k = (len - done).min(CHUNK);
-            let mut mwords = [0u64; CHUNK / 64];
-            let nw = k.div_ceil(64);
-            let mut any = 0u64;
-            for (wi, slot) in mwords[..nw].iter_mut().enumerate() {
-                let wlen = (k - wi * 64).min(64);
-                let w = mask_word_at(words, bit_offset + done + wi * 64, wlen);
-                *slot = w;
-                any |= w;
-            }
-            if any == 0 {
-                self.pos += k;
-                done += k;
-                continue;
-            }
-            // SAFETY: `buf` holds `k` values of `T` (`k * T::WIDTH` bytes);
-            // `gather` initializes every byte of `dst` and never writes
-            // uninitialized bytes.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    buf.as_mut_ptr().cast::<MaybeUninit<u8>>(),
-                    k * T::WIDTH,
-                )
-            };
-            self.gather(dst);
-            T::compact_by_mask(&buf[..k], &mwords[..nw], out);
-            done += k;
-        }
-        debug_assert_eq!(out.len() - start_out, selected);
-        Ok(())
-    }
-
-    /// Appends `f(v)` for each value `v` of type `P` selected by `words` (`len`
-    /// bits starting at `bit_offset`, with `selected` set bits) to `out`,
-    /// advancing `self` by `len` values.
-    pub fn select_dense_map_into<P: PlainValue, T: Copy>(
-        &mut self,
-        words: &[u64],
-        bit_offset: usize,
-        len: usize,
-        selected: usize,
-        out: &mut Vec<T>,
-        mut f: impl FnMut(P) -> T,
-    ) -> Result<()> {
-        const { assert!(size_of::<P::PlainBytes>() <= 8) };
-        self.check_width(P::WIDTH)?;
-        self.check_count(len)?;
-        if selected == 0 {
-            self.pos += len;
-            return Ok(());
-        }
-        if selected.saturating_mul(8) <= len {
-            return self.select_sparse_into::<P, T>(words, bit_offset, len, selected, out, f);
-        }
-        reserve(out, selected)?;
-        let start_out = out.len();
-        let mut buf = [0u8; 8 * CHUNK];
-        let mut done = 0usize;
-        while done < len {
-            let k = (len - done).min(CHUNK);
-            let mut mwords = [0u64; CHUNK / 64];
-            let nw = k.div_ceil(64);
-            let mut any = 0u64;
-            for (wi, slot) in mwords[..nw].iter_mut().enumerate() {
-                let wlen = (k - wi * 64).min(64);
-                let w = mask_word_at(words, bit_offset + done + wi * 64, wlen);
-                *slot = w;
-                any |= w;
-            }
-            if any == 0 {
-                self.pos += k;
-                done += k;
-                continue;
-            }
-            let bytes = &mut buf[..k * P::WIDTH];
-            // SAFETY: `gather` writes only initialized bytes.
-            self.gather(unsafe { as_uninit(bytes) });
-            let src = bytes.as_ptr();
-            for (wi, &word) in mwords[..nw].iter().enumerate() {
-                let mut w = word;
-                let base_i = wi * 64;
+            let page = self.data;
+            let count = self.count;
+            let base = self.pos;
+            let mut write = 0usize;
+            let mut row = 0usize;
+            while row < len {
+                let (mut w, width) = mask.word_at(row);
                 while w != 0 {
                     let bit = w.trailing_zeros() as usize;
                     w &= w - 1;
-                    // SAFETY: `base_i + bit < k`, so `(base_i + bit) * P::WIDTH`
-                    // lies within `bytes` and holds a valid `P::PlainBytes`.
-                    let raw = unsafe {
-                        src.add((base_i + bit) * P::WIDTH)
-                            .cast::<P::PlainBytes>()
-                            .read_unaligned()
-                    };
-                    out.push(f(P::from_plain_bytes(raw)));
+                    let idx = base + row + bit;
+                    // SAFETY: `write < selected <= spare_cap` because `selected`
+                    // equals the verified set-bit count of `mask`.
+                    unsafe {
+                        dst.add(write)
+                            .write(gather_sparse_value::<T>(page, count, idx));
+                    }
+                    write += 1;
                 }
+                row += width;
             }
-            done += k;
+            debug_assert_eq!(write, selected);
+            self.pos += len;
+            return;
         }
-        debug_assert_eq!(out.len() - start_out, selected);
+
+        struct DenseRunner<'a, 'b, 'm, T> {
+            decoder: &'b mut ByteStreamSplitDecoder<'a>,
+            mask: WordMask<'m>,
+            dst: *mut T,
+            spare_cap: usize,
+        }
+        impl<T: PlainValue + CompactPrimitive + Default> KernelRunner for DenseRunner<'_, '_, '_, T> {
+            type Output = usize;
+
+            #[inline(always)]
+            fn run<C: CpuToken>(self, token: C) -> usize {
+                let len = self.mask.len();
+                let mut buf = [T::default(); CHUNK];
+                let mut done = 0usize;
+                let mut written = 0usize;
+                while done < len {
+                    let k = (len - done).min(CHUNK);
+                    let mut mwords = [0u64; CHUNK / 64];
+                    let nw = k.div_ceil(64);
+                    let mut any = 0u64;
+                    for (wi, slot) in mwords[..nw].iter_mut().enumerate() {
+                        let (w, _) = self.mask.word_at_bounded(done + wi * 64, k - wi * 64);
+                        *slot = w;
+                        any |= w;
+                    }
+                    if any == 0 {
+                        self.decoder.pos += k;
+                        done += k;
+                        continue;
+                    }
+                    // SAFETY: `buf` holds `k` values of `T` (`k * T::WIDTH` bytes);
+                    // `gather` initializes every byte of `raw_dst` and never writes
+                    // uninitialized bytes.
+                    let raw_dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            buf.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                            k * T::WIDTH,
+                        )
+                    };
+                    self.decoder.gather(raw_dst);
+                    for (wi, &w) in mwords[..nw].iter().enumerate() {
+                        if w == 0 {
+                            continue;
+                        }
+                        let start_i = wi * 64;
+                        let end_i = (start_i + 64).min(k);
+                        // SAFETY: `end_i - start_i <= 64`, `w` has zero bits at
+                        // positions `>= end_i - start_i`, `buf` is disjoint from
+                        // `self.dst`, and `self.spare_cap - written` covers all
+                        // remaining selected elements.
+                        let wrote = unsafe {
+                            T::compact_chunk_with(
+                                &buf[start_i..end_i],
+                                w,
+                                self.dst.add(written),
+                                self.spare_cap - written,
+                                token,
+                            )
+                        };
+                        written += wrote;
+                    }
+                    done += k;
+                }
+                written
+            }
+        }
+        let written = crate::dispatch_tiers!(
+            DenseRunner {
+                decoder: self,
+                mask,
+                dst,
+                spare_cap,
+            };
+            when cfg!(not(miri)) => Avx2Popcnt,
+            Baseline
+        );
+        debug_assert_eq!(written, selected);
+    }
+
+    /// Appends `f(v)` for each value `v` of type `P` selected by `mask` to
+    /// `out`, advancing `self` by `mask.len()` values.
+    pub fn select_dense_map_into<P: PlainValue, T: Copy>(
+        &mut self,
+        mask: WordMask<'_>,
+        out: &mut Vec<T>,
+        f: impl FnMut(P) -> T,
+    ) -> Result<()> {
+        const { assert!(size_of::<P::PlainBytes>() <= 8) };
+        let len = mask.len();
+        self.check_width(P::WIDTH)?;
+        self.check_count(len)?;
+        let selected = mask.valid_count();
+        if selected == 0 {
+            self.pos += len;
+            return Ok(());
+        }
+        reserve(out, selected)?;
+        self.select_dense_map_uninit(mask, &mut out.spare_capacity_mut()[..selected], f);
+        // SAFETY: `select_dense_map_uninit` initialized all `selected` elements.
+        unsafe { out.set_len(out.len() + selected) };
         Ok(())
     }
 
-    /// Writes `f(v)` for each value `v` of type `P` selected by `words` (`len`
-    /// bits starting at `bit_offset`, with `selected` set bits) into
-    /// `out[..selected]` without heap allocation, advancing `self` by `len`
-    /// values.
+    /// Writes `f(v)` for each value `v` of type `P` selected by `mask` into
+    /// `out[..mask.valid_count()]` without heap allocation, advancing `self` by
+    /// `mask.len()` values.
     ///
     /// # Panics
     ///
-    /// Panics if `out.len() < selected`.
+    /// Panics if `out.len() < mask.valid_count()`.
     pub fn select_dense_map_slice<P: PlainValue, T: Copy>(
         &mut self,
-        words: &[u64],
-        bit_offset: usize,
-        len: usize,
-        selected: usize,
+        mask: WordMask<'_>,
         out: &mut [T],
-        mut f: impl FnMut(P) -> T,
+        f: impl FnMut(P) -> T,
     ) -> Result<()> {
         const { assert!(size_of::<P::PlainBytes>() <= 8) };
+        let len = mask.len();
+        let selected = mask.valid_count();
         assert!(
             out.len() >= selected,
             "output slice of {} elements is shorter than selected {selected}",
@@ -525,11 +558,26 @@ impl<'a> ByteStreamSplitDecoder<'a> {
         );
         self.check_width(P::WIDTH)?;
         self.check_count(len)?;
+        // SAFETY: `select_dense_map_uninit` writes only initialized `T` values.
+        self.select_dense_map_uninit(mask, unsafe { as_uninit(&mut out[..selected]) }, f);
+        Ok(())
+    }
+
+    /// Shared mapped selection driver writing exactly `dst.len()` initialized
+    /// elements selected by `mask` and advancing `self` by `mask.len()`.
+    #[inline(always)]
+    fn select_dense_map_uninit<P: PlainValue, T: Copy>(
+        &mut self,
+        mask: WordMask<'_>,
+        dst: &mut [MaybeUninit<T>],
+        mut f: impl FnMut(P) -> T,
+    ) {
+        let len = mask.len();
+        let selected = dst.len();
         if selected == 0 {
             self.pos += len;
-            return Ok(());
+            return;
         }
-        let dst = &mut out[..selected];
         let mut write = 0usize;
         if selected.saturating_mul(8) <= len {
             let page = self.data;
@@ -537,20 +585,19 @@ impl<'a> ByteStreamSplitDecoder<'a> {
             let base = self.pos;
             let mut row = 0usize;
             while row < len {
-                let wlen = (len - row).min(64);
-                let mut w = mask_word_at(words, bit_offset + row, wlen);
+                let (mut w, width) = mask.word_at(row);
                 while w != 0 {
                     let bit = w.trailing_zeros() as usize;
                     w &= w - 1;
                     let idx = base + row + bit;
-                    dst[write] = f(gather_sparse_value::<P>(page, count, idx));
+                    dst[write].write(f(gather_sparse_value::<P>(page, count, idx)));
                     write += 1;
                 }
-                row += wlen;
+                row += width;
             }
             debug_assert_eq!(write, selected);
             self.pos += len;
-            return Ok(());
+            return;
         }
 
         let mut buf = [0u8; 8 * CHUNK];
@@ -561,8 +608,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
             let nw = k.div_ceil(64);
             let mut any = 0u64;
             for (wi, slot) in mwords[..nw].iter_mut().enumerate() {
-                let wlen = (k - wi * 64).min(64);
-                let w = mask_word_at(words, bit_offset + done + wi * 64, wlen);
+                let (w, _) = mask.word_at_bounded(done + wi * 64, k - wi * 64);
                 *slot = w;
                 any |= w;
             }
@@ -588,68 +634,14 @@ impl<'a> ByteStreamSplitDecoder<'a> {
                             .cast::<P::PlainBytes>()
                             .read_unaligned()
                     };
-                    dst[write] = f(P::from_plain_bytes(raw));
+                    dst[write].write(f(P::from_plain_bytes(raw)));
                     write += 1;
                 }
             }
             done += k;
         }
         debug_assert_eq!(write, selected);
-        Ok(())
     }
-
-    /// Direct per-plane byte gather for sparse masks (`selected * 8 <= len`).
-    fn select_sparse_into<P: PlainValue, T: Copy>(
-        &mut self,
-        words: &[u64],
-        bit_offset: usize,
-        len: usize,
-        selected: usize,
-        out: &mut Vec<T>,
-        mut f: impl FnMut(P) -> T,
-    ) -> Result<()> {
-        reserve(out, selected)?;
-        let start_out = out.len();
-        let page = self.data;
-        let count = self.count;
-        let base = self.pos;
-        let mut row = 0usize;
-        while row < len {
-            let wlen = (len - row).min(64);
-            let mut w = mask_word_at(words, bit_offset + row, wlen);
-            while w != 0 {
-                let bit = w.trailing_zeros() as usize;
-                w &= w - 1;
-                let idx = base + row + bit;
-                out.push(f(gather_sparse_value::<P>(page, count, idx)));
-            }
-            row += wlen;
-        }
-        debug_assert_eq!(out.len() - start_out, selected);
-        self.pos += len;
-        Ok(())
-    }
-}
-
-/// Extracts `width` (`1..=64`) bits starting at `bit_offset` in `words`,
-/// with bits `>= width` cleared to zero.
-#[inline(always)]
-fn mask_word_at(words: &[u64], bit_offset: usize, width: usize) -> u64 {
-    debug_assert!((1..=64).contains(&width));
-    let wi = bit_offset / 64;
-    let bi = bit_offset % 64;
-    let lo = words[wi] >> bi;
-    let hi = if bi != 0 && wi + 1 < words.len() {
-        words[wi + 1] << (64 - bi)
-    } else {
-        0
-    };
-    let mask = if width == 64 {
-        u64::MAX
-    } else {
-        low_bits(width as u32)
-    };
-    (lo | hi) & mask
 }
 
 /// Reads a single `BYTE_STREAM_SPLIT` value at index `idx` directly from the
@@ -1663,12 +1655,14 @@ mod tests {
                                 }
                             }
                             let selected = expected.len();
+                            let mask = WordMask::try_new(&words, bit_offset, len).unwrap();
+                            // SAFETY: `selected` was tallied directly from the set bits in `mask`.
+                            let counted = unsafe { mask.with_valid_unchecked(selected) };
 
                             let mut dec = ByteStreamSplitDecoder::try_new(&page, w).unwrap();
                             dec.skip(start).unwrap();
                             let mut got: Vec<T> = Vec::new();
-                            dec.select_dense_into(&words, bit_offset, len, selected, &mut got)
-                                .unwrap();
+                            dec.select_dense_into(mask, &mut got).unwrap();
                             assert_eq!(dec.len(), count - start - len);
                             assert_eq!(
                                 to_bytes(&got),
@@ -1676,32 +1670,27 @@ mod tests {
                                 "select_dense_into w={w} start={start} len={len} off={bit_offset} pct={density_pct}"
                             );
 
+                            let mut dec_counted =
+                                ByteStreamSplitDecoder::try_new(&page, w).unwrap();
+                            dec_counted.skip(start).unwrap();
+                            let mut got_counted = vec![T::default()];
+                            dec_counted
+                                .select_dense_into(counted, &mut got_counted)
+                                .unwrap();
+                            assert_eq!(to_bytes(&got_counted[1..]), to_bytes(&expected));
+
                             let mut dec2 = ByteStreamSplitDecoder::try_new(&page, w).unwrap();
                             dec2.skip(start).unwrap();
                             let mut got_map: Vec<T> = Vec::new();
-                            dec2.select_dense_map_into(
-                                &words,
-                                bit_offset,
-                                len,
-                                selected,
-                                &mut got_map,
-                                |v: T| v,
-                            )
-                            .unwrap();
+                            dec2.select_dense_map_into(mask, &mut got_map, |v: T| v)
+                                .unwrap();
                             assert_eq!(to_bytes(&got_map), to_bytes(&expected));
 
                             let mut dec3 = ByteStreamSplitDecoder::try_new(&page, w).unwrap();
                             dec3.skip(start).unwrap();
                             let mut got_slice = vec![T::default(); selected];
-                            dec3.select_dense_map_slice(
-                                &words,
-                                bit_offset,
-                                len,
-                                selected,
-                                &mut got_slice,
-                                |v: T| v,
-                            )
-                            .unwrap();
+                            dec3.select_dense_map_slice(counted, &mut got_slice, |v: T| v)
+                                .unwrap();
                             assert_eq!(to_bytes(&got_slice), to_bytes(&expected));
                         }
                     }
@@ -1711,14 +1700,29 @@ mod tests {
 
         let mut rng = StdRng::seed_from_u64(0x5E1E_C7B5);
         let count = 300usize;
+        let flat2 = random_bytes(&mut rng, count * 2);
         let flat4 = random_bytes(&mut rng, count * 4);
         let flat8 = random_bytes(&mut rng, count * 8);
+        check_select::<u16>(&mut rng, &flat2, count);
         if !cfg!(miri) {
             check_select::<i32>(&mut rng, &flat4, count);
             check_select::<u32>(&mut rng, &flat4, count);
             check_select::<i64>(&mut rng, &flat8, count);
             check_select::<u64>(&mut rng, &flat8, count);
         }
+
+        let page4 = encode(&flat4[..16], 4);
+        let mut err_dec = ByteStreamSplitDecoder::try_new(&page4, 4).unwrap();
+        let words = [0b1011u64];
+        let mask_ok = WordMask::try_new(&words, 0, 4).unwrap();
+        let mask_long = WordMask::try_new(&words, 0, 5).unwrap();
+        let mut out_u64 = vec![77u64];
+        assert!(err_dec.select_dense_into(mask_ok, &mut out_u64).is_err());
+        assert_eq!(out_u64, [77]);
+        let mut out_u32 = vec![88u32];
+        assert!(err_dec.select_dense_into(mask_long, &mut out_u32).is_err());
+        assert_eq!(out_u32, [88]);
+        assert_eq!(err_dec.len(), 4);
 
         // Floats with exact IEEE 754 bit patterns: -0.0, +0.0, infinities,
         // subnormals, and custom quiet/signaling NaN payloads.

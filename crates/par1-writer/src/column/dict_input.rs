@@ -1,6 +1,6 @@
 //! Remapping normalized dictionary input to the Parquet dictionary.
 
-use super::mask_window;
+use super::input::mask_window;
 pub(crate) use crate::leaf::KeyedLeafView;
 use crate::leaf::{FlatLeafValues, FlatValuesView, LeafColumnData};
 use par1_format::errors::{ParquetError, Result};

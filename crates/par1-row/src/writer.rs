@@ -459,14 +459,20 @@ impl<T: ParquetWrite, W: AsyncWriteSink> AsyncRowWriter<T, W> {
     /// Flushes pending rows, writes the footer, commits the sink, and
     /// returns the file metadata.
     pub async fn finish(mut self) -> Result<ParquetMetaData> {
-        self.flush_batch().await?;
+        if let Err(err) = self.flush_batch().await {
+            drop(self.writer.abort().await);
+            return Err(err);
+        }
         self.writer.finish().await
     }
 
     /// Like [`Self::finish`], returning both metadata and the underlying
     /// sink.
     pub async fn finish_into_inner(mut self) -> Result<(ParquetMetaData, W)> {
-        self.flush_batch().await?;
+        if let Err(err) = self.flush_batch().await {
+            drop(self.writer.abort().await);
+            return Err(err);
+        }
         self.writer.finish_into_inner().await
     }
 

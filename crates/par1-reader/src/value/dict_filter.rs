@@ -53,9 +53,17 @@ impl DictMaskCache {
             .saturating_add(dict_len.div_ceil(64) * size_of::<u64>())
     }
 
-    /// Builds a [`DictMaskCache`] directly from packed 64-bit match words
-    /// (with unused trailing bits in the last word already cleared).
-    pub(crate) fn from_words(mask: Vec<u64>, dict_len: usize, passes_null: bool) -> Self {
+    /// Builds a [`DictMaskCache`] directly from packed 64-bit match words,
+    /// truncating excess words and clearing unused trailing bits past
+    /// `dict_len`.
+    pub(crate) fn from_words(mut mask: Vec<u64>, dict_len: usize, passes_null: bool) -> Self {
+        mask.truncate(dict_len.div_ceil(64));
+        let rem = dict_len % 64;
+        if rem != 0
+            && let Some(last) = mask.last_mut()
+        {
+            *last &= low_bits(rem as u32);
+        }
         let mut match_count = 0usize;
         let mut single_hit: Option<u32> = None;
         for (word_idx, &word) in mask.iter().enumerate() {

@@ -25,8 +25,8 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 
-use crate::column::Scalar;
 use crate::error::{IrError, Result};
+use crate::scalar::Scalar;
 
 /// Maximum power-of-two byte alignment supported by [`InitBuf`] and inline
 /// [`RawBuf`] allocations (64 bytes, cache-line aligned).
@@ -1372,18 +1372,6 @@ impl BufPool {
             .is_some_and(|idx| self.try_recycle(idx, raw))
     }
 
-    /// Consumes `batch` and reclaims uniquely owned leaf buffers into each
-    /// top-level column's typed pool slots.
-    pub fn recycle_batch(&mut self, batch: crate::IrBatch) {
-        batch.recycle_into(self);
-    }
-
-    /// Consumes `col` and reclaims its uniquely owned leaf buffers into
-    /// `column`'s typed pool slots.
-    pub fn recycle_column(&mut self, column: usize, col: crate::IrColumn) {
-        col.drain_slots(&mut |slot, raw| self.try_recycle_slot(column, slot, raw));
-    }
-
     /// Returns a typed slot handle scoped to top-level `column`.
     #[inline]
     #[must_use]
@@ -1928,8 +1916,8 @@ mod tests {
         assert!(pool.put(0, InitBuf::from_vec(wide).unwrap()));
 
         // Lower-aligned allocation must not evict the stricter-aligned cached buffer.
-        let narrow = Vec::<crate::column::DayTime>::with_capacity(8);
-        if align_of::<crate::column::DayTime>() < align_of::<i64>() {
+        let narrow = Vec::<crate::scalar::DayTime>::with_capacity(8);
+        if align_of::<crate::scalar::DayTime>() < align_of::<i64>() {
             assert!(!pool.put(0, InitBuf::from_vec(narrow).unwrap()));
         }
         let bytes = Vec::<u8>::with_capacity(64);

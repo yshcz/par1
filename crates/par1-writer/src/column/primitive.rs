@@ -24,14 +24,13 @@ use super::dict_input::{Cached, KeyedLeafView, Remap, keyed_state, keyed_values}
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{delta_layout, fallback_encoding};
 use super::fixed::{FallbackEncoding, FixedCodec, FixedColumnEncoder, PageObserver};
-use super::input::Borrowed;
 #[cfg(target_endian = "little")]
 use super::input::borrow_raw;
+use super::input::{Borrowed, known_mask_window, mask_window};
 use super::values::{
     AppendFn, PageStats, ValueEncoder, mark_seen_keys, min_max_encoding, page_row_limit,
     plain_page_rows,
 };
-use crate::column::{known_mask_window, mask_window};
 use crate::leaf::{FlatValuesView, LeafColumnData};
 use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, MinMax, StatsValue, le_order};

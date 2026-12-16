@@ -643,38 +643,32 @@ pub fn check_nesting_bounded(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def:
 }
 
 #[inline(always)]
-fn mask_eq<const AVX2: bool>(levels: &[u8; 64], v: u8) -> u64 {
+fn mask_eq<C: CpuToken>(_tok: C, levels: &[u8; 64], v: u8) -> u64 {
     #[cfg(target_arch = "x86_64")]
-    if AVX2 {
-        // SAFETY: `AVX2 == true` is only instantiated inside a caller with AVX2 enabled.
+    if C::HAS_AVX2 {
+        // SAFETY: `C` is a sealed witness certifying `avx2` is enabled when `HAS_AVX2` is true.
         return unsafe { mask::avx2::eq(levels, v) };
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = AVX2;
     mask::eq(levels, v)
 }
 
 #[inline(always)]
-fn mask_ge<const AVX2: bool>(levels: &[u8; 64], v: u8) -> u64 {
+fn mask_ge<C: CpuToken>(_tok: C, levels: &[u8; 64], v: u8) -> u64 {
     #[cfg(target_arch = "x86_64")]
-    if AVX2 {
-        // SAFETY: `AVX2 == true` is only instantiated inside a caller with AVX2 enabled.
+    if C::HAS_AVX2 {
+        // SAFETY: `C` is a sealed witness certifying `avx2` is enabled when `HAS_AVX2` is true.
         return unsafe { mask::avx2::ge(levels, v) };
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = AVX2;
     mask::ge(levels, v)
 }
 
 #[inline(always)]
-fn mask_le<const AVX2: bool>(levels: &[u8; 64], v: u8) -> u64 {
+fn mask_le<C: CpuToken>(_tok: C, levels: &[u8; 64], v: u8) -> u64 {
     #[cfg(target_arch = "x86_64")]
-    if AVX2 {
-        // SAFETY: `AVX2 == true` is only instantiated inside a caller with AVX2 enabled.
+    if C::HAS_AVX2 {
+        // SAFETY: `C` is a sealed witness certifying `avx2` is enabled when `HAS_AVX2` is true.
         return unsafe { mask::avx2::le(levels, v) };
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = AVX2;
     mask::le(levels, v)
 }
 
@@ -684,10 +678,10 @@ fn low_bits(n: usize) -> u64 {
 }
 
 #[inline(always)]
-fn all_ge_impl<const AVX2: bool>(levels: &[u8], v: u8) -> bool {
+fn all_ge_impl<C: CpuToken>(tok: C, levels: &[u8], v: u8) -> bool {
     let (chunks, rest) = levels.as_chunks::<64>();
     for c in chunks {
-        if mask_ge::<AVX2>(c, v) != u64::MAX {
+        if mask_ge(tok, c, v) != u64::MAX {
             return false;
         }
     }
@@ -695,19 +689,20 @@ fn all_ge_impl<const AVX2: bool>(levels: &[u8], v: u8) -> bool {
 }
 
 #[inline(always)]
-fn check_nesting_fast<const BOUNDED: bool, const AVX2: bool>(
+fn check_nesting_fast<const BOUNDED: bool, C: CpuToken>(
+    tok: C,
     def: &[u8],
     rep: &[u8],
     list_defs: &[u8],
     prev_def: u8,
 ) -> bool {
     let top_need = *list_defs.last().unwrap();
-    if BOUNDED && prev_def >= top_need && all_ge_impl::<AVX2>(def, top_need) {
+    if BOUNDED && prev_def >= top_need && all_ge_impl(tok, def, top_need) {
         return false;
     }
     match *list_defs {
-        [l0] => nesting_bad_1_impl::<BOUNDED, AVX2>(def, rep, l0, prev_def),
-        [l0, l1] => nesting_bad_2_impl::<BOUNDED, AVX2>(def, rep, l0, l1, prev_def),
+        [l0] => nesting_bad_1_impl::<BOUNDED, C>(tok, def, rep, l0, prev_def),
+        [l0, l1] => nesting_bad_2_impl::<BOUNDED, C>(tok, def, rep, l0, l1, prev_def),
         _ => nesting_bad_ascending(def, rep, list_defs, prev_def),
     }
 }
@@ -749,12 +744,8 @@ fn check_nesting_inner<const BOUNDED: bool>(
         type Output = bool;
 
         #[inline(always)]
-        fn run<C: CpuToken>(self, _tok: C) -> bool {
-            if C::HAS_AVX2 {
-                check_nesting_fast::<B, true>(self.def, self.rep, self.list_defs, self.prev_def)
-            } else {
-                check_nesting_fast::<B, false>(self.def, self.rep, self.list_defs, self.prev_def)
-            }
+        fn run<C: CpuToken>(self, tok: C) -> bool {
+            check_nesting_fast::<B, C>(tok, self.def, self.rep, self.list_defs, self.prev_def)
         }
     }
     let bad = crate::dispatch_tiers!(
@@ -797,7 +788,8 @@ fn check_nesting_slow(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def: u8) ->
 
 /// 64-byte SIMD bitmask nesting check for a single list level `[l0]`.
 #[inline(always)]
-fn nesting_bad_1_impl<const BOUNDED: bool, const AVX2: bool>(
+fn nesting_bad_1_impl<const BOUNDED: bool, C: CpuToken>(
+    tok: C,
     def: &[u8],
     rep: &[u8],
     l0: u8,
@@ -807,12 +799,12 @@ fn nesting_bad_1_impl<const BOUNDED: bool, const AVX2: bool>(
     let (def_chunks, def_rest) = def.as_chunks::<64>();
     let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
     for (d, r) in def_chunks.iter().zip(rep_chunks) {
-        let ge = mask_ge::<AVX2>(d, l0);
+        let ge = mask_ge(tok, d, l0);
         let ok = ge & ((ge << 1) | prev_ge);
         let bad = if BOUNDED {
-            mask_ge::<AVX2>(r, 1) & !ok
+            mask_ge(tok, r, 1) & !ok
         } else {
-            (mask_eq::<AVX2>(r, 1) & !ok) | mask_ge::<AVX2>(r, 2)
+            (mask_eq(tok, r, 1) & !ok) | mask_ge(tok, r, 2)
         };
         if bad != 0 {
             return true;
@@ -824,19 +816,20 @@ fn nesting_bad_1_impl<const BOUNDED: bool, const AVX2: bool>(
     }
     let (d, bits) = mask::pad(def_rest);
     let (r, _) = mask::pad(rep_rest);
-    let ge = mask_ge::<AVX2>(&d, l0);
+    let ge = mask_ge(tok, &d, l0);
     let ok = ge & ((ge << 1) | prev_ge);
     let bad = if BOUNDED {
-        mask_ge::<AVX2>(&r, 1) & !ok
+        mask_ge(tok, &r, 1) & !ok
     } else {
-        (mask_eq::<AVX2>(&r, 1) & !ok) | mask_ge::<AVX2>(&r, 2)
+        (mask_eq(tok, &r, 1) & !ok) | mask_ge(tok, &r, 2)
     };
     (bad & bits) != 0
 }
 
 /// 64-byte SIMD bitmask nesting check for two ascending list levels `[l0, l1]`.
 #[inline(always)]
-fn nesting_bad_2_impl<const BOUNDED: bool, const AVX2: bool>(
+fn nesting_bad_2_impl<const BOUNDED: bool, C: CpuToken>(
+    tok: C,
     def: &[u8],
     rep: &[u8],
     l0: u8,
@@ -848,13 +841,13 @@ fn nesting_bad_2_impl<const BOUNDED: bool, const AVX2: bool>(
     let (def_chunks, def_rest) = def.as_chunks::<64>();
     let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
     for (d, r) in def_chunks.iter().zip(rep_chunks) {
-        let ge0 = mask_ge::<AVX2>(d, l0);
+        let ge0 = mask_ge(tok, d, l0);
         let ok0 = ge0 & ((ge0 << 1) | prev_ge0);
-        let ge1 = mask_ge::<AVX2>(d, l1);
+        let ge1 = mask_ge(tok, d, l1);
         let ok1 = ge1 & ((ge1 << 1) | prev_ge1);
-        let bad = (mask_ge::<AVX2>(r, 1) & !ok0)
-            | (mask_ge::<AVX2>(r, 2) & !ok1)
-            | if BOUNDED { 0 } else { mask_ge::<AVX2>(r, 3) };
+        let bad = (mask_ge(tok, r, 1) & !ok0)
+            | (mask_ge(tok, r, 2) & !ok1)
+            | if BOUNDED { 0 } else { mask_ge(tok, r, 3) };
         if bad != 0 {
             return true;
         }
@@ -866,13 +859,13 @@ fn nesting_bad_2_impl<const BOUNDED: bool, const AVX2: bool>(
     }
     let (d, bits) = mask::pad(def_rest);
     let (r, _) = mask::pad(rep_rest);
-    let ge0 = mask_ge::<AVX2>(&d, l0);
+    let ge0 = mask_ge(tok, &d, l0);
     let ok0 = ge0 & ((ge0 << 1) | prev_ge0);
-    let ge1 = mask_ge::<AVX2>(&d, l1);
+    let ge1 = mask_ge(tok, &d, l1);
     let ok1 = ge1 & ((ge1 << 1) | prev_ge1);
-    let bad = (mask_ge::<AVX2>(&r, 1) & !ok0)
-        | (mask_ge::<AVX2>(&r, 2) & !ok1)
-        | if BOUNDED { 0 } else { mask_ge::<AVX2>(&r, 3) };
+    let bad = (mask_ge(tok, &r, 1) & !ok0)
+        | (mask_ge(tok, &r, 2) & !ok1)
+        | if BOUNDED { 0 } else { mask_ge(tok, &r, 3) };
     (bad & bits) != 0
 }
 
@@ -1016,27 +1009,15 @@ pub fn slot_bits(
 
         #[inline(always)]
         fn run<C: CpuToken>(self, tok: C) -> (usize, usize) {
-            if C::HAS_AVX2 {
-                slot_bits_impl::<C, true>(
-                    tok,
-                    self.def,
-                    self.rep,
-                    self.slot_def,
-                    self.slot_rep,
-                    self.level,
-                    self.out,
-                )
-            } else {
-                slot_bits_impl::<C, false>(
-                    tok,
-                    self.def,
-                    self.rep,
-                    self.slot_def,
-                    self.slot_rep,
-                    self.level,
-                    self.out,
-                )
-            }
+            slot_bits_impl(
+                tok,
+                self.def,
+                self.rep,
+                self.slot_def,
+                self.slot_rep,
+                self.level,
+                self.out,
+            )
         }
     }
     Ok(append_words(out, n, |out| {
@@ -1058,7 +1039,8 @@ pub fn slot_bits(
 }
 
 #[inline(always)]
-fn slot_bits_all_slots_impl<const AVX2: bool>(
+fn slot_bits_all_slots_impl<C: CpuToken>(
+    tok: C,
     def: &[u8],
     level: u8,
     out: &mut BitSink<'_>,
@@ -1066,13 +1048,13 @@ fn slot_bits_all_slots_impl<const AVX2: bool>(
     let (chunks, rest) = def.as_chunks::<64>();
     let mut set = 0;
     for c in chunks {
-        let word = mask_ge::<AVX2>(c, level);
+        let word = mask_ge(tok, c, level);
         set += word.count_ones() as usize;
         out.push(word, 64);
     }
     if !rest.is_empty() {
         let (c, bits) = mask::pad(rest);
-        let word = mask_ge::<AVX2>(&c, level) & bits;
+        let word = mask_ge(tok, &c, level) & bits;
         set += word.count_ones() as usize;
         out.push(word, rest.len());
     }
@@ -1090,12 +1072,8 @@ fn slot_bits_all_slots(def: &[u8], level: u8, out: &mut BitSink<'_>) -> (usize, 
         type Output = (usize, usize);
 
         #[inline(always)]
-        fn run<C: CpuToken>(self, _tok: C) -> (usize, usize) {
-            if C::HAS_AVX2 {
-                slot_bits_all_slots_impl::<true>(self.def, self.level, self.out)
-            } else {
-                slot_bits_all_slots_impl::<false>(self.def, self.level, self.out)
-            }
+        fn run<C: CpuToken>(self, tok: C) -> (usize, usize) {
+            slot_bits_all_slots_impl(tok, self.def, self.level, self.out)
         }
     }
     crate::dispatch_tiers!(Runner { def, level, out }; Avx2Popcnt, Popcnt, Baseline)
@@ -1133,7 +1111,7 @@ fn compress_bits_u64(mut x: u64, mut m: u64) -> u64 {
 /// The compaction of [`slot_bits`], parameterized by BMI2 `PEXT` and AVX2
 /// 32-byte level mask comparisons.
 #[inline(always)]
-fn slot_bits_impl<C: CpuToken, const AVX2: bool>(
+fn slot_bits_impl<C: CpuToken>(
     tok: C,
     def: &[u8],
     rep: Option<&[u8]>,
@@ -1147,26 +1125,26 @@ fn slot_bits_impl<C: CpuToken, const AVX2: bool>(
     match rep {
         None => {
             for d in chunks {
-                let is_slot = mask_ge::<AVX2>(d, slot_def);
-                slot_bits_chunk::<C, AVX2>(tok, d, is_slot, level, &mut acc, out);
+                let is_slot = mask_ge(tok, d, slot_def);
+                slot_bits_chunk(tok, d, is_slot, level, &mut acc, out);
             }
             if !rest.is_empty() {
                 let (d, bits) = mask::pad(rest);
-                let is_slot = mask_ge::<AVX2>(&d, slot_def) & bits;
-                slot_bits_chunk::<C, AVX2>(tok, &d, is_slot, level, &mut acc, out);
+                let is_slot = mask_ge(tok, &d, slot_def) & bits;
+                slot_bits_chunk(tok, &d, is_slot, level, &mut acc, out);
             }
         }
         Some(rep) => {
             let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
             for (d, r) in chunks.iter().zip(rep_chunks) {
-                let is_slot = mask_ge::<AVX2>(d, slot_def) & mask_le::<AVX2>(r, slot_rep);
-                slot_bits_chunk::<C, AVX2>(tok, d, is_slot, level, &mut acc, out);
+                let is_slot = mask_ge(tok, d, slot_def) & mask_le(tok, r, slot_rep);
+                slot_bits_chunk(tok, d, is_slot, level, &mut acc, out);
             }
             if !rest.is_empty() {
                 let (d, bits) = mask::pad(rest);
                 let (r, _) = mask::pad(rep_rest);
-                let is_slot = mask_ge::<AVX2>(&d, slot_def) & mask_le::<AVX2>(&r, slot_rep) & bits;
-                slot_bits_chunk::<C, AVX2>(tok, &d, is_slot, level, &mut acc, out);
+                let is_slot = mask_ge(tok, &d, slot_def) & mask_le(tok, &r, slot_rep) & bits;
+                slot_bits_chunk(tok, &d, is_slot, level, &mut acc, out);
             }
         }
     }
@@ -1176,7 +1154,7 @@ fn slot_bits_impl<C: CpuToken, const AVX2: bool>(
 /// A chunk of [`slot_bits_impl`], its slots `is_slot`: adds its slots and
 /// bits set to `acc`.
 #[inline(always)]
-fn slot_bits_chunk<C: CpuToken, const AVX2: bool>(
+fn slot_bits_chunk<C: CpuToken>(
     tok: C,
     d: &[u8; 64],
     is_slot: u64,
@@ -1185,7 +1163,7 @@ fn slot_bits_chunk<C: CpuToken, const AVX2: bool>(
     out: &mut BitSink<'_>,
 ) {
     if C::HAS_FAST_BMI2 {
-        let valid = mask_ge::<AVX2>(d, level);
+        let valid = mask_ge(tok, d, level);
         let word = tok.pext_u64(valid, is_slot);
         let k = is_slot.count_ones() as usize;
         acc.0 += k;
@@ -1197,7 +1175,7 @@ fn slot_bits_chunk<C: CpuToken, const AVX2: bool>(
     if is_slot == 0 {
         return;
     }
-    let valid = mask_ge::<AVX2>(d, level);
+    let valid = mask_ge(tok, d, level);
     if is_slot == u64::MAX {
         acc.0 += 64;
         acc.1 += valid.count_ones() as usize;
@@ -1500,27 +1478,15 @@ fn offset_window_erased(
 
         #[inline(always)]
         fn run<C: CpuToken>(self, tok: C) -> usize {
-            if C::HAS_AVX2 {
-                offset_window::<C, true>(
-                    tok,
-                    self.def,
-                    self.rep,
-                    self.list,
-                    self.base,
-                    self.window,
-                    self.bits_out,
-                )
-            } else {
-                offset_window::<C, false>(
-                    tok,
-                    self.def,
-                    self.rep,
-                    self.list,
-                    self.base,
-                    self.window,
-                    self.bits_out,
-                )
-            }
+            offset_window(
+                tok,
+                self.def,
+                self.rep,
+                self.list,
+                self.base,
+                self.window,
+                self.bits_out,
+            )
         }
     }
     crate::dispatch_tiers!(
@@ -1548,7 +1514,7 @@ fn offset_window_erased(
 /// which vectorizes), then a step per list start, its offset the elements
 /// before it.
 #[inline(always)]
-fn offset_window<C: CpuToken, const AVX2: bool>(
+fn offset_window<C: CpuToken>(
     tok: C,
     def: Option<&[u8]>,
     rep: &[u8],
@@ -1576,14 +1542,14 @@ fn offset_window<C: CpuToken, const AVX2: bool>(
         None => {
             let (chunks, rest) = rep.as_chunks::<64>();
             for r in chunks {
-                let start = !mask_ge::<AVX2>(r, list_rep);
-                let elem = mask_le::<AVX2>(r, list_rep);
+                let start = !mask_ge(tok, r, list_rep);
+                let elem = mask_le(tok, r, list_rep);
                 w.chunk(tok, (start, elem, u64::MAX), window, None);
             }
             if !rest.is_empty() {
                 let (r, bits) = mask::pad(rest);
-                let start = !mask_ge::<AVX2>(&r, list_rep) & bits;
-                let elem = mask_le::<AVX2>(&r, list_rep) & bits;
+                let start = !mask_ge(tok, &r, list_rep) & bits;
+                let elem = mask_le(tok, &r, list_rep) & bits;
                 w.chunk(tok, (start, elem, u64::MAX), window, None);
             }
         }
@@ -1592,10 +1558,10 @@ fn offset_window<C: CpuToken, const AVX2: bool>(
             let (chunks, rest) = def.as_chunks::<64>();
             let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
             for (d, r) in chunks.iter().zip(rep_chunks) {
-                let start = mask_ge::<AVX2>(d, slot_def) & !mask_ge::<AVX2>(r, list_rep);
-                let elem = mask_ge::<AVX2>(d, elem_def) & mask_le::<AVX2>(r, list_rep);
+                let start = mask_ge(tok, d, slot_def) & !mask_ge(tok, r, list_rep);
+                let elem = mask_ge(tok, d, elem_def) & mask_le(tok, r, list_rep);
                 let present = if has_valid && start != 0 {
-                    mask_ge::<AVX2>(d, present_def)
+                    mask_ge(tok, d, present_def)
                 } else {
                     0
                 };
@@ -1604,10 +1570,10 @@ fn offset_window<C: CpuToken, const AVX2: bool>(
             if !rest.is_empty() {
                 let (d, bits) = mask::pad(rest);
                 let (r, _) = mask::pad(rep_rest);
-                let start = mask_ge::<AVX2>(&d, slot_def) & !mask_ge::<AVX2>(&r, list_rep) & bits;
-                let elem = mask_ge::<AVX2>(&d, elem_def) & mask_le::<AVX2>(&r, list_rep) & bits;
+                let start = mask_ge(tok, &d, slot_def) & !mask_ge(tok, &r, list_rep) & bits;
+                let elem = mask_ge(tok, &d, elem_def) & mask_le(tok, &r, list_rep) & bits;
                 let present = if has_valid && start != 0 {
-                    mask_ge::<AVX2>(&d, present_def)
+                    mask_ge(tok, &d, present_def)
                 } else {
                     0
                 };

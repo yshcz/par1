@@ -18,7 +18,7 @@ use par1_writer::{WriteLeaf, shred_column_into};
 
 use input::{incompatible, types_compatible};
 
-pub use crate::arrow_to_ir::{
+pub use crate::schema::arrow_to_ir::{
     write_field_from_arrow as ir_field, write_schema_from_arrow as ir_schema,
     write_type_from_arrow as ir_data_type,
 };

@@ -11,7 +11,6 @@ use par1_format::errors::Result;
 use par1_ir::buffer::BufPool;
 use par1_ir::{IrBatch, IrColumn};
 
-use super::super::plan::LeafFetchStore;
 use super::types::{
     ColumnUsage, FilterProgress, FilterRuntime, LeafDemand, MAX_FILTER_WINDOW_ROWS, Resident,
     RowBudget, RowGroupStage, RowGroupStep, RowWindow, StepWindow, WindowColumn,
@@ -25,7 +24,7 @@ use crate::selection::WindowSelection;
 /// Residency adapter parameterizing [`RowGroupStepper::step_raw`] between
 /// proven-resident row-group decoding (`Missing = Infallible`) and on-demand
 /// fetching (`Missing = LeafDemand`).
-trait ResidencySource {
+pub(in crate::decoder) trait ResidencySource {
     type Missing;
 
     /// Flushes all leaf bytes matching `usage` covering `rows` into `state`,
@@ -72,36 +71,6 @@ impl ResidencySource for AllResident {
     #[inline]
     fn gap_skips_payload_page(&self, _gap: Range<usize>) -> bool {
         false
-    }
-}
-
-/// On-demand [`ResidencySource`] backed by a row group's [`LeafFetchStore`].
-struct OnDemandSource<'a> {
-    store: &'a mut LeafFetchStore,
-}
-
-impl ResidencySource for OnDemandSource<'_> {
-    type Missing = LeafDemand;
-
-    fn ensure(
-        &mut self,
-        state: &mut RowGroupState,
-        usage: ColumnUsage,
-        rows: Range<usize>,
-    ) -> std::result::Result<(), LeafDemand> {
-        if self.store.flush_range_into(rows.clone(), usage, state) {
-            Ok(())
-        } else {
-            Err(LeafDemand { usage, rows })
-        }
-    }
-
-    fn is_on_demand(&self) -> bool {
-        true
-    }
-
-    fn gap_skips_payload_page(&self, gap: Range<usize>) -> bool {
-        self.store.gap_skips_payload_page(gap)
     }
 }
 
@@ -416,17 +385,19 @@ impl RowGroupStepper {
         }
     }
 
-    /// Advances an on-demand row group, pulling resident bytes from `store` and
-    /// yielding [`RowGroupStep::NeedLeaves`] whenever required filter or output
-    /// leaves are not yet available.
-    pub(crate) fn step_on_demand(
+    /// Advances a row group against a caller-supplied on-demand
+    /// [`ResidencySource`], yielding [`RowGroupStep::NeedLeaves`] whenever
+    /// required filter or output leaves are not yet available.
+    pub(in crate::decoder) fn step_with_source<S>(
         &mut self,
-        store: &mut LeafFetchStore,
+        source: &mut S,
         budget: &mut RowBudget,
         pool: Option<&mut BufPool>,
-    ) -> Result<RowGroupStep> {
-        let mut source = OnDemandSource { store };
-        match self.run_step(&mut source, budget, pool)? {
+    ) -> Result<RowGroupStep>
+    where
+        S: ResidencySource<Missing = LeafDemand>,
+    {
+        match self.run_step(source, budget, pool)? {
             RawStep::Batch(batch, rg_end) => {
                 self.state.metrics.record_emitted(batch.num_rows(), rg_end);
                 Ok(RowGroupStep::Batch(batch))
@@ -443,19 +414,10 @@ impl RowGroupStepper {
     pub(crate) fn step_resident(
         &mut self,
         resident: Resident,
-        budget: Option<&mut RowBudget>,
+        budget: &mut RowBudget,
         pool: Option<&mut BufPool>,
     ) -> Option<Result<IrBatch>> {
-        let res = match budget {
-            Some(budget) => self.next_raw_resident(resident, budget, pool),
-            None => {
-                let mut budget = self.budget;
-                let res = self.next_raw_resident(resident, &mut budget, pool);
-                self.budget = budget;
-                res
-            }
-        };
-        match res {
+        match self.next_raw_resident(resident, budget, pool) {
             Ok(Some((batch, rg_end))) => {
                 self.state.metrics.record_emitted(batch.num_rows(), rg_end);
                 Some(Ok(batch))
@@ -544,6 +506,9 @@ impl RowGroupStepper {
             self.state.metrics.handoff.decode.row_groups_read = 1;
         }
 
+        if !self.is_dynamic() {
+            debug_assert_eq!(budget.offset, 0);
+        }
         // Fast path: Projection::None without active filters emits one 0-column
         // batch for all selected rows in the row group (subject to limit).
         if self.state.output_columns == 0 && !self.is_dynamic() {

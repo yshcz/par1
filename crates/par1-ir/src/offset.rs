@@ -12,8 +12,8 @@
 //! checked in `try_new` (and under `debug_assertions` in `new_unchecked`).
 
 use crate::buffer::IrBuf;
-use crate::column::Scalar;
 use crate::error::{IrError, Result};
+use crate::scalar::Scalar;
 
 mod sealed {
     pub trait Sealed {}

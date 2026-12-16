@@ -34,11 +34,12 @@
 use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::bit::WordMask;
 use par1_ir::buffer::IrBuf;
 use par1_ir::{BitSlice, Pod};
 
 use crate::bitpack::{BitPackedSlice, Lane, read_u64_le, with_bit_width};
-use crate::buffers::{as_uninit, reserve};
+use crate::buffers::{as_uninit, is_erased_aligned, is_erased_width, reserve};
 use crate::rle::{HybridDecoder, Run};
 use crate::spread::{checked_dense, exact_mask, scatter, scatter_with_default};
 
@@ -51,7 +52,7 @@ mod tests;
 pub use bytes::{OffsetDictionary, decode_dict_bytes, gather_bytes};
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 pub(super) use lut::pack_16_u32_to_u8;
-pub use select::{select_dict_dense, select_dict_dense_counted};
+pub use select::{select_dict_dense, select_dict_dense_mask};
 
 /// Indices unpacked at a time from a bit-packed run.
 const BLOCK: usize = 256;
@@ -61,34 +62,6 @@ const SPACED_BLOCK: usize = 512;
 
 /// Views decoded per L1-resident chunk when shifting long-view buffer indices.
 const SHIFT_CHUNK: usize = 1024;
-
-/// Alignment of the erased scalar unit chosen for `width` bytes.
-#[inline(always)]
-pub(crate) const fn erased_unit_align(width: usize) -> usize {
-    match width {
-        1 => align_of::<u8>(),
-        2 => align_of::<u16>(),
-        4 => align_of::<u32>(),
-        8 => align_of::<u64>(),
-        12 => align_of::<[u8; 12]>(),
-        16 => align_of::<u128>(),
-        32 => align_of::<[u128; 2]>(),
-        _ => usize::MAX,
-    }
-}
-
-/// Whether `T` satisfies the alignment of its erased scalar unit.
-#[inline(always)]
-pub(crate) const fn is_erased_aligned<T>() -> bool {
-    align_of::<T>() >= erased_unit_align(size_of::<T>())
-}
-
-/// Returns `true` when `T`'s byte width matches one of the width-erased
-/// scalar kernels (`1, 2, 4, 8, 12, 16, 32` bytes).
-#[inline(always)]
-pub(crate) const fn is_erased_width<T: Pod>() -> bool {
-    matches!(size_of::<T>(), 1 | 2 | 4 | 8 | 12 | 16 | 32)
-}
 
 /// Returns `true` when `T`'s byte width matches the in-register SIMD LUT
 /// gather kernels (`1, 2, 4, 8` bytes).
@@ -1524,45 +1497,27 @@ pub fn select_dict_views_dense(
     len: usize,
     out: &mut Vec<u128>,
 ) -> Result<usize> {
-    select_dict_views_dense_counted(
-        indices,
-        dict,
-        shift,
-        mask_words,
-        mask_bit_offset,
-        len,
-        None,
-        out,
-    )
+    let mask = WordMask::try_new(mask_words, mask_bit_offset, len)?;
+    select_dict_views_dense_mask(indices, dict, shift, mask, out)
 }
 
-/// Like [`select_dict_views_dense`], skipping the upfront popcount scan when
-/// the caller already knows `known_selected`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "kernel mirror of select_dict_views_dense with optional precomputed count"
-)]
-pub fn select_dict_views_dense_counted(
+/// Appends the views of `dict` (shifted as in [`gather_views`]) for each
+/// position whose bit is set in `mask` (LSB-first), consuming `mask.len()`
+/// dense indices from `indices` and returning the number of views appended.
+///
+/// Reuses any verified set-bit count carried by `mask` without rescanning the
+/// bitmap. Only selected indices are bounds-checked against `dict.len()`. On
+/// error, `out` is left unchanged.
+pub fn select_dict_views_dense_mask(
     indices: &mut HybridDecoder<'_>,
     dict: &ViewDictionary,
     shift: u32,
-    mask_words: &[u64],
-    mask_bit_offset: usize,
-    len: usize,
-    known_selected: Option<usize>,
+    mask: WordMask<'_>,
     out: &mut Vec<u128>,
 ) -> Result<usize> {
     let needs_shift = check_view_shift(dict, shift)?;
     let start = out.len();
-    let selected = select::select_slice(
-        indices,
-        &dict.views,
-        mask_words,
-        mask_bit_offset,
-        len,
-        known_selected,
-        out,
-    )?;
+    let selected = select::select_slice(indices, &dict.views, mask, out)?;
     if needs_shift && selected > 0 {
         shift_views(&mut out[start..start + selected], shift);
     }

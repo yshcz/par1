@@ -219,9 +219,9 @@ impl<T: PoolItem> ShardedBuckets<T> {
                     self.non_empty_mask
                         .fetch_and(!(1u32 << b), Ordering::Release);
                 }
-                drop(slot);
                 total_buffers.fetch_sub(1, Ordering::Relaxed);
                 total_bytes.fetch_sub(cap, Ordering::Relaxed);
+                drop(slot);
                 return Some(item);
             }
         }
@@ -235,12 +235,12 @@ impl<T: PoolItem> ShardedBuckets<T> {
         let mut slot = self.buckets[b].lock().unwrap_or_else(|e| e.into_inner());
         let was_empty = slot.is_empty();
         slot.push(item);
+        total_buffers.fetch_add(1, Ordering::Relaxed);
+        total_bytes.fetch_add(cap, Ordering::Relaxed);
         if was_empty {
             self.non_empty_mask.fetch_or(1u32 << b, Ordering::Release);
         }
         drop(slot);
-        total_buffers.fetch_add(1, Ordering::Relaxed);
-        total_bytes.fetch_add(cap, Ordering::Relaxed);
     }
 
     /// Evicts one oldest entry starting at bucket `start_bucket`, returning the
@@ -270,9 +270,9 @@ impl<T: PoolItem> ShardedBuckets<T> {
                 self.non_empty_mask
                     .fetch_and(!(1u32 << b), Ordering::Release);
             }
-            drop(slot);
             total_buffers.fetch_sub(1, Ordering::Relaxed);
             total_bytes.fetch_sub(cap, Ordering::Relaxed);
+            drop(slot);
             return Some(evicted);
         }
         None

@@ -6,13 +6,10 @@ use std::ops::Range;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, BitWordWriter};
 use par1_ir::buffer::{IrBuf, RawBuf};
-use par1_ir::column::Scalar;
+use par1_ir::column::{DictId, DictKeys, Scalar, SharedDict};
 use par1_ir::offset::{ListViewRanges, Offsets};
 use par1_ir::schema::{DictKey, IrField, IrType as D, fixed_layout_of};
-use par1_ir::values::{
-    BinaryValues, BinaryViews, DictId, DictKeys, SharedDict, Utf8Values, Utf8Views,
-    checked_view_buf_index,
-};
+use par1_ir::values::{BinaryValues, BinaryViews, Utf8Values, Utf8Views, checked_view_buf_index};
 use par1_ir::{BitBuilder, BitSlice, IrColumn, IrData, Offset, Validity};
 use par1_kernel::bitpack::low_bits;
 
@@ -159,10 +156,7 @@ impl ValidityBuilder {
     pub(crate) fn finish_raw(self) -> (RawBuf, usize, usize) {
         let (builder, ones) = self.writer.finish_with_count();
         let (bits, len) = builder.finish();
-        let nulls = len
-            - ones
-                .verified()
-                .expect("BitWordWriter produces verified count");
+        let nulls = len - ones;
         (RawBuf::from_vec(bits), len, nulls)
     }
 
@@ -1422,9 +1416,10 @@ pub(crate) fn gather_child(
         for run in runs {
             out_views.extend_from_slice(&views[run.start..run.end]);
         }
+        assert_eq!(out_views.len(), len);
         let validity = gather_validity_runs(child.mask(), runs, len)?;
         // SAFETY: descriptors are verbatim copies from `child` of matching UTF-8/binary
-        // type, retaining `buffers`.
+        // type, retaining `buffers`, and `out_views.len() == len` is asserted above.
         return unsafe {
             build_view_column(
                 is_utf8,

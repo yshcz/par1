@@ -201,6 +201,7 @@ impl PageWriter {
         page: &OpenPage,
         values: &mut dyn ValueEncoder,
     ) -> Result<DataPage> {
+        page_count(page.levels, "levels")?;
         let levels_len = self.encode_levels(page)?;
         let body = self.encode_body(store, page, levels_len, values);
         self.levels.clear();
@@ -497,14 +498,8 @@ impl PageWriter {
             .map(PageStatistics::from_statistics);
 
         self.header.clear();
-        let count = |n: usize, what: &str| {
-            i32::try_from(n).map(|n| n as u32).ok().ok_or_else(|| {
-                ParquetError::general_fmt(format_args!("too many {what} in a page: {n}"))
-            })
-        };
-
-        let rows = count(page.rows, "rows")?;
-        let num_values = count(page.levels, "levels")?;
+        let rows = page_count(page.rows, "rows")?;
+        let num_values = page_count(page.levels, "levels")?;
         let header_len = match body.levels_v2 {
             None => encode_data_page_v1_header(
                 &mut self.header,
@@ -686,4 +681,10 @@ fn place_page(store: &mut ChunkStore, start: usize, body_start: usize, header: &
 
     let end = store.current().len();
     store.push_page(page_start, end);
+}
+
+fn page_count(n: usize, what: &str) -> Result<u32> {
+    i32::try_from(n)
+        .map(|n| n as u32)
+        .map_err(|_| ParquetError::general_fmt(format_args!("too many {what} in a page: {n}")))
 }

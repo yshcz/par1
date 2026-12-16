@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::AllocId;
+use par1_ir::column::DictId;
 use par1_ir::schema::{IrSchema, IrType as D};
-use par1_ir::values::DictId;
 use par1_ir::{IrBatch, IrColumn, IrData};
 
 use super::gather::{GatherOffset, Span, dict_key_max, gather_merging_dicts};

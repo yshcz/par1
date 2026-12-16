@@ -9,7 +9,7 @@ use par1_ir::buffer::RawBuf;
 use par1_ir::schema::IrType;
 use par1_writer::{ColumnInput, InputKind, RunEndWidth};
 
-use crate::arrow_to_ir::write_type_from_arrow;
+use crate::schema::arrow_to_ir::write_type_from_arrow;
 
 /// Borrowed zero-allocation [`ColumnInput`] viewing an Arrow [`ArrayData`].
 ///
@@ -154,7 +154,8 @@ impl<'a> ColumnInput for ArrayInput<'a> {
                 child_count: self.0.child_data().len(),
             },
             A::Dictionary(key, _) => {
-                let key = crate::arrow_to_ir::arrow_dict_key(key).ok_or_else(layout_error)?;
+                let key =
+                    crate::schema::arrow_to_ir::arrow_dict_key(key).ok_or_else(layout_error)?;
                 let keys_len = self
                     .0
                     .offset()
@@ -315,9 +316,12 @@ mod tests {
         let view_ptr = sliced.views().as_ptr();
         let data_ptr = sliced.data_buffers()[0].as_ptr();
         let data = sliced.to_data();
-        let field =
-            crate::arrow_to_ir::write_field_from_arrow(&Field::new("s", DataType::Utf8View, false))
-                .unwrap();
+        let field = crate::schema::arrow_to_ir::write_field_from_arrow(&Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        ))
+        .unwrap();
         let leaves = shred_column(&field, ArrayInput::new(&data)).unwrap();
         drop((data, array, sliced));
         let LeafPayload::Flat(FlatLeafValues::ByteView { views, buffers }) = leaves[0].payload()

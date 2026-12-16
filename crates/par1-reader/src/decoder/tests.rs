@@ -310,7 +310,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     use arrow_array::{BooleanArray, Int32Array};
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
 
-    use super::plan::FetchStrategy;
+    use super::plan::DecodePhase;
     use super::{ActiveRowGroup, PollDecode};
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::metadata::{OpenOptions, PageIndexPolicy};
@@ -391,7 +391,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
         panic!("expected active filter-first stage");
     };
-    assert_eq!(stage.strategy, FetchStrategy::FilterFirst);
+    assert!(matches!(stage.phase, DecodePhase::OnDemand { .. }));
     assert_eq!(
         stage.stepper.filter_metrics()[0].rows_out,
         (ROWS / 8) as u64
@@ -984,7 +984,7 @@ fn filter_first_request_ledger_counts_undrained_and_in_flight_bytes() {
 
 #[test]
 fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
-    use super::plan::FetchStrategy;
+    use super::plan::DecodePhase;
     use super::{ActiveRowGroup, PollDecode};
     use crate::FileDecoder;
     use crate::metadata::{OpenOptions, PageIndexPolicy};
@@ -1016,7 +1016,7 @@ fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
     let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
         panic!("expected active FilterFirst stage");
     };
-    assert_eq!(stage.strategy, FetchStrategy::FilterFirst);
+    assert!(matches!(stage.phase, DecodePhase::OnDemand { .. }));
     assert_eq!(stage.stepper.buffered_bytes_with(decoder.budget), id_len0);
 
     let mut payload_reqs = Vec::new();
@@ -1038,7 +1038,7 @@ fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
     let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
         panic!("expected FilterFirst stage paused before window 1");
     };
-    assert_eq!(stage.strategy, FetchStrategy::FilterFirst);
+    assert!(matches!(stage.phase, DecodePhase::OnDemand { .. }));
     assert_eq!(stage.stepper.buffered_bytes_with(decoder.budget), 0);
     assert_eq!(
         stage.stepper.metrics().compressed_bytes_consumed,

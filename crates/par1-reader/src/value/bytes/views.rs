@@ -21,7 +21,7 @@ use par1_format::types::Encoding;
 use par1_ir::buffer::{ColumnPool, IrBuf};
 use par1_ir::{BinaryViews, IrColumn, Utf8Views, Validity};
 use par1_kernel::dict::gather::{
-    ViewDictionary, decode_dict_views, decode_dict_views_spaced, select_dict_views_dense_counted,
+    ViewDictionary, decode_dict_views, decode_dict_views_spaced, select_dict_views_dense_mask,
 };
 use par1_kernel::plain::decode_bytes::{
     Taken, check_truncated_plain_utf8, decode_views_long, each, view_of,
@@ -33,9 +33,10 @@ use par1_kernel::utf8::{validate_masked_u32, validate_run};
 use super::buffer_table::{PooledArena, Retention, ViewBufferTable, packed_overflow};
 use super::plain_source::{FrameEof, plain_eof_error, try_read_frame};
 use super::select::{
-    select_delta_values, select_plain_bytes_values, select_plain_views_direct_pack_values,
-    select_plain_views_zero_copy_values,
+    DirectPackTarget, select_delta_values, select_plain_bytes_values,
+    select_plain_views_direct_pack_values, select_plain_views_zero_copy_values,
 };
+use super::sparse_dict::SparseViewTarget;
 use super::utf8_run::{
     INLINE_HIGH_MASK, StagedUtf8, inline_replaced, invalid_utf8, replaced_len,
     utf8_replace_overflow, write_replaced,
@@ -1072,16 +1073,9 @@ impl Views {
             }
             Values::Encoded(Indices { indices, dict }) => {
                 let shift = self.dict_buffers(dict, page.buf_mode == BufMode::Pin)?;
-                select_dict_dense_runs(
-                    vals,
-                    indices,
-                    &mut self.views,
-                    |idx, words, off, len, known, out| {
-                        select_dict_views_dense_counted(
-                            idx, dict, shift, words, off, len, known, out,
-                        )
-                    },
-                )
+                select_dict_dense_runs(vals, indices, &mut self.views, |idx, mask, out| {
+                    select_dict_views_dense_mask(idx, dict, shift, mask, out)
+                })
             }
             Values::Other(d) => {
                 let direct_pack = page.buf_mode == BufMode::Pack;
@@ -1457,5 +1451,90 @@ impl ValueDecoder for Views {
             filter_select_dict_rows(indices, &shifted, &mut self.views, ctx)?;
         }
         Ok(true)
+    }
+}
+
+impl DirectPackTarget for Views {
+    #[inline(always)]
+    fn is_utf8(&self) -> bool {
+        Views::is_utf8(self)
+    }
+
+    #[inline(always)]
+    fn packed_len(&self) -> usize {
+        Views::packed_len(self)
+    }
+
+    #[inline(always)]
+    fn flush_packed_utf8(&self, mark: &mut usize) -> Result<()> {
+        Views::flush_packed_utf8(self, mark)
+    }
+
+    #[inline(always)]
+    fn decode_plain_direct_pack_slice(
+        &mut self,
+        input: &[u8],
+        n: usize,
+        est: usize,
+    ) -> Result<usize> {
+        Views::decode_plain_direct_pack_slice(self, input, n, est)
+    }
+
+    #[inline(always)]
+    fn push_direct_pack_isolated(
+        &mut self,
+        slice: &[u8],
+        est: usize,
+        need_utf8: bool,
+        packed_mark: &mut usize,
+        staged_inline: &mut StagedUtf8,
+    ) -> Result<()> {
+        Views::push_direct_pack_isolated(self, slice, est, need_utf8, packed_mark, staged_inline)
+    }
+
+    #[inline(always)]
+    fn push_null_views(&mut self, n: usize) -> Result<()> {
+        Views::push_null_views(self, n)
+    }
+
+    #[inline(always)]
+    fn push_null_view(&mut self) -> Result<()> {
+        Views::push_null_view(self)
+    }
+}
+
+impl SparseViewTarget for Views {
+    #[inline(always)]
+    fn push_null_views(&mut self, n: usize) -> Result<()> {
+        Views::push_null_views(self, n)
+    }
+
+    #[inline(always)]
+    fn views_len(&self) -> usize {
+        Views::views_len(self)
+    }
+
+    #[inline(always)]
+    fn reserve_and_extend_zero_views(
+        &mut self,
+        total_slots: usize,
+        init_count: usize,
+    ) -> Result<()> {
+        Views::reserve_and_extend_zero_views(self, total_slots, init_count)
+    }
+
+    #[inline(always)]
+    fn pack_direct_view(&mut self, slice: &[u8], est: usize) -> Result<u128> {
+        Views::pack_direct_view(self, slice, est)
+    }
+
+    #[inline(always)]
+    fn views_tail_mut(&mut self, start: usize) -> &mut [u128] {
+        Views::views_tail_mut(self, start)
+    }
+
+    #[inline(always)]
+    fn views_vec_mut(&mut self) -> &mut Vec<u128> {
+        Views::views_vec_mut(self)
     }
 }

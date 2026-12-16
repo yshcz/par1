@@ -42,7 +42,7 @@ use par1_kernel::levels::nested::check_nesting_bounded;
 use par1_kernel::levels::{count_eq, mask};
 
 use crate::leaf::header::PageHeaderStream;
-use crate::leaf::row_aligned::{KEEP_LEVEL_BYTES, RawLevels, RowAlignedLeaf, shrink_level_buf};
+use crate::leaf::row_aligned::{KEEP_LEVEL_BYTES, RawLevelLeaf, shrink_level_buf};
 use crate::leaf::slot::{
     MaskedScratch, SlotValuesSink, decode_masked_slot_slice, not_a_row_start, skip_slot_values,
     take_slot_values,
@@ -1262,9 +1262,10 @@ impl RepeatedLeaf {
                 let family = sink.family.as_mut();
                 pages.ensure_front_page_or_gap(
                     &mut sink.stream,
-                    (base_row, rows),
-                    &mut starts,
-                    (&mut rep.stream, &mut rep.fresh, *num_rows),
+                    (base_row, rows, *num_rows),
+                    (&mut starts, &mut rep.stream, &mut rep.fresh),
+                    // `skip_stream` only advances across unselected rows.
+                    |_| true,
                     |header, rem| {
                         // Prefer authoritative Data Page v2 `num_rows`; Data
                         // Page v1 falls back to validated `OffsetIndex` counts.
@@ -1432,14 +1433,20 @@ impl LevelWalkSink for RepeatedLeaf {
         let prefer_cached = !self.selected.compact_views();
         let level_mask = MaskSlice::from_words(&bits[..used_words], levels);
 
-        pack_levels(
-            &self.rep.ahead.rep[block.start..block.end],
-            (max_def > 0).then(|| &self.rep.ahead.def[block.start..block.end]),
-            &bits[..used_words],
-            block.sel_levels,
-            &mut self.selected.rep,
-            &mut self.selected.def,
-        );
+        // SAFETY: `block.start..block.end` spans `levels` bytes of `ahead.rep`
+        // (and `ahead.def` of matching length whenever `max_def > 0`), and
+        // `bits[..used_words]` only sets bits in `0..levels` with exact popcount
+        // `block.sel_levels`.
+        unsafe {
+            pack_levels(
+                &self.rep.ahead.rep[block.start..block.end],
+                (max_def > 0).then(|| &self.rep.ahead.def[block.start..block.end]),
+                &bits[..used_words],
+                block.sel_levels,
+                &mut self.selected.rep,
+                &mut self.selected.def,
+            );
+        }
 
         let mut at_max = 0usize;
         let Self {
@@ -1558,10 +1565,10 @@ impl LevelWalkSink for RepeatedLeaf {
 }
 
 /// Reader of a leaf column chunk of a nested field: delegates non-repeated
-/// leaves (`max_rep == 0`) to the shared [`RowAlignedLeaf<RawLevels>`] cursor
-/// and keeps repeated leaves (`max_rep > 0`) in [`RepeatedLeaf`].
+/// leaves (`max_rep == 0`) to [`RawLevelLeaf`] and keeps repeated leaves
+/// (`max_rep > 0`) in [`RepeatedLeaf`].
 pub(crate) enum NestedLeaf {
-    Flat(Box<RowAlignedLeaf<RawLevels>>),
+    Flat(Box<RawLevelLeaf>),
     Repeated(Box<RepeatedLeaf>),
 }
 
@@ -1597,7 +1604,7 @@ impl NestedLeaf {
                 })
                 .max()
                 .unwrap_or(base);
-            return Self::Flat(Box::new(RowAlignedLeaf::new_raw(
+            return Self::Flat(Box::new(RawLevelLeaf::new_raw(
                 pages,
                 rows,
                 shape.max_def,
@@ -1944,7 +1951,8 @@ impl NestedLeafDecoder {
             )));
         }
         let pages = open()?;
-        let values = build_decoder(column, data_type, options.utf8, None, false, None)?
+        let pool = pages.pool().cloned();
+        let values = build_decoder(column, data_type, options.utf8, None, false, pool)?
             .unwrap_or_else(|| Box::new(NullValues::default()));
         Ok(Self {
             inner: SpentGuard::new(

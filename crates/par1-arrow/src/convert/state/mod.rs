@@ -5,8 +5,8 @@ use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, SchemaRef};
 use par1_format::errors::Result;
 use par1_ir::buffer::RawBuf;
+use par1_ir::column::{DictId, SharedDict};
 use par1_ir::schema::IrSchema;
-use par1_ir::values::{DictId, SharedDict};
 use par1_ir::{BitBuf, IrBatch, IrColumn};
 
 use super::{
@@ -148,7 +148,8 @@ impl ArrowBatchConverter {
     ///
     /// The caller must pass the matching schema, including field and schema
     /// metadata. A debug assertion checks that the two schemas agree.
-    pub fn with_schemas(native: Arc<IrSchema>, arrow: SchemaRef) -> Self {
+    #[cfg(feature = "reader")]
+    pub(crate) fn with_schemas(native: Arc<IrSchema>, arrow: SchemaRef) -> Self {
         debug_assert!(schema_to_arrow(&native).is_ok_and(|expected| expected == arrow));
         Self::from_parts(native, arrow)
     }

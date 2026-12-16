@@ -8,9 +8,8 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, get_bit};
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::RawBuf;
-use par1_ir::column::{DayTime, Int256, Scalar};
+use par1_ir::column::{DayTime, DictKeysRef, Dictionary, Int256, Scalar};
 use par1_ir::schema::IrType;
-use par1_ir::values::{DictKeysRef, Dictionary};
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, IrData};
 use par1_kernel::bitops::pack_flags64;
 use par1_kernel::compare::{MatchPrimitive, PrimPred};
@@ -800,17 +799,23 @@ fn match_predicate(
                                     if let Some(want_empty) = p.empty_comparison() {
                                         let pass =
                                             u64::from((width == 0) == want_empty).wrapping_neg();
-                                        return Ok(valid.apply_const(len, pass));
+                                        valid.apply_const(len, pass)
+                                    } else {
+                                        match_bytes_borrowed(
+                                            len,
+                                            valid,
+                                            p,
+                                            |base, mut active, slices| {
+                                                while active != 0 {
+                                                    let i = active.trailing_zeros() as usize;
+                                                    active &= active - 1;
+                                                    let at = (base + i) * width;
+                                                    slices[i] = &bytes[at..at + width];
+                                                }
+                                                Ok(())
+                                            },
+                                        )?
                                     }
-                                    match_bytes_borrowed(len, valid, p, |base, mut active, slices| {
-                                        while active != 0 {
-                                            let i = active.trailing_zeros() as usize;
-                                            active &= active - 1;
-                                            let at = (base + i) * width;
-                                            slices[i] = &bytes[at..at + width];
-                                        }
-                                        Ok(())
-                                    })?
                                 }
                                 IrData::Fixed { .. } => match_daytime(
                                     column.as_scalar_slice::<DayTime>().ok_or_else(layout_error)?,
@@ -1326,8 +1331,8 @@ mod tests {
 
     #[test]
     fn dictionary_logical_nulls_include_ancestor_key_and_value() {
+        use par1_ir::column::{DictKeys, SharedDict};
         use par1_ir::schema::DictKey;
-        use par1_ir::values::{DictKeys, SharedDict};
         let values = IrColumn::from_typed(
             &IrType::Int32,
             IrBuf::from_vec(vec![7i32, 99]),
@@ -1364,6 +1369,54 @@ mod tests {
         };
         let pass = run_column_filter(&col, &dict_ty, Some(ancestor.mask()), &callback).unwrap();
         assert_eq!(actual(&pass), [false, false, false, true]);
+    }
+
+    #[test]
+    fn dictionary_zero_width_fixed_binary_remaps_empty_comparisons_to_rows() {
+        use bytes::Bytes;
+        use par1_ir::column::{DictKeys, SharedDict};
+        let values = IrColumn::from_fixed(
+            &IrType::FixedSizeBinary(0),
+            RawBuf::empty(),
+            0,
+            2,
+            valid([true, false]),
+        )
+        .unwrap();
+        let shared = SharedDict::new(values);
+        let col = IrColumn::try_new_dict(
+            DictKeys::I8(IrBuf::from_vec(vec![0, 1, 0, -1, 0, 1])),
+            shared,
+            1,
+            5,
+            valid([true, true, false, true, true]),
+        )
+        .unwrap();
+        // Windowed rows (offset 1, len 5): [dict null, b"", key null, b"", dict null].
+        let eq = BytesPred::Cmp(CmpPred::Eq(Bytes::new()));
+        let ne = BytesPred::Cmp(CmpPred::NotEq(Bytes::new()));
+        assert_eq!(
+            actual(
+                &match_predicate(&col, None, &val_kind(TypedPred::Bytes(eq.clone()), false))
+                    .unwrap()
+            ),
+            [false, true, false, true, false]
+        );
+        assert_eq!(
+            actual(&match_predicate(&col, None, &val_kind(TypedPred::Bytes(eq), true)).unwrap()),
+            [true, true, true, true, true]
+        );
+        assert_eq!(
+            actual(
+                &match_predicate(&col, None, &val_kind(TypedPred::Bytes(ne.clone()), false))
+                    .unwrap()
+            ),
+            [false, false, false, false, false]
+        );
+        assert_eq!(
+            actual(&match_predicate(&col, None, &val_kind(TypedPred::Bytes(ne), true)).unwrap()),
+            [true, false, true, false, true]
+        );
     }
 
     #[test]

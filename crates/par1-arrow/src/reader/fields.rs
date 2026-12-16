@@ -241,7 +241,7 @@ impl From<SchemaOptions> for par1_reader::SchemaOptions {
             .with_force_view_types(options.force_view_types)
             .with_binary_as_string(options.binary_as_string)
             .with_utf8_mode(options.utf8_mode)
-            .with_int96_time_unit(crate::arrow_to_ir::ir_time(options.int96_time_unit))
+            .with_int96_time_unit(crate::schema::arrow_to_ir::ir_time(options.int96_time_unit))
             .with_field_matching(options.field_matching);
         if let Some(timezone) = options.int96_timezone {
             native = native.with_int96_timezone(timezone);

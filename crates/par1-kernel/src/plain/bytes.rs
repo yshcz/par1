@@ -104,6 +104,12 @@ pub trait Spans: Copy {
     /// Sum of the value lengths.
     fn data_len(&self) -> usize;
 
+    /// Sum of the value lengths, or `None` if it overflows `usize`.
+    #[inline(always)]
+    fn try_data_len(&self) -> Option<usize> {
+        Some(self.data_len())
+    }
+
     /// The smallest and largest value length, or `(usize::MAX, 0)` without values.
     fn len_range(&self) -> (usize, usize) {
         self.iter().fold((usize::MAX, 0), |(lo, hi), (s, e)| {
@@ -185,7 +191,15 @@ impl Spans for Pairs<'_> {
 
     #[inline(always)]
     fn data_len(&self) -> usize {
-        self.0.iter().map(|&[s, e]| (e - s) as usize).sum()
+        self.try_data_len()
+            .expect("byte array span lengths overflow usize")
+    }
+
+    #[inline(always)]
+    fn try_data_len(&self) -> Option<usize> {
+        self.0
+            .iter()
+            .try_fold(0usize, |acc, &[s, e]| acc.checked_add((e - s) as usize))
     }
 
     #[inline(always)]
@@ -201,14 +215,14 @@ pub const PLAIN_SLACK: usize = 16;
 /// Appends the PLAIN encoding of the values `data[offsets[i]..offsets[i + 1]]` to `out`.
 pub fn encode<O: Offset>(offsets: &[O], data: &[u8], out: &mut Vec<u8>) -> Result<()> {
     check_offsets(offsets, data)?;
-    encode_spans::<_, false>(Window(offsets), data, out);
+    encode_spans::<_, false>(Window(offsets), data, out)?;
     Ok(())
 }
 
 /// Appends the PLAIN encoding of the values `data[s..e]` of `pairs` to `out`.
 pub fn encode_pairs(pairs: &[[u32; 2]], data: &[u8], out: &mut Vec<u8>) -> Result<()> {
     check_pairs(pairs, data)?;
-    encode_spans::<_, false>(Pairs(pairs), data, out);
+    encode_spans::<_, false>(Pairs(pairs), data, out)?;
     Ok(())
 }
 
@@ -220,7 +234,7 @@ pub fn encode_min_max<O: Offset>(
     out: &mut Vec<u8>,
 ) -> Result<Option<MinMax>> {
     check_offsets(offsets, data)?;
-    Ok(encode_spans::<_, true>(Window(offsets), data, out))
+    encode_spans::<_, true>(Window(offsets), data, out)
 }
 
 /// [`encode_pairs`] that also returns the ranges in `data` of the smallest and
@@ -231,7 +245,7 @@ pub fn encode_pairs_min_max(
     out: &mut Vec<u8>,
 ) -> Result<Option<MinMax>> {
     check_pairs(pairs, data)?;
-    Ok(encode_spans::<_, true>(Pairs(pairs), data, out))
+    encode_spans::<_, true>(Pairs(pairs), data, out)
 }
 
 /// Copies the `N` bytes at `src` to `dst`.
@@ -373,12 +387,17 @@ fn encode_spans<S: Spans, const STATS: bool>(
     spans: S,
     data: &[u8],
     out: &mut Vec<u8>,
-) -> Option<MinMax> {
+) -> Result<Option<MinMax>> {
     if spans.count() >= MIN_UNIFORM
         && let Some(len) = uniform_len(spans)
     {
         match len {
-            ..=16 if spans.start_bound() + 16 <= data.len() => {
+            ..=16
+                if spans
+                    .start_bound()
+                    .checked_add(16)
+                    .is_some_and(|end| end <= data.len()) =>
+            {
                 return encode_spans_as::<S, STATS, 1>(spans, data, out, len);
             }
             17..=32 => return encode_spans_as::<S, STATS, 2>(spans, data, out, len),
@@ -399,9 +418,13 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8>(
     data: &[u8],
     out: &mut Vec<u8>,
     width: usize,
-) -> Option<MinMax> {
+) -> Result<Option<MinMax>> {
     let n = spans.count();
-    let total = spans.data_len() + 4 * n;
+    let total = spans
+        .try_data_len()
+        .and_then(|data_len| n.checked_mul(4)?.checked_add(data_len))
+        .filter(|total| total.checked_add(PLAIN_SLACK).is_some())
+        .ok_or_else(|| ParquetError::general("PLAIN byte array encoding length overflows usize"))?;
     out.reserve(total + PLAIN_SLACK);
     let start = out.len();
     let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
@@ -477,10 +500,10 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8>(
         (s, s + v.len())
     };
 
-    (STATS && n > 0).then(|| MinMax {
+    Ok((STATS && n > 0).then(|| MinMax {
         min: at(acc.min),
         max: at(acc.max),
-    })
+    }))
 }
 
 // A few dozen buffers are typical. Keep that table on the stack, but
@@ -549,10 +572,19 @@ pub fn encode_views<'a>(
 
     // A bit set in any length is set in `bits`, so `bits <= 12` means every view is
     // inline
-    let (data_len, bits) = views.iter().fold((0, 0), |(n, bits), &v| {
-        (n + (v as u32 as usize), bits | v as u32)
-    });
-    let total = data_len + 4 * views.len();
+    let (data_len, bits) = views
+        .iter()
+        .try_fold((0usize, 0u32), |(n, bits), &v| {
+            let len = v as u32;
+            Some((n.checked_add(len as usize)?, bits | len))
+        })
+        .expect("PLAIN byte view payload length overflows usize");
+    let total = views
+        .len()
+        .checked_mul(4)
+        .and_then(|prefixes| data_len.checked_add(prefixes))
+        .filter(|total| total.checked_add(PLAIN_SLACK).is_some())
+        .expect("PLAIN byte view encoding length overflows usize");
     let first = views[0] as u32;
     let uniform = || {
         let same = |c: &[u128]| c.iter().fold(true, |ok, &v| ok & (v as u32 == first));

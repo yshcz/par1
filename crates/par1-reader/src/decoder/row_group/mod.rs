@@ -8,7 +8,7 @@ mod columns;
 mod filter;
 mod join;
 mod types;
-mod window_state;
+pub(super) mod window_state;
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -19,7 +19,7 @@ use par1_ir::IrBatch;
 use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrSchema;
 
-use super::{DecodeMetrics, FilterMetrics, RowGroupReport};
+use super::metrics::{DecodeMetrics, FilterMetrics, RowGroupReport};
 #[cfg(test)]
 use crate::leaf::FlatLeafDecoder;
 use crate::metadata::validate::ValidatedOffsetIndex;
@@ -38,7 +38,7 @@ use types::{
     ColumnCursor, OpenRowGroup, OutputBuffer, PayloadPageTracker, RowGroupMetrics, RowGroupStage,
     StepWindow,
 };
-pub(super) use types::{FilterRuntime, RowBudget};
+pub(super) use types::{FilterRuntime, LeafDemand, RowBudget};
 
 /// Window size used to evaluate `FilterOnly` columns when `Projection::None`
 /// emits one coalesced 0-column batch per row group.
@@ -187,9 +187,6 @@ pub(crate) struct RowGroupStepper {
     pub(super) state: RowGroupState,
     pub(super) filters: Option<FilterRuntime>,
     active_window: Option<StepWindow>,
-    /// Owned offset/limit budget for static row groups and standalone
-    /// [`RowGroupDecoder`] iteration.
-    pub(super) budget: RowBudget,
 }
 
 impl RowGroupStepper {
@@ -300,16 +297,17 @@ impl RowGroupStepper {
             },
             filters: init.filters,
             active_window: None,
-            budget: init.budget,
         }
     }
 
-    /// Pairs this stepper with a compile-time [`Resident`] proof token to form
-    /// a standalone `Send + 'static` [`RowGroupDecoder`].
-    pub(crate) fn into_decoder(self, resident: Resident) -> RowGroupDecoder {
+    /// Pairs this stepper with a compile-time [`Resident`] proof token and its
+    /// owned [`RowBudget`] to form a standalone `Send + 'static`
+    /// [`RowGroupDecoder`].
+    pub(crate) fn into_decoder(self, resident: Resident, budget: RowBudget) -> RowGroupDecoder {
         RowGroupDecoder {
             stepper: self,
             resident,
+            budget,
             pool: BufPool::new(),
         }
     }
@@ -360,9 +358,9 @@ impl RowGroupStepper {
     }
 
     /// Consumes this stepper and constructs its [`RowGroupReport`].
-    pub(crate) fn into_report(self) -> RowGroupReport {
+    pub(crate) fn into_report(self, budget: RowBudget) -> RowGroupReport {
         let pages_survival_ratio = self.pages_survival_ratio();
-        let predicate_hit = self.complete_predicate_hit_with(self.budget);
+        let predicate_hit = self.complete_predicate_hit_with(budget);
         let (filter_metrics, filter_input_rows) = match self.filters {
             Some(filters) => (filters.stats.metrics, filters.stats.input_rows),
             None => (Vec::new(), Vec::new()),
@@ -435,6 +433,12 @@ impl RowGroupStepper {
         self.filters.as_ref().map_or(&[], |f| &f.stats.input_rows)
     }
 
+    /// Whether decoding has entered its first batch step.
+    #[inline]
+    pub(crate) fn is_started(&self) -> bool {
+        self.state.started
+    }
+
     /// Whether this stepper runs dynamic row filters.
     #[inline]
     pub(crate) fn is_dynamic(&self) -> bool {
@@ -456,18 +460,16 @@ impl RowGroupStepper {
     }
 
     /// Remaining rows in buffered output plus active, pending, and unconsumed
-    /// selection under this stepper's owned budget.
-    pub(crate) fn rows_left(&self) -> usize {
+    /// selection under `budget`.
+    pub(crate) fn rows_left_with(&self, budget: RowBudget) -> usize {
         self.state
-            .rows_left_with(self.active_window.as_ref(), self.budget)
+            .rows_left_with(self.active_window.as_ref(), budget)
     }
 
     /// Whether this stepper returns nothing more under `budget`.
     #[inline]
     pub(crate) fn is_done_with(&self, budget: RowBudget) -> bool {
-        self.state
-            .rows_left_with(self.active_window.as_ref(), budget)
-            == 0
+        self.rows_left_with(budget) == 0
     }
 
     /// Total rows emitted across the entire lifetime of this RG (even before
@@ -509,16 +511,9 @@ impl RowGroupStepper {
         }
     }
 
-    /// Caps this stepper's owned budget to return at most `rows` more rows.
-    pub(crate) fn tighten_static(&mut self, rows: usize) {
-        let dynamic = self.is_dynamic();
-        self.state
-            .tighten(self.active_window.as_ref(), rows, &mut self.budget, dynamic);
-    }
-
     /// Caps `budget` and any buffered output to return at most `remaining_rows`
     /// more rows.
-    pub(crate) fn tighten_dynamic(&mut self, remaining_rows: usize, budget: &mut RowBudget) {
+    pub(crate) fn tighten(&mut self, remaining_rows: usize, budget: &mut RowBudget) {
         let dynamic = self.is_dynamic();
         self.state
             .tighten(self.active_window.as_ref(), remaining_rows, budget, dynamic);
@@ -561,6 +556,8 @@ pub struct RowGroupDecoder {
     /// Compile-time proof that all required bytes for remaining rows are
     /// resident inside `stepper`.
     resident: Resident,
+    /// Remaining offset/limit budget owned by this standalone decoder.
+    budget: RowBudget,
     /// Reusable batch payload and validity buffers for [`Self::next_batch_into`].
     pool: BufPool,
 }
@@ -589,7 +586,6 @@ impl RowGroupDecoder {
             window_rows: batch_size.max(1),
             options: ChunkOptions::default(),
             filters: None,
-            budget: RowBudget::default(),
             leaf_page_indexes: Vec::new(),
             payload_page_indexes: Vec::new(),
             dictionary_pruning: true,
@@ -612,7 +608,7 @@ impl RowGroupDecoder {
             ),
             pending_windows: VecDeque::new(),
         });
-        stepper.into_decoder(Resident::for_test())
+        stepper.into_decoder(Resident::for_test(), RowBudget::default())
     }
 
     /// Borrows the wrapped [`RowGroupStepper`] for [`FileDecoder`](super::FileDecoder)
@@ -650,7 +646,7 @@ impl RowGroupDecoder {
     /// rows, counters, per-filter evaluation metrics, and observed page
     /// survival ratio since it was handed out.
     pub fn into_report(self) -> RowGroupReport {
-        self.stepper.into_report()
+        self.stepper.into_report(self.budget)
     }
 
     /// Resolves all remaining batches of a dynamic RG in place (used by
@@ -669,7 +665,7 @@ impl RowGroupDecoder {
         self.stepper.state.output = resolved;
         self.stepper.state.stage = RowGroupStage::Drained;
         self.stepper.active_window = None;
-        self.stepper.budget = *budget;
+        self.budget = *budget;
         self.stepper.state.clear_shared_pages();
         Ok(())
     }
@@ -681,7 +677,7 @@ impl RowGroupDecoder {
     /// end-of-row-group (leaving `*slot` as `None`), or `Err(e)` on decode
     /// failure (leaving `*slot` as `None`).
     pub fn next_batch_into(&mut self, slot: &mut Option<IrBatch>) -> Result<bool> {
-        if self.stepper.is_done_with(self.stepper.budget) {
+        if self.stepper.is_done_with(self.budget) {
             slot.take();
             self.pool.clear();
             return Ok(false);
@@ -691,7 +687,7 @@ impl RowGroupDecoder {
         }
         match self
             .stepper
-            .step_resident(self.resident, None, Some(&mut self.pool))
+            .step_resident(self.resident, &mut self.budget, Some(&mut self.pool))
         {
             Some(Ok(batch)) => {
                 *slot = Some(batch);
@@ -710,7 +706,8 @@ impl RowGroupDecoder {
 
     /// Yields the next batch in row order.
     pub fn next_batch(&mut self) -> Option<Result<IrBatch>> {
-        self.stepper.step_resident(self.resident, None, None)
+        self.stepper
+            .step_resident(self.resident, &mut self.budget, None)
     }
 }
 

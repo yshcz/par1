@@ -6,7 +6,7 @@
 //! [`BitBuf`] or [`crate::Validity`] avoids a trailing popcount pass.
 
 pub use crate::bit::BitCount;
-use crate::bit::{bytes_for_bits, count_set_bits, get_bit, low_bits};
+use crate::bit::{BitWordSink, bytes_for_bits, count_set_bits, get_bit, low_bits};
 use crate::buffer::RawBuf;
 use crate::error::{IrError, Result};
 use crate::mask::BitSlice;
@@ -710,18 +710,22 @@ impl BitBuilder {
         }
     }
 
-    /// Finishes the bitmap and converts it into a [`crate::validity::Validity`],
-    /// reusing the verified count without rescanning and returning `None` when
-    /// every bit is set.
-    #[must_use]
-    pub fn finish_validity(self) -> Option<crate::validity::Validity> {
-        crate::validity::Validity::from_bit_buf(self.finish_bit_buf())
-    }
-
     /// The written bytes, without the length.
     #[must_use]
     pub fn into_vec(self) -> Vec<u8> {
         self.finish().0
+    }
+}
+
+impl BitWordSink for BitBuilder {
+    #[inline(always)]
+    fn write_word(&mut self, word: u64) {
+        self.append_word(word, 64);
+    }
+
+    #[inline(always)]
+    fn write_tail(&mut self, word: u64, bits: u32) {
+        self.append_word(word, bits as usize);
     }
 }
 

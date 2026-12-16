@@ -23,7 +23,7 @@ use std::sync::Arc;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::bit::BitChunks as IrBitChunks;
+use par1_ir::bit::{BitChunks as IrBitChunks, WordMask};
 use par1_ir::buffer::{ColumnPool, IrBuf, RawBuf};
 use par1_ir::column::{IrColumn, Scalar};
 use par1_ir::schema::IrType;
@@ -35,8 +35,10 @@ use par1_kernel::compact::CompactPrimitive;
 use par1_kernel::delta::DeltaByteArrayDecoder;
 use par1_kernel::dict::gather::{
     decode_dict, decode_dict_fixed, decode_dict_spaced, gather as gather_dict_values,
-    select_dict_dense_counted,
+    select_dict_dense_mask,
 };
+use par1_kernel::dispatch::{CpuToken, KernelRunner};
+use par1_kernel::dispatch_tiers;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
@@ -1840,7 +1842,11 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         if keys.is_empty() {
             return self.nulls(slots);
         }
-        let width = size_of::<T>();
+        let width = self
+            .flags
+            .fixed_width
+            .expect("sparse dictionary resolution requires fixed-width PLAIN encoding");
+        debug_assert!(!self.flags.zero_copy_plain || width == size_of::<T>());
         let src = open_sparse_fixed_dict(pages, dict_header, keys, width)?;
         let avail = match &src {
             super::SparseDictCursor::Full(b) => b.as_slice(),
@@ -1849,11 +1855,12 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         let out = self.batch.ensure_owned(slots)?;
         let start = out.len();
         #[cfg(target_endian = "little")]
-        if Self::HAS_ZERO_COPY && self.flags.zero_copy_plain {
+        if Self::HAS_ZERO_COPY && self.flags.zero_copy_plain && width == size_of::<T>() {
             for &k in keys {
                 let off = (k as usize) * width;
-                // SAFETY: `open_sparse_fixed_dict` verified `off + width <= avail.len()`,
-                // and `T: Scalar` has no padding or invalid bit patterns.
+                // SAFETY: `width == size_of::<T>()`, `open_sparse_fixed_dict`
+                // verified `off + width <= avail.len()`, and `T: Scalar` has no
+                // padding or invalid bit patterns.
                 out.push(unsafe { avail.as_ptr().add(off).cast::<T>().read_unaligned() });
             }
         } else {
@@ -2066,14 +2073,9 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
                 if let Some(lossy) = dict.lossy.as_ref() {
                     select_dict_lossy(vals, indices, dict_values, lossy, ctl.scratch_keys, out)?
                 } else {
-                    select_dict_dense_runs(
-                        vals,
-                        indices,
-                        out,
-                        |idx, words, off, len, known, out| {
-                            select_dict_dense_counted(idx, dict_values, words, off, len, known, out)
-                        },
-                    )?
+                    select_dict_dense_runs(vals, indices, out, |idx, mask, out| {
+                        select_dict_dense_mask(idx, dict_values, mask, out)
+                    })?
                 }
             }
             Values::Other(other) => {
@@ -2229,13 +2231,12 @@ fn select_bss_native<T: PlainValue + CompactPrimitive + Default>(
     if bounds.start > 0 {
         split.skip(bounds.start)?;
     }
-    split.select_dense_into(
-        vals.words(),
-        vals.bit_offset() + bounds.start,
-        bounds.len(),
-        vals.selected(),
-        out,
-    )?;
+    let mask = WordMask::try_new(vals.words(), vals.bit_offset() + bounds.start, bounds.len())?;
+    // SAFETY: `MaskSlice::selected_bounds` encloses every set bit of `vals`, so
+    // the sub-window `bounds.start..bounds.end` has exact popcount
+    // `vals.selected()`.
+    let mask = unsafe { mask.with_valid_unchecked(vals.selected()) };
+    split.select_dense_into(mask, out)?;
     let trailing = vals.len() - bounds.end;
     if trailing > 0 {
         split.skip(trailing)?;
@@ -2254,39 +2255,75 @@ fn compact_primitive_slice<T: CompactPrimitive>(
     selected: usize,
     out: &mut Vec<T>,
 ) {
+    struct Runner<'a, 'm, T> {
+        values: &'a [T],
+        sel: MaskSlice<'m>,
+        offset: usize,
+        dst: *mut T,
+        spare_cap: usize,
+    }
+
+    impl<T: CompactPrimitive> KernelRunner for Runner<'_, '_, T> {
+        type Output = usize;
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, token: C) -> usize {
+            let mut dst = self.dst;
+            let mut written = 0usize;
+            let (blocks, tail) = self.values.as_chunks::<64>();
+            for (bi, block) in blocks.iter().enumerate() {
+                let (w, _) = self.sel.word_at(self.offset + bi * 64);
+                if w == 0 {
+                    continue;
+                }
+                // SAFETY: `block` has 64 elements, `dst` lives in `out`'s spare
+                // capacity (disjoint from `values`), `spare_cap - written`
+                // retains at least the remaining selected count plus 8 slack
+                // slots, and `token` matches the active CPU features.
+                let n = unsafe {
+                    T::compact_chunk_with(block, w, dst, self.spare_cap - written, token)
+                };
+                // SAFETY: `written + n <= selected <= spare_cap`.
+                dst = unsafe { dst.add(n) };
+                written += n;
+            }
+            if !tail.is_empty() {
+                let w = self.sel.word_at(self.offset + blocks.len() * 64).0
+                    & low_bits(tail.len() as u32);
+                if w != 0 {
+                    // SAFETY: `w` has zero bits at positions `>= tail.len()`,
+                    // `dst` is disjoint from `tail`, `spare_cap - written`
+                    // covers `w.count_ones()`, and `token` matches the active
+                    // CPU features.
+                    written += unsafe {
+                        T::compact_chunk_with(tail, w, dst, self.spare_cap - written, token)
+                    };
+                }
+            }
+            written
+        }
+    }
+
     if selected == 0 {
         return;
     }
     out.reserve(selected + 8);
     let spare = out.spare_capacity_mut();
     let spare_cap = spare.len();
-    let mut dst = spare.as_mut_ptr().cast::<T>();
-    let mut written = 0usize;
-    let (blocks, tail) = values.as_chunks::<64>();
-    for (bi, block) in blocks.iter().enumerate() {
-        let (w, _) = sel.word_at(offset + bi * 64);
-        if w == 0 {
-            continue;
-        }
-        // SAFETY: `block` has 64 elements, `dst` lives in `out`'s spare
-        // capacity (disjoint from `values`), and `spare_cap - written` retains
-        // at least the remaining selected count plus 8 slack slots.
-        let n = unsafe { T::compact_chunk_into(block, w, dst, spare_cap - written) };
-        // SAFETY: `written + n <= selected <= spare_cap`.
-        dst = unsafe { dst.add(n) };
-        written += n;
-    }
-    if !tail.is_empty() {
-        let w = sel.word_at(offset + blocks.len() * 64).0 & low_bits(tail.len() as u32);
-        if w != 0 {
-            // SAFETY: `w` has zero bits at positions `>= tail.len()`, `dst` is
-            // disjoint from `tail`, and `spare_cap - written` covers `w.count_ones()`.
-            let n = unsafe { T::compact_chunk_into(tail, w, dst, spare_cap - written) };
-            written += n;
-        }
-    }
+    let dst = spare.as_mut_ptr().cast::<T>();
+    let written = dispatch_tiers!(
+        Runner {
+            values,
+            sel: *sel,
+            offset,
+            dst,
+            spare_cap,
+        };
+        when cfg!(not(miri)) => Avx2Popcnt,
+        Baseline
+    );
     debug_assert_eq!(written, selected);
-    // SAFETY: `compact_chunk_into` initialized exactly `written` elements.
+    // SAFETY: `compact_chunk_with` initialized exactly `written` elements.
     unsafe { out.set_len(out.len() + written) };
 }
 

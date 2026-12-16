@@ -33,15 +33,14 @@ use arrow_schema::{
 };
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::{IrBuf, RawBuf};
-use par1_ir::column::{DayTime, Int256, MonthDayNano, Scalar};
+use par1_ir::column::{DayTime, DictKeys, Dictionary, Int256, MonthDayNano, Scalar};
 use par1_ir::offset::Offset;
 use par1_ir::offset::{ListViewRanges, Offsets};
 use par1_ir::schema::align_log2_of;
-use par1_ir::values::{DictKeys, Dictionary};
 use par1_ir::{IrBatch, IrColumn, IrData, Validity};
 
 use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
-pub use crate::schema::native_schema::{field_to_arrow, schema_to_arrow, type_to_arrow};
+pub use crate::schema::ir_to_arrow::{field_to_arrow, schema_to_arrow, type_to_arrow};
 
 mod state;
 use state::DictionaryCache;
@@ -1297,9 +1296,10 @@ fn batch_with_plans(
 #[cfg(test)]
 mod tests {
     use arrow_array::{BinaryArray, Decimal256Array};
+    use par1_ir::column::{DictKeys, Dictionary, SharedDict};
     use par1_ir::offset::Offsets;
     use par1_ir::schema::{DictKey, IrField, IrMap, IrSchema, IrType};
-    use par1_ir::values::{BinaryValues, DictKeys, Dictionary, SharedDict, Utf8Values};
+    use par1_ir::values::{BinaryValues, Utf8Values};
 
     use super::*;
 

@@ -170,20 +170,24 @@ pub fn compact_into<T: Copy, O: Copy>(
     }
 }
 
-/// Compacts the 64 `u32` lanes of `src` selected by `w` into `dst` (which must
-/// hold at least 64 writable `u32` slots to accommodate SIMD overshoot) and
+/// Compacts the 64 `u32` lanes of `src` selected by `w` into `dst` and
 /// returns the number of lanes written.
+///
+/// # Safety
+///
+/// `dst.len()` must be at least 64 to accommodate SIMD overshoot writes past
+/// `w.count_ones()`.
 #[inline]
-pub(crate) fn compact_u32_word(w: u64, src: &[u32; 64], dst: &mut [u32]) -> usize {
+pub(crate) unsafe fn compact_u32_word(w: u64, src: &[u32; 64], dst: &mut [u32]) -> usize {
     debug_assert!(dst.len() >= 64);
     #[cfg(target_arch = "x86_64")]
     if allow_simd() && crate::dispatch::has_avx2() {
-        // SAFETY: `dst` has at least 64 writable `u32` slots, `size_of::<u32>() == 4`,
-        // and `has_avx2()` confirmed AVX2 + POPCNT.
+        // SAFETY: caller guarantees `dst` has at least 64 writable `u32` slots,
+        // `size_of::<u32>() == 4`, and `has_avx2()` confirmed AVX2 + POPCNT.
         return unsafe { avx2::compact_word(w, src, dst.as_mut_ptr()) };
     }
-    // SAFETY: `dst` has at least 64 writable `u32` slots, and the identity
-    // mapping preserves the representation of `u32`.
+    // SAFETY: caller guarantees `dst` has at least 64 writable `u32` slots, and
+    // the identity mapping preserves the representation of `u32`.
     unsafe { compact_word::<u32, u32, true>(w, src, dst.as_mut_ptr(), &|v| v) }
 }
 
@@ -1004,6 +1008,10 @@ pub trait CompactPrimitive: Pod {
     /// Compacts up to 64 elements selected by `mask_word` directly into `dst`,
     /// returning `mask_word.count_ones() as usize`.
     ///
+    /// Performs runtime feature detection on each invocation; multi-chunk loops
+    /// should hoist [`crate::dispatch_tiers!`] and call
+    /// [`Self::compact_chunk_with`] instead.
+    ///
     /// # Safety
     ///
     /// - `values.len() <= 64` and `mask_word` has zero bits at positions
@@ -1015,6 +1023,24 @@ pub trait CompactPrimitive: Pod {
         mask_word: u64,
         dst: *mut Self,
         spare_cap: usize,
+    ) -> usize;
+
+    /// Compacts up to 64 elements selected by `mask_word` directly into `dst`
+    /// using capability witness `token` without repeating runtime feature
+    /// checks, returning `mask_word.count_ones() as usize`.
+    ///
+    /// # Safety
+    ///
+    /// - `values.len() <= 64` and `mask_word` has zero bits at positions
+    ///   `>= values.len()`.
+    /// - `dst` is writable for `spare_cap >= mask_word.count_ones() as usize`
+    ///   elements and does not overlap `values`.
+    unsafe fn compact_chunk_with<C: crate::dispatch::CpuToken>(
+        values: &[Self],
+        mask_word: u64,
+        dst: *mut Self,
+        spare_cap: usize,
+        token: C,
     ) -> usize;
 
     /// Appends every element of `values` whose bit in `mask_words` is set into
@@ -1036,20 +1062,60 @@ macro_rules! impl_compact_primitive {
                 dst: *mut Self,
                 spare_cap: usize,
             ) -> usize {
+                struct Runner<'a> {
+                    values: &'a [$t],
+                    mask_word: u64,
+                    dst: *mut $t,
+                    spare_cap: usize,
+                }
+                impl crate::dispatch::KernelRunner for Runner<'_> {
+                    type Output = usize;
+
+                    #[inline(always)]
+                    fn run<C: crate::dispatch::CpuToken>(self, token: C) -> usize {
+                        // SAFETY: forwarded from `compact_chunk_into` caller.
+                        unsafe {
+                            <$t as CompactPrimitive>::compact_chunk_with(
+                                self.values,
+                                self.mask_word,
+                                self.dst,
+                                self.spare_cap,
+                                token,
+                            )
+                        }
+                    }
+                }
+                crate::dispatch_tiers!(
+                    Runner {
+                        values,
+                        mask_word,
+                        dst,
+                        spare_cap,
+                    };
+                    when cfg!(not(miri)) => Avx2Popcnt,
+                    Baseline
+                )
+            }
+
+            #[inline(always)]
+            unsafe fn compact_chunk_with<C: crate::dispatch::CpuToken>(
+                values: &[Self],
+                mask_word: u64,
+                dst: *mut Self,
+                spare_cap: usize,
+                _token: C,
+            ) -> usize {
                 const {
                     assert!(size_of::<$t>() == size_of::<$u>());
                     assert!(align_of::<$t>() == align_of::<$u>());
                 }
-                #[cfg(all(target_arch = "x86_64", not(miri)))]
-                let use_avx2 = crate::dispatch::has_avx2();
-                #[cfg(not(all(target_arch = "x86_64", not(miri))))]
-                let use_avx2 = false;
                 // SAFETY: `$t` and `$u` are `Pod` with matching size and
-                // alignment; caller upholds slice/dst bounds.
+                // alignment, `C::HAS_AVX2` certifies AVX2 (gated on `not(miri)`
+                // inside `$chunk_fn`), and the caller upholds slice/dst bounds.
                 unsafe {
                     let src =
                         std::slice::from_raw_parts(values.as_ptr().cast::<$u>(), values.len());
-                    $chunk_fn(src, mask_word, dst.cast::<$u>(), spare_cap, use_avx2)
+                    $chunk_fn(src, mask_word, dst.cast::<$u>(), spare_cap, C::HAS_AVX2)
                 }
             }
 
@@ -1405,5 +1471,58 @@ pub(crate) mod tests {
         check_compact(&v_u64, |v| v, "u64");
         check_compact(&v_f32, |v| v.to_bits() as u64, "f32");
         check_compact(&v_f64, |v| v.to_bits(), "f64");
+    }
+
+    #[test]
+    fn compact_chunk_with_matches_scalar() {
+        struct Compact64<'a, T> {
+            values: &'a [T; 64],
+            mask: u64,
+            dst: *mut T,
+            spare_cap: usize,
+        }
+        impl<T: CompactPrimitive> crate::dispatch::KernelRunner for Compact64<'_, T> {
+            type Output = usize;
+
+            #[inline(always)]
+            fn run<C: crate::dispatch::CpuToken>(self, token: C) -> usize {
+                // SAFETY: caller sized `dst` to `spare_cap >= mask.count_ones()`.
+                unsafe {
+                    T::compact_chunk_with(self.values, self.mask, self.dst, self.spare_cap, token)
+                }
+            }
+        }
+        let values: [u32; 64] = std::array::from_fn(|i| (i as u32) * 13 + 7);
+        for mask in [
+            0u64,
+            1,
+            0x0101_0101_0101_0101,
+            0xAAAA_5555_F0F0_0F0F,
+            u64::MAX,
+        ] {
+            let pop = mask.count_ones() as usize;
+            let mut out: Vec<u32> = Vec::with_capacity(pop);
+            let spare = out.spare_capacity_mut();
+            let spare_cap = spare.len();
+            let dst = spare.as_mut_ptr().cast();
+            let wrote = crate::dispatch_tiers!(
+                Compact64 {
+                    values: &values,
+                    mask,
+                    dst,
+                    spare_cap,
+                };
+                when cfg!(not(miri)) => Avx2Popcnt,
+                Baseline
+            );
+            assert_eq!(wrote, pop);
+            // SAFETY: `compact_chunk_with` initialized `wrote` elements.
+            unsafe { out.set_len(wrote) };
+            let expected: Vec<u32> = (0..64)
+                .filter(|&i| (mask >> i) & 1 != 0)
+                .map(|i| values[i])
+                .collect();
+            assert_eq!(out, expected, "mask={mask:#x}");
+        }
     }
 }
