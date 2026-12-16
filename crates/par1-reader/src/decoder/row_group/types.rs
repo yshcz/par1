@@ -16,7 +16,7 @@ use super::super::ranges::pages_for_row_range;
 use super::super::{DecodeMetrics, FilterMetrics};
 use crate::filter::FilterOrder;
 use crate::filter::compile::{FilterPlan, FilterProg};
-use crate::flat::FlatLeafDecoder;
+use crate::leaf::FlatLeafDecoder;
 use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::nested::{BatchBudget, NestedDecoder, NestedField};
 use crate::page::{PageMetrics, SparsePage};
@@ -37,10 +37,17 @@ impl ColumnUsage {
     /// Decoded only after filters leave surviving rows in a window; skipped in
     /// O(1) via `pending_skips` across eliminated windows.
     pub(crate) const OUTPUT: Self = Self(Self::OUTPUT_BIT);
+    /// Matches both filter and output leaves.
+    pub(crate) const ALL: Self = Self(Self::FILTER_BIT | Self::OUTPUT_BIT);
 
     #[inline]
     pub(crate) const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub(crate) const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
     }
 
     #[inline]
@@ -590,6 +597,7 @@ impl ColumnCursor {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn open(decoder: ColumnDecoder) -> Self {
         Self {
@@ -607,8 +615,6 @@ pub(crate) enum ChunkBytes {
     Sparse {
         dict_prefix: Option<(bytes::Bytes, u64)>,
         pages: VecDeque<SparsePage>,
-        /// Pages omitted by sparse planning before reaching this chunk.
-        skipped_pages: u64,
     },
 }
 
@@ -636,15 +642,80 @@ pub(crate) struct LeafChunk {
     pub(crate) uncompressed_size: u64,
 }
 
-/// Outcome of running filters on one incremental `FilterFirst` window.
+/// Compile-time witness that every remaining required byte range of a
+/// [`RowGroupStepper`](super::RowGroupStepper) has been flushed into its state,
+/// ensuring standalone [`RowGroupDecoder`](super::RowGroupDecoder) stepping
+/// cannot request additional leaves.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Resident(());
+
+impl Resident {
+    /// Witnesses residency after
+    /// [`LeafFetchStore::flush_all_resident`](super::super::plan::LeafFetchStore::flush_all_resident)
+    /// delivers every required extent covering the remaining row group.
+    #[inline]
+    pub(in super::super) const fn from_flushed_store() -> Self {
+        Self(())
+    }
+
+    /// Witnesses residency for a row group whose active columns reference zero
+    /// physical Parquet leaf chunks.
+    #[inline]
+    pub(in super::super) const fn no_leaves() -> Self {
+        Self(())
+    }
+
+    /// Witnesses residency for unit tests built over already-open leaf decoders.
+    #[cfg(test)]
+    #[inline]
+    pub(super) const fn for_test() -> Self {
+        Self(())
+    }
+}
+
+/// Missing leaf range emitted internally by on-demand stepping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LeafDemand {
+    pub(super) usage: ColumnUsage,
+    pub(super) rows: Range<usize>,
+}
+
+/// Outcome of one demand-driven step of [`RowGroupStepper`](super::RowGroupStepper).
 #[derive(Debug)]
-pub(crate) enum WindowFilterStep {
-    /// Zero surviving rows, all survivors consumed by global `offset`, or
-    /// `Projection::None` survivors carried directly on the decoder; zero
-    /// payload I/O needed.
-    Eliminated,
-    /// Surviving rows require output-only payload leaves covering `row_range`.
-    NeedsPayload { row_range: Range<usize> },
+pub(crate) enum RowGroupStep {
+    Batch(IrBatch),
+    NeedLeaves {
+        usage: ColumnUsage,
+        rows: Range<usize>,
+    },
+    Done,
+}
+
+/// Window suspended while awaiting missing filter or output leaf bytes.
+#[derive(Debug)]
+pub(super) enum StepWindow {
+    /// Awaiting [`ColumnUsage::FILTER`] leaves covering `win.row_range()`.
+    Filter(RowWindow),
+    /// Filters finished (and trimmed/split across skippable payload page gaps
+    /// during on-demand reads); awaiting [`ColumnUsage::OUTPUT`] leaves
+    /// covering `win.row_range()`.
+    Payload(RowWindow),
+}
+
+impl StepWindow {
+    #[inline]
+    pub(super) fn window(&self) -> &RowWindow {
+        match self {
+            Self::Filter(win) | Self::Payload(win) => win,
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_window(self) -> RowWindow {
+        match self {
+            Self::Filter(win) | Self::Payload(win) => win,
+        }
+    }
 }
 
 /// Maximum source window length when a filter chain is active so deferred
@@ -687,7 +758,7 @@ impl WindowColumn {
         rel_pos: Option<Vec<u16>>,
     ) -> Result<IrColumn> {
         match rel_pos {
-            Some(pos) => crate::gather::gather_u16_indices(&col, ty, &pos),
+            Some(pos) => crate::col_ops::gather_u16_indices(&col, ty, &pos),
             None => Ok(col),
         }
     }
@@ -818,16 +889,13 @@ pub(super) struct OpenRowGroup {
     pub(super) pending_windows: VecDeque<RowWindow>,
 }
 
-/// Lifecycle stage of a [`RowGroupDecoder`](super::RowGroupDecoder)'s column
-/// chunks and decoders.
+/// Lifecycle stage of a [`RowGroupStepper`](super::RowGroupStepper)'s column
+/// cursors and lazily staged leaf chunks.
 #[derive(Debug)]
 pub(super) enum RowGroupStage {
-    /// Compressed leaf chunks keyed by Parquet leaf index, before the first
-    /// batch: column decoders are initialized lazily on the first batch.
-    Staged(HashMap<usize, LeafChunk>),
-    /// Open decoders for active columns (`0..active_columns`) with deferred
-    /// skip counts, staged chunks for lazily-opened columns, and any
-    /// short-read pending windows.
+    /// Open row group holding lazily initialized column cursors
+    /// (`0..active_columns`), deferred skip counts, staged chunks for unopened
+    /// columns, and any short-read pending windows.
     Open(OpenRowGroup),
     /// Decoding finished or pre-resolved into buffered output.
     Drained,
@@ -866,15 +934,13 @@ impl RowGroupStage {
     }
 }
 
-/// Initialization arguments for [`RowGroupDecoder::new`] and
-/// [`RowGroupDecoder::new_incremental`].
+/// Initialization arguments for [`RowGroupStepper::new`](super::RowGroupStepper::new).
 pub(crate) struct RowGroupInit {
     pub(crate) row_group: usize,
     pub(crate) selection: RowSelection,
     pub(crate) schema: Arc<IrSchema>,
     pub(crate) columns: Arc<[BoundColumn]>,
     pub(crate) output_columns: usize,
-    pub(crate) chunks: HashMap<usize, LeafChunk>,
     pub(crate) batch_size: usize,
     pub(crate) batch_bytes: usize,
     pub(crate) window_rows: usize,

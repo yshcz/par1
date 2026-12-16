@@ -1308,7 +1308,7 @@ impl NestedDecoder {
                 let dense = self.read_ir(last - skipped)?;
                 let taken = dense.len();
                 let sub_sel = sel.slice(skipped, taken);
-                let compacted = crate::compact::compact_column(
+                let compacted = crate::col_ops::compact::compact_column(
                     dense,
                     self.field.root.field.data_type(),
                     &sub_sel,

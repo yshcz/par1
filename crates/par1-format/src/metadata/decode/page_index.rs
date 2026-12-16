@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::row_group::fit_histograms;
 use super::{DecodeResult, Fields, capacity, invalid, read_i64_list, require};
 use crate::errors::{ParquetError, Result};
+use crate::metadata::fields::*;
 use crate::metadata::{
     ColumnChunkRef, ColumnIndex, OffsetIndex, PageIndexes, PageLocation, ParquetMetaData,
     RowGroupMetaData,
@@ -285,30 +286,30 @@ fn column_index(r: &mut Decoder<'_>, t: PhysicalType) -> DecodeResult<ColumnInde
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::List) => {
+            (FIELD_CI_NULL_PAGES, FieldType::List) => {
                 (num_pages, null_pages) = read_null_pages(r)?;
                 seen |= 1;
             }
-            (2, FieldType::List) => {
+            (FIELD_CI_MIN_VALUES, FieldType::List) => {
                 let nulls = (seen & 1 != 0).then_some((null_pages.as_slice(), num_pages));
                 (mins, mins_ok) = Values::read_for_column(r, nulls, t)?;
                 seen |= 2;
             }
-            (3, FieldType::List) => {
+            (FIELD_CI_MAX_VALUES, FieldType::List) => {
                 let nulls = (seen & 1 != 0).then_some((null_pages.as_slice(), num_pages));
                 (maxs, maxs_ok) = Values::read_for_column(r, nulls, t)?;
                 seen |= 4;
             }
-            (4, FieldType::I32) => {
+            (FIELD_CI_BOUNDARY_ORDER, FieldType::I32) => {
                 let code = r.i32()?;
                 // Without a known order, searching must not assume one.
                 boundary_order = BoundaryOrder::from_code(code).unwrap_or(BoundaryOrder::UNORDERED);
                 seen |= 8;
             }
-            (5, FieldType::List) => null_counts = Some(read_i64_list(r)?),
-            (6, FieldType::List) => repetition = Some(read_i64_list(r)?),
-            (7, FieldType::List) => definition = Some(read_i64_list(r)?),
-            (8, FieldType::List) => nan_counts = Some(read_i64_list(r)?),
+            (FIELD_CI_NULL_COUNTS, FieldType::List) => null_counts = Some(read_i64_list(r)?),
+            (FIELD_CI_REP_HISTOGRAMS, FieldType::List) => repetition = Some(read_i64_list(r)?),
+            (FIELD_CI_DEF_HISTOGRAMS, FieldType::List) => definition = Some(read_i64_list(r)?),
+            (FIELD_CI_NAN_COUNTS, FieldType::List) => nan_counts = Some(read_i64_list(r)?),
             _ => r.skip(f.ty)?,
         }
     }
@@ -368,11 +369,11 @@ fn offset_index(r: &mut Decoder<'_>) -> DecodeResult<OffsetIndex> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::List) => {
+            (FIELD_OI_PAGE_LOCATIONS, FieldType::List) => {
                 index.set_page_locations(read_page_locations(r)?);
                 seen |= 1;
             }
-            (2, FieldType::List) => {
+            (FIELD_OI_UNENCODED_BYTES, FieldType::List) => {
                 index.set_unencoded_byte_array_data_bytes(Some(read_i64_list(r)?));
             }
             _ => r.skip(f.ty)?,
@@ -391,16 +392,15 @@ fn read_page_location_fast_into(
     r: &mut Decoder<'_>,
     slot: &mut std::mem::MaybeUninit<PageLocation>,
 ) -> Option<()> {
-    // Field 1: i64 (0x16), field 2: i32 (0x15), field 3: i64 (0x16), Stop (0x00).
-    if r.byte_opt()? != 0x16 {
+    if r.byte_opt()? != tag(FIELD_PL_OFFSET, 0, FieldType::I64) {
         return None;
     }
     let offset = r.i64_opt()?;
-    if r.byte_opt()? != 0x15 {
+    if r.byte_opt()? != tag(FIELD_PL_PAGE_SIZE, FIELD_PL_OFFSET, FieldType::I32) {
         return None;
     }
     let compressed_page_size = r.i32_opt()?;
-    if r.byte_opt()? != 0x16 {
+    if r.byte_opt()? != tag(FIELD_PL_FIRST_ROW, FIELD_PL_PAGE_SIZE, FieldType::I64) {
         return None;
     }
     let first_row_index = r.i64_opt()?;
@@ -482,15 +482,15 @@ fn read_page_location_slow(r: &mut Decoder<'_>) -> DecodeResult<PageLocation> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::I64) => {
+            (FIELD_PL_OFFSET, FieldType::I64) => {
                 page.set_offset(r.i64()?);
                 seen |= 1;
             }
-            (2, FieldType::I32) => {
+            (FIELD_PL_PAGE_SIZE, FieldType::I32) => {
                 page.set_compressed_page_size(r.i32()?);
                 seen |= 2;
             }
-            (3, FieldType::I64) => {
+            (FIELD_PL_FIRST_ROW, FieldType::I64) => {
                 page.set_first_row_index(r.i64()?);
                 seen |= 4;
             }

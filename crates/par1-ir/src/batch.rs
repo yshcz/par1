@@ -231,13 +231,11 @@ impl IrBatch {
         }
     }
 
-    /// Consumes the batch and yields `(column_index, role, buffer)` for each
-    /// top-level leaf column via [`IrColumn::drain_buffers`]. Returning `true`
-    /// indicates the caller retained `buffer`, ending iteration over further
-    /// variadic byte-view slabs for that column.
-    pub fn drain_buffers(self, f: &mut impl FnMut(usize, usize, RawBuf) -> bool) {
+    /// Consumes the batch and recycles each top-level leaf column's reclaimable
+    /// buffers into `pool`'s typed slots.
+    pub(crate) fn recycle_into(self, pool: &mut crate::buffer::BufPool) {
         for (col_idx, column) in self.columns.into_iter().enumerate() {
-            column.drain_buffers(&mut |role, buf| f(col_idx, role, buf));
+            pool.recycle_column(col_idx, column);
         }
     }
 
@@ -353,8 +351,7 @@ mod tests {
 
         // Dict key type mismatch is rejected.
         let values = SharedDict::new(IrColumn::empty_for_type(&IrType::Int32).unwrap());
-        let dict_leaf =
-            Dictionary::try_new(DictKeys::I32(IrBuf::empty()), values, 0, 0, None).unwrap();
+        let dict_leaf = Dictionary::try_new(DictKeys::I32(IrBuf::empty()), values, 0, 0).unwrap();
         let dict_schema = Arc::new(IrSchema::new(vec![IrField::new(
             "d",
             IrType::Dict {
@@ -364,7 +361,14 @@ mod tests {
             },
             true,
         )]));
-        assert!(IrBatch::try_new(dict_schema, vec![IrColumn::from_dict(dict_leaf)], 0).is_err());
+        assert!(
+            IrBatch::try_new(
+                dict_schema,
+                vec![IrColumn::from_dict(dict_leaf, None).unwrap()],
+                0,
+            )
+            .is_err()
+        );
 
         // Exceeding MAX_TYPE_DEPTH fails without stack overflow.
         let mut ty = IrType::Int32;
@@ -386,8 +390,8 @@ mod tests {
     }
 
     #[test]
-    fn drain_buffers_reclaims_unique_buffers_and_caps_variadic() {
-        use crate::buffer::{BufPool, POOL_SLOTS_PER_COLUMN, column_pool_slot};
+    fn recycle_batch_reclaims_unique_buffers_via_column_pool() {
+        use crate::buffer::BufPool;
         use crate::values::BinaryViews;
 
         let schema = Arc::new(IrSchema::new(vec![
@@ -424,18 +428,12 @@ mod tests {
         let batch = IrBatch::try_new(schema, vec![c0, c1, c2], 4).unwrap();
 
         let mut pool = BufPool::new();
+        pool.recycle_batch(batch);
 
-        batch.drain_buffers(&mut |col_idx, role, raw| {
-            col_idx
-                .checked_mul(POOL_SLOTS_PER_COLUMN)
-                .and_then(|base| base.checked_add(role))
-                .is_some_and(|slot| pool.try_recycle(slot, raw))
-        });
-
-        let r_nums: Vec<i32> = pool.take_vec(column_pool_slot(0, 0));
-        let r_bits: Vec<u8> = pool.take_vec(column_pool_slot(0, 2));
-        let r_slab: Vec<u8> = pool.take_vec(column_pool_slot(1, 3));
-        let r_shared: Vec<i64> = pool.take_vec(column_pool_slot(2, 0));
+        let r_nums: Vec<i32> = pool.column_mut(0).take_primary();
+        let r_bits: Vec<u8> = pool.column_mut(0).take_validity();
+        let r_slab: Vec<u8> = pool.column_mut(1).take_view_slab();
+        let r_shared: Vec<i64> = pool.column_mut(2).take_primary();
         assert_eq!(r_nums.as_ptr(), nums_ptr);
         assert_eq!(r_bits.as_ptr(), bits_ptr);
         assert_eq!(r_slab.as_ptr(), slab0_ptr);

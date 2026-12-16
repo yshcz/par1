@@ -7,7 +7,7 @@
 //! byte swap and fixed-size stores.
 
 use par1_format::errors::Result;
-use par1_ir::Mask;
+use par1_ir::BitSlice;
 use par1_ir::column::{DayTime, Int256};
 use par1_ir::schema::{IntervalUnit, IrType, decimal_length_from_precision};
 
@@ -220,7 +220,7 @@ fn append_f16(
 /// `values[offset..offset + len]`, of which `valid` are valid, to `out`.
 #[inline(always)]
 fn append_fixed<T: Copy, const W: usize>(
-    nulls: Option<Mask<'_>>,
+    nulls: Option<BitSlice<'_>>,
     values: &[T],
     offset: usize,
     len: usize,

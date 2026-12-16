@@ -6,7 +6,7 @@
 //! the built-in [`par1_ir::IrColumn`] buffer logic.
 
 mod builders;
-mod readers;
+pub(crate) mod readers;
 #[cfg(any(feature = "jiff", feature = "chrono"))]
 mod temporal;
 #[cfg(feature = "uuid")]

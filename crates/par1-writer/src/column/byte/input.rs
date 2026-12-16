@@ -3,7 +3,7 @@
 //! them. Every loop takes a whole run, so there is no per-value dispatch.
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::Mask;
+use par1_ir::BitSlice;
 use par1_ir::bit::BitChunks;
 use par1_ir::column::Scalar;
 use par1_ir::schema::IrType;
@@ -139,7 +139,7 @@ pub(crate) trait ByteSource<'a> {
     /// Checks that every value of an array of `len` rows with validity
     /// `nulls` lies within the array's buffers, and that every valid value
     /// fits a PLAIN length.
-    fn validate(&self, len: usize, nulls: Option<Mask<'_>>) -> Result<()>;
+    fn validate(&self, len: usize, nulls: Option<BitSlice<'_>>) -> Result<()>;
 
     /// Total length of the values `start..end`.
     fn data_len(&self, start: usize, end: usize) -> usize;
@@ -155,7 +155,7 @@ pub(crate) trait ByteSource<'a> {
     fn intern_valid(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         keys: &mut Vec<u32>,
@@ -167,7 +167,7 @@ pub(crate) trait ByteSource<'a> {
     fn plan_intern(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         offset: usize,
         limits: Limits,
         keys: &mut Vec<u32>,
@@ -189,7 +189,7 @@ pub(crate) trait ByteSource<'a> {
     /// rows have nulls.
     fn encode_valid(
         &self,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         out: &mut Vec<u8>,
@@ -201,7 +201,7 @@ pub(crate) trait ByteSource<'a> {
     /// `hashes`. `nulls` is the array's validity if these rows have nulls.
     fn insert_valid(
         &self,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         hashes: &mut ChunkHashes,
@@ -212,7 +212,7 @@ pub(crate) trait ByteSource<'a> {
 fn default_plan_intern(
     src: &dyn ByteSource<'_>,
     dict: &mut ByteDictionary,
-    nulls: Option<Mask<'_>>,
+    nulls: Option<BitSlice<'_>>,
     offset: usize,
     limits: Limits,
     keys: &mut Vec<u32>,
@@ -229,7 +229,7 @@ fn default_plan_intern(
 #[inline(never)]
 fn default_insert_valid(
     src: &dyn ByteSource<'_>,
-    nulls: Option<Mask<'_>>,
+    nulls: Option<BitSlice<'_>>,
     start: usize,
     len: usize,
     hashes: &mut ChunkHashes,
@@ -256,7 +256,7 @@ pub(crate) struct Gather {
 /// Every row is written and the position advances by its validity bit, so the cost
 /// does not depend on how the nulls are spread.
 fn compact<T: Copy + Default>(
-    nulls: Mask<'_>,
+    nulls: BitSlice<'_>,
     start: usize,
     len: usize,
     out: &mut Vec<T>,
@@ -310,7 +310,7 @@ impl<'a, O: par1_ir::Offset> Offsets<'a, O> {
 }
 
 impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
-    fn validate(&self, len: usize, nulls: Option<Mask<'_>>) -> Result<()> {
+    fn validate(&self, len: usize, nulls: Option<BitSlice<'_>>) -> Result<()> {
         let offsets = self
             .offsets
             .get(..len + 1)
@@ -354,7 +354,7 @@ impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
     fn intern_valid(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         keys: &mut Vec<u32>,
@@ -400,7 +400,7 @@ impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
 
     fn encode_valid(
         &self,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         out: &mut Vec<u8>,
@@ -449,7 +449,7 @@ impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
     fn plan_intern(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         offset: usize,
         limits: Limits,
         keys: &mut Vec<u32>,
@@ -460,7 +460,7 @@ impl<'a, O: par1_ir::Offset> ByteSource<'a> for Offsets<'a, O> {
 
     fn insert_valid(
         &self,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         hashes: &mut ChunkHashes,
@@ -475,7 +475,7 @@ impl<O: par1_ir::Offset> Offsets<'_, O> {
     /// they do not fit `u32`.
     pub(super) fn gather_pairs(
         &self,
-        nulls: Mask<'_>,
+        nulls: BitSlice<'_>,
         start: usize,
         len: usize,
         pairs: &mut Vec<[u32; 2]>,
@@ -518,7 +518,7 @@ impl<'data, 'table> Views<'data, 'table> {
 }
 
 impl<'a> ByteSource<'a> for Views<'a, '_> {
-    fn validate(&self, len: usize, _nulls: Option<Mask<'_>>) -> Result<()> {
+    fn validate(&self, len: usize, _nulls: Option<BitSlice<'_>>) -> Result<()> {
         let views = self
             .views
             .get(..len)
@@ -578,7 +578,7 @@ impl<'a> ByteSource<'a> for Views<'a, '_> {
     fn intern_valid(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         keys: &mut Vec<u32>,
@@ -612,7 +612,7 @@ impl<'a> ByteSource<'a> for Views<'a, '_> {
 
     fn encode_valid(
         &self,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         out: &mut Vec<u8>,
@@ -636,7 +636,7 @@ impl<'a> ByteSource<'a> for Views<'a, '_> {
     fn plan_intern(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         offset: usize,
         limits: Limits,
         keys: &mut Vec<u32>,
@@ -647,7 +647,7 @@ impl<'a> ByteSource<'a> for Views<'a, '_> {
 
     fn insert_valid(
         &self,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         hashes: &mut ChunkHashes,
@@ -661,7 +661,7 @@ impl<'a> ByteSource<'a> for Views<'a, '_> {
 #[inline(never)]
 fn encode_each<'a>(
     src: &dyn ByteSource<'a>,
-    nulls: Option<Mask<'_>>,
+    nulls: Option<BitSlice<'_>>,
     start: usize,
     len: usize,
     out: &mut Vec<u8>,
@@ -730,7 +730,7 @@ impl<'data, 'table> Keyed<'data, 'table> {
 
 impl<'a> ByteSource<'a> for Keyed<'a, '_> {
     /// The keys were checked when the leaf was made; the entries are.
-    fn validate(&self, _len: usize, _nulls: Option<Mask<'_>>) -> Result<()> {
+    fn validate(&self, _len: usize, _nulls: Option<BitSlice<'_>>) -> Result<()> {
         let entries = self.array.values;
         self.values
             .as_source()
@@ -773,7 +773,7 @@ impl<'a> ByteSource<'a> for Keyed<'a, '_> {
     fn intern_valid(
         &self,
         dict: &mut ByteDictionary,
-        _nulls: Option<Mask<'_>>,
+        _nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         keys: &mut Vec<u32>,
@@ -796,7 +796,7 @@ impl<'a> ByteSource<'a> for Keyed<'a, '_> {
     fn plan_intern(
         &self,
         dict: &mut ByteDictionary,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         offset: usize,
         limits: Limits,
         keys: &mut Vec<u32>,
@@ -871,7 +871,7 @@ impl<'a> ByteSource<'a> for Keyed<'a, '_> {
 
     fn encode_valid(
         &self,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         out: &mut Vec<u8>,
@@ -883,7 +883,7 @@ impl<'a> ByteSource<'a> for Keyed<'a, '_> {
 
     fn insert_valid(
         &self,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         hashes: &mut ChunkHashes,
@@ -906,7 +906,7 @@ pub(crate) struct Planned {
 #[inline(never)]
 pub(crate) fn plan(
     src: &dyn ByteSource<'_>,
-    nulls: Option<Mask<'_>>,
+    nulls: Option<BitSlice<'_>>,
     offset: usize,
     limits: Limits,
 ) -> Result<Planned> {
@@ -955,9 +955,11 @@ mod tests {
     use arrow_array::{Array, BinaryArray, StringArray, StringViewArray};
     use rand::prelude::*;
 
-    fn mask(array: &dyn Array) -> Option<Mask<'_>> {
+    fn mask(array: &dyn Array) -> Option<BitSlice<'_>> {
         array.nulls().filter(|n| n.null_count() != 0).map(|n| {
-            Mask::with_valid(n.validity(), n.offset(), n.len(), n.len() - n.null_count()).unwrap()
+            BitSlice::try_new(n.validity(), n.offset(), n.len())
+                .unwrap()
+                .verify()
         })
     }
 

@@ -12,7 +12,7 @@
 //! L1-resident [`StagedUtf8`] scratch buffer before calling SIMD validation.
 
 use par1_format::errors::Result;
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::{decode_views_available, view_of};
@@ -146,7 +146,7 @@ fn select_plain_with_sink<S: PlainSource, K: PlainSelectSink, const CAN_STOP: bo
     source: &mut S,
     pos: &mut usize,
     sel: &MaskSlice<'_>,
-    scratch: &mut BitBufferBuilder,
+    scratch: &mut BitBuilder,
     batch: &mut Batch,
     sink: &mut K,
 ) -> Result<usize> {
@@ -393,7 +393,7 @@ pub(super) fn select_plain_bytes(
     data: &[u8],
     pos: &mut usize,
     sel: &MaskSlice<'_>,
-    scratch: &mut BitBufferBuilder,
+    scratch: &mut BitBuilder,
     batch: &mut Batch,
     emit: impl FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>,
 ) -> Result<usize> {
@@ -547,7 +547,7 @@ pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource>(
     source: &mut S,
     pos: &mut usize,
     sel: &MaskSlice<'_>,
-    scratch: &mut BitBufferBuilder,
+    scratch: &mut BitBuilder,
     batch: &mut Batch,
     views: &mut Views,
     est: usize,

@@ -90,20 +90,23 @@
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 
-mod compact;
+mod col_ops;
 pub mod decoder;
 pub mod filter;
-mod flat;
-mod gather;
 pub mod io;
+mod leaf;
 pub mod metadata;
 mod nested;
 mod page;
 pub mod pruning;
 pub mod reader;
-mod schema;
+mod scan_filter;
+#[cfg(test)]
+#[path = "schema/tests.rs"]
+mod schema_tests;
 pub mod selection;
 pub mod settings;
+mod stat_bounds;
 mod value;
 
 pub use decoder::{
@@ -125,8 +128,9 @@ pub use metadata::{
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
 pub use reader::{AsyncParquetReader, ParquetReader, ReadOptions};
 pub use selection::{RowSelection, RowSelector};
-pub use settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
-pub use value::Utf8Mode;
+pub use settings::{
+    FetchPolicy, Projection, PruningOptions, RowGroupSpec, Utf8Mode, VirtualColumn,
+};
 
 // The types of the format that the reader's API takes and returns, so that a
 // user need not name `par1_format`.

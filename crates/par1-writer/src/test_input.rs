@@ -9,7 +9,7 @@ use arrow_schema::{
     DataType, Field, IntervalUnit as ArrowInterval, Schema as ArrowSchema, TimeUnit as ArrowTime,
 };
 use par1_format::errors::Result;
-use par1_ir::Mask;
+use par1_ir::BitSlice;
 use par1_ir::buffer::{BufOwner, RawBuf};
 use par1_ir::schema::{IntervalUnit, IrField, IrSchema, IrType, TimeUnit};
 
@@ -127,9 +127,11 @@ impl<'a> ColumnInput for TestArrowInput<'a> {
         self.0.len()
     }
 
-    fn validity(&self) -> Option<Mask<'_>> {
+    fn validity(&self) -> Option<BitSlice<'_>> {
         self.0.nulls().filter(|n| n.null_count() != 0).map(|n| {
-            Mask::with_valid(n.validity(), n.offset(), n.len(), n.len() - n.null_count()).unwrap()
+            BitSlice::try_new(n.validity(), n.offset(), n.len())
+                .unwrap()
+                .verify()
         })
     }
 

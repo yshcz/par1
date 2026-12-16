@@ -3,7 +3,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::buffer::{BufPool, MutRawBuf, RawBuf};
+use par1_ir::buffer::{ColumnPool, RawBuf};
 use par1_ir::{IrColumn, Validity};
 use par1_kernel::dict::gather::{OffsetDictionary, decode_dict_bytes};
 use par1_kernel::plain::decode_bytes::{Taken, decode_offsets, each};
@@ -451,42 +451,30 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         skip_values(values, n)
     }
 
-    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+    fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
         self.pooled = true;
-        if self.offsets.len() == 1
-            && let Some(spare) = pool.take(base_slot)
-        {
-            match spare.into_cleared_vec::<O>() {
-                Ok(mut vec) => {
-                    vec.push(O::ZERO);
-                    self.offsets = vec;
-                }
-                Err(spare) => {
-                    let _ = pool.put(base_slot, spare);
-                }
+        if self.offsets.len() == 1 {
+            let mut vec = pool.take_primary::<O>();
+            if vec.capacity() > 0 {
+                vec.push(O::ZERO);
+                self.offsets = vec;
             }
         }
         if self.values.is_empty() && self.values.capacity() == 0 {
-            let values = pool.take_vec::<u8>(base_slot + 1);
+            let values = pool.take_data();
             if values.capacity() > 0 {
                 self.values = values;
             }
         }
     }
 
-    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+    fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
         self.pooled = false;
-        if self.offsets.len() == 1
-            && self.offsets.capacity() > 4
-            && let Some(spare) =
-                MutRawBuf::from_vec(std::mem::replace(&mut self.offsets, vec![O::ZERO]))
-        {
-            pool.put(base_slot, spare);
+        if self.offsets.len() == 1 && self.offsets.capacity() > 4 {
+            let _ = pool.put_primary(std::mem::replace(&mut self.offsets, vec![O::ZERO]));
         }
-        if self.values.is_empty()
-            && let Some(spare) = MutRawBuf::from_vec(std::mem::take(&mut self.values))
-        {
-            pool.put(base_slot + 1, spare);
+        if self.values.is_empty() {
+            let _ = pool.put_data(std::mem::take(&mut self.values));
         }
     }
 
@@ -509,7 +497,7 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         // starting from zero and bounded by `values.len()`; when `self.utf8`,
         // every value was already validated and split on UTF-8 boundaries.
         unsafe {
-            crate::gather::build_bytes_column(
+            crate::col_ops::gather::build_bytes_column(
                 self.utf8.is_utf8(),
                 offsets,
                 RawBuf::from_vec(values),

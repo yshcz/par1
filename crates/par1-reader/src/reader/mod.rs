@@ -7,11 +7,10 @@
 //! [`FileDecoder`] (and [`MetadataDecoder`] during open) through
 //! [`IoScheduler`](crate::IoScheduler).
 
-mod builder;
 #[cfg(test)]
 mod tests;
 
-pub use builder::ReadOptions;
+pub use crate::decoder::ReadOptions;
 
 use std::io;
 use std::sync::Arc;

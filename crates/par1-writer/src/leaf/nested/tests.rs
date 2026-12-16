@@ -5,7 +5,7 @@ use bytes::Bytes;
 use par1_ir::buffer::RawBuf;
 use par1_ir::offset::{ListViewRanges, Offsets};
 use par1_ir::schema::{DictKey, IrMap, IrSchema};
-use par1_ir::values::{DictKeys, Dictionary, SharedDict, Utf8Values, Utf8Views};
+use par1_ir::values::{DictKeys, SharedDict, Utf8Values, Utf8Views};
 use par1_ir::{IrBatch, IrColumn, Validity};
 use parquet::bloom_filter::Sbbf;
 use parquet::column::page::Page;
@@ -244,7 +244,7 @@ fn hidden_out_of_range_dictionary_key_preserves_dictionary_identity() {
     let orig_ptr = raw_vals.as_raw().as_bytes().as_ptr();
     let values = IrColumn::from_typed(&D::Int32, raw_vals, 0, 2, None).unwrap();
     let shared_dict = SharedDict::new(values);
-    let dict_leaf = Dictionary::try_new(
+    let dict = IrColumn::try_new_dict(
         DictKeys::U32(IrBuf::from_vec(vec![u32::MAX, 0])),
         shared_dict,
         0,
@@ -252,7 +252,6 @@ fn hidden_out_of_range_dictionary_key_preserves_dictionary_identity() {
         bits(0b10, 0, 2),
     )
     .unwrap();
-    let dict = IrColumn::from_dict(dict_leaf);
     let dict_field = IrField::new(
         "d",
         D::Dict {
@@ -395,14 +394,14 @@ fn hidden_values_do_not_reach_dictionary_statistics_or_bloom() {
 #[test]
 fn packed_fills_match_scalar_levels() {
     use super::{REACHED, fill_aligned, fill_dense_reached, spread_bits};
-    use par1_ir::Mask;
+    use par1_ir::BitSlice;
 
     let bytes = [
         0xd9, 0xf8, 0x6b, 0x0d, 0x41, 0xf3, 0xbd, 0x72, 0x09, 0xc8, 0x7e, 0xb6,
     ];
     for offset in 0..8 {
         for len in 0..=88 {
-            let bits = Mask::try_new(&bytes, offset, len).unwrap();
+            let bits = BitSlice::try_new(&bytes, offset, len).unwrap();
             for levels in [[0, 1], [17, REACHED], [253, 254]] {
                 let level = |i| levels[usize::from(bits.is_valid(i))];
                 let expected: Vec<_> = (0..len).map(level).collect();

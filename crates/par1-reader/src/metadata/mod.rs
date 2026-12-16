@@ -25,16 +25,15 @@ use par1_format::metadata::{
     decode_offset_index, locate_footer, offset_index_range,
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
+use par1_ir::schema::read::{
+    HintSchema, Int96Timestamp, ReadSchemaOptions, SchemaMapping, parquet_to_requested,
+    parquet_to_schema,
+};
 use par1_ir::schema::{self as ir, IrField, IrSchema, TimeUnit};
 
-use crate::schema::{
-    HintSchema, SchemaMapping, SchemaOptions as IrOptions, parquet_to_requested, parquet_to_schema,
-    parquet_to_schema_with_hint,
-};
-
 use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId, Requester};
+pub use crate::settings::Utf8Mode;
 use crate::settings::{Projection, resolve_projection};
-pub use crate::value::Utf8Mode;
 
 /// Maps names, paths and Parquet `field_id`s to Parquet leaf column
 /// indices, and leaves to their native fields, for one file.
@@ -539,11 +538,12 @@ impl PreparedMetadata {
     /// and retaining the footer, page indexes and mapping options.
     pub fn with_schema_hint(&self, hint: &IrSchema) -> Result<Self> {
         let file = self.parquet.file_metadata();
+        let hint = HintSchema::from(hint);
         self.remap(parquet_to_schema(
             file.schema_descr(),
             file.key_value_metadata(),
             &ir_options(&self.schema_options),
-            Some(hint),
+            Some(&hint),
         )?)
     }
 
@@ -551,7 +551,7 @@ impl PreparedMetadata {
     /// subtrees while retaining hints on sibling fields.
     pub fn with_hint_schema(&self, hint: &HintSchema) -> Result<Self> {
         let file = self.parquet.file_metadata();
-        self.remap(parquet_to_schema_with_hint(
+        self.remap(parquet_to_schema(
             file.schema_descr(),
             file.key_value_metadata(),
             &ir_options(&self.schema_options),
@@ -608,12 +608,17 @@ impl AsRef<Self> for PreparedMetadata {
     }
 }
 
-fn ir_options(options: &SchemaOptions) -> IrOptions {
-    IrOptions {
+fn ir_options(options: &SchemaOptions) -> ReadSchemaOptions {
+    let int96 = (options.int96_time_unit != TimeUnit::Nanosecond
+        || options.int96_timezone.is_some())
+    .then(|| Int96Timestamp {
+        unit: options.int96_time_unit,
+        timezone: options.int96_timezone.clone(),
+    });
+    ReadSchemaOptions {
         force_view_types: options.force_view_types,
         binary_as_string: options.binary_as_string,
-        int96_time_unit: options.int96_time_unit,
-        int96_timezone: options.int96_timezone.clone(),
+        int96,
     }
 }
 

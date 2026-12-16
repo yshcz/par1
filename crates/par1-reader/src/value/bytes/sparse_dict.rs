@@ -349,12 +349,12 @@ mod tests {
     };
     use par1_format::types::{Compression, CompressionCodec, Encoding};
     use par1_ir::IrData;
-    use par1_ir::bitmap::BitBufferBuilder;
+    use par1_ir::bitmap::BitBuilder;
     use par1_ir::buffer::IrBuf;
     use par1_ir::schema::IrType;
 
     use super::*;
-    use crate::flat::FlatLeaf;
+    use crate::leaf::FlatLeaf;
     use crate::nested::leaf::{LeafBatch, LeafShape, LevelCost, NestedLeaf};
     use crate::page::Page;
     use crate::selection::WindowSelection;
@@ -475,7 +475,7 @@ mod tests {
         // 2. Strict UTF-8 with valid referenced keys (duplicate keys + nulls),
         //    ignoring unreferenced invalid UTF-8 at index 100.
         let keys_valid = [3u32, 0, 3, 12, 3];
-        let mut val_bits = BitBufferBuilder::new(7);
+        let mut val_bits = BitBuilder::new(7);
         for b in [true, false, true, true, false, true, true] {
             val_bits.append(b);
         }
@@ -497,12 +497,12 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut nulls_b = BitBufferBuilder::new(7);
+        let mut nulls_b = BitBuilder::new(7);
         for b in [true, false, true, true, false, true, true] {
             nulls_b.append(b);
         }
         let col = v_strict
-            .finish_selected_ir(par1_ir::Validity::from_bitmap(nulls_b.finish_bitmap()))
+            .finish_selected_ir(par1_ir::Validity::from_bit_buf(nulls_b.finish_bit_buf()))
             .unwrap();
         let got = view_bytes(&col);
         assert_eq!(
@@ -964,7 +964,7 @@ mod tests {
             NestedLeaf::new(pages, 200, shape, Box::new(Views::new(Utf8Policy::Strict)));
 
         // Simulate 6 selective batches splitting mid-page from the same
-        // retained `LeafValues::DictKeys` page, followed by a dense `read()`.
+        // retained `PageStage::DictKeysOpened` page, followed by a dense `read()`.
         let mut cursor = 0usize;
         let mut batch = LeafBatch::default();
         for b in 0..6usize {

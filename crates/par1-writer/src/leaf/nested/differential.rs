@@ -153,7 +153,7 @@ fn gather_i32_leaves<'a>(
             #[expect(clippy::too_many_arguments, reason = "recursive test gatherer")]
             fn walk(
                 path: &[StepNode<'_>],
-                leaf_val: Option<Mask<'_>>,
+                leaf_val: Option<BitSlice<'_>>,
                 leaf_nullable: bool,
                 vals: &[i32],
                 row: usize,

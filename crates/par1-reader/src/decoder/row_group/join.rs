@@ -6,10 +6,12 @@ use par1_ir::IrColumn;
 use par1_ir::buffer::{AllocId, BufPool};
 use par1_ir::schema::IrType;
 
-use super::super::coalesce::{IrColumnBudget, concat_ir_columns, unique_retained_column_bytes};
 use super::types::{BoundColumn, FilterBinding, FilterChain, RowBudget, RowWindow, WindowColumn};
-use super::{RowGroupDecoder, RowGroupState};
-use crate::compact::{compact_column, compact_sparse_view_column};
+use super::{RowGroupState, RowGroupStepper};
+use crate::col_ops::{
+    IrColumnBudget, compact_column, compact_sparse_view_column, concat_ir_columns,
+    unique_retained_column_bytes,
+};
 use crate::selection::WindowSelection;
 
 /// Accumulator for already-evaluated filter-and-output columns across joined
@@ -217,7 +219,7 @@ impl RowGroupState {
     }
 }
 
-impl RowGroupDecoder {
+impl RowGroupStepper {
     /// Whether the output columns of a filtered window can be deferred and
     /// read once across consecutive windows: dynamic filters are active, there
     /// is no `OFFSET`/`LIMIT` that could cut mid-span, every output column is
@@ -292,13 +294,13 @@ impl RowGroupDecoder {
             if !open.pending_windows.is_empty() || !self.state.cursor.next_row_selected() {
                 break;
             }
+            let rg_start = win.rg_start + win.sel.len();
+            let max_len = self.cap_window_len(self.state.window_rows.max(1));
+            let mut next = self.take_cursor_window(rg_start, max_len);
             if !settled_win {
                 self.state.settle_filter_columns(win);
                 settled_win = true;
             }
-            let rg_start = win.rg_start + win.sel.len();
-            let max_len = self.cap_window_len(self.state.window_rows.max(1));
-            let mut next = self.take_cursor_window(rg_start, max_len);
             self.run_active_filters_on_window(&mut next, pool.as_deref_mut())?;
             let next_survivors = next.sel.selected_count();
             let basic_fits = self

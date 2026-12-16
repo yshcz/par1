@@ -13,7 +13,7 @@ use par1_format::metadata::{ColumnChunkRef, ColumnIndex, FileMetaData, OffsetInd
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::ColumnOrder;
 
-use crate::pruning::trust::validate_stat_bounds;
+use crate::stat_bounds::validate_stat_bounds;
 
 /// Validated metadata for one data page in an [`OffsetIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

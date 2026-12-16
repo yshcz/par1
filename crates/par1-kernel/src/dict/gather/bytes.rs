@@ -240,7 +240,7 @@ pub fn decode_dict_bytes<D: Offset, O: Offset>(
     }
     let dict = dict.parts();
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::dispatch::has_avx2() {
         // SAFETY: the CPU has AVX2
         return unsafe { gather_dict_bytes_avx2(indices, dict, n, max_bytes, offsets, values) };
     }

@@ -11,7 +11,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::RawBuf;
 use par1_ir::schema::{DictKey, IrMap, IrType};
-use par1_ir::{IrColumn, IrData, Mask};
+use par1_ir::{BitSlice, IrColumn, IrData};
 
 /// Signed integer width of the `run_ends` child of a run-end encoded column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -157,7 +157,7 @@ pub trait ColumnInput: Copy {
 
     /// Physical validity mask for `0..self.len()`, or `None` if all rows are
     /// valid. Does not pin the backing buffer.
-    fn validity(&self) -> Option<Mask<'_>>;
+    fn validity(&self) -> Option<BitSlice<'_>>;
 
     /// Underlying validity buffer handle and bit offset of logical row `0`,
     /// queried only when retaining a leaf validity bitmap without copying.
@@ -165,7 +165,7 @@ pub trait ColumnInput: Copy {
 
     /// Optional validity mask carried on the `run_ends` child of a run-end node.
     #[inline]
-    fn ends_validity(&self) -> Option<Mask<'_>> {
+    fn ends_validity(&self) -> Option<BitSlice<'_>> {
         None
     }
 
@@ -261,7 +261,7 @@ impl<'a> ColumnInput for IrColumnInput<'a> {
     }
 
     #[inline]
-    fn validity(&self) -> Option<Mask<'_>> {
+    fn validity(&self) -> Option<BitSlice<'_>> {
         self.col.mask()
     }
 
@@ -289,11 +289,12 @@ impl<'a> ColumnInput for IrColumnInput<'a> {
         }
         Ok(match data {
             IrData::Null => InputKind::Null,
-            IrData::Boolean(b) => InputKind::Bool(b.as_raw()),
+            IrData::Boolean { values: b, .. } => InputKind::Bool(b.as_raw()),
             IrData::Fixed {
                 width,
                 align_log2,
                 values,
+                ..
             } => InputKind::Fixed {
                 width: *width,
                 align_log2: *align_log2,
@@ -338,7 +339,9 @@ impl<'a> ColumnInput for IrColumnInput<'a> {
                     values: Self::new(leaf.values().values(), value),
                 }
             }
-            IrData::Struct(children) => {
+            IrData::Struct {
+                fields: children, ..
+            } => {
                 let expected_len = match self.node {
                     SchemaNode::Type(IrType::Struct(fields)) => fields.len(),
                     SchemaNode::MapEntries(_) => 2,
@@ -398,7 +401,7 @@ impl<'a> ColumnInput for IrColumnInput<'a> {
                     child: Self::new(child, f.data_type()),
                 }
             }
-            IrData::FixedSizeList { size, child } => {
+            IrData::FixedSizeList { size, child, .. } => {
                 let SchemaNode::Type(IrType::FixedSizeList(f, expected)) = self.node else {
                     return Err(ParquetError::invalid_input("expected FixedSizeList type"));
                 };
@@ -416,7 +419,10 @@ impl<'a> ColumnInput for IrColumnInput<'a> {
     }
 
     fn child(&self, index: usize) -> Self {
-        let IrData::Struct(children) = self.col.data() else {
+        let IrData::Struct {
+            fields: children, ..
+        } = self.col.data()
+        else {
             panic!("child() called on non-struct IrColumnInput");
         };
         let ty = match self.node {

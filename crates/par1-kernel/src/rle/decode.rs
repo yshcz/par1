@@ -30,7 +30,7 @@ use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::UnalignedBitChunk;
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 
 use crate::bitpack::{BitPackedSlice, Lane, low_bits};
 use crate::buffers::reserve;
@@ -630,7 +630,7 @@ impl<'a> HybridDecoder<'a> {
 
     /// Appends the next `n` values, of bit width 1, to `out` as bits, and returns how
     /// many are set.
-    pub fn decode_bits(&mut self, n: usize, out: &mut BitBufferBuilder) -> Result<usize> {
+    pub fn decode_bits(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
         if self.bit_width != 1 {
             return Err(ParquetError::general_fmt(format_args!(
                 "bit width {} is not 1",
@@ -647,7 +647,7 @@ impl<'a> HybridDecoder<'a> {
         r
     }
 
-    fn append_bits(&mut self, n: usize, out: &mut BitBufferBuilder) -> Result<usize> {
+    fn append_bits(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
         let mut ones = 0;
         let mut left = n;
         while left > 0 {
@@ -1001,7 +1001,7 @@ pub(crate) mod tests {
             let values = gen_values(&mut rng, n, 1);
             let data = encoded(&values, 1);
             let mut dec = HybridDecoder::new(&data, 1).unwrap();
-            let mut out = BitBufferBuilder::new(0);
+            let mut out = BitBuilder::new(0);
             let lead = rng.random_range(0..9);
             out.append_n(lead, true);
             let mut pos = 0;
@@ -1023,7 +1023,7 @@ pub(crate) mod tests {
         }
 
         let mut dec = HybridDecoder::new(&[2, 1], 2).unwrap();
-        assert!(dec.decode_bits(1, &mut BitBufferBuilder::new(0)).is_err());
+        assert!(dec.decode_bits(1, &mut BitBuilder::new(0)).is_err());
     }
 
     #[test]
@@ -1165,7 +1165,7 @@ pub(crate) mod tests {
                 if bit_width == 1 {
                     let _ = HybridDecoder::new(&bad, 1)
                         .unwrap()
-                        .decode_bits(n, &mut BitBufferBuilder::new(0));
+                        .decode_bits(n, &mut BitBuilder::new(0));
                 }
                 let _ = by_runs_checked(&bad, bit_width);
             }
@@ -1390,7 +1390,7 @@ pub(crate) mod tests {
                     2 => {
                         let mut got = Recorded(Vec::new());
                         let ra = a.for_each_bit_run(k, &mut got).map(|()| got.0);
-                        let mut want = BitBufferBuilder::new(0);
+                        let mut want = BitBuilder::new(0);
                         let rb = b.decode_bits(k, &mut want).map(|_| want.iter().collect());
                         (ra, rb)
                     }
@@ -1483,7 +1483,7 @@ pub(crate) mod tests {
                         assert!(out[1..].iter().zip(want).all(|(&a, &b)| u32::from(a) == b));
                     }
                     6 if bit_width == 1 => {
-                        let mut out = BitBufferBuilder::new(0);
+                        let mut out = BitBuilder::new(0);
                         out.append(true);
                         let ones = dec.decode_bits(k, &mut out).unwrap();
                         assert_eq!(ones, want.iter().filter(|&&v| v == 1).count());
@@ -1551,7 +1551,7 @@ pub(crate) mod tests {
 
         let bits = encoded(&[1, 0, 1, 1, 0, 0, 0, 1, 1], 1);
         for n in [17, 1000, usize::MAX / 2, usize::MAX] {
-            let mut out = BitBufferBuilder::new(0);
+            let mut out = BitBuilder::new(0);
             out.append_slice(&[true, false, true]);
             // Bits in 2^60 bytes
             if crate::buffers::HUGE_RESERVATIONS_FAIL || n != usize::MAX / 2 {

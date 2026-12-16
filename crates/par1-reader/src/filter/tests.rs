@@ -6,13 +6,16 @@ use par1_format::schema::{SchemaDescriptor, SchemaType};
 use par1_format::types::{
     ConvertedType, GeometryType, IntType, LogicalType, PhysicalType, Repetition,
 };
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::{IrBuf, RawBuf};
 use par1_ir::column::{Int256, Scalar};
 use par1_ir::offset::Offsets;
+use par1_ir::schema::read::{
+    Int96Timestamp, ReadSchemaOptions, SchemaMapping, parquet_to_requested, parquet_to_schema,
+};
 use par1_ir::schema::{DictKey, FieldMatching, IrField, IrSchema, IrType, TimeUnit};
-use par1_ir::values::{DictKeys, Dictionary, SharedDict, Utf8Values};
-use par1_ir::{Bitmap, IrBatch, IrColumn, Validity};
+use par1_ir::values::{DictKeys, SharedDict, Utf8Values};
+use par1_ir::{BitBuf, IrBatch, IrColumn, Validity};
 
 use super::compile::{
     BytesPred, CmpPred, CompileCtl, CompiledPredKind, F16, FilterPlan, FilterProg, FloatPred,
@@ -20,7 +23,6 @@ use super::compile::{
 };
 use super::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use super::*;
-use crate::schema::{SchemaMapping, SchemaOptions, parquet_to_requested, parquet_to_schema};
 use crate::settings::Projection;
 
 fn make_schema(fields: Vec<SchemaType>) -> (SchemaDescriptor, SchemaMapping) {
@@ -29,7 +31,7 @@ fn make_schema(fields: Vec<SchemaType>) -> (SchemaDescriptor, SchemaMapping) {
         .build()
         .unwrap();
     let descr = SchemaDescriptor::new(root);
-    let mapping = parquet_to_schema(&descr, None, &SchemaOptions::default(), None).unwrap();
+    let mapping = parquet_to_schema(&descr, None, &ReadSchemaOptions::default(), None).unwrap();
     (descr, mapping)
 }
 
@@ -62,21 +64,21 @@ fn prim(
     SchemaType::Primitive(Arc::new(b.build().unwrap()))
 }
 
-fn bits(values: impl IntoIterator<Item = bool>) -> Bitmap {
-    let mut bits = BitBufferBuilder::new(0);
+fn bits(values: impl IntoIterator<Item = bool>) -> BitBuf {
+    let mut bits = BitBuilder::new(0);
     for value in values {
         bits.append(value);
     }
-    bits.finish_bitmap()
+    bits.finish_bit_buf()
 }
 
-fn bools(buf: &Bitmap) -> Vec<bool> {
+fn bools(buf: &BitBuf) -> Vec<bool> {
     let mask = buf.mask();
     (0..mask.len()).map(|i| mask.is_valid(i)).collect()
 }
 
 fn lanes<T: Scalar + Default>(values: &[Option<T>], data_type: IrType) -> IrColumn {
-    let validity = Validity::from_bitmap(bits(values.iter().map(Option::is_some)));
+    let validity = Validity::from_bit_buf(bits(values.iter().map(Option::is_some)));
     let slots = IrBuf::from_vec(values.iter().map(|v| v.unwrap_or_default()).collect());
     IrColumn::from_typed(&data_type, slots, 0, values.len(), validity).unwrap()
 }
@@ -88,7 +90,7 @@ fn strings(values: &[Option<&str>]) -> IrColumn {
         bytes.extend_from_slice(value.unwrap_or_default().as_bytes());
         offsets.push(i32::try_from(bytes.len()).unwrap());
     }
-    let validity = Validity::from_bitmap(bits(values.iter().map(Option::is_some)));
+    let validity = Validity::from_bit_buf(bits(values.iter().map(Option::is_some)));
     let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, values.len()).unwrap();
     let leaf = Utf8Values::try_new(offsets, RawBuf::from_vec(bytes)).unwrap();
     IrColumn::from_utf8(leaf, validity).unwrap()
@@ -98,7 +100,7 @@ fn eval_dynamic_snapshot(
     column: &IrColumn,
     filter: &FilterProg,
     pred: Option<&ColumnPred>,
-) -> Result<Bitmap> {
+) -> Result<BitBuf> {
     let Some(snapshot) = filter.compile_dynamic_snapshot(pred)? else {
         return Ok(bits(std::iter::repeat_n(true, column.len())));
     };
@@ -975,9 +977,12 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
             .build()
             .unwrap(),
     );
-    let opts = SchemaOptions {
-        int96_time_unit: TimeUnit::Microsecond,
-        ..SchemaOptions::default()
+    let opts = ReadSchemaOptions {
+        int96: Some(Int96Timestamp {
+            unit: TimeUnit::Microsecond,
+            timezone: None,
+        }),
+        ..ReadSchemaOptions::default()
     };
     let mapping = parquet_to_schema(&descr, None, &opts, None).unwrap();
     let ctx = CompileCtl {
@@ -1070,7 +1075,7 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
         vec![lanes(&[Some(0i32), Some(0), Some(5)], IrType::Int32)],
         0,
         3,
-        Validity::from_bitmap(bits([true, false, true])),
+        Validity::from_bit_buf(bits([true, false, true])),
     )
     .unwrap();
     let leaf = struct_leaf(&s, &struct_path).unwrap();
@@ -1230,7 +1235,7 @@ struct Mod2Eval {
     wrong_len: bool,
 }
 
-fn int32_pass(column: &IrColumn, passes: impl Fn(i32) -> bool) -> Result<Bitmap> {
+fn int32_pass(column: &IrColumn, passes: impl Fn(i32) -> bool) -> Result<BitBuf> {
     let values = column.as_scalar_slice::<i32>().expect("expected INT32");
     let validity = column.mask();
     Ok(bits((0..column.len()).map(|i| {
@@ -1239,7 +1244,7 @@ fn int32_pass(column: &IrColumn, passes: impl Fn(i32) -> bool) -> Result<Bitmap>
 }
 
 impl ColumnFilter for Mod2Eval {
-    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<Bitmap> {
+    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<BitBuf> {
         assert_eq!(*data_type, IrType::Int32);
         if self.wrong_len {
             return Ok(bits([true]));
@@ -1324,15 +1329,14 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     )
     .unwrap();
     let dict_vals = SharedDict::new(strings(&[Some("alpha"), Some("beta"), None]));
-    let dict_leaf = Dictionary::try_new(
+    let dict_arr = IrColumn::try_new_dict(
         DictKeys::I32(IrBuf::from_vec(vec![0, 1, 2, 0, 0])),
         dict_vals,
         0,
         5,
-        Validity::from_bitmap(bits([true, true, true, false, true])),
+        Validity::from_bit_buf(bits([true, true, true, false, true])),
     )
     .unwrap();
-    let dict_arr = IrColumn::from_dict(dict_leaf);
     let ancestor = bits([true, true, true, true, false]);
     assert_eq!(
         bools(&filter_column(&dict_arr, Some(ancestor.mask()), &pred_sw).unwrap()),

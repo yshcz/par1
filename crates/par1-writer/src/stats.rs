@@ -11,6 +11,7 @@ use std::fmt::Debug;
 use par1_format::statistics::StatValue;
 use par1_format::types::BoundaryOrder;
 use par1_kernel::plain::PlainValue;
+use par1_kernel::stats::fold_min_max;
 
 /// A physical value that statistics are collected for. Its [`StatValue`]
 /// holds its PLAIN bytes.
@@ -54,54 +55,12 @@ fn min_max_by_key<T: Copy, K: Copy + Ord>(
     Some(fold_min_max(values, key, lowest, highest))
 }
 
-/// The min and max of `key(v)` over `values`, and of `highest` and `lowest`.
-#[inline(always)]
-fn fold_min_max<T: Copy, K: Copy + Ord>(
-    values: &[T],
-    key: impl Fn(T) -> K,
-    lowest: K,
-    highest: K,
-) -> (K, K) {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the CPU supports AVX2
-        return unsafe { fold_min_max_avx2(values, key, lowest, highest) };
-    }
-
-    fold_min_max_portable(values, key, lowest, highest)
-}
-
-#[inline(always)]
-fn fold_min_max_portable<T: Copy, K: Copy + Ord>(
-    values: &[T],
-    key: impl Fn(T) -> K,
-    lowest: K,
-    highest: K,
-) -> (K, K) {
-    values.iter().fold((highest, lowest), |(min, max), v| {
-        let k = key(*v);
-        (min.min(k), max.max(k))
-    })
-}
-
-/// [`fold_min_max_portable`] with AVX2, whose 64-bit compares and 32-bit min and
-/// max the x86-64 baseline lacks.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn fold_min_max_avx2<T: Copy, K: Copy + Ord>(
-    values: &[T],
-    key: impl Fn(T) -> K,
-    lowest: K,
-    highest: K,
-) -> (K, K) {
-    fold_min_max_portable(values, key, lowest, highest)
-}
-
 #[cfg(target_endian = "little")]
 #[inline(always)]
-fn as_le_bytes<T>(values: &[T]) -> &[u8] {
-    // SAFETY: called only on padding-free primitive scalars (`i32`, `i64`,
-    // `f32`, `f64`) on little-endian targets, where native bytes match PLAIN.
+fn as_le_bytes<T: par1_ir::Pod>(values: &[T]) -> &[u8] {
+    // SAFETY: `T: par1_ir::Pod` guarantees no uninitialized padding bytes so
+    // every byte of `values` is initialized and safe to read as `u8`, and on
+    // `target_endian = "little"` native element layout matches PLAIN.
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values)) }
 }
 
@@ -454,35 +413,6 @@ mod tests {
 
     fn lengths() -> impl Iterator<Item = usize> {
         (0..=40).chain([63, 64, 65, 127, 128, 129, 1000, 4097])
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn avx2_fold_matches_portable() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
-
-        fn check<T: Copy, K: Copy + Ord + Debug>(
-            values: &[T],
-            key: impl Fn(T) -> K + Copy,
-            lo: K,
-            hi: K,
-        ) {
-            // SAFETY: the CPU supports AVX2
-            let avx2 = unsafe { fold_min_max_avx2(values, key, lo, hi) };
-            assert_eq!(avx2, fold_min_max_portable(values, key, lo, hi));
-        }
-
-        let mut rng = StdRng::seed_from_u64(9);
-        for n in lengths() {
-            let v64: Vec<i64> = (0..n).map(|_| rng.random()).collect();
-            check(&v64, |v| v, i64::MIN, i64::MAX);
-            check(&v64, i64::cast_unsigned, u64::MIN, u64::MAX);
-            let v32: Vec<i32> = (0..n).map(|_| rng.random()).collect();
-            check(&v32, |v| v, i32::MIN, i32::MAX);
-            check(&v32, i32::cast_unsigned, u32::MIN, u32::MAX);
-        }
     }
 
     #[test]

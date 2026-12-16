@@ -14,7 +14,7 @@ use std::mem::MaybeUninit;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::bit::UnalignedBitChunk;
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 
 use crate::bitpack::{low_bits, packed_len, read_u64_le, unpack_into};
 use crate::buffers::{as_uninit, reserve};
@@ -310,7 +310,7 @@ impl<'a> LevelDecoder<'a> {
     /// definition levels of a flat nullable column, its null count.
     ///
     /// Bit-packed runs of 1-bit levels are copied as they are.
-    pub fn decode_validity(&mut self, n: usize, out: &mut BitBufferBuilder) -> Result<usize> {
+    pub fn decode_validity(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
         out.try_append_with(n, |dst, start| {
             let valid = match &mut self.inner {
                 // Levels of 1 bit (a maximum of 1) are their validity.
@@ -615,19 +615,38 @@ fn count_max_bw2_impl(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Res
     Ok(count)
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "popcnt")]
-fn count_max_bw2_popcnt(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
-    count_max_bw2_impl(decoder, max, n)
+#[inline(always)]
+fn dispatch_count_max<'b>(
+    decoder: &mut HybridDecoder<'b>,
+    max: u8,
+    n: usize,
+    f: impl FnOnce(&mut HybridDecoder<'b>, u8, usize) -> Result<usize>,
+) -> Result<usize> {
+    struct Runner<'a, 'b, F> {
+        decoder: &'a mut HybridDecoder<'b>,
+        max: u8,
+        n: usize,
+        f: F,
+    }
+    impl<'b, F: FnOnce(&mut HybridDecoder<'b>, u8, usize) -> Result<usize>>
+        crate::dispatch::KernelRunner for Runner<'_, 'b, F>
+    {
+        type Output = Result<usize>;
+
+        #[inline(always)]
+        fn run<C: crate::dispatch::CpuToken>(self, _token: C) -> Result<usize> {
+            (self.f)(self.decoder, self.max, self.n)
+        }
+    }
+    crate::dispatch_tiers!(
+        Runner { decoder, max, n, f };
+        when cfg!(not(miri)) => Popcnt,
+        Baseline
+    )
 }
 
 fn count_max_bw2(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if std::is_x86_feature_detected!("popcnt") {
-        // SAFETY: `popcnt` verified above.
-        return unsafe { count_max_bw2_popcnt(decoder, max, n) };
-    }
-    count_max_bw2_impl(decoder, max, n)
+    dispatch_count_max(decoder, max, n, count_max_bw2_impl)
 }
 
 /// Direct safe SWAR + `POPCNT` `count_max` for `bit_width == 3` (`max` in `4..=7`),
@@ -722,19 +741,8 @@ fn count_max_bw3_impl(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Res
     Ok(count)
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "popcnt")]
-fn count_max_bw3_popcnt(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
-    count_max_bw3_impl(decoder, max, n)
-}
-
 fn count_max_bw3(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if std::is_x86_feature_detected!("popcnt") {
-        // SAFETY: `popcnt` verified above.
-        return unsafe { count_max_bw3_popcnt(decoder, max, n) };
-    }
-    count_max_bw3_impl(decoder, max, n)
+    dispatch_count_max(decoder, max, n, count_max_bw3_impl)
 }
 
 #[cfg(test)]
@@ -801,7 +809,7 @@ mod tests {
                 1 => dec.skip(k).unwrap(),
                 2 => assert_eq!(dec.count_max(k).unwrap(), count_eq(expected, max)),
                 3 => {
-                    let mut out = BitBufferBuilder::new(0);
+                    let mut out = BitBuilder::new(0);
                     let lead = rng.random_range(0..9);
                     out.append_n(lead, true);
                     let nulls = dec.decode_validity(k, &mut out).unwrap();
@@ -926,7 +934,7 @@ mod tests {
         assert!(
             LevelDecoder::bit_packed(&data, 2, 3)
                 .unwrap()
-                .decode_validity(3, &mut BitBufferBuilder::new(0))
+                .decode_validity(3, &mut BitBuilder::new(0))
                 .is_err()
         );
         assert!(LevelDecoder::bit_packed(&[], 1, usize::MAX).is_err());
@@ -954,7 +962,7 @@ mod tests {
             let mut out = Vec::new();
             dec.clone().decode(n, &mut out).unwrap();
             assert_eq!(out, levels);
-            let mut validity = BitBufferBuilder::new(0);
+            let mut validity = BitBuilder::new(0);
             let nulls = dec.clone().decode_validity(n, &mut validity).unwrap();
             assert_eq!(nulls, n - count_eq(levels, max));
             assert!(validity.iter().eq(levels.iter().map(|&l| l == max)));
@@ -983,7 +991,7 @@ mod tests {
                 if dec.clone().decode(n, &mut out).is_err() {
                     assert_eq!(out, [7, 7]);
                 }
-                let mut bits = BitBufferBuilder::new(0);
+                let mut bits = BitBuilder::new(0);
                 bits.append_slice(&[true, false, true]);
                 // Bits in 2^60 bytes
                 let huge_fails = crate::buffers::HUGE_RESERVATIONS_FAIL || n != usize::MAX / 2;
@@ -1134,7 +1142,7 @@ mod tests {
                 crate::rle::foreign_stream(&mut rng, n, level_bit_width(max), u32::from(max));
             let mut dec = LevelDecoder::rle(&stream, max).unwrap();
             let lead = rng.random_range(0..200);
-            let mut out = BitBufferBuilder::new(0);
+            let mut out = BitBuilder::new(0);
             out.append_n(lead, true);
             let (mut pos, mut nulls) = (0, 0);
             while pos < n {
@@ -1154,7 +1162,7 @@ mod tests {
             // Past the end of the stream: an error, and the bits as they were.
             // A cut last group holds at most 7 values past those of `values`,
             // the rest of its last byte
-            let mut out = BitBufferBuilder::new(0);
+            let mut out = BitBuilder::new(0);
             out.append_n(lead, false);
             let past = values.len() + 8 + rng.random_range(0..9);
             assert!(
@@ -1204,7 +1212,7 @@ mod tests {
                 {
                     0 | 1 => {
                         let lead = rng.random_range(0..70);
-                        let mut out = BitBufferBuilder::new(0);
+                        let mut out = BitBuilder::new(0);
                         out.append_n(lead, true);
                         let ra = a.decode_validity(k, &mut out).map(|nulls| {
                             let bits: Vec<bool> = out.iter().collect();
@@ -1268,7 +1276,7 @@ mod tests {
         assert!(
             LevelDecoder::rle(&block, 2)
                 .unwrap()
-                .decode_validity(1, &mut BitBufferBuilder::new(0))
+                .decode_validity(1, &mut BitBuilder::new(0))
                 .is_err()
         );
         let mut block = Vec::new();
@@ -1283,7 +1291,7 @@ mod tests {
         assert!(
             LevelDecoder::rle(&block, 2)
                 .unwrap()
-                .decode_validity(10, &mut BitBufferBuilder::new(0))
+                .decode_validity(10, &mut BitBuilder::new(0))
                 .is_err()
         );
         assert!(
@@ -1320,7 +1328,7 @@ mod tests {
                 let _ = LevelDecoder::rle(short, max).unwrap().count_max(n);
                 let _ = LevelDecoder::rle(short, max)
                     .unwrap()
-                    .decode_validity(n, &mut BitBufferBuilder::new(0));
+                    .decode_validity(n, &mut BitBuilder::new(0));
                 let _ = LevelDecoder::rle(short, max).unwrap().skip(n);
                 let _ = LevelDecoder::rle(short, max).unwrap().skip_max_runs(n);
             }
@@ -1335,9 +1343,7 @@ mod tests {
                 let mut dec = LevelDecoder::rle(&bad, max).unwrap();
                 let _ = dec.clone().decode(n, &mut Vec::new());
                 let _ = dec.clone().count_max(n);
-                let _ = dec
-                    .clone()
-                    .decode_validity(n, &mut BitBufferBuilder::new(0));
+                let _ = dec.clone().decode_validity(n, &mut BitBuilder::new(0));
                 let _ = dec.skip_max_runs(n);
                 let _ = dec.skip(n);
             }

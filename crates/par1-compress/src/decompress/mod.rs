@@ -8,10 +8,10 @@
 //!   length claimed by the page header directly into uninitialized memory
 //!   (`&mut [MaybeUninit<u8>]`) for `SNAPPY`, `LZ4_RAW`, `ZSTD`, and zlib-rs
 //!   `GZIP`, eliminating per-page zero-fill.
-//! - **Incremental streaming** (`begin_stream` / `fill_stream_into`): decodes
-//!   into a caller-owned [`StreamBuf`] only as far as the reader needs, letting
-//!   sparse scans drop the [`StreamState`] early and skip decompressing the
-//!   dead tail of a page.
+//! - **Incremental streaming** ([`DecompressStream`]): fuses a decompressor
+//!   handle, a [`SegmentBuf`], and codec cursor state to decode only as far as
+//!   the caller needs, letting sparse scans drop the stream early and skip
+//!   decompressing the dead tail of a page.
 //!
 //! Codec implementations live in per-codec submodules (`snappy`, `lz4`, `zstd`,
 //! `gzip`, `brotli`), with `SNAPPY` and `LZ4_RAW` sharing short-offset
@@ -19,7 +19,6 @@
 
 use std::fmt;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::CompressionCodec;
@@ -40,7 +39,7 @@ mod stream;
 #[cfg(feature = "zstd")]
 mod zstd;
 
-pub use stream::{StreamBuf, StreamState};
+pub use stream::DecompressStream;
 
 /// The variants of the Snappy decoder's main loop, for benchmarks.
 #[cfg(all(feature = "snap", feature = "test-utils"))]
@@ -60,10 +59,6 @@ pub mod snappy_variants {
 
 #[cfg(test)]
 mod tests;
-
-/// Global monotonic counter assigning each [`Decompressor`] a unique ID so
-/// [`StreamState`] values can never be accepted by a different instance.
-static NEXT_DECOMPRESSOR_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A decompressor for one Parquet codec, created once per column chunk
 /// reader and reused for every page.
@@ -139,10 +134,8 @@ static NEXT_DECOMPRESSOR_ID: AtomicU64 = AtomicU64::new(1);
 ///   independent blocks, with their header, block and content checksums
 ///   verified.
 pub struct Decompressor {
-    id: u64,
     codec: CompressionCodec,
     inner: Codec,
-    stream_gen: u64,
 }
 
 enum Codec {
@@ -254,12 +247,7 @@ impl Decompressor {
             }
         };
 
-        Ok(Some(Self {
-            id: NEXT_DECOMPRESSOR_ID.fetch_add(1, Ordering::Relaxed),
-            codec,
-            inner,
-            stream_gen: 0,
-        }))
+        Ok(Some(Self { codec, inner }))
     }
 
     /// The codec.
@@ -297,7 +285,6 @@ impl Decompressor {
         // As `decompress_dst`: a values section may be absent
         #[cfg(feature = "brotli")]
         if matches!(self.inner, Codec::Brotli) && !(input.is_empty() && uncompressed_len == 0) {
-            self.stream_gen = self.stream_gen.wrapping_add(1);
             let start = out.len();
             let result = brotli::decompress_brotli_vec(input, uncompressed_len, out);
             if result.is_err() {
@@ -505,7 +492,6 @@ impl Decompressor {
         )
     )]
     fn decompress_dst(&mut self, input: &[u8], dst: &mut Dst<'_>) -> Result<()> {
-        self.stream_gen = self.stream_gen.wrapping_add(1);
         // A Data Page v2 whose values are all null may have no values
         // section at all.
         if input.is_empty() && dst.len() == 0 {
@@ -545,7 +531,7 @@ fn corrupt(codec: CompressionCodec, message: impl fmt::Display) -> ParquetError 
     ParquetError::general_fmt(format_args!("Corrupt {codec} page: {message}"))
 }
 
-fn reserve_failed(len: usize, e: &std::collections::TryReserveError) -> ParquetError {
+pub(crate) fn reserve_failed(len: usize, e: &std::collections::TryReserveError) -> ParquetError {
     ParquetError::general_fmt(format_args!(
         "Cannot allocate {len} bytes for a decompressed page: {e}"
     ))

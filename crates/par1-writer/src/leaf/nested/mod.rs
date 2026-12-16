@@ -16,11 +16,11 @@ use std::sync::Arc;
 use crate::levels::{Layer, Levels, ListOffsets, MAX_LEVEL};
 use par1_format::errors::Result;
 use par1_ir::bit::BitChunks;
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::{IrBuf, RawBuf};
 use par1_ir::column::Scalar;
 use par1_ir::schema::{IrField, IrType as D};
-use par1_ir::{Mask, Offset, Validity};
+use par1_ir::{BitSlice, Offset, Validity};
 
 use super::{
     LeafSink, ShredError, WriteLeaf, build_validity, check_flat, normalize_window, projected,
@@ -33,12 +33,12 @@ use crate::input::{ColumnInput, InputKind};
 const REACHED: u8 = u8::MAX;
 
 enum SlotValidity<'a> {
-    Borrowed(Mask<'a>),
+    Borrowed(BitSlice<'a>),
     Owned(Validity),
 }
 
 impl SlotValidity<'_> {
-    fn mask(&self) -> Mask<'_> {
+    fn mask(&self) -> BitSlice<'_> {
         match self {
             Self::Borrowed(m) => *m,
             Self::Owned(v) => v.mask(),
@@ -96,14 +96,14 @@ impl Frontier {
             .ok_or_else(|| invalid("supported nesting depth"))
     }
 
-    fn reach(&self) -> Option<Mask<'_>> {
+    fn reach(&self) -> Option<BitSlice<'_>> {
         self.reach.as_deref().map(Validity::mask)
     }
 
     fn window_validity<'a>(
         &self,
         col_len: usize,
-        raw: Option<Mask<'a>>,
+        raw: Option<BitSlice<'a>>,
     ) -> Result<Option<SlotValidity<'a>>> {
         let Some(order) = self.child_order.as_deref() else {
             if self.end > col_len {
@@ -137,7 +137,7 @@ impl Frontier {
         &mut self,
         col_offset: usize,
         col_len: usize,
-        raw_validity: Option<Mask<'_>>,
+        raw_validity: Option<BitSlice<'_>>,
         field: &IrField,
         nullable: bool,
     ) -> std::result::Result<(), ShredError> {
@@ -189,7 +189,7 @@ impl Frontier {
         Ok(())
     }
 
-    fn fill_reached(&mut self, levels: [u8; 2], valid: Mask<'_>) {
+    fn fill_reached(&mut self, levels: [u8; 2], valid: BitSlice<'_>) {
         let reach = self.reach.as_deref().map(Validity::mask);
         let Some(def) = &mut self.def else {
             debug_assert!(self.aligned && reach.is_none());
@@ -287,7 +287,7 @@ impl Frontier {
         &self,
         col_offset: usize,
         col_len: usize,
-        raw_validity: Option<Mask<'_>>,
+        raw_validity: Option<BitSlice<'_>>,
         field: &IrField,
         child_len: usize,
         size: usize,
@@ -334,7 +334,7 @@ impl Frontier {
     fn expand_gathered(
         &self,
         col_len: usize,
-        raw_validity: Option<Mask<'_>>,
+        raw_validity: Option<BitSlice<'_>>,
         field: &IrField,
         range_at: impl Fn(usize) -> Result<std::ops::Range<usize>>,
     ) -> std::result::Result<Self, ShredError> {
@@ -421,7 +421,7 @@ impl Frontier {
     fn expand(
         &self,
         col_len: usize,
-        raw_validity: Option<Mask<'_>>,
+        raw_validity: Option<BitSlice<'_>>,
         field: &IrField,
         at: impl Fn(usize) -> usize,
         layer: Layer,
@@ -525,7 +525,7 @@ impl Frontier {
         let reach = if reached == end - start {
             None
         } else {
-            let mut bits = BitBufferBuilder::try_with_capacity(end - start)?;
+            let mut bits = BitBuilder::try_with_capacity(end - start)?;
             for i in 0..self.len() {
                 let is_reached =
                     reach.is_none_or(|m| m.is_valid(i)) && valid.is_none_or(|m| m.is_valid(i));
@@ -596,7 +596,7 @@ impl Frontier {
     fn finalize_levels(
         mut self,
         expected: &IrField,
-        valid: Option<Mask<'_>>,
+        valid: Option<BitSlice<'_>>,
         slot_count: usize,
     ) -> std::result::Result<Option<Arc<Levels>>, ShredError> {
         let nullable = expected.is_nullable();
@@ -771,7 +771,7 @@ fn spread(byte: u8, base: u64, delta: u64) -> u64 {
     base + SPREAD[usize::from(byte)] * delta
 }
 
-fn spread_bits(bits: Mask<'_>, levels: [u8; 2]) -> Vec<u8> {
+fn spread_bits(bits: BitSlice<'_>, levels: [u8; 2]) -> Vec<u8> {
     let base = u64::from(levels[0]) * ONE_PER_BYTE;
     let delta = u64::from(levels[1] - levels[0]);
     let chunks = BitChunks::new(bits.bytes(), bits.offset(), bits.len());
@@ -788,7 +788,7 @@ fn spread_bits(bits: Mask<'_>, levels: [u8; 2]) -> Vec<u8> {
     out
 }
 
-fn fill_aligned(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
+fn fill_aligned(def: &mut [u8], bits: BitSlice<'_>, levels: [u8; 2]) {
     let base = u64::from(levels[0]) * ONE_PER_BYTE;
     let delta = u64::from(levels[1] - levels[0]);
     let chunks = BitChunks::new(bits.bytes(), bits.offset(), bits.len());
@@ -816,7 +816,7 @@ fn fill_aligned(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
     }
 }
 
-fn fill_dense_reached(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
+fn fill_dense_reached(def: &mut [u8], bits: BitSlice<'_>, levels: [u8; 2]) {
     let next8 = |index| {
         let at = |i| bits.bytes().get(i).copied().unwrap_or(0);
         let bit = bits.offset() + index;
@@ -856,7 +856,7 @@ fn fill_dense_reached(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
     debug_assert_eq!(index, bits.len());
 }
 
-fn bitmap_loss(reach: Option<Mask<'_>>, valid: Mask<'_>) -> usize {
+fn bitmap_loss(reach: Option<BitSlice<'_>>, valid: BitSlice<'_>) -> usize {
     let Some(reach) = reach else {
         return valid.null_count();
     };
@@ -868,7 +868,7 @@ fn bitmap_loss(reach: Option<Mask<'_>>, valid: Mask<'_>) -> usize {
         .sum()
 }
 
-fn debug_assert_spaced(levels: &Levels, mask: Option<Mask<'_>>, slots: usize) {
+fn debug_assert_spaced(levels: &Levels, mask: Option<BitSlice<'_>>, slots: usize) {
     if cfg!(debug_assertions) {
         debug_assert_eq!(levels.slot(levels.rows()), slots);
         let mut from = 0;

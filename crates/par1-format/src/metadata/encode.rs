@@ -1,5 +1,6 @@
 //! Thrift serialization of the footer and the page index.
 
+use super::fields::*;
 use super::{ColumnChunkRef, ColumnIndex, FileMetaData, KeyValue, OffsetIndex, RowGroupMetaData};
 use crate::errors::{ParquetError, Result};
 use crate::page_header::PageStatistics;
@@ -70,28 +71,36 @@ pub fn encode_column_index(out: &mut Vec<u8>, index: &ColumnIndex) -> Result<()>
 
     let mut w = StructEncoder::new(out);
     {
-        let mut l = w.begin_list(1, ElementType::Bool, pages);
+        let mut l = w.begin_list(FIELD_CI_NULL_PAGES, ElementType::Bool, pages);
         for page in 0..pages {
             l.bool(index.is_null_page(page));
         }
     }
     {
-        let mut l = w.begin_list(2, ElementType::Binary, pages);
+        let mut l = w.begin_list(FIELD_CI_MIN_VALUES, ElementType::Binary, pages);
         for page in 0..pages {
             l.binary(index.min_value(page).unwrap_or(&[]));
         }
     }
     {
-        let mut l = w.begin_list(3, ElementType::Binary, pages);
+        let mut l = w.begin_list(FIELD_CI_MAX_VALUES, ElementType::Binary, pages);
         for page in 0..pages {
             l.binary(index.max_value(page).unwrap_or(&[]));
         }
     }
-    w.i32(4, index.boundary_order.into());
-    opt_i64_list(&mut w, 5, index.null_counts());
-    opt_i64_list(&mut w, 6, index.repetition_level_histograms());
-    opt_i64_list(&mut w, 7, index.definition_level_histograms());
-    opt_i64_list(&mut w, 8, index.nan_counts());
+    w.i32(FIELD_CI_BOUNDARY_ORDER, index.boundary_order.into());
+    opt_i64_list(&mut w, FIELD_CI_NULL_COUNTS, index.null_counts());
+    opt_i64_list(
+        &mut w,
+        FIELD_CI_REP_HISTOGRAMS,
+        index.repetition_level_histograms(),
+    );
+    opt_i64_list(
+        &mut w,
+        FIELD_CI_DEF_HISTOGRAMS,
+        index.definition_level_histograms(),
+    );
+    opt_i64_list(&mut w, FIELD_CI_NAN_COUNTS, index.nan_counts());
     w.end();
     Ok(())
 }
@@ -107,16 +116,16 @@ pub fn encode_offset_index(out: &mut Vec<u8>, index: &OffsetIndex) -> Result<()>
 
     let mut w = StructEncoder::new(out);
     {
-        let mut l = w.begin_list(1, ElementType::Struct, pages);
+        let mut l = w.begin_list(FIELD_OI_PAGE_LOCATIONS, ElementType::Struct, pages);
         for page in index.page_locations() {
             let mut s = l.begin_struct();
-            s.i64(1, page.offset());
-            s.i32(2, page.compressed_page_size());
-            s.i64(3, page.first_row_index());
+            s.i64(FIELD_PL_OFFSET, page.offset());
+            s.i32(FIELD_PL_PAGE_SIZE, page.compressed_page_size());
+            s.i64(FIELD_PL_FIRST_ROW, page.first_row_index());
             s.end();
         }
     }
-    opt_i64_list(&mut w, 2, unencoded);
+    opt_i64_list(&mut w, FIELD_OI_UNENCODED_BYTES, unencoded);
     w.end();
     Ok(())
 }
@@ -175,20 +184,20 @@ fn write_file_metadata_struct(
     let schema = &metadata.schema_descr;
 
     let mut w = StructEncoder::new(out);
-    w.i32(1, metadata.version);
+    w.i32(FIELD_FM_VERSION, metadata.version);
     {
         let len = list_len(schema.num_schema_elements(), "schema elements")?;
-        let mut l = w.begin_list(2, ElementType::Struct, len);
+        let mut l = w.begin_list(FIELD_FM_SCHEMA, ElementType::Struct, len);
         for element in schema.schema_elements() {
             write_schema_element(&mut l, &element)?;
         }
     }
-    w.i64(3, metadata.num_rows);
+    w.i64(FIELD_FM_NUM_ROWS, metadata.num_rows);
     {
         let len = list_len(row_groups.len(), "row groups")?;
         // Ordinals are written only when every row group index fits in an i16.
         let write_ordinal = i16::try_from(len).is_ok();
-        let mut l = w.begin_list(4, ElementType::Struct, len);
+        let mut l = w.begin_list(FIELD_FM_ROW_GROUPS, ElementType::Struct, len);
         for row_group in row_groups {
             write_row_group(
                 &mut l,
@@ -200,17 +209,17 @@ fn write_file_metadata_struct(
         }
     }
     if let Some(kv) = &metadata.key_value_metadata {
-        write_key_values(&mut w, 5, kv)?;
+        write_key_values(&mut w, FIELD_FM_KEY_VALUE_METADATA, kv)?;
     }
-    w.opt_string(6, metadata.created_by.as_deref());
+    w.opt_string(FIELD_FM_CREATED_BY, metadata.created_by.as_deref());
     if let Some(orders) = &metadata.column_orders {
         let len = list_len(orders.len(), "column orders")?;
-        let mut l = w.begin_list(7, ElementType::Struct, len);
+        let mut l = w.begin_list(FIELD_FM_COLUMN_ORDERS, ElementType::Struct, len);
         for order in orders {
             let id = match order {
-                ColumnOrder::TYPE_DEFINED_ORDER(_) => 1,
-                ColumnOrder::IEEE_754_TOTAL_ORDER => 2,
-                ColumnOrder::INT96_TIMESTAMP_ORDER => 3,
+                ColumnOrder::TYPE_DEFINED_ORDER(_) => FIELD_CO_TYPE_DEFINED,
+                ColumnOrder::IEEE_754_TOTAL_ORDER => FIELD_CO_IEEE_754,
+                ColumnOrder::INT96_TIMESTAMP_ORDER => FIELD_CO_INT96,
                 ColumnOrder::_Unknown => {
                     return Err(general("Attempt to write unknown ColumnOrder".to_string()));
                 }
@@ -229,8 +238,8 @@ fn write_key_values(w: &mut StructEncoder<'_>, id: i16, kv: &[KeyValue]) -> Resu
     let mut l = w.begin_list(id, ElementType::Struct, len);
     for pair in kv {
         let mut s = l.begin_struct();
-        s.string(1, &pair.key);
-        s.opt_string(2, pair.value.as_deref());
+        s.string(FIELD_KV_KEY, &pair.key);
+        s.opt_string(FIELD_KV_VALUE, pair.value.as_deref());
         s.end();
     }
     Ok(())
@@ -238,17 +247,20 @@ fn write_key_values(w: &mut StructEncoder<'_>, id: i16, kv: &[KeyValue]) -> Resu
 
 fn write_schema_element(l: &mut ListEncoder<'_>, e: &SchemaElement<'_>) -> Result<()> {
     let mut w = l.begin_struct();
-    w.opt_i32(1, e.physical_type.map(i32::from));
-    w.opt_i32(2, e.type_length);
-    w.opt_i32(3, e.repetition.map(i32::from));
-    w.string(4, e.name);
-    w.opt_i32(5, e.num_children);
-    w.opt_i32(6, e.converted_type.map(converted_type_code).transpose()?);
-    w.opt_i32(7, e.scale);
-    w.opt_i32(8, e.precision);
-    w.opt_i32(9, e.field_id);
+    w.opt_i32(FIELD_SE_TYPE, e.physical_type.map(i32::from));
+    w.opt_i32(FIELD_SE_TYPE_LENGTH, e.type_length);
+    w.opt_i32(FIELD_SE_REPETITION, e.repetition.map(i32::from));
+    w.string(FIELD_SE_NAME, e.name);
+    w.opt_i32(FIELD_SE_NUM_CHILDREN, e.num_children);
+    w.opt_i32(
+        FIELD_SE_CONVERTED_TYPE,
+        e.converted_type.map(converted_type_code).transpose()?,
+    );
+    w.opt_i32(FIELD_SE_SCALE, e.scale);
+    w.opt_i32(FIELD_SE_PRECISION, e.precision);
+    w.opt_i32(FIELD_SE_FIELD_ID, e.field_id);
     if let Some(logical_type) = &e.logical_type {
-        let mut u = w.begin_struct(10);
+        let mut u = w.begin_struct(FIELD_SE_LOGICAL_TYPE);
         write_logical_type(&mut u, logical_type)?;
         u.end();
     }
@@ -259,49 +271,54 @@ fn write_schema_element(l: &mut ListEncoder<'_>, e: &SchemaElement<'_>) -> Resul
 /// Writes the member of the `LogicalType` union; the caller ends the union.
 fn write_logical_type(u: &mut StructEncoder<'_>, t: &LogicalType) -> Result<()> {
     match t {
-        LogicalType::String => u.empty_struct(1),
-        LogicalType::Map => u.empty_struct(2),
-        LogicalType::List => u.empty_struct(3),
-        LogicalType::Enum => u.empty_struct(4),
+        LogicalType::String => u.empty_struct(FIELD_LT_STRING),
+        LogicalType::Map => u.empty_struct(FIELD_LT_MAP),
+        LogicalType::List => u.empty_struct(FIELD_LT_LIST),
+        LogicalType::Enum => u.empty_struct(FIELD_LT_ENUM),
         LogicalType::Decimal(d) => {
-            let mut s = u.begin_struct(5);
-            s.i32(1, d.scale);
-            s.i32(2, d.precision);
+            let mut s = u.begin_struct(FIELD_LT_DECIMAL);
+            s.i32(FIELD_DEC_SCALE, d.scale);
+            s.i32(FIELD_DEC_PRECISION, d.precision);
             s.end();
         }
-        LogicalType::Date => u.empty_struct(6),
-        LogicalType::Time(t) => write_time(u, 7, t.is_adjusted_to_utc, t.unit),
-        LogicalType::Timestamp(t) => write_time(u, 8, t.is_adjusted_to_utc, t.unit),
+        LogicalType::Date => u.empty_struct(FIELD_LT_DATE),
+        LogicalType::Time(t) => write_time(u, FIELD_LT_TIME, t.is_adjusted_to_utc, t.unit),
+        LogicalType::Timestamp(t) => {
+            write_time(u, FIELD_LT_TIMESTAMP, t.is_adjusted_to_utc, t.unit);
+        }
         LogicalType::Integer(i) => {
-            let mut s = u.begin_struct(10);
-            s.i8(1, i.bit_width);
-            s.bool(2, i.is_signed);
+            let mut s = u.begin_struct(FIELD_LT_INTEGER);
+            s.i8(FIELD_INT_BIT_WIDTH, i.bit_width);
+            s.bool(FIELD_INT_IS_SIGNED, i.is_signed);
             s.end();
         }
-        LogicalType::Unknown => u.empty_struct(11),
-        LogicalType::Json => u.empty_struct(12),
-        LogicalType::Bson => u.empty_struct(13),
-        LogicalType::Uuid => u.empty_struct(14),
-        LogicalType::Float16 => u.empty_struct(15),
+        LogicalType::Unknown => u.empty_struct(FIELD_LT_UNKNOWN),
+        LogicalType::Json => u.empty_struct(FIELD_LT_JSON),
+        LogicalType::Bson => u.empty_struct(FIELD_LT_BSON),
+        LogicalType::Uuid => u.empty_struct(FIELD_LT_UUID),
+        LogicalType::Float16 => u.empty_struct(FIELD_LT_FLOAT16),
         LogicalType::Variant(v) => {
-            let mut s = u.begin_struct(16);
+            let mut s = u.begin_struct(FIELD_LT_VARIANT);
             if let Some(version) = v.specification_version {
-                s.i8(1, version);
+                s.i8(FIELD_VAR_VERSION, version);
             }
             s.end();
         }
         LogicalType::Geometry(g) => {
-            let mut s = u.begin_struct(17);
-            s.opt_string(1, g.crs.as_deref());
+            let mut s = u.begin_struct(FIELD_LT_GEOMETRY);
+            s.opt_string(FIELD_GEO_CRS, g.crs.as_deref());
             s.end();
         }
         LogicalType::Geography(g) => {
-            let mut s = u.begin_struct(18);
-            s.opt_string(1, g.crs.as_deref());
-            s.opt_i32(2, g.algorithm.map(algorithm_code).transpose()?);
+            let mut s = u.begin_struct(FIELD_LT_GEOGRAPHY);
+            s.opt_string(FIELD_GEO_CRS, g.crs.as_deref());
+            s.opt_i32(
+                FIELD_GEO_ALGORITHM,
+                g.algorithm.map(algorithm_code).transpose()?,
+            );
             s.end();
         }
-        LogicalType::File => u.empty_struct(19),
+        LogicalType::File => u.empty_struct(FIELD_LT_FILE),
         LogicalType::_Unknown { field_id } => {
             return Err(general(format!(
                 "Trying to write unknown variant {field_id} of LogicalType"
@@ -336,12 +353,12 @@ fn algorithm_code(a: EdgeInterpolationAlgorithm) -> Result<i32> {
 /// Writes a `TimeType` or `TimestampType` member of the `LogicalType` union.
 fn write_time(u: &mut StructEncoder<'_>, id: i16, is_adjusted_to_utc: bool, unit: TimeUnit) {
     let mut s = u.begin_struct(id);
-    s.bool(1, is_adjusted_to_utc);
-    let mut unit_union = s.begin_struct(2);
+    s.bool(FIELD_TIME_IS_ADJUSTED_TO_UTC, is_adjusted_to_utc);
+    let mut unit_union = s.begin_struct(FIELD_TIME_UNIT);
     unit_union.empty_struct(match unit {
-        TimeUnit::MILLIS => 1,
-        TimeUnit::MICROS => 2,
-        TimeUnit::NANOS => 3,
+        TimeUnit::MILLIS => FIELD_TU_MILLIS,
+        TimeUnit::MICROS => FIELD_TU_MICROS,
+        TimeUnit::NANOS => FIELD_TU_NANOS,
     });
     unit_union.end();
     s.end();
@@ -364,28 +381,28 @@ fn write_row_group(
 
     let mut w = l.begin_struct();
     {
-        let mut columns = w.begin_list(1, ElementType::Struct, leaves.len());
+        let mut columns = w.begin_list(FIELD_RG_COLUMNS, ElementType::Struct, leaves.len());
         for (chunk, leaf) in row_group.columns().zip(leaves) {
             write_column_chunk(&mut columns, chunk, leaf, write_path_in_schema)?;
         }
     }
-    w.i64(2, row_group.total_byte_size());
-    w.i64(3, row_group.num_rows());
+    w.i64(FIELD_RG_TOTAL_BYTE_SIZE, row_group.total_byte_size());
+    w.i64(FIELD_RG_NUM_ROWS, row_group.num_rows());
     if let Some(sorting) = row_group.sorting_columns() {
         let len = list_len(sorting.len(), "sorting columns")?;
-        let mut l = w.begin_list(4, ElementType::Struct, len);
+        let mut l = w.begin_list(FIELD_RG_SORTING_COLUMNS, ElementType::Struct, len);
         for column in sorting {
             let mut s = l.begin_struct();
-            s.i32(1, column.column_idx());
-            s.bool(2, column.descending());
-            s.bool(3, column.nulls_first());
+            s.i32(FIELD_SC_COLUMN_IDX, column.column_idx());
+            s.bool(FIELD_SC_DESCENDING, column.descending());
+            s.bool(FIELD_SC_NULLS_FIRST, column.nulls_first());
             s.end();
         }
     }
-    w.opt_i64(5, row_group.file_offset());
-    w.i64(6, row_group.compressed_size());
+    w.opt_i64(FIELD_RG_FILE_OFFSET, row_group.file_offset());
+    w.i64(FIELD_RG_TOTAL_COMPRESSED_SIZE, row_group.compressed_size());
     if write_ordinal {
-        w.opt_i16(7, row_group.ordinal());
+        w.opt_i16(FIELD_RG_ORDINAL, row_group.ordinal());
     }
     w.end();
     Ok(())
@@ -408,60 +425,64 @@ fn write_column_chunk(
     }
 
     let mut w = l.begin_struct();
-    w.opt_string(1, chunk.file_path());
-    w.i64(2, chunk.file_offset());
+    w.opt_string(FIELD_CC_FILE_PATH, chunk.file_path());
+    w.i64(FIELD_CC_FILE_OFFSET, chunk.file_offset());
 
-    let mut m = w.begin_struct(3);
-    m.i32(1, leaf.physical_type().into());
+    let mut m = w.begin_struct(FIELD_CC_META_DATA);
+    m.i32(FIELD_CM_TYPE, leaf.physical_type().into());
     {
-        let mut l = m.begin_list(2, ElementType::I32, chunk.encodings().count());
+        let mut l = m.begin_list(
+            FIELD_CM_ENCODINGS,
+            ElementType::I32,
+            chunk.encodings().count(),
+        );
         for encoding in chunk.encodings() {
             l.i32(encoding.into());
         }
     }
     if write_path_in_schema {
         let parts = leaf.path().parts();
-        let mut l = m.begin_list(3, ElementType::Binary, parts.len());
+        let mut l = m.begin_list(FIELD_CM_PATH_IN_SCHEMA, ElementType::Binary, parts.len());
         for part in parts {
             l.string(part);
         }
     }
-    m.i32(4, chunk.compression().into());
-    m.i64(5, chunk.num_values());
-    m.i64(6, chunk.total_uncompressed_size());
-    m.i64(7, chunk.total_compressed_size());
-    m.i64(9, chunk.data_page_offset());
-    m.opt_i64(10, chunk.index_page_offset());
-    m.opt_i64(11, chunk.dictionary_page_offset());
+    m.i32(FIELD_CM_CODEC, chunk.compression().into());
+    m.i64(FIELD_CM_NUM_VALUES, chunk.num_values());
+    m.i64(FIELD_CM_UNCOMPRESSED, chunk.total_uncompressed_size());
+    m.i64(FIELD_CM_COMPRESSED, chunk.total_compressed_size());
+    m.i64(FIELD_CM_DATA_OFFSET, chunk.data_page_offset());
+    m.opt_i64(FIELD_CM_INDEX_OFFSET, chunk.index_page_offset());
+    m.opt_i64(FIELD_CM_DICT_OFFSET, chunk.dictionary_page_offset());
     if let Some(statistics) = chunk.statistics() {
-        encode_statistics(&mut m.begin_struct(12), statistics);
+        encode_statistics(&mut m.begin_struct(FIELD_CM_STATISTICS), statistics);
     }
     if let Some(stats) = encoding_stats {
-        let mut l = m.begin_list(13, ElementType::Struct, stats.len());
+        let mut l = m.begin_list(FIELD_CM_ENCODING_STATS, ElementType::Struct, stats.len());
         for s in stats {
             let mut s_w = l.begin_struct();
-            s_w.i32(1, s.page_type.into());
-            s_w.i32(2, s.encoding.into());
-            s_w.i32(3, s.count);
+            s_w.i32(FIELD_PES_PAGE_TYPE, s.page_type.into());
+            s_w.i32(FIELD_PES_ENCODING, s.encoding.into());
+            s_w.i32(FIELD_PES_COUNT, s.count);
             s_w.end();
         }
     }
-    m.opt_i64(14, chunk.bloom_filter_offset());
-    m.opt_i32(15, chunk.bloom_filter_length());
+    m.opt_i64(FIELD_CM_BLOOM_FILTER_OFFSET, chunk.bloom_filter_offset());
+    m.opt_i32(FIELD_CM_BLOOM_FILTER_LENGTH, chunk.bloom_filter_length());
     let unencoded = chunk.unencoded_byte_array_data_bytes();
     if unencoded.is_some() || histograms.iter().any(Option::is_some) {
-        let mut s = m.begin_struct(16);
-        s.opt_i64(1, unencoded);
-        opt_i64_list(&mut s, 2, histograms[0]);
-        opt_i64_list(&mut s, 3, histograms[1]);
+        let mut s = m.begin_struct(FIELD_CM_SIZE_STATISTICS);
+        s.opt_i64(FIELD_SS_UNENCODED_BYTES, unencoded);
+        opt_i64_list(&mut s, FIELD_SS_REP_HISTOGRAM, histograms[0]);
+        opt_i64_list(&mut s, FIELD_SS_DEF_HISTOGRAM, histograms[1]);
         s.end();
     }
     m.end();
 
-    w.opt_i64(4, chunk.offset_index_offset());
-    w.opt_i32(5, chunk.offset_index_length());
-    w.opt_i64(6, chunk.column_index_offset());
-    w.opt_i32(7, chunk.column_index_length());
+    w.opt_i64(FIELD_CC_OFFSET_INDEX_OFFSET, chunk.offset_index_offset());
+    w.opt_i32(FIELD_CC_OFFSET_INDEX_LENGTH, chunk.offset_index_length());
+    w.opt_i64(FIELD_CC_COLUMN_INDEX_OFFSET, chunk.column_index_offset());
+    w.opt_i32(FIELD_CC_COLUMN_INDEX_LENGTH, chunk.column_index_length());
     w.end();
     Ok(())
 }

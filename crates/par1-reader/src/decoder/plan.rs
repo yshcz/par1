@@ -1,5 +1,6 @@
-//! Row-group fetch-stage planning and state machine (`Bloom` -> `PageIndex` ->
-//! `FetchAll` / `FilterFirst`) used by [`FileDecoder`](super::FileDecoder).
+//! Row-group fetch-stage planning, unified [`LeafFetchStore`] slot tracking,
+//! and active lifecycle states (`Bloom` -> `PageIndex` -> `RowGroup`) used by
+//! [`FileDecoder`](super::FileDecoder).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -15,8 +16,9 @@ use super::ranges::{
 };
 use super::row_group::{
     BoundColumn, ChunkBytes, ColumnUsage, FilterRuntime, LeafChunk, PROJECTION_NONE_FILTER_WINDOW,
-    RowGroupDecoder, RowWindow,
+    Resident, RowBudget, RowGroupState, RowGroupStepper,
 };
+use super::{ReqKey, RequestLedger};
 use crate::filter::compile::FilterProg;
 use crate::io::{IoHints, IoIntent, RangeKind, RequestId};
 use crate::metadata::validate::{ValidatedOffsetIndex, validate_offset_index};
@@ -55,10 +57,16 @@ impl PageIo {
         let idx = self.0.binary_search_by_key(&key, |(k, _)| *k).ok()?;
         Some(self.0.remove(idx).1)
     }
+}
 
-    pub(crate) fn into_inner(self) -> Vec<(usize, SlotState)> {
-        self.0
-    }
+/// Resolved fetch schedule for an active row group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchStrategy {
+    /// Pre-issue every required byte range covering `0..rg_rows` in 1 RTT.
+    RowGroup,
+    /// Demand-drive filter and output leaf fetches per window with optional
+    /// next-window and payload-tail lookahead prefetching.
+    FilterFirst,
 }
 
 /// Fetch and delivery lifecycle state of one byte-range slot.
@@ -72,9 +80,9 @@ pub(crate) enum SlotState {
     /// A declinable prefetch was declined or failed; upgraded once to
     /// [`IoIntent::Required`] when needed to make progress.
     Declined,
-    /// Bytes received and buffered, awaiting delivery into [`RowGroupDecoder`].
+    /// Bytes received and buffered, awaiting delivery into [`RowGroupState`].
     Ready(Bytes),
-    /// Bytes already delivered into [`RowGroupDecoder`].
+    /// Bytes already delivered into [`RowGroupState`].
     Delivered,
 }
 
@@ -144,29 +152,6 @@ pub(crate) struct PageIndexStage {
     pub(crate) run_ci_pruning: bool,
 }
 
-/// 1-RTT bulk fetch stage (`FetchPolicy::RowGroup`, unfiltered, fully matched,
-/// `in_memory`, or `poll_row_group()`). Every request is `IoIntent::Required`.
-#[derive(Debug)]
-pub(crate) struct FetchAllStage {
-    pub(crate) plan_idx: usize,
-    pub(crate) selection: RowSelection,
-    pub(crate) filters: Option<FilterRuntime>,
-    pub(crate) offset_taken: usize,
-    pub(crate) limit_taken: usize,
-    pub(crate) leaf_skipped_pages: HashMap<usize, u64>,
-    pub(crate) store: LeafFetchStore,
-    pub(crate) missing: usize,
-    pub(crate) effective_batch_rows: usize,
-    pub(crate) window_rows: usize,
-}
-
-impl FetchAllStage {
-    #[inline]
-    pub(crate) fn is_dynamic(&self) -> bool {
-        self.filters.is_some()
-    }
-}
-
 /// Layout-specific slot state owned by one [`FetchingLeaf`].
 #[derive(Debug)]
 pub(crate) enum LeafLayout {
@@ -176,9 +161,13 @@ pub(crate) enum LeafLayout {
     Sparse {
         dict: SlotState,
         pages: PageIo,
-        /// Highest page ordinal already delivered into `RowGroupDecoder`.
+        /// Sorted ascending page ordinals overlapping the initial selection
+        /// when [`FetchStrategy::RowGroup`] fetches a strict subset of pages;
+        /// `None` permits any page overlapping the requested row range.
+        allowed_pages: Option<Vec<usize>>,
+        /// Highest page ordinal already delivered into `RowGroupState`.
         highest_delivered_ordinal: Option<usize>,
-        /// Total distinct page ordinals delivered into `RowGroupDecoder`.
+        /// Total distinct page ordinals delivered into `RowGroupState`.
         delivered_page_count: usize,
     },
 }
@@ -188,6 +177,94 @@ pub(crate) enum LeafLayout {
 pub(crate) struct FetchingLeaf {
     pub(crate) plan: LeafFetchPlan,
     pub(crate) layout: LeafLayout,
+}
+
+#[inline]
+fn dict_needed(dict_prefix_range: Option<&Range<u64>>, allowed_pages: Option<&[usize]>) -> bool {
+    dict_prefix_range.is_some() && !allowed_pages.is_some_and(<[usize]>::is_empty)
+}
+
+enum SparseOrdinals<'a> {
+    Range(Range<usize>),
+    Slice(&'a [usize]),
+}
+
+impl SparseOrdinals<'_> {
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let (range, slice) = match self {
+            Self::Range(r) => (r.clone(), &[][..]),
+            Self::Slice(s) => (0..0, *s),
+        };
+        range.chain(slice.iter().copied())
+    }
+}
+
+fn sparse_ordinals<'a>(
+    oi: &ValidatedOffsetIndex,
+    allowed_pages: Option<&'a [usize]>,
+    row_range: Range<usize>,
+) -> SparseOrdinals<'a> {
+    let needed = pages_for_row_range(oi, row_range);
+    match allowed_pages {
+        Some(ords) => {
+            let lo = ords.partition_point(|&o| o < needed.start);
+            let hi = ords.partition_point(|&o| o < needed.end);
+            SparseOrdinals::Slice(&ords[lo..hi])
+        }
+        None => SparseOrdinals::Range(needed),
+    }
+}
+
+#[inline]
+fn slot_needs_request(state: &SlotState, intent: IoIntent, missing: &mut bool) -> bool {
+    match state {
+        SlotState::Ready(_) | SlotState::Delivered => false,
+        SlotState::InFlight { .. } => {
+            *missing = true;
+            false
+        }
+        SlotState::Declined => {
+            *missing = true;
+            intent == IoIntent::Required
+        }
+        SlotState::Missing => {
+            *missing = true;
+            true
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper issuing one leaf byte-range slot into RequestLedger"
+)]
+fn issue_slot(
+    ledger: &mut RequestLedger<ReqKey>,
+    plan_idx: usize,
+    row_group: usize,
+    leaf: usize,
+    slot: LeafSlot,
+    range: Range<u64>,
+    intent: IoIntent,
+    prefetch_budget: u64,
+    projected_bytes: &mut u64,
+) -> Option<SlotState> {
+    let len = range.end - range.start;
+    if intent != IoIntent::Required && projected_bytes.saturating_add(len) > prefetch_budget {
+        return None;
+    }
+    *projected_bytes = projected_bytes.saturating_add(len);
+    let (kind, page) = slot.kind.range_kind_and_page();
+    let id = ledger.issue(
+        ReqKey::Leaf { plan_idx, slot },
+        range,
+        intent,
+        kind,
+        row_group,
+        leaf,
+        page,
+    );
+    Some(SlotState::InFlight { id, intent })
 }
 
 impl FetchingLeaf {
@@ -200,22 +277,33 @@ impl FetchingLeaf {
         }
     }
 
-    fn sparse(plan: LeafFetchPlan) -> Self {
+    fn sparse(plan: LeafFetchPlan, allowed_pages: Option<Vec<usize>>) -> Self {
         debug_assert!(plan.validated_oi.is_some());
         Self {
             plan,
             layout: LeafLayout::Sparse {
                 dict: SlotState::Missing,
                 pages: PageIo::default(),
+                allowed_pages,
                 highest_delivered_ordinal: None,
                 delivered_page_count: 0,
             },
         }
     }
 
+    fn for_row_group(plan: LeafFetchPlan, selection: &RowSelection) -> Self {
+        if let Some(oi) = &plan.validated_oi {
+            let ords = pages_for_selection(oi, selection);
+            if ords.len() < oi.pages.len() {
+                return Self::sparse(plan, Some(ords));
+            }
+        }
+        Self::contiguous(plan)
+    }
+
     fn for_filter_first(plan: LeafFetchPlan) -> Self {
         if plan.validated_oi.is_some() {
-            Self::sparse(plan)
+            Self::sparse(plan, None)
         } else {
             Self::contiguous(plan)
         }
@@ -261,7 +349,7 @@ impl FetchingLeaf {
             .map_or(self.plan.chunk_range.start, |r| r.start)
     }
 
-    /// Whether every byte needed for `row_range` is already delivered or ready.
+    /// Whether every required byte covering `row_range` is ready or delivered.
     fn is_range_ready(&self, row_range: Range<usize>) -> bool {
         match &self.layout {
             LeafLayout::Contiguous { chunk } => {
@@ -270,6 +358,7 @@ impl FetchingLeaf {
             LeafLayout::Sparse {
                 dict,
                 pages,
+                allowed_pages,
                 highest_delivered_ordinal,
                 ..
             } => {
@@ -278,12 +367,14 @@ impl FetchingLeaf {
                     .validated_oi
                     .as_ref()
                     .expect("sparse leaf carries validated OffsetIndex");
-                if self.plan.dict_prefix_range.is_some()
-                    && !matches!(dict, SlotState::Ready(_) | SlotState::Delivered)
+                if dict_needed(
+                    self.plan.dict_prefix_range.as_ref(),
+                    allowed_pages.as_deref(),
+                ) && !matches!(dict, SlotState::Ready(_) | SlotState::Delivered)
                 {
                     return false;
                 }
-                for ord in pages_for_row_range(oi, row_range) {
+                for ord in sparse_ordinals(oi, allowed_pages.as_deref(), row_range).iter() {
                     if highest_delivered_ordinal.is_some_and(|delivered| ord <= delivered) {
                         continue;
                     }
@@ -296,16 +387,17 @@ impl FetchingLeaf {
         }
     }
 
-    /// Delivers ready bytes covering `row_range` into `rg`, preserving strict
+    /// Delivers ready bytes covering `row_range` into `state`, preserving strict
     /// ascending page ordinal order and never re-delivering boundary pages.
     /// Returns bytes drained from buffered ready storage.
-    fn flush_range_into(&mut self, row_range: Range<usize>, rg: &mut RowGroupDecoder) -> u64 {
+    fn flush_range_into(&mut self, row_range: Range<usize>, state: &mut RowGroupState) -> u64 {
         let mut released: u64 = 0;
         let dict_start = self.dict_prefix_start();
         match &mut self.layout {
             LeafLayout::Sparse {
                 dict,
                 pages,
+                allowed_pages,
                 highest_delivered_ordinal,
                 delivered_page_count,
             } => {
@@ -314,17 +406,24 @@ impl FetchingLeaf {
                     .validated_oi
                     .as_ref()
                     .expect("sparse leaf carries validated OffsetIndex");
-                let dict_prefix = take_ready_as_delivered(dict).map(|bytes| {
-                    released = released.saturating_add(bytes.len() as u64);
-                    (bytes, dict_start)
-                });
-                let needed = pages_for_row_range(oi, row_range);
-                let start = highest_delivered_ordinal.map_or(needed.start, |last| {
-                    needed.start.max(last.saturating_add(1))
-                });
+                let dict_prefix = if dict_needed(
+                    self.plan.dict_prefix_range.as_ref(),
+                    allowed_pages.as_deref(),
+                ) {
+                    take_ready_as_delivered(dict).map(|bytes| {
+                        released = released.saturating_add(bytes.len() as u64);
+                        (bytes, dict_start)
+                    })
+                } else {
+                    None
+                };
                 let mut to_deliver = Vec::new();
-                for (ord, p) in oi.pages.iter().enumerate().take(needed.end).skip(start) {
+                for ord in sparse_ordinals(oi, allowed_pages.as_deref(), row_range).iter() {
+                    if highest_delivered_ordinal.is_some_and(|last| ord <= last) {
+                        continue;
+                    }
                     if let Some(SlotState::Ready(bytes)) = pages.remove(ord) {
+                        let p = &oi.pages[ord];
                         released = released.saturating_add(bytes.len() as u64);
                         to_deliver.push(SparsePage {
                             page_ordinal: u32::try_from(ord).unwrap_or(u32::MAX),
@@ -338,7 +437,7 @@ impl FetchingLeaf {
                     }
                 }
                 if dict_prefix.is_some() || !to_deliver.is_empty() {
-                    rg.deliver_leaf_sparse(
+                    state.deliver_leaf_sparse(
                         self.plan.leaf,
                         dict_prefix,
                         to_deliver,
@@ -350,7 +449,7 @@ impl FetchingLeaf {
             LeafLayout::Contiguous { chunk } => {
                 if let Some(bytes) = take_ready_as_delivered(chunk) {
                     released = released.saturating_add(bytes.len() as u64);
-                    rg.deliver_leaf_contiguous(
+                    state.deliver_leaf_contiguous(
                         self.plan.leaf,
                         LeafChunk {
                             bytes: ChunkBytes::Contiguous(bytes),
@@ -376,7 +475,7 @@ fn take_ready_as_delivered(slot: &mut SlotState) -> Option<Bytes> {
 }
 
 /// Per-row-group leaf slot table and buffered compressed byte counter shared by
-/// [`FetchAllStage`] and [`FilterFirstStage`].
+/// [`FetchStrategy::RowGroup`] and [`FetchStrategy::FilterFirst`].
 #[derive(Debug)]
 pub(crate) struct LeafFetchStore {
     leaves: Vec<FetchingLeaf>,
@@ -384,49 +483,29 @@ pub(crate) struct LeafFetchStore {
 }
 
 impl LeafFetchStore {
-    pub(crate) fn for_filter_first(plans: Vec<LeafFetchPlan>) -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
-            leaves: plans
-                .into_iter()
-                .map(FetchingLeaf::for_filter_first)
-                .collect(),
+            leaves: Vec::new(),
             buffered: 0,
         }
     }
 
-    pub(crate) fn for_fetch_all(
+    pub(crate) fn for_strategy(
+        strategy: FetchStrategy,
         plans: Vec<LeafFetchPlan>,
         selection: &RowSelection,
-    ) -> (Self, Vec<PlannedExtent>, HashMap<usize, u64>) {
-        let (extents, skipped) = plan_fetch_all_extents(&plans, selection);
+    ) -> Self {
         let leaves = plans
             .into_iter()
-            .map(|plan| {
-                if skipped.contains_key(&plan.leaf) {
-                    FetchingLeaf::sparse(plan)
-                } else {
-                    FetchingLeaf::contiguous(plan)
-                }
+            .map(|plan| match strategy {
+                FetchStrategy::RowGroup => FetchingLeaf::for_row_group(plan, selection),
+                FetchStrategy::FilterFirst => FetchingLeaf::for_filter_first(plan),
             })
             .collect();
-        (
-            Self {
-                leaves,
-                buffered: 0,
-            },
-            extents,
-            skipped,
-        )
-    }
-
-    #[inline]
-    pub(crate) fn leaves(&self) -> &[FetchingLeaf] {
-        &self.leaves
-    }
-
-    #[inline]
-    pub(crate) fn leaves_mut(&mut self) -> &mut [FetchingLeaf] {
-        &mut self.leaves
+        Self {
+            leaves,
+            buffered: 0,
+        }
     }
 
     #[inline]
@@ -434,8 +513,222 @@ impl LeafFetchStore {
         self.buffered
     }
 
-    pub(crate) fn set_in_flight(&mut self, slot: LeafSlot, id: RequestId, intent: IoIntent) {
-        self.leaves[slot.leaf_idx].set_slot_state(slot.kind, SlotState::InFlight { id, intent });
+    /// Issues missing (or, for [`IoIntent::Required`], previously declined)
+    /// byte-range requests matching `usage` covering `row_range` into `ledger`,
+    /// enforcing `prefetch_budget` on non-required requests via
+    /// `projected_bytes`. Returns whether any matching slot is still not ready
+    /// or delivered.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single slot-issuance entry point servicing RowGroup, FilterFirst, and prefetch"
+    )]
+    pub(crate) fn request_range(
+        &mut self,
+        ledger: &mut RequestLedger<ReqKey>,
+        plan_idx: usize,
+        row_group: usize,
+        usage: ColumnUsage,
+        row_range: Range<usize>,
+        intent: IoIntent,
+        prefetch_budget: u64,
+        projected_bytes: &mut u64,
+    ) -> bool {
+        let mut missing = false;
+        for (leaf_idx, leaf) in self.leaves.iter_mut().enumerate() {
+            if !leaf.plan.usage.intersects(usage) {
+                continue;
+            }
+            let leaf_id = leaf.plan.leaf;
+            match &mut leaf.layout {
+                LeafLayout::Sparse {
+                    dict,
+                    pages,
+                    allowed_pages,
+                    highest_delivered_ordinal,
+                    ..
+                } => {
+                    let oi = leaf
+                        .plan
+                        .validated_oi
+                        .as_ref()
+                        .expect("sparse leaf carries validated OffsetIndex");
+                    if dict_needed(
+                        leaf.plan.dict_prefix_range.as_ref(),
+                        allowed_pages.as_deref(),
+                    ) && let Some(dict_range) = &leaf.plan.dict_prefix_range
+                        && slot_needs_request(dict, intent, &mut missing)
+                        && let Some(next) = issue_slot(
+                            ledger,
+                            plan_idx,
+                            row_group,
+                            leaf_id,
+                            LeafSlot {
+                                leaf_idx,
+                                kind: SlotKind::DictPrefix,
+                            },
+                            dict_range.clone(),
+                            intent,
+                            prefetch_budget,
+                            projected_bytes,
+                        )
+                    {
+                        *dict = next;
+                    }
+                    for ordinal in
+                        sparse_ordinals(oi, allowed_pages.as_deref(), row_range.clone()).iter()
+                    {
+                        if highest_delivered_ordinal.is_some_and(|delivered| ordinal <= delivered) {
+                            continue;
+                        }
+                        let state = pages.get(ordinal).unwrap_or(&SlotState::Missing);
+                        if slot_needs_request(state, intent, &mut missing)
+                            && let Some(next) = issue_slot(
+                                ledger,
+                                plan_idx,
+                                row_group,
+                                leaf_id,
+                                LeafSlot {
+                                    leaf_idx,
+                                    kind: SlotKind::Page(ordinal),
+                                },
+                                page_byte_range(&oi.pages[ordinal]),
+                                intent,
+                                prefetch_budget,
+                                projected_bytes,
+                            )
+                        {
+                            pages.insert(ordinal, next);
+                        }
+                    }
+                }
+                LeafLayout::Contiguous { chunk } => {
+                    if slot_needs_request(chunk, intent, &mut missing)
+                        && let Some(next) = issue_slot(
+                            ledger,
+                            plan_idx,
+                            row_group,
+                            leaf_id,
+                            LeafSlot {
+                                leaf_idx,
+                                kind: SlotKind::Contiguous,
+                            },
+                            leaf.plan.padded_range.clone(),
+                            intent,
+                            prefetch_budget,
+                            projected_bytes,
+                        )
+                    {
+                        *chunk = next;
+                    }
+                }
+            }
+        }
+        missing
+    }
+
+    /// Adds declinable payload page prefetches for surviving rows in the
+    /// suspended payload window's already-evaluated tail without delivering
+    /// ahead of the required head.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal payload-tail lookahead writing directly into RequestLedger"
+    )]
+    pub(crate) fn prefetch_payload_tail(
+        &mut self,
+        stepper: &RowGroupStepper,
+        ledger: &mut RequestLedger<ReqKey>,
+        plan_idx: usize,
+        row_group: usize,
+        budget: RowBudget,
+        prefetch_budget: u64,
+        projected_bytes: &mut u64,
+        in_memory: bool,
+    ) {
+        // Bound bitmap scanning separately from leaf/page visits: a single
+        // bitmap run can cross many rejected rows before finding a candidate.
+        const SCAN_ROWS: usize = 64 * 1024;
+        const WORK: usize = 512;
+        if in_memory
+            || prefetch_budget == 0
+            || ledger.pending_len() > WORK
+            || *projected_bytes >= prefetch_budget
+        {
+            return;
+        }
+        let leaves = &mut self.leaves;
+        let mut work = WORK;
+        stepper.visit_filtered_payload_tail(budget, SCAN_ROWS, |rows| {
+            for (leaf_idx, leaf) in leaves.iter_mut().enumerate() {
+                if work == 0 {
+                    return false;
+                }
+                work -= 1;
+                if !leaf.plan.usage.is_output_only() {
+                    continue;
+                }
+                let LeafLayout::Sparse {
+                    dict,
+                    pages,
+                    highest_delivered_ordinal,
+                    ..
+                } = &mut leaf.layout
+                else {
+                    continue;
+                };
+                let oi = leaf
+                    .plan
+                    .validated_oi
+                    .as_ref()
+                    .expect("sparse leaf carries validated OffsetIndex");
+                // The head requests each payload leaf's dictionary prefix
+                // first; a declined prefix is never retried by lookahead.
+                if leaf.plan.dict_prefix_range.is_some()
+                    && !matches!(
+                        dict,
+                        SlotState::Delivered | SlotState::Ready(_) | SlotState::InFlight { .. }
+                    )
+                {
+                    continue;
+                }
+                let start = oi.pages.partition_point(|p| {
+                    p.first_row_index.saturating_add(p.row_count) <= rows.start
+                });
+                for (ordinal, page) in oi.pages.iter().enumerate().skip(start) {
+                    if work == 0 {
+                        return false;
+                    }
+                    work -= 1;
+                    if page.first_row_index >= rows.end {
+                        break;
+                    }
+                    if highest_delivered_ordinal.is_some_and(|n| ordinal <= n)
+                        || pages.get(ordinal).is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(next) = issue_slot(
+                        ledger,
+                        plan_idx,
+                        row_group,
+                        leaf.plan.leaf,
+                        LeafSlot {
+                            leaf_idx,
+                            kind: SlotKind::Page(ordinal),
+                        },
+                        page_byte_range(page),
+                        IoIntent::Prefetch,
+                        prefetch_budget,
+                        projected_bytes,
+                    ) {
+                        pages.insert(ordinal, next);
+                        if *projected_bytes >= prefetch_budget {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        });
     }
 
     /// Transitions `slot` from matching `InFlight { id, .. }` to `Ready(data)`
@@ -469,34 +762,57 @@ impl LeafFetchStore {
         }
     }
 
-    /// Flushes ready bytes covering `row_range` for every leaf matching
-    /// `select` into `rg`, returning `false` without delivering anything when
-    /// any selected slot is not yet ready.
+    /// Flushes ready bytes covering `row_range` for every leaf matching `usage`
+    /// into `state`, returning `false` without delivering anything when any
+    /// matching slot is not yet ready.
     pub(crate) fn flush_range_into(
         &mut self,
         row_range: Range<usize>,
-        select: impl Fn(&FetchingLeaf) -> bool,
-        rg: &mut RowGroupDecoder,
+        usage: ColumnUsage,
+        state: &mut RowGroupState,
     ) -> bool {
         if !self
             .leaves
             .iter()
-            .filter(|leaf| select(leaf))
+            .filter(|leaf| leaf.plan.usage.intersects(usage))
             .all(|leaf| leaf.is_range_ready(row_range.clone()))
         {
             return false;
         }
         let mut released: u64 = 0;
         for leaf in &mut self.leaves {
-            if select(leaf) {
-                released = released.saturating_add(leaf.flush_range_into(row_range.clone(), rg));
+            if leaf.plan.usage.intersects(usage) {
+                released = released.saturating_add(leaf.flush_range_into(row_range.clone(), state));
             }
         }
         self.buffered = self.buffered.saturating_sub(released);
         true
     }
 
-    /// Total omitted pages across all sparse leaves (recorded once on completion).
+    /// Flushes every required leaf slot covering `row_range` into `stepper`,
+    /// minting a compile-time [`Resident`] marker only once all required bytes
+    /// are delivered.
+    pub(crate) fn flush_all_resident(
+        &mut self,
+        row_range: Range<usize>,
+        stepper: &mut RowGroupStepper,
+    ) -> Option<Resident> {
+        self.flush_range_into(row_range, ColumnUsage::ALL, stepper.state_mut())
+            .then(Resident::from_flushed_store)
+    }
+
+    /// Returns whether skipping `gap` omits at least one complete output-only
+    /// data page.
+    pub(crate) fn gap_skips_payload_page(&self, gap: Range<usize>) -> bool {
+        self.leaves
+            .iter()
+            .filter(|l| l.plan.usage.is_output_only())
+            .filter_map(|l| l.plan.validated_oi.as_ref())
+            .any(|oi| oi.has_page_within(&gap))
+    }
+
+    /// Total omitted pages across all sparse leaves (recorded once on completion
+    /// or transition to resident decoding).
     pub(crate) fn total_omitted_pages(&self) -> u64 {
         self.leaves
             .iter()
@@ -513,101 +829,73 @@ impl LeafFetchStore {
             })
             .sum()
     }
-
-    /// Assembles completed slots of a [`FetchAllStage`] into per-leaf
-    /// [`LeafChunk`]s (sparse page queues are already sorted ascending by
-    /// ordinal inside [`PageIo`]).
-    pub(crate) fn into_chunks(
-        self,
-        leaf_skipped_pages: &HashMap<usize, u64>,
-    ) -> HashMap<usize, LeafChunk> {
-        let mut chunks = HashMap::with_capacity(self.leaves.len());
-        for leaf in self.leaves {
-            let dict_start = leaf.dict_prefix_start();
-            let leaf_id = leaf.plan.leaf;
-            let bytes = match leaf.layout {
-                LeafLayout::Contiguous { chunk } => {
-                    let bytes = match chunk {
-                        SlotState::Ready(b) => b,
-                        _ => Bytes::new(),
-                    };
-                    ChunkBytes::Contiguous(bytes)
-                }
-                LeafLayout::Sparse { dict, pages, .. } => {
-                    let oi = leaf
-                        .plan
-                        .validated_oi
-                        .as_ref()
-                        .expect("sparse leaf carries validated OffsetIndex");
-                    let dict_prefix = match dict {
-                        SlotState::Ready(b) => Some((b, dict_start)),
-                        _ => None,
-                    };
-                    let sparse_pages = pages
-                        .into_inner()
-                        .into_iter()
-                        .filter_map(|(ordinal, state)| {
-                            let SlotState::Ready(bytes) = state else {
-                                return None;
-                            };
-                            let p = &oi.pages[ordinal];
-                            Some(SparsePage {
-                                page_ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
-                                file_offset: p.offset,
-                                first_row_index: p.first_row_index as u64,
-                                row_count: p.row_count as u64,
-                                bytes,
-                            })
-                        })
-                        .collect();
-                    let skipped_pages = leaf_skipped_pages.get(&leaf_id).copied().unwrap_or(0);
-                    ChunkBytes::Sparse {
-                        dict_prefix,
-                        pages: sparse_pages,
-                        skipped_pages,
-                    }
-                }
-            };
-            chunks.insert(
-                leaf_id,
-                LeafChunk {
-                    bytes,
-                    meta: leaf.plan.meta,
-                    uncompressed_size: leaf.plan.uncompressed_size,
-                },
-            );
-        }
-        chunks
-    }
 }
 
-/// Active phase of [`FilterFirstStage`].
+/// Active data-fetch and decode state unified across
+/// [`FetchStrategy::RowGroup`] and [`FetchStrategy::FilterFirst`].
 #[derive(Debug)]
-pub(crate) enum FilterFirstPhase {
-    /// Ready to pull the next window from `rg` or finish the RG.
-    Idle,
-    /// Waiting for required filter-leaf bytes covering `win`.
-    WaitingFilter { win: RowWindow },
-    /// Waiting for required payload-leaf bytes covering `win` (`row_range`).
-    WaitingPayload {
-        win: RowWindow,
-        row_range: Range<usize>,
-    },
-    /// Caller switched mid-RG to `poll_row_group()`: waiting for all remaining
-    /// bytes of `[rg.orig_rg_cursor(), rg_rows)` before handing `rg` off.
-    WaitingHandoff { row_range: Range<usize> },
-}
-
-/// Incremental `FilterFirst` late-materialization state for one row group
-/// running inside `FileDecoder::poll_batch()`.
-#[derive(Debug)]
-pub(crate) struct FilterFirstStage {
+pub(crate) struct ActiveRowGroupDecode {
     pub(crate) plan_idx: usize,
     pub(crate) row_group: usize,
     pub(crate) rg_rows: usize,
-    pub(crate) rg: RowGroupDecoder,
+    pub(crate) strategy: FetchStrategy,
+    /// Global `offset` and `limit` reserved statically for an unfiltered row
+    /// group, restored if the unemitted front plan entry is cancelled.
+    pub(crate) offset_taken: usize,
+    pub(crate) limit_taken: usize,
+    /// Unstarted static selection kept while [`FetchStrategy::RowGroup`] awaits
+    /// its initial 1-RTT fetch so `tighten_limit` tightens even discontinuous
+    /// `row_range()` bounds before decoding begins.
+    pub(crate) pending_static_selection: Option<RowSelection>,
+    /// Whether the matching entry at the front of `FileDecoder::plan` has
+    /// already been popped.
+    pub(crate) plan_popped: bool,
+    /// Whether `poll_batch` has begun driving this row group.
+    pub(crate) had_batch_poll: bool,
+    /// Remaining row span requested for a mid-row-group transition to a
+    /// standalone [`RowGroupDecoder`](super::RowGroupDecoder).
+    pub(crate) handoff_range: Option<Range<usize>>,
+    /// Residency witness minted once all remaining required bytes have been
+    /// flushed from `store` into `stepper`.
+    pub(crate) resident: Option<Resident>,
+    pub(crate) stepper: RowGroupStepper,
     pub(crate) store: LeafFetchStore,
-    pub(crate) phase: FilterFirstPhase,
+}
+
+impl ActiveRowGroupDecode {
+    pub(crate) fn from_resident(
+        plan_idx: usize,
+        row_group: usize,
+        rg_rows: usize,
+        stepper: RowGroupStepper,
+        resident: Resident,
+    ) -> Self {
+        Self {
+            plan_idx,
+            row_group,
+            rg_rows,
+            strategy: FetchStrategy::RowGroup,
+            offset_taken: 0,
+            limit_taken: 0,
+            pending_static_selection: None,
+            plan_popped: true,
+            had_batch_poll: false,
+            handoff_range: None,
+            resident: Some(resident),
+            stepper,
+            store: LeafFetchStore::empty(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_dynamic(&self) -> bool {
+        self.stepper.is_dynamic()
+    }
+
+    #[inline]
+    pub(crate) fn has_live_stepper(&self) -> bool {
+        self.resident.is_some() || self.strategy == FetchStrategy::FilterFirst
+    }
 }
 
 /// Single active row-group lifecycle owned by [`FileDecoder`](super::FileDecoder).
@@ -616,9 +904,7 @@ pub(crate) enum ActiveRowGroup {
     Idle,
     Bloom(BloomStage),
     PageIndex(PageIndexStage),
-    FetchAll(FetchAllStage),
-    FilterFirst(Box<FilterFirstStage>),
-    Streaming(Box<RowGroupDecoder>),
+    RowGroup(Box<ActiveRowGroupDecode>),
     Failed(Option<ParquetError>),
 }
 
@@ -627,20 +913,18 @@ impl ActiveRowGroup {
         match self {
             Self::Bloom(s) => Some(s.plan_idx),
             Self::PageIndex(s) => Some(s.plan_idx),
-            Self::FetchAll(s) => Some(s.plan_idx),
-            Self::FilterFirst(s) => Some(s.plan_idx),
-            Self::Idle | Self::Streaming(_) | Self::Failed(_) => None,
+            Self::RowGroup(s) if s.resident.is_none() => Some(s.plan_idx),
+            Self::Idle | Self::RowGroup(_) | Self::Failed(_) => None,
         }
     }
 
-    pub(crate) fn active_rg(&self) -> Option<&RowGroupDecoder> {
+    pub(crate) fn active_stepper(&self) -> Option<&RowGroupStepper> {
         match self {
-            Self::FilterFirst(s) => Some(&s.rg),
-            Self::Streaming(rg) => Some(rg),
+            Self::RowGroup(s) if s.has_live_stepper() => Some(&s.stepper),
             Self::Idle
             | Self::Bloom(_)
             | Self::PageIndex(_)
-            | Self::FetchAll(_)
+            | Self::RowGroup(_)
             | Self::Failed(_) => None,
         }
     }
@@ -651,16 +935,17 @@ impl ActiveRowGroup {
         match self {
             Self::Bloom(s) => s.plan_idx == plan_idx,
             Self::PageIndex(s) => s.plan_idx == plan_idx,
-            Self::FetchAll(s) => s.plan_idx == plan_idx,
-            Self::FilterFirst(s) => s.plan_idx == plan_idx && s.rg.total_emitted_ever() == 0,
-            Self::Idle | Self::Streaming(_) | Self::Failed(_) => false,
+            Self::RowGroup(s) => {
+                s.plan_idx == plan_idx && !s.plan_popped && s.stepper.total_emitted_ever() == 0
+            }
+            Self::Idle | Self::Failed(_) => false,
         }
     }
 }
 
-/// Resolves whether to use [`FetchPolicy::FilterFirst`] or [`FetchPolicy::RowGroup`]
-/// for a filtered row group in `poll_batch()`.
-pub(crate) fn resolve_fetch_policy(
+/// Resolves whether to use [`FetchStrategy::FilterFirst`] or
+/// [`FetchStrategy::RowGroup`] for a row group.
+pub(crate) fn resolve_fetch_strategy(
     policy: FetchPolicy,
     for_batch: bool,
     has_active_filters: bool,
@@ -668,9 +953,9 @@ pub(crate) fn resolve_fetch_policy(
     leaves: &[LeafFetchPlan],
     selection: &RowSelection,
     feedback: &AdaptiveFeedback,
-) -> FetchPolicy {
+) -> FetchStrategy {
     if !for_batch || !has_active_filters {
-        return FetchPolicy::RowGroup;
+        return FetchStrategy::RowGroup;
     }
     let has_output_only = leaves.iter().any(|l| l.usage.is_output_only());
     let has_indexed_filter = leaves
@@ -678,22 +963,22 @@ pub(crate) fn resolve_fetch_policy(
         .any(|l| l.usage.has_filter() && l.validated_oi.is_some());
 
     match policy {
-        FetchPolicy::RowGroup => FetchPolicy::RowGroup,
+        FetchPolicy::RowGroup => FetchStrategy::RowGroup,
         FetchPolicy::FilterFirst => {
             if has_output_only || has_indexed_filter {
-                FetchPolicy::FilterFirst
+                FetchStrategy::FilterFirst
             } else {
-                FetchPolicy::RowGroup
+                FetchStrategy::RowGroup
             }
         }
         FetchPolicy::Adaptive => {
             if hints.in_memory() || !has_output_only {
-                return FetchPolicy::RowGroup;
+                return FetchStrategy::RowGroup;
             }
             let (filter_bytes, payload_bytes) = estimate_selected_bytes(leaves, selection);
             let total_bytes = filter_bytes.saturating_add(payload_bytes);
             if total_bytes == 0 {
-                return FetchPolicy::RowGroup;
+                return FetchStrategy::RowGroup;
             }
             let filter_share_small = filter_bytes.saturating_mul(4) <= total_bytes;
             let has_indexed_payload = leaves
@@ -701,7 +986,7 @@ pub(crate) fn resolve_fetch_policy(
                 .any(|l| l.usage.is_output_only() && l.validated_oi.is_some());
             let est_saved = if has_indexed_payload {
                 match feedback.survival_ratio() {
-                    Some(ratio) if ratio >= 0.5 => return FetchPolicy::RowGroup,
+                    Some(ratio) if ratio >= 0.5 => return FetchStrategy::RowGroup,
                     Some(ratio) => (payload_bytes as f64 * (1.0 - ratio)) as u64,
                     None => payload_bytes,
                 }
@@ -714,9 +999,9 @@ pub(crate) fn resolve_fetch_policy(
                 }
             };
             if filter_share_small && est_saved > hints.coalesce_gap() {
-                FetchPolicy::FilterFirst
+                FetchStrategy::FilterFirst
             } else {
-                FetchPolicy::RowGroup
+                FetchStrategy::RowGroup
             }
         }
     }
@@ -1016,68 +1301,6 @@ pub(crate) fn active_rg_leaves(
     leaves
 }
 
-/// One planned byte extent emitted by [`plan_fetch_all_extents`].
-pub(crate) struct PlannedExtent {
-    pub(crate) slot: LeafSlot,
-    pub(crate) leaf: usize,
-    pub(crate) range: Range<u64>,
-}
-
-/// Builds the byte-extent requests needed for `FetchAllStage`, using sparse
-/// `dict_prefix` + selected pages when a leaf has a valid `OffsetIndex` and a
-/// strict subset of its pages overlaps `selection`, or a single full chunk
-/// request otherwise.
-pub(crate) fn plan_fetch_all_extents(
-    leaves: &[LeafFetchPlan],
-    selection: &RowSelection,
-) -> (Vec<PlannedExtent>, HashMap<usize, u64>) {
-    let mut planned = Vec::new();
-    let mut skipped_by_leaf = HashMap::new();
-
-    for (leaf_idx, leaf) in leaves.iter().enumerate() {
-        if let Some(oi) = &leaf.validated_oi {
-            let ords = pages_for_selection(oi, selection);
-            if ords.len() < oi.pages.len() {
-                let skipped = (oi.pages.len() - ords.len()) as u64;
-                skipped_by_leaf.insert(leaf.leaf, skipped);
-                if !ords.is_empty() {
-                    if let Some(dict_range) = &leaf.dict_prefix_range {
-                        planned.push(PlannedExtent {
-                            slot: LeafSlot {
-                                leaf_idx,
-                                kind: SlotKind::DictPrefix,
-                            },
-                            leaf: leaf.leaf,
-                            range: dict_range.clone(),
-                        });
-                    }
-                    for ord in ords {
-                        planned.push(PlannedExtent {
-                            slot: LeafSlot {
-                                leaf_idx,
-                                kind: SlotKind::Page(ord),
-                            },
-                            leaf: leaf.leaf,
-                            range: page_byte_range(&oi.pages[ord]),
-                        });
-                    }
-                }
-                continue;
-            }
-        }
-        planned.push(PlannedExtent {
-            slot: LeafSlot {
-                leaf_idx,
-                kind: SlotKind::Contiguous,
-            },
-            leaf: leaf.leaf,
-            range: leaf.padded_range.clone(),
-        });
-    }
-
-    (planned, skipped_by_leaf)
-}
-
 #[cfg(test)]
 mod tests {
     use par1_format::types::CompressionCodec;
@@ -1119,9 +1342,25 @@ mod tests {
             dict_prefix_range: Some(100..110),
         };
 
-        let (extents, skipped) =
-            plan_fetch_all_extents(&[leaf], &RowSelection::from_ranges(20, []));
-        assert!(extents.is_empty());
-        assert_eq!(skipped, HashMap::from([(0, 2)]));
+        let mut store = LeafFetchStore::for_strategy(
+            FetchStrategy::RowGroup,
+            vec![leaf],
+            &RowSelection::from_ranges(20, []),
+        );
+        let mut ledger = RequestLedger::new();
+        let mut projected = 0;
+        let missing = store.request_range(
+            &mut ledger,
+            0,
+            0,
+            ColumnUsage::ALL,
+            0..20,
+            IoIntent::Required,
+            u64::MAX,
+            &mut projected,
+        );
+        assert!(!missing);
+        assert_eq!(ledger.pending_len(), 0);
+        assert_eq!(store.total_omitted_pages(), 2);
     }
 }

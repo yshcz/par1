@@ -35,21 +35,27 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::Encoding;
 use par1_ir::IrColumn;
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::schema::IrType;
-use par1_kernel::levels::nested::{SlotLevels, check_nesting_bounded, count_ge, slot_bits};
+use par1_kernel::levels::nested::check_nesting_bounded;
 use par1_kernel::levels::{count_eq, mask};
 
+use crate::leaf::header::PageHeaderStream;
+use crate::leaf::row_aligned::{KEEP_LEVEL_BYTES, RawLevels, RowAlignedLeaf, shrink_level_buf};
+use crate::leaf::slot::{
+    MaskedScratch, SlotValuesSink, decode_masked_slot_slice, not_a_row_start, skip_slot_values,
+    take_slot_values,
+};
+use crate::leaf::sparse_dict::{SparseDictHint, flush_pending_dict};
+use crate::leaf::spent::SpentGuard;
 use crate::page::{DataHeader, DataKind, PageMetrics, Pages, SparsePage};
 use crate::selection::{MaskSlice, SelectionView};
 use crate::value::bytes::Views;
 use crate::value::extent::{ExtentMask, PageExtent};
 use crate::value::{
-    Batch, BufMode, ChunkMeta, ChunkOptions, DecodeCtl, Dictionary, DynValueDecoder, MaskedStep,
-    NullValues, PageCtl, PendingSparseDict, Slots, ValueMask, build_decoder, known, open_pages,
-    open_sparse_pages,
+    Batch, BufMode, ChunkMeta, ChunkOptions, Dictionary, DynValueDecoder, NullValues,
+    PendingSparseDict, build_decoder, open_pages, open_sparse_pages,
 };
 
 use super::cost::{
@@ -57,15 +63,12 @@ use super::cost::{
 };
 pub(crate) use super::cost::{LevelCost, ROW_END_BITS};
 use super::mask_proj::{
-    LevelBlock, LevelWalk, LevelWalkSink, SCAN_BLOCK, copy_selected_bytes, count_mask_runs,
-    or_bits_at, pack_levels, project_mask, rows_before_zero_word,
+    LevelBlock, LevelWalk, LevelWalkSink, SCAN_BLOCK, or_bits_at, pack_levels,
+    rows_before_zero_word,
 };
 #[cfg(test)]
 pub(crate) use super::page_queue::PAGE_BYTES;
-use super::page_queue::{
-    CursorProgress, FrontPage, LeafPage, LeafValues, PageLoadParams, PageQueue, PageStream,
-    load_leaf_page, not_a_row_start,
-};
+use super::page_queue::{FrontPage, LeafPage, PageQueue, load_repeated_page};
 
 /// Initial level decode block size when extending a sparse selective run so
 /// single-row hits avoid unpacking 4096 trailing unselected levels.
@@ -84,17 +87,6 @@ const _: () = assert!(
     MAX_BITS as u128 + SCAN_BLOCK as u128 * (3 * MAX_LEVEL_BITS as u128 + ROW_END_BITS as u128)
         <= u64::MAX as u128
 );
-
-/// Level buffers retaining room above this threshold and above four times
-/// their active length are shrunk.
-const KEEP_BYTES: usize = 1 << 20;
-
-#[inline]
-fn shrink_level_buf(buf: &mut Vec<u8>, keep_len: usize) {
-    if buf.capacity() > KEEP_BYTES.max(keep_len.saturating_mul(4)) {
-        buf.shrink_to(keep_len.saturating_mul(2));
-    }
-}
 
 #[inline]
 fn left(rows_left: u64, n: usize) -> usize {
@@ -299,27 +291,6 @@ impl Ahead {
     fn end_chunk(&mut self) {
         self.close_open_row();
         self.ended = true;
-    }
-}
-
-/// Row-aligned cursor state for a non-repeated leaf (`max_rep == 0`).
-struct FlatCursor {
-    /// Maximum estimated bits of a level at repetition level 0, including
-    /// estimated byte-array value bits.
-    row_bits: u64,
-    /// Current row-group-local row cursor (used for sparse jumps).
-    cursor_row: u64,
-    /// Definition levels of the last dense read, or scratch storage during
-    /// masked flat decoding.
-    def: Vec<u8>,
-}
-
-impl FlatCursor {
-    fn prepare_def(&mut self, last: &mut LastLevels) {
-        last.clear_range();
-        let len = self.def.len();
-        shrink_level_buf(&mut self.def, len);
-        self.def.clear();
     }
 }
 
@@ -533,36 +504,23 @@ impl RepeatedCursor {
     }
 }
 
-/// Cursor specialized by repetition depth so non-repeated leaves (`max_rep == 0`)
-/// carry no lookahead buffer, repetition tracking, or `CostTables`.
-enum LeafCursor {
-    Flat(FlatCursor),
-    Repeated(Box<RepeatedCursor>),
-}
-
-/// Surviving levels and configuration for an active selective read window, kept
-/// separate from [`Ahead`] so uncommitted lookahead survives budget splits.
+/// Surviving levels and configuration for an active repeated selective read
+/// window, kept separate from [`Ahead`] so uncommitted lookahead survives
+/// budget splits.
 struct SelectedWindow {
     rep: Vec<u8>,
     def: Vec<u8>,
     len: usize,
     at_max: usize,
     rows: usize,
-    /// For non-repeated leaves with `max_def > 0`, stays true while every
-    /// selected row equals `max_def`, keeping `def` empty for the all-valid
-    /// assembly fast path.
-    all_max: bool,
     /// Estimated retained bytes accumulated across runs of the active window.
     retained_bytes: u64,
-    /// Whether [`NestedLeaf::levels`] serves from this window instead of the
-    /// cursor's last dense read buffer.
+    /// Whether [`RepeatedLeaf::levels`] serves from this window instead of
+    /// `ahead`.
     active: bool,
-    compact_views: bool,
     buf_mode: BufMode,
-    rows_hint: usize,
-    window_rows: usize,
-    initial_rows_left: u64,
-    /// Highest `LeafPage::id` already charged in the active selective batch so
+    sparse_hint: SparseDictHint,
+    /// Highest loaded page id already charged in the active selective batch so
     /// carry accounting never double-counts a loaded page across runs.
     charged_id: Option<u64>,
 }
@@ -575,21 +533,19 @@ impl SelectedWindow {
             len: 0,
             at_max: 0,
             rows: 0,
-            all_max: false,
             retained_bytes: 0,
             active: false,
-            compact_views: false,
             buf_mode: BufMode::Auto,
-            rows_hint: 0,
-            window_rows: 0,
-            initial_rows_left,
+            sparse_hint: SparseDictHint {
+                initial_rows_left,
+                ..SparseDictHint::default()
+            },
             charged_id: None,
         }
     }
 
     fn begin(
         &mut self,
-        all_max: bool,
         compact_views: bool,
         selected_rows: usize,
         window_rows: usize,
@@ -598,22 +554,23 @@ impl SelectedWindow {
         self.rep.clear();
         self.def.clear();
         for buf in [&mut self.rep, &mut self.def] {
-            if buf.capacity() > KEEP_BYTES {
-                buf.shrink_to(KEEP_BYTES);
+            if buf.capacity() > KEEP_LEVEL_BYTES {
+                buf.shrink_to(KEEP_LEVEL_BYTES);
             }
         }
         self.len = 0;
         self.at_max = 0;
         self.rows = 0;
         self.retained_bytes = 0;
-        self.all_max = all_max;
         self.active = true;
-        self.compact_views = compact_views;
-        self.rows_hint = selected_rows;
-        self.window_rows = window_rows;
-        self.initial_rows_left = initial_rows_left;
-        self.charged_id = None;
         self.buf_mode = Views::nested_buf_mode(compact_views, selected_rows, window_rows);
+        self.sparse_hint = SparseDictHint {
+            compact_views,
+            selected_rows,
+            window_rows,
+            initial_rows_left,
+        };
+        self.charged_id = None;
     }
 
     #[inline]
@@ -623,8 +580,13 @@ impl SelectedWindow {
     }
 
     #[inline]
+    fn compact_views(&self) -> bool {
+        self.sparse_hint.compact_views
+    }
+
+    #[inline]
     fn prefer_cached(&self) -> bool {
-        !self.active || !self.compact_views
+        !self.active || !self.compact_views()
     }
 
     #[inline]
@@ -632,31 +594,19 @@ impl SelectedWindow {
         !self.active || self.charged_id.is_none_or(|id| page_id > id)
     }
 
-    /// Whether `header` qualifies for deferred sparse dictionary resolution on
-    /// the active selective read.
     fn sparse_dict_len(
         &self,
         header: &DataHeader,
         dictionary: &Dictionary,
         supports_sparse_dict: bool,
     ) -> Option<u32> {
-        if !self.active
-            || !self.compact_views
-            || !supports_sparse_dict
-            || !matches!(
-                known(header.encoding).ok()?,
-                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-            )
-        {
+        if !self.active {
             return None;
         }
-        let dict_len =
-            dictionary.sparse_dict_len(self.rows_hint, self.window_rows, self.initial_rows_left)?;
-        u32::try_from(dict_len).ok()
+        self.sparse_hint
+            .dict_len_for_header(header, dictionary, supports_sparse_dict)
     }
 
-    /// Charges loaded data pages reached by `end_at` at most once per active
-    /// selective batch.
     fn charge_pages(&mut self, pages: &PageQueue, end_at: u64) -> u64 {
         let mut page_bytes = 0u64;
         for p in pages.iter() {
@@ -685,7 +635,7 @@ impl SelectedWindow {
         let level_bytes = (levels as u64)
             .saturating_mul(1 + u64::from(shape.max_def > 0))
             .saturating_add((rows as u64).saturating_mul(8));
-        let retained_add = if self.compact_views {
+        let retained_add = if self.compact_views() {
             level_bytes.saturating_add(val_bytes)
         } else {
             level_bytes
@@ -694,70 +644,31 @@ impl SelectedWindow {
         };
         self.retained_bytes = self.retained_bytes.saturating_add(retained_add);
     }
-
-    #[inline]
-    fn record_flat_rows(&mut self, rows: usize, valid: usize) {
-        self.len += rows;
-        self.at_max += valid;
-        self.rows += rows;
-    }
-
-    #[inline]
-    fn add_flat_retained(&mut self, rows: usize, row_bits: u64) {
-        let add = (rows as u64).saturating_mul(row_bits).div_ceil(8);
-        self.retained_bytes = self.retained_bytes.saturating_add(add);
-    }
 }
 
-/// Reusable scratch buffers for masked page-slice value decoding.
-struct MaskedScratch {
-    /// Packed value-selection bitmap (`1` = decode, `0` = skip) projected from
-    /// row or level selection masks.
-    value_mask_words: Vec<u64>,
-    /// Packed validity bitmap for surviving output slots when `max_def > slot_def`.
-    slot_val_bits: BitBufferBuilder,
-    /// Scratch buffer for dictionary index decoding during masked decoding.
-    keys: Vec<u32>,
-}
-
-impl MaskedScratch {
-    fn new() -> Self {
-        Self {
-            value_mask_words: Vec::new(),
-            slot_val_bits: BitBufferBuilder::new(0),
-            keys: Vec::new(),
-        }
-    }
-}
-
-/// Mutable output and dictionary state borrowed together as a [`ValuesSink`].
-struct LeafSinkState {
-    pages: Pages,
+/// Mutable output and dictionary state borrowed together as a [`SlotValuesSink`].
+struct RepeatedSinkState {
+    stream: PageHeaderStream,
     family: Box<dyn DynValueDecoder>,
-    dictionary: Dictionary,
-    /// Surviving dictionary keys and validity accumulated across sparse
-    /// `DictKeys` pages in the current batch.
     selected_dict: PendingSparseDict,
-    /// Reused validity builder for the slots currently being decoded.
-    scratch: BitBufferBuilder,
+    scratch: BitBuilder,
     batch: Batch,
 }
 
-impl LeafSinkState {
+impl RepeatedSinkState {
     #[inline]
     fn as_sink(
         &mut self,
         prefer_cached: bool,
         buf_mode: BufMode,
         retain_cursor: bool,
-    ) -> ValuesSink<'_> {
-        ValuesSink {
+    ) -> SlotValuesSink<'_> {
+        SlotValuesSink {
             family: self.family.as_mut(),
-            pages: &mut self.pages,
-            dictionary: &mut self.dictionary,
+            stream: &mut self.stream,
             batch: &mut self.batch,
             scratch: &mut self.scratch,
-            selected_dict: &mut self.selected_dict,
+            pending_dict: &mut self.selected_dict,
             prefer_cached,
             buf_mode,
             retain_cursor,
@@ -766,10 +677,10 @@ impl LeafSinkState {
 
     #[inline]
     fn flush_dict(&mut self, prefer_cached: bool, retain_cursor: bool) -> Result<()> {
-        self.selected_dict.flush(
+        flush_pending_dict(
+            &mut self.selected_dict,
             self.family.as_mut(),
-            &mut self.pages,
-            &mut self.dictionary,
+            &mut self.stream,
             &mut self.batch,
             prefer_cached,
             retain_cursor,
@@ -777,403 +688,42 @@ impl LeafSinkState {
     }
 }
 
-fn open_leaf_page(
-    stream: &mut PageStream<'_>,
+fn open_repeated_page(
+    stream: &mut PageHeaderStream,
     family: &mut dyn DynValueDecoder,
     shape: &LeafShape,
     selected: &SelectedWindow,
     header: &DataHeader,
-    (first, id): (u64, u64),
+    pos: (u64, u64),
 ) -> Result<LeafPage> {
     let sparse_dict_len =
-        selected.sparse_dict_len(header, stream.dictionary, family.supports_sparse_dict());
-    load_leaf_page(
+        selected.sparse_dict_len(header, &stream.dictionary, family.supports_sparse_dict());
+    load_repeated_page(
         stream,
         family,
-        &PageLoadParams {
-            header,
-            max_def: shape.max_def,
-            max_rep: shape.max_rep(),
-            sparse_dict_len,
-            first,
-            id,
-        },
+        header,
+        (shape.max_rep(), shape.max_def),
+        sparse_dict_len,
+        pos,
     )
 }
 
-enum CursorCtx<'a> {
-    Flat(FlatCtx<'a>),
-    Repeated(RepeatedCtx<'a>),
-}
-
-struct FlatCtx<'a> {
-    pages: &'a mut PageQueue,
-    sink: &'a mut LeafSinkState,
-    shape: &'a LeafShape,
-    selected: &'a mut SelectedWindow,
-    scratch: &'a mut MaskedScratch,
-    last: &'a mut LastLevels,
-    rows_left: &'a mut u64,
-    decoded: &'a mut u64,
-    flat: &'a mut FlatCursor,
-}
-
-impl FlatCtx<'_> {
-    fn page_levels(&mut self) -> Result<Option<usize>> {
-        let Self {
-            pages,
-            sink,
-            shape,
-            selected,
-            flat,
-            ..
-        } = self;
-        loop {
-            match pages.front().map(|p| p.levels_left) {
-                Some(0) => {
-                    pages.pop_front();
-                }
-                Some(avail) => return Ok(Some(avail)),
-                None => {
-                    let family = sink.family.as_mut();
-                    let mut stream = PageStream {
-                        pages: &mut sink.pages,
-                        dictionary: &mut sink.dictionary,
-                    };
-                    let Some(header) = pages.next_non_empty_header(&mut stream, flat.cursor_row)?
-                    else {
-                        return Ok(None);
-                    };
-                    let id = pages.peek_next_id();
-                    let page =
-                        open_leaf_page(&mut stream, family, shape, selected, &header, (0, id))?;
-                    pages.push_loaded(page);
-                }
-            }
-        }
-    }
-
-    fn take_selected_from_front(&mut self, take: usize) -> Result<()> {
-        let Self {
-            pages,
-            selected,
-            shape,
-            sink,
-            ..
-        } = self;
-        let page = pages.front_mut().expect("front page present");
-        let mut values_sink = sink.as_sink(!selected.compact_views, selected.buf_mode, true);
-        let valid = take_flat_from_front(
-            page,
-            take,
-            shape,
-            &mut selected.all_max,
-            selected.len,
-            &mut selected.def,
-            &mut values_sink,
-        )?;
-        selected.record_flat_rows(take, valid);
-        Ok(())
-    }
-
-    #[inline]
-    fn skip_in_front(&mut self, count: usize) -> Result<()> {
-        let page = self.pages.front_mut().expect("front page present");
-        if count < page.levels_left {
-            let decoders = page.pinned.get_mut();
-            let values = match self.shape.max_def {
-                0 => count,
-                _ => decoders.def.count_max(count)?,
-            };
-            if values > 0 {
-                skip_leaf_values(self.sink.family.as_mut(), &mut decoders.values, values)?;
-            }
-        }
-        page.levels_left -= count;
-        Ok(())
-    }
-
-    fn take_selected(&mut self, n: usize) -> Result<usize> {
-        let n = left(*self.rows_left, n);
-        let mut rows = 0usize;
-        while rows < n {
-            let Some(avail) = self.page_levels()? else {
-                break;
-            };
-            let take = (n - rows).min(avail);
-            self.take_selected_from_front(take)?;
-            rows += take;
-            self.flat.cursor_row += take as u64;
-        }
-        self.selected.add_flat_retained(rows, self.flat.row_bits);
-        *self.rows_left -= rows as u64;
-        *self.decoded += rows as u64;
-        Ok(rows)
-    }
-
-    /// Processes `mask` one page at a time, skipping whole unselected pages
-    /// without decompression and projecting mixed pages into a packed
-    /// [`ValueMask`] for `DynValueDecoder::decode_masked`.
-    fn take_selected_mask(&mut self, mask: MaskSlice<'_>) -> Result<usize> {
-        let n = left(*self.rows_left, mask.len());
-        if n == 0 {
-            return Ok(0);
-        }
-        let max_def = self.shape.max_def;
-        let buf_mode = self.selected.buf_mode;
-        let prefer_cached = !self.selected.compact_views;
-        let base_row = self.flat.cursor_row;
-        let mut row = 0usize;
-        let mut taken_rows = 0usize;
-        while row < n {
-            let front = {
-                let Self {
-                    pages,
-                    sink,
-                    shape,
-                    selected,
-                    flat,
-                    ..
-                } = self;
-                let family = sink.family.as_mut();
-                let mut stream = PageStream {
-                    pages: &mut sink.pages,
-                    dictionary: &mut sink.dictionary,
-                };
-                pages.ensure_front_page_or_gap(
-                    &mut stream,
-                    (base_row, n),
-                    &mut row,
-                    CursorProgress::Flat(&mut flat.cursor_row),
-                    |header, at, rem| {
-                        (header.rows <= rem && !mask.any_in(at, header.rows)).then_some(header.rows)
-                    },
-                    |stream, header, pos| {
-                        open_leaf_page(stream, family, shape, selected, header, pos)
-                    },
-                )?
-            };
-            match front {
-                FrontPage::Ready => {}
-                FrontPage::Eof | FrontPage::ReachedTarget => break,
-            }
-            let span = self
-                .pages
-                .front()
-                .expect("front page present")
-                .levels_left
-                .min(n - row);
-            let sub = mask.subslice(row, span);
-            let Some(bounds) = sub.selected_bounds() else {
-                self.skip_in_front(span)?;
-                row += span;
-                self.flat.cursor_row += span as u64;
-                continue;
-            };
-            if bounds.start > 0 {
-                self.skip_in_front(bounds.start)?;
-            }
-            let active_len = bounds.len();
-            let active_sub = sub.subslice(bounds.start, active_len);
-            let sel_rows = active_sub.selected();
-            if sel_rows == active_len {
-                self.take_selected_from_front(active_len)?;
-            } else if max_def == 0 {
-                let Self {
-                    pages,
-                    selected,
-                    shape,
-                    sink,
-                    scratch,
-                    ..
-                } = self;
-                let page = pages.front_mut().expect("front page present");
-                let mut values_sink = sink.as_sink(prefer_cached, buf_mode, true);
-                decode_masked_page_slice(page, active_sub, None, shape, scratch, &mut values_sink)?;
-                selected.record_flat_rows(sel_rows, sel_rows);
-                page.levels_left -= active_len;
-            } else if sel_rows >= count_mask_runs(&active_sub).saturating_mul(16) {
-                // Clustered runs (>= 16 rows/run): skipping dead gaps with
-                // `def.count_max` avoids unpacking `def` across unselected rows.
-                let mut page_pos = 0usize;
-                for run in active_sub.runs_in(0, active_len) {
-                    if run.start > page_pos {
-                        self.skip_in_front(run.start - page_pos)?;
-                    }
-                    self.take_selected_from_front(run.end - run.start)?;
-                    page_pos = run.end;
-                }
-                if page_pos < active_len {
-                    self.skip_in_front(active_len - page_pos)?;
-                }
-            } else {
-                let Self {
-                    pages,
-                    flat,
-                    selected,
-                    shape,
-                    sink,
-                    scratch,
-                    ..
-                } = self;
-                let page = pages.front_mut().expect("front page present");
-                let k = if selected.all_max {
-                    page.pinned.get_mut().def.skip_max_runs(active_len)?
-                } else {
-                    0
-                };
-                let mut values_sink = sink.as_sink(prefer_cached, buf_mode, true);
-                let sel_vals = if k == active_len {
-                    decode_masked_page_slice(
-                        page,
-                        active_sub,
-                        None,
-                        shape,
-                        scratch,
-                        &mut values_sink,
-                    )?
-                } else {
-                    flat.def.clear();
-                    if k > 0 {
-                        flat.def.resize(k, max_def);
-                    }
-                    page.pinned
-                        .get_mut()
-                        .def
-                        .decode(active_len - k, &mut flat.def)?;
-                    let def_slice = &flat.def[..active_len];
-                    let sel_vals = decode_masked_page_slice(
-                        page,
-                        active_sub,
-                        Some(def_slice),
-                        shape,
-                        scratch,
-                        &mut values_sink,
-                    )?;
-                    if selected.all_max && sel_vals < sel_rows {
-                        selected.def.resize(selected.len, max_def);
-                        selected.all_max = false;
-                    }
-                    if !selected.all_max {
-                        copy_selected_bytes(def_slice, &active_sub, &mut selected.def);
-                    }
-                    sel_vals
-                };
-                selected.record_flat_rows(sel_rows, sel_vals);
-                page.levels_left -= active_len;
-            }
-            if bounds.end < span {
-                self.skip_in_front(span - bounds.end)?;
-            }
-            taken_rows += sel_rows;
-            row += span;
-            self.flat.cursor_row += span as u64;
-        }
-        self.selected
-            .add_flat_retained(taken_rows, self.flat.row_bits);
-        *self.rows_left -= row as u64;
-        *self.decoded += taken_rows as u64;
-        Ok(row)
-    }
-
-    fn read(&mut self, n: usize) -> Result<(usize, usize)> {
-        let n = left(*self.rows_left, n);
-        let max_def = self.shape.max_def;
-        self.flat.prepare_def(self.last);
-        let (mut rows, mut at_max) = (0, 0);
-        let mut all_max = max_def > 0;
-        while rows < n {
-            let Some(avail) = self.page_levels()? else {
-                break;
-            };
-            let take = (n - rows).min(avail);
-            let Self {
-                pages,
-                flat,
-                shape,
-                sink,
-                ..
-            } = self;
-            let Some(page) = pages.front_mut() else {
-                break;
-            };
-            let mut values_sink = sink.as_sink(true, BufMode::Auto, false);
-            at_max += take_flat_from_front(
-                page,
-                take,
-                shape,
-                &mut all_max,
-                rows,
-                &mut flat.def,
-                &mut values_sink,
-            )?;
-            rows += take;
-            flat.cursor_row += take as u64;
-        }
-        self.last.range = 0..self.flat.def.len();
-        *self.rows_left -= rows as u64;
-        *self.decoded += rows as u64;
-        Ok((rows, at_max))
-    }
-
-    fn skip(&mut self, n: usize) -> Result<usize> {
-        let n = left(*self.rows_left, n);
-        let base_row = self.flat.cursor_row;
-        let mut rows = 0;
-        while rows < n {
-            let front = {
-                let Self {
-                    pages,
-                    sink,
-                    shape,
-                    selected,
-                    flat,
-                    ..
-                } = self;
-                let family = sink.family.as_mut();
-                let mut stream = PageStream {
-                    pages: &mut sink.pages,
-                    dictionary: &mut sink.dictionary,
-                };
-                pages.ensure_front_page_or_gap(
-                    &mut stream,
-                    (base_row, n),
-                    &mut rows,
-                    CursorProgress::Flat(&mut flat.cursor_row),
-                    |header, _, rem| (header.rows <= rem).then_some(header.rows),
-                    |stream, header, pos| {
-                        open_leaf_page(stream, family, shape, selected, header, pos)
-                    },
-                )?
-            };
-            match front {
-                FrontPage::Ready => {}
-                FrontPage::Eof | FrontPage::ReachedTarget => break,
-            }
-            let take = (n - rows).min(self.pages.front().expect("front page present").levels_left);
-            self.skip_in_front(take)?;
-            rows += take;
-            self.flat.cursor_row += take as u64;
-        }
-        *self.rows_left -= rows as u64;
-        Ok(rows)
-    }
-}
-
-struct RepeatedCtx<'a> {
-    pages: &'a mut PageQueue,
-    sink: &'a mut LeafSinkState,
-    shape: &'a LeafShape,
-    selected: &'a mut SelectedWindow,
-    scratch: &'a mut MaskedScratch,
-    last: &'a mut LastLevels,
+/// Lookahead reader for a repeated (`max_rep > 0`) nested leaf column chunk.
+pub(crate) struct RepeatedLeaf {
+    sink: RepeatedSinkState,
+    shape: LeafShape,
+    pages: PageQueue,
+    rep: RepeatedCursor,
+    selected: SelectedWindow,
+    scratch: MaskedScratch,
+    last: LastLevels,
     num_rows: u64,
-    rows_left: &'a mut u64,
-    decoded: &'a mut u64,
-    rep: &'a mut RepeatedCursor,
+    rows_left: u64,
+    #[cfg(test)]
+    decoded: u64,
 }
 
-impl RepeatedCtx<'_> {
+impl RepeatedLeaf {
     /// Decodes the next block of at most `block_cap` levels from the back page,
     /// or loads the next non-empty page if none remain; returns `false` at EOF.
     fn decode_block(&mut self, block_cap: usize) -> Result<bool> {
@@ -1182,23 +732,17 @@ impl RepeatedCtx<'_> {
             sink,
             shape,
             selected,
-            decoded,
             rep,
             ..
         } = self;
-        let Some(page) = pages.back_mut().filter(|p| p.levels_left > 0) else {
-            let family = sink.family.as_mut();
-            let mut stream = PageStream {
-                pages: &mut sink.pages,
-                dictionary: &mut sink.dictionary,
-            };
-            let Some(header) = pages.next_non_empty_header(&mut stream, rep.rows_begun)? else {
+        let Some(page) = pages.back_mut().filter(|p| p.levels_left() > 0) else {
+            let Some(header) = sink.stream.next_non_empty(rep.rows_begun, true)? else {
                 return Ok(false);
             };
             let id = pages.peek_next_id();
-            let mut page = open_leaf_page(
-                &mut stream,
-                family,
+            let mut page = open_repeated_page(
+                &mut sink.stream,
+                sink.family.as_mut(),
                 shape,
                 selected,
                 &header,
@@ -1208,11 +752,11 @@ impl RepeatedCtx<'_> {
             pages.push_loaded(page);
             return Ok(true);
         };
-        let k = page.levels_left.min(block_cap);
+        let k = page.levels_left().min(block_cap);
         let at = rep.ahead.rep.len();
-        let decoders = page.pinned.get_mut();
-        decoders.rep.decode(k, &mut rep.ahead.rep)?;
-        decoders.def.decode(k, &mut rep.ahead.def)?;
+        let (rep_dec, def_dec) = page.slot.rep_def_mut();
+        rep_dec.decode(k, &mut rep.ahead.rep)?;
+        def_dec.decode(k, &mut rep.ahead.def)?;
         let rep_slice = rep.ahead.rep.get(at..).unwrap_or_default();
         let def_slice = rep.ahead.def.get(at..).unwrap_or_default();
         if rep.fresh
@@ -1223,10 +767,13 @@ impl RepeatedCtx<'_> {
         rep.fresh = false;
         check_nesting_bounded(def_slice, rep_slice, &shape.list_defs, rep.prev_def)?;
         rep.prev_def = def_slice.last().copied().unwrap_or(rep.prev_def);
-        page.levels_left -= k;
+        page.slot.advance(k);
         page.buffered += k;
         rep.stream += k as u64;
-        **decoded += k as u64;
+        #[cfg(test)]
+        {
+            self.decoded += k as u64;
+        }
         Ok(true)
     }
 
@@ -1241,16 +788,16 @@ impl RepeatedCtx<'_> {
         compact: bool,
         initial_block: usize,
     ) -> Result<bool> {
-        let rows = left(*self.rows_left, rows);
+        let rows = left(self.rows_left, rows);
         if compact {
-            self.rep.compact(self.last);
+            self.rep.compact(&mut self.last);
         }
         let mut block_cap = initial_block.clamp(1, SCAN_BLOCK);
         loop {
             if self.rep.ahead.ready() >= rows || self.rep.ahead.ended {
                 return Ok(true);
             }
-            let Some((stop_hard, stop_soft)) = self.rep.stops(self.pages, self.selected, limit)
+            let Some((stop_hard, stop_soft)) = self.rep.stops(&self.pages, &self.selected, limit)
             else {
                 return Ok(false);
             };
@@ -1267,7 +814,7 @@ impl RepeatedCtx<'_> {
                 }
             }
             if !self.decode_block(block_cap)? {
-                if self.sink.pages.is_sparse() {
+                if self.sink.stream.is_sparse() {
                     self.rep.ahead.close_open_row();
                     return Ok(true);
                 }
@@ -1298,18 +845,19 @@ impl RepeatedCtx<'_> {
             at_max += match read {
                 true => {
                     let mut values_sink = sink.as_sink(prefer_cached, buf_mode, true);
-                    take_values(page, take, def, shape, &mut values_sink)?
+                    take_slot_values(
+                        &mut page.slot,
+                        page.buffered,
+                        take,
+                        def,
+                        (shape.max_def, shape.slot_def()),
+                        &mut values_sink,
+                    )?
                 }
                 false => {
-                    if take < page.buffered || page.levels_left > 0 {
+                    if take < page.buffered || page.levels_left() > 0 {
                         let values = count_eq(def, shape.max_def);
-                        if values > 0 {
-                            skip_leaf_values(
-                                sink.family.as_mut(),
-                                &mut page.pinned.get_mut().values,
-                                values,
-                            )?;
-                        }
+                        skip_slot_values(sink.family.as_mut(), &mut page.slot, values)?;
                         values
                     } else {
                         0
@@ -1338,12 +886,12 @@ impl RepeatedCtx<'_> {
         a.head += levels;
         a.ends_head += rows;
         (a.base_bits, a.base_soft) = (end.bits, end.soft);
-        *self.rows_left -= rows as u64;
+        self.rows_left -= rows as u64;
         Ok((levels, at_max))
     }
 
-    fn read(&mut self, n: usize) -> Result<(usize, usize, usize)> {
-        let n = left(*self.rows_left, n);
+    fn read_rows(&mut self, n: usize) -> Result<(usize, usize, usize)> {
+        let n = left(self.rows_left, n);
         self.extend_ahead(n, Limit::NONE, true)?;
         let rows = n.min(self.rep.ahead.ready());
         let (levels, at_max) = self.take_rows(rows, true)?;
@@ -1364,7 +912,7 @@ impl RepeatedCtx<'_> {
         let a = &mut self.rep.ahead;
         a.ends_head += rows;
         (a.base_bits, a.base_soft) = (end.bits, end.soft);
-        *self.rows_left -= rows as u64;
+        self.rows_left -= rows as u64;
         Ok(rows)
     }
 
@@ -1373,7 +921,7 @@ impl RepeatedCtx<'_> {
     /// `DynValueDecoder::decode_masked` while skipping unselected gaps via
     /// [`Self::skip_stream`] and enforcing `max_row_bytes` on every surviving row.
     fn take_selected_mask(&mut self, mask: MaskSlice<'_>, max_row_bytes: u64) -> Result<usize> {
-        let n = left(*self.rows_left, mask.len());
+        let n = left(self.rows_left, mask.len());
         if n == 0 {
             return Ok(0);
         }
@@ -1383,7 +931,7 @@ impl RepeatedCtx<'_> {
         a.ends_head = 0;
         a.scanned = a.head;
         a.open = false;
-        self.rep.rows_begun = self.num_rows - *self.rows_left;
+        self.rep.rows_begun = self.num_rows - self.rows_left;
 
         let safe_levels = if max_row_bytes == u64::MAX {
             usize::MAX
@@ -1420,13 +968,13 @@ impl RepeatedCtx<'_> {
                 // directly without unpacking levels into `ahead`.
                 if !mask.bit(row) {
                     let gap = mask.leading_zeros_from(row).min(n - row);
-                    if self.sink.pages.is_sparse() || gap >= 16 {
+                    if self.sink.stream.is_sparse() || gap >= 16 {
                         if self.rep.ahead.ended {
                             break 'outer;
                         }
                         let (starts, at_start) = self.skip_stream(gap)?;
                         self.rep.rows_begun += starts as u64;
-                        if !self.sink.pages.is_sparse() {
+                        if !self.sink.stream.is_sparse() {
                             self.rep.ahead.ended = !at_start;
                         }
                         self.rep.ahead.offset = self.rep.stream;
@@ -1454,7 +1002,7 @@ impl RepeatedCtx<'_> {
                 };
                 while cur == self.rep.ahead.rep.len() {
                     if !self.decode_block(block_cap)? {
-                        if !self.sink.pages.is_sparse() {
+                        if !self.sink.stream.is_sparse() {
                             self.rep.ahead.ended = true;
                         }
                         break 'outer;
@@ -1589,7 +1137,7 @@ impl RepeatedCtx<'_> {
                     self.rep.ahead.offset = self.rep.stream;
                     row += 1;
                     if !at_start {
-                        if !self.sink.pages.is_sparse() {
+                        if !self.sink.stream.is_sparse() {
                             self.rep.ahead.ended = true;
                         }
                         break 'outer;
@@ -1654,7 +1202,7 @@ impl RepeatedCtx<'_> {
                 let mut got_more = false;
                 while self.rep.ahead.rep.len() == prev_len {
                     if !self.decode_block(cont_cap)? {
-                        if !self.sink.pages.is_sparse() {
+                        if !self.sink.stream.is_sparse() {
                             self.rep.ahead.ended = true;
                         }
                         break;
@@ -1679,8 +1227,8 @@ impl RepeatedCtx<'_> {
         }
 
         walk.flush(self, cur)?;
-        *self.rows_left -= row as u64;
-        self.rep.rows_begun = self.num_rows - *self.rows_left;
+        self.rows_left -= row as u64;
+        self.rep.rows_begun = self.num_rows - self.rows_left;
         let new_head_at = self.rep.ahead.head_at();
         let future_pages = self.pages.future_held_bits(new_head_at);
         let a = &mut self.rep.ahead;
@@ -1712,20 +1260,12 @@ impl RepeatedCtx<'_> {
                     ..
                 } = self;
                 let family = sink.family.as_mut();
-                let mut stream = PageStream {
-                    pages: &mut sink.pages,
-                    dictionary: &mut sink.dictionary,
-                };
                 pages.ensure_front_page_or_gap(
-                    &mut stream,
+                    &mut sink.stream,
                     (base_row, rows),
                     &mut starts,
-                    CursorProgress::Repeated {
-                        stream: &mut rep.stream,
-                        fresh: &mut rep.fresh,
-                        num_rows: *num_rows,
-                    },
-                    |header, _, rem| {
+                    (&mut rep.stream, &mut rep.fresh, *num_rows),
+                    |header, rem| {
                         // Prefer authoritative Data Page v2 `num_rows`; Data
                         // Page v1 falls back to validated `OffsetIndex` counts.
                         let page_rows = match header.kind {
@@ -1737,7 +1277,7 @@ impl RepeatedCtx<'_> {
                         page_rows.filter(|&pr| pr <= rem)
                     },
                     |stream, header, pos| {
-                        open_leaf_page(stream, family, shape, selected, header, pos)
+                        open_repeated_page(stream, family, shape, selected, header, pos)
                     },
                 )?
             };
@@ -1745,7 +1285,7 @@ impl RepeatedCtx<'_> {
                 FrontPage::Ready => {}
                 FrontPage::Eof => {
                     let at_start =
-                        self.sink.pages.is_sparse() && base_row + (starts as u64) < self.num_rows;
+                        self.sink.stream.is_sparse() && base_row + (starts as u64) < self.num_rows;
                     return Ok((starts, at_start));
                 }
                 FrontPage::ReachedTarget => {
@@ -1758,28 +1298,29 @@ impl RepeatedCtx<'_> {
             let Some(page) = self.pages.front_mut() else {
                 return Ok((starts, false));
             };
-            let decoders = page.pinned.get_mut();
+            let levels_left = page.levels_left();
+            let (rep_dec, def_dec) = page.slot.rep_def_mut();
             if fresh {
                 let mut first = Vec::new();
-                decoders.rep.clone().decode(1, &mut first)?;
+                rep_dec.clone().decode(1, &mut first)?;
                 if let Some(&r) = first.first().filter(|&&r| r != 0) {
                     return Err(not_a_row_start(r));
                 }
             }
             debug_assert_eq!(page.buffered, 0);
-            let skip = decoders.rep.skip_rows(rows - starts, page.levels_left)?;
+            let skip = rep_dec.skip_rows(rows - starts, levels_left)?;
+            let values_to_skip = if skip.levels < levels_left {
+                def_dec.count_max(skip.levels)?
+            } else {
+                0
+            };
+            page.slot.advance(skip.levels);
             starts += skip.rows;
-            page.levels_left -= skip.levels;
             self.rep.stream += skip.levels as u64;
-            if page.levels_left > 0 {
-                let values = decoders.def.count_max(skip.levels)?;
-                if values > 0 {
-                    skip_leaf_values(self.sink.family.as_mut(), &mut decoders.values, values)?;
-                }
-            }
+            skip_slot_values(self.sink.family.as_mut(), &mut page.slot, values_to_skip)?;
             if skip.at_row_start
                 || (page.row_bounded
-                    && page.levels_left == 0
+                    && page.levels_left() == 0
                     && starts == rows
                     && self.rep.rows_begun + (starts as u64) < self.num_rows)
             {
@@ -1792,7 +1333,7 @@ impl RepeatedCtx<'_> {
     }
 
     fn skip(&mut self, n: usize) -> Result<usize> {
-        let n = left(*self.rows_left, n);
+        let n = left(self.rows_left, n);
         if n == 0 {
             return Ok(0);
         }
@@ -1801,7 +1342,7 @@ impl RepeatedCtx<'_> {
             || (self.rep.ahead.ends_head >= self.rep.ahead.ends.len() / 2
                 && self.rep.ahead.ends.len() >= 256)
         {
-            self.rep.compact(self.last);
+            self.rep.compact(&mut self.last);
         }
         let mut fast_passed = None;
         if self.rep.ahead.scanned < self.rep.ahead.rep.len() && self.rep.ahead.ready() < n {
@@ -1859,12 +1400,12 @@ impl RepeatedCtx<'_> {
             return Err(too_many_rows(self.num_rows));
         }
         let passed = passed.min(n);
-        *self.rows_left -= passed as u64;
+        self.rows_left -= passed as u64;
         Ok(passed)
     }
 }
 
-impl LevelWalkSink for RepeatedCtx<'_> {
+impl LevelWalkSink for RepeatedLeaf {
     fn flush_block(&mut self, block: LevelBlock, bits: &mut [u64; SCAN_BLOCK / 64]) -> Result<()> {
         if block.end <= block.start {
             return Ok(());
@@ -1885,10 +1426,10 @@ impl LevelWalkSink for RepeatedCtx<'_> {
         }
 
         let end_at = self.rep.ahead.offset + block.end as u64;
-        let page_bytes = self.selected.charge_pages(self.pages, end_at);
+        let page_bytes = self.selected.charge_pages(&self.pages, end_at);
         let max_def = self.shape.max_def;
         let buf_mode = self.selected.buf_mode;
-        let prefer_cached = !self.selected.compact_views;
+        let prefer_cached = !self.selected.compact_views();
         let level_mask = MaskSlice::from_words(&bits[..used_words], levels);
 
         pack_levels(
@@ -1910,7 +1451,7 @@ impl LevelWalkSink for RepeatedCtx<'_> {
             ..
         } = self;
         pages.for_each_buffered_slice(block.start, block.end, |page, at, take| {
-            let is_page_tail = take == page.buffered && page.levels_left == 0;
+            let is_page_tail = take == page.buffered && page.levels_left() == 0;
             let rel_start = at - block.start;
             let extent = PageExtent::classify(
                 SelectionView::from_mask_slice(level_mask),
@@ -1930,18 +1471,19 @@ impl LevelWalkSink for RepeatedCtx<'_> {
                         } else {
                             count_eq(def_slice, max_def)
                         };
-                        if values > 0 {
-                            skip_leaf_values(
-                                sink.family.as_mut(),
-                                &mut page.pinned.get_mut().values,
-                                values,
-                            )?;
-                        }
+                        skip_slot_values(sink.family.as_mut(), &mut page.slot, values)?;
                     }
                 }
                 ExtentMask::Full => {
                     let mut values_sink = sink.as_sink(prefer_cached, buf_mode, true);
-                    at_max += take_values(page, take, def_slice, shape, &mut values_sink)?;
+                    at_max += take_slot_values(
+                        &mut page.slot,
+                        page.buffered,
+                        take,
+                        def_slice,
+                        (shape.max_def, shape.slot_def()),
+                        &mut values_sink,
+                    )?;
                 }
                 ExtentMask::Masked {
                     active: active_lmask,
@@ -1955,11 +1497,12 @@ impl LevelWalkSink for RepeatedCtx<'_> {
                     };
                     let def = (max_def > 0).then_some(active_def);
                     let mut values_sink = sink.as_sink(prefer_cached, buf_mode, true);
-                    at_max += decode_masked_page_slice(
-                        page,
+                    at_max += decode_masked_slot_slice(
+                        &mut page.slot,
+                        page.buffered,
                         active_lmask,
                         def,
-                        shape,
+                        (shape.max_def, shape.slot_def()),
                         scratch,
                         &mut values_sink,
                     )?;
@@ -1976,7 +1519,7 @@ impl LevelWalkSink for RepeatedCtx<'_> {
             (block.sel_levels, at_max, block.sel_rows),
             page_bytes,
             self.rep.value_bits,
-            self.shape,
+            &self.shape,
         );
         self.rep.ahead.head = block.end;
         Ok(())
@@ -1990,7 +1533,7 @@ impl LevelWalkSink for RepeatedCtx<'_> {
         debug_assert_eq!(self.rep.ahead.head, start);
         if selected {
             let end_at = self.rep.ahead.offset + end as u64;
-            let page_bytes = self.selected.charge_pages(self.pages, end_at);
+            let page_bytes = self.selected.charge_pages(&self.pages, end_at);
             let at_max = self.consume(levels, true, self.selected.buf_mode)?;
             self.selected
                 .rep
@@ -2004,7 +1547,7 @@ impl LevelWalkSink for RepeatedCtx<'_> {
                 (levels, at_max, rows),
                 page_bytes,
                 self.rep.value_bits,
-                self.shape,
+                &self.shape,
             );
         } else {
             self.consume(levels, false, BufMode::Auto)?;
@@ -2014,19 +1557,12 @@ impl LevelWalkSink for RepeatedCtx<'_> {
     }
 }
 
-/// Reader of a leaf column chunk of a nested field driven by a
-/// [`DynValueDecoder`].
-pub(crate) struct NestedLeaf {
-    sink: LeafSinkState,
-    shape: LeafShape,
-    pages: PageQueue,
-    cursor: LeafCursor,
-    selected: SelectedWindow,
-    scratch: MaskedScratch,
-    last: LastLevels,
-    num_rows: u64,
-    rows_left: u64,
-    decoded: u64,
+/// Reader of a leaf column chunk of a nested field: delegates non-repeated
+/// leaves (`max_rep == 0`) to the shared [`RowAlignedLeaf<RawLevels>`] cursor
+/// and keeps repeated leaves (`max_rep > 0`) in [`RepeatedLeaf`].
+pub(crate) enum NestedLeaf {
+    Flat(Box<RowAlignedLeaf<RawLevels>>),
+    Repeated(Box<RepeatedLeaf>),
 }
 
 impl NestedLeaf {
@@ -2037,7 +1573,7 @@ impl NestedLeaf {
         family: Box<dyn DynValueDecoder>,
     ) -> Self {
         let value_bits = shape.cost.value.min(MAX_LEVEL_BITS);
-        let cursor = if shape.list_defs.is_empty() {
+        if shape.list_defs.is_empty() {
             let base = shape.cost.base.min(MAX_LEVEL_BITS);
             let by_rep0 = shape
                 .cost
@@ -2061,20 +1597,34 @@ impl NestedLeaf {
                 })
                 .max()
                 .unwrap_or(base);
-            LeafCursor::Flat(FlatCursor {
+            return Self::Flat(Box::new(RowAlignedLeaf::new_raw(
+                pages,
+                rows,
+                shape.max_def,
+                shape.slot_def(),
+                shape.nullable,
                 row_bits,
-                cursor_row: 0,
-                def: Vec::new(),
-            })
-        } else {
-            let tables = shape.tables.clone().unwrap_or_else(|| {
-                Arc::new(CostTables::new(
-                    shape.max_def,
-                    &shape.list_defs,
-                    &shape.cost,
-                ))
-            });
-            LeafCursor::Repeated(Box::new(RepeatedCursor {
+                family,
+            )));
+        }
+        let tables = shape.tables.clone().unwrap_or_else(|| {
+            Arc::new(CostTables::new(
+                shape.max_def,
+                &shape.list_defs,
+                &shape.cost,
+            ))
+        });
+        Self::Repeated(Box::new(RepeatedLeaf {
+            sink: RepeatedSinkState {
+                stream: PageHeaderStream::new(pages),
+                family,
+                selected_dict: PendingSparseDict::default(),
+                scratch: BitBuilder::new(0),
+                batch: Batch::default(),
+            },
+            shape,
+            pages: PageQueue::new(),
+            rep: RepeatedCursor {
                 tables,
                 value_bits,
                 ahead: Ahead::default(),
@@ -2082,114 +1632,50 @@ impl NestedLeaf {
                 stream: 0,
                 fresh: true,
                 prev_def: 0,
-            }))
-        };
-        Self {
-            sink: LeafSinkState {
-                pages,
-                family,
-                dictionary: Dictionary::new(),
-                selected_dict: PendingSparseDict::default(),
-                scratch: BitBufferBuilder::new(0),
-                batch: Batch::default(),
             },
-            shape,
-            pages: PageQueue::new(),
-            cursor,
             selected: SelectedWindow::new(rows),
             scratch: MaskedScratch::new(),
             last: LastLevels::default(),
             num_rows: rows,
             rows_left: rows,
+            #[cfg(test)]
             decoded: 0,
-        }
+        }))
     }
 
-    #[inline(always)]
-    fn cursor_mut(&mut self) -> CursorCtx<'_> {
-        let Self {
-            sink,
-            shape,
-            pages,
-            cursor,
-            selected,
-            scratch,
-            last,
-            num_rows,
-            rows_left,
-            decoded,
-        } = self;
-        match cursor {
-            LeafCursor::Flat(flat) => CursorCtx::Flat(FlatCtx {
-                pages,
-                sink,
-                shape,
-                selected,
-                scratch,
-                last,
-                rows_left,
-                decoded,
-                flat,
-            }),
-            LeafCursor::Repeated(rep) => CursorCtx::Repeated(RepeatedCtx {
-                pages,
-                sink,
-                shape,
-                selected,
-                scratch,
-                last,
-                num_rows: *num_rows,
-                rows_left,
-                decoded,
-                rep,
-            }),
-        }
-    }
-
-    /// Decodes levels ahead until the next `rows` rows (at most those left)
-    /// are whole in the buffer or the chunk ends (`true`), or until the bytes
-    /// held ([`Self::held`]) exceed `limit` (`false`). A non-repeated leaf
-    /// holds every row immediately.
     #[cfg(test)]
     pub(crate) fn extend(&mut self, rows: usize, limit: Limit) -> Result<bool> {
-        match self.cursor_mut() {
-            CursorCtx::Repeated(mut ctx) => ctx.extend_ahead(rows, limit, true),
-            CursorCtx::Flat(_) => Ok(true),
+        match self {
+            Self::Repeated(r) => r.extend_ahead(rows, limit, true),
+            Self::Flat(_) => Ok(true),
         }
     }
 
-    /// Prepares the leaf for a selective read spanning `window_rows` rows with
-    /// `selected_rows` active rows.
     pub(crate) fn begin_selected(
         &mut self,
         compact_views: bool,
         selected_rows: usize,
         window_rows: usize,
     ) {
-        let all_max = matches!(self.cursor, LeafCursor::Flat(_)) && self.shape.max_def > 0;
-        self.selected.begin(
-            all_max,
-            compact_views,
-            selected_rows,
-            window_rows,
-            self.rows_left,
-        );
-        self.sink.selected_dict.clear();
-        if let LeafCursor::Repeated(rep) = &mut self.cursor {
-            rep.compact(&mut self.last);
+        match self {
+            Self::Flat(f) => f.begin_selected(compact_views, selected_rows, window_rows),
+            Self::Repeated(r) => {
+                r.selected
+                    .begin(compact_views, selected_rows, window_rows, r.rows_left);
+                r.sink.selected_dict.clear();
+                r.rep.compact(&mut r.last);
+            }
         }
     }
 
-    /// Extends lookahead levels during a selective read, starting with smaller
-    /// level blocks when `sparse` is set.
     pub(crate) fn extend_selected(
         &mut self,
         rows: usize,
         limit: Limit,
         sparse: bool,
     ) -> Result<bool> {
-        match self.cursor_mut() {
-            CursorCtx::Repeated(mut ctx) => ctx.extend_ahead_with_block(
+        match self {
+            Self::Repeated(r) => r.extend_ahead_with_block(
                 rows,
                 limit,
                 false,
@@ -2199,130 +1685,54 @@ impl NestedLeaf {
                     SCAN_BLOCK
                 },
             ),
-            CursorCtx::Flat(_) => Ok(true),
+            Self::Flat(_) => Ok(true),
         }
     }
 
-    /// Commits the next `rows` surviving rows into the current selective batch
-    /// and returns how many rows were taken.
     pub(crate) fn take_selected(&mut self, rows: usize) -> Result<usize> {
-        match self.cursor_mut() {
-            CursorCtx::Repeated(mut ctx) => ctx.take_selected(rows),
-            CursorCtx::Flat(mut ctx) => ctx.take_selected(rows),
+        match self {
+            Self::Repeated(r) => r.take_selected(rows),
+            Self::Flat(f) => f.take_selected(rows),
         }
     }
 
-    /// Processes `mask` in a batched leaf-local pass, skipping unselected rows
-    /// and appending surviving rows into the current selective batch while
-    /// enforcing `max_row_bytes` on every surviving row; returns total input
-    /// rows consumed (`<= mask.len()`).
     pub(crate) fn take_selected_mask(
         &mut self,
         mask: MaskSlice<'_>,
         max_row_bytes: u64,
     ) -> Result<usize> {
-        match self.cursor_mut() {
-            CursorCtx::Repeated(mut ctx) => ctx.take_selected_mask(mask, max_row_bytes),
-            CursorCtx::Flat(mut ctx) => ctx.take_selected_mask(mask),
+        match self {
+            Self::Repeated(r) => r.take_selected_mask(mask, max_row_bytes),
+            Self::Flat(f) => f.take_selected_mask(mask),
         }
     }
 
-    /// Estimated retained bytes accumulated in the current selective batch.
     pub(crate) fn selected_bytes(&self) -> u64 {
-        self.selected.retained_bytes
+        match self {
+            Self::Repeated(r) => r.selected.retained_bytes,
+            Self::Flat(f) => f.selected_bytes(),
+        }
     }
 
-    /// Finalizes the current selective batch into `out` and exposes its
-    /// accumulated levels through [`Self::levels`].
     pub(crate) fn finish_selected(&mut self, out: &mut LeafBatch) -> Result<()> {
-        let retain_cursor = self.rows_left > 0;
-        self.sink
-            .flush_dict(!self.selected.compact_views, retain_cursor)?;
-        self.last
-            .set_counts(self.selected.len, self.selected.at_max);
-        let (len, nulls) = self.sink.batch.take_ir();
-        let nulls = nulls.filter(|_| self.shape.nullable);
-        let values = if self.selected.compact_views {
-            self.sink.family.finish_selected_ir(nulls)?
-        } else {
-            self.sink.family.finish_ir(nulls)?
-        };
-        debug_assert_eq!(values.len(), len);
-        *out = LeafBatch {
-            rows: self.selected.rows,
-            values: Some(values),
-        };
-        Ok(())
-    }
-
-    /// Compacts consumed levels and row ends out of the lookahead buffer.
-    pub(crate) fn compact_ahead(&mut self) {
-        if let LeafCursor::Repeated(rep) = &mut self.cursor {
-            rep.compact(&mut self.last);
-        }
-    }
-
-    /// Whether this leaf has lists above it (`max_rep > 0`).
-    pub(crate) fn is_repeated(&self) -> bool {
-        matches!(self.cursor, LeafCursor::Repeated(_))
-    }
-
-    /// Whether this leaf is backed by sparse `OffsetIndex`-selected pages.
-    pub(crate) fn is_sparse(&self) -> bool {
-        self.sink.pages.is_sparse()
-    }
-
-    /// Rows currently whole and ready to read without decoding further levels.
-    pub(crate) fn ready(&self) -> usize {
-        match &self.cursor {
-            LeafCursor::Repeated(rep) => rep.ahead.ready(),
-            LeafCursor::Flat(_) => usize::try_from(self.rows_left).unwrap_or(usize::MAX),
-        }
-    }
-
-    /// Estimated bytes held ahead across buffered levels and loaded pages,
-    /// including estimated byte-array value bytes when `values` is true.
-    pub(crate) fn held(&self, values: bool) -> u64 {
-        match &self.cursor {
-            LeafCursor::Repeated(rep) => rep.held(&self.pages, &self.selected, values),
-            LeafCursor::Flat(_) => 0,
-        }
-    }
-
-    /// Estimated hard bytes (excluding value bytes) of the next row, including
-    /// pages charged to it and any carried front page.
-    pub(crate) fn first_row(&self) -> u64 {
-        match &self.cursor {
-            LeafCursor::Repeated(rep) => rep.first_row(&self.pages, &self.selected),
-            LeafCursor::Flat(_) => 0,
-        }
-    }
-
-    /// Estimated bytes of the next `rows` rows (at most [`Self::ready`]),
-    /// value bytes included, plus the carried page charge if any.
-    pub(crate) fn bytes(&self, rows: usize) -> u64 {
-        match &self.cursor {
-            LeafCursor::Repeated(rep) => rep.bytes(&self.pages, &self.selected, rows),
-            LeafCursor::Flat(flat) => (rows as u64).saturating_mul(flat.row_bits).div_ceil(8),
-        }
-    }
-
-    /// Reads up to `n` whole rows into `out`.
-    pub(crate) fn read(&mut self, n: usize, out: &mut LeafBatch) -> Result<()> {
-        self.selected.deactivate();
-        let (levels, rows, at_max) = match self.cursor_mut() {
-            CursorCtx::Repeated(mut ctx) => ctx.read(n)?,
-            CursorCtx::Flat(mut ctx) => {
-                let (rows, at_max) = ctx.read(n)?;
-                (rows, rows, at_max)
+        let (rows, values) = match self {
+            Self::Flat(f) => f.finish_selected()?,
+            Self::Repeated(r) => {
+                let compact = r.selected.compact_views();
+                let retain_cursor = r.rows_left > 0;
+                r.sink.flush_dict(!compact, retain_cursor)?;
+                r.last.set_counts(r.selected.len, r.selected.at_max);
+                let (len, nulls) = r.sink.batch.take_ir();
+                let nulls = nulls.filter(|_| r.shape.nullable);
+                let values = if compact {
+                    r.sink.family.finish_selected_ir(nulls)?
+                } else {
+                    r.sink.family.finish_ir(nulls)?
+                };
+                debug_assert_eq!(values.len(), len);
+                (r.selected.rows, values)
             }
         };
-        self.sink.flush_dict(true, false)?;
-        self.last.set_counts(levels, at_max);
-        let (len, nulls) = self.sink.batch.take_ir();
-        let nulls = nulls.filter(|_| self.shape.nullable);
-        let values = self.sink.family.finish_ir(nulls)?;
-        debug_assert_eq!(values.len(), len);
         *out = LeafBatch {
             rows,
             values: Some(values),
@@ -2330,479 +1740,159 @@ impl NestedLeaf {
         Ok(())
     }
 
-    /// Levels of the last read.
-    pub(crate) fn levels(&self) -> LeafLevels<'_> {
-        let has_def = self.shape.max_def > 0;
-        let (def, rep) = if self.selected.active {
-            let def = if has_def && !self.selected.all_max {
-                self.selected.def.as_slice()
-            } else {
-                &[]
-            };
-            let rep = match &self.cursor {
-                LeafCursor::Repeated(_) => self.selected.rep.as_slice(),
-                LeafCursor::Flat(_) => &[],
-            };
-            (def, rep)
-        } else {
-            let range = self.last.range.clone();
-            match &self.cursor {
-                LeafCursor::Repeated(cursor) => {
-                    let def = if has_def {
-                        cursor.ahead.def.get(range.clone()).unwrap_or_default()
-                    } else {
-                        &[]
-                    };
-                    let rep = cursor.ahead.rep.get(range).unwrap_or_default();
-                    (def, rep)
-                }
-                LeafCursor::Flat(cursor) => {
-                    let def = if has_def {
-                        cursor.def.get(range).unwrap_or_default()
-                    } else {
-                        &[]
-                    };
-                    let rep: &[u8] = &[];
-                    (def, rep)
-                }
+    pub(crate) fn compact_ahead(&mut self) {
+        if let Self::Repeated(r) = self {
+            r.rep.compact(&mut r.last);
+        }
+    }
+
+    pub(crate) fn is_repeated(&self) -> bool {
+        matches!(self, Self::Repeated(_))
+    }
+
+    pub(crate) fn is_sparse(&self) -> bool {
+        match self {
+            Self::Flat(f) => f.core.stream.is_sparse(),
+            Self::Repeated(r) => r.sink.stream.is_sparse(),
+        }
+    }
+
+    pub(crate) fn ready(&self) -> usize {
+        match self {
+            Self::Repeated(r) => r.rep.ahead.ready(),
+            Self::Flat(f) => usize::try_from(f.core.rows_left()).unwrap_or(usize::MAX),
+        }
+    }
+
+    pub(crate) fn held(&self, values: bool) -> u64 {
+        match self {
+            Self::Repeated(r) => r.rep.held(&r.pages, &r.selected, values),
+            Self::Flat(_) => 0,
+        }
+    }
+
+    pub(crate) fn first_row(&self) -> u64 {
+        match self {
+            Self::Repeated(r) => r.rep.first_row(&r.pages, &r.selected),
+            Self::Flat(_) => 0,
+        }
+    }
+
+    pub(crate) fn bytes(&self, rows: usize) -> u64 {
+        match self {
+            Self::Repeated(r) => r.rep.bytes(&r.pages, &r.selected, rows),
+            Self::Flat(f) => f.bytes(rows),
+        }
+    }
+
+    pub(crate) fn read(&mut self, n: usize, out: &mut LeafBatch) -> Result<()> {
+        let (rows, values) = match self {
+            Self::Flat(f) => f.read_nested(n)?,
+            Self::Repeated(r) => {
+                r.selected.deactivate();
+                let (levels, rows, at_max) = r.read_rows(n)?;
+                r.sink.flush_dict(true, false)?;
+                r.last.set_counts(levels, at_max);
+                let (len, nulls) = r.sink.batch.take_ir();
+                let nulls = nulls.filter(|_| r.shape.nullable);
+                let values = r.sink.family.finish_ir(nulls)?;
+                debug_assert_eq!(values.len(), len);
+                (rows, values)
             }
         };
-        LeafLevels {
-            def,
-            rep,
-            len: self.last.len,
-            at_max: self.last.at_max,
+        *out = LeafBatch {
+            rows,
+            values: Some(values),
+        };
+        Ok(())
+    }
+
+    pub(crate) fn levels(&self) -> LeafLevels<'_> {
+        match self {
+            Self::Flat(f) => {
+                let (def, len, at_max) = f.raw_levels();
+                LeafLevels {
+                    def,
+                    rep: &[],
+                    len,
+                    at_max,
+                }
+            }
+            Self::Repeated(r) => {
+                let has_def = r.shape.max_def > 0;
+                let (def, rep) = if r.selected.active {
+                    let def = if has_def {
+                        r.selected.def.as_slice()
+                    } else {
+                        &[]
+                    };
+                    (def, r.selected.rep.as_slice())
+                } else {
+                    let range = r.last.range.clone();
+                    let def = if has_def {
+                        r.rep.ahead.def.get(range.clone()).unwrap_or_default()
+                    } else {
+                        &[]
+                    };
+                    let rep = r.rep.ahead.rep.get(range).unwrap_or_default();
+                    (def, rep)
+                };
+                LeafLevels {
+                    def,
+                    rep,
+                    len: r.last.len,
+                    at_max: r.last.at_max,
+                }
+            }
         }
     }
 
-    /// Skips up to `n` rows without buffering skipped levels past those already
-    /// ahead, returning the count skipped. Unloaded pages spanned wholly by the
-    /// skip are not decompressed.
-    ///
-    /// # Known limit
-    ///
-    /// A Data Page v2 of a column with repetition is skipped whole based on its
-    /// header `num_rows` (matching `arrow-rs`): an inaccurate header shifts
-    /// this leaf relative to siblings until a shared nullable node, list, or
-    /// chunk-end row count mismatch detects it.
     pub(crate) fn skip(&mut self, n: usize) -> Result<usize> {
-        match self.cursor_mut() {
-            CursorCtx::Repeated(mut ctx) => ctx.skip(n),
-            CursorCtx::Flat(mut ctx) => ctx.skip(n),
+        match self {
+            Self::Repeated(r) => r.skip(n),
+            Self::Flat(f) => f.skip_nested(n),
         }
     }
 
-    /// Rows of the row group not read or skipped yet.
     pub(crate) fn rows_left(&self) -> u64 {
-        self.rows_left
+        match self {
+            Self::Repeated(r) => r.rows_left,
+            Self::Flat(f) => f.core.rows_left(),
+        }
     }
 
-    /// Returns and resets page-level counters accumulated since the last call.
     pub(crate) fn take_page_metrics(&mut self) -> PageMetrics {
-        self.sink.pages.take_metrics()
+        match self {
+            Self::Repeated(r) => r.sink.stream.take_metrics(),
+            Self::Flat(f) => f.core.take_page_metrics(),
+        }
     }
 
-    /// Appends additional sparse data pages to an open [`Pages::try_new_sparse`] reader.
     pub(crate) fn push_sparse_pages(&mut self, pages: Vec<SparsePage>) {
-        self.sink.pages.extend_pages(pages);
+        match self {
+            Self::Repeated(r) => r.sink.stream.extend_pages(pages),
+            Self::Flat(f) => f.core.push_sparse_pages(pages),
+        }
     }
 
-    /// Records pages omitted before reaching this reader.
-    pub(crate) fn record_pages_skipped(&mut self, count: u64) {
-        self.sink.pages.record_pages_skipped(count);
-    }
-
-    /// Levels decoded so far, used by unit tests to measure work.
     #[cfg(test)]
     pub(crate) fn decoded(&self) -> u64 {
-        self.decoded
+        match self {
+            Self::Repeated(r) => r.decoded,
+            Self::Flat(f) => f.decoded(),
+        }
     }
 
-    /// Active length and capacity of the level buffer, used by unit tests.
     #[cfg(test)]
     pub(crate) fn ahead_buffer(&self) -> (usize, usize) {
-        match &self.cursor {
-            LeafCursor::Repeated(rep) => (
-                rep.ahead.rep.len().max(rep.ahead.def.len()),
-                rep.ahead.rep.capacity().max(rep.ahead.def.capacity()),
+        match self {
+            Self::Repeated(r) => (
+                r.rep.ahead.rep.len().max(r.rep.ahead.def.len()),
+                r.rep.ahead.rep.capacity().max(r.rep.ahead.def.capacity()),
             ),
-            LeafCursor::Flat(flat) => (flat.def.len(), flat.def.capacity()),
+            Self::Flat(f) => f.def_buffer(),
         }
     }
-}
-
-/// Masked value decode shared by non-repeated and repeated nested leaves.
-/// Returns [`MaskedStep::Done`] if handled or [`MaskedStep::Fallback`] without
-/// modifying value-stream state so the caller can fall back to per-run decoding.
-fn dispatch_masked_values(
-    page: &mut LeafPage,
-    mask: &ValueMask<'_>,
-    scratch_keys: &mut Vec<u32>,
-    sink: &mut ValuesSink<'_>,
-) -> Result<MaskedStep> {
-    let total_vals = mask.vals.len();
-    let sel_vals = mask.vals.selected();
-    let total_slots = mask.slots.as_ref().map_or(sel_vals, |s| s.len);
-    if total_slots == 0 {
-        debug_assert_eq!(sel_vals, 0);
-        if total_vals > 0 {
-            skip_leaf_values(sink.family, &mut page.pinned.get_mut().values, total_vals)?;
-        }
-        return Ok(MaskedStep::Done(0));
-    }
-    let total = sink
-        .batch
-        .len()
-        .saturating_add(sink.selected_dict.len())
-        .saturating_add(total_slots);
-    if total > sink.family.max_rows() {
-        return Err(too_large(total));
-    }
-    let (decoders, buffer) = page.pinned.split_mut();
-    match &mut decoders.values {
-        LeafValues::DictKeys { indices, dict_len } => {
-            if sel_vals == 0 {
-                if total_vals > 0 {
-                    indices.skip(total_vals)?;
-                }
-                sink.selected_dict.push_nulls(total_slots);
-            } else {
-                let mut pos = 0usize;
-                for run in mask.vals.runs_in(0, total_vals) {
-                    if run.start > pos {
-                        indices.skip(run.start - pos)?;
-                    }
-                    indices.decode_checked(
-                        run.end - run.start,
-                        *dict_len,
-                        &mut sink.selected_dict.keys,
-                    )?;
-                    pos = run.end;
-                }
-                if pos < total_vals {
-                    indices.skip(total_vals - pos)?;
-                }
-                match &mask.slots {
-                    None => sink.selected_dict.push_valid(total_slots),
-                    Some(slots) => sink.selected_dict.push_bits(slots.bits, slots.len),
-                }
-            }
-            Ok(MaskedStep::Done(sel_vals))
-        }
-        LeafValues::Materialized(values) => {
-            sink.selected_dict.flush(
-                sink.family,
-                sink.pages,
-                sink.dictionary,
-                sink.batch,
-                sink.prefer_cached,
-                sink.retain_cursor,
-            )?;
-            sink.family.reserve(total_slots)?;
-            sink.batch.reserve(total_slots)?;
-            if sel_vals == 0 {
-                if total_vals > 0 {
-                    sink.family.skip(values.as_mut(), total_vals)?;
-                }
-                sink.family.nulls(total_slots)?;
-                sink.batch.null(total_slots);
-                return Ok(MaskedStep::Done(0));
-            }
-            let page_ctl = PageCtl {
-                buffer,
-                values_start: page.values_start,
-                id: page.id,
-                rows_left: page.buffered + page.levels_left,
-                buf_mode: sink.buf_mode,
-            };
-            if sel_vals == total_vals {
-                match &mask.slots {
-                    None => {
-                        let t = sink.family.dense(values.as_mut(), &page_ctl, total_slots)?;
-                        if t < total_slots {
-                            return Err(too_large(total));
-                        }
-                        sink.batch.valid(total_slots);
-                    }
-                    Some(slots) => {
-                        let t = sink.family.spaced(values.as_mut(), &page_ctl, slots)?;
-                        if t < total_slots {
-                            return Err(too_large(total));
-                        }
-                        sink.batch.bits(slots.bits, slots.len, slots.valid);
-                    }
-                }
-                return Ok(MaskedStep::Done(sel_vals));
-            }
-            let mut ctl = DecodeCtl {
-                page: &page_ctl,
-                scratch_keys,
-                batch: sink.batch,
-            };
-            match sink.family.decode_masked(values.as_mut(), mask, &mut ctl)? {
-                MaskedStep::Done(taken) if taken < sel_vals => Err(too_large(total)),
-                step => Ok(step),
-            }
-        }
-    }
-}
-
-/// Projects `active_mask` (using `def` when levels are not guaranteed all-max)
-/// into value coordinates, dispatches [`dispatch_masked_values`], and falls
-/// back to per-run skipping and decoding when no masked fast path applies.
-/// Returns the count of selected values at `max_def`.
-fn decode_masked_page_slice(
-    page: &mut LeafPage,
-    active_mask: MaskSlice<'_>,
-    def: Option<&[u8]>,
-    shape: &LeafShape,
-    scratch: &mut MaskedScratch,
-    sink: &mut ValuesSink<'_>,
-) -> Result<usize> {
-    let active_len = active_mask.len();
-    let (val_mask, sel_vals) = match def {
-        None => (
-            ValueMask {
-                vals: active_mask,
-                slots: None,
-            },
-            active_mask.selected(),
-        ),
-        Some(def_slice) => {
-            let proj = project_mask(
-                def_slice,
-                &active_mask,
-                shape.max_def,
-                shape.slot_def(),
-                &mut scratch.value_mask_words,
-                &mut scratch.slot_val_bits,
-            );
-            (
-                ValueMask {
-                    vals: MaskSlice::from_words(&scratch.value_mask_words, proj.total_vals),
-                    slots: (!proj.all_slots_valid).then(|| Slots {
-                        bits: scratch.slot_val_bits.as_slice(),
-                        len: proj.total_slots,
-                        valid: proj.sel_vals,
-                    }),
-                },
-                proj.sel_vals,
-            )
-        }
-    };
-    let step = dispatch_masked_values(page, &val_mask, &mut scratch.keys, sink)?;
-    if matches!(step, MaskedStep::Fallback) {
-        let max_def = shape.max_def;
-        let mut pos = 0usize;
-        for run in active_mask.runs_in(0, active_len) {
-            if run.start > pos {
-                let skip_vals = match def {
-                    None => run.start - pos,
-                    Some(def_slice) => count_eq(&def_slice[pos..run.start], max_def),
-                };
-                if skip_vals > 0 {
-                    skip_leaf_values(sink.family, &mut page.pinned.get_mut().values, skip_vals)?;
-                }
-            }
-            let run_end = run.end;
-            let run_len = run_end - run.start;
-            match def {
-                // `def == None` also covers `shape.max_def > 0` after `skip_max_runs`
-                // proved every level equals `max_def`, so emit slots directly.
-                None => emit_page_slots(page, run_len, run_len, sink)?,
-                Some(def_slice) => {
-                    take_values(page, run_len, &def_slice[run], shape, sink)?;
-                }
-            }
-            pos = run_end;
-        }
-        if pos < active_len {
-            let skip_vals = match def {
-                None => active_len - pos,
-                Some(def_slice) => count_eq(&def_slice[pos..active_len], max_def),
-            };
-            if skip_vals > 0 {
-                skip_leaf_values(sink.family, &mut page.pinned.get_mut().values, skip_vals)?;
-            }
-        }
-    }
-    Ok(sel_vals)
-}
-
-/// Decodes `take` contiguous rows from the front page of a non-repeated leaf
-/// into `sink`, updating `all_max`, appending definition levels to `def_buf`
-/// once a non-max level appears (backfilling `prefix_len` prior max levels),
-/// decrementing `page.levels_left`, and returning the valid count.
-fn take_flat_from_front(
-    page: &mut LeafPage,
-    take: usize,
-    shape: &LeafShape,
-    all_max: &mut bool,
-    prefix_len: usize,
-    def_buf: &mut Vec<u8>,
-    sink: &mut ValuesSink<'_>,
-) -> Result<usize> {
-    let max_def = shape.max_def;
-    let valid = if *all_max {
-        let k = page.pinned.get_mut().def.skip_max_runs(take)?;
-        if k == take {
-            emit_page_slots(page, take, take, sink)?;
-            take
-        } else {
-            def_buf.resize(prefix_len + k, max_def);
-            page.pinned.get_mut().def.decode(take - k, def_buf)?;
-            *all_max = false;
-            take_values(page, take, &def_buf[prefix_len..], shape, sink)?
-        }
-    } else {
-        let at = def_buf.len();
-        if max_def > 0 {
-            page.pinned.get_mut().def.decode(take, def_buf)?;
-        }
-        let def = def_buf.get(at..).unwrap_or_default();
-        take_values(page, take, def, shape, sink)?
-    };
-    page.levels_left -= take;
-    Ok(valid)
-}
-
-/// Emits `slots` slots (of which `valid` are non-null, with mixed slot
-/// validity already populated in `sink.scratch`) from `page` into `sink`.
-fn emit_page_slots(
-    page: &mut LeafPage,
-    slots: usize,
-    valid: usize,
-    sink: &mut ValuesSink<'_>,
-) -> Result<()> {
-    if slots == 0 {
-        return Ok(());
-    }
-    let total = sink
-        .batch
-        .len()
-        .saturating_add(sink.selected_dict.len())
-        .saturating_add(slots);
-    if total > sink.family.max_rows() {
-        return Err(too_large(total));
-    }
-    let (decoders, buffer) = page.pinned.split_mut();
-    match &mut decoders.values {
-        LeafValues::DictKeys { indices, dict_len } => {
-            if valid == slots {
-                indices.decode_checked(slots, *dict_len, &mut sink.selected_dict.keys)?;
-                sink.selected_dict.push_valid(slots);
-            } else if valid == 0 {
-                sink.selected_dict.push_nulls(slots);
-            } else {
-                indices.decode_checked(valid, *dict_len, &mut sink.selected_dict.keys)?;
-                sink.selected_dict.push_bits(sink.scratch.as_slice(), slots);
-            }
-        }
-        LeafValues::Materialized(values) => {
-            sink.selected_dict.flush(
-                sink.family,
-                sink.pages,
-                sink.dictionary,
-                sink.batch,
-                sink.prefer_cached,
-                sink.retain_cursor,
-            )?;
-            sink.family.reserve(slots)?;
-            sink.batch.reserve(slots)?;
-            let page_ctl = PageCtl {
-                buffer,
-                values_start: page.values_start,
-                id: page.id,
-                rows_left: page.buffered + page.levels_left,
-                buf_mode: sink.buf_mode,
-            };
-            if valid == slots {
-                let t = sink.family.dense(values.as_mut(), &page_ctl, slots)?;
-                if t < slots {
-                    return Err(too_large(total));
-                }
-                sink.batch.valid(slots);
-            } else if valid == 0 {
-                sink.family.nulls(slots)?;
-                sink.batch.null(slots);
-            } else {
-                let bits = Slots {
-                    bits: sink.scratch.as_slice(),
-                    len: slots,
-                    valid,
-                };
-                let t = sink.family.spaced(values.as_mut(), &page_ctl, &bits)?;
-                if t < slots {
-                    return Err(too_large(total));
-                }
-                sink.batch.bits(sink.scratch.as_slice(), slots, valid);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Skips `count` non-null entries on either a materialized or deferred
-/// dictionary-key value decoder.
-#[inline]
-fn skip_leaf_values(
-    family: &mut dyn DynValueDecoder,
-    values: &mut LeafValues<'_>,
-    count: usize,
-) -> Result<()> {
-    match values {
-        LeafValues::Materialized(v) => family.skip(v.as_mut(), count),
-        LeafValues::DictKeys { indices, .. } => indices.skip(count),
-    }
-}
-
-/// Output state passed to [`take_values`] and [`dispatch_masked_values`] so
-/// materialized and deferred dictionary-key pages share one slot-validity
-/// pipeline.
-struct ValuesSink<'a> {
-    family: &'a mut dyn DynValueDecoder,
-    pages: &'a mut Pages,
-    dictionary: &'a mut Dictionary,
-    batch: &'a mut Batch,
-    scratch: &'a mut BitBufferBuilder,
-    selected_dict: &'a mut PendingSparseDict,
-    prefer_cached: bool,
-    buf_mode: BufMode,
-    retain_cursor: bool,
-}
-
-/// Decodes the values of the slots of the next `take` levels of `page`, whose
-/// definition levels are `def` (empty when `max_def == 0`), into `sink`;
-/// returns the count of levels at `max_def`.
-fn take_values(
-    page: &mut LeafPage,
-    take: usize,
-    def: &[u8],
-    shape: &LeafShape,
-    sink: &mut ValuesSink<'_>,
-) -> Result<usize> {
-    let max_def = shape.max_def;
-    let slot_def = shape.slot_def();
-    let (slots, valid) = match max_def {
-        0 => (take, take),
-        m if m == slot_def => {
-            let slots = count_ge(def, slot_def);
-            (slots, slots)
-        }
-        _ => {
-            sink.scratch.truncate(0);
-            let levels = SlotLevels {
-                len: take,
-                def: Some(def),
-                rep: None,
-                slot_def,
-                slot_rep: 0,
-            };
-            slot_bits(&levels, max_def, sink.scratch)?
-        }
-    };
-    emit_page_slots(page, slots, valid, sink)?;
-    Ok(valid)
 }
 
 #[cold]
@@ -2818,38 +1908,16 @@ fn row_too_large_leaf(bytes: u64, max_row: u64) -> ParquetError {
     ))
 }
 
-#[cold]
-fn too_large(slots: usize) -> ParquetError {
-    ParquetError::general_fmt(format_args!(
-        "the {slots} values of a read of a nested column overflow its array; read with a smaller \
-         batch size"
-    ))
-}
-
-/// Guarded reader of a leaf column chunk of a nested field, transitioning to a
-/// spent state after returning an error.
-///
-/// Reads are batches of rows ([`Self::read`]), mixed freely with skips
-/// ([`Self::skip`]); rows may span pages. Before reading, planning
-/// ([`Self::extend_selected`]) buffers levels ahead and reports estimated bytes
-/// ([`Self::bytes`]) without decoding values. Values are decoded for leaf slots
-/// only (see [`LeafShape`]), excluding null or empty ancestor lists.
-///
-/// # Untrusted input
-///
-/// Rejects levels past the maximum, a first level that starts no row, levels
-/// that violate ancestor list nesting (`check_nesting_bounded`), row counts
-/// differing from [`ChunkMeta::num_rows`], and outputs overflowing array
-/// capacity. After any error the reader reports spent on further calls.
+/// Guarded reader of a leaf column chunk of a nested field, permanently marked
+/// spent after returning an error or catching a panic.
 pub(crate) struct NestedLeafDecoder {
-    inner: NestedLeaf,
-    spent: bool,
+    inner: SpentGuard<NestedLeaf>,
 }
 
 impl std::fmt::Debug for NestedLeafDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NestedLeafDecoder")
-            .field("rows_left", &self.inner.rows_left())
+            .field("rows_left", &self.inner.get().rows_left())
             .finish_non_exhaustive()
     }
 }
@@ -2879,8 +1947,10 @@ impl NestedLeafDecoder {
         let values = build_decoder(column, data_type, options.utf8, None, false, None)?
             .unwrap_or_else(|| Box::new(NullValues::default()));
         Ok(Self {
-            inner: NestedLeaf::new(pages, chunk.num_rows, shape, values),
-            spent: false,
+            inner: SpentGuard::new(
+                NestedLeaf::new(pages, chunk.num_rows, shape, values),
+                "leaf column reader used after an error",
+            ),
         })
     }
 
@@ -2913,27 +1983,11 @@ impl NestedLeafDecoder {
         })
     }
 
-    /// Runs `f` on the inner reader unless an earlier call failed.
-    fn guard<T>(&mut self, f: impl FnOnce(&mut NestedLeaf) -> Result<T>) -> Result<T> {
-        if self.spent {
-            return Err(ParquetError::general(
-                "leaf column reader used after an error",
-            ));
-        }
-        self.spent = true;
-        let r = f(&mut self.inner)?;
-        self.spent = false;
-        Ok(r)
-    }
-
-    /// Decodes levels ahead up to `rows` complete rows within `limit`.
     #[cfg(test)]
     pub(crate) fn extend(&mut self, rows: usize, limit: Limit) -> Result<bool> {
-        self.guard(|inner| inner.extend(rows, limit))
+        self.inner.run(|inner| inner.extend(rows, limit))
     }
 
-    /// Prepares the leaf for a selective read spanning `window_rows` rows with
-    /// `selected_rows` active rows.
     pub(crate) fn begin_selected(
         &mut self,
         compact_views: bool,
@@ -2941,125 +1995,100 @@ impl NestedLeafDecoder {
         window_rows: usize,
     ) {
         self.inner
+            .get_mut()
             .begin_selected(compact_views, selected_rows, window_rows);
     }
 
-    /// Extends lookahead levels during a selective read, starting with smaller
-    /// level blocks when `sparse` is set.
     pub(crate) fn extend_selected(
         &mut self,
         rows: usize,
         limit: Limit,
         sparse: bool,
     ) -> Result<bool> {
-        self.guard(|inner| inner.extend_selected(rows, limit, sparse))
+        self.inner
+            .run(|inner| inner.extend_selected(rows, limit, sparse))
     }
 
-    /// Commits the next `rows` surviving rows into the current selective batch.
     pub(crate) fn take_selected(&mut self, rows: usize) -> Result<usize> {
-        self.guard(|inner| inner.take_selected(rows))
+        self.inner.run(|inner| inner.take_selected(rows))
     }
 
-    /// Processes `mask` in a batched leaf-local pass, skipping unselected rows
-    /// and appending surviving rows into the current selective batch while
-    /// enforcing `max_row_bytes` on every surviving row.
     pub(crate) fn take_selected_mask(
         &mut self,
         mask: MaskSlice<'_>,
         max_row_bytes: u64,
     ) -> Result<usize> {
-        self.guard(|inner| inner.take_selected_mask(mask, max_row_bytes))
+        self.inner
+            .run(|inner| inner.take_selected_mask(mask, max_row_bytes))
     }
 
-    /// Estimated retained bytes accumulated in the current selective batch.
     pub(crate) fn selected_bytes(&self) -> u64 {
-        self.inner.selected_bytes()
+        self.inner.get().selected_bytes()
     }
 
-    /// Finalizes the current selective batch into `out`.
     pub(crate) fn finish_selected(&mut self, out: &mut LeafBatch) -> Result<()> {
-        self.guard(|inner| inner.finish_selected(out))
+        self.inner.run(|inner| inner.finish_selected(out))
     }
 
-    /// Compacts consumed levels and row ends out of the lookahead buffer.
     pub(crate) fn compact_ahead(&mut self) {
-        self.inner.compact_ahead();
+        self.inner.get_mut().compact_ahead();
     }
 
-    /// Whether this leaf has repetition levels (`max_rep > 0`).
     pub(crate) fn is_repeated(&self) -> bool {
-        self.inner.is_repeated()
+        self.inner.get().is_repeated()
     }
 
-    /// Whether this leaf is backed by sparse `OffsetIndex`-selected pages.
     pub(crate) fn is_sparse(&self) -> bool {
-        self.inner.is_sparse()
+        self.inner.get().is_sparse()
     }
 
-    /// Rows whose levels are whole ahead.
     pub(crate) fn ready(&self) -> usize {
-        self.inner.ready()
+        self.inner.get().ready()
     }
 
-    /// Estimated bytes held ahead, with estimated value bytes if `values`.
     pub(crate) fn held(&self, values: bool) -> u64 {
-        self.inner.held(values)
+        self.inner.get().held(values)
     }
 
-    /// Active length and capacity of the level buffer, for tests.
     #[cfg(test)]
     pub(crate) fn ahead_buffer(&self) -> (usize, usize) {
-        self.inner.ahead_buffer()
+        self.inner.get().ahead_buffer()
     }
 
-    /// Estimated hard bytes of the next row, whole or not, without value bytes.
     pub(crate) fn first_row(&self) -> u64 {
-        self.inner.first_row()
+        self.inner.get().first_row()
     }
 
-    /// Estimated bytes of the next `rows` rows, at most those ready.
     pub(crate) fn bytes(&self, rows: usize) -> u64 {
-        self.inner.bytes(rows)
+        self.inner.get().bytes(rows)
     }
 
-    /// Levels of the last read.
     pub(crate) fn levels(&self) -> LeafLevels<'_> {
-        self.inner.levels()
+        self.inner.get().levels()
     }
 
-    /// Levels decoded so far.
     #[cfg(test)]
     pub(crate) fn decoded(&self) -> u64 {
-        self.inner.decoded()
+        self.inner.get().decoded()
     }
 
-    /// Reads up to `n` rows into `out`, returning fewer only at chunk end.
     pub(crate) fn read(&mut self, n: usize, out: &mut LeafBatch) -> Result<()> {
-        self.guard(|inner| inner.read(n, out))
+        self.inner.run(|inner| inner.read(n, out))
     }
 
-    /// Skips up to `n` rows and returns the count skipped.
     pub(crate) fn skip(&mut self, n: usize) -> Result<usize> {
-        self.guard(|inner| inner.skip(n))
+        self.inner.run(|inner| inner.skip(n))
     }
 
-    /// Rows of the row group not read or skipped yet.
     pub(crate) fn rows_left(&self) -> u64 {
-        self.inner.rows_left()
+        self.inner.get().rows_left()
     }
 
-    /// Returns and resets page-level counters accumulated since the last call.
     pub(crate) fn take_page_metrics(&mut self) -> PageMetrics {
-        self.inner.take_page_metrics()
+        self.inner.get_mut().take_page_metrics()
     }
 
-    /// Appends additional sparse data pages to an open sparse reader.
     pub(crate) fn push_sparse_pages(&mut self, pages: Vec<SparsePage>) {
-        self.inner.push_sparse_pages(pages);
-    }
-
-    /// Records pages omitted before reaching this reader.
-    pub(crate) fn record_pages_skipped(&mut self, count: u64) {
-        self.inner.record_pages_skipped(count);
+        self.inner.get_mut().push_sparse_pages(pages);
     }
 }

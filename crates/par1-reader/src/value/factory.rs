@@ -20,6 +20,7 @@ use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
 use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::page::{PagePool, Pages, SharedPageCache, SparsePage};
+pub(crate) use crate::settings::Utf8Mode;
 
 use super::bytes::{ByteOffset, Offsets, Utf8Policy, Views};
 use super::dict::{DictFamily, KeyBuf};
@@ -29,25 +30,57 @@ use super::fixed::{
 };
 use super::{DynValueDecoder, NullValues};
 
-/// How strings are checked: the values of a column read as `Utf8`,
-/// `LargeUtf8`, `Utf8View` or a dictionary of them, in every encoding. An
-/// Arrow string array never holds invalid UTF-8.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Utf8Mode {
-    /// Invalid UTF-8 is an error.
-    #[default]
-    Strict,
-    /// Every maximal invalid sequence of a value becomes U+FFFD, as
-    /// `String::from_utf8_lossy` does. Valid values cost what they cost in
-    /// [`Self::Strict`]: only the values of a read that fails the check are
-    /// replaced, the other ones are kept as they are. A value of a
-    /// `DELTA_BYTE_ARRAY` page is checked and replaced whole, with the
-    /// prefix it shares with the value before as stored. Replacement makes
-    /// values longer: they count against the byte budget of a batch (at
-    /// most 2 GiB of values) at their length once replaced, and a batch of
-    /// a flat column that reaches it ends early, as in [`Self::Strict`].
-    Replace,
+/// Fixed-width `PLAIN` physical/target pair shared between [`build_decoder`]
+/// and raw-buffer primitive filter offload in [`crate::scan_filter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlainFixedKind {
+    I32,
+    U32,
+    I64,
+    U64,
+    F32,
+    F64,
+    I32ToI16,
+    I32ToU16,
+    I32ToI8,
+    I32ToU8,
+}
+
+impl PlainFixedKind {
+    /// Returns the raw-buffer fixed `PLAIN` kind for `(physical, target)`, or
+    /// `None` if the column uses widening/checked conversion, variable bytes,
+    /// booleans, decimals from `INT64`/`FLBA`, or dictionaries.
+    pub(crate) fn from_column(physical: PhysicalType, target: &IrType) -> Option<Self> {
+        use IrType as D;
+        use PhysicalType as P;
+        match (physical, target) {
+            (
+                P::INT32,
+                D::Int32
+                | D::Date32
+                | D::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+                | D::Decimal32(..),
+            ) => Some(Self::I32),
+            (P::INT32, D::UInt32) => Some(Self::U32),
+            (P::INT32, D::Int16) => Some(Self::I32ToI16),
+            (P::INT32, D::UInt16) => Some(Self::I32ToU16),
+            (P::INT32, D::Int8) => Some(Self::I32ToI8),
+            (P::INT32, D::UInt8) => Some(Self::I32ToU8),
+            (
+                P::INT64,
+                D::Int64
+                | D::Date64
+                | D::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+                | D::Timestamp(..)
+                | D::Duration(_)
+                | D::Decimal64(..),
+            ) => Some(Self::I64),
+            (P::INT64, D::UInt64) => Some(Self::U64),
+            (P::FLOAT, D::Float32) => Some(Self::F32),
+            (P::DOUBLE, D::Float64) => Some(Self::F64),
+            _ => None,
+        }
+    }
 }
 
 /// What the footer says about a column chunk, as the reader uses it.
@@ -300,6 +333,17 @@ pub(crate) fn build_decoder(
         w => Ok(w),
     };
 
+    if let Some(kind) = PlainFixedKind::from_column(physical, target) {
+        return match kind {
+            PlainFixedKind::I32 | PlainFixedKind::U32 => fixed!(Native::<i32>::new()),
+            PlainFixedKind::I32ToI8 | PlainFixedKind::I32ToU8 => fixed!(NarrowI32::<u8>::new()),
+            PlainFixedKind::I32ToI16 | PlainFixedKind::I32ToU16 => fixed!(NarrowI32::<u16>::new()),
+            PlainFixedKind::I64 | PlainFixedKind::U64 => fixed!(Native::<i64>::new()),
+            PlainFixedKind::F32 => fixed!(Native::<i32>::bss_only()),
+            PlainFixedKind::F64 => fixed!(Native::<i64>::bss_only()),
+        };
+    }
+
     match (physical, target) {
         (_, D::Null) => Ok(None),
         (_, D::Dict { key, value, .. }) => {
@@ -323,16 +367,6 @@ pub(crate) fn build_decoder(
 
         (P::BOOLEAN, D::Boolean) => Ok(Some(Box::new(Bool::new()))),
 
-        (
-            P::INT32,
-            D::Int32
-            | D::UInt32
-            | D::Date32
-            | D::Time32(TimeUnit::Second | TimeUnit::Millisecond)
-            | D::Decimal32(..),
-        ) => fixed!(Native::<i32>::new()),
-        (P::INT32, D::Int8 | D::UInt8) => fixed!(NarrowI32::<u8>::new()),
-        (P::INT32, D::Int16 | D::UInt16) => fixed!(NarrowI32::<u16>::new()),
         (P::INT32, D::Int64 | D::Timestamp(..) | D::Decimal64(..)) => {
             fixed!(Cast::new(|v: i32| i64::from(v)))
         }
@@ -342,16 +376,6 @@ pub(crate) fn build_decoder(
             fixed!(Cast::new(|v: i32| Int256::from_i128(v.into())))
         }
 
-        (
-            P::INT64,
-            D::Int64
-            | D::UInt64
-            | D::Date64
-            | D::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
-            | D::Timestamp(..)
-            | D::Duration(_)
-            | D::Decimal64(..),
-        ) => fixed!(Native::<i64>::new()),
         (P::INT64, D::Decimal32(..)) => fixed!(NarrowI64::new(what())),
         (P::INT64, D::Decimal128(..)) => fixed!(Cast::new(|v: i64| i128::from(v))),
         (P::INT64, D::Decimal256(..)) => {
@@ -359,9 +383,6 @@ pub(crate) fn build_decoder(
         }
 
         (P::INT96, D::Timestamp(unit, _)) => fixed!(Int96(int96_unit(*unit))),
-
-        (P::FLOAT, D::Float32) => fixed!(Native::<i32>::bss_only()),
-        (P::DOUBLE, D::Float64) => fixed!(Native::<i64>::bss_only()),
 
         (P::BYTE_ARRAY, D::Utf8) => Ok(Some(offsets_dec::<i32>(true, utf8, max_batch_bytes))),
         (P::BYTE_ARRAY, D::LargeUtf8) => Ok(Some(offsets_dec::<i64>(true, utf8, max_batch_bytes))),

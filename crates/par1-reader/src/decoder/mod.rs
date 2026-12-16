@@ -15,8 +15,7 @@
 //!    [`FileDecoder::decline`], or [`FileDecoder::fail`].
 
 mod adaptive;
-mod coalesce;
-mod filter_first;
+mod builder;
 mod plan;
 mod ranges;
 mod row_group;
@@ -45,26 +44,17 @@ use crate::selection::RowSelection;
 use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 use crate::value::ChunkOptions;
 use adaptive::AdaptiveFeedback;
-use filter_first::FilterFirstBatchStep;
+pub use builder::ReadOptions;
 use plan::{
-    ActiveRowGroup, BloomStage, FetchAllStage, FilterFirstPhase, FilterFirstStage, LeafFetchPlan,
-    LeafFetchStore, LeafSlot, PageIndexStage, active_column_index_leaves, active_rg_leaves,
-    compute_footer_batch_rows, compute_window_rows, prepare_leaf_plans, resolve_fetch_policy,
+    ActiveRowGroup, ActiveRowGroupDecode, BloomStage, FetchStrategy, LeafFetchPlan, LeafFetchStore,
+    LeafSlot, PageIndexStage, active_column_index_leaves, active_rg_leaves,
+    compute_footer_batch_rows, compute_window_rows, prepare_leaf_plans, resolve_fetch_strategy,
 };
 pub use row_group::RowGroupDecoder;
 pub(crate) use row_group::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding};
-use row_group::{FilterRuntime, HandoffStats, RowBudget, RowGroupInit};
-
-/// Returns each top-level leaf column's uniquely owned buffers (plus dictionary
-/// validity and at most one variadic byte-view slab per column) to `pool`.
-fn recycle_batch_into(batch: IrBatch, pool: &mut BufPool) {
-    batch.drain_buffers(&mut |col_idx, role, raw| {
-        col_idx
-            .checked_mul(par1_ir::buffer::POOL_SLOTS_PER_COLUMN)
-            .and_then(|base| base.checked_add(role))
-            .is_some_and(|slot| pool.try_recycle(slot, raw))
-    });
-}
+use row_group::{
+    FilterRuntime, HandoffStats, Resident, RowBudget, RowGroupInit, RowGroupStep, RowGroupStepper,
+};
 
 /// Upper bound (16 MiB) on retained dictionary filter state per column.
 /// Charge the evaluation array, any separate decompressed body it keeps for
@@ -297,8 +287,7 @@ pub(crate) struct PlannedRowGroup {
 pub(super) enum ReqKey {
     Bloom { plan_idx: usize },
     PageIndex { plan_idx: usize },
-    FetchAll { plan_idx: usize, slot: LeafSlot },
-    FilterFirst { plan_idx: usize, slot: LeafSlot },
+    Leaf { plan_idx: usize, slot: LeafSlot },
 }
 
 impl ReqKey {
@@ -307,8 +296,7 @@ impl ReqKey {
         match self {
             Self::Bloom { plan_idx }
             | Self::PageIndex { plan_idx }
-            | Self::FetchAll { plan_idx, .. }
-            | Self::FilterFirst { plan_idx, .. } => plan_idx,
+            | Self::Leaf { plan_idx, .. } => plan_idx,
         }
     }
 }
@@ -335,7 +323,7 @@ pub(super) struct RequestLedger<K> {
 }
 
 impl<K: Copy> RequestLedger<K> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             pending: Vec::new(),
             outstanding: HashMap::new(),
@@ -504,15 +492,24 @@ impl<K: Copy> RequestLedger<K> {
 
 /// Internal step result of [`FileDecoder::advance`].
 enum AdvanceStep {
-    Continue,
-    EnteredFilterFirst,
-    Ready(Box<RowGroupDecoder>),
+    EnteredRowGroup,
     RowGroupSkipped {
         row_group: usize,
         reason: SkipReason,
     },
     NeedIo,
     Finished,
+}
+
+fn committed_bytes(
+    active: &ActiveRowGroupDecode,
+    ledger: &RequestLedger<ReqKey>,
+    budget: RowBudget,
+) -> u64 {
+    ledger
+        .total_committed_bytes()
+        .saturating_add(active.store.buffered_bytes())
+        .saturating_add(active.stepper.buffered_bytes_with(budget))
 }
 
 /// File-level read state machine: coordinates row-group plans, pruning stages
@@ -593,7 +590,7 @@ pub struct FileDecoder {
     metrics: DecodeMetrics,
     /// Reusable payload and validity buffer pool retained across row groups
     /// for [`Self::poll_batch_into`].
-    pub(super) pool: BufPool,
+    pool: BufPool,
 }
 
 impl FileDecoder {
@@ -735,26 +732,11 @@ impl FileDecoder {
                     stage.loader.complete(id, data)?;
                 }
             }
-            ReqKey::FetchAll { plan_idx, slot } => {
-                let ActiveRowGroup::FetchAll(fetch) = &mut self.active else {
-                    return Err(ParquetError::general_fmt(format_args!(
-                        "I/O request {id:?} has no row group to go to"
-                    )));
-                };
-                if fetch.plan_idx != plan_idx {
-                    return Err(ParquetError::general_fmt(format_args!(
-                        "I/O request {id:?} has no row group to go to"
-                    )));
-                }
-                if fetch.store.complete(slot, id, data) {
-                    fetch.missing -= 1;
-                }
-            }
-            ReqKey::FilterFirst { plan_idx, slot } => {
-                if let ActiveRowGroup::FilterFirst(ff) = &mut self.active
-                    && ff.plan_idx == plan_idx
+            ReqKey::Leaf { plan_idx, slot } => {
+                if let ActiveRowGroup::RowGroup(active) = &mut self.active
+                    && active.plan_idx == plan_idx
                 {
-                    ff.store.complete(slot, id, data);
+                    active.store.complete(slot, id, data);
                 }
             }
         }
@@ -815,8 +797,7 @@ impl FileDecoder {
                     stage.loader.fail(id, error);
                 }
             }
-            ReqKey::FetchAll { .. } => self.set_error(ParquetError::io(error)),
-            ReqKey::FilterFirst { .. } => match entry.intent {
+            ReqKey::Leaf { .. } => match entry.intent {
                 IoIntent::Prefetch => self.mark_prefetch_declined(entry.key, id),
                 IoIntent::Required => self.set_error(ParquetError::io(error)),
             },
@@ -836,48 +817,78 @@ impl FileDecoder {
     /// `poll_batch` returned.
     pub fn poll_row_group(&mut self) -> Result<PollDecode<RowGroupDecoder>> {
         loop {
-            match &self.active {
-                ActiveRowGroup::Failed(_) => self.check_failed()?,
-                ActiveRowGroup::Streaming(_) => {
-                    let ActiveRowGroup::Streaming(mut rg) =
-                        std::mem::replace(&mut self.active, ActiveRowGroup::Idle)
-                    else {
-                        unreachable!();
-                    };
-                    if !self.rg_is_done(&rg) {
-                        let done = rg.hand_off();
-                        self.record_handoff_stats(done);
-                        if let Some(res) = self.finish_poll_row_group_handoff(*rg, false)? {
-                            return Ok(res);
+            match std::mem::replace(&mut self.active, ActiveRowGroup::Idle) {
+                state @ ActiveRowGroup::Failed(_) => {
+                    self.active = state;
+                    self.check_failed()?;
+                }
+                ActiveRowGroup::RowGroup(mut active) => {
+                    let res = match active.resident {
+                        Some(res) => res,
+                        None => {
+                            active.stepper.requeue_active_window();
+                            let row_range = active.handoff_range.clone().unwrap_or_else(|| {
+                                if active.strategy == FetchStrategy::RowGroup {
+                                    0..active.rg_rows
+                                } else {
+                                    active.stepper.orig_rg_cursor()..active.rg_rows
+                                }
+                            });
+                            let Some(res) = active
+                                .store
+                                .flush_all_resident(row_range.clone(), &mut active.stepper)
+                            else {
+                                if active.strategy == FetchStrategy::FilterFirst {
+                                    let mut projected =
+                                        committed_bytes(&active, &self.ledger, self.budget);
+                                    active.store.request_range(
+                                        &mut self.ledger,
+                                        active.plan_idx,
+                                        active.row_group,
+                                        ColumnUsage::ALL,
+                                        row_range.clone(),
+                                        IoIntent::Required,
+                                        self.settings.prefetch_bytes,
+                                        &mut projected,
+                                    );
+                                    active.handoff_range = Some(row_range);
+                                }
+                                self.active = ActiveRowGroup::RowGroup(active);
+                                return Ok(PollDecode::NeedIo);
+                            };
+                            active.handoff_range = None;
+                            active.pending_static_selection = None;
+                            active
+                                .stepper
+                                .record_sparse_skipped_pages(active.store.total_omitted_pages());
+                            res
                         }
+                    };
+                    self.abandon_plan_requests(active.plan_idx);
+                    if !active.plan_popped {
+                        self.pop_planned_row_group();
+                    }
+                    if active.had_batch_poll && self.rg_is_done(&active.stepper) {
+                        self.record_rg_feedback(&active.stepper);
+                        self.metrics.add(&active.stepper.metrics());
                         continue;
                     }
-                    self.record_rg_feedback(&rg);
-                    self.metrics.add(&rg.metrics());
-                }
-                ActiveRowGroup::FilterFirst(_) => {
-                    let handoff = self.step_filter_first_handoff();
-                    match self.guard(handoff)? {
-                        PollDecode::Ready(rg) => {
-                            if let Some(res) = self.finish_poll_row_group_handoff(rg, true)? {
-                                return Ok(res);
-                            }
-                        }
-                        other => return Ok(other),
+                    if active.had_batch_poll || active.strategy == FetchStrategy::FilterFirst {
+                        let done = active.stepper.hand_off();
+                        self.record_handoff_stats(done);
+                    }
+                    let rg = active.stepper.into_decoder(res);
+                    if let Some(poll) = self.finish_poll_row_group_handoff(rg)? {
+                        return Ok(poll);
                     }
                 }
-                ActiveRowGroup::Idle
+                state @ (ActiveRowGroup::Idle
                 | ActiveRowGroup::Bloom(_)
-                | ActiveRowGroup::PageIndex(_)
-                | ActiveRowGroup::FetchAll(_) => {
+                | ActiveRowGroup::PageIndex(_)) => {
+                    self.active = state;
                     let step = self.advance(false);
                     match self.guard(step)? {
-                        AdvanceStep::Continue | AdvanceStep::EnteredFilterFirst => {}
-                        AdvanceStep::Ready(rg) => {
-                            if let Some(res) = self.finish_poll_row_group_handoff(*rg, true)? {
-                                return Ok(res);
-                            }
-                        }
+                        AdvanceStep::EnteredRowGroup => {}
                         AdvanceStep::RowGroupSkipped { row_group, reason } => {
                             return Ok(PollDecode::RowGroupSkipped { row_group, reason });
                         }
@@ -902,33 +913,61 @@ impl FileDecoder {
         self.metrics.add(&done.metrics);
     }
 
+    /// Records adaptive feedback and cumulative metrics for an exhausted
+    /// row-group stepper, yielding its terminal skip reason when a dynamic row
+    /// group produced zero rows across its lifetime.
+    fn finalize_exhausted_stepper(
+        &mut self,
+        stepper: &RowGroupStepper,
+    ) -> Option<(usize, SkipReason)> {
+        let dynamic = stepper.is_dynamic();
+        self.record_rg_feedback(stepper);
+        self.metrics.add(&stepper.metrics());
+        if dynamic && stepper.total_emitted_ever() == 0 {
+            let reason = if stepper.total_survivors() > 0 {
+                SkipReason::OffsetSkipped
+            } else {
+                SkipReason::FilteredOut
+            };
+            return Some((stepper.row_group(), reason));
+        }
+        None
+    }
+
+    /// Finalizes a finished [`ActiveRowGroupDecode`], flushing omitted sparse
+    /// page metrics, abandoning leftover prefetches, popping an unemitted plan
+    /// entry, and returning any dynamic zero-row skip notification.
+    fn finish_active_row_group(
+        &mut self,
+        mut active: ActiveRowGroupDecode,
+    ) -> Option<(usize, SkipReason)> {
+        if active.resident.is_none() {
+            active
+                .stepper
+                .record_sparse_skipped_pages(active.store.total_omitted_pages());
+            self.abandon_plan_requests(active.plan_idx);
+        }
+        if !active.plan_popped {
+            self.pop_planned_row_group();
+        }
+        self.finalize_exhausted_stepper(&active.stepper)
+    }
+
     /// Resolves remaining rows of a dynamic [`RowGroupDecoder`] against global
     /// `offset`/`limit`, returning `Ok(Some(poll))` to return or `Ok(None)`
     /// when the exhausted row group should be skipped silently.
     fn finish_poll_row_group_handoff(
         &mut self,
         mut rg: RowGroupDecoder,
-        report_skip_if_unemitted: bool,
     ) -> Result<Option<PollDecode<RowGroupDecoder>>> {
-        if rg.is_dynamic() && (self.budget.offset > 0 || self.budget.limit.is_some()) {
+        if rg.stepper().is_dynamic() && (self.budget.offset > 0 || self.budget.limit.is_some()) {
             if let Err(e) = rg.resolve_remaining_for_handoff(&mut self.budget) {
                 return self.guard(Err(e));
             }
-            if rg.is_done_with(self.budget) {
-                let emitted_ever = rg.total_emitted_ever();
-                let row_group = rg.row_group();
-                let survivors = rg.total_survivors();
-                self.record_rg_feedback(&rg);
-                self.metrics.add(&rg.metrics());
-                if report_skip_if_unemitted && emitted_ever == 0 {
-                    let reason = if survivors > 0 {
-                        SkipReason::OffsetSkipped
-                    } else {
-                        SkipReason::FilteredOut
-                    };
-                    return Ok(Some(PollDecode::RowGroupSkipped { row_group, reason }));
-                }
-                return Ok(None);
+            if rg.stepper().is_done_with(self.budget) {
+                return Ok(self
+                    .finalize_exhausted_stepper(rg.stepper())
+                    .map(|(row_group, reason)| PollDecode::RowGroupSkipped { row_group, reason }));
             }
         }
         Ok(Some(PollDecode::Ready(rg)))
@@ -943,7 +982,7 @@ impl FileDecoder {
     /// immediately unless the decoder has already failed.
     pub(crate) fn recycle_batch(&mut self, batch: IrBatch) {
         if !matches!(self.active, ActiveRowGroup::Failed(_)) {
-            recycle_batch_into(batch, &mut self.pool);
+            self.pool.recycle_batch(batch);
         }
     }
 
@@ -978,64 +1017,164 @@ impl FileDecoder {
         self.pool.clear();
     }
 
+    fn step_active_batch(
+        &mut self,
+        mut active: Box<ActiveRowGroupDecode>,
+        pooled: bool,
+    ) -> Result<Option<PollDecode<IrBatch>>> {
+        let prefetch_budget = self.settings.prefetch_bytes;
+        let in_memory = self.effective_io_hints().in_memory();
+        if active.resident.is_none() {
+            if active.strategy == FetchStrategy::RowGroup {
+                let Some(res) = active
+                    .store
+                    .flush_all_resident(0..active.rg_rows, &mut active.stepper)
+                else {
+                    self.active = ActiveRowGroup::RowGroup(active);
+                    return Ok(Some(PollDecode::NeedIo));
+                };
+                active.pending_static_selection = None;
+                active
+                    .stepper
+                    .record_sparse_skipped_pages(active.store.total_omitted_pages());
+                active.resident = Some(res);
+                if !active.plan_popped {
+                    active.plan_popped = true;
+                    self.pop_planned_row_group();
+                }
+            } else if let Some(row_range) = active.handoff_range.clone() {
+                let Some(res) = active
+                    .store
+                    .flush_all_resident(row_range.clone(), &mut active.stepper)
+                else {
+                    let mut projected = committed_bytes(&active, &self.ledger, self.budget);
+                    active.store.request_range(
+                        &mut self.ledger,
+                        active.plan_idx,
+                        active.row_group,
+                        ColumnUsage::ALL,
+                        row_range,
+                        IoIntent::Required,
+                        prefetch_budget,
+                        &mut projected,
+                    );
+                    self.active = ActiveRowGroup::RowGroup(active);
+                    return Ok(Some(PollDecode::NeedIo));
+                };
+                active.handoff_range = None;
+                active
+                    .stepper
+                    .record_sparse_skipped_pages(active.store.total_omitted_pages());
+                active.resident = Some(res);
+                self.abandon_plan_requests(active.plan_idx);
+            }
+        }
+
+        active.had_batch_poll = true;
+        let pool = pooled.then_some(&mut self.pool);
+        if let Some(res) = active.resident {
+            let budget = active.is_dynamic().then_some(&mut self.budget);
+            match active.stepper.step_resident(res, budget, pool) {
+                Some(Ok(batch)) => {
+                    if !active.plan_popped && batch.num_rows() > 0 {
+                        active.plan_popped = true;
+                        self.pop_planned_row_group();
+                    }
+                    self.active = ActiveRowGroup::RowGroup(active);
+                    Ok(Some(PollDecode::Ready(batch)))
+                }
+                Some(Err(err)) => {
+                    self.metrics.add(&active.stepper.metrics());
+                    Err(err)
+                }
+                None => Ok(self
+                    .finish_active_row_group(*active)
+                    .map(|(row_group, reason)| PollDecode::RowGroupSkipped { row_group, reason })),
+            }
+        } else {
+            match active
+                .stepper
+                .step_on_demand(&mut active.store, &mut self.budget, pool)?
+            {
+                RowGroupStep::Batch(batch) => {
+                    if !active.plan_popped && batch.num_rows() > 0 {
+                        active.plan_popped = true;
+                        self.pop_planned_row_group();
+                    }
+                    self.active = ActiveRowGroup::RowGroup(active);
+                    Ok(Some(PollDecode::Ready(batch)))
+                }
+                RowGroupStep::NeedLeaves { usage, rows } => {
+                    let mut projected = committed_bytes(&active, &self.ledger, self.budget);
+                    let missing = active.store.request_range(
+                        &mut self.ledger,
+                        active.plan_idx,
+                        active.row_group,
+                        usage,
+                        rows,
+                        IoIntent::Required,
+                        prefetch_budget,
+                        &mut projected,
+                    );
+                    if usage == ColumnUsage::FILTER
+                        && !in_memory
+                        && prefetch_budget > 0
+                        && let Some(next_range) =
+                            active.stepper.peek_next_filter_window_range(self.budget)
+                        && !next_range.is_empty()
+                    {
+                        active.store.request_range(
+                            &mut self.ledger,
+                            active.plan_idx,
+                            active.row_group,
+                            ColumnUsage::FILTER,
+                            next_range,
+                            IoIntent::Prefetch,
+                            prefetch_budget,
+                            &mut projected,
+                        );
+                    } else if usage == ColumnUsage::OUTPUT && missing {
+                        active.store.prefetch_payload_tail(
+                            &active.stepper,
+                            &mut self.ledger,
+                            active.plan_idx,
+                            active.row_group,
+                            self.budget,
+                            prefetch_budget,
+                            &mut projected,
+                            in_memory,
+                        );
+                    }
+                    self.active = ActiveRowGroup::RowGroup(active);
+                    Ok(Some(PollDecode::NeedIo))
+                }
+                RowGroupStep::Done => Ok(self
+                    .finish_active_row_group(*active)
+                    .map(|(row_group, reason)| PollDecode::RowGroupSkipped { row_group, reason })),
+            }
+        }
+    }
+
     fn poll_batch_inner(&mut self, pooled: bool) -> Result<PollDecode<IrBatch>> {
         loop {
-            match &mut self.active {
-                ActiveRowGroup::Failed(_) => self.check_failed()?,
-                ActiveRowGroup::Streaming(rg) => {
-                    let budget = rg.is_dynamic().then_some(&mut self.budget);
-                    let pool = pooled.then_some(&mut self.pool);
-                    match rg.next_batch_with(budget, pool) {
-                        Some(Ok(batch)) => return Ok(PollDecode::Ready(batch)),
-                        Some(Err(e)) => {
-                            self.finish_streaming();
-                            return self.guard(Err(e));
-                        }
-                        None => {
-                            let ActiveRowGroup::Streaming(finished) =
-                                std::mem::replace(&mut self.active, ActiveRowGroup::Idle)
-                            else {
-                                unreachable!();
-                            };
-                            let dynamic = finished.is_dynamic();
-                            let emitted_ever = finished.total_emitted_ever();
-                            let survivors = finished.total_survivors();
-                            let row_group = finished.row_group();
-                            let metrics = finished.metrics();
-                            self.record_rg_feedback(&finished);
-                            self.metrics.add(&metrics);
-                            if dynamic && emitted_ever == 0 {
-                                let reason = if survivors > 0 {
-                                    SkipReason::OffsetSkipped
-                                } else {
-                                    SkipReason::FilteredOut
-                                };
-                                return Ok(PollDecode::RowGroupSkipped { row_group, reason });
-                            }
-                        }
+            match std::mem::replace(&mut self.active, ActiveRowGroup::Idle) {
+                state @ ActiveRowGroup::Failed(_) => {
+                    self.active = state;
+                    self.check_failed()?;
+                }
+                ActiveRowGroup::RowGroup(active) => {
+                    let step = self.step_active_batch(active, pooled);
+                    if let Some(poll) = self.guard(step)? {
+                        return Ok(poll);
                     }
                 }
-                ActiveRowGroup::FilterFirst(_) => {
-                    let step = self.step_filter_first_batch(pooled);
-                    match self.guard(step)? {
-                        FilterFirstBatchStep::Ready(batch) => return Ok(PollDecode::Ready(batch)),
-                        FilterFirstBatchStep::RowGroupSkipped { row_group, reason } => {
-                            return Ok(PollDecode::RowGroupSkipped { row_group, reason });
-                        }
-                        FilterFirstBatchStep::NeedIo => return Ok(PollDecode::NeedIo),
-                        FilterFirstBatchStep::Done => {}
-                    }
-                }
-                ActiveRowGroup::Idle
+                state @ (ActiveRowGroup::Idle
                 | ActiveRowGroup::Bloom(_)
-                | ActiveRowGroup::PageIndex(_)
-                | ActiveRowGroup::FetchAll(_) => {
+                | ActiveRowGroup::PageIndex(_)) => {
+                    self.active = state;
                     let step = self.advance(true);
                     match self.guard(step)? {
-                        AdvanceStep::Continue | AdvanceStep::EnteredFilterFirst => {}
-                        AdvanceStep::Ready(rg) => {
-                            self.active = ActiveRowGroup::Streaming(rg);
-                        }
+                        AdvanceStep::EnteredRowGroup => {}
                         AdvanceStep::RowGroupSkipped { row_group, reason } => {
                             return Ok(PollDecode::RowGroupSkipped { row_group, reason });
                         }
@@ -1069,20 +1208,20 @@ impl FileDecoder {
         self.metrics.add(&report.metrics);
     }
 
-    /// Merges a finished [`RowGroupDecoder`]'s survival ratio and per-filter
+    /// Merges a finished [`RowGroupStepper`]'s survival ratio and per-filter
     /// measurements into `self.adaptive`.
-    fn record_rg_feedback(&mut self, rg: &RowGroupDecoder) {
-        if !rg.is_dynamic() {
+    fn record_rg_feedback(&mut self, stepper: &RowGroupStepper) {
+        if !stepper.is_dynamic() {
             return;
         }
-        if let Some(ratio) = rg.pages_survival_ratio() {
+        if let Some(ratio) = stepper.pages_survival_ratio() {
             self.adaptive.record_survival_ratio(ratio);
         }
-        if let Some(hit) = rg.complete_predicate_hit_with(self.budget) {
+        if let Some(hit) = stepper.complete_predicate_hit_with(self.budget) {
             self.adaptive.record_row_group_hit(hit);
         }
         self.adaptive
-            .record_filter_metrics(rg.filter_metrics(), rg.filter_input_rows());
+            .record_filter_metrics(stepper.filter_metrics(), stepper.filter_input_rows());
     }
 
     /// The next row group of the plan not yet handed out or reported, if
@@ -1092,19 +1231,19 @@ impl FileDecoder {
         self.plan.front().map(|entry| entry.row_group)
     }
 
-    fn rg_is_done(&self, rg: &RowGroupDecoder) -> bool {
-        if rg.is_dynamic() {
-            rg.is_done_with(self.budget)
+    fn rg_is_done(&self, stepper: &RowGroupStepper) -> bool {
+        if stepper.is_dynamic() {
+            stepper.is_done_with(self.budget)
         } else {
-            rg.rows_left() == 0
+            stepper.rows_left() == 0
         }
     }
 
-    fn rg_buffered_bytes(&self, rg: &RowGroupDecoder) -> u64 {
-        if self.rg_is_done(rg) {
+    fn rg_buffered_bytes(&self, stepper: &RowGroupStepper) -> u64 {
+        if self.rg_is_done(stepper) {
             0
         } else {
-            rg.buffered_bytes_with(RowBudget::default())
+            stepper.buffered_bytes_with(RowBudget::default())
         }
     }
 
@@ -1113,12 +1252,13 @@ impl FileDecoder {
     /// returned some, but not all, of the batches of a row group.
     pub fn is_at_row_group_boundary(&self) -> bool {
         match &self.active {
-            ActiveRowGroup::Streaming(rg) => self.rg_is_done(rg),
-            ActiveRowGroup::FilterFirst(ff) => ff.rg.total_emitted_ever() == 0,
+            ActiveRowGroup::RowGroup(active) if active.resident.is_some() => {
+                !active.plan_popped || self.rg_is_done(&active.stepper)
+            }
+            ActiveRowGroup::RowGroup(active) => !active.plan_popped,
             ActiveRowGroup::Idle
             | ActiveRowGroup::Bloom(_)
             | ActiveRowGroup::PageIndex(_)
-            | ActiveRowGroup::FetchAll(_)
             | ActiveRowGroup::Failed(_) => true,
         }
     }
@@ -1196,35 +1336,43 @@ impl FileDecoder {
     pub fn tighten_limit(&mut self, remaining_rows: usize) {
         let mut budget = remaining_rows;
         match &mut self.active {
-            ActiveRowGroup::Streaming(rg) if rg.is_dynamic() => {
-                rg.tighten_dynamic(remaining_rows, &mut self.budget);
-                return;
-            }
-            ActiveRowGroup::Streaming(rg) => {
-                let keep = rg.rows_left().min(budget);
-                rg.tighten_static(keep);
+            ActiveRowGroup::RowGroup(active) if active.resident.is_some() => {
+                if active.is_dynamic() {
+                    active
+                        .stepper
+                        .tighten_dynamic(remaining_rows, &mut self.budget);
+                    return;
+                }
+                let keep = active.stepper.rows_left().min(budget);
+                active.stepper.tighten_static(keep);
                 budget -= keep;
             }
-            ActiveRowGroup::FilterFirst(ff) => {
-                ff.rg.tighten_dynamic(remaining_rows, &mut self.budget);
+            ActiveRowGroup::RowGroup(active) if active.strategy == FetchStrategy::FilterFirst => {
+                active
+                    .stepper
+                    .tighten_dynamic(remaining_rows, &mut self.budget);
                 if self.budget.limit == Some(0)
-                    && ff.rg.ready_rows() == 0
-                    && ff.rg.total_emitted_ever() == 0
+                    && active.stepper.ready_rows() == 0
+                    && !active.plan_popped
                 {
                     self.abandon_head_limit_reached();
                 }
                 return;
             }
-            ActiveRowGroup::FetchAll(fetch) if fetch.is_dynamic() => {
+            ActiveRowGroup::RowGroup(active) if active.is_dynamic() => {
                 if budget == 0 {
                     self.abandon_head_limit_reached();
                 }
             }
-            ActiveRowGroup::FetchAll(fetch) => {
-                let keep = fetch.limit_taken.min(budget);
-                if keep < fetch.limit_taken {
-                    fetch.selection = fetch.selection.slice_selected(0, keep);
-                    fetch.limit_taken = keep;
+            ActiveRowGroup::RowGroup(active) => {
+                let keep = active.limit_taken.min(budget);
+                if keep < active.limit_taken {
+                    if let Some(sel) = &mut active.pending_static_selection {
+                        let sliced = sel.slice_selected(0, keep);
+                        active.stepper.replace_unstarted_selection(&sliced);
+                        *sel = sliced;
+                    }
+                    active.limit_taken = keep;
                 }
                 budget -= keep;
                 if keep == 0 {
@@ -1246,12 +1394,14 @@ impl FileDecoder {
     /// of a batch of the row group [`Self::poll_batch`] decodes.
     pub fn memory_usage(&self) -> MemoryUsage {
         let buffered_compressed_bytes = match &self.active {
-            ActiveRowGroup::FetchAll(fetch) => fetch.store.buffered_bytes(),
-            ActiveRowGroup::FilterFirst(ff) => ff
-                .store
-                .buffered_bytes()
-                .saturating_add(self.rg_buffered_bytes(&ff.rg)),
-            ActiveRowGroup::Streaming(rg) => self.rg_buffered_bytes(rg),
+            ActiveRowGroup::RowGroup(active) => {
+                let stepper_bytes = if active.has_live_stepper() {
+                    self.rg_buffered_bytes(&active.stepper)
+                } else {
+                    0
+                };
+                active.store.buffered_bytes().saturating_add(stepper_bytes)
+            }
             ActiveRowGroup::Idle
             | ActiveRowGroup::Bloom(_)
             | ActiveRowGroup::PageIndex(_)
@@ -1259,9 +1409,9 @@ impl FileDecoder {
         };
         let decode_state_bytes = self
             .active
-            .active_rg()
-            .filter(|rg| !self.rg_is_done(rg))
-            .map_or(0, |rg| rg.estimated_decode_state_bytes() as u64);
+            .active_stepper()
+            .filter(|stepper| !self.rg_is_done(stepper))
+            .map_or(0, |stepper| stepper.estimated_decode_state_bytes() as u64);
         MemoryUsage {
             buffered_compressed_bytes,
             in_flight_request_bytes: self.ledger.in_flight_bytes(),
@@ -1273,8 +1423,8 @@ impl FileDecoder {
     /// place and of the reported row group decoders, and the skips.
     pub fn metrics(&self) -> DecodeMetrics {
         let mut metrics = self.metrics;
-        if let Some(rg) = self.active.active_rg() {
-            metrics.add(&rg.metrics());
+        if let Some(stepper) = self.active.active_stepper() {
+            metrics.add(&stepper.metrics());
         }
         metrics
     }
@@ -1286,20 +1436,18 @@ impl FileDecoder {
             return;
         }
         let prev = std::mem::replace(&mut self.active, ActiveRowGroup::Idle);
-        match &prev {
-            ActiveRowGroup::FetchAll(fetch) if !fetch.is_dynamic() => {
-                self.budget.offset += fetch.offset_taken;
+        if let ActiveRowGroup::RowGroup(active) = &prev {
+            if !active.is_dynamic() {
+                self.budget.offset += active.offset_taken;
                 if let Some(limit) = &mut self.budget.limit {
-                    *limit = limit.saturating_add(fetch.limit_taken);
+                    *limit = limit.saturating_add(active.limit_taken);
+                }
+            } else {
+                self.budget.offset += active.stepper.offset_consumed();
+                if let Some(limit) = &mut self.budget.limit {
+                    *limit = limit.saturating_add(active.stepper.ready_rows());
                 }
             }
-            ActiveRowGroup::FilterFirst(ff) => {
-                self.budget.offset += ff.rg.offset_consumed();
-                if let Some(limit) = &mut self.budget.limit {
-                    *limit = limit.saturating_add(ff.rg.ready_rows());
-                }
-            }
-            _ => {}
         }
         self.abandon_plan_requests(plan_idx);
     }
@@ -1349,24 +1497,24 @@ impl FileDecoder {
         self.ledger.abandon_all();
     }
 
-    /// Marks the `FilterFirst` slot owned by a declined or failed prefetch as
+    /// Marks the leaf slot owned by a declined or failed prefetch as
     /// [`SlotState::Declined`](plan::SlotState::Declined).
     fn mark_prefetch_declined(&mut self, key: ReqKey, id: RequestId) {
-        if let ReqKey::FilterFirst { plan_idx, slot } = key
-            && let ActiveRowGroup::FilterFirst(ff) = &mut self.active
-            && ff.plan_idx == plan_idx
+        if let ReqKey::Leaf { plan_idx, slot } = key
+            && let ActiveRowGroup::RowGroup(active) = &mut self.active
+            && active.plan_idx == plan_idx
         {
-            ff.store.mark_prefetch_declined(slot, id);
+            active.store.mark_prefetch_declined(slot, id);
         }
     }
 
     /// Abandons every request owned by `plan_idx`.
-    pub(super) fn abandon_plan_requests(&mut self, plan_idx: usize) {
+    fn abandon_plan_requests(&mut self, plan_idx: usize) {
         self.ledger.abandon_where(|key| key.plan_idx() == plan_idx);
     }
 
     /// Pops the front planned row group.
-    pub(super) fn pop_planned_row_group(&mut self) -> Option<PlannedRowGroup> {
+    fn pop_planned_row_group(&mut self) -> Option<PlannedRowGroup> {
         let planned = self.plan.pop_front()?;
         if planned.skip.is_none()
             && let Some(count) = self.to_come.get_mut(planned.row_group)
@@ -1386,249 +1534,197 @@ impl FileDecoder {
         })
     }
 
-    /// Adds the counters of the in-place streaming row group decoder to the file
-    /// decoder's, and transitions to [`ActiveRowGroup::Idle`].
-    fn finish_streaming(&mut self) {
-        if let ActiveRowGroup::Streaming(rg) =
-            std::mem::replace(&mut self.active, ActiveRowGroup::Idle)
-        {
-            self.metrics.add(&rg.metrics());
-        }
-    }
-
     /// Reports `row_group` as skipped (without decoding any page).
     fn skipped(&mut self, row_group: usize, reason: SkipReason) -> AdvanceStep {
         self.metrics.row_groups_pruned += 1;
         AdvanceStep::RowGroupSkipped { row_group, reason }
     }
 
-    /// Advances the front row group through `Bloom` -> `PageIndex` ->
-    /// `FetchAll` / `FilterFirst`.
+    /// Advances the front row group through `Bloom` -> `PageIndex` -> `RowGroup`.
     fn advance(&mut self, for_batch: bool) -> Result<AdvanceStep> {
-        loop {
-            match &self.active {
-                ActiveRowGroup::Bloom(stage)
-                    if self
-                        .ledger
-                        .has_matching(|key| key.plan_idx() == stage.plan_idx) =>
-                {
-                    return Ok(AdvanceStep::NeedIo);
-                }
-                ActiveRowGroup::PageIndex(stage)
-                    if self
-                        .ledger
-                        .has_matching(|key| key.plan_idx() == stage.plan_idx) =>
-                {
-                    return Ok(AdvanceStep::NeedIo);
-                }
-                ActiveRowGroup::FetchAll(fetch) if fetch.missing > 0 => {
-                    return Ok(AdvanceStep::NeedIo);
-                }
-                _ => {}
+        match &self.active {
+            ActiveRowGroup::Bloom(stage)
+                if self
+                    .ledger
+                    .has_matching(|key| key.plan_idx() == stage.plan_idx) =>
+            {
+                return Ok(AdvanceStep::NeedIo);
             }
-            match std::mem::replace(&mut self.active, ActiveRowGroup::Idle) {
-                ActiveRowGroup::Bloom(stage) => {
-                    let BloomStage {
-                        plan_idx,
-                        row_group,
-                        base_selection,
-                        filters,
-                        for_batch: stage_for_batch,
-                        mut loader,
-                    } = stage;
-                    let loaded = loader.poll_filters()?.unwrap_or_default();
-                    let by_leaf: HashMap<usize, par1_format::bloom_filter::Sbbf> = loaded
-                        .into_iter()
-                        .filter(|((rg, _), _)| *rg == row_group)
-                        .map(|((_, leaf), f)| (leaf, f))
-                        .collect();
-                    let parquet = self.metadata.parquet_metadata();
-                    let rg_meta = parquet.row_group(row_group);
-                    let res = probe_bloom(
-                        parquet.file_metadata(),
-                        rg_meta,
-                        &filters.chain.plan,
-                        &filters.chain.skip_filter,
-                        &by_leaf,
-                        StatisticsTrustPolicy::SpecCompliant,
-                    );
-                    match res {
-                        BloomPruningResult::Excluded => {
-                            self.pop_planned_row_group();
-                            return Ok(self.skipped(row_group, SkipReason::BloomPruned));
-                        }
-                        BloomPruningResult::DynamicExcluded => {
-                            self.pop_planned_row_group();
-                            return Ok(self.skipped(row_group, SkipReason::DynamicFilterPruned));
-                        }
-                        BloomPruningResult::Keep => {
-                            match self.enter_page_index_or_fetch(
-                                plan_idx,
-                                row_group,
-                                base_selection,
-                                Some(filters),
-                                for_batch && stage_for_batch,
-                            )? {
-                                AdvanceStep::Continue => continue,
-                                other => return Ok(other),
-                            }
-                        }
+            ActiveRowGroup::PageIndex(stage)
+                if self
+                    .ledger
+                    .has_matching(|key| key.plan_idx() == stage.plan_idx) =>
+            {
+                return Ok(AdvanceStep::NeedIo);
+            }
+            _ => {}
+        }
+        match std::mem::replace(&mut self.active, ActiveRowGroup::Idle) {
+            ActiveRowGroup::Bloom(stage) => {
+                let BloomStage {
+                    plan_idx,
+                    row_group,
+                    base_selection,
+                    filters,
+                    for_batch: stage_for_batch,
+                    mut loader,
+                } = stage;
+                let loaded = loader.poll_filters()?.unwrap_or_default();
+                let by_leaf: HashMap<usize, par1_format::bloom_filter::Sbbf> = loaded
+                    .into_iter()
+                    .filter(|((rg, _), _)| *rg == row_group)
+                    .map(|((_, leaf), f)| (leaf, f))
+                    .collect();
+                let parquet = self.metadata.parquet_metadata();
+                let rg_meta = parquet.row_group(row_group);
+                let res = probe_bloom(
+                    parquet.file_metadata(),
+                    rg_meta,
+                    &filters.chain.plan,
+                    &filters.chain.skip_filter,
+                    &by_leaf,
+                    StatisticsTrustPolicy::SpecCompliant,
+                );
+                return match res {
+                    BloomPruningResult::Excluded => {
+                        self.pop_planned_row_group();
+                        Ok(self.skipped(row_group, SkipReason::BloomPruned))
                     }
-                }
-                ActiveRowGroup::PageIndex(stage) => {
-                    let PageIndexStage {
+                    BloomPruningResult::DynamicExcluded => {
+                        self.pop_planned_row_group();
+                        Ok(self.skipped(row_group, SkipReason::DynamicFilterPruned))
+                    }
+                    BloomPruningResult::Keep => self.enter_page_index_or_fetch(
                         plan_idx,
                         row_group,
                         base_selection,
-                        filters,
-                        for_batch: stage_for_batch,
-                        loader,
-                        run_ci_pruning,
-                    } = stage;
-                    let loaded_pi = loader.finish_lenient();
-                    match self.apply_page_index_and_start_fetch(
-                        plan_idx,
-                        row_group,
-                        base_selection,
-                        filters,
+                        Some(filters),
                         for_batch && stage_for_batch,
-                        Some(&loaded_pi),
-                        run_ci_pruning,
-                    )? {
-                        AdvanceStep::Continue => continue,
-                        other => return Ok(other),
-                    }
-                }
-                ActiveRowGroup::FetchAll(fetch) => {
-                    let Some(planned) = self.pop_planned_row_group() else {
-                        return Err(ParquetError::general(
-                            "The decoder fetched a row group not in its plan",
-                        ));
-                    };
-                    debug_assert_eq!(fetch.plan_idx, planned.plan_idx);
-                    let leaf_page_indexes: Vec<_> = fetch
-                        .store
-                        .leaves()
-                        .iter()
-                        .filter_map(|l| l.plan.validated_oi.clone())
-                        .collect();
-                    let payload_page_indexes =
-                        payload_page_indexes_of(fetch.store.leaves().iter().map(|l| &l.plan));
-                    let chunks = fetch.store.into_chunks(&fetch.leaf_skipped_pages);
-                    return Ok(AdvanceStep::Ready(Box::new(self.row_group_decoder(
-                        planned.row_group,
-                        fetch.selection,
-                        chunks,
-                        fetch.filters,
-                        fetch.effective_batch_rows,
-                        fetch.window_rows,
-                        leaf_page_indexes,
-                        payload_page_indexes,
-                    ))));
-                }
-                ActiveRowGroup::Idle => {}
-                ActiveRowGroup::FilterFirst(_)
-                | ActiveRowGroup::Streaming(_)
-                | ActiveRowGroup::Failed(_) => {
-                    unreachable!("active decode/error states are handled before advance");
-                }
+                    ),
+                };
             }
+            ActiveRowGroup::PageIndex(stage) => {
+                let PageIndexStage {
+                    plan_idx,
+                    row_group,
+                    base_selection,
+                    filters,
+                    for_batch: stage_for_batch,
+                    loader,
+                    run_ci_pruning,
+                } = stage;
+                let loaded_pi = loader.finish_lenient();
+                return self.apply_page_index_and_start_fetch(
+                    plan_idx,
+                    row_group,
+                    base_selection,
+                    filters,
+                    for_batch && stage_for_batch,
+                    Some(&loaded_pi),
+                    run_ci_pruning,
+                );
+            }
+            ActiveRowGroup::RowGroup(active) => {
+                self.active = ActiveRowGroup::RowGroup(active);
+                return Ok(AdvanceStep::EnteredRowGroup);
+            }
+            ActiveRowGroup::Failed(err) => {
+                self.active = ActiveRowGroup::Failed(err);
+                self.check_failed()?;
+            }
+            ActiveRowGroup::Idle => {}
+        }
 
-            let Some(planned) = self.plan.front().cloned() else {
-                self.ledger.clear_abandoned();
-                return Ok(AdvanceStep::Finished);
-            };
-            let row_group = planned.row_group;
-            if let Some(reason) = self.skip_of(&planned) {
+        let Some(planned) = self.plan.front().cloned() else {
+            self.ledger.clear_abandoned();
+            return Ok(AdvanceStep::Finished);
+        };
+        let row_group = planned.row_group;
+        if let Some(reason) = self.skip_of(&planned) {
+            self.pop_planned_row_group();
+            return Ok(self.skipped(row_group, reason));
+        }
+
+        let rg_rows = self.row_count(row_group)?;
+        if rg_rows == 0 {
+            self.pop_planned_row_group();
+            return Ok(self.skipped(row_group, SkipReason::Empty));
+        }
+        if let Some(sel) = &planned.selection
+            && sel.selected_rows() == 0
+        {
+            self.pop_planned_row_group();
+            return Ok(self.skipped(row_group, SkipReason::Empty));
+        }
+        if self.budget.limit == Some(0) {
+            self.pop_planned_row_group();
+            return Ok(self.skipped(row_group, SkipReason::LimitReached));
+        }
+
+        if let Some(plan) = &self.filter_plan {
+            self.adaptive.sync_dynamic_generations(plan);
+        }
+
+        // Row-group statistics pruning (0 I/O).
+        let mut filters = match self.prune_rg_filters(&planned) {
+            Ok(filters) => filters,
+            Err(reason) => {
                 self.pop_planned_row_group();
                 return Ok(self.skipped(row_group, reason));
             }
+        };
 
-            let rg_rows = self.row_count(row_group)?;
-            if rg_rows == 0 {
-                self.pop_planned_row_group();
-                return Ok(self.skipped(row_group, SkipReason::Empty));
-            }
-            if let Some(sel) = &planned.selection
-                && sel.selected_rows() == 0
-            {
-                self.pop_planned_row_group();
-                return Ok(self.skipped(row_group, SkipReason::Empty));
-            }
-            if self.budget.limit == Some(0) {
-                self.pop_planned_row_group();
-                return Ok(self.skipped(row_group, SkipReason::LimitReached));
-            }
+        let base_selection = planned
+            .selection
+            .unwrap_or_else(|| RowSelection::all(rg_rows));
 
-            if let Some(plan) = &self.filter_plan {
-                self.adaptive.sync_dynamic_generations(plan);
-            }
-
-            // Row-group statistics pruning (0 I/O).
-            let mut filters = match self.prune_rg_filters(&planned) {
-                Ok(filters) => filters,
-                Err(reason) => {
-                    self.pop_planned_row_group();
-                    return Ok(self.skipped(row_group, reason));
-                }
-            };
-
-            let base_selection = planned
-                .selection
-                .unwrap_or_else(|| RowSelection::all(rg_rows));
-
-            // Whole-SBBF bloom filter pruning (when enabled and eligible).
-            if self.settings.pruning.bloom_filters
-                && let Some(rt) = &filters
-            {
-                let parquet = self.metadata.parquet_metadata();
-                let rg_meta = parquet.row_group(row_group);
-                let bloom_leaves = bloom_probe_targets(
-                    parquet.file_metadata(),
-                    rg_meta,
-                    &rt.chain.plan,
-                    &rt.chain.skip_filter,
-                    StatisticsTrustPolicy::SpecCompliant,
-                );
-                if !bloom_leaves.is_empty() {
-                    let targets: Vec<(usize, usize)> =
-                        bloom_leaves.into_iter().map(|c| (row_group, c)).collect();
-                    let mut loader = BloomFilterLoader::new(&self.metadata, &targets)?;
-                    let mut reqs = Vec::new();
-                    loader.drain_requests(&mut reqs);
-                    if !reqs.is_empty() {
-                        let filters = filters.take().expect("bloom targets come from filters");
-                        self.ledger.push_forwarded(
-                            ReqKey::Bloom {
-                                plan_idx: planned.plan_idx,
-                            },
-                            reqs,
-                        );
-                        self.active = ActiveRowGroup::Bloom(BloomStage {
+        // Whole-SBBF bloom filter pruning (when enabled and eligible).
+        if self.settings.pruning.bloom_filters
+            && let Some(rt) = &filters
+        {
+            let parquet = self.metadata.parquet_metadata();
+            let rg_meta = parquet.row_group(row_group);
+            let bloom_leaves = bloom_probe_targets(
+                parquet.file_metadata(),
+                rg_meta,
+                &rt.chain.plan,
+                &rt.chain.skip_filter,
+                StatisticsTrustPolicy::SpecCompliant,
+            );
+            if !bloom_leaves.is_empty() {
+                let targets: Vec<(usize, usize)> =
+                    bloom_leaves.into_iter().map(|c| (row_group, c)).collect();
+                let mut loader = BloomFilterLoader::new(&self.metadata, &targets)?;
+                let mut reqs = Vec::new();
+                loader.drain_requests(&mut reqs);
+                if !reqs.is_empty() {
+                    let filters = filters.take().expect("bloom targets come from filters");
+                    self.ledger.push_forwarded(
+                        ReqKey::Bloom {
                             plan_idx: planned.plan_idx,
-                            row_group,
-                            base_selection,
-                            filters,
-                            for_batch,
-                            loader,
-                        });
-                        return Ok(AdvanceStep::NeedIo);
-                    }
+                        },
+                        reqs,
+                    );
+                    self.active = ActiveRowGroup::Bloom(BloomStage {
+                        plan_idx: planned.plan_idx,
+                        row_group,
+                        base_selection,
+                        filters,
+                        for_batch,
+                        loader,
+                    });
+                    return Ok(AdvanceStep::NeedIo);
                 }
-            }
-
-            // Page Index pruning followed by FetchAll or FilterFirst.
-            match self.enter_page_index_or_fetch(
-                planned.plan_idx,
-                row_group,
-                base_selection,
-                filters,
-                for_batch,
-            )? {
-                AdvanceStep::Continue => {}
-                other => return Ok(other),
             }
         }
+
+        self.enter_page_index_or_fetch(
+            planned.plan_idx,
+            row_group,
+            base_selection,
+            filters,
+            for_batch,
+        )
     }
 
     /// Uses attached `PreparedMetadata::page_index()` (0 I/O), or lazily runs
@@ -1713,8 +1809,8 @@ impl FileDecoder {
     }
 
     /// Runs [`prune_pages`] (if enabled), reserves static offset/limit when
-    /// applicable, chooses `FetchAll` vs `FilterFirst`, and enters the data
-    /// fetch stage.
+    /// applicable, chooses [`FetchStrategy::RowGroup`] vs
+    /// [`FetchStrategy::FilterFirst`], and enters the row-group stage.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal stage hand-off carrying RG selection, filters, and optional provider"
@@ -1799,18 +1895,26 @@ impl FileDecoder {
         } else {
             self.output_columns == 0
         };
+        let rg_rows = self.row_count(row_group)?;
         if no_leaves {
             self.pop_planned_row_group();
-            return Ok(AdvanceStep::Ready(Box::new(self.row_group_decoder(
+            let stepper = RowGroupStepper::new(self.build_row_group_init(
                 row_group,
                 selection,
-                HashMap::new(),
                 filters,
                 eff_batch,
                 eff_batch,
                 Vec::new(),
                 Vec::new(),
-            ))));
+            ));
+            self.active = ActiveRowGroup::RowGroup(Box::new(ActiveRowGroupDecode::from_resident(
+                plan_idx,
+                row_group,
+                rg_rows,
+                stepper,
+                Resident::no_leaves(),
+            )));
+            return Ok(AdvanceStep::EnteredRowGroup);
         }
 
         let leaves = prepare_leaf_plans(
@@ -1823,7 +1927,7 @@ impl FileDecoder {
             provider,
             prevalidated_offset_indexes,
         )?;
-        let filter_first = resolve_fetch_policy(
+        let strategy = resolve_fetch_strategy(
             self.settings.fetch_policy,
             for_batch,
             dynamic,
@@ -1831,112 +1935,67 @@ impl FileDecoder {
             &leaves,
             &selection,
             &self.adaptive,
-        ) == FetchPolicy::FilterFirst;
+        );
         let win_rows = compute_window_rows(
             self.metadata.parquet_metadata().row_group(row_group),
             &self.columns,
             self.output_columns,
-            filter_first,
+            strategy == FetchStrategy::FilterFirst,
             self.settings.window_bytes,
             eff_batch,
         );
-
-        if filter_first {
-            let rg_rows = self.row_count(row_group)?;
-            let leaf_page_indexes: Vec<_> = leaves
-                .iter()
-                .filter_map(|l| l.validated_oi.clone())
-                .collect();
-            let payload_page_indexes = payload_page_indexes_of(leaves.iter());
-            let rg = RowGroupDecoder::new_incremental(self.build_row_group_init(
-                row_group,
-                selection,
-                HashMap::new(),
-                filters,
-                eff_batch,
-                win_rows,
-                leaf_page_indexes,
-                payload_page_indexes,
-            ));
-            self.active = ActiveRowGroup::FilterFirst(Box::new(FilterFirstStage {
-                plan_idx,
-                row_group,
-                rg_rows,
-                rg,
-                store: LeafFetchStore::for_filter_first(leaves),
-                phase: FilterFirstPhase::Idle,
-            }));
-            return Ok(AdvanceStep::EnteredFilterFirst);
-        }
-
-        let missing = self.start_fetch_all(
-            plan_idx,
+        let leaf_page_indexes: Vec<_> = leaves
+            .iter()
+            .filter_map(|l| l.validated_oi.clone())
+            .collect();
+        let payload_page_indexes = payload_page_indexes_of(leaves.iter());
+        let mut store = LeafFetchStore::for_strategy(strategy, leaves, &selection);
+        let pending_static_selection =
+            (strategy == FetchStrategy::RowGroup && !dynamic).then(|| selection.clone());
+        let stepper = RowGroupStepper::new(self.build_row_group_init(
             row_group,
             selection,
             filters,
-            offset_taken,
-            limit_taken,
-            leaves,
             eff_batch,
             win_rows,
-        );
-        Ok(if missing == 0 {
-            AdvanceStep::Continue
-        } else {
-            AdvanceStep::NeedIo
-        })
-    }
-
-    /// Starts [`ActiveRowGroup::FetchAll`] for `leaves` issuing every extent
-    /// with [`IoIntent::Required`], returning the count of pending extents.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper populating FetchAllStage"
-    )]
-    fn start_fetch_all(
-        &mut self,
-        plan_idx: usize,
-        row_group: usize,
-        selection: RowSelection,
-        filters: Option<FilterRuntime>,
-        offset_taken: usize,
-        limit_taken: usize,
-        leaves: Vec<LeafFetchPlan>,
-        effective_batch_rows: usize,
-        window_rows: usize,
-    ) -> usize {
-        let (mut store, planned, leaf_skipped_pages) =
-            LeafFetchStore::for_fetch_all(leaves, &selection);
-        let missing = planned.len();
-        for extent in planned {
-            let (kind, page) = extent.slot.kind.range_kind_and_page();
-            let id = self.ledger.issue(
-                ReqKey::FetchAll {
-                    plan_idx,
-                    slot: extent.slot,
-                },
-                extent.range,
-                IoIntent::Required,
-                kind,
+            leaf_page_indexes,
+            payload_page_indexes,
+        ));
+        let missing = if strategy == FetchStrategy::RowGroup {
+            let mut projected = self.ledger.total_committed_bytes();
+            store.request_range(
+                &mut self.ledger,
+                plan_idx,
                 row_group,
-                extent.leaf,
-                page,
-            );
-            store.set_in_flight(extent.slot, id, IoIntent::Required);
-        }
-        self.active = ActiveRowGroup::FetchAll(FetchAllStage {
+                ColumnUsage::ALL,
+                0..rg_rows,
+                IoIntent::Required,
+                u64::MAX,
+                &mut projected,
+            )
+        } else {
+            false
+        };
+        self.active = ActiveRowGroup::RowGroup(Box::new(ActiveRowGroupDecode {
             plan_idx,
-            selection,
-            filters,
+            row_group,
+            rg_rows,
+            strategy,
             offset_taken,
             limit_taken,
-            leaf_skipped_pages,
+            pending_static_selection,
+            plan_popped: false,
+            had_batch_poll: false,
+            handoff_range: None,
+            resident: None,
+            stepper,
             store,
-            missing,
-            effective_batch_rows,
-            window_rows,
-        });
-        missing
+        }));
+        Ok(if missing {
+            AdvanceStep::NeedIo
+        } else {
+            AdvanceStep::EnteredRowGroup
+        })
     }
 
     /// Runs row-group statistics pruning for `planned`: returns `Ok(None)` when
@@ -1990,8 +2049,7 @@ impl FileDecoder {
         }
     }
 
-    /// Assembles a [`RowGroupInit`] shared by bulk and incremental
-    /// [`RowGroupDecoder`] construction.
+    /// Assembles a [`RowGroupInit`] for [`RowGroupStepper::new`].
     #[expect(
         clippy::too_many_arguments,
         reason = "internal helper assembling resolved row-group initialization inputs"
@@ -2000,7 +2058,6 @@ impl FileDecoder {
         &self,
         row_group: usize,
         selection: RowSelection,
-        chunks: HashMap<usize, row_group::LeafChunk>,
         filters: Option<FilterRuntime>,
         effective_batch_rows: usize,
         window_rows: usize,
@@ -2021,7 +2078,6 @@ impl FileDecoder {
             schema: Arc::clone(&self.schema),
             columns: Arc::clone(&self.columns),
             output_columns: self.output_columns,
-            chunks,
             batch_size,
             batch_bytes: self.settings.batch_bytes,
             window_rows,
@@ -2033,34 +2089,6 @@ impl FileDecoder {
             dictionary_pruning: self.settings.pruning.dictionary_pages,
             dict_filter_budget,
         }
-    }
-
-    /// A [`RowGroupDecoder`] for `selection` of `row_group`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal constructor forwarding resolved row-group decode inputs"
-    )]
-    fn row_group_decoder(
-        &self,
-        row_group: usize,
-        selection: RowSelection,
-        chunks: HashMap<usize, row_group::LeafChunk>,
-        filters: Option<FilterRuntime>,
-        effective_batch_rows: usize,
-        window_rows: usize,
-        leaf_page_indexes: Vec<crate::metadata::validate::ValidatedOffsetIndex>,
-        payload_page_indexes: Vec<(usize, crate::metadata::validate::ValidatedOffsetIndex)>,
-    ) -> RowGroupDecoder {
-        RowGroupDecoder::new(self.build_row_group_init(
-            row_group,
-            selection,
-            chunks,
-            filters,
-            effective_batch_rows,
-            window_rows,
-            leaf_page_indexes,
-            payload_page_indexes,
-        ))
     }
 
     /// The number of rows of `row_group`, per the footer.

@@ -10,6 +10,7 @@ use super::{
     DecodeResult, Fields, MetadataOptions, footer_error, lossy_string, read_list, require,
 };
 use crate::errors::{ParquetError, Result};
+use crate::metadata::fields::*;
 use crate::metadata::{FileMetaData, KeyValue, PARQUET_MAGIC, ParquetMetaData};
 use crate::schema::SchemaDescriptor;
 use crate::thrift::{Decoder, ElementType, FieldType, ThriftError};
@@ -174,12 +175,12 @@ pub fn decode_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<Par
     let mut fields = Fields::default();
     while let Some(f) = fields.next(&mut r).map_err(footer_error)? {
         match (f.id, f.ty) {
-            (1, FieldType::I32) => version = Some(r.i32().map_err(footer_error)?),
-            (2, FieldType::List) => schema = Some(read_schema(&mut r, buf.len())?),
-            (3, FieldType::I64) => num_rows = Some(r.i64().map_err(footer_error)?),
+            (FIELD_FM_VERSION, FieldType::I32) => version = Some(r.i32().map_err(footer_error)?),
+            (FIELD_FM_SCHEMA, FieldType::List) => schema = Some(read_schema(&mut r, buf.len())?),
+            (FIELD_FM_NUM_ROWS, FieldType::I64) => num_rows = Some(r.i64().map_err(footer_error)?),
             // The schema cannot change after the row groups are decoded
             // against it: a field cannot occur twice.
-            (4, FieldType::List) => match &schema {
+            (FIELD_FM_ROW_GROUPS, FieldType::List) => match &schema {
                 Some(schema) => row_groups = Some(read_row_groups(&mut r, schema, options)?),
                 None => {
                     let start = r.as_slice();
@@ -189,13 +190,13 @@ pub fn decode_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<Par
                     deferred_row_groups = Some(&start[..start.len() - r.remaining()]);
                 }
             },
-            (5, FieldType::List) => {
+            (FIELD_FM_KEY_VALUE_METADATA, FieldType::List) => {
                 key_value_metadata = Some(read_key_values(&mut r).map_err(footer_error)?);
             }
-            (6, FieldType::Binary) => {
+            (FIELD_FM_CREATED_BY, FieldType::Binary) => {
                 created_by = Some(lossy_string(r.binary().map_err(footer_error)?));
             }
-            (7, FieldType::List) => {
+            (FIELD_FM_COLUMN_ORDERS, FieldType::List) => {
                 let orders = read_list(&mut r, ElementType::Struct, 1, read_column_order);
                 column_orders = Some(orders.map_err(footer_error)?);
             }
@@ -311,20 +312,24 @@ fn file_summary(r: &mut Decoder<'_>) -> DecodeResult<FileSummary> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::I32) => {
+            (FIELD_FM_VERSION, FieldType::I32) => {
                 summary.version = r.i32()?;
                 seen |= 1;
             }
-            (3, FieldType::I64) => {
+            (FIELD_FM_NUM_ROWS, FieldType::I64) => {
                 summary.num_rows = r.i64()?;
                 seen |= 2;
             }
-            (4, FieldType::List) => {
+            (FIELD_FM_ROW_GROUPS, FieldType::List) => {
                 summary.num_row_groups = ColumnChunkSkipper::new().skip_row_groups(r)?;
                 seen |= 4;
             }
-            (5, FieldType::List) => summary.key_value_metadata = Some(read_key_values(r)?),
-            (6, FieldType::Binary) => summary.created_by = Some(lossy_string(r.binary()?)),
+            (FIELD_FM_KEY_VALUE_METADATA, FieldType::List) => {
+                summary.key_value_metadata = Some(read_key_values(r)?);
+            }
+            (FIELD_FM_CREATED_BY, FieldType::Binary) => {
+                summary.created_by = Some(lossy_string(r.binary()?));
+            }
             _ => r.skip(f.ty)?,
         }
     }
@@ -338,8 +343,8 @@ fn read_key_values(r: &mut Decoder<'_>) -> DecodeResult<Vec<KeyValue>> {
         let mut fields = Fields::default();
         while let Some(f) = fields.next(r)? {
             match (f.id, f.ty) {
-                (1, FieldType::Binary) => key = Some(lossy_string(r.binary()?)),
-                (2, FieldType::Binary) => value = Some(lossy_string(r.binary()?)),
+                (FIELD_KV_KEY, FieldType::Binary) => key = Some(lossy_string(r.binary()?)),
+                (FIELD_KV_VALUE, FieldType::Binary) => value = Some(lossy_string(r.binary()?)),
                 _ => r.skip(f.ty)?,
             }
         }
@@ -361,9 +366,11 @@ fn read_column_order(r: &mut Decoder<'_>) -> DecodeResult<ColumnOrder> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         let member = match (f.id, f.ty) {
-            (1, FieldType::Struct) => ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
-            (2, FieldType::Struct) => ColumnOrder::IEEE_754_TOTAL_ORDER,
-            (3, FieldType::Struct) => ColumnOrder::INT96_TIMESTAMP_ORDER,
+            (FIELD_CO_TYPE_DEFINED, FieldType::Struct) => {
+                ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)
+            }
+            (FIELD_CO_IEEE_754, FieldType::Struct) => ColumnOrder::IEEE_754_TOTAL_ORDER,
+            (FIELD_CO_INT96, FieldType::Struct) => ColumnOrder::INT96_TIMESTAMP_ORDER,
             _ => ColumnOrder::_Unknown,
         };
         r.skip(f.ty)?;

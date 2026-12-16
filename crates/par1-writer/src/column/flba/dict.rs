@@ -9,14 +9,11 @@
 //! table over the dictionary page. Either way the dictionary page is kept as
 //! PLAIN `FIXED_LEN_BYTE_ARRAY` values, with no length prefixes.
 
-use std::hash::BuildHasher;
-
 use par1_format::errors::{ParquetError, Result};
 
 use super::super::dictionary::Interner;
 use super::input::by_width;
-use par1_kernel::dict::hash::fold;
-use par1_kernel::dict::{Bits, FixedDictionary, FixedValue};
+use par1_kernel::dict::{Bits, FixedDictionary, FixedValue, WideTable};
 
 /// Probe length, in buckets of [`FixedDictionary`] or slots of [`WideTable`],
 /// that signals colliding input, abandoning the dictionary.
@@ -149,133 +146,6 @@ impl<K: Bits + FixedValue<Bits = K> + Ord> Keyed<K> {
     }
 }
 
-/// Open-addressing table of the keys of values longer than 16 bytes, which
-/// are compared against the dictionary page.
-#[derive(Debug)]
-struct WideTable {
-    /// Key plus one per slot, 0 if empty; at most half are used
-    slots: Vec<u32>,
-    bits: u32,
-    seed: u64,
-    max_probe: usize,
-}
-
-const WIDE_MIN_BITS: u32 = 6;
-
-impl WideTable {
-    fn new() -> Self {
-        Self {
-            slots: vec![0; 1 << WIDE_MIN_BITS],
-            bits: WIDE_MIN_BITS,
-            seed: std::collections::hash_map::RandomState::new()
-                .hash_one(0x5eed_u64)
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                | 1,
-            max_probe: 0,
-        }
-    }
-
-    #[inline]
-    fn hash(&self, v: &[u8]) -> u64 {
-        let mut h = self.seed;
-        let (words, rest) = v.as_chunks::<8>();
-
-        for w in words {
-            h = fold(h ^ u64::from_le_bytes(*w), 0x9e37_79b9_7f4a_7c15);
-        }
-
-        let mut tail = [0u8; 8];
-        tail[..rest.len()].copy_from_slice(rest);
-        fold(h ^ u64::from_le_bytes(tail), 0xff51_afd7_ed55_8ccd)
-    }
-
-    fn home(&self, v: &[u8]) -> usize {
-        (self.hash(v).wrapping_mul(self.seed) >> (64 - self.bits)) as usize
-    }
-
-    /// Doubles the table, which holds the `len` values of `page`.
-    fn grow(&mut self, page: &[u8], width: usize) -> Result<()> {
-        if self.bits >= 31 {
-            return Err(ParquetError::general(
-                "too many distinct values for the dictionary",
-            ));
-        }
-
-        self.bits += 1;
-        self.slots.clear();
-        self.slots.resize(1 << self.bits, 0);
-        self.max_probe = 0;
-        let mask = self.slots.len() - 1;
-
-        for (k, v) in page.chunks_exact(width).enumerate() {
-            let mut pos = self.home(v);
-            let mut dist = 0;
-            while self.slots[pos] != 0 {
-                pos = (pos + 1) & mask;
-                dist += 1;
-            }
-
-            self.slots[pos] = k as u32 + 1;
-            self.max_probe = self.max_probe.max(dist);
-        }
-
-        Ok(())
-    }
-
-    fn intern(
-        &mut self,
-        values: &[u8],
-        width: usize,
-        page: &mut Vec<u8>,
-        keys: &mut Vec<u32>,
-    ) -> Result<()> {
-        let start = keys.len();
-
-        for v in values.chunks_exact(width) {
-            let len = page.len() / width;
-
-            if 2 * (len + 1) > self.slots.len()
-                && let Err(e) = self.grow(page, width)
-            {
-                keys.truncate(start);
-                return Err(e);
-            }
-
-            let mask = self.slots.len() - 1;
-            let mut pos = self.home(v);
-            let mut dist = 0;
-            let key = loop {
-                match self.slots[pos] {
-                    0 => {
-                        self.slots[pos] = len as u32 + 1;
-                        page.extend_from_slice(v);
-                        self.max_probe = self.max_probe.max(dist);
-                        break len as u32;
-                    }
-                    s => {
-                        let k = (s - 1) as usize;
-                        if &page[k * width..(k + 1) * width] == v {
-                            break k as u32;
-                        }
-                    }
-                }
-
-                pos = (pos + 1) & mask;
-                dist += 1;
-            };
-
-            keys.push(key);
-        }
-
-        Ok(())
-    }
-
-    fn clear(&mut self) {
-        self.slots.fill(0);
-        self.max_probe = 0;
-    }
-}
-
 #[derive(Debug)]
 enum Kernel {
     U32(Keyed<u32>),
@@ -339,7 +209,7 @@ impl FlbaDictionary {
             Kernel::U32(k) => k.dict.max_probe_len(),
             Kernel::U64(k) => k.dict.max_probe_len(),
             Kernel::U128(k) => k.dict.max_probe_len(),
-            Kernel::Wide(t) => t.max_probe,
+            Kernel::Wide(t) => t.max_probe_len(),
         }
     }
 

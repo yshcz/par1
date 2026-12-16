@@ -168,13 +168,22 @@ unsafe impl par1_ir::BufOwner for ArrowBufferOwner {
 }
 
 /// Borrows a validity mask from Arrow, omitting an absent or all-valid bitmap.
-/// Use [`par1_ir::Mask::window`] to select rows relative to the array.
+/// Use [`par1_ir::BitSlice::window`] to select rows relative to the array.
 #[cfg(feature = "writer")]
 #[must_use]
-pub(crate) fn mask(nulls: Option<&arrow_buffer::NullBuffer>) -> Option<par1_ir::Mask<'_>> {
+pub(crate) fn mask(nulls: Option<&arrow_buffer::NullBuffer>) -> Option<par1_ir::BitSlice<'_>> {
     nulls.filter(|n| n.null_count() != 0).map(|n| {
-        par1_ir::Mask::with_valid(n.validity(), n.offset(), n.len(), n.len() - n.null_count())
-            .expect("Arrow null buffer bounds match its bitmap")
+        // SAFETY: `arrow_buffer::NullBuffer` guarantees `null_count()` equals
+        // the exact cleared-bit count for `n.offset()..n.offset() + n.len()`.
+        unsafe {
+            par1_ir::BitSlice::with_valid_unchecked(
+                n.validity(),
+                n.offset(),
+                n.len(),
+                n.len() - n.null_count(),
+            )
+        }
+        .expect("Arrow null buffer bounds match its bitmap")
     })
 }
 

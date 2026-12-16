@@ -32,7 +32,7 @@ pub use compress::Compressor;
 #[cfg(all(feature = "snap", feature = "test-utils"))]
 #[doc(hidden)]
 pub use decompress::snappy_variants;
-pub use decompress::{Decompressor, StreamBuf, StreamState};
+pub use decompress::{DecompressStream, Decompressor};
 
 /// The largest page body, compressed or not, that a page header can describe.
 pub const MAX_PAGE_LEN: usize = i32::MAX as usize;

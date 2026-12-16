@@ -78,6 +78,7 @@ use crate::types::{ColumnOrder, CompressionCodec, Encoding, EncodingMask, PageTy
 
 mod decode;
 mod encode;
+mod fields;
 mod page_index;
 mod row_group;
 mod writer_version;
@@ -396,6 +397,51 @@ impl Default for ColumnChunkMetaData {
     }
 }
 
+macro_rules! impl_field_accessors {
+    () => {};
+    ($(#[$doc:meta])* copy $get:ident, $set:ident, $with:ident => $field:ident: $ty:ty; $($rest:tt)*) => {
+        $(#[$doc])*
+        #[inline]
+        pub const fn $get(&self) -> $ty {
+            self.$field
+        }
+        impl_field_accessors!(@mut $set, $with => $field: $ty);
+        impl_field_accessors!($($rest)*);
+    };
+    ($(#[$doc:meta])* ref $get:ident, $set:ident, $with:ident => $field:ident: $ty:ty => $ret:ty; $($rest:tt)*) => {
+        $(#[$doc])*
+        #[inline]
+        pub fn $get(&self) -> $ret {
+            self.$field.as_ref()
+        }
+        impl_field_accessors!(@mut $set, $with => $field: $ty);
+        impl_field_accessors!($($rest)*);
+    };
+    ($(#[$doc:meta])* deref $get:ident, $set:ident, $with:ident => $field:ident: $ty:ty => $ret:ty; $($rest:tt)*) => {
+        $(#[$doc])*
+        #[inline]
+        pub fn $get(&self) -> $ret {
+            self.$field.as_deref()
+        }
+        impl_field_accessors!(@mut $set, $with => $field: $ty);
+        impl_field_accessors!($($rest)*);
+    };
+    (@mut $set:ident, $with:ident => $field:ident: $ty:ty) => {
+        #[doc = concat!("Sets `", stringify!($field), "`.")]
+        #[inline]
+        pub fn $set(&mut self, value: $ty) {
+            self.$field = value;
+        }
+
+        #[doc = concat!("Returns this metadata with `", stringify!($field), "` set.")]
+        #[inline]
+        pub fn $with(mut self, value: $ty) -> Self {
+            self.$field = value;
+            self
+        }
+    };
+}
+
 impl ColumnChunkMetaData {
     /// The metadata of an uncompressed chunk without pages.
     #[inline]
@@ -403,405 +449,51 @@ impl ColumnChunkMetaData {
         Self::default()
     }
 
-    /// The file that holds the chunk, relative to this one; `None` for this
-    /// file. Field 1 of `ColumnChunk`.
-    #[inline]
-    pub fn file_path(&self) -> Option<&str> {
-        self.file_path.as_deref()
-    }
-
-    /// Deprecated; writers set 0. Field 2 of `ColumnChunk`.
-    #[inline]
-    pub const fn file_offset(&self) -> i64 {
-        self.file_offset
-    }
-
-    /// The compression codec of the pages.
-    #[inline]
-    pub const fn compression(&self) -> CompressionCodec {
-        self.compression
-    }
-
-    /// The bitmask of encodings of the pages, levels included.
-    #[inline]
-    pub const fn encodings_mask(&self) -> EncodingMask {
-        self.encodings
-    }
-
-    /// The number of values, nulls included.
-    #[inline]
-    pub const fn num_values(&self) -> i64 {
-        self.num_values
-    }
-
-    /// The size of the pages, headers included, before compression.
-    #[inline]
-    pub const fn total_uncompressed_size(&self) -> i64 {
-        self.total_uncompressed_size
-    }
-
-    /// The size of the pages, headers included, as written.
-    #[inline]
-    pub const fn total_compressed_size(&self) -> i64 {
-        self.total_compressed_size
-    }
-
-    /// The offset of the first data page.
-    #[inline]
-    pub const fn data_page_offset(&self) -> i64 {
-        self.data_page_offset
-    }
-
-    /// The offset of the index page, if any.
-    #[inline]
-    pub const fn index_page_offset(&self) -> Option<i64> {
-        self.index_page_offset
-    }
-
-    /// The offset of the dictionary page, if any.
-    #[inline]
-    pub const fn dictionary_page_offset(&self) -> Option<i64> {
-        self.dictionary_page_offset
-    }
-
-    /// The statistics of the chunk.
-    #[inline]
-    pub fn statistics(&self) -> Option<&Statistics> {
-        self.statistics.as_ref()
-    }
-
-    /// The number of pages of each page type and encoding.
-    #[inline]
-    pub fn encoding_stats(&self) -> Option<&[PageEncodingStats]> {
-        self.encoding_stats.as_deref()
-    }
-
-    /// The file offset of the bloom filter.
-    #[inline]
-    pub const fn bloom_filter_offset(&self) -> Option<i64> {
-        self.bloom_filter_offset
-    }
-
-    /// The length of the bloom filter, header included.
-    #[inline]
-    pub const fn bloom_filter_length(&self) -> Option<i32> {
-        self.bloom_filter_length
-    }
-
-    /// The total length of the `BYTE_ARRAY` values, without their length
-    /// prefixes (`SizeStatistics`).
-    #[inline]
-    pub const fn unencoded_byte_array_data_bytes(&self) -> Option<i64> {
-        self.unencoded_byte_array_data_bytes
-    }
-
-    /// The repetition level histogram (`SizeStatistics`).
-    #[inline]
-    pub fn repetition_level_histogram(&self) -> Option<&LevelHistogram> {
-        self.repetition_level_histogram.as_ref()
-    }
-
-    /// The definition level histogram (`SizeStatistics`).
-    #[inline]
-    pub fn definition_level_histogram(&self) -> Option<&LevelHistogram> {
-        self.definition_level_histogram.as_ref()
-    }
-
-    /// The file offset of the offset index.
-    #[inline]
-    pub const fn offset_index_offset(&self) -> Option<i64> {
-        self.offset_index_offset
-    }
-
-    /// The length of the offset index.
-    #[inline]
-    pub const fn offset_index_length(&self) -> Option<i32> {
-        self.offset_index_length
-    }
-
-    /// The file offset of the column index.
-    #[inline]
-    pub const fn column_index_offset(&self) -> Option<i64> {
-        self.column_index_offset
-    }
-
-    /// The length of the column index.
-    #[inline]
-    pub const fn column_index_length(&self) -> Option<i32> {
-        self.column_index_length
-    }
-
-    /// Sets `file_path`.
-    #[inline]
-    pub fn set_file_path(&mut self, path: Option<String>) {
-        self.file_path = path;
-    }
-
-    /// Sets `file_offset`.
-    #[inline]
-    pub fn set_file_offset(&mut self, offset: i64) {
-        self.file_offset = offset;
-    }
-
-    /// Sets `compression`.
-    #[inline]
-    pub fn set_compression(&mut self, codec: CompressionCodec) {
-        self.compression = codec;
-    }
-
-    /// Sets the `encodings` bitmask.
-    #[inline]
-    pub fn set_encodings(&mut self, mask: EncodingMask) {
-        self.encodings = mask;
-    }
-
-    /// Sets `num_values`.
-    #[inline]
-    pub fn set_num_values(&mut self, n: i64) {
-        self.num_values = n;
-    }
-
-    /// Sets `total_uncompressed_size`.
-    #[inline]
-    pub fn set_total_uncompressed_size(&mut self, size: i64) {
-        self.total_uncompressed_size = size;
-    }
-
-    /// Sets `total_compressed_size`.
-    #[inline]
-    pub fn set_total_compressed_size(&mut self, size: i64) {
-        self.total_compressed_size = size;
-    }
-
-    /// Sets `data_page_offset`.
-    #[inline]
-    pub fn set_data_page_offset(&mut self, offset: i64) {
-        self.data_page_offset = offset;
-    }
-
-    /// Sets `index_page_offset`.
-    #[inline]
-    pub fn set_index_page_offset(&mut self, offset: Option<i64>) {
-        self.index_page_offset = offset;
-    }
-
-    /// Sets `dictionary_page_offset`.
-    #[inline]
-    pub fn set_dictionary_page_offset(&mut self, offset: Option<i64>) {
-        self.dictionary_page_offset = offset;
-    }
-
-    /// Sets `statistics`.
-    #[inline]
-    pub fn set_statistics(&mut self, stats: Option<Statistics>) {
-        self.statistics = stats;
-    }
-
-    /// Sets `encoding_stats`.
-    #[inline]
-    pub fn set_encoding_stats(&mut self, stats: Option<Vec<PageEncodingStats>>) {
-        self.encoding_stats = stats;
-    }
-
-    /// Sets `bloom_filter_offset`.
-    #[inline]
-    pub fn set_bloom_filter_offset(&mut self, offset: Option<i64>) {
-        self.bloom_filter_offset = offset;
-    }
-
-    /// Sets `bloom_filter_length`.
-    #[inline]
-    pub fn set_bloom_filter_length(&mut self, len: Option<i32>) {
-        self.bloom_filter_length = len;
-    }
-
-    /// Sets `unencoded_byte_array_data_bytes`.
-    #[inline]
-    pub fn set_unencoded_byte_array_data_bytes(&mut self, bytes: Option<i64>) {
-        self.unencoded_byte_array_data_bytes = bytes;
-    }
-
-    /// Sets `repetition_level_histogram`.
-    #[inline]
-    pub fn set_repetition_level_histogram(&mut self, hist: Option<LevelHistogram>) {
-        self.repetition_level_histogram = hist;
-    }
-
-    /// Sets `definition_level_histogram`.
-    #[inline]
-    pub fn set_definition_level_histogram(&mut self, hist: Option<LevelHistogram>) {
-        self.definition_level_histogram = hist;
-    }
-
-    /// Sets `offset_index_offset`.
-    #[inline]
-    pub fn set_offset_index_offset(&mut self, offset: Option<i64>) {
-        self.offset_index_offset = offset;
-    }
-
-    /// Sets `offset_index_length`.
-    #[inline]
-    pub fn set_offset_index_length(&mut self, len: Option<i32>) {
-        self.offset_index_length = len;
-    }
-
-    /// Sets `column_index_offset`.
-    #[inline]
-    pub fn set_column_index_offset(&mut self, offset: Option<i64>) {
-        self.column_index_offset = offset;
-    }
-
-    /// Sets `column_index_length`.
-    #[inline]
-    pub fn set_column_index_length(&mut self, len: Option<i32>) {
-        self.column_index_length = len;
-    }
-
-    /// Returns this metadata with `file_path` set.
-    #[inline]
-    pub fn with_file_path(mut self, path: Option<String>) -> Self {
-        self.file_path = path;
-        self
-    }
-
-    /// Returns this metadata with `file_offset` set.
-    #[inline]
-    pub fn with_file_offset(mut self, offset: i64) -> Self {
-        self.file_offset = offset;
-        self
-    }
-
-    /// Returns this metadata with `compression` set.
-    #[inline]
-    pub fn with_compression(mut self, codec: CompressionCodec) -> Self {
-        self.compression = codec;
-        self
-    }
-
-    /// Returns this metadata with `encodings` set.
-    #[inline]
-    pub fn with_encodings(mut self, mask: EncodingMask) -> Self {
-        self.encodings = mask;
-        self
-    }
-
-    /// Returns this metadata with `num_values` set.
-    #[inline]
-    pub fn with_num_values(mut self, n: i64) -> Self {
-        self.num_values = n;
-        self
-    }
-
-    /// Returns this metadata with `total_uncompressed_size` set.
-    #[inline]
-    pub fn with_total_uncompressed_size(mut self, size: i64) -> Self {
-        self.total_uncompressed_size = size;
-        self
-    }
-
-    /// Returns this metadata with `total_compressed_size` set.
-    #[inline]
-    pub fn with_total_compressed_size(mut self, size: i64) -> Self {
-        self.total_compressed_size = size;
-        self
-    }
-
-    /// Returns this metadata with `data_page_offset` set.
-    #[inline]
-    pub fn with_data_page_offset(mut self, offset: i64) -> Self {
-        self.data_page_offset = offset;
-        self
-    }
-
-    /// Returns this metadata with `index_page_offset` set.
-    #[inline]
-    pub fn with_index_page_offset(mut self, offset: Option<i64>) -> Self {
-        self.index_page_offset = offset;
-        self
-    }
-
-    /// Returns this metadata with `dictionary_page_offset` set.
-    #[inline]
-    pub fn with_dictionary_page_offset(mut self, offset: Option<i64>) -> Self {
-        self.dictionary_page_offset = offset;
-        self
-    }
-
-    /// Returns this metadata with `statistics` set.
-    #[inline]
-    pub fn with_statistics(mut self, stats: Option<Statistics>) -> Self {
-        self.statistics = stats;
-        self
-    }
-
-    /// Returns this metadata with `encoding_stats` set.
-    #[inline]
-    pub fn with_encoding_stats(mut self, stats: Option<Vec<PageEncodingStats>>) -> Self {
-        self.encoding_stats = stats;
-        self
-    }
-
-    /// Returns this metadata with `bloom_filter_offset` set.
-    #[inline]
-    pub fn with_bloom_filter_offset(mut self, offset: Option<i64>) -> Self {
-        self.bloom_filter_offset = offset;
-        self
-    }
-
-    /// Returns this metadata with `bloom_filter_length` set.
-    #[inline]
-    pub fn with_bloom_filter_length(mut self, len: Option<i32>) -> Self {
-        self.bloom_filter_length = len;
-        self
-    }
-
-    /// Returns this metadata with `unencoded_byte_array_data_bytes` set.
-    #[inline]
-    pub fn with_unencoded_byte_array_data_bytes(mut self, bytes: Option<i64>) -> Self {
-        self.unencoded_byte_array_data_bytes = bytes;
-        self
-    }
-
-    /// Returns this metadata with `repetition_level_histogram` set.
-    #[inline]
-    pub fn with_repetition_level_histogram(mut self, hist: Option<LevelHistogram>) -> Self {
-        self.repetition_level_histogram = hist;
-        self
-    }
-
-    /// Returns this metadata with `definition_level_histogram` set.
-    #[inline]
-    pub fn with_definition_level_histogram(mut self, hist: Option<LevelHistogram>) -> Self {
-        self.definition_level_histogram = hist;
-        self
-    }
-
-    /// Returns this metadata with `offset_index_offset` set.
-    #[inline]
-    pub fn with_offset_index_offset(mut self, offset: Option<i64>) -> Self {
-        self.offset_index_offset = offset;
-        self
-    }
-
-    /// Returns this metadata with `offset_index_length` set.
-    #[inline]
-    pub fn with_offset_index_length(mut self, len: Option<i32>) -> Self {
-        self.offset_index_length = len;
-        self
-    }
-
-    /// Returns this metadata with `column_index_offset` set.
-    #[inline]
-    pub fn with_column_index_offset(mut self, offset: Option<i64>) -> Self {
-        self.column_index_offset = offset;
-        self
-    }
-
-    /// Returns this metadata with `column_index_length` set.
-    #[inline]
-    pub fn with_column_index_length(mut self, len: Option<i32>) -> Self {
-        self.column_index_length = len;
-        self
+    impl_field_accessors! {
+        /// The file that holds the chunk, relative to this one; `None` for this
+        /// file. Field 1 of `ColumnChunk`.
+        deref file_path, set_file_path, with_file_path => file_path: Option<String> => Option<&str>;
+        /// Deprecated; writers set 0. Field 2 of `ColumnChunk`.
+        copy file_offset, set_file_offset, with_file_offset => file_offset: i64;
+        /// The compression codec of the pages.
+        copy compression, set_compression, with_compression => compression: CompressionCodec;
+        /// The bitmask of encodings of the pages, levels included.
+        copy encodings_mask, set_encodings, with_encodings => encodings: EncodingMask;
+        /// The number of values, nulls included.
+        copy num_values, set_num_values, with_num_values => num_values: i64;
+        /// The size of the pages, headers included, before compression.
+        copy total_uncompressed_size, set_total_uncompressed_size, with_total_uncompressed_size => total_uncompressed_size: i64;
+        /// The size of the pages, headers included, as written.
+        copy total_compressed_size, set_total_compressed_size, with_total_compressed_size => total_compressed_size: i64;
+        /// The offset of the first data page.
+        copy data_page_offset, set_data_page_offset, with_data_page_offset => data_page_offset: i64;
+        /// The offset of the index page, if any.
+        copy index_page_offset, set_index_page_offset, with_index_page_offset => index_page_offset: Option<i64>;
+        /// The offset of the dictionary page, if any.
+        copy dictionary_page_offset, set_dictionary_page_offset, with_dictionary_page_offset => dictionary_page_offset: Option<i64>;
+        /// The statistics of the chunk.
+        ref statistics, set_statistics, with_statistics => statistics: Option<Statistics> => Option<&Statistics>;
+        /// The number of pages of each page type and encoding.
+        deref encoding_stats, set_encoding_stats, with_encoding_stats => encoding_stats: Option<Vec<PageEncodingStats>> => Option<&[PageEncodingStats]>;
+        /// The file offset of the bloom filter.
+        copy bloom_filter_offset, set_bloom_filter_offset, with_bloom_filter_offset => bloom_filter_offset: Option<i64>;
+        /// The length of the bloom filter, header included.
+        copy bloom_filter_length, set_bloom_filter_length, with_bloom_filter_length => bloom_filter_length: Option<i32>;
+        /// The total length of the `BYTE_ARRAY` values, without their length
+        /// prefixes (`SizeStatistics`).
+        copy unencoded_byte_array_data_bytes, set_unencoded_byte_array_data_bytes, with_unencoded_byte_array_data_bytes => unencoded_byte_array_data_bytes: Option<i64>;
+        /// The repetition level histogram (`SizeStatistics`).
+        ref repetition_level_histogram, set_repetition_level_histogram, with_repetition_level_histogram => repetition_level_histogram: Option<LevelHistogram> => Option<&LevelHistogram>;
+        /// The definition level histogram (`SizeStatistics`).
+        ref definition_level_histogram, set_definition_level_histogram, with_definition_level_histogram => definition_level_histogram: Option<LevelHistogram> => Option<&LevelHistogram>;
+        /// The file offset of the offset index.
+        copy offset_index_offset, set_offset_index_offset, with_offset_index_offset => offset_index_offset: Option<i64>;
+        /// The length of the offset index.
+        copy offset_index_length, set_offset_index_length, with_offset_index_length => offset_index_length: Option<i32>;
+        /// The file offset of the column index.
+        copy column_index_offset, set_column_index_offset, with_column_index_offset => column_index_offset: Option<i64>;
+        /// The length of the column index.
+        copy column_index_length, set_column_index_length, with_column_index_length => column_index_length: Option<i32>;
     }
 
     /// The offset of the first page: the dictionary page if there is one,
@@ -867,29 +559,19 @@ impl FileMetaData {
         }
     }
 
-    /// The format version: 1 or 2.
-    #[inline]
-    pub const fn version(&self) -> i32 {
-        self.version
-    }
-
-    /// The number of rows of the file.
-    #[inline]
-    pub const fn num_rows(&self) -> i64 {
-        self.num_rows
-    }
-
-    /// The application that wrote the file.
-    #[inline]
-    pub fn created_by(&self) -> Option<&str> {
-        self.created_by.as_deref()
-    }
-
-    /// The key-value metadata; `Some` of an empty slice is written as an empty
-    /// list.
-    #[inline]
-    pub fn key_value_metadata(&self) -> Option<&[KeyValue]> {
-        self.key_value_metadata.as_deref()
+    impl_field_accessors! {
+        /// The format version: 1 or 2.
+        copy version, set_version, with_version => version: i32;
+        /// The number of rows of the file.
+        copy num_rows, set_num_rows, with_num_rows => num_rows: i64;
+        /// The application that wrote the file.
+        deref created_by, set_created_by, with_created_by => created_by: Option<String> => Option<&str>;
+        /// The key-value metadata; `Some` of an empty slice is written as an empty
+        /// list.
+        deref key_value_metadata, set_key_value_metadata, with_key_value_metadata => key_value_metadata: Option<Vec<KeyValue>> => Option<&[KeyValue]>;
+        /// One column order per leaf column. [`ColumnOrder::_Unknown`] cannot be
+        /// written.
+        deref column_orders, set_column_orders, with_column_orders => column_orders: Option<Vec<ColumnOrder>> => Option<&[ColumnOrder]>;
     }
 
     /// The schema.
@@ -904,82 +586,10 @@ impl FileMetaData {
         &self.schema_descr
     }
 
-    /// One column order per leaf column. [`ColumnOrder::_Unknown`] cannot be
-    /// written.
-    #[inline]
-    pub fn column_orders(&self) -> Option<&[ColumnOrder]> {
-        self.column_orders.as_deref()
-    }
-
-    /// Sets the format version.
-    #[inline]
-    pub fn set_version(&mut self, version: i32) {
-        self.version = version;
-    }
-
-    /// Sets the number of rows of the file.
-    #[inline]
-    pub fn set_num_rows(&mut self, num_rows: i64) {
-        self.num_rows = num_rows;
-    }
-
-    /// Sets `created_by`.
-    #[inline]
-    pub fn set_created_by(&mut self, created_by: Option<String>) {
-        self.created_by = created_by;
-    }
-
-    /// Sets `key_value_metadata`.
-    #[inline]
-    pub fn set_key_value_metadata(&mut self, key_value_metadata: Option<Vec<KeyValue>>) {
-        self.key_value_metadata = key_value_metadata;
-    }
-
     /// Sets `schema_descr`.
     #[inline]
     pub fn set_schema_descr(&mut self, schema_descr: Arc<SchemaDescriptor>) {
         self.schema_descr = schema_descr;
-    }
-
-    /// Sets `column_orders`.
-    #[inline]
-    pub fn set_column_orders(&mut self, column_orders: Option<Vec<ColumnOrder>>) {
-        self.column_orders = column_orders;
-    }
-
-    /// Returns this metadata with `version` set.
-    #[inline]
-    pub fn with_version(mut self, version: i32) -> Self {
-        self.version = version;
-        self
-    }
-
-    /// Returns this metadata with `num_rows` set.
-    #[inline]
-    pub fn with_num_rows(mut self, num_rows: i64) -> Self {
-        self.num_rows = num_rows;
-        self
-    }
-
-    /// Returns this metadata with `created_by` set.
-    #[inline]
-    pub fn with_created_by(mut self, created_by: Option<String>) -> Self {
-        self.created_by = created_by;
-        self
-    }
-
-    /// Returns this metadata with `key_value_metadata` set.
-    #[inline]
-    pub fn with_key_value_metadata(mut self, key_value_metadata: Option<Vec<KeyValue>>) -> Self {
-        self.key_value_metadata = key_value_metadata;
-        self
-    }
-
-    /// Returns this metadata with `column_orders` set.
-    #[inline]
-    pub fn with_column_orders(mut self, column_orders: Option<Vec<ColumnOrder>>) -> Self {
-        self.column_orders = column_orders;
-        self
     }
 
     /// The default column orders for `schema`: one per leaf, from

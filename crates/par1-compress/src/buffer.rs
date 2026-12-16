@@ -2,6 +2,10 @@
 
 use std::mem::MaybeUninit;
 
+use par1_format::errors::{ParquetError, Result as ParquetResult};
+
+use crate::decompress::reserve_failed;
+
 /// A byte buffer whose internal `Vec` length tracks the high-water mark of
 /// initialized bytes (`len <= buf.len() <= buf.capacity()`), so reusing or
 /// writing within previously initialized bytes needs no zero-fill.
@@ -74,10 +78,25 @@ impl SegmentBuf {
         &mut self.buf[range]
     }
 
+    /// High-water length of the initialized prefix (`self.len() <= self.init_len() <= self.capacity()`).
+    #[inline]
+    #[must_use]
+    pub fn init_len(&self) -> usize {
+        self.buf.len()
+    }
+
     /// Resets the logical length to zero while keeping the high-water mark.
     #[inline]
     pub fn clear(&mut self) {
         self.len = 0;
+    }
+
+    /// Resets both the logical length and initialized high-water mark to zero,
+    /// retaining allocated capacity.
+    #[inline]
+    pub fn reset_init(&mut self) {
+        self.len = 0;
+        self.buf.clear();
     }
 
     /// Shortens the logical length to `len` without lowering the high-water mark.
@@ -138,6 +157,85 @@ impl SegmentBuf {
         };
 
         (spare, initialized)
+    }
+
+    /// Prepares capacity for `prefix.len() + values_len` bytes, copying
+    /// `prefix` to the front and setting logical length to `prefix.len()`.
+    ///
+    /// Returns `Ok(true)` when the entire `prefix.len() + values_len` span was
+    /// already initialized in `self`, preserving the high-water mark across
+    /// reuse. Otherwise truncates the initialized prefix to `prefix.len()` and
+    /// returns `Ok(false)`.
+    pub(crate) fn prepare_with_prefix(
+        &mut self,
+        prefix: &[u8],
+        values_len: usize,
+    ) -> ParquetResult<bool> {
+        let total = prefix
+            .len()
+            .checked_add(values_len)
+            .ok_or_else(|| ParquetError::general("stream buffer length overflow"))?;
+        let wholly_init = if total <= self.buf.capacity() {
+            if self.buf.len() >= total {
+                self.buf[..prefix.len()].copy_from_slice(prefix);
+                true
+            } else {
+                self.buf.clear();
+                self.buf.extend_from_slice(prefix);
+                false
+            }
+        } else {
+            self.buf = Vec::new();
+            self.buf
+                .try_reserve_exact(total)
+                .map_err(|e| reserve_failed(total, &e))?;
+            self.buf.extend_from_slice(prefix);
+            false
+        };
+        self.len = prefix.len();
+        Ok(wholly_init)
+    }
+
+    /// Mutable uninitialized view over `[start..start + len]` inside allocated
+    /// capacity.
+    ///
+    /// Callers must never write `MaybeUninit::uninit()` into bytes below
+    /// `self.init_len()`.
+    #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
+    pub(crate) fn range_uninit_mut(&mut self, start: usize, len: usize) -> &mut [MaybeUninit<u8>] {
+        debug_assert!(
+            start
+                .checked_add(len)
+                .is_some_and(|end| end <= self.buf.capacity())
+        );
+        // SAFETY: `start + len <= self.buf.capacity()`, `&mut self` provides
+        // exclusive access, and `MaybeUninit<u8>` matches the layout of `u8`.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.buf.as_mut_ptr().add(start).cast::<MaybeUninit<u8>>(),
+                len,
+            )
+        }
+    }
+
+    /// Sets the logical length to `len`, updating the `Vec` high-water length
+    /// unless `preserve_init` indicates the backing buffer is already
+    /// initialized past `len`.
+    ///
+    /// # Safety
+    ///
+    /// `len <= self.capacity()`, all bytes in `[0..len]` must be initialized,
+    /// and when `preserve_init` is `true`, `len <= self.init_len()` must hold.
+    #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
+    pub(crate) unsafe fn set_logical_len(&mut self, len: usize, preserve_init: bool) {
+        debug_assert!(len <= self.buf.capacity());
+        if preserve_init {
+            debug_assert!(len <= self.buf.len());
+        } else {
+            // SAFETY: caller guarantees `buf[..len]` is initialized and within capacity.
+            unsafe { self.buf.set_len(len) };
+        }
+        self.len = len;
     }
 
     /// Advances the logical length by `n` bytes written through

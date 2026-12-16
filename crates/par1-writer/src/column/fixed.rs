@@ -16,11 +16,12 @@ use par1_kernel::validity::prefix_with_values;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
-use super::dictionary::{Dictionary, Interner};
+use super::dictionary::{Dictionary, Interner, Limits};
 use super::encoding::{OpenDelta, OpenDeltaEncoder};
 use super::input::{Borrowed, validity};
+use super::lifecycle::{DictFallbackBackend, DictFallbackEncoder, DictTaken};
 use super::mask_window;
-use super::values::{Decision, PageStats, Step, ValueEncoder, ValuesPage, valid_values};
+use super::values::{PageStats, Step, ValuesPage, valid_values};
 use crate::leaf::{FlatValuesView, LeafColumnData};
 use crate::stats::IndexOrder;
 
@@ -48,40 +49,6 @@ impl<E: OpenDeltaEncoder> FallbackEncoding<E> {
     pub(crate) fn clear(&mut self) {
         if let Self::Delta(open) = self {
             open.clear();
-        }
-    }
-}
-
-/// Active encoding phase of a fixed-width column chunk.
-pub(crate) enum EncodeMode<D, F> {
-    Dict(D),
-    Fallback(F),
-}
-
-/// Owns the chunk's dictionary and fallback encoding buffers together so
-/// transitions preserve any emitted dictionary page and reuse allocations
-/// across row groups.
-struct ModeState<D, E> {
-    dict: Dictionary<D>,
-    fallback: FallbackEncoding<E>,
-}
-
-impl<D: Interner, E> ModeState<D, E> {
-    fn as_ref(&self) -> EncodeMode<&Dictionary<D>, &FallbackEncoding<E>> {
-        if self.dict.is_fallback() {
-            EncodeMode::Fallback(&self.fallback)
-        } else {
-            EncodeMode::Dict(&self.dict)
-        }
-    }
-
-    fn as_mut(
-        &mut self,
-    ) -> EncodeMode<&mut Dictionary<D>, (&mut Dictionary<D>, &mut FallbackEncoding<E>)> {
-        if self.dict.is_fallback() {
-            EncodeMode::Fallback((&mut self.dict, &mut self.fallback))
-        } else {
-            EncodeMode::Dict(&mut self.dict)
         }
     }
 }
@@ -173,27 +140,17 @@ pub(crate) trait FixedCodec: Send {
     fn clear_remap(&mut self);
 }
 
-/// Shared [`ValueEncoder`] for fixed-width physical column types.
-pub(crate) struct FixedColumnEncoder<C: FixedCodec> {
+/// Fixed-width backend plugged into [`DictFallbackEncoder`].
+pub(crate) struct FixedBackend<C: FixedCodec> {
     codec: C,
     fallback_rows: usize,
-    mode: ModeState<C::Interner, C::Delta>,
     observer: C::Observer,
-    hashes: Option<Box<ChunkHashes>>,
 }
 
-impl<C: FixedCodec> fmt::Debug for FixedColumnEncoder<C> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct(self.codec.debug_name())
-            .field("width", &self.codec.width())
-            .field("fallback_rows", &self.fallback_rows)
-            .field("dict", &self.mode.dict)
-            .field("fallback", &self.mode.fallback.encoding())
-            .finish_non_exhaustive()
-    }
-}
+/// Shared [`ValueEncoder`](super::values::ValueEncoder) for fixed-width physical column types.
+pub(crate) type FixedColumnEncoder<C> = DictFallbackEncoder<FixedBackend<C>>;
 
-impl<C: FixedCodec> FixedColumnEncoder<C> {
+impl<C: FixedCodec> DictFallbackEncoder<FixedBackend<C>> {
     pub(crate) fn new(
         codec: C,
         fallback_rows: usize,
@@ -201,33 +158,27 @@ impl<C: FixedCodec> FixedColumnEncoder<C> {
         fallback: FallbackEncoding<C::Delta>,
         observer: C::Observer,
     ) -> Self {
-        Self {
-            codec,
-            fallback_rows,
-            mode: ModeState { dict, fallback },
-            observer,
-            hashes: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn dict_mut(&mut self) -> &mut Dictionary<C::Interner> {
-        &mut self.mode.dict
+        Self::from_parts(
+            FixedBackend {
+                codec,
+                fallback_rows,
+                observer,
+            },
+            dict,
+            fallback,
+        )
     }
 
     #[cfg(test)]
     pub(super) fn observer_mut(&mut self) -> &mut C::Observer {
-        &mut self.observer
+        &mut self.backend_mut().observer
     }
+}
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "borrows FixedColumnEncoder fields disjointly from EncodeMode"
-    )]
+impl<C: FixedCodec> FixedBackend<C> {
     fn delta_step(
-        codec: &mut C,
+        &mut self,
         open: &mut OpenDelta<C::Delta>,
-        observer: &mut C::Observer,
         hashes: Option<&mut ChunkHashes>,
         array: &LeafColumnData,
         offset: usize,
@@ -241,33 +192,41 @@ impl<C: FixedCodec> FixedColumnEncoder<C> {
             return Ok(Step::FlushPage);
         }
 
-        let width = codec.width();
-        codec.with_gathered_values(array, offset, rows, values, |gathered| {
-            observer.observe_values(gathered);
-            if let Some(hashes) = hashes {
-                C::hash_values(width, hashes, gathered)?;
-            }
-            C::put_delta(width, &mut open.encoder, &mut open.staged, gathered)
-        })?;
+        let width = self.codec.width();
+        let observer = &mut self.observer;
+        self.codec
+            .with_gathered_values(array, offset, rows, values, |gathered| {
+                observer.observe_values(gathered);
+                if let Some(hashes) = hashes {
+                    C::hash_values(width, hashes, gathered)?;
+                }
+                C::put_delta(width, &mut open.encoder, &mut open.staged, gathered)
+            })?;
         open.took(values);
         Ok(Step::Took { rows, values })
     }
 
     fn encode_fallback(
-        codec: &mut C,
+        &mut self,
         fallback: &mut FallbackEncoding<C::Delta>,
-        observer: &mut C::Observer,
         mut hashes: Option<&mut ChunkHashes>,
         segments: &[Segment],
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        let width = codec.width();
+        let width = self.codec.width();
+        let observer = &mut self.observer;
         match fallback {
             FallbackEncoding::Plain => {
                 let start = out.len();
                 for s in segments {
                     let values = s.len - s.nulls;
-                    codec.append_plain_segment(s.array.as_ref(), s.offset, s.len, values, out)?;
+                    self.codec.append_plain_segment(
+                        s.array.as_ref(),
+                        s.offset,
+                        s.len,
+                        values,
+                        out,
+                    )?;
                 }
                 let encoded = &out[start..];
                 if let Some(hashes) = hashes {
@@ -280,7 +239,7 @@ impl<C: FixedCodec> FixedColumnEncoder<C> {
                 split.begin(out, total);
                 for s in segments {
                     let values = s.len - s.nulls;
-                    codec.with_gathered_values(
+                    self.codec.with_gathered_values(
                         s.array.as_ref(),
                         s.offset,
                         s.len,
@@ -304,174 +263,144 @@ impl<C: FixedCodec> FixedColumnEncoder<C> {
     }
 }
 
-fn plan_dict_step<D: Interner>(
-    dict: &mut Dictionary<D>,
-    array: &LeafColumnData,
-    offset: usize,
-    rows: usize,
-    width: usize,
-    force: bool,
-) -> Result<std::result::Result<(usize, usize), Step>> {
-    let limits = dict.limits(rows, force);
-    let mut by_bytes = limits.bytes / width;
-    if by_bytes == 0 && limits.force_first {
-        by_bytes = 1;
-    }
-    let (rows, values) = prefix_with_values(
-        mask_window(validity(array), offset, limits.rows)?,
-        limits.rows,
-        limits.values.min(by_bytes),
-    );
-    if rows == 0 {
-        return Ok(Err(dict.blocked()));
-    }
-    Ok(Ok((rows, values)))
-}
+impl<C: FixedCodec> DictFallbackBackend for FixedBackend<C> {
+    type Interner = C::Interner;
+    type Fallback = FallbackEncoding<C::Delta>;
 
-impl<C: FixedCodec> ValueEncoder for FixedColumnEncoder<C> {
+    fn fmt_debug(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        dict: &Dictionary<Self::Interner>,
+        fallback: &Self::Fallback,
+    ) -> fmt::Result {
+        f.debug_struct(self.codec.debug_name())
+            .field("width", &self.codec.width())
+            .field("fallback_rows", &self.fallback_rows)
+            .field("dict", dict)
+            .field("fallback", &fallback.encoding())
+            .finish_non_exhaustive()
+    }
+
     fn check_array(&mut self, array: &LeafColumnData) -> Result<()> {
         self.codec.check_array(array)
     }
 
-    fn page_rows(&self) -> usize {
-        match self.mode.as_ref() {
-            EncodeMode::Fallback(_) => self.fallback_rows,
-            EncodeMode::Dict(dict) => dict.page_rows(),
-        }
+    fn fallback_page_rows(&self, _dict: &Dictionary<Self::Interner>) -> usize {
+        self.fallback_rows
     }
 
-    fn step(
+    fn step_dict(
         &mut self,
+        dict: &mut Dictionary<Self::Interner>,
+        limits: Limits,
+        array: &LeafColumnData,
+        offset: usize,
+    ) -> Result<Option<DictTaken>> {
+        let width = self.codec.width();
+        let mut by_bytes = limits.bytes / width;
+        if by_bytes == 0 && limits.force_first {
+            by_bytes = 1;
+        }
+        let (rows, values) = prefix_with_values(
+            mask_window(validity(array), offset, limits.rows)?,
+            limits.rows,
+            limits.values.min(by_bytes),
+        );
+        if rows == 0 {
+            return Ok(None);
+        }
+        self.codec
+            .dict_step(dict, &mut self.observer, array, offset, rows, values)?;
+        Ok(Some(DictTaken {
+            rows,
+            values,
+            bytes: values * width,
+        }))
+    }
+
+    fn step_fallback(
+        &mut self,
+        fallback: &mut Self::Fallback,
+        hashes: Option<&mut ChunkHashes>,
         array: &LeafColumnData,
         offset: usize,
         rows: usize,
         force: bool,
     ) -> Result<Step> {
-        match self.mode.as_mut() {
-            EncodeMode::Fallback((_, FallbackEncoding::Delta(open))) => Self::delta_step(
-                &mut self.codec,
-                open,
-                &mut self.observer,
-                self.hashes.as_deref_mut(),
-                array,
-                offset,
+        match fallback {
+            FallbackEncoding::Delta(open) => {
+                self.delta_step(open, hashes, array, offset, rows, force)
+            }
+            FallbackEncoding::Plain | FallbackEncoding::Split(_) => Ok(Step::Took {
                 rows,
-                force,
-            ),
-            EncodeMode::Fallback((_, FallbackEncoding::Plain | FallbackEncoding::Split(_))) => {
-                Ok(Step::Took {
-                    rows,
-                    values: valid_values(validity(array), offset, rows),
-                })
-            }
-            EncodeMode::Dict(dict) => {
-                let width = self.codec.width();
-                let (rows, values) = match plan_dict_step(dict, array, offset, rows, width, force)?
-                {
-                    Ok(planned) => planned,
-                    Err(step) => return Ok(step),
-                };
-                self.codec
-                    .dict_step(dict, &mut self.observer, array, offset, rows, values)?;
-                dict.took(rows, values, values * width);
-                Ok(Step::Took { rows, values })
-            }
+                values: valid_values(validity(array), offset, rows),
+            }),
         }
     }
 
-    fn plain_value_bits(&self) -> u64 {
-        match self.mode.as_ref() {
-            EncodeMode::Fallback(FallbackEncoding::Plain | FallbackEncoding::Split(_)) => {
-                8 * self.codec.width() as u64
-            }
-            _ => 0,
+    fn fallback_plain_value_bits(&self, fallback: &Self::Fallback) -> u64 {
+        match fallback {
+            FallbackEncoding::Plain | FallbackEncoding::Split(_) => 8 * self.codec.width() as u64,
+            FallbackEncoding::Delta(_) => 0,
         }
     }
 
-    fn check_due(&self) -> bool {
-        self.mode.dict.check_due()
-    }
-
-    fn check(&mut self) -> Decision {
-        self.mode.dict.check()
-    }
-
-    fn switch_to_fallback(&mut self) {
-        self.mode.dict.switch_to_fallback();
-    }
-
-    fn discard_dictionary(&mut self) {
-        self.mode.dict.discard();
+    fn on_discard_dictionary(&mut self) {
         self.codec.clear_remap();
         self.observer.clear_page();
     }
 
-    fn estimated_page_bytes(&self, values: usize) -> usize {
-        match self.mode.as_ref() {
-            EncodeMode::Dict(dict) => dict.keys_bound(),
-            EncodeMode::Fallback(FallbackEncoding::Delta(open)) => open.estimated_len(),
-            EncodeMode::Fallback(FallbackEncoding::Plain | FallbackEncoding::Split(_)) => {
-                values * self.codec.width()
-            }
+    fn estimated_fallback_page_bytes(&self, fallback: &Self::Fallback, values: usize) -> usize {
+        match fallback {
+            FallbackEncoding::Delta(open) => open.estimated_len(),
+            FallbackEncoding::Plain | FallbackEncoding::Split(_) => values * self.codec.width(),
         }
     }
 
-    fn encoded_page_bound(&self, values: usize) -> usize {
-        match self.mode.as_ref() {
-            EncodeMode::Fallback(FallbackEncoding::Plain) if values > 0 => {
-                self.estimated_page_bytes(values) + self.codec.plain_slack()
-            }
-            _ => self.estimated_page_bytes(values),
+    fn fallback_page_slack(&self, fallback: &Self::Fallback, values: usize) -> usize {
+        match fallback {
+            FallbackEncoding::Plain if values > 0 => self.codec.plain_slack(),
+            _ => 0,
         }
-    }
-
-    fn estimated_dictionary_bytes(&self) -> usize {
-        self.mode.dict.page_len()
     }
 
     fn header_value_len(&self) -> Option<usize> {
         self.observer.header_value_len()
     }
 
-    fn encode_page(
+    fn finish_dict_page(
         &mut self,
+        dict: &Dictionary<Self::Interner>,
+        null_count: usize,
+    ) -> (Option<PageStats>, Option<i64>) {
+        self.observer.finish_dict_page(dict);
+        (self.observer.take_page_stats(null_count as u64), None)
+    }
+
+    fn encode_fallback_page(
+        &mut self,
+        fallback: &mut Self::Fallback,
+        hashes: Option<&mut ChunkHashes>,
         segments: &[Segment],
         null_count: usize,
         out: &mut Vec<u8>,
     ) -> Result<ValuesPage> {
-        let encoding = match self.mode.as_mut() {
-            EncodeMode::Fallback((dict, fallback)) => {
-                dict.fallback_page_written();
-                Self::encode_fallback(
-                    &mut self.codec,
-                    fallback,
-                    &mut self.observer,
-                    self.hashes.as_deref_mut(),
-                    segments,
-                    out,
-                )?;
-                fallback.encoding()
-            }
-            EncodeMode::Dict(dict) => {
-                self.observer.finish_dict_page(dict);
-                dict.encode_keys(out)?;
-                Encoding::RLE_DICTIONARY
-            }
-        };
-
+        self.encode_fallback(fallback, hashes, segments, out)?;
         Ok(ValuesPage {
-            encoding,
+            encoding: fallback.encoding(),
             stats: self.observer.take_page_stats(null_count as u64),
             unencoded_bytes: None,
         })
     }
 
-    fn borrow_page<'a>(
+    fn borrow_fallback_page<'a>(
         &mut self,
+        fallback: &Self::Fallback,
+        hashes: Option<&mut ChunkHashes>,
         segments: &'a [Segment],
         null_count: usize,
     ) -> Result<Option<(Borrowed<'a>, ValuesPage)>> {
-        let EncodeMode::Fallback((dict, FallbackEncoding::Plain)) = self.mode.as_mut() else {
+        let FallbackEncoding::Plain = fallback else {
             return Ok(None);
         };
         let [segment] = segments else {
@@ -486,8 +415,7 @@ impl<C: FixedCodec> ValueEncoder for FixedColumnEncoder<C> {
         else {
             return Ok(None);
         };
-        dict.fallback_page_written();
-        if let Some(hashes) = &mut self.hashes {
+        if let Some(hashes) = hashes {
             hashes.insert_fixed(bytes.bytes(), self.codec.width())?;
         }
         self.observer.observe_plain_bytes(bytes.bytes());
@@ -501,10 +429,6 @@ impl<C: FixedCodec> ValueEncoder for FixedColumnEncoder<C> {
         )))
     }
 
-    fn dictionary_page(&self) -> Option<(&[u8], usize)> {
-        self.mode.dict.dictionary_page()
-    }
-
     fn index_order(&self) -> IndexOrder {
         self.observer.index_order()
     }
@@ -515,6 +439,7 @@ impl<C: FixedCodec> ValueEncoder for FixedColumnEncoder<C> {
 
     fn take_chunk_statistics(
         &mut self,
+        _dict: &Dictionary<Self::Interner>,
         null_count: u64,
         signed: bool,
         distinct: Option<u64>,
@@ -523,29 +448,17 @@ impl<C: FixedCodec> ValueEncoder for FixedColumnEncoder<C> {
             .take_chunk_statistics(null_count, signed, distinct)
     }
 
-    fn set_hashes(&mut self, hashes: Box<ChunkHashes>) {
-        self.hashes = Some(hashes);
+    fn finish_hashes(
+        &self,
+        hashes: &mut ChunkHashes,
+        dict: &Dictionary<Self::Interner>,
+        bloom: bool,
+    ) -> Result<ChunkSummary> {
+        hashes.finish_fixed(bloom, dict.dictionary_page(), self.codec.width())
     }
 
-    fn hashes(&self) -> Option<&ChunkHashes> {
-        self.hashes.as_deref()
-    }
-
-    fn take_summary(&mut self, bloom: bool) -> Result<ChunkSummary> {
-        match &mut self.hashes {
-            Some(hashes) => {
-                hashes.finish_fixed(bloom, self.mode.dict.dictionary_page(), self.codec.width())
-            }
-            None => Ok(ChunkSummary::default()),
-        }
-    }
-
-    fn reset(&mut self) {
-        if let Some(hashes) = &mut self.hashes {
-            hashes.clear();
-        }
-        self.mode.dict.reset();
-        self.mode.fallback.clear();
+    fn on_reset(&mut self, fallback: &mut Self::Fallback) {
+        fallback.clear();
         self.codec.clear_remap();
         self.observer.reset();
     }

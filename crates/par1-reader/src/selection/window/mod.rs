@@ -9,12 +9,10 @@ use std::ops::Range;
 #[cfg(test)]
 use arrow_buffer::BooleanBuffer;
 #[cfg(test)]
-use par1_ir::Bitmap;
-use par1_ir::Mask;
+use par1_ir::BitBuf;
+use par1_ir::BitSlice;
 use par1_ir::bit::BitChunks;
-use par1_ir::bitmap::BitBufferBuilder;
-#[cfg(test)]
-use par1_ir::column::IrBuf;
+use par1_ir::bitmap::BitBuilder;
 
 pub(crate) use cursor::OwnedSelectionCursor;
 pub(crate) use mask_slice::{MaskSlice, MaskSliceRuns, SelectionRuns, SelectionView};
@@ -135,12 +133,13 @@ impl WindowSelection {
     #[cfg(test)]
     pub(crate) fn from_boolean_buffer(mask: &BooleanBuffer) -> Self {
         Self::from_mask(
-            Mask::try_new(mask.values(), mask.offset(), mask.len()).expect("Arrow bitmap bounds"),
+            BitSlice::try_new(mask.values(), mask.offset(), mask.len())
+                .expect("Arrow bitmap bounds"),
         )
     }
 
     /// Builds a window from the logical bits of a borrowed mask.
-    pub(crate) fn from_mask(mask: Mask<'_>) -> Self {
+    pub(crate) fn from_mask(mask: BitSlice<'_>) -> Self {
         let len = mask.len();
         if len == 0 {
             return Self::None(0);
@@ -233,7 +232,7 @@ impl WindowSelection {
 
     /// Intersects `self` in-place with a window-local `mask` of length
     /// `self.len()`.
-    pub(crate) fn and_mask(&mut self, mask: Mask<'_>) {
+    pub(crate) fn and_mask(&mut self, mask: BitSlice<'_>) {
         assert_eq!(
             mask.len(),
             self.len(),
@@ -294,7 +293,7 @@ impl WindowSelection {
     /// Intersects `self` in-place with `mask` (length `self.len()`) and returns
     /// the relative selection of length `old_selected_count` whose bit `k` is
     /// set iff the `k`-th previously selected row survived `mask`.
-    pub(crate) fn and_mask_returning_relative(&mut self, mask: Mask<'_>) -> Self {
+    pub(crate) fn and_mask_returning_relative(&mut self, mask: BitSlice<'_>) -> Self {
         assert_eq!(
             mask.len(),
             self.len(),
@@ -315,7 +314,7 @@ impl WindowSelection {
                 last_set,
             } => {
                 let prev_selected = *selected;
-                let mut rel_bits = BitBufferBuilder::new(prev_selected);
+                let mut rel_bits = BitBuilder::new(prev_selected);
                 let chunks = BitChunks::new(mask.bytes(), mask.offset(), *len);
                 let mut new_selected = 0usize;
                 let mut new_first = usize::MAX;
@@ -373,7 +372,7 @@ impl WindowSelection {
                     *selected = new_selected;
                     *first_set = new_first;
                     *last_set = new_last;
-                    Self::from_mask(rel_bits.finish_bitmap().mask())
+                    Self::from_mask(rel_bits.finish_bit_buf().mask())
                 }
             }
         }
@@ -382,7 +381,7 @@ impl WindowSelection {
     /// Intersects `self` in-place with `relative`, where `relative` has length
     /// `self.selected_count()` and bit `k` corresponds to the `k`-th currently
     /// selected row of `self`.
-    pub(crate) fn and_relative(&mut self, relative: Mask<'_>) {
+    pub(crate) fn and_relative(&mut self, relative: BitSlice<'_>) {
         assert_eq!(
             relative.len(),
             self.selected_count(),
@@ -530,24 +529,19 @@ impl WindowSelection {
 
     /// Packs the window in little-endian bit order on any target.
     #[cfg(test)]
-    pub(crate) fn to_mask(&self) -> Bitmap {
-        let bytes = match self {
+    pub(crate) fn to_mask(&self) -> BitBuf {
+        let mut builder = BitBuilder::new(self.len());
+        match self {
             Self::All(n) | Self::None(n) => {
-                let mut builder = BitBufferBuilder::new(*n);
                 builder.append_n(*n, matches!(self, Self::All(_)));
-                builder.into_vec()
             }
-            Self::Mask { words, .. } => {
-                let mut bytes = Vec::with_capacity(words.len() * 8);
-                for &word in words {
-                    bytes.extend_from_slice(&word.to_le_bytes());
-                }
-                bytes.truncate(self.len().div_ceil(8));
-                bytes
+            Self::Mask { words, len, .. } => {
+                builder
+                    .try_append_words(words, *len)
+                    .expect("window fits its bitmap");
             }
-        };
-        Bitmap::with_valid(IrBuf::from_vec(bytes), 0, self.len(), self.selected_count())
-            .expect("window fits its bitmap")
+        }
+        builder.finish_bit_buf()
     }
 
     /// Returns a window of the same length keeping only selected rows in

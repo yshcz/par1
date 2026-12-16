@@ -94,7 +94,7 @@ macro_rules! stat_lanes {
 }
 
 fn stat_flags(column: &IrColumn) -> Vec<Option<bool>> {
-    let IrData::Boolean(bits) = column.data() else {
+    let IrData::Boolean { values: bits, .. } = column.data() else {
         panic!("wrong Boolean storage")
     };
     let bytes = bits.as_slice();
@@ -1761,9 +1761,9 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         Filter::Batch {
             projection: Projection::names(["b"]),
             filter: Arc::new(|batch: &par1_ir::IrBatch| {
-                let mut mask = par1_ir::bitmap::BitBufferBuilder::new(batch.num_rows());
+                let mut mask = par1_ir::bitmap::BitBuilder::new(batch.num_rows());
                 mask.append_n(batch.num_rows(), true);
-                Ok(mask.finish_bitmap())
+                Ok(mask.finish_bit_buf())
             }),
         },
     ];

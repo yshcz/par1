@@ -4,7 +4,7 @@ use super::mask_window;
 pub(crate) use crate::leaf::KeyedLeafView;
 use crate::leaf::{FlatLeafValues, FlatValuesView, LeafColumnData};
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::Mask;
+use par1_ir::BitSlice;
 use par1_ir::buffer::RawBuf;
 use par1_ir::mask::valid_runs;
 use par1_ir::schema::IrType;
@@ -310,7 +310,7 @@ fn intern_missing(
 
 fn valid_keys<'a>(
     keys: &'a [u32],
-    validity: Option<Mask<'_>>,
+    validity: Option<BitSlice<'_>>,
     scratch: &'a mut Vec<u32>,
 ) -> &'a [u32] {
     match validity {
@@ -329,7 +329,7 @@ fn valid_keys<'a>(
 mod tests {
     use super::*;
     use crate::leaf::LeafPayload;
-    use par1_ir::bitmap::BitBufferBuilder;
+    use par1_ir::bitmap::BitBuilder;
     use par1_ir::buffer::IrBuf;
 
     fn dictionary(
@@ -338,7 +338,7 @@ mod tests {
         values_len: usize,
     ) -> LeafColumnData {
         let raw_keys: Vec<u32> = keys.iter().map(|k| k.unwrap_or(0)).collect();
-        let mut bits = BitBufferBuilder::new(keys.len());
+        let mut bits = BitBuilder::new(keys.len());
         for k in keys {
             bits.append(k.is_some());
         }

@@ -15,7 +15,54 @@ pub mod mask;
 pub mod nested;
 
 pub use decode::LevelDecoder;
-pub use par1_ir::mask::skip_rows;
+
+/// Position of the `k`th row start after `from`, or `rep.len()` if there
+/// are fewer. Level `from` starts the first row skipped; `k == 0` returns
+/// `from` unchanged.
+#[must_use]
+pub fn skip_rows(rep: &[u8], from: usize, k: usize) -> usize {
+    if k == 0 {
+        return from;
+    }
+    const BLOCK: usize = 256;
+    let start = from.saturating_add(1).min(rep.len());
+    let (blocks, tail) = rep[start..].as_chunks::<BLOCK>();
+    let (mut pos, mut left) = (start, k - 1);
+    for block in blocks {
+        let zeros = block
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| count_zero_bytes(u64::from_ne_bytes(*word)))
+            .sum::<usize>();
+        if zeros > left {
+            return pos + find_zero(block, left).expect("counted row starts");
+        }
+        pos += BLOCK;
+        left -= zeros;
+    }
+    find_zero(tail, left).map_or(rep.len(), |index| pos + index)
+}
+
+// Adding 0x7f to the low seven bits of each byte sets its high bit iff
+// those low bits are nonzero, without any carry into the next byte. OR
+// with the original word to account for bytes that already had bit 7 set.
+#[inline]
+fn count_zero_bytes(word: u64) -> usize {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let nonzero = ((word & LOW) + LOW) | word;
+    ((!nonzero) & !LOW).count_ones() as usize
+}
+
+/// Finds the zero byte with the given zero-based rank in a block.
+fn find_zero(block: &[u8], rank: usize) -> Option<usize> {
+    block
+        .iter()
+        .enumerate()
+        .filter(|&(_, &v)| v == 0)
+        .nth(rank)
+        .map(|(i, _)| i)
+}
 
 /// Streaming RLE / bit-packed hybrid encoder of 1-bit definition levels.
 ///
@@ -679,5 +726,96 @@ mod tests {
         let mut expected = vec![true; 7040];
         expected.extend(vec![false; 70]);
         assert_eq!(decode(&block, expected.len()), expected);
+    }
+
+    #[test]
+    fn skips_rows_from_nonzero_positions() {
+        let rep = [0, 1, 0, 0, 1, 0];
+        assert_eq!(skip_rows(&rep, 2, 0), 2);
+        assert_eq!(skip_rows(&rep, 2, 1), 3);
+        assert_eq!(skip_rows(&rep, 2, 2), 5);
+        assert_eq!(skip_rows(&rep, 2, 3), 6);
+        assert_eq!(skip_rows(&rep, 6, 1), 6);
+    }
+
+    #[test]
+    fn zero_byte_count_handles_every_adjacent_byte_pair() {
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let word = [0xff, a, b, 1, 0, 1, 0x80, 0x7f];
+                let zeros = 1 + usize::from(a == 0) + usize::from(b == 0);
+                assert_eq!(count_zero_bytes(u64::from_ne_bytes(word)), zeros);
+            }
+        }
+    }
+
+    #[test]
+    fn block_row_skips_match_the_scalar_model() {
+        let lens: &[usize] = or_miri(
+            &[0, 1, 7, 8, 9, 255, 256, 257, 258, 511, 512, 513, 1025],
+            &[0, 1, 8, 255, 256, 257, 513],
+        );
+        for &len in lens {
+            for pattern in 0..5 {
+                let rep: Vec<u8> = (0..len)
+                    .map(|i| match pattern {
+                        0 => 0,
+                        1 => 1,
+                        2 => (i % 2 != 0).into(),
+                        3 => (i % 263 != 0).into(),
+                        _ => {
+                            if i % 7 < 3 {
+                                0
+                            } else {
+                                u8::MAX
+                            }
+                        }
+                    })
+                    .collect();
+                let start_positions: Vec<usize> = if cfg!(miri) {
+                    vec![
+                        0,
+                        1,
+                        7,
+                        8,
+                        255,
+                        256,
+                        257,
+                        len.saturating_sub(1),
+                        len,
+                        len + 1,
+                        usize::MAX,
+                    ]
+                } else {
+                    (0..=10)
+                        .chain(250..=262)
+                        .chain(505..=519)
+                        .chain([len.saturating_sub(1), len, len + 1, usize::MAX])
+                        .collect()
+                };
+                for from in start_positions {
+                    let starts: Vec<_> = rep
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &level)| (i > from && level == 0).then_some(i))
+                        .collect();
+                    for k in test_sizes::lengths(0..=starts.len() + 2)
+                        .into_iter()
+                        .chain([usize::MAX])
+                    {
+                        let expected = if k == 0 {
+                            from
+                        } else {
+                            starts.get(k - 1).copied().unwrap_or(len)
+                        };
+                        assert_eq!(
+                            skip_rows(&rep, from, k),
+                            expected,
+                            "len={len}, pattern={pattern}, from={from}, k={k}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

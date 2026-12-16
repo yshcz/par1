@@ -8,27 +8,29 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrType;
-use par1_ir::{Bitmap, IrBatch, IrColumn, Mask, Validity};
+use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, Validity};
 
 use super::super::adaptive::{FilterFeedback, rank_adaptive_filters};
 use super::types::{
     FilterBinding, FilterChain, FilterRuntime, FilterStats, MAX_FILTER_WINDOW_ROWS, RowWindow,
     WindowColumn,
 };
-use super::{RowGroupDecoder, RowGroupState, chunk_ended};
-use crate::compact::{
+use super::{RowGroupState, RowGroupStepper, chunk_ended};
+use crate::col_ops::{
     compact_column, compact_column_view, compact_shared_column, compact_sparse_view_column,
-    compact_validity,
+    compact_validity, gather_u16_indices,
 };
 use crate::filter::FilterOrder;
 use crate::filter::compile::{CompiledPred, CompiledPredKind, FilterProg};
 use crate::filter::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
-use crate::flat::{DictFilterCtl, DictFilterMode, FilterStep, FlatLeafDecoder, PredFilterCtl};
+use crate::leaf::FlatLeafDecoder;
+use crate::scan_filter::{
+    DictCacheKey, DictFilterCtl, DictFilterMode, FilterStep, PredFilterCtl, filter_dict_hook,
+    filter_pred,
+};
 use crate::selection::{SelectionView, WindowSelection};
-use crate::value::dict_filter::DictCacheKey;
 
 /// Configuration governing offload and selective decode for one single-column
 /// filter evaluation.
@@ -42,7 +44,7 @@ struct SingleColFilter<'a> {
     select_denom: usize,
 }
 
-impl RowGroupDecoder {
+impl RowGroupStepper {
     /// Runs active filters on `win` if any remain, borrowing `self.filters` and
     /// `self.state` disjointly, records pre/post-filter payload page survival
     /// before `OFFSET`/`LIMIT`, and updates [`FilterOrder::Adaptive`] order at
@@ -195,8 +197,8 @@ impl FilterStats {
             Option<DictFilterCtl<'_>>,
             bool,
         ) -> Result<(FilterStep, bool)>,
-        match_selected: impl FnOnce(&IrColumn) -> Result<Bitmap>,
-        match_dense: impl FnOnce(&IrColumn, &WindowSelection) -> Result<(Bitmap, bool, u64)>,
+        match_selected: impl FnOnce(&IrColumn) -> Result<BitBuf>,
+        match_dense: impl FnOnce(&IrColumn, &WindowSelection) -> Result<(BitBuf, bool, u64)>,
     ) -> Result<()> {
         let cur_pos = win
             .next_filter_pos()
@@ -346,7 +348,7 @@ impl FilterStats {
                     exclusive_filter_only,
                     dict,
                 };
-                let step = decoder.filter_pred(&ctl, &mut |dict_col| {
+                let step = filter_pred(decoder, &ctl, &mut |dict_col| {
                     filter_column(dict_col, None, compiled)
                 })?;
                 let rows_scanned_all =
@@ -584,7 +586,8 @@ impl FilterRuntime {
                         pool.as_deref_mut(),
                         |decoder, col_ty, sel, dict, _| {
                             let dict = dict.expect("dictionary offload enabled for column hook");
-                            let step = decoder.filter_dict_hook(
+                            let step = filter_dict_hook(
+                                decoder,
                                 sel,
                                 &dict,
                                 filter.passes_null(),
@@ -610,9 +613,7 @@ impl FilterRuntime {
                                 let compact_leaf =
                                     compact_column(leaf.column().clone(), &target.data_type, sel)?;
                                 let compact_ancestor = if let Some(mask) = leaf.ancestor_mask() {
-                                    let mut bits = BitBufferBuilder::new(mask.len());
-                                    bits.append_bitmap(mask.bytes(), mask.offset(), mask.len());
-                                    match Validity::from_bitmap(bits.finish_bitmap()) {
+                                    match Validity::from_mask(mask)? {
                                         Some(v) => compact_validity(v, sel)?,
                                         None => None,
                                     }
@@ -846,11 +847,7 @@ impl RowGroupState {
                     IrType::Utf8View | IrType::BinaryView
                 );
                 if is_view && next_len.saturating_mul(4) < col.len() {
-                    let gathered = crate::gather::gather_u16_indices(
-                        &col,
-                        &self.columns[c].ir_type,
-                        &next_pos,
-                    )?;
+                    let gathered = gather_u16_indices(&col, &self.columns[c].ir_type, &next_pos)?;
                     let compacted = compact_sparse_view_column(gathered, &[], 0, false)?;
                     *win_col = WindowColumn::Selected {
                         col: compacted,
@@ -887,7 +884,7 @@ impl RowGroupState {
 
     /// Intersects `win.sel` with full-window `mask` while keeping any existing
     /// `WindowColumn::Selected` columns aligned to `win.sel.selected_count()`.
-    fn apply_window_mask(&self, win: &mut RowWindow, mask: Mask<'_>) -> Result<()> {
+    fn apply_window_mask(&self, win: &mut RowWindow, mask: BitSlice<'_>) -> Result<()> {
         let has_selected = win
             .columns
             .iter()
@@ -912,7 +909,7 @@ impl RowGroupState {
 
     /// Intersects `win.sel` with relative `rel_mask` (length `win.sel.selected_count()`)
     /// while keeping any existing `WindowColumn::Selected` columns aligned.
-    fn apply_relative_mask(&self, win: &mut RowWindow, rel_mask: Mask<'_>) -> Result<()> {
+    fn apply_relative_mask(&self, win: &mut RowWindow, rel_mask: BitSlice<'_>) -> Result<()> {
         let prev_sel = win.sel.selected_count();
         let next_sel = rel_mask.valid_count();
         win.sel.and_relative(rel_mask);
@@ -938,7 +935,7 @@ impl RowGroupState {
 #[derive(Clone, Copy)]
 enum RelativeMask<'a> {
     View(SelectionView<'a>),
-    Borrowed { mask: Mask<'a>, selected: usize },
+    Borrowed { mask: BitSlice<'a>, selected: usize },
 }
 
 impl RelativeMask<'_> {

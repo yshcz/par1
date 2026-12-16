@@ -174,6 +174,14 @@ impl Offset for i64 {
     }
 }
 
+pub(crate) fn alloc_zero_typed<T: Scalar + Default>(len: usize) -> Result<IrBuf<T>> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(len)
+        .map_err(|_| IrError::count("all-null elements", len, isize::MAX as usize))?;
+    vec.resize(len, T::default());
+    Ok(IrBuf::from_vec(vec))
+}
+
 /// Non-negative, monotonically non-decreasing `len + 1` offsets
 /// starting at element `offset` within `buf`.
 #[derive(Debug, Clone)]
@@ -208,6 +216,33 @@ impl<O: Offset + Scalar> Offsets<O> {
             prev = cur;
         }
         Ok(())
+    }
+
+    /// Creates `len + 1` zero offsets spanning `len` empty logical slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] if `len + 1` overflows or
+    /// allocation fails.
+    pub fn zeros(len: usize) -> Result<Self> {
+        let count = len
+            .checked_add(1)
+            .ok_or_else(|| IrError::count("all-null offsets", len, usize::MAX - 1))?;
+        let buf = alloc_zero_typed::<O>(count)?;
+        Ok(Self {
+            buf,
+            offset: 0,
+            len,
+        })
+    }
+
+    /// Creates zero logical slots backed by a single `0` offset entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] if allocation fails.
+    pub fn empty() -> Result<Self> {
+        Self::zeros(0)
     }
 
     /// Validates that `buf[offset..=offset + len]` is in bounds, non-negative
@@ -405,6 +440,24 @@ impl<O: Offset + Scalar> ListViewRanges<O> {
             }
         }
         Ok(())
+    }
+
+    /// Creates `len` zeroed `(0, 0)` list-view ranges targeting any child
+    /// column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] if allocation fails.
+    pub fn zeros(len: usize) -> Result<Self> {
+        let offsets = alloc_zero_typed::<O>(len)?;
+        let sizes = alloc_zero_typed::<O>(len)?;
+        Ok(Self {
+            offsets,
+            sizes,
+            offset: 0,
+            len,
+            child_len: 0,
+        })
     }
 
     /// Validates all `(offset, size)` entries in `offset..offset + len` against

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::{DecodeResult, Fields, capacity, footer_error, invalid, physical_type, require};
 use crate::errors::{ParquetError, Result};
+use crate::metadata::fields::*;
 use crate::schema::{ColumnDescriptor, SchemaDescriptor, SchemaElement, schema_from_elements};
 use crate::thrift::{Decoder, ElementType, FieldType};
 use crate::types::{ConvertedType, EdgeInterpolationAlgorithm, LogicalType, Repetition, TimeUnit};
@@ -152,19 +153,21 @@ fn read_schema_element<'a>(r: &mut Decoder<'a>) -> DecodeResult<SchemaElement<'a
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::I32) => e.physical_type = Some(physical_type(r.i32()?)?),
-            (2, FieldType::I32) => e.type_length = Some(r.i32()?),
-            (3, FieldType::I32) => e.repetition = Some(repetition(r.i32()?)?),
-            (4, FieldType::Binary) => {
+            (FIELD_SE_TYPE, FieldType::I32) => e.physical_type = Some(physical_type(r.i32()?)?),
+            (FIELD_SE_TYPE_LENGTH, FieldType::I32) => e.type_length = Some(r.i32()?),
+            (FIELD_SE_REPETITION, FieldType::I32) => e.repetition = Some(repetition(r.i32()?)?),
+            (FIELD_SE_NAME, FieldType::Binary) => {
                 e.name = r.string()?;
                 seen |= 1;
             }
-            (5, FieldType::I32) => e.num_children = Some(r.i32()?),
-            (6, FieldType::I32) => e.converted_type = Some(ConvertedType::from(r.i32()?)),
-            (7, FieldType::I32) => e.scale = Some(r.i32()?),
-            (8, FieldType::I32) => e.precision = Some(r.i32()?),
-            (9, FieldType::I32) => e.field_id = Some(r.i32()?),
-            (10, FieldType::Struct) => e.logical_type = read_logical_type(r)?,
+            (FIELD_SE_NUM_CHILDREN, FieldType::I32) => e.num_children = Some(r.i32()?),
+            (FIELD_SE_CONVERTED_TYPE, FieldType::I32) => {
+                e.converted_type = Some(ConvertedType::from(r.i32()?));
+            }
+            (FIELD_SE_SCALE, FieldType::I32) => e.scale = Some(r.i32()?),
+            (FIELD_SE_PRECISION, FieldType::I32) => e.precision = Some(r.i32()?),
+            (FIELD_SE_FIELD_ID, FieldType::I32) => e.field_id = Some(r.i32()?),
+            (FIELD_SE_LOGICAL_TYPE, FieldType::Struct) => e.logical_type = read_logical_type(r)?,
             _ => r.skip(f.ty)?,
         }
     }
@@ -205,23 +208,23 @@ fn read_logical_type(r: &mut Decoder<'_>) -> DecodeResult<Option<LogicalType>> {
             Ok(t)
         };
         let t = match (f.id, f.ty) {
-            (1, FieldType::Struct) => empty(r, LogicalType::String)?,
-            (2, FieldType::Struct) => empty(r, LogicalType::Map)?,
-            (3, FieldType::Struct) => empty(r, LogicalType::List)?,
-            (4, FieldType::Struct) => empty(r, LogicalType::Enum)?,
-            (5, FieldType::Struct) => read_decimal(r)?,
-            (6, FieldType::Struct) => empty(r, LogicalType::Date)?,
-            (id @ (7 | 8), FieldType::Struct) => read_time(r, id)?,
-            (10, FieldType::Struct) => read_integer(r)?,
-            (11, FieldType::Struct) => empty(r, LogicalType::Unknown)?,
-            (12, FieldType::Struct) => empty(r, LogicalType::Json)?,
-            (13, FieldType::Struct) => empty(r, LogicalType::Bson)?,
-            (14, FieldType::Struct) => empty(r, LogicalType::Uuid)?,
-            (15, FieldType::Struct) => empty(r, LogicalType::Float16)?,
-            (16, FieldType::Struct) => read_variant(r)?,
-            (17, FieldType::Struct) => read_geometry(r)?,
-            (18, FieldType::Struct) => read_geography(r)?,
-            (19, FieldType::Struct) => empty(r, LogicalType::File)?,
+            (FIELD_LT_STRING, FieldType::Struct) => empty(r, LogicalType::String)?,
+            (FIELD_LT_MAP, FieldType::Struct) => empty(r, LogicalType::Map)?,
+            (FIELD_LT_LIST, FieldType::Struct) => empty(r, LogicalType::List)?,
+            (FIELD_LT_ENUM, FieldType::Struct) => empty(r, LogicalType::Enum)?,
+            (FIELD_LT_DECIMAL, FieldType::Struct) => read_decimal(r)?,
+            (FIELD_LT_DATE, FieldType::Struct) => empty(r, LogicalType::Date)?,
+            (id @ (FIELD_LT_TIME | FIELD_LT_TIMESTAMP), FieldType::Struct) => read_time(r, id)?,
+            (FIELD_LT_INTEGER, FieldType::Struct) => read_integer(r)?,
+            (FIELD_LT_UNKNOWN, FieldType::Struct) => empty(r, LogicalType::Unknown)?,
+            (FIELD_LT_JSON, FieldType::Struct) => empty(r, LogicalType::Json)?,
+            (FIELD_LT_BSON, FieldType::Struct) => empty(r, LogicalType::Bson)?,
+            (FIELD_LT_UUID, FieldType::Struct) => empty(r, LogicalType::Uuid)?,
+            (FIELD_LT_FLOAT16, FieldType::Struct) => empty(r, LogicalType::Float16)?,
+            (FIELD_LT_VARIANT, FieldType::Struct) => read_variant(r)?,
+            (FIELD_LT_GEOMETRY, FieldType::Struct) => read_geometry(r)?,
+            (FIELD_LT_GEOGRAPHY, FieldType::Struct) => read_geography(r)?,
+            (FIELD_LT_FILE, FieldType::Struct) => empty(r, LogicalType::File)?,
             (field_id, ty) => {
                 r.skip(ty)?;
                 LogicalType::_Unknown { field_id }
@@ -238,11 +241,11 @@ fn read_decimal(r: &mut Decoder<'_>) -> DecodeResult<LogicalType> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::I32) => {
+            (FIELD_DEC_SCALE, FieldType::I32) => {
                 scale = r.i32()?;
                 seen |= 1;
             }
-            (2, FieldType::I32) => {
+            (FIELD_DEC_PRECISION, FieldType::I32) => {
                 precision = r.i32()?;
                 seen |= 2;
             }
@@ -262,11 +265,11 @@ fn read_time(r: &mut Decoder<'_>, field_id: i16) -> DecodeResult<LogicalType> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::BooleanTrue | FieldType::BooleanFalse) => {
+            (FIELD_TIME_IS_ADJUSTED_TO_UTC, FieldType::BooleanTrue | FieldType::BooleanFalse) => {
                 is_adjusted_to_utc = f.bool()?;
                 seen |= 1;
             }
-            (2, FieldType::Struct) => {
+            (FIELD_TIME_UNIT, FieldType::Struct) => {
                 unit = read_time_unit(r)?;
                 seen |= 2;
             }
@@ -275,7 +278,7 @@ fn read_time(r: &mut Decoder<'_>, field_id: i16) -> DecodeResult<LogicalType> {
     }
     require(seen, &["TimeType.isAdjustedToUTC", "TimeType.unit"])?;
     Ok(match (unit, field_id) {
-        (Some(unit), 7) => LogicalType::time(is_adjusted_to_utc, unit),
+        (Some(unit), FIELD_LT_TIME) => LogicalType::time(is_adjusted_to_utc, unit),
         (Some(unit), _) => LogicalType::timestamp(is_adjusted_to_utc, unit),
         (None, _) => LogicalType::_Unknown { field_id },
     })
@@ -288,9 +291,9 @@ fn read_time_unit(r: &mut Decoder<'_>) -> DecodeResult<Option<TimeUnit>> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         let member = match (f.id, f.ty) {
-            (1, FieldType::Struct) => Some(TimeUnit::MILLIS),
-            (2, FieldType::Struct) => Some(TimeUnit::MICROS),
-            (3, FieldType::Struct) => Some(TimeUnit::NANOS),
+            (FIELD_TU_MILLIS, FieldType::Struct) => Some(TimeUnit::MILLIS),
+            (FIELD_TU_MICROS, FieldType::Struct) => Some(TimeUnit::MICROS),
+            (FIELD_TU_NANOS, FieldType::Struct) => Some(TimeUnit::NANOS),
             _ => None,
         };
         r.skip(f.ty)?;
@@ -308,11 +311,11 @@ fn read_integer(r: &mut Decoder<'_>) -> DecodeResult<LogicalType> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::Byte) => {
+            (FIELD_INT_BIT_WIDTH, FieldType::Byte) => {
                 bit_width = r.i8()?;
                 seen |= 1;
             }
-            (2, FieldType::BooleanTrue | FieldType::BooleanFalse) => {
+            (FIELD_INT_IS_SIGNED, FieldType::BooleanTrue | FieldType::BooleanFalse) => {
                 is_signed = f.bool()?;
                 seen |= 2;
             }
@@ -328,7 +331,7 @@ fn read_variant(r: &mut Decoder<'_>) -> DecodeResult<LogicalType> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::Byte) => version = Some(r.i8()?),
+            (FIELD_VAR_VERSION, FieldType::Byte) => version = Some(r.i8()?),
             _ => r.skip(f.ty)?,
         }
     }
@@ -340,7 +343,7 @@ fn read_geometry(r: &mut Decoder<'_>) -> DecodeResult<LogicalType> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::Binary) => crs = Some(r.string()?.to_owned()),
+            (FIELD_GEO_CRS, FieldType::Binary) => crs = Some(r.string()?.to_owned()),
             _ => r.skip(f.ty)?,
         }
     }
@@ -352,8 +355,10 @@ fn read_geography(r: &mut Decoder<'_>) -> DecodeResult<LogicalType> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::Binary) => crs = Some(r.string()?.to_owned()),
-            (2, FieldType::I32) => algorithm = Some(EdgeInterpolationAlgorithm::from(r.i32()?)),
+            (FIELD_GEO_CRS, FieldType::Binary) => crs = Some(r.string()?.to_owned()),
+            (FIELD_GEO_ALGORITHM, FieldType::I32) => {
+                algorithm = Some(EdgeInterpolationAlgorithm::from(r.i32()?));
+            }
             _ => r.skip(f.ty)?,
         }
     }

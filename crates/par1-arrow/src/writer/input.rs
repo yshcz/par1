@@ -4,7 +4,7 @@ use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field};
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::Mask;
+use par1_ir::BitSlice;
 use par1_ir::buffer::RawBuf;
 use par1_ir::schema::IrType;
 use par1_writer::{ColumnInput, InputKind, RunEndWidth};
@@ -52,7 +52,7 @@ impl<'a> ColumnInput for ArrayInput<'a> {
     }
 
     #[inline]
-    fn validity(&self) -> Option<Mask<'_>> {
+    fn validity(&self) -> Option<BitSlice<'_>> {
         crate::mask(self.0.nulls())
     }
 
@@ -65,7 +65,7 @@ impl<'a> ColumnInput for ArrayInput<'a> {
     }
 
     #[inline]
-    fn ends_validity(&self) -> Option<Mask<'_>> {
+    fn ends_validity(&self) -> Option<BitSlice<'_>> {
         match self.0.data_type() {
             DataType::RunEndEncoded(..) => self
                 .0

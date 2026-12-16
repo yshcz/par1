@@ -2,7 +2,7 @@
 //! once-per-call runtime BMI2 dispatch on `x86_64`.
 
 use par1_ir::bit::{BitChunks, BitWordSink, BitWordWriter, low_bits, read_bits64_at};
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 
 mod sealed {
     pub trait Sealed {}
@@ -59,6 +59,17 @@ impl Bmi2BitOps {
     pub fn new() -> Option<Self> {
         crate::cpu::has_fast_bmi2().then_some(Self(()))
     }
+
+    /// Constructs a capability token from a prior `crate::cpu::has_fast_bmi2`
+    /// proof.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee `crate::cpu::has_fast_bmi2()` returned `true`.
+    #[inline]
+    pub(crate) const unsafe fn new_unchecked() -> Self {
+        Self(())
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -67,14 +78,14 @@ impl sealed::Sealed for Bmi2BitOps {}
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
 #[inline]
-unsafe fn pext_u64_bmi2(src: u64, mask: u64) -> u64 {
+pub(crate) unsafe fn pext_u64_bmi2(src: u64, mask: u64) -> u64 {
     std::arch::x86_64::_pext_u64(src, mask)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
 #[inline]
-unsafe fn pdep_u64_bmi2(src: u64, mask: u64) -> u64 {
+pub(crate) unsafe fn pdep_u64_bmi2(src: u64, mask: u64) -> u64 {
     std::arch::x86_64::_pdep_u64(src, mask)
 }
 
@@ -165,19 +176,6 @@ pub fn pdep_u64_portable(src: u64, mask: u64) -> u64 {
     bits
 }
 
-/// Deposits the low `mask.count_ones()` bits of `src` into the set positions of
-/// `mask`, using BMI2 `_pdep_u64` on `x86_64` CPUs with fast BMI2 and
-/// [`pdep_u64_portable`] elsewhere.
-#[inline(always)]
-#[must_use]
-pub fn pdep_u64(src: u64, mask: u64) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(ops) = Bmi2BitOps::new() {
-        return ops.pdep_u64(src, mask);
-    }
-    pdep_u64_portable(src, mask)
-}
-
 /// Compresses the bits of `src` at positions where `mask` is `1` into the low
 /// `mask.count_ones()` bits of the result using a portable three-way
 /// smallest-loop algorithm: deletes `0`-bits of `mask` when near-full,
@@ -205,19 +203,6 @@ pub fn pext_u64_portable(src: u64, mask: u64) -> u64 {
     } else {
         all & !pext_u64_loop(mask & !src, mask)
     }
-}
-
-/// Compresses the bits of `src` at positions where `mask` is `1` into the low
-/// `mask.count_ones()` bits of the result, using BMI2 `_pext_u64` on `x86_64`
-/// CPUs with fast BMI2 and [`pext_u64_portable`] elsewhere.
-#[inline(always)]
-#[must_use]
-pub fn pext_u64(src: u64, mask: u64) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(ops) = Bmi2BitOps::new() {
-        return ops.pext_u64(src, mask);
-    }
-    pext_u64_portable(src, mask)
 }
 
 #[inline(always)]
@@ -251,7 +236,7 @@ struct ScatterBits<'a> {
     dense_offset: usize,
     mask: BitChunks<'a>,
     unset_fill: bool,
-    out: &'a mut BitBufferBuilder,
+    out: &'a mut BitBuilder,
 }
 
 impl BitOpsRunner for ScatterBits<'_> {
@@ -311,7 +296,7 @@ pub fn scatter_bits_by_mask(
     dense_offset: usize,
     mask: BitChunks<'_>,
     unset_fill: bool,
-    out: &mut BitBufferBuilder,
+    out: &mut BitBuilder,
 ) -> par1_ir::Result<()> {
     dispatch_bitops(ScatterBits {
         dense,
@@ -392,31 +377,11 @@ pub fn pack_flags64(flags: &[u8; 64]) -> u64 {
     debug_assert!(flags.iter().all(|&b| b <= 1));
     #[cfg(target_arch = "x86_64")]
     {
-        use std::arch::x86_64::{
-            __m128i, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_setzero_si128,
-        };
-        // SAFETY: SSE2 is baseline on x86_64 and `flags` is 64 readable bytes;
-        // `_mm_loadu_si128` permits unaligned loads.
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "_mm_loadu_si128 explicitly supports unaligned addresses"
-        )]
-        unsafe {
-            let zero = _mm_setzero_si128();
-            let ptr = flags.as_ptr().cast::<__m128i>();
-            let m0 =
-                u64::from(_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr), zero)) as u32);
-            let m1 = u64::from(
-                _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(1)), zero)) as u32,
-            );
-            let m2 = u64::from(
-                _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(2)), zero)) as u32,
-            );
-            let m3 = u64::from(
-                _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128(ptr.add(3)), zero)) as u32,
-            );
-            m0 | (m1 << 16) | (m2 << 32) | (m3 << 48)
-        }
+        use std::arch::x86_64::{_mm_cmpgt_epi8, _mm_setzero_si128};
+        // SAFETY: SSE2 is baseline on x86_64.
+        let zero = unsafe { _mm_setzero_si128() };
+        // SAFETY: SSE2 is baseline on x86_64.
+        crate::simd_cmp::x86::sse2_movemask_u8_64(flags, |v| unsafe { _mm_cmpgt_epi8(v, zero) })
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -502,17 +467,27 @@ mod tests {
     #[test]
     fn pext_and_pdep_match_scalar_reference() {
         let mut rng = StdRng::seed_from_u64(42);
-        let cases = edge_pairs()
-            .into_iter()
-            .chain((0..or_miri(2000, 64)).map(|_| (rng.random(), biased_mask(&mut rng))));
-        for (src, mask) in cases {
-            let want_ext = scalar_pext(src, mask);
-            let want_dep = scalar_pdep(src, mask);
-            assert_eq!(PortableBitOps.pext_u64(src, mask), want_ext);
-            assert_eq!(pext_u64(src, mask), want_ext);
-            assert_eq!(PortableBitOps.pdep_u64(src, mask), want_dep);
-            assert_eq!(pdep_u64(src, mask), want_dep);
+        struct CheckAll(Vec<(u64, u64)>);
+        impl BitOpsRunner for CheckAll {
+            type Output = ();
+
+            #[inline(always)]
+            fn run<B: BitOps>(self, ops: B) {
+                for (src, mask) in self.0 {
+                    let want_ext = scalar_pext(src, mask);
+                    let want_dep = scalar_pdep(src, mask);
+                    assert_eq!(PortableBitOps.pext_u64(src, mask), want_ext);
+                    assert_eq!(ops.pext_u64(src, mask), want_ext);
+                    assert_eq!(PortableBitOps.pdep_u64(src, mask), want_dep);
+                    assert_eq!(ops.pdep_u64(src, mask), want_dep);
+                }
+            }
         }
+        let cases: Vec<(u64, u64)> = edge_pairs()
+            .into_iter()
+            .chain((0..or_miri(2000, 64)).map(|_| (rng.random(), biased_mask(&mut rng))))
+            .collect();
+        dispatch_bitops(CheckAll(cases));
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -558,7 +533,7 @@ mod tests {
                 for len in [0usize, 1, 63, 64, 65, 128] {
                     for unset_fill in [false, true] {
                         let mask = BitChunks::new(&mask_bytes, offset, len);
-                        let mut out = BitBufferBuilder::new(prefix + len);
+                        let mut out = BitBuilder::new(prefix + len);
                         out.append_n(prefix, true);
                         scatter_bits_by_mask(&dense, offset, mask, unset_fill, &mut out).unwrap();
                         assert_eq!(out.len(), prefix + len);
@@ -603,7 +578,7 @@ mod tests {
         let mut src = [0u8; 16];
         set_bit(&mut src, 0, true);
         set_bit(&mut src, 64, true);
-        let mut out = BitBufferBuilder::new(0);
+        let mut out = BitBuilder::new(0);
         scatter_bits_by_mask(&src, 0, BitChunks::new(&zeros, 0, 65), true, &mut out).unwrap();
         assert_eq!(out.iter().filter(|&b| b).count(), 65);
         out.clear();

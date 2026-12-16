@@ -1,17 +1,10 @@
 //! Owned column trees representing one field of an [`crate::IrBatch`].
 //!
-//! Each [`IrColumn`] pairs a physical [`IrData`] tree with a logical row window
-//! and optional [`Validity`] null bitmap. Variable-width, view, and dictionary
-//! payloads live in [`crate::values`], and offset/range buffers live in
-//! [`crate::offset`]. Every constructed column guarantees in-bounds slices,
-//! sufficient child lengths, monotone offsets, valid UTF-8 on string variants,
-//! well-formed byte views, and in-range dictionary keys.
-//!
-//! Self-windowed variants (variable-width binary/UTF-8, views, lists, list
-//! views, and dictionaries) normalize `IrColumn::offset` to `0` on
-//! construction so their inner leaf always aligns directly to `0..col.len()`.
-//! Dictionary validity lives strictly inside [`Dictionary`], keeping a single
-//! source of truth.
+//! Every [`IrColumn`] is internally either a bufferless `Null(len)` count or a
+//! non-null payload `Data { validity, data }` where every [`IrData`] variant is
+//! self-windowed. Dictionary row validity lives directly on `IrColumn` alongside
+//! every other non-`Null` variant, so `Null` cannot carry a bitmap and
+//! self-windowed variants share a single windowing contract.
 
 mod int256;
 mod null;
@@ -20,34 +13,61 @@ use std::fmt;
 use std::mem;
 
 pub use crate::buffer::IrBuf;
-use crate::buffer::RawBuf;
+use crate::buffer::{PoolSlot, RawBuf};
 use crate::error::{IrError, Result};
-use crate::mask::Mask;
+use crate::mask::BitSlice;
 use crate::offset::{ListViewRanges, Offset, Offsets};
 use crate::schema::{IrField, IrType, MAX_TYPE_DEPTH, align_log2_of, fixed_layout_of};
 use crate::validity::{Validity, check_bit_range};
-use crate::values::{BinaryValues, BinaryViews, Dictionary, Utf8Values, Utf8Views};
+use crate::values::{
+    BinaryValues, BinaryViews, DictKeys, Dictionary, SharedDict, Utf8Values, Utf8Views,
+};
 
 mod sealed {
     pub trait Sealed {}
 }
 
+/// Plain-old-data representations with no padding bytes and where every bit
+/// pattern is a valid value.
+///
+/// # Safety
+///
+/// Every byte of every initialized value of `Self` must be initialized (no
+/// padding), and any sequence of `size_of::<Self>()` initialized bytes must
+/// represent a valid value of `Self`.
+pub unsafe trait Pod: Copy + Send + Sync + 'static {
+    /// Borrows the initialized bytes of `values` in native byte order.
+    #[inline]
+    #[must_use]
+    fn as_pod_bytes(values: &[Self]) -> &[u8] {
+        // SAFETY: `Pod` guarantees `Self` has no padding bytes. The byte slice
+        // covers only initialized bytes and inherits `values`'s lifetime.
+        unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
+    }
+}
+
+// SAFETY: Fixed-size byte arrays have no padding and accept all bit patterns.
+unsafe impl<const N: usize> Pod for [u8; N] {}
+// SAFETY: Fixed-size `u128` arrays have no padding and accept all bit patterns.
+unsafe impl<const N: usize> Pod for [u128; N] {}
+
 /// Scalar representations with no padding or invalid bit patterns.
 ///
 /// This trait is sealed so shared bytes can be reinterpreted as these values.
-pub trait Scalar: sealed::Sealed + Copy + Send + Sync + 'static {
+pub trait Scalar: sealed::Sealed + Pod {
     /// Borrows the initialized bytes of `values` in native byte order.
     #[inline]
     #[must_use]
     fn as_bytes(values: &[Self]) -> &[u8] {
-        // SAFETY: Scalar is sealed to padding-free types. The byte
-        // slice covers only initialized bytes and keeps the lifetime.
-        unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
+        <Self as Pod>::as_pod_bytes(values)
     }
 }
 
 macro_rules! scalars {
     ($($t:ty),+ $(,)?) => {$(
+        // SAFETY: Every listed scalar type is padding-free and valid for all
+        // bit patterns.
+        unsafe impl Pod for $t {}
         impl sealed::Sealed for $t {}
         impl Scalar for $t {}
     )+};
@@ -111,13 +131,22 @@ scalars!(
 /// [`crate::values`], while list indices wrap types from [`crate::offset`].
 #[derive(Debug, Default)]
 pub enum IrData {
-    /// An all-null column with no payload buffers.
+    /// An all-null column with no payload buffers (stored directly in
+    /// `IrColumn`'s bufferless null representation).
     #[default]
     Null,
-    /// Packed LSB-first boolean values.
-    Boolean(IrBuf<u8>),
+    /// Packed LSB-first boolean values covering bits `offset..offset + len`.
+    Boolean {
+        /// Backing packed bitmap buffer.
+        values: IrBuf<u8>,
+        /// Starting bit index within `values`.
+        offset: usize,
+        /// Number of logical boolean rows.
+        len: usize,
+    },
     /// Contiguous fixed-width native-endian scalar or opaque byte values
-    /// (including 16-byte UUIDs and zero-width fixed-size binaries).
+    /// (including 16-byte UUIDs and zero-width fixed-size binaries) covering
+    /// elements `offset..offset + len`.
     ///
     /// Validated columns satisfy `align_log2 <= 6` (`align = 1usize << align_log2`),
     /// byte-alignment (`align_log2 == 0`) when `width == 0`,
@@ -131,6 +160,10 @@ pub enum IrData {
         align_log2: u8,
         /// Backing byte buffer.
         values: RawBuf,
+        /// Starting element index within `values`.
+        offset: usize,
+        /// Number of logical rows.
+        len: usize,
     },
     /// Variable-length binary values with 32-bit offsets.
     Binary(BinaryValues<i32>),
@@ -173,20 +206,81 @@ pub enum IrData {
         /// Child element column.
         child: Box<IrColumn>,
     },
-    /// Fixed-size lists of `size` elements per logical row.
+    /// Fixed-size lists of `size` elements per logical row covering
+    /// `offset..offset + len`.
     FixedSizeList {
         /// Element count per parent entry.
         size: u32,
         /// Flattened element column containing entries from logical index `0`.
         child: Box<IrColumn>,
+        /// Starting list element index.
+        offset: usize,
+        /// Number of logical list rows.
+        len: usize,
     },
-    /// Struct fields indexed relative to the enclosing column's logical window.
-    Struct(Vec<IrColumn>),
-    /// Dictionary-encoded column pairing keys, shared values, and validity.
+    /// Struct fields indexed relative to `offset..offset + len`.
+    Struct {
+        /// Child field columns, each of length at least `offset + len`.
+        fields: Vec<IrColumn>,
+        /// Starting row index within each child column.
+        offset: usize,
+        /// Number of logical struct rows.
+        len: usize,
+    },
+    /// Dictionary-encoded column pairing keys and shared values (validity lives
+    /// on the enclosing [`IrColumn`]).
     Dict(Dictionary),
 }
 
+static NULL_DATA: IrData = IrData::Null;
+
 impl IrData {
+    /// Starting element offset carried by this payload (`0` for variants whose
+    /// inner descriptor owns slicing directly and for [`Self::Null`]).
+    #[inline]
+    #[must_use]
+    pub const fn offset(&self) -> usize {
+        match self {
+            Self::Boolean { offset, .. }
+            | Self::Fixed { offset, .. }
+            | Self::FixedSizeList { offset, .. }
+            | Self::Struct { offset, .. } => *offset,
+            _ => 0,
+        }
+    }
+
+    /// Number of logical rows carried by this payload (`0` for [`Self::Null`];
+    /// use [`IrColumn::len`] for null columns).
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::Null => 0,
+            Self::Boolean { len, .. }
+            | Self::Fixed { len, .. }
+            | Self::FixedSizeList { len, .. }
+            | Self::Struct { len, .. } => *len,
+            Self::Binary(leaf) => leaf.len(),
+            Self::LargeBinary(leaf) => leaf.len(),
+            Self::Utf8(leaf) => leaf.len(),
+            Self::LargeUtf8(leaf) => leaf.len(),
+            Self::BinaryView(leaf) => leaf.len(),
+            Self::Utf8View(leaf) => leaf.len(),
+            Self::List { offsets, .. } => offsets.len(),
+            Self::LargeList { offsets, .. } => offsets.len(),
+            Self::ListView { ranges, .. } => ranges.len(),
+            Self::LargeListView { ranges, .. } => ranges.len(),
+            Self::Dict(leaf) => leaf.len(),
+        }
+    }
+
+    /// Whether this payload describes zero logical rows.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Whether this payload owns nested child columns directly.
     #[inline]
     #[must_use]
@@ -198,7 +292,7 @@ impl IrData {
                 | Self::ListView { .. }
                 | Self::LargeListView { .. }
                 | Self::FixedSizeList { .. }
-                | Self::Struct(_)
+                | Self::Struct { .. }
         )
     }
 
@@ -210,20 +304,23 @@ impl IrData {
         leaf_matches(data_type, self)
     }
 
-    /// Wraps a typed scalar buffer as [`IrData::Fixed`] without copying or
-    /// promoting an unshared allocation.
+    /// Wraps a typed scalar buffer covering `0..buf.len()` as [`IrData::Fixed`]
+    /// without copying or promoting an unshared allocation.
     #[inline]
     #[must_use]
     pub fn from_scalar<T: Scalar>(buf: IrBuf<T>) -> Self {
+        let len = buf.len();
         Self::Fixed {
             width: size_of::<T>() as u32,
             align_log2: align_log2_of::<T>(),
             values: buf.into_raw(),
+            offset: 0,
+            len,
         }
     }
 
-    /// Borrows the underlying raw buffer, element byte width, and `align_log2`
-    /// for fixed-width scalar or fixed-size binary payloads.
+    /// Borrows the full underlying raw buffer, element byte width, and
+    /// `align_log2` for fixed-width scalar or fixed-size binary payloads.
     #[inline]
     #[must_use]
     pub const fn as_fixed_raw(&self) -> Option<(&RawBuf, u32, u8)> {
@@ -232,25 +329,37 @@ impl IrData {
                 width,
                 align_log2,
                 values,
+                ..
             } => Some((values, *width, *align_log2)),
             _ => None,
         }
     }
 
-    /// Borrows `(element_width, raw_bytes)` for an [`IrData::Fixed`] payload.
+    /// Borrows `(element_width, window_bytes)` covering the active window
+    /// `offset..offset + len` of an [`IrData::Fixed`] payload.
     #[inline]
     #[must_use]
     pub fn as_fixed_bytes(&self) -> Option<(usize, &[u8])> {
-        match self {
-            Self::Fixed { width, values, .. } => Some((*width as usize, values.as_bytes())),
-            _ => None,
-        }
+        let Self::Fixed {
+            width,
+            values,
+            offset,
+            len,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let width = *width as usize;
+        let start = offset.checked_mul(width)?;
+        let end = offset.checked_add(*len)?.checked_mul(width)?;
+        Some((width, values.as_bytes().get(start..end)?))
     }
 
-    /// Reinterprets an [`IrData::Fixed`] payload as `&[T]` when its physical
-    /// layout matches `(size_of::<T>(), align_of::<T>())` and its backing bytes
-    /// are properly aligned and evenly divisible by `size_of::<T>()` (empty
-    /// buffers yield `Some(&[])`).
+    /// Reinterprets the active window `offset..offset + len` of an
+    /// [`IrData::Fixed`] payload as `&[T]` when its physical layout matches
+    /// `(size_of::<T>(), align_of::<T>())` and its backing bytes are properly
+    /// aligned and evenly divisible by `size_of::<T>()`.
     ///
     /// Checks physical layout only; callers distinguishing nominal types that
     /// share a representation (such as `Int32` vs `Float32` vs `Date32`) must
@@ -265,6 +374,8 @@ impl IrData {
             width,
             align_log2,
             values,
+            offset,
+            len,
         } = self
         else {
             return None;
@@ -272,9 +383,10 @@ impl IrData {
         if *width as usize != size_of::<T>() || *align_log2 != align_log2_of::<T>() {
             return None;
         }
+        let end = offset.checked_add(*len)?;
         let bytes = values.as_bytes();
         if bytes.is_empty() {
-            return Some(&[]);
+            return (end == 0).then_some(&[][..]);
         }
         let ptr = bytes.as_ptr().cast::<T>();
         if !ptr.is_aligned() || !bytes.len().is_multiple_of(size_of::<T>()) {
@@ -283,11 +395,12 @@ impl IrData {
         // SAFETY: `Scalar` is sealed to padding-free, all-bit-patterns-valid
         // `Copy` types; `ptr` is non-null, aligned for `T`, and covers
         // `bytes.len()` initialized immutable bytes divisible by `size_of::<T>()`.
-        Some(unsafe { std::slice::from_raw_parts(ptr, bytes.len() / size_of::<T>()) })
+        let full = unsafe { std::slice::from_raw_parts(ptr, bytes.len() / size_of::<T>()) };
+        full.get(*offset..end)
     }
 
-    /// Shares an [`IrData::Fixed`] payload as a typed [`IrBuf<T>`] without
-    /// copying bytes when its physical layout matches `T`.
+    /// Shares the full underlying [`IrData::Fixed`] buffer as a typed
+    /// [`IrBuf<T>`] without copying bytes when its physical layout matches `T`.
     ///
     /// Checks physical layout `(size_of::<T>(), align_of::<T>())` only; match
     /// the column's [`IrType`] separately when nominal distinction matters.
@@ -298,6 +411,7 @@ impl IrData {
             width,
             align_log2,
             values,
+            ..
         } = self
         else {
             return None;
@@ -325,6 +439,7 @@ impl IrData {
                 width,
                 align_log2,
                 values,
+                ..
             } => Ok((values, width, align_log2)),
             other => Err(other),
         }
@@ -333,15 +448,27 @@ impl IrData {
     fn clone_leaf(&self) -> Option<Self> {
         Some(match self {
             Self::Null => Self::Null,
-            Self::Boolean(b) => Self::Boolean(b.clone()),
+            Self::Boolean {
+                values,
+                offset,
+                len,
+            } => Self::Boolean {
+                values: values.clone(),
+                offset: *offset,
+                len: *len,
+            },
             Self::Fixed {
                 width,
                 align_log2,
                 values,
+                offset,
+                len,
             } => Self::Fixed {
                 width: *width,
                 align_log2: *align_log2,
                 values: values.clone(),
+                offset: *offset,
+                len: *len,
             },
             Self::Binary(leaf) => Self::Binary(leaf.clone()),
             Self::LargeBinary(leaf) => Self::LargeBinary(leaf.clone()),
@@ -361,9 +488,9 @@ impl IrData {
             | Self::ListView { child, .. }
             | Self::LargeListView { child, .. }
             | Self::FixedSizeList { child, .. } => stack.push(*child),
-            Self::Struct(children) => stack.extend(children),
+            Self::Struct { fields, .. } => stack.extend(fields),
             Self::Dict(leaf) => {
-                let (_, shared, _, _, _) = leaf.into_parts();
+                let (_, shared, _, _) = leaf.into_parts();
                 if let Some(values) = shared.try_unwrap_values() {
                     stack.push(values);
                 }
@@ -383,11 +510,31 @@ impl Clone for IrData {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "IrColumn keeps its payload inline to avoid a heap allocation per column; Null columns are uncommon"
+)]
+enum IrColumnRepr {
+    Null(usize),
+    /// Invariant: `data` is never [`IrData::Null`], and if `validity` is `Some`,
+    /// `validity.len() == data.len()`.
+    Data {
+        validity: Option<Validity>,
+        data: IrData,
+    },
+}
+
 impl Drop for IrColumn {
     #[inline]
     fn drop(&mut self) {
-        if self.data.is_container() || matches!(self.data, IrData::Dict(_)) {
-            drop_nested_data(mem::take(&mut self.data));
+        if let IrColumnRepr::Data { data, .. } = &self.0
+            && (data.is_container() || matches!(data, IrData::Dict(_)))
+        {
+            let IrColumnRepr::Data { data, .. } = mem::replace(&mut self.0, IrColumnRepr::Null(0))
+            else {
+                unreachable!("matched IrColumnRepr::Data above")
+            };
+            drop_nested_data(data);
         }
     }
 }
@@ -398,17 +545,9 @@ fn drop_nested_data(root: IrData) {
     let mut stack = Vec::new();
     root.push_owned_children(&mut stack);
     while let Some(mut col) = stack.pop() {
-        mem::take(&mut col.data).push_owned_children(&mut stack);
-    }
-}
-
-#[inline(never)]
-fn clone_nested_column(root: &IrColumn) -> IrColumn {
-    IrColumn {
-        data: clone_nested_data(&root.data),
-        offset: root.offset,
-        len: root.len,
-        validity: root.validity.clone(),
+        if let IrColumnRepr::Data { data, .. } = mem::replace(&mut col.0, IrColumnRepr::Null(0)) {
+            data.push_owned_children(&mut stack);
+        }
     }
 }
 
@@ -419,17 +558,31 @@ fn clone_nested_data(root: &IrData) -> IrData {
         LargeList(Offsets<i64>),
         ListView(ListViewRanges<i32>),
         LargeListView(ListViewRanges<i64>),
-        FixedSizeList(u32),
+        FixedSizeList {
+            size: u32,
+            offset: usize,
+            len: usize,
+        },
     }
     enum Step<'a> {
         Enter(&'a IrData),
-        WrapColumn(&'a IrColumn),
+        PushNull(usize),
+        WrapColumn(Option<&'a Validity>),
         Wrap(WrapKind),
-        Struct(usize),
+        Struct {
+            count: usize,
+            offset: usize,
+            len: usize,
+        },
     }
     fn push_child<'a>(stack: &mut Vec<Step<'a>>, child: &'a IrColumn) {
-        stack.push(Step::WrapColumn(child));
-        stack.push(Step::Enter(&child.data));
+        match &child.0 {
+            IrColumnRepr::Null(len) => stack.push(Step::PushNull(*len)),
+            IrColumnRepr::Data { validity, data } => {
+                stack.push(Step::WrapColumn(validity.as_ref()));
+                stack.push(Step::Enter(data));
+            }
+        }
     }
 
     let mut stack = vec![Step::Enter(root)];
@@ -462,31 +615,48 @@ fn clone_nested_data(root: &IrData) -> IrData {
                             IrData::LargeListView { ranges, child } => {
                                 (WrapKind::LargeListView(ranges.clone()), child)
                             }
-                            IrData::FixedSizeList { size, child } => {
-                                (WrapKind::FixedSizeList(*size), child)
-                            }
+                            IrData::FixedSizeList {
+                                size,
+                                child,
+                                offset,
+                                len,
+                            } => (
+                                WrapKind::FixedSizeList {
+                                    size: *size,
+                                    offset: *offset,
+                                    len: *len,
+                                },
+                                child,
+                            ),
                             _ => unreachable!("matched single-child container above"),
                         };
                         stack.push(Step::Wrap(kind));
                         push_child(&mut stack, child);
                     }
-                    IrData::Struct(children) => {
-                        stack.push(Step::Struct(children.len()));
-                        for child in children.iter().rev() {
+                    IrData::Struct {
+                        fields,
+                        offset,
+                        len,
+                    } => {
+                        stack.push(Step::Struct {
+                            count: fields.len(),
+                            offset: *offset,
+                            len: *len,
+                        });
+                        for child in fields.iter().rev() {
                             push_child(&mut stack, child);
                         }
                     }
                     _ => unreachable!("leaf variants handled above"),
                 }
             }
-            Step::WrapColumn(child) => {
+            Step::PushNull(len) => cols.push(IrColumn(IrColumnRepr::Null(len))),
+            Step::WrapColumn(validity) => {
                 let data = nodes.pop().expect("child data built");
-                cols.push(IrColumn {
+                cols.push(IrColumn(IrColumnRepr::Data {
+                    validity: validity.cloned(),
                     data,
-                    offset: child.offset,
-                    len: child.len,
-                    validity: child.validity.clone(),
-                });
+                }));
             }
             Step::Wrap(kind) => {
                 let child = Box::new(cols.pop().expect("container child built"));
@@ -495,13 +665,22 @@ fn clone_nested_data(root: &IrData) -> IrData {
                     WrapKind::LargeList(offsets) => IrData::LargeList { offsets, child },
                     WrapKind::ListView(ranges) => IrData::ListView { ranges, child },
                     WrapKind::LargeListView(ranges) => IrData::LargeListView { ranges, child },
-                    WrapKind::FixedSizeList(size) => IrData::FixedSizeList { size, child },
+                    WrapKind::FixedSizeList { size, offset, len } => IrData::FixedSizeList {
+                        size,
+                        child,
+                        offset,
+                        len,
+                    },
                 });
             }
-            Step::Struct(count) => {
+            Step::Struct { count, offset, len } => {
                 let start = cols.len() - count;
-                let children = cols.split_off(start);
-                nodes.push(IrData::Struct(children));
+                let fields = cols.split_off(start);
+                nodes.push(IrData::Struct {
+                    fields,
+                    offset,
+                    len,
+                });
             }
         }
     }
@@ -509,22 +688,17 @@ fn clone_nested_data(root: &IrData) -> IrData {
     nodes.pop().expect("root data built")
 }
 
-/// An owned column tree paired with a logical row window and optional
-/// validity bitmap.
-pub struct IrColumn {
-    data: IrData,
-    offset: usize,
-    len: usize,
-    validity: Option<Validity>,
-}
+/// An owned column tree representing either a bufferless all-null column or a
+/// self-windowed [`IrData`] payload paired with optional row [`Validity`].
+pub struct IrColumn(IrColumnRepr);
 
 impl fmt::Debug for IrColumn {
     #[inline(never)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IrColumn")
-            .field("data", &self.data)
-            .field("offset", &self.offset)
-            .field("len", &self.len)
+            .field("data", self.data())
+            .field("offset", &self.offset())
+            .field("len", &self.len())
             .field("validity", &self.validity())
             .finish()
     }
@@ -533,15 +707,16 @@ impl fmt::Debug for IrColumn {
 impl Clone for IrColumn {
     #[inline]
     fn clone(&self) -> Self {
-        if let Some(leaf) = self.data.clone_leaf() {
-            return Self {
-                data: leaf,
-                offset: self.offset,
-                len: self.len,
-                validity: self.validity.clone(),
-            };
+        match &self.0 {
+            IrColumnRepr::Null(len) => Self(IrColumnRepr::Null(*len)),
+            IrColumnRepr::Data { validity, data } => {
+                let data = data.clone_leaf().unwrap_or_else(|| clone_nested_data(data));
+                Self(IrColumnRepr::Data {
+                    validity: validity.clone(),
+                    data,
+                })
+            }
         }
-        clone_nested_column(self)
     }
 }
 
@@ -622,19 +797,21 @@ fn check_fixed_layout(
 }
 
 impl IrColumn {
-    /// Builds a column from `data`, logical window `offset..offset + len`,
-    /// and optional `validity`.
+    /// Builds a column from `data`, narrowed to `offset..offset + len`, paired
+    /// with optional `validity`.
     ///
-    /// Self-windowed variants (variable-width binary/UTF-8, views, lists, list
-    /// views, and dictionaries) are narrowed in place so the returned column
-    /// always reports `offset() == 0`. For [`IrData::Null`] and [`IrData::Dict`],
-    /// `validity` must be `None` (dictionary validity lives inside [`Dictionary`]).
+    /// Every non-`Null` payload is self-windowed in place. For [`IrData::Null`],
+    /// `validity` must be `None` and the column is stored in the bufferless
+    /// null representation. For [`IrData::Dict`], `validity` is lifted directly
+    /// onto the column and any unchecked dictionary keys are verified against
+    /// it.
     ///
     /// # Errors
     ///
     /// Returns an error if the row window overflows or exceeds backing buffer
-    /// or child lengths, if `validity` has a mismatched length, or if
-    /// `validity` is supplied for [`IrData::Null`] or [`IrData::Dict`].
+    /// or child lengths, if `validity` has a mismatched length, if `validity`
+    /// is supplied for [`IrData::Null`], or if any active dictionary key is out
+    /// of range.
     pub fn try_new(
         data: IrData,
         offset: usize,
@@ -642,46 +819,57 @@ impl IrColumn {
         validity: Option<Validity>,
     ) -> Result<Self> {
         check_validity_len(len, validity.as_ref())?;
-        let (data, offset) = match data {
-            IrData::Fixed {
-                width,
-                align_log2,
-                values,
-            } => {
-                check_fixed_layout(width, align_log2, &values, offset, len)?;
-                (
-                    IrData::Fixed {
-                        width,
-                        align_log2,
-                        values,
-                    },
-                    offset,
-                )
-            }
+        let data = match data {
             IrData::Null => {
                 if validity.is_some() {
                     return Err(IrError::invalid("null column cannot carry validity"));
                 }
                 check_end("null column", offset, len, usize::MAX)?;
-                (IrData::Null, offset)
+                return Ok(Self(IrColumnRepr::Null(len)));
             }
-            IrData::Boolean(b) => {
-                check_bit_range("boolean column", b.len(), offset, len)?;
-                (IrData::Boolean(b), offset)
+            IrData::Fixed {
+                width,
+                align_log2,
+                values,
+                offset: base,
+                len: avail,
+            } => {
+                check_fixed_layout(width, align_log2, &values, base, avail)?;
+                check_end("fixed column", offset, len, avail)?;
+                IrData::Fixed {
+                    width,
+                    align_log2,
+                    values,
+                    offset: base + offset,
+                    len,
+                }
             }
-            IrData::Binary(leaf) => (IrData::Binary(leaf.into_slice(offset, len)?), 0),
-            IrData::LargeBinary(leaf) => (IrData::LargeBinary(leaf.into_slice(offset, len)?), 0),
-            IrData::Utf8(leaf) => (IrData::Utf8(leaf.into_slice(offset, len)?), 0),
-            IrData::LargeUtf8(leaf) => (IrData::LargeUtf8(leaf.into_slice(offset, len)?), 0),
-            IrData::BinaryView(leaf) => (IrData::BinaryView(leaf.into_slice(offset, len)?), 0),
-            IrData::Utf8View(leaf) => (IrData::Utf8View(leaf.into_slice(offset, len)?), 0),
+            IrData::Boolean {
+                values,
+                offset: base,
+                len: avail,
+            } => {
+                check_bit_range("boolean column", values.len(), base, avail)?;
+                check_end("boolean column", offset, len, avail)?;
+                IrData::Boolean {
+                    values,
+                    offset: base + offset,
+                    len,
+                }
+            }
+            IrData::Binary(leaf) => IrData::Binary(leaf.into_slice(offset, len)?),
+            IrData::LargeBinary(leaf) => IrData::LargeBinary(leaf.into_slice(offset, len)?),
+            IrData::Utf8(leaf) => IrData::Utf8(leaf.into_slice(offset, len)?),
+            IrData::LargeUtf8(leaf) => IrData::LargeUtf8(leaf.into_slice(offset, len)?),
+            IrData::BinaryView(leaf) => IrData::BinaryView(leaf.into_slice(offset, len)?),
+            IrData::Utf8View(leaf) => IrData::Utf8View(leaf.into_slice(offset, len)?),
             IrData::List { offsets, child } => {
                 let offsets = offsets.into_slice(offset, len)?;
                 let last = offsets.last_usize();
                 if last > child.len() {
                     return Err(IrError::row_range("list child", 0, last, child.len()));
                 }
-                (IrData::List { offsets, child }, 0)
+                IrData::List { offsets, child }
             }
             IrData::LargeList { offsets, child } => {
                 let offsets = offsets.into_slice(offset, len)?;
@@ -689,7 +877,7 @@ impl IrColumn {
                 if last > child.len() {
                     return Err(IrError::row_range("large list child", 0, last, child.len()));
                 }
-                (IrData::LargeList { offsets, child }, 0)
+                IrData::LargeList { offsets, child }
             }
             IrData::ListView { ranges, child } => {
                 let ranges = ranges.into_slice(offset, len)?;
@@ -701,7 +889,7 @@ impl IrColumn {
                         child.len(),
                     ));
                 }
-                (IrData::ListView { ranges, child }, 0)
+                IrData::ListView { ranges, child }
             }
             IrData::LargeListView { ranges, child } => {
                 let ranges = ranges.into_slice(offset, len)?;
@@ -713,50 +901,62 @@ impl IrColumn {
                         child.len(),
                     ));
                 }
-                (IrData::LargeListView { ranges, child }, 0)
+                IrData::LargeListView { ranges, child }
             }
-            IrData::FixedSizeList { size, child } => {
-                check_scaled_end("fixed-size list child", offset, len, size, child.len())?;
-                (IrData::FixedSizeList { size, child }, offset)
+            IrData::FixedSizeList {
+                size,
+                child,
+                offset: base,
+                len: avail,
+            } => {
+                check_scaled_end("fixed-size list child", base, avail, size, child.len())?;
+                check_end("fixed-size list", offset, len, avail)?;
+                IrData::FixedSizeList {
+                    size,
+                    child,
+                    offset: base + offset,
+                    len,
+                }
             }
-            IrData::Struct(children) => {
-                let end = offset
-                    .checked_add(len)
-                    .ok_or_else(|| IrError::row_range("struct column", offset, len, usize::MAX))?;
-                for child in &children {
+            IrData::Struct {
+                fields,
+                offset: base,
+                len: avail,
+            } => {
+                let end = check_end("struct column", base, avail, usize::MAX)?;
+                for child in &fields {
                     if end > child.len() {
-                        return Err(IrError::row_range("struct child", offset, len, child.len()));
+                        return Err(IrError::row_range("struct child", base, avail, child.len()));
                     }
                 }
-                (IrData::Struct(children), offset)
+                check_end("struct column", offset, len, avail)?;
+                IrData::Struct {
+                    fields,
+                    offset: base + offset,
+                    len,
+                }
             }
             IrData::Dict(leaf) => {
-                if validity.is_some() {
-                    return Err(IrError::invalid(
-                        "dictionary validity must be stored inside Dictionary",
-                    ));
-                }
-                (IrData::Dict(leaf.into_slice(offset, len)?), 0)
+                let mut leaf = leaf.into_slice(offset, len)?;
+                leaf.ensure_keys_valid(validity.as_ref())?;
+                IrData::Dict(leaf)
             }
         };
-        Ok(Self {
-            data,
-            offset,
-            len,
-            validity,
-        })
+        Ok(Self(IrColumnRepr::Data { validity, data }))
     }
 
     /// Creates a `Null`-typed column of `len` rows with no buffers.
     #[inline]
     #[must_use]
     pub const fn from_null(len: usize) -> Self {
-        Self {
-            data: IrData::Null,
-            offset: 0,
-            len,
-            validity: None,
-        }
+        Self(IrColumnRepr::Null(len))
+    }
+
+    /// Whether this column uses the bufferless `Null` representation.
+    #[inline]
+    #[must_use]
+    pub const fn is_null_column(&self) -> bool {
+        matches!(self.0, IrColumnRepr::Null(_))
     }
 
     /// Creates a boolean column from a raw packed bitmap buffer.
@@ -771,7 +971,16 @@ impl IrColumn {
         len: usize,
         validity: Option<Validity>,
     ) -> Result<Self> {
-        Self::try_new(IrData::Boolean(IrBuf::from(bits)), offset, len, validity)
+        check_validity_len(len, validity.as_ref())?;
+        check_bit_range("boolean column", bits.len(), offset, len)?;
+        Ok(Self(IrColumnRepr::Data {
+            validity,
+            data: IrData::Boolean {
+                values: IrBuf::from(bits),
+                offset,
+                len,
+            },
+        }))
     }
 
     /// Creates a fixed-width leaf column whose [`IrData::Fixed`] layout matches
@@ -791,16 +1000,18 @@ impl IrColumn {
     ) -> Result<Self> {
         let (width, align_log2) = fixed_layout_of(data_type)
             .ok_or_else(|| IrError::invalid("expected fixed-width IR type"))?;
-        Self::try_new(
-            IrData::Fixed {
+        check_validity_len(len, validity.as_ref())?;
+        check_fixed_layout(width, align_log2, &raw, offset, len)?;
+        Ok(Self(IrColumnRepr::Data {
+            validity,
+            data: IrData::Fixed {
                 width,
                 align_log2,
                 values: raw,
+                offset,
+                len,
             },
-            offset,
-            len,
-            validity,
-        )
+        }))
     }
 
     /// Creates a fixed-width leaf column from a typed [`IrBuf`].
@@ -820,17 +1031,83 @@ impl IrColumn {
         Self::from_fixed(data_type, data.into_raw(), offset, len, validity)
     }
 
-    /// Creates a dictionary column from a [`Dictionary`] payload.
+    /// Creates a dictionary column from a [`Dictionary`] payload and optional
+    /// key-level `validity`.
+    ///
+    /// When `leaf` was validated across all slots (via [`Dictionary::try_new`]),
+    /// no key rescan is performed. Otherwise active keys under `validity` are
+    /// validated.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `validity` length disagrees with `leaf.len()` or if
+    /// any valid row's key exceeds `leaf.values().len()`.
+    #[inline]
+    pub fn from_dict(mut leaf: Dictionary, validity: Option<Validity>) -> Result<Self> {
+        check_validity_len(leaf.len(), validity.as_ref())?;
+        leaf.ensure_keys_valid(validity.as_ref())?;
+        Ok(Self(IrColumnRepr::Data {
+            validity,
+            data: IrData::Dict(leaf),
+        }))
+    }
+
+    /// Validates dictionary bounds and checks that every valid row's key under
+    /// `validity` indexes `values`, storing `validity` directly on the returned
+    /// column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::RowRange`],
+    /// [`crate::IrErrorKind::LengthMismatch`], or [`crate::IrErrorKind::Invalid`].
+    pub fn try_new_dict(
+        keys: DictKeys,
+        values: SharedDict,
+        offset: usize,
+        len: usize,
+        validity: Option<Validity>,
+    ) -> Result<Self> {
+        let leaf = Dictionary::try_new_for_column(keys, values, offset, len, validity.as_ref())?;
+        Ok(Self(IrColumnRepr::Data {
+            validity,
+            data: IrData::Dict(leaf),
+        }))
+    }
+
+    /// Builds a dictionary column without re-checking key bounds in release
+    /// builds.
+    ///
+    /// # Safety
+    ///
+    /// `offset + len <= keys.len()` must hold without overflow, `validity` (if
+    /// `Some`) must have length `len`, and every valid row's key in
+    /// `keys[offset..offset + len]` must satisfy
+    /// `usize::try_from(k) < values.len()`.
     #[inline]
     #[must_use]
-    pub const fn from_dict(leaf: Dictionary) -> Self {
-        let len = leaf.len();
-        Self {
+    pub unsafe fn from_dict_unchecked(
+        keys: DictKeys,
+        values: SharedDict,
+        offset: usize,
+        len: usize,
+        validity: Option<Validity>,
+    ) -> Self {
+        // SAFETY: forwarded from caller.
+        let leaf = unsafe {
+            Dictionary::new_for_column_unchecked(keys, values, offset, len, validity.as_ref())
+        };
+        Self(IrColumnRepr::Data {
+            validity,
             data: IrData::Dict(leaf),
-            offset: 0,
-            len,
-            validity: None,
-        }
+        })
+    }
+
+    #[inline]
+    pub(crate) const fn from_dict_sealed(leaf: Dictionary, validity: Option<Validity>) -> Self {
+        Self(IrColumnRepr::Data {
+            validity,
+            data: IrData::Dict(leaf),
+        })
     }
 
     /// Creates a 32-bit binary column.
@@ -840,14 +1117,11 @@ impl IrColumn {
     /// Returns an error if `validity` has a different length than `leaf`.
     #[inline]
     pub fn from_binary(leaf: BinaryValues<i32>, validity: Option<Validity>) -> Result<Self> {
-        let len = leaf.len();
-        check_validity_len(len, validity.as_ref())?;
-        Ok(Self {
-            data: IrData::Binary(leaf),
-            offset: 0,
-            len,
+        check_validity_len(leaf.len(), validity.as_ref())?;
+        Ok(Self(IrColumnRepr::Data {
             validity,
-        })
+            data: IrData::Binary(leaf),
+        }))
     }
 
     /// Creates a 64-bit binary column.
@@ -857,14 +1131,11 @@ impl IrColumn {
     /// Returns an error if `validity` has a different length than `leaf`.
     #[inline]
     pub fn from_large_binary(leaf: BinaryValues<i64>, validity: Option<Validity>) -> Result<Self> {
-        let len = leaf.len();
-        check_validity_len(len, validity.as_ref())?;
-        Ok(Self {
-            data: IrData::LargeBinary(leaf),
-            offset: 0,
-            len,
+        check_validity_len(leaf.len(), validity.as_ref())?;
+        Ok(Self(IrColumnRepr::Data {
             validity,
-        })
+            data: IrData::LargeBinary(leaf),
+        }))
     }
 
     /// Creates a 32-bit UTF-8 column.
@@ -874,14 +1145,11 @@ impl IrColumn {
     /// Returns an error if `validity` has a different length than `leaf`.
     #[inline]
     pub fn from_utf8(leaf: Utf8Values<i32>, validity: Option<Validity>) -> Result<Self> {
-        let len = leaf.len();
-        check_validity_len(len, validity.as_ref())?;
-        Ok(Self {
-            data: IrData::Utf8(leaf),
-            offset: 0,
-            len,
+        check_validity_len(leaf.len(), validity.as_ref())?;
+        Ok(Self(IrColumnRepr::Data {
             validity,
-        })
+            data: IrData::Utf8(leaf),
+        }))
     }
 
     /// Creates a 64-bit UTF-8 column.
@@ -891,14 +1159,11 @@ impl IrColumn {
     /// Returns an error if `validity` has a different length than `leaf`.
     #[inline]
     pub fn from_large_utf8(leaf: Utf8Values<i64>, validity: Option<Validity>) -> Result<Self> {
-        let len = leaf.len();
-        check_validity_len(len, validity.as_ref())?;
-        Ok(Self {
-            data: IrData::LargeUtf8(leaf),
-            offset: 0,
-            len,
+        check_validity_len(leaf.len(), validity.as_ref())?;
+        Ok(Self(IrColumnRepr::Data {
             validity,
-        })
+            data: IrData::LargeUtf8(leaf),
+        }))
     }
 
     /// Creates a binary-view column.
@@ -908,14 +1173,11 @@ impl IrColumn {
     /// Returns an error if `validity` has a different length than `leaf`.
     #[inline]
     pub fn from_binary_view(leaf: BinaryViews, validity: Option<Validity>) -> Result<Self> {
-        let len = leaf.len();
-        check_validity_len(len, validity.as_ref())?;
-        Ok(Self {
-            data: IrData::BinaryView(leaf),
-            offset: 0,
-            len,
+        check_validity_len(leaf.len(), validity.as_ref())?;
+        Ok(Self(IrColumnRepr::Data {
             validity,
-        })
+            data: IrData::BinaryView(leaf),
+        }))
     }
 
     /// Creates a UTF-8-view column.
@@ -925,14 +1187,11 @@ impl IrColumn {
     /// Returns an error if `validity` has a different length than `leaf`.
     #[inline]
     pub fn from_utf8_view(leaf: Utf8Views, validity: Option<Validity>) -> Result<Self> {
-        let len = leaf.len();
-        check_validity_len(len, validity.as_ref())?;
-        Ok(Self {
-            data: IrData::Utf8View(leaf),
-            offset: 0,
-            len,
+        check_validity_len(leaf.len(), validity.as_ref())?;
+        Ok(Self(IrColumnRepr::Data {
             validity,
-        })
+            data: IrData::Utf8View(leaf),
+        }))
     }
 
     /// Creates a 32-bit offset list (or map) column.
@@ -1045,15 +1304,17 @@ impl IrColumn {
         len: usize,
         validity: Option<Validity>,
     ) -> Result<Self> {
-        Self::try_new(
-            IrData::FixedSizeList {
+        check_validity_len(len, validity.as_ref())?;
+        check_scaled_end("fixed-size list child", offset, len, size, child.len())?;
+        Ok(Self(IrColumnRepr::Data {
+            validity,
+            data: IrData::FixedSizeList {
                 size,
                 child: Box::new(child),
+                offset,
+                len,
             },
-            offset,
-            len,
-            validity,
-        )
+        }))
     }
 
     /// Creates a struct column.
@@ -1069,18 +1330,35 @@ impl IrColumn {
         len: usize,
         validity: Option<Validity>,
     ) -> Result<Self> {
-        Self::try_new(IrData::Struct(children), offset, len, validity)
+        check_validity_len(len, validity.as_ref())?;
+        let end = check_end("struct column", offset, len, usize::MAX)?;
+        for child in &children {
+            if end > child.len() {
+                return Err(IrError::row_range("struct child", offset, len, child.len()));
+            }
+        }
+        Ok(Self(IrColumnRepr::Data {
+            validity,
+            data: IrData::Struct {
+                fields: children,
+                offset,
+                len,
+            },
+        }))
     }
 
     /// Borrows the underlying [`IrData`].
     #[inline]
     #[must_use]
     pub const fn data(&self) -> &IrData {
-        &self.data
+        match &self.0 {
+            IrColumnRepr::Null(_) => &NULL_DATA,
+            IrColumnRepr::Data { data, .. } => data,
+        }
     }
 
-    /// Borrows this column's active row window `offset..offset + len` as `&[T]`
-    /// when its payload is [`IrData::Fixed`] matching `T`'s physical layout.
+    /// Borrows this column's active row window as `&[T]` when its payload is
+    /// [`IrData::Fixed`] matching `T`'s physical layout.
     ///
     /// Checks physical layout `(size_of::<T>(), align_of::<T>())` only; callers
     /// distinguishing nominal types that share a representation must match the
@@ -1088,9 +1366,7 @@ impl IrColumn {
     #[inline]
     #[must_use]
     pub fn as_scalar_slice<T: Scalar>(&self) -> Option<&[T]> {
-        self.data
-            .as_scalar_slice::<T>()?
-            .get(self.offset..self.offset.checked_add(self.len)?)
+        self.data().as_scalar_slice::<T>()
     }
 
     /// Borrows `(element_width, window_bytes)` covering this column's active
@@ -1098,48 +1374,52 @@ impl IrColumn {
     #[inline]
     #[must_use]
     pub fn as_fixed_bytes(&self) -> Option<(usize, &[u8])> {
-        let (width, bytes) = self.data.as_fixed_bytes()?;
-        let start = self.offset.checked_mul(width)?;
-        let end = self.offset.checked_add(self.len)?.checked_mul(width)?;
-        Some((width, bytes.get(start..end)?))
+        self.data().as_fixed_bytes()
     }
 
-    /// Starting element offset for non-self-windowed variants (`0` for
-    /// variable-width binary/UTF-8, views, lists, list views, and dicts).
+    /// Starting element offset carried by the payload (`0` for `Null` and for
+    /// variants whose inner leaf descriptor holds slicing directly).
     #[inline]
     #[must_use]
     pub const fn offset(&self) -> usize {
-        self.offset
+        match &self.0 {
+            IrColumnRepr::Null(_) => 0,
+            IrColumnRepr::Data { data, .. } => data.offset(),
+        }
     }
 
     /// Number of logical rows in this column.
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len
+        match &self.0 {
+            IrColumnRepr::Null(len) => *len,
+            IrColumnRepr::Data { data, .. } => data.len(),
+        }
     }
 
     /// Whether this column has zero logical rows.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
-    /// Optional validity bitmap covering `0..self.len()`.
+    /// Optional validity bitmap covering `0..self.len()` (always `None` for
+    /// `Null` columns).
     #[inline]
     #[must_use]
     pub const fn validity(&self) -> Option<&Validity> {
-        match &self.data {
-            IrData::Dict(leaf) => leaf.validity(),
-            _ => self.validity.as_ref(),
+        match &self.0 {
+            IrColumnRepr::Null(_) => None,
+            IrColumnRepr::Data { validity, .. } => validity.as_ref(),
         }
     }
 
-    /// Borrows the optional validity window as a [`Mask`].
+    /// Borrows the optional validity window as a [`BitSlice`].
     #[inline]
     #[must_use]
-    pub fn mask(&self) -> Option<Mask<'_>> {
+    pub fn mask(&self) -> Option<BitSlice<'_>> {
         self.validity().map(Validity::mask)
     }
 
@@ -1147,10 +1427,12 @@ impl IrColumn {
     #[inline]
     #[must_use]
     pub fn is_valid(&self, index: usize) -> bool {
-        if index >= self.len || matches!(self.data, IrData::Null) {
-            return false;
+        match &self.0 {
+            IrColumnRepr::Null(_) => false,
+            IrColumnRepr::Data { validity, data } => {
+                index < data.len() && validity.as_ref().is_none_or(|v| v.is_valid(index))
+            }
         }
-        self.validity().is_none_or(|v| v.is_valid(index))
     }
 
     /// Exact number of null rows in this column (not inspecting child or
@@ -1158,10 +1440,12 @@ impl IrColumn {
     #[inline]
     #[must_use]
     pub fn null_count(&self) -> usize {
-        if matches!(self.data, IrData::Null) {
-            return self.len;
+        match &self.0 {
+            IrColumnRepr::Null(len) => *len,
+            IrColumnRepr::Data { validity, .. } => {
+                validity.as_ref().map_or(0, Validity::null_count)
+            }
         }
-        self.validity().map_or(0, Validity::null_count)
     }
 
     /// Visits every backing [`RawBuf`] owned or referenced by this column tree
@@ -1173,7 +1457,7 @@ impl IrColumn {
         loop {
             match col.data() {
                 IrData::Null => {}
-                IrData::Boolean(bits) => f(bits.as_raw()),
+                IrData::Boolean { values, .. } => f(values.as_raw()),
                 IrData::Fixed { values, .. } => f(values),
                 IrData::Binary(leaf) => {
                     f(leaf.offsets().buffer().as_raw());
@@ -1207,8 +1491,8 @@ impl IrColumn {
                     f(dict.keys().as_raw());
                     stack.push(dict.values().values());
                 }
-                IrData::Struct(children) => {
-                    stack.extend(children.iter().rev());
+                IrData::Struct { fields, .. } => {
+                    stack.extend(fields.iter().rev());
                 }
                 IrData::List { offsets, child } => {
                     f(offsets.buffer().as_raw());
@@ -1242,55 +1526,36 @@ impl IrColumn {
         }
     }
 
-    /// Consumes a top-level leaf column and passes each reclaimable backing
-    /// buffer together with its role offset (`0`: primary values, offsets, or
-    /// views; `1`: byte payload; `2`: validity bitmap, including dictionary
-    /// validity; `3`: variadic byte-view slab) to `f`.
-    ///
-    /// For byte-view columns, iteration over variadic slabs stops once `f`
-    /// returns `true`. Dictionary key buffers, shared dictionary value tables,
-    /// and `DayTime` / `MonthDayNano` interval buffers (decoded via differently
-    /// aligned integer buffers) are skipped, and nested containers (or a
-    /// uniquely owned final dictionary table) are dropped iteratively.
-    pub fn drain_buffers(self, f: &mut impl FnMut(usize, RawBuf) -> bool) {
+    pub(crate) fn drain_slots(mut self, f: &mut impl FnMut(PoolSlot, RawBuf) -> bool) {
         fn drain_offsets<O: Offset + Scalar>(
             leaf: BinaryValues<O>,
-            f: &mut impl FnMut(usize, RawBuf) -> bool,
+            f: &mut impl FnMut(PoolSlot, RawBuf) -> bool,
         ) {
             let (offs, vals) = leaf.into_parts();
             let (buf, _, _) = offs.into_parts();
-            f(0, buf.into_raw());
-            f(1, vals);
+            f(PoolSlot::Primary, buf.into_raw());
+            f(PoolSlot::Data, vals);
         }
-        fn drain_views(leaf: BinaryViews, f: &mut impl FnMut(usize, RawBuf) -> bool) {
+        fn drain_views(leaf: BinaryViews, f: &mut impl FnMut(PoolSlot, RawBuf) -> bool) {
             let (views, slabs, _, _) = leaf.into_parts();
-            f(0, views.into_raw());
+            f(PoolSlot::Primary, views.into_raw());
             for slab in slabs {
-                if f(3, slab) {
+                if f(PoolSlot::ViewSlab, slab) {
                     break;
                 }
             }
         }
-        let (data, _, _, mut validity) = self.into_parts();
+        let IrColumnRepr::Data { validity, data } =
+            mem::replace(&mut self.0, IrColumnRepr::Null(0))
+        else {
+            return;
+        };
         match data {
-            IrData::Fixed {
-                width,
-                align_log2,
-                values,
-            } => {
-                let is_subaligned_interval = (width == size_of::<DayTime>() as u32
-                    && align_log2 == align_log2_of::<DayTime>()
-                    && align_log2 != align_log2_of::<i64>())
-                    || (width == size_of::<MonthDayNano>() as u32
-                        && align_log2 == align_log2_of::<MonthDayNano>()
-                        && align_log2 != align_log2_of::<i128>());
-                if !is_subaligned_interval {
-                    f(0, values);
-                }
+            IrData::Fixed { values, .. } => {
+                f(PoolSlot::Primary, values);
             }
-            IrData::Null => {}
-            IrData::Boolean(bits) => {
-                f(0, bits.into_raw());
+            IrData::Boolean { values, .. } => {
+                f(PoolSlot::Primary, values.into_raw());
             }
             IrData::Binary(leaf) => drain_offsets(leaf, f),
             IrData::LargeBinary(leaf) => drain_offsets(leaf, f),
@@ -1299,30 +1564,33 @@ impl IrColumn {
             IrData::BinaryView(leaf) => drain_views(leaf, f),
             IrData::Utf8View(leaf) => drain_views(leaf.into_binary(), f),
             IrData::Dict(leaf) => {
-                let (_, dict, _, _, dict_validity) = leaf.into_parts();
-                validity = dict_validity;
+                let (_, dict, _, _) = leaf.into_parts();
                 drop(dict);
             }
+            IrData::Null => unreachable!("IrColumnRepr::Data never holds IrData::Null"),
             container => drop_nested_data(container),
         }
         if let Some(v) = validity {
             let (bits, _, _, _) = v.into_parts();
-            f(2, bits);
+            f(PoolSlot::Validity, bits);
         }
     }
 
     /// Moves out `(data, offset, len, validity)` without copying or promoting.
     ///
-    /// For [`IrData::Dict`], validity stays inside the returned
-    /// [`Dictionary`] and the tuple's fourth element is `None`.
+    /// For [`IrData::Dict`], key-level validity is returned in the tuple's
+    /// fourth element, matching every other non-`Null` variant.
     #[inline]
     #[must_use]
     pub fn into_parts(mut self) -> (IrData, usize, usize, Option<Validity>) {
-        let data = mem::take(&mut self.data);
-        let offset = self.offset;
-        let len = self.len;
-        let validity = self.validity.take();
-        (data, offset, len, validity)
+        match mem::replace(&mut self.0, IrColumnRepr::Null(0)) {
+            IrColumnRepr::Null(len) => (IrData::Null, 0, len, None),
+            IrColumnRepr::Data { validity, data } => {
+                let offset = data.offset();
+                let len = data.len();
+                (data, offset, len, validity)
+            }
+        }
     }
 
     /// Narrows the column window by value in O(1) without promoting unshared
@@ -1333,59 +1601,83 @@ impl IrColumn {
     /// Returns [`crate::IrErrorKind::RowRange`] if `[start, start + len)`
     /// exceeds `self.len()`.
     pub fn into_slice(mut self, start: usize, len: usize) -> Result<Self> {
-        if start.checked_add(len).is_none_or(|end| end > self.len) {
-            return Err(IrError::row_range("column slice", start, len, self.len));
+        let cur_len = self.len();
+        if start.checked_add(len).is_none_or(|end| end > cur_len) {
+            return Err(IrError::row_range("column slice", start, len, cur_len));
         }
-        if start == 0 && len == self.len {
+        if start == 0 && len == cur_len {
             return Ok(self);
         }
-        self.validity = match self.validity.take() {
-            Some(v) => v.into_slice_lazy(start, len)?,
-            None => None,
-        };
-        let data = mem::take(&mut self.data);
-        let (data, offset) = match data {
-            IrData::Binary(leaf) => (IrData::Binary(leaf.into_slice(start, len)?), 0),
-            IrData::LargeBinary(leaf) => (IrData::LargeBinary(leaf.into_slice(start, len)?), 0),
-            IrData::Utf8(leaf) => (IrData::Utf8(leaf.into_slice(start, len)?), 0),
-            IrData::LargeUtf8(leaf) => (IrData::LargeUtf8(leaf.into_slice(start, len)?), 0),
-            IrData::BinaryView(leaf) => (IrData::BinaryView(leaf.into_slice(start, len)?), 0),
-            IrData::Utf8View(leaf) => (IrData::Utf8View(leaf.into_slice(start, len)?), 0),
-            IrData::List { offsets, child } => (
-                IrData::List {
-                    offsets: offsets.into_slice(start, len)?,
-                    child,
-                },
-                0,
-            ),
-            IrData::LargeList { offsets, child } => (
-                IrData::LargeList {
-                    offsets: offsets.into_slice(start, len)?,
-                    child,
-                },
-                0,
-            ),
-            IrData::ListView { ranges, child } => (
-                IrData::ListView {
-                    ranges: ranges.into_slice(start, len)?,
-                    child,
-                },
-                0,
-            ),
-            IrData::LargeListView { ranges, child } => (
-                IrData::LargeListView {
-                    ranges: ranges.into_slice(start, len)?,
-                    child,
-                },
-                0,
-            ),
-            IrData::Dict(leaf) => (IrData::Dict(leaf.into_slice(start, len)?), 0),
-            other => (other, self.offset + start),
-        };
-        self.data = data;
-        self.offset = offset;
-        self.len = len;
-        Ok(self)
+        match mem::replace(&mut self.0, IrColumnRepr::Null(0)) {
+            IrColumnRepr::Null(_) => Ok(Self(IrColumnRepr::Null(len))),
+            IrColumnRepr::Data { validity, data } => {
+                let validity = match validity {
+                    Some(v) => v.into_slice_lazy(start, len)?,
+                    None => None,
+                };
+                let data = match data {
+                    IrData::Null => unreachable!("IrColumnRepr::Data never holds IrData::Null"),
+                    IrData::Boolean { values, offset, .. } => IrData::Boolean {
+                        values,
+                        offset: offset + start,
+                        len,
+                    },
+                    IrData::Fixed {
+                        width,
+                        align_log2,
+                        values,
+                        offset,
+                        ..
+                    } => IrData::Fixed {
+                        width,
+                        align_log2,
+                        values,
+                        offset: offset + start,
+                        len,
+                    },
+                    IrData::Binary(leaf) => IrData::Binary(leaf.into_slice(start, len)?),
+                    IrData::LargeBinary(leaf) => IrData::LargeBinary(leaf.into_slice(start, len)?),
+                    IrData::Utf8(leaf) => IrData::Utf8(leaf.into_slice(start, len)?),
+                    IrData::LargeUtf8(leaf) => IrData::LargeUtf8(leaf.into_slice(start, len)?),
+                    IrData::BinaryView(leaf) => IrData::BinaryView(leaf.into_slice(start, len)?),
+                    IrData::Utf8View(leaf) => IrData::Utf8View(leaf.into_slice(start, len)?),
+                    IrData::List { offsets, child } => IrData::List {
+                        offsets: offsets.into_slice(start, len)?,
+                        child,
+                    },
+                    IrData::LargeList { offsets, child } => IrData::LargeList {
+                        offsets: offsets.into_slice(start, len)?,
+                        child,
+                    },
+                    IrData::ListView { ranges, child } => IrData::ListView {
+                        ranges: ranges.into_slice(start, len)?,
+                        child,
+                    },
+                    IrData::LargeListView { ranges, child } => IrData::LargeListView {
+                        ranges: ranges.into_slice(start, len)?,
+                        child,
+                    },
+                    IrData::FixedSizeList {
+                        size,
+                        child,
+                        offset,
+                        ..
+                    } => IrData::FixedSizeList {
+                        size,
+                        child,
+                        offset: offset + start,
+                        len,
+                    },
+                    IrData::Struct { fields, offset, .. } => IrData::Struct {
+                        fields,
+                        offset: offset + start,
+                        len,
+                    },
+                    IrData::Dict(leaf) => IrData::Dict(leaf.into_slice(start, len)?),
+                };
+                Ok(Self(IrColumnRepr::Data { validity, data }))
+            }
+        }
     }
 
     /// Clones and narrows the column window without copying payloads or
@@ -1397,8 +1689,9 @@ impl IrColumn {
     /// Returns [`crate::IrErrorKind::RowRange`] if `[start, start + len)`
     /// exceeds `self.len()`.
     pub fn slice(&self, start: usize, len: usize) -> Result<Self> {
-        if start.checked_add(len).is_none_or(|end| end > self.len) {
-            return Err(IrError::row_range("column slice", start, len, self.len));
+        let cur_len = self.len();
+        if start.checked_add(len).is_none_or(|end| end > cur_len) {
+            return Err(IrError::row_range("column slice", start, len, cur_len));
         }
         self.clone().into_slice(start, len)
     }
@@ -1411,40 +1704,34 @@ impl IrColumn {
     ///
     /// Returns [`crate::IrErrorKind::RowRange`] if `mid > self.len()`.
     pub fn split_at(self, mid: usize) -> Result<(Self, Self)> {
-        if mid > self.len {
-            return Err(IrError::row_range("column split", mid, 0, self.len));
+        let cur_len = self.len();
+        if mid > cur_len {
+            return Err(IrError::row_range("column split", mid, 0, cur_len));
         }
-        let tail = self.slice(mid, self.len - mid)?;
+        let tail = self.slice(mid, cur_len - mid)?;
         let head = self.into_slice(0, mid)?;
         Ok((head, tail))
     }
 
-    /// Intersects this column's validity monotonically with `mask` (ignoring any
-    /// cached count on `mask`).
+    /// Intersects this column's validity monotonically with `mask`.
     ///
     /// # Errors
     ///
     /// Returns [`crate::IrErrorKind::LengthMismatch`] if `mask.len() != self.len()`.
-    /// For [`IrData::Null`], the column stays `Null` without attaching a bitmap.
-    pub fn and_mask(mut self, mask: Mask<'_>) -> Result<Self> {
-        if mask.len() != self.len {
+    /// For `Null` columns, the column stays `Null` without attaching a bitmap.
+    pub fn and_mask(mut self, mask: BitSlice<'_>) -> Result<Self> {
+        let cur_len = self.len();
+        if mask.len() != cur_len {
             return Err(IrError::length_mismatch(
                 "column validity",
-                self.len,
+                cur_len,
                 mask.len(),
             ));
         }
-        if matches!(self.data, IrData::Null) {
+        let IrColumnRepr::Data { validity, .. } = &mut self.0 else {
             return Ok(self);
-        }
-        if matches!(self.data, IrData::Dict(_)) {
-            let IrData::Dict(leaf) = mem::take(&mut self.data) else {
-                unreachable!()
-            };
-            self.data = IrData::Dict(leaf.and_mask(mask)?);
-            return Ok(self);
-        }
-        self.validity = Validity::and_mask_opt(self.validity.take(), mask)?;
+        };
+        *validity = Validity::and_mask_opt(validity.take(), mask)?;
         Ok(self)
     }
 
@@ -1455,26 +1742,20 @@ impl IrColumn {
     /// # Errors
     ///
     /// Returns [`crate::IrErrorKind::LengthMismatch`] if `other.len() != self.len()`.
-    /// For [`IrData::Null`], the column stays `Null` without attaching a bitmap.
+    /// For `Null` columns, the column stays `Null` without attaching a bitmap.
     pub fn and_validity(mut self, other: Validity) -> Result<Self> {
-        if other.len() != self.len {
+        let cur_len = self.len();
+        if other.len() != cur_len {
             return Err(IrError::length_mismatch(
                 "column validity",
-                self.len,
+                cur_len,
                 other.len(),
             ));
         }
-        if matches!(self.data, IrData::Null) {
+        let IrColumnRepr::Data { validity, .. } = &mut self.0 else {
             return Ok(self);
-        }
-        if matches!(self.data, IrData::Dict(_)) {
-            let IrData::Dict(leaf) = mem::take(&mut self.data) else {
-                unreachable!()
-            };
-            self.data = IrData::Dict(leaf.and_validity(&other)?);
-            return Ok(self);
-        }
-        self.validity = match self.validity.take() {
+        };
+        *validity = match validity.take() {
             Some(existing) => existing.and(&other)?,
             None => other.into_normalized(),
         };
@@ -1547,7 +1828,7 @@ fn leaf_matches(data_type: &IrType, data: &IrData) -> bool {
     matches!(
         (data_type, data),
         (IrType::Null, IrData::Null)
-            | (IrType::Boolean, IrData::Boolean(_))
+            | (IrType::Boolean, IrData::Boolean { .. })
             | (IrType::Binary, IrData::Binary(_))
             | (IrType::LargeBinary, IrData::LargeBinary(_))
             | (IrType::Utf8, IrData::Utf8(_))
@@ -1577,8 +1858,8 @@ enum ColRef<'a> {
 impl ColRef<'_> {
     fn data(&self) -> &IrData {
         match self {
-            Self::Ref(col) => &col.data,
-            Self::Mut(col) => &col.data,
+            Self::Ref(col) => col.data(),
+            Self::Mut(col) => col.data(),
         }
     }
 
@@ -1590,20 +1871,17 @@ impl ColRef<'_> {
                 }
                 Ok(())
             }
-            Self::Mut(col) => match &mut col.data {
-                IrData::Null if col.len > 0 => Err(unexpected_nulls()),
-                IrData::Dict(leaf) => {
-                    if leaf.ensure_no_nulls() {
-                        Ok(())
-                    } else {
-                        Err(unexpected_nulls())
-                    }
-                }
-                _ => {
-                    col.validity = col.validity.take().and_then(Validity::into_normalized);
-                    if col.validity.is_some() {
+            Self::Mut(col) => match &mut col.0 {
+                IrColumnRepr::Null(len) if *len > 0 => Err(unexpected_nulls()),
+                IrColumnRepr::Null(_) => Ok(()),
+                IrColumnRepr::Data { validity, data } => {
+                    *validity = validity.take().and_then(Validity::into_normalized);
+                    if validity.is_some() {
                         Err(unexpected_nulls())
                     } else {
+                        if let IrData::Dict(leaf) = data {
+                            leaf.mark_all_keys_in_bounds();
+                        }
                         Ok(())
                     }
                 }
@@ -1614,19 +1892,27 @@ impl ColRef<'_> {
         self.check_non_null()?;
         match self {
             Self::Ref(col) => {
-                let IrData::Struct(entries) = &col.data else {
+                let IrColumnRepr::Data {
+                    data: IrData::Struct { fields, .. },
+                    ..
+                } = &col.0
+                else {
                     return Err(storage_mismatch());
                 };
-                let [key, val] = entries.as_slice() else {
+                let [key, val] = fields.as_slice() else {
                     return Err(storage_mismatch());
                 };
                 Ok((Self::Ref(key), Self::Ref(val)))
             }
             Self::Mut(col) => {
-                let IrData::Struct(entries) = &mut col.data else {
+                let IrColumnRepr::Data {
+                    data: IrData::Struct { fields, .. },
+                    ..
+                } = &mut col.0
+                else {
                     return Err(storage_mismatch());
                 };
-                let [key, val] = entries.as_mut_slice() else {
+                let [key, val] = fields.as_mut_slice() else {
                     return Err(storage_mismatch());
                 };
                 Ok((Self::Mut(key), Self::Mut(val)))
@@ -1672,7 +1958,10 @@ fn validate_tree<'a>(
                         $stack,
                     )?;
                 }
-                (IrType::FixedSizeList(field, expected), IrData::FixedSizeList { size, child }) => {
+                (
+                    IrType::FixedSizeList(field, expected),
+                    IrData::FixedSizeList { size, child, .. },
+                ) => {
                     if *expected != *size {
                         return Err(storage_mismatch());
                     }
@@ -1684,7 +1973,12 @@ fn validate_tree<'a>(
                         $stack,
                     )?;
                 }
-                (IrType::Struct(fields), IrData::Struct(children)) => {
+                (
+                    IrType::Struct(fields),
+                    IrData::Struct {
+                        fields: children, ..
+                    },
+                ) => {
                     if fields.len() != children.len() {
                         return Err(storage_mismatch());
                     }
@@ -1745,18 +2039,14 @@ fn validate_tree<'a>(
     while let Some((col, ty, remaining)) = stack.pop() {
         match col {
             ColRef::Ref(col) => {
-                step_children!(&col.data, ty, remaining, ColRef::Ref, iter, &mut stack);
+                step_children!(col.data(), ty, remaining, ColRef::Ref, iter, &mut stack);
             }
-            ColRef::Mut(col) => {
-                step_children!(
-                    &mut col.data,
-                    ty,
-                    remaining,
-                    ColRef::Mut,
-                    iter_mut,
-                    &mut stack
-                );
-            }
+            ColRef::Mut(col) => match &mut col.0 {
+                IrColumnRepr::Null(_) => return Err(storage_mismatch()),
+                IrColumnRepr::Data { data, .. } => {
+                    step_children!(data, ty, remaining, ColRef::Mut, iter_mut, &mut stack);
+                }
+            },
         }
     }
     Ok(())
@@ -1785,11 +2075,9 @@ mod tests {
         let sliced = col.into_slice(1, 2).unwrap();
         assert_eq!(sliced.offset(), 1);
         assert_eq!(sliced.len(), 2);
-        let full = sliced
-            .data()
-            .as_scalar_slice::<i32>()
-            .expect("expected i32");
-        assert_eq!(full.as_ptr(), ptr);
+        let (raw, _, _) = sliced.data().as_fixed_raw().expect("expected fixed");
+        assert_eq!(raw.as_bytes().as_ptr(), ptr.cast::<u8>());
+        assert_eq!(sliced.data().as_scalar_slice::<i32>(), Some(&[20, 30][..]));
         assert_eq!(sliced.as_scalar_slice::<i32>(), Some(&[20, 30][..]));
         assert!(!sliced.is_valid(0));
         assert!(sliced.is_valid(1));
@@ -1809,13 +2097,13 @@ mod tests {
     }
 
     #[test]
-    fn dict_column_keeps_validity_inside_leaf() {
+    fn dict_column_lifts_validity_onto_column() {
         let values = SharedDict::new(
             IrColumn::try_new(IrData::from_scalar(IrBuf::from_vec(vec![7, 8])), 0, 2, None)
                 .unwrap(),
         );
         let validity = Validity::try_new(RawBuf::from_vec(vec![0b01_u8]), 0, 2).unwrap();
-        let leaf = crate::values::Dictionary::try_new(
+        let col = IrColumn::try_new_dict(
             crate::values::DictKeys::U8(IrBuf::from_vec(vec![1, 99])),
             values.clone(),
             0,
@@ -1823,16 +2111,20 @@ mod tests {
             validity,
         )
         .unwrap();
-        let col = IrColumn::from_dict(leaf);
         assert_eq!(col.null_count(), 1);
         assert!(col.is_valid(0));
         assert!(!col.is_valid(1));
-        let (data, _, _, outer) = col.into_parts();
-        assert!(outer.is_none());
+        assert!(col.validity().is_some());
+        let (data, offset, len, outer) = col.into_parts();
+        assert_eq!((offset, len), (0, 2));
+        assert!(outer.is_some());
         let IrData::Dict(inner) = data else {
             panic!("expected Dict");
         };
         assert_eq!(inner.values().id(), values.id());
+        // Stripping validity off a dictionary with an out-of-range null slot key is rejected.
+        assert!(IrColumn::from_dict(inner.clone(), None).is_err());
+        assert!(IrColumn::from_dict(inner, outer).is_ok());
         assert!(
             IrField::new(
                 "d",
@@ -1848,7 +2140,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_external_validity_on_null_and_dict() {
+    fn null_column_is_bufferless_and_rejects_validity() {
+        let null_col = IrColumn::from_null(4);
+        assert!(null_col.is_null_column());
+        assert_eq!(null_col.len(), 4);
+        assert_eq!(null_col.offset(), 0);
+        assert_eq!(null_col.null_count(), 4);
+        assert!(null_col.validity().is_none());
+        let sliced = null_col.into_slice(1, 2).unwrap();
+        assert!(sliced.is_null_column());
+        assert_eq!(sliced.len(), 2);
+
         let v = Validity::try_new(RawBuf::from_vec(vec![0_u8]), 0, 1).unwrap();
         assert!(IrColumn::try_new(IrData::Null, 0, 1, v.clone()).is_err());
 
@@ -1860,10 +2162,10 @@ mod tests {
             values,
             0,
             1,
-            None,
         )
         .unwrap();
-        assert!(IrColumn::try_new(IrData::Dict(leaf), 0, 1, v).is_err());
+        let dict_with_validity = IrColumn::from_dict(leaf, v).unwrap();
+        assert_eq!(dict_with_validity.null_count(), 1);
     }
 
     #[test]
@@ -1877,6 +2179,8 @@ mod tests {
                     width: 0,
                     align_log2: 1,
                     values: RawBuf::empty(),
+                    offset: 0,
+                    len: 0,
                 },
                 0,
                 0,
@@ -1890,6 +2194,8 @@ mod tests {
                     width: 64,
                     align_log2: 7,
                     values: RawBuf::empty(),
+                    offset: 0,
+                    len: 0,
                 },
                 0,
                 0,
@@ -1903,6 +2209,8 @@ mod tests {
                     width: 6,
                     align_log2: 2,
                     values: RawBuf::empty(),
+                    offset: 0,
+                    len: 0,
                 },
                 0,
                 0,
@@ -1916,6 +2224,8 @@ mod tests {
             width: 4,
             align_log2: 2,
             values: unaligned_raw,
+            offset: 0,
+            len: 1,
         };
         assert!(unaligned_data.as_scalar_slice::<i32>().is_none());
         assert!(IrColumn::try_new(unaligned_data, 0, 1, None).is_err());
@@ -1925,6 +2235,8 @@ mod tests {
             width: 4,
             align_log2: 2,
             values: partial_raw,
+            offset: 0,
+            len: 1,
         };
         assert!(partial_data.as_scalar_slice::<i32>().is_none());
         assert!(IrColumn::try_new(partial_data, 0, 1, None).is_err());

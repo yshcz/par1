@@ -16,7 +16,7 @@ use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::PhysicalType;
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::column::IrBuf;
 use par1_ir::schema::{IrField, IrType};
 use par1_ir::{IrColumn, Validity};
@@ -32,7 +32,7 @@ use self::trust::{
 
 fn counts_column(counts: Vec<Option<u64>>) -> Result<IrColumn> {
     let len = counts.len();
-    let mut bits = BitBufferBuilder::new(len);
+    let mut bits = BitBuilder::new(len);
     let mut slots = Vec::with_capacity(len);
     let mut set = 0;
     for count in counts {
@@ -41,7 +41,7 @@ fn counts_column(counts: Vec<Option<u64>>) -> Result<IrColumn> {
         slots.push(count.unwrap_or_default());
     }
     let nulls = (set != len)
-        .then(|| Validity::from_bitmap(bits.finish_bitmap()))
+        .then(|| Validity::from_bit_buf(bits.finish_bit_buf()))
         .flatten();
     Ok(IrColumn::from_typed(
         &IrType::UInt64,

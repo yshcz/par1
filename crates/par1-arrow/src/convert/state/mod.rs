@@ -4,10 +4,10 @@ use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, SchemaRef};
 use par1_format::errors::Result;
-use par1_ir::buffer::IrBuf;
+use par1_ir::buffer::RawBuf;
 use par1_ir::schema::IrSchema;
 use par1_ir::values::{DictId, SharedDict};
-use par1_ir::{Bitmap, IrBatch, IrColumn};
+use par1_ir::{BitBuf, IrBatch, IrColumn};
 
 use super::{
     ColumnPlan, SharedBufCache, batch_with_plans, convert_planned, invalid, raw_buffer_cached,
@@ -195,30 +195,26 @@ impl ArrowBatchConverter {
 }
 
 /// Transfers a packed bitmap's backing buffer and bit window to Arrow.
-pub fn bitmap_to_boolean_buffer(bitmap: Bitmap) -> BooleanBuffer {
+pub fn bitmap_to_boolean_buffer(bitmap: BitBuf) -> BooleanBuffer {
     let (values, offset, len) = bitmap.into_parts();
-    BooleanBuffer::new(
-        raw_buffer_cached::<u8>(values.into_raw(), None),
-        offset,
-        len,
-    )
+    BooleanBuffer::new(raw_buffer_cached::<u8>(values, None), offset, len)
 }
 
 /// Converts a packed bitmap to a non-null Arrow boolean array without copying.
-pub fn bitmap_to_boolean_array(bitmap: Bitmap) -> BooleanArray {
+pub fn bitmap_to_boolean_array(bitmap: BitBuf) -> BooleanArray {
     BooleanArray::new(bitmap_to_boolean_buffer(bitmap), None)
 }
 
 /// Shares an Arrow boolean buffer with a packed bitmap, retaining its bit offset.
-pub fn boolean_buffer_to_bitmap(bits: &BooleanBuffer) -> Result<Bitmap> {
-    let values = IrBuf::from_typed_owner(crate::ArrowBufferOwner(bits.inner().clone()));
-    Ok(Bitmap::try_new(values, bits.offset(), bits.len())?)
+pub fn boolean_buffer_to_bitmap(bits: &BooleanBuffer) -> Result<BitBuf> {
+    let values = RawBuf::from_typed_owner(crate::ArrowBufferOwner(bits.inner().clone()));
+    Ok(BitBuf::try_new(values, bits.offset(), bits.len())?)
 }
 
 /// Converts an Arrow boolean array to a pass mask, treating NULL as false.
 /// If there are no nulls, the result shares the values buffer and bit offset.
 /// Otherwise, the two logical bit windows are intersected into a new packed buffer.
-pub fn boolean_array_to_bitmap(array: &BooleanArray) -> Result<Bitmap> {
+pub fn boolean_array_to_bitmap(array: &BooleanArray) -> Result<BitBuf> {
     let values = array.values();
     if let Some(validity) = array.nulls().filter(|nulls| nulls.null_count() != 0) {
         boolean_buffer_to_bitmap(&(values & validity.inner()))

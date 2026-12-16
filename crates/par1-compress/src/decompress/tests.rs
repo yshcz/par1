@@ -238,7 +238,7 @@ fn decompressor_is_send() {
 fn stream_matches_one_shot_across_codecs_and_tile_sizes() {
     use std::io::Write;
 
-    use crate::{Compressor, StreamBuf};
+    use crate::{Compressor, DecompressStream};
     use par1_format::types::{Compression, CompressionCodec};
 
     let mut text = Vec::new();
@@ -275,8 +275,8 @@ fn stream_matches_one_shot_across_codecs_and_tile_sizes() {
             let mut compressed = Vec::new();
             comp.compress(&text[..4096], &mut compressed).unwrap();
             assert!(
-                decomp.begin_stream(&compressed, 4096, true).is_err(),
-                "{codec:?} must reject begin_stream"
+                DecompressStream::try_new(&mut decomp, &compressed, 4096, true).is_err(),
+                "{codec:?} must reject streaming"
             );
             continue;
         }
@@ -286,27 +286,24 @@ fn stream_matches_one_shot_across_codecs_and_tile_sizes() {
             comp.compress(payload, &mut compressed).unwrap();
 
             for &step in &tile_steps {
-                let mut state = decomp
-                    .begin_stream(&compressed, payload.len(), true)
-                    .unwrap();
-                let mut dst = StreamBuf::try_new(payload.len()).unwrap();
+                let mut stream =
+                    DecompressStream::try_new(&mut decomp, &compressed, payload.len(), true)
+                        .unwrap();
                 let mut target = 0usize;
                 loop {
                     target = target.saturating_add(step).min(payload.len());
-                    let w = decomp
-                        .fill_stream_to(&mut state, &compressed, &mut dst, target)
-                        .unwrap();
+                    let w = stream.fill_to(&compressed, target).unwrap();
                     assert!(w >= target);
                     assert!(w <= payload.len());
-                    assert_eq!(dst.as_slice(), &payload[..w], "{codec:?} step {step}");
+                    assert_eq!(stream.avail(), &payload[..w], "{codec:?} step {step}");
                     if target == payload.len() {
                         break;
                     }
                 }
-                assert!(state.is_done(), "{codec:?} step {step}");
-                assert_eq!(state.written(), payload.len());
-                let (vec, len) = dst.into_vec().unwrap();
-                assert_eq!(&vec[..len], payload);
+                assert!(stream.is_done(), "{codec:?} step {step}");
+                assert_eq!(stream.written(), payload.len());
+                let (_, buf, len) = stream.finish().unwrap();
+                assert_eq!(&buf.as_slice()[..len], payload);
             }
         }
     }
@@ -332,30 +329,23 @@ fn stream_matches_one_shot_across_codecs_and_tile_sizes() {
     let mut decomp = super::Decompressor::try_new(CompressionCodec::ZSTD)
         .unwrap()
         .unwrap();
-    let mut state = decomp.begin_stream(&multi, text.len(), true).unwrap();
-    assert!(state.must_finish());
-    let mut dst = StreamBuf::try_new(text.len()).unwrap();
+    let mut stream = DecompressStream::try_new(&mut decomp, &multi, text.len(), true).unwrap();
+    assert!(stream.must_finish());
     let mut target = 0;
-    while !state.is_done() {
+    while !stream.is_done() {
         target = (target + (64 << 10)).min(text.len());
-        let w = decomp
-            .fill_stream_to(&mut state, &multi, &mut dst, target)
-            .unwrap();
-        assert_eq!(dst.as_slice(), &text[..w]);
+        let w = stream.fill_to(&multi, target).unwrap();
+        assert_eq!(stream.avail(), &text[..w]);
     }
-    assert_eq!(state.written(), text.len());
+    assert_eq!(stream.written(), text.len());
+    drop(stream);
 
     // Unsized frame expanding past claimed length must error when filled to total.
     let over = zstd_unsized(&text[..2000], false);
-    let mut state = decomp.begin_stream(&over, 1500, false).unwrap();
-    let mut small = StreamBuf::try_new(1500).unwrap();
-    assert!(
-        decomp
-            .fill_stream_to(&mut state, &over, &mut small, 1500)
-            .is_err()
-    );
-    assert!(small.is_failed());
-    assert!(small.into_vec().is_err());
+    let mut stream = DecompressStream::try_new(&mut decomp, &over, 1500, false).unwrap();
+    assert!(stream.fill_to(&over, 1500).is_err());
+    assert!(stream.is_failed());
+    assert!(stream.finish().is_err());
 
     // After an error, the same decompressor must decode subsequent valid pages cleanly.
     let ok_frame = ::zstd::bulk::compress(&text[..4096], 3).unwrap();
@@ -369,7 +359,7 @@ fn stream_matches_one_shot_across_codecs_and_tile_sizes() {
 fn stream_early_stop_and_zstd_checksum_policy() {
     use std::io::Write;
 
-    use crate::{Compressor, StreamBuf};
+    use crate::{Compressor, DecompressStream};
     use par1_format::types::{Compression, CompressionCodec};
 
     let mut page = Vec::new();
@@ -392,15 +382,13 @@ fn stream_early_stop_and_zstd_checksum_policy() {
         }
 
         let mut decomp = super::Decompressor::try_new(codec).unwrap().unwrap();
-        let mut state = decomp.begin_stream(&corrupted, page.len(), true).unwrap();
-        assert!(!state.must_finish());
-        let mut dst = StreamBuf::try_new(page.len()).unwrap();
-        let w = decomp
-            .fill_stream_to(&mut state, &corrupted, &mut dst, 4096)
-            .unwrap();
+        let mut stream =
+            DecompressStream::try_new(&mut decomp, &corrupted, page.len(), true).unwrap();
+        assert!(!stream.must_finish());
+        let w = stream.fill_to(&corrupted, 4096).unwrap();
         assert!(w >= 4096);
         assert!(w < 8192, "{codec:?} overshot too far: {w}");
-        assert_eq!(dst.as_slice(), &page[..w]);
+        assert_eq!(stream.avail(), &page[..w]);
     }
 
     // ZSTD without content checksum: `must_finish` is false and early stop
@@ -421,18 +409,16 @@ fn stream_early_stop_and_zstd_checksum_policy() {
     let mut zdecomp = super::Decompressor::try_new(CompressionCodec::ZSTD)
         .unwrap()
         .unwrap();
-    let mut state = zdecomp.begin_stream(&zstd_no_cs, page.len(), true).unwrap();
-    assert!(!state.must_finish());
-    let mut dst = StreamBuf::try_new(page.len()).unwrap();
-    let w = zdecomp
-        .fill_stream_to(&mut state, &zstd_no_cs, &mut dst, 4096)
-        .unwrap();
+    let mut stream =
+        DecompressStream::try_new(&mut zdecomp, &zstd_no_cs, page.len(), true).unwrap();
+    assert!(!stream.must_finish());
+    let w = stream.fill_to(&zstd_no_cs, 4096).unwrap();
     assert!(w >= 4096);
     assert!(w <= 128 << 10, "ZSTD decoded past first block: {w}");
-    assert_eq!(dst.as_slice(), &page[..w]);
+    assert_eq!(stream.avail(), &page[..w]);
 
     // Abandon partial ZSTD stream and verify next full page works cleanly.
-    let _ = state;
+    drop(stream);
     let valid_zstd = ::zstd::bulk::compress(&page[..8192], 1).unwrap();
     let mut full = Vec::new();
     zdecomp.decompress(&valid_zstd, 8192, &mut full).unwrap();
@@ -447,42 +433,34 @@ fn stream_early_stop_and_zstd_checksum_policy() {
         enc.write_all(&page).unwrap();
         enc.finish().unwrap()
     };
-    let state_no_verify = zdecomp
-        .begin_stream(&zstd_with_cs, page.len(), false)
-        .unwrap();
-    assert!(!state_no_verify.must_finish());
+    let stream_no_verify =
+        DecompressStream::try_new(&mut zdecomp, &zstd_with_cs, page.len(), false).unwrap();
+    assert!(!stream_no_verify.must_finish());
+    drop(stream_no_verify);
 
     *zstd_with_cs.last_mut().unwrap() ^= 0x01;
-    let mut state_verify = zdecomp
-        .begin_stream(&zstd_with_cs, page.len(), true)
-        .unwrap();
-    assert!(state_verify.must_finish());
-    let mut dst_verify = StreamBuf::try_new(page.len()).unwrap();
-    assert!(
-        zdecomp
-            .fill_stream_to(
-                &mut state_verify,
-                &zstd_with_cs,
-                &mut dst_verify,
-                page.len()
-            )
-            .is_err()
-    );
-    assert!(dst_verify.is_failed());
-    assert!(dst_verify.into_vec().is_err());
+    let mut stream_verify =
+        DecompressStream::try_new(&mut zdecomp, &zstd_with_cs, page.len(), true).unwrap();
+    assert!(stream_verify.must_finish());
+    assert!(stream_verify.fill_to(&zstd_with_cs, page.len()).is_err());
+    assert!(stream_verify.is_failed());
+    assert!(stream_verify.finish().is_err());
 }
 
 #[cfg(feature = "zstd")]
 #[test]
-fn stream_rejects_interleaved_and_failed_state() {
+fn stream_preserves_prefix_after_error_and_is_send_static() {
     use std::io::Write;
 
-    use crate::StreamBuf;
+    use crate::{DecompressStream, SegmentBuf};
     use par1_format::types::CompressionCodec;
+
+    fn assert_send_static<T: Send + 'static>() {}
+    assert_send_static::<DecompressStream<Box<super::Decompressor>>>();
 
     let mut page = Vec::new();
     while page.len() < 300 << 10 {
-        page.extend_from_slice(b"interleaved-stream-generation-guard-");
+        page.extend_from_slice(b"stream-prefix-preservation-guard-");
         page.extend_from_slice(&(page.len() as u32).to_le_bytes());
     }
     page.truncate(300 << 10);
@@ -494,115 +472,98 @@ fn stream_rejects_interleaved_and_failed_state() {
         enc.write_all(&page).unwrap();
         enc.finish().unwrap()
     };
-    let small = ::zstd::bulk::compress(&page[..4096], 1).unwrap();
+    let prefix = b"v2-levels-header";
 
-    let mut decomp = super::Decompressor::try_new(CompressionCodec::ZSTD)
-        .unwrap()
-        .unwrap();
-    let mut dst1 = StreamBuf::try_new(page.len()).unwrap();
-    let mut state1 = decomp.begin_stream(&compressed, page.len(), false).unwrap();
-    let w1 = decomp
-        .fill_stream_to(&mut state1, &compressed, &mut dst1, 4096)
-        .unwrap();
+    let decomp = Box::new(
+        super::Decompressor::try_new(CompressionCodec::ZSTD)
+            .unwrap()
+            .unwrap(),
+    );
+    let mut stream = DecompressStream::try_with_buf_and_prefix(
+        decomp,
+        SegmentBuf::default(),
+        prefix,
+        &compressed,
+        page.len(),
+        false,
+    )
+    .unwrap();
+    let w1 = stream.fill_to(&compressed, 4096).unwrap();
     assert!(w1 >= 4096 && w1 < page.len());
 
-    // Swapping in a different destination buffer must be rejected.
-    let mut swapped_dst = StreamBuf::try_new(page.len()).unwrap();
+    // Passing a shortened input slice must error without corrupting progress.
     assert!(
-        decomp
-            .fill_stream_to(&mut state1, &compressed, &mut swapped_dst, page.len())
+        stream
+            .fill_to(&compressed[..compressed.len() - 1], page.len())
             .is_err()
     );
-
-    // Passing a shortened input slice must be rejected without panicking.
-    assert!(
-        decomp
-            .fill_stream_to(
-                &mut state1,
-                &compressed[..compressed.len() - 1],
-                &mut dst1,
-                page.len()
-            )
-            .is_err()
+    let (mut decomp, reused_buf, sealed_len) = stream.finish().unwrap();
+    assert_eq!(sealed_len, prefix.len() + w1);
+    assert_eq!(&reused_buf.as_slice()[..prefix.len()], prefix);
+    assert_eq!(
+        &reused_buf.as_slice()[prefix.len()..sealed_len],
+        &page[..w1]
     );
 
-    // Passing a stream state to another Decompressor (even with matching
-    // generation) must be rejected.
-    let mut other_decomp = super::Decompressor::try_new(CompressionCodec::ZSTD)
-        .unwrap()
-        .unwrap();
-    let _other_state = other_decomp
-        .begin_stream(&compressed, page.len(), false)
-        .unwrap();
-    assert!(
-        other_decomp
-            .fill_stream_to(&mut state1, &compressed, &mut dst1, page.len())
-            .is_err()
-    );
-
-    // An interleaved one-shot `decompress` must invalidate `state1`.
+    // After abandoning a partial stream, one-shot decompression succeeds.
+    let small = ::zstd::bulk::compress(&page[..4096], 1).unwrap();
     let mut one_shot = Vec::new();
     decomp.decompress(&small, 4096, &mut one_shot).unwrap();
     assert_eq!(one_shot, &page[..4096]);
-    assert!(
-        decomp
-            .fill_stream_to(&mut state1, &compressed, &mut dst1, page.len())
-            .is_err()
-    );
 
-    // Starting a second stream must invalidate an earlier active stream while
-    // allowing the newer stream to complete cleanly.
-    let mut dst2 = StreamBuf::try_new(page.len()).unwrap();
-    let mut state2 = decomp.begin_stream(&compressed, page.len(), false).unwrap();
-    decomp
-        .fill_stream_to(&mut state2, &compressed, &mut dst2, 4096)
-        .unwrap();
-    let mut dst3 = StreamBuf::try_new(page.len()).unwrap();
-    let mut state3 = decomp.begin_stream(&compressed, page.len(), false).unwrap();
-    assert!(
-        decomp
-            .fill_stream_to(&mut state2, &compressed, &mut dst2, page.len())
-            .is_err()
-    );
-    let w3 = decomp
-        .fill_stream_to(&mut state3, &compressed, &mut dst3, page.len())
-        .unwrap();
-    assert_eq!(w3, page.len());
-    assert_eq!(dst3.as_slice(), page.as_slice());
-
-    // A failed fill must invalidate both stream and buffer while keeping the
-    // previously committed prefix in `as_slice()` valid and in-bounds.
+    // A failed fill transitions the stream to failed while keeping `avail()`
+    // valid (prefix + committed bytes) until `into_parts()` resets uninit space.
     let mut corrupted = compressed;
     let at = corrupted.len() - 64;
     for b in &mut corrupted[at..at + 16] {
         *b ^= 0xFF;
     }
-    let mut bad_dst = StreamBuf::try_new(page.len()).unwrap();
-    let mut bad_state = decomp.begin_stream(&corrupted, page.len(), false).unwrap();
-    let partial = decomp
-        .fill_stream_to(&mut bad_state, &corrupted, &mut bad_dst, 4096)
-        .unwrap();
+    let mut bad_stream = DecompressStream::try_with_buf_and_prefix(
+        decomp,
+        reused_buf,
+        prefix,
+        &corrupted,
+        page.len(),
+        false,
+    )
+    .unwrap();
+    let partial = bad_stream.fill_to(&corrupted, 4096).unwrap();
     assert!(partial >= 4096);
-    assert!(
-        decomp
-            .fill_stream_to(&mut bad_state, &corrupted, &mut bad_dst, page.len())
-            .is_err()
-    );
-    assert!(bad_dst.is_failed());
-    assert_eq!(bad_dst.avail_len(), partial);
-    assert_eq!(bad_dst.as_slice(), &page[..partial]);
-    assert!(
-        decomp
-            .fill_stream_to(&mut bad_state, &corrupted, &mut bad_dst, page.len())
-            .is_err()
-    );
-    assert!(bad_dst.into_vec().is_err());
+    assert!(bad_stream.fill_to(&corrupted, page.len()).is_err());
+    assert!(bad_stream.is_failed());
+    assert_eq!(bad_stream.avail_len(), prefix.len() + partial);
+    assert_eq!(&bad_stream.avail()[..prefix.len()], prefix);
+    assert_eq!(&bad_stream.avail()[prefix.len()..], &page[..partial]);
+    assert!(bad_stream.fill_to(&corrupted, page.len()).is_err());
+
+    let (decomp, recycled) = bad_stream.into_parts();
+    assert_eq!(recycled.len(), 0);
+    assert_eq!(recycled.init_len(), 0);
+    assert!(recycled.capacity() >= prefix.len() + page.len());
+
+    // Wholly initialized backing buffers keep their high-water mark after `into_parts()`.
+    let total = prefix.len() + page.len();
+    let warm = SegmentBuf::from_vec(vec![0u8; total]);
+    let mut warm_stream = DecompressStream::try_with_buf_and_prefix(
+        decomp,
+        warm,
+        prefix,
+        &corrupted,
+        page.len(),
+        false,
+    )
+    .unwrap();
+    let partial = warm_stream.fill_to(&corrupted, 4096).unwrap();
+    assert!(warm_stream.fill_to(&corrupted, page.len()).is_err());
+    assert_eq!(&warm_stream.avail()[prefix.len()..], &page[..partial]);
+    let (_decomp, warm_recycled) = warm_stream.into_parts();
+    assert_eq!(warm_recycled.init_len(), total);
 }
 
-#[cfg(all(feature = "snap", feature = "lz4"))]
+#[cfg(feature = "snap")]
 #[test]
-fn stream_rejects_cross_decompressor_and_swapped_snappy_buffer() {
-    use crate::{Compressor, StreamBuf};
+fn stream_rejects_shortened_snappy_input() {
+    use crate::{Compressor, DecompressStream};
     use par1_format::types::Compression;
 
     let payload: Vec<u8> = (0..128usize)
@@ -612,61 +573,20 @@ fn stream_rejects_cross_decompressor_and_swapped_snappy_buffer() {
     let mut snappy_bytes = Vec::new();
     snappy_comp.compress(&payload, &mut snappy_bytes).unwrap();
 
-    let mut lz4_comp = Compressor::try_new(Compression::LZ4_RAW).unwrap().unwrap();
-    let mut lz4_bytes = Vec::new();
-    lz4_comp.compress(&payload, &mut lz4_bytes).unwrap();
-
-    // Swapping an uninitialized StreamBuf mid-Snappy stream must error cleanly.
     let mut d_snap = super::Decompressor::try_new(Compression::SNAPPY)
         .unwrap()
         .unwrap();
-    let mut state = d_snap
-        .begin_stream(&snappy_bytes, payload.len(), false)
-        .unwrap();
-    let mut buf1 = StreamBuf::try_new(payload.len()).unwrap();
-    let w = d_snap
-        .fill_stream_to(&mut state, &snappy_bytes, &mut buf1, 32)
-        .unwrap();
+    let mut stream =
+        DecompressStream::try_new(&mut d_snap, &snappy_bytes, payload.len(), false).unwrap();
+    let w = stream.fill_to(&snappy_bytes, 32).unwrap();
     assert!(w >= 32);
-    let mut buf2 = StreamBuf::try_new(payload.len()).unwrap();
-    assert!(
-        d_snap
-            .fill_stream_to(&mut state, &snappy_bytes, &mut buf2, payload.len())
-            .is_err()
-    );
-    // Shortened input must also error without panicking.
-    assert!(
-        d_snap
-            .fill_stream_to(&mut state, &snappy_bytes[..1], &mut buf1, payload.len())
-            .is_err()
-    );
-
-    // Passing an LZ4_RAW StreamState to a Snappy Decompressor with the
-    // same generation count must be rejected.
-    let mut d_lz4 = super::Decompressor::try_new(Compression::LZ4_RAW)
-        .unwrap()
-        .unwrap();
-    let mut d_snap2 = super::Decompressor::try_new(Compression::SNAPPY)
-        .unwrap()
-        .unwrap();
-    let mut lz4_state = d_lz4
-        .begin_stream(&lz4_bytes, payload.len(), false)
-        .unwrap();
-    let _snap_state = d_snap2
-        .begin_stream(&snappy_bytes, payload.len(), false)
-        .unwrap();
-    let mut buf = StreamBuf::try_new(payload.len()).unwrap();
-    assert!(
-        d_snap2
-            .fill_stream_to(&mut lz4_state, &lz4_bytes, &mut buf, payload.len())
-            .is_err()
-    );
+    assert!(stream.fill_to(&snappy_bytes[..1], payload.len()).is_err());
 }
 
 #[cfg(feature = "lz4")]
 #[test]
 fn fill_lz4_raw_short_period_and_adversarial_matches_lz4_flex() {
-    use crate::StreamBuf;
+    use crate::DecompressStream;
     use par1_format::types::CompressionCodec;
 
     fn run_stream_lz4(
@@ -675,30 +595,25 @@ fn fill_lz4_raw_short_period_and_adversarial_matches_lz4_flex() {
         expected_len: usize,
         step: usize,
     ) -> std::result::Result<Vec<u8>, ()> {
-        let mut state = decomp
-            .begin_stream(input, expected_len, false)
-            .map_err(|_| ())?;
-        let mut buf = StreamBuf::try_new(expected_len).map_err(|_| ())?;
+        let mut stream =
+            DecompressStream::try_new(decomp, input, expected_len, false).map_err(|_| ())?;
         let mut target = 0usize;
         loop {
             target = target.saturating_add(step).min(expected_len);
-            if decomp
-                .fill_stream_to(&mut state, input, &mut buf, target)
-                .is_err()
-            {
-                // Even on error, `as_slice()` stays valid/in-bounds and `into_vec()` rejects.
-                assert_eq!(buf.as_slice().len(), buf.avail_len());
-                assert!(buf.is_failed());
-                assert!(buf.into_vec().is_err());
+            if stream.fill_to(input, target).is_err() {
+                // Even on error, `avail()` stays valid/in-bounds and `finish()` rejects.
+                assert_eq!(stream.avail().len(), stream.avail_len());
+                assert!(stream.is_failed());
+                assert!(stream.finish().is_err());
                 return Err(());
             }
             if target == expected_len {
                 break;
             }
         }
-        assert!(state.is_done());
-        let (vec, len) = buf.into_vec().map_err(|_| ())?;
-        Ok(vec[..len].to_vec())
+        assert!(stream.is_done());
+        let (_, buf, len) = stream.finish().map_err(|_| ())?;
+        Ok(buf.as_slice()[..len].to_vec())
     }
 
     fn build_short_period_block(
@@ -874,7 +789,7 @@ fn fill_lz4_raw_short_period_and_adversarial_matches_lz4_flex() {
 fn lz4_raw_zero_fill_free_and_extended_chains() {
     use std::mem::MaybeUninit;
 
-    use crate::{SegmentBuf, StreamBuf};
+    use crate::{DecompressStream, SegmentBuf};
     use par1_format::types::CompressionCodec;
 
     // Build a block containing multi-255 literal chains (> 525B), multi-255
@@ -996,18 +911,15 @@ fn lz4_raw_zero_fill_free_and_extended_chains() {
 
     // Resumable streaming across partial boundaries.
     for step in [1usize, 13, 64, 512, 4096] {
-        let mut state = d.begin_stream(&block, expected.len(), false).unwrap();
-        let mut buf = StreamBuf::try_new(expected.len()).unwrap();
+        let mut stream = DecompressStream::try_new(&mut d, &block, expected.len(), false).unwrap();
         let mut target = 0usize;
         while target < expected.len() {
             target = (target + step).min(expected.len());
-            let w = d
-                .fill_stream_to(&mut state, &block, &mut buf, target)
-                .unwrap();
+            let w = stream.fill_to(&block, target).unwrap();
             assert!(w >= target && w <= expected.len());
-            assert_eq!(buf.as_slice(), &expected[..w], "step={step} w={w}");
+            assert_eq!(stream.avail(), &expected[..w], "step={step} w={w}");
         }
-        assert!(state.is_done());
+        assert!(stream.is_done());
     }
 
     // Failed decode into a partially initialized `Dst` restores the prefix.
@@ -1127,7 +1039,7 @@ fn lz4_raw_zero_fill_free_and_extended_chains() {
 fn zstd_stable_out_buffer_multi_block_multi_frame_and_corrupt() {
     use std::io::Write;
 
-    use crate::StreamBuf;
+    use crate::DecompressStream;
     use par1_format::types::CompressionCodec;
 
     // Build a 640 KiB payload whose later blocks reference history > 128 KiB
@@ -1163,23 +1075,19 @@ fn zstd_stable_out_buffer_multi_block_multi_frame_and_corrupt() {
     for (pledged, checksum) in [(true, false), (true, true), (false, false), (false, true)] {
         let compressed = compress_frame(&payload, pledged, checksum);
         for step in [17 << 10, 64 << 10, 128 << 10, 200 << 10, payload.len()] {
-            let mut state = decomp
-                .begin_stream(&compressed, payload.len(), true)
-                .unwrap();
-            assert_eq!(state.must_finish(), checksum);
-            let mut buf = StreamBuf::try_new(payload.len()).unwrap();
+            let mut stream =
+                DecompressStream::try_new(&mut decomp, &compressed, payload.len(), true).unwrap();
+            assert_eq!(stream.must_finish(), checksum);
             let mut target = 0usize;
             while target < payload.len() {
                 target = (target + step).min(payload.len());
-                let w = decomp
-                    .fill_stream_to(&mut state, &compressed, &mut buf, target)
-                    .unwrap();
+                let w = stream.fill_to(&compressed, target).unwrap();
                 assert!(w >= target && w <= payload.len());
-                assert_eq!(buf.as_slice(), &payload[..w]);
+                assert_eq!(stream.avail(), &payload[..w]);
             }
-            assert!(state.is_done());
-            let (vec, len) = buf.into_vec().unwrap();
-            assert_eq!(&vec[..len], payload.as_slice());
+            assert!(stream.is_done());
+            let (_, buf, len) = stream.finish().unwrap();
+            assert_eq!(&buf.as_slice()[..len], payload.as_slice());
         }
     }
 
@@ -1205,21 +1113,19 @@ fn zstd_stable_out_buffer_multi_block_multi_frame_and_corrupt() {
     multi.extend_from_slice(&make_skippable(b"tail"));
 
     for step in [4096usize, 70 << 10, 128 << 10, payload.len()] {
-        let mut state = decomp.begin_stream(&multi, payload.len(), true).unwrap();
-        assert!(state.must_finish());
-        let mut buf = StreamBuf::try_new(payload.len()).unwrap();
+        let mut stream =
+            DecompressStream::try_new(&mut decomp, &multi, payload.len(), true).unwrap();
+        assert!(stream.must_finish());
         let mut target = 0usize;
         while target < payload.len() {
             target = (target + step).min(payload.len());
-            let w = decomp
-                .fill_stream_to(&mut state, &multi, &mut buf, target)
-                .unwrap();
+            let w = stream.fill_to(&multi, target).unwrap();
             assert!(w >= target && w <= payload.len());
-            assert_eq!(buf.as_slice(), &payload[..w]);
+            assert_eq!(stream.avail(), &payload[..w]);
         }
-        assert!(state.is_done());
-        let (vec, len) = buf.into_vec().unwrap();
-        assert_eq!(&vec[..len], payload.as_slice());
+        assert!(stream.is_done());
+        let (_, buf, len) = stream.finish().unwrap();
+        assert_eq!(&buf.as_slice()[..len], payload.as_slice());
     }
 
     // 3. Truncated / corrupt streams fail cleanly, and subsequent one-shot +
@@ -1227,15 +1133,12 @@ fn zstd_stable_out_buffer_multi_block_multi_frame_and_corrupt() {
     let valid_640k = compress_frame(&payload, true, true);
     for cut in [1usize, 4, 5, 8, valid_640k.len() / 2, valid_640k.len() - 1] {
         let trunc = &valid_640k[..cut];
-        if let Ok(mut state) = decomp.begin_stream(trunc, payload.len(), true) {
-            let mut buf = StreamBuf::try_new(payload.len()).unwrap();
+        if let Ok(mut stream) = DecompressStream::try_new(&mut decomp, trunc, payload.len(), true) {
             assert!(
-                decomp
-                    .fill_stream_to(&mut state, trunc, &mut buf, payload.len())
-                    .is_err(),
+                stream.fill_to(trunc, payload.len()).is_err(),
                 "truncated zstd at cut={cut} must fail"
             );
-            assert!(buf.is_failed());
+            assert!(stream.is_failed());
         }
     }
 
@@ -1252,22 +1155,15 @@ fn zstd_stable_out_buffer_multi_block_multi_frame_and_corrupt() {
     for b in &mut bad_mid[mid..mid + 16] {
         *b ^= 0xFF;
     }
-    let mut state = decomp
-        .begin_stream(&bad_mid, text_page.len(), false)
-        .unwrap();
-    let mut buf = StreamBuf::try_new(text_page.len()).unwrap();
-    let w1 = decomp
-        .fill_stream_to(&mut state, &bad_mid, &mut buf, 4096)
-        .unwrap();
+    let mut stream =
+        DecompressStream::try_new(&mut decomp, &bad_mid, text_page.len(), false).unwrap();
+    let w1 = stream.fill_to(&bad_mid, 4096).unwrap();
     assert!((4096..=128 << 10).contains(&w1));
-    assert_eq!(buf.as_slice(), &text_page[..w1]);
-    assert!(
-        decomp
-            .fill_stream_to(&mut state, &bad_mid, &mut buf, text_page.len())
-            .is_err()
-    );
-    assert!(buf.is_failed());
-    assert_eq!(buf.as_slice(), &text_page[..w1]);
+    assert_eq!(stream.avail(), &text_page[..w1]);
+    assert!(stream.fill_to(&bad_mid, text_page.len()).is_err());
+    assert!(stream.is_failed());
+    assert_eq!(stream.avail(), &text_page[..w1]);
+    drop(stream);
 
     // Interleaved one-shot `decompress` resets `StableOutBuffer` parameter cleanly.
     let mut one_shot = Vec::new();

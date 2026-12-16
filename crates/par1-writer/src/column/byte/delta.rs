@@ -8,7 +8,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::Encoding;
-use par1_ir::Mask;
+use par1_ir::BitSlice;
 
 use super::super::encoding::{OpenDelta, delta_layout, fallback_encoding};
 use super::input::{ByteSource, Gather, Keyed, Offsets, Views};
@@ -83,7 +83,7 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
         &self,
         encoder: &mut DeltaByteArrayEncoder,
         staged: &mut Vec<u8>,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         gather: &mut Gather,
@@ -97,7 +97,7 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
         encoder: &mut DeltaLengthEncoder,
         out: &mut Vec<u8>,
         bytes: bool,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         gather: &mut Gather,
@@ -106,7 +106,7 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
     /// Adds the valid values to `acc`.
     fn extremes(
         &self,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         acc: &mut Option<Extremes<'a>>,
@@ -116,7 +116,7 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
 #[inline(never)]
 pub(super) fn extremes_erased<'a>(
     src: &dyn ByteSource<'a>,
-    nulls: Option<Mask<'_>>,
+    nulls: Option<BitSlice<'_>>,
     start: usize,
     len: usize,
     acc: &mut Option<Extremes<'a>>,
@@ -139,7 +139,7 @@ impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
         &self,
         encoder: &mut DeltaByteArrayEncoder,
         staged: &mut Vec<u8>,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         gather: &mut Gather,
@@ -161,7 +161,7 @@ impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
         encoder: &mut DeltaLengthEncoder,
         out: &mut Vec<u8>,
         bytes: bool,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         gather: &mut Gather,
@@ -191,7 +191,7 @@ impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
 
     fn extremes(
         &self,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         start: usize,
         len: usize,
         acc: &mut Option<Extremes<'a>>,
@@ -204,7 +204,7 @@ fn put_delta_slices<'a, S: ByteSource<'a>>(
     src: &S,
     encoder: &mut DeltaByteArrayEncoder,
     staged: &mut Vec<u8>,
-    nulls: Option<Mask<'_>>,
+    nulls: Option<BitSlice<'_>>,
     start: usize,
     len: usize,
 ) -> Result<()> {
@@ -218,7 +218,7 @@ fn put_length_slices<'a, S: ByteSource<'a>>(
     encoder: &mut DeltaLengthEncoder,
     out: &mut Vec<u8>,
     bytes: bool,
-    nulls: Option<Mask<'_>>,
+    nulls: Option<BitSlice<'_>>,
     start: usize,
     len: usize,
 ) -> Result<()> {
@@ -238,7 +238,7 @@ macro_rules! impl_slice_delta_source {
                 &self,
                 encoder: &mut DeltaByteArrayEncoder,
                 staged: &mut Vec<u8>,
-                nulls: Option<Mask<'_>>,
+                nulls: Option<BitSlice<'_>>,
                 start: usize,
                 len: usize,
                 _gather: &mut Gather,
@@ -251,7 +251,7 @@ macro_rules! impl_slice_delta_source {
                 encoder: &mut DeltaLengthEncoder,
                 out: &mut Vec<u8>,
                 bytes: bool,
-                nulls: Option<Mask<'_>>,
+                nulls: Option<BitSlice<'_>>,
                 start: usize,
                 len: usize,
                 _gather: &mut Gather,
@@ -261,7 +261,7 @@ macro_rules! impl_slice_delta_source {
 
             fn extremes(
                 &self,
-                nulls: Option<Mask<'_>>,
+                nulls: Option<BitSlice<'_>>,
                 start: usize,
                 len: usize,
                 acc: &mut Option<Extremes<'a>>,

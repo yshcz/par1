@@ -101,22 +101,15 @@ impl<'a> MaskSlice<'a> {
     /// Packs this slice into little-endian bitmap bytes on targets whose native
     /// `u64` byte order differs from the Parquet/IR bitmap layout.
     #[cfg(not(target_endian = "little"))]
-    pub(crate) fn to_le_bitmap(&self) -> par1_ir::Bitmap {
-        let mut bytes = Vec::with_capacity(self.len.div_ceil(64) * 8);
+    pub(crate) fn to_le_bitmap(&self) -> par1_ir::BitBuf {
+        let mut builder = par1_ir::BitBuilder::new(self.len);
         let mut pos = 0usize;
         while pos < self.len {
             let (word, width) = self.word_at(pos);
-            bytes.extend_from_slice(&word.to_le_bytes());
+            builder.append_word(word, width);
             pos += width;
         }
-        bytes.truncate(self.len.div_ceil(8));
-        par1_ir::Bitmap::with_valid(
-            par1_ir::column::IrBuf::from_vec(bytes),
-            0,
-            self.len,
-            self.selected,
-        )
-        .expect("mask slice fits its bitmap")
+        builder.finish_bit_buf()
     }
 
     /// Packed 64-bit word slice backing this selection mask.
@@ -172,14 +165,33 @@ impl<'a> MaskSlice<'a> {
         }
         let mut runs = 0usize;
         let mut prev_msb = 0u64;
-        let mut pos = self.first_set & !63;
-        let end = self.last_set + 1;
-        while pos < end {
-            let (w, width) = read_word_at(self.words, self.bit_offset, end, pos);
-            let shifted = (w << 1) | prev_msb;
-            runs += (w & !shifted).count_ones() as usize;
-            prev_msb = if width == 64 { w >> 63 } else { 0 };
-            pos += width;
+        if self.bit_offset.is_multiple_of(64) {
+            let first_word = (self.bit_offset + self.first_set) / 64;
+            let end_abs = self.bit_offset + self.last_set + 1;
+            let last_word = (end_abs - 1) / 64;
+            for &w in &self.words[first_word..last_word] {
+                let shifted = (w << 1) | prev_msb;
+                runs += (w & !shifted).count_ones() as usize;
+                prev_msb = w >> 63;
+            }
+            let tail = end_abs % 64;
+            let raw_last = self.words[last_word];
+            let last = if tail == 0 {
+                raw_last
+            } else {
+                raw_last & tail_mask(tail)
+            };
+            runs += (last & !((last << 1) | prev_msb)).count_ones() as usize;
+        } else {
+            let mut pos = self.first_set & !63;
+            let end = self.last_set + 1;
+            while pos < end {
+                let (w, width) = read_word_at(self.words, self.bit_offset, end, pos);
+                let shifted = (w << 1) | prev_msb;
+                runs += (w & !shifted).count_ones() as usize;
+                prev_msb = if width == 64 { w >> 63 } else { 0 };
+                pos += width;
+            }
         }
         self.selected as f64 / runs.max(1) as f64
     }
@@ -430,9 +442,9 @@ impl<'a> MaskSlice<'a> {
             || start + actual_len <= self.first_set
             || start > self.last_set
         {
-            return MaskSliceRuns::Empty;
+            return MaskSliceRuns::empty();
         }
-        MaskSliceRuns::Active {
+        MaskSliceRuns {
             words: self.words,
             bit_offset: self.bit_offset + start,
             end: (self.last_set + 1 - start).min(actual_len),
@@ -445,9 +457,9 @@ impl<'a> MaskSlice<'a> {
     #[inline]
     pub(crate) fn iter_runs(&self) -> MaskSliceRuns<'a> {
         if self.selected == 0 {
-            return MaskSliceRuns::Empty;
+            return MaskSliceRuns::empty();
         }
-        MaskSliceRuns::Active {
+        MaskSliceRuns {
             words: self.words,
             bit_offset: self.bit_offset,
             end: self.last_set + 1,
@@ -572,61 +584,66 @@ impl<'a> SelectionView<'a> {
 /// Iterator over maximal contiguous selected runs (`Range<usize>`) of a
 /// [`MaskSlice`] in slice-local coordinates.
 #[derive(Debug, Clone)]
-pub(crate) enum MaskSliceRuns<'a> {
-    Empty,
-    Active {
-        words: &'a [u64],
-        bit_offset: usize,
-        end: usize,
-        pos: usize,
-    },
+pub(crate) struct MaskSliceRuns<'a> {
+    words: &'a [u64],
+    bit_offset: usize,
+    end: usize,
+    pos: usize,
+}
+
+impl MaskSliceRuns<'_> {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            words: &[],
+            bit_offset: 0,
+            end: 0,
+            pos: 0,
+        }
+    }
 }
 
 impl Iterator for MaskSliceRuns<'_> {
     type Item = Range<usize>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let Self::Active {
-            words,
-            bit_offset,
-            end: limit,
-            pos,
-        } = self
-        else {
-            return None;
-        };
-        let limit = *limit;
-        let bit_offset = *bit_offset;
-        let mut p = *pos;
-        // Find the next set bit at or after `p`.
+        let base = self.bit_offset;
+        let limit = base + self.end;
+        let mut abs = base + self.pos;
+        // Scan one aligned backing word at a time without stitching across words.
         let start = loop {
-            if p >= limit {
-                *self = Self::Empty;
+            if abs >= limit {
+                self.pos = self.end;
                 return None;
             }
-            let (w, width) = read_word_at(words, bit_offset, limit, p);
+            let wi = abs / 64;
+            let bi = abs % 64;
+            let w = self.words[wi] >> bi;
             if w != 0 {
-                break p + w.trailing_zeros() as usize;
+                break abs + w.trailing_zeros() as usize;
             }
-            p += width;
+            abs = (wi + 1) * 64;
         };
-        // Find the next clear bit at or after `start`.
+        if start >= limit {
+            self.pos = self.end;
+            return None;
+        }
         let mut run_end = start;
         while run_end < limit {
-            let (w, width) = read_word_at(words, bit_offset, limit, run_end);
+            let wi = run_end / 64;
+            let bi = run_end % 64;
+            let w = self.words[wi] >> bi;
             let ones = w.trailing_ones() as usize;
-            if ones < width {
+            if bi + ones < 64 {
                 run_end += ones;
                 break;
             }
-            run_end += width;
+            run_end = (wi + 1) * 64;
         }
-        if run_end >= limit {
-            *self = Self::Empty;
-        } else {
-            *pos = run_end;
-        }
-        Some(start..run_end)
+        let run_end = run_end.min(limit);
+        self.pos = run_end - base;
+        Some((start - base)..(run_end - base))
     }
 }
 

@@ -2,7 +2,7 @@
 //! followed by its bytes.
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::Mask;
+use par1_ir::BitSlice;
 use par1_ir::Offset;
 
 use crate::stats::{Extremes, MinMax, prefix_of_head};
@@ -19,7 +19,7 @@ pub fn check_offsets<O: Offset>(offsets: &[O], data: &[u8]) -> Result<(usize, us
 pub fn check_array_offsets<O: Offset>(
     offsets: &[O],
     data: &[u8],
-    nulls: Option<Mask<'_>>,
+    nulls: Option<BitSlice<'_>>,
 ) -> Result<()> {
     if nulls.is_some_and(|mask| mask.len() != offsets.len().saturating_sub(1)) {
         return Err(ParquetError::invalid_input(

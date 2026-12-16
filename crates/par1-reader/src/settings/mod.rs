@@ -1,15 +1,37 @@
 //! Read configuration value types consumed by
 //! [`ReadOptions`](crate::ReadOptions): column selection ([`Projection`]),
 //! row-group plans ([`RowGroupSpec`]), fetch strategy ([`FetchPolicy`]),
-//! pruning toggles ([`PruningOptions`]), and synthesized columns
-//! ([`VirtualColumn`]).
+//! pruning toggles ([`PruningOptions`]), UTF-8 validation mode ([`Utf8Mode`]),
+//! and synthesized columns ([`VirtualColumn`]).
 
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrField, IrSchema, IrType};
 
 use crate::selection::RowSelection;
+
+/// How strings are checked: the values of a column read as `Utf8`,
+/// `LargeUtf8`, `Utf8View` or a dictionary of them, in every encoding. An
+/// Arrow string array never holds invalid UTF-8.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Utf8Mode {
+    /// Invalid UTF-8 is an error.
+    #[default]
+    Strict,
+    /// Every maximal invalid sequence of a value becomes U+FFFD, as
+    /// `String::from_utf8_lossy` does. Valid values cost what they cost in
+    /// [`Self::Strict`]: only the values of a read that fails the check are
+    /// replaced, the other ones are kept as they are. A value of a
+    /// `DELTA_BYTE_ARRAY` page is checked and replaced whole, with the
+    /// prefix it shares with the value before as stored. Replacement makes
+    /// values longer: they count against the byte budget of a batch (at
+    /// most 2 GiB of values) at their length once replaced, and a batch of
+    /// a flat column that reaches it ends early, as in [`Self::Strict`].
+    Replace,
+}
 /// The columns of the file a read decodes.
 ///
 /// A *name* is the name of a top-level field of the read's
@@ -113,7 +135,7 @@ pub(crate) struct ResolvedProjection {
     /// The leaf columns to decode, sorted, without repeats.
     pub(crate) leaves: Vec<usize>,
     /// The projected schema and one assembly tree per field of it.
-    pub(crate) mapping: crate::schema::SchemaMapping,
+    pub(crate) mapping: SchemaMapping,
 }
 
 impl ResolvedProjection {
@@ -148,7 +170,7 @@ impl ResolvedProjection {
 /// Fails, naming it, on a name, path, id, leaf or root that does not exist
 /// or that selects no leaf the output schema reads.
 pub(crate) fn resolve_projection(
-    mapping: &crate::schema::SchemaMapping,
+    mapping: &SchemaMapping,
     projection: &Projection,
 ) -> Result<ResolvedProjection> {
     let projected = match projection {
@@ -209,11 +231,7 @@ pub(crate) fn resolve_projection(
 
 /// Appends to `out` the leaves of `found` that `mapping` reads; whether
 /// there was one.
-fn read_leaves(
-    mapping: &crate::schema::SchemaMapping,
-    found: Vec<usize>,
-    out: &mut Vec<usize>,
-) -> bool {
+fn read_leaves(mapping: &SchemaMapping, found: Vec<usize>, out: &mut Vec<usize>) -> bool {
     let before = out.len();
     out.extend(
         found

@@ -14,7 +14,7 @@ pub(super) fn validate(data: &[u8]) -> bool {
 
 #[inline(never)]
 pub(super) fn validate_large(data: &[u8]) -> bool {
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::dispatch::has_avx2() {
         // SAFETY: the feature check confirms AVX2 support.
         return unsafe { validate_avx2(data) };
     }
@@ -29,7 +29,7 @@ pub(super) fn validate_large(data: &[u8]) -> bool {
 // selected SIMD backend but check that the final scalar is complete.
 #[inline(never)]
 pub(super) fn validate_64_non_ascii(data: &[u8; 64]) -> bool {
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::dispatch::has_avx2() {
         // SAFETY: the feature check confirms AVX2 support.
         return unsafe { validate_64_avx2(data) };
     }
