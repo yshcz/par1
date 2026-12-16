@@ -35,6 +35,25 @@ use par1_ir::bitmap::BitBuilder;
 use crate::bitpack::{BitPackedSlice, Lane, low_bits};
 use crate::buffers::reserve;
 
+/// Run yielded by [`HybridDecoder::for_each_narrow_run`], distinguishing
+/// group-aligned bit-packed slices (`offset == 0`) from residual shifted runs.
+#[derive(Clone, Copy)]
+pub(crate) enum NarrowRun<'a> {
+    Rle {
+        value: u32,
+        len: usize,
+    },
+    PackedAligned {
+        data: BitPackedSlice<'a>,
+        len: usize,
+    },
+    Packed {
+        data: BitPackedSlice<'a>,
+        offset: usize,
+        len: usize,
+    },
+}
+
 /// The next values of a hybrid stream, as handed out by [`HybridDecoder::next_run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Run<'a> {
@@ -381,6 +400,161 @@ impl<'a> HybridDecoder<'a> {
                 return Ok(None);
             }
         }
+    }
+
+    /// Consumes up to `n` values from a constant narrow bit width (`W = 1..=8`),
+    /// returning `Ok(true)` if all `n` values were emitted or `Ok(false)` if the
+    /// stream ended early. Keeps the remaining slice cursor in locals across
+    /// completed runs so callers that specialize on `W` avoid per-run struct
+    /// reloads, division/ceil checks, and out-of-line 2-byte header decoding.
+    #[inline(always)]
+    pub(crate) fn for_each_narrow_run<const W: usize>(
+        &mut self,
+        n: usize,
+        mut emit: impl FnMut(NarrowRun<'a>) -> Result<()>,
+    ) -> Result<bool> {
+        const { assert!(W >= 1 && W <= 8) };
+        debug_assert_eq!(self.bit_width as usize, W);
+        let mut left = n;
+        if left == 0 {
+            return Ok(true);
+        }
+        if self.rle_left > 0 {
+            let len = left.min(self.rle_left);
+            self.rle_left -= len;
+            emit(NarrowRun::Rle {
+                value: self.rle_value,
+                len,
+            })?;
+            left -= len;
+            if left == 0 {
+                return Ok(true);
+            }
+        }
+        if self.packed_left > 0 {
+            let Some(run) = self.next_run(left)? else {
+                return Ok(false);
+            };
+            match run {
+                Run::Rle { value, len } => {
+                    emit(NarrowRun::Rle { value, len })?;
+                    left -= len;
+                }
+                Run::BitPacked { data, offset, len } => {
+                    if offset == 0 {
+                        emit(NarrowRun::PackedAligned { data, len })?;
+                    } else {
+                        emit(NarrowRun::Packed { data, offset, len })?;
+                    }
+                    left -= len;
+                }
+            }
+            if left == 0 {
+                return Ok(true);
+            }
+        }
+
+        let mut data = self.data;
+        while left > 0 {
+            let Some((&first, after_first)) = data.split_first() else {
+                self.data = data;
+                return Ok(false);
+            };
+            let header = if first & 0x80 == 0 {
+                data = after_first;
+                u32::from(first)
+            } else if let Some((&second, after_second)) = after_first.split_first()
+                && second & 0x80 == 0
+            {
+                data = after_second;
+                u32::from(first & 0x7f) | (u32::from(second) << 7)
+            } else {
+                self.data = data;
+                let h = self.read_long_header()?;
+                data = self.data;
+                h
+            };
+            if header == 0 {
+                self.data = &[];
+                return Ok(false);
+            }
+            let count = u64::from(header >> 1);
+            if header & 1 != 0 {
+                let declared_u64 = count * W as u64;
+                if declared_u64 <= data.len() as u64 {
+                    let declared = declared_u64 as usize;
+                    let values_u64 = count * 8;
+                    if values_u64 <= left as u64 {
+                        let len = values_u64 as usize;
+                        let slice = BitPackedSlice::from_stream(data, declared);
+                        data = &data[declared..];
+                        if let Err(e) = emit(NarrowRun::PackedAligned { data: slice, len }) {
+                            self.data = data;
+                            return Err(e);
+                        }
+                        left -= len;
+                        continue;
+                    }
+                    let (packed, rest) = data.split_at(declared);
+                    self.packed_stream = data;
+                    self.packed = packed;
+                    self.data = rest;
+                    self.packed_pos = left;
+                    self.packed_left = usize::try_from(values_u64).unwrap_or(usize::MAX) - left;
+                    let end = (left * W).div_ceil(8);
+                    let slice = BitPackedSlice::from_stream(self.packed_stream, end);
+                    emit(NarrowRun::PackedAligned {
+                        data: slice,
+                        len: left,
+                    })?;
+                    return Ok(true);
+                }
+                self.data = data;
+                self.load_bitpacked_slow(count, W as u64);
+                while left > 0 {
+                    let Some(run) = self.next_run(left)? else {
+                        return Ok(false);
+                    };
+                    match run {
+                        Run::Rle { value, len } => {
+                            emit(NarrowRun::Rle { value, len })?;
+                            left -= len;
+                        }
+                        Run::BitPacked { data, offset, len } => {
+                            emit(NarrowRun::Packed { data, offset, len })?;
+                            left -= len;
+                        }
+                    }
+                }
+                return Ok(true);
+            }
+
+            let Some((&byte, rest)) = data.split_first() else {
+                self.data = data;
+                return Err(eof("an RLE run value ends"));
+            };
+            let value = u32::from(byte);
+            if W < 8 && value >= (1u32 << W) {
+                self.data = data;
+                return Err(value_too_wide(value, W as u8));
+            }
+            data = rest;
+            let count_usize = usize::try_from(count).unwrap_or(usize::MAX);
+            let len = left.min(count_usize);
+            if let Err(e) = emit(NarrowRun::Rle { value, len }) {
+                self.data = data;
+                return Err(e);
+            }
+            left -= len;
+            if count_usize > len {
+                self.data = data;
+                self.rle_value = value;
+                self.rle_left = count_usize - len;
+                return Ok(true);
+            }
+        }
+        self.data = data;
+        Ok(true)
     }
 
     /// Consumes the next `n` values, of bit width 1, handing them to `to` in

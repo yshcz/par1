@@ -5,7 +5,10 @@ use par1_ir::bit::{BitChunks, BitWordWriter, WordMask, low_bits, read_bits64_at}
 use par1_ir::bitmap::BitBuilder;
 use par1_kernel::bitops::scatter_bits_by_mask;
 use par1_kernel::bitpack::BitPackedSlice;
-use par1_kernel::dict::{DictKeyPred, match_bitpacked_keys, match_bitpacked_keys_selected};
+use par1_kernel::dict::{
+    DictKeyPred, match_bitpacked_keys, match_bitpacked_keys_selected, match_dict_runs_all,
+    match_dict_runs_selected,
+};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::{HybridDecoder, Run};
 
@@ -53,6 +56,7 @@ trait RowMask: Copy {
         len: usize,
         cache: &DictMaskCache,
         pred: DictKeyPred<'_>,
+        words: &mut [u64; DICT_MATCH_CHUNK.div_ceil(64)],
         out: &mut BitBuilder,
     ) -> Result<()>;
 }
@@ -100,6 +104,7 @@ impl RowMask for AllRows {
         len: usize,
         cache: &DictMaskCache,
         pred: DictKeyPred<'_>,
+        words: &mut [u64; DICT_MATCH_CHUNK.div_ceil(64)],
         out: &mut BitBuilder,
     ) -> Result<()> {
         if bit_width == 1 && cache.dict_len() == 2 {
@@ -119,7 +124,6 @@ impl RowMask for AllRows {
             }
             return Ok(());
         }
-        let mut words = [0u64; DICT_MATCH_CHUNK.div_ceil(64)];
         let mut pos = 0usize;
         while pos < len {
             let chunk = (len - pos).min(DICT_MATCH_CHUNK);
@@ -189,8 +193,13 @@ impl RowMask for MaskSlice<'_> {
         len: usize,
         cache: &DictMaskCache,
         pred: DictKeyPred<'_>,
+        _words: &mut [u64; DICT_MATCH_CHUNK.div_ceil(64)],
         out: &mut BitBuilder,
     ) -> Result<()> {
+        if !self.any_in(sel_offset, len) {
+            out.append_n(len, false);
+            return Ok(());
+        }
         let sel = WordMask::try_new(self.words(), self.bit_offset() + sel_offset, len)?;
         match_bitpacked_keys_selected(
             bit_width,
@@ -216,9 +225,24 @@ fn match_dense_keys<M: RowMask>(
     cache: &DictMaskCache,
     out: &mut BitBuilder,
 ) -> Result<()> {
-    let mut left = count;
     let bit_width = indices.bit_width();
     let pred = cache.as_key_pred();
+    if (1..=8).contains(&bit_width) {
+        if M::ALL {
+            match_dict_runs_all(indices, count, cache.dict_len(), pred, false, out)?
+                .ok_or_else(|| dict_stream_eof(count))?;
+            return Ok(());
+        }
+        if let Some(ms) = sel.mask_slice() {
+            let wm = WordMask::try_new(ms.words(), ms.bit_offset() + sel_off, count)?;
+            if !match_dict_runs_selected(indices, wm, cache.dict_len(), pred, out)? {
+                return Err(dict_stream_eof(count));
+            }
+            return Ok(());
+        }
+    }
+    let mut words = [0u64; DICT_MATCH_CHUNK.div_ceil(64)];
+    let mut left = count;
     while left > 0 {
         let cur_row = count - left;
         let Some(run) = indices.next_run(left)? else {
@@ -244,6 +268,7 @@ fn match_dense_keys<M: RowMask>(
                     len,
                     cache,
                     pred,
+                    &mut words,
                     out,
                 )?;
                 left -= len;

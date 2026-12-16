@@ -10,21 +10,55 @@ use par1_kernel::utf8::{
 use super::pred::{
     AnchorKind, AnchorSpec, WordWriter, anchor_spec, count_valid_bits, load_valid_word64, truncated,
 };
-use super::sink::{AdaptiveSink, ChunkViewSink, FramedChunkSink, PassingChunk};
+use super::sink::{AdaptiveSink, ChunkViewSink, FramedChunkSink, PassingChunk, plain_view};
 use crate::filter::compile::BytesPred;
 use crate::selection::MaskSlice;
 use crate::value::Batch;
+use crate::value::bytes::Views;
 use crate::value::bytes::plain_source::{
     PlainFrame, PlainFrameCursor, PlainSource, try_read_frame,
 };
 use crate::value::bytes::utf8_run::{StagedUtf8, invalid_utf8};
 
+/// Stack capacity for masked `>= 128B` length-prefix offsets batched inside
+/// [`walk_plain_empty_non_null`].
+const EMPTY_MASK_CAP: usize = 64;
+
+/// L1-resident byte threshold at 64-row word flushes before validating pending
+/// raw `PLAIN` bytes inside [`walk_plain_empty_non_null`].
+const EMPTY_UTF8_FLUSH_BYTES: usize = 12 * 1024;
+
+#[inline]
+fn validate_masked_span(data: &[u8], masked: &[usize]) -> Result<()> {
+    if !validate_masked_u32(data, masked) {
+        return Err(invalid_utf8());
+    }
+    Ok(())
+}
+
 /// Cold tile-refill and error-precedence boundary for [`walk_plain_empty`].
 ///
-/// Validates any pending UTF-8 span `[run..pos]` before refilling or returning
-/// EOF, ensures the next 4-byte length prefix and value payload are available,
-/// and returns `(new_run, frame)` by value so `run` stays in a register across
-/// the hot loop.
+/// Validates any pending UTF-8 span `[run..pos]` (masking sorted 4-byte length
+/// prefixes listed in `masked`, relative to `run`) before refilling or
+/// returning EOF, ensures the next 4-byte length prefix and value payload are
+/// available, and returns `(new_run, frame)` by value so `run` stays in a
+/// register across the hot loop.
+#[cold]
+#[inline(never)]
+fn walk_refill_masked<'d>(
+    cursor: &mut PlainFrameCursor<'_, dyn PlainSource + 'd>,
+    run: usize,
+    pos: usize,
+    masked: &[usize],
+    utf8: bool,
+) -> Result<(usize, PlainFrame)> {
+    if utf8 {
+        validate_masked_span(&cursor.avail()[run..pos], masked)?;
+    }
+    let frame = cursor.refill_at(pos, |_, _, total| truncated(total))?;
+    Ok((pos, frame))
+}
+
 #[cold]
 #[inline(never)]
 fn walk_refill<'d>(
@@ -33,11 +67,298 @@ fn walk_refill<'d>(
     pos: usize,
     utf8: bool,
 ) -> Result<(usize, PlainFrame)> {
-    if utf8 && !validate_run(&cursor.avail()[run..pos]) {
-        return Err(invalid_utf8());
+    walk_refill_masked(cursor, run, pos, &[], utf8)
+}
+
+/// Monomorphized output sink for [`walk_plain_empty_non_null`].
+trait EmptyRowSink {
+    /// Writes a matching non-null value located at `data[start..start + len]`.
+    ///
+    /// # Safety
+    /// `start >= 4`, `start + len <= data.len()`, and total emitted values
+    /// (counting four per [`Self::push_four_empty`]) must not exceed the row
+    /// count reserved when constructing the sink.
+    unsafe fn push(&mut self, data: &[u8], start: usize, len: usize) -> Result<()>;
+
+    /// Writes a single matching empty value.
+    ///
+    /// # Safety
+    /// Same total emitted-value bound as [`Self::push`].
+    unsafe fn push_empty(&mut self) -> Result<()>;
+
+    /// Writes four consecutive matching empty values.
+    ///
+    /// # Safety
+    /// Same total emitted-value bound as [`Self::push`].
+    unsafe fn push_four_empty(&mut self) -> Result<()>;
+
+    /// Commits buffered output length and valid count to `batch` on success.
+    fn finish(self, batch: &mut Batch);
+}
+
+struct NoSink;
+
+impl EmptyRowSink for NoSink {
+    #[inline(always)]
+    unsafe fn push(&mut self, _data: &[u8], _start: usize, _len: usize) -> Result<()> {
+        Ok(())
     }
-    let frame = cursor.refill_at(pos, |_, _, total| truncated(total))?;
-    Ok((pos, frame))
+
+    #[inline(always)]
+    unsafe fn push_empty(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    unsafe fn push_four_empty(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn finish(self, _batch: &mut Batch) {}
+}
+
+struct ZeroCopySink<'a> {
+    dst: &'a mut Vec<u128>,
+    start_len: usize,
+    start: *mut u128,
+    out: *mut u128,
+    base: usize,
+    index: u32,
+    long: &'a mut bool,
+    any_long: bool,
+}
+
+impl EmptyRowSink for ZeroCopySink<'_> {
+    #[inline(always)]
+    unsafe fn push(&mut self, data: &[u8], start: usize, len: usize) -> Result<()> {
+        self.any_long |= len > 12;
+        let view = plain_view(data, start, len, self.index, (self.base + start) as u32);
+        // SAFETY: caller verified `dst` spare capacity covers all scanned rows.
+        unsafe {
+            self.out.write(view);
+            self.out = self.out.add(1);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    unsafe fn push_empty(&mut self) -> Result<()> {
+        // SAFETY: caller verified `dst` spare capacity covers all scanned rows.
+        unsafe {
+            self.out.write(0);
+            self.out = self.out.add(1);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    unsafe fn push_four_empty(&mut self) -> Result<()> {
+        // SAFETY: caller verified `dst` spare capacity covers all scanned rows.
+        unsafe {
+            self.out.write(0);
+            self.out.add(1).write(0);
+            self.out.add(2).write(0);
+            self.out.add(3).write(0);
+            self.out = self.out.add(4);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn finish(self, batch: &mut Batch) {
+        *self.long |= self.any_long;
+        // SAFETY: `self.start` and `self.out` point into `self.dst`'s buffer
+        // with `written` newly initialized `u128` entries past `self.start_len`.
+        let written = unsafe { self.out.offset_from_unsigned(self.start) };
+        unsafe { self.dst.set_len(self.start_len + written) };
+        if written > 0 {
+            batch.valid(written);
+        }
+    }
+}
+
+struct DirectPackSink<'a> {
+    views: &'a mut Views,
+    est: usize,
+    written: usize,
+}
+
+impl EmptyRowSink for DirectPackSink<'_> {
+    #[inline(always)]
+    unsafe fn push(&mut self, data: &[u8], start: usize, len: usize) -> Result<()> {
+        self.views
+            .push_direct_pack_bytes(&data[start..start + len], self.est.max(len))?;
+        self.written += 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    unsafe fn push_empty(&mut self) -> Result<()> {
+        self.views.push_direct_pack_bytes(&[], self.est)?;
+        self.written += 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    unsafe fn push_four_empty(&mut self) -> Result<()> {
+        for _ in 0..4 {
+            // SAFETY: caller bounds total emitted values by `rows`.
+            unsafe { self.push_empty()? };
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn finish(self, batch: &mut Batch) {
+        if self.written > 0 {
+            batch.valid(self.written);
+        }
+    }
+}
+
+#[inline(never)]
+fn walk_plain_empty_non_null<const WANT_EMPTY: bool, const UTF8: bool, S: EmptyRowSink>(
+    source: &mut dyn PlainSource,
+    mut pos: usize,
+    rows: usize,
+    mut sink: S,
+    batch: &mut Batch,
+    out: &mut BitBuilder,
+) -> Result<usize> {
+    let mut cursor = PlainFrameCursor::new(source, pos);
+    let mut avail = cursor.avail();
+    let mut run = pos;
+    let mut masked = [0usize; EMPTY_MASK_CAP];
+    let mut masked_len = 0usize;
+    let mut word = 0u64;
+    let mut bits = 0usize;
+    let mut row = 0usize;
+    while row < rows {
+        let frame = match try_read_frame(avail, pos) {
+            Some(frame) => frame,
+            None => {
+                let (new_run, frame) =
+                    walk_refill_masked(&mut cursor, run, pos, &masked[..masked_len], UTF8)?;
+                run = new_run;
+                masked_len = 0;
+                avail = cursor.avail();
+                frame
+            }
+        };
+        if UTF8 && frame.len & 0x8080_8080 != 0 {
+            if masked_len == EMPTY_MASK_CAP {
+                validate_masked_span(&avail[run..pos], &masked[..masked_len])?;
+                masked_len = 0;
+                run = frame.start;
+            } else {
+                masked[masked_len] = pos - run;
+                masked_len += 1;
+            }
+        }
+        pos = frame.end;
+        let is_empty = frame.len == 0;
+        if is_empty == WANT_EMPTY {
+            let res = if WANT_EMPTY {
+                // SAFETY: `row < rows`.
+                unsafe { sink.push_empty() }
+            } else {
+                // SAFETY: `try_read_frame` guarantees `frame.start >= 4` and
+                // `frame.start + frame.len <= avail.len()`, and `row < rows`.
+                unsafe { sink.push(avail, frame.start, frame.len as usize) }
+            };
+            if let Err(e) = res {
+                if UTF8 {
+                    validate_masked_span(&avail[run..pos], &masked[..masked_len])?;
+                }
+                return Err(e);
+            }
+            word |= 1u64 << bits;
+        }
+        bits += 1;
+        row += 1;
+        if bits == 64 {
+            out.append_word(word, 64);
+            word = 0;
+            bits = 0;
+            if UTF8 && pos - run >= EMPTY_UTF8_FLUSH_BYTES {
+                validate_masked_span(&avail[run..pos], &masked[..masked_len])?;
+                run = pos;
+                masked_len = 0;
+            }
+        }
+        if is_empty {
+            while bits <= 60 && rows - row >= 4 && avail.len().saturating_sub(pos) >= 16 {
+                // SAFETY: `pos + 16 <= avail.len()`.
+                let z = unsafe { avail.as_ptr().add(pos).cast::<u128>().read_unaligned() };
+                if z != 0 {
+                    break;
+                }
+                if WANT_EMPTY {
+                    // SAFETY: `row + 4 <= rows`.
+                    if let Err(e) = unsafe { sink.push_four_empty() } {
+                        if UTF8 {
+                            validate_masked_span(&avail[run..pos], &masked[..masked_len])?;
+                        }
+                        return Err(e);
+                    }
+                    word |= 0xFu64 << bits;
+                }
+                bits += 4;
+                pos += 16;
+                row += 4;
+                if bits == 64 {
+                    out.append_word(word, 64);
+                    word = 0;
+                    bits = 0;
+                    if UTF8 && pos - run >= EMPTY_UTF8_FLUSH_BYTES {
+                        validate_masked_span(&avail[run..pos], &masked[..masked_len])?;
+                        run = pos;
+                        masked_len = 0;
+                    }
+                }
+            }
+        }
+    }
+    if bits > 0 {
+        out.append_word(word, bits);
+    }
+    if UTF8 {
+        validate_masked_span(&avail[run..pos], &masked[..masked_len])?;
+    }
+    sink.finish(batch);
+    Ok(pos)
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dispatch specializing non-null walk_plain_empty by predicate polarity and UTF-8"
+)]
+fn dispatch_empty_non_null<S: EmptyRowSink>(
+    source: &mut dyn PlainSource,
+    pos: usize,
+    rows: usize,
+    want_empty: bool,
+    utf8: bool,
+    sink: S,
+    batch: &mut Batch,
+    out: &mut BitBuilder,
+) -> Result<usize> {
+    match (want_empty, utf8) {
+        (false, true) => {
+            walk_plain_empty_non_null::<false, true, S>(source, pos, rows, sink, batch, out)
+        }
+        (true, true) => {
+            walk_plain_empty_non_null::<true, true, S>(source, pos, rows, sink, batch, out)
+        }
+        (false, false) => {
+            walk_plain_empty_non_null::<false, false, S>(source, pos, rows, sink, batch, out)
+        }
+        (true, false) => {
+            walk_plain_empty_non_null::<true, false, S>(source, pos, rows, sink, batch, out)
+        }
+    }
 }
 
 /// Walks `rows` rows of `PLAIN` byte-array values from `pos` of `source` for
@@ -62,6 +383,49 @@ pub(super) fn walk_plain_empty(
     batch: &mut Batch,
     out: &mut BitBuilder,
 ) -> Result<usize> {
+    if valid.is_none() {
+        match sink {
+            ChunkViewSink::None => {
+                return dispatch_empty_non_null(
+                    source, pos, rows, want_empty, utf8, NoSink, batch, out,
+                );
+            }
+            ChunkViewSink::ZeroCopy {
+                dst,
+                base,
+                index,
+                long,
+            } if dst.capacity() - dst.len() >= rows => {
+                let start_len = dst.len();
+                // SAFETY: guard guarantees `dst.capacity() - start_len >= rows`.
+                let start = unsafe { dst.as_mut_ptr().add(start_len) };
+                let zc = ZeroCopySink {
+                    dst,
+                    start_len,
+                    start,
+                    out: start,
+                    base: *base,
+                    index: *index,
+                    long,
+                    any_long: false,
+                };
+                return dispatch_empty_non_null(
+                    source, pos, rows, want_empty, utf8, zc, batch, out,
+                );
+            }
+            ChunkViewSink::ZeroCopy { .. } => {}
+            ChunkViewSink::DirectPack { views, est } => {
+                let dp = DirectPackSink {
+                    views,
+                    est: *est,
+                    written: 0,
+                };
+                return dispatch_empty_non_null(
+                    source, pos, rows, want_empty, utf8, dp, batch, out,
+                );
+            }
+        }
+    }
     let has_sink = !matches!(sink, ChunkViewSink::None);
     let mut cursor = PlainFrameCursor::new(source, pos);
     let mut avail = cursor.avail();
@@ -645,6 +1009,8 @@ fn filter_plain_selected_mask_inner(
 ) -> Result<(usize, usize)> {
     let mut writer = WordWriter::new(out);
     let mut row_pos = 0usize;
+    let want_empty = pred.empty_comparison();
+    let has_anchor = anchor_spec(pred, false).is_some();
 
     for run in page_sel.runs_in(0, rows) {
         if run.start > row_pos {
@@ -661,7 +1027,7 @@ fn filter_plain_selected_mask_inner(
 
         let run_end = run.end;
         let run_len = run_end - run.start;
-        if run_len >= 16 && valid.is_none() && anchor_spec(pred, false).is_some() {
+        if run_len >= 16 && valid.is_none() && has_anchor {
             if utf8 {
                 staged.flush()?;
             }
@@ -684,7 +1050,7 @@ fn filter_plain_selected_mask_inner(
         }
         if run_len >= 16
             && valid.is_none()
-            && let Some(want_empty) = pred.empty_comparison()
+            && let Some(want_empty) = want_empty
         {
             if utf8 {
                 staged.flush()?;
@@ -728,7 +1094,10 @@ fn filter_plain_selected_mask_inner(
                 staged.push(&avail[frame.start..frame.end])?;
             }
             pos = frame.end;
-            let ok = pred.matches_slice(&avail[frame.start..frame.end]);
+            let ok = match want_empty {
+                Some(want) => (frame.len == 0) == want,
+                None => pred.matches_slice(&avail[frame.start..frame.end]),
+            };
             writer.push_bit(ok);
             if ok {
                 sink.push_value(avail, frame.start, frame.len as usize, batch)?;

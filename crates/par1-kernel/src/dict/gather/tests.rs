@@ -54,6 +54,86 @@ fn model<T: Copy + Default>(dict: &[T], indices: &[u32], valid: Option<&[bool]>)
 }
 
 #[test]
+fn narrow_u8_u16_short_and_unaligned_runs_match_model() {
+    fn check<T: Pod + Default + PartialEq + std::fmt::Debug>(dict_fn: impl Fn(usize) -> T) {
+        let mut rng = StdRng::seed_from_u64(0x5eed_1616);
+        for bw in 1u8..=8 {
+            let full = 1usize << bw;
+            for dict_len in [full, (full - 1).max(1)] {
+                let dict: Vec<T> = (0..dict_len).map(&dict_fn).collect();
+                for n in [0usize, 1, 7, 8, 9, 15, 16, 23, 24, 31, 32, 40, 73] {
+                    let indices: Vec<u32> = (0..n)
+                        .map(|_| rng.random_range(0..dict_len as u32))
+                        .collect();
+                    let want = model(&dict, &indices, None);
+                    let mut stream = Vec::new();
+                    encode_hybrid(&indices, bw, &mut stream).unwrap();
+                    for split in [0usize, 1, 3, 7, 8, 16, 24, n] {
+                        let split = split.min(n);
+                        let mut dec = HybridDecoder::new(&stream, bw).unwrap();
+                        let mut out = Vec::new();
+                        decode_dict(&mut dec, &dict, split, &mut out).unwrap();
+                        decode_dict(&mut dec, &dict, n - split, &mut out).unwrap();
+                        assert_eq!(out, want, "bw={bw} dict_len={dict_len} n={n} split={split}");
+                    }
+                    if dict_len < full && n > 0 {
+                        let mut bad = indices;
+                        bad[n - 1] = dict_len as u32;
+                        let mut stream = Vec::new();
+                        encode_hybrid(&bad, bw, &mut stream).unwrap();
+                        let mut dec = HybridDecoder::new(&stream, bw).unwrap();
+                        let mut out = Vec::new();
+                        assert!(decode_dict(&mut dec, &dict, n, &mut out).is_err());
+                    }
+                }
+            }
+        }
+    }
+    check(|i| (i as u8).wrapping_mul(37).wrapping_add(5));
+    check(|i| (i as u16).wrapping_mul(1009).wrapping_add(17));
+}
+
+#[test]
+fn narrow_wide_units_cover_rle_fill_lengths_and_two_byte_headers() {
+    fn check<T: Pod + Default + PartialEq + std::fmt::Debug>(dict_fn: impl Fn(usize) -> T) {
+        for bw in 1u8..=8 {
+            let full = 1usize << bw;
+            for dict_len in [full, (full - 1).max(1)] {
+                let dict: Vec<T> = (0..dict_len).map(&dict_fn).collect();
+                let mut indices = Vec::new();
+                for (r, &run_len) in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 64, 130]
+                    .iter()
+                    .enumerate()
+                {
+                    let val = (r % dict_len) as u32;
+                    indices.extend(std::iter::repeat_n(val, run_len));
+                    for k in 0..8usize {
+                        indices.push(((r + k) % dict_len) as u32);
+                    }
+                }
+                let want = model(&dict, &indices, None);
+                let mut stream = Vec::new();
+                encode_hybrid(&indices, bw, &mut stream).unwrap();
+                for chunk in [1usize, 3, 7, 13, 64, 129, indices.len()] {
+                    let mut dec = HybridDecoder::new(&stream, bw).unwrap();
+                    let mut out = Vec::new();
+                    let mut pos = 0;
+                    while pos < indices.len() {
+                        let take = chunk.min(indices.len() - pos);
+                        decode_dict(&mut dec, &dict, take, &mut out).unwrap();
+                        pos += take;
+                    }
+                    assert_eq!(out, want, "bw={bw} dict_len={dict_len} chunk={chunk}");
+                }
+            }
+        }
+    }
+    check(|i| (i as u32).wrapping_mul(2654435761));
+    check(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    check(|i| u128::from(i as u64).wrapping_mul(0x0123_4567_89ab_cdef_fedc_ba98_7654_3211));
+}
+
+#[test]
 fn fixed_matches_model() {
     let mut rng = StdRng::seed_from_u64(1);
     for _ in 0..or_miri(400, 10) {
