@@ -9,9 +9,9 @@ use par1_format::page_header::{
 };
 use par1_format::types::{Compression, CompressionCodec, Encoding};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrData as C, IrData};
+use par1_ir::buffer::IrBuf;
 use par1_ir::schema::IrType;
-use par1_ir::{Bitmap, IrColumn};
+use par1_ir::{Bitmap, IrColumn, IrData};
 
 use super::super::{DictFilterMode, FilterStep, FlatLeaf};
 use super::scan::eval_dict_keys_selected;
@@ -137,7 +137,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             1 << 20,
             false,
         );
-        let values = Fixed::new(Native::<i32>::new(), IrData::Int32);
+        let values = Fixed::new(Native::<i32>::new(), IrType::Int32, IrBuf::into_raw);
         FlatLeaf::new(pages, 8, 0, values)
     };
 
@@ -203,11 +203,12 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     let budget = retained_dictionary_bytes(&decoded, &body).0 + dict_body.len() + entry_bytes;
     let eval = |dict: &IrColumn, value| {
         eval_calls.set(eval_calls.get() + 1);
-        let C::Int32(ints) = dict.data() else {
+        let IrData::Int32(buf) = dict.data() else {
             panic!("expected Int32 dictionary")
         };
+        let ints = &buf.as_slice()[dict.offset()..dict.offset() + dict.len()];
         let mut b = BitBufferBuilder::new(dict.len());
-        for &v in &ints.as_slice()[dict.offset()..dict.offset() + dict.len()] {
+        for &v in ints {
             b.append(v == value);
         }
         Ok(b.finish_bitmap())
@@ -681,7 +682,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
         pages,
         128,
         0,
-        Fixed::new(Native::<i32>::new(), IrData::Int32),
+        Fixed::new(Native::<i32>::new(), IrType::Int32, IrBuf::into_raw),
     );
     // Select ONLY rows in page 1 (rows 64..128); page 0 has zero active rows.
     let sel = WindowSelection::from_boolean_buffer(
@@ -702,11 +703,12 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
             1 << 20,
             None,
             &mut |dict| {
-                let C::Int32(ints) = dict.data() else {
+                let IrData::Int32(buf) = dict.data() else {
                     panic!("expected Int32");
                 };
+                let ints = &buf.as_slice()[dict.offset()..dict.offset() + dict.len()];
                 let mut b = BitBufferBuilder::new(dict.len());
-                for &v in ints.as_slice() {
+                for &v in ints {
                     b.append(v == 20);
                 }
                 Ok(b.finish_bitmap())
@@ -1242,12 +1244,13 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
             4 << 20,
             Some((&pred, RawDictBytesMode::Utf8Replace)),
             &mut |dict| {
-                let C::View { views, buffers } = dict.data() else {
-                    panic!("expected View dictionary column");
+                let (views, buffers) = match dict.data() {
+                    IrData::BinaryView(leaf) => (leaf.as_slice(), leaf.buffers()),
+                    IrData::Utf8View(leaf) => (leaf.as_slice(), leaf.buffers()),
+                    _ => panic!("expected View dictionary column"),
                 };
-                let views_slice = &views.as_slice()[dict.offset()..dict.offset() + dict.len()];
                 let mut b = BitBufferBuilder::new(dict.len());
-                for &v in views_slice {
+                for &v in views {
                     let len = (v as u32) as usize;
                     if len <= 12 {
                         let raw = v.to_le_bytes();
@@ -1255,7 +1258,7 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
                     } else {
                         let buf_idx = ((v >> 64) as u32) as usize;
                         let off = ((v >> 96) as u32) as usize;
-                        b.append(&buffers[buf_idx].bytes()[off..off + len] == target.as_bytes());
+                        b.append(&buffers[buf_idx].as_bytes()[off..off + len] == target.as_bytes());
                     }
                 }
                 Ok(b.finish_bitmap())

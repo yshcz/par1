@@ -42,7 +42,7 @@ impl JoinedFilterCols {
             )?;
             retained_bytes = retained_bytes
                 .saturating_add(unique_retained_column_bytes(&col, &mut seen_view_bufs));
-            budgets.push(IrColumnBudget::new(&col)?);
+            budgets.push(IrColumnBudget::new(&col, &columns[c].ir_type)?);
             parts.push(vec![col]);
         }
         Ok(Self {
@@ -89,15 +89,22 @@ impl JoinedFilterCols {
                 .budgets
                 .iter()
                 .zip(&next_parts)
-                .all(|(b, col)| b.admits(col));
+                .zip(filtered_out_cols)
+                .all(|((b, col), &c)| b.admits(col, &columns[c].ir_type));
         if !budget_fits {
             for (&c, col) in filtered_out_cols.iter().zip(next_parts) {
-                next.columns[c] = WindowColumn::Selected(col);
+                next.columns[c] = WindowColumn::Selected { col, rel_pos: None };
             }
             return Ok(false);
         }
-        for ((parts, budget), col) in self.parts.iter_mut().zip(&mut self.budgets).zip(next_parts) {
-            budget.add(&col)?;
+        for (((parts, budget), col), &c) in self
+            .parts
+            .iter_mut()
+            .zip(&mut self.budgets)
+            .zip(next_parts)
+            .zip(filtered_out_cols)
+        {
+            budget.add(&col, &columns[c].ir_type)?;
             parts.push(col);
         }
         self.seen_view_bufs = next_seen;
@@ -114,7 +121,10 @@ impl JoinedFilterCols {
         for (&c, parts) in filtered_out_cols.iter().zip(self.parts) {
             let combined = concat_ir_columns(&columns[c].ir_type, parts)?;
             debug_assert_eq!(combined.len(), win.sel.selected_count());
-            win.columns[c] = WindowColumn::Selected(combined);
+            win.columns[c] = WindowColumn::Selected {
+                col: combined,
+                rel_pos: None,
+            };
         }
         Ok(())
     }
@@ -184,7 +194,10 @@ impl RowGroupDecoder {
         for (c, win_col) in win.columns[..self.output_columns].iter().enumerate() {
             if filtered_out_cols.contains(&c) {
                 if has_survivors
-                    && !matches!(win_col, WindowColumn::Dense(_) | WindowColumn::Selected(_))
+                    && !matches!(
+                        win_col,
+                        WindowColumn::Dense(_) | WindowColumn::Selected { .. }
+                    )
                 {
                     return false;
                 }
@@ -253,7 +266,8 @@ impl RowGroupDecoder {
                 settled_win = true;
             }
             let rg_start = win.rg_start + win.sel.len();
-            let mut next = self.take_cursor_window(rg_start, self.window_rows.max(1));
+            let max_len = self.cap_window_len(self.window_rows.max(1));
+            let mut next = self.take_cursor_window(rg_start, max_len);
             self.run_active_filters_on_window(&mut next)?;
             let next_survivors = next.sel.selected_count();
             let basic_fits = self.filtered_window_joinable(&next, &filtered_out_cols)
@@ -360,9 +374,12 @@ fn extract_surviving_column(
 ) -> Result<IrColumn> {
     let (col, is_selected) = match win_col {
         WindowColumn::Dense(col) => (compact_column(col, ty, sel)?, false),
-        WindowColumn::Selected(col) => {
-            debug_assert_eq!(col.len(), sel.selected_count());
-            (col, true)
+        WindowColumn::Selected { col, rel_pos } => {
+            debug_assert_eq!(
+                rel_pos.as_ref().map_or(col.len(), Vec::len),
+                sel.selected_count()
+            );
+            (WindowColumn::materialize_selected(col, ty, rel_pos)?, true)
         }
         WindowColumn::Undecoded | WindowColumn::Consumed => {
             unreachable!("filtered output column decoded before joining")

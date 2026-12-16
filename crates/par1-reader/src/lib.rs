@@ -1,27 +1,60 @@
-//! An [Apache Parquet] reader producing native columnar batches.
+//! A standalone [Apache Parquet] reader that decodes directly into
+//! [`par1_ir::IrBatch`] with no Arrow or async-runtime dependency.
 //!
-//! Opening a file's metadata ([`PreparedMetadata`]) is separate from
-//! configuring a read ([`ReadOptions`]: column [`Projection`] including nested
-//! sub-fields, row-group selection, filters, `offset`, `limit`, and batch
-//! size), so metadata parsed once can be shared across reads
-//! (`Clone + Send + Sync`). [`ParquetReader`] drives reads synchronously over
-//! any [`ReadAt`] source, and [`AsyncParquetReader`] drives reads
-//! asynchronously over any [`AsyncReadAt`] source; callers with a custom I/O
-//! loop can drive [`FileDecoder`] and [`IoScheduler`] directly and decode each
-//! [`RowGroupDecoder`] from owned bytes (`Send + 'static`).
+//! # Should you use this crate?
 //!
-//! Supports Data Page v1 and v2; flat primitives, decimals, temporals,
-//! strings/binaries/views, `Dictionary` targets, and nested `Struct`,
-//! `List*`, `FixedSizeList`, and `Map` columns; `PLAIN`, `RLE_DICTIONARY`,
-//! `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`,
-//! `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT`; all six Parquet compression
-//! codecs (`SNAPPY`, `ZSTD`, `LZ4_RAW`, `LZ4`, `GZIP`, `BROTLI`), optional
-//! page CRC-32 verification, and strict or lossy UTF-8 validation
-//! ([`Utf8Mode`]). Untrusted inputs are bounded against file size, codec
-//! expansion claims, and per-row nested memory limits.
+//! Most callers should start with `par1` (adds writing and `#[derive]` row
+//! mapping behind feature flags) or `par1-arrow` (returns Arrow `RecordBatch`
+//! values by wrapping this reader's decoded buffers without copying). Depend on
+//! `par1-reader` directly when you want the read engine alone, such as
+//! embedding Parquet scans inside a query engine or custom I/O loop without
+//! coupling upgrades to Arrow or Tokio.
 //!
-//! Virtual columns return [`ParquetErrorKind::NYI`] when configured; `ALP` returns
-//! [`ParquetErrorKind::NYI`] when decoded.
+//! It handles Data Page v1 and v2, flat and nested types (including nested
+//! sub-field projection and dictionary/view outputs), `PLAIN`,
+//! `RLE_DICTIONARY`, `RLE`, `DELTA_*`, and `BYTE_STREAM_SPLIT` encodings,
+//! optional page CRC-32 checks, and strict or lossy UTF-8 handling
+//! ([`Utf8Mode`]). **Not supported yet:** Parquet Modular Encryption,
+//! Variant/Geometry/Geography logical types, `ALP` decoding, and virtual
+//! columns (the latter two return [`ParquetErrorKind::NYI`]).
+//!
+//! No codecs are enabled by default; add `features = ["codecs"]` for `snap`,
+//! `zstd`, `lz4`, `brotli`, and `flate2-zlib-rs`, or pick individual flags
+//! (plus `flate2-rust_backend`) so you only compile the codecs your files use.
+//!
+//! # How a read works
+//!
+//! - **Metadata outlives scans.** Opening a file parses its footer and resolves
+//!   the read schema into an immutable, `Clone + Send + Sync`
+//!   [`PreparedMetadata`] holding no file handle or decode buffers. Cache and
+//!   clone it across repeated or concurrent reads, varying projection, filters,
+//!   row-group selection, `offset`, `limit`, and batch size per scan through
+//!   [`ReadOptions`].
+//! - **I/O stays outside the decoder.** [`FileDecoder`] is a sans-I/O state
+//!   machine: polling it yields either the next [`par1_ir::IrBatch`] or logical
+//!   byte ranges ([`IoRequest`]) to fetch. [`ParquetReader`] and
+//!   [`AsyncParquetReader`] pair it with [`IoScheduler`] to coalesce and
+//!   pipeline positioned reads over [`ReadAt`] or [`AsyncReadAt`]. If you run
+//!   your own executor or thread pool, drive [`FileDecoder`] directly and move
+//!   each owned [`RowGroupDecoder`] (`Send + 'static`) onto any worker thread.
+//! - **Rows narrow before payload columns are read.** Row groups and pages are
+//!   eliminated first via statistics, bloom filters, and page indexes; under
+//!   the default [`StatisticsTrustPolicy`], legacy writer bounds with known
+//!   ordering or buffer-reuse bugs are distrusted rather than risking skipped
+//!   matches. In surviving row groups, predicate columns run ahead of projected
+//!   payload columns—matching straight against dictionary pages, definition
+//!   levels, or raw encoded buffers when possible—so excluded payload pages are
+//!   skipped instead of fetched and materialized.
+//! - **Batches are owned; buffer reuse is opt-in.** Iterating yields
+//!   self-contained batches you can hold for as long as needed. In a streaming
+//!   loop that processes one batch at a time, pass the previous `Option` back
+//!   into [`ParquetReader::next_batch_into`] (or
+//!   [`AsyncParquetReader::next_batch_into`] / [`FileDecoder::poll_batch_into`])
+//!   so uniquely owned column allocations return to the reader's internal pool.
+//! - **Untrusted files are bounded before allocation.** Footer metadata,
+//!   declared decompressed page sizes, and per-row nested growth are checked
+//!   against configured limits before reserving buffers, returning errors
+//!   instead of panicking or honoring bogus expansion claims.
 //!
 //! # Example
 //!

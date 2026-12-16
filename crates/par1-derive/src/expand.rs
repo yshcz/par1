@@ -326,7 +326,7 @@ fn expand_named_struct(
 
         impl #impl_generics #krate::ParquetType for #name #ty_generics #where_clause {
             fn data_type() -> #krate::__rt::ir::schema::IrType {
-                #krate::__rt::ir::schema::IrType::Struct(::std::vec![#(#schema_field_exprs),*])
+                #krate::__rt::ir::schema::IrType::Struct(::std::vec![#(#schema_field_exprs),*].into_boxed_slice())
             }
 
             fn collect_field_specs(
@@ -482,7 +482,6 @@ fn expand_named_struct_write(
             }
         })
         .collect();
-
     quote! {
         /// Generated columnar struct builder.
         #[doc(hidden)]
@@ -530,8 +529,8 @@ fn expand_named_struct_write(
 
             fn finish(&mut self) -> #krate::__rt::Result<#krate::__rt::ir::IrColumn> {
                 let (cols, len) = self.__finish_columns()?;
-                ::std::result::Result::Ok(#krate::__rt::ir::IrColumn::new(
-                    #krate::__rt::ir::column::IrData::Struct(cols),
+                ::std::result::Result::Ok(#krate::__rt::ir::IrColumn::from_struct(
+                    cols,
                     0,
                     len,
                     ::std::option::Option::None,
@@ -568,9 +567,15 @@ fn expand_named_struct_write(
                 self.inner.__len
             }
 
+            fn finish_columns(
+                &mut self,
+            ) -> #krate::__rt::Result<(::std::vec::Vec<#krate::__rt::ir::IrColumn>, usize)> {
+                self.inner.__finish_columns()
+            }
+
             fn finish(&mut self) -> #krate::__rt::Result<#krate::__rt::ir::IrBatch> {
                 let (cols, len) = self.inner.__finish_columns()?;
-                ::std::result::Result::Ok(#krate::__rt::ir::IrBatch::new(
+                ::std::result::Result::Ok(#krate::__rt::ir::IrBatch::try_new(
                     ::std::sync::Arc::clone(&self.schema),
                     cols,
                     len,
@@ -601,10 +606,33 @@ fn expand_named_struct_read(
 ) -> Result<TokenStream> {
     let name = &input.ident;
     let vis = &input.vis;
-    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
-    let lt = match single_lifetime(&input.generics)? {
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let struct_lt = single_lifetime(&input.generics)?;
+    let lt = match struct_lt.clone() {
         Some(lt) => lt,
         None => Lifetime::new("'__par1", Span::call_site()),
+    };
+    let view_lt_name = if struct_lt.as_ref().is_some_and(|l| l.ident == "__par1_view") {
+        "'__par1_row_view"
+    } else {
+        "'__par1_view"
+    };
+    let view_lt = Lifetime::new(view_lt_name, Span::call_site());
+    let row_view_impl = if let Some(lt) = &struct_lt
+        && where_clause.is_some_and(|wc| tokens_mention_lifetime(quote! { #wc }, &lt.ident))
+    {
+        TokenStream::new()
+    } else {
+        let view_ty = if struct_lt.is_some() {
+            quote! { #name<#view_lt> }
+        } else {
+            quote! { #name #ty_generics }
+        };
+        quote! {
+            impl #impl_generics #krate::ParquetRowView for #name #ty_generics #where_clause {
+                type View<#view_lt> = #view_ty;
+            }
+        }
     };
 
     let col_reader_ident = format_ident!("__Par1{name}ColumnReader");
@@ -654,7 +682,7 @@ fn expand_named_struct_read(
                     let #ident = match #krate::column::find_child_field(__fields, #col_name, #fid) {
                         ::std::option::Option::Some(__idx) => {
                             let __field = &__fields[__idx];
-                            let __col = &__columns[__idx];
+                            let __col = __get_col(__idx);
                             #logical_check
                             ::std::option::Option::Some(#bind_expr)
                         }
@@ -669,7 +697,7 @@ fn expand_named_struct_read(
                             #col_name
                         )))?;
                     let __field = &__fields[__idx];
-                    let __col = &__columns[__idx];
+                    let __col = __get_col(__idx);
                     #logical_check
                     let #ident = #bind_expr;
                 }
@@ -708,10 +736,10 @@ fn expand_named_struct_read(
             __len: usize,
         }
 
-        impl<#lt> #batch_reader_ident<#lt> {
+        impl<#lt> #batch_reader_ident<#lt> #where_clause {
             fn __bind_parts(
                 __fields: &#lt [#krate::__rt::ir::schema::IrField],
-                __columns: &#lt [#krate::__rt::ir::IrColumn],
+                __get_col: impl ::std::ops::Fn(usize) -> &#lt #krate::__rt::ir::IrColumn,
                 __len: usize,
             ) -> #krate::__rt::Result<Self> {
                 #(#bind_stmts)*
@@ -752,11 +780,13 @@ fn expand_named_struct_read(
             fn bind_batch(batch: &#lt #krate::__rt::ir::IrBatch) -> #krate::__rt::Result<Self::BatchReader> {
                 #batch_reader_ident::__bind_parts(
                     batch.schema().fields(),
-                    batch.columns(),
-                    batch.row_count(),
+                    |__i| &batch.columns()[__i],
+                    batch.num_rows(),
                 )
             }
         }
+
+        #row_view_impl
 
         /// Generated per-batch nested struct column reader.
         #[doc(hidden)]
@@ -807,7 +837,7 @@ fn expand_named_struct_read(
                 field: &#lt #krate::__rt::ir::schema::IrField,
                 column: &#lt #krate::__rt::ir::IrColumn,
             ) -> #krate::__rt::Result<Self::Reader> {
-                let (#krate::__rt::ir::schema::IrType::Struct(child_fields), #krate::__rt::ir::column::IrData::Struct(child_cols)) =
+                let (#krate::__rt::ir::schema::IrType::Struct(child_fields), #krate::__rt::ir::IrData::Struct(child_cols)) =
                     (field.data_type(), column.data())
                 else {
                     return ::std::result::Result::Err(#krate::__rt::ParquetError::invalid_input(
@@ -830,14 +860,14 @@ fn expand_named_struct_read(
                 }
                 let inner = #batch_reader_ident::__bind_parts(
                     child_fields,
-                    child_cols,
-                    column.offset().saturating_add(column.len()),
+                    |__i| &child_cols[__i],
+                    column.len(),
                 )?;
                 ::std::result::Result::Ok(#col_reader_ident {
                     name: field.name(),
                     offset: column.offset(),
                     len: column.len(),
-                    nulls: column.nulls().map(#krate::__rt::ir::IrNulls::mask),
+                    nulls: column.mask(),
                     inner,
                 })
             }
@@ -1242,9 +1272,16 @@ fn timestamp_field_expr(
 }
 
 fn build_field_expr(krate: &Path, f: &ParsedField<'_>) -> TokenStream {
-    let ty = f.ty;
-    let col_name = &f.col_name;
-    let base = match &f.attrs.logical {
+    build_field_expr_with_ty(krate, f.ty, &f.col_name, &f.attrs)
+}
+
+fn build_field_expr_with_ty(
+    krate: &Path,
+    ty: &Type,
+    col_name: &str,
+    attrs: &FieldAttrs,
+) -> TokenStream {
+    let base = match &attrs.logical {
         None => quote! { <#ty as #krate::ParquetType>::field(#col_name) },
         Some(LogicalAttr::Date) => quote! { #krate::date_field::<#ty>(#col_name) },
         Some(LogicalAttr::TimeMs) => quote! {
@@ -1261,21 +1298,21 @@ fn build_field_expr(krate: &Path, f: &ParsedField<'_>) -> TokenStream {
             ty,
             col_name,
             quote! { #krate::__rt::ir::schema::TimeUnit::Millisecond },
-            f.attrs.tz.as_deref(),
+            attrs.tz.as_deref(),
         ),
         Some(LogicalAttr::TimestampUs) => timestamp_field_expr(
             krate,
             ty,
             col_name,
             quote! { #krate::__rt::ir::schema::TimeUnit::Microsecond },
-            f.attrs.tz.as_deref(),
+            attrs.tz.as_deref(),
         ),
         Some(LogicalAttr::TimestampNs) => timestamp_field_expr(
             krate,
             ty,
             col_name,
             quote! { #krate::__rt::ir::schema::TimeUnit::Nanosecond },
-            f.attrs.tz.as_deref(),
+            attrs.tz.as_deref(),
         ),
         Some(LogicalAttr::Decimal { precision, scale }) => quote! {
             #krate::decimal_field::<#ty, #precision, #scale>(#col_name)
@@ -1283,7 +1320,7 @@ fn build_field_expr(krate: &Path, f: &ParsedField<'_>) -> TokenStream {
         Some(LogicalAttr::Float16) => quote! { #krate::float16_field::<#ty>(#col_name) },
         Some(LogicalAttr::Uuid) => quote! { #krate::uuid_field::<#ty>(#col_name) },
     };
-    if let Some(id) = f.attrs.field_id {
+    if let Some(id) = attrs.field_id {
         quote! { #krate::field_with_id(#base, #id) }
     } else {
         base
@@ -1463,4 +1500,26 @@ fn rewrite_type_lifetimes(ty: &mut Type) {
         Type::Group(g) => rewrite_type_lifetimes(&mut g.elem),
         _ => {}
     }
+}
+
+fn tokens_mention_lifetime(stream: TokenStream, ident: &syn::Ident) -> bool {
+    let mut iter = stream.into_iter().peekable();
+    while let Some(tt) = iter.next() {
+        match tt {
+            proc_macro2::TokenTree::Punct(p)
+                if p.as_char() == '\'' && p.spacing() == proc_macro2::Spacing::Joint =>
+            {
+                if let Some(proc_macro2::TokenTree::Ident(id)) = iter.peek()
+                    && id == ident
+                {
+                    return true;
+                }
+            }
+            proc_macro2::TokenTree::Group(g) if tokens_mention_lifetime(g.stream(), ident) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }

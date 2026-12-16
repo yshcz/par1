@@ -127,9 +127,7 @@ impl FileDecoder {
         self.check_failed()?;
         Ok(match self.native.poll_batch()? {
             PollDecode::Ready(batch) => {
-                // SAFETY: the native decoder validates layout, required
-                // fields, UTF-8, offsets and keys before returning a batch.
-                let result = unsafe { self.converter.convert_trusted(batch) };
+                let result = self.converter.convert(batch);
                 self.failed = result.is_err();
                 PollDecode::Ready(result?)
             }
@@ -312,10 +310,10 @@ impl Iterator for RowGroupDecoder {
         if self.done {
             return None;
         }
-        let result = self.native.next_batch()?.and_then(|batch| {
-            // SAFETY: this is a validated row-group batch in the cached schema.
-            unsafe { self.converter.convert_trusted(batch) }
-        });
+        let result = self
+            .native
+            .next_batch()?
+            .and_then(|batch| self.converter.convert(batch));
         self.done = result.is_err();
         Some(result)
     }
@@ -558,10 +556,10 @@ impl<R: ReadAt> Iterator for ParquetReader<R> {
         if self.done {
             return None;
         }
-        let result = self.native.next()?.and_then(|batch| {
-            // SAFETY: the native reader yields validated decoder batches.
-            unsafe { self.converter.convert_trusted(batch) }
-        });
+        let result = self
+            .native
+            .next()?
+            .and_then(|batch| self.converter.convert(batch));
         self.done = result.is_err();
         Some(result)
     }
@@ -681,8 +679,7 @@ impl<R: AsyncReadAt> AsyncParquetReader<R> {
             self.done = true;
             return Ok(None);
         };
-        // SAFETY: the native reader yields validated decoder batches.
-        let result = unsafe { self.converter.convert_trusted(batch) };
+        let result = self.converter.convert(batch);
         if result.is_err() {
             self.done = true;
         }

@@ -253,7 +253,11 @@ pub(crate) fn byte_limited_reader(
             pages,
             rows,
             max_def,
-            FixedBinary::with_max_bytes(*w as usize, max_bytes),
+            FixedBinary::with_max_bytes(
+                *w as usize,
+                par1_ir::schema::IrType::FixedSizeBinary(*w as u32),
+                max_bytes,
+            ),
         )),
         D::LargeUtf8 => Box::new(FlatLeaf::new(
             pages,

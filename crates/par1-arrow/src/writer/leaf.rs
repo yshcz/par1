@@ -1,23 +1,16 @@
 //! Arrow wrapper around [`par1_writer::WriteLeaf`] for parallel column encoding.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field};
 use par1_format::errors::Result;
-use par1_ir::levels::Levels;
+use par1_writer::levels::Levels;
 use par1_writer::{WriteLeaf, shred_column};
 
-use super::input::{
-    AllocIdTable, ArrayInput, check_no_encoded_nested, incompatible, types_compatible,
-};
-use crate::arrow_to_ir::field_from_arrow;
+use super::input::{ArrayInput, check_no_encoded_nested, incompatible, types_compatible};
+use crate::arrow_to_ir::write_field_from_arrow;
 use crate::schema::depth::check_depth;
-
-thread_local! {
-    static LEAF_ALLOC_IDS: RefCell<AllocIdTable> = RefCell::new(AllocIdTable::default());
-}
 
 /// Prepared input for one Parquet leaf column shredded from an Arrow array.
 ///
@@ -33,11 +26,6 @@ impl LeafColumn {
     /// Splits `array`, a column of `field`, into its Parquet leaf columns in
     /// schema order.
     ///
-    /// Uses a thread-local [`AllocIdTable`] to preserve dictionary buffer
-    /// identity across repeated calls on the same thread; pass a shared
-    /// [`AllocIdTable`] via [`Self::compute_with`] when dispatching successive
-    /// batches across different worker threads.
-    ///
     /// Nulls in a non-nullable `field`, or in a reached non-nullable descendant
     /// field, are recorded on the affected leaf and reported when passed to
     /// [`super::ColumnEncoder::write`].
@@ -49,30 +37,15 @@ impl LeafColumn {
     /// nesting depth, and [`par1_format::errors::ParquetErrorKind::NYI`] for
     /// types this writer cannot encode yet.
     pub fn compute(field: &Field, array: &ArrayRef) -> Result<Vec<Self>> {
-        LEAF_ALLOC_IDS.with(|cell| Self::compute_with(field, array, &mut cell.borrow_mut()))
-    }
-
-    /// Like [`Self::compute`], reusing caller-supplied allocation identities in
-    /// `allocs` so repeated dictionary batches keep cached table identity even
-    /// across worker threads.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::compute`].
-    pub fn compute_with(
-        field: &Field,
-        array: &ArrayRef,
-        allocs: &mut AllocIdTable,
-    ) -> Result<Vec<Self>> {
         check_depth([field.data_type(), array.data_type()])?;
         if !types_compatible(field.data_type(), array.data_type()) {
             return Err(incompatible(field, array.data_type()));
         }
         check_no_encoded_nested(field.data_type())?;
         check_no_encoded_nested(array.data_type())?;
-        let ir_field = field_from_arrow(field)?;
+        let ir_field = write_field_from_arrow(field)?;
         let data = array.to_data();
-        let leaves = shred_column(&ir_field, ArrayInput::new(&data), allocs, true)?;
+        let leaves = shred_column(&ir_field, ArrayInput::new(&data), true)?;
         let mut arrow_types = Vec::with_capacity(leaves.len());
         collect_leaf_types(array.data_type(), &mut arrow_types);
         debug_assert_eq!(leaves.len(), arrow_types.len());

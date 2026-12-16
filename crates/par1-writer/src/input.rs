@@ -4,31 +4,14 @@
 //! and masked nulls underneath nullable or list ancestors—inside `par1-writer`
 //! so callers like `par1-arrow` can shred arrays directly into
 //! [`crate::WriteLeaf`] values without building an intermediate `IrBatch`.
-//! Splitting [`ColumnInput::bytes`] from [`ColumnInput::pin`] ensures transient
-//! parent validity bitmaps and list-view/shifted-list buffers are read directly
-//! without taking reference-counted ownership or issuing allocation identities.
+//! Splitting [`ColumnInput::bytes`] from [`ColumnInput::to_raw_buf`] ensures
+//! transient parent validity bitmaps and list-view/shifted-list buffers are
+//! read directly without taking reference-counted ownership.
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::buffer::{DictId, RawBuf};
-use par1_ir::column::{IrData, Offsets as LegacyOffsets};
-use par1_ir::schema::{DictKey, IrType};
-use par1_ir::{IrColumn, Mask};
-
-/// Unforgeable witness that a [`ColumnInput`] implementation is backed by a
-/// carrier whose content invariants are already enforced at construction time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VerifiedToken(());
-
-/// Unforgeable monotonic identity of an immutable validated dictionary table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VerifiedDictId(DictId);
-
-impl VerifiedDictId {
-    #[inline]
-    pub(crate) const fn get(self) -> DictId {
-        self.0
-    }
-}
+use par1_ir::buffer::RawBuf;
+use par1_ir::schema::{DictKey, IrMap, IrType};
+use par1_ir::{IrColumn, IrData, Mask};
 
 /// Signed integer width of the `run_ends` child of a run-end encoded column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,9 +72,6 @@ pub enum InputKind<C: ColumnInput> {
         keys_len: usize,
         /// Dictionary values column.
         values: C,
-        /// Stable monotonic dictionary identity minted only for immutable validated
-        /// dictionaries.
-        dict_id: Option<VerifiedDictId>,
     },
     /// Run-end encoded column (writer input only).
     RunEnd {
@@ -160,9 +140,6 @@ impl<C: ColumnInput> Copy for InputKind<C> {}
 /// permitted here; the shredder evaluates reachability before enforcing
 /// non-nullable target schema constraints.
 pub trait ColumnInput: Copy {
-    /// Mutable adapter context threaded into [`Self::pin`] (e.g. an Arrow
-    /// allocation-identity table, or `()` for `par1-ir` columns).
-    type Ctx;
     /// Lightweight handle addressing one raw buffer owned by this input.
     type Buf: Copy;
 
@@ -186,25 +163,9 @@ pub trait ColumnInput: Copy {
     /// queried only when retaining a leaf validity bitmap without copying.
     fn validity_buf(&self) -> Option<(Self::Buf, usize)>;
 
-    /// Optional validity mask carried directly on dictionary `keys` when distinct
-    /// from [`Self::validity`].
-    #[inline]
-    fn keys_validity(&self) -> Option<Mask<'_>> {
-        None
-    }
-
     /// Optional validity mask carried on the `run_ends` child of a run-end node.
     #[inline]
     fn ends_validity(&self) -> Option<Mask<'_>> {
-        None
-    }
-
-    /// Returns a crate-minted [`VerifiedToken`] only when content invariants
-    /// (offset monotonicity, view containment, dictionary key ranges, and
-    /// matching `bytes()` / `pin()` backing slices) are guaranteed by the
-    /// carrier type itself. External implementations inherit the default `None`.
-    #[inline]
-    fn verified_token(&self) -> Option<VerifiedToken> {
         None
     }
 
@@ -237,36 +198,64 @@ pub trait ColumnInput: Copy {
     /// Returns variadic out-of-line slab `index` for [`InputKind::ByteView`].
     fn variadic_buf(&self, index: usize) -> Self::Buf;
 
-    /// Borrows the raw backing bytes of `buf` for transient validation or level
-    /// calculation without taking shared ownership or looking up an `AllocId`.
+    /// Borrows the raw backing bytes of `buf` for transient checking or level
+    /// calculation without taking shared ownership.
     fn bytes(&self, buf: Self::Buf) -> &[u8];
 
-    /// Pins `buf` as an immutable [`RawBuf`] retained by a [`crate::WriteLeaf`]
-    /// until its open Parquet page is flushed.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the external buffer coordinates are invalid.
-    fn pin(&self, buf: Self::Buf, ctx: &mut Self::Ctx) -> Result<RawBuf>;
+    /// Shares `buf` as an owned, immutable [`RawBuf`] so a [`crate::WriteLeaf`]
+    /// can outlive the borrowed input while an encoder page stays open.
+    fn to_raw_buf(&self, buf: Self::Buf) -> RawBuf;
 }
 
 // ---------------------------------------------------------------------------
-// Borrowed `&IrColumn` adapter paired with its schema `IrType`
+// `IrColumn` adapter (zero-copy)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-pub(crate) struct LegacyColumn<'a> {
-    pub(crate) col: &'a IrColumn,
-    pub(crate) ty: &'a IrType,
+enum SchemaNode<'a> {
+    Type(&'a IrType),
+    MapEntries(&'a IrMap),
 }
 
-impl<'a> ColumnInput for LegacyColumn<'a> {
-    type Ctx = ();
+/// Borrowed [`ColumnInput`] pairing a validated [`IrColumn`] with its logical
+/// schema [`IrType`].
+#[derive(Clone, Copy)]
+pub struct IrColumnInput<'a> {
+    col: &'a IrColumn,
+    node: SchemaNode<'a>,
+}
+
+impl<'a> IrColumnInput<'a> {
+    /// Wraps `col` together with its matching schema type `ty`.
+    #[inline]
+    #[must_use]
+    pub const fn new(col: &'a IrColumn, ty: &'a IrType) -> Self {
+        Self {
+            col,
+            node: SchemaNode::Type(ty),
+        }
+    }
+}
+
+impl<'a> ColumnInput for IrColumnInput<'a> {
     type Buf = &'a RawBuf;
 
     #[inline]
     fn offset(&self) -> usize {
-        self.col.offset()
+        match self.col.data() {
+            IrData::Binary(leaf) => leaf.offsets().offset(),
+            IrData::LargeBinary(leaf) => leaf.offsets().offset(),
+            IrData::Utf8(leaf) => leaf.offsets().offset(),
+            IrData::LargeUtf8(leaf) => leaf.offsets().offset(),
+            IrData::BinaryView(leaf) => leaf.offset(),
+            IrData::Utf8View(leaf) => leaf.offset(),
+            IrData::Dict(leaf) => leaf.offset(),
+            IrData::List { offsets, .. } => offsets.offset(),
+            IrData::LargeList { offsets, .. } => offsets.offset(),
+            IrData::ListView { ranges, .. } => ranges.offset(),
+            IrData::LargeListView { ranges, .. } => ranges.offset(),
+            _ => self.col.offset(),
+        }
     }
 
     #[inline]
@@ -276,246 +265,198 @@ impl<'a> ColumnInput for LegacyColumn<'a> {
 
     #[inline]
     fn validity(&self) -> Option<Mask<'_>> {
-        self.col.nulls().map(par1_ir::IrNulls::mask)
+        self.col.mask()
     }
 
     #[inline]
     fn validity_buf(&self) -> Option<(Self::Buf, usize)> {
-        self.col
-            .nulls()
-            .map(|n| (n.bits().as_raw(), n.mask().offset()))
-    }
-
-    #[inline]
-    fn keys_validity(&self) -> Option<Mask<'_>> {
-        match self.col.data() {
-            IrData::Dictionary { keys, .. } => keys.nulls().map(par1_ir::IrNulls::mask),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn ends_validity(&self) -> Option<Mask<'_>> {
-        match self.col.data() {
-            IrData::RunEndEncoded { run_ends, .. } => run_ends.nulls().map(par1_ir::IrNulls::mask),
-            _ => None,
-        }
+        self.col.validity().map(|v| (v.bits(), v.bit_offset()))
     }
 
     fn has_list_view(&self) -> bool {
-        crate::leaf::has_list_view(self.ty)
+        match self.node {
+            SchemaNode::Type(ty) => crate::leaf::has_list_view(ty),
+            SchemaNode::MapEntries(map) => {
+                crate::leaf::has_list_view(map.key.data_type())
+                    || crate::leaf::has_list_view(map.value.data_type())
+            }
+        }
     }
 
     fn leaf_type(&self) -> Result<IrType> {
-        Ok(self.ty.clone())
+        match self.node {
+            SchemaNode::Type(ty) => Ok(ty.clone()),
+            SchemaNode::MapEntries(map) => Ok(map.entries_field().data_type().clone()),
+        }
     }
 
     fn kind(&self) -> Result<InputKind<Self>> {
-        let fixed = |_ty: &IrType, data: &'a RawBuf, width: u32, align_log2: u8| InputKind::Fixed {
-            width,
-            align_log2,
-            data,
-        };
-        Ok(match self.col.data() {
+        let data = self.col.data();
+        if !data.is_container()
+            && !matches!(data, IrData::Dict(_))
+            && !matches!(self.node, SchemaNode::Type(ty) if data.matches_leaf_type(ty))
+        {
+            return Err(ParquetError::invalid_input(
+                "column storage does not match schema type",
+            ));
+        }
+        if let Some((data, width, align_log2)) = data.as_fixed_raw() {
+            return Ok(InputKind::Fixed {
+                width,
+                align_log2,
+                data,
+            });
+        }
+        Ok(match data {
             IrData::Null => InputKind::Null,
             IrData::Boolean(b) => InputKind::Bool(b.as_raw()),
-            IrData::Int8(b) => fixed(self.ty, b.as_raw(), 1, 0),
-            IrData::UInt8(b) => fixed(self.ty, b.as_raw(), 1, 0),
-            IrData::Int16(b) => fixed(self.ty, b.as_raw(), 2, 1),
-            IrData::UInt16(b) => fixed(self.ty, b.as_raw(), 2, 1),
-            IrData::Int32(b) => fixed(self.ty, b.as_raw(), 4, 2),
-            IrData::UInt32(b) => fixed(self.ty, b.as_raw(), 4, 2),
-            IrData::Float32(b) => fixed(self.ty, b.as_raw(), 4, 2),
-            IrData::Int64(b) => fixed(self.ty, b.as_raw(), 8, 3),
-            IrData::UInt64(b) => fixed(self.ty, b.as_raw(), 8, 3),
-            IrData::Float64(b) => fixed(self.ty, b.as_raw(), 8, 3),
-            IrData::DayTime(b) => fixed(self.ty, b.as_raw(), 8, 2),
-            IrData::MonthDayNano(b) => fixed(
-                self.ty,
-                b.as_raw(),
-                16,
-                align_of::<par1_ir::column::MonthDayNano>().trailing_zeros() as u8,
-            ),
-            IrData::Int128(b) => fixed(
-                self.ty,
-                b.as_raw(),
-                16,
-                align_of::<i128>().trailing_zeros() as u8,
-            ),
-            IrData::Int256(b) => fixed(
-                self.ty,
-                b.as_raw(),
-                32,
-                align_of::<par1_ir::column::Int256>().trailing_zeros() as u8,
-            ),
-            IrData::FixedSizeBinary { width, values } => InputKind::Fixed {
-                width: u32::try_from(*width).map_err(|_| {
-                    ParquetError::invalid_input("fixed-size binary width exceeds u32")
-                })?,
-                align_log2: 0,
-                data: values.as_raw(),
+            IrData::Binary(leaf) => InputKind::Bytes32 {
+                offsets: leaf.offsets().buffer().as_raw(),
+                values: leaf.values(),
             },
-            IrData::Binary {
-                offsets: LegacyOffsets::I32(o),
-                values,
-            } => InputKind::Bytes32 {
-                offsets: o.as_raw(),
-                values: values.as_raw(),
+            IrData::Utf8(leaf) => InputKind::Bytes32 {
+                offsets: leaf.offsets().buffer().as_raw(),
+                values: leaf.values(),
             },
-            IrData::Binary {
-                offsets: LegacyOffsets::I64(o),
-                values,
-            } => InputKind::Bytes64 {
-                offsets: o.as_raw(),
-                values: values.as_raw(),
+            IrData::LargeBinary(leaf) => InputKind::Bytes64 {
+                offsets: leaf.offsets().buffer().as_raw(),
+                values: leaf.values(),
             },
-            IrData::View { views, .. } => InputKind::ByteView {
-                views: views.as_raw(),
+            IrData::LargeUtf8(leaf) => InputKind::Bytes64 {
+                offsets: leaf.offsets().buffer().as_raw(),
+                values: leaf.values(),
             },
-            IrData::Dictionary { keys, values } => {
-                let (key, raw) = match keys.data() {
-                    IrData::Int8(b) => (DictKey::I8, b.as_raw()),
-                    IrData::Int16(b) => (DictKey::I16, b.as_raw()),
-                    IrData::Int32(b) => (DictKey::I32, b.as_raw()),
-                    IrData::Int64(b) => (DictKey::I64, b.as_raw()),
-                    IrData::UInt8(b) => (DictKey::U8, b.as_raw()),
-                    IrData::UInt16(b) => (DictKey::U16, b.as_raw()),
-                    IrData::UInt32(b) => (DictKey::U32, b.as_raw()),
-                    IrData::UInt64(b) => (DictKey::U64, b.as_raw()),
-                    _ => {
-                        return Err(ParquetError::invalid_input(
-                            "dictionary keys must be integers",
-                        ));
-                    }
+            IrData::BinaryView(leaf) => InputKind::ByteView {
+                views: leaf.views_buffer().as_raw(),
+            },
+            IrData::Utf8View(leaf) => InputKind::ByteView {
+                views: leaf.views_buffer().as_raw(),
+            },
+            IrData::Dict(leaf) => {
+                let SchemaNode::Type(IrType::Dict { key, value, .. }) = self.node else {
+                    return Err(ParquetError::invalid_input("expected Dict schema type"));
                 };
-                let IrType::Dictionary(_, val_ty) = self.ty else {
-                    return Err(ParquetError::invalid_input("expected Dictionary type"));
-                };
+                if leaf.key_type() != *key {
+                    return Err(ParquetError::invalid_input(
+                        "dictionary key width does not match schema",
+                    ));
+                }
                 InputKind::Dict {
-                    key,
-                    keys: raw,
-                    keys_offset: keys.offset(),
-                    keys_len: keys.len(),
-                    values: LegacyColumn {
-                        col: values,
-                        ty: val_ty,
-                    },
-                    dict_id: None,
+                    key: *key,
+                    keys: leaf.keys().as_raw(),
+                    keys_offset: 0,
+                    keys_len: leaf.offset() + leaf.len(),
+                    values: Self::new(leaf.values().values(), value),
                 }
             }
-            IrData::RunEndEncoded { run_ends, values } => {
-                let (width, raw) = match run_ends.data() {
-                    IrData::Int16(b) => (RunEndWidth::I16, b.as_raw()),
-                    IrData::Int32(b) => (RunEndWidth::I32, b.as_raw()),
-                    IrData::Int64(b) => (RunEndWidth::I64, b.as_raw()),
-                    _ => {
-                        return Err(ParquetError::invalid_input(
-                            "run ends must be signed i16/i32/i64",
-                        ));
+            IrData::Struct(children) => {
+                let expected_len = match self.node {
+                    SchemaNode::Type(IrType::Struct(fields)) => fields.len(),
+                    SchemaNode::MapEntries(_) => 2,
+                    SchemaNode::Type(_) => {
+                        return Err(ParquetError::invalid_input("expected Struct schema type"));
                     }
                 };
-                let IrType::RunEndEncoded(_, val_field) = self.ty else {
-                    return Err(ParquetError::invalid_input("expected RunEndEncoded type"));
+                if children.len() != expected_len {
+                    return Err(ParquetError::invalid_input(
+                        "struct child count does not match schema",
+                    ));
+                }
+                InputKind::Struct {
+                    child_count: children.len(),
+                }
+            }
+            IrData::List { offsets, child } => {
+                let child_node = match self.node {
+                    SchemaNode::Type(IrType::List(f)) => SchemaNode::Type(f.data_type()),
+                    SchemaNode::Type(IrType::Map(map)) => SchemaNode::MapEntries(map),
+                    _ => return Err(ParquetError::invalid_input("expected List or Map type")),
                 };
-                InputKind::RunEnd {
-                    width,
-                    ends: raw,
-                    ends_offset: run_ends.offset(),
-                    ends_len: run_ends.len(),
-                    values: LegacyColumn {
-                        col: values,
-                        ty: val_field.data_type(),
+                InputKind::List32 {
+                    offsets: offsets.buffer().as_raw(),
+                    child: Self {
+                        col: child,
+                        node: child_node,
                     },
                 }
             }
-            IrData::Struct(children) => InputKind::Struct {
-                child_count: children.len(),
-            },
-            IrData::List {
-                offsets,
-                sizes,
-                child,
-            } => {
-                let child_ty = match self.ty {
-                    IrType::Map(entries, _) => entries.data_type(),
-                    other => other
-                        .list_element()
-                        .ok_or_else(|| ParquetError::invalid_input("expected list field type"))?
-                        .data_type(),
+            IrData::LargeList { offsets, child } => {
+                let SchemaNode::Type(IrType::LargeList(f)) = self.node else {
+                    return Err(ParquetError::invalid_input("expected LargeList type"));
                 };
-                let child = LegacyColumn {
-                    col: child,
-                    ty: child_ty,
+                InputKind::List64 {
+                    offsets: offsets.buffer().as_raw(),
+                    child: Self::new(child, f.data_type()),
+                }
+            }
+            IrData::ListView { ranges, child } => {
+                let SchemaNode::Type(IrType::ListView(f)) = self.node else {
+                    return Err(ParquetError::invalid_input("expected ListView type"));
                 };
-                match (offsets, sizes) {
-                    (LegacyOffsets::I32(o), None) => InputKind::List32 {
-                        offsets: o.as_raw(),
-                        child,
-                    },
-                    (LegacyOffsets::I64(o), None) => InputKind::List64 {
-                        offsets: o.as_raw(),
-                        child,
-                    },
-                    (LegacyOffsets::I32(o), Some(LegacyOffsets::I32(s))) => InputKind::ListView32 {
-                        offsets: o.as_raw(),
-                        sizes: s.as_raw(),
-                        child,
-                    },
-                    (LegacyOffsets::I64(o), Some(LegacyOffsets::I64(s))) => InputKind::ListView64 {
-                        offsets: o.as_raw(),
-                        sizes: s.as_raw(),
-                        child,
-                    },
-                    _ => {
-                        return Err(ParquetError::invalid_input(
-                            "mismatched list offset and size widths",
-                        ));
-                    }
+                InputKind::ListView32 {
+                    offsets: ranges.offsets_buffer().as_raw(),
+                    sizes: ranges.sizes_buffer().as_raw(),
+                    child: Self::new(child, f.data_type()),
+                }
+            }
+            IrData::LargeListView { ranges, child } => {
+                let SchemaNode::Type(IrType::LargeListView(f)) = self.node else {
+                    return Err(ParquetError::invalid_input("expected LargeListView type"));
+                };
+                InputKind::ListView64 {
+                    offsets: ranges.offsets_buffer().as_raw(),
+                    sizes: ranges.sizes_buffer().as_raw(),
+                    child: Self::new(child, f.data_type()),
                 }
             }
             IrData::FixedSizeList { size, child } => {
-                let child_ty = self
-                    .ty
-                    .list_element()
-                    .ok_or_else(|| {
-                        ParquetError::invalid_input("expected fixed-size list field type")
-                    })?
-                    .data_type();
+                let SchemaNode::Type(IrType::FixedSizeList(f, expected)) = self.node else {
+                    return Err(ParquetError::invalid_input("expected FixedSizeList type"));
+                };
+                if size != expected {
+                    return Err(ParquetError::invalid_input(
+                        "fixed-size list length does not match schema",
+                    ));
+                }
                 InputKind::FixedList {
-                    size: u32::try_from(*size).map_err(|_| {
-                        ParquetError::invalid_input("fixed-size list size exceeds u32")
-                    })?,
-                    child: LegacyColumn {
-                        col: child,
-                        ty: child_ty,
-                    },
+                    size: *size,
+                    child: Self::new(child, f.data_type()),
                 }
             }
+            _ => unreachable!("fixed-width variants handled above"),
         })
     }
 
     fn child(&self, index: usize) -> Self {
-        let (IrData::Struct(children), IrType::Struct(fields)) = (self.col.data(), self.ty) else {
-            panic!("child() called on non-struct LegacyColumn");
+        let IrData::Struct(children) = self.col.data() else {
+            panic!("child() called on non-struct IrColumnInput");
         };
-        Self {
-            col: &children[index],
-            ty: fields[index].data_type(),
-        }
+        let ty = match self.node {
+            SchemaNode::Type(IrType::Struct(fields)) => fields[index].data_type(),
+            SchemaNode::MapEntries(map) => match index {
+                0 => map.key.data_type(),
+                1 => map.value.data_type(),
+                _ => panic!("map entry child index out of range"),
+            },
+            SchemaNode::Type(_) => panic!("child() called on non-struct schema node"),
+        };
+        Self::new(&children[index], ty)
     }
 
     fn variadic_len(&self) -> usize {
         match self.col.data() {
-            IrData::View { buffers, .. } => buffers.len(),
+            IrData::BinaryView(leaf) => leaf.buffers().len(),
+            IrData::Utf8View(leaf) => leaf.buffers().len(),
             _ => 0,
         }
     }
 
     fn variadic_buf(&self, index: usize) -> Self::Buf {
-        let IrData::View { buffers, .. } = self.col.data() else {
-            panic!("variadic_buf() called on non-View LegacyColumn");
-        };
-        buffers[index].as_raw()
+        match self.col.data() {
+            IrData::BinaryView(leaf) => &leaf.buffers()[index],
+            IrData::Utf8View(leaf) => &leaf.buffers()[index],
+            _ => panic!("variadic_buf() called on non-view IrColumnInput"),
+        }
     }
 
     #[inline]
@@ -524,7 +465,7 @@ impl<'a> ColumnInput for LegacyColumn<'a> {
     }
 
     #[inline]
-    fn pin(&self, buf: Self::Buf, _ctx: &mut Self::Ctx) -> Result<RawBuf> {
-        Ok(buf.clone())
+    fn to_raw_buf(&self, buf: Self::Buf) -> RawBuf {
+        buf.clone()
     }
 }

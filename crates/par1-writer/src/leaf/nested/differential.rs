@@ -1,22 +1,19 @@
-use super::tests::{bits, fixed, ints, list, visit_legacy};
+use super::tests::{bits, fixed, ints, list, visit_ir};
 use super::*;
-use crate::input::LegacyColumn;
-use par1_ir::column::IrData as C;
-use par1_ir::{IrColumn, IrNulls};
+use par1_ir::buffer::RawBuf;
+use par1_ir::schema::IrMap;
+use par1_ir::{IrColumn, Validity};
 
-fn structure(child: IrColumn, offset: usize, len: usize, mask: Option<IrNulls>) -> IrColumn {
-    IrColumn::new(C::Struct(vec![child]), offset, len, mask).unwrap()
+fn structure(child: IrColumn, offset: usize, len: usize, mask: Option<Validity>) -> IrColumn {
+    IrColumn::from_struct(vec![child], offset, len, mask).unwrap()
 }
 
 fn assert_same_as_gather(column: &IrColumn, field: &IrField) {
     use crate::leaf::collect;
-    let input = LegacyColumn {
-        col: column,
-        ty: field.data_type(),
-    };
+    let input = crate::input::IrColumnInput::new(column, field.data_type());
     let mut bulk = Vec::new();
     let mut gathered = Vec::new();
-    visit_root(input, field, column.len(), false, &mut (), &mut bulk).unwrap();
+    visit_ir(column, field, column.len(), &mut bulk).unwrap();
     collect(
         input,
         field,
@@ -24,7 +21,6 @@ fn assert_same_as_gather(column: &IrColumn, field: &IrField) {
         false,
         false,
         &mut Vec::new(),
-        &mut (),
         &mut gathered,
     )
     .unwrap();
@@ -66,14 +62,14 @@ fn randomized_sliced_and_nullable_composition_matches_gather() {
     let leaf = IrField::new("element", D::Int32, true);
     let list_ty = |field| D::List(Box::new(field));
     let fixed_ty = |field| D::FixedSizeList(Box::new(field), 2);
-    let structure_ty = |field| D::Struct(vec![field]);
+    let structure_ty = |field| D::Struct(vec![field].into_boxed_slice());
     let f = |ty| IrField::new("element", ty, true);
     let mut rng = StdRng::seed_from_u64(0xda3f);
     for _ in 0..96 {
         let mut mask = |len: usize| {
             let mut bytes = vec![0; (len + 3).div_ceil(8)];
             rng.fill(&mut bytes[..]);
-            Some(IrNulls::new(IrBuf::from_vec(bytes), 3, len, None).unwrap())
+            Validity::try_new(RawBuf::from_vec(bytes), 3, len).unwrap()
         };
         let payload = ints((0..28).collect(), 1, 27, mask(27));
         for kind in 0..5 {
@@ -156,35 +152,33 @@ fn required_repeated_values_and_map_keys_are_checked_only_when_reached() {
             D::List(Box::new(item.clone()))
         });
         for expose in [false, true] {
-            let child = ints(vec![1, 2, 3, 4], 0, 4, Some(bits(0b1110, 0, 4)));
-            let mask = Some(bits(if expose { 0b11 } else { 0b10 }, 0, 2));
+            let child = ints(vec![1, 2, 3, 4], 0, 4, bits(0b1110, 0, 4));
+            let mask = bits(if expose { 0b11 } else { 0b10 }, 0, 2);
             let column = if fixed_size {
                 fixed(child, 0, 2, mask)
             } else {
                 list(child, vec![0, 2, 4], 0, 2, mask)
             };
             assert_eq!(
-                visit_legacy(&column, &field, 2, &mut Vec::new()).is_err(),
+                visit_ir(&column, &field, 2, &mut Vec::new()).is_err(),
                 expose
             );
         }
     }
-    let entries = IrField::new(
+    let map = IrMap::new(
         "entries",
-        D::Struct(vec![
-            IrField::new("key", D::Int32, false),
-            IrField::new("value", D::Int32, true),
-        ]),
+        IrField::new("key", D::Int32, false),
+        IrField::new("value", D::Int32, true),
         false,
     );
-    let field = field(D::Map(Box::new(entries), false));
+    let field = field(D::Map(Box::new(map.clone())));
     for entries_null in [false, true] {
         for expose in [false, true] {
-            let nulls = || Some(bits(0b10, 0, 2));
+            let nulls = || bits(0b10, 0, 2);
             let keys = ints(vec![1, 2], 0, 2, if entries_null { None } else { nulls() });
             let values = ints(vec![3, 4], 0, 2, None);
-            let entries = IrColumn::new(
-                C::Struct(vec![keys, values]),
+            let entries = IrColumn::from_struct(
+                vec![keys, values],
                 0,
                 2,
                 if entries_null { nulls() } else { None },
@@ -198,7 +192,7 @@ fn required_repeated_values_and_map_keys_are_checked_only_when_reached() {
                 if expose { None } else { nulls() },
             );
             assert_eq!(
-                visit_legacy(&column, &field, 2, &mut Vec::new()).is_err(),
+                visit_ir(&column, &field, 2, &mut Vec::new()).is_err(),
                 expose
             );
         }

@@ -103,16 +103,13 @@ pub enum ParquetFieldKind {
 impl ParquetField {
     fn from_ir(root: &ir::ParquetField) -> Result<Self> {
         fn wrap_field(base: &ir::IrField, data_type: DataType) -> FieldRef {
-            let mut field = arrow_schema::Field::new(base.name(), data_type, base.is_nullable())
+            let field = arrow_schema::Field::new(base.name(), data_type, base.is_nullable())
                 .with_metadata(
                     base.metadata()
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect::<Metadata>(),
                 );
-            if let Some(ordered) = base.dict_is_ordered() {
-                field = field.with_dict_is_ordered(ordered);
-            }
             Arc::new(field)
         }
         enum Step<'a> {
@@ -170,7 +167,14 @@ impl ParquetField {
                         ir::IrType::LargeList(_) => DataType::LargeList(item),
                         ir::IrType::ListView(_) => DataType::ListView(item),
                         ir::IrType::LargeListView(_) => DataType::LargeListView(item),
-                        ir::IrType::FixedSizeList(_, n) => DataType::FixedSizeList(item, *n),
+                        ir::IrType::FixedSizeList(_, n) => DataType::FixedSizeList(
+                            item,
+                            i32::try_from(*n).map_err(|_| {
+                                ParquetError::invalid_input(
+                                    "fixed-size list length exceeds i32::MAX",
+                                )
+                            })?,
+                        ),
                         _ => DataType::List(item),
                     };
                     out.push(Self {
@@ -187,17 +191,18 @@ impl ParquetField {
                 Step::Map(node) => {
                     let value = out.pop().expect("map value built");
                     let key = out.pop().expect("map key built");
-                    let ir::IrType::Map(entries_base, sorted) = node.field().data_type() else {
+                    let ir::IrType::Map(map) = node.field().data_type() else {
                         return Err(ParquetError::general("expected Map IR field"));
                     };
+                    let entries_base = map.entries_field();
                     let entries = wrap_field(
-                        entries_base,
+                        &entries_base,
                         DataType::Struct(
                             vec![Arc::clone(&key.field), Arc::clone(&value.field)].into(),
                         ),
                     );
                     out.push(Self {
-                        field: wrap_field(node.field(), DataType::Map(entries, *sorted)),
+                        field: wrap_field(node.field(), DataType::Map(entries, map.sorted)),
                         rep_level: node.rep_level(),
                         def_level: node.def_level(),
                         nullable: node.nullable(),
@@ -408,23 +413,28 @@ impl ArrowSchemaMapping {
     }
 }
 
+pub(crate) fn embedded_hint_schema(key_values: &[KeyValue]) -> Option<ir_read::HintSchema> {
+    if !cfg!(feature = "ipc") {
+        return None;
+    }
+    let value = key_values
+        .iter()
+        .rfind(|kv| kv.key() == ARROW_SCHEMA_META_KEY && kv.value().is_some())
+        .and_then(KeyValue::value)?;
+    let embedded = decode_arrow_schema(value).ok()?;
+    hint_schema_from_arrow(&embedded).ok()
+}
+
 /// Converts the Parquet schema `schema` of a file with optional key-value metadata.
 pub fn parquet_to_arrow(
     schema: &SchemaDescriptor,
     key_value_metadata: Option<&[KeyValue]>,
     options: &ArrowSchemaOptions,
 ) -> Result<ArrowSchemaMapping> {
-    let key_values = key_value_metadata.unwrap_or_default();
-    let hint = if cfg!(feature = "ipc") && options.use_embedded_arrow_schema {
-        key_values
-            .iter()
-            .rfind(|kv| kv.key() == ARROW_SCHEMA_META_KEY && kv.value().is_some())
-            .and_then(KeyValue::value)
-            .and_then(|value| decode_arrow_schema(value).ok())
-            .and_then(|embedded| hint_schema_from_arrow(&embedded).ok())
-    } else {
-        None
-    };
+    let hint = options
+        .use_embedded_arrow_schema
+        .then(|| embedded_hint_schema(key_value_metadata.unwrap_or_default()))
+        .flatten();
     let ir_options = ir_read::ReadSchemaOptions {
         force_view_types: options.force_view_types,
         binary_as_string: options.binary_as_string,

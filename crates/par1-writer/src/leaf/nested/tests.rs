@@ -1,57 +1,51 @@
 use super::*;
-use crate::input::LegacyColumn;
 use crate::leaf::{FlatLeafValues, LeafPayload};
 use crate::{BloomFilterOptions, ParquetWriter, WriteOptions};
 use bytes::Bytes;
-use par1_ir::column::{IrData as C, Offsets};
-use par1_ir::schema::IrSchema;
-use par1_ir::{IrBatch, IrColumn, IrNulls};
+use par1_ir::buffer::RawBuf;
+use par1_ir::offset::{ListViewRanges, Offsets};
+use par1_ir::schema::{DictKey, IrMap, IrSchema};
+use par1_ir::values::{DictKeys, Dictionary, SharedDict, Utf8Values, Utf8Views};
+use par1_ir::{IrBatch, IrColumn, Validity};
 use parquet::bloom_filter::Sbbf;
 use parquet::column::page::Page;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
-pub(super) fn visit_legacy(
+pub(super) fn visit_ir(
     column: &IrColumn,
     field: &IrField,
     rows: usize,
     leaves: &mut Vec<WriteLeaf>,
 ) -> Result<()> {
-    let input = LegacyColumn {
-        col: column,
-        ty: field.data_type(),
-    };
-    visit_root(input, field, rows, false, &mut (), leaves)
+    visit_root(
+        crate::input::IrColumnInput::new(column, field.data_type()),
+        field,
+        rows,
+        false,
+        leaves,
+    )
 }
 
 pub(super) fn ints(
     values: Vec<i32>,
     offset: usize,
     len: usize,
-    nulls: Option<IrNulls>,
+    nulls: Option<Validity>,
 ) -> IrColumn {
-    IrColumn::new(C::Int32(IrBuf::from_vec(values)), offset, len, nulls).unwrap()
+    IrColumn::from_typed(&D::Int32, IrBuf::from_vec(values), offset, len, nulls).unwrap()
 }
 
-pub(super) fn bits(byte: u8, offset: usize, len: usize) -> IrNulls {
-    IrNulls::new(IrBuf::from_vec(vec![byte]), offset, len, None).unwrap()
+pub(super) fn bits(byte: u8, offset: usize, len: usize) -> Option<Validity> {
+    Validity::try_new(RawBuf::from_vec(vec![byte]), offset, len).unwrap()
 }
 
 pub(super) fn fixed(
     child: IrColumn,
     offset: usize,
     len: usize,
-    nulls: Option<IrNulls>,
+    nulls: Option<Validity>,
 ) -> IrColumn {
-    IrColumn::new(
-        C::FixedSizeList {
-            size: 2,
-            child: Box::new(child),
-        },
-        offset,
-        len,
-        nulls,
-    )
-    .unwrap()
+    IrColumn::from_fixed_list(2, child, offset, len, nulls).unwrap()
 }
 
 pub(super) fn list(
@@ -59,43 +53,27 @@ pub(super) fn list(
     offsets: Vec<i32>,
     offset: usize,
     len: usize,
-    nulls: Option<IrNulls>,
+    nulls: Option<Validity>,
 ) -> IrColumn {
-    IrColumn::new(
-        C::List {
-            offsets: Offsets::I32(IrBuf::from_vec(offsets)),
-            sizes: None,
-            child: Box::new(child),
-        },
-        offset,
-        len,
-        nulls,
-    )
-    .unwrap()
+    let offsets = Offsets::try_new(IrBuf::from_vec(offsets), offset, len).unwrap();
+    IrColumn::from_list(offsets, child, nulls).unwrap()
 }
 
 #[test]
 fn physical_mapping_composes_sliced_lists_structs_and_fixed_lists() {
-    let payload = ints((0..15).collect(), 1, 14, None);
-    let C::Int32(original) = payload.data() else {
-        panic!("shared input")
-    };
-    let original = original.as_byte_buf();
+    let raw_values: Vec<i32> = (0..15).collect();
+    let orig_ptr = raw_values.as_ptr().cast::<u8>();
+    let payload = ints(raw_values, 1, 14, None);
     let item = IrField::new("element", D::Int32, false);
     let fixed_ty = D::FixedSizeList(Box::new(item.clone()), 2);
     let list_ty = D::List(Box::new(item));
     let s = IrField::new(
         "s",
-        D::Struct(vec![IrField::new("f", fixed_ty.clone(), false)]),
+        D::Struct(vec![IrField::new("f", fixed_ty.clone(), false)].into_boxed_slice()),
         false,
     );
-    let column = IrColumn::new(
-        C::Struct(vec![fixed(payload.clone(), 1, 5, None)]),
-        1,
-        2,
-        None,
-    )
-    .unwrap();
+    let f_col = fixed(payload.clone(), 1, 5, None);
+    let column = IrColumn::from_struct(vec![f_col], 1, 2, None).unwrap();
     let l = IrField::new(
         "l",
         D::List(Box::new(IrField::new("element", fixed_ty, false))),
@@ -117,16 +95,15 @@ fn physical_mapping_composes_sliced_lists_structs_and_fixed_lists() {
         (fixed_lists, f, [0, 2, 5], 4),
     ] {
         let mut leaves = Vec::new();
-        visit_legacy(&column, &field, 2, &mut leaves).unwrap();
+        visit_ir(&column, &field, 2, &mut leaves).unwrap();
         let leaf = &leaves[0];
         let levels = leaf.levels().unwrap();
         assert_eq!([levels.slot(0), levels.slot(1), levels.slot(2)], ends);
         assert_eq!(leaf.offset(), offset);
         let LeafPayload::Flat(FlatLeafValues::Fixed { data: backing, .. }) = leaf.payload() else {
-            panic!("shared output")
+            panic!("shared output");
         };
-        assert_eq!(backing.alloc_id(), original.alloc_id());
-        assert_eq!(backing.as_bytes().as_ptr(), original.bytes().as_ptr());
+        assert_eq!(backing.as_bytes().as_ptr(), orig_ptr);
     }
 }
 
@@ -136,12 +113,12 @@ fn sliced_inner_list_only_uses_mapped_offset_window() {
     let inner = IrField::new("inner", D::List(Box::new(item)), false);
     let field = IrField::new("outer", D::List(Box::new(inner)), false);
     let payload = ints((0..10).collect(), 1, 9, None);
-    // Only the offset interval [3, 5] is used. Earlier offsets need not
-    // participate in the checked row mapping for this outer window.
-    let inner = list(payload, vec![0, 7, 1, 3, 4, 6], 1, 4, None);
+    // Only the offset interval [3, 5] is referenced by the sliced outer window;
+    // the leading entry outside `offset = 1` is ignored.
+    let inner = list(payload, vec![9, 1, 1, 3, 4, 6], 1, 4, None);
     let outer = list(inner, vec![0, 2, 3, 4], 1, 2, None);
     let mut leaves = Vec::new();
-    visit_legacy(&outer, &field, 2, &mut leaves).unwrap();
+    visit_ir(&outer, &field, 2, &mut leaves).unwrap();
     let levels = leaves[0].levels().unwrap();
     assert_eq!([levels.slot(0), levels.slot(1), levels.slot(2)], [0, 1, 3]);
     assert_eq!(leaves[0].offset(), 4);
@@ -150,42 +127,38 @@ fn sliced_inner_list_only_uses_mapped_offset_window() {
 #[test]
 fn nulls_on_required_children_must_be_hidden_by_a_parent() {
     let element = IrField::new("i", D::Int32, false);
-    let field = IrField::new("s", D::Struct(vec![element]), true);
+    let field = IrField::new("s", D::Struct(vec![element].into_boxed_slice()), true);
     let parent = |validity| {
-        IrColumn::new(
-            C::Struct(vec![ints(vec![10, 20], 0, 2, Some(bits(0b10, 0, 2)))]),
+        IrColumn::from_struct(
+            vec![ints(vec![10, 20], 0, 2, bits(0b10, 0, 2))],
             0,
             2,
-            Some(validity),
+            validity,
         )
         .unwrap()
     };
     let mut leaves = Vec::new();
-    visit_legacy(&parent(bits(0b100, 1, 2)), &field, 2, &mut leaves).unwrap();
+    visit_ir(&parent(bits(0b100, 1, 2)), &field, 2, &mut leaves).unwrap();
     assert_eq!(leaves[0].validity().unwrap().null_count(), 1);
-    assert!(visit_legacy(&parent(bits(0b110, 1, 2)), &field, 2, &mut leaves).is_err());
+    assert!(visit_ir(&parent(bits(0b110, 1, 2)), &field, 2, &mut leaves).is_err());
 }
 
 #[test]
 fn overlapping_and_empty_list_views_keep_wire_order() {
-    let column = IrColumn::new(
-        C::List {
-            offsets: Offsets::I32(IrBuf::from_vec(vec![1, 0, 1])),
-            sizes: Some(Offsets::I32(IrBuf::from_vec(vec![2, 2, 0]))),
-            child: Box::new(ints(vec![10, 20, 30], 0, 3, None)),
-        },
+    let item = IrField::new("element", D::Int32, false);
+    let ranges = ListViewRanges::try_new(
+        IrBuf::from_vec(vec![1i32, 0, 1]),
+        IrBuf::from_vec(vec![2i32, 2, 0]),
         0,
         3,
-        None,
+        3,
     )
     .unwrap();
-    let field = IrField::new(
-        "views",
-        D::ListView(Box::new(IrField::new("element", D::Int32, false))),
-        false,
-    );
+    let column =
+        IrColumn::from_list_view(ranges, ints(vec![10, 20, 30], 0, 3, None), None).unwrap();
+    let field = IrField::new("views", D::ListView(Box::new(item)), false);
     let schema = Arc::new(IrSchema::new(vec![field]));
-    let batch = IrBatch::new(Arc::clone(&schema), vec![column], 3).unwrap();
+    let batch = IrBatch::try_new(Arc::clone(&schema), vec![column], 3).unwrap();
     let leaves = crate::leaf::compute_leaves(&schema, &batch).unwrap();
     let leaf = &leaves[0];
     let levels = leaf.levels().unwrap();
@@ -193,7 +166,7 @@ fn overlapping_and_empty_list_views_keep_wire_order() {
     assert_eq!(levels.rep().unwrap(), [0, 1, 0, 1, 0]);
     assert_eq!(levels.slot(3), 4);
     let LeafPayload::Dict { keys, .. } = leaf.payload() else {
-        panic!("indexed view leaf")
+        panic!("indexed view leaf");
     };
     assert_eq!(keys.as_slice(), &[1, 2, 0, 1]);
 }
@@ -201,7 +174,7 @@ fn overlapping_and_empty_list_views_keep_wire_order() {
 fn nested_file(ty: D, column: IrColumn, dictionary: bool) -> Bytes {
     let schema = Arc::new(IrSchema::new(vec![IrField::new("root", ty, true)]));
     let len = column.len();
-    let batch = IrBatch::new(Arc::clone(&schema), vec![column], len).unwrap();
+    let batch = IrBatch::try_new(Arc::clone(&schema), vec![column], len).unwrap();
     let props = WriteOptions::new()
         .with_dictionary(dictionary)
         .with_bloom_filter(Some(BloomFilterOptions::new()))
@@ -218,29 +191,34 @@ fn nested_non_integer_masks_exclude_hidden_values() {
     fn inline(value: u8) -> u128 {
         1 | (u128::from(value) << 32)
     }
-    for (ty, data, expected) in [
-        (
-            D::Utf8,
-            C::Binary {
-                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 1, 2, 3])),
-                values: IrBuf::from_vec(b"zab".to_vec()),
-            },
-            b'a',
-        ),
-        (
-            D::Utf8View,
-            C::View {
-                views: IrBuf::from_vec(vec![inline(b'z'), inline(b'a'), inline(b'b')]),
-                buffers: vec![],
-            },
-            b'a',
-        ),
-        (D::Boolean, C::Boolean(IrBuf::from_vec(vec![0b101])), 0),
+    let utf8_offsets = Offsets::try_new(IrBuf::from_vec(vec![0i32, 1, 2, 3]), 0, 3).unwrap();
+    let utf8 = IrColumn::from_utf8(
+        Utf8Values::try_new(utf8_offsets, RawBuf::from_vec(b"zab".to_vec())).unwrap(),
+        bits(0b011, 0, 3),
+    )
+    .unwrap();
+    let view = IrColumn::from_utf8_view(
+        Utf8Views::try_new(
+            IrBuf::from_vec(vec![inline(b'z'), inline(b'a'), inline(b'b')]),
+            Box::new([]),
+            0,
+            3,
+        )
+        .unwrap(),
+        bits(0b011, 0, 3),
+    )
+    .unwrap();
+    let boolean =
+        IrColumn::from_bool(RawBuf::from_vec(vec![0b101]), 0, 3, bits(0b011, 0, 3)).unwrap();
+    for (ty, leaf, expected) in [
+        (D::Utf8, utf8, b'a'),
+        (D::Utf8View, view, b'a'),
+        (D::Boolean, boolean, 0),
     ] {
-        let leaf = IrColumn::new(data, 0, 3, Some(bits(0b011, 0, 3))).unwrap();
-        let nested = IrColumn::new(C::Struct(vec![leaf]), 0, 3, Some(bits(0b110, 0, 3))).unwrap();
+        let child_field = IrField::new("value", ty, true);
+        let nested = IrColumn::from_struct(vec![leaf], 0, 3, bits(0b110, 0, 3)).unwrap();
         let bytes = nested_file(
-            D::Struct(vec![IrField::new("value", ty, true)]),
+            D::Struct(vec![child_field].into_boxed_slice()),
             nested,
             true,
         );
@@ -263,43 +241,44 @@ fn nested_non_integer_masks_exclude_hidden_values() {
 
 #[test]
 fn hidden_out_of_range_dictionary_key_preserves_dictionary_identity() {
-    let values = Arc::new(ints(vec![9, i32::MAX], 0, 2, None));
-    let keys = IrColumn::new(C::UInt32(IrBuf::from_vec(vec![u32::MAX, 0])), 0, 2, None).unwrap();
-    let dict = IrColumn::new(
-        C::Dictionary {
-            keys: Box::new(keys),
-            values: Arc::clone(&values),
-        },
+    let raw_vals = IrBuf::from_vec(vec![9i32, i32::MAX]);
+    let orig_ptr = raw_vals.as_raw().as_bytes().as_ptr();
+    let values = IrColumn::from_typed(&D::Int32, raw_vals, 0, 2, None).unwrap();
+    let shared_dict = SharedDict::new(values);
+    let dict_leaf = Dictionary::try_new(
+        DictKeys::U32(IrBuf::from_vec(vec![u32::MAX, 0])),
+        shared_dict,
         0,
         2,
-        None,
+        bits(0b10, 0, 2),
     )
     .unwrap();
-    let ty = D::Struct(vec![IrField::new(
+    let dict = IrColumn::from_dict(dict_leaf);
+    let dict_field = IrField::new(
         "d",
-        D::Dictionary(Box::new(D::UInt32), Box::new(D::Int32)),
+        D::Dict {
+            key: DictKey::U32,
+            value: Box::new(D::Int32),
+            ordered: false,
+        },
         false,
-    )]);
-    let field = IrField::new("s", ty.clone(), true);
-    let column = IrColumn::new(C::Struct(vec![dict]), 0, 2, Some(bits(0b10, 0, 2))).unwrap();
+    );
+    let col_dict_field = IrField::new("d", dict_field.data_type().clone(), true);
+    let col_ty = D::Struct(vec![col_dict_field].into_boxed_slice());
+    let ty = D::Struct(vec![dict_field].into_boxed_slice());
+    let field = IrField::new("s", ty, true);
+    let column = IrColumn::from_struct(vec![dict], 0, 2, bits(0b10, 0, 2)).unwrap();
     let mut leaves = Vec::new();
-    visit_legacy(&column, &field, 2, &mut leaves).unwrap();
+    visit_ir(&column, &field, 2, &mut leaves).unwrap();
     let LeafPayload::Dict {
         values: FlatLeafValues::Fixed { data: shared, .. },
         ..
     } = leaves[0].payload()
     else {
-        panic!("dictionary leaf")
+        panic!("dictionary leaf");
     };
-    let C::Int32(orig_vals) = values.data() else {
-        panic!("int32 values")
-    };
-    assert_eq!(shared.alloc_id(), orig_vals.alloc_id());
-    assert_eq!(
-        shared.as_bytes().as_ptr(),
-        orig_vals.as_raw().as_bytes().as_ptr()
-    );
-    let bytes = nested_file(ty, column, false);
+    assert_eq!(shared.as_bytes().as_ptr(), orig_ptr);
+    let bytes = nested_file(col_ty, column, false);
     let reader = SerializedFileReader::new(bytes.clone()).unwrap();
     let group = reader.get_row_group(0).unwrap();
     let metadata = group.metadata().column(0);
@@ -315,81 +294,70 @@ fn hidden_out_of_range_dictionary_key_preserves_dictionary_identity() {
 #[test]
 fn hidden_values_do_not_reach_dictionary_statistics_or_bloom() {
     let item = IrField::new("element", D::Int32, false);
+    let inner_field = IrField::new("inner", D::List(Box::new(item.clone())), false);
+    let map = IrMap::new(
+        "entries",
+        IrField::new("key", D::Int32, false),
+        IrField::new("value", D::Int32, true),
+        false,
+    );
     for (ty, make) in [
-        (D::Struct(vec![item.clone()]), 0),
+        (D::Struct(vec![item.clone()].into_boxed_slice()), 0),
         (D::List(Box::new(item.clone())), 1),
         (D::FixedSizeList(Box::new(item.clone()), 2), 2),
-        (
-            D::List(Box::new(IrField::new(
-                "inner",
-                D::List(Box::new(item.clone())),
-                false,
-            ))),
-            3,
-        ),
-        (D::LargeList(Box::new(item)), 4),
-        (
-            D::Map(
-                Box::new(IrField::new(
-                    "entries",
-                    D::Struct(vec![
-                        IrField::new("key", D::Int32, false),
-                        IrField::new("value", D::Int32, true),
-                    ]),
-                    false,
-                )),
-                false,
-            ),
-            5,
-        ),
+        (D::List(Box::new(inner_field.clone())), 3),
+        (D::LargeList(Box::new(item.clone())), 4),
+        (D::Map(Box::new(map.clone())), 5),
     ] {
         let hidden = i32::MAX;
-        let mask = || Some(bits(0b100, 1, 2));
+        let mask = || bits(0b100, 1, 2);
         let column = match make {
-            0 => IrColumn::new(
-                C::Struct(vec![ints(vec![hidden, 9], 0, 2, None)]),
+            0 => IrColumn::from_struct(vec![ints(vec![hidden, 9], 0, 2, None)], 0, 2, mask())
+                .unwrap(),
+            1 => IrColumn::from_list(
+                Offsets::try_new(IrBuf::from_vec(vec![0i32, 2, 4]), 0, 2).unwrap(),
+                ints(vec![hidden, hidden, 9, 11], 0, 4, None),
+                mask(),
+            )
+            .unwrap(),
+            2 => IrColumn::from_fixed_list(
+                2,
+                ints(vec![hidden, hidden, 9, 11], 0, 4, None),
                 0,
                 2,
                 mask(),
             )
             .unwrap(),
-            1 => list(
-                ints(vec![hidden, hidden, 9, 11], 0, 4, None),
-                vec![0, 2, 4],
-                0,
-                2,
-                mask(),
-            ),
-            2 => fixed(ints(vec![hidden, hidden, 9, 11], 0, 4, None), 0, 2, mask()),
-            3 => list(
-                list(
+            3 => {
+                let inner_col = IrColumn::from_list(
+                    Offsets::try_new(IrBuf::from_vec(vec![0i32, 2, 4]), 0, 2).unwrap(),
                     ints(vec![hidden, hidden, 9, 11], 0, 4, None),
-                    vec![0, 2, 4],
-                    0,
-                    2,
                     None,
-                ),
-                vec![0, 1, 2],
-                0,
-                2,
-                mask(),
-            ),
-            4 => IrColumn::new(
-                C::List {
-                    offsets: Offsets::I64(IrBuf::from_vec(vec![0, 2, 4])),
-                    sizes: None,
-                    child: Box::new(ints(vec![hidden, hidden, 9, 11], 0, 4, None)),
-                },
-                0,
-                2,
+                )
+                .unwrap();
+                IrColumn::from_list(
+                    Offsets::try_new(IrBuf::from_vec(vec![0i32, 1, 2]), 0, 2).unwrap(),
+                    inner_col,
+                    mask(),
+                )
+                .unwrap()
+            }
+            4 => IrColumn::from_large_list(
+                Offsets::try_new(IrBuf::from_vec(vec![0i64, 2, 4]), 0, 2).unwrap(),
+                ints(vec![hidden, hidden, 9, 11], 0, 4, None),
                 mask(),
             )
             .unwrap(),
             _ => {
                 let keys = ints(vec![hidden, hidden, 9, 11], 0, 4, None);
                 let values = ints(vec![hidden, hidden, 9, 11], 0, 4, None);
-                let entries = IrColumn::new(C::Struct(vec![keys, values]), 0, 4, None).unwrap();
-                list(entries, vec![0, 2, 4], 0, 2, mask())
+                let entries = IrColumn::from_struct(vec![keys, values], 0, 4, None).unwrap();
+                IrColumn::from_list(
+                    Offsets::try_new(IrBuf::from_vec(vec![0i32, 2, 4]), 0, 2).unwrap(),
+                    entries,
+                    mask(),
+                )
+                .unwrap()
             }
         };
         let bytes = nested_file(ty, column, true);
@@ -411,7 +379,7 @@ fn hidden_values_do_not_reach_dictionary_statistics_or_bloom() {
             buf, num_values, ..
         }) = pages.get_next_page().unwrap()
         else {
-            panic!("dictionary page")
+            panic!("dictionary page");
         };
         assert_eq!(num_values, if make == 0 { 1 } else { 2 });
         assert_eq!(
@@ -435,7 +403,7 @@ fn packed_fills_match_scalar_levels() {
     ];
     for offset in 0..8 {
         for len in 0..=88 {
-            let bits = Mask::new(&bytes, offset, len).unwrap();
+            let bits = Mask::try_new(&bytes, offset, len).unwrap();
             for levels in [[0, 1], [17, REACHED], [253, 254]] {
                 let level = |i| levels[usize::from(bits.is_valid(i))];
                 let expected: Vec<_> = (0..len).map(level).collect();

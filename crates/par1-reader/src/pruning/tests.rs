@@ -14,8 +14,7 @@ use par1_format::types::{
     BoundaryOrder, ColumnOrder, ConvertedType, DecimalType, IntType, LogicalType, PhysicalType,
     Repetition, SortOrder,
 };
-use par1_ir::IrColumn;
-use par1_ir::column::IrData as C;
+use par1_ir::{IrColumn, IrData};
 
 use super::stats::{
     PruningResult, RowGroupStatsOutcome, next_prefix, prune_row_group, prune_stats_pred,
@@ -24,43 +23,55 @@ use super::trust::{resolve_page_stats, resolve_row_group_stats};
 use super::{StatisticsConverter, StatisticsTrustPolicy};
 
 fn stat_slots<T>(column: &IrColumn, value: impl Fn(usize) -> T) -> Vec<Option<T>> {
-    let valid = column.nulls().map(par1_ir::IrNulls::mask);
+    let valid = column.mask();
     (0..column.len())
-        .map(|i| {
-            valid
-                .is_none_or(|m| m.is_valid(i))
-                .then(|| value(column.offset() + i))
-        })
+        .map(|i| valid.is_none_or(|m| m.is_valid(i)).then(|| value(i)))
         .collect()
 }
 
 macro_rules! stat_lanes {
-    ($column:expr, $variant:ident) => {{
+    ($column:expr, Int128) => {
+        stat_lanes!(@raw $column, Int128)
+    };
+    ($column:expr, Date32) => {
+        stat_lanes!(@raw $column, Int32)
+    };
+    ($column:expr, Date64) => {
+        stat_lanes!(@raw $column, Int64)
+    };
+    ($column:expr, Timestamp) => {
+        stat_lanes!(@raw $column, Int64)
+    };
+    ($column:expr, Float16) => {
+        stat_lanes!(@raw $column, UInt16)
+    };
+    ($column:expr, $variant:ident) => {
+        stat_lanes!(@raw $column, $variant)
+    };
+    (@raw $column:expr, $variant:ident) => {{
         let col = &$column;
-        let C::$variant(values) = col.data() else {
-            panic!("wrong statistics storage")
+        let IrData::$variant(buf) = col.data() else {
+            panic!("wrong statistics storage: {:?}", col.data());
         };
-        let values = values.as_slice();
+        let values = &buf.as_slice()[col.offset()..col.offset() + col.len()];
         stat_slots(col, |i| values[i])
     }};
 }
 
 fn stat_flags(column: &IrColumn) -> Vec<Option<bool>> {
-    let C::Boolean(bits) = column.data() else {
+    let IrData::Boolean(bits) = column.data() else {
         panic!("wrong Boolean storage")
     };
-    stat_slots(column, |i| par1_ir::bit::get_bit(bits.bytes(), i))
+    let bytes = bits.as_slice();
+    let off = column.offset();
+    stat_slots(column, |i| par1_ir::bit::get_bit(bytes, off + i))
 }
 
 fn stat_strings(column: &IrColumn) -> Vec<Option<&str>> {
-    let C::Binary { offsets, values } = column.data() else {
+    let IrData::Utf8(view) = column.data() else {
         panic!("wrong UTF-8 storage")
     };
-    stat_slots(column, |i| {
-        let start = offsets.get(i).unwrap();
-        let end = offsets.get(i + 1).unwrap();
-        std::str::from_utf8(&values.bytes()[start..end]).unwrap()
-    })
+    stat_slots(column, |i| view.value(i))
 }
 
 use crate::filter::compile::{CompileCtl, F16, FilterPlan, FilterProg};
@@ -263,8 +274,8 @@ fn parquet_686_legacy_decimal_flba_distrusted() {
     assert!(!conv.min_max_trusted());
     let mins = conv.row_group_mins(&[0]).unwrap();
     let maxes = conv.row_group_maxes(&[0]).unwrap();
-    assert_eq!(crate::gather::null_count(&mins), 1);
-    assert_eq!(crate::gather::null_count(&maxes), 1);
+    assert_eq!(mins.null_count(), 1);
+    assert_eq!(maxes.null_count(), 1);
 
     // Pruning must stay Partial (never exclude based on distrusted legacy decimal bounds).
     let res = eval_single_predicate(
@@ -361,10 +372,7 @@ fn parquet_251_blocks_corrupt_writer_before_parquet_1026_and_preserves_null_coun
     );
     let conv_spec = StatisticsConverter::try_new(&corrupt_meta, 0).unwrap();
     assert!(!conv_spec.min_max_trusted());
-    assert_eq!(
-        crate::gather::null_count(&conv_spec.row_group_mins(&[0]).unwrap()),
-        1
-    );
+    assert_eq!(conv_spec.row_group_mins(&[0]).unwrap().null_count(), 1);
     // Null count is preserved even when min/max are dropped.
     assert_eq!(
         stat_lanes!(conv_spec.row_group_null_counts(&[0]).unwrap(), UInt64),
@@ -506,10 +514,7 @@ fn parquet_1026_never_trusts_undefined_sort_order_columns() {
             .unwrap()
             .with_trust_policy(StatisticsTrustPolicy::IgnoreWriterWorkarounds);
         assert!(!conv.min_max_trusted());
-        assert_eq!(
-            crate::gather::null_count(&conv.row_group_mins(&[0]).unwrap()),
-            1
-        );
+        assert_eq!(conv.row_group_mins(&[0]).unwrap().null_count(), 1);
     }
 }
 
@@ -560,14 +565,8 @@ fn footer_column_orders_required_for_modern_stats_and_column_index() {
 
         let conv = StatisticsConverter::try_new(&meta, 0).unwrap();
         assert!(!conv.min_max_trusted());
-        assert_eq!(
-            crate::gather::null_count(&conv.row_group_mins(&[0]).unwrap()),
-            1
-        );
-        assert_eq!(
-            crate::gather::null_count(&conv.page_mins(0).unwrap().unwrap()),
-            1
-        );
+        assert_eq!(conv.row_group_mins(&[0]).unwrap().null_count(), 1);
+        assert_eq!(conv.page_mins(0).unwrap().unwrap().null_count(), 1);
         assert_eq!(
             eval_single_predicate(
                 &meta,
@@ -592,14 +591,8 @@ fn footer_column_orders_required_for_modern_stats_and_column_index() {
     .with_page_index(pi);
     let conv = StatisticsConverter::try_new(&ok_meta, 0).unwrap();
     assert!(conv.min_max_trusted());
-    assert_eq!(
-        crate::gather::null_count(&conv.row_group_mins(&[0]).unwrap()),
-        0
-    );
-    assert_eq!(
-        crate::gather::null_count(&conv.page_mins(0).unwrap().unwrap()),
-        0
-    );
+    assert_eq!(conv.row_group_mins(&[0]).unwrap().null_count(), 0);
+    assert_eq!(conv.page_mins(0).unwrap().unwrap().null_count(), 0);
     assert_eq!(
         eval_single_predicate(
             &ok_meta,
@@ -652,24 +645,12 @@ fn invalid_flba_length_and_inverted_min_max_are_discarded() {
     );
 
     let flba_conv = StatisticsConverter::for_name(&meta, "flba").unwrap();
-    assert_eq!(
-        crate::gather::null_count(&flba_conv.row_group_mins(&[0]).unwrap()),
-        1
-    );
-    assert_eq!(
-        crate::gather::null_count(&flba_conv.row_group_maxes(&[0]).unwrap()),
-        1
-    );
+    assert_eq!(flba_conv.row_group_mins(&[0]).unwrap().null_count(), 1);
+    assert_eq!(flba_conv.row_group_maxes(&[0]).unwrap().null_count(), 1);
 
     let x_conv = StatisticsConverter::for_name(&meta, "x").unwrap();
-    assert_eq!(
-        crate::gather::null_count(&x_conv.row_group_mins(&[0]).unwrap()),
-        1
-    );
-    assert_eq!(
-        crate::gather::null_count(&x_conv.row_group_maxes(&[0]).unwrap()),
-        1
-    );
+    assert_eq!(x_conv.row_group_mins(&[0]).unwrap().null_count(), 1);
+    assert_eq!(x_conv.row_group_maxes(&[0]).unwrap().null_count(), 1);
 }
 
 #[test]
@@ -1513,7 +1494,7 @@ fn statistics_converter_rg_and_page_arrays() {
     assert_eq!(dict_conv.leaf_index(), 0);
     assert!(matches!(
         dict_conv.field().data_type(),
-        par1_ir::schema::IrType::Dictionary(..)
+        par1_ir::schema::IrType::Dict { .. }
     ));
     assert!(dict_conv.row_group_mins(&[5]).is_err());
     assert!(dict_conv.page_mins(5).is_err());
@@ -1522,8 +1503,7 @@ fn statistics_converter_rg_and_page_arrays() {
 
     // Dictionary unwrapping to Utf8.
     let mins = dict_conv.row_group_mins(&[1, 0]).unwrap();
-    mins.validate_layout(&par1_ir::schema::IrType::Utf8)
-        .unwrap();
+    assert!(matches!(mins.data(), IrData::Utf8(_)));
     assert_eq!(stat_strings(&mins), [Some("gamma"), Some("alpha")]);
 
     // Null counts: default NULL for missing vs 0 with `missing_null_counts_as_zero`.
@@ -1563,7 +1543,7 @@ fn statistics_converter_rg_and_page_arrays() {
     let date_conv = StatisticsConverter::for_name(&meta, "d").unwrap();
     let d_mins = date_conv.row_group_mins(&[0, 1]).unwrap();
     assert_eq!(
-        stat_lanes!(d_mins, Int64),
+        stat_lanes!(d_mins, Date64),
         [Some(86_400_000), Some(864_000_000)]
     );
 
@@ -1746,8 +1726,8 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         Filter::Batch {
             projection: Projection::names(["b"]),
             filter: Arc::new(|batch: &par1_ir::IrBatch| {
-                let mut mask = par1_ir::bitmap::BitBufferBuilder::new(batch.row_count());
-                mask.append_n(batch.row_count(), true);
+                let mut mask = par1_ir::bitmap::BitBufferBuilder::new(batch.num_rows());
+                mask.append_n(batch.num_rows(), true);
                 Ok(mask.finish_bitmap())
             }),
         },

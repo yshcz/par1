@@ -9,16 +9,31 @@ use par1_format::errors::Result;
 use par1_ir::{IrBatch, IrColumn};
 
 use super::super::coalesce::{IrCoalesceBudget, concat_ir_batches, retained_batch_bytes};
-use super::types::{RowGroupStage, RowWindow, WindowColumn, WindowFilterStep};
-use super::{PROJECTION_NONE_FILTER_WINDOW, RowGroupDecoder, checked_batch, split_batch};
+use super::types::{
+    MAX_FILTER_WINDOW_ROWS, RowGroupStage, RowWindow, WindowColumn, WindowFilterStep,
+};
+use super::{PROJECTION_NONE_FILTER_WINDOW, RowGroupDecoder};
 use crate::compact::compact_column;
+use crate::gather::gather_u16_indices;
 use crate::selection::WindowSelection;
 
 impl RowGroupDecoder {
+    /// Bounds newly pulled filter windows to [`MAX_FILTER_WINDOW_ROWS`] so
+    /// deferred relative survivor positions fit in `u16`, leaving unfiltered
+    /// scans at the caller's configured batch length.
+    #[inline]
+    pub(super) fn cap_window_len(&self, max_len: usize) -> usize {
+        if self.filter_chain.is_some() {
+            max_len.min(MAX_FILTER_WINDOW_ROWS)
+        } else {
+            max_len
+        }
+    }
+
     /// Pops the next buffered ready batch, updating emission counters.
     pub(crate) fn pop_ready_batch(&mut self) -> Option<IrBatch> {
         let (batch, rg_end) = self.ready_batches.pop_front()?;
-        let rows = batch.row_count();
+        let rows = batch.num_rows();
         self.rows_emitted += rows;
         self.total_emitted_ever += rows;
         self.emitted_rg_end = self.emitted_rg_end.max(rg_end);
@@ -59,11 +74,11 @@ impl RowGroupDecoder {
                 .selected_bounds()
                 .map(|b| pending.rg_start + b.start..pending.rg_start + b.end);
         }
-        let max_len = if self.output_columns == 0 {
+        let max_len = self.cap_window_len(if self.output_columns == 0 {
             self.window_rows.clamp(1, PROJECTION_NONE_FILTER_WINDOW)
         } else {
             self.window_rows.max(1)
-        };
+        });
         if self.leaf_page_indexes.is_empty() {
             self.cursor.peek_next_selected_range(max_len, |_| false)
         } else {
@@ -239,14 +254,14 @@ impl RowGroupDecoder {
 
         let batch = self.emit_window(win, &emit_sel, skip_off, take_n, survivors)?;
 
-        let out = if batch.row_count() > self.batch_size {
-            let (head, tail) = split_batch(batch, self.batch_size)?;
+        let out = if batch.num_rows() > self.batch_size {
+            let (head, tail) = batch.split_at(self.batch_size)?;
             self.ready_batches.push_back((tail, window_rg_end));
             head
         } else {
             batch
         };
-        let rows = out.row_count();
+        let rows = out.num_rows();
         self.rows_emitted += rows;
         self.total_emitted_ever += rows;
         self.emitted_rg_end = self.emitted_rg_end.max(window_rg_end);
@@ -272,17 +287,23 @@ impl RowGroupDecoder {
         {
             let column = match win_col {
                 WindowColumn::Dense(col) => compact_column(col, &column.ir_type, selection)?,
-                WindowColumn::Selected(col) => {
-                    debug_assert_eq!(col.len(), survivors);
-                    col.slice(skip, take)?
-                }
+                WindowColumn::Selected { col, rel_pos } => match rel_pos {
+                    Some(pos) => {
+                        debug_assert_eq!(pos.len(), survivors);
+                        gather_u16_indices(&col, &column.ir_type, &pos[skip..skip + take])?
+                    }
+                    None => {
+                        debug_assert_eq!(col.len(), survivors);
+                        col.into_slice(skip, take)?
+                    }
+                },
                 WindowColumn::Undecoded | WindowColumn::Consumed => {
                     unreachable!("output column decoded before emission")
                 }
             };
             columns.push(column);
         }
-        checked_batch(&self.schema, columns, take)
+        Ok(IrBatch::try_new(Arc::clone(&self.schema), columns, take)?)
     }
 
     /// Emits a single coalesced 0-column batch for `Projection::None` after
@@ -295,7 +316,7 @@ impl RowGroupDecoder {
         if rows == 0 {
             return Ok(None);
         }
-        let batch = IrBatch::new(Arc::clone(&self.schema), Vec::new(), rows)?;
+        let batch = IrBatch::try_new(Arc::clone(&self.schema), Vec::new(), rows)?;
         self.rows_emitted += rows;
         self.total_emitted_ever += rows;
         self.emitted_rg_end = self.emitted_rg_end.max(rg_end);
@@ -334,11 +355,11 @@ impl RowGroupDecoder {
                         };
                         let len = arr.len();
                         *col = WindowColumn::Dense(
-                            arr.slice(lead, len - lead).expect("valid window trim"),
+                            arr.into_slice(lead, len - lead).expect("valid window trim"),
                         );
                     }
                     WindowColumn::Undecoded => cursor.pending_skips += lead,
-                    WindowColumn::Selected(_) | WindowColumn::Consumed => {}
+                    WindowColumn::Selected { .. } | WindowColumn::Consumed => {}
                 }
             }
         }
@@ -358,7 +379,7 @@ impl RowGroupDecoder {
             if self.carried_proj_none_rows > 0 {
                 let rows = std::mem::take(&mut self.carried_proj_none_rows);
                 let rg_end = self.carried_proj_none_rg_end.max(self.orig_rg_cursor);
-                let batch = IrBatch::new(Arc::clone(&self.schema), Vec::new(), rows)?;
+                let batch = IrBatch::try_new(Arc::clone(&self.schema), Vec::new(), rows)?;
                 return Ok(Some((batch, rg_end)));
             }
             return Ok(None);
@@ -387,7 +408,7 @@ impl RowGroupDecoder {
                 return Ok(None);
             }
             self.metrics.rows_decoded += take as u64;
-            let batch = IrBatch::new(Arc::clone(&self.schema), Vec::new(), total_rows)?;
+            let batch = IrBatch::try_new(Arc::clone(&self.schema), Vec::new(), total_rows)?;
             return Ok(Some((batch, self.row_range.end)));
         }
 
@@ -483,9 +504,9 @@ impl RowGroupDecoder {
 
             // Fast path: full-size, near-full (> half batch_size), or single-shot
             // unfiltered batch -> return immediately without split+concat copying.
-            if accum.is_empty() && (batch.row_count() > self.batch_size / 2 || !self.dynamic) {
-                if batch.row_count() > self.batch_size {
-                    let (head, tail) = split_batch(batch, self.batch_size)?;
+            if accum.is_empty() && (batch.num_rows() > self.batch_size / 2 || !self.dynamic) {
+                if batch.num_rows() > self.batch_size {
+                    let (head, tail) = batch.split_at(self.batch_size)?;
                     self.ready_batches.push_back((tail, window_rg_end));
                     return Ok(Some((head, window_rg_end)));
                 }
@@ -501,8 +522,8 @@ impl RowGroupDecoder {
                 self.ready_batches.push_back((batch, window_rg_end));
                 break;
             }
-            if accum_rows + batch.row_count() <= self.batch_size {
-                accum_rows += batch.row_count();
+            if accum_rows + batch.num_rows() <= self.batch_size {
+                accum_rows += batch.num_rows();
                 accum_bytes = accum_bytes.saturating_add(batch_mem);
                 accum_rg_end = window_rg_end;
                 match &mut budget {
@@ -512,7 +533,7 @@ impl RowGroupDecoder {
                 accum.push(batch);
             } else {
                 let need = self.batch_size - accum_rows;
-                let (head, tail) = split_batch(batch, need)?;
+                let (head, tail) = batch.split_at(need)?;
                 accum_rg_end = window_rg_end;
                 accum.push(head);
                 self.ready_batches.push_back((tail, window_rg_end));
@@ -524,7 +545,7 @@ impl RowGroupDecoder {
             if proj_none_rows == 0 {
                 return Ok(None);
             }
-            let batch = IrBatch::new(Arc::clone(&self.schema), Vec::new(), proj_none_rows)?;
+            let batch = IrBatch::try_new(Arc::clone(&self.schema), Vec::new(), proj_none_rows)?;
             return Ok(Some((batch, accum_rg_end)));
         }
 
@@ -553,7 +574,7 @@ impl RowGroupDecoder {
         if self.cursor.is_finished() {
             return None;
         }
-        let max_len = if self.output_columns == 0 {
+        let max_len = self.cap_window_len(if self.output_columns == 0 {
             self.window_rows.clamp(1, PROJECTION_NONE_FILTER_WINDOW)
         } else if !self.dynamic {
             let need = self.batch_size.saturating_sub(accum_rows).max(1);
@@ -563,7 +584,7 @@ impl RowGroupDecoder {
             }
         } else {
             self.window_rows.max(1)
-        };
+        });
         let rg_start = self.orig_rg_cursor;
         Some(self.take_cursor_window(rg_start, max_len))
     }
@@ -648,12 +669,55 @@ pub(super) fn split_window(
                 *col = WindowColumn::Dense(head);
                 tail_cols.push(WindowColumn::Dense(tail));
             }
-            WindowColumn::Selected(arr) => {
-                debug_assert_eq!(arr.len(), head_selected + tail_sel.selected_count());
-                let (head, tail) = split_column(arr, head_selected);
-                *col = WindowColumn::Selected(head);
-                tail_cols.push(WindowColumn::Selected(tail));
-            }
+            WindowColumn::Selected { col: arr, rel_pos } => match rel_pos {
+                Some(mut pos) => {
+                    debug_assert_eq!(pos.len(), head_selected + tail_sel.selected_count());
+                    let tail_pos = pos.split_off(head_selected);
+                    match (pos.is_empty(), tail_pos.is_empty()) {
+                        (true, true) => {
+                            *col = WindowColumn::Consumed;
+                            tail_cols.push(WindowColumn::Consumed);
+                        }
+                        (true, false) => {
+                            *col = WindowColumn::Consumed;
+                            tail_cols.push(WindowColumn::Selected {
+                                col: arr,
+                                rel_pos: Some(tail_pos),
+                            });
+                        }
+                        (false, true) => {
+                            *col = WindowColumn::Selected {
+                                col: arr,
+                                rel_pos: Some(pos),
+                            };
+                            tail_cols.push(WindowColumn::Consumed);
+                        }
+                        (false, false) => {
+                            let tail_arr = arr.clone();
+                            *col = WindowColumn::Selected {
+                                col: arr,
+                                rel_pos: Some(pos),
+                            };
+                            tail_cols.push(WindowColumn::Selected {
+                                col: tail_arr,
+                                rel_pos: Some(tail_pos),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    debug_assert_eq!(arr.len(), head_selected + tail_sel.selected_count());
+                    let (head, tail) = split_column(arr, head_selected);
+                    *col = WindowColumn::Selected {
+                        col: head,
+                        rel_pos: None,
+                    };
+                    tail_cols.push(WindowColumn::Selected {
+                        col: tail,
+                        rel_pos: None,
+                    });
+                }
+            },
             WindowColumn::Undecoded => tail_cols.push(WindowColumn::Undecoded),
             WindowColumn::Consumed => {
                 *col = WindowColumn::Consumed;
@@ -673,10 +737,5 @@ pub(super) fn split_window(
 }
 
 pub(super) fn split_column(col: IrColumn, at: usize) -> (IrColumn, IrColumn) {
-    let tail = col
-        .clone()
-        .slice(at, col.len() - at)
-        .expect("tail fits column");
-    let head = col.slice(0, at).expect("head fits column");
-    (head, tail)
+    col.split_at(at).expect("split fits column")
 }

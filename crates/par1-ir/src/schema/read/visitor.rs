@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use crate::schema::IrMap;
 use crate::schema::{IrField, IrType, PARQUET_FIELD_ID_META_KEY};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{
@@ -272,7 +273,7 @@ impl<'a> Visitor<'a> {
         }
         let fields: Vec<IrField> = children.iter().map(|c| c.field().clone()).collect();
         Ok(Some(ParquetField::new(
-            new_field(group.name(), IrType::Struct(fields), nullable, id),
+            new_field(group.name(), IrType::Struct(fields.into()), nullable, id),
             levels.rep,
             levels.def,
             nullable,
@@ -436,19 +437,20 @@ impl<'a> Visitor<'a> {
         } else {
             key
         };
-        let entries_field = new_field(
+        let mut map = IrMap::new(
             entries.name(),
-            IrType::Struct(vec![key.field().clone(), value.field().clone()]),
+            key.field().clone(),
+            value.field().clone(),
             false,
-            entries.field_id(),
         );
+        if let Some(entries_id) = entries.field_id() {
+            map.entries_meta.insert(
+                crate::schema::PARQUET_FIELD_ID_META_KEY.to_owned(),
+                entries_id.to_string(),
+            );
+        }
         Ok(Some(ParquetField::new(
-            new_field(
-                name,
-                IrType::Map(Box::new(entries_field), false),
-                nullable,
-                id,
-            ),
+            new_field(name, IrType::Map(Box::new(map)), nullable, id),
             inner.rep,
             inner.def,
             nullable,

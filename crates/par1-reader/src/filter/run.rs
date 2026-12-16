@@ -7,21 +7,26 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, get_bit};
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrBuf, IrData as C, Offsets, Scalar};
+use par1_ir::buffer::RawBuf;
+use par1_ir::column::Scalar;
 use par1_ir::schema::IrType;
-use par1_ir::{Bitmap, IrBatch, IrColumn, IrNulls, Mask};
+use par1_ir::values::{DictKeysRef, Dictionary};
+use par1_ir::{Bitmap, IrBatch, IrColumn, IrData, Mask};
 use par1_kernel::filter::{MatchPrimitive, PrimPred};
 
 use super::compile::{BytesPred, CompiledPred, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPred};
 use super::{BatchFilter, ColumnFilter};
 use crate::metadata::value_types::F16;
 
+enum LeafColumn<'a> {
+    Borrowed(&'a IrColumn),
+    Owned(Box<IrColumn>),
+}
+
 /// A struct leaf window. The leaf's own offset and validity remain independent
-/// of the enclosing structs. No leaf buffers are cloned to evaluate it.
+/// of the enclosing structs. No leaf buffers are copied to evaluate it.
 pub(crate) struct LeafWindow<'a> {
-    pub(crate) column: &'a IrColumn,
-    pub(crate) start: usize,
-    pub(crate) len: usize,
+    column: LeafColumn<'a>,
     ancestors: Option<Ancestors<'a>>,
 }
 
@@ -39,32 +44,39 @@ impl Ancestors<'_> {
     }
 }
 
-pub(crate) fn struct_leaf<'a>(mut column: &'a IrColumn, path: &[usize]) -> Result<LeafWindow<'a>> {
-    let len = column.len();
-    let mut start = 0;
+pub(crate) fn struct_leaf<'a>(column: &'a IrColumn, path: &[usize]) -> Result<LeafWindow<'a>> {
+    let mut cur = column;
+    let mut base = 0usize;
+    let len = cur.len();
     let mut ancestors: Option<Ancestors<'_>> = None;
     for &child in path {
-        let C::Struct(children) = column.data() else {
+        let IrData::Struct(children) = cur.data() else {
             return Err(layout_error());
         };
-        if let Some(own) = validity(column, start, len)? {
-            ancestors = Some(match &ancestors {
-                Some(previous) => Ancestors::Combined(pack_words(
-                    len,
-                    words(Some(own))
-                        .zip(words(Some(previous.mask())))
-                        .map(|(a, b)| a & b),
-                )),
-                None => Ancestors::Borrowed(own),
-            });
+        if let Some(own) = cur.mask() {
+            let own = own.window(base, len).map_err(|_| layout_error())?;
+            if own.null_count() != 0 {
+                ancestors = Some(match &ancestors {
+                    Some(previous) => Ancestors::Combined(pack_words(
+                        len,
+                        words(Some(own))
+                            .zip(words(Some(previous.mask())))
+                            .map(|(a, b)| a & b),
+                    )),
+                    None => Ancestors::Borrowed(own),
+                });
+            }
         }
-        start += column.offset();
-        column = children.get(child).ok_or_else(layout_error)?;
+        base = base.checked_add(cur.offset()).ok_or_else(layout_error)?;
+        cur = children.get(child).ok_or_else(layout_error)?;
     }
+    let leaf = if base == 0 && cur.len() == len {
+        LeafColumn::Borrowed(cur)
+    } else {
+        LeafColumn::Owned(Box::new(cur.slice(base, len).map_err(|_| layout_error())?))
+    };
     Ok(LeafWindow {
-        column,
-        start,
-        len,
+        column: leaf,
         ancestors,
     })
 }
@@ -74,26 +86,24 @@ pub(crate) fn filter_column(
     ancestor: Option<Mask<'_>>,
     compiled: &CompiledPred,
 ) -> Result<Bitmap> {
-    eval_predicate(
-        column,
-        0,
-        column.len(),
-        ancestor,
-        &compiled.pred,
-        compiled.null_allowed,
-    )
+    eval_predicate(column, ancestor, &compiled.pred, compiled.null_allowed)
 }
 
 impl LeafWindow<'_> {
+    pub(crate) fn column(&self) -> &IrColumn {
+        match &self.column {
+            LeafColumn::Borrowed(col) => col,
+            LeafColumn::Owned(col) => col,
+        }
+    }
+
     pub(crate) fn ancestor_mask(&self) -> Option<Mask<'_>> {
         self.ancestors.as_ref().map(Ancestors::mask)
     }
 
     pub(crate) fn filter(&self, compiled: &CompiledPred) -> Result<Bitmap> {
         eval_predicate(
-            self.column,
-            self.start,
-            self.len,
+            self.column(),
             self.ancestor_mask(),
             &compiled.pred,
             compiled.null_allowed,
@@ -101,38 +111,32 @@ impl LeafWindow<'_> {
     }
 }
 
-/// Runs a [`ColumnFilter`] hook over `start..start + len`, applying `ancestor`
-/// struct-null validity in window coordinates. A proper slice or an ancestor
-/// mask with nulls requires shared backing so the hook receives a shallow
-/// column with its own window and validity without mutating the decoder's copy.
+/// Runs a [`ColumnFilter`] hook over `column`, intersecting `ancestor`
+/// struct-null validity when non-trivial via [`IrColumn::and_mask`].
 pub(crate) fn run_column_filter(
     column: &IrColumn,
     data_type: &IrType,
-    start: usize,
-    len: usize,
     ancestor: Option<Mask<'_>>,
     filter: &dyn ColumnFilter,
 ) -> Result<Bitmap> {
-    let own = validity(column, start, len)?;
+    let len = column.len();
+    let own = column.mask().filter(|m| m.null_count() != 0);
     if ancestor.is_some_and(|v| v.len() != len) {
         return Err(layout_error());
     }
     let ancestor = ancestor.filter(|v| v.null_count() != 0);
-    let overlay = ancestor.filter(|_| !matches!(column.data(), C::Null));
-    let effective = if start != 0 || len != column.len() || overlay.is_some() {
-        let window = column.clone().slice(start, len)?;
-        Some(match overlay {
-            Some(v) => apply_ancestor(window, v)?,
-            None => window,
-        })
+    let is_null_type = matches!(column.data(), IrData::Null);
+    let owned_overlay = if let Some(mask) = ancestor.filter(|_| !is_null_type) {
+        Some(column.clone().and_mask(mask)?)
     } else {
         None
     };
-    let pass = filter.filter(effective.as_ref().unwrap_or(column), data_type)?;
+    let target = owned_overlay.as_ref().unwrap_or(column);
+    let pass = filter.filter(target, data_type)?;
     check_mask_len(&pass, len)?;
     let fill = if filter.passes_null() { u64::MAX } else { 0 };
-    if matches!(column.data(), C::Dictionary { .. }) {
-        let is_null = eval_predicate(column, start, len, ancestor, &TypedPred::IsNull, false)?;
+    if matches!(column.data(), IrData::Dict(_)) {
+        let is_null = eval_predicate(column, ancestor, &TypedPred::IsNull, false)?;
         if is_null.count_set() == 0 {
             return Ok(pass);
         }
@@ -143,7 +147,7 @@ pub(crate) fn run_column_filter(
                 .map(|(p, n)| (p & !n) | (fill & n)),
         ));
     }
-    if matches!(column.data(), C::Null) {
+    if is_null_type {
         return Ok(constant(len, fill != 0));
     }
     let valid = Validity {
@@ -158,45 +162,9 @@ pub(crate) fn run_column_filter(
     }
 }
 
-fn apply_ancestor(column: IrColumn, ancestor: Mask<'_>) -> Result<IrColumn> {
-    let (data, offset, len, own) = column.into_parts();
-    let valid = Validity {
-        own: own.as_ref().map(IrNulls::mask),
-        ancestor: Some(ancestor),
-        null_allowed: false,
-    };
-    if let C::Dictionary { keys, values } = data {
-        let (keys, key_at, _, key_valid) = keys.slice(offset, len)?.into_parts();
-        let combined = pack_words(
-            len,
-            valid
-                .words()
-                .zip(words(key_valid.as_ref().map(IrNulls::mask)))
-                .map(|(a, b)| a & b),
-        );
-        let keys = IrColumn::new(keys, key_at, len, Some(IrNulls::from_valid_bits(combined)))?;
-        return Ok(IrColumn::new(
-            C::Dictionary {
-                keys: Box::new(keys),
-                values,
-            },
-            0,
-            len,
-            None,
-        )?);
-    }
-    let combined = pack_words(len, valid.words());
-    Ok(IrColumn::new(
-        data,
-        offset,
-        len,
-        Some(IrNulls::from_valid_bits(combined)),
-    )?)
-}
-
 pub(crate) fn run_batch_filter(batch: &IrBatch, filter: &dyn BatchFilter) -> Result<Bitmap> {
     let pass = filter.filter(batch)?;
-    check_mask_len(&pass, batch.row_count())?;
+    check_mask_len(&pass, batch.num_rows())?;
     Ok(pass)
 }
 
@@ -212,17 +180,6 @@ fn check_mask_len(pass: &Bitmap, expected: usize) -> Result<()> {
 
 fn layout_error() -> ParquetError {
     ParquetError::general("Filter input does not match its native column layout")
-}
-
-fn validity(column: &IrColumn, start: usize, len: usize) -> Result<Option<Mask<'_>>> {
-    let end = start.checked_add(len).ok_or_else(layout_error)?;
-    if end > column.len() {
-        return Err(layout_error());
-    }
-    Ok(match column.nulls() {
-        Some(v) if v.null_count() != 0 => Some(v.mask().window(start, len)?),
-        _ => None,
-    })
 }
 
 fn words(mask: Option<Mask<'_>>) -> impl Iterator<Item = u64> + use<'_> {
@@ -324,13 +281,6 @@ impl Validity<'_> {
         }
         Ok(builder.finish_bitmap())
     }
-}
-
-fn slice<T: Scalar>(values: &IrBuf<T>, offset: usize, len: usize) -> Result<&[T]> {
-    values
-        .as_slice()
-        .get(offset..offset + len)
-        .ok_or_else(layout_error)
 }
 
 fn scale_ord_pred_days_to_ms(pred: &OrdPred<i32>) -> OrdPred<i64> {
@@ -751,7 +701,7 @@ fn eval_offsets<O: Copy + PartialEq + TryInto<usize>>(
 
 fn eval_views(
     views: &[u128],
-    buffers: &[IrBuf<u8>],
+    buffers: &[RawBuf],
     valid: Validity<'_>,
     pred: &BytesPred,
 ) -> Result<Bitmap> {
@@ -776,7 +726,7 @@ fn eval_views(
                     let end = start.checked_add(len).ok_or_else(layout_error)?;
                     slices[i] = buffers
                         .get(buffer)
-                        .and_then(|v| v.bytes().get(start..end))
+                        .and_then(|v| v.as_bytes().get(start..end))
                         .ok_or_else(layout_error)?;
                 }
             }
@@ -817,7 +767,7 @@ fn eval_views(
                         let end = start.checked_add(vlen).ok_or_else(layout_error)?;
                         slices[i] = buffers
                             .get(buffer)
-                            .and_then(|v| v.bytes().get(start..end))
+                            .and_then(|v| v.as_bytes().get(start..end))
                             .ok_or_else(layout_error)?;
                     }
                 }
@@ -867,121 +817,136 @@ fn eval_daytime(
 
 fn eval_predicate(
     column: &IrColumn,
-    start: usize,
-    len: usize,
     ancestor: Option<Mask<'_>>,
     pred: &TypedPred,
     null_allowed: bool,
 ) -> Result<Bitmap> {
     use TypedPred as P;
+    let len = column.len();
+    if ancestor.is_some_and(|v| v.len() != len) {
+        return Err(layout_error());
+    }
     match pred {
         P::AlwaysTrue => return Ok(constant(len, true)),
         P::AlwaysFalse => return Ok(constant(len, false)),
         P::IsNotNull if null_allowed => return Ok(constant(len, true)),
         _ => {}
     }
+    let mut dicts: Vec<(&Dictionary, usize, Validity<'_>)> = Vec::new();
+    let mut column = column;
+    let mut cur_ancestor = ancestor;
+    while let IrData::Dict(dict) = column.data() {
+        if dicts.len() >= par1_ir::schema::MAX_TYPE_DEPTH {
+            return Err(layout_error());
+        }
+        let cur_len = column.len();
+        let cur_valid = Validity {
+            own: column.mask().filter(|m| m.null_count() != 0),
+            ancestor: cur_ancestor.take(),
+            null_allowed,
+        };
+        dicts.push((dict, cur_len, cur_valid));
+        column = dict.values().values();
+    }
+    let off = column.offset();
+    let len = column.len();
+    let end = off + len;
     let valid = Validity {
-        own: validity(column, start, len)?,
-        ancestor,
+        own: column.mask().filter(|m| m.null_count() != 0),
+        ancestor: cur_ancestor,
         null_allowed,
     };
-    let offset = column.offset() + start;
-    if let C::Dictionary { keys, values } = column.data() {
-        let pass = eval_predicate(values, 0, values.len(), None, pred, null_allowed)?;
-        return map_dictionary(
-            keys,
-            offset,
-            len,
-            valid,
-            &pass,
-            matches!(pred, P::IsNull) || null_allowed,
-        );
-    }
-    if matches!(column.data(), C::Null) {
-        return Ok(constant(len, matches!(pred, P::IsNull) || null_allowed));
-    }
-    macro_rules! lanes {
-        ($v:expr, $p:expr) => {
-            eval_ord(slice($v, offset, len)?, valid, $p)
-        };
-    }
-    macro_rules! prim_lanes {
-        ($v:expr, $p:expr) => {
-            eval_prim_ord(slice($v, offset, len)?, valid, $p)
-        };
-    }
-    Ok(match (pred, column.data()) {
-        (P::IsNull, _) => pack_words(len, valid.words().map(|word| !word)),
-        (P::IsNotNull, _) => pack_words(len, valid.words()),
-        (P::Bool(p), C::Boolean(v)) => {
-            valid.rows(len, |i| Ok(match_ord(get_bit(v.bytes(), offset + i), p)))?
-        }
-        (P::Int8(p), C::Int8(v)) => prim_lanes!(v, p),
-        (P::Int16(p), C::Int16(v)) => prim_lanes!(v, p),
-        (P::Int32(p) | P::Decimal32(p), C::Int32(v)) => prim_lanes!(v, p),
-        (P::Int64(p) | P::Decimal64(p), C::Int64(v)) => prim_lanes!(v, p),
-        (P::Date64FromDays(p), C::Int64(v)) => prim_lanes!(v, &scale_ord_pred_days_to_ms(p)),
-        (P::UInt8(p), C::UInt8(v)) => prim_lanes!(v, p),
-        (P::UInt16(p), C::UInt16(v)) => prim_lanes!(v, p),
-        (P::UInt32(p), C::UInt32(v)) => prim_lanes!(v, p),
-        (P::UInt64(p), C::UInt64(v)) => prim_lanes!(v, p),
-        (P::Float16(p), C::UInt16(v)) => eval_f16(slice(v, offset, len)?, valid, p),
-        (P::Float32(p), C::Float32(v)) => eval_prim_float(slice(v, offset, len)?, valid, p),
-        (P::Float64(p), C::Float64(v)) => eval_prim_float(slice(v, offset, len)?, valid, p),
-        (P::Decimal128(p), C::Int128(v)) => lanes!(v, p),
-        (P::Decimal256(p), C::Int256(v)) => lanes!(v, p),
-        (P::Bytes(p), C::Binary { offsets, values }) => {
-            let size = len.checked_add(1).ok_or_else(layout_error)?;
-            let values = values.bytes();
-            match offsets {
-                Offsets::I32(o) => eval_offsets(slice(o, offset, size)?, values, valid, p)?,
-                Offsets::I64(o) => eval_offsets(slice(o, offset, size)?, values, valid, p)?,
+    let mut pass = if matches!(column.data(), IrData::Null) {
+        constant(len, matches!(pred, P::IsNull) || null_allowed)
+    } else {
+        match (pred, column.data()) {
+            (P::IsNull, _) => pack_words(len, valid.words().map(|word| !word)),
+            (P::IsNotNull, _) => pack_words(len, valid.words()),
+            (P::Bool(p), IrData::Boolean(bits)) => {
+                let bytes = bits.as_slice();
+                valid.rows(len, |i| Ok(match_ord(get_bit(bytes, off + i), p)))?
             }
-        }
-        (P::Bytes(p), C::View { views, buffers }) => {
-            eval_views(slice(views, offset, len)?, buffers, valid, p)?
-        }
-        (P::Bytes(p), C::FixedSizeBinary { width, values }) => {
-            if let Some(want_empty) = empty_comparison(p) {
-                let pass = (u64::from((*width == 0) == want_empty)).wrapping_neg();
-                return Ok(valid.apply_const(len, pass));
+            (P::Int8(p), IrData::Int8(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
+            (P::Int16(p), IrData::Int16(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
+            (P::Int32(p) | P::Decimal32(p), IrData::Int32(v)) => {
+                eval_prim_ord(&v.as_slice()[off..end], valid, p)
             }
-            let values = values.bytes();
-            let width = *width;
-            let total_end = offset
-                .checked_add(len)
-                .and_then(|end_row| end_row.checked_mul(width))
-                .ok_or_else(layout_error)?;
-            if total_end > values.len() {
-                return Err(layout_error());
+            (P::Int64(p) | P::Decimal64(p), IrData::Int64(v)) => {
+                eval_prim_ord(&v.as_slice()[off..end], valid, p)
             }
-            eval_bytes_borrowed(len, valid, p, |base, mut active, slices| {
-                while active != 0 {
-                    let i = active.trailing_zeros() as usize;
-                    active &= active - 1;
-                    let at = (offset + base + i) * width;
-                    slices[i] = values.get(at..at + width).ok_or_else(layout_error)?;
+            (P::Date64FromDays(p), IrData::Int64(v)) => eval_prim_ord(
+                &v.as_slice()[off..end],
+                valid,
+                &scale_ord_pred_days_to_ms(p),
+            ),
+            (P::UInt8(p), IrData::UInt8(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
+            (P::UInt16(p), IrData::UInt16(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
+            (P::UInt32(p), IrData::UInt32(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
+            (P::UInt64(p), IrData::UInt64(v)) => eval_prim_ord(&v.as_slice()[off..end], valid, p),
+            (P::Float16(p), IrData::UInt16(v)) => eval_f16(&v.as_slice()[off..end], valid, p),
+            (P::Float32(p), IrData::Float32(v)) => {
+                eval_prim_float(&v.as_slice()[off..end], valid, p)
+            }
+            (P::Float64(p), IrData::Float64(v)) => {
+                eval_prim_float(&v.as_slice()[off..end], valid, p)
+            }
+            (P::Decimal128(p), IrData::Int128(v)) => eval_ord(&v.as_slice()[off..end], valid, p),
+            (P::Decimal256(p), IrData::Int256(v)) => eval_ord(&v.as_slice()[off..end], valid, p),
+            (P::Bytes(p), IrData::Binary(s)) => {
+                eval_offsets(s.offsets().as_slice(), s.values().as_bytes(), valid, p)?
+            }
+            (P::Bytes(p), IrData::Utf8(s)) => {
+                eval_offsets(s.offsets().as_slice(), s.values().as_bytes(), valid, p)?
+            }
+            (P::Bytes(p), IrData::LargeBinary(s)) => {
+                eval_offsets(s.offsets().as_slice(), s.values().as_bytes(), valid, p)?
+            }
+            (P::Bytes(p), IrData::LargeUtf8(s)) => {
+                eval_offsets(s.offsets().as_slice(), s.values().as_bytes(), valid, p)?
+            }
+            (P::Bytes(p), IrData::BinaryView(s)) => {
+                eval_views(s.as_slice(), s.buffers(), valid, p)?
+            }
+            (P::Bytes(p), IrData::Utf8View(s)) => eval_views(s.as_slice(), s.buffers(), valid, p)?,
+            (P::Bytes(p), IrData::FixedSizeBinary { width, values }) => {
+                let width = *width as usize;
+                if let Some(want_empty) = empty_comparison(p) {
+                    let pass = u64::from((width == 0) == want_empty).wrapping_neg();
+                    return Ok(valid.apply_const(len, pass));
                 }
-                Ok(())
-            })?
+                let bytes = &values.as_bytes()[off * width..end * width];
+                eval_bytes_borrowed(len, valid, p, |base, mut active, slices| {
+                    while active != 0 {
+                        let i = active.trailing_zeros() as usize;
+                        active &= active - 1;
+                        let at = (base + i) * width;
+                        slices[i] = &bytes[at..at + width];
+                    }
+                    Ok(())
+                })?
+            }
+            (P::Bytes(p), IrData::DayTime(v)) => eval_daytime(&v.as_slice()[off..end], valid, p)?,
+            _ => return Err(layout_error()),
         }
-        (P::Bytes(p), C::DayTime(v)) => eval_daytime(slice(v, offset, len)?, valid, p)?,
-        _ => return Err(layout_error()),
-    })
+    };
+    let dict_null_passes = matches!(pred, P::IsNull) || null_allowed;
+    for (dict, dict_len, dict_valid) in dicts.into_iter().rev() {
+        pass = map_dictionary(dict, dict_len, dict_valid, &pass, dict_null_passes)?;
+    }
+    Ok(pass)
 }
 
 #[inline(never)]
 fn map_dictionary_erased(
     len: usize,
     outer: Validity<'_>,
-    key_valid: Option<Mask<'_>>,
     mask: Mask<'_>,
     null_passes: bool,
     read_key: &mut dyn FnMut(usize) -> Result<usize>,
 ) -> Result<Bitmap> {
     let mut out = BitBufferBuilder::new(len);
     for i in 0..len {
-        let pass = if outer.at(i) && key_valid.is_none_or(|m| m.is_valid(i)) {
+        let pass = if outer.at(i) {
             let key = read_key(i)?;
             if key >= mask.len() {
                 return Err(layout_error());
@@ -996,41 +961,37 @@ fn map_dictionary_erased(
 }
 
 fn map_dictionary(
-    keys: &IrColumn,
-    offset: usize,
+    dict: &Dictionary,
     len: usize,
     outer: Validity<'_>,
     pass: &Bitmap,
     null_passes: bool,
 ) -> Result<Bitmap> {
     let mask = pass.mask();
-    let key_valid = validity(keys, offset, len)?;
-    let at = keys.offset() + offset;
     macro_rules! map {
-        ($v:expr) => {{
-            let keys = slice($v, at, len)?;
-            map_dictionary_erased(len, outer, key_valid, mask, null_passes, &mut |i| {
-                usize::try_from(keys[i]).map_err(|_| layout_error())
+        ($keys:expr) => {
+            map_dictionary_erased(len, outer, mask, null_passes, &mut |i| {
+                usize::try_from($keys[i]).map_err(|_| layout_error())
             })
-        }};
+        };
     }
-    match keys.data() {
-        C::Int8(v) => map!(v),
-        C::Int16(v) => map!(v),
-        C::Int32(v) => map!(v),
-        C::Int64(v) => map!(v),
-        C::UInt8(v) => map!(v),
-        C::UInt16(v) => map!(v),
-        C::UInt32(v) => map!(v),
-        C::UInt64(v) => map!(v),
-        _ => Err(layout_error()),
+    match dict.keys_ref() {
+        DictKeysRef::I8(v) => map!(v),
+        DictKeysRef::I16(v) => map!(v),
+        DictKeysRef::I32(v) => map!(v),
+        DictKeysRef::I64(v) => map!(v),
+        DictKeysRef::U8(v) => map!(v),
+        DictKeysRef::U16(v) => map!(v),
+        DictKeysRef::U32(v) => map!(v),
+        DictKeysRef::U64(v) => map!(v),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use par1_ir::schema::IrSchema;
+    use par1_ir::buffer::IrBuf;
+    use par1_ir::schema::{IrSchema, IrType};
     use std::sync::Arc;
 
     fn bits(input: impl IntoIterator<Item = bool>) -> Bitmap {
@@ -1041,8 +1002,8 @@ mod tests {
         b.finish_bitmap()
     }
 
-    fn valid(input: impl IntoIterator<Item = bool>) -> Option<IrNulls> {
-        Some(IrNulls::from_valid_bits(bits(input)))
+    fn valid(input: impl IntoIterator<Item = bool>) -> Option<par1_ir::Validity> {
+        par1_ir::Validity::from_bitmap(bits(input))
     }
 
     fn actual(bitmap: &Bitmap) -> Vec<bool> {
@@ -1059,11 +1020,12 @@ mod tests {
         let ancestor = bits((0..len + 7).map(|i| i % 11 != 0))
             .slice(7, len)
             .unwrap();
-        let column = IrColumn::new(
-            C::Int32(IrBuf::from_vec((0..200).collect())),
+        let column = IrColumn::from_typed(
+            &IrType::Int32,
+            IrBuf::from_vec((0..200i32).collect()),
             13,
             len,
-            Some(IrNulls::from_valid_bits(own)),
+            par1_ir::Validity::from_bitmap(own),
         )
         .unwrap();
         let pred = TypedPred::Int32(OrdPred::Range {
@@ -1071,8 +1033,7 @@ mod tests {
             upper: Some(110),
         });
         for null_passes in [false, true] {
-            let pass =
-                eval_predicate(&column, 0, len, Some(ancestor.mask()), &pred, null_passes).unwrap();
+            let pass = eval_predicate(&column, Some(ancestor.mask()), &pred, null_passes).unwrap();
             let expected: Vec<_> = (0..len)
                 .map(|i| {
                     if (i + 3) % 5 == 0 || (i + 7) % 11 == 0 {
@@ -1106,24 +1067,44 @@ mod tests {
             values.extend_from_slice(value);
             ends.push(values.len() as i32);
         }
-        let layouts = [
-            C::Binary {
-                offsets: Offsets::I32(IrBuf::from_vec(ends.clone())),
-                values: IrBuf::from_vec(values.clone()),
-            },
-            C::Binary {
-                offsets: Offsets::I64(IrBuf::from_vec(ends.into_iter().map(i64::from).collect())),
-                values: IrBuf::from_vec(values.clone()),
-            },
-            C::View {
-                views: IrBuf::from_vec(views),
-                buffers: vec![IrBuf::from_vec(values)],
-            },
-        ];
-        for layout in layouts {
-            let own = bits((0..156).map(|i| i % 11 != 0)).slice(4, 151).unwrap();
+        use par1_ir::buffer::RawBuf;
+        use par1_ir::offset::Offsets;
+        use par1_ir::values::{BinaryValues, BinaryViews};
+        let make_cols = || {
+            let own = || {
+                par1_ir::Validity::from_bitmap(
+                    bits((0..156).map(|i| i % 11 != 0)).slice(4, 151).unwrap(),
+                )
+            };
+            let o32 = Offsets::try_new(IrBuf::from_vec(ends.clone()), 9, 151).unwrap();
+            let c32 = IrColumn::from_binary(
+                BinaryValues::try_new(o32, RawBuf::from_vec(values.clone())).unwrap(),
+                own(),
+            )
+            .unwrap();
+            let o64 = Offsets::try_new(
+                IrBuf::from_vec(ends.iter().copied().map(i64::from).collect()),
+                9,
+                151,
+            )
+            .unwrap();
+            let c64 = IrColumn::from_large_binary(
+                BinaryValues::try_new(o64, RawBuf::from_vec(values.clone())).unwrap(),
+                own(),
+            )
+            .unwrap();
+            let vleaf = BinaryViews::try_new(
+                IrBuf::from_vec(views.clone()),
+                vec![RawBuf::from_vec(values.clone())].into_boxed_slice(),
+                9,
+                151,
+            )
+            .unwrap();
+            let cv = IrColumn::from_binary_view(vleaf, own()).unwrap();
+            [c32, c64, cv]
+        };
+        for col in make_cols() {
             let ancestor = bits((0..154).map(|i| i % 7 != 0));
-            let col = IrColumn::new(layout, 9, 151, Some(IrNulls::from_valid_bits(own))).unwrap();
             let b = Bytes::from_static;
             type Case = (BytesPred, fn(&[u8]) -> bool);
             let cases: [Case; 9] = [
@@ -1151,10 +1132,9 @@ mod tests {
                 let mask = ancestor.mask().window(9, len).unwrap();
                 for (pred, reference) in &cases {
                     for null_passes in [false, true] {
+                        let sliced = col.slice(5, len).unwrap();
                         let pass = eval_predicate(
-                            &col,
-                            5,
-                            len,
+                            &sliced,
                             Some(mask),
                             &TypedPred::Bytes(pred.clone()),
                             null_passes,
@@ -1351,57 +1331,51 @@ mod tests {
     #[test]
     fn fixed_binary_respects_empty_fast_path_and_nonempty_windows() {
         use bytes::Bytes;
-        let col = IrColumn::new(
-            C::FixedSizeBinary {
-                width: 2,
-                values: IrBuf::from_vec(b"aaaaabbbcc".to_vec()),
-            },
+        let col = IrColumn::from_fixed(
+            &IrType::FixedSizeBinary(2),
+            par1_ir::buffer::RawBuf::from_vec(b"aaaaabbbcc".to_vec()),
             1,
             4,
             valid([true, false, true, true]),
         )
         .unwrap();
+        let slice = col.slice(1, 3).unwrap();
         let eq = TypedPred::Bytes(BytesPred::Eq(Bytes::new()));
         assert_eq!(
-            actual(&eval_predicate(&col, 1, 3, None, &eq, true).unwrap()),
+            actual(&eval_predicate(&slice, None, &eq, true).unwrap()),
             [true, false, false]
         );
         let prefix = TypedPred::Bytes(BytesPred::StartsWith(Bytes::from_static(b"b")));
         assert_eq!(
-            actual(&eval_predicate(&col, 1, 3, None, &prefix, false).unwrap()),
+            actual(&eval_predicate(&slice, None, &prefix, false).unwrap()),
             [false, true, false]
         );
     }
 
     #[test]
     fn struct_windows_accumulate_offsets_and_parent_validity() {
-        let leaf =
-            IrColumn::new(C::Int32(IrBuf::from_vec((10..20).collect())), 1, 7, None).unwrap();
-        let inner = IrColumn::new(
-            C::Struct(vec![leaf]),
+        let leaf = IrColumn::from_typed(
+            &IrType::Int32,
+            IrBuf::from_vec((10..20i32).collect()),
+            1,
+            7,
+            None,
+        )
+        .unwrap();
+        let inner = IrColumn::from_struct(
+            vec![leaf],
             1,
             6,
             valid([true, true, false, true, true, true]),
         )
         .unwrap();
-        let outer =
-            IrColumn::new(C::Struct(vec![inner]), 2, 3, valid([true, false, true])).unwrap();
+        let outer = IrColumn::from_struct(vec![inner], 2, 3, valid([true, false, true])).unwrap();
         let view = struct_leaf(&outer, &[0, 0]).unwrap();
         let pred = TypedPred::Int32(OrdPred::Eq(16));
-        let pass = eval_predicate(
-            view.column,
-            view.start,
-            view.len,
-            view.ancestor_mask(),
-            &pred,
-            false,
-        )
-        .unwrap();
+        let pass = eval_predicate(view.column(), view.ancestor_mask(), &pred, false).unwrap();
         assert_eq!(actual(&pass), [false, false, true]);
         let nulls = eval_predicate(
-            view.column,
-            view.start,
-            view.len,
+            view.column(),
             view.ancestor_mask(),
             &TypedPred::IsNull,
             false,
@@ -1410,21 +1384,19 @@ mod tests {
         assert_eq!(actual(&nulls), [true, true, false]);
 
         let view = struct_leaf(&outer, &[0, 0]).unwrap();
-        let C::Int32(backing) = view.column.data() else {
+        let IrData::Int32(backing) = view.column().data() else {
             unreachable!()
         };
-        let before = backing.as_slice().as_ptr() as usize;
-        let callback = |input: &IrColumn, ty: &IrType| {
-            assert_eq!(*ty, IrType::Int32);
-            let C::Int32(v) = input.data() else {
+        let before = backing.as_slice()[view.column().offset()..].as_ptr() as usize;
+        let callback = |input: &IrColumn, data_type: &IrType| {
+            assert_eq!(*data_type, IrType::Int32);
+            let IrData::Int32(v) = input.data() else {
                 unreachable!()
             };
-            assert_eq!(v.as_slice().as_ptr() as usize, before);
-            assert_eq!(
-                &v.as_slice()[input.offset()..input.offset() + input.len()],
-                [14, 15, 16]
-            );
-            let own = input.nulls().unwrap().mask();
+            let slice = &v.as_slice()[input.offset()..input.offset() + input.len()];
+            assert_eq!(slice.as_ptr() as usize, before);
+            assert_eq!(slice, [14, 15, 16]);
+            let own = input.mask().unwrap();
             assert_eq!(
                 (0..input.len())
                     .map(|i| own.is_valid(i))
@@ -1434,10 +1406,8 @@ mod tests {
             Ok(constant(input.len(), true))
         };
         let pass = run_column_filter(
-            view.column,
+            view.column(),
             &IrType::Int32,
-            view.start,
-            view.len,
             view.ancestor_mask(),
             &callback,
         )
@@ -1447,53 +1417,51 @@ mod tests {
 
     #[test]
     fn dictionary_logical_nulls_include_ancestor_key_and_value() {
-        let keys = IrColumn::new(
-            C::Int8(IrBuf::from_vec(vec![0, 0, -1, 1, 0])),
-            0,
-            5,
-            valid([true, true, false, true, true]),
-        )
-        .unwrap();
-        let values = IrColumn::new(
-            C::Int32(IrBuf::from_vec(vec![7, 99])),
+        use par1_ir::schema::DictKey;
+        use par1_ir::values::{DictKeys, Dictionary, SharedDict};
+        let values = IrColumn::from_typed(
+            &IrType::Int32,
+            IrBuf::from_vec(vec![7i32, 99]),
             0,
             2,
             valid([true, false]),
         )
         .unwrap();
-        let col = IrColumn::new(
-            C::Dictionary {
-                keys: Box::new(keys),
-                values: Arc::new(values),
-            },
+        let shared = SharedDict::new(values);
+        let leaf = Dictionary::try_new(
+            DictKeys::I8(IrBuf::from_vec(vec![0, 0, -1, 1, 0])),
+            shared,
             1,
             4,
-            None,
+            valid([true, false, true, true]),
         )
         .unwrap();
+        let col = IrColumn::from_dict(leaf);
+        let dict_ty = IrType::Dict {
+            key: DictKey::I8,
+            value: Box::new(IrType::Int32),
+            ordered: false,
+        };
         let ancestor = bits([false, true, true, true]);
-        let nulls =
-            eval_predicate(&col, 0, 4, Some(ancestor.mask()), &TypedPred::IsNull, false).unwrap();
+        let nulls = eval_predicate(&col, Some(ancestor.mask()), &TypedPred::IsNull, false).unwrap();
         assert_eq!(actual(&nulls), [true, true, true, false]);
         let eq = TypedPred::Int32(OrdPred::Eq(7));
-        let pass = eval_predicate(&col, 0, 4, Some(ancestor.mask()), &eq, false).unwrap();
+        let pass = eval_predicate(&col, Some(ancestor.mask()), &eq, false).unwrap();
         assert_eq!(actual(&pass), [false, false, false, true]);
-        let dtype = IrType::Dictionary(Box::new(IrType::Int8), Box::new(IrType::Int32));
-        let callback = |input: &IrColumn, dtype: &IrType| {
-            assert!(matches!(dtype, IrType::Dictionary(..)));
-            assert!(
-                matches!(input.data(), C::Dictionary { keys, .. } if keys.nulls().unwrap().null_count() == 2)
-            );
+        let callback = |input: &IrColumn, data_type: &IrType| {
+            assert!(matches!(data_type, IrType::Dict { .. }));
+            assert_eq!(input.mask().unwrap().null_count(), 2);
             Ok(constant(input.len(), true))
         };
-        let pass = run_column_filter(&col, &dtype, 0, 4, Some(ancestor.mask()), &callback).unwrap();
+        let pass = run_column_filter(&col, &dict_ty, Some(ancestor.mask()), &callback).unwrap();
         assert_eq!(actual(&pass), [false, false, false, true]);
     }
 
     #[test]
     fn float16_comparison_keeps_both_zeroes_and_excludes_nan_from_range() {
-        let col = IrColumn::new(
-            C::UInt16(IrBuf::from_vec(vec![0, 0x8000, 0x7e00, 1, 0x8001])),
+        let col = IrColumn::from_typed(
+            &IrType::Float16,
+            IrBuf::from_vec(vec![0u16, 0x8000, 0x7e00, 1, 0x8001]),
             0,
             5,
             None,
@@ -1501,7 +1469,7 @@ mod tests {
         .unwrap();
         let eq = TypedPred::Float16(FloatPred::Eq(F16::ZERO));
         assert_eq!(
-            actual(&eval_predicate(&col, 0, 5, None, &eq, false).unwrap()),
+            actual(&eval_predicate(&col, None, &eq, false).unwrap()),
             [true, true, false, false, false]
         );
         let range = TypedPred::Float16(FloatPred::Range {
@@ -1509,7 +1477,7 @@ mod tests {
             upper: None,
         });
         assert_eq!(
-            actual(&eval_predicate(&col, 0, 5, None, &range, false).unwrap()),
+            actual(&eval_predicate(&col, None, &range, false).unwrap()),
             [true, true, false, true, true]
         );
     }
@@ -1518,9 +1486,9 @@ mod tests {
     fn callback_masks_check_length_and_override_logical_nulls() {
         struct Select;
         impl ColumnFilter for Select {
-            fn filter(&self, values: &IrColumn, dtype: &IrType) -> Result<Bitmap> {
-                assert_eq!(*dtype, IrType::Date64);
-                assert_eq!(values.nulls().unwrap().null_count(), 1);
+            fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<Bitmap> {
+                assert_eq!(*data_type, IrType::Date64);
+                assert_eq!(values.mask().unwrap().null_count(), 1);
                 bits([true, false, false, true])
                     .slice(1, 2)
                     .map_err(Into::into)
@@ -1529,20 +1497,21 @@ mod tests {
                 true
             }
         }
-        let col = IrColumn::new(
-            C::Int64(IrBuf::from_vec(vec![0, 0])),
+        let col = IrColumn::from_typed(
+            &IrType::Date64,
+            IrBuf::from_vec(vec![0i64, 0]),
             0,
             2,
             valid([true, false]),
         )
         .unwrap();
         assert_eq!(
-            actual(&run_column_filter(&col, &IrType::Date64, 0, 2, None, &Select).unwrap()),
+            actual(&run_column_filter(&col, &IrType::Date64, None, &Select).unwrap()),
             [false, true]
         );
         let short = |_: &IrColumn, _: &IrType| Ok(constant(1, true));
-        assert!(run_column_filter(&col, &IrType::Date64, 0, 2, None, &short).is_err());
-        let batch = IrBatch::new(Arc::new(IrSchema::new(vec![])), vec![], 2).unwrap();
+        assert!(run_column_filter(&col, &IrType::Date64, None, &short).is_err());
+        let batch = IrBatch::try_new(Arc::new(IrSchema::new(vec![])), vec![], 2).unwrap();
         let short = |_: &IrBatch| Ok(constant(1, true));
         assert!(run_batch_filter(&batch, &short).is_err());
     }

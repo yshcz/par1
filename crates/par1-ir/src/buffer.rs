@@ -1,18 +1,16 @@
 //! Immutable contiguous buffers that defer reference counting until shared.
 //!
-//! [`RawBuf`] stores plain `Vec<T>` allocations inline alongside a
-//! [`OnceLock`] holding the lazily promoted [`Arc`]. No control block is
-//! allocated and no atomic instructions execute until a buffer is cloned,
-//! sliced, or queried for an [`AllocId`]. All promoted `Vec<T>` allocations
-//! share a single non-generic `OwnedBytes` owner, so moving between [`RawBuf`]
-//! and transparent [`IrBuf<T>`] requires neither copying nor promotion.
+//! A [`RawBuf`] created from a `Vec<T>` initially owns that memory directly,
+//! without allocating a reference count. It only moves ownership into a shared
+//! [`Arc`] (via [`OnceLock`]) if the buffer is cloned, sliced, or asked for an
+//! [`AllocId`]. Converting between [`RawBuf`] and typed [`IrBuf<T>`] neither
+//! copies bytes nor triggers sharing.
 //!
-//! External allocations such as `arrow_buffer::Buffer` or `bytes::Bytes` enter
-//! through the unsafe [`BufOwner`] trait (with single-allocation wrapping via
-//! [`RawBuf::from_typed_owner_range`]). Uniquely owned heap allocations can be
-//! recovered either as a `Vec<T>` via [`RawBuf::try_into_vec`] or as an empty
-//! untyped [`MutRawBuf`] via [`RawBuf::try_into_spare`] for reuse through
-//! [`BufPool`].
+//! To wrap memory owned elsewhere (such as `arrow_buffer::Buffer` or
+//! `bytes::Bytes`) without copying, implement the unsafe [`BufOwner`] trait.
+//! If a `Vec`-backed buffer has a single owner, you can reclaim its memory
+//! either as a `Vec<T>` with [`RawBuf::try_into_vec`] or as an empty
+//! [`MutRawBuf`] with [`RawBuf::try_into_spare`] for reuse in a [`BufPool`].
 
 use std::alloc::{self, Layout};
 use std::fmt;
@@ -27,7 +25,6 @@ use bytes::Bytes;
 
 use crate::column::Scalar;
 use crate::error::{IrError, Result};
-use crate::offset::Offset;
 
 const MAX_INLINE_ALIGN: usize = 16;
 
@@ -810,13 +807,6 @@ impl MutRawBuf {
         })
     }
 
-    /// Capacity of the reclaimed allocation in bytes.
-    #[inline]
-    #[must_use]
-    pub const fn byte_capacity(&self) -> usize {
-        self.byte_cap
-    }
-
     /// Allocation alignment in bytes.
     #[inline]
     #[must_use]
@@ -845,22 +835,6 @@ impl MutRawBuf {
         // SAFETY: `ptr` is uniquely owned and allocated with alignment
         // `align_of::<T>()` and size `cap * size_of::<T>()`; length is 0.
         Ok(unsafe { Vec::from_raw_parts(ptr, 0, cap) })
-    }
-
-    /// Converts this empty allocation back into an unshared [`RawBuf`] without
-    /// allocating or touching atomics.
-    #[inline]
-    #[must_use]
-    pub fn freeze_empty(self) -> RawBuf {
-        let raw = RawBuf {
-            ptr: self.ptr,
-            byte_len: 0,
-            byte_cap: self.byte_cap,
-            align_log2: self.align_log2,
-            shared: OnceLock::new(),
-        };
-        mem::forget(self);
-        raw
     }
 }
 
@@ -966,13 +940,6 @@ impl BufPool {
         }
     }
 
-    /// Leases a cleared offset vector from `slot` seeded with a leading zero.
-    pub fn take_offset_vec<O: Offset + Scalar>(&mut self, slot: usize) -> Vec<O> {
-        let mut vec = self.take_vec::<O>(slot);
-        vec.push(O::ZERO);
-        vec
-    }
-
     /// Drops every cached spare allocation.
     pub fn clear(&mut self) {
         self.slots.clear();
@@ -984,6 +951,21 @@ impl Default for BufPool {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Number of deterministic [`BufPool`] slots reserved per top-level column
+/// (`0`: primary values, offsets, or views; `1`: byte payload buffer;
+/// `2`: validity bitmap, including dictionary validity; `3`: first uniquely
+/// owned variadic byte-view slab). Dictionary key buffers are not recycled.
+pub const POOL_SLOTS_PER_COLUMN: usize = 4;
+
+/// Returns the deterministic [`BufPool`] slot index for top-level `column` and
+/// buffer `role` (`0..POOL_SLOTS_PER_COLUMN`).
+#[inline]
+#[must_use]
+pub const fn column_pool_slot(column: usize, role: usize) -> usize {
+    debug_assert!(role < POOL_SLOTS_PER_COLUMN);
+    column * POOL_SLOTS_PER_COLUMN + role
 }
 
 /// Immutable contiguous scalar values in native byte order.
@@ -1035,7 +1017,7 @@ impl<T: Scalar> IrBuf<T> {
         self.0
     }
 
-    /// Borrows the contiguous slice of validated elements.
+    /// Borrows the contiguous slice of elements.
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[T] {
@@ -1089,13 +1071,6 @@ impl<T: Scalar> IrBuf<T> {
     #[must_use]
     pub fn allocation_size(&self) -> usize {
         self.0.allocation_size()
-    }
-
-    /// Shares the raw bytes of this buffer as an `IrBuf<u8>` without copying.
-    #[inline]
-    #[must_use]
-    pub fn as_byte_buf(&self) -> IrBuf<u8> {
-        IrBuf(self.0.clone(), PhantomData)
     }
 
     /// Consumes this buffer as an `IrBuf<u8>` without copying or promoting.
@@ -1516,9 +1491,6 @@ mod tests {
         assert_eq!(reused.capacity(), 16);
         assert!(reused.is_empty());
 
-        let offsets: Vec<i32> = pool.take_offset_vec(0);
-        assert_eq!(offsets, [0]);
-
         let oversized = RawBuf::from_vec(vec![0_u8; 512]);
         assert!(!pool.try_recycle(0, oversized));
 
@@ -1528,13 +1500,6 @@ mod tests {
                 .try_into_spare()
                 .is_err()
         );
-
-        let frozen = MutRawBuf::from_vec(Vec::<i32>::with_capacity(8))
-            .unwrap()
-            .freeze_empty();
-        assert!(frozen.is_empty());
-        assert_eq!(frozen.allocation_size(), size_of::<[i32; 8]>());
-        assert_eq!(frozen.try_into_vec::<i32>().unwrap().capacity(), 8);
     }
 
     #[test]

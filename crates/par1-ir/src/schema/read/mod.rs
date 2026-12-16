@@ -134,25 +134,119 @@ impl Drop for HintField {
 }
 
 impl From<&IrField> for HintField {
-    fn from(field: &IrField) -> Self {
-        let data_type = match field.data_type() {
-            IrType::Struct(children) => HintType::Struct(children.iter().map(Self::from).collect()),
-            IrType::List(e) => HintType::List(Box::new(Self::from(e.as_ref()))),
-            IrType::LargeList(e) => HintType::LargeList(Box::new(Self::from(e.as_ref()))),
-            IrType::ListView(e) => HintType::ListView(Box::new(Self::from(e.as_ref()))),
-            IrType::LargeListView(e) => HintType::LargeListView(Box::new(Self::from(e.as_ref()))),
-            IrType::FixedSizeList(e, n) => {
-                HintType::FixedSizeList(Box::new(Self::from(e.as_ref())), *n)
-            }
-            IrType::Map(e, sorted) => HintType::Map(Box::new(Self::from(e.as_ref())), *sorted),
-            other => HintType::Ir(other.clone()),
-        };
-        Self {
-            name: field.name().to_owned(),
-            data_type,
-            dict_is_ordered: field.dict_is_ordered(),
-            metadata: field.metadata().clone(),
+    fn from(root: &IrField) -> Self {
+        enum Wrap<'a> {
+            Struct(&'a IrField, usize),
+            List(&'a IrField),
+            LargeList(&'a IrField),
+            ListView(&'a IrField),
+            LargeListView(&'a IrField),
+            FixedSizeList(&'a IrField, i32),
+            Map(&'a IrField, bool),
+            MapEntries(&'a crate::schema::IrMap),
         }
+        enum Step<'a> {
+            Enter(&'a IrField),
+            Finish(Wrap<'a>),
+        }
+        fn make_field(src: &IrField, data_type: HintType) -> HintField {
+            HintField {
+                name: src.name().to_owned(),
+                data_type,
+                dict_is_ordered: match src.data_type() {
+                    IrType::Dict { ordered, .. } => Some(*ordered),
+                    _ => None,
+                },
+                metadata: src.metadata().clone(),
+            }
+        }
+        let mut stack = vec![Step::Enter(root)];
+        let mut out = Vec::new();
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Enter(field) => match field.data_type() {
+                    IrType::Struct(children) => {
+                        stack.push(Step::Finish(Wrap::Struct(field, children.len())));
+                        for child in children.iter().rev() {
+                            stack.push(Step::Enter(child));
+                        }
+                    }
+                    IrType::List(e) => {
+                        stack.push(Step::Finish(Wrap::List(field)));
+                        stack.push(Step::Enter(e));
+                    }
+                    IrType::LargeList(e) => {
+                        stack.push(Step::Finish(Wrap::LargeList(field)));
+                        stack.push(Step::Enter(e));
+                    }
+                    IrType::ListView(e) => {
+                        stack.push(Step::Finish(Wrap::ListView(field)));
+                        stack.push(Step::Enter(e));
+                    }
+                    IrType::LargeListView(e) => {
+                        stack.push(Step::Finish(Wrap::LargeListView(field)));
+                        stack.push(Step::Enter(e));
+                    }
+                    IrType::FixedSizeList(e, n) => {
+                        if let Ok(len) = i32::try_from(*n) {
+                            stack.push(Step::Finish(Wrap::FixedSizeList(field, len)));
+                            stack.push(Step::Enter(e));
+                        } else {
+                            out.push(make_field(field, HintType::Unsupported));
+                        }
+                    }
+                    IrType::Map(map) => {
+                        stack.push(Step::Finish(Wrap::Map(field, map.sorted)));
+                        stack.push(Step::Finish(Wrap::MapEntries(map)));
+                        stack.push(Step::Enter(&map.value));
+                        stack.push(Step::Enter(&map.key));
+                    }
+                    other => out.push(make_field(field, HintType::Ir(other.clone()))),
+                },
+                Step::Finish(wrap) => {
+                    let built = match wrap {
+                        Wrap::Struct(field, n) => {
+                            let children = out.split_off(out.len() - n);
+                            make_field(field, HintType::Struct(children))
+                        }
+                        Wrap::List(field) => {
+                            make_field(field, HintType::List(Box::new(out.pop().expect("child"))))
+                        }
+                        Wrap::LargeList(field) => make_field(
+                            field,
+                            HintType::LargeList(Box::new(out.pop().expect("child"))),
+                        ),
+                        Wrap::ListView(field) => make_field(
+                            field,
+                            HintType::ListView(Box::new(out.pop().expect("child"))),
+                        ),
+                        Wrap::LargeListView(field) => make_field(
+                            field,
+                            HintType::LargeListView(Box::new(out.pop().expect("child"))),
+                        ),
+                        Wrap::FixedSizeList(field, len) => make_field(
+                            field,
+                            HintType::FixedSizeList(Box::new(out.pop().expect("child")), len),
+                        ),
+                        Wrap::Map(field, sorted) => make_field(
+                            field,
+                            HintType::Map(Box::new(out.pop().expect("map entries")), sorted),
+                        ),
+                        Wrap::MapEntries(map) => {
+                            let children = out.split_off(out.len() - 2);
+                            HintField {
+                                name: map.entries_name.to_string(),
+                                data_type: HintType::Struct(children),
+                                dict_is_ordered: None,
+                                metadata: map.entries_meta.clone(),
+                            }
+                        }
+                    };
+                    out.push(built);
+                }
+            }
+        }
+        out.pop().expect("root hint field")
     }
 }
 

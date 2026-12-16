@@ -1,34 +1,39 @@
 use arrow_array::types::Int8Type;
 use arrow_array::{DictionaryArray, Int32Array, ListArray, StructArray};
 use arrow_buffer::NullBuffer;
-use par1_ir::column::{IrData as C, Offsets};
-use par1_ir::schema::{IrField, IrType as I};
+use par1_ir::buffer::RawBuf;
+use par1_ir::offset::Offsets;
+use par1_ir::schema::{DictKey, IrField, IrMap, IrType as I};
+use par1_ir::values::{DictKeys, Dictionary, SharedDict, Utf8Views};
 
 use super::*;
 use crate::schema::depth::MAX_TYPE_DEPTH;
 
 fn dictionary_type() -> I {
-    I::Dictionary(Box::new(I::Int8), Box::new(I::Int32))
+    I::Dict {
+        key: DictKey::I8,
+        value: Box::new(I::Int32),
+        ordered: false,
+    }
 }
 
-fn dictionary(values: Arc<IrColumn>) -> IrColumn {
-    let keys = IrColumn::new(C::Int8(IrBuf::from_vec(vec![0, 1])), 0, 2, None).unwrap();
-    IrColumn::new(
-        C::Dictionary {
-            keys: Box::new(keys),
-            values,
-        },
+fn dictionary(values: SharedDict) -> IrColumn {
+    let leaf = Dictionary::try_new(
+        DictKeys::I8(IrBuf::from_vec(vec![0, 1])),
+        values,
         0,
         2,
         None,
     )
-    .unwrap()
+    .unwrap();
+    IrColumn::from_dict(leaf)
 }
 
-fn values(start: i32) -> Arc<IrColumn> {
-    Arc::new(
-        IrColumn::new(
-            C::Int32(IrBuf::from_vec(vec![start, start + 1])),
+fn values(start: i32) -> SharedDict {
+    SharedDict::new(
+        IrColumn::from_typed(
+            &I::Int32,
+            IrBuf::from_vec(vec![start, start + 1]),
             0,
             2,
             None,
@@ -58,36 +63,33 @@ fn nested_values(array: &dyn Array) -> &ArrayRef {
 #[test]
 fn flat_and_nested_dictionaries_keep_identity_until_replaced() {
     let dictionary_field = IrField::new("dict", dictionary_type(), false);
-    let list_item = IrField::new("item", I::Struct(vec![dictionary_field.clone()]), false);
+    let list_item = IrField::new(
+        "item",
+        I::Struct(vec![dictionary_field.clone()].into_boxed_slice()),
+        false,
+    );
     let schema = Arc::new(IrSchema::new(vec![
         dictionary_field,
         IrField::new("list", I::List(Box::new(list_item)), false),
     ]));
     let batch = |flat, nested| {
-        let child = IrColumn::new(C::Struct(vec![dictionary(nested)]), 0, 2, None).unwrap();
-        let list = IrColumn::new(
-            C::List {
-                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 1, 2])),
-                sizes: None,
-                child: Box::new(child),
-            },
-            0,
-            2,
+        let child = IrColumn::from_struct(vec![dictionary(nested)], 0, 2, None).unwrap();
+        let list = IrColumn::from_list(
+            Offsets::try_new(IrBuf::from_vec(vec![0i32, 1, 2]), 0, 2).unwrap(),
+            child,
             None,
         )
         .unwrap();
-        IrBatch::new(Arc::clone(&schema), vec![dictionary(flat), list], 2).unwrap()
+        IrBatch::try_new(Arc::clone(&schema), vec![dictionary(flat), list], 2).unwrap()
     };
     let mut converter = ArrowBatchConverter::try_new(Arc::clone(&schema)).unwrap();
     let flat = values(10);
+    let flat_id = flat.id();
     let nested = values(20);
-    let old_flat = Arc::downgrade(&flat);
     let first = converter
-        .convert(batch(Arc::clone(&flat), Arc::clone(&nested)))
+        .convert(batch(flat.clone(), nested.clone()))
         .unwrap();
-    // SAFETY: these batches have matching schemas, non-null values, valid
-    // monotonic list offsets, and dictionary keys within their dictionaries.
-    let second = unsafe { converter.convert_trusted(batch(flat, Arc::clone(&nested))) }.unwrap();
+    let second = converter.convert(batch(flat, nested.clone())).unwrap();
     assert!(Arc::ptr_eq(first.schema_ref(), second.schema_ref()));
     assert!(Arc::ptr_eq(first.schema_ref(), converter.schema()));
     assert!(Arc::ptr_eq(
@@ -99,11 +101,9 @@ fn flat_and_nested_dictionaries_keep_identity_until_replaced() {
         nested_values(second.column(1).as_ref())
     ));
 
-    // Neither output batch retains the native Arc, but the cache must pin it
-    // until replacement so a fresh dictionary can't reuse that identity.
-    assert!(old_flat.upgrade().is_some());
-    let third = converter.convert(batch(values(30), nested)).unwrap();
-    assert!(old_flat.upgrade().is_none());
+    let fresh = values(30);
+    assert_ne!(fresh.id(), flat_id);
+    let third = converter.convert(batch(fresh, nested)).unwrap();
     let new_flat = arrow_values(third.column(0).as_ref());
     assert!(!Arc::ptr_eq(
         arrow_values(first.column(0).as_ref()),
@@ -129,15 +129,13 @@ fn an_outer_dictionary_hit_skips_its_descendant_slots() {
     let mut cache = DictionaryCache::default();
     let scalar = values(1);
     let sibling = values(3);
-    let outer = Arc::new(dictionary(Arc::clone(&scalar)));
+    let outer = SharedDict::new(dictionary(scalar.clone()));
     let ty = crate::convert::type_to_arrow(&dictionary_type()).unwrap();
-    let mut pass = |outer: &Arc<IrColumn>| {
+    let mut pass = |outer: &SharedDict| {
         cache.begin();
-        let nested = cache
-            .values::<false>(Arc::clone(outer), &ty, MAX_TYPE_DEPTH)
-            .unwrap();
+        let nested = cache.values(outer, &ty, MAX_TYPE_DEPTH).unwrap();
         let later = cache
-            .values::<false>(Arc::clone(&sibling), &DataType::Int32, MAX_TYPE_DEPTH)
+            .values(&sibling, &DataType::Int32, MAX_TYPE_DEPTH)
             .unwrap();
         (nested, later)
     };
@@ -146,7 +144,7 @@ fn an_outer_dictionary_hit_skips_its_descendant_slots() {
     assert!(Arc::ptr_eq(&first, &hit));
     assert!(Arc::ptr_eq(&later, &later_hit));
 
-    let replacement = Arc::new(dictionary(scalar));
+    let replacement = SharedDict::new(dictionary(scalar));
     let (changed, later_hit) = pass(&replacement);
     assert!(!Arc::ptr_eq(&first, &changed));
     assert!(Arc::ptr_eq(
@@ -160,7 +158,7 @@ fn an_outer_dictionary_hit_skips_its_descendant_slots() {
 fn bitmap_round_trip_shares_storage_and_sliced_bit_offset() {
     let values = vec![0b1011_0101, 0b0101_0110];
     let address = values.as_ptr();
-    let bitmap = Bitmap::new(IrBuf::from_vec(values), 5, 8).unwrap();
+    let bitmap = Bitmap::try_new(IrBuf::from_vec(values), 5, 8).unwrap();
     let array = bitmap_to_boolean_array(bitmap);
     assert_eq!(array.values().inner().as_ptr(), address);
     let sliced = array.slice(2, 4);
@@ -189,16 +187,19 @@ fn nullable_mask_intersects_independently_sliced_windows() {
 fn empty_projection_keeps_row_count_and_rejects_a_different_schema() {
     let schema = Arc::new(IrSchema::new(vec![]));
     let mut converter = ArrowBatchConverter::try_new(Arc::clone(&schema)).unwrap();
-    let batch = IrBatch::new(schema, vec![], 7).unwrap();
+    let batch = IrBatch::try_new(schema, vec![], 7).unwrap();
     let output = converter.convert(batch).unwrap();
     assert_eq!(output.num_columns(), 0);
     assert_eq!(output.num_rows(), 7);
     assert!(Arc::ptr_eq(output.schema_ref(), converter.schema()));
 
-    let other = IrSchema::new_with_metadata(vec![], [("source".into(), "other".into())]);
+    let other = Arc::new(IrSchema::new_with_metadata(
+        vec![],
+        [("source".into(), "other".into())],
+    ));
     assert!(
         converter
-            .convert(IrBatch::new(Arc::new(other), vec![], 7).unwrap())
+            .convert(IrBatch::try_new(other, vec![], 7).unwrap())
             .is_err()
     );
 }
@@ -211,7 +212,6 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     use par1_ir::schema::TimeUnit as IrTimeUnit;
     use par1_kernel::plain::decode_bytes::view_of;
 
-    // Backing page with a weak ref so we verify cache eviction releases it.
     let backing = Arc::new(b"0123456789abcdef_ghijklmnopqrstuv_wxyz0123456789".to_vec());
     let backing_weak = Arc::downgrade(&backing);
     struct ArcVec(Arc<Vec<u8>>);
@@ -221,44 +221,40 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
         }
     }
     let page1 = Bytes::from_owner(ArcVec(backing));
-    let page1_sb = IrBuf::from(page1.clone());
+    let page1_sb = IrBuf::from(page1.clone()).into_raw();
 
+    let ts_utc_ty = I::Timestamp(IrTimeUnit::Microsecond, Some(Arc::from("UTC")));
+    let ts_naive_ty = I::Timestamp(IrTimeUnit::Millisecond, None);
+    let dec128_ty = I::Decimal128(18, 4);
     let schema = Arc::new(IrSchema::new(vec![
         IrField::new("s", I::Utf8View, false),
         IrField::new("b", I::UInt8, false),
-        IrField::new(
-            "ts_utc",
-            I::Timestamp(IrTimeUnit::Microsecond, Some(Arc::from("UTC"))),
-            false,
-        ),
-        IrField::new(
-            "ts_naive",
-            I::Timestamp(IrTimeUnit::Millisecond, None),
-            false,
-        ),
-        IrField::new("dec128", I::Decimal128(18, 4), false),
+        IrField::new("ts_utc", ts_utc_ty.clone(), false),
+        IrField::new("ts_naive", ts_naive_ty.clone(), false),
+        IrField::new("dec128", dec128_ty.clone(), false),
     ]));
     let mut converter = ArrowBatchConverter::try_new(Arc::clone(&schema)).unwrap();
 
-    // Batch 1: view pointing into full `page1` and UInt8 slicing `page1[0..16]`.
-    let make_batch = |view_sb: IrBuf<u8>, u8_sb: IrBuf<u8>, s_slice: &[u8], off: u32| {
+    let make_batch = |view_sb: RawBuf, u8_sb: RawBuf, s_slice: &[u8], off: u32| {
         let view = view_of(s_slice, 0, off);
-        let col_s = IrColumn::new(
-            C::View {
-                views: IrBuf::from_vec(vec![view]),
-                buffers: vec![view_sb],
-            },
+        let leaf = Utf8Views::try_new(
+            IrBuf::from_vec(vec![view]),
+            vec![view_sb].into_boxed_slice(),
             0,
             1,
-            None,
         )
         .unwrap();
-        let col_b = IrColumn::new(C::UInt8(u8_sb), 0, 1, None).unwrap();
-        let col_ts_utc = IrColumn::new(C::Int64(IrBuf::from_vec(vec![1_000])), 0, 1, None).unwrap();
+        let col_s = IrColumn::from_utf8_view(leaf, None).unwrap();
+        let col_b = IrColumn::from_fixed(&I::UInt8, u8_sb, 0, 1, None).unwrap();
+        let col_ts_utc =
+            IrColumn::from_typed(&ts_utc_ty, IrBuf::from_vec(vec![1_000i64]), 0, 1, None).unwrap();
         let col_ts_naive =
-            IrColumn::new(C::Int64(IrBuf::from_vec(vec![2_000])), 0, 1, None).unwrap();
-        let col_dec = IrColumn::new(C::Int128(IrBuf::from_vec(vec![123_456])), 0, 1, None).unwrap();
-        IrBatch::new(
+            IrColumn::from_typed(&ts_naive_ty, IrBuf::from_vec(vec![2_000i64]), 0, 1, None)
+                .unwrap();
+        let col_dec =
+            IrColumn::from_typed(&dec128_ty, IrBuf::from_vec(vec![123_456i128]), 0, 1, None)
+                .unwrap();
+        IrBatch::try_new(
             Arc::clone(&schema),
             vec![col_s, col_b, col_ts_utc, col_ts_naive, col_dec],
             1,
@@ -267,21 +263,19 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     };
 
     let b1 = make_batch(
-        IrBuf::from(page1.clone()),
+        IrBuf::from(page1.clone()).into_raw(),
         page1_sb.slice(0..16),
         &page1[0..16],
         0,
     );
     let r1 = converter.convert(b1).unwrap();
-    // Batch 2: fresh `IrBuf<u8>` over the same `page1` AND disjoint slice `page1[16..32]`.
     let b2 = make_batch(
-        IrBuf::from(page1.clone()),
+        IrBuf::from(page1.clone()).into_raw(),
         page1_sb.slice(16..32),
         &page1[17..33],
         17,
     );
-    // SAFETY: valid test batch matching `schema`.
-    let r2 = unsafe { converter.convert_trusted(b2) }.unwrap();
+    let r2 = converter.convert(b2).unwrap();
 
     let sv1 = r1
         .column(0)
@@ -295,7 +289,6 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
         .unwrap();
     assert_eq!(sv1.value(0), "0123456789abcdef");
     assert_eq!(sv2.value(0), "ghijklmnopqrstuv");
-    // Same underlying `arrow_buffer::Buffer` allocation (ptr_eq on `data_buffers()[0]`).
     assert!(
         sv1.data_buffers()[0].ptr_eq(&sv2.data_buffers()[0]),
         "consecutive batches on the same page must reuse cached arrow Buffer"
@@ -305,13 +298,11 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     let u2 = r2.column(1).as_any().downcast_ref::<UInt8Array>().unwrap();
     assert_eq!(u1.value(0), b'0');
     assert_eq!(u2.value(0), b'_');
-    // Both disjoint slices `[0..16]` and `[16..32]` share the same cached owner allocation.
     assert_eq!(
         u2.values().inner().as_ptr() as usize - u1.values().inner().as_ptr() as usize,
         16
     );
 
-    // Parameterized DataTypes preserved exactly.
     assert_eq!(
         r2.column(2).data_type(),
         &DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
@@ -322,18 +313,16 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     );
     assert_eq!(r2.column(4).data_type(), &DataType::Decimal128(18, 4));
 
-    // Drop local page1 handles + r1/r2; cache still pins page1 until next page arrives.
     drop(page1);
     drop(page1_sb);
     drop(r1);
     drop(r2);
     assert!(backing_weak.upgrade().is_some());
 
-    // Transition to a new page2: cache must drop page1 immediately.
     let page2 = Bytes::from_static(b"NEW_PAGE_PAYLOAD_LONG_ENOUGH_FOR_VIEW");
     let b3 = make_batch(
-        IrBuf::from(page2.clone()),
-        IrBuf::from(page2.clone()),
+        IrBuf::from(page2.clone()).into_raw(),
+        IrBuf::from(page2.clone()).into_raw(),
         &page2[0..16],
         0,
     );
@@ -343,14 +332,10 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
         "transitioning to a new page must release previous cached page"
     );
 
-    // Negative FixedSizeBinary width and mismatched primitive storage must still
-    // reject cleanly via ArrowColumnConverter.
     let mut bad_fsb = ArrowColumnConverter::new(DataType::FixedSizeBinary(-1));
-    let fsb_col = IrColumn::new(
-        C::FixedSizeBinary {
-            width: 4,
-            values: IrBuf::from_vec(vec![0u8; 4]),
-        },
+    let fsb_col = IrColumn::from_fixed(
+        &I::FixedSizeBinary(4),
+        RawBuf::from_vec(vec![0u8; 4]),
         0,
         1,
         None,
@@ -359,7 +344,8 @@ fn shared_buf_cache_reuses_page_buffer_across_slices_and_releases_on_transition(
     assert!(bad_fsb.convert(fsb_col).is_err());
 
     let mut dec_conv = ArrowColumnConverter::new(DataType::Decimal128(18, 4));
-    let wrong_col = IrColumn::new(C::Int32(IrBuf::from_vec(vec![1])), 0, 1, None).unwrap();
+    let wrong_col =
+        IrColumn::from_typed(&I::Int32, IrBuf::from_vec(vec![1i32]), 0, 1, None).unwrap();
     assert!(dec_conv.convert(wrong_col).is_err());
 }
 
@@ -386,102 +372,74 @@ fn nested_column_plan_reuses_per_leaf_shared_buf_cache_across_batches() {
     let (page_p, weak_p) = make_tracked(b"prim_page_payload_0123456789abcdef".to_vec());
     let (page_f, weak_f) = make_tracked(b"fsl_long_enough_0_fsl_long_enough_1".to_vec());
 
-    let map_entries = IrField::new(
+    let map = IrMap::new(
         "entries",
-        I::Struct(vec![
-            IrField::new("key", I::Utf8View, false),
-            IrField::new("value", I::Utf8View, true),
-        ]),
+        IrField::new("key", I::Utf8View, false),
+        IrField::new("value", I::Utf8View, true),
         false,
     );
+    let lst_item = IrField::new("item", I::UInt8, false);
+    let fsl_item = IrField::new("item", I::Utf8View, true);
+    let struct_fields = vec![
+        IrField::new("m", I::Map(Box::new(map.clone())), true),
+        IrField::new("lst", I::List(Box::new(lst_item.clone())), true),
+    ];
     let schema = Arc::new(IrSchema::new(vec![
         IrField::new(
             "nested_struct",
-            I::Struct(vec![
-                IrField::new("m", I::Map(Box::new(map_entries), false), true),
-                IrField::new(
-                    "lst",
-                    I::List(Box::new(IrField::new("item", I::UInt8, false))),
-                    true,
-                ),
-            ]),
+            I::Struct(struct_fields.into_boxed_slice()),
             true,
         ),
-        IrField::new(
-            "fsl",
-            I::FixedSizeList(Box::new(IrField::new("item", I::Utf8View, true)), 1),
-            true,
-        ),
+        IrField::new("fsl", I::FixedSizeList(Box::new(fsl_item), 1), true),
     ]));
     let mut converter = ArrowBatchConverter::try_new(Arc::clone(&schema)).unwrap();
 
     let make_view_col = |bytes: &Bytes, start: usize, len: usize| {
         let view = view_of(&bytes[start..start + len], 0, start as u32);
-        IrColumn::new(
-            C::View {
-                views: IrBuf::from_vec(vec![view]),
-                buffers: vec![IrBuf::from(bytes.clone())],
-            },
+        let leaf = Utf8Views::try_new(
+            IrBuf::from_vec(vec![view]),
+            vec![IrBuf::from(bytes.clone()).into_raw()].into_boxed_slice(),
             0,
             1,
-            None,
         )
-        .unwrap()
+        .unwrap();
+        IrColumn::from_utf8_view(leaf, None).unwrap()
     };
 
     let make_batch = |pk: &Bytes, pv: &Bytes, pp: &Bytes, pf: &Bytes, off: usize| {
         let keys = make_view_col(pk, off, 17);
         let vals = make_view_col(pv, off, 17);
-        let entries = IrColumn::new(C::Struct(vec![keys, vals]), 0, 1, None).unwrap();
-        let map = IrColumn::new(
-            C::List {
-                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 1])),
-                sizes: None,
-                child: Box::new(entries),
-            },
-            0,
-            1,
+        let entries = IrColumn::from_struct(vec![keys, vals], 0, 1, None).unwrap();
+        let map_col = IrColumn::from_list(
+            Offsets::try_new(IrBuf::from_vec(vec![0i32, 1]), 0, 1).unwrap(),
+            entries,
             None,
         )
         .unwrap();
-        let prim_child = IrColumn::new(
-            C::UInt8(IrBuf::from(pp.clone()).slice(off..off + 2)),
+        let prim_child = IrColumn::from_fixed(
+            &I::UInt8,
+            IrBuf::from(pp.clone()).into_raw().slice(off..off + 2),
             0,
             2,
             None,
         )
         .unwrap();
-        let lst = IrColumn::new(
-            C::List {
-                offsets: Offsets::I32(IrBuf::from_vec(vec![0, 2])),
-                sizes: None,
-                child: Box::new(prim_child),
-            },
-            0,
-            1,
+        let lst = IrColumn::from_list(
+            Offsets::try_new(IrBuf::from_vec(vec![0i32, 2]), 0, 1).unwrap(),
+            prim_child,
             None,
         )
         .unwrap();
-        let st = IrColumn::new(C::Struct(vec![map, lst]), 0, 1, None).unwrap();
+        let st = IrColumn::from_struct(vec![map_col, lst], 0, 1, None).unwrap();
         let fsl_child = make_view_col(pf, off, 17);
-        let fsl = IrColumn::new(
-            C::FixedSizeList {
-                size: 1,
-                child: Box::new(fsl_child),
-            },
-            0,
-            1,
-            None,
-        )
-        .unwrap();
-        IrBatch::new(Arc::clone(&schema), vec![st, fsl], 1).unwrap()
+        let fsl = IrColumn::from_fixed_list(1, fsl_child, 0, 1, None).unwrap();
+        IrBatch::try_new(Arc::clone(&schema), vec![st, fsl], 1).unwrap()
     };
 
     let b1 = make_batch(&page_k, &page_v, &page_p, &page_f, 0);
     let r1 = converter.convert(b1).unwrap();
     let b2 = make_batch(&page_k, &page_v, &page_p, &page_f, 18);
-    // SAFETY: valid test batch matching `schema`.
-    let r2 = unsafe { converter.convert_trusted(b2) }.unwrap();
+    let r2 = converter.convert(b2).unwrap();
 
     let extract = |batch: &RecordBatch| {
         let st = batch

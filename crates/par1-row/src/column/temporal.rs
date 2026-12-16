@@ -37,6 +37,7 @@ mod sealed {
 
     pub trait SubSecUnit {
         const SCALE: i128;
+        const UNIT: par1_ir::schema::TimeUnit;
         const NAME: &'static str;
     }
 
@@ -79,21 +80,24 @@ pub struct Nanos;
 
 impl SubSecUnit for Millis {
     const SCALE: i128 = 1_000_000;
+    const UNIT: TimeUnit = TimeUnit::Millisecond;
     const NAME: &'static str = "milliseconds";
 }
 
 impl SubSecUnit for Micros {
     const SCALE: i128 = 1_000;
+    const UNIT: TimeUnit = TimeUnit::Microsecond;
     const NAME: &'static str = "microseconds";
 }
 
 impl SubSecUnit for Nanos {
     const SCALE: i128 = 1;
+    const UNIT: TimeUnit = TimeUnit::Nanosecond;
     const NAME: &'static str = "nanoseconds";
 }
 
 fn unwrap_dict(mut ty: &IrType) -> &IrType {
-    while let IrType::Dictionary(_, value) = ty {
+    while let IrType::Dict { value, .. } = ty {
         ty = value;
     }
     ty

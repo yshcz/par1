@@ -8,11 +8,10 @@
 
 use std::sync::Arc;
 
+use crate::levels::Levels;
 use par1_format::errors::Result;
-use par1_ir::buffer::DictId;
 use par1_ir::buffer::{IrBuf, RawBuf};
 use par1_ir::column::Scalar;
-use par1_ir::levels::Levels;
 use par1_ir::schema::IrType;
 use par1_ir::{Mask, Validity};
 
@@ -72,9 +71,6 @@ pub enum LeafPayload {
         values_len: usize,
         /// Optional validity bitmap of the dictionary values table.
         values_validity: Option<Validity>,
-        /// Monotonic identity when sourced from a `SharedDict`; `None` for
-        /// external adapters (which match by `AllocId` and slice window).
-        dict_id: Option<DictId>,
     },
 }
 
@@ -140,7 +136,6 @@ impl LeafColumnData {
                 offset: self.offset,
                 len: self.len,
                 validity: self.validity.as_ref(),
-                dict_id: None,
                 is_null: false,
             }),
             LeafPayload::Null => {
@@ -153,7 +148,6 @@ impl LeafColumnData {
                     offset: 0,
                     len: self.len,
                     validity: self.validity.as_ref(),
-                    dict_id: None,
                     is_null: true,
                 })
             }
@@ -170,7 +164,6 @@ impl LeafColumnData {
                 values_offset,
                 values_len,
                 values_validity,
-                dict_id,
             } => Some(KeyedLeafView {
                 keys: &keys.as_slice()[self.offset..self.offset + self.len],
                 values: FlatValuesView {
@@ -178,7 +171,6 @@ impl LeafColumnData {
                     offset: *values_offset,
                     len: *values_len,
                     validity: values_validity.as_ref(),
-                    dict_id: *dict_id,
                     is_null: false,
                 },
                 nulls: self.validity(),
@@ -195,7 +187,6 @@ pub(crate) struct FlatValuesView<'a> {
     offset: usize,
     len: usize,
     validity: Option<&'a Validity>,
-    dict_id: Option<DictId>,
     is_null: bool,
 }
 
@@ -230,12 +221,6 @@ impl<'a> FlatValuesView<'a> {
         self.validity.map(Validity::mask)
     }
 
-    #[inline]
-    pub(crate) const fn dict_id(&self) -> Option<DictId> {
-        self.dict_id
-    }
-
-    #[inline]
     pub(crate) fn as_bool_raw(&self) -> Result<&'a RawBuf> {
         match self.values {
             FlatLeafValues::Bool(raw) => Ok(raw),

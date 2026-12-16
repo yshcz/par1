@@ -38,6 +38,7 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::PhysicalType;
 use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrColumn};
 use par1_kernel::levels::LevelDecoder;
@@ -198,6 +199,10 @@ pub(crate) trait FlatLeafDecode: Send {
     fn push_sparse_pages(&mut self, pages: Vec<SparsePage>);
     /// Records pages omitted before reaching this reader.
     fn record_pages_skipped(&mut self, count: u64);
+    /// Leases reusable allocations for the next batch starting at `base_slot`.
+    fn prepare_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
+    /// Ends pooled mode and returns untouched leased allocations starting at `base_slot`.
+    fn release_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
     /// The address of the body of the data page being read, if any.
     #[cfg(test)]
     fn page_address(&self) -> Option<usize>;
@@ -909,6 +914,16 @@ impl FlatLeafDecode for FlatLeaf {
         self.read_rows(n)
     }
 
+    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        self.values.prepare_pool(pool, base_slot);
+        self.batch.prepare_pool(pool, base_slot + 2);
+    }
+
+    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        self.values.release_pool(pool, base_slot);
+        self.batch.release_pool(pool, base_slot + 2);
+    }
+
     fn read_selected(
         &mut self,
         sel: &WindowSelection,
@@ -1242,12 +1257,24 @@ impl FlatLeafDecoder {
         self.guard(|inner, _| inner.read(n))
     }
 
+    pub(crate) fn read_ir_pooled(
+        &mut self,
+        n: usize,
+        pool: &mut BufPool,
+        base_slot: usize,
+    ) -> Result<IrColumn> {
+        self.guard(|inner, _| {
+            inner.prepare_pool(pool, base_slot);
+            let res = inner.read(n);
+            inner.release_pool(pool, base_slot);
+            res
+        })
+    }
+
     #[cfg(test)]
     fn adapt(&mut self, column: IrColumn) -> Result<ArrayRef> {
         self.spent = true;
-        // SAFETY: leaf decoders validate UTF-8, offsets, view ranges and
-        // dictionary keys before finishing, and count validity as they go.
-        let array = unsafe { self.converter.convert_trusted(column) }?;
+        let array = self.converter.convert(column)?;
         self.spent = false;
         Ok(array)
     }
@@ -1265,6 +1292,21 @@ impl FlatLeafDecoder {
         self.guard(|inner, data_type| inner.read_selected(sel, data_type, compact_views))
     }
 
+    pub(crate) fn read_selected_ir_pooled(
+        &mut self,
+        sel: &WindowSelection,
+        compact_views: bool,
+        pool: &mut BufPool,
+        base_slot: usize,
+    ) -> Result<(IrColumn, usize)> {
+        self.guard(|inner, data_type| {
+            inner.prepare_pool(pool, base_slot);
+            let res = inner.read_selected(sel, data_type, compact_views);
+            inner.release_pool(pool, base_slot);
+            res
+        })
+    }
+
     /// Offloads a compiled single-column predicate onto the leaf's page stream,
     /// trying nullability, dictionary mask caching, `PLAIN` byte-array, and
     /// `PLAIN` fixed-width paths in order before returning [`FilterStep::Fallback`].
@@ -1278,7 +1320,7 @@ impl FlatLeafDecoder {
         let plain_fixed = self.plain_fixed;
         let is_null_only = matches!(ctl.pred, TypedPred::IsNull | TypedPred::IsNotNull);
 
-        self.guard(|inner, _| {
+        self.guard(|inner, _data_type| {
             if is_null_only && ctl.exclusive_filter_only {
                 let keep_nulls = matches!(ctl.pred, TypedPred::IsNull);
                 let mask = inner.filter_nulls(ctl.sel.len(), keep_nulls)?;
@@ -1418,7 +1460,7 @@ fn raw_dict_bytes(
         return None;
     }
     let value_type = match target {
-        IrType::Dictionary(_, value) => value.as_ref(),
+        IrType::Dict { value, .. } => value.as_ref(),
         other => other,
     };
     match value_type {

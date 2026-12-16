@@ -17,9 +17,9 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::PhysicalType;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrBuf, IrData};
+use par1_ir::column::IrBuf;
 use par1_ir::schema::{IrField, IrType};
-use par1_ir::{IrColumn, IrNulls};
+use par1_ir::{IrColumn, Validity};
 
 use crate::filter::ScalarValue;
 use crate::filter::compile::unwrap_dictionary_value;
@@ -40,9 +40,12 @@ fn counts_column(counts: Vec<Option<u64>>) -> Result<IrColumn> {
         set += usize::from(count.is_some());
         slots.push(count.unwrap_or_default());
     }
-    let nulls = (set != len).then(|| IrNulls::from_valid_bits(bits.finish_bitmap()));
-    Ok(IrColumn::new(
-        IrData::UInt64(IrBuf::from_vec(slots)),
+    let nulls = (set != len)
+        .then(|| Validity::from_bitmap(bits.finish_bitmap()))
+        .flatten();
+    Ok(IrColumn::from_typed(
+        &IrType::UInt64,
+        IrBuf::from_vec(slots),
         0,
         len,
         nulls,
@@ -344,8 +347,8 @@ impl<'a> StatisticsConverter<'a> {
         // Bounds that cannot be materialized, such as out-of-range narrow
         // integers and invalid UTF-8, also report NULL exactness.
         let converted = stat_column(&values, self.ir_value_type(), descr.physical_type())?;
-        let is_null_type = matches!(converted.data(), IrData::Null);
-        let validity = converted.nulls().map(par1_ir::IrNulls::mask);
+        let is_null_type = matches!(converted.data(), par1_ir::IrData::Null);
+        let validity = converted.mask();
         let flags: Vec<Option<StatValueRef<'_>>> = meta_flags
             .into_iter()
             .enumerate()

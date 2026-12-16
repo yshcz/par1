@@ -374,9 +374,25 @@ impl RowGroupDecoder {
     ) -> Result<()> {
         self.open_and_flush_column(col_idx)?;
         let want = win.sel.len();
-        let (array, consumed) = self
-            .flat_decoder_mut(col_idx)?
-            .read_selected_ir(&win.sel, compact_views)?;
+        let use_pool = self.pooled && col_idx < self.output_columns;
+        let base_slot = if use_pool {
+            par1_ir::buffer::column_pool_slot(col_idx, 0)
+        } else {
+            0
+        };
+        let Some(open) = self.stage.as_open_mut() else {
+            return Err(ParquetError::general(
+                "The row group decoder has no open columns",
+            ));
+        };
+        let Some(ColumnDecoder::Flat(decoder)) = open.columns[col_idx].decoder.as_mut() else {
+            return Err(ParquetError::general("Expected open flat column decoder"));
+        };
+        let (array, consumed) = if use_pool {
+            decoder.read_selected_ir_pooled(&win.sel, compact_views, &mut self.pool, base_slot)?
+        } else {
+            decoder.read_selected_ir(&win.sel, compact_views)?
+        };
         if consumed == 0 {
             return Err(chunk_ended(&self.columns[col_idx], self.row_group));
         }
@@ -384,8 +400,10 @@ impl RowGroupDecoder {
             self.split_open_window(win, consumed);
         }
         debug_assert_eq!(array.len(), win.sel.selected_count());
-        win.columns[col_idx] =
-            Self::selected_window_column(&self.columns[col_idx], self.dynamic, array);
+        win.columns[col_idx] = WindowColumn::Selected {
+            col: array,
+            rel_pos: None,
+        };
         Ok(())
     }
 
@@ -456,20 +474,29 @@ impl RowGroupDecoder {
             ));
         };
 
+        let pooled = self.pooled;
+        let output_columns = self.output_columns;
+        let pool = &mut self.pool;
         for &c in to_decode {
             let want = win.sel.len();
             let decoder = open.columns[c]
                 .decoder
                 .as_mut()
                 .expect("column opened above");
-            let array = decoder.read(want)?;
+            let array = match decoder {
+                ColumnDecoder::Flat(d) if pooled && c < output_columns => {
+                    let base_slot = par1_ir::buffer::column_pool_slot(c, 0);
+                    d.read_ir_pooled(want, pool, base_slot)?
+                }
+                other => other.read(want)?,
+            };
             if array.is_empty() {
                 return Err(chunk_ended(&self.columns[c], self.row_group));
             }
             if array.len() < want {
                 split_window(win, array.len(), &mut open.pending_windows);
             }
-            win.columns[c] = Self::dense_window_column(&self.columns[c], self.dynamic, array);
+            win.columns[c] = WindowColumn::Dense(array);
         }
 
         Ok(())
@@ -538,6 +565,9 @@ impl RowGroupDecoder {
                 ));
             };
 
+            let pooled = self.pooled;
+            let output_columns = self.output_columns;
+            let pool = &mut self.pool;
             for &c in &to_decode {
                 if win.sel.is_empty() {
                     break;
@@ -550,7 +580,12 @@ impl RowGroupDecoder {
                 match decoder {
                     ColumnDecoder::Flat(d) => {
                         let compact_views = !win.shared_view_columns.contains(&c);
-                        let (array, consumed) = d.read_selected_ir(&win.sel, compact_views)?;
+                        let (array, consumed) = if pooled && c < output_columns {
+                            let base_slot = par1_ir::buffer::column_pool_slot(c, 0);
+                            d.read_selected_ir_pooled(&win.sel, compact_views, pool, base_slot)?
+                        } else {
+                            d.read_selected_ir(&win.sel, compact_views)?
+                        };
                         if consumed == 0 {
                             return Err(chunk_ended(&self.columns[c], self.row_group));
                         }
@@ -558,7 +593,10 @@ impl RowGroupDecoder {
                             split_window(win, consumed, &mut open.pending_windows);
                         }
                         debug_assert_eq!(array.len(), win.sel.selected_count());
-                        win.columns[c] = WindowColumn::Selected(array);
+                        win.columns[c] = WindowColumn::Selected {
+                            col: array,
+                            rel_pos: None,
+                        };
                     }
                     ColumnDecoder::Nested(d) => {
                         let compact_views = !win.shared_view_columns.contains(&c);
@@ -570,7 +608,10 @@ impl RowGroupDecoder {
                             split_window(win, consumed, &mut open.pending_windows);
                         }
                         debug_assert_eq!(array.len(), win.sel.selected_count());
-                        win.columns[c] = WindowColumn::Selected(array);
+                        win.columns[c] = WindowColumn::Selected {
+                            col: array,
+                            rel_pos: None,
+                        };
                     }
                 }
             }

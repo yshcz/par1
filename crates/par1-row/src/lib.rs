@@ -282,6 +282,13 @@ pub trait RowBatchBuilder<T: ?Sized>: Send {
     /// Finalizes buffered rows into an [`IrBatch`] and resets internal state
     /// for the next batch.
     fn finish(&mut self) -> Result<IrBatch>;
+
+    /// Finalizes buffered rows into standalone column buffers and the row count
+    /// without constructing an intermediate [`IrBatch`].
+    fn finish_columns(&mut self) -> Result<(Vec<IrColumn>, usize)> {
+        let (_, columns, rows) = self.finish()?.into_parts();
+        Ok((columns, rows))
+    }
 }
 
 /// Encodes row structs into columnar [`IrBatch`]es.
@@ -400,6 +407,14 @@ impl<'a, T: ParquetRead<'a>> Iterator for BatchRows<'a, T> {
 }
 
 impl<'a, T: ParquetRead<'a>> ExactSizeIterator for BatchRows<'a, T> {}
+
+/// Associates a derived or hand-implemented row type (owned or borrowing a
+/// single lifetime) with its [`ParquetRead`] instantiation over any batch
+/// lifetime `'a`.
+pub trait ParquetRowView: ParquetSchema {
+    /// Row representation borrowing directly from a batch with lifetime `'a`.
+    type View<'a>: ParquetRead<'a>;
+}
 
 /// Binds `batch` once and returns an iterator over rows of type `T`.
 ///
@@ -693,7 +708,7 @@ pub fn decimal_field<T: DecimalTarget, const P: u8, const S: i8>(name: &str) -> 
 #[doc(hidden)]
 pub fn check_expected_type(name: &str, expected: &IrType, actual: &IrType) -> Result<()> {
     let mut inner = actual;
-    while let IrType::Dictionary(_, value) = inner {
+    while let IrType::Dict { value, .. } = inner {
         inner = value;
     }
     let matches = match (expected, inner) {

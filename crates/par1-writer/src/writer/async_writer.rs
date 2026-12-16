@@ -15,7 +15,7 @@ use par1_ir::schema::IrSchema;
 use crate::column::{ChunkSlice, ColumnEncoder, EncodedChunk};
 use crate::file::{DIRECT_WRITE_MIN, FramerCore, GATHER_CAPACITY, State};
 use crate::io::AsyncWriteSink;
-use crate::leaf::IrLeaf;
+use crate::leaf::WriteLeaf;
 use crate::options::WriteOptions;
 
 use super::{EncoderState, SplitDecision, WriteMetrics, chunk_byte_len, resolve_file};
@@ -167,7 +167,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     pub async fn write(&mut self, batch: &IrBatch) -> Result<()> {
         self.check_usable()?;
         let leaves = self.enc.validate_batch(batch)?;
-        self.write_leaves(batch.row_count(), &leaves).await
+        self.write_leaves(batch.num_rows(), &leaves).await
     }
 
     /// Encodes pre-computed leaf columns sequentially in schema order.
@@ -176,7 +176,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     ///
     /// Returns an error for incompatible leaves, mismatched row counts, failed
     /// encoding, or failed sink I/O.
-    pub async fn write_leaves(&mut self, num_rows: usize, leaves: &[IrLeaf]) -> Result<()> {
+    pub async fn write_leaves(&mut self, num_rows: usize, leaves: &[WriteLeaf]) -> Result<()> {
         self.check_usable()?;
         self.enc
             .prepare_leaves(self.core.schema_descr(), num_rows, leaves)?;
@@ -346,7 +346,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
         Ok(self.core.commit_finish(pending))
     }
 
-    async fn write_checked(&mut self, num_rows: usize, leaves: &[IrLeaf]) -> Result<()> {
+    async fn write_checked(&mut self, num_rows: usize, leaves: &[WriteLeaf]) -> Result<()> {
         let mut start = 0;
         while start < num_rows {
             match self.enc.decide_split(num_rows - start) {

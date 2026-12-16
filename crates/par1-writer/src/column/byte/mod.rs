@@ -822,31 +822,9 @@ mod tests {
 
     #[test]
     fn invalid_view_ranges_are_rejected_before_writing() {
-        use par1_ir::column::{IrBuf, IrData};
-        use par1_ir::schema::{IrField, IrSchema, IrType};
-        use par1_ir::{IrBatch, IrColumn};
+        use par1_ir::buffer::{IrBuf, RawBuf};
+        use par1_ir::values::BinaryViews;
 
-        let schema = Arc::new(IrSchema::new(vec![IrField::new(
-            "v",
-            IrType::BinaryView,
-            false,
-        )]));
-        let make = |view| {
-            let column = IrColumn::new(
-                IrData::View {
-                    views: IrBuf::from_vec(vec![view]),
-                    buffers: vec![IrBuf::from_vec(b"abcdefghijklmn".to_vec())],
-                },
-                0,
-                1,
-                None,
-            )
-            .unwrap();
-            IrBatch::new(Arc::clone(&schema), vec![column], 1).unwrap()
-        };
-        let mut file = Vec::new();
-        let mut writer = crate::ParquetWriter::try_new(&mut file, Arc::clone(&schema)).unwrap();
-        let before = writer.metrics().bytes_written;
         let len = 13u128;
         for view in [
             len | (1 << 64),
@@ -854,16 +832,34 @@ mod tests {
             15,
             len | (u128::from(u32::MAX) << 96),
         ] {
-            let error = writer.write(&make(view)).unwrap_err();
-            assert!(error.to_string().contains("invalid byte view"), "{error}");
-            assert_eq!(writer.metrics().bytes_written, before);
-            assert_eq!(writer.metrics().buffered_rows, 0);
+            let result = BinaryViews::try_new(
+                IrBuf::from_vec(vec![view]),
+                vec![RawBuf::from_vec(b"abcdefghijklmn".to_vec())].into_boxed_slice(),
+                0,
+                1,
+            );
+            assert!(result.is_err(), "expected invalid view {view:#x} to fail");
         }
-        writer
-            .write(&make(
-                len | (u128::from(u32::from_le_bytes(*b"abcd")) << 32),
-            ))
-            .unwrap();
+        let valid = len | (u128::from(u32::from_le_bytes(*b"abcd")) << 32);
+        let leaf = BinaryViews::try_new(
+            IrBuf::from_vec(vec![valid]),
+            vec![RawBuf::from_vec(b"abcdefghijklmn".to_vec())].into_boxed_slice(),
+            0,
+            1,
+        )
+        .unwrap();
+        let schema = Arc::new(par1_ir::schema::IrSchema::new(vec![
+            par1_ir::schema::IrField::new("v", par1_ir::schema::IrType::BinaryView, false),
+        ]));
+        let batch = par1_ir::IrBatch::try_new(
+            Arc::clone(&schema),
+            vec![par1_ir::IrColumn::from_binary_view(leaf, None).unwrap()],
+            1,
+        )
+        .unwrap();
+        let mut file = Vec::new();
+        let mut writer = crate::ParquetWriter::try_new(&mut file, schema).unwrap();
+        writer.write(&batch).unwrap();
         writer.finish().unwrap();
     }
 

@@ -24,12 +24,12 @@
 //! # #[cfg(all(feature = "writer", feature = "snap"))]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use std::sync::Arc;
-//! use par1::ir::{IrBatch, IrBuf, IrColumn, IrData, IrField, IrSchema, IrType};
+//! use par1::ir::{IrBatch, IrBuf, IrColumn, IrField, IrSchema, IrType};
 //! use par1::writer::{Compression, ParquetWriter, WriteOptions};
 //!
 //! let schema = Arc::new(IrSchema::new(vec![IrField::new("id", IrType::Int64, false)]));
-//! let column = IrColumn::new(IrData::Int64(IrBuf::from_vec(vec![1, 2, 3])), 0, 3, None)?;
-//! let batch = IrBatch::new(Arc::clone(&schema), vec![column], 3)?;
+//! let column = IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1i64, 2, 3]), 0, 3, None)?;
+//! let batch = IrBatch::try_new(Arc::clone(&schema), vec![column], 3)?;
 //! let options = WriteOptions::new().with_compression(Compression::SNAPPY);
 //! let mut file = Vec::new();
 //! let mut writer = ParquetWriter::try_new_with(&mut file, schema, options)?;
@@ -43,7 +43,7 @@
 //!
 //! For parallel column encoding across threads, obtain per-leaf
 //! [`ColumnEncoder`]s via [`ParquetWriter::column_encoders`] (or
-//! [`AsyncParquetWriter::column_encoders`]), encode [`IrLeaf`] values in
+//! [`AsyncParquetWriter::column_encoders`]), encode [`WriteLeaf`] values in
 //! parallel, assemble each row group with [`ParquetWriter::write_row_group`]
 //! or [`ParquetWriter::begin_row_group`], and reuse buffers via
 //! [`ColumnEncoder::recycle`].
@@ -58,7 +58,7 @@
 //! # #[cfg(feature = "reader")]
 //! # fn main() -> par1::Result<()> {
 //! for batch in par1::reader::ParquetReader::open(std::fs::File::open("data.parquet")?)? {
-//!     println!("{} rows", batch?.row_count());
+//!     println!("{} rows", batch?.num_rows());
 //! }
 //! # Ok(())
 //! # }
@@ -109,9 +109,10 @@
 //! # Feature flags
 //!
 //! No features are enabled by default. `format`, `ir`, `kernel`, `compress`,
-//! and [`row`] are always available. Every feature stays free of Arrow and
-//! async runtimes. For all runtime capabilities without proc-macro
-//! dependencies, enable `["reader", "writer", "codecs"]` instead of `full`.
+//! and [`row`] are always available. Every feature works without pulling in
+//! external columnar frameworks or an async runtime. For all runtime capabilities
+//! without proc-macro dependencies, enable `["reader", "writer", "codecs"]`
+//! instead of `full`.
 //!
 //! | Feature | Enables |
 //! |---|---|
@@ -162,12 +163,14 @@ pub use par1_ir as ir;
 pub use par1_kernel as kernel;
 #[cfg(feature = "reader")]
 pub use par1_reader as reader;
+#[cfg(any(feature = "reader", feature = "derive"))]
+pub use par1_row::ParquetRowView;
 #[cfg(feature = "derive")]
 pub use par1_row::{ParquetRead, ParquetRow, ParquetSchema, ParquetWrite};
 #[cfg(feature = "writer")]
 pub use par1_writer as writer;
 #[cfg(feature = "reader")]
-pub use row::{AsyncRowReader, RowReader, read_file, read_from_bytes};
+pub use row::{AsyncRowReader, RowReader, for_each_row, read_file, read_from_bytes};
 #[cfg(feature = "writer")]
 pub use row::{AsyncRowWriter, RowWriter, write_file, write_to_bytes, write_to_vec};
 // The writer and the types of the format that its API takes and returns.
@@ -176,9 +179,9 @@ pub use writer::{
     AsyncParquetWriter, AsyncRowGroupWriter, AsyncWriteSink, BloomFilterOptions,
     BloomFilterPosition, BrotliLevel, ColumnCloseResult, ColumnDescriptor, ColumnEncoder,
     ColumnOptions, ColumnPath, Compression, CompressionCodec, DataPageVersion,
-    DeltaBinaryPackedOptions, EncodedChunk, Encoding, GzipLevel, IrLeaf, KeyValue, ParquetMetaData,
+    DeltaBinaryPackedOptions, EncodedChunk, Encoding, GzipLevel, KeyValue, ParquetMetaData,
     ParquetWriter, RowGroupMetaData, RowGroupWriter, SchemaDescriptor, SortingColumn,
-    StatisticsLevel, WriteFuture, WriteMetrics, WriteOptions, ZstdLevel,
+    StatisticsLevel, WriteFuture, WriteLeaf, WriteMetrics, WriteOptions, ZstdLevel,
 };
 // The reader.
 #[cfg(feature = "reader")]
@@ -283,7 +286,7 @@ mod tests {
         let _: fn(&_, &SchemaDescriptor, &Opts) -> Result<Vec<ColumnEncoder>> =
             ColumnEncoder::try_new_for_schema;
         let _: fn(&ColumnEncoder) -> &Arc<ColumnDescriptor> = ColumnEncoder::column_descr;
-        let _: fn(&mut ColumnEncoder, &IrLeaf) -> Result<()> = ColumnEncoder::write;
+        let _: fn(&mut ColumnEncoder, &WriteLeaf) -> Result<()> = ColumnEncoder::write;
         let _: fn(&mut ColumnEncoder) -> Result<EncodedChunk> = ColumnEncoder::finish_chunk;
         let _: fn(&mut ColumnEncoder, EncodedChunk) = ColumnEncoder::recycle;
 

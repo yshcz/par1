@@ -22,13 +22,13 @@ mod values;
 
 use std::sync::Arc;
 
+use crate::levels::{Levels, MAX_LEVEL};
 use par1_ir::Mask;
-use par1_ir::levels::{Levels, MAX_LEVEL};
 use par1_ir::schema::{IrField, IrSchema, IrType};
 
 use self::dict_input::keyed_values;
 use crate::leaf::{
-    IrLeaf, LeafColumnData, check_flat, check_type, incompatible, leaf_fields, types_compatible,
+    LeafColumnData, WriteLeaf, check_flat, check_type, incompatible, leaf_fields, types_compatible,
 };
 use par1_compress::SegmentBuf;
 use par1_format::errors::{ParquetError, Result};
@@ -52,7 +52,7 @@ use page::PageWriter;
 use store::ChunkStore;
 use values::{Decision, Step, ValueEncoder};
 
-/// Encodes the [`IrLeaf`]s of one Parquet leaf column into
+/// Encodes the [`WriteLeaf`]s of one Parquet leaf column into
 /// [`EncodedChunk`]s, one per row group.
 ///
 /// An encoder is reused across row groups: [`Self::finish_chunk`] resets it
@@ -244,19 +244,19 @@ impl ColumnEncoder {
     /// Returns an error, leaving the encoder as it was, for a leaf computed
     /// from an array whose type is incompatible with this encoder's field,
     /// such as a decimal of another scale.
-    pub fn write(&mut self, leaf: &IrLeaf) -> Result<()> {
+    pub fn write(&mut self, leaf: &WriteLeaf) -> Result<()> {
         self.check_usable()?;
         self.check(leaf)?;
         self.write_checked(leaf)
     }
 
     /// [`Self::write`] for a `leaf` that passed [`Self::check`].
-    pub(crate) fn write_checked(&mut self, leaf: &IrLeaf) -> Result<()> {
+    pub(crate) fn write_checked(&mut self, leaf: &WriteLeaf) -> Result<()> {
         self.write_range(leaf, 0, leaf.len())
     }
 
     /// Writes the rows `start..end` of a `leaf` that passed [`Self::check`].
-    pub(crate) fn write_range(&mut self, leaf: &IrLeaf, start: usize, end: usize) -> Result<()> {
+    pub(crate) fn write_range(&mut self, leaf: &WriteLeaf, start: usize, end: usize) -> Result<()> {
         self.check_usable()?;
         let result = match leaf.levels() {
             None => self.write_rows(leaf.data(), start, end),
@@ -364,7 +364,7 @@ impl ColumnEncoder {
     }
 
     /// Returns the error [`Self::write`] would return for `leaf`, if any.
-    pub(crate) fn check(&mut self, leaf: &IrLeaf) -> Result<()> {
+    pub(crate) fn check(&mut self, leaf: &WriteLeaf) -> Result<()> {
         if let Some(error) = leaf.error() {
             return Err(ParquetError::invalid_input_fmt(format_args!(
                 "{error} (column '{}')",

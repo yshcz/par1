@@ -203,7 +203,7 @@ impl RowSelection {
             builder.append_n(run.count, !run.skip);
         }
         let (bits, len) = builder.finish();
-        Bitmap::new_trusted(IrBuf::from_vec(bits), 0, len, self.selected)
+        Bitmap::with_valid(IrBuf::from_vec(bits), 0, len, self.selected)
             .expect("selection fits its bitmap")
     }
 

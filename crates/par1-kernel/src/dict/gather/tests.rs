@@ -100,7 +100,7 @@ fn spaced_matches_model() {
     for _ in 0..or_miri(400, 6) {
         let n = rng.random_range(0..1500);
         let (bits, shift, valid) = random_validity(&mut rng, n);
-        let validity = Mask::new(&bits, shift, n).unwrap();
+        let validity = Mask::try_new(&bits, shift, n).unwrap();
         let dict: Vec<u128> = (0..rng.random_range(1..50)).map(|_| rng.random()).collect();
         let indices = random_indices(&mut rng, validity.valid_count(), dict.len());
         let want = model(&dict, &indices, Some(&valid));
@@ -356,7 +356,7 @@ fn bytes_match_model() {
 
         let len = rng.random_range(0..600);
         let (bits, off, valid) = random_validity(&mut rng, len);
-        let validity = Mask::new(&bits, off, len).unwrap();
+        let validity = Mask::try_new(&bits, off, len).unwrap();
         let indices = random_indices(&mut rng, validity.valid_count(), dict.len());
         let (stream, bit_width) = encoded(&indices, dict.len());
         let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
@@ -522,7 +522,7 @@ fn foreign_streams_interleaved() {
                 3 => {
                     // At most `k <= n - pos` valid slots
                     let (vbits, voff, valid) = random_validity(&mut rng, k);
-                    let validity = Mask::new(&vbits, voff, k).unwrap();
+                    let validity = Mask::try_new(&vbits, voff, k).unwrap();
                     let k = validity.valid_count();
                     let window = &values[pos..pos + k];
                     let mut out = Vec::new();
@@ -852,7 +852,7 @@ fn errors_leave_outputs_unchanged() {
     for n in [6, 19, 100, usize::MAX / 32, usize::MAX] {
         // 2^62 bytes of `u64` values or `i64` offsets
         let huge_fails = crate::buffers::HUGE_RESERVATIONS_FAIL || n != usize::MAX / 32;
-        let validity = Mask::new(&validity_bits, 0, n.min(2000)).unwrap();
+        let validity = Mask::try_new(&validity_bits, 0, n.min(2000)).unwrap();
         let mut a = vec![1u64];
         if huge_fails {
             assert!(decode_dict(&mut fresh(), &fixed, n, &mut a).is_err());
@@ -873,7 +873,7 @@ fn errors_leave_outputs_unchanged() {
     let bad = [0u32, 2, 3];
     let mut a = vec![1u64];
     assert!(gather(&fixed, &bad, &mut a).is_err());
-    let validity = Mask::new(&validity_bits, 0, 3).unwrap();
+    let validity = Mask::try_new(&validity_bits, 0, 3).unwrap();
     assert!(gather_spaced(&fixed, &bad, &validity, &mut a).is_err());
     assert!(gather_spaced(&fixed, &bad[..2], &validity, &mut a).is_err());
     assert_eq!(a, [1]);
@@ -1426,7 +1426,7 @@ fn under_aligned_erased_buffers_match_reference() {
         assert_eq!(out, expected);
 
         let valid_bits = [0xAAu8; 10]; // 80 slots, 40 valid
-        let validity = Mask::new(&valid_bits, 0, 80).unwrap();
+        let validity = Mask::try_new(&valid_bits, 0, 80).unwrap();
         let mut dec = HybridDecoder::new(stream, bit_width).unwrap();
         let mut out = Vec::new();
         decode_dict_spaced(&mut dec, &dict, &validity, &mut out).unwrap();

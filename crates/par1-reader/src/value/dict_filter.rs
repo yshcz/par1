@@ -10,9 +10,9 @@ use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrBuf, IrData as C, Offsets};
 use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrColumn};
+use par1_ir::{IrData, RawBuf};
 use par1_kernel::bitpack::{low_bits, unpack_max_in_stream};
 use par1_kernel::dict::{match_keys_bitset64, match_keys_bitset64_words};
 use par1_kernel::filter::{MatchPrimitive, PrimPred};
@@ -127,50 +127,68 @@ pub(crate) struct DictFilterState {
 }
 
 pub(crate) fn retained_dictionary_bytes(column: &IrColumn, body: &PageBuffer) -> (usize, bool) {
-    fn capacity<T: par1_ir::column::Scalar>(values: &IrBuf<T>) -> usize {
-        values.allocation_size()
-    }
     let mut shares_body = false;
-    let bytes = match column.data() {
-        C::Null => 0,
-        C::Boolean(v) | C::UInt8(v) | C::FixedSizeBinary { values: v, .. } => capacity(v),
-        C::Int8(v) => capacity(v),
-        C::Int16(v) => capacity(v),
-        C::Int32(v) => capacity(v),
-        C::Int64(v) => capacity(v),
-        C::UInt16(v) => capacity(v),
-        C::UInt32(v) => capacity(v),
-        C::UInt64(v) => capacity(v),
-        C::Float32(v) => capacity(v),
-        C::Float64(v) => capacity(v),
-        C::Int128(v) => capacity(v),
-        C::Int256(v) => capacity(v),
-        C::DayTime(v) => capacity(v),
-        C::MonthDayNano(v) => capacity(v),
-        C::Binary { offsets, values } => {
-            capacity(values)
-                + match offsets {
-                    Offsets::I32(v) => capacity(v),
-                    Offsets::I64(v) => capacity(v),
-                }
-        }
-        C::View { views, buffers } => {
-            let mut bytes = capacity(views) + buffers.capacity() * size_of::<IrBuf<u8>>();
-            for v in buffers {
-                let data = v.bytes();
-                if !data.is_empty() && data.as_ptr() == body.as_ptr() && data.len() == body.len() {
-                    if !shares_body {
-                        bytes = bytes.saturating_add(body.capacity());
-                    }
-                    shares_body = true;
-                } else {
-                    bytes = bytes.saturating_add(capacity(v));
-                }
+    let bytes = if let Some((raw, _, _)) = column.data().as_fixed_raw() {
+        raw.allocation_size()
+    } else {
+        match column.data() {
+            IrData::Null => 0,
+            IrData::Boolean(b) => b.allocation_size(),
+            IrData::Binary(leaf) => {
+                leaf.offsets().buffer().allocation_size() + leaf.values().allocation_size()
             }
-            bytes
+            IrData::LargeBinary(leaf) => {
+                leaf.offsets().buffer().allocation_size() + leaf.values().allocation_size()
+            }
+            IrData::Utf8(leaf) => {
+                leaf.offsets().buffer().allocation_size() + leaf.values().allocation_size()
+            }
+            IrData::LargeUtf8(leaf) => {
+                leaf.offsets().buffer().allocation_size() + leaf.values().allocation_size()
+            }
+            IrData::BinaryView(leaf) => {
+                let buffers = leaf.buffers();
+                let mut bytes =
+                    leaf.views_buffer().allocation_size() + std::mem::size_of_val(buffers);
+                for v in buffers {
+                    let data = v.as_bytes();
+                    if !data.is_empty()
+                        && data.as_ptr() == body.as_ptr()
+                        && data.len() == body.len()
+                    {
+                        if !shares_body {
+                            bytes = bytes.saturating_add(body.capacity());
+                        }
+                        shares_body = true;
+                    } else {
+                        bytes = bytes.saturating_add(RawBuf::allocation_size(v));
+                    }
+                }
+                bytes
+            }
+            IrData::Utf8View(leaf) => {
+                let buffers = leaf.buffers();
+                let mut bytes =
+                    leaf.views_buffer().allocation_size() + std::mem::size_of_val(buffers);
+                for v in buffers {
+                    let data = v.as_bytes();
+                    if !data.is_empty()
+                        && data.as_ptr() == body.as_ptr()
+                        && data.len() == body.len()
+                    {
+                        if !shares_body {
+                            bytes = bytes.saturating_add(body.capacity());
+                        }
+                        shares_body = true;
+                    } else {
+                        bytes = bytes.saturating_add(RawBuf::allocation_size(v));
+                    }
+                }
+                bytes
+            }
+            // Column decoders can only produce primitive dictionary values.
+            _ => return (usize::MAX, false),
         }
-        // Column decoders can only produce primitive dictionary values.
-        _ => return (usize::MAX, false),
     };
     (bytes.saturating_add(size_of::<IrColumn>()), shares_body)
 }

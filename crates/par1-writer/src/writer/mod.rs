@@ -25,7 +25,7 @@ use par1_ir::schema::IrSchema;
 
 use crate::column::{ColumnEncoder, EncodedChunk};
 use crate::file::FramerOptions;
-use crate::leaf::{IrLeaf, compute_leaves, incompatible, types_compatible, verify_null_counts};
+use crate::leaf::{WriteLeaf, compute_leaves, incompatible, types_compatible};
 use crate::options::WriteOptions;
 use crate::schema::ir_to_parquet_schema;
 
@@ -138,10 +138,8 @@ impl EncoderState {
         Ok(())
     }
 
-    pub(super) fn validate_batch(&self, batch: &IrBatch) -> Result<Vec<IrLeaf>> {
-        batch.validate_layout()?;
-        self.check_schema(batch.schema_arc())?;
-        batch.columns().iter().try_for_each(verify_null_counts)?;
+    pub(super) fn validate_batch(&self, batch: &IrBatch) -> Result<Vec<WriteLeaf>> {
+        self.check_schema(batch.schema())?;
         compute_leaves(&self.schema, batch)
     }
 
@@ -149,7 +147,7 @@ impl EncoderState {
         &mut self,
         parquet: &SchemaDescriptor,
         num_rows: usize,
-        leaves: &[IrLeaf],
+        leaves: &[WriteLeaf],
     ) -> Result<()> {
         if leaves.len() != parquet.num_columns() || leaves.iter().any(|leaf| leaf.len() != num_rows)
         {
@@ -198,7 +196,12 @@ impl EncoderState {
         SplitDecision::Take(take)
     }
 
-    pub(super) fn write_rows(&mut self, leaves: &[IrLeaf], start: usize, end: usize) -> Result<()> {
+    pub(super) fn write_rows(
+        &mut self,
+        leaves: &[WriteLeaf],
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
         let encoders = self
             .encoders
             .as_mut()
@@ -256,8 +259,8 @@ impl EncoderState {
         }
     }
 
-    fn check_schema(&self, schema: &Arc<IrSchema>) -> Result<()> {
-        if Arc::ptr_eq(&self.schema, schema) {
+    fn check_schema(&self, schema: &IrSchema) -> Result<()> {
+        if std::ptr::eq(self.schema.as_ref(), schema) {
             return Ok(());
         }
         if schema.len() != self.schema.len() {

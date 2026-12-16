@@ -23,10 +23,12 @@ use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::Mask;
+use par1_ir::Validity;
 use par1_ir::bit::BitChunks as IrBitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::buffer::IrBuf;
-use par1_ir::column::{IrColumn, IrData, IrNulls, Scalar};
+use par1_ir::buffer::{BufPool, IrBuf, MutRawBuf, RawBuf};
+use par1_ir::column::{IrColumn, Scalar};
+use par1_ir::schema::IrType;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::DeltaByteArrayDecoder;
@@ -71,6 +73,7 @@ fn fixed_len(input: &[u8], n: usize, width: usize) -> Result<usize> {
 
 /// Reinterprets fixed-width column storage between two padding-free [`Scalar`]
 /// types with identical size and alignment (zero allocation, zero copy).
+#[cfg(test)]
 pub(crate) fn reinterpret_storage<A: Scalar, B: Scalar>(storage: IrBuf<A>) -> IrBuf<B> {
     crate::gather::reinterpret_values(storage)
 }
@@ -1534,7 +1537,14 @@ pub(crate) struct FixedDict<T> {
 /// selective compaction.
 enum FixedBatch<T> {
     Empty,
-    ZeroCopy { buffer: IrBuf<u8>, len: usize },
+    /// Empty spare allocation leased from [`BufPool`], materialized into
+    /// [`Self::Owned`] only if this batch writes owned values.
+    Pooled(Vec<T>),
+    ZeroCopy {
+        buffer: IrBuf<u8>,
+        len: usize,
+        spare: Option<Vec<T>>,
+    },
     Owned(Vec<T>),
 }
 
@@ -1573,13 +1583,25 @@ impl<T: Scalar> FixedBatch<T> {
                 }
                 *self = Self::Owned(vec);
             }
+            Self::Pooled(_) => {
+                let Self::Pooled(mut vec) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!()
+                };
+                let cap = (*pending_reserve).max(additional);
+                *pending_reserve = 0;
+                if cap > 0 {
+                    reserve(&mut vec, cap)?;
+                }
+                *self = Self::Owned(vec);
+            }
             Self::ZeroCopy { .. } => {
-                let Self::ZeroCopy { buffer, len } = std::mem::replace(self, Self::Empty) else {
+                let Self::ZeroCopy { buffer, len, spare } = std::mem::replace(self, Self::Empty)
+                else {
                     unreachable!()
                 };
                 let cap = len.saturating_add(additional).max(*pending_reserve);
                 *pending_reserve = 0;
-                let mut vec = Vec::new();
+                let mut vec = spare.unwrap_or_default();
                 if cap > 0 {
                     reserve(&mut vec, cap)?;
                 }
@@ -1633,23 +1655,31 @@ pub(crate) struct Fixed<T: Scalar + Default> {
     kind: Box<dyn Plain<T>>,
     flags: PlainFlags,
     batch: FixedBatch<T>,
+    unused_spare: Option<Vec<T>>,
     pending_reserve: usize,
     nullable_plain: Vec<T>,
     scratch: Scratch,
-    layout: fn(IrBuf<T>) -> IrData,
+    data_type: IrType,
+    convert: fn(IrBuf<T>) -> RawBuf,
 }
 
 impl<T: Scalar + Default> Fixed<T> {
-    pub(crate) fn new(kind: impl Plain<T>, layout: fn(IrBuf<T>) -> IrData) -> Self {
+    pub(crate) fn new(
+        kind: impl Plain<T>,
+        data_type: IrType,
+        convert: fn(IrBuf<T>) -> RawBuf,
+    ) -> Self {
         let flags = kind.flags();
         Self {
             kind: Box::new(kind),
             flags,
             batch: FixedBatch::Empty,
+            unused_spare: None,
             pending_reserve: 0,
             nullable_plain: Vec::new(),
             scratch: Scratch::default(),
-            layout,
+            data_type,
+            convert,
         }
     }
 
@@ -1657,7 +1687,7 @@ impl<T: Scalar + Default> Fixed<T> {
     fn owned_values(&self) -> &[T] {
         match &self.batch {
             FixedBatch::Owned(v) => v,
-            FixedBatch::Empty => &[],
+            FixedBatch::Empty | FixedBatch::Pooled(_) => &[],
             FixedBatch::ZeroCopy { .. } => panic!("expected Owned batch"),
         }
     }
@@ -1713,7 +1743,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
     fn reserve(&mut self, rows: usize) -> Result<()> {
         match &mut self.batch {
             FixedBatch::Owned(vec) => reserve(vec, rows),
-            FixedBatch::Empty | FixedBatch::ZeroCopy { .. } => {
+            FixedBatch::Empty | FixedBatch::Pooled(_) | FixedBatch::ZeroCopy { .. } => {
                 self.pending_reserve = self.pending_reserve.max(rows);
                 Ok(())
             }
@@ -1732,12 +1762,20 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
                 if Self::HAS_ZERO_COPY
                     && self.flags.zero_copy_plain
                     && n > 0
-                    && matches!(self.batch, FixedBatch::Empty)
+                    && matches!(self.batch, FixedBatch::Empty | FixedBatch::Pooled(_))
                     && page.buf_mode != BufMode::Pack
                     && let Some(buffer) =
                         try_zero_copy_plain(page, data, pos, n, size_of::<T>(), align_of::<T>())?
                 {
-                    self.batch = FixedBatch::ZeroCopy { buffer, len: n };
+                    let spare = match std::mem::replace(&mut self.batch, FixedBatch::Empty) {
+                        FixedBatch::Pooled(vec) => Some(vec),
+                        _ => None,
+                    };
+                    self.batch = FixedBatch::ZeroCopy {
+                        buffer,
+                        len: n,
+                        spare,
+                    };
                     self.pending_reserve = 0;
                     return Ok(n);
                 }
@@ -1808,15 +1846,48 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         Ok(())
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        if matches!(self.batch, FixedBatch::Empty) {
+            let vec = pool.take_vec::<T>(base_slot);
+            if vec.capacity() > 0 {
+                self.batch = FixedBatch::Pooled(vec);
+            }
+        }
+    }
+
+    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        if matches!(self.batch, FixedBatch::Pooled(_))
+            && let FixedBatch::Pooled(vec) = std::mem::replace(&mut self.batch, FixedBatch::Empty)
+            && let Some(spare) = MutRawBuf::from_vec(vec)
+        {
+            pool.put(base_slot, spare);
+        }
+        if let Some(vec) = self.unused_spare.take()
+            && let Some(spare) = MutRawBuf::from_vec(vec)
+        {
+            pool.put(base_slot, spare);
+        }
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
         self.pending_reserve = 0;
         let storage = match std::mem::replace(&mut self.batch, FixedBatch::Empty) {
             FixedBatch::Empty => {
                 debug_assert_eq!(len, 0);
                 IrBuf::from_vec(Vec::new())
             }
-            FixedBatch::ZeroCopy { buffer, len: zlen } => {
+            FixedBatch::Pooled(vec) => {
+                debug_assert_eq!(len, 0);
+                self.unused_spare = Some(vec);
+                IrBuf::from_vec(Vec::new())
+            }
+            FixedBatch::ZeroCopy {
+                buffer,
+                len: zlen,
+                spare,
+            } => {
                 debug_assert_eq!(zlen, len);
+                self.unused_spare = spare;
                 buffer.try_cast()?
             }
             FixedBatch::Owned(values) => {
@@ -1824,7 +1895,13 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
                 IrBuf::from_vec(values)
             }
         };
-        Ok(IrColumn::new((self.layout)(storage), 0, len, nulls)?)
+        Ok(IrColumn::from_fixed(
+            &self.data_type,
+            (self.convert)(storage),
+            0,
+            len,
+            nulls,
+        )?)
     }
 
     fn supports_sparse_dict(&self) -> bool {
@@ -2068,7 +2145,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         }
         let out_slots = mask.slots.as_ref().map_or(sel_vals, |s| s.len);
         let start = match &self.batch {
-            FixedBatch::Empty => 0,
+            FixedBatch::Empty | FixedBatch::Pooled(_) => 0,
             FixedBatch::ZeroCopy { len, .. } => *len,
             FixedBatch::Owned(v) => v.len(),
         };
@@ -2191,7 +2268,7 @@ impl<T: Scalar + Default> Fixed<T> {
             return Ok(());
         }
         let bits = ctx.scratch.as_slice();
-        let validity = Mask::new(bits, 0, sel.len())?;
+        let validity = Mask::try_new(bits, 0, sel.len())?;
         let scratch = &mut self.nullable_plain;
         scratch.clear();
         *pos += self
@@ -2255,7 +2332,7 @@ impl<T: Scalar + Default> Fixed<T> {
                 batch.valid(sel.selected());
             } else {
                 let bits = scratch.as_slice();
-                spread_in_place(scratch_vals, 0, &Mask::new(bits, 0, len)?)?;
+                spread_in_place(scratch_vals, 0, &Mask::try_new(bits, 0, len)?)?;
                 self.kind
                     .compact_values_into(scratch_vals, sel, bounds.start, sel.selected(), out);
                 append_selected_validity_bits(sel, bounds.start, len, bits, batch);
@@ -2828,11 +2905,29 @@ impl ValueDecoder for Bool {
         Ok(())
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
+    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        if self.values.is_empty() && self.values.capacity() == 0 {
+            let buf = pool.take_vec::<u8>(base_slot);
+            if buf.capacity() > 0 {
+                self.values = BitBufferBuilder::from_vec(buf);
+            }
+        }
+    }
+
+    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        if self.values.is_empty() {
+            let (buf, _) = std::mem::take(&mut self.values).finish();
+            if let Some(spare) = MutRawBuf::from_vec(buf) {
+                pool.put(base_slot, spare);
+            }
+        }
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
         let (values, written) = std::mem::take(&mut self.values).finish();
         debug_assert_eq!(written, len);
-        Ok(IrColumn::new(
-            IrData::Boolean(IrBuf::from_vec(values)),
+        Ok(IrColumn::from_bool(
+            RawBuf::from_vec(values),
             0,
             len,
             nulls,
@@ -2970,6 +3065,7 @@ const MAX_RESERVE_BYTES: usize = 1 << 24;
 /// `FIXED_LEN_BYTE_ARRAY` values as a `FixedSizeBinary` array.
 pub(crate) struct FixedBinary {
     width: usize,
+    data_type: IrType,
     values: Vec<u8>,
     /// The most bytes of values in a batch, besides one value.
     max_bytes: usize,
@@ -2977,15 +3073,16 @@ pub(crate) struct FixedBinary {
 
 impl FixedBinary {
     /// The family of values of `width` bytes, at least 1.
-    pub(crate) fn new(width: usize) -> Self {
-        Self::with_max_bytes(width, FIXED_BINARY_BATCH_BYTES)
+    pub(crate) fn new(width: usize, data_type: IrType) -> Self {
+        Self::with_max_bytes(width, data_type, FIXED_BINARY_BATCH_BYTES)
     }
 
     /// The family whose batches hold at most `max_bytes` bytes of values,
     /// and at least one value.
-    pub(crate) fn with_max_bytes(width: usize, max_bytes: usize) -> Self {
+    pub(crate) fn with_max_bytes(width: usize, data_type: IrType, max_bytes: usize) -> Self {
         Self {
             width,
+            data_type,
             values: Vec::new(),
             max_bytes,
         }
@@ -3082,13 +3179,28 @@ impl ValueDecoder for FixedBinary {
         Ok(())
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<IrNulls>) -> Result<IrColumn> {
-        let values = IrBuf::from_vec(std::mem::take(&mut self.values));
-        Ok(IrColumn::new(
-            IrData::FixedSizeBinary {
-                width: self.width,
-                values,
-            },
+    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        if self.values.is_empty() && self.values.capacity() == 0 {
+            let buf = pool.take_vec::<u8>(base_slot);
+            if buf.capacity() > 0 {
+                self.values = buf;
+            }
+        }
+    }
+
+    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        if self.values.is_empty()
+            && let Some(spare) = MutRawBuf::from_vec(std::mem::take(&mut self.values))
+        {
+            pool.put(base_slot, spare);
+        }
+    }
+
+    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
+        let values = RawBuf::from_vec(std::mem::take(&mut self.values));
+        Ok(IrColumn::from_fixed(
+            &self.data_type,
+            values,
             0,
             len,
             nulls,
@@ -3275,8 +3387,11 @@ fn spread_fixed(values: &mut Vec<u8>, start: usize, width: usize, slots: &Slots<
 mod tests {
     use super::*;
 
-    fn check_native_plain_selection<P>(layout: fn(IrBuf<P>) -> IrData, value: impl Fn(usize) -> P)
-    where
+    fn check_native_plain_selection<P>(
+        data_type: IrType,
+        convert: fn(IrBuf<P>) -> RawBuf,
+        value: impl Fn(usize) -> P,
+    ) where
         P: Stored + Scalar + Default,
         P::PlainBytes: std::fmt::Debug + Eq + AsRef<[u8]>,
     {
@@ -3310,7 +3425,7 @@ mod tests {
             ));
             let mask = selection.as_mask_slice().unwrap();
             let valid = |i: usize| (i * 23 + 3) % 100 >= null_percent;
-            let mut fixed = Fixed::new(Native::new(), layout);
+            let mut fixed = Fixed::new(Native::new(), data_type.clone(), convert);
             fixed.reserve(mask.selected()).unwrap();
             let mut batch = Batch::default();
             let mut scratch = BitBufferBuilder::new(0);
@@ -3429,7 +3544,7 @@ mod tests {
                         data: &body.as_slice()[..body.len() - 1],
                         pos: 1,
                     };
-                    let mut empty = Fixed::new(Native::new(), layout);
+                    let mut empty = Fixed::new(Native::new(), data_type.clone(), convert);
                     let outcome = empty.select_page(
                         &mut truncated,
                         &mut SelectCtl {
@@ -3472,12 +3587,15 @@ mod tests {
 
     #[test]
     fn native_plain_selection_appends_across_unaligned_pages() {
-        check_native_plain_selection(IrData::Int32, |i| (i as i32).wrapping_mul(-1729));
-        check_native_plain_selection(IrData::Int64, |i| {
+        check_native_plain_selection(IrType::Int32, IrBuf::into_raw, |i| {
+            (i as i32).wrapping_mul(-1729)
+        });
+        check_native_plain_selection(IrType::Int64, IrBuf::into_raw, |i| {
             (i as i64).wrapping_mul(-0x1234_5678_9876)
         });
         check_native_plain_selection(
-            |s| IrData::Float64(reinterpret_storage(s)),
+            IrType::Float64,
+            |s| reinterpret_storage::<i64, f64>(s).into_raw(),
             |i| {
                 (match i % 5 {
                     0 => 0u64,
@@ -3558,14 +3676,18 @@ mod tests {
 
     #[test]
     fn wide_fixed_size_binaries_reserve_a_bounded_amount() {
-        let mut f = FixedBinary::new(1 << 20);
+        let mut f = FixedBinary::new(1 << 20, IrType::FixedSizeBinary(1 << 20));
         assert_eq!(f.max_rows(), 2047);
         f.reserve(65536).unwrap();
         assert!(f.values.capacity() <= MAX_RESERVE_BYTES);
-        let mut f = FixedBinary::new(16);
+        let mut f = FixedBinary::new(16, IrType::FixedSizeBinary(16));
         f.reserve(65536).unwrap();
         assert!(f.values.capacity() >= 16 << 16);
-        assert_eq!(FixedBinary::new(i32::MAX as usize).max_rows(), 1);
+        assert_eq!(
+            FixedBinary::new(i32::MAX as usize, IrType::FixedSizeBinary(i32::MAX as u32))
+                .max_rows(),
+            1
+        );
     }
 
     #[cfg(target_endian = "little")]
@@ -3591,7 +3713,7 @@ mod tests {
         let aligned_page = PageBuffer::from_pooled_aligned(aligned, raw_bytes.len(), &pool);
         let page_ptr = aligned_page.as_ptr();
 
-        let mut fixed = Fixed::new(Native::<i64>::new(), IrData::Int64);
+        let mut fixed = Fixed::new(Native::<i64>::new(), IrType::Int64, IrBuf::into_raw);
         fixed.reserve(expected.len()).unwrap();
         let mut vals = Values::Plain {
             data: aligned_page.as_slice(),
@@ -3609,12 +3731,14 @@ mod tests {
             expected.len()
         );
         let col = fixed.finish_ir(expected.len(), None).unwrap();
-        let IrData::Int64(shared) = col.data() else {
+        let par1_ir::IrData::Int64(shared) = col.data() else {
             panic!("expected zero-copy Int64 for aligned PLAIN i64");
         };
-        let shared = shared.as_byte_buf();
-        assert_eq!(shared.bytes().as_ptr(), page_ptr);
-        assert_eq!(col.data().as_i64_slice(), expected.as_slice());
+        assert_eq!(
+            shared.as_slice()[col.offset()..].as_ptr().cast::<u8>(),
+            page_ptr
+        );
+        assert_eq!(col.as_i64_slice(), expected.as_slice());
 
         // Arrow conversion must preserve the exact pointer zero-copy.
         let arrow_arr = column_to_arrow(col, &ArrowType::Int64).unwrap();
@@ -3643,13 +3767,14 @@ mod tests {
             expected.len()
         );
         let col_unaligned = fixed.finish_ir(expected.len(), None).unwrap();
-        assert_eq!(col_unaligned.data().as_i64_slice(), expected.as_slice());
-        let (IrData::Int64(unaligned_vals), _, _, _) = col_unaligned.into_parts() else {
+        assert_eq!(col_unaligned.as_i64_slice(), expected.as_slice());
+        let (par1_ir::IrData::Int64(unaligned_vals), _, _, _) = col_unaligned.into_parts() else {
             panic!("expected Int64 column");
         };
         assert_eq!(
             unaligned_vals
-                .try_into_vec()
+                .into_raw()
+                .try_into_vec::<i64>()
                 .expect("owned copy for misaligned PLAIN i64"),
             expected
         );
@@ -3677,7 +3802,7 @@ mod tests {
         let straddled = fixed.finish_ir(150, None).unwrap();
         let mut want_straddle = expected[..100].to_vec();
         want_straddle.extend_from_slice(&expected[..50]);
-        assert_eq!(straddled.data().as_i64_slice(), want_straddle.as_slice());
+        assert_eq!(straddled.as_i64_slice(), want_straddle.as_slice());
 
         // 4. Promotion on `nulls()` after `ZeroCopy`.
         let mut vals = Values::Plain {
@@ -3690,7 +3815,7 @@ mod tests {
         let col_nulls = fixed.finish_ir(20, None).unwrap();
         let mut want_nulls = expected[..16].to_vec();
         want_nulls.extend_from_slice(&[0; 4]);
-        assert_eq!(col_nulls.data().as_i64_slice(), want_nulls.as_slice());
+        assert_eq!(col_nulls.as_i64_slice(), want_nulls.as_slice());
 
         // 5. Promotion on `spaced()` after `ZeroCopy`.
         let mut vals = Values::Plain {
@@ -3709,7 +3834,7 @@ mod tests {
         let col_spaced = fixed.finish_ir(12, None).unwrap();
         let mut want_spaced = expected[..8].to_vec();
         want_spaced.extend_from_slice(&[expected[8], 0, expected[9], 0]);
-        assert_eq!(col_spaced.data().as_i64_slice(), want_spaced.as_slice());
+        assert_eq!(col_spaced.as_i64_slice(), want_spaced.as_slice());
 
         // 6. Promotion on `select_page()` after `ZeroCopy`.
         let mut vals = Values::Plain {
@@ -3745,7 +3870,7 @@ mod tests {
         let col_sel = fixed.finish_ir(10, None).unwrap();
         let mut want_sel = expected[..8].to_vec();
         want_sel.extend_from_slice(&[expected[8], expected[10]]);
-        assert_eq!(col_sel.data().as_i64_slice(), want_sel.as_slice());
+        assert_eq!(col_sel.as_i64_slice(), want_sel.as_slice());
     }
 
     #[test]
@@ -3799,7 +3924,7 @@ mod tests {
             d_enc.put(&mut d_page, &dense_i64);
             d_enc.finish(&mut d_page).unwrap();
             let d_buf = PageBuffer::from_vec(d_page);
-            let mut d_fixed = Fixed::new(Native::<i64>::new(), IrData::Int64);
+            let mut d_fixed = Fixed::new(Native::<i64>::new(), IrType::Int64, IrBuf::into_raw);
             let mut d_vals = Values::Other(
                 d_fixed
                     .other(Encoding::DELTA_BINARY_PACKED, d_buf.as_slice())
@@ -3865,8 +3990,8 @@ mod tests {
             b_enc.put(&mut b_page, &b_raw).unwrap();
             b_enc.finish().unwrap();
             let b_buf = PageBuffer::from_vec(b_page);
-            let mut b_fixed = Fixed::new(Native::<i64>::bss_only(), |s| {
-                IrData::Float64(reinterpret_storage(s))
+            let mut b_fixed = Fixed::new(Native::<i64>::bss_only(), IrType::Float64, |s| {
+                reinterpret_storage::<i64, f64>(s).into_raw()
             });
             let mut b_vals = Values::Other(
                 b_fixed
@@ -3928,8 +4053,8 @@ mod tests {
         let vals: Vec<f64> = (0..128).map(|i| (i as f64) * 1.5 - 32.0).collect();
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let aligned_page = PageBuffer::from_vec(raw.clone());
-        let fixed = Fixed::new(Native::<i64>::bss_only(), |s| {
-            IrData::Float64(reinterpret_storage(s))
+        let fixed = Fixed::new(Native::<i64>::bss_only(), IrType::Float64, |s| {
+            reinterpret_storage::<i64, f64>(s).into_raw()
         });
 
         // Aligned little-endian page borrows `PageBuffer` zero-copy.
@@ -3969,12 +4094,12 @@ mod tests {
     }
 
     #[cfg(target_endian = "little")]
-    impl Int64SliceExt for IrData {
+    impl Int64SliceExt for IrColumn {
         fn as_i64_slice(&self) -> &[i64] {
-            let IrData::Int64(v) = self else {
+            let par1_ir::IrData::Int64(v) = self.data() else {
                 panic!("expected Int64");
             };
-            v.as_slice()
+            &v.as_slice()[self.offset()..self.offset() + self.len()]
         }
     }
 }

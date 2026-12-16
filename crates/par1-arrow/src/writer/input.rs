@@ -1,83 +1,33 @@
 //! Zero-copy borrowed [`ColumnInput`] adapter over Arrow [`ArrayData`].
 
-use std::collections::HashMap;
-use std::sync::{Arc, Weak};
-
 use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
 use arrow_schema::{self as arrow, DataType, Field};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Mask;
-use par1_ir::buffer::{AllocId, BufOwner, RawBuf};
-use par1_ir::schema::DictKey;
+use par1_ir::buffer::{BufOwner, RawBuf};
 use par1_ir::schema::IrType;
 use par1_writer::{ColumnInput, InputKind, RunEndWidth};
 
-use crate::arrow_to_ir::type_from_arrow_checked;
+use crate::arrow_to_ir::write_type_from_arrow;
 
-// Field order matters: drop `Arc<AllocId>` before `Buffer` so the weak entry in
-// `AllocIdTable` expires before the heap address `base` can be freed and reused.
-struct ArrowBufferOwner(
-    #[expect(dead_code, reason = "keeps weak AllocId table entry alive")] Arc<AllocId>,
-    Buffer,
-);
+struct ArrowBufferOwner(Buffer);
 
 // SAFETY: `arrow_buffer::Buffer` stores a reference-counted immutable heap
 // allocation whose pointer and length stay unchanged across moves and calls.
 unsafe impl BufOwner for ArrowBufferOwner {
     fn bytes(&self) -> &[u8] {
-        self.1.as_slice()
+        self.0.as_slice()
     }
 
     fn allocation_offset(&self) -> usize {
-        self.1.ptr_offset()
+        self.0.ptr_offset()
     }
 
     fn allocation_size(&self) -> usize {
-        self.1
+        self.0
             .capacity()
-            .max(self.1.ptr_offset().saturating_add(self.1.len()))
-    }
-}
-
-/// Assigns stable per-allocation [`AllocId`]s to pinned Arrow [`Buffer`]s so
-/// downstream dictionary encoders reuse cached validation and remap tables.
-#[derive(Debug, Default)]
-pub struct AllocIdTable {
-    ids: HashMap<usize, Weak<AllocId>>,
-    insertions: usize,
-}
-
-impl AllocIdTable {
-    /// Pins `buffer` inside a single-allocation immutable [`RawBuf`], reusing
-    /// the active [`AllocId`] while any prior handle to the same allocation
-    /// remains alive.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the buffer pointer lies outside its backing slice.
-    pub fn pin_buffer(&mut self, buffer: &Buffer) -> Result<RawBuf> {
-        if buffer.is_empty() {
-            return Ok(RawBuf::empty());
-        }
-        let base = buffer.data_ptr().as_ptr().addr();
-        let id = if let Some(id) = self.ids.get(&base).and_then(Weak::upgrade) {
-            id
-        } else {
-            if self.insertions >= 256 {
-                self.ids.retain(|_, id| id.strong_count() != 0);
-                self.insertions = 0;
-            }
-            let id = Arc::new(AllocId::fresh());
-            self.ids.insert(base, Arc::downgrade(&id));
-            self.insertions += 1;
-            id
-        };
-        let alloc_id = *id;
-        let ptr = buffer.as_ptr();
-        let len = buffer.len();
-        let owner = ArrowBufferOwner(id, buffer.clone());
-        Ok(RawBuf::from_typed_owner_range(ptr, len, alloc_id, owner)?)
+            .max(self.0.ptr_offset().saturating_add(self.0.len()))
     }
 }
 
@@ -85,7 +35,7 @@ impl AllocIdTable {
 ///
 /// Transient buffers (parent struct validity bitmaps, shifted list offsets, and
 /// list-view buffers) are borrowed directly via [`ColumnInput::bytes`] without
-/// touching [`AllocIdTable`] or cloning `arrow_buffer::Buffer` reference counts.
+/// cloning `arrow_buffer::Buffer` reference counts.
 #[derive(Debug, Clone, Copy)]
 pub struct ArrayInput<'a>(&'a ArrayData);
 
@@ -109,7 +59,6 @@ impl<'a> ArrayInput<'a> {
 }
 
 impl<'a> ColumnInput for ArrayInput<'a> {
-    type Ctx = AllocIdTable;
     type Buf = &'a Buffer;
 
     #[inline]
@@ -152,7 +101,7 @@ impl<'a> ColumnInput for ArrayInput<'a> {
     }
 
     fn leaf_type(&self) -> Result<IrType> {
-        type_from_arrow_checked(self.0.data_type())
+        write_type_from_arrow(self.0.data_type())
     }
 
     fn kind(&self) -> Result<InputKind<Self>> {
@@ -255,17 +204,7 @@ impl<'a> ColumnInput for ArrayInput<'a> {
                 child_count: self.0.child_data().len(),
             },
             A::Dictionary(key, _) => {
-                let key = match key.as_ref() {
-                    A::Int8 => DictKey::I8,
-                    A::Int16 => DictKey::I16,
-                    A::Int32 => DictKey::I32,
-                    A::Int64 => DictKey::I64,
-                    A::UInt8 => DictKey::U8,
-                    A::UInt16 => DictKey::U16,
-                    A::UInt32 => DictKey::U32,
-                    A::UInt64 => DictKey::U64,
-                    _ => return Err(layout_error()),
-                };
+                let key = crate::arrow_to_ir::arrow_dict_key(key).ok_or_else(layout_error)?;
                 let keys_len = self
                     .0
                     .offset()
@@ -277,7 +216,6 @@ impl<'a> ColumnInput for ArrayInput<'a> {
                     keys_offset: 0,
                     keys_len,
                     values: Self(self.child_data(0)?),
-                    dict_id: None,
                 }
             }
             A::RunEndEncoded(run_ends, _) => {
@@ -326,8 +264,11 @@ impl<'a> ColumnInput for ArrayInput<'a> {
     }
 
     #[inline]
-    fn pin(&self, buf: Self::Buf, ctx: &mut Self::Ctx) -> Result<RawBuf> {
-        ctx.pin_buffer(buf)
+    fn to_raw_buf(&self, buf: Self::Buf) -> RawBuf {
+        if buf.is_empty() {
+            return RawBuf::empty();
+        }
+        RawBuf::from_typed_owner(ArrowBufferOwner(buf.clone()))
     }
 }
 
@@ -441,15 +382,9 @@ mod tests {
         let data_ptr = sliced.data_buffers()[0].as_ptr();
         let data = sliced.to_data();
         let field =
-            crate::arrow_to_ir::field_from_arrow(&Field::new("s", DataType::Utf8View, false))
+            crate::arrow_to_ir::write_field_from_arrow(&Field::new("s", DataType::Utf8View, false))
                 .unwrap();
-        let leaves = shred_column(
-            &field,
-            ArrayInput::new(&data),
-            &mut AllocIdTable::default(),
-            false,
-        )
-        .unwrap();
+        let leaves = shred_column(&field, ArrayInput::new(&data), false).unwrap();
         drop((data, array, sliced));
         let LeafPayload::Flat(FlatLeafValues::ByteView { views, buffers }) = leaves[0].payload()
         else {
@@ -461,19 +396,5 @@ mod tests {
             buffers[0].as_bytes(),
             b"a long string stored outside the view"
         );
-    }
-
-    #[test]
-    fn sibling_slices_share_identity_but_not_coordinates() {
-        let original = Buffer::from(vec![1u8, 2, 3, 4]);
-        let mut table = AllocIdTable::default();
-        let left = table.pin_buffer(&original.slice_with_length(0, 2)).unwrap();
-        let right = table.pin_buffer(&original.slice_with_length(1, 2)).unwrap();
-        assert_eq!(left.alloc_id(), right.alloc_id());
-        assert_eq!(left.allocation_range(), Some(0..2));
-        assert_eq!(right.allocation_range(), Some(1..3));
-        let previous = left.alloc_id();
-        drop((left, right));
-        assert_ne!(table.pin_buffer(&original).unwrap().alloc_id(), previous);
     }
 }

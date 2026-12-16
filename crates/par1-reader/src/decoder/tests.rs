@@ -208,19 +208,20 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
 #[test]
 fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
     use crate::{ColumnTarget, Filter, ParquetReader, Projection, ReadOptions};
+    use par1_ir::IrData;
     use par1_ir::bitmap::BitBufferBuilder;
-    use par1_ir::column::IrData;
     use par1_ir::schema::IrType;
 
     let (file, _) = two_rg_file();
     let meta = ParquetReader::open_metadata(&file, Default::default()).unwrap();
-    let evaluator = |column: &par1_ir::IrColumn, ty: &IrType| {
-        assert_eq!(*ty, IrType::Int64);
-        let IrData::Int64(values) = column.data() else {
+    let evaluator = |column: &par1_ir::IrColumn, data_type: &IrType| {
+        assert_eq!(*data_type, IrType::Int64);
+        let IrData::Int64(buf) = column.data() else {
             panic!("expected INT64")
         };
+        let values = &buf.as_slice()[column.offset()..column.offset() + column.len()];
         let mut selected = BitBufferBuilder::new(column.len());
-        for value in &values.as_slice()[column.offset()..column.offset() + column.len()] {
+        for value in values {
             selected.append(value % 2 == 0);
         }
         Ok(selected.finish_bitmap())
@@ -241,12 +242,13 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
     let mut seen = Vec::new();
     for batch in reader.by_ref() {
         let batch = batch.unwrap();
-        assert!(Arc::ptr_eq(&schema, batch.schema_arc()));
+        assert_eq!(schema.as_ref(), batch.schema());
         let values = batch.column(0).unwrap();
-        let IrData::Int64(lanes) = values.data() else {
+        let IrData::Int64(buf) = values.data() else {
             panic!("expected INT64")
         };
-        seen.extend_from_slice(&lanes.as_slice()[values.offset()..values.offset() + values.len()]);
+        let lanes = &buf.as_slice()[values.offset()..values.offset() + values.len()];
+        seen.extend_from_slice(lanes);
     }
     assert_eq!(
         seen,
@@ -284,7 +286,7 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
         let mut emitted = 0;
         loop {
             match decoder.poll_batch().unwrap() {
-                PollDecode::Ready(batch) => emitted += batch.row_count(),
+                PollDecode::Ready(batch) => emitted += batch.num_rows(),
                 PollDecode::NeedIo => {
                     let mut requests = Vec::new();
                     decoder.drain_requests(&mut requests);
@@ -367,7 +369,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     loop {
         match decoder.poll_batch().unwrap() {
             PollDecode::Ready(batch) => {
-                assert_eq!(batch.row_count(), 2);
+                assert_eq!(batch.num_rows(), 2);
                 break;
             }
             PollDecode::NeedIo => {
@@ -786,8 +788,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use par1_format::metadata::{ColumnChunkMetaData, PageEncodingStats, RowGroupMetaData};
     use par1_format::types::{Encoding, PageType};
     use par1_ir::bitmap::BitBufferBuilder;
-    use par1_ir::schema::IrType;
-    use par1_ir::{Bitmap, IrBatch, IrColumn};
+    use par1_ir::{Bitmap, IrBatch};
 
     use super::FilterMetrics;
     use super::adaptive::{AdaptiveFeedback, cold_filter_keys, rank_adaptive_filters};
@@ -801,7 +802,11 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
 
     struct DummyArrayFilter;
     impl ColumnFilter for DummyArrayFilter {
-        fn filter(&self, values: &IrColumn, _: &IrType) -> par1_format::errors::Result<Bitmap> {
+        fn filter(
+            &self,
+            values: &par1_ir::IrColumn,
+            _data_type: &par1_ir::schema::IrType,
+        ) -> par1_format::errors::Result<Bitmap> {
             let mut mask = BitBufferBuilder::new(values.len());
             mask.append_n(values.len(), true);
             Ok(mask.finish_bitmap())
@@ -882,8 +887,8 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
         Filter::Batch {
             projection: Projection::names(["fixed_small", "varlen_plain"]),
             filter: Arc::new(|batch: &IrBatch| {
-                let mut mask = BitBufferBuilder::new(batch.row_count());
-                mask.append_n(batch.row_count(), true);
+                let mut mask = BitBufferBuilder::new(batch.num_rows());
+                mask.append_n(batch.num_rows(), true);
                 Ok(mask.finish_bitmap())
             }),
         },
@@ -1068,7 +1073,7 @@ fn sparse_filter_file(rows: i64) -> Bytes {
 #[test]
 fn sparse_filtered_windows_read_output_columns_once_per_batch() {
     use arrow_array::{Int64Array, StringViewArray};
-    use par1_ir::column::IrData;
+    use par1_ir::IrData;
 
     use crate::filter::{ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
     use crate::metadata::{OpenOptions, SchemaOptions};
@@ -1111,10 +1116,11 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
             let (mut ids, mut strings) = (Vec::new(), Vec::new());
             for batch in reader.by_ref() {
                 let batch = batch.unwrap();
-                assert!(batch.row_count() <= BATCH);
-                let IrData::View { buffers, .. } = batch.column(1).unwrap().data() else {
+                assert!(batch.num_rows() <= BATCH);
+                let IrData::Utf8View(leaf) = batch.column(1).unwrap().data() else {
                     panic!("expected views")
                 };
+                let buffers = leaf.buffers();
                 if limit.is_none() {
                     // Read once over all joined windows: one packed buffer,
                     // not one per window
@@ -1149,7 +1155,7 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
 fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     use arrow_array::{Int32Array, Int64Array, StringViewArray};
     use par1_arrow::writer::{ParquetWriter, WriteOptions};
-    use par1_ir::column::IrData;
+    use par1_ir::IrData;
 
     use crate::filter::{ColumnFilter, ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
     use crate::metadata::{OpenOptions, SchemaOptions};
@@ -1163,26 +1169,13 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
             column: &par1_ir::IrColumn,
             _data_type: &par1_ir::schema::IrType,
         ) -> par1_format::errors::Result<par1_ir::Bitmap> {
-            let IrData::View { views, buffers } = column.data() else {
+            let IrData::Utf8View(view) = column.data() else {
                 panic!("expected View column");
             };
-            let slice = views.as_slice();
-            let offset = column.offset();
             let len = column.len();
             let mut out = par1_ir::bitmap::BitBufferBuilder::new(len);
-            for &v in &slice[offset..offset + len] {
-                let vlen = v as u32 as usize;
-                let hit = if vlen <= 12 {
-                    let bytes = v.to_le_bytes();
-                    bytes[4..4 + vlen].windows(6).any(|w| w == b"needle")
-                } else {
-                    let bi = (v >> 64) as u32 as usize;
-                    let bo = (v >> 96) as u32 as usize;
-                    buffers[bi].bytes()[bo..bo + vlen]
-                        .windows(6)
-                        .any(|w| w == b"needle")
-                };
-                out.append(hit);
+            for i in 0..len {
+                out.append(view.value(i).as_bytes().windows(6).any(|w| w == b"needle"));
             }
             Ok(out.finish_bitmap())
         }
@@ -1291,25 +1284,21 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
                 let batch = batch.unwrap();
                 batches_seen += 1;
                 if batch_bytes == (64 << 20) {
-                    let IrData::View {
-                        buffers: p_bufs, ..
-                    } = batch.column(2).unwrap().data()
-                    else {
+                    let IrData::Utf8View(p_leaf) = batch.column(2).unwrap().data() else {
                         panic!("expected views for payload");
                     };
+                    let p_bufs = p_leaf.buffers();
                     // OutputOnly `payload` read once over all joined windows.
                     assert!(
                         p_bufs.len() <= 1,
                         "case1 {order:?}: payload had {} buffers",
                         p_bufs.len()
                     );
-                    let IrData::View {
-                        buffers: u_bufs, ..
-                    } = batch.column(0).unwrap().data()
-                    else {
+                    let IrData::Utf8View(u_leaf) = batch.column(0).unwrap().data() else {
                         panic!("expected views for url");
                     };
-                    let u_buf_bytes: usize = u_bufs.iter().map(|b| b.bytes().len()).sum();
+                    let u_bufs = u_leaf.buffers();
+                    let u_buf_bytes: usize = u_bufs.iter().map(|b| b.len()).sum();
                     // Sparse FilterAndOutput `url` compacted away the ~140 KiB page buffers.
                     assert!(
                         u_buf_bytes < 16 * 1024,
@@ -1386,12 +1375,10 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     for batch in reader.by_ref() {
         let batch = batch.unwrap();
         batches_seen += 1;
-        let IrData::View {
-            buffers: p_bufs, ..
-        } = batch.column(2).unwrap().data()
-        else {
+        let IrData::Utf8View(p_leaf) = batch.column(2).unwrap().data() else {
             panic!("expected views for payload");
         };
+        let p_bufs = p_leaf.buffers();
         assert!(
             p_bufs.len() <= 1,
             "case2: payload had {} buffers",

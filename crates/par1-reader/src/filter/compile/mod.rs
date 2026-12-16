@@ -68,7 +68,7 @@ impl ResolvedTarget {
 
 /// Unwraps nested `Dictionary(K, V)` layers to the underlying value type `V`.
 pub(crate) fn unwrap_dictionary_value(mut dt: &IrType) -> &IrType {
-    while let IrType::Dictionary(_, value) = dt {
+    while let IrType::Dict { value, .. } = dt {
         dt = value;
     }
     dt

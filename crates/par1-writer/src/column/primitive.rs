@@ -21,7 +21,7 @@ use par1_ir::schema::{IrType, TimeUnit};
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
-use super::dict_input::{Cached, KeyedInput, Remap, keyed_state, keyed_values};
+use super::dict_input::{Cached, KeyedLeafView, Remap, keyed_state, keyed_values};
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
 #[cfg(target_endian = "little")]
@@ -249,7 +249,7 @@ struct Keyed<P> {
 impl<P: PhysicalValue> Keyed<P> {
     /// Converts the entries of the dictionary of `array`, unless they are
     /// those of the last one.
-    fn load(&mut self, array: KeyedInput<'_>, gather: GatherFn<P>) -> Result<()> {
+    fn load(&mut self, array: KeyedLeafView<'_>, gather: GatherFn<P>) -> Result<()> {
         let values = array.values;
 
         if self.entries.is_of(values) {
@@ -275,7 +275,7 @@ impl<P: PhysicalValue> Keyed<P> {
     /// of `array` to `out`, and returns them.
     fn gather<'a>(
         &self,
-        array: KeyedInput<'_>,
+        array: KeyedLeafView<'_>,
         offset: usize,
         len: usize,
         out: &'a mut Vec<P>,
@@ -401,7 +401,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
 
     /// A dictionary step of `DictionaryArray` input: maps the keys of the
     /// valid rows `offset..offset + rows` to Parquet keys.
-    fn keyed_step(&mut self, array: KeyedInput<'_>, offset: usize, rows: usize) -> Result<()> {
+    fn keyed_step(&mut self, array: KeyedLeafView<'_>, offset: usize, rows: usize) -> Result<()> {
         let unsigned = self.config.unsigned;
         let is_float = self.config.is_float;
         let keyed = &mut **self.keyed.get_or_insert_with(Box::default);

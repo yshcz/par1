@@ -1,9 +1,10 @@
 //! Top-down streaming nested leaf planner over [`ColumnInput`].
 //!
 //! Parent struct validity bitmaps and shifted list offsets are inspected
-//! strictly through [`ColumnInput::bytes`] without pinning. Only unshifted
-//! (`first == 0`) parent list offset slices (retained in [`Layer::List`]) and
-//! terminal leaf payload buffers are passed to [`ColumnInput::pin`].
+//! strictly through [`ColumnInput::bytes`] without wrapping them as [`RawBuf`].
+//! Only unshifted (`first == 0`) parent list offset slices (retained in
+//! [`Layer::List`]) and terminal leaf payload buffers are converted with
+//! [`ColumnInput::to_raw_buf`].
 
 #[cfg(test)]
 mod differential;
@@ -12,18 +13,18 @@ mod tests;
 
 use std::sync::Arc;
 
+use crate::levels::{Layer, Levels, ListOffsets, MAX_LEVEL};
 use par1_format::errors::Result;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::{IrBuf, RawBuf};
-use par1_ir::column::{Offsets, Scalar};
-use par1_ir::levels::{Layer, Levels, MAX_LEVEL};
+use par1_ir::column::Scalar;
 use par1_ir::schema::{IrField, IrType as D};
 use par1_ir::{Mask, Offset, Validity};
 use par1_kernel::bitpack::low_bits;
 
 use super::{
-    ShredError, WriteLeaf, check_flat, encoded_nullable, normalize_window, push_deferred_errors,
+    ShredError, WriteLeaf, check_flat, normalize_window, push_deferred_errors,
     required_null_message, typed_slice,
 };
 use crate::column::input::invalid;
@@ -156,8 +157,7 @@ impl Frontier {
         field: &IrField,
         child_len: usize,
         offsets_buf: C::Buf,
-        ctx: &mut C::Ctx,
-        wrap: impl FnOnce(IrBuf<O>) -> Offsets,
+        wrap: impl FnOnce(IrBuf<O>) -> ListOffsets,
     ) -> std::result::Result<Self, ShredError> {
         let start = input
             .offset()
@@ -188,14 +188,15 @@ impl Frontier {
             return Err(invalid("nonnegative monotone list offsets within child storage").into());
         }
         let layer = if first == O::ZERO {
-            // Retain the unshifted slice directly without copying, verifying
-            // that `pin` exposes the exact backing bytes validated above.
-            let pinned = input.pin(offsets_buf, ctx)?;
-            if !std::ptr::eq(pinned.as_bytes(), borrowed_offsets) {
-                return Err(invalid("consistent list offset buffer between bytes and pin").into());
+            // Share the unshifted slice directly without copying, verifying
+            // that `to_raw_buf` exposes the exact backing bytes checked above.
+            let raw = input.to_raw_buf(offsets_buf);
+            if !std::ptr::eq(raw.as_bytes(), borrowed_offsets) {
+                return Err(
+                    invalid("consistent list offset buffer between bytes and to_raw_buf").into(),
+                );
             }
-            pinned
-                .try_slice(start * O::BYTES..(end + 1) * O::BYTES)?
+            raw.try_slice(start * O::BYTES..(end + 1) * O::BYTES)?
                 .try_into_typed()?
         } else {
             IrBuf::from_vec(
@@ -355,7 +356,7 @@ impl Frontier {
             let nulls = (end - start) - reached;
             // SAFETY: `reached` counted the exact number of `true` bits appended above.
             let v = unsafe {
-                Validity::new_with_trusted_null_count(
+                Validity::with_null_count_unchecked(
                     RawBuf::from_vec(bits.into_vec()),
                     0,
                     end - start,
@@ -407,7 +408,7 @@ impl Frontier {
         valid: Option<Mask<'_>>,
         slot_count: usize,
     ) -> std::result::Result<Option<Arc<Levels>>, ShredError> {
-        let nullable = expected.is_nullable() || encoded_nullable(expected.data_type());
+        let nullable = expected.is_nullable();
         let max_def = self.deeper(u8::from(nullable))?;
         let reached = self.reach().map_or(self.len(), |m| m.valid_count());
         let present = valid.map_or(self.len(), |m| m.valid_count());
@@ -451,7 +452,6 @@ impl Frontier {
         self,
         input: C,
         expected: &IrField,
-        ctx: &mut C::Ctx,
     ) -> std::result::Result<WriteLeaf, ShredError> {
         let leaf_type = input.leaf_type()?;
         check_flat(&leaf_type)?;
@@ -464,7 +464,7 @@ impl Frontier {
         } else {
             None
         };
-        let data = normalize_window(input, self.start, self.len(), override_validity, ctx)?;
+        let data = normalize_window(input, self.start, self.len(), override_validity)?;
         let levels = self.finalize_levels(expected, data.validity(), data.len())?;
         Ok(WriteLeaf::new(data, leaf_type, levels))
     }
@@ -607,12 +607,7 @@ fn intersect(reach: Option<Mask<'_>>, valid: Mask<'_>) -> Result<(Option<Validit
     let lost = reach.map_or(len, |m| m.valid_count()) - count;
     // SAFETY: `count` counted the exact number of set bits written to `bits`.
     let mask = unsafe {
-        Validity::new_with_trusted_null_count(
-            RawBuf::from_vec(bits.into_vec()),
-            0,
-            len,
-            len - count,
-        )?
+        Validity::with_null_count_unchecked(RawBuf::from_vec(bits.into_vec()), 0, len, len - count)?
     };
     Ok((mask, lost))
 }
@@ -658,7 +653,6 @@ pub(super) fn visit_root<C: ColumnInput>(
     expected: &IrField,
     rows: usize,
     defer_null_errors: bool,
-    ctx: &mut C::Ctx,
     leaves: &mut Vec<WriteLeaf>,
 ) -> Result<()> {
     visit(
@@ -667,7 +661,6 @@ pub(super) fn visit_root<C: ColumnInput>(
         false,
         defer_null_errors,
         Frontier::root(rows),
-        ctx,
         leaves,
     )
 }
@@ -678,7 +671,6 @@ fn visit<C: ColumnInput>(
     entries: bool,
     defer_null_errors: bool,
     mut frontier: Frontier,
-    ctx: &mut C::Ctx,
     leaves: &mut Vec<WriteLeaf>,
 ) -> Result<()> {
     let rows = frontier.rows;
@@ -711,7 +703,6 @@ fn visit<C: ColumnInput>(
                         false,
                         defer_null_errors,
                         frontier.clone(),
-                        ctx,
                         leaves,
                     )?;
                 }
@@ -721,7 +712,6 @@ fn visit<C: ColumnInput>(
                     false,
                     defer_null_errors,
                     frontier,
-                    ctx,
                     leaves,
                 )?;
             }
@@ -732,8 +722,7 @@ fn visit<C: ColumnInput>(
                 expected,
                 child.len(),
                 offsets,
-                ctx,
-                Offsets::I32,
+                ListOffsets::I32,
             ));
             visit(
                 child,
@@ -741,26 +730,24 @@ fn visit<C: ColumnInput>(
                 false,
                 defer_null_errors,
                 child_frontier,
-                ctx,
                 leaves,
             )?;
         }
-        (D::Map(e_child, _), InputKind::List32 { offsets, child }) => {
+        (D::Map(map), InputKind::List32 { offsets, child }) => {
             let child_frontier = or_defer!(frontier.list::<C, i32>(
                 input,
                 expected,
                 child.len(),
                 offsets,
-                ctx,
-                Offsets::I32,
+                ListOffsets::I32,
             ));
+            let entries = map.entries_field();
             visit(
                 child,
-                e_child,
+                &entries,
                 true,
                 defer_null_errors,
                 child_frontier,
-                ctx,
                 leaves,
             )?;
         }
@@ -770,8 +757,7 @@ fn visit<C: ColumnInput>(
                 expected,
                 child.len(),
                 offsets,
-                ctx,
-                Offsets::I64,
+                ListOffsets::I64,
             ));
             visit(
                 child,
@@ -779,12 +765,11 @@ fn visit<C: ColumnInput>(
                 false,
                 defer_null_errors,
                 child_frontier,
-                ctx,
                 leaves,
             )?;
         }
         (D::FixedSizeList(e_child, expected_size), InputKind::FixedList { size, child })
-            if usize::try_from(*expected_size).ok() == Some(size as usize) =>
+            if *expected_size == size =>
         {
             let child_frontier = or_defer!(frontier.fixed_list(
                 input.offset(),
@@ -800,11 +785,10 @@ fn visit<C: ColumnInput>(
                 false,
                 defer_null_errors,
                 child_frontier,
-                ctx,
                 leaves,
             )?;
         }
-        _ => match frontier.leaf(input, expected, ctx) {
+        _ => match frontier.leaf(input, expected) {
             Ok(leaf) => leaves.push(leaf),
             Err(ShredError::RequiredNull(msg)) if defer_null_errors => {
                 leaves.push(WriteLeaf::deferred_error(

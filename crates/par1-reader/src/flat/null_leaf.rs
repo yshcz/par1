@@ -2,7 +2,6 @@
 
 use par1_format::errors::Result;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::IrData;
 use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrColumn};
 
@@ -108,7 +107,7 @@ impl NullFlatLeaf {
 impl FlatLeafDecode for NullFlatLeaf {
     fn read(&mut self, n: usize) -> Result<IrColumn> {
         let rows = self.advance(n, false)?;
-        Ok(IrColumn::new(IrData::Null, 0, rows, None)?)
+        Ok(IrColumn::from_null(rows))
     }
 
     fn read_selected(
@@ -123,7 +122,7 @@ impl FlatLeafDecode for NullFlatLeaf {
         } else {
             sel.slice(0, consumed).selected_count()
         };
-        Ok((IrColumn::new(IrData::Null, 0, selected, None)?, consumed))
+        Ok((IrColumn::from_null(selected), consumed))
     }
 
     fn skip(&mut self, n: usize) -> Result<usize> {

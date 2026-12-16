@@ -10,10 +10,11 @@
 //! with too. The arrays are valid for the checked constructors.
 
 use par1_ir::bit::BitChunks;
-use par1_ir::column::{IrBuf, IrColumn, IrData as C, IrNulls};
+use par1_ir::column::{IrBuf, IrColumn};
 use par1_ir::schema::{IrField, IrType};
+use par1_ir::{ListViewRanges, Offsets, Validity};
 
-use crate::gather::{Span, gather, null_count, offsets32, offsets64};
+use crate::gather::{Span, gather};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::levels::nested::{ListLevels, SlotLevels, count_slots, list_offsets, slot_bits};
@@ -163,10 +164,8 @@ fn at_least(x: &[u8], cap: u8) -> bool {
 }
 
 /// The validity of `bits` (of `len` slots), `None` without a null.
-fn nulls(bits: BitBufferBuilder) -> Option<IrNulls> {
-    let (bytes, len) = bits.finish();
-    Some(IrNulls::new(IrBuf::from_vec(bytes), 0, len, None).expect("bitmap covers its slots"))
-        .filter(|n| n.null_count() > 0)
+fn nulls(bits: BitBufferBuilder) -> Option<Validity> {
+    Validity::from_bitmap(bits.finish_bitmap())
 }
 
 /// The leaves of `node` and their levels: the first, and the others.
@@ -229,7 +228,7 @@ pub(super) fn assemble(
             if children.iter().any(|child| child.len() != len) || children.len() != fields.len() {
                 return Err(disagree(node, "struct child lengths"));
             }
-            Ok(IrColumn::new(C::Struct(children), 0, len, nulls)?)
+            Ok(IrColumn::from_struct(children, 0, len, nulls)?)
         }
         NodeKind::List {
             layout,
@@ -242,35 +241,25 @@ pub(super) fn assemble(
             let (offsets, validity) = lists::<i32>(node, leaves, levels, scratch)?;
             let keys = assemble(key, leaves, levels, batches, scratch)?;
             let values = assemble(value, leaves, levels, batches, scratch)?;
-            if null_count(&keys) > 0 {
+            if keys.null_count() > 0 {
                 return Err(ParquetError::general_fmt(format_args!(
                     "The map {:?} has a null key",
                     node.field.name()
                 )));
             }
-            let IrType::Map(entries, _) = node.field.data_type() else {
+            let IrType::Map(_) = node.field.data_type() else {
                 return Err(disagree(node, "type"));
             };
-            let IrType::Struct(fields) = entries.data_type() else {
-                return Err(disagree(node, "type"));
-            };
-            if fields.len() != 2 || keys.len() != values.len() {
+            if keys.len() != values.len() {
                 return Err(disagree(node, "map entry lengths"));
             }
             let entries_len = keys.len();
-            let entries = IrColumn::new(C::Struct(vec![keys, values]), 0, entries_len, None)?;
+            let entries = IrColumn::from_struct(vec![keys, values], 0, entries_len, None)?;
             check_elements(node, &offsets, &entries)?;
             let len = offsets.len() - 1;
-            Ok(IrColumn::new(
-                C::List {
-                    offsets: offsets32(offsets),
-                    sizes: None,
-                    child: Box::new(entries),
-                },
-                0,
-                len,
-                validity,
-            )?)
+            // SAFETY: `lists` produces ascending non-negative offsets and `check_elements` verified the end.
+            let offsets = unsafe { Offsets::new_unchecked(IrBuf::from_vec(offsets), 0, len) };
+            Ok(IrColumn::from_list(offsets, entries, validity)?)
         }
     }
 }
@@ -282,7 +271,7 @@ fn struct_validity(
     leaves: &[NestedLeaf],
     levels: &[LeafLevels<'_>],
     scratch: &mut Scratch,
-) -> Result<Option<IrNulls>> {
+) -> Result<Option<Validity>> {
     let ((leaf, batch), others) = leaves_of(node, leaves, levels)?;
     let first = slot_levels(node, leaf, batch);
     if first.def.is_none() {
@@ -338,7 +327,7 @@ fn lists<O: Offset>(
     leaves: &[NestedLeaf],
     levels: &[LeafLevels<'_>],
     scratch: &mut Scratch,
-) -> Result<(Vec<O>, Option<IrNulls>)> {
+) -> Result<(Vec<O>, Option<Validity>)> {
     let list = ListLevels {
         slot_def: node.slot_def,
         elem_def: node.def,
@@ -441,39 +430,46 @@ fn list_array(
     batches: &mut [LeafBatch],
     scratch: &mut Scratch,
 ) -> Result<IrColumn> {
+    if node.field.data_type().list_element().is_none() {
+        return Err(disagree(node, "type"));
+    }
     macro_rules! build {
-        ($o:ty, $offsets:expr, $view:expr) => {{
+        ($o:ty, $view:expr, $from_list:ident, $from_view:ident) => {{
             let (offsets, nulls) = lists::<$o>(node, leaves, levels, scratch)?;
             let values = assemble(element, leaves, levels, batches, scratch)?;
             check_elements(node, &offsets, &values)?;
             let len = offsets.len() - 1;
-            let sizes = if $view {
+            if $view {
                 let mut sizes = Vec::new();
                 sizes
                     .try_reserve_exact(len)
                     .map_err(|e| ParquetError::general(e.to_string()))?;
                 sizes.extend(offsets.windows(2).map(|w| w[1] - w[0]));
-                Some($offsets(sizes))
+                let mut trimmed = offsets;
+                trimmed.pop();
+                // SAFETY: `lists` yields monotonic non-negative offsets verified against `values.len()`.
+                let ranges = unsafe {
+                    ListViewRanges::new_unchecked(
+                        IrBuf::from_vec(trimmed),
+                        IrBuf::from_vec(sizes),
+                        0,
+                        len,
+                        values.len(),
+                    )
+                };
+                Ok(IrColumn::$from_view(ranges, values, nulls)?)
             } else {
-                None
-            };
-            Ok(IrColumn::new(
-                C::List {
-                    offsets: $offsets(offsets),
-                    sizes,
-                    child: Box::new(values),
-                },
-                0,
-                len,
-                nulls,
-            )?)
+                // SAFETY: `lists` yields monotonic non-negative offsets verified against `values.len()`.
+                let offsets = unsafe { Offsets::new_unchecked(IrBuf::from_vec(offsets), 0, len) };
+                Ok(IrColumn::$from_list(offsets, values, nulls)?)
+            }
         }};
     }
     match layout {
-        ListLayout::List => build!(i32, offsets32, false),
-        ListLayout::LargeList => build!(i64, offsets64, false),
-        ListLayout::ListView => build!(i32, offsets32, true),
-        ListLayout::LargeListView => build!(i64, offsets64, true),
+        ListLayout::List => build!(i32, false, from_list, from_list_view),
+        ListLayout::LargeList => build!(i64, false, from_large_list, from_large_list_view),
+        ListLayout::ListView => build!(i32, true, from_list, from_list_view),
+        ListLayout::LargeListView => build!(i64, true, from_large_list, from_large_list_view),
         ListLayout::FixedSizeList(size) => {
             let (offsets, nulls) = lists::<i32>(node, leaves, levels, scratch)?;
             let values = assemble(element, leaves, levels, batches, scratch)?;
@@ -491,7 +487,7 @@ fn list_array(
 /// The size of a fixed-size list, the estimated bytes each null or empty
 /// list of it is padded with, and the most all of those may take.
 struct Fixed {
-    size: i32,
+    size: u32,
     pad: u64,
     max_padding: u64,
 }
@@ -510,10 +506,19 @@ fn fixed_size_list(
     element: &Node,
     fixed: Fixed,
     offsets: &[i32],
-    nulls: Option<IrNulls>,
+    nulls: Option<Validity>,
     values: IrColumn,
 ) -> Result<IrColumn> {
+    if node.field.data_type().list_element().is_none() {
+        return Err(disagree(node, "type"));
+    }
     let size = fixed.size;
+    let size_i32 = i32::try_from(size).map_err(|_| {
+        ParquetError::general_fmt(format_args!(
+            "Fixed-size list {:?} size {size} exceeds i32::MAX",
+            node.field.name()
+        ))
+    })?;
     let misaligned = |len: i32| {
         ParquetError::general_fmt(format_args!(
             "A list of field {:?} has {len} elements, not {size}",
@@ -525,22 +530,14 @@ fn fixed_size_list(
         // Ascending offsets: no overflow
         match w[1] - w[0] {
             0 => padded += usize::from(size > 0),
-            l if l == size => {}
+            l if l == size_i32 => {}
             l => return Err(misaligned(l)),
         }
     }
     let lists = offsets.len() - 1;
-    let size_len = usize::try_from(size).map_err(|_| misaligned(0))?;
+    let size_len = size as usize;
     if padded == 0 {
-        return Ok(IrColumn::new(
-            C::FixedSizeList {
-                size: size_len,
-                child: Box::new(values),
-            },
-            0,
-            lists,
-            nulls,
-        )?);
+        return Ok(IrColumn::from_fixed_list(size, values, 0, lists, nulls)?);
     }
 
     let bytes = (padded as u64).checked_mul(fixed.pad);
@@ -555,10 +552,11 @@ fn fixed_size_list(
         )));
     }
     lists.checked_mul(size_len).ok_or_else(|| misaligned(0))?;
+    let values_ref = &values;
     let mut spans: Vec<Span<'_>> = Vec::new();
     for w in offsets.windows(2) {
         let (start, end) = (w[0] as usize, w[1] as usize);
-        let source = (start != end).then_some((&values, start));
+        let source = (start != end).then_some((values_ref, start));
         if let Some(last) = spans.last_mut()
             && match (last.source, source) {
                 (None, None) => true,
@@ -579,15 +577,7 @@ fn fixed_size_list(
     }
     let field = padding_field(element);
     let child = gather(field.data_type(), field.is_nullable(), &spans)?;
-    Ok(IrColumn::new(
-        C::FixedSizeList {
-            size: size_len,
-            child: Box::new(child),
-        },
-        0,
-        lists,
-        nulls,
-    )?)
+    Ok(IrColumn::from_fixed_list(size, child, 0, lists, nulls)?)
 }
 
 /// Required storage nodes get valid defaults, even if the requested schema
@@ -719,7 +709,7 @@ mod tests {
 
         // Struct node at def=1, slot_def=0, slot_rep=0 with two leaves (flat + repeated).
         let struct_node = Node {
-            field: IrField::new("s", IrType::Struct(vec![]), true),
+            field: IrField::new("s", IrType::Struct(Box::new([])), true),
             def: 1,
             rep: 0,
             slot_def: 0,

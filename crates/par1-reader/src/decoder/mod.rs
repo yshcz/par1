@@ -29,6 +29,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrBatch;
+use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrSchema;
 
 use crate::filter::compile::FilterPlan;
@@ -388,6 +389,9 @@ pub struct FileDecoder {
     failed: bool,
     /// The counters of finished and reported row group decoders, and of skips.
     metrics: DecodeMetrics,
+    /// Reusable payload and validity buffer pool retained across row groups
+    /// for [`Self::poll_batch_into`].
+    pub(super) pool: BufPool,
 }
 
 impl FileDecoder {
@@ -452,6 +456,7 @@ impl FileDecoder {
             error: None,
             failed: false,
             metrics: DecodeMetrics::default(),
+            pool: BufPool::new(),
         }
     }
 
@@ -773,13 +778,59 @@ impl FileDecoder {
 
     /// Advances the read and decodes the next batch in place.
     pub fn poll_batch(&mut self) -> Result<PollDecode<IrBatch>> {
+        self.poll_batch_inner(false)
+    }
+
+    /// Returns uniquely owned allocations in `batch` to this decoder's pool
+    /// immediately unless the decoder has already failed.
+    pub(crate) fn recycle_batch(&mut self, batch: IrBatch) {
+        if !self.failed {
+            batch.recycle_into(&mut self.pool);
+        }
+    }
+
+    /// Recycles any uniquely owned allocations held by `*slot` into this
+    /// decoder's pool (kept warm across row groups) and advances the read,
+    /// writing the next ready batch into `*slot`.
+    pub fn poll_batch_into(&mut self, slot: &mut Option<IrBatch>) -> Result<PollDecode<()>> {
+        if let Some(prev) = slot.take() {
+            self.recycle_batch(prev);
+        }
+        match self.poll_batch_inner(true) {
+            Ok(PollDecode::Ready(batch)) => {
+                *slot = Some(batch);
+                Ok(PollDecode::Ready(()))
+            }
+            Ok(PollDecode::RowGroupSkipped { row_group, reason }) => {
+                Ok(PollDecode::RowGroupSkipped { row_group, reason })
+            }
+            Ok(PollDecode::NeedIo) => Ok(PollDecode::NeedIo),
+            Ok(PollDecode::Finished) => {
+                self.pool.clear();
+                Ok(PollDecode::Finished)
+            }
+            Err(err) => {
+                self.pool.clear();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn clear_pool(&mut self) {
+        self.pool.clear();
+    }
+
+    fn poll_batch_inner(&mut self, pooled: bool) -> Result<PollDecode<IrBatch>> {
         loop {
             self.check_failed()?;
             if let Some(rg) = &mut self.current {
                 if rg.is_dynamic() {
                     rg.sync_budget(self.offset_left, self.limit_left);
                 }
-                let next = rg.next_batch();
+                let next = rg.with_pool(
+                    pooled.then_some(&mut self.pool),
+                    RowGroupDecoder::next_batch,
+                );
                 if rg.is_dynamic() {
                     self.offset_left = rg.offset_remaining();
                     self.limit_left = rg.limit_remaining();
@@ -812,7 +863,7 @@ impl FileDecoder {
             }
 
             if matches!(self.head, Some(LoadingRowGroup::FilterFirst(_))) {
-                let step = self.step_filter_first_batch();
+                let step = self.step_filter_first_batch(pooled);
                 match self.guard(step)? {
                     FilterFirstBatchStep::Ready(batch) => return Ok(PollDecode::Ready(batch)),
                     FilterFirstBatchStep::RowGroupSkipped { row_group, reason } => {

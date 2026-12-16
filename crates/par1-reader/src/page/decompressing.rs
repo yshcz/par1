@@ -19,7 +19,8 @@ use super::pool::{PageBuffer, PagePool};
 use super::{Body, Pages, SharedPageCache, general, reserve_page};
 
 /// Incremental decompression handle for a single compressed page body backed
-/// by an exclusively owned [`PagePool`] buffer until sealed or dropped.
+/// by an exclusively owned [`PagePool`] buffer until converted into a
+/// [`PageBuffer`] or dropped.
 ///
 /// Forms the middle stage of the `DataHeader -> DecompressingPage -> PageBuffer`
 /// lifecycle: the backing `Vec<u8>` is never shared as immutable [`Bytes`]

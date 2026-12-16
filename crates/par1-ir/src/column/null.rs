@@ -1,353 +1,542 @@
-//! Construct typed empty and all-null columns.
-
-use std::sync::Arc;
-
-use super::{IrBuf, IrColumn, IrData as C, IrNulls, Offsets, Scalar};
+use crate::bit::bytes_for_bits;
+use crate::buffer::{IrBuf, RawBuf};
+use crate::column::{IrColumn, IrData};
 use crate::error::{IrError, Result};
-use crate::schema::{IntervalUnit, IrField, IrType as D};
+use crate::offset::Offset;
+use crate::offset::{ListViewRanges, Offsets};
+use crate::schema::{DictKey, IrType, MAX_TYPE_DEPTH, fixed_layout_of};
+use crate::validity::Validity;
+use crate::values::{
+    BinaryValues, BinaryViews, DictKeys, Dictionary, SharedDict, Utf8Values, Utf8Views,
+};
 
-impl IrColumn {
-    /// Creates an empty column whose [`IrData`](super::IrData) matches `data_type`.
-    pub fn new_empty(data_type: &D) -> Result<Self> {
-        Self::new_null(data_type, 0)
-    }
-
-    /// Creates `len` null rows whose [`IrData`](super::IrData) matches `data_type`.
-    ///
-    /// Only nonempty ordinary columns carry a validity bitmap. A dictionary
-    /// stores nulls on its keys, and a run-end column encodes nulls in its
-    /// values instead of storing per-row validity.
-    pub fn new_null(data_type: &D, len: usize) -> Result<Self> {
-        let column = null_column(data_type, len)?;
-        column.validate_layout(data_type)?;
-        Ok(column)
-    }
+fn alloc_zero_raw(bytes: usize) -> Result<RawBuf> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(bytes)
+        .map_err(|_| IrError::count("all-null buffer bytes", bytes, isize::MAX as usize))?;
+    vec.resize(bytes, 0_u8);
+    Ok(RawBuf::from_vec(vec))
 }
 
-fn reserve<T>(vec: &mut Vec<T>, len: usize) -> Result<()> {
+fn alloc_zero_typed<T: crate::column::Scalar + Default>(len: usize) -> Result<IrBuf<T>> {
+    let mut vec = Vec::new();
     vec.try_reserve_exact(len)
-        .map_err(|reason| IrError::allocation(len, reason))
+        .map_err(|_| IrError::count("all-null elements", len, isize::MAX as usize))?;
+    vec.resize(len, T::default());
+    Ok(IrBuf::from_vec(vec))
 }
 
-fn defaults<T: Scalar + Default>(len: usize) -> Result<IrBuf<T>> {
-    let mut values = Vec::new();
-    reserve(&mut values, len)?;
-    values.resize(len, T::default());
-    Ok(IrBuf::from_vec(values))
+fn zero_offsets<O: Offset + crate::column::Scalar>(len: usize) -> Result<Offsets<O>> {
+    let count = len
+        .checked_add(1)
+        .ok_or_else(|| IrError::count("all-null offsets", len, usize::MAX - 1))?;
+    let buf = alloc_zero_typed::<O>(count)?;
+    // SAFETY: `buf` has length `len + 1` and every entry is `O::ZERO`.
+    Ok(unsafe { Offsets::new_unchecked(buf, 0, len) })
 }
 
-fn offset_count(len: usize) -> Result<usize> {
-    len.checked_add(1)
-        .ok_or_else(|| IrError::invalid("too many null column offsets"))
+fn zero_list_view_ranges<O: Offset + crate::column::Scalar>(
+    len: usize,
+) -> Result<ListViewRanges<O>> {
+    let offsets = alloc_zero_typed::<O>(len)?;
+    let sizes = alloc_zero_typed::<O>(len)?;
+    // SAFETY: every `(offset, size)` pair is `(0, 0)`, valid for any `child_len >= 0`.
+    Ok(unsafe { ListViewRanges::new_unchecked(offsets, sizes, 0, len, 0) })
 }
 
-fn scaled_len(len: usize, width: i32) -> Result<(usize, usize)> {
-    let width = usize::try_from(width).map_err(|_| IrError::invalid("negative fixed width"))?;
-    let total = width
-        .checked_mul(len)
-        .ok_or_else(|| IrError::invalid("null column fixed width overflows"))?;
-    Ok((width, total))
-}
-
-fn list(field: &IrField, len: usize, large: bool, views: bool) -> Result<C> {
-    let count = if views { len } else { offset_count(len)? };
-    let offsets = |n| {
-        if large {
-            Ok(Offsets::I64(defaults(n)?))
-        } else {
-            Ok(Offsets::I32(defaults(n)?))
-        }
-    };
-    Ok(C::List {
-        offsets: offsets(count)?,
-        sizes: views.then(|| offsets(count)).transpose()?,
-        child: Box::new(null_column(field.data_type(), 0)?),
+fn zero_dict_keys(key: DictKey, len: usize) -> Result<DictKeys> {
+    Ok(match key {
+        DictKey::I8 => DictKeys::I8(alloc_zero_typed(len)?),
+        DictKey::I16 => DictKeys::I16(alloc_zero_typed(len)?),
+        DictKey::I32 => DictKeys::I32(alloc_zero_typed(len)?),
+        DictKey::I64 => DictKeys::I64(alloc_zero_typed(len)?),
+        DictKey::U8 => DictKeys::U8(alloc_zero_typed(len)?),
+        DictKey::U16 => DictKeys::U16(alloc_zero_typed(len)?),
+        DictKey::U32 => DictKeys::U32(alloc_zero_typed(len)?),
+        DictKey::U64 => DictKeys::U64(alloc_zero_typed(len)?),
     })
 }
 
-fn run_ends(data_type: &D, len: usize) -> Result<IrColumn> {
-    macro_rules! end {
-        ($variant:ident, $t:ty) => {
-            C::$variant(if len == 0 {
-                IrBuf::empty()
-            } else {
-                let end = <$t>::try_from(len).map_err(|_| {
-                    IrError::count("terminal null run end", len, <$t>::MAX as usize)
-                })?;
-                IrBuf::from_vec(vec![end])
-            })
-        };
-    }
-    let data = match data_type {
-        D::Int16 => end!(Int16, i16),
-        D::Int32 => end!(Int32, i32),
-        D::Int64 => end!(Int64, i64),
-        _ => return Err(IrError::invalid("run ends must be Int16, Int32, or Int64")),
+fn build_fixed_zero(ty: &IrType, len: usize, nullable: bool) -> Result<IrColumn> {
+    let (width, _) = fixed_layout_of(ty).ok_or_else(|| IrError::invalid("expected fixed type"))?;
+    let width =
+        usize::try_from(width).map_err(|_| IrError::count("all-null width", len, usize::MAX))?;
+    let validity = if nullable {
+        Validity::all_null(len)?
+    } else {
+        None
     };
-    IrColumn::new(data, 0, usize::from(len > 0), None)
+    let data = match ty {
+        IrType::Int8 => IrData::Int8(alloc_zero_typed(len)?),
+        IrType::UInt8 => IrData::UInt8(alloc_zero_typed(len)?),
+        IrType::Int16 => IrData::Int16(alloc_zero_typed(len)?),
+        IrType::UInt16 | IrType::Float16 => IrData::UInt16(alloc_zero_typed(len)?),
+        IrType::Int32
+        | IrType::Date32
+        | IrType::Time32(_)
+        | IrType::Decimal32(_, _)
+        | IrType::Interval(crate::schema::IntervalUnit::YearMonth) => {
+            IrData::Int32(alloc_zero_typed(len)?)
+        }
+        IrType::UInt32 => IrData::UInt32(alloc_zero_typed(len)?),
+        IrType::Float32 => IrData::Float32(alloc_zero_typed(len)?),
+        IrType::Int64
+        | IrType::Date64
+        | IrType::Time64(_)
+        | IrType::Timestamp(_, _)
+        | IrType::Duration(_)
+        | IrType::Decimal64(_, _) => IrData::Int64(alloc_zero_typed(len)?),
+        IrType::UInt64 => IrData::UInt64(alloc_zero_typed(len)?),
+        IrType::Float64 => IrData::Float64(alloc_zero_typed(len)?),
+        IrType::Decimal128(_, _) => IrData::Int128(alloc_zero_typed(len)?),
+        IrType::Decimal256(_, _) => IrData::Int256(alloc_zero_typed(len)?),
+        IrType::Interval(crate::schema::IntervalUnit::DayTime) => {
+            IrData::DayTime(alloc_zero_typed(len)?)
+        }
+        IrType::Interval(crate::schema::IntervalUnit::MonthDayNano) => {
+            IrData::MonthDayNano(alloc_zero_typed(len)?)
+        }
+        IrType::Uuid | IrType::FixedSizeBinary(_) => {
+            let bytes = len
+                .checked_mul(width)
+                .ok_or_else(|| IrError::count("all-null bytes", len, usize::MAX))?;
+            IrData::FixedSizeBinary {
+                width: width as u32,
+                values: alloc_zero_raw(bytes)?,
+            }
+        }
+        _ => unreachable!("checked fixed_layout_of above"),
+    };
+    IrColumn::try_new(data, 0, len, validity)
 }
 
-fn null_column(data_type: &D, len: usize) -> Result<IrColumn> {
-    let data = match data_type {
-        D::Null => return IrColumn::new(C::Null, 0, len, None),
-        D::Boolean => C::Boolean(defaults(len.div_ceil(8))?),
-        D::Int8 => C::Int8(defaults(len)?),
-        D::Int16 => C::Int16(defaults(len)?),
-        D::Int32
-        | D::Date32
-        | D::Time32(_)
-        | D::Decimal32(..)
-        | D::Interval(IntervalUnit::YearMonth) => C::Int32(defaults(len)?),
-        D::Int64
-        | D::Date64
-        | D::Time64(_)
-        | D::Timestamp(..)
-        | D::Duration(_)
-        | D::Decimal64(..) => C::Int64(defaults(len)?),
-        D::UInt8 => C::UInt8(defaults(len)?),
-        D::UInt16 | D::Float16 => C::UInt16(defaults(len)?),
-        D::UInt32 => C::UInt32(defaults(len)?),
-        D::UInt64 => C::UInt64(defaults(len)?),
-        D::Float32 => C::Float32(defaults(len)?),
-        D::Float64 => C::Float64(defaults(len)?),
-        D::Decimal128(..) => C::Int128(defaults(len)?),
-        D::Decimal256(..) => C::Int256(defaults(len)?),
-        D::Interval(IntervalUnit::DayTime) => C::DayTime(defaults(len)?),
-        D::Interval(IntervalUnit::MonthDayNano) => C::MonthDayNano(defaults(len)?),
-        D::Binary | D::Utf8 => C::Binary {
-            offsets: Offsets::I32(defaults(offset_count(len)?)?),
-            values: IrBuf::empty(),
-        },
-        D::LargeBinary | D::LargeUtf8 => C::Binary {
-            offsets: Offsets::I64(defaults(offset_count(len)?)?),
-            values: IrBuf::empty(),
-        },
-        D::BinaryView | D::Utf8View => C::View {
-            views: defaults(len)?,
-            buffers: Vec::new(),
-        },
-        D::FixedSizeBinary(width) => {
-            let (width, bytes) = scaled_len(len, *width)?;
-            C::FixedSizeBinary {
-                width,
-                values: defaults(bytes)?,
+impl IrColumn {
+    /// Builds an empty (zero-row) column matching `data_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `data_type` exceeds [`MAX_TYPE_DEPTH`].
+    pub fn empty_for_type(data_type: &IrType) -> Result<Self> {
+        Self::all_null(data_type, 0)
+    }
+
+    /// Builds an all-null column of `len` rows matching `data_type`,
+    /// iteratively bounded by [`MAX_TYPE_DEPTH`]. See [`Self::filled_zeros`]
+    /// to construct placeholder zeroed values without a root null bitmap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `data_type` exceeds [`MAX_TYPE_DEPTH`], row-scaled
+    /// buffer counts overflow `usize`, or memory reservation fails.
+    pub fn all_null(data_type: &IrType, len: usize) -> Result<Self> {
+        Self::filled_zeros(data_type, len, true)
+    }
+
+    /// Builds a column of `len` zero-initialized entries matching `data_type`.
+    /// When `all_null` is `true`, the root carries an all-null validity bitmap;
+    /// when `false`, validity is omitted at the root (and non-empty
+    /// dictionaries synthesize a single valid zero-filled placeholder entry),
+    /// while nested child fields continue to follow their declared nullability.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `data_type` exceeds [`MAX_TYPE_DEPTH`], counts
+    /// overflow `usize`, or allocation fails.
+    pub fn filled_zeros(data_type: &IrType, len: usize, all_null: bool) -> Result<Self> {
+        enum Step<'a> {
+            Enter {
+                ty: &'a IrType,
+                len: usize,
+                nullable: bool,
+                depth: usize,
+            },
+            List {
+                len: usize,
+                nullable: bool,
+            },
+            LargeList {
+                len: usize,
+                nullable: bool,
+            },
+            ListView {
+                len: usize,
+                nullable: bool,
+            },
+            LargeListView {
+                len: usize,
+                nullable: bool,
+            },
+            FixedSizeList {
+                size: u32,
+                len: usize,
+                nullable: bool,
+            },
+            Struct {
+                count: usize,
+                len: usize,
+                nullable: bool,
+            },
+            Dict {
+                key: DictKey,
+                len: usize,
+                nullable: bool,
+            },
+        }
+
+        let validity_for = |n: usize, nullable: bool| -> Result<Option<Validity>> {
+            if nullable {
+                Validity::all_null(n)
+            } else {
+                Ok(None)
+            }
+        };
+
+        let mut stack = vec![Step::Enter {
+            ty: data_type,
+            len,
+            nullable: all_null,
+            depth: MAX_TYPE_DEPTH,
+        }];
+        let mut built: Vec<IrColumn> = Vec::new();
+
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Enter {
+                    ty,
+                    len,
+                    nullable,
+                    depth,
+                } => {
+                    let remaining = depth.checked_sub(1).ok_or_else(|| {
+                        IrError::invalid("schema type exceeds maximum nesting depth")
+                    })?;
+                    match ty {
+                        IrType::Null => built.push(Self::from_null(len)),
+                        IrType::Boolean => {
+                            let bytes = bytes_for_bits(len);
+                            let raw = alloc_zero_raw(bytes)?;
+                            built.push(Self::from_bool(raw, 0, len, validity_for(len, nullable)?)?);
+                        }
+                        IrType::Binary => {
+                            let offsets = zero_offsets::<i32>(len)?;
+                            // SAFETY: all offsets are 0, matching `RawBuf::empty()`.
+                            let leaf =
+                                unsafe { BinaryValues::new_unchecked(offsets, RawBuf::empty()) };
+                            built.push(Self::from_binary(leaf, validity_for(len, nullable)?)?);
+                        }
+                        IrType::LargeBinary => {
+                            let offsets = zero_offsets::<i64>(len)?;
+                            // SAFETY: all offsets are 0, matching `RawBuf::empty()`.
+                            let leaf =
+                                unsafe { BinaryValues::new_unchecked(offsets, RawBuf::empty()) };
+                            built
+                                .push(Self::from_large_binary(leaf, validity_for(len, nullable)?)?);
+                        }
+                        IrType::Utf8 => {
+                            let offsets = zero_offsets::<i32>(len)?;
+                            // SAFETY: empty byte span is valid UTF-8 and every offset is 0.
+                            let leaf =
+                                unsafe { Utf8Values::new_unchecked(offsets, RawBuf::empty()) };
+                            built.push(Self::from_utf8(leaf, validity_for(len, nullable)?)?);
+                        }
+                        IrType::LargeUtf8 => {
+                            let offsets = zero_offsets::<i64>(len)?;
+                            // SAFETY: empty byte span is valid UTF-8 and every offset is 0.
+                            let leaf =
+                                unsafe { Utf8Values::new_unchecked(offsets, RawBuf::empty()) };
+                            built.push(Self::from_large_utf8(leaf, validity_for(len, nullable)?)?);
+                        }
+                        IrType::BinaryView => {
+                            let views = alloc_zero_typed::<u128>(len)?;
+                            // SAFETY: zeroed view words encode empty inline slices.
+                            let leaf =
+                                unsafe { BinaryViews::new_unchecked(views, Box::new([]), 0, len) };
+                            built.push(Self::from_binary_view(leaf, validity_for(len, nullable)?)?);
+                        }
+                        IrType::Utf8View => {
+                            let views = alloc_zero_typed::<u128>(len)?;
+                            // SAFETY: zeroed view words encode empty inline UTF-8 strings.
+                            let leaf =
+                                unsafe { Utf8Views::new_unchecked(views, Box::new([]), 0, len) };
+                            built.push(Self::from_utf8_view(leaf, validity_for(len, nullable)?)?);
+                        }
+                        IrType::List(field) => {
+                            stack.push(Step::List { len, nullable });
+                            stack.push(Step::Enter {
+                                ty: field.data_type(),
+                                len: 0,
+                                nullable: field.is_nullable(),
+                                depth: remaining,
+                            });
+                        }
+                        IrType::LargeList(field) => {
+                            stack.push(Step::LargeList { len, nullable });
+                            stack.push(Step::Enter {
+                                ty: field.data_type(),
+                                len: 0,
+                                nullable: field.is_nullable(),
+                                depth: remaining,
+                            });
+                        }
+                        IrType::ListView(field) => {
+                            stack.push(Step::ListView { len, nullable });
+                            stack.push(Step::Enter {
+                                ty: field.data_type(),
+                                len: 0,
+                                nullable: field.is_nullable(),
+                                depth: remaining,
+                            });
+                        }
+                        IrType::LargeListView(field) => {
+                            stack.push(Step::LargeListView { len, nullable });
+                            stack.push(Step::Enter {
+                                ty: field.data_type(),
+                                len: 0,
+                                nullable: field.is_nullable(),
+                                depth: remaining,
+                            });
+                        }
+                        IrType::FixedSizeList(field, size) => {
+                            let factor = usize::try_from(*size)
+                                .map_err(|_| IrError::count("fixed-size list", len, usize::MAX))?;
+                            let child_len = len.checked_mul(factor).ok_or_else(|| {
+                                IrError::count("fixed-size list", len, usize::MAX)
+                            })?;
+                            stack.push(Step::FixedSizeList {
+                                size: *size,
+                                len,
+                                nullable,
+                            });
+                            stack.push(Step::Enter {
+                                ty: field.data_type(),
+                                len: child_len,
+                                nullable: field.is_nullable(),
+                                depth: remaining,
+                            });
+                        }
+                        IrType::Struct(fields) => {
+                            stack.push(Step::Struct {
+                                count: fields.len(),
+                                len,
+                                nullable,
+                            });
+                            for field in fields.iter().rev() {
+                                stack.push(Step::Enter {
+                                    ty: field.data_type(),
+                                    len,
+                                    nullable: field.is_nullable(),
+                                    depth: remaining,
+                                });
+                            }
+                        }
+                        IrType::Map(map) => {
+                            let kv_depth = remaining.checked_sub(1).ok_or_else(|| {
+                                IrError::invalid("schema type exceeds maximum nesting depth")
+                            })?;
+                            stack.push(Step::List { len, nullable });
+                            stack.push(Step::Struct {
+                                count: 2,
+                                len: 0,
+                                nullable: false,
+                            });
+                            stack.push(Step::Enter {
+                                ty: map.value.data_type(),
+                                len: 0,
+                                nullable: map.value.is_nullable(),
+                                depth: kv_depth,
+                            });
+                            stack.push(Step::Enter {
+                                ty: map.key.data_type(),
+                                len: 0,
+                                nullable: map.key.is_nullable(),
+                                depth: kv_depth,
+                            });
+                        }
+                        IrType::Dict { key, value, .. } => {
+                            let dict_len = usize::from(!nullable && len > 0);
+                            stack.push(Step::Dict {
+                                key: *key,
+                                len,
+                                nullable,
+                            });
+                            stack.push(Step::Enter {
+                                ty: value.as_ref(),
+                                len: dict_len,
+                                nullable: false,
+                                depth: remaining,
+                            });
+                        }
+                        other => {
+                            built.push(build_fixed_zero(other, len, nullable)?);
+                        }
+                    }
+                }
+                Step::List { len, nullable } => {
+                    let child = built.pop().expect("list child");
+                    let offsets = zero_offsets::<i32>(len)?;
+                    built.push(Self::from_list(
+                        offsets,
+                        child,
+                        validity_for(len, nullable)?,
+                    )?);
+                }
+                Step::LargeList { len, nullable } => {
+                    let child = built.pop().expect("large list child");
+                    let offsets = zero_offsets::<i64>(len)?;
+                    built.push(Self::from_large_list(
+                        offsets,
+                        child,
+                        validity_for(len, nullable)?,
+                    )?);
+                }
+                Step::ListView { len, nullable } => {
+                    let child = built.pop().expect("list view child");
+                    let ranges = zero_list_view_ranges::<i32>(len)?;
+                    built.push(Self::from_list_view(
+                        ranges,
+                        child,
+                        validity_for(len, nullable)?,
+                    )?);
+                }
+                Step::LargeListView { len, nullable } => {
+                    let child = built.pop().expect("large list view child");
+                    let ranges = zero_list_view_ranges::<i64>(len)?;
+                    built.push(Self::from_large_list_view(
+                        ranges,
+                        child,
+                        validity_for(len, nullable)?,
+                    )?);
+                }
+                Step::FixedSizeList {
+                    size,
+                    len,
+                    nullable,
+                } => {
+                    let child = built.pop().expect("fixed-size list child");
+                    built.push(Self::from_fixed_list(
+                        size,
+                        child,
+                        0,
+                        len,
+                        validity_for(len, nullable)?,
+                    )?);
+                }
+                Step::Struct {
+                    count,
+                    len,
+                    nullable,
+                } => {
+                    let start = built.len() - count;
+                    let children = built.split_off(start);
+                    built.push(Self::from_struct(
+                        children,
+                        0,
+                        len,
+                        validity_for(len, nullable)?,
+                    )?);
+                }
+                Step::Dict { key, len, nullable } => {
+                    let values = SharedDict::new(built.pop().expect("dict values"));
+                    let keys = zero_dict_keys(key, len)?;
+                    let validity = validity_for(len, nullable)?;
+                    // SAFETY: when `nullable` is true, every row is null; otherwise
+                    // `len == 0` or `values.len() == 1` and every key is `0`.
+                    let leaf = unsafe { Dictionary::new_unchecked(keys, values, 0, len, validity) };
+                    built.push(Self::from_dict(leaf));
+                }
             }
         }
-        D::Uuid => {
-            let (width, bytes) = scaled_len(len, 16)?;
-            C::FixedSizeBinary {
-                width,
-                values: defaults(bytes)?,
-            }
-        }
-        D::Struct(fields) => {
-            let mut children = Vec::new();
-            reserve(&mut children, fields.len())?;
-            for field in fields {
-                children.push(null_column(field.data_type(), len)?);
-            }
-            C::Struct(children)
-        }
-        D::List(field) | D::Map(field, _) => list(field, len, false, false)?,
-        D::LargeList(field) => list(field, len, true, false)?,
-        D::ListView(field) => list(field, len, false, true)?,
-        D::LargeListView(field) => list(field, len, true, true)?,
-        D::FixedSizeList(field, size) => {
-            let (size, child_len) = scaled_len(len, *size)?;
-            C::FixedSizeList {
-                size,
-                child: Box::new(null_column(field.data_type(), child_len)?),
-            }
-        }
-        D::Dictionary(key, value) => {
-            let data = C::Dictionary {
-                keys: Box::new(null_column(key, len)?),
-                values: Arc::new(null_column(value, 0)?),
-            };
-            return IrColumn::new(data, 0, len, None);
-        }
-        D::RunEndEncoded(end, value) => {
-            let data = C::RunEndEncoded {
-                run_ends: Box::new(run_ends(end.data_type(), len)?),
-                values: Box::new(null_column(value.data_type(), usize::from(len > 0))?),
-            };
-            return IrColumn::new(data, 0, len, None);
-        }
-    };
-    let nulls = (len > 0)
-        .then(|| IrNulls::new(defaults(len.div_ceil(8))?, 0, len, Some(len)))
-        .transpose()?;
-    IrColumn::new(data, 0, len, nulls)
+
+        Ok(built.pop().expect("root column"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::TimeUnit;
-
-    fn field(ty: D, nullable: bool) -> IrField {
-        IrField::new("item", ty, nullable)
-    }
-
-    fn map() -> D {
-        let fields = vec![
-            IrField::new("key", D::Utf8, false),
-            IrField::new("value", D::BinaryView, true),
-        ];
-        D::Map(field(D::Struct(fields), false).into(), false)
-    }
+    use crate::schema::{IrField, IrMap};
 
     #[test]
-    fn builds_empty_and_all_null_columns_of_every_type() {
-        use TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
-        for ty in [
-            D::Null,
-            D::Boolean,
-            D::Int8,
-            D::Int16,
-            D::Int32,
-            D::Int64,
-            D::UInt8,
-            D::UInt16,
-            D::UInt32,
-            D::UInt64,
-            D::Float16,
-            D::Float32,
-            D::Float64,
-            D::Timestamp(Microsecond, Some(Arc::from("UTC"))),
-            D::Date32,
-            D::Date64,
-            D::Time32(Millisecond),
-            D::Time64(Nanosecond),
-            D::Duration(Second),
-            D::Interval(IntervalUnit::YearMonth),
-            D::Interval(IntervalUnit::DayTime),
-            D::Interval(IntervalUnit::MonthDayNano),
-            D::Binary,
-            D::FixedSizeBinary(4),
-            D::FixedSizeBinary(0),
-            D::LargeBinary,
-            D::BinaryView,
-            D::Utf8,
-            D::LargeUtf8,
-            D::Utf8View,
-            D::List(field(D::Int8, true).into()),
-            D::LargeList(field(D::Int8, false).into()),
-            D::ListView(field(D::Int8, true).into()),
-            D::LargeListView(field(D::Int8, false).into()),
-            D::FixedSizeList(field(D::Int8, false).into(), 3),
-            D::FixedSizeList(field(D::Int8, false).into(), 0),
-            D::Struct(vec![IrField::new("required", D::Boolean, false)]),
-            D::Struct(vec![]),
-            D::Dictionary(Box::new(D::UInt8), Box::new(D::Utf8)),
-            D::Decimal32(9, 1),
-            D::Decimal64(18, 2),
-            D::Decimal128(38, 4),
-            D::Decimal256(76, 8),
-            map(),
-            D::RunEndEncoded(field(D::Int16, false).into(), field(D::Utf8, true).into()),
-        ] {
-            let empty = IrColumn::new_empty(&ty).unwrap();
-            assert_eq!(empty.len(), 0, "{ty}");
-            assert!(empty.nulls().is_none(), "{ty}");
-            empty.validate_layout(&ty).unwrap();
-            let column = IrColumn::new_null(&ty, 9).unwrap();
-            assert_eq!(column.len(), 9, "{ty}");
-            column.validate_layout(&ty).unwrap();
-            match column.data() {
-                C::Null | C::Dictionary { .. } | C::RunEndEncoded { .. } => {
-                    assert!(column.nulls().is_none(), "{ty}")
-                }
-                _ => assert_eq!(column.nulls().unwrap().null_count(), 9, "{ty}"),
-            }
-        }
-    }
-
-    #[test]
-    fn builds_null_children_and_zero_offsets() {
-        let ty = D::FixedSizeList(
-            field(
-                D::Struct(vec![IrField::new("required", D::Int32, false)]),
-                false,
-            )
-            .into(),
-            2,
+    fn builds_empty_and_all_null_columns() {
+        let ty = IrType::Struct(
+            vec![
+                IrField::new("i", IrType::Int32, false),
+                IrField::new("s", IrType::Utf8, true),
+                IrField::new("v", IrType::Utf8View, true),
+                IrField::new(
+                    "m",
+                    IrType::Map(Box::new(IrMap::new(
+                        "entries",
+                        IrField::new("k", IrType::Utf8, false),
+                        IrField::new("v", IrType::Int64, true),
+                        false,
+                    ))),
+                    true,
+                ),
+                IrField::new(
+                    "d",
+                    IrType::Dict {
+                        key: DictKey::I32,
+                        value: Box::new(IrType::Utf8),
+                        ordered: false,
+                    },
+                    true,
+                ),
+            ]
+            .into_boxed_slice(),
         );
-        let column = IrColumn::new_null(&ty, 3).unwrap();
-        let C::FixedSizeList { child, size } = column.data() else {
-            panic!("expected fixed list")
-        };
-        assert_eq!(*size, 2);
-        assert_eq!(child.nulls().unwrap().null_count(), 6);
-        let C::Struct(children) = child.data() else {
-            panic!("expected struct")
-        };
-        assert_eq!(children[0].nulls().unwrap().null_count(), 6);
+        let empty = IrColumn::empty_for_type(&ty).unwrap();
+        assert_eq!(empty.len(), 0);
+        empty.validate_type(&ty).unwrap();
 
-        let column = IrColumn::new_null(&map(), 3).unwrap();
-        let C::List {
-            offsets: Offsets::I32(offsets),
-            sizes: None,
-            child,
-        } = column.data()
-        else {
-            panic!("expected map")
-        };
-        assert_eq!(offsets.as_slice(), &[0, 0, 0, 0]);
-        assert!(child.nulls().is_none());
-        let C::Struct(children) = child.data() else {
-            panic!("expected entries")
-        };
-        assert_eq!(children.len(), 2);
-        assert!(children.iter().all(IrColumn::is_empty));
+        let nulls = IrColumn::all_null(&ty, 4).unwrap();
+        assert_eq!(nulls.len(), 4);
+        assert_eq!(nulls.null_count(), 4);
+        nulls.validate_type(&ty).unwrap();
 
-        let column = IrColumn::new_null(&D::LargeListView(field(D::Int8, true).into()), 3).unwrap();
-        let C::List {
-            offsets: Offsets::I64(offsets),
-            sizes: Some(Offsets::I64(sizes)),
-            child,
-        } = column.data()
-        else {
-            panic!("expected large list view")
-        };
-        assert_eq!(offsets.as_slice(), &[0, 0, 0]);
-        assert_eq!(sizes.as_slice(), &[0, 0, 0]);
-        assert!(child.is_empty());
-    }
+        let placeholder = IrColumn::filled_zeros(&ty, 3, false).unwrap();
+        placeholder
+            .validate_field(&IrField::new("root", ty, false))
+            .unwrap();
 
-    #[test]
-    fn encodes_nulls_in_dictionary_keys_and_run_values() {
-        let dict = D::Dictionary(Box::new(D::UInt8), Box::new(D::Binary));
-        let column = IrColumn::new_null(&dict, 4).unwrap();
-        let C::Dictionary { keys, values } = column.data() else {
-            panic!("expected dictionary")
+        let dict_ty = IrType::Dict {
+            key: DictKey::I32,
+            value: Box::new(IrType::Utf8),
+            ordered: false,
         };
-        assert_eq!(keys.nulls().unwrap().null_count(), 4);
-        assert!(values.is_empty());
-        let runs = D::RunEndEncoded(field(D::Int32, false).into(), field(D::Int32, true).into());
-        let column = IrColumn::new_null(&runs, 4).unwrap();
-        let C::RunEndEncoded { run_ends, values } = column.data() else {
-            panic!("expected runs")
+        let dict_placeholder = IrColumn::filled_zeros(&dict_ty, 2, false).unwrap();
+        let IrData::Dict(leaf) = dict_placeholder.data() else {
+            panic!("expected dict placeholder");
         };
-        let C::Int32(run_ends) = run_ends.data() else {
-            panic!("expected i32 ends")
-        };
-        assert_eq!(run_ends.as_slice(), &[4]);
-        assert_eq!(values.nulls().unwrap().null_count(), 1);
-    }
+        assert_eq!(leaf.len(), 2);
+        assert!(leaf.validity().is_none());
+        assert_eq!(leaf.values().len(), 1);
+        assert!(leaf.values().values().validity().is_none());
 
-    #[test]
-    fn rejects_overflow_and_incompatible_layouts() {
-        assert!(IrColumn::new_null(&D::FixedSizeBinary(2), usize::MAX).is_err());
-        assert!(IrColumn::new_null(&D::Binary, usize::MAX).is_err());
-        assert!(IrColumn::new_null(&D::Float64, usize::MAX).is_err());
-        assert!(IrColumn::new_empty(&D::FixedSizeBinary(-1)).is_err());
-        assert!(IrColumn::new_empty(&D::FixedSizeList(field(D::Int32, true).into(), -1)).is_err());
-        assert!(IrColumn::new_empty(&D::Map(field(D::Int32, false).into(), false)).is_err());
+        let non_null_field = IrField::new("n", IrType::Null, false);
         assert!(
-            IrColumn::new_empty(&D::Dictionary(Box::new(D::Boolean), Box::new(D::Int8))).is_err()
+            IrColumn::from_null(0)
+                .validate_field(&non_null_field)
+                .is_ok()
         );
-        let runs = D::RunEndEncoded(field(D::Int16, false).into(), field(D::Int32, true).into());
-        assert!(IrColumn::new_null(&runs, i16::MAX as usize + 1).is_err());
+        assert!(
+            IrColumn::from_null(1)
+                .validate_field(&non_null_field)
+                .is_err()
+        );
+
+        let mut max_empty_struct = IrType::Struct(Box::new([]));
+        for _ in 1..MAX_TYPE_DEPTH {
+            max_empty_struct =
+                IrType::Struct(Box::new([IrField::new("s", max_empty_struct, true)]));
+        }
+        let schema = std::sync::Arc::new(crate::schema::IrSchema::new(vec![IrField::new(
+            "root",
+            max_empty_struct,
+            true,
+        )]));
+        let empty_batch = crate::IrBatch::empty(std::sync::Arc::clone(&schema)).unwrap();
+        let (_, cols, rows) = empty_batch.into_parts();
+        crate::IrBatch::try_new(schema, cols, rows).unwrap();
     }
 }

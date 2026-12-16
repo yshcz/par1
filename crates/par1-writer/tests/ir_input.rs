@@ -1,129 +1,85 @@
-//! Validation at the Arrow-free writer intake.
+//! Validation at the native IR construction and writer intake boundaries.
 
 use std::sync::Arc;
 
-use par1_ir::column::{IrBuf, IrData, Offsets};
-use par1_ir::levels::{Layer, Levels};
+use par1_ir::buffer::{IrBuf, RawBuf};
+use par1_ir::offset::Offsets;
 use par1_ir::schema::{IrField, IrSchema, IrType};
-use par1_ir::{IrBatch, IrColumn, IrNulls};
-use par1_writer::{IrLeaf, ParquetWriter};
+use par1_ir::values::{BinaryValues, DictKeys, Dictionary, SharedDict};
+use par1_ir::{IrBatch, IrColumn, Validity};
+use par1_writer::{IrColumnInput, ParquetWriter, shred_column};
 
 #[test]
-fn layout_and_semantic_failures_do_not_buffer_rows() {
-    let schema = Arc::new(IrSchema::new(vec![IrField::new(
+fn layout_and_semantic_failures_are_rejected_without_buffering_rows() {
+    let field = IrField::new("payload", IrType::Binary, false);
+    let schema = Arc::new(IrSchema::new(vec![field.clone()]));
+    let mut writer = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
+
+    let wrong_col =
+        IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1i64]), 0, 1, None).unwrap();
+    assert!(
+        shred_column(
+            &field,
+            IrColumnInput::new(&wrong_col, &IrType::Int64),
+            false,
+        )
+        .is_err()
+    );
+    assert!(IrBatch::try_new(Arc::clone(&schema), vec![wrong_col], 1).is_err());
+    assert_eq!(writer.metrics().buffered_rows, 0);
+
+    let wrong_schema = Arc::new(IrSchema::new(vec![IrField::new(
         "payload",
-        IrType::Binary,
+        IrType::Int64,
         false,
     )]));
-    let mut writer = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
-    let wrong_layout = IrColumn::new(IrData::Int64(IrBuf::from_vec(vec![1])), 0, 1, None).unwrap();
-    assert!(IrLeaf::try_new(IrType::Binary, wrong_layout.clone(), None).is_err());
+    let wrong_batch = IrBatch::try_new(
+        wrong_schema,
+        vec![
+            IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1i64]), 0, 1, None).unwrap(),
+        ],
+        1,
+    )
+    .unwrap();
+    assert!(writer.write(&wrong_batch).is_err());
+    assert_eq!(writer.metrics().buffered_rows, 0);
+
     let byte_array = |end: i32| {
-        IrColumn::new(
-            IrData::Binary {
-                offsets: Offsets::I32(IrBuf::from_vec(vec![1, end])),
-                values: IrBuf::from_vec(vec![0, 1, 2]),
-            },
-            0,
-            1,
-            None,
-        )
-        .unwrap()
+        let offsets = Offsets::try_new(IrBuf::from_vec(vec![1i32, end]), 0, 1)?;
+        let leaf = BinaryValues::try_new(offsets, RawBuf::from_vec(vec![0u8, 1, 2]))?;
+        IrColumn::from_binary(leaf, None)
     };
-    for input in [wrong_layout, byte_array(0), byte_array(4)] {
-        let batch = IrBatch::new(Arc::clone(&schema), vec![input], 1).unwrap();
-        assert!(writer.write(&batch).is_err());
-        assert_eq!(writer.metrics().buffered_rows, 0);
-    }
-    let batch = IrBatch::new(schema, vec![byte_array(3)], 1).unwrap();
+    assert!(byte_array(0).is_err());
+    assert!(byte_array(4).is_err());
+
+    let batch = IrBatch::try_new(schema, vec![byte_array(3).unwrap()], 1).unwrap();
     writer.write(&batch).unwrap();
     assert_eq!(writer.finish().unwrap().file_metadata().num_rows(), 1);
 }
 
 #[test]
-fn leaf_rejects_key_outside_the_dictionary() {
-    let keys = IrColumn::new(IrData::Int8(IrBuf::from_vec(vec![0, -1])), 0, 2, None).unwrap();
-    let values = IrColumn::new(IrData::Int32(IrBuf::from_vec(vec![42])), 0, 1, None).unwrap();
-    let dictionary = IrData::Dictionary {
-        keys: Box::new(keys),
-        values: Arc::new(values),
-    };
-    let column = IrColumn::new(dictionary, 1, 1, None).unwrap();
-    let ty = IrType::Dictionary(Box::new(IrType::Int8), Box::new(IrType::Int32));
-    assert!(IrLeaf::try_new(ty, column, None).is_err());
-}
-
-#[test]
-fn equal_counts_cannot_relocate_a_nested_value() {
-    let validity = IrNulls::new(IrBuf::from_vec(vec![0b10]), 0, 2, Some(1)).unwrap();
-    let column = IrColumn::new(
-        IrData::Int32(IrBuf::from_vec(vec![10, 20])),
-        0,
-        2,
-        Some(validity),
-    )
-    .unwrap();
-    let rep = Arc::new(vec![0, 1]);
-    let ambiguous = Levels::new(
-        vec![2, 1],
-        Some(Arc::clone(&rep)),
-        2,
+fn dict_leaf_rejects_key_outside_the_dictionary() {
+    let values = SharedDict::new(
+        IrColumn::from_typed(&IrType::Int32, IrBuf::from_vec(vec![42i32]), 0, 1, None).unwrap(),
+    );
+    let result = Dictionary::try_new(
+        DictKeys::I8(IrBuf::from_vec(vec![0, -1])),
+        values,
         1,
         1,
-        vec![Layer::Fixed(2)],
-        0,
-    )
-    .unwrap();
-    assert!(IrLeaf::try_new(IrType::Int32, column.clone(), Some(Arc::new(ambiguous))).is_err());
-
-    let compact = Levels::new(vec![1, 2], Some(rep), 2, 1, 1, vec![], 0).unwrap();
-    assert!(IrLeaf::try_project(IrType::Int32, &column, Arc::new(compact), [1]).is_ok());
+        None,
+    );
+    assert!(result.is_err());
 }
 
 #[test]
-fn false_all_valid_count_is_rejected() {
-    let schema = Arc::new(IrSchema::new(vec![IrField::new(
-        "values",
-        IrType::Int32,
-        true,
-    )]));
-    let validity = IrNulls::new(IrBuf::from_vec(vec![0b10]), 0, 2, Some(0)).unwrap();
-    let column = IrColumn::new(
-        IrData::Int32(IrBuf::from_vec(vec![10, 20])),
-        0,
-        2,
-        Some(validity),
-    )
-    .unwrap();
-    assert!(IrLeaf::try_new(IrType::Int32, column.clone(), None).is_err());
-    let batch = IrBatch::new(Arc::clone(&schema), vec![column], 2).unwrap();
-    let mut writer = ParquetWriter::try_new(Vec::new(), schema).unwrap();
-    assert!(writer.write(&batch).is_err());
-    assert_eq!(writer.metrics().buffered_rows, 0);
-}
-
-#[test]
-fn cached_counts_in_dictionary_values_are_checked() {
-    let ty = IrType::Dictionary(Box::new(IrType::UInt32), Box::new(IrType::Int32));
-    let schema = Arc::new(IrSchema::new(vec![IrField::new("keys", ty.clone(), true)]));
-    let validity = IrNulls::new(IrBuf::from_vec(vec![0b10]), 0, 2, Some(0)).unwrap();
-    let values = IrColumn::new(
-        IrData::Int32(IrBuf::from_vec(vec![10, 20])),
-        0,
-        2,
-        Some(validity),
-    )
-    .unwrap();
-    let keys = IrColumn::new(IrData::UInt32(IrBuf::from_vec(vec![1])), 0, 1, None).unwrap();
-    let dictionary = IrData::Dictionary {
-        keys: Box::new(keys),
-        values: Arc::new(values),
-    };
-    let column = IrColumn::new(dictionary, 0, 1, None).unwrap();
-    assert!(IrLeaf::try_new(ty, column.clone(), None).is_err());
-    let batch = IrBatch::new(Arc::clone(&schema), vec![column], 1).unwrap();
-    let mut writer = ParquetWriter::try_new(Vec::new(), schema).unwrap();
-    assert!(writer.write(&batch).is_err());
+fn validity_computes_exact_null_count_without_trusting_caller_hints() {
+    let validity = Validity::try_new(RawBuf::from_vec(vec![0b10]), 0, 2)
+        .unwrap()
+        .expect("bitmap contains one null");
+    assert_eq!(validity.null_count(), 1);
+    let all_valid = Validity::try_new(RawBuf::from_vec(vec![0b11]), 0, 2).unwrap();
+    assert!(all_valid.is_none());
 }
 
 #[test]

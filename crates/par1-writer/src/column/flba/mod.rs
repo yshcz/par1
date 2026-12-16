@@ -25,7 +25,7 @@ use par1_ir::schema::IrType;
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::byte::stats::{ByteMinMax, Order, truncate_max, truncate_min, truncated_statistics};
-use super::dict_input::{Cached, KeyedInput, Remap, keyed_state, keyed_values};
+use super::dict_input::{Cached, KeyedLeafView, Remap, keyed_state, keyed_values};
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
 use super::input::{Borrowed, validity};
@@ -113,7 +113,7 @@ struct Keyed {
 impl Keyed {
     /// Encodes the entries of the dictionary of `array`, unless they are
     /// those of the last one.
-    fn load(&mut self, array: KeyedInput<'_>, input: FlbaInput) -> Result<()> {
+    fn load(&mut self, array: KeyedLeafView<'_>, input: FlbaInput) -> Result<()> {
         let values = array.values;
 
         if self.entries.is_of(values) {
@@ -134,7 +134,7 @@ impl Keyed {
     /// `array` to `out`.
     fn gather(
         &self,
-        array: KeyedInput<'_>,
+        array: KeyedLeafView<'_>,
         offset: usize,
         len: usize,
         width: usize,
@@ -298,7 +298,7 @@ impl FlbaEncoder {
 
     /// A dictionary step of `DictionaryArray` input: maps the keys of the
     /// valid rows `offset..offset + rows` to Parquet keys.
-    fn keyed_step(&mut self, array: KeyedInput<'_>, offset: usize, rows: usize) -> Result<()> {
+    fn keyed_step(&mut self, array: KeyedLeafView<'_>, offset: usize, rows: usize) -> Result<()> {
         let width = self.config.width;
         let keyed = &mut **self.keyed.get_or_insert_with(Box::default);
         keyed.load(array, self.input)?;

@@ -339,7 +339,7 @@ impl FileDecoder {
 
     /// Advances an active [`LoadingRowGroup::FilterFirst`] stage inside
     /// [`Self::poll_batch`].
-    pub(super) fn step_filter_first_batch(&mut self) -> Result<FilterFirstBatchStep> {
+    pub(super) fn step_filter_first_batch(&mut self, pooled: bool) -> Result<FilterFirstBatchStep> {
         loop {
             let Some(LoadingRowGroup::FilterFirst(ff)) = &mut self.head else {
                 return Ok(FilterFirstBatchStep::Done);
@@ -396,7 +396,7 @@ impl FileDecoder {
                         .is_none_or(|plan| win.next_filter_pos >= plan.filters().len());
 
                     if filters_already_done {
-                        self.finish_filter_first_step(win)?;
+                        self.finish_filter_first_step(win, pooled)?;
                     } else {
                         ff.phase = FilterFirstPhase::WaitingFilter { win };
                         self.ensure_filter_first_requests(
@@ -447,7 +447,7 @@ impl FileDecoder {
                         }
                     }
                     ff.buffered = ff.buffered.saturating_sub(released);
-                    self.finish_filter_first_step(win)?;
+                    self.finish_filter_first_step(win, pooled)?;
                 }
                 FilterFirstPhase::WaitingPayload { win, row_range } => {
                     let ready = ff
@@ -477,7 +477,9 @@ impl FileDecoder {
                     }
                     ff.buffered = ff.buffered.saturating_sub(released);
 
-                    let batch = ff.rg.materialize_window_payload(win)?;
+                    let batch = ff.rg.with_pool(pooled.then_some(&mut self.pool), |rg| {
+                        rg.materialize_window_payload(win)
+                    })?;
                     self.offset_left = ff.rg.offset_remaining();
                     self.limit_left = ff.rg.limit_remaining();
                     ff.phase = FilterFirstPhase::Idle;
@@ -512,17 +514,19 @@ impl FileDecoder {
     /// Runs [`RowGroupDecoder::run_filter_step`] on `win` (either evaluating
     /// remaining filters or trimming/splitting an already-filtered tail) and
     /// transitions `ff.phase`, issuing any needed payload I/O requests.
-    fn finish_filter_first_step(&mut self, mut win: RowWindow) -> Result<()> {
+    fn finish_filter_first_step(&mut self, mut win: RowWindow, pooled: bool) -> Result<()> {
         let Some(LoadingRowGroup::FilterFirst(ff)) = &mut self.head else {
             return Ok(());
         };
         let leaves = &ff.leaves;
-        let step = ff.rg.run_filter_step(&mut win, |gap| {
-            leaves
-                .iter()
-                .filter(|l| l.plan.usage.is_output_only())
-                .filter_map(|l| l.plan.validated_oi.as_ref())
-                .any(|oi| oi.has_page_within(&gap))
+        let step = ff.rg.with_pool(pooled.then_some(&mut self.pool), |rg| {
+            rg.run_filter_step(&mut win, |gap| {
+                leaves
+                    .iter()
+                    .filter(|l| l.plan.usage.is_output_only())
+                    .filter_map(|l| l.plan.validated_oi.as_ref())
+                    .any(|oi| oi.has_page_within(&gap))
+            })
         })?;
         self.offset_left = ff.rg.offset_remaining();
         self.limit_left = ff.rg.limit_remaining();

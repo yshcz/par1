@@ -9,7 +9,7 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use par1_arrow::writer::{ir_data_type, ir_field, ir_schema};
 use par1_format::errors::Result;
 use par1_ir::Mask;
-use par1_ir::buffer::{AllocId, BufOwner, RawBuf};
+use par1_ir::buffer::{BufOwner, RawBuf};
 use par1_ir::schema::{IrSchema, IrType};
 
 use crate::{ColumnInput, InputKind, WriteLeaf, shred_column};
@@ -37,7 +37,6 @@ unsafe impl BufOwner for TestBufOwner {
 struct TestArrowInput<'a>(&'a ArrayData);
 
 impl<'a> ColumnInput for TestArrowInput<'a> {
-    type Ctx = ();
     type Buf = &'a Buffer;
 
     fn offset(&self) -> usize {
@@ -151,16 +150,11 @@ impl<'a> ColumnInput for TestArrowInput<'a> {
         buf.as_slice()
     }
 
-    fn pin(&self, buf: Self::Buf, _ctx: &mut ()) -> Result<RawBuf> {
+    fn to_raw_buf(&self, buf: Self::Buf) -> RawBuf {
         if buf.is_empty() {
-            return Ok(RawBuf::empty());
+            return RawBuf::empty();
         }
-        Ok(RawBuf::from_typed_owner_range(
-            buf.as_ptr(),
-            buf.len(),
-            AllocId::fresh(),
-            TestBufOwner(buf.clone()),
-        )?)
+        RawBuf::from_typed_owner(TestBufOwner(buf.clone()))
     }
 }
 
@@ -181,5 +175,5 @@ pub(crate) fn schema(schema: &ArrowSchema) -> Arc<IrSchema> {
 pub(crate) fn leaves(field: &Field, array: &ArrayRef) -> Vec<WriteLeaf> {
     let expected = ir_field(field).unwrap();
     let data = array.to_data();
-    shred_column(&expected, TestArrowInput(&data), &mut (), true).unwrap()
+    shred_column(&expected, TestArrowInput(&data), true).unwrap()
 }

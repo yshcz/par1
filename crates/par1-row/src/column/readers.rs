@@ -1,9 +1,8 @@
 //! Built-in [`ColumnReader`] implementations over borrowed [`IrColumn`]s.
 //!
-//! Each reader resolves its column's physical representation (offsets, byte
-//! views, dictionaries, slicing, and checked decimal widths) once in
-//! [`ParquetValueRead::bind`], so per-row reads only index into slices and
-//! validity masks.
+//! Each reader resolves its column's validated storage view once in
+//! [`ParquetValueRead::bind`], so per-row reads index directly into slices and
+//! validity masks without re-checking offsets or re-validating UTF-8.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
@@ -11,10 +10,11 @@ use std::marker::PhantomData;
 
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::bit::get_bit;
-use par1_ir::column::{IrBuf, IrData, Offsets, Scalar};
+use par1_ir::column::Scalar;
 use par1_ir::schema::{IrField, IrType};
-use par1_ir::{IrColumn, IrNulls, Mask};
+use par1_ir::{
+    BinaryValues, BinaryViews, DictKeysRef, IrColumn, IrData, Mask, Utf8Values, Utf8Views,
+};
 
 use crate::{ColumnReader, ParquetListElement, ParquetValueRead};
 
@@ -36,152 +36,15 @@ fn out_of_bounds(name: &str, index: usize, len: usize) -> ParquetError {
     ))
 }
 
-fn slice_window<'a, T: Scalar>(values: &'a IrBuf<T>, col: &IrColumn) -> Result<&'a [T]> {
-    let slice = values.as_slice();
-    let end = col.offset().saturating_add(col.len());
-    slice.get(col.offset()..end).ok_or_else(|| {
-        ParquetError::invalid_input(format!(
-            "column window {}..{end} exceeds buffer length {}",
-            col.offset(),
-            slice.len()
-        ))
-    })
+#[inline]
+fn window_slice<'a, T: Scalar>(buf: &'a par1_ir::IrBuf<T>, column: &IrColumn) -> &'a [T] {
+    let off = column.offset();
+    &buf.as_slice()[off..off + column.len()]
 }
 
-/// Bound dictionary key indices for a dictionary-encoded column window.
-#[derive(Debug)]
-enum DictKeys<'a> {
-    I8(&'a [i8]),
-    I16(&'a [i16]),
-    I32(&'a [i32]),
-    I64(&'a [i64]),
-    U8(&'a [u8]),
-    U16(&'a [u16]),
-    U32(&'a [u32]),
-    U64(&'a [u64]),
-}
-
-impl<'a> DictKeys<'a> {
-    fn bind(field: &IrField, keys: &'a IrColumn, outer_offset: usize, len: usize) -> Result<Self> {
-        let start = keys
-            .offset()
-            .checked_add(outer_offset)
-            .ok_or_else(|| ParquetError::invalid_input("dictionary key offset overflow"))?;
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| ParquetError::invalid_input("dictionary key range overflow"))?;
-        let bad = || {
-            ParquetError::invalid_input(format!(
-                "column {:?}: dictionary key window {start}..{end} out of bounds",
-                field.name()
-            ))
-        };
-        Ok(match keys.data() {
-            IrData::Int8(v) => Self::I8(v.as_slice().get(start..end).ok_or_else(bad)?),
-            IrData::Int16(v) => Self::I16(v.as_slice().get(start..end).ok_or_else(bad)?),
-            IrData::Int32(v) => Self::I32(v.as_slice().get(start..end).ok_or_else(bad)?),
-            IrData::Int64(v) => Self::I64(v.as_slice().get(start..end).ok_or_else(bad)?),
-            IrData::UInt8(v) => Self::U8(v.as_slice().get(start..end).ok_or_else(bad)?),
-            IrData::UInt16(v) => Self::U16(v.as_slice().get(start..end).ok_or_else(bad)?),
-            IrData::UInt32(v) => Self::U32(v.as_slice().get(start..end).ok_or_else(bad)?),
-            IrData::UInt64(v) => Self::U64(v.as_slice().get(start..end).ok_or_else(bad)?),
-            _ => return Err(type_mismatch(field, "dictionary keys")),
-        })
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::I8(s) => s.len(),
-            Self::I16(s) => s.len(),
-            Self::I32(s) => s.len(),
-            Self::I64(s) => s.len(),
-            Self::U8(s) => s.len(),
-            Self::U16(s) => s.len(),
-            Self::U32(s) => s.len(),
-            Self::U64(s) => s.len(),
-        }
-    }
-
-    #[inline]
-    fn get(&self, name: &str, index: usize) -> Result<usize> {
-        let conv = |ok: Option<usize>| {
-            ok.ok_or_else(|| {
-                ParquetError::invalid_input(format!(
-                    "column {name:?}: negative or out-of-range dictionary key at row {index}"
-                ))
-            })
-        };
-        match self {
-            Self::I8(s) => conv(
-                usize::try_from(
-                    *s.get(index)
-                        .ok_or_else(|| out_of_bounds(name, index, s.len()))?,
-                )
-                .ok(),
-            ),
-            Self::I16(s) => conv(
-                usize::try_from(
-                    *s.get(index)
-                        .ok_or_else(|| out_of_bounds(name, index, s.len()))?,
-                )
-                .ok(),
-            ),
-            Self::I32(s) => conv(
-                usize::try_from(
-                    *s.get(index)
-                        .ok_or_else(|| out_of_bounds(name, index, s.len()))?,
-                )
-                .ok(),
-            ),
-            Self::I64(s) => conv(
-                usize::try_from(
-                    *s.get(index)
-                        .ok_or_else(|| out_of_bounds(name, index, s.len()))?,
-                )
-                .ok(),
-            ),
-            Self::U8(s) => Ok(usize::from(
-                *s.get(index)
-                    .ok_or_else(|| out_of_bounds(name, index, s.len()))?,
-            )),
-            Self::U16(s) => Ok(usize::from(
-                *s.get(index)
-                    .ok_or_else(|| out_of_bounds(name, index, s.len()))?,
-            )),
-            Self::U32(s) => conv(
-                usize::try_from(
-                    *s.get(index)
-                        .ok_or_else(|| out_of_bounds(name, index, s.len()))?,
-                )
-                .ok(),
-            ),
-            Self::U64(s) => conv(
-                usize::try_from(
-                    *s.get(index)
-                        .ok_or_else(|| out_of_bounds(name, index, s.len()))?,
-                )
-                .ok(),
-            ),
-        }
-    }
-}
-
-fn dict_value_type(ty: &IrType) -> Option<&IrType> {
-    match ty {
-        IrType::Dictionary(_, v) => Some(v),
-        _ => None,
-    }
-}
-
-fn key_null_mask(keys: &IrColumn, outer_offset: usize, len: usize) -> Result<Option<Mask<'_>>> {
-    keys.nulls()
-        .map(|n| {
-            n.mask()
-                .window(outer_offset, len)
-                .map_err(ParquetError::from)
-        })
-        .transpose()
+#[inline]
+fn mask_is_null(nulls: Option<Mask<'_>>, index: usize) -> bool {
+    nulls.is_some_and(|m| index < m.len() && !m.is_valid(index))
 }
 
 /// Per-batch bound reader for primitive scalar columns (including
@@ -214,9 +77,8 @@ enum PrimitiveReaderKind<'a, T: Scalar> {
         convert: fn(&str, usize, i128) -> Result<T>,
     },
     Dict {
-        keys: DictKeys<'a>,
+        keys: DictKeysRef<'a>,
         outer_nulls: Option<Mask<'a>>,
-        key_nulls: Option<Mask<'a>>,
         values: Box<PrimitiveReader<'a, T>>,
     },
 }
@@ -239,22 +101,17 @@ impl<'a, T: Scalar> ColumnReader<'a, T> for PrimitiveReader<'a, T> {
             PrimitiveReaderKind::Flat { nulls, .. }
             | PrimitiveReaderKind::DecimalFromI32 { nulls, .. }
             | PrimitiveReaderKind::DecimalFromI64 { nulls, .. }
-            | PrimitiveReaderKind::DecimalFromI128 { nulls, .. } => {
-                nulls.is_some_and(|m| index < m.len() && !m.is_valid(index))
-            }
+            | PrimitiveReaderKind::DecimalFromI128 { nulls, .. } => mask_is_null(*nulls, index),
             PrimitiveReaderKind::Dict {
                 keys,
                 outer_nulls,
-                key_nulls,
                 values,
             } => {
-                if outer_nulls.is_some_and(|m| index < m.len() && !m.is_valid(index))
-                    || key_nulls.is_some_and(|m| index < m.len() && !m.is_valid(index))
-                {
+                if mask_is_null(*outer_nulls, index) {
                     return true;
                 }
-                keys.get(self.name, index)
-                    .is_ok_and(|k| k < values.len() && values.is_null(k))
+                keys.get_usize(index)
+                    .is_some_and(|k| k < values.len() && values.is_null(k))
             }
         }
     }
@@ -313,18 +170,16 @@ impl<'a, T: Scalar> ColumnReader<'a, T> for PrimitiveReader<'a, T> {
             PrimitiveReaderKind::Dict {
                 keys,
                 outer_nulls,
-                key_nulls,
                 values,
             } => {
-                if index >= keys.len() {
-                    return Err(out_of_bounds(self.name, index, keys.len()));
+                let len = keys.len();
+                if index >= len {
+                    return Err(out_of_bounds(self.name, index, len));
                 }
-                if outer_nulls.is_some_and(|m| !m.is_valid(index))
-                    || key_nulls.is_some_and(|m| !m.is_valid(index))
-                {
+                if outer_nulls.is_some_and(|m| !m.is_valid(index)) {
                     return Err(unexpected_null(self.name, index));
                 }
-                let k = keys.get(self.name, index)?;
+                let k = keys.get_usize(index).expect("validated non-null dict key");
                 values.read(k)
             }
         }
@@ -343,7 +198,7 @@ fn decimal_overflow<S: std::fmt::Display>(
 }
 
 macro_rules! impl_primitive_read {
-    ($($ty:ty => ($label:literal, $arm_pat:pat => $val:ident $(, extra: { $($extra_pat:pat => $extra_expr:expr),+ $(,)? })?)),+ $(,)?) => {$(
+    ($($ty:ty => ($label:literal, $view_pat:pat => $val:ident $(, extra: { $($extra_pat:pat => $extra_val:ident => $extra_expr:expr),+ $(,)? })?)),+ $(,)?) => {$(
         impl<'a> PrimitiveReader<'a, $ty> {
             fn bind_inner(
                 name: &'a str,
@@ -351,34 +206,28 @@ macro_rules! impl_primitive_read {
                 ty: &'a IrType,
                 column: &'a IrColumn,
             ) -> Result<Self> {
-                let nulls = column.nulls().map(IrNulls::mask);
+                let nulls = column.mask();
                 match (ty, column.data()) {
-                    $arm_pat => Ok(Self {
+                    $view_pat => Ok(Self {
                         name,
                         kind: PrimitiveReaderKind::Flat {
-                            values: slice_window($val, column)?,
+                            values: window_slice($val, column),
                             nulls,
                         },
                     }),
                     $($(
-                        $extra_pat => {
-                            let kind: Result<PrimitiveReaderKind<'a, $ty>> =
-                                ($extra_expr)(column, nulls);
-                            Ok(Self { name, kind: kind? })
-                        }
+                        $extra_pat => Ok(Self {
+                            name,
+                            kind: ($extra_expr)(window_slice($extra_val, column), nulls),
+                        }),
                     )+)?
-                    (ty, IrData::Dictionary { keys, values }) => {
-                        let value_ty = dict_value_type(ty)
-                            .ok_or_else(|| type_mismatch(field, $label))?;
-                        let dict_keys = DictKeys::bind(field, keys, column.offset(), column.len())?;
-                        let key_nulls = key_null_mask(keys, column.offset(), column.len())?;
-                        let inner = Self::bind_inner(name, field, value_ty, values)?;
+                    (IrType::Dict { value: value_ty, .. }, IrData::Dict(dict)) => {
+                        let inner = Self::bind_inner(name, field, value_ty, dict.values().values())?;
                         Ok(Self {
                             name,
                             kind: PrimitiveReaderKind::Dict {
-                                keys: dict_keys,
+                                keys: dict.keys_ref(),
                                 outer_nulls: nulls,
-                                key_nulls,
                                 values: Box::new(inner),
                             },
                         })
@@ -405,32 +254,32 @@ impl_primitive_read!(
         "i32",
         (IrType::Int32 | IrType::Date32 | IrType::Time32(_) | IrType::Decimal32(..), IrData::Int32(v)) => v,
         extra: {
-            (IrType::Decimal64(..), IrData::Int64(v)) => |col, nulls| Ok(PrimitiveReaderKind::DecimalFromI64 {
-                values: slice_window(v, col)?,
+            (IrType::Decimal64(..), IrData::Int64(v)) => v => |values, nulls| PrimitiveReaderKind::DecimalFromI64 {
+                values,
                 nulls,
                 convert: |n, i, x| i32::try_from(x).map_err(|_| decimal_overflow(n, i, x, "i32")),
-            }),
-            (IrType::Decimal128(..), IrData::Int128(v)) => |col, nulls| Ok(PrimitiveReaderKind::DecimalFromI128 {
-                values: slice_window(v, col)?,
+            },
+            (IrType::Decimal128(..), IrData::Int128(v)) => v => |values, nulls| PrimitiveReaderKind::DecimalFromI128 {
+                values,
                 nulls,
                 convert: |n, i, x| i32::try_from(x).map_err(|_| decimal_overflow(n, i, x, "i32")),
-            }),
+            },
         }
     ),
     i64  => (
         "i64",
         (IrType::Int64 | IrType::Date64 | IrType::Time64(_) | IrType::Timestamp(..) | IrType::Duration(_) | IrType::Decimal64(..), IrData::Int64(v)) => v,
         extra: {
-            (IrType::Decimal32(..), IrData::Int32(v)) => |col, nulls| Ok(PrimitiveReaderKind::DecimalFromI32 {
-                values: slice_window(v, col)?,
+            (IrType::Decimal32(..), IrData::Int32(v)) => v => |values, nulls| PrimitiveReaderKind::DecimalFromI32 {
+                values,
                 nulls,
                 convert: |_, _, x| Ok(i64::from(x)),
-            }),
-            (IrType::Decimal128(..), IrData::Int128(v)) => |col, nulls| Ok(PrimitiveReaderKind::DecimalFromI128 {
-                values: slice_window(v, col)?,
+            },
+            (IrType::Decimal128(..), IrData::Int128(v)) => v => |values, nulls| PrimitiveReaderKind::DecimalFromI128 {
+                values,
                 nulls,
                 convert: |n, i, x| i64::try_from(x).map_err(|_| decimal_overflow(n, i, x, "i64")),
-            }),
+            },
         }
     ),
     u8   => ("u8", (IrType::UInt8, IrData::UInt8(v)) => v),
@@ -443,16 +292,16 @@ impl_primitive_read!(
         "i128",
         (IrType::Decimal128(..), IrData::Int128(v)) => v,
         extra: {
-            (IrType::Decimal32(..), IrData::Int32(v)) => |col, nulls| Ok(PrimitiveReaderKind::DecimalFromI32 {
-                values: slice_window(v, col)?,
+            (IrType::Decimal32(..), IrData::Int32(v)) => v => |values, nulls| PrimitiveReaderKind::DecimalFromI32 {
+                values,
                 nulls,
                 convert: |_, _, x| Ok(i128::from(x)),
-            }),
-            (IrType::Decimal64(..), IrData::Int64(v)) => |col, nulls| Ok(PrimitiveReaderKind::DecimalFromI64 {
-                values: slice_window(v, col)?,
+            },
+            (IrType::Decimal64(..), IrData::Int64(v)) => v => |values, nulls| PrimitiveReaderKind::DecimalFromI64 {
+                values,
                 nulls,
                 convert: |_, _, x| Ok(i128::from(x)),
-            }),
+            },
         }
     ),
 );
@@ -461,33 +310,30 @@ impl_primitive_read!(
 #[derive(Debug)]
 pub struct BoolReader<'a> {
     name: &'a str,
-    bits: &'a [u8],
-    offset: usize,
-    len: usize,
+    values: Mask<'a>,
     nulls: Option<Mask<'a>>,
 }
 
 impl<'a> ColumnReader<'a, bool> for BoolReader<'a> {
     #[inline]
     fn len(&self) -> usize {
-        self.len
+        self.values.len()
     }
 
     #[inline]
     fn is_null(&self, index: usize) -> bool {
-        self.nulls
-            .is_some_and(|m| index < m.len() && !m.is_valid(index))
+        mask_is_null(self.nulls, index)
     }
 
     #[inline]
     fn read(&self, index: usize) -> Result<bool> {
-        if index >= self.len {
-            return Err(out_of_bounds(self.name, index, self.len));
+        if index >= self.values.len() {
+            return Err(out_of_bounds(self.name, index, self.values.len()));
         }
         if self.is_null(index) {
             return Err(unexpected_null(self.name, index));
         }
-        Ok(get_bit(self.bits, self.offset + index))
+        Ok(self.values.is_valid(index))
     }
 }
 
@@ -498,10 +344,8 @@ impl<'a> ParquetValueRead<'a> for bool {
         match (field.data_type(), column.data()) {
             (IrType::Boolean, IrData::Boolean(bits)) => Ok(BoolReader {
                 name: field.name(),
-                bits: bits.bytes(),
-                offset: column.offset(),
-                len: column.len(),
-                nulls: column.nulls().map(IrNulls::mask),
+                values: Mask::try_new(bits.bytes(), column.offset(), column.len())?,
+                nulls: column.mask(),
             }),
             _ => Err(type_mismatch(field, "bool")),
         }
@@ -509,7 +353,8 @@ impl<'a> ParquetValueRead<'a> for bool {
 }
 
 /// Per-batch bound zero-copy reader for byte slices across `Binary`,
-/// `LargeBinary`, `BinaryView`, `FixedSizeBinary`, and `Dictionary` layouts.
+/// `LargeBinary`, `BinaryView`, `Utf8`, `LargeUtf8`, `Utf8View`,
+/// `FixedSizeBinary`, `Uuid`, and `Dict` layouts.
 #[derive(Debug)]
 pub struct BytesReader<'a> {
     name: &'a str,
@@ -519,236 +364,109 @@ pub struct BytesReader<'a> {
 #[derive(Debug)]
 enum BytesReaderKind<'a> {
     Offsets32 {
-        offsets: &'a [i32],
-        values: &'a [u8],
+        slice: &'a BinaryValues<i32>,
         nulls: Option<Mask<'a>>,
     },
     Offsets64 {
-        offsets: &'a [i64],
-        values: &'a [u8],
+        slice: &'a BinaryValues<i64>,
+        nulls: Option<Mask<'a>>,
+    },
+    Utf8Offsets32 {
+        slice: &'a Utf8Values<i32>,
+        nulls: Option<Mask<'a>>,
+    },
+    Utf8Offsets64 {
+        slice: &'a Utf8Values<i64>,
         nulls: Option<Mask<'a>>,
     },
     Views {
-        views: &'a [u128],
-        view_bytes: &'a [u8],
-        buffers: &'a [IrBuf<u8>],
+        slice: &'a BinaryViews,
+        nulls: Option<Mask<'a>>,
+    },
+    Utf8Views {
+        slice: &'a Utf8Views,
         nulls: Option<Mask<'a>>,
     },
     Fixed {
         width: usize,
-        values: &'a [u8],
-        offset: usize,
+        bytes: &'a [u8],
         len: usize,
         nulls: Option<Mask<'a>>,
     },
     Dict {
-        keys: DictKeys<'a>,
+        keys: DictKeysRef<'a>,
         outer_nulls: Option<Mask<'a>>,
-        key_nulls: Option<Mask<'a>>,
         values: Box<BytesReader<'a>>,
     },
 }
 
-fn slice_offsets<'a, T: Scalar>(values: &'a IrBuf<T>, col: &IrColumn) -> Result<&'a [T]> {
-    let slice = values.as_slice();
-    let end = col
-        .offset()
-        .checked_add(col.len())
-        .and_then(|v| v.checked_add(1))
-        .ok_or_else(|| ParquetError::invalid_input("offset slice range overflow"))?;
-    slice.get(col.offset()..end).ok_or_else(|| {
-        ParquetError::invalid_input(format!(
-            "offset window {}..{end} exceeds buffer length {}",
-            col.offset(),
-            slice.len()
-        ))
-    })
-}
-
-fn read_view_bytes<'a>(
-    name: &str,
-    views: &'a [u128],
-    view_bytes: &'a [u8],
-    buffers: &'a [IrBuf<u8>],
-    index: usize,
-) -> Result<&'a [u8]> {
-    let Some(&word) = views.get(index) else {
-        return Err(out_of_bounds(name, index, views.len()));
-    };
-    let len = (word & 0xFFFF_FFFF) as usize;
-    if len <= 12 {
-        #[cfg(target_endian = "little")]
-        {
-            let start = index * 16 + 4;
-            return view_bytes.get(start..start + len).ok_or_else(|| {
-                ParquetError::invalid_input(format!(
-                    "column {name:?}: inline view out of bounds at row {index}"
-                ))
-            });
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let _ = view_bytes;
-            return Err(ParquetError::nyi(
-                "zero-copy inline byte views on big-endian targets",
-            ));
-        }
-    }
-    let buf_idx = ((word >> 64) & 0xFFFF_FFFF) as usize;
-    let offset = (word >> 96) as usize;
-    let end = offset.checked_add(len).ok_or_else(|| {
-        ParquetError::invalid_input(format!(
-            "column {name:?}: view offset overflow at row {index}"
-        ))
-    })?;
-    let buffer = buffers.get(buf_idx).ok_or_else(|| {
-        ParquetError::invalid_input(format!(
-            "column {name:?}: view buffer index {buf_idx} out of bounds at row {index}"
-        ))
-    })?;
-    buffer.bytes().get(offset..end).ok_or_else(|| {
-        ParquetError::invalid_input(format!(
-            "column {name:?}: view byte range {offset}..{end} out of bounds at row {index}"
-        ))
-    })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BytesMode {
-    Bytes,
-    Utf8,
-    Uuid,
-}
-
 impl<'a> BytesReader<'a> {
-    fn bind_inner(
-        name: &'a str,
-        field: &'a IrField,
-        ty: &'a IrType,
-        column: &'a IrColumn,
-        require_utf8: bool,
-    ) -> Result<Self> {
-        let mode = if require_utf8 {
-            BytesMode::Utf8
-        } else {
-            BytesMode::Bytes
-        };
-        Self::bind_mode(name, field, ty, column, mode)
-    }
-
     fn bind_mode(
         name: &'a str,
         field: &'a IrField,
         ty: &'a IrType,
         column: &'a IrColumn,
-        mode: BytesMode,
+        uuid_only: bool,
     ) -> Result<Self> {
-        let label = match mode {
-            BytesMode::Utf8 => "str",
-            BytesMode::Bytes => "&[u8]",
-            BytesMode::Uuid => "Uuid",
-        };
-        let nulls = column.nulls().map(IrNulls::mask);
-        match (ty, column.data()) {
-            (IrType::Utf8 | IrType::LargeUtf8, IrData::Binary { offsets, values })
-                if mode != BytesMode::Uuid =>
+        let label = if uuid_only { "Uuid" } else { "&[u8]" };
+        let nulls = column.mask();
+        let kind = match (ty, column.data()) {
+            (IrType::Binary, IrData::Binary(slice)) if !uuid_only => {
+                BytesReaderKind::Offsets32 { slice, nulls }
+            }
+            (IrType::LargeBinary, IrData::LargeBinary(slice)) if !uuid_only => {
+                BytesReaderKind::Offsets64 { slice, nulls }
+            }
+            (IrType::Utf8, IrData::Utf8(slice)) if !uuid_only => {
+                BytesReaderKind::Utf8Offsets32 { slice, nulls }
+            }
+            (IrType::LargeUtf8, IrData::LargeUtf8(slice)) if !uuid_only => {
+                BytesReaderKind::Utf8Offsets64 { slice, nulls }
+            }
+            (IrType::BinaryView, IrData::BinaryView(slice)) if !uuid_only => {
+                BytesReaderKind::Views { slice, nulls }
+            }
+            (IrType::Utf8View, IrData::Utf8View(slice)) if !uuid_only => {
+                BytesReaderKind::Utf8Views { slice, nulls }
+            }
+            (IrType::FixedSizeBinary(w), IrData::FixedSizeBinary { width, values })
+                if !uuid_only && w == width =>
             {
-                Self::from_offsets(name, offsets, values, column, nulls)
+                let width = *width as usize;
+                let start = column.offset() * width;
+                let len = column.len();
+                BytesReaderKind::Fixed {
+                    width,
+                    bytes: &values.as_bytes()[start..start + len * width],
+                    len,
+                    nulls,
+                }
             }
-            (IrType::Binary | IrType::LargeBinary, IrData::Binary { offsets, values })
-                if mode == BytesMode::Bytes =>
-            {
-                Self::from_offsets(name, offsets, values, column, nulls)
+            (IrType::Uuid, IrData::FixedSizeBinary { width: 16, values }) if uuid_only => {
+                let start = column.offset() * 16;
+                let len = column.len();
+                BytesReaderKind::Fixed {
+                    width: 16,
+                    bytes: &values.as_bytes()[start..start + len * 16],
+                    len,
+                    nulls,
+                }
             }
-            (IrType::Utf8View, IrData::View { views, buffers }) if mode != BytesMode::Uuid => {
-                let views = slice_window(views, column)?;
-                Ok(Self {
-                    name,
-                    kind: BytesReaderKind::Views {
-                        views,
-                        view_bytes: Scalar::as_bytes(views),
-                        buffers,
-                        nulls,
-                    },
-                })
+            (
+                IrType::Dict {
+                    value: value_ty, ..
+                },
+                IrData::Dict(dict),
+            ) => {
+                let inner =
+                    Self::bind_mode(name, field, value_ty, dict.values().values(), uuid_only)?;
+                BytesReaderKind::Dict {
+                    keys: dict.keys_ref(),
+                    outer_nulls: nulls,
+                    values: Box::new(inner),
+                }
             }
-            (IrType::BinaryView, IrData::View { views, buffers }) if mode == BytesMode::Bytes => {
-                let views = slice_window(views, column)?;
-                Ok(Self {
-                    name,
-                    kind: BytesReaderKind::Views {
-                        views,
-                        view_bytes: Scalar::as_bytes(views),
-                        buffers,
-                        nulls,
-                    },
-                })
-            }
-            (IrType::FixedSizeBinary(_), IrData::FixedSizeBinary { width, values })
-                if mode == BytesMode::Bytes =>
-            {
-                Ok(Self {
-                    name,
-                    kind: BytesReaderKind::Fixed {
-                        width: *width,
-                        values: values.bytes(),
-                        offset: column.offset(),
-                        len: column.len(),
-                        nulls,
-                    },
-                })
-            }
-            (IrType::Uuid, IrData::FixedSizeBinary { width: 16, values })
-                if mode == BytesMode::Uuid =>
-            {
-                Ok(Self {
-                    name,
-                    kind: BytesReaderKind::Fixed {
-                        width: 16,
-                        values: values.bytes(),
-                        offset: column.offset(),
-                        len: column.len(),
-                        nulls,
-                    },
-                })
-            }
-            (ty, IrData::Dictionary { keys, values }) => {
-                let value_ty = dict_value_type(ty).ok_or_else(|| type_mismatch(field, label))?;
-                let dict_keys = DictKeys::bind(field, keys, column.offset(), column.len())?;
-                let key_nulls = key_null_mask(keys, column.offset(), column.len())?;
-                let inner = Self::bind_mode(name, field, value_ty, values, mode)?;
-                Ok(Self {
-                    name,
-                    kind: BytesReaderKind::Dict {
-                        keys: dict_keys,
-                        outer_nulls: nulls,
-                        key_nulls,
-                        values: Box::new(inner),
-                    },
-                })
-            }
-            _ => Err(type_mismatch(field, label)),
-        }
-    }
-
-    fn from_offsets(
-        name: &'a str,
-        offsets: &'a Offsets,
-        values: &'a IrBuf<u8>,
-        column: &'a IrColumn,
-        nulls: Option<Mask<'a>>,
-    ) -> Result<Self> {
-        let kind = match offsets {
-            Offsets::I32(off) => BytesReaderKind::Offsets32 {
-                offsets: slice_offsets(off, column)?,
-                values: values.bytes(),
-                nulls,
-            },
-            Offsets::I64(off) => BytesReaderKind::Offsets64 {
-                offsets: slice_offsets(off, column)?,
-                values: values.bytes(),
-                nulls,
-            },
+            _ => return Err(type_mismatch(field, label)),
         };
         Ok(Self { name, kind })
     }
@@ -758,9 +476,12 @@ impl<'a> ColumnReader<'a, &'a [u8]> for BytesReader<'a> {
     #[inline]
     fn len(&self) -> usize {
         match &self.kind {
-            BytesReaderKind::Offsets32 { offsets, .. } => offsets.len().saturating_sub(1),
-            BytesReaderKind::Offsets64 { offsets, .. } => offsets.len().saturating_sub(1),
-            BytesReaderKind::Views { views, .. } => views.len(),
+            BytesReaderKind::Offsets32 { slice, .. } => slice.len(),
+            BytesReaderKind::Offsets64 { slice, .. } => slice.len(),
+            BytesReaderKind::Utf8Offsets32 { slice, .. } => slice.len(),
+            BytesReaderKind::Utf8Offsets64 { slice, .. } => slice.len(),
+            BytesReaderKind::Views { slice, .. } => slice.len(),
+            BytesReaderKind::Utf8Views { slice, .. } => slice.len(),
             BytesReaderKind::Fixed { len, .. } => *len,
             BytesReaderKind::Dict { keys, .. } => keys.len(),
         }
@@ -771,22 +492,20 @@ impl<'a> ColumnReader<'a, &'a [u8]> for BytesReader<'a> {
         match &self.kind {
             BytesReaderKind::Offsets32 { nulls, .. }
             | BytesReaderKind::Offsets64 { nulls, .. }
+            | BytesReaderKind::Utf8Offsets32 { nulls, .. }
+            | BytesReaderKind::Utf8Offsets64 { nulls, .. }
             | BytesReaderKind::Views { nulls, .. }
-            | BytesReaderKind::Fixed { nulls, .. } => {
-                nulls.is_some_and(|m| index < m.len() && !m.is_valid(index))
-            }
+            | BytesReaderKind::Utf8Views { nulls, .. }
+            | BytesReaderKind::Fixed { nulls, .. } => mask_is_null(*nulls, index),
             BytesReaderKind::Dict {
                 keys,
                 outer_nulls,
-                key_nulls,
                 values,
             } => {
-                if outer_nulls.is_some_and(|m| index < m.len() && !m.is_valid(index))
-                    || key_nulls.is_some_and(|m| index < m.len() && !m.is_valid(index))
-                {
+                if mask_is_null(*outer_nulls, index) {
                     return true;
                 }
-                keys.get(self.name, index).is_ok_and(|k| {
+                keys.get_usize(index).is_some_and(|k| {
                     k < <Self as ColumnReader<'a, &'a [u8]>>::len(values)
                         && <Self as ColumnReader<'a, &'a [u8]>>::is_null(values, k)
                 })
@@ -797,80 +516,63 @@ impl<'a> ColumnReader<'a, &'a [u8]> for BytesReader<'a> {
     #[inline]
     fn read(&self, index: usize) -> Result<&'a [u8]> {
         match &self.kind {
-            BytesReaderKind::Offsets32 {
-                offsets,
-                values,
-                nulls,
-            } => {
-                let len = offsets.len().saturating_sub(1);
-                if index >= len {
-                    return Err(out_of_bounds(self.name, index, len));
+            BytesReaderKind::Offsets32 { slice, nulls } => {
+                if index >= slice.len() {
+                    return Err(out_of_bounds(self.name, index, slice.len()));
                 }
                 if nulls.is_some_and(|m| !m.is_valid(index)) {
                     return Err(unexpected_null(self.name, index));
                 }
-                let start = usize::try_from(offsets[index]).map_err(|_| {
-                    ParquetError::invalid_input(format!("column {:?}: negative offset", self.name))
-                })?;
-                let end = usize::try_from(offsets[index + 1]).map_err(|_| {
-                    ParquetError::invalid_input(format!("column {:?}: negative offset", self.name))
-                })?;
-                values.get(start..end).ok_or_else(|| {
-                    ParquetError::invalid_input(format!(
-                        "column {:?}: byte slice {start}..{end} out of bounds",
-                        self.name
-                    ))
-                })
+                Ok(slice.value(index))
             }
-            BytesReaderKind::Offsets64 {
-                offsets,
-                values,
-                nulls,
-            } => {
-                let len = offsets.len().saturating_sub(1);
-                if index >= len {
-                    return Err(out_of_bounds(self.name, index, len));
+            BytesReaderKind::Offsets64 { slice, nulls } => {
+                if index >= slice.len() {
+                    return Err(out_of_bounds(self.name, index, slice.len()));
                 }
                 if nulls.is_some_and(|m| !m.is_valid(index)) {
                     return Err(unexpected_null(self.name, index));
                 }
-                let start = usize::try_from(offsets[index]).map_err(|_| {
-                    ParquetError::invalid_input(format!(
-                        "column {:?}: invalid i64 offset",
-                        self.name
-                    ))
-                })?;
-                let end = usize::try_from(offsets[index + 1]).map_err(|_| {
-                    ParquetError::invalid_input(format!(
-                        "column {:?}: invalid i64 offset",
-                        self.name
-                    ))
-                })?;
-                values.get(start..end).ok_or_else(|| {
-                    ParquetError::invalid_input(format!(
-                        "column {:?}: byte slice {start}..{end} out of bounds",
-                        self.name
-                    ))
-                })
+                Ok(slice.value(index))
             }
-            BytesReaderKind::Views {
-                views,
-                view_bytes,
-                buffers,
-                nulls,
-            } => {
-                if index >= views.len() {
-                    return Err(out_of_bounds(self.name, index, views.len()));
+            BytesReaderKind::Utf8Offsets32 { slice, nulls } => {
+                if index >= slice.len() {
+                    return Err(out_of_bounds(self.name, index, slice.len()));
                 }
                 if nulls.is_some_and(|m| !m.is_valid(index)) {
                     return Err(unexpected_null(self.name, index));
                 }
-                read_view_bytes(self.name, views, view_bytes, buffers, index)
+                Ok(slice.value(index).as_bytes())
+            }
+            BytesReaderKind::Utf8Offsets64 { slice, nulls } => {
+                if index >= slice.len() {
+                    return Err(out_of_bounds(self.name, index, slice.len()));
+                }
+                if nulls.is_some_and(|m| !m.is_valid(index)) {
+                    return Err(unexpected_null(self.name, index));
+                }
+                Ok(slice.value(index).as_bytes())
+            }
+            BytesReaderKind::Views { slice, nulls } => {
+                if index >= slice.len() {
+                    return Err(out_of_bounds(self.name, index, slice.len()));
+                }
+                if nulls.is_some_and(|m| !m.is_valid(index)) {
+                    return Err(unexpected_null(self.name, index));
+                }
+                Ok(slice.value(index))
+            }
+            BytesReaderKind::Utf8Views { slice, nulls } => {
+                if index >= slice.len() {
+                    return Err(out_of_bounds(self.name, index, slice.len()));
+                }
+                if nulls.is_some_and(|m| !m.is_valid(index)) {
+                    return Err(unexpected_null(self.name, index));
+                }
+                Ok(slice.value(index).as_bytes())
             }
             BytesReaderKind::Fixed {
                 width,
-                values,
-                offset,
+                bytes,
                 len,
                 nulls,
             } => {
@@ -880,29 +582,22 @@ impl<'a> ColumnReader<'a, &'a [u8]> for BytesReader<'a> {
                 if nulls.is_some_and(|m| !m.is_valid(index)) {
                     return Err(unexpected_null(self.name, index));
                 }
-                let start = (offset + index) * width;
-                values.get(start..start + width).ok_or_else(|| {
-                    ParquetError::invalid_input(format!(
-                        "column {:?}: fixed binary slice out of bounds at row {index}",
-                        self.name
-                    ))
-                })
+                let start = index * width;
+                Ok(&bytes[start..start + width])
             }
             BytesReaderKind::Dict {
                 keys,
                 outer_nulls,
-                key_nulls,
                 values,
             } => {
-                if index >= keys.len() {
-                    return Err(out_of_bounds(self.name, index, keys.len()));
+                let len = keys.len();
+                if index >= len {
+                    return Err(out_of_bounds(self.name, index, len));
                 }
-                if outer_nulls.is_some_and(|m| !m.is_valid(index))
-                    || key_nulls.is_some_and(|m| !m.is_valid(index))
-                {
+                if outer_nulls.is_some_and(|m| !m.is_valid(index)) {
                     return Err(unexpected_null(self.name, index));
                 }
-                let k = keys.get(self.name, index)?;
+                let k = keys.get_usize(index).expect("validated non-null dict key");
                 <Self as ColumnReader<'a, &'a [u8]>>::read(values, k)
             }
         }
@@ -913,7 +608,7 @@ impl<'a> ParquetValueRead<'a> for &'a [u8] {
     type Reader = BytesReader<'a>;
 
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self::Reader> {
-        BytesReader::bind_inner(field.name(), field, field.data_type(), column, false)
+        BytesReader::bind_mode(field.name(), field, field.data_type(), column, false)
     }
 }
 
@@ -938,7 +633,7 @@ impl<'a> ParquetValueRead<'a> for Vec<u8> {
     type Reader = BytesReader<'a>;
 
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self::Reader> {
-        BytesReader::bind_inner(field.name(), field, field.data_type(), column, false)
+        BytesReader::bind_mode(field.name(), field, field.data_type(), column, false)
     }
 }
 
@@ -963,37 +658,151 @@ impl<'a> ParquetValueRead<'a> for Bytes {
     type Reader = BytesReader<'a>;
 
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self::Reader> {
-        BytesReader::bind_inner(field.name(), field, field.data_type(), column, false)
+        BytesReader::bind_mode(field.name(), field, field.data_type(), column, false)
     }
 }
 
+#[derive(Debug)]
+enum StrReaderKind<'a> {
+    Offsets32 {
+        slice: &'a Utf8Values<i32>,
+        nulls: Option<Mask<'a>>,
+    },
+    Offsets64 {
+        slice: &'a Utf8Values<i64>,
+        nulls: Option<Mask<'a>>,
+    },
+    Views {
+        slice: &'a Utf8Views,
+        nulls: Option<Mask<'a>>,
+    },
+    Dict {
+        keys: DictKeysRef<'a>,
+        outer_nulls: Option<Mask<'a>>,
+        values: Box<StrReader<'a>>,
+    },
+}
+
 /// Per-batch bound zero-copy UTF-8 string reader unifying `Utf8`, `LargeUtf8`,
-/// `Utf8View`, and `Dictionary` columns.
+/// `Utf8View`, and `Dict` columns without re-validating UTF-8 per row.
 #[derive(Debug)]
 pub struct StrReader<'a> {
-    inner: BytesReader<'a>,
+    name: &'a str,
+    kind: StrReaderKind<'a>,
+}
+
+impl<'a> StrReader<'a> {
+    fn bind_inner(
+        name: &'a str,
+        field: &'a IrField,
+        ty: &'a IrType,
+        column: &'a IrColumn,
+    ) -> Result<Self> {
+        let nulls = column.mask();
+        let kind = match (ty, column.data()) {
+            (IrType::Utf8, IrData::Utf8(slice)) => StrReaderKind::Offsets32 { slice, nulls },
+            (IrType::LargeUtf8, IrData::LargeUtf8(slice)) => {
+                StrReaderKind::Offsets64 { slice, nulls }
+            }
+            (IrType::Utf8View, IrData::Utf8View(slice)) => StrReaderKind::Views { slice, nulls },
+            (
+                IrType::Dict {
+                    value: value_ty, ..
+                },
+                IrData::Dict(dict),
+            ) => {
+                let inner = Self::bind_inner(name, field, value_ty, dict.values().values())?;
+                StrReaderKind::Dict {
+                    keys: dict.keys_ref(),
+                    outer_nulls: nulls,
+                    values: Box::new(inner),
+                }
+            }
+            _ => return Err(type_mismatch(field, "str")),
+        };
+        Ok(Self { name, kind })
+    }
 }
 
 impl<'a> ColumnReader<'a, &'a str> for StrReader<'a> {
     #[inline]
     fn len(&self) -> usize {
-        <BytesReader<'a> as ColumnReader<'a, &'a [u8]>>::len(&self.inner)
+        match &self.kind {
+            StrReaderKind::Offsets32 { slice, .. } => slice.len(),
+            StrReaderKind::Offsets64 { slice, .. } => slice.len(),
+            StrReaderKind::Views { slice, .. } => slice.len(),
+            StrReaderKind::Dict { keys, .. } => keys.len(),
+        }
     }
 
     #[inline]
     fn is_null(&self, index: usize) -> bool {
-        <BytesReader<'a> as ColumnReader<'a, &'a [u8]>>::is_null(&self.inner, index)
+        match &self.kind {
+            StrReaderKind::Offsets32 { nulls, .. }
+            | StrReaderKind::Offsets64 { nulls, .. }
+            | StrReaderKind::Views { nulls, .. } => mask_is_null(*nulls, index),
+            StrReaderKind::Dict {
+                keys,
+                outer_nulls,
+                values,
+            } => {
+                if mask_is_null(*outer_nulls, index) {
+                    return true;
+                }
+                keys.get_usize(index).is_some_and(|k| {
+                    k < <Self as ColumnReader<'a, &'a str>>::len(values)
+                        && <Self as ColumnReader<'a, &'a str>>::is_null(values, k)
+                })
+            }
+        }
     }
 
     #[inline]
     fn read(&self, index: usize) -> Result<&'a str> {
-        let bytes = <BytesReader<'a> as ColumnReader<'a, &'a [u8]>>::read(&self.inner, index)?;
-        std::str::from_utf8(bytes).map_err(|err| {
-            ParquetError::invalid_input(format!(
-                "column {:?}: invalid UTF-8 at row {index}: {err}",
-                self.inner.name
-            ))
-        })
+        match &self.kind {
+            StrReaderKind::Offsets32 { slice, nulls } => {
+                if index >= slice.len() {
+                    return Err(out_of_bounds(self.name, index, slice.len()));
+                }
+                if nulls.is_some_and(|m| !m.is_valid(index)) {
+                    return Err(unexpected_null(self.name, index));
+                }
+                Ok(slice.value(index))
+            }
+            StrReaderKind::Offsets64 { slice, nulls } => {
+                if index >= slice.len() {
+                    return Err(out_of_bounds(self.name, index, slice.len()));
+                }
+                if nulls.is_some_and(|m| !m.is_valid(index)) {
+                    return Err(unexpected_null(self.name, index));
+                }
+                Ok(slice.value(index))
+            }
+            StrReaderKind::Views { slice, nulls } => {
+                if index >= slice.len() {
+                    return Err(out_of_bounds(self.name, index, slice.len()));
+                }
+                if nulls.is_some_and(|m| !m.is_valid(index)) {
+                    return Err(unexpected_null(self.name, index));
+                }
+                Ok(slice.value(index))
+            }
+            StrReaderKind::Dict {
+                keys,
+                outer_nulls,
+                values,
+            } => {
+                let len = keys.len();
+                if index >= len {
+                    return Err(out_of_bounds(self.name, index, len));
+                }
+                if outer_nulls.is_some_and(|m| !m.is_valid(index)) {
+                    return Err(unexpected_null(self.name, index));
+                }
+                let k = keys.get_usize(index).expect("validated non-null dict key");
+                <Self as ColumnReader<'a, &'a str>>::read(values, k)
+            }
+        }
     }
 }
 
@@ -1001,9 +810,7 @@ impl<'a> ParquetValueRead<'a> for &'a str {
     type Reader = StrReader<'a>;
 
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self::Reader> {
-        Ok(StrReader {
-            inner: BytesReader::bind_inner(field.name(), field, field.data_type(), column, true)?,
-        })
+        StrReader::bind_inner(field.name(), field, field.data_type(), column)
     }
 }
 
@@ -1028,13 +835,11 @@ impl<'a> ParquetValueRead<'a> for String {
     type Reader = StrReader<'a>;
 
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self::Reader> {
-        Ok(StrReader {
-            inner: BytesReader::bind_inner(field.name(), field, field.data_type(), column, true)?,
-        })
+        StrReader::bind_inner(field.name(), field, field.data_type(), column)
     }
 }
 
-/// Per-batch bound reader for `FixedSizeBinary(N)` columns.
+/// Per-batch bound reader for `FixedSizeBinary(N)` and `Uuid` columns.
 #[derive(Debug)]
 pub struct FixedBytesReader<'a, const N: usize> {
     inner: BytesReader<'a>,
@@ -1065,24 +870,18 @@ impl<'a, const N: usize> ColumnReader<'a, [u8; N]> for FixedBytesReader<'a, N> {
 }
 
 impl<'a> FixedBytesReader<'a, 16> {
-    /// Binds a `IrType::Uuid` column (including dictionary-encoded columns)
+    /// Binds an `IrType::Uuid` column (including dictionary-encoded columns)
     /// as raw 16-byte arrays.
     pub(crate) fn bind_uuid(field: &'a IrField, column: &'a IrColumn, label: &str) -> Result<Self> {
         let mut ty = field.data_type();
-        while let IrType::Dictionary(_, v) = ty {
-            ty = v;
+        while let IrType::Dict { value, .. } = ty {
+            ty = value;
         }
         if ty != &IrType::Uuid {
             return Err(type_mismatch(field, label));
         }
         Ok(FixedBytesReader {
-            inner: BytesReader::bind_mode(
-                field.name(),
-                field,
-                field.data_type(),
-                column,
-                BytesMode::Uuid,
-            )?,
+            inner: BytesReader::bind_mode(field.name(), field, field.data_type(), column, true)?,
         })
     }
 }
@@ -1092,21 +891,19 @@ impl<'a, const N: usize> ParquetValueRead<'a> for [u8; N] {
 
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self::Reader> {
         let mut ty = field.data_type();
-        while let IrType::Dictionary(_, v) = ty {
-            ty = v;
+        while let IrType::Dict { value, .. } = ty {
+            ty = value;
         }
         match ty {
-            IrType::FixedSizeBinary(width) if usize::try_from(*width).ok() == Some(N) => {
-                Ok(FixedBytesReader {
-                    inner: BytesReader::bind_inner(
-                        field.name(),
-                        field,
-                        field.data_type(),
-                        column,
-                        false,
-                    )?,
-                })
-            }
+            IrType::FixedSizeBinary(width) if *width as usize == N => Ok(FixedBytesReader {
+                inner: BytesReader::bind_mode(
+                    field.name(),
+                    field,
+                    field.data_type(),
+                    column,
+                    false,
+                )?,
+            }),
             _ => Err(type_mismatch(field, &format!("[u8; {N}]"))),
         }
     }
@@ -1173,57 +970,44 @@ enum ListLayout<'a> {
         sizes: &'a [i64],
     },
     Fixed {
+        base_offset: usize,
         size: usize,
-        offset: usize,
         len: usize,
     },
 }
 
 impl ListLayout<'_> {
+    #[inline]
     fn len(&self) -> usize {
         match self {
-            Self::Offsets32(o) => o.len().saturating_sub(1),
-            Self::Offsets64(o) => o.len().saturating_sub(1),
+            Self::Offsets32(o) => o.len() - 1,
+            Self::Offsets64(o) => o.len() - 1,
             Self::View32 { offsets, .. } => offsets.len(),
             Self::View64 { offsets, .. } => offsets.len(),
             Self::Fixed { len, .. } => *len,
         }
     }
 
-    fn range(&self, name: &str, index: usize, child_len: usize) -> Result<std::ops::Range<usize>> {
-        let invalid = || {
-            ParquetError::invalid_input(format!(
-                "column {name:?}: invalid list range at row {index}"
-            ))
-        };
-        let (start, end) = match self {
-            Self::Offsets32(o) => (
-                usize::try_from(o[index]).map_err(|_| invalid())?,
-                usize::try_from(o[index + 1]).map_err(|_| invalid())?,
-            ),
-            Self::Offsets64(o) => (
-                usize::try_from(o[index]).map_err(|_| invalid())?,
-                usize::try_from(o[index + 1]).map_err(|_| invalid())?,
-            ),
+    #[inline]
+    fn range(&self, index: usize) -> std::ops::Range<usize> {
+        match self {
+            Self::Offsets32(o) => o[index] as usize..o[index + 1] as usize,
+            Self::Offsets64(o) => o[index] as usize..o[index + 1] as usize,
             Self::View32 { offsets, sizes } => {
-                let s = usize::try_from(offsets[index]).map_err(|_| invalid())?;
-                let sz = usize::try_from(sizes[index]).map_err(|_| invalid())?;
-                (s, s.checked_add(sz).ok_or_else(invalid)?)
+                let s = offsets[index] as usize;
+                s..s + sizes[index] as usize
             }
             Self::View64 { offsets, sizes } => {
-                let s = usize::try_from(offsets[index]).map_err(|_| invalid())?;
-                let sz = usize::try_from(sizes[index]).map_err(|_| invalid())?;
-                (s, s.checked_add(sz).ok_or_else(invalid)?)
+                let s = offsets[index] as usize;
+                s..s + sizes[index] as usize
             }
-            Self::Fixed { size, offset, .. } => {
-                let s = (offset + index).checked_mul(*size).ok_or_else(invalid)?;
-                (s, s.checked_add(*size).ok_or_else(invalid)?)
+            Self::Fixed {
+                base_offset, size, ..
+            } => {
+                let s = *base_offset + index * *size;
+                s..s + *size
             }
-        };
-        if start > end || end > child_len {
-            return Err(invalid());
         }
-        Ok(start..end)
     }
 }
 
@@ -1248,8 +1032,7 @@ where
 
     #[inline]
     fn is_null(&self, index: usize) -> bool {
-        self.nulls
-            .is_some_and(|m| index < m.len() && !m.is_valid(index))
+        mask_is_null(self.nulls, index)
     }
 
     fn read(&self, index: usize) -> Result<Vec<T>> {
@@ -1260,7 +1043,7 @@ where
         if self.is_null(index) {
             return Err(unexpected_null(self.name, index));
         }
-        let range = self.layout.range(self.name, index, self.child.len())?;
+        let range = self.layout.range(index);
         let mut out = Vec::with_capacity(range.len());
         for i in range {
             out.push(self.child.read(i)?);
@@ -1276,50 +1059,32 @@ impl<'a, T: ParquetListElement + ParquetValueRead<'a>> ParquetValueRead<'a> for 
         let Some(elem_field) = field.data_type().list_element() else {
             return Err(type_mismatch(field, "Vec<T>"));
         };
-        let nulls = column.nulls().map(IrNulls::mask);
+        let nulls = column.mask();
         let (layout, child_col) = match column.data() {
-            IrData::List {
-                offsets: Offsets::I32(off),
-                sizes: None,
-                child,
-            } => (
-                ListLayout::Offsets32(slice_offsets(off, column)?),
-                child.as_ref(),
-            ),
-            IrData::List {
-                offsets: Offsets::I64(off),
-                sizes: None,
-                child,
-            } => (
-                ListLayout::Offsets64(slice_offsets(off, column)?),
-                child.as_ref(),
-            ),
-            IrData::List {
-                offsets: Offsets::I32(off),
-                sizes: Some(Offsets::I32(sz)),
-                child,
-            } => (
+            IrData::List { offsets, child } => {
+                (ListLayout::Offsets32(offsets.as_slice()), child.as_ref())
+            }
+            IrData::LargeList { offsets, child } => {
+                (ListLayout::Offsets64(offsets.as_slice()), child.as_ref())
+            }
+            IrData::ListView { ranges, child } => (
                 ListLayout::View32 {
-                    offsets: slice_window(off, column)?,
-                    sizes: slice_window(sz, column)?,
+                    offsets: ranges.offsets_slice(),
+                    sizes: ranges.sizes_slice(),
                 },
                 child.as_ref(),
             ),
-            IrData::List {
-                offsets: Offsets::I64(off),
-                sizes: Some(Offsets::I64(sz)),
-                child,
-            } => (
+            IrData::LargeListView { ranges, child } => (
                 ListLayout::View64 {
-                    offsets: slice_window(off, column)?,
-                    sizes: slice_window(sz, column)?,
+                    offsets: ranges.offsets_slice(),
+                    sizes: ranges.sizes_slice(),
                 },
                 child.as_ref(),
             ),
             IrData::FixedSizeList { size, child } => (
                 ListLayout::Fixed {
-                    size: *size,
-                    offset: column.offset(),
+                    base_offset: column.offset() * (*size as usize),
+                    size: *size as usize,
                     len: column.len(),
                 },
                 child.as_ref(),
@@ -1341,9 +1106,8 @@ impl<'a, T: ParquetListElement + ParquetValueRead<'a>> ParquetValueRead<'a> for 
 pub struct MapReader<'a, KR, VR, K, V> {
     name: &'a str,
     offsets: &'a [i32],
-    nulls: Option<Mask<'a>>,
     entry_offset: usize,
-    entry_len: usize,
+    nulls: Option<Mask<'a>>,
     keys: KR,
     values: VR,
     _marker: PhantomData<fn() -> (K, V)>,
@@ -1356,61 +1120,43 @@ impl<'a, KR, VR, K, V> MapReader<'a, KR, VR, K, V> {
         bind_k: impl FnOnce(&'a IrField, &'a IrColumn) -> Result<KR>,
         bind_v: impl FnOnce(&'a IrField, &'a IrColumn) -> Result<VR>,
     ) -> Result<Self> {
-        let IrType::Map(entries_field, _) = field.data_type() else {
+        let IrType::Map(map) = field.data_type() else {
             return Err(type_mismatch(field, "map"));
         };
-        let IrType::Struct(kv_fields) = entries_field.data_type() else {
-            return Err(type_mismatch(field, "map entries struct"));
-        };
-        let [key_field, val_field] = kv_fields.as_slice() else {
-            return Err(type_mismatch(field, "map entries (key, value)"));
-        };
-        let IrData::List {
-            offsets: Offsets::I32(off),
-            sizes: None,
-            child,
-        } = column.data()
-        else {
+        let IrData::List { offsets, child } = column.data() else {
             return Err(type_mismatch(field, "map list storage"));
         };
-        let IrData::Struct(kv_cols) = child.data() else {
+        if child.validity().is_some_and(|v| v.null_count() > 0) {
+            return Err(type_mismatch(field, "non-nullable map entries"));
+        }
+        let IrData::Struct(entries) = child.data() else {
             return Err(type_mismatch(field, "map struct storage"));
         };
-        let [key_col, val_col] = kv_cols.as_slice() else {
+        if entries.len() != 2 {
             return Err(type_mismatch(field, "map key/value columns"));
-        };
+        }
         Ok(Self {
             name: field.name(),
-            offsets: slice_offsets(off, column)?,
-            nulls: column.nulls().map(IrNulls::mask),
+            offsets: offsets.as_slice(),
             entry_offset: child.offset(),
-            entry_len: child.len(),
-            keys: bind_k(key_field, key_col)?,
-            values: bind_v(val_field, val_col)?,
+            nulls: column.mask(),
+            keys: bind_k(&map.key, &entries[0])?,
+            values: bind_v(&map.value, &entries[1])?,
             _marker: PhantomData,
         })
     }
 
+    #[inline]
     fn entry_range(&self, index: usize) -> Result<std::ops::Range<usize>> {
-        let len = self.offsets.len().saturating_sub(1);
+        let len = self.offsets.len() - 1;
         if index >= len {
             return Err(out_of_bounds(self.name, index, len));
         }
         if self.nulls.is_some_and(|m| !m.is_valid(index)) {
             return Err(unexpected_null(self.name, index));
         }
-        let invalid = || {
-            ParquetError::invalid_input(format!(
-                "column {:?}: invalid map range at row {index}",
-                self.name
-            ))
-        };
-        let start = usize::try_from(self.offsets[index]).map_err(|_| invalid())?;
-        let end = usize::try_from(self.offsets[index + 1]).map_err(|_| invalid())?;
-        if start > end || end > self.entry_len {
-            return Err(invalid());
-        }
-        Ok(self.entry_offset + start..self.entry_offset + end)
+        let base = self.entry_offset;
+        Ok(base + self.offsets[index] as usize..base + self.offsets[index + 1] as usize)
     }
 }
 
@@ -1421,13 +1167,12 @@ where
 {
     #[inline]
     fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
+        self.offsets.len() - 1
     }
 
     #[inline]
     fn is_null(&self, index: usize) -> bool {
-        self.nulls
-            .is_some_and(|m| index < m.len() && !m.is_valid(index))
+        mask_is_null(self.nulls, index)
     }
 
     fn read(&self, index: usize) -> Result<BTreeMap<K, V>> {
@@ -1460,13 +1205,12 @@ where
 {
     #[inline]
     fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
+        self.offsets.len() - 1
     }
 
     #[inline]
     fn is_null(&self, index: usize) -> bool {
-        self.nulls
-            .is_some_and(|m| index < m.len() && !m.is_valid(index))
+        mask_is_null(self.nulls, index)
     }
 
     fn read(&self, index: usize) -> Result<HashMap<K, V, S>> {

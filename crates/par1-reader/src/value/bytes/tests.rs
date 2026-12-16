@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::IrData;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrBuf, IrData};
+use par1_ir::buffer::IrBuf;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::view_of;
 
@@ -421,14 +422,11 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
             .unwrap();
         assert_eq!(pos, data.len());
         let col = views.finish_selected_ir(count, None).unwrap();
-        let IrData::View {
-            views: raw_views,
-            buffers,
-        } = col.data()
-        else {
-            panic!("expected views");
+        let (raw_views, buffers) = match col.data() {
+            IrData::BinaryView(leaf) => (leaf.as_slice(), leaf.buffers()),
+            IrData::Utf8View(leaf) => (leaf.as_slice(), leaf.buffers()),
+            _ => panic!("expected views"),
         };
-        let raw_views = raw_views.as_slice();
         let mut live_long = 0usize;
         for (i, &v) in raw_views.iter().enumerate() {
             let len = v as u32 as usize;
@@ -438,11 +436,11 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
                 live_long += len;
                 let bi = (v >> 64) as u32 as usize;
                 let off = (v >> 96) as u32 as usize;
-                buffers[bi].bytes()[off..off + len].to_vec()
+                buffers[bi].as_bytes()[off..off + len].to_vec()
             };
             assert_eq!(got, expected[i], "count={count} row={i}");
         }
-        let buf_bytes: usize = buffers.iter().map(|b| b.bytes().len()).sum();
+        let buf_bytes: usize = buffers.iter().map(|b| b.len()).sum();
         assert_eq!(buf_bytes, live_long, "count={count}");
     }
 
@@ -798,15 +796,12 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
         let (n, nulls) = batch.take_ir();
         assert_eq!(n, expected.len());
         let col = views.finish_selected_ir(n, nulls).unwrap();
-        let IrData::View {
-            views: out_views,
-            buffers,
-        } = col.data()
-        else {
-            panic!("expected View");
+        let (out_views, buffers) = match col.data() {
+            IrData::BinaryView(leaf) => (leaf.as_slice(), leaf.buffers()),
+            IrData::Utf8View(leaf) => (leaf.as_slice(), leaf.buffers()),
+            _ => panic!("expected View"),
         };
         let got: Vec<String> = out_views
-            .as_slice()
             .iter()
             .map(|&v| {
                 let len = v as u32 as usize;
@@ -816,7 +811,8 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
                 } else {
                     let bi = (v >> 64) as u32 as usize;
                     let off = (v >> 96) as u32 as usize;
-                    std::str::from_utf8(&buffers[bi].bytes()[off..off + len])
+                    let raw = buffers[bi].as_bytes();
+                    std::str::from_utf8(&raw[off..off + len])
                         .unwrap()
                         .to_string()
                 }

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::schema::IrMap;
 use crate::schema::{IrField, IrType, PARQUET_FIELD_ID_META_KEY};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
@@ -47,24 +48,33 @@ fn same_names(nodes: &[ParquetField], hints: &[HintField]) -> bool {
 /// `hint` when there is one.
 fn rebuild(base: &IrField, data_type: IrType, hint: Option<&HintField>) -> IrField {
     let metadata = hint.map_or_else(|| base.metadata(), |hint| &hint.metadata);
-    let mut field =
-        IrField::new(base.name(), data_type, base.is_nullable()).with_metadata(metadata.clone());
-    if let Some(ordered) = hint.and_then(|h| h.dict_is_ordered) {
-        field = field.with_dict_is_ordered(ordered);
-    }
-    field
+    IrField::new(base.name(), data_type, base.is_nullable()).with_metadata(metadata.clone())
 }
 
-fn resolve_leaf_hint(default: &IrType, physical: PhysicalType, mut hint: &HintType) -> IrType {
+fn resolve_leaf_hint(
+    default: &IrType,
+    physical: PhysicalType,
+    mut hint: &HintType,
+    ordered: bool,
+) -> IrType {
     loop {
         match hint {
-            HintType::Ir(ty) => return hinted_type(default, physical, ty),
+            HintType::Ir(ty) => {
+                let mut resolved = hinted_type(default, physical, ty);
+                if ordered && let IrType::Dict { ordered: flag, .. } = &mut resolved {
+                    *flag = true;
+                }
+                return resolved;
+            }
             HintType::Dict { key, value } => {
                 if let Some(key) = key
                     && let HintType::Ir(val_ty) = value.as_ref()
                 {
-                    let candidate =
-                        IrType::Dictionary(Box::new(key.to_ir_type()), Box::new(val_ty.clone()));
+                    let candidate = IrType::Dict {
+                        key: *key,
+                        value: Box::new(val_ty.clone()),
+                        ordered,
+                    };
                     if accepts(default, physical, &candidate) {
                         return candidate;
                     }
@@ -108,7 +118,12 @@ fn apply_hint_primitive(
     let mut data_type = match (&options.int96, physical) {
         (Some(int96), PhysicalType::INT96) => IrType::Timestamp(int96.unit, int96.timezone.clone()),
         _ => match hint {
-            Some(hint) => resolve_leaf_hint(base.data_type(), physical, &hint.data_type),
+            Some(hint) => resolve_leaf_hint(
+                base.data_type(),
+                physical,
+                &hint.data_type,
+                hint.dict_is_ordered.unwrap_or(false),
+            ),
             None => base.data_type().clone(),
         },
     };
@@ -182,7 +197,7 @@ fn apply_hint(
                     stack.push(Step::Enter(element, element_hint));
                 }
                 ParquetFieldKind::Map { key, value } => {
-                    let IrType::Map(_, _) = node.field().data_type() else {
+                    let IrType::Map(_) = node.field().data_type() else {
                         return Err(ParquetError::general_fmt(format_args!(
                             "The assembly tree has a map '{}' of type {}",
                             node.field().name(),
@@ -228,7 +243,9 @@ fn apply_hint(
                     Some(HintType::LargeList(_)) => IrType::LargeList(item),
                     Some(HintType::ListView(_)) => IrType::ListView(item),
                     Some(HintType::LargeListView(_)) => IrType::LargeListView(item),
-                    Some(HintType::FixedSizeList(_, size)) => IrType::FixedSizeList(item, *size),
+                    Some(HintType::FixedSizeList(_, size)) => {
+                        IrType::FixedSizeList(item, *size as u32)
+                    }
                     _ => IrType::List(item),
                 };
                 out.push(ParquetField::new(
@@ -244,16 +261,21 @@ fn apply_hint(
             Step::Map(node, hint, entries_hint, sorted) => {
                 let value = out.pop().expect("map value processed");
                 let key = out.pop().expect("map key processed");
-                let IrType::Map(base_entries, _) = node.field().data_type() else {
+                let IrType::Map(base_map) = node.field().data_type() else {
                     unreachable!("checked on enter");
                 };
-                let entries = rebuild(
-                    base_entries,
-                    IrType::Struct(vec![key.field().clone(), value.field().clone()]),
-                    entries_hint,
-                );
+                let entries_meta = entries_hint
+                    .map_or(&base_map.entries_meta, |h| &h.metadata)
+                    .clone();
+                let next_map = IrMap::new(
+                    base_map.entries_name.clone(),
+                    key.field().clone(),
+                    value.field().clone(),
+                    sorted,
+                )
+                .with_entries_meta(entries_meta);
                 out.push(ParquetField::new(
-                    rebuild(node.field(), IrType::Map(Box::new(entries), sorted), hint),
+                    rebuild(node.field(), IrType::Map(Box::new(next_map)), hint),
                     node.rep_level(),
                     node.def_level(),
                     node.nullable(),
@@ -486,23 +508,15 @@ pub(super) fn retarget_fields(
                         stack.push(Step::List(node, req));
                         stack.push(Step::Enter(element, item, cur_path));
                     }
-                    (ParquetFieldKind::List { element }, IrType::FixedSizeList(item, size))
-                        if *size >= 0 =>
-                    {
+                    (ParquetFieldKind::List { element }, IrType::FixedSizeList(item, _)) => {
                         stack.push(Step::List(node, req));
                         stack.push(Step::Enter(element, item, cur_path));
                     }
                     (ParquetFieldKind::List { .. }, _) => return Err(mismatch("list")),
-                    (ParquetFieldKind::Map { key, value }, IrType::Map(entries, _)) => {
-                        let IrType::Struct(kv) = entries.data_type() else {
-                            return Err(mismatch("map"));
-                        };
-                        let [requested_key, requested_value] = kv.as_slice() else {
-                            return Err(mismatch("map"));
-                        };
+                    (ParquetFieldKind::Map { key, value }, IrType::Map(map)) => {
                         stack.push(Step::Map(node, req));
-                        stack.push(Step::Enter(value, requested_value, cur_path.clone()));
-                        stack.push(Step::Enter(key, requested_key, cur_path));
+                        stack.push(Step::Enter(value, &map.value, cur_path.clone()));
+                        stack.push(Step::Enter(key, &map.key, cur_path));
                     }
                     (ParquetFieldKind::Map { .. }, _) => return Err(mismatch("map")),
                 }
