@@ -8,7 +8,7 @@ use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::PhysicalType;
 use par1_ir::column::Int256;
-use par1_ir::schema::{IntervalUnit, IrType};
+use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 
 use super::super::pattern::{CompiledContains, LoweredLike, compile_like};
 use super::super::{ColumnPred, ScalarValue};
@@ -92,22 +92,51 @@ pub(super) fn bind_predicate(
             i128::from(i16::MAX),
             |p| TypedPred::Int16(p.map(|v| v.low as i16)),
         ),
-        IrType::Int32
-        | IrType::Date32
-        | IrType::Time32(_)
-        | IrType::Interval(IntervalUnit::YearMonth) => bind_int(
+        IrType::Int32 | IrType::Date32 | IrType::Interval(IntervalUnit::YearMonth) => bind_int(
             predicate,
             null_allowed,
             i128::from(i32::MIN),
             i128::from(i32::MAX),
             |p| TypedPred::Int32(p.map(|v| v.low as i32)),
         ),
-        IrType::Int64 | IrType::Time64(_) | IrType::Timestamp(_, _) | IrType::Duration(_) => {
-            bind_int(
+        IrType::Time32(unit) => {
+            let scale = time_unit_nanos(*unit);
+            bind_scaled_int_domain(
+                predicate,
+                null_allowed,
+                i128::from(i32::MIN),
+                i128::from(i32::MAX),
+                &|s| scalar_as_time_scaled(s, scale),
+                |p| TypedPred::Int32(p.map(|v| v.low as i32)),
+            )
+        }
+        IrType::Int64 | IrType::Duration(_) => bind_int(
+            predicate,
+            null_allowed,
+            i128::from(i64::MIN),
+            i128::from(i64::MAX),
+            |p| TypedPred::Int64(p.map(|v| v.low as i64)),
+        ),
+        IrType::Time64(unit) => {
+            let scale = time_unit_nanos(*unit);
+            bind_scaled_int_domain(
                 predicate,
                 null_allowed,
                 i128::from(i64::MIN),
                 i128::from(i64::MAX),
+                &|s| scalar_as_time_scaled(s, scale),
+                |p| TypedPred::Int64(p.map(|v| v.low as i64)),
+            )
+        }
+        IrType::Timestamp(unit, tz) => {
+            let scale = time_unit_nanos(*unit);
+            let col_utc = tz.as_deref().is_some_and(|s| !s.is_empty());
+            bind_scaled_int_domain(
+                predicate,
+                null_allowed,
+                i128::from(i64::MIN),
+                i128::from(i64::MAX),
+                &|s| scalar_as_timestamp_scaled(s, scale, col_utc),
                 |p| TypedPred::Int64(p.map(|v| v.low as i64)),
             )
         }
@@ -276,6 +305,41 @@ enum BoundOrd {
     Pred(OrdPred<Int256>),
 }
 
+fn time_unit_nanos(unit: TimeUnit) -> i128 {
+    match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    }
+}
+
+fn scalar_as_time_scaled(s: &ScalarValue, scale: i128) -> Result<(i128, i128)> {
+    match s {
+        ScalarValue::TimeNanos(ns) => Ok((i128::from(*ns), scale)),
+        _ => Ok((scalar_as_i128(s)?, 1)),
+    }
+}
+
+fn scalar_as_timestamp_scaled(s: &ScalarValue, scale: i128, col_utc: bool) -> Result<(i128, i128)> {
+    match s {
+        ScalarValue::TimestampNanos { nanos, utc } => {
+            if *utc != col_utc {
+                let expected = if col_utc {
+                    "UTC-adjusted timestamp"
+                } else {
+                    "timezone-naive timestamp"
+                };
+                return Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Cannot compare {expected} column against scalar {s:?}"
+                )));
+            }
+            Ok((*nanos, scale))
+        }
+        _ => Ok((scalar_as_i128(s)?, 1)),
+    }
+}
+
 fn bind_int(
     predicate: &ColumnPred,
     null_allowed: bool,
@@ -308,96 +372,105 @@ fn bind_dec(
     }
 }
 
-// ---------------------------------------------------------------------------
-// INT32 DATE -> Date64 binding (exact Euclidean day-ms rounding)
-
-/// Converts a millisecond literal into an exact `i32` day if it is a multiple
-/// of [`MS_PER_DAY`] within `i32::MIN..=i32::MAX`.
-fn ms_to_exact_day(ms: i128) -> Option<i32> {
-    if ms.rem_euclid(MS_PER_DAY) != 0 {
+/// Converts a rational literal `num / scale` (`scale >= 1`) into an integer
+/// tick within `dom_min..=dom_max` only when `scale` divides `num` evenly.
+fn exact_scaled_tick(num: i128, scale: i128, dom_min: i128, dom_max: i128) -> Option<i128> {
+    if num.rem_euclid(scale) != 0 {
         return None;
     }
-    i32::try_from(ms.div_euclid(MS_PER_DAY)).ok()
+    let tick = num.div_euclid(scale);
+    (tick >= dom_min && tick <= dom_max).then_some(tick)
 }
 
-fn bind_date64_from_days(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
-    let day_min = i128::from(i32::MIN);
-    let day_max = i128::from(i32::MAX);
-
+/// Binds a predicate whose literals map via `extract` to `(numerator, scale)`
+/// pairs (`scale >= 1`) against an integer column domain `dom_min..=dom_max`,
+/// using Euclidean floor/ceiling tightening for exact semantics on sub-unit
+/// literals and negative values.
+#[inline(never)]
+fn bind_scaled_int_domain(
+    predicate: &ColumnPred,
+    null_allowed: bool,
+    dom_min: i128,
+    dom_max: i128,
+    extract: &dyn Fn(&ScalarValue) -> Result<(i128, i128)>,
+    wrap: fn(OrdPred<Int256>) -> TypedPred,
+) -> Result<TypedPred> {
     match predicate {
         ColumnPred::Eq(s) => {
-            let ms = scalar_as_i128(s)?;
-            match ms_to_exact_day(ms) {
-                Some(d) => Ok(TypedPred::Date64FromDays(OrdPred::Eq(d))),
+            let (num, scale) = extract(s)?;
+            match exact_scaled_tick(num, scale, dom_min, dom_max) {
+                Some(v) => Ok(wrap(OrdPred::Eq(Int256::from_i128(v)))),
                 None => Ok(null_fold_empty(null_allowed)),
             }
         }
         ColumnPred::NotEq(s) => {
-            let ms = scalar_as_i128(s)?;
-            match ms_to_exact_day(ms) {
-                Some(d) => Ok(TypedPred::Date64FromDays(OrdPred::NotEq(d))),
+            let (num, scale) = extract(s)?;
+            match exact_scaled_tick(num, scale, dom_min, dom_max) {
+                Some(v) => Ok(wrap(OrdPred::NotEq(Int256::from_i128(v)))),
                 None => Ok(null_fold_non_null_tautology(null_allowed)),
             }
         }
         ColumnPred::Range { lower, upper } => {
-            // Smallest integer day `d` with `d * MS_PER_DAY >= ms` (or `> ms`).
-            let lo = match lower {
-                None => day_min,
-                Some((s, true)) => {
-                    let ms = scalar_as_i128(s)?;
-                    let q = ms.div_euclid(MS_PER_DAY);
-                    let r = ms.rem_euclid(MS_PER_DAY);
-                    let ceil_day = if r == 0 { q } else { q + 1 };
-                    ceil_day.max(day_min)
-                }
-                Some((s, false)) => {
-                    let ms = scalar_as_i128(s)?;
-                    let strict_day = ms.div_euclid(MS_PER_DAY) + 1;
-                    strict_day.max(day_min)
+            let lower_bound = bind_bound(lower.as_ref(), extract)?;
+            let upper_bound = bind_bound(upper.as_ref(), extract)?;
+            // Smallest tick `d` with `d * scale >= num` (or `> num`).
+            let lo = match lower_bound {
+                None => dom_min,
+                Some(((num, scale), inclusive)) => {
+                    let q = num.div_euclid(scale);
+                    let r = num.rem_euclid(scale);
+                    if !inclusive || r != 0 {
+                        if q >= dom_max {
+                            return Ok(null_fold_empty(null_allowed));
+                        }
+                        q.saturating_add(1).max(dom_min)
+                    } else {
+                        q.max(dom_min)
+                    }
                 }
             };
-            // Largest integer day `d` with `d * MS_PER_DAY <= ms` (or `< ms`).
-            let hi = match upper {
-                None => day_max,
-                Some((s, true)) => {
-                    let ms = scalar_as_i128(s)?;
-                    ms.div_euclid(MS_PER_DAY).min(day_max)
-                }
-                Some((s, false)) => {
-                    let ms = scalar_as_i128(s)?;
-                    let q = ms.div_euclid(MS_PER_DAY);
-                    let r = ms.rem_euclid(MS_PER_DAY);
-                    let strict_day = if r == 0 { q - 1 } else { q };
-                    strict_day.min(day_max)
+            // Largest tick `d` with `d * scale <= num` (or `< num`).
+            let hi = match upper_bound {
+                None => dom_max,
+                Some(((num, scale), inclusive)) => {
+                    let q = num.div_euclid(scale);
+                    let r = num.rem_euclid(scale);
+                    if !inclusive && r == 0 {
+                        if q <= dom_min {
+                            return Ok(null_fold_empty(null_allowed));
+                        }
+                        q.saturating_sub(1).min(dom_max)
+                    } else {
+                        q.min(dom_max)
+                    }
                 }
             };
             if lo > hi {
                 Ok(null_fold_empty(null_allowed))
-            } else if lo == day_min && hi == day_max {
+            } else if lo == dom_min && hi == dom_max {
                 Ok(null_fold_non_null_tautology(null_allowed))
             } else if lo == hi {
-                Ok(TypedPred::Date64FromDays(OrdPred::Eq(lo as i32)))
+                Ok(wrap(OrdPred::Eq(Int256::from_i128(lo))))
             } else {
-                Ok(TypedPred::Date64FromDays(OrdPred::Range {
-                    lower: (lo > day_min).then_some(lo as i32),
-                    upper: (hi < day_max).then_some(hi as i32),
+                Ok(wrap(OrdPred::Range {
+                    lower: (lo > dom_min).then(|| Int256::from_i128(lo)),
+                    upper: (hi < dom_max).then(|| Int256::from_i128(hi)),
                 }))
             }
         }
         ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
             let negated = matches!(predicate, ColumnPred::NotIn(_));
-            let mut days = Vec::with_capacity(vs.len());
+            let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
-                if let Some(d) = ms_to_exact_day(scalar_as_i128(s)?) {
-                    days.push(d);
+                let (num, scale) = extract(s)?;
+                if let Some(v) = exact_scaled_tick(num, scale, dom_min, dom_max) {
+                    vals.push(Int256::from_i128(v));
                 }
             }
-            par1_ir::sort::sort(&mut days);
-            days.dedup();
-            Ok(OrdPred::of_set(days, negated).map_or_else(
-                || null_fold_no_points(negated, null_allowed),
-                TypedPred::Date64FromDays,
-            ))
+            par1_ir::sort::sort(&mut vals);
+            vals.dedup();
+            Ok(OrdPred::of_set(vals, negated)
+                .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
         }
         ColumnPred::StartsWith(_)
         | ColumnPred::EndsWith(_)
@@ -407,6 +480,17 @@ fn bind_date64_from_days(predicate: &ColumnPred, null_allowed: bool) -> Result<T
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
         _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),
     }
+}
+
+fn bind_date64_from_days(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
+    bind_scaled_int_domain(
+        predicate,
+        null_allowed,
+        i128::from(i32::MIN),
+        i128::from(i32::MAX),
+        &|s| Ok((scalar_as_i128(s)?, MS_PER_DAY)),
+        |p| TypedPred::Date64FromDays(p.map(|v| v.low as i32)),
+    )
 }
 
 // ---------------------------------------------------------------------------

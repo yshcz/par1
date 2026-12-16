@@ -13,7 +13,7 @@ use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{ColumnChunkRef, FileMetaData, RowGroupMetaData};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{LogicalType, PhysicalType, SortOrder};
+use par1_format::types::{ConvertedType, LogicalType, PhysicalType, SortOrder, TimeUnit};
 use par1_ir::column::Int256;
 use par1_kernel::bloom::hash_bytes;
 
@@ -69,18 +69,26 @@ pub(crate) fn check_bloom_filter_impl(
             let v: u32 = scalar_int(value, "unsigned INT32")?;
             Ok(probe_bytes(filter, &v.to_le_bytes()))
         }
-        PhysicalType::INT32 => {
-            let v: i32 = scalar_int(value, "INT32")?;
-            Ok(probe_bytes(filter, &v.to_le_bytes()))
-        }
+        PhysicalType::INT32 => match scalar_temporal_tick::<i32>(value, descr)? {
+            TemporalTick::Exact(tick) => Ok(probe_bytes(filter, &tick.to_le_bytes())),
+            TemporalTick::Unrepresentable => Ok(false),
+            TemporalTick::NotTemporal => {
+                let v: i32 = scalar_int(value, "INT32")?;
+                Ok(probe_bytes(filter, &v.to_le_bytes()))
+            }
+        },
         PhysicalType::INT64 if unsigned => {
             let v: u64 = scalar_int(value, "unsigned INT64")?;
             Ok(probe_bytes(filter, &v.to_le_bytes()))
         }
-        PhysicalType::INT64 => {
-            let v: i64 = scalar_int(value, "INT64")?;
-            Ok(probe_bytes(filter, &v.to_le_bytes()))
-        }
+        PhysicalType::INT64 => match scalar_temporal_tick::<i64>(value, descr)? {
+            TemporalTick::Exact(tick) => Ok(probe_bytes(filter, &tick.to_le_bytes())),
+            TemporalTick::Unrepresentable => Ok(false),
+            TemporalTick::NotTemporal => {
+                let v: i64 = scalar_int(value, "INT64")?;
+                Ok(probe_bytes(filter, &v.to_le_bytes()))
+            }
+        },
         PhysicalType::FLOAT => match *value {
             ScalarValue::Float32(v) => Ok(probe_f32(filter, v)),
             _ => Err(invalid(format!(
@@ -171,6 +179,68 @@ pub(crate) fn check_bloom_filter_impl(
             }
         }
     }
+}
+
+fn format_time_unit_nanos(unit: TimeUnit) -> i128 {
+    match unit {
+        TimeUnit::MILLIS => 1_000_000,
+        TimeUnit::MICROS => 1_000,
+        TimeUnit::NANOS => 1,
+    }
+}
+
+enum TemporalTick<T> {
+    NotTemporal,
+    Unrepresentable,
+    Exact(T),
+}
+
+/// Resolves `TimeNanos` / `TimestampNanos` scalars for a bloom filter probe.
+fn scalar_temporal_tick<T: TryFrom<i128>>(
+    value: &ScalarValue,
+    descr: &ColumnDescriptor,
+) -> Result<TemporalTick<T>> {
+    let (nanos, scale) = match *value {
+        ScalarValue::TimeNanos(ns) => {
+            let unit = match (descr.logical_type(), descr.converted_type()) {
+                (Some(LogicalType::Time(t)), _) => Some(t.unit),
+                (None, Some(ConvertedType::TIME_MILLIS)) => Some(TimeUnit::MILLIS),
+                (None, Some(ConvertedType::TIME_MICROS)) => Some(TimeUnit::MICROS),
+                _ => None,
+            };
+            let Some(unit) = unit else {
+                return Err(ParquetError::invalid_input(format!(
+                    "Scalar {value:?} does not match non-TIME column"
+                )));
+            };
+            (i128::from(ns), format_time_unit_nanos(unit))
+        }
+        ScalarValue::TimestampNanos { nanos, utc } => {
+            let info = match (descr.logical_type(), descr.converted_type()) {
+                (Some(LogicalType::Timestamp(t)), _) => Some((t.unit, t.is_adjusted_to_utc)),
+                (None, Some(ConvertedType::TIMESTAMP_MILLIS)) => Some((TimeUnit::MILLIS, true)),
+                (None, Some(ConvertedType::TIMESTAMP_MICROS)) => Some((TimeUnit::MICROS, true)),
+                _ => None,
+            };
+            let Some((unit, col_utc)) = info else {
+                return Err(ParquetError::invalid_input(format!(
+                    "Scalar {value:?} does not match non-TIMESTAMP column"
+                )));
+            };
+            if utc != col_utc {
+                return Err(ParquetError::invalid_input(format!(
+                    "Scalar {value:?} UTC adjustment does not match column"
+                )));
+            }
+            (nanos, format_time_unit_nanos(unit))
+        }
+        _ => return Ok(TemporalTick::NotTemporal),
+    };
+    if nanos.rem_euclid(scale) != 0 {
+        return Ok(TemporalTick::Unrepresentable);
+    }
+    Ok(T::try_from(nanos.div_euclid(scale))
+        .map_or(TemporalTick::Unrepresentable, TemporalTick::Exact))
 }
 
 /// The integer scalar `value` as the `T` of a `what` column.
