@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrData;
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::IrBuf;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::view_of;
@@ -45,7 +45,7 @@ fn scan(
         data,
         &mut pos,
         &selection(keep).as_mask_slice().unwrap(),
-        &mut BitBufferBuilder::new(64),
+        &mut BitBuilder::new(64),
         &mut batch,
         |value| {
             emitted.push(value.map(|(_, bytes)| bytes.to_vec()));
@@ -298,7 +298,7 @@ fn plain_utf8_run_flushes_before_later_errors() {
         &data,
         &mut 0,
         &selection(&[true, true, false]).as_mask_slice().unwrap(),
-        &mut BitBufferBuilder::new(64),
+        &mut BitBuilder::new(64),
         &mut Batch::default(),
         |_| {
             calls += 1;
@@ -326,7 +326,7 @@ fn plain_utf8_stop_validates_accepted_values_and_rewinds_nullable_input() {
         // is unselected and checks the level position on resume.
         let def = [2, 1, 2, 0, 2, 1, 2, 0, 2, 1];
         let mut levels = LevelDecoder::rle(&def, 1).unwrap();
-        let mut scratch = BitBufferBuilder::new(64);
+        let mut scratch = BitBuilder::new(64);
         let mut pos = 0;
         let mut batch = Batch::default();
         let mut offsets = Offsets::<i32>::with_max_bytes(Utf8Policy::Strict, first.len());
@@ -697,20 +697,20 @@ fn select_plain_views_streamed_corrupt_tail_and_utf8_precedence() {
                 panic!("expected data page");
             };
             let mut stream = pages.begin_decompress(&header.body).unwrap().unwrap();
-            let mut mask_bits = BitBufferBuilder::new(rows);
+            let mut mask_bits = BitBuilder::new(rows);
             // Select row 2 (in tile 1) and row `rows - 1` (forces filling
             // into the corrupted tail).
             let mut flags = vec![false; rows];
             flags[2] = true;
             flags[rows - 1] = true;
             mask_bits.append_slice(&flags);
-            let bitmap = mask_bits.finish_bitmap();
+            let bitmap = mask_bits.finish_bit_buf();
             let win_sel = crate::selection::WindowSelection::from_mask(bitmap.mask());
             let sel = win_sel.as_mask_slice().unwrap();
             let mut levels = LevelDecoder::rle(&[], 0).unwrap();
             let mut views = Views::new(Utf8Policy::Strict);
             views.reserve_views(sel.selected()).unwrap();
-            let mut scratch = BitBufferBuilder::new(0);
+            let mut scratch = BitBuilder::new(0);
             let mut batch = Batch::default();
             let tile_step = stream.preferred_tile_bytes().max(32 << 10);
             let mut source = super::plain_source::StreamSource::new(&mut stream, tile_step);
@@ -818,7 +818,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
                 data: page_buf.as_slice(),
                 pos: 0,
             };
-            let mut scratch = BitBufferBuilder::new(0);
+            let mut scratch = BitBuilder::new(0);
             let mut batch = Batch::default();
             let err = views
                 .select_page(
@@ -874,7 +874,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
             data: page_buf.as_slice(),
             pos: 0,
         };
-        let mut scratch = BitBufferBuilder::new(0);
+        let mut scratch = BitBuilder::new(0);
         let mut batch = Batch::default();
         views
             .select_page(
@@ -937,7 +937,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
                 data: page_buf.as_slice(),
                 pos: 0,
             };
-            let mut scratch = BitBufferBuilder::new(0);
+            let mut scratch = BitBuilder::new(0);
             let mut batch = Batch::default();
             let err = views
                 .select_page(
@@ -1284,7 +1284,7 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
     let sel = sel_win.as_mask_slice().unwrap();
     let strict_buf = PageBuffer::from_vec(strict_raw);
     let lossy_buf = PageBuffer::from_vec(lossy_raw);
-    let mut scratch = BitBufferBuilder::new(0);
+    let mut scratch = BitBuilder::new(0);
     let mut scratch_keys = Vec::new();
 
     fn select_full_plain<D: ValueDecoder>(
@@ -1293,7 +1293,7 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
         def: &[u8],
         sel: &crate::selection::MaskSlice<'_>,
         id: u64,
-        scratch: &mut BitBufferBuilder,
+        scratch: &mut BitBuilder,
         scratch_keys: &mut Vec<u32>,
     ) -> Vec<Option<String>> {
         let mut levels = LevelDecoder::rle(def, 1).unwrap();

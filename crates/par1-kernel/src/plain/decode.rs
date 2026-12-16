@@ -35,16 +35,16 @@
 #[cfg(test)]
 use arrow_buffer::i256;
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::Mask;
+use par1_ir::BitSlice;
 use par1_ir::bit::BitChunks;
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 
 use super::PlainValue;
 use crate::buffers::reserve;
 #[cfg(target_endian = "little")]
-use crate::filter::CompactPrimitive;
+use crate::compact::CompactPrimitive;
+use crate::compact::{compact, count_set_bits};
 use crate::spread::{exact_mask, scatter, scatter_dense};
-use crate::validity::{compact, count_set_bits};
 
 /// The number of bytes of `n` values of `width` bytes, or an error if
 /// `input` is shorter.
@@ -367,7 +367,7 @@ unsafe fn narrow_i32_to_u8_neon(src: *const u8, dst: *mut u8, n: usize) {
 unsafe fn narrow_i32_to_u16_dispatch(src: *const u8, dst: *mut u16, n: usize) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if n >= 16 && std::is_x86_feature_detected!("avx2") {
+        if n >= 16 && crate::dispatch::has_avx2() {
             // SAFETY: AVX2 checked above; caller guarantees buffer sizes.
             unsafe { narrow_i32_to_u16_avx2(src, dst, n) };
         } else {
@@ -395,7 +395,7 @@ unsafe fn narrow_i32_to_u16_dispatch(src: *const u8, dst: *mut u16, n: usize) {
 unsafe fn narrow_i32_to_u8_dispatch(src: *const u8, dst: *mut u8, n: usize) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if n >= 32 && std::is_x86_feature_detected!("avx2") {
+        if n >= 32 && crate::dispatch::has_avx2() {
             // SAFETY: AVX2 checked above; caller guarantees buffer sizes.
             unsafe { narrow_i32_to_u8_avx2(src, dst, n) };
         } else {
@@ -674,11 +674,11 @@ impl_narrow_i32!(
 #[inline]
 pub fn decode_map_spaced<P: PlainValue, T: Copy + Default>(
     input: &[u8],
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     out: &mut Vec<T>,
     f: impl Fn(P) -> T,
 ) -> Result<usize> {
-    let validity = &exact_mask(validity)?;
+    let validity = &exact_mask(validity);
     let bytes = bytes_of(input, validity.valid_count(), size_of::<P::PlainBytes>())?;
     let len = validity.len();
     reserve(out, len)?;
@@ -698,8 +698,8 @@ pub fn decode_map_spaced<P: PlainValue, T: Copy + Default>(
     clippy::cast_ptr_alignment,
     reason = "scatter_dense reads src with unaligned pointer loads"
 )]
-unsafe fn decode_spaced_u16(input: &[u8], validity: &Mask<'_>, dst: *mut u16) -> Result<usize> {
-    let validity = &exact_mask(validity)?;
+unsafe fn decode_spaced_u16(input: &[u8], validity: &BitSlice<'_>, dst: *mut u16) -> Result<usize> {
+    let validity = &exact_mask(validity);
     let bytes = bytes_of(input, validity.valid_count(), 2)?;
     // SAFETY: caller reserved `validity.len()` aligned `u16` slots at `dst`,
     // and `input` holds `validity.valid_count()` 2-byte LE values.
@@ -713,8 +713,8 @@ unsafe fn decode_spaced_u16(input: &[u8], validity: &Mask<'_>, dst: *mut u16) ->
     clippy::cast_ptr_alignment,
     reason = "scatter_dense reads src with unaligned pointer loads"
 )]
-unsafe fn decode_spaced_u32(input: &[u8], validity: &Mask<'_>, dst: *mut u32) -> Result<usize> {
-    let validity = &exact_mask(validity)?;
+unsafe fn decode_spaced_u32(input: &[u8], validity: &BitSlice<'_>, dst: *mut u32) -> Result<usize> {
+    let validity = &exact_mask(validity);
     let bytes = bytes_of(input, validity.valid_count(), 4)?;
     // SAFETY: caller reserved `validity.len()` aligned `u32` slots at `dst`,
     // and `input` holds `validity.valid_count()` 4-byte LE values.
@@ -728,8 +728,8 @@ unsafe fn decode_spaced_u32(input: &[u8], validity: &Mask<'_>, dst: *mut u32) ->
     clippy::cast_ptr_alignment,
     reason = "scatter_dense reads src with unaligned pointer loads"
 )]
-unsafe fn decode_spaced_u64(input: &[u8], validity: &Mask<'_>, dst: *mut u64) -> Result<usize> {
-    let validity = &exact_mask(validity)?;
+unsafe fn decode_spaced_u64(input: &[u8], validity: &BitSlice<'_>, dst: *mut u64) -> Result<usize> {
+    let validity = &exact_mask(validity);
     let bytes = bytes_of(input, validity.valid_count(), 8)?;
     // SAFETY: caller reserved `validity.len()` aligned `u64` slots at `dst`,
     // and `input` holds `validity.valid_count()` 8-byte LE values.
@@ -741,7 +741,7 @@ unsafe fn decode_spaced_u64(input: &[u8], validity: &Mask<'_>, dst: *mut u64) ->
 #[inline]
 pub fn decode_spaced<T: PlainValue + Default>(
     input: &[u8],
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     out: &mut Vec<T>,
 ) -> Result<usize> {
     #[cfg(target_endian = "little")]
@@ -1093,7 +1093,7 @@ pub fn decode_bool(
     input: &[u8],
     bit_offset: usize,
     n: usize,
-    out: &mut BitBufferBuilder,
+    out: &mut BitBuilder,
 ) -> Result<usize> {
     let end = bit_offset
         .checked_add(n)
@@ -1255,9 +1255,9 @@ mod tests {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn compacted_portable_matches_scalar() {
-        crate::validity::PORTABLE.set(true);
+        crate::compact::PORTABLE.set(true);
         check_compacted_types();
-        crate::validity::PORTABLE.set(false);
+        crate::compact::PORTABLE.set(false);
     }
 
     #[test]
@@ -1340,7 +1340,7 @@ mod tests {
         for _ in 0..or_miri(300, 12) {
             let n = rng.random_range(0..400);
             let (bits, shift, valid) = random_validity(&mut rng, n);
-            let validity = Mask::try_new(&bits, shift, n).unwrap();
+            let validity = BitSlice::try_new(&bits, shift, n).unwrap();
             let dense: Vec<i32> = (0..validity.valid_count()).map(|_| rng.random()).collect();
             let page = encoded(&dense);
             let mut out = vec![3i64];
@@ -1525,20 +1525,22 @@ mod tests {
     /// The decoding contract: on every error the outputs are as they were, and no count
     /// panics.
     #[test]
-    fn a_cached_count_cannot_authorize_spaced_reads() {
+    fn short_spaced_input_fails_for_unverified_and_verified_masks() {
         let input = 25i32.to_le_bytes();
-        let mask = Mask::with_valid(&[0b11], 0, 2, 1).unwrap();
-        let mut out = vec![7i32];
-        assert!(decode_spaced(&input, &mask, &mut out).is_err());
-        assert!(decode_map_spaced(&input, &mask, &mut out, |v: i32| v).is_err());
-        assert_eq!(out, [7]);
+        let unverified = BitSlice::try_new(&[0b11], 0, 2).unwrap();
+        for mask in [unverified, unverified.verify()] {
+            let mut out = vec![7i32];
+            assert!(decode_spaced(&input, &mask, &mut out).is_err());
+            assert!(decode_map_spaced(&input, &mask, &mut out, |v: i32| v).is_err());
+            assert_eq!(out, [7]);
+        }
     }
 
     #[test]
     fn errors_leave_outputs_unchanged() {
         let page = [0u8; 50];
         let validity_bits = [0xffu8; 16];
-        let validity = Mask::try_new(&validity_bits, 0, 100).unwrap();
+        let validity = BitSlice::try_new(&validity_bits, 0, 100).unwrap();
         for n in [26, 51, usize::MAX / 16, usize::MAX / 4, usize::MAX] {
             let mut a = vec![1i64];
             assert!(decode::<i64>(&page, n, &mut a).is_err());
@@ -1553,7 +1555,7 @@ mod tests {
             assert!(decode_decimal(&page, n, 17, &mut c).is_err());
             assert!(decode_fixed_map(&page, n, &mut c, |v: [u8; 5]| v[0].into()).is_err());
             assert_eq!(c, [1]);
-            let mut bits = BitBufferBuilder::new(0);
+            let mut bits = BitBuilder::new(0);
             bits.append(true);
             assert!(decode_bool(&page, 3, n.max(400), &mut bits).is_err());
             assert_eq!(bits.len(), 1);
@@ -1650,13 +1652,13 @@ mod tests {
             let n = rng.random_range(0..300);
             let bools: Vec<bool> = (0..n).map(|_| rng.random()).collect();
             let lead = rng.random_range(0..20);
-            let mut page = BitBufferBuilder::new(lead + n);
+            let mut page = BitBuilder::new(lead + n);
             page.append_n(lead, true);
             page.append_slice(&bools);
             let page = page.as_slice().to_vec();
 
             let have = rng.random_range(0..20);
-            let mut out = BitBufferBuilder::new(0);
+            let mut out = BitBuilder::new(0);
             out.append_n(have, true);
             let split = rng.random_range(0..=n);
             let mid = decode_bool(&page, lead, split, &mut out).unwrap();
@@ -1670,12 +1672,12 @@ mod tests {
             assert!((0..have).all(|i| got.get_bit(i)));
             assert!((0..n).all(|i| got.get_bit(have + i) == bools[i]));
 
-            let mut out = BitBufferBuilder::new(0);
+            let mut out = BitBuilder::new(0);
             let too_many = page.len() * 8 - lead + 1;
             assert!(decode_bool(&page, lead, too_many, &mut out).is_err());
             assert!(out.is_empty());
         }
-        let mut out = BitBufferBuilder::new(0);
+        let mut out = BitBuilder::new(0);
         assert!(decode_bool(&[0], usize::MAX, 2, &mut out).is_err());
         assert!(decode_bool(&[0], 0, usize::MAX, &mut out).is_err());
     }
@@ -1759,7 +1761,7 @@ mod tests {
 
                 // Compacted narrowing across empty, full, sparse, dense, and
                 // unaligned bit offsets.
-                let mut mask_bits = BitBufferBuilder::new(n + 7);
+                let mut mask_bits = BitBuilder::new(n + 7);
                 mask_bits.append_n(align_pad, true);
                 let mut keep = Vec::with_capacity(n);
                 for i in 0..n {

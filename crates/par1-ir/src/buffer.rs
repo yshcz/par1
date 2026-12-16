@@ -6,16 +6,18 @@
 //! [`AllocId`]. Converting between [`RawBuf`] and typed [`IrBuf<T>`] neither
 //! copies bytes nor triggers sharing.
 //!
-//! To wrap memory owned elsewhere (such as `arrow_buffer::Buffer` or
-//! `bytes::Bytes`) without copying, implement the unsafe [`BufOwner`] trait.
+//! To wrap memory owned elsewhere (such as `arrow_buffer::Buffer`) without
+//! copying, implement the unsafe [`BufOwner`] trait. `bytes::Bytes` is stored
+//! directly without an extra `Arc` wrapper while retaining a stable [`AllocId`].
 //! If a `Vec`-backed buffer has a single owner, you can reclaim its memory
-//! either as a `Vec<T>` with [`RawBuf::try_into_vec`] or as an empty
-//! [`MutRawBuf`] with [`RawBuf::try_into_spare`] for reuse in a [`BufPool`].
+//! either as a `Vec<T>` with [`RawBuf::try_into_vec`] or as a reusable
+//! [`InitBuf`] with [`RawBuf::try_into_spare`] for pooling in a [`BufPool`].
 
 use std::alloc::{self, Layout};
 use std::fmt;
 use std::marker::PhantomData;
-use std::mem::{self, ManuallyDrop};
+use std::mem::{self, ManuallyDrop, MaybeUninit};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +28,10 @@ use bytes::Bytes;
 use crate::column::Scalar;
 use crate::error::{IrError, Result};
 
-const MAX_INLINE_ALIGN: usize = 16;
+/// Maximum power-of-two byte alignment supported by [`InitBuf`] and inline
+/// [`RawBuf`] allocations (64 bytes, cache-line aligned).
+pub const MAX_BUF_ALIGN: usize = 64;
+const MAX_BUF_ALIGN_LOG2: u8 = 6;
 
 /// Default maximum byte capacity retained per slot inside [`BufPool`].
 pub const DEFAULT_POOL_SLOT_CAP_BYTES: usize = 8 * 1024 * 1024;
@@ -37,9 +42,41 @@ const fn align_from_log2(align_log2: u8) -> usize {
 }
 
 #[inline]
+const fn dangling_aligned(align_log2: u8) -> NonNull<u8> {
+    let align = NonZeroUsize::new(align_from_log2(align_log2)).expect("power of two is non-zero");
+    NonNull::without_provenance(align)
+}
+
+#[inline]
+const fn max_cap_for_align(align: usize) -> usize {
+    (isize::MAX as usize) - (align - 1)
+}
+
+#[inline]
+fn align_to_log2(align: usize) -> Result<u8> {
+    if !align.is_power_of_two() || align > MAX_BUF_ALIGN {
+        return Err(IrError::invalid(
+            "buffer alignment must be a power of two up to 64 bytes",
+        ));
+    }
+    Ok(align.trailing_zeros() as u8)
+}
+
+fn aligned_layout(min_cap: usize, align_log2: u8) -> Result<Layout> {
+    debug_assert!(align_log2 <= MAX_BUF_ALIGN_LOG2 && min_cap > 0);
+    let align = align_from_log2(align_log2);
+    let max_cap = max_cap_for_align(align);
+    let cap = min_cap
+        .checked_next_multiple_of(align)
+        .filter(|&c| c <= max_cap)
+        .ok_or_else(|| IrError::count("init buffer bytes", min_cap, max_cap))?;
+    Layout::from_size_align(cap, align).map_err(|_| IrError::invalid("invalid buffer layout"))
+}
+
+#[inline]
 const fn assert_inline_scalar<T: Scalar>() {
     const {
-        assert!(size_of::<T>() > 0 && align_of::<T>() <= MAX_INLINE_ALIGN);
+        assert!(size_of::<T>() > 0 && align_of::<T>() <= MAX_BUF_ALIGN);
     }
 }
 
@@ -208,7 +245,9 @@ struct SharedAlloc<O: ?Sized> {
 
 #[derive(Clone)]
 enum SharedBuf {
-    Bytes(Arc<SharedAlloc<OwnedBytes>>),
+    Owned(Arc<SharedAlloc<OwnedBytes>>),
+    Bytes { id: AllocId, bytes: Bytes },
+    Static { id: AllocId, bytes: &'static [u8] },
     External(Arc<SharedAlloc<dyn BufOwner>>),
 }
 
@@ -222,7 +261,8 @@ impl SharedBuf {
     #[inline]
     fn alloc_id(&self) -> AllocId {
         match self {
-            Self::Bytes(alloc) => alloc.alloc_id,
+            Self::Owned(alloc) => alloc.alloc_id,
+            Self::Bytes { id, .. } | Self::Static { id, .. } => *id,
             Self::External(alloc) => alloc.alloc_id,
         }
     }
@@ -230,7 +270,9 @@ impl SharedBuf {
     #[inline]
     fn owner_bytes(&self) -> &[u8] {
         match self {
-            Self::Bytes(alloc) => alloc.owner.bytes(),
+            Self::Owned(alloc) => alloc.owner.bytes(),
+            Self::Bytes { bytes, .. } => bytes,
+            Self::Static { bytes, .. } => bytes,
             Self::External(alloc) => alloc.owner.bytes(),
         }
     }
@@ -238,7 +280,7 @@ impl SharedBuf {
     #[inline]
     fn allocation_offset(&self) -> usize {
         match self {
-            Self::Bytes(_) => 0,
+            Self::Owned(_) | Self::Bytes { .. } | Self::Static { .. } => 0,
             Self::External(alloc) => alloc.owner.allocation_offset(),
         }
     }
@@ -246,7 +288,9 @@ impl SharedBuf {
     #[inline]
     fn allocation_size(&self) -> usize {
         match self {
-            Self::Bytes(alloc) => alloc.owner.byte_cap,
+            Self::Owned(alloc) => alloc.owner.byte_cap,
+            Self::Bytes { bytes, .. } => bytes.len(),
+            Self::Static { bytes, .. } => bytes.len(),
             Self::External(alloc) => alloc.owner.allocation_size(),
         }
     }
@@ -254,7 +298,8 @@ impl SharedBuf {
     #[inline]
     fn as_bytes(&self) -> Option<Bytes> {
         match self {
-            Self::Bytes(_) => None,
+            Self::Owned(_) | Self::Static { .. } => None,
+            Self::Bytes { bytes, .. } => Some(bytes.clone()),
             Self::External(alloc) => alloc.owner.as_bytes(),
         }
     }
@@ -387,7 +432,7 @@ impl RawBuf {
                     },
                 });
             // SAFETY: `slot` was just fully initialized above.
-            SharedBuf::Bytes(unsafe { slot.assume_init() })
+            SharedBuf::Owned(unsafe { slot.assume_init() })
         })
     }
 
@@ -533,14 +578,14 @@ impl RawBuf {
             mem::forget(self);
             return Ok((ManuallyDrop::into_inner(owner), byte_len));
         };
-        let SharedBuf::Bytes(arc) = shared else {
+        let SharedBuf::Owned(arc) = shared else {
             return Err(self);
         };
         if Arc::strong_count(arc) != 1 || !accept(self.ptr, self.byte_len, &arc.owner) {
             return Err(self);
         }
-        let Some(SharedBuf::Bytes(arc)) = self.shared.take() else {
-            unreachable!("checked initialized SharedBuf::Bytes");
+        let Some(SharedBuf::Owned(arc)) = self.shared.take() else {
+            unreachable!("checked initialized SharedBuf::Owned");
         };
         match Arc::try_unwrap(arc) {
             Ok(alloc) => {
@@ -549,7 +594,7 @@ impl RawBuf {
                 Ok((alloc.owner, byte_len))
             }
             Err(arc) => {
-                self.shared = OnceLock::from(SharedBuf::Bytes(arc));
+                self.shared = OnceLock::from(SharedBuf::Owned(arc));
                 Err(self)
             }
         }
@@ -598,20 +643,22 @@ impl RawBuf {
         }
     }
 
-    /// Reclaims the entire uniquely owned non-empty backing allocation as an
-    /// untyped cleared [`MutRawBuf`], even when this handle references a sliced
-    /// subrange of the allocation.
+    /// Reclaims the entire uniquely owned non-empty backing allocation as a
+    /// logically empty [`InitBuf`] preserving its initialized prefix high-water
+    /// mark, even when this handle references a sliced subrange.
     ///
     /// # Errors
     ///
-    /// Returns `self` unchanged if the buffer is shared, backed by an external
-    /// [`BufOwner`], or has zero heap capacity.
-    pub fn try_into_spare(self) -> std::result::Result<MutRawBuf, Self> {
+    /// Returns `self` unchanged if the buffer is shared, backed by `Bytes`, a
+    /// static slice, or an external [`BufOwner`], or has zero heap capacity.
+    pub fn try_into_spare(self) -> std::result::Result<InitBuf, Self> {
         let (owner, _) = self.try_take_owned_bytes(|_, _, owner| owner.byte_cap != 0)?;
         let owner = ManuallyDrop::new(owner);
-        Ok(MutRawBuf {
+        Ok(InitBuf {
             ptr: owner.ptr,
-            byte_cap: owner.byte_cap,
+            cap: owner.byte_cap,
+            len: 0,
+            init_len: owner.byte_len,
             align_log2: owner.align_log2,
         })
     }
@@ -666,14 +713,38 @@ impl From<Vec<u8>> for RawBuf {
 impl From<Bytes> for RawBuf {
     #[inline]
     fn from(bytes: Bytes) -> Self {
-        Self::from_typed_owner(bytes)
+        let ptr = NonNull::from(bytes.as_ref()).cast::<u8>();
+        let byte_len = bytes.len();
+        let shared = SharedBuf::Bytes {
+            id: AllocId::fresh(),
+            bytes,
+        };
+        Self {
+            ptr,
+            byte_len,
+            byte_cap: 0,
+            align_log2: 0,
+            shared: OnceLock::from(shared),
+        }
     }
 }
 
 impl From<&'static [u8]> for RawBuf {
     #[inline]
     fn from(bytes: &'static [u8]) -> Self {
-        Self::from_typed_owner(bytes)
+        let ptr = NonNull::from(bytes).cast::<u8>();
+        let byte_len = bytes.len();
+        let shared = SharedBuf::Static {
+            id: AllocId::fresh(),
+            bytes,
+        };
+        Self {
+            ptr,
+            byte_len,
+            byte_cap: 0,
+            align_log2: 0,
+            shared: OnceLock::from(shared),
+        }
     }
 }
 
@@ -686,27 +757,125 @@ impl fmt::Debug for RawBuf {
     }
 }
 
-/// A uniquely owned, logically empty global heap allocation reclaimed from a
-/// [`RawBuf`] for reuse without touching element types until leased.
-pub struct MutRawBuf {
+/// A uniquely owned aligned byte allocation (`align` is a power of two in
+/// `1..=MAX_BUF_ALIGN`) that tracks both logical length `len` and initialized
+/// prefix high-water mark `init_len` (`len <= init_len <= capacity`).
+///
+/// Reusing warm allocations avoids re-zeroing bytes already below `init_len`.
+/// Call [`Self::reset_init`] on decode failure paths where uninitialized tail
+/// bytes may have been copied back into the prefix.
+/// Zero-capacity buffers use a properly aligned dangling pointer and never call
+/// the global allocator.
+pub struct InitBuf {
     ptr: NonNull<u8>,
-    byte_cap: usize,
+    cap: usize,
+    len: usize,
+    init_len: usize,
     align_log2: u8,
 }
 
-// SAFETY: `MutRawBuf` holds exclusive ownership of a raw byte allocation with
-// no unsynchronized interior mutability or thread affinity.
-unsafe impl Send for MutRawBuf {}
-unsafe impl Sync for MutRawBuf {}
+// SAFETY: `InitBuf` holds exclusive ownership of a raw byte allocation with no
+// unsynchronized interior mutability or thread affinity.
+unsafe impl Send for InitBuf {}
+// SAFETY: `&InitBuf` exposes only immutable metadata and initialized bytes.
+unsafe impl Sync for InitBuf {}
 
-impl MutRawBuf {
-    /// Captures the backing capacity of `vec` as an empty reusable allocation,
+impl Default for InitBuf {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl InitBuf {
+    /// Creates a zero-capacity, byte-aligned buffer without allocating.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::empty_aligned(1)
+    }
+
+    /// Creates a zero-capacity buffer aligned to `align` bytes without
+    /// allocating.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `align` is not a power of two in `1..=MAX_BUF_ALIGN`.
+    #[inline]
+    #[must_use]
+    pub const fn empty_aligned(align: usize) -> Self {
+        assert!(
+            align.is_power_of_two() && align <= MAX_BUF_ALIGN,
+            "buffer alignment must be a power of two up to 64 bytes"
+        );
+        let align_log2 = align.trailing_zeros() as u8;
+        Self {
+            ptr: dangling_aligned(align_log2),
+            cap: 0,
+            len: 0,
+            init_len: 0,
+            align_log2,
+        }
+    }
+
+    /// Allocates a byte-aligned buffer with capacity at least `min_cap`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] if the size overflows or
+    /// allocation fails.
+    #[inline]
+    pub fn try_with_capacity(min_cap: usize) -> Result<Self> {
+        Self::try_with_capacity_aligned(min_cap, 1)
+    }
+
+    /// Allocates a buffer aligned to `align` bytes with capacity at least
+    /// `min_cap` (rounded up to a multiple of `align`). Returns an empty buffer
+    /// when `min_cap == 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Invalid`] if `align` is not a power of two
+    /// in `1..=MAX_BUF_ALIGN`, or [`crate::IrErrorKind::Count`] if size rounds
+    /// past the maximum allocatable layout or allocation fails.
+    pub fn try_with_capacity_aligned(min_cap: usize, align: usize) -> Result<Self> {
+        let align_log2 = align_to_log2(align)?;
+        if min_cap == 0 {
+            return Ok(Self {
+                ptr: dangling_aligned(align_log2),
+                cap: 0,
+                len: 0,
+                init_len: 0,
+                align_log2,
+            });
+        }
+        let layout = aligned_layout(min_cap, align_log2)?;
+        // SAFETY: `layout.size() > 0` as guaranteed by `aligned_layout`.
+        let raw = unsafe { alloc::alloc(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            return Err(IrError::count(
+                "init buffer bytes",
+                layout.size(),
+                max_cap_for_align(align),
+            ));
+        };
+        Ok(Self {
+            ptr,
+            cap: layout.size(),
+            len: 0,
+            init_len: 0,
+            align_log2,
+        })
+    }
+
+    /// Captures the backing capacity of `vec` as a logically empty reusable
+    /// allocation preserving its initialized byte length as `init_len`,
     /// returning `None` if `vec.capacity() == 0`.
     #[inline]
     #[must_use]
     pub fn from_vec<T: Scalar>(vec: Vec<T>) -> Option<Self> {
         assert_inline_scalar::<T>();
-        let (ptr, _len, cap) = vec.into_raw_parts();
+        let (ptr, len, cap) = vec.into_raw_parts();
         let byte_cap = cap * size_of::<T>();
         if byte_cap == 0 {
             return None;
@@ -716,16 +885,347 @@ impl MutRawBuf {
             .cast::<u8>();
         Some(Self {
             ptr,
-            byte_cap,
+            cap: byte_cap,
+            len: 0,
+            init_len: len * size_of::<T>(),
             align_log2: align_of::<T>().trailing_zeros() as u8,
         })
     }
 
-    /// Allocation alignment in bytes.
+    fn grow_to(&mut self, min_cap: usize, exact: bool) -> Result<()> {
+        if min_cap <= self.cap {
+            return Ok(());
+        }
+        let align = self.alignment();
+        let max_cap = max_cap_for_align(align);
+        let target = if exact {
+            min_cap
+        } else {
+            let doubled = self.cap.saturating_mul(2);
+            if doubled >= min_cap && doubled <= max_cap {
+                doubled
+            } else {
+                min_cap
+            }
+        };
+        let new_layout = aligned_layout(target, self.align_log2)?;
+        let raw = if self.cap == 0 {
+            // SAFETY: `new_layout.size() > 0`.
+            unsafe { alloc::alloc(new_layout) }
+        } else {
+            // SAFETY: `self.ptr` owns a live global allocation of
+            // `(self.cap, align)`, and `new_layout` is a valid non-zero layout
+            // with the same alignment whose size fits within `isize::MAX`.
+            unsafe {
+                let old_layout = Layout::from_size_align_unchecked(self.cap, align);
+                alloc::realloc(self.ptr.as_ptr(), old_layout, new_layout.size())
+            }
+        };
+        let Some(ptr) = NonNull::new(raw) else {
+            return Err(IrError::count(
+                "init buffer bytes",
+                new_layout.size(),
+                max_cap,
+            ));
+        };
+        self.ptr = ptr;
+        self.cap = new_layout.size();
+        Ok(())
+    }
+
+    /// Ensures capacity for at least `additional` more bytes past
+    /// [`Self::len`], growing geometrically while preserving `[0..init_len())`
+    /// and the buffer's alignment (suitable for unbounded codecs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] on overflow or allocation failure.
+    pub fn try_reserve(&mut self, additional: usize) -> Result<()> {
+        let max_cap = max_cap_for_align(self.alignment());
+        let need = self
+            .len
+            .checked_add(additional)
+            .ok_or_else(|| IrError::count("init buffer bytes", additional, max_cap))?;
+        self.grow_to(need, false)
+    }
+
+    /// Ensures capacity for at least `additional` more bytes past
+    /// [`Self::len`] without extra exponential doubling (still rounded up to
+    /// [`Self::alignment`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] on overflow or allocation failure.
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<()> {
+        let max_cap = max_cap_for_align(self.alignment());
+        let need = self
+            .len
+            .checked_add(additional)
+            .ok_or_else(|| IrError::count("init buffer bytes", additional, max_cap))?;
+        self.grow_to(need, true)
+    }
+
+    /// Allocation alignment in bytes (always a power of two in `1..=64`).
     #[inline]
     #[must_use]
     pub const fn alignment(&self) -> usize {
         align_from_log2(self.align_log2)
+    }
+
+    /// Total allocated capacity in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Logical byte length (`0..=self.init_len()`).
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the logical byte length is zero.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// High-water length of the prefix `[0..init_len)` guaranteed initialized.
+    #[inline]
+    #[must_use]
+    pub const fn init_len(&self) -> usize {
+        self.init_len
+    }
+
+    /// Raw aligned pointer to the base of the buffer.
+    #[inline]
+    #[must_use]
+    pub const fn as_ptr(&self) -> *const MaybeUninit<u8> {
+        self.ptr.as_ptr().cast::<MaybeUninit<u8>>()
+    }
+
+    /// Immutable slice over the logical prefix `[0..self.len())`.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.as_init_slice(self.len)
+    }
+
+    /// Immutable slice over initialized prefix `[0..len)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `len > self.init_len()`.
+    #[inline]
+    #[must_use]
+    pub fn as_init_slice(&self, len: usize) -> &[u8] {
+        assert!(
+            len <= self.init_len,
+            "requested initialized slice {len} exceeds init_len {}",
+            self.init_len
+        );
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: `len <= self.init_len <= self.cap`, so `[0..len)` is inside
+        // the live allocation and initialized.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) }
+    }
+
+    /// Mutable uninitialized view over `[0..len)`.
+    ///
+    /// # Safety
+    ///
+    /// Callers must not write uninitialized bytes into `[0..self.init_len())`
+    /// unless [`Self::reset_init`] or [`Self::set_init_len`] lowers `init_len`
+    /// below the overwritten region before any subsequent read via
+    /// [`Self::as_slice`], [`Self::as_init_slice`], or [`Self::into_raw_buf`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `len > self.capacity()`.
+    #[inline]
+    pub unsafe fn spare_uninit_mut(&mut self, len: usize) -> &mut [MaybeUninit<u8>] {
+        assert!(
+            len <= self.cap,
+            "requested uninit slice {len} exceeds capacity {}",
+            self.cap
+        );
+        if len == 0 {
+            return &mut [];
+        }
+        // SAFETY: `len <= self.cap` and `&mut self` grants exclusive access.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<MaybeUninit<u8>>(), len) }
+    }
+
+    /// Mutable uninitialized view over `[self.len()..self.len() + len)`.
+    ///
+    /// # Safety
+    ///
+    /// When `self.len() < self.init_len()` (for example after [`Self::clear`]),
+    /// callers must not write uninitialized bytes into
+    /// `[self.len()..self.init_len())` unless [`Self::reset_init`] or
+    /// [`Self::set_init_len`] lowers `init_len` below the overwritten region
+    /// before reading those bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.len() + len` overflows or exceeds `self.capacity()`.
+    #[inline]
+    pub unsafe fn tail_uninit_mut(&mut self, len: usize) -> &mut [MaybeUninit<u8>] {
+        let end = self
+            .len
+            .checked_add(len)
+            .expect("tail uninit slice length overflow");
+        assert!(
+            end <= self.cap,
+            "requested tail uninit slice ending at {end} exceeds capacity {}",
+            self.cap
+        );
+        if len == 0 {
+            return &mut [];
+        }
+        // SAFETY: `self.len + len <= self.cap` and `&mut self` grants unique access.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.ptr.as_ptr().add(self.len).cast::<MaybeUninit<u8>>(),
+                len,
+            )
+        }
+    }
+
+    /// Records that the first `n` bytes are initialized (`n <= self.capacity()`),
+    /// clamping [`Self::len`] to `n` if `n < self.len()`.
+    ///
+    /// # Safety
+    ///
+    /// `n <= self.capacity()` and every byte in `[0..n)` must be initialized.
+    #[inline]
+    pub unsafe fn set_init_len(&mut self, n: usize) {
+        debug_assert!(n <= self.cap);
+        self.init_len = n;
+        if self.len > n {
+            self.len = n;
+        }
+    }
+
+    /// Sets the logical length to `n`, raising [`Self::init_len`] if `n`
+    /// exceeds it.
+    ///
+    /// # Safety
+    ///
+    /// `n <= self.capacity()` and every byte in `[0..n)` must be initialized.
+    #[inline]
+    pub unsafe fn set_len(&mut self, n: usize) {
+        debug_assert!(n <= self.cap);
+        self.len = n;
+        if n > self.init_len {
+            self.init_len = n;
+        }
+    }
+
+    /// Resets [`Self::len`] to zero while preserving [`Self::init_len`].
+    #[inline]
+    pub const fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Resets both [`Self::len`] and [`Self::init_len`] to zero while retaining
+    /// capacity and alignment (for error paths where initialization guarantees
+    /// for the tail no longer hold).
+    #[inline]
+    pub const fn reset_init(&mut self) {
+        self.len = 0;
+        self.init_len = 0;
+    }
+
+    /// Copies `prefix` into `[0..prefix.len())`, advancing [`Self::init_len`] if
+    /// needed without altering [`Self::len`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prefix.len() > self.capacity()`.
+    #[inline]
+    pub fn write_prefix(&mut self, prefix: &[u8]) {
+        assert!(
+            prefix.len() <= self.cap,
+            "prefix of {} bytes exceeds capacity {}",
+            prefix.len(),
+            self.cap
+        );
+        if !prefix.is_empty() {
+            // SAFETY: `prefix.len() <= self.cap` and `&mut self` forbids aliasing.
+            unsafe {
+                ptr::copy_nonoverlapping(prefix.as_ptr(), self.ptr.as_ptr(), prefix.len());
+            }
+            if prefix.len() > self.init_len {
+                self.init_len = prefix.len();
+            }
+        }
+    }
+
+    /// Appends `src` starting at [`Self::len`], growing geometrically if
+    /// needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] on overflow or allocation failure.
+    pub fn extend_from_slice(&mut self, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.try_reserve(src.len())?;
+        // SAFETY: `try_reserve` guarantees `self.len + src.len() <= self.cap`
+        // and `&mut self` forbids aliasing with `src`.
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.as_ptr().add(self.len), src.len());
+        }
+        self.len += src.len();
+        if self.len > self.init_len {
+            self.init_len = self.len;
+        }
+        Ok(())
+    }
+
+    /// Zero-fills `[self.init_len()..len)` when `self.init_len() < len`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `len > self.capacity()`.
+    #[inline]
+    pub fn zero_fill_to(&mut self, len: usize) {
+        assert!(
+            len <= self.cap,
+            "zero_fill_to({len}) exceeds capacity {}",
+            self.cap
+        );
+        if self.init_len < len {
+            let start = self.init_len;
+            // SAFETY: `start < len <= self.cap` and `&mut self` grants exclusive access.
+            unsafe {
+                ptr::write_bytes(self.ptr.as_ptr().add(start), 0, len - start);
+            }
+            self.init_len = len;
+        }
+    }
+
+    /// Freezes `[0..self.len())` into an inline unshared [`RawBuf`] without
+    /// copying or allocating a control block.
+    #[inline]
+    #[must_use]
+    pub fn into_raw_buf(self) -> RawBuf {
+        let raw = RawBuf {
+            ptr: self.ptr,
+            byte_len: self.len,
+            byte_cap: self.cap,
+            align_log2: self.align_log2,
+            shared: OnceLock::new(),
+        };
+        mem::forget(self);
+        raw
     }
 
     /// Converts this allocation into an empty `Vec<T>` retaining full capacity.
@@ -739,45 +1239,71 @@ impl MutRawBuf {
     pub fn into_cleared_vec<T: Scalar>(self) -> std::result::Result<Vec<T>, Self> {
         assert_inline_scalar::<T>();
         if align_from_log2(self.align_log2) != align_of::<T>()
-            || !self.byte_cap.is_multiple_of(size_of::<T>())
+            || !self.cap.is_multiple_of(size_of::<T>())
         {
             return Err(self);
         }
+        if self.cap == 0 {
+            return Ok(Vec::new());
+        }
         let ptr = self.ptr.as_ptr().cast::<T>();
-        let cap = self.byte_cap / size_of::<T>();
+        let cap = self.cap / size_of::<T>();
         mem::forget(self);
         // SAFETY: `ptr` is uniquely owned and allocated with alignment
-        // `align_of::<T>()` and size `cap * size_of::<T>()`; length is 0.
+        // `align_of::<T>()` and non-zero size `cap * size_of::<T>()`; length is 0.
         Ok(unsafe { Vec::from_raw_parts(ptr, 0, cap) })
     }
 }
 
-impl Drop for MutRawBuf {
+impl Drop for InitBuf {
     #[inline]
     fn drop(&mut self) {
         // SAFETY: `self` uniquely owns the global allocation described by
-        // `(ptr, byte_cap, 1 << align_log2)`.
-        unsafe { dealloc_raw(self.ptr, self.byte_cap, self.align_log2) };
+        // `(ptr, cap, 1 << align_log2)` when `cap != 0`.
+        unsafe { dealloc_raw(self.ptr, self.cap, self.align_log2) };
     }
 }
 
-impl fmt::Debug for MutRawBuf {
+impl fmt::Debug for InitBuf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MutRawBuf")
-            .field("byte_cap", &self.byte_cap)
+        f.debug_struct("InitBuf")
+            .field("len", &self.len)
+            .field("init_len", &self.init_len)
+            .field("cap", &self.cap)
             .field("align", &self.alignment())
             .finish_non_exhaustive()
     }
 }
 
-/// Per-slot pool of empty [`MutRawBuf`] allocations reused across batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum PoolSlot {
+    Primary = 0,
+    Data = 1,
+    Validity = 2,
+    ViewSlab = 3,
+}
+
+impl PoolSlot {
+    const COUNT: usize = 4;
+
+    #[inline]
+    const fn index(self, column: usize) -> Option<usize> {
+        match column.checked_mul(Self::COUNT) {
+            Some(base) => base.checked_add(self as usize),
+            None => None,
+        }
+    }
+}
+
+/// Per-slot pool of [`InitBuf`] allocations reused across batches.
 ///
 /// Each slot holds at most one spare allocation whose byte capacity is within
-/// `max_slot_bytes`. Larger buffers are dropped on return to bound retained
-/// memory.
+/// `max_slot_bytes`. Returning a lower-aligned allocation never evicts a
+/// higher-aligned cached buffer in the same slot.
 #[derive(Debug)]
 pub struct BufPool {
-    slots: Vec<Option<MutRawBuf>>,
+    slots: Vec<Option<InitBuf>>,
     max_slot_bytes: usize,
 }
 
@@ -806,19 +1332,26 @@ impl BufPool {
         self.max_slot_bytes
     }
 
-    /// Stores `buf` in `slot` if its capacity fits within the slot cap.
-    /// Returns `true` if the buffer was retained.
+    /// Stores `buf` in `slot` if its capacity is non-zero, fits within the slot
+    /// cap, and has alignment at least as strict as any buffer already cached
+    /// in `slot`. Returns `true` if `buf` was retained.
     ///
     /// # Panics
     ///
     /// Panics if `slot == usize::MAX`.
-    pub fn put(&mut self, slot: usize, buf: MutRawBuf) -> bool {
-        if buf.byte_cap > self.max_slot_bytes {
+    pub fn put(&mut self, slot: usize, mut buf: InitBuf) -> bool {
+        if buf.cap == 0 || buf.cap > self.max_slot_bytes {
             return false;
         }
+        buf.clear();
         if slot >= self.slots.len() {
             let new_len = slot.checked_add(1).expect("buffer pool slot overflow");
             self.slots.resize_with(new_len, || None);
+        }
+        if let Some(existing) = &self.slots[slot]
+            && buf.align_log2 < existing.align_log2
+        {
+            return false;
         }
         self.slots[slot] = Some(buf);
         true
@@ -833,9 +1366,34 @@ impl BufPool {
         self.put(slot, spare)
     }
 
+    #[inline]
+    pub(crate) fn try_recycle_slot(&mut self, column: usize, slot: PoolSlot, raw: RawBuf) -> bool {
+        slot.index(column)
+            .is_some_and(|idx| self.try_recycle(idx, raw))
+    }
+
+    /// Consumes `batch` and reclaims uniquely owned leaf buffers into each
+    /// top-level column's typed pool slots.
+    pub fn recycle_batch(&mut self, batch: crate::IrBatch) {
+        batch.recycle_into(self);
+    }
+
+    /// Consumes `col` and reclaims its uniquely owned leaf buffers into
+    /// `column`'s typed pool slots.
+    pub fn recycle_column(&mut self, column: usize, col: crate::IrColumn) {
+        col.drain_slots(&mut |slot, raw| self.try_recycle_slot(column, slot, raw));
+    }
+
+    /// Returns a typed slot handle scoped to top-level `column`.
+    #[inline]
+    #[must_use]
+    pub fn column_mut(&mut self, column: usize) -> ColumnPool<'_> {
+        ColumnPool { pool: self, column }
+    }
+
     /// Removes and returns the spare allocation in `slot`, if present.
     #[inline]
-    pub fn take(&mut self, slot: usize) -> Option<MutRawBuf> {
+    pub fn take(&mut self, slot: usize) -> Option<InitBuf> {
         self.slots.get_mut(slot)?.take()
     }
 
@@ -867,19 +1425,86 @@ impl Default for BufPool {
     }
 }
 
-/// Number of deterministic [`BufPool`] slots reserved per top-level column
-/// (`0`: primary values, offsets, or views; `1`: byte payload buffer;
-/// `2`: validity bitmap, including dictionary validity; `3`: first uniquely
-/// owned variadic byte-view slab). Dictionary key buffers are not recycled.
-pub const POOL_SLOTS_PER_COLUMN: usize = 4;
+/// Typed buffer-pool view scoped to a single top-level column inside a
+/// [`BufPool`].
+#[derive(Debug)]
+pub struct ColumnPool<'a> {
+    pool: &'a mut BufPool,
+    column: usize,
+}
 
-/// Returns the deterministic [`BufPool`] slot index for top-level `column` and
-/// buffer `role` (`0..POOL_SLOTS_PER_COLUMN`).
-#[inline]
-#[must_use]
-pub const fn column_pool_slot(column: usize, role: usize) -> usize {
-    debug_assert!(role < POOL_SLOTS_PER_COLUMN);
-    column * POOL_SLOTS_PER_COLUMN + role
+impl ColumnPool<'_> {
+    #[inline]
+    fn take_slot_vec<T: Scalar>(&mut self, slot: PoolSlot) -> Vec<T> {
+        let Some(idx) = slot.index(self.column) else {
+            return Vec::new();
+        };
+        self.pool.take_vec(idx)
+    }
+
+    #[inline]
+    fn put_slot_vec<T: Scalar>(&mut self, slot: PoolSlot, vec: Vec<T>) -> bool {
+        let Some(idx) = slot.index(self.column) else {
+            return false;
+        };
+        let Some(buf) = InitBuf::from_vec(vec) else {
+            return false;
+        };
+        self.pool.put(idx, buf)
+    }
+
+    /// Leases a cleared primary buffer (values, offsets, or byte views).
+    #[inline]
+    #[must_use]
+    pub fn take_primary<T: Scalar>(&mut self) -> Vec<T> {
+        self.take_slot_vec(PoolSlot::Primary)
+    }
+
+    /// Leases a cleared variable-width byte payload buffer.
+    #[inline]
+    #[must_use]
+    pub fn take_data(&mut self) -> Vec<u8> {
+        self.take_slot_vec(PoolSlot::Data)
+    }
+
+    /// Leases a cleared validity bitmap buffer.
+    #[inline]
+    #[must_use]
+    pub fn take_validity(&mut self) -> Vec<u8> {
+        self.take_slot_vec(PoolSlot::Validity)
+    }
+
+    /// Leases a cleared variadic byte-view slab buffer.
+    #[inline]
+    #[must_use]
+    pub fn take_view_slab(&mut self) -> Vec<u8> {
+        self.take_slot_vec(PoolSlot::ViewSlab)
+    }
+
+    /// Returns a primary buffer (values, offsets, or byte views) to this
+    /// column's pool slot.
+    #[inline]
+    pub fn put_primary<T: Scalar>(&mut self, vec: Vec<T>) -> bool {
+        self.put_slot_vec(PoolSlot::Primary, vec)
+    }
+
+    /// Returns a variable-width byte payload buffer to this column's pool slot.
+    #[inline]
+    pub fn put_data(&mut self, vec: Vec<u8>) -> bool {
+        self.put_slot_vec(PoolSlot::Data, vec)
+    }
+
+    /// Returns a validity bitmap buffer to this column's pool slot.
+    #[inline]
+    pub fn put_validity(&mut self, vec: Vec<u8>) -> bool {
+        self.put_slot_vec(PoolSlot::Validity, vec)
+    }
+
+    /// Returns a variadic byte-view slab buffer to this column's pool slot.
+    #[inline]
+    pub fn put_view_slab(&mut self, vec: Vec<u8>) -> bool {
+        self.put_slot_vec(PoolSlot::ViewSlab, vec)
+    }
 }
 
 /// Immutable contiguous scalar values in native byte order.
@@ -1179,7 +1804,7 @@ mod tests {
         assert_eq!(size_of::<IrBuf<u8>>(), size_of::<RawBuf>());
         assert_eq!(size_of::<IrBuf<i64>>(), size_of::<RawBuf>());
         assert_send_sync::<RawBuf>();
-        assert_send_sync::<MutRawBuf>();
+        assert_send_sync::<InitBuf>();
         assert_send_sync::<BufPool>();
         assert_send_sync::<IrBuf<u8>>();
         assert_send_sync::<IrBuf<i64>>();
@@ -1216,6 +1841,108 @@ mod tests {
         assert_eq!(got, Bytes::from_static(b"cde"));
         assert_eq!(slice.clone().into_bytes().unwrap(), got);
         assert_eq!(IrBuf::from_vec(vec![1]).into_bytes(), None);
+    }
+
+    #[test]
+    fn raw_buf_from_bytes_avoids_extra_arc_and_keeps_alloc_id() {
+        struct Owner(Arc<Vec<u8>>);
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        let backing = Arc::new(b"0123456789abcdef".to_vec());
+        let bytes = Bytes::from_owner(Owner(Arc::clone(&backing)));
+        assert_eq!(Arc::strong_count(&backing), 2);
+
+        let raw = RawBuf::from(bytes);
+        assert!(matches!(raw.shared.get(), Some(SharedBuf::Bytes { .. })));
+        assert_eq!(Arc::strong_count(&backing), 2);
+        assert_eq!(raw.len(), 16);
+        assert_eq!(raw.offset(), 0);
+        assert_eq!(raw.allocation_range(), Some(0..16));
+        assert_eq!(raw.allocation_size(), 16);
+
+        let cloned = raw.clone();
+        let sliced = raw.slice(4..10);
+        assert_eq!(raw.alloc_id(), cloned.alloc_id());
+        assert_eq!(raw.alloc_id(), sliced.alloc_id());
+        assert_eq!(sliced.offset(), 4);
+        assert_eq!(sliced.len(), 6);
+        assert_eq!(sliced.allocation_range(), Some(4..10));
+        assert_eq!(sliced.allocation_size(), 16);
+        assert_eq!(sliced.as_bytes(), b"456789");
+        assert_eq!(sliced.as_bytes_if_bytes().as_deref(), Some(&b"456789"[..]));
+        assert_eq!(
+            sliced.owner_bytes_if_bytes().as_deref(),
+            Some(&b"0123456789abcdef"[..])
+        );
+        assert_eq!(Arc::strong_count(&backing), 2);
+
+        drop(raw);
+        drop(cloned);
+        assert_eq!(Arc::strong_count(&backing), 2);
+        drop(sliced);
+        assert_eq!(Arc::strong_count(&backing), 1);
+    }
+
+    #[test]
+    fn init_buf_alignment_growth_and_reset_init() {
+        assert!(InitBuf::try_with_capacity_aligned(16, 0).is_err());
+        assert!(InitBuf::try_with_capacity_aligned(16, 3).is_err());
+        assert!(InitBuf::try_with_capacity_aligned(16, 128).is_err());
+
+        let mut buf = InitBuf::try_with_capacity_aligned(10, 64).unwrap();
+        assert_eq!(buf.alignment(), 64);
+        assert_eq!(buf.capacity(), 64);
+        assert_eq!(buf.as_ptr().addr() % 64, 0);
+        assert_eq!(buf.init_len(), 0);
+
+        buf.extend_from_slice(b"hello").unwrap();
+        assert_eq!(buf.as_slice(), b"hello");
+        assert_eq!(buf.init_len(), 5);
+
+        buf.zero_fill_to(16);
+        assert_eq!(buf.init_len(), 16);
+        assert_eq!(&buf.as_init_slice(16)[5..], &[0u8; 11]);
+
+        let more = vec![0x5Au8; 100];
+        buf.extend_from_slice(&more).unwrap();
+        assert!(buf.capacity() >= 128);
+        assert_eq!(buf.as_ptr().addr() % 64, 0);
+        assert_eq!(&buf.as_slice()[..5], b"hello");
+        assert_eq!(&buf.as_slice()[5..], more.as_slice());
+
+        buf.reset_init();
+        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.init_len(), 0);
+        assert!(buf.capacity() >= 128);
+    }
+
+    #[test]
+    fn buf_pool_put_preserves_higher_alignment() {
+        let mut pool = BufPool::with_max_slot_bytes(1024);
+        let wide = Vec::<i64>::with_capacity(8);
+        let wide_ptr = wide.as_ptr();
+        assert!(pool.put(0, InitBuf::from_vec(wide).unwrap()));
+
+        // Lower-aligned allocation must not evict the stricter-aligned cached buffer.
+        let narrow = Vec::<crate::column::DayTime>::with_capacity(8);
+        if align_of::<crate::column::DayTime>() < align_of::<i64>() {
+            assert!(!pool.put(0, InitBuf::from_vec(narrow).unwrap()));
+        }
+        let bytes = Vec::<u8>::with_capacity(64);
+        assert!(!pool.put(0, InitBuf::from_vec(bytes).unwrap()));
+
+        let reused: Vec<i64> = pool.take_vec(0);
+        assert_eq!(reused.as_ptr(), wide_ptr);
+        assert_eq!(reused.capacity(), 8);
+
+        // Stricter alignment upgrades an existing lower-aligned slot.
+        assert!(pool.put(1, InitBuf::from_vec(Vec::<u32>::with_capacity(8)).unwrap()));
+        assert!(pool.put(1, InitBuf::from_vec(Vec::<i128>::with_capacity(4)).unwrap()));
+        assert_eq!(pool.take_vec::<i128>(1).capacity(), 4);
     }
 
     #[test]

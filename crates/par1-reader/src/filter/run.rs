@@ -6,14 +6,14 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, get_bit};
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::RawBuf;
 use par1_ir::column::{DayTime, Int256, Scalar};
 use par1_ir::schema::IrType;
 use par1_ir::values::{DictKeysRef, Dictionary};
-use par1_ir::{Bitmap, IrBatch, IrColumn, IrData, Mask};
+use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, IrData};
 use par1_kernel::bitops::pack_flags64;
-use par1_kernel::filter::{MatchPrimitive, PrimPred};
+use par1_kernel::compare::{MatchPrimitive, PrimPred};
 
 use super::compile::{
     BytesPred, CompiledPred, CompiledPredKind, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPred,
@@ -35,12 +35,12 @@ pub(crate) struct LeafWindow<'a> {
 }
 
 enum Ancestors<'a> {
-    Borrowed(Mask<'a>),
-    Combined(Bitmap),
+    Borrowed(BitSlice<'a>),
+    Combined(BitBuf),
 }
 
 impl Ancestors<'_> {
-    fn mask(&self) -> Mask<'_> {
+    fn mask(&self) -> BitSlice<'_> {
         match self {
             Self::Borrowed(mask) => *mask,
             Self::Combined(bits) => bits.mask(),
@@ -54,7 +54,10 @@ pub(crate) fn struct_leaf<'a>(column: &'a IrColumn, path: &[usize]) -> Result<Le
     let len = cur.len();
     let mut ancestors: Option<Ancestors<'_>> = None;
     for &child in path {
-        let IrData::Struct(children) = cur.data() else {
+        let IrData::Struct {
+            fields: children, ..
+        } = cur.data()
+        else {
             return Err(layout_error());
         };
         if let Some(own) = cur.mask() {
@@ -87,9 +90,9 @@ pub(crate) fn struct_leaf<'a>(column: &'a IrColumn, path: &[usize]) -> Result<Le
 
 pub(crate) fn filter_column(
     column: &IrColumn,
-    ancestor: Option<Mask<'_>>,
+    ancestor: Option<BitSlice<'_>>,
     compiled: &CompiledPred,
-) -> Result<Bitmap> {
+) -> Result<BitBuf> {
     match_predicate(column, ancestor, &compiled.kind)
 }
 
@@ -101,11 +104,11 @@ impl LeafWindow<'_> {
         }
     }
 
-    pub(crate) fn ancestor_mask(&self) -> Option<Mask<'_>> {
+    pub(crate) fn ancestor_mask(&self) -> Option<BitSlice<'_>> {
         self.ancestors.as_ref().map(Ancestors::mask)
     }
 
-    pub(crate) fn filter(&self, compiled: &CompiledPred) -> Result<Bitmap> {
+    pub(crate) fn filter(&self, compiled: &CompiledPred) -> Result<BitBuf> {
         match_predicate(self.column(), self.ancestor_mask(), &compiled.kind)
     }
 }
@@ -115,9 +118,9 @@ impl LeafWindow<'_> {
 pub(crate) fn run_column_filter(
     column: &IrColumn,
     data_type: &IrType,
-    ancestor: Option<Mask<'_>>,
+    ancestor: Option<BitSlice<'_>>,
     filter: &dyn ColumnFilter,
-) -> Result<Bitmap> {
+) -> Result<BitBuf> {
     let len = column.len();
     let own = column.mask().filter(|m| m.null_count() != 0);
     if ancestor.is_some_and(|v| v.len() != len) {
@@ -161,13 +164,13 @@ pub(crate) fn run_column_filter(
     }
 }
 
-pub(crate) fn run_batch_filter(batch: &IrBatch, filter: &dyn BatchFilter) -> Result<Bitmap> {
+pub(crate) fn run_batch_filter(batch: &IrBatch, filter: &dyn BatchFilter) -> Result<BitBuf> {
     let pass = filter.filter(batch)?;
     check_mask_len(&pass, batch.num_rows())?;
     Ok(pass)
 }
 
-fn check_mask_len(pass: &Bitmap, expected: usize) -> Result<()> {
+fn check_mask_len(pass: &BitBuf, expected: usize) -> Result<()> {
     if pass.len() != expected {
         return Err(ParquetError::invalid_input_fmt(format_args!(
             "Predicate returned {} rows, expected {expected}",
@@ -181,7 +184,7 @@ fn layout_error() -> ParquetError {
     ParquetError::general("Filter input does not match its native column layout")
 }
 
-fn words(mask: Option<Mask<'_>>) -> impl Iterator<Item = u64> + use<'_> {
+fn words(mask: Option<BitSlice<'_>>) -> impl Iterator<Item = u64> + use<'_> {
     let mut chunks = mask.map(|m| {
         let chunks = BitChunks::new(m.bytes(), m.offset(), m.len());
         chunks
@@ -197,24 +200,24 @@ fn words(mask: Option<Mask<'_>>) -> impl Iterator<Item = u64> + use<'_> {
     })
 }
 
-fn pack_words(len: usize, words: impl Iterator<Item = u64>) -> Bitmap {
-    let mut builder = BitBufferBuilder::new(len);
+fn pack_words(len: usize, words: impl Iterator<Item = u64>) -> BitBuf {
+    let mut builder = BitBuilder::new(len);
     for (start, word) in (0..len).step_by(64).zip(words) {
         builder.append_word(word, 64.min(len - start));
     }
-    builder.finish_bitmap()
+    builder.finish_bit_buf()
 }
 
-fn constant(len: usize, pass: bool) -> Bitmap {
-    let mut builder = BitBufferBuilder::new(len);
+fn constant(len: usize, pass: bool) -> BitBuf {
+    let mut builder = BitBuilder::new(len);
     builder.append_n(len, pass);
-    builder.finish_bitmap()
+    builder.finish_bit_buf()
 }
 
 #[derive(Copy, Clone)]
 struct Validity<'a> {
-    own: Option<Mask<'a>>,
-    ancestor: Option<Mask<'a>>,
+    own: Option<BitSlice<'a>>,
+    ancestor: Option<BitSlice<'a>>,
     null_allowed: bool,
 }
 
@@ -230,7 +233,7 @@ impl Validity<'_> {
     }
 
     #[inline(never)]
-    fn apply_slice(self, len: usize, pass: &[u64], invert: bool) -> Bitmap {
+    fn apply_slice(self, len: usize, pass: &[u64], invert: bool) -> BitBuf {
         let xor = if invert { u64::MAX } else { 0 };
         if self.own.is_none() && self.ancestor.is_none() {
             return pack_words(len, pass.iter().map(|&w| w ^ xor));
@@ -245,7 +248,7 @@ impl Validity<'_> {
     }
 
     #[inline(never)]
-    fn apply_const(self, len: usize, pass_word: u64) -> Bitmap {
+    fn apply_const(self, len: usize, pass_word: u64) -> BitBuf {
         if self.own.is_none() && self.ancestor.is_none() {
             return constant(len, pass_word != 0);
         }
@@ -257,7 +260,7 @@ impl Validity<'_> {
         )
     }
 
-    fn apply(self, len: usize, pass: impl Iterator<Item = u64>) -> Bitmap {
+    fn apply(self, len: usize, pass: impl Iterator<Item = u64>) -> BitBuf {
         if self.own.is_none() && self.ancestor.is_none() {
             return pack_words(len, pass);
         }
@@ -269,8 +272,8 @@ impl Validity<'_> {
         )
     }
 
-    fn rows(self, len: usize, matches: impl Fn(usize) -> Result<bool>) -> Result<Bitmap> {
-        let mut builder = BitBufferBuilder::new(len);
+    fn rows(self, len: usize, matches: impl Fn(usize) -> Result<bool>) -> Result<BitBuf> {
+        let mut builder = BitBuilder::new(len);
         for i in 0..len {
             builder.append(if self.at(i) {
                 matches(i)?
@@ -278,7 +281,7 @@ impl Validity<'_> {
                 self.null_allowed
             });
         }
-        Ok(builder.finish_bitmap())
+        Ok(builder.finish_bit_buf())
     }
 }
 
@@ -373,7 +376,7 @@ fn match_prim_words<T: MatchPrimitive>(
     values: &[T],
     valid: Validity<'_>,
     pred: PrimPred<'_, T>,
-) -> Bitmap {
+) -> BitBuf {
     const STACK_WORDS: usize = 128; // 8,192 rows with zero heap scratch
     let n_words = values.len().div_ceil(64);
     if n_words <= STACK_WORDS {
@@ -392,7 +395,7 @@ fn match_prim_ord<T: MatchPrimitive + Ord>(
     values: &[T],
     valid: Validity<'_>,
     predicate: &OrdPred<T>,
-) -> Bitmap {
+) -> BitBuf {
     match ord_pred_to_prim(predicate) {
         Some(pred) => match_prim_words(values, valid, pred),
         None => valid.apply_const(values.len(), u64::MAX),
@@ -403,7 +406,7 @@ fn match_prim_float<T: MatchPrimitive + PartialOrd>(
     values: &[T],
     valid: Validity<'_>,
     predicate: &FloatPred<T>,
-) -> Bitmap {
+) -> BitBuf {
     match_prim_words(values, valid, float_pred_to_prim(predicate))
 }
 
@@ -423,7 +426,7 @@ fn compare_words_inv<T: Copy>(
     valid: Validity<'_>,
     invert: bool,
     matches: impl Fn(T) -> bool,
-) -> Bitmap {
+) -> BitBuf {
     const STACK_WORDS: usize = 128;
     let n_words = values.len().div_ceil(64);
     if n_words <= STACK_WORDS {
@@ -441,7 +444,7 @@ fn match_ord_words<T: Ord + Copy>(
     values: &[T],
     valid: Validity<'_>,
     predicate: &OrdPred<T>,
-) -> Bitmap {
+) -> BitBuf {
     match predicate {
         OrdPred::Eq(v) => compare_words_inv(values, valid, false, |x| x == *v),
         OrdPred::NotEq(v) => compare_words_inv(values, valid, true, |x| x == *v),
@@ -464,7 +467,7 @@ fn match_ord_words<T: Ord + Copy>(
 /// Evaluates a `Float16` predicate by exact widening to `f64` in 64-element
 /// chunks and reusing `f64`'s SIMD matcher.
 #[inline(never)]
-fn match_f16(values: &[u16], valid: Validity<'_>, p: &FloatPred<F16>) -> Bitmap {
+fn match_f16(values: &[u16], valid: Validity<'_>, p: &FloatPred<F16>) -> BitBuf {
     let widened = p.map(F16::to_f64);
     let prim = float_pred_to_prim(&widened);
     let n_words = values.len().div_ceil(64);
@@ -495,8 +498,8 @@ fn match_bytes_borrowed<'a>(
     valid: Validity<'_>,
     pred: &BytesPred,
     mut fill: impl FnMut(usize, u64, &mut [&'a [u8]; 64]) -> Result<()>,
-) -> Result<Bitmap> {
-    let mut builder = BitBufferBuilder::new(len);
+) -> Result<BitBuf> {
+    let mut builder = BitBuilder::new(len);
     let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
     let mut slices: [&'a [u8]; 64] = [&[]; 64];
     for (start, valid_w) in (0..len).step_by(64).zip(valid.words()) {
@@ -511,7 +514,7 @@ fn match_bytes_borrowed<'a>(
         };
         builder.append_word(word | (!active & null_fill), count);
     }
-    Ok(builder.finish_bitmap())
+    Ok(builder.finish_bit_buf())
 }
 
 fn match_offsets<O: Copy + PartialEq + TryInto<usize>>(
@@ -519,7 +522,7 @@ fn match_offsets<O: Copy + PartialEq + TryInto<usize>>(
     values: &[u8],
     valid: Validity<'_>,
     pred: &BytesPred,
-) -> Result<Bitmap> {
+) -> Result<BitBuf> {
     let len = offsets.len() - 1;
     let (starts, ends) = (&offsets[..len], &offsets[1..]);
     if let Some(want_empty) = pred.empty_comparison() {
@@ -557,7 +560,7 @@ fn match_views(
     buffers: &[RawBuf],
     valid: Validity<'_>,
     pred: &BytesPred,
-) -> Result<Bitmap> {
+) -> Result<BitBuf> {
     if let Some(want_empty) = pred.empty_comparison() {
         return Ok(compare_words_inv(views, valid, !want_empty, |v| {
             v as u32 == 0
@@ -589,7 +592,7 @@ fn match_views(
     #[cfg(target_endian = "big")]
     {
         let len = views.len();
-        let mut builder = BitBufferBuilder::new(len);
+        let mut builder = BitBuilder::new(len);
         let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
         let mut inline_bufs = [[0u8; 16]; 64];
         for (base, valid_w) in (0..len).step_by(64).zip(valid.words()) {
@@ -628,7 +631,7 @@ fn match_views(
             };
             builder.append_word(word | (!active & null_fill), count);
         }
-        Ok(builder.finish_bitmap())
+        Ok(builder.finish_bit_buf())
     }
 }
 
@@ -637,9 +640,9 @@ fn match_daytime(
     values: &[par1_ir::column::DayTime],
     valid: Validity<'_>,
     pred: &BytesPred,
-) -> Result<Bitmap> {
+) -> Result<BitBuf> {
     let len = values.len();
-    let mut builder = BitBufferBuilder::new(len);
+    let mut builder = BitBuilder::new(len);
     let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
     let mut bufs = [[0u8; 8]; 64];
     for (base, valid_w) in (0..len).step_by(64).zip(valid.words()) {
@@ -665,14 +668,14 @@ fn match_daytime(
         };
         builder.append_word(word | (!active & null_fill), count);
     }
-    Ok(builder.finish_bitmap())
+    Ok(builder.finish_bit_buf())
 }
 
 fn match_predicate(
     column: &IrColumn,
-    ancestor: Option<Mask<'_>>,
+    ancestor: Option<BitSlice<'_>>,
     kind: &CompiledPredKind,
-) -> Result<Bitmap> {
+) -> Result<BitBuf> {
     use CompiledPredKind as K;
     use TypedPred as P;
     let len = column.len();
@@ -719,7 +722,7 @@ fn match_predicate(
                     ($(($variant:ident, $ty:ty)),* $(,)?) => {
                         match pred {
                             P::Bool(p) => {
-                                let IrData::Boolean(bits) = column.data() else {
+                                let IrData::Boolean { values: bits, .. } = column.data() else {
                                     return Err(layout_error());
                                 };
                                 let bytes = bits.as_slice();
@@ -834,11 +837,11 @@ fn match_predicate(
 fn map_dictionary_erased(
     len: usize,
     outer: Validity<'_>,
-    mask: Mask<'_>,
+    mask: BitSlice<'_>,
     null_passes: bool,
     read_key: &mut dyn FnMut(usize) -> Result<usize>,
-) -> Result<Bitmap> {
-    let mut out = BitBufferBuilder::new(len);
+) -> Result<BitBuf> {
+    let mut out = BitBuilder::new(len);
     for i in 0..len {
         let pass = if outer.at(i) {
             let key = read_key(i)?;
@@ -851,16 +854,16 @@ fn map_dictionary_erased(
         };
         out.append(pass);
     }
-    Ok(out.finish_bitmap())
+    Ok(out.finish_bit_buf())
 }
 
 fn map_dictionary(
     dict: &Dictionary,
     len: usize,
     outer: Validity<'_>,
-    pass: &Bitmap,
+    pass: &BitBuf,
     null_passes: bool,
-) -> Result<Bitmap> {
+) -> Result<BitBuf> {
     let mask = pass.mask();
     macro_rules! map {
         ($keys:expr) => {
@@ -893,19 +896,19 @@ mod tests {
     use par1_ir::schema::{IrSchema, IrType};
     use std::sync::Arc;
 
-    fn bits(input: impl IntoIterator<Item = bool>) -> Bitmap {
-        let mut b = BitBufferBuilder::new(0);
+    fn bits(input: impl IntoIterator<Item = bool>) -> BitBuf {
+        let mut b = BitBuilder::new(0);
         for pass in input {
             b.append(pass);
         }
-        b.finish_bitmap()
+        b.finish_bit_buf()
     }
 
     fn valid(input: impl IntoIterator<Item = bool>) -> Option<par1_ir::Validity> {
-        par1_ir::Validity::from_bitmap(bits(input))
+        par1_ir::Validity::from_bit_buf(bits(input))
     }
 
-    fn actual(bitmap: &Bitmap) -> Vec<bool> {
+    fn actual(bitmap: &BitBuf) -> Vec<bool> {
         let mask = bitmap.mask();
         (0..mask.len()).map(|i| mask.is_valid(i)).collect()
     }
@@ -924,7 +927,7 @@ mod tests {
             IrBuf::from_vec((0..200i32).collect()),
             13,
             len,
-            par1_ir::Validity::from_bitmap(own),
+            par1_ir::Validity::from_bit_buf(own),
         )
         .unwrap();
         let pred = TypedPred::Int32(OrdPred::Range {
@@ -976,7 +979,7 @@ mod tests {
         use par1_ir::values::{BinaryValues, BinaryViews};
         let make_cols = || {
             let own = || {
-                par1_ir::Validity::from_bitmap(
+                par1_ir::Validity::from_bit_buf(
                     bits((0..156).map(|i| i % 11 != 0)).slice(4, 151).unwrap(),
                 )
             };
@@ -1067,7 +1070,7 @@ mod tests {
     fn check_windows<T: Copy>(
         pattern: &[T],
         reference: impl Fn(T) -> bool,
-        evaluate: impl Fn(&[T], Validity<'_>) -> Bitmap,
+        evaluate: impl Fn(&[T], Validity<'_>) -> BitBuf,
     ) {
         let values = (0..149)
             .map(|i| pattern[(i ^ (i / 7)) % pattern.len()])
@@ -1151,7 +1154,7 @@ mod tests {
     fn check_float<T: Copy + PartialOrd>(
         pattern: &[T],
         is_nan: impl Fn(T) -> bool,
-        eval: impl Fn(&[T], Validity<'_>, &FloatPred<T>) -> Bitmap,
+        eval: impl Fn(&[T], Validity<'_>, &FloatPred<T>) -> BitBuf,
     ) {
         let [neg_zero, pos_zero, one, ..] = *pattern else {
             panic!("short pattern")
@@ -1324,7 +1327,7 @@ mod tests {
     #[test]
     fn dictionary_logical_nulls_include_ancestor_key_and_value() {
         use par1_ir::schema::DictKey;
-        use par1_ir::values::{DictKeys, Dictionary, SharedDict};
+        use par1_ir::values::{DictKeys, SharedDict};
         let values = IrColumn::from_typed(
             &IrType::Int32,
             IrBuf::from_vec(vec![7i32, 99]),
@@ -1334,7 +1337,7 @@ mod tests {
         )
         .unwrap();
         let shared = SharedDict::new(values);
-        let leaf = Dictionary::try_new(
+        let col = IrColumn::try_new_dict(
             DictKeys::I8(IrBuf::from_vec(vec![0, 0, -1, 1, 0])),
             shared,
             1,
@@ -1342,7 +1345,6 @@ mod tests {
             valid([true, false, true, true]),
         )
         .unwrap();
-        let col = IrColumn::from_dict(leaf);
         let dict_ty = IrType::Dict {
             key: DictKey::I8,
             value: Box::new(IrType::Int32),
@@ -1396,7 +1398,7 @@ mod tests {
     fn callback_masks_check_length_and_override_logical_nulls() {
         struct Select;
         impl ColumnFilter for Select {
-            fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<Bitmap> {
+            fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<BitBuf> {
                 assert_eq!(*data_type, IrType::Date64);
                 assert_eq!(values.mask().unwrap().null_count(), 1);
                 bits([true, false, false, true])

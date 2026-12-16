@@ -10,16 +10,17 @@
 //!   Structural and content invariants are checked on construction via
 //!   `try_new`.
 //! - **Buffers** ([`buffer`]): [`RawBuf`] and [`IrBuf`] hold immutable
-//!   contiguous memory with deferred reference counting, alongside [`BufPool`]
-//!   for buffer reuse.
+//!   contiguous memory with deferred reference counting, alongside [`InitBuf`],
+//!   [`BufPool`], and [`ColumnPool`] for aligned buffer reuse.
 //! - **Bitmasks** ([`mask`], [`bitmap`], [`validity`], [`bit`]):
-//!   - [`Mask`] borrows a row-level bit window (validity or filter selection)
-//!     independently of ownership.
-//!   - [`Bitmap`] owns a general-purpose packed bit window (such as a filter
-//!     result), constructed with [`bitmap::BitBufferBuilder`].
-//!   - [`Validity`] owns a column's null bitmap, normalized to `None` when a
-//!     column has no nulls.
-//!   - [`bit`] holds low-level word-chunk and run iterators.
+//!   - [`BitSlice`] borrows a row-level bit window (validity or filter
+//!     selection) independently of ownership with a sound cached [`BitCount`].
+//!   - [`BitBuf`] owns an immutable packed bit window (such as a filter
+//!     result), constructed with [`BitBuilder`].
+//!   - [`Validity`] wraps a non-empty [`BitBuf`] for column null bitmaps,
+//!     normalized to `None` when a column has no nulls.
+//!   - [`bit`] holds low-level word-chunk, run iterators, and
+//!     [`bit::BitWordWriter`].
 //!
 //! Runtime dependencies are limited to [`par1_format`] and [`bytes`]. External
 //! adapters such as `par1-arrow` sit above this crate and share its buffers
@@ -43,11 +44,12 @@ pub mod validity;
 pub mod values;
 
 pub use batch::IrBatch;
-pub use bitmap::Bitmap;
-pub use buffer::{BufOwner, BufPool, IrBuf, MutRawBuf, RawBuf};
-pub use column::{IrColumn, IrData};
+pub use bit::BitCount;
+pub use bitmap::{BitBuf, BitBuilder};
+pub use buffer::{BufOwner, BufPool, ColumnPool, InitBuf, IrBuf, RawBuf};
+pub use column::{IrColumn, IrData, Pod};
 pub use error::{IrError, IrErrorKind, Result};
-pub use mask::Mask;
+pub use mask::BitSlice;
 pub use offset::{ListViewRanges, Offset, Offsets};
 pub use schema::{DictKey, IrField, IrMap, IrSchema, IrType};
 pub use validity::Validity;

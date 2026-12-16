@@ -11,8 +11,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
 use super::{BoundColumn, RowGroupDecoder};
-use crate::flat::FlatLeafDecoder;
-use crate::flat::tests::{TestChunk, byte_limited_reader};
+use crate::leaf::FlatLeafDecoder;
+use crate::leaf::tests::{TestChunk, byte_limited_reader};
 use crate::value::{ChunkMeta, ChunkOptions};
 
 /// A file of one row group of a `Utf8`, a `LargeBinary` and a `Utf8`
@@ -208,7 +208,7 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
 #[test]
 fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
     use crate::{ColumnTarget, Filter, ParquetReader, Projection, ReadOptions};
-    use par1_ir::bitmap::BitBufferBuilder;
+    use par1_ir::bitmap::BitBuilder;
     use par1_ir::schema::IrType;
 
     let (file, _) = two_rg_file();
@@ -216,11 +216,11 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
     let evaluator = |column: &par1_ir::IrColumn, data_type: &IrType| {
         assert_eq!(*data_type, IrType::Int64);
         let values = column.as_scalar_slice::<i64>().expect("expected INT64");
-        let mut selected = BitBufferBuilder::new(column.len());
+        let mut selected = BitBuilder::new(column.len());
         for value in values {
             selected.append(value % 2 == 0);
         }
-        Ok(selected.finish_bitmap())
+        Ok(selected.finish_bit_buf())
     };
     let mut reader = ParquetReader::from_metadata(
         file,
@@ -263,39 +263,45 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
 
     let (file, _) = two_rg_file();
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    for (limit, expected) in [(Some(1), None), (None, Some(0.5))] {
-        let mut options = ReadOptions::new()
-            .with_fetch_policy(FetchPolicy::RowGroup)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("id".into()),
-                pred: ColumnPred::Eq(ScalarValue::Int64(0)),
-                null_allowed: false,
-            });
-        if let Some(limit) = limit {
-            options = options.with_limit(limit);
-        }
-        let mut decoder = FileDecoder::try_new(meta.clone(), options).unwrap();
-        let mut emitted = 0;
-        loop {
-            match decoder.poll_batch().unwrap() {
-                PollDecode::Ready(batch) => emitted += batch.num_rows(),
-                PollDecode::NeedIo => {
-                    let mut requests = Vec::new();
-                    decoder.drain_requests(&mut requests);
-                    assert!(!requests.is_empty());
-                    for req in requests {
-                        decoder
-                            .complete(req.id, slice_for(&file, &req.range))
-                            .unwrap();
-                    }
-                }
-                PollDecode::RowGroupSkipped { .. } => {}
-                PollDecode::Finished => break,
+    for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+        for (limit, expected) in [(Some(1), None), (None, Some(0.5))] {
+            let mut options = ReadOptions::new()
+                .with_fetch_policy(policy)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(Filter::Pred {
+                    target: ColumnTarget::Name("id".into()),
+                    pred: ColumnPred::Eq(ScalarValue::Int64(0)),
+                    null_allowed: false,
+                });
+            if let Some(limit) = limit {
+                options = options.with_limit(limit);
             }
+            let mut decoder = FileDecoder::try_new(meta.clone(), options).unwrap();
+            let mut emitted = 0;
+            loop {
+                match decoder.poll_batch().unwrap() {
+                    PollDecode::Ready(batch) => emitted += batch.num_rows(),
+                    PollDecode::NeedIo => {
+                        let mut requests = Vec::new();
+                        decoder.drain_requests(&mut requests);
+                        assert!(!requests.is_empty());
+                        for req in requests {
+                            decoder
+                                .complete(req.id, slice_for(&file, &req.range))
+                                .unwrap();
+                        }
+                    }
+                    PollDecode::RowGroupSkipped { .. } => {}
+                    PollDecode::Finished => break,
+                }
+            }
+            assert_eq!(emitted, 1, "policy={policy:?} limit={limit:?}");
+            assert_eq!(
+                decoder.adaptive.row_group_hit_rate(),
+                expected,
+                "policy={policy:?} limit={limit:?}"
+            );
         }
-        assert_eq!(emitted, 1);
-        assert_eq!(decoder.adaptive.row_group_hit_rate(), expected);
     }
 }
 
@@ -304,6 +310,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     use arrow_array::{BooleanArray, Int32Array};
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
 
+    use super::plan::FetchStrategy;
     use super::{ActiveRowGroup, PollDecode};
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::metadata::{OpenOptions, PageIndexPolicy};
@@ -381,11 +388,15 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
             other => panic!("expected first batch, got {other:?}"),
         }
     }
-    let ActiveRowGroup::FilterFirst(stage) = &decoder.active else {
+    let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
         panic!("expected active filter-first stage");
     };
-    assert_eq!(stage.rg.filter_metrics()[0].rows_out, (ROWS / 8) as u64);
-    assert_eq!(stage.rg.pages_survival_ratio(), Some(1.0));
+    assert_eq!(stage.strategy, FetchStrategy::FilterFirst);
+    assert_eq!(
+        stage.stepper.filter_metrics()[0].rows_out,
+        (ROWS / 8) as u64
+    );
+    assert_eq!(stage.stepper.pages_survival_ratio(), Some(1.0));
 }
 
 fn slice_for(file: &Bytes, range: &std::ops::Range<u64>) -> Bytes {
@@ -973,6 +984,7 @@ fn filter_first_request_ledger_counts_undrained_and_in_flight_bytes() {
 
 #[test]
 fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
+    use super::plan::FetchStrategy;
     use super::{ActiveRowGroup, PollDecode};
     use crate::FileDecoder;
     use crate::metadata::{OpenOptions, PageIndexPolicy};
@@ -1001,10 +1013,11 @@ fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
 
     // Flushing window 0's filter page leaves it accounted until window 0 commits.
     assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
-    let ActiveRowGroup::FilterFirst(stage) = &decoder.active else {
+    let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
         panic!("expected active FilterFirst stage");
     };
-    assert_eq!(stage.rg.buffered_bytes_with(decoder.budget), id_len0);
+    assert_eq!(stage.strategy, FetchStrategy::FilterFirst);
+    assert_eq!(stage.stepper.buffered_bytes_with(decoder.budget), id_len0);
 
     let mut payload_reqs = Vec::new();
     decoder.drain_requests(&mut payload_reqs);
@@ -1022,12 +1035,13 @@ fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
     };
     assert_eq!(batch.num_rows(), 10);
     assert_eq!(decoder.next_row_group(), Some(1));
-    let ActiveRowGroup::FilterFirst(stage) = &decoder.active else {
+    let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
         panic!("expected FilterFirst stage paused before window 1");
     };
-    assert_eq!(stage.rg.buffered_bytes_with(decoder.budget), 0);
+    assert_eq!(stage.strategy, FetchStrategy::FilterFirst);
+    assert_eq!(stage.stepper.buffered_bytes_with(decoder.budget), 0);
     assert_eq!(
-        stage.rg.metrics().compressed_bytes_consumed,
+        stage.stepper.metrics().compressed_bytes_consumed,
         id_len0 + payload_len0
     );
 }
@@ -1040,8 +1054,8 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use par1_arrow::writer::ParquetWriter;
     use par1_format::metadata::{ColumnChunkMetaData, PageEncodingStats, RowGroupMetaData};
     use par1_format::types::{Encoding, PageType};
-    use par1_ir::bitmap::BitBufferBuilder;
-    use par1_ir::{Bitmap, IrBatch};
+    use par1_ir::bitmap::BitBuilder;
+    use par1_ir::{BitBuf, IrBatch};
 
     use super::FilterMetrics;
     use super::adaptive::{AdaptiveFeedback, cold_filter_keys, rank_adaptive_filters};
@@ -1059,10 +1073,10 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
             &self,
             values: &par1_ir::IrColumn,
             _data_type: &par1_ir::schema::IrType,
-        ) -> par1_format::errors::Result<Bitmap> {
-            let mut mask = BitBufferBuilder::new(values.len());
+        ) -> par1_format::errors::Result<BitBuf> {
+            let mut mask = BitBuilder::new(values.len());
             mask.append_n(values.len(), true);
-            Ok(mask.finish_bitmap())
+            Ok(mask.finish_bit_buf())
         }
     }
 
@@ -1140,9 +1154,9 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
         Filter::Batch {
             projection: Projection::names(["fixed_small", "varlen_plain"]),
             filter: Arc::new(|batch: &IrBatch| {
-                let mut mask = BitBufferBuilder::new(batch.num_rows());
+                let mut mask = BitBuilder::new(batch.num_rows());
                 mask.append_n(batch.num_rows(), true);
-                Ok(mask.finish_bitmap())
+                Ok(mask.finish_bit_buf())
             }),
         },
         // id 1: Column hook (tier 4)
@@ -1421,16 +1435,16 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
             &self,
             column: &par1_ir::IrColumn,
             _data_type: &par1_ir::schema::IrType,
-        ) -> par1_format::errors::Result<par1_ir::Bitmap> {
+        ) -> par1_format::errors::Result<par1_ir::BitBuf> {
             let IrData::Utf8View(view) = column.data() else {
                 panic!("expected View column");
             };
             let len = column.len();
-            let mut out = par1_ir::bitmap::BitBufferBuilder::new(len);
+            let mut out = par1_ir::bitmap::BitBuilder::new(len);
             for i in 0..len {
                 out.append(view.value(i).as_bytes().windows(6).any(|w| w == b"needle"));
             }
-            Ok(out.finish_bitmap())
+            Ok(out.finish_bit_buf())
         }
     }
 

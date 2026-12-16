@@ -13,7 +13,7 @@ use par1_ir::column::Scalar;
 use par1_ir::mask::valid_runs;
 use par1_ir::schema::DictKey;
 use par1_ir::schema::{IrField, IrSchema, IrType};
-use par1_ir::{IrBatch, Mask, Validity};
+use par1_ir::{BitSlice, IrBatch, Validity};
 
 use crate::column::input::invalid;
 use crate::input::{ColumnInput, InputKind, RunEndWidth};
@@ -431,7 +431,7 @@ fn run_at(
     bytes: &[u8],
     offset: usize,
     len: usize,
-    validity: Option<Mask<'_>>,
+    validity: Option<BitSlice<'_>>,
     row: usize,
 ) -> Result<usize> {
     macro_rules! search {
@@ -586,9 +586,7 @@ fn validity_window<C: ColumnInput>(input: C, start: usize, len: usize) -> Result
         return Err(invalid("validity mask matching validity_buf"));
     };
     let windowed = mask.window(start, len)?;
-    // Count bits directly rather than trusting `Mask`'s cached count, since
-    // `ColumnInput` and `Mask::with_valid` are safe APIs.
-    let nulls = len - windowed.bit_chunks().count_ones();
+    let nulls = windowed.null_count();
     if nulls == 0 {
         return Ok(None);
     }

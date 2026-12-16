@@ -11,10 +11,10 @@ use std::hash::BuildHasher;
 
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::column::IrBuf;
 use par1_ir::schema::{IrField, IrType};
-use par1_ir::{BinaryValues, IrColumn, IrMap, Offsets, RawBuf, Utf8Values, Validity};
+use par1_ir::{BinaryValues, IrColumn, IrMap, Offsets, RawBuf, Utf8Values};
 
 use crate::{
     ColumnBuilder, ParquetListElement, ParquetType, ParquetValueWrite, assert_non_null_map_key,
@@ -106,7 +106,7 @@ impl_primitive!(
 /// Builder for packed LSB-first boolean values.
 #[derive(Debug, Default)]
 pub struct BoolBuilder {
-    bits: BitBufferBuilder,
+    bits: BitBuilder,
 }
 
 impl ParquetType for bool {
@@ -141,9 +141,9 @@ impl ColumnBuilder<bool> for BoolBuilder {
 
     fn finish(&mut self) -> Result<IrColumn> {
         let len = self.bits.len();
-        let bitmap = std::mem::take(&mut self.bits).finish_bitmap();
+        let bitmap = std::mem::take(&mut self.bits).finish_bit_buf();
         let (bits, offset, _) = bitmap.into_parts();
-        Ok(IrColumn::from_bool(bits.into_raw(), offset, len, None)?)
+        Ok(IrColumn::from_bool(bits, offset, len, None)?)
     }
 }
 
@@ -339,7 +339,7 @@ impl<const N: usize> ParquetValueWrite for [u8; N] {
 #[derive(Debug, Default)]
 pub struct OptionBuilder<B> {
     inner: B,
-    valid: BitBufferBuilder,
+    valid: BitBuilder,
     null_count: usize,
 }
 
@@ -405,17 +405,12 @@ where
 
     fn finish(&mut self) -> Result<IrColumn> {
         let null_count = std::mem::take(&mut self.null_count);
-        let bitmap = std::mem::take(&mut self.valid).finish_bitmap();
+        let valid = std::mem::take(&mut self.valid);
         let inner = self.inner.finish()?;
         if null_count == 0 {
             return Ok(inner);
         }
-        let (bits, bit_offset, len) = bitmap.into_parts();
-        // SAFETY: `self.null_count` increments once for every `append(false)`
-        // call in `push` and `push_null_slot`, and resets together with `valid`.
-        let validity = unsafe {
-            Validity::with_null_count_unchecked(bits.into_raw(), bit_offset, len, null_count)?
-        };
+        let validity = valid.finish_validity();
         Ok(match validity {
             Some(v) => inner.and_validity(v)?,
             None => inner,

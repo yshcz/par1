@@ -14,9 +14,9 @@ use par1_ir::column::{IrBuf, IrColumn};
 use par1_ir::schema::{IrField, IrType};
 use par1_ir::{ListViewRanges, Offsets, Validity};
 
-use crate::gather::{Span, gather};
+use crate::col_ops::gather::{Span, gather};
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 use par1_kernel::levels::nested::{ListLevels, SlotLevels, count_slots, list_offsets, slot_bits};
 
 use super::leaf::{LeafBatch, LeafLevels};
@@ -26,7 +26,7 @@ use super::{ListLayout, NestedLeaf, Node, NodeKind};
 /// batch to batch, and the limit on the padding of fixed-size lists.
 #[derive(Debug)]
 pub(super) struct Scratch {
-    bits: BitBufferBuilder,
+    bits: BitBuilder,
     offsets: Vec<i32>,
     large_offsets: Vec<i64>,
     /// The most estimated bytes the null elements that pad the null and
@@ -38,14 +38,14 @@ pub(super) struct Scratch {
 impl Scratch {
     pub(super) fn new(max_padding: u64) -> Self {
         Self {
-            bits: BitBufferBuilder::new(0),
+            bits: BitBuilder::new(0),
             offsets: Vec::new(),
             large_offsets: Vec::new(),
             max_padding,
         }
     }
 
-    fn bits(&mut self) -> &mut BitBufferBuilder {
+    fn bits(&mut self) -> &mut BitBuilder {
         self.bits.truncate(0);
         &mut self.bits
     }
@@ -53,7 +53,7 @@ impl Scratch {
     /// Frees the buffers that hold room for more than `max_bytes`.
     pub(super) fn release(&mut self, max_bytes: usize) {
         if self.bits.capacity() / 8 > max_bytes {
-            self.bits = BitBufferBuilder::new(0);
+            self.bits = BitBuilder::new(0);
         }
         if self.offsets.capacity() * 4 > max_bytes {
             self.offsets = Vec::new();
@@ -67,18 +67,18 @@ impl Scratch {
 /// The offsets of a list array: `i32` or `i64`.
 trait Offset: par1_ir::Offset {
     /// The offsets and validity of the checks of `scratch`.
-    fn scratch(scratch: &mut Scratch) -> (&mut Vec<Self>, &mut BitBufferBuilder);
+    fn scratch(scratch: &mut Scratch) -> (&mut Vec<Self>, &mut BitBuilder);
 }
 
 impl Offset for i32 {
-    fn scratch(scratch: &mut Scratch) -> (&mut Vec<Self>, &mut BitBufferBuilder) {
+    fn scratch(scratch: &mut Scratch) -> (&mut Vec<Self>, &mut BitBuilder) {
         scratch.bits.truncate(0);
         (&mut scratch.offsets, &mut scratch.bits)
     }
 }
 
 impl Offset for i64 {
-    fn scratch(scratch: &mut Scratch) -> (&mut Vec<Self>, &mut BitBufferBuilder) {
+    fn scratch(scratch: &mut Scratch) -> (&mut Vec<Self>, &mut BitBuilder) {
         scratch.bits.truncate(0);
         (&mut scratch.large_offsets, &mut scratch.bits)
     }
@@ -164,8 +164,8 @@ fn at_least(x: &[u8], cap: u8) -> bool {
 }
 
 /// The validity of `bits` (of `len` slots), `None` without a null.
-fn nulls(bits: BitBufferBuilder) -> Option<Validity> {
-    Validity::from_bitmap(bits.finish_bitmap())
+fn nulls(bits: BitBuilder) -> Option<Validity> {
+    Validity::from_bit_buf(bits.finish_bit_buf())
 }
 
 /// The leaves of `node` and their levels: the first, and the others.
@@ -298,7 +298,7 @@ fn struct_validity(
         }
         return Ok(None);
     }
-    let mut bits = BitBufferBuilder::new(0);
+    let mut bits = BitBuilder::new(0);
     let (slots, set) = slot_bits(&first, node.def, &mut bits)?;
     for (leaf, batch) in others {
         let levels = slot_levels(node, leaf, batch);
@@ -335,7 +335,7 @@ fn lists<O: Offset>(
     };
     let ((_, batch), others) = leaves_of(node, leaves, levels)?;
     let mut offsets = vec![O::ZERO];
-    let mut validity = BitBufferBuilder::new(0);
+    let mut validity = BitBuilder::new(0);
     let nullable = node.nullable;
     let first_all_valid = batch.def().is_none();
     let lists = list_offsets(
@@ -651,7 +651,7 @@ mod tests {
             // repetition level
             if same_capped(&a, &b, def_cap, slot_rep + 1) {
                 same += 1;
-                let (mut x, mut y) = (BitBufferBuilder::new(0), BitBufferBuilder::new(0));
+                let (mut x, mut y) = (BitBuilder::new(0), BitBuilder::new(0));
                 let rx = slot_bits(&a, def_cap, &mut x).unwrap();
                 let ry = slot_bits(&b, def_cap, &mut y).unwrap();
                 assert_eq!(rx, ry);
@@ -666,7 +666,7 @@ mod tests {
             };
             if same_capped(&a, &b, def_cap, list_rep + 1) {
                 let (mut ox, mut oy) = (vec![0i32], vec![0i32]);
-                let (mut x, mut y) = (BitBufferBuilder::new(0), BitBufferBuilder::new(0));
+                let (mut x, mut y) = (BitBuilder::new(0), BitBuilder::new(0));
                 list_offsets(a.def, &rep, list, Some(&mut x), &mut ox).unwrap();
                 list_offsets(b.def, &rep2, list, Some(&mut y), &mut oy).unwrap();
                 assert_eq!(ox, oy);

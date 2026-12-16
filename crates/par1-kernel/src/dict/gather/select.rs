@@ -5,12 +5,16 @@ use std::mem::MaybeUninit;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{WordMask, low_bits};
 
-use crate::bitpack::{BitPackedSlice, unpack_stream_max};
+use crate::bitpack::{BitPackedSlice, read_u64_le, unpack_stream_max};
 use crate::buffers::reserve;
 use crate::rle::{HybridDecoder, Run};
-use crate::validity::compact_u32_word;
+use par1_ir::Pod;
 
-use super::{BLOCK, check_indices, check_max, eof, is_erased_aligned, is_erased_pod, lut};
+use crate::compact::compact_u32_word;
+
+use super::{
+    BLOCK, check_indices, check_max, eof, is_erased_aligned, is_erased_width, is_lut_width, lut,
+};
 
 type FillFn = unsafe fn(*const u8, u32, *mut u8, usize);
 type GatherFn = unsafe fn(*const u8, usize, &lut::PreparedLut, &[u32], *mut u8, bool, bool);
@@ -170,7 +174,17 @@ fn select_packed(
     const SPARSE_THRESH: u32 = 12;
     const FLUSH_LEN: usize = 48;
 
-    debug_assert!((1..=32).contains(&bit_width));
+    let Some(last_rel) = len.checked_sub(1) else {
+        return Ok(0);
+    };
+    let bw = usize::from(bit_width);
+    debug_assert!((1..=32).contains(&bw));
+    let src_stream = slice.stream();
+    let mask_w = low_bits(u32::from(bit_width));
+    let all_fast = offset
+        .checked_add(last_rel)
+        .and_then(|last| last.checked_mul(bw))
+        .is_some_and(|bit| (bit >> 3) + 8 <= src_stream.len());
 
     let mut pos = 0usize;
     let mut dst_pos = 0usize;
@@ -195,17 +209,37 @@ fn select_packed(
                     &mut dst_pos,
                 )?;
             }
-            let Ok(()) = slice.for_each_selected::<std::convert::Infallible>(
-                bit_width,
-                offset + pos,
-                w,
-                |_, k| {
+            let mut bits = w;
+            if all_fast {
+                let ptr = src_stream.as_ptr();
+                while bits != 0 {
+                    let i = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let bit = (offset + pos + i) * bw;
+                    let byte = bit >> 3;
+                    let shift = (bit & 7) as u32;
+                    // SAFETY: `pos + i < len`, so `bit` does not overflow,
+                    // `byte + 8 <= src_stream.len()`, and `shift + bw <= 39 <= 64`.
+                    let raw = u64::from_le(unsafe { ptr.add(byte).cast::<u64>().read_unaligned() });
+                    let k = ((raw >> shift) & mask_w) as u32;
                     keys_buf[batch_len] = k;
                     batch_max = batch_max.max(k);
                     batch_len += 1;
-                    Ok(())
-                },
-            );
+                }
+            } else {
+                while bits != 0 {
+                    let i = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let bit = (offset + pos + i) * bw;
+                    let byte = bit >> 3;
+                    let shift = (bit & 7) as u32;
+                    let raw = read_u64_le(src_stream, byte);
+                    let k = ((raw >> shift) & mask_w) as u32;
+                    keys_buf[batch_len] = k;
+                    batch_max = batch_max.max(k);
+                    batch_len += 1;
+                }
+            }
             if batch_len >= FLUSH_LEN {
                 flush_sparse_keys(
                     ops,
@@ -502,7 +536,7 @@ fn select_fallback_to<T: Copy>(
 /// in `mask_words` from the next `len` dense indices of `indices` to `out`,
 /// returning the number of selected values appended.
 #[inline]
-pub(super) fn select_slice<T: Copy + 'static>(
+pub(super) fn select_slice<T: Pod>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
     mask_words: &[u64],
@@ -519,17 +553,17 @@ pub(super) fn select_slice<T: Copy + 'static>(
     reserve(out, selected)?;
     let start = out.len();
     let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
-    if is_erased_pod::<T>() {
-        // SAFETY: `size_of::<T>()` is in the erased set; `dict` holds `dict.len()`
-        // elements; `allow_lut` is true only for padding-free primitives; `dst`
-        // has `selected` reserved elements of `size_of::<T>()` bytes.
+    if is_erased_width::<T>() {
+        // SAFETY: `T: Pod` guarantees padding-free layout at one of the erased
+        // widths, `dict` holds `dict.len()` elements, and `dst` holds `selected`
+        // spare elements.
         unsafe {
             select_width_to(
                 size_of::<T>(),
                 indices,
                 dict.as_ptr().cast::<u8>(),
                 dict.len(),
-                lut::is_lut_primitive::<T>(),
+                is_lut_width::<T>(),
                 is_erased_aligned::<T>(),
                 mask,
                 dst,
@@ -550,7 +584,7 @@ pub(super) fn select_slice<T: Copy + 'static>(
 ///
 /// Only selected indices are bounds-checked against `dict.len()`. On error,
 /// `out` is left unchanged.
-pub fn select_dict_dense<T: Copy + 'static>(
+pub fn select_dict_dense<T: Pod>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
     mask_words: &[u64],
@@ -563,7 +597,7 @@ pub fn select_dict_dense<T: Copy + 'static>(
 
 /// Like [`select_dict_dense`], skipping the upfront popcount scan when the
 /// caller already knows `known_selected`.
-pub fn select_dict_dense_counted<T: Copy + 'static>(
+pub fn select_dict_dense_counted<T: Pod>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
     mask_words: &[u64],

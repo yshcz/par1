@@ -10,7 +10,7 @@ use crate::convert::{
 use arrow_schema::{DataType as ArrowType, SchemaRef};
 use par1_format::errors::Result;
 use par1_ir::schema::{IrSchema, IrType};
-use par1_ir::{Bitmap, IrBatch, IrColumn};
+use par1_ir::{BitBuf, IrBatch, IrColumn};
 
 use super::{ArrayFilter, BatchFilter};
 use par1_reader::filter::{BatchFilter as NativeBatchFilter, ColumnFilter as NativeColumnFilter};
@@ -35,7 +35,7 @@ struct ColumnAdapter {
 }
 
 impl NativeColumnFilter for ColumnAdapter {
-    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<Bitmap> {
+    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<BitBuf> {
         let arrow_type = match self.data_type.get() {
             Some(arrow_type) => arrow_type,
             None => {
@@ -62,7 +62,7 @@ struct BatchAdapter {
 }
 
 impl NativeBatchFilter for BatchAdapter {
-    fn filter(&self, batch: &IrBatch) -> Result<Bitmap> {
+    fn filter(&self, batch: &IrBatch) -> Result<BitBuf> {
         let (native, arrow) = match self.schemas.get() {
             Some(schemas) => schemas,
             None => {

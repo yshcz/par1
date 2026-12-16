@@ -31,13 +31,11 @@
 //! - Because a tiny RLE run can encode up to `2^31 - 1` rows, callers must
 //!   bound requested counts and validity lengths by their batch size.
 
-use std::any::TypeId;
 use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::Mask;
 use par1_ir::buffer::IrBuf;
-use par1_ir::column::{DayTime, Int256, MonthDayNano};
+use par1_ir::{BitSlice, Pod};
 
 use crate::bitpack::{BitPackedSlice, Lane, read_u64_le, with_bit_width};
 use crate::buffers::{as_uninit, reserve};
@@ -85,20 +83,18 @@ pub(crate) const fn is_erased_aligned<T>() -> bool {
     align_of::<T>() >= erased_unit_align(size_of::<T>())
 }
 
-/// Returns `true` for padding-free types eligible for scalar byte-width erasure
-/// (`1, 2, 4, 8, 12, 16, 32` bytes). Constant-folded per monomorphized `T`.
+/// Returns `true` when `T`'s byte width matches one of the width-erased
+/// scalar kernels (`1, 2, 4, 8, 12, 16, 32` bytes).
 #[inline(always)]
-pub(crate) fn is_erased_pod<T: 'static>() -> bool {
-    let id = TypeId::of::<T>();
-    lut::is_lut_primitive::<T>()
-        || id == TypeId::of::<u128>()
-        || id == TypeId::of::<i128>()
-        || id == TypeId::of::<DayTime>()
-        || id == TypeId::of::<MonthDayNano>()
-        || id == TypeId::of::<Int256>()
-        || id == TypeId::of::<[u8; 12]>()
-        || id == TypeId::of::<[u8; 16]>()
-        || id == TypeId::of::<[u8; 32]>()
+pub(crate) const fn is_erased_width<T: Pod>() -> bool {
+    matches!(size_of::<T>(), 1 | 2 | 4 | 8 | 12 | 16 | 32)
+}
+
+/// Returns `true` when `T`'s byte width matches the in-register SIMD LUT
+/// gather kernels (`1, 2, 4, 8` bytes).
+#[inline(always)]
+pub(super) const fn is_lut_width<T: Pod>() -> bool {
+    matches!(size_of::<T>(), 1 | 2 | 4 | 8)
 }
 
 #[cold]
@@ -739,7 +735,7 @@ unsafe fn gather_spaced_unit<U: Copy>(
     dict: *const U,
     dict_len: usize,
     indices: &[u32],
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     default: U,
     dst: *mut U,
 ) -> Result<()> {
@@ -764,7 +760,7 @@ unsafe fn decode_spaced_unit<U: Copy>(
     dict: *const U,
     dict_len: usize,
     allow_lut: bool,
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     default: U,
     use_vec_scatter: bool,
     dst: *mut U,
@@ -777,7 +773,7 @@ unsafe fn decode_spaced_unit<U: Copy>(
         let mut at = 0;
         while at < len {
             let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
-            let part = exact_mask(&part)?;
+            let part = exact_mask(&part);
             let count = part.valid_count();
             let dense = buf.as_mut_ptr().cast::<U>();
             // SAFETY: `buf` holds `SPACED_BLOCK >= count` aligned `U` slots, and
@@ -801,7 +797,7 @@ unsafe fn decode_spaced_unit<U: Copy>(
     let mut at = 0;
     while at < len {
         let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
-        let part = exact_mask(&part)?;
+        let part = exact_mask(&part);
         let block = &mut block[..part.valid_count()];
         decode_checked_block(indices, dict_len, block)?;
         // SAFETY: `dst` is writable for `len` slots; every index in `block` is `< dict_len`.
@@ -885,7 +881,7 @@ unsafe fn gather_spaced_width(
     dict: *const u8,
     dict_len: usize,
     indices: &[u32],
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     default: *const u8,
     dst: *mut u8,
 ) -> Result<()> {
@@ -1008,7 +1004,7 @@ unsafe fn decode_spaced_width(
     dict: *const u8,
     dict_len: usize,
     allow_lut: bool,
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     default: *const u8,
     use_vec_scatter: bool,
     dst: *mut u8,
@@ -1077,7 +1073,7 @@ fn decode_fallback<T: Copy>(
 fn decode_spaced_fallback<T: Copy + Default>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     dst: *mut T,
 ) -> Result<()> {
     let len = validity.len();
@@ -1085,7 +1081,7 @@ fn decode_spaced_fallback<T: Copy + Default>(
     let mut at = 0;
     while at < len {
         let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
-        let part = exact_mask(&part)?;
+        let part = exact_mask(&part);
         let slot = &mut block[..part.valid_count()];
         decode_checked_block(indices, dict.len(), slot)?;
         // SAFETY: caller reserved `len` slots at `dst`; every key is `< dict.len()`.
@@ -1100,19 +1096,19 @@ fn decode_spaced_fallback<T: Copy + Default>(
 }
 
 /// Appends `dict[i]` for each index `i` of `indices` to `out`.
-pub fn gather<T: Copy + 'static>(dict: &[T], indices: &[u32], out: &mut Vec<T>) -> Result<()> {
+pub fn gather<T: Pod>(dict: &[T], indices: &[u32], out: &mut Vec<T>) -> Result<()> {
     let n = indices.len();
     reserve(out, n)?;
     let len = out.len();
-    if is_erased_pod::<T>() {
-        // SAFETY: `is_erased_pod::<T>()` guarantees padding-free layout matching `size_of::<T>()`,
+    if is_erased_width::<T>() {
+        // SAFETY: `T: Pod` guarantees padding-free layout matching `size_of::<T>()`,
         // and `out` has `n` spare slots.
         unsafe {
             gather_width(
                 size_of::<T>(),
                 dict.as_ptr().cast::<u8>(),
                 dict.len(),
-                lut::is_lut_primitive::<T>(),
+                is_lut_width::<T>(),
                 is_erased_aligned::<T>(),
                 indices,
                 out.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
@@ -1131,18 +1127,18 @@ pub fn gather<T: Copy + 'static>(dict: &[T], indices: &[u32], out: &mut Vec<T>) 
 ///
 /// Returns an error unless `indices` has one index per valid slot, each
 /// below `dict.len()`.
-pub fn gather_spaced<T: Copy + Default + 'static>(
+pub fn gather_spaced<T: Pod + Default>(
     dict: &[T],
     indices: &[u32],
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     out: &mut Vec<T>,
 ) -> Result<()> {
     let len = validity.len();
     reserve(out, len)?;
     let start = out.len();
-    if is_erased_pod::<T>() {
+    if is_erased_width::<T>() {
         let default = T::default();
-        // SAFETY: `is_erased_pod::<T>()` guarantees padding-free initialized bytes,
+        // SAFETY: `T: Pod` guarantees padding-free initialized bytes,
         // and `out` has `len` spare slots.
         unsafe {
             gather_spaced_width(
@@ -1173,7 +1169,7 @@ pub fn gather_spaced<T: Copy + Default + 'static>(
 
 /// Appends the values that the next `n` indices of `indices` select from
 /// `dict` to `out`.
-pub fn decode_dict<T: Copy + 'static>(
+pub fn decode_dict<T: Pod>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
     n: usize,
@@ -1181,8 +1177,8 @@ pub fn decode_dict<T: Copy + 'static>(
 ) -> Result<()> {
     reserve(out, n)?;
     let len = out.len();
-    if is_erased_pod::<T>() {
-        // SAFETY: `is_erased_pod::<T>()` guarantees padding-free layout matching `size_of::<T>()`,
+    if is_erased_width::<T>() {
+        // SAFETY: `T: Pod` guarantees padding-free layout matching `size_of::<T>()`,
         // and `out` has `n` spare slots.
         unsafe {
             decode_width(
@@ -1190,7 +1186,7 @@ pub fn decode_dict<T: Copy + 'static>(
                 indices,
                 dict.as_ptr().cast::<u8>(),
                 dict.len(),
-                lut::is_lut_primitive::<T>(),
+                is_lut_width::<T>(),
                 is_erased_aligned::<T>(),
                 out.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
                 n,
@@ -1207,22 +1203,22 @@ pub fn decode_dict<T: Copy + 'static>(
 /// Appends one value per slot of `validity` to `out`: the value of `dict` that
 /// the next index of `indices` selects at a valid slot, and `T::default()` at
 /// a null slot.
-pub fn decode_dict_spaced<T: Copy + Default + 'static>(
+pub fn decode_dict_spaced<T: Pod + Default>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     out: &mut Vec<T>,
 ) -> Result<()> {
     let len = validity.len();
     reserve(out, len)?;
     let start = out.len();
-    if is_erased_pod::<T>() {
+    if is_erased_width::<T>() {
         let default = T::default();
         #[cfg(target_arch = "x86_64")]
         let use_vec_scatter = is_erased_aligned::<T>() && crate::spread::spreads_vectors::<T>();
         #[cfg(not(target_arch = "x86_64"))]
         let use_vec_scatter = false;
-        // SAFETY: `is_erased_pod::<T>()` guarantees padding-free initialized bytes,
+        // SAFETY: `T: Pod` guarantees padding-free initialized bytes,
         // `out` has `len` spare slots, and `use_vec_scatter` requires `is_erased_aligned::<T>()`.
         unsafe {
             decode_spaced_width(
@@ -1230,7 +1226,7 @@ pub fn decode_dict_spaced<T: Copy + Default + 'static>(
                 indices,
                 dict.as_ptr().cast::<u8>(),
                 dict.len(),
-                lut::is_lut_primitive::<T>(),
+                is_lut_width::<T>(),
                 validity,
                 (&raw const default).cast::<u8>(),
                 use_vec_scatter,
@@ -1485,7 +1481,7 @@ pub fn decode_dict_views_spaced(
     indices: &mut HybridDecoder<'_>,
     dict: &ViewDictionary,
     shift: u32,
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     out: &mut Vec<u128>,
 ) -> Result<()> {
     let needs_shift = check_view_shift(dict, shift)?;

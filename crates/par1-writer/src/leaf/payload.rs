@@ -13,7 +13,7 @@ use par1_format::errors::Result;
 use par1_ir::buffer::{IrBuf, RawBuf};
 use par1_ir::column::Scalar;
 use par1_ir::schema::IrType;
-use par1_ir::{Mask, Validity};
+use par1_ir::{BitSlice, Validity};
 
 use crate::column::input::invalid;
 
@@ -54,6 +54,10 @@ pub enum FlatLeafValues {
 
 /// Non-recursive two-tier payload stored inside a [`WriteLeaf`].
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "LeafPayload is held per column chunk during write planning; keeping payloads inline avoids extra allocations and preserves the public API"
+)]
 pub enum LeafPayload {
     /// Null-typed leaf carrying no value allocation (validity is all-null).
     Null,
@@ -124,7 +128,7 @@ impl LeafColumnData {
     }
 
     #[inline]
-    pub(crate) fn validity(&self) -> Option<Mask<'_>> {
+    pub(crate) fn validity(&self) -> Option<BitSlice<'_>> {
         self.validity.as_ref().map(Validity::mask)
     }
 
@@ -217,7 +221,7 @@ impl<'a> FlatValuesView<'a> {
     }
 
     #[inline]
-    pub(crate) fn validity(&self) -> Option<Mask<'a>> {
+    pub(crate) fn validity(&self) -> Option<BitSlice<'a>> {
         self.validity.map(Validity::mask)
     }
 
@@ -303,7 +307,7 @@ impl<'a> FlatValuesView<'a> {
 pub(crate) struct KeyedLeafView<'a> {
     pub(crate) keys: &'a [u32],
     pub(crate) values: FlatValuesView<'a>,
-    pub(crate) nulls: Option<Mask<'a>>,
+    pub(crate) nulls: Option<BitSlice<'a>>,
 }
 
 /// One normalized Parquet leaf column ready for [`crate::ColumnEncoder`].

@@ -130,7 +130,7 @@ pub fn decode_offsets<O: Offset>(
     values: &mut Vec<u8>,
 ) -> Result<Taken> {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::dispatch::has_avx2() {
         // SAFETY: the CPU has AVX2
         return unsafe { decode_offsets_avx2(input, n, utf8, max_bytes, offsets, values) };
     }
@@ -918,7 +918,7 @@ fn long_blocks<const CHECK_ASCII: bool>(
     dst: &mut [MaybeUninit<u128>],
 ) -> (usize, usize, bool) {
     #[cfg(target_arch = "x86_64")]
-    if CHECK_ASCII && std::arch::is_x86_feature_detected!("avx2") {
+    if CHECK_ASCII && crate::dispatch::has_avx2() {
         // SAFETY: the feature check confirms AVX2 support.
         return unsafe { long_blocks_avx2(input, pos, buffer, base, dst) };
     }

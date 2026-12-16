@@ -1,6 +1,6 @@
 //! Per-entry dictionary mask caching ([`DictMaskCache`], [`DictFilterState`])
 //! and fused single-pass key-match + value-gather (`filter_select_dict_rows`)
-//! shared between [`crate::value`] decoders and [`crate::flat::filter_dict`].
+//! shared between [`crate::value`] decoders and [`crate::scan_filter`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,18 +8,16 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
-use par1_ir::bit::BitChunks;
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::schema::IrType;
-use par1_ir::{Bitmap, IrColumn};
-use par1_ir::{IrData, RawBuf};
-use par1_kernel::bitops::{BitOps, BitOpsRunner, dispatch_bitops};
+use par1_ir::{BitBuf, IrColumn};
 use par1_kernel::bitpack::{low_bits, unpack_max_in_stream};
 use par1_kernel::dict::DictKeyPred;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::{HybridDecoder, Run};
 
-use crate::page::{DataHeader, DataKind, PageBuffer};
+use crate::page::PageBuffer;
+use crate::selection::for_each_nullable_filter_chunk;
 
 use super::{Batch, reserve};
 
@@ -84,7 +82,7 @@ impl DictMaskCache {
     }
 
     /// Builds a [`DictMaskCache`] from a per-entry match bitmap.
-    pub(crate) fn from_mask(buf: &Bitmap, passes_null: bool) -> Self {
+    pub(crate) fn from_mask(buf: &BitBuf, passes_null: bool) -> Self {
         let dict_len = buf.len();
         let mut mask = vec![0u64; dict_len.div_ceil(64)];
         for (slot, word) in mask.iter_mut().zip(buf.mask().bit_chunks().iter_padded()) {
@@ -175,73 +173,6 @@ pub(crate) struct DictFilterState {
     pub(crate) cache: HashMap<DictCacheKey, Arc<DictMaskCache>>,
 }
 
-pub(crate) fn retained_dictionary_bytes(column: &IrColumn, body: &PageBuffer) -> (usize, bool) {
-    let mut shares_body = false;
-    let bytes = if let Some((raw, _, _)) = column.data().as_fixed_raw() {
-        raw.allocation_size()
-    } else {
-        match column.data() {
-            IrData::Null => 0,
-            IrData::Boolean(b) => b.allocation_size(),
-            IrData::Binary(leaf) => {
-                leaf.offsets().buffer().allocation_size() + leaf.values().allocation_size()
-            }
-            IrData::LargeBinary(leaf) => {
-                leaf.offsets().buffer().allocation_size() + leaf.values().allocation_size()
-            }
-            IrData::Utf8(leaf) => {
-                leaf.offsets().buffer().allocation_size() + leaf.values().allocation_size()
-            }
-            IrData::LargeUtf8(leaf) => {
-                leaf.offsets().buffer().allocation_size() + leaf.values().allocation_size()
-            }
-            IrData::BinaryView(leaf) => {
-                let buffers = leaf.buffers();
-                let mut bytes =
-                    leaf.views_buffer().allocation_size() + std::mem::size_of_val(buffers);
-                for v in buffers {
-                    let data = v.as_bytes();
-                    if !data.is_empty()
-                        && data.as_ptr() == body.as_ptr()
-                        && data.len() == body.len()
-                    {
-                        if !shares_body {
-                            bytes = bytes.saturating_add(body.capacity());
-                        }
-                        shares_body = true;
-                    } else {
-                        bytes = bytes.saturating_add(RawBuf::allocation_size(v));
-                    }
-                }
-                bytes
-            }
-            IrData::Utf8View(leaf) => {
-                let buffers = leaf.buffers();
-                let mut bytes =
-                    leaf.views_buffer().allocation_size() + std::mem::size_of_val(buffers);
-                for v in buffers {
-                    let data = v.as_bytes();
-                    if !data.is_empty()
-                        && data.as_ptr() == body.as_ptr()
-                        && data.len() == body.len()
-                    {
-                        if !shares_body {
-                            bytes = bytes.saturating_add(body.capacity());
-                        }
-                        shares_body = true;
-                    } else {
-                        bytes = bytes.saturating_add(RawBuf::allocation_size(v));
-                    }
-                }
-                bytes
-            }
-            // Column decoders can only produce primitive dictionary values.
-            _ => return (usize::MAX, false),
-        }
-    };
-    (bytes.saturating_add(size_of::<IrColumn>()), shares_body)
-}
-
 impl DictFilterState {
     pub(crate) fn take_body(&mut self) -> Option<(PageBuffer, usize)> {
         let body = self.body.take()?;
@@ -275,32 +206,9 @@ pub(crate) fn is_dict_encoding(code: EncodingCode) -> bool {
     )
 }
 
-/// Returns whether a dictionary-encoded data page has zero matching rows
-/// (including nulls) and can be bypassed without decompressing or CRC checks.
-pub(crate) fn can_whole_page_skip(
-    nullable: bool,
-    header: &DataHeader,
-    cache: &DictMaskCache,
-) -> bool {
-    if cache.match_count > 0 {
-        return false;
-    }
-    if !cache.passes_null || !nullable {
-        return true;
-    }
-    matches!(
-        header.kind,
-        DataKind::V2 {
-            num_nulls: Some(0),
-            num_values,
-            ..
-        } if num_values as usize == header.rows
-    )
-}
-
 /// Appends `total_bits` bits from `words` to `out`, returning total set bits.
 #[inline(always)]
-fn append_mask_words(out: &mut BitBufferBuilder, words: &[u64], total_bits: usize) -> usize {
+fn append_mask_words(out: &mut BitBuilder, words: &[u64], total_bits: usize) -> usize {
     let mut rem = total_bits;
     let mut hits = 0usize;
     for &raw_w in words {
@@ -349,9 +257,9 @@ pub(crate) struct DictSelectCtl<'a, 'l> {
     pub(crate) levels: &'a mut LevelDecoder<'l>,
     pub(crate) rows: usize,
     pub(crate) cache: &'a DictMaskCache,
-    pub(crate) scratch_validity: &'a mut BitBufferBuilder,
+    pub(crate) scratch_validity: &'a mut BitBuilder,
     pub(crate) scratch_keys: &'a mut Vec<u32>,
-    pub(crate) out_mask: &'a mut BitBufferBuilder,
+    pub(crate) out_mask: &'a mut BitBuilder,
     pub(crate) batch: &'a mut Batch,
 }
 
@@ -517,7 +425,7 @@ fn select_matching_dict_dense(
     count: usize,
     cache: &DictMaskCache,
     scratch_keys: &mut Vec<u32>,
-    out_mask: &mut BitBufferBuilder,
+    out_mask: &mut BitBuilder,
     sink: &mut dyn DictSelectSink,
     batch: &mut Batch,
 ) -> Result<()> {
@@ -641,37 +549,83 @@ fn filter_select_dict_rows_erased(
         return Ok(());
     }
 
-    struct SelectMatchingDictMixed<'a, 'b, 'c, 'd, 'e> {
-        indices: &'a mut HybridDecoder<'b>,
-        dict_len: usize,
-        sink: &'a mut (dyn DictSelectSink + 'c),
-        ctl: &'a mut DictSelectCtl<'d, 'e>,
-        rem: usize,
-    }
-
-    impl BitOpsRunner for SelectMatchingDictMixed<'_, '_, '_, '_, '_> {
-        type Output = Result<()>;
-
-        #[inline(always)]
-        fn run<B: BitOps>(self, ops: B) -> Self::Output {
-            select_matching_dict_mixed_with(
-                self.indices,
-                self.dict_len,
-                self.sink,
-                self.ctl,
-                self.rem,
-                ops,
-            )
-        }
-    }
-
-    dispatch_bitops(SelectMatchingDictMixed {
+    let cache = ctl.cache;
+    let pred = cache.as_key_pred();
+    let passes_null = cache.passes_null();
+    let valid_bytes = ctl.scratch_validity.as_slice();
+    let mut state = (
         indices,
-        dict_len,
         sink,
-        ctl,
+        &mut *ctl.scratch_keys,
+        &mut *ctl.out_mask,
+        &mut *ctl.batch,
+    );
+    for_each_nullable_filter_chunk(
+        valid_bytes,
         rem,
-    })
+        None,
+        passes_null,
+        &mut state,
+        |(indices, sink, scratch_keys, out_mask, batch), w| {
+            if w.valid_count == w.width {
+                select_matching_dict_dense(
+                    indices,
+                    dict_len,
+                    w.width,
+                    cache,
+                    scratch_keys,
+                    out_mask,
+                    &mut **sink,
+                    batch,
+                )?;
+                Ok(0)
+            } else if w.valid_count == 0 {
+                out_mask.append_n(w.width, passes_null);
+                if passes_null {
+                    sink.push_nulls(w.width)?;
+                    batch.null(w.width);
+                }
+                Ok(0)
+            } else {
+                scratch_keys.clear();
+                indices.decode_checked(w.valid_count, dict_len as u32, scratch_keys)?;
+                let mut dense_match = 0u64;
+                pred.match_slice(scratch_keys, std::slice::from_mut(&mut dense_match));
+                Ok(dense_match)
+            }
+        },
+        |(_, sink, scratch_keys, out_mask, batch), w, dense_match, row_hit| {
+            if w.valid_count == w.width || w.valid_count == 0 {
+                return Ok(());
+            }
+            out_mask.append_word(row_hit, w.width);
+            if !passes_null {
+                let hits = dense_match.count_ones() as usize;
+                if hits > 0 {
+                    // SAFETY: `decode_checked` verified every key `< dict_len`,
+                    // and `dense_match` has zero bits at `>= w.valid_count == scratch_keys.len()`.
+                    unsafe {
+                        sink.gather_matched(scratch_keys, &[dense_match], hits)?;
+                    }
+                    batch.valid(hits);
+                }
+            } else {
+                let total_hits = row_hit.count_ones() as usize;
+                // SAFETY: `decode_checked` verified every key `< dict_len`.
+                let valid_out_word = unsafe {
+                    sink.gather_mixed_nullable(
+                        scratch_keys,
+                        w.valid_word,
+                        dense_match,
+                        w.width,
+                        total_hits,
+                    )?
+                };
+                batch.append_word(valid_out_word, total_hits);
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Single-pass dictionary filter + gather driver shared by `Fixed` and `Views`.
@@ -688,76 +642,4 @@ pub(super) fn filter_select_dict_rows<D: DictLookup + ?Sized>(
     let dict_len = dict.len();
     let mut sink = TypedDictSelectSink { dict, out };
     filter_select_dict_rows_erased(indices, dict_len, &mut sink, ctl)
-}
-
-/// Mixed-null loop of [`filter_select_dict_rows`], parameterized over [`BitOps`]
-/// so hardware `pdep` inlines directly through [`dispatch_bitops`] without
-/// per-word feature checks.
-#[inline(always)]
-fn select_matching_dict_mixed_with(
-    indices: &mut HybridDecoder<'_>,
-    dict_len: usize,
-    sink: &mut dyn DictSelectSink,
-    ctl: &mut DictSelectCtl<'_, '_>,
-    rem: usize,
-    ops: impl BitOps,
-) -> Result<()> {
-    let pred = ctl.cache.as_key_pred();
-    let chunks = BitChunks::new(ctl.scratch_validity.as_slice(), 0, rem);
-    for (v_word, width) in chunks.iter_sized() {
-        let ones = v_word.count_ones() as usize;
-        if ones == width {
-            select_matching_dict_dense(
-                indices,
-                dict_len,
-                width,
-                ctl.cache,
-                ctl.scratch_keys,
-                ctl.out_mask,
-                sink,
-                ctl.batch,
-            )?;
-        } else if ones == 0 {
-            ctl.out_mask.append_n(width, ctl.cache.passes_null());
-            if ctl.cache.passes_null() {
-                sink.push_nulls(width)?;
-                ctl.batch.null(width);
-            }
-        } else {
-            ctl.scratch_keys.clear();
-            indices.decode_checked(ones, dict_len as u32, ctl.scratch_keys)?;
-            let mut dense_match = 0u64;
-            pred.match_slice(ctl.scratch_keys, std::slice::from_mut(&mut dense_match));
-            let mut row_match = ops.pdep_u64(dense_match, v_word);
-            if !ctl.cache.passes_null {
-                ctl.out_mask.append_word(row_match, width);
-                let hits = dense_match.count_ones() as usize;
-                if hits > 0 {
-                    // SAFETY: `decode_checked` verified every key `< dict_len`,
-                    // and `dense_match` has zero bits at `>= ones == scratch_keys.len()`.
-                    unsafe {
-                        sink.gather_matched(ctl.scratch_keys, &[dense_match], hits)?;
-                    }
-                    ctl.batch.valid(hits);
-                }
-            } else {
-                let null_bits = (!v_word) & low_bits(width as u32);
-                row_match |= null_bits;
-                ctl.out_mask.append_word(row_match, width);
-                let total_hits = row_match.count_ones() as usize;
-                // SAFETY: `decode_checked` verified every key `< dict_len`.
-                let valid_out_word = unsafe {
-                    sink.gather_mixed_nullable(
-                        ctl.scratch_keys,
-                        v_word,
-                        dense_match,
-                        width,
-                        total_hits,
-                    )?
-                };
-                ctl.batch.append_word(valid_out_word, total_hits);
-            }
-        }
-    }
-    Ok(())
 }

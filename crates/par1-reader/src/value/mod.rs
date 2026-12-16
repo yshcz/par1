@@ -1,7 +1,7 @@
 //! Value-decoding contracts ([`ValueDecoder`]), encoding families ([`fixed`],
 //! [`bytes`], [`dict`]), page-local selection extents ([`extent`]), dictionary
 //! filter contracts ([`dict_filter`]), and `(PhysicalType, IrType)` decoder
-//! construction ([`factory`]) shared by [`crate::flat`] and [`crate::nested`].
+//! construction ([`factory`]) shared by [`crate::leaf`] and [`crate::nested`].
 
 pub(crate) mod bytes;
 pub(crate) mod dict;
@@ -10,9 +10,10 @@ pub(crate) mod extent;
 pub(crate) mod factory;
 pub(crate) mod fixed;
 
-pub use factory::Utf8Mode;
+pub use crate::settings::Utf8Mode;
 pub(crate) use factory::{
-    ChunkMeta, ChunkOptions, DEFAULT_MAX_ROW_BYTES, build_decoder, open_pages, open_sparse_pages,
+    ChunkMeta, ChunkOptions, DEFAULT_MAX_ROW_BYTES, PlainFixedKind, build_decoder, open_pages,
+    open_sparse_pages,
 };
 
 use std::any::Any;
@@ -21,12 +22,9 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
-use par1_ir::Mask;
 use par1_ir::bit::BitChunks;
-use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::buffer::{BufPool, MutRawBuf};
-use par1_ir::{IrColumn, RawBuf, Validity};
-use par1_kernel::bitops::{BitOps, BitOpsRunner, dispatch_bitops};
+use par1_ir::buffer::ColumnPool;
+use par1_ir::{BitBuilder, BitSlice, IrColumn, RawBuf, Validity};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::{
@@ -36,7 +34,7 @@ use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
 
 use crate::page::{DataHeader, DecompressingPage, DictionaryHeader, Page, PageBuffer, Pages};
-use crate::selection::MaskSlice;
+use crate::selection::{MaskSlice, for_each_nullable_chunk};
 use dict_filter::{DictFilterState, DictSelectCtl};
 
 /// Partially or fully decompressed dictionary page retained across batches
@@ -124,7 +122,7 @@ pub(crate) enum LazyValidity {
         spare: Option<Vec<u8>>,
     },
     Mixed {
-        bits: BitBufferBuilder,
+        bits: BitBuilder,
         len: usize,
         nulls: usize,
     },
@@ -160,42 +158,38 @@ impl LazyValidity {
         *self = Self::AllValid { len: 0, spare };
     }
 
-    pub(crate) fn prepare_pool(&mut self, pool: &mut BufPool, slot: usize) {
+    pub(crate) fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
         if let Self::AllValid { spare, .. } = self
             && spare.is_none()
         {
-            let buf = pool.take_vec::<u8>(slot);
+            let buf = pool.take_validity();
             if buf.capacity() > 0 {
                 *spare = Some(buf);
             }
         }
     }
 
-    pub(crate) fn release_pool(&mut self, pool: &mut BufPool, slot: usize) {
+    pub(crate) fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
         if let Self::AllValid { spare, .. } = self
             && let Some(buf) = spare.take()
-            && let Some(raw) = MutRawBuf::from_vec(buf)
         {
-            pool.put(slot, raw);
+            let _ = pool.put_validity(buf);
         }
     }
 
-    fn materialize(
-        &mut self,
-        capacity_hint: usize,
-    ) -> (&mut BitBufferBuilder, &mut usize, &mut usize) {
+    fn materialize(&mut self, capacity_hint: usize) -> (&mut BitBuilder, &mut usize, &mut usize) {
         if let Self::AllValid { len, spare } = self {
             let len = *len;
             let need = capacity_hint.max(len);
             let mut bits = match spare.take() {
                 Some(buf) => {
-                    let mut b = BitBufferBuilder::from_vec(buf);
+                    let mut b = BitBuilder::from_vec(buf);
                     if need > 0 {
                         b.try_reserve(need).expect("cannot allocate bitmap");
                     }
                     b
                 }
-                None => BitBufferBuilder::new(need),
+                None => BitBuilder::new(need),
             };
             bits.append_n(len, true);
             *self = Self::Mixed {
@@ -282,10 +276,10 @@ impl LazyValidity {
         }
     }
 
-    pub(crate) fn as_mixed_mask(&self) -> Result<Option<Mask<'_>>> {
+    pub(crate) fn as_mixed_mask(&self) -> Result<Option<BitSlice<'_>>> {
         match self {
             Self::AllValid { .. } => Ok(None),
-            Self::Mixed { bits, len, .. } => Ok(Some(Mask::try_new(bits.as_slice(), 0, *len)?)),
+            Self::Mixed { bits, len, .. } => Ok(Some(BitSlice::try_new(bits.as_slice(), 0, *len)?)),
         }
     }
 
@@ -305,7 +299,9 @@ impl LazyValidity {
             Self::Mixed { bits, len, nulls } => {
                 let (bytes, written) = bits.finish();
                 debug_assert_eq!(written, len);
-                // SAFETY: `nulls` counts every zero bit written into `bits`.
+                // SAFETY: `push_valid_n`, `push_null_n`, `append_word`, and
+                // `append_packed` (fed exact level-decoder/popcount counts)
+                // maintain `nulls` equal to the cleared bits in `bytes[0..len]`.
                 let validity = unsafe {
                     Validity::with_null_count_unchecked(RawBuf::from_vec(bytes), 0, len, nulls)
                 }
@@ -1172,7 +1168,7 @@ pub(crate) struct PageCtl<'a> {
 }
 
 /// The validity of some slots of a page: bit `i` of `bits` is slot `i`, and
-/// `valid` of the `len` slots are set.
+/// `valid` MUST equal the exact number of set (`1`) bits in `bits[0..len]`.
 pub(crate) struct Slots<'a> {
     pub(crate) bits: &'a [u8],
     pub(crate) len: usize,
@@ -1181,11 +1177,14 @@ pub(crate) struct Slots<'a> {
 
 impl Slots<'_> {
     /// The validity of the first `rows` slots.
-    pub(crate) fn validity(&self, rows: usize) -> Result<Mask<'_>> {
+    pub(crate) fn validity(&self, rows: usize) -> Result<BitSlice<'_>> {
         if rows >= self.len {
-            Ok(Mask::with_valid(self.bits, 0, self.len, self.valid)?)
+            // SAFETY: every internal constructor of `Slots` populates `valid`
+            // from the exact level-decoder count, `project_mask` output, or
+            // materialized key count matching the set bits in `bits[0..len]`.
+            Ok(unsafe { BitSlice::with_valid_unchecked(self.bits, 0, self.len, self.valid)? })
         } else {
-            Ok(Mask::try_new(self.bits, 0, rows)?)
+            Ok(BitSlice::try_new(self.bits, 0, rows)?)
         }
     }
 
@@ -1226,12 +1225,12 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    pub(crate) fn prepare_pool(&mut self, pool: &mut BufPool, slot: usize) {
-        self.validity.prepare_pool(pool, slot);
+    pub(crate) fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
+        self.validity.prepare_pool(pool);
     }
 
-    pub(crate) fn release_pool(&mut self, pool: &mut BufPool, slot: usize) {
-        self.validity.release_pool(pool, slot);
+    pub(crate) fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
+        self.validity.release_pool(pool);
     }
 
     /// The slots of the batch so far.
@@ -1280,7 +1279,7 @@ pub(crate) struct SelectCtl<'a, 'l> {
     pub(crate) levels: &'a mut LevelDecoder<'l>,
     pub(crate) page: &'a PageCtl<'a>,
     pub(crate) sel: &'a MaskSlice<'a>,
-    pub(crate) scratch: &'a mut BitBufferBuilder,
+    pub(crate) scratch: &'a mut BitBuilder,
     pub(crate) scratch_keys: &'a mut Vec<u32>,
     pub(crate) batch: &'a mut Batch,
 }
@@ -1386,14 +1385,14 @@ pub(crate) trait ValueDecoder: Send + 'static {
         n: usize,
     ) -> Result<()>;
 
-    /// Leases optional reusable allocations for the next batch starting at
-    /// `base_slot` inside `pool` and disables output shrink-to-fit until the
-    /// batch finishes or [`Self::release_pool`] runs.
-    fn prepare_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
+    /// Leases optional reusable allocations for the next batch from `pool` and
+    /// disables output shrink-to-fit until the batch finishes or
+    /// [`Self::release_pool`] runs.
+    fn prepare_pool(&mut self, _pool: &mut ColumnPool<'_>) {}
 
     /// Disables pooled mode and returns any untouched leased allocation to
-    /// `pool` starting at `base_slot`.
-    fn release_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
+    /// `pool`.
+    fn release_pool(&mut self, _pool: &mut ColumnPool<'_>) {}
 
     /// Takes the accumulated batch slots, deriving row length from internal
     /// decoder storage and rejecting any mismatched `nulls` bitmap length.
@@ -1667,17 +1666,14 @@ fn rewind_levels<'l>(
     Ok(())
 }
 
-/// Nullable loop of [`select_page_via_decode_masked_with`], parameterized over
-/// [`BitOps`] so hardware `pext` inlines through [`dispatch_bitops`] without
-/// per-word feature checks.
-#[inline(always)]
+/// Nullable loop of [`select_page_via_decode_masked_with`], packing mixed-null
+/// words through [`for_each_nullable_chunk`].
 fn select_page_nullable_with<S, FSkip, FNulls, FDecode>(
     state: &mut S,
     ctx: &mut SelectCtl<'_, '_>,
     skip: &mut FSkip,
     nulls: &mut FNulls,
     decode: &mut FDecode,
-    ops: impl BitOps,
 ) -> Result<MaskedStep>
 where
     FSkip: FnMut(&mut S, usize) -> Result<()>,
@@ -1742,11 +1738,9 @@ where
             continue;
         }
 
-        let mut val_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
-        let mut slot_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
+        let mut v_bytes = [0u8; MASKED_CHUNK_WORDS * 8];
         let mut n_words = 0usize;
         let mut chunk_rows = 0usize;
-        let mut sel_vals = 0usize;
         while n_words < MASKED_CHUNK_WORDS && chunk_rows < rem {
             let (raw_w, raw_width) = ctx.sel.word_at(pos + chunk_rows);
             let width = raw_width.min(rem - chunk_rows);
@@ -1755,32 +1749,26 @@ where
                 break;
             }
             let v_word = decode_validity_word(ctx.levels, width, ctx.scratch)?;
-            let valid = v_word.count_ones() as usize;
-            let sel_valid = w & v_word;
-            let sel_valid_count = sel_valid.count_ones() as usize;
-            let sel_total = w.count_ones() as usize;
-            let dense_val_bits = if valid == width {
-                w
-            } else if sel_valid == 0 {
-                0
-            } else {
-                ops.pext_u64(w, v_word)
-            };
-            let slot_valid_bits = if sel_valid == w {
-                low_bits(sel_total as u32)
-            } else if sel_valid == 0 {
-                0
-            } else {
-                ops.pext_u64(v_word, w)
-            };
-            val_bits.push(dense_val_bits, valid);
-            slot_bits.push(slot_valid_bits, sel_total);
-            row_sel_valid[n_words] = sel_valid;
+            v_bytes[n_words * 8..n_words * 8 + 8].copy_from_slice(&v_word.to_le_bytes());
             row_len[n_words] = width as u8;
             n_words += 1;
             chunk_rows += width;
-            sel_vals += sel_valid_count;
         }
+        let mut val_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
+        let mut slot_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
+        let mut word_idx = 0usize;
+        let mut sel_vals = 0usize;
+        for_each_nullable_chunk::<true, _>(&v_bytes, chunk_rows, Some((*ctx.sel, pos)), |w| {
+            let sel_valid = w.sel_word & w.valid_word;
+            let sel_total = w.sel_word.count_ones() as usize;
+            val_bits.push(w.dense_sel_word, w.valid_count);
+            slot_bits.push(w.slot_valid_word, sel_total);
+            row_sel_valid[word_idx] = sel_valid;
+            word_idx += 1;
+            sel_vals += sel_valid.count_ones() as usize;
+            Ok(())
+        })?;
+        debug_assert_eq!(word_idx, n_words);
         debug_assert!(n_words > 0 && chunk_rows > 0);
 
         if sel_vals == 0 {
@@ -1842,7 +1830,7 @@ where
 /// chunking or copying. Nullable windows skip leading, trailing, and interior
 /// zero-word runs, forward all-valid definition-level RLE runs whole, and pack
 /// mixed-null words into stack-resident 512-row value and slot bitmaps via
-/// [`dispatch_bitops`], rewinding `ctx.levels` to the exact stopped row when
+/// [`for_each_nullable_chunk`], rewinding `ctx.levels` to the exact stopped row when
 /// `decode` returns `taken < sel_vals`.
 pub(super) fn select_page_via_decode_masked_with<S>(
     state: &mut S,
@@ -1887,42 +1875,7 @@ pub(super) fn select_page_via_decode_masked_with<S>(
         return Ok(MaskedStep::Done(consumed));
     }
 
-    struct Runner<'a, 'b, 'c, S, FSkip, FNulls, FDecode> {
-        state: &'a mut S,
-        ctx: &'a mut SelectCtl<'b, 'c>,
-        skip: &'a mut FSkip,
-        nulls: &'a mut FNulls,
-        decode: &'a mut FDecode,
-    }
-
-    impl<S, FSkip, FNulls, FDecode> BitOpsRunner for Runner<'_, '_, '_, S, FSkip, FNulls, FDecode>
-    where
-        FSkip: FnMut(&mut S, usize) -> Result<()>,
-        FNulls: FnMut(&mut S, usize) -> Result<()>,
-        FDecode: FnMut(&mut S, &ValueMask<'_>, &mut DecodeCtl<'_>) -> Result<MaskedStep>,
-    {
-        type Output = Result<MaskedStep>;
-
-        #[inline(always)]
-        fn run<B: BitOps>(self, ops: B) -> Self::Output {
-            select_page_nullable_with(
-                self.state,
-                self.ctx,
-                self.skip,
-                self.nulls,
-                self.decode,
-                ops,
-            )
-        }
-    }
-
-    dispatch_bitops(Runner {
-        state,
-        ctx,
-        skip: &mut skip,
-        nulls: &mut nulls,
-        decode: &mut decode,
-    })
+    select_page_nullable_with(state, ctx, &mut skip, &mut nulls, &mut decode)
 }
 
 /// Default [`ValueDecoder::select_page`] implementation dispatching through
@@ -2021,7 +1974,7 @@ fn scan_zero_mask_words(sel: &MaskSlice<'_>, pos: usize, end: usize) -> usize {
 fn decode_validity_word(
     levels: &mut LevelDecoder<'_>,
     width: usize,
-    scratch: &mut BitBufferBuilder,
+    scratch: &mut BitBuilder,
 ) -> Result<u64> {
     scratch.truncate(0);
     let nulls = levels.decode_validity(width, scratch)?;
@@ -2089,8 +2042,8 @@ pub(crate) trait DynValueDecoder: Send + 'static {
         values: &'b mut dyn Any,
     ) -> Option<&'b mut HybridDecoder<'static>>;
     fn plain_mut<'b>(&self, values: &'b mut dyn Any) -> Option<(&'b [u8], &'b mut usize)>;
-    fn prepare_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
-    fn release_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
+    fn prepare_pool(&mut self, _pool: &mut ColumnPool<'_>) {}
+    fn release_pool(&mut self, _pool: &mut ColumnPool<'_>) {}
     fn supports_dict_select(&self) -> bool {
         false
     }
@@ -2216,12 +2169,12 @@ impl<F: ValueDecoder> DynValueDecoder for F {
         }
     }
 
-    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
-        ValueDecoder::prepare_pool(self, pool, base_slot);
+    fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
+        ValueDecoder::prepare_pool(self, pool);
     }
 
-    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
-        ValueDecoder::release_pool(self, pool, base_slot);
+    fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
+        ValueDecoder::release_pool(self, pool);
     }
 
     fn supports_dict_select(&self) -> bool {
@@ -2546,7 +2499,18 @@ mod tests {
 
     #[test]
     fn compress_selected_to_dense_matches_bit_by_bit() {
-        use par1_kernel::bitops::{pext_u64, pext_u64_portable};
+        use par1_kernel::bitops::pext_u64_portable;
+        use par1_kernel::dispatch::{CpuToken, KernelRunner};
+        use par1_kernel::dispatch_tiers;
+
+        struct Pext(u64, u64);
+        impl KernelRunner for Pext {
+            type Output = u64;
+            #[inline(always)]
+            fn run<T: CpuToken>(self, token: T) -> u64 {
+                token.pext_u64(self.0, self.1)
+            }
+        }
 
         let cases = [
             (0u64, 0u64),
@@ -2574,7 +2538,7 @@ mod tests {
                 "portable sel={sel:#x} valid={valid:#x}"
             );
             assert_eq!(
-                pext_u64(sel, valid),
+                dispatch_tiers!(Pext(sel, valid); Avx2FastBmi2, Baseline),
                 expected,
                 "dispatched sel={sel:#x} valid={valid:#x}"
             );

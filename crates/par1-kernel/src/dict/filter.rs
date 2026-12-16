@@ -17,7 +17,7 @@ use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, BitWordWriter, WordMask, low_bits, read_bits64_at, read_u64_le};
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 
 use crate::bitpack::{BitPackedSlice, Whole32, packed_len, unpack_groups_u32};
 
@@ -42,7 +42,7 @@ pub fn match_keys_bitset64(keys: &[u32], mask: u64) -> u64 {
     debug_assert!(keys.iter().all(|&k| k < 64));
     #[cfg(target_arch = "x86_64")]
     {
-        if keys.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+        if keys.len() >= 32 && crate::dispatch::has_avx2() {
             // SAFETY: AVX2 availability was checked immediately above.
             return unsafe { match_keys_bitset64_avx2(keys, mask) };
         }
@@ -81,7 +81,7 @@ pub fn match_keys_bitset64_words(keys: &[u32], mask: u64, out: &mut [u64]) {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if keys.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+        if keys.len() >= 32 && crate::dispatch::has_avx2() {
             // SAFETY: AVX2 availability was checked once above; `out.len() >= need`.
             unsafe {
                 match_keys_bitset64_words_avx2(keys, mask, &mut out[..need]);
@@ -331,9 +331,9 @@ impl DictKeyPred<'_> {
         match self {
             Self::None => dst.fill(0),
             Self::Single(needle) => {
-                crate::filter::MatchPrimitive::match_words_into(
+                crate::compare::MatchPrimitive::match_words_into(
                     keys,
-                    crate::filter::PrimPred::Eq(needle),
+                    crate::compare::PrimPred::Eq(needle),
                     dst,
                 );
             }
@@ -1291,7 +1291,7 @@ pub fn match_bitpacked_keys_selected(
     sel: WordMask<'_>,
     dict_len: usize,
     pred: DictKeyPred<'_>,
-    out: &mut BitBufferBuilder,
+    out: &mut BitBuilder,
 ) -> Result<()> {
     const SPARSE_THRESH: u32 = 4;
     assert_eq!(sel.len(), len, "selection mask length mismatch");
@@ -1601,7 +1601,7 @@ mod tests {
                     }
 
                     #[cfg(target_arch = "x86_64")]
-                    if std::is_x86_feature_detected!("avx2") {
+                    if crate::dispatch::has_avx2() {
                         let mut avx_words = vec![0x1111_2222u64; len.div_ceil(64)];
                         // SAFETY: runtime detection confirmed AVX2 above.
                         unsafe { match_keys_bitset64_words_avx2(keys, mask, &mut avx_words) };
@@ -1963,7 +1963,7 @@ mod tests {
                             };
                         }
                         let packed = pack_keys_lsb(bw, &keys);
-                        let mut out = BitBufferBuilder::new(len);
+                        let mut out = BitBuilder::new(len);
                         match_bitpacked_keys_selected(
                             bw,
                             BitPackedSlice::new(&packed),
@@ -1988,7 +1988,7 @@ mod tests {
         // Empty selection succeeds even when `dict_len == 0`; selecting any row fails.
         let zero_sel = WordMask::try_new(&[0u64], 0, 8).unwrap();
         let one_sel = WordMask::try_new(&[1u64 << 3], 0, 8).unwrap();
-        let mut out = BitBufferBuilder::new(8);
+        let mut out = BitBuilder::new(8);
         match_bitpacked_keys_selected(
             0,
             BitPackedSlice::new(&[]),

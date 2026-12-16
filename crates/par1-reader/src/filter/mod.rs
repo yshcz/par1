@@ -26,14 +26,14 @@ use std::sync::Arc;
 use par1_format::errors::Result;
 pub use par1_ir::pred::{ColFilter, ColumnPred, ColumnTarget, ScalarValue};
 use par1_ir::schema::IrType;
-use par1_ir::{Bitmap, IrBatch, IrColumn};
+use par1_ir::{BitBuf, IrBatch, IrColumn};
 
 use crate::settings::Projection;
 
 /// Opaque single-column filter hook over a borrowed validated [`IrColumn`].
 pub trait ColumnFilter: Send + Sync {
     /// Runs the filter and returns one pass bit per input row.
-    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<Bitmap>;
+    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<BitBuf>;
 
     /// Whether a logically NULL input row passes. Defaults to `false`.
     fn passes_null(&self) -> bool {
@@ -43,9 +43,9 @@ pub trait ColumnFilter: Send + Sync {
 
 impl<F> ColumnFilter for F
 where
-    F: Fn(&IrColumn, &IrType) -> Result<Bitmap> + Send + Sync,
+    F: Fn(&IrColumn, &IrType) -> Result<BitBuf> + Send + Sync,
 {
-    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<Bitmap> {
+    fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<BitBuf> {
         self(values, data_type)
     }
 }
@@ -53,14 +53,14 @@ where
 /// Opaque multi-column filter hook over a projected native [`IrBatch`].
 pub trait BatchFilter: Send + Sync {
     /// Runs the filter and returns one pass bit per input row.
-    fn filter(&self, batch: &IrBatch) -> Result<Bitmap>;
+    fn filter(&self, batch: &IrBatch) -> Result<BitBuf>;
 }
 
 impl<F> BatchFilter for F
 where
-    F: Fn(&IrBatch) -> Result<Bitmap> + Send + Sync,
+    F: Fn(&IrBatch) -> Result<BitBuf> + Send + Sync,
 {
-    fn filter(&self, batch: &IrBatch) -> Result<Bitmap> {
+    fn filter(&self, batch: &IrBatch) -> Result<BitBuf> {
         self(batch)
     }
 }

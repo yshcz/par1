@@ -3,7 +3,7 @@
 //!
 //! Lowers caller-supplied [`Filter`]s into [`FilterPlan`] / [`FilterProg`]
 //! using native schema mapping and `crate::metadata::value_types` (with zero
-//! dependencies on `pruning`, `page`, `value`, `flat`, `nested`, or `decoder`).
+//! dependencies on `pruning`, `page`, `value`, `leaf`, `nested`, or `decoder`).
 
 mod bind;
 mod bind_float;
@@ -18,11 +18,11 @@ use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_ir::column::Int256;
+use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IntervalUnit, IrType, LossyTarget};
 
 use super::pattern::{CompiledContains, CompiledLike};
 use super::{BatchFilter, ColumnFilter, ColumnPred, DynamicFilter, Filter, FilterOrder};
-use crate::schema::SchemaMapping;
 use crate::settings::{ResolvedProjection, resolve_projection};
 
 // The filter code names `F16` through this module.

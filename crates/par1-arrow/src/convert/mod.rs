@@ -484,13 +484,14 @@ fn build_map(
 
 fn dictionary(
     leaf: Dictionary,
+    key_nulls: Option<Validity>,
     key_type: &A,
     val_type: &A,
     val_plan: &ColumnPlan,
     win: Option<(usize, usize)>,
     cache: &mut DictionaryCache,
 ) -> Result<ArrayRef> {
-    let (keys, dict_values, offset, len, key_nulls) = leaf.into_parts();
+    let (keys, dict_values, offset, len) = leaf.into_parts();
     let (offset, len, key_nulls) = apply_window(offset, len, key_nulls, win)?;
     let values = cache.values(&dict_values, val_type, val_plan)?;
     let nulls = key_nulls.map(|n| validity(n, None));
@@ -835,11 +836,11 @@ fn convert_planned(
 ) -> Result<ArrayRef> {
     match plan {
         ColumnPlan::Dictionary { value } => {
-            let (data, _, _, _) = column.into_parts();
+            let (data, _, _, key_nulls) = column.into_parts();
             let (A::Dictionary(kt, vt), IrData::Dict(leaf)) = (data_type, data) else {
                 return Err(invalid());
             };
-            dictionary(leaf, kt, vt, value, win, dict_cache)
+            dictionary(leaf, key_nulls, kt, vt, value, win, dict_cache)
         }
         ColumnPlan::DepthExceeded => Err(next_depth(0).unwrap_err()),
         ColumnPlan::Invalid => Err(invalid()),
@@ -851,7 +852,16 @@ fn convert_planned(
             buf_caches.get_mut(*cache_idx),
         ),
         ColumnPlan::Struct { fields, children } => {
-            let (IrData::Struct(ir_children), offset, len, nulls) = column.into_parts() else {
+            let (
+                IrData::Struct {
+                    fields: ir_children,
+                    ..
+                },
+                offset,
+                len,
+                nulls,
+            ) = column.into_parts()
+            else {
                 return Err(invalid());
             };
             if ir_children.len() != children.len() {
@@ -913,6 +923,7 @@ fn convert_planned(
                 IrData::FixedSizeList {
                     size: ir_size,
                     child: ir_child,
+                    ..
                 },
                 offset,
                 len,
@@ -950,8 +961,15 @@ fn convert_planned(
                 return Err(invalid());
             };
             let (offsets, nulls) = offsets_buffer(offsets, nulls, win, None)?;
-            let (IrData::Struct(mut entry_children), child_offset, child_len, child_nulls) =
-                child.into_parts()
+            let (
+                IrData::Struct {
+                    fields: mut entry_children,
+                    ..
+                },
+                child_offset,
+                child_len,
+                child_nulls,
+            ) = child.into_parts()
             else {
                 return Err(invalid());
             };
@@ -1115,7 +1133,7 @@ fn convert_leaf_planned(
             let (_, len, _) = apply_window(0, len, None, win)?;
             Ok(Arc::new(NullArray::new(len)))
         }
-        (LeafPlan::Boolean, IrData::Boolean(bits)) => {
+        (LeafPlan::Boolean, IrData::Boolean { values: bits, .. }) => {
             let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
             let values = BooleanBuffer::new(
                 raw_buffer_cached::<u8>(bits.into_raw(), buf_cache),
@@ -1135,6 +1153,7 @@ fn convert_leaf_planned(
                 width,
                 align_log2,
                 values,
+                ..
             },
         ) => {
             let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
@@ -1375,10 +1394,9 @@ mod tests {
             shared.clone(),
             0,
             2,
-            None,
         )
         .unwrap();
-        let column = IrColumn::from_dict(leaf);
+        let column = IrColumn::from_dict(leaf, None).unwrap();
         let ty = A::Dictionary(Box::new(A::UInt8), Box::new(A::Int32));
         let array = column_to_arrow(column, &ty).unwrap();
         drop(shared);

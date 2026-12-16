@@ -125,8 +125,8 @@ pub(super) fn decompress_zstd(
 ///
 /// `dst.as_mut_ptr()` and `dst.len()` MUST remain identical across every call
 /// for the lifetime of the stream, and bytes in `dst[..*w]` MUST never be
-/// modified by the caller (`StreamBuf` enforces both via pinned backing
-/// storage and `buf_id` validation). Passing the full stable buffer with
+/// modified by the caller (`DecompressStream` enforces both via exclusive
+/// ownership of its backing `SegmentBuf`). Passing the full stable buffer with
 /// `pos = *w` allows libzstd to reference `dst[..*w]` directly as its sliding
 /// history window, eliminating internal output ring-buffer allocation and
 /// double-copying on multi-block pages while `next_hint`-driven input stepping

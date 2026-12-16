@@ -9,7 +9,7 @@ use par1_format::errors::Result;
 use par1_format::schema::ColumnPath;
 use par1_format::statistics::{MinMaxEncoding, Statistics};
 use par1_format::types::Encoding;
-use par1_ir::Mask;
+use par1_ir::BitSlice;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
@@ -30,7 +30,7 @@ pub(crate) type AppendFn = fn(
 
 /// Counts valid values in `offset..offset + rows` when the step does not
 /// already determine the count while sizing or encoding the page.
-pub(crate) fn valid_values(nulls: Option<Mask<'_>>, offset: usize, rows: usize) -> usize {
+pub(crate) fn valid_values(nulls: Option<BitSlice<'_>>, offset: usize, rows: usize) -> usize {
     nulls
         .filter(|n| n.known_valid_count() != Some(n.len()))
         .map_or(rows, |n| {

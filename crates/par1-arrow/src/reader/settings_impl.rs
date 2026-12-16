@@ -258,7 +258,7 @@ impl RowSelection {
     }
     /// Selects the rows set in `mask`, including non-zero bit offsets.
     pub fn from_mask(mask: BooleanBuffer) -> Self {
-        let mask = par1_ir::Mask::try_new(mask.values(), mask.offset(), mask.len())
+        let mask = par1_ir::BitSlice::try_new(mask.values(), mask.offset(), mask.len())
             .expect("Arrow bitmap bounds");
         Self(par1_reader::RowSelection::from_mask(mask))
     }

@@ -4,7 +4,7 @@
 
 use std::fs::File;
 
-use par1::ir::{Bitmap, IrBatch, IrColumn, Mask};
+use par1::ir::{BitBuf, BitSlice, IrBatch, IrColumn};
 use par1::reader;
 
 // These assignments check identity as well as whether each path resolves.
@@ -112,8 +112,8 @@ fn reader_native_signatures() {
     let _: fn(&mut par1::FileDecoder) -> DecodeBatch = par1::FileDecoder::poll_batch;
     let _: fn(&par1::PreparedMetadata, &IrSchema) -> par1::Result<par1::PreparedMetadata> =
         par1::PreparedMetadata::with_requested_schema;
-    let _: fn(Mask<'_>) -> par1::RowSelection = par1::RowSelection::from_mask;
-    let _: fn(&par1::RowSelection) -> Bitmap = par1::RowSelection::to_mask;
+    let _: fn(BitSlice<'_>) -> par1::RowSelection = par1::RowSelection::from_mask;
+    let _: fn(&par1::RowSelection) -> BitBuf = par1::RowSelection::to_mask;
     let _: fn(&par1::StatisticsConverter<'_>, &[usize]) -> par1::Result<IrColumn> =
         |stats, row_groups| stats.row_group_mins(row_groups);
 }

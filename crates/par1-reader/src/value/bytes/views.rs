@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::buffer::{BufPool, IrBuf, MutRawBuf};
+use par1_ir::buffer::{ColumnPool, IrBuf};
 use par1_ir::{BinaryViews, IrColumn, Utf8Views, Validity};
 use par1_kernel::dict::gather::{
     ViewDictionary, decode_dict_views, decode_dict_views_spaced, select_dict_views_dense_counted,
@@ -57,14 +57,7 @@ use crate::value::{
     finish_masked_slots, indices, reserve, rest, select_dict_dense_runs, skip_empty_masked,
 };
 
-/// Per-column-per-batch zero-copy retention counters used by
-/// [`decide_buf_mode`](crate::value::extent::decide_buf_mode) to bound
-/// cumulative pinned waste bytes.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct ViewRetentionBudget {
-    pub(crate) pinned_live_bytes: usize,
-    pub(crate) pinned_waste_bytes: usize,
-}
+pub(crate) use crate::col_ops::retention::ViewRetentionBudget;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ViewRetention {
@@ -1271,25 +1264,23 @@ impl ValueDecoder for Views {
         skip_values(values, n)
     }
 
-    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+    fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
         self.views_pooled = true;
         if self.views.is_empty() && self.views.capacity() == 0 {
-            let views = pool.take_vec::<u128>(base_slot);
+            let views = pool.take_primary::<u128>();
             if views.capacity() > 0 {
                 self.views = views;
             }
         }
-        self.packed.prepare_pool(pool, base_slot + 3);
+        self.packed.prepare_pool(pool);
     }
 
-    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+    fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
         self.views_pooled = false;
-        if self.views.is_empty()
-            && let Some(spare) = MutRawBuf::from_vec(std::mem::take(&mut self.views))
-        {
-            pool.put(base_slot, spare);
+        if self.views.is_empty() {
+            let _ = pool.put_primary(std::mem::take(&mut self.views));
         }
-        self.packed.release_pool(pool, base_slot + 3);
+        self.packed.release_pool(pool);
     }
 
     fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {

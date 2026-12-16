@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::IrBuf;
 use par1_ir::column::Scalar;
-use par1_ir::mask::skip_rows;
+use par1_kernel::levels::skip_rows;
 
 /// Width-erased offset buffer retained inside [`Layer::List`].
 #[derive(Debug, Clone)]

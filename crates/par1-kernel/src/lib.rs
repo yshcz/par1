@@ -3,7 +3,11 @@
 //!
 //! Pure Rust and SIMD kernels with no compression codec or C dependencies:
 //!
-//! - [`validity`]: validity bitmap run iteration and branchless compaction.
+//! - [`validity`]: validity bitmap run iteration and compaction re-exports.
+//! - [`compare`]: SIMD compare-to-bitmask and small-`IN` matching kernels.
+//! - [`compact`]: branchless and SIMD compress-store compaction kernels.
+//! - [`dispatch`]: zero-sized CPU capability witness tokens and
+//!   [`dispatch_tiers!`] runtime dispatch.
 //! - [`bitops`]: parallel bit extract/deposit dispatch, mask scatter/compact,
 //!   and 64-byte flag packing.
 //! - [`bitpack`]: LSB-first bit packing and unpacking of `u32` values.
@@ -57,13 +61,16 @@ pub mod bitpack;
 pub mod bloom;
 mod buffers;
 pub mod byte_stream_split;
+pub mod compact;
+pub mod compare;
 pub mod cpu;
 pub mod delta;
 pub mod dict;
-pub mod filter;
+pub mod dispatch;
 pub mod levels;
 pub mod plain;
 pub mod rle;
+mod simd_cmp;
 pub mod spread;
 pub mod stats;
 #[cfg(test)]

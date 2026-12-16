@@ -49,18 +49,18 @@ fn bools(s: &RowSelection) -> Vec<bool> {
 }
 
 fn from_bools(mask: &[bool]) -> RowSelection {
-    let mut builder = BitBufferBuilder::new(mask.len());
+    let mut builder = BitBuilder::new(mask.len());
     builder.append_slice(mask);
-    RowSelection::from_mask(builder.finish_bitmap().mask())
+    RowSelection::from_mask(builder.finish_bit_buf().mask())
 }
 
 #[test]
 fn native_masks_keep_bit_window_and_selection_ranks() {
-    let mut builder = BitBufferBuilder::new(140);
+    let mut builder = BitBuilder::new(140);
     builder.append_n(67, true);
     builder.append_slice(&(0..65).map(|i| i % 32 == 0).collect::<Vec<_>>());
     builder.append_n(8, true);
-    let bitmap = builder.finish_bitmap().slice(67, 65).unwrap();
+    let bitmap = builder.finish_bit_buf().slice(67, 65).unwrap();
     let selection = RowSelection::from_mask(bitmap.mask());
     assert_eq!(selection.selected_rows(), 3);
     assert_eq!(selection.to_mask().mask().known_valid_count(), Some(3));
@@ -71,9 +71,9 @@ fn native_masks_keep_bit_window_and_selection_ranks() {
 
     let mut window = WindowSelection::All(65);
     window.and_mask(bitmap.mask());
-    let mut relative = BitBufferBuilder::new(8);
+    let mut relative = BitBuilder::new(8);
     relative.append_slice(&[true, true, false, true, true]);
-    let relative = relative.finish_bitmap().slice(1, 3).unwrap();
+    let relative = relative.finish_bit_buf().slice(1, 3).unwrap();
     window.and_relative(relative.mask());
     assert!(window.selected_indices().eq([0, 64]));
     let packed = window.to_mask();
@@ -634,7 +634,7 @@ fn window_selection_and_mask_and_relative_and_slice_model() {
         let m: Vec<bool> = (0..len).map(|_| rng.below(2) == 0).collect();
         let mut w_and = w.clone();
         let mask = offset_bool_buf(&m, rng.below(13));
-        w_and.and_mask(Mask::try_new(mask.values(), mask.offset(), mask.len()).unwrap());
+        w_and.and_mask(BitSlice::try_new(mask.values(), mask.offset(), mask.len()).unwrap());
         let expected_and: Vec<bool> = base.iter().zip(&m).map(|(&a, &b)| a && b).collect();
         check_window(&w_and, &expected_and);
 
@@ -648,7 +648,7 @@ fn window_selection_and_mask_and_relative_and_slice_model() {
         };
         let mut w_rel = w.clone();
         let mask = offset_bool_buf(&rel, rng.below(13));
-        w_rel.and_relative(Mask::try_new(mask.values(), mask.offset(), mask.len()).unwrap());
+        w_rel.and_relative(BitSlice::try_new(mask.values(), mask.offset(), mask.len()).unwrap());
         let mut rel_iter = rel.iter().copied();
         let expected_rel: Vec<bool> = base
             .iter()
@@ -725,13 +725,13 @@ fn and_mask_returning_relative_matches_model() {
                     2 => base.clone(),
                     _ => (0..len).map(|_| rng.below(2) == 0).collect(),
                 };
-                let mut bm_builder = BitBufferBuilder::new(len);
+                let mut bm_builder = BitBuilder::new(len);
                 bm_builder.append_slice(&mask_bools);
-                let bm = bm_builder.finish_bitmap();
+                let bm = bm_builder.finish_bit_buf();
 
-                let mut base_builder = BitBufferBuilder::new(len);
+                let mut base_builder = BitBuilder::new(len);
                 base_builder.append_slice(&base);
-                let base_bm = base_builder.finish_bitmap();
+                let base_bm = base_builder.finish_bit_buf();
                 let mut w = WindowSelection::from_mask(base_bm.mask());
                 let rel = w.and_mask_returning_relative(bm.mask());
 
@@ -765,9 +765,9 @@ fn mask_slice_last_selected_and_truncate_model() {
             if bits.iter().all(|&b| !b) {
                 bits[len / 2] = true;
             }
-            let mut b = BitBufferBuilder::new(len);
+            let mut b = BitBuilder::new(len);
             b.append_slice(&bits);
-            let bm = b.finish_bitmap();
+            let bm = b.finish_bit_buf();
             let ws = WindowSelection::from_mask(bm.mask());
             let Some(ms) = ws.as_mask_slice() else {
                 continue;

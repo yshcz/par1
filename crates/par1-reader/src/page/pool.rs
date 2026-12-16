@@ -4,7 +4,7 @@
 //! churn and page-fault zero-filling. This module layers three small primitives
 //! to keep hot page memory aligned and warm:
 //!
-//! - [`AlignedBuf`]: 64-byte-aligned heap allocation (required for zero-copy
+//! - [`InitBuf`]: 64-byte-aligned heap allocation (required for zero-copy
 //!   fixed-width `PLAIN` slices and aligned SIMD loads) that tracks an
 //!   initialized high-water mark so recycled buffers skip re-zeroing.
 //! - [`PagePool`]: a reader-scoped, 22-bucket size-classed sharded LIFO pool
@@ -14,11 +14,8 @@
 //!   handles that return buffers to [`PagePool`] on last drop while letting
 //!   page/level decoders borrow slices from their own backing buffer safely.
 
-use std::alloc::{Layout, alloc, dealloc};
 use std::borrow::Borrow;
-use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
-use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -26,211 +23,13 @@ use bytes::Bytes;
 use par1_compress::Decompressor;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::CompressionCodec;
+use par1_ir::buffer::{InitBuf, MAX_BUF_ALIGN};
 
 /// Cache-line alignment for decompressed page buffers (`64` bytes).
 ///
 /// Guarantees alignment for zero-copy fixed-width `PLAIN` slices (`i16`..`u128`,
 /// `Int256`) and aligned SIMD loads.
-pub(super) const PAGE_ALIGN: usize = 64;
-
-/// Maximum allocation size valid for [`Layout::from_size_align`] with
-/// [`PAGE_ALIGN`].
-const MAX_ALIGNED_CAP: usize = (isize::MAX as usize) - (PAGE_ALIGN - 1);
-
-/// 64-byte-aligned heap buffer that tracks its initialized high-water length
-/// (`0..=cap`) across pool recycling without re-zeroing warm physical pages.
-///
-/// Zero-capacity buffers use [`NonNull::dangling`] and never call the global
-/// allocator or deallocator.
-#[derive(Debug)]
-pub(crate) struct AlignedBuf {
-    ptr: NonNull<MaybeUninit<u8>>,
-    cap: usize,
-    init_len: usize,
-}
-
-// SAFETY: `AlignedBuf` uniquely owns its heap allocation with no interior
-// mutability; moving or sharing `&AlignedBuf` across threads is identical to
-// `Box<[MaybeUninit<u8>]>`.
-unsafe impl Send for AlignedBuf {}
-// SAFETY: `&AlignedBuf` exposes only immutable metadata and initialized bytes.
-unsafe impl Sync for AlignedBuf {}
-
-impl Default for AlignedBuf {
-    #[inline]
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-impl AlignedBuf {
-    /// Creates a zero-capacity buffer without calling the global allocator.
-    #[inline]
-    pub(crate) const fn empty() -> Self {
-        Self {
-            ptr: NonNull::dangling(),
-            cap: 0,
-            init_len: 0,
-        }
-    }
-
-    /// Allocates a 64-byte-aligned buffer with capacity at least `min_cap`
-    /// bytes (rounded up to a multiple of `64`). Returns an empty buffer when
-    /// `min_cap == 0`.
-    pub(crate) fn try_with_capacity(min_cap: usize) -> Result<Self> {
-        if min_cap == 0 {
-            return Ok(Self::empty());
-        }
-        let cap = min_cap
-            .checked_next_multiple_of(PAGE_ALIGN)
-            .filter(|&c| c <= MAX_ALIGNED_CAP)
-            .ok_or_else(|| {
-                ParquetError::general_fmt(format_args!(
-                    "cannot allocate an aligned page of {min_cap} bytes: size overflow"
-                ))
-            })?;
-        let layout = Layout::from_size_align(cap, PAGE_ALIGN).map_err(|e| {
-            ParquetError::general_fmt(format_args!("invalid layout for {cap}-byte page: {e}"))
-        })?;
-        // SAFETY: `cap > 0`, `cap` is a multiple of `PAGE_ALIGN`, and
-        // `cap <= MAX_ALIGNED_CAP`, so `layout` has non-zero size.
-        let raw = unsafe { alloc(layout) };
-        let Some(ptr) = NonNull::new(raw.cast::<MaybeUninit<u8>>()) else {
-            return Err(ParquetError::general_fmt(format_args!(
-                "cannot allocate an aligned page of {cap} bytes: out of memory"
-            )));
-        };
-        Ok(Self {
-            ptr,
-            cap,
-            init_len: 0,
-        })
-    }
-
-    /// Total allocated capacity in bytes (always a multiple of `64` or `0`).
-    #[inline]
-    pub(crate) const fn capacity(&self) -> usize {
-        self.cap
-    }
-
-    /// High-water length of the prefix `[0..init_len)` proven initialized.
-    #[inline]
-    pub(crate) const fn init_len(&self) -> usize {
-        self.init_len
-    }
-
-    /// Raw pointer to the 64-byte-aligned base of the buffer.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) const fn as_ptr(&self) -> *const MaybeUninit<u8> {
-        self.ptr.as_ptr()
-    }
-
-    /// Immutable slice over initialized prefix `[0..len)`.
-    ///
-    /// # Panics
-    /// Panics if `len > self.init_len()`.
-    #[inline]
-    pub(crate) fn as_init_slice(&self, len: usize) -> &[u8] {
-        assert!(
-            len <= self.init_len,
-            "requested initialized slice {len} exceeds init_len {}",
-            self.init_len
-        );
-        if len == 0 {
-            return &[];
-        }
-        // SAFETY: `len <= self.init_len <= self.cap`, so `[0..len)` is within
-        // the allocation and strictly initialized.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u8>(), len) }
-    }
-
-    /// Mutable uninitialized view over `[0..len)`.
-    ///
-    /// # Panics
-    /// Panics if `len > self.capacity()`.
-    #[inline]
-    pub(crate) fn spare_uninit_mut(&mut self, len: usize) -> &mut [MaybeUninit<u8>] {
-        assert!(
-            len <= self.cap,
-            "requested uninit slice {len} exceeds capacity {}",
-            self.cap
-        );
-        if len == 0 {
-            return &mut [];
-        }
-        // SAFETY: `len <= self.cap` and `&mut self` grants unique access.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
-    }
-
-    /// Records that the first `n` bytes are initialized (`n <= self.capacity()`).
-    ///
-    /// # Safety
-    /// Every byte in `[0..n)` must be initialized.
-    #[inline]
-    pub(crate) unsafe fn set_init_len(&mut self, n: usize) {
-        debug_assert!(n <= self.cap);
-        self.init_len = n;
-    }
-
-    /// Copies `prefix` into `[0..prefix.len())`, advancing `init_len` if needed.
-    ///
-    /// # Panics
-    /// Panics if `prefix.len() > self.capacity()`.
-    #[inline]
-    pub(crate) fn write_prefix(&mut self, prefix: &[u8]) {
-        assert!(
-            prefix.len() <= self.cap,
-            "prefix of {} bytes exceeds capacity {}",
-            prefix.len(),
-            self.cap
-        );
-        if !prefix.is_empty() {
-            // SAFETY: `prefix.len() <= self.cap`, `&mut self` guarantees
-            // non-overlapping access with `prefix`.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    prefix.as_ptr(),
-                    self.ptr.as_ptr().cast::<u8>(),
-                    prefix.len(),
-                );
-            }
-            self.init_len = self.init_len.max(prefix.len());
-        }
-    }
-
-    /// Zero-fills `[self.init_len .. len)` when `self.init_len < len`.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn zero_fill_to(&mut self, len: usize) {
-        assert!(
-            len <= self.cap,
-            "zero_fill_to({len}) exceeds capacity {}",
-            self.cap
-        );
-        if self.init_len < len {
-            let start = self.init_len;
-            // SAFETY: `start < len <= self.cap` and `&mut self` grants unique access.
-            unsafe {
-                ptr::write_bytes(self.ptr.as_ptr().add(start).cast::<u8>(), 0, len - start);
-            }
-            self.init_len = len;
-        }
-    }
-}
-
-impl Drop for AlignedBuf {
-    fn drop(&mut self) {
-        if self.cap == 0 {
-            return;
-        }
-        let layout =
-            Layout::from_size_align(self.cap, PAGE_ALIGN).expect("AlignedBuf layout invariant");
-        // SAFETY: `self.ptr` was allocated with `layout` (`self.cap > 0`) and
-        // is uniquely owned by `self`.
-        unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), layout) };
-    }
-}
+pub(crate) const PAGE_ALIGN: usize = MAX_BUF_ALIGN;
 
 /// Quarter/half-step size-class upper bounds (`4 KiB` .. `16 MiB` + overflow).
 const NUM_BUCKETS: usize = 22;
@@ -315,7 +114,7 @@ trait PoolItem: Default {
     fn release_to(self, pool: &PagePool);
 }
 
-impl PoolItem for AlignedBuf {
+impl PoolItem for InitBuf {
     #[inline]
     fn cap(&self) -> usize {
         self.capacity()
@@ -488,12 +287,12 @@ const MAX_POOLED_DECOMPRESSORS: usize = 16;
 ///
 /// Uses per-size-class sharded LIFO buckets guarded by an atomic occupancy
 /// bitmask so empty lookups take zero locks and multi-row-group workers avoid
-/// contending on a single mutex. Returned [`AlignedBuf`]s preserve both
+/// contending on a single mutex. Returned [`InitBuf`]s preserve both
 /// 64-byte alignment and their initialized high-water length (`init_len`) so
 /// subsequent pages avoid OS first-touch faults and codec zero-fill.
 #[derive(Debug)]
 pub(crate) struct PagePool {
-    aligned: ShardedBuckets<AlignedBuf>,
+    aligned: ShardedBuckets<InitBuf>,
     vecs: ShardedBuckets<Vec<u8>>,
     zstd_dctxs: Mutex<Vec<Decompressor>>,
     gzip_decompressors: Mutex<Vec<Decompressor>>,
@@ -638,7 +437,7 @@ impl PagePool {
         len.saturating_add((len / 4).max(64 << 10))
     }
 
-    /// Allocation capacity for a fresh pooled [`AlignedBuf`] serving a page of
+    /// Allocation capacity for a fresh pooled [`InitBuf`] serving a page of
     /// `len` bytes.
     ///
     /// Pages of at least 4 KiB reserve centered `+12.5%` headroom rounded up
@@ -671,22 +470,26 @@ impl PagePool {
     /// Takes a tight-fitting pooled 64-byte-aligned buffer for a page of `len`
     /// bytes.
     #[cfg(test)]
-    pub(super) fn acquire_aligned(&self, len: usize) -> Option<AlignedBuf> {
+    pub(super) fn acquire_aligned(&self, len: usize) -> Option<InitBuf> {
         self.acquire_aligned_within(len, Self::max_fit_capacity(len))
     }
 
     /// Takes a tight-fitting pooled 64-byte-aligned buffer whose capacity is in
     /// `[len, max_cap]`.
-    pub(super) fn acquire_aligned_within(&self, len: usize, max_cap: usize) -> Option<AlignedBuf> {
+    pub(super) fn acquire_aligned_within(&self, len: usize, max_cap: usize) -> Option<InitBuf> {
         self.aligned
             .acquire_within(len, max_cap, &self.total_buffers, &self.total_bytes)
     }
 
     /// Returns a 64-byte-aligned buffer to the pool, evicting older entries
     /// outside bucket locks if the count or byte bound is exceeded.
-    pub(super) fn release_aligned(&self, buf: AlignedBuf) {
+    pub(super) fn release_aligned(&self, buf: InitBuf) {
         let cap = buf.capacity();
-        if cap == 0 || cap > self.max_bytes || self.max_buffers == 0 {
+        if cap == 0
+            || buf.alignment() != PAGE_ALIGN
+            || cap > self.max_bytes
+            || self.max_buffers == 0
+        {
             drop(buf);
             return;
         }
@@ -898,7 +701,7 @@ impl PageBuffer {
         Self::from_pooled_item(vec, len, pool)
     }
 
-    pub(crate) fn from_pooled_aligned(buf: AlignedBuf, len: usize, pool: &Arc<PagePool>) -> Self {
+    pub(crate) fn from_pooled_aligned(buf: InitBuf, len: usize, pool: &Arc<PagePool>) -> Self {
         debug_assert!(len <= buf.init_len());
         Self::from_pooled_item(buf, len, pool)
     }

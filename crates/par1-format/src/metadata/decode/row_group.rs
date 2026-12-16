@@ -8,6 +8,7 @@ use super::{
     require,
 };
 use crate::errors::Result;
+use crate::metadata::fields::*;
 use crate::metadata::row_group::{
     ColumnChunkCore, FLAG_BLOOM_LENGTH, FLAG_BLOOM_OFFSET, FLAG_COLUMN_INDEX_LENGTH,
     FLAG_COLUMN_INDEX_OFFSET, FLAG_DICT_PAGE_OFFSET, FLAG_INDEX_PAGE_OFFSET,
@@ -108,19 +109,19 @@ fn read_row_group(
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::List) => {
+            (FIELD_RG_COLUMNS, FieldType::List) => {
                 read_column_chunks(r, &mut rg, leaves, specs, options)?;
                 seen |= 1;
             }
-            (2, FieldType::I64) => {
+            (FIELD_RG_TOTAL_BYTE_SIZE, FieldType::I64) => {
                 rg.set_total_byte_size(r.i64()?);
                 seen |= 2;
             }
-            (3, FieldType::I64) => {
+            (FIELD_RG_NUM_ROWS, FieldType::I64) => {
                 rg.set_num_rows(r.i64()?);
                 seen |= 4;
             }
-            (4, FieldType::List) => {
+            (FIELD_RG_SORTING_COLUMNS, FieldType::List) => {
                 let sorting = read_list(
                     r,
                     ElementType::Struct,
@@ -129,8 +130,8 @@ fn read_row_group(
                 );
                 rg.set_sorting_columns(Some(sorting?));
             }
-            (5, FieldType::I64) => rg.set_file_offset(Some(r.i64()?)),
-            (7, FieldType::I16) => rg.set_ordinal(Some(r.i16()?)),
+            (FIELD_RG_FILE_OFFSET, FieldType::I64) => rg.set_file_offset(Some(r.i64()?)),
+            (FIELD_RG_ORDINAL, FieldType::I16) => rg.set_ordinal(Some(r.i16()?)),
             _ => r.skip(f.ty)?,
         }
     }
@@ -153,15 +154,15 @@ fn read_sorting_column(r: &mut Decoder<'_>) -> DecodeResult<SortingColumn> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::I32) => {
+            (FIELD_SC_COLUMN_IDX, FieldType::I32) => {
                 c.column_idx = r.i32()?;
                 seen |= 1;
             }
-            (2, FieldType::BooleanTrue | FieldType::BooleanFalse) => {
+            (FIELD_SC_DESCENDING, FieldType::BooleanTrue | FieldType::BooleanFalse) => {
                 c.descending = f.bool()?;
                 seen |= 2;
             }
-            (3, FieldType::BooleanTrue | FieldType::BooleanFalse) => {
+            (FIELD_SC_NULLS_FIRST, FieldType::BooleanTrue | FieldType::BooleanFalse) => {
                 c.nulls_first = f.bool()?;
                 seen |= 4;
             }
@@ -269,14 +270,12 @@ fn read_column_chunk_fast(
 ) -> Option<()> {
     let mut b = r.byte_opt()?;
     let mut last = 0u8;
-    // Field 2: file_offset (i64, usually 0).
-    if b == 0x26 {
+    if b == tag(FIELD_CC_FILE_OFFSET, 0, FieldType::I64) {
         core.file_offset = r.i64_opt()?;
-        last = 2;
+        last = FIELD_CC_FILE_OFFSET as u8;
         b = r.byte_opt()?;
     }
-    // Field 3: meta_data (required struct).
-    if b != ((3 - last) << 4) | 0x0c {
+    if b != short_tag(FIELD_CC_META_DATA, last, FieldType::Struct) {
         return None;
     }
     read_column_meta_data_fast(r, core, pools, index, total_cols, spec, options)?;
@@ -284,30 +283,26 @@ fn read_column_chunk_fast(
     if b == 0 {
         return Some(());
     }
-    last = 3;
-    // Field 4: offset_index_offset (i64).
-    if b == 0x16 {
+    last = FIELD_CC_META_DATA as u8;
+    if b == short_tag(FIELD_CC_OFFSET_INDEX_OFFSET, last, FieldType::I64) {
         core.offset_index_offset = r.i64_opt()?;
         core.flags |= FLAG_OFFSET_INDEX_OFFSET;
-        last = 4;
+        last = FIELD_CC_OFFSET_INDEX_OFFSET as u8;
         b = r.byte_opt()?;
     }
-    // Field 5: offset_index_length (i32).
-    if b == ((5 - last) << 4) | 5 {
+    if b == short_tag(FIELD_CC_OFFSET_INDEX_LENGTH, last, FieldType::I32) {
         core.offset_index_length = r.i32_opt()?;
         core.flags |= FLAG_OFFSET_INDEX_LENGTH;
-        last = 5;
+        last = FIELD_CC_OFFSET_INDEX_LENGTH as u8;
         b = r.byte_opt()?;
     }
-    // Field 6: column_index_offset (i64).
-    if b == ((6 - last) << 4) | 6 {
+    if b == short_tag(FIELD_CC_COLUMN_INDEX_OFFSET, last, FieldType::I64) {
         core.column_index_offset = r.i64_opt()?;
         core.flags |= FLAG_COLUMN_INDEX_OFFSET;
-        last = 6;
+        last = FIELD_CC_COLUMN_INDEX_OFFSET as u8;
         b = r.byte_opt()?;
     }
-    // Field 7: column_index_length (i32).
-    if b == ((7 - last) << 4) | 5 {
+    if b == short_tag(FIELD_CC_COLUMN_INDEX_LENGTH, last, FieldType::I32) {
         core.column_index_length = r.i32_opt()?;
         core.flags |= FLAG_COLUMN_INDEX_LENGTH;
         b = r.byte_opt()?;
@@ -330,27 +325,27 @@ fn read_column_chunk_slow(
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::Binary) => {
+            (FIELD_CC_FILE_PATH, FieldType::Binary) => {
                 pools.set_file_path(core, index, Some(r.string()?.to_owned()));
             }
-            (2, FieldType::I64) => core.file_offset = r.i64()?,
-            (3, FieldType::Struct) => {
+            (FIELD_CC_FILE_OFFSET, FieldType::I64) => core.file_offset = r.i64()?,
+            (FIELD_CC_META_DATA, FieldType::Struct) => {
                 read_column_meta_data(r, core, pools, index, total_cols, spec, options)?;
                 has_meta_data = true;
             }
-            (4, FieldType::I64) => {
+            (FIELD_CC_OFFSET_INDEX_OFFSET, FieldType::I64) => {
                 core.offset_index_offset = r.i64()?;
                 core.flags |= FLAG_OFFSET_INDEX_OFFSET;
             }
-            (5, FieldType::I32) => {
+            (FIELD_CC_OFFSET_INDEX_LENGTH, FieldType::I32) => {
                 core.offset_index_length = r.i32()?;
                 core.flags |= FLAG_OFFSET_INDEX_LENGTH;
             }
-            (6, FieldType::I64) => {
+            (FIELD_CC_COLUMN_INDEX_OFFSET, FieldType::I64) => {
                 core.column_index_offset = r.i64()?;
                 core.flags |= FLAG_COLUMN_INDEX_OFFSET;
             }
-            (7, FieldType::I32) => {
+            (FIELD_CC_COLUMN_INDEX_LENGTH, FieldType::I32) => {
                 core.column_index_length = r.i32()?;
                 core.flags |= FLAG_COLUMN_INDEX_LENGTH;
             }
@@ -386,43 +381,39 @@ fn read_column_meta_data_fast(
     spec: LeafSpec,
     options: &MetadataOptions,
 ) -> Option<()> {
-    // Field 1: type (required i32).
-    if r.byte_opt()? != 0x15 || r.i32_opt()? != i32::from(spec.physical) {
+    if r.byte_opt()? != tag(FIELD_CM_TYPE, 0, FieldType::I32)
+        || r.i32_opt()? != i32::from(spec.physical)
+    {
         return None;
     }
-    // Field 2: encodings (required list<i32>).
-    if r.byte_opt()? != 0x19 {
+    if r.byte_opt()? != tag(FIELD_CM_ENCODINGS, FIELD_CM_TYPE, FieldType::List) {
         return None;
     }
     core.encodings = read_encodings_fast(r)?;
-    // Field 3: path_in_schema (optional list<binary>), followed by Field 4: codec (required i32).
     let mut b = r.byte_opt()?;
-    if b == 0x19 {
+    if b == tag(FIELD_CM_PATH_IN_SCHEMA, FIELD_CM_ENCODINGS, FieldType::List) {
         r.skip_binary_list().ok()?;
-        if r.byte_opt()? != 0x15 {
+        if r.byte_opt()? != tag(FIELD_CM_CODEC, FIELD_CM_PATH_IN_SCHEMA, FieldType::I32) {
             return None;
         }
-    } else if b != 0x25 {
+    } else if b != tag(FIELD_CM_CODEC, FIELD_CM_ENCODINGS, FieldType::I32) {
         return None;
     }
     core.compression = CompressionCodec::from_code(r.i32_opt()?)?;
-    // Field 5: num_values (required i64).
-    if r.byte_opt()? != 0x16 {
+    if r.byte_opt()? != tag(FIELD_CM_NUM_VALUES, FIELD_CM_CODEC, FieldType::I64) {
         return None;
     }
     core.num_values = r.i64_opt()?;
-    // Field 6: total_uncompressed_size (required i64).
-    if r.byte_opt()? != 0x16 {
+    if r.byte_opt()? != tag(FIELD_CM_UNCOMPRESSED, FIELD_CM_NUM_VALUES, FieldType::I64) {
         return None;
     }
     core.total_uncompressed_size = r.i64_opt()?;
-    // Field 7: total_compressed_size (required i64).
-    if r.byte_opt()? != 0x16 {
+    if r.byte_opt()? != tag(FIELD_CM_COMPRESSED, FIELD_CM_UNCOMPRESSED, FieldType::I64) {
         return None;
     }
     core.total_compressed_size = r.i64_opt()?;
-    // Field 9: data_page_offset (required i64; field 8 key_value_metadata absent).
-    if r.byte_opt()? != 0x26 {
+    // Field 8 (`key_value_metadata`) absent on the canonical fast path.
+    if r.byte_opt()? != tag(FIELD_CM_DATA_OFFSET, FIELD_CM_COMPRESSED, FieldType::I64) {
         return None;
     }
     core.data_page_offset = r.i64_opt()?;
@@ -431,57 +422,50 @@ fn read_column_meta_data_fast(
     if b == 0 {
         return Some(());
     }
-    let mut last = 9u8;
-    // Field 10: index_page_offset (i64).
-    if b == 0x16 {
+    let mut last = FIELD_CM_DATA_OFFSET as u8;
+    if b == short_tag(FIELD_CM_INDEX_OFFSET, last, FieldType::I64) {
         core.index_page_offset = r.i64_opt()?;
         core.flags |= FLAG_INDEX_PAGE_OFFSET;
-        last = 10;
+        last = FIELD_CM_INDEX_OFFSET as u8;
         b = r.byte_opt()?;
     }
-    // Field 11: dictionary_page_offset (i64).
-    if b == ((11 - last) << 4) | 6 {
+    if b == short_tag(FIELD_CM_DICT_OFFSET, last, FieldType::I64) {
         core.dictionary_page_offset = r.i64_opt()?;
         core.flags |= FLAG_DICT_PAGE_OFFSET;
-        last = 11;
+        last = FIELD_CM_DICT_OFFSET as u8;
         b = r.byte_opt()?;
     }
-    // Field 12: statistics (struct).
-    if b == ((12 - last) << 4) | 0x0c {
+    if b == short_tag(FIELD_CM_STATISTICS, last, FieldType::Struct) {
         if options.skip_statistics {
             skip_statistics_fast(r)?;
         } else {
             read_statistics_fast_into(r, pools, index, total_cols, spec.physical)?;
         }
-        last = 12;
+        last = FIELD_CM_STATISTICS as u8;
         b = r.byte_opt()?;
     }
-    // Field 13: encoding_stats (list<PageEncodingStats>).
-    if b == ((13 - last) << 4) | 9 {
+    if b == short_tag(FIELD_CM_ENCODING_STATS, last, FieldType::List) {
         if options.skip_encoding_stats {
             skip_encoding_stats_fast(r)?;
         } else {
             read_encoding_stats_into(r, core, pools, total_cols).ok()?;
         }
-        last = 13;
+        last = FIELD_CM_ENCODING_STATS as u8;
         b = r.byte_opt()?;
     }
-    // Field 14: bloom_filter_offset (i64).
-    if b == ((14 - last) << 4) | 6 {
+    if b == short_tag(FIELD_CM_BLOOM_FILTER_OFFSET, last, FieldType::I64) {
         core.bloom_filter_offset = r.i64_opt()?;
         core.flags |= FLAG_BLOOM_OFFSET;
-        last = 14;
+        last = FIELD_CM_BLOOM_FILTER_OFFSET as u8;
         b = r.byte_opt()?;
     }
-    // Field 15: bloom_filter_length (i32).
-    if b == ((15 - last) << 4) | 5 {
+    if b == short_tag(FIELD_CM_BLOOM_FILTER_LENGTH, last, FieldType::I32) {
         core.bloom_filter_length = r.i32_opt()?;
         core.flags |= FLAG_BLOOM_LENGTH;
-        last = 15;
+        last = FIELD_CM_BLOOM_FILTER_LENGTH as u8;
         b = r.byte_opt()?;
     }
-    // Field 16: size_statistics (struct).
-    if b == ((16 - last) << 4) | 0x0c {
+    if b == short_tag(FIELD_CM_SIZE_STATISTICS, last, FieldType::Struct) {
         if options.skip_size_statistics {
             skip_size_statistics_fast(r)?;
         } else {
@@ -508,60 +492,60 @@ fn read_column_meta_data(
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::I32) => {
+            (FIELD_CM_TYPE, FieldType::I32) => {
                 if r.i32()? != i32::from(physical) {
                     return Err(invalid("column chunk type differs from the schema"));
                 }
                 seen |= 1;
             }
-            (2, FieldType::List) => {
+            (FIELD_CM_ENCODINGS, FieldType::List) => {
                 core.encodings = read_encodings(r)?;
                 seen |= 2;
             }
-            (4, FieldType::I32) => {
+            (FIELD_CM_CODEC, FieldType::I32) => {
                 core.compression = compression(r.i32()?)?;
                 seen |= 4;
             }
-            (5, FieldType::I64) => {
+            (FIELD_CM_NUM_VALUES, FieldType::I64) => {
                 core.num_values = r.i64()?;
                 seen |= 8;
             }
-            (6, FieldType::I64) => {
+            (FIELD_CM_UNCOMPRESSED, FieldType::I64) => {
                 core.total_uncompressed_size = r.i64()?;
                 seen |= 16;
             }
-            (7, FieldType::I64) => {
+            (FIELD_CM_COMPRESSED, FieldType::I64) => {
                 core.total_compressed_size = r.i64()?;
                 seen |= 32;
             }
-            (9, FieldType::I64) => {
+            (FIELD_CM_DATA_OFFSET, FieldType::I64) => {
                 core.data_page_offset = r.i64()?;
                 seen |= 64;
             }
-            (10, FieldType::I64) => {
+            (FIELD_CM_INDEX_OFFSET, FieldType::I64) => {
                 core.index_page_offset = r.i64()?;
                 core.flags |= FLAG_INDEX_PAGE_OFFSET;
             }
-            (11, FieldType::I64) => {
+            (FIELD_CM_DICT_OFFSET, FieldType::I64) => {
                 core.dictionary_page_offset = r.i64()?;
                 core.flags |= FLAG_DICT_PAGE_OFFSET;
             }
-            (12, FieldType::Struct) if !options.skip_statistics => {
+            (FIELD_CM_STATISTICS, FieldType::Struct) if !options.skip_statistics => {
                 let stats = read_statistics(r, physical)?;
                 pools.set_statistics(index, total_cols, Some(stats));
             }
-            (13, FieldType::List) if !options.skip_encoding_stats => {
+            (FIELD_CM_ENCODING_STATS, FieldType::List) if !options.skip_encoding_stats => {
                 read_encoding_stats_into(r, core, pools, total_cols)?;
             }
-            (14, FieldType::I64) => {
+            (FIELD_CM_BLOOM_FILTER_OFFSET, FieldType::I64) => {
                 core.bloom_filter_offset = r.i64()?;
                 core.flags |= FLAG_BLOOM_OFFSET;
             }
-            (15, FieldType::I32) => {
+            (FIELD_CM_BLOOM_FILTER_LENGTH, FieldType::I32) => {
                 core.bloom_filter_length = r.i32()?;
                 core.flags |= FLAG_BLOOM_LENGTH;
             }
-            (16, FieldType::Struct) if !options.skip_size_statistics => {
+            (FIELD_CM_SIZE_STATISTICS, FieldType::Struct) if !options.skip_size_statistics => {
                 read_size_statistics_into(r, core, pools, index, total_cols, spec)?;
             }
             _ => r.skip(f.ty)?,
@@ -621,54 +605,45 @@ fn read_encodings(r: &mut Decoder<'_>) -> DecodeResult<EncodingMask> {
 pub(super) fn skip_statistics_canonical(r: &mut Decoder<'_>) -> Option<()> {
     let mut b = r.byte_opt()?;
     let mut last = 0u8;
-    // Field 1: max (deprecated binary).
-    if b == 0x18 {
+    if b == tag(FIELD_STAT_MAX, 0, FieldType::Binary) {
         r.binary_opt()?;
-        last = 1;
+        last = FIELD_STAT_MAX as u8;
         b = r.byte_opt()?;
     }
-    // Field 2: min (deprecated binary).
-    if b == ((2 - last) << 4) | 8 {
+    if b == short_tag(FIELD_STAT_MIN, last, FieldType::Binary) {
         r.binary_opt()?;
-        last = 2;
+        last = FIELD_STAT_MIN as u8;
         b = r.byte_opt()?;
     }
-    // Field 3: null_count (i64).
-    if b == ((3 - last) << 4) | 6 {
+    if b == short_tag(FIELD_STAT_NULL_COUNT, last, FieldType::I64) {
         r.skip_varint_opt()?;
-        last = 3;
+        last = FIELD_STAT_NULL_COUNT as u8;
         b = r.byte_opt()?;
     }
-    // Field 4: distinct_count (i64).
-    if b == ((4 - last) << 4) | 6 {
+    if b == short_tag(FIELD_STAT_DISTINCT_COUNT, last, FieldType::I64) {
         r.skip_varint_opt()?;
-        last = 4;
+        last = FIELD_STAT_DISTINCT_COUNT as u8;
         b = r.byte_opt()?;
     }
-    // Field 5: max_value (binary).
-    if b == ((5 - last) << 4) | 8 {
+    if b == short_tag(FIELD_STAT_MAX_VALUE, last, FieldType::Binary) {
         r.binary_opt()?;
-        last = 5;
+        last = FIELD_STAT_MAX_VALUE as u8;
         b = r.byte_opt()?;
     }
-    // Field 6: min_value (binary).
-    if b == ((6 - last) << 4) | 8 {
+    if b == short_tag(FIELD_STAT_MIN_VALUE, last, FieldType::Binary) {
         r.binary_opt()?;
-        last = 6;
+        last = FIELD_STAT_MIN_VALUE as u8;
         b = r.byte_opt()?;
     }
-    // Field 7: is_max_value_exact (bool).
-    if b >> 4 == 7 - last && matches!(b & 0x0f, 1 | 2) {
-        last = 7;
+    if b >> 4 == FIELD_STAT_IS_MAX_VALUE_EXACT as u8 - last && matches!(b & 0x0f, 1 | 2) {
+        last = FIELD_STAT_IS_MAX_VALUE_EXACT as u8;
         b = r.byte_opt()?;
     }
-    // Field 8: is_min_value_exact (bool).
-    if b >> 4 == 8 - last && matches!(b & 0x0f, 1 | 2) {
-        last = 8;
+    if b >> 4 == FIELD_STAT_IS_MIN_VALUE_EXACT as u8 - last && matches!(b & 0x0f, 1 | 2) {
+        last = FIELD_STAT_IS_MIN_VALUE_EXACT as u8;
         b = r.byte_opt()?;
     }
-    // Field 9: nan_count (i64).
-    if b == ((9 - last) << 4) | 6 {
+    if b == short_tag(FIELD_STAT_NAN_COUNT, last, FieldType::I64) {
         r.skip_varint_opt()?;
         b = r.byte_opt()?;
     }
@@ -717,15 +692,15 @@ pub(super) fn skip_encoding_stats_canonical(r: &mut Decoder<'_>) -> Option<()> {
             let _ = r.take(7);
             continue;
         }
-        if r.byte_opt()? != 0x15 {
+        if r.byte_opt()? != tag(FIELD_PES_PAGE_TYPE, 0, FieldType::I32) {
             return None;
         }
         r.skip_varint_opt()?;
-        if r.byte_opt()? != 0x15 {
+        if r.byte_opt()? != tag(FIELD_PES_ENCODING, FIELD_PES_PAGE_TYPE, FieldType::I32) {
             return None;
         }
         r.skip_varint_opt()?;
-        if r.byte_opt()? != 0x15 {
+        if r.byte_opt()? != tag(FIELD_PES_COUNT, FIELD_PES_ENCODING, FieldType::I32) {
             return None;
         }
         r.skip_varint_opt()?;
@@ -765,17 +740,17 @@ fn skip_encoding_stats_fast(r: &mut Decoder<'_>) -> Option<()> {
 pub(super) fn skip_size_statistics_canonical(r: &mut Decoder<'_>) -> Option<()> {
     let mut b = r.byte_opt()?;
     let mut last = 0u8;
-    if b == 0x16 {
+    if b == tag(FIELD_SS_UNENCODED_BYTES, 0, FieldType::I64) {
         r.skip_varint_opt()?;
-        last = 1;
+        last = FIELD_SS_UNENCODED_BYTES as u8;
         b = r.byte_opt()?;
     }
-    if b == ((2 - last) << 4) | 9 {
+    if b == short_tag(FIELD_SS_REP_HISTOGRAM, last, FieldType::List) {
         r.skip_varint_list_canonical(6)?;
-        last = 2;
+        last = FIELD_SS_REP_HISTOGRAM as u8;
         b = r.byte_opt()?;
     }
-    if b == ((3 - last) << 4) | 9 {
+    if b == short_tag(FIELD_SS_DEF_HISTOGRAM, last, FieldType::List) {
         r.skip_varint_list_canonical(6)?;
         b = r.byte_opt()?;
     }
@@ -805,16 +780,15 @@ fn read_page_encoding_stat_fast(r: &mut Decoder<'_>) -> Option<(i32, i32, i32)> 
             return Some((page, encoding, count));
         }
     }
-    // Field 1: i32 (0x15), field 2: i32 (0x15), field 3: i32 (0x15), Stop (0x00).
-    if r.byte_opt()? != 0x15 {
+    if r.byte_opt()? != tag(FIELD_PES_PAGE_TYPE, 0, FieldType::I32) {
         return None;
     }
     let page = r.i32_opt()?;
-    if r.byte_opt()? != 0x15 {
+    if r.byte_opt()? != tag(FIELD_PES_ENCODING, FIELD_PES_PAGE_TYPE, FieldType::I32) {
         return None;
     }
     let encoding = r.i32_opt()?;
-    if r.byte_opt()? != 0x15 {
+    if r.byte_opt()? != tag(FIELD_PES_COUNT, FIELD_PES_ENCODING, FieldType::I32) {
         return None;
     }
     let count = r.i32_opt()?;
@@ -837,15 +811,15 @@ fn read_page_encoding_stat_slow(r: &mut Decoder<'_>) -> DecodeResult<(i32, i32, 
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::I32) => {
+            (FIELD_PES_PAGE_TYPE, FieldType::I32) => {
                 page = r.i32()?;
                 seen |= 1;
             }
-            (2, FieldType::I32) => {
+            (FIELD_PES_ENCODING, FieldType::I32) => {
                 encoding_code = r.i32()?;
                 seen |= 2;
             }
-            (3, FieldType::I32) => {
+            (FIELD_PES_COUNT, FieldType::I32) => {
                 count = r.i32()?;
                 seen |= 4;
             }
@@ -1028,18 +1002,18 @@ fn read_size_statistics_fast_into(
 ) -> Option<()> {
     let mut b = r.byte_opt()?;
     let mut last = 0u8;
-    if b == 0x16 {
+    if b == tag(FIELD_SS_UNENCODED_BYTES, 0, FieldType::I64) {
         let v = r.i64_opt()?;
         pools.set_unencoded_bytes(core, index, total_cols, Some(v));
-        last = 1;
+        last = FIELD_SS_UNENCODED_BYTES as u8;
         b = r.byte_opt()?;
     }
-    if b == ((2 - last) << 4) | 9 {
+    if b == short_tag(FIELD_SS_REP_HISTOGRAM, last, FieldType::List) {
         read_or_skip_histogram_fast_into(r, core, pools, true, index, spec.max_rep)?;
-        last = 2;
+        last = FIELD_SS_REP_HISTOGRAM as u8;
         b = r.byte_opt()?;
     }
-    if b == ((3 - last) << 4) | 9 {
+    if b == short_tag(FIELD_SS_DEF_HISTOGRAM, last, FieldType::List) {
         read_or_skip_histogram_fast_into(r, core, pools, false, index, spec.max_def)?;
         b = r.byte_opt()?;
     }
@@ -1061,14 +1035,14 @@ fn read_size_statistics_into(
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::I64) => {
+            (FIELD_SS_UNENCODED_BYTES, FieldType::I64) => {
                 let v = r.i64()?;
                 pools.set_unencoded_bytes(core, index, total_cols, Some(v));
             }
-            (2, FieldType::List) => {
+            (FIELD_SS_REP_HISTOGRAM, FieldType::List) => {
                 read_or_skip_histogram_into(r, core, pools, true, index, spec.max_rep)?;
             }
-            (3, FieldType::List) => {
+            (FIELD_SS_DEF_HISTOGRAM, FieldType::List) => {
                 read_or_skip_histogram_into(r, core, pools, false, index, spec.max_def)?;
             }
             _ => r.skip(f.ty)?,
@@ -1155,56 +1129,47 @@ fn read_statistics_fast_into(
     let (mut max_exact, mut min_exact) = (None, None);
     let mut b = r.byte_opt()?;
     let mut last = 0u8;
-    // Field 1: max (deprecated binary).
-    if b == 0x18 {
+    if b == tag(FIELD_STAT_MAX, 0, FieldType::Binary) {
         max_old = Some(r.binary_opt()?);
-        last = 1;
+        last = FIELD_STAT_MAX as u8;
         b = r.byte_opt()?;
     }
-    // Field 2: min (deprecated binary).
-    if b == ((2 - last) << 4) | 8 {
+    if b == short_tag(FIELD_STAT_MIN, last, FieldType::Binary) {
         min_old = Some(r.binary_opt()?);
-        last = 2;
+        last = FIELD_STAT_MIN as u8;
         b = r.byte_opt()?;
     }
-    // Field 3: null_count (i64).
-    if b == ((3 - last) << 4) | 6 {
+    if b == short_tag(FIELD_STAT_NULL_COUNT, last, FieldType::I64) {
         null_count = Some(r.i64_opt()?);
-        last = 3;
+        last = FIELD_STAT_NULL_COUNT as u8;
         b = r.byte_opt()?;
     }
-    // Field 4: distinct_count (i64).
-    if b == ((4 - last) << 4) | 6 {
+    if b == short_tag(FIELD_STAT_DISTINCT_COUNT, last, FieldType::I64) {
         distinct_count = Some(r.i64_opt()?);
-        last = 4;
+        last = FIELD_STAT_DISTINCT_COUNT as u8;
         b = r.byte_opt()?;
     }
-    // Field 5: max_value (binary).
-    if b == ((5 - last) << 4) | 8 {
+    if b == short_tag(FIELD_STAT_MAX_VALUE, last, FieldType::Binary) {
         max_new = Some(r.binary_opt()?);
-        last = 5;
+        last = FIELD_STAT_MAX_VALUE as u8;
         b = r.byte_opt()?;
     }
-    // Field 6: min_value (binary).
-    if b == ((6 - last) << 4) | 8 {
+    if b == short_tag(FIELD_STAT_MIN_VALUE, last, FieldType::Binary) {
         min_new = Some(r.binary_opt()?);
-        last = 6;
+        last = FIELD_STAT_MIN_VALUE as u8;
         b = r.byte_opt()?;
     }
-    // Field 7: is_max_value_exact (bool).
-    if b >> 4 == 7 - last && matches!(b & 0x0f, 1 | 2) {
+    if b >> 4 == FIELD_STAT_IS_MAX_VALUE_EXACT as u8 - last && matches!(b & 0x0f, 1 | 2) {
         max_exact = Some(b & 0x0f == 1);
-        last = 7;
+        last = FIELD_STAT_IS_MAX_VALUE_EXACT as u8;
         b = r.byte_opt()?;
     }
-    // Field 8: is_min_value_exact (bool).
-    if b >> 4 == 8 - last && matches!(b & 0x0f, 1 | 2) {
+    if b >> 4 == FIELD_STAT_IS_MIN_VALUE_EXACT as u8 - last && matches!(b & 0x0f, 1 | 2) {
         min_exact = Some(b & 0x0f == 1);
-        last = 8;
+        last = FIELD_STAT_IS_MIN_VALUE_EXACT as u8;
         b = r.byte_opt()?;
     }
-    // Field 9: nan_count (i64).
-    if b == ((9 - last) << 4) | 6 {
+    if b == short_tag(FIELD_STAT_NAN_COUNT, last, FieldType::I64) {
         nan_count = Some(r.i64_opt()?);
         b = r.byte_opt()?;
     }
@@ -1247,15 +1212,19 @@ fn read_statistics(r: &mut Decoder<'_>, t: PhysicalType) -> DecodeResult<Statist
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
-            (1, FieldType::Binary) => max_old = Some(r.binary()?),
-            (2, FieldType::Binary) => min_old = Some(r.binary()?),
-            (3, FieldType::I64) => null_count = Some(r.i64()?),
-            (4, FieldType::I64) => distinct_count = Some(r.i64()?),
-            (5, FieldType::Binary) => max_new = Some(r.binary()?),
-            (6, FieldType::Binary) => min_new = Some(r.binary()?),
-            (7, FieldType::BooleanTrue | FieldType::BooleanFalse) => max_exact = Some(f.bool()?),
-            (8, FieldType::BooleanTrue | FieldType::BooleanFalse) => min_exact = Some(f.bool()?),
-            (9, FieldType::I64) => nan_count = Some(r.i64()?),
+            (FIELD_STAT_MAX, FieldType::Binary) => max_old = Some(r.binary()?),
+            (FIELD_STAT_MIN, FieldType::Binary) => min_old = Some(r.binary()?),
+            (FIELD_STAT_NULL_COUNT, FieldType::I64) => null_count = Some(r.i64()?),
+            (FIELD_STAT_DISTINCT_COUNT, FieldType::I64) => distinct_count = Some(r.i64()?),
+            (FIELD_STAT_MAX_VALUE, FieldType::Binary) => max_new = Some(r.binary()?),
+            (FIELD_STAT_MIN_VALUE, FieldType::Binary) => min_new = Some(r.binary()?),
+            (FIELD_STAT_IS_MAX_VALUE_EXACT, FieldType::BooleanTrue | FieldType::BooleanFalse) => {
+                max_exact = Some(f.bool()?);
+            }
+            (FIELD_STAT_IS_MIN_VALUE_EXACT, FieldType::BooleanTrue | FieldType::BooleanFalse) => {
+                min_exact = Some(f.bool()?);
+            }
+            (FIELD_STAT_NAN_COUNT, FieldType::I64) => nan_count = Some(r.i64()?),
             _ => r.skip(f.ty)?,
         }
     }

@@ -96,41 +96,8 @@ impl Default for ColumnChunkCore {
 
 impl ColumnChunkCore {
     #[inline]
-    fn opt_i64(&self, flag: u16, value: i64) -> Option<i64> {
-        (self.flags & flag != 0).then_some(value)
-    }
-
-    #[inline]
-    fn opt_i32(&self, flag: u16, value: i32) -> Option<i32> {
-        (self.flags & flag != 0).then_some(value)
-    }
-
-    #[inline]
-    pub(super) fn set_opt_i64(flags: &mut u16, flag: u16, slot: &mut i64, value: Option<i64>) {
-        match value {
-            Some(v) => {
-                *slot = v;
-                *flags |= flag;
-            }
-            None => {
-                *slot = 0;
-                *flags &= !flag;
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn set_opt_i32(flags: &mut u16, flag: u16, slot: &mut i32, value: Option<i32>) {
-        match value {
-            Some(v) => {
-                *slot = v;
-                *flags |= flag;
-            }
-            None => {
-                *slot = 0;
-                *flags &= !flag;
-            }
-        }
+    const fn has_flag(&self, flag: u16) -> bool {
+        self.flags & flag != 0
     }
 
     #[inline]
@@ -500,10 +467,10 @@ impl RowGroupPools {
 
     #[inline]
     fn encoding_stats_of(&self, core: &ColumnChunkCore) -> Option<&[PageEncodingStats]> {
-        if core.flags & FLAG_HAS_ENCODING_STATS == 0 {
+        if !core.has_flag(FLAG_HAS_ENCODING_STATS) {
             return None;
         }
-        let (start, len) = if core.flags & FLAG_LONG_ENCODING_STATS != 0 {
+        let (start, len) = if core.has_flag(FLAG_LONG_ENCODING_STATS) {
             self.encoding_stats_overflow[core.encoding_stats_start as usize]
         } else {
             (
@@ -545,6 +512,15 @@ impl RowGroupPools {
     }
 
     #[inline]
+    const fn hist_flag(is_rep: bool) -> u16 {
+        if is_rep {
+            FLAG_HAS_REP_HIST
+        } else {
+            FLAG_HAS_DEF_HIST
+        }
+    }
+
+    #[inline]
     pub(super) fn finish_histogram(
         &mut self,
         core: &mut ColumnChunkCore,
@@ -555,20 +531,12 @@ impl RowGroupPools {
     ) {
         let table = self.size_stats.get_or_insert_default();
         table.set_hist_range(is_rep, index, start, len);
-        core.flags |= if is_rep {
-            FLAG_HAS_REP_HIST
-        } else {
-            FLAG_HAS_DEF_HIST
-        };
+        core.flags |= Self::hist_flag(is_rep);
     }
 
     #[inline]
     pub(super) fn clear_histogram(core: &mut ColumnChunkCore, is_rep: bool) {
-        core.flags &= !if is_rep {
-            FLAG_HAS_REP_HIST
-        } else {
-            FLAG_HAS_DEF_HIST
-        };
+        core.flags &= !Self::hist_flag(is_rep);
     }
 
     #[inline]
@@ -583,14 +551,24 @@ impl RowGroupPools {
             Some(slice) => {
                 let table = self.size_stats.get_or_insert_default();
                 table.set_hist_slice(is_rep, index, slice);
-                core.flags |= if is_rep {
-                    FLAG_HAS_REP_HIST
-                } else {
-                    FLAG_HAS_DEF_HIST
-                };
+                core.flags |= Self::hist_flag(is_rep);
             }
             None => Self::clear_histogram(core, is_rep),
         }
+    }
+
+    #[inline]
+    fn histogram_of(&self, core: &ColumnChunkCore, is_rep: bool, index: usize) -> Option<&[i64]> {
+        if !core.has_flag(Self::hist_flag(is_rep)) {
+            return None;
+        }
+        let table = self.size_stats.as_deref()?;
+        let ranges = if is_rep {
+            &table.rep_ranges
+        } else {
+            &table.def_ranges
+        };
+        Some(table.resolve(ranges[index]))
     }
 
     #[inline]
@@ -622,7 +600,7 @@ impl RowGroupPools {
 
     #[inline]
     fn file_path_of(&self, core: &ColumnChunkCore, index: usize) -> Option<&str> {
-        if core.flags & FLAG_HAS_FILE_PATH == 0 {
+        if !core.has_flag(FLAG_HAS_FILE_PATH) {
             return None;
         }
         let pos = self.file_paths.partition_point(|&(c, _)| c < index);
@@ -807,54 +785,14 @@ impl RowGroupMetaData {
             encodings: chunk.encodings,
             ..ColumnChunkCore::default()
         };
-        ColumnChunkCore::set_opt_i64(
-            &mut core.flags,
-            FLAG_INDEX_PAGE_OFFSET,
-            &mut core.index_page_offset,
-            chunk.index_page_offset,
-        );
-        ColumnChunkCore::set_opt_i64(
-            &mut core.flags,
-            FLAG_DICT_PAGE_OFFSET,
-            &mut core.dictionary_page_offset,
-            chunk.dictionary_page_offset,
-        );
-        ColumnChunkCore::set_opt_i64(
-            &mut core.flags,
-            FLAG_BLOOM_OFFSET,
-            &mut core.bloom_filter_offset,
-            chunk.bloom_filter_offset,
-        );
-        ColumnChunkCore::set_opt_i32(
-            &mut core.flags,
-            FLAG_BLOOM_LENGTH,
-            &mut core.bloom_filter_length,
-            chunk.bloom_filter_length,
-        );
-        ColumnChunkCore::set_opt_i64(
-            &mut core.flags,
-            FLAG_OFFSET_INDEX_OFFSET,
-            &mut core.offset_index_offset,
-            chunk.offset_index_offset,
-        );
-        ColumnChunkCore::set_opt_i32(
-            &mut core.flags,
-            FLAG_OFFSET_INDEX_LENGTH,
-            &mut core.offset_index_length,
-            chunk.offset_index_length,
-        );
-        ColumnChunkCore::set_opt_i64(
-            &mut core.flags,
-            FLAG_COLUMN_INDEX_OFFSET,
-            &mut core.column_index_offset,
-            chunk.column_index_offset,
-        );
-        ColumnChunkCore::set_opt_i32(
-            &mut core.flags,
-            FLAG_COLUMN_INDEX_LENGTH,
-            &mut core.column_index_length,
-            chunk.column_index_length,
-        );
+        core.set_index_page_offset(chunk.index_page_offset);
+        core.set_dictionary_page_offset(chunk.dictionary_page_offset);
+        core.set_bloom_filter_offset(chunk.bloom_filter_offset);
+        core.set_bloom_filter_length(chunk.bloom_filter_length);
+        core.set_offset_index_offset(chunk.offset_index_offset);
+        core.set_offset_index_length(chunk.offset_index_length);
+        core.set_column_index_offset(chunk.column_index_offset);
+        core.set_column_index_length(chunk.column_index_length);
         if let Some(path) = chunk.file_path {
             self.pools.set_file_path(&mut core, index, Some(path));
         }
@@ -1101,66 +1039,10 @@ impl<'a> ColumnChunkRef<'a> {
         self.pools.file_path_of(self.core, self.index)
     }
 
-    /// Deprecated; writers set 0. Field 2 of `ColumnChunk`.
-    #[inline]
-    pub fn file_offset(&self) -> i64 {
-        self.core.file_offset
-    }
-
-    /// The compression codec of the pages.
-    #[inline]
-    pub fn compression(&self) -> CompressionCodec {
-        self.core.compression
-    }
-
-    /// The bitmask of encodings of the pages, levels included.
-    #[inline]
-    pub fn encodings_mask(&self) -> EncodingMask {
-        self.core.encodings
-    }
-
     /// The encodings of the pages, in the order of their codes.
     #[inline]
     pub fn encodings(&self) -> impl Iterator<Item = Encoding> + use<> {
         self.core.encodings.encodings()
-    }
-
-    /// The number of values, nulls included.
-    #[inline]
-    pub fn num_values(&self) -> i64 {
-        self.core.num_values
-    }
-
-    /// The size of the pages, headers included, before compression.
-    #[inline]
-    pub fn total_uncompressed_size(&self) -> i64 {
-        self.core.total_uncompressed_size
-    }
-
-    /// The size of the pages, headers included, as written.
-    #[inline]
-    pub fn total_compressed_size(&self) -> i64 {
-        self.core.total_compressed_size
-    }
-
-    /// The offset of the first data page.
-    #[inline]
-    pub fn data_page_offset(&self) -> i64 {
-        self.core.data_page_offset
-    }
-
-    /// The offset of the index page, if any.
-    #[inline]
-    pub fn index_page_offset(&self) -> Option<i64> {
-        self.core
-            .opt_i64(FLAG_INDEX_PAGE_OFFSET, self.core.index_page_offset)
-    }
-
-    /// The offset of the dictionary page, if any.
-    #[inline]
-    pub fn dictionary_page_offset(&self) -> Option<i64> {
-        self.core
-            .opt_i64(FLAG_DICT_PAGE_OFFSET, self.core.dictionary_page_offset)
     }
 
     /// The offset of the first page: the dictionary page if there is one,
@@ -1184,25 +1066,11 @@ impl<'a> ColumnChunkRef<'a> {
         self.pools.encoding_stats_of(self.core)
     }
 
-    /// The file offset of the bloom filter.
-    #[inline]
-    pub fn bloom_filter_offset(&self) -> Option<i64> {
-        self.core
-            .opt_i64(FLAG_BLOOM_OFFSET, self.core.bloom_filter_offset)
-    }
-
-    /// The length of the bloom filter, header included.
-    #[inline]
-    pub fn bloom_filter_length(&self) -> Option<i32> {
-        self.core
-            .opt_i32(FLAG_BLOOM_LENGTH, self.core.bloom_filter_length)
-    }
-
     /// The total length of the `BYTE_ARRAY` values, without their length
     /// prefixes (`SizeStatistics`).
     #[inline]
     pub fn unencoded_byte_array_data_bytes(&self) -> Option<i64> {
-        if self.core.flags & FLAG_HAS_UNENCODED_BYTES == 0 {
+        if !self.core.has_flag(FLAG_HAS_UNENCODED_BYTES) {
             return None;
         }
         let t = self.pools.size_stats.as_deref()?;
@@ -1212,49 +1080,13 @@ impl<'a> ColumnChunkRef<'a> {
     /// The repetition level histogram (`SizeStatistics`).
     #[inline]
     pub fn repetition_level_histogram(&self) -> Option<&'a [i64]> {
-        if self.core.flags & FLAG_HAS_REP_HIST == 0 {
-            return None;
-        }
-        let table = self.pools.size_stats.as_deref()?;
-        Some(table.resolve(table.rep_ranges[self.index]))
+        self.pools.histogram_of(self.core, true, self.index)
     }
 
     /// The definition level histogram (`SizeStatistics`).
     #[inline]
     pub fn definition_level_histogram(&self) -> Option<&'a [i64]> {
-        if self.core.flags & FLAG_HAS_DEF_HIST == 0 {
-            return None;
-        }
-        let table = self.pools.size_stats.as_deref()?;
-        Some(table.resolve(table.def_ranges[self.index]))
-    }
-
-    /// The file offset of the offset index.
-    #[inline]
-    pub fn offset_index_offset(&self) -> Option<i64> {
-        self.core
-            .opt_i64(FLAG_OFFSET_INDEX_OFFSET, self.core.offset_index_offset)
-    }
-
-    /// The length of the offset index.
-    #[inline]
-    pub fn offset_index_length(&self) -> Option<i32> {
-        self.core
-            .opt_i32(FLAG_OFFSET_INDEX_LENGTH, self.core.offset_index_length)
-    }
-
-    /// The file offset of the column index.
-    #[inline]
-    pub fn column_index_offset(&self) -> Option<i64> {
-        self.core
-            .opt_i64(FLAG_COLUMN_INDEX_OFFSET, self.core.column_index_offset)
-    }
-
-    /// The length of the column index.
-    #[inline]
-    pub fn column_index_length(&self) -> Option<i32> {
-        self.core
-            .opt_i32(FLAG_COLUMN_INDEX_LENGTH, self.core.column_index_length)
+        self.pools.histogram_of(self.core, false, self.index)
     }
 
     /// Copies this view into a standalone owned [`ColumnChunkMetaData`].
@@ -1365,70 +1197,6 @@ impl ColumnChunkMut<'_> {
         self.pools.set_file_path(self.core, self.index, path);
     }
 
-    /// Sets `file_offset`.
-    #[inline]
-    pub fn set_file_offset(&mut self, offset: i64) {
-        self.core.file_offset = offset;
-    }
-
-    /// Sets `compression`.
-    #[inline]
-    pub fn set_compression(&mut self, codec: CompressionCodec) {
-        self.core.compression = codec;
-    }
-
-    /// Sets the `encodings` bitmask.
-    #[inline]
-    pub fn set_encodings(&mut self, mask: EncodingMask) {
-        self.core.encodings = mask;
-    }
-
-    /// Sets `num_values`.
-    #[inline]
-    pub fn set_num_values(&mut self, n: i64) {
-        self.core.num_values = n;
-    }
-
-    /// Sets `total_uncompressed_size`.
-    #[inline]
-    pub fn set_total_uncompressed_size(&mut self, size: i64) {
-        self.core.total_uncompressed_size = size;
-    }
-
-    /// Sets `total_compressed_size`.
-    #[inline]
-    pub fn set_total_compressed_size(&mut self, size: i64) {
-        self.core.total_compressed_size = size;
-    }
-
-    /// Sets `data_page_offset`.
-    #[inline]
-    pub fn set_data_page_offset(&mut self, offset: i64) {
-        self.core.data_page_offset = offset;
-    }
-
-    /// Sets `index_page_offset`.
-    #[inline]
-    pub fn set_index_page_offset(&mut self, offset: Option<i64>) {
-        ColumnChunkCore::set_opt_i64(
-            &mut self.core.flags,
-            FLAG_INDEX_PAGE_OFFSET,
-            &mut self.core.index_page_offset,
-            offset,
-        );
-    }
-
-    /// Sets `dictionary_page_offset`.
-    #[inline]
-    pub fn set_dictionary_page_offset(&mut self, offset: Option<i64>) {
-        ColumnChunkCore::set_opt_i64(
-            &mut self.core.flags,
-            FLAG_DICT_PAGE_OFFSET,
-            &mut self.core.dictionary_page_offset,
-            offset,
-        );
-    }
-
     /// Sets `statistics`.
     #[inline]
     pub fn set_statistics(&mut self, stats: Option<Statistics>) {
@@ -1440,28 +1208,6 @@ impl ColumnChunkMut<'_> {
     #[inline]
     pub fn set_encoding_stats(&mut self, stats: Option<&[PageEncodingStats]>) {
         self.pools.set_encoding_stats(self.core, stats);
-    }
-
-    /// Sets `bloom_filter_offset`.
-    #[inline]
-    pub fn set_bloom_filter_offset(&mut self, offset: Option<i64>) {
-        ColumnChunkCore::set_opt_i64(
-            &mut self.core.flags,
-            FLAG_BLOOM_OFFSET,
-            &mut self.core.bloom_filter_offset,
-            offset,
-        );
-    }
-
-    /// Sets `bloom_filter_length`.
-    #[inline]
-    pub fn set_bloom_filter_length(&mut self, length: Option<i32>) {
-        ColumnChunkCore::set_opt_i32(
-            &mut self.core.flags,
-            FLAG_BLOOM_LENGTH,
-            &mut self.core.bloom_filter_length,
-            length,
-        );
     }
 
     /// Sets `unencoded_byte_array_data_bytes`.
@@ -1482,50 +1228,113 @@ impl ColumnChunkMut<'_> {
     pub fn set_definition_level_histogram(&mut self, hist: Option<&[i64]>) {
         self.pools.set_histogram(self.core, false, self.index, hist);
     }
+}
 
-    /// Sets `offset_index_offset`.
-    #[inline]
-    pub fn set_offset_index_offset(&mut self, offset: Option<i64>) {
-        ColumnChunkCore::set_opt_i64(
-            &mut self.core.flags,
-            FLAG_OFFSET_INDEX_OFFSET,
-            &mut self.core.offset_index_offset,
-            offset,
-        );
-    }
+macro_rules! required_scalar_fields {
+    ($($(#[$doc:meta])* $getter:ident, $setter:ident => $field:ident : $ty:ty;)+) => {
+        impl ColumnChunkRef<'_> {
+            $(
+                $(#[$doc])*
+                #[inline]
+                pub fn $getter(&self) -> $ty {
+                    self.core.$field
+                }
+            )+
+        }
 
-    /// Sets `offset_index_length`.
-    #[inline]
-    pub fn set_offset_index_length(&mut self, length: Option<i32>) {
-        ColumnChunkCore::set_opt_i32(
-            &mut self.core.flags,
-            FLAG_OFFSET_INDEX_LENGTH,
-            &mut self.core.offset_index_length,
-            length,
-        );
-    }
+        impl ColumnChunkMut<'_> {
+            $(
+                #[doc = concat!("Sets `", stringify!($field), "`.")]
+                #[inline]
+                pub fn $setter(&mut self, value: $ty) {
+                    self.core.$field = value;
+                }
+            )+
+        }
+    };
+}
 
-    /// Sets `column_index_offset`.
-    #[inline]
-    pub fn set_column_index_offset(&mut self, offset: Option<i64>) {
-        ColumnChunkCore::set_opt_i64(
-            &mut self.core.flags,
-            FLAG_COLUMN_INDEX_OFFSET,
-            &mut self.core.column_index_offset,
-            offset,
-        );
-    }
+macro_rules! opt_scalar_fields {
+    ($($(#[$doc:meta])* $field:ident, $setter:ident : $ty:ty => $flag:ident;)+) => {
+        impl ColumnChunkCore {
+            $(
+                #[inline]
+                fn $field(&self) -> Option<$ty> {
+                    self.has_flag($flag).then_some(self.$field)
+                }
 
-    /// Sets `column_index_length`.
-    #[inline]
-    pub fn set_column_index_length(&mut self, length: Option<i32>) {
-        ColumnChunkCore::set_opt_i32(
-            &mut self.core.flags,
-            FLAG_COLUMN_INDEX_LENGTH,
-            &mut self.core.column_index_length,
-            length,
-        );
-    }
+                #[inline]
+                fn $setter(&mut self, value: Option<$ty>) {
+                    match value {
+                        Some(v) => {
+                            self.$field = v;
+                            self.flags |= $flag;
+                        }
+                        None => {
+                            self.$field = 0;
+                            self.flags &= !$flag;
+                        }
+                    }
+                }
+            )+
+        }
+
+        impl ColumnChunkRef<'_> {
+            $(
+                $(#[$doc])*
+                #[inline]
+                pub fn $field(&self) -> Option<$ty> {
+                    self.core.$field()
+                }
+            )+
+        }
+
+        impl ColumnChunkMut<'_> {
+            $(
+                #[doc = concat!("Sets `", stringify!($field), "`.")]
+                #[inline]
+                pub fn $setter(&mut self, value: Option<$ty>) {
+                    self.core.$setter(value);
+                }
+            )+
+        }
+    };
+}
+
+required_scalar_fields! {
+    /// Deprecated; writers set 0. Field 2 of `ColumnChunk`.
+    file_offset, set_file_offset => file_offset: i64;
+    /// The compression codec of the pages.
+    compression, set_compression => compression: CompressionCodec;
+    /// The bitmask of encodings of the pages, levels included.
+    encodings_mask, set_encodings => encodings: EncodingMask;
+    /// The number of values, nulls included.
+    num_values, set_num_values => num_values: i64;
+    /// The size of the pages, headers included, before compression.
+    total_uncompressed_size, set_total_uncompressed_size => total_uncompressed_size: i64;
+    /// The size of the pages, headers included, as written.
+    total_compressed_size, set_total_compressed_size => total_compressed_size: i64;
+    /// The offset of the first data page.
+    data_page_offset, set_data_page_offset => data_page_offset: i64;
+}
+
+opt_scalar_fields! {
+    /// The offset of the index page, if any.
+    index_page_offset, set_index_page_offset: i64 => FLAG_INDEX_PAGE_OFFSET;
+    /// The offset of the dictionary page, if any.
+    dictionary_page_offset, set_dictionary_page_offset: i64 => FLAG_DICT_PAGE_OFFSET;
+    /// The file offset of the bloom filter.
+    bloom_filter_offset, set_bloom_filter_offset: i64 => FLAG_BLOOM_OFFSET;
+    /// The length of the bloom filter, header included.
+    bloom_filter_length, set_bloom_filter_length: i32 => FLAG_BLOOM_LENGTH;
+    /// The file offset of the offset index.
+    offset_index_offset, set_offset_index_offset: i64 => FLAG_OFFSET_INDEX_OFFSET;
+    /// The length of the offset index.
+    offset_index_length, set_offset_index_length: i32 => FLAG_OFFSET_INDEX_LENGTH;
+    /// The file offset of the column index.
+    column_index_offset, set_column_index_offset: i64 => FLAG_COLUMN_INDEX_OFFSET;
+    /// The length of the column index.
+    column_index_length, set_column_index_length: i32 => FLAG_COLUMN_INDEX_LENGTH;
 }
 
 impl fmt::Debug for ColumnChunkMut<'_> {

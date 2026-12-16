@@ -8,11 +8,10 @@ use par1_ir::column::IrBuf;
 
 use super::buffer_table::{BufferOrigin, Retention, ViewBufferTable, too_many_view_buffers};
 use super::views::Views;
-use crate::compact::{AllValidSlots, ViewBufPlan, rewrite_view_buffers};
+use crate::col_ops::retention::ViewRetentionPolicy;
+use crate::col_ops::views::{AllValidSlots, ViewBufPlan, rewrite_view_buffers};
 use crate::page::{PagePool, pooled_bytes};
-use crate::value::extent::{
-    MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET, ViewRetentionPolicy, checked_view_offset,
-};
+use crate::value::extent::{MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET, checked_view_offset};
 
 /// An empty buffer with room for `need` bytes, to copy surviving values
 /// into: from `pool` if a buffer there keeps at most `max_cap` bytes, so a

@@ -83,7 +83,7 @@ fn make_utf8_col(values: &[String]) -> IrColumn {
 #[test]
 fn next_batch_into_reuses_flat_buffers_across_batches_and_row_groups() -> Result<()> {
     use par1::format::types::Encoding;
-    use par1::ir::bitmap::BitBufferBuilder;
+    use par1::ir::bitmap::BitBuilder;
     use par1::ir::{IrData, Validity};
     use par1::writer::{ColumnOptions, WriteOptions};
 
@@ -95,11 +95,11 @@ fn next_batch_into_reuses_flat_buffers_across_batches_and_row_groups() -> Result
     let rows = 4096usize;
     let ids: Vec<i64> = (0..rows as i64).collect();
     let labels: Vec<String> = (0..rows).map(|i| format!("row_payload_{i:06}")).collect();
-    let mut vb = BitBufferBuilder::new(rows);
+    let mut vb = BitBuilder::new(rows);
     for i in 0..rows {
         vb.append(i % 5 != 0);
     }
-    let validity = Validity::from_bitmap(vb.finish_bitmap());
+    let validity = Validity::from_bit_buf(vb.finish_bit_buf());
     let batch = IrBatch::try_new(
         Arc::clone(&schema),
         vec![
@@ -206,7 +206,7 @@ fn next_batch_into_reuses_flat_buffers_across_batches_and_row_groups() -> Result
 #[test]
 fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Result<()> {
     use par1::ir::IrData;
-    use par1::ir::bitmap::BitBufferBuilder;
+    use par1::ir::bitmap::BitBuilder;
     use par1::reader::{FilterOrder, OpenOptions, SchemaOptions};
     use par1::writer::WriteOptions;
 
@@ -254,11 +254,11 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
 
     let col_hook = Arc::new(|col: &IrColumn, _ty: &IrType| {
         let vals = col.as_scalar_slice::<i64>().expect("expected Int64");
-        let mut out = BitBufferBuilder::new(vals.len());
+        let mut out = BitBuilder::new(vals.len());
         for &v in vals {
             out.append(v % 3 == 0);
         }
-        Ok(out.finish_bitmap())
+        Ok(out.finish_bit_buf())
     });
     let batch_hook = Arc::new(|batch: &IrBatch| {
         let a_col = batch.column(0).unwrap();
@@ -266,11 +266,11 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
         let IrData::Utf8(s) = batch.column(1).unwrap().data() else {
             panic!("expected Utf8");
         };
-        let mut out = BitBufferBuilder::new(batch.num_rows());
+        let mut out = BitBuilder::new(batch.num_rows());
         for (i, &val) in a.iter().enumerate() {
             out.append(val % 2 == 0 && s.value(i).ends_with('4'));
         }
-        Ok(out.finish_bitmap())
+        Ok(out.finish_bit_buf())
     });
 
     let options = ReadOptions::new()

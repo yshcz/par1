@@ -2,7 +2,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::PhysicalType;
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::column::IrBuf;
 use par1_ir::schema::{IrType as T, TimeUnit};
 use par1_ir::{BinaryViews, IrColumn, RawBuf, Utf8Views, Validity};
@@ -19,8 +19,8 @@ pub(super) fn stat_column(
     physical: PhysicalType,
 ) -> Result<IrColumn> {
     let len = values.len();
-    let mut valid = BitBufferBuilder::new(len);
-    let finish_validity = |valid: BitBufferBuilder| Validity::from_bitmap(valid.finish_bitmap());
+    let mut valid = BitBuilder::new(len);
+    let finish_validity = |valid: BitBuilder| Validity::from_bit_buf(valid.finish_bit_buf());
     macro_rules! lanes {
         ($get:expr) => {{
             let out: Vec<_> = values
@@ -42,7 +42,7 @@ pub(super) fn stat_column(
     }
     match target {
         T::Boolean => {
-            let mut bits = BitBufferBuilder::new(len);
+            let mut bits = BitBuilder::new(len);
             for v in values {
                 let v = v.and_then(StatValueRef::as_bool);
                 valid.append(v.is_some());
@@ -130,7 +130,7 @@ pub(super) fn stat_column(
 unsafe fn offset_bytes<'a, O: par1_ir::Offset + par1_ir::column::Scalar + TryFrom<usize>>(
     is_utf8: bool,
     values: impl ExactSizeIterator<Item = Option<&'a [u8]>>,
-    mut valid: BitBufferBuilder,
+    mut valid: BitBuilder,
 ) -> Result<IrColumn> {
     let len = values.len();
     let mut ends = Vec::with_capacity(len + 1);
@@ -143,17 +143,17 @@ unsafe fn offset_bytes<'a, O: par1_ir::Offset + par1_ir::column::Scalar + TryFro
         ends.push(O::try_from(end).map_err(|_| size_error())?);
         bytes.extend_from_slice(b);
     }
-    let validity = Validity::from_bitmap(valid.finish_bitmap());
+    let validity = Validity::from_bit_buf(valid.finish_bit_buf());
     let raw = RawBuf::from_vec(bytes);
     // SAFETY: `ends` starts at zero, appends monotonically non-decreasing byte
     // totals matching `raw.len()`, and `is_utf8` slices passed `from_utf8`.
-    unsafe { crate::gather::build_bytes_column(is_utf8, ends, raw, len, validity) }
+    unsafe { crate::col_ops::gather::build_bytes_column(is_utf8, ends, raw, len, validity) }
 }
 
 unsafe fn view_bytes<'a>(
     is_utf8: bool,
     values: impl ExactSizeIterator<Item = Option<&'a [u8]>>,
-    mut valid: BitBufferBuilder,
+    mut valid: BitBuilder,
 ) -> Result<IrColumn> {
     let len = values.len();
     let mut views = Vec::with_capacity(len);
@@ -177,7 +177,7 @@ unsafe fn view_bytes<'a>(
     if !bytes.is_empty() {
         buffers.push(RawBuf::from_vec(bytes));
     }
-    let validity = Validity::from_bitmap(valid.finish_bitmap());
+    let validity = Validity::from_bit_buf(valid.finish_bit_buf());
     let views = IrBuf::from_vec(views);
     let buffers = buffers.into_boxed_slice();
     if is_utf8 {

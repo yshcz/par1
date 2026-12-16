@@ -82,7 +82,7 @@ mod sealed {
 }
 
 /// The bit pattern of a 4-, 8- or 16-byte value: `u32`, `u64` or `u128`.
-pub trait Bits: Copy + Eq + Send + std::fmt::Debug + sealed::BitsSealed {
+pub trait Bits: par1_ir::Pod + Eq + std::fmt::Debug + sealed::BitsSealed {
     /// Bytes per value.
     const WIDTH: usize;
 

@@ -1,31 +1,10 @@
-//! Column value-type classification (float and decimal columns) and re-export
-//! of [`par1_format::F16`].
+//! Column value-type classification (float and decimal columns) re-exported
+//! from [`crate::stat_bounds`].
 
 #[cfg(test)]
 use par1_format::F16;
-use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{ConvertedType, LogicalType, PhysicalType};
 
-/// Whether `descr` is a floating-point Parquet column (`FLOAT`, `DOUBLE`, or
-/// `FIXED_LEN_BYTE_ARRAY(2)` annotated with `FLOAT16`).
-#[inline]
-pub(crate) fn is_float_column(descr: &ColumnDescriptor) -> bool {
-    match descr.physical_type() {
-        PhysicalType::FLOAT | PhysicalType::DOUBLE => true,
-        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-            matches!(descr.logical_type(), Some(LogicalType::Float16))
-                && descr.type_length() == Some(2)
-        }
-        _ => false,
-    }
-}
-
-/// Whether `descr` is a `DECIMAL` column (by `LogicalType` or `ConvertedType`).
-#[inline]
-pub(crate) fn is_decimal_column(descr: &ColumnDescriptor) -> bool {
-    matches!(descr.logical_type(), Some(LogicalType::Decimal(_)))
-        || descr.converted_type() == Some(ConvertedType::DECIMAL)
-}
+pub(crate) use crate::stat_bounds::{is_decimal_column, is_float_column};
 
 #[cfg(test)]
 mod tests {

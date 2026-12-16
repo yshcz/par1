@@ -45,6 +45,7 @@ use std::fmt;
 use super::row_group::{
     skip_encoding_stats_canonical, skip_size_statistics_canonical, skip_statistics_canonical,
 };
+use crate::metadata::fields::*;
 use crate::thrift::{Decoder, ElementType, FieldType, MAX_SKIP_DEPTH, ThriftError, ThriftResult};
 
 /// Longest `ColumnChunk` (in bytes) eligible for whole-chunk template
@@ -555,98 +556,95 @@ fn skip_and_record(r: &mut Decoder<'_>, depth: u8) -> ThriftResult<Option<Templa
 fn try_skip_column_chunk_straight(r: &mut Decoder<'_>) -> Option<()> {
     let mut b = r.byte_opt()?;
     let mut last = 0u8;
-    // Field 1: optional file_path (binary).
-    if b == 0x18 {
+    if b == tag(FIELD_CC_FILE_PATH, 0, FieldType::Binary) {
         r.binary_opt()?;
-        last = 1;
+        last = FIELD_CC_FILE_PATH as u8;
         b = r.byte_opt()?;
     }
-    // Field 2: optional file_offset (i64, deprecated-optional in the spec).
-    if b == ((2 - last) << 4) | 6 {
+    if b == short_tag(FIELD_CC_FILE_OFFSET, last, FieldType::I64) {
         r.skip_varint_opt()?;
-        last = 2;
+        last = FIELD_CC_FILE_OFFSET as u8;
         b = r.byte_opt()?;
     }
-    // Field 3: meta_data (struct).
-    if b != ((3 - last) << 4) | 0x0c {
+    if b != short_tag(FIELD_CC_META_DATA, last, FieldType::Struct) {
         return None;
     }
 
     // ColumnMetaData required prefix: fields 1, 2, [3], 4, 5, 6, 7, 9.
-    if r.byte_opt()? != 0x15 {
+    if r.byte_opt()? != tag(FIELD_CM_TYPE, 0, FieldType::I32) {
         return None;
     }
-    r.skip_varint_opt()?; // 1: type
-    if r.byte_opt()? != 0x19 {
+    r.skip_varint_opt()?;
+    if r.byte_opt()? != tag(FIELD_CM_ENCODINGS, FIELD_CM_TYPE, FieldType::List) {
         return None;
     }
-    r.skip_varint_list_canonical(5)?; // 2: encodings (list<i32>)
+    r.skip_varint_list_canonical(5)?;
 
     b = r.byte_opt()?;
-    if b == 0x19 {
-        r.skip_binary_list_canonical()?; // 3: path_in_schema
-        if r.byte_opt()? != 0x15 {
+    if b == tag(FIELD_CM_PATH_IN_SCHEMA, FIELD_CM_ENCODINGS, FieldType::List) {
+        r.skip_binary_list_canonical()?;
+        if r.byte_opt()? != tag(FIELD_CM_CODEC, FIELD_CM_PATH_IN_SCHEMA, FieldType::I32) {
             return None;
         }
-    } else if b != 0x25 {
+    } else if b != tag(FIELD_CM_CODEC, FIELD_CM_ENCODINGS, FieldType::I32) {
         return None;
     }
-    r.skip_varint_opt()?; // 4: codec
+    r.skip_varint_opt()?;
 
-    if r.byte_opt()? != 0x16 {
+    if r.byte_opt()? != tag(FIELD_CM_NUM_VALUES, FIELD_CM_CODEC, FieldType::I64) {
         return None;
     }
-    r.skip_varint_opt()?; // 5: num_values
-    if r.byte_opt()? != 0x16 {
+    r.skip_varint_opt()?;
+    if r.byte_opt()? != tag(FIELD_CM_UNCOMPRESSED, FIELD_CM_NUM_VALUES, FieldType::I64) {
         return None;
     }
-    r.skip_varint_opt()?; // 6: total_uncompressed_size
-    if r.byte_opt()? != 0x16 {
+    r.skip_varint_opt()?;
+    if r.byte_opt()? != tag(FIELD_CM_COMPRESSED, FIELD_CM_UNCOMPRESSED, FieldType::I64) {
         return None;
     }
-    r.skip_varint_opt()?; // 7: total_compressed_size
-    if r.byte_opt()? != 0x26 {
+    r.skip_varint_opt()?;
+    if r.byte_opt()? != tag(FIELD_CM_DATA_OFFSET, FIELD_CM_COMPRESSED, FieldType::I64) {
         return None;
     }
-    r.skip_varint_opt()?; // 9: data_page_offset (field 8 absent)
+    r.skip_varint_opt()?;
 
     // Linear ascending cascade for optional ColumnMetaData fields 10..=16
     // avoids an indirect jump table on every optional field.
     b = r.byte_opt()?;
     if b != 0 {
-        let mut ml = 9u8;
-        if b == 0x16 {
-            r.skip_varint_opt()?; // 10: index_page_offset
-            ml = 10;
+        let mut ml = FIELD_CM_DATA_OFFSET as u8;
+        if b == short_tag(FIELD_CM_INDEX_OFFSET, ml, FieldType::I64) {
+            r.skip_varint_opt()?;
+            ml = FIELD_CM_INDEX_OFFSET as u8;
             b = r.byte_opt()?;
         }
-        if b == ((11 - ml) << 4) | 6 {
-            r.skip_varint_opt()?; // 11: dictionary_page_offset
-            ml = 11;
+        if b == short_tag(FIELD_CM_DICT_OFFSET, ml, FieldType::I64) {
+            r.skip_varint_opt()?;
+            ml = FIELD_CM_DICT_OFFSET as u8;
             b = r.byte_opt()?;
         }
-        if b == ((12 - ml) << 4) | 0x0c {
-            skip_statistics_canonical(r)?; // 12: statistics
-            ml = 12;
+        if b == short_tag(FIELD_CM_STATISTICS, ml, FieldType::Struct) {
+            skip_statistics_canonical(r)?;
+            ml = FIELD_CM_STATISTICS as u8;
             b = r.byte_opt()?;
         }
-        if b == ((13 - ml) << 4) | 9 {
-            skip_encoding_stats_canonical(r)?; // 13: encoding_stats
-            ml = 13;
+        if b == short_tag(FIELD_CM_ENCODING_STATS, ml, FieldType::List) {
+            skip_encoding_stats_canonical(r)?;
+            ml = FIELD_CM_ENCODING_STATS as u8;
             b = r.byte_opt()?;
         }
-        if b == ((14 - ml) << 4) | 6 {
-            r.skip_varint_opt()?; // 14: bloom_filter_offset
-            ml = 14;
+        if b == short_tag(FIELD_CM_BLOOM_FILTER_OFFSET, ml, FieldType::I64) {
+            r.skip_varint_opt()?;
+            ml = FIELD_CM_BLOOM_FILTER_OFFSET as u8;
             b = r.byte_opt()?;
         }
-        if b == ((15 - ml) << 4) | 5 {
-            r.skip_varint_opt()?; // 15: bloom_filter_length
-            ml = 15;
+        if b == short_tag(FIELD_CM_BLOOM_FILTER_LENGTH, ml, FieldType::I32) {
+            r.skip_varint_opt()?;
+            ml = FIELD_CM_BLOOM_FILTER_LENGTH as u8;
             b = r.byte_opt()?;
         }
-        if b == ((16 - ml) << 4) | 0x0c {
-            skip_size_statistics_canonical(r)?; // 16: size_statistics
+        if b == short_tag(FIELD_CM_SIZE_STATISTICS, ml, FieldType::Struct) {
+            skip_size_statistics_canonical(r)?;
             b = r.byte_opt()?;
         }
         if b != 0 {
@@ -659,24 +657,24 @@ fn try_skip_column_chunk_straight(r: &mut Decoder<'_>) -> Option<()> {
     if b == 0 {
         return Some(());
     }
-    last = 3;
-    if b == 0x16 {
-        r.skip_varint_opt()?; // 4: offset_index_offset
-        last = 4;
+    last = FIELD_CC_META_DATA as u8;
+    if b == short_tag(FIELD_CC_OFFSET_INDEX_OFFSET, last, FieldType::I64) {
+        r.skip_varint_opt()?;
+        last = FIELD_CC_OFFSET_INDEX_OFFSET as u8;
         b = r.byte_opt()?;
     }
-    if b == ((5 - last) << 4) | 5 {
-        r.skip_varint_opt()?; // 5: offset_index_length
-        last = 5;
+    if b == short_tag(FIELD_CC_OFFSET_INDEX_LENGTH, last, FieldType::I32) {
+        r.skip_varint_opt()?;
+        last = FIELD_CC_OFFSET_INDEX_LENGTH as u8;
         b = r.byte_opt()?;
     }
-    if b == ((6 - last) << 4) | 6 {
-        r.skip_varint_opt()?; // 6: column_index_offset
-        last = 6;
+    if b == short_tag(FIELD_CC_COLUMN_INDEX_OFFSET, last, FieldType::I64) {
+        r.skip_varint_opt()?;
+        last = FIELD_CC_COLUMN_INDEX_OFFSET as u8;
         b = r.byte_opt()?;
     }
-    if b == ((7 - last) << 4) | 5 {
-        r.skip_varint_opt()?; // 7: column_index_length
+    if b == short_tag(FIELD_CC_COLUMN_INDEX_LENGTH, last, FieldType::I32) {
+        r.skip_varint_opt()?;
         b = r.byte_opt()?;
     }
     (b == 0).then_some(())
@@ -1008,7 +1006,7 @@ impl ColumnChunkSkipper {
         let rg_inner = depth.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
         let mut last = 0i16;
         while let Some(f) = decoder.next_field(&mut last)? {
-            if f.id == 1 && f.ty == FieldType::List {
+            if f.id == FIELD_RG_COLUMNS && f.ty == FieldType::List {
                 let list_inner = rg_inner.checked_sub(1).ok_or(ThriftError::DepthLimit)?;
                 let h = decoder.list_header()?;
                 if h.len == 0 {

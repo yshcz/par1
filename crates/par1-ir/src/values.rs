@@ -15,8 +15,7 @@ pub use crate::buffer::DictId;
 use crate::buffer::{IrBuf, RawBuf};
 use crate::column::{IrColumn, Scalar};
 use crate::error::{IrError, Result};
-use crate::mask::Mask;
-use crate::offset::{Offset, Offsets};
+use crate::offset::{Offset, Offsets, alloc_zero_typed};
 use crate::schema::DictKey;
 use crate::validity::Validity;
 
@@ -230,6 +229,32 @@ pub type BinaryValues<O> = ByteValues<O, Bytes>;
 pub type Utf8Values<O> = ByteValues<O, Utf8>;
 
 impl<O: Offset + Scalar, M: ByteMode> ByteValues<O, M> {
+    /// Creates `len` empty byte/UTF-8 entries backed by zero offsets and an
+    /// empty payload buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] if `len + 1` overflows or
+    /// allocation fails.
+    pub fn zeros(len: usize) -> Result<Self> {
+        Ok(Self {
+            inner: RawByteValues {
+                offsets: Offsets::zeros(len)?,
+                values: RawBuf::empty(),
+            },
+            _mode: PhantomData,
+        })
+    }
+
+    /// Creates a zero-row payload backed by a single `0` offset entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] if allocation fails.
+    pub fn empty() -> Result<Self> {
+        Self::zeros(0)
+    }
+
     /// Validates offset containment and, for [`Utf8`], UTF-8 validity and
     /// character boundaries across the full active span.
     ///
@@ -497,6 +522,40 @@ pub type BinaryViews = ByteViews<Bytes>;
 pub type Utf8Views = ByteViews<Utf8>;
 
 impl<M: ByteMode> ByteViews<M> {
+    /// Creates `len` empty inline byte/UTF-8 views with no variadic backing
+    /// buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] if allocation fails.
+    pub fn zeros(len: usize) -> Result<Self> {
+        let views = alloc_zero_typed::<u128>(len)?;
+        Ok(Self {
+            inner: RawByteViews {
+                views,
+                buffers: Box::new([]),
+                offset: 0,
+                len,
+            },
+            _mode: PhantomData,
+        })
+    }
+
+    /// Creates a zero-row byte-view payload with no allocations.
+    #[inline]
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            inner: RawByteViews {
+                views: IrBuf::empty(),
+                buffers: Box::new([]),
+                offset: 0,
+                len: 0,
+            },
+            _mode: PhantomData,
+        }
+    }
+
     /// Validates every view descriptor (and its UTF-8 bytes when `M` is
     /// [`Utf8`]) in `views[offset..offset + len]`.
     ///
@@ -856,6 +915,19 @@ pub enum DictKeys {
 }
 
 impl DictKeys {
+    /// Allocates `len` zeroed dictionary keys of width `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] if allocation fails.
+    pub fn zeros(key: DictKey, len: usize) -> Result<Self> {
+        Ok(dispatch_dict_keys!(
+            tag DictKey => DictKeys,
+            key,
+            alloc_zero_typed(len)?
+        ))
+    }
+
     /// Wraps a raw buffer as typed dictionary keys matching `key`.
     ///
     /// # Errors
@@ -937,30 +1009,24 @@ where
     Ok(())
 }
 
-/// Dictionary-encoded column payload pairing in-range `keys`, shared `values`,
-/// a row window (`offset`, `len`), and optional key-level `validity`.
+/// Dictionary-encoded column payload pairing `keys`, shared `values`, and a
+/// row window (`offset`, `len`).
 ///
-/// Every non-null row's key converts cleanly via `usize::try_from` into
-/// `0..values.len()`. Null rows may hold arbitrary key bit patterns, so the
-/// validity bitmap can only be narrowed (via [`Self::and_validity`] or
-/// [`Self::and_mask`]) or sliced alongside the keys.
+/// Row-level validity lives on the enclosing [`IrColumn`], keeping a single
+/// source of truth shared with every other non-`Null` column variant. Every
+/// valid row's key converts cleanly via `usize::try_from` into
+/// `0..values.len()`.
 #[derive(Debug, Clone)]
 pub struct Dictionary {
     keys: DictKeys,
     values: SharedDict,
     offset: usize,
     len: usize,
-    validity: Option<Validity>,
+    all_keys_in_bounds: bool,
 }
 
 impl Dictionary {
-    fn validate(
-        keys: &DictKeys,
-        values: &SharedDict,
-        offset: usize,
-        len: usize,
-        validity: Option<&Validity>,
-    ) -> Result<()> {
+    fn check_window(keys: &DictKeys, offset: usize, len: usize) -> Result<usize> {
         let Some(end) = offset.checked_add(len) else {
             return Err(IrError::row_range(
                 "dictionary keys",
@@ -977,6 +1043,17 @@ impl Dictionary {
                 keys.len(),
             ));
         }
+        Ok(end)
+    }
+
+    fn validate(
+        keys: &DictKeys,
+        values: &SharedDict,
+        offset: usize,
+        len: usize,
+        validity: Option<&Validity>,
+    ) -> Result<()> {
+        let end = Self::check_window(keys, offset, len)?;
         if let Some(v) = validity
             && v.len() != len
         {
@@ -992,36 +1069,51 @@ impl Dictionary {
         })
     }
 
-    /// Validates bounds and ensures every non-null key indexes `values`.
+    /// Validates bounds and ensures every key in `offset..offset + len` indexes
+    /// `values`. For nullable dictionary columns whose null slots may contain
+    /// arbitrary keys, construct directly with [`IrColumn::try_new_dict`].
     ///
     /// # Errors
     ///
-    /// Returns [`crate::IrErrorKind::RowRange`], [`crate::IrErrorKind::LengthMismatch`],
-    /// or [`crate::IrErrorKind::Invalid`].
-    pub fn try_new(
-        keys: DictKeys,
-        values: SharedDict,
-        offset: usize,
-        len: usize,
-        validity: Option<Validity>,
-    ) -> Result<Self> {
-        Self::validate(&keys, &values, offset, len, validity.as_ref())?;
+    /// Returns [`crate::IrErrorKind::RowRange`] or [`crate::IrErrorKind::Invalid`].
+    pub fn try_new(keys: DictKeys, values: SharedDict, offset: usize, len: usize) -> Result<Self> {
+        Self::validate(&keys, &values, offset, len, None)?;
         Ok(Self {
             keys,
             values,
             offset,
             len,
-            validity,
+            all_keys_in_bounds: true,
         })
     }
 
-    /// Seals dictionary parts without re-checking key bounds in release builds.
+    pub(crate) fn try_new_for_column(
+        keys: DictKeys,
+        values: SharedDict,
+        offset: usize,
+        len: usize,
+        validity: Option<&Validity>,
+    ) -> Result<Self> {
+        Self::validate(&keys, &values, offset, len, validity)?;
+        Ok(Self {
+            keys,
+            values,
+            offset,
+            len,
+            all_keys_in_bounds: validity.is_none() || len == 0,
+        })
+    }
+
+    /// Seals dictionary parts without checking key bounds in release builds.
+    ///
+    /// Pair with [`IrColumn::from_dict_unchecked`] on trusted decoder paths
+    /// when `validity` masks arbitrary null-slot keys.
     ///
     /// # Safety
     ///
-    /// `offset + len <= keys.len()` must hold without overflow, `validity` (if
-    /// `Some`) must have length `len`, and every valid row's key in
-    /// `keys[offset..offset + len]` must satisfy `usize::try_from(k) < values.len()`.
+    /// `offset + len <= keys.len()` must hold without overflow, and every valid
+    /// row's key under the enclosing column's validity must satisfy
+    /// `usize::try_from(k) < values.len()`.
     #[inline]
     #[must_use]
     pub unsafe fn new_unchecked(
@@ -1029,60 +1121,84 @@ impl Dictionary {
         values: SharedDict,
         offset: usize,
         len: usize,
-        validity: Option<Validity>,
     ) -> Self {
         debug_assert!(
-            Self::validate(&keys, &values, offset, len, validity.as_ref()).is_ok(),
-            "Dictionary::new_unchecked precondition violated"
+            Self::check_window(&keys, offset, len).is_ok(),
+            "Dictionary::new_unchecked window out of bounds"
         );
         Self {
             keys,
             values,
             offset,
             len,
-            validity,
+            all_keys_in_bounds: len == 0,
         }
     }
 
-    /// Monotonically narrows validity by intersecting with `mask` (always
-    /// reading raw bitmap bits, ignoring any cached count on `mask`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::LengthMismatch`] if `mask.len() != self.len()`.
-    pub fn and_mask(mut self, mask: Mask<'_>) -> Result<Self> {
-        if mask.len() != self.len {
-            return Err(IrError::length_mismatch(
-                "dictionary validity",
-                self.len,
-                mask.len(),
+    #[inline]
+    pub(crate) unsafe fn new_for_column_unchecked(
+        keys: DictKeys,
+        values: SharedDict,
+        offset: usize,
+        len: usize,
+        validity: Option<&Validity>,
+    ) -> Self {
+        debug_assert!(
+            Self::validate(&keys, &values, offset, len, validity).is_ok(),
+            "IrColumn::from_dict_unchecked precondition violated"
+        );
+        Self {
+            keys,
+            values,
+            offset,
+            len,
+            all_keys_in_bounds: validity.is_none() || len == 0,
+        }
+    }
+
+    pub(crate) fn zeros(
+        key: DictKey,
+        values: SharedDict,
+        len: usize,
+        all_null: bool,
+    ) -> Result<Self> {
+        let all_keys_in_bounds = len == 0 || !values.is_empty();
+        if !all_null && !all_keys_in_bounds {
+            return Err(IrError::invalid(
+                "non-null zero-filled dictionary requires at least one dictionary entry",
             ));
         }
-        self.validity = Validity::and_mask_opt(self.validity, mask)?;
-        Ok(self)
+        let keys = DictKeys::zeros(key, len)?;
+        Ok(Self {
+            keys,
+            values,
+            offset: 0,
+            len,
+            all_keys_in_bounds,
+        })
     }
 
-    /// Monotonically narrows validity by intersecting with `other`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::LengthMismatch`] if `other.len() != self.len()`.
-    pub fn and_validity(mut self, other: &Validity) -> Result<Self> {
-        if other.len() != self.len {
-            return Err(IrError::length_mismatch(
-                "dictionary validity",
-                self.len,
-                other.len(),
-            ));
+    #[inline]
+    pub(crate) fn ensure_keys_valid(&mut self, validity: Option<&Validity>) -> Result<()> {
+        if self.all_keys_in_bounds {
+            return Ok(());
         }
-        self.validity = match self.validity {
-            Some(existing) => existing.and(other)?,
-            None => other.clone().into_normalized(),
-        };
-        Ok(self)
+        Self::validate(&self.keys, &self.values, self.offset, self.len, validity)?;
+        if validity.is_none() || self.len == 0 {
+            self.all_keys_in_bounds = true;
+        }
+        Ok(())
     }
 
-    /// Narrows the active window in O(1), keeping keys and validity paired.
+    #[inline]
+    pub(crate) fn mark_all_keys_in_bounds(&mut self) {
+        debug_assert!(
+            Self::validate(&self.keys, &self.values, self.offset, self.len, None).is_ok()
+        );
+        self.all_keys_in_bounds = true;
+    }
+
+    /// Narrows the active key window in O(1).
     ///
     /// # Errors
     ///
@@ -1092,20 +1208,16 @@ impl Dictionary {
         if start.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(IrError::row_range("dictionary slice", start, len, self.len));
         }
-        let validity = match &self.validity {
-            Some(v) => v.slice_lazy(start, len)?,
-            None => None,
-        };
         Ok(Self {
             keys: self.keys.clone(),
             values: self.values.clone(),
             offset: self.offset + start,
             len,
-            validity,
+            all_keys_in_bounds: self.all_keys_in_bounds || len == 0,
         })
     }
 
-    /// Narrows the active window by value in O(1) without promoting buffers.
+    /// Narrows the active key window by value in O(1) without promoting buffers.
     ///
     /// # Errors
     ///
@@ -1115,22 +1227,12 @@ impl Dictionary {
         if start.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(IrError::row_range("dictionary slice", start, len, self.len));
         }
-        self.validity = match self.validity {
-            Some(v) => v.into_slice_lazy(start, len)?,
-            None => None,
-        };
         self.offset += start;
         self.len = len;
+        if len == 0 {
+            self.all_keys_in_bounds = true;
+        }
         Ok(self)
-    }
-
-    /// Clears a lazily sliced all-valid bitmap to `None` and returns `true`
-    /// when zero nulls remain (preserving the key-bounds invariant because
-    /// every row in the slice was already valid).
-    #[inline]
-    pub(crate) fn ensure_no_nulls(&mut self) -> bool {
-        self.validity = self.validity.take().and_then(Validity::into_normalized);
-        self.validity.is_none()
     }
 
     /// Integer key representation.
@@ -1183,18 +1285,11 @@ impl Dictionary {
         self.len == 0
     }
 
-    /// Optional paired validity bitmap.
+    /// Releases the keys, shared values, offset, and length.
     #[inline]
     #[must_use]
-    pub const fn validity(&self) -> Option<&Validity> {
-        self.validity.as_ref()
-    }
-
-    /// Releases the keys, shared values, offset, length, and validity bitmap.
-    #[inline]
-    #[must_use]
-    pub fn into_parts(self) -> (DictKeys, SharedDict, usize, usize, Option<Validity>) {
-        (self.keys, self.values, self.offset, self.len, self.validity)
+    pub fn into_parts(self) -> (DictKeys, SharedDict, usize, usize) {
+        (self.keys, self.values, self.offset, self.len)
     }
 }
 

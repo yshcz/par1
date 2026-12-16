@@ -3,34 +3,11 @@
 //!
 //! Uses only register-resident shuffles (`vpshufb` / `vpermd` on AVX2;
 //! `vqtbl1q_u8` / `vqtbl2q_u8` / `vqtbl4q_u8` on NEON) — never `vpgather*` —
-//! and is gated on padding-free primitive types via [`is_lut_primitive`] so
-//! copying elements bitwise through SIMD registers is always sound.
+//! and is gated on padding-free [`par1_ir::Pod`] values of width 1, 2, 4, or 8
+//! bytes so copying elements bitwise through SIMD registers is always sound.
 //!
 //! Tables and CPU feature checks are prepared once per decode call in
 //! [`PreparedLut`] so block-level gathers never rebuild LUTs per 256 rows.
-
-use std::any::TypeId;
-
-/// Returns `true` for padding-free 1-, 2-, 4-, and 8-byte primitive types
-/// eligible for bitwise SIMD LUT gather. Constant-folded per monomorphized `T`.
-#[inline(always)]
-pub(super) fn is_lut_primitive<T: 'static>() -> bool {
-    let id = TypeId::of::<T>();
-    id == TypeId::of::<u8>()
-        || id == TypeId::of::<i8>()
-        || id == TypeId::of::<u16>()
-        || id == TypeId::of::<i16>()
-        || id == TypeId::of::<u32>()
-        || id == TypeId::of::<i32>()
-        || id == TypeId::of::<f32>()
-        || id == TypeId::of::<u64>()
-        || id == TypeId::of::<i64>()
-        || id == TypeId::of::<f64>()
-        || id == TypeId::of::<[u8; 1]>()
-        || id == TypeId::of::<[u8; 2]>()
-        || id == TypeId::of::<[u8; 4]>()
-        || id == TypeId::of::<[u8; 8]>()
-}
 
 /// Stack-resident pre-deinterleaved LUT tables built once per dictionary
 /// decode/select call.
@@ -102,7 +79,7 @@ impl PreparedLut {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
             let eligible = matches!((width, dlen), (1 | 2, 1..=32) | (4, 1..=16) | (8, 1..=8));
-            if eligible && std::is_x86_feature_detected!("avx2") {
+            if eligible && crate::dispatch::has_avx2() {
                 return Self {
                     kind: prepare_avx2(bytes, width, dlen),
                 };

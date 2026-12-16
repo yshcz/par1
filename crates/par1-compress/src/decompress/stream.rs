@@ -1,9 +1,7 @@
 //! Resumable tiled and prefix-bounded page decompression across `SNAPPY`,
 //! `LZ4_RAW`, and `ZSTD`.
 
-#[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
-use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ops::DerefMut;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::CompressionCodec;
@@ -16,11 +14,8 @@ use par1_format::types::CompressionCodec;
     feature = "brotli"
 ))]
 use super::Codec;
-use super::{Decompressor, corrupt, reserve_failed};
-
-/// Global monotonic counter assigning each [`StreamBuf`] a unique ID so a
-/// [`StreamState`] cannot be resumed into a different destination buffer.
-static NEXT_STREAM_BUF_ID: AtomicU64 = AtomicU64::new(1);
+use super::{Decompressor, corrupt};
+use crate::SegmentBuf;
 
 /// Preferred L1/L2-hot tile size for LZ77 codecs (`SNAPPY`, `LZ4_RAW`) whose
 /// lookback window is at most 64 KiB.
@@ -47,272 +42,419 @@ enum StreamKind {
     },
 }
 
-/// Owned output buffer for resumable [`Decompressor::fill_stream_to`] calls.
-///
-/// Tracks the initialized prefix (`prefix_len + written`) and whether the full
-/// backing allocation is already initialized (`wholly_init`) so streaming
-/// decompression can reuse pooled allocations without zero-filling and without
-/// exposing uninitialized bytes to callers.
 #[derive(Debug)]
-pub struct StreamBuf {
-    id: u64,
-    buf: Vec<u8>,
-    prefix_len: usize,
-    values_len: usize,
-    avail_len: usize,
-    wholly_init: bool,
-    failed: bool,
-    taken: bool,
+enum StreamPhase {
+    Active {
+        kind: StreamKind,
+        r: usize,
+        w: usize,
+        done: bool,
+    },
+    #[cfg_attr(
+        not(any(feature = "snap", feature = "zstd", feature = "lz4")),
+        expect(
+            dead_code,
+            reason = "only streaming codecs transition a session to Failed"
+        )
+    )]
+    Failed,
 }
 
-impl StreamBuf {
-    /// Allocates a fresh stream buffer for `values_len` uncompressed bytes.
-    pub fn try_new(values_len: usize) -> Result<Self> {
-        Self::try_from_vec_with_prefix(Vec::new(), &[], values_len)
+/// Fused resumable decompression session owning or borrowing a [`Decompressor`]
+/// alongside its output [`SegmentBuf`] and codec cursor.
+///
+/// Exclusive ownership of both the decompressor handle and destination buffer
+/// structurally prevents cross-decompressor reuse, buffer swapping, and
+/// interleaved one-shot decompression without runtime guard identifiers.
+/// When `D: Send + 'static`, `DecompressStream<D>` is also `Send + 'static`.
+///
+/// After a mid-stream fill error, further [`Self::fill_to`] calls and
+/// [`Self::finish`] fail while [`Self::avail`] remains valid for the
+/// uncompressed prefix plus all value bytes committed before the error until
+/// the caller consumes the handle via [`Self::into_parts`].
+#[derive(Debug)]
+pub struct DecompressStream<D: DerefMut<Target = Decompressor>> {
+    decompressor: D,
+    buf: SegmentBuf,
+    prefix_len: usize,
+    values_len: usize,
+    input_len: usize,
+    wholly_init: bool,
+    must_finish: bool,
+    phase: StreamPhase,
+}
+
+fn init_stream(
+    decompressor: &Decompressor,
+    input: &[u8],
+    values_len: usize,
+    verify_checksums: bool,
+) -> Result<(StreamKind, usize, bool, bool)> {
+    if !decompressor.supports_streaming() {
+        return Err(ParquetError::general_fmt(format_args!(
+            "Codec {} does not support streaming decompression",
+            decompressor.codec
+        )));
+    }
+    if decompressor.check_claim_bounds(input, values_len)? {
+        return Ok((StreamKind::Empty, 0, true, false));
+    }
+    let _ = verify_checksums;
+    match decompressor.inner {
+        #[cfg(feature = "snap")]
+        Codec::Snappy => {
+            let (len, preamble) =
+                super::snappy::read_preamble(input).map_err(|m| corrupt(decompressor.codec, m))?;
+            if len != values_len {
+                return Err(corrupt(
+                    decompressor.codec,
+                    format!("the stream holds {len} bytes"),
+                ));
+            }
+            let done = values_len == 0 && preamble == input.len();
+            Ok((StreamKind::Snappy { preamble }, preamble, done, false))
+        }
+        #[cfg(feature = "lz4")]
+        Codec::Lz4Raw => Ok((StreamKind::Lz4Raw, 0, false, false)),
+        #[cfg(feature = "zstd")]
+        Codec::Zstd(_) => {
+            let frames = super::zstd::check_frames(input, values_len)
+                .map_err(|m| corrupt(decompressor.codec, m))?;
+            Ok((
+                StreamKind::Zstd {
+                    started: false,
+                    next_hint: 0,
+                },
+                0,
+                false,
+                verify_checksums && frames.has_content_checksum,
+            ))
+        }
+        #[cfg(any(
+            feature = "lz4",
+            any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
+            feature = "brotli"
+        ))]
+        _ => unreachable!("non-streaming codecs rejected above"),
+    }
+}
+
+impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
+    /// Validates `values_len` against `input` and opens a streaming session
+    /// backed by a freshly allocated [`SegmentBuf`] with no prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the codec does not support streaming, if `input`
+    /// fails header/length claim checks, or if buffer reservation fails.
+    pub fn try_new(
+        decompressor: D,
+        input: &[u8],
+        values_len: usize,
+        verify_checksums: bool,
+    ) -> Result<Self> {
+        Self::try_with_buf_and_prefix(
+            decompressor,
+            SegmentBuf::default(),
+            &[],
+            input,
+            values_len,
+            verify_checksums,
+        )
     }
 
-    /// Prepares a stream buffer backed by `buf`, storing `prefix` ahead of
-    /// `values_len` bytes of stream output.
+    /// Validates `values_len` against `input`, prepares `buf` to store `prefix`
+    /// ahead of `values_len` decompressed value bytes, and returns the fused
+    /// decompression session.
     ///
-    /// If `buf.len() >= prefix.len() + values_len`, its existing initialized
-    /// length is preserved so subsequent recycling keeps the high-water mark
-    /// without re-zeroing.
-    pub fn try_from_vec_with_prefix(
-        mut buf: Vec<u8>,
+    /// Claim validation runs before modifying or growing `buf`. When
+    /// `buf.init_len() >= prefix.len() + values_len`, its existing high-water
+    /// mark is preserved across reuse without re-zeroing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the codec does not support streaming, if `input`
+    /// fails header/length claim checks, if `prefix.len() + values_len`
+    /// overflows, or if resizing `buf` fails.
+    pub fn try_with_buf_and_prefix(
+        decompressor: D,
+        mut buf: SegmentBuf,
         prefix: &[u8],
+        input: &[u8],
         values_len: usize,
+        verify_checksums: bool,
     ) -> Result<Self> {
-        let total = prefix
-            .len()
-            .checked_add(values_len)
-            .ok_or_else(|| ParquetError::general("stream buffer length overflow"))?;
-        let wholly_init = if total <= buf.capacity() {
-            if buf.len() >= total {
-                buf[..prefix.len()].copy_from_slice(prefix);
-                true
-            } else {
-                buf.clear();
-                buf.extend_from_slice(prefix);
-                false
-            }
-        } else {
-            buf = Vec::new();
-            buf.try_reserve_exact(total)
-                .map_err(|e| reserve_failed(total, &e))?;
-            buf.extend_from_slice(prefix);
-            false
-        };
+        let (kind, r, done, must_finish) =
+            init_stream(&decompressor, input, values_len, verify_checksums)?;
+        let wholly_init = buf.prepare_with_prefix(prefix, values_len)?;
         Ok(Self {
-            id: NEXT_STREAM_BUF_ID.fetch_add(1, Ordering::Relaxed),
+            decompressor,
             buf,
             prefix_len: prefix.len(),
             values_len,
-            avail_len: prefix.len(),
+            input_len: input.len(),
             wholly_init,
-            failed: false,
-            taken: false,
+            must_finish,
+            phase: StreamPhase::Active {
+                kind,
+                r,
+                w: 0,
+                done,
+            },
         })
+    }
+
+    /// Borrows the held decompressor handle.
+    #[inline]
+    #[must_use]
+    pub fn decompressor(&self) -> &D {
+        &self.decompressor
     }
 
     /// Strictly initialized bytes available so far (`prefix` followed by
     /// committed decompressed value bytes).
     ///
-    /// Remains valid and in-bounds even if a later fill call fails.
+    /// Remains valid even after [`Self::fill_to`] returns an error, until
+    /// [`Self::into_parts`] resets a partially initialized buffer.
     #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.avail_len]
+    #[must_use]
+    pub fn avail(&self) -> &[u8] {
+        self.buf.as_slice()
     }
 
-    /// Length of [`Self::as_slice`].
+    /// Length of [`Self::avail`] in bytes.
     #[inline]
+    #[must_use]
     pub fn avail_len(&self) -> usize {
-        self.avail_len
+        self.buf.len()
     }
 
     /// Length of the uncompressed prefix ahead of the stream values section.
     #[inline]
+    #[must_use]
     pub fn prefix_len(&self) -> usize {
         self.prefix_len
     }
 
     /// Claimed uncompressed length of the stream values section.
     #[inline]
+    #[must_use]
     pub fn values_len(&self) -> usize {
         self.values_len
     }
 
     /// Total claimed uncompressed length (`prefix_len + values_len`).
     #[inline]
+    #[must_use]
     pub fn total_len(&self) -> usize {
         self.prefix_len + self.values_len
     }
 
-    /// Number of decompressed value bytes committed after `prefix`.
+    /// Number of committed decompressed value bytes written after `prefix`.
     #[inline]
+    #[must_use]
     pub fn written(&self) -> usize {
-        self.avail_len - self.prefix_len
-    }
-
-    /// Whether a decompression error has invalidated this buffer for further
-    /// filling or sealing.
-    #[inline]
-    pub fn is_failed(&self) -> bool {
-        self.failed
-    }
-
-    /// Takes the backing `Vec<u8>` and initialized prefix length out of this
-    /// buffer, rejecting buffers that failed decompression or were already
-    /// taken.
-    pub fn take_vec(&mut self) -> Result<(Vec<u8>, usize)> {
-        if self.failed {
-            return Err(ParquetError::general(
-                "cannot seal a stream buffer after a decompression error",
-            ));
-        }
-        if self.taken {
-            return Err(ParquetError::general(
-                "stream buffer has already been taken",
-            ));
-        }
-        let len = self.avail_len;
-        let vec = std::mem::take(&mut self.buf);
-        debug_assert!(len <= vec.len());
-        self.prefix_len = 0;
-        self.values_len = 0;
-        self.avail_len = 0;
-        self.wholly_init = false;
-        self.taken = true;
-        Ok((vec, len))
-    }
-
-    /// Consumes this buffer and returns its backing `Vec<u8>` together with
-    /// the initialized prefix length, rejecting failed buffers.
-    pub fn into_vec(mut self) -> Result<(Vec<u8>, usize)> {
-        self.take_vec()
-    }
-
-    /// Takes the backing `Vec<u8>` for pool recycling, clearing any partial
-    /// length when the buffer was not wholly initialized and failed.
-    pub fn take_recycle_vec(&mut self) -> Vec<u8> {
-        let mut vec = std::mem::take(&mut self.buf);
-        if self.failed && !self.wholly_init {
-            vec.clear();
-        }
-        self.prefix_len = 0;
-        self.values_len = 0;
-        self.avail_len = 0;
-        self.wholly_init = false;
-        self.taken = true;
-        vec
-    }
-
-    /// Consumes this buffer and returns its backing `Vec<u8>` for recycling.
-    pub fn into_recycle_vec(mut self) -> Vec<u8> {
-        self.take_recycle_vec()
-    }
-
-    /// Mutable uninit view of `[prefix_len..prefix_len + values_len]`.
-    ///
-    /// Codecs called through this view must only write initialized bytes (never
-    /// `MaybeUninit::uninit()`) when `wholly_init` is true, and must never
-    /// overwrite `..self.written()` when `wholly_init` is false.
-    #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
-    fn values_uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-        debug_assert!(self.prefix_len + self.values_len <= self.buf.capacity());
-        // SAFETY: `self.buf.capacity() >= self.prefix_len + self.values_len`,
-        // `self.buf` is uniquely borrowed, and `MaybeUninit<u8>` has the same
-        // layout as `u8`. All streaming codecs preserve `wholly_init` and never
-        // write below `self.written()`.
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                self.buf
-                    .as_mut_ptr()
-                    .add(self.prefix_len)
-                    .cast::<MaybeUninit<u8>>(),
-                self.values_len,
-            )
-        }
-    }
-
-    /// Commits `new_written` initialized value bytes after a successful fill.
-    ///
-    /// # Safety
-    /// `new_written <= self.values_len` and every byte in
-    /// `[self.prefix_len..self.prefix_len + new_written]` must be initialized.
-    #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
-    unsafe fn commit_written(&mut self, new_written: usize) {
-        debug_assert!(new_written <= self.values_len);
-        let avail = self.prefix_len + new_written;
-        if !self.wholly_init {
-            // SAFETY: caller guarantees `buf[..avail]` is initialized and
-            // `avail <= self.prefix_len + self.values_len <= self.buf.capacity()`.
-            unsafe { self.buf.set_len(avail) };
-        }
-        self.avail_len = avail;
-    }
-}
-
-/// Codec-agnostic cursor for resumable prefix-bounded or tiled decompression
-/// driven via [`Decompressor::begin_stream`] and [`Decompressor::fill_stream_to`].
-#[derive(Debug)]
-pub struct StreamState {
-    kind: StreamKind,
-    r: usize,
-    w: usize,
-    total: usize,
-    done: bool,
-    must_finish: bool,
-    decompressor_id: u64,
-    generation: u64,
-    input_len: usize,
-    buf_id: Option<u64>,
-}
-
-impl StreamState {
-    /// Decoded and initialized prefix length in the destination buffer so far.
-    #[inline]
-    pub fn written(&self) -> usize {
-        self.w
-    }
-
-    /// Total claimed uncompressed length of the page values section.
-    #[inline]
-    pub fn total(&self) -> usize {
-        self.total
+        self.buf.len() - self.prefix_len
     }
 
     /// Whether the entire compressed stream has been decoded and verified.
     #[inline]
+    #[must_use]
     pub fn is_done(&self) -> bool {
-        self.done
+        matches!(self.phase, StreamPhase::Active { done: true, .. })
     }
 
-    /// Whether the caller must fill all the way to [`Self::total`] before
+    /// Whether a decompression error terminated this stream.
+    #[inline]
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        matches!(self.phase, StreamPhase::Failed)
+    }
+
+    /// Whether the caller must fill all the way to [`Self::values_len`] before
     /// treating the page as verified (for example, a ZSTD frame with a content
     /// checksum when checksum verification is enabled).
     #[inline]
+    #[must_use]
     pub fn must_finish(&self) -> bool {
         self.must_finish
     }
 
     /// Preferred tile step in uncompressed bytes for cache-resident pipelining.
     #[inline]
+    #[must_use]
     pub fn preferred_tile_bytes(&self) -> usize {
-        match self.kind {
-            StreamKind::Empty => 0,
-            #[cfg(feature = "snap")]
-            StreamKind::Snappy { .. } => LZ77_TILE_BYTES,
-            #[cfg(feature = "lz4")]
-            StreamKind::Lz4Raw => LZ77_TILE_BYTES,
-            #[cfg(feature = "zstd")]
-            StreamKind::Zstd { .. } => ZSTD_TILE_BYTES,
+        match self.phase {
+            StreamPhase::Active { kind, .. } => match kind {
+                StreamKind::Empty => 0,
+                #[cfg(feature = "snap")]
+                StreamKind::Snappy { .. } => LZ77_TILE_BYTES,
+                #[cfg(feature = "lz4")]
+                StreamKind::Lz4Raw => LZ77_TILE_BYTES,
+                #[cfg(feature = "zstd")]
+                StreamKind::Zstd { .. } => ZSTD_TILE_BYTES,
+            },
+            StreamPhase::Failed => 0,
         }
+    }
+
+    /// Advances decompression until `self.written() >= target.min(self.values_len())`
+    /// or the stream reaches EOF, returning the updated [`Self::written`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stream previously failed, if `input.len()`
+    /// differs from the length passed when opening the stream, or if decoding
+    /// `input` fails. On decode failure the stream transitions to a terminal
+    /// failed phase while preserving [`Self::avail`] for previously committed
+    /// bytes.
+    pub fn fill_to(&mut self, input: &[u8], target: usize) -> Result<usize> {
+        let codec = self.decompressor.codec;
+        let StreamPhase::Active { kind, r, w, done } = &mut self.phase else {
+            return Err(corrupt(
+                codec,
+                "stream cannot be filled after a previous decompression error",
+            ));
+        };
+        if input.len() != self.input_len {
+            return Err(corrupt(
+                codec,
+                format!(
+                    "stream input length {} does not match initial length {}",
+                    input.len(),
+                    self.input_len
+                ),
+            ));
+        }
+
+        let target = target.min(self.values_len);
+        if *done {
+            return Ok(*w);
+        }
+        if *w >= target && target < self.values_len {
+            return Ok(*w);
+        }
+        if matches!(kind, StreamKind::Empty) {
+            *done = true;
+            return Ok(*w);
+        }
+
+        #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
+        {
+            let dst = self.buf.range_uninit_mut(self.prefix_len, self.values_len);
+            let result: std::result::Result<(usize, usize, bool), String> =
+                match (&mut self.decompressor.inner, kind) {
+                    #[cfg(feature = "snap")]
+                    (Codec::Snappy, StreamKind::Snappy { preamble }) => {
+                        let src = &input[*preamble..];
+                        let mut rel_r = *r - *preamble;
+                        let mut next_w = *w;
+                        let res = super::snappy::fill(src, &mut rel_r, &mut next_w, dst, target);
+                        let next_r = *preamble + rel_r;
+                        res.map(|()| {
+                            let next_done =
+                                *done || (next_r == input.len() && next_w == self.values_len);
+                            (next_r, next_w, next_done)
+                        })
+                    }
+                    #[cfg(feature = "lz4")]
+                    (Codec::Lz4Raw, StreamKind::Lz4Raw) => {
+                        let mut next_r = *r;
+                        let mut next_w = *w;
+                        let res =
+                            super::lz4::fill_lz4_raw(input, &mut next_r, &mut next_w, dst, target);
+                        res.map(|()| {
+                            let next_done =
+                                *done || (next_r == input.len() && next_w == self.values_len);
+                            (next_r, next_w, next_done)
+                        })
+                    }
+                    #[cfg(feature = "zstd")]
+                    (Codec::Zstd(dctx), StreamKind::Zstd { started, next_hint }) => {
+                        let mut next_r = *r;
+                        let mut next_w = *w;
+                        let mut next_done = *done;
+                        super::zstd::fill_zstd(
+                            dctx,
+                            started,
+                            next_hint,
+                            input,
+                            &mut next_r,
+                            &mut next_w,
+                            &mut next_done,
+                            dst,
+                            target,
+                        )
+                        .map(|()| (next_r, next_w, next_done))
+                    }
+                    _ => unreachable!("stream kind always matches held decompressor codec"),
+                };
+
+            let (next_r, next_w, next_done) = match result {
+                Ok(progress) => progress,
+                Err(message) => {
+                    self.phase = StreamPhase::Failed;
+                    return Err(corrupt(codec, message));
+                }
+            };
+            *r = next_r;
+            *w = next_w;
+            *done = next_done;
+            // SAFETY: the codec succeeded and initialized `values[..next_w]`,
+            // while preserving prior bytes when `self.wholly_init` is true.
+            unsafe {
+                self.buf
+                    .set_logical_len(self.prefix_len + next_w, self.wholly_init);
+            }
+            Ok(next_w)
+        }
+
+        #[cfg(not(any(feature = "snap", feature = "zstd", feature = "lz4")))]
+        {
+            let _ = (r, w, done, target);
+            unreachable!("non-empty stream requires snap, lz4, or zstd");
+        }
+    }
+
+    /// Consumes the stream and returns `(decompressor, buf, avail_len)` for
+    /// sealing `[0..avail_len]`, rejecting streams that terminated in error.
+    ///
+    /// Use [`Self::into_parts`] to reclaim `decompressor` and `buf` for
+    /// recycling unconditionally, including after an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a prior [`Self::fill_to`] call failed.
+    pub fn finish(self) -> Result<(D, SegmentBuf, usize)> {
+        if matches!(self.phase, StreamPhase::Failed) {
+            return Err(ParquetError::general(
+                "cannot seal a stream buffer after a decompression error",
+            ));
+        }
+        let avail_len = self.buf.len();
+        debug_assert!(avail_len <= self.buf.init_len());
+        Ok((self.decompressor, self.buf, avail_len))
+    }
+
+    /// Consumes the stream and unconditionally returns `(decompressor, buf)`
+    /// for recycling.
+    ///
+    /// If decompression failed on a buffer that was not already wholly
+    /// initialized up to `total_len()`, the buffer's initialized high-water
+    /// mark is cleared via [`SegmentBuf::reset_init`].
+    #[must_use]
+    pub fn into_parts(mut self) -> (D, SegmentBuf) {
+        if matches!(self.phase, StreamPhase::Failed) && !self.wholly_init {
+            self.buf.reset_init();
+        }
+        (self.decompressor, self.buf)
     }
 }
 
 impl Decompressor {
     /// Whether `codec` supports incremental tiled and prefix-bounded streaming
     /// in this build (`SNAPPY`, `LZ4_RAW`, `ZSTD`).
+    #[must_use]
     pub fn codec_supports_streaming(codec: CompressionCodec) -> bool {
         match codec {
             #[cfg(feature = "snap")]
@@ -327,6 +469,7 @@ impl Decompressor {
 
     /// Whether this decompressor's codec supports incremental tiled and
     /// prefix-bounded streaming (`SNAPPY`, `LZ4_RAW`, `ZSTD`).
+    #[must_use]
     pub fn supports_streaming(&self) -> bool {
         match self.inner {
             #[cfg(feature = "snap")]
@@ -344,274 +487,14 @@ impl Decompressor {
         }
     }
 
-    /// Validates `uncompressed_len` against `input` and initializes a
-    /// [`StreamState`] without allocating or decompressing any payload bytes.
+    /// Validates `values_len` against `input` and confirms this decompressor
+    /// supports streaming without allocating or modifying an output buffer.
     ///
-    /// Returns an error if the codec does not support streaming
-    /// (`!self.supports_streaming()`). Invalidates any earlier [`StreamState`]
-    /// created by this decompressor so stateful codec contexts (such as ZSTD's
-    /// `DCtx`) cannot be resumed out of order.
-    pub fn begin_stream(
-        &mut self,
-        input: &[u8],
-        uncompressed_len: usize,
-        verify_checksums: bool,
-    ) -> Result<StreamState> {
-        if !self.supports_streaming() {
-            return Err(ParquetError::general_fmt(format_args!(
-                "Codec {} does not support streaming decompression",
-                self.codec
-            )));
-        }
-        let is_empty = self.check_claim_bounds(input, uncompressed_len)?;
-        self.stream_gen = self.stream_gen.wrapping_add(1);
-        let decompressor_id = self.id;
-        let generation = self.stream_gen;
-        let input_len = input.len();
-        if is_empty {
-            return Ok(StreamState {
-                kind: StreamKind::Empty,
-                r: 0,
-                w: 0,
-                total: 0,
-                done: true,
-                must_finish: false,
-                decompressor_id,
-                generation,
-                input_len,
-                buf_id: None,
-            });
-        }
-        let _ = verify_checksums;
-        match self.inner {
-            #[cfg(feature = "snap")]
-            Codec::Snappy => {
-                let (len, preamble) =
-                    super::snappy::read_preamble(input).map_err(|m| corrupt(self.codec, m))?;
-                if len != uncompressed_len {
-                    return Err(corrupt(self.codec, format!("the stream holds {len} bytes")));
-                }
-                let done = uncompressed_len == 0 && preamble == input.len();
-                Ok(StreamState {
-                    kind: StreamKind::Snappy { preamble },
-                    r: preamble,
-                    w: 0,
-                    total: uncompressed_len,
-                    done,
-                    must_finish: false,
-                    decompressor_id,
-                    generation,
-                    input_len,
-                    buf_id: None,
-                })
-            }
-            #[cfg(feature = "lz4")]
-            Codec::Lz4Raw => Ok(StreamState {
-                kind: StreamKind::Lz4Raw,
-                r: 0,
-                w: 0,
-                total: uncompressed_len,
-                done: false,
-                must_finish: false,
-                decompressor_id,
-                generation,
-                input_len,
-                buf_id: None,
-            }),
-            #[cfg(feature = "zstd")]
-            Codec::Zstd(_) => {
-                let frames = super::zstd::check_frames(input, uncompressed_len)
-                    .map_err(|m| corrupt(self.codec, m))?;
-                Ok(StreamState {
-                    kind: StreamKind::Zstd {
-                        started: false,
-                        next_hint: 0,
-                    },
-                    r: 0,
-                    w: 0,
-                    total: uncompressed_len,
-                    done: false,
-                    must_finish: verify_checksums && frames.has_content_checksum,
-                    decompressor_id,
-                    generation,
-                    input_len,
-                    buf_id: None,
-                })
-            }
-            #[cfg(any(
-                feature = "lz4",
-                any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
-                feature = "brotli"
-            ))]
-            _ => unreachable!("non-streaming codecs rejected above"),
-        }
-    }
-
-    /// Fills the stream into `buf` (whose `values_len()` must equal
-    /// `state.total()`) until `state.written() >= target.min(state.total())`
-    /// or the stream reaches EOF.
+    /// # Errors
     ///
-    /// Returns the updated `state.written()`. On `Ok`, `buf.as_slice()` holds
-    /// the prefix followed by `state.written()` initialized value bytes. On
-    /// `Err`, both `state` and `buf` are marked failed so they cannot be filled
-    /// again, while `buf.as_slice()` remains valid for the previously committed
-    /// prefix.
-    pub fn fill_stream_to(
-        &mut self,
-        state: &mut StreamState,
-        input: &[u8],
-        buf: &mut StreamBuf,
-        target: usize,
-    ) -> Result<usize> {
-        if state.decompressor_id != self.id || state.generation != self.stream_gen {
-            return Err(corrupt(
-                self.codec,
-                "stream state is stale or belongs to another decompressor",
-            ));
-        }
-        if buf.failed {
-            return Err(corrupt(
-                self.codec,
-                "stream buffer cannot be filled after a previous decompression error",
-            ));
-        }
-        if buf.taken {
-            return Err(corrupt(self.codec, "stream buffer has already been taken"));
-        }
-        if input.len() != state.input_len {
-            return Err(corrupt(
-                self.codec,
-                format!(
-                    "stream input length {} does not match initial length {}",
-                    input.len(),
-                    state.input_len
-                ),
-            ));
-        }
-        if buf.values_len != state.total {
-            return Err(corrupt(
-                self.codec,
-                format!(
-                    "stream buffer length {} does not match page length {}",
-                    buf.values_len, state.total
-                ),
-            ));
-        }
-        match state.buf_id {
-            Some(id) if id != buf.id => {
-                return Err(corrupt(
-                    self.codec,
-                    "stream buffer does not match the buffer bound to this stream",
-                ));
-            }
-            None => {
-                if buf.written() != 0 {
-                    return Err(corrupt(
-                        self.codec,
-                        "fresh stream requires an empty stream buffer",
-                    ));
-                }
-                state.buf_id = Some(buf.id);
-            }
-            Some(_) => {}
-        }
-        if buf.written() != state.w {
-            return Err(corrupt(
-                self.codec,
-                "stream buffer progress does not match stream state",
-            ));
-        }
-
-        let target = target.min(state.total);
-        if state.done {
-            return Ok(state.w);
-        }
-        if state.w >= target && target < state.total {
-            return Ok(state.w);
-        }
-
-        if matches!(state.kind, StreamKind::Empty) {
-            state.done = true;
-            return Ok(state.w);
-        }
-
-        #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
-        let dst = buf.values_uninit_mut();
-        let result: std::result::Result<(usize, usize, bool), String> = match self.inner {
-            #[cfg(feature = "snap")]
-            Codec::Snappy => {
-                let StreamKind::Snappy { preamble } = &mut state.kind else {
-                    return Err(corrupt(
-                        self.codec,
-                        "stream state does not match decompressor codec",
-                    ));
-                };
-                let src = &input[*preamble..];
-                let mut rel_r = state.r - *preamble;
-                let mut w = state.w;
-                let res = super::snappy::fill(src, &mut rel_r, &mut w, dst, target);
-                let r = *preamble + rel_r;
-                res.map(|()| {
-                    let done = state.done || (r == input.len() && w == state.total);
-                    (r, w, done)
-                })
-            }
-            #[cfg(feature = "lz4")]
-            Codec::Lz4Raw => {
-                let StreamKind::Lz4Raw = &mut state.kind else {
-                    return Err(corrupt(
-                        self.codec,
-                        "stream state does not match decompressor codec",
-                    ));
-                };
-                let mut r = state.r;
-                let mut w = state.w;
-                let res = super::lz4::fill_lz4_raw(input, &mut r, &mut w, dst, target);
-                res.map(|()| {
-                    let done = state.done || (r == input.len() && w == state.total);
-                    (r, w, done)
-                })
-            }
-            #[cfg(feature = "zstd")]
-            Codec::Zstd(ref mut dctx) => {
-                let StreamKind::Zstd { started, next_hint } = &mut state.kind else {
-                    return Err(corrupt(
-                        self.codec,
-                        "stream state does not match decompressor codec",
-                    ));
-                };
-                let mut r = state.r;
-                let mut w = state.w;
-                let mut done = state.done;
-                super::zstd::fill_zstd(
-                    dctx, started, next_hint, input, &mut r, &mut w, &mut done, dst, target,
-                )
-                .map(|()| (r, w, done))
-            }
-            #[cfg(feature = "lz4")]
-            Codec::Lz4Hadoop => Err("stream state does not match decompressor codec".to_string()),
-            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
-            Codec::Gzip(_) => Err("stream state does not match decompressor codec".to_string()),
-            #[cfg(feature = "brotli")]
-            Codec::Brotli => Err("stream state does not match decompressor codec".to_string()),
-        };
-
-        let (r, w, done) = match result {
-            Ok(progress) => progress,
-            Err(m) => {
-                buf.failed = true;
-                self.stream_gen = self.stream_gen.wrapping_add(1);
-                return Err(corrupt(self.codec, m));
-            }
-        };
-        state.r = r;
-        state.w = w;
-        state.done = done;
-        #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
-        // SAFETY: the codec succeeded and initialized `values[..w]`.
-        unsafe {
-            buf.commit_written(w);
-        }
-        Ok(state.w)
+    /// Returns an error if the codec does not support streaming or if `input`
+    /// fails header/length claim checks.
+    pub fn check_stream_claim(&self, input: &[u8], values_len: usize) -> Result<()> {
+        init_stream(self, input, values_len, false).map(|_| ())
     }
 }

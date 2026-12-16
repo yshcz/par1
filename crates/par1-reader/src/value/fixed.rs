@@ -23,22 +23,20 @@ use std::sync::Arc;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::Mask;
-use par1_ir::Validity;
 use par1_ir::bit::BitChunks as IrBitChunks;
-use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::buffer::{BufPool, IrBuf, MutRawBuf, RawBuf};
+use par1_ir::buffer::{ColumnPool, IrBuf, RawBuf};
 use par1_ir::column::{IrColumn, Scalar};
 use par1_ir::schema::IrType;
+use par1_ir::{BitBuilder, BitSlice, Validity};
 use par1_kernel::bitops::scatter_bits_by_mask;
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
+use par1_kernel::compact::CompactPrimitive;
 use par1_kernel::delta::DeltaByteArrayDecoder;
 use par1_kernel::dict::gather::{
     decode_dict, decode_dict_fixed, decode_dict_spaced, gather as gather_dict_values,
     select_dict_dense_counted,
 };
-use par1_kernel::filter::CompactPrimitive;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
@@ -48,7 +46,7 @@ use par1_kernel::spread::{spread_bytes_in_place, spread_in_place};
 #[cfg(target_endian = "little")]
 use par1_kernel::validity::compact_copy_into;
 
-use crate::compact::for_each_selected_validity;
+use crate::col_ops::compact::for_each_selected_validity;
 use crate::page::PageBuffer;
 use crate::selection::MaskSlice;
 
@@ -67,6 +65,31 @@ fn eof(n: usize, width: usize, len: usize) -> ParquetError {
     ))
 }
 
+/// Interprets the leading `count` native little-endian `T` lanes of `raw` as a
+/// borrowed typed slice when running on a little-endian target with sufficient
+/// byte length and alignment for `T`.
+#[inline(always)]
+pub(crate) fn as_aligned_le_slice<T: Scalar>(raw: &[u8], count: usize) -> Option<&[T]> {
+    if !cfg!(target_endian = "little") {
+        return None;
+    }
+    let byte_len = count.checked_mul(size_of::<T>())?;
+    if raw.len() < byte_len {
+        return None;
+    }
+    if count == 0 {
+        return Some(&[]);
+    }
+    let ptr = raw.as_ptr();
+    if !(ptr as usize).is_multiple_of(align_of::<T>()) {
+        return None;
+    }
+    // SAFETY: target is little-endian, `raw` holds at least
+    // `count * size_of::<T>()` initialized immutable bytes, `ptr` is aligned
+    // for `T`, and `T: Scalar` has no padding or invalid bit patterns.
+    Some(unsafe { std::slice::from_raw_parts(ptr.cast::<T>(), count) })
+}
+
 /// The bytes of `n` PLAIN values of `width` bytes, if `input` has them.
 fn fixed_len(input: &[u8], n: usize, width: usize) -> Result<usize> {
     n.checked_mul(width)
@@ -78,7 +101,7 @@ fn fixed_len(input: &[u8], n: usize, width: usize) -> Result<usize> {
 /// types with identical size and alignment (zero allocation, zero copy).
 #[cfg(test)]
 pub(crate) fn reinterpret_storage<A: Scalar, B: Scalar>(storage: IrBuf<A>) -> IrBuf<B> {
-    crate::gather::reinterpret_values(storage)
+    crate::col_ops::gather::reinterpret_values(storage)
 }
 
 /// Static capabilities cached by [`Fixed`] so hot branches avoid virtual calls.
@@ -247,7 +270,12 @@ pub(crate) trait Plain<T: Scalar + Default>: Send + Sync + 'static {
     /// Appends one value per slot of `validity` to `out`: the next value of
     /// `input` at a valid slot, the default at a null slot. Returns the bytes
     /// taken.
-    fn decode_spaced(&self, input: &[u8], validity: &Mask<'_>, out: &mut Vec<T>) -> Result<usize> {
+    fn decode_spaced(
+        &self,
+        input: &[u8],
+        validity: &BitSlice<'_>,
+        out: &mut Vec<T>,
+    ) -> Result<usize> {
         let start = out.len();
         let bytes = self.decode(input, validity.valid_count(), out)?;
         spread_in_place(out, start, validity)?;
@@ -564,7 +592,12 @@ impl<P: Stored + Scalar + Default> Plain<P> for Native<P> {
     }
 
     #[inline]
-    fn decode_spaced(&self, input: &[u8], validity: &Mask<'_>, out: &mut Vec<P>) -> Result<usize> {
+    fn decode_spaced(
+        &self,
+        input: &[u8],
+        validity: &BitSlice<'_>,
+        out: &mut Vec<P>,
+    ) -> Result<usize> {
         plain::decode_spaced(input, validity, out)
     }
 
@@ -696,7 +729,7 @@ macro_rules! impl_narrow_i32 {
             fn decode_spaced(
                 &self,
                 input: &[u8],
-                validity: &Mask<'_>,
+                validity: &BitSlice<'_>,
                 out: &mut Vec<$t>,
             ) -> Result<usize> {
                 let start = out.len();
@@ -1466,23 +1499,22 @@ impl<T: Scalar> FixedBatch<T> {
         }
     }
 
-    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+    fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
         if let Self::Empty { spare, .. } = self
             && spare.is_none()
         {
-            let vec = pool.take_vec::<T>(base_slot);
+            let vec = pool.take_primary::<T>();
             if vec.capacity() > 0 {
                 *spare = Some(vec);
             }
         }
     }
 
-    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+    fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
         if let Self::Empty { spare, .. } = self
             && let Some(vec) = spare.take()
-            && let Some(raw) = MutRawBuf::from_vec(vec)
         {
-            pool.put(base_slot, raw);
+            let _ = pool.put_primary(vec);
         }
     }
 
@@ -1632,23 +1664,17 @@ impl<T: Scalar + Default> Fixed<T> {
     }
 
     fn decode_fixed_dict(&self, page: &PageBuffer, n: usize) -> Result<FixedDict<T>> {
-        #[cfg(target_endian = "little")]
         if Self::HAS_ZERO_COPY
             && self.flags.zero_copy_plain
-            && let Some(byte_len) = n.checked_mul(size_of::<T>())
+            && as_aligned_le_slice::<T>(page.as_slice(), n).is_some()
         {
-            let raw = page.as_slice();
-            if raw.len() >= byte_len
-                && (n == 0 || (raw.as_ptr() as usize).is_multiple_of(align_of::<T>()))
-            {
-                return Ok(FixedDict {
-                    values: FixedDictValues::Borrowed {
-                        buf: page.clone(),
-                        len: n,
-                    },
-                    lossy: None,
-                });
-            }
+            return Ok(FixedDict {
+                values: FixedDictValues::Borrowed {
+                    buf: page.clone(),
+                    len: n,
+                },
+                lossy: None,
+            });
         }
         let mut values = Vec::new();
         let lossy = self.kind.decode_dictionary(page, n, &mut values)?;
@@ -1778,12 +1804,12 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         Ok(())
     }
 
-    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
-        self.batch.prepare_pool(pool, base_slot);
+    fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
+        self.batch.prepare_pool(pool);
     }
 
-    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
-        self.batch.release_pool(pool, base_slot);
+    fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
+        self.batch.release_pool(pool);
     }
 
     fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
@@ -2147,7 +2173,7 @@ impl<T: Scalar + Default> Fixed<T> {
             return Ok(());
         }
         let bits = ctx.scratch.as_slice();
-        let validity = Mask::try_new(bits, 0, sel.len())?;
+        let validity = BitSlice::try_new(bits, 0, sel.len())?;
         let scratch = &mut self.nullable_plain;
         scratch.clear();
         *pos += self
@@ -2363,16 +2389,16 @@ fn select_plain_fixed_values(
 
 /// Booleans, PLAIN (bit-packed) or `RLE`.
 pub(crate) struct Bool {
-    values: BitBufferBuilder,
+    values: BitBuilder,
     /// The valid values of a page with nulls, before they are spread.
-    dense: BitBufferBuilder,
+    dense: BitBuilder,
 }
 
 impl Bool {
     pub(crate) fn new() -> Self {
         Self {
-            values: BitBufferBuilder::new(0),
-            dense: BitBufferBuilder::new(0),
+            values: BitBuilder::new(0),
+            dense: BitBuilder::new(0),
         }
     }
 }
@@ -2381,7 +2407,7 @@ impl Bool {
 fn decode_bools(
     values: &mut Values<'_, RleBoolDecoder<'_>, Never>,
     n: usize,
-    out: &mut BitBufferBuilder,
+    out: &mut BitBuilder,
 ) -> Result<()> {
     match values {
         Values::Plain { data, pos } => *pos = plain::decode_bool(data, *pos, n, out)?,
@@ -2470,21 +2496,19 @@ impl ValueDecoder for Bool {
         Ok(())
     }
 
-    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+    fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
         if self.values.is_empty() && self.values.capacity() == 0 {
-            let buf = pool.take_vec::<u8>(base_slot);
+            let buf = pool.take_primary::<u8>();
             if buf.capacity() > 0 {
-                self.values = BitBufferBuilder::from_vec(buf);
+                self.values = BitBuilder::from_vec(buf);
             }
         }
     }
 
-    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+    fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
         if self.values.is_empty() {
             let (buf, _) = std::mem::take(&mut self.values).finish();
-            if let Some(spare) = MutRawBuf::from_vec(buf) {
-                pool.put(base_slot, spare);
-            }
+            let _ = pool.put_primary(buf);
         }
     }
 
@@ -2502,7 +2526,7 @@ impl ValueDecoder for Bool {
 
 /// Appends one bit per slot of `slots` to `out`: the next bit of `dense`
 /// (from bit 0) at a valid slot, unset at a null one.
-fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BitBufferBuilder) -> Result<()> {
+fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BitBuilder) -> Result<()> {
     Ok(scatter_bits_by_mask(
         dense,
         0,
@@ -2649,20 +2673,18 @@ impl ValueDecoder for FixedBinary {
         Ok(())
     }
 
-    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+    fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
         if self.values.is_empty() && self.values.capacity() == 0 {
-            let buf = pool.take_vec::<u8>(base_slot);
+            let buf = pool.take_primary::<u8>();
             if buf.capacity() > 0 {
                 self.values = buf;
             }
         }
     }
 
-    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
-        if self.values.is_empty()
-            && let Some(spare) = MutRawBuf::from_vec(std::mem::take(&mut self.values))
-        {
-            pool.put(base_slot, spare);
+    fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
+        if self.values.is_empty() {
+            let _ = pool.put_primary(std::mem::take(&mut self.values));
         }
     }
 
@@ -2805,7 +2827,7 @@ mod tests {
             let mut fixed = Fixed::new(Native::new(), data_type.clone(), convert);
             fixed.reserve(mask.selected()).unwrap();
             let mut batch = Batch::default();
-            let mut scratch = BitBufferBuilder::new(0);
+            let mut scratch = BitBuilder::new(0);
             for start in (0..ROWS).step_by(PAGE_ROWS) {
                 let rows = start..start + PAGE_ROWS;
                 let mut bytes = vec![0xA5];
@@ -3006,17 +3028,17 @@ mod tests {
             let len = (next() % 1500) as usize;
             let density = [0, 1, 50, 90, 99, 100][round % 6];
             let valid: Vec<bool> = (0..len).map(|_| next() % 100 < density).collect();
-            let mut b = BitBufferBuilder::new(len);
+            let mut b = BitBuilder::new(len);
             b.append_slice(&valid);
             let bits = b;
             let ones = valid.iter().filter(|&&v| v).count();
             let values: Vec<bool> = (0..ones).map(|_| next() % 2 == 0).collect();
-            let mut d = BitBufferBuilder::new(ones);
+            let mut d = BitBuilder::new(ones);
             d.append_slice(&values);
             let dense = d;
 
             let lead = (next() % 70) as usize;
-            let mut out = BitBufferBuilder::new(0);
+            let mut out = BitBuilder::new(0);
             out.append_n(lead, true);
             let slots = Slots {
                 bits: bits.as_slice(),
@@ -3068,10 +3090,14 @@ mod tests {
 
         let expected: Vec<i64> = (0..256i64).map(|i| i.wrapping_mul(17) - 500).collect();
 
-        // 1. Aligned buffer (64B-aligned `AlignedBuf` / `PageBuffer`): `dense` produces
+        // 1. Aligned buffer (64B-aligned `InitBuf` / `PageBuffer`): `dense` produces
         //    `IrBuf::Shared` pointing directly into the page buffer and converts into
         //    Arrow `ScalarBuffer<i64>` with the exact same pointer (zero copy).
-        let mut aligned = crate::page::AlignedBuf::try_with_capacity(expected.len() * 8).unwrap();
+        let mut aligned = par1_ir::buffer::InitBuf::try_with_capacity_aligned(
+            expected.len() * 8,
+            crate::page::PAGE_ALIGN,
+        )
+        .unwrap();
         let raw_bytes: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
         aligned.write_prefix(&raw_bytes);
         let pool = crate::page::PagePool::for_columns(1);
@@ -3214,7 +3240,7 @@ mod tests {
         let mask = sel_win.as_mask_slice().unwrap();
         let mut def = DefLevelEncoder::default();
         let mut levels = LevelDecoder::rle(def.v2_block(), 0).unwrap();
-        let mut scratch = BitBufferBuilder::new(0);
+        let mut scratch = BitBuilder::new(0);
         let mut batch = Batch::default();
         let outcome = fixed
             .select_page(
@@ -3296,7 +3322,7 @@ mod tests {
                     .unwrap(),
             );
             let mut d_levels = LevelDecoder::rle(&def_bytes, u8::from(nullable)).unwrap();
-            let mut scratch = BitBufferBuilder::new(0);
+            let mut scratch = BitBuilder::new(0);
             let mut d_batch = Batch::default();
             for (off, len) in [(0, SPLIT), (SPLIT, ROWS - SPLIT)] {
                 let sub = mask.subslice(off, len);

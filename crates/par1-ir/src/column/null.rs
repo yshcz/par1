@@ -1,14 +1,11 @@
 use crate::bit::bytes_for_bits;
-use crate::buffer::{IrBuf, RawBuf};
+use crate::buffer::RawBuf;
 use crate::column::IrColumn;
 use crate::error::{IrError, Result};
-use crate::offset::Offset;
-use crate::offset::{ListViewRanges, Offsets};
+use crate::offset::{ListViewRanges, Offsets, alloc_zero_typed};
 use crate::schema::{DictKey, IrType, MAX_TYPE_DEPTH, fixed_layout_of};
 use crate::validity::Validity;
-use crate::values::{
-    BinaryValues, BinaryViews, DictKeys, Dictionary, SharedDict, Utf8Values, Utf8Views,
-};
+use crate::values::{BinaryValues, BinaryViews, Dictionary, SharedDict, Utf8Values, Utf8Views};
 
 fn alloc_zero_raw(bytes: usize) -> Result<RawBuf> {
     let mut vec = Vec::new();
@@ -16,45 +13,6 @@ fn alloc_zero_raw(bytes: usize) -> Result<RawBuf> {
         .map_err(|_| IrError::count("all-null buffer bytes", bytes, isize::MAX as usize))?;
     vec.resize(bytes, 0_u8);
     Ok(RawBuf::from_vec(vec))
-}
-
-fn alloc_zero_typed<T: crate::column::Scalar + Default>(len: usize) -> Result<IrBuf<T>> {
-    let mut vec = Vec::new();
-    vec.try_reserve_exact(len)
-        .map_err(|_| IrError::count("all-null elements", len, isize::MAX as usize))?;
-    vec.resize(len, T::default());
-    Ok(IrBuf::from_vec(vec))
-}
-
-fn zero_offsets<O: Offset + crate::column::Scalar>(len: usize) -> Result<Offsets<O>> {
-    let count = len
-        .checked_add(1)
-        .ok_or_else(|| IrError::count("all-null offsets", len, usize::MAX - 1))?;
-    let buf = alloc_zero_typed::<O>(count)?;
-    // SAFETY: `buf` has length `len + 1` and every entry is `O::ZERO`.
-    Ok(unsafe { Offsets::new_unchecked(buf, 0, len) })
-}
-
-fn zero_list_view_ranges<O: Offset + crate::column::Scalar>(
-    len: usize,
-) -> Result<ListViewRanges<O>> {
-    let offsets = alloc_zero_typed::<O>(len)?;
-    let sizes = alloc_zero_typed::<O>(len)?;
-    // SAFETY: every `(offset, size)` pair is `(0, 0)`, valid for any `child_len >= 0`.
-    Ok(unsafe { ListViewRanges::new_unchecked(offsets, sizes, 0, len, 0) })
-}
-
-fn zero_dict_keys(key: DictKey, len: usize) -> Result<DictKeys> {
-    Ok(match key {
-        DictKey::I8 => DictKeys::I8(alloc_zero_typed(len)?),
-        DictKey::I16 => DictKeys::I16(alloc_zero_typed(len)?),
-        DictKey::I32 => DictKeys::I32(alloc_zero_typed(len)?),
-        DictKey::I64 => DictKeys::I64(alloc_zero_typed(len)?),
-        DictKey::U8 => DictKeys::U8(alloc_zero_typed(len)?),
-        DictKey::U16 => DictKeys::U16(alloc_zero_typed(len)?),
-        DictKey::U32 => DictKeys::U32(alloc_zero_typed(len)?),
-        DictKey::U64 => DictKeys::U64(alloc_zero_typed(len)?),
-    })
 }
 
 fn validity_for(len: usize, nullable: bool) -> Result<Option<Validity>> {
@@ -76,30 +34,6 @@ fn alloc_zero_aligned(bytes: usize, align_log2: u8) -> Result<RawBuf> {
         16 => Ok(alloc_zero_typed::<u128>(bytes / 16)?.into_raw()),
         _ => unreachable!("fixed scalar alignment exceeds 16 bytes"),
     }
-}
-
-unsafe fn zero_offset_col<O: Offset + crate::column::Scalar, L>(
-    len: usize,
-    nullable: bool,
-    wrap: unsafe fn(Offsets<O>, RawBuf) -> L,
-    build: fn(L, Option<Validity>) -> Result<IrColumn>,
-) -> Result<IrColumn> {
-    let offsets = zero_offsets::<O>(len)?;
-    // SAFETY: caller guarantees `wrap` accepts all-zero offsets into an empty `RawBuf`.
-    let leaf = unsafe { wrap(offsets, RawBuf::empty()) };
-    build(leaf, validity_for(len, nullable)?)
-}
-
-unsafe fn zero_view_col<L>(
-    len: usize,
-    nullable: bool,
-    wrap: unsafe fn(IrBuf<u128>, Box<[RawBuf]>, usize, usize) -> L,
-    build: fn(L, Option<Validity>) -> Result<IrColumn>,
-) -> Result<IrColumn> {
-    let views = alloc_zero_typed::<u128>(len)?;
-    // SAFETY: caller guarantees `wrap` accepts zeroed inline view words with no backing slabs.
-    let leaf = unsafe { wrap(views, Box::new([]), 0, len) };
-    build(leaf, validity_for(len, nullable)?)
 }
 
 fn build_fixed_zero(ty: &IrType, len: usize, nullable: bool) -> Result<IrColumn> {
@@ -197,75 +131,44 @@ impl IrColumn {
                     match ty {
                         IrType::Null => built.push(Self::from_null(len)),
                         IrType::Boolean => {
-                            let bytes = bytes_for_bits(len);
-                            let raw = alloc_zero_raw(bytes)?;
+                            let raw = alloc_zero_raw(bytes_for_bits(len))?;
                             built.push(Self::from_bool(raw, 0, len, validity_for(len, nullable)?)?);
                         }
                         IrType::Binary => {
-                            // SAFETY: all-zero offsets reference only `RawBuf::empty()`.
-                            built.push(unsafe {
-                                zero_offset_col::<i32, _>(
-                                    len,
-                                    nullable,
-                                    BinaryValues::new_unchecked,
-                                    Self::from_binary,
-                                )?
-                            });
+                            built.push(Self::from_binary(
+                                BinaryValues::zeros(len)?,
+                                validity_for(len, nullable)?,
+                            )?);
                         }
                         IrType::LargeBinary => {
-                            // SAFETY: all-zero offsets reference only `RawBuf::empty()`.
-                            built.push(unsafe {
-                                zero_offset_col::<i64, _>(
-                                    len,
-                                    nullable,
-                                    BinaryValues::new_unchecked,
-                                    Self::from_large_binary,
-                                )?
-                            });
+                            built.push(Self::from_large_binary(
+                                BinaryValues::zeros(len)?,
+                                validity_for(len, nullable)?,
+                            )?);
                         }
                         IrType::Utf8 => {
-                            // SAFETY: all-zero offsets reference only the empty UTF-8 span.
-                            built.push(unsafe {
-                                zero_offset_col::<i32, _>(
-                                    len,
-                                    nullable,
-                                    Utf8Values::new_unchecked,
-                                    Self::from_utf8,
-                                )?
-                            });
+                            built.push(Self::from_utf8(
+                                Utf8Values::zeros(len)?,
+                                validity_for(len, nullable)?,
+                            )?);
                         }
                         IrType::LargeUtf8 => {
-                            // SAFETY: all-zero offsets reference only the empty UTF-8 span.
-                            built.push(unsafe {
-                                zero_offset_col::<i64, _>(
-                                    len,
-                                    nullable,
-                                    Utf8Values::new_unchecked,
-                                    Self::from_large_utf8,
-                                )?
-                            });
+                            built.push(Self::from_large_utf8(
+                                Utf8Values::zeros(len)?,
+                                validity_for(len, nullable)?,
+                            )?);
                         }
                         IrType::BinaryView => {
-                            // SAFETY: zeroed view words encode empty inline slices.
-                            built.push(unsafe {
-                                zero_view_col(
-                                    len,
-                                    nullable,
-                                    BinaryViews::new_unchecked,
-                                    Self::from_binary_view,
-                                )?
-                            });
+                            built.push(Self::from_binary_view(
+                                BinaryViews::zeros(len)?,
+                                validity_for(len, nullable)?,
+                            )?);
                         }
                         IrType::Utf8View => {
-                            // SAFETY: zeroed view words encode empty inline UTF-8 strings.
-                            built.push(unsafe {
-                                zero_view_col(
-                                    len,
-                                    nullable,
-                                    Utf8Views::new_unchecked,
-                                    Self::from_utf8_view,
-                                )?
-                            });
+                            built.push(Self::from_utf8_view(
+                                Utf8Views::zeros(len)?,
+                                validity_for(len, nullable)?,
+                            )?);
                         }
                         IrType::List(field)
                         | IrType::LargeList(field)
@@ -378,16 +281,16 @@ impl IrColumn {
                     let col = match kind {
                         BuildKind::List => {
                             let child = built.pop().expect("list child");
-                            Self::from_list(zero_offsets::<i32>(len)?, child, validity)?
+                            Self::from_list(Offsets::<i32>::zeros(len)?, child, validity)?
                         }
                         BuildKind::LargeList => {
                             let child = built.pop().expect("large list child");
-                            Self::from_large_list(zero_offsets::<i64>(len)?, child, validity)?
+                            Self::from_large_list(Offsets::<i64>::zeros(len)?, child, validity)?
                         }
                         BuildKind::ListView => {
                             let child = built.pop().expect("list view child");
                             Self::from_list_view(
-                                zero_list_view_ranges::<i32>(len)?,
+                                ListViewRanges::<i32>::zeros(len)?,
                                 child,
                                 validity,
                             )?
@@ -395,7 +298,7 @@ impl IrColumn {
                         BuildKind::LargeListView => {
                             let child = built.pop().expect("large list view child");
                             Self::from_large_list_view(
-                                zero_list_view_ranges::<i64>(len)?,
+                                ListViewRanges::<i64>::zeros(len)?,
                                 child,
                                 validity,
                             )?
@@ -410,13 +313,8 @@ impl IrColumn {
                         }
                         BuildKind::Dict(key) => {
                             let values = SharedDict::new(built.pop().expect("dict values"));
-                            let keys = zero_dict_keys(key, len)?;
-                            // SAFETY: when `nullable` is true, every row is null; otherwise
-                            // `len == 0` or `values.len() == 1` and every key is `0`.
-                            let leaf = unsafe {
-                                Dictionary::new_unchecked(keys, values, 0, len, validity)
-                            };
-                            Self::from_dict(leaf)
+                            let leaf = Dictionary::zeros(key, values, len, nullable)?;
+                            Self::from_dict_sealed(leaf, validity)
                         }
                     };
                     built.push(col);
@@ -483,11 +381,11 @@ mod tests {
             ordered: false,
         };
         let dict_placeholder = IrColumn::filled_zeros(&dict_ty, 2, false).unwrap();
+        assert!(dict_placeholder.validity().is_none());
         let IrData::Dict(leaf) = dict_placeholder.data() else {
             panic!("expected dict placeholder");
         };
         assert_eq!(leaf.len(), 2);
-        assert!(leaf.validity().is_none());
         assert_eq!(leaf.values().len(), 1);
         assert!(leaf.values().values().validity().is_none());
 

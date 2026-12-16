@@ -33,7 +33,7 @@ use par1_format::errors::{ParquetError, Result};
 
 use crate::bitpack::low_bits;
 use crate::buffers::{as_uninit, reserve};
-use crate::filter::CompactPrimitive;
+use crate::compact::CompactPrimitive;
 use crate::plain::PlainValue;
 use crate::plain::decode::{DecimalNative, MAX_DECIMAL_LEN, decimal_error, decode_decimal};
 
@@ -724,7 +724,7 @@ fn gather4(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
     let s: [&[u8]; 4] = std::array::from_fn(|k| stream(page, count, k, at, n));
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     let (s, dst) = {
-        let done = if n >= 32 && std::is_x86_feature_detected!("avx2") {
+        let done = if n >= 32 && crate::dispatch::has_avx2() {
             // SAFETY: AVX2 availability was checked immediately above.
             unsafe { avx2::gather4(&s, dst) }
         } else {
@@ -770,7 +770,7 @@ fn gather8(page: &[u8], count: usize, at: usize, dst: &mut [MaybeUninit<u8>]) {
     let s: [&[u8]; 8] = std::array::from_fn(|k| stream(page, count, k, at, n));
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     let (s, dst) = {
-        let done = if n >= 32 && std::is_x86_feature_detected!("avx2") {
+        let done = if n >= 32 && crate::dispatch::has_avx2() {
             // SAFETY: AVX2 availability was checked immediately above.
             unsafe { avx2::gather8(&s, dst) }
         } else {

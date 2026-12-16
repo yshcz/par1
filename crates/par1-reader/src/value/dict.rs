@@ -67,13 +67,13 @@ use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::buffer::RawBuf;
 use par1_ir::schema::{DictKey, IrType};
 use par1_ir::values::{DictKeys, SharedDict};
-use par1_ir::{IrColumn, IrData, Mask, Validity};
+use par1_ir::{BitSlice, IrColumn, IrData, Validity};
 use par1_kernel::dict::keys::{Key, decode_keys};
 use par1_kernel::dict::{ByteDictionary, FixedDictionary};
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_in_place;
 
-use crate::gather::{Span, gather as gather_spans};
+use crate::col_ops::gather::{Span, gather as gather_spans};
 use crate::page::{PageBuffer, Pages};
 
 use super::{
@@ -221,7 +221,11 @@ impl KeyBuf {
     /// Appends one key per slot of `validity`: the next index of `indices`
     /// at a valid slot, 0 at a null one.
     #[inline(never)]
-    fn decode_spaced(&mut self, ix: &mut Indices<'_, DictPage>, validity: &Mask<'_>) -> Result<()> {
+    fn decode_spaced(
+        &mut self,
+        ix: &mut Indices<'_, DictPage>,
+        validity: &BitSlice<'_>,
+    ) -> Result<()> {
         let len = ix.dict.len;
         debug_assert!(len as u64 <= self.entries());
         with_keys!(self, v: _K => {
@@ -314,8 +318,7 @@ impl KeyBuf {
         // SAFETY: `DictFamily` checks every non-null decoded or interned key
         // against `values.len()` and synthesizes a 1-entry table for unmasked
         // empty-dictionary placeholder batches.
-        let leaf = unsafe { par1_ir::Dictionary::new_unchecked(keys, values, 0, len, nulls) };
-        Ok(IrColumn::from_dict(leaf))
+        Ok(unsafe { IrColumn::from_dict_unchecked(keys, values, 0, len, nulls) })
     }
 }
 
@@ -667,7 +670,7 @@ impl DictFamily {
         &mut self,
         ids: Vec<u32>,
         distinct: usize,
-        held: Option<Mask<'_>>,
+        held: Option<BitSlice<'_>>,
     ) -> Result<Vec<u32>> {
         let (keys, olds) = renumber(ids, distinct, held, &self.what)?;
         if olds.len() as u64 > self.keys.entries() {
@@ -775,7 +778,7 @@ impl DictFamily {
 
     /// The keys of `values`, one per slot, and the dictionary of the
     /// distinct values of the slots `held` says hold one.
-    fn pack(&mut self, values: &IrColumn, held: Option<Mask<'_>>) -> Result<IrColumn> {
+    fn pack(&mut self, values: &IrColumn, held: Option<BitSlice<'_>>) -> Result<IrColumn> {
         self.interner.clear();
         let mut ids = Vec::new();
         let distinct = self.interner.values(values, &mut ids)?;
@@ -920,7 +923,7 @@ fn lost_slots(what: &str, ids: usize, slots: usize) -> ParquetError {
 fn renumber(
     mut ids: Vec<u32>,
     distinct: usize,
-    nulls: Option<Mask<'_>>,
+    nulls: Option<BitSlice<'_>>,
     what: &str,
 ) -> Result<(Vec<u32>, Vec<u32>)> {
     let past = |id: u32| {
@@ -1145,7 +1148,7 @@ impl Interner {
                 self.count = self.count.max(usize::from(len > 0));
                 Ok(self.count)
             }
-            IrData::Boolean(bits) => {
+            IrData::Boolean { values: bits, .. } => {
                 let bytes = bits.as_slice();
                 for i in off..off + len {
                     let b = par1_ir::bit::get_bit(bytes, i);

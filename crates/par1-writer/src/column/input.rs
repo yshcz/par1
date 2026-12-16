@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use par1_format::errors::ParquetError;
-use par1_ir::Mask;
+use par1_ir::BitSlice;
 use par1_ir::buffer::{IrBuf, RawBuf};
 
 use crate::leaf::LeafColumnData;
@@ -15,7 +15,7 @@ pub(crate) fn invalid(expected: &str) -> ParquetError {
 }
 
 #[inline]
-pub(crate) fn validity(input: &LeafColumnData) -> Option<Mask<'_>> {
+pub(crate) fn validity(input: &LeafColumnData) -> Option<BitSlice<'_>> {
     input.validity()
 }
 

@@ -16,8 +16,71 @@
 //! Every type reports positions relative to the first bit of the range it was
 //! given, not relative to the start of the bitmap. A constructor panics if the
 //! range does not fit its bitmap; callers that read untrusted lengths use
-//! [`try_count_set_bits`] or build the range from an [`crate::mask::Mask`],
+//! [`try_count_set_bits`] or build the range from a [`crate::mask::BitSlice`],
 //! which validates it.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BitCountRepr {
+    #[default]
+    Unknown,
+    Verified(usize),
+}
+
+/// Cached count of set (`1`) bits for a bitmap window.
+///
+/// Safe construction of a verified count is restricted to `par1-ir` (via
+/// popcounting or word-counting builders such as [`crate::BitBuilder`]).
+/// External bulk writers that establish an exact count independently must
+/// assert the invariant through [`Self::assume_verified`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BitCount(BitCountRepr);
+
+impl BitCount {
+    /// No cached set-bit count.
+    #[inline]
+    #[must_use]
+    pub const fn unknown() -> Self {
+        Self(BitCountRepr::Unknown)
+    }
+
+    /// Returns the verified set-bit count, or `None` when unknown.
+    #[inline]
+    #[must_use]
+    pub const fn verified(self) -> Option<usize> {
+        match self.0 {
+            BitCountRepr::Unknown => None,
+            BitCountRepr::Verified(n) => Some(n),
+        }
+    }
+
+    /// Whether this count holds a verified value.
+    #[inline]
+    #[must_use]
+    pub const fn is_verified(self) -> bool {
+        matches!(self.0, BitCountRepr::Verified(_))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new_verified(count: usize) -> Self {
+        Self(BitCountRepr::Verified(count))
+    }
+
+    /// Wraps a set-bit count established outside `par1-ir` (for example by a
+    /// bulk vectorized bitmap writer) as verified.
+    ///
+    /// # Safety
+    ///
+    /// `count` must equal the exact number of set (`1`) bits in the specific
+    /// bitmap window to which this `BitCount` is attached. Downstream kernels
+    /// rely on a verified count to authorize unchecked dense reads without
+    /// rescanning the bitmap.
+    #[inline]
+    #[must_use]
+    pub const unsafe fn assume_verified(count: usize) -> Self {
+        Self(BitCountRepr::Verified(count))
+    }
+}
 
 /// The low `n` bits of a 64-bit word, or `u64::MAX` when `n >= 64`.
 #[inline(always)]
@@ -466,7 +529,7 @@ impl BitWordSink for Vec<u8> {
     }
 }
 
-impl BitWordSink for crate::bitmap::BitBufferBuilder {
+impl BitWordSink for crate::bitmap::BitBuilder {
     #[inline(always)]
     fn write_word(&mut self, word: u64) {
         self.append_word(word, 64);
@@ -497,6 +560,7 @@ pub struct BitWordWriter<S> {
     sink: S,
     acc: u64,
     pending: u32,
+    ones: usize,
 }
 
 impl<S: BitWordSink> BitWordWriter<S> {
@@ -508,6 +572,7 @@ impl<S: BitWordSink> BitWordWriter<S> {
             sink,
             acc: 0,
             pending: 0,
+            ones: 0,
         }
     }
 
@@ -517,6 +582,13 @@ impl<S: BitWordSink> BitWordWriter<S> {
     #[must_use]
     pub const fn pending_bits(&self) -> u32 {
         self.pending
+    }
+
+    /// Total number of set (`1`) bits pushed through this writer so far.
+    #[inline(always)]
+    #[must_use]
+    pub const fn count_ones(&self) -> usize {
+        self.ones + (self.acc & low_bits(self.pending)).count_ones() as usize
     }
 
     /// Borrows the underlying sink.
@@ -545,6 +617,7 @@ impl<S: BitWordSink> BitWordWriter<S> {
         let have = self.pending;
         if have == 0 {
             if count == 64 {
+                self.ones += bits.count_ones() as usize;
                 self.sink.write_word(bits);
             } else {
                 self.acc = bits;
@@ -555,6 +628,7 @@ impl<S: BitWordSink> BitWordWriter<S> {
         self.acc |= bits << have;
         let total = have + count;
         if total >= 64 {
+            self.ones += self.acc.count_ones() as usize;
             self.sink.write_word(self.acc);
             let rem = total - 64;
             self.acc = if rem == 0 { 0 } else { bits >> (64 - have) };
@@ -567,13 +641,23 @@ impl<S: BitWordSink> BitWordWriter<S> {
     /// Flushes any trailing partial word (`1..64` bits) via
     /// [`BitWordSink::write_tail`] and returns the underlying sink.
     #[inline(always)]
-    pub fn finish(mut self) -> S {
+    pub fn finish(self) -> S {
+        self.finish_with_count().0
+    }
+
+    /// Flushes any trailing partial word (`1..64` bits) via
+    /// [`BitWordSink::write_tail`] and returns the underlying sink together
+    /// with the verified count of set bits pushed through this writer.
+    #[inline(always)]
+    pub fn finish_with_count(mut self) -> (S, BitCount) {
         if self.pending > 0 {
-            self.sink.write_tail(self.acc, self.pending);
+            let tail = self.acc & low_bits(self.pending);
+            self.ones += tail.count_ones() as usize;
+            self.sink.write_tail(tail, self.pending);
             self.acc = 0;
             self.pending = 0;
         }
-        self.sink
+        (self.sink, BitCount::new_verified(self.ones))
     }
 }
 
@@ -696,7 +780,7 @@ impl<'a> WordMask<'a> {
     /// # Panics
     ///
     /// Panics if `start + count` overflows or exceeds [`Self::len`].
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn count_range(&self, start: usize, count: usize) -> usize {
         assert!(

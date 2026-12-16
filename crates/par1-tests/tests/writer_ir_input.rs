@@ -55,13 +55,7 @@ fn dict_leaf_rejects_key_outside_the_dictionary() {
     let values = SharedDict::new(
         IrColumn::from_typed(&IrType::Int32, IrBuf::from_vec(vec![42i32]), 0, 1, None).unwrap(),
     );
-    let result = Dictionary::try_new(
-        DictKeys::I8(IrBuf::from_vec(vec![0, -1])),
-        values,
-        1,
-        1,
-        None,
-    );
+    let result = Dictionary::try_new(DictKeys::I8(IrBuf::from_vec(vec![0, -1])), values, 1, 1);
     assert!(result.is_err());
 }
 

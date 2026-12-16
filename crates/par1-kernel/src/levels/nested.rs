@@ -20,10 +20,11 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::Offset;
-use par1_ir::bitmap::BitBufferBuilder;
+use par1_ir::bitmap::BitBuilder;
 
 use crate::bitpack::{read_u64_le, unpack_into};
 use crate::buffers::reserve;
+use crate::dispatch::{CpuToken, KernelRunner};
 use crate::levels::decode::BitSink;
 use crate::levels::{LevelDecoder, count_eq, level_bit_width, mask};
 use crate::rle::{HybridDecoder, Run, split_length_prefixed};
@@ -279,18 +280,20 @@ fn select_nth_bit_portable(mut mask: u64, mut n: usize) -> usize {
     mask.trailing_zeros() as usize
 }
 
-/// BMI2 `pdep`-accelerated `select_nth_bit`.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "bmi2")]
-#[inline]
-fn select_nth_bit_bmi2(mask: u64, n: usize) -> usize {
-    debug_assert!(n < mask.count_ones() as usize);
-    std::arch::x86_64::_pdep_u64(1u64 << n, mask).trailing_zeros() as usize
+#[inline(always)]
+fn select_nth_bit<C: CpuToken>(tok: C, mask: u64, n: usize) -> usize {
+    if C::HAS_FAST_BMI2 {
+        debug_assert!(n < mask.count_ones() as usize);
+        tok.pdep_u64(1u64 << n, mask).trailing_zeros() as usize
+    } else {
+        select_nth_bit_portable(mask, n)
+    }
 }
 
 /// Direct bit-word row skipping for `bit_width == 1` (`max_level >= 1`).
 #[inline(always)]
-fn skip_rows_bw1_impl<const BMI2: bool>(
+fn skip_rows_bw1_impl<C: CpuToken>(
+    tok: C,
     decoder: &mut HybridDecoder<'_>,
     max_level: u8,
     rows: usize,
@@ -354,23 +357,7 @@ fn skip_rows_bw1_impl<const BMI2: bool>(
                     let zeros = (!word) & valid_mask;
                     let zc = zeros.count_ones() as usize;
                     if zc > rem {
-                        let bit_idx = {
-                            #[cfg(all(target_arch = "x86_64", not(miri)))]
-                            {
-                                if BMI2 {
-                                    // SAFETY: `BMI2 == true` is only instantiated
-                                    // inside `skip_rows_bw1_popcnt_bmi2`.
-                                    unsafe { select_nth_bit_bmi2(zeros, rem) }
-                                } else {
-                                    select_nth_bit_portable(zeros, rem)
-                                }
-                            }
-                            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
-                            {
-                                let _ = BMI2;
-                                select_nth_bit_portable(zeros, rem)
-                            }
-                        };
+                        let bit_idx = select_nth_bit(tok, zeros, rem);
                         let pos = done + bit_idx;
                         decoder.skip(pos)?;
                         skip.levels += pos;
@@ -391,49 +378,43 @@ fn skip_rows_bw1_impl<const BMI2: bool>(
     Ok(skip)
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "popcnt,bmi2")]
-fn skip_rows_bw1_popcnt_bmi2(
-    decoder: &mut HybridDecoder<'_>,
-    max_level: u8,
-    rows: usize,
-    max: usize,
-) -> Result<RowSkip> {
-    skip_rows_bw1_impl::<true>(decoder, max_level, rows, max)
-}
-
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "popcnt")]
-fn skip_rows_bw1_popcnt(
-    decoder: &mut HybridDecoder<'_>,
-    max_level: u8,
-    rows: usize,
-    max: usize,
-) -> Result<RowSkip> {
-    skip_rows_bw1_impl::<false>(decoder, max_level, rows, max)
-}
-
 fn skip_rows_bw1(
     decoder: &mut HybridDecoder<'_>,
     max_level: u8,
     rows: usize,
     max: usize,
 ) -> Result<RowSkip> {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if std::is_x86_feature_detected!("popcnt") {
-        if crate::cpu::has_fast_bmi2() {
-            // SAFETY: `popcnt` and fast `bmi2` verified above.
-            return unsafe { skip_rows_bw1_popcnt_bmi2(decoder, max_level, rows, max) };
-        }
-        // SAFETY: `popcnt` verified above.
-        return unsafe { skip_rows_bw1_popcnt(decoder, max_level, rows, max) };
+    struct Runner<'a, 'b> {
+        decoder: &'a mut HybridDecoder<'b>,
+        max_level: u8,
+        rows: usize,
+        max: usize,
     }
-    skip_rows_bw1_impl::<false>(decoder, max_level, rows, max)
+    impl KernelRunner for Runner<'_, '_> {
+        type Output = Result<RowSkip>;
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, tok: C) -> Result<RowSkip> {
+            skip_rows_bw1_impl(tok, self.decoder, self.max_level, self.rows, self.max)
+        }
+    }
+    crate::dispatch_tiers!(
+        Runner {
+            decoder,
+            max_level,
+            rows,
+            max,
+        };
+        when cfg!(not(miri)) => Avx2FastBmi2,
+        Popcnt,
+        Baseline
+    )
 }
 
 /// Direct 2-bit SWAR row skipping for `bit_width == 2` (`max_level >= 2`).
 #[inline(always)]
-fn skip_rows_bw2_impl<const BMI2: bool>(
+fn skip_rows_bw2_impl<C: CpuToken>(
+    tok: C,
     decoder: &mut HybridDecoder<'_>,
     max_level: u8,
     rows: usize,
@@ -505,23 +486,7 @@ fn skip_rows_bw2_impl<const BMI2: bool>(
                     let zeros = !(word | (word >> 1)) & valid_even;
                     let zc = zeros.count_ones() as usize;
                     if zc > rem {
-                        let bit_idx = {
-                            #[cfg(all(target_arch = "x86_64", not(miri)))]
-                            {
-                                if BMI2 {
-                                    // SAFETY: `BMI2 == true` is only instantiated
-                                    // inside `skip_rows_bw2_popcnt_bmi2`.
-                                    unsafe { select_nth_bit_bmi2(zeros, rem) }
-                                } else {
-                                    select_nth_bit_portable(zeros, rem)
-                                }
-                            }
-                            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
-                            {
-                                let _ = BMI2;
-                                select_nth_bit_portable(zeros, rem)
-                            }
-                        };
+                        let bit_idx = select_nth_bit(tok, zeros, rem);
                         if bad != 0 {
                             let prefix_mask = if bit_idx == 0 {
                                 0
@@ -555,44 +520,37 @@ fn skip_rows_bw2_impl<const BMI2: bool>(
     Ok(skip)
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "popcnt,bmi2")]
-fn skip_rows_bw2_popcnt_bmi2(
-    decoder: &mut HybridDecoder<'_>,
-    max_level: u8,
-    rows: usize,
-    max: usize,
-) -> Result<RowSkip> {
-    skip_rows_bw2_impl::<true>(decoder, max_level, rows, max)
-}
-
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "popcnt")]
-fn skip_rows_bw2_popcnt(
-    decoder: &mut HybridDecoder<'_>,
-    max_level: u8,
-    rows: usize,
-    max: usize,
-) -> Result<RowSkip> {
-    skip_rows_bw2_impl::<false>(decoder, max_level, rows, max)
-}
-
 fn skip_rows_bw2(
     decoder: &mut HybridDecoder<'_>,
     max_level: u8,
     rows: usize,
     max: usize,
 ) -> Result<RowSkip> {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if std::is_x86_feature_detected!("popcnt") {
-        if crate::cpu::has_fast_bmi2() {
-            // SAFETY: `popcnt` and fast `bmi2` verified above.
-            return unsafe { skip_rows_bw2_popcnt_bmi2(decoder, max_level, rows, max) };
-        }
-        // SAFETY: `popcnt` verified above.
-        return unsafe { skip_rows_bw2_popcnt(decoder, max_level, rows, max) };
+    struct Runner<'a, 'b> {
+        decoder: &'a mut HybridDecoder<'b>,
+        max_level: u8,
+        rows: usize,
+        max: usize,
     }
-    skip_rows_bw2_impl::<false>(decoder, max_level, rows, max)
+    impl KernelRunner for Runner<'_, '_> {
+        type Output = Result<RowSkip>;
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, tok: C) -> Result<RowSkip> {
+            skip_rows_bw2_impl(tok, self.decoder, self.max_level, self.rows, self.max)
+        }
+    }
+    crate::dispatch_tiers!(
+        Runner {
+            decoder,
+            max_level,
+            rows,
+            max,
+        };
+        when cfg!(not(miri)) => Avx2FastBmi2,
+        Popcnt,
+        Baseline
+    )
 }
 
 /// The number of `levels` at or above `v`.
@@ -754,17 +712,6 @@ fn check_nesting_fast<const BOUNDED: bool, const AVX2: bool>(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn check_nesting_fast_avx2<const BOUNDED: bool>(
-    def: &[u8],
-    rep: &[u8],
-    list_defs: &[u8],
-    prev_def: u8,
-) -> bool {
-    check_nesting_fast::<BOUNDED, true>(def, rep, list_defs, prev_def)
-}
-
 fn check_nesting_inner<const BOUNDED: bool>(
     def: &[u8],
     rep: &[u8],
@@ -792,19 +739,34 @@ fn check_nesting_inner<const BOUNDED: bool>(
         return check_nesting_slow(def, rep, list_defs, prev_def);
     }
 
-    let bad = {
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 support verified above.
-            unsafe { check_nesting_fast_avx2::<BOUNDED>(def, rep, list_defs, prev_def) }
-        } else {
-            check_nesting_fast::<BOUNDED, false>(def, rep, list_defs, prev_def)
+    struct Runner<'a, const B: bool> {
+        def: &'a [u8],
+        rep: &'a [u8],
+        list_defs: &'a [u8],
+        prev_def: u8,
+    }
+    impl<const B: bool> KernelRunner for Runner<'_, B> {
+        type Output = bool;
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, _tok: C) -> bool {
+            if C::HAS_AVX2 {
+                check_nesting_fast::<B, true>(self.def, self.rep, self.list_defs, self.prev_def)
+            } else {
+                check_nesting_fast::<B, false>(self.def, self.rep, self.list_defs, self.prev_def)
+            }
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            check_nesting_fast::<BOUNDED, false>(def, rep, list_defs, prev_def)
-        }
-    };
+    }
+    let bad = crate::dispatch_tiers!(
+        Runner::<BOUNDED> {
+            def,
+            rep,
+            list_defs,
+            prev_def,
+        };
+        Avx2Popcnt,
+        Baseline
+    );
     if !bad {
         return Ok(());
     }
@@ -992,7 +954,7 @@ impl SlotLevels<'_> {
 /// wrote: room for `n` bits is made first, and cut to those written after.
 #[inline(always)]
 fn append_words<R>(
-    out: &mut BitBufferBuilder,
+    out: &mut BitBuilder,
     n: usize,
     f: impl FnOnce(&mut BitSink<'_>) -> (R, usize),
 ) -> R {
@@ -1019,7 +981,7 @@ fn append_words<R>(
 pub fn slot_bits(
     levels: &SlotLevels<'_>,
     level: u8,
-    out: &mut BitBufferBuilder,
+    out: &mut BitBuilder,
 ) -> Result<(usize, usize)> {
     let n = levels.len()?;
     let Some(def) = levels.def else {
@@ -1040,24 +1002,57 @@ pub fn slot_bits(
     }
 
     let slot_rep = levels.slot_rep;
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
-        let bmi2 = crate::cpu::has_fast_bmi2();
-        return Ok(append_words(out, n, |out| {
-            let r = if bmi2 {
-                // SAFETY: AVX2, fast BMI2, and POPCNT verified above.
-                unsafe { slot_bits_avx2_pext(def, levels.rep, slot_def, slot_rep, level, out) }
-            } else {
-                // SAFETY: AVX2 and POPCNT verified above.
-                unsafe { slot_bits_avx2_swar(def, levels.rep, slot_def, slot_rep, level, out) }
-            };
-            (r, r.0)
-        }));
+    let rep = levels.rep;
+    struct Runner<'a, 'b> {
+        def: &'a [u8],
+        rep: Option<&'a [u8]>,
+        slot_def: u8,
+        slot_rep: u8,
+        level: u8,
+        out: &'a mut BitSink<'b>,
     }
+    impl KernelRunner for Runner<'_, '_> {
+        type Output = (usize, usize);
 
-    // Portable SIMD + SWAR bit-compression, a chunk of 64 levels at a time
+        #[inline(always)]
+        fn run<C: CpuToken>(self, tok: C) -> (usize, usize) {
+            if C::HAS_AVX2 {
+                slot_bits_impl::<C, true>(
+                    tok,
+                    self.def,
+                    self.rep,
+                    self.slot_def,
+                    self.slot_rep,
+                    self.level,
+                    self.out,
+                )
+            } else {
+                slot_bits_impl::<C, false>(
+                    tok,
+                    self.def,
+                    self.rep,
+                    self.slot_def,
+                    self.slot_rep,
+                    self.level,
+                    self.out,
+                )
+            }
+        }
+    }
     Ok(append_words(out, n, |out| {
-        let r = slot_bits_impl::<false, false>(def, levels.rep, slot_def, slot_rep, level, out);
+        let r = crate::dispatch_tiers!(
+            Runner {
+                def,
+                rep,
+                slot_def,
+                slot_rep,
+                level,
+                out,
+            };
+            Avx2FastBmi2,
+            Avx2Popcnt,
+            Baseline
+        );
         (r, r.0)
     }))
 }
@@ -1084,30 +1079,26 @@ fn slot_bits_all_slots_impl<const AVX2: bool>(
     (def.len(), set)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,popcnt")]
-fn slot_bits_all_slots_avx2(def: &[u8], level: u8, out: &mut BitSink<'_>) -> (usize, usize) {
-    slot_bits_all_slots_impl::<true>(def, level, out)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "popcnt")]
-fn slot_bits_all_slots_popcnt(def: &[u8], level: u8, out: &mut BitSink<'_>) -> (usize, usize) {
-    slot_bits_all_slots_impl::<false>(def, level, out)
-}
-
 #[inline]
 fn slot_bits_all_slots(def: &[u8], level: u8, out: &mut BitSink<'_>) -> (usize, usize) {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("popcnt") {
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 and POPCNT verified above.
-            return unsafe { slot_bits_all_slots_avx2(def, level, out) };
-        }
-        // SAFETY: POPCNT verified above.
-        return unsafe { slot_bits_all_slots_popcnt(def, level, out) };
+    struct Runner<'a, 'b> {
+        def: &'a [u8],
+        level: u8,
+        out: &'a mut BitSink<'b>,
     }
-    slot_bits_all_slots_impl::<false>(def, level, out)
+    impl KernelRunner for Runner<'_, '_> {
+        type Output = (usize, usize);
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, _tok: C) -> (usize, usize) {
+            if C::HAS_AVX2 {
+                slot_bits_all_slots_impl::<true>(self.def, self.level, self.out)
+            } else {
+                slot_bits_all_slots_impl::<false>(self.def, self.level, self.out)
+            }
+        }
+    }
+    crate::dispatch_tiers!(Runner { def, level, out }; Avx2Popcnt, Popcnt, Baseline)
 }
 
 /// Extracts the bits of `x` selected by `m` and packs them into the low
@@ -1142,7 +1133,8 @@ fn compress_bits_u64(mut x: u64, mut m: u64) -> u64 {
 /// The compaction of [`slot_bits`], parameterized by BMI2 `PEXT` and AVX2
 /// 32-byte level mask comparisons.
 #[inline(always)]
-fn slot_bits_impl<const PEXT: bool, const AVX2: bool>(
+fn slot_bits_impl<C: CpuToken, const AVX2: bool>(
+    tok: C,
     def: &[u8],
     rep: Option<&[u8]>,
     slot_def: u8,
@@ -1156,25 +1148,25 @@ fn slot_bits_impl<const PEXT: bool, const AVX2: bool>(
         None => {
             for d in chunks {
                 let is_slot = mask_ge::<AVX2>(d, slot_def);
-                slot_bits_chunk::<PEXT, AVX2>(d, is_slot, level, &mut acc, out);
+                slot_bits_chunk::<C, AVX2>(tok, d, is_slot, level, &mut acc, out);
             }
             if !rest.is_empty() {
                 let (d, bits) = mask::pad(rest);
                 let is_slot = mask_ge::<AVX2>(&d, slot_def) & bits;
-                slot_bits_chunk::<PEXT, AVX2>(&d, is_slot, level, &mut acc, out);
+                slot_bits_chunk::<C, AVX2>(tok, &d, is_slot, level, &mut acc, out);
             }
         }
         Some(rep) => {
             let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
             for (d, r) in chunks.iter().zip(rep_chunks) {
                 let is_slot = mask_ge::<AVX2>(d, slot_def) & mask_le::<AVX2>(r, slot_rep);
-                slot_bits_chunk::<PEXT, AVX2>(d, is_slot, level, &mut acc, out);
+                slot_bits_chunk::<C, AVX2>(tok, d, is_slot, level, &mut acc, out);
             }
             if !rest.is_empty() {
                 let (d, bits) = mask::pad(rest);
                 let (r, _) = mask::pad(rep_rest);
                 let is_slot = mask_ge::<AVX2>(&d, slot_def) & mask_le::<AVX2>(&r, slot_rep) & bits;
-                slot_bits_chunk::<PEXT, AVX2>(&d, is_slot, level, &mut acc, out);
+                slot_bits_chunk::<C, AVX2>(tok, &d, is_slot, level, &mut acc, out);
             }
         }
     }
@@ -1183,27 +1175,24 @@ fn slot_bits_impl<const PEXT: bool, const AVX2: bool>(
 
 /// A chunk of [`slot_bits_impl`], its slots `is_slot`: adds its slots and
 /// bits set to `acc`.
-#[inline]
-fn slot_bits_chunk<const PEXT: bool, const AVX2: bool>(
+#[inline(always)]
+fn slot_bits_chunk<C: CpuToken, const AVX2: bool>(
+    tok: C,
     d: &[u8; 64],
     is_slot: u64,
     level: u8,
     acc: &mut (usize, usize),
     out: &mut BitSink<'_>,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    if PEXT {
+    if C::HAS_FAST_BMI2 {
         let valid = mask_ge::<AVX2>(d, level);
-        // SAFETY: `PEXT == true` is only instantiated with BMI2 enabled.
-        let word = unsafe { std::arch::x86_64::_pext_u64(valid, is_slot) };
+        let word = tok.pext_u64(valid, is_slot);
         let k = is_slot.count_ones() as usize;
         acc.0 += k;
         acc.1 += word.count_ones() as usize;
         out.push(word, k);
         return;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = PEXT;
 
     if is_slot == 0 {
         return;
@@ -1225,32 +1214,6 @@ fn slot_bits_chunk<const PEXT: bool, const AVX2: bool>(
     let word = compress_bits_u64(valid, is_slot);
     acc.1 += word.count_ones() as usize;
     out.push(word, k);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi2,popcnt")]
-fn slot_bits_avx2_pext(
-    def: &[u8],
-    rep: Option<&[u8]>,
-    slot_def: u8,
-    slot_rep: u8,
-    level: u8,
-    out: &mut BitSink<'_>,
-) -> (usize, usize) {
-    slot_bits_impl::<true, true>(def, rep, slot_def, slot_rep, level, out)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,popcnt")]
-fn slot_bits_avx2_swar(
-    def: &[u8],
-    rep: Option<&[u8]>,
-    slot_def: u8,
-    slot_rep: u8,
-    level: u8,
-    out: &mut BitSink<'_>,
-) -> (usize, usize) {
-    slot_bits_impl::<false, true>(def, rep, slot_def, slot_rep, level, out)
 }
 
 /// The number of slots of `levels` (see [`SlotLevels`]).
@@ -1307,7 +1270,7 @@ pub fn list_offsets<O: Offset>(
     def: Option<&[u8]>,
     rep: &[u8],
     list: ListLevels,
-    mut validity: Option<&mut BitBufferBuilder>,
+    mut validity: Option<&mut BitBuilder>,
     offsets: &mut Vec<O>,
 ) -> Result<usize> {
     if let Some(def) = def
@@ -1379,7 +1342,7 @@ pub fn list_offsets<O: Offset>(
     // level. The window's first slot, the elements before the first start,
     // is then given back the base
     let len = offsets.len();
-    let bits = validity.as_deref().map(BitBufferBuilder::len);
+    let bits = validity.as_deref().map(BitBuilder::len);
     offsets.truncate(len - 1);
     let window = offsets.spare_capacity_mut();
     let lists = fill_offset_window(def, rep, list, base, window, validity.as_deref_mut());
@@ -1402,13 +1365,6 @@ pub fn list_offsets<O: Offset>(
     // old last offset and `starts` more
     unsafe { offsets.set_len(len + starts) };
     Ok(starts)
-}
-
-/// Extracts `x` at the set bits of `m` using BMI2 `PEXT`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2")]
-fn pext_u64(x: u64, m: u64) -> u64 {
-    std::arch::x86_64::_pext_u64(x, m)
 }
 
 /// Type-erased destination buffer for [`offset_window`], keeping only one
@@ -1488,7 +1444,7 @@ fn fill_offset_window<O: Offset>(
     list: ListLevels,
     base: usize,
     window: &mut [std::mem::MaybeUninit<O>],
-    validity: Option<&mut BitBufferBuilder>,
+    validity: Option<&mut BitBuilder>,
 ) -> usize {
     let mut out = if size_of::<O>() == size_of::<i32>() {
         // SAFETY: `O` is sealed to `i32` or `i64`; sizes match `i32`.
@@ -1529,29 +1485,57 @@ fn offset_window_erased(
     list: ListLevels,
     base: usize,
     window: &mut OffsetOut<'_>,
-    bits_out: Option<&mut BitBufferBuilder>,
+    bits_out: Option<&mut BitBuilder>,
 ) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    {
-        #[target_feature(enable = "avx2,popcnt")]
-        fn avx2_popcnt(
-            def: Option<&[u8]>,
-            rep: &[u8],
-            list: ListLevels,
-            base: usize,
-            window: &mut OffsetOut<'_>,
-            bits_out: Option<&mut BitBufferBuilder>,
-            use_pext: bool,
-        ) -> usize {
-            offset_window::<true>(def, rep, list, base, window, bits_out, use_pext)
-        }
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
-            let use_pext = bits_out.is_some() && crate::cpu::has_fast_bmi2();
-            // SAFETY: AVX2 and POPCNT are available, and `use_pext` checks fast BMI2.
-            return unsafe { avx2_popcnt(def, rep, list, base, window, bits_out, use_pext) };
+    struct Runner<'a, 'b> {
+        def: Option<&'a [u8]>,
+        rep: &'a [u8],
+        list: ListLevels,
+        base: usize,
+        window: &'a mut OffsetOut<'b>,
+        bits_out: Option<&'a mut BitBuilder>,
+    }
+    impl KernelRunner for Runner<'_, '_> {
+        type Output = usize;
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, tok: C) -> usize {
+            if C::HAS_AVX2 {
+                offset_window::<C, true>(
+                    tok,
+                    self.def,
+                    self.rep,
+                    self.list,
+                    self.base,
+                    self.window,
+                    self.bits_out,
+                )
+            } else {
+                offset_window::<C, false>(
+                    tok,
+                    self.def,
+                    self.rep,
+                    self.list,
+                    self.base,
+                    self.window,
+                    self.bits_out,
+                )
+            }
         }
     }
-    offset_window::<false>(def, rep, list, base, window, bits_out, false)
+    crate::dispatch_tiers!(
+        Runner {
+            def,
+            rep,
+            list,
+            base,
+            window,
+            bits_out,
+        };
+        Avx2FastBmi2,
+        Avx2Popcnt,
+        Baseline
+    )
 }
 
 /// The loop of [`list_offsets`]: writes the elements before each list start
@@ -1564,14 +1548,14 @@ fn offset_window_erased(
 /// which vectorizes), then a step per list start, its offset the elements
 /// before it.
 #[inline(always)]
-fn offset_window<const AVX2: bool>(
+fn offset_window<C: CpuToken, const AVX2: bool>(
+    tok: C,
     def: Option<&[u8]>,
     rep: &[u8],
     list: ListLevels,
     base: usize,
     window: &mut OffsetOut<'_>,
-    mut bits_out: Option<&mut BitBufferBuilder>,
-    use_pext: bool,
+    mut bits_out: Option<&mut BitBuilder>,
 ) -> usize {
     let ListLevels {
         slot_def,
@@ -1594,13 +1578,13 @@ fn offset_window<const AVX2: bool>(
             for r in chunks {
                 let start = !mask_ge::<AVX2>(r, list_rep);
                 let elem = mask_le::<AVX2>(r, list_rep);
-                w.chunk((start, elem, u64::MAX), window, None, false);
+                w.chunk(tok, (start, elem, u64::MAX), window, None);
             }
             if !rest.is_empty() {
                 let (r, bits) = mask::pad(rest);
                 let start = !mask_ge::<AVX2>(&r, list_rep) & bits;
                 let elem = mask_le::<AVX2>(&r, list_rep) & bits;
-                w.chunk((start, elem, u64::MAX), window, None, false);
+                w.chunk(tok, (start, elem, u64::MAX), window, None);
             }
         }
         Some(def) => {
@@ -1615,12 +1599,7 @@ fn offset_window<const AVX2: bool>(
                 } else {
                     0
                 };
-                w.chunk(
-                    (start, elem, present),
-                    window,
-                    bits_out.as_deref_mut(),
-                    use_pext,
-                );
+                w.chunk(tok, (start, elem, present), window, bits_out.as_deref_mut());
             }
             if !rest.is_empty() {
                 let (d, bits) = mask::pad(rest);
@@ -1632,12 +1611,7 @@ fn offset_window<const AVX2: bool>(
                 } else {
                     0
                 };
-                w.chunk(
-                    (start, elem, present),
-                    window,
-                    bits_out.as_deref_mut(),
-                    use_pext,
-                );
+                w.chunk(tok, (start, elem, present), window, bits_out.as_deref_mut());
             }
         }
     }
@@ -1661,15 +1635,15 @@ struct Window {
 
 impl Window {
     /// Takes the list starts of a chunk whose masks are `(start, elem,
-    /// present)`; with `use_pext`, gathers their validity with `pext` (which
-    /// the caller verified via `has_fast_bmi2`).
+    /// present)`, compressing validity via `tok.pext_u64` when fast BMI2 is
+    /// active and the portable prefix-XOR helper otherwise.
     #[inline(always)]
-    fn chunk(
+    fn chunk<C: CpuToken>(
         &mut self,
+        tok: C,
         (start, elem, present): (u64, u64, u64),
         window: &mut OffsetOut<'_>,
-        bits_out: Option<&mut BitBufferBuilder>,
-        use_pext: bool,
+        bits_out: Option<&mut BitBuilder>,
     ) {
         if start == 0 {
             self.elems += elem.count_ones() as usize;
@@ -1683,19 +1657,10 @@ impl Window {
                 present
             } else if (present & start) == start {
                 low_bits(n)
+            } else if C::HAS_FAST_BMI2 {
+                tok.pext_u64(present, start)
             } else {
-                #[cfg(target_arch = "x86_64")]
-                if use_pext {
-                    // SAFETY: caller verified BMI2 support before setting `use_pext`.
-                    unsafe { pext_u64(present, start) }
-                } else {
-                    compress_bits_u64(present, start)
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    let _ = use_pext;
-                    compress_bits_u64(present, start)
-                }
+                compress_bits_u64(present, start)
             };
             self.push(valid, n, bits_out);
         }
@@ -1704,7 +1669,7 @@ impl Window {
 
     /// Appends the low `n` (at most 64) bits of `word`, none above set.
     #[inline(always)]
-    fn push(&mut self, word: u64, n: usize, bits_out: &mut BitBufferBuilder) {
+    fn push(&mut self, word: u64, n: usize, bits_out: &mut BitBuilder) {
         if n == 0 {
             return;
         }
@@ -1779,7 +1744,7 @@ mod tests {
         out
     }
 
-    fn bits(b: &BitBufferBuilder) -> Vec<bool> {
+    fn bits(b: &BitBuilder) -> Vec<bool> {
         (0..b.len()).map(|i| b.get_bit(i)).collect()
     }
 
@@ -1920,7 +1885,7 @@ mod tests {
             };
             let level = rng.random_range(0..6);
             let want = slot_bits_reference(&levels, level, n);
-            let mut out = BitBufferBuilder::new(0);
+            let mut out = BitBuilder::new(0);
             let lead = rng.random_range(0..70);
             out.append_n(lead, true);
             let (slots, set) = slot_bits(&levels, level, &mut out).unwrap();
@@ -1936,7 +1901,7 @@ mod tests {
             slot_def: 0,
             slot_rep: 0,
         };
-        let mut out = BitBufferBuilder::new(0);
+        let mut out = BitBuilder::new(0);
         assert!(slot_bits(&levels, 1, &mut out).is_err());
         assert!(count_slots(&levels).is_err());
         assert_eq!(out.len(), 0);
@@ -1999,7 +1964,7 @@ mod tests {
             let (want_offsets, want_validity) =
                 list_reference(def.or_else(|| all_max.then_some(&max)), &rep, list, base);
             let mut offsets = vec![base];
-            let mut validity = BitBufferBuilder::new(0);
+            let mut validity = BitBuilder::new(0);
             let lists = list_offsets(def, &rep, list, Some(&mut validity), &mut offsets).unwrap();
             assert_eq!(offsets, want_offsets);
             assert_eq!(bits(&validity), want_validity);
@@ -2178,7 +2143,7 @@ mod tests {
         let rep: Vec<u8> = (0..=255).collect();
         let def: Vec<u8> = (0..=255).rev().collect();
         let mut offsets = vec![0];
-        let mut validity = BitBufferBuilder::new(0);
+        let mut validity = BitBuilder::new(0);
         list_offsets(Some(&def), &rep, list, Some(&mut validity), &mut offsets).unwrap();
         assert!(check_nesting(&def, &rep, &[1, 2, 3], 0).is_err());
     }
@@ -2433,7 +2398,7 @@ mod tests {
         let def_zero_starts = vec![0u8; 200];
         let rep_zero_starts = vec![0u8; 200];
         let mut offs = vec![7i32];
-        let mut val = BitBufferBuilder::new(0);
+        let mut val = BitBuilder::new(0);
         val.append(true);
         let n = list_offsets(
             Some(&def_zero_starts),
@@ -2465,7 +2430,7 @@ mod tests {
         for (def, rep) in &patterns {
             let (want_offs, want_val) = ref_list_offsets(def.as_deref(), rep, list, 5);
             let mut got_offs = vec![5i32];
-            let mut got_val = BitBufferBuilder::new(0);
+            let mut got_val = BitBuilder::new(0);
             let count =
                 list_offsets(def.as_deref(), rep, list, Some(&mut got_val), &mut got_offs).unwrap();
             assert_eq!(count, want_val.len());
@@ -2494,7 +2459,7 @@ mod tests {
             }
             let (want_offs, want_val) = ref_list_offsets(Some(&def), &rep, list, 11);
             let mut got_offs = vec![11i32];
-            let mut got_val = BitBufferBuilder::new(0);
+            let mut got_val = BitBuilder::new(0);
             let count =
                 list_offsets(Some(&def), &rep, list, Some(&mut got_val), &mut got_offs).unwrap();
             assert_eq!(count, want_val.len(), "len={len}");
@@ -2535,7 +2500,7 @@ mod tests {
             slot_def: 1,
             slot_rep: 0,
         };
-        let mut got = BitBufferBuilder::new(0);
+        let mut got = BitBuilder::new(0);
         let (slots, set) = slot_bits(&levels, 2, &mut got).unwrap();
 
         let want: Vec<bool> = def

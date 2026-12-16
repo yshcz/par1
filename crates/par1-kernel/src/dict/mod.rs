@@ -2,9 +2,10 @@
 //!
 //! Split cleanly between the write path and the read path:
 //!
-//! - **Write-side interning**: [`fixed`] ([`FixedDictionary`]), [`bytes`]
-//!   ([`ByteDictionary`]), and [`hash`] map values to compact dictionary keys
-//!   while building a column chunk's dictionary page.
+//! - **Write-side interning**: [`fixed`] ([`FixedDictionary`]), [`wide`]
+//!   ([`WideTable`]), [`bytes`] ([`ByteDictionary`]), and [`hash`] map values
+//!   to compact dictionary keys while building a column chunk's dictionary
+//!   page.
 //! - **Read-side value resolution**: [`gather`] resolves RLE/bit-packed index
 //!   streams against a decoded dictionary into flat primitive, offset, or view
 //!   buffers.
@@ -19,6 +20,7 @@ pub mod fixed;
 pub mod gather;
 pub mod hash;
 pub mod keys;
+pub mod wide;
 
 pub use bytes::ByteDictionary;
 pub use filter::{
@@ -26,6 +28,7 @@ pub use filter::{
     match_keys_bitset64_words,
 };
 pub use fixed::{Bits, FixedDictionary, FixedValue};
+pub use wide::WideTable;
 
 /// Hints that `*p` will be read soon.
 #[inline(always)]

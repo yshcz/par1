@@ -1,7 +1,7 @@
 use arrow_array::types::Int8Type;
 use arrow_array::{DictionaryArray, Int32Array, ListArray, StructArray};
 use arrow_buffer::NullBuffer;
-use par1_ir::buffer::RawBuf;
+use par1_ir::buffer::{IrBuf, RawBuf};
 use par1_ir::offset::Offsets;
 use par1_ir::schema::{DictKey, IrField, IrMap, IrType as I};
 use par1_ir::values::{DictKeys, Dictionary, SharedDict, Utf8Views};
@@ -17,15 +17,9 @@ fn dictionary_type() -> I {
 }
 
 fn dictionary(values: SharedDict) -> IrColumn {
-    let leaf = Dictionary::try_new(
-        DictKeys::I8(IrBuf::from_vec(vec![0, 1])),
-        values,
-        0,
-        2,
-        None,
-    )
-    .unwrap();
-    IrColumn::from_dict(leaf)
+    let leaf =
+        Dictionary::try_new(DictKeys::I8(IrBuf::from_vec(vec![0, 1])), values, 0, 2).unwrap();
+    IrColumn::from_dict(leaf, None).unwrap()
 }
 
 fn values(start: i32) -> SharedDict {
@@ -159,7 +153,7 @@ fn an_outer_dictionary_hit_skips_its_descendant_slots() {
 fn bitmap_round_trip_shares_storage_and_sliced_bit_offset() {
     let values = vec![0b1011_0101, 0b0101_0110];
     let address = values.as_ptr();
-    let bitmap = Bitmap::try_new(IrBuf::from_vec(values), 5, 8).unwrap();
+    let bitmap = BitBuf::try_new(RawBuf::from_vec(values), 5, 8).unwrap();
     let array = bitmap_to_boolean_array(bitmap);
     assert_eq!(array.values().inner().as_ptr(), address);
     let sliced = array.slice(2, 4);

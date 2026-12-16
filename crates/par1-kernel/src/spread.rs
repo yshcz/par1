@@ -25,22 +25,27 @@
 //! its batch size.
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::Mask;
-use par1_ir::Offset;
 use par1_ir::bit::BitChunks;
+use par1_ir::{BitSlice, Offset, Pod};
 
 use crate::buffers::reserve;
-use crate::validity::SPARSE_WORD;
+use crate::compact::SPARSE_WORD;
 
-/// Counts the bitmap itself before it authorizes any unchecked dense reads.
+/// Ensures `mask` carries a verified valid-row count before unchecked dense
+/// reads by trusting counts already verified in [`par1_ir::BitCount`] and
+/// popcounting unknown windows once.
 #[inline]
-pub(crate) fn exact_mask<'a>(mask: &Mask<'a>) -> Result<Mask<'a>> {
-    Ok(mask.window_with_valid(0, mask.len(), mask.chunks().count_ones())?)
+pub(crate) fn exact_mask<'a>(mask: &BitSlice<'a>) -> BitSlice<'a> {
+    // `par1_ir::BitCount` can only enter the verified state inside `par1-ir`
+    // (via popcount or word-counting builders) or through an explicit `unsafe`
+    // assertion matching this exact window, so `verify()` returns an exact
+    // valid-row count without rescanning already-verified masks.
+    mask.verify()
 }
 
-/// Checks the actual bits against the number of dense values.
-pub(crate) fn checked_dense<'a>(validity: &Mask<'a>, dense: usize) -> Result<Mask<'a>> {
-    let validity = exact_mask(validity)?;
+/// Checks the verified set-bit count against the number of dense values.
+pub(crate) fn checked_dense<'a>(validity: &BitSlice<'a>, dense: usize) -> Result<BitSlice<'a>> {
+    let validity = exact_mask(validity);
     let actual = validity.valid_count();
     if dense != actual {
         return Err(ParquetError::invalid_input_fmt(format_args!(
@@ -51,7 +56,7 @@ pub(crate) fn checked_dense<'a>(validity: &Mask<'a>, dense: usize) -> Result<Mas
 }
 
 #[inline]
-fn chunks<'a>(validity: &Mask<'a>) -> BitChunks<'a> {
+fn chunks<'a>(validity: &BitSlice<'a>) -> BitChunks<'a> {
     validity.bit_chunks()
 }
 
@@ -65,7 +70,7 @@ fn chunks<'a>(validity: &Mask<'a>) -> BitChunks<'a> {
 /// bitmap.
 #[inline(always)]
 pub(crate) unsafe fn scatter<T: Copy + Default>(
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     dst: *mut T,
     read: impl Fn(usize) -> T,
 ) {
@@ -83,7 +88,7 @@ pub(crate) unsafe fn scatter<T: Copy + Default>(
 /// bitmap.
 #[inline(always)]
 pub(crate) unsafe fn scatter_with_default<T: Copy>(
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     dst: *mut T,
     default: T,
     read: impl Fn(usize) -> T,
@@ -224,7 +229,7 @@ unsafe fn scatter_word_default<T: Copy>(
 /// the bitmap.
 #[inline]
 pub(crate) unsafe fn scatter_dense<T: Copy + Default>(
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     dst: *mut T,
     src: *const T,
 ) {
@@ -262,7 +267,7 @@ mod avx2 {
         _mm256_loadu_si256, _mm256_permutevar8x32_epi32, _mm256_storeu_si256,
     };
 
-    use super::{Mask, chunks, scatter_word, spread_word_back_scalar, spread_word_back_unit};
+    use super::{BitSlice, chunks, scatter_word, spread_word_back_scalar, spread_word_back_unit};
 
     /// For each 8-bit group, byte `j` is the number of set bits below bit `j`:
     /// the dense value of slot `j` if it is valid.
@@ -340,7 +345,7 @@ mod avx2 {
             8 => unsafe { std::mem::transmute_copy::<T, u64>(&T::default()) == 0 },
             _ => false,
         };
-        zero && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt")
+        zero && crate::dispatch::has_avx2()
     }
 
     /// [`super::scatter_dense`] of 4-byte values.
@@ -349,7 +354,7 @@ mod avx2 {
     ///
     /// That of `scatter_dense`, and AVX2 and POPCNT are available.
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn scatter4(validity: &Mask<'_>, dst: *mut u32, src: *const u32) {
+    pub(super) unsafe fn scatter4(validity: &BitSlice<'_>, dst: *mut u32, src: *const u32) {
         // SAFETY: the caller's, as in `scatter8`, with groups of 8 slots
         // reading 8 dense values
         unsafe {
@@ -374,7 +379,7 @@ mod avx2 {
     ///
     /// That of `scatter_dense`, and AVX2 and POPCNT are available.
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn scatter8(validity: &Mask<'_>, dst: *mut u64, src: *const u64) {
+    pub(super) unsafe fn scatter8(validity: &BitSlice<'_>, dst: *mut u64, src: *const u64) {
         // SAFETY: the caller's; `words` hands out the words with at least
         // 8 dense values after their own, so each group of 4 slots reads its
         // 4 dense values from `src` within them, and writes its 4 slots of
@@ -406,7 +411,7 @@ mod avx2 {
     /// That of `scatter_dense`.
     #[inline(always)]
     unsafe fn words<T: Copy + Default>(
-        validity: &Mask<'_>,
+        validity: &BitSlice<'_>,
         dst: *mut T,
         src: *const T,
         mixed: impl Fn(u64, *mut T, *const T),
@@ -454,7 +459,7 @@ mod avx2 {
     /// `validity.valid_count()` are initialized. AVX2 and POPCNT are
     /// available.
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn in_place4(validity: &Mask<'_>, p: *mut u32) {
+    pub(super) unsafe fn in_place4(validity: &BitSlice<'_>, p: *mut u32) {
         // SAFETY: the caller's, as in `in_place8`, with groups of 8 slots
         // reading the 8 dense values that end at theirs
         unsafe {
@@ -483,7 +488,7 @@ mod avx2 {
     ///
     /// That of [`in_place4`].
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn in_place8(validity: &Mask<'_>, p: *mut u64) {
+    pub(super) unsafe fn in_place8(validity: &BitSlice<'_>, p: *mut u64) {
         // SAFETY: the caller's; `words_back` hands out the words with at
         // least 8 dense values before their own, and each group of 4 slots,
         // from the last, loads the 4 dense values that end at its own (none
@@ -515,7 +520,7 @@ mod avx2 {
     /// That of [`in_place4`].
     #[inline(always)]
     unsafe fn words_back<T: Copy + Default>(
-        validity: &Mask<'_>,
+        validity: &BitSlice<'_>,
         p: *mut T,
         mixed: impl Fn(u64, usize, usize),
     ) {
@@ -552,7 +557,11 @@ mod avx2 {
 /// at the valid slots and `T::default()` at the null ones.
 ///
 /// Returns an error unless `dense` has one value per valid slot.
-pub fn spread<T: Copy + Default>(dense: &[T], validity: &Mask<'_>, out: &mut Vec<T>) -> Result<()> {
+pub fn spread<T: Copy + Default>(
+    dense: &[T],
+    validity: &BitSlice<'_>,
+    out: &mut Vec<T>,
+) -> Result<()> {
     let validity = &checked_dense(validity, dense.len())?;
     let len = validity.len();
     reserve(out, len)?;
@@ -571,10 +580,10 @@ pub fn spread<T: Copy + Default>(dense: &[T], validity: &Mask<'_>, out: &mut Vec
 /// null slots.
 ///
 /// Returns an error unless `values[start..]` has one value per valid slot.
-pub fn spread_in_place<T: Copy + Default + 'static>(
+pub fn spread_in_place<T: Pod + Default>(
     values: &mut Vec<T>,
     start: usize,
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
 ) -> Result<()> {
     let dense = values.len().checked_sub(start).ok_or_else(|| {
         ParquetError::invalid_input_fmt(format_args!(
@@ -588,14 +597,14 @@ pub fn spread_in_place<T: Copy + Default + 'static>(
     // SAFETY: `start <= values.len()`
     let p = unsafe { values.as_mut_ptr().add(start) };
 
-    if crate::dict::gather::is_erased_pod::<T>() {
+    if crate::dict::gather::is_erased_width::<T>() {
         let default = T::default();
         let aligned = crate::dict::gather::is_erased_aligned::<T>();
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = aligned && avx2::applies::<T>();
         #[cfg(not(target_arch = "x86_64"))]
         let use_avx2 = false;
-        // SAFETY: `is_erased_pod::<T>()` guarantees padding-free layout matching
+        // SAFETY: `T: Pod` guarantees padding-free layout matching
         // `size_of::<T>()`, `aligned` reflects `align_of::<T>() >= align_of::<U>()`,
         // and `p` holds `valid` dense values and `len` writable slots.
         unsafe {
@@ -629,7 +638,7 @@ pub fn spread_bytes_in_place(
     values: &mut Vec<u8>,
     start: usize,
     width: usize,
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
 ) -> Result<()> {
     if width == 0 {
         return Err(ParquetError::invalid_input(
@@ -715,7 +724,7 @@ pub fn spread_bytes_in_place(
 
 #[cold]
 #[inline(never)]
-unsafe fn spread_in_place_fallback<T: Copy + Default>(p: *mut T, validity: &Mask<'_>) {
+unsafe fn spread_in_place_fallback<T: Copy + Default>(p: *mut T, validity: &BitSlice<'_>) {
     let valid = validity.valid_count();
     let chunks = chunks(validity);
     let words = chunks.chunk_len();
@@ -749,7 +758,7 @@ unsafe fn spread_in_place_fallback<T: Copy + Default>(p: *mut T, validity: &Mask
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) unsafe fn scatter_u128_zero(
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     dst: *mut u128,
     read: impl Fn(usize) -> core::arch::x86_64::__m128i,
 ) {
@@ -837,7 +846,7 @@ pub(crate) unsafe fn scatter_u128_zero(
 
 #[inline(never)]
 #[cfg(target_arch = "x86_64")]
-unsafe fn spread_in_place_u128_sse2(p: *mut u128, validity: &Mask<'_>, default: u128) {
+unsafe fn spread_in_place_u128_sse2(p: *mut u128, validity: &BitSlice<'_>, default: u128) {
     use core::arch::x86_64::{
         __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi32, _mm_setzero_si128,
         _mm_storeu_si128,
@@ -940,7 +949,7 @@ unsafe fn spread_in_place_u128_sse2(p: *mut u128, validity: &Mask<'_>, default: 
 unsafe fn spread_in_place_width(
     width: usize,
     p: *mut u8,
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
     default: *const u8,
     aligned: bool,
     use_avx2: bool,
@@ -959,7 +968,7 @@ unsafe fn spread_in_place_width(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = use_avx2;
 
-    // SAFETY: caller verified `is_erased_pod`, so `width` is one of the seven
+    // SAFETY: caller verified `is_erased_width`, so `width` is one of the seven
     // scalar units and `p` / `default` are valid for unaligned accesses
     // (and aligned for `U` when `aligned` is true).
     unsafe {
@@ -1008,7 +1017,12 @@ unsafe fn spread_in_place_width(
 }
 
 #[inline(never)]
-unsafe fn spread_in_place_unit<U: Copy>(p: *mut U, validity: &Mask<'_>, default: U, aligned: bool) {
+unsafe fn spread_in_place_unit<U: Copy>(
+    p: *mut U,
+    validity: &BitSlice<'_>,
+    default: U,
+    aligned: bool,
+) {
     let valid = validity.valid_count();
     let chunks = chunks(validity);
     let words = chunks.chunk_len();
@@ -1132,7 +1146,7 @@ unsafe fn spread_word_back_unit<U: Copy>(
 pub fn spread_offsets_in_place<O: Offset>(
     offsets: &mut Vec<O>,
     start: usize,
-    validity: &Mask<'_>,
+    validity: &BitSlice<'_>,
 ) -> Result<()> {
     let dense = offsets
         .len()
@@ -1221,9 +1235,9 @@ unsafe fn spread_offsets_word_back<O: Copy>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::compact::tests::mixed_validity;
     use crate::test_sizes::{StdRng, or_miri};
-    use crate::validity::tests::mixed_validity;
-    use par1_ir::bitmap::BitBufferBuilder;
+    use par1_ir::bitmap::BitBuilder;
     use rand::prelude::*;
 
     /// Random validity of `n` slots after `shift` bits, as a bitmap and bools.
@@ -1237,7 +1251,7 @@ pub(crate) mod tests {
         for v in &mut all[..shift] {
             *v = rng.random();
         }
-        let mut b = BitBufferBuilder::new(shift + n);
+        let mut b = BitBuilder::new(shift + n);
         b.append_slice(&all);
         // Trailing bytes past the bits must not matter
         let mut bits = b.as_slice().to_vec();
@@ -1256,14 +1270,14 @@ pub(crate) mod tests {
 
     #[test]
     fn validity_bounds() {
-        assert!(Mask::try_new(&[0xff], 0, 8).is_ok());
-        assert!(Mask::try_new(&[0xff], 1, 8).is_err());
-        assert!(Mask::try_new(&[], 0, 0).is_ok());
-        assert!(Mask::try_new(&[], usize::MAX, 1).is_err());
-        assert!(Mask::try_new(&[0xff; 2], 3, usize::MAX).is_err());
-        assert_eq!(Mask::try_new(&[0b1011], 1, 3).unwrap().valid_count(), 2);
+        assert!(BitSlice::try_new(&[0xff], 0, 8).is_ok());
+        assert!(BitSlice::try_new(&[0xff], 1, 8).is_err());
+        assert!(BitSlice::try_new(&[], 0, 0).is_ok());
+        assert!(BitSlice::try_new(&[], usize::MAX, 1).is_err());
+        assert!(BitSlice::try_new(&[0xff; 2], 3, usize::MAX).is_err());
+        assert_eq!(BitSlice::try_new(&[0b1011], 1, 3).unwrap().valid_count(), 2);
         assert_eq!(
-            Mask::try_new(&[0b101], 0, 3)
+            BitSlice::try_new(&[0b101], 0, 3)
                 .unwrap()
                 .window(1, 2)
                 .unwrap()
@@ -1286,7 +1300,7 @@ pub(crate) mod tests {
         for _ in 0..or_miri(600, 12) {
             let n = lengths(&mut rng);
             let (bits, shift, valid) = random_validity(&mut rng, n);
-            let validity = Mask::try_new(&bits, shift, n).unwrap();
+            let validity = BitSlice::try_new(&bits, shift, n).unwrap();
             let count = valid.iter().filter(|&&v| v).count();
             assert_eq!(validity.valid_count(), count);
             let dense: Vec<u64> = (0..count).map(|_| rng.random_range(1..u64::MAX)).collect();
@@ -1324,13 +1338,13 @@ pub(crate) mod tests {
     /// them, unrolled, and the last ones.
     #[test]
     fn long_validities_of_every_density() {
-        fn check<T: Copy + Default + PartialEq + std::fmt::Debug + 'static>(
+        fn check<T: Pod + Default + PartialEq + std::fmt::Debug>(
             rng: &mut StdRng,
             value: impl Fn(usize) -> T,
         ) {
             let n = rng.random_range(0..or_miri(5000, 1500));
             let (bits, shift, valid) = random_validity(rng, n);
-            let validity = Mask::try_new(&bits, shift, n).unwrap();
+            let validity = BitSlice::try_new(&bits, shift, n).unwrap();
             let dense: Vec<T> = (0..validity.valid_count()).map(&value).collect();
             let expected = model(&dense, &valid);
             let mut out = vec![value(9999)];
@@ -1358,10 +1372,10 @@ pub(crate) mod tests {
         for _ in 0..or_miri(300, 15) {
             let total = rng.random_range(0..600);
             let all: Vec<bool> = (0..total).map(|_| rng.random_bool(0.6)).collect();
-            let buffer = crate::validity::tests::bitmap(&all);
+            let buffer = crate::compact::tests::bitmap(&all);
             let start = rng.random_range(0..=total);
             let len = rng.random_range(0..=total - start);
-            let validity = Mask::try_new(buffer.as_slice(), 0, total)
+            let validity = BitSlice::try_new(buffer.as_slice(), 0, total)
                 .unwrap()
                 .window(start, len)
                 .unwrap();
@@ -1389,22 +1403,24 @@ pub(crate) mod tests {
 
     /// Contract A: on every error the outputs are as they were.
     #[test]
-    fn a_cached_count_cannot_authorize_dense_reads() {
-        let mask = Mask::with_valid(&[0b11], 0, 2, 1).unwrap();
-        let mut out = vec![5i32];
-        assert!(spread(&[7], &mask, &mut out).is_err());
-        assert_eq!(out, [5]);
-        assert!(spread_in_place(&mut out, 0, &mask).is_err());
-        assert_eq!(out, [5]);
-        let mut offsets = vec![0i32, 1];
-        assert!(spread_offsets_in_place(&mut offsets, 0, &mask).is_err());
-        assert_eq!(offsets, [0, 1]);
+    fn short_dense_input_fails_for_unverified_and_verified_masks() {
+        let unverified = BitSlice::try_new(&[0b11], 0, 2).unwrap();
+        for mask in [unverified, unverified.verify()] {
+            let mut out = vec![5i32];
+            assert!(spread(&[7], &mask, &mut out).is_err());
+            assert_eq!(out, [5]);
+            assert!(spread_in_place(&mut out, 0, &mask).is_err());
+            assert_eq!(out, [5]);
+            let mut offsets = vec![0i32, 1];
+            assert!(spread_offsets_in_place(&mut offsets, 0, &mask).is_err());
+            assert_eq!(offsets, [0, 1]);
+        }
     }
 
     #[test]
     fn errors_leave_outputs_unchanged() {
         let bits = [0b1011_0110u8; 4];
-        let validity = Mask::try_new(&bits, 1, 30).unwrap();
+        let validity = BitSlice::try_new(&bits, 1, 30).unwrap();
         let mut out = vec![1u64, 2];
         assert!(spread(&[5; 3], &validity, &mut out).is_err());
         assert_eq!(out, [1, 2]);
@@ -1424,7 +1440,7 @@ pub(crate) mod tests {
         for _ in 0..or_miri(600, 20) {
             let n = lengths(&mut rng);
             let (bits, shift, valid) = random_validity(&mut rng, n);
-            let validity = Mask::try_new(&bits, shift, n).unwrap();
+            let validity = BitSlice::try_new(&bits, shift, n).unwrap();
             let count = validity.valid_count();
             let base = rng.random_range(0..100i32);
             let mut dense = vec![base];
@@ -1470,14 +1486,14 @@ pub(crate) mod tests {
         }
         bits[24] = 0b0101_1011;
         let len = 199usize;
-        let validity = Mask::try_new(&bits, 0, len).unwrap();
+        let validity = BitSlice::try_new(&bits, 0, len).unwrap();
         let valid: Vec<bool> = (0..len)
             .map(|i| (bits[i / 8] >> (i % 8)) & 1 != 0)
             .collect();
         let dense_len = validity.valid_count();
 
-        fn check<T: Copy + Default + PartialEq + std::fmt::Debug + 'static>(
-            validity: &Mask<'_>,
+        fn check<T: Pod + Default + PartialEq + std::fmt::Debug>(
+            validity: &BitSlice<'_>,
             valid: &[bool],
             dense_len: usize,
             make: impl Fn(usize) -> T,
@@ -1527,7 +1543,7 @@ pub(crate) mod tests {
         for width in [1usize, 3, 4, 7, 16, 19] {
             for len in [0usize, 1, 63, 64, 65, 128] {
                 let (bits, shift, valid) = random_validity(&mut rng, len);
-                let validity = Mask::try_new(&bits, shift, len).unwrap();
+                let validity = BitSlice::try_new(&bits, shift, len).unwrap();
                 let count = validity.valid_count();
                 let dense: Vec<u8> = (0..count * width).map(|i| (i * 31 + 7) as u8).collect();
                 let mut expected = vec![0xEE, 0xDD, 0xCC];
@@ -1546,7 +1562,7 @@ pub(crate) mod tests {
                 assert_eq!(got, expected, "width={width} len={len}");
             }
         }
-        let mask = Mask::try_new(&[0b0101u8], 0, 4).unwrap();
+        let mask = BitSlice::try_new(&[0b0101u8], 0, 4).unwrap();
         let mut buf = vec![1u8, 2, 3];
         assert!(spread_bytes_in_place(&mut buf, 0, 0, &mask).is_err());
         assert!(spread_bytes_in_place(&mut buf, 4, 2, &mask).is_err());

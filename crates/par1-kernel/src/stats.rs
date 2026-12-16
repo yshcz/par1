@@ -1,4 +1,48 @@
-//! Prefix-key accelerated min / max tracking for byte strings.
+//! Prefix-key accelerated min / max tracking for byte strings and dispatched
+//! slice min / max folding.
+
+use crate::dispatch::{CpuToken, KernelRunner};
+
+/// Returns the `(min, max)` of `key(v)` over `values` folded from `(highest,
+/// lowest)`, dispatching once per call to AVX2 on `x86_64` where baseline lacks
+/// 64-bit compares and 32-bit min/max.
+#[inline(always)]
+pub fn fold_min_max<T: Copy, K: Copy + Ord>(
+    values: &[T],
+    key: impl Fn(T) -> K,
+    lowest: K,
+    highest: K,
+) -> (K, K) {
+    struct Runner<'a, T, F, K> {
+        values: &'a [T],
+        key: F,
+        lowest: K,
+        highest: K,
+    }
+    impl<T: Copy, F: Fn(T) -> K, K: Copy + Ord> KernelRunner for Runner<'_, T, F, K> {
+        type Output = (K, K);
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, _token: C) -> (K, K) {
+            self.values
+                .iter()
+                .fold((self.highest, self.lowest), |(min, max), v| {
+                    let k = (self.key)(*v);
+                    (min.min(k), max.max(k))
+                })
+        }
+    }
+    crate::dispatch_tiers!(
+        Runner {
+            values,
+            key,
+            lowest,
+            highest,
+        };
+        Avx2Popcnt,
+        Baseline
+    )
+}
 
 /// The ranges of the smallest and the largest of some values in their data buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,5 +340,29 @@ mod tests {
                 prefix_key(a)
             );
         }
+    }
+
+    #[test]
+    fn fold_min_max_matches_iterator() {
+        let signed: Vec<i64> = (0..131i64)
+            .map(|i| i.wrapping_mul(-37_123_457).wrapping_add(19))
+            .collect();
+        for len in [0usize, 1, 7, 16, 64, 131] {
+            let slice = &signed[..len];
+            let got = fold_min_max(slice, |v| v, i64::MIN, i64::MAX);
+            let want = slice
+                .iter()
+                .fold((i64::MAX, i64::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            assert_eq!(got, want, "len={len}");
+        }
+        let wide: Vec<[u8; 4]> = (0..97u32)
+            .map(|i| (i ^ 0xA5A5_5A5A).to_le_bytes())
+            .collect();
+        let got = fold_min_max(&wide, u32::from_le_bytes, u32::MIN, u32::MAX);
+        let want = wide
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .fold((u32::MAX, u32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        assert_eq!(got, want);
     }
 }

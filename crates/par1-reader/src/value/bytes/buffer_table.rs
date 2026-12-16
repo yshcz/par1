@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::RawBuf;
-use par1_ir::buffer::{BufPool, IrBuf, MutRawBuf};
+use par1_ir::buffer::{ColumnPool, DEFAULT_POOL_SLOT_CAP_BYTES, IrBuf};
 
 use super::KEPT_ROOM;
 use crate::page::{PagePool, pooled_bytes};
@@ -578,22 +578,20 @@ impl PooledArena {
         table.seal_packed(|| storage);
     }
 
-    pub(super) fn prepare_pool(&mut self, pool: &mut BufPool, slot: usize) {
-        self.pool_max_slot_bytes = Some(pool.max_slot_bytes());
+    pub(super) fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
+        self.pool_max_slot_bytes = Some(DEFAULT_POOL_SLOT_CAP_BYTES);
         if self.buf.is_empty() && self.buf.capacity() == 0 {
-            let packed = pool.take_vec::<u8>(slot);
+            let packed = pool.take_view_slab();
             if packed.capacity() > 0 {
                 self.buf = packed;
             }
         }
     }
 
-    pub(super) fn release_pool(&mut self, pool: &mut BufPool, slot: usize) {
+    pub(super) fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
         self.pool_max_slot_bytes = None;
-        if self.buf.is_empty()
-            && let Some(spare) = MutRawBuf::from_vec(std::mem::take(&mut self.buf))
-        {
-            pool.put(slot, spare);
+        if self.buf.is_empty() {
+            let _ = pool.put_view_slab(std::mem::take(&mut self.buf));
         }
     }
 

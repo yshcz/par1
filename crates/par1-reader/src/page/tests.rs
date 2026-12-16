@@ -1169,18 +1169,18 @@ fn pinned_slice_drops_dependent_before_owner_on_normal_and_error_paths() {
 #[test]
 fn aligned_buf_alignment_zero_cap_and_init_hwm() {
     // Zero-capacity allocation must never touch the allocator and drops cleanly.
-    let empty = AlignedBuf::empty();
+    let empty = InitBuf::empty_aligned(PAGE_ALIGN);
     assert_eq!(empty.capacity(), 0);
     assert_eq!(empty.init_len(), 0);
     assert_eq!(empty.as_init_slice(0), &[]);
-    let empty2 = AlignedBuf::try_with_capacity(0).unwrap();
+    let empty2 = InitBuf::try_with_capacity_aligned(0, PAGE_ALIGN).unwrap();
     assert_eq!(empty2.capacity(), 0);
     drop(empty);
     drop(empty2);
 
     // Non-zero capacities round up to 64B multiples and satisfy 64B alignment.
     for req in [1usize, 7, 63, 64, 65, 4096, 65_537, 131_072] {
-        let mut buf = AlignedBuf::try_with_capacity(req).unwrap();
+        let mut buf = InitBuf::try_with_capacity_aligned(req, PAGE_ALIGN).unwrap();
         assert!(buf.capacity() >= req);
         assert_eq!(buf.capacity() % 64, 0);
         assert_eq!((buf.as_ptr() as usize) % 64, 0);
@@ -1211,13 +1211,13 @@ fn size_classed_page_pool_lifo_eviction_and_concurrency() {
     let pool = PagePool::with_limits(8, 1 << 20);
 
     // Size-class placement + LIFO locality + fit bounds.
-    let mut b_small = AlignedBuf::try_with_capacity(16 << 10).unwrap();
+    let mut b_small = InitBuf::try_with_capacity_aligned(16 << 10, PAGE_ALIGN).unwrap();
     b_small.zero_fill_to(16 << 10);
     let ptr_small = b_small.as_ptr() as usize;
 
-    let mut b_med_1 = AlignedBuf::try_with_capacity(128 << 10).unwrap();
+    let mut b_med_1 = InitBuf::try_with_capacity_aligned(128 << 10, PAGE_ALIGN).unwrap();
     b_med_1.zero_fill_to(128 << 10);
-    let mut b_med_2 = AlignedBuf::try_with_capacity(128 << 10).unwrap();
+    let mut b_med_2 = InitBuf::try_with_capacity_aligned(128 << 10, PAGE_ALIGN).unwrap();
     b_med_2.zero_fill_to(128 << 10);
     let ptr_med_2 = b_med_2.as_ptr() as usize;
 
@@ -1243,7 +1243,7 @@ fn size_classed_page_pool_lifo_eviction_and_concurrency() {
 
     // Eviction enforces `max_buffers` and `max_bytes`.
     for _ in 0..16 {
-        let buf = AlignedBuf::try_with_capacity(96 << 10).unwrap();
+        let buf = InitBuf::try_with_capacity_aligned(96 << 10, PAGE_ALIGN).unwrap();
         pool.release_aligned(buf);
     }
     assert!(pool.len() <= 8);
@@ -1260,7 +1260,7 @@ fn size_classed_page_pool_lifo_eviction_and_concurrency() {
                 let sz = sizes[(tid + iter) % sizes.len()];
                 let mut buf = p
                     .acquire_aligned(sz)
-                    .unwrap_or_else(|| AlignedBuf::try_with_capacity(sz).unwrap());
+                    .unwrap_or_else(|| InitBuf::try_with_capacity_aligned(sz, PAGE_ALIGN).unwrap());
                 assert!(buf.capacity() >= sz);
                 assert_eq!((buf.as_ptr() as usize) % 64, 0);
                 buf.write_prefix(&(tid as u32).to_le_bytes());
@@ -1314,7 +1314,7 @@ fn alloc_capacity_reuses_buffer_across_creeping_page_sizes() {
     // allocations or OS page faults.
     let acquire_or_alloc = |pool: &PagePool, len: usize| {
         pool.acquire_aligned(len).unwrap_or_else(|| {
-            AlignedBuf::try_with_capacity(PagePool::alloc_capacity(len)).unwrap()
+            InitBuf::try_with_capacity_aligned(PagePool::alloc_capacity(len), PAGE_ALIGN).unwrap()
         })
     };
     let pool = PagePool::local();

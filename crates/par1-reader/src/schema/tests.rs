@@ -71,7 +71,10 @@ fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
     }
 
     for repetition in [Repetition::OPTIONAL, Repetition::REPEATED] {
-        let schema = Arc::new(nested_structs(super::MAX_NESTING_DEPTH, repetition));
+        let schema = Arc::new(nested_structs(
+            par1_ir::schema::MAX_NESTING_DEPTH,
+            repetition,
+        ));
         let open = |kv| {
             let footer = FileMetaData::new(2, 0, None, kv, Arc::clone(&schema), None);
             let parquet = Arc::new(ParquetMetaData::new(footer, Arc::from([])));
@@ -126,18 +129,18 @@ fn nested_schema() -> SchemaDescriptor {
 
 #[test]
 fn hints_change_native_types_but_keep_levels() {
-    use super::{SchemaOptions, parquet_to_schema};
+    use par1_ir::schema::read::{HintSchema, ReadSchemaOptions, parquet_to_schema};
     use par1_ir::schema::{IrField, IrSchema};
 
     let schema = nested_schema();
     let default_mapping =
-        parquet_to_schema(&schema, None, &SchemaOptions::default(), None).unwrap();
+        parquet_to_schema(&schema, None, &ReadSchemaOptions::default(), None).unwrap();
     let roots = default_mapping.fields();
-    let hint = IrSchema::new(vec![
+    let hint = HintSchema::from(&IrSchema::new(vec![
         roots[0].field().clone(),
         IrField::new("b", IrType::LargeUtf8, false),
-    ]);
-    let options = SchemaOptions {
+    ]));
+    let options = ReadSchemaOptions {
         force_view_types: true,
         ..Default::default()
     };
@@ -149,7 +152,7 @@ fn hints_change_native_types_but_keep_levels() {
 
 #[test]
 fn requested_fields_match_by_id_or_position_across_names() {
-    use super::parquet_to_requested;
+    use par1_ir::schema::read::parquet_to_requested;
     use par1_ir::schema::{FieldMatching, IrField, IrSchema, PARQUET_FIELD_ID_META_KEY};
 
     let schema = nested_schema();
@@ -172,11 +175,11 @@ fn requested_fields_match_by_id_or_position_across_names() {
 
 #[test]
 fn projection_retains_physical_lookup_and_remaps_roots() {
-    use super::{SchemaOptions, parquet_to_requested, parquet_to_schema};
     use par1_ir::schema::FieldMatching;
+    use par1_ir::schema::read::{ReadSchemaOptions, parquet_to_requested, parquet_to_schema};
 
     let parquet = nested_schema();
-    let mapping = parquet_to_schema(&parquet, None, &SchemaOptions::default(), None).unwrap();
+    let mapping = parquet_to_schema(&parquet, None, &ReadSchemaOptions::default(), None).unwrap();
     assert_eq!(mapping.fields().len(), 2);
     assert_eq!(
         mapping.leaf_for_path(&["items", "list", "element"]),

@@ -1,17 +1,18 @@
 //! Row-level selection masks ([`RowSelection`], [`RowSelector`]) representing
 //! runs of selected and skipped rows within a row group.
 
+mod nullable;
 mod window;
 
+pub(crate) use nullable::{for_each_nullable_chunk, for_each_nullable_filter_chunk};
 pub(crate) use window::{
     MaskSlice, MaskSliceRuns, OwnedSelectionCursor, SelectionView, WindowSelection,
 };
 
 use std::ops::Range;
 
-use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::IrBuf;
-use par1_ir::{Bitmap, Mask};
+use par1_ir::bitmap::BitBuilder;
+use par1_ir::{BitBuf, BitSlice};
 
 /// One run of a [`RowSelection`]: `count` rows, skipped or selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +96,7 @@ impl RowSelection {
     }
 
     /// The rows set in `mask`, in its logical bit window.
-    pub fn from_mask(mask: Mask<'_>) -> Self {
+    pub fn from_mask(mask: BitSlice<'_>) -> Self {
         let mut s = Self::default();
         let mut at = 0;
         for (start, end) in mask.valid_runs() {
@@ -199,14 +200,12 @@ impl RowSelection {
     }
 
     /// Packs one bit per row covered, set where selected.
-    pub fn to_mask(&self) -> Bitmap {
-        let mut builder = BitBufferBuilder::new(self.total);
+    pub fn to_mask(&self) -> BitBuf {
+        let mut builder = BitBuilder::new(self.total);
         for run in &self.selectors {
             builder.append_n(run.count, !run.skip);
         }
-        let (bits, len) = builder.finish();
-        Bitmap::with_valid(IrBuf::from_vec(bits), 0, len, self.selected)
-            .expect("selection fits its bitmap")
+        builder.finish_bit_buf()
     }
 
     /// Keeps at most `take_selected` selected rows after skipping the first

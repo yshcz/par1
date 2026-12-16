@@ -29,6 +29,7 @@ use par1_format::page_header::{
     EncodingCode, PageHeader, PageHeaderOptions, PageKind, decode_page_header,
 };
 use par1_format::types::CompressionCodec;
+use par1_ir::buffer::InitBuf;
 
 use crate::metadata::validate::ValidatedOffsetIndex;
 
@@ -36,7 +37,7 @@ pub(crate) use decompressing::DecompressingPage;
 pub(crate) use pool::PagePool;
 #[cfg(test)]
 use pool::StableSlice;
-pub(crate) use pool::{AlignedBuf, PageBuffer, PinnedPage, PinnedSlice, pooled_bytes};
+pub(crate) use pool::{PAGE_ALIGN, PageBuffer, PinnedPage, PinnedSlice, pooled_bytes};
 
 /// Row-group-scoped cache of verified, fully decompressed [`PageBuffer`]s
 /// shared only by physical leaves that appear in both a `FilterOnly` column
@@ -660,6 +661,7 @@ impl Pages {
 
     /// Records `count` data pages completely skipped without reading or
     /// decompressing their bodies.
+    #[cfg(all(test, feature = "snap"))]
     #[inline]
     pub(crate) fn record_pages_skipped(&mut self, count: u64) {
         self.pages_skipped = self.pages_skipped.saturating_add(count);
@@ -1007,7 +1009,7 @@ impl Pages {
         let max_cap = PagePool::max_fit_capacity(len);
         let mut buf = match pool.acquire_aligned_within(len, max_cap) {
             Some(buf) => buf,
-            None => AlignedBuf::try_with_capacity(PagePool::alloc_capacity(len))?,
+            None => InitBuf::try_with_capacity_aligned(PagePool::alloc_capacity(len), PAGE_ALIGN)?,
         };
         buf.write_prefix(level_bytes);
         let mut values_init = buf.init_len().saturating_sub(levels).min(values_len);
@@ -1039,8 +1041,7 @@ impl Pages {
             Err(err) => {
                 // Reset recycled `init_len` to zero so any wild-copy scratch in
                 // a partially initialized buffer is never exposed on reuse.
-                // SAFETY: `0 <= buf.capacity()` is trivially initialized.
-                unsafe { buf.set_init_len(0) };
+                buf.reset_init();
                 if buf.capacity() > 0 {
                     pool.release_aligned(buf);
                 }

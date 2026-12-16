@@ -3,12 +3,8 @@
 
 Every non-test `crate::<module>` reference across `crates/par1-reader/src/`
 must stay at the same rank or point strictly downward (`rank[src] >= rank[dst]`).
-Known remaining upward edges are listed explicitly in `ALLOWED_REVERSE_EDGES`
-so follow-up refactors can shrink the list to empty while rejecting any newly
-introduced upward edge immediately.
-
-Pass `--strict-allowlist` to also fail if an entry in `ALLOWED_REVERSE_EDGES`
-is no longer present in the tree.
+The allowlist of reverse edges is empty, so any upward dependency is rejected
+immediately.
 """
 
 from __future__ import annotations
@@ -24,48 +20,75 @@ READER_SRC = Path(__file__).resolve().parent.parent / "crates" / "par1-reader" /
 # reader driver facade (highest rank). Edges must satisfy
 # `MODULE_RANK[src] >= MODULE_RANK[dst]`.
 MODULE_RANK: dict[str, int] = {
-    # rank 0: storage I/O helpers, row selections, raw stat bound validation
+    # foundation: storage I/O helpers, row selections, raw stat bound validation
     "io": 0,
     "selection": 0,
     "stat_bounds": 0,
-    # rank 1: read configuration and native schema facade
+    # configuration: read configuration value types
     "settings": 1,
-    "schema": 1,
-    # rank 2: footer metadata, leaf mappings, and page-index/bloom loaders
+    # metadata: footer decoding, leaf mappings, and page-index/bloom loaders
     "metadata": 2,
-    # rank 3: page buffers/streaming, filter AST/host eval, column transforms
+    # page and column primitives: page buffers/streaming, filter AST/eval, column transforms
     "page": 3,
     "filter": 3,
-    "gather": 3,
-    "compact": 3,
     "col_ops": 3,
-    # rank 4: value decoders and metadata pruning
+    # encoding and pruning: value decoders and metadata pruning
     "value": 4,
     "pruning": 4,
-    # rank 5: flat and nested leaf cursors
-    "flat": 5,
-    "nested": 5,
+    # leaf cursors: row-aligned and repeated leaf decoders
     "leaf": 5,
-    # rank 6: fused raw-page filter offload
+    "nested": 5,
+    # raw-page predicate offload
     "scan_filter": 6,
-    # rank 7: file and row-group decoding state machine
+    # file and row-group decoding state machine
     "decoder": 7,
-    # rank 8: sync and async reader wrappers
+    # sync and async reader wrappers
     "reader": 8,
 }
 
 # Crate-root helper items referenced via `crate::<item>` rather than submodules.
 ROOT_ITEMS: frozenset[str] = frozenset({"nyi"})
 
-# Remaining known upward edges `(source_module, target_module)` queued for removal.
-ALLOWED_REVERSE_EDGES: dict[tuple[str, str], str] = {
-    ("compact", "value"): "compact.rs imports ViewRetentionPolicy from value::extent",
-    ("metadata", "pruning"): "metadata/validate.rs imports pruning::trust::validate_stat_bounds",
-    ("metadata", "value"): "metadata/mod.rs re-exports value::Utf8Mode",
-}
+# Expected to remain empty (no reverse dependencies allowed).
+ALLOWED_REVERSE_EDGES: dict[tuple[str, str], str] = {}
 
 CFG_TEST_RE = re.compile(r"^#\[cfg\((?:test|all\(test\b)")
-CRATE_REF_RE = re.compile(r"\bcrate::([a-z_][a-z0-9_]*)\b")
+CRATE_REF_RE = re.compile(r"\bcrate::\s*(?:(\{)|([a-z_][a-z0-9_]*)\b)")
+IDENT_HEAD_RE = re.compile(r"\s*([a-z_][a-z0-9_]*)\b")
+IGNORED_PATH_HEADS: frozenset[str] = frozenset({"self", "super", "crate"})
+
+
+def iter_crate_refs(cleaned: str) -> list[str]:
+    """Return top-level identifiers referenced via `crate::foo` or `crate::{a, b}`."""
+    refs: list[str] = []
+    n = len(cleaned)
+    for match in CRATE_REF_RE.finditer(cleaned):
+        if match.group(2) is not None:
+            ident = match.group(2)
+            if ident not in IGNORED_PATH_HEADS:
+                refs.append(ident)
+            continue
+        # Braced multi-import: collect the leading identifier of each depth-1 entry.
+        i = match.end()
+        depth = 1
+        entry_start = i
+        while i < n and depth > 0:
+            ch = cleaned[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    head = IDENT_HEAD_RE.match(cleaned[entry_start:i])
+                    if head and head.group(1) not in IGNORED_PATH_HEADS:
+                        refs.append(head.group(1))
+            elif ch == "," and depth == 1:
+                head = IDENT_HEAD_RE.match(cleaned[entry_start:i])
+                if head and head.group(1) not in IGNORED_PATH_HEADS:
+                    refs.append(head.group(1))
+                entry_start = i + 1
+            i += 1
+    return refs
 
 
 def strip_comments_and_cfg_test(text: str) -> str:
@@ -165,8 +188,7 @@ def collect_edges() -> tuple[set[str], dict[tuple[str, str], list[str]]]:
             unknown_modules.add(src_mod)
             continue
         cleaned = strip_comments_and_cfg_test(rs_path.read_text(encoding="utf-8"))
-        for match in CRATE_REF_RE.finditer(cleaned):
-            dst_mod = match.group(1)
+        for dst_mod in iter_crate_refs(cleaned):
             if dst_mod == src_mod or dst_mod in ROOT_ITEMS:
                 continue
             if dst_mod not in MODULE_RANK:

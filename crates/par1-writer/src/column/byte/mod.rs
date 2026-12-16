@@ -7,18 +7,22 @@ mod delta;
 pub(crate) mod input;
 pub(crate) mod stats;
 
+use std::fmt;
+use std::ops::Range;
+
 use par1_format::errors::Result;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
-use par1_format::types::{ConvertedType, Encoding, LogicalType};
-use par1_ir::Mask;
+use par1_format::types::{ConvertedType, LogicalType};
+use par1_ir::BitSlice;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::dict_input::Cached;
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::input::validity;
-use super::values::{Decision, PageStats, Step, ValueEncoder, ValuesPage, mark_seen_keys};
+use super::lifecycle::{DictFallbackBackend, DictFallbackEncoder, DictTaken};
+use super::values::{PageStats, Step, ValuesPage, mark_seen_keys};
 use crate::leaf::LeafColumnData;
 use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
@@ -48,12 +52,9 @@ struct Config {
     truncation: Truncation,
 }
 
-/// Encoder of the values of a `BYTE_ARRAY` column.
-#[derive(Debug)]
-pub(crate) struct ByteArrayEncoder {
+/// Byte-array backend plugged into [`DictFallbackEncoder`].
+pub(crate) struct ByteArrayBackend {
     config: Config,
-    dict: Dictionary<ByteDictionary>,
-    fallback: Fallback,
     page_values: usize,
     /// PLAIN-encoded bytes of the page's values.
     page_bytes: usize,
@@ -61,12 +62,14 @@ pub(crate) struct ByteArrayEncoder {
     extrema: KeyExtrema,
     chunk_min_max: ByteMinMax,
     gather: Gather,
-    /// The input dictionary whose entries [`ValueEncoder::check_array`] checked last.
+    /// The input dictionary whose entries [`DictFallbackBackend::check_array`] checked last.
     checked_entries: Cached,
-    hashes: Option<Box<ChunkHashes>>,
 }
 
-impl ByteArrayEncoder {
+/// Encoder of the values of a `BYTE_ARRAY` column.
+pub(crate) type ByteArrayEncoder = DictFallbackEncoder<ByteArrayBackend>;
+
+impl DictFallbackEncoder<ByteArrayBackend> {
     pub(crate) fn try_new(descr: &ColumnDescriptor, props: &WriteOptions) -> Result<Self> {
         let path = descr.path();
         let statistics = props.column_statistics(path);
@@ -85,78 +88,88 @@ impl ByteArrayEncoder {
         };
 
         let policy = AbandonPolicy::of(descr, props);
-
-        Ok(Self {
+        let backend = ByteArrayBackend {
             config,
-            dict: Dictionary::new(ByteDictionary::new(), props, path, MAX_PROBE_LEN, policy),
-            fallback: Fallback::try_new(descr, props)?,
             page_values: 0,
             page_bytes: 0,
             extrema: KeyExtrema::default(),
             chunk_min_max: ByteMinMax::default(),
             gather: Gather::default(),
             checked_entries: Cached::default(),
-            hashes: None,
-        })
+        };
+        let dict = Dictionary::new(ByteDictionary::new(), props, path, MAX_PROBE_LEN, policy);
+        let fallback = Fallback::try_new(descr, props)?;
+        Ok(Self::from_parts(backend, dict, fallback))
     }
+}
 
+impl ByteArrayBackend {
     #[inline(never)]
-    fn step_with(
+    fn step_dict_with(
         &mut self,
+        dict: &mut Dictionary<ByteDictionary>,
+        limits: Limits,
         src: &dyn DeltaSource<'_>,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         offset: usize,
-        rows: usize,
-        force: bool,
-    ) -> Result<Step> {
-        if self.dict.is_fallback() {
-            if let Fallback::Delta { .. } = self.fallback {
-                return self.delta_step(src, nulls, offset, rows, force);
-            }
-
-            let limits = match force {
-                true => Limits::none(rows),
-                false => Limits {
-                    rows,
-                    values: usize::MAX,
-                    bytes: self.config.page_bytes.saturating_sub(self.page_bytes),
-                    force_first: self.page_values == 0,
-                },
-            };
-
-            let p = plan(src, nulls, offset, limits)?;
-
-            if p.rows == 0 {
-                return Ok(Step::FlushPage);
-            }
-
-            self.page_values += p.values;
-            self.page_bytes += p.bytes;
-
-            return Ok(Step::Took {
-                rows: p.rows,
-                values: p.values,
-            });
-        }
-
-        let limits = self.dict.limits(rows, force);
+    ) -> Result<Option<DictTaken>> {
         let p = src.plan_intern(
-            &mut self.dict.values,
+            &mut dict.values,
             nulls,
             offset,
             limits,
-            &mut self.dict.keys,
+            &mut dict.keys,
             &mut self.gather,
         )?;
 
         if p.rows == 0 {
-            return Ok(self.dict.blocked());
+            return Ok(None);
         }
 
         self.page_values += p.values;
         self.page_bytes += p.bytes;
-        self.dict.took(p.rows, p.values, p.bytes);
-        debug_assert_eq!(self.dict.keys.len(), self.page_values);
+        debug_assert_eq!(dict.keys.len(), self.page_values);
+
+        Ok(Some(DictTaken {
+            rows: p.rows,
+            values: p.values,
+            bytes: p.bytes,
+        }))
+    }
+
+    #[inline(never)]
+    fn step_fallback_with(
+        &mut self,
+        fallback: &mut Fallback,
+        hashes: Option<&mut ChunkHashes>,
+        src: &dyn DeltaSource<'_>,
+        nulls: Option<BitSlice<'_>>,
+        range: Range<usize>,
+        force: bool,
+    ) -> Result<Step> {
+        if let Fallback::Delta { .. } = fallback {
+            return self.delta_step(fallback, hashes, src, nulls, range, force);
+        }
+
+        let (offset, rows) = (range.start, range.len());
+        let limits = match force {
+            true => Limits::none(rows),
+            false => Limits {
+                rows,
+                values: usize::MAX,
+                bytes: self.config.page_bytes.saturating_sub(self.page_bytes),
+                force_first: self.page_values == 0,
+            },
+        };
+
+        let p = plan(src, nulls, offset, limits)?;
+
+        if p.rows == 0 {
+            return Ok(Step::FlushPage);
+        }
+
+        self.page_values += p.values;
+        self.page_bytes += p.bytes;
 
         Ok(Step::Took {
             rows: p.rows,
@@ -169,16 +182,18 @@ impl ByteArrayEncoder {
     #[inline(never)]
     fn delta_step(
         &mut self,
+        fallback: &mut Fallback,
+        hashes: Option<&mut ChunkHashes>,
         src: &dyn DeltaSource<'_>,
-        nulls: Option<Mask<'_>>,
-        offset: usize,
-        rows: usize,
+        nulls: Option<BitSlice<'_>>,
+        range: Range<usize>,
         force: bool,
     ) -> Result<Step> {
-        let Fallback::Delta { open, page } = &mut self.fallback else {
+        let Fallback::Delta { open, page } = fallback else {
             unreachable!("not DELTA_BYTE_ARRAY");
         };
 
+        let (offset, rows) = (range.start, range.len());
         let limits = Limits {
             rows,
             values: open.step_values(force),
@@ -202,7 +217,7 @@ impl ByteArrayEncoder {
             &mut self.gather,
         )?;
 
-        if let Some(hashes) = &mut self.hashes {
+        if let Some(hashes) = hashes {
             src.insert_valid(nulls, offset, p.rows, hashes)?;
         }
 
@@ -225,17 +240,19 @@ impl ByteArrayEncoder {
     }
 
     #[inline(never)]
+    #[expect(clippy::too_many_arguments, reason = "shared segment helper")]
     fn encode_plain_segment<'a>(
-        &mut self,
+        gather: &mut Gather,
+        hashes: Option<&mut ChunkHashes>,
         src: &dyn DeltaSource<'a>,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         offset: usize,
         len: usize,
         out: &mut Vec<u8>,
         acc: Option<&mut Option<Extremes<'a>>>,
     ) -> Result<()> {
-        src.encode_valid(nulls, offset, len, out, acc, &mut self.gather)?;
-        if let Some(hashes) = &mut self.hashes {
+        src.encode_valid(nulls, offset, len, out, acc, gather)?;
+        if let Some(hashes) = hashes {
             src.insert_valid(nulls, offset, len, hashes)?;
         }
         Ok(())
@@ -250,7 +267,7 @@ impl ByteArrayEncoder {
         src: &dyn DeltaSource<'a>,
         bytes: bool,
         want_stats: bool,
-        nulls: Option<Mask<'_>>,
+        nulls: Option<BitSlice<'_>>,
         offset: usize,
         len: usize,
         out: &mut Vec<u8>,
@@ -270,6 +287,8 @@ impl ByteArrayEncoder {
     /// and returns its statistics.
     fn encode_fallback(
         &mut self,
+        fallback: &mut Fallback,
+        mut hashes: Option<&mut ChunkHashes>,
         segments: &[Segment],
         null_count: usize,
         out: &mut Vec<u8>,
@@ -277,14 +296,16 @@ impl ByteArrayEncoder {
         let want_stats = self.config.statistics != StatisticsLevel::None && self.page_values > 0;
         let mut acc: Option<Extremes<'_>> = None;
 
-        match &mut self.fallback {
+        match fallback {
             Fallback::Plain => {
                 out.reserve(self.page_bytes + PLAIN_SLACK);
 
                 for seg in segments {
                     let nulls = validity(&seg.array).filter(|_| seg.nulls > 0);
                     with_source!(seg.array.as_ref(), src => {
-                        self.encode_plain_segment(
+                        Self::encode_plain_segment(
+                            &mut self.gather,
+                            hashes.as_deref_mut(),
                             src,
                             nulls,
                             seg.offset,
@@ -306,7 +327,7 @@ impl ByteArrayEncoder {
                             Self::encode_length_segment(
                                 encoder,
                                 &mut self.gather,
-                                self.hashes.as_deref_mut(),
+                                hashes.as_deref_mut(),
                                 src,
                                 bytes,
                                 want_stats,
@@ -346,7 +367,29 @@ impl ByteArrayEncoder {
     }
 }
 
-impl ValueEncoder for ByteArrayEncoder {
+impl DictFallbackBackend for ByteArrayBackend {
+    type Interner = ByteDictionary;
+    type Fallback = Fallback;
+
+    fn fmt_debug(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        dict: &Dictionary<ByteDictionary>,
+        fallback: &Fallback,
+    ) -> fmt::Result {
+        f.debug_struct("ByteArrayEncoder")
+            .field("config", &self.config)
+            .field("dict", dict)
+            .field("fallback", fallback)
+            .field("page_values", &self.page_values)
+            .field("page_bytes", &self.page_bytes)
+            .field("extrema", &self.extrema)
+            .field("chunk_min_max", &self.chunk_min_max)
+            .field("gather", &self.gather)
+            .field("checked_entries", &self.checked_entries)
+            .finish_non_exhaustive()
+    }
+
     /// The entries of a dictionary are checked once while the input shares it.
     fn check_array(&mut self, array: &LeafColumnData) -> Result<()> {
         let Some(keyed) = array.as_keyed() else {
@@ -369,48 +412,44 @@ impl ValueEncoder for ByteArrayEncoder {
         result
     }
 
-    fn page_rows(&self) -> usize {
-        self.dict.page_rows()
+    fn step_dict(
+        &mut self,
+        dict: &mut Dictionary<ByteDictionary>,
+        limits: Limits,
+        array: &LeafColumnData,
+        offset: usize,
+    ) -> Result<Option<DictTaken>> {
+        let nulls = validity(array);
+        with_source!(array, src => self.step_dict_with(dict, limits, src, nulls, offset))
     }
 
-    fn step(
+    fn step_fallback(
         &mut self,
+        fallback: &mut Fallback,
+        hashes: Option<&mut ChunkHashes>,
         array: &LeafColumnData,
         offset: usize,
         rows: usize,
         force: bool,
     ) -> Result<Step> {
         let nulls = validity(array);
-        with_source!(array, src => self.step_with(src, nulls, offset, rows, force))
+        let range = offset..offset + rows;
+        with_source!(array, src => self.step_fallback_with(fallback, hashes, src, nulls, range, force))
     }
 
-    fn check_due(&self) -> bool {
-        self.dict.check_due()
-    }
-
-    fn check(&mut self) -> Decision {
-        self.dict.check()
-    }
-
-    fn switch_to_fallback(&mut self) {
+    fn on_switch_to_fallback(&self) {
         debug_assert_eq!(self.page_values, 0);
-        self.dict.switch_to_fallback();
     }
 
-    fn discard_dictionary(&mut self) {
-        self.dict.discard();
+    fn on_discard_dictionary(&mut self) {
         self.gather.remap.clear();
         self.extrema.clear();
         self.page_values = 0;
         self.page_bytes = 0;
     }
 
-    fn estimated_page_bytes(&self, values: usize) -> usize {
-        if !self.dict.is_fallback() {
-            return self.dict.keys_bound();
-        }
-
-        match &self.fallback {
+    fn estimated_fallback_page_bytes(&self, fallback: &Fallback, values: usize) -> usize {
+        match fallback {
             Fallback::Plain => self.page_bytes,
             Fallback::Length(encoder) => {
                 encoder.max_encoded_len(values, self.page_bytes - LEN_PREFIX * values)
@@ -421,12 +460,10 @@ impl ValueEncoder for ByteArrayEncoder {
 
     /// Short values are copied in 16-byte words, which may write up to
     /// [`PLAIN_SLACK`] bytes past the last one.
-    fn encoded_page_bound(&self, values: usize) -> usize {
-        match &self.fallback {
-            Fallback::Plain | Fallback::Length(_) if self.dict.is_fallback() => {
-                self.estimated_page_bytes(values) + PLAIN_SLACK
-            }
-            _ => self.estimated_page_bytes(values),
+    fn fallback_page_slack(&self, fallback: &Fallback, _values: usize) -> usize {
+        match fallback {
+            Fallback::Plain | Fallback::Length(_) => PLAIN_SLACK,
+            Fallback::Delta { .. } => 0,
         }
     }
 
@@ -442,54 +479,44 @@ impl ValueEncoder for ByteArrayEncoder {
         })
     }
 
-    fn estimated_dictionary_bytes(&self) -> usize {
-        self.dict.page_len()
+    fn finish_dict_page(
+        &mut self,
+        dict: &Dictionary<ByteDictionary>,
+        null_count: usize,
+    ) -> (Option<PageStats>, Option<i64>) {
+        let values = std::mem::take(&mut self.page_values);
+        let page_bytes = std::mem::take(&mut self.page_bytes);
+        let unencoded_bytes = (page_bytes - LEN_PREFIX * values) as i64;
+        debug_assert_eq!(dict.keys.len(), values);
+
+        // Chunk-only statistics come from the dictionary in `take_chunk_statistics`
+        let min_max = if self.config.statistics == StatisticsLevel::Page && values > 0 {
+            key_min_max(&dict.values, &dict.keys, &mut self.extrema)
+        } else {
+            None
+        };
+        let stats = page_stats(&mut self.chunk_min_max, &self.config, min_max, null_count);
+        (stats, Some(unencoded_bytes))
     }
 
-    fn encode_page(
+    fn encode_fallback_page(
         &mut self,
+        fallback: &mut Fallback,
+        hashes: Option<&mut ChunkHashes>,
         segments: &[Segment],
         null_count: usize,
         out: &mut Vec<u8>,
     ) -> Result<ValuesPage> {
-        let values = self.page_values;
-        let unencoded_bytes = (self.page_bytes - LEN_PREFIX * values) as i64;
-        let want_stats = self.config.statistics != StatisticsLevel::None && values > 0;
-
-        let encoding;
-        let stats;
-
-        if self.dict.is_fallback() {
-            encoding = self.fallback.encoding();
-            self.dict.fallback_page_written();
-            stats = self.encode_fallback(segments, null_count, out)?;
-        } else {
-            encoding = Encoding::RLE_DICTIONARY;
-            debug_assert_eq!(self.dict.keys.len(), values);
-
-            // Chunk-only statistics come from the dictionary in `take_chunk_statistics`
-            let min_max = if want_stats && self.config.statistics == StatisticsLevel::Page {
-                key_min_max(&self.dict.values, &self.dict.keys, &mut self.extrema)
-            } else {
-                None
-            };
-
-            stats = page_stats(&mut self.chunk_min_max, &self.config, min_max, null_count);
-            self.dict.encode_keys(out)?;
-        }
-
+        let unencoded_bytes = (self.page_bytes - LEN_PREFIX * self.page_values) as i64;
+        let encoding = fallback.encoding();
+        let stats = self.encode_fallback(fallback, hashes, segments, null_count, out)?;
         self.page_values = 0;
         self.page_bytes = 0;
-
         Ok(ValuesPage {
             encoding,
             stats,
             unencoded_bytes: Some(unencoded_bytes),
         })
-    }
-
-    fn dictionary_page(&self) -> Option<(&[u8], usize)> {
-        self.dict.dictionary_page()
     }
 
     fn index_order(&self) -> IndexOrder {
@@ -499,13 +526,14 @@ impl ValueEncoder for ByteArrayEncoder {
     /// Byte arrays of the supported types are never signed.
     fn take_chunk_statistics(
         &mut self,
+        dict: &Dictionary<ByteDictionary>,
         null_count: u64,
         _signed: bool,
         distinct: Option<u64>,
     ) -> Statistics {
-        if self.dict.has_dictionary_pages() && self.config.statistics == StatisticsLevel::Chunk {
+        if dict.has_dictionary_pages() && self.config.statistics == StatisticsLevel::Chunk {
             let mut acc: Option<Extremes<'_>> = None;
-            let mut page = self.dict.values.page_bytes();
+            let mut page = dict.values.page_bytes();
             while let Some((len, rest)) = page.split_first_chunk::<4>() {
                 let (v, rest) = rest.split_at(u32::from_le_bytes(*len) as usize);
                 match &mut acc {
@@ -523,34 +551,22 @@ impl ValueEncoder for ByteArrayEncoder {
         bytes_statistics(self.chunk_min_max.get(), null_count, t, distinct)
     }
 
-    fn set_hashes(&mut self, hashes: Box<ChunkHashes>) {
-        self.hashes = Some(hashes);
-    }
-
-    fn hashes(&self) -> Option<&ChunkHashes> {
-        self.hashes.as_deref()
-    }
-
-    fn take_summary(&mut self, bloom: bool) -> Result<ChunkSummary> {
-        let Some(hashes) = &mut self.hashes else {
-            return Ok(ChunkSummary::default());
-        };
-
-        let values = &self.dict.values;
-        let dictionary = self.dict.has_dictionary_pages().then(|| values.len());
+    fn finish_hashes(
+        &self,
+        hashes: &mut ChunkHashes,
+        dict: &Dictionary<ByteDictionary>,
+        bloom: bool,
+    ) -> Result<ChunkSummary> {
+        let values = &dict.values;
+        let dictionary = dict.has_dictionary_pages().then(|| values.len());
         hashes.finish(bloom, dictionary, |h| {
             h.insert_bytes((0..values.len() as u32).map(|k| values.value(k)))
         })
     }
 
-    fn reset(&mut self) {
-        if let Some(hashes) = &mut self.hashes {
-            hashes.clear();
-        }
-
-        self.dict.reset();
+    fn on_reset(&mut self, fallback: &mut Fallback) {
         self.gather.remap.clear();
-        self.fallback.clear();
+        fallback.clear();
         self.page_values = 0;
         self.page_bytes = 0;
         self.extrema.clear();
@@ -1028,7 +1044,7 @@ mod tests {
 
         let mut offsets = vec![0i32];
         let mut bytes = Vec::new();
-        let mut bits = par1_ir::bitmap::BitBufferBuilder::new(values.len());
+        let mut bits = par1_ir::bitmap::BitBuilder::new(values.len());
         for value in &values {
             match value {
                 Some(s) => {

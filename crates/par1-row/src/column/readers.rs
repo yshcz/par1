@@ -16,7 +16,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::column::Scalar;
 use par1_ir::schema::{IrField, IrType};
 use par1_ir::{
-    BinaryValues, BinaryViews, DictKeysRef, IrColumn, IrData, Mask, Utf8Values, Utf8Views,
+    BinaryValues, BinaryViews, BitSlice, DictKeysRef, IrColumn, IrData, Utf8Values, Utf8Views,
 };
 
 use crate::{ColumnReader, ParquetListElement, ParquetValueRead};
@@ -29,11 +29,11 @@ pub(super) fn type_mismatch(field: &IrField, expected: &str) -> ParquetError {
     ))
 }
 
-fn unexpected_null(name: &str, index: usize) -> ParquetError {
+pub(crate) fn unexpected_null(name: &str, index: usize) -> ParquetError {
     ParquetError::invalid_input(format!("column {name:?}: unexpected NULL at row {index}"))
 }
 
-fn out_of_bounds(name: &str, index: usize, len: usize) -> ParquetError {
+pub(crate) fn out_of_bounds(name: &str, index: usize, len: usize) -> ParquetError {
     ParquetError::invalid_input(format!(
         "column {name:?}: row {index} out of bounds for length {len}"
     ))
@@ -51,7 +51,7 @@ fn decimal_overflow<S: std::fmt::Display>(
 }
 
 #[inline]
-fn mask_is_null(nulls: Option<Mask<'_>>, index: usize) -> bool {
+pub(crate) fn mask_is_null(nulls: Option<BitSlice<'_>>, index: usize) -> bool {
     nulls.is_some_and(|m| index < m.len() && !m.is_valid(index))
 }
 
@@ -67,7 +67,7 @@ trait LeafAccess<'a, T> {
 #[derive(Debug)]
 struct LeafReader<'a, K> {
     name: &'a str,
-    nulls: Option<Mask<'a>>,
+    nulls: Option<BitSlice<'a>>,
     kind: K,
 }
 
@@ -189,7 +189,7 @@ impl<'a, T, R: ColumnReader<'a, T>> ColumnReader<'a, T> for MaybeDict<'a, R> {
 }
 
 macro_rules! delegate_inner_reader {
-    ($item:ty) => {
+    ($item:ty $(, $map:expr)?) => {
         #[inline]
         fn len(&self) -> usize {
             self.inner.len()
@@ -202,7 +202,7 @@ macro_rules! delegate_inner_reader {
 
         #[inline]
         fn read(&self, index: usize) -> Result<$item> {
-            self.inner.read(index)
+            self.inner.read(index)$(.map($map))?
         }
     };
 }
@@ -401,10 +401,10 @@ impl_decimal_read!(
     ),
 );
 
-impl<'a> LeafAccess<'a, bool> for Mask<'a> {
+impl<'a> LeafAccess<'a, bool> for BitSlice<'a> {
     #[inline]
     fn len(&self) -> usize {
-        Mask::len(self)
+        BitSlice::len(self)
     }
 
     #[inline]
@@ -417,7 +417,7 @@ impl<'a> LeafAccess<'a, bool> for Mask<'a> {
 /// dictionary-encoded columns).
 #[derive(Debug)]
 pub struct BoolReader<'a> {
-    inner: MaybeDict<'a, LeafReader<'a, Mask<'a>>>,
+    inner: MaybeDict<'a, LeafReader<'a, BitSlice<'a>>>,
 }
 
 impl<'a> ColumnReader<'a, bool> for BoolReader<'a> {
@@ -433,8 +433,15 @@ impl<'a> ParquetValueRead<'a> for bool {
             ty,
             col.data(),
         ) {
-            (IrType::Boolean, IrData::Boolean(bits)) => {
-                let values = Mask::try_new(bits.bytes(), col.offset(), col.len())?;
+            (
+                IrType::Boolean,
+                IrData::Boolean {
+                    values: bits,
+                    offset,
+                    len,
+                },
+            ) => {
+                let values = BitSlice::try_new(bits.bytes(), *offset, *len)?;
                 Ok(LeafReader::new(name, col, values))
             }
             _ => Err(type_mismatch(field, "bool")),
@@ -545,20 +552,7 @@ impl<'a> ParquetValueRead<'a> for &'a [u8] {
 }
 
 impl<'a> ColumnReader<'a, Vec<u8>> for BytesReader<'a> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    #[inline]
-    fn is_null(&self, index: usize) -> bool {
-        self.inner.is_null(index)
-    }
-
-    #[inline]
-    fn read(&self, index: usize) -> Result<Vec<u8>> {
-        self.inner.read(index).map(<[u8]>::to_vec)
-    }
+    delegate_inner_reader!(Vec<u8>, <[u8]>::to_vec);
 }
 
 impl<'a> ParquetValueRead<'a> for Vec<u8> {
@@ -570,20 +564,7 @@ impl<'a> ParquetValueRead<'a> for Vec<u8> {
 }
 
 impl<'a> ColumnReader<'a, Bytes> for BytesReader<'a> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    #[inline]
-    fn is_null(&self, index: usize) -> bool {
-        self.inner.is_null(index)
-    }
-
-    #[inline]
-    fn read(&self, index: usize) -> Result<Bytes> {
-        self.inner.read(index).map(Bytes::copy_from_slice)
-    }
+    delegate_inner_reader!(Bytes, Bytes::copy_from_slice);
 }
 
 impl<'a> ParquetValueRead<'a> for Bytes {
@@ -657,20 +638,7 @@ impl<'a> ParquetValueRead<'a> for &'a str {
 }
 
 impl<'a> ColumnReader<'a, String> for StrReader<'a> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    #[inline]
-    fn is_null(&self, index: usize) -> bool {
-        self.inner.is_null(index)
-    }
-
-    #[inline]
-    fn read(&self, index: usize) -> Result<String> {
-        self.inner.read(index).map(str::to_owned)
-    }
+    delegate_inner_reader!(String, str::to_owned);
 }
 
 impl<'a> ParquetValueRead<'a> for String {
@@ -932,7 +900,7 @@ impl<'a, T: ParquetListElement + ParquetValueRead<'a>> ParquetValueRead<'a> for 
                 },
                 child.as_ref(),
             ),
-            IrData::FixedSizeList { size, child } => (
+            IrData::FixedSizeList { size, child, .. } => (
                 ListLayout::Fixed {
                     base_offset: column.offset() * (*size as usize),
                     size: *size as usize,
@@ -994,7 +962,10 @@ impl<'a, KR, VR, K, V> MapReader<'a, KR, VR, K, V> {
         if child.validity().is_some_and(|v| v.null_count() > 0) {
             return Err(type_mismatch(field, "non-nullable map entries"));
         }
-        let IrData::Struct(entries) = child.data() else {
+        let IrData::Struct {
+            fields: entries, ..
+        } = child.data()
+        else {
             return Err(type_mismatch(field, "map struct storage"));
         };
         if entries.len() != 2 {
@@ -1121,9 +1092,8 @@ mod tests {
             IrColumn::from_bool(RawBuf::from_vec(vec![0b0000_0100u8]), 1, 3, val_validity).unwrap();
         let key_validity = Validity::try_new(RawBuf::from_vec(vec![0b0001_1101u8]), 0, 5).unwrap();
         let keys = DictKeys::U8(IrBuf::from_vec(vec![1u8, 99, 0, 2, 1]));
-        let dict = Dictionary::try_new(keys, SharedDict::new(dict_vals), 0, 5, key_validity)
+        let column = IrColumn::try_new_dict(keys, SharedDict::new(dict_vals), 0, 5, key_validity)
             .expect("valid bool dictionary");
-        let column = IrColumn::from_dict(dict);
         let field = IrField::new("flag", dict_bool_type(IrType::Boolean), true);
 
         let opt_reader = <Option<bool> as ParquetValueRead<'_>>::bind(&field, &column).unwrap();
@@ -1144,9 +1114,8 @@ mod tests {
 
         // Nested dictionary indirection reuses the same `MaybeDict` wrapper.
         let outer_keys = DictKeys::U8(IrBuf::from_vec(vec![2u8, 0, 3]));
-        let outer_dict =
-            Dictionary::try_new(outer_keys, SharedDict::new(column), 0, 3, None).unwrap();
-        let outer_col = IrColumn::from_dict(outer_dict);
+        let outer_dict = Dictionary::try_new(outer_keys, SharedDict::new(column), 0, 3).unwrap();
+        let outer_col = IrColumn::from_dict(outer_dict, None).unwrap();
         let outer_field = IrField::new(
             "flag",
             dict_bool_type(dict_bool_type(IrType::Boolean)),
@@ -1166,10 +1135,9 @@ mod tests {
             SharedDict::new(bad_vals),
             0,
             1,
-            None,
         )
         .unwrap();
-        let bad_col = IrColumn::from_dict(bad_dict);
+        let bad_col = IrColumn::from_dict(bad_dict, None).unwrap();
         let bad_field = IrField::new("flag", dict_bool_type(IrType::Int32), false);
         assert!(<bool as ParquetValueRead<'_>>::bind(&bad_field, &bad_col).is_err());
     }
