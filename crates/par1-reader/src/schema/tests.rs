@@ -1,47 +1,17 @@
-use par1_format::schema::PrimitiveType;
-use par1_format::types::PhysicalType as Physical;
-use par1_ir::schema::{IrType, LossyTarget, TimeUnit};
-
-use super::primitive;
+use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
+use par1_format::types::{ConvertedType, PhysicalType as Physical, Repetition};
+use par1_ir::schema::read::{default_primitive_type, is_dictionary_value, visit_default_schema};
+use par1_ir::schema::{IrType, ParquetFieldKind};
 
 #[test]
-fn primitive_defaults_and_compatible_hints() {
+fn primitive_defaults_and_dictionary_value_predicate() {
     let binary = PrimitiveType::builder("b", Physical::BYTE_ARRAY)
         .build()
         .unwrap();
-    let default = primitive::default_type(&binary);
-    assert_eq!(default, IrType::Binary);
-    assert!(primitive::is_unannotated_binary(&binary));
-    let text = primitive::binary_as_string(default.clone());
-    assert_eq!(primitive::view_type(text), IrType::Utf8View);
-
-    let dictionary = IrType::Dictionary(Box::new(IrType::Int8), Box::new(IrType::Utf8));
-    assert!(primitive::is_dictionary_value(&IrType::Utf8));
-    assert_eq!(
-        primitive::hinted_type(&default, Physical::BYTE_ARRAY, &dictionary),
-        dictionary
-    );
-    assert!(!primitive::accepts(
-        &default,
-        Physical::BYTE_ARRAY,
-        &IrType::Int32
-    ));
-
-    let timestamp = PrimitiveType::builder("t", Physical::INT96)
-        .build()
-        .unwrap();
-    assert_eq!(
-        primitive::lossy(
-            &primitive::default_type(&timestamp),
-            Physical::INT96,
-            &IrType::Timestamp(TimeUnit::Microsecond, None),
-        ),
-        Some(LossyTarget::Int96BelowUnit)
-    );
+    assert_eq!(default_primitive_type(&binary), IrType::Binary);
+    assert!(is_dictionary_value(&IrType::Utf8));
+    assert!(!is_dictionary_value(&IrType::Struct(Vec::new())));
 }
-
-use par1_format::schema::{GroupType, SchemaDescriptor};
-use par1_format::types::{ConvertedType, Repetition};
 
 #[test]
 fn native_metadata_remaps_keep_the_footer_and_page_provider() {
@@ -168,9 +138,9 @@ fn nested_schema() -> SchemaDescriptor {
 #[test]
 fn optional_list_and_element_have_distinct_levels() {
     let schema = nested_schema();
-    let roots = super::visitor::Visitor::visit_schema(&schema).unwrap();
+    let roots = visit_default_schema(&schema).unwrap();
     let list = &roots[0];
-    let super::ParquetFieldKind::List { element } = list.kind() else {
+    let ParquetFieldKind::List { element } = list.kind() else {
         panic!("expected an optional list");
     };
     assert_eq!(list.def_level(), 2);
@@ -180,58 +150,45 @@ fn optional_list_and_element_have_distinct_levels() {
 
 #[test]
 fn hints_change_native_types_but_keep_levels() {
-    use super::{
-        SchemaOptions,
-        retarget::{Context, apply_hints},
-        visitor::Visitor,
-    };
-    use par1_ir::schema::IrField;
+    use super::{SchemaOptions, parquet_to_schema};
+    use par1_ir::schema::{IrField, IrSchema};
 
     let schema = nested_schema();
-    let roots = Visitor::visit_schema(&schema).unwrap();
-    let hints = [
+    let roots = visit_default_schema(&schema).unwrap();
+    let hint = IrSchema::new(vec![
         roots[0].field().clone(),
         IrField::new("b", IrType::LargeUtf8, false),
-    ];
+    ]);
     let options = SchemaOptions {
         force_view_types: true,
         ..Default::default()
     };
-    let context = Context {
-        columns: schema.columns(),
-        options: &options,
-    };
-    let fields = apply_hints(&roots, Some(&hints), &context).unwrap();
+    let mapping = parquet_to_schema(&schema, None, &options, Some(&hint)).unwrap();
+    let fields = mapping.fields();
     assert_eq!(fields[1].field().data_type(), &IrType::Utf8View);
     assert_eq!(fields[0].def_level(), roots[0].def_level());
 }
 
 #[test]
 fn requested_fields_match_by_id_or_position_across_names() {
-    use super::{
-        SchemaOptions,
-        retarget::{Context, retarget_fields},
-        visitor::Visitor,
-    };
-    use par1_ir::schema::{FieldMatching, IrField, PARQUET_FIELD_ID_META_KEY};
+    use super::parquet_to_requested;
+    use par1_ir::schema::{FieldMatching, IrField, IrSchema, PARQUET_FIELD_ID_META_KEY};
 
     let schema = nested_schema();
-    let roots = Visitor::visit_schema(&schema).unwrap();
     let item = IrField::new("renamed_item", IrType::Int32, true);
-    let requested = [
+    let requested = IrSchema::new(vec![
         IrField::new("renamed_list", IrType::List(Box::new(item)), true)
             .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_owned(), "3".to_owned())]),
-    ];
-    let options = SchemaOptions::default();
-    let context = Context {
-        columns: schema.columns(),
-        options: &options,
-    };
-    assert!(retarget_fields(&roots, &requested, FieldMatching::Name, &context, "").is_err());
+    ]);
+    assert!(parquet_to_requested(&schema, &requested, FieldMatching::Name).is_err());
     for matching in [FieldMatching::Position, FieldMatching::FieldId] {
-        let fields = retarget_fields(&roots, &requested, matching, &context, "").unwrap();
+        let mapping = parquet_to_requested(&schema, &requested, matching).unwrap();
+        let fields = mapping.fields();
         assert_eq!(fields[0].field().name(), "renamed_list");
-        assert_eq!(fields[0].field().data_type(), requested[0].data_type());
+        assert_eq!(
+            fields[0].field().data_type(),
+            requested.fields()[0].data_type()
+        );
     }
 }
 

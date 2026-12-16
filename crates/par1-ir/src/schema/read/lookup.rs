@@ -1,6 +1,6 @@
 //! Project a field tree onto a set of leaves.
 
-use par1_ir::schema::{IrField, IrType};
+use crate::schema::{IrField, IrType};
 
 use super::{ParquetField, ParquetFieldKind};
 

@@ -11,6 +11,8 @@
 //! The Arrow layer converts between these types and `arrow_schema`'s; the
 //! Parquet layer converts between [`ParquetField`] and the Parquet schema.
 
+pub mod read;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem::ManuallyDrop;
@@ -21,6 +23,100 @@ use par1_format::schema::{SchemaDescriptor, SchemaType};
 
 /// The metadata key whose integer value is a Parquet field id.
 pub const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
+
+/// Maximum nesting depth of a mapped Parquet schema group hierarchy.
+pub const MAX_NESTING_DEPTH: usize = 256;
+
+/// Maximum nesting depth permitted when lowering or validating a type tree.
+///
+/// A mapped Parquet group can contribute both a list or map wrapper and a
+/// struct entry field, so twice [`MAX_NESTING_DEPTH`] plus two frames leaves
+/// headroom for valid mapped trees while bounding arbitrary caller inputs.
+pub const MAX_TYPE_DEPTH: usize = 2 * MAX_NESTING_DEPTH + 2;
+
+/// Supported integer key widths for dictionary-encoded columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DictKey {
+    /// Signed 8-bit integer keys.
+    I8,
+    /// Signed 16-bit integer keys.
+    I16,
+    /// Signed 32-bit integer keys.
+    I32,
+    /// Signed 64-bit integer keys.
+    I64,
+    /// Unsigned 8-bit integer keys.
+    U8,
+    /// Unsigned 16-bit integer keys.
+    U16,
+    /// Unsigned 32-bit integer keys.
+    U32,
+    /// Unsigned 64-bit integer keys.
+    U64,
+}
+
+impl DictKey {
+    /// Converts an [`IrType`] into its matching [`DictKey`], or `None` if it is
+    /// not an integer key type.
+    #[inline]
+    #[must_use]
+    pub const fn from_ir_type(ty: &IrType) -> Option<Self> {
+        match ty {
+            IrType::Int8 => Some(Self::I8),
+            IrType::Int16 => Some(Self::I16),
+            IrType::Int32 => Some(Self::I32),
+            IrType::Int64 => Some(Self::I64),
+            IrType::UInt8 => Some(Self::U8),
+            IrType::UInt16 => Some(Self::U16),
+            IrType::UInt32 => Some(Self::U32),
+            IrType::UInt64 => Some(Self::U64),
+            _ => None,
+        }
+    }
+
+    /// Returns the corresponding integer [`IrType`].
+    #[inline]
+    #[must_use]
+    pub const fn to_ir_type(self) -> IrType {
+        match self {
+            Self::I8 => IrType::Int8,
+            Self::I16 => IrType::Int16,
+            Self::I32 => IrType::Int32,
+            Self::I64 => IrType::Int64,
+            Self::U8 => IrType::UInt8,
+            Self::U16 => IrType::UInt16,
+            Self::U32 => IrType::UInt32,
+            Self::U64 => IrType::UInt64,
+        }
+    }
+
+    /// Width of one key element in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn byte_width(self) -> u32 {
+        match self {
+            Self::I8 | Self::U8 => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::I32 | Self::U32 => 4,
+            Self::I64 | Self::U64 => 8,
+        }
+    }
+}
+
+impl fmt::Display for DictKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::I8 => "Int8",
+            Self::I16 => "Int16",
+            Self::I32 => "Int32",
+            Self::I64 => "Int64",
+            Self::U8 => "UInt8",
+            Self::U16 => "UInt16",
+            Self::U32 => "UInt32",
+            Self::U64 => "UInt64",
+        })
+    }
+}
 
 /// The unit of a timestamp, a time, or a duration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

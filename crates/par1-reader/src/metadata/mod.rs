@@ -28,7 +28,8 @@ use par1_format::schema::{ColumnDescriptor, SchemaDescriptor, SchemaType};
 use par1_ir::schema::{self as ir, IrField, IrSchema, TimeUnit};
 
 use crate::schema::{
-    SchemaMapping, SchemaOptions as IrOptions, parquet_to_requested, parquet_to_schema,
+    HintSchema, SchemaMapping, SchemaOptions as IrOptions, parquet_to_requested, parquet_to_schema,
+    parquet_to_schema_with_hint,
 };
 
 use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId, Requester};
@@ -539,6 +540,18 @@ impl PreparedMetadata {
     pub fn with_schema_hint(&self, hint: &IrSchema) -> Result<Self> {
         let file = self.parquet.file_metadata();
         self.remap(parquet_to_schema(
+            file.schema_descr(),
+            file.key_value_metadata(),
+            &ir_options(&self.schema_options),
+            Some(hint),
+        )?)
+    }
+
+    /// Remaps the file with a lossless [`HintSchema`], ignoring unsupported
+    /// subtrees while retaining hints on sibling fields.
+    pub fn with_hint_schema(&self, hint: &HintSchema) -> Result<Self> {
+        let file = self.parquet.file_metadata();
+        self.remap(parquet_to_schema_with_hint(
             file.schema_descr(),
             file.key_value_metadata(),
             &ir_options(&self.schema_options),

@@ -14,8 +14,12 @@ use par1_format::types::{ConvertedType, LogicalType, PhysicalType, Repetition};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_field_levels, parquet_to_arrow_schema};
 use parquet::schema::parser::parse_message_type;
 
-use super::primitive::is_dictionary_value;
 use super::*;
+
+fn is_dictionary_value(data_type: &DataType) -> bool {
+    crate::arrow_to_ir::type_from_arrow_checked(data_type)
+        .is_ok_and(|ir| par1_ir::schema::read::is_dictionary_value(&ir))
+}
 #[cfg(feature = "ipc")]
 use crate::schema::arrow_to_parquet_schema;
 use crate::schema::tests::Rng;
