@@ -2,10 +2,9 @@
 //! tree: the structure, levels and default leaf types, before hints and
 //! options.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, FieldRef, Fields};
+use crate::schema::{IrField, IrType, PARQUET_FIELD_ID_META_KEY};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{
     ColumnDescriptor, GroupType, PrimitiveType, SchemaDescriptor, SchemaType,
@@ -14,7 +13,6 @@ use par1_format::types::{ConvertedType, LogicalType, Repetition};
 
 use super::primitive::default_type;
 use super::{MAX_NESTING_DEPTH, ParquetField, ParquetFieldKind};
-use par1_ir::schema::PARQUET_FIELD_ID_META_KEY;
 
 fn general(message: String) -> ParquetError {
     ParquetError::general(message)
@@ -91,39 +89,32 @@ fn group_kind(group: &GroupType) -> Result<GroupKind> {
 
 /// A field named `name` with the metadata `PARQUET:field_id` when `id` is
 /// set.
-pub(super) fn new_field(
-    name: &str,
-    data_type: DataType,
-    nullable: bool,
-    id: Option<i32>,
-) -> FieldRef {
-    let mut field = Field::new(name, data_type, nullable);
+pub(super) fn new_field(name: &str, data_type: IrType, nullable: bool, id: Option<i32>) -> IrField {
+    let mut field = IrField::new(name, data_type, nullable);
     if let Some(id) = id {
-        field.set_metadata(HashMap::from([(
-            PARQUET_FIELD_ID_META_KEY.to_string(),
-            id.to_string(),
-        )]));
+        field
+            .metadata_mut()
+            .insert(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string());
     }
-    Arc::new(field)
+    field
 }
 
 /// A list of `element`, at its levels.
 fn list_of(name: &str, id: Option<i32>, element: ParquetField, nullable: bool) -> ParquetField {
-    ParquetField {
-        field: new_field(
+    ParquetField::new(
+        new_field(
             name,
-            DataType::List(Arc::clone(&element.field)),
+            IrType::List(Box::new(element.field().clone())),
             nullable,
             id,
         ),
-        rep_level: element.rep_level,
-        def_level: element.def_level,
+        element.rep_level(),
+        element.def_level(),
         nullable,
-        kind: ParquetFieldKind::List {
+        ParquetFieldKind::List {
             element: Box::new(element),
         },
-        lossy: None,
-    }
+    )
 }
 
 pub(super) struct Visitor<'a> {
@@ -185,7 +176,7 @@ impl<'a> Visitor<'a> {
                         )));
                     }
                 }
-                // The field id belongs to the list, the one Arrow field of the
+                // The field id belongs to the list, the one output field of the
                 // node.
                 let levels = parent.repeated(name)?;
                 Ok(self
@@ -251,7 +242,7 @@ impl<'a> Visitor<'a> {
             })?;
         if (column.max_rep_level(), column.max_def_level()) != (levels.rep, levels.def) {
             return Err(general(format!(
-                "Leaf '{}' has levels ({}, {}) in the schema and ({}, {}) in its Arrow tree",
+                "Leaf '{}' has levels ({}, {}) in the schema and ({}, {}) in its assembly tree",
                 column.path(),
                 column.max_rep_level(),
                 column.max_def_level(),
@@ -259,14 +250,13 @@ impl<'a> Visitor<'a> {
                 levels.def
             )));
         }
-        Ok(Some(ParquetField {
-            field: new_field(primitive.name(), default_type(primitive), nullable, id),
-            rep_level: levels.rep,
-            def_level: levels.def,
+        Ok(Some(ParquetField::new(
+            new_field(primitive.name(), default_type(primitive), nullable, id),
+            levels.rep,
+            levels.def,
             nullable,
-            kind: ParquetFieldKind::Primitive { leaf },
-            lossy: None,
-        }))
+            ParquetFieldKind::Primitive { leaf },
+        )))
     }
 
     fn visit_struct(
@@ -280,15 +270,14 @@ impl<'a> Visitor<'a> {
         if children.is_empty() {
             return Ok(None);
         }
-        let fields: Fields = children.iter().map(|c| Arc::clone(&c.field)).collect();
-        Ok(Some(ParquetField {
-            field: new_field(group.name(), DataType::Struct(fields), nullable, id),
-            rep_level: levels.rep,
-            def_level: levels.def,
+        let fields: Vec<IrField> = children.iter().map(|c| c.field().clone()).collect();
+        Ok(Some(ParquetField::new(
+            new_field(group.name(), IrType::Struct(fields), nullable, id),
+            levels.rep,
+            levels.def,
             nullable,
-            kind: ParquetFieldKind::Struct { children },
-            lossy: None,
-        }))
+            ParquetFieldKind::Struct { children },
+        )))
     }
 
     /// A `LIST` group, by the rules of the specification
@@ -345,21 +334,20 @@ impl<'a> Visitor<'a> {
         let Some(element) = element else {
             return Ok(None);
         };
-        Ok(Some(ParquetField {
-            field: new_field(
+        Ok(Some(ParquetField::new(
+            new_field(
                 name,
-                DataType::List(Arc::clone(&element.field)),
+                IrType::List(Box::new(element.field().clone())),
                 nullable,
                 id,
             ),
-            rep_level: inner.rep,
-            def_level: inner.def,
+            inner.rep,
+            inner.def,
             nullable,
-            kind: ParquetFieldKind::List {
+            ParquetFieldKind::List {
                 element: Box::new(element),
             },
-            lossy: None,
-        }))
+        )))
     }
 
     /// The repeated group of a list as its struct element.
@@ -429,33 +417,45 @@ impl<'a> Visitor<'a> {
         let inner = levels.repeated(entries.name())?;
         let key = self.visit_field(key, inner)?;
         let value = self.visit_field(value, inner)?;
-        let (Some(mut key), Some(value)) = (key, value) else {
+        let (Some(key), Some(value)) = (key, value) else {
             return Ok(None);
         };
-        // An Arrow map key cannot be null; the decoder rejects a null key of
+        // A map key cannot be null; the decoder rejects a null key of
         // an optional one.
-        if key.field.is_nullable() {
-            key.field = Arc::new(key.field.as_ref().clone().with_nullable(false));
-        }
+        let key = if key.field().is_nullable() {
+            let field = key.field();
+            let required = IrField::new(field.name(), field.data_type().clone(), false)
+                .with_metadata(field.metadata().clone());
+            ParquetField::new(
+                required,
+                key.rep_level(),
+                key.def_level(),
+                key.nullable(),
+                key.kind().clone(),
+            )
+        } else {
+            key
+        };
         let entries_field = new_field(
             entries.name(),
-            DataType::Struct(Fields::from(vec![
-                Arc::clone(&key.field),
-                Arc::clone(&value.field),
-            ])),
+            IrType::Struct(vec![key.field().clone(), value.field().clone()]),
             false,
             entries.field_id(),
         );
-        Ok(Some(ParquetField {
-            field: new_field(name, DataType::Map(entries_field, false), nullable, id),
-            rep_level: inner.rep,
-            def_level: inner.def,
+        Ok(Some(ParquetField::new(
+            new_field(
+                name,
+                IrType::Map(Box::new(entries_field), false),
+                nullable,
+                id,
+            ),
+            inner.rep,
+            inner.def,
             nullable,
-            kind: ParquetFieldKind::Map {
+            ParquetFieldKind::Map {
                 key: Box::new(key),
                 value: Box::new(value),
             },
-            lossy: None,
-        }))
+        )))
     }
 }

@@ -2,9 +2,10 @@
 
 use std::{io, sync::Arc};
 
+use crate::arrow_to_ir::hint_schema_from_arrow;
 use crate::convert::{field_to_arrow, schema_to_arrow};
 use crate::schema::{ARROW_SCHEMA_META_KEY, decode_arrow_schema};
-use crate::{schema_from_arrow, schema_hint};
+use crate::schema_from_arrow;
 use arrow_schema::{FieldRef, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use par1_format::bloom_filter::Sbbf;
@@ -330,8 +331,8 @@ impl PreparedMetadata {
                 .rfind(|kv| kv.key() == ARROW_SCHEMA_META_KEY && kv.value().is_some())
                 .and_then(par1_format::metadata::KeyValue::value)
                 .and_then(|value| decode_arrow_schema(value).ok());
-            match embedded.and_then(|schema| schema_hint(&schema).ok()) {
-                Some(hint) => native.with_schema_hint(&hint)?,
+            match embedded.and_then(|schema| hint_schema_from_arrow(&schema).ok()) {
+                Some(hint) => native.with_hint_schema(&hint)?,
                 None => native,
             }
         } else {

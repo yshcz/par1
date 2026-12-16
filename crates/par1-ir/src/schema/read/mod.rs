@@ -1,0 +1,440 @@
+//! Unified mapping from Parquet schemas to [`ParquetField`] assembly trees.
+//!
+//! [`parquet_to_schema`] applies optional embedded-schema [`HintSchema`] trees
+//! and [`ReadSchemaOptions`] without altering Parquet nesting or level
+//! assignments. [`parquet_to_requested`] matches and validates a caller-chosen
+//! [`IrSchema`] by name, field id, or position.
+
+mod lookup;
+mod primitive;
+mod retarget;
+mod visitor;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use par1_format::errors::{ParquetError, Result};
+use par1_format::metadata::KeyValue;
+use par1_format::schema::SchemaDescriptor;
+
+use crate::schema::{
+    DictKey, FieldMatching, IrField, IrSchema, IrType, LeafLookup, MAX_NESTING_DEPTH, ParquetField,
+    ParquetFieldKind, TimeUnit,
+};
+
+use retarget::Context;
+use visitor::Visitor;
+
+/// Parquet footer key-value metadata entry carrying an embedded Arrow IPC schema.
+pub const ARROW_SCHEMA_META_KEY: &str = "ARROW:schema";
+
+/// Explicit target timestamp type for Parquet `INT96` leaf columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Int96Timestamp {
+    /// Timestamp unit to emit; units coarser than nanoseconds truncate sub-unit
+    /// nanoseconds toward negative infinity.
+    pub unit: TimeUnit,
+    /// Optional timezone metadata (stored values are not shifted).
+    pub timezone: Option<Arc<str>>,
+}
+
+/// Options governing [`parquet_to_schema`] leaf type selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadSchemaOptions {
+    /// Read strings and binaries as `Utf8View` and `BinaryView` after applying
+    /// schema hints. Dictionaries keep their encoding.
+    pub force_view_types: bool,
+    /// Interpret unannotated `BYTE_ARRAY` leaves as UTF-8 strings (preserving
+    /// offset/view/dictionary shape).
+    pub binary_as_string: bool,
+    /// Explicit override for `INT96` leaves. `Some` overrides any embedded
+    /// hint (even `Timestamp(Nanosecond, None)`); `None` defers to the hint
+    /// and otherwise defaults to `Timestamp(Nanosecond, None)`.
+    pub int96: Option<Int96Timestamp>,
+}
+
+/// A lossless hint schema tree whose unsupported source types map to
+/// [`HintType::Unsupported`] so sibling hints remain active.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HintSchema {
+    /// Top-level field hints.
+    pub fields: Vec<HintField>,
+    /// Fallback schema metadata copied for keys absent from Parquet metadata.
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// One field inside a [`HintSchema`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HintField {
+    /// Declared field name.
+    pub name: String,
+    /// Declared hint type (or [`HintType::Unsupported`]).
+    pub data_type: HintType,
+    /// Whether dictionary values are declared ordered, when applicable.
+    pub dict_is_ordered: Option<bool>,
+    /// Field metadata adopted when this hint matches its Parquet node.
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Type tree carried by [`HintField`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HintType {
+    /// A type directly representable as [`IrType`].
+    Ir(IrType),
+    /// A dictionary hint whose key type may or may not be a valid [`DictKey`].
+    Dict {
+        /// Parsed integer key width, or `None` if unsupported (falls through to `value`).
+        key: Option<DictKey>,
+        /// Inner value type hint.
+        value: Box<Self>,
+    },
+    /// Struct container hint.
+    Struct(Vec<HintField>),
+    /// 32-bit offset list hint.
+    List(Box<HintField>),
+    /// 64-bit offset list hint.
+    LargeList(Box<HintField>),
+    /// 32-bit offset/size list-view hint.
+    ListView(Box<HintField>),
+    /// 64-bit offset/size list-view hint.
+    LargeListView(Box<HintField>),
+    /// Fixed-length list hint.
+    FixedSizeList(Box<HintField>, i32),
+    /// Map hint pairing entry struct metadata with `keys_sorted`.
+    Map(Box<HintField>, bool),
+    /// Source type with no IR counterpart; ignored without discarding siblings.
+    Unsupported,
+}
+
+impl Drop for HintField {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        let root = std::mem::replace(&mut self.data_type, HintType::Unsupported);
+        stack.push(root);
+        while let Some(ty) = stack.pop() {
+            match ty {
+                HintType::Struct(fields) => {
+                    for mut f in fields {
+                        stack.push(std::mem::replace(&mut f.data_type, HintType::Unsupported));
+                    }
+                }
+                HintType::List(mut f)
+                | HintType::LargeList(mut f)
+                | HintType::ListView(mut f)
+                | HintType::LargeListView(mut f)
+                | HintType::FixedSizeList(mut f, _)
+                | HintType::Map(mut f, _) => {
+                    stack.push(std::mem::replace(&mut f.data_type, HintType::Unsupported));
+                }
+                HintType::Dict { value, .. } => stack.push(*value),
+                HintType::Ir(_) | HintType::Unsupported => {}
+            }
+        }
+    }
+}
+
+impl From<&IrField> for HintField {
+    fn from(field: &IrField) -> Self {
+        let data_type = match field.data_type() {
+            IrType::Struct(children) => HintType::Struct(children.iter().map(Self::from).collect()),
+            IrType::List(e) => HintType::List(Box::new(Self::from(e.as_ref()))),
+            IrType::LargeList(e) => HintType::LargeList(Box::new(Self::from(e.as_ref()))),
+            IrType::ListView(e) => HintType::ListView(Box::new(Self::from(e.as_ref()))),
+            IrType::LargeListView(e) => HintType::LargeListView(Box::new(Self::from(e.as_ref()))),
+            IrType::FixedSizeList(e, n) => {
+                HintType::FixedSizeList(Box::new(Self::from(e.as_ref())), *n)
+            }
+            IrType::Map(e, sorted) => HintType::Map(Box::new(Self::from(e.as_ref())), *sorted),
+            other => HintType::Ir(other.clone()),
+        };
+        Self {
+            name: field.name().to_owned(),
+            data_type,
+            dict_is_ordered: field.dict_is_ordered(),
+            metadata: field.metadata().clone(),
+        }
+    }
+}
+
+impl From<&IrSchema> for HintSchema {
+    fn from(schema: &IrSchema) -> Self {
+        Self {
+            fields: schema.fields().iter().map(HintField::from).collect(),
+            metadata: schema.metadata().clone(),
+        }
+    }
+}
+
+fn record_leaves(node: &ParquetField, root: usize, info: &mut [Option<(IrField, usize)>]) {
+    match node.kind() {
+        ParquetFieldKind::Primitive { leaf } => info[*leaf] = Some((node.field().clone(), root)),
+        ParquetFieldKind::Struct { children } => {
+            for child in children {
+                record_leaves(child, root, info);
+            }
+        }
+        ParquetFieldKind::List { element } => record_leaves(element, root, info),
+        ParquetFieldKind::Map { key, value } => {
+            record_leaves(key, root, info);
+            record_leaves(value, root, info);
+        }
+    }
+}
+
+/// The resolved output [`IrSchema`], per-root [`ParquetField`] assembly trees,
+/// and physical Parquet [`LeafLookup`] indices.
+#[derive(Debug, Clone)]
+pub struct SchemaMapping {
+    schema: Arc<IrSchema>,
+    fields: Vec<ParquetField>,
+    leaf_info: Vec<Option<(IrField, usize)>>,
+    lookup: Arc<LeafLookup>,
+}
+
+impl SchemaMapping {
+    fn new(
+        fields: Vec<ParquetField>,
+        metadata: BTreeMap<String, String>,
+        num_leaves: usize,
+        lookup: Arc<LeafLookup>,
+    ) -> Self {
+        let schema = Arc::new(IrSchema::new_with_metadata(
+            fields.iter().map(|f| f.field().clone()).collect::<Vec<_>>(),
+            metadata,
+        ));
+        let mut leaf_info = vec![None; num_leaves];
+        for (root, field) in fields.iter().enumerate() {
+            record_leaves(field, root, &mut leaf_info);
+        }
+        Self {
+            schema,
+            fields,
+            leaf_info,
+            lookup,
+        }
+    }
+
+    /// The resolved output schema.
+    #[inline]
+    #[must_use]
+    pub const fn schema(&self) -> &Arc<IrSchema> {
+        &self.schema
+    }
+
+    /// One assembly tree per top-level field of [`Self::schema`].
+    #[inline]
+    #[must_use]
+    pub fn fields(&self) -> &[ParquetField] {
+        &self.fields
+    }
+
+    /// The underlying shared leaf lookup table.
+    #[inline]
+    #[must_use]
+    pub const fn lookup(&self) -> &Arc<LeafLookup> {
+        &self.lookup
+    }
+
+    /// The physical leaf count of the Parquet schema, including unread leaves.
+    #[inline]
+    #[must_use]
+    pub fn num_parquet_leaves(&self) -> usize {
+        self.leaf_info.len()
+    }
+
+    /// Sorted indices of the Parquet leaf columns read by this mapping.
+    #[must_use]
+    pub fn leaves(&self) -> Vec<usize> {
+        let mut leaves = Vec::new();
+        for field in &self.fields {
+            field.leaves(&mut leaves);
+        }
+        crate::sort::sort_usize(&mut leaves);
+        leaves
+    }
+
+    /// First Parquet leaf matching `parts`, one segment per level.
+    #[must_use]
+    pub fn leaf_for_path(&self, parts: &[&str]) -> Option<usize> {
+        self.lookup.leaf_for_path(parts)
+    }
+
+    /// All Parquet leaves beneath `parts`, in schema order.
+    #[must_use]
+    pub fn leaves_for_path(&self, parts: &[&str]) -> Vec<usize> {
+        self.lookup.leaves_for_path(parts)
+    }
+
+    /// First Parquet leaf with field id `id`.
+    #[must_use]
+    pub fn leaf_for_field_id(&self, id: i32) -> Option<usize> {
+        self.lookup.leaf_for_field_id(id)
+    }
+
+    /// All Parquet leaves beneath fields carrying field id `id`, in schema order.
+    #[must_use]
+    pub fn leaves_for_field_id(&self, id: i32) -> Vec<usize> {
+        self.lookup.leaves_for_field_id(id)
+    }
+
+    /// Output field that `leaf` decodes into, or `None` if unread.
+    #[must_use]
+    pub fn field_for_leaf(&self, leaf: usize) -> Option<&IrField> {
+        self.leaf_info.get(leaf)?.as_ref().map(|(field, _)| field)
+    }
+
+    /// Top-level column index owning `leaf`, or `None` if unread.
+    #[must_use]
+    pub fn root_for_leaf(&self, leaf: usize) -> Option<usize> {
+        self.leaf_info.get(leaf)?.as_ref().map(|(_, root)| *root)
+    }
+
+    /// Projects this mapping onto `leaves`, retaining enclosing groups (and
+    /// full map keys whenever a map leaf is selected).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`par1_format::errors::ParquetErrorKind::InvalidInput`] if any
+    /// entry in `leaves` is not present in this mapping.
+    pub fn project_leaves(&self, leaves: &[usize]) -> Result<Self> {
+        let mut selected = vec![false; self.leaf_info.len()];
+        for &leaf in leaves {
+            if self.leaf_info.get(leaf).is_none_or(Option::is_none) {
+                return Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Leaf column {leaf} is not in the schema (of {} leaves) being projected",
+                    self.leaf_info.len()
+                )));
+            }
+            selected[leaf] = true;
+        }
+        let fields = self
+            .fields
+            .iter()
+            .filter_map(|field| lookup::project(field, &selected))
+            .collect();
+        Ok(Self::new(
+            fields,
+            self.schema.metadata().clone(),
+            self.leaf_info.len(),
+            Arc::clone(&self.lookup),
+        ))
+    }
+
+    /// Projects this mapping onto the top-level field indices `roots`, in
+    /// schema order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`par1_format::errors::ParquetErrorKind::InvalidInput`] if any
+    /// index is out of range.
+    pub fn project_roots(&self, roots: &[usize]) -> Result<Self> {
+        let mut selected = vec![false; self.fields.len()];
+        for &root in roots {
+            let Some(slot) = selected.get_mut(root) else {
+                return Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Field {root} is not in a schema of {} fields",
+                    self.fields.len()
+                )));
+            };
+            *slot = true;
+        }
+        let fields = self
+            .fields
+            .iter()
+            .zip(selected)
+            .filter(|(_, selected)| *selected)
+            .map(|(field, _)| field.clone())
+            .collect();
+        Ok(Self::new(
+            fields,
+            self.schema.metadata().clone(),
+            self.leaf_info.len(),
+            Arc::clone(&self.lookup),
+        ))
+    }
+}
+
+/// Resolves `schema` with optional footer key-value metadata, mapping
+/// `options`, and an optional embedded-schema `hint`.
+///
+/// # Errors
+///
+/// Returns an error if the Parquet schema has malformed `LIST`/`MAP` groups or
+/// exceeds [`crate::schema::MAX_NESTING_DEPTH`].
+pub fn parquet_to_schema(
+    schema: &SchemaDescriptor,
+    key_value_metadata: Option<&[KeyValue]>,
+    options: &ReadSchemaOptions,
+    hint: Option<&HintSchema>,
+) -> Result<SchemaMapping> {
+    let mut metadata = BTreeMap::new();
+    for kv in key_value_metadata.unwrap_or_default() {
+        if kv.key() != ARROW_SCHEMA_META_KEY
+            && let Some(value) = kv.value()
+        {
+            metadata.insert(kv.key().to_owned(), value.to_owned());
+        }
+    }
+    if let Some(hint) = hint {
+        for (key, value) in &hint.metadata {
+            metadata.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    let defaults = Visitor::visit_schema(schema)?;
+    let context = Context {
+        columns: schema.columns(),
+        options,
+    };
+    let fields = retarget::apply_hints(&defaults, hint.map(|h| h.fields.as_slice()), &context)?;
+    Ok(SchemaMapping::new(
+        fields,
+        metadata,
+        schema.num_columns(),
+        Arc::new(LeafLookup::new(schema)),
+    ))
+}
+
+/// Resolves `schema` against a caller-specified `requested` schema matched via
+/// `matching`.
+///
+/// # Errors
+///
+/// Returns an error on malformed Parquet nesting, unmatched or ambiguous
+/// fields, narrowing nullability, empty structs, or incompatible leaf types.
+pub fn parquet_to_requested(
+    schema: &SchemaDescriptor,
+    requested: &IrSchema,
+    matching: FieldMatching,
+) -> Result<SchemaMapping> {
+    let defaults = Visitor::visit_schema(schema)?;
+    let options = ReadSchemaOptions::default();
+    let context = Context {
+        columns: schema.columns(),
+        options: &options,
+    };
+    let fields = retarget::retarget_fields(&defaults, requested.fields(), matching, &context, "")?;
+    Ok(SchemaMapping::new(
+        fields,
+        requested.metadata().clone(),
+        schema.num_columns(),
+        Arc::new(LeafLookup::new(schema)),
+    ))
+}
+
+/// Exposes internal leaf-type predicate for cross-crate schema mapping tests.
+#[doc(hidden)]
+pub fn is_dictionary_value(data_type: &IrType) -> bool {
+    primitive::is_dictionary_value(data_type)
+}
+
+/// Exposes default primitive type resolution for unit tests.
+#[doc(hidden)]
+pub fn default_primitive_type(leaf: &par1_format::schema::PrimitiveType) -> IrType {
+    primitive::default_type(leaf)
+}
+
+/// Exposes un-retargeted Parquet tree visitation for unit tests.
+#[doc(hidden)]
+pub fn visit_default_schema(schema: &SchemaDescriptor) -> Result<Vec<ParquetField>> {
+    Visitor::visit_schema(schema)
+}

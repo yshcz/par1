@@ -1,0 +1,545 @@
+//! Changing the types of a default [`ParquetField`] tree: to the
+//! types a schema hint or the mapping options choose
+//! ([`apply_hints`]), or to the types of a requested schema
+//! ([`retarget_fields`]). Neither changes the structure or the levels.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::schema::{IrField, IrType, PARQUET_FIELD_ID_META_KEY};
+use par1_format::errors::{ParquetError, Result};
+use par1_format::schema::ColumnDescriptor;
+use par1_format::types::PhysicalType;
+
+use super::primitive::{
+    accepts, binary_as_string, default_type, hinted_type, is_unannotated_binary, lossy, view_type,
+};
+use super::{
+    FieldMatching, HintField, HintType, ParquetField, ParquetFieldKind, ReadSchemaOptions,
+};
+
+/// The schema's leaves and the options, for both passes.
+pub(super) struct Context<'a> {
+    pub(super) columns: &'a [Arc<ColumnDescriptor>],
+    pub(super) options: &'a ReadSchemaOptions,
+}
+
+impl Context<'_> {
+    fn column(&self, leaf: usize) -> Result<&ColumnDescriptor> {
+        self.columns.get(leaf).map(Arc::as_ref).ok_or_else(|| {
+            ParquetError::general_fmt(format_args!(
+                "The assembly tree contains leaf {leaf}, which is absent from the schema"
+            ))
+        })
+    }
+}
+
+/// Whether `hints` name `nodes` one by one, in order.
+fn same_names(nodes: &[ParquetField], hints: &[HintField]) -> bool {
+    nodes.len() == hints.len()
+        && nodes
+            .iter()
+            .zip(hints.iter())
+            .all(|(node, hint)| node.field().name() == hint.name)
+}
+
+/// `base` with type `data_type`, and the metadata (and dictionary order) of
+/// `hint` when there is one.
+fn rebuild(base: &IrField, data_type: IrType, hint: Option<&HintField>) -> IrField {
+    let metadata = hint.map_or_else(|| base.metadata(), |hint| &hint.metadata);
+    let mut field =
+        IrField::new(base.name(), data_type, base.is_nullable()).with_metadata(metadata.clone());
+    if let Some(ordered) = hint.and_then(|h| h.dict_is_ordered) {
+        field = field.with_dict_is_ordered(ordered);
+    }
+    field
+}
+
+fn resolve_leaf_hint(default: &IrType, physical: PhysicalType, mut hint: &HintType) -> IrType {
+    loop {
+        match hint {
+            HintType::Ir(ty) => return hinted_type(default, physical, ty),
+            HintType::Dict { key, value } => {
+                if let Some(key) = key
+                    && let HintType::Ir(val_ty) = value.as_ref()
+                {
+                    let candidate =
+                        IrType::Dictionary(Box::new(key.to_ir_type()), Box::new(val_ty.clone()));
+                    if accepts(default, physical, &candidate) {
+                        return candidate;
+                    }
+                }
+                hint = value;
+            }
+            _ => return default.clone(),
+        }
+    }
+}
+
+/// The fields of the root with the hints of an embedded schema's `hints`,
+/// which apply only when they name the fields one by one, and the options.
+pub(super) fn apply_hints(
+    nodes: &[ParquetField],
+    hints: Option<&[HintField]>,
+    context: &Context<'_>,
+) -> Result<Vec<ParquetField>> {
+    let hints = hints.filter(|hints| same_names(nodes, hints));
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| apply_hint(node, hints.and_then(|h| h.get(i)), context))
+        .collect()
+}
+
+/// `node` with the types `hint` asks for where they are accepted.
+///
+/// A hint whose shape does not fit the node (a struct of other fields, a
+/// list hint for a struct, ...) is ignored, with the hints below it.
+fn apply_hint_primitive(
+    node: &ParquetField,
+    leaf: usize,
+    hint: Option<&HintField>,
+    context: &Context<'_>,
+) -> Result<ParquetField> {
+    let base = node.field();
+    let primitive = context.column(leaf)?.primitive();
+    let physical = primitive.physical_type();
+    let options = context.options;
+    let mut data_type = match (&options.int96, physical) {
+        (Some(int96), PhysicalType::INT96) => IrType::Timestamp(int96.unit, int96.timezone.clone()),
+        _ => match hint {
+            Some(hint) => resolve_leaf_hint(base.data_type(), physical, &hint.data_type),
+            None => base.data_type().clone(),
+        },
+    };
+    if options.binary_as_string && is_unannotated_binary(primitive) {
+        data_type = binary_as_string(data_type);
+    }
+    if options.force_view_types {
+        data_type = view_type(data_type);
+    }
+    let leaf_lossy = lossy(base.data_type(), physical, &data_type);
+    Ok(ParquetField::new(
+        rebuild(base, data_type, hint),
+        node.rep_level(),
+        node.def_level(),
+        node.nullable(),
+        node.kind().clone(),
+    )
+    .with_lossy(leaf_lossy))
+}
+
+fn apply_hint(
+    root: &ParquetField,
+    root_hint: Option<&HintField>,
+    context: &Context<'_>,
+) -> Result<ParquetField> {
+    enum Step<'a> {
+        Enter(&'a ParquetField, Option<&'a HintField>),
+        Struct(&'a ParquetField, Option<&'a HintField>, usize),
+        List(&'a ParquetField, Option<&'a HintField>),
+        Map(
+            &'a ParquetField,
+            Option<&'a HintField>,
+            Option<&'a HintField>,
+            bool,
+        ),
+    }
+    let mut stack = vec![Step::Enter(root, root_hint)];
+    let mut out: Vec<ParquetField> = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(node, hint) => match node.kind() {
+                ParquetFieldKind::Primitive { leaf } => {
+                    out.push(apply_hint_primitive(node, *leaf, hint, context)?);
+                }
+                ParquetFieldKind::Struct { children } => {
+                    let hints = match hint.map(|h| &h.data_type) {
+                        Some(HintType::Struct(hints)) if same_names(children, hints) => Some(hints),
+                        _ => None,
+                    };
+                    let matched = hint.filter(|_| hints.is_some());
+                    stack.push(Step::Struct(node, matched, children.len()));
+                    for (i, child) in children.iter().enumerate().rev() {
+                        stack.push(Step::Enter(child, hints.and_then(|h| h.get(i))));
+                    }
+                }
+                ParquetFieldKind::List { element } => {
+                    let (matched, element_hint) = match hint.map(|h| (h, &h.data_type)) {
+                        Some((
+                            hint,
+                            HintType::List(e)
+                            | HintType::LargeList(e)
+                            | HintType::ListView(e)
+                            | HintType::LargeListView(e),
+                        )) => (Some(hint), Some(e.as_ref())),
+                        Some((hint, HintType::FixedSizeList(e, size))) if *size >= 0 => {
+                            (Some(hint), Some(e.as_ref()))
+                        }
+                        _ => (None, None),
+                    };
+                    stack.push(Step::List(node, matched));
+                    stack.push(Step::Enter(element, element_hint));
+                }
+                ParquetFieldKind::Map { key, value } => {
+                    let IrType::Map(_, _) = node.field().data_type() else {
+                        return Err(ParquetError::general_fmt(format_args!(
+                            "The assembly tree has a map '{}' of type {}",
+                            node.field().name(),
+                            node.field().data_type()
+                        )));
+                    };
+                    let (matched, entries_hint, sorted, key_hint, value_hint) = match hint
+                        .map(|h| (h, &h.data_type))
+                    {
+                        Some((hint, HintType::Map(entries, sorted))) => match &entries.data_type {
+                            HintType::Struct(kv) if kv.len() == 2 => (
+                                Some(hint),
+                                Some(entries.as_ref()),
+                                *sorted,
+                                kv.first(),
+                                kv.get(1),
+                            ),
+                            _ => (None, None, false, None, None),
+                        },
+                        _ => (None, None, false, None, None),
+                    };
+                    stack.push(Step::Map(node, matched, entries_hint, sorted));
+                    stack.push(Step::Enter(value, value_hint));
+                    stack.push(Step::Enter(key, key_hint));
+                }
+            },
+            Step::Struct(node, hint, count) => {
+                let start = out.len() - count;
+                let children = out.split_off(start);
+                let fields = children.iter().map(|c| c.field().clone()).collect();
+                out.push(ParquetField::new(
+                    rebuild(node.field(), IrType::Struct(fields), hint),
+                    node.rep_level(),
+                    node.def_level(),
+                    node.nullable(),
+                    ParquetFieldKind::Struct { children },
+                ));
+            }
+            Step::List(node, hint) => {
+                let element = out.pop().expect("list element processed");
+                let item = Box::new(element.field().clone());
+                let data_type = match hint.map(|h| &h.data_type) {
+                    Some(HintType::LargeList(_)) => IrType::LargeList(item),
+                    Some(HintType::ListView(_)) => IrType::ListView(item),
+                    Some(HintType::LargeListView(_)) => IrType::LargeListView(item),
+                    Some(HintType::FixedSizeList(_, size)) => IrType::FixedSizeList(item, *size),
+                    _ => IrType::List(item),
+                };
+                out.push(ParquetField::new(
+                    rebuild(node.field(), data_type, hint),
+                    node.rep_level(),
+                    node.def_level(),
+                    node.nullable(),
+                    ParquetFieldKind::List {
+                        element: Box::new(element),
+                    },
+                ));
+            }
+            Step::Map(node, hint, entries_hint, sorted) => {
+                let value = out.pop().expect("map value processed");
+                let key = out.pop().expect("map key processed");
+                let IrType::Map(base_entries, _) = node.field().data_type() else {
+                    unreachable!("checked on enter");
+                };
+                let entries = rebuild(
+                    base_entries,
+                    IrType::Struct(vec![key.field().clone(), value.field().clone()]),
+                    entries_hint,
+                );
+                out.push(ParquetField::new(
+                    rebuild(node.field(), IrType::Map(Box::new(entries), sorted), hint),
+                    node.rep_level(),
+                    node.def_level(),
+                    node.nullable(),
+                    ParquetFieldKind::Map {
+                        key: Box::new(key),
+                        value: Box::new(value),
+                    },
+                ));
+            }
+        }
+    }
+    Ok(out.pop().expect("root node processed"))
+}
+
+fn invalid(message: String) -> ParquetError {
+    ParquetError::invalid_input(message)
+}
+
+/// The field id in `field`'s `PARQUET:field_id` metadata.
+fn field_id(field: &IrField) -> Option<i32> {
+    field
+        .metadata()
+        .get(PARQUET_FIELD_ID_META_KEY)?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Where the nodes of one struct level are, by what requested fields match:
+/// the node of each name or field id, `None` when several have it.
+enum NodeIndex<'a> {
+    Name(HashMap<&'a str, Option<usize>>),
+    FieldId(HashMap<i32, Option<usize>>),
+    Position(usize),
+}
+
+impl<'a> NodeIndex<'a> {
+    fn new(nodes: &'a [ParquetField], matching: FieldMatching) -> Self {
+        fn insert<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Option<usize>>, key: K, i: usize) {
+            map.entry(key)
+                .and_modify(|found| *found = None)
+                .or_insert(Some(i));
+        }
+        match matching {
+            FieldMatching::Name => {
+                let mut map = HashMap::with_capacity(nodes.len());
+                for (i, node) in nodes.iter().enumerate() {
+                    insert(&mut map, node.field().name(), i);
+                }
+                Self::Name(map)
+            }
+            FieldMatching::FieldId => {
+                let mut map = HashMap::with_capacity(nodes.len());
+                for (i, node) in nodes.iter().enumerate() {
+                    if let Some(id) = field_id(node.field()) {
+                        insert(&mut map, id, i);
+                    }
+                }
+                Self::FieldId(map)
+            }
+            FieldMatching::Position => Self::Position(nodes.len()),
+        }
+    }
+
+    /// The node `requested`, at `position` among the requested fields,
+    /// matches; `None` when none does. Errors when several do, or when it
+    /// has no field id to match by.
+    fn find(&self, requested: &IrField, position: usize, place: &str) -> Result<Option<usize>> {
+        let several = |what: String| {
+            invalid(format!(
+                "Requested field '{}'{what} matches several fields of {place}",
+                requested.name()
+            ))
+        };
+        match self {
+            Self::Name(map) => match map.get(requested.name()) {
+                Some(None) => Err(several(String::new())),
+                found => Ok(found.copied().flatten()),
+            },
+            Self::FieldId(map) => {
+                let Some(id) = field_id(requested) else {
+                    return Err(invalid(format!(
+                        "Requested field '{}' has no {PARQUET_FIELD_ID_META_KEY} to match",
+                        requested.name()
+                    )));
+                };
+                match map.get(&id) {
+                    Some(None) => Err(several(format!(" (field id {id})"))),
+                    found => Ok(found.copied().flatten()),
+                }
+            }
+            Self::Position(len) => Ok((position < *len).then_some(position)),
+        }
+    }
+}
+
+fn match_struct_level<'a>(
+    nodes: &'a [ParquetField],
+    requested: &'a [IrField],
+    matching: FieldMatching,
+    path: &str,
+) -> Result<Vec<(&'a ParquetField, &'a IrField, String)>> {
+    let mut used = vec![false; nodes.len()];
+    let place = if path.is_empty() {
+        "the Parquet schema".to_string()
+    } else {
+        format!("Parquet group '{path}'")
+    };
+    let index = NodeIndex::new(nodes, matching);
+    let mut matched = Vec::with_capacity(requested.len());
+    for (position, req) in requested.iter().enumerate() {
+        let found = index.find(req, position, &place)?;
+        let Some((node, used)) = found.and_then(|i| nodes.get(i).zip(used.get_mut(i))) else {
+            return Err(invalid(format!(
+                "Requested field '{}' matches no field of {place} (by {})",
+                req.name(),
+                matching.describe()
+            )));
+        };
+        if std::mem::replace(used, true) {
+            return Err(invalid(format!(
+                "Requested field '{}' matches field '{}' of {place}, matched already",
+                req.name(),
+                node.field().name()
+            )));
+        }
+        let child_path = if path.is_empty() {
+            node.field().name().to_owned()
+        } else {
+            format!("{path}.{}", node.field().name())
+        };
+        matched.push((node, req, child_path));
+    }
+    Ok(matched)
+}
+
+/// The nodes `requested` asks for, in its order, matched by `matching`
+/// among `nodes`, the children of `path` (empty for the root).
+pub(super) fn retarget_fields(
+    nodes: &[ParquetField],
+    requested: &[IrField],
+    matching: FieldMatching,
+    context: &Context<'_>,
+    path: &str,
+) -> Result<Vec<ParquetField>> {
+    enum Step<'a> {
+        Enter(&'a ParquetField, &'a IrField, String),
+        Struct(&'a ParquetField, &'a IrField, usize),
+        List(&'a ParquetField, &'a IrField),
+        Map(&'a ParquetField, &'a IrField),
+    }
+    let root_pairs = match_struct_level(nodes, requested, matching, path)?;
+    let root_count = root_pairs.len();
+    let mut stack: Vec<Step<'_>> = root_pairs
+        .into_iter()
+        .rev()
+        .map(|(n, r, p)| Step::Enter(n, r, p))
+        .collect();
+    let mut out: Vec<ParquetField> = Vec::with_capacity(root_count);
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(node, req, cur_path) => {
+                if !req.is_nullable() && node.field().is_nullable() {
+                    return Err(invalid(format!(
+                        "Requested field '{}' is not nullable, but Parquet field '{cur_path}' is",
+                        req.name()
+                    )));
+                }
+                let mismatch = |what: &str| {
+                    invalid(format!(
+                        "Requested field '{}' of type {} cannot be read from Parquet {what} '{cur_path}'",
+                        req.name(),
+                        req.data_type()
+                    ))
+                };
+                match (node.kind(), req.data_type()) {
+                    (ParquetFieldKind::Primitive { leaf }, target) => {
+                        let column = context.column(*leaf)?;
+                        let primitive = column.primitive();
+                        let default = default_type(primitive);
+                        if !accepts(&default, primitive.physical_type(), target) {
+                            return Err(invalid(format!(
+                                "Requested field '{}' of type {target} cannot be read from Parquet column \
+                                 '{}' of physical type {}, logical type {:?}, converted type {:?}, which reads \
+                                 as {default}",
+                                req.name(),
+                                column.path(),
+                                primitive.physical_type(),
+                                primitive.logical_type(),
+                                primitive.converted_type(),
+                            )));
+                        }
+                        let leaf_lossy = lossy(&default, primitive.physical_type(), target);
+                        out.push(
+                            ParquetField::new(
+                                req.clone(),
+                                node.rep_level(),
+                                node.def_level(),
+                                node.nullable(),
+                                node.kind().clone(),
+                            )
+                            .with_lossy(leaf_lossy),
+                        );
+                    }
+                    (ParquetFieldKind::Struct { .. }, IrType::Struct(fields))
+                        if fields.is_empty() =>
+                    {
+                        return Err(invalid(format!(
+                            "Requested struct field '{}' selects no column of Parquet group '{cur_path}': a \
+                             struct needs a leaf to read its length and nulls from",
+                            req.name()
+                        )));
+                    }
+                    (ParquetFieldKind::Struct { children }, IrType::Struct(fields)) => {
+                        let pairs = match_struct_level(children, fields, matching, &cur_path)?;
+                        stack.push(Step::Struct(node, req, pairs.len()));
+                        for (cn, cr, cp) in pairs.into_iter().rev() {
+                            stack.push(Step::Enter(cn, cr, cp));
+                        }
+                    }
+                    (ParquetFieldKind::Struct { .. }, _) => return Err(mismatch("struct")),
+                    (
+                        ParquetFieldKind::List { element },
+                        IrType::List(item)
+                        | IrType::LargeList(item)
+                        | IrType::ListView(item)
+                        | IrType::LargeListView(item),
+                    ) => {
+                        stack.push(Step::List(node, req));
+                        stack.push(Step::Enter(element, item, cur_path));
+                    }
+                    (ParquetFieldKind::List { element }, IrType::FixedSizeList(item, size))
+                        if *size >= 0 =>
+                    {
+                        stack.push(Step::List(node, req));
+                        stack.push(Step::Enter(element, item, cur_path));
+                    }
+                    (ParquetFieldKind::List { .. }, _) => return Err(mismatch("list")),
+                    (ParquetFieldKind::Map { key, value }, IrType::Map(entries, _)) => {
+                        let IrType::Struct(kv) = entries.data_type() else {
+                            return Err(mismatch("map"));
+                        };
+                        let [requested_key, requested_value] = kv.as_slice() else {
+                            return Err(mismatch("map"));
+                        };
+                        stack.push(Step::Map(node, req));
+                        stack.push(Step::Enter(value, requested_value, cur_path.clone()));
+                        stack.push(Step::Enter(key, requested_key, cur_path));
+                    }
+                    (ParquetFieldKind::Map { .. }, _) => return Err(mismatch("map")),
+                }
+            }
+            Step::Struct(node, req, count) => {
+                let start = out.len() - count;
+                let children = out.split_off(start);
+                out.push(ParquetField::new(
+                    req.clone(),
+                    node.rep_level(),
+                    node.def_level(),
+                    node.nullable(),
+                    ParquetFieldKind::Struct { children },
+                ));
+            }
+            Step::List(node, req) => {
+                let element = Box::new(out.pop().expect("list element processed"));
+                out.push(ParquetField::new(
+                    req.clone(),
+                    node.rep_level(),
+                    node.def_level(),
+                    node.nullable(),
+                    ParquetFieldKind::List { element },
+                ));
+            }
+            Step::Map(node, req) => {
+                let value = Box::new(out.pop().expect("map value processed"));
+                let key = Box::new(out.pop().expect("map key processed"));
+                out.push(ParquetField::new(
+                    req.clone(),
+                    node.rep_level(),
+                    node.def_level(),
+                    node.nullable(),
+                    ParquetFieldKind::Map { key, value },
+                ));
+            }
+        }
+    }
+    Ok(out)
+}

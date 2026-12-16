@@ -3,9 +3,7 @@
 use arrow_schema::DataType as A;
 use par1_format::errors::{ParquetError, Result};
 
-// A mapped Parquet group can contribute both a list/map and a struct
-// field. Leave room for both while bounding caller-defined type trees.
-pub(crate) const MAX_TYPE_DEPTH: usize = 2 * super::MAX_NESTING_DEPTH + 2;
+pub(crate) use par1_ir::schema::MAX_TYPE_DEPTH;
 
 pub(crate) fn next_depth(remaining: usize) -> Result<usize> {
     remaining.checked_sub(1).ok_or_else(|| {
