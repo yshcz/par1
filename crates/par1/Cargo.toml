@@ -24,6 +24,12 @@ writer = ["dep:par1-writer"]
 reader = ["dep:par1-reader"]
 # Enable procedural derive macros (`ParquetRow`, `ParquetRead`, `ParquetWrite`, `ParquetSchema`)
 derive = ["par1-row/derive"]
+# Enable `uuid::Uuid` column mapping (Parquet logical type `UUID`)
+uuid = ["par1-row/uuid"]
+# Enable `jiff` date, time, civil datetime, and UTC timestamp column mapping
+jiff = ["par1-row/jiff"]
+# Enable `chrono` date, time, naive datetime, and UTC datetime column mapping
+chrono = ["par1-row/chrono"]
 # Enable Snappy compression
 snap = [
     "par1-compress/snap",
@@ -72,6 +78,9 @@ par1-writer = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytes = { version = "1.10", default-features = false, features = ["std"] }
+chrono = { workspace = true }
+jiff = { workspace = true }
+uuid = { workspace = true }
 
 [lints]
 workspace = true

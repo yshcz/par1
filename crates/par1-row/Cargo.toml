@@ -21,12 +21,21 @@ bench = false
 default = []
 # Enable procedural derive macros (`ParquetRow`, `ParquetRead`, `ParquetWrite`, `ParquetSchema`)
 derive = ["dep:par1-derive"]
+# Enable `uuid::Uuid` column mapping (Parquet logical type `UUID`)
+uuid = ["dep:uuid"]
+# Enable `jiff` date, time, civil datetime, and UTC timestamp column mapping
+jiff = ["dep:jiff"]
+# Enable `chrono` date, time, naive datetime, and UTC datetime column mapping
+chrono = ["dep:chrono"]
 
 [dependencies]
 bytes = { version = "1.10", default-features = false, features = ["std"] }
+chrono = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
 par1-derive = { workspace = true, optional = true }
 par1-format = { workspace = true }
 par1-ir = { workspace = true }
+uuid = { workspace = true, optional = true }
 
 [lints]
 workspace = true
