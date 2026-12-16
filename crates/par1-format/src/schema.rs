@@ -1380,6 +1380,28 @@ impl SchemaDescriptor {
             stack: Vec::new(),
         }
     }
+
+    /// Approximate heap bytes owned by this schema descriptor (tree nodes,
+    /// names, and per-leaf descriptors with column paths), excluding
+    /// `size_of::<Self>()`.
+    pub fn heap_size(&self) -> usize {
+        fn tree(ty: &SchemaType) -> usize {
+            size_of::<SchemaType>() + ty.name().len() + ty.fields().iter().map(tree).sum::<usize>()
+        }
+        let leaves: usize = self
+            .leaves
+            .iter()
+            .map(|leaf| {
+                let parts = leaf.path().parts();
+                // An `Arc` stores strong and weak counts alongside its payload.
+                2 * size_of::<usize>()
+                    + size_of_val(leaf.as_ref())
+                    + size_of_val(parts)
+                    + parts.iter().map(String::len).sum::<usize>()
+            })
+            .sum();
+        self.root.name().len() + self.root.fields().iter().map(tree).sum::<usize>() + leaves
+    }
 }
 
 #[derive(Clone, Copy, Default)]

@@ -6,7 +6,7 @@ use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field};
 use par1_format::errors::Result;
 use par1_writer::levels::Levels;
-use par1_writer::{WriteLeaf, shred_column_deferred};
+use par1_writer::{ShredMode, WriteLeaf, shred_column_with_mode};
 
 use super::input::{ArrayInput, check_no_encoded_nested, incompatible, types_compatible};
 use crate::arrow_to_ir::write_field_from_arrow;
@@ -52,7 +52,11 @@ impl LeafColumn {
         let ir_field = write_field_from_arrow(field)?;
         let data = array.to_data();
         let rows = data.len();
-        let leaves = shred_column_deferred(&ir_field, ArrayInput::new(&data))?;
+        let leaves = shred_column_with_mode(
+            &ir_field,
+            ArrayInput::new(&data),
+            ShredMode::DeferRequiredNulls,
+        )?;
         let mut arrow_types = Vec::with_capacity(leaves.len());
         collect_leaf_types(array.data_type(), &mut arrow_types);
         debug_assert_eq!(leaves.len(), arrow_types.len());

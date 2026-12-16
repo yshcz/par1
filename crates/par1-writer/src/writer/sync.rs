@@ -293,32 +293,27 @@ impl<W: Write> ParquetWriter<W> {
         self.check_usable()
     }
 
-    /// Appends opaque bytes between row groups that Parquet readers skip (used
-    /// by `par1-compat` to implement `ArrowWriter::write_all`).
-    #[doc(hidden)]
-    pub fn write_raw(&mut self, buf: &[u8]) -> Result<()> {
+    /// Appends opaque bytes between row groups that Parquet readers skip (exposed
+    /// via [`crate::compat::write_raw`]).
+    pub(crate) fn write_raw(&mut self, buf: &[u8]) -> Result<()> {
         self.check_usable()?;
         let result = self.framer.write_all(buf);
         self.fail_on_err(result)
     }
 
-    /// Mutably borrows the sink (used by `par1-compat` to implement
-    /// `ArrowWriter::inner_mut`).
-    #[doc(hidden)]
-    pub fn inner_mut_compat(&mut self) -> &mut W {
+    /// Mutably borrows the sink (exposed via [`crate::compat::inner_mut`]).
+    pub(crate) fn inner_mut_compat(&mut self) -> &mut W {
         self.framer.inner_mut()
     }
 
     /// Finalizes the file, returning `(metadata, sink, bytes_written)` on
-    /// success or `(err, self)` on error so `par1-compat` can preserve
-    /// `ArrowWriter::finish(&mut self)` accessors without adding a post-finish
-    /// state to [`ParquetWriter`].
-    #[doc(hidden)]
+    /// success or `(err, self)` on error (exposed via
+    /// [`crate::compat::finish_into_inner_or_self`]).
     #[expect(
         clippy::result_large_err,
-        reason = "doc-hidden compat shim returns writer by value on finish failure"
+        reason = "compat shim returns writer by value on finish failure"
     )]
-    pub fn finish_into_inner_or_self(
+    pub(crate) fn finish_into_inner_or_self(
         mut self,
     ) -> std::result::Result<(ParquetMetaData, W, u64), (ParquetError, Self)> {
         if let Err(err) = self.check_usable() {

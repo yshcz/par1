@@ -21,10 +21,7 @@ pub mod pruning;
 mod settings_impl;
 
 pub use decode::{AsyncParquetReader, FileDecoder, ParquetReader, ReadOptions, RowGroupDecoder};
-pub use fields::{
-    BloomFilterLoader, LeafMapping, MetadataDecoder, OpenOptions, PageIndexLoader,
-    PreparedMetadata, SchemaOptions,
-};
+pub use fields::{LeafMapping, MetadataDecoder, OpenOptions, PreparedMetadata, SchemaOptions};
 
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
 pub use settings_impl::{
@@ -42,7 +39,8 @@ pub use par1_reader::io::{
     RangeKind, ReadAt, RequestId,
 };
 pub use par1_reader::metadata::{
-    FieldMatching, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, Utf8Mode,
+    BloomFilterLoader, FieldMatching, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
+    ParquetPageIndex, Utf8Mode,
 };
 pub use par1_reader::selection::RowSelector;
 pub use par1_reader::settings::{FetchPolicy, Projection, PruningOptions};

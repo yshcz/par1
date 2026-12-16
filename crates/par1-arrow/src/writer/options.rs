@@ -262,33 +262,6 @@ impl WriteOptions {
         self
     }
 
-    /// Overrides the Thrift `FileMetaData.version` integer (for `par1-compat`).
-    #[doc(hidden)]
-    pub fn with_file_version(mut self, version: i32) -> Self {
-        self.native = self.native.with_file_version(version);
-        self
-    }
-
-    /// Enables legacy `parquet` `PARQUET_2_0` fallback encoding defaults (for
-    /// `par1-compat`).
-    #[doc(hidden)]
-    pub fn with_legacy_v2_default_encodings(mut self, enabled: bool) -> Self {
-        self.native = self.native.with_legacy_v2_default_encodings(enabled);
-        self
-    }
-
-    /// Thrift `FileMetaData.version` written in the footer.
-    #[doc(hidden)]
-    pub fn file_version(&self) -> i32 {
-        self.native.file_version()
-    }
-
-    /// Whether legacy `PARQUET_2_0` fallback encoding defaults are active.
-    #[doc(hidden)]
-    pub fn legacy_v2_default_encodings(&self) -> bool {
-        self.native.legacy_v2_default_encodings()
-    }
-
     // ---- Getters ----
 
     /// Default data page format version.

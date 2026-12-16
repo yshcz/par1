@@ -93,10 +93,12 @@
 //!   ([`ParquetReader`], [`AsyncParquetReader`], [`FileDecoder`],
 //!   [`RowGroupDecoder`]).
 //! - [`row`]: typed row mapping, column codecs ([`row::column`]), and
-//!   compile-time predicate handles re-exported from `par1-row`, together with
-//!   `par1-reader::row` / `par1-writer::row` drivers when enabled (`derive`
-//!   enables `#[derive(ParquetRow)]`, `#[derive(ParquetRead)]`,
+//!   compile-time predicate handles re-exported from `par1-row`, including
+//!   typed row reader/writer drivers when paired with `reader` / `writer`
+//!   (`derive` enables `#[derive(ParquetRow)]`, `#[derive(ParquetRead)]`,
 //!   `#[derive(ParquetWrite)]`, and `#[derive(ParquetSchema)]`).
+//! - [`io`]: runtime-agnostic [`ReadAt`], [`AsyncReadAt`], and
+//!   [`AsyncWriteSink`] storage traits re-exported from `par1-io`.
 //! - [`ir`]: native columnar batch, column, schema, and bitmap types.
 //! - [`kernel`]: encoding, decoding, compaction, dictionary, and byte
 //!   statistics kernels (`PLAIN`, `RLE`, bit packing, `DELTA_*`,
@@ -108,21 +110,25 @@
 //!
 //! # Feature flags
 //!
-//! No features are enabled by default. `format`, `ir`, `kernel`, `compress`,
-//! and [`row`] are always available. Every feature works without pulling in
-//! external columnar frameworks or an async runtime. For all runtime capabilities
+//! No features are enabled by default. Only [`format`](mod@format), [`io`],
+//! and [`ir`] are always available; `reader`, `writer`, `row`, `kernel`, and
+//! `compress` are opt-in. Every feature works without pulling in external
+//! columnar frameworks or an async runtime. For all runtime capabilities
 //! without proc-macro dependencies, enable `["reader", "writer", "codecs"]`
-//! instead of `full`.
+//! (plus `"row"` if needed) instead of `full`.
 //!
 //! | Feature | Enables |
 //! |---|---|
-//! | `full` | `reader`, `writer`, `codecs`, and `derive` |
-//! | `reader` | Native file, metadata, and row-group reader APIs |
-//! | `writer` | Native sequential and column-parallel writer APIs |
-//! | `derive` | `#[derive(ParquetRow, ParquetRead, ParquetWrite, ParquetSchema)]` |
-//! | `uuid` | `uuid::Uuid` row mapping (`IrType::Uuid`) — opt-in, excluded from `full` |
-//! | `jiff` | `jiff` civil and UTC timestamp row mapping — opt-in, excluded from `full` |
-//! | `chrono` | `chrono` naive and UTC datetime row mapping — opt-in, excluded from `full` |
+//! | `full` | `reader`, `writer`, `row`, `codecs`, and `derive` |
+//! | `reader` | Native file, metadata, and row-group reader APIs (plus row readers when `row` is enabled) |
+//! | `writer` | Native sequential and column-parallel writer APIs (plus row writers when `row` is enabled) |
+//! | `row` | Typed row mapping, codecs, and predicates (`par1-row`) |
+//! | `kernel` | Direct re-export of `par1-kernel` |
+//! | `compress` | Direct re-export of `par1-compress` |
+//! | `derive` | `row` plus `#[derive(ParquetRow, ParquetRead, ParquetWrite, ParquetSchema)]` |
+//! | `uuid` | `row` plus `uuid::Uuid` mapping (`IrType::Uuid`) — opt-in, excluded from `full` |
+//! | `jiff` | `row` plus `jiff` civil and UTC timestamp mapping — opt-in, excluded from `full` |
+//! | `chrono` | `row` plus `chrono` naive and UTC datetime mapping — opt-in, excluded from `full` |
 //! | `codecs` | `snap`, `brotli`, `lz4`, `zstd`, and `flate2-zlib-rs` |
 //! | `snap` | `SNAPPY` |
 //! | `zstd` | `ZSTD` |
@@ -136,65 +142,61 @@
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 
-// Without the writer or the reader, the links to their types have no target.
+// Without optional modules enabled, intra-doc links to their items have no target.
 #![cfg_attr(
-    not(all(feature = "writer", feature = "reader")),
+    not(all(
+        feature = "writer",
+        feature = "reader",
+        feature = "row",
+        feature = "compress",
+        feature = "kernel"
+    )),
     allow(rustdoc::broken_intra_doc_links)
 )]
 
-/// Typed row mapping, column codecs, predicate handles, and typed reader and
-/// writer drivers.
-///
-/// Re-exports `par1-row` (always available) plus `par1-reader::row` when the
-/// `reader` feature is enabled and `par1-writer::row` when the `writer` feature
-/// is enabled.
-pub mod row {
-    #[cfg(feature = "reader")]
-    pub use par1_reader::row::*;
-    pub use par1_row::*;
-    #[cfg(feature = "writer")]
-    pub use par1_writer::row::*;
-}
-
+#[cfg(feature = "compress")]
 pub use par1_compress as compress;
 pub use par1_format as format;
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
+pub use par1_io as io;
+pub use par1_io::{AsyncReadAt, AsyncWriteSink, IoFuture, IoHints, ReadAt, WriteFuture};
 pub use par1_ir as ir;
+#[cfg(feature = "kernel")]
 pub use par1_kernel as kernel;
 #[cfg(feature = "reader")]
 pub use par1_reader as reader;
-#[cfg(any(feature = "reader", feature = "derive"))]
+#[cfg(feature = "row")]
+pub use par1_row as row;
+#[cfg(all(feature = "row", any(feature = "reader", feature = "derive")))]
 pub use par1_row::ParquetRowView;
+#[cfg(all(feature = "row", feature = "reader"))]
+pub use par1_row::{AsyncRowReader, RowReader, for_each_row, read_file, read_from_bytes};
+#[cfg(all(feature = "row", feature = "writer"))]
+pub use par1_row::{AsyncRowWriter, RowWriter, write_file, write_to_bytes, write_to_vec};
 #[cfg(feature = "derive")]
 pub use par1_row::{ParquetRead, ParquetRow, ParquetSchema, ParquetWrite};
 #[cfg(feature = "writer")]
 pub use par1_writer as writer;
-#[cfg(feature = "reader")]
-pub use row::{AsyncRowReader, RowReader, for_each_row, read_file, read_from_bytes};
-#[cfg(feature = "writer")]
-pub use row::{AsyncRowWriter, RowWriter, write_file, write_to_bytes, write_to_vec};
 // The writer and the types of the format that its API takes and returns.
 #[cfg(feature = "writer")]
 pub use writer::{
-    AsyncParquetWriter, AsyncRowGroupWriter, AsyncWriteSink, BloomFilterOptions,
-    BloomFilterPosition, BrotliLevel, ColumnCloseResult, ColumnDescriptor, ColumnEncoder,
-    ColumnOptions, ColumnPath, Compression, CompressionCodec, DataPageVersion,
-    DeltaBinaryPackedOptions, EncodedChunk, Encoding, GzipLevel, KeyValue, ParquetMetaData,
-    ParquetWriter, RowGroupMetaData, RowGroupWriter, SchemaDescriptor, SortingColumn,
-    StatisticsLevel, WriteFuture, WriteLeaf, WriteMetrics, WriteOptions, ZstdLevel,
+    AsyncParquetWriter, AsyncRowGroupWriter, BloomFilterOptions, BloomFilterPosition, BrotliLevel,
+    ColumnCloseResult, ColumnDescriptor, ColumnEncoder, ColumnOptions, ColumnPath, Compression,
+    CompressionCodec, DataPageVersion, DeltaBinaryPackedOptions, EncodedChunk, Encoding, GzipLevel,
+    KeyValue, ParquetMetaData, ParquetWriter, RowGroupMetaData, RowGroupWriter, SchemaDescriptor,
+    SortingColumn, StatisticsLevel, WriteLeaf, WriteMetrics, WriteOptions, ZstdLevel,
 };
 // The reader.
 #[cfg(feature = "reader")]
 pub use reader::{
-    AsyncParquetReader, AsyncReadAt, BatchFilter, BloomFilterLoader, ColumnFilter, ColumnPred,
-    ColumnTarget, DecodeMetrics, DynamicFilter, FetchId, FetchPolicy, FieldMatching, FileDecoder,
-    Filter, FilterMetrics, FilterOrder, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest,
-    IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenOptions, PageIndexLoader,
-    PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ParquetReader, PollDecode,
-    PreparedMetadata, Projection, PruningOptions, RangeKind, ReadAt, ReadOptions, RequestId,
-    RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
-    SchemaOptions, SkipReason, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
-    check_bloom_filter,
+    AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnFilter, ColumnPred, ColumnTarget,
+    DecodeMetrics, DynamicFilter, FetchId, FetchPolicy, FieldMatching, FileDecoder, Filter,
+    FilterMetrics, FilterOrder, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler, LeafMapping,
+    MemoryUsage, MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
+    ParquetPageIndex, ParquetReader, PollDecode, PreparedMetadata, Projection, PruningOptions,
+    RangeKind, ReadOptions, RequestId, RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection,
+    RowSelector, ScalarValue, SchemaOptions, SkipReason, StatisticsConverter,
+    StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]

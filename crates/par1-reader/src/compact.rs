@@ -7,6 +7,7 @@ use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::{AllocId, IrBuf, RawBuf};
 use par1_ir::column::Scalar;
 use par1_ir::schema::IrType as D;
+use par1_ir::values::{MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET, checked_view_buf_index};
 use par1_ir::{IrColumn, IrData, Validity};
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::validity::compact_copy_width;
@@ -17,9 +18,7 @@ use crate::gather::{
     gather_validity_runs, list_ranges, view_parts,
 };
 use crate::selection::{MaskSlice, SelectionView, WindowSelection};
-use crate::value::extent::{
-    MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET, ViewRetentionPolicy, checked_view_buf_index,
-};
+use crate::value::extent::ViewRetentionPolicy;
 
 /// Maximum uniquely-owned buffer capacity compacted in-place when `< 25%` of
 /// entries survive; larger sparse allocations copy into a tight buffer.

@@ -78,7 +78,9 @@ pub(crate) fn props() -> (OldProperties, WriteOptions) {
         .with_bloom_filter(bloom.then(BloomFilterOptions::new));
     if version == DataPageVersion::V2 {
         // Match `parquet`'s `PARQUET_2_0` fallback encoding defaults for apples-to-apples timings.
-        new = new.with_legacy_v2_default_encodings(true);
+        let mut compat = par1_writer::compat::options(par1_arrow::writer::compat::options(&new));
+        compat.legacy_v2_default_encodings = true;
+        par1_writer::compat::set_options(par1_arrow::writer::compat::options_mut(&mut new), compat);
     }
 
     (old, new)

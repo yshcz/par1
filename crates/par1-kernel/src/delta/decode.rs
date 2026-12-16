@@ -76,48 +76,48 @@ const CHUNK: usize = 128;
 const MAX_WIDTH: u8 = 64;
 
 mod sealed {
-    pub trait Sealed {}
-    impl Sealed for i32 {}
-    impl Sealed for i64 {}
+    use std::mem::MaybeUninit;
+
+    use par1_format::errors::Result;
+
+    use super::{DeltaBitPackDecoder, DeltaValue};
+
+    pub trait Sealed: Sized {
+        /// The unsigned integer of the width of the type, in which the arithmetic
+        /// wraps.
+        type Lane: Copy + Default + PartialEq + Send + Sync + std::fmt::Debug + 'static;
+
+        /// The low bits of `v`.
+        fn lane(v: u64) -> Self::Lane;
+
+        fn add(a: Self::Lane, b: Self::Lane) -> Self::Lane;
+
+        /// `a * k`, wrapping.
+        fn mul(a: Self::Lane, k: usize) -> Self::Lane;
+
+        fn value(lane: Self::Lane) -> Self;
+
+        /// Unpacks the `out.len() / 32` groups of 32 values of `width` (1 to 64)
+        /// bits at the front of `src` to `out`, the low bits of each; bytes past
+        /// the end of `src` read as zeros.
+        fn unpack(width: u8, src: &[u8], out: &mut [Self::Lane]);
+
+        /// Decodes `dst.len()` identity-mapped values directly into `dst`.
+        #[inline(always)]
+        fn fill_native(
+            dec: &mut DeltaBitPackDecoder<'_, Self>,
+            dst: &mut [MaybeUninit<Self>],
+        ) -> Result<()>
+        where
+            Self: DeltaValue,
+        {
+            dec.fill(dst, &mut |v| v)
+        }
+    }
 }
 
 /// A physical type that [`DeltaBitPackDecoder`] decodes: `i32` or `i64`.
-pub trait DeltaValue: DeltaInt + sealed::Sealed {
-    /// The unsigned integer of the width of the type, in which the arithmetic
-    /// wraps.
-    #[doc(hidden)]
-    type Lane: Copy + Default + PartialEq + Send + Sync + std::fmt::Debug + 'static;
-
-    /// The low bits of `v`.
-    #[doc(hidden)]
-    fn lane(v: u64) -> Self::Lane;
-
-    #[doc(hidden)]
-    fn add(a: Self::Lane, b: Self::Lane) -> Self::Lane;
-
-    /// `a * k`, wrapping.
-    #[doc(hidden)]
-    fn mul(a: Self::Lane, k: usize) -> Self::Lane;
-
-    #[doc(hidden)]
-    fn value(lane: Self::Lane) -> Self;
-
-    /// Unpacks the `out.len() / 32` groups of 32 values of `width` (1 to 64)
-    /// bits at the front of `src` to `out`, the low bits of each; bytes past
-    /// the end of `src` read as zeros.
-    #[doc(hidden)]
-    fn unpack(width: u8, src: &[u8], out: &mut [Self::Lane]);
-
-    /// Decodes `dst.len()` identity-mapped values directly into `dst`.
-    #[doc(hidden)]
-    #[inline(always)]
-    fn fill_native(
-        dec: &mut DeltaBitPackDecoder<'_, Self>,
-        dst: &mut [MaybeUninit<Self>],
-    ) -> Result<()> {
-        dec.fill(dst, &mut |v| v)
-    }
-}
+pub trait DeltaValue: DeltaInt + sealed::Sealed {}
 
 /// The bytes of `src` from `start` on, at most 256, padded with zeros to 256:
 /// a group of 32 values of at most 64 bits.
@@ -300,7 +300,9 @@ fn unpack_i64_portable(width: u8, src: &[u8], out: &mut [u64]) {
     }
 }
 
-impl DeltaValue for i32 {
+impl DeltaValue for i32 {}
+
+impl sealed::Sealed for i32 {
     type Lane = u32;
 
     #[inline(always)]
@@ -373,7 +375,9 @@ impl DeltaValue for i32 {
     }
 }
 
-impl DeltaValue for i64 {
+impl DeltaValue for i64 {}
+
+impl sealed::Sealed for i64 {
     type Lane = u64;
 
     #[inline(always)]
@@ -774,7 +778,7 @@ fn fill_i32_neon(
                     } else {
                         wide_buf = [0u32; CHUNK];
                         let slot = &mut wide_buf[..32 * groups];
-                        i32::unpack(width, src, slot);
+                        <i32 as sealed::Sealed>::unpack(width, src, slot);
                         slot
                     };
                     let take = (32 * groups - skip).min(head.len());
@@ -2052,7 +2056,7 @@ pub(crate) mod tests {
     fn decode_into_slice_matches_full_decode() {
         // Exercise `decode_into_slice` / `decode_map_into_slice` across
         // arbitrary miniblock boundaries and chunk sizes.
-        let vals: Vec<i32> = (0..530)
+        let vals: Vec<i32> = (0i32..530)
             .map(|i| (i * 37_001).wrapping_sub(1_000_000))
             .collect();
         let page = encode(&vals, DeltaLayout::default_for::<i32>());

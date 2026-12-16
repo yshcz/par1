@@ -5,39 +5,13 @@ use super::BufMode;
 use super::bytes::ViewRetentionBudget;
 use crate::selection::{MaskSlice, MaskSliceRuns, SelectionView};
 
-/// Maximum byte-view backing buffer index accepted across view decoders,
-/// compaction, and span remapping (matching Arrow's signed 32-bit index field).
-pub(crate) const MAX_VIEW_BUF_INDEX: usize = i32::MAX as usize;
-
-/// Maximum byte-view payload offset (and inclusive end offset `offset + len`)
-/// within a single backing buffer (matching Arrow's signed 32-bit offset).
-pub(crate) const MAX_VIEW_OFFSET: usize = i32::MAX as usize;
+pub(crate) use par1_ir::values::{
+    MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET, checked_view_buf_index, checked_view_offset,
+};
 
 /// Maximum cumulative unselected bytes a single column may pin across
 /// zero-copy page buffers within one selective batch (`4 MiB`).
 pub(crate) const MAX_BATCH_PINNED_WASTE_BYTES: usize = 4 << 20;
-
-/// Converts a byte-view buffer index to its wire `u32` representation when it
-/// does not exceed [`MAX_VIEW_BUF_INDEX`].
-#[inline]
-pub(crate) const fn checked_view_buf_index(index: usize) -> Option<u32> {
-    if index <= MAX_VIEW_BUF_INDEX {
-        Some(index as u32)
-    } else {
-        None
-    }
-}
-
-/// Converts the start of byte range `offset..offset + len` to its wire `u32`
-/// representation when `offset + len` does not overflow or exceed
-/// [`MAX_VIEW_OFFSET`].
-#[inline]
-pub(crate) const fn checked_view_offset(offset: usize, len: usize) -> Option<u32> {
-    match offset.checked_add(len) {
-        Some(end) if end <= MAX_VIEW_OFFSET => Some(offset as u32),
-        _ => None,
-    }
-}
 
 /// Minimum surviving or selected fraction expressed as `num / den`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

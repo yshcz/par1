@@ -23,7 +23,15 @@ use crate::rle::HybridDecoder;
 const BLOCK: usize = 256;
 
 mod sealed {
-    pub trait Sealed {}
+    use std::mem::MaybeUninit;
+
+    use par1_format::errors::Result;
+
+    use crate::rle::HybridDecoder;
+
+    pub trait Sealed: Sized {
+        fn unpack(indices: &mut HybridDecoder<'_>, dst: &mut [MaybeUninit<Self>]) -> Result<u32>;
+    }
 }
 
 /// The native type of an Arrow dictionary key: `i8`, `i16`, `i32`, `i64`,
@@ -35,16 +43,9 @@ pub trait Key: Copy + Default + Send + Sync + 'static + sealed::Sealed {
 
     /// The key of index `i`, which is below [`Self::ENTRIES`].
     fn from_index(i: u32) -> Self;
-
-    /// Writes the next `dst.len()` indices of `indices` to `dst` as keys,
-    /// and returns their maximum (0 for none). On success every element of
-    /// `dst` is written; an index past [`Self::ENTRIES`] is written
-    /// truncated, and its maximum tells.
-    #[doc(hidden)]
-    fn unpack(indices: &mut HybridDecoder<'_>, dst: &mut [MaybeUninit<Self>]) -> Result<u32>;
 }
 
-/// [`Key::unpack`] through a block of `u32`.
+/// Unpacks dictionary indices through a block of `u32`.
 #[inline]
 fn unpack_wide<K: Key>(indices: &mut HybridDecoder<'_>, dst: &mut [MaybeUninit<K>]) -> Result<u32> {
     let mut block = [MaybeUninit::<u32>::uninit(); BLOCK];
@@ -77,16 +78,7 @@ unsafe fn cast_uninit<S, T>(dst: &mut [MaybeUninit<S>]) -> &mut [MaybeUninit<T>]
 
 macro_rules! key {
     ($($t:ty => $entries:expr, $from:expr, $unpack:expr;)*) => {$(
-        impl sealed::Sealed for $t {}
-
-        impl Key for $t {
-            const ENTRIES: u64 = $entries;
-
-            #[inline(always)]
-            fn from_index(i: u32) -> Self {
-                $from(i)
-            }
-
+        impl sealed::Sealed for $t {
             #[inline]
             fn unpack(
                 indices: &mut HybridDecoder<'_>,
@@ -95,11 +87,19 @@ macro_rules! key {
                 $unpack(indices, dst)
             }
         }
+
+        impl Key for $t {
+            const ENTRIES: u64 = $entries;
+
+            #[inline(always)]
+            fn from_index(i: u32) -> Self {
+                $from(i)
+            }
+        }
     )*};
 }
 
-/// [`Key::unpack`] for 8-bit keys: in place when the indices have at most 8
-/// bits.
+/// Unpacks 8-bit keys in place when the indices have at most 8 bits.
 #[inline]
 fn unpack_8<K: Key>(indices: &mut HybridDecoder<'_>, dst: &mut [MaybeUninit<K>]) -> Result<u32> {
     const { assert!(size_of::<K>() == 1) };
@@ -110,7 +110,7 @@ fn unpack_8<K: Key>(indices: &mut HybridDecoder<'_>, dst: &mut [MaybeUninit<K>])
     indices.decode_to::<u8, true>(unsafe { cast_uninit(dst) })
 }
 
-/// [`Key::unpack`] for 32-bit keys, in place.
+/// Unpacks 32-bit keys in place.
 #[inline]
 fn unpack_32<K: Key>(indices: &mut HybridDecoder<'_>, dst: &mut [MaybeUninit<K>]) -> Result<u32> {
     const { assert!(size_of::<K>() == 4 && align_of::<K>() == 4) };

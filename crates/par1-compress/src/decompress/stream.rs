@@ -12,7 +12,7 @@ use par1_format::types::CompressionCodec;
     feature = "snap",
     feature = "zstd",
     feature = "lz4",
-    feature = "flate2",
+    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
     feature = "brotli"
 ))]
 use super::Codec;
@@ -337,7 +337,7 @@ impl Decompressor {
             Codec::Zstd(_) => true,
             #[cfg(feature = "lz4")]
             Codec::Lz4Hadoop => false,
-            #[cfg(feature = "flate2")]
+            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
             Codec::Gzip(_) => false,
             #[cfg(feature = "brotli")]
             Codec::Brotli => false,
@@ -438,7 +438,11 @@ impl Decompressor {
                     buf_id: None,
                 })
             }
-            #[cfg(any(feature = "lz4", feature = "flate2", feature = "brotli"))]
+            #[cfg(any(
+                feature = "lz4",
+                any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
+                feature = "brotli"
+            ))]
             _ => unreachable!("non-streaming codecs rejected above"),
         }
     }
@@ -586,7 +590,7 @@ impl Decompressor {
             }
             #[cfg(feature = "lz4")]
             Codec::Lz4Hadoop => Err("stream state does not match decompressor codec".to_string()),
-            #[cfg(feature = "flate2")]
+            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
             Codec::Gzip(_) => Err("stream state does not match decompressor codec".to_string()),
             #[cfg(feature = "brotli")]
             Codec::Brotli => Err("stream state does not match decompressor codec".to_string()),

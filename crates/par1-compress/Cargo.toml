@@ -19,14 +19,18 @@ bench = false
 [features]
 default = []
 codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+# Enable Snappy
+snap = ["dep:snap"]
+# Enable Brotli
+brotli = ["dep:brotli"]
 # Enable LZ4 and LZ4_RAW
 lz4 = ["dep:lz4_flex"]
 # Enable ZSTD
 zstd = ["dep:zstd"]
 # Enable GZIP with flate2's default Rust backend
-flate2-rust_backend = ["flate2/rust_backend"]
+flate2-rust_backend = ["dep:flate2", "flate2?/rust_backend"]
 # Enable GZIP with flate2's zlib-rs backend
-flate2-zlib-rs = ["flate2/zlib-rs"]
+flate2-zlib-rs = ["dep:flate2", "flate2?/zlib-rs"]
 # Internal test hooks for downstream workspace crates.
 test-utils = []
 
@@ -41,31 +45,11 @@ snap = { version = "1.0", default-features = false, optional = true }
 zstd = { version = "0.14", default-features = false, features = ["experimental"], optional = true }
 
 [dev-dependencies]
-arrow = { workspace = true, features = ["test_utils"] }
-bytes = { version = "1.1", default-features = false, features = ["std"] }
-# Path-only (no version) so that `cargo package` strips them: both crates
-# depend on this crate, and versioned dev-dependencies would leave no
-# publish order.
-par1-compat = { path = "../par1-compat", default-features = false }
-par1-writer = { path = "../par1-writer", default-features = false }
-parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 
 [[example]]
 name = "snappy_bench"
 required-features = ["snap", "test-utils"]
-
-[[test]]
-name = "compress"
-required-features = ["snap", "brotli", "flate2", "lz4", "zstd"]
-
-[[test]]
-name = "decompress"
-required-features = ["snap", "brotli", "flate2", "lz4", "zstd"]
-
-[[test]]
-name = "parquet_testing"
-required-features = ["snap", "brotli", "flate2", "lz4", "zstd"]
 
 [lints]
 workspace = true

@@ -1110,6 +1110,7 @@ dependencies = [
  "jiff",
  "par1-compress",
  "par1-format",
+ "par1-io",
  "par1-ir",
  "par1-kernel",
  "par1-reader",
@@ -1129,7 +1130,6 @@ dependencies = [
  "arrow-schema",
  "bytes",
  "flatbuffers",
- "par1-compat",
  "par1-format",
  "par1-ir",
  "par1-kernel",
@@ -1176,6 +1176,7 @@ dependencies = [
  "bytes",
  "par1-arrow",
  "par1-format",
+ "par1-writer",
  "parquet",
 ]
 
@@ -1183,15 +1184,10 @@ dependencies = [
 name = "par1-compress"
 version = "0.1.0"
 dependencies = [
- "arrow",
  "brotli",
- "bytes",
  "flate2",
  "lz4_flex",
- "par1-compat",
  "par1-format",
- "par1-writer",
- "parquet",
  "rand",
  "snap",
  "zstd",
@@ -1214,6 +1210,13 @@ dependencies = [
  "bytes",
  "parquet",
  "thrift",
+]
+
+[[package]]
+name = "par1-io"
+version = "0.1.0"
+dependencies = [
+ "bytes",
 ]
 
 [[package]]
@@ -1248,6 +1251,7 @@ dependencies = [
  "futures-util",
  "object_store",
  "par1-arrow",
+ "par1-io",
  "par1-ir",
  "par1-reader",
  "par1-writer",
@@ -1267,9 +1271,9 @@ dependencies = [
  "par1-arrow",
  "par1-compress",
  "par1-format",
+ "par1-io",
  "par1-ir",
  "par1-kernel",
- "par1-row",
  "parquet",
  "rand",
 ]
@@ -1284,7 +1288,37 @@ dependencies = [
  "par1-derive",
  "par1-format",
  "par1-ir",
+ "par1-reader",
+ "par1-writer",
  "uuid",
+]
+
+[[package]]
+name = "par1-tests"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-ipc",
+ "arrow-schema",
+ "brotli",
+ "bytes",
+ "flatbuffers",
+ "flate2",
+ "lz4_flex",
+ "par1-arrow",
+ "par1-compat",
+ "par1-compress",
+ "par1-format",
+ "par1-ir",
+ "par1-kernel",
+ "par1-writer",
+ "parquet",
+ "rand",
+ "snap",
+ "zstd",
 ]
 
 [[package]]
@@ -1298,13 +1332,11 @@ dependencies = [
  "arrow-schema",
  "bytes",
  "crc32fast",
- "par1-arrow",
- "par1-compat",
  "par1-compress",
  "par1-format",
+ "par1-io",
  "par1-ir",
  "par1-kernel",
- "par1-row",
  "parquet",
  "rand",
 ]

@@ -1151,4 +1151,40 @@ impl ParquetMetaData {
     pub fn offset_index(&self, row_group: usize, column: usize) -> Option<&OffsetIndex> {
         self.offset_index.as_deref()?.get(row_group, column)
     }
+
+    /// Approximate heap bytes owned by this metadata (file-level fields,
+    /// schema descriptor, row groups, and any loaded page indexes), excluding
+    /// `size_of::<Self>()`.
+    pub fn heap_size(&self) -> usize {
+        fn page_indexes_size<T>(indexes: &PageIndexes<T>, item_heap: fn(&T) -> usize) -> usize {
+            let mut size = 0;
+            for rg in 0..indexes.num_row_groups() {
+                for col in 0..indexes.num_columns() {
+                    size += size_of::<Option<T>>() + indexes.get(rg, col).map_or(0, item_heap);
+                }
+            }
+            size
+        }
+        let file = &self.file_metadata;
+        let key_values = file.key_value_metadata().unwrap_or_default();
+        let mut size = file.created_by().map_or(0, str::len)
+            + key_values
+                .iter()
+                .map(|kv| size_of_val(kv) + kv.key().len() + kv.value().map_or(0, str::len))
+                .sum::<usize>()
+            + file.column_orders().map_or(0, size_of_val)
+            + file.schema_descr().heap_size();
+        for row_group in self.row_groups() {
+            size += size_of_val(row_group)
+                + row_group.sorting_columns().map_or(0, size_of_val)
+                + row_group.chunks_heap_size();
+        }
+        if let Some(indexes) = self.column_indexes() {
+            size += page_indexes_size(indexes, ColumnIndex::heap_size);
+        }
+        if let Some(indexes) = self.offset_indexes() {
+            size += page_indexes_size(indexes, OffsetIndex::heap_size);
+        }
+        size
+    }
 }

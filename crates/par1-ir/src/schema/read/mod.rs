@@ -592,20 +592,60 @@ pub fn parquet_to_requested(
     ))
 }
 
-/// Exposes internal leaf-type predicate for cross-crate schema mapping tests.
-#[doc(hidden)]
-pub fn is_dictionary_value(data_type: &IrType) -> bool {
-    primitive::is_dictionary_value(data_type)
-}
+#[cfg(test)]
+mod tests {
+    use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
+    use par1_format::types::{ConvertedType, PhysicalType, Repetition};
 
-/// Exposes default primitive type resolution for unit tests.
-#[doc(hidden)]
-pub fn default_primitive_type(leaf: &par1_format::schema::PrimitiveType) -> IrType {
-    primitive::default_type(leaf)
-}
+    use super::*;
 
-/// Exposes un-retargeted Parquet tree visitation for unit tests.
-#[doc(hidden)]
-pub fn visit_default_schema(schema: &SchemaDescriptor) -> Result<Vec<ParquetField>> {
-    Visitor::visit_schema(schema)
+    #[test]
+    fn primitive_defaults_and_dictionary_value_predicate() {
+        let binary = PrimitiveType::builder("b", PhysicalType::BYTE_ARRAY)
+            .build()
+            .unwrap();
+        assert_eq!(primitive::default_type(&binary), IrType::Binary);
+        assert!(primitive::is_dictionary_value(&IrType::Utf8));
+        assert!(!primitive::is_dictionary_value(&IrType::Struct(Box::new(
+            []
+        ))));
+    }
+
+    #[test]
+    fn optional_list_and_element_have_distinct_levels() {
+        let item = PrimitiveType::builder("element", PhysicalType::INT32)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_id(4)
+            .build()
+            .unwrap();
+        let repeated = GroupType::builder("list")
+            .with_repetition(Repetition::REPEATED)
+            .with_fields(vec![item.into()])
+            .build()
+            .unwrap();
+        let list = GroupType::builder("items")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_converted_type(ConvertedType::LIST)
+            .with_id(3)
+            .with_fields(vec![repeated.into()])
+            .build()
+            .unwrap();
+        let binary = PrimitiveType::builder("b", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::REQUIRED)
+            .build()
+            .unwrap();
+        let root = GroupType::builder("s")
+            .with_fields(vec![list.into(), binary.into()])
+            .build()
+            .unwrap();
+        let schema = SchemaDescriptor::new(root);
+        let roots = Visitor::visit_schema(&schema).unwrap();
+        let list = &roots[0];
+        let ParquetFieldKind::List { element } = list.kind() else {
+            panic!("expected an optional list");
+        };
+        assert_eq!(list.def_level(), 2);
+        assert_eq!((element.rep_level(), element.def_level()), (1, 3));
+        assert!(element.field().is_nullable());
+    }
 }

@@ -13,9 +13,20 @@ use crate::bitpack::pack_chunks;
 use crate::zigzag;
 
 mod sealed {
-    pub trait Sealed {}
-    impl Sealed for i32 {}
-    impl Sealed for i64 {}
+    pub trait Sealed: Sized {
+        const MAX: Self;
+
+        fn wrapping_sub(self, other: Self) -> Self;
+
+        fn to_i64(self) -> i64;
+
+        /// Bits of the largest of `deltas` minus `min`, all at least `min`.
+        fn width(deltas: &[Self], min: Self) -> u32;
+
+        /// Appends `deltas` minus `min` packed in `width` bits each, padded with
+        /// zeros to `miniblock` values.
+        fn pack(deltas: &[Self], min: Self, width: u32, miniblock: usize, out: &mut Vec<u8>);
+    }
 }
 
 /// A physical type of `DELTA_BINARY_PACKED`: `i32` or `i64`.
@@ -26,23 +37,6 @@ pub trait DeltaInt:
     const DEFAULT_MINIBLOCK: usize;
     /// Bit width of the type.
     const BITS: usize;
-    #[doc(hidden)]
-    const MAX: Self;
-
-    #[doc(hidden)]
-    fn wrapping_sub(self, other: Self) -> Self;
-
-    #[doc(hidden)]
-    fn to_i64(self) -> i64;
-
-    /// Bits of the largest of `deltas` minus `min`, all at least `min`.
-    #[doc(hidden)]
-    fn width(deltas: &[Self], min: Self) -> u32;
-
-    /// Appends `deltas` minus `min` packed in `width` bits each, padded with
-    /// zeros to `miniblock` values.
-    #[doc(hidden)]
-    fn pack(deltas: &[Self], min: Self, width: u32, miniblock: usize, out: &mut Vec<u8>);
 }
 
 /// Bytes of the zigzag varint of the largest `bits`-bit value.
@@ -478,9 +472,7 @@ fn miniblock_bytes(out: &mut Vec<u8>, width: u32, miniblock: usize) -> &mut [u8]
     &mut out[at..]
 }
 
-impl DeltaInt for i32 {
-    const DEFAULT_MINIBLOCK: usize = 32;
-    const BITS: usize = 32;
+impl sealed::Sealed for i32 {
     const MAX: Self = i32::MAX;
 
     #[inline(always)]
@@ -511,9 +503,12 @@ impl DeltaInt for i32 {
     }
 }
 
-impl DeltaInt for i64 {
-    const DEFAULT_MINIBLOCK: usize = 64;
-    const BITS: usize = 64;
+impl DeltaInt for i32 {
+    const DEFAULT_MINIBLOCK: usize = 32;
+    const BITS: usize = 32;
+}
+
+impl sealed::Sealed for i64 {
     const MAX: Self = i64::MAX;
 
     #[inline(always)]
@@ -546,4 +541,9 @@ impl DeltaInt for i64 {
             pack_wide(deltas, min, width, out);
         }
     }
+}
+
+impl DeltaInt for i64 {
+    const DEFAULT_MINIBLOCK: usize = 64;
+    const BITS: usize = 64;
 }

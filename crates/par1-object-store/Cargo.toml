@@ -1,6 +1,6 @@
 [package]
 name = "par1-object-store"
-version = "0.1.0"
+version = { workspace = true }
 license = { workspace = true }
 description = "object_store adapters for par1 async Parquet readers and writers"
 repository = { workspace = true }
@@ -14,26 +14,27 @@ rust-version = { workspace = true }
 all-features = true
 
 [dependencies]
-bytes = { version = "1.1", default-features = false, features = ["std"] }
+bytes = { workspace = true }
 object_store = { version = "0.14", default-features = false }
-par1-reader = { workspace = true, optional = true }
-par1-writer = { workspace = true, optional = true }
+par1-io = { workspace = true, optional = true }
 
 [dev-dependencies]
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-par1-arrow = { path = "../par1-arrow", default-features = false, features = ["ipc", "reader", "writer", "snap"] }
+par1-arrow = { workspace = true, features = ["ipc", "reader", "writer", "snap"] }
 par1-ir = { workspace = true }
+par1-reader = { workspace = true }
+par1-writer = { workspace = true }
 
 [features]
 default = []
 full = ["reader", "writer"]
-# Enable `ObjectStoreReader` (`par1_reader::io::AsyncReadAt`).
-reader = ["dep:par1-reader"]
-# Enable `ObjectStoreWriter` (`par1_writer::io::AsyncWriteSink`).
-writer = ["dep:par1-writer"]
+# Enable `ObjectStoreReader` (`par1_io::AsyncReadAt`).
+reader = ["dep:par1-io"]
+# Enable `ObjectStoreWriter` (`par1_io::AsyncWriteSink`).
+writer = ["dep:par1-io"]
 
 [lib]
 name = "par1_object_store"

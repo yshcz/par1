@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore};
-use par1_reader::io::{AsyncReadAt, IoFuture, IoHints};
+use par1_io::{AsyncReadAt, IoFuture, IoHints};
 
 use crate::error::to_io_error;
 

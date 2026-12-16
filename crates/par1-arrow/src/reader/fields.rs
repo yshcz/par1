@@ -7,13 +7,12 @@ use crate::schema::read::embedded_hint_schema;
 use crate::schema_from_arrow;
 use arrow_schema::{FieldRef, SchemaRef, TimeUnit};
 use bytes::Bytes;
-use par1_format::bloom_filter::Sbbf;
 use par1_format::metadata::{MetadataOptions, ParquetMetaData};
 use par1_format::schema::SchemaDescriptor;
 
 use super::{
-    FieldMatching, IoRequest, PageIndexPolicy, PageIndexProvider, ParquetError, ParquetPageIndex,
-    Projection, RequestId, Result, Utf8Mode,
+    FieldMatching, IoRequest, PageIndexPolicy, PageIndexProvider, ParquetError, Projection,
+    RequestId, Result, Utf8Mode,
 };
 
 /// How Parquet types map to Arrow types.
@@ -315,6 +314,13 @@ pub struct PreparedMetadata {
     mapping: LeafMapping,
 }
 
+impl AsRef<par1_reader::PreparedMetadata> for PreparedMetadata {
+    #[inline]
+    fn as_ref(&self) -> &par1_reader::PreparedMetadata {
+        &self.native
+    }
+}
+
 impl PreparedMetadata {
     pub(super) fn from_opened(
         native: par1_reader::PreparedMetadata,
@@ -489,86 +495,5 @@ impl MetadataDecoder {
             .poll_metadata()?
             .map(|native| PreparedMetadata::from_opened(native, self.use_embedded_arrow_schema))
             .transpose()
-    }
-}
-
-/// A pull-driven loader for a subset of a file's Parquet page indexes.
-#[derive(Debug)]
-pub struct PageIndexLoader(par1_reader::PageIndexLoader);
-
-impl PageIndexLoader {
-    /// Plans requests for the `(row group, leaf)` targets.
-    pub fn new(
-        metadata: &PreparedMetadata,
-        targets: &[(usize, usize)],
-        load_column_index: bool,
-        load_offset_index: bool,
-    ) -> Result<Self> {
-        Ok(Self(par1_reader::PageIndexLoader::new(
-            &metadata.native,
-            targets,
-            load_column_index,
-            load_offset_index,
-        )?))
-    }
-
-    /// Drains planned index requests.
-    pub fn drain_requests(&mut self, out: &mut Vec<IoRequest>) {
-        self.0.drain_requests(out);
-    }
-
-    /// Supplies the bytes of a completed request.
-    pub fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
-        self.0.complete(id, data)
-    }
-
-    /// Supplies an I/O error instead of bytes for a request.
-    pub fn fail(&mut self, id: RequestId, error: io::Error) {
-        self.0.fail(id, error);
-    }
-
-    /// Builds the index or returns the first error.
-    pub fn finish(self) -> Result<ParquetPageIndex> {
-        self.0.finish()
-    }
-
-    /// Builds an index containing only the successfully read entries.
-    pub fn finish_lenient(self) -> ParquetPageIndex {
-        self.0.finish_lenient()
-    }
-}
-
-/// A pull-driven loader for selected column-chunk bloom filters.
-#[derive(Debug)]
-pub struct BloomFilterLoader(par1_reader::BloomFilterLoader);
-
-impl BloomFilterLoader {
-    /// Requests the `(row group, leaf)` targets that have bloom filters.
-    pub fn new(metadata: &PreparedMetadata, targets: &[(usize, usize)]) -> Result<Self> {
-        Ok(Self(par1_reader::BloomFilterLoader::new(
-            &metadata.native,
-            targets,
-        )?))
-    }
-
-    /// Appends pending read requests.
-    pub fn drain_requests(&mut self, out: &mut Vec<IoRequest>) {
-        self.0.drain_requests(out);
-    }
-
-    /// Supplies bytes for a request.
-    pub fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
-        self.0.complete(id, data)
-    }
-
-    /// Reports a failed read.
-    pub fn fail(&mut self, id: RequestId, error: io::Error) {
-        self.0.fail(id, error);
-    }
-
-    /// Takes the filters once all targets have completed.
-    #[expect(clippy::type_complexity, reason = "preserve the loader signature")]
-    pub fn poll_filters(&mut self) -> Result<Option<Vec<((usize, usize), Sbbf)>>> {
-        self.0.poll_filters()
     }
 }

@@ -135,10 +135,10 @@
 //! # Features
 //!
 //! The codec features (`snap`, `brotli`, `lz4`, `zstd`,
-//! `flate2-rust_backend`, `flate2-zlib-rs`) are those of `par1_arrow::writer`,
-//! forwarded, all but `flate2-rust_backend` on by default. `parquet` is always
-//! built with its `encryption` feature, so that the encryption settings of
-//! `parquet`'s writer properties are seen and rejected rather than dropped.
+//! `flate2-rust_backend`, `flate2-zlib-rs`, plus the `codecs` bundle) are
+//! forwarded to `par1_arrow::writer`; none are enabled by default. `parquet` is
+//! always built with its `encryption` feature, so that the encryption settings
+//! of `parquet`'s writer properties are seen and rejected rather than dropped.
 //!
 //! [`ConvertedType::_Unknown`]: par1_format::types::ConvertedType::_Unknown
 

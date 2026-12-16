@@ -14,18 +14,117 @@ use par1_format::types::{ConvertedType, LogicalType, PhysicalType, Repetition};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_field_levels, parquet_to_arrow_schema};
 use parquet::schema::parser::parse_message_type;
 
-use super::*;
+#[cfg(feature = "ipc")]
+#[path = "../../par1-arrow/src/schema/test_gen.rs"]
+mod test_gen;
+#[cfg(not(feature = "ipc"))]
+#[expect(dead_code, reason = "only Rng is exercised without the ipc feature")]
+#[path = "../../par1-arrow/src/schema/test_gen.rs"]
+mod test_gen;
+
+#[cfg(feature = "ipc")]
+use par1_arrow::schema::arrow_to_parquet_schema;
+use par1_arrow::schema::read::{
+    ArrowSchemaMapping, ArrowSchemaOptions, FieldMatching, Int96Timestamp, LossyTarget,
+    MAX_NESTING_DEPTH, ParquetField, ParquetFieldKind, decode_arrow_schema, parquet_to_arrow,
+    parquet_to_arrow_requested,
+};
+use par1_arrow::schema::{ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY, embed_arrow_schema};
+use test_gen::Rng;
+#[cfg(feature = "ipc")]
+use test_gen::{leaf_types, random_schema};
 
 fn is_dictionary_value(data_type: &DataType) -> bool {
-    crate::arrow_to_ir::type_from_arrow_checked(data_type)
-        .is_ok_and(|ir| par1_ir::schema::read::is_dictionary_value(&ir))
+    use par1_ir::schema::IrType;
+    par1_arrow::type_from_arrow_checked(data_type).is_ok_and(|ir| {
+        matches!(
+            ir,
+            IrType::Null
+                | IrType::Boolean
+                | IrType::Int8
+                | IrType::Int16
+                | IrType::Int32
+                | IrType::Int64
+                | IrType::UInt8
+                | IrType::UInt16
+                | IrType::UInt32
+                | IrType::UInt64
+                | IrType::Float16
+                | IrType::Float32
+                | IrType::Float64
+                | IrType::Decimal32(_, _)
+                | IrType::Decimal64(_, _)
+                | IrType::Decimal128(_, _)
+                | IrType::Decimal256(_, _)
+                | IrType::Date32
+                | IrType::Date64
+                | IrType::Time32(_)
+                | IrType::Time64(_)
+                | IrType::Timestamp(_, _)
+                | IrType::Duration(_)
+                | IrType::Interval(_)
+                | IrType::Utf8
+                | IrType::LargeUtf8
+                | IrType::Utf8View
+                | IrType::Binary
+                | IrType::LargeBinary
+                | IrType::BinaryView
+                | IrType::FixedSizeBinary(_)
+                | IrType::Uuid
+        )
+    })
 }
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let byte = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let triple = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        let sextet = |shift: u32| char::from(ALPHABET[((triple >> shift) & 0x3F) as usize]);
+        encoded.push(sextet(18));
+        encoded.push(sextet(12));
+        encoded.push(if chunk.len() > 1 { sextet(6) } else { '=' });
+        encoded.push(if chunk.len() > 2 { sextet(0) } else { '=' });
+    }
+    encoded
+}
+
 #[cfg(feature = "ipc")]
-use crate::schema::arrow_to_parquet_schema;
-use crate::schema::tests::Rng;
-#[cfg(feature = "ipc")]
-use crate::schema::tests::{leaf_types, random_schema};
-use crate::schema::{PARQUET_FIELD_ID_META_KEY, embed_arrow_schema};
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad1 = chunk[2] == b'=';
+        let pad2 = chunk[3] == b'=';
+        let c = if pad1 { 0 } else { val(chunk[2])? };
+        let d = if pad2 { 0 } else { val(chunk[3])? };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push((triple >> 16) as u8);
+        if !pad1 {
+            out.push((triple >> 8) as u8);
+        }
+        if !pad2 {
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -778,7 +877,7 @@ fn malformed_last_schema_does_not_use_an_earlier_hint() {
 #[cfg(not(feature = "ipc"))]
 #[test]
 fn without_ipc_the_embedded_schema_is_ignored() {
-    let value = crate::schema::base64_encode(b"not an IPC message");
+    let value = base64_encode(b"not an IPC message");
     let kv = vec![KeyValue::new(
         ARROW_SCHEMA_META_KEY.to_string(),
         value.clone(),
@@ -1875,11 +1974,11 @@ fn corrupt_embedded_schemas_are_ignored() {
     let parquet = arrow_to_parquet_schema(&arrow, false, None).unwrap();
     let plain = our_levels(&convert(&parquet));
     let value = embedded(&arrow).pop().unwrap().into_parts().1.unwrap();
-    let bytes = super::embedded::base64_decode(&value).unwrap();
+    let bytes = base64_decode(&value).unwrap();
     let check = |bytes: &[u8]| {
         let kv = vec![KeyValue::new(
             "ARROW:schema".to_string(),
-            crate::schema::base64_encode(bytes),
+            base64_encode(bytes),
         )];
         let mapping =
             parquet_to_arrow(&parquet, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
@@ -2468,7 +2567,7 @@ fn framed_value(message: &[u8]) -> String {
     let mut framed = vec![0xFF; 4];
     framed.extend_from_slice(&u32::try_from(message.len()).unwrap().to_le_bytes());
     framed.extend_from_slice(message);
-    crate::schema::base64_encode(&framed)
+    base64_encode(&framed)
 }
 
 #[cfg(feature = "ipc")]

@@ -10,18 +10,18 @@ use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
     Strict,
-    Write { allow_neg_fsb: bool },
+    Write,
 }
 
 impl Policy {
     const fn is_write(self) -> bool {
-        matches!(self, Self::Write { .. })
+        matches!(self, Self::Write)
     }
 }
 
 /// Translates an Arrow schema to IR without touching any column data.
 pub fn schema_from_arrow(schema: &ArrowSchema) -> Result<IrSchema> {
-    Ok(translate_schema(schema, Policy::Strict)?.0)
+    translate_schema(schema, Policy::Strict)
 }
 
 /// Translates an Arrow schema for the write pipeline, unwrapping run-end
@@ -29,35 +29,16 @@ pub fn schema_from_arrow(schema: &ArrowSchema) -> Result<IrSchema> {
 /// IR field and validating map keys on the translated IR.
 #[cfg(feature = "writer")]
 pub fn write_schema_from_arrow(schema: &ArrowSchema) -> Result<IrSchema> {
-    Ok(write_schema_inner(schema, false)?.0)
+    write_schema_inner(schema)
 }
 
-#[derive(Default)]
-struct FsbTracker {
-    count: usize,
-    negative: Vec<(usize, i32)>,
-}
-
-/// Translates an Arrow schema for Arrow-to-Parquet schema lowering, recording
-/// negative `FixedSizeBinary` widths by depth-first leaf ordinal (with a `0`
-/// placeholder width in the returned IR) so Parquet schema building reports
-/// them in field order with the coerced field name.
-pub(crate) fn write_schema_for_parquet(
-    schema: &ArrowSchema,
-) -> Result<(IrSchema, Vec<(usize, i32)>)> {
-    write_schema_inner(schema, true)
-}
-
-fn write_schema_inner(
-    schema: &ArrowSchema,
-    allow_neg_fsb: bool,
-) -> Result<(IrSchema, Vec<(usize, i32)>)> {
+pub(crate) fn write_schema_inner(schema: &ArrowSchema) -> Result<IrSchema> {
     crate::schema::depth::check_depth(schema.fields().iter().map(|f| f.data_type()))?;
-    let (ir, neg_fsb) = translate_schema(schema, Policy::Write { allow_neg_fsb })?;
+    let ir = translate_schema(schema, Policy::Write)?;
     for field in ir.fields() {
         par1_ir::schema::validate_map_key_type(field.data_type())?;
     }
-    Ok((ir, neg_fsb))
+    Ok(ir)
 }
 
 /// Translates an Arrow field for the write pipeline, validating map keys and
@@ -65,14 +46,7 @@ fn write_schema_inner(
 #[cfg(feature = "writer")]
 pub fn write_field_from_arrow(field: &ArrowField) -> Result<IrField> {
     crate::schema::depth::check_depth([field.data_type()])?;
-    let ir = translate_field(
-        field,
-        Policy::Write {
-            allow_neg_fsb: false,
-        },
-        MAX_TYPE_DEPTH,
-        &mut FsbTracker::default(),
-    )?;
+    let ir = translate_field(field, Policy::Write, MAX_TYPE_DEPTH)?;
     par1_ir::schema::validate_map_key_type(ir.data_type())?;
     Ok(ir)
 }
@@ -82,14 +56,7 @@ pub fn write_field_from_arrow(field: &ArrowField) -> Result<IrField> {
 #[cfg(feature = "writer")]
 pub fn write_type_from_arrow(data: &A) -> Result<I> {
     crate::schema::depth::check_depth([data])?;
-    let ir = translate_type(
-        data,
-        Policy::Write {
-            allow_neg_fsb: false,
-        },
-        MAX_TYPE_DEPTH,
-        &mut FsbTracker::default(),
-    )?;
+    let ir = translate_type(data, Policy::Write, MAX_TYPE_DEPTH)?;
     par1_ir::schema::validate_map_key_type(&ir)?;
     Ok(ir)
 }
@@ -111,7 +78,7 @@ pub fn hint_schema_from_arrow(schema: &ArrowSchema) -> Result<HintSchema> {
 
 #[inline(never)]
 fn translate_hint_leaf(data: &A) -> HintType {
-    match translate_scalar_type(data, Policy::Strict, "", &mut FsbTracker::default()) {
+    match translate_scalar_type(data, Policy::Strict, "") {
         Ok(ir) => HintType::Ir(ir),
         Err(_) => HintType::Unsupported,
     }
@@ -255,15 +222,14 @@ pub(crate) const fn arrow_dict_key(data: &A) -> Option<DictKey> {
     }
 }
 
-fn translate_schema(schema: &ArrowSchema, policy: Policy) -> Result<(IrSchema, Vec<(usize, i32)>)> {
-    let mut fsb = FsbTracker::default();
+fn translate_schema(schema: &ArrowSchema, policy: Policy) -> Result<IrSchema> {
     let mut fields = Vec::with_capacity(schema.fields().len());
     for f in schema.fields() {
-        fields.push(translate_field(f, policy, MAX_TYPE_DEPTH, &mut fsb)?);
+        fields.push(translate_field(f, policy, MAX_TYPE_DEPTH)?);
     }
-    Ok((
-        IrSchema::new_with_metadata(fields, schema.metadata().clone()),
-        fsb.negative,
+    Ok(IrSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
     ))
 }
 
@@ -347,11 +313,7 @@ fn enclosing_field_name<'a>(stack: &[Step<'a>]) -> &'a str {
         .unwrap_or("")
 }
 
-fn run_steps(
-    mut stack: Vec<Step<'_>>,
-    policy: Policy,
-    fsb: &mut FsbTracker,
-) -> Result<(Vec<IrField>, Vec<I>)> {
+fn run_steps(mut stack: Vec<Step<'_>>, policy: Policy) -> Result<(Vec<IrField>, Vec<I>)> {
     let mut fields_out: Vec<IrField> = Vec::new();
     let mut types_out: Vec<I> = Vec::new();
     while let Some(step) = stack.pop() {
@@ -433,7 +395,7 @@ fn run_steps(
                                 "Arrow run-end encoded types cannot be translated to IR",
                             ));
                         }
-                        Policy::Write { .. } => unreachable!("run-end wrappers unwrapped above"),
+                        Policy::Write => unreachable!("run-end wrappers unwrapped above"),
                     },
                     leaf => {
                         let field_name = if matches!(leaf, A::Union(..)) {
@@ -441,7 +403,7 @@ fn run_steps(
                         } else {
                             ""
                         };
-                        types_out.push(translate_scalar_type(leaf, policy, field_name, fsb)?);
+                        types_out.push(translate_scalar_type(leaf, policy, field_name)?);
                     }
                 }
             }
@@ -512,13 +474,8 @@ fn run_steps(
     Ok((fields_out, types_out))
 }
 
-fn translate_field(
-    root: &ArrowField,
-    policy: Policy,
-    max_depth: usize,
-    fsb: &mut FsbTracker,
-) -> Result<IrField> {
-    let (mut fields_out, _) = run_steps(vec![Step::EnterField(root, max_depth)], policy, fsb)?;
+fn translate_field(root: &ArrowField, policy: Policy, max_depth: usize) -> Result<IrField> {
+    let (mut fields_out, _) = run_steps(vec![Step::EnterField(root, max_depth)], policy)?;
     Ok(fields_out.pop().expect("root field built"))
 }
 
@@ -533,25 +490,15 @@ pub(crate) fn ir_time(unit: arrow_schema::TimeUnit) -> TimeUnit {
 
 /// Translates an Arrow logical type to IR.
 pub fn type_from_arrow_checked(data: &A) -> Result<I> {
-    translate_type(
-        data,
-        Policy::Strict,
-        MAX_TYPE_DEPTH,
-        &mut FsbTracker::default(),
-    )
+    translate_type(data, Policy::Strict, MAX_TYPE_DEPTH)
 }
 
-fn translate_type(data: &A, policy: Policy, max_depth: usize, fsb: &mut FsbTracker) -> Result<I> {
-    let (_, mut types_out) = run_steps(vec![Step::EnterType(data, max_depth)], policy, fsb)?;
+fn translate_type(data: &A, policy: Policy, max_depth: usize) -> Result<I> {
+    let (_, mut types_out) = run_steps(vec![Step::EnterType(data, max_depth)], policy)?;
     Ok(types_out.pop().expect("root type built"))
 }
 
-fn translate_scalar_type(
-    data: &A,
-    policy: Policy,
-    field_name: &str,
-    fsb: &mut FsbTracker,
-) -> Result<I> {
+fn translate_scalar_type(data: &A, policy: Policy, field_name: &str) -> Result<I> {
     Ok(match data {
         A::Null => I::Null,
         A::Boolean => I::Boolean,
@@ -588,17 +535,7 @@ fn translate_scalar_type(
         A::Decimal128(precision, scale) => I::Decimal128(*precision, *scale),
         A::Decimal256(precision, scale) => I::Decimal256(*precision, *scale),
         A::FixedSizeBinary(width) => {
-            let ordinal = fsb.count;
-            fsb.count += 1;
             let Ok(width) = u32::try_from(*width) else {
-                if policy
-                    == (Policy::Write {
-                        allow_neg_fsb: true,
-                    })
-                {
-                    fsb.negative.push((ordinal, *width));
-                    return Ok(I::FixedSizeBinary(0));
-                }
                 return Err(ParquetError::invalid_input_fmt(format_args!(
                     "fixed-size binary width must be non-negative, got {width}"
                 )));
@@ -606,7 +543,7 @@ fn translate_scalar_type(
             I::FixedSizeBinary(width)
         }
         A::Union(..) => match policy {
-            Policy::Write { .. } => {
+            Policy::Write => {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
                     "Parquet does not support writing the union field '{field_name}' (ARROW-8817)"
                 )));

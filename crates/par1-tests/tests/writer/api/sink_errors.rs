@@ -740,11 +740,14 @@ fn failed_finish_leaves_the_flushed_row_groups() {
             w.flush().unwrap();
             let before = w.row_groups().to_vec();
             let written = w.inner().out.borrow().len();
-            w.inner_mut_compat().limit = written + extra;
+            par1_writer::compat::inner_mut(par1_arrow::writer::compat::writer_mut(&mut w)).limit =
+                written + extra;
 
-            let Err((_, w)) = w.finish_into_inner_or_self() else {
+            let (native, writer_schema) = par1_arrow::writer::compat::into_writer_parts(w);
+            let Err((_, native)) = par1_writer::compat::finish_into_inner_or_self(native) else {
                 panic!("{position:?} +{extra}");
             };
+            let w = par1_arrow::writer::compat::from_writer_parts(native, writer_schema);
             assert_eq!(w.row_groups(), before, "{position:?} +{extra}");
         }
     }

@@ -1164,6 +1164,84 @@ impl IrColumn {
         self.validity().map_or(0, Validity::null_count)
     }
 
+    /// Visits every backing [`RawBuf`] owned or referenced by this column tree
+    /// (including validity bitmaps, dictionary keys and value tables, and
+    /// nested children) without deduplicating shared allocations.
+    pub fn visit_buffers(&self, f: &mut impl FnMut(&RawBuf)) {
+        let mut stack = Vec::new();
+        let mut col = self;
+        loop {
+            match col.data() {
+                IrData::Null => {}
+                IrData::Boolean(bits) => f(bits.as_raw()),
+                IrData::Fixed { values, .. } => f(values),
+                IrData::Binary(leaf) => {
+                    f(leaf.offsets().buffer().as_raw());
+                    f(leaf.values());
+                }
+                IrData::LargeBinary(leaf) => {
+                    f(leaf.offsets().buffer().as_raw());
+                    f(leaf.values());
+                }
+                IrData::Utf8(leaf) => {
+                    f(leaf.offsets().buffer().as_raw());
+                    f(leaf.values());
+                }
+                IrData::LargeUtf8(leaf) => {
+                    f(leaf.offsets().buffer().as_raw());
+                    f(leaf.values());
+                }
+                IrData::BinaryView(leaf) => {
+                    f(leaf.views_buffer().as_raw());
+                    for buf in leaf.buffers() {
+                        f(buf);
+                    }
+                }
+                IrData::Utf8View(leaf) => {
+                    f(leaf.views_buffer().as_raw());
+                    for buf in leaf.buffers() {
+                        f(buf);
+                    }
+                }
+                IrData::Dict(dict) => {
+                    f(dict.keys().as_raw());
+                    stack.push(dict.values().values());
+                }
+                IrData::Struct(children) => {
+                    stack.extend(children.iter().rev());
+                }
+                IrData::List { offsets, child } => {
+                    f(offsets.buffer().as_raw());
+                    stack.push(child);
+                }
+                IrData::LargeList { offsets, child } => {
+                    f(offsets.buffer().as_raw());
+                    stack.push(child);
+                }
+                IrData::ListView { ranges, child } => {
+                    f(ranges.offsets_buffer().as_raw());
+                    f(ranges.sizes_buffer().as_raw());
+                    stack.push(child);
+                }
+                IrData::LargeListView { ranges, child } => {
+                    f(ranges.offsets_buffer().as_raw());
+                    f(ranges.sizes_buffer().as_raw());
+                    stack.push(child);
+                }
+                IrData::FixedSizeList { child, .. } => {
+                    stack.push(child);
+                }
+            }
+            if let Some(validity) = col.validity() {
+                f(validity.bits());
+            }
+            let Some(next) = stack.pop() else {
+                break;
+            };
+            col = next;
+        }
+    }
+
     /// Consumes a top-level leaf column and passes each reclaimable backing
     /// buffer together with its role offset (`0`: primary values, offsets, or
     /// views; `1`: byte payload; `2`: validity bitmap, including dictionary

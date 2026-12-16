@@ -9,7 +9,6 @@ categories = { workspace = true }
 keywords = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
-exclude = ["tests/*"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -29,22 +28,20 @@ brotli = ["par1-compress/brotli"]
 lz4 = ["par1-compress/lz4"]
 # Enable ZSTD
 zstd = ["par1-compress/zstd"]
-# Internal marker enabled by either GZIP backend
-flate2 = []
 # Enable GZIP with flate2's default Rust backend
-flate2-rust_backend = ["flate2", "par1-compress/flate2-rust_backend"]
+flate2-rust_backend = ["par1-compress/flate2-rust_backend"]
 # Enable GZIP with flate2's zlib-rs backend
-flate2-zlib-rs = ["flate2", "par1-compress/flate2-zlib-rs"]
+flate2-zlib-rs = ["par1-compress/flate2-zlib-rs"]
 
 [dependencies]
-bytes = { version = "1.1", default-features = false, features = ["std"] }
+bytes = { workspace = true }
 # CRC-32 of the page checksums; `std` detects the CRC instructions at run time.
 crc32fast = { workspace = true, features = ["std"] }
 par1-compress = { workspace = true }
 par1-format = { workspace = true }
+par1-io = { workspace = true }
 par1-ir = { workspace = true }
 par1-kernel = { workspace = true }
-par1-row = { workspace = true }
 
 [dev-dependencies]
 arrow = { workspace = true, features = ["test_utils"] }
@@ -52,12 +49,6 @@ arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
 arrow-schema = { workspace = true }
-par1-arrow = { path = "../par1-arrow", default-features = false, features = ["ipc", "writer"] }
-# `parquet`'s signatures for the writers, so that tests can drive them and
-# `parquet`'s writer with the same properties. Path-only (no version) so that
-# `cargo package` strips it: `par1-compat` depends on this crate, and a
-# versioned dev-dependency would leave no publish order.
-par1-compat = { path = "../par1-compat", default-features = false }
 par1-compress = { workspace = true, features = ["test-utils", "codecs"] }
 # `parquet`'s reader decodes compressed pages in tests only.
 parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "crc"] }

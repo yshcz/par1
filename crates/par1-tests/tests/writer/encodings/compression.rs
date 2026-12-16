@@ -225,7 +225,7 @@ fn lz4_hadoop() {
     check_codec(Compression::LZ4, 4);
 }
 
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 #[test]
 fn gzip_default() {
     check_codec(Compression::GZIP(Default::default()), 5);
@@ -239,7 +239,11 @@ fn brotli_default() {
 
 /// Non-default levels, on single pages and on the scenarios with a
 /// dictionary page.
-#[cfg(all(feature = "zstd", feature = "flate2", feature = "brotli"))]
+#[cfg(all(
+    feature = "zstd",
+    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
+    feature = "brotli"
+))]
 #[test]
 fn other_levels() {
     let mut rng = rng(8);
@@ -343,7 +347,7 @@ fn batch_split_invariance() {
         Compression::SNAPPY,
         #[cfg(feature = "zstd")]
         zstd(3),
-        #[cfg(feature = "flate2")]
+        #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
         gzip(6),
     ];
     let types = [
@@ -458,7 +462,14 @@ fn unavailable_codecs_are_errors() {
         (zstd(3), cfg!(feature = "zstd"), "zstd"),
         (Compression::LZ4_RAW, cfg!(feature = "lz4"), "lz4"),
         (Compression::LZ4, cfg!(feature = "lz4"), "lz4"),
-        (gzip(6), cfg!(feature = "flate2"), "flate2"),
+        (
+            gzip(6),
+            cfg!(any(
+                feature = "flate2-rust_backend",
+                feature = "flate2-zlib-rs"
+            )),
+            "flate2",
+        ),
         (brotli(1), cfg!(feature = "brotli"), "brotli"),
     ];
 

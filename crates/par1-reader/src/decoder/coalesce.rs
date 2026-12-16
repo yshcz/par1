@@ -32,88 +32,11 @@ pub(crate) fn retained_batch_bytes(batch: &IrBatch) -> usize {
 }
 
 fn retained_col_bytes(col: &IrColumn) -> usize {
-    let payload = match col.data() {
-        IrData::Null => 0,
-        IrData::Boolean(b) => b.as_raw().allocation_size(),
-        IrData::Binary(leaf) => leaf
-            .offsets()
-            .buffer()
-            .as_raw()
-            .allocation_size()
-            .saturating_add(leaf.values().allocation_size()),
-        IrData::LargeBinary(leaf) => leaf
-            .offsets()
-            .buffer()
-            .as_raw()
-            .allocation_size()
-            .saturating_add(leaf.values().allocation_size()),
-        IrData::Utf8(leaf) => leaf
-            .offsets()
-            .buffer()
-            .as_raw()
-            .allocation_size()
-            .saturating_add(leaf.values().allocation_size()),
-        IrData::LargeUtf8(leaf) => leaf
-            .offsets()
-            .buffer()
-            .as_raw()
-            .allocation_size()
-            .saturating_add(leaf.values().allocation_size()),
-        IrData::BinaryView(leaf) => leaf
-            .views_buffer()
-            .as_raw()
-            .allocation_size()
-            .saturating_add(
-                leaf.buffers()
-                    .iter()
-                    .fold(0usize, |acc, b| acc.saturating_add(b.allocation_size())),
-            ),
-        IrData::Utf8View(leaf) => leaf
-            .views_buffer()
-            .as_raw()
-            .allocation_size()
-            .saturating_add(
-                leaf.buffers()
-                    .iter()
-                    .fold(0usize, |acc, b| acc.saturating_add(b.allocation_size())),
-            ),
-        IrData::Dict(dict) => dict
-            .keys()
-            .as_raw()
-            .allocation_size()
-            .saturating_add(retained_col_bytes(dict.values().values())),
-        IrData::Struct(children) => children
-            .iter()
-            .fold(0usize, |acc, c| acc.saturating_add(retained_col_bytes(c))),
-        IrData::List { offsets, child } => offsets
-            .buffer()
-            .as_raw()
-            .allocation_size()
-            .saturating_add(retained_col_bytes(child)),
-        IrData::LargeList { offsets, child } => offsets
-            .buffer()
-            .as_raw()
-            .allocation_size()
-            .saturating_add(retained_col_bytes(child)),
-        IrData::ListView { ranges, child } => ranges
-            .offsets_buffer()
-            .as_raw()
-            .allocation_size()
-            .saturating_add(ranges.sizes_buffer().as_raw().allocation_size())
-            .saturating_add(retained_col_bytes(child)),
-        IrData::LargeListView { ranges, child } => ranges
-            .offsets_buffer()
-            .as_raw()
-            .allocation_size()
-            .saturating_add(ranges.sizes_buffer().as_raw().allocation_size())
-            .saturating_add(retained_col_bytes(child)),
-        IrData::FixedSizeList { child, .. } => retained_col_bytes(child),
-        IrData::Fixed { values, .. } => values.allocation_size(),
-    };
-    let validity_bytes = col.validity().map_or(0, |v| v.bits().allocation_size());
-    payload
-        .saturating_add(size_of::<IrColumn>())
-        .saturating_add(validity_bytes)
+    let mut bytes = size_of::<IrColumn>();
+    col.visit_buffers(&mut |buf| {
+        bytes = bytes.saturating_add(buf.allocation_size());
+    });
+    bytes
 }
 
 /// Retained bytes added by `col`, charging each shared byte-view backing buffer

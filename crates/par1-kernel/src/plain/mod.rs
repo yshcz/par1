@@ -11,7 +11,11 @@ use par1_ir::bit::BitChunks;
 use crate::validity::compact;
 
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed: Sized {
+        fn plain_chunks(bytes: &[u8]) -> &[Self::PlainBytes]
+        where
+            Self: super::PlainValue;
+    }
 }
 
 /// A fixed-width value whose PLAIN encoding is its little-endian bytes, which
@@ -46,15 +50,16 @@ pub trait PlainValue: sealed::Sealed + Copy + Send + Sync + 'static {
 
     /// The value of its PLAIN bytes.
     fn from_plain_bytes(bytes: Self::PlainBytes) -> Self;
-
-    /// Groups bytes into complete PLAIN values without requiring alignment.
-    #[doc(hidden)]
-    fn plain_chunks(bytes: &[u8]) -> &[Self::PlainBytes];
 }
 
 macro_rules! plain_value {
     ($($t:ty),*) => {$(
-        impl sealed::Sealed for $t {}
+        impl sealed::Sealed for $t {
+            #[inline(always)]
+            fn plain_chunks(bytes: &[u8]) -> &[<Self as PlainValue>::PlainBytes] {
+                bytes.as_chunks::<{ size_of::<Self>() }>().0
+            }
+        }
 
         impl PlainValue for $t {
             const WIDTH: usize = std::mem::size_of::<$t>();
@@ -74,11 +79,6 @@ macro_rules! plain_value {
             #[inline(always)]
             fn from_plain_bytes(bytes: Self::PlainBytes) -> Self {
                 <$t>::from_le_bytes(bytes)
-            }
-
-            #[inline(always)]
-            fn plain_chunks(bytes: &[u8]) -> &[Self::PlainBytes] {
-                bytes.as_chunks::<{ size_of::<Self>() }>().0
             }
         }
     )*};

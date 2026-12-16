@@ -14,8 +14,6 @@
 pub mod read;
 mod write;
 
-#[doc(hidden)]
-pub use write::ir_to_parquet_schema_with_fsb;
 pub use write::{decimal_length_from_precision, ir_to_parquet_schema, validate_map_key_type};
 
 use std::collections::BTreeMap;

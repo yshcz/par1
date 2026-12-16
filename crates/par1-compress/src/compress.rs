@@ -9,7 +9,7 @@ use par1_format::types::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
     feature = "snap",
     feature = "zstd",
     feature = "lz4",
-    feature = "flate2",
+    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
     feature = "brotli"
 )))]
 use crate::disabled;
@@ -58,7 +58,7 @@ enum Codec {
     Lz4Raw(Lz4),
     #[cfg(feature = "lz4")]
     Lz4Hadoop(Lz4),
-    #[cfg(feature = "flate2")]
+    #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
     Gzip(Gzip),
     #[cfg(feature = "brotli")]
     Brotli(Brotli),
@@ -129,7 +129,7 @@ impl Compressor {
             Codec::Lz4Hadoop(_) => {
                 HADOOP_PREFIX_LEN + lz4_flex::block::get_maximum_output_size(input_len)
             }
-            #[cfg(feature = "flate2")]
+            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
             Codec::Gzip(_) => gzip_bound(input_len),
             #[cfg(feature = "brotli")]
             Codec::Brotli(_) => brotli_bound(input_len),
@@ -186,7 +186,7 @@ impl Compressor {
             feature = "snap",
             feature = "zstd",
             feature = "lz4",
-            feature = "flate2"
+            any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
         )),
         expect(
             clippy::needless_pass_by_ref_mut,
@@ -228,7 +228,7 @@ impl Compressor {
             Codec::Lz4Raw(ref mut lz4) => lz4.compress_raw_buf(input, out).map(|()| true),
             #[cfg(feature = "lz4")]
             Codec::Lz4Hadoop(ref mut lz4) => lz4.compress_hadoop_buf(input, out).map(|()| true),
-            #[cfg(feature = "flate2")]
+            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
             Codec::Gzip(ref mut gzip) => gzip.compress_buf(input, out, grow),
             #[cfg(feature = "brotli")]
             Codec::Brotli(ref brotli) => brotli.compress_buf(input, out, grow),
@@ -246,7 +246,7 @@ impl Compressor {
             feature = "snap",
             feature = "zstd",
             feature = "lz4",
-            feature = "flate2"
+            any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
         )),
         expect(
             clippy::needless_pass_by_ref_mut,
@@ -279,7 +279,7 @@ impl Compressor {
             Codec::Lz4Raw(ref mut lz4) => lz4.compress_raw(input, out).map(|()| true),
             #[cfg(feature = "lz4")]
             Codec::Lz4Hadoop(ref mut lz4) => lz4.compress_hadoop(input, out).map(|()| true),
-            #[cfg(feature = "flate2")]
+            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
             Codec::Gzip(ref mut gzip) => gzip.compress(input, out, grow),
             #[cfg(feature = "brotli")]
             Codec::Brotli(ref brotli) => brotli.compress(input, out, grow),
@@ -296,7 +296,7 @@ impl Compressor {
     /// library guarantees.
     fn bound_is_guaranteed(&self) -> bool {
         match self.inner {
-            #[cfg(feature = "flate2")]
+            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
             Codec::Gzip(_) => false,
             #[cfg(feature = "brotli")]
             Codec::Brotli(_) => false,
@@ -509,21 +509,21 @@ impl Lz4 {
     }
 }
 
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 const GZIP_HEADER_LEN: usize = 10;
 
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 const GZIP_TRAILER_LEN: usize = 8;
 
 /// A gzip member as `flate2::write::GzEncoder` writes it: the header of
 /// `GzBuilder::new()`, a raw deflate stream and the CRC-32 and length.
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 struct Gzip {
     deflate: flate2::Compress,
     header: [u8; GZIP_HEADER_LEN],
 }
 
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 fn gzip(level: GzipLevel) -> Result<Codec> {
     let level = flate2::Compression::new(level.compression_level());
 
@@ -542,7 +542,7 @@ fn gzip(level: GzipLevel) -> Result<Codec> {
     }))
 }
 
-#[cfg(not(feature = "flate2"))]
+#[cfg(not(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")))]
 fn gzip(_level: GzipLevel) -> Result<Codec> {
     Err(disabled("flate2"))
 }
@@ -551,13 +551,13 @@ fn gzip(_level: GzipLevel) -> Result<Codec> {
 /// wrapper), whose level 1 writes fixed Huffman blocks of at most 9 bits per
 /// byte. It also holds for `miniz_oxide`, which falls back to stored blocks
 /// of at most 64 KiB with 5 bytes of overhead each.
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 fn deflate_bound(input_len: usize) -> usize {
     let n = input_len;
     n.saturating_add(n.saturating_add(7) >> 3).saturating_add(5)
 }
 
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 fn gzip_bound(input_len: usize) -> usize {
     deflate_bound(input_len).saturating_add(GZIP_HEADER_LEN + GZIP_TRAILER_LEN)
 }
@@ -565,10 +565,10 @@ fn gzip_bound(input_len: usize) -> usize {
 /// The output space `flate2::write::GzEncoder` gives deflate per call.
 /// `zlib-rs` writes different bytes when called with one large output buffer
 /// and `Finish` from the start, so `Gzip` calls deflate as `GzEncoder` does.
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 const GZ_ENCODER_WINDOW: usize = 32 << 10;
 
-#[cfg(feature = "flate2")]
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 impl Gzip {
     /// Calls deflate as `GzEncoder::write_all` and `try_finish` do: without
     /// flushing until all input is read, then finishing, with at most
@@ -1003,7 +1003,10 @@ mod tests {
             (Compression::LZ4, cfg!(feature = "lz4"), "lz4"),
             (
                 Compression::GZIP(Default::default()),
-                cfg!(feature = "flate2"),
+                cfg!(any(
+                    feature = "flate2-rust_backend",
+                    feature = "flate2-zlib-rs"
+                )),
                 "flate2",
             ),
             (

@@ -20,4 +20,4 @@ pub use write::{
     embed_arrow_schema,
 };
 #[cfg(test)]
-pub(crate) use write::{base64_encode, tests};
+pub(crate) mod test_gen;

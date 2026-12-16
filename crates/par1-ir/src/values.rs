@@ -20,6 +20,38 @@ use crate::offset::{Offset, Offsets};
 use crate::schema::DictKey;
 use crate::validity::Validity;
 
+/// Maximum byte-view backing buffer index accepted across view decoders,
+/// compaction, and span remapping (matching Arrow's signed 32-bit index field).
+pub const MAX_VIEW_BUF_INDEX: usize = i32::MAX as usize;
+
+/// Maximum byte-view payload offset (and inclusive end offset `offset + len`)
+/// within a single backing buffer (matching Arrow's signed 32-bit offset).
+pub const MAX_VIEW_OFFSET: usize = i32::MAX as usize;
+
+/// Converts a byte-view buffer index to its wire `u32` representation when it
+/// does not exceed [`MAX_VIEW_BUF_INDEX`].
+#[inline]
+#[must_use]
+pub const fn checked_view_buf_index(index: usize) -> Option<u32> {
+    if index <= MAX_VIEW_BUF_INDEX {
+        Some(index as u32)
+    } else {
+        None
+    }
+}
+
+/// Converts the start of byte range `offset..offset + len` to its wire `u32`
+/// representation when `offset + len` does not overflow or exceed
+/// [`MAX_VIEW_OFFSET`].
+#[inline]
+#[must_use]
+pub const fn checked_view_offset(offset: usize, len: usize) -> Option<u32> {
+    match offset.checked_add(len) {
+        Some(end) if end <= MAX_VIEW_OFFSET => Some(offset as u32),
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 struct DictBody {
     id: DictId,

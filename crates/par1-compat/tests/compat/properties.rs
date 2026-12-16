@@ -241,14 +241,14 @@ fn assert_same(
 /// [`write_options_from_parquet`].
 fn assert_from_parquet_hooks(from: &WriteOptions, theirs: &pq::WriterProperties, context: &str) {
     let is_v2 = theirs.writer_version() == pq::WriterVersion::PARQUET_2_0;
+    let compat = par1_writer::compat::options(par1_arrow::writer::compat::options(from));
     assert_eq!(
-        from.file_version(),
+        compat.file_version,
         theirs.writer_version().as_num(),
         "{context}: file_version"
     );
     assert_eq!(
-        from.legacy_v2_default_encodings(),
-        is_v2,
+        compat.legacy_v2_default_encodings, is_v2,
         "{context}: legacy_v2_default_encodings"
     );
     assert!(!from.page_checksums(), "{context}: page_checksums");
@@ -732,8 +732,9 @@ fn defaults_convert() {
     let opts = write_options_from_parquet(&pq::WriterProperties::new(), &schema()).unwrap();
     assert_eq!(opts.created_by(), pq::DEFAULT_CREATED_BY);
     assert_eq!(opts.data_page_version(), DataPageVersion::V1);
-    assert_eq!(opts.file_version(), 1);
-    assert!(!opts.legacy_v2_default_encodings());
+    let compat = par1_writer::compat::options(par1_arrow::writer::compat::options(&opts));
+    assert_eq!(compat.file_version, 1);
+    assert!(!compat.legacy_v2_default_encodings);
     assert!(opts.offset_index());
     assert!(!opts.page_checksums());
 }
@@ -790,26 +791,28 @@ fn writer_version_and_enum_conversions() {
         .build();
     let from_v1 = write_options_from_parquet(&v1, &schema).unwrap();
     assert_eq!(from_v1.data_page_version(), DataPageVersion::V1);
-    assert_eq!(from_v1.file_version(), 1);
-    assert!(!from_v1.legacy_v2_default_encodings());
+    let compat_of =
+        |o: &WriteOptions| par1_writer::compat::options(par1_arrow::writer::compat::options(o));
+    assert_eq!(compat_of(&from_v1).file_version, 1);
+    assert!(!compat_of(&from_v1).legacy_v2_default_encodings);
 
     let v2 = pq::WriterProperties::builder()
         .set_writer_version(pq::WriterVersion::PARQUET_2_0)
         .build();
     let from_v2 = write_options_from_parquet(&v2, &schema).unwrap();
     assert_eq!(from_v2.data_page_version(), DataPageVersion::V2);
-    assert_eq!(from_v2.file_version(), 2);
-    assert!(from_v2.legacy_v2_default_encodings());
+    assert_eq!(compat_of(&from_v2).file_version, 2);
+    assert!(compat_of(&from_v2).legacy_v2_default_encodings);
 
     let native_v2 = WriteOptions::new().with_data_page_version(DataPageVersion::V2);
-    assert_eq!(native_v2.file_version(), 1);
-    assert!(!native_v2.legacy_v2_default_encodings());
+    assert_eq!(compat_of(&native_v2).file_version, 1);
+    assert!(!compat_of(&native_v2).legacy_v2_default_encodings);
     let to_v2 = write_options_to_parquet(&native_v2, &schema).unwrap();
     assert_eq!(to_v2.writer_version(), pq::WriterVersion::PARQUET_2_0);
     let round_tripped = write_options_from_parquet(&to_v2, &schema).unwrap();
     assert_eq!(round_tripped.data_page_version(), DataPageVersion::V2);
-    assert_eq!(round_tripped.file_version(), 2);
-    assert!(round_tripped.legacy_v2_default_encodings());
+    assert_eq!(compat_of(&round_tripped).file_version, 2);
+    assert!(compat_of(&round_tripped).legacy_v2_default_encodings);
 
     for v in [DataPageVersion::V1, DataPageVersion::V2] {
         assert_eq!(

@@ -143,7 +143,10 @@ impl<W: Write> FileWriter<W> {
         }
         let sorting = native_opts.sorting_columns();
         let framer_options = FramerOptions {
-            writer_version: native_opts.file_version(),
+            writer_version: par1_writer::compat::options(par1_arrow::writer::compat::options(
+                &native_opts,
+            ))
+            .file_version,
             created_by: native_opts.created_by().to_string(),
             key_value_metadata,
             sorting_columns: (!sorting.is_empty()).then(|| sorting.to_vec()),
@@ -346,7 +349,9 @@ impl<W: Write> ArrowWriter<W> {
     /// [`Self::write_all`] instead.
     pub fn inner_mut(&mut self) -> &mut W {
         match self.state_mut() {
-            CompatState::Open(inner) => inner.inner_mut_compat(),
+            CompatState::Open(inner) => {
+                par1_writer::compat::inner_mut(par1_arrow::writer::compat::writer_mut(inner))
+            }
             CompatState::Finished { sink, .. } => sink,
         }
     }
@@ -355,7 +360,10 @@ impl<W: Write> ArrowWriter<W> {
     /// data that Parquet readers skip, such as custom indexes.
     pub fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         match self.state_mut() {
-            CompatState::Open(inner) => inner.write_raw(buf).map_err(std::io::Error::from),
+            CompatState::Open(inner) => {
+                par1_writer::compat::write_raw(par1_arrow::writer::compat::writer_mut(inner), buf)
+                    .map_err(std::io::Error::from)
+            }
             CompatState::Finished { .. } => Err(std::io::Error::other(finished_err().to_string())),
         }
     }
@@ -401,7 +409,8 @@ impl<W: Write> ArrowWriter<W> {
             self.state = Some(state);
             return Err(finished_err());
         };
-        match inner.finish_into_inner_or_self() {
+        let (native, schema) = par1_arrow::writer::compat::into_writer_parts(inner);
+        match par1_writer::compat::finish_into_inner_or_self(native) {
             Ok((metadata, sink, bytes_written)) => {
                 self.state = Some(CompatState::Finished {
                     sink,
@@ -412,7 +421,8 @@ impl<W: Write> ArrowWriter<W> {
                 self.row_groups = metadata.row_groups().to_vec();
                 Ok(metadata)
             }
-            Err((err, inner)) => {
+            Err((err, native)) => {
+                let inner = par1_arrow::writer::compat::from_writer_parts(native, schema);
                 self.state = Some(CompatState::Open(inner));
                 self.convert_flushed(Err(err))
             }
