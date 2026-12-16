@@ -1,22 +1,30 @@
-use super::tests::{bits, fixed, ints, list};
+use super::tests::{bits, fixed, ints, list, visit_legacy};
 use super::*;
+use crate::input::LegacyColumn;
+use par1_ir::column::IrData as C;
+use par1_ir::{IrColumn, IrNulls};
 
 fn structure(child: IrColumn, offset: usize, len: usize, mask: Option<IrNulls>) -> IrColumn {
     IrColumn::new(C::Struct(vec![child]), offset, len, mask).unwrap()
 }
 
 fn assert_same_as_gather(column: &IrColumn, field: &IrField) {
-    use crate::leaf::{collect, terminal, value_row};
+    use crate::leaf::collect;
+    let input = LegacyColumn {
+        col: column,
+        ty: field.data_type(),
+    };
     let mut bulk = Vec::new();
     let mut gathered = Vec::new();
-    visit_root(column, field, field, column.len(), &mut bulk).unwrap();
+    visit_root(input, field, column.len(), false, &mut (), &mut bulk).unwrap();
     collect(
-        column,
-        field,
+        input,
         field,
         column.len(),
         false,
+        false,
         &mut Vec::new(),
+        &mut (),
         &mut gathered,
     )
     .unwrap();
@@ -28,17 +36,23 @@ fn assert_same_as_gather(column: &IrColumn, field: &IrField) {
             (a.max_def, a.max_rep, &a.def, a.rep()),
             (b.max_def, b.max_rep, &b.def, b.rep())
         );
-        let written = |leaf: &IrLeaf, row| {
+        let written = |leaf: &WriteLeaf, row| {
             let levels = leaf.levels().unwrap();
-            let column = leaf.array();
-            let (values, _) = terminal(column);
-            let C::Int32(data) = values.data() else {
-                panic!("expected int leaf")
-            };
-            (levels.slot(row)..levels.slot(row + 1))
-                .filter_map(|i| value_row(column, i).unwrap())
-                .map(|i| data.as_slice()[values.offset() + i])
-                .collect::<Vec<_>>()
+            let data = leaf.data();
+            if let Some(keyed) = data.as_keyed() {
+                let vals = keyed.values.as_scalar_slice::<i32>("Int32").unwrap();
+                (levels.slot(row)..levels.slot(row + 1))
+                    .filter(|&i| keyed.nulls.is_none_or(|m| m.is_valid(i)))
+                    .map(|i| vals[keyed.keys[i] as usize])
+                    .collect::<Vec<_>>()
+            } else {
+                let flat = data.as_flat().unwrap();
+                let vals = flat.as_scalar_slice::<i32>("Int32").unwrap();
+                (levels.slot(row)..levels.slot(row + 1))
+                    .filter(|&i| flat.validity().is_none_or(|m| m.is_valid(i)))
+                    .map(|i| vals[i])
+                    .collect::<Vec<_>>()
+            }
         };
         for row in 0..column.len() {
             assert_eq!(written(bulk, row), written(gathered, row), "row {row}");
@@ -150,7 +164,7 @@ fn required_repeated_values_and_map_keys_are_checked_only_when_reached() {
                 list(child, vec![0, 2, 4], 0, 2, mask)
             };
             assert_eq!(
-                visit_root(&column, &field, &field, 2, &mut Vec::new()).is_err(),
+                visit_legacy(&column, &field, 2, &mut Vec::new()).is_err(),
                 expose
             );
         }
@@ -184,7 +198,7 @@ fn required_repeated_values_and_map_keys_are_checked_only_when_reached() {
                 if expose { None } else { nulls() },
             );
             assert_eq!(
-                visit_root(&column, &field, &field, 2, &mut Vec::new()).is_err(),
+                visit_legacy(&column, &field, 2, &mut Vec::new()).is_err(),
                 expose
             );
         }

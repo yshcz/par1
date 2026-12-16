@@ -22,12 +22,14 @@ mod values;
 
 use std::sync::Arc;
 
+use par1_ir::Mask;
 use par1_ir::levels::{Levels, MAX_LEVEL};
 use par1_ir::schema::{IrField, IrSchema, IrType};
-use par1_ir::{IrColumn, Mask};
 
 use self::dict_input::keyed_values;
-use crate::leaf::{IrLeaf, check_flat, check_type, incompatible, leaf_fields, types_compatible};
+use crate::leaf::{
+    IrLeaf, LeafColumnData, check_flat, check_type, incompatible, leaf_fields, types_compatible,
+};
 use par1_compress::SegmentBuf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
@@ -129,7 +131,7 @@ impl OpenPage {
 /// `nulls` of them null (not written).
 #[derive(Debug)]
 struct Segment {
-    array: Arc<IrColumn>,
+    array: Arc<LeafColumnData>,
     offset: usize,
     len: usize,
     nulls: usize,
@@ -138,7 +140,7 @@ struct Segment {
 /// The rows `rows` of a nested leaf, at its levels `levels`.
 #[derive(Debug)]
 struct LevelSpan {
-    array: Arc<IrColumn>,
+    array: Arc<LeafColumnData>,
     levels: Arc<Levels>,
     rows: std::ops::Range<usize>,
     level_range: std::ops::Range<usize>,
@@ -257,10 +259,10 @@ impl ColumnEncoder {
     pub(crate) fn write_range(&mut self, leaf: &IrLeaf, start: usize, end: usize) -> Result<()> {
         self.check_usable()?;
         let result = match leaf.levels() {
-            None => self.write_rows(leaf.array(), start, end),
+            None => self.write_rows(leaf.data(), start, end),
             Some(levels) => {
                 let level = levels.level(start);
-                self.write_nested(leaf.array(), levels, start, end, level)
+                self.write_nested(leaf.data(), levels, start, end, level)
             }
         };
 
@@ -279,7 +281,12 @@ impl ColumnEncoder {
         Ok(())
     }
 
-    fn write_rows(&mut self, array: &Arc<IrColumn>, mut offset: usize, end: usize) -> Result<()> {
+    fn write_rows(
+        &mut self,
+        array: &Arc<LeafColumnData>,
+        mut offset: usize,
+        end: usize,
+    ) -> Result<()> {
         while offset < end {
             let page_rows = self.values.page_rows();
             let cap = (end - offset).min(page_rows - self.page.rows);
@@ -358,7 +365,14 @@ impl ColumnEncoder {
 
     /// Returns the error [`Self::write`] would return for `leaf`, if any.
     pub(crate) fn check(&mut self, leaf: &IrLeaf) -> Result<()> {
-        let array = leaf.array().as_ref();
+        if let Some(error) = leaf.error() {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "{error} (column '{}')",
+                self.descr.path()
+            )));
+        }
+
+        let array = leaf.data().as_ref();
 
         if !types_compatible(self.field.data_type(), leaf.data_type()) {
             return Err(incompatible(&self.field, leaf.data_type()));
@@ -374,7 +388,11 @@ impl ColumnEncoder {
             )));
         }
 
-        if !self.nullable && array.nulls().is_some_and(|nulls| nulls.null_count() > 0) {
+        if !self.nullable
+            && array
+                .validity()
+                .is_some_and(|nulls| nulls.valid_count() < nulls.len())
+        {
             return Err(ParquetError::invalid_input_fmt(format_args!(
                 "Column '{}' is declared as non-nullable but contains null values",
                 self.descr.path()
@@ -730,8 +748,9 @@ mod tests {
 
         let segment_nulls: usize = page.segments.iter().map(|s| s.nulls).sum();
         let segment_values: usize = page.segments.iter().map(|s| s.len - s.nulls).sum();
-        // Nested leaves project only the slots with a present definition.
-        assert_eq!(segment_nulls, 0);
+        // The 2 null leaf slots stay in the uncompacted leaf slice, while the
+        // other 2 page nulls come from the null list and empty list rows.
+        assert_eq!(segment_nulls, 2);
         assert_eq!(segment_values, 2);
     }
 

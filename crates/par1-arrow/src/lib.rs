@@ -10,11 +10,8 @@
 //!   (`ParquetReader`, `AsyncParquetReader`, `FileDecoder`, `RowGroupDecoder`,
 //!   and pruning helpers) built directly over `par1-reader`.
 //! - `writer` *(feature `writer`)*: Arrow-facing Parquet writer
-//!   (`ParquetWriter`, `AsyncParquetWriter`, `ColumnEncoder`, and
-//!   `WriteOptions`) built directly over `par1-writer`.
-//! - [`nested`], [`leaf`], and [`dict_input`]: write-side definition/repetition
-//!   level computation ([`Levels`]), leaf column splitting ([`LeafColumn`]),
-//!   and `DictionaryArray` / `RunArray` normalization.
+//!   (`ParquetWriter`, `AsyncParquetWriter`, `ColumnEncoder`, `LeafColumn`,
+//!   and `WriteOptions`) backed by `par1-writer`'s borrowed leaf shredder.
 //!
 //! # Writing Arrow record batches
 //!
@@ -135,9 +132,6 @@
 //! ```
 
 pub mod convert;
-pub mod dict_input;
-pub mod leaf;
-pub mod nested;
 #[cfg(feature = "reader")]
 pub mod reader;
 pub mod schema;
@@ -147,11 +141,13 @@ pub mod writer;
 mod arrow_to_ir;
 pub use arrow_to_ir::{schema_from_arrow, schema_hint, type_from_arrow_checked};
 
-pub use leaf::LeafColumn;
-pub use nested::Levels;
+pub use par1_ir::levels::Levels;
+#[cfg(feature = "writer")]
+pub use writer::LeafColumn;
 
 /// Borrows a validity mask from Arrow, omitting an absent or all-valid bitmap.
 /// Use [`par1_ir::Mask::window`] to select rows relative to the array.
+#[cfg(feature = "writer")]
 #[must_use]
 pub(crate) fn mask(nulls: Option<&arrow_buffer::NullBuffer>) -> Option<par1_ir::Mask<'_>> {
     nulls.filter(|n| n.null_count() != 0).map(|n| {
@@ -160,7 +156,7 @@ pub(crate) fn mask(nulls: Option<&arrow_buffer::NullBuffer>) -> Option<par1_ir::
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "writer"))]
 mod tests {
     use super::mask;
     use arrow_buffer::NullBuffer;

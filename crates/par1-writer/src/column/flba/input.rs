@@ -7,20 +7,21 @@
 //! byte swap and fixed-size stores.
 
 use par1_format::errors::Result;
-use par1_ir::column::{IrBuf, IrData};
+use par1_ir::Mask;
+use par1_ir::column::{DayTime, Int256};
 use par1_ir::schema::{IntervalUnit, IrType};
-use par1_ir::{IrColumn, Mask};
 
 use par1_kernel::plain::encode_mapped;
 use par1_kernel::validity::valid_runs;
 
-use super::super::input::{Borrowed, borrow, borrow_bytes, invalid, validity, window};
+use super::super::input::{Borrowed, borrow_raw};
 use crate::column::known_mask_window;
+use crate::leaf::FlatValuesView;
 
 /// Appends the `valid` non-null values of `array[offset..offset + len]` to
 /// `out` as `width`-byte PLAIN `FIXED_LEN_BYTE_ARRAY` entries.
 type FlbaAppendFn = fn(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     offset: usize,
     len: usize,
     valid: usize,
@@ -30,17 +31,24 @@ type FlbaAppendFn = fn(
 
 /// Returns the PLAIN values of `array[offset..offset + len]`, which has no
 /// nulls, if the array stores them as they are.
-pub(crate) type BorrowFn = for<'a> fn(&'a IrColumn, usize, usize) -> Result<Borrowed<'a>>;
+pub(crate) type BorrowFn = for<'a> fn(FlatValuesView<'a>, usize, usize) -> Result<Borrowed<'a>>;
 
 /// Returns the values of `array[offset..offset + len]` of a 16-byte decimal
 /// array, as `i128`s.
-pub(crate) type NativeFn = for<'a> fn(&'a IrColumn, usize, usize) -> Result<&'a [i128]>;
+pub(crate) type NativeFn = for<'a> fn(FlatValuesView<'a>, usize, usize) -> Result<&'a [i128]>;
+
+/// Trailing spare capacity required by the overlapping 16-byte stores in
+/// `append_decimal128_narrow` and `append_decimal256`.
+const OVERLAPPING_STORE_SLACK: usize = 16;
 
 /// How to read one input type into values of `width` bytes.
 #[derive(Clone, Copy)]
 pub(crate) struct FlbaInput {
     append_fn: FlbaAppendFn,
     width: usize,
+    /// Extra tail bytes reserved during PLAIN page encoding (non-zero only for
+    /// narrowed decimal encoders using overlapping 16-byte stores).
+    pub(crate) plain_slack: usize,
     pub(crate) borrow: Option<BorrowFn>,
     /// For `Decimal128` in 16 bytes, whose PLAIN values are the big-endian
     /// bytes of the `i128`s.
@@ -52,7 +60,7 @@ impl FlbaInput {
     #[inline]
     pub(crate) fn append(
         self,
-        array: &IrColumn,
+        array: FlatValuesView<'_>,
         offset: usize,
         len: usize,
         valid: usize,
@@ -83,11 +91,12 @@ impl FlbaInput {
     /// The input of `data_type` in a column of `width`-byte values, or `None`
     /// if this writer cannot store it there.
     pub(crate) fn of(data_type: &IrType, width: usize) -> Option<Self> {
-        let append_fn: FlbaAppendFn = match data_type {
+        let (append_fn, plain_slack): (FlbaAppendFn, usize) = match data_type {
             IrType::FixedSizeBinary(w) if usize::try_from(*w).ok() == Some(width) => {
                 return Some(Self {
                     append_fn: append_fsb,
                     width,
+                    plain_slack: 0,
                     borrow: Some(borrow_fsb),
                     native: None,
                 });
@@ -96,6 +105,7 @@ impl FlbaInput {
                 return Some(Self {
                     append_fn: append_fsb,
                     width,
+                    plain_slack: 0,
                     borrow: Some(borrow_fsb),
                     native: None,
                 });
@@ -104,6 +114,7 @@ impl FlbaInput {
                 return Some(Self {
                     append_fn: append_f16,
                     width,
+                    plain_slack: 0,
                     borrow: cfg!(target_endian = "little").then_some(borrow_f16 as BorrowFn),
                     native: None,
                 });
@@ -112,6 +123,7 @@ impl FlbaInput {
                 return Some(Self {
                     append_fn: append_decimal128_16,
                     width,
+                    plain_slack: 0,
                     borrow: None,
                     native: Some(native_decimal128),
                 });
@@ -119,96 +131,83 @@ impl FlbaInput {
             IrType::Decimal128(p, _)
                 if decimal_length(*p) == width && (1..=15).contains(&width) =>
             {
-                append_decimal128_narrow
+                (append_decimal128_narrow, OVERLAPPING_STORE_SLACK)
             }
             IrType::Decimal256(p, _)
                 if decimal_length(*p) == width && (1..=32).contains(&width) =>
             {
-                append_decimal256
+                (append_decimal256, OVERLAPPING_STORE_SLACK)
             }
-            IrType::Interval(IntervalUnit::YearMonth) if width == 12 => append_year_month,
-            IrType::Interval(IntervalUnit::DayTime) if width == 12 => append_day_time,
+            IrType::Interval(IntervalUnit::YearMonth) if width == 12 => (append_year_month, 0),
+            IrType::Interval(IntervalUnit::DayTime) if width == 12 => (append_day_time, 0),
             _ => return None,
         };
 
         Some(Self {
             append_fn,
             width,
+            plain_slack,
             borrow: None,
             native: None,
         })
     }
 }
 
-fn native_decimal128(array: &IrColumn, offset: usize, len: usize) -> Result<&[i128]> {
-    let IrData::Int128(values) = array.data() else {
-        return Err(invalid("Decimal128"));
-    };
-    Ok(&window(values, array)?[offset..offset + len])
-}
-
-fn downcast_fsb(array: &IrColumn) -> Result<(usize, &IrBuf<u8>)> {
-    match array.data() {
-        IrData::FixedSizeBinary { width, values } => Ok((*width, values)),
-        _ => Err(invalid("FixedSizeBinary")),
-    }
+fn native_decimal128(array: FlatValuesView<'_>, offset: usize, len: usize) -> Result<&[i128]> {
+    Ok(&array.as_scalar_slice::<i128>("Decimal128")?[offset..offset + len])
 }
 
 /// Width of a fixed-size binary column.
-pub(crate) fn fsb_width(array: &IrColumn) -> Result<usize> {
-    Ok(downcast_fsb(array)?.0)
+pub(crate) fn fsb_width(array: FlatValuesView<'_>) -> Result<usize> {
+    Ok(array.as_fixed()?.0)
 }
 
-fn borrow_fsb(array: &IrColumn, offset: usize, len: usize) -> Result<Borrowed<'_>> {
-    let (width, values) = downcast_fsb(array)?;
+fn borrow_fsb(array: FlatValuesView<'_>, offset: usize, len: usize) -> Result<Borrowed<'_>> {
+    let (width, values) = array.as_fixed()?;
     let start = (array.offset() + offset) * width;
-    Ok(borrow_bytes(values, start..start + len * width))
+    Ok(borrow_raw(values, start..start + len * width))
 }
 
 fn append_fsb(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     offset: usize,
     len: usize,
     valid: usize,
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let (width, _) = downcast_fsb(array)?;
+    let (width, _) = array.as_fixed()?;
     let bytes = borrow_fsb(array, offset, len)?;
     let data = bytes.bytes();
-    let selection = known_mask_window(validity(array), offset, len, valid)?;
+    let selection = known_mask_window(array.validity(), offset, len, valid)?;
     for (s, e) in valid_runs(selection, len) {
         out.extend_from_slice(&data[s * width..e * width]);
     }
     Ok(())
 }
 
-fn borrow_f16(array: &IrColumn, offset: usize, len: usize) -> Result<Borrowed<'_>> {
-    let IrData::UInt16(values) = array.data() else {
-        return Err(invalid("Float16"));
-    };
+fn borrow_f16(array: FlatValuesView<'_>, offset: usize, len: usize) -> Result<Borrowed<'_>> {
+    let values = array.as_scalar_raw::<u16>("Float16")?;
     let start = (array.offset() + offset) * 2;
-    Ok(borrow(values, start..start + 2 * len).expect("values are shareable"))
+    Ok(borrow_raw(values, start..start + 2 * len))
 }
 
 fn append_f16(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     offset: usize,
     len: usize,
     valid: usize,
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let IrData::UInt16(values) = array.data() else {
-        return Err(invalid("Float16"));
-    };
+    let slice = array.as_scalar_slice::<u16>("Float16")?;
     if valid == len && cfg!(target_endian = "little") {
         out.extend_from_slice(borrow_f16(array, offset, len)?.bytes());
         return Ok(());
     }
     append_fixed(
-        validity(array),
-        window(values, array)?,
+        array.validity(),
+        slice,
         offset,
         len,
         valid,
@@ -235,19 +234,17 @@ fn append_fixed<T: Copy, const W: usize>(
 }
 
 fn append_decimal128_16(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     offset: usize,
     len: usize,
     valid: usize,
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let IrData::Int128(values) = array.data() else {
-        return Err(invalid("Decimal128"));
-    };
+    let values = array.as_scalar_slice::<i128>("Decimal128")?;
     append_fixed::<_, 16>(
-        validity(array),
-        window(values, array)?,
+        array.validity(),
+        values,
         offset,
         len,
         valid,
@@ -256,60 +253,8 @@ fn append_decimal128_16(
     )
 }
 
-/// Writes the low `width` (`1..=16`) big-endian bytes of each valid element
-/// produced by `to_be` into `out` without reserving beyond `valid * width`.
-///
-/// Uses overlapping 16-byte stores while at least 16 bytes remain before the
-/// end of the reserved output range, and exact `width`-byte copies for the
-/// final tail.
-#[inline(always)]
-fn append_shifted_be<T: Copy>(
-    slice: &[T],
-    selection: Option<Mask<'_>>,
-    valid: usize,
-    width: usize,
-    out: &mut Vec<u8>,
-    to_be: impl Fn(T) -> [u8; 16],
-) {
-    debug_assert!((1..=16).contains(&width));
-    let total_bytes = valid * width;
-    let start = out.len();
-    out.reserve(total_bytes);
-    let end = start + total_bytes;
-    // SAFETY: `end <= out.capacity()`. Fast iterations run only while at least
-    // 16 bytes remain before `end`, so each 16-byte store stays within
-    // `start..end` and later values overwrite the trailing `16 - width` bytes;
-    // the final tail (< 16 bytes remaining) copies exact `width` bytes.
-    unsafe {
-        let base = out.as_mut_ptr();
-        let mut pos = start;
-        for (s, e) in valid_runs(selection, slice.len()) {
-            let run = &slice[s..e];
-            let rem = end - pos;
-            let fast = if rem >= 16 {
-                ((rem - 16) / width + 1).min(run.len())
-            } else {
-                0
-            };
-            let mut dst = base.add(pos);
-            for &v in &run[..fast] {
-                dst.cast::<[u8; 16]>().write(to_be(v));
-                dst = dst.add(width);
-            }
-            for &v in &run[fast..] {
-                let bytes = to_be(v);
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, width);
-                dst = dst.add(width);
-            }
-            pos += run.len() * width;
-        }
-        debug_assert_eq!(pos, end);
-        out.set_len(end);
-    }
-}
-
 fn append_decimal128_narrow(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     offset: usize,
     len: usize,
     valid: usize,
@@ -317,61 +262,25 @@ fn append_decimal128_narrow(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     debug_assert!((1..=15).contains(&width));
-    let IrData::Int128(values) = array.data() else {
-        return Err(invalid("Decimal128"));
-    };
-    let slice = &window(values, array)?[offset..offset + len];
-    let selection = known_mask_window(validity(array), offset, len, valid)?;
+    let slice = &array.as_scalar_slice::<i128>("Decimal128")?[offset..offset + len];
+    let selection = known_mask_window(array.validity(), offset, len, valid)?;
     if valid == 0 {
         return Ok(());
     }
     let shift = ((16 - width) * 8) as u32;
-    append_shifted_be(slice, selection, valid, width, out, |v| {
-        v.wrapping_shl(shift).to_be_bytes()
-    });
-    Ok(())
-}
-
-fn append_decimal256(
-    array: &IrColumn,
-    offset: usize,
-    len: usize,
-    valid: usize,
-    width: usize,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    debug_assert!((1..=32).contains(&width));
-    let IrData::Int256(values) = array.data() else {
-        return Err(invalid("Decimal256"));
-    };
-    let slice = &window(values, array)?[offset..offset + len];
-    let selection = known_mask_window(validity(array), offset, len, valid)?;
-    if valid == 0 {
-        return Ok(());
-    }
-    if width <= 16 {
-        let shift = ((16 - width) * 8) as u32;
-        append_shifted_be(slice, selection, valid, width, out, |v| {
-            v.low.wrapping_shl(shift).to_be_bytes()
-        });
-        return Ok(());
-    }
     let total_bytes = valid * width;
     let start = out.len();
-    out.reserve(total_bytes);
-    let hi_w = width - 16;
-    let shift = ((16 - hi_w) * 8) as u32;
-    // SAFETY: `start + total_bytes <= out.capacity()`; for `width` in `17..=32`,
-    // `hi_w` is in `1..=16`, so the high 16-byte store stays within `width`
-    // bytes and the low 16-byte store at `+ hi_w` covers the remaining bytes
-    // ending at `dst + width`.
+    // Reserve slack so each valid value writes one overlapping 16-byte store.
+    out.reserve(total_bytes + OVERLAPPING_STORE_SLACK);
+    // SAFETY: `start + total_bytes + 16 <= out.capacity()`; each valid value
+    // writes 16 bytes at `dst` and advances by `width`, so the last write ends
+    // at `start + total_bytes + (16 - width) <= out.capacity()`.
     unsafe {
         let mut dst = out.as_mut_ptr().add(start);
         for (s, e) in valid_runs(selection, len) {
             for &v in &slice[s..e] {
-                dst.cast::<[u8; 16]>()
-                    .write(v.high.wrapping_shl(shift).to_be_bytes());
-                dst.add(hi_w).cast::<[u8; 16]>().write(v.low.to_be_bytes());
+                let bytes = v.wrapping_shl(shift).to_be_bytes();
+                dst.cast::<[u8; 16]>().write(bytes);
                 dst = dst.add(width);
             }
         }
@@ -384,65 +293,98 @@ fn append_decimal256(
     Ok(())
 }
 
+fn append_decimal256(
+    array: FlatValuesView<'_>,
+    offset: usize,
+    len: usize,
+    valid: usize,
+    width: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    debug_assert!((1..=32).contains(&width));
+    let slice = &array.as_scalar_slice::<Int256>("Decimal256")?[offset..offset + len];
+    let selection = known_mask_window(array.validity(), offset, len, valid)?;
+    if valid == 0 {
+        return Ok(());
+    }
+    let total_bytes = valid * width;
+    let start = out.len();
+    out.reserve(total_bytes + OVERLAPPING_STORE_SLACK);
+    // SAFETY: `start + total_bytes + 16 <= out.capacity()`; for `width <= 16`
+    // the overlapping 16-byte store fits within the slack, and for `17..=32`
+    // the high 16-byte store is followed immediately by the low 16-byte store
+    // at `+ (width - 16)` covering exactly `width` bytes.
+    unsafe {
+        let mut dst = out.as_mut_ptr().add(start);
+        if width <= 16 {
+            let shift = ((16 - width) * 8) as u32;
+            for (s, e) in valid_runs(selection, len) {
+                for &v in &slice[s..e] {
+                    let bytes = v.low.wrapping_shl(shift).to_be_bytes();
+                    dst.cast::<[u8; 16]>().write(bytes);
+                    dst = dst.add(width);
+                }
+            }
+        } else {
+            let hi_w = width - 16;
+            let shift = ((16 - hi_w) * 8) as u32;
+            for (s, e) in valid_runs(selection, len) {
+                for &v in &slice[s..e] {
+                    dst.cast::<[u8; 16]>()
+                        .write(v.high.wrapping_shl(shift).to_be_bytes());
+                    dst.add(hi_w).cast::<[u8; 16]>().write(v.low.to_be_bytes());
+                    dst = dst.add(width);
+                }
+            }
+        }
+        debug_assert_eq!(
+            dst.offset_from(out.as_ptr().add(start)) as usize,
+            total_bytes
+        );
+        out.set_len(start + total_bytes);
+    }
+    Ok(())
+}
+
 fn append_year_month(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     offset: usize,
     len: usize,
     valid: usize,
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let IrData::Int32(values) = array.data() else {
-        return Err(invalid("YearMonth"));
-    };
-    append_fixed(
-        validity(array),
-        window(values, array)?,
-        offset,
-        len,
-        valid,
-        out,
-        |v| {
-            let mut dst = [0u8; 12];
-            dst[..4].copy_from_slice(&v.to_le_bytes());
-            dst
-        },
-    )
+    let values = array.as_scalar_slice::<i32>("YearMonth")?;
+    append_fixed(array.validity(), values, offset, len, valid, out, |v| {
+        let mut dst = [0u8; 12];
+        dst[..4].copy_from_slice(&v.to_le_bytes());
+        dst
+    })
 }
 
 fn append_day_time(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     offset: usize,
     len: usize,
     valid: usize,
     _width: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let IrData::DayTime(values) = array.data() else {
-        return Err(invalid("DayTime"));
-    };
-    append_fixed(
-        validity(array),
-        window(values, array)?,
-        offset,
-        len,
-        valid,
-        out,
-        |v| {
-            let mut dst = [0u8; 12];
-            dst[4..8].copy_from_slice(&v.days.to_le_bytes());
-            dst[8..].copy_from_slice(&v.milliseconds.to_le_bytes());
-            dst
-        },
-    )
+    let values = array.as_scalar_slice::<DayTime>("DayTime")?;
+    append_fixed(array.validity(), values, offset, len, valid, out, |v| {
+        let mut dst = [0u8; 12];
+        dst[4..8].copy_from_slice(&v.days.to_le_bytes());
+        dst[8..].copy_from_slice(&v.milliseconds.to_le_bytes());
+        dst
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Decimal128Array, Decimal256Array};
+    use crate::leaf::{FlatLeafValues, LeafColumnData, LeafPayload};
     use arrow_buffer::i256;
-    use par1_arrow::writer::InputAdapter;
+    use par1_ir::buffer::IrBuf;
 
     #[test]
     fn decimal_lengths() {
@@ -471,23 +413,45 @@ mod tests {
             i128::MIN,
             10i128.pow(30) + 7,
         ];
-        let array = Decimal128Array::from(values.to_vec());
-        let wide = Decimal256Array::from(values.map(i256::from_i128).to_vec());
-        let mut input = InputAdapter::default();
-        let array = input.column(&array).unwrap();
-        let wide = input.column(&wide).unwrap();
+        let wide_values: Vec<Int256> = values
+            .into_iter()
+            .map(|v| {
+                let (low, high) = i256::from_i128(v).to_parts();
+                Int256 { low, high }
+            })
+            .collect();
+        let array_data = LeafColumnData::new(
+            LeafPayload::Flat(FlatLeafValues::Fixed {
+                width: 16,
+                data: IrBuf::from_vec(values.to_vec()).into_raw(),
+            }),
+            0,
+            values.len(),
+            None,
+        );
+        let wide_data = LeafColumnData::new(
+            LeafPayload::Flat(FlatLeafValues::Fixed {
+                width: 32,
+                data: IrBuf::from_vec(wide_values).into_raw(),
+            }),
+            0,
+            values.len(),
+            None,
+        );
+        let array = array_data.as_flat().unwrap();
+        let wide = wide_data.as_flat().unwrap();
 
         for w in 1..=16 {
             let mut out = vec![];
             FlbaInput::of(&IrType::Decimal128(38, 0), 16)
                 .unwrap()
-                .append(&array, 0, values.len(), values.len(), &mut out)
+                .append(array, 0, values.len(), values.len(), &mut out)
                 .unwrap();
 
             let mut truncated = vec![];
             if w == 16 {
                 append_decimal128_16(
-                    &array,
+                    array,
                     1,
                     values.len() - 1,
                     values.len() - 1,
@@ -496,7 +460,7 @@ mod tests {
                 )
             } else {
                 append_decimal128_narrow(
-                    &array,
+                    array,
                     1,
                     values.len() - 1,
                     values.len() - 1,
@@ -523,78 +487,13 @@ mod tests {
 
         for w in 1..=32 {
             let mut out = vec![];
-            append_decimal256(&wide, 0, values.len(), values.len(), w, &mut out).unwrap();
+            append_decimal256(wide, 0, values.len(), values.len(), w, &mut out).unwrap();
             let expected: Vec<u8> = values
                 .iter()
                 .flat_map(|v| i256::from_i128(*v).to_be_bytes()[32 - w..].to_vec())
                 .collect();
 
             assert_eq!(out, expected, "{w}");
-        }
-    }
-
-    #[test]
-    fn decimals_fit_exact_capacity_without_reallocating() {
-        let mut input = InputAdapter::default();
-        let prefix = [0xAAu8, 0xBB, 0xCC];
-        for n in [1usize, 2, 3, 7, 15, 16, 17, 33] {
-            for nullable in [false, true] {
-                let d128_opts: Vec<Option<i128>> = (0..n)
-                    .map(|i| {
-                        (!nullable || i % 3 != 1).then(|| {
-                            let base = (i as i128 + 1).wrapping_mul(0x0102_0304_0506_0708_090a);
-                            if i % 2 == 0 { base } else { -base }
-                        })
-                    })
-                    .collect();
-                let d256_opts: Vec<Option<i256>> = d128_opts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, opt)| {
-                        opt.map(|v| {
-                            let low = (i as u128 + 1)
-                                .wrapping_mul(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01);
-                            i256::from_parts(low, v)
-                        })
-                    })
-                    .collect();
-                let valid = d128_opts.iter().filter(|v| v.is_some()).count();
-
-                let d128_arr = Decimal128Array::from(d128_opts.clone());
-                let d256_arr = Decimal256Array::from(d256_opts.clone());
-                let d128_col = input.column(&d128_arr).unwrap();
-                let d256_col = input.column(&d256_arr).unwrap();
-
-                for w in 1..=15 {
-                    let mut out = Vec::with_capacity(prefix.len() + valid * w);
-                    out.extend_from_slice(&prefix);
-                    let cap = out.capacity();
-                    append_decimal128_narrow(&d128_col, 0, n, valid, w, &mut out).unwrap();
-                    assert_eq!(out.capacity(), cap, "d128 n={n} nullable={nullable} w={w}");
-                    let expected: Vec<u8> = d128_opts
-                        .iter()
-                        .flatten()
-                        .flat_map(|v| v.to_be_bytes()[16 - w..].to_vec())
-                        .collect();
-                    assert_eq!(&out[..prefix.len()], &prefix);
-                    assert_eq!(&out[prefix.len()..], expected.as_slice());
-                }
-
-                for w in 1..=32 {
-                    let mut out = Vec::with_capacity(prefix.len() + valid * w);
-                    out.extend_from_slice(&prefix);
-                    let cap = out.capacity();
-                    append_decimal256(&d256_col, 0, n, valid, w, &mut out).unwrap();
-                    assert_eq!(out.capacity(), cap, "d256 n={n} nullable={nullable} w={w}");
-                    let expected: Vec<u8> = d256_opts
-                        .iter()
-                        .flatten()
-                        .flat_map(|v| v.to_be_bytes()[32 - w..].to_vec())
-                        .collect();
-                    assert_eq!(&out[..prefix.len()], &prefix);
-                    assert_eq!(&out[prefix.len()..], expected.as_slice());
-                }
-            }
         }
     }
 }

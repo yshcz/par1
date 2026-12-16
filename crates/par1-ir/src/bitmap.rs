@@ -505,6 +505,15 @@ impl BitBufferBuilder {
         }
     }
 
+    /// Finishes the bitmap and converts it into a verified [`crate::validity::Validity`],
+    /// returning `None` when every bit is set.
+    #[must_use]
+    pub fn finish_validity(self) -> Option<crate::validity::Validity> {
+        let (bits, len) = self.finish();
+        crate::validity::Validity::new(crate::buffer::RawBuf::from_vec(bits), 0, len)
+            .expect("finished bitmap length matches buffer capacity")
+    }
+
     /// The written bytes, without the length.
     #[must_use]
     pub fn into_vec(self) -> Vec<u8> {

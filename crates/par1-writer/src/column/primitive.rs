@@ -15,25 +15,24 @@ use par1_format::errors::Result;
 use par1_format::schema::{ColumnDescriptor, ColumnPath};
 use par1_format::statistics::{StatValue, Statistics};
 use par1_format::types::{Encoding, PhysicalType, SortOrder};
-use par1_ir::IrColumn;
-use par1_ir::column::{Int256 as IrInt256, IrBuf, IrData, Scalar};
+use par1_ir::buffer::RawBuf;
+use par1_ir::column::{Int256 as IrInt256, Scalar};
 use par1_ir::schema::{IrType, TimeUnit};
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
-use super::dict_input::{
-    Cached, KeyedInput, Remap, downcast_keyed, is_keyed, keyed_state, keyed_values,
-};
+use super::dict_input::{Cached, KeyedInput, Remap, keyed_state, keyed_values};
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::encoding::{PageCut, delta_layout, fallback_encoding};
 #[cfg(target_endian = "little")]
-use super::input::borrow;
-use super::input::{Borrowed, invalid, validity, window};
+use super::input::borrow_raw;
+use super::input::{Borrowed, validity};
 use super::values::{
     AppendFn, Decision, PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows,
     valid_values,
 };
 use crate::column::{known_mask_window, mask_window};
+use crate::leaf::{FlatValuesView, LeafColumnData};
 use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, MinMax, StatsValue, le_order};
 use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
@@ -51,11 +50,11 @@ const MAX_PROBE_LEN: usize = 32;
 /// else the values written to the scratch vector. The `bool` says whether
 /// the range has any nulls.
 pub(crate) type GatherFn<P> =
-    for<'a> fn(&'a IrColumn, usize, usize, bool, &'a mut Vec<P>) -> Result<&'a [P]>;
+    for<'a> fn(FlatValuesView<'a>, usize, usize, bool, &'a mut Vec<P>) -> Result<&'a [P]>;
 
 /// Returns the PLAIN bytes of `array[offset..offset + len]`, which has no
 /// nulls, if the array stores them as they are.
-type BorrowFn = for<'a> fn(&'a IrColumn, usize, usize) -> Result<Option<Borrowed<'a>>>;
+type BorrowFn = for<'a> fn(FlatValuesView<'a>, usize, usize) -> Result<Option<Borrowed<'a>>>;
 
 /// The kernels reading one input type into physical values `P`.
 #[derive(Clone, Copy)]
@@ -385,26 +384,24 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
     fn gather_rows<'a>(
         kernels: Kernels<P>,
         keyed: Option<&mut Keyed<P>>,
-        array: &'a IrColumn,
+        array: &'a LeafColumnData,
         offset: usize,
         len: usize,
         has_nulls: bool,
         scratch: &'a mut Vec<P>,
     ) -> Result<&'a [P]> {
-        match keyed {
-            None => (kernels.gather)(array, offset, len, has_nulls, scratch),
-            Some(keyed) => {
-                let array = downcast_keyed(array)?;
-                keyed.load(array, kernels.gather)?;
-                keyed.gather(array, offset, len, scratch)
+        match (keyed, array.as_keyed()) {
+            (Some(keyed), Some(dict)) => {
+                keyed.load(dict, kernels.gather)?;
+                keyed.gather(dict, offset, len, scratch)
             }
+            _ => (kernels.gather)(array.as_flat()?, offset, len, has_nulls, scratch),
         }
     }
 
     /// A dictionary step of `DictionaryArray` input: maps the keys of the
     /// valid rows `offset..offset + rows` to Parquet keys.
-    fn keyed_step(&mut self, array: &IrColumn, offset: usize, rows: usize) -> Result<()> {
-        let array = downcast_keyed(array)?;
+    fn keyed_step(&mut self, array: KeyedInput<'_>, offset: usize, rows: usize) -> Result<()> {
         let unsigned = self.config.unsigned;
         let is_float = self.config.is_float;
         let keyed = &mut **self.keyed.get_or_insert_with(Box::default);
@@ -522,7 +519,7 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
     /// the longest prefix of the rows that fits the next cut.
     fn delta_step(
         &mut self,
-        array: &IrColumn,
+        array: &LeafColumnData,
         offset: usize,
         rows: usize,
         force: bool,
@@ -588,7 +585,9 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
                     let (array, values) = (s.array.as_ref(), s.len - s.nulls);
 
                     match keyed_state(&mut self.keyed, array) {
-                        None => (self.kernels.append)(array, s.offset, s.len, values, out)?,
+                        None => {
+                            (self.kernels.append)(array.as_flat()?, s.offset, s.len, values, out)?
+                        }
                         keyed => {
                             let (o, l) = (s.offset, s.len);
                             let scratch = &mut self.scratch;
@@ -661,10 +660,10 @@ impl<P: PhysicalValue> PrimitiveEncoder<P> {
 }
 
 impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
-    fn check_array(&mut self, array: &IrColumn) -> Result<()> {
-        let array = match is_keyed(array) {
-            false => array,
-            true => downcast_keyed(array)?.values,
+    fn check_array(&mut self, array: &LeafColumnData) -> Result<()> {
+        let array = match array.as_keyed() {
+            None => array.as_flat()?,
+            Some(dict) => dict.values,
         };
         (self.kernels.append)(array, 0, 0, 0, &mut Vec::new())
     }
@@ -677,7 +676,13 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
         }
     }
 
-    fn step(&mut self, array: &IrColumn, offset: usize, rows: usize, force: bool) -> Result<Step> {
+    fn step(
+        &mut self,
+        array: &LeafColumnData,
+        offset: usize,
+        rows: usize,
+        force: bool,
+    ) -> Result<Step> {
         if self.dict.is_fallback() {
             return match self.fallback {
                 Fallback::Delta { .. } => self.delta_step(array, offset, rows, force),
@@ -705,14 +710,20 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
             return Ok(self.dict.blocked());
         }
 
-        if is_keyed(array) {
-            self.keyed_step(array, offset, rows)?;
+        if let Some(dict) = array.as_keyed() {
+            self.keyed_step(dict, offset, rows)?;
             self.dict.took(rows, values, values * P::WIDTH);
             return Ok(Step::Took { rows, values });
         }
 
         let gather = self.kernels.gather;
-        let physical = gather(array, offset, rows, values < rows, &mut self.scratch)?;
+        let physical = gather(
+            array.as_flat()?,
+            offset,
+            rows,
+            values < rows,
+            &mut self.scratch,
+        )?;
         debug_assert_eq!(physical.len(), values);
         let unsigned = self.config.unsigned;
         let is_float = self.config.is_float;
@@ -826,11 +837,11 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
             return Ok(None);
         };
 
-        if s.nulls > 0 || is_keyed(s.array.as_ref()) {
+        if s.nulls > 0 || s.array.is_keyed() {
             return Ok(None);
         }
 
-        let Some(bytes) = borrow(s.array.as_ref(), s.offset, s.len)? else {
+        let Some(bytes) = borrow(s.array.as_flat()?, s.offset, s.len)? else {
             return Ok(None);
         };
         self.dict.fallback_page_written();
@@ -932,21 +943,27 @@ impl<P: PhysicalValue> ValueEncoder for PrimitiveEncoder<P> {
 }
 
 trait InputPrimitive {
+    const NAME: &'static str;
     type Native: Scalar;
-    fn values(array: &IrColumn) -> Result<&IrBuf<Self::Native>>;
+
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn raw(array: FlatValuesView<'_>) -> Result<&RawBuf> {
+        array.as_scalar_raw::<Self::Native>(Self::NAME)
+    }
+
+    #[inline]
+    fn slice(array: FlatValuesView<'_>) -> Result<&[Self::Native]> {
+        array.as_scalar_slice::<Self::Native>(Self::NAME)
+    }
 }
 
 macro_rules! primitives {
     ($($storage:ident : $native:ty),* $(,)?) => {$(
         struct $storage;
         impl InputPrimitive for $storage {
+            const NAME: &'static str = stringify!($storage);
             type Native = $native;
-            fn values(array: &IrColumn) -> Result<&IrBuf<Self::Native>> {
-                match array.data() {
-                    IrData::$storage(values) => Ok(values),
-                    _ => Err(invalid(stringify!($storage))),
-                }
-            }
         }
     )*};
 }
@@ -959,35 +976,35 @@ primitives!(
 
 #[inline(never)]
 fn append_native_u32(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     values: &[u32],
     offset: usize,
     len: usize,
     valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let selection = known_mask_window(validity(array), offset, len, valid)?;
+    let selection = known_mask_window(array.validity(), offset, len, valid)?;
     plain::encode(&values[offset..offset + len], selection, out);
     Ok(())
 }
 
 #[inline(never)]
 fn append_native_u64(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     values: &[u64],
     offset: usize,
     len: usize,
     valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let selection = known_mask_window(validity(array), offset, len, valid)?;
+    let selection = known_mask_window(array.validity(), offset, len, valid)?;
     plain::encode(&values[offset..offset + len], selection, out);
     Ok(())
 }
 
 /// Appends Arrow values whose native representation is the PLAIN encoding.
 fn append_native_values<S>(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     offset: usize,
     len: usize,
     valid: usize,
@@ -997,7 +1014,10 @@ where
     S: InputPrimitive,
     S::Native: PlainValue,
 {
-    let values = window(S::values(array)?, array)?;
+    let values = S::slice(array)?;
+    if array.is_null_placeholder() || valid == 0 {
+        return Ok(());
+    }
     match size_of::<S::Native>() {
         4 => {
             const { assert!(size_of::<S::Native>() != 4 || align_of::<S::Native>() == 4) };
@@ -1022,7 +1042,7 @@ where
 /// Appends `convert(v)` for the valid Arrow values `v`.
 #[inline(always)]
 fn append_converted_values<S, P>(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     offset: usize,
     len: usize,
     valid: usize,
@@ -1033,11 +1053,12 @@ where
     S: InputPrimitive,
     P: PlainValue,
 {
-    let values = &window(S::values(array)?, array)?[offset..offset + len];
-    let selection = known_mask_window(validity(array), offset, len, valid)?;
-    if valid == 0 {
+    let all = S::slice(array)?;
+    if array.is_null_placeholder() || valid == 0 {
         return Ok(());
     }
+    let values = &all[offset..offset + len];
+    let selection = known_mask_window(array.validity(), offset, len, valid)?;
     const { assert!(size_of::<P::PlainBytes>() == size_of::<P>()) };
     let width = size_of::<P>();
     let total = valid * width;
@@ -1077,7 +1098,7 @@ unsafe fn compact_mask_width(
 
 /// Gathers Arrow values whose bits are already physical values `P`, see [`GatherFn`].
 fn gather_native_as<'a, S, P>(
-    array: &'a IrColumn,
+    array: FlatValuesView<'a>,
     offset: usize,
     len: usize,
     has_nulls: bool,
@@ -1091,12 +1112,16 @@ where
         assert!(size_of::<S::Native>() == size_of::<P>());
         assert!(align_of::<S::Native>() == align_of::<P>());
     }
-    let raw = &window(S::values(array)?, array)?[offset..offset + len];
+    let all = S::slice(array)?;
+    if array.is_null_placeholder() || len == 0 {
+        return Ok(&[]);
+    }
+    let raw = &all[offset..offset + len];
     // SAFETY: `S::Native` and `P` are sealed padding-free `Scalar` types with
     // identical size and alignment and all bit patterns valid.
     let values = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<P>(), raw.len()) };
 
-    match mask_window(validity(array).filter(|_| has_nulls), offset, len)? {
+    match mask_window(array.validity().filter(|_| has_nulls), offset, len)? {
         Some(mask) => {
             scratch.clear();
             let valid = mask.valid_count();
@@ -1126,7 +1151,7 @@ where
 /// Gathers `convert(v)` for the valid Arrow values `v`, see [`GatherFn`].
 #[inline(always)]
 fn gather_converted<'a, S, P>(
-    array: &'a IrColumn,
+    array: FlatValuesView<'a>,
     offset: usize,
     len: usize,
     has_nulls: bool,
@@ -1137,8 +1162,12 @@ where
     S: InputPrimitive,
     P: Copy,
 {
-    let values = &window(S::values(array)?, array)?[offset..offset + len];
-    let mask = mask_window(validity(array).filter(|_| has_nulls), offset, len)?;
+    let all = S::slice(array)?;
+    if array.is_null_placeholder() || len == 0 {
+        return Ok(&[]);
+    }
+    let values = &all[offset..offset + len];
+    let mask = mask_window(array.validity().filter(|_| has_nulls), offset, len)?;
     let valid = mask.map_or(len, |m| m.valid_count());
     scratch.clear();
     scratch.reserve(valid);
@@ -1161,13 +1190,17 @@ where
 
 #[cfg(target_endian = "little")]
 fn borrow_native<S: InputPrimitive>(
-    array: &IrColumn,
+    array: FlatValuesView<'_>,
     offset: usize,
     len: usize,
 ) -> Result<Option<Borrowed<'_>>> {
+    if array.is_null_placeholder() {
+        return Ok(None);
+    }
+    let raw = S::raw(array)?;
     let width = size_of::<S::Native>();
     let start = (array.offset() + offset) * width;
-    Ok(borrow(S::values(array)?, start..start + len * width))
+    Ok(Some(borrow_raw(raw, start..start + len * width)))
 }
 
 /// The kernels of an Arrow type whose values are physical values.
@@ -1188,7 +1221,7 @@ macro_rules! native {
 macro_rules! converted {
     ($t:ty => $p:ty, $conv:expr) => {{
         fn append(
-            array: &IrColumn,
+            array: FlatValuesView<'_>,
             offset: usize,
             len: usize,
             valid: usize,
@@ -1197,7 +1230,7 @@ macro_rules! converted {
             append_converted_values::<$t, $p>(array, offset, len, valid, out, $conv)
         }
         fn gather<'a>(
-            array: &'a IrColumn,
+            array: FlatValuesView<'a>,
             offset: usize,
             len: usize,
             has_nulls: bool,
@@ -1332,13 +1365,15 @@ mod tests {
     /// Steps through `values`, checking the keys, and returns whether the
     /// dictionary ended up hashed.
     fn intern(e: &mut PrimitiveEncoder<i64>, values: &[i64]) -> bool {
-        let array = IrColumn::new(
-            IrData::Int64(IrBuf::from_vec(values.to_vec())),
+        let array = LeafColumnData::new(
+            crate::leaf::LeafPayload::Flat(crate::leaf::FlatLeafValues::Fixed {
+                width: 8,
+                data: par1_ir::buffer::IrBuf::from_vec(values.to_vec()).into_raw(),
+            }),
             0,
             values.len(),
             None,
-        )
-        .unwrap();
+        );
         let mut offset = 0;
         while offset < values.len() {
             match e

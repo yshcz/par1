@@ -11,18 +11,19 @@ use par1_format::errors::Result;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
 use par1_format::types::{ConvertedType, Encoding, LogicalType};
-use par1_ir::{IrColumn, Mask};
+use par1_ir::Mask;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::dict_input::Cached;
 use super::dictionary::{AbandonPolicy, Dictionary};
-use super::input::{dictionary_values, validity};
+use super::input::validity;
 use super::values::{Decision, PageStats, Step, ValueEncoder, ValuesPage};
+use crate::leaf::LeafColumnData;
 use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
 use delta::{DeltaSource, Fallback};
-use input::{Gather, LEN_PREFIX, Limits, plan, with_source};
+use input::{Gather, LEN_PREFIX, Limits, plan, with_flat_source, with_source};
 use par1_kernel::dict::ByteDictionary;
 use par1_kernel::plain::bytes::PLAIN_SLACK;
 use par1_kernel::stats::{Extremes, prefix_key};
@@ -353,16 +354,19 @@ impl ByteArrayEncoder {
 
 impl ValueEncoder for ByteArrayEncoder {
     /// The entries of a dictionary are checked once while the input shares it.
-    fn check_array(&mut self, array: &IrColumn) -> Result<()> {
-        let Some(entries) = dictionary_values(array) else {
-            return with_source!(array, src => src.validate(array.len(), validity(array)));
+    fn check_array(&mut self, array: &LeafColumnData) -> Result<()> {
+        let Some(keyed) = array.as_keyed() else {
+            let flat = array.as_flat()?;
+            return with_flat_source!(flat, src => src.validate(flat.len(), flat.validity()));
         };
+        let entries = keyed.values;
 
         if self.checked_entries.is_of(entries) {
             return Ok(());
         }
 
-        let result = with_source!(entries, src => src.validate(entries.len(), validity(entries)));
+        let result =
+            with_flat_source!(entries, src => src.validate(entries.len(), entries.validity()));
 
         if result.is_err() {
             self.checked_entries.clear();
@@ -375,7 +379,13 @@ impl ValueEncoder for ByteArrayEncoder {
         self.dict.page_rows()
     }
 
-    fn step(&mut self, array: &IrColumn, offset: usize, rows: usize, force: bool) -> Result<Step> {
+    fn step(
+        &mut self,
+        array: &LeafColumnData,
+        offset: usize,
+        rows: usize,
+        force: bool,
+    ) -> Result<Step> {
         let nulls = validity(array);
         with_source!(array, src => self.step_with(src, nulls, offset, rows, force))
     }
@@ -772,7 +782,8 @@ mod tests {
             )]));
             let batch =
                 RecordBatch::try_new(Arc::clone(&arrow_schema), vec![Arc::new(view)]).unwrap();
-            let native = crate::test_input::batch(&batch);
+            let native_schema = crate::test_input::schema(&arrow_schema);
+            let native_leaves = crate::test_input::batch_leaves(&batch);
             for dictionary in [false, true] {
                 let props = WriteOptions::new()
                     .with_dictionary(dictionary)
@@ -780,11 +791,13 @@ mod tests {
                 let mut file = Vec::new();
                 let mut writer = crate::ParquetWriter::try_new_with(
                     &mut file,
-                    Arc::clone(native.schema_arc()),
+                    Arc::clone(&native_schema),
                     props,
                 )
                 .unwrap();
-                writer.write(&native).unwrap();
+                writer
+                    .write_leaves(batch.num_rows(), &native_leaves)
+                    .unwrap();
                 writer.finish().unwrap();
                 let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file)).unwrap();
                 let stats = builder
@@ -915,7 +928,9 @@ mod tests {
                 props,
             )
             .unwrap();
-            writer.write(&crate::test_input::batch(&batch)).unwrap();
+            writer
+                .write_leaves(batch.num_rows(), &crate::test_input::batch_leaves(&batch))
+                .unwrap();
             writer.finish().unwrap();
 
             let options =
@@ -1028,12 +1043,28 @@ mod tests {
             .map(|i| (i % 3 != 0).then(|| format!("v{i:02}-{}", "x".repeat(i % 13))))
             .collect();
 
-        let array = StringArray::from(values);
-        let array = Arc::new(
-            par1_arrow::writer::InputAdapter::default()
-                .column(&array)
-                .unwrap(),
-        );
+        let mut offsets = vec![0i32];
+        let mut bytes = Vec::new();
+        let mut bits = par1_ir::bitmap::BitBufferBuilder::new(values.len());
+        for value in &values {
+            match value {
+                Some(s) => {
+                    bits.append(true);
+                    bytes.extend_from_slice(s.as_bytes());
+                }
+                None => bits.append(false),
+            }
+            offsets.push(bytes.len() as i32);
+        }
+        let array = Arc::new(crate::leaf::LeafColumnData::new(
+            crate::leaf::LeafPayload::Flat(crate::leaf::FlatLeafValues::Bytes32 {
+                offsets: par1_ir::buffer::IrBuf::from_vec(offsets),
+                values: par1_ir::buffer::RawBuf::from_vec(bytes),
+            }),
+            0,
+            values.len(),
+            bits.finish_validity(),
+        ));
 
         for encoding in [
             Encoding::PLAIN,

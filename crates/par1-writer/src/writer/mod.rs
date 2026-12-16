@@ -140,7 +140,7 @@ impl EncoderState {
 
     pub(super) fn validate_batch(&self, batch: &IrBatch) -> Result<Vec<IrLeaf>> {
         batch.validate_layout()?;
-        self.check_schema(batch.schema())?;
+        self.check_schema(batch.schema_arc())?;
         batch.columns().iter().try_for_each(verify_null_counts)?;
         compute_leaves(&self.schema, batch)
     }
@@ -256,7 +256,10 @@ impl EncoderState {
         }
     }
 
-    fn check_schema(&self, schema: &IrSchema) -> Result<()> {
+    fn check_schema(&self, schema: &Arc<IrSchema>) -> Result<()> {
+        if Arc::ptr_eq(&self.schema, schema) {
+            return Ok(());
+        }
         if schema.len() != self.schema.len() {
             return Err(ParquetError::invalid_input_fmt(format_args!(
                 "Incompatible schema: writer has {} top-level fields but batch has {} columns",

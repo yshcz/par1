@@ -1,40 +1,48 @@
-//! Plan nested writes top-down, retaining physical leaf windows.
+//! Top-down streaming nested leaf planner over [`ColumnInput`].
+//!
+//! Parent struct validity bitmaps and shifted list offsets are inspected
+//! strictly through [`ColumnInput::bytes`] without pinning. Only unshifted
+//! (`first == 0`) parent list offset slices (retained in [`Layer::List`]) and
+//! terminal leaf payload buffers are passed to [`ColumnInput::pin`].
 
 #[cfg(test)]
 mod differential;
 #[cfg(test)]
 mod tests;
 
-use super::{IrLeaf, encoded_nullable, invalid, normalize, null_in_required};
+use std::sync::Arc;
+
 use par1_format::errors::Result;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::column::{IrBuf, IrData as C, Offsets, Scalar};
+use par1_ir::buffer::{IrBuf, RawBuf};
+use par1_ir::column::{Offsets, Scalar};
 use par1_ir::levels::{Layer, Levels, MAX_LEVEL};
 use par1_ir::schema::{IrField, IrType as D};
-use par1_ir::{IrColumn, IrNulls, Mask, Offset};
+use par1_ir::{Mask, Offset, Validity};
 use par1_kernel::bitpack::low_bits;
-use std::sync::Arc;
 
-/// Entries at this node, in wire order. `REACHED` entries consume one set
-/// bit (or one physical slot if there is no mask); other entries ended at
-/// an ancestor. The repetition stream and physical row mapping are shared
-/// by all leaves that pass through the same lists.
+use super::{
+    ShredError, WriteLeaf, check_flat, encoded_nullable, normalize_window, push_deferred_errors,
+    required_null_message, typed_slice,
+};
+use crate::column::input::invalid;
+use crate::input::{ColumnInput, InputKind};
+
+/// Entries at this node in wire order; `REACHED` consumes the next physical slot.
 const REACHED: u8 = u8::MAX;
 
 #[derive(Clone)]
 struct Frontier {
     def: Option<Arc<Vec<u8>>>,
     rep: Option<Arc<Vec<u8>>>,
-    reach: Option<Arc<IrNulls>>,
-    /// Each entry, including one stopped above, is at its own physical slot.
+    reach: Option<Arc<Validity>>,
     aligned: bool,
     level: u8,
     rep_level: u8,
     rows: usize,
     start: usize,
     end: usize,
-    /// Each layer maps coordinates relative to its input and output window.
     layers: Vec<Layer>,
 }
 
@@ -58,9 +66,8 @@ impl Frontier {
         self.end - self.start
     }
 
-    /// Entries in the level streams: one per row until a list repeats them.
     fn entries(&self) -> usize {
-        self.rep.as_ref().map_or(self.rows, |rep| rep.len())
+        self.rep.as_deref().map_or(self.rows, Vec::len)
     }
 
     fn deeper(&self, by: u8) -> Result<u8> {
@@ -71,22 +78,32 @@ impl Frontier {
     }
 
     fn reach(&self) -> Option<Mask<'_>> {
-        self.reach.as_deref().map(IrNulls::mask)
+        self.reach.as_deref().map(Validity::mask)
     }
 
-    fn validity<'a>(&self, column: &'a IrColumn) -> Result<Option<Mask<'a>>> {
-        if self.end > column.len() {
+    fn window_validity<'a>(
+        &self,
+        col_len: usize,
+        raw: Option<Mask<'a>>,
+    ) -> Result<Option<Mask<'a>>> {
+        if self.end > col_len {
             return Err(invalid("child window covering all reached slots"));
         }
-        Ok(column
-            .nulls()
-            .map(|n| n.mask().window(self.start, self.len()))
+        Ok(raw
+            .map(|m| m.window(self.start, self.len()))
             .transpose()?
             .filter(|m| m.null_count() != 0))
     }
 
-    fn apply_struct(&mut self, column: &IrColumn, field: &IrField, nullable: bool) -> Result<()> {
-        let validity = self.validity(column)?;
+    fn apply_struct_non_generic(
+        &mut self,
+        col_offset: usize,
+        col_len: usize,
+        raw_validity: Option<Mask<'_>>,
+        field: &IrField,
+        nullable: bool,
+    ) -> std::result::Result<(), ShredError> {
+        let validity = self.window_validity(col_len, raw_validity)?;
         if let Some(validity) = validity {
             if nullable {
                 let (combined, lost) = intersect(self.reach(), validity)?;
@@ -95,26 +112,23 @@ impl Frontier {
                     self.reach = combined.map(Arc::new);
                 }
             } else if bitmap_loss(self.reach(), validity) != 0 {
-                return Err(null_in_required(field));
+                return Err(ShredError::RequiredNull(required_null_message(field)));
             }
         }
         self.level = self.deeper(u8::from(nullable))?;
-        let offset = column.offset();
         self.start = self
             .start
-            .checked_add(offset)
+            .checked_add(col_offset)
             .ok_or_else(|| invalid("struct child start"))?;
         self.end = self
             .end
-            .checked_add(offset)
+            .checked_add(col_offset)
             .ok_or_else(|| invalid("struct child end"))?;
         Ok(())
     }
 
-    /// Updates reached entries only. The `slot` coordinate is relative to
-    /// the physical window, not the number of entries in the level stream.
     fn fill_reached(&mut self, levels: [u8; 2], valid: Mask<'_>) {
-        let reach = self.reach.as_deref().map(IrNulls::mask);
+        let reach = self.reach.as_deref().map(Validity::mask);
         let Some(def) = &mut self.def else {
             debug_assert!(self.aligned && reach.is_none());
             self.def = Some(Arc::new(spread_bits(valid, levels)));
@@ -136,51 +150,64 @@ impl Frontier {
         }
     }
 
-    fn list<O: Offset + Scalar>(
+    fn list<C: ColumnInput, O: Offset + Scalar>(
         &self,
-        column: &IrColumn,
+        input: C,
         field: &IrField,
-        child: &IrColumn,
-        offsets: &IrBuf<O>,
+        child_len: usize,
+        offsets_buf: C::Buf,
+        ctx: &mut C::Ctx,
         wrap: impl FnOnce(IrBuf<O>) -> Offsets,
-    ) -> Result<Self> {
-        let start = column.offset() + self.start;
-        let end = column.offset() + self.end;
-        let offsets_window = offsets
-            .as_slice()
-            .get(start..=end)
+    ) -> std::result::Result<Self, ShredError> {
+        let start = input
+            .offset()
+            .checked_add(self.start)
             .ok_or_else(|| invalid("list offset window"))?;
+        let count = self
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| invalid("list offset window"))?;
+        let end = start
+            .checked_add(self.len())
+            .ok_or_else(|| invalid("list offset window"))?;
+        let borrowed_offsets = input.bytes(offsets_buf);
+        let offsets_window = typed_slice::<O>(borrowed_offsets, start, count)?;
         let first = offsets_window[0];
         let last = offsets_window[self.len()];
-        if first < O::ZERO
-            || O::from_usize(last.as_usize()) != Some(last)
-            || last.as_usize() > child.len()
+        let Some(first_usize) = first.try_as_usize() else {
+            return Err(invalid("nonnegative monotone list offsets within child storage").into());
+        };
+        let Some(last_usize) = last.try_as_usize() else {
+            return Err(invalid("nonnegative monotone list offsets within child storage").into());
+        };
+        if last_usize > child_len
             || !offsets_window
                 .windows(2)
                 .fold(true, |ok, w| ok & (w[0] <= w[1]))
         {
-            return Err(invalid(
-                "nonnegative monotone list offsets within child storage",
-            ));
+            return Err(invalid("nonnegative monotone list offsets within child storage").into());
         }
         let layer = if first == O::ZERO {
-            offsets
-                .as_byte_buf()
+            // Retain the unshifted slice directly without copying, verifying
+            // that `pin` exposes the exact backing bytes validated above.
+            let pinned = input.pin(offsets_buf, ctx)?;
+            if !std::ptr::eq(pinned.as_bytes(), borrowed_offsets) {
+                return Err(invalid("consistent list offset buffer between bytes and pin").into());
+            }
+            pinned
                 .try_slice(start * O::BYTES..(end + 1) * O::BYTES)?
-                .try_cast()?
+                .try_into_typed()?
         } else {
-            // Only rebase the mapped span; including earlier offsets here
-            // makes repeatedly writing slices scan an ever-growing prefix.
-            let first = first.as_usize();
             IrBuf::from_vec(
                 offsets_window
                     .iter()
-                    .map(|o| O::usize_as(o.as_usize() - first))
+                    .map(|o| O::usize_as(o.as_usize() - first_usize))
                     .collect(),
             )
         };
         self.expand(
-            column,
+            input.len(),
+            input.validity(),
             field,
             |i| offsets_window[i].as_usize(),
             Layer::List(Arc::new(wrap(layer))),
@@ -189,42 +216,53 @@ impl Frontier {
 
     fn fixed_list(
         &self,
-        column: &IrColumn,
+        col_offset: usize,
+        col_len: usize,
+        raw_validity: Option<Mask<'_>>,
         field: &IrField,
-        child: &IrColumn,
+        child_len: usize,
         size: usize,
-    ) -> Result<Self> {
-        let start = column.offset() + self.start;
-        let end = column.offset() + self.end;
-        if end.checked_mul(size).is_none_or(|end| end > child.len()) {
-            return Err(invalid("fixed-size list child within its storage"));
+    ) -> std::result::Result<Self, ShredError> {
+        let start = col_offset
+            .checked_add(self.start)
+            .ok_or_else(|| invalid("fixed-size list start"))?;
+        let end = col_offset
+            .checked_add(self.end)
+            .ok_or_else(|| invalid("fixed-size list end"))?;
+        if end.checked_mul(size).is_none_or(|end| end > child_len) {
+            return Err(invalid("fixed-size list child within its storage").into());
         }
-        self.expand(column, field, |i| (start + i) * size, Layer::Fixed(size))
+        self.expand(
+            col_len,
+            raw_validity,
+            field,
+            |i| (start + i) * size,
+            Layer::Fixed(size),
+        )
     }
 
-    /// Two streaming passes over parent entries: size the streams, then
-    /// fill them with one boundary store per list, not per child value.
     fn expand(
         &self,
-        column: &IrColumn,
+        col_len: usize,
+        raw_validity: Option<Mask<'_>>,
         field: &IrField,
         at: impl Fn(usize) -> usize,
         layer: Layer,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, ShredError> {
         let nullable = field.is_nullable();
         let level = self.deeper(1 + u8::from(nullable))?;
-        let rep_level = self.rep_level + 1; // bounded by level
-        let valid = self.validity(column)?;
+        let rep_level = self.rep_level + 1;
+        let valid = self.window_validity(col_len, raw_validity)?;
         let reach = self.reach();
         if !nullable
             && let Some(valid) = valid
             && bitmap_loss(reach, valid) != 0
         {
-            return Err(null_in_required(field));
+            return Err(ShredError::RequiredNull(required_null_message(field)));
         }
         let (start, end) = (at(0), at(self.len()));
-        let mut out_len = 0usize;
-        let mut reached = 0usize;
+        let mut out_len = 0_usize;
+        let mut reached = 0_usize;
         let mut count = |size: usize| {
             out_len = out_len.saturating_add(size.max(1));
             reached += size;
@@ -310,16 +348,21 @@ impl Frontier {
         } else {
             let mut bits = BitBufferBuilder::try_with_capacity(end - start)?;
             for i in 0..self.len() {
-                let reached =
+                let is_reached =
                     reach.is_none_or(|m| m.is_valid(i)) && valid.is_none_or(|m| m.is_valid(i));
-                bits.append_n(at(i + 1) - at(i), reached);
+                bits.append_n(at(i + 1) - at(i), is_reached);
             }
-            Some(Arc::new(IrNulls::new(
-                IrBuf::from_vec(bits.into_vec()),
-                0,
-                end - start,
-                Some(end - start - reached),
-            )?))
+            let nulls = (end - start) - reached;
+            // SAFETY: `reached` counted the exact number of `true` bits appended above.
+            let v = unsafe {
+                Validity::new_with_trusted_null_count(
+                    RawBuf::from_vec(bits.into_vec()),
+                    0,
+                    end - start,
+                    nulls,
+                )?
+            };
+            v.map(Arc::new)
         };
         let mut layers = self.layers.clone();
         layers.push(layer);
@@ -358,75 +401,75 @@ impl Frontier {
         }
     }
 
-    fn leaf(mut self, column: &IrColumn, actual: &D, expected: &IrField) -> Result<IrLeaf> {
+    fn finalize_levels(
+        mut self,
+        expected: &IrField,
+        valid: Option<Mask<'_>>,
+        slot_count: usize,
+    ) -> std::result::Result<Option<Arc<Levels>>, ShredError> {
         let nullable = expected.is_nullable() || encoded_nullable(expected.data_type());
         let max_def = self.deeper(u8::from(nullable))?;
-        let retained = column.clone().slice(self.start, self.len())?;
-        let retained = if let Some(reach) = &self.reach {
-            let effective = match retained
-                .nulls()
-                .map(IrNulls::mask)
-                .filter(|m| m.null_count() != 0)
-            {
-                Some(valid) => intersect(Some(reach.mask()), valid)?.0,
-                None => Some((**reach).clone()),
-            };
-            let (data, offset, len, _) = retained.into_parts();
-            IrColumn::new(data, offset, len, effective)?
-        } else {
-            retained
-        };
-        let column = normalize(retained)?;
-        // Normalization also removes null dictionary values and null runs.
-        // The effective mask is a subset of reach, even after normalization.
-        let valid = column.nulls().map(IrNulls::mask);
         let reached = self.reach().map_or(self.len(), |m| m.valid_count());
         let present = valid.map_or(self.len(), |m| m.valid_count());
         if !nullable && present != reached {
-            return Err(null_in_required(expected));
+            return Err(ShredError::RequiredNull(required_null_message(expected)));
         }
-        let levels = if self.rep.is_none() && max_def <= 1 {
-            None
-        } else {
-            let level = self.level;
-            if present == reached {
-                if let Some(def) = &mut self.def {
-                    for d in Arc::make_mut(def) {
-                        *d = if *d == REACHED { max_def } else { *d };
-                    }
-                } else {
-                    self.def = Some(Arc::new(vec![max_def; self.entries()]));
+        if self.rep.is_none() && max_def <= 1 {
+            return Ok(None);
+        }
+        let level = self.level;
+        if present == reached {
+            if let Some(def) = &mut self.def {
+                for d in Arc::make_mut(def) {
+                    *d = if *d == REACHED { max_def } else { *d };
                 }
             } else {
-                self.fill_reached([level, max_def], valid.expect("nulls in reached slots"));
+                self.def = Some(Arc::new(vec![max_def; self.entries()]));
             }
-            // SAFETY: the planner checked level bounds (`<= MAX_LEVEL`),
-            // emitted one `rep == 0` entry per root row with `def.len() == rep.len()`,
-            // validated non-negative monotone list layers over their window,
-            // and rebased every list layer so mapping row `0` yields `base == 0`.
-            let levels = unsafe {
-                Levels::new_unchecked(
-                    Arc::unwrap_or_clone(self.def.expect("filled definition levels")),
-                    self.rep,
-                    max_def,
-                    self.rep_level,
-                    self.rows,
-                    self.layers,
-                    0,
-                )
-            };
-            debug_assert_spaced(&levels, valid, column.len());
-            Some(Arc::new(levels))
+        } else {
+            self.fill_reached([level, max_def], valid.expect("nulls in reached slots"));
+        }
+        // SAFETY: level bounds (`<= MAX_LEVEL`), one `rep == 0` entry per root
+        // row with `def.len() == rep.len()`, non-negative monotone list layers,
+        // and `base == 0` rebasing were all enforced by `Frontier`.
+        let levels = unsafe {
+            Levels::new_unchecked(
+                Arc::unwrap_or_clone(self.def.expect("filled definition levels")),
+                self.rep,
+                max_def,
+                self.rep_level,
+                self.rows,
+                self.layers,
+                0,
+            )
         };
-        Ok(IrLeaf {
-            array: Arc::new(column),
-            data_type: actual.clone(),
-            levels,
-        })
+        debug_assert_spaced(&levels, valid, slot_count);
+        Ok(Some(Arc::new(levels)))
+    }
+
+    fn leaf<C: ColumnInput>(
+        self,
+        input: C,
+        expected: &IrField,
+        ctx: &mut C::Ctx,
+    ) -> std::result::Result<WriteLeaf, ShredError> {
+        let leaf_type = input.leaf_type()?;
+        check_flat(&leaf_type)?;
+        let raw_val = self.window_validity(input.len(), input.validity())?;
+        let override_validity = if let Some(reach) = &self.reach {
+            match raw_val {
+                Some(valid) => intersect(Some(reach.mask()), valid)?.0,
+                None => Some((**reach).clone()),
+            }
+        } else {
+            None
+        };
+        let data = normalize_window(input, self.start, self.len(), override_validity, ctx)?;
+        let levels = self.finalize_levels(expected, data.validity(), data.len())?;
+        Ok(WriteLeaf::new(data, leaf_type, levels))
     }
 }
 
-/// Each bit of the index as a byte of 0 or 1 (least significant first).
 static SPREAD: [u64; 256] = {
     let mut table = [0; 256];
     let mut i = 0;
@@ -442,10 +485,8 @@ static SPREAD: [u64; 256] = {
 };
 
 const ONE_PER_BYTE: u64 = 0x0101_0101_0101_0101;
-
 const _: () = assert!(REACHED == u8::MAX);
 
-/// A byte of all ones for each `REACHED` lane, without cross-byte carries.
 #[inline]
 fn reached_bytes(levels: u64) -> u64 {
     const LOW: u64 = ONE_PER_BYTE * 0x7f;
@@ -454,15 +495,12 @@ fn reached_bytes(levels: u64) -> u64 {
     (high >> 7) * 0xff
 }
 
-/// Byte lanes start at `levels[0]`; add the difference at each set bit.
-/// The result stays within each byte even when the reached marker is used.
 #[inline]
 fn spread(byte: u8, base: u64, delta: u64) -> u64 {
     base + SPREAD[usize::from(byte)] * delta
 }
 
 fn spread_bits(bits: Mask<'_>, levels: [u8; 2]) -> Vec<u8> {
-    debug_assert!(levels[0] <= levels[1]);
     let base = u64::from(levels[0]) * ONE_PER_BYTE;
     let delta = u64::from(levels[1] - levels[0]);
     let chunks = BitChunks::new(bits.bytes(), bits.offset(), bits.len());
@@ -480,8 +518,6 @@ fn spread_bits(bits: Mask<'_>, levels: [u8; 2]) -> Vec<u8> {
 }
 
 fn fill_aligned(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
-    debug_assert!(levels[0] <= levels[1]);
-    debug_assert_eq!(def.len(), bits.len());
     let base = u64::from(levels[0]) * ONE_PER_BYTE;
     let delta = u64::from(levels[1] - levels[0]);
     let chunks = BitChunks::new(bits.bytes(), bits.offset(), bits.len());
@@ -509,9 +545,7 @@ fn fill_aligned(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
     }
 }
 
-/// Like `fill_aligned`, but stopped entries do not consume a physical bit.
 fn fill_dense_reached(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
-    debug_assert!(levels[0] <= levels[1]);
     let next8 = |index| {
         let at = |i| bits.bytes().get(i).copied().unwrap_or(0);
         let bit = bits.offset() + index;
@@ -551,8 +585,7 @@ fn fill_dense_reached(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
     debug_assert_eq!(index, bits.len());
 }
 
-/// The loss of reached bits and, when necessary, their AND with validity.
-fn intersect(reach: Option<Mask<'_>>, valid: Mask<'_>) -> Result<(Option<IrNulls>, usize)> {
+fn intersect(reach: Option<Mask<'_>>, valid: Mask<'_>) -> Result<(Option<Validity>, usize)> {
     let len = valid.len();
     let mut bits = BitBufferBuilder::try_with_capacity(len)?;
     let mut count = 0;
@@ -572,9 +605,15 @@ fn intersect(reach: Option<Mask<'_>>, valid: Mask<'_>) -> Result<(Option<IrNulls
         bits.append_word(kept, width);
     }
     let lost = reach.map_or(len, |m| m.valid_count()) - count;
-    let mask = (count != len)
-        .then(|| IrNulls::new(IrBuf::from_vec(bits.into_vec()), 0, len, Some(len - count)))
-        .transpose()?;
+    // SAFETY: `count` counted the exact number of set bits written to `bits`.
+    let mask = unsafe {
+        Validity::new_with_trusted_null_count(
+            RawBuf::from_vec(bits.into_vec()),
+            0,
+            len,
+            len - count,
+        )?
+    };
     Ok((mask, lost))
 }
 
@@ -590,10 +629,6 @@ fn bitmap_loss(reach: Option<Mask<'_>>, valid: Mask<'_>) -> usize {
         .sum()
 }
 
-// Checked during construction: a reached definition entry corresponds to
-// one physical slot in its row interval, and reaches max_def iff that slot
-// is written. The independent debug check catches misplaced nulls even when
-// the aggregate value count happens to match.
 fn debug_assert_spaced(levels: &Levels, mask: Option<Mask<'_>>, slots: usize) {
     if cfg!(debug_assertions) {
         debug_assert_eq!(levels.slot(levels.rows()), slots);
@@ -618,77 +653,170 @@ fn debug_assert_spaced(levels: &Levels, mask: Option<Mask<'_>>, slots: usize) {
     }
 }
 
-pub(super) fn visit_root(
-    column: &IrColumn,
+pub(super) fn visit_root<C: ColumnInput>(
+    input: C,
     expected: &IrField,
-    actual: &IrField,
     rows: usize,
-    leaves: &mut Vec<IrLeaf>,
+    defer_null_errors: bool,
+    ctx: &mut C::Ctx,
+    leaves: &mut Vec<WriteLeaf>,
 ) -> Result<()> {
     visit(
-        column,
+        input,
         expected,
-        actual,
         false,
+        defer_null_errors,
         Frontier::root(rows),
+        ctx,
         leaves,
     )
 }
 
-fn visit(
-    column: &IrColumn,
+fn visit<C: ColumnInput>(
+    input: C,
     expected: &IrField,
-    actual: &IrField,
     entries: bool,
+    defer_null_errors: bool,
     mut frontier: Frontier,
-    leaves: &mut Vec<IrLeaf>,
+    ctx: &mut C::Ctx,
+    leaves: &mut Vec<WriteLeaf>,
 ) -> Result<()> {
-    match (expected.data_type(), actual.data_type(), column.data()) {
-        (D::Struct(e), D::Struct(a), C::Struct(children)) => {
-            frontier.apply_struct(column, expected, !entries && expected.is_nullable())?;
-            // The last child takes the frontier, so a sole or final leaf can
-            // rewrite its definition levels in place instead of copying them.
-            let mut fields = e.iter().zip(a).zip(children);
-            let last = fields.next_back();
-            for ((e, a), child) in fields {
-                visit(child, e, a, false, frontier.clone(), leaves)?;
+    let rows = frontier.rows;
+    macro_rules! or_defer {
+        ($expr:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(ShredError::RequiredNull(msg)) if defer_null_errors => {
+                    push_deferred_errors(expected, rows, &msg, leaves);
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into_parquet()),
             }
-            if let Some(((e, a), child)) = last {
-                visit(child, e, a, false, frontier, leaves)?;
-            }
-        }
-        (
-            e,
-            a,
-            C::List {
-                offsets,
-                sizes: None,
-                child,
-            },
-        ) => {
-            let (e_child, a_child, entries) = match (e, a) {
-                (D::Map(e, _), D::Map(a, _)) => (e.as_ref(), a.as_ref(), true),
-                _ => (
-                    e.list_element().ok_or_else(|| invalid("list element"))?,
-                    a.list_element().ok_or_else(|| invalid("list element"))?,
+        };
+    }
+    match (expected.data_type(), input.kind()?) {
+        (D::Struct(fields), InputKind::Struct { child_count }) if fields.len() == child_count => {
+            or_defer!(frontier.apply_struct_non_generic(
+                input.offset(),
+                input.len(),
+                input.validity(),
+                expected,
+                !entries && expected.is_nullable(),
+            ));
+            if let Some((last_field, init_fields)) = fields.split_last() {
+                for (i, field) in init_fields.iter().enumerate() {
+                    visit(
+                        input.child(i),
+                        field,
+                        false,
+                        defer_null_errors,
+                        frontier.clone(),
+                        ctx,
+                        leaves,
+                    )?;
+                }
+                visit(
+                    input.child(init_fields.len()),
+                    last_field,
                     false,
-                ),
-            };
-            let child_frontier = match offsets {
-                Offsets::I32(offsets) => {
-                    frontier.list(column, expected, child, offsets, Offsets::I32)?
-                }
-                Offsets::I64(offsets) => {
-                    frontier.list(column, expected, child, offsets, Offsets::I64)?
-                }
-            };
-            visit(child, e_child, a_child, entries, child_frontier, leaves)?;
+                    defer_null_errors,
+                    frontier,
+                    ctx,
+                    leaves,
+                )?;
+            }
         }
-        (D::FixedSizeList(e, _), D::FixedSizeList(a, _), C::FixedSizeList { size, child }) => {
-            let child_frontier = frontier.fixed_list(column, expected, child, *size)?;
-            visit(child, e, a, false, child_frontier, leaves)?;
+        (D::List(e_child), InputKind::List32 { offsets, child }) => {
+            let child_frontier = or_defer!(frontier.list::<C, i32>(
+                input,
+                expected,
+                child.len(),
+                offsets,
+                ctx,
+                Offsets::I32,
+            ));
+            visit(
+                child,
+                e_child,
+                false,
+                defer_null_errors,
+                child_frontier,
+                ctx,
+                leaves,
+            )?;
         }
-        (_, ty, _) => leaves.push(frontier.leaf(column, ty, expected)?),
+        (D::Map(e_child, _), InputKind::List32 { offsets, child }) => {
+            let child_frontier = or_defer!(frontier.list::<C, i32>(
+                input,
+                expected,
+                child.len(),
+                offsets,
+                ctx,
+                Offsets::I32,
+            ));
+            visit(
+                child,
+                e_child,
+                true,
+                defer_null_errors,
+                child_frontier,
+                ctx,
+                leaves,
+            )?;
+        }
+        (D::LargeList(e_child), InputKind::List64 { offsets, child }) => {
+            let child_frontier = or_defer!(frontier.list::<C, i64>(
+                input,
+                expected,
+                child.len(),
+                offsets,
+                ctx,
+                Offsets::I64,
+            ));
+            visit(
+                child,
+                e_child,
+                false,
+                defer_null_errors,
+                child_frontier,
+                ctx,
+                leaves,
+            )?;
+        }
+        (D::FixedSizeList(e_child, expected_size), InputKind::FixedList { size, child })
+            if usize::try_from(*expected_size).ok() == Some(size as usize) =>
+        {
+            let child_frontier = or_defer!(frontier.fixed_list(
+                input.offset(),
+                input.len(),
+                input.validity(),
+                expected,
+                child.len(),
+                size as usize,
+            ));
+            visit(
+                child,
+                e_child,
+                false,
+                defer_null_errors,
+                child_frontier,
+                ctx,
+                leaves,
+            )?;
+        }
+        _ => match frontier.leaf(input, expected, ctx) {
+            Ok(leaf) => leaves.push(leaf),
+            Err(ShredError::RequiredNull(msg)) if defer_null_errors => {
+                leaves.push(WriteLeaf::deferred_error(
+                    input
+                        .leaf_type()
+                        .unwrap_or_else(|_| expected.data_type().clone()),
+                    rows,
+                    msg,
+                ));
+            }
+            Err(err) => return Err(err.into_parquet()),
+        },
     }
     Ok(())
 }

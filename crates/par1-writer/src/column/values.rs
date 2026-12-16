@@ -9,18 +9,24 @@ use par1_format::errors::Result;
 use par1_format::schema::ColumnPath;
 use par1_format::statistics::Statistics;
 use par1_format::types::Encoding;
-use par1_ir::{IrColumn, Mask};
+use par1_ir::Mask;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::input::Borrowed;
+use crate::leaf::{FlatValuesView, LeafColumnData};
 use crate::options::WriteOptions;
 use crate::stats::IndexOrder;
 
 /// Appends the `valid` non-null values of `array[offset..offset + len]` to
 /// the page buffer `out`.
-pub(crate) type AppendFn =
-    fn(array: &IrColumn, offset: usize, len: usize, valid: usize, out: &mut Vec<u8>) -> Result<()>;
+pub(crate) type AppendFn = fn(
+    array: FlatValuesView<'_>,
+    offset: usize,
+    len: usize,
+    valid: usize,
+    out: &mut Vec<u8>,
+) -> Result<()>;
 
 /// Counts valid values in `offset..offset + rows` when the step does not
 /// already determine the count while sizing or encoding the page.
@@ -87,7 +93,7 @@ pub(crate) struct ValuesPage {
 /// encoding and statistics.
 pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
     /// Returns an error unless `array` is valid input for this encoder.
-    fn check_array(&mut self, array: &IrColumn) -> Result<()>;
+    fn check_array(&mut self, array: &LeafColumnData) -> Result<()>;
 
     /// The most rows of the next page.
     fn page_rows(&self) -> usize;
@@ -97,7 +103,13 @@ pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
     ///
     /// With `force`, takes all of them, past any limit: the rest of a row of
     /// a nested column, as pages end only between rows.
-    fn step(&mut self, array: &IrColumn, offset: usize, rows: usize, force: bool) -> Result<Step>;
+    fn step(
+        &mut self,
+        array: &LeafColumnData,
+        offset: usize,
+        rows: usize,
+        force: bool,
+    ) -> Result<Step>;
 
     /// Bits of each PLAIN-encoded value for fixed-width values written
     /// PLAIN, else 0, for estimating the size of pages of nested columns.
