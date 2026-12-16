@@ -951,7 +951,7 @@ fn decompressing_page_fills_recycles_and_verifies_crc() {
         };
         assert!(p.supports_streaming(&h.body));
         let mut page = p.begin_decompress(&h.body).unwrap().unwrap();
-        let got = p.fill_decompressing_to(&mut page, 4096).unwrap();
+        let got = page.fill_to(4096).unwrap();
         assert!(got >= 4096);
         assert_eq!(&page.avail()[..got], &raw[..got]);
         drop(page);
@@ -972,7 +972,7 @@ fn decompressing_page_fills_recycles_and_verifies_crc() {
             panic!("expected data page");
         };
         let mut page2 = p2.begin_decompress(&h2.body).unwrap().unwrap();
-        p2.finish_decompressing(&mut page2).unwrap();
+        page2.finish().unwrap();
         let sealed = page2.into_page_buffer().unwrap();
         assert_eq!(sealed.as_slice(), raw.as_slice());
         drop(sealed);
@@ -1000,7 +1000,7 @@ fn decompressing_page_fills_recycles_and_verifies_crc() {
             Err(par1_format::errors::ParquetErrorKind::ChecksumMismatch { .. })
         ));
 
-        // 4. Once `fill_decompressing_to` fails (including on a fresh buffer where
+        // 4. Once `fill_to` fails (including on a fresh buffer where
         // LZ4_RAW/ZSTD partially write before failing), `avail()` stays
         // in-bounds and subsequent fill/seal calls fail cleanly.
         let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
@@ -1061,13 +1061,13 @@ fn decompressing_page_fills_recycles_and_verifies_crc() {
             panic!("expected data page");
         };
         let mut page_fail = p_fail.begin_decompress(&h_fail.body).unwrap().unwrap();
-        let before = p_fail.fill_decompressing_to(&mut page_fail, 4096).unwrap();
+        let before = page_fail.fill_to(4096).unwrap();
         assert!(before >= 4096 && before < fail_raw.len());
-        assert!(p_fail.finish_decompressing(&mut page_fail).is_err());
+        assert!(page_fail.finish().is_err());
         assert!(page_fail.is_failed());
         assert_eq!(page_fail.avail_len(), before);
         assert_eq!(page_fail.avail(), &fail_raw[..before]);
-        assert!(p_fail.fill_decompressing_to(&mut page_fail, 4096).is_err());
+        assert!(page_fail.fill_to(4096).is_err());
         assert!(page_fail.into_page_buffer().is_err());
     }
 }
@@ -1207,7 +1207,7 @@ fn aligned_buf_alignment_zero_cap_and_init_hwm() {
 }
 
 #[test]
-fn size_classed_page_pool_lifo_eviction_local_cache_and_concurrency() {
+fn size_classed_page_pool_lifo_eviction_and_concurrency() {
     let pool = PagePool::with_limits(8, 1 << 20);
 
     // Size-class placement + LIFO locality + fit bounds.
@@ -1237,17 +1237,8 @@ fn size_classed_page_pool_lifo_eviction_local_cache_and_concurrency() {
     let got_small = pool.acquire_aligned(16).unwrap();
     assert_eq!(got_small.as_ptr() as usize, ptr_small);
 
-    // LocalPageCache parks up to 2 buffers locally and overflows older to pool.
-    let mut local = LocalPageCache::default();
-    local.release(got, &pool);
-    local.release(got_small, &pool);
-    assert_eq!(pool.len(), 1); // only `b_med_1` in shared pool
-    let reused_local = local
-        .acquire_within(100 << 10, PagePool::max_fit_capacity(100 << 10))
-        .unwrap();
-    assert_eq!(reused_local.as_ptr() as usize, ptr_med_2);
-    local.release(reused_local, &pool);
-    local.drain_into(&pool);
+    pool.release_aligned(got);
+    pool.release_aligned(got_small);
     assert_eq!(pool.len(), 3);
 
     // Eviction enforces `max_buffers` and `max_bytes`.
@@ -1321,38 +1312,43 @@ fn alloc_capacity_reuses_buffer_across_creeping_page_sizes() {
     // Creeping page sizes `1.00 -> 1.05 -> 1.10 -> 1.12 MiB` must reuse the
     // exact same underlying buffer allocation without triggering fresh
     // allocations or OS page faults.
-    let mut p = Pages::new(Bytes::new(), 0, 0, None, 16 << 20, false);
-    let first = p.acquire_aligned(1 << 20).unwrap();
+    let acquire_or_alloc = |pool: &PagePool, len: usize| {
+        pool.acquire_aligned(len).unwrap_or_else(|| {
+            AlignedBuf::try_with_capacity(PagePool::alloc_capacity(len)).unwrap()
+        })
+    };
+    let pool = PagePool::local();
+    let first = acquire_or_alloc(&pool, 1 << 20);
     let first_ptr = first.as_ptr();
     assert_eq!(first.capacity(), (1 << 20) + (128 << 10));
-    p.release_aligned_local(first);
+    pool.release_aligned(first);
 
     for sz in [1_050_000usize, 1_100_000, 1_160_000] {
-        let reused = p.acquire_aligned(sz).unwrap();
+        let reused = acquire_or_alloc(&pool, sz);
         assert_eq!(
             reused.as_ptr(),
             first_ptr,
             "creeping size {sz} must reuse warm aligned buffer"
         );
-        p.release_aligned_local(reused);
+        pool.release_aligned(reused);
     }
 
     // Downward-fluctuating page sizes `1.14 -> 1.03 -> 1.08 -> 1.12 MiB` must
     // also stay within the symmetric `[-10%, +12.5%]` reuse window without
     // evicting the warm allocation.
-    let mut p2 = Pages::new(Bytes::new(), 0, 0, None, 16 << 20, false);
-    let first2 = p2.acquire_aligned(1_195_376).unwrap();
+    let pool2 = PagePool::local();
+    let first2 = acquire_or_alloc(&pool2, 1_195_376);
     let first2_ptr = first2.as_ptr();
-    p2.release_aligned_local(first2);
+    pool2.release_aligned(first2);
 
     for sz in [1_080_033usize, 1_132_462, 1_174_405] {
-        let reused = p2.acquire_aligned(sz).unwrap();
+        let reused = acquire_or_alloc(&pool2, sz);
         assert_eq!(
             reused.as_ptr(),
             first2_ptr,
             "fluctuating size {sz} must reuse warm aligned buffer"
         );
-        p2.release_aligned_local(reused);
+        pool2.release_aligned(reused);
     }
 
     // Pages up to 127 KiB must not round over glibc's 128 KiB M_MMAP_THRESHOLD
@@ -1485,7 +1481,7 @@ fn decompressing_page_returns_zstd_decompressor_on_drop_and_seal() {
         };
         let mut dp = p.begin_decompress(&h.body).unwrap().unwrap();
         assert_eq!(pool.pooled_decompressors(id), 0);
-        p.fill_decompressing_to(&mut dp, 1024).unwrap();
+        dp.fill_to(1024).unwrap();
         assert!(dp.avail_len() >= 1024);
         drop(dp);
         assert_eq!(pool.pooled_decompressors(id), 1);
@@ -1501,7 +1497,7 @@ fn decompressing_page_returns_zstd_decompressor_on_drop_and_seal() {
         };
         let mut dp = p.begin_decompress(&h.body).unwrap().unwrap();
         assert_eq!(pool.pooled_decompressors(id), 0);
-        p.finish_decompressing(&mut dp).unwrap();
+        dp.finish().unwrap();
         let buf = dp.into_page_buffer().unwrap();
         assert_eq!(pool.pooled_decompressors(id), 1);
         assert_eq!(buf.as_slice(), payload.as_slice());

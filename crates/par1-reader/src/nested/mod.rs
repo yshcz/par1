@@ -39,7 +39,7 @@
 //!   (the footer's uncompressed size over its values), counted against the
 //!   soft target only, as it is a guess;
 //! - a data page loaded, its decompressed body and
-//!   [`PAGE_BYTES`](leaf::PAGE_BYTES), charged to the row being
+//!   [`PAGE_BYTES`](page_queue::PAGE_BYTES), charged to the row being
 //!   scanned when it is loaded, as soon as it is;
 //! - a row, where it ends in the buffer of levels ahead (40 bytes, a block
 //!   of row ends of its own at most).
@@ -73,11 +73,15 @@
 //! that grows with the rows they pass.
 
 mod assemble;
+mod cost;
 pub(crate) mod leaf;
+mod mask_proj;
+mod page_queue;
 
 #[cfg(test)]
 mod tests;
 
+use std::borrow::{Borrow, BorrowMut};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -708,6 +712,191 @@ pub(crate) fn plan_rows(
     Ok(rows)
 }
 
+fn leaf_bytes<L: Borrow<NestedLeafDecoder>>(leaves: &[L], rows: usize) -> u64 {
+    leaves
+        .iter()
+        .map(|l| Borrow::<NestedLeafDecoder>::borrow(l).bytes(rows))
+        .fold(0, u64::saturating_add)
+}
+
+fn leaf_flat_bytes<L: Borrow<NestedLeafDecoder>>(leaves: &[L], rows: usize) -> u64 {
+    leaves
+        .iter()
+        .map(Borrow::<NestedLeafDecoder>::borrow)
+        .filter(|l| !l.is_repeated())
+        .map(|l| l.bytes(rows))
+        .fold(0, u64::saturating_add)
+}
+
+fn rows_differ_err(field_name: &str, rows: &[usize]) -> ParquetError {
+    ParquetError::general_fmt(format_args!(
+        "The leaves of field {field_name:?} hold different numbers of rows: {rows:?}"
+    ))
+}
+
+fn step_leaves_lockstep(
+    leaves: &mut [NestedLeafDecoder],
+    repeated_only: bool,
+    mut step: impl FnMut(&mut NestedLeafDecoder) -> Result<usize>,
+    rows_differ: impl FnOnce(&[usize]) -> ParquetError,
+) -> Result<usize> {
+    let mut first = None;
+    for leaf in leaves {
+        if repeated_only && !leaf.is_repeated() {
+            continue;
+        }
+        let count = step(leaf)?;
+        if let Some(prev) = first {
+            if count != prev {
+                return Err(rows_differ(&[prev, count]));
+            }
+        } else {
+            first = Some(count);
+        }
+    }
+    Ok(first.unwrap_or(0))
+}
+
+/// Extends every leaf to hold at least one complete row against the shared
+/// hard `max_row` limit across all leaves.
+fn extend_first_row_hard<L: BorrowMut<NestedLeafDecoder>>(
+    leaves: &mut [L],
+    max_row: u64,
+    sparse: bool,
+    row: &dyn Fn() -> String,
+) -> Result<()> {
+    // The first row is judged by what it costs in every leaf, not by the
+    // rows after it a leaf holds: the leaves decode it one after another
+    // against what the others left of the limit.
+    let all_ready_one = leaves
+        .iter()
+        .all(|l| Borrow::<NestedLeafDecoder>::borrow(l).ready() >= 1);
+    let mut cost = leaves
+        .iter()
+        .map(|l| Borrow::<NestedLeafDecoder>::borrow(l).first_row())
+        .fold(0, u64::saturating_add);
+    if !all_ready_one || cost > max_row {
+        for leaf in leaves.iter_mut() {
+            let leaf = BorrowMut::<NestedLeafDecoder>::borrow_mut(leaf);
+            let others = cost.saturating_sub(leaf.first_row());
+            let limit = Limit {
+                bytes: max_row.saturating_sub(others),
+                values: false,
+            };
+            // A leaf whose first row is not whole holds that row only.
+            let whole = leaf.extend_selected(1, limit, sparse)?;
+            cost = others.saturating_add(leaf.first_row());
+            if !whole || cost > max_row {
+                return Err(row_too_large(cost, max_row, &row()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extends repeated leaves up to `max_rows` within `budget_bytes` (capping the
+/// multi-leaf initial probe step at `max_init_step`) and returns the largest
+/// synchronized row count in `1..=max_rows` that fits.
+fn extend_and_fit_rows<L: BorrowMut<NestedLeafDecoder>>(
+    leaves: &mut [L],
+    max_rows: usize,
+    mut held: u64,
+    budget_bytes: u64,
+    sparse: bool,
+    max_init_step: usize,
+) -> Result<usize> {
+    let repeated_count = leaves
+        .iter()
+        .filter(|l| Borrow::<NestedLeafDecoder>::borrow(*l).is_repeated())
+        .count();
+    if max_rows > 1 && held <= budget_bytes {
+        if repeated_count == 1 {
+            // One repeated leaf cannot starve any sibling leaf: extend straight
+            // to `max_rows` under `budget_bytes` in a single pass.
+            if let Some(leaf) = leaves
+                .iter_mut()
+                .map(BorrowMut::<NestedLeafDecoder>::borrow_mut)
+                .find(|l| l.is_repeated())
+                && leaf.ready() < max_rows
+            {
+                let limit = Limit {
+                    bytes: budget_bytes,
+                    values: true,
+                };
+                leaf.extend_selected(max_rows, limit, sparse)?;
+                held = leaf.held(true);
+            }
+        } else if repeated_count > 1 {
+            // Choose an initial probe step proportional to how many row-1 copies
+            // fit in a quarter of `budget_bytes` (capped to prevent one cheap
+            // leaf from starving lopsided siblings), then double up to `max_rows`.
+            let mut ready_min = leaves
+                .iter()
+                .map(|l| Borrow::<NestedLeafDecoder>::borrow(l).ready())
+                .fold(max_rows, usize::min)
+                .max(1);
+            let mut step = if ready_min < max_rows {
+                let row1 = leaf_bytes(leaves, 1).max(1);
+                let est = usize::try_from(budget_bytes / row1).unwrap_or(usize::MAX);
+                (est / 4)
+                    .clamp(2, max_init_step)
+                    .max(ready_min.saturating_mul(2))
+            } else {
+                ready_min
+            };
+            while ready_min < max_rows && held <= budget_bytes {
+                let rows = step.min(max_rows);
+                let mut short = false;
+                for leaf in leaves.iter_mut() {
+                    let leaf = BorrowMut::<NestedLeafDecoder>::borrow_mut(leaf);
+                    if !leaf.is_repeated() {
+                        continue;
+                    }
+                    let others = held.saturating_sub(leaf.held(true));
+                    let limit = Limit {
+                        bytes: budget_bytes.saturating_sub(others),
+                        values: true,
+                    };
+                    leaf.extend_selected(rows, limit, sparse)?;
+                    held = others.saturating_add(leaf.held(true));
+                    short |= leaf.ready() < rows;
+                }
+                ready_min = rows;
+                step = rows.saturating_mul(2);
+                // Every repeated leaf's `bytes(rows) <= held(true)`, so avoid
+                // per-leaf `row_end` lookups whenever `held + flat_bytes <= budget_bytes`.
+                if short
+                    || (held.saturating_add(leaf_flat_bytes(leaves, rows)) > budget_bytes
+                        && leaf_bytes(leaves, rows) > budget_bytes)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    // The most rows whole in every leaf within the budget, at least 1.
+    let ready = leaves
+        .iter()
+        .map(|l| Borrow::<NestedLeafDecoder>::borrow(l).ready())
+        .fold(max_rows, usize::min)
+        .max(1);
+    if held.saturating_add(leaf_flat_bytes(leaves, ready)) <= budget_bytes
+        || leaf_bytes(leaves, ready) <= budget_bytes
+    {
+        return Ok(ready);
+    }
+    let (mut lo, mut hi) = (1, ready - 1);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        match leaf_bytes(leaves, mid) <= budget_bytes {
+            true => lo = mid,
+            false => hi = mid - 1,
+        }
+    }
+    Ok(lo)
+}
+
 /// [`plan_rows`] over `leaves`, for `n` rows, at least 1.
 fn plan_leaves(
     leaves: &mut [&mut NestedLeafDecoder],
@@ -718,121 +907,12 @@ fn plan_leaves(
     for leaf in leaves.iter_mut() {
         leaf.compact_ahead();
     }
-
-    // The first row is judged by what it costs in every leaf, not by the
-    // rows after it a leaf holds: the leaves decode it one after another
-    // against what the others left of the limit
-    let max_row = budget.max_row;
-    let all_ready_one = leaves.iter().all(|l| l.ready() >= 1);
-    let mut cost = leaves
-        .iter()
-        .map(|l| l.first_row())
-        .fold(0, u64::saturating_add);
-    if !all_ready_one || cost > max_row {
-        for leaf in leaves.iter_mut() {
-            let others = cost.saturating_sub(leaf.first_row());
-            let limit = Limit {
-                bytes: max_row.saturating_sub(others),
-                values: false,
-            };
-            // A leaf whose first row is not whole holds that row only
-            let whole = leaf.extend_uncompacted(1, limit)?;
-            cost = others.saturating_add(leaf.first_row());
-            if !whole || cost > max_row {
-                return Err(row_too_large(cost, max_row, &row()));
-            }
-        }
-    }
-
-    let target = budget.target;
-    let bytes = |leaves: &[&mut NestedLeafDecoder], rows: usize| {
-        leaves
-            .iter()
-            .map(|l| l.bytes(rows))
-            .fold(0, u64::saturating_add)
-    };
-    let flat_bytes = |leaves: &[&mut NestedLeafDecoder], rows: usize| {
-        leaves
-            .iter()
-            .filter(|l| !l.is_repeated())
-            .map(|l| l.bytes(rows))
-            .fold(0, u64::saturating_add)
-    };
-    let mut held = leaves
+    extend_first_row_hard(leaves, budget.max_row, false, row)?;
+    let held = leaves
         .iter()
         .map(|l| l.held(true))
         .fold(0, u64::saturating_add);
-
-    let repeated_count = leaves.iter().filter(|l| l.is_repeated()).count();
-    if repeated_count == 1 {
-        // One repeated leaf cannot starve any sibling leaf: extend straight to
-        // `n` under `target` in a single pass.
-        if let Some(leaf) = leaves.iter_mut().find(|l| l.is_repeated())
-            && leaf.ready() < n
-            && held <= target
-        {
-            let limit = Limit {
-                bytes: target,
-                values: true,
-            };
-            leaf.extend_uncompacted(n, limit)?;
-            held = leaf.held(true);
-        }
-    } else if repeated_count > 1 {
-        // Choose an initial probe step proportional to how many row-1 copies
-        // fit in a quarter of `target` (capped to prevent one cheap leaf from
-        // starving lopsided siblings), then double up to `n`.
-        let mut ready_min = leaves.iter().map(|l| l.ready()).fold(n, usize::min).max(1);
-        let mut step = if ready_min < n && held <= target {
-            let row1 = bytes(leaves, 1).max(1);
-            let est = usize::try_from(target / row1).unwrap_or(usize::MAX);
-            (est / 4).clamp(2, 2048).max(ready_min.saturating_mul(2))
-        } else {
-            ready_min
-        };
-        while ready_min < n && held <= target {
-            let rows = step.min(n);
-            let mut short = false;
-            for leaf in leaves.iter_mut() {
-                if !leaf.is_repeated() {
-                    continue;
-                }
-                let others = held.saturating_sub(leaf.held(true));
-                let limit = Limit {
-                    bytes: target.saturating_sub(others),
-                    values: true,
-                };
-                leaf.extend_uncompacted(rows, limit)?;
-                held = others.saturating_add(leaf.held(true));
-                short |= leaf.ready() < rows;
-            }
-            ready_min = rows;
-            step = rows.saturating_mul(2);
-            // Every repeated leaf's `bytes(rows) <= held(true)`, so avoid
-            // per-leaf `row_end` lookups whenever `held + flat_bytes <= target`.
-            if short
-                || (held.saturating_add(flat_bytes(leaves, rows)) > target
-                    && bytes(leaves, rows) > target)
-            {
-                break;
-            }
-        }
-    }
-
-    // The most rows whole in every leaf within the target, at least 1
-    let ready = leaves.iter().map(|l| l.ready()).fold(n, usize::min).max(1);
-    if held.saturating_add(flat_bytes(leaves, ready)) <= target || bytes(leaves, ready) <= target {
-        return Ok(ready);
-    }
-    let (mut lo, mut hi) = (1, ready - 1);
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        match bytes(leaves, mid) <= target {
-            true => lo = mid,
-            false => hi = mid - 1,
-        }
-    }
-    Ok(lo)
+    extend_and_fit_rows(leaves, n, held, budget.target, false, 2048)
 }
 
 /// Outcome of planning a single surviving run during [`NestedDecoder::read_selected_ir`].
@@ -858,55 +938,10 @@ fn plan_selected_run(
     field_name: &str,
 ) -> Result<SelectedRunPlan> {
     let row = || format!("A row of field {field_name:?}");
-    let rows_differ = |counts: &[usize]| {
-        ParquetError::general_fmt(format_args!(
-            "The leaves of field {field_name:?} hold different numbers of rows: {counts:?}"
-        ))
-    };
-    let target = budget.target;
-    let remaining = target.saturating_sub(used_bytes);
-    let bytes = |leaves: &[NestedLeafDecoder], rows: usize| {
-        leaves
-            .iter()
-            .map(|l| l.bytes(rows))
-            .fold(0, u64::saturating_add)
-    };
-    let flat_bytes = |leaves: &[NestedLeafDecoder], rows: usize| {
-        leaves
-            .iter()
-            .filter(|l| !l.is_repeated())
-            .map(|l| l.bytes(rows))
-            .fold(0, u64::saturating_add)
-    };
+    let remaining = budget.target.saturating_sub(used_bytes);
 
-    let mut held = if emitted_rows == 0 {
-        let max_row = budget.max_row;
-        let all_ready_one = leaves.iter().all(|l| l.ready() >= 1);
-        let mut cost = leaves
-            .iter()
-            .map(NestedLeafDecoder::first_row)
-            .fold(0, u64::saturating_add);
-        if !all_ready_one || cost > max_row {
-            for leaf in leaves.iter_mut() {
-                let others = cost.saturating_sub(leaf.first_row());
-                let limit = Limit {
-                    bytes: max_row.saturating_sub(others),
-                    values: false,
-                };
-                let whole = leaf.extend_selected(1, limit, sparse)?;
-                cost = others.saturating_add(leaf.first_row());
-                if !whole || cost > max_row {
-                    return Err(row_too_large(cost, max_row, &row()));
-                }
-            }
-        }
-        if leaves.iter().any(|l| l.ready() == 0) {
-            let avail: Vec<usize> = leaves.iter().map(|l| l.ready().min(1)).collect();
-            if avail.iter().any(|&a| a != avail[0]) {
-                return Err(rows_differ(&avail));
-            }
-            return Ok(SelectedRunPlan::Ended);
-        }
+    let held = if emitted_rows == 0 {
+        extend_first_row_hard(leaves, budget.max_row, sparse, &row)?;
         leaves
             .iter()
             .map(|l| l.held(true))
@@ -939,94 +974,26 @@ fn plan_selected_run(
                 held = others.saturating_add(leaf.held(true));
             }
         }
-        if leaves.iter().any(|l| l.ready() == 0) {
-            let avail: Vec<usize> = leaves.iter().map(|l| l.ready().min(1)).collect();
-            if avail.iter().any(|&a| a != avail[0]) {
-                return Err(rows_differ(&avail));
-            }
-            return Ok(SelectedRunPlan::Ended);
-        }
-        // `bytes(leaves, 1) <= held + flat_bytes(leaves, 1)` unconditionally,
-        // so skip per-leaf `row_end()` lookups whenever the bound fits.
-        if held.saturating_add(flat_bytes(leaves, 1)) > remaining && bytes(leaves, 1) > remaining {
-            return Ok(SelectedRunPlan::BudgetFull);
-        }
         held
     };
-
-    let repeated_count = leaves.iter().filter(|l| l.is_repeated()).count();
-    if run_len > 1 && held <= remaining {
-        if repeated_count == 1 {
-            if let Some(leaf) = leaves.iter_mut().find(|l| l.is_repeated())
-                && leaf.ready() < run_len
-            {
-                let limit = Limit {
-                    bytes: remaining,
-                    values: true,
-                };
-                leaf.extend_selected(run_len, limit, sparse)?;
-                held = leaf.held(true);
-            }
-        } else if repeated_count > 1 {
-            let mut ready_min = leaves
-                .iter()
-                .map(NestedLeafDecoder::ready)
-                .fold(run_len, usize::min)
-                .max(1);
-            let mut step = if ready_min < run_len {
-                let row1 = bytes(leaves, 1).max(1);
-                let est = usize::try_from(remaining / row1).unwrap_or(usize::MAX);
-                (est / 4).clamp(2, 512).max(ready_min.saturating_mul(2))
-            } else {
-                ready_min
-            };
-            while ready_min < run_len && held <= remaining {
-                let rows = step.min(run_len);
-                let mut short = false;
-                for leaf in leaves.iter_mut() {
-                    if !leaf.is_repeated() {
-                        continue;
-                    }
-                    let others = held.saturating_sub(leaf.held(true));
-                    let limit = Limit {
-                        bytes: remaining.saturating_sub(others),
-                        values: true,
-                    };
-                    leaf.extend_selected(rows, limit, sparse)?;
-                    held = others.saturating_add(leaf.held(true));
-                    short |= leaf.ready() < rows;
-                }
-                ready_min = rows;
-                step = rows.saturating_mul(2);
-                if short
-                    || (held.saturating_add(flat_bytes(leaves, rows)) > remaining
-                        && bytes(leaves, rows) > remaining)
-                {
-                    break;
-                }
-            }
+    if leaves.iter().any(|l| l.ready() == 0) {
+        let avail: Vec<usize> = leaves.iter().map(|l| l.ready().min(1)).collect();
+        if avail.iter().any(|&a| a != avail[0]) {
+            return Err(rows_differ_err(field_name, &avail));
         }
+        return Ok(SelectedRunPlan::Ended);
     }
-
-    let ready = leaves
-        .iter()
-        .map(NestedLeafDecoder::ready)
-        .fold(run_len, usize::min)
-        .max(1);
-    if held.saturating_add(flat_bytes(leaves, ready)) <= remaining
-        || bytes(leaves, ready) <= remaining
+    // `leaf_bytes(leaves, 1) <= held + leaf_flat_bytes(leaves, 1)` unconditionally,
+    // so skip per-leaf `row_end()` lookups whenever the bound fits.
+    if emitted_rows > 0
+        && held.saturating_add(leaf_flat_bytes(leaves, 1)) > remaining
+        && leaf_bytes(leaves, 1) > remaining
     {
-        return Ok(SelectedRunPlan::Take(ready));
+        return Ok(SelectedRunPlan::BudgetFull);
     }
-    let (mut lo, mut hi) = (1, ready - 1);
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        match bytes(leaves, mid) <= remaining {
-            true => lo = mid,
-            false => hi = mid - 1,
-        }
-    }
-    Ok(SelectedRunPlan::Take(lo))
+    Ok(SelectedRunPlan::Take(extend_and_fit_rows(
+        leaves, run_len, held, remaining, sparse, 512,
+    )?))
 }
 
 /// Trailing unselected rows deferred across selective window boundaries so
@@ -1191,18 +1158,14 @@ impl NestedDecoder {
         if total == 0 {
             return Ok(0);
         }
-        let mut skipped_first = None;
-        for leaf in &mut self.leaves {
-            let s = leaf.skip(total)?;
-            if let Some(prev) = skipped_first {
-                if s != prev {
-                    return Err(self.rows_differ(&[prev, s]));
-                }
-            } else {
-                skipped_first = Some(s);
-            }
-        }
-        Ok(skipped_first.unwrap_or(0).saturating_sub(pending))
+        let field_name = self.field.root.field.name();
+        let skipped = step_leaves_lockstep(
+            &mut self.leaves,
+            false,
+            |leaf| leaf.skip(total),
+            |counts| rows_differ_err(field_name, counts),
+        )?;
+        Ok(skipped.saturating_sub(pending))
     }
 
     /// Defers `tail` trailing unselected rows when strictly more rows remain
@@ -1226,10 +1189,7 @@ impl NestedDecoder {
 
     /// The error of leaves that disagree on their rows.
     fn rows_differ(&self, rows: &[usize]) -> ParquetError {
-        ParquetError::general_fmt(format_args!(
-            "The leaves of field {:?} hold different numbers of rows: {rows:?}",
-            self.name()
-        ))
+        rows_differ_err(self.name(), rows)
     }
 
     /// Fixes the next rows to read, at most `n` ([`plan_rows`] of this
@@ -1374,11 +1334,7 @@ impl NestedDecoder {
 
         let field = Arc::clone(&self.field);
         let field_name = field.root.field.name();
-        let rows_differ = |counts: &[usize]| {
-            ParquetError::general_fmt(format_args!(
-                "The leaves of field {field_name:?} hold different numbers of rows: {counts:?}"
-            ))
-        };
+        let rows_differ = |counts: &[usize]| rows_differ_err(field_name, counts);
 
         let any_flat = self.leaves.iter().any(|l| !l.is_repeated());
 
@@ -1406,18 +1362,12 @@ impl NestedDecoder {
                 match plan_selected_run(&mut self.leaves, 1, 0, 0, &self.budget, false, field_name)?
                 {
                     SelectedRunPlan::Take(take) => {
-                        let mut taken_first = None;
-                        for leaf in &mut self.leaves {
-                            let t = leaf.take_selected(take)?;
-                            if let Some(prev) = taken_first {
-                                if t != prev {
-                                    return Err(rows_differ(&[prev, t]));
-                                }
-                            } else {
-                                taken_first = Some(t);
-                            }
-                        }
-                        let taken = taken_first.unwrap_or(0);
+                        let taken = step_leaves_lockstep(
+                            &mut self.leaves,
+                            false,
+                            |leaf| leaf.take_selected(take),
+                            rows_differ,
+                        )?;
                         pos += taken;
                         emitted_rows += taken;
                         used_bytes = self
@@ -1463,18 +1413,13 @@ impl NestedDecoder {
                 };
                 let chunk_rows = rem_mask.prefix_for_selected(max_sel);
                 let chunk_mask = rem_mask.subslice(0, chunk_rows);
-                let mut consumed_first = None;
-                for leaf in &mut self.leaves {
-                    let c = leaf.take_selected_mask(chunk_mask, self.budget.max_row)?;
-                    if let Some(prev) = consumed_first {
-                        if c != prev {
-                            return Err(rows_differ(&[prev, c]));
-                        }
-                    } else {
-                        consumed_first = Some(c);
-                    }
-                }
-                let consumed = consumed_first.unwrap_or(0);
+                let max_row = self.budget.max_row;
+                let consumed = step_leaves_lockstep(
+                    &mut self.leaves,
+                    false,
+                    |leaf| leaf.take_selected_mask(chunk_mask, max_row),
+                    rows_differ,
+                )?;
                 emitted_rows += chunk_mask.subslice(0, consumed).selected();
                 pos += consumed;
                 used_bytes = self
@@ -1509,21 +1454,12 @@ impl NestedDecoder {
             for run in mask.iter_runs() {
                 let gap = run.start - pos;
                 if gap > 0 {
-                    let mut skipped_first = None;
-                    for leaf in &mut self.leaves {
-                        if !leaf.is_repeated() {
-                            continue;
-                        }
-                        let s = leaf.skip(gap)?;
-                        if let Some(first) = skipped_first {
-                            if s != first {
-                                return Err(rows_differ(&[first, s]));
-                            }
-                        } else {
-                            skipped_first = Some(s);
-                        }
-                    }
-                    let skipped = skipped_first.unwrap_or(0);
+                    let skipped = step_leaves_lockstep(
+                        &mut self.leaves,
+                        true,
+                        |leaf| leaf.skip(gap),
+                        rows_differ,
+                    )?;
                     pos += skipped;
                     if skipped < gap {
                         stopped_early = true;
@@ -1554,21 +1490,12 @@ impl NestedDecoder {
                     }
                 };
 
-                let mut taken_first = None;
-                for leaf in &mut self.leaves {
-                    if !leaf.is_repeated() {
-                        continue;
-                    }
-                    let t = leaf.take_selected(take)?;
-                    if let Some(first) = taken_first {
-                        if t != first {
-                            return Err(rows_differ(&[first, t]));
-                        }
-                    } else {
-                        taken_first = Some(t);
-                    }
-                }
-                let taken = taken_first.unwrap_or(0);
+                let taken = step_leaves_lockstep(
+                    &mut self.leaves,
+                    true,
+                    |leaf| leaf.take_selected(take),
+                    rows_differ,
+                )?;
                 pos += taken;
                 emitted_rows += taken;
                 let rep_bytes: u64 = self
@@ -1587,21 +1514,12 @@ impl NestedDecoder {
 
             if !stopped_early && pos < n {
                 let tail = n - pos;
-                let mut skipped_first = None;
-                for leaf in &mut self.leaves {
-                    if !leaf.is_repeated() {
-                        continue;
-                    }
-                    let s = leaf.skip(tail)?;
-                    if let Some(first) = skipped_first {
-                        if s != first {
-                            return Err(rows_differ(&[first, s]));
-                        }
-                    } else {
-                        skipped_first = Some(s);
-                    }
-                }
-                let skipped = skipped_first.unwrap_or(0);
+                let skipped = step_leaves_lockstep(
+                    &mut self.leaves,
+                    true,
+                    |leaf| leaf.skip(tail),
+                    rows_differ,
+                )?;
                 pos += skipped;
                 if skipped < tail {
                     stopped_at_eof = true;

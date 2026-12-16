@@ -594,7 +594,7 @@ impl PreparedMetadata {
         let page_index = self.page_index.as_ref().map_or(0, |p| p.memory_size());
         size_of::<ParquetMetaData>()
             + parquet_metadata_heap_size(&self.parquet)
-            + native_mapping_heap_size(&self.leaf_mapping.mapping, self.parquet_schema())
+            + self.leaf_mapping.mapping.heap_size()
             + self.leaf_mapping.lookup_heap_size()
             + size_of::<SchemaOptions>()
             + page_index
@@ -669,74 +669,6 @@ fn schema_descriptor_heap_size(schema: &SchemaDescriptor) -> usize {
 
 fn path_heap_size(parts: &[String]) -> usize {
     size_of_val(parts) + parts.iter().map(String::len).sum::<usize>()
-}
-
-/// The heap bytes of the mapped schema, assembly trees and lookups.
-fn native_mapping_heap_size(mapping: &SchemaMapping, parquet: &SchemaDescriptor) -> usize {
-    use ir::{IrType as D, ParquetFieldKind as K};
-
-    fn metadata_size(meta: &std::collections::BTreeMap<String, String>) -> usize {
-        meta.iter()
-            .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len())
-            .sum()
-    }
-
-    fn type_size(ty: &D) -> usize {
-        match ty {
-            D::List(field)
-            | D::LargeList(field)
-            | D::ListView(field)
-            | D::LargeListView(field)
-            | D::FixedSizeList(field, _) => field_size(field),
-            D::Map(map) => {
-                size_of::<par1_ir::IrMap>()
-                    + map.entries_name.len()
-                    + field_size(&map.key)
-                    + field_size(&map.value)
-            }
-            D::Struct(fields) => fields.iter().map(field_size).sum(),
-            D::Dict { value, .. } => size_of::<D>() + type_size(value),
-            D::Timestamp(_, Some(tz)) => tz.len(),
-            _ => 0,
-        }
-    }
-
-    fn field_size(field: &IrField) -> usize {
-        size_of::<IrField>()
-            + field.name().len()
-            + type_size(field.data_type())
-            + metadata_size(field.metadata())
-    }
-
-    fn tree(node: &ir::ParquetField) -> usize {
-        size_of::<ir::ParquetField>() - size_of::<IrField>()
-            + field_size(node.field())
-            + match node.kind() {
-                K::Primitive { .. } => 0,
-                K::Struct { children } => children.iter().map(tree).sum(),
-                K::List { element } => tree(element),
-                K::Map { key, value } => tree(key) + tree(value),
-            }
-    }
-
-    let schema = mapping.schema();
-    let leaf_fields = (0..mapping.num_parquet_leaves())
-        .filter_map(|leaf| mapping.field_for_leaf(leaf))
-        .map(|field| field_size(field) - size_of::<IrField>())
-        .sum::<usize>();
-    // The lookups hold each leaf's path, field id, and position.
-    let lookups: usize = parquet
-        .columns()
-        .iter()
-        .map(|leaf| path_heap_size(leaf.path().parts()) + 6 * size_of::<usize>())
-        .sum();
-    size_of::<IrSchema>()
-        + lookups
-        + schema.fields().iter().map(field_size).sum::<usize>()
-        + metadata_size(schema.metadata())
-        + mapping.fields().iter().map(tree).sum::<usize>()
-        + mapping.num_parquet_leaves() * size_of::<Option<(IrField, usize)>>()
-        + leaf_fields
 }
 
 /// The heap bytes of a column index, about.
@@ -1286,9 +1218,9 @@ impl PageIndexLoader {
         targets.dedup();
         Ok(Self::for_targets(
             metadata,
-            targets.into_iter(),
-            load_column_index,
-            load_offset_index,
+            targets
+                .into_iter()
+                .map(|(rg, col)| (rg, col, load_column_index, load_offset_index)),
         ))
     }
 
@@ -1304,87 +1236,15 @@ impl PageIndexLoader {
         let mut all: Vec<usize> = ci_leaves.iter().chain(oi_leaves.iter()).copied().collect();
         par1_ir::sort::sort_usize(&mut all);
         all.dedup();
-        let metadata = reader_metadata.parquet.as_ref();
-        let file_size = reader_metadata.file_size;
-        let leaves = metadata.file_metadata().schema_descr().columns();
-        let mut entries = Vec::new();
-        for column in all {
-            let chunk = metadata
-                .row_groups()
-                .get(row_group)
-                .and_then(|rg| rg.get_column(column));
-            let (Some(chunk), Some(leaf)) = (chunk, leaves.get(column)) else {
-                continue;
-            };
-            let mut push = |kind, range: Result<Option<Range<u64>>>| {
-                let (range, problem) = match range {
-                    Ok(None) => return,
-                    Ok(Some(range)) if range.is_empty() => (range, Some("is empty".to_string())),
-                    Ok(Some(range)) if range.end > file_size => (
-                        range,
-                        Some(format!("ends past the end of the {file_size}-byte file")),
-                    ),
-                    Ok(Some(range)) => (range, None),
-                    Err(e) => {
-                        entries.push(IndexEntry {
-                            row_group,
-                            column,
-                            kind,
-                            range: 0..0,
-                            state: IndexState::Failed(e),
-                        });
-                        return;
-                    }
-                };
-                let mut entry = IndexEntry {
-                    row_group,
-                    column,
-                    kind,
-                    range,
-                    state: IndexState::Waiting,
-                };
-                if let Some(problem) = problem {
-                    entry.state = IndexState::Failed(ParquetError::general_fmt(format_args!(
-                        "{} {problem}",
-                        entry.describe()
-                    )));
-                }
-                entries.push(entry);
-            };
-            if ci_leaves.contains(&column) {
-                push(
-                    IndexKind::Column(Arc::clone(leaf)),
-                    column_index_range(chunk),
-                );
-            }
-            if oi_leaves.contains(&column) {
-                push(IndexKind::Offset, offset_index_range(chunk));
-            }
-        }
-        fail_overlapping(&mut entries);
-
-        let mut requests = Vec::new();
-        let mut awaiting = HashMap::new();
-        for (i, entry) in entries.iter().enumerate() {
-            if matches!(entry.state, IndexState::Waiting) {
-                let kind = match entry.kind {
-                    IndexKind::Column(_) => RangeKind::ColumnIndex,
-                    IndexKind::Offset => RangeKind::OffsetIndex,
-                };
-                let request = new_request(
-                    entry.range.clone(),
-                    kind,
-                    Some((entry.row_group, entry.column)),
-                );
-                awaiting.insert(request.id, i);
-                requests.push(request);
-            }
-        }
-        Self {
-            entries,
-            requests,
-            awaiting,
-        }
+        let targets = all.into_iter().map(|col| {
+            (
+                row_group,
+                col,
+                ci_leaves.contains(&col),
+                oi_leaves.contains(&col),
+            )
+        });
+        Self::for_targets(reader_metadata, targets)
     }
 
     /// Whether any page index requests are pending or waiting.
@@ -1396,22 +1256,21 @@ impl PageIndexLoader {
     fn for_all(metadata: &PreparedMetadata) -> Self {
         let num_columns = metadata.parquet_schema().num_columns();
         let targets = (0..metadata.parquet.num_row_groups())
-            .flat_map(|rg| (0..num_columns).map(move |col| (rg, col)));
-        Self::for_targets(metadata, targets, true, true)
+            .flat_map(|rg| (0..num_columns).map(move |col| (rg, col, true, true)));
+        Self::for_targets(metadata, targets)
     }
 
-    /// A loader of the indexes of `targets`, which exist and are distinct.
+    /// A loader of the indexes requested by `targets`, given as distinct
+    /// `(row_group, column, load_column_index, load_offset_index)` tuples.
     fn for_targets(
         reader_metadata: &PreparedMetadata,
-        targets: impl Iterator<Item = (usize, usize)>,
-        load_column_index: bool,
-        load_offset_index: bool,
+        targets: impl Iterator<Item = (usize, usize, bool, bool)>,
     ) -> Self {
         let metadata = reader_metadata.parquet.as_ref();
         let file_size = reader_metadata.file_size;
         let leaves = metadata.file_metadata().schema_descr().columns();
         let mut entries = Vec::new();
-        for (row_group, column) in targets {
+        for (row_group, column, load_column_index, load_offset_index) in targets {
             let chunk = metadata
                 .row_groups()
                 .get(row_group)

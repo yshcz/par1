@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use par1::ir::schema::{IrField, IrSchema, IrType};
-use par1::ir::{IrBatch, IrBuf, IrColumn, IrData};
+use par1::ir::{IrBatch, IrBuf, IrColumn};
 use par1::{
     ColumnPred, ColumnTarget, Filter, ParquetReader, ParquetWriter, Projection, ReadOptions,
     Result, ScalarValue,
@@ -59,13 +59,10 @@ fn native_facade_projects_and_filters() -> Result<()> {
         &[IrField::new("payload", IrType::Int64, false)]
     );
     let col = &output.columns()[0];
-    let IrData::Int64(values) = col.data() else {
-        panic!("expected an i64 column");
-    };
-    assert_eq!(
-        &values.as_slice()[col.offset()..col.offset() + col.len()],
-        &[15, 35]
-    );
+    let values = col
+        .as_scalar_slice::<i64>()
+        .expect("expected an i64 column");
+    assert_eq!(values, &[15, 35]);
     assert!(reader.next().is_none());
     Ok(())
 }
@@ -147,10 +144,7 @@ fn next_batch_into_reuses_flat_buffers_across_batches_and_row_groups() -> Result
         let cur = slot.as_ref().unwrap();
         assert_eq!(cur.num_rows(), 512);
         let id_col = cur.column(0).unwrap();
-        let IrData::Int64(id_buf) = id_col.data() else {
-            panic!("expected Int64");
-        };
-        let cur_ids = &id_buf.as_slice()[id_col.offset()..id_col.offset() + id_col.len()];
+        let cur_ids = id_col.as_scalar_slice::<i64>().expect("expected Int64");
         assert_eq!(cur_ids[0], total_rows as i64);
         let id_ptr = cur_ids.as_ptr() as usize;
         let IrData::Utf8(str_leaf) = cur.column(1).unwrap().data() else {
@@ -169,11 +163,7 @@ fn next_batch_into_reuses_flat_buffers_across_batches_and_row_groups() -> Result
             );
             let held = pinned.take().unwrap();
             let held_col = held.column(0).unwrap();
-            let IrData::Int64(held_buf) = held_col.data() else {
-                panic!("expected Int64");
-            };
-            let held_ids =
-                &held_buf.as_slice()[held_col.offset()..held_col.offset() + held_col.len()];
+            let held_ids = held_col.as_scalar_slice::<i64>().expect("expected Int64");
             assert_eq!(held_ids[0], 512 * 5);
             assert_eq!(held_ids[511], 512 * 6 - 1);
         } else if let Some(prev) = prev_ptrs {
@@ -263,10 +253,7 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
     let file = Bytes::from(file);
 
     let col_hook = Arc::new(|col: &IrColumn, _ty: &IrType| {
-        let IrData::Int64(buf) = col.data() else {
-            panic!("expected Int64");
-        };
-        let vals = &buf.as_slice()[col.offset()..col.offset() + col.len()];
+        let vals = col.as_scalar_slice::<i64>().expect("expected Int64");
         let mut out = BitBufferBuilder::new(vals.len());
         for &v in vals {
             out.append(v % 3 == 0);
@@ -275,10 +262,7 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
     });
     let batch_hook = Arc::new(|batch: &IrBatch| {
         let a_col = batch.column(0).unwrap();
-        let IrData::Int64(a_buf) = a_col.data() else {
-            panic!("expected Int64");
-        };
-        let a = &a_buf.as_slice()[a_col.offset()..a_col.offset() + a_col.len()];
+        let a = a_col.as_scalar_slice::<i64>().expect("expected Int64");
         let IrData::Utf8(s) = batch.column(1).unwrap().data() else {
             panic!("expected Utf8");
         };
@@ -337,10 +321,7 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
     for res in ParquetReader::open_with(file.clone(), options)? {
         let b = res?;
         let col = b.column(0).unwrap();
-        let IrData::Int64(buf) = col.data() else {
-            panic!("expected Int64");
-        };
-        let vals = &buf.as_slice()[col.offset()..col.offset() + col.len()];
+        let vals = col.as_scalar_slice::<i64>().expect("expected Int64");
         actual.extend_from_slice(vals);
     }
     assert_eq!(actual, expected);

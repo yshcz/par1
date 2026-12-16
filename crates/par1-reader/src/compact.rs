@@ -4,7 +4,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
-use par1_ir::buffer::{IrBuf, RawBuf};
+use par1_ir::buffer::{AllocId, IrBuf, RawBuf};
 use par1_ir::column::Scalar;
 use par1_ir::schema::IrType as D;
 use par1_ir::{IrColumn, IrData, Validity};
@@ -12,11 +12,14 @@ use par1_kernel::bitpack::low_bits;
 use par1_kernel::validity::compact_copy_width;
 
 use crate::gather::{
-    GatherOffset, build_aligned_raw, build_bytes_column, build_dict_column, build_list_column,
-    build_list_view_column, build_view_column, container_child_field, gather_child,
-    gather_validity_runs, list_ranges, reserve,
+    GatherOffset, build_aligned_raw, build_dict_column, build_list_column, build_view_column,
+    container_child_field, gather_byte_runs, gather_child, gather_list_view_runs,
+    gather_validity_runs, list_ranges, view_parts,
 };
-use crate::selection::{MaskSlice, WindowSelection};
+use crate::selection::{MaskSlice, SelectionView, WindowSelection};
+use crate::value::extent::{
+    MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET, ViewRetentionPolicy, checked_view_buf_index,
+};
 
 /// Maximum uniquely-owned buffer capacity compacted in-place when `< 25%` of
 /// entries survive; larger sparse allocations copy into a tight buffer.
@@ -28,41 +31,68 @@ fn invalid_layout() -> ParquetError {
     ParquetError::general("column layout does not match compaction")
 }
 
-fn single_run(sel: &WindowSelection) -> Option<std::ops::Range<usize>> {
-    let mut runs = sel.iter_runs();
-    let first = runs.next()?;
-    runs.next().is_none().then_some(first)
+#[inline]
+fn with_mask_chunks<R>(mask: MaskSlice<'_>, f: impl FnOnce(&BitChunks<'_>) -> R) -> R {
+    #[cfg(target_endian = "little")]
+    {
+        let chunks = mask.bit_chunks();
+        f(&chunks)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let bitmap = mask.to_le_bitmap();
+        let chunks = BitChunks::new(bitmap.mask().bytes(), 0, bitmap.len());
+        f(&chunks)
+    }
+}
+
+fn single_run(mask: MaskSlice<'_>) -> Option<std::ops::Range<usize>> {
+    let bounds = mask.selected_bounds()?;
+    (bounds.end - bounds.start == mask.selected()).then_some(bounds)
 }
 
 /// Moves a decoded column into selected-row order, keeping backing allocations
 /// via O(1) slicing when all rows or a single contiguous run are selected and
 /// compacting uniquely-owned fixed buffers in place when dense enough.
 pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) -> Result<IrColumn> {
+    compact_column_view(column, ty, sel.as_view())
+}
+
+/// Variant of [`compact_column`] accepting a borrowed [`SelectionView`] so
+/// callers holding a [`MaskSlice`] avoid materializing a [`WindowSelection`].
+pub(crate) fn compact_column_view(
+    column: IrColumn,
+    ty: &D,
+    sel: SelectionView<'_>,
+) -> Result<IrColumn> {
     if column.len() != sel.len() {
         return Err(invalid_layout());
     }
-    if sel.is_all() {
-        return Ok(column);
-    }
-    if sel.is_empty() {
-        return Ok(IrColumn::empty_for_type(ty)?);
-    }
-    if let Some(run) = single_run(sel) {
+    let mask = match sel {
+        SelectionView::All(_) => return Ok(column),
+        SelectionView::Empty(_) => return Ok(IrColumn::empty_for_type(ty)?),
+        SelectionView::Mask(mask) => mask,
+    };
+    if let Some(run) = single_run(mask) {
         return Ok(column.into_slice(run.start, run.len())?);
     }
-    let out_len = sel.selected_count();
+    compact_column_masked(column, ty, mask)
+}
+
+fn compact_column_masked(column: IrColumn, ty: &D, mask: MaskSlice<'_>) -> Result<IrColumn> {
+    let out_len = mask.selected();
     let (data, offset, len, validity) = column.into_parts();
     match data.into_fixed_raw() {
         Ok((raw, width, align_log2)) => {
-            let compacted = compact_fixed_raw(raw, width, align_log2, offset, len, sel)?;
-            let validity = compact_opt_validity(validity, sel)?;
+            let compacted = compact_fixed_raw(raw, width, align_log2, offset, len, mask)?;
+            let validity = compact_opt_validity(validity, mask)?;
             Ok(IrColumn::from_fixed(ty, compacted, 0, out_len, validity)?)
         }
         Err(IrData::Null) => Ok(IrColumn::from_null(out_len)),
         Err(IrData::Boolean(bits)) => {
             let chunks = BitChunks::new(bits.as_slice(), offset, len);
-            let out_bits = pack_selected_bits(chunks.iter_padded(), sel)?;
-            let validity = compact_opt_validity(validity, sel)?;
+            let out_bits = pack_selected_bits(chunks.iter_padded(), mask)?;
+            let validity = compact_opt_validity(validity, mask)?;
             Ok(IrColumn::from_bool(
                 RawBuf::from_vec(out_bits),
                 0,
@@ -72,37 +102,37 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
         }
         Err(IrData::Binary(leaf)) => {
             let (offs, vals) = leaf.into_parts();
-            let validity = compact_opt_validity(validity, sel)?;
-            compact_bytes(false, offs.as_slice(), vals.as_bytes(), sel, validity)
+            let validity = compact_opt_validity(validity, mask)?;
+            compact_bytes(false, offs.as_slice(), vals.as_bytes(), mask, validity)
         }
         Err(IrData::LargeBinary(leaf)) => {
             let (offs, vals) = leaf.into_parts();
-            let validity = compact_opt_validity(validity, sel)?;
-            compact_bytes(false, offs.as_slice(), vals.as_bytes(), sel, validity)
+            let validity = compact_opt_validity(validity, mask)?;
+            compact_bytes(false, offs.as_slice(), vals.as_bytes(), mask, validity)
         }
         Err(IrData::Utf8(leaf)) => {
             let (offs, vals) = leaf.into_parts();
-            let validity = compact_opt_validity(validity, sel)?;
-            compact_bytes(true, offs.as_slice(), vals.as_bytes(), sel, validity)
+            let validity = compact_opt_validity(validity, mask)?;
+            compact_bytes(true, offs.as_slice(), vals.as_bytes(), mask, validity)
         }
         Err(IrData::LargeUtf8(leaf)) => {
             let (offs, vals) = leaf.into_parts();
-            let validity = compact_opt_validity(validity, sel)?;
-            compact_bytes(true, offs.as_slice(), vals.as_bytes(), sel, validity)
+            let validity = compact_opt_validity(validity, mask)?;
+            compact_bytes(true, offs.as_slice(), vals.as_bytes(), mask, validity)
         }
         Err(IrData::BinaryView(leaf)) => {
             let (views, buffers, offset, len) = leaf.into_parts();
-            let raw = compact_fixed_raw(views.into_raw(), 16, 4, offset, len, sel)?;
+            let raw = compact_fixed_raw(views.into_raw(), 16, 4, offset, len, mask)?;
             let views = raw.try_into_typed::<u128>()?;
-            let validity = compact_opt_validity(validity, sel)?;
+            let validity = compact_opt_validity(validity, mask)?;
             // SAFETY: selected view descriptors are verbatim subsets of `leaf`.
             unsafe { build_view_column(false, views, buffers, 0, out_len, validity) }
         }
         Err(IrData::Utf8View(leaf)) => {
             let (views, buffers, offset, len) = leaf.into_parts();
-            let raw = compact_fixed_raw(views.into_raw(), 16, 4, offset, len, sel)?;
+            let raw = compact_fixed_raw(views.into_raw(), 16, 4, offset, len, mask)?;
             let views = raw.try_into_typed::<u128>()?;
-            let validity = compact_opt_validity(validity, sel)?;
+            let validity = compact_opt_validity(validity, mask)?;
             // SAFETY: selected view descriptors are verbatim subsets of `leaf`.
             unsafe { build_view_column(true, views, buffers, 0, out_len, validity) }
         }
@@ -110,13 +140,13 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
             let key = leaf.key_type();
             let (width, align_log2) = (key.byte_width(), key.align_log2());
             let (keys, values, offset, len, validity) = leaf.into_parts();
-            let raw = compact_fixed_raw(keys.into_raw(), width, align_log2, offset, len, sel)?;
-            let validity = compact_opt_validity(validity, sel)?;
+            let raw = compact_fixed_raw(keys.into_raw(), width, align_log2, offset, len, mask)?;
+            let validity = compact_opt_validity(validity, mask)?;
             // SAFETY: selected non-null keys are a subset of the validated `Dictionary`.
             unsafe { build_dict_column(key, raw, values, 0, out_len, validity) }
         }
         Err(container) => {
-            let validity = compact_opt_validity(validity, sel)?;
+            let validity = compact_opt_validity(validity, mask)?;
             match (ty, container) {
                 (D::Struct(fields), IrData::Struct(children)) if fields.len() == children.len() => {
                     let children = fields
@@ -128,23 +158,23 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
                             } else {
                                 child.into_slice(offset, len)?
                             };
-                            compact_column(windowed, f.data_type(), sel)
+                            compact_column_masked(windowed, f.data_type(), mask)
                         })
                         .collect::<Result<Vec<_>>>()?;
                     Ok(IrColumn::from_struct(children, 0, out_len, validity)?)
                 }
                 (_, IrData::List { offsets, child }) => {
-                    compact_list(ty, offsets.as_slice(), &child, sel, out_len, validity)
+                    compact_list(ty, offsets.as_slice(), &child, mask, out_len, validity)
                 }
                 (_, IrData::LargeList { offsets, child }) => {
-                    compact_list(ty, offsets.as_slice(), &child, sel, out_len, validity)
+                    compact_list(ty, offsets.as_slice(), &child, mask, out_len, validity)
                 }
                 (_, IrData::ListView { ranges, child }) => compact_list_view(
                     ty,
                     ranges.offsets_slice(),
                     ranges.sizes_slice(),
                     *child,
-                    sel,
+                    mask,
                     out_len,
                     validity,
                 ),
@@ -153,7 +183,7 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
                     ranges.offsets_slice(),
                     ranges.sizes_slice(),
                     *child,
-                    sel,
+                    mask,
                     out_len,
                     validity,
                 ),
@@ -169,7 +199,7 @@ pub(crate) fn compact_column(column: IrColumn, ty: &D, sel: &WindowSelection) ->
                     let child = if s == 0 {
                         IrColumn::empty_for_type(field.data_type())?
                     } else {
-                        let runs: Vec<_> = sel
+                        let runs: Vec<_> = mask
                             .iter_runs()
                             .map(|r| base + r.start * s..base + r.end * s)
                             .collect();
@@ -189,12 +219,12 @@ fn compact_list<O: GatherOffset>(
     ty: &D,
     offsets: &[O],
     child: &IrColumn,
-    sel: &WindowSelection,
+    mask: MaskSlice<'_>,
     out_len: usize,
     validity: Option<Validity>,
 ) -> Result<IrColumn> {
     let child_field = container_child_field(ty)?;
-    let plan = list_ranges(offsets, child.len(), out_len, sel.iter_runs())?;
+    let plan = list_ranges(offsets, child.len(), out_len, mask.iter_runs())?;
     let compacted_child = gather_child(child, &child_field, &plan.child_runs, plan.child_len)?;
     // SAFETY: `list_ranges` outputs rebased monotonic offsets bounded by `plan.child_len`.
     unsafe { build_list_column(ty, plan.offsets, compacted_child, out_len, validity) }
@@ -205,57 +235,39 @@ fn compact_list_view<O: GatherOffset>(
     src_offsets: &[O],
     src_sizes: &[O],
     child: IrColumn,
-    sel: &WindowSelection,
+    mask: MaskSlice<'_>,
     out_len: usize,
     validity: Option<Validity>,
 ) -> Result<IrColumn> {
-    let mut offsets = Vec::new();
-    let mut sizes = Vec::new();
-    reserve(&mut offsets, out_len)?;
-    reserve(&mut sizes, out_len)?;
-    for run in sel.iter_runs() {
-        offsets.extend_from_slice(&src_offsets[run.clone()]);
-        sizes.extend_from_slice(&src_sizes[run]);
-    }
     // SAFETY: every retained `(offset, size)` pair is verbatim from the validated column.
-    unsafe { build_list_view_column(ty, offsets, sizes, child, out_len, validity) }
+    unsafe {
+        gather_list_view_runs(
+            ty,
+            src_offsets,
+            src_sizes,
+            child,
+            out_len,
+            mask.iter_runs(),
+            validity,
+        )
+    }
 }
 
 fn compact_bytes<O: GatherOffset>(
     is_utf8: bool,
     src_offsets: &[O],
     src_values: &[u8],
-    sel: &WindowSelection,
+    mask: MaskSlice<'_>,
     validity: Option<Validity>,
 ) -> Result<IrColumn> {
-    let out_len = sel.selected_count();
-    let mut offsets = Vec::new();
-    reserve(&mut offsets, out_len + 1)?;
-    offsets.push(O::ZERO);
-    let mut total_bytes = 0usize;
-    for run in sel.iter_runs() {
-        let first = src_offsets[run.start].as_usize();
-        let last = src_offsets[run.end].as_usize();
-        total_bytes += last - first;
-        let base = *offsets.last().expect("seeded with zero");
-        for &raw in &src_offsets[run.start + 1..=run.end] {
-            offsets.push(base.checked_add_len(raw.as_usize() - first)?);
-        }
-    }
-    let mut values = Vec::<u8>::new();
-    reserve(&mut values, total_bytes)?;
-    for run in sel.iter_runs() {
-        let first = src_offsets[run.start].as_usize();
-        let last = src_offsets[run.end].as_usize();
-        values.extend_from_slice(&src_values[first..last]);
-    }
     // SAFETY: every copied run starts and ends on original validated offsets.
     unsafe {
-        build_bytes_column(
+        gather_byte_runs(
             is_utf8,
-            offsets,
-            RawBuf::from_vec(values),
-            out_len,
+            src_offsets,
+            src_values,
+            mask.selected(),
+            || mask.iter_runs(),
             validity,
         )
     }
@@ -281,9 +293,9 @@ fn try_compact_inplace_unit<U: Scalar>(
     width: usize,
     offset: usize,
     len: usize,
-    sel: &WindowSelection,
+    mask: MaskSlice<'_>,
 ) -> std::result::Result<RawBuf, RawBuf> {
-    let selected = sel.selected_count();
+    let selected = mask.selected();
     let keep_alloc =
         raw.allocation_size() <= INPLACE_SHRINK_BYTES || selected.saturating_mul(4) >= len;
     if !keep_alloc {
@@ -293,7 +305,7 @@ fn try_compact_inplace_unit<U: Scalar>(
     let unit = size_of::<U>();
     debug_assert!(width.is_multiple_of(unit));
     // SAFETY: `vec` is uniquely owned and covers `(offset + len) * width` bytes.
-    unsafe { compact_inplace_bytes(vec.as_mut_ptr().cast::<u8>(), width, offset, sel) };
+    unsafe { compact_inplace_bytes(vec.as_mut_ptr().cast::<u8>(), width, offset, mask) };
     vec.truncate(selected * (width / unit));
     Ok(RawBuf::from_vec(vec))
 }
@@ -304,25 +316,25 @@ fn compact_fixed_raw(
     align_log2: u8,
     offset: usize,
     len: usize,
-    sel: &WindowSelection,
+    mask: MaskSlice<'_>,
 ) -> Result<RawBuf> {
     let w = width as usize;
     if w == 0 {
         return Ok(RawBuf::empty());
     }
     let raw = match align_log2 {
-        0 => try_compact_inplace_unit::<u8>(raw, w, offset, len, sel),
-        1 => try_compact_inplace_unit::<u16>(raw, w, offset, len, sel),
-        2 => try_compact_inplace_unit::<u32>(raw, w, offset, len, sel),
-        3 => try_compact_inplace_unit::<u64>(raw, w, offset, len, sel),
-        4 => try_compact_inplace_unit::<u128>(raw, w, offset, len, sel),
+        0 => try_compact_inplace_unit::<u8>(raw, w, offset, len, mask),
+        1 => try_compact_inplace_unit::<u16>(raw, w, offset, len, mask),
+        2 => try_compact_inplace_unit::<u32>(raw, w, offset, len, mask),
+        3 => try_compact_inplace_unit::<u64>(raw, w, offset, len, mask),
+        4 => try_compact_inplace_unit::<u128>(raw, w, offset, len, mask),
         _ => return Err(invalid_layout()),
     };
     let raw = match raw {
         Ok(in_place) => return Ok(in_place),
         Err(shared) => shared,
     };
-    let out_len = sel.selected_count();
+    let out_len = mask.selected();
     let out_bytes = out_len.checked_mul(w).ok_or_else(invalid_layout)?;
     let src = &raw.as_bytes()[offset * w..(offset + len) * w];
     // SAFETY: `copy_selected_fixed` initializes all `out_len * w` bytes.
@@ -331,68 +343,20 @@ fn compact_fixed_raw(
             let aligned = matches!(w, 1 | 2 | 4 | 8 | 16)
                 && src.as_ptr().align_offset(w) == 0
                 && dst.align_offset(w) == 0;
-            copy_selected_fixed(src, w, aligned, len, sel, dst, out_len);
+            copy_selected_fixed(src, w, aligned, len, mask, dst, out_len);
             Ok(())
         })
     }
 }
 
-#[inline]
-unsafe fn compact_inplace_scattered<U: Copy>(ptr: *mut u8, start: usize, chunks: &BitChunks<'_>) {
-    let w = size_of::<U>();
-    let mut dst = 0usize;
-    let mut base = start;
-    for mut bits in chunks.iter_padded() {
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            // SAFETY: `dst <= base + tz` within the uniquely owned buffer.
-            unsafe {
-                let v = ptr.add((base + tz) * w).cast::<U>().read_unaligned();
-                ptr.add(dst * w).cast::<U>().write_unaligned(v);
-            }
-            dst += 1;
-        }
-        base += 64;
-    }
-}
-
-#[inline]
-unsafe fn compact_inplace_runs(ptr: *mut u8, width: usize, start: usize, sel: &WindowSelection) {
-    let mut dst = 0usize;
-    for run in sel.iter_runs() {
-        let src = start + run.start;
-        let count = run.len();
-        if dst != src && count != 0 {
-            // SAFETY: `dst < src` within the uniquely owned allocation.
-            unsafe { std::ptr::copy(ptr.add(src * width), ptr.add(dst * width), count * width) };
-        }
-        dst += count;
-    }
-}
-
-unsafe fn compact_inplace_bytes(ptr: *mut u8, width: usize, start: usize, sel: &WindowSelection) {
-    if sel.avg_run_len() < 8.0 && matches!(width, 1 | 2 | 4 | 8 | 16 | 32) {
-        let mask = sel.as_mask_slice().expect("scattered selection");
-        let chunks = mask.bit_chunks();
-        // SAFETY: caller guarantees owned bounds cover `start + sel.len()` slots.
-        unsafe {
-            match width {
-                1 => compact_inplace_scattered::<u8>(ptr, start, &chunks),
-                2 => compact_inplace_scattered::<u16>(ptr, start, &chunks),
-                4 => compact_inplace_scattered::<u32>(ptr, start, &chunks),
-                8 => compact_inplace_scattered::<u64>(ptr, start, &chunks),
-                16 => compact_inplace_scattered::<u128>(ptr, start, &chunks),
-                32 => compact_inplace_scattered::<[u128; 2]>(ptr, start, &chunks),
-                _ => unreachable!(),
-            }
-        }
-    } else {
-        // SAFETY: caller guarantees owned bounds cover `start + sel.len()` slots.
-        unsafe { compact_inplace_runs(ptr, width, start, sel) };
-    }
-}
-
+/// Copies selected `U`-sized lanes from `src` to `dst` in ascending bit order.
+///
+/// # Safety
+///
+/// `src` and `dst` may point into disjoint buffers or into the same uniquely
+/// owned raw allocation (with no overlapping references) provided every write
+/// address stays at or before its corresponding read address (`dst + out * w <=
+/// src + idx * w`), and both cover all addressed lanes.
 #[inline]
 unsafe fn copy_scattered_unaligned<U: Copy>(src: *const u8, chunks: &BitChunks<'_>, dst: *mut u8) {
     let w = size_of::<U>();
@@ -402,7 +366,7 @@ unsafe fn copy_scattered_unaligned<U: Copy>(src: *const u8, chunks: &BitChunks<'
         while bits != 0 {
             let tz = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            // SAFETY: `src` and `dst` are disjoint and cover all selected lanes.
+            // SAFETY: caller guarantees readable `src`, writable `dst`, and non-clobbering order.
             unsafe {
                 let v = src.add((base + tz) * w).cast::<U>().read_unaligned();
                 dst.add(out * w).cast::<U>().write_unaligned(v);
@@ -413,17 +377,64 @@ unsafe fn copy_scattered_unaligned<U: Copy>(src: *const u8, chunks: &BitChunks<'
     }
 }
 
+/// # Safety
+///
+/// `width` must be one of `1, 2, 4, 8, 16, 32`, and `src`/`dst` must satisfy
+/// [`copy_scattered_unaligned`].
+#[inline]
+unsafe fn dispatch_scattered(width: usize, src: *const u8, chunks: &BitChunks<'_>, dst: *mut u8) {
+    // SAFETY: forwarded from caller.
+    unsafe {
+        match width {
+            1 => copy_scattered_unaligned::<u8>(src, chunks, dst),
+            2 => copy_scattered_unaligned::<u16>(src, chunks, dst),
+            4 => copy_scattered_unaligned::<u32>(src, chunks, dst),
+            8 => copy_scattered_unaligned::<u64>(src, chunks, dst),
+            16 => copy_scattered_unaligned::<u128>(src, chunks, dst),
+            32 => copy_scattered_unaligned::<[u128; 2]>(src, chunks, dst),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[inline]
+unsafe fn compact_inplace_runs(ptr: *mut u8, width: usize, start: usize, mask: MaskSlice<'_>) {
+    let mut dst = 0usize;
+    for run in mask.iter_runs() {
+        let src = start + run.start;
+        let count = run.len();
+        if dst != src && count != 0 {
+            // SAFETY: `dst < src` within the uniquely owned allocation.
+            unsafe { std::ptr::copy(ptr.add(src * width), ptr.add(dst * width), count * width) };
+        }
+        dst += count;
+    }
+}
+
+unsafe fn compact_inplace_bytes(ptr: *mut u8, width: usize, start: usize, mask: MaskSlice<'_>) {
+    if mask.avg_run_len() < 8.0 && matches!(width, 1 | 2 | 4 | 8 | 16 | 32) {
+        with_mask_chunks(mask, |chunks| {
+            // SAFETY: both pointers derive from raw `ptr`, owned bounds cover
+            // `start + mask.len()` slots, and `out <= start + idx`.
+            unsafe { dispatch_scattered(width, ptr.add(start * width).cast_const(), chunks, ptr) };
+        });
+    } else {
+        // SAFETY: caller guarantees owned bounds cover `start + mask.len()` slots.
+        unsafe { compact_inplace_runs(ptr, width, start, mask) };
+    }
+}
+
 unsafe fn copy_selected_fixed(
     src: &[u8],
     width: usize,
     aligned: bool,
     len: usize,
-    sel: &WindowSelection,
+    mask: MaskSlice<'_>,
     mut dst: *mut u8,
     writable: usize,
 ) {
-    if sel.avg_run_len() >= 8.0 || !matches!(width, 1 | 2 | 4 | 8 | 16 | 32) {
-        for run in sel.iter_runs() {
+    if mask.avg_run_len() >= 8.0 || !matches!(width, 1 | 2 | 4 | 8 | 16 | 32) {
+        for run in mask.iter_runs() {
             let bytes = run.len() * width;
             // SAFETY: `src` and `dst` are disjoint and cover all selected runs.
             unsafe {
@@ -433,57 +444,39 @@ unsafe fn copy_selected_fixed(
         }
         return;
     }
-    #[cfg(target_endian = "little")]
-    let mask = sel.as_mask_slice().expect("scattered selection");
-    #[cfg(target_endian = "little")]
-    let chunks = mask.bit_chunks();
-    #[cfg(not(target_endian = "little"))]
-    let bitmap = sel.to_mask();
-    #[cfg(not(target_endian = "little"))]
-    let chunks = BitChunks::new(bitmap.mask().bytes(), 0, bitmap.len());
-    // SAFETY: `src` and `dst` are disjoint with `writable >= selected` elements.
-    unsafe {
-        if aligned {
-            let written = compact_copy_width(width, src.as_ptr(), len, &chunks, writable, dst);
-            debug_assert_eq!(written, writable);
-        } else {
-            match width {
-                1 => copy_scattered_unaligned::<u8>(src.as_ptr(), &chunks, dst),
-                2 => copy_scattered_unaligned::<u16>(src.as_ptr(), &chunks, dst),
-                4 => copy_scattered_unaligned::<u32>(src.as_ptr(), &chunks, dst),
-                8 => copy_scattered_unaligned::<u64>(src.as_ptr(), &chunks, dst),
-                16 => copy_scattered_unaligned::<u128>(src.as_ptr(), &chunks, dst),
-                32 => copy_scattered_unaligned::<[u128; 2]>(src.as_ptr(), &chunks, dst),
-                _ => unreachable!(),
+    with_mask_chunks(mask, |chunks| {
+        // SAFETY: `src` and `dst` are disjoint with `writable >= selected` elements.
+        unsafe {
+            if aligned {
+                let written = compact_copy_width(width, src.as_ptr(), len, chunks, writable, dst);
+                debug_assert_eq!(written, writable);
+            } else {
+                dispatch_scattered(width, src.as_ptr(), chunks, dst);
             }
         }
-    }
+    });
 }
 
 fn compact_opt_validity(
     validity: Option<Validity>,
-    sel: &WindowSelection,
+    keep: MaskSlice<'_>,
 ) -> Result<Option<Validity>> {
-    match validity {
-        Some(v) => compact_validity(v, sel),
-        None => Ok(None),
-    }
-}
-
-fn compact_mask(
-    mask: Option<par1_ir::Mask<'_>>,
-    sel: &WindowSelection,
-) -> Result<Option<Validity>> {
-    let Some(mask) = mask else {
+    let Some(v) = validity else {
         return Ok(None);
     };
-    if sel.avg_run_len() >= 8.0 {
-        let runs: Vec<_> = sel.iter_runs().collect();
-        return gather_validity_runs(Some(mask), &runs, sel.selected_count());
+    if v.len() != keep.len() {
+        return Err(invalid_layout());
+    }
+    compact_mask(v.mask(), keep)
+}
+
+fn compact_mask(mask: par1_ir::Mask<'_>, keep: MaskSlice<'_>) -> Result<Option<Validity>> {
+    if keep.avg_run_len() >= 8.0 {
+        let runs: Vec<_> = keep.iter_runs().collect();
+        return gather_validity_runs(Some(mask), &runs, keep.selected());
     }
     let chunks = BitChunks::new(mask.bytes(), mask.offset(), mask.len());
-    let mut builder = BitBufferBuilder::try_with_capacity(sel.selected_count())?;
-    let keep = sel.as_mask_slice().expect("scattered selection");
+    let mut builder = BitBufferBuilder::try_with_capacity(keep.selected())?;
     let mut null_count = 0;
     for_each_selected_validity(&keep, &chunks, |word, width| {
         builder.append_word(word, width);
@@ -506,23 +499,21 @@ pub(crate) fn compact_validity(
     if validity.len() != sel.len() {
         return Err(invalid_layout());
     }
-    if sel.is_empty() {
-        return Ok(None);
-    }
-    if sel.is_all() {
-        return Ok(validity.into_normalized());
-    }
-    if let Some(run) = single_run(sel) {
+    let keep = match sel.as_view() {
+        SelectionView::Empty(_) => return Ok(None),
+        SelectionView::All(_) => return Ok(validity.into_normalized()),
+        SelectionView::Mask(mask) => mask,
+    };
+    if let Some(run) = single_run(keep) {
         return Ok(validity
             .into_slice_lazy(run.start, run.len())?
             .and_then(Validity::into_normalized));
     }
-    compact_mask(Some(validity.mask()), sel)
+    compact_mask(validity.mask(), keep)
 }
 
-fn pack_selected_bits(words: impl Iterator<Item = u64>, sel: &WindowSelection) -> Result<Vec<u8>> {
-    let mut builder = BitBufferBuilder::try_with_capacity(sel.selected_count())?;
-    let keep = sel.as_mask_slice().expect("scattered selection");
+fn pack_selected_bits(words: impl Iterator<Item = u64>, keep: MaskSlice<'_>) -> Result<Vec<u8>> {
+    let mut builder = BitBufferBuilder::try_with_capacity(keep.selected())?;
     for_each_selected_word(&keep, words, |word, width| builder.append_word(word, width));
     Ok(builder.into_vec())
 }
@@ -570,45 +561,152 @@ fn for_each_selected_word(
     }
 }
 
+/// Action assigned to each original backing buffer when rewriting byte views.
+#[derive(Clone, Copy)]
+pub(crate) enum ViewBufPlan {
+    Drop,
+    Keep(u32),
+    Span { new_idx: u32, base: u32 },
+    Pack,
+}
+
+/// Per-slot validity query for [`rewrite_view_buffers`].
+pub(crate) trait SlotValidity: Copy {
+    fn is_valid(self, index: usize) -> bool;
+}
+
+/// Marks every view slot valid without branching.
+#[derive(Clone, Copy)]
+pub(crate) struct AllValidSlots;
+
+impl SlotValidity for AllValidSlots {
+    #[inline(always)]
+    fn is_valid(self, _index: usize) -> bool {
+        true
+    }
+}
+
+impl SlotValidity for Option<par1_ir::Mask<'_>> {
+    #[inline(always)]
+    fn is_valid(self, index: usize) -> bool {
+        self.is_none_or(|m| m.is_valid(index))
+    }
+}
+
+/// Rewrites out-of-line (`> 12`-byte) descriptors in `views` according to
+/// `plans`, copying entries routed to [`ViewBufPlan::Pack`] into buffers capped
+/// at `max_packed_bytes` (allocated lazily on demand via `alloc_packed` and
+/// finalized via `seal_packed`) while bounding buffer indices by `max_buf_idx`.
+/// Slots for which `valid.is_valid(i)` is `false` are zeroed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared view-buffer rewriter parameterized over caller buffer ownership"
+)]
+pub(crate) fn rewrite_view_buffers<V: SlotValidity, B>(
+    views: &mut [u128],
+    valid: V,
+    old_buffers: &[B],
+    plans: &[ViewBufPlan],
+    new_buffers: &mut Vec<B>,
+    max_packed_bytes: usize,
+    max_buf_idx: usize,
+    buf_bytes: impl Fn(&B) -> &[u8],
+    mut alloc_packed: impl FnMut() -> Result<Vec<u8>>,
+    mut seal_packed: impl FnMut(Vec<u8>) -> B,
+    mut on_overflow: impl FnMut() -> ParquetError,
+) -> Result<()> {
+    let mut packed = Vec::<u8>::new();
+    let mut packed_idx: Option<u32> = None;
+    for (i, v) in views.iter_mut().enumerate() {
+        if !valid.is_valid(i) {
+            *v = 0;
+            continue;
+        }
+        let len = *v as u32 as usize;
+        if len <= 12 {
+            continue;
+        }
+        let old_idx = (*v >> 64) as u32 as usize;
+        match plans[old_idx] {
+            ViewBufPlan::Keep(new_idx) => {
+                *v = (*v & !(u128::from(u32::MAX) << 64)) | (u128::from(new_idx) << 64);
+            }
+            ViewBufPlan::Span { new_idx, base } => {
+                let old_off = (*v >> 96) as u32;
+                let new_off = old_off - base;
+                let low64 = *v as u64;
+                *v = u128::from(low64) | (u128::from(new_idx) << 64) | (u128::from(new_off) << 96);
+            }
+            ViewBufPlan::Pack => {
+                let old_off = (*v >> 96) as u32 as usize;
+                let slice = &buf_bytes(&old_buffers[old_idx])[old_off..old_off + len];
+                if packed_idx.is_some() && packed.len().saturating_add(len) > max_packed_bytes {
+                    new_buffers.push(seal_packed(std::mem::take(&mut packed)));
+                    packed_idx = None;
+                }
+                let buf_idx = match packed_idx {
+                    Some(idx) => idx,
+                    None => {
+                        if packed.capacity() == 0 {
+                            packed = alloc_packed()?;
+                        }
+                        if new_buffers.len() > max_buf_idx {
+                            return Err(on_overflow());
+                        }
+                        let idx = new_buffers.len() as u32;
+                        packed_idx = Some(idx);
+                        idx
+                    }
+                };
+                if packed.len().saturating_add(len) > max_packed_bytes {
+                    return Err(on_overflow());
+                }
+                let new_off = packed.len() as u32;
+                packed.extend_from_slice(slice);
+                let low64 = *v as u64;
+                *v = u128::from(low64) | (u128::from(buf_idx) << 64) | (u128::from(new_off) << 96);
+            }
+            ViewBufPlan::Drop => unreachable!("long view referenced dropped buffer"),
+        }
+    }
+    if packed_idx.is_some() && !packed.is_empty() {
+        new_buffers.push(seal_packed(packed));
+    }
+    Ok(())
+}
+
 /// Drops unreferenced buffers from a `BinaryView` or `Utf8View` column and
 /// copies out-of-line bytes from sparse (`< 25%` live) backing buffers of at
 /// least `min_buf_bytes` that are not already shared by earlier joined windows.
 pub(crate) fn compact_sparse_view_column(
     col: IrColumn,
-    seen_view_bufs: &[(*const u8, usize)],
+    seen_view_bufs: &[(AllocId, usize, usize)],
     min_buf_bytes: usize,
     defer_selected: bool,
 ) -> Result<IrColumn> {
     if defer_selected {
         return Ok(col);
     }
-    let view_info = match col.data() {
-        IrData::BinaryView(leaf) if !leaf.buffers().is_empty() => {
-            Some((false, leaf.as_slice(), leaf.buffers()))
-        }
-        IrData::Utf8View(leaf) if !leaf.buffers().is_empty() => {
-            Some((true, leaf.as_slice(), leaf.buffers()))
-        }
-        _ => None,
-    };
-    let Some((is_utf8, views, buffers)) = view_info else {
+    let Some((is_utf8, views, buffers)) = view_parts(col.data()).filter(|(_, _, b)| !b.is_empty())
+    else {
         return Ok(col);
     };
     let plan = {
         let mut is_new_buf = Vec::with_capacity(buffers.len());
         let mut new_buf_bytes = 0usize;
         for b in buffers {
-            let key = (b.as_bytes().as_ptr(), b.len());
+            let key = (b.alloc_id(), b.offset(), b.len());
             let is_new = !seen_view_bufs.contains(&key);
             is_new_buf.push(is_new);
             if is_new {
-                new_buf_bytes = new_buf_bytes.saturating_add(key.1);
+                new_buf_bytes = new_buf_bytes.saturating_add(b.len());
             }
         }
         if new_buf_bytes == 0 {
             None
         } else {
             let valid = col.mask();
+            let mut buf_used = vec![false; buffers.len()];
             let mut total_live_bytes = 0usize;
             let mut new_live_bytes = 0usize;
             let mut any_stale_null_long = false;
@@ -621,6 +719,7 @@ pub(crate) fn compact_sparse_view_column(
                 if v_len > 12 {
                     total_live_bytes = total_live_bytes.saturating_add(v_len);
                     let old_idx = (v >> 64) as u32 as usize;
+                    buf_used[old_idx] = true;
                     if is_new_buf[old_idx] {
                         new_live_bytes = new_live_bytes.saturating_add(v_len);
                     }
@@ -629,16 +728,20 @@ pub(crate) fn compact_sparse_view_column(
             let should_compact = total_live_bytes == 0
                 || new_live_bytes == 0
                 || (new_buf_bytes >= min_buf_bytes
-                    && new_live_bytes.saturating_mul(4) < new_buf_bytes);
+                    && !ViewRetentionPolicy::COLUMN_COMPACT
+                        .min_live
+                        .meets(new_live_bytes, new_buf_bytes));
             should_compact.then_some((
                 is_new_buf,
+                buf_used,
                 total_live_bytes,
                 new_live_bytes,
                 any_stale_null_long,
             ))
         }
     };
-    let Some((is_new_buf, total_live_bytes, new_live_bytes, any_stale_null_long)) = plan else {
+    let Some((is_new_buf, buf_used, total_live_bytes, new_live_bytes, any_stale_null_long)) = plan
+    else {
         return Ok(col);
     };
     let (data, _, _, validity) = col.into_parts();
@@ -651,68 +754,42 @@ pub(crate) fn compact_sparse_view_column(
         // SAFETY: no active descriptor exceeds 12 inline bytes.
         return unsafe { build_view_column(is_utf8, views, Box::new([]), offset, len, validity) };
     }
-    let active = &views.as_slice()[offset..offset + len];
-    let valid = validity.as_ref().map(Validity::mask);
-    let mut new_views = Vec::with_capacity(len);
+    let mut plans = vec![ViewBufPlan::Drop; buffers.len()];
     let mut new_buffers: Vec<RawBuf> = Vec::new();
-    let mut seen_remap: Vec<Option<u32>> = vec![None; buffers.len()];
-    let mut packed = Vec::<u8>::new();
-    let mut packed_idx: Option<u32> = None;
-    for (i, &v) in active.iter().enumerate() {
-        if valid.is_some_and(|m| !m.is_valid(i)) {
-            new_views.push(0);
+    for (i, buf) in buffers.iter().enumerate() {
+        if !buf_used[i] {
             continue;
         }
-        let v_len = v as u32 as usize;
-        if v_len <= 12 {
-            new_views.push(v);
-            continue;
+        if !is_new_buf[i] {
+            let idx = checked_view_buf_index(new_buffers.len()).ok_or_else(invalid_layout)?;
+            new_buffers.push(buf.clone());
+            plans[i] = ViewBufPlan::Keep(idx);
+        } else {
+            plans[i] = ViewBufPlan::Pack;
         }
-        let old_idx = (v >> 64) as u32 as usize;
-        if !is_new_buf[old_idx] {
-            let new_idx = match seen_remap[old_idx] {
-                Some(idx) => idx,
-                None => {
-                    let idx =
-                        i32::try_from(new_buffers.len()).map_err(|_| invalid_layout())? as u32;
-                    new_buffers.push(buffers[old_idx].clone());
-                    seen_remap[old_idx] = Some(idx);
-                    idx
-                }
-            };
-            new_views.push((v & !(u128::from(u32::MAX) << 64)) | (u128::from(new_idx) << 64));
-            continue;
-        }
-        let old_off = (v >> 96) as u32 as usize;
-        let bytes = &buffers[old_idx].as_bytes()[old_off..old_off + v_len];
-        if packed_idx.is_some() && i32::try_from(packed.len().saturating_add(v_len)).is_err() {
-            let slot = packed_idx.take().expect("checked") as usize;
-            new_buffers[slot] = RawBuf::from_vec(std::mem::take(&mut packed));
-        }
-        let buf_idx = match packed_idx {
-            Some(idx) => idx,
-            None => {
-                if packed.capacity() == 0 {
-                    packed.reserve(new_live_bytes.min(i32::MAX as usize));
-                }
-                let idx = i32::try_from(new_buffers.len()).map_err(|_| invalid_layout())? as u32;
-                new_buffers.push(RawBuf::empty());
-                packed_idx = Some(idx);
-                idx
+    }
+    let mut new_views = views.as_slice()[offset..offset + len].to_vec();
+    let valid = validity.as_ref().map(Validity::mask);
+    let mut first_pack = true;
+    rewrite_view_buffers(
+        &mut new_views,
+        valid,
+        &buffers,
+        &plans,
+        &mut new_buffers,
+        MAX_VIEW_OFFSET,
+        MAX_VIEW_BUF_INDEX,
+        RawBuf::as_bytes,
+        || {
+            let mut buf = Vec::new();
+            if std::mem::take(&mut first_pack) {
+                buf.reserve(new_live_bytes.min(MAX_VIEW_OFFSET));
             }
-        };
-        let new_off = i32::try_from(packed.len()).map_err(|_| invalid_layout())? as u32;
-        if i32::try_from(packed.len().saturating_add(v_len)).is_err() {
-            return Err(invalid_layout());
-        }
-        packed.extend_from_slice(bytes);
-        let low64 = v as u64;
-        new_views
-            .push(u128::from(low64) | (u128::from(buf_idx) << 64) | (u128::from(new_off) << 96));
-    }
-    if let Some(slot) = packed_idx {
-        new_buffers[slot as usize] = RawBuf::from_vec(packed);
-    }
+            Ok(buf)
+        },
+        RawBuf::from_vec,
+        invalid_layout,
+    )?;
     // SAFETY: every non-null long view points at verbatim bytes copied from `buffers`,
     // inline views are unchanged, and null slots are set to valid empty view `0`.
     unsafe {

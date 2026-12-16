@@ -4,16 +4,19 @@
 use std::ops::Range;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::bit::{BitChunks, BitWordSink, BitWordWriter};
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::{AllocId, IrBuf, RawBuf};
 use par1_ir::column::Scalar;
 use par1_ir::offset::{ListViewRanges, Offsets};
 use par1_ir::schema::{DictKey, IrField, IrType as D, fixed_layout_of};
 use par1_ir::values::{
-    BinaryValues, BinaryViews, DictKeys, Dictionary, SharedDict, Utf8Values, Utf8Views,
+    BinaryValues, BinaryViews, DictId, DictKeys, Dictionary, SharedDict, Utf8Values, Utf8Views,
 };
 use par1_ir::{IrColumn, IrData, Mask, Offset, Validity};
 use par1_kernel::bitpack::low_bits;
+
+use crate::value::extent::checked_view_buf_index;
 
 /// A contiguous slice of rows from a validated column, or `None` for padding.
 #[derive(Clone, Copy)]
@@ -108,41 +111,43 @@ pub(crate) fn reinterpret_values<T: Scalar, U: Scalar>(values: IrBuf<T>) -> IrBu
     }
 }
 
+struct CountingBitSink {
+    bits: BitBufferBuilder,
+    nulls: usize,
+}
+
+impl BitWordSink for CountingBitSink {
+    #[inline(always)]
+    fn write_word(&mut self, word: u64) {
+        self.nulls += word.count_zeros() as usize;
+        self.bits.append_word(word, 64);
+    }
+
+    #[inline(always)]
+    fn write_tail(&mut self, word: u64, bits: u32) {
+        self.nulls += (bits - word.count_ones()) as usize;
+        self.bits.append_word(word, bits as usize);
+    }
+}
+
 /// Word-buffered bitmap accumulator tracking the exact cleared-bit count.
 pub(crate) struct ValidityBuilder {
-    bits: BitBufferBuilder,
-    pending: u64,
-    width: usize,
-    nulls: usize,
+    writer: BitWordWriter<CountingBitSink>,
 }
 
 impl ValidityBuilder {
     pub(crate) fn new(len: usize) -> Result<Self> {
         Ok(Self {
-            bits: BitBufferBuilder::try_with_capacity(len)?,
-            pending: 0,
-            width: 0,
-            nulls: 0,
+            writer: BitWordWriter::new(CountingBitSink {
+                bits: BitBufferBuilder::try_with_capacity(len)?,
+                nulls: 0,
+            }),
         })
     }
 
     #[inline]
     pub(crate) fn append(&mut self, word: u64, width: usize) {
-        let room = 64 - self.width;
-        self.pending |= word << self.width;
-        if width < room {
-            self.width += width;
-        } else {
-            self.flush(64);
-            self.pending = if width == room { 0 } else { word >> room };
-            self.width = width - room;
-        }
-    }
-
-    #[inline]
-    fn flush(&mut self, width: usize) {
-        self.nulls += width - self.pending.count_ones() as usize;
-        self.bits.append_word(self.pending, width);
+        self.writer.push_bits(word, width as u32);
     }
 
     pub(crate) fn copy_bits(&mut self, bytes: &[u8], offset: usize, len: usize) {
@@ -159,13 +164,8 @@ impl ValidityBuilder {
             self.append((word >> shift) & low_bits(len as u32), len);
             return;
         }
-        let chunks = par1_ir::bit::BitChunks::new(bytes, offset, len);
-        for i in 0..chunks.chunk_len() {
-            self.append(chunks.chunk(i), 64);
-        }
-        let rem = chunks.remainder_len();
-        if rem != 0 {
-            self.append(chunks.remainder_bits(), rem);
+        for (word, width) in BitChunks::new(bytes, offset, len).iter_sized() {
+            self.append(word, width);
         }
     }
 
@@ -180,13 +180,10 @@ impl ValidityBuilder {
         }
     }
 
-    pub(crate) fn finish_raw(mut self) -> (RawBuf, usize, usize) {
-        if self.width != 0 {
-            self.flush(self.width);
-        }
-        let nulls = self.nulls;
-        let (bits, len) = self.bits.finish();
-        (RawBuf::from_vec(bits), len, nulls)
+    pub(crate) fn finish_raw(self) -> (RawBuf, usize, usize) {
+        let sink = self.writer.finish();
+        let (bits, len) = sink.bits.finish();
+        (RawBuf::from_vec(bits), len, sink.nulls)
     }
 
     pub(crate) fn finish_validity(self) -> Result<Option<Validity>> {
@@ -246,6 +243,9 @@ pub(crate) trait GatherOffset: Offset + Scalar {
     fn from_len(len: usize) -> Result<Self>;
     fn checked_add_len(self, delta: usize) -> Result<Self>;
     fn max_usize() -> usize;
+    fn bytes_parts(data: &IrData, is_utf8: bool) -> Option<(&[Self], &[u8])>;
+    fn list_parts(data: &IrData) -> Option<(&[Self], &IrColumn)>;
+    fn list_view_parts(data: &IrData) -> Option<(&[Self], &[Self], &IrColumn)>;
 }
 
 impl GatherOffset for i32 {
@@ -268,6 +268,34 @@ impl GatherOffset for i32 {
     #[inline]
     fn max_usize() -> usize {
         Self::MAX as usize
+    }
+
+    #[inline]
+    fn bytes_parts(data: &IrData, is_utf8: bool) -> Option<(&[Self], &[u8])> {
+        let bin = match (data, is_utf8) {
+            (IrData::Binary(leaf), false) => leaf,
+            (IrData::Utf8(leaf), true) => leaf.as_binary(),
+            _ => return None,
+        };
+        Some((bin.offsets().as_slice(), bin.values().as_bytes()))
+    }
+
+    #[inline]
+    fn list_parts(data: &IrData) -> Option<(&[Self], &IrColumn)> {
+        match data {
+            IrData::List { offsets, child } => Some((offsets.as_slice(), child.as_ref())),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn list_view_parts(data: &IrData) -> Option<(&[Self], &[Self], &IrColumn)> {
+        match data {
+            IrData::ListView { ranges, child } => {
+                Some((ranges.offsets_slice(), ranges.sizes_slice(), child.as_ref()))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -292,6 +320,132 @@ impl GatherOffset for i64 {
     fn max_usize() -> usize {
         Self::MAX as usize
     }
+
+    #[inline]
+    fn bytes_parts(data: &IrData, is_utf8: bool) -> Option<(&[Self], &[u8])> {
+        let bin = match (data, is_utf8) {
+            (IrData::LargeBinary(leaf), false) => leaf,
+            (IrData::LargeUtf8(leaf), true) => leaf.as_binary(),
+            _ => return None,
+        };
+        Some((bin.offsets().as_slice(), bin.values().as_bytes()))
+    }
+
+    #[inline]
+    fn list_parts(data: &IrData) -> Option<(&[Self], &IrColumn)> {
+        match data {
+            IrData::LargeList { offsets, child } => Some((offsets.as_slice(), child.as_ref())),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn list_view_parts(data: &IrData) -> Option<(&[Self], &[Self], &IrColumn)> {
+        match data {
+            IrData::LargeListView { ranges, child } => {
+                Some((ranges.offsets_slice(), ranges.sizes_slice(), child.as_ref()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Projects `BinaryView` or `Utf8View` storage as `(is_utf8, views, buffers)`.
+#[inline]
+pub(crate) fn view_parts(data: &IrData) -> Option<(bool, &[u128], &[RawBuf])> {
+    match data {
+        IrData::BinaryView(leaf) => Some((false, leaf.as_slice(), leaf.buffers())),
+        IrData::Utf8View(leaf) => {
+            let bin = leaf.as_binary();
+            Some((true, bin.as_slice(), bin.buffers()))
+        }
+        _ => None,
+    }
+}
+
+/// Copies validated offset-encoded byte runs yielded identically on each call
+/// to `make_runs` into a rebased column of `out_len` rows.
+///
+/// # Safety
+///
+/// `src_offs` must be non-empty, monotonic, non-negative, and bounded by
+/// `src_vals.len()`. `make_runs()` must yield identical runs on both passes,
+/// totaling `out_len` rows with every endpoint `<= src_offs.len() - 1`. When
+/// `is_utf8` is `true`, every addressed slot must be valid UTF-8.
+pub(crate) unsafe fn gather_byte_runs<O, I>(
+    is_utf8: bool,
+    src_offs: &[O],
+    src_vals: &[u8],
+    out_len: usize,
+    make_runs: impl Fn() -> I,
+    validity: Option<Validity>,
+) -> Result<IrColumn>
+where
+    O: GatherOffset,
+    I: Iterator<Item = Range<usize>>,
+{
+    let mut offsets = Vec::new();
+    reserve(&mut offsets, out_len.checked_add(1).ok_or_else(invalid)?)?;
+    offsets.push(O::ZERO);
+    let mut total_bytes = 0usize;
+    for run in make_runs() {
+        let first = src_offs[run.start].as_usize();
+        let last = src_offs[run.end].as_usize();
+        total_bytes = total_bytes.checked_add(last - first).ok_or_else(invalid)?;
+        let base = *offsets.last().expect("seeded with zero");
+        for &raw in &src_offs[run.start + 1..=run.end] {
+            offsets.push(base.checked_add_len(raw.as_usize() - first)?);
+        }
+    }
+    let mut values = Vec::<u8>::new();
+    reserve(&mut values, total_bytes)?;
+    for run in make_runs() {
+        let first = src_offs[run.start].as_usize();
+        let last = src_offs[run.end].as_usize();
+        if first != last {
+            values.extend_from_slice(&src_vals[first..last]);
+        }
+    }
+    // SAFETY: `offsets` begins at zero, increases monotonically to `values.len()`,
+    // and copies complete slots verbatim from a validated source column.
+    unsafe {
+        build_bytes_column(
+            is_utf8,
+            offsets,
+            RawBuf::from_vec(values),
+            out_len,
+            validity,
+        )
+    }
+}
+
+/// Copies verbatim list-view `(offset, size)` pairs for the rows covered by
+/// `runs` (totaling `out_len` rows) while retaining `child`.
+///
+/// # Safety
+///
+/// Every range yielded by `runs` must be in bounds of `src_offsets` and
+/// `src_sizes`, totaling `out_len` rows, and every addressed `(offset, size)`
+/// pair must be non-negative with sum `<= child.len()`.
+pub(crate) unsafe fn gather_list_view_runs<O: GatherOffset>(
+    ty: &D,
+    src_offsets: &[O],
+    src_sizes: &[O],
+    child: IrColumn,
+    out_len: usize,
+    runs: impl Iterator<Item = Range<usize>>,
+    validity: Option<Validity>,
+) -> Result<IrColumn> {
+    let mut offsets = Vec::new();
+    let mut sizes = Vec::new();
+    reserve(&mut offsets, out_len)?;
+    reserve(&mut sizes, out_len)?;
+    for run in runs {
+        offsets.extend_from_slice(&src_offsets[run.clone()]);
+        sizes.extend_from_slice(&src_sizes[run]);
+    }
+    // SAFETY: every retained `(offset, size)` pair is verbatim from the validated source column.
+    unsafe { build_list_view_column(ty, offsets, sizes, child, out_len, validity) }
 }
 
 /// Rebased offsets and merged child source runs for list selection/compaction.
@@ -628,45 +782,12 @@ fn gather_bytes<O: GatherOffset>(
     for span in spans {
         match span.source {
             Some((col, start)) => {
-                let (src_offs, src_vals) = match (col.data(), is_utf8, O::IS_LARGE) {
-                    (IrData::Binary(leaf), false, false) => {
-                        let o = leaf.offsets().as_slice();
-                        // SAFETY: `!O::IS_LARGE`, so `O` is `i32`.
-                        (
-                            unsafe { std::slice::from_raw_parts(o.as_ptr().cast::<O>(), o.len()) },
-                            leaf.values(),
-                        )
-                    }
-                    (IrData::Utf8(leaf), true, false) => {
-                        let o = leaf.offsets().as_slice();
-                        // SAFETY: `!O::IS_LARGE`, so `O` is `i32`.
-                        (
-                            unsafe { std::slice::from_raw_parts(o.as_ptr().cast::<O>(), o.len()) },
-                            leaf.values(),
-                        )
-                    }
-                    (IrData::LargeBinary(leaf), false, true) => {
-                        let o = leaf.offsets().as_slice();
-                        // SAFETY: `O::IS_LARGE`, so `O` is `i64`.
-                        (
-                            unsafe { std::slice::from_raw_parts(o.as_ptr().cast::<O>(), o.len()) },
-                            leaf.values(),
-                        )
-                    }
-                    (IrData::LargeUtf8(leaf), true, true) => {
-                        let o = leaf.offsets().as_slice();
-                        // SAFETY: `O::IS_LARGE`, so `O` is `i64`.
-                        (
-                            unsafe { std::slice::from_raw_parts(o.as_ptr().cast::<O>(), o.len()) },
-                            leaf.values(),
-                        )
-                    }
-                    _ => return Err(invalid()),
-                };
+                let (src_offs, src_vals) =
+                    O::bytes_parts(col.data(), is_utf8).ok_or_else(invalid)?;
                 let range = append_list_offsets(src_offs, start, span.len, &mut offsets)?;
                 if !range.is_empty() {
                     total_bytes = total_bytes.checked_add(range.len()).ok_or_else(invalid)?;
-                    slices.push(&src_vals.as_bytes()[range]);
+                    slices.push(&src_vals[range]);
                 }
             }
             None => {
@@ -700,11 +821,10 @@ fn remap_views_spans(
             out_views.resize(out_views.len() + span.len, 0);
             continue;
         };
-        let (views, buffers) = match (col.data(), is_utf8) {
-            (IrData::BinaryView(leaf), false) => (leaf.as_slice(), leaf.buffers()),
-            (IrData::Utf8View(leaf), true) => (leaf.as_slice(), leaf.buffers()),
-            _ => return Err(invalid()),
-        };
+        let (found_utf8, views, buffers) = view_parts(col.data()).ok_or_else(invalid)?;
+        if found_utf8 != is_utf8 {
+            return Err(invalid());
+        }
         let slice = &views[start..start + span.len];
         if buffers.is_empty() {
             out_views.extend_from_slice(slice);
@@ -732,9 +852,9 @@ fn remap_views_spans(
                 let mapped = if let Some(&(_, existing)) = seen.iter().find(|&&(k, _)| k == key) {
                     existing
                 } else {
-                    let next = i32::try_from(out_bufs.len()).map_err(|_| {
+                    let next = checked_view_buf_index(out_bufs.len()).ok_or_else(|| {
                         ParquetError::invalid_input("byte-view buffer count exceeds i32::MAX")
-                    })? as u32;
+                    })?;
                     out_bufs.push(buf.clone());
                     seen.push((key, next));
                     next
@@ -804,11 +924,137 @@ fn gather_dict_keys_raw(
     Ok((raw, shared.cloned(), padding))
 }
 
+#[cold]
+#[inline(never)]
+fn invalid_dict_merge() -> ParquetError {
+    ParquetError::invalid_input("column layout or range does not match native concatenation")
+}
+
+#[cold]
+#[inline(never)]
+fn dict_key_overflow(key: usize) -> ParquetError {
+    ParquetError::invalid_input_fmt(format_args!("Dictionary key {key} overflows key type"))
+}
+
+/// Largest non-negative index representable by `key`.
+pub(crate) const fn dict_key_max(key: DictKey) -> u64 {
+    match key {
+        DictKey::I8 => i8::MAX as u64,
+        DictKey::I16 => i16::MAX as u64,
+        DictKey::I32 => i32::MAX as u64,
+        DictKey::I64 => i64::MAX as u64,
+        DictKey::U8 => u8::MAX as u64,
+        DictKey::U16 => u16::MAX as u64,
+        DictKey::U32 => u32::MAX as u64,
+        DictKey::U64 => u64::MAX,
+    }
+}
+
+#[inline]
+unsafe fn write_dict_key(key: DictKey, ptr: *mut u8, value: u64) {
+    // SAFETY: caller guarantees `ptr` is valid for `key.byte_width()` writable bytes.
+    unsafe {
+        match key {
+            DictKey::I8 | DictKey::U8 => ptr.write(value as u8),
+            DictKey::I16 | DictKey::U16 => ptr.cast::<u16>().write_unaligned(value as u16),
+            DictKey::I32 | DictKey::U32 => ptr.cast::<u32>().write_unaligned(value as u32),
+            DictKey::I64 | DictKey::U64 => ptr.cast::<u64>().write_unaligned(value),
+        }
+    }
+}
+
+fn try_merge_dicts(
+    key: DictKey,
+    value_ty: &D,
+    ordered: bool,
+    spans: &[Span<'_>],
+    len: usize,
+    validity: &mut Option<Validity>,
+) -> Result<Option<IrColumn>> {
+    let mut first_id: Option<DictId> = None;
+    let mut all_shared = true;
+    let mut dict_spans = Vec::with_capacity(spans.len());
+    let mut bases = Vec::with_capacity(spans.len());
+    let mut total_dict = 0usize;
+    for span in spans {
+        let (col, _) = span.source.ok_or_else(invalid_dict_merge)?;
+        let IrData::Dict(dict) = col.data() else {
+            return Err(invalid_dict_merge());
+        };
+        if dict.key_type() != key || dict.values().values().validate_type(value_ty).is_err() {
+            return Err(invalid_dict_merge());
+        }
+        let id = dict.values().id();
+        match first_id {
+            None => first_id = Some(id),
+            Some(prior) if prior != id => all_shared = false,
+            Some(_) => {}
+        }
+        bases.push(total_dict);
+        let vals = dict.values().values();
+        dict_spans.push(Span {
+            source: Some((vals, 0)),
+            len: vals.len(),
+        });
+        total_dict = total_dict
+            .checked_add(vals.len())
+            .ok_or_else(invalid_dict_merge)?;
+    }
+    if all_shared {
+        return Ok(None);
+    }
+    if ordered {
+        return Err(invalid_dict_merge());
+    }
+    let (width, align_log2) = (key.byte_width(), key.align_log2());
+    let w = width as usize;
+    let max_key = dict_key_max(key);
+    let total_bytes = len.checked_mul(w).ok_or_else(invalid_dict_merge)?;
+    // SAFETY: loop initializes every `w`-byte lane for `0..len`.
+    let keys_raw = unsafe {
+        build_aligned_raw(total_bytes, align_log2, |mut dst| {
+            for (span, &base) in spans.iter().zip(&bases) {
+                let (col, start) = span.source.expect("checked above");
+                let IrData::Dict(dict) = col.data() else {
+                    unreachable!("checked above");
+                };
+                let keys = dict.keys_ref();
+                let valid = col.mask();
+                for i in 0..span.len {
+                    let row = start + i;
+                    let out_val = if valid.is_none_or(|m| m.is_valid(row)) {
+                        let key_idx = keys.get_usize(row).ok_or_else(invalid_dict_merge)?;
+                        let remapped = base.checked_add(key_idx).ok_or_else(invalid_dict_merge)?;
+                        let as_u64 =
+                            u64::try_from(remapped).map_err(|_| dict_key_overflow(remapped))?;
+                        if as_u64 > max_key {
+                            return Err(dict_key_overflow(remapped));
+                        }
+                        as_u64
+                    } else {
+                        0
+                    };
+                    write_dict_key(key, dst, out_val);
+                    dst = dst.add(w);
+                }
+            }
+            Ok(())
+        })?
+    };
+    let merged_values = gather_inner(value_ty, false, &dict_spans, true)?;
+    let shared = SharedDict::new(merged_values);
+    // SAFETY: every non-null remapped key indexes into `merged_values`.
+    Ok(Some(unsafe {
+        build_dict_column(key, keys_raw, shared, 0, len, validity.take())?
+    }))
+}
+
 fn gather_list<O: GatherOffset>(
     ty: &D,
     spans: &[Span<'_>],
     len: usize,
     validity: Option<Validity>,
+    merge_dicts: bool,
 ) -> Result<IrColumn> {
     let child_field = container_child_field(ty)?;
     let mut offsets = Vec::new();
@@ -818,25 +1064,7 @@ fn gather_list<O: GatherOffset>(
     for span in spans {
         match span.source {
             Some((col, start)) => {
-                let (src_offs, child_col) = match (col.data(), O::IS_LARGE) {
-                    (IrData::List { offsets, child }, false) => {
-                        let o = offsets.as_slice();
-                        // SAFETY: `!O::IS_LARGE`, so `O` is `i32`.
-                        (
-                            unsafe { std::slice::from_raw_parts(o.as_ptr().cast::<O>(), o.len()) },
-                            child.as_ref(),
-                        )
-                    }
-                    (IrData::LargeList { offsets, child }, true) => {
-                        let o = offsets.as_slice();
-                        // SAFETY: `O::IS_LARGE`, so `O` is `i64`.
-                        (
-                            unsafe { std::slice::from_raw_parts(o.as_ptr().cast::<O>(), o.len()) },
-                            child.as_ref(),
-                        )
-                    }
-                    _ => return Err(invalid()),
-                };
+                let (src_offs, child_col) = O::list_parts(col.data()).ok_or_else(invalid)?;
                 let range = append_list_offsets(src_offs, start, span.len, &mut offsets)?;
                 if !range.is_empty() {
                     child_spans.push(Span {
@@ -851,10 +1079,11 @@ fn gather_list<O: GatherOffset>(
             }
         }
     }
-    let child = gather(
+    let child = gather_inner(
         child_field.data_type(),
-        child_field.is_nullable(),
+        !merge_dicts && child_field.is_nullable(),
         &child_spans,
+        merge_dicts,
     )?;
     // SAFETY: rebased offsets remain monotonic and bounded by `child.len()`.
     unsafe { build_list_column(ty, offsets, child, len, validity) }
@@ -865,6 +1094,7 @@ fn gather_list_view<O: GatherOffset>(
     spans: &[Span<'_>],
     len: usize,
     validity: Option<Validity>,
+    merge_dicts: bool,
 ) -> Result<IrColumn> {
     let child_field = container_child_field(ty)?;
     let mut offsets = Vec::new();
@@ -882,33 +1112,8 @@ fn gather_list_view<O: GatherOffset>(
             sizes.resize(sizes.len() + span.len, O::ZERO);
             continue;
         };
-        let (src_offs, src_sizes, child_col) = match (col.data(), O::IS_LARGE) {
-            (IrData::ListView { ranges, child }, false) => {
-                let o = ranges.offsets_slice();
-                let s = ranges.sizes_slice();
-                // SAFETY: `!O::IS_LARGE`, so `O` is `i32`.
-                unsafe {
-                    (
-                        std::slice::from_raw_parts(o.as_ptr().cast::<O>(), o.len()),
-                        std::slice::from_raw_parts(s.as_ptr().cast::<O>(), s.len()),
-                        child.as_ref(),
-                    )
-                }
-            }
-            (IrData::LargeListView { ranges, child }, true) => {
-                let o = ranges.offsets_slice();
-                let s = ranges.sizes_slice();
-                // SAFETY: `O::IS_LARGE`, so `O` is `i64`.
-                unsafe {
-                    (
-                        std::slice::from_raw_parts(o.as_ptr().cast::<O>(), o.len()),
-                        std::slice::from_raw_parts(s.as_ptr().cast::<O>(), s.len()),
-                        child.as_ref(),
-                    )
-                }
-            }
-            _ => return Err(invalid()),
-        };
+        let (src_offs, src_sizes, child_col) =
+            O::list_view_parts(col.data()).ok_or_else(invalid)?;
         let base_off = O::from_len(child_base)?;
         for i in start..start + span.len {
             let sz = src_sizes[i];
@@ -932,10 +1137,11 @@ fn gather_list_view<O: GatherOffset>(
                 .ok_or_else(invalid)?;
         }
     }
-    let child = gather(
+    let child = gather_inner(
         child_field.data_type(),
-        child_field.is_nullable(),
+        !merge_dicts && child_field.is_nullable(),
         &child_spans,
+        merge_dicts,
     )?;
     // SAFETY: each non-empty view was rebased onto its copied child span.
     unsafe { build_list_view_column(ty, offsets, sizes, child, len, validity) }
@@ -960,6 +1166,17 @@ pub(crate) fn validate_spans(spans: &[Span<'_>]) -> Result<usize> {
 /// Gathers rows in span order, filling `None` spans with null rows (when
 /// `nullable`) or zero-initialized valid placeholders (when `!nullable`).
 pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrColumn> {
+    gather_inner(ty, nullable, spans, false)
+}
+
+/// Gathers rows in span order without padding, concatenating heterogeneous
+/// unordered dictionary value tables and remapping keys when spans do not share
+/// a [`SharedDict`].
+pub(crate) fn gather_merging_dicts(ty: &D, spans: &[Span<'_>]) -> Result<IrColumn> {
+    gather_inner(ty, false, spans, true)
+}
+
+fn gather_inner(ty: &D, nullable: bool, spans: &[Span<'_>], merge_dicts: bool) -> Result<IrColumn> {
     let len = validate_spans(spans)?;
     if len == 0 && spans.iter().all(|s| s.source.is_none()) {
         return Ok(IrColumn::empty_for_type(ty)?);
@@ -967,7 +1184,7 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
     if matches!(ty, D::Null) {
         return Ok(IrColumn::from_null(len));
     }
-    let validity = gather_validity(spans, len, nullable)?;
+    let mut validity = gather_validity(spans, len, nullable)?;
     if let Some((width, align_log2)) = fixed_layout_of(ty) {
         // SAFETY: `validate_spans(spans)` already verified every span fits its
         // source column and sums to `len`.
@@ -1003,7 +1220,17 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
             // type with rebased non-negative i32 buffer indices.
             unsafe { build_view_column(is_utf8, views, buffers, 0, len, validity) }
         }
-        D::Dict { key, value, .. } => {
+        D::Dict {
+            key,
+            value,
+            ordered,
+        } => {
+            if merge_dicts
+                && let Some(merged) =
+                    try_merge_dicts(*key, value, *ordered, spans, len, &mut validity)?
+            {
+                return Ok(merged);
+            }
             let (keys_raw, shared, padding) = gather_dict_keys_raw(*key, spans, len)?;
             if shared
                 .as_ref()
@@ -1051,18 +1278,19 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
                         len: span.len,
                     });
                 }
-                out_children.push(gather(
+                out_children.push(gather_inner(
                     field.data_type(),
-                    field.is_nullable(),
+                    !merge_dicts && field.is_nullable(),
                     &child_spans,
+                    merge_dicts,
                 )?);
             }
             Ok(IrColumn::from_struct(out_children, 0, len, validity)?)
         }
-        D::List(_) | D::Map(_) => gather_list::<i32>(ty, spans, len, validity),
-        D::LargeList(_) => gather_list::<i64>(ty, spans, len, validity),
-        D::ListView(_) => gather_list_view::<i32>(ty, spans, len, validity),
-        D::LargeListView(_) => gather_list_view::<i64>(ty, spans, len, validity),
+        D::List(_) | D::Map(_) => gather_list::<i32>(ty, spans, len, validity, merge_dicts),
+        D::LargeList(_) => gather_list::<i64>(ty, spans, len, validity, merge_dicts),
+        D::ListView(_) => gather_list_view::<i32>(ty, spans, len, validity, merge_dicts),
+        D::LargeListView(_) => gather_list_view::<i64>(ty, spans, len, validity, merge_dicts),
         D::FixedSizeList(field, size) => {
             let s = *size as usize;
             let child_len = len.checked_mul(s).ok_or_else(invalid)?;
@@ -1094,7 +1322,12 @@ pub(crate) fn gather(ty: &D, nullable: bool, spans: &[Span<'_>]) -> Result<IrCol
             let child = if child_len == 0 {
                 IrColumn::empty_for_type(field.data_type())?
             } else {
-                gather(field.data_type(), field.is_nullable(), &child_spans)?
+                gather_inner(
+                    field.data_type(),
+                    !merge_dicts && field.is_nullable(),
+                    &child_spans,
+                    merge_dicts,
+                )?
             };
             Ok(IrColumn::from_fixed_list(*size, child, 0, len, validity)?)
         }
@@ -1208,50 +1441,41 @@ unsafe fn gather_fixed_u16_bytes(mut dst: *mut u8, src: *const u8, width: usize,
     }
 }
 
-/// Gathers variable-length byte slices at validated `indices`.
+/// Gathers fixed-width rows at validated `indices` starting at element `offset`.
 ///
 /// # Safety
 ///
-/// `src_offs` must be non-empty, contain non-negative monotonically
-/// non-decreasing entries bounded by `src_vals.len()`, every `&idx` in
-/// `indices` must be `< src_offs.len() - 1`, and when `is_utf8` is true every
-/// addressed slot must be valid UTF-8.
-unsafe fn gather_bytes_u16<O: GatherOffset>(
-    is_utf8: bool,
-    src_offs: &[O],
-    src_vals: &[u8],
+/// Every index `idx` in `indices` must satisfy
+/// `(offset + idx as usize + 1) * width as usize <= raw.len()`.
+unsafe fn gather_fixed_buf(
+    raw: &RawBuf,
+    offset: usize,
+    width: u32,
+    align_log2: u8,
     indices: &[u16],
-    validity: Option<Validity>,
-) -> Result<IrColumn> {
-    let len = indices.len();
-    let mut offsets = Vec::new();
-    reserve(&mut offsets, len.checked_add(1).ok_or_else(invalid)?)?;
-    offsets.push(O::ZERO);
-    let mut total_bytes = 0usize;
-    for &idx in indices {
-        let i = idx as usize;
-        let item_len = src_offs[i + 1].as_usize() - src_offs[i].as_usize();
-        total_bytes = total_bytes.checked_add(item_len).ok_or_else(invalid)?;
-        offsets.push(O::from_len(total_bytes)?);
+) -> Result<RawBuf> {
+    let w = width as usize;
+    let total_bytes = indices.len().checked_mul(w).ok_or_else(invalid)?;
+    let data = &raw.as_bytes()[offset * w..];
+    // SAFETY: caller guarantees `(idx + 1) * w <= data.len()` for every index.
+    unsafe {
+        build_aligned_raw(total_bytes, align_log2, |dst| {
+            gather_fixed_u16_bytes(dst, data.as_ptr(), w, indices);
+            Ok(())
+        })
     }
-    let mut values = Vec::<u8>::new();
-    reserve(&mut values, total_bytes)?;
-    for &idx in indices {
-        let i = idx as usize;
-        let start = src_offs[i].as_usize();
-        let end = src_offs[i + 1].as_usize();
-        if start != end {
-            values.extend_from_slice(&src_vals[start..end]);
-        }
-    }
-    // SAFETY: `offsets` begins at zero, increases monotonically to `values.len()`,
-    // and copies complete slots verbatim from a validated source column.
-    unsafe { build_bytes_column(is_utf8, offsets, RawBuf::from_vec(values), len, validity) }
 }
 
+/// Gathers variable-length byte slices at validated `indices`.
 /// Gathers rows at strictly ascending `u16` positions from `col`, slicing
 /// without copying payloads when `indices` forms a single contiguous run.
 pub(crate) fn gather_u16_indices(col: &IrColumn, ty: &D, indices: &[u16]) -> Result<IrColumn> {
+    let unit_runs = || {
+        indices.iter().map(|&idx| {
+            let i = idx as usize;
+            i..i + 1
+        })
+    };
     if indices.is_empty() {
         return Ok(IrColumn::empty_for_type(ty)?);
     }
@@ -1275,41 +1499,34 @@ pub(crate) fn gather_u16_indices(col: &IrColumn, ty: &D, indices: &[u16]) -> Res
     if matches!(col.data(), IrData::Null) {
         return Ok(IrColumn::from_null(indices.len()));
     }
-    if matches!(
-        col.data(),
-        IrData::ListView { .. } | IrData::LargeListView { .. }
-    ) {
+    if let Some((offs, sizes, child)) = i32::list_view_parts(col.data()) {
         let validity = gather_validity_u16(col.mask(), indices)?;
-        macro_rules! gather_lv {
-            ($ranges:expr, $child:expr) => {{
-                let src_offs = $ranges.offsets_slice();
-                let src_sizes = $ranges.sizes_slice();
-                let mut offsets = Vec::new();
-                let mut sizes = Vec::new();
-                reserve(&mut offsets, indices.len())?;
-                reserve(&mut sizes, indices.len())?;
-                for &idx in indices {
-                    let i = idx as usize;
-                    offsets.push(src_offs[i]);
-                    sizes.push(src_sizes[i]);
-                }
-                // SAFETY: every `(offset, size)` pair is copied verbatim from `col`.
-                unsafe {
-                    build_list_view_column(
-                        ty,
-                        offsets,
-                        sizes,
-                        (**$child).clone(),
-                        indices.len(),
-                        validity,
-                    )
-                }
-            }};
-        }
-        return match col.data() {
-            IrData::ListView { ranges, child } => gather_lv!(ranges, child),
-            IrData::LargeListView { ranges, child } => gather_lv!(ranges, child),
-            _ => unreachable!(),
+        // SAFETY: `indices` were validated strictly inside `col.len()`.
+        return unsafe {
+            gather_list_view_runs(
+                ty,
+                offs,
+                sizes,
+                child.clone(),
+                indices.len(),
+                unit_runs(),
+                validity,
+            )
+        };
+    }
+    if let Some((offs, sizes, child)) = i64::list_view_parts(col.data()) {
+        let validity = gather_validity_u16(col.mask(), indices)?;
+        // SAFETY: `indices` were validated strictly inside `col.len()`.
+        return unsafe {
+            gather_list_view_runs(
+                ty,
+                offs,
+                sizes,
+                child.clone(),
+                indices.len(),
+                unit_runs(),
+                validity,
+            )
         };
     }
     if col.data().is_container() {
@@ -1337,20 +1554,29 @@ pub(crate) fn gather_u16_indices(col: &IrColumn, ty: &D, indices: &[u16]) -> Res
     }
     let validity = gather_validity_u16(col.mask(), indices)?;
     if let Some((raw, width, align_log2)) = col.data().as_fixed_raw() {
-        let w = width as usize;
-        let total_bytes = indices.len().checked_mul(w).ok_or_else(invalid)?;
-        let data = &raw.as_bytes()[col.offset() * w..];
-        // SAFETY: every index is `< col.len()`, so `(idx + 1) * w <= data.len()`.
-        let raw = unsafe {
-            build_aligned_raw(total_bytes, align_log2, |dst| {
-                gather_fixed_u16_bytes(dst, data.as_ptr(), w, indices);
-                Ok(())
-            })?
-        };
+        // SAFETY: every index is `< col.len()`, so `(col.offset() + idx + 1) * width <= raw.len()`.
+        let raw = unsafe { gather_fixed_buf(raw, col.offset(), width, align_log2, indices)? };
         return Ok(IrColumn::from_fixed(ty, raw, 0, indices.len(), validity)?);
     }
+    if let Some((is_utf8, views, buffers)) = view_parts(col.data()) {
+        let mut out_views = Vec::<u128>::new();
+        reserve(&mut out_views, indices.len())?;
+        for &idx in indices {
+            out_views.push(views[idx as usize]);
+        }
+        // SAFETY: view words are copied verbatim from `col`, retaining its buffers.
+        return unsafe {
+            build_view_column(
+                is_utf8,
+                IrBuf::from_vec(out_views),
+                buffers.to_vec().into_boxed_slice(),
+                0,
+                indices.len(),
+                validity,
+            )
+        };
+    }
     match col.data() {
-        IrData::Null => Ok(IrColumn::from_null(indices.len())),
         IrData::Boolean(bits) => {
             let bytes = bits.as_slice();
             let bit_offset = col.offset();
@@ -1363,108 +1589,75 @@ pub(crate) fn gather_u16_indices(col: &IrColumn, ty: &D, indices: &[u16]) -> Res
             Ok(IrColumn::from_bool(raw, 0, out_len, validity)?)
         }
         IrData::Binary(leaf) => {
-            // SAFETY: `indices` are validated against `col.len()` and `leaf` is binary.
+            // SAFETY: `indices` were validated strictly inside `col.len()`.
             unsafe {
-                gather_bytes_u16(
+                gather_byte_runs(
                     false,
                     leaf.offsets().as_slice(),
                     leaf.values().as_bytes(),
-                    indices,
+                    indices.len(),
+                    unit_runs,
                     validity,
                 )
             }
         }
         IrData::Utf8(leaf) => {
-            // SAFETY: `indices` are validated against `col.len()` and `leaf` is validated UTF-8.
+            let bin = leaf.as_binary();
+            // SAFETY: `indices` were validated strictly inside `col.len()`.
             unsafe {
-                gather_bytes_u16(
+                gather_byte_runs(
                     true,
-                    leaf.offsets().as_slice(),
-                    leaf.values().as_bytes(),
-                    indices,
+                    bin.offsets().as_slice(),
+                    bin.values().as_bytes(),
+                    indices.len(),
+                    unit_runs,
                     validity,
                 )
             }
         }
         IrData::LargeBinary(leaf) => {
-            // SAFETY: `indices` are validated against `col.len()` and `leaf` is binary.
+            // SAFETY: `indices` were validated strictly inside `col.len()`.
             unsafe {
-                gather_bytes_u16(
+                gather_byte_runs(
                     false,
                     leaf.offsets().as_slice(),
                     leaf.values().as_bytes(),
-                    indices,
+                    indices.len(),
+                    unit_runs,
                     validity,
                 )
             }
         }
         IrData::LargeUtf8(leaf) => {
-            // SAFETY: `indices` are validated against `col.len()` and `leaf` is validated UTF-8.
+            let bin = leaf.as_binary();
+            // SAFETY: `indices` were validated strictly inside `col.len()`.
             unsafe {
-                gather_bytes_u16(
+                gather_byte_runs(
                     true,
-                    leaf.offsets().as_slice(),
-                    leaf.values().as_bytes(),
-                    indices,
-                    validity,
-                )
-            }
-        }
-        IrData::BinaryView(leaf) => {
-            let views = leaf.as_slice();
-            let mut out_views = Vec::<u128>::new();
-            reserve(&mut out_views, indices.len())?;
-            for &idx in indices {
-                out_views.push(views[idx as usize]);
-            }
-            // SAFETY: view words are copied verbatim from `leaf`, retaining its buffers.
-            unsafe {
-                build_view_column(
-                    false,
-                    IrBuf::from_vec(out_views),
-                    leaf.buffers().to_vec().into_boxed_slice(),
-                    0,
+                    bin.offsets().as_slice(),
+                    bin.values().as_bytes(),
                     indices.len(),
-                    validity,
-                )
-            }
-        }
-        IrData::Utf8View(leaf) => {
-            let views = leaf.as_slice();
-            let mut out_views = Vec::<u128>::new();
-            reserve(&mut out_views, indices.len())?;
-            for &idx in indices {
-                out_views.push(views[idx as usize]);
-            }
-            // SAFETY: view words are copied verbatim from `leaf`, retaining its buffers.
-            unsafe {
-                build_view_column(
-                    true,
-                    IrBuf::from_vec(out_views),
-                    leaf.buffers().to_vec().into_boxed_slice(),
-                    0,
-                    indices.len(),
+                    unit_runs,
                     validity,
                 )
             }
         }
         IrData::Dict(dict) => {
             let key = dict.key_type();
-            let (width, align_log2) = (key.byte_width(), key.align_log2());
-            let w = width as usize;
-            let total_bytes = indices.len().checked_mul(w).ok_or_else(invalid)?;
-            let key_bytes = &dict.keys().as_raw().as_bytes()[dict.offset() * w..];
-            // SAFETY: every validated index satisfies `(idx + 1) * w <= key_bytes.len()`.
+            // SAFETY: every validated index fits within `dict`'s slice of `dict.keys()`.
             let keys_raw = unsafe {
-                build_aligned_raw(total_bytes, align_log2, |dst| {
-                    gather_fixed_u16_bytes(dst, key_bytes.as_ptr(), w, indices);
-                    Ok(())
-                })?
+                gather_fixed_buf(
+                    dict.keys().as_raw(),
+                    dict.offset(),
+                    key.byte_width(),
+                    key.align_log2(),
+                    indices,
+                )?
             };
             let shared = dict.values().clone();
             // SAFETY: keys and validity are copied at identical validated positions from `col`.
             unsafe { build_dict_column(key, keys_raw, shared, 0, indices.len(), validity) }
         }
-        _ => unreachable!("fixed and container variants handled above"),
+        _ => unreachable!("null, fixed, and container variants handled above"),
     }
 }

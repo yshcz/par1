@@ -6,44 +6,16 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::types::PhysicalType;
+use par1_format::types::{PhysicalType, TimeUnit as FormatTimeUnit};
 use par1_ir::column::Int256;
 use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 
 use super::super::pattern::{CompiledContains, LoweredLike, compile_like};
 use super::super::{ColumnPred, ScalarValue};
 use super::bind_float::{bind_float16, bind_float32, bind_float64};
-use super::{BytesPred, MS_PER_DAY, OrdPred, TypedPred};
-
-#[inline]
-pub(super) fn null_fold_empty(null_allowed: bool) -> TypedPred {
-    if null_allowed {
-        TypedPred::IsNull
-    } else {
-        TypedPred::AlwaysFalse
-    }
-}
-
-#[inline]
-pub(super) fn null_fold_non_null_tautology(null_allowed: bool) -> TypedPred {
-    if null_allowed {
-        TypedPred::AlwaysTrue
-    } else {
-        TypedPred::IsNotNull
-    }
-}
-
-/// The fold of an `IN`, or of a `NOT IN` when `negated`, none of whose values
-/// the column can hold: no non-NULL row passes the first, and all pass the
-/// second.
-#[inline]
-pub(super) fn null_fold_no_points(negated: bool, null_allowed: bool) -> TypedPred {
-    if negated {
-        null_fold_non_null_tautology(null_allowed)
-    } else {
-        null_fold_empty(null_allowed)
-    }
-}
+use super::{
+    BytesPred, CmpPred, CompiledPredKind, MS_PER_DAY, OrdPred, TypedPred, fixed_byte_width,
+};
 
 #[cold]
 #[inline(never)]
@@ -70,14 +42,25 @@ pub(super) fn bind_predicate(
     physical: PhysicalType,
     predicate: &ColumnPred,
     null_allowed: bool,
-) -> Result<TypedPred> {
+) -> Result<CompiledPredKind> {
     match val_ty {
         IrType::Null => Ok(if null_allowed {
-            TypedPred::AlwaysTrue
+            CompiledPredKind::AlwaysTrue
         } else {
-            TypedPred::AlwaysFalse
+            CompiledPredKind::AlwaysFalse
         }),
-        IrType::Boolean => bind_bool(predicate, null_allowed),
+        IrType::Boolean => bind_unscaled_domain(
+            predicate,
+            null_allowed,
+            Int256::from_i128(0),
+            Int256::from_i128(1),
+            &|s| {
+                Ok(DecimalScalar::InRange(Int256::from_i128(i128::from(
+                    scalar_as_bool(s)?,
+                ))))
+            },
+            |p| TypedPred::Bool(p.map(|v| v.low != 0)),
+        ),
         IrType::Int8 => bind_int(
             predicate,
             null_allowed,
@@ -174,14 +157,14 @@ pub(super) fn bind_predicate(
             null_allowed,
             Int256::from_i128(i128::from(i32::MIN)),
             Int256::from_i128(i128::from(i32::MAX)),
-            |p| TypedPred::Decimal32(p.map(|v| v.low as i32)),
+            |p| TypedPred::Int32(p.map(|v| v.low as i32)),
         ),
         IrType::Decimal64(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::from_i128(i128::from(i64::MIN)),
             Int256::from_i128(i128::from(i64::MAX)),
-            |p| TypedPred::Decimal64(p.map(|v| v.low as i64)),
+            |p| TypedPred::Int64(p.map(|v| v.low as i64)),
         ),
         IrType::Decimal128(_, _) => bind_dec(
             predicate,
@@ -203,12 +186,8 @@ pub(super) fn bind_predicate(
         IrType::Binary | IrType::LargeBinary | IrType::BinaryView => {
             bind_bytes(predicate, null_allowed, None, false)
         }
-        IrType::FixedSizeBinary(width) => {
-            bind_bytes(predicate, null_allowed, usize::try_from(*width).ok(), false)
-        }
-        IrType::Uuid => bind_bytes(predicate, null_allowed, Some(16), false),
-        IrType::Interval(IntervalUnit::DayTime) => {
-            bind_bytes(predicate, null_allowed, Some(8), false)
+        IrType::FixedSizeBinary(_) | IrType::Uuid | IrType::Interval(IntervalUnit::DayTime) => {
+            bind_bytes(predicate, null_allowed, fixed_byte_width(val_ty), false)
         }
         other => Err(ParquetError::invalid_input_fmt(format_args!(
             "ColumnPred is not supported for column type {other:?}"
@@ -228,80 +207,31 @@ fn scalar_as_bool(s: &ScalarValue) -> Result<bool> {
     }
 }
 
-fn bind_bool(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
-    match predicate {
-        ColumnPred::Eq(s) => Ok(TypedPred::Bool(OrdPred::Eq(scalar_as_bool(s)?))),
-        ColumnPred::NotEq(s) => Ok(TypedPred::Bool(OrdPred::NotEq(scalar_as_bool(s)?))),
-        ColumnPred::Range { lower, upper } => {
-            let lower_bound = bind_bound(lower.as_ref(), scalar_as_bool)?;
-            let upper_bound = bind_bound(upper.as_ref(), scalar_as_bool)?;
-            let lo = match lower_bound {
-                None => false,
-                Some((v, true)) => v,
-                Some((true, false)) => return Ok(null_fold_empty(null_allowed)),
-                Some((false, false)) => true,
-            };
-            let hi = match upper_bound {
-                None => true,
-                Some((v, true)) => v,
-                Some((false, false)) => return Ok(null_fold_empty(null_allowed)),
-                Some((true, false)) => false,
-            };
-            if lo && !hi {
-                Ok(null_fold_empty(null_allowed))
-            } else if !lo && hi {
-                Ok(null_fold_non_null_tautology(null_allowed))
-            } else {
-                Ok(TypedPred::Bool(OrdPred::Eq(lo)))
-            }
-        }
-        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPred::NotIn(_));
-            let (mut has_false, mut has_true) = (false, false);
-            for s in vs.iter() {
-                if scalar_as_bool(s)? {
-                    has_true = true;
-                } else {
-                    has_false = true;
-                }
-            }
-            match (has_false, has_true, negated) {
-                (false, false, false) | (true, true, true) => Ok(null_fold_empty(null_allowed)),
-                (false, false, true) | (true, true, false) => {
-                    Ok(null_fold_non_null_tautology(null_allowed))
-                }
-                (true, false, false) => Ok(TypedPred::Bool(OrdPred::Eq(false))),
-                (false, true, false) => Ok(TypedPred::Bool(OrdPred::Eq(true))),
-                (true, false, true) => Ok(TypedPred::Bool(OrdPred::NotEq(false))),
-                (false, true, true) => Ok(TypedPred::Bool(OrdPred::NotEq(true))),
-            }
-        }
-        ColumnPred::StartsWith(_)
-        | ColumnPred::EndsWith(_)
-        | ColumnPred::Contains(_)
-        | ColumnPred::NotContains(_)
-        | ColumnPred::Like { .. } => Err(string_pred_invalid()),
-        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
-        _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Integer & temporal domain binding
 
-fn scalar_as_i128(s: &ScalarValue) -> Result<i128> {
-    match s {
-        ScalarValue::Int32(v) => Ok(i128::from(*v)),
-        ScalarValue::Int64(v) => Ok(i128::from(*v)),
-        ScalarValue::Int128(v) => Ok(*v),
-        other => Err(ParquetError::invalid_input_fmt(format_args!(
-            "Cannot compare integer/temporal column against scalar {other:?}"
-        ))),
+/// Extracts an exact `i128` value from an integer [`ScalarValue`], or `None`
+/// for non-integer variants.
+#[inline]
+pub(crate) fn try_scalar_as_i128(s: &ScalarValue) -> Option<i128> {
+    match *s {
+        ScalarValue::Int32(v) => Some(i128::from(v)),
+        ScalarValue::Int64(v) => Some(i128::from(v)),
+        ScalarValue::Int128(v) => Some(v),
+        _ => None,
     }
 }
 
+fn scalar_as_i128(s: &ScalarValue) -> Result<i128> {
+    try_scalar_as_i128(s).ok_or_else(|| {
+        ParquetError::invalid_input_fmt(format_args!(
+            "Cannot compare integer/temporal column against scalar {s:?}"
+        ))
+    })
+}
+
 enum BoundOrd {
-    Folded(TypedPred),
+    Folded(CompiledPredKind),
     Pred(OrdPred<Int256>),
 }
 
@@ -314,14 +244,31 @@ fn time_unit_nanos(unit: TimeUnit) -> i128 {
     }
 }
 
-fn scalar_as_time_scaled(s: &ScalarValue, scale: i128) -> Result<(i128, i128)> {
+/// Nanoseconds per tick of a Parquet schema [`FormatTimeUnit`].
+pub(crate) fn format_time_unit_nanos(unit: FormatTimeUnit) -> i128 {
+    time_unit_nanos(match unit {
+        FormatTimeUnit::MILLIS => TimeUnit::Millisecond,
+        FormatTimeUnit::MICROS => TimeUnit::Microsecond,
+        FormatTimeUnit::NANOS => TimeUnit::Nanosecond,
+    })
+}
+
+/// Interprets `s` against a `Time` column whose tick duration is `scale`
+/// nanoseconds, returning `(numerator, divisor)`.
+pub(crate) fn scalar_as_time_scaled(s: &ScalarValue, scale: i128) -> Result<(i128, i128)> {
     match s {
         ScalarValue::TimeNanos(ns) => Ok((i128::from(*ns), scale)),
         _ => Ok((scalar_as_i128(s)?, 1)),
     }
 }
 
-fn scalar_as_timestamp_scaled(s: &ScalarValue, scale: i128, col_utc: bool) -> Result<(i128, i128)> {
+/// Interprets `s` against a `Timestamp` column whose tick duration is `scale`
+/// nanoseconds and UTC-adjustment flag is `col_utc`, returning `(numerator, divisor)`.
+pub(crate) fn scalar_as_timestamp_scaled(
+    s: &ScalarValue,
+    scale: i128,
+    col_utc: bool,
+) -> Result<(i128, i128)> {
     match s {
         ScalarValue::TimestampNanos { nanos, utc } => {
             if *utc != col_utc {
@@ -340,121 +287,77 @@ fn scalar_as_timestamp_scaled(s: &ScalarValue, scale: i128, col_utc: bool) -> Re
     }
 }
 
-fn bind_int(
-    predicate: &ColumnPred,
+fn finish_bound(
+    bound: Result<BoundOrd>,
     null_allowed: bool,
-    dom_min: i128,
-    dom_max: i128,
     wrap: fn(OrdPred<Int256>) -> TypedPred,
-) -> Result<TypedPred> {
-    match bind_ord_int256(
-        predicate,
-        null_allowed,
-        Int256::from_i128(dom_min),
-        Int256::from_i128(dom_max),
-        false,
-    )? {
-        BoundOrd::Folded(t) => Ok(t),
-        BoundOrd::Pred(p) => Ok(wrap(p)),
+) -> Result<CompiledPredKind> {
+    match bound? {
+        BoundOrd::Folded(kind) => Ok(kind),
+        BoundOrd::Pred(p) => Ok(CompiledPredKind::Value {
+            pred: wrap(p),
+            null_allowed,
+        }),
     }
 }
 
-fn bind_dec(
+/// Binds a predicate against a discrete inclusive `Int256` domain
+/// `dom_min..=dom_max`, normalizing exclusive bounds to inclusive ticks and
+/// folding empty or full-domain predicates with NULL awareness.
+#[inline(never)]
+fn bind_discrete_domain(
     predicate: &ColumnPred,
     null_allowed: bool,
     dom_min: Int256,
     dom_max: Int256,
-    wrap: fn(OrdPred<Int256>) -> TypedPred,
-) -> Result<TypedPred> {
-    match bind_ord_int256(predicate, null_allowed, dom_min, dom_max, true)? {
-        BoundOrd::Folded(t) => Ok(t),
-        BoundOrd::Pred(p) => Ok(wrap(p)),
-    }
-}
-
-/// Converts a rational literal `num / scale` (`scale >= 1`) into an integer
-/// tick within `dom_min..=dom_max` only when `scale` divides `num` evenly.
-fn exact_scaled_tick(num: i128, scale: i128, dom_min: i128, dom_max: i128) -> Option<i128> {
-    if num.rem_euclid(scale) != 0 {
-        return None;
-    }
-    let tick = num.div_euclid(scale);
-    (tick >= dom_min && tick <= dom_max).then_some(tick)
-}
-
-/// Binds a predicate whose literals map via `extract` to `(numerator, scale)`
-/// pairs (`scale >= 1`) against an integer column domain `dom_min..=dom_max`,
-/// using Euclidean floor/ceiling tightening for exact semantics on sub-unit
-/// literals and negative values.
-#[inline(never)]
-fn bind_scaled_int_domain(
-    predicate: &ColumnPred,
-    null_allowed: bool,
-    dom_min: i128,
-    dom_max: i128,
-    extract: &dyn Fn(&ScalarValue) -> Result<(i128, i128)>,
-    wrap: fn(OrdPred<Int256>) -> TypedPred,
-) -> Result<TypedPred> {
+    exact: &dyn Fn(&ScalarValue) -> Result<Option<Int256>>,
+    lower_inc: &dyn Fn(&ScalarValue, bool) -> Result<Option<Int256>>,
+    upper_inc: &dyn Fn(&ScalarValue, bool) -> Result<Option<Int256>>,
+) -> Result<BoundOrd> {
     match predicate {
-        ColumnPred::Eq(s) => {
-            let (num, scale) = extract(s)?;
-            match exact_scaled_tick(num, scale, dom_min, dom_max) {
-                Some(v) => Ok(wrap(OrdPred::Eq(Int256::from_i128(v)))),
-                None => Ok(null_fold_empty(null_allowed)),
-            }
-        }
-        ColumnPred::NotEq(s) => {
-            let (num, scale) = extract(s)?;
-            match exact_scaled_tick(num, scale, dom_min, dom_max) {
-                Some(v) => Ok(wrap(OrdPred::NotEq(Int256::from_i128(v)))),
-                None => Ok(null_fold_non_null_tautology(null_allowed)),
-            }
-        }
+        ColumnPred::Eq(s) => Ok(match exact(s)? {
+            Some(v) => BoundOrd::Pred(OrdPred::Eq(v)),
+            None => BoundOrd::Folded(CompiledPredKind::fold_empty(null_allowed)),
+        }),
+        ColumnPred::NotEq(s) => Ok(match exact(s)? {
+            Some(v) => BoundOrd::Pred(OrdPred::NotEq(v)),
+            None => BoundOrd::Folded(CompiledPredKind::fold_non_null_tautology(null_allowed)),
+        }),
         ColumnPred::Range { lower, upper } => {
-            let lower_bound = bind_bound(lower.as_ref(), extract)?;
-            let upper_bound = bind_bound(upper.as_ref(), extract)?;
-            // Smallest tick `d` with `d * scale >= num` (or `> num`).
+            let lower_bound = lower
+                .as_ref()
+                .map(|(s, inc)| lower_inc(s, *inc))
+                .transpose()?;
+            let upper_bound = upper
+                .as_ref()
+                .map(|(s, inc)| upper_inc(s, *inc))
+                .transpose()?;
             let lo = match lower_bound {
                 None => dom_min,
-                Some(((num, scale), inclusive)) => {
-                    let q = num.div_euclid(scale);
-                    let r = num.rem_euclid(scale);
-                    if !inclusive || r != 0 {
-                        if q >= dom_max {
-                            return Ok(null_fold_empty(null_allowed));
-                        }
-                        q.saturating_add(1).max(dom_min)
-                    } else {
-                        q.max(dom_min)
-                    }
+                Some(Some(v)) => v,
+                Some(None) => {
+                    return Ok(BoundOrd::Folded(CompiledPredKind::fold_empty(null_allowed)));
                 }
             };
-            // Largest tick `d` with `d * scale <= num` (or `< num`).
             let hi = match upper_bound {
                 None => dom_max,
-                Some(((num, scale), inclusive)) => {
-                    let q = num.div_euclid(scale);
-                    let r = num.rem_euclid(scale);
-                    if !inclusive && r == 0 {
-                        if q <= dom_min {
-                            return Ok(null_fold_empty(null_allowed));
-                        }
-                        q.saturating_sub(1).min(dom_max)
-                    } else {
-                        q.min(dom_max)
-                    }
+                Some(Some(v)) => v,
+                Some(None) => {
+                    return Ok(BoundOrd::Folded(CompiledPredKind::fold_empty(null_allowed)));
                 }
             };
             if lo > hi {
-                Ok(null_fold_empty(null_allowed))
+                Ok(BoundOrd::Folded(CompiledPredKind::fold_empty(null_allowed)))
             } else if lo == dom_min && hi == dom_max {
-                Ok(null_fold_non_null_tautology(null_allowed))
+                Ok(BoundOrd::Folded(CompiledPredKind::fold_non_null_tautology(
+                    null_allowed,
+                )))
             } else if lo == hi {
-                Ok(wrap(OrdPred::Eq(Int256::from_i128(lo))))
+                Ok(BoundOrd::Pred(OrdPred::Eq(lo)))
             } else {
-                Ok(wrap(OrdPred::Range {
-                    lower: (lo > dom_min).then(|| Int256::from_i128(lo)),
-                    upper: (hi < dom_max).then(|| Int256::from_i128(hi)),
+                Ok(BoundOrd::Pred(OrdPred::Range {
+                    lower: (lo > dom_min).then_some(lo),
+                    upper: (hi < dom_max).then_some(hi),
                 }))
             }
         }
@@ -462,15 +365,23 @@ fn bind_scaled_int_domain(
             let negated = matches!(predicate, ColumnPred::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
-                let (num, scale) = extract(s)?;
-                if let Some(v) = exact_scaled_tick(num, scale, dom_min, dom_max) {
-                    vals.push(Int256::from_i128(v));
+                if let Some(v) = exact(s)? {
+                    vals.push(v);
                 }
             }
             par1_ir::sort::sort(&mut vals);
             vals.dedup();
-            Ok(OrdPred::of_set(vals, negated)
-                .map_or_else(|| null_fold_no_points(negated, null_allowed), wrap))
+            // Fold full two-element discrete domains such as Boolean `[0, 1]`.
+            if dom_min.checked_next() == Some(dom_max) && vals.len() == 2 {
+                return Ok(BoundOrd::Folded(CompiledPredKind::fold_no_points(
+                    !negated,
+                    null_allowed,
+                )));
+            }
+            Ok(OrdPred::of_set(vals, negated).map_or_else(
+                || BoundOrd::Folded(CompiledPredKind::fold_no_points(negated, null_allowed)),
+                BoundOrd::Pred,
+            ))
         }
         ColumnPred::StartsWith(_)
         | ColumnPred::EndsWith(_)
@@ -482,7 +393,164 @@ fn bind_scaled_int_domain(
     }
 }
 
-fn bind_date64_from_days(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
+fn bind_unscaled_domain(
+    predicate: &ColumnPred,
+    null_allowed: bool,
+    dom_min: Int256,
+    dom_max: Int256,
+    read: &dyn Fn(&ScalarValue) -> Result<DecimalScalar>,
+    wrap: fn(OrdPred<Int256>) -> TypedPred,
+) -> Result<CompiledPredKind> {
+    finish_bound(
+        bind_discrete_domain(
+            predicate,
+            null_allowed,
+            dom_min,
+            dom_max,
+            &|s| {
+                Ok(match read(s)? {
+                    DecimalScalar::InRange(v) if v >= dom_min && v <= dom_max => Some(v),
+                    _ => None,
+                })
+            },
+            &|s, inc| {
+                Ok(match read(s)? {
+                    DecimalScalar::BelowMin => Some(dom_min),
+                    DecimalScalar::AboveMax => None,
+                    DecimalScalar::InRange(v) if inc => (v <= dom_max).then(|| v.max(dom_min)),
+                    DecimalScalar::InRange(v) => {
+                        (v < dom_max).then(|| v.checked_next().unwrap_or(Int256::MAX).max(dom_min))
+                    }
+                })
+            },
+            &|s, inc| {
+                Ok(match read(s)? {
+                    DecimalScalar::AboveMax => Some(dom_max),
+                    DecimalScalar::BelowMin => None,
+                    DecimalScalar::InRange(v) if inc => (v >= dom_min).then(|| v.min(dom_max)),
+                    DecimalScalar::InRange(v) => {
+                        (v > dom_min).then(|| v.checked_prev().unwrap_or(Int256::MIN).min(dom_max))
+                    }
+                })
+            },
+        ),
+        null_allowed,
+        wrap,
+    )
+}
+
+fn bind_int(
+    predicate: &ColumnPred,
+    null_allowed: bool,
+    dom_min: i128,
+    dom_max: i128,
+    wrap: fn(OrdPred<Int256>) -> TypedPred,
+) -> Result<CompiledPredKind> {
+    bind_unscaled_domain(
+        predicate,
+        null_allowed,
+        Int256::from_i128(dom_min),
+        Int256::from_i128(dom_max),
+        &|s| {
+            Ok(DecimalScalar::InRange(Int256::from_i128(scalar_as_i128(
+                s,
+            )?)))
+        },
+        wrap,
+    )
+}
+
+fn bind_dec(
+    predicate: &ColumnPred,
+    null_allowed: bool,
+    dom_min: Int256,
+    dom_max: Int256,
+    wrap: fn(OrdPred<Int256>) -> TypedPred,
+) -> Result<CompiledPredKind> {
+    bind_unscaled_domain(
+        predicate,
+        null_allowed,
+        dom_min,
+        dom_max,
+        &scalar_as_decimal,
+        wrap,
+    )
+}
+
+/// Converts a rational literal `num / scale` (`scale >= 1`) into an integer
+/// tick within `dom_min..=dom_max` only when `scale` divides `num` evenly.
+pub(crate) fn exact_scaled_tick(
+    num: i128,
+    scale: i128,
+    dom_min: i128,
+    dom_max: i128,
+) -> Option<i128> {
+    if num.rem_euclid(scale) != 0 {
+        return None;
+    }
+    let tick = num.div_euclid(scale);
+    (tick >= dom_min && tick <= dom_max).then_some(tick)
+}
+
+/// Binds a predicate whose literals map via `extract` to `(numerator, scale)`
+/// pairs (`scale >= 1`) against an integer column domain `dom_min..=dom_max`,
+/// using Euclidean floor/ceiling tightening for exact semantics on sub-unit
+/// literals and negative values.
+fn bind_scaled_int_domain(
+    predicate: &ColumnPred,
+    null_allowed: bool,
+    dom_min: i128,
+    dom_max: i128,
+    extract: &dyn Fn(&ScalarValue) -> Result<(i128, i128)>,
+    wrap: fn(OrdPred<Int256>) -> TypedPred,
+) -> Result<CompiledPredKind> {
+    finish_bound(
+        bind_discrete_domain(
+            predicate,
+            null_allowed,
+            Int256::from_i128(dom_min),
+            Int256::from_i128(dom_max),
+            &|s| {
+                let (num, scale) = extract(s)?;
+                Ok(exact_scaled_tick(num, scale, dom_min, dom_max).map(Int256::from_i128))
+            },
+            // Smallest tick `d` with `d * scale >= num` (or `> num`).
+            &|s, inclusive| {
+                let (num, scale) = extract(s)?;
+                let q = num.div_euclid(scale);
+                let r = num.rem_euclid(scale);
+                let lo = if !inclusive || r != 0 {
+                    if q >= dom_max {
+                        return Ok(None);
+                    }
+                    q.saturating_add(1).max(dom_min)
+                } else {
+                    q.max(dom_min)
+                };
+                Ok(Some(Int256::from_i128(lo)))
+            },
+            // Largest tick `d` with `d * scale <= num` (or `< num`).
+            &|s, inclusive| {
+                let (num, scale) = extract(s)?;
+                let q = num.div_euclid(scale);
+                let r = num.rem_euclid(scale);
+                let hi = if !inclusive && r == 0 {
+                    if q <= dom_min {
+                        return Ok(None);
+                    }
+                    q.saturating_sub(1).min(dom_max)
+                } else {
+                    q.min(dom_max)
+                };
+                Ok(Some(Int256::from_i128(hi)))
+            },
+        ),
+        null_allowed,
+        wrap,
+    )
+}
+
+fn bind_date64_from_days(predicate: &ColumnPred, null_allowed: bool) -> Result<CompiledPredKind> {
     bind_scaled_int_domain(
         predicate,
         null_allowed,
@@ -514,132 +582,14 @@ fn parse_be_signed_decimal(bytes: &[u8]) -> DecimalScalar {
 }
 
 fn scalar_as_decimal(s: &ScalarValue) -> Result<DecimalScalar> {
+    if let Some(v) = try_scalar_as_i128(s) {
+        return Ok(DecimalScalar::InRange(Int256::from_i128(v)));
+    }
     match s {
-        ScalarValue::Int32(v) => Ok(DecimalScalar::InRange(Int256::from_i128(i128::from(*v)))),
-        ScalarValue::Int64(v) => Ok(DecimalScalar::InRange(Int256::from_i128(i128::from(*v)))),
-        ScalarValue::Int128(v) => Ok(DecimalScalar::InRange(Int256::from_i128(*v))),
         ScalarValue::Bytes(b) => Ok(parse_be_signed_decimal(b)),
         other => Err(ParquetError::invalid_input_fmt(format_args!(
             "Cannot compare Decimal column against scalar {other:?}"
         ))),
-    }
-}
-
-#[inline(never)]
-fn bind_ord_int256(
-    predicate: &ColumnPred,
-    null_allowed: bool,
-    dom_min: Int256,
-    dom_max: Int256,
-    is_decimal: bool,
-) -> Result<BoundOrd> {
-    let read_scalar = |s: &ScalarValue| -> Result<DecimalScalar> {
-        if is_decimal {
-            scalar_as_decimal(s)
-        } else {
-            Ok(DecimalScalar::InRange(Int256::from_i128(scalar_as_i128(
-                s,
-            )?)))
-        }
-    };
-    match predicate {
-        ColumnPred::Eq(s) => match read_scalar(s)? {
-            DecimalScalar::InRange(v) if v >= dom_min && v <= dom_max => {
-                Ok(BoundOrd::Pred(OrdPred::Eq(v)))
-            }
-            _ => Ok(BoundOrd::Folded(null_fold_empty(null_allowed))),
-        },
-        ColumnPred::NotEq(s) => match read_scalar(s)? {
-            DecimalScalar::InRange(v) if v >= dom_min && v <= dom_max => {
-                Ok(BoundOrd::Pred(OrdPred::NotEq(v)))
-            }
-            _ => Ok(BoundOrd::Folded(null_fold_non_null_tautology(null_allowed))),
-        },
-        ColumnPred::Range { lower, upper } => {
-            let lower_bound = bind_bound(lower.as_ref(), read_scalar)?;
-            let upper_bound = bind_bound(upper.as_ref(), read_scalar)?;
-            let lo = match lower_bound {
-                None => dom_min,
-                Some((scalar, inc)) => match scalar {
-                    DecimalScalar::BelowMin => dom_min,
-                    DecimalScalar::AboveMax => {
-                        return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
-                    }
-                    DecimalScalar::InRange(v) => {
-                        if inc {
-                            if v > dom_max {
-                                return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
-                            }
-                            v.max(dom_min)
-                        } else {
-                            if v >= dom_max {
-                                return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
-                            }
-                            v.checked_next().unwrap_or(Int256::MAX).max(dom_min)
-                        }
-                    }
-                },
-            };
-            let hi = match upper_bound {
-                None => dom_max,
-                Some((scalar, inc)) => match scalar {
-                    DecimalScalar::AboveMax => dom_max,
-                    DecimalScalar::BelowMin => {
-                        return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
-                    }
-                    DecimalScalar::InRange(v) => {
-                        if inc {
-                            if v < dom_min {
-                                return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
-                            }
-                            v.min(dom_max)
-                        } else {
-                            if v <= dom_min {
-                                return Ok(BoundOrd::Folded(null_fold_empty(null_allowed)));
-                            }
-                            v.checked_prev().unwrap_or(Int256::MIN).min(dom_max)
-                        }
-                    }
-                },
-            };
-            if lo > hi {
-                Ok(BoundOrd::Folded(null_fold_empty(null_allowed)))
-            } else if lo == dom_min && hi == dom_max {
-                Ok(BoundOrd::Folded(null_fold_non_null_tautology(null_allowed)))
-            } else if lo == hi {
-                Ok(BoundOrd::Pred(OrdPred::Eq(lo)))
-            } else {
-                Ok(BoundOrd::Pred(OrdPred::Range {
-                    lower: (lo > dom_min).then_some(lo),
-                    upper: (hi < dom_max).then_some(hi),
-                }))
-            }
-        }
-        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPred::NotIn(_));
-            let mut vals = Vec::with_capacity(vs.len());
-            for s in vs.iter() {
-                if let DecimalScalar::InRange(v) = read_scalar(s)?
-                    && v >= dom_min
-                    && v <= dom_max
-                {
-                    vals.push(v);
-                }
-            }
-            par1_ir::sort::sort(&mut vals);
-            vals.dedup();
-            Ok(OrdPred::of_set(vals, negated).map_or_else(
-                || BoundOrd::Folded(null_fold_no_points(negated, null_allowed)),
-                BoundOrd::Pred,
-            ))
-        }
-        ColumnPred::StartsWith(_)
-        | ColumnPred::EndsWith(_)
-        | ColumnPred::Contains(_)
-        | ColumnPred::NotContains(_)
-        | ColumnPred::Like { .. } => Err(string_pred_invalid()),
-        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
-        _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),
     }
 }
 
@@ -660,21 +610,44 @@ fn bind_bytes(
     null_allowed: bool,
     fixed_width: Option<usize>,
     utf8: bool,
-) -> Result<TypedPred> {
+) -> Result<CompiledPredKind> {
+    let wrap = |bp: BytesPred| CompiledPredKind::Value {
+        pred: TypedPred::Bytes(bp),
+        null_allowed,
+    };
+    fn check_width(
+        impossible: bool,
+        negated: bool,
+        null_allowed: bool,
+        build: impl FnOnce() -> BytesPred,
+    ) -> CompiledPredKind {
+        if impossible {
+            CompiledPredKind::fold_no_points(negated, null_allowed)
+        } else {
+            CompiledPredKind::Value {
+                pred: TypedPred::Bytes(build()),
+                null_allowed,
+            }
+        }
+    }
     match predicate {
         ColumnPred::Eq(s) => {
             let b = scalar_as_bytes(s)?;
-            if fixed_width.is_some_and(|w| b.len() != w) {
-                return Ok(null_fold_empty(null_allowed));
-            }
-            Ok(TypedPred::Bytes(BytesPred::Eq(b)))
+            Ok(check_width(
+                fixed_width.is_some_and(|w| b.len() != w),
+                false,
+                null_allowed,
+                || BytesPred::Cmp(CmpPred::Eq(b)),
+            ))
         }
         ColumnPred::NotEq(s) => {
             let b = scalar_as_bytes(s)?;
-            if fixed_width.is_some_and(|w| b.len() != w) {
-                return Ok(null_fold_non_null_tautology(null_allowed));
-            }
-            Ok(TypedPred::Bytes(BytesPred::NotEq(b)))
+            Ok(check_width(
+                fixed_width.is_some_and(|w| b.len() != w),
+                true,
+                null_allowed,
+                || BytesPred::Cmp(CmpPred::NotEq(b)),
+            ))
         }
         ColumnPred::Range { lower, upper } => {
             let lo = bind_bound(lower.as_ref(), scalar_as_bytes)?;
@@ -683,31 +656,31 @@ fn bind_bytes(
             if let Some((ref h, false)) = hi
                 && h.is_empty()
             {
-                return Ok(null_fold_empty(null_allowed));
+                return Ok(CompiledPredKind::fold_empty(null_allowed));
             }
             if let (Some((l, l_inc)), Some((h, h_inc))) = (&lo, &hi) {
                 match l.as_ref().cmp(h.as_ref()) {
-                    Ordering::Greater => return Ok(null_fold_empty(null_allowed)),
+                    Ordering::Greater => return Ok(CompiledPredKind::fold_empty(null_allowed)),
                     Ordering::Equal if !l_inc || !h_inc => {
-                        return Ok(null_fold_empty(null_allowed));
+                        return Ok(CompiledPredKind::fold_empty(null_allowed));
                     }
                     Ordering::Equal => {
                         if fixed_width.is_some_and(|w| l.len() != w) {
-                            return Ok(null_fold_empty(null_allowed));
+                            return Ok(CompiledPredKind::fold_empty(null_allowed));
                         }
-                        return Ok(TypedPred::Bytes(BytesPred::Eq(l.clone())));
+                        return Ok(wrap(BytesPred::Cmp(CmpPred::Eq(l.clone()))));
                     }
                     Ordering::Less => {}
                 }
             }
             let lo = lo.filter(|(b, inc)| !(b.is_empty() && *inc));
             if lo.is_none() && hi.is_none() {
-                return Ok(null_fold_non_null_tautology(null_allowed));
+                return Ok(CompiledPredKind::fold_non_null_tautology(null_allowed));
             }
-            Ok(TypedPred::Bytes(BytesPred::Range {
+            Ok(wrap(BytesPred::Cmp(CmpPred::Range {
                 lower: lo,
                 upper: hi,
-            }))
+            })))
         }
         ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
             let negated = matches!(predicate, ColumnPred::NotIn(_));
@@ -720,49 +693,53 @@ fn bind_bytes(
             }
             par1_ir::sort::sort(&mut vals);
             vals.dedup();
-            Ok(BytesPred::of_set(vals, negated).map_or_else(
-                || null_fold_no_points(negated, null_allowed),
-                TypedPred::Bytes,
+            Ok(CmpPred::of_set(vals, negated).map_or_else(
+                || CompiledPredKind::fold_no_points(negated, null_allowed),
+                |cmp| wrap(BytesPred::Cmp(cmp)),
             ))
         }
         ColumnPred::StartsWith(prefix) => {
             if prefix.is_empty() {
-                Ok(null_fold_non_null_tautology(null_allowed))
-            } else if fixed_width.is_some_and(|w| prefix.len() > w) {
-                Ok(null_fold_empty(null_allowed))
+                Ok(CompiledPredKind::fold_non_null_tautology(null_allowed))
             } else {
-                Ok(TypedPred::Bytes(BytesPred::StartsWith(prefix.clone())))
+                Ok(check_width(
+                    fixed_width.is_some_and(|w| prefix.len() > w),
+                    false,
+                    null_allowed,
+                    || BytesPred::StartsWith(prefix.clone()),
+                ))
             }
         }
         ColumnPred::EndsWith(suffix) => {
             if suffix.is_empty() {
-                Ok(null_fold_non_null_tautology(null_allowed))
-            } else if fixed_width.is_some_and(|w| suffix.len() > w) {
-                Ok(null_fold_empty(null_allowed))
+                Ok(CompiledPredKind::fold_non_null_tautology(null_allowed))
             } else {
-                Ok(TypedPred::Bytes(BytesPred::EndsWith(suffix.clone())))
+                Ok(check_width(
+                    fixed_width.is_some_and(|w| suffix.len() > w),
+                    false,
+                    null_allowed,
+                    || BytesPred::EndsWith(suffix.clone()),
+                ))
             }
         }
-        ColumnPred::Contains(needle) => {
+        ColumnPred::Contains(needle) | ColumnPred::NotContains(needle) => {
+            let negated = matches!(predicate, ColumnPred::NotContains(_));
             if needle.is_empty() {
-                Ok(null_fold_non_null_tautology(null_allowed))
-            } else if fixed_width.is_some_and(|w| needle.len() > w) {
-                Ok(null_fold_empty(null_allowed))
+                Ok(CompiledPredKind::fold_no_points(!negated, null_allowed))
             } else {
-                Ok(TypedPred::Bytes(BytesPred::Contains(
-                    CompiledContains::new(needle.clone()),
-                )))
-            }
-        }
-        ColumnPred::NotContains(needle) => {
-            if needle.is_empty() {
-                Ok(null_fold_empty(null_allowed))
-            } else if fixed_width.is_some_and(|w| needle.len() > w) {
-                Ok(null_fold_non_null_tautology(null_allowed))
-            } else {
-                Ok(TypedPred::Bytes(BytesPred::NotContains(
-                    CompiledContains::new(needle.clone()),
-                )))
+                Ok(check_width(
+                    fixed_width.is_some_and(|w| needle.len() > w),
+                    negated,
+                    null_allowed,
+                    || {
+                        let compiled = CompiledContains::new(needle.clone());
+                        if negated {
+                            BytesPred::NotContains(compiled)
+                        } else {
+                            BytesPred::Contains(compiled)
+                        }
+                    },
+                ))
             }
         }
         ColumnPred::Like {
@@ -771,66 +748,57 @@ fn bind_bytes(
             negated,
         } => {
             let negated = *negated;
-            match compile_like(pattern, *escape, negated, utf8)? {
-                LoweredLike::MatchAll => Ok(if negated {
-                    null_fold_empty(null_allowed)
-                } else {
-                    null_fold_non_null_tautology(null_allowed)
-                }),
-                LoweredLike::Exact(b) => {
-                    if fixed_width.is_some_and(|w| b.len() != w) {
-                        Ok(if negated {
-                            null_fold_non_null_tautology(null_allowed)
+            Ok(match compile_like(pattern, *escape, negated, utf8)? {
+                LoweredLike::MatchAll => CompiledPredKind::fold_no_points(!negated, null_allowed),
+                LoweredLike::Exact(b) => check_width(
+                    fixed_width.is_some_and(|w| b.len() != w),
+                    negated,
+                    null_allowed,
+                    || {
+                        BytesPred::Cmp(if negated {
+                            CmpPred::NotEq(b)
                         } else {
-                            null_fold_empty(null_allowed)
+                            CmpPred::Eq(b)
                         })
-                    } else if negated {
-                        Ok(TypedPred::Bytes(BytesPred::NotEq(b)))
-                    } else {
-                        Ok(TypedPred::Bytes(BytesPred::Eq(b)))
-                    }
-                }
+                    },
+                ),
                 LoweredLike::Prefix(prefix) => {
                     debug_assert!(!negated && !prefix.is_empty());
-                    if fixed_width.is_some_and(|w| prefix.len() > w) {
-                        Ok(null_fold_empty(null_allowed))
-                    } else {
-                        Ok(TypedPred::Bytes(BytesPred::StartsWith(prefix)))
-                    }
+                    check_width(
+                        fixed_width.is_some_and(|w| prefix.len() > w),
+                        false,
+                        null_allowed,
+                        || BytesPred::StartsWith(prefix),
+                    )
                 }
                 LoweredLike::Suffix(suffix) => {
                     debug_assert!(!negated && !suffix.is_empty());
-                    if fixed_width.is_some_and(|w| suffix.len() > w) {
-                        Ok(null_fold_empty(null_allowed))
-                    } else {
-                        Ok(TypedPred::Bytes(BytesPred::EndsWith(suffix)))
-                    }
+                    check_width(
+                        fixed_width.is_some_and(|w| suffix.len() > w),
+                        false,
+                        null_allowed,
+                        || BytesPred::EndsWith(suffix),
+                    )
                 }
-                LoweredLike::Substring(compiled) => {
-                    if fixed_width.is_some_and(|w| compiled.needle.len() > w) {
-                        Ok(if negated {
-                            null_fold_non_null_tautology(null_allowed)
+                LoweredLike::Substring(compiled) => check_width(
+                    fixed_width.is_some_and(|w| compiled.needle.len() > w),
+                    negated,
+                    null_allowed,
+                    || {
+                        if negated {
+                            BytesPred::NotContains(compiled)
                         } else {
-                            null_fold_empty(null_allowed)
-                        })
-                    } else if negated {
-                        Ok(TypedPred::Bytes(BytesPred::NotContains(compiled)))
-                    } else {
-                        Ok(TypedPred::Bytes(BytesPred::Contains(compiled)))
-                    }
-                }
-                LoweredLike::General(compiled) => {
-                    if fixed_width.is_some_and(|w| !compiled.can_match_fixed_width(w)) {
-                        Ok(if negated {
-                            null_fold_non_null_tautology(null_allowed)
-                        } else {
-                            null_fold_empty(null_allowed)
-                        })
-                    } else {
-                        Ok(TypedPred::Bytes(BytesPred::Like(Arc::new(compiled))))
-                    }
-                }
-            }
+                            BytesPred::Contains(compiled)
+                        }
+                    },
+                ),
+                LoweredLike::General(compiled) => check_width(
+                    fixed_width.is_some_and(|w| !compiled.can_match_fixed_width(w)),
+                    negated,
+                    null_allowed,
+                    || BytesPred::Like(Arc::new(compiled)),
+                ),
+            })
         }
         ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
         _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),

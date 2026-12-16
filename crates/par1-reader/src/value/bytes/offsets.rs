@@ -6,22 +6,23 @@ use par1_format::types::Encoding;
 use par1_ir::buffer::{BufPool, MutRawBuf, RawBuf};
 use par1_ir::{IrColumn, Validity};
 use par1_kernel::dict::gather::{OffsetDictionary, decode_dict_bytes};
-use par1_kernel::plain::decode_bytes::decode_offsets;
+use par1_kernel::plain::decode_bytes::{Taken, decode_offsets, each};
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_offsets_in_place;
 use par1_kernel::utf8::validate_run;
 
-use super::plain_source::SliceSource;
-use super::select::{select_delta_bytes, select_plain_bytes_from};
-use super::utf8_run::invalid_utf8;
+use super::select::{select_delta_values, select_plain_bytes_values};
+use super::utf8_run::{invalid_utf8, replaced_len, utf8_replace_overflow, write_replaced};
 use super::{
-    COPY_SLACK, MAX_BUILT_BYTES, MAX_GUESS_BYTES, Utf8Check, fit, page_supply, rows_taken,
-    skip_values, takes_one,
+    COPY_SLACK, MAX_BUILT_BYTES, MAX_GUESS_BYTES, Utf8Check, Utf8Policy, ValueSnapshot, each_value,
+    fit, page_supply, rows_taken, skip_values, takes_one,
 };
 use crate::page::PageBuffer;
+use crate::selection::MaskSlice;
 use crate::value::{
-    BufMode, ByteValues, DictCtl, DictEmit, Indices, Lossy, MaskedStep, PageCtl, SelectCtl, Slots,
-    ValueDecoder, Values, indices, reserve, rest, select_dict_indices,
+    ByteValues, DecodeCtl, DictCtl, DictEmit, Indices, Lossy, MaskedStep, PageCtl, Slots,
+    ValueDecoder, ValueMask, Values, check_nulls_len, default_dictionary_column,
+    finish_masked_slots, indices, reserve, rest, select_dict_values, skip_empty_masked,
 };
 
 pub(crate) trait ByteOffset: par1_ir::Offset + par1_ir::column::Scalar {}
@@ -35,27 +36,56 @@ pub(super) fn max_offset<O: par1_ir::Offset>() -> usize {
     O::MAX_OFFSET
 }
 
-/// Byte arrays as offsets `O` into one values buffer. With `utf8`, every
-/// value is checked to be UTF-8, once, by the kernel that reads it from the
-/// page.
+/// Appends `slice` (replacing maximal invalid UTF-8 subparts with `U+FFFD`
+/// when invalid) into `offsets`/`values` if it fits within `limit` bytes.
+#[cold]
+fn push_replaced_offset<O: par1_ir::Offset>(
+    offsets: &mut Vec<O>,
+    values: &mut Vec<u8>,
+    slice: &[u8],
+    limit: usize,
+) -> Result<bool> {
+    let valid = std::str::from_utf8(slice).is_ok();
+    let len = if valid {
+        slice.len()
+    } else {
+        replaced_len(slice)
+    };
+    if len > limit.saturating_sub(values.len()) {
+        return Ok(false);
+    }
+    reserve(offsets, 1)?;
+    if valid {
+        reserve(values, len)?;
+        values.extend_from_slice(slice);
+    } else {
+        write_replaced(slice, len, values)?;
+    }
+    offsets.push(<O as par1_ir::Offset>::usize_as(values.len()));
+    Ok(true)
+}
+
+/// Byte arrays as offsets `O` into one values buffer under [`Utf8Policy`].
+/// Under [`Utf8Policy::Replace`], dense, dictionary, and masked reads attempt
+/// the strict SIMD UTF-8 path first and repair invalid sequences only on error.
 pub(crate) struct Offsets<O: ByteOffset> {
     /// Starts with 0, and ends with `values.len()`.
-    pub(super) offsets: Vec<O>,
-    pub(super) values: Vec<u8>,
-    utf8: bool,
+    offsets: Vec<O>,
+    values: Vec<u8>,
+    utf8: Utf8Policy,
     /// The most bytes of values in a batch, besides the limit of `O`.
-    pub(super) max_bytes: usize,
+    max_bytes: usize,
     pooled: bool,
 }
 
 impl<O: ByteOffset> Offsets<O> {
-    pub(crate) fn new(utf8: bool) -> Self {
+    pub(crate) fn new(utf8: Utf8Policy) -> Self {
         Self::with_max_bytes(utf8, usize::MAX)
     }
 
     /// The family whose batches hold at most `max_bytes` bytes of values
     /// (and at least one value).
-    pub(crate) fn with_max_bytes(utf8: bool, max_bytes: usize) -> Self {
+    pub(crate) fn with_max_bytes(utf8: Utf8Policy, max_bytes: usize) -> Self {
         Self {
             offsets: vec![O::ZERO],
             values: Vec::new(),
@@ -91,12 +121,13 @@ impl<O: ByteOffset> Offsets<O> {
         n: usize,
         room: usize,
     ) -> Result<usize> {
+        let check = self.utf8.is_utf8();
         match values {
             Values::Plain { data, pos } => {
                 let taken = decode_offsets(
                     rest(data, *pos),
                     n,
-                    self.utf8,
+                    check,
                     room,
                     &mut self.offsets,
                     &mut self.values,
@@ -111,38 +142,201 @@ impl<O: ByteOffset> Offsets<O> {
                 decode_dict_bytes(indices, dict, n, room, &mut self.offsets, &mut self.values)
             }
             Values::Other(ByteValues::Length(d)) => {
-                d.decode_offsets(n, self.utf8, room, &mut self.offsets, &mut self.values)
+                d.decode_offsets(n, check, room, &mut self.offsets, &mut self.values)
             }
             Values::Other(ByteValues::Bytes(d)) => {
                 let room = room.min(self.built_room());
-                d.decode_offsets(n, self.utf8, room, &mut self.offsets, &mut self.values)
+                d.decode_offsets(n, check, room, &mut self.offsets, &mut self.values)
             }
         }
     }
 
-    /// The dictionary of the `n` PLAIN values of `page`.
-    pub(super) fn dictionary(&self, page: &PageBuffer, n: usize) -> Result<OffsetDictionary<i32>> {
-        let (mut offsets, mut values) = (Vec::new(), Vec::new());
-        let taken = decode_offsets::<i32>(
-            page.as_slice(),
-            n,
-            self.utf8,
-            usize::MAX,
-            &mut offsets,
-            &mut values,
-        )?;
-        if taken.values < n {
-            return Err(ParquetError::general_fmt(format_args!(
-                "dictionary of {n} values overflows 32-bit offsets"
-            )));
+    fn dense_strict(
+        &mut self,
+        values: &mut Values<'_, Indices<'_, OffsetDictionary<i32>>, ByteValues<'_>>,
+        page: &PageCtl<'_>,
+        n: usize,
+    ) -> Result<usize> {
+        let room = self.max_bytes.saturating_sub(self.values.len());
+        // The bytes of a PLAIN page are there: reserve for those of the
+        // batch at once. Dictionary indices do not tell the bytes they
+        // select, which grow the buffer as they come.
+        if let Values::Plain { data, pos } = values {
+            let supply = page_supply(rest(data, *pos).len(), n, page.rows_left);
+            reserve(
+                &mut self.values,
+                supply.min(room).saturating_add(COPY_SLACK),
+            )?;
         }
-        if offsets.is_empty() {
-            offsets.push(0);
+        if let Values::Encoded(Indices { dict, .. }) = values {
+            let mean = dict.values().len().div_ceil(dict.len().max(1));
+            let guess = mean
+                .saturating_mul(n)
+                .min(room)
+                .min(self.built_room())
+                .min(MAX_GUESS_BYTES);
+            reserve(&mut self.values, guess.saturating_add(COPY_SLACK))?;
+        }
+        let taken = self.append(values, n, room)?;
+        if takes_one(taken, n, self.offsets.len() - 1) {
+            return self.append(values, 1, usize::MAX);
+        }
+        Ok(taken)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn replace_dense(
+        &mut self,
+        values: &mut Values<'_, Indices<'_, OffsetDictionary<i32>>, ByteValues<'_>>,
+        n: usize,
+        error: ParquetError,
+    ) -> Result<usize> {
+        let slots = self.offsets.len() - 1;
+        let max_off = max_offset::<O>();
+        let limit = self.max_bytes.min(MAX_BUILT_BYTES).min(max_off);
+        let Some(taken) = each_value(values, n, |_, v| {
+            push_replaced_offset(&mut self.offsets, &mut self.values, v, limit)
+        }) else {
+            // Dictionary values were already replaced when loaded.
+            return Err(error);
+        };
+        let taken = taken?;
+        if !takes_one(taken, n, slots) {
+            return Ok(taken);
+        }
+        let mut len = 0;
+        let one = each_value(values, 1, |_, v| {
+            len = replaced_len(v);
+            push_replaced_offset(&mut self.offsets, &mut self.values, v, max_off)
+        });
+        match one {
+            Some(Ok(0)) => Err(utf8_replace_overflow(len, "offsets of the array")),
+            Some(r) => r,
+            None => Err(error),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dictionary_replace(page: &PageBuffer, n: usize) -> Result<OffsetDictionary<i32>> {
+        let (mut offsets, mut values) = (vec![0i32], Vec::new());
+        let Taken { values: taken, .. } = each(page.as_slice(), n, |_, v| {
+            push_replaced_offset(&mut offsets, &mut values, v, i32::MAX as usize)
+        })?;
+        if taken < n {
+            return Err(ParquetError::general_fmt(format_args!(
+                "dictionary of {n} values overflows 32-bit offsets once invalid UTF-8 is replaced"
+            )));
         }
         OffsetDictionary::try_new(offsets, bytes::Bytes::from(values))
     }
 
+    /// The dictionary of the `n` PLAIN values of `page`.
+    fn dictionary(&self, page: &PageBuffer, n: usize) -> Result<OffsetDictionary<i32>> {
+        let (mut offsets, mut values) = (Vec::new(), Vec::new());
+        let strict = decode_offsets::<i32>(
+            page.as_slice(),
+            n,
+            self.utf8.is_utf8(),
+            usize::MAX,
+            &mut offsets,
+            &mut values,
+        )
+        .and_then(|taken| {
+            if taken.values < n {
+                return Err(ParquetError::general_fmt(format_args!(
+                    "dictionary of {n} values overflows 32-bit offsets"
+                )));
+            }
+            if offsets.is_empty() {
+                offsets.push(0);
+            }
+            OffsetDictionary::try_new(offsets, bytes::Bytes::from(values))
+        });
+        match strict {
+            Ok(dict) => Ok(dict),
+            Err(_) if self.utf8.is_replace() => Self::dictionary_replace(page, n),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn decode_masked_strict(
+        &mut self,
+        values: &mut Values<'_, Indices<'_, OffsetDictionary<i32>>, ByteValues<'_>>,
+        vals: &MaskSlice<'_>,
+        scratch_keys: &mut Vec<u32>,
+    ) -> Result<usize> {
+        let utf8 = self.utf8.is_utf8();
+        let max_off = max_offset::<O>();
+        let plain_limit = self.max_bytes.min(max_off);
+        let built_limit = self.max_bytes.min(MAX_BUILT_BYTES).min(max_off);
+        match values {
+            Values::Plain { data, pos } => {
+                select_plain_bytes_values(utf8, data, pos, vals, |_, slice| {
+                    self.push_strict_value(slice, plain_limit, Utf8Check::run(utf8))
+                })
+            }
+            Values::Encoded(Indices { indices, dict }) => {
+                let dict_offsets = dict.offsets();
+                let dict_bytes = dict.values();
+                select_dict_values::<true>(vals, indices, dict.len(), scratch_keys, |k| {
+                    let k = k as usize;
+                    let s = dict_offsets[k] as usize;
+                    let e = dict_offsets[k + 1] as usize;
+                    // Dictionary values were validated (or replaced) when loaded.
+                    self.push_strict_value(&dict_bytes[s..e], built_limit, Utf8Check::None)
+                })
+            }
+            Values::Other(d) => {
+                let limit = match d {
+                    ByteValues::Length(_) => plain_limit,
+                    ByteValues::Bytes(_) => built_limit,
+                };
+                select_delta_values(d, vals, |_, slice| {
+                    self.push_strict_value(slice, limit, Utf8Check::immediate(utf8))
+                })
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn replace_masked(
+        &mut self,
+        values: &mut Values<'_, Indices<'_, OffsetDictionary<i32>>, ByteValues<'_>>,
+        vals: &MaskSlice<'_>,
+    ) -> Result<usize> {
+        let max_off = max_offset::<O>();
+        let limit = self.max_bytes.min(MAX_BUILT_BYTES).min(max_off);
+        let mut push = |slice: &[u8]| -> Result<DictEmit> {
+            let cap = if self.offsets.len() == 1 {
+                max_off
+            } else {
+                limit
+            };
+            if push_replaced_offset(&mut self.offsets, &mut self.values, slice, cap)? {
+                Ok(DictEmit::Continue)
+            } else if self.offsets.len() > 1 {
+                Ok(DictEmit::Stop)
+            } else {
+                Err(utf8_replace_overflow(
+                    replaced_len(slice),
+                    "offsets of the array",
+                ))
+            }
+        };
+        match values {
+            Values::Plain { data, pos } => {
+                select_plain_bytes_values(false, data, pos, vals, |_, slice| push(slice))
+            }
+            Values::Other(d) => select_delta_values(d, vals, |_, slice| push(slice)),
+            Values::Encoded(_) => unreachable!(),
+        }
+    }
+
     /// Appends one null slot to `self.offsets`.
+    #[cfg(test)]
     #[inline]
     pub(super) fn push_null_slot(&mut self) -> Result<()> {
         reserve(&mut self.offsets, 1)?;
@@ -223,31 +417,11 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
-        let room = self.max_bytes.saturating_sub(self.values.len());
-        // The bytes of a PLAIN page are there: reserve for those of the
-        // batch at once. Dictionary indices do not tell the bytes they
-        // select, which grow the buffer as they come.
-        if let Values::Plain { data, pos } = values {
-            let supply = page_supply(rest(data, *pos).len(), n, page.rows_left);
-            reserve(
-                &mut self.values,
-                supply.min(room).saturating_add(COPY_SLACK),
-            )?;
+        match self.dense_strict(values, page, n) {
+            Ok(taken) => Ok(taken),
+            Err(err) if self.utf8.is_replace() => self.replace_dense(values, n, err),
+            Err(err) => Err(err),
         }
-        if let Values::Encoded(Indices { dict, .. }) = values {
-            let mean = dict.values().len().div_ceil(dict.len().max(1));
-            let guess = mean
-                .saturating_mul(n)
-                .min(room)
-                .min(self.built_room())
-                .min(MAX_GUESS_BYTES);
-            reserve(&mut self.values, guess.saturating_add(COPY_SLACK))?;
-        }
-        let taken = self.append(values, n, room)?;
-        if takes_one(taken, n, self.offsets.len() - 1) {
-            return self.append(values, 1, usize::MAX);
-        }
-        Ok(taken)
     }
 
     fn spaced<'a>(
@@ -316,7 +490,7 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         }
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
+    fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
         let pooled = std::mem::replace(&mut self.pooled, false);
         let raw_offsets = std::mem::replace(&mut self.offsets, vec![O::ZERO]);
         let raw_values = std::mem::take(&mut self.values);
@@ -326,13 +500,17 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
             fit(raw_offsets)
         };
         let values = if pooled { raw_values } else { fit(raw_values) };
-        debug_assert_eq!(offsets.len(), len + 1);
+        let len = offsets
+            .len()
+            .checked_sub(1)
+            .expect("offsets seeded with zero");
+        check_nulls_len(len, nulls.as_ref())?;
         // SAFETY: the offset decoder appends monotonically non-decreasing offsets
         // starting from zero and bounded by `values.len()`; when `self.utf8`,
         // every value was already validated and split on UTF-8 boundaries.
         unsafe {
             crate::gather::build_bytes_column(
-                self.utf8,
+                self.utf8.is_utf8(),
                 offsets,
                 RawBuf::from_vec(values),
                 len,
@@ -357,104 +535,46 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
     ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
         let saved = self.max_bytes;
         self.max_bytes = usize::MAX;
-        let res = (|| {
-            let mut values = Values::Plain {
-                data: body.as_slice(),
-                pos: 0,
-            };
-            let page = PageCtl {
-                buffer: body,
-                values_start: 0,
-                id: u64::MAX,
-                rows_left: n,
-                buf_mode: BufMode::Auto,
-            };
-            let taken = self.dense(&mut values, &page, n)?;
-            if taken < n {
-                let _ = self.finish_ir(taken, None);
-                return Ok(None);
-            }
-            Ok(Some((self.finish_ir(n, None)?, None)))
-        })();
+        let res = default_dictionary_column(self, body, n);
         self.max_bytes = saved;
         res
     }
 
-    fn select_page<'a>(
+    fn can_select_masked<'a>(
+        &self,
+        _values: &Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        _sel: &MaskSlice<'_>,
+    ) -> bool {
+        true
+    }
+
+    fn decode_masked<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut SelectCtl<'_, '_>,
+        mask: &ValueMask<'_>,
+        ctl: &mut DecodeCtl<'_>,
     ) -> Result<MaskedStep> {
-        let utf8 = self.utf8;
-        let max_off = max_offset::<O>();
-        let plain_limit = self.max_bytes.min(max_off);
-        let built_limit = self.max_bytes.min(MAX_BUILT_BYTES).min(max_off);
-        reserve(&mut self.offsets, ctx.sel.selected())?;
-
-        let consumed_rows = match values {
-            Values::Plain { data, pos } => {
-                let mut source = SliceSource::new(data);
-                select_plain_bytes_from(
-                    ctx.nullable,
-                    utf8,
-                    ctx.levels,
-                    &mut source,
-                    pos,
-                    ctx.sel,
-                    ctx.scratch,
-                    ctx.batch,
-                    |row| match row {
-                        None => {
-                            self.push_null_slot()?;
-                            Ok(DictEmit::Continue)
-                        }
-                        Some((_, slice)) => {
-                            self.push_strict_value(slice, plain_limit, Utf8Check::run(utf8))
-                        }
-                    },
-                )?
+        if mask.vals.selected() == 0 {
+            return skip_empty_masked(self, values, mask, ctl);
+        }
+        reserve(&mut self.offsets, mask.out_slots())?;
+        let start = self.offsets.len() - 1;
+        let vals = &mask.vals;
+        let taken = if self.utf8.is_replace() && !matches!(values, Values::Encoded(_)) {
+            let (saved_offsets, saved_values) = (self.offsets.len(), self.values.len());
+            let snap = ValueSnapshot::capture(values);
+            match self.decode_masked_strict(values, vals, ctl.scratch_keys) {
+                Ok(taken) => taken,
+                Err(_) => {
+                    self.offsets.truncate(saved_offsets);
+                    self.values.truncate(saved_values);
+                    snap.restore(values);
+                    self.replace_masked(values, vals)?
+                }
             }
-            Values::Encoded(Indices { indices, dict }) => {
-                let dict_offsets = dict.offsets();
-                let dict_bytes = dict.values();
-                select_dict_indices(ctx, indices, dict.len(), |key| match key {
-                    None => {
-                        self.push_null_slot()?;
-                        Ok(DictEmit::Continue)
-                    }
-                    Some(k) => {
-                        let k = k as usize;
-                        let s = dict_offsets[k] as usize;
-                        let e = dict_offsets[k + 1] as usize;
-                        // Dictionary values were validated when the dictionary page decoded.
-                        self.push_strict_value(&dict_bytes[s..e], built_limit, Utf8Check::None)
-                    }
-                })?
-            }
-            Values::Other(d) => {
-                let limit = match d {
-                    ByteValues::Length(_) => plain_limit,
-                    ByteValues::Bytes(_) => built_limit,
-                };
-                select_delta_bytes(
-                    ctx.nullable,
-                    ctx.levels,
-                    d,
-                    ctx.sel,
-                    ctx.scratch,
-                    ctx.batch,
-                    |row| match row {
-                        None => {
-                            self.push_null_slot()?;
-                            Ok(DictEmit::Continue)
-                        }
-                        Some((_, slice)) => {
-                            self.push_strict_value(slice, limit, Utf8Check::immediate(utf8))
-                        }
-                    },
-                )?
-            }
+        } else {
+            self.decode_masked_strict(values, vals, ctl.scratch_keys)?
         };
-        Ok(MaskedStep::Done(consumed_rows))
+        finish_masked_slots(mask, ctl, taken, |slots, t| self.spread(start, slots, t))
     }
 }

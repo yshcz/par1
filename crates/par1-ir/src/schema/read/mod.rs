@@ -18,8 +18,8 @@ use par1_format::metadata::KeyValue;
 use par1_format::schema::SchemaDescriptor;
 
 use crate::schema::{
-    DictKey, FieldMatching, IrField, IrSchema, IrType, LeafLookup, MAX_NESTING_DEPTH, ParquetField,
-    ParquetFieldKind, TimeUnit,
+    DictKey, FieldMatching, IrField, IrMap, IrSchema, IrType, LeafLookup, MAX_NESTING_DEPTH,
+    ParquetField, ParquetFieldKind, TimeUnit,
 };
 
 use retarget::Context;
@@ -334,6 +334,83 @@ impl SchemaMapping {
     #[must_use]
     pub fn num_parquet_leaves(&self) -> usize {
         self.leaf_info.len()
+    }
+
+    /// Estimated heap bytes retained by this mapping's schema, lookup index,
+    /// assembly trees, and per-leaf entries.
+    #[must_use]
+    pub fn heap_size(&self) -> usize {
+        use IrType as D;
+        use ParquetFieldKind as K;
+
+        fn metadata_size(meta: &BTreeMap<String, String>) -> usize {
+            meta.iter()
+                .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len())
+                .sum()
+        }
+
+        fn type_size(ty: &D) -> usize {
+            match ty {
+                D::List(field)
+                | D::LargeList(field)
+                | D::ListView(field)
+                | D::LargeListView(field)
+                | D::FixedSizeList(field, _) => field_size(field),
+                D::Map(map) => {
+                    size_of::<IrMap>()
+                        + map.entries_name.len()
+                        + field_size(&map.key)
+                        + field_size(&map.value)
+                }
+                D::Struct(fields) => fields.iter().map(field_size).sum(),
+                D::Dict { value, .. } => size_of::<D>() + type_size(value),
+                D::Timestamp(_, Some(tz)) => tz.len(),
+                _ => 0,
+            }
+        }
+
+        fn field_size(field: &IrField) -> usize {
+            size_of::<IrField>()
+                + field.name().len()
+                + type_size(field.data_type())
+                + metadata_size(field.metadata())
+        }
+
+        fn tree(node: &ParquetField) -> usize {
+            size_of::<ParquetField>() - size_of::<IrField>()
+                + field_size(node.field())
+                + match node.kind() {
+                    K::Primitive { .. } => 0,
+                    K::Struct { children } => children.iter().map(tree).sum(),
+                    K::List { element } => tree(element),
+                    K::Map { key, value } => tree(key) + tree(value),
+                }
+        }
+
+        let leaf_fields = self
+            .leaf_info
+            .iter()
+            .flatten()
+            .map(|(field, _)| field_size(field) - size_of::<IrField>())
+            .sum::<usize>();
+        // The lookups hold each leaf's path, field id, and position.
+        let lookups = self
+            .lookup
+            .paths
+            .iter()
+            .map(|(parts, _)| {
+                size_of_val(parts.as_slice())
+                    + parts.iter().map(String::len).sum::<usize>()
+                    + 6 * size_of::<usize>()
+            })
+            .sum::<usize>();
+        size_of::<IrSchema>()
+            + lookups
+            + self.schema.fields().iter().map(field_size).sum::<usize>()
+            + metadata_size(self.schema.metadata())
+            + self.fields.iter().map(tree).sum::<usize>()
+            + self.leaf_info.len() * size_of::<Option<(IrField, usize)>>()
+            + leaf_fields
     }
 
     /// Sorted indices of the Parquet leaf columns read by this mapping.

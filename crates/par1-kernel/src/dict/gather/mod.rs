@@ -51,6 +51,8 @@ mod select;
 mod tests;
 
 pub use bytes::{OffsetDictionary, decode_dict_bytes, gather_bytes};
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+pub(super) use lut::pack_16_u32_to_u8;
 pub use select::{select_dict_dense, select_dict_dense_counted};
 
 /// Indices unpacked at a time from a bit-packed run.
@@ -225,8 +227,8 @@ unsafe fn prepare_lut_unit<U: Copy>(
     lut::PreparedLut::prepare_bytes(bytes, size_of::<U>(), dict_len)
 }
 
-/// Block gather strategy parameterized across [`decode_to_scalar`] (ZST,
-/// zero LUT code) and [`decode_to_lut`] (`W = 1..=6` in-register SIMD LUT).
+/// Block gather strategy parameterized for [`decode_to_with`]: [`ScalarGather`]
+/// (ZST, zero LUT code) or [`LutGather`] (`W = 1..=6` in-register SIMD LUT).
 trait BlockGather<U: Copy> {
     /// Writes `dict[i]` for each index `i` of `indices` to `dst`.
     ///
@@ -568,75 +570,44 @@ unsafe fn decode_to_unit<U: Copy>(
     }
     if !matches!(size_of::<U>(), 1 | 2) || !allow_lut {
         // SAFETY: forwarded from caller.
-        return unsafe { decode_to_scalar(indices, dict, dict_len, aligned, dst, n) };
+        return unsafe {
+            decode_to_with(indices, dict, dict_len, ScalarGather { aligned }, dst, n)
+        };
     }
     // SAFETY: `allow_lut` guarantees initialized padding-free bytes.
     let prepared = unsafe { prepare_lut_unit(dict, dict_len, true) };
     if prepared.is_active() {
         // SAFETY: forwarded from caller.
-        unsafe { decode_to_lut(indices, dict, dict_len, &prepared, aligned, dst, n) }
+        unsafe {
+            decode_to_with(
+                indices,
+                dict,
+                dict_len,
+                LutGather {
+                    lut: &prepared,
+                    aligned,
+                },
+                dst,
+                n,
+            )
+        }
     } else {
         // SAFETY: forwarded from caller.
-        unsafe { decode_to_scalar(indices, dict, dict_len, aligned, dst, n) }
+        unsafe { decode_to_with(indices, dict, dict_len, ScalarGather { aligned }, dst, n) }
     }
 }
 
 #[inline(never)]
-unsafe fn decode_to_lut<U: Copy>(
+unsafe fn decode_to_with<U: Copy, G: BlockGather<U>>(
     indices: &mut HybridDecoder<'_>,
     dict: *const U,
     dict_len: usize,
-    prepared: &lut::PreparedLut,
-    aligned: bool,
+    gather: G,
     mut dst: *mut U,
     n: usize,
 ) -> Result<()> {
     let bit_width = indices.bit_width();
     let mut block = [const { MaybeUninit::<u32>::uninit() }; BLOCK];
-    let gather = LutGather {
-        lut: prepared,
-        aligned,
-    };
-    let mut left = n;
-    while left > 0 {
-        let Some(run) = indices.next_run(left)? else {
-            return Err(eof(n));
-        };
-        let k = run.len().min(left);
-        match run {
-            Run::Rle { value, .. } => {
-                // SAFETY: forwarded from caller.
-                let v = unsafe { get_unit(dict, dict_len, value)? };
-                unsafe { fill_unit(dst, k, v) };
-            }
-            Run::BitPacked { data, offset, .. } => {
-                // SAFETY: forwarded from caller.
-                unsafe {
-                    gather_packed(
-                        bit_width, data, offset, dict, dict_len, &gather, &mut block, dst, k,
-                    )?;
-                }
-            }
-        }
-        // SAFETY: `k <= left`.
-        dst = unsafe { dst.add(k) };
-        left -= k;
-    }
-    Ok(())
-}
-
-#[inline(never)]
-unsafe fn decode_to_scalar<U: Copy>(
-    indices: &mut HybridDecoder<'_>,
-    dict: *const U,
-    dict_len: usize,
-    aligned: bool,
-    mut dst: *mut U,
-    n: usize,
-) -> Result<()> {
-    let bit_width = indices.bit_width();
-    let mut block = [const { MaybeUninit::<u32>::uninit() }; BLOCK];
-    let gather = ScalarGather { aligned };
     let mut left = n;
     while left > 0 {
         let Some(run) = indices.next_run(left)? else {

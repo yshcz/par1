@@ -7,7 +7,7 @@
 
 use par1_format::errors::Result;
 use par1_format::schema::ColumnPath;
-use par1_format::statistics::Statistics;
+use par1_format::statistics::{MinMaxEncoding, Statistics};
 use par1_format::types::Encoding;
 use par1_ir::Mask;
 
@@ -228,4 +228,32 @@ pub(crate) fn plain_page_rows(props: &WriteOptions, path: &ColumnPath, value_bit
     (props.column_data_page_bytes(path).saturating_mul(8) / value_bits)
         .min(page_row_limit(props, path))
         .max(1)
+}
+
+/// Resizes `seen` to `distinct` cleared flags and marks every index referenced
+/// by `keys`.
+#[inline]
+pub(super) fn mark_seen_keys<'a>(
+    seen: &'a mut Vec<bool>,
+    distinct: usize,
+    keys: &[u32],
+) -> &'a [bool] {
+    seen.clear();
+    seen.resize(distinct, false);
+    let slice = seen.as_mut_slice();
+    for &k in keys {
+        slice[k as usize] = true;
+    }
+    slice
+}
+
+/// Selects the Thrift statistics encoding matching whether the column order is
+/// signed (which also populates legacy `min`/`max` fields).
+#[inline]
+pub(super) const fn min_max_encoding(signed: bool) -> MinMaxEncoding {
+    if signed {
+        MinMaxEncoding::CurrentAndDeprecated
+    } else {
+        MinMaxEncoding::Current
+    }
 }

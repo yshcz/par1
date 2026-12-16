@@ -19,6 +19,7 @@ mod pool;
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -32,7 +33,6 @@ use par1_format::types::CompressionCodec;
 use crate::metadata::validate::ValidatedOffsetIndex;
 
 pub(crate) use decompressing::DecompressingPage;
-use pool::LocalPageCache;
 pub(crate) use pool::PagePool;
 #[cfg(test)]
 use pool::StableSlice;
@@ -226,6 +226,11 @@ enum PageSource {
         pos: usize,
         file_offset: u64,
         values_left: u64,
+        /// Optional validated `OffsetIndex` attached to a contiguous chunk so
+        /// whole-page row bounds are known without decoding skipped V1 pages.
+        offset_index: Option<ValidatedOffsetIndex>,
+        /// Next expected data page ordinal in `offset_index`.
+        data_page_ordinal: usize,
     },
     /// Selected dictionary prefix (if any) plus queued [`SparsePage`]s;
     /// terminates when `pages` empties and supports incremental pushes across
@@ -235,6 +240,26 @@ enum PageSource {
         dict_prefix: Option<(Bytes, usize, u64)>,
         pages: VecDeque<SparsePage>,
     },
+}
+
+impl PageSource {
+    fn contiguous(chunk: Bytes, file_offset: u64, values_left: u64) -> Self {
+        Self::Contiguous {
+            chunk,
+            pos: 0,
+            file_offset,
+            values_left,
+            offset_index: None,
+            data_page_ordinal: 0,
+        }
+    }
+
+    fn sparse(dict_prefix: Option<(Bytes, u64)>, pages: VecDeque<SparsePage>) -> Self {
+        let dict_prefix = dict_prefix
+            .filter(|(bytes, _)| !bytes.is_empty())
+            .map(|(bytes, file_offset)| (bytes, 0, file_offset));
+        Self::Sparse { dict_prefix, pages }
+    }
 }
 
 /// The pages of one column chunk, backed by a [`PageSource`].
@@ -264,30 +289,14 @@ pub(crate) struct Pages {
     /// when configured via [`Self::with_page_pool`], or lazily created on
     /// first decompression when none is configured).
     pool: Option<Arc<PagePool>>,
-    /// Unsynchronized per-column LIFO cache of 64-byte-aligned buffers backed
-    /// by `pool` (flushed back to `pool` on drop).
-    local_cache: LocalPageCache,
     /// Optional row-group-scoped cache shared between a decoupled `FilterOnly`
     /// leaf and its enclosing `OutputOnly` nested leaf (`None` for all other
     /// leaves).
     shared_pages: Option<(Arc<SharedPageCache>, usize)>,
-    /// Optional validated `OffsetIndex` attached to a contiguous chunk so
-    /// whole-page row bounds are known without decoding skipped V1 pages.
-    offset_index: Option<ValidatedOffsetIndex>,
-    /// Next expected data page ordinal in `offset_index` for contiguous reads.
-    data_page_ordinal: usize,
     /// Pages decompressed via `Decompressor` since the last [`Self::take_metrics`].
     pages_decompressed: u64,
     /// Data pages completely skipped since the last [`Self::take_metrics`].
     pages_skipped: u64,
-}
-
-impl Drop for Pages {
-    fn drop(&mut self) {
-        if let Some(pool) = &self.pool {
-            self.local_cache.drain_into(pool);
-        }
-    }
 }
 
 impl std::fmt::Debug for Pages {
@@ -321,54 +330,98 @@ fn general(message: String) -> ParquetError {
     ParquetError::general(message)
 }
 
-/// Scans `buf[pos..end_limit]` for a dictionary page, skipping `IndexPage`
-/// and unknown page types. Returns `Ok(None)` when the prefix is exhausted.
+/// Decodes one page header at `buf[*pos..]`, verifies its compressed body lies
+/// within `buf`, advances `*pos` past the body, and returns the header, its
+/// file offset, and its body byte range inside `buf`.
+fn decode_framed_page<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+    base_offset: u64,
+    context: &str,
+) -> Result<(PageHeader<'a>, u64, Range<usize>)> {
+    let header_at = *pos;
+    let rest = &buf[header_at..];
+    let (header, header_len) = decode_page_header(rest, &PageHeaderOptions::new())?;
+    let header_offset = base_offset.saturating_add(header_at as u64);
+    // `decode_page_header` consumed `header_len <= rest.len()` bytes.
+    let start = header_at + header_len;
+    let end = start
+        .checked_add(header.compressed_size)
+        .filter(|&end| end <= buf.len())
+        .ok_or_else(|| {
+            ParquetError::eof_fmt(format_args!(
+                "page at {header_offset} of {} bytes overruns {context} of {} bytes",
+                header.compressed_size,
+                buf.len()
+            ))
+        })?;
+    *pos = end;
+    Ok((header, header_offset, start..end))
+}
+
+/// Validates dictionary-page placement and builds a [`DictionaryHeader`].
+fn dictionary_header_from(
+    header: &PageHeader<'_>,
+    num_values: u32,
+    encoding: EncodingCode,
+    bytes: Bytes,
+    file_offset: u64,
+    data_seen: bool,
+    dictionary_seen: &mut bool,
+) -> Result<DictionaryHeader> {
+    if data_seen || *dictionary_seen {
+        return Err(general(format!(
+            "dictionary page at {file_offset} after the first page of the column chunk"
+        )));
+    }
+    *dictionary_seen = true;
+    Ok(DictionaryHeader {
+        body: Body {
+            bytes,
+            file_offset,
+            uncompressed_size: header.uncompressed_size,
+            crc: header.crc,
+            compressed: true,
+            levels: 0,
+        },
+        num_values,
+        encoding,
+    })
+}
+
+fn data_page_num_values(kind: &PageKind<'_>) -> Option<u32> {
+    match kind {
+        PageKind::DataPage(d) => Some(d.num_values),
+        PageKind::DataPageV2(d) => Some(d.num_values),
+        _ => None,
+    }
+}
+
+/// Scans `buf[*pos..]` for a dictionary page, skipping `IndexPage` and unknown
+/// page types. Returns `Ok(None)` when the prefix is exhausted.
 fn next_prefix_dictionary(
     buf: &Bytes,
     pos: &mut usize,
-    end_limit: usize,
     base_offset: u64,
     data_seen: bool,
     dictionary_seen: &mut bool,
 ) -> Result<Option<DictionaryHeader>> {
-    while *pos < end_limit {
-        let rest = &buf[*pos..end_limit];
-        let (header, header_len) = decode_page_header(rest, &PageHeaderOptions::new())?;
-        let header_at = *pos;
-        let header_offset = base_offset.saturating_add(header_at as u64);
-        let start = header_at + header_len;
-        let end = start
-            .checked_add(header.compressed_size)
-            .filter(|&end| end <= end_limit)
-            .ok_or_else(|| {
-                ParquetError::eof_fmt(format_args!(
-                    "page at {header_offset} of {} bytes overruns the dictionary prefix of {end_limit} bytes",
-                    header.compressed_size
-                ))
-            })?;
-        *pos = end;
-
-        match header.kind {
+    while *pos < buf.len() {
+        let (header, header_offset, body_range) =
+            decode_framed_page(buf, pos, base_offset, "the dictionary prefix")?;
+        match &header.kind {
             PageKind::IndexPage | PageKind::Unknown(_) => {}
             PageKind::DictionaryPage(d) => {
-                if data_seen || *dictionary_seen {
-                    return Err(general(format!(
-                        "dictionary page at {header_offset} after the first page of the column chunk"
-                    )));
-                }
-                *dictionary_seen = true;
-                return Ok(Some(DictionaryHeader {
-                    body: Body {
-                        bytes: buf.slice(start..end),
-                        file_offset: header_offset,
-                        uncompressed_size: header.uncompressed_size,
-                        crc: header.crc,
-                        compressed: true,
-                        levels: 0,
-                    },
-                    num_values: d.num_values,
-                    encoding: d.encoding,
-                }));
+                return dictionary_header_from(
+                    &header,
+                    d.num_values,
+                    d.encoding,
+                    buf.slice(body_range),
+                    header_offset,
+                    data_seen,
+                    dictionary_seen,
+                )
+                .map(Some);
             }
             PageKind::DataPage(_) | PageKind::DataPageV2(_) => {
                 return Err(general(format!(
@@ -454,12 +507,7 @@ impl Pages {
     ) -> Result<Self> {
         Decompressor::check_codec(codec)?;
         Ok(Self::with_source(
-            PageSource::Contiguous {
-                chunk,
-                pos: 0,
-                file_offset,
-                values_left: num_values,
-            },
+            PageSource::contiguous(chunk, file_offset, num_values),
             codec,
             max_page_size,
             verify_checksums,
@@ -478,11 +526,8 @@ impl Pages {
         verify_checksums: bool,
     ) -> Result<Self> {
         Decompressor::check_codec(codec)?;
-        let dict_prefix = dict_prefix
-            .filter(|(bytes, _)| !bytes.is_empty())
-            .map(|(bytes, file_offset)| (bytes, 0, file_offset));
         Ok(Self::with_source(
-            PageSource::Sparse { dict_prefix, pages },
+            PageSource::sparse(dict_prefix, pages),
             codec,
             max_page_size,
             verify_checksums,
@@ -502,12 +547,7 @@ impl Pages {
             .as_ref()
             .map_or(CompressionCodec::UNCOMPRESSED, Decompressor::codec);
         Self::with_source(
-            PageSource::Contiguous {
-                chunk,
-                pos: 0,
-                file_offset,
-                values_left: num_values,
-            },
+            PageSource::contiguous(chunk, file_offset, num_values),
             codec,
             max_page_size,
             verify_checksums,
@@ -525,11 +565,8 @@ impl Pages {
         let codec = decompressor
             .as_ref()
             .map_or(CompressionCodec::UNCOMPRESSED, Decompressor::codec);
-        let dict_prefix = dict_prefix
-            .filter(|(bytes, _)| !bytes.is_empty())
-            .map(|(bytes, file_offset)| (bytes, 0, file_offset));
         Self::with_source(
-            PageSource::Sparse { dict_prefix, pages },
+            PageSource::sparse(dict_prefix, pages),
             codec,
             max_page_size,
             verify_checksums,
@@ -551,10 +588,7 @@ impl Pages {
             dictionary_seen: false,
             v2_always_compressed: false,
             pool: None,
-            local_cache: LocalPageCache::default(),
             shared_pages: None,
-            offset_index: None,
-            data_page_ordinal: 0,
             pages_decompressed: 0,
             pages_skipped: 0,
         }
@@ -572,10 +606,15 @@ impl Pages {
         self
     }
 
-    /// Attaches a validated `OffsetIndex` so contiguous chunks know per-page
-    /// row counts for whole-page skipping.
-    pub(crate) fn with_offset_index(mut self, offset_index: ValidatedOffsetIndex) -> Self {
-        self.offset_index = Some(offset_index);
+    /// Attaches a validated `OffsetIndex` to a [`PageSource::Contiguous`]
+    /// cursor so per-page row counts are known for whole-page skipping.
+    pub(crate) fn with_offset_index(mut self, index: ValidatedOffsetIndex) -> Self {
+        match &mut self.source {
+            PageSource::Contiguous { offset_index, .. } => *offset_index = Some(index),
+            PageSource::Sparse { .. } => {
+                panic!("Pages::with_offset_index requires PageSource::Contiguous")
+            }
+        }
         self
     }
 
@@ -676,13 +715,13 @@ impl Pages {
                 pos,
                 file_offset,
                 values_left,
+                offset_index,
+                data_page_ordinal,
             } => loop {
                 if *values_left == 0 {
                     return Ok(None);
                 }
-
-                let rest = chunk.get(*pos..).unwrap_or_default();
-                if rest.is_empty() {
+                if *pos >= chunk.len() {
                     return Err(ParquetError::eof_fmt(format_args!(
                         "column chunk of {} bytes ends with {} of its values in no page",
                         chunk.len(),
@@ -690,74 +729,35 @@ impl Pages {
                     )));
                 }
 
-                let (header, header_len) = decode_page_header(rest, &PageHeaderOptions::new())?;
-                let header_at = *pos;
-                let header_offset = file_offset.saturating_add(header_at as u64);
-                // `decode_page_header` consumed `header_len <= rest.len()` bytes
-                let start = *pos + header_len;
-                let end = start
-                    .checked_add(header.compressed_size)
-                    .filter(|&end| end <= chunk.len())
-                    .ok_or_else(|| {
-                        ParquetError::eof_fmt(format_args!(
-                            "page at {header_offset} of {} bytes overruns the column chunk of {} bytes",
-                            header.compressed_size,
-                            chunk.len()
-                        ))
-                    })?;
-                *pos = end;
-
+                let (header, header_offset, body_range) =
+                    decode_framed_page(chunk, pos, *file_offset, "the column chunk")?;
                 match &header.kind {
                     PageKind::IndexPage | PageKind::Unknown(_) => {}
                     PageKind::DictionaryPage(d) => {
-                        if self.data_seen || self.dictionary_seen {
-                            return Err(general(format!(
-                                "dictionary page at {header_offset} after the first page of the column chunk"
-                            )));
-                        }
-                        self.dictionary_seen = true;
-                        return Ok(Some(Page::Dictionary(DictionaryHeader {
-                            body: Body {
-                                bytes: chunk.slice(start..end),
-                                file_offset: header_offset,
-                                uncompressed_size: header.uncompressed_size,
-                                crc: header.crc,
-                                compressed: true,
-                                levels: 0,
-                            },
-                            num_values: d.num_values,
-                            encoding: d.encoding,
-                        })));
-                    }
-                    PageKind::DataPage(d) => {
-                        self.data_seen = true;
-                        let rows = claim_values(values_left, d.num_values);
-                        let location = Self::match_contiguous_location(
-                            self.offset_index.as_ref(),
-                            &mut self.data_page_ordinal,
-                            header_offset,
-                        );
-                        let data = data_header_from(
+                        let dict = dictionary_header_from(
                             &header,
-                            chunk.slice(start..end),
+                            d.num_values,
+                            d.encoding,
+                            chunk.slice(body_range),
                             header_offset,
-                            rows,
-                            self.v2_always_compressed,
-                            location,
+                            self.data_seen,
+                            &mut self.dictionary_seen,
                         )?;
-                        return Ok(Some(Page::Data(data)));
+                        return Ok(Some(Page::Dictionary(dict)));
                     }
-                    PageKind::DataPageV2(d) => {
+                    PageKind::DataPage(_) | PageKind::DataPageV2(_) => {
+                        let num_values =
+                            data_page_num_values(&header.kind).expect("matched data page header");
                         self.data_seen = true;
-                        let rows = claim_values(values_left, d.num_values);
+                        let rows = claim_values(values_left, num_values);
                         let location = Self::match_contiguous_location(
-                            self.offset_index.as_ref(),
-                            &mut self.data_page_ordinal,
+                            offset_index.as_ref(),
+                            data_page_ordinal,
                             header_offset,
                         );
                         let data = data_header_from(
                             &header,
-                            chunk.slice(start..end),
+                            chunk.slice(body_range),
                             header_offset,
                             rows,
                             self.v2_always_compressed,
@@ -770,16 +770,14 @@ impl Pages {
 
             PageSource::Sparse { dict_prefix, pages } => {
                 if let Some((buf, pos, base_offset)) = dict_prefix.as_mut() {
-                    let end_limit = buf.len();
                     let dict = next_prefix_dictionary(
                         buf,
                         pos,
-                        end_limit,
                         *base_offset,
                         self.data_seen,
                         &mut self.dictionary_seen,
                     )?;
-                    if *pos >= end_limit {
+                    if *pos >= buf.len() {
                         *dict_prefix = None;
                     }
                     if let Some(dict) = dict {
@@ -790,25 +788,14 @@ impl Pages {
                 let Some(sp) = pages.pop_front() else {
                     return Ok(None);
                 };
-                let (header, header_len) =
-                    decode_page_header(&sp.bytes, &PageHeaderOptions::new())?;
-                let body_start = header_len;
-                let body_end = body_start
-                    .checked_add(header.compressed_size)
-                    .filter(|&end| end <= sp.bytes.len())
-                    .ok_or_else(|| {
-                        ParquetError::eof_fmt(format_args!(
-                            "page at {} of {} bytes overruns sparse page buffer of {} bytes",
-                            sp.file_offset,
-                            header.compressed_size,
-                            sp.bytes.len()
-                        ))
-                    })?;
-                let num_values = match &header.kind {
-                    PageKind::DataPage(d) => d.num_values as usize,
-                    PageKind::DataPageV2(d) => d.num_values as usize,
-                    _ => 0,
-                };
+                let mut body_pos = 0;
+                let (header, header_offset, body_range) = decode_framed_page(
+                    &sp.bytes,
+                    &mut body_pos,
+                    sp.file_offset,
+                    "sparse page buffer",
+                )?;
+                let num_values = data_page_num_values(&header.kind).unwrap_or(0) as usize;
                 let location = Some(PageLocationMeta {
                     page_ordinal: sp.page_ordinal,
                     first_row_index: sp.first_row_index,
@@ -816,8 +803,8 @@ impl Pages {
                 });
                 let data = data_header_from(
                     &header,
-                    sp.bytes.slice(body_start..body_end),
-                    sp.file_offset,
+                    sp.bytes.slice(body_range),
+                    header_offset,
                     num_values,
                     self.v2_always_compressed,
                     location,
@@ -894,36 +881,10 @@ impl Pages {
         self.decompresses(body).then_some(body.uncompressed_size)
     }
 
-    /// Opens a dictionary for filter evaluation without placing its allocation
-    /// in the shared recycling pool if evaluation rejects it.
-    pub(crate) fn dictionary_eval_body(&mut self, body: &Body) -> Result<PageBuffer> {
+    /// Opens `body` without placing or returning its allocation in the shared
+    /// recycling pool (used when probing candidate dictionaries).
+    pub(crate) fn unpooled_body(&mut self, body: &Body) -> Result<PageBuffer> {
         self.body_inner(body, false)
-    }
-
-    /// Acquires a 64-byte-aligned buffer of at least `len` bytes from the
-    /// unsynchronized local cache, else the shared [`PagePool`], else freshly
-    /// allocated.
-    #[cfg(test)]
-    pub(crate) fn acquire_aligned(&mut self, len: usize) -> Result<AlignedBuf> {
-        let max_cap = PagePool::max_fit_capacity(len);
-        if let Some(buf) = self.local_cache.acquire_within(len, max_cap) {
-            return Ok(buf);
-        }
-        if let Some(pool) = &self.pool
-            && let Some(buf) = pool.acquire_aligned_within(len, max_cap)
-        {
-            return Ok(buf);
-        }
-        AlignedBuf::try_with_capacity(PagePool::alloc_capacity(len))
-    }
-
-    /// Parks an exclusively owned 64-byte-aligned buffer in the local cache
-    /// (overflowing to the shared [`PagePool`]).
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn release_aligned_local(&mut self, buf: AlignedBuf) {
-        let pool = self.pool.get_or_insert_with(PagePool::local);
-        self.local_cache.release(buf, pool);
     }
 
     /// The shared pool decompressed bodies are taken from and returned to, if
@@ -981,7 +942,6 @@ impl Pages {
         let pooled = pooled || self.shared_pages.is_some();
         let Self {
             pool,
-            local_cache,
             shared_pages,
             pages_decompressed,
             ..
@@ -1045,12 +1005,9 @@ impl Pages {
         }
 
         let max_cap = PagePool::max_fit_capacity(len);
-        let mut buf = if let Some(buf) = local_cache.acquire_within(len, max_cap) {
-            buf
-        } else if let Some(buf) = pool.acquire_aligned_within(len, max_cap) {
-            buf
-        } else {
-            AlignedBuf::try_with_capacity(PagePool::alloc_capacity(len))?
+        let mut buf = match pool.acquire_aligned_within(len, max_cap) {
+            Some(buf) => buf,
+            None => AlignedBuf::try_with_capacity(PagePool::alloc_capacity(len))?,
         };
         buf.write_prefix(level_bytes);
         let mut values_init = buf.init_len().saturating_sub(levels).min(values_len);
@@ -1085,20 +1042,17 @@ impl Pages {
                 // SAFETY: `0 <= buf.capacity()` is trivially initialized.
                 unsafe { buf.set_init_len(0) };
                 if buf.capacity() > 0 {
-                    local_cache.release(buf, pool);
+                    pool.release_aligned(buf);
                 }
                 Err(err)
             }
         }
     }
 
-    /// Total capacity currently held in this source's local cache and recycling
-    /// pool, for tests.
+    /// Total capacity currently held in this source's recycling pool, for tests.
     #[cfg(test)]
     pub(crate) fn kept_capacity(&self) -> usize {
-        self.local_cache
-            .total_bytes()
-            .saturating_add(self.pool.as_ref().map_or(0, |pool| pool.total_bytes()))
+        self.pool.as_ref().map_or(0, |pool| pool.total_bytes())
     }
 }
 

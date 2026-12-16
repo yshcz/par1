@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
-use arrow_buffer::{BooleanBuffer, Buffer};
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, SchemaRef};
 use par1_format::errors::Result;
-use par1_ir::buffer::{BufOwner, IrBuf};
+use par1_ir::buffer::IrBuf;
 use par1_ir::schema::IrSchema;
 use par1_ir::values::{DictId, SharedDict};
 use par1_ir::{Bitmap, IrBatch, IrColumn};
 
 use super::{
-    ColumnPlan, SharedBufCache, batch_with_plans, convert, convert_planned, invalid,
-    raw_buffer_cached, schema_to_arrow,
+    ColumnPlan, SharedBufCache, batch_with_plans, convert_planned, invalid, raw_buffer_cached,
+    schema_to_arrow,
 };
 
 #[derive(Debug)]
@@ -41,16 +41,16 @@ impl DictionaryCache {
         &mut self,
         values: &SharedDict,
         data_type: &DataType,
-        remaining: usize,
+        plan: &ColumnPlan,
     ) -> Result<ArrayRef> {
         let Some(slot) = self.next else {
-            return convert(
+            return convert_planned(
+                plan,
                 values.values().clone(),
                 data_type,
-                remaining,
                 None,
                 self,
-                None,
+                &mut [],
             );
         };
         if slot == self.entries.len() {
@@ -65,13 +65,13 @@ impl DictionaryCache {
         }
         self.entries[slot] = None;
         self.next = Some(slot + 1);
-        let arrow = convert(
+        let arrow = convert_planned(
+            plan,
             values.values().clone(),
             data_type,
-            remaining,
             None,
             self,
-            None,
+            &mut [],
         )?;
         self.entries[slot] = Some(DictionaryEntry {
             id,
@@ -194,26 +194,6 @@ impl ArrowBatchConverter {
     }
 }
 
-struct BitmapOwner(Buffer);
-
-// SAFETY: `arrow_buffer::Buffer` stores a reference-counted immutable heap
-// allocation whose pointer and length stay unchanged across moves and calls.
-unsafe impl BufOwner for BitmapOwner {
-    fn bytes(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-
-    fn allocation_offset(&self) -> usize {
-        self.0.ptr_offset()
-    }
-
-    fn allocation_size(&self) -> usize {
-        self.0
-            .capacity()
-            .max(self.0.ptr_offset().saturating_add(self.0.len()))
-    }
-}
-
 /// Transfers a packed bitmap's backing buffer and bit window to Arrow.
 pub fn bitmap_to_boolean_buffer(bitmap: Bitmap) -> BooleanBuffer {
     let (values, offset, len) = bitmap.into_parts();
@@ -231,7 +211,7 @@ pub fn bitmap_to_boolean_array(bitmap: Bitmap) -> BooleanArray {
 
 /// Shares an Arrow boolean buffer with a packed bitmap, retaining its bit offset.
 pub fn boolean_buffer_to_bitmap(bits: &BooleanBuffer) -> Result<Bitmap> {
-    let values = IrBuf::from_typed_owner(BitmapOwner(bits.inner().clone()));
+    let values = IrBuf::from_typed_owner(crate::ArrowBufferOwner(bits.inner().clone()));
     Ok(Bitmap::try_new(values, bits.offset(), bits.len())?)
 }
 

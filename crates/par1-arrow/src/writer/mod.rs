@@ -71,7 +71,7 @@ fn shred_batch(
                 "Column length does not match batch row count",
             ));
         }
-        shred_column_into(field, ArrayInput::new(&data), rows, false, out)?;
+        shred_column_into(field, ArrayInput::new(&data), rows, out)?;
     }
     Ok(())
 }
@@ -112,12 +112,9 @@ impl<W: Write> ParquetWriter<W> {
     /// Returns an error for invalid options, unsupported schemas, or failed
     /// I/O.
     pub fn try_new_with(sink: W, schema: SchemaRef, options: WriteOptions) -> Result<Self> {
-        let native_options = options.into_native_for_schema(&schema)?;
-        let inner = par1_writer::ParquetWriter::try_new_with(
-            sink,
-            Arc::new(ir_schema(&schema)?),
-            native_options,
-        )?;
+        let ir = ir_schema(&schema)?;
+        let native_options = options.into_native_for_schema(&schema, &ir)?;
+        let inner = par1_writer::ParquetWriter::try_new_with(sink, Arc::new(ir), native_options)?;
         Ok(Self {
             inner,
             schema,
@@ -341,12 +338,10 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     ///
     /// Returns an error for invalid options or unsupported schemas.
     pub fn try_new_with(sink: W, schema: SchemaRef, options: WriteOptions) -> Result<Self> {
-        let native_options = options.into_native_for_schema(&schema)?;
-        let inner = par1_writer::AsyncParquetWriter::try_new_with(
-            sink,
-            Arc::new(ir_schema(&schema)?),
-            native_options,
-        )?;
+        let ir = ir_schema(&schema)?;
+        let native_options = options.into_native_for_schema(&schema, &ir)?;
+        let inner =
+            par1_writer::AsyncParquetWriter::try_new_with(sink, Arc::new(ir), native_options)?;
         Ok(Self {
             inner,
             schema,
@@ -576,7 +571,16 @@ impl ColumnEncoder {
     /// Returns an error for incompatible input, invalid levels or a failed
     /// encoder, or if the chunk cannot be encoded.
     pub fn write(&mut self, leaf: &LeafColumn) -> Result<()> {
-        self.inner.write(&leaf.inner)
+        match &leaf.state {
+            leaf::LeafState::Ready(inner) => self.inner.write(inner),
+            leaf::LeafState::Error { message, .. } => {
+                self.inner.check_open()?;
+                Err(ParquetError::invalid_input_fmt(format_args!(
+                    "{message} (column '{}')",
+                    self.inner.column_descr().path()
+                )))
+            }
+        }
     }
 
     /// Estimates the encoded size including the currently buffered page.

@@ -8,53 +8,36 @@ use par1_kernel::utf8::{
 };
 
 use super::pred::{
-    AnchorSpec, WordWriter, anchor_spec, count_valid_bits, empty_comparison, load_valid_word64,
-    match_bytes_pred, truncated,
+    AnchorKind, AnchorSpec, WordWriter, anchor_spec, count_valid_bits, load_valid_word64, truncated,
 };
-use super::sink::ChunkViewSink;
+use super::sink::{AdaptiveSink, ChunkViewSink, FramedChunkSink, PassingChunk};
 use crate::filter::compile::BytesPred;
 use crate::selection::MaskSlice;
 use crate::value::Batch;
-use crate::value::bytes::plain_source::PlainSource;
+use crate::value::bytes::plain_source::{
+    PlainFrame, PlainFrameCursor, PlainSource, try_read_frame,
+};
 use crate::value::bytes::utf8_run::{StagedUtf8, invalid_utf8};
 
-/// Cold tile-refill and error-precedence boundary for [`walk_plain`].
+/// Cold tile-refill and error-precedence boundary for [`walk_plain_empty`].
 ///
 /// Validates any pending UTF-8 span `[run..pos]` before refilling or returning
 /// EOF, ensures the next 4-byte length prefix and value payload are available,
-/// and returns `(new_run, len_u32, start, end)` by value so `run` stays in a
-/// register across the hot loop.
+/// and returns `(new_run, frame)` by value so `run` stays in a register across
+/// the hot loop.
 #[cold]
 #[inline(never)]
-fn walk_refill(
-    source: &mut dyn PlainSource,
+fn walk_refill<'d>(
+    cursor: &mut PlainFrameCursor<'_, dyn PlainSource + 'd>,
     run: usize,
     pos: usize,
     utf8: bool,
-) -> Result<(usize, u32, usize, usize)> {
-    if utf8 && !validate_run(&source.avail()[run..pos]) {
+) -> Result<(usize, PlainFrame)> {
+    if utf8 && !validate_run(&cursor.avail()[run..pos]) {
         return Err(invalid_utf8());
     }
-    let Some(start) = pos.checked_add(4) else {
-        return Err(truncated(source.total_len()));
-    };
-    if start > source.avail().len() && !source.ensure(start)? {
-        return Err(truncated(source.total_len()));
-    }
-    let len_u32 = u32::from_le_bytes(
-        *source
-            .avail()
-            .get(pos..)
-            .and_then(<[u8]>::first_chunk::<4>)
-            .expect("walk_refill ensured 4-byte length prefix"),
-    );
-    let Some(end) = start.checked_add(len_u32 as usize) else {
-        return Err(truncated(source.total_len()));
-    };
-    if end > source.avail().len() && !source.ensure(end)? {
-        return Err(truncated(source.total_len()));
-    }
-    Ok((pos, len_u32, start, end))
+    let frame = cursor.refill_at(pos, |_, _, total| truncated(total))?;
+    Ok((pos, frame))
 }
 
 /// Walks `rows` rows of `PLAIN` byte-array values from `pos` of `source` for
@@ -80,7 +63,8 @@ pub(super) fn walk_plain_empty(
     out: &mut BitBufferBuilder,
 ) -> Result<usize> {
     let has_sink = !matches!(sink, ChunkViewSink::None);
-    let mut avail = source.avail();
+    let mut cursor = PlainFrameCursor::new(source, pos);
+    let mut avail = cursor.avail();
     let mut run = pos;
     let mut word = 0u64;
     let mut bits = 0usize;
@@ -121,32 +105,27 @@ pub(super) fn walk_plain_empty(
             pos += 16;
             row += 4;
         } else {
-            let (len_u32, start, end) = 'frame: {
-                if let Some(&hdr) = avail.get(pos..).and_then(<[u8]>::first_chunk::<4>) {
-                    let len_u32 = u32::from_le_bytes(hdr);
-                    let start = pos + 4;
-                    if let Some(end) = start
-                        .checked_add(len_u32 as usize)
-                        .filter(|&e| e <= avail.len())
-                    {
-                        break 'frame (len_u32, start, end);
-                    }
+            let frame = match try_read_frame(avail, pos) {
+                Some(frame) => frame,
+                None => {
+                    let (new_run, frame) = walk_refill(&mut cursor, run, pos, utf8)?;
+                    run = new_run;
+                    avail = cursor.avail();
+                    frame
                 }
-                let (new_run, len_u32, start, end) = walk_refill(source, run, pos, utf8)?;
-                run = new_run;
-                avail = source.avail();
-                (len_u32, start, end)
             };
-            if utf8 && len_u32 & 0x8080_8080 != 0 {
+            if utf8 && frame.len & 0x8080_8080 != 0 {
                 if !validate_run(&avail[run..pos]) {
                     return Err(invalid_utf8());
                 }
-                run = start;
+                run = frame.start;
             }
-            pos = end;
-            let ok = (len_u32 == 0) == want_empty;
+            pos = frame.end;
+            let ok = (frame.len == 0) == want_empty;
             if ok {
-                if has_sink && let Err(e) = sink.push_value(avail, start, len_u32 as usize, batch) {
+                if has_sink
+                    && let Err(e) = sink.push_value(avail, frame.start, frame.len as usize, batch)
+                {
                     if utf8 && !validate_run(&avail[run..pos]) {
                         return Err(invalid_utf8());
                     }
@@ -172,72 +151,184 @@ pub(super) fn walk_plain_empty(
     Ok(pos)
 }
 
-#[cold]
-#[inline(never)]
-fn refill_one_value(source: &mut dyn PlainSource, pos: usize) -> Result<(usize, usize, usize)> {
-    let start = pos
-        .checked_add(4)
-        .ok_or_else(|| truncated(source.total_len()))?;
-    if start > source.avail().len() && !source.ensure(start)? {
-        return Err(truncated(source.total_len()));
-    }
-    let avail = source.avail();
-    let len =
-        u32::from_le_bytes([avail[pos], avail[pos + 1], avail[pos + 2], avail[pos + 3]]) as usize;
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| truncated(source.total_len()))?;
-    if end > source.avail().len() && !source.ensure(end)? {
-        return Err(truncated(source.total_len()));
-    }
-    Ok((start, len, end))
-}
-
 /// Cold tile-refill and UTF-8 error-precedence boundary for
-/// [`eval_plain_chunked`]'s 256-row framing loop.
+/// [`filter_plain_chunked`]'s 256-row framing loop.
 #[cold]
 #[inline(never)]
-fn refill_chunk_value(
-    source: &mut dyn PlainSource,
+fn refill_chunk_value<'d>(
+    cursor: &mut PlainFrameCursor<'_, dyn PlainSource + 'd>,
     chunk_start: usize,
     pos: usize,
     masked_prefixes: &[usize],
     utf8: bool,
-) -> Result<(u32, usize)> {
-    let fail_utf8_first = |source: &dyn PlainSource, err| {
-        if utf8 && !validate_masked_u32(&source.avail()[chunk_start..pos], masked_prefixes) {
-            return invalid_utf8();
-        }
-        err
-    };
-    let Some(start) = pos.checked_add(4) else {
-        return Err(fail_utf8_first(source, truncated(source.total_len())));
-    };
-    if start > source.avail().len() {
-        match source.ensure(start) {
-            Ok(true) => {}
-            Ok(false) => return Err(fail_utf8_first(source, truncated(source.total_len()))),
-            Err(err) => return Err(fail_utf8_first(source, err)),
+) -> Result<PlainFrame> {
+    match cursor.refill_at(pos, |_, _, total| truncated(total)) {
+        Ok(frame) => Ok(frame),
+        Err(err) => {
+            if utf8 && !validate_masked_u32(&cursor.avail()[chunk_start..pos], masked_prefixes) {
+                return Err(invalid_utf8());
+            }
+            Err(err)
         }
     }
-    let len = u32::from_le_bytes(
-        *source
-            .avail()
-            .get(pos..)
-            .and_then(<[u8]>::first_chunk::<4>)
-            .expect("refill_chunk_value ensured 4-byte length prefix"),
-    );
-    let Some(end) = start.checked_add(len as usize) else {
-        return Err(fail_utf8_first(source, truncated(source.total_len())));
-    };
-    if end > source.avail().len() {
-        match source.ensure(end) {
-            Ok(true) => {}
-            Ok(false) => return Err(fail_utf8_first(source, truncated(source.total_len()))),
-            Err(err) => return Err(fail_utf8_first(source, err)),
+}
+
+/// Runs SIMD rare-pair scanning (fused with masked UTF-8 validation when
+/// `utf8` is `true`) over a framed chunk of at most 256 `PLAIN` entries and
+/// sets positive match bits in `raw_match`.
+///
+/// Returns `false` if and only if `utf8` is `true` and `chunk` contains
+/// invalid UTF-8. When `val_to_row` is `Some(map)`, each dense entry index
+/// maps to `map[val_idx] as usize`; otherwise entry indices match row indices.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared L1-chunk anchor prefilter and boundary verifier"
+)]
+pub(in super::super) fn match_anchored_chunk(
+    chunk: &[u8],
+    masked_prefixes: &[usize],
+    val_ends: &[usize],
+    val_to_row: Option<&[u8]>,
+    spec: &AnchorSpec<'_>,
+    utf8: bool,
+    hits: &mut Vec<usize>,
+    raw_match: &mut [u64; 4],
+) -> bool {
+    hits.clear();
+    if utf8 {
+        if !validate_masked_u32_and_find_pair(
+            chunk,
+            masked_prefixes,
+            spec.pair.c0,
+            spec.pair.c1,
+            spec.pair.delta,
+            hits,
+        ) {
+            return false;
+        }
+    } else {
+        find_pair(chunk, spec.pair.c0, spec.pair.c1, spec.pair.delta, hits);
+    }
+
+    let mut last_val_idx = 0usize;
+    let mut last_checked_val: Option<usize> = None;
+    for &hit_rel in hits.iter() {
+        let Some(cand_start) = hit_rel.checked_sub(spec.pair.offset) else {
+            continue;
+        };
+        let Some(cand_end) = cand_start.checked_add(spec.needle.len()) else {
+            continue;
+        };
+        let rel = val_ends[last_val_idx..].partition_point(|&e| e <= hit_rel);
+        let val_idx = last_val_idx + rel;
+        if val_idx >= val_ends.len() {
+            break;
+        }
+        last_val_idx = val_idx;
+        let row = match val_to_row {
+            Some(map) => map[val_idx] as usize,
+            None => val_idx,
+        };
+        if (raw_match[row / 64] >> (row % 64)) & 1 != 0 {
+            continue;
+        }
+        let val_end = val_ends[val_idx];
+        let val_start = if val_idx == 0 {
+            4
+        } else {
+            val_ends[val_idx - 1] + 4
+        };
+        let matched = match spec.kind {
+            AnchorKind::StartsWith => {
+                cand_start == val_start
+                    && cand_end <= val_end
+                    && &chunk[cand_start..cand_end] == spec.needle
+            }
+            AnchorKind::EndsWith => {
+                cand_start >= val_start
+                    && cand_end == val_end
+                    && &chunk[cand_start..cand_end] == spec.needle
+            }
+            AnchorKind::Contains => {
+                cand_start >= val_start
+                    && cand_end <= val_end
+                    && &chunk[cand_start..cand_end] == spec.needle
+            }
+            AnchorKind::Like(like) => {
+                if last_checked_val == Some(val_idx)
+                    || cand_start < val_start
+                    || cand_end > val_end
+                    || &chunk[cand_start..cand_end] != spec.needle
+                {
+                    false
+                } else {
+                    last_checked_val = Some(val_idx);
+                    like.matches_raw(&chunk[val_start..val_end])
+                }
+            }
+        };
+        if matched {
+            raw_match[row / 64] |= 1u64 << (row % 64);
         }
     }
-    Ok((len, end))
+    true
+}
+
+const CHUNK_ROWS: usize = 256;
+
+/// Stack-allocated framing metadata reused across 256-row L1-hot `PLAIN`
+/// byte-array chunks.
+struct FramedChunk {
+    c_rows: usize,
+    num_words: usize,
+    is_nullable: bool,
+    valid_words: [u64; 4],
+    val_ends: [usize; CHUNK_ROWS],
+    val_count: usize,
+    masked_prefixes: [usize; CHUNK_ROWS],
+    nm: usize,
+    val_to_row: [u8; CHUNK_ROWS],
+    row_to_val: [u16; CHUNK_ROWS],
+}
+
+impl FramedChunk {
+    #[inline]
+    fn new(is_nullable: bool) -> Self {
+        Self {
+            c_rows: 0,
+            num_words: 0,
+            is_nullable,
+            valid_words: [0; 4],
+            val_ends: [0; CHUNK_ROWS],
+            val_count: 0,
+            masked_prefixes: [0; CHUNK_ROWS],
+            nm: 0,
+            val_to_row: [0; CHUNK_ROWS],
+            row_to_val: [0; CHUNK_ROWS],
+        }
+    }
+
+    #[inline]
+    fn reset_validity(&mut self, valid: Option<&[u8]>, row_base: usize, c_rows: usize) {
+        let num_words = c_rows.div_ceil(64);
+        self.c_rows = c_rows;
+        self.num_words = num_words;
+        self.valid_words = [0; 4];
+        if let Some(v) = valid {
+            for (w, dst) in self.valid_words[..num_words].iter_mut().enumerate() {
+                let bits = (c_rows - w * 64).min(64);
+                *dst = load_valid_word64(v, row_base + w * 64, bits);
+            }
+        } else {
+            for (w, dst) in self.valid_words[..num_words].iter_mut().enumerate() {
+                let bits = (c_rows - w * 64).min(64);
+                *dst = u64::MAX >> (64 - bits);
+            }
+        }
+        self.val_count = 0;
+        self.nm = 0;
+    }
 }
 
 /// Evaluates one already-framed 256-row L1-hot chunk (`data[chunk_start..pos]`):
@@ -245,27 +336,18 @@ fn refill_chunk_value(
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal L1-chunk evaluator sharing caller stack arrays"
+    reason = "internal L1-chunk evaluator reusing caller framed stack buffer"
 )]
-fn eval_framed_chunk(
+fn filter_framed_chunk(
     data: &[u8],
     chunk_start: usize,
     pos: usize,
-    c_rows: usize,
-    num_words: usize,
-    is_nullable: bool,
-    valid_words: &[u64; 4],
-    val_ends: &[usize; 256],
-    val_count: usize,
-    masked_prefixes: &[usize; 256],
-    nm: usize,
-    val_to_row: &[u8; 256],
-    row_to_val: &[u16; 256],
+    framed: &FramedChunk,
     anchor: Option<&AnchorSpec<'_>>,
     pred: &BytesPred,
     null_allowed: bool,
     utf8: bool,
-    sink: &mut ChunkViewSink<'_>,
+    sink: &mut FramedChunkSink<'_, '_>,
     batch: &mut Batch,
     out: &mut BitBufferBuilder,
     hits: &mut Vec<usize>,
@@ -275,85 +357,33 @@ fn eval_framed_chunk(
     // 2. Validate UTF-8 and compute raw positive/direct match words.
     let mut raw_match = [0u64; 4];
     let neg_xor = if let Some(spec) = anchor {
-        hits.clear();
-        if utf8 {
-            if !validate_masked_u32_and_find_pair(
-                chunk,
-                &masked_prefixes[..nm],
-                spec.pair.c0,
-                spec.pair.c1,
-                spec.pair.delta,
-                hits,
-            ) {
-                return Err(invalid_utf8());
-            }
-        } else {
-            find_pair(chunk, spec.pair.c0, spec.pair.c1, spec.pair.delta, hits);
-        }
-        let mut last_val_idx = 0usize;
-        let mut last_checked_val: Option<usize> = None;
-        for &hit_rel in hits.iter() {
-            let Some(cand_start) = hit_rel.checked_sub(spec.pair.offset) else {
-                continue;
-            };
-            let Some(cand_end) = cand_start.checked_add(spec.needle.len()) else {
-                continue;
-            };
-            let rel = val_ends[last_val_idx..val_count].partition_point(|&e| e <= hit_rel);
-            let val_idx = last_val_idx + rel;
-            if val_idx >= val_count {
-                break;
-            }
-            last_val_idx = val_idx;
-            let row = if is_nullable {
-                val_to_row[val_idx] as usize
-            } else {
-                val_idx
-            };
-            if (raw_match[row / 64] >> (row % 64)) & 1 != 0 {
-                continue;
-            }
-            if spec.full_like.is_some() && last_checked_val == Some(val_idx) {
-                continue;
-            }
-            let val_end = val_ends[val_idx];
-            let val_start = if val_idx == 0 {
-                4
-            } else {
-                val_ends[val_idx - 1] + 4
-            };
-            if cand_start < val_start || cand_end > val_end {
-                continue;
-            }
-            if &chunk[cand_start..cand_end] != spec.needle {
-                continue;
-            }
-            let ok = match spec.full_like {
-                Some(like) => {
-                    last_checked_val = Some(val_idx);
-                    like.matches_raw(&chunk[val_start..val_end])
-                }
-                None => true,
-            };
-            if ok {
-                raw_match[row / 64] |= 1u64 << (row % 64);
-            }
+        if !match_anchored_chunk(
+            chunk,
+            &framed.masked_prefixes[..framed.nm],
+            &framed.val_ends[..framed.val_count],
+            framed.is_nullable.then_some(framed.val_to_row.as_slice()),
+            spec,
+            utf8,
+            hits,
+            &mut raw_match,
+        ) {
+            return Err(invalid_utf8());
         }
         if spec.negated { u64::MAX } else { 0 }
     } else {
-        if utf8 && !validate_masked_u32(chunk, &masked_prefixes[..nm]) {
+        if utf8 && !validate_masked_u32(chunk, &framed.masked_prefixes[..framed.nm]) {
             return Err(invalid_utf8());
         }
-        for val_idx in 0..val_count {
-            let val_end = val_ends[val_idx];
+        for val_idx in 0..framed.val_count {
+            let val_end = framed.val_ends[val_idx];
             let val_start = if val_idx == 0 {
                 4
             } else {
-                val_ends[val_idx - 1] + 4
+                framed.val_ends[val_idx - 1] + 4
             };
-            if match_bytes_pred(&chunk[val_start..val_end], pred) {
-                let row = if is_nullable {
-                    val_to_row[val_idx] as usize
+            if pred.matches_slice(&chunk[val_start..val_end]) {
+                let row = if framed.is_nullable {
+                    framed.val_to_row[val_idx] as usize
                 } else {
                     val_idx
                 };
@@ -367,10 +397,10 @@ fn eval_framed_chunk(
     let null_fill = if null_allowed { u64::MAX } else { 0 };
     let mut pass_words = [0u64; 4];
     let mut pass_count = 0usize;
-    for w in 0..num_words {
-        let bits = (c_rows - w * 64).min(64);
+    for w in 0..framed.num_words {
+        let bits = (framed.c_rows - w * 64).min(64);
         let lane_mask = u64::MAX >> (64 - bits);
-        let valid_w = valid_words[w] & lane_mask;
+        let valid_w = framed.valid_words[w] & lane_mask;
         let matched = (raw_match[w] ^ neg_xor) & valid_w;
         let pass = (matched | (!valid_w & null_fill)) & lane_mask;
         pass_words[w] = pass;
@@ -380,34 +410,32 @@ fn eval_framed_chunk(
 
     // 4. Emit views only for passing rows when selecting.
     if pass_count > 0 {
-        sink.emit_chunk(
+        let passing = PassingChunk {
             data,
             chunk,
             chunk_start,
-            c_rows,
-            &pass_words[..num_words],
+            c_rows: framed.c_rows,
+            pass_words: &pass_words[..framed.num_words],
             pass_count,
-            valid_words,
-            is_nullable,
-            row_to_val,
-            val_ends,
-            batch,
-        )?;
+            valid_words: &framed.valid_words,
+            is_nullable: framed.is_nullable,
+            row_to_val: &framed.row_to_val,
+            val_ends: &framed.val_ends,
+        };
+        sink.emit_chunk(&passing, batch)?;
     }
     Ok(())
 }
 
 /// Evaluates `pred` on `rows` consecutive active `PLAIN` byte-array rows from
-/// `source` in 256-row L1-hot chunks, validating UTF-8 and running the fused
-/// anchor-pair inverted engine when `pred` has an anchor.
-#[inline(never)]
+/// `source` in 256-row L1-hot chunks into a fixed [`ChunkViewSink`].
 #[expect(
     clippy::too_many_arguments,
     reason = "internal L1-chunk evaluator reusing caller source and scratch vectors"
 )]
-pub(super) fn eval_plain_chunked(
+pub(super) fn filter_plain_chunked(
     source: &mut dyn PlainSource,
-    mut pos: usize,
+    pos: usize,
     rows: usize,
     valid: Option<&[u8]>,
     pred: &BytesPred,
@@ -418,84 +446,125 @@ pub(super) fn eval_plain_chunked(
     out: &mut BitBufferBuilder,
     hits: &mut Vec<usize>,
 ) -> Result<usize> {
-    const CHUNK: usize = 256;
-    let is_nullable = valid.is_some();
-    let anchor = anchor_spec(pred);
+    let mut target = FramedChunkSink::Fixed(sink);
+    filter_plain_chunked_inner(
+        source,
+        pos,
+        rows,
+        valid,
+        pred,
+        null_allowed,
+        utf8,
+        &mut target,
+        batch,
+        out,
+        hits,
+    )
+}
 
-    let mut val_ends = [0usize; CHUNK];
-    let mut masked_prefixes = [0usize; CHUNK];
-    let mut val_to_row = [0u8; CHUNK];
-    let mut row_to_val = [0u16; CHUNK];
-    let mut avail = source.avail();
+/// Evaluates `pred` on `rows` consecutive active `PLAIN` byte-array rows from
+/// `source` in 256-row L1-hot chunks into a chunk-adaptive [`AdaptiveSink`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal L1-chunk evaluator reusing caller source and scratch vectors"
+)]
+pub(super) fn filter_plain_chunked_adaptive(
+    source: &mut dyn PlainSource,
+    pos: usize,
+    rows: usize,
+    valid: Option<&[u8]>,
+    pred: &BytesPred,
+    null_allowed: bool,
+    utf8: bool,
+    sink: &mut AdaptiveSink<'_>,
+    batch: &mut Batch,
+    out: &mut BitBufferBuilder,
+    hits: &mut Vec<usize>,
+) -> Result<usize> {
+    let mut target = FramedChunkSink::Adaptive(sink);
+    filter_plain_chunked_inner(
+        source,
+        pos,
+        rows,
+        valid,
+        pred,
+        null_allowed,
+        utf8,
+        &mut target,
+        batch,
+        out,
+        hits,
+    )
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal L1-chunk evaluator reusing caller source and scratch vectors"
+)]
+fn filter_plain_chunked_inner(
+    source: &mut dyn PlainSource,
+    mut pos: usize,
+    rows: usize,
+    valid: Option<&[u8]>,
+    pred: &BytesPred,
+    null_allowed: bool,
+    utf8: bool,
+    sink: &mut FramedChunkSink<'_, '_>,
+    batch: &mut Batch,
+    out: &mut BitBufferBuilder,
+    hits: &mut Vec<usize>,
+) -> Result<usize> {
+    let is_nullable = valid.is_some();
+    let anchor = anchor_spec(pred, false);
+    let mut framed = FramedChunk::new(is_nullable);
+    let mut cursor = PlainFrameCursor::new(source, pos);
+    let mut avail = cursor.avail();
     let mut row_base = 0usize;
 
     while row_base < rows {
-        let c_rows = (rows - row_base).min(CHUNK);
-        let num_words = c_rows.div_ceil(64);
-        let mut valid_words = [0u64; 4];
-        if let Some(v) = valid {
-            for (w, dst) in valid_words[..num_words].iter_mut().enumerate() {
-                let bits = (c_rows - w * 64).min(64);
-                *dst = load_valid_word64(v, row_base + w * 64, bits);
-            }
-        } else {
-            for (w, dst) in valid_words[..num_words].iter_mut().enumerate() {
-                let bits = (c_rows - w * 64).min(64);
-                *dst = u64::MAX >> (64 - bits);
-            }
-        }
+        let c_rows = (rows - row_base).min(CHUNK_ROWS);
+        framed.reset_validity(valid, row_base, c_rows);
 
         // 1. Zero-view framing pass over this L1-hot chunk.
         let chunk_start = pos;
-        let mut val_count = 0usize;
-        let mut nm = 0usize;
         for r in 0..c_rows {
-            if is_nullable && (valid_words[r / 64] >> (r % 64)) & 1 == 0 {
+            if is_nullable && (framed.valid_words[r / 64] >> (r % 64)) & 1 == 0 {
                 continue;
             }
-            let (len, end) = 'frame: {
-                if let Some(&hdr) = avail.get(pos..).and_then(<[u8]>::first_chunk::<4>) {
-                    let len = u32::from_le_bytes(hdr);
-                    let start = pos + 4;
-                    if let Some(end) = start
-                        .checked_add(len as usize)
-                        .filter(|&e| e <= avail.len())
-                    {
-                        break 'frame (len, end);
-                    }
+            let frame = match try_read_frame(avail, pos) {
+                Some(frame) => frame,
+                None => {
+                    let frame = refill_chunk_value(
+                        &mut cursor,
+                        chunk_start,
+                        pos,
+                        &framed.masked_prefixes[..framed.nm],
+                        utf8,
+                    )?;
+                    avail = cursor.avail();
+                    frame
                 }
-                let (len, end) =
-                    refill_chunk_value(source, chunk_start, pos, &masked_prefixes[..nm], utf8)?;
-                avail = source.avail();
-                (len, end)
             };
-            val_ends[val_count] = end - chunk_start;
+            let val_idx = framed.val_count;
+            framed.val_ends[val_idx] = frame.end - chunk_start;
             if is_nullable {
-                val_to_row[val_count] = r as u8;
-                row_to_val[r] = val_count as u16;
+                framed.val_to_row[val_idx] = r as u8;
+                framed.row_to_val[r] = val_idx as u16;
             }
             if utf8 {
-                masked_prefixes[nm] = pos - chunk_start;
-                nm += usize::from(len & 0x8080_8080 != 0);
+                framed.masked_prefixes[framed.nm] = pos - chunk_start;
+                framed.nm += usize::from(frame.len & 0x8080_8080 != 0);
             }
-            pos = end;
-            val_count += 1;
+            pos = frame.end;
+            framed.val_count = val_idx + 1;
         }
 
-        eval_framed_chunk(
+        filter_framed_chunk(
             avail,
             chunk_start,
             pos,
-            c_rows,
-            num_words,
-            is_nullable,
-            &valid_words,
-            &val_ends,
-            val_count,
-            &masked_prefixes,
-            nm,
-            &val_to_row,
-            &row_to_val,
+            &framed,
             anchor.as_ref(),
             pred,
             null_allowed,
@@ -522,7 +591,7 @@ pub(super) fn eval_plain_chunked(
     clippy::too_many_arguments,
     reason = "internal selective plain evaluator reusing source and scratch"
 )]
-pub(super) fn eval_plain_selected_mask(
+pub(super) fn filter_plain_selected_mask(
     source: &mut dyn PlainSource,
     pos: usize,
     rows: usize,
@@ -536,35 +605,30 @@ pub(super) fn eval_plain_selected_mask(
     out: &mut BitBufferBuilder,
     hits: &mut Vec<usize>,
 ) -> Result<(usize, usize)> {
-    let mut staged = StagedUtf8::new();
-    let res = eval_plain_selected_mask_inner(
-        source,
-        pos,
-        rows,
-        page_sel,
-        valid,
-        pred,
-        null_allowed,
-        utf8,
-        sink,
-        batch,
-        out,
-        hits,
-        &mut staged,
-    );
-    // Ensure any earlier invalid UTF-8 value takes precedence over later
-    // framing, decompression, or sink errors (and satisfies the Drop guard).
-    if utf8 {
-        staged.flush()?;
-    }
-    res
+    StagedUtf8::scope(utf8, |staged| {
+        filter_plain_selected_mask_inner(
+            source,
+            pos,
+            rows,
+            page_sel,
+            valid,
+            pred,
+            null_allowed,
+            utf8,
+            sink,
+            batch,
+            out,
+            hits,
+            staged,
+        )
+    })
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "inner loop for eval_plain_selected_mask with guaranteed StagedUtf8 flush"
+    reason = "inner loop for filter_plain_selected_mask with guaranteed StagedUtf8 flush"
 )]
-fn eval_plain_selected_mask_inner(
+fn filter_plain_selected_mask_inner(
     source: &mut dyn PlainSource,
     mut pos: usize,
     rows: usize,
@@ -597,12 +661,12 @@ fn eval_plain_selected_mask_inner(
 
         let run_end = run.end;
         let run_len = run_end - run.start;
-        if run_len >= 16 && valid.is_none() && anchor_spec(pred).is_some() {
+        if run_len >= 16 && valid.is_none() && anchor_spec(pred, false).is_some() {
             if utf8 {
                 staged.flush()?;
             }
             writer.flush();
-            pos = eval_plain_chunked(
+            pos = filter_plain_chunked(
                 source,
                 pos,
                 run_len,
@@ -620,13 +684,7 @@ fn eval_plain_selected_mask_inner(
         }
         if run_len >= 16
             && valid.is_none()
-            && let Some(want_empty) = empty_comparison(pred)
-            && matches!(
-                sink,
-                ChunkViewSink::None
-                    | ChunkViewSink::ZeroCopy { .. }
-                    | ChunkViewSink::DirectPack { .. }
-            )
+            && let Some(want_empty) = pred.empty_comparison()
         {
             if utf8 {
                 staged.flush()?;
@@ -648,7 +706,8 @@ fn eval_plain_selected_mask_inner(
             continue;
         }
 
-        let mut avail = source.avail();
+        let mut cursor = PlainFrameCursor::new(source, pos);
+        let mut avail = cursor.avail();
         for r in run {
             if valid.is_some_and(|v| (v[r / 8] >> (r % 8)) & 1 == 0) {
                 writer.push_bit(null_allowed);
@@ -657,26 +716,22 @@ fn eval_plain_selected_mask_inner(
                 }
                 continue;
             }
-            let (start, len, end) = 'frame: {
-                if let Some(&hdr) = avail.get(pos..).and_then(<[u8]>::first_chunk::<4>) {
-                    let len = u32::from_le_bytes(hdr) as usize;
-                    let start = pos + 4;
-                    if let Some(end) = start.checked_add(len).filter(|&e| e <= avail.len()) {
-                        break 'frame (start, len, end);
-                    }
+            let frame = match try_read_frame(avail, pos) {
+                Some(frame) => frame,
+                None => {
+                    let frame = cursor.refill_at(pos, |_, _, total| truncated(total))?;
+                    avail = cursor.avail();
+                    frame
                 }
-                let res = refill_one_value(source, pos)?;
-                avail = source.avail();
-                res
             };
             if utf8 {
-                staged.push(&avail[start..end])?;
+                staged.push(&avail[frame.start..frame.end])?;
             }
-            pos = end;
-            let ok = match_bytes_pred(&avail[start..end], pred);
+            pos = frame.end;
+            let ok = pred.matches_slice(&avail[frame.start..frame.end]);
             writer.push_bit(ok);
             if ok {
-                sink.push_value(avail, start, len, batch)?;
+                sink.push_value(avail, frame.start, frame.len as usize, batch)?;
             }
         }
         row_pos = run_end;

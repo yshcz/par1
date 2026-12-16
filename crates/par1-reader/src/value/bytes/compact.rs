@@ -6,9 +6,13 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::column::IrBuf;
 
-use super::fit;
+use super::buffer_table::{BufferOrigin, Retention, ViewBufferTable, too_many_view_buffers};
 use super::views::Views;
+use crate::compact::{AllValidSlots, ViewBufPlan, rewrite_view_buffers};
 use crate::page::{PagePool, pooled_bytes};
+use crate::value::extent::{
+    MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET, ViewRetentionPolicy, checked_view_offset,
+};
 
 /// An empty buffer with room for `need` bytes, to copy surviving values
 /// into: from `pool` if a buffer there keeps at most `max_cap` bytes, so a
@@ -52,22 +56,14 @@ impl Views {
     pub(crate) fn compact_sparse_buffers(&mut self) -> Result<()> {
         self.seal_packed();
         if self.buffers.is_empty() {
-            self.keep_buffers.clear();
             return Ok(());
         }
-        if self.keep_buffers.len() == self.buffers.len()
-            && self.keep_buffers.iter().all(|&keep| keep)
-        {
-            self.keep_buffers.clear();
+        if self.buffers.all_kept() {
+            self.buffers.clear_retention();
             return Ok(());
         }
-        let built_idx = self.built_index.take().map(|i| i as usize);
-        if let Some(index) = built_idx {
-            let built = IrBuf::from_vec(fit(std::mem::take(&mut self.built)));
-            if let Some(slot) = self.buffers.get_mut(index) {
-                *slot = built;
-            }
-        }
+        self.seal_built();
+        let policy = ViewRetentionPolicy::BATCH_COMPACT;
         let pool = self.pool.clone();
         let n_bufs = self.buffers.len();
         let mut retained = vec![0usize; n_bufs];
@@ -83,139 +79,105 @@ impl Views {
                 max_end[buf_idx] = max_end[buf_idx].max(off.saturating_add(len));
             }
         }
-        let dict_start = self.dict_shift.map(|s| s as usize);
-        let dict_end = dict_start.map(|s| s + self.dict_buf_count);
         // Shared chunk-wide dictionary buffers (<= 1 MiB) are reused across all
         // batches by refcount; keep them zero-copy whenever this batch retains
         // at least 20% of the buffer's bytes instead of duplicating strings per
         // batch.
-        let keep_shared_dict = |i: usize, r: usize, b_len: usize| -> bool {
-            dict_start
-                .zip(dict_end)
-                .is_some_and(|(s, e)| i >= s && i < e)
-                && b_len <= (1 << 20)
-                && r.saturating_mul(5) >= b_len
+        let keep_shared_dict = |origin: BufferOrigin, r: usize, b_len: usize| -> bool {
+            origin == BufferOrigin::Dict
+                && b_len <= policy.max_shared_dict_bytes
+                && policy.shared_dict_min_live.meets(r, b_len)
         };
-        let any_sparse = self.buffers.iter().enumerate().any(|(i, buf)| {
-            let r = retained[i];
-            let b_len = buf.bytes().len();
-            r == 0
-                || (!self.is_kept(i)
-                    && !keep_shared_dict(i, r, b_len)
-                    && r.saturating_mul(4) < b_len.saturating_mul(3))
-        });
+        let any_sparse =
+            self.buffers
+                .iter_sealed()
+                .enumerate()
+                .any(|(i, (buf, origin, retention))| {
+                    let r = retained[i];
+                    let b_len = buf.len();
+                    r == 0
+                        || (retention != Retention::Keep
+                            && !keep_shared_dict(origin, r, b_len)
+                            && !policy.min_live.meets(r, b_len))
+                });
         if !any_sparse {
-            self.keep_buffers.clear();
+            self.buffers.clear_retention();
             return Ok(());
         }
 
-        #[derive(Clone, Copy)]
-        enum Plan {
-            Drop,
-            Keep(u32),
-            Span { new_idx: u32, base: u32 },
-            Pack,
-        }
-
-        let mut plans = vec![Plan::Drop; n_bufs];
-        let mut new_buffers = Vec::new();
+        let old_slots = self.buffers.take_sealed_for_compaction();
+        let mut old_bufs: Vec<Option<(IrBuf<u8>, BufferOrigin)>> = Vec::with_capacity(n_bufs);
+        let mut plans = vec![ViewBufPlan::Drop; n_bufs];
+        let mut new_buffers: Vec<Option<(IrBuf<u8>, BufferOrigin)>> = Vec::new();
         let mut sparse_total = 0usize;
-        for (i, buf) in self.buffers.iter_mut().enumerate() {
+        for (i, (buf, origin, retention)) in old_slots.into_iter().enumerate() {
             let r = retained[i];
             if r == 0 {
+                old_bufs.push(None);
                 continue;
             }
             let b_len = buf.bytes().len();
-            let keep =
-                self.keep_buffers.get(i).copied().unwrap_or(false) || keep_shared_dict(i, r, b_len);
-            if keep || r.saturating_mul(4) >= b_len.saturating_mul(3) {
-                let new_idx = u32::try_from(new_buffers.len())
-                    .map_err(|_| ParquetError::general("too many view buffers"))?;
-                plans[i] = Plan::Keep(new_idx);
-                new_buffers.push(std::mem::replace(buf, IrBuf::from_vec(Vec::new())));
+            let keep = retention == Retention::Keep || keep_shared_dict(origin, r, b_len);
+            if keep || policy.min_live.meets(r, b_len) {
+                let new_idx = ViewBufferTable::checked_index(new_buffers.len())?;
+                plans[i] = ViewBufPlan::Keep(new_idx);
+                new_buffers.push(Some((buf, origin)));
+                old_bufs.push(None);
                 continue;
             }
-            let is_dict = dict_start
-                .zip(dict_end)
-                .is_some_and(|(s, e)| i >= s && i < e);
-            let is_built = built_idx == Some(i);
+            let allow_span = !matches!(origin, BufferOrigin::Dict | BufferOrigin::Built);
             let lo = min_off[i];
             let hi = max_end[i];
             let span = hi.saturating_sub(lo);
-            if !is_dict
-                && !is_built
+            if allow_span
                 && span > 0
                 && hi <= b_len
-                && r >= b_len - r
-                && span.saturating_mul(3) <= r.saturating_mul(4)
-                && let (Ok(new_idx), Ok(base)) =
-                    (u32::try_from(new_buffers.len()), u32::try_from(lo))
+                && policy.span_min_live.meets(r, b_len)
+                && policy.span_min_density.meets(r, span)
+                && let (Ok(new_idx), Some(base)) = (
+                    ViewBufferTable::checked_index(new_buffers.len()),
+                    checked_view_offset(lo, 0),
+                )
             {
                 // No more room than the 4/3 bound of the live bytes allows
-                let mut owned = arena(pool.as_ref(), span, r.saturating_mul(4) / 3)?;
+                let mut owned = arena(pool.as_ref(), span, policy.max_arena_cap(r))?;
                 owned.extend_from_slice(&buf.bytes()[lo..hi]);
-                new_buffers.push(seal(pool.as_ref(), owned));
-                plans[i] = Plan::Span { new_idx, base };
+                new_buffers.push(Some((seal(pool.as_ref(), owned), BufferOrigin::Packed)));
+                plans[i] = ViewBufPlan::Span { new_idx, base };
+                old_bufs.push(None);
             } else {
-                plans[i] = Plan::Pack;
+                plans[i] = ViewBufPlan::Pack;
                 sparse_total = sparse_total.saturating_add(r);
+                old_bufs.push(Some((buf, origin)));
             }
         }
 
-        let mut compact_data: Vec<u8> = if sparse_total > 0 {
-            let need = sparse_total.min(u32::MAX as usize);
-            arena(pool.as_ref(), need, need.saturating_mul(4) / 3)?
-        } else {
-            Vec::new()
-        };
-        let mut compact_buf_idx = u32::try_from(new_buffers.len())
-            .map_err(|_| ParquetError::general("too many view buffers"))?;
-
-        for v in &mut self.views {
-            let len = *v as u32 as usize;
-            if len <= 12 {
-                continue;
-            }
-            let old_idx = (*v >> 64) as u32 as usize;
-            match plans[old_idx] {
-                Plan::Keep(new_idx) => {
-                    *v = (*v & !(0xFFFF_FFFFu128 << 64)) | (u128::from(new_idx) << 64);
+        let mut first_pack = true;
+        rewrite_view_buffers(
+            &mut self.views,
+            AllValidSlots,
+            &old_bufs,
+            &plans,
+            &mut new_buffers,
+            MAX_VIEW_OFFSET,
+            MAX_VIEW_BUF_INDEX,
+            |slot| slot.as_ref().expect("packed slot retained").0.bytes(),
+            || {
+                if std::mem::take(&mut first_pack) && sparse_total > 0 {
+                    let need = sparse_total.min(MAX_VIEW_OFFSET);
+                    arena(pool.as_ref(), need, policy.max_arena_cap(need))
+                } else {
+                    Ok(Vec::new())
                 }
-                Plan::Span { new_idx, base } => {
-                    let old_off = (*v >> 96) as u32;
-                    let new_off = old_off - base;
-                    let low64 = *v as u64;
-                    *v = u128::from(low64)
-                        | (u128::from(new_idx) << 64)
-                        | (u128::from(new_off) << 96);
-                }
-                Plan::Pack => {
-                    let old_off = (*v >> 96) as u32 as usize;
-                    let slice = &self.buffers[old_idx].bytes()[old_off..old_off + len];
-                    if compact_data.len().saturating_add(len) > u32::MAX as usize {
-                        new_buffers.push(seal(pool.as_ref(), std::mem::take(&mut compact_data)));
-                        compact_buf_idx = u32::try_from(new_buffers.len())
-                            .map_err(|_| ParquetError::general("too many view buffers"))?;
-                    }
-                    let new_off = compact_data.len() as u32;
-                    compact_data.extend_from_slice(slice);
-                    let low64 = *v as u64;
-                    *v = u128::from(low64)
-                        | (u128::from(compact_buf_idx) << 64)
-                        | (u128::from(new_off) << 96);
-                }
-                Plan::Drop => unreachable!("long view referenced dropped buffer"),
-            }
-        }
-
-        if !compact_data.is_empty() {
-            new_buffers.push(seal(pool.as_ref(), compact_data));
-        }
-        self.buffers = new_buffers;
-        self.keep_buffers.clear();
-        self.page = None;
-        self.dict_shift = None;
-        self.dict_buf_count = 0;
+            },
+            |vec| Some((seal(pool.as_ref(), vec), BufferOrigin::Packed)),
+            too_many_view_buffers,
+        )?;
+        self.buffers.replace_sealed(
+            new_buffers
+                .into_iter()
+                .map(|slot| slot.expect("compacted slot initialized")),
+        );
         Ok(())
     }
 }

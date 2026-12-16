@@ -26,6 +26,7 @@ use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::{BufPool, MutRawBuf};
 use par1_ir::{IrColumn, RawBuf, Validity};
+use par1_kernel::bitops::{BitOps, BitOpsRunner, dispatch_bitops};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::{
@@ -33,7 +34,6 @@ use par1_kernel::delta::{
 };
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::HybridDecoder;
-use par1_kernel::validity::pext_u64_portable;
 
 use crate::page::{DataHeader, DecompressingPage, DictionaryHeader, Page, PageBuffer, Pages};
 use crate::selection::MaskSlice;
@@ -48,58 +48,302 @@ pub(crate) enum SparseDictCursor {
     Full(PageBuffer),
 }
 
+impl SparseDictCursor {
+    /// Opens a dictionary page for sparse resolution, choosing streaming
+    /// decompression when `pages` supports it and `max_key` ends meaningfully
+    /// before `dict_len` (`< 15/16` above 256 KiB uncompressed, `< 7/8`
+    /// otherwise). When streaming does not require full verification and
+    /// `prefill_bytes` is `Some(need)`, advances the stream to at least `need`
+    /// bytes immediately.
+    pub(super) fn open(
+        pages: &mut Pages,
+        dict_header: &DictionaryHeader,
+        max_key: usize,
+        dict_len: usize,
+        prefill_bytes: Option<usize>,
+    ) -> Result<Self> {
+        let uncomp = dict_header.body.uncompressed_size();
+        let want_stream = pages.supports_streaming(&dict_header.body)
+            && if uncomp > (256 << 10) {
+                max_key.saturating_add(1).saturating_mul(16) < dict_len.saturating_mul(15)
+            } else {
+                max_key.saturating_add(1).saturating_mul(8) < dict_len.saturating_mul(7)
+            };
+        if want_stream && let Some(mut dp) = pages.begin_decompress(&dict_header.body)? {
+            if dp.must_finish() {
+                dp.finish()?;
+            } else if let Some(need) = prefill_bytes {
+                dp.fill_to(need)?;
+            }
+            Ok(Self::Stream(Box::new(dp)))
+        } else {
+            Ok(Self::Full(pages.body(&dict_header.body)?))
+        }
+    }
+
+    /// Stores this cursor in `cursor_out` when retained for later batches
+    /// (promoting completed streaming decoders to [`Self::Full`]), or drops it
+    /// immediately to release transient buffers.
+    #[inline(never)]
+    pub(super) fn finalize(self, cursor_out: Option<&mut Option<Self>>) -> Result<()> {
+        if let Some(slot) = cursor_out {
+            *slot = Some(match self {
+                Self::Full(b) => Self::Full(b),
+                Self::Stream(dp) if dp.is_done() => Self::Full(dp.into_page_buffer()?),
+                Self::Stream(dp) => Self::Stream(dp),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Validates that an optional batch validity bitmap matches the decoder's
+/// internally accumulated row length `len`.
+#[inline]
+pub(super) fn check_nulls_len(len: usize, nulls: Option<&Validity>) -> Result<()> {
+    if let Some(v) = nulls
+        && v.len() != len
+    {
+        return Err(ParquetError::general_fmt(format_args!(
+            "validity bitmap length {} does not match decoded batch length {len}",
+            v.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Minimum dictionary entry count to consider deferred sparse dictionary
 /// resolution on selective reads (tiny dictionaries are cheap to decode whole).
 pub(crate) const SPARSE_DICT_MIN_ENTRIES: usize = 256;
 
-/// Accumulator for surviving dictionary indices and slot validity collected
-/// across sparse selective runs/pages before resolving the dictionary once per
-/// batch.
-pub(crate) struct PendingSparseDict {
-    pub(crate) keys: Vec<u32>,
-    pub(crate) validity: BitBufferBuilder,
-    pub(crate) slots: usize,
-    pub(crate) all_valid: bool,
+/// Validity accumulator that stays allocation-free while every recorded slot is
+/// valid and materializes a packed bitmap only once a null arrives.
+pub(crate) enum LazyValidity {
+    AllValid {
+        len: usize,
+        spare: Option<Vec<u8>>,
+    },
+    Mixed {
+        bits: BitBufferBuilder,
+        len: usize,
+        nulls: usize,
+    },
 }
 
-impl Default for PendingSparseDict {
+impl Default for LazyValidity {
+    #[inline]
     fn default() -> Self {
-        Self {
-            keys: Vec::new(),
-            validity: BitBufferBuilder::new(0),
-            slots: 0,
-            all_valid: true,
+        Self::AllValid {
+            len: 0,
+            spare: None,
         }
     }
 }
 
+impl LazyValidity {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::AllValid { len, .. } | Self::Mixed { len, .. } => *len,
+        }
+    }
+
+    pub(crate) fn clear_reuse(&mut self) {
+        let spare = match std::mem::take(self) {
+            Self::AllValid { spare, .. } => spare,
+            Self::Mixed { mut bits, .. } => {
+                bits.truncate(0);
+                let (buf, _) = bits.finish();
+                (buf.capacity() > 0).then_some(buf)
+            }
+        };
+        *self = Self::AllValid { len: 0, spare };
+    }
+
+    pub(crate) fn prepare_pool(&mut self, pool: &mut BufPool, slot: usize) {
+        if let Self::AllValid { spare, .. } = self
+            && spare.is_none()
+        {
+            let buf = pool.take_vec::<u8>(slot);
+            if buf.capacity() > 0 {
+                *spare = Some(buf);
+            }
+        }
+    }
+
+    pub(crate) fn release_pool(&mut self, pool: &mut BufPool, slot: usize) {
+        if let Self::AllValid { spare, .. } = self
+            && let Some(buf) = spare.take()
+            && let Some(raw) = MutRawBuf::from_vec(buf)
+        {
+            pool.put(slot, raw);
+        }
+    }
+
+    fn materialize(
+        &mut self,
+        capacity_hint: usize,
+    ) -> (&mut BitBufferBuilder, &mut usize, &mut usize) {
+        if let Self::AllValid { len, spare } = self {
+            let len = *len;
+            let need = capacity_hint.max(len);
+            let mut bits = match spare.take() {
+                Some(buf) => {
+                    let mut b = BitBufferBuilder::from_vec(buf);
+                    if need > 0 {
+                        b.try_reserve(need).expect("cannot allocate bitmap");
+                    }
+                    b
+                }
+                None => BitBufferBuilder::new(need),
+            };
+            bits.append_n(len, true);
+            *self = Self::Mixed {
+                bits,
+                len,
+                nulls: 0,
+            };
+        }
+        match self {
+            Self::Mixed { bits, len, nulls } => (bits, len, nulls),
+            Self::AllValid { .. } => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_valid_n(&mut self, n: usize) {
+        match self {
+            Self::AllValid { len, .. } => *len += n,
+            Self::Mixed { bits, len, .. } => {
+                if n > 0 {
+                    bits.append_n(n, true);
+                    *len += n;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_null_n(&mut self, n: usize, capacity_hint: usize) {
+        if n == 0 {
+            return;
+        }
+        let (bits, len, nulls) = self.materialize(capacity_hint);
+        bits.append_n(n, false);
+        *nulls += n;
+        *len += n;
+    }
+
+    #[inline]
+    pub(crate) fn append_word(&mut self, word: u64, width: usize, capacity_hint: usize) {
+        if width == 0 {
+            return;
+        }
+        let masked = word & low_bits(width as u32);
+        let ones = masked.count_ones() as usize;
+        if ones == width {
+            self.push_valid_n(width);
+        } else if ones == 0 {
+            self.push_null_n(width, capacity_hint);
+        } else {
+            let (bits, len, nulls) = self.materialize(capacity_hint);
+            bits.append_word(masked, width);
+            *nulls += width - ones;
+            *len += width;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn append_packed(
+        &mut self,
+        src: &[u8],
+        rows: usize,
+        valid: usize,
+        capacity_hint: usize,
+    ) {
+        if rows == 0 {
+            return;
+        }
+        if valid == rows {
+            self.push_valid_n(rows);
+            return;
+        }
+        let (bits, len, nulls) = self.materialize(capacity_hint);
+        bits.append_packed_range(0..rows, src);
+        *nulls += rows - valid;
+        *len += rows;
+    }
+
+    #[inline]
+    pub(crate) fn mixed_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::AllValid { .. } => None,
+            Self::Mixed { bits, .. } => Some(bits.as_slice()),
+        }
+    }
+
+    pub(crate) fn as_mixed_mask(&self) -> Result<Option<Mask<'_>>> {
+        match self {
+            Self::AllValid { .. } => Ok(None),
+            Self::Mixed { bits, len, .. } => Ok(Some(Mask::try_new(bits.as_slice(), 0, *len)?)),
+        }
+    }
+
+    pub(crate) fn reserve_if_mixed(&mut self, n: usize) -> Result<()> {
+        match self {
+            Self::AllValid { .. } => Ok(()),
+            Self::Mixed { bits, .. } => Ok(bits.try_reserve(n)?),
+        }
+    }
+
+    pub(crate) fn take_ir(&mut self) -> (usize, Option<Validity>) {
+        match std::mem::take(self) {
+            Self::AllValid { len, spare } => {
+                *self = Self::AllValid { len: 0, spare };
+                (len, None)
+            }
+            Self::Mixed { bits, len, nulls } => {
+                let (bytes, written) = bits.finish();
+                debug_assert_eq!(written, len);
+                // SAFETY: `nulls` counts every zero bit written into `bits`.
+                let validity = unsafe {
+                    Validity::with_null_count_unchecked(RawBuf::from_vec(bytes), 0, len, nulls)
+                }
+                .expect("count and width match the constructed bitmap");
+                (len, validity)
+            }
+        }
+    }
+}
+
+/// Accumulator for surviving dictionary indices and slot validity collected
+/// across sparse selective runs/pages before resolving the dictionary once per
+/// batch.
+#[derive(Default)]
+pub(crate) struct PendingSparseDict {
+    pub(crate) keys: Vec<u32>,
+    validity: LazyValidity,
+}
+
 impl PendingSparseDict {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.validity.len()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.keys.clear();
-        self.validity.truncate(0);
-        self.slots = 0;
-        self.all_valid = true;
+        self.validity.clear_reuse();
     }
 
     #[inline]
     pub(crate) fn push_valid(&mut self, count: usize) {
-        if !self.all_valid && count > 0 {
-            self.validity.append_n(count, true);
-        }
-        self.slots += count;
+        self.validity.push_valid_n(count);
     }
 
     #[inline]
     pub(crate) fn push_nulls(&mut self, count: usize) {
-        if count == 0 {
-            return;
-        }
-        if self.all_valid {
-            self.validity.append_n(self.slots, true);
-            self.all_valid = false;
-        }
-        self.validity.append_n(count, false);
-        self.slots += count;
+        self.validity.push_null_n(count, 0);
     }
 
     #[inline]
@@ -107,12 +351,8 @@ impl PendingSparseDict {
         if count == 0 {
             return;
         }
-        if self.all_valid {
-            self.validity.append_n(self.slots, true);
-            self.all_valid = false;
-        }
-        self.validity.append_bitmap(bits, 0, count);
-        self.slots += count;
+        let valid = BitChunks::new(bits, 0, count).count_ones();
+        self.validity.append_packed(bits, count, valid, 0);
     }
 
     pub(crate) fn flush(
@@ -124,28 +364,32 @@ impl PendingSparseDict {
         prefer_cached: bool,
         retain_cursor: bool,
     ) -> Result<()> {
-        if self.slots == 0 {
+        let slots = self.validity.len();
+        if slots == 0 {
             return Ok(());
         }
-        let slots = self.slots;
         if self.keys.is_empty() {
             family.nulls(slots)?;
             batch.null(slots);
         } else {
-            let dict_len = dictionary
-                .pending
-                .as_ref()
-                .map_or(0, |h| h.num_values as usize);
-            let use_cached = dictionary.decoded.is_some()
-                || dictionary.sparse_resolved
-                || prefer_cached
-                || self.keys.len().saturating_mul(8) > dict_len;
-            let slots_val = (!self.all_valid).then_some(self.validity.as_slice());
+            let use_cached = match dictionary.sparse_header() {
+                None => true,
+                Some((header, sparse_resolved)) => {
+                    sparse_resolved
+                        || prefer_cached
+                        || self.keys.len().saturating_mul(8) > header.num_values as usize
+                }
+            };
+            let slots_val = self.validity.mixed_bytes();
+            assert!(
+                family.supports_sparse_dict(),
+                "PendingSparseDict flushed against decoder without sparse dict support"
+            );
             if use_cached {
                 family
                     .gather_sparse_dict_cached(pages, dictionary, &self.keys, slots, slots_val)?;
             } else {
-                let dict_hdr = dictionary.pending.as_ref().ok_or_else(|| {
+                let dict_hdr = dictionary.header().ok_or_else(|| {
                     ParquetError::general(
                         "sparse dictionary flush without pending dictionary header",
                     )
@@ -155,15 +399,11 @@ impl PendingSparseDict {
                 family.resolve_sparse_dict(
                     pages, dict_hdr, &self.keys, slots, slots_val, cursor_out,
                 )?;
-                if let Some(cursor) = cursor_slot {
-                    dictionary.sparse_cursor = Some(cursor);
-                }
-                dictionary.sparse_resolved = true;
+                dictionary.record_sparse_resolution(cursor_slot);
             }
-            if self.all_valid {
-                batch.valid(slots);
-            } else {
-                batch.bits(self.validity.as_slice(), slots, self.keys.len());
+            match slots_val {
+                None => batch.valid(slots),
+                Some(bytes) => batch.bits(bytes, slots, self.keys.len()),
             }
         }
         self.clear();
@@ -279,6 +519,7 @@ impl<'a> FlbaValues<'a> {
 
 /// A `BYTE_ARRAY` values section in `DELTA_LENGTH_BYTE_ARRAY` or
 /// `DELTA_BYTE_ARRAY`.
+#[derive(Clone)]
 pub(crate) enum ByteValues<'a> {
     Length(DeltaLengthDecoder<'a>),
     Bytes(DeltaByteArrayDecoder<'a>),
@@ -372,40 +613,264 @@ pub(crate) struct Indices<'a, D> {
     pub(crate) dict: Arc<D>,
 }
 
+/// Mutually exclusive lifecycle state for a column chunk's dictionary page.
+enum DictState {
+    Absent,
+    Pending {
+        header: DictionaryHeader,
+        /// Resumable partially or fully decompressed dictionary page retained
+        /// after an earlier sparse resolution when more rows remain.
+        cursor: Option<SparseDictCursor>,
+        /// Set once a non-empty sparse resolution has decompressed the page so
+        /// a subsequent batch materializes and caches the decoded dictionary.
+        sparse_resolved: bool,
+        /// Set once dictionary mask caching is permanently disabled for this
+        /// chunk (budget exceeded, overflow, or lossy entries).
+        filter_disabled: bool,
+    },
+    Filtering {
+        header: DictionaryHeader,
+        cursor: Option<SparseDictCursor>,
+        sparse_resolved: bool,
+        state: DictFilterState,
+    },
+    Decoded {
+        header: DictionaryHeader,
+        value: ErasedDict,
+        filter: Option<DictFilterState>,
+        filter_disabled: bool,
+    },
+}
+
 /// The dictionary page of a chunk: its header until a dictionary-encoded
 /// data page is loaded, then its entries, shared by the pages that use it.
 pub(crate) struct Dictionary {
-    pub(crate) pending: Option<DictionaryHeader>,
-    pub(crate) decoded: Option<Arc<dyn Any + Send + Sync>>,
-    pub(crate) filter: Option<DictFilterState>,
-    /// Set once dictionary mask caching is permanently disabled for this
-    /// chunk (for example budget exceeded, overflow, or lossy entries).
-    pub(crate) filter_disabled: bool,
-    /// Set once a non-empty sparse dictionary resolution has decompressed the
-    /// dictionary page for this chunk, so a second batch materializes and
-    /// caches `decoded` instead of re-decompressing the dictionary.
-    pub(crate) sparse_resolved: bool,
-    /// Resumable partially or fully decompressed dictionary page retained after
-    /// an earlier sparse resolution when more rows remain in the chunk.
-    pub(crate) sparse_cursor: Option<SparseDictCursor>,
+    state: DictState,
 }
 
 impl Dictionary {
     /// The dictionary of a chunk before its first page.
     pub(crate) fn new() -> Self {
         Self {
-            pending: None,
-            decoded: None,
-            filter: None,
-            filter_disabled: false,
-            sparse_resolved: false,
-            sparse_cursor: None,
+            state: DictState::Absent,
         }
     }
 
     /// Keeps the dictionary page `header` for later.
     pub(crate) fn keep(&mut self, header: DictionaryHeader) {
-        self.pending = Some(header);
+        self.state = DictState::Pending {
+            header,
+            cursor: None,
+            sparse_resolved: false,
+            filter_disabled: false,
+        };
+    }
+
+    /// Returns `(header, sparse_resolved)` only while the dictionary page is
+    /// still neither decoded nor opened for dictionary predicate caching.
+    pub(crate) fn pending_unfiltered(&self) -> Option<(&DictionaryHeader, bool)> {
+        match &self.state {
+            DictState::Pending {
+                header,
+                sparse_resolved,
+                ..
+            } => Some((header, *sparse_resolved)),
+            DictState::Absent | DictState::Filtering { .. } | DictState::Decoded { .. } => None,
+        }
+    }
+
+    /// Returns the dictionary entry count when this chunk's pending unfiltered
+    /// `PLAIN` dictionary page qualifies for deferred sparse resolution on a
+    /// selective window (`window_selected` surviving rows out of `window_rows`,
+    /// with `initial_rows_left` rows remaining in the chunk at window start).
+    pub(crate) fn sparse_dict_len(
+        &self,
+        window_selected: usize,
+        window_rows: usize,
+        initial_rows_left: u64,
+    ) -> Option<usize> {
+        let (dict_hdr, sparse_resolved) = self.pending_unfiltered()?;
+        if !matches!(
+            known(dict_hdr.encoding).ok()?,
+            Encoding::PLAIN | Encoding::PLAIN_DICTIONARY
+        ) {
+            return None;
+        }
+        let dict_len = dict_hdr.num_values as usize;
+        if dict_len < SPARSE_DICT_MIN_ENTRIES {
+            return None;
+        }
+        if window_selected == 0 {
+            return Some(dict_len);
+        }
+        if sparse_resolved {
+            return None;
+        }
+        let rows_left = usize::try_from(initial_rows_left).unwrap_or(usize::MAX);
+        let est_rg_selected = if window_rows > 0 && rows_left > window_rows {
+            window_selected.saturating_mul(rows_left.div_ceil(window_rows))
+        } else {
+            window_selected
+        };
+        (est_rg_selected.saturating_mul(8) <= dict_len).then_some(dict_len)
+    }
+
+    fn sparse_header(&self) -> Option<(&DictionaryHeader, bool)> {
+        match &self.state {
+            DictState::Pending {
+                header,
+                sparse_resolved,
+                ..
+            }
+            | DictState::Filtering {
+                header,
+                sparse_resolved,
+                ..
+            } => Some((header, *sparse_resolved)),
+            DictState::Absent | DictState::Decoded { .. } => None,
+        }
+    }
+
+    fn record_sparse_resolution(&mut self, new_cursor: Option<SparseDictCursor>) {
+        if let DictState::Pending {
+            cursor,
+            sparse_resolved,
+            ..
+        }
+        | DictState::Filtering {
+            cursor,
+            sparse_resolved,
+            ..
+        } = &mut self.state
+        {
+            if let Some(c) = new_cursor {
+                *cursor = Some(c);
+            }
+            *sparse_resolved = true;
+        }
+    }
+
+    /// Returns the dictionary page header once seen for this column chunk.
+    pub(crate) fn header(&self) -> Option<&DictionaryHeader> {
+        match &self.state {
+            DictState::Absent => None,
+            DictState::Pending { header, .. }
+            | DictState::Filtering { header, .. }
+            | DictState::Decoded { header, .. } => Some(header),
+        }
+    }
+
+    /// Returns whether the decoded dictionary entries are already cached.
+    pub(crate) fn is_decoded(&self) -> bool {
+        matches!(self.state, DictState::Decoded { .. })
+    }
+
+    /// Returns whether dictionary mask caching has been disabled for this chunk.
+    pub(crate) fn is_filter_disabled(&self) -> bool {
+        matches!(
+            self.state,
+            DictState::Pending {
+                filter_disabled: true,
+                ..
+            } | DictState::Decoded {
+                filter_disabled: true,
+                ..
+            }
+        )
+    }
+
+    /// Borrows the active dictionary filter cache state, if present.
+    pub(crate) fn filter_state(&self) -> Option<&DictFilterState> {
+        match &self.state {
+            DictState::Filtering { state, .. } => Some(state),
+            DictState::Decoded { filter, .. } => filter.as_ref(),
+            DictState::Absent | DictState::Pending { .. } => None,
+        }
+    }
+
+    /// Mutably borrows the active dictionary filter cache state, if present.
+    pub(crate) fn filter_state_mut(&mut self) -> Option<&mut DictFilterState> {
+        match &mut self.state {
+            DictState::Filtering { state, .. } => Some(state),
+            DictState::Decoded { filter, .. } => filter.as_mut(),
+            DictState::Absent | DictState::Pending { .. } => None,
+        }
+    }
+
+    /// Installs `new_state` after opening the dictionary for predicate caching.
+    pub(crate) fn set_filter_state(&mut self, new_state: DictFilterState) {
+        self.state = match std::mem::replace(&mut self.state, DictState::Absent) {
+            DictState::Pending {
+                header,
+                cursor,
+                sparse_resolved,
+                ..
+            }
+            | DictState::Filtering {
+                header,
+                cursor,
+                sparse_resolved,
+                ..
+            } => DictState::Filtering {
+                header,
+                cursor,
+                sparse_resolved,
+                state: new_state,
+            },
+            DictState::Decoded {
+                header,
+                value,
+                filter_disabled,
+                ..
+            } => DictState::Decoded {
+                header,
+                value,
+                filter: Some(new_state),
+                filter_disabled,
+            },
+            DictState::Absent => unreachable!("filter state requires a dictionary header"),
+        };
+    }
+
+    /// Drops any active dictionary filter cache state and, when `disable` is
+    /// set, marks dictionary filtering permanently disabled for this chunk.
+    pub(crate) fn clear_filter_state(&mut self, disable: bool) {
+        self.state = match std::mem::replace(&mut self.state, DictState::Absent) {
+            DictState::Absent => DictState::Absent,
+            DictState::Pending {
+                header,
+                cursor,
+                sparse_resolved,
+                filter_disabled,
+            } => DictState::Pending {
+                header,
+                cursor,
+                sparse_resolved,
+                filter_disabled: filter_disabled || disable,
+            },
+            DictState::Filtering {
+                header,
+                cursor,
+                sparse_resolved,
+                ..
+            } => DictState::Pending {
+                header,
+                cursor,
+                sparse_resolved,
+                filter_disabled: disable,
+            },
+            DictState::Decoded {
+                header,
+                value,
+                filter_disabled,
+                ..
+            } => DictState::Decoded {
+                header,
+                value,
+                filter: None,
+                filter_disabled: filter_disabled || disable,
+            },
+        };
     }
 }
 
@@ -476,53 +941,86 @@ impl<'c> DictCtl<'c> {
 
     #[inline(never)]
     fn get_erased(self, decode: DecodeDictFn<'_>) -> Result<ErasedDict> {
-        if let Some(dict) = &self.dictionary.decoded {
-            return Ok(Arc::clone(dict));
+        match &mut self.dictionary.state {
+            DictState::Decoded { value, .. } => return Ok(Arc::clone(value)),
+            DictState::Absent => {
+                return Err(ParquetError::general(
+                    "dictionary-encoded data page in a column chunk without a dictionary page"
+                        .to_string(),
+                ));
+            }
+            DictState::Filtering { state, .. } => {
+                if let Some((body, len)) = state.take_body() {
+                    let dict = decode(&body, len)?;
+                    let DictState::Filtering { header, state, .. } =
+                        std::mem::replace(&mut self.dictionary.state, DictState::Absent)
+                    else {
+                        unreachable!()
+                    };
+                    self.dictionary.state = DictState::Decoded {
+                        header,
+                        value: Arc::clone(&dict),
+                        filter: Some(state),
+                        filter_disabled: false,
+                    };
+                    // A dictionary that copied its entries out no longer needs the
+                    // body, which dictionary filtering allocated outside the pool.
+                    self.pages.recycle(body);
+                    return Ok(dict);
+                }
+            }
+            DictState::Pending { .. } => {}
         }
-        if let Some(state) = self.dictionary.filter.as_mut()
-            && let Some((body, len)) = state.take_body()
-        {
-            let dict = decode(&body, len)?;
-            self.dictionary.decoded = Some(Arc::clone(&dict));
-            // A dictionary that copied its entries out no longer needs the
-            // body, which dictionary filtering allocated outside the pool.
-            self.pages.recycle(body);
-            return Ok(dict);
-        }
-        // Keep the lightweight header slice in `pending` (no extra heap
+        // Keep the lightweight header slice inside `Decoded` (no extra heap
         // allocation) so a later dictionary filter can still open the
         // dictionary if needed, without pinning the decompressed body on
         // unfiltered or output-only chunks.
-        let Some(header) = self.dictionary.pending.as_ref() else {
-            return Err(ParquetError::general(
-                "dictionary-encoded data page in a column chunk without a dictionary page"
-                    .to_string(),
-            ));
-        };
-        match known(header.encoding)? {
-            Encoding::PLAIN | Encoding::PLAIN_DICTIONARY => {}
-            e => {
-                return Err(ParquetError::general_fmt(format_args!(
-                    "dictionary page in {e}, not PLAIN"
-                )));
-            }
-        }
-        let body = if let Some(cursor) = self.dictionary.sparse_cursor.take() {
-            match cursor {
-                SparseDictCursor::Full(buf) => buf,
-                SparseDictCursor::Stream(mut dp) => {
-                    if !dp.is_done() {
-                        self.pages.finish_decompressing(&mut dp)?;
+        let (len, body) = match &mut self.dictionary.state {
+            DictState::Pending { header, cursor, .. }
+            | DictState::Filtering { header, cursor, .. } => {
+                match known(header.encoding)? {
+                    Encoding::PLAIN | Encoding::PLAIN_DICTIONARY => {}
+                    e => {
+                        return Err(ParquetError::general_fmt(format_args!(
+                            "dictionary page in {e}, not PLAIN"
+                        )));
                     }
-                    dp.into_page_buffer()?
                 }
+                let body = match cursor.take() {
+                    Some(SparseDictCursor::Full(buf)) => buf,
+                    Some(SparseDictCursor::Stream(mut dp)) => {
+                        if !dp.is_done() {
+                            dp.finish()?;
+                        }
+                        dp.into_page_buffer()?
+                    }
+                    None => self.pages.body(&header.body)?,
+                };
+                (header.num_values as usize, body)
             }
-        } else {
-            self.pages.body(&header.body)?
+            DictState::Absent | DictState::Decoded { .. } => unreachable!(),
         };
-        let len = header.num_values as usize;
         let dict = decode(&body, len)?;
-        self.dictionary.decoded = Some(Arc::clone(&dict));
+        self.dictionary.state =
+            match std::mem::replace(&mut self.dictionary.state, DictState::Absent) {
+                DictState::Pending {
+                    header,
+                    filter_disabled,
+                    ..
+                } => DictState::Decoded {
+                    header,
+                    value: Arc::clone(&dict),
+                    filter: None,
+                    filter_disabled,
+                },
+                DictState::Filtering { header, state, .. } => DictState::Decoded {
+                    header,
+                    value: Arc::clone(&dict),
+                    filter: Some(state),
+                    filter_disabled: false,
+                },
+                DictState::Absent | DictState::Decoded { .. } => unreachable!(),
+            };
         Ok(dict)
     }
 
@@ -723,138 +1221,60 @@ fn rows_for(bits: &[u8], len: usize, t: usize) -> usize {
 /// The validity of the batch being built, made only once a null comes.
 #[derive(Default)]
 pub(crate) struct Batch {
-    validity: Option<BitBufferBuilder>,
-    pending_validity: Option<Vec<u8>>,
-    nulls: usize,
-    len: usize,
+    validity: LazyValidity,
     pub(crate) capacity: usize,
 }
 
 impl Batch {
     pub(crate) fn prepare_pool(&mut self, pool: &mut BufPool, slot: usize) {
-        if self.validity.is_none() && self.pending_validity.is_none() {
-            let buf = pool.take_vec::<u8>(slot);
-            if buf.capacity() > 0 {
-                self.pending_validity = Some(buf);
-            }
-        }
+        self.validity.prepare_pool(pool, slot);
     }
 
     pub(crate) fn release_pool(&mut self, pool: &mut BufPool, slot: usize) {
-        if let Some(buf) = self.pending_validity.take()
-            && let Some(spare) = MutRawBuf::from_vec(buf)
-        {
-            pool.put(slot, spare);
-        }
-    }
-
-    fn validity(&mut self) -> &mut BitBufferBuilder {
-        let (len, capacity) = (self.len, self.capacity);
-        let pending = &mut self.pending_validity;
-        self.validity.get_or_insert_with(|| {
-            let mut b = match pending.take() {
-                Some(buf) => {
-                    let mut b = BitBufferBuilder::from_vec(buf);
-                    let need = capacity.max(len);
-                    if need > 0 {
-                        b.try_reserve(need).expect("cannot allocate bitmap");
-                    }
-                    b
-                }
-                None => BitBufferBuilder::new(capacity.max(len)),
-            };
-            b.append_n(len, true);
-            b
-        })
+        self.validity.release_pool(pool, slot);
     }
 
     /// The slots of the batch so far.
     pub(crate) fn len(&self) -> usize {
-        self.len
+        self.validity.len()
     }
 
     pub(crate) fn valid(&mut self, n: usize) {
-        if let Some(v) = &mut self.validity {
-            v.append_n(n, true);
-        }
-        self.len += n;
+        self.validity.push_valid_n(n);
     }
 
     pub(crate) fn null(&mut self, n: usize) {
-        self.validity().append_n(n, false);
-        self.nulls += n;
-        self.len += n;
+        self.validity.push_null_n(n, self.capacity);
     }
 
     /// Appends `width` validity bits packed in the low bits of `word`.
     #[inline]
     pub(crate) fn append_word(&mut self, word: u64, width: usize) {
-        if width == 0 {
-            return;
-        }
-        let ones = (word & low_bits(width as u32)).count_ones() as usize;
-        if ones == width {
-            self.valid(width);
-        } else if ones == 0 {
-            self.null(width);
-        } else {
-            self.validity()
-                .append_word(word & low_bits(width as u32), width);
-            self.nulls += width - ones;
-            self.len += width;
-        }
-    }
-
-    /// Appends one validity bit (`true` = valid, `false` = null).
-    #[inline]
-    pub(crate) fn push_valid(&mut self, valid: bool) {
-        if valid {
-            self.valid(1);
-        } else {
-            self.null(1);
-        }
+        self.validity.append_word(word, width, self.capacity);
     }
 
     /// Appends the first `rows` bits of `bits`, of which `valid` are set.
     pub(crate) fn bits(&mut self, bits: &[u8], rows: usize, valid: usize) {
-        if valid == rows {
-            self.valid(rows);
-            return;
-        }
-        self.validity().append_packed_range(0..rows, bits);
-        self.nulls += rows - valid;
-        self.len += rows;
+        self.validity
+            .append_packed(bits, rows, valid, self.capacity);
     }
 
     /// Reserves room for the validity of `n` more slots, if the batch has
     /// a validity yet, or an error.
     pub(crate) fn reserve(&mut self, n: usize) -> Result<()> {
-        let Some(b) = &mut self.validity else {
-            return Ok(());
-        };
-        Ok(b.try_reserve(n)?)
+        self.validity.reserve_if_mixed(n)
     }
 
     pub(crate) fn take_ir(&mut self) -> (usize, Option<Validity>) {
-        let len = std::mem::take(&mut self.len);
-        let nulls = std::mem::take(&mut self.nulls);
-        let validity = self.validity.take().and_then(|b| {
-            let (bits, written) = b.finish();
-            debug_assert_eq!(written, len);
-            // SAFETY: `nulls` counts every zero bit written into `self.validity`.
-            unsafe { Validity::with_null_count_unchecked(RawBuf::from_vec(bits), 0, len, nulls) }
-                .expect("count and width match the constructed bitmap")
-        });
-        (len, validity)
+        self.validity.take_ir()
     }
 }
 
 /// The most rows a read reserves room for before decoding them.
 pub(crate) const MAX_RESERVE: usize = 1 << 16;
 
-/// Control block passed into [`ValueDecoder::select_page`] and
-/// [`select_dict_indices`], reusing caller scratch buffers without heap
-/// allocations.
+/// Control block passed into [`ValueDecoder::select_page`], reusing caller
+/// scratch buffers without heap allocations.
 pub(crate) struct SelectCtl<'a, 'l> {
     pub(crate) nullable: bool,
     pub(crate) levels: &'a mut LevelDecoder<'l>,
@@ -876,11 +1296,21 @@ pub(crate) struct ValueMask<'a> {
     pub(crate) slots: Option<Slots<'a>>,
 }
 
+impl ValueMask<'_> {
+    /// Total output slots produced when every selected value in `self.vals` is
+    /// accepted.
+    #[inline]
+    pub(super) fn out_slots(&self) -> usize {
+        self.slots
+            .as_ref()
+            .map_or_else(|| self.vals.selected(), |s| s.len)
+    }
+}
+
 /// Control block passed into [`ValueDecoder::decode_masked`], bundling page
 /// metadata and reusable caller scratch buffers.
 pub(crate) struct DecodeCtl<'a> {
     pub(crate) page: &'a PageCtl<'a>,
-    pub(crate) scratch: &'a mut BitBufferBuilder,
     pub(crate) scratch_keys: &'a mut Vec<u32>,
     pub(crate) batch: &'a mut Batch,
 }
@@ -965,8 +1395,9 @@ pub(crate) trait ValueDecoder: Send + 'static {
     /// `pool` starting at `base_slot`.
     fn release_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
 
-    /// Takes the batch of `len` slots, leaving the buffers empty.
-    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn>;
+    /// Takes the accumulated batch slots, deriving row length from internal
+    /// decoder storage and rejecting any mismatched `nulls` bitmap length.
+    fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn>;
 
     /// The `n` PLAIN values of `body` and entries that must not be returned.
     /// Returns `None` when the values cannot fit one column. The decoder
@@ -976,24 +1407,7 @@ pub(crate) trait ValueDecoder: Send + 'static {
         body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
-        let mut values = Values::Plain {
-            data: body.as_slice(),
-            pos: 0,
-        };
-        let page = PageCtl {
-            buffer: body,
-            values_start: 0,
-            id: u64::MAX,
-            rows_left: n,
-            buf_mode: BufMode::Auto,
-        };
-        let taken = self.dense(&mut values, &page, n)?;
-        if taken < n {
-            // The bytes are not kept: they do not fit one array
-            let _ = self.finish_ir(taken, None);
-            return Ok(None);
-        }
-        Ok(Some((self.finish_ir(n, None)?, None)))
+        default_dictionary_column(self, body, n)
     }
 
     /// Mutable access to the dictionary index decoder when `values` is a
@@ -1004,7 +1418,7 @@ pub(crate) trait ValueDecoder: Send + 'static {
         None
     }
 
-    /// Whether [`Self::eval_select_dict_page`] supports fused single-pass
+    /// Whether [`Self::select_matching_dict_page`] supports fused single-pass
     /// dictionary predicate evaluation and surviving-value gather.
     fn supports_dict_select(&self) -> bool {
         false
@@ -1017,7 +1431,7 @@ pub(crate) trait ValueDecoder: Send + 'static {
     ///
     /// Returns `Ok(true)` if handled, or `Ok(false)` with zero state modified
     /// if this decoder or page does not support fused dictionary selection.
-    fn eval_select_dict_page<'a>(
+    fn select_matching_dict_page<'a>(
         &mut self,
         _values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         _ctl: &mut DictSelectCtl<'_, '_>,
@@ -1025,9 +1439,25 @@ pub(crate) trait ValueDecoder: Send + 'static {
         Ok(false)
     }
 
-    /// Optional encoding-specialized scattered selective decode for
-    /// `ctl.sel.len()` rows of the current data page
-    /// (`ctl.sel.len() <= ctl.page.rows_left`).
+    /// Whether [`Self::decode_masked`] accepts `values` for the page selection
+    /// `sel`. Once this returns `true`, [`Self::decode_masked`] must not return
+    /// [`MaskedStep::Fallback`] for sub-slices or projected value chunks of the
+    /// same `values` stream.
+    fn can_select_masked<'a>(
+        &self,
+        _values: &Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        _sel: &MaskSlice<'_>,
+    ) -> bool {
+        false
+    }
+
+    /// Encoding-specialized scattered selective decode for `ctl.sel.len()` rows
+    /// of the current data page (`ctl.sel.len() <= ctl.page.rows_left`).
+    ///
+    /// Defaults to [`select_page_via_decode_masked`], which decodes definition
+    /// levels in stack-resident 512-row chunks and feeds dense value-coordinate
+    /// masks into [`Self::decode_masked`]. Decoders may override this only when
+    /// fused row-level decoding avoids genuine overhead.
     ///
     /// When [`MaskedStep::Done`] is returned, `ctl.levels`, `values`,
     /// `ctl.batch`, and `self` have advanced by `consumed_rows` window rows
@@ -1035,10 +1465,10 @@ pub(crate) trait ValueDecoder: Send + 'static {
     /// [`MaskedStep::Fallback`] is returned, zero state was modified.
     fn select_page<'a>(
         &mut self,
-        _values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _ctl: &mut SelectCtl<'_, '_>,
+        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        ctl: &mut SelectCtl<'_, '_>,
     ) -> Result<MaskedStep> {
-        Ok(MaskedStep::Fallback)
+        select_page_via_decode_masked(self, values, ctl)
     }
 
     /// Decodes only the non-null values selected by `mask.vals` (length equal
@@ -1046,9 +1476,13 @@ pub(crate) trait ValueDecoder: Send + 'static {
     /// optionally spreading surviving values into `mask.slots` when some
     /// surviving slots are null (`slots.valid == mask.vals.selected()`).
     ///
-    /// Returns [`MaskedStep::Done`] with the number of decoded values when
-    /// handled, or [`MaskedStep::Fallback`] with no state modified to let the
-    /// caller fall back to per-run decoding.
+    /// Returns [`MaskedStep::Done`] with the number of decoded values `taken`
+    /// (`<= mask.vals.selected()`) when handled. When `taken < mask.vals.selected()`
+    /// (byte-bounded early stop), `values` stops immediately before the
+    /// `taken`-th selected value and only the prefix of slots strictly before
+    /// it is emitted into `self` and `ctl.batch`. Returns
+    /// [`MaskedStep::Fallback`] with no state modified to let the caller fall
+    /// back to per-run decoding.
     fn decode_masked<'a>(
         &mut self,
         _values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
@@ -1059,8 +1493,8 @@ pub(crate) trait ValueDecoder: Send + 'static {
     }
 
     /// Finishes a selective batch (e.g. compacting sparse byte-view buffers).
-    fn finish_selected_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
-        self.finish_ir(len, nulls)
+    fn finish_selected_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
+        self.finish_ir(nulls)
     }
 
     /// Whether this decoder supports resolving sparse dictionary keys directly
@@ -1107,15 +1541,520 @@ pub(crate) trait ValueDecoder: Send + 'static {
     }
 }
 
+/// Default [`ValueDecoder::dictionary_column`] decoding `n` PLAIN values from
+/// `body` via [`ValueDecoder::dense`] and [`ValueDecoder::finish_ir`].
+pub(super) fn default_dictionary_column<D: ValueDecoder + ?Sized>(
+    dec: &mut D,
+    body: &PageBuffer,
+    n: usize,
+) -> Result<Option<(IrColumn, Option<Lossy>)>> {
+    let mut values = Values::Plain {
+        data: body.as_slice(),
+        pos: 0,
+    };
+    let page = PageCtl {
+        buffer: body,
+        values_start: 0,
+        id: u64::MAX,
+        rows_left: n,
+        buf_mode: BufMode::Auto,
+    };
+    let taken = dec.dense(&mut values, &page, n)?;
+    if taken < n {
+        // The bytes are not kept: they do not fit one array
+        let _ = dec.finish_ir(None);
+        return Ok(None);
+    }
+    Ok(Some((dec.finish_ir(None)?, None)))
+}
+
+/// Number of 64-bit row words packed per stack-resident nullable chunk in
+/// [`select_page_via_decode_masked_with`] (512 rows).
+const MASKED_CHUNK_WORDS: usize = 8;
+
+/// Fixed-capacity stack bitmap accumulator for projecting nullable row masks
+/// into dense value-space selection and surviving-slot validity bitmaps without
+/// heap allocation.
+struct StackBits<const N: usize> {
+    words: [u64; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBits<N> {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            words: [0; N],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, bits: u64, width: usize) {
+        if width == 0 {
+            return;
+        }
+        debug_assert!(width <= 64 && self.len + width <= N * 64);
+        let word_idx = self.len / 64;
+        let bit_idx = self.len % 64;
+        self.words[word_idx] |= bits << bit_idx;
+        if bit_idx + width > 64 {
+            self.words[word_idx + 1] = bits >> (64 - bit_idx);
+        }
+        self.len += width;
+    }
+
+    #[inline(always)]
+    fn as_mask(&self) -> MaskSlice<'_> {
+        MaskSlice::from_words(&self.words[..self.len.div_ceil(64)], self.len)
+    }
+}
+
+/// Returns the 0-based bit position of the `n`-th set bit in `word`.
+#[cold]
+fn nth_set_bit(mut word: u64, n: usize) -> usize {
+    for _ in 0..n {
+        word &= word - 1;
+    }
+    word.trailing_zeros() as usize
+}
+
+/// Returns the 0-based row offset of the `n`-th set bit in `mask`
+/// (`n < mask.selected()`).
+#[cold]
+pub(super) fn nth_set_in_mask(mask: &MaskSlice<'_>, mut n: usize) -> usize {
+    let mut pos = 0usize;
+    while pos < mask.len() {
+        let (raw, width) = mask.word_at(pos);
+        let w = raw & low_bits(width as u32);
+        let ones = w.count_ones() as usize;
+        if ones > n {
+            return pos + nth_set_bit(w, n);
+        }
+        n -= ones;
+        pos += width;
+    }
+    unreachable!("nth_set_in_mask index out of bounds")
+}
+
+/// Returns the 0-based row offset of the `n`-th set bit across `words`, where
+/// each word spans `lens[i]` rows (`1..=64`).
+#[cold]
+fn nth_set_in_words(words: &[u64], lens: &[u8], mut n: usize) -> usize {
+    let mut pos = 0usize;
+    for (&w, &len) in words.iter().zip(lens) {
+        let ones = w.count_ones() as usize;
+        if ones > n {
+            return pos + nth_set_bit(w, n);
+        }
+        n -= ones;
+        pos += len as usize;
+    }
+    unreachable!("nth_set_in_words index out of bounds")
+}
+
+/// Restores `levels` to `saved` advanced by `advance` rows after an early stop.
+#[cold]
+fn rewind_levels<'l>(
+    levels: &mut LevelDecoder<'l>,
+    mut saved: LevelDecoder<'l>,
+    advance: usize,
+) -> Result<()> {
+    if advance > 0 {
+        saved.skip(advance)?;
+    }
+    *levels = saved;
+    Ok(())
+}
+
+/// Nullable loop of [`select_page_via_decode_masked_with`], parameterized over
+/// [`BitOps`] so hardware `pext` inlines through [`dispatch_bitops`] without
+/// per-word feature checks.
+#[inline(always)]
+fn select_page_nullable_with<S, FSkip, FNulls, FDecode>(
+    state: &mut S,
+    ctx: &mut SelectCtl<'_, '_>,
+    skip: &mut FSkip,
+    nulls: &mut FNulls,
+    decode: &mut FDecode,
+    ops: impl BitOps,
+) -> Result<MaskedStep>
+where
+    FSkip: FnMut(&mut S, usize) -> Result<()>,
+    FNulls: FnMut(&mut S, usize) -> Result<()>,
+    FDecode: FnMut(&mut S, &ValueMask<'_>, &mut DecodeCtl<'_>) -> Result<MaskedStep>,
+{
+    let total = ctx.sel.len();
+    let bounds = ctx.sel.selected_bounds().expect("nonempty selection");
+    if bounds.start > 0 {
+        let valid = ctx.levels.count_max(bounds.start)?;
+        if valid > 0 {
+            skip(state, valid)?;
+        }
+    }
+    let active_end = bounds.end;
+    let mut pos = bounds.start;
+    let mut row_sel_valid = [0u64; MASKED_CHUNK_WORDS];
+    let mut row_len = [0u8; MASKED_CHUNK_WORDS];
+    let mut slot_bytes = [0u8; MASKED_CHUNK_WORDS * 8];
+    while pos < active_end {
+        let zero_rows = scan_zero_mask_words(ctx.sel, pos, active_end);
+        if zero_rows > 0 {
+            let valid = ctx.levels.count_max(zero_rows)?;
+            if valid > 0 {
+                skip(state, valid)?;
+            }
+            pos += zero_rows;
+            if pos >= active_end {
+                break;
+            }
+        }
+
+        let rem = active_end - pos;
+        let saved_levels = ctx.levels.clone();
+        let all_valid = ctx.levels.skip_max_runs(rem)?;
+        if all_valid > 0 {
+            let sub = ctx.sel.subslice(pos, all_valid);
+            let sel_vals = sub.selected();
+            if sel_vals == 0 {
+                skip(state, all_valid)?;
+                pos += all_valid;
+                continue;
+            }
+            let mask = ValueMask {
+                vals: sub,
+                slots: None,
+            };
+            let mut dctl = DecodeCtl {
+                page: ctx.page,
+                scratch_keys: ctx.scratch_keys,
+                batch: ctx.batch,
+            };
+            let MaskedStep::Done(taken) = decode(state, &mask, &mut dctl)? else {
+                unreachable!("decode_masked returned Fallback after can_select_masked succeeded");
+            };
+            if taken < sel_vals {
+                let stop = nth_set_in_mask(&sub, taken);
+                rewind_levels(ctx.levels, saved_levels, stop)?;
+                return Ok(MaskedStep::Done(pos + stop));
+            }
+            pos += all_valid;
+            continue;
+        }
+
+        let mut val_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
+        let mut slot_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
+        let mut n_words = 0usize;
+        let mut chunk_rows = 0usize;
+        let mut sel_vals = 0usize;
+        while n_words < MASKED_CHUNK_WORDS && chunk_rows < rem {
+            let (raw_w, raw_width) = ctx.sel.word_at(pos + chunk_rows);
+            let width = raw_width.min(rem - chunk_rows);
+            let w = raw_w & low_bits(width as u32);
+            if w == 0 {
+                break;
+            }
+            let v_word = decode_validity_word(ctx.levels, width, ctx.scratch)?;
+            let valid = v_word.count_ones() as usize;
+            let sel_valid = w & v_word;
+            let sel_valid_count = sel_valid.count_ones() as usize;
+            let sel_total = w.count_ones() as usize;
+            let dense_val_bits = if valid == width {
+                w
+            } else if sel_valid == 0 {
+                0
+            } else {
+                ops.pext_u64(w, v_word)
+            };
+            let slot_valid_bits = if sel_valid == w {
+                low_bits(sel_total as u32)
+            } else if sel_valid == 0 {
+                0
+            } else {
+                ops.pext_u64(v_word, w)
+            };
+            val_bits.push(dense_val_bits, valid);
+            slot_bits.push(slot_valid_bits, sel_total);
+            row_sel_valid[n_words] = sel_valid;
+            row_len[n_words] = width as u8;
+            n_words += 1;
+            chunk_rows += width;
+            sel_vals += sel_valid_count;
+        }
+        debug_assert!(n_words > 0 && chunk_rows > 0);
+
+        if sel_vals == 0 {
+            if val_bits.len > 0 {
+                skip(state, val_bits.len)?;
+            }
+            nulls(state, slot_bits.len)?;
+            ctx.batch.null(slot_bits.len);
+            pos += chunk_rows;
+            continue;
+        }
+
+        let slots = if sel_vals == slot_bits.len {
+            None
+        } else {
+            let n_slot_words = slot_bits.len.div_ceil(64);
+            for (i, &word) in slot_bits.words[..n_slot_words].iter().enumerate() {
+                slot_bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            Some(Slots {
+                bits: &slot_bytes[..slot_bits.len.div_ceil(8)],
+                len: slot_bits.len,
+                valid: sel_vals,
+            })
+        };
+        let mask = ValueMask {
+            vals: val_bits.as_mask(),
+            slots,
+        };
+        let mut dctl = DecodeCtl {
+            page: ctx.page,
+            scratch_keys: ctx.scratch_keys,
+            batch: ctx.batch,
+        };
+        let MaskedStep::Done(taken) = decode(state, &mask, &mut dctl)? else {
+            unreachable!("decode_masked returned Fallback after can_select_masked succeeded");
+        };
+        if taken < sel_vals {
+            let stop = nth_set_in_words(&row_sel_valid[..n_words], &row_len[..n_words], taken);
+            rewind_levels(ctx.levels, saved_levels, stop)?;
+            return Ok(MaskedStep::Done(pos + stop));
+        }
+        pos += chunk_rows;
+    }
+    let tail = total - active_end;
+    if tail > 0 {
+        let valid = ctx.levels.count_max(tail)?;
+        if valid > 0 {
+            skip(state, valid)?;
+        }
+    }
+    Ok(MaskedStep::Done(total))
+}
+
+/// Chunked row-to-value level-decoding driver backing [`ValueDecoder::select_page`]
+/// and [`dict::DictFamily`]'s dictionary-key selection.
+///
+/// Non-nullable windows pass straight through in a single `decode` call without
+/// chunking or copying. Nullable windows skip leading, trailing, and interior
+/// zero-word runs, forward all-valid definition-level RLE runs whole, and pack
+/// mixed-null words into stack-resident 512-row value and slot bitmaps via
+/// [`dispatch_bitops`], rewinding `ctx.levels` to the exact stopped row when
+/// `decode` returns `taken < sel_vals`.
+pub(super) fn select_page_via_decode_masked_with<S>(
+    state: &mut S,
+    ctx: &mut SelectCtl<'_, '_>,
+    mut skip: impl FnMut(&mut S, usize) -> Result<()>,
+    mut nulls: impl FnMut(&mut S, usize) -> Result<()>,
+    mut decode: impl FnMut(&mut S, &ValueMask<'_>, &mut DecodeCtl<'_>) -> Result<MaskedStep>,
+) -> Result<MaskedStep> {
+    let total = ctx.sel.len();
+    let sel_total = ctx.sel.selected();
+    if sel_total == 0 {
+        if total > 0 {
+            let valid = if ctx.nullable {
+                ctx.levels.count_max(total)?
+            } else {
+                total
+            };
+            if valid > 0 {
+                skip(state, valid)?;
+            }
+        }
+        return Ok(MaskedStep::Done(total));
+    }
+    if !ctx.nullable {
+        let mask = ValueMask {
+            vals: *ctx.sel,
+            slots: None,
+        };
+        let mut dctl = DecodeCtl {
+            page: ctx.page,
+            scratch_keys: ctx.scratch_keys,
+            batch: ctx.batch,
+        };
+        let MaskedStep::Done(taken) = decode(state, &mask, &mut dctl)? else {
+            unreachable!("decode_masked returned Fallback after can_select_masked succeeded");
+        };
+        let consumed = if taken < sel_total {
+            nth_set_in_mask(ctx.sel, taken)
+        } else {
+            total
+        };
+        return Ok(MaskedStep::Done(consumed));
+    }
+
+    struct Runner<'a, 'b, 'c, S, FSkip, FNulls, FDecode> {
+        state: &'a mut S,
+        ctx: &'a mut SelectCtl<'b, 'c>,
+        skip: &'a mut FSkip,
+        nulls: &'a mut FNulls,
+        decode: &'a mut FDecode,
+    }
+
+    impl<S, FSkip, FNulls, FDecode> BitOpsRunner for Runner<'_, '_, '_, S, FSkip, FNulls, FDecode>
+    where
+        FSkip: FnMut(&mut S, usize) -> Result<()>,
+        FNulls: FnMut(&mut S, usize) -> Result<()>,
+        FDecode: FnMut(&mut S, &ValueMask<'_>, &mut DecodeCtl<'_>) -> Result<MaskedStep>,
+    {
+        type Output = Result<MaskedStep>;
+
+        #[inline(always)]
+        fn run<B: BitOps>(self, ops: B) -> Self::Output {
+            select_page_nullable_with(
+                self.state,
+                self.ctx,
+                self.skip,
+                self.nulls,
+                self.decode,
+                ops,
+            )
+        }
+    }
+
+    dispatch_bitops(Runner {
+        state,
+        ctx,
+        skip: &mut skip,
+        nulls: &mut nulls,
+        decode: &mut decode,
+    })
+}
+
+/// Default [`ValueDecoder::select_page`] implementation dispatching through
+/// [`ValueDecoder::can_select_masked`] and [`ValueDecoder::decode_masked`].
+pub(super) fn select_page_via_decode_masked<'a, D: ValueDecoder + ?Sized>(
+    dec: &mut D,
+    values: &mut Values<'a, D::Encoded<'a>, D::Other<'a>>,
+    ctx: &mut SelectCtl<'_, '_>,
+) -> Result<MaskedStep> {
+    if !dec.can_select_masked(values, ctx.sel) {
+        return Ok(MaskedStep::Fallback);
+    }
+    let sel_total = ctx.sel.selected();
+    if sel_total > 0 {
+        dec.reserve(sel_total)?;
+    }
+    let mut state = (dec, values);
+    select_page_via_decode_masked_with(
+        &mut state,
+        ctx,
+        |(d, v), n| d.skip(v, n),
+        |(d, _), n| d.nulls(n),
+        |(d, v), mask, dctl| d.decode_masked(v, mask, dctl),
+    )
+}
+
+/// Handles a [`ValueDecoder::decode_masked`] call with zero selected values by
+/// skipping all `mask.vals.len()` encoded values and emitting null slots for
+/// `mask.slots`, if present.
+pub(super) fn skip_empty_masked<'a, D: ValueDecoder + ?Sized>(
+    dec: &mut D,
+    values: &mut Values<'a, D::Encoded<'a>, D::Other<'a>>,
+    mask: &ValueMask<'_>,
+    ctl: &mut DecodeCtl<'_>,
+) -> Result<MaskedStep> {
+    let total_vals = mask.vals.len();
+    if total_vals > 0 {
+        dec.skip(values, total_vals)?;
+    }
+    if let Some(slots) = mask.slots.as_ref() {
+        dec.nulls(slots.len)?;
+        ctl.batch.null(slots.len);
+    }
+    Ok(MaskedStep::Done(0))
+}
+
+/// Finalizes a [`ValueDecoder::decode_masked`] call after appending `taken`
+/// dense selected values by spreading them into `mask.slots` (up to the slot
+/// immediately before the `taken`-th valid slot on early stop) and updating
+/// `ctl.batch` validity.
+pub(super) fn finish_masked_slots(
+    mask: &ValueMask<'_>,
+    ctl: &mut DecodeCtl<'_>,
+    taken: usize,
+    spread: impl FnOnce(&Slots<'_>, usize) -> Result<usize>,
+) -> Result<MaskedStep> {
+    if let Some(slots) = mask.slots.as_ref() {
+        let rows = if taken == 0 && slots.rows_for(0) == 0 {
+            0
+        } else {
+            spread(slots, taken)?
+        };
+        if rows > 0 {
+            ctl.batch.bits(slots.bits, rows, taken);
+        }
+    } else if taken > 0 {
+        ctl.batch.valid(taken);
+    }
+    Ok(MaskedStep::Done(taken))
+}
+
+/// Counts consecutive whole all-zero selection words starting at `pos` within
+/// `pos..end`.
+#[inline(always)]
+fn scan_zero_mask_words(sel: &MaskSlice<'_>, pos: usize, end: usize) -> usize {
+    let mut zero_rows = 0usize;
+    while pos + zero_rows < end {
+        let (w, width) = sel.word_at(pos + zero_rows);
+        let take = width.min(end - (pos + zero_rows));
+        let bits = if take == 64 {
+            w
+        } else {
+            w & low_bits(take as u32)
+        };
+        if bits != 0 {
+            break;
+        }
+        zero_rows += take;
+    }
+    zero_rows
+}
+
+/// Decodes `width` (`1..=64`) definition-level validity bits into the low bits
+/// of a `u64`, reusing `scratch`.
+#[inline(always)]
+fn decode_validity_word(
+    levels: &mut LevelDecoder<'_>,
+    width: usize,
+    scratch: &mut BitBufferBuilder,
+) -> Result<u64> {
+    scratch.truncate(0);
+    let nulls = levels.decode_validity(width, scratch)?;
+    let full_mask = low_bits(width as u32);
+    Ok(if nulls == 0 {
+        full_mask
+    } else if nulls == width {
+        0
+    } else {
+        read_u64_le(scratch.as_slice(), 0) & full_mask
+    })
+}
+
 /// Type-erased page values decoder stored inside [`PinnedPage`] so page
 /// drivers ([`super::flat_leaf::FlatLeaf`], [`super::nested_leaf::NestedLeaf`],
 /// [`super::dict::DictFamily`]) do not monomorphize per value decoder.
 pub(super) type ErasedValues = Box<dyn Any + Send>;
 
+#[inline(always)]
+fn downcast_values_mut<F: ValueDecoder>(
+    values: &mut dyn Any,
+) -> &mut Values<'static, F::Encoded<'static>, F::Other<'static>> {
+    values
+        .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
+        .expect("page values type matches decoder")
+}
+
 /// Object-safe wrapper around [`ValueDecoder`]. Every method runs at page or
 /// batch granularity (thousands of rows per call), so one vtable dispatch per
 /// page avoids ~150 monomorphizations of the leaf drivers with negligible
-/// runtime cost.
+/// runtime cost. Optional capabilities (buffer-pool leasing, fused dictionary
+/// predicate gather, deferred sparse dictionary resolution, and masked
+/// selection) live directly on this trait as defaulted methods.
 pub(crate) trait DynValueDecoder: Send + 'static {
     fn open_values(
         &self,
@@ -1136,9 +2075,10 @@ pub(crate) trait DynValueDecoder: Send + 'static {
     ) -> Result<usize>;
     fn nulls(&mut self, n: usize) -> Result<()>;
     fn skip(&mut self, values: &mut dyn Any, n: usize) -> Result<()>;
-    fn prepare_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
-    fn release_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
-    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn>;
+    fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn>;
+    fn finish_selected_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
+        self.finish_ir(nulls)
+    }
     fn dictionary_column(
         &mut self,
         body: &PageBuffer,
@@ -1149,43 +2089,60 @@ pub(crate) trait DynValueDecoder: Send + 'static {
         values: &'b mut dyn Any,
     ) -> Option<&'b mut HybridDecoder<'static>>;
     fn plain_mut<'b>(&self, values: &'b mut dyn Any) -> Option<(&'b [u8], &'b mut usize)>;
-    fn supports_dict_select(&self) -> bool;
-    fn eval_select_dict_page(
+    fn prepare_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
+    fn release_pool(&mut self, _pool: &mut BufPool, _base_slot: usize) {}
+    fn supports_dict_select(&self) -> bool {
+        false
+    }
+    fn select_matching_dict_page(
         &mut self,
-        values: &mut dyn Any,
-        ctl: &mut DictSelectCtl<'_, '_>,
-    ) -> Result<bool>;
-    fn select_page(
-        &mut self,
-        values: &mut dyn Any,
-        ctl: &mut SelectCtl<'_, '_>,
-    ) -> Result<MaskedStep>;
-    fn decode_masked(
-        &mut self,
-        values: &mut dyn Any,
-        mask: &ValueMask<'_>,
-        ctl: &mut DecodeCtl<'_>,
-    ) -> Result<MaskedStep>;
-    fn finish_selected_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn>;
-    fn supports_sparse_dict(&self) -> bool;
+        _values: &mut dyn Any,
+        _ctl: &mut DictSelectCtl<'_, '_>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    fn supports_sparse_dict(&self) -> bool {
+        false
+    }
     fn resolve_sparse_dict(
         &mut self,
-        pages: &mut Pages,
-        dict_header: &DictionaryHeader,
-        keys: &[u32],
-        slots: usize,
-        slots_validity: Option<&[u8]>,
-        cursor_out: Option<&mut Option<SparseDictCursor>>,
-    ) -> Result<()>;
+        _pages: &mut Pages,
+        _dict_header: &DictionaryHeader,
+        _keys: &[u32],
+        _slots: usize,
+        _slots_validity: Option<&[u8]>,
+        _cursor_out: Option<&mut Option<SparseDictCursor>>,
+    ) -> Result<()> {
+        unreachable!("resolve_sparse_dict called when supports_sparse_dict is false")
+    }
     fn gather_sparse_dict_cached(
         &mut self,
-        pages: &mut Pages,
-        dictionary: &mut Dictionary,
-        keys: &[u32],
-        slots: usize,
-        slots_validity: Option<&[u8]>,
-    ) -> Result<()>;
-    fn as_views(&mut self) -> Option<&mut bytes::Views>;
+        _pages: &mut Pages,
+        _dictionary: &mut Dictionary,
+        _keys: &[u32],
+        _slots: usize,
+        _slots_validity: Option<&[u8]>,
+    ) -> Result<()> {
+        unreachable!("gather_sparse_dict_cached called when supports_sparse_dict is false")
+    }
+    fn select_page(
+        &mut self,
+        _values: &mut dyn Any,
+        _ctl: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep> {
+        Ok(MaskedStep::Fallback)
+    }
+    fn decode_masked(
+        &mut self,
+        _values: &mut dyn Any,
+        _mask: &ValueMask<'_>,
+        _ctl: &mut DecodeCtl<'_>,
+    ) -> Result<MaskedStep> {
+        Ok(MaskedStep::Fallback)
+    }
+    fn as_views(&mut self) -> Option<&mut bytes::Views> {
+        None
+    }
 }
 
 impl<F: ValueDecoder> DynValueDecoder for F {
@@ -1209,10 +2166,7 @@ impl<F: ValueDecoder> DynValueDecoder for F {
     }
 
     fn dense(&mut self, values: &mut dyn Any, page: &PageCtl<'_>, n: usize) -> Result<usize> {
-        let values = values
-            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
-            .expect("page values type matches decoder");
-        ValueDecoder::dense(self, values, page, n)
+        ValueDecoder::dense(self, downcast_values_mut::<F>(values), page, n)
     }
 
     fn spaced(
@@ -1221,10 +2175,7 @@ impl<F: ValueDecoder> DynValueDecoder for F {
         page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
-        let values = values
-            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
-            .expect("page values type matches decoder");
-        ValueDecoder::spaced(self, values, page, slots)
+        ValueDecoder::spaced(self, downcast_values_mut::<F>(values), page, slots)
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {
@@ -1232,22 +2183,15 @@ impl<F: ValueDecoder> DynValueDecoder for F {
     }
 
     fn skip(&mut self, values: &mut dyn Any, n: usize) -> Result<()> {
-        let values = values
-            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
-            .expect("page values type matches decoder");
-        ValueDecoder::skip(self, values, n)
+        ValueDecoder::skip(self, downcast_values_mut::<F>(values), n)
     }
 
-    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
-        ValueDecoder::prepare_pool(self, pool, base_slot);
+    fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
+        ValueDecoder::finish_ir(self, nulls)
     }
 
-    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
-        ValueDecoder::release_pool(self, pool, base_slot);
-    }
-
-    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
-        ValueDecoder::finish_ir(self, len, nulls)
+    fn finish_selected_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
+        ValueDecoder::finish_selected_ir(self, nulls)
     }
 
     fn dictionary_column(
@@ -1262,62 +2206,34 @@ impl<F: ValueDecoder> DynValueDecoder for F {
         &self,
         values: &'b mut dyn Any,
     ) -> Option<&'b mut HybridDecoder<'static>> {
-        let values = values
-            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
-            .expect("page values type matches decoder");
-        F::dictionary_indices_mut(values)
+        F::dictionary_indices_mut(downcast_values_mut::<F>(values))
     }
 
     fn plain_mut<'b>(&self, values: &'b mut dyn Any) -> Option<(&'b [u8], &'b mut usize)> {
-        let values = values
-            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
-            .expect("page values type matches decoder");
-        match values {
+        match downcast_values_mut::<F>(values) {
             Values::Plain { data, pos } => Some((data, pos)),
             _ => None,
         }
+    }
+
+    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        ValueDecoder::prepare_pool(self, pool, base_slot);
+    }
+
+    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        ValueDecoder::release_pool(self, pool, base_slot);
     }
 
     fn supports_dict_select(&self) -> bool {
         ValueDecoder::supports_dict_select(self)
     }
 
-    fn eval_select_dict_page(
+    fn select_matching_dict_page(
         &mut self,
         values: &mut dyn Any,
         ctl: &mut DictSelectCtl<'_, '_>,
     ) -> Result<bool> {
-        let values = values
-            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
-            .expect("page values type matches decoder");
-        ValueDecoder::eval_select_dict_page(self, values, ctl)
-    }
-
-    fn select_page(
-        &mut self,
-        values: &mut dyn Any,
-        ctl: &mut SelectCtl<'_, '_>,
-    ) -> Result<MaskedStep> {
-        let values = values
-            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
-            .expect("page values type matches decoder");
-        ValueDecoder::select_page(self, values, ctl)
-    }
-
-    fn decode_masked(
-        &mut self,
-        values: &mut dyn Any,
-        mask: &ValueMask<'_>,
-        ctl: &mut DecodeCtl<'_>,
-    ) -> Result<MaskedStep> {
-        let values = values
-            .downcast_mut::<Values<'static, F::Encoded<'static>, F::Other<'static>>>()
-            .expect("page values type matches decoder");
-        ValueDecoder::decode_masked(self, values, mask, ctl)
-    }
-
-    fn finish_selected_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
-        ValueDecoder::finish_selected_ir(self, len, nulls)
+        ValueDecoder::select_matching_dict_page(self, downcast_values_mut::<F>(values), ctl)
     }
 
     fn supports_sparse_dict(&self) -> bool {
@@ -1362,6 +2278,23 @@ impl<F: ValueDecoder> DynValueDecoder for F {
         )
     }
 
+    fn select_page(
+        &mut self,
+        values: &mut dyn Any,
+        ctl: &mut SelectCtl<'_, '_>,
+    ) -> Result<MaskedStep> {
+        ValueDecoder::select_page(self, downcast_values_mut::<F>(values), ctl)
+    }
+
+    fn decode_masked(
+        &mut self,
+        values: &mut dyn Any,
+        mask: &ValueMask<'_>,
+        ctl: &mut DecodeCtl<'_>,
+    ) -> Result<MaskedStep> {
+        ValueDecoder::decode_masked(self, downcast_values_mut::<F>(values), mask, ctl)
+    }
+
     fn as_views(&mut self) -> Option<&mut bytes::Views> {
         ValueDecoder::as_views(self)
     }
@@ -1376,8 +2309,8 @@ pub(crate) enum MaskedStep {
     Fallback,
 }
 
-/// Control flow for emitting one selected dictionary value inside
-/// [`select_dict_indices`].
+/// Control flow for emitting one selected value inside [`select_dict_values`]
+/// and byte-array value-space scanners.
 pub(crate) enum DictEmit {
     /// Emitted the value; continue scanning.
     Continue,
@@ -1385,328 +2318,16 @@ pub(crate) enum DictEmit {
     Stop,
 }
 
-trait DictRunsSink {
-    fn reserve_out(&mut self, additional: usize) -> Result<()>;
-    fn len(&self) -> usize;
-    fn push_nulls(&mut self, n: usize);
-    fn select_dense(
-        &mut self,
-        indices: &mut HybridDecoder<'_>,
-        words: &[u64],
-        bit_offset: usize,
-        len: usize,
-        known_selected: Option<usize>,
-    ) -> Result<usize>;
-    fn scatter_mixed(
-        &mut self,
-        start: usize,
-        w: u64,
-        v_word: u64,
-        k_valid: usize,
-        sel_total: usize,
-    ) -> Result<u64>;
-}
-
-struct VecRunsSink<'a, T, F> {
-    out: &'a mut Vec<T>,
-    select_dense: F,
-}
-
-fn scatter_mixed_word<T: Copy + Default>(
-    out: &mut Vec<T>,
-    start: usize,
-    w: u64,
-    v_word: u64,
-    k_valid: usize,
-    sel_total: usize,
-) -> Result<u64> {
-    if let Err(e) = reserve(out, sel_total - k_valid) {
-        out.truncate(start);
-        return Err(e);
-    }
-    out.resize(start + sel_total, T::default());
-    let mut rem_w = w;
-    let mut out_idx = sel_total;
-    let mut vi = k_valid;
-    let mut out_valid_word = 0u64;
-    while rem_w != 0 {
-        let bit = rem_w.ilog2();
-        rem_w ^= 1u64 << bit;
-        out_idx -= 1;
-        if (v_word & (1u64 << bit)) != 0 {
-            vi -= 1;
-            out[start + out_idx] = out[start + vi];
-            out_valid_word |= 1u64 << out_idx;
-        } else {
-            out[start + out_idx] = T::default();
-        }
-    }
-    debug_assert_eq!(out_idx, 0);
-    debug_assert_eq!(vi, 0);
-    Ok(out_valid_word)
-}
-
-impl<T, F> DictRunsSink for VecRunsSink<'_, T, F>
-where
-    T: Copy + Default,
-    F: FnMut(
-        &mut HybridDecoder<'_>,
-        &[u64],
-        usize,
-        usize,
-        Option<usize>,
-        &mut Vec<T>,
-    ) -> Result<usize>,
-{
-    fn reserve_out(&mut self, additional: usize) -> Result<()> {
-        reserve(self.out, additional)
-    }
-
-    fn len(&self) -> usize {
-        self.out.len()
-    }
-
-    fn push_nulls(&mut self, n: usize) {
-        self.out.resize(self.out.len() + n, T::default());
-    }
-
-    fn select_dense(
-        &mut self,
-        indices: &mut HybridDecoder<'_>,
-        words: &[u64],
-        bit_offset: usize,
-        len: usize,
-        known_selected: Option<usize>,
-    ) -> Result<usize> {
-        (self.select_dense)(indices, words, bit_offset, len, known_selected, self.out)
-    }
-
-    fn scatter_mixed(
-        &mut self,
-        start: usize,
-        w: u64,
-        v_word: u64,
-        k_valid: usize,
-        sel_total: usize,
-    ) -> Result<u64> {
-        scatter_mixed_word(self.out, start, w, v_word, k_valid, sel_total)
-    }
-}
-
-/// [`select_dict_runs_nullable_with`] with one hardware `pext` per mixed-null
-/// word.
-///
-/// # Safety
-///
-/// BMI2 is available.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2")]
-unsafe fn select_dict_runs_nullable_bmi2(
-    ctx: &mut SelectCtl<'_, '_>,
-    indices: &mut HybridDecoder<'_>,
-    sink: &mut dyn DictRunsSink,
-) -> Result<usize> {
-    select_dict_runs_nullable_with(ctx, indices, sink, |sel, valid| {
-        std::arch::x86_64::_pext_u64(sel, valid)
-    })
-}
-
-/// Nullable loop of [`select_dict_runs`], parameterized over `compress` so
-/// BMI2 `pext` inlines directly into its `#[target_feature(enable = "bmi2")]`
-/// caller without per-word feature checks.
-#[inline(always)]
-fn select_dict_runs_nullable_with(
-    ctx: &mut SelectCtl<'_, '_>,
-    indices: &mut HybridDecoder<'_>,
-    sink: &mut dyn DictRunsSink,
-    mut compress: impl FnMut(u64, u64) -> u64,
-) -> Result<usize> {
-    let total = ctx.sel.len();
-    let Some(bounds) = ctx.sel.selected_bounds() else {
-        if total > 0 {
-            let valid = ctx.levels.count_max(total)?;
-            if valid > 0 {
-                indices.skip(valid)?;
-            }
-        }
-        return Ok(total);
-    };
-    if bounds.start > 0 {
-        let valid = ctx.levels.count_max(bounds.start)?;
-        if valid > 0 {
-            indices.skip(valid)?;
-        }
-    }
-    let active_end = bounds.end;
-    let mut pos = bounds.start;
-    while pos < active_end {
-        let mut zero_rows = 0usize;
-        while pos + zero_rows < active_end {
-            let (w, width) = ctx.sel.word_at(pos + zero_rows);
-            let take = width.min(active_end - (pos + zero_rows));
-            let bits = if take == 64 {
-                w
-            } else {
-                w & low_bits(take as u32)
-            };
-            if bits != 0 {
-                break;
-            }
-            zero_rows += take;
-        }
-        if zero_rows > 0 {
-            let valid = ctx.levels.count_max(zero_rows)?;
-            if valid > 0 {
-                indices.skip(valid)?;
-            }
-            pos += zero_rows;
-            if pos >= active_end {
-                break;
-            }
-        }
-
-        let rem = active_end - pos;
-        let all_valid = ctx.levels.skip_max_runs(rem)?;
-        if all_valid > 0 {
-            let known = (pos == bounds.start && all_valid == rem).then_some(ctx.sel.selected());
-            let emitted = sink.select_dense(
-                indices,
-                ctx.sel.words(),
-                ctx.sel.bit_offset() + pos,
-                all_valid,
-                known,
-            )?;
-            if emitted > 0 {
-                ctx.batch.valid(emitted);
-            }
-            pos += all_valid;
-            continue;
-        }
-
-        let (raw_w, raw_width) = ctx.sel.word_at(pos);
-        let width = raw_width.min(rem);
-        let full_mask = low_bits(width as u32);
-        let w = raw_w & full_mask;
-        ctx.scratch.truncate(0);
-        let nulls = ctx.levels.decode_validity(width, ctx.scratch)?;
-        let v_word = if nulls == 0 {
-            full_mask
-        } else if nulls == width {
-            0
-        } else {
-            read_u64_le(ctx.scratch.as_slice(), 0) & full_mask
-        };
-        let valid = v_word.count_ones() as usize;
-        let sel_valid = w & v_word;
-        let sel_total = w.count_ones() as usize;
-        if sel_valid == 0 {
-            if valid > 0 {
-                indices.skip(valid)?;
-            }
-            sink.push_nulls(sel_total);
-            ctx.batch.null(sel_total);
-            pos += width;
-            continue;
-        }
-        if v_word == full_mask {
-            let emitted = sink.select_dense(indices, &[w], 0, width, Some(sel_total))?;
-            debug_assert_eq!(emitted, sel_total);
-            ctx.batch.valid(emitted);
-            pos += width;
-            continue;
-        }
-
-        let dense_mask = compress(w, v_word);
-        let start = sink.len();
-        let k_valid = sink.select_dense(
-            indices,
-            &[dense_mask],
-            0,
-            valid,
-            Some(sel_valid.count_ones() as usize),
-        )?;
-        debug_assert_eq!(k_valid, sel_valid.count_ones() as usize);
-        if k_valid == sel_total {
-            ctx.batch.valid(sel_total);
-        } else {
-            let out_valid_word = sink.scatter_mixed(start, w, v_word, k_valid, sel_total)?;
-            ctx.batch.append_word(out_valid_word, sel_total);
-        }
-        pos += width;
-    }
-    let tail = total - active_end;
-    if tail > 0 {
-        let valid = ctx.levels.count_max(tail)?;
-        if valid > 0 {
-            indices.skip(valid)?;
-        }
-    }
-    Ok(total)
-}
-
-#[inline(never)]
-fn select_dict_runs_erased(
-    ctx: &mut SelectCtl<'_, '_>,
-    indices: &mut HybridDecoder<'_>,
-    sink: &mut dyn DictRunsSink,
-) -> Result<usize> {
-    let total = ctx.sel.len();
-    let total_selected = ctx.sel.selected();
-    sink.reserve_out(total_selected)?;
-
-    if !ctx.nullable {
-        let Some(bounds) = ctx.sel.selected_bounds() else {
-            if total > 0 {
-                indices.skip(total)?;
-            }
-            return Ok(total);
-        };
-        if bounds.start > 0 {
-            indices.skip(bounds.start)?;
-        }
-        let emitted = sink.select_dense(
-            indices,
-            ctx.sel.words(),
-            ctx.sel.bit_offset() + bounds.start,
-            bounds.len(),
-            Some(total_selected),
-        )?;
-        if emitted > 0 {
-            ctx.batch.valid(emitted);
-        }
-        let tail = total - bounds.end;
-        if tail > 0 {
-            indices.skip(tail)?;
-        }
-        return Ok(total);
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    if par1_kernel::cpu::has_fast_bmi2() {
-        // SAFETY: `has_fast_bmi2()` verified BMI2 support once for this call.
-        return unsafe { select_dict_runs_nullable_bmi2(ctx, indices, sink) };
-    }
-    select_dict_runs_nullable_with(ctx, indices, sink, pext_u64_portable)
-}
-
-/// Run-native dictionary selection driver for decoders that gather fixed-width
+/// Value-space dictionary selection helper for decoders that gather fixed-width
 /// or view values directly through a `par1_kernel` dense selector
 /// (`select_dict_dense_counted` / `select_dict_views_dense_counted`) without
-/// stopping mid-window.
-///
-/// - Uses cached `ctx.sel.selected_bounds()` to skip leading and trailing
-///   unselected ranges via `HybridDecoder::skip` without scanning mask words.
-/// - Non-nullable columns and all-valid definition-level RLE spans are passed
-///   whole to `select_dense` with precomputed selection counts, avoiding
-///   redundant `WordMask::count_range` passes.
-/// - Mixed-null words compress selected valid rows into dense-index masks and
-///   scatter gathered values backward in-place with `T::default()` at null
-///   slots.
-pub(crate) fn select_dict_runs<T: Copy + Default>(
-    ctx: &mut SelectCtl<'_, '_>,
+/// stopping early. Skips leading and trailing unselected value spans using
+/// cached [`MaskSlice::selected_bounds`].
+pub(super) fn select_dict_dense_runs<T: Copy + Default>(
+    vals: &MaskSlice<'_>,
     indices: &mut HybridDecoder<'_>,
     out: &mut Vec<T>,
-    select_dense: impl FnMut(
+    mut select_dense: impl FnMut(
         &mut HybridDecoder<'_>,
         &[u64],
         usize,
@@ -1715,383 +2336,133 @@ pub(crate) fn select_dict_runs<T: Copy + Default>(
         &mut Vec<T>,
     ) -> Result<usize>,
 ) -> Result<usize> {
-    let mut sink = VecRunsSink { out, select_dense };
-    select_dict_runs_erased(ctx, indices, &mut sink)
-}
-
-trait DictAllSink {
-    fn emit_valid(&mut self, keys: &[u32]) -> Result<()>;
-    fn emit_nulls(&mut self, count: usize) -> Result<()>;
-    fn emit_one(&mut self, key: Option<u32>) -> Result<()>;
-}
-
-struct FnAllSink<F>(F);
-
-impl<F: FnMut(Option<u32>) -> Result<()>> DictAllSink for FnAllSink<F> {
-    fn emit_valid(&mut self, keys: &[u32]) -> Result<()> {
-        for &k in keys {
-            (self.0)(Some(k))?;
+    let total = vals.len();
+    let selected = vals.selected();
+    let Some(bounds) = vals.selected_bounds() else {
+        if total > 0 {
+            indices.skip(total)?;
         }
-        Ok(())
+        return Ok(0);
+    };
+    if bounds.start > 0 {
+        indices.skip(bounds.start)?;
     }
-
-    fn emit_nulls(&mut self, count: usize) -> Result<()> {
-        for _ in 0..count {
-            (self.0)(None)?;
-        }
-        Ok(())
+    let emitted = select_dense(
+        indices,
+        vals.words(),
+        vals.bit_offset() + bounds.start,
+        bounds.len(),
+        Some(selected),
+        out,
+    )?;
+    debug_assert_eq!(emitted, selected);
+    let tail = total - bounds.end;
+    if tail > 0 {
+        indices.skip(tail)?;
     }
-
-    fn emit_one(&mut self, key: Option<u32>) -> Result<()> {
-        (self.0)(key)
-    }
+    Ok(emitted)
 }
 
-#[inline(never)]
-fn select_dict_indices_all_erased(
-    ctx: &mut SelectCtl<'_, '_>,
+/// Value-space 64-bit word-mask dictionary index selection helper.
+///
+/// Coalesces consecutive all-zero words into a single [`HybridDecoder::skip`].
+/// When `CAN_STOP` is `false`, batches up to 16 consecutive non-zero words
+/// (1024 values) per [`HybridDecoder::decode_checked`] without cloning
+/// `indices`. When `CAN_STOP` is `true`, processes one non-zero word at a time
+/// and rewinds `indices` immediately before the stopped entry on
+/// [`DictEmit::Stop`], returning the number of accepted selected values.
+pub(super) fn select_dict_values<const CAN_STOP: bool>(
+    vals: &MaskSlice<'_>,
     indices: &mut HybridDecoder<'_>,
     dict_len: usize,
-    sink: &mut dyn DictAllSink,
+    scratch_keys: &mut Vec<u32>,
+    mut emit: impl FnMut(u32) -> Result<DictEmit>,
 ) -> Result<usize> {
     const CHUNK_WORDS: usize = 16;
 
-    let total = ctx.sel.len();
+    let total = vals.len();
     let mut pos = 0usize;
-    let mut packed = [0u32; 64];
+    let mut taken = 0usize;
     while pos < total {
-        let mut zero_rows = 0usize;
-        while pos + zero_rows < total {
-            let (w, width) = ctx.sel.word_at(pos + zero_rows);
-            if w != 0 {
-                break;
-            }
-            zero_rows += width;
-        }
-        if zero_rows > 0 {
-            let valid = if ctx.nullable {
-                ctx.levels.count_max(zero_rows)?
-            } else {
-                zero_rows
-            };
-            if valid > 0 {
-                indices.skip(valid)?;
-            }
-            pos += zero_rows;
+        let zero_vals = scan_zero_mask_words(vals, pos, total);
+        if zero_vals > 0 {
+            indices.skip(zero_vals)?;
+            pos += zero_vals;
             if pos >= total {
                 break;
             }
         }
 
-        let mut words = [(0u64, 0usize); CHUNK_WORDS];
-        let mut n_words = 0usize;
-        let mut chunk_rows = 0usize;
-        while n_words < CHUNK_WORDS && pos + chunk_rows < total {
-            let (w, width) = ctx.sel.word_at(pos + chunk_rows);
-            if w == 0 {
-                break;
-            }
-            words[n_words] = (w, width);
-            n_words += 1;
-            chunk_rows += width;
-        }
-        debug_assert!(n_words > 0 && chunk_rows > 0);
-
-        let all_valid_rows = if ctx.nullable {
-            ctx.levels.skip_max_runs(chunk_rows)?
-        } else {
-            chunk_rows
-        };
-
-        if all_valid_rows > 0 {
-            ctx.scratch_keys.clear();
-            indices.decode_checked(all_valid_rows, dict_len as u32, ctx.scratch_keys)?;
-            let mut base = 0usize;
-            let mut rem_rows = all_valid_rows;
-            let mut emitted = 0usize;
-            for &(w, width) in &words[..n_words] {
-                if rem_rows == 0 {
+        if !CAN_STOP {
+            let mut words = [(0u64, 0usize); CHUNK_WORDS];
+            let mut n_words = 0usize;
+            let mut chunk_vals = 0usize;
+            while n_words < CHUNK_WORDS && pos + chunk_vals < total {
+                let (raw, width) = vals.word_at(pos + chunk_vals);
+                let w = raw & low_bits(width as u32);
+                if w == 0 {
                     break;
                 }
-                let take = width.min(rem_rows);
-                let full_mask = low_bits(take as u32);
-                let mut bits = w & full_mask;
-                if bits == full_mask {
-                    sink.emit_valid(&ctx.scratch_keys[base..base + take])?;
-                    emitted += take;
+                words[n_words] = (w, width);
+                n_words += 1;
+                chunk_vals += width;
+            }
+            debug_assert!(n_words > 0 && chunk_vals > 0);
+            scratch_keys.clear();
+            indices.decode_checked(chunk_vals, dict_len as u32, scratch_keys)?;
+            let mut base = 0usize;
+            for &(w, width) in &words[..n_words] {
+                let mut bits = w;
+                if bits == low_bits(width as u32) {
+                    for &k in &scratch_keys[base..base + width] {
+                        let _ = emit(k)?;
+                    }
+                    taken += width;
                 } else {
-                    let mut n = 0usize;
                     while bits != 0 {
                         let i = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
-                        packed[n] = ctx.scratch_keys[base + i];
-                        n += 1;
-                    }
-                    if n > 0 {
-                        sink.emit_valid(&packed[..n])?;
-                        emitted += n;
+                        let _ = emit(scratch_keys[base + i])?;
+                        taken += 1;
                     }
                 }
-                base += take;
-                rem_rows -= take;
+                base += width;
             }
-            if emitted > 0 {
-                ctx.batch.valid(emitted);
-            }
-            pos += all_valid_rows;
+            pos += chunk_vals;
             continue;
         }
 
-        // Nullable column with bit-packed levels or nulls starting at `pos`:
-        // handle one 64-row word.
-        let (w, width) = words[0];
-        ctx.scratch.truncate(0);
-        let nulls = ctx.levels.decode_validity(width, ctx.scratch)?;
-        let full_mask = low_bits(width as u32);
-        let v_word = if nulls == 0 {
-            full_mask
-        } else if nulls == width {
-            0
-        } else {
-            read_u64_le(ctx.scratch.as_slice(), 0) & full_mask
-        };
-        let valid = v_word.count_ones() as usize;
-        let sel_valid = w & v_word;
-        if sel_valid == 0 {
-            if valid > 0 {
-                indices.skip(valid)?;
-            }
-            let sel_count = w.count_ones() as usize;
-            sink.emit_nulls(sel_count)?;
-            ctx.batch.null(sel_count);
-            pos += width;
-            continue;
-        }
-
-        ctx.scratch_keys.clear();
-        indices.decode_checked(valid, dict_len as u32, ctx.scratch_keys)?;
-
-        if v_word == full_mask {
-            if w == full_mask {
-                sink.emit_valid(&ctx.scratch_keys[..width])?;
-                ctx.batch.valid(width);
-            } else {
-                let mut bits = w;
-                let mut n = 0usize;
-                while bits != 0 {
-                    let i = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    packed[n] = ctx.scratch_keys[i];
-                    n += 1;
-                }
-                sink.emit_valid(&packed[..n])?;
-                ctx.batch.valid(n);
-            }
-        } else {
-            let mut val_idx = 0usize;
-            for row_in_word in 0..width {
-                let bit = 1u64 << row_in_word;
-                let is_valid = (v_word & bit) != 0;
-                if (w & bit) != 0 {
-                    if is_valid {
-                        sink.emit_one(Some(ctx.scratch_keys[val_idx]))?;
-                    } else {
-                        sink.emit_one(None)?;
-                    }
-                    ctx.batch.push_valid(is_valid);
-                }
-                if is_valid {
-                    val_idx += 1;
-                }
-            }
-        }
-        pos += width;
-    }
-    Ok(total)
-}
-
-/// Shared 64-bit word-mask dictionary selection driver for decoders that never
-/// stop mid-window (`Fixed`, `Flba`, `Views`, `Dict`):
-/// - Coalesces consecutive all-zero 64-bit mask words into one
-///   [`HybridDecoder::skip`].
-/// - Batches up to 16 consecutive non-zero mask words (1024 rows) when levels
-///   are non-nullable or in an all-valid RLE run via
-///   [`LevelDecoder::skip_max_runs`], unpacking keys once per chunk, iterating
-///   only set bits via `trailing_zeros` (or sequentially for dense words), and
-///   marking validity once per chunk.
-/// - Never clones `ctx.levels` or `indices`.
-pub(crate) fn select_dict_indices_all(
-    ctx: &mut SelectCtl<'_, '_>,
-    indices: &mut HybridDecoder<'_>,
-    dict_len: usize,
-    emit: impl FnMut(Option<u32>) -> Result<()>,
-) -> Result<usize> {
-    let mut sink = FnAllSink(emit);
-    select_dict_indices_all_erased(ctx, indices, dict_len, &mut sink)
-}
-
-#[inline(never)]
-fn select_dict_indices_erased(
-    ctx: &mut SelectCtl<'_, '_>,
-    indices: &mut HybridDecoder<'_>,
-    dict_len: usize,
-    emit: &mut dyn FnMut(Option<u32>) -> Result<DictEmit>,
-) -> Result<usize> {
-    let total = ctx.sel.len();
-    let mut pos = 0usize;
-    while pos < total {
-        let mut zero_rows = 0usize;
-        while pos + zero_rows < total {
-            let (w, width) = ctx.sel.word_at(pos + zero_rows);
-            if w != 0 {
-                break;
-            }
-            zero_rows += width;
-        }
-        if zero_rows > 0 {
-            let valid = if ctx.nullable {
-                ctx.levels.count_max(zero_rows)?
-            } else {
-                zero_rows
-            };
-            if valid > 0 {
-                indices.skip(valid)?;
-            }
-            pos += zero_rows;
-            if pos >= total {
-                break;
-            }
-        }
-
-        let (w, width) = ctx.sel.word_at(pos);
+        let (raw, width) = vals.word_at(pos);
+        let w = raw & low_bits(width as u32);
         debug_assert!(w != 0 && width > 0);
-        let full_mask = low_bits(width as u32);
-        let saved_levels = ctx.nullable.then(|| ctx.levels.clone());
-        let v_word = if ctx.nullable {
-            ctx.scratch.truncate(0);
-            let nulls = ctx.levels.decode_validity(width, ctx.scratch)?;
-            if nulls == 0 {
-                full_mask
-            } else if nulls == width {
-                0
-            } else {
-                read_u64_le(ctx.scratch.as_slice(), 0) & full_mask
-            }
-        } else {
-            full_mask
-        };
-        let valid = v_word.count_ones() as usize;
-        let sel_valid = w & v_word;
-        if sel_valid == 0 {
-            if valid > 0 {
-                indices.skip(valid)?;
-            }
-            let sel_count = w.count_ones() as usize;
-            for _ in 0..sel_count {
-                let _ = emit(None)?;
-            }
-            ctx.batch.null(sel_count);
-            pos += width;
-            continue;
-        }
-
         let saved_indices = indices.clone();
-        ctx.scratch_keys.clear();
-        indices.decode_checked(valid, dict_len as u32, ctx.scratch_keys)?;
-
-        if v_word == full_mask {
-            let mut bits = w;
-            let mut emitted = 0usize;
-            while bits != 0 {
-                let row_in_word = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                match emit(Some(ctx.scratch_keys[row_in_word]))? {
-                    DictEmit::Continue => {
-                        emitted += 1;
-                    }
-                    DictEmit::Stop => {
-                        if emitted > 0 {
-                            ctx.batch.valid(emitted);
-                        }
-                        if let Some(mut sl) = saved_levels {
-                            if row_in_word > 0 {
-                                sl.skip(row_in_word)?;
-                            }
-                            *ctx.levels = sl;
-                        }
-                        let mut si = saved_indices;
-                        if row_in_word > 0 {
-                            si.skip(row_in_word)?;
-                        }
-                        *indices = si;
-                        return Ok(pos + row_in_word);
-                    }
+        scratch_keys.clear();
+        indices.decode_checked(width, dict_len as u32, scratch_keys)?;
+        let mut bits = w;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if matches!(emit(scratch_keys[i])?, DictEmit::Stop) {
+                let mut rewound = saved_indices;
+                if i > 0 {
+                    rewound.skip(i)?;
                 }
+                *indices = rewound;
+                return Ok(taken);
             }
-            ctx.batch.valid(emitted);
-        } else {
-            let mut val_idx = 0usize;
-            let mut row_in_word = 0usize;
-            while row_in_word < width {
-                let bit = 1u64 << row_in_word;
-                let is_valid = (v_word & bit) != 0;
-                if (w & bit) != 0 {
-                    let key = if is_valid {
-                        Some(ctx.scratch_keys[val_idx])
-                    } else {
-                        None
-                    };
-                    match emit(key)? {
-                        DictEmit::Continue => {
-                            ctx.batch.push_valid(is_valid);
-                        }
-                        DictEmit::Stop => {
-                            if let Some(mut sl) = saved_levels {
-                                if row_in_word > 0 {
-                                    sl.skip(row_in_word)?;
-                                }
-                                *ctx.levels = sl;
-                            }
-                            let mut si = saved_indices;
-                            if val_idx > 0 {
-                                si.skip(val_idx)?;
-                            }
-                            *indices = si;
-                            return Ok(pos + row_in_word);
-                        }
-                    }
-                }
-                if is_valid {
-                    val_idx += 1;
-                }
-                row_in_word += 1;
-            }
+            taken += 1;
         }
         pos += width;
     }
-    Ok(total)
-}
-
-/// Shared 64-bit word-mask dictionary selection driver:
-/// - Coalesces consecutive all-zero 64-bit mask words into one
-///   [`HybridDecoder::skip`].
-/// - For non-zero mask words, decodes validity, skips keys when all selected
-///   rows in the word are null, otherwise unpacks at most 64 keys and invokes
-///   `emit` only for selected rows.
-/// - Rewinds `ctx.levels` and `indices` to the exact row if `emit` returns
-///   [`DictEmit::Stop`].
-pub(crate) fn select_dict_indices(
-    ctx: &mut SelectCtl<'_, '_>,
-    indices: &mut HybridDecoder<'_>,
-    dict_len: usize,
-    mut emit: impl FnMut(Option<u32>) -> Result<DictEmit>,
-) -> Result<usize> {
-    select_dict_indices_erased(ctx, indices, dict_len, &mut emit)
+    Ok(taken)
 }
 
 /// The value decoder of a leaf read as `Null`: its levels count, its values
 /// are never decoded.
-pub(crate) struct NullValues;
+#[derive(Default)]
+pub(crate) struct NullValues {
+    len: usize,
+}
 
 impl ValueDecoder for NullValues {
     type Dict = ();
@@ -2121,6 +2492,7 @@ impl ValueDecoder for NullValues {
         _page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
+        self.len += n;
         Ok(n)
     }
 
@@ -2130,10 +2502,12 @@ impl ValueDecoder for NullValues {
         _page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
+        self.len += slots.len;
         Ok(slots.len)
     }
 
-    fn nulls(&mut self, _n: usize) -> Result<()> {
+    fn nulls(&mut self, n: usize) -> Result<()> {
+        self.len += n;
         Ok(())
     }
 
@@ -2141,7 +2515,9 @@ impl ValueDecoder for NullValues {
         Ok(())
     }
 
-    fn finish_ir(&mut self, len: usize, _nulls: Option<Validity>) -> Result<IrColumn> {
+    fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
+        let len = std::mem::take(&mut self.len);
+        check_nulls_len(len, nulls.as_ref())?;
         Ok(IrColumn::from_null(len))
     }
 }
@@ -2170,11 +2546,7 @@ mod tests {
 
     #[test]
     fn compress_selected_to_dense_matches_bit_by_bit() {
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "bmi2")]
-        unsafe fn compress_bmi2(sel: u64, valid: u64) -> u64 {
-            std::arch::x86_64::_pext_u64(sel, valid)
-        }
+        use par1_kernel::bitops::{pext_u64, pext_u64_portable};
 
         let cases = [
             (0u64, 0u64),
@@ -2201,15 +2573,11 @@ mod tests {
                 expected,
                 "portable sel={sel:#x} valid={valid:#x}"
             );
-            #[cfg(target_arch = "x86_64")]
-            if par1_kernel::cpu::has_fast_bmi2() {
-                // SAFETY: `has_fast_bmi2()` verified BMI2 support.
-                assert_eq!(
-                    unsafe { compress_bmi2(sel, valid) },
-                    expected,
-                    "bmi2 sel={sel:#x} valid={valid:#x}"
-                );
-            }
+            assert_eq!(
+                pext_u64(sel, valid),
+                expected,
+                "dispatched sel={sel:#x} valid={valid:#x}"
+            );
         }
     }
 }

@@ -573,23 +573,7 @@ impl DecimalTarget for i32 {
     }
 }
 
-impl DecimalTarget for Option<i32> {
-    const MAX_PRECISION: u8 = 9;
-
-    fn decimal_type(precision: u8, scale: i8) -> IrType {
-        IrType::Decimal32(precision, scale)
-    }
-}
-
 impl DecimalTarget for i64 {
-    const MAX_PRECISION: u8 = 18;
-
-    fn decimal_type(precision: u8, scale: i8) -> IrType {
-        IrType::Decimal64(precision, scale)
-    }
-}
-
-impl DecimalTarget for Option<i64> {
     const MAX_PRECISION: u8 = 18;
 
     fn decimal_type(precision: u8, scale: i8) -> IrType {
@@ -605,11 +589,11 @@ impl DecimalTarget for i128 {
     }
 }
 
-impl DecimalTarget for Option<i128> {
-    const MAX_PRECISION: u8 = 38;
+impl<T: DecimalTarget> DecimalTarget for Option<T> {
+    const MAX_PRECISION: u8 = T::MAX_PRECISION;
 
     fn decimal_type(precision: u8, scale: i8) -> IrType {
-        IrType::Decimal128(precision, scale)
+        T::decimal_type(precision, scale)
     }
 }
 

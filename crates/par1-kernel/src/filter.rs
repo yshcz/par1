@@ -135,7 +135,7 @@ pub fn match_float_scalar<T: PartialOrd + Copy>(v: T, pred: PrimPred<'_, T>) -> 
 
 /// Portable word-packing fallback over any matcher closure.
 #[inline]
-fn eval_words_scalar<T: Copy>(values: &[T], out: &mut [u64], mut matches: impl FnMut(T) -> bool) {
+fn match_words_scalar<T: Copy>(values: &[T], out: &mut [u64], mut matches: impl FnMut(T) -> bool) {
     let n_words = values.len().div_ceil(64);
     assert!(out.len() >= n_words);
     for (dst, chunk) in out[..n_words].iter_mut().zip(values.chunks(64)) {
@@ -562,8 +562,8 @@ mod x86 {
     };
 
     use super::{
-        NormFloat, NormIntU, PrimPred, SMALL_IN_MAX, cast_slice_bits, eval_words_scalar,
-        fill_const_words, norm_f32, norm_f64, tail_float, tail_u8, tail_u16, tail_u32, tail_u64,
+        NormFloat, NormIntU, PrimPred, SMALL_IN_MAX, cast_slice_bits, fill_const_words,
+        match_words_scalar, norm_f32, norm_f64, tail_float, tail_u8, tail_u16, tail_u32, tail_u64,
     };
 
     #[inline(always)]
@@ -765,8 +765,8 @@ mod x86 {
         (
             signed: $st:ty, unsigned: $ut:ty, tail_fn: $tail_fn:ident,
             sse2_fn: $sse2_fn:ident, avx2_fn: $avx2_fn:ident, dispatch_fn: $dispatch_fn:ident,
-            eval_s: $eval_s:ident, norm_s: $norm_s:ident,
-            eval_u: $eval_u:ident, norm_u: $norm_u:ident,
+            match_s: $match_s:ident, norm_s: $norm_s:ident,
+            match_u: $match_u:ident, norm_u: $norm_u:ident,
             sse2_block: $sse2_blk:ident, avx2_block: $avx2_blk:ident,
             sse2_set1: $sse2_set1:ident, avx2_set1: $avx2_set1:ident,
             sse2_sub: $sse2_sub:ident, avx2_sub: $avx2_sub:ident,
@@ -817,24 +817,24 @@ mod x86 {
                     }
                 }
             }
-            pub(super) fn $eval_s(values: &[$st], pred: PrimPred<'_, $st>, out: &mut [u64]) {
+            pub(super) fn $match_s(values: &[$st], pred: PrimPred<'_, $st>, out: &mut [u64]) {
                 let norm = super::$norm_s(pred);
                 if let NormIntU::LargeIn { inv } = norm {
                     let (PrimPred::In(set) | PrimPred::NotIn(set)) = pred else {
                         unreachable!()
                     };
-                    eval_words_scalar(values, out, |v| set.binary_search(&v).is_ok() ^ inv);
+                    match_words_scalar(values, out, |v| set.binary_search(&v).is_ok() ^ inv);
                     return;
                 }
                 $dispatch_fn(cast_slice_bits::<$st, $ut>(values), norm, out);
             }
-            pub(super) fn $eval_u(values: &[$ut], pred: PrimPred<'_, $ut>, out: &mut [u64]) {
+            pub(super) fn $match_u(values: &[$ut], pred: PrimPred<'_, $ut>, out: &mut [u64]) {
                 let norm = super::$norm_u(pred);
                 if let NormIntU::LargeIn { inv } = norm {
                     let (PrimPred::In(set) | PrimPred::NotIn(set)) = pred else {
                         unreachable!()
                     };
-                    eval_words_scalar(values, out, |v| set.binary_search(&v).is_ok() ^ inv);
+                    match_words_scalar(values, out, |v| set.binary_search(&v).is_ok() ^ inv);
                     return;
                 }
                 $dispatch_fn(values, norm, out);
@@ -845,8 +845,8 @@ mod x86 {
     define_x86_int_width!(
         signed: i8, unsigned: u8, tail_fn: tail_u8,
         sse2_fn: sse2_u8, avx2_fn: avx2_u8, dispatch_fn: dispatch_u8,
-        eval_s: eval_i8, norm_s: norm_i8,
-        eval_u: eval_u8, norm_u: norm_u8,
+        match_s: match_i8, norm_s: norm_i8,
+        match_u: match_u8, norm_u: norm_u8,
         sse2_block: sse2_8, avx2_block: avx2_8,
         sse2_set1: _mm_set1_epi8, avx2_set1: _mm256_set1_epi8,
         sse2_sub: _mm_sub_epi8, avx2_sub: _mm256_sub_epi8,
@@ -856,8 +856,8 @@ mod x86 {
     define_x86_int_width!(
         signed: i16, unsigned: u16, tail_fn: tail_u16,
         sse2_fn: sse2_u16, avx2_fn: avx2_u16, dispatch_fn: dispatch_u16,
-        eval_s: eval_i16, norm_s: norm_i16,
-        eval_u: eval_u16, norm_u: norm_u16,
+        match_s: match_i16, norm_s: norm_i16,
+        match_u: match_u16, norm_u: norm_u16,
         sse2_block: sse2_16, avx2_block: avx2_16,
         sse2_set1: _mm_set1_epi16, avx2_set1: _mm256_set1_epi16,
         sse2_sub: _mm_sub_epi16, avx2_sub: _mm256_sub_epi16,
@@ -867,8 +867,8 @@ mod x86 {
     define_x86_int_width!(
         signed: i32, unsigned: u32, tail_fn: tail_u32,
         sse2_fn: sse2_u32, avx2_fn: avx2_u32, dispatch_fn: dispatch_u32,
-        eval_s: eval_i32, norm_s: norm_i32,
-        eval_u: eval_u32, norm_u: norm_u32,
+        match_s: match_i32, norm_s: norm_i32,
+        match_u: match_u32, norm_u: norm_u32,
         sse2_block: sse2_32, avx2_block: avx2_32,
         sse2_set1: _mm_set1_epi32, avx2_set1: _mm256_set1_epi32,
         sse2_sub: _mm_sub_epi32, avx2_sub: _mm256_sub_epi32,
@@ -878,8 +878,8 @@ mod x86 {
     define_x86_int_width!(
         signed: i64, unsigned: u64, tail_fn: tail_u64,
         sse2_fn: sse2_u64, avx2_fn: avx2_u64, dispatch_fn: dispatch_u64,
-        eval_s: eval_i64, norm_s: norm_i64,
-        eval_u: eval_u64, norm_u: norm_u64,
+        match_s: match_i64, norm_s: norm_i64,
+        match_u: match_u64, norm_u: norm_u64,
         sse2_block: sse2_64, avx2_block: avx2_64,
         sse2_set1: _mm_set1_epi64x, avx2_set1: _mm256_set1_epi64x,
         sse2_sub: _mm_sub_epi64, avx2_sub: _mm256_sub_epi64,
@@ -951,7 +951,7 @@ mod x86 {
                 // SAFETY: target feature verified by caller/attribute; every
                 // `blk` from `as_chunks::<64>()` holds 64 float lanes.
                 unsafe {
-                    macro_rules! eval_blk {
+                    macro_rules! match_blk {
                         ($blk:expr, $x:ident => $op:expr) => {{
                             let ptr = $blk.as_ptr();
                             let mut word = 0u64;
@@ -967,14 +967,14 @@ mod x86 {
                             let c = $set1(val);
                             let mask = inv_mask(inv);
                             for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
-                                *dst = eval_blk!(blk, x => x86_fcmp!($kind, eq, x, c)) ^ mask;
+                                *dst = match_blk!(blk, x => x86_fcmp!($kind, eq, x, c)) ^ mask;
                             }
                         }
                         NormFloat::BetweenInc { lo, hi } => {
                             let vlo = $set1(lo);
                             let vhi = $set1(hi);
                             for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
-                                *dst = eval_blk!(
+                                *dst = match_blk!(
                                     blk,
                                     x => $and(
                                         x86_fcmp!($kind, ge, x, vlo),
@@ -991,7 +991,7 @@ mod x86 {
                                 cs[i] = $set1(set[i]);
                             }
                             for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
-                                let w = eval_blk!(blk, x => {
+                                let w = match_blk!(blk, x => {
                                     let mut eq = x86_fcmp!($kind, eq, x, cs[0]);
                                     for c in &cs[1..k] {
                                         eq = $or(eq, x86_fcmp!($kind, eq, x, *c));
@@ -1013,7 +1013,7 @@ mod x86 {
 
     macro_rules! define_x86_float {
         (
-            eval: $eval_fn:ident, norm: $norm_fn:ident, t: $t:ty,
+            match_fn: $match_fn:ident, norm: $norm_fn:ident, t: $t:ty,
             sse2_fn: $sse2_fn:ident, sse2_kind: $sse2_kind:ident,
             sse2_iters: $sse2_iters:literal, sse2_lanes: $sse2_lanes:literal,
             sse2_load: $sse2_load:ident, sse2_set1: $sse2_set1:ident,
@@ -1023,13 +1023,13 @@ mod x86 {
             avx2_load: $avx2_load:ident, avx2_set1: $avx2_set1:ident,
             avx2_movemask: $avx2_mm:ident, avx2_and: $avx2_and:ident, avx2_or: $avx2_or:ident
         ) => {
-            pub(super) fn $eval_fn(values: &[$t], pred: PrimPred<'_, $t>, out: &mut [u64]) {
+            pub(super) fn $match_fn(values: &[$t], pred: PrimPred<'_, $t>, out: &mut [u64]) {
                 let norm = $norm_fn(pred);
                 match norm {
                     NormFloat::AlwaysFalse => fill_const_words(values.len(), false, out),
                     NormFloat::AlwaysTrue => fill_const_words(values.len(), true, out),
                     NormFloat::LargeIn { set, inv } => {
-                        eval_words_scalar(values, out, |v| set.contains(&v) ^ inv);
+                        match_words_scalar(values, out, |v| set.contains(&v) ^ inv);
                     }
                     _ => {
                         if values.len() >= 64 && std::is_x86_feature_detected!("avx2") {
@@ -1075,7 +1075,7 @@ mod x86 {
     }
 
     define_x86_float!(
-        eval: eval_f32, norm: norm_f32, t: f32,
+        match_fn: match_f32, norm: norm_f32, t: f32,
         sse2_fn: sse2_f32, sse2_kind: sse2_f32,
         sse2_iters: 16, sse2_lanes: 4,
         sse2_load: _mm_loadu_ps, sse2_set1: _mm_set1_ps,
@@ -1086,7 +1086,7 @@ mod x86 {
         avx2_movemask: _mm256_movemask_ps, avx2_and: _mm256_and_ps, avx2_or: _mm256_or_ps
     );
     define_x86_float!(
-        eval: eval_f64, norm: norm_f64, t: f64,
+        match_fn: match_f64, norm: norm_f64, t: f64,
         sse2_fn: sse2_f64, sse2_kind: sse2_f64,
         sse2_iters: 32, sse2_lanes: 2,
         sse2_load: _mm_loadu_pd, sse2_set1: _mm_set1_pd,
@@ -1115,7 +1115,7 @@ mod neon {
 
     use super::{
         NormFloat, NormIntU, PrimPred, SMALL_IN_MAX, cast_slice_bits, drive_full_blocks64,
-        eval_words_scalar, fill_const_words, norm_f32, norm_f64, tail_float, tail_u8, tail_u16,
+        fill_const_words, match_words_scalar, norm_f32, norm_f64, tail_float, tail_u8, tail_u16,
         tail_u32, tail_u64,
     };
 
@@ -1251,8 +1251,8 @@ mod neon {
     macro_rules! impl_neon_int_width {
         (
             $width:ident, $core:ident, $tail:ident,
-            $st:ty, $eval_s:ident, $norm_s:ident,
-            $ut:ty, $eval_u:ident, $norm_u:ident,
+            $st:ty, $match_s:ident, $norm_s:ident,
+            $ut:ty, $match_u:ident, $norm_u:ident,
             $ld:ident, $dup:ident, $sub:ident, $eq:ident, $le:ident, $or:ident
         ) => {
             #[inline(never)]
@@ -1313,24 +1313,24 @@ mod neon {
                     out[blocks.len()] = $tail(tail, norm);
                 }
             }
-            pub(super) fn $eval_s(values: &[$st], pred: PrimPred<'_, $st>, out: &mut [u64]) {
+            pub(super) fn $match_s(values: &[$st], pred: PrimPred<'_, $st>, out: &mut [u64]) {
                 let norm = super::$norm_s(pred);
                 if let NormIntU::LargeIn { inv } = norm {
                     let (PrimPred::In(set) | PrimPred::NotIn(set)) = pred else {
                         unreachable!()
                     };
-                    eval_words_scalar(values, out, |v| set.binary_search(&v).is_ok() ^ inv);
+                    match_words_scalar(values, out, |v| set.binary_search(&v).is_ok() ^ inv);
                     return;
                 }
                 $core(cast_slice_bits::<$st, $ut>(values), norm, out);
             }
-            pub(super) fn $eval_u(values: &[$ut], pred: PrimPred<'_, $ut>, out: &mut [u64]) {
+            pub(super) fn $match_u(values: &[$ut], pred: PrimPred<'_, $ut>, out: &mut [u64]) {
                 let norm = super::$norm_u(pred);
                 if let NormIntU::LargeIn { inv } = norm {
                     let (PrimPred::In(set) | PrimPred::NotIn(set)) = pred else {
                         unreachable!()
                     };
-                    eval_words_scalar(values, out, |v| set.binary_search(&v).is_ok() ^ inv);
+                    match_words_scalar(values, out, |v| set.binary_search(&v).is_ok() ^ inv);
                     return;
                 }
                 $core(values, norm, out);
@@ -1339,7 +1339,7 @@ mod neon {
     }
 
     impl_neon_int_width!(
-        w8, core_u8, tail_u8, i8, eval_i8, norm_i8, u8, eval_u8, norm_u8, vld1q_u8, vdupq_n_u8,
+        w8, core_u8, tail_u8, i8, match_i8, norm_i8, u8, match_u8, norm_u8, vld1q_u8, vdupq_n_u8,
         vsubq_u8, vceqq_u8, vcleq_u8, vorrq_u8
     );
     impl_neon_int_width!(
@@ -1347,10 +1347,10 @@ mod neon {
         core_u16,
         tail_u16,
         i16,
-        eval_i16,
+        match_i16,
         norm_i16,
         u16,
-        eval_u16,
+        match_u16,
         norm_u16,
         vld1q_u16,
         vdupq_n_u16,
@@ -1364,10 +1364,10 @@ mod neon {
         core_u32,
         tail_u32,
         i32,
-        eval_i32,
+        match_i32,
         norm_i32,
         u32,
-        eval_u32,
+        match_u32,
         norm_u32,
         vld1q_u32,
         vdupq_n_u32,
@@ -1381,10 +1381,10 @@ mod neon {
         core_u64,
         tail_u64,
         i64,
-        eval_i64,
+        match_i64,
         norm_i64,
         u64,
-        eval_u64,
+        match_u64,
         norm_u64,
         vld1q_u64,
         vdupq_n_u64,
@@ -1409,7 +1409,7 @@ mod neon {
                         return;
                     }
                     NormFloat::LargeIn { set, inv } => {
-                        eval_words_scalar(values, out, |v| set.contains(&v) ^ inv);
+                        match_words_scalar(values, out, |v| set.contains(&v) ^ inv);
                         return;
                     }
                     _ => {}
@@ -1462,7 +1462,7 @@ mod neon {
 
     impl_neon_float!(
         w32,
-        eval_f32,
+        match_f32,
         norm_f32,
         f32,
         vld1q_f32,
@@ -1475,7 +1475,7 @@ mod neon {
     );
     impl_neon_float!(
         w64,
-        eval_f64,
+        match_f64,
         norm_f64,
         f64,
         vld1q_f64,
@@ -1506,23 +1506,23 @@ macro_rules! impl_match_primitive {
                     all(target_arch = "aarch64", not(miri))
                 )))]
                 {
-                    eval_words_scalar(values, out, |v| $scalar(v, pred));
+                    match_words_scalar(values, out, |v| $scalar(v, pred));
                 }
             }
         }
     };
 }
 
-impl_match_primitive!(i8, eval_i8, match_int_scalar);
-impl_match_primitive!(u8, eval_u8, match_int_scalar);
-impl_match_primitive!(i16, eval_i16, match_int_scalar);
-impl_match_primitive!(u16, eval_u16, match_int_scalar);
-impl_match_primitive!(i32, eval_i32, match_int_scalar);
-impl_match_primitive!(u32, eval_u32, match_int_scalar);
-impl_match_primitive!(i64, eval_i64, match_int_scalar);
-impl_match_primitive!(u64, eval_u64, match_int_scalar);
-impl_match_primitive!(f32, eval_f32, match_float_scalar);
-impl_match_primitive!(f64, eval_f64, match_float_scalar);
+impl_match_primitive!(i8, match_i8, match_int_scalar);
+impl_match_primitive!(u8, match_u8, match_int_scalar);
+impl_match_primitive!(i16, match_i16, match_int_scalar);
+impl_match_primitive!(u16, match_u16, match_int_scalar);
+impl_match_primitive!(i32, match_i32, match_int_scalar);
+impl_match_primitive!(u32, match_u32, match_int_scalar);
+impl_match_primitive!(i64, match_i64, match_int_scalar);
+impl_match_primitive!(u64, match_u64, match_int_scalar);
+impl_match_primitive!(f32, match_f32, match_float_scalar);
+impl_match_primitive!(f64, match_f64, match_float_scalar);
 
 // ---------------------------------------------------------------------------
 // SIMD compress-store compaction (values + packed u64 bitmask -> dense Vec<T>)
@@ -2131,7 +2131,7 @@ mod tests {
             for (name, pred) in &preds {
                 got.fill(0xDEAD_BEEF);
                 T::match_words_into(slice, *pred, &mut got);
-                eval_words_scalar(slice, &mut exp, |v| match_int_scalar(v, *pred));
+                match_words_scalar(slice, &mut exp, |v| match_int_scalar(v, *pred));
                 assert_eq!(got, exp, "{label} {name} len={len}");
             }
         }
@@ -2253,7 +2253,7 @@ mod tests {
                     PrimPred::NotNan,
                 ] {
                     f32::match_words_into(slice, pred, &mut got);
-                    eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
+                    match_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f32 {pred:?} len={len}");
                 }
             }
@@ -2266,14 +2266,14 @@ mod tests {
                         hi_inc,
                     };
                     f32::match_words_into(slice, pred, &mut got);
-                    eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
+                    match_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f32 {pred:?} len={len}");
                 }
             }
             for s in &f32_sets {
                 for pred in [PrimPred::In(s.as_slice()), PrimPred::NotIn(s.as_slice())] {
                     f32::match_words_into(slice, pred, &mut got);
-                    eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
+                    match_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f32 {pred:?} len={len}");
                 }
             }
@@ -2326,7 +2326,7 @@ mod tests {
                     PrimPred::NotNan,
                 ] {
                     f64::match_words_into(slice, pred, &mut got);
-                    eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
+                    match_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f64 {pred:?} len={len}");
                 }
             }
@@ -2339,14 +2339,14 @@ mod tests {
                         hi_inc,
                     };
                     f64::match_words_into(slice, pred, &mut got);
-                    eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
+                    match_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f64 {pred:?} len={len}");
                 }
             }
             for s in &f64_sets {
                 for pred in [PrimPred::In(s.as_slice()), PrimPred::NotIn(s.as_slice())] {
                     f64::match_words_into(slice, pred, &mut got);
-                    eval_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
+                    match_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
                     assert_eq!(got, exp, "f64 {pred:?} len={len}");
                 }
             }
@@ -2492,7 +2492,7 @@ mod tests {
         ] {
             // SAFETY: SSE2 is baseline on x86_64.
             unsafe { x86::sse2_u32(cast_slice_bits(&v_i32), norm_i32(pred), &mut got) };
-            eval_words_scalar(&v_i32, &mut exp, |v| match_int_scalar(v, pred));
+            match_words_scalar(&v_i32, &mut exp, |v| match_int_scalar(v, pred));
             assert_eq!(got, exp);
         }
         let set_u64 = [v_u64[1], v_u64[33], v_u64[99]];
@@ -2503,7 +2503,7 @@ mod tests {
         ] {
             // SAFETY: SSE2 is baseline on x86_64.
             unsafe { x86::sse2_u64(&v_u64, norm_u64(pred), &mut got) };
-            eval_words_scalar(&v_u64, &mut exp, |v| match_int_scalar(v, pred));
+            match_words_scalar(&v_u64, &mut exp, |v| match_int_scalar(v, pred));
             assert_eq!(got, exp);
         }
         for pred in [
@@ -2519,7 +2519,7 @@ mod tests {
         ] {
             // SAFETY: SSE2 is baseline on x86_64.
             unsafe { x86::sse2_f64(&v_f64, norm_f64(pred), &mut got) };
-            eval_words_scalar(&v_f64, &mut exp, |v| match_float_scalar(v, pred));
+            match_words_scalar(&v_f64, &mut exp, |v| match_float_scalar(v, pred));
             assert_eq!(got, exp);
         }
     }

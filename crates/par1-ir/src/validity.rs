@@ -10,8 +10,8 @@
 
 use std::num::NonZeroUsize;
 
-use crate::bit::{bytes_for_bits, count_set_bits, get_bit, set_bit};
-use crate::bitmap::Bitmap;
+use crate::bit::{BitChunks, bytes_for_bits, count_set_bits, get_bit, low_bits};
+use crate::bitmap::{BitBufferBuilder, Bitmap};
 use crate::buffer::RawBuf;
 use crate::error::{IrError, Result};
 use crate::mask::Mask;
@@ -154,19 +154,34 @@ impl Validity {
         }))
     }
 
+    /// Copies the packed bytes backing `mask`, recounts set bits (ignoring any
+    /// cached count on `mask`), and normalizes an all-valid window to `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::BitRange`] if `mask.len() == usize::MAX`
+    /// or its bit window exceeds its backing slice, or
+    /// [`crate::IrErrorKind::Count`] if reserving the copy fails.
+    pub fn from_mask(mask: Mask<'_>) -> Result<Option<Self>> {
+        if mask.is_empty() {
+            return Ok(None);
+        }
+        check_bit_range("validity", mask.bytes().len(), mask.offset(), mask.len())?;
+        let start_byte = mask.offset() / 8;
+        let bit_off = mask.offset() % 8;
+        let byte_len = bytes_for_bits(bit_off + mask.len());
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(byte_len)
+            .map_err(|_| IrError::count("validity bytes", byte_len, isize::MAX as usize))?;
+        bytes.extend_from_slice(&mask.bytes()[start_byte..start_byte + byte_len]);
+        Self::try_new(RawBuf::from_vec(bytes), bit_off, mask.len())
+    }
+
     pub(crate) fn and_mask_opt(existing: Option<Self>, mask: Mask<'_>) -> Result<Option<Self>> {
         match existing {
             Some(existing) => existing.intersect_mask(mask),
-            None if mask.is_empty() => Ok(None),
-            None => {
-                check_bit_range("validity", mask.bytes().len(), mask.offset(), mask.len())?;
-                let start_byte = mask.offset() / 8;
-                let bit_off = mask.offset() % 8;
-                let byte_len = bytes_for_bits(bit_off + mask.len());
-                let raw =
-                    RawBuf::from_vec(mask.bytes()[start_byte..start_byte + byte_len].to_vec());
-                Self::try_new(raw, bit_off, mask.len())
-            }
+            None => Self::from_mask(mask),
         }
     }
 
@@ -324,47 +339,26 @@ impl Validity {
         if other.len() != self.len {
             return Err(IrError::length_mismatch("validity", self.len, other.len()));
         }
-        if self.len == 0 {
+        let len = self.len;
+        if len == 0 {
             return Ok(None);
         }
-        let left = self.bits.as_bytes();
-        let right = other.bytes();
-        let left_off = self.bit_offset;
-        let right_off = other.offset();
-        let out_bytes = bytes_for_bits(self.len);
-        let mut out = vec![0_u8; out_bytes];
+        let mut bits = BitBufferBuilder::try_with_capacity(len)?;
         let mut valid = 0_usize;
-        if left_off.is_multiple_of(8) && right_off.is_multiple_of(8) {
-            let l = &left[left_off / 8..];
-            let r = &right[right_off / 8..];
-            let full = self.len / 8;
-            for i in 0..full {
-                let b = l[i] & r[i];
-                out[i] = b;
-                valid += b.count_ones() as usize;
-            }
-            let rem = self.len % 8;
-            if rem != 0 {
-                let mask = (1_u8 << rem) - 1;
-                let b = l[full] & r[full] & mask;
-                out[full] = b;
-                valid += b.count_ones() as usize;
-            }
-        } else {
-            for i in 0..self.len {
-                if get_bit(left, left_off + i) && get_bit(right, right_off + i) {
-                    set_bit(&mut out, i, true);
-                    valid += 1;
-                }
-            }
+        let left_words = BitChunks::new(self.bits.as_bytes(), self.bit_offset, len);
+        let right_words = BitChunks::new(other.bytes(), other.offset(), len);
+        for (at, (left, right)) in (0..len)
+            .step_by(64)
+            .zip(left_words.iter_padded().zip(right_words.iter_padded()))
+        {
+            let width = (len - at).min(64);
+            let kept = left & right & low_bits(width as u32);
+            valid += kept.count_ones() as usize;
+            bits.append_word(kept, width);
         }
-        let nulls = self.len - valid;
-        Ok(NonZeroUsize::new(nulls).map(|nz| Self {
-            bits: RawBuf::from_vec(out),
-            bit_offset: 0,
-            len: self.len,
-            null_count: Some(nz),
-        }))
+        let nulls = len - valid;
+        // SAFETY: `valid` counted the exact number of set bits written to `bits`.
+        unsafe { Self::with_null_count_unchecked(RawBuf::from_vec(bits.into_vec()), 0, len, nulls) }
     }
 
     /// Intersects `self` bitwise with another [`Validity`].
@@ -457,5 +451,34 @@ mod tests {
         assert!(!combined.is_valid(1));
         assert!(combined.is_valid(2));
         assert!(!combined.is_valid(3));
+    }
+
+    #[test]
+    fn intersect_matches_bitwise_across_word_boundaries() {
+        let left_bytes: Vec<u8> = (0_u8..24).map(|i| i.wrapping_mul(73) ^ 0x5a).collect();
+        let right_bytes: Vec<u8> = (0_u8..24).map(|i| i.wrapping_mul(41) ^ 0xa3).collect();
+        for (left_off, right_off) in [(0, 0), (0, 5), (3, 11), (7, 1)] {
+            for len in [1, 7, 63, 64, 65, 128, 137] {
+                let Some(left) =
+                    Validity::try_new(RawBuf::from_vec(left_bytes.clone()), left_off, len).unwrap()
+                else {
+                    continue;
+                };
+                let right = Mask::try_new(&right_bytes, right_off, len).unwrap();
+                let combined = left.intersect_mask(right).unwrap().unwrap();
+                let mut expected_valid = 0;
+                for i in 0..len {
+                    let want =
+                        get_bit(&left_bytes, left_off + i) && get_bit(&right_bytes, right_off + i);
+                    assert_eq!(
+                        combined.is_valid(i),
+                        want,
+                        "offsets ({left_off},{right_off}) len {len} bit {i}"
+                    );
+                    expected_valid += usize::from(want);
+                }
+                assert_eq!(combined.null_count(), len - expected_valid);
+            }
+        }
     }
 }

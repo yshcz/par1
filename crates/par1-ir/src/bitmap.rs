@@ -460,6 +460,45 @@ impl BitBufferBuilder {
         }
     }
 
+    /// Appends the first `bit_len` LSB-first bits from `words`, reserving once
+    /// up front and clearing any unused trailing bits past `bit_len`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `words` holds fewer than `bit_len` bits or if
+    /// reserving memory fails.
+    pub fn try_append_words(&mut self, words: &[u64], bit_len: usize) -> Result<()> {
+        let available = words.len().saturating_mul(64);
+        if bit_len > available {
+            return Err(IrError::bit_range("append_words", 0, bit_len, available));
+        }
+        if bit_len == 0 {
+            return Ok(());
+        }
+        let end = self
+            .len
+            .checked_add(bit_len)
+            .ok_or_else(|| IrError::count("bitmap append", bit_len, usize::MAX - self.len))?;
+        self.try_ensure(end)?;
+        let full = bit_len / 64;
+        for &word in &words[..full] {
+            self.write_word(word, 64);
+        }
+        let rem = bit_len % 64;
+        if rem != 0 {
+            self.write_word(words[full], rem);
+        }
+        Ok(())
+    }
+
+    /// [`Self::try_append_words`] that panics if `words` holds fewer than
+    /// `bit_len` bits or if allocation fails.
+    #[inline]
+    pub fn append_words(&mut self, words: &[u64], bit_len: usize) {
+        self.try_append_words(words, bit_len)
+            .expect("cannot append bitmap words");
+    }
+
     /// Truncates the bitmap to `len` bits, zeroing the bits after it.
     ///
     /// A length past the written bits has no effect.
@@ -880,5 +919,29 @@ mod tests {
                 .try_append_bitmap(&[0], 8, 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn append_words_covers_unaligned_starts_and_boundaries() {
+        let words = [0xF0E1_D2C3_B4A5_9687u64, 0x1357_9BDF_2468_ACE0];
+        assert!(
+            BitBufferBuilder::new(0)
+                .try_append_words(&words, 129)
+                .is_err()
+        );
+        for prefix in [0usize, 1, 7, 63, 64, 65] {
+            for bit_len in [0usize, 1, 63, 64, 65, 128] {
+                let mut b = BitBufferBuilder::new(0);
+                b.append_n(prefix, true);
+                b.append_words(&words, bit_len);
+                let got = reference(&b);
+                assert_eq!(got.len(), prefix + bit_len);
+                assert!(got[..prefix].iter().all(|&v| v));
+                for i in 0..bit_len {
+                    let want = (words[i / 64] >> (i % 64)) & 1 != 0;
+                    assert_eq!(got[prefix + i], want, "prefix={prefix} bit_len={bit_len}");
+                }
+            }
+        }
     }
 }

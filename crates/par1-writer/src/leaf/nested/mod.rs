@@ -21,11 +21,10 @@ use par1_ir::buffer::{IrBuf, RawBuf};
 use par1_ir::column::Scalar;
 use par1_ir::schema::{IrField, IrType as D};
 use par1_ir::{Mask, Offset, Validity};
-use par1_kernel::bitpack::low_bits;
 
 use super::{
-    ShredError, WriteLeaf, check_flat, normalize_window, push_deferred_errors,
-    required_null_message, typed_slice,
+    LeafSink, ShredError, WriteLeaf, build_validity, check_flat, normalize_window, projected,
+    required_null_message, typed_slice, value_row,
 };
 use crate::column::input::invalid;
 use crate::input::{ColumnInput, InputKind};
@@ -33,11 +32,29 @@ use crate::input::{ColumnInput, InputKind};
 /// Entries at this node in wire order; `REACHED` consumes the next physical slot.
 const REACHED: u8 = u8::MAX;
 
+enum SlotValidity<'a> {
+    Borrowed(Mask<'a>),
+    Owned(Validity),
+}
+
+impl SlotValidity<'_> {
+    fn mask(&self) -> Mask<'_> {
+        match self {
+            Self::Borrowed(m) => *m,
+            Self::Owned(v) => v.mask(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Frontier {
     def: Option<Arc<Vec<u8>>>,
     rep: Option<Arc<Vec<u8>>>,
     reach: Option<Arc<Validity>>,
+    /// Present only beneath a `ListView` or `LargeListView` ancestor; maps each
+    /// reached frontier slot `i` in `0..self.len()` to its logical index inside
+    /// the current column node (with `start == 0` and `end == order.len()`).
+    child_order: Option<Arc<[u32]>>,
     aligned: bool,
     level: u8,
     rep_level: u8,
@@ -53,6 +70,7 @@ impl Frontier {
             def: None,
             rep: None,
             reach: None,
+            child_order: None,
             aligned: true,
             level: 0,
             rep_level: 0,
@@ -86,14 +104,33 @@ impl Frontier {
         &self,
         col_len: usize,
         raw: Option<Mask<'a>>,
-    ) -> Result<Option<Mask<'a>>> {
-        if self.end > col_len {
-            return Err(invalid("child window covering all reached slots"));
+    ) -> Result<Option<SlotValidity<'a>>> {
+        let Some(order) = self.child_order.as_deref() else {
+            if self.end > col_len {
+                return Err(invalid("child window covering all reached slots"));
+            }
+            return Ok(raw
+                .map(|m| m.window(self.start, self.len()))
+                .transpose()?
+                .filter(|m| m.null_count() != 0)
+                .map(SlotValidity::Borrowed));
+        };
+        let reach = self.reach();
+        for (i, &slot) in order.iter().enumerate() {
+            if reach.is_none_or(|m| m.is_valid(i)) && (slot as usize) >= col_len {
+                return Err(invalid("child window covering all reached slots"));
+            }
         }
-        Ok(raw
-            .map(|m| m.window(self.start, self.len()))
-            .transpose()?
-            .filter(|m| m.null_count() != 0))
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        if raw.len() != col_len {
+            return Err(invalid("validity mask matching column length"));
+        }
+        Ok(build_validity(order.len(), |i| {
+            reach.is_none_or(|m| m.is_valid(i)) && raw.is_valid(order[i] as usize)
+        })?
+        .map(SlotValidity::Owned))
     }
 
     fn apply_struct_non_generic(
@@ -105,10 +142,13 @@ impl Frontier {
         nullable: bool,
     ) -> std::result::Result<(), ShredError> {
         let validity = self.window_validity(col_len, raw_validity)?;
-        if let Some(validity) = validity {
+        if let Some(validity) = validity.as_ref().map(SlotValidity::mask) {
             if nullable {
-                let (combined, lost) = intersect(self.reach(), validity)?;
-                if lost != 0 {
+                let (prev_nulls, combined) = match &self.reach {
+                    Some(reach) => (reach.null_count(), reach.intersect_mask(validity)?),
+                    None => (0, Validity::from_mask(validity)?),
+                };
+                if combined.as_ref().map_or(0, Validity::null_count) != prev_nulls {
                     self.fill_reached([self.level, REACHED], validity);
                     self.reach = combined.map(Arc::new);
                 }
@@ -117,14 +157,35 @@ impl Frontier {
             }
         }
         self.level = self.deeper(u8::from(nullable))?;
-        self.start = self
-            .start
-            .checked_add(col_offset)
-            .ok_or_else(|| invalid("struct child start"))?;
-        self.end = self
-            .end
-            .checked_add(col_offset)
-            .ok_or_else(|| invalid("struct child end"))?;
+        if let Some(order) = &mut self.child_order {
+            if col_offset != 0 {
+                let reach = self.reach.as_deref().map(Validity::mask);
+                let shifted = order
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &slot)| {
+                        if reach.is_some_and(|m| !m.is_valid(i)) {
+                            Ok(0)
+                        } else {
+                            (slot as usize)
+                                .checked_add(col_offset)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .ok_or_else(|| invalid("struct child offset overflow"))
+                        }
+                    })
+                    .collect::<Result<Vec<u32>>>()?;
+                *order = shifted.into();
+            }
+        } else {
+            self.start = self
+                .start
+                .checked_add(col_offset)
+                .ok_or_else(|| invalid("struct child start"))?;
+            self.end = self
+                .end
+                .checked_add(col_offset)
+                .ok_or_else(|| invalid("struct child end"))?;
+        }
         Ok(())
     }
 
@@ -159,6 +220,13 @@ impl Frontier {
         offsets_buf: C::Buf,
         wrap: impl FnOnce(IrBuf<O>) -> ListOffsets,
     ) -> std::result::Result<Self, ShredError> {
+        if self.child_order.is_some() {
+            let borrowed_offsets = input.bytes(offsets_buf);
+            let col_offset = input.offset();
+            return self.expand_gathered(input.len(), input.validity(), field, |row| {
+                read_list_range::<O>(borrowed_offsets, col_offset, row, child_len)
+            });
+        }
         let start = input
             .offset()
             .checked_add(self.start)
@@ -224,6 +292,11 @@ impl Frontier {
         child_len: usize,
         size: usize,
     ) -> std::result::Result<Self, ShredError> {
+        if self.child_order.is_some() {
+            return self.expand_gathered(col_len, raw_validity, field, |row| {
+                read_fixed_range(col_offset, row, size, child_len)
+            });
+        }
         let start = col_offset
             .checked_add(self.start)
             .ok_or_else(|| invalid("fixed-size list start"))?;
@@ -242,6 +315,109 @@ impl Frontier {
         )
     }
 
+    fn list_view<C: ColumnInput, O: Offset + Scalar>(
+        &self,
+        input: C,
+        field: &IrField,
+        child_len: usize,
+        offsets_buf: C::Buf,
+        sizes_buf: C::Buf,
+    ) -> std::result::Result<Self, ShredError> {
+        let offsets = input.bytes(offsets_buf);
+        let sizes = input.bytes(sizes_buf);
+        let col_offset = input.offset();
+        self.expand_gathered(input.len(), input.validity(), field, |row| {
+            read_list_view_range::<O>(offsets, sizes, col_offset, row, child_len)
+        })
+    }
+
+    fn expand_gathered(
+        &self,
+        col_len: usize,
+        raw_validity: Option<Mask<'_>>,
+        field: &IrField,
+        range_at: impl Fn(usize) -> Result<std::ops::Range<usize>>,
+    ) -> std::result::Result<Self, ShredError> {
+        let nullable = field.is_nullable();
+        let level = self.deeper(1 + u8::from(nullable))?;
+        let rep_level = self.rep_level + 1;
+        let valid_storage = self.window_validity(col_len, raw_validity)?;
+        let valid = valid_storage.as_ref().map(SlotValidity::mask);
+        if !nullable
+            && let Some(valid) = valid
+            && bitmap_loss(self.reach(), valid) != 0
+        {
+            return Err(ShredError::RequiredNull(required_null_message(field)));
+        }
+        let parent_order = self.child_order.as_deref();
+        let parent_start = self.start;
+        let phys_row = |slot: usize| parent_order.map_or(parent_start + slot, |o| o[slot] as usize);
+        let parent_def = self.def.as_deref();
+        let rep_in = self.rep.as_deref();
+        let empty_def = self.level + u8::from(nullable);
+        let mut row_starts = Vec::with_capacity(self.rows + 1);
+        let mut order = Vec::new();
+        let mut rep = Vec::new();
+        let mut def = Vec::new();
+        let mut step = |entry: usize, slot: Option<usize>| -> std::result::Result<(), ShredError> {
+            let in_rep = rep_in.map_or(0, |r| r[entry]);
+            if in_rep == 0 {
+                let start_slot =
+                    i64::try_from(order.len()).map_err(|_| invalid("supported leaf length"))?;
+                row_starts.push(start_slot);
+            }
+            let range = match slot {
+                None => Err(parent_def.expect("stopped entry has parent def")[entry]),
+                Some(i) if valid.is_some_and(|m| !m.is_valid(i)) => Err(self.level),
+                Some(i) => {
+                    let r = range_at(phys_row(i))?;
+                    if r.is_empty() { Err(empty_def) } else { Ok(r) }
+                }
+            };
+            match range {
+                Ok(r) => {
+                    for (k, child_slot) in r.enumerate() {
+                        let idx = u32::try_from(child_slot)
+                            .map_err(|_| invalid("list-view child indices fitting in u32"))?;
+                        order.push(idx);
+                        rep.push(if k == 0 { in_rep } else { rep_level });
+                        def.push(REACHED);
+                    }
+                }
+                Err(stop) => {
+                    rep.push(in_rep);
+                    def.push(stop);
+                }
+            }
+            Ok(())
+        };
+        if parent_def.is_none() {
+            for entry in 0..self.len() {
+                step(entry, Some(entry))?;
+            }
+        } else {
+            self.try_for_entries(step)?;
+        }
+        let end = order.len();
+        row_starts.push(i64::try_from(end).map_err(|_| invalid("supported leaf length"))?);
+        debug_assert_eq!(row_starts.len(), self.rows + 1);
+        let all_reached = end == def.len();
+        let layer = Layer::List(Arc::new(ListOffsets::I64(IrBuf::from_vec(row_starts))));
+        Ok(Self {
+            def: (!all_reached).then(|| Arc::new(def)),
+            rep: Some(Arc::new(rep)),
+            reach: None,
+            child_order: Some(order.into()),
+            aligned: all_reached,
+            level,
+            rep_level,
+            rows: self.rows,
+            start: 0,
+            end,
+            layers: vec![layer],
+        })
+    }
+
     fn expand(
         &self,
         col_len: usize,
@@ -250,10 +426,12 @@ impl Frontier {
         at: impl Fn(usize) -> usize,
         layer: Layer,
     ) -> std::result::Result<Self, ShredError> {
+        debug_assert!(self.child_order.is_none());
         let nullable = field.is_nullable();
         let level = self.deeper(1 + u8::from(nullable))?;
         let rep_level = self.rep_level + 1;
-        let valid = self.window_validity(col_len, raw_validity)?;
+        let valid_storage = self.window_validity(col_len, raw_validity)?;
+        let valid = valid_storage.as_ref().map(SlotValidity::mask);
         let reach = self.reach();
         if !nullable
             && let Some(valid) = valid
@@ -371,6 +549,7 @@ impl Frontier {
             def: def.map(Arc::new),
             rep: Some(Arc::new(rep)),
             reach,
+            child_order: None,
             aligned: reached == out_len && reached == end - start,
             level,
             rep_level,
@@ -383,10 +562,21 @@ impl Frontier {
 
     #[inline(always)]
     fn for_entries(&self, mut f: impl FnMut(usize, Option<usize>)) {
+        let Ok(()) = self.try_for_entries::<std::convert::Infallible>(|i, slot| {
+            f(i, slot);
+            Ok(())
+        });
+    }
+
+    #[inline(always)]
+    fn try_for_entries<E>(
+        &self,
+        mut f: impl FnMut(usize, Option<usize>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
         let def = self.def.as_deref().expect("filtered entries");
         if self.aligned {
             for (i, &d) in def.iter().enumerate() {
-                f(i, (d == REACHED).then_some(i));
+                f(i, (d == REACHED).then_some(i))?;
             }
         } else {
             let reach = self.reach();
@@ -395,11 +585,12 @@ impl Frontier {
                 f(
                     i,
                     (d == REACHED).then(|| slots.next().expect("reached slot")),
-                );
+                )?;
             }
             #[cfg(debug_assertions)]
             assert_eq!(slots.next(), None);
         }
+        Ok(())
     }
 
     fn finalize_levels(
@@ -455,19 +646,99 @@ impl Frontier {
     ) -> std::result::Result<WriteLeaf, ShredError> {
         let leaf_type = input.leaf_type()?;
         check_flat(&leaf_type)?;
-        let raw_val = self.window_validity(input.len(), input.validity())?;
-        let override_validity = if let Some(reach) = &self.reach {
-            match raw_val {
-                Some(valid) => intersect(Some(reach.mask()), valid)?.0,
-                None => Some((**reach).clone()),
-            }
+        let data = if let Some(order) = self.child_order.as_deref() {
+            let _ = self.window_validity(input.len(), None)?;
+            let reach = self.reach();
+            let selected = order
+                .iter()
+                .enumerate()
+                .map(|(i, &slot)| {
+                    if reach.is_some_and(|m| !m.is_valid(i)) {
+                        Ok(None)
+                    } else {
+                        value_row(input, slot as usize)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            projected(input, &selected)?
         } else {
-            None
+            let raw_val = self.window_validity(input.len(), input.validity())?;
+            let override_validity = if let Some(reach) = &self.reach {
+                match raw_val.as_ref().map(SlotValidity::mask) {
+                    Some(valid) => reach.intersect_mask(valid)?,
+                    None => Some((**reach).clone()),
+                }
+            } else {
+                None
+            };
+            normalize_window(input, self.start, self.len(), override_validity)?
         };
-        let data = normalize_window(input, self.start, self.len(), override_validity)?;
         let levels = self.finalize_levels(expected, data.validity(), data.len())?;
         Ok(WriteLeaf::new(data, leaf_type, levels))
     }
+}
+
+fn read_list_range<O: Offset + Scalar>(
+    offsets: &[u8],
+    col_offset: usize,
+    row: usize,
+    child_len: usize,
+) -> Result<std::ops::Range<usize>> {
+    let at = col_offset
+        .checked_add(row)
+        .ok_or_else(|| invalid("list offset overflow"))?;
+    let pair = typed_slice::<O>(offsets, at, 2)?;
+    let start = pair[0]
+        .try_as_usize()
+        .ok_or_else(|| invalid("valid list offset"))?;
+    let end = pair[1]
+        .try_as_usize()
+        .filter(|&end| start <= end && end <= child_len)
+        .ok_or_else(|| invalid("child range within the list values"))?;
+    Ok(start..end)
+}
+
+fn read_list_view_range<O: Offset + Scalar>(
+    offsets: &[u8],
+    sizes: &[u8],
+    col_offset: usize,
+    row: usize,
+    child_len: usize,
+) -> Result<std::ops::Range<usize>> {
+    let at = col_offset
+        .checked_add(row)
+        .ok_or_else(|| invalid("list offset overflow"))?;
+    let raw_o = typed_slice::<O>(offsets, at, 1)?[0];
+    let raw_s = typed_slice::<O>(sizes, at, 1)?[0];
+    let start = raw_o
+        .try_as_usize()
+        .ok_or_else(|| invalid("valid list offset"))?;
+    let end = raw_o
+        .checked_add(raw_s)
+        .and_then(Offset::try_as_usize)
+        .filter(|&end| start <= end && end <= child_len)
+        .ok_or_else(|| invalid("child range within the list values"))?;
+    Ok(start..end)
+}
+
+fn read_fixed_range(
+    col_offset: usize,
+    row: usize,
+    size: usize,
+    child_len: usize,
+) -> Result<std::ops::Range<usize>> {
+    let at = col_offset
+        .checked_add(row)
+        .ok_or_else(|| invalid("fixed list offset overflow"))?;
+    let start = at
+        .checked_mul(size)
+        .ok_or_else(|| invalid("fixed list offset overflow"))?;
+    let end = at
+        .checked_add(1)
+        .and_then(|next| next.checked_mul(size))
+        .filter(|&end| end <= child_len)
+        .ok_or_else(|| invalid("child range within the list values"))?;
+    Ok(start..end)
 }
 
 static SPREAD: [u64; 256] = {
@@ -585,33 +856,6 @@ fn fill_dense_reached(def: &mut [u8], bits: Mask<'_>, levels: [u8; 2]) {
     debug_assert_eq!(index, bits.len());
 }
 
-fn intersect(reach: Option<Mask<'_>>, valid: Mask<'_>) -> Result<(Option<Validity>, usize)> {
-    let len = valid.len();
-    let mut bits = BitBufferBuilder::try_with_capacity(len)?;
-    let mut count = 0;
-    let valid_words = BitChunks::new(valid.bytes(), valid.offset(), len);
-    let reach_chunks = reach.map(|m| BitChunks::new(m.bytes(), m.offset(), m.len()));
-    let reach_words = reach_chunks
-        .iter()
-        .flat_map(BitChunks::iter_padded)
-        .chain(std::iter::repeat(u64::MAX));
-    for (at, (valid, reach)) in (0..len)
-        .step_by(64)
-        .zip(valid_words.iter_padded().zip(reach_words))
-    {
-        let width = (len - at).min(64);
-        let kept = valid & reach & low_bits(width as u32);
-        count += kept.count_ones() as usize;
-        bits.append_word(kept, width);
-    }
-    let lost = reach.map_or(len, |m| m.valid_count()) - count;
-    // SAFETY: `count` counted the exact number of set bits written to `bits`.
-    let mask = unsafe {
-        Validity::with_null_count_unchecked(RawBuf::from_vec(bits.into_vec()), 0, len, len - count)?
-    };
-    Ok((mask, lost))
-}
-
 fn bitmap_loss(reach: Option<Mask<'_>>, valid: Mask<'_>) -> usize {
     let Some(reach) = reach else {
         return valid.null_count();
@@ -652,37 +896,23 @@ pub(super) fn visit_root<C: ColumnInput>(
     input: C,
     expected: &IrField,
     rows: usize,
-    defer_null_errors: bool,
-    leaves: &mut Vec<WriteLeaf>,
+    sink: &mut LeafSink<'_>,
 ) -> Result<()> {
-    visit(
-        input,
-        expected,
-        false,
-        defer_null_errors,
-        Frontier::root(rows),
-        leaves,
-    )
+    visit(input, expected, false, Frontier::root(rows), sink)
 }
 
 fn visit<C: ColumnInput>(
     input: C,
     expected: &IrField,
     entries: bool,
-    defer_null_errors: bool,
     mut frontier: Frontier,
-    leaves: &mut Vec<WriteLeaf>,
+    sink: &mut LeafSink<'_>,
 ) -> Result<()> {
-    let rows = frontier.rows;
     macro_rules! or_defer {
         ($expr:expr) => {
             match $expr {
                 Ok(v) => v,
-                Err(ShredError::RequiredNull(msg)) if defer_null_errors => {
-                    push_deferred_errors(expected, rows, &msg, leaves);
-                    return Ok(());
-                }
-                Err(err) => return Err(err.into_parquet()),
+                Err(err) => return sink.handle_error(expected, err),
             }
         };
     }
@@ -697,22 +927,14 @@ fn visit<C: ColumnInput>(
             ));
             if let Some((last_field, init_fields)) = fields.split_last() {
                 for (i, field) in init_fields.iter().enumerate() {
-                    visit(
-                        input.child(i),
-                        field,
-                        false,
-                        defer_null_errors,
-                        frontier.clone(),
-                        leaves,
-                    )?;
+                    visit(input.child(i), field, false, frontier.clone(), sink)?;
                 }
                 visit(
                     input.child(init_fields.len()),
                     last_field,
                     false,
-                    defer_null_errors,
                     frontier,
-                    leaves,
+                    sink,
                 )?;
             }
         }
@@ -724,14 +946,7 @@ fn visit<C: ColumnInput>(
                 offsets,
                 ListOffsets::I32,
             ));
-            visit(
-                child,
-                e_child,
-                false,
-                defer_null_errors,
-                child_frontier,
-                leaves,
-            )?;
+            visit(child, e_child, false, child_frontier, sink)?;
         }
         (D::Map(map), InputKind::List32 { offsets, child }) => {
             let child_frontier = or_defer!(frontier.list::<C, i32>(
@@ -742,14 +957,7 @@ fn visit<C: ColumnInput>(
                 ListOffsets::I32,
             ));
             let entries = map.entries_field();
-            visit(
-                child,
-                &entries,
-                true,
-                defer_null_errors,
-                child_frontier,
-                leaves,
-            )?;
+            visit(child, &entries, true, child_frontier, sink)?;
         }
         (D::LargeList(e_child), InputKind::List64 { offsets, child }) => {
             let child_frontier = or_defer!(frontier.list::<C, i64>(
@@ -759,14 +967,41 @@ fn visit<C: ColumnInput>(
                 offsets,
                 ListOffsets::I64,
             ));
-            visit(
+            visit(child, e_child, false, child_frontier, sink)?;
+        }
+        (
+            D::ListView(e_child),
+            InputKind::ListView32 {
+                offsets,
+                sizes,
                 child,
-                e_child,
-                false,
-                defer_null_errors,
-                child_frontier,
-                leaves,
-            )?;
+            },
+        ) => {
+            let child_frontier = or_defer!(frontier.list_view::<C, i32>(
+                input,
+                expected,
+                child.len(),
+                offsets,
+                sizes
+            ));
+            visit(child, e_child, false, child_frontier, sink)?;
+        }
+        (
+            D::LargeListView(e_child),
+            InputKind::ListView64 {
+                offsets,
+                sizes,
+                child,
+            },
+        ) => {
+            let child_frontier = or_defer!(frontier.list_view::<C, i64>(
+                input,
+                expected,
+                child.len(),
+                offsets,
+                sizes
+            ));
+            visit(child, e_child, false, child_frontier, sink)?;
         }
         (D::FixedSizeList(e_child, expected_size), InputKind::FixedList { size, child })
             if *expected_size == size =>
@@ -779,27 +1014,11 @@ fn visit<C: ColumnInput>(
                 child.len(),
                 size as usize,
             ));
-            visit(
-                child,
-                e_child,
-                false,
-                defer_null_errors,
-                child_frontier,
-                leaves,
-            )?;
+            visit(child, e_child, false, child_frontier, sink)?;
         }
         _ => match frontier.leaf(input, expected) {
-            Ok(leaf) => leaves.push(leaf),
-            Err(ShredError::RequiredNull(msg)) if defer_null_errors => {
-                leaves.push(WriteLeaf::deferred_error(
-                    input
-                        .leaf_type()
-                        .unwrap_or_else(|_| expected.data_type().clone()),
-                    rows,
-                    msg,
-                ));
-            }
-            Err(err) => return Err(err.into_parquet()),
+            Ok(leaf) => sink.push_leaf(leaf),
+            Err(err) => return sink.handle_error(expected, err),
         },
     }
     Ok(())

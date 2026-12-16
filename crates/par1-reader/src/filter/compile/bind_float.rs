@@ -5,11 +5,8 @@
 use par1_format::errors::{ParquetError, Result};
 
 use super::super::{ColumnPred, ScalarValue};
-use super::bind::{
-    bind_bound, null_fold_empty, null_fold_no_points, null_fold_non_null_tautology,
-    string_pred_invalid,
-};
-use super::{F16, FloatPred, TypedPred};
+use super::bind::{bind_bound, string_pred_invalid};
+use super::{CompiledPredKind, F16, FloatPred, TypedPred};
 
 // ---------------------------------------------------------------------------
 // Float16 / Float32 / Float64 binding (SQL float semantics, exact f16/f32 rounding)
@@ -26,12 +23,12 @@ fn scalar_as_f64(s: &ScalarValue) -> Result<f64> {
 }
 
 #[inline]
-fn canonical_zero_f16(v: F16) -> F16 {
+pub(super) fn canonical_zero_f16(v: F16) -> F16 {
     if v == F16::ZERO { F16::ZERO } else { v }
 }
 
 #[inline]
-fn canonical_zero_f32(v: f32) -> f32 {
+pub(super) fn canonical_zero_f32(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
@@ -81,7 +78,7 @@ fn next_f16_down(v: F16) -> Option<F16> {
 
 /// Exact `f16` representation of non-NaN `x`, or `None` if `x` is not exactly
 /// representable in IEEE 754 binary16.
-fn exact_f16(x: f64) -> Option<F16> {
+pub(crate) fn exact_f16(x: f64) -> Option<F16> {
     debug_assert!(!x.is_nan());
     let c = F16::from_f64(x);
     (c.to_f64() == x).then(|| canonical_zero_f16(c))
@@ -156,7 +153,7 @@ fn binary16_bounds_match_search_over_representable_values() {
 }
 
 enum BoundFloat {
-    Folded(TypedPred),
+    Folded(CompiledPredKind),
     Pred(FloatPred<f64>),
 }
 
@@ -172,23 +169,25 @@ fn bind_float_f64(
         ColumnPred::Eq(s) => {
             let x = scalar_as_f64(s)?;
             if x.is_nan() {
-                return Ok(BoundFloat::Folded(null_fold_empty(null_allowed)));
+                return Ok(BoundFloat::Folded(CompiledPredKind::fold_empty(
+                    null_allowed,
+                )));
             }
             Ok(match exact(x) {
                 Some(v) => BoundFloat::Pred(FloatPred::Eq(v)),
-                None => BoundFloat::Folded(null_fold_empty(null_allowed)),
+                None => BoundFloat::Folded(CompiledPredKind::fold_empty(null_allowed)),
             })
         }
         ColumnPred::NotEq(s) => {
             let x = scalar_as_f64(s)?;
             if x.is_nan() {
-                return Ok(BoundFloat::Folded(null_fold_non_null_tautology(
-                    null_allowed,
-                )));
+                return Ok(BoundFloat::Folded(
+                    CompiledPredKind::fold_non_null_tautology(null_allowed),
+                ));
             }
             Ok(match exact(x) {
                 Some(v) => BoundFloat::Pred(FloatPred::NotEq(v)),
-                None => BoundFloat::Folded(null_fold_non_null_tautology(null_allowed)),
+                None => BoundFloat::Folded(CompiledPredKind::fold_non_null_tautology(null_allowed)),
             })
         }
         ColumnPred::Range { lower, upper } => {
@@ -198,10 +197,14 @@ fn bind_float_f64(
                 None => None,
                 Some((x, inc)) => {
                     if x.is_nan() {
-                        return Ok(BoundFloat::Folded(null_fold_empty(null_allowed)));
+                        return Ok(BoundFloat::Folded(CompiledPredKind::fold_empty(
+                            null_allowed,
+                        )));
                     }
                     let Some(bound) = lower_fn(x, inc) else {
-                        return Ok(BoundFloat::Folded(null_fold_empty(null_allowed)));
+                        return Ok(BoundFloat::Folded(CompiledPredKind::fold_empty(
+                            null_allowed,
+                        )));
                     };
                     Some(bound)
                 }
@@ -210,17 +213,23 @@ fn bind_float_f64(
                 None => None,
                 Some((x, inc)) => {
                     if x.is_nan() {
-                        return Ok(BoundFloat::Folded(null_fold_empty(null_allowed)));
+                        return Ok(BoundFloat::Folded(CompiledPredKind::fold_empty(
+                            null_allowed,
+                        )));
                     }
                     let Some(bound) = upper_fn(x, inc) else {
-                        return Ok(BoundFloat::Folded(null_fold_empty(null_allowed)));
+                        return Ok(BoundFloat::Folded(CompiledPredKind::fold_empty(
+                            null_allowed,
+                        )));
                     };
                     Some(bound)
                 }
             };
             if let (Some((l, l_inc)), Some((h, h_inc))) = (lo, hi) {
                 if l > h || (l == h && (!l_inc || !h_inc)) {
-                    return Ok(BoundFloat::Folded(null_fold_empty(null_allowed)));
+                    return Ok(BoundFloat::Folded(CompiledPredKind::fold_empty(
+                        null_allowed,
+                    )));
                 }
                 if l == h {
                     return Ok(BoundFloat::Pred(FloatPred::Eq(l)));
@@ -247,7 +256,7 @@ fn bind_float_f64(
             par1_ir::sort::sort_by(&mut vals, |a, b| a.total_cmp(b).is_lt());
             vals.dedup();
             Ok(FloatPred::of_set(vals, negated).map_or_else(
-                || BoundFloat::Folded(null_fold_no_points(negated, null_allowed)),
+                || BoundFloat::Folded(CompiledPredKind::fold_no_points(negated, null_allowed)),
                 BoundFloat::Pred,
             ))
         }
@@ -261,20 +270,7 @@ fn bind_float_f64(
     }
 }
 
-fn map_float_pred<T>(p: FloatPred<f64>, f: fn(f64) -> T) -> FloatPred<T> {
-    match p {
-        FloatPred::Eq(v) => FloatPred::Eq(f(v)),
-        FloatPred::NotEq(v) => FloatPred::NotEq(f(v)),
-        FloatPred::Range { lower, upper } => FloatPred::Range {
-            lower: lower.map(|(v, inc)| (f(v), inc)),
-            upper: upper.map(|(v, inc)| (f(v), inc)),
-        },
-        FloatPred::In(vs) => FloatPred::In(vs.into_iter().map(f).collect()),
-        FloatPred::NotIn(vs) => FloatPred::NotIn(vs.into_iter().map(f).collect()),
-    }
-}
-
-pub(super) fn bind_float16(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
+pub(super) fn bind_float16(predicate: &ColumnPred, null_allowed: bool) -> Result<CompiledPredKind> {
     match bind_float_f64(
         predicate,
         null_allowed,
@@ -282,10 +278,11 @@ pub(super) fn bind_float16(predicate: &ColumnPred, null_allowed: bool) -> Result
         |x, inc| ceil_f16_bound(x, inc).map(|v| (v.to_f64(), true)),
         |x, inc| floor_f16_bound(x, inc).map(|v| (v.to_f64(), true)),
     )? {
-        BoundFloat::Folded(t) => Ok(t),
-        BoundFloat::Pred(p) => Ok(TypedPred::Float16(map_float_pred(p, |v| {
-            canonical_zero_f16(F16::from_f64(v))
-        }))),
+        BoundFloat::Folded(kind) => Ok(kind),
+        BoundFloat::Pred(p) => Ok(CompiledPredKind::Value {
+            pred: TypedPred::Float16(p.map(|v| canonical_zero_f16(F16::from_f64(v)))),
+            null_allowed,
+        }),
     }
 }
 
@@ -341,7 +338,7 @@ fn upper_f32_bound(x: f64, inclusive: bool) -> Option<(f32, bool)> {
     }
 }
 
-pub(super) fn bind_float32(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
+pub(super) fn bind_float32(predicate: &ColumnPred, null_allowed: bool) -> Result<CompiledPredKind> {
     match bind_float_f64(
         predicate,
         null_allowed,
@@ -349,14 +346,15 @@ pub(super) fn bind_float32(predicate: &ColumnPred, null_allowed: bool) -> Result
         |x, inc| lower_f32_bound(x, inc).map(|(v, i)| (f64::from(v), i)),
         |x, inc| upper_f32_bound(x, inc).map(|(v, i)| (f64::from(v), i)),
     )? {
-        BoundFloat::Folded(t) => Ok(t),
-        BoundFloat::Pred(p) => Ok(TypedPred::Float32(map_float_pred(p, |v| {
-            canonical_zero_f32(v as f32)
-        }))),
+        BoundFloat::Folded(kind) => Ok(kind),
+        BoundFloat::Pred(p) => Ok(CompiledPredKind::Value {
+            pred: TypedPred::Float32(p.map(|v| canonical_zero_f32(v as f32))),
+            null_allowed,
+        }),
     }
 }
 
-pub(super) fn bind_float64(predicate: &ColumnPred, null_allowed: bool) -> Result<TypedPred> {
+pub(super) fn bind_float64(predicate: &ColumnPred, null_allowed: bool) -> Result<CompiledPredKind> {
     match bind_float_f64(
         predicate,
         null_allowed,
@@ -364,7 +362,10 @@ pub(super) fn bind_float64(predicate: &ColumnPred, null_allowed: bool) -> Result
         |x, inc| (inc || x != f64::INFINITY).then(|| (canonical_zero_f64(x), inc)),
         |x, inc| (inc || x != f64::NEG_INFINITY).then(|| (canonical_zero_f64(x), inc)),
     )? {
-        BoundFloat::Folded(t) => Ok(t),
-        BoundFloat::Pred(p) => Ok(TypedPred::Float64(p)),
+        BoundFloat::Folded(kind) => Ok(kind),
+        BoundFloat::Pred(p) => Ok(CompiledPredKind::Value {
+            pred: TypedPred::Float64(p),
+            null_allowed,
+        }),
     }
 }

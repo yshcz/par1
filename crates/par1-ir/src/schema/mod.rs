@@ -12,10 +12,14 @@
 //! translate between these schema types and their external representations.
 
 pub mod read;
+mod write;
+
+#[doc(hidden)]
+pub use write::ir_to_parquet_schema_with_fsb;
+pub use write::{decimal_length_from_precision, ir_to_parquet_schema, validate_map_key_type};
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -35,8 +39,10 @@ pub const MAX_NESTING_DEPTH: usize = 256;
 /// headroom for valid mapped trees while bounding arbitrary caller inputs.
 pub const MAX_TYPE_DEPTH: usize = 2 * MAX_NESTING_DEPTH + 2;
 
+/// Base-2 logarithm of `align_of::<T>()`.
 #[inline]
-pub(crate) const fn align_log2_of<T>() -> u8 {
+#[must_use]
+pub const fn align_log2_of<T>() -> u8 {
     align_of::<T>().trailing_zeros() as u8
 }
 
@@ -474,7 +480,7 @@ fn clone_nested_ir_type(root: &IrType) -> IrType {
                 let data_type = types.pop().expect("cloned field type");
                 fields.push(IrField {
                     name: f.name.clone(),
-                    data_type: ManuallyDrop::new(data_type),
+                    data_type,
                     nullable: f.nullable,
                     metadata: f.metadata.clone(),
                 });
@@ -525,9 +531,6 @@ fn clone_nested_ir_type(root: &IrType) -> IrType {
     }
     types.pop().expect("cloned root type")
 }
-
-/// The type a decoder produces for a field.
-pub type Target = IrType;
 
 impl IrType {
     /// Constructs a struct [`IrType`] from any sequence of fields.
@@ -645,20 +648,20 @@ impl fmt::Display for IrType {
 /// One field of a batch: name, type, nullability, and metadata.
 #[derive(PartialEq, Eq, Hash)]
 pub struct IrField {
-    name: ManuallyDrop<String>,
-    data_type: ManuallyDrop<IrType>,
+    name: String,
+    data_type: IrType,
     nullable: bool,
-    metadata: ManuallyDrop<BTreeMap<String, String>>,
+    metadata: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for IrField {
     #[inline(never)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IrField")
-            .field("name", &*self.name)
-            .field("data_type", &*self.data_type)
+            .field("name", &self.name)
+            .field("data_type", &self.data_type)
             .field("nullable", &self.nullable)
-            .field("metadata", &*self.metadata)
+            .field("metadata", &self.metadata)
             .finish()
     }
 }
@@ -702,19 +705,6 @@ impl Drop for IrType {
     }
 }
 
-impl Drop for IrField {
-    fn drop(&mut self) {
-        // SAFETY: `name`, `metadata`, and `data_type` are initialized for the
-        // lifetime of `IrField` and dropped exactly once here; `IrType::drop`
-        // drains compound trees iteratively.
-        unsafe {
-            ManuallyDrop::drop(&mut self.name);
-            ManuallyDrop::drop(&mut self.metadata);
-            ManuallyDrop::drop(&mut self.data_type);
-        }
-    }
-}
-
 #[inline(never)]
 fn drop_nested_ir_type(root: IrType) {
     fn push_if_compound(stack: &mut Vec<IrType>, slot: &mut IrType) {
@@ -752,10 +742,10 @@ impl Clone for IrField {
     #[inline(never)]
     fn clone(&self) -> Self {
         Self {
-            name: ManuallyDrop::new((*self.name).clone()),
-            data_type: ManuallyDrop::new((*self.data_type).clone()),
+            name: self.name.clone(),
+            data_type: self.data_type.clone(),
             nullable: self.nullable,
-            metadata: ManuallyDrop::new((*self.metadata).clone()),
+            metadata: self.metadata.clone(),
         }
     }
 }
@@ -765,10 +755,10 @@ impl IrField {
     #[must_use]
     pub fn new(name: impl Into<String>, data_type: IrType, nullable: bool) -> Self {
         Self {
-            name: ManuallyDrop::new(name.into()),
-            data_type: ManuallyDrop::new(data_type),
+            name: name.into(),
+            data_type,
             nullable,
-            metadata: ManuallyDrop::new(BTreeMap::new()),
+            metadata: BTreeMap::new(),
         }
     }
 
@@ -790,13 +780,6 @@ impl IrField {
     #[inline]
     #[must_use]
     pub const fn is_nullable(&self) -> bool {
-        self.nullable
-    }
-
-    /// [`Self::is_nullable`] under the name the Parquet schema uses.
-    #[inline]
-    #[must_use]
-    pub const fn nullable(&self) -> bool {
         self.nullable
     }
 
@@ -833,23 +816,23 @@ impl IrField {
 
 impl fmt::Display for IrField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", *self.name, *self.data_type)
+        write!(f, "{}: {}", self.name, self.data_type)
     }
 }
 
 /// The fields of a batch and their metadata.
 #[derive(Default, PartialEq, Eq)]
 pub struct IrSchema {
-    fields: ManuallyDrop<Vec<IrField>>,
-    metadata: ManuallyDrop<BTreeMap<String, String>>,
+    fields: Vec<IrField>,
+    metadata: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for IrSchema {
     #[inline(never)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IrSchema")
-            .field("fields", &*self.fields)
-            .field("metadata", &*self.metadata)
+            .field("fields", &self.fields)
+            .field("metadata", &self.metadata)
             .finish()
     }
 }
@@ -858,19 +841,8 @@ impl Clone for IrSchema {
     #[inline(never)]
     fn clone(&self) -> Self {
         Self {
-            fields: ManuallyDrop::new((*self.fields).clone()),
-            metadata: ManuallyDrop::new((*self.metadata).clone()),
-        }
-    }
-}
-
-impl Drop for IrSchema {
-    #[inline(never)]
-    fn drop(&mut self) {
-        // SAFETY: fields are initialized for the lifetime of `IrSchema` and dropped once here.
-        unsafe {
-            ManuallyDrop::drop(&mut self.fields);
-            ManuallyDrop::drop(&mut self.metadata);
+            fields: self.fields.clone(),
+            metadata: self.metadata.clone(),
         }
     }
 }
@@ -880,8 +852,8 @@ impl IrSchema {
     #[must_use]
     pub fn new(fields: Vec<IrField>) -> Self {
         Self {
-            fields: ManuallyDrop::new(fields),
-            metadata: ManuallyDrop::new(BTreeMap::new()),
+            fields,
+            metadata: BTreeMap::new(),
         }
     }
 
@@ -896,8 +868,8 @@ impl IrSchema {
             map.insert(k, v);
         }
         Self {
-            fields: ManuallyDrop::new(fields),
-            metadata: ManuallyDrop::new(map),
+            fields,
+            metadata: map,
         }
     }
 
@@ -983,7 +955,7 @@ pub enum LossyTarget {
 
 /// The shape of a [`ParquetField`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum ParquetFieldKind {
+pub enum ParquetFieldKind<F = IrField> {
     /// A leaf column, decoded to the type of the field.
     Primitive {
         /// The index of the leaf column in the Parquet schema.
@@ -992,20 +964,20 @@ pub enum ParquetFieldKind {
     /// A struct of the fields, in the order of the struct.
     Struct {
         /// The fields.
-        children: Vec<ParquetField>,
+        children: Vec<ParquetField<F>>,
     },
     /// A list of any list representation (`List`, `LargeList`, `ListView`,
     /// `LargeListView`, or `FixedSizeList`).
     List {
         /// The element.
-        element: Box<ParquetField>,
+        element: Box<ParquetField<F>>,
     },
     /// A map of the key and the value.
     Map {
         /// The key.
-        key: Box<ParquetField>,
+        key: Box<ParquetField<F>>,
         /// The value.
-        value: Box<ParquetField>,
+        value: Box<ParquetField<F>>,
     },
 }
 
@@ -1021,24 +993,24 @@ pub enum ParquetFieldKind {
 ///   `r < R` starts a new container, `r == R` starts another element, and
 ///   `r > R` continues an element containing repeated descendants.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ParquetField {
-    field: IrField,
+pub struct ParquetField<F = IrField> {
+    field: F,
     rep_level: i16,
     def_level: i16,
     nullable: bool,
-    kind: ParquetFieldKind,
+    kind: ParquetFieldKind<F>,
     lossy: Option<LossyTarget>,
 }
 
-impl ParquetField {
+impl<F> ParquetField<F> {
     /// A node of the tree.
     #[must_use]
     pub fn new(
-        field: IrField,
+        field: F,
         rep_level: i16,
         def_level: i16,
         nullable: bool,
-        kind: ParquetFieldKind,
+        kind: ParquetFieldKind<F>,
     ) -> Self {
         Self {
             field,
@@ -1057,18 +1029,11 @@ impl ParquetField {
         self
     }
 
-    /// The field: name, type, nullability, and metadata.
+    /// The field metadata stored on this node.
     #[inline]
     #[must_use]
-    pub fn field(&self) -> &IrField {
+    pub const fn field(&self) -> &F {
         &self.field
-    }
-
-    /// The type the decoder produces.
-    #[inline]
-    #[must_use]
-    pub fn data_type(&self) -> &IrType {
-        self.field.data_type()
     }
 
     /// The repetition level of the node.
@@ -1095,7 +1060,7 @@ impl ParquetField {
     /// The shape and the children.
     #[inline]
     #[must_use]
-    pub fn kind(&self) -> &ParquetFieldKind {
+    pub const fn kind(&self) -> &ParquetFieldKind<F> {
         &self.kind
     }
 
@@ -1157,6 +1122,15 @@ impl ParquetField {
                 children.iter().any(|child| child.contains_leaf(leaf))
             }
         }
+    }
+}
+
+impl ParquetField<IrField> {
+    /// The type the decoder produces.
+    #[inline]
+    #[must_use]
+    pub fn data_type(&self) -> &IrType {
+        self.field.data_type()
     }
 }
 

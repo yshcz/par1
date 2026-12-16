@@ -36,6 +36,7 @@ use par1_ir::buffer::{IrBuf, RawBuf};
 use par1_ir::column::{DayTime, Int256, MonthDayNano, Scalar};
 use par1_ir::offset::Offset;
 use par1_ir::offset::{ListViewRanges, Offsets};
+use par1_ir::schema::align_log2_of;
 use par1_ir::values::{DictKeys, Dictionary};
 use par1_ir::{IrBatch, IrColumn, IrData, Validity};
 
@@ -485,13 +486,13 @@ fn dictionary(
     leaf: Dictionary,
     key_type: &A,
     val_type: &A,
-    remaining: usize,
+    val_plan: &ColumnPlan,
     win: Option<(usize, usize)>,
     cache: &mut DictionaryCache,
 ) -> Result<ArrayRef> {
     let (keys, dict_values, offset, len, key_nulls) = leaf.into_parts();
     let (offset, len, key_nulls) = apply_window(offset, len, key_nulls, win)?;
-    let values = cache.values(&dict_values, val_type, remaining)?;
+    let values = cache.values(&dict_values, val_type, val_plan)?;
     let nulls = key_nulls.map(|n| validity(n, None));
     macro_rules! dict {
         ($k:ty, $v:expr) => {{
@@ -577,7 +578,7 @@ fn build_fixed_size_binary(
     debug_assert!(
         FixedSizeBinaryArray::try_new_with_len(w, values.clone(), nulls.clone(), len).is_ok()
     );
-    // SAFETY: `IrData::FixedSizeBinary` validates buffer length for `width` bytes per
+    // SAFETY: `IrData::Fixed` validates buffer length for `width` bytes per
     // row; the slice holds exactly `len * width` bytes and matches `nulls`.
     Arc::new(unsafe { FixedSizeBinaryArray::new_unchecked(w, values, nulls, len) })
 }
@@ -658,10 +659,11 @@ enum ColumnPlan {
         key: Box<ColumnPlan>,
         value: Box<ColumnPlan>,
     },
-    Complex {
-        remaining: usize,
-        cache_idx: usize,
+    Dictionary {
+        value: Box<ColumnPlan>,
     },
+    DepthExceeded,
+    Invalid,
 }
 
 impl ColumnPlan {
@@ -677,15 +679,26 @@ impl ColumnPlan {
 
     fn for_type_with_depth(data_type: &A, remaining: usize, next_cache: &mut usize) -> Self {
         let Ok(child_remaining) = next_depth(remaining) else {
-            return Self::Complex {
-                remaining,
-                cache_idx: Self::alloc_cache(next_cache),
-            };
+            return Self::DepthExceeded;
         };
         if let Some(plan) = LeafPlan::for_type(data_type) {
             return Self::Leaf {
                 plan,
                 cache_idx: Self::alloc_cache(next_cache),
+            };
+        }
+        macro_rules! list_plan {
+            ($field:expr, $large:literal, $view:literal) => {
+                Self::List {
+                    field: Arc::clone($field),
+                    large: $large,
+                    view: $view,
+                    child: Box::new(Self::for_type_with_depth(
+                        $field.data_type(),
+                        child_remaining,
+                        next_cache,
+                    )),
+                }
             };
         }
         match data_type {
@@ -699,46 +712,10 @@ impl ColumnPlan {
                     children,
                 }
             }
-            A::List(field) => Self::List {
-                field: Arc::clone(field),
-                large: false,
-                view: false,
-                child: Box::new(Self::for_type_with_depth(
-                    field.data_type(),
-                    child_remaining,
-                    next_cache,
-                )),
-            },
-            A::LargeList(field) => Self::List {
-                field: Arc::clone(field),
-                large: true,
-                view: false,
-                child: Box::new(Self::for_type_with_depth(
-                    field.data_type(),
-                    child_remaining,
-                    next_cache,
-                )),
-            },
-            A::ListView(field) => Self::List {
-                field: Arc::clone(field),
-                large: false,
-                view: true,
-                child: Box::new(Self::for_type_with_depth(
-                    field.data_type(),
-                    child_remaining,
-                    next_cache,
-                )),
-            },
-            A::LargeListView(field) => Self::List {
-                field: Arc::clone(field),
-                large: true,
-                view: true,
-                child: Box::new(Self::for_type_with_depth(
-                    field.data_type(),
-                    child_remaining,
-                    next_cache,
-                )),
-            },
+            A::List(field) => list_plan!(field, false, false),
+            A::LargeList(field) => list_plan!(field, true, false),
+            A::ListView(field) => list_plan!(field, false, true),
+            A::LargeListView(field) => list_plan!(field, true, true),
             A::FixedSizeList(field, size) if u32::try_from(*size).is_ok() => Self::FixedSizeList {
                 field: Arc::clone(field),
                 size: *size,
@@ -751,8 +728,10 @@ impl ColumnPlan {
             A::Map(entries, sorted) => {
                 if let A::Struct(fields) = entries.data_type()
                     && fields.len() == 2
-                    && let Ok(entry_remaining) = next_depth(child_remaining)
                 {
+                    let Ok(entry_remaining) = next_depth(child_remaining) else {
+                        return Self::DepthExceeded;
+                    };
                     let key = Self::for_type_with_depth(
                         fields[0].data_type(),
                         entry_remaining,
@@ -771,16 +750,15 @@ impl ColumnPlan {
                         value: Box::new(value),
                     }
                 } else {
-                    Self::Complex {
-                        remaining,
-                        cache_idx: Self::alloc_cache(next_cache),
-                    }
+                    Self::Invalid
                 }
             }
-            _ => Self::Complex {
-                remaining,
-                cache_idx: Self::alloc_cache(next_cache),
+            A::Dictionary(_, value) => Self::Dictionary {
+                // Dictionary tables are cached per `DictId` rather than sliced across batches
+                // via `SharedBufCache`, so build the child plan without reserving cache slots.
+                value: Box::new(Self::for_type_with_depth(value, child_remaining, &mut 0)),
             },
+            _ => Self::Invalid,
         }
     }
 }
@@ -856,17 +834,15 @@ fn convert_planned(
     buf_caches: &mut [SharedBufCache],
 ) -> Result<ArrayRef> {
     match plan {
-        ColumnPlan::Complex {
-            remaining,
-            cache_idx,
-        } => convert(
-            column,
-            data_type,
-            *remaining,
-            win,
-            dict_cache,
-            buf_caches.get_mut(*cache_idx),
-        ),
+        ColumnPlan::Dictionary { value } => {
+            let (data, _, _, _) = column.into_parts();
+            let (A::Dictionary(kt, vt), IrData::Dict(leaf)) = (data_type, data) else {
+                return Err(invalid());
+            };
+            dictionary(leaf, kt, vt, value, win, dict_cache)
+        }
+        ColumnPlan::DepthExceeded => Err(next_depth(0).unwrap_err()),
+        ColumnPlan::Invalid => Err(invalid()),
         ColumnPlan::Leaf { plan, cache_idx } => convert_leaf_planned(
             *plan,
             column,
@@ -905,81 +881,32 @@ fn convert_planned(
             child,
         } => {
             let (data, _, _, nulls) = column.into_parts();
-            match (*large, *view, data) {
-                (
-                    false,
-                    false,
-                    IrData::List {
-                        offsets,
-                        child: ir_child,
-                    },
-                ) => {
-                    let values = convert_planned(
-                        child,
-                        *ir_child,
-                        field.data_type(),
-                        None,
-                        dict_cache,
-                        buf_caches,
-                    )?;
-                    build_list(field, offsets, values, nulls, win)
-                }
-                (
-                    true,
-                    false,
-                    IrData::LargeList {
-                        offsets,
-                        child: ir_child,
-                    },
-                ) => {
-                    let values = convert_planned(
-                        child,
-                        *ir_child,
-                        field.data_type(),
-                        None,
-                        dict_cache,
-                        buf_caches,
-                    )?;
-                    build_list(field, offsets, values, nulls, win)
-                }
-                (
-                    false,
-                    true,
-                    IrData::ListView {
-                        ranges,
-                        child: ir_child,
-                    },
-                ) => {
-                    let values = convert_planned(
-                        child,
-                        *ir_child,
-                        field.data_type(),
-                        None,
-                        dict_cache,
-                        buf_caches,
-                    )?;
-                    build_list_view(field, ranges, values, nulls, win)
-                }
-                (
-                    true,
-                    true,
-                    IrData::LargeListView {
-                        ranges,
-                        child: ir_child,
-                    },
-                ) => {
-                    let values = convert_planned(
-                        child,
-                        *ir_child,
-                        field.data_type(),
-                        None,
-                        dict_cache,
-                        buf_caches,
-                    )?;
-                    build_list_view(field, ranges, values, nulls, win)
-                }
-                _ => Err(invalid()),
+            macro_rules! match_lists {
+                ($(($is_large:literal, $is_view:literal, $variant:ident { $meta:ident }, $builder:ident)),* $(,)?) => {
+                    match (*large, *view, data) {
+                        $(
+                            ($is_large, $is_view, IrData::$variant { $meta, child: ir_child }) => {
+                                let values = convert_planned(
+                                    child,
+                                    *ir_child,
+                                    field.data_type(),
+                                    None,
+                                    dict_cache,
+                                    buf_caches,
+                                )?;
+                                $builder(field, $meta, values, nulls, win)
+                            }
+                        )*
+                        _ => Err(invalid()),
+                    }
+                };
             }
+            match_lists!(
+                (false, false, List { offsets }, build_list),
+                (true, false, LargeList { offsets }, build_list),
+                (false, true, ListView { ranges }, build_list_view),
+                (true, true, LargeListView { ranges }, build_list_view),
+            )
         }
         ColumnPlan::FixedSizeList { field, size, child } => {
             let (
@@ -1057,6 +984,123 @@ fn convert_planned(
     }
 }
 
+#[inline]
+fn finish_primitive<T: ArrowPrimitiveType>(
+    values: ScalarBuffer<T::Native>,
+    len: usize,
+    nulls: Option<NullBuffer>,
+    data_type: Option<&A>,
+) -> ArrayRef {
+    let array = primitive_unchecked_type::<T>(values, len, nulls);
+    if let Some(dt) = data_type
+        && *dt != T::DATA_TYPE
+    {
+        Arc::new(array.with_data_type(dt.clone()))
+    } else {
+        Arc::new(array)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "unified fixed-width IR payload to Arrow PrimitiveArray dispatch"
+)]
+fn convert_fixed_primitive(
+    plan: LeafPlan,
+    width: u32,
+    align_log2: u8,
+    values: RawBuf,
+    offset: usize,
+    len: usize,
+    nulls: Option<NullBuffer>,
+    data_type: &A,
+    buf_cache: Option<&mut SharedBufCache>,
+) -> Result<ArrayRef> {
+    macro_rules! check_layout {
+        ($layout:ty) => {
+            if width as usize != size_of::<$layout>() || align_log2 != align_log2_of::<$layout>() {
+                return Err(invalid());
+            }
+        };
+    }
+    macro_rules! prim {
+        ($t:ty) => {{
+            check_layout!(<$t as ArrowPrimitiveType>::Native);
+            let buf = raw_scalar_cached(values, offset, len, buf_cache)?;
+            Ok(finish_primitive::<$t>(buf, len, nulls, None))
+        }};
+        ($t:ty, param) => {{
+            check_layout!(<$t as ArrowPrimitiveType>::Native);
+            let buf = raw_scalar_cached(values, offset, len, buf_cache)?;
+            Ok(finish_primitive::<$t>(buf, len, nulls, Some(data_type)))
+        }};
+        ($t:ty, layout = $layout:ty, buffer = $buf:expr, dt = $dt:expr) => {{
+            check_layout!($layout);
+            let buf = scalar_from_buffer($buf, offset, len)?;
+            Ok(finish_primitive::<$t>(buf, len, nulls, $dt))
+        }};
+    }
+    match plan {
+        LeafPlan::Int8 => prim!(Int8Type),
+        LeafPlan::Int16 => prim!(Int16Type),
+        LeafPlan::Int32 => prim!(Int32Type),
+        LeafPlan::Int64 => prim!(Int64Type),
+        LeafPlan::UInt8 => prim!(UInt8Type),
+        LeafPlan::UInt16 => prim!(UInt16Type),
+        LeafPlan::UInt32 => prim!(UInt32Type),
+        LeafPlan::UInt64 => prim!(UInt64Type),
+        LeafPlan::Float16 => prim!(
+            Float16Type,
+            layout = u16,
+            buffer = raw_buffer_cached::<u16>(values, buf_cache),
+            dt = None
+        ),
+        LeafPlan::Float32 => prim!(Float32Type),
+        LeafPlan::Float64 => prim!(Float64Type),
+        LeafPlan::Date32 => prim!(Date32Type),
+        LeafPlan::Date64 => prim!(Date64Type),
+        LeafPlan::Time32Second => prim!(Time32SecondType),
+        LeafPlan::Time32Millisecond => prim!(Time32MillisecondType),
+        LeafPlan::Time64Microsecond => prim!(Time64MicrosecondType),
+        LeafPlan::Time64Nanosecond => prim!(Time64NanosecondType),
+        LeafPlan::DurationSecond => prim!(DurationSecondType),
+        LeafPlan::DurationMillisecond => prim!(DurationMillisecondType),
+        LeafPlan::DurationMicrosecond => prim!(DurationMicrosecondType),
+        LeafPlan::DurationNanosecond => prim!(DurationNanosecondType),
+        LeafPlan::TimestampSecond { has_tz: false } => prim!(TimestampSecondType),
+        LeafPlan::TimestampSecond { has_tz: true } => prim!(TimestampSecondType, param),
+        LeafPlan::TimestampMillisecond { has_tz: false } => prim!(TimestampMillisecondType),
+        LeafPlan::TimestampMillisecond { has_tz: true } => prim!(TimestampMillisecondType, param),
+        LeafPlan::TimestampMicrosecond { has_tz: false } => prim!(TimestampMicrosecondType),
+        LeafPlan::TimestampMicrosecond { has_tz: true } => prim!(TimestampMicrosecondType, param),
+        LeafPlan::TimestampNanosecond { has_tz: false } => prim!(TimestampNanosecondType),
+        LeafPlan::TimestampNanosecond { has_tz: true } => prim!(TimestampNanosecondType, param),
+        LeafPlan::Decimal32 => prim!(Decimal32Type, param),
+        LeafPlan::Decimal64 => prim!(Decimal64Type, param),
+        LeafPlan::Decimal128 => prim!(Decimal128Type, param),
+        LeafPlan::Decimal256 => prim!(
+            Decimal256Type,
+            layout = Int256,
+            buffer = decimal256_buffer(values, buf_cache),
+            dt = Some(data_type)
+        ),
+        LeafPlan::IntervalYearMonth => prim!(IntervalYearMonthType),
+        LeafPlan::IntervalDayTime => prim!(
+            IntervalDayTimeType,
+            layout = DayTime,
+            buffer = day_time_buffer(values, buf_cache),
+            dt = None
+        ),
+        LeafPlan::IntervalMonthDayNano => prim!(
+            IntervalMonthDayNanoType,
+            layout = MonthDayNano,
+            buffer = month_day_nano_buffer(values, buf_cache),
+            dt = None
+        ),
+        _ => Err(invalid()),
+    }
+}
+
 #[inline(never)]
 fn convert_leaf_planned(
     plan: LeafPlan,
@@ -1066,51 +1110,6 @@ fn convert_leaf_planned(
     buf_cache: Option<&mut SharedBufCache>,
 ) -> Result<ArrayRef> {
     let (data, offset, len, nulls) = column.into_parts();
-    macro_rules! flat_prim {
-        ($t:ty, buffer = $buf:expr) => {{
-            let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-            let nulls = nulls.map(|n| validity(n, None));
-            Ok(Arc::new(primitive_unchecked_type::<$t>(
-                scalar_from_buffer($buf, offset, len)?,
-                len,
-                nulls,
-            )))
-        }};
-        ($t:ty, param_buffer = $buf:expr) => {{
-            let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-            let nulls = nulls.map(|n| validity(n, None));
-            let array =
-                primitive_unchecked_type::<$t>(scalar_from_buffer($buf, offset, len)?, len, nulls);
-            if *data_type != <$t as ArrowPrimitiveType>::DATA_TYPE {
-                Ok(Arc::new(array.with_data_type(data_type.clone())))
-            } else {
-                Ok(Arc::new(array))
-            }
-        }};
-        ($t:ty, param, $raw:expr) => {{
-            let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-            let nulls = nulls.map(|n| validity(n, None));
-            let array = primitive_unchecked_type::<$t>(
-                raw_scalar_cached($raw, offset, len, buf_cache)?,
-                len,
-                nulls,
-            );
-            if *data_type != <$t as ArrowPrimitiveType>::DATA_TYPE {
-                Ok(Arc::new(array.with_data_type(data_type.clone())))
-            } else {
-                Ok(Arc::new(array))
-            }
-        }};
-        ($t:ty, $raw:expr) => {{
-            let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-            let nulls = nulls.map(|n| validity(n, None));
-            Ok(Arc::new(primitive_unchecked_type::<$t>(
-                raw_scalar_cached($raw, offset, len, buf_cache)?,
-                len,
-                nulls,
-            )))
-        }};
-    }
     match (plan, data) {
         (LeafPlan::Null, IrData::Null) => {
             let (_, len, _) = apply_window(0, len, None, win)?;
@@ -1130,110 +1129,33 @@ fn convert_leaf_planned(
                 BooleanArray::new_unchecked(values, nulls)
             }))
         }
-        (LeafPlan::Int8, IrData::Int8(b)) => flat_prim!(Int8Type, b.into_raw()),
-        (LeafPlan::Int16, IrData::Int16(b)) => flat_prim!(Int16Type, b.into_raw()),
-        (LeafPlan::Int32, IrData::Int32(b)) => flat_prim!(Int32Type, b.into_raw()),
-        (LeafPlan::Int64, IrData::Int64(b)) => flat_prim!(Int64Type, b.into_raw()),
-        (LeafPlan::UInt8, IrData::UInt8(b)) => flat_prim!(UInt8Type, b.into_raw()),
-        (LeafPlan::UInt16, IrData::UInt16(b)) => flat_prim!(UInt16Type, b.into_raw()),
-        (LeafPlan::UInt32, IrData::UInt32(b)) => flat_prim!(UInt32Type, b.into_raw()),
-        (LeafPlan::UInt64, IrData::UInt64(b)) => flat_prim!(UInt64Type, b.into_raw()),
-        (LeafPlan::Float16, IrData::UInt16(b)) => {
-            flat_prim!(
-                Float16Type,
-                buffer = raw_buffer_cached::<u16>(b.into_raw(), buf_cache)
-            )
-        }
-        (LeafPlan::Float32, IrData::Float32(b)) => flat_prim!(Float32Type, b.into_raw()),
-        (LeafPlan::Float64, IrData::Float64(b)) => flat_prim!(Float64Type, b.into_raw()),
-        (LeafPlan::Date32, IrData::Int32(b)) => flat_prim!(Date32Type, b.into_raw()),
-        (LeafPlan::Date64, IrData::Int64(b)) => flat_prim!(Date64Type, b.into_raw()),
-        (LeafPlan::Time32Second, IrData::Int32(b)) => flat_prim!(Time32SecondType, b.into_raw()),
-        (LeafPlan::Time32Millisecond, IrData::Int32(b)) => {
-            flat_prim!(Time32MillisecondType, b.into_raw())
-        }
-        (LeafPlan::Time64Microsecond, IrData::Int64(b)) => {
-            flat_prim!(Time64MicrosecondType, b.into_raw())
-        }
-        (LeafPlan::Time64Nanosecond, IrData::Int64(b)) => {
-            flat_prim!(Time64NanosecondType, b.into_raw())
-        }
-        (LeafPlan::DurationSecond, IrData::Int64(b)) => {
-            flat_prim!(DurationSecondType, b.into_raw())
-        }
-        (LeafPlan::DurationMillisecond, IrData::Int64(b)) => {
-            flat_prim!(DurationMillisecondType, b.into_raw())
-        }
-        (LeafPlan::DurationMicrosecond, IrData::Int64(b)) => {
-            flat_prim!(DurationMicrosecondType, b.into_raw())
-        }
-        (LeafPlan::DurationNanosecond, IrData::Int64(b)) => {
-            flat_prim!(DurationNanosecondType, b.into_raw())
-        }
-        (LeafPlan::TimestampSecond { has_tz: false }, IrData::Int64(b)) => {
-            flat_prim!(TimestampSecondType, b.into_raw())
-        }
-        (LeafPlan::TimestampSecond { has_tz: true }, IrData::Int64(b)) => {
-            flat_prim!(TimestampSecondType, param, b.into_raw())
-        }
-        (LeafPlan::TimestampMillisecond { has_tz: false }, IrData::Int64(b)) => {
-            flat_prim!(TimestampMillisecondType, b.into_raw())
-        }
-        (LeafPlan::TimestampMillisecond { has_tz: true }, IrData::Int64(b)) => {
-            flat_prim!(TimestampMillisecondType, param, b.into_raw())
-        }
-        (LeafPlan::TimestampMicrosecond { has_tz: false }, IrData::Int64(b)) => {
-            flat_prim!(TimestampMicrosecondType, b.into_raw())
-        }
-        (LeafPlan::TimestampMicrosecond { has_tz: true }, IrData::Int64(b)) => {
-            flat_prim!(TimestampMicrosecondType, param, b.into_raw())
-        }
-        (LeafPlan::TimestampNanosecond { has_tz: false }, IrData::Int64(b)) => {
-            flat_prim!(TimestampNanosecondType, b.into_raw())
-        }
-        (LeafPlan::TimestampNanosecond { has_tz: true }, IrData::Int64(b)) => {
-            flat_prim!(TimestampNanosecondType, param, b.into_raw())
-        }
-        (LeafPlan::Decimal32, IrData::Int32(b)) => flat_prim!(Decimal32Type, param, b.into_raw()),
-        (LeafPlan::Decimal64, IrData::Int64(b)) => flat_prim!(Decimal64Type, param, b.into_raw()),
-        (LeafPlan::Decimal128, IrData::Int128(b)) => {
-            flat_prim!(Decimal128Type, param, b.into_raw())
-        }
-        (LeafPlan::Decimal256, IrData::Int256(b)) => {
-            flat_prim!(
-                Decimal256Type,
-                param_buffer = decimal256_buffer(b.into_raw(), buf_cache)
-            )
-        }
-        (LeafPlan::IntervalYearMonth, IrData::Int32(b)) => {
-            flat_prim!(IntervalYearMonthType, b.into_raw())
-        }
-        (LeafPlan::IntervalDayTime, IrData::DayTime(b)) => {
-            flat_prim!(
-                IntervalDayTimeType,
-                buffer = day_time_buffer(b.into_raw(), buf_cache)
-            )
-        }
-        (LeafPlan::IntervalMonthDayNano, IrData::MonthDayNano(b)) => {
-            flat_prim!(
-                IntervalMonthDayNanoType,
-                buffer = month_day_nano_buffer(b.into_raw(), buf_cache)
-            )
-        }
-        (LeafPlan::FixedSizeBinary(w), IrData::FixedSizeBinary { width, values })
-            if i32::try_from(width) == Ok(w) =>
-        {
+        (
+            plan,
+            IrData::Fixed {
+                width,
+                align_log2,
+                values,
+            },
+        ) => {
             let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
             let nulls = nulls.map(|n| validity(n, None));
-            Ok(build_fixed_size_binary(
-                w,
-                width as usize,
-                values,
-                offset,
-                len,
-                nulls,
-                buf_cache,
-            ))
+            if let LeafPlan::FixedSizeBinary(w) = plan {
+                if i32::try_from(width) != Ok(w) || align_log2 != 0 {
+                    return Err(invalid());
+                }
+                return Ok(build_fixed_size_binary(
+                    w,
+                    width as usize,
+                    values,
+                    offset,
+                    len,
+                    nulls,
+                    buf_cache,
+                ));
+            }
+            convert_fixed_primitive(
+                plan, width, align_log2, values, offset, len, nulls, data_type, buf_cache,
+            )
         }
         (LeafPlan::Binary, IrData::Binary(leaf)) => {
             let (offsets, values) = leaf.into_parts();
@@ -1263,97 +1185,21 @@ fn convert_leaf_planned(
     }
 }
 
-fn convert(
+fn convert_uncached(
     column: IrColumn,
     data_type: &A,
-    remaining: usize,
-    win: Option<(usize, usize)>,
-    cache: &mut DictionaryCache,
-    buf_cache: Option<&mut SharedBufCache>,
+    dict_cache: &mut DictionaryCache,
 ) -> Result<ArrayRef> {
-    let remaining = next_depth(remaining)?;
-    if let Some(plan) = LeafPlan::for_type(data_type) {
-        return convert_leaf_planned(plan, column, data_type, win, buf_cache);
+    if let Some(leaf) = LeafPlan::for_type(data_type) {
+        return convert_leaf_planned(leaf, column, data_type, None, None);
     }
-    let (data, offset, len, nulls) = column.into_parts();
-    match (data_type, data) {
-        (A::List(f), IrData::List { offsets, child }) => {
-            let values = convert(*child, f.data_type(), remaining, None, cache, None)?;
-            build_list(f, offsets, values, nulls, win)
-        }
-        (A::LargeList(f), IrData::LargeList { offsets, child }) => {
-            let values = convert(*child, f.data_type(), remaining, None, cache, None)?;
-            build_list(f, offsets, values, nulls, win)
-        }
-        (A::ListView(f), IrData::ListView { ranges, child }) => {
-            let values = convert(*child, f.data_type(), remaining, None, cache, None)?;
-            build_list_view(f, ranges, values, nulls, win)
-        }
-        (A::LargeListView(f), IrData::LargeListView { ranges, child }) => {
-            let values = convert(*child, f.data_type(), remaining, None, cache, None)?;
-            build_list_view(f, ranges, values, nulls, win)
-        }
-        (A::FixedSizeList(field, n), IrData::FixedSizeList { size, child })
-            if u32::try_from(*n) == Ok(size) =>
-        {
-            let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-            let nulls = nulls.map(|n| validity(n, None));
-            let stride = size as usize;
-            let child_offset = offset.checked_mul(stride).ok_or_else(invalid)?;
-            let child_len = len.checked_mul(stride).ok_or_else(invalid)?;
-            let values = convert(
-                *child,
-                field.data_type(),
-                remaining,
-                Some((child_offset, child_len)),
-                cache,
-                None,
-            )?;
-            build_fixed_size_list(field, *n, values, nulls, len)
-        }
-        (A::Struct(fields), IrData::Struct(children)) if fields.len() == children.len() => {
-            let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-            let nulls = nulls.map(|n| validity(n, None));
-            let mut out = Vec::with_capacity(children.len());
-            for (child, field) in children.into_iter().zip(fields.iter()) {
-                out.push(convert(
-                    child,
-                    field.data_type(),
-                    remaining,
-                    Some((offset, len)),
-                    cache,
-                    None,
-                )?);
-            }
-            Ok(Arc::new(build_struct(fields, out, nulls, len)?))
-        }
-        (A::Map(field, sorted), IrData::List { offsets, child }) => {
-            let (offsets, nulls) = offsets_buffer(offsets, nulls, win, None)?;
-            let entries = convert(*child, field.data_type(), remaining, None, cache, None)?;
-            let entries = entries
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(invalid)?
-                .clone();
-            build_map(field, *sorted, offsets, entries, nulls)
-        }
-        (A::Dictionary(kt, vt), IrData::Dict(leaf)) => {
-            dictionary(leaf, kt, vt, remaining, win, cache)
-        }
-        _ => Err(invalid()),
-    }
+    let plan = ColumnPlan::for_type(data_type, &mut 0);
+    convert_planned(&plan, column, data_type, None, dict_cache, &mut [])
 }
 
 /// Converts a validated IR column to Arrow, retaining its backing buffers.
 pub fn column_to_arrow(column: IrColumn, data_type: &A) -> Result<ArrayRef> {
-    convert(
-        column,
-        data_type,
-        MAX_TYPE_DEPTH,
-        None,
-        &mut DictionaryCache::default(),
-        None,
-    )
+    convert_uncached(column, data_type, &mut DictionaryCache::default())
 }
 
 /// Converts a validated IR batch to Arrow, retaining its backing buffers.
@@ -1366,14 +1212,7 @@ pub fn batch_to_arrow(batch: IrBatch) -> Result<RecordBatch> {
     let mut cache = DictionaryCache::default();
     let mut arrays = Vec::with_capacity(columns.len());
     for (column, field) in columns.into_iter().zip(schema.fields()) {
-        arrays.push(convert(
-            column,
-            field.data_type(),
-            MAX_TYPE_DEPTH,
-            None,
-            &mut cache,
-            None,
-        )?);
+        arrays.push(convert_uncached(column, field.data_type(), &mut cache)?);
     }
     finish_record_batch(schema, arrays, row_count)
 }

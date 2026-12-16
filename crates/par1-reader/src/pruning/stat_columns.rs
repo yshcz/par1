@@ -212,21 +212,15 @@ mod tests {
             None,
             Some(StatValueRef::Decimal(Int256::from_i128(-5))),
         ];
-        use par1_ir::IrData;
         let narrow = stat_column(&values, &T::Decimal32(9, 2), PhysicalType::BYTE_ARRAY).unwrap();
-        let IrData::Int32(lanes) = narrow.data() else {
-            panic!("decimal32 storage")
-        };
-        assert_eq!(
-            &lanes.as_slice()[narrow.offset()..narrow.offset() + narrow.len()],
-            [0, 0, -5]
-        );
+        let lanes = narrow.as_scalar_slice::<i32>().expect("decimal32 storage");
+        assert_eq!(lanes, [0, 0, -5]);
         assert_eq!(narrow.null_count(), 2);
         let wide = stat_column(&values, &T::Decimal256(76, 2), PhysicalType::BYTE_ARRAY).unwrap();
-        let IrData::Int256(lanes) = wide.data() else {
-            panic!("decimal256 storage")
-        };
-        assert_eq!(lanes.as_slice()[wide.offset()], huge);
+        let lanes = wide
+            .as_scalar_slice::<Int256>()
+            .expect("decimal256 storage");
+        assert_eq!(lanes[0], huge);
         assert_eq!(wide.null_count(), 1);
     }
 

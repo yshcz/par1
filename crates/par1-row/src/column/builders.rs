@@ -151,14 +151,15 @@ impl ParquetValueWrite for bool {
     type Builder = BoolBuilder;
 }
 
-/// Builder for variable-length UTF-8 string values (`IrType::Utf8`).
+/// Builder for 32-bit offset variable-length UTF-8 string (`UTF8 = true`) or
+/// raw binary (`UTF8 = false`) columns.
 #[derive(Debug)]
-pub struct StrBuilder {
+pub struct OffsetBytesBuilder<const UTF8: bool> {
     offsets: Vec<i32>,
     values: Vec<u8>,
 }
 
-impl Default for StrBuilder {
+impl<const UTF8: bool> Default for OffsetBytesBuilder<UTF8> {
     fn default() -> Self {
         Self {
             offsets: vec![0],
@@ -167,139 +168,20 @@ impl Default for StrBuilder {
     }
 }
 
-impl StrBuilder {
+impl<const UTF8: bool> OffsetBytesBuilder<UTF8> {
     #[inline]
-    fn push_str(&mut self, s: &str) -> Result<()> {
-        let next = self
-            .values
-            .len()
-            .checked_add(s.len())
-            .ok_or_else(|| overflow_i32("string column", usize::MAX))?;
-        let end = i32::try_from(next).map_err(|_| overflow_i32("string column", next))?;
-        self.values.extend_from_slice(s.as_bytes());
-        self.offsets.push(end);
-        Ok(())
-    }
-
-    #[inline]
-    fn push_empty(&mut self) {
-        let last = *self.offsets.last().unwrap_or(&0);
-        self.offsets.push(last);
-    }
-
-    fn finish_col(&mut self) -> Result<IrColumn> {
-        let len = self.offsets.len().saturating_sub(1);
-        let offsets = std::mem::replace(&mut self.offsets, vec![0]);
-        let values = std::mem::take(&mut self.values);
-        // SAFETY: `offsets` begins with `0` and appends only monotonically
-        // non-decreasing `i32` end positions after appending valid `&str` UTF-8 bytes.
-        let offsets = unsafe { Offsets::new_unchecked(IrBuf::from_vec(offsets), 0, len) };
-        // SAFETY: every appended slice came from Rust `&str`, so `values` is valid
-        // UTF-8 and every offset lies on a UTF-8 character boundary.
-        let leaf = unsafe { Utf8Values::new_unchecked(offsets, RawBuf::from_vec(values)) };
-        Ok(IrColumn::from_utf8(leaf, None)?)
-    }
-}
-
-impl ParquetType for String {
-    fn data_type() -> IrType {
-        IrType::Utf8
-    }
-}
-
-impl ParquetListElement for String {}
-
-impl ColumnBuilder<String> for StrBuilder {
-    fn reserve(&mut self, additional: usize) {
-        self.offsets.reserve(additional);
-    }
-
-    #[inline]
-    fn push(&mut self, value: &String) -> Result<()> {
-        self.push_str(value.as_str())
-    }
-
-    #[inline]
-    fn push_null_slot(&mut self) {
-        self.push_empty();
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
-    }
-
-    fn finish(&mut self) -> Result<IrColumn> {
-        self.finish_col()
-    }
-}
-
-impl ParquetValueWrite for String {
-    type Builder = StrBuilder;
-}
-
-impl ParquetType for &str {
-    fn data_type() -> IrType {
-        IrType::Utf8
-    }
-}
-
-impl ParquetListElement for &str {}
-
-impl ColumnBuilder<&str> for StrBuilder {
-    fn reserve(&mut self, additional: usize) {
-        self.offsets.reserve(additional);
-    }
-
-    #[inline]
-    fn push(&mut self, value: &&str) -> Result<()> {
-        self.push_str(value)
-    }
-
-    #[inline]
-    fn push_null_slot(&mut self) {
-        self.push_empty();
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
-    }
-
-    fn finish(&mut self) -> Result<IrColumn> {
-        self.finish_col()
-    }
-}
-
-impl ParquetValueWrite for &str {
-    type Builder = StrBuilder;
-}
-
-/// Builder for variable-length binary values (`IrType::Binary`).
-#[derive(Debug)]
-pub struct BytesBuilder {
-    offsets: Vec<i32>,
-    values: Vec<u8>,
-}
-
-impl Default for BytesBuilder {
-    fn default() -> Self {
-        Self {
-            offsets: vec![0],
-            values: Vec::new(),
-        }
-    }
-}
-
-impl BytesBuilder {
-    #[inline]
-    fn push_slice(&mut self, bytes: &[u8]) -> Result<()> {
+    fn push_raw(&mut self, bytes: &[u8]) -> Result<()> {
+        let what = if UTF8 {
+            "string column"
+        } else {
+            "binary column"
+        };
         let next = self
             .values
             .len()
             .checked_add(bytes.len())
-            .ok_or_else(|| overflow_i32("binary column", usize::MAX))?;
-        let end = i32::try_from(next).map_err(|_| overflow_i32("binary column", next))?;
+            .ok_or_else(|| overflow_i32(what, usize::MAX))?;
+        let end = i32::try_from(next).map_err(|_| overflow_i32(what, next))?;
         self.values.extend_from_slice(bytes);
         self.offsets.push(end);
         Ok(())
@@ -311,129 +193,87 @@ impl BytesBuilder {
         self.offsets.push(last);
     }
 
+    #[inline]
+    fn row_len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
     fn finish_col(&mut self) -> Result<IrColumn> {
-        let len = self.offsets.len().saturating_sub(1);
+        let len = self.row_len();
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
         let values = std::mem::take(&mut self.values);
         // SAFETY: `offsets` begins with `0` and appends only monotonically
-        // non-decreasing `i32` end positions bounded by `values.len()`.
+        // non-decreasing `i32` end positions matching `values.len()`.
         let offsets = unsafe { Offsets::new_unchecked(IrBuf::from_vec(offsets), 0, len) };
-        // SAFETY: the final offset equals `values.len()`.
-        let leaf = unsafe { BinaryValues::new_unchecked(offsets, RawBuf::from_vec(values)) };
-        Ok(IrColumn::from_binary(leaf, None)?)
+        let raw = RawBuf::from_vec(values);
+        if UTF8 {
+            // SAFETY: `OffsetBytesBuilder<true>` only appends bytes taken from
+            // `&str` values, so `raw` is valid UTF-8 and every offset falls on
+            // a UTF-8 character boundary.
+            let leaf = unsafe { Utf8Values::new_unchecked(offsets, raw) };
+            Ok(IrColumn::from_utf8(leaf, None)?)
+        } else {
+            // SAFETY: the final offset equals `raw.len()`.
+            let leaf = unsafe { BinaryValues::new_unchecked(offsets, raw) };
+            Ok(IrColumn::from_binary(leaf, None)?)
+        }
     }
 }
 
-impl ParquetType for Vec<u8> {
-    fn data_type() -> IrType {
-        IrType::Binary
-    }
+/// Builder for variable-length UTF-8 string values (`IrType::Utf8`).
+pub type StrBuilder = OffsetBytesBuilder<true>;
+
+/// Builder for variable-length binary values (`IrType::Binary`).
+pub type BytesBuilder = OffsetBytesBuilder<false>;
+
+macro_rules! impl_offset_bytes {
+    ($($ty:ty => ($utf8:literal, $data_type:expr, |$v:ident| $as_bytes:expr)),+ $(,)?) => {$(
+        impl ParquetType for $ty {
+            fn data_type() -> IrType {
+                $data_type
+            }
+        }
+
+        impl ParquetListElement for $ty {}
+
+        impl ColumnBuilder<$ty> for OffsetBytesBuilder<$utf8> {
+            fn reserve(&mut self, additional: usize) {
+                self.offsets.reserve(additional);
+            }
+
+            #[inline]
+            fn push(&mut self, $v: &$ty) -> Result<()> {
+                self.push_raw($as_bytes)
+            }
+
+            #[inline]
+            fn push_null_slot(&mut self) {
+                self.push_empty();
+            }
+
+            #[inline]
+            fn len(&self) -> usize {
+                self.row_len()
+            }
+
+            fn finish(&mut self) -> Result<IrColumn> {
+                self.finish_col()
+            }
+        }
+
+        impl ParquetValueWrite for $ty {
+            type Builder = OffsetBytesBuilder<$utf8>;
+        }
+    )+};
 }
 
-impl ParquetListElement for Vec<u8> {}
-
-impl ColumnBuilder<Vec<u8>> for BytesBuilder {
-    fn reserve(&mut self, additional: usize) {
-        self.offsets.reserve(additional);
-    }
-
-    #[inline]
-    fn push(&mut self, value: &Vec<u8>) -> Result<()> {
-        self.push_slice(value.as_slice())
-    }
-
-    #[inline]
-    fn push_null_slot(&mut self) {
-        self.push_empty();
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
-    }
-
-    fn finish(&mut self) -> Result<IrColumn> {
-        self.finish_col()
-    }
-}
-
-impl ParquetValueWrite for Vec<u8> {
-    type Builder = BytesBuilder;
-}
-
-impl ParquetType for &[u8] {
-    fn data_type() -> IrType {
-        IrType::Binary
-    }
-}
-
-impl ParquetListElement for &[u8] {}
-
-impl ColumnBuilder<&[u8]> for BytesBuilder {
-    fn reserve(&mut self, additional: usize) {
-        self.offsets.reserve(additional);
-    }
-
-    #[inline]
-    fn push(&mut self, value: &&[u8]) -> Result<()> {
-        self.push_slice(value)
-    }
-
-    #[inline]
-    fn push_null_slot(&mut self) {
-        self.push_empty();
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
-    }
-
-    fn finish(&mut self) -> Result<IrColumn> {
-        self.finish_col()
-    }
-}
-
-impl ParquetValueWrite for &[u8] {
-    type Builder = BytesBuilder;
-}
-
-impl ParquetType for Bytes {
-    fn data_type() -> IrType {
-        IrType::Binary
-    }
-}
-
-impl ParquetListElement for Bytes {}
-
-impl ColumnBuilder<Bytes> for BytesBuilder {
-    fn reserve(&mut self, additional: usize) {
-        self.offsets.reserve(additional);
-    }
-
-    #[inline]
-    fn push(&mut self, value: &Bytes) -> Result<()> {
-        self.push_slice(value.as_ref())
-    }
-
-    #[inline]
-    fn push_null_slot(&mut self) {
-        self.push_empty();
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
-    }
-
-    fn finish(&mut self) -> Result<IrColumn> {
-        self.finish_col()
-    }
-}
-
-impl ParquetValueWrite for Bytes {
-    type Builder = BytesBuilder;
-}
+impl_offset_bytes!(
+    String  => (true,  IrType::Utf8,   |v| v.as_bytes()),
+    &str    => (true,  IrType::Utf8,   |v| v.as_bytes()),
+    Vec<u8> => (false, IrType::Binary, |v| v.as_slice()),
+    &[u8]   => (false, IrType::Binary, |v| v),
+    Bytes   => (false, IrType::Binary, |v| v.as_ref()),
+);
 
 /// Builder for fixed-width byte arrays (`IrType::FixedSizeBinary(N)`).
 #[derive(Debug, Default)]
@@ -603,13 +443,49 @@ impl<B: Default> Default for ListBuilder<B> {
     }
 }
 
+fn list_data_type<T: ParquetListElement>() -> IrType {
+    IrType::List(Box::new(IrField::new(
+        "element",
+        T::data_type(),
+        T::NULLABLE,
+    )))
+}
+
+impl<B> ListBuilder<B> {
+    fn push_slice<T>(&mut self, items: &[T]) -> Result<()>
+    where
+        B: ColumnBuilder<T>,
+    {
+        self.child.reserve(items.len());
+        for item in items {
+            self.child.push(item)?;
+        }
+        let end = i32::try_from(self.child.len())
+            .map_err(|_| overflow_i32("list column", self.child.len()))?;
+        self.offsets.push(end);
+        Ok(())
+    }
+
+    fn push_empty(&mut self) {
+        let last = *self.offsets.last().unwrap_or(&0);
+        self.offsets.push(last);
+    }
+
+    fn finish_col<T>(&mut self) -> Result<IrColumn>
+    where
+        B: ColumnBuilder<T>,
+    {
+        let len = self.offsets.len().saturating_sub(1);
+        let offsets = std::mem::replace(&mut self.offsets, vec![0]);
+        let child = self.child.finish()?;
+        let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
+        Ok(IrColumn::from_list(offsets, child, None)?)
+    }
+}
+
 impl<T: ParquetListElement> ParquetType for Vec<T> {
     fn data_type() -> IrType {
-        IrType::List(Box::new(IrField::new(
-            "element",
-            T::data_type(),
-            T::NULLABLE,
-        )))
+        list_data_type::<T>()
     }
 }
 
@@ -625,19 +501,11 @@ where
     }
 
     fn push(&mut self, value: &Vec<T>) -> Result<()> {
-        self.child.reserve(value.len());
-        for item in value {
-            self.child.push(item)?;
-        }
-        let end = i32::try_from(self.child.len())
-            .map_err(|_| overflow_i32("list column", self.child.len()))?;
-        self.offsets.push(end);
-        Ok(())
+        self.push_slice(value.as_slice())
     }
 
     fn push_null_slot(&mut self) {
-        let last = *self.offsets.last().unwrap_or(&0);
-        self.offsets.push(last);
+        self.push_empty();
     }
 
     fn len(&self) -> usize {
@@ -645,11 +513,7 @@ where
     }
 
     fn finish(&mut self) -> Result<IrColumn> {
-        let len = self.offsets.len().saturating_sub(1);
-        let offsets = std::mem::replace(&mut self.offsets, vec![0]);
-        let child = self.child.finish()?;
-        let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
-        Ok(IrColumn::from_list(offsets, child, None)?)
+        self.finish_col::<T>()
     }
 }
 
@@ -659,11 +523,7 @@ impl<T: ParquetListElement + ParquetValueWrite> ParquetValueWrite for Vec<T> {
 
 impl<T: ParquetListElement> ParquetType for &[T] {
     fn data_type() -> IrType {
-        IrType::List(Box::new(IrField::new(
-            "element",
-            T::data_type(),
-            T::NULLABLE,
-        )))
+        list_data_type::<T>()
     }
 }
 
@@ -679,19 +539,11 @@ where
     }
 
     fn push(&mut self, value: &&[T]) -> Result<()> {
-        self.child.reserve(value.len());
-        for item in *value {
-            self.child.push(item)?;
-        }
-        let end = i32::try_from(self.child.len())
-            .map_err(|_| overflow_i32("list column", self.child.len()))?;
-        self.offsets.push(end);
-        Ok(())
+        self.push_slice(value)
     }
 
     fn push_null_slot(&mut self) {
-        let last = *self.offsets.last().unwrap_or(&0);
-        self.offsets.push(last);
+        self.push_empty();
     }
 
     fn len(&self) -> usize {
@@ -699,11 +551,7 @@ where
     }
 
     fn finish(&mut self) -> Result<IrColumn> {
-        let len = self.offsets.len().saturating_sub(1);
-        let offsets = std::mem::replace(&mut self.offsets, vec![0]);
-        let child = self.child.finish()?;
-        let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
-        Ok(IrColumn::from_list(offsets, child, None)?)
+        self.finish_col::<T>()
     }
 }
 

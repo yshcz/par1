@@ -60,10 +60,6 @@ impl<'a> ColumnInput for TestArrowInput<'a> {
             .map(|n| (n.buffer(), n.offset()))
     }
 
-    fn has_list_view(&self) -> bool {
-        false
-    }
-
     fn leaf_type(&self) -> Result<IrType> {
         ir_data_type(self.0.data_type())
     }
@@ -175,5 +171,5 @@ pub(crate) fn schema(schema: &ArrowSchema) -> Arc<IrSchema> {
 pub(crate) fn leaves(field: &Field, array: &ArrayRef) -> Vec<WriteLeaf> {
     let expected = ir_field(field).unwrap();
     let data = array.to_data();
-    shred_column(&expected, TestArrowInput(&data), true).unwrap()
+    shred_column(&expected, TestArrowInput(&data)).unwrap()
 }

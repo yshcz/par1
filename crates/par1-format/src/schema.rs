@@ -472,25 +472,28 @@ impl PrimitiveTypeBuilder<'_> {
 
     fn check_logical_type(&self, logical_type: &LogicalType) -> Result<()> {
         let name = self.name;
+        if let LogicalType::Decimal(decimal) = logical_type {
+            if self.scale != Some(decimal.scale) {
+                return Err(general(format!(
+                    "DECIMAL logical type scale {} must match scale {:?} for field '{name}'",
+                    decimal.scale, self.scale
+                )));
+            }
+            if self.precision != Some(decimal.precision) {
+                return Err(general(format!(
+                    "DECIMAL logical type precision {} must match precision {:?} for field '{name}'",
+                    decimal.precision, self.precision
+                )));
+            }
+            return self.check_decimal_precision_scale();
+        }
+        if logical_type_applies(logical_type, self.physical_type, self.length) {
+            return Ok(());
+        }
         match (logical_type, self.physical_type) {
             (LogicalType::Map | LogicalType::List | LogicalType::File, _) => Err(general(format!(
                 "{logical_type:?} cannot be applied to a primitive type for field '{name}'"
             ))),
-            (LogicalType::Decimal(decimal), _) => {
-                if self.scale != Some(decimal.scale) {
-                    return Err(general(format!(
-                        "DECIMAL logical type scale {} must match scale {:?} for field '{name}'",
-                        decimal.scale, self.scale
-                    )));
-                }
-                if self.precision != Some(decimal.precision) {
-                    return Err(general(format!(
-                        "DECIMAL logical type precision {} must match precision {:?} for field '{name}'",
-                        decimal.precision, self.precision
-                    )));
-                }
-                self.check_decimal_precision_scale()
-            }
             (
                 LogicalType::Time(TimeType {
                     unit: TimeUnit::MILLIS,
@@ -500,38 +503,9 @@ impl PrimitiveTypeBuilder<'_> {
             ) => Err(general(format!(
                 "Cannot use millisecond unit on INT64 type for field '{name}'"
             ))),
-            (
-                LogicalType::Date
-                | LogicalType::Time(TimeType {
-                    unit: TimeUnit::MILLIS,
-                    ..
-                }),
-                PhysicalType::INT32,
-            )
-            | (LogicalType::Time(_) | LogicalType::Timestamp(_), PhysicalType::INT64)
-            | (
-                LogicalType::Enum
-                | LogicalType::String
-                | LogicalType::Json
-                | LogicalType::Bson
-                | LogicalType::Geometry(_)
-                | LogicalType::Geography(_),
-                PhysicalType::BYTE_ARRAY,
-            )
-            | (LogicalType::Unknown | LogicalType::_Unknown { .. }, _) => Ok(()),
-            (LogicalType::Integer(int), PhysicalType::INT32) if int.bit_width <= 32 => Ok(()),
-            (LogicalType::Integer(int), PhysicalType::INT64) if int.bit_width == 64 => Ok(()),
-            (LogicalType::Uuid, PhysicalType::FIXED_LEN_BYTE_ARRAY) if self.length == Some(16) => {
-                Ok(())
-            }
             (LogicalType::Uuid, PhysicalType::FIXED_LEN_BYTE_ARRAY) => Err(general(format!(
                 "UUID cannot annotate field '{name}' because it is not a FIXED_LEN_BYTE_ARRAY(16) field"
             ))),
-            (LogicalType::Float16, PhysicalType::FIXED_LEN_BYTE_ARRAY)
-                if self.length == Some(2) =>
-            {
-                Ok(())
-            }
             (LogicalType::Float16, PhysicalType::FIXED_LEN_BYTE_ARRAY) => Err(general(format!(
                 "FLOAT16 cannot annotate field '{name}' because it is not a FIXED_LEN_BYTE_ARRAY(2) field"
             ))),

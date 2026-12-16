@@ -12,7 +12,8 @@ use par1_ir::schema::IrType;
 use super::super::*;
 use crate::page::{PageMetrics, Pages};
 use crate::selection::{RowSelection, RowSelector, WindowSelection};
-use crate::value::bytes::{MAX_BATCH_PINNED_WASTE_BYTES, Views};
+use crate::value::bytes::{MAX_BATCH_PINNED_WASTE_BYTES, Utf8Policy, ViewRetentionBudget, Views};
+use crate::value::extent::{decide_buf_mode, estimate_pinned_bytes};
 use crate::value::fixed::{Fixed, Native};
 
 #[test]
@@ -167,7 +168,7 @@ fn zero_copy_plain_views_multi_batch_and_nullable() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
         let b0 = leaf.read_rows(4096).unwrap();
         let b1 = leaf.read_rows(rows - 4096).unwrap();
         assert!(leaf.page.as_ref().is_none_or(PageDecoder::is_exhausted));
@@ -252,7 +253,7 @@ fn zero_copy_plain_views_multi_batch_and_nullable() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(Utf8Policy::Strict));
         let b0 = leaf.read_rows(4096).unwrap();
         let b1 = leaf.read_rows(rows - 4096).unwrap();
         let mut got = extract_views(&b0);
@@ -436,10 +437,7 @@ fn prefix_bounded_select_fixed_and_views_skips_dead_tail_across_codecs() {
             );
             let (col, consumed) = leaf.read_selected_rows(sel, &IrType::Int64, true).unwrap();
             assert_eq!(consumed, rows);
-            let IrData::Int64(buf) = col.data() else {
-                panic!("expected Int64");
-            };
-            let vals = &buf.as_slice()[col.offset()..col.offset() + col.len()];
+            let vals = col.as_scalar_slice::<i64>().expect("expected Int64");
             let expected_ints: Vec<i64> = expected_rows.iter().map(|&r| ints[r]).collect();
             assert_eq!(vals, expected_ints.as_slice(), "{codec:?}");
 
@@ -451,7 +449,7 @@ fn prefix_bounded_select_fixed_and_views_skips_dead_tail_across_codecs() {
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
             let (col, consumed) = leaf
                 .read_selected_rows(sel, &IrType::Utf8View, true)
                 .unwrap();
@@ -529,10 +527,7 @@ fn prefix_bounded_select_fixed_and_views_skips_dead_tail_across_codecs() {
         assert_eq!(col.len(), scattered_indices.len());
         let nulls = col.mask().expect("first 500 rows are null");
         assert_eq!(nulls.null_count(), 5); // 0, 17, 63, 64, 300 are < 500
-        let IrData::Int64(buf) = col.data() else {
-            panic!("expected Int64");
-        };
-        let vals = &buf.as_slice()[col.offset()..col.offset() + col.len()];
+        let vals = col.as_scalar_slice::<i64>().expect("expected Int64");
         assert_eq!(vals[5], ints[999 - 500]);
         assert_eq!(vals[6], ints[1500 - 500]);
     }
@@ -671,16 +666,10 @@ fn materialized_fixed_width_zero_copy_multi_batch_nullable_and_skip() {
         let c0 = leaf.read_rows(8192).unwrap();
         let c1 = leaf.read_rows(rows - 8192).unwrap();
         assert!(c0.validity().is_none());
-        let IrData::Int64(b0) = c0.data() else {
-            panic!("expected Int64");
-        };
-        let v0 = &b0.as_slice()[c0.offset()..c0.offset() + c0.len()];
+        let v0 = c0.as_scalar_slice::<i64>().expect("expected Int64");
         assert_eq!(v0, &ints[..8192]);
         assert_eq!(c1.null_count(), 1024);
-        let IrData::Int64(b1) = c1.data() else {
-            panic!("expected Int64");
-        };
-        let s1 = &b1.as_slice()[c1.offset()..c1.offset() + c1.len()];
+        let s1 = c1.as_scalar_slice::<i64>().expect("expected Int64");
         assert!(s1[..1024].iter().all(|&x| x == 0));
         assert_eq!(&s1[1024..], &ints[8192..valid_count]);
     }
@@ -849,7 +838,7 @@ fn multi_batch_selective_views_direct_pack_streams_and_defers_skip() {
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
             let w0_sel = make_window_sel(4000, |i| (50..1200).contains(&i) && i % 23 == 0);
             let exp0: Vec<String> = (50..1200)
                 .filter(|&i| i % 23 == 0)
@@ -905,7 +894,7 @@ fn multi_batch_selective_views_direct_pack_streams_and_defers_skip() {
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
             let empty_4k = make_window_sel(4000, |_| false);
             let (c0, n0) = leaf
                 .read_selected_rows(&empty_4k, &IrType::Utf8View, true)
@@ -965,7 +954,7 @@ fn multi_batch_selective_views_direct_pack_streams_and_defers_skip() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
         let w0 = make_window_sel(4000, |i| i == 99 || i == 101);
         let (c0, _) = leaf
             .read_selected_rows(&w0, &IrType::Utf8View, true)
@@ -993,7 +982,7 @@ fn multi_batch_selective_views_direct_pack_streams_and_defers_skip() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
         let w0 = make_window_sel(4000, |i| i == 99);
         leaf.read_selected_rows(&w0, &IrType::Utf8View, true)
             .unwrap();
@@ -1020,7 +1009,7 @@ fn multi_batch_selective_views_direct_pack_streams_and_defers_skip() {
         4 << 20,
         false,
     );
-    let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+    let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
     let w0 = make_window_sel(4000, |i| i == 10 || i == 3990);
     let (c0, _) = leaf
         .read_selected_rows(&w0, &IrType::Utf8View, true)
@@ -1091,29 +1080,20 @@ fn multi_batch_selective_fixed_materialized_and_deferred_parsed() {
             .read_selected_rows(&all_4k, &IrType::Int64, true)
             .unwrap();
         assert_eq!(n1, 4096);
-        let IrData::Int64(b1) = c1.data() else {
-            panic!("expected Int64");
-        };
-        let v1 = &b1.as_slice()[c1.offset()..c1.offset() + c1.len()];
+        let v1 = c1.as_scalar_slice::<i64>().expect("expected Int64");
         assert_eq!(v1, &ints[4096..8192]);
 
         let w2 = make_window_sel(4096, |i| i == 8 || i == 808);
         let (c2, n2) = leaf.read_selected_rows(&w2, &IrType::Int64, true).unwrap();
         assert_eq!(n2, 4096);
-        let IrData::Int64(b2) = c2.data() else {
-            panic!("expected Int64");
-        };
-        let v2 = &b2.as_slice()[c2.offset()..c2.offset() + c2.len()];
+        let v2 = c2.as_scalar_slice::<i64>().expect("expected Int64");
         assert_eq!(v2, &[ints[8200], ints[9000]]);
 
         let w3 = make_window_sel(4096, |i| i == 712 || i == 4095);
         let (c3, n3) = leaf.read_selected_rows(&w3, &IrType::Int64, true).unwrap();
         assert_eq!(n3, 4096);
         assert!(leaf.page.is_none());
-        let IrData::Int64(b3) = c3.data() else {
-            panic!("expected Int64");
-        };
-        let v3 = &b3.as_slice()[c3.offset()..c3.offset() + c3.len()];
+        let v3 = c3.as_scalar_slice::<i64>().expect("expected Int64");
         assert_eq!(v3, &[ints[13_000], ints[16_383]]);
 
         // B. Nullable Data Page v2 across all-null, valid, and empty tail windows.
@@ -1158,10 +1138,7 @@ fn multi_batch_selective_fixed_materialized_and_deferred_parsed() {
         let (c1, n1) = leaf.read_selected_rows(&w1, &IrType::Int64, true).unwrap();
         assert_eq!(n1, 4096);
         assert!(c1.validity().is_none());
-        let IrData::Int64(b1) = c1.data() else {
-            panic!("expected Int64");
-        };
-        let v1 = &b1.as_slice()[c1.offset()..c1.offset() + c1.len()];
+        let v1 = c1.as_scalar_slice::<i64>().expect("expected Int64");
         assert_eq!(v1, &[ints[0], ints[404], ints[904]]);
 
         let empty_8k = make_window_sel(8192, |_| false);
@@ -1317,10 +1294,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                 );
                 let col = leaf.read_rows(rows).unwrap();
                 assert_eq!(col.len(), rows, "max_def={max_def} fmt={fmt}");
-                let IrData::Int32(buf) = col.data() else {
-                    panic!("expected Int32");
-                };
-                let slice = &buf.as_slice()[col.offset()..col.offset() + col.len()];
+                let slice = col.as_scalar_slice::<i32>().expect("expected Int32");
                 if is_all_max {
                     assert!(col.validity().is_none(), "all-max must omit nulls");
                 }
@@ -1409,11 +1383,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                             .iter()
                             .filter_map(|&e| e.filter(|v| (-50..=250).contains(v)))
                             .collect();
-                        let IrData::Int32(buf) = out_col.data() else {
-                            panic!("expected Int32");
-                        };
-                        let vs =
-                            &buf.as_slice()[out_col.offset()..out_col.offset() + out_col.len()];
+                        let vs = out_col.as_scalar_slice::<i32>().expect("expected Int32");
                         assert_eq!(vs, want_vals.as_slice());
                     }
                 }
@@ -1477,7 +1447,8 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, max_def, Views::new(true));
+            let mut leaf =
+                FlatLeaf::new(pages, rows as u64, max_def, Views::new(Utf8Policy::Strict));
             let FilterStep::Consumed(mask) = leaf
                 .filter_bytes_rows(
                     &WindowSelection::All(rows),
@@ -1545,10 +1516,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
             target_type: IrType::Int32,
         };
         let mut eval_eq_20 = |col: &IrColumn| -> Result<Bitmap> {
-            let IrData::Int32(buf) = col.data() else {
-                panic!("expected Int32");
-            };
-            let vs = &buf.as_slice()[col.offset()..col.offset() + col.len()];
+            let vs = col.as_scalar_slice::<i32>().expect("expected Int32");
             let mut b = BitBufferBuilder::new(col.len());
             for &v in vs {
                 b.append(v == 20);
@@ -1589,10 +1557,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
             assert_eq!(got, want, "filter_dict max_def={max_def} mode={mode:?}");
             if mode == DictFilterMode::Select {
                 let col = selected.unwrap();
-                let IrData::Int32(buf) = col.data() else {
-                    panic!("expected Int32");
-                };
-                let vs = &buf.as_slice()[col.offset()..col.offset() + col.len()];
+                let vs = col.as_scalar_slice::<i32>().expect("expected Int32");
                 assert!(vs.iter().all(|&v| v == 20));
                 assert_eq!(col.len(), want.iter().filter(|&&b| b).count());
             }

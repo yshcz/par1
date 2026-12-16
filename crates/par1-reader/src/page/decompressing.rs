@@ -15,7 +15,7 @@ use bytes::Bytes;
 use par1_compress::{Decompressor, StreamBuf, StreamState};
 use par1_format::errors::Result;
 
-use super::pool::{PageBuffer, PagePool};
+use super::pool::{PageBuffer, PagePool, PooledDecompressor};
 use super::{Body, Pages, SharedPageCache, general, reserve_page};
 
 /// Incremental decompression handle for a single compressed page body backed
@@ -33,8 +33,7 @@ pub(crate) struct DecompressingPage {
     file_offset: u64,
     state: StreamState,
     buf: StreamBuf,
-    decompressor: Option<Decompressor>,
-    pool: Arc<PagePool>,
+    decompressor: PooledDecompressor<Arc<PagePool>>,
     shared_pages: Option<(Arc<SharedPageCache>, usize)>,
 }
 
@@ -84,12 +83,49 @@ impl DecompressingPage {
         self.buf.is_failed()
     }
 
+    /// Fills this page until at least `target_total.min(self.uncompressed_size())`
+    /// bytes of the page body (including any v2 level prefix) are decoded and
+    /// initialized, returning the updated [`Self::avail_len`].
+    pub(crate) fn fill_to(&mut self, target_total: usize) -> Result<usize> {
+        if self.buf.is_failed() {
+            return Err(general(
+                "cannot fill a decompressing page after a previous decompression error".to_string(),
+            ));
+        }
+        let total = self.uncompressed_size();
+        let target_total = target_total.min(total);
+        if self.is_done() {
+            return Ok(self.avail_len());
+        }
+        if self.avail_len() >= target_total && target_total < total {
+            return Ok(self.avail_len());
+        }
+
+        let levels_len = self.buf.prefix_len();
+        let values_target = target_total.saturating_sub(levels_len);
+        let raw_values = &self.raw[levels_len..];
+
+        self.decompressor.fill_stream_to(
+            &mut self.state,
+            raw_values,
+            &mut self.buf,
+            values_target,
+        )?;
+        Ok(self.avail_len())
+    }
+
+    /// Fills this page to the end of the page body and verifies full-page
+    /// decompression.
+    pub(crate) fn finish(&mut self) -> Result<usize> {
+        self.fill_to(self.uncompressed_size())
+    }
+
     /// Seals the initialized prefix `[0..avail_len()]` into a pooled
     /// immutable [`PageBuffer`], rejecting streams that failed decompression.
     pub(crate) fn into_page_buffer(mut self) -> Result<PageBuffer> {
         let done = self.is_done();
         let (vec, len) = self.buf.take_vec()?;
-        let buffer = PageBuffer::from_pooled(vec, len, &self.pool);
+        let buffer = PageBuffer::from_pooled(vec, len, self.decompressor.pool());
         if done && let Some((cache, leaf)) = self.shared_pages.take() {
             cache.insert(leaf, self.file_offset, buffer.clone());
         }
@@ -99,9 +135,7 @@ impl DecompressingPage {
 
 impl Drop for DecompressingPage {
     fn drop(&mut self) {
-        if let Some(dec) = self.decompressor.take() {
-            self.pool.release_decompressor(dec);
-        }
+        let pool = self.decompressor.pool();
         if self.is_done()
             && !self.buf.is_failed()
             && let Some((cache, leaf)) = self.shared_pages.take()
@@ -110,7 +144,7 @@ impl Drop for DecompressingPage {
             cache.insert(
                 leaf,
                 self.file_offset,
-                PageBuffer::from_pooled(vec, len, &self.pool),
+                PageBuffer::from_pooled(vec, len, pool),
             );
             return;
         }
@@ -118,13 +152,13 @@ impl Drop for DecompressingPage {
         if vec.capacity() == 0 {
             return;
         }
-        self.pool.release(vec);
+        pool.release(vec);
     }
 }
 
 impl Pages {
     /// Whether `body` can be incrementally decompressed via
-    /// [`Self::begin_decompress`] and [`Self::fill_decompressing_to`]
+    /// [`Self::begin_decompress`] and [`DecompressingPage::fill_to`]
     /// (`SNAPPY`, `LZ4_RAW`, `ZSTD`).
     ///
     /// Returns `false` when the page is already cached in `shared_pages` so
@@ -154,11 +188,10 @@ impl Pages {
         let len = body.uncompressed_size;
         let codec = self.codec;
         let verify_checksums = self.verify_checksums;
-        let pool = Arc::clone(self.ensure_pool());
-        let mut decompressor = pool.checkout_decompressor(codec)?;
+        let mut decompressor = self.ensure_pool().checkout_decompressor_owned(codec)?;
         let state = decompressor.begin_stream(values, values_len, verify_checksums)?;
 
-        let vec = match pool.acquire(len) {
+        let vec = match decompressor.pool().acquire(len) {
             Some(v) => v,
             None => {
                 let mut v = Vec::new();
@@ -174,49 +207,8 @@ impl Pages {
             file_offset: body.file_offset,
             state,
             buf,
-            decompressor: Some(decompressor.into_inner()),
-            pool,
+            decompressor,
             shared_pages: self.shared_pages.clone(),
         }))
-    }
-
-    /// Fills `page` until at least `target_total.min(page.uncompressed_size())`
-    /// bytes of the page body (including any v2 level prefix) are decoded and
-    /// initialized, returning the updated `page.avail_len()`.
-    pub(crate) fn fill_decompressing_to(
-        &self,
-        page: &mut DecompressingPage,
-        target_total: usize,
-    ) -> Result<usize> {
-        if page.buf.is_failed() {
-            return Err(general(
-                "cannot fill a decompressing page after a previous decompression error".to_string(),
-            ));
-        }
-        let total = page.uncompressed_size();
-        let target_total = target_total.min(total);
-        if page.is_done() {
-            return Ok(page.avail_len());
-        }
-        if page.avail_len() >= target_total && target_total < total {
-            return Ok(page.avail_len());
-        }
-
-        let decompressor = page
-            .decompressor
-            .as_mut()
-            .expect("DecompressingPage owns its checked-out decompressor");
-        let levels_len = page.buf.prefix_len();
-        let values_target = target_total.saturating_sub(levels_len);
-        let raw_values = &page.raw[levels_len..];
-
-        decompressor.fill_stream_to(&mut page.state, raw_values, &mut page.buf, values_target)?;
-        Ok(page.avail_len())
-    }
-
-    /// Fills `page` to the end of the page body and verifies full-page
-    /// decompression.
-    pub(crate) fn finish_decompressing(&self, page: &mut DecompressingPage) -> Result<usize> {
-        self.fill_decompressing_to(page, page.uncompressed_size())
     }
 }

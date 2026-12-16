@@ -260,10 +260,9 @@ fn check_read(r: &Rows, row: usize, batch: &LeafBatch, levels: LeafLevels<'_>) {
         value += usize::from(d == 3);
     }
     let got = batch.values.as_ref().unwrap();
-    let par1_ir::IrData::Int32(buf) = got.data() else {
-        panic!("expected Int32 leaf storage");
-    };
-    let values = &buf.as_slice()[got.offset()..got.offset() + got.len()];
+    let values = got
+        .as_scalar_slice::<i32>()
+        .expect("expected Int32 leaf storage");
     let mask = got.mask();
     assert!(
         values
@@ -1110,7 +1109,7 @@ fn estimates_bound_the_arrays_at_any_depth_inner() {
         assert!(file.len() < 64 << 10, "{}", file.len());
         let metadata = ParquetReader::open_metadata(&file, OpenOptions::default())
             .unwrap()
-            .with_schema_hint(&par1_arrow::schema_hint(batch.schema_ref()).unwrap())
+            .with_schema_hint(&par1_arrow::schema_from_arrow(batch.schema_ref()).unwrap())
             .unwrap();
         let budget = BatchBudget::new(1, 1 << 30);
         let mut reader = nested_reader(&metadata, &file, 0, &budget);

@@ -6,16 +6,15 @@ use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::{Bitmap, IrColumn};
 
 use super::super::{FilterMode, FilterStep, FlatLeaf};
-use super::pred::match_bytes_pred;
-use super::scan::{eval_plain_chunked, walk_plain_empty};
+use super::scan::{filter_plain_chunked, walk_plain_empty};
 use super::sink::{ChunkViewSink, plain_view};
-use crate::filter::compile::BytesPred;
+use crate::filter::compile::{BytesPred, CmpPred};
 use crate::filter::pattern::{CompiledContains, LoweredLike, compile_like};
 use crate::page::Pages;
 use crate::selection::WindowSelection;
 use crate::value::Batch;
-use crate::value::bytes::Views;
 use crate::value::bytes::plain_source::SliceSource;
+use crate::value::bytes::{Utf8Policy, Views};
 
 impl FlatLeaf {
     fn test_filter_bytes(
@@ -200,7 +199,7 @@ fn chunked_inverted_engine_prevents_boundary_false_positives_and_checks_utf8() {
                 let mut batch = Batch::default();
                 let mut hits = Vec::new();
                 let mut sink = ChunkViewSink::None;
-                let end = eval_plain_chunked(
+                let end = filter_plain_chunked(
                     &mut SliceSource::new(&data),
                     0,
                     vals.len(),
@@ -218,7 +217,7 @@ fn chunked_inverted_engine_prevents_boundary_false_positives_and_checks_utf8() {
                 let got = bits(&out.finish_bitmap());
                 let expected: Vec<bool> = vals
                     .iter()
-                    .map(|v| v.map_or(null_allowed, |b| match_bytes_pred(b, pred)))
+                    .map(|v| v.map_or(null_allowed, |b| pred.matches_slice(b)))
                     .collect();
                 assert_eq!(got, expected, "nullable={nullable} pred={pred:?}");
             }
@@ -235,7 +234,7 @@ fn chunked_inverted_engine_prevents_boundary_false_positives_and_checks_utf8() {
     let mut hits = Vec::new();
     let mut sink = ChunkViewSink::None;
     assert!(
-        eval_plain_chunked(
+        filter_plain_chunked(
             &mut SliceSource::new(&bad_data),
             0,
             2,
@@ -252,7 +251,7 @@ fn chunked_inverted_engine_prevents_boundary_false_positives_and_checks_utf8() {
     );
     let mut out2 = BitBufferBuilder::new(2);
     assert!(
-        eval_plain_chunked(
+        filter_plain_chunked(
             &mut SliceSource::new(&bad_data),
             0,
             2,
@@ -366,7 +365,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
     }
 
     let contains_google = BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"google")));
-    let not_empty = BytesPred::NotEq(Bytes::new());
+    let not_empty = BytesPred::Cmp(CmpPred::NotEq(Bytes::new()));
 
     for (codec, codec_id) in [
         (Compression::SNAPPY, CompressionCodec::SNAPPY),
@@ -386,7 +385,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
         let mut all_mask = Vec::new();
         let mut all_strings = Vec::new();
         for _ in 0..3 {
@@ -437,7 +436,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
         let (m, col) = leaf
             .test_filter_bytes(
                 &narrow_sel,
@@ -475,7 +474,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
         let (m, col) = leaf
             .test_filter_bytes(
                 &narrow_sel,
@@ -510,7 +509,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, sp_rows as u64, 0, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, sp_rows as u64, 0, Views::new(Utf8Policy::Strict));
         let mut sp_mask = Vec::new();
         let mut sp_strings = Vec::new();
         while sp_mask.len() < sp_rows {
@@ -542,7 +541,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
         let (m0, c0) = leaf
             .test_filter_bytes(
                 &WindowSelection::All(6000),
@@ -601,7 +600,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, rows as u64, 0, Views::new(Utf8Policy::Strict));
         let (m, _) = leaf
             .test_filter_bytes(
                 &WindowSelection::All(1000),
@@ -819,7 +818,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(Utf8Policy::Strict));
             let mut got_mask = Vec::new();
             let mut got_vals = Vec::new();
             while got_mask.len() < rows {
@@ -850,7 +849,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
             assert_eq!(got_mask, exp_mask);
             assert_eq!(got_vals, exp_vals);
 
-            // B. PageStage::Decompressing -> eval_nulls (deferred_value_skips > 0) -> skip -> materialize_page.
+            // B. PageStage::Decompressing -> filter_nulls_rows (deferred_value_skips > 0) -> skip -> materialize_page.
             let pages = Pages::new(
                 chunk.clone(),
                 0,
@@ -859,7 +858,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(Utf8Policy::Strict));
             let (m0, _) = leaf
                 .test_filter_bytes(
                     &WindowSelection::All(600),
@@ -875,7 +874,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                 .map(|v| v.as_deref().is_some_and(|s| s.contains("google")))
                 .collect();
             assert_eq!(bits(&m0), exp0);
-            // `eval_nulls` accumulates `deferred_value_skips > 0` on PageStage::Decompressing.
+            // `filter_nulls_rows` accumulates `deferred_value_skips > 0` on PageStage::Decompressing.
             let nulls_m = leaf.filter_nulls_rows(500, false).unwrap();
             assert_eq!(bits(&nulls_m), valid[600..1100]);
             // `materialize_page` via `read_rows` must flush deferred skips accurately.
@@ -891,7 +890,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
                 4 << 20,
                 false,
             );
-            let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(true));
+            let mut leaf = FlatLeaf::new(pages, rows as u64, 1, Views::new(Utf8Policy::Strict));
             let _ = leaf
                 .test_filter_bytes(
                     &WindowSelection::All(400),
@@ -907,7 +906,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         }
     }
 
-    // D. `eval_plain_chunked`: invalid UTF-8 in tile 1 must take
+    // D. `filter_plain_chunked`: invalid UTF-8 in tile 1 must take
     //    precedence over a corrupt LZ4_RAW / ZSTD second tile.
     for (codec, codec_id) in [
         (Compression::LZ4_RAW, CompressionCodec::LZ4_RAW),
@@ -971,7 +970,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
             4 << 20,
             false,
         );
-        let mut leaf = FlatLeaf::new(pages, n_rows as u64, 0, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, n_rows as u64, 0, Views::new(Utf8Policy::Strict));
         let err = leaf
             .test_filter_bytes(
                 &WindowSelection::All(n_rows),
@@ -1028,7 +1027,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         4 << 20,
         false,
     );
-    let mut leaf = FlatLeaf::new(pages, uncomp_rows as u64, 0, Views::new(true));
+    let mut leaf = FlatLeaf::new(pages, uncomp_rows as u64, 0, Views::new(Utf8Policy::Strict));
     let (m, col) = leaf
         .test_filter_bytes(
             &WindowSelection::All(uncomp_rows),
@@ -1102,7 +1101,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         (buffers[0].as_bytes().as_ptr(), buffers[0].len())
     }
 
-    let not_empty = BytesPred::NotEq(Bytes::new());
+    let not_empty = BytesPred::Cmp(CmpPred::NotEq(Bytes::new()));
     let contains_google = BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"google")));
     let not_contains_google =
         BytesPred::NotContains(CompiledContains::new(Bytes::from_static(b"google")));
@@ -1132,7 +1131,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         4 << 20,
         false,
     );
-    let mut leaf = FlatLeaf::new(pages, dense_rows as u64, 0, Views::new(true));
+    let mut leaf = FlatLeaf::new(pages, dense_rows as u64, 0, Views::new(Utf8Policy::Strict));
     let (_, c0) = leaf
         .test_filter_bytes(
             &WindowSelection::All(3_000),
@@ -1179,7 +1178,12 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         4 << 20,
         false,
     );
-    let mut tiny_leaf = FlatLeaf::new(tiny_pages, dense_rows as u64, 0, Views::new(true));
+    let mut tiny_leaf = FlatLeaf::new(
+        tiny_pages,
+        dense_rows as u64,
+        0,
+        Views::new(Utf8Policy::Strict),
+    );
     let (_, tiny_col) = tiny_leaf
         .test_filter_bytes(
             &WindowSelection::All(64),
@@ -1218,7 +1222,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         let sp_chunk = v1_chunk(&sp_raw, sp_rows, codec);
         let decomp = codec.and_then(|_| Decompressor::try_new(CompressionCodec::SNAPPY).unwrap());
         let pages = Pages::new(sp_chunk, 0, sp_rows as u64, decomp, 4 << 20, false);
-        let mut leaf = FlatLeaf::new(pages, sp_rows as u64, 0, Views::new(true));
+        let mut leaf = FlatLeaf::new(pages, sp_rows as u64, 0, Views::new(Utf8Policy::Strict));
         let first = sp_rows / 2;
         let (_, s0) = leaf
             .test_filter_bytes(
@@ -1261,7 +1265,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     }
     let adap_chunk = v1_chunk(&adap_raw, adap_rows, None);
     let pages = Pages::new(adap_chunk, 0, adap_rows as u64, None, 4 << 20, false);
-    let mut leaf = FlatLeaf::new(pages, adap_rows as u64, 0, Views::new(true));
+    let mut leaf = FlatLeaf::new(pages, adap_rows as u64, 0, Views::new(Utf8Policy::Strict));
     let (_, a0) = leaf
         .test_filter_bytes(
             &WindowSelection::All(3_000),
@@ -1303,7 +1307,7 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
     }
     let cl_chunk = v1_chunk(&cl_raw, cl_rows, None);
     let pages = Pages::new(cl_chunk, 0, cl_rows as u64, None, 4 << 20, false);
-    let mut leaf = FlatLeaf::new(pages, cl_rows as u64, 0, Views::new(true));
+    let mut leaf = FlatLeaf::new(pages, cl_rows as u64, 0, Views::new(Utf8Policy::Strict));
     let (cl_m, cl_col) = leaf
         .test_filter_bytes(
             &WindowSelection::All(cl_rows),
@@ -1345,7 +1349,12 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         4 << 20,
         false,
     );
-    let mut leaf = FlatLeaf::new(pages, sp_uncomp_rows as u64, 0, Views::new(true));
+    let mut leaf = FlatLeaf::new(
+        pages,
+        sp_uncomp_rows as u64,
+        0,
+        Views::new(Utf8Policy::Strict),
+    );
     let (sp_m, sp_col) = leaf
         .test_filter_bytes(
             &WindowSelection::All(sp_uncomp_rows),
@@ -1374,7 +1383,6 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
     };
     use par1_format::types::{Compression, CompressionCodec};
 
-    use super::super::FlatLeafDecode;
     use crate::value::bytes::Offsets;
     use par1_ir::schema::IrType;
 
@@ -1477,7 +1485,7 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
 
     let contains_pred =
         BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"tile-test")));
-    let not_empty = BytesPred::NotEq(Bytes::new());
+    let not_empty = BytesPred::Cmp(CmpPred::NotEq(Bytes::new()));
 
     let sel_bools: BooleanBuffer = (0..rows)
         .map(|r| matches!(r, 0 | 10 | 2_900 | 3_100))
@@ -1503,7 +1511,12 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                 4 << 20,
                 false,
             );
-            let mut leaf_views = FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
+            let mut leaf_views = FlatLeaf::new(
+                pages,
+                rows as u64,
+                u8::from(v2),
+                Views::new(Utf8Policy::Strict),
+            );
             let col = leaf_views.read(rows).unwrap();
             assert_eq!(col.len(), rows);
 
@@ -1515,8 +1528,12 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                 4 << 20,
                 false,
             );
-            let mut leaf_off =
-                FlatLeaf::new(pages, rows as u64, u8::from(v2), Offsets::<i32>::new(true));
+            let mut leaf_off = FlatLeaf::new(
+                pages,
+                rows as u64,
+                u8::from(v2),
+                Offsets::<i32>::new(Utf8Policy::Strict),
+            );
             let col = leaf_off.read(rows).unwrap();
             assert_eq!(col.len(), rows);
 
@@ -1529,7 +1546,12 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                     4 << 20,
                     false,
                 );
-                let mut leaf = FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
+                let mut leaf = FlatLeaf::new(
+                    pages,
+                    rows as u64,
+                    u8::from(v2),
+                    Views::new(Utf8Policy::Strict),
+                );
                 let (m, _) = leaf
                     .test_filter_bytes(
                         &WindowSelection::All(rows),
@@ -1560,8 +1582,12 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                     4 << 20,
                     false,
                 );
-                let mut leaf_views =
-                    FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
+                let mut leaf_views = FlatLeaf::new(
+                    pages,
+                    rows as u64,
+                    u8::from(v2),
+                    Views::new(Utf8Policy::Strict),
+                );
                 assert!(
                     leaf_views.read(rows).is_err(),
                     "{codec:?} v2={v2} {name} Views::read must reject invalid UTF-8"
@@ -1576,8 +1602,12 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                     4 << 20,
                     false,
                 );
-                let mut leaf_off =
-                    FlatLeaf::new(pages, rows as u64, u8::from(v2), Offsets::<i32>::new(true));
+                let mut leaf_off = FlatLeaf::new(
+                    pages,
+                    rows as u64,
+                    u8::from(v2),
+                    Offsets::<i32>::new(Utf8Policy::Strict),
+                );
                 assert!(
                     leaf_off.read(rows).is_err(),
                     "{codec:?} v2={v2} {name} Offsets::read must reject invalid UTF-8"
@@ -1593,8 +1623,12 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                         4 << 20,
                         false,
                     );
-                    let mut leaf =
-                        FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
+                    let mut leaf = FlatLeaf::new(
+                        pages,
+                        rows as u64,
+                        u8::from(v2),
+                        Views::new(Utf8Policy::Strict),
+                    );
                     assert!(
                         leaf.test_filter_bytes(
                             &WindowSelection::All(rows),
@@ -1617,7 +1651,12 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                     4 << 20,
                     false,
                 );
-                let mut leaf = FlatLeaf::new(pages, rows as u64, u8::from(v2), Views::new(true));
+                let mut leaf = FlatLeaf::new(
+                    pages,
+                    rows as u64,
+                    u8::from(v2),
+                    Views::new(Utf8Policy::Strict),
+                );
                 assert!(
                     leaf.read_selected_rows(&sel_bad, &IrType::Utf8View, true)
                         .is_err(),

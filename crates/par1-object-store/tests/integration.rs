@@ -27,7 +27,7 @@ use par1_arrow::writer::{
     AsyncParquetWriter as ArrowAsyncWriter, Compression, WriteOptions as ArrowWriteOptions,
 };
 use par1_ir::schema::{IrField, IrSchema, IrType};
-use par1_ir::{IrBatch, IrColumn, IrData};
+use par1_ir::{IrBatch, IrColumn};
 use par1_object_store::{
     DEFAULT_MAX_CONCURRENCY, DEFAULT_PART_SIZE, ObjectStoreReader, ObjectStoreWriter,
 };
@@ -718,10 +718,8 @@ fn native_and_arrow_async_parquet_roundtrip_without_tokio() {
     let mut read_vals = Vec::new();
     while let Some(out) = block_on(reader.next_batch()).unwrap() {
         let col = &out.columns()[0];
-        let IrData::Int64(column) = col.data() else {
-            panic!("expected Int64 column");
-        };
-        read_vals.extend_from_slice(&column.as_slice()[col.offset()..col.offset() + col.len()]);
+        let values = col.as_scalar_slice::<i64>().expect("expected Int64 column");
+        read_vals.extend_from_slice(values);
     }
     assert_eq!(read_vals, vals);
 

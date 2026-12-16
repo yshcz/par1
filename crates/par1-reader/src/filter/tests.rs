@@ -12,11 +12,11 @@ use par1_ir::column::{Int256, Scalar};
 use par1_ir::offset::Offsets;
 use par1_ir::schema::{DictKey, FieldMatching, IrField, IrSchema, IrType, TimeUnit};
 use par1_ir::values::{DictKeys, Dictionary, SharedDict, Utf8Values};
-use par1_ir::{Bitmap, IrBatch, IrColumn, IrData, Validity};
+use par1_ir::{Bitmap, IrBatch, IrColumn, Validity};
 
 use super::compile::{
-    BytesPred, CompileCtl, F16, FilterPlan, FilterProg, MS_PER_DAY_I64, OrdPred, PruneCaps,
-    TypedPred, compile_pred, find_struct_leaf, resolve_target,
+    BytesPred, CmpPred, CompileCtl, CompiledPredKind, F16, FilterPlan, FilterProg, FloatPred,
+    MS_PER_DAY_I64, OrdPred, PruneCaps, TypedPred, compile_pred, find_struct_leaf, resolve_target,
 };
 use super::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use super::*;
@@ -138,7 +138,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         true,
     )
     .unwrap();
-    assert_eq!(compiled_true.pred, TypedPred::IsNull);
+    assert_eq!(compiled_true.kind, CompiledPredKind::IsNull);
     assert!(compiled_true.passes_null());
 
     // UInt8 Eq(-1), null_allowed = false -> AlwaysFalse.
@@ -150,7 +150,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         false,
     )
     .unwrap();
-    assert_eq!(compiled_false.pred, TypedPred::AlwaysFalse);
+    assert_eq!(compiled_false.kind, CompiledPredKind::AlwaysFalse);
     assert!(!compiled_false.passes_null());
 
     // Evaluate both against [0, NULL, 255, NULL].
@@ -185,7 +185,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     assert!(!cfs.is_statically_false());
     let merged = cfs.pruning_preds();
     assert_eq!(merged.len(), 1);
-    assert_eq!(merged[0].pred, TypedPred::IsNull);
+    assert_eq!(merged[0].kind, CompiledPredKind::IsNull);
 
     // IsNull AND Eq(7, null_allowed = false) -> statically_false!
     let cfs_contra = FilterPlan::compile(
@@ -357,7 +357,7 @@ fn float_sql_semantics_f16_f32_f64() {
         true,
     )
     .unwrap();
-    assert_eq!(f32_non_rep.pred, TypedPred::IsNull);
+    assert_eq!(f32_non_rep.kind, CompiledPredKind::IsNull);
 
     // f16: non-representable f32 Eq folds to AlwaysFalse / IsNull.
     let t16 = resolve_target(&ctx, &ColumnTarget::Name("f16".into())).unwrap();
@@ -369,7 +369,7 @@ fn float_sql_semantics_f16_f32_f64() {
         false,
     )
     .unwrap();
-    assert_eq!(f16_non_rep.pred, TypedPred::AlwaysFalse);
+    assert_eq!(f16_non_rep.kind, CompiledPredKind::AlwaysFalse);
 
     let f16_non_rep_null = compile_pred(
         &t16,
@@ -379,7 +379,7 @@ fn float_sql_semantics_f16_f32_f64() {
         true,
     )
     .unwrap();
-    assert_eq!(f16_non_rep_null.pred, TypedPred::IsNull);
+    assert_eq!(f16_non_rep_null.kind, CompiledPredKind::IsNull);
 
     // Exhaustive Float16 Range check against ALL 65,536 f16 bit patterns!
     let all_f16: Vec<F16> = (0u16..=u16::MAX).map(F16::from_bits).collect();
@@ -436,7 +436,7 @@ fn float_sql_semantics_f16_f32_f64() {
                 expected,
                 "f16 bits=0x{:04x} (val={vf}) mismatch for range lo={lo:?}, hi={hi:?}, compiled={:?}",
                 v.to_bits(),
-                compiled.pred
+                compiled.kind
             );
         }
     }
@@ -637,7 +637,13 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         false,
     )
     .unwrap();
-    assert_eq!(eq_empty_zero.pred, TypedPred::Decimal128(OrdPred::Eq(0)));
+    assert_eq!(
+        eq_empty_zero.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Decimal128(OrdPred::Eq(0)),
+            null_allowed: false,
+        }
+    );
     assert!(!eq_empty_zero.caps.bloom);
     assert!(eq_empty_zero.caps.stats_eq);
 
@@ -789,7 +795,7 @@ fn date64_from_int32_days_and_int64_ms() {
         true,
     )
     .unwrap();
-    assert_eq!(eq_neg1.pred, TypedPred::IsNull);
+    assert_eq!(eq_neg1.kind, CompiledPredKind::IsNull);
     assert_eq!(
         bools(&filter_column(&arr, None, &eq_neg1).unwrap()),
         vec![false, false, false, false, false, true]
@@ -804,7 +810,13 @@ fn date64_from_int32_days_and_int64_ms() {
         false,
     )
     .unwrap();
-    assert_eq!(eq_day_neg1.pred, TypedPred::Date64FromDays(OrdPred::Eq(-1)));
+    assert_eq!(
+        eq_day_neg1.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Date64FromDays(OrdPred::Eq(-1)),
+            null_allowed: false,
+        }
+    );
     assert_eq!(
         bools(&filter_column(&arr, None, &eq_day_neg1).unwrap()),
         vec![false, true, false, false, false, false]
@@ -823,7 +835,13 @@ fn date64_from_int32_days_and_int64_ms() {
         false,
     )
     .unwrap();
-    assert_eq!(r1.pred, TypedPred::Date64FromDays(OrdPred::Eq(-1)));
+    assert_eq!(
+        r1.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Date64FromDays(OrdPred::Eq(-1)),
+            null_allowed: false,
+        }
+    );
     assert_eq!(
         bools(&filter_column(&arr, None, &r1).unwrap()),
         vec![false, true, false, false, false, false]
@@ -841,7 +859,13 @@ fn date64_from_int32_days_and_int64_ms() {
         false,
     )
     .unwrap();
-    assert_eq!(r2.pred, TypedPred::Date64FromDays(OrdPred::Eq(0)));
+    assert_eq!(
+        r2.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Date64FromDays(OrdPred::Eq(0)),
+            null_allowed: false,
+        }
+    );
     assert_eq!(
         bools(&filter_column(&arr, None, &r2).unwrap()),
         vec![false, false, true, false, false, false]
@@ -859,7 +883,7 @@ fn date64_from_int32_days_and_int64_ms() {
         false,
     )
     .unwrap();
-    assert_eq!(r3.pred, TypedPred::AlwaysFalse);
+    assert_eq!(r3.kind, CompiledPredKind::AlwaysFalse);
 
     // Range [-MS_PER_DAY - 1, 1) => days [-1, 0]!
     let r4 = compile_pred(
@@ -874,11 +898,14 @@ fn date64_from_int32_days_and_int64_ms() {
     )
     .unwrap();
     assert_eq!(
-        r4.pred,
-        TypedPred::Date64FromDays(OrdPred::Range {
-            lower: Some(-1),
-            upper: Some(0),
-        })
+        r4.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Date64FromDays(OrdPred::Range {
+                lower: Some(-1),
+                upper: Some(0),
+            }),
+            null_allowed: false,
+        }
     );
     assert_eq!(
         bools(&filter_column(&arr, None, &r4).unwrap()),
@@ -895,7 +922,13 @@ fn date64_from_int32_days_and_int64_ms() {
         false,
     )
     .unwrap();
-    assert_eq!(eq_i64.pred, TypedPred::Int64(OrdPred::Eq(-1)));
+    assert_eq!(
+        eq_i64.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Int64(OrdPred::Eq(-1)),
+            null_allowed: false,
+        }
+    );
     let arr_ms = lanes(&[Some(-1i64), Some(0), None], IrType::Date64);
     assert_eq!(
         bools(&filter_column(&arr_ms, None, &eq_i64).unwrap()),
@@ -1063,11 +1096,10 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
 
     // The child's original storage is unchanged.
     assert!(leaf.column().validity().is_none());
-    let IrData::Int32(buf) = leaf.column().data() else {
-        panic!("expected INT32")
-    };
-    let values =
-        &buf.as_slice()[leaf.column().offset()..leaf.column().offset() + leaf.column().len()];
+    let values = leaf
+        .column()
+        .as_scalar_slice::<i32>()
+        .expect("expected INT32");
     assert_eq!(values[1], 0);
 }
 
@@ -1199,10 +1231,7 @@ struct Mod2Eval {
 }
 
 fn int32_pass(column: &IrColumn, passes: impl Fn(i32) -> bool) -> Result<Bitmap> {
-    let IrData::Int32(buf) = column.data() else {
-        panic!("expected INT32")
-    };
-    let values = &buf.as_slice()[column.offset()..column.offset() + column.len()];
+    let values = column.as_scalar_slice::<i32>().expect("expected INT32");
     let validity = column.mask();
     Ok(bits((0..column.len()).map(|i| {
         validity.is_none_or(|mask| mask.is_valid(i)) && passes(values[i])
@@ -1638,7 +1667,13 @@ fn range_validates_upper_even_when_lower_folds_empty() {
     )
     .unwrap();
     let merged = eq_10.intersect(&range_0_20).unwrap();
-    assert_eq!(merged.pred, TypedPred::Int32(OrdPred::Eq(10)));
+    assert_eq!(
+        merged.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Int32(OrdPred::Eq(10)),
+            null_allowed: false,
+        }
+    );
     assert!(merged.caps.bloom);
 }
 
@@ -1702,7 +1737,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         false,
     )
     .unwrap();
-    assert_eq!(c_empty.pred, TypedPred::IsNotNull);
+    assert_eq!(c_empty.kind, CompiledPredKind::IsNotNull);
 
     let nc_empty = compile_pred(
         &t_s,
@@ -1712,7 +1747,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         true,
     )
     .unwrap();
-    assert_eq!(nc_empty.pred, TypedPred::IsNull);
+    assert_eq!(nc_empty.kind, CompiledPredKind::IsNull);
 
     // LIKE '%google%' -> Contains("google") with value pruning disabled.
     let like_contains = compile_pred(
@@ -1728,8 +1763,11 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     )
     .unwrap();
     assert!(matches!(
-        like_contains.pred,
-        TypedPred::Bytes(BytesPred::Contains(ref c)) if c.needle.as_ref() == b"google"
+        like_contains.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::Contains(ref c)),
+            null_allowed: false,
+        } if c.needle.as_ref() == b"google"
     ));
     assert_eq!(like_contains.caps, PruneCaps::NONE);
 
@@ -1747,8 +1785,11 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     )
     .unwrap();
     assert!(matches!(
-        nlike_contains.pred,
-        TypedPred::Bytes(BytesPred::NotContains(ref c)) if c.needle.as_ref() == b"google"
+        nlike_contains.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::NotContains(ref c)),
+            null_allowed: false,
+        } if c.needle.as_ref() == b"google"
     ));
     assert_eq!(nlike_contains.caps, PruneCaps::NONE);
 
@@ -1766,8 +1807,11 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     )
     .unwrap();
     assert_eq!(
-        like_prefix.pred,
-        TypedPred::Bytes(BytesPred::StartsWith(Bytes::from_static(b"abc")))
+        like_prefix.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::StartsWith(Bytes::from_static(b"abc"))),
+            null_allowed: false,
+        }
     );
     assert!(like_prefix.caps.stats_order);
 
@@ -1785,8 +1829,11 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     )
     .unwrap();
     assert_eq!(
-        like_exact.pred,
-        TypedPred::Bytes(BytesPred::Eq(Bytes::from_static(b"exact")))
+        like_exact.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"exact")))),
+            null_allowed: false,
+        }
     );
     assert!(like_exact.caps.stats_eq);
     assert!(like_exact.caps.bloom);
@@ -1800,7 +1847,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         false,
     )
     .unwrap();
-    assert_eq!(fx_too_long.pred, TypedPred::AlwaysFalse);
+    assert_eq!(fx_too_long.kind, CompiledPredKind::AlwaysFalse);
 
     let fx_not_too_long = compile_pred(
         &t_fx,
@@ -1810,7 +1857,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         false,
     )
     .unwrap();
-    assert_eq!(fx_not_too_long.pred, TypedPred::IsNotNull);
+    assert_eq!(fx_not_too_long.kind, CompiledPredKind::IsNotNull);
 
     // Binary allows arbitrary raw bytes in LIKE; UTF-8 rejects invalid UTF-8 pattern.
     assert!(
@@ -1876,38 +1923,444 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
             false,
         )
         .unwrap()
-        .pred
+        .kind
+    };
+    let val = |bp: BytesPred| CompiledPredKind::Value {
+        pred: TypedPred::Bytes(bp),
+        null_allowed: false,
     };
     assert_eq!(
         fx_like(b"abcd", Some(b'\\'), false),
-        TypedPred::Bytes(BytesPred::Eq(Bytes::from_static(b"abcd")))
+        val(BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"abcd"))))
     );
-    assert_eq!(fx_like(b"abc", Some(b'\\'), false), TypedPred::AlwaysFalse);
-    assert_eq!(fx_like(b"abc", Some(b'\\'), true), TypedPred::IsNotNull);
+    assert_eq!(
+        fx_like(b"abc", Some(b'\\'), false),
+        CompiledPredKind::AlwaysFalse
+    );
+    assert_eq!(
+        fx_like(b"abc", Some(b'\\'), true),
+        CompiledPredKind::IsNotNull
+    );
     assert_eq!(
         fx_like(b"ab%", Some(b'\\'), false),
-        TypedPred::Bytes(BytesPred::StartsWith(Bytes::from_static(b"ab")))
+        val(BytesPred::StartsWith(Bytes::from_static(b"ab")))
     );
     assert_eq!(
         fx_like(b"abcde%", Some(b'\\'), false),
-        TypedPred::AlwaysFalse
+        CompiledPredKind::AlwaysFalse
     );
     assert_eq!(
         fx_like(b"%cd", Some(b'\\'), false),
-        TypedPred::Bytes(BytesPred::EndsWith(Bytes::from_static(b"cd")))
+        val(BytesPred::EndsWith(Bytes::from_static(b"cd")))
     );
     assert_eq!(
         fx_like(b"%abcde", Some(b'\\'), false),
-        TypedPred::AlwaysFalse
+        CompiledPredKind::AlwaysFalse
     );
-    assert_eq!(fx_like(b"a_b", None, false), TypedPred::AlwaysFalse);
-    assert_eq!(fx_like(b"a_b", None, true), TypedPred::IsNotNull);
+    assert_eq!(fx_like(b"a_b", None, false), CompiledPredKind::AlwaysFalse);
+    assert_eq!(fx_like(b"a_b", None, true), CompiledPredKind::IsNotNull);
     assert!(matches!(
         fx_like(b"a_cd", None, false),
-        TypedPred::Bytes(BytesPred::Like(_))
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::Like(_)),
+            null_allowed: false,
+        }
     ));
     assert!(matches!(
         fx_like(b"%_%", None, false),
-        TypedPred::Bytes(BytesPred::Like(_))
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::Like(_)),
+            null_allowed: false,
+        }
     ));
+}
+
+#[test]
+fn null_column_is_null_and_is_not_null_compile_canonically() {
+    let (descr, mapping) = make_schema(vec![prim(
+        "n",
+        Repetition::OPTIONAL,
+        PhysicalType::INT32,
+        Some(LogicalType::Unknown),
+        None,
+        None,
+        None,
+    )]);
+    let ctx = CompileCtl {
+        parquet_schema: &descr,
+        mapping: &mapping,
+        utf8_replace: false,
+    };
+    let target = resolve_target(&ctx, &ColumnTarget::Name("n".into())).unwrap();
+    assert_eq!(target.value_type(), &IrType::Null);
+    let col = IrColumn::from_null(3);
+
+    for null_allowed in [false, true] {
+        let is_null = compile_pred(
+            &target,
+            descr.column(0),
+            false,
+            &ColumnPred::IsNull,
+            null_allowed,
+        )
+        .unwrap();
+        assert_eq!(is_null.kind, CompiledPredKind::AlwaysTrue);
+        assert!(is_null.is_terminal());
+        assert!(is_null.passes_null());
+        assert_eq!(
+            bools(&filter_column(&col, None, &is_null).unwrap()),
+            vec![true, true, true]
+        );
+    }
+
+    let is_not_null_false = compile_pred(
+        &target,
+        descr.column(0),
+        false,
+        &ColumnPred::IsNotNull,
+        false,
+    )
+    .unwrap();
+    assert_eq!(is_not_null_false.kind, CompiledPredKind::AlwaysFalse);
+    assert!(is_not_null_false.is_terminal());
+    assert!(!is_not_null_false.passes_null());
+    assert_eq!(
+        bools(&filter_column(&col, None, &is_not_null_false).unwrap()),
+        vec![false, false, false]
+    );
+
+    let is_not_null_true = compile_pred(
+        &target,
+        descr.column(0),
+        false,
+        &ColumnPred::IsNotNull,
+        true,
+    )
+    .unwrap();
+    assert_eq!(is_not_null_true.kind, CompiledPredKind::AlwaysTrue);
+    assert!(is_not_null_true.is_terminal());
+    assert!(is_not_null_true.passes_null());
+    assert_eq!(
+        bools(&filter_column(&col, None, &is_not_null_true).unwrap()),
+        vec![true, true, true]
+    );
+}
+
+#[test]
+fn float_and_bytes_predicate_intersection() {
+    let (descr, mapping) = make_schema(vec![
+        prim(
+            "f16",
+            Repetition::OPTIONAL,
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            Some(LogicalType::Float16),
+            None,
+            Some(2),
+            None,
+        ),
+        prim(
+            "f32",
+            Repetition::OPTIONAL,
+            PhysicalType::FLOAT,
+            None,
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "f64",
+            Repetition::OPTIONAL,
+            PhysicalType::DOUBLE,
+            None,
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "s",
+            Repetition::OPTIONAL,
+            PhysicalType::BYTE_ARRAY,
+            Some(LogicalType::String),
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "fx",
+            Repetition::OPTIONAL,
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            None,
+            None,
+            Some(4),
+            None,
+        ),
+    ]);
+    let ctx = CompileCtl {
+        parquet_schema: &descr,
+        mapping: &mapping,
+        utf8_replace: false,
+    };
+    let compile = |name: &str, pred: ColumnPred, null_allowed: bool| {
+        let target = resolve_target(&ctx, &ColumnTarget::Name(name.into())).unwrap();
+        compile_pred(
+            &target,
+            descr.column(target.leaf),
+            false,
+            &pred,
+            null_allowed,
+        )
+        .unwrap()
+    };
+
+    // Unbounded float range conjunction must never fold to IsNotNull / AlwaysTrue because NaN fails Range.
+    let arr64 = lanes(
+        &[Some(-0.0f64), Some(f64::NAN), Some(1.0), None],
+        IrType::Float64,
+    );
+    for null_allowed in [false, true] {
+        let ge_neg_inf = compile(
+            "f64",
+            ColumnPred::Range {
+                lower: Some((ScalarValue::Float64(f64::NEG_INFINITY), true)),
+                upper: None,
+            },
+            null_allowed,
+        );
+        let le_pos_inf = compile(
+            "f64",
+            ColumnPred::Range {
+                lower: None,
+                upper: Some((ScalarValue::Float64(f64::INFINITY), true)),
+            },
+            null_allowed,
+        );
+        let merged = ge_neg_inf.intersect(&le_pos_inf).unwrap();
+        assert_eq!(
+            merged.kind,
+            CompiledPredKind::Value {
+                pred: TypedPred::Float64(FloatPred::Range {
+                    lower: None,
+                    upper: None,
+                }),
+                null_allowed,
+            }
+        );
+        assert_eq!(
+            bools(&filter_column(&arr64, None, &merged).unwrap()),
+            vec![true, false, true, null_allowed]
+        );
+    }
+
+    // Float64 tightening, signed-zero collapse, empty range, and In ∩ Range.
+    let ge_zero = compile(
+        "f64",
+        ColumnPred::Range {
+            lower: Some((ScalarValue::Float64(-0.0), true)),
+            upper: None,
+        },
+        false,
+    );
+    let le_zero = compile(
+        "f64",
+        ColumnPred::Range {
+            lower: None,
+            upper: Some((ScalarValue::Float64(0.0), true)),
+        },
+        false,
+    );
+    assert_eq!(
+        ge_zero.intersect(&le_zero).unwrap().kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float64(FloatPred::Eq(0.0)),
+            null_allowed: false,
+        }
+    );
+
+    let ge_one = compile(
+        "f64",
+        ColumnPred::Range {
+            lower: Some((ScalarValue::Float64(1.0), true)),
+            upper: None,
+        },
+        false,
+    );
+    let gt_one = compile(
+        "f64",
+        ColumnPred::Range {
+            lower: Some((ScalarValue::Float64(1.0), false)),
+            upper: None,
+        },
+        false,
+    );
+    let le_one = compile(
+        "f64",
+        ColumnPred::Range {
+            lower: None,
+            upper: Some((ScalarValue::Float64(1.0), true)),
+        },
+        false,
+    );
+    assert_eq!(
+        ge_one.intersect(&gt_one).unwrap().kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float64(FloatPred::Range {
+                lower: Some((1.0, false)),
+                upper: None,
+            }),
+            null_allowed: false,
+        }
+    );
+    assert_eq!(
+        gt_one.intersect(&le_one).unwrap().kind,
+        CompiledPredKind::AlwaysFalse
+    );
+
+    let in_f64 = compile(
+        "f64",
+        ColumnPred::In(Arc::from([
+            ScalarValue::Float64(0.0),
+            ScalarValue::Float64(1.0),
+            ScalarValue::Float64(2.0),
+        ])),
+        false,
+    );
+    let range_f64 = compile(
+        "f64",
+        ColumnPred::Range {
+            lower: Some((ScalarValue::Float64(0.0), false)),
+            upper: Some((ScalarValue::Float64(2.0), true)),
+        },
+        false,
+    );
+    assert_eq!(
+        in_f64.intersect(&range_f64).unwrap().kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float64(FloatPred::In(vec![1.0, 2.0])),
+            null_allowed: false,
+        }
+    );
+
+    // Float32 tightening and Float16 unbounded range preservation.
+    let f32_lo = compile(
+        "f32",
+        ColumnPred::Range {
+            lower: Some((ScalarValue::Float32(1.0), true)),
+            upper: None,
+        },
+        false,
+    );
+    let f32_hi = compile(
+        "f32",
+        ColumnPred::Range {
+            lower: None,
+            upper: Some((ScalarValue::Float32(2.0), false)),
+        },
+        false,
+    );
+    assert_eq!(
+        f32_lo.intersect(&f32_hi).unwrap().kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float32(FloatPred::Range {
+                lower: Some((1.0, true)),
+                upper: Some((2.0, false)),
+            }),
+            null_allowed: false,
+        }
+    );
+    let f16_unbounded = compile(
+        "f16",
+        ColumnPred::Range {
+            lower: None,
+            upper: None,
+        },
+        false,
+    );
+    assert_eq!(
+        f16_unbounded.intersect(&f16_unbounded).unwrap().kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float16(FloatPred::Range {
+                lower: None,
+                upper: None,
+            }),
+            null_allowed: false,
+        }
+    );
+
+    // Bytes tightening, In ∩ In, and In ∩ Range.
+    let bs = |v: &'static [u8]| Bytes::from_static(v);
+    let s_ge_b = compile(
+        "s",
+        ColumnPred::Range {
+            lower: Some((ScalarValue::Bytes(bs(b"b")), true)),
+            upper: None,
+        },
+        false,
+    );
+    let s_lt_d = compile(
+        "s",
+        ColumnPred::Range {
+            lower: None,
+            upper: Some((ScalarValue::Bytes(bs(b"d")), false)),
+        },
+        false,
+    );
+    assert_eq!(
+        s_ge_b.intersect(&s_lt_d).unwrap().kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::Cmp(CmpPred::Range {
+                lower: Some((bs(b"b"), true)),
+                upper: Some((bs(b"d"), false)),
+            })),
+            null_allowed: false,
+        }
+    );
+    let s_in_a = compile(
+        "s",
+        ColumnPred::In(Arc::from([
+            ScalarValue::Bytes(bs(b"a")),
+            ScalarValue::Bytes(bs(b"b")),
+            ScalarValue::Bytes(bs(b"c")),
+        ])),
+        false,
+    );
+    let s_in_b = compile(
+        "s",
+        ColumnPred::In(Arc::from([
+            ScalarValue::Bytes(bs(b"b")),
+            ScalarValue::Bytes(bs(b"c")),
+            ScalarValue::Bytes(bs(b"d")),
+        ])),
+        false,
+    );
+    assert_eq!(
+        s_in_a.intersect(&s_in_b).unwrap().kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::Cmp(CmpPred::In(vec![bs(b"b"), bs(b"c")]))),
+            null_allowed: false,
+        }
+    );
+
+    // FixedSizeBinary(4) range collapsing to a mismatched-width Eq folds to empty.
+    for (null_allowed, expected) in [
+        (false, CompiledPredKind::AlwaysFalse),
+        (true, CompiledPredKind::IsNull),
+    ] {
+        let fx_lo = compile(
+            "fx",
+            ColumnPred::Range {
+                lower: Some((ScalarValue::Bytes(bs(b"ab")), true)),
+                upper: None,
+            },
+            null_allowed,
+        );
+        let fx_hi = compile(
+            "fx",
+            ColumnPred::Range {
+                lower: None,
+                upper: Some((ScalarValue::Bytes(bs(b"ab")), true)),
+            },
+            null_allowed,
+        );
+        assert_eq!(fx_lo.intersect(&fx_hi).unwrap().kind, expected);
+    }
 }

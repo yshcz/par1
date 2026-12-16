@@ -52,7 +52,7 @@ pub(crate) fn checked_dense<'a>(validity: &Mask<'a>, dense: usize) -> Result<Mas
 
 #[inline]
 fn chunks<'a>(validity: &Mask<'a>) -> BitChunks<'a> {
-    BitChunks::new(validity.bytes(), validity.offset(), validity.len())
+    validity.bit_chunks()
 }
 
 /// Writes `validity.len()` values to `dst`: `read(k)` for the `k`-th valid
@@ -615,6 +615,101 @@ pub fn spread_in_place<T: Copy + Default + 'static>(
 
     // SAFETY: the slots `0..len` from `start` are initialized
     unsafe { values.set_len(start + len) };
+    Ok(())
+}
+
+/// Spreads dense `width`-byte records stored in `values[start..]`, one per
+/// valid slot of `validity`, across `validity.len()` slots starting at `start`,
+/// zero-filling null slots in place from back to front.
+///
+/// Leaves `values` unchanged if `width == 0`, `start > values.len()`,
+/// `values.len() - start` does not equal `validity.valid_count() * width`, the
+/// target byte length overflows, or reservation fails.
+pub fn spread_bytes_in_place(
+    values: &mut Vec<u8>,
+    start: usize,
+    width: usize,
+    validity: &Mask<'_>,
+) -> Result<()> {
+    if width == 0 {
+        return Err(ParquetError::invalid_input(
+            "spread_bytes_in_place requires a nonzero element width",
+        ));
+    }
+    let dense_bytes = values.len().checked_sub(start).ok_or_else(|| {
+        ParquetError::invalid_input_fmt(format_args!(
+            "dense values start at {start}, past the {} bytes",
+            values.len()
+        ))
+    })?;
+    if !dense_bytes.is_multiple_of(width) {
+        return Err(ParquetError::invalid_input_fmt(format_args!(
+            "{dense_bytes} dense bytes are not a multiple of element width {width}"
+        )));
+    }
+    let validity = checked_dense(validity, dense_bytes / width)?;
+    let (len, valid) = (validity.len(), validity.valid_count());
+    let total_bytes = len.checked_mul(width).ok_or_else(|| {
+        ParquetError::general_fmt(format_args!("{len} values of {width} bytes overflow"))
+    })?;
+    let extra_bytes = total_bytes - dense_bytes;
+    if extra_bytes == 0 {
+        return Ok(());
+    }
+    reserve(values, extra_bytes)?;
+    let new_len = start.checked_add(total_bytes).ok_or_else(|| {
+        ParquetError::general_fmt(format_args!(
+            "spread byte length {start} + {total_bytes} overflows"
+        ))
+    })?;
+    if matches!(width, 1 | 2 | 4 | 8 | 12 | 16 | 32) {
+        let zero = [0u8; 32];
+        // SAFETY: `start <= values.len()` and `reserve(values, extra_bytes)`
+        // guarantees `p` is writable for `total_bytes == len * width` bytes,
+        // with the first `valid * width` bytes initialized.
+        let p = unsafe { values.as_mut_ptr().add(start) };
+        // SAFETY: `width` matches an unaligned unit handled by
+        // `spread_in_place_width`, `zero` holds 32 initialized zero bytes, and
+        // `aligned` / `use_avx2` are `false` so no element alignment is required.
+        unsafe {
+            spread_in_place_width(width, p, &validity, zero.as_ptr(), false, false);
+        }
+        // SAFETY: `spread_in_place_width` initialized all `total_bytes` bytes
+        // starting at `start`.
+        unsafe { values.set_len(new_len) };
+        return Ok(());
+    }
+    values.resize(new_len, 0);
+    let out = &mut values[start..new_len];
+    let mut src = valid;
+    let chunks = validity.bit_chunks();
+    let words = chunks.chunk_len();
+    let mut spread_word = |src: &mut usize, word: u64, bits: usize, base: usize| {
+        for j in (0..bits).rev() {
+            let slot = base + j;
+            let at = slot * width;
+            if (word >> j) & 1 != 0 {
+                *src -= 1;
+                if *src != slot {
+                    out.copy_within(*src * width..*src * width + width, at);
+                }
+            } else {
+                out[at..at + width].fill(0);
+            }
+        }
+    };
+    spread_word(
+        &mut src,
+        chunks.remainder_bits(),
+        chunks.remainder_len(),
+        64 * words,
+    );
+    let mut w = words;
+    while w > 0 && src < 64 * w {
+        w -= 1;
+        spread_word(&mut src, chunks.chunk(w), 64, 64 * w);
+    }
+    debug_assert_eq!(src, 64 * w);
     Ok(())
 }
 
@@ -1424,5 +1519,38 @@ pub(crate) mod tests {
             low: i as u128,
             high: -(i as i128),
         });
+    }
+
+    #[test]
+    fn spread_bytes_matches_model_and_preserves_errors() {
+        let mut rng = StdRng::seed_from_u64(0x5B2E_AD01);
+        for width in [1usize, 3, 4, 7, 16, 19] {
+            for len in [0usize, 1, 63, 64, 65, 128] {
+                let (bits, shift, valid) = random_validity(&mut rng, len);
+                let validity = Mask::try_new(&bits, shift, len).unwrap();
+                let count = validity.valid_count();
+                let dense: Vec<u8> = (0..count * width).map(|i| (i * 31 + 7) as u8).collect();
+                let mut expected = vec![0xEE, 0xDD, 0xCC];
+                let mut src = 0usize;
+                for &is_valid in &valid {
+                    if is_valid {
+                        expected.extend_from_slice(&dense[src..src + width]);
+                        src += width;
+                    } else {
+                        expected.extend(std::iter::repeat_n(0u8, width));
+                    }
+                }
+                let mut got = vec![0xEE, 0xDD, 0xCC];
+                got.extend_from_slice(&dense);
+                spread_bytes_in_place(&mut got, 3, width, &validity).unwrap();
+                assert_eq!(got, expected, "width={width} len={len}");
+            }
+        }
+        let mask = Mask::try_new(&[0b0101u8], 0, 4).unwrap();
+        let mut buf = vec![1u8, 2, 3];
+        assert!(spread_bytes_in_place(&mut buf, 0, 0, &mask).is_err());
+        assert!(spread_bytes_in_place(&mut buf, 4, 2, &mask).is_err());
+        assert!(spread_bytes_in_place(&mut buf, 0, 2, &mask).is_err());
+        assert_eq!(buf, [1, 2, 3]);
     }
 }

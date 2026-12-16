@@ -3,7 +3,8 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
 use par1_format::types::{ConvertedType, LogicalType, PhysicalType, Repetition, TimeUnit};
-use par1_ir::schema::{IrField, IrSchema, IrType, TimeUnit as IrTimeUnit};
+
+use crate::schema::{IrField, IrSchema, IrType, TimeUnit as IrTimeUnit};
 
 const DEFAULT_SCHEMA_ROOT: &str = "par1_schema";
 
@@ -17,7 +18,7 @@ fn invalid_input(message: String) -> ParquetError {
 }
 
 /// Converts an IR schema to a Parquet schema whose root is named
-/// `schema_root` ([`DEFAULT_SCHEMA_ROOT`] when `None`).
+/// `schema_root` (`"par1_schema"` when `None`).
 ///
 /// With `coerce_types`, `Date64` is stored as a 32-bit `DATE`, and the
 /// children of lists and maps take the names the Parquet specification
@@ -30,10 +31,29 @@ fn invalid_input(message: String) -> ParquetError {
 /// annotate (precision 0, negative scale, scale above precision), a
 /// `FixedSizeBinary` length exceeding `i32::MAX`, or a `Time32`/`Time64` of an
 /// unsupported unit.
-pub(crate) fn ir_to_parquet_schema(
+pub fn ir_to_parquet_schema(
     schema: &IrSchema,
     coerce_types: bool,
     schema_root: Option<&str>,
+) -> Result<SchemaDescriptor> {
+    ir_to_parquet_schema_with_fsb(schema, coerce_types, schema_root, |name, length| {
+        i32::try_from(length).map_err(|_| {
+            invalid_input(format!(
+                "FixedSizeBinary length {length} exceeds i32::MAX for field '{name}'"
+            ))
+        })
+    })
+}
+
+/// Converts an IR schema to a Parquet schema, invoking `resolve_fsb_length`
+/// with each [`IrType::FixedSizeBinary`] leaf's effective (possibly coerced)
+/// Parquet field name and IR width in depth-first field order.
+#[doc(hidden)]
+pub fn ir_to_parquet_schema_with_fsb(
+    schema: &IrSchema,
+    coerce_types: bool,
+    schema_root: Option<&str>,
+    mut resolve_fsb_length: impl FnMut(&str, u32) -> Result<i32>,
 ) -> Result<SchemaDescriptor> {
     for field in schema.fields() {
         validate_map_key_type(field.data_type())?;
@@ -41,7 +61,7 @@ pub(crate) fn ir_to_parquet_schema(
     let fields = schema
         .fields()
         .iter()
-        .map(|field| convert_field(field, coerce_types))
+        .map(|field| convert_field(field, coerce_types, &mut resolve_fsb_length))
         .collect::<Result<_>>()?;
     let root = GroupType::builder(schema_root.unwrap_or(DEFAULT_SCHEMA_ROOT))
         .with_fields(fields)
@@ -51,7 +71,7 @@ pub(crate) fn ir_to_parquet_schema(
 
 /// Rejects map keys that are nullable once dictionary encoding is looked
 /// through anywhere in `data_type`.
-fn validate_map_key_type(data_type: &IrType) -> Result<()> {
+pub fn validate_map_key_type(data_type: &IrType) -> Result<()> {
     match data_type {
         IrType::Map(map) => {
             let key = &map.key;
@@ -77,13 +97,20 @@ fn validate_map_key_type(data_type: &IrType) -> Result<()> {
     }
 }
 
-fn convert_field(field: &IrField, coerce_types: bool) -> Result<SchemaType> {
+type FsbLengthResolver<'a> = &'a mut dyn FnMut(&str, u32) -> Result<i32>;
+
+fn convert_field(
+    field: &IrField,
+    coerce_types: bool,
+    resolve_fsb_length: FsbLengthResolver<'_>,
+) -> Result<SchemaType> {
     convert(
         field,
         field.name(),
         field.data_type(),
         field.is_nullable(),
         coerce_types,
+        resolve_fsb_length,
     )
 }
 
@@ -96,6 +123,7 @@ fn convert(
     data_type: &IrType,
     nullable: bool,
     coerce_types: bool,
+    resolve_fsb_length: FsbLengthResolver<'_>,
 ) -> Result<SchemaType> {
     let repetition = if nullable {
         Repetition::OPTIONAL
@@ -197,11 +225,7 @@ fn convert(
             Ok(leaf(PhysicalType::BYTE_ARRAY).build()?.into())
         }
         IrType::FixedSizeBinary(length) => {
-            let length = i32::try_from(*length).map_err(|_| {
-                invalid_input(format!(
-                    "FixedSizeBinary length {length} exceeds i32::MAX for field '{name}'"
-                ))
-            })?;
+            let length = resolve_fsb_length(name, *length)?;
             Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
                 .with_length(length)
                 .build()?
@@ -254,6 +278,7 @@ fn convert(
                 element.data_type(),
                 element.is_nullable(),
                 coerce_types,
+                resolve_fsb_length,
             )?;
             let list = GroupType::builder("list")
                 .with_fields(vec![element])
@@ -269,7 +294,7 @@ fn convert(
             }
             let fields = fields
                 .iter()
-                .map(|field| convert_field(field, coerce_types))
+                .map(|field| convert_field(field, coerce_types, resolve_fsb_length))
                 .collect::<Result<_>>()?;
             Ok(GroupType::builder(name)
                 .with_fields(fields)
@@ -290,6 +315,7 @@ fn convert(
                 map.key.data_type(),
                 map.key.is_nullable(),
                 coerce_types,
+                resolve_fsb_length,
             )?;
             let value = convert(
                 &map.value,
@@ -297,6 +323,7 @@ fn convert(
                 map.value.data_type(),
                 map.value.is_nullable(),
                 coerce_types,
+                resolve_fsb_length,
             )?;
             let entries = GroupType::builder(entries_name)
                 .with_fields(vec![key, value])
@@ -305,10 +332,14 @@ fn convert(
             group(name, LogicalType::Map, entries.into())
         }
         // Dictionary encoding is not part of the schema.
-        IrType::Dict { value, .. } => convert(field, name, value, nullable, coerce_types),
-        _ => Err(ParquetError::nyi_fmt(format_args!(
-            "par1 cannot write {data_type} columns yet"
-        ))),
+        IrType::Dict { value, .. } => convert(
+            field,
+            name,
+            value,
+            nullable,
+            coerce_types,
+            resolve_fsb_length,
+        ),
     }
 }
 
@@ -318,9 +349,10 @@ fn time_type(field: &IrField, unit: TimeUnit) -> LogicalType {
     LogicalType::time(field.metadata().contains_key("adjusted_to_utc"), unit)
 }
 
-/// The length of the smallest FIXED_LEN_BYTE_ARRAY that holds a decimal of
-/// `precision` digits.
-fn decimal_length_from_precision(precision: u8) -> i32 {
+/// Returns the byte length of the smallest `FIXED_LEN_BYTE_ARRAY` that holds a
+/// signed decimal of `precision` digits.
+#[must_use]
+pub fn decimal_length_from_precision(precision: u8) -> i32 {
     // digits = floor(log10(2^(8 * n - 1) - 1)), solved for n.
     (((10.0_f64.powi(i32::from(precision)) + 1.0).log2() + 1.0) / 8.0).ceil() as i32
 }

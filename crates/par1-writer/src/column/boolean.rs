@@ -12,7 +12,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
 use par1_format::types::Encoding;
-use par1_ir::bit::{BitChunks, count_set_bits};
+use par1_ir::bit::{BitChunks, BitWordSink, BitWordWriter, count_set_bits, low_bits};
 use par1_ir::buffer::RawBuf;
 
 use super::Segment;
@@ -20,12 +20,13 @@ use super::bloom::{ChunkHashes, ChunkSummary};
 use super::encoding::fallback_encoding;
 use super::input::{Borrowed, borrow_raw, validity};
 use super::values::{
-    PageStats, Step, ValueEncoder, ValuesPage, page_row_limit, plain_page_rows, valid_values,
+    PageStats, Step, ValueEncoder, ValuesPage, min_max_encoding, page_row_limit, plain_page_rows,
+    valid_values,
 };
 use crate::leaf::LeafColumnData;
 use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
-use par1_kernel::bitpack::low_bits;
+use par1_kernel::bitops::compact_bits_by_mask;
 use par1_kernel::rle::RleBoolEncoder;
 
 /// Encoder of the values of a `BOOLEAN` column.
@@ -69,6 +70,48 @@ impl BoolEncoder {
                 && props.column_page_header_statistics(path),
             chunk: None,
             hashes: None,
+        })
+    }
+
+    fn finish_page(
+        &mut self,
+        encoding: Encoding,
+        valid: usize,
+        ones: usize,
+        null_count: usize,
+    ) -> Result<ValuesPage> {
+        // Each value hashes alike, so each is inserted once.
+        if let Some(hashes) = &mut self.hashes {
+            if ones > 0 {
+                hashes.insert_bool(true)?;
+            }
+            if ones < valid {
+                hashes.insert_bool(false)?;
+            }
+        }
+
+        let stats = (self.statistics != StatisticsLevel::None && valid > 0).then(|| {
+            // The page has a false value unless all are true.
+            let (min, max) = (ones == valid, ones > 0);
+            let (has_false, has_true) = self.chunk.unwrap_or((false, false));
+            self.chunk = Some((has_false || !min, has_true || max));
+            let header = self.header_statistics.then(|| {
+                Statistics::new(Some(min.into()), Some(max.into()))
+                    .with_null_count(Some(null_count as u64))
+            });
+
+            PageStats {
+                min: vec![u8::from(min)],
+                max: vec![u8::from(max)],
+                nan_count: None,
+                header,
+            }
+        });
+
+        Ok(ValuesPage {
+            encoding,
+            stats,
+            unencoded_bytes: None,
         })
     }
 }
@@ -125,48 +168,11 @@ impl ValueEncoder for BoolEncoder {
         null_count: usize,
         out: &mut Vec<u8>,
     ) -> Result<ValuesPage> {
-        let (valid, ones) = match &mut self.rle {
-            None => encode_plain(segments, out)?,
-            Some(rle) => encode_rle(rle, segments, out)?,
+        let (encoding, (valid, ones)) = match &mut self.rle {
+            None => (Encoding::PLAIN, encode_plain(segments, out)?),
+            Some(rle) => (Encoding::RLE, encode_rle(rle, segments, out)?),
         };
-
-        // Each value hashes alike, so each is inserted once.
-        if let Some(hashes) = &mut self.hashes {
-            if ones > 0 {
-                hashes.insert_bool(true)?;
-            }
-
-            if ones < valid {
-                hashes.insert_bool(false)?;
-            }
-        }
-
-        let stats = (self.statistics != StatisticsLevel::None && valid > 0).then(|| {
-            // The page has a false value unless all are true
-            let (min, max) = (ones == valid, ones > 0);
-            let (has_false, has_true) = self.chunk.unwrap_or((false, false));
-            self.chunk = Some((has_false || !min, has_true || max));
-            let header = self.header_statistics.then(|| {
-                Statistics::new(Some(min.into()), Some(max.into()))
-                    .with_null_count(Some(null_count as u64))
-            });
-
-            PageStats {
-                min: vec![u8::from(min)],
-                max: vec![u8::from(max)],
-                nan_count: None,
-                header,
-            }
-        });
-
-        Ok(ValuesPage {
-            encoding: match self.rle {
-                None => Encoding::PLAIN,
-                Some(_) => Encoding::RLE,
-            },
-            stats,
-            unencoded_bytes: None,
-        })
+        self.finish_page(encoding, valid, ones, null_count)
     }
 
     fn borrow_page<'a>(
@@ -195,43 +201,9 @@ impl ValueEncoder for BoolEncoder {
 
         let bytes = borrow_raw(values, start / 8..(start + s.len) / 8);
         let valid = s.len;
-        let ones = count_ones(bytes.bytes());
-
-        if let Some(hashes) = &mut self.hashes {
-            if ones > 0 {
-                hashes.insert_bool(true)?;
-            }
-
-            if ones < valid {
-                hashes.insert_bool(false)?;
-            }
-        }
-
-        let stats = (self.statistics != StatisticsLevel::None && valid > 0).then(|| {
-            let (min, max) = (ones == valid, ones > 0);
-            let (has_false, has_true) = self.chunk.unwrap_or((false, false));
-            self.chunk = Some((has_false || !min, has_true || max));
-            let header = self.header_statistics.then(|| {
-                Statistics::new(Some(min.into()), Some(max.into()))
-                    .with_null_count(Some(null_count as u64))
-            });
-
-            PageStats {
-                min: vec![u8::from(min)],
-                max: vec![u8::from(max)],
-                nan_count: None,
-                header,
-            }
-        });
-
-        Ok(Some((
-            bytes,
-            ValuesPage {
-                encoding: Encoding::PLAIN,
-                stats,
-                unencoded_bytes: None,
-            },
-        )))
+        let ones = BitChunks::new(bytes.bytes(), 0, bytes.bytes().len() * 8).count_ones();
+        let page = self.finish_page(Encoding::PLAIN, valid, ones, null_count)?;
+        Ok(Some((bytes, page)))
     }
 
     fn take_chunk_statistics(
@@ -246,15 +218,10 @@ impl ValueEncoder for BoolEncoder {
         };
 
         let (min, max) = (min.map(bool::into), max.map(bool::into));
-        let encoding = if signed {
-            par1_format::statistics::MinMaxEncoding::CurrentAndDeprecated
-        } else {
-            par1_format::statistics::MinMaxEncoding::Current
-        };
         Statistics::new(min, max)
             .with_distinct_count(distinct)
             .with_null_count(Some(null_count))
-            .with_min_max_encoding(encoding)
+            .with_min_max_encoding(min_max_encoding(signed))
     }
 
     fn set_hashes(&mut self, hashes: Box<ChunkHashes>) {
@@ -318,14 +285,10 @@ fn encode_rle(
             Some(n) => {
                 let v = BitChunks::new(values, start, s.len);
                 let m = BitChunks::new(n.bytes(), n.offset() + s.offset, s.len);
-                let words = v.iter().zip(m.iter());
-                let last = (v.remainder_bits(), m.remainder_bits());
-
-                for (v, m) in words.chain(std::iter::once(last)).filter(|w| w.1 != 0) {
-                    let bits = compress(v, m);
-                    ones += bits.count_ones() as usize;
-                    rle.push_bits(out, bits, m.count_ones());
-                }
+                let mut writer = BitWordWriter::new(RleSink { rle, out });
+                let (_, seg_ones) = compact_bits_by_mask(v, m, &mut writer);
+                writer.finish();
+                ones += seg_ones;
             }
         }
     }
@@ -336,13 +299,27 @@ fn encode_rle(
     Ok((valid, ones))
 }
 
-/// Appends bits LSB-first to a byte buffer, in 64-bit words.
-struct BitAppender<'a> {
+struct RleSink<'a> {
+    rle: &'a mut RleBoolEncoder,
     out: &'a mut Vec<u8>,
-    /// The last `len` (< 64) bits, not yet written.
-    acc: u64,
-    len: u32,
-    /// Bits appended, and how many of them are set.
+}
+
+impl BitWordSink for RleSink<'_> {
+    #[inline(always)]
+    fn write_word(&mut self, word: u64) {
+        self.rle.push_bits(self.out, word, 64);
+    }
+
+    #[inline(always)]
+    fn write_tail(&mut self, word: u64, bits: u32) {
+        self.rle.push_bits(self.out, word, bits);
+    }
+}
+
+/// Appends bits LSB-first to a byte buffer via [`BitWordWriter`], tracking
+/// total and set bit counts.
+struct BitAppender<'a> {
+    writer: BitWordWriter<&'a mut Vec<u8>>,
     total: usize,
     ones: usize,
 }
@@ -350,9 +327,7 @@ struct BitAppender<'a> {
 impl<'a> BitAppender<'a> {
     fn new(out: &'a mut Vec<u8>) -> Self {
         Self {
-            out,
-            acc: 0,
-            len: 0,
+            writer: BitWordWriter::new(out),
             total: 0,
             ones: 0,
         }
@@ -361,49 +336,28 @@ impl<'a> BitAppender<'a> {
     /// Appends the low `n` bits of `bits`, whose higher bits are zero.
     #[inline(always)]
     fn push(&mut self, bits: u64, n: u32) {
-        debug_assert!(n <= 64 && (n == 64 || bits >> n == 0));
         self.total += n as usize;
         self.ones += bits.count_ones() as usize;
-        let have = self.len;
-        self.acc |= bits << have;
-        let total = have + n;
-
-        if total >= 64 {
-            self.out.extend_from_slice(&self.acc.to_le_bytes());
-            // `have` < 64, and bits past `n` are zero
-            self.acc = if have == 0 { 0 } else { bits >> (64 - have) };
-            self.len = total - 64;
-        } else {
-            self.len = total;
-        }
+        self.writer.push_bits(bits, n);
     }
 
     /// Appends the `len` bits of `buf` from bit `offset`.
     fn copy(&mut self, buf: &[u8], offset: usize, len: usize) {
-        if self.len == 0 && offset.is_multiple_of(8) {
+        if self.writer.pending_bits() == 0 && offset.is_multiple_of(8) {
             let bytes = &buf[offset / 8..][..len / 8];
-            self.out.extend_from_slice(bytes);
+            self.writer.sink_mut().extend_from_slice(bytes);
             self.total += 8 * bytes.len();
-            self.ones += count_ones(bytes);
+            self.ones += BitChunks::new(bytes, 0, 8 * bytes.len()).count_ones();
             let rest = (len % 8) as u32;
-
             if rest > 0 {
                 self.push(u64::from(buf[(offset + len) / 8]) & low_bits(rest), rest);
             }
-
             return;
         }
 
         let chunks = BitChunks::new(buf, offset, len);
-
-        for word in &chunks {
-            self.push(word, 64);
-        }
-
-        let rest = chunks.remainder_len() as u32;
-
-        if rest > 0 {
-            self.push(chunks.remainder_bits(), rest);
+        for (word, width) in chunks.iter_sized() {
+            self.push(word, width as u32);
         }
     }
 
@@ -419,101 +373,23 @@ impl<'a> BitAppender<'a> {
     ) {
         let v = BitChunks::new(values, offset, len);
         let m = BitChunks::new(valid, valid_offset, len);
-
-        for (v, m) in v.iter().zip(m.iter()) {
-            match m {
-                0 => {}
-                u64::MAX => self.push(v, 64),
-                m => self.push(compress(v, m), m.count_ones()),
-            }
-        }
-
-        let rest = v.remainder_len();
-
-        if rest > 0 {
-            let m = m.remainder_bits();
-            self.push(compress(v.remainder_bits(), m), m.count_ones());
-        }
+        let (written, ones) = compact_bits_by_mask(v, m, &mut self.writer);
+        self.total += written;
+        self.ones += ones;
     }
 
     /// Writes the pending bits, zero-padded to a byte, and returns how many
     /// bits were appended and how many of them are set.
     fn finish(self) -> (usize, usize) {
-        let bytes = self.len.div_ceil(8) as usize;
-        self.out.extend_from_slice(&self.acc.to_le_bytes()[..bytes]);
+        self.writer.finish();
         (self.total, self.ones)
     }
-}
-
-fn count_ones(bytes: &[u8]) -> usize {
-    let (words, rest) = bytes.as_chunks::<8>();
-    let words: usize = words
-        .iter()
-        .map(|w| u64::from_le_bytes(*w).count_ones() as usize)
-        .sum();
-
-    words + rest.iter().map(|b| b.count_ones() as usize).sum::<usize>()
-}
-
-/// The bits of `x` where `m` is set, moved to the low end in order: the
-/// `compress` of Hacker's Delight (7-4), in six rounds of shifts and masks.
-#[inline(always)]
-fn compress(x: u64, mut m: u64) -> u64 {
-    let mut x = x & m;
-    let mut mk = !m << 1;
-    for i in 0..6 {
-        let mut mp = mk ^ (mk << 1);
-        mp ^= mp << 2;
-        mp ^= mp << 4;
-        mp ^= mp << 8;
-        mp ^= mp << 16;
-        mp ^= mp << 32;
-        let mv = mp & m;
-        m = (m ^ mv) | (mv >> (1 << i));
-        let t = x & mv;
-        x = (x ^ t) | (t >> (1 << i));
-        mk &= !mp;
-    }
-
-    x
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rand::prelude::*;
-
-    fn reference_compress(x: u64, m: u64) -> u64 {
-        let mut out = 0;
-        let mut k = 0;
-        for i in 0..64 {
-            if (m >> i) & 1 == 1 {
-                out |= ((x >> i) & 1) << k;
-                k += 1;
-            }
-        }
-
-        out
-    }
-
-    #[test]
-    fn compress_matches_reference() {
-        let mut rng = StdRng::seed_from_u64(1);
-        for _ in 0..20_000 {
-            let x: u64 = rng.random();
-            let m: u64 = match rng.random_range(0..4) {
-                0 => rng.random(),
-                1 => rng.random::<u64>() & rng.random::<u64>(),
-                2 => !(1 << rng.random_range(0..64)),
-                _ => rng.random::<u64>() | rng.random::<u64>(),
-            };
-
-            assert_eq!(compress(x, m), reference_compress(x, m));
-        }
-
-        assert_eq!(compress(u64::MAX, 0), 0);
-        assert_eq!(compress(u64::MAX, u64::MAX), u64::MAX);
-    }
 
     fn bitmap(bits: &[bool]) -> Vec<u8> {
         let mut out = vec![0u8; bits.len().div_ceil(8) + 1];

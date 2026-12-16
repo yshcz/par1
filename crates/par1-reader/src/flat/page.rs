@@ -7,6 +7,7 @@ use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
+use par1_ir::bitmap::BitBufferBuilder;
 use par1_kernel::bitpack::packed_len;
 use par1_kernel::levels::{LevelDecoder, level_bit_width};
 use par1_kernel::rle::HybridDecoder;
@@ -15,7 +16,193 @@ use crate::page::{
     DataHeader, DataKind, DecompressingPage, PageBuffer, PageLocationMeta, Pages, PinnedPage,
     PinnedSlice, v2_levels,
 };
-use crate::value::{ErasedValues, known};
+use crate::selection::MaskSlice;
+use crate::value::bytes::plain_source::{ByteCursor, StreamSource, skip_plain_bytes_streamed};
+use crate::value::bytes::{ViewRetentionBudget, page_supply};
+use crate::value::extent::{ExtentMask, PageExtent, checked_view_offset, decide_buf_mode};
+use crate::value::{BufMode, DynValueDecoder, ErasedValues, known};
+
+/// Row-group-local cursor paired with remaining unread chunk rows so both
+/// advance together.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ChunkRows {
+    pub(super) cursor: u64,
+    pub(super) left: u64,
+}
+
+impl ChunkRows {
+    #[inline]
+    pub(super) fn new(total: u64) -> Self {
+        Self {
+            cursor: 0,
+            left: total,
+        }
+    }
+
+    #[inline]
+    pub(super) fn advance(&mut self, rows: usize) {
+        let delta = rows as u64;
+        self.cursor += delta;
+        self.left -= delta;
+    }
+
+    #[inline]
+    pub(super) fn clamp(&self, requested: usize) -> usize {
+        requested.min(usize::try_from(self.left).unwrap_or(usize::MAX))
+    }
+}
+
+/// Leaf maximum definition level paired with the reusable validity bit buffer.
+pub(super) struct LevelScratch {
+    max_def: u8,
+    bits: BitBufferBuilder,
+}
+
+impl LevelScratch {
+    #[inline]
+    pub(super) fn new(max_def: u8) -> Self {
+        Self {
+            max_def,
+            bits: BitBufferBuilder::new(0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn max_def(&self) -> u8 {
+        self.max_def
+    }
+
+    #[inline]
+    pub(super) fn is_nullable(&self) -> bool {
+        self.max_def > 0
+    }
+
+    #[inline]
+    pub(super) fn bits_mut(&mut self) -> &mut BitBufferBuilder {
+        &mut self.bits
+    }
+
+    /// Counts non-null values among the next `rows` levels (`rows` verbatim
+    /// when required).
+    #[inline]
+    pub(super) fn count_valid(&self, levels: &mut LevelDecoder<'_>, rows: usize) -> Result<usize> {
+        if rows == 0 || !self.is_nullable() {
+            return Ok(rows);
+        }
+        levels.count_max(rows)
+    }
+
+    /// Decodes validity bits for the next `rows` levels into the scratch
+    /// buffer, returning `None` for required leaves or all-valid spans.
+    #[inline]
+    pub(super) fn decode(
+        &mut self,
+        levels: &mut LevelDecoder<'_>,
+        rows: usize,
+    ) -> Result<Option<&[u8]>> {
+        if !self.is_nullable() {
+            return Ok(None);
+        }
+        self.bits.truncate(0);
+        let nulls = levels.decode_validity(rows, &mut self.bits)?;
+        Ok((nulls > 0).then(|| self.bits.as_slice()))
+    }
+}
+
+/// Remaining uncompressed byte budget and unread row count of an open page.
+#[derive(Clone, Copy)]
+pub(super) struct PageByteWindow {
+    pub(super) remaining: usize,
+    pub(super) rows_left: usize,
+}
+
+impl PageByteWindow {
+    #[inline]
+    pub(super) fn supply(self, rows: usize) -> usize {
+        page_supply(self.remaining, rows, self.rows_left)
+    }
+}
+
+/// Non-empty page extent narrowed to the two masks produced by flat `PLAIN`
+/// page filtering (`Hole` already skipped; `Runs` not requested).
+#[derive(Clone, Copy)]
+pub(super) struct ActiveDemand<'a> {
+    pub(super) len: usize,
+    pub(super) is_page_tail: bool,
+    pub(super) mask: ActiveMask<'a>,
+}
+
+/// Selection shape inside an [`ActiveDemand`].
+#[derive(Clone, Copy)]
+pub(super) enum ActiveMask<'a> {
+    Full,
+    Masked {
+        active: MaskSlice<'a>,
+        dead_tail: usize,
+    },
+}
+
+impl<'a> ActiveDemand<'a> {
+    #[inline]
+    pub(super) fn from_extent(demand: PageExtent<'a>) -> Option<Self> {
+        let mask = match demand.mask {
+            ExtentMask::Hole => return None,
+            ExtentMask::Full => ActiveMask::Full,
+            ExtentMask::Masked { active, dead_tail } => {
+                debug_assert_eq!(demand.active_rows(), active.len());
+                ActiveMask::Masked { active, dead_tail }
+            }
+            ExtentMask::Runs { .. } => {
+                unreachable!("PageExtent::classify called with want_runs = false")
+            }
+        };
+        Some(Self {
+            len: demand.len,
+            is_page_tail: demand.is_page_tail,
+            mask,
+        })
+    }
+
+    #[inline]
+    pub(super) fn is_full(self) -> bool {
+        matches!(self.mask, ActiveMask::Full)
+    }
+
+    #[inline]
+    pub(super) fn active_rows(self) -> usize {
+        match self.mask {
+            ActiveMask::Full => self.len,
+            ActiveMask::Masked { active, .. } => active.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn selected_rows(self) -> usize {
+        match self.mask {
+            ActiveMask::Full => self.len,
+            ActiveMask::Masked { active, .. } => active.selected(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn buf_mode(
+        self,
+        total_rows: usize,
+        shared_zero_copy: bool,
+        page_bytes: usize,
+        budget: ViewRetentionBudget,
+    ) -> BufMode {
+        decide_buf_mode(
+            true,
+            self.selected_rows(),
+            self.len,
+            total_rows,
+            shared_zero_copy,
+            page_bytes,
+            budget,
+        )
+    }
+}
 
 /// Decoders pinned inside a [`DataPage`], borrowing from its owning
 /// [`PageBuffer`] via [`PinnedPage`].
@@ -39,9 +226,6 @@ pub(super) struct DataPage {
     /// without advancing `values`; flushed before any value read or discarded
     /// for free when the page ends.
     pub(super) deferred_value_skips: usize,
-    /// Whether an earlier batch already retained this page's buffer zero-copy,
-    /// so later dense slices of the same page may also keep it zero-copy.
-    pub(super) shared_zero_copy: bool,
 }
 
 impl DataPage {
@@ -58,6 +242,34 @@ impl DataPage {
     #[inline]
     pub(super) fn buffer(&self) -> &PageBuffer {
         self.pinned.owner()
+    }
+
+    /// Skips any non-null values deferred on this materialized page.
+    #[inline]
+    pub(super) fn flush_skips(&mut self, values: &mut dyn DynValueDecoder) -> Result<()> {
+        if self.deferred_value_skips > 0 {
+            let skip = std::mem::take(&mut self.deferred_value_skips);
+            values.skip(self.values_mut(), skip)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `values_start..values_start + data_len` stays within
+    /// [`MAX_VIEW_OFFSET`](crate::value::extent::MAX_VIEW_OFFSET).
+    #[inline]
+    pub(super) fn values_fit_view_offset(&self, data_len: usize) -> bool {
+        checked_view_offset(self.values_start, data_len).is_some()
+    }
+
+    /// Borrows definition levels and dictionary index decoder when this page is dictionary-encoded.
+    #[inline]
+    pub(super) fn split_dict_indices_mut(
+        &mut self,
+        decoder: &dyn DynValueDecoder,
+    ) -> Option<(&mut LevelDecoder<'static>, &mut HybridDecoder<'static>)> {
+        let decoders = self.pinned.get_mut();
+        let indices = decoder.dictionary_indices_mut(decoders.values.as_mut())?;
+        Some((&mut decoders.levels, indices))
     }
 }
 
@@ -136,6 +348,156 @@ impl OwnedLevels {
     }
 }
 
+/// Page header parsed; body has neither been checksummed nor decompressed.
+pub(super) struct ParsedPage {
+    pub(super) header: DataHeader,
+    /// Whether completing this page without decompressing should increment `pages_skipped`.
+    pub(super) count_as_skipped: bool,
+}
+
+/// Data Page v2 whose uncompressed definition levels were opened without
+/// decompressing its value payload.
+pub(super) struct LevelsPage {
+    pub(super) header: DataHeader,
+    pub(super) levels: PinnedPage<LevelDecoder<'static>>,
+}
+
+/// Dictionary-encoded page with levels and index stream opened, without
+/// decoding the value decoder's dictionary.
+pub(super) struct DictKeysPage {
+    pub(super) header: DataHeader,
+    pub(super) pinned: PinnedPage<DictKeysDecoders>,
+    pub(super) values_consumed: usize,
+    pub(super) values_start: usize,
+}
+
+impl DictKeysPage {
+    #[inline]
+    pub(super) fn split_mut(
+        &mut self,
+    ) -> (
+        &mut LevelDecoder<'static>,
+        &mut HybridDecoder<'static>,
+        &mut usize,
+    ) {
+        let dk = self.pinned.get_mut();
+        (&mut dk.levels, &mut dk.indices, &mut self.values_consumed)
+    }
+
+    /// Skips `count` dictionary indices and updates `values_consumed` together.
+    #[inline]
+    pub(super) fn skip_values(&mut self, count: usize) -> Result<()> {
+        self.pinned.get_mut().indices.skip(count)?;
+        self.values_consumed += count;
+        Ok(())
+    }
+}
+
+/// Compressed `PLAIN` byte-array page being streamed in cache-resident tiles,
+/// owning its extracted definition levels independently of `stream`.
+pub(super) struct StreamPage {
+    pub(super) header: DataHeader,
+    pub(super) stream: Box<DecompressingPage>,
+    pub(super) levels: OwnedLevels,
+    pub(super) values_start: usize,
+    pub(super) val_pos: usize,
+    pub(super) deferred_value_skips: usize,
+}
+
+/// Owned [`StreamSource`] paired with mutable references back into its [`StreamPage`].
+pub(super) struct StreamCursor<'a> {
+    source: StreamSource<'a>,
+    pos: &'a mut usize,
+    deferred: &'a mut usize,
+}
+
+impl StreamCursor<'_> {
+    #[inline(always)]
+    pub(super) fn as_byte_cursor(&mut self) -> ByteCursor<'_> {
+        ByteCursor::new(&mut self.source, self.pos, self.deferred)
+    }
+}
+
+impl StreamPage {
+    #[inline]
+    pub(super) fn filter_tile_step(&self) -> usize {
+        (self.stream.preferred_tile_bytes() * 2).clamp(64 << 10, 128 << 10)
+    }
+
+    #[inline]
+    pub(super) fn read_tile_step(&self) -> usize {
+        self.stream.preferred_tile_bytes().max(32 << 10)
+    }
+
+    #[inline]
+    pub(super) fn uncompressed_size(&self) -> usize {
+        self.stream.uncompressed_size()
+    }
+
+    #[inline]
+    pub(super) fn window(&self, rows_left: usize) -> PageByteWindow {
+        PageByteWindow {
+            remaining: self.stream.uncompressed_size().saturating_sub(self.val_pos),
+            rows_left,
+        }
+    }
+
+    /// Flushes deferred non-null skips plus any non-null values in the next
+    /// `extra_rows` leading rows.
+    #[inline]
+    pub(super) fn flush_skips(
+        &mut self,
+        extra_rows: usize,
+        levels: &LevelScratch,
+        tile_step: usize,
+    ) -> Result<()> {
+        let lead_vals = levels.count_valid(self.levels.decoder_mut(), extra_rows)?;
+        let skip = std::mem::take(&mut self.deferred_value_skips) + lead_vals;
+        if skip > 0 {
+            skip_plain_bytes_streamed(&mut self.stream, &mut self.val_pos, skip, tile_step)?;
+        }
+        Ok(())
+    }
+
+    /// Consumes `rows` trailing definition levels and records their non-null
+    /// values as deferred skips so the tail stays undecompressed.
+    #[inline]
+    pub(super) fn defer_trailing_rows(&mut self, rows: usize, levels: &LevelScratch) -> Result<()> {
+        self.deferred_value_skips += levels.count_valid(self.levels.decoder_mut(), rows)?;
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn decode_validity<'a>(
+        &mut self,
+        rows: usize,
+        scratch: &'a mut LevelScratch,
+    ) -> Result<Option<&'a [u8]>> {
+        scratch.decode(self.levels.decoder_mut(), rows)
+    }
+
+    #[inline]
+    pub(super) fn cursor(&mut self, tile_step: usize) -> StreamCursor<'_> {
+        StreamCursor {
+            source: StreamSource::new(&mut self.stream, tile_step),
+            pos: &mut self.val_pos,
+            deferred: &mut self.deferred_value_skips,
+        }
+    }
+
+    #[inline]
+    pub(super) fn split_for_read(
+        &mut self,
+        tile_step: usize,
+    ) -> (&mut LevelDecoder<'static>, StreamSource<'_>, &mut usize) {
+        (
+            self.levels.decoder_mut(),
+            StreamSource::new(&mut self.stream, tile_step),
+            &mut self.val_pos,
+        )
+    }
+}
+
 /// Monotonic late-materialization stage of an open data page inside
 /// [`PageDecoder`].
 ///
@@ -143,41 +505,10 @@ impl OwnedLevels {
 /// `Parsed -> LevelsOpened -> DictKeysOpened -> Materialized` or
 /// `Parsed -> Decompressing -> Materialized`.
 pub(super) enum PageStage {
-    /// Page header parsed; body has neither been checksummed nor decompressed.
-    Parsed {
-        header: DataHeader,
-        /// Whether completing this page without decompressing should increment
-        /// `pages_skipped`.
-        count_as_skipped: bool,
-    },
-    /// Data Page v2 whose raw body was read (and checksummed if configured)
-    /// without decompressing the value payload, decoding only its uncompressed
-    /// definition levels.
-    LevelsOpened {
-        header: DataHeader,
-        levels: PinnedPage<LevelDecoder<'static>>,
-    },
-    /// Dictionary-encoded page decompressed into a page buffer with its levels
-    /// and index stream ready, without decoding the value decoder's own
-    /// dictionary.
-    DictKeysOpened {
-        header: DataHeader,
-        pinned: PinnedPage<DictKeysDecoders>,
-        values_consumed: usize,
-        values_start: usize,
-    },
-    /// Compressed `PLAIN` byte-array page being streamed in L2-hot tiles.
-    /// `levels` owns its backing level bytes independently of `stream`.
-    Decompressing {
-        header: DataHeader,
-        stream: Box<DecompressingPage>,
-        levels: OwnedLevels,
-        values_start: usize,
-        val_pos: usize,
-        deferred_value_skips: usize,
-    },
-    /// Fully decompressed page with definition levels and value decoder
-    /// materialized.
+    Parsed(ParsedPage),
+    LevelsOpened(LevelsPage),
+    DictKeysOpened(DictKeysPage),
+    Decompressing(StreamPage),
     Materialized(DataPage),
 }
 
@@ -205,10 +536,10 @@ impl PageDecoder {
         Self {
             total_rows,
             rows_consumed,
-            stage: PageStage::Parsed {
+            stage: PageStage::Parsed(ParsedPage {
                 header,
                 count_as_skipped,
-            },
+            }),
         }
     }
 
@@ -223,7 +554,7 @@ impl PageDecoder {
         Self {
             total_rows,
             rows_consumed,
-            stage: PageStage::LevelsOpened { header, levels },
+            stage: PageStage::LevelsOpened(LevelsPage { header, levels }),
         }
     }
 
@@ -240,12 +571,12 @@ impl PageDecoder {
         Self {
             total_rows,
             rows_consumed,
-            stage: PageStage::DictKeysOpened {
+            stage: PageStage::DictKeysOpened(DictKeysPage {
                 header,
                 pinned,
                 values_consumed,
                 values_start,
-            },
+            }),
         }
     }
 
@@ -263,14 +594,14 @@ impl PageDecoder {
         Self {
             total_rows,
             rows_consumed,
-            stage: PageStage::Decompressing {
+            stage: PageStage::Decompressing(StreamPage {
                 header,
                 stream: Box::new(stream),
                 levels,
                 values_start,
                 val_pos: values_start,
                 deferred_value_skips,
-            },
+            }),
         }
     }
 
@@ -308,9 +639,10 @@ impl PageDecoder {
         matches!(self.stage, PageStage::Materialized(_))
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn is_decompressing(&self) -> bool {
-        matches!(self.stage, PageStage::Decompressing { .. })
+        matches!(self.stage, PageStage::Decompressing(_))
     }
 
     #[inline]
@@ -321,14 +653,47 @@ impl PageDecoder {
         }
     }
 
+    /// Mutable definition-level decoder for any stage beyond [`PageStage::Parsed`].
+    #[inline]
+    pub(super) fn levels_mut(&mut self) -> Option<&mut LevelDecoder<'static>> {
+        match &mut self.stage {
+            PageStage::Parsed(_) => None,
+            PageStage::LevelsOpened(p) => Some(p.levels.get_mut()),
+            PageStage::DictKeysOpened(p) => Some(&mut p.pinned.get_mut().levels),
+            PageStage::Decompressing(p) => Some(p.levels.decoder_mut()),
+            PageStage::Materialized(data) => Some(data.levels_mut()),
+        }
+    }
+
+    /// Records or skips `valid` consumed non-null values for stages that track
+    /// a value or dictionary-index cursor, skipping the work at page end or
+    /// when `valid == 0`.
+    #[inline]
+    pub(super) fn defer_or_skip_non_nulls(
+        &mut self,
+        valid: usize,
+        at_page_end: bool,
+    ) -> Result<()> {
+        if at_page_end || valid == 0 {
+            return Ok(());
+        }
+        match &mut self.stage {
+            PageStage::Parsed(_) | PageStage::LevelsOpened(_) => {}
+            PageStage::DictKeysOpened(p) => p.skip_values(valid)?,
+            PageStage::Decompressing(p) => p.deferred_value_skips += valid,
+            PageStage::Materialized(data) => data.deferred_value_skips += valid,
+        }
+        Ok(())
+    }
+
     /// Header of a non-materialized page (`None` once [`PageStage::Materialized`]).
     #[inline]
     pub(super) fn unmaterialized_header(&self) -> Option<&DataHeader> {
         match &self.stage {
-            PageStage::Parsed { header, .. }
-            | PageStage::LevelsOpened { header, .. }
-            | PageStage::DictKeysOpened { header, .. }
-            | PageStage::Decompressing { header, .. } => Some(header),
+            PageStage::Parsed(p) => Some(&p.header),
+            PageStage::LevelsOpened(p) => Some(&p.header),
+            PageStage::DictKeysOpened(p) => Some(&p.header),
+            PageStage::Decompressing(p) => Some(&p.header),
             PageStage::Materialized(_) => None,
         }
     }
@@ -338,23 +703,23 @@ impl PageDecoder {
     /// full-stream verification (e.g. ZSTD content checksum).
     pub(super) fn finish(self, pages: &mut Pages) -> Result<()> {
         match self.stage {
-            PageStage::Parsed {
+            PageStage::Parsed(ParsedPage {
                 count_as_skipped: true,
                 ..
-            } => {
+            }) => {
                 pages.record_page_skipped();
             }
-            PageStage::Decompressing { mut stream, .. } => {
-                if stream.must_finish() {
-                    pages.finish_decompressing(&mut stream)?;
+            PageStage::Decompressing(mut p) => {
+                if p.stream.must_finish() {
+                    p.stream.finish()?;
                 }
             }
-            PageStage::Parsed {
+            PageStage::Parsed(ParsedPage {
                 count_as_skipped: false,
                 ..
-            }
-            | PageStage::LevelsOpened { .. }
-            | PageStage::DictKeysOpened { .. }
+            })
+            | PageStage::LevelsOpened(_)
+            | PageStage::DictKeysOpened(_)
             | PageStage::Materialized(_) => {}
         }
         Ok(())
@@ -364,12 +729,18 @@ impl PageDecoder {
     pub(super) fn page_address(&self) -> Option<usize> {
         match &self.stage {
             PageStage::Materialized(p) => Some(p.buffer().as_ptr() as usize),
-            PageStage::LevelsOpened { levels, .. } => Some(levels.owner().as_ptr() as usize),
-            PageStage::DictKeysOpened { pinned, .. } => Some(pinned.owner().as_ptr() as usize),
-            PageStage::Decompressing { stream, .. } => Some(stream.avail().as_ptr() as usize),
-            PageStage::Parsed { .. } => None,
+            PageStage::LevelsOpened(p) => Some(p.levels.owner().as_ptr() as usize),
+            PageStage::DictKeysOpened(p) => Some(p.pinned.owner().as_ptr() as usize),
+            PageStage::Decompressing(p) => Some(p.stream.avail().as_ptr() as usize),
+            PageStage::Parsed(_) => None,
         }
     }
+}
+
+/// Whether a data page header declares `PLAIN` value encoding.
+#[inline]
+pub(super) fn is_plain(header: &DataHeader) -> bool {
+    header.encoding.known() == Some(Encoding::PLAIN)
 }
 
 /// Builds the standard error for a misaligned sparse data page.
@@ -428,7 +799,6 @@ pub(super) fn decode_page_levels(
 /// definition levels, returning `(level_encoding, level_end)` with
 /// `level_end <= stream.avail_len()`.
 fn decode_v1_level_bounds(
-    pages: &Pages,
     stream: &mut DecompressingPage,
     num_values: u32,
     max_def: u8,
@@ -445,7 +815,7 @@ fn decode_v1_level_bounds(
                         "Data Page v1 RLE levels truncated in length prefix",
                     ));
                 }
-                pages.fill_decompressing_to(stream, tile_step.min(total_size))?;
+                stream.fill_to(tile_step.min(total_size))?;
             }
             let avail = stream.avail();
             if avail.len() < 4 {
@@ -463,7 +833,7 @@ fn decode_v1_level_bounds(
                 )));
             }
             if end > stream.avail_len() {
-                pages.fill_decompressing_to(stream, end.max(tile_step).min(total_size))?;
+                stream.fill_to(end.max(tile_step).min(total_size))?;
             }
             if end > stream.avail_len() {
                 return Err(ParquetError::eof_fmt(format_args!(
@@ -485,7 +855,7 @@ fn decode_v1_level_bounds(
                 )));
             }
             if end > stream.avail_len() {
-                pages.fill_decompressing_to(stream, end.max(tile_step).min(total_size))?;
+                stream.fill_to(end.max(tile_step).min(total_size))?;
             }
             if end > stream.avail_len() {
                 return Err(ParquetError::eof_fmt(format_args!(
@@ -505,7 +875,6 @@ fn decode_v1_level_bounds(
 /// [`PageStage::Decompressing`] can keep filling tiles across windows without
 /// aliasing `levels`.
 pub(super) fn extract_owned_stream_levels(
-    pages: &Pages,
     stream: &mut DecompressingPage,
     header: &DataHeader,
     max_def: u8,
@@ -531,7 +900,7 @@ pub(super) fn extract_owned_stream_levels(
                 return Ok((OwnedLevels::empty(num_values as usize)?, 0));
             }
             let (level_encoding, level_end) =
-                decode_v1_level_bounds(pages, stream, num_values, max_def, def_level_encoding)?;
+                decode_v1_level_bounds(stream, num_values, max_def, def_level_encoding)?;
             let levels_bytes = Bytes::copy_from_slice(&stream.avail()[..level_end]);
             OwnedLevels::from_v1(levels_bytes, level_encoding, max_def, num_values as usize)
         }

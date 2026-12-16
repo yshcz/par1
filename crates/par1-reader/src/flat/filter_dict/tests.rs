@@ -14,31 +14,29 @@ use par1_ir::schema::IrType;
 use par1_ir::{Bitmap, IrColumn, IrData};
 
 use super::super::{DictFilterMode, FilterStep, FlatLeaf};
-use super::scan::eval_dict_keys_selected;
+use super::scan::match_dict_keys_selected;
 use crate::page::{PageBuffer, Pages};
 use crate::selection::{MaskSlice, WindowSelection};
-use crate::value::dict_filter::{
-    DictCacheKey, DictMaskCache, deposit_dense_to_rows_portable, retained_dictionary_bytes,
-};
+use crate::value::dict_filter::{DictCacheKey, DictMaskCache, retained_dictionary_bytes};
 use crate::value::fixed::{Fixed, Native};
 
 #[test]
 fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
     // Empty dictionary
     let empty = DictMaskCache::from_mask(&BitBufferBuilder::new(0).finish_bitmap(), false);
-    assert_eq!(empty.dict_len, 0);
-    assert_eq!(empty.match_count, 0);
-    assert_eq!(empty.single_hit, None);
-    assert!(!empty.passes_null);
+    assert_eq!(empty.dict_len(), 0);
+    assert_eq!(empty.match_count(), 0);
+    assert_eq!(empty.single_hit(), None);
+    assert!(!empty.passes_null());
 
     // Zero matches across >64 entries with tail bits
     let mut b = BitBufferBuilder::new(131);
     b.append_n(131, false);
     let zero = DictMaskCache::from_mask(&b.finish_bitmap(), true);
-    assert_eq!(zero.dict_len, 131);
-    assert_eq!(zero.match_count, 0);
-    assert_eq!(zero.single_hit, None);
-    assert!(zero.passes_null);
+    assert_eq!(zero.dict_len(), 131);
+    assert_eq!(zero.match_count(), 0);
+    assert_eq!(zero.single_hit(), None);
+    assert!(zero.passes_null());
     for i in 0..131 {
         assert!(!zero.matches_key(i));
     }
@@ -47,8 +45,8 @@ fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
     let mut full = BitBufferBuilder::new(64);
     full.append_n(64, true);
     let full = DictMaskCache::from_mask(&full.finish_bitmap(), false);
-    assert_eq!(full.match_count, 64);
-    assert_eq!(full.mask, [u64::MAX]);
+    assert_eq!(full.match_count(), 64);
+    assert_eq!(full.mask_words(), [u64::MAX]);
 
     // Single hit in tail word (index 130)
     let mut b = BitBufferBuilder::new(131);
@@ -56,8 +54,8 @@ fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
         b.append(i == 130);
     }
     let single = DictMaskCache::from_mask(&b.finish_bitmap(), false);
-    assert_eq!(single.match_count, 1);
-    assert_eq!(single.single_hit, Some(130));
+    assert_eq!(single.match_count(), 1);
+    assert_eq!(single.single_hit(), Some(130));
     assert!(single.matches_key(130));
     assert!(!single.matches_key(0));
     assert!(!single.matches_key(129));
@@ -68,8 +66,8 @@ fn dict_filter_cache_handles_zero_single_multi_and_wide_masks() {
         b.append(i == 3 || i == 64 || i == 130);
     }
     let multi = DictMaskCache::from_mask(&b.finish_bitmap(), false);
-    assert_eq!(multi.match_count, 3);
-    assert_eq!(multi.single_hit, None);
+    assert_eq!(multi.match_count(), 3);
+    assert_eq!(multi.single_hit(), None);
     for i in 0..131u32 {
         assert_eq!(multi.matches_key(i), matches!(i, 3 | 64 | 130));
     }
@@ -148,8 +146,8 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     };
     let arr = to_arrow(unfiltered.read_rows(8).unwrap());
     assert_eq!(arr.len(), 8);
-    assert!(unfiltered.dictionary.decoded.is_some());
-    assert!(unfiltered.dictionary.filter.is_none());
+    assert!(unfiltered.dictionary.is_decoded());
+    assert!(unfiltered.dictionary.filter_state().is_none());
 
     let key0 = DictCacheKey {
         filter_id: 0,
@@ -182,8 +180,8 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             .unwrap(),
         FilterStep::Fallback
     ));
-    assert!(rejected.dictionary.pending.is_some());
-    assert!(rejected.dictionary.filter.is_none());
+    assert!(rejected.dictionary.header().is_some());
+    assert!(rejected.dictionary.filter_state().is_none());
     assert_eq!(rejected.pages.kept_capacity(), 0);
     assert_eq!(
         to_arrow(rejected.read_rows(8).unwrap()).to_data(),
@@ -203,10 +201,9 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     let budget = retained_dictionary_bytes(&decoded, &body).0 + dict_body.len() + entry_bytes;
     let eval = |dict: &IrColumn, value| {
         eval_calls.set(eval_calls.get() + 1);
-        let IrData::Int32(buf) = dict.data() else {
-            panic!("expected Int32 dictionary")
-        };
-        let ints = &buf.as_slice()[dict.offset()..dict.offset() + dict.len()];
+        let ints = dict
+            .as_scalar_slice::<i32>()
+            .expect("expected Int32 dictionary");
         let mut b = BitBufferBuilder::new(dict.len());
         for &v in ints {
             b.append(v == value);
@@ -226,7 +223,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         .unwrap();
     assert!(matches!(out0, FilterStep::Consumed(ref m) if m.count_set() == 2));
     assert_eq!(eval_calls.get(), 1);
-    let state = filtered.dictionary.filter.as_ref().unwrap();
+    let state = filtered.dictionary.filter_state().unwrap();
     assert!(state.body.is_some());
     assert!(state.body_bytes >= dict_body.len());
     assert_eq!(state.cache.len(), 1);
@@ -247,7 +244,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             .unwrap(),
         FilterStep::Fallback
     ));
-    assert_eq!(filtered.dictionary.filter.as_ref().unwrap().cache.len(), 1);
+    assert_eq!(filtered.dictionary.filter_state().unwrap().cache.len(), 1);
     let out1 = filtered
         .filter_dict_rows(
             &WindowSelection::All(2),
@@ -281,8 +278,8 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         to_arrow(filtered.read_rows(2).unwrap()).to_data(),
         arr.slice(4, 2).to_data()
     );
-    assert!(filtered.dictionary.decoded.is_some());
-    let state = filtered.dictionary.filter.as_ref().unwrap();
+    assert!(filtered.dictionary.is_decoded());
+    let state = filtered.dictionary.filter_state().unwrap();
     assert!(state.body.is_none(), "ordinary decode must take the body");
     assert_eq!(state.body_bytes, 0);
     // On little-endian aligned dictionaries, `FixedDict` borrows `body`
@@ -316,11 +313,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
 
 #[test]
 fn deposit_dense_to_rows_matches_bit_by_bit() {
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "bmi2")]
-    unsafe fn deposit_bmi2(dense: u64, valid: u64) -> u64 {
-        std::arch::x86_64::_pdep_u64(dense, valid)
-    }
+    use par1_kernel::bitops::{pdep_u64, pdep_u64_portable};
 
     let cases = [
         (0u64, 0u64),
@@ -342,19 +335,15 @@ fn deposit_dense_to_rows_matches_bit_by_bit() {
             }
         }
         assert_eq!(
-            deposit_dense_to_rows_portable(dense, valid),
+            pdep_u64_portable(dense, valid),
             expected,
             "portable dense={dense:#x} valid={valid:#x}"
         );
-        #[cfg(target_arch = "x86_64")]
-        if par1_kernel::cpu::has_fast_bmi2() {
-            // SAFETY: `has_fast_bmi2()` verified BMI2 support.
-            assert_eq!(
-                unsafe { deposit_bmi2(dense, valid) },
-                expected,
-                "bmi2 dense={dense:#x} valid={valid:#x}"
-            );
-        }
+        assert_eq!(
+            pdep_u64(dense, valid),
+            expected,
+            "dispatched dense={dense:#x} valid={valid:#x}"
+        );
     }
 }
 
@@ -476,7 +465,7 @@ fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
                     let mut sv = BitBufferBuilder::new(0);
                     let mut sd = BitBufferBuilder::new(0);
                     let mut out = BitBufferBuilder::new(rows);
-                    let consumed = eval_dict_keys_selected(
+                    let consumed = match_dict_keys_selected(
                         nullable,
                         &mut levels,
                         &mut indices,
@@ -530,7 +519,7 @@ fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
     let mut sv = BitBufferBuilder::new(0);
     let mut sd = BitBufferBuilder::new(0);
     let mut out = BitBufferBuilder::new(192);
-    eval_dict_keys_selected(
+    match_dict_keys_selected(
         false,
         &mut levels,
         &mut indices,
@@ -550,7 +539,7 @@ fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
     let mut indices = HybridDecoder::dictionary_indices(&encoded_idx).unwrap();
     let mut out = BitBufferBuilder::new(192);
     assert!(
-        eval_dict_keys_selected(
+        match_dict_keys_selected(
             false,
             &mut levels,
             &mut indices,
@@ -589,7 +578,7 @@ fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
                 let mut sv = BitBufferBuilder::new(0);
                 let mut sd = BitBufferBuilder::new(0);
                 let mut out = BitBufferBuilder::new(len);
-                let consumed = eval_dict_keys_selected(
+                let consumed = match_dict_keys_selected(
                     false,
                     &mut levels,
                     &mut indices,
@@ -703,10 +692,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
             1 << 20,
             None,
             &mut |dict| {
-                let IrData::Int32(buf) = dict.data() else {
-                    panic!("expected Int32");
-                };
-                let ints = &buf.as_slice()[dict.offset()..dict.offset() + dict.len()];
+                let ints = dict.as_scalar_slice::<i32>().expect("expected Int32");
                 let mut b = BitBufferBuilder::new(dict.len());
                 for &v in ints {
                     b.append(v == 20);
@@ -788,24 +774,24 @@ fn build_rle_dict_byte_chunk(dict_entries: &[&[u8]], key_pages: &[&[u32]]) -> By
 
 #[test]
 fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
-    use super::super::filter_bytes::pred::match_bytes_pred;
-    use super::raw_bytes::{RawDictBytesMode, eval_raw_plain_dict_bytes};
-    use crate::filter::compile::BytesPred;
+    use super::raw_bytes::match_raw_plain_dict_bytes;
+    use crate::filter::compile::{BytesPred, CmpPred};
     use crate::filter::pattern::{CompiledContains, LoweredLike, compile_like};
+    use crate::value::bytes::Utf8Policy;
 
     // Empty dictionary returns an empty cache cleanly.
-    let empty_cache = eval_raw_plain_dict_bytes(
+    let empty_cache = match_raw_plain_dict_bytes(
         &[],
         0,
-        &BytesPred::Eq(Bytes::from_static(b"Paris")),
-        RawDictBytesMode::Utf8Strict,
+        &BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"Paris"))),
+        Utf8Policy::Strict,
         true,
     )
     .unwrap()
     .unwrap();
-    assert_eq!(empty_cache.dict_len, 0);
-    assert_eq!(empty_cache.match_count, 0);
-    assert!(empty_cache.passes_null);
+    assert_eq!(empty_cache.dict_len(), 0);
+    assert_eq!(empty_cache.match_count(), 0);
+    assert!(empty_cache.passes_null());
 
     // 305 entries (> 256 chunk boundary, non-multiple-of-64 tail), including
     // empty strings, 1-byte strings, UTF-8 multi-byte strings, long strings
@@ -852,12 +838,12 @@ fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
         };
 
     let preds = vec![
-        BytesPred::Eq(Bytes::from_static(b"Paris")),
-        BytesPred::NotEq(Bytes::from_static(b"Paris")),
-        BytesPred::Eq(Bytes::from_static(b"")),
-        BytesPred::NotEq(Bytes::from_static(b"")),
-        BytesPred::Eq(Bytes::from_static(b"a")),
-        BytesPred::NotEq(Bytes::from_static(b"a")),
+        BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"Paris"))),
+        BytesPred::Cmp(CmpPred::NotEq(Bytes::from_static(b"Paris"))),
+        BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b""))),
+        BytesPred::Cmp(CmpPred::NotEq(Bytes::from_static(b""))),
+        BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"a"))),
+        BytesPred::Cmp(CmpPred::NotEq(Bytes::from_static(b"a"))),
         BytesPred::StartsWith(Bytes::from_static(b"Paris")),
         BytesPred::StartsWith(Bytes::from_static(b"P")),
         BytesPred::EndsWith(Bytes::from_static(b"Paris")),
@@ -866,16 +852,19 @@ fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
         BytesPred::NotContains(CompiledContains::new(Bytes::from_static(b"Paris"))),
         BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"P"))),
         BytesPred::NotContains(CompiledContains::new(Bytes::from_static(b"P"))),
-        BytesPred::In(vec![
+        BytesPred::Cmp(CmpPred::In(vec![
             Bytes::from_static(b""),
             Bytes::from_static(b"New Paris"),
             Bytes::from_static(b"Paris"),
-        ]),
-        BytesPred::NotIn(vec![Bytes::from_static(b""), Bytes::from_static(b"Paris")]),
-        BytesPred::Range {
+        ])),
+        BytesPred::Cmp(CmpPred::NotIn(vec![
+            Bytes::from_static(b""),
+            Bytes::from_static(b"Paris"),
+        ])),
+        BytesPred::Cmp(CmpPred::Range {
             lower: Some((Bytes::from_static(b"New Paris"), true)),
             upper: Some((Bytes::from_static(b"Parisian"), false)),
-        },
+        }),
         like_pred(b"%Paris%baz", false),
         like_pred(b"%Paris%baz", true),
         like_pred(b"Par_is", false),
@@ -884,35 +873,38 @@ fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
         like_pred(b"_a_", true),
     ];
 
-    for mode in [
-        RawDictBytesMode::Utf8Strict,
-        RawDictBytesMode::Utf8Replace,
-        RawDictBytesMode::Binary,
-    ] {
+    for mode in [Utf8Policy::Strict, Utf8Policy::Replace, Utf8Policy::Binary] {
         for null_matches in [false, true] {
             for pred in &preds {
-                let got = eval_raw_plain_dict_bytes(&body, slices.len(), pred, mode, null_matches)
+                let got = match_raw_plain_dict_bytes(&body, slices.len(), pred, mode, null_matches)
                     .unwrap()
                     .expect("valid UTF-8 must stay on raw path");
                 let mut ref_bits = BitBufferBuilder::new(slices.len());
                 for s in &slices {
-                    ref_bits.append(match_bytes_pred(s, pred));
+                    ref_bits.append(pred.matches_slice(s));
                 }
                 let expected = DictMaskCache::from_mask(&ref_bits.finish_bitmap(), null_matches);
                 assert_eq!(
-                    got.dict_len, expected.dict_len,
+                    got.dict_len(),
+                    expected.dict_len(),
                     "pred={pred:?} mode={mode:?}"
                 );
                 assert_eq!(
-                    got.match_count, expected.match_count,
+                    got.match_count(),
+                    expected.match_count(),
                     "pred={pred:?} mode={mode:?}"
                 );
                 assert_eq!(
-                    got.single_hit, expected.single_hit,
+                    got.single_hit(),
+                    expected.single_hit(),
                     "pred={pred:?} mode={mode:?}"
                 );
-                assert_eq!(got.mask, expected.mask, "pred={pred:?} mode={mode:?}");
-                assert_eq!(got.passes_null, expected.passes_null);
+                assert_eq!(
+                    got.mask_words(),
+                    expected.mask_words(),
+                    "pred={pred:?} mode={mode:?}"
+                );
+                assert_eq!(got.passes_null(), expected.passes_null());
             }
         }
     }
@@ -920,30 +912,30 @@ fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
 
 #[test]
 fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
-    use super::raw_bytes::{RawDictBytesMode, eval_raw_plain_dict_bytes};
-    use crate::filter::compile::BytesPred;
+    use super::raw_bytes::match_raw_plain_dict_bytes;
+    use crate::filter::compile::{BytesPred, CmpPred};
+    use crate::value::bytes::Utf8Policy;
 
     let bad_entries: &[&[u8]] = &[b"ok", b"bad\xffutf8", b"Paris"];
     let bad_body = encode_plain_byte_array_dict(bad_entries);
-    let anchored = BytesPred::Eq(Bytes::from_static(b"Paris"));
-    let unanchored = BytesPred::In(vec![
+    let anchored = BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"Paris")));
+    let unanchored = BytesPred::Cmp(CmpPred::In(vec![
         Bytes::from_static(b"ok"),
         Bytes::from_static(b"Paris"),
-    ]);
+    ]));
 
     for pred in [&anchored, &unanchored] {
         assert!(
-            eval_raw_plain_dict_bytes(&bad_body, 3, pred, RawDictBytesMode::Utf8Strict, false)
-                .is_err(),
+            match_raw_plain_dict_bytes(&bad_body, 3, pred, Utf8Policy::Strict, false).is_err(),
             "Utf8Strict must reject invalid UTF-8 for {pred:?}"
         );
         assert!(
-            eval_raw_plain_dict_bytes(&bad_body, 3, pred, RawDictBytesMode::Utf8Replace, false)
+            match_raw_plain_dict_bytes(&bad_body, 3, pred, Utf8Policy::Replace, false)
                 .unwrap()
                 .is_none(),
             "Utf8Replace must request lossy fallback for {pred:?}"
         );
-        let bin = eval_raw_plain_dict_bytes(&bad_body, 3, pred, RawDictBytesMode::Binary, false)
+        let bin = match_raw_plain_dict_bytes(&bad_body, 3, pred, Utf8Policy::Binary, false)
             .unwrap()
             .unwrap();
         assert!(bin.matches_key(2));
@@ -954,14 +946,8 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
     let mut bad_then_trunc = encode_plain_byte_array_dict(&[b"bad\xffutf8"]);
     bad_then_trunc.extend_from_slice(&100u32.to_le_bytes());
     bad_then_trunc.extend_from_slice(b"short");
-    let err = eval_raw_plain_dict_bytes(
-        &bad_then_trunc,
-        2,
-        &anchored,
-        RawDictBytesMode::Utf8Strict,
-        false,
-    )
-    .unwrap_err();
+    let err = match_raw_plain_dict_bytes(&bad_then_trunc, 2, &anchored, Utf8Policy::Strict, false)
+        .unwrap_err();
     assert!(
         !matches!(err.kind(), par1_format::errors::ParquetErrorKind::EOF(_)),
         "invalid UTF-8 precedes truncation; got {err:?}"
@@ -972,15 +958,9 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
     let mut trunc_hdr = encode_plain_byte_array_dict(&[b"Paris"]);
     trunc_hdr.extend_from_slice(&[1, 2]);
     assert!(matches!(
-        (eval_raw_plain_dict_bytes(
-            &trunc_hdr,
-            2,
-            &anchored,
-            RawDictBytesMode::Utf8Strict,
-            false
-        ))
-        .as_ref()
-        .map_err(|e| e.kind()),
+        (match_raw_plain_dict_bytes(&trunc_hdr, 2, &anchored, Utf8Policy::Strict, false))
+            .as_ref()
+            .map_err(|e| e.kind()),
         Err(par1_format::errors::ParquetErrorKind::EOF(_))
     ));
 
@@ -988,15 +968,9 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
     trunc_payload.extend_from_slice(&10u32.to_le_bytes());
     trunc_payload.extend_from_slice(b"abc");
     assert!(matches!(
-        (eval_raw_plain_dict_bytes(
-            &trunc_payload,
-            2,
-            &anchored,
-            RawDictBytesMode::Binary,
-            false
-        ))
-        .as_ref()
-        .map_err(|e| e.kind()),
+        (match_raw_plain_dict_bytes(&trunc_payload, 2, &anchored, Utf8Policy::Binary, false))
+            .as_ref()
+            .map_err(|e| e.kind()),
         Err(par1_format::errors::ParquetErrorKind::EOF(_))
     ));
 
@@ -1005,11 +979,11 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
     // Utf8Strict and returning EOF otherwise.
     let huge_dict_len = 1usize << 30;
     let tiny_bad = encode_plain_byte_array_dict(&[b"bad\xff"]);
-    let err = eval_raw_plain_dict_bytes(
+    let err = match_raw_plain_dict_bytes(
         &tiny_bad,
         huge_dict_len,
         &anchored,
-        RawDictBytesMode::Utf8Strict,
+        Utf8Policy::Strict,
         false,
     )
     .unwrap_err();
@@ -1017,9 +991,9 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
         !matches!(err.kind(), par1_format::errors::ParquetErrorKind::EOF(_)),
         "Utf8Strict must report invalid UTF-8 before EOF on huge dict_len; got {err:?}"
     );
-    for mode in [RawDictBytesMode::Utf8Replace, RawDictBytesMode::Binary] {
+    for mode in [Utf8Policy::Replace, Utf8Policy::Binary] {
         assert!(matches!(
-            (eval_raw_plain_dict_bytes(&tiny_bad, huge_dict_len, &anchored, mode, false))
+            (match_raw_plain_dict_bytes(&tiny_bad, huge_dict_len, &anchored, mode, false))
                 .as_ref()
                 .map_err(|e| e.kind()),
             Err(par1_format::errors::ParquetErrorKind::EOF(_))
@@ -1027,13 +1001,9 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
     }
 
     let tiny_ok = encode_plain_byte_array_dict(&[b"ok"]);
-    for mode in [
-        RawDictBytesMode::Utf8Strict,
-        RawDictBytesMode::Utf8Replace,
-        RawDictBytesMode::Binary,
-    ] {
+    for mode in [Utf8Policy::Strict, Utf8Policy::Replace, Utf8Policy::Binary] {
         assert!(matches!(
-            (eval_raw_plain_dict_bytes(&tiny_ok, huge_dict_len, &anchored, mode, false))
+            (match_raw_plain_dict_bytes(&tiny_ok, huge_dict_len, &anchored, mode, false))
                 .as_ref()
                 .map_err(|e| e.kind()),
             Err(par1_format::errors::ParquetErrorKind::EOF(_))
@@ -1043,13 +1013,12 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
 
 #[test]
 fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_materializes() {
-    use super::raw_bytes::RawDictBytesMode;
-    use crate::filter::compile::BytesPred;
-    use crate::value::bytes::Views;
+    use crate::filter::compile::{BytesPred, CmpPred};
+    use crate::value::bytes::{Utf8Policy, Views};
 
     // 20_005 distinct strings (>= 20_000 threshold) with only 16 active rows
     // (<= 1024 threshold): raw byte evaluation must bypass the guard, avoid
-    // materializing `DictFilterState.array`, and never invoke the fallback `eval`.
+    // materializing `DictFilterState.array`, and never invoke the fallback `match_dict`.
     let owned: Vec<String> = (0..20_005).map(|i| format!("place_{i:05}")).collect();
     let slices: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
     let page_keys: Vec<u32> = (0..32)
@@ -1059,10 +1028,10 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
 
     let make_leaf = || {
         let pages = Pages::new(chunk.clone(), 0, 32, None, 16 << 20, false);
-        FlatLeaf::new(pages, 32, 0, Views::new(true))
+        FlatLeaf::new(pages, 32, 0, Views::new(Utf8Policy::Strict))
     };
 
-    let pred1 = BytesPred::Eq(Bytes::from_static(b"place_12345"));
+    let pred1 = BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"place_12345")));
     let pred2 = BytesPred::StartsWith(Bytes::from_static(b"place_1234"));
     let key1 = DictCacheKey {
         filter_id: 1,
@@ -1090,7 +1059,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
                 &key1,
                 false,
                 16,
-                Some((&pred1, RawDictBytesMode::Utf8Strict)),
+                Some((&pred1, Utf8Policy::Strict)),
                 &mut never_eval,
             )
             .unwrap(),
@@ -1107,7 +1076,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
             &key1,
             false,
             16 << 20,
-            Some((&pred1, RawDictBytesMode::Utf8Strict)),
+            Some((&pred1, Utf8Policy::Strict)),
             &mut never_eval,
         )
         .unwrap();
@@ -1116,7 +1085,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     };
     assert_eq!(mask1.len(), 16);
     assert_eq!(mask1.count_set(), 4); // rows 0, 5, 10, 15
-    let state = leaf.dictionary.filter.as_ref().unwrap();
+    let state = leaf.dictionary.filter_state().unwrap();
     assert!(state.array.is_none(), "must not materialize IrColumn");
     assert_eq!(state.cache.len(), 1);
 
@@ -1128,7 +1097,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
             &key2,
             false,
             16 << 20,
-            Some((&pred2, RawDictBytesMode::Utf8Strict)),
+            Some((&pred2, Utf8Policy::Strict)),
             &mut never_eval,
         )
         .unwrap();
@@ -1137,7 +1106,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     };
     assert_eq!(mask2.len(), 16);
     assert_eq!(mask2.count_set(), 3); // rows 20, 25, 30
-    let state = leaf.dictionary.filter.as_ref().unwrap();
+    let state = leaf.dictionary.filter_state().unwrap();
     assert!(
         state.array.is_none(),
         "second raw predicate must keep array None"
@@ -1153,9 +1122,9 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
         Pages::new(small_chunk, 0, 16, None, 4 << 20, false),
         16,
         0,
-        Views::new(true),
+        Views::new(Utf8Policy::Strict),
     );
-    let pred_small = BytesPred::Eq(Bytes::from_static(b"place_00003"));
+    let pred_small = BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"place_00003")));
     let _ = small_leaf
         .filter_dict_rows(
             &WindowSelection::All(8),
@@ -1163,15 +1132,14 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
             &key1,
             false,
             4 << 20,
-            Some((&pred_small, RawDictBytesMode::Utf8Strict)),
+            Some((&pred_small, Utf8Policy::Strict)),
             &mut never_eval,
         )
         .unwrap();
     assert!(
         small_leaf
             .dictionary
-            .filter
-            .as_ref()
+            .filter_state()
             .unwrap()
             .array
             .is_none()
@@ -1205,8 +1173,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     assert!(
         small_leaf
             .dictionary
-            .filter
-            .as_ref()
+            .filter_state()
             .unwrap()
             .array
             .is_some()
@@ -1215,9 +1182,8 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
 
 #[test]
 fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
-    use super::raw_bytes::RawDictBytesMode;
-    use crate::filter::compile::BytesPred;
-    use crate::value::bytes::LossyViews;
+    use crate::filter::compile::{BytesPred, CmpPred};
+    use crate::value::bytes::{Utf8Policy, Views};
 
     let dict_entries: &[&[u8]] = &[b"good", b"bad\xffval", b"other"];
     let keys = [0u32, 1, 2, 1, 0, 1];
@@ -1226,11 +1192,11 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
         Pages::new(chunk, 0, keys.len() as u64, None, 4 << 20, false),
         keys.len() as u64,
         0,
-        LossyViews::new(),
+        Views::new(Utf8Policy::Replace),
     );
 
     let target = "bad\u{FFFD}val";
-    let pred = BytesPred::Eq(Bytes::copy_from_slice(target.as_bytes()));
+    let pred = BytesPred::Cmp(CmpPred::Eq(Bytes::copy_from_slice(target.as_bytes())));
     let key = DictCacheKey {
         filter_id: 9,
         target_type: IrType::Utf8View,
@@ -1242,7 +1208,7 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
             &key,
             false,
             4 << 20,
-            Some((&pred, RawDictBytesMode::Utf8Replace)),
+            Some((&pred, Utf8Policy::Replace)),
             &mut |dict| {
                 let (views, buffers) = match dict.data() {
                     IrData::BinaryView(leaf) => (leaf.as_slice(), leaf.buffers()),
@@ -1270,5 +1236,5 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
     };
     let got: Vec<bool> = (0..keys.len()).map(|i| mask.mask().is_valid(i)).collect();
     assert_eq!(got, vec![false, true, false, true, false, true]);
-    assert!(leaf.dictionary.filter.as_ref().unwrap().array.is_some());
+    assert!(leaf.dictionary.filter_state().unwrap().array.is_some());
 }

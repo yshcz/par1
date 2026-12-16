@@ -38,7 +38,7 @@ fn constant_page_nullability(nullable: bool, header: &DataHeader) -> Option<bool
 /// Decodes `n` definition levels and appends `IsNull` (`keep_nulls = true`) or
 /// `IsNotNull` (`keep_nulls = false`) bits to `out`, returning the count of
 /// non-null (valid) rows consumed.
-fn append_null_eval(
+fn append_null_mask(
     levels: &mut LevelDecoder<'_>,
     n: usize,
     keep_nulls: bool,
@@ -69,183 +69,76 @@ fn append_null_eval(
 
 impl FlatLeaf {
     pub(super) fn filter_nulls_rows(&mut self, n: usize, keep_nulls: bool) -> Result<Bitmap> {
-        let n = n.min(usize::try_from(self.rows_left).unwrap_or(usize::MAX));
+        let n = self.rows.clamp(n);
         let mut out = BitBufferBuilder::new(n);
         let mut done = 0usize;
         while done < n {
             if self.retire_page_if_empty()? {
                 continue;
             }
-            if let Some(page) = self.page.as_mut() {
-                let rows_left = page.rows_left();
-                let k = (n - done).min(rows_left);
-                match &mut page.stage {
-                    PageStage::Parsed { header, .. } => {
-                        if let Some(all_null) = constant_page_nullability(self.max_def > 0, header)
-                        {
-                            let bit = if all_null { keep_nulls } else { !keep_nulls };
-                            out.append_n(k, bit);
-                            page.advance(k);
-                            done += k;
-                            self.cursor_row += k as u64;
-                            self.retire_page_if_empty()?;
-                            continue;
-                        }
-                        // Mixed-null page entered via a prior skip: promote
-                        // to LevelsOpened (no value decompression) or full
-                        // Materialized page.
-                        let page = self.page.take().expect("checked Some above");
-                        let rows_consumed = page.rows_consumed;
-                        let PageStage::Parsed { header, .. } = page.stage else {
-                            unreachable!()
-                        };
-                        if let DataKind::V2 {
-                            rep_levels_len,
-                            def_levels_len,
-                            ..
-                        } = header.kind
-                        {
-                            self.load_v2_levels_only(
-                                header,
-                                rep_levels_len,
-                                def_levels_len,
-                                rows_consumed,
-                            )?;
-                        } else {
-                            self.page = Some(PageDecoder::parsed(header, rows_consumed, false));
-                            self.materialize_page()?;
-                        }
-                        continue;
-                    }
-                    PageStage::LevelsOpened { levels, .. } => {
-                        if self.max_def == 0 {
-                            out.append_n(k, !keep_nulls);
-                        } else {
-                            append_null_eval(
-                                levels.get_mut(),
-                                k,
-                                keep_nulls,
-                                &mut self.scratch,
-                                &mut out,
-                            )?;
-                        }
-                        page.advance(k);
-                        done += k;
-                        self.cursor_row += k as u64;
-                        self.retire_page_if_empty()?;
-                        continue;
-                    }
-                    PageStage::DictKeysOpened {
-                        pinned,
-                        values_consumed,
-                        ..
-                    } => {
-                        let dk = pinned.get_mut();
-                        let valid = if self.max_def == 0 {
-                            out.append_n(k, !keep_nulls);
-                            k
-                        } else {
-                            append_null_eval(
-                                &mut dk.levels,
-                                k,
-                                keep_nulls,
-                                &mut self.scratch,
-                                &mut out,
-                            )?
-                        };
-                        if k < rows_left && valid > 0 {
-                            dk.indices.skip(valid)?;
-                        }
-                        *values_consumed += valid;
-                        page.advance(k);
-                        done += k;
-                        self.cursor_row += k as u64;
-                        self.retire_page_if_empty()?;
-                        continue;
-                    }
-                    PageStage::Decompressing {
-                        levels,
-                        deferred_value_skips,
-                        ..
-                    } => {
-                        let valid = if self.max_def == 0 {
-                            out.append_n(k, !keep_nulls);
-                            k
-                        } else {
-                            append_null_eval(
-                                levels.decoder_mut(),
-                                k,
-                                keep_nulls,
-                                &mut self.scratch,
-                                &mut out,
-                            )?
-                        };
-                        *deferred_value_skips += valid;
-                        page.advance(k);
-                        done += k;
-                        self.cursor_row += k as u64;
-                        self.retire_page_if_empty()?;
-                        continue;
-                    }
-                    PageStage::Materialized(data) => {
-                        let valid = if self.max_def == 0 {
-                            out.append_n(k, !keep_nulls);
-                            k
-                        } else {
-                            append_null_eval(
-                                data.levels_mut(),
-                                k,
-                                keep_nulls,
-                                &mut self.scratch,
-                                &mut out,
-                            )?
-                        };
-                        data.deferred_value_skips += valid;
-                        page.advance(k);
-                        done += k;
-                        self.cursor_row += k as u64;
-                        self.retire_page_if_empty()?;
-                        continue;
-                    }
+            if self.page.is_none() {
+                let Some(header) = self.next_data_page()? else {
+                    break;
+                };
+                validate_sparse_location(&header, self.rows.cursor)?;
+                if header.rows == 0 {
+                    continue;
                 }
+                self.page = Some(PageDecoder::parsed(header, 0, true));
             }
-
-            let Some(header) = self.next_data_page()? else {
-                break;
-            };
-            validate_sparse_location(&header, self.cursor_row)?;
-            if header.rows == 0 {
+            let page = self.page.as_mut().expect("installed above");
+            let rows_left = page.rows_left();
+            let k = (n - done).min(rows_left);
+            if let PageStage::Parsed(p) = &page.stage {
+                if let Some(all_null) =
+                    constant_page_nullability(self.levels.is_nullable(), &p.header)
+                {
+                    let bit = if all_null { keep_nulls } else { !keep_nulls };
+                    out.append_n(k, bit);
+                    self.advance_open_page(k)?;
+                    done += k;
+                    continue;
+                }
+                if let DataKind::V2 {
+                    rep_levels_len,
+                    def_levels_len,
+                    ..
+                } = p.header.kind
+                {
+                    let page = self.page.take().expect("checked Some above");
+                    let rows_consumed = page.rows_consumed;
+                    let PageStage::Parsed(p) = page.stage else {
+                        unreachable!()
+                    };
+                    self.load_v2_levels_only(
+                        p.header,
+                        rep_levels_len,
+                        def_levels_len,
+                        rows_consumed,
+                    )?;
+                } else {
+                    self.materialize_page()?;
+                }
                 continue;
             }
-            if let Some(all_null) = constant_page_nullability(self.max_def > 0, &header) {
-                let bit = if all_null { keep_nulls } else { !keep_nulls };
-                if header.rows <= n - done {
-                    out.append_n(header.rows, bit);
-                    done += header.rows;
-                    self.cursor_row += header.rows as u64;
-                    self.pages.record_page_skipped();
-                } else {
-                    self.page = Some(PageDecoder::parsed(header, 0, true));
-                }
-            } else if let DataKind::V2 {
-                rep_levels_len,
-                def_levels_len,
-                ..
-            } = header.kind
-            {
-                self.load_v2_levels_only(header, rep_levels_len, def_levels_len, 0)?;
+            let valid = if !self.levels.is_nullable() {
+                out.append_n(k, !keep_nulls);
+                k
             } else {
-                self.load(&header)?;
-            }
+                let levels = page.levels_mut().expect("Parsed handled above");
+                append_null_mask(levels, k, keep_nulls, self.levels.bits_mut(), &mut out)?
+            };
+            page.defer_or_skip_non_nulls(valid, k == rows_left)?;
+            self.advance_open_page(k)?;
+            done += k;
         }
 
         if done == 0 && n > 0 {
             return Err(ParquetError::general_fmt(format_args!(
                 "column chunk read no row of the {} it has left",
-                self.rows_left
+                self.rows.left
             )));
         }
-        self.rows_left -= done as u64;
         Ok(out.finish_bitmap())
     }
 }

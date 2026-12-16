@@ -18,7 +18,7 @@ use super::bloom::{ChunkHashes, ChunkSummary};
 use super::dict_input::Cached;
 use super::dictionary::{AbandonPolicy, Dictionary};
 use super::input::validity;
-use super::values::{Decision, PageStats, Step, ValueEncoder, ValuesPage};
+use super::values::{Decision, PageStats, Step, ValueEncoder, ValuesPage, mark_seen_keys};
 use crate::leaf::LeafColumnData;
 use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
@@ -175,19 +175,13 @@ impl ByteArrayEncoder {
         rows: usize,
         force: bool,
     ) -> Result<Step> {
-        let Fallback::Delta {
-            encoder,
-            staged,
-            cut,
-            page,
-        } = &mut self.fallback
-        else {
+        let Fallback::Delta { open, page } = &mut self.fallback else {
             unreachable!("not DELTA_BYTE_ARRAY");
         };
 
         let limits = Limits {
             rows,
-            values: if force { usize::MAX } else { cut.step_values() },
+            values: open.step_values(force),
             bytes: usize::MAX,
             force_first: true,
         };
@@ -199,7 +193,14 @@ impl ByteArrayEncoder {
         }
 
         let nulls = nulls.filter(|_| p.values < p.rows);
-        src.put_delta(encoder, staged, nulls, offset, p.rows, &mut self.gather)?;
+        src.put_delta(
+            &mut open.encoder,
+            &mut open.staged,
+            nulls,
+            offset,
+            p.rows,
+            &mut self.gather,
+        )?;
 
         if let Some(hashes) = &mut self.hashes {
             src.insert_valid(nulls, offset, p.rows, hashes)?;
@@ -215,7 +216,7 @@ impl ByteArrayEncoder {
 
         self.page_values += p.values;
         self.page_bytes += p.bytes;
-        cut.took(p.values, encoder.estimated_len());
+        open.took(p.values);
 
         Ok(Step::Took {
             rows: p.rows,
@@ -321,15 +322,8 @@ impl ByteArrayEncoder {
 
                 encoder.finish(out)?;
             }
-            Fallback::Delta {
-                encoder,
-                staged,
-                cut,
-                page,
-            } => {
-                encoder.finish_open(staged, out);
-                encoder.begin_open();
-                cut.reset();
+            Fallback::Delta { open, page } => {
+                open.finish(out);
                 let stats = page_stats(
                     &mut self.chunk_min_max,
                     &self.config,
@@ -421,7 +415,7 @@ impl ValueEncoder for ByteArrayEncoder {
             Fallback::Length(encoder) => {
                 encoder.max_encoded_len(values, self.page_bytes - LEN_PREFIX * values)
             }
-            Fallback::Delta { encoder, .. } => encoder.estimated_len(),
+            Fallback::Delta { open, .. } => open.estimated_len(),
         }
     }
 
@@ -642,14 +636,7 @@ fn key_min_max<'d>(
     let candidates = if 2 * distinct < keys.len() {
         // Marking the page's keys takes one store per value, after which each
         // distinct key is compared once
-        ex.seen.clear();
-        ex.seen.resize(distinct, false);
-
-        for &k in keys {
-            ex.seen[k as usize] = true;
-        }
-
-        let seen = &ex.seen;
+        let seen = mark_seen_keys(&mut ex.seen, distinct, keys);
         ex.page_keys.clear();
         ex.page_keys
             .extend((0..distinct as u32).filter(|&k| seen[k as usize]));

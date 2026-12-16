@@ -64,7 +64,6 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_ir::bit::UnalignedBitChunk;
-use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::RawBuf;
 use par1_ir::schema::{DictKey, IrType};
 use par1_ir::values::{DictKeys, SharedDict};
@@ -74,13 +73,13 @@ use par1_kernel::dict::{ByteDictionary, FixedDictionary};
 use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_in_place;
 
-use super::dict_filter::DictSelectCtl;
 use crate::gather::{Span, gather as gather_spans};
 use crate::page::{PageBuffer, Pages};
 
 use super::{
-    DecodeCtl, DictCtl, Dictionary, DynValueDecoder, ErasedValues, Indices, Lossy, MaskedStep,
-    PageCtl, SelectCtl, Slots, ValueMask, indices, known, select_dict_indices_all,
+    DictCtl, DictEmit, Dictionary, DynValueDecoder, ErasedValues, Indices, LazyValidity, Lossy,
+    MaskedStep, PageCtl, SelectCtl, Slots, check_nulls_len, finish_masked_slots, indices, known,
+    select_dict_values, select_page_via_decode_masked_with,
 };
 
 /// The dictionary page of a chunk: its PLAIN body and number of values, and
@@ -197,6 +196,10 @@ impl KeyBuf {
         }
     }
 
+    fn len(&self) -> usize {
+        with_keys_ref!(self, v => v.len())
+    }
+
     fn clear(&mut self) {
         with_keys!(self, v: _K => v.clear());
     }
@@ -238,14 +241,12 @@ impl KeyBuf {
         })
     }
 
-    /// Appends one null key (`0`).
-    #[inline]
-    fn push_null(&mut self) -> Result<()> {
-        with_keys!(self, v: K => {
-            super::reserve(v, 1)?;
-            v.push(K::default());
-            Ok(())
-        })
+    /// Spreads dense keys appended since `start` across `slots`.
+    #[inline(never)]
+    fn spread(&mut self, start: usize, slots: &Slots<'_>) -> Result<usize> {
+        let validity = slots.validity(slots.len)?;
+        with_keys!(self, v: _K => spread_in_place(v, start, &validity))?;
+        Ok(slots.len)
     }
 
     /// Appends one dictionary index key (`idx < Self::entries()`).
@@ -318,18 +319,50 @@ impl KeyBuf {
     }
 }
 
-/// What the slots of the batch since its last change of kind are, once
-/// they are of a kind (before, they are nulls only).
+/// Storage mode for an active dictionary-page segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+enum DictKind {
     /// Keys of the dictionary of the batch.
     Keys,
     /// Indices of the dictionary of the batch, which holds more values than
     /// the keys index, or values that a read must not return: the batch's
     /// dictionary is the values its indices select.
     Indices,
-    /// Values of the inner family.
+}
+
+/// Active trailing segment of slots accumulated since batch start or the last
+/// closed segment.
+enum ActiveSegment {
+    /// Only placeholder null slots have arrived since batch start or the last
+    /// closed segment.
+    LeadingNulls(usize),
+    /// Keys backed directly by `page` and its decoded `values`.
+    Keys {
+        page: Arc<DictPage>,
+        values: SharedDict,
+    },
+    /// Indirect `u32` indices backed by `page` and its decoded `values`.
+    Indices {
+        page: Arc<DictPage>,
+        values: SharedDict,
+    },
+    /// Materialized values appended to `DictFamily::inner`.
     Values,
+}
+
+/// Policy and state for crossing page-kind or dictionary boundaries within a
+/// batch.
+enum BatchBoundary {
+    /// Flat column: a batch ends where the kind of page changes, and
+    /// `select_page` is permitted.
+    ShortReads,
+    /// Nested leaf: prior segments fold into `segments`, and `slots` records
+    /// which slots hold a value (for a required leaf under a null struct, slots
+    /// are valid in the array without holding a value).
+    MultiSegment {
+        segments: Option<Segments>,
+        slots: LazyValidity,
+    },
 }
 
 /// A column read as an Arrow dictionary whose values `inner` decodes: see the
@@ -338,26 +371,12 @@ pub(crate) struct DictFamily {
     inner: Box<dyn DynValueDecoder>,
     keys: KeyBuf,
     indices: Vec<u32>,
-    /// The kind of the slots since the last change, `None` while they are
-    /// nulls only.
-    kind: Option<Kind>,
-    /// The dictionary page of the keys or indices of the batch, and its
-    /// values.
-    dict: Option<(Arc<DictPage>, SharedDict)>,
-    /// The slots of the batch, and those before its current kind.
+    active: ActiveSegment,
+    /// The slots of the batch, and those before its active segment.
     len: usize,
     start: usize,
-    /// The null slots while the batch has no kind.
-    nulls: usize,
-    /// The dictionary of the slots before the current kind, for a leaf.
-    segments: Segments,
-    /// Whether a batch ends where the kind of page changes: a flat column.
-    short_reads: bool,
-    /// For a leaf, once a slot of the batch is null, which slots are: the
-    /// slots of a required leaf under a null struct are valid in its array,
-    /// which has no validity, but hold no value.
-    slots: Option<BitBufferBuilder>,
-    /// The slots to reserve room for once the kind of the batch is known.
+    boundary: BatchBoundary,
+    /// The slots to reserve room for once the active segment kind is known.
     reserve: usize,
     value_type: IrType,
     /// The column and the target, for errors.
@@ -376,18 +395,22 @@ impl DictFamily {
         short_reads: bool,
         what: Arc<str>,
     ) -> Self {
+        let boundary = if short_reads {
+            BatchBoundary::ShortReads
+        } else {
+            BatchBoundary::MultiSegment {
+                segments: None,
+                slots: LazyValidity::default(),
+            }
+        };
         Self {
             inner,
             keys,
             indices: Vec::new(),
-            kind: None,
-            dict: None,
+            active: ActiveSegment::LeadingNulls(0),
             len: 0,
             start: 0,
-            nulls: 0,
-            segments: Segments::default(),
-            short_reads,
-            slots: None,
+            boundary,
             reserve: 0,
             value_type,
             what,
@@ -414,13 +437,13 @@ impl DictFamily {
         }))
     }
 
-    /// Ends the slots of the current kind: `false` if the batch must end
+    /// Ends the slots of the current segment: `false` if the batch must end
     /// there (a flat column), else they become a segment of values.
     fn leave(&mut self) -> Result<bool> {
-        if self.kind.is_none() {
+        if matches!(self.active, ActiveSegment::LeadingNulls(_)) {
             return Ok(true);
         }
-        if self.short_reads {
+        if matches!(self.boundary, BatchBoundary::ShortReads) {
             return Ok(false);
         }
         self.close_segment()?;
@@ -429,109 +452,147 @@ impl DictFamily {
 
     /// Makes the next slots keys (or indices) of the dictionary page `dict`,
     /// and returns which; `None` if the batch must end first.
-    fn enter_dict(&mut self, dict: &Arc<DictPage>) -> Result<Option<Kind>> {
-        if let (Some(kind @ (Kind::Keys | Kind::Indices)), Some((d, _))) = (self.kind, &self.dict)
-            && Arc::ptr_eq(d, dict)
-        {
-            return Ok(Some(kind));
+    fn enter_dict(&mut self, dict: &Arc<DictPage>) -> Result<Option<DictKind>> {
+        match &self.active {
+            ActiveSegment::Keys { page, .. } if Arc::ptr_eq(page, dict) => {
+                return Ok(Some(DictKind::Keys));
+            }
+            ActiveSegment::Indices { page, .. } if Arc::ptr_eq(page, dict) => {
+                return Ok(Some(DictKind::Indices));
+            }
+            _ => {}
         }
         if !self.leave()? {
             return Ok(None);
         }
         // The inner family holds no slot: the batch had none of its values,
-        // or `leave` took them
+        // or `leave` took them.
         let values = self.dict_values(dict)?;
-        let kind = match values.lossy.is_none() && dict.len as u64 <= self.keys.entries() {
-            true => Kind::Keys,
-            false => Kind::Indices,
+        let (kind, next) = match values.lossy.is_none() && dict.len as u64 <= self.keys.entries() {
+            true => (
+                DictKind::Keys,
+                ActiveSegment::Keys {
+                    page: Arc::clone(dict),
+                    values: values.array.clone(),
+                },
+            ),
+            false => (
+                DictKind::Indices,
+                ActiveSegment::Indices {
+                    page: Arc::clone(dict),
+                    values: values.array.clone(),
+                },
+            ),
         };
-        self.dict = Some((Arc::clone(dict), values.array.clone()));
-        self.begin(kind)?;
+        self.begin(next)?;
         Ok(Some(kind))
     }
 
     /// Makes the next slots values of the inner family; `false` if the batch
     /// must end first.
     fn enter_values(&mut self) -> Result<bool> {
-        if self.kind == Some(Kind::Values) {
+        if matches!(self.active, ActiveSegment::Values) {
             return Ok(true);
         }
         if !self.leave()? {
             return Ok(false);
         }
-        self.dict = None;
-        self.begin(Kind::Values)?;
+        self.begin(ActiveSegment::Values)?;
         Ok(true)
     }
 
-    /// Makes `kind` that of the next slots, after the null slots of none.
-    fn begin(&mut self, kind: Kind) -> Result<()> {
-        self.kind = Some(kind);
-        let nulls = std::mem::take(&mut self.nulls);
+    /// Enters `next`, flushing any leading null placeholder slots into its
+    /// backing buffer.
+    fn begin(&mut self, next: ActiveSegment) -> Result<()> {
+        let nulls = match self.active {
+            ActiveSegment::LeadingNulls(n) => n,
+            _ => 0,
+        };
         let room = self.reserve.max(nulls);
-        match kind {
-            Kind::Keys => {
+        match &next {
+            ActiveSegment::LeadingNulls(_) => {}
+            ActiveSegment::Keys { .. } => {
                 self.keys.reserve(room)?;
-                self.keys.nulls(nulls)
+                self.keys.nulls(nulls)?;
             }
-            Kind::Indices => {
+            ActiveSegment::Indices { .. } => {
                 super::reserve(&mut self.indices, room)?;
                 self.indices.resize(self.indices.len() + nulls, 0);
-                Ok(())
             }
-            Kind::Values => {
+            ActiveSegment::Values => {
                 self.inner.reserve(room)?;
-                match nulls {
-                    0 => Ok(()),
-                    n => self.inner.nulls(n),
+                if nulls > 0 {
+                    self.inner.nulls(nulls)?;
                 }
             }
         }
-    }
-
-    /// Ends the segment of the slots of the current kind: interns their
-    /// values into the batch's dictionary (see [`Segments`]).
-    fn close_segment(&mut self) -> Result<()> {
-        let Some(kind) = self.kind else {
-            return Ok(());
-        };
-        let n = self.len - self.start;
-        if !self.segments.open {
-            self.segments.open = true;
-            self.interner.clear();
-        }
-        super::reserve(&mut self.segments.ids, n)?;
-        match kind {
-            Kind::Values => {
-                // Sized for the batch, not the segment: copied if kept
-                let values = self.inner.finish_ir(n, None)?;
-                let mut ids = std::mem::take(&mut self.segments.ids);
-                let added = self.segments.add(
-                    &mut self.interner,
-                    values,
-                    false,
-                    &mut ids,
-                    &self.value_type,
-                );
-                self.segments.ids = ids;
-                added?;
-            }
-            Kind::Keys | Kind::Indices => self.close_keys(kind, n)?,
-        }
-        self.kind = None;
-        self.start = self.len;
-        self.dict = None;
+        self.active = next;
         Ok(())
     }
 
-    /// [`Self::close_segment`] of `n` keys or indices of the dictionary of
-    /// the batch: each entry they select is interned once, and the slots
-    /// take its id.
-    fn close_keys(&mut self, kind: Kind, n: usize) -> Result<()> {
-        let values = match &self.dict {
-            Some((_, values)) => values.clone(),
-            None => SharedDict::new(IrColumn::empty_for_type(&self.value_type)?),
+    /// Ends the active typed segment: interns its values into the batch's
+    /// dictionary (see [`Segments`]).
+    fn close_segment(&mut self) -> Result<()> {
+        if matches!(self.active, ActiveSegment::LeadingNulls(_)) {
+            return Ok(());
+        }
+        let BatchBoundary::MultiSegment { segments, .. } = &mut self.boundary else {
+            return Ok(());
         };
+        let active = std::mem::replace(&mut self.active, ActiveSegment::LeadingNulls(0));
+        let n = self.len - self.start;
+        let mut segs = match segments.take() {
+            Some(segs) => segs,
+            None => {
+                self.interner.clear();
+                Segments::default()
+            }
+        };
+        let res = (|| -> Result<()> {
+            super::reserve(&mut segs.ids, n)?;
+            match active {
+                ActiveSegment::LeadingNulls(_) => unreachable!(),
+                ActiveSegment::Values => {
+                    // Sized for the batch, not the segment: copied if kept
+                    let values = self.inner.finish_ir(None)?;
+                    debug_assert_eq!(values.len(), n);
+                    let mut ids = std::mem::take(&mut segs.ids);
+                    let added = segs.add(
+                        &mut self.interner,
+                        values,
+                        false,
+                        &mut ids,
+                        &self.value_type,
+                    );
+                    segs.ids = ids;
+                    added?;
+                }
+                ActiveSegment::Keys { values, .. } => {
+                    self.close_keys(DictKind::Keys, values, n, &mut segs)?;
+                }
+                ActiveSegment::Indices { values, .. } => {
+                    self.close_keys(DictKind::Indices, values, n, &mut segs)?;
+                }
+            }
+            Ok(())
+        })();
+        if let BatchBoundary::MultiSegment { segments, .. } = &mut self.boundary {
+            *segments = Some(segs);
+        }
+        res?;
+        self.start = self.len;
+        Ok(())
+    }
+
+    /// [`Self::close_segment`] of `n` keys or indices of the active dictionary:
+    /// each entry they select is interned once, and the slots take its id.
+    fn close_keys(
+        &mut self,
+        kind: DictKind,
+        values: SharedDict,
+        n: usize,
+        segments: &mut Segments,
+    ) -> Result<()> {
         let local = self.interner.local.get_or_insert_with(FixedDictionary::new);
         local.clear();
         let mut ids = Vec::new();
@@ -541,18 +602,17 @@ impl DictFamily {
             .checked_sub(1)
             .map(|last| (0, u32::try_from(last).unwrap_or(u32::MAX)));
         match kind {
-            Kind::Keys => self.keys.intern(local, range, &mut ids)?,
-            _ => local.intern(&self.indices, range, &mut ids)?,
+            DictKind::Keys => self.keys.intern(local, range, &mut ids)?,
+            DictKind::Indices => local.intern(&self.indices, range, &mut ids)?,
         }
         self.keys.clear();
         self.indices.clear();
         if ids.len() != n {
             return Err(lost_slots(&self.what, ids.len(), n));
         }
-        let segment_ids = &mut self.segments.ids;
         if values.is_empty() {
             // The slots of an empty dictionary are null: they hold no value
-            segment_ids.resize(segment_ids.len() + n, 0);
+            segments.ids.resize(segments.ids.len() + n, 0);
             return Ok(());
         }
         // The entries the slots select, each once, in the order they first
@@ -563,49 +623,41 @@ impl DictFamily {
         let used = take(values.values(), &entries, &self.value_type)?;
         let mut entry_ids = Vec::new();
         super::reserve(&mut entry_ids, entries.len())?;
-        self.segments.add(
+        segments.add(
             &mut self.interner,
             used,
             true,
             &mut entry_ids,
             &self.value_type,
         )?;
-        let segment_ids = &mut self.segments.ids;
         for &id in &ids {
             let id = entry_ids.get(id as usize).copied();
-            segment_ids.push(id.ok_or_else(|| lost_slots(&self.what, 0, n))?);
+            segments
+                .ids
+                .push(id.ok_or_else(|| lost_slots(&self.what, 0, n))?);
         }
         Ok(())
     }
 
-    /// Appends `n` slots with a value to the record of [`Self::slots`].
+    /// Appends `n` slots with a value to the nested slot validity record.
     fn valid_slots(&mut self, n: usize) {
-        if let Some(b) = &mut self.slots {
-            b.append_n(n, true);
+        if let BatchBoundary::MultiSegment { slots, .. } = &mut self.boundary {
+            slots.push_valid_n(n);
         }
     }
 
-    /// The record of [`Self::slots`], made at the first null slot of a leaf.
-    fn null_record(&mut self) -> Option<&mut BitBufferBuilder> {
-        if self.short_reads {
-            return None;
+    /// Appends `n` null placeholder slots to the nested slot validity record.
+    fn null_slots(&mut self, n: usize) {
+        if let BatchBoundary::MultiSegment { slots, .. } = &mut self.boundary {
+            slots.push_null_n(n, 64);
         }
-        let len = self.len;
-        Some(self.slots.get_or_insert_with(|| {
-            let mut b = BitBufferBuilder::new(len.max(64));
-            b.append_n(len, true);
-            b
-        }))
     }
 
     /// Appends the first `len` slots of `bits`, of which `valid` are set, to
-    /// the record of [`Self::slots`].
+    /// the nested slot validity record.
     fn slot_bits(&mut self, bits: &[u8], len: usize, valid: usize) {
-        if valid == len {
-            return self.valid_slots(len);
-        }
-        if let Some(b) = self.null_record() {
-            b.append_packed_range(0..len, bits);
+        if let BatchBoundary::MultiSegment { slots, .. } = &mut self.boundary {
+            slots.append_packed(bits, len, valid, 64);
         }
     }
 
@@ -632,75 +684,75 @@ impl DictFamily {
 
     /// The dictionary array of the batch of `len` slots: see
     /// [`ValueDecoder::finish`].
-    fn finish_batch(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
-        debug_assert_eq!(len, self.len);
+    fn finish_batch(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
+        let len = self.len;
+        check_nulls_len(len, nulls.as_ref())?;
         // The slots that hold a value: the valid ones, and of a required
         // leaf those not under a null struct
-        let record = self.slots.take();
+        let record = match &mut self.boundary {
+            BatchBoundary::ShortReads => LazyValidity::default(),
+            BatchBoundary::MultiSegment { slots, .. } => std::mem::take(slots),
+        };
         let held = if let Some(nulls) = &nulls {
             Some(nulls.mask())
         } else {
-            record
-                .as_ref()
-                .map(|r| Mask::try_new(r.as_slice(), 0, r.len()))
-                .transpose()?
+            record.as_mixed_mask()?
         };
-        let values = if !self.segments.open {
-            match self.kind {
-                None => {
+        let has_segments = matches!(
+            self.boundary,
+            BatchBoundary::MultiSegment {
+                segments: Some(_),
+                ..
+            }
+        );
+        let values = if !has_segments {
+            match std::mem::replace(&mut self.active, ActiveSegment::LeadingNulls(0)) {
+                ActiveSegment::LeadingNulls(_) => {
                     self.keys.nulls(len)?;
                     SharedDict::new(IrColumn::empty_for_type(&self.value_type)?)
                 }
-                Some(Kind::Keys) => match &self.dict {
-                    Some((_, values)) => values.clone(),
-                    None => SharedDict::new(IrColumn::empty_for_type(&self.value_type)?),
-                },
-                Some(Kind::Indices) => {
+                ActiveSegment::Keys { values, .. } => values,
+                ActiveSegment::Indices { page, values } => {
                     let indices = std::mem::take(&mut self.indices);
-                    let (ids, distinct) = self.interner.indices(&indices, self.dict_len())?;
+                    let (ids, distinct) = self.interner.indices(&indices, page.len)?;
                     let olds = self.keys_of(ids, distinct, held)?;
                     let mut entries = Vec::new();
                     super::reserve(&mut entries, olds.len())?;
                     entries.extend(olds.iter().map(|&o| self.interner.index(o)));
                     self.indices = indices;
                     self.indices.clear();
-                    match &self.dict {
-                        Some((_, values)) => {
-                            SharedDict::new(take(values.values(), &entries, &self.value_type)?)
-                        }
-                        None => SharedDict::new(IrColumn::empty_for_type(&self.value_type)?),
-                    }
+                    SharedDict::new(take(values.values(), &entries, &self.value_type)?)
                 }
-                Some(Kind::Values) => {
-                    let values = self.inner.finish_ir(len, None)?;
+                ActiveSegment::Values => {
+                    let values = self.inner.finish_ir(None)?;
                     SharedDict::new(self.pack(&values, held)?)
                 }
             }
         } else {
             self.close_segment()?;
-            // Null slots while the batch had no kind, which only its first
-            // slots can be
-            let nulls = std::mem::take(&mut self.nulls);
-            super::reserve(&mut self.segments.ids, nulls)?;
-            let ids = &mut self.segments.ids;
-            ids.resize(ids.len() + nulls, 0);
+            let ActiveSegment::LeadingNulls(trailing_nulls) =
+                std::mem::replace(&mut self.active, ActiveSegment::LeadingNulls(0))
+            else {
+                unreachable!()
+            };
+            let BatchBoundary::MultiSegment { segments, .. } = &mut self.boundary else {
+                unreachable!()
+            };
             let Segments {
-                ids,
+                mut ids,
                 values,
                 distinct,
-                ..
-            } = std::mem::take(&mut self.segments);
+            } = segments.take().expect("checked open segments");
+            super::reserve(&mut ids, trailing_nulls)?;
+            ids.resize(ids.len() + trailing_nulls, 0);
             if ids.len() != len {
                 return Err(lost_slots(&self.what, ids.len(), len));
             }
             let olds = self.keys_of(ids, distinct, held)?;
             SharedDict::new(gather(values, &olds, distinct, &self.value_type)?)
         };
-        self.kind = None;
-        self.dict = None;
         self.len = 0;
         self.start = 0;
-        self.nulls = 0;
 
         if self.value_type == IrType::Null {
             // Every slot of a dictionary of nulls is logically null. When
@@ -714,16 +766,11 @@ impl DictFamily {
         }
         let values = if len > 0 && nulls.is_none() && values.is_empty() {
             self.inner.nulls(1)?;
-            SharedDict::new(self.inner.finish_ir(1, None)?)
+            SharedDict::new(self.inner.finish_ir(None)?)
         } else {
             values
         };
         self.keys.finish(len, nulls, values)
-    }
-
-    /// The values of the dictionary of the batch.
-    fn dict_len(&self) -> usize {
-        self.dict.as_ref().map_or(0, |(d, _)| d.len)
     }
 
     /// The keys of `values`, one per slot, and the dictionary of the
@@ -769,9 +816,6 @@ impl DictFamily {
 /// a copy of the entries they select.
 #[derive(Default)]
 struct Segments {
-    /// Whether a segment ended in the batch, and the interner holds its
-    /// values.
-    open: bool,
     /// The id of each slot of the segments ended.
     ids: Vec<u32>,
     /// The distinct values, in id order: those of these arrays one after
@@ -1255,11 +1299,11 @@ impl DynValueDecoder for DictFamily {
 
     fn reserve(&mut self, rows: usize) -> Result<()> {
         self.reserve = rows;
-        match self.kind {
-            None => Ok(()),
-            Some(Kind::Keys) => self.keys.reserve(rows),
-            Some(Kind::Indices) => super::reserve(&mut self.indices, rows),
-            Some(Kind::Values) => self.inner.reserve(rows),
+        match &self.active {
+            ActiveSegment::LeadingNulls(_) => Ok(()),
+            ActiveSegment::Keys { .. } => self.keys.reserve(rows),
+            ActiveSegment::Indices { .. } => super::reserve(&mut self.indices, rows),
+            ActiveSegment::Values => self.inner.reserve(rows),
         }
     }
 
@@ -1272,11 +1316,11 @@ impl DynValueDecoder for DictFamily {
                 let dict = Arc::clone(&ix.dict);
                 match self.enter_dict(&dict)? {
                     None => 0,
-                    Some(Kind::Keys) => {
+                    Some(DictKind::Keys) => {
                         self.keys.decode(ix, n)?;
                         n
                     }
-                    Some(_) => {
+                    Some(DictKind::Indices) => {
                         let start = self.indices.len();
                         ix.indices
                             .decode_checked(n, dict.len as u32, &mut self.indices)?;
@@ -1310,11 +1354,11 @@ impl DynValueDecoder for DictFamily {
                 let validity = slots.validity(slots.len)?;
                 match self.enter_dict(&dict)? {
                     None => 0,
-                    Some(Kind::Keys) => {
+                    Some(DictKind::Keys) => {
                         self.keys.decode_spaced(ix, &validity)?;
                         slots.len
                     }
-                    Some(_) => {
+                    Some(DictKind::Indices) => {
                         let start = self.indices.len();
                         let bound = dict.len as u32;
                         ix.indices.decode_checked(
@@ -1343,18 +1387,16 @@ impl DynValueDecoder for DictFamily {
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {
-        match self.kind {
-            None => self.nulls += n,
-            Some(Kind::Keys) => self.keys.nulls(n)?,
-            Some(Kind::Indices) => {
+        match &mut self.active {
+            ActiveSegment::LeadingNulls(nulls) => *nulls += n,
+            ActiveSegment::Keys { .. } => self.keys.nulls(n)?,
+            ActiveSegment::Indices { .. } => {
                 super::reserve(&mut self.indices, n)?;
                 self.indices.resize(self.indices.len() + n, 0);
             }
-            Some(Kind::Values) => self.inner.nulls(n)?,
+            ActiveSegment::Values => self.inner.nulls(n)?,
         }
-        if let Some(b) = self.null_record() {
-            b.append_n(n, false);
-        }
+        self.null_slots(n);
         self.len += n;
         Ok(())
     }
@@ -1369,8 +1411,8 @@ impl DynValueDecoder for DictFamily {
         }
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
-        self.finish_batch(len, nulls)
+    fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
+        self.finish_batch(nulls)
     }
 
     fn dictionary_column(
@@ -1404,120 +1446,96 @@ impl DynValueDecoder for DictFamily {
         }
     }
 
-    fn supports_dict_select(&self) -> bool {
-        false
-    }
-
-    fn eval_select_dict_page(
-        &mut self,
-        _values: &mut dyn Any,
-        _ctl: &mut DictSelectCtl<'_, '_>,
-    ) -> Result<bool> {
-        Ok(false)
-    }
-
     fn select_page(
         &mut self,
         values: &mut dyn Any,
         ctl: &mut SelectCtl<'_, '_>,
     ) -> Result<MaskedStep> {
-        debug_assert!(self.short_reads, "select_page is flat-leaf only");
+        debug_assert!(
+            matches!(self.boundary, BatchBoundary::ShortReads),
+            "select_page is flat-leaf only"
+        );
         let values = values
             .downcast_mut::<DictPageValues>()
             .expect("page values type matches DictFamily");
         let batch_before = ctl.batch.len();
-        let outcome =
-            match values {
-                DictPageValues::Keys(ix) => {
-                    let dict = Arc::clone(&ix.dict);
-                    match self.enter_dict(&dict)? {
-                        None => MaskedStep::Done(0),
-                        Some(Kind::Keys) => {
-                            let consumed_rows =
-                                select_dict_indices_all(ctl, &mut ix.indices, dict.len, |key| {
-                                    match key {
-                                        None => self.keys.push_null(),
-                                        Some(k) => self.keys.push_index(k),
-                                    }
-                                })?;
-                            MaskedStep::Done(consumed_rows)
-                        }
-                        Some(Kind::Indices) => {
-                            let consumed_rows =
-                                select_dict_indices_all(ctl, &mut ix.indices, dict.len, |key| {
-                                    match key {
-                                        None => {
-                                            super::reserve(&mut self.indices, 1)?;
-                                            self.indices.push(0);
-                                        }
-                                        Some(k) => {
-                                            dict.check(&[k])?;
-                                            super::reserve(&mut self.indices, 1)?;
-                                            self.indices.push(k);
-                                        }
-                                    }
-                                    Ok(())
-                                })?;
-                            MaskedStep::Done(consumed_rows)
-                        }
-                        Some(Kind::Values) => unreachable!("enter_dict never returns Values"),
+        let outcome = match values {
+            DictPageValues::Keys(ix) => {
+                let dict = Arc::clone(&ix.dict);
+                match self.enter_dict(&dict)? {
+                    None => MaskedStep::Done(0),
+                    Some(DictKind::Keys) => {
+                        self.keys.reserve(ctl.sel.selected())?;
+                        let dict_len = dict.len;
+                        let mut state = (&mut self.keys, &mut ix.indices);
+                        select_page_via_decode_masked_with(
+                            &mut state,
+                            ctl,
+                            |(_, indices), n| indices.skip(n),
+                            |(keys, _), n| keys.nulls(n),
+                            |(keys, indices), mask, dctl| {
+                                let start = keys.len();
+                                let taken = select_dict_values::<false>(
+                                    &mask.vals,
+                                    indices,
+                                    dict_len,
+                                    dctl.scratch_keys,
+                                    |k| {
+                                        keys.push_index(k)?;
+                                        Ok(DictEmit::Continue)
+                                    },
+                                )?;
+                                finish_masked_slots(mask, dctl, taken, |slots, _| {
+                                    keys.spread(start, slots)
+                                })
+                            },
+                        )?
+                    }
+                    Some(DictKind::Indices) => {
+                        super::reserve(&mut self.indices, ctl.sel.selected())?;
+                        let mut state = (&mut self.indices, &mut ix.indices);
+                        select_page_via_decode_masked_with(
+                            &mut state,
+                            ctl,
+                            |(_, indices), n| indices.skip(n),
+                            |(out, _), n| {
+                                super::reserve(out, n)?;
+                                out.resize(out.len() + n, 0);
+                                Ok(())
+                            },
+                            |(out, indices), mask, dctl| {
+                                let start = out.len();
+                                let taken = select_dict_values::<false>(
+                                    &mask.vals,
+                                    indices,
+                                    dict.len,
+                                    dctl.scratch_keys,
+                                    |k| {
+                                        dict.check(&[k])?;
+                                        out.push(k);
+                                        Ok(DictEmit::Continue)
+                                    },
+                                )?;
+                                finish_masked_slots(mask, dctl, taken, |slots, _| {
+                                    spread_in_place(out, start, &slots.validity(slots.len)?)?;
+                                    Ok(slots.len)
+                                })
+                            },
+                        )?
                     }
                 }
-                DictPageValues::Inner(v) => {
-                    if !self.enter_values()? {
-                        MaskedStep::Done(0)
-                    } else {
-                        self.inner.select_page(v.as_mut(), ctl)?
-                    }
+            }
+            DictPageValues::Inner(v) => {
+                if !self.enter_values()? {
+                    MaskedStep::Done(0)
+                } else {
+                    self.inner.select_page(v.as_mut(), ctl)?
                 }
-            };
+            }
+        };
         if let MaskedStep::Done(_) = outcome {
             self.len += ctl.batch.len() - batch_before;
         }
         Ok(outcome)
-    }
-
-    fn decode_masked(
-        &mut self,
-        _values: &mut dyn Any,
-        _mask: &ValueMask<'_>,
-        _ctl: &mut DecodeCtl<'_>,
-    ) -> Result<MaskedStep> {
-        Ok(MaskedStep::Fallback)
-    }
-
-    fn finish_selected_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
-        self.finish_ir(len, nulls)
-    }
-
-    fn supports_sparse_dict(&self) -> bool {
-        false
-    }
-
-    fn resolve_sparse_dict(
-        &mut self,
-        _pages: &mut Pages,
-        _dict_header: &crate::page::DictionaryHeader,
-        _keys: &[u32],
-        _slots: usize,
-        _slots_validity: Option<&[u8]>,
-        _cursor_out: Option<&mut Option<super::SparseDictCursor>>,
-    ) -> Result<()> {
-        unreachable!("resolve_sparse_dict called when supports_sparse_dict is false")
-    }
-
-    fn gather_sparse_dict_cached(
-        &mut self,
-        _pages: &mut Pages,
-        _dictionary: &mut Dictionary,
-        _keys: &[u32],
-        _slots: usize,
-        _slots_validity: Option<&[u8]>,
-    ) -> Result<()> {
-        unreachable!("gather_sparse_dict_cached called when supports_sparse_dict is false")
-    }
-
-    fn as_views(&mut self) -> Option<&mut super::bytes::Views> {
-        None
     }
 }

@@ -17,14 +17,7 @@ fn layout_and_semantic_failures_are_rejected_without_buffering_rows() {
 
     let wrong_col =
         IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1i64]), 0, 1, None).unwrap();
-    assert!(
-        shred_column(
-            &field,
-            IrColumnInput::new(&wrong_col, &IrType::Int64),
-            false,
-        )
-        .is_err()
-    );
+    assert!(shred_column(&field, IrColumnInput::new(&wrong_col, &IrType::Int64)).is_err());
     assert!(IrBatch::try_new(Arc::clone(&schema), vec![wrong_col], 1).is_err());
     assert_eq!(writer.metrics().buffered_rows, 0);
 

@@ -9,13 +9,12 @@ use std::sync::Arc;
 
 #[cfg(feature = "ipc")]
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
-use arrow_schema::{DataType, Field, Schema, TimeUnit as ArrowTimeUnit};
+use arrow_schema::Schema;
+#[cfg(any(feature = "ipc", test))]
+use arrow_schema::{DataType, Field};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::KeyValue;
-use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
-use par1_format::types::{ConvertedType, LogicalType, PhysicalType, Repetition, TimeUnit};
-
-use super::depth::check_depth;
+use par1_format::schema::SchemaDescriptor;
 
 /// The key of the key-value pair that holds the embedded Arrow schema.
 pub const ARROW_SCHEMA_META_KEY: &str = "ARROW:schema";
@@ -24,15 +23,6 @@ pub use par1_ir::schema::PARQUET_FIELD_ID_META_KEY;
 
 /// The name of the root of the Parquet schema when none is given.
 pub const DEFAULT_SCHEMA_ROOT: &str = "arrow_schema";
-
-const LIST_ELEMENT_NAME: &str = "element";
-const MAP_ENTRIES_NAME: &str = "key_value";
-const MAP_KEY_NAME: &str = "key";
-const MAP_VALUE_NAME: &str = "value";
-
-fn invalid_input(message: String) -> ParquetError {
-    ParquetError::invalid_input(message)
-}
 
 /// Converts an Arrow schema to a Parquet schema whose root is named
 /// `schema_root` ([`DEFAULT_SCHEMA_ROOT`] when `None`).
@@ -55,340 +45,28 @@ pub fn arrow_to_parquet_schema(
     coerce_types: bool,
     schema_root: Option<&str>,
 ) -> Result<SchemaDescriptor> {
-    check_depth(schema.fields().iter().map(|f| f.data_type()))?;
-    for field in schema.fields() {
-        validate_map_key_type(field.data_type())?;
+    let (ir, neg_fsb) = crate::arrow_to_ir::write_schema_for_parquet(schema)?;
+    let root = Some(schema_root.unwrap_or(DEFAULT_SCHEMA_ROOT));
+    if neg_fsb.is_empty() {
+        return par1_ir::schema::ir_to_parquet_schema(&ir, coerce_types, root);
     }
-    let fields = schema
-        .fields()
-        .iter()
-        .map(|field| convert_field(field, coerce_types))
-        .collect::<Result<_>>()?;
-    let root = GroupType::builder(schema_root.unwrap_or(DEFAULT_SCHEMA_ROOT))
-        .with_fields(fields)
-        .build()?;
-    SchemaDescriptor::try_new(root)
-}
-
-/// Rejects map keys that are nullable once dictionary and run-end encoding
-/// are looked through, and map entries that are not a struct of two fields,
-/// anywhere in `data_type`.
-pub(crate) fn validate_map_key_type(data_type: &DataType) -> Result<()> {
-    match data_type {
-        DataType::Map(entries, _) => {
-            let DataType::Struct(fields) = entries.data_type() else {
-                return Err(invalid_input(
-                    "DataType::Map should contain a struct field child".to_string(),
-                ));
-            };
-            let [key, _] = fields.as_ref() else {
-                return Err(invalid_input(
-                    "DataType::Map entries must contain two fields".to_string(),
-                ));
-            };
-            let mut key_type = key.data_type();
-            let mut nullable = key.is_nullable();
-            loop {
-                match key_type {
-                    DataType::Dictionary(_, value) => key_type = value,
-                    DataType::RunEndEncoded(_, value) => {
-                        nullable |= value.is_nullable();
-                        key_type = value.data_type();
-                    }
-                    _ => break,
-                }
-            }
-            if nullable {
-                return Err(invalid_input(format!(
-                    "Map key field '{}' must be non-nullable, including its encoded values",
-                    key.name()
-                )));
-            }
-            validate_map_key_type(entries.data_type())
+    let mut fsb_index = 0_usize;
+    let mut remaining = neg_fsb.as_slice();
+    par1_ir::schema::ir_to_parquet_schema_with_fsb(&ir, coerce_types, root, |name, length| {
+        let ordinal = fsb_index;
+        fsb_index += 1;
+        if let Some((&(idx, width), tail)) = remaining.split_first()
+            && idx == ordinal
+        {
+            remaining = tail;
+            return Ok(width);
         }
-        DataType::Struct(fields) => fields
-            .iter()
-            .try_for_each(|field| validate_map_key_type(field.data_type())),
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::RunEndEncoded(_, field) => validate_map_key_type(field.data_type()),
-        DataType::Dictionary(_, value) => validate_map_key_type(value),
-        _ => Ok(()),
-    }
-}
-
-fn convert_field(field: &Field, coerce_types: bool) -> Result<SchemaType> {
-    convert(
-        field,
-        field.name(),
-        field.data_type(),
-        field.is_nullable(),
-        coerce_types,
-    )
-}
-
-/// Converts `field` as if it were named `name`, of type `data_type` and
-/// nullable when `nullable`; its metadata (field id, `adjusted_to_utc`) is
-/// taken as it is.
-fn convert(
-    field: &Field,
-    name: &str,
-    data_type: &DataType,
-    nullable: bool,
-    coerce_types: bool,
-) -> Result<SchemaType> {
-    let repetition = if nullable {
-        Repetition::OPTIONAL
-    } else {
-        Repetition::REQUIRED
-    };
-    let id = field_id(field);
-    let leaf = |physical_type| {
-        PrimitiveType::builder(name, physical_type)
-            .with_repetition(repetition)
-            .with_id(id)
-    };
-    let group = |name, logical_type, child: SchemaType| -> Result<SchemaType> {
-        Ok(GroupType::builder(name)
-            .with_fields(vec![child])
-            .with_logical_type(logical_type)
-            .with_repetition(repetition)
-            .with_id(id)
-            .build()?
-            .into())
-    };
-    let integer = |physical_type, bit_width, is_signed| -> Result<SchemaType> {
-        Ok(leaf(physical_type)
-            .with_logical_type(LogicalType::integer(bit_width, is_signed))
-            .build()?
-            .into())
-    };
-    match data_type {
-        DataType::Null => Ok(leaf(PhysicalType::INT32)
-            .with_logical_type(LogicalType::Unknown)
-            .build()?
-            .into()),
-        DataType::Boolean => Ok(leaf(PhysicalType::BOOLEAN).build()?.into()),
-        DataType::Int8 => integer(PhysicalType::INT32, 8, true),
-        DataType::Int16 => integer(PhysicalType::INT32, 16, true),
-        DataType::Int32 => Ok(leaf(PhysicalType::INT32).build()?.into()),
-        DataType::Int64 => Ok(leaf(PhysicalType::INT64).build()?.into()),
-        DataType::UInt8 => integer(PhysicalType::INT32, 8, false),
-        DataType::UInt16 => integer(PhysicalType::INT32, 16, false),
-        DataType::UInt32 => integer(PhysicalType::INT32, 32, false),
-        DataType::UInt64 => integer(PhysicalType::INT64, 64, false),
-        DataType::Float16 => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
-            .with_logical_type(LogicalType::Float16)
-            .with_length(2)
-            .build()?
-            .into()),
-        DataType::Float32 => Ok(leaf(PhysicalType::FLOAT).build()?.into()),
-        DataType::Float64 => Ok(leaf(PhysicalType::DOUBLE).build()?.into()),
-        DataType::Duration(_) => Ok(leaf(PhysicalType::INT64).build()?.into()),
-        DataType::Timestamp(unit, tz) => {
-            let unit = match unit {
-                // A logical timestamp or time cannot be in seconds.
-                ArrowTimeUnit::Second => return Ok(leaf(PhysicalType::INT64).build()?.into()),
-                ArrowTimeUnit::Millisecond => TimeUnit::MILLIS,
-                ArrowTimeUnit::Microsecond => TimeUnit::MICROS,
-                ArrowTimeUnit::Nanosecond => TimeUnit::NANOS,
-            };
-            // Values with a time zone are normalized to UTC.
-            let adjusted_to_utc = tz.as_ref().is_some_and(|tz| !tz.is_empty());
-            Ok(leaf(PhysicalType::INT64)
-                .with_logical_type(LogicalType::timestamp(adjusted_to_utc, unit))
-                .build()?
-                .into())
-        }
-        DataType::Date32 => Ok(leaf(PhysicalType::INT32)
-            .with_logical_type(LogicalType::Date)
-            .build()?
-            .into()),
-        DataType::Date64 if coerce_types => Ok(leaf(PhysicalType::INT32)
-            .with_logical_type(LogicalType::Date)
-            .build()?
-            .into()),
-        DataType::Date64 => Ok(leaf(PhysicalType::INT64).build()?.into()),
-        DataType::Time32(ArrowTimeUnit::Second) => Ok(leaf(PhysicalType::INT32).build()?.into()),
-        DataType::Time32(ArrowTimeUnit::Millisecond) => Ok(leaf(PhysicalType::INT32)
-            .with_logical_type(time_type(field, TimeUnit::MILLIS))
-            .build()?
-            .into()),
-        DataType::Time64(ArrowTimeUnit::Microsecond) => Ok(leaf(PhysicalType::INT64)
-            .with_logical_type(time_type(field, TimeUnit::MICROS))
-            .build()?
-            .into()),
-        DataType::Time64(ArrowTimeUnit::Nanosecond) => Ok(leaf(PhysicalType::INT64)
-            .with_logical_type(time_type(field, TimeUnit::NANOS))
-            .build()?
-            .into()),
-        DataType::Time32(unit) => Err(invalid_input(format!(
-            "Invalid unit for Time32: {unit:?} of field '{name}'"
-        ))),
-        DataType::Time64(unit) => Err(invalid_input(format!(
-            "Invalid unit for Time64: {unit:?} of field '{name}'"
-        ))),
-        DataType::Interval(_) => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
-            .with_converted_type(ConvertedType::INTERVAL)
-            .with_length(12)
-            .build()?
-            .into()),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
-            Ok(leaf(PhysicalType::BYTE_ARRAY).build()?.into())
-        }
-        DataType::FixedSizeBinary(length) => Ok(leaf(PhysicalType::FIXED_LEN_BYTE_ARRAY)
-            .with_length(*length)
-            .build()?
-            .into()),
-        DataType::Decimal32(precision, scale)
-        | DataType::Decimal64(precision, scale)
-        | DataType::Decimal128(precision, scale)
-        | DataType::Decimal256(precision, scale) => {
-            // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#decimal
-            let (physical_type, length) = match precision {
-                1..=9 => (PhysicalType::INT32, None),
-                0 | 10..=18 => (PhysicalType::INT64, None),
-                _ => (
-                    PhysicalType::FIXED_LEN_BYTE_ARRAY,
-                    Some(decimal_length_from_precision(*precision)),
-                ),
-            };
-            let (precision, scale) = (i32::from(*precision), i32::from(*scale));
-            Ok(leaf(physical_type)
-                .with_length(length)
-                .with_logical_type(LogicalType::decimal(scale, precision))
-                .with_precision(precision)
-                .with_scale(scale)
-                .build()?
-                .into())
-        }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            Ok(leaf(PhysicalType::BYTE_ARRAY)
-                .with_logical_type(LogicalType::String)
-                .build()?
-                .into())
-        }
-        DataType::List(element)
-        | DataType::FixedSizeList(element, _)
-        | DataType::LargeList(element)
-        | DataType::ListView(element)
-        | DataType::LargeListView(element) => {
-            let element_name = if coerce_types {
-                LIST_ELEMENT_NAME
-            } else {
-                element.name()
-            };
-            let element = convert(
-                element,
-                element_name,
-                element.data_type(),
-                element.is_nullable(),
-                coerce_types,
-            )?;
-            let list = GroupType::builder("list")
-                .with_fields(vec![element])
-                .with_repetition(Repetition::REPEATED)
-                .build()?;
-            group(name, LogicalType::List, list.into())
-        }
-        DataType::Struct(fields) => {
-            if fields.is_empty() {
-                return Err(invalid_input(
-                    "Parquet does not support writing empty structs".to_string(),
-                ));
-            }
-            let fields = fields
-                .iter()
-                .map(|field| convert_field(field, coerce_types))
-                .collect::<Result<_>>()?;
-            Ok(GroupType::builder(name)
-                .with_fields(fields)
-                .with_repetition(repetition)
-                .with_id(id)
-                .build()?
-                .into())
-        }
-        DataType::Map(entries, _) => {
-            let DataType::Struct(entry_fields) = entries.data_type() else {
-                return Err(invalid_input(
-                    "DataType::Map should contain a struct field child".to_string(),
-                ));
-            };
-            let [key, value] = entry_fields.as_ref() else {
-                return Err(invalid_input(
-                    "DataType::Map entries must contain two fields".to_string(),
-                ));
-            };
-            let (entries_name, key_name, value_name) = if coerce_types {
-                (MAP_ENTRIES_NAME, MAP_KEY_NAME, MAP_VALUE_NAME)
-            } else {
-                (
-                    entries.name().as_str(),
-                    key.name().as_str(),
-                    value.name().as_str(),
-                )
-            };
-            let key = convert(
-                key,
-                key_name,
-                key.data_type(),
-                key.is_nullable(),
-                coerce_types,
-            )?;
-            let value = convert(
-                value,
-                value_name,
-                value.data_type(),
-                value.is_nullable(),
-                coerce_types,
-            )?;
-            let entries = GroupType::builder(entries_name)
-                .with_fields(vec![key, value])
-                .with_repetition(Repetition::REPEATED)
-                .build()?;
-            group(name, LogicalType::Map, entries.into())
-        }
-        DataType::Union(_, _) => Err(invalid_input(format!(
-            "Parquet does not support writing the union field '{name}' (ARROW-8817)"
-        ))),
-        // Dictionary encoding is not part of the schema.
-        DataType::Dictionary(_, value) => convert(field, name, value, nullable, coerce_types),
-        // Run-end encoding is a physical layout: the column has the type of
-        // the values, and is optional when the runs or the values are.
-        DataType::RunEndEncoded(_, values) => convert(
-            field,
-            name,
-            values.data_type(),
-            nullable || values.is_nullable(),
-            coerce_types,
-        ),
-    }
-}
-
-/// A `TIME` of `unit`, adjusted to UTC when the field's metadata has the key
-/// `adjusted_to_utc` (whatever its value).
-fn time_type(field: &Field, unit: TimeUnit) -> LogicalType {
-    LogicalType::time(field.metadata().contains_key("adjusted_to_utc"), unit)
-}
-
-/// The field id of `field`, or `None` when its metadata has none or it is
-/// not an `i32`.
-fn field_id(field: &Field) -> Option<i32> {
-    field
-        .metadata()
-        .get(PARQUET_FIELD_ID_META_KEY)?
-        .parse()
-        .ok()
-}
-
-/// The length of the smallest FIXED_LEN_BYTE_ARRAY that holds a decimal of
-/// `precision` digits.
-fn decimal_length_from_precision(precision: u8) -> i32 {
-    // digits = floor(log10(2^(8 * n - 1) - 1)), solved for n.
-    (((10.0_f64.powi(i32::from(precision)) + 1.0).log2() + 1.0) / 8.0).ceil() as i32
+        i32::try_from(length).map_err(|_| {
+            ParquetError::invalid_input_fmt(format_args!(
+                "FixedSizeBinary length {length} exceeds i32::MAX for field '{name}'"
+            ))
+        })
+    })
 }
 
 /// Embeds `schema` in the file's `key_value_metadata`: removes the first pair
@@ -558,7 +236,8 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use arrow_schema::{Fields, IntervalUnit, UnionFields, UnionMode};
+    use arrow_schema::{Fields, IntervalUnit, TimeUnit as ArrowTimeUnit, UnionFields, UnionMode};
+    use par1_format::schema::SchemaType;
     use parquet::arrow::ArrowSchemaConverter;
     #[cfg(feature = "ipc")]
     use parquet::arrow::add_encoded_arrow_schema_to_metadata;

@@ -21,8 +21,7 @@ pub(super) fn visit_ir(
         crate::input::IrColumnInput::new(column, field.data_type()),
         field,
         rows,
-        false,
-        leaves,
+        &mut LeafSink::Strict(leaves),
     )
 }
 

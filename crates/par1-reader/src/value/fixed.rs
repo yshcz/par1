@@ -17,6 +17,7 @@
 
 use std::fmt::Write as _;
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use par1_compress::MAX_PAGE_LEN;
@@ -29,7 +30,8 @@ use par1_ir::bitmap::BitBufferBuilder;
 use par1_ir::buffer::{BufPool, IrBuf, MutRawBuf, RawBuf};
 use par1_ir::column::{IrColumn, Scalar};
 use par1_ir::schema::IrType;
-use par1_kernel::bitpack::{low_bits, read_u64_le};
+use par1_kernel::bitops::scatter_bits_by_mask;
+use par1_kernel::bitpack::low_bits;
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
 use par1_kernel::delta::DeltaByteArrayDecoder;
 use par1_kernel::dict::gather::{
@@ -42,20 +44,21 @@ use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
 use par1_kernel::plain::decode_bytes;
 use par1_kernel::rle::{HybridDecoder, RleBoolDecoder};
-use par1_kernel::spread::spread_in_place;
+use par1_kernel::spread::{spread_bytes_in_place, spread_in_place};
 #[cfg(target_endian = "little")]
 use par1_kernel::validity::compact_copy_into;
 
-#[cfg(target_endian = "little")]
 use crate::compact::for_each_selected_validity;
 use crate::page::PageBuffer;
 use crate::selection::MaskSlice;
 
 use super::dict_filter::{DictSelectCtl, filter_select_dict_rows};
 use super::{
-    Batch, BufMode, ByteValues, DecodeCtl, DictCtl, FlbaValues, Indices, IntValues, Lossy,
-    MaskedStep, Never, PageCtl, SelectCtl, Slots, ValueDecoder, ValueMask, Values, indices,
-    reserve, rest, select_dict_indices_all, select_dict_runs,
+    Batch, BufMode, ByteValues, DecodeCtl, DictCtl, DictEmit, FlbaValues, Indices, IntValues,
+    Lossy, MaskedStep, Never, PageCtl, SelectCtl, Slots, SparseDictCursor, ValueDecoder, ValueMask,
+    Values, check_nulls_len, default_dictionary_column, finish_masked_slots, indices, reserve,
+    rest, select_dict_dense_runs, select_dict_values, select_page_via_decode_masked,
+    skip_empty_masked,
 };
 
 fn eof(n: usize, width: usize, len: usize) -> ParquetError {
@@ -174,33 +177,10 @@ fn open_sparse_fixed_dict(
         .and_then(|n| n.checked_mul(width))
         .ok_or_else(|| ParquetError::eof("dictionary byte offset overflow"))?;
 
-    let uncomp = dict_header.body.uncompressed_size();
-    let want_stream = pages.supports_streaming(&dict_header.body)
-        && if uncomp > (256 << 10) {
-            max_key.saturating_add(1).saturating_mul(16) < dict_len.saturating_mul(15)
-        } else {
-            max_key.saturating_add(1).saturating_mul(8) < dict_len.saturating_mul(7)
-        };
-
-    let src = if want_stream {
-        match pages.begin_decompress(&dict_header.body)? {
-            Some(mut dp) => {
-                if dp.must_finish() {
-                    pages.finish_decompressing(&mut dp)?;
-                } else {
-                    pages.fill_decompressing_to(&mut dp, need_bytes)?;
-                }
-                super::SparseDictCursor::Stream(Box::new(dp))
-            }
-            None => super::SparseDictCursor::Full(pages.body(&dict_header.body)?),
-        }
-    } else {
-        super::SparseDictCursor::Full(pages.body(&dict_header.body)?)
-    };
-
+    let src = SparseDictCursor::open(pages, dict_header, max_key, dict_len, Some(need_bytes))?;
     let avail_len = match &src {
-        super::SparseDictCursor::Full(b) => b.as_slice().len(),
-        super::SparseDictCursor::Stream(dp) => dp.avail().len(),
+        SparseDictCursor::Full(b) => b.as_slice().len(),
+        SparseDictCursor::Stream(dp) => dp.avail().len(),
     };
     if avail_len < need_bytes {
         return Err(ParquetError::eof_fmt(format_args!(
@@ -208,23 +188,6 @@ fn open_sparse_fixed_dict(
         )));
     }
     Ok(src)
-}
-
-#[inline(never)]
-fn finalize_sparse_cursor(
-    src: super::SparseDictCursor,
-    cursor_out: Option<&mut Option<super::SparseDictCursor>>,
-) -> Result<()> {
-    if let Some(slot) = cursor_out {
-        *slot = Some(match src {
-            super::SparseDictCursor::Full(b) => super::SparseDictCursor::Full(b),
-            super::SparseDictCursor::Stream(dp) if dp.is_done() => {
-                super::SparseDictCursor::Full(dp.into_page_buffer()?)
-            }
-            super::SparseDictCursor::Stream(dp) => super::SparseDictCursor::Stream(dp),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(target_endian = "little")]
@@ -258,65 +221,11 @@ fn try_zero_copy_plain(
     Ok(None)
 }
 
-#[cfg(target_endian = "little")]
 #[inline(never)]
 fn append_selected_validity_mask(sel: &MaskSlice<'_>, bits: &[u8], batch: &mut Batch) {
     for_each_selected_validity(sel, &IrBitChunks::new(bits, 0, sel.len()), |word, n| {
         batch.append_word(word, n);
     });
-}
-
-#[inline(never)]
-fn probe_nullable_all_valid(levels: &mut LevelDecoder<'_>, len: usize) -> Result<bool> {
-    let saved = levels.clone();
-    if levels.skip_max_runs(len)? == len {
-        Ok(false)
-    } else {
-        *levels = saved;
-        Ok(true)
-    }
-}
-
-#[inline(never)]
-fn skip_other_rows(
-    nullable: bool,
-    levels: &mut LevelDecoder<'_>,
-    values: &mut FixedOther<'_>,
-    n: usize,
-) -> Result<()> {
-    if n != 0 {
-        let valid = if nullable { levels.count_max(n)? } else { n };
-        if valid != 0 {
-            values.skip(valid)?;
-        }
-    }
-    Ok(())
-}
-
-#[inline(never)]
-fn append_selected_validity_bits(
-    sel: &MaskSlice<'_>,
-    start: usize,
-    len: usize,
-    bits: &[u8],
-    batch: &mut Batch,
-) {
-    for row in (0..len).step_by(64) {
-        let (mut selected, _) = sel.word_at(start + row);
-        if selected == 0 {
-            continue;
-        }
-        let valid_w = read_u64_le(bits, row / 8);
-        let mut packed = 0u64;
-        let mut count = 0usize;
-        while selected != 0 {
-            let bit = selected.trailing_zeros();
-            selected &= selected - 1;
-            packed |= ((valid_w >> bit) & 1) << count;
-            count += 1;
-        }
-        batch.append_word(packed, count);
-    }
 }
 
 /// The decoding of one physical type to a canonical storage element `T`:
@@ -396,18 +305,10 @@ pub(crate) trait Plain<T: Scalar + Default>: Send + Sync + 'static {
     /// Directly decodes selected values from a DELTA or BYTE_STREAM_SPLIT
     /// stream into `out` and `batch`, advancing `levels` and `values` through
     /// all `sel.len()` rows. Returns `Ok(true)` if handled directly.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "selective encoding decoder sharing level, mask, and batch state"
-    )]
     fn select_other_direct(
         &self,
-        _nullable: bool,
-        _levels: &mut LevelDecoder<'_>,
         _values: &mut FixedOther<'_>,
-        _sel: &MaskSlice<'_>,
-        _scratch: &mut BitBufferBuilder,
-        _batch: &mut Batch,
+        _vals: &MaskSlice<'_>,
         _out: &mut Vec<T>,
     ) -> Result<bool> {
         Ok(false)
@@ -502,12 +403,8 @@ pub(crate) trait Stored: PlainValue + CompactPrimitive {
     ) -> Result<()>;
 
     fn select_other(
-        _nullable: bool,
-        _levels: &mut LevelDecoder<'_>,
         _values: &mut FixedOther<'_>,
-        _sel: &MaskSlice<'_>,
-        _scratch: &mut BitBufferBuilder,
-        _batch: &mut Batch,
+        _vals: &MaskSlice<'_>,
         _out: &mut Vec<Self>,
     ) -> Result<bool> {
         Ok(false)
@@ -558,18 +455,14 @@ macro_rules! stored_int {
             }
 
             fn select_other(
-                nullable: bool,
-                levels: &mut LevelDecoder<'_>,
                 values: &mut FixedOther<'_>,
-                sel: &MaskSlice<'_>,
-                scratch: &mut BitBufferBuilder,
-                batch: &mut Batch,
+                vals: &MaskSlice<'_>,
                 out: &mut Vec<$t>,
             ) -> Result<bool> {
                 match values.$as_mut() {
                     IntValues::Delta(_) => Ok(false),
                     IntValues::Split(d) => {
-                        select_bss_native(d, nullable, levels, sel, scratch, batch, out)?;
+                        select_bss_native(d, vals, out)?;
                         Ok(true)
                     }
                 }
@@ -696,15 +589,11 @@ impl<P: Stored + Scalar + Default> Plain<P> for Native<P> {
 
     fn select_other_direct(
         &self,
-        nullable: bool,
-        levels: &mut LevelDecoder<'_>,
         values: &mut FixedOther<'_>,
-        sel: &MaskSlice<'_>,
-        scratch: &mut BitBufferBuilder,
-        batch: &mut Batch,
+        vals: &MaskSlice<'_>,
         out: &mut Vec<P>,
     ) -> Result<bool> {
-        P::select_other(nullable, levels, values, sel, scratch, batch, out)
+        P::select_other(values, vals, out)
     }
 
     fn decode_compacted(
@@ -1536,30 +1425,93 @@ pub(crate) struct FixedDict<T> {
 /// promoting seamlessly to `Owned(Vec<T>)` on page straddles, nulls, or
 /// selective compaction.
 enum FixedBatch<T> {
-    Empty,
-    /// Empty spare allocation leased from [`BufPool`], materialized into
-    /// [`Self::Owned`] only if this batch writes owned values.
-    Pooled(Vec<T>),
+    /// Empty batch retaining any deferred reservation target and pooled spare
+    /// allocation until owned writes occur.
+    Empty {
+        reserve: usize,
+        spare: Option<Vec<T>>,
+    },
     ZeroCopy {
         buffer: IrBuf<u8>,
         len: usize,
+        reserve: usize,
         spare: Option<Vec<T>>,
     },
     Owned(Vec<T>),
 }
 
 impl<T: Scalar> FixedBatch<T> {
+    const fn empty() -> Self {
+        Self::Empty {
+            reserve: 0,
+            spare: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty { .. } => 0,
+            Self::ZeroCopy { len, .. } => *len,
+            Self::Owned(v) => v.len(),
+        }
+    }
+
+    fn reserve(&mut self, rows: usize) -> Result<()> {
+        match self {
+            Self::Owned(vec) => reserve(vec, rows),
+            Self::Empty { reserve, .. } | Self::ZeroCopy { reserve, .. } => {
+                *reserve = (*reserve).max(rows);
+                Ok(())
+            }
+        }
+    }
+
+    fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        if let Self::Empty { spare, .. } = self
+            && spare.is_none()
+        {
+            let vec = pool.take_vec::<T>(base_slot);
+            if vec.capacity() > 0 {
+                *spare = Some(vec);
+            }
+        }
+    }
+
+    fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
+        if let Self::Empty { spare, .. } = self
+            && let Some(vec) = spare.take()
+            && let Some(raw) = MutRawBuf::from_vec(vec)
+        {
+            pool.put(base_slot, raw);
+        }
+    }
+
+    fn take_storage(&mut self) -> Result<(IrBuf<T>, usize)> {
+        match std::mem::replace(self, Self::empty()) {
+            Self::Empty { spare, .. } => {
+                *self = Self::Empty { reserve: 0, spare };
+                Ok((IrBuf::from_vec(Vec::new()), 0))
+            }
+            Self::ZeroCopy {
+                buffer, len, spare, ..
+            } => {
+                *self = Self::Empty { reserve: 0, spare };
+                Ok((buffer.try_cast()?, len))
+            }
+            Self::Owned(values) => {
+                let len = values.len();
+                Ok((IrBuf::from_vec(values), len))
+            }
+        }
+    }
+
     /// Promotes `self` to [`FixedBatch::Owned`] (copying any active zero-copy
     /// prefix on page boundary straddle, nulls, or selection) and reserves
     /// space for at least `additional` more values.
     #[inline]
-    fn ensure_owned(
-        &mut self,
-        pending_reserve: &mut usize,
-        additional: usize,
-    ) -> Result<&mut Vec<T>> {
+    fn ensure_owned(&mut self, additional: usize) -> Result<&mut Vec<T>> {
         if !matches!(self, Self::Owned(vec) if vec.capacity() - vec.len() >= additional) {
-            return self.ensure_owned_slow(pending_reserve, additional);
+            return self.ensure_owned_slow(additional);
         }
         match self {
             Self::Owned(vec) => Ok(vec),
@@ -1568,39 +1520,34 @@ impl<T: Scalar> FixedBatch<T> {
     }
 
     #[inline(never)]
-    fn ensure_owned_slow(
-        &mut self,
-        pending_reserve: &mut usize,
-        additional: usize,
-    ) -> Result<&mut Vec<T>> {
+    fn ensure_owned_slow(&mut self, additional: usize) -> Result<&mut Vec<T>> {
         match self {
-            Self::Empty => {
-                let cap = (*pending_reserve).max(additional);
-                *pending_reserve = 0;
-                let mut vec = Vec::new();
-                if cap > 0 {
-                    reserve(&mut vec, cap)?;
-                }
-                *self = Self::Owned(vec);
-            }
-            Self::Pooled(_) => {
-                let Self::Pooled(mut vec) = std::mem::replace(self, Self::Empty) else {
+            Self::Empty { .. } => {
+                let Self::Empty {
+                    reserve: pending,
+                    spare,
+                } = std::mem::replace(self, Self::empty())
+                else {
                     unreachable!()
                 };
-                let cap = (*pending_reserve).max(additional);
-                *pending_reserve = 0;
+                let cap = pending.max(additional);
+                let mut vec = spare.unwrap_or_default();
                 if cap > 0 {
                     reserve(&mut vec, cap)?;
                 }
                 *self = Self::Owned(vec);
             }
             Self::ZeroCopy { .. } => {
-                let Self::ZeroCopy { buffer, len, spare } = std::mem::replace(self, Self::Empty)
+                let Self::ZeroCopy {
+                    buffer,
+                    len,
+                    reserve: pending,
+                    spare,
+                } = std::mem::replace(self, Self::empty())
                 else {
                     unreachable!()
                 };
-                let cap = len.saturating_add(additional).max(*pending_reserve);
-                *pending_reserve = 0;
+                let cap = len.saturating_add(additional).max(pending);
                 let mut vec = spare.unwrap_or_default();
                 if cap > 0 {
                     reserve(&mut vec, cap)?;
@@ -1631,22 +1578,18 @@ impl<T: Scalar> FixedBatch<T> {
 
 #[cold]
 #[inline(never)]
-fn select_dict_lossy<T: Copy + Default>(
-    ctx: &mut SelectCtl<'_, '_>,
+fn select_dict_lossy<T: Copy>(
+    vals: &MaskSlice<'_>,
     indices: &mut HybridDecoder<'_>,
     dict_values: &[T],
     lossy: &Lossy,
+    scratch_keys: &mut Vec<u32>,
     out: &mut Vec<T>,
 ) -> Result<usize> {
-    select_dict_indices_all(ctx, indices, dict_values.len(), |key| {
-        match key {
-            None => out.push(T::default()),
-            Some(k) => {
-                lossy.check(&[k])?;
-                out.push(dict_values[k as usize]);
-            }
-        }
-        Ok(())
+    select_dict_values::<false>(vals, indices, dict_values.len(), scratch_keys, |k| {
+        lossy.check(&[k])?;
+        out.push(dict_values[k as usize]);
+        Ok(DictEmit::Continue)
     })
 }
 
@@ -1655,8 +1598,6 @@ pub(crate) struct Fixed<T: Scalar + Default> {
     kind: Box<dyn Plain<T>>,
     flags: PlainFlags,
     batch: FixedBatch<T>,
-    unused_spare: Option<Vec<T>>,
-    pending_reserve: usize,
     nullable_plain: Vec<T>,
     scratch: Scratch,
     data_type: IrType,
@@ -1673,9 +1614,7 @@ impl<T: Scalar + Default> Fixed<T> {
         Self {
             kind: Box::new(kind),
             flags,
-            batch: FixedBatch::Empty,
-            unused_spare: None,
-            pending_reserve: 0,
+            batch: FixedBatch::empty(),
             nullable_plain: Vec::new(),
             scratch: Scratch::default(),
             data_type,
@@ -1687,7 +1626,7 @@ impl<T: Scalar + Default> Fixed<T> {
     fn owned_values(&self) -> &[T] {
         match &self.batch {
             FixedBatch::Owned(v) => v,
-            FixedBatch::Empty | FixedBatch::Pooled(_) => &[],
+            FixedBatch::Empty { .. } => &[],
             FixedBatch::ZeroCopy { .. } => panic!("expected Owned batch"),
         }
     }
@@ -1741,13 +1680,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
     }
 
     fn reserve(&mut self, rows: usize) -> Result<()> {
-        match &mut self.batch {
-            FixedBatch::Owned(vec) => reserve(vec, rows),
-            FixedBatch::Empty | FixedBatch::Pooled(_) | FixedBatch::ZeroCopy { .. } => {
-                self.pending_reserve = self.pending_reserve.max(rows);
-                Ok(())
-            }
-        }
+        self.batch.reserve(rows)
     }
 
     fn dense<'a>(
@@ -1762,35 +1695,36 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
                 if Self::HAS_ZERO_COPY
                     && self.flags.zero_copy_plain
                     && n > 0
-                    && matches!(self.batch, FixedBatch::Empty | FixedBatch::Pooled(_))
+                    && matches!(self.batch, FixedBatch::Empty { .. })
                     && page.buf_mode != BufMode::Pack
                     && let Some(buffer) =
                         try_zero_copy_plain(page, data, pos, n, size_of::<T>(), align_of::<T>())?
                 {
-                    let spare = match std::mem::replace(&mut self.batch, FixedBatch::Empty) {
-                        FixedBatch::Pooled(vec) => Some(vec),
-                        _ => None,
+                    let FixedBatch::Empty { spare, .. } =
+                        std::mem::replace(&mut self.batch, FixedBatch::empty())
+                    else {
+                        unreachable!()
                     };
                     self.batch = FixedBatch::ZeroCopy {
                         buffer,
                         len: n,
+                        reserve: 0,
                         spare,
                     };
-                    self.pending_reserve = 0;
                     return Ok(n);
                 }
-                let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
+                let out = self.batch.ensure_owned(n)?;
                 *pos += self.kind.decode(rest(data, *pos), n, out)?;
             }
             Values::Encoded(Indices { indices, dict }) => {
                 if let Some(lossy) = &dict.lossy {
                     lossy.check_next(indices, n, &mut self.scratch.indices)?;
                 }
-                let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
+                let out = self.batch.ensure_owned(n)?;
                 decode_dict(indices, dict.values.as_slice(), n, out)?;
             }
             Values::Other(d) => {
-                let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
+                let out = self.batch.ensure_owned(n)?;
                 self.kind.decode_other(d, n, out, &mut self.scratch)?;
             }
         }
@@ -1804,9 +1738,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         slots: &Slots<'_>,
     ) -> Result<usize> {
         let validity = slots.validity(slots.len)?;
-        let out = self
-            .batch
-            .ensure_owned(&mut self.pending_reserve, slots.len)?;
+        let out = self.batch.ensure_owned(slots.len)?;
         match values {
             Values::Plain { data, pos } => {
                 *pos += self.kind.decode_spaced(rest(data, *pos), &validity, out)?;
@@ -1828,7 +1760,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {
-        let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
+        let out = self.batch.ensure_owned(n)?;
         out.resize(out.len() + n, T::default());
         Ok(())
     }
@@ -1847,54 +1779,16 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
     }
 
     fn prepare_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
-        if matches!(self.batch, FixedBatch::Empty) {
-            let vec = pool.take_vec::<T>(base_slot);
-            if vec.capacity() > 0 {
-                self.batch = FixedBatch::Pooled(vec);
-            }
-        }
+        self.batch.prepare_pool(pool, base_slot);
     }
 
     fn release_pool(&mut self, pool: &mut BufPool, base_slot: usize) {
-        if matches!(self.batch, FixedBatch::Pooled(_))
-            && let FixedBatch::Pooled(vec) = std::mem::replace(&mut self.batch, FixedBatch::Empty)
-            && let Some(spare) = MutRawBuf::from_vec(vec)
-        {
-            pool.put(base_slot, spare);
-        }
-        if let Some(vec) = self.unused_spare.take()
-            && let Some(spare) = MutRawBuf::from_vec(vec)
-        {
-            pool.put(base_slot, spare);
-        }
+        self.batch.release_pool(pool, base_slot);
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
-        self.pending_reserve = 0;
-        let storage = match std::mem::replace(&mut self.batch, FixedBatch::Empty) {
-            FixedBatch::Empty => {
-                debug_assert_eq!(len, 0);
-                IrBuf::from_vec(Vec::new())
-            }
-            FixedBatch::Pooled(vec) => {
-                debug_assert_eq!(len, 0);
-                self.unused_spare = Some(vec);
-                IrBuf::from_vec(Vec::new())
-            }
-            FixedBatch::ZeroCopy {
-                buffer,
-                len: zlen,
-                spare,
-            } => {
-                debug_assert_eq!(zlen, len);
-                self.unused_spare = spare;
-                buffer.try_cast()?
-            }
-            FixedBatch::Owned(values) => {
-                debug_assert_eq!(values.len(), len);
-                IrBuf::from_vec(values)
-            }
-        };
+    fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
+        let (storage, len) = self.batch.take_storage()?;
+        check_nulls_len(len, nulls.as_ref())?;
         Ok(IrColumn::from_fixed(
             &self.data_type,
             (self.convert)(storage),
@@ -1926,7 +1820,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
             super::SparseDictCursor::Full(b) => b.as_slice(),
             super::SparseDictCursor::Stream(dp) => dp.avail(),
         };
-        let out = self.batch.ensure_owned(&mut self.pending_reserve, slots)?;
+        let out = self.batch.ensure_owned(slots)?;
         let start = out.len();
         #[cfg(target_endian = "little")]
         if Self::HAS_ZERO_COPY && self.flags.zero_copy_plain {
@@ -1947,7 +1841,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
             let off = (k as usize) * width;
             self.kind.decode_one(&avail[off..off + width], out)?;
         }
-        finalize_sparse_cursor(src, cursor_out)?;
+        src.finalize(cursor_out)?;
         if let Some(bits) = slots_validity {
             let slots_spec = Slots {
                 bits,
@@ -1976,7 +1870,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
             lossy.check(keys)?;
         }
         let dict_slice = dict.values.as_slice();
-        let out = self.batch.ensure_owned(&mut self.pending_reserve, slots)?;
+        let out = self.batch.ensure_owned(slots)?;
         let start = out.len();
         gather_dict_values(dict_slice, keys, out)?;
         if let Some(bits) = slots_validity {
@@ -1995,9 +1889,9 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         body: &PageBuffer,
         n: usize,
     ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
-        let out = self.batch.ensure_owned(&mut self.pending_reserve, n)?;
+        let out = self.batch.ensure_owned(n)?;
         let lossy = self.kind.decode_dictionary(body, n, out)?;
-        Ok(Some((self.finish_ir(n, None)?, lossy)))
+        Ok(Some((self.finish_ir(None)?, lossy)))
     }
 
     fn dictionary_indices_mut<'a, 'b>(
@@ -2009,109 +1903,92 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         }
     }
 
+    fn can_select_masked<'a>(
+        &self,
+        values: &Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        sel: &MaskSlice<'_>,
+    ) -> bool {
+        match values {
+            Values::Plain { .. } => {
+                // Native PLAIN gathers across page boundaries even for dense
+                // masks: the bulk fallback ends the output batch at one page.
+                self.flags.fixed_width.is_some()
+                    && (self.flags.gather_dense_plain
+                        || sel.selected().saturating_mul(4) < sel.len())
+            }
+            Values::Encoded(_) => true,
+            Values::Other(_) => Self::HAS_FAST_PLAIN && self.flags.select_other,
+        }
+    }
+
     fn select_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         ctx: &mut SelectCtl<'_, '_>,
     ) -> Result<MaskedStep> {
-        match values {
-            Values::Plain { data, pos } => {
-                // Native PLAIN gathers across page boundaries even for dense
-                // masks: the bulk fallback ends the output batch at one page.
-                if !self.flags.gather_dense_plain
-                    && ctx.sel.selected().saturating_mul(4) >= ctx.sel.len()
-                {
-                    return Ok(MaskedStep::Fallback);
+        // Opt-in fused row-space path for dense nullable little-endian native
+        // PLAIN columns: decodes spaced directly and SIMD-compacts without
+        // per-chunk bit projection and second-pass spreading.
+        #[cfg(target_endian = "little")]
+        if Self::HAS_FAST_PLAIN
+            && ctx.nullable
+            && self.flags.gather_dense_plain
+            && self.flags.fixed_width.is_some()
+        {
+            let rem_sel = if let Values::Plain { data, pos } = values {
+                self.batch.ensure_owned(ctx.sel.selected())?;
+                let mut sel = *ctx.sel;
+                let leading = ctx.levels.skip_max_runs(sel.len())?;
+                if leading > 0 {
+                    let prefix = if leading == sel.len() {
+                        sel
+                    } else {
+                        sel.subslice(0, leading)
+                    };
+                    self.compact_non_null_plain(data, pos, &prefix, ctx.batch)?;
+                    if leading == sel.len() {
+                        return Ok(MaskedStep::Done(leading));
+                    }
+                    sel = sel.subslice(leading, sel.len() - leading);
                 }
-                let Some(width) = self.flags.fixed_width else {
-                    return Ok(MaskedStep::Fallback);
+                if let Some(bounds) = sel.selected_bounds()
+                    && sel.selected().saturating_mul(4) >= bounds.len()
+                {
+                    let trailing = sel.len() - bounds.end;
+                    let active = if bounds.len() == sel.len() {
+                        sel
+                    } else {
+                        sel.subslice(bounds.start, bounds.len())
+                    };
+                    self.skip_nullable_plain(data, pos, ctx.levels, bounds.start)?;
+                    self.compact_dense_nullable_plain(data, pos, &active, ctx)?;
+                    self.skip_nullable_plain(data, pos, ctx.levels, trailing)?;
+                    return Ok(MaskedStep::Done(ctx.sel.len()));
+                }
+                Some(sel)
+            } else {
+                None
+            };
+            if let Some(sel) = rem_sel {
+                let leading = ctx.sel.len() - sel.len();
+                let mut rem_ctl = SelectCtl {
+                    nullable: true,
+                    levels: ctx.levels,
+                    page: ctx.page,
+                    sel: &sel,
+                    scratch: ctx.scratch,
+                    scratch_keys: ctx.scratch_keys,
+                    batch: ctx.batch,
                 };
-                self.batch
-                    .ensure_owned(&mut self.pending_reserve, ctx.sel.selected())?;
-                let sel = *ctx.sel;
-                #[cfg(target_endian = "little")]
-                let sel = if Self::HAS_FAST_PLAIN && ctx.nullable && self.flags.gather_dense_plain {
-                    let mut sel = sel;
-                    let leading = ctx.levels.skip_max_runs(sel.len())?;
-                    if leading > 0 {
-                        let prefix = if leading == sel.len() {
-                            sel
-                        } else {
-                            sel.subslice(0, leading)
-                        };
-                        self.compact_non_null_plain(data, pos, &prefix, ctx.batch)?;
-                        if leading == sel.len() {
-                            return Ok(MaskedStep::Done(leading));
-                        }
-                        sel = sel.subslice(leading, sel.len() - leading);
-                    }
-                    if let Some(bounds) = sel.selected_bounds()
-                        && sel.selected().saturating_mul(4) >= bounds.len()
-                    {
-                        let trailing = sel.len() - bounds.end;
-                        let active = if bounds.len() == sel.len() {
-                            sel
-                        } else {
-                            sel.subslice(bounds.start, bounds.len())
-                        };
-                        self.skip_nullable_plain(data, pos, ctx.levels, bounds.start)?;
-                        self.compact_dense_nullable_plain(data, pos, &active, ctx)?;
-                        self.skip_nullable_plain(data, pos, ctx.levels, trailing)?;
-                        return Ok(MaskedStep::Done(ctx.sel.len()));
-                    }
-                    sel
-                } else {
-                    sel
+                let MaskedStep::Done(rem_consumed) =
+                    select_page_via_decode_masked(self, values, &mut rem_ctl)?
+                else {
+                    unreachable!("Fixed::decode_masked passed can_select_masked");
                 };
-                let FixedBatch::Owned(out) = &mut self.batch else {
-                    unreachable!()
-                };
-                let mut sink = FixedPlainSink {
-                    kind: self.kind.as_ref(),
-                    zero_copy_plain: self.flags.zero_copy_plain,
-                    out,
-                };
-                let consumed_rows = select_plain_fixed(
-                    ctx.nullable,
-                    ctx.levels,
-                    data,
-                    pos,
-                    width,
-                    &sel,
-                    ctx.scratch,
-                    ctx.batch,
-                    &mut sink,
-                )?;
-                let consumed_rows = ctx.sel.len() - sel.len() + consumed_rows;
-                Ok(MaskedStep::Done(consumed_rows))
+                return Ok(MaskedStep::Done(leading + rem_consumed));
             }
-            Values::Encoded(Indices { indices, dict }) => {
-                let dict_values = dict.values.as_slice();
-                let out = self
-                    .batch
-                    .ensure_owned(&mut self.pending_reserve, ctx.sel.selected())?;
-                let consumed_rows = if let Some(lossy) = dict.lossy.as_ref() {
-                    select_dict_lossy(ctx, indices, dict_values, lossy, out)?
-                } else {
-                    select_dict_runs(ctx, indices, out, |idx, words, off, len, known, out| {
-                        select_dict_dense_counted(idx, dict_values, words, off, len, known, out)
-                    })?
-                };
-                Ok(MaskedStep::Done(consumed_rows))
-            }
-            Values::Other(values) if Self::HAS_FAST_PLAIN && self.flags.select_other => {
-                self.select_other(
-                    ctx.nullable,
-                    ctx.levels,
-                    values,
-                    ctx.sel,
-                    ctx.scratch,
-                    ctx.batch,
-                )?;
-                Ok(MaskedStep::Done(ctx.sel.len()))
-            }
-            Values::Other(_) => Ok(MaskedStep::Fallback),
         }
+        select_page_via_decode_masked(self, values, ctx)
     }
 
     fn decode_masked<'a>(
@@ -2122,70 +1999,76 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
     ) -> Result<MaskedStep> {
         let sel_vals = mask.vals.selected();
         if sel_vals == 0 {
-            let total_vals = mask.vals.len();
-            if total_vals > 0 {
-                self.skip(values, total_vals)?;
-            }
-            if let Some(slots) = mask.slots.as_ref() {
-                self.nulls(slots.len)?;
-                ctl.batch.null(slots.len);
-            }
-            return Ok(MaskedStep::Done(0));
+            return skip_empty_masked(self, values, mask, ctl);
         }
         match values {
-            Values::Plain { .. } => {
-                if (!self.flags.gather_dense_plain && sel_vals.saturating_mul(4) >= mask.vals.len())
-                    || self.flags.fixed_width.is_none()
-                {
-                    return Ok(MaskedStep::Fallback);
-                }
+            Values::Plain { .. } if self.flags.fixed_width.is_none() => {
+                return Ok(MaskedStep::Fallback);
             }
-            Values::Other(_) if !self.flags.select_other => return Ok(MaskedStep::Fallback),
+            Values::Other(_) if !(Self::HAS_FAST_PLAIN && self.flags.select_other) => {
+                return Ok(MaskedStep::Fallback);
+            }
             _ => {}
         }
-        let out_slots = mask.slots.as_ref().map_or(sel_vals, |s| s.len);
-        let start = match &self.batch {
-            FixedBatch::Empty | FixedBatch::Pooled(_) => 0,
-            FixedBatch::ZeroCopy { len, .. } => *len,
-            FixedBatch::Owned(v) => v.len(),
+        let start = self.batch.len();
+        self.batch.ensure_owned(mask.out_slots())?;
+        let vals = &mask.vals;
+        let taken = match values {
+            Values::Plain { data, pos } => {
+                let width = self.flags.fixed_width.expect("checked fixed_width");
+                let FixedBatch::Owned(out) = &mut self.batch else {
+                    unreachable!()
+                };
+                let kind = self.kind.as_ref();
+                let zero_copy_plain = self.flags.zero_copy_plain;
+                let mut sink = SlicePlainSink {
+                    out,
+                    compact: |out: &mut Vec<T>, input: &[u8], mask: &IrBitChunks<'_>| {
+                        kind.decode_compacted(input, mask, out)
+                    },
+                    push_valid: |out: &mut Vec<T>, slice: &[u8]| {
+                        push_fixed_raw(kind, zero_copy_plain, out, slice)
+                    },
+                };
+                select_plain_fixed_values(data, pos, width, vals, &mut sink)?
+            }
+            Values::Encoded(Indices { indices, dict }) => {
+                let dict_values = dict.values.as_slice();
+                let FixedBatch::Owned(out) = &mut self.batch else {
+                    unreachable!()
+                };
+                if let Some(lossy) = dict.lossy.as_ref() {
+                    select_dict_lossy(vals, indices, dict_values, lossy, ctl.scratch_keys, out)?
+                } else {
+                    select_dict_dense_runs(
+                        vals,
+                        indices,
+                        out,
+                        |idx, words, off, len, known, out| {
+                            select_dict_dense_counted(idx, dict_values, words, off, len, known, out)
+                        },
+                    )?
+                }
+            }
+            Values::Other(other) => {
+                self.select_other(other, vals)?;
+                sel_vals
+            }
         };
-        self.batch
-            .ensure_owned(&mut self.pending_reserve, out_slots)?;
-        let mut empty_levels = LevelDecoder::rle(&[], 0)?;
-        let mut tmp_batch = Batch::default();
-        let outcome = self.select_page(
-            values,
-            &mut SelectCtl {
-                nullable: false,
-                levels: &mut empty_levels,
-                page: ctl.page,
-                sel: &mask.vals,
-                scratch: ctl.scratch,
-                scratch_keys: ctl.scratch_keys,
-                batch: &mut tmp_batch,
-            },
-        )?;
-        let MaskedStep::Done(consumed_rows) = outcome else {
-            return Ok(MaskedStep::Fallback);
-        };
-        debug_assert_eq!(consumed_rows, mask.vals.len());
-        if let Some(slots) = mask.slots.as_ref() {
+        finish_masked_slots(mask, ctl, taken, |slots, _| {
             let FixedBatch::Owned(out) = &mut self.batch else {
                 unreachable!()
             };
             spread_in_place(out, start, &slots.validity(slots.len)?)?;
-            ctl.batch.bits(slots.bits, slots.len, slots.valid);
-        } else {
-            ctl.batch.valid(sel_vals);
-        }
-        Ok(MaskedStep::Done(sel_vals))
+            Ok(slots.len)
+        })
     }
 
     fn supports_dict_select(&self) -> bool {
         true
     }
 
-    fn eval_select_dict_page<'a>(
+    fn select_matching_dict_page<'a>(
         &mut self,
         values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
         ctx: &mut DictSelectCtl<'_, '_>,
@@ -2196,7 +2079,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         if dict.lossy.is_some() {
             return Ok(false);
         }
-        let out = self.batch.ensure_owned(&mut self.pending_reserve, 0)?;
+        let out = self.batch.ensure_owned(0)?;
         filter_select_dict_rows(indices, dict.values.as_slice(), out, ctx)?;
         Ok(true)
     }
@@ -2234,9 +2117,7 @@ impl<T: Scalar + Default> Fixed<T> {
         sel: &MaskSlice<'_>,
         batch: &mut Batch,
     ) -> Result<()> {
-        let out = self
-            .batch
-            .ensure_owned(&mut self.pending_reserve, sel.selected())?;
+        let out = self.batch.ensure_owned(sel.selected())?;
         let bytes = self
             .kind
             .decode_compacted(rest(data, *pos), &sel.bit_chunks(), out)?
@@ -2259,9 +2140,7 @@ impl<T: Scalar + Default> Fixed<T> {
         if nulls == 0 {
             return self.compact_non_null_plain(data, pos, sel, ctx.batch);
         }
-        let out = self
-            .batch
-            .ensure_owned(&mut self.pending_reserve, sel.selected())?;
+        let out = self.batch.ensure_owned(sel.selected())?;
         if nulls == sel.len() {
             out.resize(out.len() + sel.selected(), T::default());
             ctx.batch.null(sel.selected());
@@ -2280,234 +2159,60 @@ impl<T: Scalar + Default> Fixed<T> {
     }
 
     #[inline(never)]
-    fn select_other(
-        &mut self,
-        nullable: bool,
-        levels: &mut LevelDecoder<'_>,
-        values: &mut FixedOther<'_>,
-        sel: &MaskSlice<'_>,
-        scratch: &mut BitBufferBuilder,
-        batch: &mut Batch,
-    ) -> Result<()> {
-        let out = self
-            .batch
-            .ensure_owned(&mut self.pending_reserve, sel.selected())?;
-        let nullable = if nullable {
-            probe_nullable_all_valid(levels, sel.len())?
-        } else {
-            false
+    fn select_other(&mut self, values: &mut FixedOther<'_>, vals: &MaskSlice<'_>) -> Result<()> {
+        let FixedBatch::Owned(out) = &mut self.batch else {
+            unreachable!("caller ensured owned fixed batch");
         };
-        if self
-            .kind
-            .select_other_direct(nullable, levels, values, sel, scratch, batch, out)?
-        {
+        if self.kind.select_other_direct(values, vals, out)? {
             return Ok(());
         }
-        let bounds = sel.selected_bounds().expect("nonempty page selection");
-        skip_other_rows(nullable, levels, values, bounds.start)?;
+        let bounds = vals.selected_bounds().expect("nonempty value selection");
+        if bounds.start > 0 {
+            values.skip(bounds.start)?;
+        }
         let len = bounds.len();
-        let nulls = if nullable {
-            scratch.truncate(0);
-            levels.decode_validity(len, scratch)?
-        } else {
-            0
-        };
-        let valid = len - nulls;
-        if valid == 0 {
-            out.resize(out.len() + sel.selected(), T::default());
-            batch.null(sel.selected());
-        } else if nulls == 0 && sel.selected() == len {
+        let selected = vals.selected();
+        if selected == len {
             self.kind
-                .decode_other(values, valid, out, &mut self.scratch)?;
-            batch.valid(len);
+                .decode_other(values, len, out, &mut self.scratch)?;
         } else {
             debug_assert!(self.flags.compact_simd);
             let scratch_vals = &mut self.nullable_plain;
             scratch_vals.clear();
             self.kind
-                .decode_other(values, valid, scratch_vals, &mut self.scratch)?;
-            if nulls == 0 {
-                self.kind
-                    .compact_values_into(scratch_vals, sel, bounds.start, sel.selected(), out);
-                batch.valid(sel.selected());
-            } else {
-                let bits = scratch.as_slice();
-                spread_in_place(scratch_vals, 0, &Mask::try_new(bits, 0, len)?)?;
-                self.kind
-                    .compact_values_into(scratch_vals, sel, bounds.start, sel.selected(), out);
-                append_selected_validity_bits(sel, bounds.start, len, bits, batch);
-            }
+                .decode_other(values, len, scratch_vals, &mut self.scratch)?;
+            self.kind
+                .compact_values_into(scratch_vals, vals, bounds.start, selected, out);
         }
-        skip_other_rows(nullable, levels, values, sel.len() - bounds.end)
+        let trailing = vals.len() - bounds.end;
+        if trailing > 0 {
+            values.skip(trailing)?;
+        }
+        Ok(())
     }
 }
-
-/// Chunk size for L1-resident nullable `BYTE_STREAM_SPLIT` selective decoding.
-const BSS_SELECT_CHUNK: usize = 256;
 
 /// Decodes selected native `BYTE_STREAM_SPLIT` values directly via sparse
 /// per-plane byte gather (`<= 12.5%`) or L1-hot SIMD transpose + compaction.
 fn select_bss_native<T: PlainValue + CompactPrimitive + Default>(
     split: &mut ByteStreamSplitDecoder<'_>,
-    nullable: bool,
-    levels: &mut LevelDecoder<'_>,
-    sel: &MaskSlice<'_>,
-    scratch: &mut BitBufferBuilder,
-    batch: &mut Batch,
+    vals: &MaskSlice<'_>,
     out: &mut Vec<T>,
 ) -> Result<()> {
-    let bounds = sel.selected_bounds().expect("nonempty page selection");
-    if !nullable {
-        if bounds.start > 0 {
-            split.skip(bounds.start)?;
-        }
-        split.select_dense_into(
-            sel.words(),
-            sel.bit_offset() + bounds.start,
-            bounds.len(),
-            sel.selected(),
-            out,
-        )?;
-        batch.valid(sel.selected());
-        let trailing = sel.len() - bounds.end;
-        if trailing > 0 {
-            split.skip(trailing)?;
-        }
-        return Ok(());
-    }
-    select_bss_nullable(split, levels, sel, scratch, batch, out)
-}
-
-/// L1-resident chunked selective decoder for nullable native `BYTE_STREAM_SPLIT`
-/// columns, skipping dead chunks and using sparse per-plane gather on sparse
-/// dense selections.
-fn select_bss_nullable<T: PlainValue + CompactPrimitive + Default>(
-    split: &mut ByteStreamSplitDecoder<'_>,
-    levels: &mut LevelDecoder<'_>,
-    sel: &MaskSlice<'_>,
-    scratch: &mut BitBufferBuilder,
-    batch: &mut Batch,
-    out: &mut Vec<T>,
-) -> Result<()> {
-    let bounds = sel.selected_bounds().expect("nonempty page selection");
+    let bounds = vals.selected_bounds().expect("nonempty value selection");
     if bounds.start > 0 {
-        let valid = levels.count_max(bounds.start)?;
-        if valid > 0 {
-            split.skip(valid)?;
-        }
+        split.skip(bounds.start)?;
     }
-
-    let mut tmp = [T::default(); BSS_SELECT_CHUNK];
-    let mut row = bounds.start;
-    while row < bounds.end {
-        let k = (bounds.end - row).min(BSS_SELECT_CHUNK);
-        let nw = k.div_ceil(64);
-        let mut swords = [0u64; BSS_SELECT_CHUNK / 64];
-        let mut slens = [0usize; BSS_SELECT_CHUNK / 64];
-        let mut chunk_sel = 0usize;
-        for wi in 0..nw {
-            let hlen = (k - wi * 64).min(64);
-            let (raw, _) = sel.word_at(row + wi * 64);
-            let w = if hlen == 64 {
-                raw
-            } else {
-                raw & low_bits(hlen as u32)
-            };
-            swords[wi] = w;
-            slens[wi] = hlen;
-            chunk_sel += w.count_ones() as usize;
-        }
-        if chunk_sel == 0 {
-            let valid = levels.count_max(k)?;
-            if valid > 0 {
-                split.skip(valid)?;
-            }
-            row += k;
-            continue;
-        }
-        scratch.truncate(0);
-        let nulls = levels.decode_validity(k, scratch)?;
-        if nulls == 0 {
-            split.select_dense_into(&swords[..nw], 0, k, chunk_sel, out)?;
-            batch.valid(chunk_sel);
-        } else if nulls == k {
-            out.resize(out.len() + chunk_sel, T::default());
-            batch.null(chunk_sel);
-        } else {
-            let valid = k - nulls;
-            let vbits = scratch.as_slice();
-            let mut vwords = [0u64; BSS_SELECT_CHUNK / 64];
-            let mut dense_sel = [0u64; BSS_SELECT_CHUNK / 64];
-            let mut dense_selected = 0usize;
-            let mut valid_base = 0usize;
-            for wi in 0..nw {
-                let hlen = slens[wi];
-                let vmask = if hlen == 64 {
-                    u64::MAX
-                } else {
-                    low_bits(hlen as u32)
-                };
-                let vw = read_u64_le(vbits, wi * 8) & vmask;
-                vwords[wi] = vw;
-                let mut sv = swords[wi] & vw;
-                while sv != 0 {
-                    let bit = sv.trailing_zeros();
-                    sv &= sv - 1;
-                    let d_idx = valid_base + (vw & ((1u64 << bit) - 1)).count_ones() as usize;
-                    dense_sel[d_idx / 64] |= 1u64 << (d_idx % 64);
-                    dense_selected += 1;
-                }
-                valid_base += vw.count_ones() as usize;
-            }
-            debug_assert_eq!(valid_base, valid);
-            if dense_selected == 0 {
-                split.skip(valid)?;
-                out.resize(out.len() + chunk_sel, T::default());
-                batch.null(chunk_sel);
-            } else {
-                split.select_dense_map_slice(
-                    &dense_sel,
-                    0,
-                    valid,
-                    dense_selected,
-                    &mut tmp[..dense_selected],
-                    |v| v,
-                )?;
-                let mut t = 0usize;
-                for wi in 0..nw {
-                    let mut sw = swords[wi];
-                    if sw == 0 {
-                        continue;
-                    }
-                    let vw = vwords[wi];
-                    let mut packed = 0u64;
-                    let mut cnt = 0usize;
-                    while sw != 0 {
-                        let bit = sw.trailing_zeros();
-                        sw &= sw - 1;
-                        if (vw >> bit) & 1 != 0 {
-                            out.push(tmp[t]);
-                            t += 1;
-                            packed |= 1u64 << cnt;
-                        } else {
-                            out.push(T::default());
-                        }
-                        cnt += 1;
-                    }
-                    batch.append_word(packed, cnt);
-                }
-                debug_assert_eq!(t, dense_selected);
-            }
-        }
-        row += k;
-    }
-
-    let trailing = sel.len() - bounds.end;
+    split.select_dense_into(
+        vals.words(),
+        vals.bit_offset() + bounds.start,
+        bounds.len(),
+        vals.selected(),
+        out,
+    )?;
+    let trailing = vals.len() - bounds.end;
     if trailing > 0 {
-        let valid = levels.count_max(trailing)?;
-        if valid > 0 {
-            split.skip(valid)?;
-        }
+        split.skip(trailing)?;
     }
     Ok(())
 }
@@ -2559,7 +2264,7 @@ fn compact_primitive_slice<T: CompactPrimitive>(
     unsafe { out.set_len(out.len() + written) };
 }
 
-trait PlainSelectSink {
+trait PlainValueSink {
     fn compact(&mut self, input: &[u8], mask: &IrBitChunks<'_>) -> Result<Option<usize>>;
     fn emit_dense_word(
         &mut self,
@@ -2569,41 +2274,42 @@ trait PlainSelectSink {
         bits: u64,
         width: usize,
     ) -> Result<()>;
-    fn emit_nullable_word(
-        &mut self,
-        block: &[u8],
-        w: u64,
-        v_word: u64,
-        width: usize,
-    ) -> Result<(u64, usize)>;
 }
 
-struct FixedPlainSink<'a, T: Scalar + Default> {
-    kind: &'a dyn Plain<T>,
+#[inline(always)]
+fn push_fixed_raw<T: Scalar + Default>(
+    kind: &dyn Plain<T>,
     zero_copy_plain: bool,
-    out: &'a mut Vec<T>,
-}
-
-impl<T: Scalar + Default> FixedPlainSink<'_, T> {
-    #[inline(always)]
-    fn push_raw(&mut self, slice: &[u8]) -> Result<()> {
-        #[cfg(target_endian = "little")]
-        if self.zero_copy_plain {
-            debug_assert_eq!(slice.len(), size_of::<T>());
-            // SAFETY: caller passes `width == size_of::<T>()` bytes in bounds
-            // when `zero_copy_plain` is true, and `T: Scalar` has no padding or
-            // invalid bit patterns.
-            self.out
-                .push(unsafe { slice.as_ptr().cast::<T>().read_unaligned() });
-            return Ok(());
-        }
-        self.kind.decode_one(slice, self.out)
+    out: &mut Vec<T>,
+    slice: &[u8],
+) -> Result<()> {
+    #[cfg(target_endian = "little")]
+    if zero_copy_plain {
+        debug_assert_eq!(slice.len(), size_of::<T>());
+        // SAFETY: caller passes `width == size_of::<T>()` bytes in bounds
+        // when `zero_copy_plain` is true, and `T: Scalar` has no padding or
+        // invalid bit patterns.
+        out.push(unsafe { slice.as_ptr().cast::<T>().read_unaligned() });
+        return Ok(());
     }
+    #[cfg(not(target_endian = "little"))]
+    let _ = zero_copy_plain;
+    kind.decode_one(slice, out)
 }
 
-impl<T: Scalar + Default> PlainSelectSink for FixedPlainSink<'_, T> {
+struct SlicePlainSink<'a, Out, FCompact, FValid> {
+    out: &'a mut Out,
+    compact: FCompact,
+    push_valid: FValid,
+}
+
+impl<Out, FCompact, FValid> PlainValueSink for SlicePlainSink<'_, Out, FCompact, FValid>
+where
+    FCompact: FnMut(&mut Out, &[u8], &IrBitChunks<'_>) -> Result<Option<usize>>,
+    FValid: FnMut(&mut Out, &[u8]) -> Result<()>,
+{
     fn compact(&mut self, input: &[u8], mask: &IrBitChunks<'_>) -> Result<Option<usize>> {
-        self.kind.decode_compacted(input, mask, self.out)
+        (self.compact)(self.out, input, mask)
     }
 
     fn emit_dense_word(
@@ -2618,182 +2324,41 @@ impl<T: Scalar + Default> PlainSelectSink for FixedPlainSink<'_, T> {
             let bit = bits.trailing_zeros() as usize;
             bits &= bits - 1;
             let off = base + (row + bit) * width;
-            self.push_raw(&data[off..off + width])?;
+            (self.push_valid)(self.out, &data[off..off + width])?;
         }
         Ok(())
     }
-
-    fn emit_nullable_word(
-        &mut self,
-        block: &[u8],
-        mut bits: u64,
-        v_word: u64,
-        width: usize,
-    ) -> Result<(u64, usize)> {
-        let mut out_valid_word = 0u64;
-        let mut out_count = 0usize;
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if ((v_word >> bit) & 1) == 0 {
-                self.out.push(T::default());
-            } else {
-                let dense_idx = (v_word & ((1u64 << bit) - 1)).count_ones() as usize;
-                let off = dense_idx * width;
-                self.push_raw(&block[off..off + width])?;
-                out_valid_word |= 1u64 << out_count;
-            }
-            out_count += 1;
-        }
-        Ok((out_valid_word, out_count))
-    }
 }
 
-struct BytesPlainSink<'a> {
-    out: &'a mut Vec<u8>,
-}
-
-impl PlainSelectSink for BytesPlainSink<'_> {
-    fn compact(&mut self, _input: &[u8], _mask: &IrBitChunks<'_>) -> Result<Option<usize>> {
-        Ok(None)
-    }
-
-    fn emit_dense_word(
-        &mut self,
-        data: &[u8],
-        base: usize,
-        row: usize,
-        mut bits: u64,
-        width: usize,
-    ) -> Result<()> {
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let off = base + (row + bit) * width;
-            self.out.extend_from_slice(&data[off..off + width]);
-        }
-        Ok(())
-    }
-
-    fn emit_nullable_word(
-        &mut self,
-        block: &[u8],
-        mut bits: u64,
-        v_word: u64,
-        width: usize,
-    ) -> Result<(u64, usize)> {
-        let mut out_valid_word = 0u64;
-        let mut out_count = 0usize;
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if ((v_word >> bit) & 1) == 0 {
-                self.out.resize(self.out.len() + width, 0);
-            } else {
-                let dense_idx = (v_word & ((1u64 << bit) - 1)).count_ones() as usize;
-                let off = dense_idx * width;
-                self.out.extend_from_slice(&block[off..off + width]);
-                out_valid_word |= 1u64 << out_count;
-            }
-            out_count += 1;
-        }
-        Ok((out_valid_word, out_count))
-    }
-}
-
-/// Selects fixed-width PLAIN values, using bulk compaction for native
-/// values in all-valid spans and word-batched scalar gathering otherwise.
+/// Selects fixed-width PLAIN values in value space, using bulk compaction for
+/// native values when supported and word-batched scalar gathering otherwise.
 #[inline(never)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared PLAIN selection reusing chunk scratch buffers"
-)]
-fn select_plain_fixed(
-    nullable: bool,
-    levels: &mut LevelDecoder<'_>,
+fn select_plain_fixed_values(
     data: &[u8],
     pos: &mut usize,
     width: usize,
-    sel: &MaskSlice<'_>,
-    scratch: &mut BitBufferBuilder,
-    batch: &mut Batch,
-    sink: &mut dyn PlainSelectSink,
+    vals: &MaskSlice<'_>,
+    sink: &mut dyn PlainValueSink,
 ) -> Result<usize> {
-    let total = sel.len();
-    if !nullable {
-        #[cfg(target_endian = "little")]
-        if let Some(bytes) = sink.compact(rest(data, *pos), &sel.bit_chunks())? {
-            *pos += bytes;
-            batch.valid(sel.selected());
-            return Ok(total);
-        }
-        let total_bytes = fixed_len(rest(data, *pos), total, width)?;
-        let base = *pos;
-        let mut row = 0usize;
-        while row < total {
-            let (bits, w_len) = sel.word_at(row);
-            if bits != 0 {
-                sink.emit_dense_word(data, base, row, bits, width)?;
-            }
-            row += w_len;
-        }
-        *pos = base + total_bytes;
-        batch.valid(sel.selected());
-        return Ok(total);
+    let total = vals.len();
+    #[cfg(target_endian = "little")]
+    if let Some(bytes) = sink.compact(rest(data, *pos), &vals.bit_chunks())? {
+        *pos += bytes;
+        return Ok(vals.selected());
     }
-
+    let total_bytes = fixed_len(rest(data, *pos), total, width)?;
+    let base = *pos;
     let mut row = 0usize;
     while row < total {
-        let mut zero_rows = 0usize;
-        while row + zero_rows < total {
-            let (w, w_len) = sel.word_at(row + zero_rows);
-            if w != 0 {
-                break;
-            }
-            zero_rows += w_len;
+        let (raw, w_len) = vals.word_at(row);
+        let bits = raw & low_bits(w_len as u32);
+        if bits != 0 {
+            sink.emit_dense_word(data, base, row, bits, width)?;
         }
-        if zero_rows > 0 {
-            let valid = levels.count_max(zero_rows)?;
-            if valid > 0 {
-                *pos += fixed_len(rest(data, *pos), valid, width)?;
-            }
-            row += zero_rows;
-            if row >= total {
-                break;
-            }
-        }
-
-        let (w, w_len) = sel.word_at(row);
-        debug_assert!(w != 0 && w_len > 0);
-        scratch.truncate(0);
-        let nulls = levels.decode_validity(w_len, scratch)?;
-        if nulls == 0 {
-            let mask = w.to_le_bytes();
-            let chunks = IrBitChunks::new(&mask, 0, w_len);
-            if let Some(bytes) = sink.compact(rest(data, *pos), &chunks)? {
-                *pos += bytes;
-                batch.valid(w.count_ones() as usize);
-                row += w_len;
-                continue;
-            }
-        }
-        let v_word = if nulls == 0 {
-            low_bits(w_len as u32)
-        } else if nulls == w_len {
-            0
-        } else {
-            read_u64_le(scratch.as_slice(), 0) & low_bits(w_len as u32)
-        };
-        let valid = v_word.count_ones() as usize;
-        let block_bytes = fixed_len(rest(data, *pos), valid, width)?;
-        let block = &data[*pos..*pos + block_bytes];
-
-        let (out_valid_word, out_count) = sink.emit_nullable_word(block, w, v_word, width)?;
-        batch.append_word(out_valid_word, out_count);
-        *pos += block_bytes;
         row += w_len;
     }
-    Ok(total)
+    *pos = base + total_bytes;
+    Ok(vals.selected())
 }
 
 /// Booleans, PLAIN (bit-packed) or `RLE`.
@@ -2923,9 +2488,9 @@ impl ValueDecoder for Bool {
         }
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
-        let (values, written) = std::mem::take(&mut self.values).finish();
-        debug_assert_eq!(written, len);
+    fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
+        let (values, len) = std::mem::take(&mut self.values).finish();
+        check_nulls_len(len, nulls.as_ref())?;
         Ok(IrColumn::from_bool(
             RawBuf::from_vec(values),
             0,
@@ -2938,119 +2503,14 @@ impl ValueDecoder for Bool {
 /// Appends one bit per slot of `slots` to `out`: the next bit of `dense`
 /// (from bit 0) at a valid slot, unset at a null one.
 fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BitBufferBuilder) -> Result<()> {
-    #[cfg(target_arch = "x86_64")]
-    if par1_kernel::cpu::has_fast_bmi2() {
-        // SAFETY: BMI2 is available
-        return unsafe { deposit_bits_bmi2(dense, slots, out) };
-    }
-    deposit_bits_with(dense, slots, out, deposit_nibbles)
+    Ok(scatter_bits_by_mask(
+        dense,
+        0,
+        IrBitChunks::new(slots.bits, 0, slots.len),
+        false,
+        out,
+    )?)
 }
-
-/// [`deposit_bits`] with one `pdep` per mixed word.
-///
-/// # Safety
-///
-/// BMI2 is available.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2")]
-unsafe fn deposit_bits_bmi2(
-    dense: &[u8],
-    slots: &Slots<'_>,
-    out: &mut BitBufferBuilder,
-) -> Result<()> {
-    deposit_bits_with(dense, slots, out, |src, word| {
-        std::arch::x86_64::_pdep_u64(src, word)
-    })
-}
-
-/// The low bits of `src` deposited at the set bits of `word`, in order, a
-/// nibble at a time.
-#[inline(always)]
-fn deposit_nibbles(src: u64, word: u64) -> u64 {
-    let (mut bits, mut taken) = (0u64, 0);
-    for n in 0..16 {
-        let m = (word >> (4 * n)) & 0xF;
-        // `taken` is at most the 60 set bits before the last nibble
-        let s = (src >> taken) & 0xF;
-        bits |= u64::from(EXPAND4[((m << 4) | s) as usize]) << (4 * n);
-        taken += m.count_ones();
-    }
-    bits
-}
-
-/// [`deposit_bits`] with `deposit(src, word)` for a mixed word: the low bits
-/// of `src` at the set bits of `word`, in order.
-#[inline(always)]
-fn deposit_bits_with(
-    dense: &[u8],
-    slots: &Slots<'_>,
-    out: &mut BitBufferBuilder,
-    deposit: impl Fn(u64, u64) -> u64,
-) -> Result<()> {
-    let chunks = IrBitChunks::new(slots.bits, 0, slots.len);
-    let tail =
-        (chunks.remainder_len() != 0).then(|| (chunks.remainder_bits(), chunks.remainder_len()));
-    out.try_append_with(slots.len, |mut dst, lead| {
-        let mut k = 0;
-        let mut carry = 0;
-        for (word, width) in chunks.iter().map(|w| (w, 64)).chain(tail) {
-            let ones = word.count_ones() as usize;
-            let deposited = if ones == width {
-                bits_at(dense, k) & low_bits(width as u32)
-            } else if ones == 0 {
-                0
-            } else {
-                deposit(bits_at(dense, k), word)
-            };
-            let (bytes, rest) = dst.split_at_mut(dst.len().min(8));
-            let packed = (deposited << lead) | carry;
-            bytes.copy_from_slice(&packed.to_le_bytes()[..bytes.len()]);
-            dst = rest;
-            carry = if lead == 0 {
-                0
-            } else {
-                deposited >> (64 - lead)
-            };
-            k += ones;
-        }
-        if let Some(last) = dst.first_mut() {
-            *last = carry as u8;
-        }
-        Ok(())
-    })
-}
-
-/// The 64 bits of `data` from bit `at` on, zeros past its end.
-#[inline]
-fn bits_at(data: &[u8], at: usize) -> u64 {
-    let word = |byte: usize| read_u64_le(data, byte);
-    let (byte, shift) = (at / 8, at % 8);
-    match shift {
-        0 => word(byte),
-        s => (word(byte) >> s) | (word(byte + 8) << (64 - s)),
-    }
-}
-
-/// Entry `m << 4 | s` deposits the low bits of `s` at the set bits of the
-/// nibble `m`, in order.
-static EXPAND4: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut i = 0;
-    while i < 256 {
-        let (m, s) = (i >> 4, i & 0xF);
-        let (mut j, mut next, mut out) = (0, 0, 0);
-        while j < 4 {
-            if (m >> j) & 1 != 0 {
-                out |= ((s >> next) & 1) << j;
-                next += 1;
-            }
-            j += 1;
-        }
-        t[i] = out as u8;
-        i += 1;
-    }
-    t
-};
 
 /// The bytes of values a `FixedSizeBinary` batch holds by default, besides
 /// one value: 2 GiB, the most a `Utf8` or `Binary` batch holds (its 32-bit
@@ -3063,8 +2523,11 @@ pub(crate) const FIXED_BINARY_BATCH_BYTES: usize = MAX_PAGE_LEN;
 const MAX_RESERVE_BYTES: usize = 1 << 24;
 
 /// `FIXED_LEN_BYTE_ARRAY` values as a `FixedSizeBinary` array.
+///
+/// Factory validation rejects missing or non-positive Parquet `type_length`
+/// values before construction, enforcing `width >= 1` by type.
 pub(crate) struct FixedBinary {
-    width: usize,
+    width: NonZeroUsize,
     data_type: IrType,
     values: Vec<u8>,
     /// The most bytes of values in a batch, besides one value.
@@ -3072,14 +2535,14 @@ pub(crate) struct FixedBinary {
 }
 
 impl FixedBinary {
-    /// The family of values of `width` bytes, at least 1.
-    pub(crate) fn new(width: usize, data_type: IrType) -> Self {
+    /// The family of values of `width` bytes, strictly non-zero.
+    pub(crate) fn new(width: NonZeroUsize, data_type: IrType) -> Self {
         Self::with_max_bytes(width, data_type, FIXED_BINARY_BATCH_BYTES)
     }
 
     /// The family whose batches hold at most `max_bytes` bytes of values,
     /// and at least one value.
-    pub(crate) fn with_max_bytes(width: usize, data_type: IrType, max_bytes: usize) -> Self {
+    pub(crate) fn with_max_bytes(width: NonZeroUsize, data_type: IrType, max_bytes: usize) -> Self {
         Self {
             width,
             data_type,
@@ -3089,7 +2552,7 @@ impl FixedBinary {
     }
 
     fn bytes(&self, n: usize) -> Result<usize> {
-        n.checked_mul(self.width).ok_or_else(|| {
+        n.checked_mul(self.width.get()).ok_or_else(|| {
             ParquetError::general_fmt(format_args!("{n} values of {} bytes", self.width))
         })
     }
@@ -3108,13 +2571,13 @@ impl ValueDecoder for FixedBinary {
     ) -> Option<Result<Self::Encoded<'a>>> {
         indices(encoding, section, dictionary, |page, n| {
             let mut dict = Vec::new();
-            plain::decode_fixed_binary(page.as_slice(), n, self.width, &mut dict)?;
+            plain::decode_fixed_binary(page.as_slice(), n, self.width.get(), &mut dict)?;
             Ok(dict)
         })
     }
 
     fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FlbaValues<'a>>> {
-        FlbaValues::new(encoding, section, self.width)
+        FlbaValues::new(encoding, section, self.width.get())
     }
 
     fn max_rows(&self) -> usize {
@@ -3122,7 +2585,7 @@ impl ValueDecoder for FixedBinary {
     }
 
     fn reserve(&mut self, rows: usize) -> Result<()> {
-        let bytes = rows.saturating_mul(self.width).min(MAX_RESERVE_BYTES);
+        let bytes = rows.saturating_mul(self.width.get()).min(MAX_RESERVE_BYTES);
         reserve(&mut self.values, bytes)
     }
 
@@ -3132,15 +2595,15 @@ impl ValueDecoder for FixedBinary {
         _page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
+        let width = self.width.get();
         match values {
             Values::Plain { data, pos } => {
-                *pos +=
-                    plain::decode_fixed_binary(rest(data, *pos), n, self.width, &mut self.values)?;
+                *pos += plain::decode_fixed_binary(rest(data, *pos), n, width, &mut self.values)?;
             }
             Values::Encoded(Indices { indices, dict }) => {
-                decode_dict_fixed(indices, dict, self.width, n, &mut self.values)?;
+                decode_dict_fixed(indices, dict, width, n, &mut self.values)?;
             }
-            Values::Other(d) => d.decode_fixed(n, self.width, &mut self.values)?,
+            Values::Other(d) => d.decode_fixed(n, width, &mut self.values)?,
         }
         Ok(n)
     }
@@ -3155,7 +2618,12 @@ impl ValueDecoder for FixedBinary {
         self.dense(values, page, slots.valid)?;
         let null_bytes = self.bytes(slots.len - slots.valid)?;
         reserve(&mut self.values, null_bytes)?;
-        spread_fixed(&mut self.values, start, self.width, slots);
+        spread_bytes_in_place(
+            &mut self.values,
+            start,
+            self.width.get(),
+            &slots.validity(slots.len)?,
+        )?;
         Ok(slots.len)
     }
 
@@ -3172,7 +2640,9 @@ impl ValueDecoder for FixedBinary {
         n: usize,
     ) -> Result<()> {
         match values {
-            Values::Plain { data, pos } => *pos += fixed_len(rest(data, *pos), n, self.width)?,
+            Values::Plain { data, pos } => {
+                *pos += fixed_len(rest(data, *pos), n, self.width.get())?
+            }
             Values::Encoded(Indices { indices, .. }) => indices.skip(n)?,
             Values::Other(d) => d.skip(n)?,
         }
@@ -3196,11 +2666,14 @@ impl ValueDecoder for FixedBinary {
         }
     }
 
-    fn finish_ir(&mut self, len: usize, nulls: Option<Validity>) -> Result<IrColumn> {
-        let values = RawBuf::from_vec(std::mem::take(&mut self.values));
+    fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
+        let raw = std::mem::take(&mut self.values);
+        debug_assert!(raw.len().is_multiple_of(self.width.get()));
+        let len = raw.len() / self.width;
+        check_nulls_len(len, nulls.as_ref())?;
         Ok(IrColumn::from_fixed(
             &self.data_type,
-            values,
+            RawBuf::from_vec(raw),
             0,
             len,
             nulls,
@@ -3223,76 +2696,20 @@ impl ValueDecoder for FixedBinary {
     ) -> Result<Option<(IrColumn, Option<Lossy>)>> {
         let saved = self.max_bytes;
         self.max_bytes = FIXED_BINARY_BATCH_BYTES;
-        let res = (|| {
-            let mut values = Values::Plain {
-                data: body.as_slice(),
-                pos: 0,
-            };
-            let page = PageCtl {
-                buffer: body,
-                values_start: 0,
-                id: u64::MAX,
-                rows_left: n,
-                buf_mode: BufMode::Auto,
-            };
-            let taken = self.dense(&mut values, &page, n)?;
-            if taken < n {
-                let _ = self.finish_ir(taken, None);
-                return Ok(None);
-            }
-            Ok(Some((self.finish_ir(n, None)?, None)))
-        })();
+        let res = default_dictionary_column(self, body, n);
         self.max_bytes = saved;
         res
     }
 
-    fn select_page<'a>(
-        &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        ctx: &mut SelectCtl<'_, '_>,
-    ) -> Result<MaskedStep> {
-        let width = self.width;
+    fn can_select_masked<'a>(
+        &self,
+        values: &Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        sel: &MaskSlice<'_>,
+    ) -> bool {
         match values {
-            Values::Plain { data, pos } => {
-                if ctx.sel.selected().saturating_mul(4) >= ctx.sel.len() {
-                    return Ok(MaskedStep::Fallback);
-                }
-                let bytes = self.bytes(ctx.sel.selected())?;
-                reserve(&mut self.values, bytes)?;
-                let mut sink = BytesPlainSink {
-                    out: &mut self.values,
-                };
-                let consumed_rows = select_plain_fixed(
-                    ctx.nullable,
-                    ctx.levels,
-                    data,
-                    pos,
-                    width,
-                    ctx.sel,
-                    ctx.scratch,
-                    ctx.batch,
-                    &mut sink,
-                )?;
-                Ok(MaskedStep::Done(consumed_rows))
-            }
-            Values::Encoded(Indices { indices, dict }) => {
-                let dict_len = dict.len() / width;
-                let bytes = self.bytes(ctx.sel.selected())?;
-                reserve(&mut self.values, bytes)?;
-                let out = &mut self.values;
-                let consumed_rows = select_dict_indices_all(ctx, indices, dict_len, |key| {
-                    match key {
-                        None => out.resize(out.len() + width, 0),
-                        Some(k) => {
-                            let off = (k as usize) * width;
-                            out.extend_from_slice(&dict[off..off + width]);
-                        }
-                    }
-                    Ok(())
-                })?;
-                Ok(MaskedStep::Done(consumed_rows))
-            }
-            Values::Other(_) => Ok(MaskedStep::Fallback),
+            Values::Plain { .. } => sel.selected().saturating_mul(4) < sel.len(),
+            Values::Encoded(_) => true,
+            Values::Other(_) => false,
         }
     }
 
@@ -3302,84 +2719,44 @@ impl ValueDecoder for FixedBinary {
         mask: &ValueMask<'_>,
         ctl: &mut DecodeCtl<'_>,
     ) -> Result<MaskedStep> {
-        let sel_vals = mask.vals.selected();
-        if sel_vals == 0 {
-            let total_vals = mask.vals.len();
-            if total_vals > 0 {
-                self.skip(values, total_vals)?;
-            }
-            if let Some(slots) = mask.slots.as_ref() {
-                self.nulls(slots.len)?;
-                ctl.batch.null(slots.len);
-            }
-            return Ok(MaskedStep::Done(0));
+        if mask.vals.selected() == 0 {
+            return skip_empty_masked(self, values, mask, ctl);
         }
-        match values {
-            Values::Plain { .. } if sel_vals.saturating_mul(4) >= mask.vals.len() => {
-                return Ok(MaskedStep::Fallback);
-            }
-            Values::Other(_) => return Ok(MaskedStep::Fallback),
-            _ => {}
+        if matches!(values, Values::Other(_)) {
+            return Ok(MaskedStep::Fallback);
         }
-        let width = self.width;
-        let out_slots = mask.slots.as_ref().map_or(sel_vals, |s| s.len);
-        let bytes = self.bytes(out_slots)?;
+        let width = self.width.get();
+        let bytes = self.bytes(mask.out_slots())?;
         reserve(&mut self.values, bytes)?;
         let start = self.values.len();
-        let mut empty_levels = LevelDecoder::rle(&[], 0)?;
-        let mut tmp_batch = Batch::default();
-        let outcome = self.select_page(
-            values,
-            &mut SelectCtl {
-                nullable: false,
-                levels: &mut empty_levels,
-                page: ctl.page,
-                sel: &mask.vals,
-                scratch: ctl.scratch,
-                scratch_keys: ctl.scratch_keys,
-                batch: &mut tmp_batch,
-            },
-        )?;
-        let MaskedStep::Done(consumed_rows) = outcome else {
-            return Ok(MaskedStep::Fallback);
-        };
-        debug_assert_eq!(consumed_rows, mask.vals.len());
-        if let Some(slots) = mask.slots.as_ref() {
-            spread_fixed(&mut self.values, start, width, slots);
-            ctl.batch.bits(slots.bits, slots.len, slots.valid);
-        } else {
-            ctl.batch.valid(sel_vals);
-        }
-        Ok(MaskedStep::Done(sel_vals))
-    }
-}
-
-/// Spreads the dense values of `width` bytes at `values[start..]`, one per
-/// valid slot of `slots`, to all the slots, zeros at the null ones, in
-/// place from the back. The values must have room for all the slots.
-fn spread_fixed(values: &mut Vec<u8>, start: usize, width: usize, slots: &Slots<'_>) {
-    debug_assert_eq!(values.len() - start, slots.valid * width);
-    values.resize(start + slots.len * width, 0);
-    let out = &mut values[start..];
-    let bit = |i: usize| {
-        slots
-            .bits
-            .get(i / 8)
-            .is_some_and(|&b| (b >> (i % 8)) & 1 != 0)
-    };
-    let mut src = slots.valid;
-    // Dense value `k` is at or before slot `k`, so going from the last
-    // slot, every dense value is read before its place is written
-    for slot in (0..slots.len).rev() {
-        let at = slot * width;
-        if bit(slot) && src > 0 {
-            src -= 1;
-            if src != slot {
-                out.copy_within(src * width..src * width + width, at);
+        let vals = &mask.vals;
+        let taken = match values {
+            Values::Plain { data, pos } => {
+                let mut sink = SlicePlainSink {
+                    out: &mut self.values,
+                    compact: |_: &mut Vec<u8>, _: &[u8], _: &IrBitChunks<'_>| Ok(None),
+                    push_valid: |out: &mut Vec<u8>, slice: &[u8]| {
+                        out.extend_from_slice(slice);
+                        Ok(())
+                    },
+                };
+                select_plain_fixed_values(data, pos, width, vals, &mut sink)?
             }
-        } else {
-            out[at..at + width].fill(0);
-        }
+            Values::Encoded(Indices { indices, dict }) => {
+                let dict_len = dict.len() / self.width;
+                let out = &mut self.values;
+                select_dict_values::<false>(vals, indices, dict_len, ctl.scratch_keys, |k| {
+                    let off = (k as usize) * width;
+                    out.extend_from_slice(&dict[off..off + width]);
+                    Ok(DictEmit::Continue)
+                })?
+            }
+            Values::Other(_) => unreachable!(),
+        };
+        finish_masked_slots(mask, ctl, taken, |slots, _| {
+            spread_bytes_in_place(&mut self.values, start, width, &slots.validity(slots.len)?)?;
+            Ok(slots.len)
+        })
     }
 }
 
@@ -3468,60 +2845,66 @@ mod tests {
                 assert!(matches!(outcome, MaskedStep::Done(PAGE_ROWS)));
                 assert!(matches!(values, Values::Plain { pos, .. } if pos == body.len()));
                 if nullable {
-                    // Run the original scalar gather on the same span regardless
-                    // of density to cross-check both compaction and dispatch.
+                    // Cross-check the fused row-space fast path against the
+                    // chunked value-space scalar path regardless of density.
                     let mut scalar = Vec::new();
                     let mut scalar_batch = Batch::default();
                     let mut scalar_pos = 1;
                     let mut levels = LevelDecoder::rle(def.v2_block(), 1).unwrap();
                     let sel = mask.subslice(start, PAGE_ROWS);
-                    struct NoCompactSink<'a, T: Scalar + Default>(FixedPlainSink<'a, T>);
-                    impl<T: Scalar + Default> PlainSelectSink for NoCompactSink<'_, T> {
-                        fn compact(
-                            &mut self,
-                            _input: &[u8],
-                            _mask: &IrBitChunks<'_>,
-                        ) -> Result<Option<usize>> {
-                            Ok(None)
-                        }
-                        fn emit_dense_word(
-                            &mut self,
-                            data: &[u8],
-                            base: usize,
-                            row: usize,
-                            bits: u64,
-                            width: usize,
-                        ) -> Result<()> {
-                            self.0.emit_dense_word(data, base, row, bits, width)
-                        }
-                        fn emit_nullable_word(
-                            &mut self,
-                            block: &[u8],
-                            w: u64,
-                            v_word: u64,
-                            width: usize,
-                        ) -> Result<(u64, usize)> {
-                            self.0.emit_nullable_word(block, w, v_word, width)
-                        }
-                    }
-                    let mut scalar_sink = NoCompactSink(FixedPlainSink {
-                        kind: fixed.kind.as_ref(),
-                        zero_copy_plain: false,
-                        out: &mut scalar,
-                    });
-                    let consumed = select_plain_fixed(
-                        true,
-                        &mut levels,
-                        body.as_slice(),
-                        &mut scalar_pos,
-                        P::WIDTH,
-                        &sel,
-                        &mut scratch,
-                        &mut scalar_batch,
-                        &mut scalar_sink,
+                    let kind = fixed.kind.as_ref();
+                    let data = body.as_slice();
+                    let mut scalar_ctl = SelectCtl {
+                        nullable: true,
+                        levels: &mut levels,
+                        page: &PageCtl {
+                            buffer: &body,
+                            values_start: 1,
+                            id: start as u64,
+                            rows_left: PAGE_ROWS,
+                            buf_mode: BufMode::Auto,
+                        },
+                        sel: &sel,
+                        scratch: &mut scratch,
+                        scratch_keys: &mut Vec::new(),
+                        batch: &mut scalar_batch,
+                    };
+                    let mut state = (&mut scalar, &mut scalar_pos);
+                    let scalar_outcome = crate::value::select_page_via_decode_masked_with(
+                        &mut state,
+                        &mut scalar_ctl,
+                        |(_, pos), n| {
+                            **pos += fixed_len(rest(data, **pos), n, P::WIDTH)?;
+                            Ok(())
+                        },
+                        |(out, _), n| {
+                            out.resize(out.len() + n, P::default());
+                            Ok(())
+                        },
+                        |(out, pos), vmask, dctl| {
+                            let base_out = out.len();
+                            let mut scalar_sink = SlicePlainSink {
+                                out: &mut **out,
+                                compact: |_: &mut Vec<P>, _: &[u8], _: &IrBitChunks<'_>| Ok(None),
+                                push_valid: |out: &mut Vec<P>, slice: &[u8]| {
+                                    push_fixed_raw(kind, false, out, slice)
+                                },
+                            };
+                            let taken = select_plain_fixed_values(
+                                data,
+                                pos,
+                                P::WIDTH,
+                                &vmask.vals,
+                                &mut scalar_sink,
+                            )?;
+                            finish_masked_slots(vmask, dctl, taken, |slots, _| {
+                                spread_in_place(out, base_out, &slots.validity(slots.len)?)?;
+                                Ok(slots.len)
+                            })
+                        },
                     )
                     .unwrap();
-                    assert_eq!(consumed, PAGE_ROWS);
+                    assert!(matches!(scalar_outcome, MaskedStep::Done(PAGE_ROWS)));
                     assert_eq!(scalar_pos, body.len());
                     assert!(
                         fixed.owned_values()[base..]
@@ -3650,42 +3033,24 @@ mod tests {
                 "len {len} density {density}"
             );
         }
-        // The portable deposit, which x86_64 with BMI2 does not run above
-        for _ in 0..2000 {
-            let (src, word) = (next(), next() & next());
-            let want = (0..64)
-                .filter(|j| (word >> j) & 1 != 0)
-                .enumerate()
-                .fold(0, |w, (r, j)| w | (((src >> r) & 1) << j));
-            assert_eq!(deposit_nibbles(src, word), want);
-        }
-        assert_eq!(bits_at(&[0xAB], 0), 0xAB);
-        assert_eq!(bits_at(&[0xAB, 0xCD], 4), 0xCDA);
-        assert_eq!(bits_at(&[0xFF; 9], 7), u64::MAX);
-        assert_eq!(bits_at(&[0xFF; 8], 7), u64::MAX >> 7);
-        assert_eq!(bits_at(&[], 3), 0);
-        assert_eq!(bits_at(&[1; 4], usize::MAX), 0);
-        for (m, s) in [(0b1010, 0b11), (0b1111, 0b1001), (0, 0xF)] {
-            let want = (0..4)
-                .filter(|j| (m >> j) & 1 != 0)
-                .enumerate()
-                .fold(0, |w, (r, j)| w | (((s >> r) & 1) << j));
-            assert_eq!(EXPAND4[(m << 4) | s], want as u8);
-        }
     }
 
     #[test]
     fn wide_fixed_size_binaries_reserve_a_bounded_amount() {
-        let mut f = FixedBinary::new(1 << 20, IrType::FixedSizeBinary(1 << 20));
+        let nz = |w| NonZeroUsize::new(w).unwrap();
+        let mut f = FixedBinary::new(nz(1 << 20), IrType::FixedSizeBinary(1 << 20));
         assert_eq!(f.max_rows(), 2047);
         f.reserve(65536).unwrap();
         assert!(f.values.capacity() <= MAX_RESERVE_BYTES);
-        let mut f = FixedBinary::new(16, IrType::FixedSizeBinary(16));
+        let mut f = FixedBinary::new(nz(16), IrType::FixedSizeBinary(16));
         f.reserve(65536).unwrap();
         assert!(f.values.capacity() >= 16 << 16);
         assert_eq!(
-            FixedBinary::new(i32::MAX as usize, IrType::FixedSizeBinary(i32::MAX as u32))
-                .max_rows(),
+            FixedBinary::new(
+                nz(i32::MAX as usize),
+                IrType::FixedSizeBinary(i32::MAX as u32)
+            )
+            .max_rows(),
             1
         );
     }
@@ -3730,14 +3095,11 @@ mod tests {
             fixed.dense(&mut vals, &ctx, expected.len()).unwrap(),
             expected.len()
         );
-        let col = fixed.finish_ir(expected.len(), None).unwrap();
-        let par1_ir::IrData::Int64(shared) = col.data() else {
-            panic!("expected zero-copy Int64 for aligned PLAIN i64");
-        };
-        assert_eq!(
-            shared.as_slice()[col.offset()..].as_ptr().cast::<u8>(),
-            page_ptr
-        );
+        let col = fixed.finish_ir(None).unwrap();
+        let shared = col
+            .as_scalar_slice::<i64>()
+            .expect("expected zero-copy Int64 for aligned PLAIN i64");
+        assert_eq!(shared.as_ptr().cast::<u8>(), page_ptr);
         assert_eq!(col.as_i64_slice(), expected.as_slice());
 
         // Arrow conversion must preserve the exact pointer zero-copy.
@@ -3766,14 +3128,16 @@ mod tests {
             fixed.dense(&mut vals, &ctx, expected.len()).unwrap(),
             expected.len()
         );
-        let col_unaligned = fixed.finish_ir(expected.len(), None).unwrap();
+        let col_unaligned = fixed.finish_ir(None).unwrap();
         assert_eq!(col_unaligned.as_i64_slice(), expected.as_slice());
-        let (par1_ir::IrData::Int64(unaligned_vals), _, _, _) = col_unaligned.into_parts() else {
-            panic!("expected Int64 column");
+        let (data, _, _, _) = col_unaligned.into_parts();
+        let (unaligned_vals, 8, align_log2) = data.into_fixed_raw().expect("expected Int64 column")
+        else {
+            panic!("expected Int64 layout");
         };
+        assert_eq!(align_log2, par1_ir::schema::align_log2_of::<i64>());
         assert_eq!(
             unaligned_vals
-                .into_raw()
                 .try_into_vec::<i64>()
                 .expect("owned copy for misaligned PLAIN i64"),
             expected
@@ -3799,7 +3163,7 @@ mod tests {
         assert!(matches!(fixed.batch, FixedBatch::ZeroCopy { len: 100, .. }));
         fixed.dense(&mut vals_b, &ctx, 50).unwrap();
         assert!(matches!(fixed.batch, FixedBatch::Owned(ref v) if v.len() == 150));
-        let straddled = fixed.finish_ir(150, None).unwrap();
+        let straddled = fixed.finish_ir(None).unwrap();
         let mut want_straddle = expected[..100].to_vec();
         want_straddle.extend_from_slice(&expected[..50]);
         assert_eq!(straddled.as_i64_slice(), want_straddle.as_slice());
@@ -3812,7 +3176,7 @@ mod tests {
         fixed.dense(&mut vals, &ctx, 16).unwrap();
         assert!(matches!(fixed.batch, FixedBatch::ZeroCopy { len: 16, .. }));
         fixed.nulls(4).unwrap();
-        let col_nulls = fixed.finish_ir(20, None).unwrap();
+        let col_nulls = fixed.finish_ir(None).unwrap();
         let mut want_nulls = expected[..16].to_vec();
         want_nulls.extend_from_slice(&[0; 4]);
         assert_eq!(col_nulls.as_i64_slice(), want_nulls.as_slice());
@@ -3831,7 +3195,7 @@ mod tests {
             valid: 2,
         };
         fixed.spaced(&mut vals, &ctx, &slots).unwrap();
-        let col_spaced = fixed.finish_ir(12, None).unwrap();
+        let col_spaced = fixed.finish_ir(None).unwrap();
         let mut want_spaced = expected[..8].to_vec();
         want_spaced.extend_from_slice(&[expected[8], 0, expected[9], 0]);
         assert_eq!(col_spaced.as_i64_slice(), want_spaced.as_slice());
@@ -3867,7 +3231,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(outcome, MaskedStep::Done(4)));
-        let col_sel = fixed.finish_ir(10, None).unwrap();
+        let col_sel = fixed.finish_ir(None).unwrap();
         let mut want_sel = expected[..8].to_vec();
         want_sel.extend_from_slice(&[expected[8], expected[10]]);
         assert_eq!(col_sel.as_i64_slice(), want_sel.as_slice());
@@ -4096,10 +3460,7 @@ mod tests {
     #[cfg(target_endian = "little")]
     impl Int64SliceExt for IrColumn {
         fn as_i64_slice(&self) -> &[i64] {
-            let par1_ir::IrData::Int64(v) = self.data() else {
-                panic!("expected Int64");
-            };
-            &v.as_slice()[self.offset()..self.offset() + self.len()]
+            self.as_scalar_slice::<i64>().expect("expected Int64")
         }
     }
 }

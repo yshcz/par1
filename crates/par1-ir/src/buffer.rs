@@ -153,32 +153,6 @@ unsafe impl BufOwner for &'static [u8] {
     }
 }
 
-struct DynOwner(Arc<dyn BufOwner>);
-
-// SAFETY: Delegates to an immutable `Arc<dyn BufOwner>` whose pointee address
-// is stable across moves of the `Arc` handle.
-unsafe impl BufOwner for DynOwner {
-    #[inline]
-    fn bytes(&self) -> &[u8] {
-        self.0.bytes()
-    }
-
-    #[inline]
-    fn allocation_offset(&self) -> usize {
-        self.0.allocation_offset()
-    }
-
-    #[inline]
-    fn allocation_size(&self) -> usize {
-        self.0.allocation_size()
-    }
-
-    #[inline]
-    fn as_bytes(&self) -> Option<Bytes> {
-        self.0.as_bytes()
-    }
-}
-
 /// # Safety
 ///
 /// When `byte_cap != 0`, `(ptr, byte_cap, 1 << align_log2)` must describe a
@@ -358,66 +332,6 @@ impl RawBuf {
             align_log2: 0,
             shared: OnceLock::from(shared),
         }
-    }
-
-    /// Wraps the `len` bytes at `ptr` within `owner` in a single shared control
-    /// block, stamped with `alloc_id`.
-    ///
-    /// Reuse an `alloc_id` only for the same backing allocation and coordinate
-    /// origin reported by [`BufOwner::allocation_offset`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::RowRange`] if `[ptr, ptr + len)` lies
-    /// outside `owner.bytes()`.
-    pub fn from_typed_owner_range<O: BufOwner>(
-        ptr: *const u8,
-        len: usize,
-        alloc_id: AllocId,
-        owner: O,
-    ) -> Result<Self> {
-        let bytes = owner.bytes();
-        let base = bytes.as_ptr().addr();
-        let offset = ptr
-            .addr()
-            .checked_sub(base)
-            .filter(|&off| off <= bytes.len())
-            .ok_or_else(|| IrError::row_range("buffer owner", 0, len, bytes.len()))?;
-        if offset.checked_add(len).is_none_or(|end| end > bytes.len()) {
-            return Err(IrError::row_range("buffer owner", offset, len, bytes.len()));
-        }
-        let shared = SharedBuf::from_external(owner, alloc_id);
-        let slice = &shared.owner_bytes()[offset..offset + len];
-        let ptr = NonNull::from(slice).cast::<u8>();
-        Ok(Self {
-            ptr,
-            byte_len: len,
-            byte_cap: 0,
-            align_log2: 0,
-            shared: OnceLock::from(shared),
-        })
-    }
-
-    /// Wraps a trait-object `owner` with a fresh allocation identity.
-    #[must_use]
-    pub fn from_owner(owner: Arc<dyn BufOwner>) -> Self {
-        Self::from_typed_owner(DynOwner(owner))
-    }
-
-    /// Wraps the `len` bytes at `ptr` within a trait-object `owner`, stamped
-    /// with `alloc_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::RowRange`] if `[ptr, ptr + len)` lies
-    /// outside `owner.bytes()`.
-    pub fn from_owner_range(
-        ptr: *const u8,
-        len: usize,
-        alloc_id: AllocId,
-        owner: Arc<dyn BufOwner>,
-    ) -> Result<Self> {
-        Self::from_typed_owner_range(ptr, len, alloc_id, DynOwner(owner))
     }
 
     /// Borrows the raw bytes covered by this buffer.
@@ -1121,46 +1035,6 @@ impl IrBuf<u8> {
         Self(RawBuf::from_typed_owner(owner), PhantomData)
     }
 
-    /// The `len` bytes at `ptr` within `owner` stored in a single shared
-    /// control block and stamped with `alloc_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::RowRange`] if `[ptr, ptr + len)` lies
-    /// outside `owner.bytes()`.
-    pub fn from_typed_owner_range<O: BufOwner>(
-        ptr: *const u8,
-        len: usize,
-        alloc_id: AllocId,
-        owner: O,
-    ) -> Result<Self> {
-        RawBuf::from_typed_owner_range(ptr, len, alloc_id, owner).map(|raw| Self(raw, PhantomData))
-    }
-
-    /// A byte buffer over `owner`, assigned a fresh allocation identity.
-    #[must_use]
-    pub fn from_owner(owner: Arc<dyn BufOwner>) -> Self {
-        Self(RawBuf::from_owner(owner), PhantomData)
-    }
-
-    /// The `len` bytes at `ptr` within `owner`, stamped with `alloc_id`.
-    ///
-    /// Reuse an `alloc_id` only for the same backing allocation and coordinate
-    /// origin reported by [`BufOwner::allocation_offset`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::RowRange`] if `[ptr, ptr + len)` lies
-    /// outside `owner.bytes()`.
-    pub fn from_owner_range(
-        ptr: *const u8,
-        len: usize,
-        alloc_id: AllocId,
-        owner: Arc<dyn BufOwner>,
-    ) -> Result<Self> {
-        RawBuf::from_owner_range(ptr, len, alloc_id, owner).map(|raw| Self(raw, PhantomData))
-    }
-
     /// Borrows the raw bytes.
     #[inline]
     #[must_use]
@@ -1345,30 +1219,6 @@ mod tests {
     }
 
     #[test]
-    fn owners_keep_their_identity() {
-        let owner: Arc<dyn BufOwner> = Arc::new(vec![0u8, 1, 2, 3]);
-        let bytes = owner.bytes();
-        let id = AllocId::fresh();
-        let buffer =
-            IrBuf::from_owner_range(bytes[1..].as_ptr(), 3, id, Arc::clone(&owner)).unwrap();
-        let sibling =
-            IrBuf::from_owner_range(bytes[2..].as_ptr(), 2, id, Arc::clone(&owner)).unwrap();
-        assert_eq!(buffer.bytes(), [1, 2, 3]);
-        assert_eq!(buffer.alloc_id(), id);
-        assert_eq!(sibling.alloc_id(), id);
-        assert_eq!(sibling.offset(), buffer.slice(1..3).offset());
-        assert_eq!(
-            sibling.bytes().as_ptr(),
-            buffer.slice(1..3).bytes().as_ptr()
-        );
-        assert!(
-            IrBuf::from_owner_range(bytes.as_ptr().wrapping_add(5), 1, id, Arc::clone(&owner))
-                .is_err()
-        );
-        assert!(IrBuf::from_owner_range(bytes.as_ptr(), 5, id, owner).is_err());
-    }
-
-    #[test]
     fn overaligned_and_zst_typed_owners_work() {
         #[repr(align(64))]
         struct OverAligned(Vec<u8>);
@@ -1460,7 +1310,7 @@ mod tests {
 
     #[test]
     fn try_into_vec_rejects_external_offset_and_retyped_views() {
-        let external = IrBuf::from_owner(Arc::new(vec![1u8, 2, 3, 4]));
+        let external = IrBuf::from_typed_owner(vec![1u8, 2, 3, 4]);
         assert!(external.try_into_vec().is_err());
 
         let base = IrBuf::from_vec(vec![1_u32, 2, 3, 4]).into_byte_buf();
