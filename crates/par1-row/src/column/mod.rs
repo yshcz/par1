@@ -7,6 +7,10 @@
 
 mod builders;
 mod readers;
+#[cfg(any(feature = "jiff", feature = "chrono"))]
+mod temporal;
+#[cfg(feature = "uuid")]
+mod uuid;
 
 pub use builders::{
     BoolBuilder, BytesBuilder, FixedBytesBuilder, ListBuilder, MapBuilder, OptionBuilder,
@@ -16,3 +20,10 @@ pub use readers::{
     BoolReader, BytesReader, FixedBytesReader, ListReader, MapReader, OptionReader,
     PrimitiveReader, StrReader, find_child_field,
 };
+#[cfg(any(feature = "jiff", feature = "chrono"))]
+pub use temporal::{
+    DateBuilder, DateReader, Micros, Millis, Nanos, Time64Builder, TimeMillisBuilder, TimeReader,
+    TimestampBuilder, TimestampReader,
+};
+#[cfg(feature = "uuid")]
+pub use uuid::{UuidBuilder, UuidReader};

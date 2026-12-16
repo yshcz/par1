@@ -119,6 +119,9 @@
 //! | `reader` | Native file, metadata, and row-group reader APIs |
 //! | `writer` | Native sequential and column-parallel writer APIs |
 //! | `derive` | `#[derive(ParquetRow, ParquetRead, ParquetWrite, ParquetSchema)]` |
+//! | `uuid` | `uuid::Uuid` row mapping (`IrType::Uuid`) — opt-in, excluded from `full` |
+//! | `jiff` | `jiff` civil and UTC timestamp row mapping — opt-in, excluded from `full` |
+//! | `chrono` | `chrono` naive and UTC datetime row mapping — opt-in, excluded from `full` |
 //! | `codecs` | `snap`, `brotli`, `lz4`, `zstd`, and `flate2-zlib-rs` |
 //! | `snap` | `SNAPPY` |
 //! | `zstd` | `ZSTD` |

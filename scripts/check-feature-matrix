@@ -78,7 +78,7 @@ check_variants() {
 
 check_variants par1 reader writer derive reader,derive writer,derive reader,writer reader,writer,derive reader,writer,codecs full
 cargo check --locked --lib -p par1 --all-features
-check_variants par1-row derive
+check_variants par1-row derive uuid jiff chrono uuid,jiff,chrono,derive
 check_variants par1-arrow reader reader,ipc reader,snap writer codecs full
 check_variants par1-object-store reader writer full
 for package in par1-reader par1-writer par1-compress par1-compat; do
