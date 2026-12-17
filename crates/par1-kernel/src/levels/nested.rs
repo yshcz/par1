@@ -25,7 +25,6 @@ use par1_ir::bitmap::BitBuilder;
 use crate::bitpack::{read_u64_le, unpack_into};
 use crate::buffers::reserve;
 use crate::dispatch::{CpuToken, KernelRunner};
-use crate::levels::decode::BitSink;
 use crate::levels::{LevelDecoder, count_eq, level_bit_width, mask};
 use crate::rle::{HybridDecoder, Run, split_length_prefixed};
 
@@ -942,6 +941,86 @@ impl SlotLevels<'_> {
     }
 }
 
+/// Branchless packed-bit writer targeting a buffer with at least 8 bytes of
+/// trailing headroom past the final written bit.
+struct FastBitSink<'a> {
+    ptr: *mut u8,
+    #[cfg(debug_assertions)]
+    len: usize,
+    byte: usize,
+    acc: u64,
+    bits: usize,
+    _marker: std::marker::PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> FastBitSink<'a> {
+    /// Creates a writer starting at bit `start`, preserving bits before `start`.
+    ///
+    /// # Safety
+    ///
+    /// `out` must contain at least `(start + max_bits).div_ceil(8) + 8` bytes,
+    /// where `max_bits` is the total number of bits passed to [`Self::push`].
+    #[inline(always)]
+    unsafe fn new(out: &'a mut [u8], start: usize) -> Self {
+        let (byte, bits) = (start >> 3, start & 7);
+        #[cfg(debug_assertions)]
+        let len = out.len();
+        #[cfg(debug_assertions)]
+        assert!(byte + 8 <= len);
+        let ptr = out.as_mut_ptr();
+        // SAFETY: caller guarantees `byte + 8 <= out.len()`.
+        let first = unsafe { *ptr.add(byte) };
+        Self {
+            ptr,
+            #[cfg(debug_assertions)]
+            len,
+            byte,
+            acc: u64::from(first) & low_bits(bits),
+            bits,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    /// Appends the low `k` (`0..=64`) bits of `word`, whose bits at or above
+    /// `k` are zero, using an unconditional unaligned 64-bit store.
+    #[inline(always)]
+    fn push(&mut self, word: u64, k: usize) {
+        debug_assert!(k <= 64 && (k == 64 || word >> k == 0));
+        #[cfg(debug_assertions)]
+        assert!(self.bits < 64 && self.byte + 8 <= self.len);
+        let total = self.bits + k;
+        let lo = self.acc | (word << self.bits);
+        let hi = (word >> 1) >> (63 - self.bits);
+        // SAFETY: `self.byte <= (start + pushed) / 8 <= (start + max_bits).div_ceil(8)`,
+        // and the constructor guarantees at least 8 bytes of headroom past that byte.
+        unsafe {
+            self.ptr
+                .add(self.byte)
+                .cast::<u64>()
+                .write_unaligned(lo.to_le());
+        }
+        let wrapped = total >= 64;
+        self.byte += usize::from(wrapped) * 8;
+        self.acc = if wrapped { hi } else { lo };
+        self.bits = total & 63;
+    }
+
+    /// Flushes any remaining partial word not yet committed at `self.byte`.
+    #[inline(always)]
+    fn finish(self) {
+        let bytes = self.bits.div_ceil(8);
+        if bytes != 0 {
+            #[cfg(debug_assertions)]
+            assert!(self.byte + bytes <= self.len);
+            let src = self.acc.to_le_bytes();
+            // SAFETY: `self.byte + bytes <= (start + pushed).div_ceil(8) <= out.len()`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(self.byte), bytes);
+            }
+        }
+    }
+}
+
 /// Appends at most `n` bits to `out` through the writer `f` is given, a
 /// word at a time, and returns what `f` does with the number of bits it
 /// wrote: room for `n` bits is made first, and cut to those written after.
@@ -949,11 +1028,15 @@ impl SlotLevels<'_> {
 fn append_words<R>(
     out: &mut BitBuilder,
     n: usize,
-    f: impl FnOnce(&mut BitSink<'_>) -> (R, usize),
+    f: impl FnOnce(&mut FastBitSink<'_>) -> (R, usize),
 ) -> R {
     let start = out.len();
     out.append_n(n, false);
-    let mut sink = BitSink::new(out.as_slice_mut(), start);
+    let buf = out.as_slice_mut();
+    assert!(buf.len() >= (start + n).div_ceil(8) + 8);
+    // SAFETY: `buf` length includes 8 bytes of trailing headroom past `start + n`,
+    // verified by the assertion above, and callers push at most `n` bits.
+    let mut sink = unsafe { FastBitSink::new(buf, start) };
     let (r, written) = f(&mut sink);
     sink.finish();
     debug_assert!(written <= n);
@@ -977,15 +1060,21 @@ pub fn slot_bits(
     out: &mut BitBuilder,
 ) -> Result<(usize, usize)> {
     let n = levels.len()?;
-    let Some(def) = levels.def else {
-        let slots = count_slots(levels)?;
-        out.try_reserve(slots)?;
-        out.append_n(slots, true);
-        return Ok((slots, slots));
+    if n == 0 {
+        return Ok((0, 0));
+    }
+    let slot_def = levels.slot_def;
+    let def = match levels.def {
+        Some(def) if level > slot_def => def,
+        _ => {
+            let slots = count_slots(levels)?;
+            out.try_reserve(slots)?;
+            out.append_n(slots, true);
+            return Ok((slots, slots));
+        }
     };
     out.try_reserve(n)?;
 
-    let slot_def = levels.slot_def;
     if slot_def == 0 && levels.rep.is_none() {
         // Every level is a slot: whole words of comparisons
         return Ok(append_words(out, n, |out| {
@@ -1002,7 +1091,7 @@ pub fn slot_bits(
         slot_def: u8,
         slot_rep: u8,
         level: u8,
-        out: &'a mut BitSink<'b>,
+        out: &'a mut FastBitSink<'b>,
     }
     impl KernelRunner for Runner<'_, '_> {
         type Output = (usize, usize);
@@ -1043,7 +1132,7 @@ fn slot_bits_all_slots_impl<C: CpuToken>(
     tok: C,
     def: &[u8],
     level: u8,
-    out: &mut BitSink<'_>,
+    out: &mut FastBitSink<'_>,
 ) -> (usize, usize) {
     let (chunks, rest) = def.as_chunks::<64>();
     let mut set = 0;
@@ -1062,11 +1151,11 @@ fn slot_bits_all_slots_impl<C: CpuToken>(
 }
 
 #[inline]
-fn slot_bits_all_slots(def: &[u8], level: u8, out: &mut BitSink<'_>) -> (usize, usize) {
+fn slot_bits_all_slots(def: &[u8], level: u8, out: &mut FastBitSink<'_>) -> (usize, usize) {
     struct Runner<'a, 'b> {
         def: &'a [u8],
         level: u8,
-        out: &'a mut BitSink<'b>,
+        out: &'a mut FastBitSink<'b>,
     }
     impl KernelRunner for Runner<'_, '_> {
         type Output = (usize, usize);
@@ -1118,12 +1207,12 @@ fn slot_bits_impl<C: CpuToken>(
     slot_def: u8,
     slot_rep: u8,
     level: u8,
-    out: &mut BitSink<'_>,
+    out: &mut FastBitSink<'_>,
 ) -> (usize, usize) {
-    let mut acc = (0, 0);
-    let (chunks, rest) = def.as_chunks::<64>();
     match rep {
         None => {
+            let mut acc = (0, 0);
+            let (chunks, rest) = def.as_chunks::<64>();
             for d in chunks {
                 let is_slot = mask_ge(tok, d, slot_def);
                 slot_bits_chunk(tok, d, is_slot, level, &mut acc, out);
@@ -1133,20 +1222,65 @@ fn slot_bits_impl<C: CpuToken>(
                 let is_slot = mask_ge(tok, &d, slot_def) & bits;
                 slot_bits_chunk(tok, &d, is_slot, level, &mut acc, out);
             }
+            acc
         }
-        Some(rep) => {
-            let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
-            for (d, r) in chunks.iter().zip(rep_chunks) {
-                let is_slot = mask_ge(tok, d, slot_def) & mask_le(tok, r, slot_rep);
-                slot_bits_chunk(tok, d, is_slot, level, &mut acc, out);
+        Some(rep) => match (slot_def == 0, slot_rep == 0) {
+            (true, true) => {
+                slot_bits_with_rep::<C, true, true>(tok, def, rep, slot_def, slot_rep, level, out)
             }
-            if !rest.is_empty() {
-                let (d, bits) = mask::pad(rest);
-                let (r, _) = mask::pad(rep_rest);
-                let is_slot = mask_ge(tok, &d, slot_def) & mask_le(tok, &r, slot_rep) & bits;
-                slot_bits_chunk(tok, &d, is_slot, level, &mut acc, out);
+            (true, false) => {
+                slot_bits_with_rep::<C, true, false>(tok, def, rep, slot_def, slot_rep, level, out)
             }
-        }
+            (false, true) => {
+                slot_bits_with_rep::<C, false, true>(tok, def, rep, slot_def, slot_rep, level, out)
+            }
+            (false, false) => {
+                slot_bits_with_rep::<C, false, false>(tok, def, rep, slot_def, slot_rep, level, out)
+            }
+        },
+    }
+}
+
+#[inline(always)]
+fn slot_bits_with_rep<C: CpuToken, const SLOT_DEF_ZERO: bool, const SLOT_REP_ZERO: bool>(
+    tok: C,
+    def: &[u8],
+    rep: &[u8],
+    slot_def: u8,
+    slot_rep: u8,
+    level: u8,
+    out: &mut FastBitSink<'_>,
+) -> (usize, usize) {
+    let mut acc = (0, 0);
+    let (chunks, rest) = def.as_chunks::<64>();
+    let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
+    for (d, r) in chunks.iter().zip(rep_chunks) {
+        let r_mask = if SLOT_REP_ZERO {
+            mask_eq(tok, r, 0)
+        } else {
+            mask_le(tok, r, slot_rep)
+        };
+        let is_slot = if SLOT_DEF_ZERO {
+            r_mask
+        } else {
+            mask_ge(tok, d, slot_def) & r_mask
+        };
+        slot_bits_chunk(tok, d, is_slot, level, &mut acc, out);
+    }
+    if !rest.is_empty() {
+        let (d, bits) = mask::pad(rest);
+        let (r, _) = mask::pad(rep_rest);
+        let r_mask = if SLOT_REP_ZERO {
+            mask_eq(tok, &r, 0)
+        } else {
+            mask_le(tok, &r, slot_rep)
+        };
+        let is_slot = if SLOT_DEF_ZERO {
+            r_mask & bits
+        } else {
+            mask_ge(tok, &d, slot_def) & r_mask & bits
+        };
+        slot_bits_chunk(tok, &d, is_slot, level, &mut acc, out);
     }
     acc
 }
@@ -1160,14 +1294,14 @@ fn slot_bits_chunk<C: CpuToken>(
     is_slot: u64,
     level: u8,
     acc: &mut (usize, usize),
-    out: &mut BitSink<'_>,
+    out: &mut FastBitSink<'_>,
 ) {
     if C::HAS_FAST_BMI2 {
         let valid = mask_ge(tok, d, level);
         let word = tok.pext_u64(valid, is_slot);
         let k = is_slot.count_ones() as usize;
         acc.0 += k;
-        acc.1 += word.count_ones() as usize;
+        acc.1 += (valid & is_slot).count_ones() as usize;
         out.push(word, k);
         return;
     }
@@ -1284,7 +1418,15 @@ pub fn list_offsets<O: Offset>(
         let len = offsets.len();
         offsets.truncate(len - 1);
         let window = offsets.spare_capacity_mut();
-        let lists = fill_offset_window(def, rep, list, base, window, validity.as_deref_mut());
+        let lists = fill_offset_window(
+            def,
+            rep,
+            list,
+            base,
+            rep.len(),
+            window,
+            validity.as_deref_mut(),
+        );
         if lists == 0 {
             offsets.push(O::usize_as(base));
             return Ok(0);
@@ -1323,7 +1465,15 @@ pub fn list_offsets<O: Offset>(
     let bits = validity.as_deref().map(BitBuilder::len);
     offsets.truncate(len - 1);
     let window = offsets.spare_capacity_mut();
-    let lists = fill_offset_window(def, rep, list, base, window, validity.as_deref_mut());
+    let lists = fill_offset_window(
+        def,
+        rep,
+        list,
+        base,
+        starts,
+        window,
+        validity.as_deref_mut(),
+    );
     if lists != starts {
         // Unreachable: the levels counted as starts above are the starts
         // taken. The window's slots are not all written: the offsets and
@@ -1345,36 +1495,23 @@ pub fn list_offsets<O: Offset>(
     Ok(starts)
 }
 
-/// Type-erased destination buffer for [`offset_window`], keeping only one
-/// compiled copy of the 64-level mask/validity loop across `i32` and `i64`.
+/// Type-erased destination buffer passed across the [`offset_window_erased`]
+/// dispatch boundary before hoisting the offset width outside the chunk loop.
 enum OffsetOut<'a> {
     I32(&'a mut [std::mem::MaybeUninit<i32>]),
     I64(&'a mut [std::mem::MaybeUninit<i64>]),
 }
 
-impl OffsetOut<'_> {
-    #[inline(always)]
-    fn write_at(&mut self, index: usize, value: usize) {
-        match self {
-            Self::I32(w) => {
-                if let Some(slot) = w.get_mut(index) {
-                    slot.write(value as i32);
-                }
-            }
-            Self::I64(w) => {
-                if let Some(slot) = w.get_mut(index) {
-                    slot.write(value as i64);
-                }
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn write_chunk(&mut self, k: usize, n: usize, start: u64, elem: u64, elems: usize) {
-        match self {
-            Self::I32(w) => write_offset_slots(w, k, n, start, elem, elems),
-            Self::I64(w) => write_offset_slots(w, k, n, start, elem, elems),
-        }
+#[inline(always)]
+fn compress_slot_mask<C: CpuToken>(tok: C, present: u64, start: u64, n: usize) -> u64 {
+    if C::HAS_FAST_BMI2 {
+        tok.pext_u64(present, start)
+    } else if start == u64::MAX {
+        present
+    } else if (present & start) == start {
+        low_bits(n)
+    } else {
+        compress_bits_u64(present, start)
     }
 }
 
@@ -1395,7 +1532,7 @@ fn write_offset_slots<O: Offset>(
         for slot in slots.iter_mut() {
             slot.write(off);
         }
-    } else if start == u64::MAX && elem == u64::MAX {
+    } else if elem == start {
         for (i, slot) in slots.iter_mut().enumerate() {
             slot.write(O::usize_as(elems + i));
         }
@@ -1421,6 +1558,7 @@ fn fill_offset_window<O: Offset>(
     rep: &[u8],
     list: ListLevels,
     base: usize,
+    max_lists: usize,
     window: &mut [std::mem::MaybeUninit<O>],
     validity: Option<&mut BitBuilder>,
 ) -> usize {
@@ -1449,13 +1587,16 @@ fn fill_offset_window<O: Offset>(
             v.append_n(lists, true);
             lists
         }
-        (Some(_), Some(v)) => offset_window_erased(def, rep, list, base, &mut out, Some(v)),
+        (Some(_), Some(v)) => append_words(v, max_lists, |sink| {
+            let lists = offset_window_erased(def, rep, list, base, &mut out, Some(sink));
+            (lists, lists)
+        }),
         (_, None) => offset_window_erased(def, rep, list, base, &mut out, None),
     }
 }
 
-/// [`offset_window`], with AVX2, POPCNT (a count per list start), and fast BMI2
-/// (`pext` for mixed-validity chunks) on x86_64.
+/// [`offset_window_typed`], with AVX2, POPCNT (a count per list start), and
+/// fast BMI2 (`pext` for compressed list validity) on x86_64.
 #[inline(never)]
 fn offset_window_erased(
     def: Option<&[u8]>,
@@ -1463,30 +1604,41 @@ fn offset_window_erased(
     list: ListLevels,
     base: usize,
     window: &mut OffsetOut<'_>,
-    bits_out: Option<&mut BitBuilder>,
+    bits_out: Option<&mut FastBitSink<'_>>,
 ) -> usize {
-    struct Runner<'a, 'b> {
+    struct Runner<'a, 'b, 'c> {
         def: Option<&'a [u8]>,
         rep: &'a [u8],
         list: ListLevels,
         base: usize,
         window: &'a mut OffsetOut<'b>,
-        bits_out: Option<&'a mut BitBuilder>,
+        bits_out: Option<&'a mut FastBitSink<'c>>,
     }
-    impl KernelRunner for Runner<'_, '_> {
+    impl KernelRunner for Runner<'_, '_, '_> {
         type Output = usize;
 
         #[inline(always)]
         fn run<C: CpuToken>(self, tok: C) -> usize {
-            offset_window(
-                tok,
-                self.def,
-                self.rep,
-                self.list,
-                self.base,
-                self.window,
-                self.bits_out,
-            )
+            match self.window {
+                OffsetOut::I32(w) => offset_window_typed(
+                    tok,
+                    self.def,
+                    self.rep,
+                    self.list,
+                    self.base,
+                    w,
+                    self.bits_out,
+                ),
+                OffsetOut::I64(w) => offset_window_typed(
+                    tok,
+                    self.def,
+                    self.rep,
+                    self.list,
+                    self.base,
+                    w,
+                    self.bits_out,
+                ),
+            }
         }
     }
     crate::dispatch_tiers!(
@@ -1508,150 +1660,541 @@ fn offset_window_erased(
 /// to `window[k]`, `k` the starts before it, and the elements after the
 /// levels to `window[starts]`; appends the validity of the lists to `bits_out`
 /// if `Some`. Returns the starts. Writes no slot past `window`.
-///
-/// A chunk of 64 levels at a time: masks of the levels that start a list,
-/// that are an element and that are present (compared a chunk at a time,
-/// which vectorizes), then a step per list start, its offset the elements
-/// before it.
 #[inline(always)]
-fn offset_window<C: CpuToken>(
+fn offset_window_typed<C: CpuToken, O: Offset>(
     tok: C,
     def: Option<&[u8]>,
     rep: &[u8],
     list: ListLevels,
     base: usize,
-    window: &mut OffsetOut<'_>,
-    mut bits_out: Option<&mut BitBuilder>,
+    window: &mut [std::mem::MaybeUninit<O>],
+    bits_out: Option<&mut FastBitSink<'_>>,
 ) -> usize {
-    let ListLevels {
-        slot_def,
-        elem_def,
-        rep: list_rep,
-    } = list;
-    let present_def = elem_def.saturating_sub(1);
-    let mut w = Window {
-        elems: base,
-        k: 0,
-        acc: 0,
-        bits: 0,
-    };
-    match def {
-        // Every level at the maximum: a slot, present, and an element if
-        // its repetition level is at most the elements'. `fill_offset_window`
-        // handles `(None, Some(_))` via `bits_out = None` plus `append_n`.
-        None => {
-            let (chunks, rest) = rep.as_chunks::<64>();
-            for r in chunks {
-                let start = !mask_ge(tok, r, list_rep);
-                let elem = mask_le(tok, r, list_rep);
-                w.chunk(tok, (start, elem, u64::MAX), window, None);
-            }
-            if !rest.is_empty() {
-                let (r, bits) = mask::pad(rest);
-                let start = !mask_ge(tok, &r, list_rep) & bits;
-                let elem = mask_le(tok, &r, list_rep) & bits;
-                w.chunk(tok, (start, elem, u64::MAX), window, None);
-            }
-        }
-        Some(def) => {
-            let has_valid = bits_out.is_some();
-            let (chunks, rest) = def.as_chunks::<64>();
-            let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
-            for (d, r) in chunks.iter().zip(rep_chunks) {
-                let start = mask_ge(tok, d, slot_def) & !mask_ge(tok, r, list_rep);
-                let elem = mask_ge(tok, d, elem_def) & mask_le(tok, r, list_rep);
-                let present = if has_valid && start != 0 {
-                    mask_ge(tok, d, present_def)
-                } else {
-                    0
-                };
-                w.chunk(tok, (start, elem, present), window, bits_out.as_deref_mut());
-            }
-            if !rest.is_empty() {
-                let (d, bits) = mask::pad(rest);
-                let (r, _) = mask::pad(rep_rest);
-                let start = mask_ge(tok, &d, slot_def) & !mask_ge(tok, &r, list_rep) & bits;
-                let elem = mask_ge(tok, &d, elem_def) & mask_le(tok, &r, list_rep) & bits;
-                let present = if has_valid && start != 0 {
-                    mask_ge(tok, &d, present_def)
-                } else {
-                    0
-                };
-                w.chunk(tok, (start, elem, present), window, bits_out.as_deref_mut());
-            }
-        }
-    }
-    window.write_at(w.k, w.elems);
-    if let Some(bits_out) = bits_out {
-        bits_out.append_packed_range(0..w.bits, &w.acc.to_le_bytes());
-    }
-    w.k
-}
-
-/// The state of [`offset_window`] between chunks.
-struct Window {
-    /// The elements before the chunk.
-    elems: usize,
-    /// The list starts before the chunk.
-    k: usize,
-    /// The validity bits not appended yet, and how many.
-    acc: u64,
-    bits: usize,
-}
-
-impl Window {
-    /// Takes the list starts of a chunk whose masks are `(start, elem,
-    /// present)`, compressing validity via `tok.pext_u64` when fast BMI2 is
-    /// active and the portable prefix-XOR helper otherwise.
-    #[inline(always)]
-    fn chunk<C: CpuToken>(
-        &mut self,
-        tok: C,
-        (start, elem, present): (u64, u64, u64),
-        window: &mut OffsetOut<'_>,
-        bits_out: Option<&mut BitBuilder>,
-    ) {
-        if start == 0 {
-            self.elems += elem.count_ones() as usize;
-            return;
-        }
-        let n = start.count_ones() as usize;
-        window.write_chunk(self.k, n, start, elem, self.elems);
-        self.k += n;
-        if let Some(bits_out) = bits_out {
-            let valid = if start == u64::MAX {
-                present
-            } else if (present & start) == start {
-                low_bits(n)
-            } else if C::HAS_FAST_BMI2 {
-                tok.pext_u64(present, start)
-            } else {
-                compress_bits_u64(present, start)
-            };
-            self.push(valid, n, bits_out);
-        }
-        self.elems += elem.count_ones() as usize;
-    }
-
-    /// Appends the low `n` (at most 64) bits of `word`, none above set.
-    #[inline(always)]
-    fn push(&mut self, word: u64, n: usize, bits_out: &mut BitBuilder) {
-        if n == 0 {
-            return;
-        }
-        let total = self.bits + n;
-        self.acc |= word << self.bits;
-        if total < 64 {
-            self.bits = total;
-            return;
-        }
-        bits_out.append_packed_range(0..64, &self.acc.to_le_bytes());
-        self.acc = match self.bits {
-            0 => 0,
-            b => word >> (64 - b),
+    let Some(def) = def else {
+        return if list.rep == 1 {
+            offset_window_none::<C, O, true>(tok, rep, list.rep, base, window)
+        } else {
+            offset_window_none::<C, O, false>(tok, rep, list.rep, base, window)
         };
-        self.bits = total - 64;
+    };
+    match (bits_out.is_some(), list.slot_def == 0, list.rep == 1) {
+        (true, true, true) => offset_window_some::<C, O, true, true, true>(
+            tok, def, rep, list, base, window, bits_out,
+        ),
+        (true, false, true) => offset_window_some::<C, O, true, false, true>(
+            tok, def, rep, list, base, window, bits_out,
+        ),
+        (true, _, false) => offset_window_some::<C, O, true, false, false>(
+            tok, def, rep, list, base, window, bits_out,
+        ),
+        (false, true, true) => offset_window_some::<C, O, false, true, true>(
+            tok, def, rep, list, base, window, bits_out,
+        ),
+        (false, false, true) => offset_window_some::<C, O, false, false, true>(
+            tok, def, rep, list, base, window, bits_out,
+        ),
+        (false, _, false) => offset_window_some::<C, O, false, false, false>(
+            tok, def, rep, list, base, window, bits_out,
+        ),
     }
+}
+
+#[inline(always)]
+fn offset_window_none<C: CpuToken, O: Offset, const LIST_REP_ONE: bool>(
+    tok: C,
+    rep: &[u8],
+    list_rep: u8,
+    base: usize,
+    window: &mut [std::mem::MaybeUninit<O>],
+) -> usize {
+    let mut elems = base;
+    let mut k = 0;
+    let (chunks, rest) = rep.as_chunks::<64>();
+    for r in chunks {
+        let start = if LIST_REP_ONE {
+            mask_eq(tok, r, 0)
+        } else {
+            !mask_ge(tok, r, list_rep)
+        };
+        let elem = mask_le(tok, r, list_rep);
+        if start != 0 {
+            let n = start.count_ones() as usize;
+            write_offset_slots(window, k, n, start, elem, elems);
+            k += n;
+        }
+        elems += elem.count_ones() as usize;
+    }
+    if !rest.is_empty() {
+        let (r, bits) = mask::pad(rest);
+        let start = if LIST_REP_ONE {
+            mask_eq(tok, &r, 0)
+        } else {
+            !mask_ge(tok, &r, list_rep)
+        } & bits;
+        let elem = mask_le(tok, &r, list_rep) & bits;
+        if start != 0 {
+            let n = start.count_ones() as usize;
+            write_offset_slots(window, k, n, start, elem, elems);
+            k += n;
+        }
+        elems += elem.count_ones() as usize;
+    }
+    if let Some(slot) = window.get_mut(k) {
+        slot.write(O::usize_as(elems));
+    }
+    k
+}
+
+#[inline(always)]
+fn offset_window_some<
+    C: CpuToken,
+    O: Offset,
+    const HAS_VALID: bool,
+    const SLOT_DEF_ZERO: bool,
+    const LIST_REP_ONE: bool,
+>(
+    tok: C,
+    def: &[u8],
+    rep: &[u8],
+    list: ListLevels,
+    base: usize,
+    window: &mut [std::mem::MaybeUninit<O>],
+    mut bits_out: Option<&mut FastBitSink<'_>>,
+) -> usize {
+    let present_def = list.elem_def.saturating_sub(1);
+    let mut elems = base;
+    let mut k = 0;
+    let (chunks, rest) = def.as_chunks::<64>();
+    let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
+    for (d, r) in chunks.iter().zip(rep_chunks) {
+        let start_rep = if LIST_REP_ONE {
+            mask_eq(tok, r, 0)
+        } else {
+            !mask_ge(tok, r, list.rep)
+        };
+        let start = if SLOT_DEF_ZERO {
+            start_rep
+        } else {
+            mask_ge(tok, d, list.slot_def) & start_rep
+        };
+        let elem = mask_ge(tok, d, list.elem_def) & mask_le(tok, r, list.rep);
+        if start != 0 {
+            let n = start.count_ones() as usize;
+            write_offset_slots(window, k, n, start, elem, elems);
+            k += n;
+            if HAS_VALID && let Some(sink) = bits_out.as_deref_mut() {
+                let present = mask_ge(tok, d, present_def);
+                let valid = compress_slot_mask(tok, present, start, n);
+                sink.push(valid, n);
+            }
+        }
+        elems += elem.count_ones() as usize;
+    }
+    if !rest.is_empty() {
+        let (d, bits) = mask::pad(rest);
+        let (r, _) = mask::pad(rep_rest);
+        let start_rep = if LIST_REP_ONE {
+            mask_eq(tok, &r, 0)
+        } else {
+            !mask_ge(tok, &r, list.rep)
+        };
+        let start = if SLOT_DEF_ZERO {
+            start_rep
+        } else {
+            mask_ge(tok, &d, list.slot_def) & start_rep
+        } & bits;
+        let elem = mask_ge(tok, &d, list.elem_def) & mask_le(tok, &r, list.rep) & bits;
+        if start != 0 {
+            let n = start.count_ones() as usize;
+            write_offset_slots(window, k, n, start, elem, elems);
+            k += n;
+            if HAS_VALID && let Some(sink) = bits_out {
+                let present = mask_ge(tok, &d, present_def);
+                let valid = compress_slot_mask(tok, present, start, n);
+                sink.push(valid, n);
+            }
+        }
+        elems += elem.count_ones() as usize;
+    }
+    if let Some(slot) = window.get_mut(k) {
+        slot.write(O::usize_as(elems));
+    }
+    k
+}
+
+/// Row ends recorded inside a contiguous block of up to 64 scanned levels.
+#[derive(Debug, Clone, Copy)]
+pub struct RowEndBlock {
+    /// Stream offset of the first level represented by `starts`.
+    pub at: u64,
+    /// Bit `j` is set when a row ends immediately before level `at + j`.
+    pub starts: u64,
+    /// Running hard estimated bits immediately before `at`.
+    pub bits: u64,
+    /// Running soft estimated bits immediately before `at`.
+    pub soft: u64,
+    /// Number of row ends preceding this block.
+    pub first: usize,
+}
+
+impl RowEndBlock {
+    /// Returns the number of row ends recorded in this block.
+    #[inline(always)]
+    #[must_use]
+    pub const fn ends(&self) -> usize {
+        self.starts.count_ones() as usize
+    }
+}
+
+/// Linearly separable per-level cost tables for [`scan_separable_costs`].
+#[derive(Debug, Clone, Copy)]
+pub struct SeparableCostSpec<'a> {
+    /// Base bits charged per level.
+    pub base: u64,
+    /// Per-definition-level cost lookup indexed by definition level.
+    pub by_def: &'a [u64; 256],
+    /// Per-repetition-level credit lookup indexed by repetition level.
+    pub by_rep: &'a [u64; 256],
+    /// Cost at definition level 0 (`by_def[0]`).
+    pub def_base: u64,
+    /// Non-zero `(d, by_def[d] - by_def[d - 1])` steps strictly below `max_def`.
+    pub def_steps: &'a [(u8, i64)],
+    /// Step delta at `max_def` (`0` when `max_def == 0` or unchanged).
+    pub def_max_delta: i64,
+    /// Credit at repetition level 0 (`by_rep[0]`).
+    pub rep_base: u64,
+    /// Non-zero `(r, by_rep[r] - by_rep[r - 1])` steps for `1..=max_rep`.
+    pub rep_steps: &'a [(u8, i64)],
+    /// Estimated value bits charged when a level equals `max_def`.
+    pub value: u64,
+    /// Estimated bits charged for each completed row end.
+    pub row_end_bits: u64,
+    /// Maximum valid definition level present in `def`.
+    pub max_def: u8,
+    /// Maximum valid repetition level present in `rep`.
+    pub max_rep: u8,
+}
+
+/// Mutable scan state updated by [`scan_separable_costs`].
+#[derive(Debug, Clone, Copy)]
+pub struct SeparableScanState {
+    /// Stream offset of index `0` of the input `rep` and `def` slices.
+    pub base_at: u64,
+    /// Running hard estimated bits.
+    pub bits: u64,
+    /// Running soft estimated bits.
+    pub soft: u64,
+    /// Whether a row is currently open before the next unscanned level.
+    pub open: bool,
+    /// Total number of rows begun so far in the row group.
+    pub rows_begun: u64,
+    /// Running count of row ends recorded in the output block vector.
+    pub ends_len: usize,
+}
+
+/// Stopping bounds evaluated by [`scan_separable_costs`].
+#[derive(Debug, Clone, Copy)]
+pub struct SeparableScanLimits {
+    /// Target total `ends_len` at which scanning stops with [`SeparableScanStop::Rows`].
+    pub target_ends: usize,
+    /// Maximum hard estimated bits allowed before requesting scalar fallback.
+    pub stop_hard: u64,
+    /// Maximum soft estimated bits allowed before requesting scalar fallback.
+    pub stop_soft: u64,
+    /// Maximum rows allowed in the row group.
+    pub num_rows: u64,
+}
+
+/// Reason [`scan_separable_costs`] stopped at the returned level offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeparableScanStop {
+    /// Reached `target_ends` completed rows exactly at the returned offset.
+    Rows,
+    /// Consumed every level of the input slices within all active limits.
+    More,
+    /// The chunk starting at the returned offset reaches a cost ceiling or
+    /// `num_rows` limit and should be finished with the scalar level scanner.
+    Fallback,
+}
+
+#[inline(always)]
+fn nth_set_bit<C: CpuToken>(tok: C, mut mask: u64, rank: usize) -> usize {
+    debug_assert!(rank < mask.count_ones() as usize);
+    if C::HAS_FAST_BMI2 {
+        return tok.pdep_u64(1u64 << rank, mask).trailing_zeros() as usize;
+    }
+    for _ in 0..rank {
+        mask &= mask - 1;
+    }
+    mask.trailing_zeros() as usize
+}
+
+#[inline(always)]
+fn separable_sum<C: CpuToken, const FULL: bool>(
+    tok: C,
+    rep: &[u8; 64],
+    def: &[u8; 64],
+    c0: u64,
+    (valid_mask, len): (u64, u64),
+    spec: &SeparableCostSpec<'_>,
+) -> (u64, u64) {
+    let max_mask = mask_eq(tok, def, spec.max_def);
+    let c_max_def = if FULL {
+        max_mask
+    } else {
+        max_mask & valid_mask
+    }
+    .count_ones() as u64;
+
+    let sum_def = if spec.def_steps.is_empty() {
+        ((len as i64) * (spec.def_base as i64) + spec.def_max_delta * (c_max_def as i64)) as u64
+    } else if c_max_def == len {
+        len * spec.by_def[usize::from(spec.max_def)]
+    } else if spec.def_steps.len() > 1 && {
+        let first_mask = mask_eq(tok, def, def[0]);
+        if FULL {
+            first_mask == u64::MAX
+        } else {
+            (first_mask & valid_mask) == valid_mask
+        }
+    } {
+        len * spec.by_def[usize::from(def[0])]
+    } else {
+        let mut acc =
+            (len as i64) * (spec.def_base as i64) + spec.def_max_delta * (c_max_def as i64);
+        for &(threshold, delta) in spec.def_steps {
+            let m = mask_ge(tok, def, threshold);
+            let c = if FULL { m } else { m & valid_mask }.count_ones() as i64;
+            acc += delta * c;
+        }
+        acc as u64
+    };
+
+    let sum_rep = match spec.max_rep {
+        0 => len * spec.by_rep[0],
+        1 => c0 * spec.by_rep[0] + (len - c0) * spec.by_rep[1],
+        2 => {
+            if c0 == len {
+                len * spec.by_rep[0]
+            } else {
+                let m2 = mask_eq(tok, rep, 2);
+                let c2 = if FULL { m2 } else { m2 & valid_mask }.count_ones() as u64;
+                let c1 = len - c0 - c2;
+                c0 * spec.by_rep[0] + c1 * spec.by_rep[1] + c2 * spec.by_rep[2]
+            }
+        }
+        _ => {
+            if c0 == len {
+                len * spec.by_rep[0]
+            } else {
+                let mut acc = (len as i64) * (spec.rep_base as i64);
+                for &(threshold, delta) in spec.rep_steps {
+                    let m = mask_ge(tok, rep, threshold);
+                    let c = if FULL { m } else { m & valid_mask }.count_ones() as i64;
+                    acc += delta * c;
+                }
+                acc as u64
+            }
+        }
+    };
+
+    (len * spec.base + sum_def - sum_rep, c_max_def)
+}
+
+#[inline(always)]
+fn scan_separable_chunk<C: CpuToken, const FULL: bool>(
+    tok: C,
+    (r, d): (&[u8; 64], &[u8; 64]),
+    (i, chunk_len, valid_mask): (usize, usize, u64),
+    spec: &SeparableCostSpec<'_>,
+    limits: SeparableScanLimits,
+    state: &mut SeparableScanState,
+    blocks: &mut Vec<RowEndBlock>,
+) -> Option<(usize, SeparableScanStop)> {
+    let raw_starts = mask_eq(tok, r, 0);
+    let row_starts_all = if FULL {
+        raw_starts
+    } else {
+        raw_starts & valid_mask
+    };
+    let dropped_first = u64::from(!state.open) & row_starts_all;
+    let row_ends = row_starts_all ^ dropped_first;
+    let ends_in_chunk = row_ends.count_ones() as usize;
+    let need = limits.target_ends - state.ends_len;
+
+    if ends_in_chunk < need {
+        let starts = ends_in_chunk as u64 + dropped_first;
+        if starts > limits.num_rows.saturating_sub(state.rows_begun) {
+            return Some((i, SeparableScanStop::Fallback));
+        }
+        let (sum, c_max_def) =
+            separable_sum::<C, FULL>(tok, r, d, starts, (valid_mask, chunk_len as u64), spec);
+        let own = sum + (ends_in_chunk as u64) * spec.row_end_bits;
+        let next_bits = state.bits + own;
+        let next_soft = state.soft + own + spec.value * c_max_def;
+        if next_bits > limits.stop_hard || next_soft > limits.stop_soft {
+            return Some((i, SeparableScanStop::Fallback));
+        }
+        if row_ends != 0 {
+            blocks.push(RowEndBlock {
+                at: state.base_at + i as u64,
+                starts: row_ends,
+                bits: state.bits,
+                soft: state.soft,
+                first: state.ends_len,
+            });
+            state.ends_len += ends_in_chunk;
+        }
+        state.bits = next_bits;
+        state.soft = next_soft;
+        state.open = true;
+        state.rows_begun += starts;
+        return None;
+    }
+
+    let pos = nth_set_bit(tok, row_ends, need - 1);
+    let prefix_mask = low_bits(pos);
+    let starts_before = (row_starts_all & prefix_mask).count_ones() as u64;
+    if starts_before >= limits.num_rows.saturating_sub(state.rows_begun) {
+        return Some((i, SeparableScanStop::Fallback));
+    }
+    let (sum, c_max_def) = if pos == 0 {
+        (0, 0)
+    } else {
+        separable_sum::<C, false>(tok, r, d, starts_before, (prefix_mask, pos as u64), spec)
+    };
+    let own = sum + (need as u64) * spec.row_end_bits;
+    let next_bits = state.bits + own;
+    let next_soft = state.soft + own + spec.value * c_max_def;
+    if next_bits > limits.stop_hard || next_soft > limits.stop_soft {
+        return Some((i, SeparableScanStop::Fallback));
+    }
+    let ends_mask = row_ends & (prefix_mask | (1u64 << pos));
+    blocks.push(RowEndBlock {
+        at: state.base_at + i as u64,
+        starts: ends_mask,
+        bits: state.bits,
+        soft: state.soft,
+        first: state.ends_len,
+    });
+    state.ends_len += need;
+    state.bits = next_bits;
+    state.soft = next_soft;
+    state.open = false;
+    state.rows_begun += starts_before;
+    Some((i + pos, SeparableScanStop::Rows))
+}
+
+#[inline(always)]
+fn scan_separable_costs_impl<C: CpuToken>(
+    tok: C,
+    rep: &[u8],
+    def: &[u8],
+    spec: &SeparableCostSpec<'_>,
+    limits: SeparableScanLimits,
+    state: &mut SeparableScanState,
+    blocks: &mut Vec<RowEndBlock>,
+) -> (usize, SeparableScanStop) {
+    let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
+    let (def_chunks, def_rest) = def.as_chunks::<64>();
+    let mut i = 0;
+    for (r, d) in rep_chunks.iter().zip(def_chunks) {
+        if let Some(done) = scan_separable_chunk::<C, true>(
+            tok,
+            (r, d),
+            (i, 64, u64::MAX),
+            spec,
+            limits,
+            state,
+            blocks,
+        ) {
+            return done;
+        }
+        i += 64;
+    }
+    if !rep_rest.is_empty() {
+        let (r, valid_mask) = mask::pad(rep_rest);
+        let (d, _) = mask::pad(def_rest);
+        if let Some(done) = scan_separable_chunk::<C, false>(
+            tok,
+            (&r, &d),
+            (i, rep_rest.len(), valid_mask),
+            spec,
+            limits,
+            state,
+            blocks,
+        ) {
+            return done;
+        }
+    }
+    (rep.len(), SeparableScanStop::More)
+}
+
+/// Scans linearly separable repetition and definition level costs 64 levels at
+/// a time using runtime-dispatched SIMD comparisons, appending completed row
+/// ends to `blocks` until `limits.target_ends` is met, the input ends, or a
+/// ceiling triggers [`SeparableScanStop::Fallback`].
+///
+/// Callers must ensure every byte of `def` is at most `spec.max_def`, every
+/// byte of `rep` is at most `spec.max_rep`, `by_def[d] >= by_rep[r]` for all
+/// paired entries, and running bit totals cannot overflow `u64` across `rep`.
+pub fn scan_separable_costs(
+    rep: &[u8],
+    def: &[u8],
+    spec: &SeparableCostSpec<'_>,
+    limits: SeparableScanLimits,
+    state: &mut SeparableScanState,
+    blocks: &mut Vec<RowEndBlock>,
+) -> (usize, SeparableScanStop) {
+    let total = rep.len().min(def.len());
+    if total == 0 {
+        return (0, SeparableScanStop::More);
+    }
+    let need = match limits.target_ends.checked_sub(state.ends_len) {
+        Some(n) if n > 0 => n,
+        _ => return (0, SeparableScanStop::Fallback),
+    };
+    let (rep, def) = (&rep[..total], &def[..total]);
+    blocks.reserve(total.div_ceil(64).min(need));
+
+    struct Runner<'a, 'b> {
+        rep: &'a [u8],
+        def: &'a [u8],
+        spec: &'a SeparableCostSpec<'b>,
+        limits: SeparableScanLimits,
+        state: &'a mut SeparableScanState,
+        blocks: &'a mut Vec<RowEndBlock>,
+    }
+    impl KernelRunner for Runner<'_, '_> {
+        type Output = (usize, SeparableScanStop);
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, tok: C) -> (usize, SeparableScanStop) {
+            scan_separable_costs_impl(
+                tok,
+                self.rep,
+                self.def,
+                self.spec,
+                self.limits,
+                self.state,
+                self.blocks,
+            )
+        }
+    }
+    crate::dispatch_tiers!(
+        Runner {
+            rep,
+            def,
+            spec,
+            limits,
+            state,
+            blocks,
+        };
+        Avx2FastBmi2,
+        Avx2Popcnt,
+        Popcnt,
+        Baseline
+    )
 }
 
 #[cfg(test)]
@@ -2321,39 +2864,39 @@ mod tests {
         }
     }
 
+    fn ref_list_offsets(
+        def: Option<&[u8]>,
+        rep: &[u8],
+        list: ListLevels,
+        base: i32,
+    ) -> (Vec<i32>, Vec<bool>) {
+        let mut offs = vec![base];
+        let mut valid = Vec::new();
+        let mut elems = base;
+        let mut started = false;
+        let present_def = list.elem_def.saturating_sub(1);
+        for i in 0..rep.len() {
+            let d = def.map_or(u8::MAX, |s| s[i]);
+            let r = rep[i];
+            if d >= list.slot_def && r < list.rep {
+                if started {
+                    offs.push(elems);
+                }
+                started = true;
+                valid.push(d >= present_def);
+            }
+            if d >= list.elem_def && r <= list.rep {
+                elems += 1;
+            }
+        }
+        if started {
+            offs.push(elems);
+        }
+        (offs, valid)
+    }
+
     #[test]
     fn list_offsets_one_pass_and_chunk_fast_paths_match_reference() {
-        fn ref_list_offsets(
-            def: Option<&[u8]>,
-            rep: &[u8],
-            list: ListLevels,
-            base: i32,
-        ) -> (Vec<i32>, Vec<bool>) {
-            let mut offs = vec![base];
-            let mut valid = Vec::new();
-            let mut elems = base;
-            let mut started = false;
-            let present_def = list.elem_def.saturating_sub(1);
-            for i in 0..rep.len() {
-                let d = def.map_or(u8::MAX, |s| s[i]);
-                let r = rep[i];
-                if d >= list.slot_def && r < list.rep {
-                    if started {
-                        offs.push(elems);
-                    }
-                    started = true;
-                    valid.push(d >= present_def);
-                }
-                if d >= list.elem_def && r <= list.rep {
-                    elems += 1;
-                }
-            }
-            if started {
-                offs.push(elems);
-            }
-            (offs, valid)
-        }
-
         let list = ListLevels {
             slot_def: 1,
             elem_def: 3,
@@ -2478,5 +3021,95 @@ mod tests {
         assert_eq!(slots, want.len());
         assert_eq!(set, want.iter().filter(|&&b| b).count());
         assert_eq!(bits(&got), want);
+    }
+
+    #[test]
+    fn fast_bit_sink_and_specialized_arms_match_reference() {
+        let mut rng = StdRng::seed_from_u64(0x5107_B175);
+        for prefix_len in [0usize, 1, 7, 8, 13, 63, 64, 65] {
+            let prefix: Vec<bool> = (0..prefix_len).map(|i| (i * 5 + 1) % 3 == 0).collect();
+            for len in [0usize, 1, 63, 64, 65, 193] {
+                let def: Vec<u8> = (0..len).map(|_| rng.random_range(0..=4u8)).collect();
+                let rep: Vec<u8> = (0..len).map(|_| rng.random_range(0..=2u8)).collect();
+                for slot_def in [0u8, 1, 2] {
+                    for slot_rep in [0u8, 1, 2] {
+                        for level in [0u8, slot_def, slot_def + 1, 4] {
+                            let levels = SlotLevels {
+                                len,
+                                def: Some(&def),
+                                rep: Some(&rep),
+                                slot_def,
+                                slot_rep,
+                            };
+                            let mut got = BitBuilder::new(0);
+                            got.append_slice(&prefix);
+                            let (slots, set) = slot_bits(&levels, level, &mut got).unwrap();
+                            let tail: Vec<bool> = def
+                                .iter()
+                                .zip(&rep)
+                                .filter(|&(&d, &r)| d >= slot_def && r <= slot_rep)
+                                .map(|(&d, _)| d >= level)
+                                .collect();
+                            let mut want = prefix.clone();
+                            want.extend_from_slice(&tail);
+                            assert_eq!(slots, tail.len());
+                            assert_eq!(set, tail.iter().filter(|&&b| b).count());
+                            assert_eq!(bits(&got), want);
+                        }
+                    }
+                }
+                for list_rep in [0u8, 1, 2] {
+                    for slot_def in [0u8, 1] {
+                        let list = ListLevels {
+                            slot_def,
+                            elem_def: slot_def + 2,
+                            rep: list_rep,
+                        };
+                        let (want_offs, want_tail) = ref_list_offsets(Some(&def), &rep, list, 3);
+                        let mut got_offs32 = vec![3i32];
+                        let mut got_val32 = BitBuilder::new(0);
+                        got_val32.append_slice(&prefix);
+                        let c32 = list_offsets(
+                            Some(&def),
+                            &rep,
+                            list,
+                            Some(&mut got_val32),
+                            &mut got_offs32,
+                        )
+                        .unwrap();
+                        let mut want_val = prefix.clone();
+                        want_val.extend_from_slice(&want_tail);
+                        assert_eq!(c32, want_tail.len());
+                        assert_eq!(got_offs32, want_offs);
+                        assert_eq!(bits(&got_val32), want_val);
+
+                        let mut got_offs64 = vec![3i64];
+                        let c64 =
+                            list_offsets(Some(&def), &rep, list, None, &mut got_offs64).unwrap();
+                        assert_eq!(c64, want_tail.len());
+                        assert_eq!(
+                            got_offs64,
+                            want_offs.iter().map(|&o| i64::from(o)).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+        }
+        // Sparse `elem == start` fast path (non-full `start` mask where every slot has 1 element).
+        let def: Vec<u8> = (0..130).map(|i| if i % 3 == 0 { 3 } else { 0 }).collect();
+        let rep = vec![0u8; 130];
+        let list = ListLevels {
+            slot_def: 1,
+            elem_def: 3,
+            rep: 1,
+        };
+        let (want_offs, want_val) = ref_list_offsets(Some(&def), &rep, list, 0);
+        let mut got_offs = vec![0i32];
+        let mut got_val = BitBuilder::new(0);
+        let count =
+            list_offsets(Some(&def), &rep, list, Some(&mut got_val), &mut got_offs).unwrap();
+        assert_eq!(count, want_val.len());
+        assert_eq!(got_offs, want_offs);
+        assert_eq!(bits(&got_val), want_val);
     }
 }

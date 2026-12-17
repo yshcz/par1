@@ -38,7 +38,10 @@ use par1_format::schema::ColumnDescriptor;
 use par1_ir::IrColumn;
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::schema::IrType;
-use par1_kernel::levels::nested::check_nesting_bounded;
+use par1_kernel::levels::nested::{
+    SeparableScanLimits, SeparableScanState, SeparableScanStop, check_nesting_bounded,
+    scan_separable_costs,
+};
 use par1_kernel::levels::{count_eq, mask};
 
 use crate::leaf::header::PageHeaderStream;
@@ -440,26 +443,64 @@ impl RepeatedCursor {
             tables: tables.as_ref(),
             value: *value_bits,
         };
-        let (rep_chunks, _) = rep.as_chunks::<SCAN_CHUNK>();
-        let (def_chunks, _) = def.as_chunks::<SCAN_CHUNK>();
-        for (r, d) in rep_chunks.iter().zip(def_chunks) {
-            let row_starts_all = mask::eq(r, 0);
-            let starts = row_starts_all.count_ones() as usize;
-            let ready = a.ends.len() - a.ends_head;
-            if *rows_begun + starts as u64 > num_rows || ready + starts >= want {
-                break;
+        if let Some(spec) = costs.separable_spec() {
+            let mut state = SeparableScanState {
+                base_at: a.offset + start as u64,
+                bits,
+                soft,
+                open: a.open,
+                rows_begun: *rows_begun,
+                ends_len: a.ends.len(),
+            };
+            let limits = SeparableScanLimits {
+                target_ends: a.ends_head.saturating_add(want),
+                stop_hard,
+                stop_soft,
+                num_rows,
+            };
+            let (blocks, ends_len) = a.ends.parts_mut();
+            let (done, stop) = scan_separable_costs(rep, def, &spec, limits, &mut state, blocks);
+            *ends_len = state.ends_len;
+            a.open = state.open;
+            *rows_begun = state.rows_begun;
+            (bits, soft) = (state.bits, state.soft);
+            i = start + done;
+            let finished = match stop {
+                SeparableScanStop::Rows => Some(Scanned::Rows),
+                SeparableScanStop::More => Some(Scanned::More),
+                SeparableScanStop::Fallback => None,
+            };
+            if let Some(result) = finished {
+                a.scanned = i;
+                (a.bits, a.soft) = (bits, soft);
+                if soft >= MAX_BITS {
+                    return Err(estimate_overflow());
+                }
+                return Ok(result);
             }
-            let at = a.offset + i as u64;
-            let len = a.ends.len();
-            let (b, s) = costs.chunk(r, d, row_starts_all, (bits, soft), a.open, at, &mut a.ends);
-            if b > stop_hard || s > stop_soft {
-                a.ends.truncate(len);
-                break;
+        } else {
+            let (rep_chunks, _) = rep.as_chunks::<SCAN_CHUNK>();
+            let (def_chunks, _) = def.as_chunks::<SCAN_CHUNK>();
+            for (r, d) in rep_chunks.iter().zip(def_chunks) {
+                let row_starts_all = mask::eq(r, 0);
+                let starts = row_starts_all.count_ones() as usize;
+                let ready = a.ends.len() - a.ends_head;
+                if *rows_begun + starts as u64 > num_rows || ready + starts >= want {
+                    break;
+                }
+                let at = a.offset + i as u64;
+                let len = a.ends.len();
+                let (b, s) =
+                    costs.chunk(r, d, row_starts_all, (bits, soft), a.open, at, &mut a.ends);
+                if b > stop_hard || s > stop_soft {
+                    a.ends.truncate(len);
+                    break;
+                }
+                (bits, soft) = (b, s);
+                a.open = true;
+                *rows_begun += starts as u64;
+                i += SCAN_CHUNK;
             }
-            (bits, soft) = (b, s);
-            a.open = true;
-            *rows_begun += starts as u64;
-            i += SCAN_CHUNK;
         }
         let rep = a.rep.get(i..end).unwrap_or_default();
         let def = a.def.get(i..end).unwrap_or_default();
@@ -1069,6 +1110,55 @@ impl RepeatedLeaf {
                         self.rep.rows_begun += SCAN_CHUNK as u64;
                         scan_pos = base + SCAN_CHUNK;
                         continue;
+                    }
+                    if zero_bits != 0 {
+                        let starts = zero_bits.count_ones() as usize;
+                        if row + starts < n
+                            && self.rep.rows_begun + (starts as u64) <= self.num_rows
+                        {
+                            let last_z = base + (63 - zero_bits.leading_zeros() as usize);
+                            if last_z - walk.start <= SCAN_BLOCK {
+                                let (raw_w, _) = mask.word_at(row);
+                                let valid_w = if starts == 64 {
+                                    u64::MAX
+                                } else {
+                                    (1u64 << starts) - 1
+                                };
+                                let chunk_sel = raw_w & valid_w;
+                                if chunk_sel == 0 {
+                                    walk.rows += starts;
+                                    cur = last_z;
+                                    row += starts;
+                                    self.rep.rows_begun += starts as u64;
+                                    scan_pos = base + chunk_len;
+                                    continue;
+                                }
+                                if chunk_sel == valid_w && last_z - cur <= safe_levels {
+                                    let span_len = last_z - cur;
+                                    let mut off = cur - walk.start;
+                                    let mut left_bits = span_len;
+                                    while left_bits > 0 {
+                                        let take = left_bits.min(64);
+                                        let w = if take == 64 {
+                                            u64::MAX
+                                        } else {
+                                            (1u64 << take) - 1
+                                        };
+                                        or_bits_at(&mut walk.bits, off, w, take);
+                                        off += take;
+                                        left_bits -= take;
+                                    }
+                                    walk.rows += starts;
+                                    walk.sel_rows += starts;
+                                    walk.sel_levels += span_len;
+                                    cur = last_z;
+                                    row += starts;
+                                    self.rep.rows_begun += starts as u64;
+                                    scan_pos = base + chunk_len;
+                                    continue;
+                                }
+                            }
+                        }
                     }
                     while zero_bits != 0 {
                         let tz = zero_bits.trailing_zeros() as usize;

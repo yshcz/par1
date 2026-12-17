@@ -119,6 +119,12 @@ pub trait BitOpsRunner {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,bmi2")]
+unsafe fn run_avx2_popcnt_bmi2<R: BitOpsRunner>(runner: R, ops: Bmi2BitOps) -> R::Output {
+    runner.run(ops)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
 unsafe fn run_bmi2<R: BitOpsRunner>(runner: R, ops: Bmi2BitOps) -> R::Output {
     runner.run(ops)
@@ -127,11 +133,16 @@ unsafe fn run_bmi2<R: BitOpsRunner>(runner: R, ops: Bmi2BitOps) -> R::Output {
 /// Dispatches `runner` to `Bmi2BitOps` on `x86_64` CPUs reporting fast BMI2
 /// support (checked once via `crate::cpu::has_fast_bmi2`, which validates
 /// `is_x86_feature_detected!("bmi2")` and excludes microcoded implementations),
-/// and to [`PortableBitOps`] everywhere else.
+/// also enabling `avx2` and `popcnt` in the trampoline when available, and to
+/// [`PortableBitOps`] everywhere else.
 #[inline]
 pub fn dispatch_bitops<R: BitOpsRunner>(runner: R) -> R::Output {
     #[cfg(target_arch = "x86_64")]
     if let Some(ops) = Bmi2BitOps::new() {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: `avx2`, `popcnt`, and fast `bmi2` were all verified above.
+            return unsafe { run_avx2_popcnt_bmi2(runner, ops) };
+        }
         // SAFETY: `Bmi2BitOps::new` verified `has_fast_bmi2()`, which checks
         // `is_x86_feature_detected!("bmi2")`.
         return unsafe { run_bmi2(runner, ops) };

@@ -264,6 +264,93 @@ impl<'a> Lengths<'a> {
     }
 }
 
+/// Streaming cursor reading bits consecutively from packed 64-bit mask words.
+struct MaskWordCursor<'a> {
+    words: &'a [u64],
+    next_abs: usize,
+    word: u64,
+    rem: usize,
+}
+
+impl<'a> MaskWordCursor<'a> {
+    #[inline(always)]
+    fn new(words: &'a [u64], bit_offset: usize, n: usize) -> Self {
+        assert!(
+            n == 0
+                || bit_offset
+                    .checked_add(n)
+                    .is_some_and(|end| end.div_ceil(64) <= words.len()),
+            "selection mask shorter than {bit_offset} + {n} bits"
+        );
+        Self {
+            words,
+            next_abs: bit_offset,
+            word: 0,
+            rem: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn next_bit(&mut self) -> bool {
+        if self.rem == 0 {
+            let wi = self.next_abs / 64;
+            let bi = self.next_abs % 64;
+            self.word = self.words[wi] >> bi;
+            self.rem = 64 - bi;
+            self.next_abs += self.rem;
+        }
+        let bit = (self.word & 1) != 0;
+        self.word >>= 1;
+        self.rem -= 1;
+        bit
+    }
+}
+
+/// Appends `src` to `dst` using exact-span overlapping loads/stores up to 32
+/// bytes to avoid per-suffix library calls during delta reconstruction.
+#[inline(always)]
+fn append_bytes_inline(dst: &mut Vec<u8>, src: &[u8]) -> Result<()> {
+    let slen = src.len();
+    if slen == 0 {
+        return Ok(());
+    }
+    let dlen = dst.len();
+    if dst.capacity() - dlen < slen {
+        reserve(dst, slen)?;
+    }
+    let sp = src.as_ptr();
+    // SAFETY: capacity for at least `dlen + slen` bytes was ensured above, `src`
+    // and `dst` cannot overlap by Rust aliasing rules, and each overlapping read
+    // pair stays strictly within `0..slen`.
+    unsafe {
+        let dp = dst.as_mut_ptr().add(dlen);
+        if slen <= 3 {
+            *dp = *sp;
+            *dp.add(slen >> 1) = *sp.add(slen >> 1);
+            *dp.add(slen - 1) = *sp.add(slen - 1);
+        } else if slen <= 8 {
+            let a = sp.cast::<u32>().read_unaligned();
+            let b = sp.add(slen - 4).cast::<u32>().read_unaligned();
+            dp.cast::<u32>().write_unaligned(a);
+            dp.add(slen - 4).cast::<u32>().write_unaligned(b);
+        } else if slen <= 16 {
+            let a = sp.cast::<u64>().read_unaligned();
+            let b = sp.add(slen - 8).cast::<u64>().read_unaligned();
+            dp.cast::<u64>().write_unaligned(a);
+            dp.add(slen - 8).cast::<u64>().write_unaligned(b);
+        } else if slen <= 32 {
+            let a = sp.cast::<u128>().read_unaligned();
+            let b = sp.add(slen - 16).cast::<u128>().read_unaligned();
+            dp.cast::<u128>().write_unaligned(a);
+            dp.add(slen - 16).cast::<u128>().write_unaligned(b);
+        } else {
+            std::ptr::copy_nonoverlapping(sp, dp, slen);
+        }
+        dst.set_len(dlen + slen);
+    }
+    Ok(())
+}
+
 /// Takes the next entries of the `K` length streams `streams`, which have
 /// the same count and advance together, `n` of them or fewer: calls `f` with
 /// the lengths of each entry until it returns `false`, and gives the entries
@@ -620,6 +707,29 @@ impl<'a> DeltaLengthDecoder<'a> {
         self.each_dyn(n, &mut f)
     }
 
+    /// Calls `f` with the section offset and bytes of each selected entry among
+    /// the next `n` values (whose bit starting at `bit_offset` in `mask_words`
+    /// is set) until `f` returns `Ok(false)`. Returns the total entries
+    /// consumed, leaving the stopping entry unread.
+    #[inline]
+    pub fn each_selected(
+        &mut self,
+        mask_words: &[u64],
+        bit_offset: usize,
+        n: usize,
+        mut f: impl FnMut(usize, &[u8]) -> Result<bool>,
+    ) -> Result<usize> {
+        let mut cursor = MaskWordCursor::new(mask_words, bit_offset, n);
+        let start = self.start;
+        let (taken, _) = self.walk(n, usize::MAX, |at, v| {
+            if !cursor.next_bit() {
+                return Ok(true);
+            }
+            f(start + at, v)
+        })?;
+        Ok(taken)
+    }
+
     #[inline(never)]
     fn each_dyn(
         &mut self,
@@ -744,8 +854,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
             n,
             |p, s| {
                 prev.truncate(p);
-                reserve(prev, s.len())?;
-                prev.extend_from_slice(s);
+                append_bytes_inline(prev, s)?;
                 f(prev)?;
                 Ok(true)
             },
@@ -1033,6 +1142,46 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     #[inline]
     pub fn each(&mut self, n: usize, mut f: impl FnMut(&[u8]) -> Result<bool>) -> Result<usize> {
         self.each_dyn(n, &mut f)
+    }
+
+    /// Calls `f` only for selected entries among the next `n` values (whose bit
+    /// starting at `bit_offset` in `mask_words` is set), updating the running
+    /// prefix buffer in place without copying prefixes or invoking `f` on
+    /// unselected entries. Stops before the first selected entry for which `f`
+    /// returns `Ok(false)`, leaving that entry ready for the next call, and
+    /// returns the total entries consumed.
+    #[inline]
+    pub fn each_selected(
+        &mut self,
+        mask_words: &[u64],
+        bit_offset: usize,
+        n: usize,
+        mut f: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<usize> {
+        let mut cursor = MaskWordCursor::new(mask_words, bit_offset, n);
+        let prev = &mut self.prev;
+        let mut value = Vec::new();
+        walk(
+            &mut self.prefixes,
+            &mut self.suffixes,
+            prev.len(),
+            n,
+            |p, s| {
+                if !cursor.next_bit() {
+                    prev.truncate(p);
+                    append_bytes_inline(prev, s)?;
+                    return Ok(true);
+                }
+                value.clear();
+                append_bytes_inline(&mut value, &prev[..p])?;
+                append_bytes_inline(&mut value, s)?;
+                if !f(&value)? {
+                    return Ok(false);
+                }
+                std::mem::swap(prev, &mut value);
+                Ok(true)
+            },
+        )
     }
 
     #[inline(never)]
@@ -2364,5 +2513,129 @@ mod tests {
         d.decode_offsets(3, true, usize::MAX, &mut offsets, &mut values)
             .unwrap();
         assert_eq!((offsets, values), (vec![0, 2, 5, 9], b"abcdefghi".to_vec()));
+    }
+
+    #[test]
+    fn each_selected_matches_each_with_stop_and_unaligned_offsets() {
+        let mut rng = StdRng::seed_from_u64(0xDE17_A5E1);
+        let base_pool = [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "abcd",
+            "서울특별시",
+            "서울특별시-강남구-테헤란로",
+            "shared-prefix-value-0123456789abcdefghijklmnopqrstuvwxyz",
+        ];
+        let mut values: Vec<Vec<u8>> = Vec::with_capacity(300);
+        for i in 0..300 {
+            let mut v = base_pool[i % base_pool.len()].as_bytes().to_vec();
+            let extra = rng.random_range(0..=40);
+            for _ in 0..extra {
+                v.push(rng.random_range(0x20..=0xF4));
+            }
+            values.push(v);
+        }
+        values.sort();
+        let len_page = page_of(Kind::Length, &values, DeltaLayout::default_for::<i32>());
+        let ba_page = page_of(Kind::Bytes, &values, DeltaLayout::default_for::<i32>());
+
+        for bit_offset in [0usize, 1, 7, 13, 63, 64, 65] {
+            for mode in 0..4 {
+                let total_bits = bit_offset + values.len();
+                let mut words = vec![0u64; total_bits.div_ceil(64)];
+                let mut mask = vec![false; values.len()];
+                for (i, slot) in mask.iter_mut().enumerate() {
+                    let keep = match mode {
+                        0 => false,
+                        1 => true,
+                        2 => i % 10 == 3,
+                        _ => rng.random_bool(0.15),
+                    };
+                    *slot = keep;
+                    if keep {
+                        let abs = bit_offset + i;
+                        words[abs / 64] |= 1u64 << (abs % 64);
+                    }
+                }
+                let stop_after = if mode == 3 { 5usize } else { usize::MAX };
+
+                let mut want_ba = Vec::new();
+                let mut got_ba = Vec::new();
+                let mut ref_ba = DeltaByteArrayDecoder::try_new(&ba_page).unwrap();
+                let mut sel_ba = DeltaByteArrayDecoder::try_new(&ba_page).unwrap();
+                let mut idx = 0;
+                let want_n = ref_ba
+                    .each(values.len(), |v| {
+                        let keep = mask[idx];
+                        idx += 1;
+                        if !keep {
+                            return Ok(true);
+                        }
+                        if want_ba.len() == stop_after {
+                            return Ok(false);
+                        }
+                        want_ba.push(v.to_vec());
+                        Ok(true)
+                    })
+                    .unwrap();
+                let got_n = sel_ba
+                    .each_selected(&words, bit_offset, values.len(), |v| {
+                        if got_ba.len() == stop_after {
+                            return Ok(false);
+                        }
+                        got_ba.push(v.to_vec());
+                        Ok(true)
+                    })
+                    .unwrap();
+                assert_eq!((got_n, &got_ba), (want_n, &want_ba));
+                let mut rem_want = Vec::new();
+                let mut rem_got = Vec::new();
+                ref_ba
+                    .each(values.len() - want_n, |v| {
+                        rem_want.push(v.to_vec());
+                        Ok(true)
+                    })
+                    .unwrap();
+                sel_ba
+                    .each(values.len() - got_n, |v| {
+                        rem_got.push(v.to_vec());
+                        Ok(true)
+                    })
+                    .unwrap();
+                assert_eq!(rem_got, rem_want);
+
+                let mut want_len = Vec::new();
+                let mut got_len = Vec::new();
+                let mut ref_len = DeltaLengthDecoder::try_new(&len_page).unwrap();
+                let mut sel_len = DeltaLengthDecoder::try_new(&len_page).unwrap();
+                let mut lidx = 0;
+                let wn = ref_len
+                    .each(values.len(), |at, v| {
+                        let keep = mask[lidx];
+                        lidx += 1;
+                        if !keep {
+                            return Ok(true);
+                        }
+                        if want_len.len() == stop_after {
+                            return Ok(false);
+                        }
+                        want_len.push((at, v.to_vec()));
+                        Ok(true)
+                    })
+                    .unwrap();
+                let gn = sel_len
+                    .each_selected(&words, bit_offset, values.len(), |at, v| {
+                        if got_len.len() == stop_after {
+                            return Ok(false);
+                        }
+                        got_len.push((at, v.to_vec()));
+                        Ok(true)
+                    })
+                    .unwrap();
+                assert_eq!((gn, got_len), (wn, want_len));
+            }
+        }
     }
 }

@@ -773,16 +773,12 @@ pub(super) fn select_delta_values(
         values.skip(bounds.start)?;
     }
     let active_len = bounds.len();
-    let mut idx = 0usize;
+    let (mask_words, mask_offset) = vals.raw_words();
+    let start_bit = mask_offset + bounds.start;
     let mut taken = 0usize;
     let mut stopped = false;
 
     let mut visit = |at_opt: Option<usize>, slice: &[u8]| -> Result<bool> {
-        let selected = vals.bit(bounds.start + idx);
-        idx += 1;
-        if !selected {
-            return Ok(true);
-        }
         match emit(at_opt, slice)? {
             DictEmit::Continue => {
                 taken += 1;
@@ -797,10 +793,12 @@ pub(super) fn select_delta_values(
 
     match values {
         ByteValues::Length(d) => {
-            d.each(active_len, |at, v| visit(Some(at), v))?;
+            d.each_selected(mask_words, start_bit, active_len, |at, v| {
+                visit(Some(at), v)
+            })?;
         }
         ByteValues::Bytes(d) => {
-            d.each(active_len, |v| visit(None, v))?;
+            d.each_selected(mask_words, start_bit, active_len, |v| visit(None, v))?;
         }
     }
 

@@ -284,6 +284,9 @@ impl<'a> LevelDecoder<'a> {
         let max = self.max_level;
         if let Inner::Hybrid(decoder) = &mut self.inner {
             let bw = decoder.bit_width();
+            if bw == 1 && max == 1 {
+                return count_max_bw1(decoder, max, n);
+            }
             if bw == 2 && (1..=3).contains(&max) {
                 return count_max_bw2(decoder, max, n);
             }
@@ -643,6 +646,86 @@ fn dispatch_count_max<'b>(
         when cfg!(not(miri)) => Popcnt,
         Baseline
     )
+}
+
+/// Direct `POPCNT`-dispatched `count_max` for `bit_width == 1` (`max == 1`),
+/// scanning 64-bit little-endian words without constructing `UnalignedBitChunk`.
+#[inline(always)]
+fn count_max_bw1_impl(decoder: &mut HybridDecoder<'_>, _max: u8, n: usize) -> Result<usize> {
+    let mut left = n;
+    let mut count = 0usize;
+    while left > 0 {
+        let Some(run) = decoder.next_run(left)? else {
+            return Err(eof(left));
+        };
+        match run {
+            Run::Rle { value, len } => {
+                if value > 1 {
+                    return Err(level_error(value, 1));
+                }
+                if value == 1 {
+                    count += len;
+                }
+            }
+            Run::BitPacked { data, offset, len } => {
+                let bytes = data.stream();
+                let mut done = 0usize;
+                let mut bit_pos = offset;
+                let lead_shift = bit_pos & 7;
+                if lead_shift != 0 && done < len {
+                    let byte_idx = bit_pos >> 3;
+                    let take = len.min(64 - lead_shift);
+                    let raw = if byte_idx + 8 <= bytes.len() {
+                        u64::from_le_bytes(
+                            bytes[byte_idx..byte_idx + 8]
+                                .try_into()
+                                .expect("8 bytes in bounds"),
+                        )
+                    } else {
+                        read_u64_le(bytes, byte_idx)
+                    };
+                    let word = (raw >> lead_shift) & low_bits(take as u32);
+                    count += word.count_ones() as usize;
+                    done += take;
+                    bit_pos += take;
+                }
+                let rem = len - done;
+                let full_bytes = (rem / 64) * 8;
+                let byte_idx = bit_pos >> 3;
+                if full_bytes > 0 && byte_idx + full_bytes <= bytes.len() {
+                    let (chunks, _) = bytes[byte_idx..byte_idx + full_bytes].as_chunks::<8>();
+                    for chunk in chunks {
+                        count += u64::from_le_bytes(*chunk).count_ones() as usize;
+                    }
+                    done += full_bytes * 8;
+                    bit_pos += full_bytes * 8;
+                }
+                while done < len {
+                    let byte_idx = bit_pos >> 3;
+                    let take = (len - done).min(64);
+                    let raw = if byte_idx + 8 <= bytes.len() {
+                        u64::from_le_bytes(
+                            bytes[byte_idx..byte_idx + 8]
+                                .try_into()
+                                .expect("8 bytes in bounds"),
+                        )
+                    } else {
+                        read_u64_le(bytes, byte_idx)
+                    };
+                    let word = raw & low_bits(take as u32);
+                    count += word.count_ones() as usize;
+                    done += take;
+                    bit_pos += take;
+                }
+            }
+        }
+        left -= run.len();
+    }
+    Ok(count)
+}
+
+fn count_max_bw1(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+    dispatch_count_max(decoder, max, n, count_max_bw1_impl)
 }
 
 fn count_max_bw2(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {

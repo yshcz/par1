@@ -334,7 +334,13 @@ fn lists<O: Offset>(
         rep: node.rep,
     };
     let ((_, batch), others) = leaves_of(node, leaves, levels)?;
-    let mut offsets = vec![O::ZERO];
+    let initial_cap = if batch.len <= 16_384 {
+        batch.len + 1
+    } else {
+        1
+    };
+    let mut offsets = Vec::with_capacity(initial_cap);
+    offsets.push(O::ZERO);
     let mut validity = BitBuilder::new(0);
     let nullable = node.nullable;
     let first_all_valid = batch.def().is_none();

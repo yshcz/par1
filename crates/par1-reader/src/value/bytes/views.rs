@@ -14,6 +14,7 @@
 //!   compact pooled arena when selection is sparse, releasing the full page
 //!   buffer as soon as the page finishes.
 
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
@@ -601,7 +602,20 @@ impl Views {
         let offset = ViewBufferTable::checked_range(start, slice.len())
             .ok_or_else(|| packed_overflow(slice.len()))?;
         let was_clean = !need_utf8 && *packed_mark == start;
-        self.packed.extend_from_slice(slice);
+        if slice.len() > 12 {
+            // SAFETY: `ensure_packed_room(alloc_len, est)` guarantees capacity for
+            // `start + slice.len()`, and `slice` cannot alias `self.packed`.
+            unsafe {
+                copy_long_inline(
+                    slice.as_ptr(),
+                    self.packed.as_mut_ptr().add(start),
+                    slice.len(),
+                );
+                self.packed.set_len(start + slice.len());
+            }
+        } else {
+            self.packed.extend_from_slice(slice);
+        }
         if need_nul {
             self.packed.push(0);
         }
@@ -611,7 +625,14 @@ impl Views {
             staged_inline.flush()?;
             self.flush_packed_utf8(packed_mark)?;
         }
-        self.views.push(view_of(slice, buf_idx, offset));
+        let view = if slice.len() > 12 {
+            // SAFETY: `slice.len() > 12` guarantees 4 readable prefix bytes.
+            unsafe { outline_view_ptr(slice.as_ptr(), slice.len(), buf_idx, offset) }
+        } else {
+            // SAFETY: `slice` holds `slice.len()` readable bytes.
+            unsafe { inline_view_ptr(slice.as_ptr(), slice.len(), slice.len()) }
+        };
+        self.views.push(view);
         Ok(())
     }
 
@@ -647,7 +668,9 @@ impl Views {
         }
         reserve(&mut self.views, 1)?;
         if slice.len() <= 12 {
-            self.views.push(view_of(slice, 0, 0));
+            // SAFETY: `slice` holds `slice.len()` readable bytes.
+            self.views
+                .push(unsafe { inline_view_ptr(slice.as_ptr(), slice.len(), slice.len()) });
             return Ok(DictEmit::Continue);
         }
         self.push_packed_long(slice, est)?;
@@ -701,18 +724,25 @@ impl Views {
         let utf8 = self.utf8.is_utf8();
         let mut cur = 0usize;
         let mut left = n;
-        let mut spans = [(0usize, 0usize); CHUNK];
-        let mut masked_prefixes = [0usize; CHUNK];
+        let mut spans = [MaybeUninit::<(usize, usize)>::uninit(); CHUNK];
+        let mut masked_prefixes = [MaybeUninit::<usize>::uninit(); CHUNK];
+        let in_ptr = input.as_ptr();
+        let in_len = input.len();
 
         while left > 0 {
             let k = left.min(CHUNK);
             let run = cur;
             let mut nm = 0usize;
             let mut chunk_long_bytes = 0usize;
+            let mut all_long = true;
             for span in &mut spans[..k] {
                 let p = cur;
                 let Some(frame) = try_read_frame(input, p) else {
-                    if utf8 && !validate_masked_u32(&input[run..p], &masked_prefixes[..nm]) {
+                    // SAFETY: `masked_prefixes[..nm]` was written on earlier loop steps.
+                    let prefixes = unsafe {
+                        std::slice::from_raw_parts(masked_prefixes.as_ptr().cast::<usize>(), nm)
+                    };
+                    if utf8 && !validate_masked_u32(&input[run..p], prefixes) {
                         return Err(invalid_utf8());
                     }
                     let kind = if p.checked_add(4).is_none_or(|s| s > input.len()) {
@@ -723,22 +753,43 @@ impl Views {
                     return Err(plain_eof_error(kind));
                 };
                 let len = frame.len as usize;
-                *span = (frame.start, len);
+                span.write((frame.start, len));
                 if len > 12 {
                     chunk_long_bytes = chunk_long_bytes.saturating_add(len);
+                } else {
+                    all_long = false;
                 }
                 if utf8 {
-                    masked_prefixes[nm] = p - run;
+                    masked_prefixes[nm].write(p - run);
                     nm += usize::from(frame.len & 0x8080_8080 != 0);
                 }
                 cur = frame.end;
             }
-            if utf8 && !validate_masked_u32(&input[run..cur], &masked_prefixes[..nm]) {
+            // SAFETY: all `k` entries of `spans[..k]` and `nm` entries of
+            // `masked_prefixes[..nm]` were initialized in the loop above.
+            let (spans_init, prefixes) = unsafe {
+                (
+                    std::slice::from_raw_parts(spans.as_ptr().cast::<(usize, usize)>(), k),
+                    std::slice::from_raw_parts(masked_prefixes.as_ptr().cast::<usize>(), nm),
+                )
+            };
+            if utf8 && !validate_masked_u32(&input[run..cur], prefixes) {
                 return Err(invalid_utf8());
             }
-            if chunk_long_bytes > 0
-                && self.packed.len().saturating_add(chunk_long_bytes) <= MAX_VIEW_OFFSET
-            {
+            if chunk_long_bytes == 0 {
+                let mut vlen = self.views.len();
+                debug_assert!(self.views.capacity() - vlen >= k);
+                // SAFETY: `reserve(&mut self.views, n)` reserved `k` slots, and
+                // every `(start, len)` fits inside `input` with `len <= 12`.
+                unsafe {
+                    let vbase = self.views.as_mut_ptr();
+                    for &(start, len) in spans_init {
+                        *vbase.add(vlen) = inline_view_ptr(in_ptr.add(start), len, in_len - start);
+                        vlen += 1;
+                    }
+                    self.views.set_len(vlen);
+                }
+            } else if self.packed.len().saturating_add(chunk_long_bytes) <= MAX_VIEW_OFFSET {
                 let buf_idx = self.ensure_packed_room(chunk_long_bytes, est)?;
                 let mut dst_len = self.packed.len();
                 let mut vlen = self.views.len();
@@ -746,27 +797,38 @@ impl Views {
                 debug_assert!(self.views.capacity() - vlen >= k);
                 // SAFETY: `ensure_packed_room` reserved `chunk_long_bytes` in
                 // `self.packed`, `reserve(&mut self.views, n)` reserved `k`
-                // slots in `self.views`, and
-                // `dst_len + chunk_long_bytes <= MAX_VIEW_OFFSET`.
+                // slots in `self.views`, every `(start, len)` came from
+                // `try_read_frame` within `input`, and `dst_len + chunk_long_bytes <= MAX_VIEW_OFFSET`.
                 unsafe {
                     let pbase = self.packed.as_mut_ptr();
                     let vbase = self.views.as_mut_ptr();
-                    for &(start, len) in &spans[..k] {
-                        let slice = &input[start..start + len];
-                        if len <= 12 {
-                            *vbase.add(vlen) = view_of(slice, 0, 0);
-                        } else {
-                            std::ptr::copy_nonoverlapping(slice.as_ptr(), pbase.add(dst_len), len);
-                            *vbase.add(vlen) = view_of(slice, buf_idx, dst_len as u32);
+                    if all_long {
+                        for &(start, len) in spans_init {
+                            let sp = in_ptr.add(start);
+                            copy_long_inline(sp, pbase.add(dst_len), len);
+                            *vbase.add(vlen) = outline_view_ptr(sp, len, buf_idx, dst_len as u32);
                             dst_len += len;
+                            vlen += 1;
                         }
-                        vlen += 1;
+                    } else {
+                        for &(start, len) in spans_init {
+                            let sp = in_ptr.add(start);
+                            if len <= 12 {
+                                *vbase.add(vlen) = inline_view_ptr(sp, len, in_len - start);
+                            } else {
+                                copy_long_inline(sp, pbase.add(dst_len), len);
+                                *vbase.add(vlen) =
+                                    outline_view_ptr(sp, len, buf_idx, dst_len as u32);
+                                dst_len += len;
+                            }
+                            vlen += 1;
+                        }
                     }
                     self.packed.set_len(dst_len);
                     self.views.set_len(vlen);
                 }
             } else {
-                for &(start, len) in &spans[..k] {
+                for &(start, len) in spans_init {
                     let slice = &input[start..start + len];
                     if len <= 12 {
                         self.views.push(view_of(slice, 0, 0));
@@ -1536,5 +1598,167 @@ impl SparseViewTarget for Views {
     #[inline(always)]
     fn views_vec_mut(&mut self) -> &mut Vec<u128> {
         Views::views_vec_mut(self)
+    }
+}
+
+/// Builds an inline Arrow byte view (`len <= 12`) directly from `sp` without a
+/// cross-crate call, using a single masked 16-byte load when `avail >= 16` and
+/// exact-span overlapping loads near the buffer end.
+///
+/// # Safety
+///
+/// `len <= 12` and `sp` must be readable for `avail >= len` bytes.
+#[inline(always)]
+unsafe fn inline_view_ptr(sp: *const u8, len: usize, avail: usize) -> u128 {
+    debug_assert!(len <= 12 && len <= avail);
+    #[cfg(target_endian = "little")]
+    {
+        if len == 0 {
+            return 0;
+        }
+        // SAFETY: `avail >= 16` guarantees 16 readable bytes at `sp`.
+        if avail >= 16 {
+            let raw = unsafe { sp.cast::<u128>().read_unaligned() };
+            let mask = u128::MAX >> (128 - (len as u32) * 8);
+            return ((raw & mask) << 32) | (len as u128);
+        }
+        // SAFETY: `len <= avail` and each overlapping load pair stays within `0..len`.
+        let payload: u128 = unsafe {
+            if len <= 3 {
+                let b0 = u128::from(*sp);
+                let b1 = if len >= 2 {
+                    u128::from(*sp.add(1)) << 8
+                } else {
+                    0
+                };
+                let b2 = if len == 3 {
+                    u128::from(*sp.add(2)) << 16
+                } else {
+                    0
+                };
+                b0 | b1 | b2
+            } else if len <= 8 {
+                let lo = u64::from(sp.cast::<u32>().read_unaligned());
+                let hi = u64::from(sp.add(len - 4).cast::<u32>().read_unaligned());
+                u128::from(lo | (hi << ((len - 4) * 8)))
+            } else {
+                let lo = u128::from(sp.cast::<u64>().read_unaligned());
+                let hi = u128::from(sp.add(len - 8).cast::<u64>().read_unaligned());
+                lo | (hi << ((len - 8) * 8))
+            }
+        };
+        (payload << 32) | (len as u128)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let _ = avail;
+        // SAFETY: caller guarantees `sp` is readable for `len` bytes.
+        view_of(unsafe { std::slice::from_raw_parts(sp, len) }, 0, 0)
+    }
+}
+
+/// Builds an outline Arrow byte view (`len > 12`) directly from its 4-byte
+/// prefix at `sp`.
+///
+/// # Safety
+///
+/// `12 < len <= u32::MAX as usize` and `sp` must be readable for at least 4 bytes.
+#[inline(always)]
+unsafe fn outline_view_ptr(sp: *const u8, len: usize, buf_idx: u32, offset: u32) -> u128 {
+    debug_assert!(len > 12 && u32::try_from(len).is_ok());
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: caller guarantees at least 4 readable bytes at `sp`.
+        let prefix = unsafe { sp.cast::<u32>().read_unaligned() };
+        (len as u32 as u128)
+            | (u128::from(prefix) << 32)
+            | (u128::from(buf_idx) << 64)
+            | (u128::from(offset) << 96)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        // SAFETY: caller guarantees `sp` is readable for `len` bytes.
+        view_of(
+            unsafe { std::slice::from_raw_parts(sp, len) },
+            buf_idx,
+            offset,
+        )
+    }
+}
+
+/// Copies a long byte-view payload (`len > 12`) from `sp` to non-overlapping
+/// `dp` using exact-span overlapping unaligned loads/stores through 64 bytes.
+///
+/// # Safety
+///
+/// `len > 12`, `sp` is readable for `len` bytes, `dp` is writable for `len`
+/// bytes, and the ranges do not overlap.
+#[inline(always)]
+unsafe fn copy_long_inline(sp: *const u8, dp: *mut u8, len: usize) {
+    debug_assert!(len > 12);
+    // SAFETY: every overlapping read/write pair lies strictly within `0..len`.
+    unsafe {
+        if len <= 16 {
+            let a = sp.cast::<u64>().read_unaligned();
+            let b = sp.add(len - 8).cast::<u64>().read_unaligned();
+            dp.cast::<u64>().write_unaligned(a);
+            dp.add(len - 8).cast::<u64>().write_unaligned(b);
+        } else if len <= 32 {
+            let a = sp.cast::<u128>().read_unaligned();
+            let b = sp.add(len - 16).cast::<u128>().read_unaligned();
+            dp.cast::<u128>().write_unaligned(a);
+            dp.add(len - 16).cast::<u128>().write_unaligned(b);
+        } else if len <= 64 {
+            let a = sp.cast::<u128>().read_unaligned();
+            let b = sp.add(16).cast::<u128>().read_unaligned();
+            let c = sp.add(len - 32).cast::<u128>().read_unaligned();
+            let d = sp.add(len - 16).cast::<u128>().read_unaligned();
+            dp.cast::<u128>().write_unaligned(a);
+            dp.add(16).cast::<u128>().write_unaligned(b);
+            dp.add(len - 32).cast::<u128>().write_unaligned(c);
+            dp.add(len - 16).cast::<u128>().write_unaligned(d);
+        } else {
+            std::ptr::copy_nonoverlapping(sp, dp, len);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_pack_view_and_copy_helpers_match_view_of() {
+        let data: Vec<u8> = (0..180u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(13))
+            .collect();
+        for len in 0..=12 {
+            let exact = &data[data.len() - len..];
+            // SAFETY: `exact` has `len` readable bytes.
+            assert_eq!(
+                unsafe { inline_view_ptr(exact.as_ptr(), len, len) },
+                view_of(exact, 0, 0)
+            );
+            let padded = &data[..len + 16];
+            // SAFETY: `padded` has `len + 16 >= 16` readable bytes.
+            assert_eq!(
+                unsafe { inline_view_ptr(padded.as_ptr(), len, padded.len()) },
+                view_of(&padded[..len], 0, 0)
+            );
+        }
+        let mut dst = vec![0u8; 180];
+        for len in 13..=140 {
+            let src = &data[data.len() - len..];
+            dst[..len].fill(0xAA);
+            // SAFETY: `src` and `dst[..len]` are disjoint and valid for `len` bytes.
+            unsafe {
+                copy_long_inline(src.as_ptr(), dst.as_mut_ptr(), len);
+                assert_eq!(
+                    outline_view_ptr(src.as_ptr(), len, 7, 1234),
+                    view_of(src, 7, 1234)
+                );
+            }
+            assert_eq!(&dst[..len], src, "len={len}");
+        }
     }
 }

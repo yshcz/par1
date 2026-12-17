@@ -142,6 +142,12 @@ impl<'a> MaskSlice<'a> {
         self.selected == 0
     }
 
+    /// Returns the backing packed 64-bit word slice and starting bit offset.
+    #[inline]
+    pub(crate) fn raw_words(&self) -> (&'a [u64], usize) {
+        (self.words, self.bit_offset)
+    }
+
     /// Whether bit `rel` (`0 <= rel < self.len`) is selected.
     #[inline]
     pub(crate) fn bit(&self, rel: usize) -> bool {
