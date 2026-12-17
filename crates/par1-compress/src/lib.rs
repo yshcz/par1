@@ -6,6 +6,7 @@
 //! [`Decompressor`] for per-codec allocation, zero-fill, and untrusted-input
 //! behavior.
 
+#![deny(unsafe_code)]
 #![cfg_attr(
     not(any(
         feature = "snap",

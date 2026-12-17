@@ -443,9 +443,7 @@ impl CompressOut for SegmentBuf {
     #[cfg(feature = "zstd")]
     #[inline]
     fn with_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-        let res = f(self.as_vec_mut());
-        self.sync_len();
-        res
+        SegmentBuf::with_vec_mut(self, f)
     }
 }
 

@@ -91,10 +91,17 @@ pub(super) fn decompress_gzip(
 
             written += produced as usize;
 
-            // SAFETY: inflate wrote the `produced` bytes after the old
-            // `written`, and the bytes before it were written by earlier
-            // calls.
-            unsafe { dst.assume_init(written) };
+            if uninit {
+                // SAFETY: [local] inflate wrote `produced` bytes after the old
+                // `written`, and all preceding bytes were already initialized.
+                #[expect(
+                    unsafe_code,
+                    reason = "flate2::Decompress::decompress_uninit reports initialized byte count out-of-band"
+                )]
+                unsafe {
+                    dst.assume_init(written);
+                }
+            }
 
             input = &input[consumed as usize..];
 

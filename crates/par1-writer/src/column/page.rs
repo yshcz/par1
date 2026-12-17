@@ -326,9 +326,9 @@ impl PageWriter {
             seg.extend_from_slice(def);
             Some((def.len(), rep.len()))
         } else {
-            let buf = seg.as_vec_mut();
-            write_v1_levels(self.kind, &mut self.levels, &self.nested, buf);
-            seg.sync_len();
+            seg.with_vec_mut(|buf| {
+                write_v1_levels(self.kind, &mut self.levels, &self.nested, buf);
+            });
             None
         };
 
@@ -338,14 +338,12 @@ impl PageWriter {
                 (values, referred)
             }
             None => {
-                let encoded = {
-                    let buf = seg.as_vec_mut();
+                let encoded = seg.with_vec_mut(|buf| {
                     let res = values.encode_page(&page.segments, page.nulls, buf);
                     debug_assert_eq!(buf.capacity(), capacity, "page bound too small");
                     res
-                };
+                });
 
-                seg.sync_len();
                 match encoded {
                     Ok(values) => (values, None),
                     Err(e) => {
