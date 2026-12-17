@@ -9,6 +9,8 @@
 //! A run of 5 bytes stands for up to `2^31 - 1` levels, and a maximum level of 0
 //! for any number, so callers bound the counts they ask for by their batch size.
 
+use std::ops::Range;
+
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::bit::UnalignedBitChunk;
@@ -17,7 +19,7 @@ use par1_ir::bitmap::{BitBuilder, BitWriter};
 use crate::bitpack::{low_bits, packed_len, read_u64_le, unpack_into};
 use crate::buffers::{InitCursor, InitFiller, try_extend_with_filler};
 use crate::levels::{level_bit_width, mask};
-use crate::rle::{BitRuns, HybridDecoder, Run, split_length_prefixed};
+use crate::rle::{BitRuns, HybridDecoder, HybridState, Run, split_length_prefixed};
 
 /// Levels unpacked at a time to compute validity or counts.
 const BLOCK: usize = 64;
@@ -371,6 +373,181 @@ impl<'a> LevelDecoder<'a> {
         }
 
         Ok(done)
+    }
+}
+
+/// Lifetime-free cursor state for [`LevelDecoder`], storing byte offsets into
+/// an external page buffer rather than borrowing `&'a [u8]`.
+#[derive(Debug, Clone)]
+pub struct LevelState {
+    inner: InnerState,
+    max_level: u8,
+}
+
+#[derive(Debug, Clone)]
+enum InnerState {
+    Zero,
+    Hybrid(HybridState),
+    BitPacked {
+        start: usize,
+        end: usize,
+        bit_width: u8,
+        pos: usize,
+        left: usize,
+    },
+}
+
+impl LevelState {
+    /// Creates a state for RLE / bit-packing hybrid levels up to `max_level`
+    /// stored in `buf[range]` (without a length prefix).
+    pub fn rle_range(buf: &[u8], range: Range<usize>, max_level: u8) -> Result<Self> {
+        let inner = match max_level {
+            0 => InnerState::Zero,
+            _ => InnerState::Hybrid(HybridState::new(buf, range, level_bit_width(max_level))?),
+        };
+        Ok(Self { inner, max_level })
+    }
+
+    /// Creates a state for RLE / bit-packing hybrid levels up to `max_level`
+    /// covering all of `data` (without a length prefix).
+    pub fn rle(data: &[u8], max_level: u8) -> Result<Self> {
+        Self::rle_range(data, 0..data.len(), max_level)
+    }
+
+    /// Creates a state for `num_values` deprecated `BIT_PACKED` levels up to
+    /// `max_level` starting at `offset` in `buf`, returning `(state, end_offset)`.
+    pub fn bit_packed_at(
+        buf: &[u8],
+        offset: usize,
+        max_level: u8,
+        num_values: usize,
+    ) -> Result<(Self, usize)> {
+        let data = buf.get(offset..).unwrap_or_default();
+        let bit_width = level_bit_width(max_level);
+        let len = packed_len(num_values, bit_width).filter(|&len| len <= data.len());
+        let Some(len) = len else {
+            return Err(ParquetError::eof_fmt(format_args!(
+                "{num_values} bit-packed levels of {bit_width} bits overrun {} bytes",
+                data.len()
+            )));
+        };
+        let end = offset + len;
+        let inner = match max_level {
+            0 => InnerState::Zero,
+            _ => InnerState::BitPacked {
+                start: offset,
+                end,
+                bit_width,
+                pos: 0,
+                left: num_values,
+            },
+        };
+        Ok((Self { inner, max_level }, end))
+    }
+
+    /// Creates a state for `num_values` Data Page v1 levels up to `max_level`
+    /// starting at `offset` in `buf`, returning `(state, end_offset)`.
+    #[expect(deprecated, reason = "BIT_PACKED levels are still read")]
+    pub fn v1_at(
+        encoding: Encoding,
+        buf: &[u8],
+        offset: usize,
+        max_level: u8,
+        num_values: usize,
+    ) -> Result<(Self, usize)> {
+        if max_level == 0 {
+            return Ok((Self::rle(&[], 0)?, offset));
+        }
+        let data = buf.get(offset..).unwrap_or_default();
+        match encoding {
+            Encoding::RLE => {
+                let (block, _) = split_length_prefixed(data, "levels")?;
+                let start = offset + 4;
+                let end = start + block.len();
+                Ok((Self::rle_range(buf, start..end, max_level)?, end))
+            }
+            Encoding::BIT_PACKED => Self::bit_packed_at(buf, offset, max_level, num_values),
+            _ => Err(ParquetError::general_fmt(format_args!(
+                "invalid level encoding {encoding}"
+            ))),
+        }
+    }
+
+    /// Creates a state for `num_values` Data Page v1 levels up to `max_level`
+    /// at the start of `data`, returning `(state, bytes_consumed)`.
+    pub fn v1(
+        encoding: Encoding,
+        data: &[u8],
+        max_level: u8,
+        num_values: usize,
+    ) -> Result<(Self, usize)> {
+        Self::v1_at(encoding, data, 0, max_level, num_values)
+    }
+
+    /// Maximum level value accepted by this state.
+    #[inline(always)]
+    pub fn max_level(&self) -> u8 {
+        self.max_level
+    }
+
+    /// Binds this state to its backing `buf`, returning a live [`LevelDecoder`].
+    #[inline(always)]
+    pub fn bind<'a>(&self, buf: &'a [u8]) -> LevelDecoder<'a> {
+        let inner = match &self.inner {
+            InnerState::Zero => Inner::Zero,
+            InnerState::Hybrid(h) => Inner::Hybrid(h.bind(buf)),
+            &InnerState::BitPacked {
+                start,
+                end,
+                bit_width,
+                pos,
+                left,
+            } => Inner::BitPacked {
+                data: &buf[start..end],
+                bit_width,
+                pos,
+                left,
+            },
+        };
+        LevelDecoder {
+            inner,
+            max_level: self.max_level,
+        }
+    }
+
+    /// Commits `dec`'s updated cursor position back into `self`.
+    #[inline(always)]
+    pub fn commit(&mut self, dec: LevelDecoder<'_>) {
+        match (&mut self.inner, dec.inner) {
+            (InnerState::Zero, Inner::Zero) => {}
+            (InnerState::Hybrid(state), Inner::Hybrid(decoder)) => state.commit(decoder),
+            (
+                InnerState::BitPacked { pos, left, .. },
+                Inner::BitPacked {
+                    pos: new_pos,
+                    left: new_left,
+                    ..
+                },
+            ) => {
+                *pos = new_pos;
+                *left = new_left;
+            }
+            _ => unreachable!("LevelDecoder variant matches LevelState"),
+        }
+    }
+
+    /// Binds a live [`LevelDecoder`] over `buf`, runs `f`, and commits the
+    /// updated cursor back into `self`.
+    #[inline(always)]
+    pub fn with_decoder<'a, R>(
+        &mut self,
+        buf: &'a [u8],
+        f: impl FnOnce(&mut LevelDecoder<'a>) -> R,
+    ) -> R {
+        let mut dec = self.bind(buf);
+        let res = f(&mut dec);
+        self.commit(dec);
+        res
     }
 }
 
@@ -1406,6 +1583,50 @@ mod tests {
                         "expected out-of-range error for max={max} bw={bw} bad_pos={bad_pos}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn level_state_v1_at_and_rle_range_match_decoder() {
+        let mut rng = StdRng::seed_from_u64(101);
+        for max in [0u8, 1, 3, 7] {
+            let n = or_miri(300, 50);
+            let levels = gen_levels(&mut rng, n, max);
+            let mut page = vec![0xFE, 0xED];
+            let off = page.len();
+            if max > 0 {
+                let mut block = Vec::new();
+                encode_levels(&levels, level_bit_width(max), &mut block).unwrap();
+                page.extend_from_slice(&(block.len() as u32).to_le_bytes());
+                page.extend_from_slice(&block);
+            }
+            let (mut state, end) = LevelState::v1_at(Encoding::RLE, &page, off, max, n).unwrap();
+            assert_eq!(end, page.len());
+            let mut got = Vec::new();
+            let mut pos = 0;
+            while pos < n {
+                let step = rng.random_range(1..=17).min(n - pos);
+                state
+                    .with_decoder(&page, |d| d.decode(step, &mut got))
+                    .unwrap();
+                pos += step;
+            }
+            assert_eq!(got, levels, "max={max}");
+
+            if max > 0 {
+                #[expect(deprecated, reason = "testing BIT_PACKED level state")]
+                let enc = Encoding::BIT_PACKED;
+                let bp = bit_packed(&levels, level_bit_width(max));
+                let mut bp_page = vec![0xAB];
+                bp_page.extend_from_slice(&bp);
+                let (mut state, bp_end) = LevelState::v1_at(enc, &bp_page, 1, max, n).unwrap();
+                assert_eq!(bp_end, bp_page.len());
+                let mut bp_got = Vec::new();
+                state
+                    .with_decoder(&bp_page, |d| d.decode(n, &mut bp_got))
+                    .unwrap();
+                assert_eq!(bp_got, levels, "BIT_PACKED max={max}");
             }
         }
     }

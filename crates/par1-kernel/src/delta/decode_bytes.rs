@@ -66,6 +66,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
 
 use super::decode::DeltaBitPackDecoder;
+use super::state::DeltaBitPackState;
 use crate::buffers::{append_prefixed, append_two, offset_room, reserve};
 #[cfg(doc)]
 use crate::plain::decode::MAX_DECIMAL_LEN;
@@ -1167,6 +1168,187 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     pub fn skip(&mut self, n: usize) -> Result<()> {
         self.check_count(n)?;
         self.built(n, |_| Ok(()))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LengthsState {
+    decoder: DeltaBitPackState<i32>,
+    what: &'static str,
+}
+
+impl LengthsState {
+    fn new(data: &[u8], what: &'static str) -> Result<Self> {
+        Ok(Self {
+            decoder: DeltaBitPackState::try_new_followed(data)?,
+            what,
+        })
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.decoder.len()
+    }
+
+    #[inline(always)]
+    fn bind<'a>(&self, data: &'a [u8]) -> Lengths<'a> {
+        Lengths {
+            decoder: self.decoder.bind(data),
+            what: self.what,
+        }
+    }
+
+    #[inline(always)]
+    fn commit(&mut self, lengths: Lengths<'_>) {
+        self.decoder.commit(lengths.decoder);
+    }
+}
+
+/// Lifetime-free cursor state for [`DeltaLengthDecoder`].
+#[derive(Debug, Clone)]
+pub struct DeltaLengthState {
+    lengths: LengthsState,
+    start: usize,
+    pos: usize,
+}
+
+impl DeltaLengthState {
+    /// Creates a state for the `DELTA_LENGTH_BYTE_ARRAY` values section `data`.
+    pub fn try_new(data: &[u8]) -> Result<Self> {
+        Self::with_lengths(data, "value")
+    }
+
+    fn with_lengths(data: &[u8], what: &'static str) -> Result<Self> {
+        let lengths = LengthsState::new(data, what)?;
+        let start = lengths.decoder.end();
+        Ok(Self {
+            lengths,
+            start,
+            pos: 0,
+        })
+    }
+
+    /// Number of values left in the stream.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.lengths.len()
+    }
+
+    /// Whether no values remain in the stream.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Binds this state to its backing values section `data`, returning a live
+    /// [`DeltaLengthDecoder`].
+    #[inline(always)]
+    pub fn bind<'a>(&self, data: &'a [u8]) -> DeltaLengthDecoder<'a> {
+        DeltaLengthDecoder {
+            lengths: self.lengths.bind(data),
+            data: data.get(self.start..).unwrap_or_default(),
+            start: self.start,
+            pos: self.pos,
+        }
+    }
+
+    /// Commits `dec`'s updated cursor position back into `self`.
+    #[inline(always)]
+    pub fn commit(&mut self, dec: DeltaLengthDecoder<'_>) {
+        self.lengths.commit(dec.lengths);
+        self.pos = dec.pos;
+    }
+
+    /// Binds a live [`DeltaLengthDecoder`] over `data`, runs `f`, and commits
+    /// the updated cursor back into `self`.
+    #[inline(always)]
+    pub fn with_decoder<'a, R>(
+        &mut self,
+        data: &'a [u8],
+        f: impl FnOnce(&mut DeltaLengthDecoder<'a>) -> R,
+    ) -> R {
+        let mut dec = self.bind(data);
+        let res = f(&mut dec);
+        self.commit(dec);
+        res
+    }
+}
+
+/// Lifetime-free cursor state for [`DeltaByteArrayDecoder`].
+#[derive(Debug, Clone)]
+pub struct DeltaByteArrayState {
+    prefixes: LengthsState,
+    suffixes_start: usize,
+    suffixes: DeltaLengthState,
+    prev: Vec<u8>,
+}
+
+impl DeltaByteArrayState {
+    /// Creates a state for the `DELTA_BYTE_ARRAY` values section `data`.
+    pub fn try_new(data: &[u8]) -> Result<Self> {
+        let prefixes = LengthsState::new(data, "prefix")?;
+        let suffixes_start = prefixes.decoder.end();
+        let rest = data.get(suffixes_start..).unwrap_or_default();
+        let suffixes = DeltaLengthState::with_lengths(rest, "suffix")?;
+        if prefixes.len() != suffixes.len() {
+            return Err(ParquetError::general_fmt(format_args!(
+                "DELTA_BYTE_ARRAY page of {} prefixes and {} suffixes",
+                prefixes.len(),
+                suffixes.len()
+            )));
+        }
+        Ok(Self {
+            prefixes,
+            suffixes_start,
+            suffixes,
+            prev: Vec::new(),
+        })
+    }
+
+    /// Number of values left in the stream.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.prefixes.len()
+    }
+
+    /// Whether no values remain in the stream.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Binds this state to its backing values section `data`, moving `prev`
+    /// into the returned [`DeltaByteArrayDecoder`] without reallocating.
+    #[inline(always)]
+    pub fn bind<'a>(&mut self, data: &'a [u8]) -> DeltaByteArrayDecoder<'a> {
+        let rest = data.get(self.suffixes_start..).unwrap_or_default();
+        DeltaByteArrayDecoder {
+            prefixes: self.prefixes.bind(data),
+            suffixes: self.suffixes.bind(rest),
+            prev: std::mem::take(&mut self.prev),
+        }
+    }
+
+    /// Commits `dec`'s updated cursor and `prev` buffer back into `self`.
+    #[inline(always)]
+    pub fn commit(&mut self, dec: DeltaByteArrayDecoder<'_>) {
+        self.prefixes.commit(dec.prefixes);
+        self.suffixes.commit(dec.suffixes);
+        self.prev = dec.prev;
+    }
+
+    /// Binds a live [`DeltaByteArrayDecoder`] over `data`, runs `f`, and
+    /// commits the updated cursor back into `self`.
+    #[inline(always)]
+    pub fn with_decoder<'a, R>(
+        &mut self,
+        data: &'a [u8],
+        f: impl FnOnce(&mut DeltaByteArrayDecoder<'a>) -> R,
+    ) -> R {
+        let mut dec = self.bind(data);
+        let res = f(&mut dec);
+        self.commit(dec);
+        res
     }
 }
 
@@ -2591,5 +2773,44 @@ mod tests {
                 assert_eq!((gn, got_len), (wn, want_len));
             }
         }
+    }
+
+    #[test]
+    fn delta_byte_states_bind_commit_across_chunks() {
+        let values: Vec<Vec<u8>> = (0..120)
+            .map(|i| format!("prefix_{:02}_item_{i}", i / 7).into_bytes())
+            .collect();
+        let layout = DeltaLayout::default_for::<i32>();
+        let len_page = page_of(Kind::Length, &values, layout);
+        let ba_page = page_of(Kind::Bytes, &values, layout);
+
+        let mut len_state = DeltaLengthState::try_new(&len_page).unwrap();
+        let mut ba_state = DeltaByteArrayState::try_new(&ba_page).unwrap();
+        let (mut len_got, mut ba_got) = (Vec::new(), Vec::new());
+        let mut pos = 0;
+        for step in [1, 7, 13, 32, 67] {
+            let k = step.min(values.len() - pos);
+            len_state
+                .with_decoder(&len_page, |d| {
+                    d.each(k, |_, v| {
+                        len_got.push(v.to_vec());
+                        Ok(true)
+                    })
+                })
+                .unwrap();
+            ba_state
+                .with_decoder(&ba_page, |d| {
+                    d.each(k, |v| {
+                        ba_got.push(v.to_vec());
+                        Ok(true)
+                    })
+                })
+                .unwrap();
+            pos += k;
+        }
+        assert_eq!(len_got, values);
+        assert_eq!(ba_got, values);
+        assert!(len_state.is_empty());
+        assert!(ba_state.is_empty());
     }
 }

@@ -17,6 +17,8 @@
 //! A definition level of `None` stands for levels all at the maximum, at or
 //! above every level a kernel compares them with.
 
+use std::ops::Range;
+
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::Offset;
@@ -25,8 +27,8 @@ use par1_ir::bitmap::{BitBuilder, BitWriter};
 use crate::bitpack::{read_u64_le, unpack_into};
 use crate::buffers::reserve;
 use crate::dispatch::{CpuToken, KernelRunner};
-use crate::levels::{LevelDecoder, count_eq, level_bit_width, mask};
-use crate::rle::{HybridDecoder, Run, split_length_prefixed};
+use crate::levels::{LevelDecoder, LevelState, count_eq, level_bit_width, mask};
+use crate::rle::{HybridDecoder, HybridState, Run, split_length_prefixed};
 
 /// Decoder of the repetition levels of a data page, which skips rows a run
 /// at a time ([`Self::skip_rows`]).
@@ -256,6 +258,112 @@ impl<'a> RepDecoder<'a> {
             }
         }
         Ok(skip)
+    }
+}
+
+/// Lifetime-free cursor state for [`RepDecoder`], storing byte offsets into an
+/// external page buffer rather than borrowing `&'a [u8]`.
+#[derive(Debug, Clone)]
+pub struct RepState {
+    inner: RepInnerState,
+    max_level: u8,
+}
+
+#[derive(Debug, Clone)]
+enum RepInnerState {
+    Hybrid(HybridState),
+    Levels(LevelState),
+}
+
+impl RepState {
+    /// Creates a state for RLE / bit-packing hybrid repetition levels up to
+    /// `max_level` stored in `buf[range]` (without a length prefix).
+    pub fn rle_range(buf: &[u8], range: Range<usize>, max_level: u8) -> Result<Self> {
+        let inner = match max_level {
+            0 => RepInnerState::Levels(LevelState::rle_range(buf, range, 0)?),
+            _ => RepInnerState::Hybrid(HybridState::new(buf, range, level_bit_width(max_level))?),
+        };
+        Ok(Self { inner, max_level })
+    }
+
+    /// Creates a state for RLE / bit-packing hybrid repetition levels up to
+    /// `max_level` covering all of `data` (without a length prefix).
+    pub fn rle(data: &[u8], max_level: u8) -> Result<Self> {
+        Self::rle_range(data, 0..data.len(), max_level)
+    }
+
+    /// Creates a state for `num_values` Data Page v1 repetition levels up to
+    /// `max_level` starting at `offset` in `buf`, returning `(state, end_offset)`.
+    pub fn v1_at(
+        encoding: Encoding,
+        buf: &[u8],
+        offset: usize,
+        max_level: u8,
+        num_values: usize,
+    ) -> Result<(Self, usize)> {
+        if max_level > 0 && encoding == Encoding::RLE {
+            let data = buf.get(offset..).unwrap_or_default();
+            let (block, _) = split_length_prefixed(data, "levels")?;
+            let start = offset + 4;
+            let end = start + block.len();
+            return Ok((Self::rle_range(buf, start..end, max_level)?, end));
+        }
+        let (levels, end) = LevelState::v1_at(encoding, buf, offset, max_level, num_values)?;
+        Ok((
+            Self {
+                inner: RepInnerState::Levels(levels),
+                max_level,
+            },
+            end,
+        ))
+    }
+
+    /// Creates a state for `num_values` Data Page v1 repetition levels up to
+    /// `max_level` at the start of `data`, returning `(state, bytes_consumed)`.
+    pub fn v1(
+        encoding: Encoding,
+        data: &[u8],
+        max_level: u8,
+        num_values: usize,
+    ) -> Result<(Self, usize)> {
+        Self::v1_at(encoding, data, 0, max_level, num_values)
+    }
+
+    /// Binds this state to its backing `buf`, returning a live [`RepDecoder`].
+    #[inline(always)]
+    pub fn bind<'a>(&self, buf: &'a [u8]) -> RepDecoder<'a> {
+        let inner = match &self.inner {
+            RepInnerState::Hybrid(h) => RepInner::Hybrid(h.bind(buf)),
+            RepInnerState::Levels(l) => RepInner::Levels(l.bind(buf)),
+        };
+        RepDecoder {
+            inner,
+            max_level: self.max_level,
+        }
+    }
+
+    /// Commits `dec`'s updated cursor position back into `self`.
+    #[inline(always)]
+    pub fn commit(&mut self, dec: RepDecoder<'_>) {
+        match (&mut self.inner, dec.inner) {
+            (RepInnerState::Hybrid(state), RepInner::Hybrid(decoder)) => state.commit(decoder),
+            (RepInnerState::Levels(state), RepInner::Levels(decoder)) => state.commit(decoder),
+            _ => unreachable!("RepDecoder variant matches RepState"),
+        }
+    }
+
+    /// Binds a live [`RepDecoder`] over `buf`, runs `f`, and commits the
+    /// updated cursor back into `self`.
+    #[inline(always)]
+    pub fn with_decoder<'a, R>(
+        &mut self,
+        buf: &'a [u8],
+        f: impl FnOnce(&mut RepDecoder<'a>) -> R,
+    ) -> R {
+        let mut dec = self.bind(buf);
+        let res = f(&mut dec);
+        self.commit(dec);
+        res
     }
 }
 
