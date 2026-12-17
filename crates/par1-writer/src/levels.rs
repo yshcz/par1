@@ -153,24 +153,14 @@ impl Levels {
         })
     }
 
-    /// Constructs levels without re-checking `def`, `rep`, or `layers` in
-    /// release builds.
-    ///
-    /// # Safety
-    ///
-    /// The arguments must satisfy every invariant checked by [`Self::try_new`]:
-    /// `max_def <= MAX_LEVEL`, `max_rep <= MAX_LEVEL`, every entry in `def`
-    /// is at most `max_def`, `rep` (when present) has the same length as
-    /// `def`, starts with `0` when non-empty, has every entry at most
-    /// `max_rep`, and contains exactly `rows` zeros, every list layer is
-    /// non-negative and monotone, and mapping `0` and `rows` through `layers`
-    /// yields `base` and at least `base`.
+    /// Constructs levels already verified by the crate-internal frontier
+    /// builder without re-checking in release builds.
     ///
     /// # Panics
     ///
     /// With debug assertions enabled, panics if [`Self::try_new`] rejects the parts.
     #[track_caller]
-    pub unsafe fn new_unchecked(
+    pub(crate) fn from_verified(
         def: Vec<u8>,
         rep: Option<Arc<Vec<u8>>>,
         max_def: u8,
@@ -287,21 +277,18 @@ mod tests {
     }
 
     #[test]
-    fn unchecked_levels_preserve_row_and_slot_mapping() {
-        // SAFETY: levels, row starts, and monotone list offsets satisfy `Levels::try_new`.
-        let levels = unsafe {
-            Levels::new_unchecked(
-                vec![0, 2, 2, 2],
-                Some(Arc::new(vec![0, 0, 1, 0])),
-                2,
-                1,
-                3,
-                vec![Layer::List(Arc::new(ListOffsets::I32(IrBuf::from_vec(
-                    vec![2, 2, 4, 5],
-                ))))],
-                2,
-            )
-        };
+    fn verified_levels_preserve_row_and_slot_mapping() {
+        let levels = Levels::from_verified(
+            vec![0, 2, 2, 2],
+            Some(Arc::new(vec![0, 0, 1, 0])),
+            2,
+            1,
+            3,
+            vec![Layer::List(Arc::new(ListOffsets::I32(IrBuf::from_vec(
+                vec![2, 2, 4, 5],
+            ))))],
+            2,
+        );
         assert_eq!(
             (0..=3).map(|row| levels.level(row)).collect::<Vec<_>>(),
             [0, 1, 3, 4]
@@ -315,10 +302,9 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "valid planner levels and slot mapping")]
-    fn debug_unchecked_levels_still_check_offsets() {
+    fn debug_verified_levels_still_check_offsets() {
         let offsets = Layer::List(Arc::new(ListOffsets::I32(IrBuf::from_vec(vec![0, 2, 1]))));
-        // SAFETY: intentionally malformed under debug assertions to verify the debug check fires.
-        let _ = unsafe { Levels::new_unchecked(vec![1; 2], None, 1, 0, 2, vec![offsets], 0) };
+        let _ = Levels::from_verified(vec![1; 2], None, 1, 0, 2, vec![offsets], 0);
     }
 
     #[test]

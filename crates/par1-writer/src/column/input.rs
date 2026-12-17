@@ -20,22 +20,15 @@ pub(crate) fn mask_window(
         .transpose()?)
 }
 
-/// As `mask_window`, reusing the exact valid count computed by the page planner
-/// for `[offset, offset + len)`.
-pub(crate) fn known_mask_window(
+/// Selects a window of a validity bitmap, omitting null-free input and windows
+/// whose caller-known valid count equals `len`.
+pub(crate) fn page_mask_window(
     nulls: Option<BitSlice<'_>>,
     offset: usize,
     len: usize,
     valid: usize,
 ) -> Result<Option<BitSlice<'_>>> {
-    Ok(nulls
-        .filter(|_| valid != len)
-        .map(|m| {
-            // SAFETY: crate-internal page planners derive `valid` directly from
-            // `m`'s verified window `[offset, offset + len)` immediately prior.
-            unsafe { m.window_with_valid_unchecked(offset, len, valid) }
-        })
-        .transpose()?)
+    mask_window(nulls.filter(|_| valid != len), offset, len)
 }
 
 #[inline]

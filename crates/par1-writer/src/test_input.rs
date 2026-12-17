@@ -96,7 +96,11 @@ fn ir_schema(schema: &ArrowSchema) -> Result<IrSchema> {
 
 struct TestBufOwner(Buffer);
 
-// SAFETY: `arrow_buffer::Buffer` is a reference-counted immutable heap buffer.
+// SAFETY: [invariant] `arrow_buffer::Buffer` is a reference-counted immutable heap buffer.
+#[expect(
+    unsafe_code,
+    reason = "test BufOwner adapter over arrow_buffer::Buffer"
+)]
 unsafe impl BufOwner for TestBufOwner {
     fn bytes(&self) -> &[u8] {
         self.0.as_slice()

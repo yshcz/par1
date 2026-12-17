@@ -2,12 +2,14 @@
 
 mod nested;
 pub(crate) mod payload;
+mod validity;
 
 use std::sync::Arc;
 
 use crate::levels::Levels;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{get_bit, set_bit};
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::{IrBuf, RawBuf};
 use par1_ir::column::Scalar;
 use par1_ir::mask::valid_runs;
@@ -369,12 +371,7 @@ pub(super) fn typed_slice<T: Scalar>(bytes: &[u8], offset: usize, len: usize) ->
         .filter(|&e| e <= bytes.len())
         .ok_or_else(|| invalid("typed scalar buffer window"))?;
     let start = offset * size_of::<T>();
-    // SAFETY: `T: Scalar` is sealed to padding-free native types.
-    let (head, slice, tail) = unsafe { bytes[start..end].align_to::<T>() };
-    if !head.is_empty() || !tail.is_empty() {
-        return Err(invalid("aligned scalar buffer"));
-    }
-    Ok(slice)
+    T::try_from_pod_bytes(&bytes[start..end]).ok_or_else(|| invalid("aligned scalar buffer"))
 }
 
 fn read_dict_key(
@@ -564,51 +561,14 @@ pub(super) fn build_validity(
     if len == 0 {
         return Ok(None);
     }
-    let mut bits = vec![0_u8; len.div_ceil(8)];
-    let mut nulls = 0_usize;
+    let mut bits = BitBuilder::try_with_capacity(len)?;
     for row in 0..len {
-        let valid = is_valid(row);
-        set_bit(&mut bits, row, valid);
-        nulls += usize::from(!valid);
+        bits.append(is_valid(row));
     }
-    // SAFETY: `nulls` was just tallied over every row in `0..len`.
-    Ok(unsafe { Validity::with_null_count_unchecked(RawBuf::from_vec(bits), 0, len, nulls)? })
+    Ok(bits.finish_validity())
 }
 
-fn validity_window<C: ColumnInput>(input: C, start: usize, len: usize) -> Result<Option<Validity>> {
-    if len == 0 {
-        return Ok(None);
-    }
-    let Some((buf, bit_offset)) = input.validity_buf() else {
-        return Ok(None);
-    };
-    let Some(mask) = input.validity() else {
-        return Err(invalid("validity mask matching validity_buf"));
-    };
-    let windowed = mask.window(start, len)?;
-    let nulls = windowed.null_count();
-    if nulls == 0 {
-        return Ok(None);
-    }
-    let shifted = bit_offset
-        .checked_add(start)
-        .ok_or_else(|| invalid("validity bit offset overflow"))?;
-    let raw = input.to_raw_buf(buf);
-    let same_backing = bit_offset == mask.offset()
-        && raw
-            .as_bytes()
-            .get(..mask.bytes().len())
-            .is_some_and(|prefix| std::ptr::eq(prefix, mask.bytes()));
-    if same_backing {
-        // SAFETY: `mask.bytes()` stayed borrowed as an immutable `&[u8]` from
-        // the direct popcount through the pointer+length match above, and
-        // `bit_offset == mask.offset()`, so `[shifted, shifted + len)` in `raw`
-        // contains the exact `nulls` zero bits just counted.
-        Ok(unsafe { Validity::with_null_count_unchecked(raw, shifted, len, nulls)? })
-    } else {
-        Ok(Validity::try_new(raw, shifted, len)?)
-    }
-}
+use validity::validity_window;
 
 fn flat_values<C: ColumnInput>(input: C, offset: usize, len: usize) -> Result<FlatLeafValues> {
     let end = offset

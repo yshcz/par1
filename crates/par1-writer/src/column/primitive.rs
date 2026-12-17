@@ -26,7 +26,7 @@ use super::encoding::{delta_layout, fallback_encoding};
 use super::fixed::{FallbackEncoding, FixedCodec, FixedColumnEncoder, PageObserver};
 #[cfg(target_endian = "little")]
 use super::input::borrow_raw;
-use super::input::{Borrowed, known_mask_window, mask_window};
+use super::input::{Borrowed, mask_window, page_mask_window};
 use super::values::{
     AppendFn, PageStats, ValueEncoder, mark_seen_keys, min_max_encoding, page_row_limit,
     plain_page_rows,
@@ -92,16 +92,7 @@ pub(crate) trait PhysicalValue:
         is_float: bool,
     ) -> Option<(Self, Self, u64)> {
         if is_float {
-            const {
-                assert!(size_of::<Self>() == size_of::<Self::Float>());
-                assert!(align_of::<Self>() == align_of::<Self::Float>());
-            }
-            // SAFETY: `Self` (`i32`/`i64`) and `Self::Float` (`f32`/`f64`) are
-            // padding-free scalars of identical size and alignment with all
-            // bit patterns valid.
-            let floats = unsafe {
-                std::slice::from_raw_parts(values.as_ptr().cast::<Self::Float>(), values.len())
-            };
+            let floats = <Self as par1_ir::Pod>::cast_pod_slice::<Self::Float>(values);
             Self::Float::min_max_values(floats, false)
                 .map(|(lo, hi, n)| (Self::from_float(lo), Self::from_float(hi), n))
         } else {
@@ -712,8 +703,8 @@ fn append_native_u32(
     valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let selection = known_mask_window(array.validity(), offset, len, valid)?;
-    plain::encode(&values[offset..offset + len], selection, out);
+    let selection = page_mask_window(array.validity(), offset, len, valid)?;
+    plain::encode_with_valid(&values[offset..offset + len], selection, valid, out);
     Ok(())
 }
 
@@ -726,8 +717,8 @@ fn append_native_u64(
     valid: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let selection = known_mask_window(array.validity(), offset, len, valid)?;
-    plain::encode(&values[offset..offset + len], selection, out);
+    let selection = page_mask_window(array.validity(), offset, len, valid)?;
+    plain::encode_with_valid(&values[offset..offset + len], selection, valid, out);
     Ok(())
 }
 
@@ -750,18 +741,14 @@ where
     match size_of::<S::Native>() {
         4 => {
             const { assert!(size_of::<S::Native>() != 4 || align_of::<S::Native>() == 4) };
-            // SAFETY: `S::Native` is a sealed padding-free `Scalar` of size and align 4,
-            // and `to_le_bytes` matches `u32::to_le_bytes` for `i32`/`u32`/`f32`.
-            let raw =
-                unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), values.len()) };
+            let raw = <u32 as par1_ir::Pod>::try_from_pod_bytes(par1_ir::Pod::as_pod_bytes(values))
+                .expect("4-byte aligned native scalar slice");
             append_native_u32(array, raw, offset, len, valid, out)
         }
         8 => {
             const { assert!(size_of::<S::Native>() != 8 || align_of::<S::Native>() == 8) };
-            // SAFETY: `S::Native` is a sealed padding-free `Scalar` of size and align 8,
-            // and `to_le_bytes` matches `u64::to_le_bytes` for `i64`/`u64`/`f64`.
-            let raw =
-                unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u64>(), values.len()) };
+            let raw = <u64 as par1_ir::Pod>::try_from_pod_bytes(par1_ir::Pod::as_pod_bytes(values))
+                .expect("8-byte aligned native scalar slice");
             append_native_u64(array, raw, offset, len, valid, out)
         }
         _ => unreachable!("primitive native widths are 4 or 8"),
@@ -787,26 +774,18 @@ where
         return Ok(());
     }
     let values = &all[offset..offset + len];
-    let selection = known_mask_window(array.validity(), offset, len, valid)?;
-    const { assert!(size_of::<P::PlainBytes>() == size_of::<P>()) };
+    let selection = page_mask_window(array.validity(), offset, len, valid)?;
     let width = size_of::<P>();
     let total = valid * width;
     let start = out.len();
-    out.reserve(total);
-    // SAFETY: `out` has capacity for `start + total` bytes and `valid_runs`
-    // yields exactly `valid` indices within `0..len`.
-    unsafe {
-        let mut dst = out.as_mut_ptr().add(start);
-        for (s, e) in valid_runs(selection, len) {
-            for &v in &values[s..e] {
-                dst.cast::<P::PlainBytes>()
-                    .write_unaligned(convert(v).plain_bytes());
-                dst = dst.add(width);
-            }
+    out.resize(start + total, 0);
+    let mut dst_chunks = out[start..start + total].chunks_exact_mut(width);
+    for (s, e) in valid_runs(selection, len) {
+        for (&v, dst) in values[s..e].iter().zip(&mut dst_chunks) {
+            convert(v).write_le(dst);
         }
-        debug_assert_eq!(dst.offset_from(out.as_ptr().add(start)) as usize, total);
-        out.set_len(start + total);
     }
+    debug_assert_eq!(dst_chunks.len(), 0);
     Ok(())
 }
 
@@ -831,9 +810,7 @@ where
         return Ok(&[]);
     }
     let raw = &all[offset..offset + len];
-    // SAFETY: `S::Native` and `P` are sealed padding-free `Scalar` types with
-    // identical size and alignment and all bit patterns valid.
-    let values = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<P>(), raw.len()) };
+    let values = <S::Native as par1_ir::Pod>::cast_pod_slice::<P>(raw);
 
     match mask_window(array.validity().filter(|_| has_nulls), offset, len)? {
         Some(mask) => {
@@ -868,19 +845,10 @@ where
     let valid = mask.map_or(len, |m| m.valid_count());
     scratch.clear();
     scratch.reserve(valid);
-    // SAFETY: `scratch` has capacity for at least `valid` elements and
-    // `valid_runs` yields exactly `valid` indices within `0..len`.
-    unsafe {
-        let mut dst = scratch.as_mut_ptr();
-        for (s, e) in valid_runs(mask, len) {
-            for &v in &values[s..e] {
-                dst.write(convert(v));
-                dst = dst.add(1);
-            }
-        }
-        debug_assert_eq!(dst.offset_from(scratch.as_ptr()) as usize, valid);
-        scratch.set_len(valid);
+    for (s, e) in valid_runs(mask, len) {
+        scratch.extend(values[s..e].iter().map(|&v| convert(v)));
     }
+    debug_assert_eq!(scratch.len(), valid);
 
     Ok(scratch)
 }
