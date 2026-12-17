@@ -5,6 +5,7 @@ use super::hash::{
     short_words_unchecked, view_inline_words,
 };
 use super::prefetch;
+use crate::dispatch::{CpuToken, KernelRunner};
 use crate::plain::bytes::{Pairs, Spans, ViewSlices, Window, check_offsets, check_pairs};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
@@ -55,7 +56,14 @@ const PREFETCH_DISTANCE: usize = 8;
 /// Tag of a value equal to the one before it, which is not looked up.
 const SAME_AS_PREVIOUS: u32 = 0;
 
-const MIN_BITS: u32 = 10;
+const MIN_BITS: u32 = 6;
+
+#[cfg(target_arch = "x86_64")]
+const TZ4: [u8; 16] = [0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0];
+
+/// `m.bit_width()` for each 4-bit mask `m` in `0..16` (highest set bit index plus one, or 0).
+#[cfg(target_arch = "x86_64")]
+const BW4: [u8; 16] = [0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4];
 
 /// Bucket positions come from the 28 hash bits of the tag.
 const MAX_BITS: u32 = 26;
@@ -114,12 +122,12 @@ impl Bucket {
                 return self.find_inline_lanes(tag, word);
             }
 
-            // SAFETY: SSE2 is part of the x86_64 baseline, and each load reads 4 `u32` or
-            // 2 `u64` of a field array
+            // SAFETY: SSE2 is part of the x86_64 baseline; `Bucket` is 64-byte aligned,
+            // placing `tags` at offset 0 and `words` at offset 32 (both 16-byte aligned).
             let m = unsafe {
-                let t = _mm_loadu_si128(self.tags.as_ptr().cast());
-                let w0 = _mm_castsi128_ps(_mm_loadu_si128(self.words.as_ptr().cast()));
-                let w1 = _mm_castsi128_ps(_mm_loadu_si128(self.words.as_ptr().add(2).cast()));
+                let t = _mm_load_si128(self.tags.as_ptr().cast());
+                let w0 = _mm_castsi128_ps(_mm_load_si128(self.words.as_ptr().cast()));
+                let w1 = _mm_castsi128_ps(_mm_load_si128(self.words.as_ptr().add(2).cast()));
                 // The low and the high halves of the words, lane by lane: a word is equal
                 // if both of its halves are
                 let lo = _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(w0, w1));
@@ -131,10 +139,14 @@ impl Bucket {
                     ),
                     _mm_cmpeq_epi32(t, _mm_set1_epi32(tag as i32)),
                 );
-                _mm_movemask_ps(_mm_castsi128_ps(eq)) as u32
+                _mm_movemask_ps(_mm_castsi128_ps(eq)) as usize
             };
 
-            (m != 0).then(|| self.keys[m.trailing_zeros() as usize & (LANES - 1)] - 1)
+            // SAFETY: `_mm_movemask_ps` yields a 4-bit mask in `0..16`, and `TZ4` maps it to `0..4`.
+            (m != 0).then(|| unsafe {
+                let lane = usize::from(*TZ4.get_unchecked(m));
+                *self.keys.get_unchecked(lane) - 1
+            })
         }
 
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -172,16 +184,16 @@ impl Bucket {
         {
             use std::arch::x86_64::*;
 
-            // SAFETY: as in `find_inline`
-            let m = unsafe {
-                let t = _mm_loadu_si128(self.tags.as_ptr().cast());
-                _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+            // SAFETY: `Bucket` is 64-byte aligned (`tags` at offset 0) and `_mm_movemask_ps`
+            // produces a 4-bit index in `0..16`.
+            unsafe {
+                let t = _mm_load_si128(self.tags.as_ptr().cast());
+                let m = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
                     t,
                     _mm_set1_epi32(tag as i32),
-                )))
-            };
-
-            (m as u32).bit_width()
+                ))) as usize;
+                u32::from(*BW4.get_unchecked(m))
+            }
         }
 
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -426,37 +438,33 @@ impl ByteDictionary {
 
     fn intern_spans<S: Spans>(&mut self, spans: S, data: &[u8], keys: &mut Vec<u32>) -> Result<()> {
         let n = spans.count();
+        if n == 0 {
+            return Ok(());
+        }
         let mut scratch = Scratch {
             tags: [0; BLOCK],
             words: [0; BLOCK],
             found: [0; BLOCK],
         };
+        let mut chunk_out = [0u32; BLOCK];
 
         let base = keys.len();
-        keys.resize(base + n, 0);
+        keys.reserve(n);
         let mut prev = Prev::default();
         let mut last = 0;
         let mut offset = 0usize;
         while offset < n {
             let chunk_len = (n - offset).min(BLOCK);
             let spans = spans.sub(offset, offset + chunk_len);
-            if let Err(e) = self.ensure_capacity(chunk_len) {
-                keys.truncate(base);
-                return Err(e);
-            }
-            let Some(data_len) = spans.try_data_len() else {
-                keys.truncate(base);
-                return Err(ParquetError::general("dictionary page larger than 4 GiB"));
-            };
-            let Some(bytes) = data_len.checked_add(4 * chunk_len) else {
-                keys.truncate(base);
-                return Err(ParquetError::general("dictionary page larger than 4 GiB"));
-            };
-            if let Err(e) = self.ensure_page(bytes) {
-                keys.truncate(base);
-                return Err(e);
-            }
-            let out = &mut keys[base + offset..base + offset + chunk_len];
+            self.ensure_capacity(chunk_len)?;
+            let data_len = spans
+                .try_data_len()
+                .ok_or_else(|| ParquetError::general("dictionary page larger than 4 GiB"))?;
+            let bytes = data_len
+                .checked_add(4 * chunk_len)
+                .ok_or_else(|| ParquetError::general("dictionary page larger than 4 GiB"))?;
+            self.ensure_page(bytes)?;
+            let out = &mut chunk_out[..chunk_len];
             self.page.reserve(bytes);
             let runs = looks_like_runs(spans, data);
 
@@ -510,10 +518,23 @@ impl ByteDictionary {
                 }
             }
 
-            last = out[out.len() - 1];
+            // SAFETY: `keys.reserve(n)` guaranteed room for `n` elements starting at `base`,
+            // and `offset + chunk_len <= n`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    out.as_ptr(),
+                    keys.as_mut_ptr().add(base + offset),
+                    chunk_len,
+                );
+            }
+            last = out[chunk_len - 1];
             offset += chunk_len;
         }
 
+        // SAFETY: every chunk covering `base..base + n` was copied above.
+        unsafe {
+            keys.set_len(base + n);
+        }
         Ok(())
     }
 
@@ -600,9 +621,52 @@ impl ByteDictionary {
         spans: S,
         data: &[u8],
         out: &mut [u32],
+        scratch: &mut Scratch,
+    ) {
+        struct Runner<'a, S: Spans, const PREFETCH: bool> {
+            dict: &'a mut ByteDictionary,
+            spans: S,
+            data: &'a [u8],
+            out: &'a mut [u32],
+            scratch: &'a mut Scratch,
+        }
+        impl<S: Spans, const PREFETCH: bool> KernelRunner for Runner<'_, S, PREFETCH> {
+            type Output = ();
+
+            #[inline(always)]
+            fn run<C: CpuToken>(self, token: C) {
+                self.dict.mid_block_tier::<S, PREFETCH, C>(
+                    self.spans,
+                    self.data,
+                    self.out,
+                    self.scratch,
+                    token,
+                );
+            }
+        }
+        crate::dispatch_tiers!(
+            Runner::<S, PREFETCH> {
+                dict: self,
+                spans,
+                data,
+                out,
+                scratch,
+            };
+            when !cfg!(miri) => Avx2FastBmi2, Avx2Popcnt, Baseline
+        );
+    }
+
+    #[inline(always)]
+    fn mid_block_tier<S: Spans, const PREFETCH: bool, C: CpuToken>(
+        &mut self,
+        spans: S,
+        data: &[u8],
+        out: &mut [u32],
         Scratch { tags, words, .. }: &mut Scratch,
+        token: C,
     ) {
         let n = out.len();
+        assert_eq!(spans.count(), n);
         let (tags, words) = (&mut tags[..n], &mut words[..n]);
         let seed = self.seed;
         for ((s, e), t) in spans.iter().zip(tags.iter_mut()) {
@@ -617,47 +681,63 @@ impl ByteDictionary {
             *t = tag(hash_head_tail(head, tail, len, &seed), len);
         }
         let buckets = self.buckets.as_slice();
+        assert!(self.bits >= MIN_BITS && buckets.len() == 1usize << self.bits);
         let shift = 32 - self.bits;
-        for (i, ((&t, w), o)) in tags
-            .iter()
-            .zip(words.iter_mut())
-            .zip(out.iter_mut())
-            .enumerate()
-        {
-            if PREFETCH && let Some(&t) = tags.get(i + PREFETCH_DISTANCE) {
-                prefetch(&buckets[(t >> shift) as usize]);
+        if PREFETCH {
+            for &t in &tags[..n.min(PREFETCH_DISTANCE)] {
+                // SAFETY: `self.bits >= MIN_BITS` with `buckets.len() == 1 << self.bits`.
+                unsafe {
+                    prefetch(buckets.get_unchecked((t >> shift) as usize));
+                }
             }
-            let b = &buckets[(t >> shift) as usize];
-            let l = b.find_tag(t);
-            let lane = (l.wrapping_sub(1) as usize) & (LANES - 1);
-            // No stored value has `u32::MAX` bytes
-            *w = if l == 0 { u64::MAX } else { b.words[lane] };
-            *o = b.keys[lane].wrapping_sub(1);
         }
+        let pre_end = n.saturating_sub(PREFETCH_DISTANCE);
+        for i in 0..n {
+            // SAFETY: `i < n == tags.len() == words.len() == out.len()`, and bucket indices fit.
+            unsafe {
+                if PREFETCH && i < pre_end {
+                    let ahead = *tags.get_unchecked(i + PREFETCH_DISTANCE);
+                    prefetch(buckets.get_unchecked((ahead >> shift) as usize));
+                }
+                let t = *tags.get_unchecked(i);
+                let b = buckets.get_unchecked((t >> shift) as usize);
+                let l = b.find_tag(t);
+                let lane = (l.wrapping_sub(1) as usize) & (LANES - 1);
+                *words.get_unchecked_mut(i) = if l == 0 {
+                    u64::MAX
+                } else {
+                    *b.words.get_unchecked(lane)
+                };
+                *out.get_unchecked_mut(i) = b.keys.get_unchecked(lane).wrapping_sub(1);
+            }
+        }
+        if PREFETCH {
+            let page = self.page.as_slice();
+            for &w in &words[..n.min(PREFETCH_DISTANCE)] {
+                if let Some(p) = page.get(w as u32 as usize) {
+                    prefetch(p);
+                }
+            }
+        }
+        let dptr = data.as_ptr();
         for (i, (s, e)) in spans.iter().enumerate() {
             let len = e - s;
             let page = self.page.as_slice();
-            if PREFETCH
-                && let Some(&w) = words.get(i + PREFETCH_DISTANCE)
-                && let Some(p) = page.get(w as u32 as usize)
-            {
-                prefetch(p);
+            if PREFETCH && i < pre_end {
+                // SAFETY: `i + PREFETCH_DISTANCE < n == words.len()`.
+                let w = unsafe { *words.get_unchecked(i + PREFETCH_DISTANCE) };
+                if let Some(p) = page.get(w as u32 as usize) {
+                    prefetch(p);
+                }
             }
-            let (start, stored_len) = (words[i] as u32 as usize, (words[i] >> 32) as usize);
+            // SAFETY: `i < n == words.len()`.
+            let word = unsafe { *words.get_unchecked(i) };
+            let (start, stored_len) = (word as u32 as usize, (word >> 32) as usize);
             let eq = stored_len == len && {
                 debug_assert!(start + stored_len <= page.len());
-                // SAFETY: as above for `data`. The lane's tag has the long class, so its
-                // word is the start and length of a value in the page, and that length
-                // is `len`, of 16 to 32 bytes; a lane-less word has no such length
-                let [h, t, ph, pt] = unsafe {
-                    [
-                        load16(data, s),
-                        load16(data, e - 16),
-                        load16(page, start),
-                        load16(page, start + len - 16),
-                    ]
-                };
-                ((h[0] ^ ph[0]) | (h[1] ^ ph[1]) | (t[0] ^ pt[0]) | (t[1] ^ pt[1])) == 0
+                // SAFETY: `data[s..e]` and `page[start..start + len]` are valid slices of
+                // `len` in `16..=32` bytes.
+                unsafe { eq_mid_bytes(dptr.add(s), page.as_ptr().add(start), len, token) }
             };
             if !eq {
                 // Lookups after an insert may have missed it, but no stored value moved
@@ -794,21 +874,23 @@ impl ByteDictionary {
         buffers: &[&[u8]],
         keys: &mut Vec<u32>,
     ) -> Result<()> {
+        if views.is_empty() {
+            return Ok(());
+        }
         let base = keys.len();
-        keys.resize(base + views.len(), 0);
+        keys.reserve(views.len());
         let mut scratch = Scratch {
             tags: [0; BLOCK],
             words: [0; BLOCK],
             found: [0; BLOCK],
         };
+        let mut chunk_out = [0u32; BLOCK];
         // Made for the first block that needs it: blocks of inline views do not
         let mut values: Option<[&[u8]; BLOCK]> = None;
+        let mut offset = 0usize;
 
-        for (chunk, out) in views.chunks(BLOCK).zip(keys[base..].chunks_mut(BLOCK)) {
-            if let Err(e) = self.ensure_capacity(chunk.len()) {
-                keys.truncate(base);
-                return Err(e);
-            }
+        for chunk in views.chunks(BLOCK) {
+            self.ensure_capacity(chunk.len())?;
 
             let (mut bytes, mut min_len, mut max_len) = (0usize, usize::MAX, 0usize);
 
@@ -819,16 +901,14 @@ impl ByteDictionary {
                 max_len = max_len.max(len);
             }
 
-            if let Err(e) = self.ensure_page(bytes) {
-                keys.truncate(base);
-                return Err(e);
-            }
+            self.ensure_page(bytes)?;
 
             self.page.reserve(bytes);
+            let out = &mut chunk_out[..chunk.len()];
             let prefetch = self.buckets.len() * size_of::<Bucket>() > PREFETCH_TABLE_BYTES;
             let far =
                 self.buckets.len() * size_of::<Bucket>() + self.page.len() > MID_PREFETCH_BYTES;
-            let res = if max_len <= INLINE_LEN {
+            if max_len <= INLINE_LEN {
                 if prefetch {
                     self.view_inline_block_prefetch(chunk, out, &mut scratch);
                 } else if self.sparse() {
@@ -836,26 +916,34 @@ impl ByteDictionary {
                 } else {
                     self.view_inline_block_fused::<false>(chunk, out);
                 }
-                Ok(())
             } else if MID_LENS.contains(&min_len) && MID_LENS.contains(&max_len) {
                 let values = &mut values.get_or_insert([&[]; BLOCK])[..chunk.len()];
                 if far {
-                    self.view_mid_block::<true>(chunk, buffers, out, &mut scratch, values)
+                    self.view_mid_block::<true>(chunk, buffers, out, &mut scratch, values)?;
                 } else {
-                    self.view_mid_block::<false>(chunk, buffers, out, &mut scratch, values)
+                    self.view_mid_block::<false>(chunk, buffers, out, &mut scratch, values)?;
                 }
             } else if far {
-                self.view_mixed_block::<true>(chunk, buffers, out, &mut scratch)
+                self.view_mixed_block::<true>(chunk, buffers, out, &mut scratch)?;
             } else {
-                self.view_mixed_block::<false>(chunk, buffers, out, &mut scratch)
-            };
-
-            if let Err(e) = res {
-                keys.truncate(base);
-                return Err(e);
+                self.view_mixed_block::<false>(chunk, buffers, out, &mut scratch)?;
             }
+
+            // SAFETY: `keys.reserve(views.len())` guaranteed capacity for `offset + chunk.len()`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    out.as_ptr(),
+                    keys.as_mut_ptr().add(base + offset),
+                    chunk.len(),
+                );
+            }
+            offset += chunk.len();
         }
 
+        // SAFETY: every chunk covering `base..base + views.len()` was copied above.
+        unsafe {
+            keys.set_len(base + views.len());
+        }
         Ok(())
     }
 
@@ -942,8 +1030,54 @@ impl ByteDictionary {
         chunk: &[u128],
         buffers: &[&'b [u8]],
         out: &mut [u32],
+        scratch: &mut Scratch,
+        values: &mut [&'b [u8]],
+    ) -> Result<()> {
+        struct Runner<'a, 'b, const PREFETCH: bool> {
+            dict: &'a mut ByteDictionary,
+            chunk: &'a [u128],
+            buffers: &'a [&'b [u8]],
+            out: &'a mut [u32],
+            scratch: &'a mut Scratch,
+            values: &'a mut [&'b [u8]],
+        }
+        impl<const PREFETCH: bool> KernelRunner for Runner<'_, '_, PREFETCH> {
+            type Output = Result<()>;
+
+            #[inline(always)]
+            fn run<C: CpuToken>(self, token: C) -> Result<()> {
+                self.dict.view_mid_block_tier::<PREFETCH, C>(
+                    self.chunk,
+                    self.buffers,
+                    self.out,
+                    self.scratch,
+                    self.values,
+                    token,
+                )
+            }
+        }
+        crate::dispatch_tiers!(
+            Runner::<PREFETCH> {
+                dict: self,
+                chunk,
+                buffers,
+                out,
+                scratch,
+                values,
+            };
+            when !cfg!(miri) => Avx2FastBmi2, Avx2Popcnt, Baseline
+        )
+    }
+
+    #[inline(always)]
+    fn view_mid_block_tier<'b, const PREFETCH: bool, C: CpuToken>(
+        &mut self,
+        chunk: &[u128],
+        buffers: &[&'b [u8]],
+        out: &mut [u32],
         Scratch { tags, words, .. }: &mut Scratch,
         values: &mut [&'b [u8]],
+        token: C,
     ) -> Result<()> {
         let n = chunk.len();
         let (tags, words) = (&mut tags[..n], &mut words[..n]);
@@ -958,46 +1092,58 @@ impl ByteDictionary {
             *v = value;
         }
         let buckets = self.buckets.as_slice();
+        assert!(self.bits >= MIN_BITS && buckets.len() == 1usize << self.bits);
         let shift = 32 - self.bits;
-        for (i, ((&t, w), o)) in tags
-            .iter()
-            .zip(words.iter_mut())
-            .zip(out.iter_mut())
-            .enumerate()
-        {
-            if PREFETCH && let Some(&t) = tags.get(i + PREFETCH_DISTANCE) {
-                prefetch(&buckets[(t >> shift) as usize]);
+        let pre_end = n.saturating_sub(PREFETCH_DISTANCE);
+        if PREFETCH {
+            for &t in &tags[..n.min(PREFETCH_DISTANCE)] {
+                // SAFETY: `self.bits >= MIN_BITS` with `buckets.len() == 1 << self.bits`.
+                unsafe {
+                    prefetch(buckets.get_unchecked((t >> shift) as usize));
+                }
             }
-            let b = &buckets[(t >> shift) as usize];
-            let l = b.find_tag(t);
-            let lane = (l.wrapping_sub(1) as usize) & (LANES - 1);
-            // No stored value has `u32::MAX` bytes
-            *w = if l == 0 { u64::MAX } else { b.words[lane] };
-            *o = b.keys[lane].wrapping_sub(1);
+        }
+        for i in 0..n {
+            // SAFETY: `i < n == tags.len() == words.len() == out.len()`, and bucket indices fit.
+            unsafe {
+                if PREFETCH && i < pre_end {
+                    let ahead = *tags.get_unchecked(i + PREFETCH_DISTANCE);
+                    prefetch(buckets.get_unchecked((ahead >> shift) as usize));
+                }
+                let t = *tags.get_unchecked(i);
+                let b = buckets.get_unchecked((t >> shift) as usize);
+                let l = b.find_tag(t);
+                let lane = (l.wrapping_sub(1) as usize) & (LANES - 1);
+                *words.get_unchecked_mut(i) = if l == 0 {
+                    u64::MAX
+                } else {
+                    *b.words.get_unchecked(lane)
+                };
+                *out.get_unchecked_mut(i) = b.keys.get_unchecked(lane).wrapping_sub(1);
+            }
+        }
+        if PREFETCH {
+            let page = self.page.as_slice();
+            for &w in &words[..n.min(PREFETCH_DISTANCE)] {
+                if let Some(p) = page.get(w as u32 as usize) {
+                    prefetch(p);
+                }
+            }
         }
         for (i, &value) in values.iter().enumerate() {
             let len = value.len();
             let page = self.page.as_slice();
             if PREFETCH
-                && let Some(&w) = words.get(i + PREFETCH_DISTANCE)
-                && let Some(p) = page.get(w as u32 as usize)
+                && i < pre_end
+                && let Some(p) = page.get(words[i + PREFETCH_DISTANCE] as u32 as usize)
             {
                 prefetch(p);
             }
             let (start, stored_len) = (words[i] as u32 as usize, (words[i] >> 32) as usize);
             let eq = stored_len == len && {
                 debug_assert!(start + stored_len <= page.len());
-                // SAFETY: `value` has `len` bytes, 16 to 32. As in `mid_block`, a word
-                // with that length is the start and length of a value in the page
-                let [h, t, ph, pt] = unsafe {
-                    [
-                        load16(value, 0),
-                        load16(value, len - 16),
-                        load16(page, start),
-                        load16(page, start + len - 16),
-                    ]
-                };
-                ((h[0] ^ ph[0]) | (h[1] ^ ph[1]) | (t[0] ^ pt[0]) | (t[1] ^ pt[1])) == 0
+                // SAFETY: `value` and `page[start..start + len]` are valid slices of `16..=32` bytes.
+                unsafe { eq_mid_bytes(value.as_ptr(), page.as_ptr().add(start), len, token) }
             };
             if !eq {
                 // Lookups after an insert may have missed it, but no stored value moved
@@ -1355,6 +1501,51 @@ static WIDE_MASKS: [u8; 2 * WIDE] = {
     m
 };
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn is_zero_128_avx2(x: std::arch::x86_64::__m128i) -> bool {
+    std::arch::x86_64::_mm_testz_si128(x, x) != 0
+}
+
+/// Equality of two slices of `len` bytes (`16..=32`) via overlapping 16-byte loads.
+///
+/// # Safety
+///
+/// `len` is in `16..=32`, and `a` and `b` are readable for `len` bytes.
+#[inline(always)]
+unsafe fn eq_mid_bytes<C: CpuToken>(a: *const u8, b: *const u8, len: usize, _token: C) -> bool {
+    debug_assert!(MID_LENS.contains(&len));
+    let tail = len - 16;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline on x86_64 and caller guarantees `len` readable bytes.
+        unsafe {
+            let dh = _mm_xor_si128(_mm_loadu_si128(a.cast()), _mm_loadu_si128(b.cast()));
+            let dt = _mm_xor_si128(
+                _mm_loadu_si128(a.add(tail).cast()),
+                _mm_loadu_si128(b.add(tail).cast()),
+            );
+            let d = _mm_or_si128(dh, dt);
+            if C::HAS_AVX2 {
+                is_zero_128_avx2(d)
+            } else {
+                _mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_setzero_si128())) == 0xffff
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: caller guarantees `len` readable bytes at `a` and `b`.
+    unsafe {
+        let ah = a.cast::<u128>().read_unaligned();
+        let at = a.add(tail).cast::<u128>().read_unaligned();
+        let bh = b.cast::<u128>().read_unaligned();
+        let bt = b.add(tail).cast::<u128>().read_unaligned();
+        ((ah ^ bh) | (at ^ bt)) == 0
+    }
+}
+
 /// Whether the `len` bytes at `a[i..]` and `b[j..]` are equal, `len <= WIDE`.
 ///
 /// # Safety
@@ -1489,8 +1680,7 @@ fn is_mid<S: Spans>(spans: S, data_len: usize) -> bool {
         return false;
     }
 
-    let (min, max) = spans.len_range();
-    MID_LENS.contains(&min) && MID_LENS.contains(&max)
+    spans.all_lens_in(*MID_LENS.start(), *MID_LENS.end())
 }
 
 /// The little-endian words of the 16 bytes at `at` of `data`.
@@ -1514,25 +1704,28 @@ unsafe fn load16(data: &[u8], at: usize) -> [u64; 2] {
 /// Whether most values of a block equal the value before them, from a sample.
 fn looks_like_runs<S: Spans>(spans: S, data: &[u8]) -> bool {
     const SAMPLES: usize = 8;
+    const MAX_MISSES: usize = SAMPLES - (SAMPLES * 3).div_ceil(4);
     let n = spans.count();
 
     if n < 2 * SAMPLES {
         return false;
     }
 
-    let value = |i: usize| {
-        let (s, e) = spans.span(i);
-        &data[s..e]
-    };
+    let step = n / SAMPLES;
+    let mut misses = 0usize;
+    for k in 0..SAMPLES {
+        let i = k * step;
+        let (s0, e0) = spans.span(i);
+        let (s1, e1) = spans.span(i + 1);
+        if e0 - s0 != e1 - s1 || !bytes_eq(&data[s0..e0], &data[s1..e1]) {
+            misses += 1;
+            if misses > MAX_MISSES {
+                return false;
+            }
+        }
+    }
 
-    let equal = (0..SAMPLES)
-        .filter(|k| {
-            let i = k * (n / SAMPLES);
-            bytes_eq(value(i), value(i + 1))
-        })
-        .count();
-
-    equal * 4 >= SAMPLES * 3
+    true
 }
 
 /// The tag of a value of `len` bytes with hash `h`: 28 hash bits and the class.
@@ -2054,6 +2247,10 @@ mod tests {
                 intern_all::<i32>(&mut dict, &mut model, &values, 0, call_len);
                 assert!(!dict.full_hash);
                 assert_findable(&dict);
+                // `look_up_all` passes the full table to `intern_views` in `BLOCK`-sized
+                // chunks; match that headroom first so `bits` stays fixed across the probe
+                // when `call_len < BLOCK` left `len` within `BLOCK` of half capacity.
+                dict.reserve(BLOCK);
                 let (len, bits) = (dict.len(), dict.bits);
 
                 force_full_hash(&mut dict);
@@ -2669,5 +2866,104 @@ mod tests {
         };
         assert!(dict.intern_spans(multi_block, data, &mut keys).is_err());
         assert_eq!(keys, [42, 99]);
+    }
+
+    #[test]
+    fn masked_eq_and_mid_eq_match_slices() {
+        struct Check;
+        impl KernelRunner for Check {
+            type Output = ();
+
+            #[inline(always)]
+            fn run<C: CpuToken>(self, token: C) {
+                for len in 0..=WIDE {
+                    let mut a = vec![0x3Cu8; WIDE + 3];
+                    let mut b = vec![0x3Cu8; WIDE + 3];
+                    for k in 0..len {
+                        let byte = ((k * 41 + 7) & 0xff) as u8;
+                        a[1 + k] = byte;
+                        b[2 + k] = byte;
+                    }
+                    // Differing trailing bytes past `len` must be ignored.
+                    for k in len..WIDE {
+                        a[1 + k] = 0xAA;
+                        b[2 + k] = 0x55;
+                    }
+                    // SAFETY: `a` and `b` hold `WIDE` readable bytes from offsets 1 and 2.
+                    assert!(unsafe { masked_eq(&a, 1, &b, 2, len) });
+                    if MID_LENS.contains(&len) {
+                        // SAFETY: `len` is in `16..=32` and within both slices.
+                        assert!(unsafe {
+                            eq_mid_bytes(a.as_ptr().add(1), b.as_ptr().add(2), len, token)
+                        });
+                    }
+                    for flip in 0..len {
+                        b[2 + flip] ^= 0x81;
+                        // SAFETY: as above.
+                        assert!(!unsafe { masked_eq(&a, 1, &b, 2, len) });
+                        if MID_LENS.contains(&len) {
+                            // SAFETY: as above.
+                            assert!(!unsafe {
+                                eq_mid_bytes(a.as_ptr().add(1), b.as_ptr().add(2), len, token)
+                            });
+                        }
+                        b[2 + flip] ^= 0x81;
+                    }
+                }
+            }
+        }
+        crate::dispatch::Baseline.invoke(Check);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(tok) = crate::dispatch::Avx2Popcnt::detect() {
+            tok.invoke(Check);
+        }
+    }
+
+    #[test]
+    fn intern_small_and_large_dict_varied_utf8() {
+        use std::collections::HashMap;
+
+        for (distinct, min_len, max_len) in [(16, 16, 32), (16, 1, 8), (520, 20, 20), (400, 0, 80)]
+        {
+            let pool: Vec<Vec<u8>> = (0..distinct)
+                .map(|i| {
+                    let len = min_len + (i * 13) % (max_len - min_len + 1);
+                    let mut v = Vec::with_capacity(len);
+                    for j in 0..len {
+                        v.push(match (i + j) % 5 {
+                            0 => 0,
+                            1 => 0xC3,
+                            2 => 0xA9,
+                            _ => ((i.wrapping_mul(31) ^ j.wrapping_mul(17)) & 0xff) as u8,
+                        });
+                    }
+                    v
+                })
+                .collect();
+            let mut offsets = vec![0i32];
+            let mut data = Vec::new();
+            let mut expected_rows = Vec::new();
+            for r in 0..or_miri(1100usize, 80) {
+                let row = &pool[(r * 73 + 5) % pool.len()];
+                data.extend_from_slice(row);
+                offsets.push(data.len() as i32);
+                expected_rows.push(row.as_slice());
+            }
+            let mut dict = ByteDictionary::new();
+            let mut keys = Vec::new();
+            dict.intern_offsets(&offsets, &data, &mut keys).unwrap();
+            let mut model = HashMap::new();
+            let mut next = 0u32;
+            for (row, &k) in expected_rows.iter().zip(&keys) {
+                let want = *model.entry(*row).or_insert_with(|| {
+                    let id = next;
+                    next += 1;
+                    id
+                });
+                assert_eq!(k, want);
+                assert_eq!(dict.value(k), *row);
+            }
+            assert_eq!(dict.len(), model.len());
+        }
     }
 }

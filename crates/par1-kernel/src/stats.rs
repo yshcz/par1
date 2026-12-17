@@ -149,6 +149,27 @@ impl<'a> Extremes<'a> {
         (self.min_head, self.max_head)
     }
 
+    /// Cached common-prefix boundary `(depth, min, min_head, min_key, max_key)`.
+    #[inline(always)]
+    pub(crate) fn depth_state(&self) -> (usize, &'a [u8], u64, u64, u64) {
+        (
+            self.depth,
+            self.min,
+            self.min_head,
+            self.min_key,
+            self.max_key,
+        )
+    }
+
+    /// Replaces `max` with `value` (caller guarantees `value >= self.max`) and refreshes
+    /// the cached prefix depth and keys.
+    #[inline(always)]
+    pub(crate) fn advance_max(&mut self, value: &'a [u8]) {
+        debug_assert!(value >= self.max);
+        self.max = value;
+        self.rebase();
+    }
+
     /// Whether a value with [`prefix_key`] `head` lies strictly between `min` and `max`
     /// by that key alone, so that it changes neither.
     #[inline(always)]
@@ -160,6 +181,18 @@ impl<'a> Extremes<'a> {
     /// `value` and may include trailing slack bytes for fast 8-byte key loads.
     #[inline(always)]
     pub(crate) fn push_edge(&mut self, value: &'a [u8], head: u64, backing: &[u8]) {
+        self.push_edge_tier(value, head, backing, crate::dispatch::Baseline);
+    }
+
+    /// Like [`Self::push_edge`], using CPU features certified by `token`.
+    #[inline(always)]
+    pub(crate) fn push_edge_tier<C: CpuToken>(
+        &mut self,
+        value: &'a [u8],
+        head: u64,
+        backing: &[u8],
+        token: C,
+    ) {
         if head > self.max_head {
             // The first 8 bytes of the new max and the min differ
             (self.max, self.max_head) = (value, head);
@@ -168,16 +201,26 @@ impl<'a> Extremes<'a> {
             (self.min, self.min_head) = (value, head);
             (self.depth, self.min_key, self.max_key) = (0, head, self.max_head);
         } else if head == self.max_head || head == self.min_head {
-            self.push_tied(value, head, backing);
+            self.push_tied_tier(value, head, backing, token);
         }
     }
 
-    /// [`Self::push_edge`] of a value whose [`prefix_key`] equals that of `min` or `max`.
+    /// [`Self::push_edge_tier`] of a value whose [`prefix_key`] equals that of `min` or `max`.
     #[inline(always)]
-    fn push_tied(&mut self, value: &'a [u8], head: u64, backing: &[u8]) {
+    fn push_tied_tier<C: CpuToken>(
+        &mut self,
+        value: &'a [u8],
+        head: u64,
+        backing: &[u8],
+        token: C,
+    ) {
         let d = self.depth;
 
-        if value.len() < d || !same_prefix(value, self.min, d) {
+        // When `d >= 8`, both `min` and `max` share the first 8 bytes (`min_head == max_head`),
+        // so reaching `push_tied_tier` with `value.len() >= d` already confirms `value[..8] == min[..8]`.
+        if value.len() < d
+            || (d > 8 && !same_prefix_tier(&value[8..], &self.min[8..], d - 8, token))
+        {
             return self.push_outside(value);
         }
 
@@ -200,14 +243,17 @@ impl<'a> Extremes<'a> {
         };
 
         // A new max is not a new min
-        if k >= self.max_key && (k > self.max_key || greater_from(value, self.max, from(self.max)))
+        if k >= self.max_key
+            && (k > self.max_key
+                || greater_from_tier::<C, false>(value, self.max, from(self.max), token))
         {
             (self.max, self.max_key) = (value, k);
             if d == 0 {
                 self.max_head = k;
             }
         } else if k <= self.min_key
-            && (k < self.min_key || greater_from(self.min, value, from(self.min)))
+            && (k < self.min_key
+                || greater_from_tier::<C, false>(self.min, value, from(self.min), token))
         {
             (self.min, self.min_key) = (value, k);
             if d == 0 {
@@ -247,57 +293,254 @@ impl<'a> Extremes<'a> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn same_prefix_avx2(pa: *const u8, pb: *const u8, len: usize) -> bool {
+    use std::arch::x86_64::*;
+
+    // SAFETY: caller certifies AVX2 and that `pa` and `pb` are readable for `len` bytes.
+    unsafe {
+        if len >= 32 {
+            if len == 32 {
+                let x =
+                    _mm256_xor_si256(_mm256_loadu_si256(pa.cast()), _mm256_loadu_si256(pb.cast()));
+                return _mm256_testz_si256(x, x) != 0;
+            }
+            if len <= 64 {
+                let x0 =
+                    _mm256_xor_si256(_mm256_loadu_si256(pa.cast()), _mm256_loadu_si256(pb.cast()));
+                let tail = len - 32;
+                let x1 = _mm256_xor_si256(
+                    _mm256_loadu_si256(pa.add(tail).cast()),
+                    _mm256_loadu_si256(pb.add(tail).cast()),
+                );
+                let combined = _mm256_or_si256(x0, x1);
+                return _mm256_testz_si256(combined, combined) != 0;
+            }
+            let mut at = 0;
+            while at + 32 < len {
+                let x = _mm256_xor_si256(
+                    _mm256_loadu_si256(pa.add(at).cast()),
+                    _mm256_loadu_si256(pb.add(at).cast()),
+                );
+                if _mm256_testz_si256(x, x) == 0 {
+                    return false;
+                }
+                at += 32;
+            }
+            let tail = len - 32;
+            let x = _mm256_xor_si256(
+                _mm256_loadu_si256(pa.add(tail).cast()),
+                _mm256_loadu_si256(pb.add(tail).cast()),
+            );
+            return _mm256_testz_si256(x, x) != 0;
+        }
+        if len == 16 {
+            let x = _mm_xor_si128(_mm_loadu_si128(pa.cast()), _mm_loadu_si128(pb.cast()));
+            return _mm_testz_si128(x, x) != 0;
+        }
+        if len == 24 {
+            let x0 = _mm_xor_si128(_mm_loadu_si128(pa.cast()), _mm_loadu_si128(pb.cast()));
+            let x1 = _mm_xor_si128(
+                _mm_loadu_si128(pa.add(8).cast()),
+                _mm_loadu_si128(pb.add(8).cast()),
+            );
+            let combined = _mm_or_si128(x0, x1);
+            return _mm_testz_si128(combined, combined) != 0;
+        }
+        pa.cast::<u64>().read_unaligned() == pb.cast::<u64>().read_unaligned()
+    }
+}
+
 /// Whether the first `len` bytes of `a` and `b`, both at least that long, are equal;
 /// `len` is a multiple of 8.
 #[inline(always)]
-fn same_prefix(a: &[u8], b: &[u8], len: usize) -> bool {
+pub(crate) fn same_prefix_tier<C: CpuToken>(a: &[u8], b: &[u8], len: usize, _token: C) -> bool {
     debug_assert!(len.is_multiple_of(8));
-    let (a, b) = (&a[..len], &b[..len]);
-    let (wa, ra) = a.as_chunks::<16>();
-    let (wb, rb) = b.as_chunks::<16>();
+    debug_assert!(a.len() >= len && b.len() >= len);
+    if len == 0 {
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if C::HAS_AVX2 {
+        // SAFETY: `C::HAS_AVX2` certifies AVX2 and `a.len(), b.len() >= len`.
+        return unsafe { same_prefix_avx2(a.as_ptr(), b.as_ptr(), len) };
+    }
 
-    // Exits on the first difference: the number of words is the same for most values
-    wa.iter().zip(wb).all(|(x, y)| x == y)
-        && match (ra.first_chunk::<8>(), rb.first_chunk::<8>()) {
-            (Some(x), Some(y)) => x == y,
-            _ => true,
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    // SAFETY: `a.len(), b.len() >= len` and `len` is a nonzero multiple of 8.
+    unsafe {
+        if len == 8 {
+            return pa.cast::<u64>().read_unaligned() == pb.cast::<u64>().read_unaligned();
         }
+        if len <= 32 {
+            let x0 = pa.cast::<u128>().read_unaligned() ^ pb.cast::<u128>().read_unaligned();
+            let tail = len - 16;
+            let x1 = pa.add(tail).cast::<u128>().read_unaligned()
+                ^ pb.add(tail).cast::<u128>().read_unaligned();
+            return (x0 | x1) == 0;
+        }
+        let mut at = 0;
+        while at + 16 < len {
+            if pa.add(at).cast::<u128>().read_unaligned()
+                != pb.add(at).cast::<u128>().read_unaligned()
+            {
+                return false;
+            }
+            at += 16;
+        }
+        let tail = len - 16;
+        pa.add(tail).cast::<u128>().read_unaligned() == pb.add(tail).cast::<u128>().read_unaligned()
+    }
 }
 
-/// `a > b` for values whose first `from` bytes are equal.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn greater_from_avx2<const OR_EQUAL: bool>(
+    pa: *const u8,
+    pb: *const u8,
+    la: usize,
+    lb: usize,
+) -> bool {
+    use std::arch::x86_64::*;
+
+    let common = la.min(lb);
+    let mut i = 0;
+    // SAFETY: caller certifies AVX2 and that `pa`/`pb` are readable for `la`/`lb` bytes.
+    unsafe {
+        while i + 32 <= common {
+            let eq = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(i).cast()),
+                _mm256_loadu_si256(pb.add(i).cast()),
+            );
+            let mask = _mm256_movemask_epi8(eq) as u32;
+            if mask != u32::MAX {
+                let diff = i + (!mask).trailing_zeros() as usize;
+                return *pa.add(diff) > *pb.add(diff);
+            }
+            i += 32;
+        }
+        if common >= 32 {
+            if i < common {
+                let off = common - 32;
+                let eq = _mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(pa.add(off).cast()),
+                    _mm256_loadu_si256(pb.add(off).cast()),
+                );
+                let mask = _mm256_movemask_epi8(eq) as u32;
+                if mask != u32::MAX {
+                    let diff = off + (!mask).trailing_zeros() as usize;
+                    return *pa.add(diff) > *pb.add(diff);
+                }
+            }
+            return if OR_EQUAL { la >= lb } else { la > lb };
+        }
+        if common >= 16 {
+            let eq = _mm_cmpeq_epi8(_mm_loadu_si128(pa.cast()), _mm_loadu_si128(pb.cast()));
+            let mask = _mm_movemask_epi8(eq) as u32;
+            if mask != 0xffff {
+                let diff = (!mask).trailing_zeros() as usize;
+                return *pa.add(diff) > *pb.add(diff);
+            }
+            if common > 16 {
+                let off = common - 16;
+                let eq = _mm_cmpeq_epi8(
+                    _mm_loadu_si128(pa.add(off).cast()),
+                    _mm_loadu_si128(pb.add(off).cast()),
+                );
+                let mask = _mm_movemask_epi8(eq) as u32;
+                if mask != 0xffff {
+                    let diff = off + (!mask).trailing_zeros() as usize;
+                    return *pa.add(diff) > *pb.add(diff);
+                }
+            }
+            return if OR_EQUAL { la >= lb } else { la > lb };
+        }
+    }
+    greater_short::<OR_EQUAL>(
+        // SAFETY: `pa` and `pb` are valid for `common` bytes.
+        unsafe { std::slice::from_raw_parts(pa, common) },
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts(pb, common) },
+        la,
+        lb,
+    )
+}
+
 #[inline(always)]
-fn greater_from(a: &[u8], b: &[u8], from: usize) -> bool {
-    let (whole_a, whole_b) = (a, b);
-    let (mut a, mut b) = (&a[from..], &b[from..]);
-
-    while let (Some(x), Some(y)) = (a.first_chunk::<16>(), b.first_chunk::<16>()) {
-        let (x, y) = (u128::from_be_bytes(*x), u128::from_be_bytes(*y));
-        if x != y {
-            return x > y;
+fn greater_short<const OR_EQUAL: bool>(ta: &[u8], tb: &[u8], la: usize, lb: usize) -> bool {
+    let common = ta.len();
+    debug_assert_eq!(common, tb.len());
+    debug_assert!(common < 16);
+    if common >= 8 {
+        // SAFETY: `8 <= common == ta.len() == tb.len()`.
+        unsafe {
+            let x = ta.as_ptr().cast::<u64>().read_unaligned();
+            let y = tb.as_ptr().cast::<u64>().read_unaligned();
+            if x != y {
+                return u64::from_be(x) > u64::from_be(y);
+            }
+            if common > 8 {
+                let off = common - 8;
+                let x = ta.as_ptr().add(off).cast::<u64>().read_unaligned();
+                let y = tb.as_ptr().add(off).cast::<u64>().read_unaligned();
+                if x != y {
+                    return u64::from_be(x) > u64::from_be(y);
+                }
+            }
         }
-        (a, b) = (&a[16..], &b[16..]);
+        return if OR_EQUAL { la >= lb } else { la > lb };
+    }
+    let (x, y) = (padded_key(ta), padded_key(tb));
+    x > y || (x == y && if OR_EQUAL { la >= lb } else { la > lb })
+}
+
+/// Unsigned byte comparison `a > b` (or `a >= b` when `OR_EQUAL` is set) for slices
+/// whose first `from` bytes are equal.
+#[inline(always)]
+pub(crate) fn greater_from_tier<C: CpuToken, const OR_EQUAL: bool>(
+    a: &[u8],
+    b: &[u8],
+    from: usize,
+    _token: C,
+) -> bool {
+    debug_assert!(a.len() >= from && b.len() >= from);
+    let (ta, tb) = (&a[from..], &b[from..]);
+    let (la, lb) = (ta.len(), tb.len());
+    #[cfg(target_arch = "x86_64")]
+    if C::HAS_AVX2 {
+        // SAFETY: `C::HAS_AVX2` certifies AVX2 and `ta`/`tb` have lengths `la`/`lb`.
+        return unsafe { greater_from_avx2::<OR_EQUAL>(ta.as_ptr(), tb.as_ptr(), la, lb) };
     }
 
-    if a.len() == b.len()
-        && let (Some(x), Some(y)) = (whole_a.last_chunk::<16>(), whole_b.last_chunk::<16>())
-    {
-        // Fewer than 16 bytes left of values of equal length: their last 16 bytes, of
-        // which those before the rest are equal, decide
-        return u128::from_be_bytes(*x) > u128::from_be_bytes(*y);
-    }
-
-    if let (Some(x), Some(y)) = (a.first_chunk::<8>(), b.first_chunk::<8>()) {
-        let (x, y) = (u64::from_be_bytes(*x), u64::from_be_bytes(*y));
-        if x != y {
-            return x > y;
+    let common = la.min(lb);
+    let (pa, pb) = (ta.as_ptr(), tb.as_ptr());
+    if common >= 16 {
+        let mut i = 0;
+        // SAFETY: every offset stays within `common <= la, lb`.
+        unsafe {
+            while i + 16 <= common {
+                let x = pa.add(i).cast::<u128>().read_unaligned();
+                let y = pb.add(i).cast::<u128>().read_unaligned();
+                if x != y {
+                    return u128::from_be(x) > u128::from_be(y);
+                }
+                i += 16;
+            }
+            if i < common {
+                let off = common - 16;
+                let x = pa.add(off).cast::<u128>().read_unaligned();
+                let y = pb.add(off).cast::<u128>().read_unaligned();
+                if x != y {
+                    return u128::from_be(x) > u128::from_be(y);
+                }
+            }
         }
-        (a, b) = (&a[8..], &b[8..]);
+        return if OR_EQUAL { la >= lb } else { la > lb };
     }
-
-    // One of them has fewer than 8 bytes left, so if their padded keys are equal, the
-    // shorter one is a prefix of the other
-    let (x, y) = (prefix_key(a), prefix_key(b));
-    x > y || (x == y && a.len() > b.len())
+    greater_short::<OR_EQUAL>(&ta[..common], &tb[..common], la, lb)
 }
 
 #[cfg(test)]
@@ -364,5 +607,80 @@ mod tests {
             .map(|b| u32::from_le_bytes(*b))
             .fold((u32::MAX, u32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn prefix_eq_and_greater_match_slice_order() {
+        struct Check;
+        impl KernelRunner for Check {
+            type Output = ();
+
+            #[inline(always)]
+            fn run<C: CpuToken>(self, token: C) {
+                for len in [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 96, 128] {
+                    let mut a = vec![0x5Au8; len + 3];
+                    let mut b = a.clone();
+                    // Start at unaligned offset 1.
+                    assert!(same_prefix_tier(&a[1..], &b[1..], len, token));
+                    for pos in 0..len {
+                        b[1 + pos] ^= 0x81;
+                        assert!(!same_prefix_tier(&a[1..], &b[1..], len, token));
+                        b[1 + pos] = a[1 + pos];
+                    }
+                    a[1 + len] = 0xFF;
+                    assert!(same_prefix_tier(&a[1..], &b[1..], len, token));
+                }
+
+                let edge: &[&[u8]] = &[
+                    b"",
+                    b"\0",
+                    b"abc",
+                    b"abc\0",
+                    b"abcd",
+                    b"\x7f",
+                    b"\x80",
+                    b"\xff",
+                    "héllo".as_bytes(),
+                    "héllo!".as_bytes(),
+                ];
+                for a in edge {
+                    for b in edge {
+                        assert_eq!(greater_from_tier::<C, false>(a, b, 0, token), a > b);
+                        assert_eq!(greater_from_tier::<C, true>(a, b, 0, token), a >= b);
+                    }
+                }
+
+                for len in [
+                    0, 1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, 67, 96, 97,
+                ] {
+                    let base: Vec<u8> = (0..len + 1).map(|i| ((i * 29) & 0xff) as u8).collect();
+                    let a = &base[1..];
+                    assert!(!greater_from_tier::<C, false>(a, a, 0, token));
+                    assert!(greater_from_tier::<C, true>(a, a, 0, token));
+                    let mut longer = a.to_vec();
+                    longer.push(0);
+                    assert!(greater_from_tier::<C, false>(&longer, a, 0, token));
+                    assert!(!greater_from_tier::<C, false>(a, &longer, 0, token));
+                    assert!(greater_from_tier::<C, true>(&longer, a, 0, token));
+                    assert!(!greater_from_tier::<C, true>(a, &longer, 0, token));
+                    for pos in 0..len {
+                        let mut hi = base.clone();
+                        let orig = hi[1 + pos];
+                        hi[1 + pos] = orig.wrapping_add(1);
+                        let b = &hi[1..];
+                        let from = pos & !7;
+                        assert_eq!(greater_from_tier::<C, false>(a, b, from, token), a > b);
+                        assert_eq!(greater_from_tier::<C, true>(a, b, from, token), a >= b);
+                        assert_eq!(greater_from_tier::<C, false>(b, a, from, token), b > a);
+                        assert_eq!(greater_from_tier::<C, true>(b, a, from, token), b >= a);
+                    }
+                }
+            }
+        }
+        crate::dispatch::Baseline.invoke(Check);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(tok) = crate::dispatch::Avx2Popcnt::detect() {
+            tok.invoke(Check);
+        }
     }
 }

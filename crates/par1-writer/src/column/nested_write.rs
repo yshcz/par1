@@ -21,7 +21,7 @@ use crate::levels::Levels;
 use par1_kernel::levels::{PageBudget, Planned, level_bit_width, plan, skip_rows};
 
 use super::values::{Decision, Step, page_row_limit};
-use super::{ColumnEncoder, LevelSpan, Segment};
+use super::{ColumnEncoder, LevelSpan, PageStream, Segment};
 use crate::options::WriteOptions;
 
 /// The levels and page limits of a nested column.
@@ -78,6 +78,7 @@ impl ColumnEncoder {
         mut row: usize,
         end: usize,
         mut level: usize,
+        mut stream: Option<&mut PageStream<'_>>,
     ) -> Result<()> {
         let Some(config) = self.nested else {
             return Err(ParquetError::general_fmt(format_args!(
@@ -111,7 +112,7 @@ impl ColumnEncoder {
 
                 if row == p.end_row {
                     if p.full {
-                        self.flush_page()?;
+                        self.flush_page(stream.as_deref_mut())?;
                     }
                     plan = None;
                 }
@@ -156,24 +157,26 @@ impl ColumnEncoder {
                     self.take(array, levels, row..r, level..r_level, slot..stop, valid);
                     (row, level) = (r, r_level);
 
-                    if self.values.check_due() && self.check_dictionary()? != Decision::Keep {
+                    if self.values.check_due()
+                        && self.check_dictionary(stream.as_deref_mut())? != Decision::Keep
+                    {
                         plan = None;
                         continue;
                     }
 
                     if row == p.end_row {
                         if p.full {
-                            self.flush_page()?;
+                            self.flush_page(stream.as_deref_mut())?;
                         }
                         plan = None;
                     }
                 }
                 Step::FlushPage => {
-                    self.flush_page()?;
+                    self.flush_page(stream.as_deref_mut())?;
                     plan = None;
                 }
                 Step::Check => {
-                    if self.check_dictionary()? != Decision::Keep {
+                    if self.check_dictionary(stream.as_deref_mut())? != Decision::Keep {
                         plan = None;
                     }
                 }

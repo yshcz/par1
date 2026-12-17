@@ -5,7 +5,10 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::BitSlice;
 use par1_ir::Offset;
 
-use crate::stats::{Extremes, MinMax, prefix_of_head};
+use crate::dispatch::{CpuToken, KernelRunner};
+use crate::stats::{
+    Extremes, MinMax, greater_from_tier, prefix_key, prefix_of_head, same_prefix_tier,
+};
 
 /// Validates an offsets window over `data`, returning the byte range it spans.
 pub fn check_offsets<O: Offset>(offsets: &[O], data: &[u8]) -> Result<(usize, usize)> {
@@ -117,6 +120,15 @@ pub trait Spans: Copy {
         })
     }
 
+    /// Whether every value length lies in `lo..=hi`.
+    #[inline(always)]
+    fn all_lens_in(&self, lo: usize, hi: usize) -> bool {
+        debug_assert!(lo <= hi);
+        let span = hi - lo;
+        self.iter()
+            .fold(true, |ok, (s, e)| ok & ((e - s).wrapping_sub(lo) <= span))
+    }
+
     /// At least the start of every value.
     fn start_bound(&self) -> usize;
 }
@@ -154,6 +166,25 @@ impl<O: Offset> Spans for Window<'_, O> {
             (Some(f), Some(l)) => l.as_usize() - f.as_usize(),
             _ => 0,
         }
+    }
+
+    #[inline(always)]
+    fn all_lens_in(&self, lo: usize, hi: usize) -> bool {
+        debug_assert!(lo <= hi);
+        let span = hi - lo;
+        if !O::IS_LARGE
+            && let (Ok(lo), Ok(span)) = (u32::try_from(lo), u32::try_from(span))
+        {
+            // SAFETY: `!O::IS_LARGE` identifies the sealed `i32` offset type (size 4),
+            // and `Window` offsets are validated ascending non-negative values.
+            let raw =
+                unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u32>(), self.0.len()) };
+            return raw.windows(2).fold(true, |ok, w| {
+                ok & (w[1].wrapping_sub(w[0]).wrapping_sub(lo) <= span)
+            });
+        }
+        self.iter()
+            .fold(true, |ok, (s, e)| ok & ((e - s).wrapping_sub(lo) <= span))
     }
 
     #[inline(always)]
@@ -200,6 +231,17 @@ impl Spans for Pairs<'_> {
         self.0
             .iter()
             .try_fold(0usize, |acc, &[s, e]| acc.checked_add((e - s) as usize))
+    }
+
+    #[inline(always)]
+    fn all_lens_in(&self, lo: usize, hi: usize) -> bool {
+        debug_assert!(lo <= hi);
+        if let (Ok(lo), Ok(span)) = (u32::try_from(lo), u32::try_from(hi - lo)) {
+            return self.0.iter().fold(true, |ok, &[s, e]| {
+                ok & (e.wrapping_sub(s).wrapping_sub(lo) <= span)
+            });
+        }
+        false
     }
 
     #[inline(always)]
@@ -329,6 +371,9 @@ unsafe fn copy_words(src: *const u8, dst: *mut u8, len: usize) {
         } else if len <= 64 {
             copy_n::<32>(src, dst);
             copy_n::<32>(src.add(len - 32), dst.add(len - 32));
+        } else if len <= 96 {
+            copy_64(src, dst);
+            copy_n::<32>(src.add(len - 32), dst.add(len - 32));
         } else {
             let mut at = 0;
             while at + 64 < len {
@@ -388,6 +433,33 @@ fn encode_spans<S: Spans, const STATS: bool>(
     data: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<Option<MinMax>> {
+    struct Runner<'a, S: Spans, const STATS: bool> {
+        spans: S,
+        data: &'a [u8],
+        out: &'a mut Vec<u8>,
+    }
+    impl<S: Spans, const STATS: bool> KernelRunner for Runner<'_, S, STATS> {
+        type Output = Result<Option<MinMax>>;
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, token: C) -> Result<Option<MinMax>> {
+            encode_spans_dispatch::<S, STATS, C>(self.spans, self.data, self.out, token)
+        }
+    }
+    let use_simd = !cfg!(miri) && spans.count() >= 16;
+    crate::dispatch_tiers!(
+        Runner::<S, STATS> { spans, data, out };
+        when use_simd => Avx2Popcnt, Baseline
+    )
+}
+
+#[inline(always)]
+fn encode_spans_dispatch<S: Spans, const STATS: bool, C: CpuToken>(
+    spans: S,
+    data: &[u8],
+    out: &mut Vec<u8>,
+    token: C,
+) -> Result<Option<MinMax>> {
     if spans.count() >= MIN_UNIFORM
         && let Some(len) = uniform_len(spans)
     {
@@ -398,28 +470,153 @@ fn encode_spans<S: Spans, const STATS: bool>(
                     .checked_add(16)
                     .is_some_and(|end| end <= data.len()) =>
             {
-                return encode_spans_as::<S, STATS, 1>(spans, data, out, len);
+                return encode_spans_as::<S, STATS, 1, C>(spans, data, out, len, token);
             }
-            17..=32 => return encode_spans_as::<S, STATS, 2>(spans, data, out, len),
-            33..=64 => return encode_spans_as::<S, STATS, 3>(spans, data, out, len),
+            17..=32 => return encode_spans_as::<S, STATS, 2, C>(spans, data, out, len, token),
+            33..=64 => return encode_spans_as::<S, STATS, 3, C>(spans, data, out, len, token),
             _ => {}
         }
     }
 
-    encode_spans_as::<S, STATS, 0>(spans, data, out, 0)
+    encode_spans_as::<S, STATS, 0, C>(spans, data, out, 0, token)
+}
+
+/// Writes the 4-byte little-endian length prefix and payload bytes of `src[s..s + len]`
+/// to `dst` without reading back a comparison head word.
+///
+/// # Safety
+///
+/// Same buffer bounds and slack preconditions as [`encode_spans_as`].
+#[inline(always)]
+unsafe fn write_span_payload<const WIDTH: u8>(
+    src: *const u8,
+    dst: *mut u8,
+    s: usize,
+    len: usize,
+    dlen: usize,
+) {
+    // SAFETY: caller guarantees `dst` has room for `4 + len` bytes (plus slack for `<= 16`
+    // byte values) and `src[s..s + len]` lies within `dlen` bytes.
+    unsafe {
+        dst.cast::<u32>().write_unaligned((len as u32).to_le());
+        let d = dst.add(4);
+        if WIDTH == 1 || (WIDTH == 0 && len <= 16 && s + 16 <= dlen) {
+            copy_n::<16>(src.add(s), d);
+        } else if WIDTH == 2 {
+            copy_n::<16>(src.add(s), d);
+            copy_n::<16>(src.add(s + len - 16), d.add(len - 16));
+        } else if WIDTH == 3 {
+            copy_n::<32>(src.add(s), d);
+            copy_n::<32>(src.add(s + len - 32), d.add(len - 32));
+        } else if (16..=MEMCPY_LEN).contains(&len) {
+            copy_words(src.add(s), d, len);
+        } else {
+            std::ptr::copy_nonoverlapping(src.add(s), d, len);
+        }
+    }
+}
+
+/// Writes the 4-byte little-endian length prefix and payload bytes of `src[s..s + len]`
+/// to `dst`, returning the little-endian first 8 bytes (zero-padded only when `len < 8`
+/// and slack is unavailable).
+///
+/// # Safety
+///
+/// Same buffer bounds and slack preconditions as [`encode_spans_as`].
+#[inline(always)]
+unsafe fn write_span_with_head<const WIDTH: u8>(
+    src: *const u8,
+    dst: *mut u8,
+    s: usize,
+    len: usize,
+    dlen: usize,
+) -> u64 {
+    // SAFETY: caller guarantees `dst` and `src` preconditions match `encode_spans_as`.
+    unsafe {
+        dst.cast::<u32>().write_unaligned((len as u32).to_le());
+        let d = dst.add(4);
+        if WIDTH == 1 || (WIDTH == 0 && len <= 16 && s + 16 <= dlen) {
+            let w = src.add(s).cast::<[u8; 16]>().read_unaligned();
+            d.cast::<[u8; 16]>().write_unaligned(w);
+            u64::from_le_bytes(w[..8].try_into().unwrap())
+        } else if WIDTH == 2 {
+            copy_n::<16>(src.add(s), d);
+            copy_n::<16>(src.add(s + len - 16), d.add(len - 16));
+            u64::from_le(src.add(s).cast::<u64>().read_unaligned())
+        } else if WIDTH == 3 {
+            copy_n::<32>(src.add(s), d);
+            copy_n::<32>(src.add(s + len - 32), d.add(len - 32));
+            u64::from_le(src.add(s).cast::<u64>().read_unaligned())
+        } else if (16..=MEMCPY_LEN).contains(&len) {
+            copy_words(src.add(s), d, len);
+            u64::from_le(src.add(s).cast::<u64>().read_unaligned())
+        } else {
+            std::ptr::copy_nonoverlapping(src.add(s), d, len);
+            let mut head = [0u8; 8];
+            let n = len.min(8);
+            std::ptr::copy_nonoverlapping(src.add(s), head.as_mut_ptr(), n);
+            u64::from_le_bytes(head)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_edge_cold<'a>(acc: &mut Extremes<'a>, value: &'a [u8], head: u64, backing: &[u8]) {
+    acc.push_edge(value, head, backing);
+}
+
+/// Fast loop once `acc`'s min and max already diverge within their first 8 bytes (`depth == 0`),
+/// keeping only `(lo, hi, out_off)` live across iterations.
+///
+/// # Safety
+///
+/// Same buffer bounds and slack preconditions as [`encode_spans_as`].
+#[inline(always)]
+unsafe fn encode_depth_zero<'a, S: Spans, const WIDTH: u8>(
+    spans: S,
+    data: &'a [u8],
+    dst: *mut u8,
+    o: &mut usize,
+    total: usize,
+    width: usize,
+    acc: &mut Extremes<'a>,
+) {
+    let src = data.as_ptr();
+    let dlen = data.len();
+    let (mut lo, mut hi) = acc.heads();
+    let mut out_off = *o;
+    for (s, e) in spans.iter() {
+        let len = if WIDTH == 0 { e - s } else { width };
+        debug_assert!(s <= e && e <= dlen && e - s == len);
+        debug_assert!(out_off + 4 + len <= total);
+        // SAFETY: caller guarantees validated `spans` and `total + PLAIN_SLACK` capacity.
+        let head = unsafe { write_span_with_head::<WIDTH>(src, dst.add(out_off), s, len, dlen) };
+        let head = prefix_of_head(head, len);
+        if !(head > lo && head < hi) {
+            push_edge_cold(acc, &data[s..s + len], head, &data[s..]);
+            (lo, hi) = acc.heads();
+        }
+        out_off += 4 + len;
+    }
+    *o = out_off;
 }
 
 /// [`encode_spans`] of values of any length if `WIDTH` is 0, and else of values that
 /// all have `width` bytes: up to 16, with 16 bytes of `data` after every start, if
 /// `WIDTH` is 1, 17 to 32 if 2, and 33 to 64 if 3.
 #[inline(always)]
-fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8>(
+fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
     spans: S,
     data: &[u8],
     out: &mut Vec<u8>,
     width: usize,
+    token: C,
 ) -> Result<Option<MinMax>> {
     let n = spans.count();
+    if n == 0 {
+        return Ok(None);
+    }
     let total = spans
         .try_data_len()
         .and_then(|data_len| n.checked_mul(4)?.checked_add(data_len))
@@ -430,62 +627,182 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8>(
     let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
     let src = data.as_ptr();
     let dlen = data.len();
-    let mut acc = match spans.iter().next() {
-        Some((s, e)) if STATS => Extremes::new(&data[s..e]),
-        _ => Extremes::new(&[]),
-    };
 
-    // In registers, as `acc` is in memory for the calls that update it
-    let (mut lo, mut hi) = acc.heads();
-    let mut o = 0;
-    for (s, e) in spans.iter() {
-        let len = if WIDTH == 0 { e - s } else { width };
-        debug_assert!(s <= e && e <= dlen && e - s == len);
-        debug_assert!(o + 4 + len <= total);
-
-        // SAFETY: `o + 4 + len <= total`, as `total` sums the lengths and prefixes, so
-        // every write ends within the `total + PLAIN_SLACK` reserved bytes, and the one
-        // word written past a value of up to 16 bytes ends within the slack. The checks
-        // of the spans put `s..e` in `data`; reads past `e` are checked against `dlen`,
-        // or, with `WIDTH` 1, were by the caller.
-        let head = unsafe {
-            let d = dst.add(o);
-            d.cast::<u32>().write_unaligned((len as u32).to_le());
-            let d = d.add(4);
-
-            if WIDTH == 1 || (WIDTH == 0 && len <= 16 && s + 16 <= dlen) {
-                let w = src.add(s).cast::<[u8; 16]>().read_unaligned();
-                d.cast::<[u8; 16]>().write_unaligned(w);
-                u64::from_le_bytes(w[..8].try_into().unwrap())
-            } else if WIDTH == 2 {
-                copy_n::<16>(src.add(s), d);
-                copy_n::<16>(src.add(s + len - 16), d.add(len - 16));
-                u64::from_le(src.add(s).cast::<u64>().read_unaligned())
-            } else if WIDTH == 3 {
-                copy_n::<32>(src.add(s), d);
-                copy_n::<32>(src.add(s + len - 32), d.add(len - 32));
-                u64::from_le(src.add(s).cast::<u64>().read_unaligned())
-            } else if (16..=MEMCPY_LEN).contains(&len) {
-                copy_words(src.add(s), d, len);
-                u64::from_le(src.add(s).cast::<u64>().read_unaligned())
-            } else {
-                std::ptr::copy_nonoverlapping(src.add(s), d, len);
-                let mut head = [0u8; 8];
-                let n = len.min(8);
-                std::ptr::copy_nonoverlapping(src.add(s), head.as_mut_ptr(), n);
-                u64::from_le_bytes(head)
-            }
-        };
-
-        let head = prefix_of_head(head, len);
-
-        if STATS && !(head > lo && head < hi) {
-            acc.push_edge(&data[s..e], head, &data[s..]);
-
-            (lo, hi) = acc.heads();
+    if !STATS {
+        let mut o = 0;
+        for (s, e) in spans.iter() {
+            let len = if WIDTH == 0 { e - s } else { width };
+            debug_assert!(s <= e && e <= dlen && e - s == len);
+            debug_assert!(o + 4 + len <= total);
+            // SAFETY: bounds checked by `total` computation and validated `spans`.
+            unsafe { write_span_payload::<WIDTH>(src, dst.add(o), s, len, dlen) };
+            o += 4 + len;
         }
+        assert!(o == total, "PLAIN length mismatch");
+        // SAFETY: the loop initialized `total` bytes after `start`.
+        unsafe { out.set_len(start + total) };
+        return Ok(None);
+    }
 
-        o += 4 + len;
+    let (first_s, first_e) = spans.span(0);
+    let first_len = if WIDTH == 0 { first_e - first_s } else { width };
+    // SAFETY: first span fits within `total` and `dlen`.
+    unsafe { write_span_payload::<WIDTH>(src, dst, first_s, first_len, dlen) };
+    let mut o = 4 + first_len;
+    let mut idx = 1usize;
+    let mut acc = Extremes::new(&data[first_s..first_s + first_len]);
+
+    // Stay on a direct register/vector comparison against `max` while values arrive in
+    // non-decreasing order; unsorted inputs leave after the first drop into the tight
+    // `depth > 0` or `depth == 0` loops below.
+    if WIDTH == 2 {
+        // SAFETY: `n > 0` and every span has validated length `width` in `17..=32`.
+        let (mut hi_h, mut hi_t) = unsafe {
+            (
+                u128::from_be_bytes(src.add(first_s).cast::<[u8; 16]>().read_unaligned()),
+                u128::from_be_bytes(
+                    src.add(first_s + width - 16)
+                        .cast::<[u8; 16]>()
+                        .read_unaligned(),
+                ),
+            )
+        };
+        let mut max_s = first_s;
+        let mut broke = None;
+        for (s, e) in spans.sub(idx, n).iter() {
+            debug_assert!(s <= e && e <= dlen && e - s == width);
+            debug_assert!(o + 4 + width <= total);
+            // SAFETY: `o + 4 + width <= total` and `s + width <= dlen`.
+            let (hb, tb) = unsafe {
+                let d = dst.add(o);
+                d.cast::<u32>().write_unaligned((width as u32).to_le());
+                let hb = src.add(s).cast::<[u8; 16]>().read_unaligned();
+                let tb = src.add(s + width - 16).cast::<[u8; 16]>().read_unaligned();
+                d.add(4).cast::<[u8; 16]>().write_unaligned(hb);
+                d.add(4 + width - 16).cast::<[u8; 16]>().write_unaligned(tb);
+                (hb, tb)
+            };
+            o += 4 + width;
+            idx += 1;
+            let h = u128::from_be_bytes(hb);
+            let t = u128::from_be_bytes(tb);
+            if h > hi_h || (h == hi_h && t >= hi_t) {
+                (hi_h, hi_t, max_s) = (h, t, s);
+            } else {
+                broke = Some(s);
+                break;
+            }
+        }
+        let Some(bs) = broke else {
+            assert!(o == total, "PLAIN length mismatch");
+            // SAFETY: the loop initialized `total` bytes after `start`.
+            unsafe { out.set_len(start + total) };
+            return Ok(Some(MinMax {
+                min: (first_s, first_s + width),
+                max: (max_s, max_s + width),
+            }));
+        };
+        if max_s != first_s {
+            acc.advance_max(&data[max_s..max_s + width]);
+        }
+        let bval = &data[bs..bs + width];
+        acc.push_edge_tier(bval, prefix_key(bval), &data[bs..], token);
+    } else if WIDTH == 0 || WIDTH == 3 {
+        let mut max_s = first_s;
+        let mut max_len = first_len;
+        let mut broke = None;
+        for (s, e) in spans.sub(idx, n).iter() {
+            let len = if WIDTH == 0 { e - s } else { width };
+            debug_assert!(s <= e && e <= dlen && e - s == len);
+            debug_assert!(o + 4 + len <= total);
+            // SAFETY: bounds checked by `total` computation and validated `spans`.
+            unsafe { write_span_payload::<WIDTH>(src, dst.add(o), s, len, dlen) };
+            o += 4 + len;
+            idx += 1;
+            if greater_from_tier::<C, true>(
+                &data[s..s + len],
+                &data[max_s..max_s + max_len],
+                0,
+                token,
+            ) {
+                (max_s, max_len) = (s, len);
+            } else {
+                broke = Some((s, len));
+                break;
+            }
+        }
+        let Some((bs, blen)) = broke else {
+            assert!(o == total, "PLAIN length mismatch");
+            // SAFETY: the loop initialized `total` bytes after `start`.
+            unsafe { out.set_len(start + total) };
+            return Ok(Some(MinMax {
+                min: (first_s, first_s + first_len),
+                max: (max_s, max_s + max_len),
+            }));
+        };
+        if (max_s, max_len) != (first_s, first_len) {
+            acc.advance_max(&data[max_s..max_s + max_len]);
+        }
+        let bval = &data[bs..bs + blen];
+        acc.push_edge_tier(bval, prefix_key(bval), &data[bs..], token);
+    }
+
+    // While `min` and `max` still share at least 8 bytes, check equality up to `depth` and
+    // compare keys at `depth` in registers; exit permanently once `depth` drops to 0.
+    if idx < n && acc.depth_state().0 > 0 {
+        let (mut depth, mut min_slice, mut min_head, mut lo, mut hi) = acc.depth_state();
+        for (s, e) in spans.sub(idx, n).iter() {
+            let len = if WIDTH == 0 { e - s } else { width };
+            debug_assert!(s <= e && e <= dlen && e - s == len);
+            debug_assert!(o + 4 + len <= total);
+
+            // SAFETY: bounds checked by `total` computation and validated `spans`.
+            let head = unsafe { write_span_with_head::<WIDTH>(src, dst.add(o), s, len, dlen) };
+            let head = prefix_of_head(head, len);
+            o += 4 + len;
+            idx += 1;
+
+            let inside = len >= depth
+                && head == min_head
+                && (depth == 8
+                    || same_prefix_tier(&data[s + 8..s + len], &min_slice[8..], depth - 8, token))
+                && {
+                    let tail_start = s + depth;
+                    let k = if dlen - tail_start >= 8 {
+                        // SAFETY: `dlen - tail_start >= 8`, so 8 bytes from `src + tail_start` are readable.
+                        let raw = unsafe {
+                            u64::from_le(src.add(tail_start).cast::<u64>().read_unaligned())
+                        };
+                        prefix_of_head(raw, len - depth)
+                    } else {
+                        prefix_key(&data[tail_start..s + len])
+                    };
+                    k > lo && k < hi
+                };
+
+            if !inside {
+                acc.push_edge_tier(&data[s..s + len], head, &data[s..], token);
+                (depth, min_slice, min_head, lo, hi) = acc.depth_state();
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if idx < n {
+        // SAFETY: `spans.sub(idx, n)` is validated and its output fits in `total + PLAIN_SLACK`.
+        unsafe {
+            encode_depth_zero::<S, WIDTH>(
+                spans.sub(idx, n),
+                data,
+                dst,
+                &mut o,
+                total,
+                width,
+                &mut acc,
+            );
+        }
     }
 
     // Not `assert_eq!`, whose reference to `o` kept it in memory, a store per value
@@ -500,7 +817,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8>(
         (s, s + v.len())
     };
 
-    Ok((STATS && n > 0).then(|| MinMax {
+    Ok(Some(MinMax {
         min: at(acc.min),
         max: at(acc.max),
     }))
@@ -1111,5 +1428,111 @@ mod tests {
             );
             assert_eq!(out_no_stats, &out[3..]);
         }
+    }
+
+    #[test]
+    fn encode_shared_prefix_sorted_and_tail_boundaries() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let prefix_lens: &[usize] = or_miri(&[0, 8, 16, 24, 32, 40, 41, 64], &[0, 40]);
+        let suffix_lens: &[usize] =
+            or_miri(&[0, 1, 7, 8, 16, 24, 26, 32, 33, 55, 56, 57], &[1, 25]);
+        let n = or_miri(72usize, 65);
+        let drop_points: &[usize] = or_miri(&[1, 2, 16, 65, 71], &[64]);
+        for &prefix_len in prefix_lens {
+            let prefix: Vec<u8> = (0..prefix_len)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        0xC3
+                    } else {
+                        b'a' + (i % 26) as u8
+                    }
+                })
+                .collect();
+            for &suffix_len in suffix_lens {
+                let mut rows: Vec<Vec<u8>> = (0..n)
+                    .map(|i| {
+                        let mut v = prefix.clone();
+                        for j in 0..suffix_len {
+                            let b = if j + 2 >= suffix_len {
+                                ((i >> (8 * (suffix_len - 1 - j))) & 0xff) as u8
+                            } else {
+                                b'0' + ((i / 10 + j) % 10) as u8
+                            };
+                            v.push(b);
+                        }
+                        v
+                    })
+                    .collect();
+                check_extremes(&rows);
+                rows.sort();
+                if !cfg!(miri) {
+                    check_extremes(&rows);
+                }
+                // Repeats inside ascending order.
+                for i in (1..rows.len()).step_by(3) {
+                    rows[i] = rows[i - 1].clone();
+                }
+                check_extremes(&rows);
+                // Ascending prefix followed by a drop below the minimum and mid-range drop.
+                for &drop_at in drop_points {
+                    let mut dropped = rows.clone();
+                    dropped[drop_at] = prefix[..prefix.len().saturating_sub(1)].to_vec();
+                    check_extremes(&dropped);
+                    dropped[drop_at].push(0);
+                    check_extremes(&dropped);
+                }
+                if !cfg!(miri) {
+                    rows.reverse();
+                    check_extremes(&rows);
+                }
+                rows.shuffle(&mut rng);
+                check_extremes(&rows);
+            }
+        }
+        // Prefix-of-another, empty, NUL-terminated, and non-ASCII UTF-8 rows across 64/65/96/97B.
+        let mut mixed: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0],
+            b"abc".to_vec(),
+            b"abc\0".to_vec(),
+            b"abcd".to_vec(),
+            "https://example.com/café/".as_bytes().to_vec(),
+            "https://example.com/café/\0".as_bytes().to_vec(),
+            "https://example.com/café/1".as_bytes().to_vec(),
+        ];
+        for len in [63, 64, 65, 67, 80, 95, 96, 97, 128, 256, 257] {
+            let mut v = vec![b'x'; len];
+            v[len - 1] = b'a';
+            mixed.push(v.clone());
+            v[len - 1] = 0xFF;
+            mixed.push(v);
+        }
+        check_extremes(&mixed);
+        mixed.sort();
+        if !cfg!(miri) {
+            check_extremes(&mixed);
+        }
+        // Verify payload bytes match between stats and non-stats paths on 64/65/96/97B lengths.
+        let mut offsets = vec![0i32];
+        let mut data = Vec::new();
+        for row in &mixed {
+            data.extend_from_slice(row);
+            offsets.push(data.len() as i32);
+        }
+        let mut with_stats = Vec::new();
+        let mut without_stats = Vec::new();
+        let mm = encode_min_max(&offsets, &data, &mut with_stats)
+            .unwrap()
+            .unwrap();
+        encode(&offsets, &data, &mut without_stats).unwrap();
+        assert_eq!(with_stats, without_stats);
+        assert_eq!(decode(&with_stats), mixed);
+        assert_eq!(
+            (
+                data[mm.min.0..mm.min.1].to_vec(),
+                data[mm.max.0..mm.max.1].to_vec()
+            ),
+            min_max(&mixed).unwrap()
+        );
     }
 }

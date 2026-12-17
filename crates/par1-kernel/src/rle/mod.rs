@@ -15,7 +15,9 @@ pub(crate) use decode::{BitRuns, NarrowRun, split_length_prefixed};
 pub use decode::{HybridDecoder, Run};
 
 use crate::bitpack;
+use crate::dispatch::{CpuToken, KernelRunner};
 use par1_format::errors::{ParquetError, Result};
+use std::mem::MaybeUninit;
 
 /// Groups per bit-packed run, so its header `(groups << 1) | 1` fits in one byte.
 const MAX_GROUPS: usize = 60;
@@ -168,10 +170,40 @@ pub fn encode_levels(levels: &[u8], bit_width: u8, out: &mut Vec<u8>) -> Result<
         bit_width >= 8 || levels.iter().all(|&v| v >> bit_width == 0),
         "level exceeds bit width {bit_width}"
     );
+    if levels.is_empty() {
+        return Ok(());
+    }
     let start = out.len();
-    out.resize(start + max_encoded_len(levels.len(), bit_width), 0);
-    let written = encode_u8(levels, usize::from(bit_width), &mut out[start..]);
-    out.truncate(start + written);
+    let max_len = max_encoded_len(levels.len(), bit_width);
+    out.reserve(max_len + 8);
+    let spare = &mut out.spare_capacity_mut()[..max_len + 8];
+    struct Runner<'a> {
+        levels: &'a [u8],
+        bit_width: usize,
+        out: &'a mut [MaybeUninit<u8>],
+    }
+    impl KernelRunner for Runner<'_> {
+        type Output = usize;
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, token: C) -> usize {
+            encode_u8_tier(self.levels, self.bit_width, self.out, token)
+        }
+    }
+    let use_simd = !cfg!(miri) && levels.len() >= 16;
+    let written = crate::dispatch_tiers!(
+        Runner {
+            levels,
+            bit_width: usize::from(bit_width),
+            out: spare,
+        };
+        when use_simd => Avx2FastBmi2, Baseline
+    );
+    debug_assert!(written <= max_len);
+    // SAFETY: `encode_u8_tier` initialized every byte in `spare[..written]`.
+    unsafe {
+        out.set_len(start + written);
+    }
     Ok(())
 }
 
@@ -184,7 +216,14 @@ fn group_u8(values: &[u8], i: usize) -> u64 {
 
 /// The 8 levels of `g`, one per byte, packed to `W` bits each, LSB first.
 #[inline(always)]
-fn pack8<const W: usize>(g: u64) -> u64 {
+fn pack8<const W: usize, C: CpuToken>(g: u64, token: C) -> u64 {
+    if W == 8 {
+        return g;
+    }
+    if C::HAS_FAST_BMI2 {
+        let mask = ((1u64 << W) - 1) * BYTES_ONES;
+        return token.pext_u64(g, mask);
+    }
     let mut acc = 0;
     for i in 0..8 {
         acc |= ((g >> (8 * i)) & 0xFF) << (W * i);
@@ -193,24 +232,41 @@ fn pack8<const W: usize>(g: u64) -> u64 {
 }
 
 /// Packs `values` (padded with zeros to the next group of 8) at `bit_width`
-/// (`1..=8`) bits per byte into `out`, returning the number of bytes written.
-fn pack_u8_run(bit_width: usize, values: &[u8], out: &mut [u8]) -> usize {
+/// (`1..=8`) bits per byte into `out` (which must provide at least 8 bytes of slack
+/// past the start of the last group), returning the number of bytes written.
+#[inline(always)]
+fn pack_u8_run<C: CpuToken>(
+    bit_width: usize,
+    values: &[u8],
+    out: &mut [MaybeUninit<u8>],
+    token: C,
+) -> usize {
     let (full, tail) = values.as_chunks::<8>();
+    let groups = full.len() + usize::from(!tail.is_empty());
+    let total = groups * bit_width;
+    assert!(total == 0 || total + (8 - bit_width) <= out.len());
+    let dst = out.as_mut_ptr().cast::<u8>();
     let mut o = 0usize;
     bitpack::with_bit_width!(
         bit_width as u8,
         [1 2 3 4 5 6 7 8],
         W => {
             for c in full {
-                let packed = pack8::<W>(u64::from_le_bytes(*c));
-                out[o..o + W].copy_from_slice(&packed.to_le_bytes()[..W]);
+                let packed = pack8::<W, C>(u64::from_le_bytes(*c), token);
+                // SAFETY: asserted above that `o + 8 <= out.len()` for every group.
+                unsafe {
+                    dst.add(o).cast::<u64>().write_unaligned(packed.to_le());
+                }
                 o += W;
             }
             if !tail.is_empty() {
                 let mut last = [0u8; 8];
                 last[..tail.len()].copy_from_slice(tail);
-                let packed = pack8::<W>(u64::from_le_bytes(last));
-                out[o..o + W].copy_from_slice(&packed.to_le_bytes()[..W]);
+                let packed = pack8::<W, C>(u64::from_le_bytes(last), token);
+                // SAFETY: asserted above that `o + 8 <= out.len()` for the padded tail group.
+                unsafe {
+                    dst.add(o).cast::<u64>().write_unaligned(packed.to_le());
+                }
                 o += W;
             }
         },
@@ -219,8 +275,26 @@ fn pack_u8_run(bit_width: usize, values: &[u8], out: &mut [u8]) -> usize {
     o
 }
 
+#[inline(always)]
+fn write_rle_u8(bit_width: usize, out: &mut [MaybeUninit<u8>], count: usize, value: u8) -> usize {
+    let mut tmp = [0u8; 16];
+    let len = put_rle(bit_width, &mut tmp, count, u32::from(value));
+    assert!(len <= out.len());
+    // SAFETY: `tmp[..len]` is initialized and `len <= out.len()`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(tmp.as_ptr(), out.as_mut_ptr().cast::<u8>(), len);
+    }
+    len
+}
+
 /// [`encode`] for `u8` values of at most 8 bits.
-fn encode_u8(values: &[u8], bit_width: usize, out: &mut [u8]) -> usize {
+#[inline(always)]
+fn encode_u8_tier<C: CpuToken>(
+    values: &[u8],
+    bit_width: usize,
+    out: &mut [MaybeUninit<u8>],
+    token: C,
+) -> usize {
     let n = values.len();
     let mut o = 0;
     let mut i = 0;
@@ -238,7 +312,7 @@ fn encode_u8(values: &[u8], bit_width: usize, out: &mut [u8]) -> usize {
                 j += 1;
             }
 
-            o += put_rle(bit_width, &mut out[o..], j - i, u32::from(v));
+            o += write_rle_u8(bit_width, &mut out[o..], j - i, v);
             i = j;
             continue;
         }
@@ -261,20 +335,20 @@ fn encode_u8(values: &[u8], bit_width: usize, out: &mut [u8]) -> usize {
             i = n;
         }
 
-        out[o] = ((groups << 1) | 1) as u8;
+        out[o].write(((groups << 1) | 1) as u8);
         o += 1;
-        o += pack_u8_run(bit_width, &values[run_start..i], &mut out[o..]);
+        o += pack_u8_run(bit_width, &values[run_start..i], &mut out[o..], token);
     }
 
     if i < n {
         let v = values[i];
 
         if values[i..].iter().all(|&x| x == v) {
-            o += put_rle(bit_width, &mut out[o..], n - i, u32::from(v));
+            o += write_rle_u8(bit_width, &mut out[o..], n - i, v);
         } else {
-            out[o] = 0b11;
+            out[o].write(0b11);
             o += 1;
-            o += pack_u8_run(bit_width, &values[i..], &mut out[o..]);
+            o += pack_u8_run(bit_width, &values[i..], &mut out[o..], token);
         }
     }
 
@@ -286,6 +360,43 @@ mod tests {
     use super::*;
     use crate::test_sizes::{StdRng, lengths, or_miri};
     use rand::prelude::*;
+
+    #[test]
+    fn levels_encode_matches_baseline() {
+        for bit_width in 1..=8u8 {
+            let mask = ((1u16 << bit_width) - 1) as u8;
+            for len in [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 480, 487, 513] {
+                let raw: Vec<u8> = (0..len + 1)
+                    .map(|i| {
+                        if (i / 19) % 5 == 0 {
+                            1 & mask
+                        } else {
+                            (i as u8).wrapping_mul(37).wrapping_add(5) & mask
+                        }
+                    })
+                    .collect();
+                let levels = &raw[1..];
+                let mut got = vec![0xAA];
+                encode_levels(levels, bit_width, &mut got).unwrap();
+                let mut base =
+                    vec![MaybeUninit::uninit(); max_encoded_len(levels.len(), bit_width) + 8];
+                let written = if levels.is_empty() {
+                    0
+                } else {
+                    encode_u8_tier(
+                        levels,
+                        usize::from(bit_width),
+                        &mut base,
+                        crate::dispatch::Baseline,
+                    )
+                };
+                // SAFETY: `encode_u8_tier` initialized `base[..written]`.
+                let want =
+                    unsafe { std::slice::from_raw_parts(base.as_ptr().cast::<u8>(), written) };
+                assert_eq!(&got[1..], want, "bit_width={bit_width} len={len}");
+            }
+        }
+    }
 
     #[test]
     fn levels_round_trip() {

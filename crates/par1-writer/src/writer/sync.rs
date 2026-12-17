@@ -339,6 +339,10 @@ impl<W: Write> ParquetWriter<W> {
         while start < num_rows {
             match self.enc.decide_split(num_rows - start) {
                 SplitDecision::FlushFirst => self.flush_row_group_inner()?,
+                SplitDecision::Take(take) if self.enc.can_stream_full_row_group(take) => {
+                    self.write_full_row_group_streamed(leaves, start, start + take)?;
+                    start += take;
+                }
                 SplitDecision::Take(take) => {
                     self.enc.write_rows(leaves, start, start + take)?;
                     start += take;
@@ -349,6 +353,30 @@ impl<W: Write> ParquetWriter<W> {
             }
         }
         Ok(())
+    }
+
+    fn write_full_row_group_streamed(
+        &mut self,
+        leaves: &[WriteLeaf],
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        self.framer.start_row_group()?;
+        let encoders = self
+            .enc
+            .encoders
+            .as_mut()
+            .expect("prepare_leaves initializes encoders");
+        let framer = &mut self.framer;
+        for (encoder, leaf) in encoders.iter_mut().zip(leaves) {
+            let (streamed, mut chunk) = {
+                let mut write = |buf: &[u8]| framer.write_chunk_bytes(buf);
+                encoder.encode_chunk_streamed(leaf, start, end, &mut write)?
+            };
+            append_streamed_chunk_sync(framer, streamed, &mut chunk)?;
+            encoder.recycle(chunk);
+        }
+        framer.close_row_group()
     }
 
     fn flush_row_group_inner(&mut self) -> Result<()> {
@@ -384,6 +412,22 @@ fn append_chunk_sync<W: Write>(framer: &mut FileFramer<W>, chunk: &mut EncodedCh
         framer.mark_failed();
     }
     result
+}
+
+fn append_streamed_chunk_sync<W: Write>(
+    framer: &mut FileFramer<W>,
+    streamed: u64,
+    chunk: &mut EncodedChunk,
+) -> Result<()> {
+    let remaining_len = chunk_byte_len(chunk)?;
+    let total_len = streamed
+        .checked_add(remaining_len)
+        .ok_or_else(|| ParquetError::general("column chunk length overflows u64"))?;
+    let close = chunk.close_result().expect("checked by chunk_byte_len");
+    let shift = framer.check_chunk(total_len, close)?;
+    let close = chunk.take_close()?;
+    let slices: Vec<&[u8]> = chunk.slices().collect();
+    framer.finish_streamed_chunk(&slices, total_len, shift, close)
 }
 
 /// Scoped guard for appending the pre-encoded column chunks of one row group to

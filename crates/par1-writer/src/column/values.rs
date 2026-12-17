@@ -136,6 +136,13 @@ pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
     /// start.
     fn discard_dictionary(&mut self) {}
 
+    /// Whether the dictionary page (present or absent) is permanently frozen for
+    /// the remainder of the active column chunk, allowing flushed data pages to
+    /// stream directly to the output sink.
+    fn dictionary_finalized(&self) -> bool {
+        false
+    }
+
     /// Upper bound of the encoded values of the open page, which holds
     /// `values` values, for estimating the chunk size.
     fn estimated_page_bytes(&self, values: usize) -> usize;

@@ -6,6 +6,7 @@
 use super::hash::{Seed, hash_short};
 use super::prefetch;
 use par1_format::errors::{ParquetError, Result};
+use std::mem::MaybeUninit;
 
 /// Largest `max - min` of the values a direct table covers.
 pub const DIRECT_MAX_SPAN: u64 = 1 << 18;
@@ -33,9 +34,15 @@ const MAX_BITS: u32 = if usize::BITS >= 64 {
 };
 
 /// Hash tables larger than this are prefetched from, as they likely miss the cache.
+#[cfg(target_arch = "x86_64")]
+const PREFETCH_TABLE_BYTES: usize = 256 << 10;
+#[cfg(not(target_arch = "x86_64"))]
 const PREFETCH_TABLE_BYTES: usize = 1 << 22;
 
 /// Values ahead whose slot is prefetched.
+#[cfg(target_arch = "x86_64")]
+const PREFETCH_DISTANCE: usize = 12;
+#[cfg(not(target_arch = "x86_64"))]
 const PREFETCH_DISTANCE: usize = 8;
 
 /// Probes longer than this many buckets make the table pick a new hash multiplier, at
@@ -993,11 +1000,12 @@ fn intern_be_bytes_u128(
     }
     dict.prepare_strategy(range)?;
     let start = keys.len();
-    keys.resize(start + count, 0);
+    keys.reserve(count);
+    let spare = &mut keys.spare_capacity_mut()[..count];
     let mut staged = [0u128; BLOCK];
     let pad = 16 - width;
     let mut at = 0usize;
-    for out in keys[start..].chunks_mut(BLOCK) {
+    for out in spare.chunks_mut(BLOCK) {
         let n = out.len();
         let chunk_bytes = &bytes[at..at + n * width];
         if width == 16 {
@@ -1011,11 +1019,12 @@ fn intern_be_bytes_u128(
                 *dst = u128::from_be_bytes(b);
             }
         }
-        if let Err(e) = dict.intern_blocks(&staged[..n], out) {
-            keys.truncate(start);
-            return Err(e);
-        }
+        dict.intern_blocks(&staged[..n], out)?;
         at += n * width;
+    }
+    // SAFETY: `intern_blocks` initialized every element of `spare[..count]`.
+    unsafe {
+        keys.set_len(start + count);
     }
     Ok(())
 }
@@ -1160,23 +1169,27 @@ impl<K: Bits> FixedDictionary<K> {
         }
         self.prepare_strategy(range)?;
         let start = keys.len();
-        keys.resize(start + values.len(), 0);
-        let result = self.intern_blocks(values, &mut keys[start..]);
-        if result.is_err() {
-            keys.truncate(start);
+        let n = values.len();
+        keys.reserve(n);
+        let spare = &mut keys.spare_capacity_mut()[..n];
+        self.intern_blocks(values, spare)?;
+        // SAFETY: `intern_blocks` initialized every element of `spare[..n]`.
+        unsafe {
+            keys.set_len(start + n);
         }
-        result
+        Ok(())
     }
 
     fn intern_blocks<T: FixedValue<Bits = K>>(
         &mut self,
         values: &[T],
-        out: &mut [u32],
+        out: &mut [MaybeUninit<u32>],
     ) -> Result<()> {
+        assert_eq!(values.len(), out.len());
         for (values, out) in values.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
             if self.strategy == Strategy::Direct {
                 let table = &self.table[..self.covered];
-                let missing = find_direct(table, self.base, values, out);
+                let (out, missing) = find_direct(table, self.base, values, out);
                 if missing >= MANY_NEW && !out.contains(&OUTSIDE) {
                     self.insert_direct(values, out);
                 } else if missing > 0 {
@@ -1475,7 +1488,11 @@ impl<K: Bits> FixedDictionary<K> {
 
     /// Writes the keys of `values` to `out`, inserting new values.
     #[inline(never)]
-    fn hash_block<T: FixedValue<Bits = K>>(&mut self, values: &[T], out: &mut [u32]) -> Result<()> {
+    fn hash_block<T: FixedValue<Bits = K>>(
+        &mut self,
+        values: &[T],
+        out: &mut [MaybeUninit<u32>],
+    ) -> Result<()> {
         let runs = looks_like_runs(values);
         let mut i = 0;
         while i < values.len() {
@@ -1486,7 +1503,7 @@ impl<K: Bits> FixedDictionary<K> {
             };
 
             if let Some(v) = values.get(i) {
-                out[i] = self.find_or_insert(v.bits())?;
+                out[i].write(self.find_or_insert(v.bits())?);
                 i += 1;
             }
         }
@@ -1500,21 +1517,24 @@ impl<K: Bits> FixedDictionary<K> {
     fn insert_block<T: FixedValue<Bits = K>>(
         &mut self,
         values: &[T],
-        out: &mut [u32],
+        out: &mut [MaybeUninit<u32>],
     ) -> Result<()> {
         self.ensure_capacity(values.len())?;
-        let mut homes = [0usize; BLOCK];
+        let mut homes = [MaybeUninit::<usize>::uninit(); BLOCK];
+        let n = values.len();
         let shift = 64 - self.bits;
 
-        for (h, v) in homes.iter_mut().zip(values) {
-            *h = (hash(v.bits(), self.mult) >> shift) as usize;
+        for (h, v) in homes[..n].iter_mut().zip(values) {
+            h.write((hash(v.bits(), self.mult) >> shift) as usize);
         }
+        // SAFETY: `homes[..n]` was initialized for all `n` elements above.
+        let homes = unsafe { std::slice::from_raw_parts(homes.as_ptr().cast::<usize>(), n) };
 
         for (i, (v, o)) in values.iter().zip(out).enumerate() {
             if let Some(&h) = homes.get(i + PREFETCH_DISTANCE) {
                 prefetch(&self.buckets[h]);
             }
-            *o = self.probe(homes[i], v.bits());
+            o.write(self.probe(homes[i], v.bits()));
         }
 
         Ok(())
@@ -1525,20 +1545,22 @@ impl<K: Bits> FixedDictionary<K> {
     fn hash_block_prefetch<T: FixedValue<Bits = K>>(
         &mut self,
         values: &[T],
-        out: &mut [u32],
+        out: &mut [MaybeUninit<u32>],
     ) -> Result<()> {
-        let mut hashes = [0u64; BLOCK];
-        let hashes = &mut hashes[..values.len()];
+        let mut hashes = [MaybeUninit::<u64>::uninit(); BLOCK];
+        let n = values.len();
 
-        for (h, v) in hashes.iter_mut().zip(values) {
-            *h = hash(v.bits(), self.mult);
+        for (h, v) in hashes[..n].iter_mut().zip(values) {
+            h.write(hash(v.bits(), self.mult));
         }
+        // SAFETY: `hashes[..n]` was initialized for all `n` elements above.
+        let hashes = unsafe { std::slice::from_raw_parts(hashes.as_ptr().cast::<u64>(), n) };
 
         let mut i = 0;
-        while i < values.len() {
+        while i < n {
             i += self.find_run_prefetch(&values[i..], &hashes[i..], &mut out[i..]);
             if let Some(v) = values.get(i) {
-                out[i] = self.find_or_insert(v.bits())?;
+                out[i].write(self.find_or_insert(v.bits())?);
                 i += 1;
             }
         }
@@ -1555,32 +1577,40 @@ impl<K: Bits> FixedDictionary<K> {
     fn find_run<T: FixedValue<Bits = K>, const RUNS: bool>(
         &self,
         values: &[T],
-        out: &mut [u32],
+        out: &mut [MaybeUninit<u32>],
     ) -> usize {
         let buckets = self.buckets.as_slice();
+        assert!(self.bits >= MIN_BITS && buckets.len() == 1usize << self.bits);
+        let n = values.len();
+        assert_eq!(n, out.len());
         let shift = 64 - self.bits;
         let mult = self.mult;
         let (mut prev, mut prev_key) = (None, 0);
 
-        for (i, (v, o)) in values.iter().zip(out).enumerate() {
-            let v = v.bits();
-
-            if RUNS && prev == Some(v) {
-                *o = prev_key;
-                continue;
-            }
-
-            match buckets[(hash(v, mult) >> shift) as usize].find(v) {
-                0 => return i,
-                k => *o = k - 1,
-            }
-
-            if RUNS {
-                (prev, prev_key) = (Some(v), *o);
+        for i in 0..n {
+            // SAFETY: `i < n == values.len() == out.len()`, and `self.bits >= MIN_BITS`
+            // with `buckets.len() == 1 << self.bits` ensures `hash >> shift < buckets.len()`.
+            unsafe {
+                let v = values.get_unchecked(i).bits();
+                if RUNS && prev == Some(v) {
+                    out.get_unchecked_mut(i).write(prev_key);
+                    continue;
+                }
+                let k = buckets
+                    .get_unchecked((hash(v, mult) >> shift) as usize)
+                    .find(v);
+                if k == 0 {
+                    return i;
+                }
+                let key = k - 1;
+                out.get_unchecked_mut(i).write(key);
+                if RUNS {
+                    (prev, prev_key) = (Some(v), key);
+                }
             }
         }
 
-        values.len()
+        n
     }
 
     /// Like [`Self::find_run`], given the hashes.
@@ -1589,25 +1619,48 @@ impl<K: Bits> FixedDictionary<K> {
         &self,
         values: &[T],
         hashes: &[u64],
-        out: &mut [u32],
+        out: &mut [MaybeUninit<u32>],
     ) -> usize {
         let buckets = self.buckets.as_slice();
+        assert!(self.bits >= MIN_BITS && buckets.len() == 1usize << self.bits);
+        let n = values.len();
+        assert!(n <= hashes.len() && n == out.len());
         let shift = 64 - self.bits;
-
-        for (i, ((v, &h), o)) in values.iter().zip(hashes).zip(out).enumerate() {
-            if let Some(&ahead) = hashes.get(i + PREFETCH_DISTANCE) {
-                prefetch(&buckets[(ahead >> shift) as usize]);
+        for &h in &hashes[..n.min(PREFETCH_DISTANCE)] {
+            // SAFETY: `self.bits >= MIN_BITS` with `buckets.len() == 1 << self.bits`.
+            unsafe {
+                prefetch(buckets.get_unchecked((h >> shift) as usize));
             }
-
-            let v = v.bits();
-
-            match buckets[(h >> shift) as usize].find(v) {
-                0 => return i,
-                k => *o = k - 1,
+        }
+        let pre_end = n.saturating_sub(PREFETCH_DISTANCE);
+        for i in 0..pre_end {
+            // SAFETY: `i + PREFETCH_DISTANCE < n <= hashes.len()` and `n == values.len() == out.len()`.
+            unsafe {
+                let ahead = *hashes.get_unchecked(i + PREFETCH_DISTANCE);
+                prefetch(buckets.get_unchecked((ahead >> shift) as usize));
+                let v = values.get_unchecked(i).bits();
+                let h = *hashes.get_unchecked(i);
+                let k = buckets.get_unchecked((h >> shift) as usize).find(v);
+                if k == 0 {
+                    return i;
+                }
+                out.get_unchecked_mut(i).write(k - 1);
+            }
+        }
+        for i in pre_end..n {
+            // SAFETY: `i < n <= hashes.len()` and `n == values.len() == out.len()`.
+            unsafe {
+                let v = values.get_unchecked(i).bits();
+                let h = *hashes.get_unchecked(i);
+                let k = buckets.get_unchecked((h >> shift) as usize).find(v);
+                if k == 0 {
+                    return i;
+                }
+                out.get_unchecked_mut(i).write(k - 1);
             }
         }
 
-        values.len()
+        n
     }
 
     /// Key of `v`, inserting it if new.
@@ -1713,24 +1766,28 @@ fn hash<K: Bits>(v: K, mult: u64) -> u64 {
 /// Writes the direct-table keys of `values` to `out`: [`ABSENT`] for values that are not
 /// in the table and [`OUTSIDE`] for values outside it; returns how many are either.
 #[inline(never)]
-fn find_direct<K: Bits, T: FixedValue<Bits = K>>(
+fn find_direct<'a, K: Bits, T: FixedValue<Bits = K>>(
     table: &[u32],
     base: K,
     values: &[T],
-    out: &mut [u32],
-) -> usize {
+    out: &'a mut [MaybeUninit<u32>],
+) -> (&'a mut [u32], usize) {
+    assert_eq!(values.len(), out.len());
     let len = table.len() as u64;
 
     for (v, o) in values.iter().zip(out.iter_mut()) {
         let offset = v.bits().offset_from(base);
-        *o = if offset < len {
+        o.write(if offset < len {
             table[offset as usize]
         } else {
             OUTSIDE
-        };
+        });
     }
 
-    out.iter().map(|&k| usize::from(k >= OUTSIDE)).sum()
+    // SAFETY: the loop above initialized every element of `out`.
+    let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), out.len()) };
+    let missing = out.iter().map(|&k| usize::from(k >= OUTSIDE)).sum();
+    (out, missing)
 }
 
 #[cfg(test)]
@@ -2368,5 +2425,46 @@ mod tests {
         dict.clear();
         dict.clear();
         assert!(dict.is_empty());
+    }
+
+    #[test]
+    fn hash_prefetch_and_boundary_lengths_match_model() {
+        let distinct = or_miri(10_000usize, 128);
+        let pool: Vec<u64> = (0..distinct)
+            .map(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .chain([
+                0.0_f64.to_bits(),
+                (-0.0_f64).to_bits(),
+                0x7ff8_0000_0000_0001,
+                0x7ff8_0000_0000_0002,
+            ])
+            .collect();
+        let mut rng = StdRng::seed_from_u64(99);
+        let mut values = Vec::with_capacity(pool.len() * 2);
+        values.extend_from_slice(&pool);
+        for _ in 0..pool.len() {
+            values.push(pool[rng.random_range(0..pool.len())]);
+        }
+
+        let mut dict = FixedDictionary::<u64>::new();
+        let mut model = Model::new();
+        let mut keys = Vec::new();
+        let splits = [
+            0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 255, 256, 257, 513,
+        ];
+        let mut at = 0;
+        for &step in splits.iter().cycle() {
+            if at >= values.len() {
+                break;
+            }
+            let end = (at + step).min(values.len());
+            dict.intern(&values[at..end], None, &mut keys).unwrap();
+            at = end;
+        }
+        for (&v, &k) in values.iter().zip(&keys) {
+            assert_eq!(k, model.key(v));
+        }
+        model.check(&dict);
+        assert!(dict.is_hashed());
     }
 }

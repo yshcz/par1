@@ -36,8 +36,10 @@ pub(crate) struct ChunkStore {
     segments: Vec<SegmentBuf>,
     /// The pages in file order, merged where contiguous.
     spans: Vec<Span>,
-    /// Bytes in `spans`.
+    /// Bytes currently held in `spans` (not yet streamed out).
     len: usize,
+    /// Bytes already drained directly to a streaming sink for the active chunk.
+    streamed: usize,
     /// Page values that are slices of input arrays, kept alive here.
     referred: Vec<IrBuf<u8>>,
     /// Recycled segments, keeping their high-water mark of initialized bytes.
@@ -49,9 +51,54 @@ pub(crate) struct ChunkStore {
 }
 
 impl ChunkStore {
-    /// Bytes of the pages pushed so far.
+    /// Bytes of the pages pushed so far (including streamed pages).
     pub(crate) fn len(&self) -> usize {
+        self.streamed + self.len
+    }
+
+    /// Bytes currently buffered in segments and referred slices (not yet drained).
+    pub(crate) fn buffered_len(&self) -> usize {
         self.len
+    }
+
+    /// Writes all currently buffered spans in file order to `write`, resets the
+    /// buffered length while keeping the chunk-relative offset intact, and retains
+    /// only the largest segment buffer (cleared) for reuse on subsequent pages.
+    pub(crate) fn drain_into(
+        &mut self,
+        mut write: impl FnMut(&[u8]) -> par1_format::errors::Result<()>,
+    ) -> par1_format::errors::Result<u64> {
+        let mut written = 0u64;
+        for span in &self.spans {
+            let bytes = match *span {
+                Span::Stored {
+                    segment,
+                    start,
+                    end,
+                } => &self.segments[segment].as_slice()[start..end],
+                Span::Referred(i) => self.referred[i].bytes(),
+            };
+            if !bytes.is_empty() {
+                write(bytes)?;
+                written += bytes.len() as u64;
+            }
+        }
+        self.spans.clear();
+        self.referred.clear();
+        if self.segments.len() > 1 {
+            if let Some(best) =
+                (0..self.segments.len()).max_by_key(|&i| self.segments[i].capacity())
+            {
+                self.segments.swap(0, best);
+            }
+            self.segments.truncate(1);
+        }
+        if let Some(first) = self.segments.first_mut() {
+            first.clear();
+        }
+        self.streamed += self.len;
+        self.len = 0;
+        Ok(written)
     }
 
     /// Returns the segment to write the next page to, with room for `need`
@@ -63,9 +110,10 @@ impl ChunkStore {
             .is_some_and(|s| s.spare_capacity() >= need);
 
         if !fits {
-            let want = match self.segments.is_empty() {
-                true => self.hint,
-                false => self.len,
+            let want = match (self.segments.is_empty(), self.streamed > 0) {
+                (true, _) => self.hint,
+                (false, true) => need.saturating_add(need >> 3),
+                (false, false) => self.len,
             };
 
             let segment = self.take_segment(need, want.clamp(MIN_SEGMENT_SIZE, SEGMENT_SIZE));
@@ -129,7 +177,8 @@ impl ChunkStore {
     /// Takes the chunk's segments, spans and referred buffers, leaving the
     /// store empty.
     pub(crate) fn take(&mut self) -> ChunkParts {
-        self.hint = self.len;
+        self.hint = if self.streamed == 0 { self.len } else { 0 };
+        self.streamed = 0;
         self.len = 0;
         let spans = std::mem::replace(&mut self.spans, std::mem::take(&mut self.spare_spans));
         let referred =
@@ -261,5 +310,49 @@ mod tests {
         store.recycle(parts);
         let pooled: usize = store.pool.iter().map(SegmentBuf::capacity).sum();
         assert_eq!(pooled, capacities);
+    }
+
+    #[test]
+    fn drain_into_preserves_offset_and_reuses_largest_segment() {
+        let mut store = ChunkStore::default();
+        let s0 = store.reserve(100);
+        s0.extend_from_slice(b"hello");
+        store.push_page(0, 5);
+        store.push_referred(IrBuf::from(b"world!".to_vec()));
+        let s1 = store.reserve(128 << 10);
+        let big_ptr = s1.as_ptr();
+        let big_cap = s1.capacity();
+        let start = s1.len();
+        s1.extend_from_slice(b"tail");
+        store.push_page(start, start + 4);
+        assert_eq!(store.len(), 15);
+        assert_eq!(store.buffered_len(), 15);
+
+        let mut out = Vec::new();
+        let drained = store
+            .drain_into(|bytes| {
+                out.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(drained, 15);
+        assert_eq!(out, b"helloworld!tail");
+        assert_eq!(store.len(), 15);
+        assert_eq!(store.buffered_len(), 0);
+        assert_eq!(store.segments.len(), 1);
+        assert_eq!(store.segments[0].as_ptr(), big_ptr);
+        assert_eq!(store.segments[0].capacity(), big_cap);
+
+        let s_next = store.reserve(100 << 10);
+        assert_eq!(s_next.as_ptr(), big_ptr);
+        s_next.extend_from_slice(b"more");
+        store.push_page(0, 4);
+        assert_eq!(store.len(), 19);
+        assert_eq!(store.buffered_len(), 4);
+        let parts = store.take();
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.buffered_len(), 0);
+        assert_eq!(parts.spans.len(), 1);
+        assert_eq!(parts.span(&parts.spans[0]), b"more");
     }
 }

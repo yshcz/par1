@@ -807,6 +807,29 @@ impl<W: Write> FileFramer<W> {
         self.core.record_chunk(write_length, shift, close)
     }
 
+    /// Writes raw bytes belonging to the currently streaming column chunk without
+    /// advancing the committed metadata offset (recorded in [`Self::finish_streamed_chunk`]).
+    pub(crate) fn write_chunk_bytes(&mut self, buf: &[u8]) -> Result<()> {
+        let result = (|| {
+            self.sink.write_all(buf)?;
+            Ok(())
+        })();
+        self.fail_on_err(result)
+    }
+
+    /// Writes any unstreamed tail `remaining` of a validated chunk whose prefix was
+    /// emitted through [`Self::write_chunk_bytes`], then records chunk metadata.
+    pub(crate) fn finish_streamed_chunk(
+        &mut self,
+        remaining: &[&[u8]],
+        total_len: u64,
+        shift: i64,
+        close: ColumnCloseResult,
+    ) -> Result<()> {
+        let result = self.append_checked(remaining, total_len, shift, close);
+        self.fail_on_err(result)
+    }
+
     /// Returns the error [`Self::append_chunk`] returns from validation for a
     /// chunk of `write_length` bytes, or else the shift from chunk offsets to
     /// file offsets.
