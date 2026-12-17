@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
-use std::mem::ManuallyDrop;
 
 /// The category and payload of a [`ParquetError`].
 #[derive(Debug)]
@@ -38,7 +37,7 @@ pub enum ParquetErrorKind {
 /// The payload is heap-allocated behind a single pointer so that `Result<T>`
 /// stays compact (`size_of::<Result<()>>() == size_of::<usize>()`) and error
 /// returns stay in registers.
-pub struct ParquetError(ManuallyDrop<Box<ParquetErrorKind>>);
+pub struct ParquetError(Box<ParquetErrorKind>);
 
 const _: () = {
     assert!(size_of::<ParquetError>() == size_of::<usize>());
@@ -54,7 +53,7 @@ impl ParquetError {
     #[inline(never)]
     #[must_use]
     pub fn from_kind(kind: ParquetErrorKind) -> Self {
-        Self(ManuallyDrop::new(Box::new(kind)))
+        Self(Box::new(kind))
     }
 
     /// Returns a reference to the underlying [`ParquetErrorKind`].
@@ -69,10 +68,7 @@ impl ParquetError {
     #[inline(never)]
     #[must_use]
     pub fn into_kind(self) -> ParquetErrorKind {
-        let mut this = ManuallyDrop::new(self);
-        // SAFETY: `this` is wrapped in `ManuallyDrop`, so `Drop::drop` will
-        // not run and the inner `Box` is taken exactly once.
-        *unsafe { ManuallyDrop::take(&mut this.0) }
+        *self.0
     }
 
     #[cold]
@@ -187,15 +183,6 @@ impl ParquetError {
     #[must_use]
     pub fn external(error: Box<dyn Error + Send + Sync>) -> Self {
         Self::from_kind(ParquetErrorKind::External(error))
-    }
-}
-
-impl Drop for ParquetError {
-    #[inline(never)]
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is always initialized until dropped here or moved
-        // out in `into_kind` (which suppresses `Drop`).
-        unsafe { ManuallyDrop::drop(&mut self.0) };
     }
 }
 

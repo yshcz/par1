@@ -142,6 +142,7 @@
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 
+#![forbid(unsafe_code)]
 // Without optional modules enabled, intra-doc links to their items have no target.
 #![cfg_attr(
     not(all(

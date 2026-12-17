@@ -56,6 +56,8 @@
 //! `derive` feature to generate implementations automatically; when depending
 //! on `par1-row` directly without `par1`, add `#[parquet(crate = "par1_row")]`.
 
+#![forbid(unsafe_code)]
+
 mod cols;
 pub mod column;
 #[cfg(feature = "reader")]

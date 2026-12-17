@@ -300,13 +300,7 @@ fn read_i64_list(r: &mut Decoder<'_>) -> DecodeResult<Vec<i64>> {
     let len = r.list_header()?.expect(ElementType::I64)?;
     if len <= r.remaining() {
         let mut out = Vec::with_capacity(len);
-        r.read_i64s_into(&mut out.spare_capacity_mut()[..len])?;
-        // SAFETY: `read_i64s_into` initializes all `len` slots before
-        // returning `Ok(())`, `out.capacity() >= len`, and `i64` needs no drop
-        // on early `Err` return.
-        unsafe {
-            out.set_len(len);
-        }
+        r.read_i64s_into(&mut out, len)?;
         return Ok(out);
     }
     let mut out = Vec::with_capacity(capacity(len, r.remaining(), 1));

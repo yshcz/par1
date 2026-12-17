@@ -202,19 +202,13 @@ impl<const UTF8: bool> OffsetBytesBuilder<UTF8> {
         let len = self.row_len();
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
         let values = std::mem::take(&mut self.values);
-        // SAFETY: `offsets` begins with `0` and appends only monotonically
-        // non-decreasing `i32` end positions matching `values.len()`.
-        let offsets = unsafe { Offsets::new_unchecked(IrBuf::from_vec(offsets), 0, len) };
+        let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
         let raw = RawBuf::from_vec(values);
         if UTF8 {
-            // SAFETY: `OffsetBytesBuilder<true>` only appends bytes taken from
-            // `&str` values, so `raw` is valid UTF-8 and every offset falls on
-            // a UTF-8 character boundary.
-            let leaf = unsafe { Utf8Values::new_unchecked(offsets, raw) };
+            let leaf = Utf8Values::try_new(offsets, raw)?;
             Ok(IrColumn::from_utf8(leaf, None)?)
         } else {
-            // SAFETY: the final offset equals `raw.len()`.
-            let leaf = unsafe { BinaryValues::new_unchecked(offsets, raw) };
+            let leaf = BinaryValues::try_new(offsets, raw)?;
             Ok(IrColumn::from_binary(leaf, None)?)
         }
     }

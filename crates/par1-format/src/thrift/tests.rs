@@ -1425,12 +1425,7 @@ fn read_i64s_into_batches_and_boundaries() {
         }
         let mut dec = Decoder::new(&raw);
         let mut out = Vec::with_capacity(expected.len());
-        dec.read_i64s_into(&mut out.spare_capacity_mut()[..expected.len()])
-            .unwrap();
-        // SAFETY: `read_i64s_into` initialized all `expected.len()` slots.
-        unsafe {
-            out.set_len(expected.len());
-        }
+        dec.read_i64s_into(&mut out, expected.len()).unwrap();
         assert_eq!(out, expected);
         assert_eq!(dec.remaining(), 0);
 
@@ -1450,14 +1445,15 @@ fn read_i64s_into_batches_and_boundaries() {
     }
 
     // Truncated input returns `Eof`; 10th byte > 1 returns `VarintOverflow`.
-    let mut buf = [std::mem::MaybeUninit::uninit(); 2];
+    let mut buf = Vec::new();
     assert_eq!(
-        Decoder::new(&[0x00]).read_i64s_into(&mut buf),
+        Decoder::new(&[0x00]).read_i64s_into(&mut buf, 2),
         Err(ThriftError::Eof)
     );
+    buf.clear();
     let overflow = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
     assert_eq!(
-        Decoder::new(&overflow).read_i64s_into(&mut buf[..1]),
+        Decoder::new(&overflow).read_i64s_into(&mut buf, 1),
         Err(ThriftError::VarintOverflow)
     );
     assert_eq!(Decoder::new(&overflow).i64_opt(), None);

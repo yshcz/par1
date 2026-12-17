@@ -76,47 +76,31 @@ impl Values {
             && r.remaining() >= total
         {
             let slice = &r.as_slice()[..total];
-            let mut bytes: Vec<u8> = Vec::with_capacity(len * W);
-            let mut offsets: Vec<usize> = Vec::with_capacity(len + 1);
-            offsets.push(0);
+            let mut bytes: Vec<u8> = vec![0; len * W];
+            let mut offsets: Vec<usize> = vec![0; len + 1];
             let mut offset = 0usize;
             let mut start = 0usize;
-            let (dst_chunks, _) = bytes.spare_capacity_mut()[..len * W].as_chunks_mut::<W>();
+            let (dst_chunks, _) = bytes.as_chunks_mut::<W>();
             for ((chunk, dst), off_slot) in slice
                 .chunks_exact(stride)
                 .zip(dst_chunks)
-                .zip(&mut offsets.spare_capacity_mut()[..len])
+                .zip(&mut offsets[1..])
             {
-                if chunk[0] != W as u8 {
+                let (&prefix, payload) = chunk.split_first().expect("stride is W + 1");
+                if prefix != W as u8 {
                     break;
                 }
                 if IS_BOOL {
-                    dst[0].write(u8::from(chunk[1] != 0));
+                    dst[0] = u8::from(payload[0] != 0);
                 } else {
-                    // SAFETY: `chunk` has length `W + 1` from `chunks_exact`,
-                    // `dst` holds `W` writable bytes, and `slice` is disjoint
-                    // from `bytes`. Using `copy_nonoverlapping` keeps `W` as a
-                    // compile-time constant memcpy (one load/store on width
-                    // 4/8) instead of a byte-by-byte loop.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            chunk.as_ptr().add(1),
-                            dst.as_mut_ptr().cast::<u8>(),
-                            W,
-                        );
-                    }
+                    dst.copy_from_slice(payload);
                 }
                 offset += W;
-                off_slot.write(offset);
+                *off_slot = offset;
                 start += 1;
             }
-            // SAFETY: The first `start` iterations initialized `start * W`
-            // bytes of `bytes` and `start` offsets after `offsets[0]`, within
-            // the capacities `len * W` and `len + 1`.
-            unsafe {
-                bytes.set_len(start * W);
-                offsets.set_len(start + 1);
-            }
+            bytes.truncate(start * W);
+            offsets.truncate(start + 1);
             let _ = r.take(start * stride)?;
             if start == len {
                 return Ok(Self { bytes, offsets });
@@ -383,15 +367,9 @@ fn offset_index(r: &mut Decoder<'_>) -> DecodeResult<OffsetIndex> {
     Ok(index)
 }
 
-/// Writes a canonical `PageLocation` directly into `slot` so LLVM avoids
-/// returning a padded 24-byte `Option<PageLocation>` through the stack (which
-/// triggers store-to-load forwarding stalls on x86_64) and avoids pre-zeroing
-/// the output buffer.
+/// Reads a canonical `PageLocation` without invoking the generic field loop.
 #[inline(always)]
-fn read_page_location_fast_into(
-    r: &mut Decoder<'_>,
-    slot: &mut std::mem::MaybeUninit<PageLocation>,
-) -> Option<()> {
+fn read_page_location_fast(r: &mut Decoder<'_>) -> Option<PageLocation> {
     if r.byte_opt()? != tag(FIELD_PL_OFFSET, 0, FieldType::I64) {
         return None;
     }
@@ -407,59 +385,30 @@ fn read_page_location_fast_into(
     if r.byte_opt()? != 0x00 {
         return None;
     }
-    slot.write(PageLocation::new(
+    Some(PageLocation::new(
         offset,
         compressed_page_size,
         first_row_index,
-    ));
-    Some(())
+    ))
 }
 
 fn read_page_locations(r: &mut Decoder<'_>) -> DecodeResult<Vec<PageLocation>> {
     let mut dec = r.clone();
     let len = dec.list_header()?.expect(ElementType::Struct)?;
     let cap = capacity(len, dec.remaining(), MIN_PAGE_LOCATION_LEN);
-    if cap == len {
-        let mut out = Vec::with_capacity(len);
-        for slot in &mut out.spare_capacity_mut()[..len] {
-            let saved = dec.clone();
-            if read_page_location_fast_into(&mut dec, slot).is_none() {
+    let mut out = Vec::with_capacity(cap);
+    for _ in 0..len {
+        let saved = dec.clone();
+        let page = match read_page_location_fast(&mut dec) {
+            Some(p) => p,
+            None => {
                 dec = saved;
                 match read_page_location_slow(&mut dec) {
-                    Ok(page) => {
-                        slot.write(page);
-                    }
+                    Ok(p) => p,
                     Err(e) => {
                         *r = dec;
                         return Err(e);
                     }
-                }
-            }
-        }
-        // SAFETY: Every slot in `spare_capacity_mut()[..len]` was written
-        // above, `out.capacity() >= len`, and `PageLocation` needs no drop on
-        // early `Err` return.
-        unsafe {
-            out.set_len(len);
-        }
-        *r = dec;
-        return Ok(out);
-    }
-    let mut out = Vec::with_capacity(cap);
-    for _ in 0..len {
-        let saved = dec.clone();
-        let mut slot = std::mem::MaybeUninit::uninit();
-        let page = if read_page_location_fast_into(&mut dec, &mut slot).is_some() {
-            // SAFETY: `read_page_location_fast_into` returns `Some(())` only
-            // after calling `slot.write(...)`.
-            unsafe { slot.assume_init() }
-        } else {
-            dec = saved;
-            match read_page_location_slow(&mut dec) {
-                Ok(p) => p,
-                Err(e) => {
-                    *r = dec;
-                    return Err(e);
                 }
             }
         };

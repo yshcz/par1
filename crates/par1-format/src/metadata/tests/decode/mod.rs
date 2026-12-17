@@ -35,7 +35,8 @@ fn track(delta: isize) {
     });
 }
 
-// SAFETY: every method forwards to `System` with the same arguments.
+// SAFETY: [local] every method forwards to `System` with the same arguments.
+#[expect(unsafe_code, reason = "test global counting allocator")]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract.
