@@ -13,7 +13,7 @@ pub mod decode;
 use crate::plain::PlainValue;
 use par1_format::errors::{ParquetError, Result};
 
-pub use decode::ByteStreamSplitDecoder;
+pub use decode::{ByteStreamSplitDecoder, ByteStreamSplitState};
 
 /// Values converted per call of the kernel by [`ByteStreamSplitEncoder::put_map`].
 const CHUNK: usize = 256;

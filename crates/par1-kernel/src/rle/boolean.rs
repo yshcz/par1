@@ -16,7 +16,7 @@ use par1_format::errors::Result;
 use par1_format::thrift::{encode_varint, varint_len};
 
 use crate::bitpack::low_bits;
-use crate::rle::{HybridDecoder, MAX_RUN, split_length_prefixed};
+use crate::rle::{HybridDecoder, HybridState, MAX_RUN, split_length_prefixed};
 
 /// Maximum number of 8-value groups in a single bit-packed run.
 const MAX_GROUPS: usize = 63;
@@ -278,6 +278,59 @@ impl<'a> RleBoolDecoder<'a> {
     /// Skips the next `n` values.
     pub fn skip(&mut self, n: usize) -> Result<()> {
         self.decoder.skip(n)
+    }
+}
+
+/// Lifetime-free cursor state for [`RleBoolDecoder`].
+#[derive(Debug, Clone)]
+pub struct RleBoolState {
+    decoder: HybridState,
+}
+
+impl RleBoolState {
+    /// Creates a state for the length-prefixed `RLE` boolean values at the
+    /// start of `data`.
+    pub fn new(data: &[u8]) -> Result<Self> {
+        let (values, _) = split_length_prefixed(data, "RLE booleans")?;
+        Ok(Self {
+            decoder: HybridState::new(data, 4..4 + values.len(), 1)?,
+        })
+    }
+
+    /// Creates an empty boolean `RLE` state safe to bind against any slice
+    /// (including an empty all-nulls value section).
+    pub fn empty() -> Self {
+        Self {
+            decoder: HybridState::empty(1).expect("bit width 1 is valid"),
+        }
+    }
+
+    /// Binds this state to `data`, returning a live [`RleBoolDecoder`].
+    #[inline(always)]
+    pub fn bind<'a>(&self, data: &'a [u8]) -> RleBoolDecoder<'a> {
+        RleBoolDecoder {
+            decoder: self.decoder.bind(data),
+        }
+    }
+
+    /// Commits `dec`'s updated cursor position back into `self`.
+    #[inline(always)]
+    pub fn commit(&mut self, dec: RleBoolDecoder<'_>) {
+        self.decoder.commit(dec.decoder);
+    }
+
+    /// Binds a live [`RleBoolDecoder`] over `data`, runs `f`, and commits the
+    /// updated cursor back into `self`.
+    #[inline(always)]
+    pub fn with_decoder<'a, R>(
+        &mut self,
+        data: &'a [u8],
+        f: impl FnOnce(&mut RleBoolDecoder<'a>) -> R,
+    ) -> R {
+        let mut dec = self.bind(data);
+        let res = f(&mut dec);
+        self.commit(dec);
+        res
     }
 }
 

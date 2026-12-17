@@ -8,11 +8,11 @@
 pub mod boolean;
 mod decode;
 
-pub use boolean::{RleBoolDecoder, RleBoolEncoder};
+pub use boolean::{RleBoolDecoder, RleBoolEncoder, RleBoolState};
 #[cfg(test)]
 pub(crate) use decode::tests::{foreign_stream, hostile_bit_stream};
 pub(crate) use decode::{BitRuns, NarrowRun, split_length_prefixed};
-pub use decode::{HybridDecoder, Run};
+pub use decode::{HybridDecoder, HybridState, Run};
 
 use crate::bitpack;
 use crate::dispatch::{CpuToken, KernelRunner};

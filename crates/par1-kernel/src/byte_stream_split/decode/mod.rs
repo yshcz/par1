@@ -519,6 +519,78 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     }
 }
 
+/// Lifetime-free cursor state for [`ByteStreamSplitDecoder`].
+#[derive(Debug, Clone, Copy)]
+pub struct ByteStreamSplitState {
+    width: usize,
+    count: usize,
+    pos: usize,
+}
+
+impl ByteStreamSplitState {
+    /// Creates a state for the `BYTE_STREAM_SPLIT` values section `data` of
+    /// `width`-byte values.
+    pub fn try_new(data: &[u8], width: usize) -> Result<Self> {
+        let dec = ByteStreamSplitDecoder::try_new(data, width)?;
+        Ok(Self {
+            width: dec.width,
+            count: dec.count,
+            pos: dec.pos,
+        })
+    }
+
+    /// Width of each value, in bytes.
+    #[inline(always)]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Number of values left in the stream.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.count - self.pos
+    }
+
+    /// Whether no values remain in the stream.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Binds this state to its backing values section `data`, returning a live
+    /// [`ByteStreamSplitDecoder`].
+    #[inline(always)]
+    pub fn bind<'a>(&self, data: &'a [u8]) -> ByteStreamSplitDecoder<'a> {
+        let byte_len = self.count * self.width;
+        ByteStreamSplitDecoder {
+            data: &data[..byte_len],
+            width: self.width,
+            count: self.count,
+            pos: self.pos,
+        }
+    }
+
+    /// Commits `dec`'s updated cursor position back into `self`.
+    #[inline(always)]
+    pub fn commit(&mut self, dec: ByteStreamSplitDecoder<'_>) {
+        self.pos = dec.pos;
+    }
+
+    /// Binds a live [`ByteStreamSplitDecoder`] over `data`, runs `f`, and
+    /// commits the updated cursor back into `self`.
+    #[inline(always)]
+    pub fn with_decoder<'a, R>(
+        &mut self,
+        data: &'a [u8],
+        f: impl FnOnce(&mut ByteStreamSplitDecoder<'a>) -> R,
+    ) -> R {
+        let mut dec = self.bind(data);
+        let res = f(&mut dec);
+        self.commit(dec);
+        res
+    }
+}
+
 /// Gathers sparse mask-selected `BYTE_STREAM_SPLIT` values with byte plane
 /// slices hoisted once outside the bit loop.
 #[inline(always)]

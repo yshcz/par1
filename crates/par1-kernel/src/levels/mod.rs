@@ -16,7 +16,7 @@ mod decode;
 pub mod mask;
 pub mod nested;
 
-pub use decode::LevelDecoder;
+pub use decode::{LevelDecoder, LevelState};
 
 /// Streaming FIFO reservoir of validity bits filtered by an optional reachability bitmap.
 struct BitReservoir<I> {

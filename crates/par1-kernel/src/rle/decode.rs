@@ -26,6 +26,8 @@
 //! bounded by its length: callers bound the counts they ask for by their batch
 //! size.
 
+use std::ops::Range;
+
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBuilder;
@@ -911,6 +913,123 @@ impl<'a> HybridDecoder<'a> {
         }
 
         Ok(())
+    }
+}
+
+/// Lifetime-free cursor state for [`HybridDecoder`], storing byte offsets into
+/// an external page buffer rather than borrowing `&'a [u8]`.
+///
+/// Bind to the backing buffer once per batch or extent via [`Self::bind`] or
+/// [`Self::with_decoder`] so inner loops operate directly on borrowed slice
+/// registers, then commit the updated cursor back on exit.
+#[derive(Debug, Clone)]
+pub struct HybridState {
+    stream_start: usize,
+    stream_end: usize,
+    data_pos: usize,
+    bit_width: u8,
+    rle_left: usize,
+    rle_value: u32,
+    packed_start: usize,
+    packed_len: usize,
+    packed_pos: usize,
+    packed_left: usize,
+}
+
+impl HybridState {
+    /// Creates a state for the RLE / bit-packing hybrid stream at `buf[range]`
+    /// with values of `bit_width` bits.
+    pub fn new(buf: &[u8], range: Range<usize>, bit_width: u8) -> Result<Self> {
+        let Some(stream) = buf.get(range.clone()) else {
+            return Err(ParquetError::eof_fmt(format_args!(
+                "RLE stream range {}..{} out of bounds for {} bytes",
+                range.start,
+                range.end,
+                buf.len()
+            )));
+        };
+        let dec = HybridDecoder::new(stream, bit_width)?;
+        let stream_len = stream.len();
+        Ok(Self {
+            stream_start: range.start,
+            stream_end: range.end,
+            data_pos: stream_len - dec.data.len(),
+            bit_width: dec.bit_width,
+            rle_left: dec.rle_left,
+            rle_value: dec.rle_value,
+            packed_start: stream_len - dec.packed_stream.len(),
+            packed_len: dec.packed.len(),
+            packed_pos: dec.packed_pos,
+            packed_left: dec.packed_left,
+        })
+    }
+
+    /// Creates an empty hybrid stream state at `0..0` for `bit_width` bits.
+    pub fn empty(bit_width: u8) -> Result<Self> {
+        Self::new(&[], 0..0, bit_width)
+    }
+
+    /// Creates a state for the dictionary index stream at the start of
+    /// `section`: a leading bit-width byte followed by the hybrid stream, or an
+    /// empty stream when `section` is empty.
+    pub fn dictionary_indices(section: &[u8]) -> Result<Self> {
+        match section.first() {
+            Some(&bit_width) => Self::new(section, 1..section.len(), bit_width),
+            None => Self::empty(0),
+        }
+    }
+
+    /// Bit width of each encoded value in this stream.
+    #[inline(always)]
+    pub fn bit_width(&self) -> u8 {
+        self.bit_width
+    }
+
+    /// Binds this cursor state to its owning `buf`, returning a live
+    /// [`HybridDecoder`] over `buf[stream_start..stream_end]`.
+    #[inline(always)]
+    pub fn bind<'a>(&self, buf: &'a [u8]) -> HybridDecoder<'a> {
+        let stream = &buf[self.stream_start..self.stream_end];
+        let data = &stream[self.data_pos..];
+        let packed_stream = &stream[self.packed_start..];
+        let packed = &packed_stream[..self.packed_len];
+        HybridDecoder {
+            data,
+            bit_width: self.bit_width,
+            rle_left: self.rle_left,
+            rle_value: self.rle_value,
+            packed,
+            packed_stream,
+            packed_pos: self.packed_pos,
+            packed_left: self.packed_left,
+        }
+    }
+
+    /// Writes the updated cursor position of `dec` back into `self`.
+    #[inline(always)]
+    pub fn commit(&mut self, dec: HybridDecoder<'_>) {
+        let stream_len = self.stream_end - self.stream_start;
+        self.data_pos = stream_len - dec.data.len();
+        self.rle_left = dec.rle_left;
+        self.rle_value = dec.rle_value;
+        self.packed_start = stream_len - dec.packed_stream.len();
+        self.packed_len = dec.packed.len();
+        self.packed_pos = dec.packed_pos;
+        self.packed_left = dec.packed_left;
+    }
+
+    /// Binds a live [`HybridDecoder`] over `buf`, runs `f`, and commits the
+    /// updated cursor back into `self`.
+    #[inline(always)]
+    pub fn with_decoder<'a, R>(
+        &mut self,
+        buf: &'a [u8],
+        f: impl FnOnce(&mut HybridDecoder<'a>) -> R,
+    ) -> R {
+        let mut dec = self.bind(buf);
+        let res = f(&mut dec);
+        self.commit(dec);
+        res
     }
 }
 
@@ -1816,5 +1935,40 @@ pub(crate) mod tests {
         dec.decode(8, &mut out).unwrap();
         assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 0]);
         assert_eq!(dec.peek_rle().unwrap(), None);
+    }
+
+    #[test]
+    fn hybrid_state_bind_commit_matches_decoder() {
+        let mut rng = StdRng::seed_from_u64(99);
+        for bit_width in [0u8, 1, 3, 7, 13, 24] {
+            let n = or_miri(513, 65);
+            let values = gen_values(&mut rng, n, bit_width);
+            let stream = encoded(&values, bit_width);
+            let mut framed = vec![0xAA, 0xBB, 0xCC];
+            let start = framed.len();
+            framed.extend_from_slice(&stream);
+            let end = framed.len();
+            framed.extend_from_slice(&[0xDD, 0xEE]);
+
+            let mut state = HybridState::new(&framed, start..end, bit_width).unwrap();
+            let mut got = Vec::new();
+            let mut pos = 0;
+            while pos < n {
+                let step = rng.random_range(1..=19).min(n - pos);
+                if rng.random_bool(0.25) {
+                    state.with_decoder(&framed, |d| d.skip(step)).unwrap();
+                    got.extend_from_slice(&values[pos..pos + step]);
+                } else {
+                    state
+                        .with_decoder(&framed, |d| d.decode(step, &mut got))
+                        .unwrap();
+                }
+                pos += step;
+            }
+            assert_eq!(got, values, "bit_width={bit_width}");
+        }
+        let mut empty = HybridState::dictionary_indices(&[]).unwrap();
+        let mut out = Vec::new();
+        assert!(empty.with_decoder(&[], |d| d.decode(1, &mut out)).is_err());
     }
 }

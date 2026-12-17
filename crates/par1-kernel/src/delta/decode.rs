@@ -1514,6 +1514,68 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     }
 }
 
+/// Non-borrowed cursor fields of [`DeltaBitPackDecoder`] exchanged with
+/// [`super::state::DeltaBitPackState`].
+pub(super) struct DeltaCursor<L> {
+    pub(super) end: usize,
+    pub(super) miniblocks: usize,
+    pub(super) miniblock_len: usize,
+    pub(super) left: usize,
+    pub(super) first: bool,
+    pub(super) last: L,
+    pub(super) min: L,
+    pub(super) widths: usize,
+    pub(super) miniblock: usize,
+    pub(super) width: u8,
+    pub(super) at: usize,
+    pub(super) index: usize,
+}
+
+impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
+    #[inline(always)]
+    pub(super) fn into_cursor(self) -> DeltaCursor<T::Lane> {
+        DeltaCursor {
+            end: self.end,
+            miniblocks: self.miniblocks,
+            miniblock_len: self.miniblock_len,
+            left: self.left,
+            first: self.first,
+            last: self.last,
+            min: self.min,
+            widths: self.widths,
+            miniblock: self.miniblock,
+            width: self.width,
+            at: self.at,
+            index: self.index,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn from_cursor(data: &'a [u8], c: DeltaCursor<T::Lane>) -> Self {
+        assert!(
+            data.len() >= c.end,
+            "DELTA_BINARY_PACKED backing slice ({}) shorter than stream end ({})",
+            data.len(),
+            c.end
+        );
+        Self {
+            data,
+            end: c.end,
+            miniblocks: c.miniblocks,
+            miniblock_len: c.miniblock_len,
+            left: c.left,
+            first: c.first,
+            last: c.last,
+            min: c.min,
+            widths: c.widths,
+            miniblock: c.miniblock,
+            width: c.width,
+            at: c.at,
+            index: c.index,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

@@ -20,9 +20,13 @@ pub mod decode_bytes;
 #[cfg(test)]
 mod fixtures;
 pub mod length;
+pub mod state;
 
 pub use binary_packed::{DeltaBitPackEncoder, DeltaInt, DeltaLayout};
 pub use byte_array::DeltaByteArrayEncoder;
 pub use decode::{DeltaBitPackDecoder, DeltaValue};
-pub use decode_bytes::{DeltaByteArrayDecoder, DeltaLengthDecoder};
+pub use decode_bytes::{
+    DeltaByteArrayDecoder, DeltaByteArrayState, DeltaLengthDecoder, DeltaLengthState,
+};
 pub use length::DeltaLengthEncoder;
+pub use state::DeltaBitPackState;
