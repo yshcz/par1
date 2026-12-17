@@ -3,6 +3,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_kernel::levels::mask;
+use par1_kernel::levels::nested::{RowEndBlock, SeparableCostSpec};
 
 /// Levels scanned at a time without a per-level branch.
 pub(super) const SCAN_CHUNK: usize = 64;
@@ -55,10 +56,12 @@ pub(crate) struct CostTables {
     pair: Option<Box<[u64; 256]>>,
     /// `by_def[0]`, starting point for the separable telescoping sum.
     def_base: u64,
-    /// Non-zero step deltas `(d, by_def[d] - by_def[d - 1])` for `1..=max_def`.
-    /// Signed deltas preserve exactness when `FixedSizeList` null padding makes
-    /// `by_def` non-monotonic at element boundaries.
+    /// Non-zero step deltas `(d, by_def[d] - by_def[d - 1])` strictly below
+    /// `max_def`. Signed deltas preserve exactness when `FixedSizeList` null
+    /// padding makes `by_def` non-monotonic at element boundaries.
     def_steps: Vec<(u8, i64)>,
+    /// Step delta at `max_def` (`0` when `max_def == 0` or unchanged).
+    def_max_delta: i64,
     /// `by_rep[0]` and non-zero step deltas `(r, by_rep[r] - by_rep[r - 1])`
     /// for `1..=max_rep`.
     rep_base: u64,
@@ -95,9 +98,12 @@ impl CostTables {
         });
         let def_base = by_def[0];
         let mut def_steps = Vec::new();
+        let mut def_max_delta = 0i64;
         for d in 1..=usize::from(max_def) {
             let delta = by_def[d] as i64 - by_def[d - 1] as i64;
-            if delta != 0 {
+            if d == usize::from(max_def) {
+                def_max_delta = delta;
+            } else if delta != 0 {
                 def_steps.push((d as u8, delta));
             }
         }
@@ -109,7 +115,8 @@ impl CostTables {
                 rep_steps.push((r as u8, delta));
             }
         }
-        let mut separable = def_steps.len() <= 16 && rep_steps.len() <= 16;
+        let total_def_steps = def_steps.len() + usize::from(def_max_delta != 0);
+        let mut separable = total_def_steps <= 16 && rep_steps.len() <= 16;
         if separable {
             'check: for r in 0..=usize::from(max_rep) {
                 let min_d = if r == 0 {
@@ -132,6 +139,7 @@ impl CostTables {
             pair,
             def_base,
             def_steps,
+            def_max_delta,
             rep_base,
             rep_steps,
             separable,
@@ -156,25 +164,8 @@ pub(super) struct RowEnd {
     pub(super) soft: u64,
 }
 
-/// Ends of rows that start in a run of at most 64 levels from position `at`:
-/// a row ends before level `at + j` for each bit `j` set in `starts`. The
-/// estimates of each come from `bits`, `soft`, and the levels before it in the
-/// run ([`Costs::row_end`]), which remain buffered as long as the block.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct EndBlock {
-    pub(super) at: u64,
-    starts: u64,
-    bits: u64,
-    soft: u64,
-    /// Number of row ends preceding this block.
-    first: usize,
-}
-
-impl EndBlock {
-    fn ends(&self) -> usize {
-        self.starts.count_ones() as usize
-    }
-}
+/// Ends of rows that start in a run of at most 64 levels from position `at`.
+pub(super) type EndBlock = RowEndBlock;
 
 /// Compact block index of completed row ends buffered ahead (up to 64 levels
 /// per [`EndBlock`]).
@@ -204,6 +195,13 @@ impl Ends {
             first,
         });
         self.len += starts.count_ones() as usize;
+    }
+
+    /// Exposes the backing block slice vector and running end count for the
+    /// batched separable level scanner.
+    #[inline(always)]
+    pub(super) fn parts_mut(&mut self) -> (&mut Vec<EndBlock>, &mut usize) {
+        (&mut self.blocks, &mut self.len)
     }
 
     /// Drops row ends starting at block boundary `len`.
@@ -268,7 +266,28 @@ pub(super) struct Costs<'a> {
     pub(super) value: u64,
 }
 
-impl Costs<'_> {
+impl<'a> Costs<'a> {
+    /// Borrows this cost model as a kernel [`SeparableCostSpec`] when it is
+    /// linearly separable.
+    #[inline(always)]
+    pub(super) fn separable_spec(&self) -> Option<SeparableCostSpec<'a>> {
+        let t = self.tables;
+        t.separable.then_some(SeparableCostSpec {
+            base: t.base,
+            by_def: &t.by_def,
+            by_rep: &t.by_rep,
+            def_base: t.def_base,
+            def_steps: &t.def_steps,
+            def_max_delta: t.def_max_delta,
+            rep_base: t.rep_base,
+            rep_steps: &t.rep_steps,
+            value: self.value,
+            row_end_bits: ROW_END_BITS,
+            max_def: t.max_def,
+            max_rep: t.max_rep,
+        })
+    }
+
     /// Estimate of a level `(r, d)` excluding value bytes.
     #[inline(always)]
     pub(super) fn level(&self, r: u8, d: u8) -> u64 {
@@ -304,7 +323,8 @@ impl Costs<'_> {
         } else if mask::eq(def, def[0]) == u64::MAX {
             (SCAN_CHUNK as u64) * t.by_def[usize::from(def[0])]
         } else {
-            let mut acc = (SCAN_CHUNK as i64) * (t.def_base as i64);
+            let mut acc =
+                (SCAN_CHUNK as i64) * (t.def_base as i64) + t.def_max_delta * (c_max_def as i64);
             for &(threshold, delta) in &t.def_steps {
                 acc += delta * (mask::ge(def, threshold).count_ones() as i64);
             }
@@ -658,6 +678,199 @@ mod tests {
                 let mut got_ends = Ends::default();
                 let got = costs.chunk(&rep, &def, row_starts_all, start, open, 4096, &mut got_ends);
                 assert_eq!(got, want, "mode={mode} max_rep={max_rep} max_def={max_def}");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_separable_costs_matches_scalar_levels() {
+        use par1_kernel::levels::nested::{
+            SeparableScanLimits, SeparableScanState, SeparableScanStop, scan_separable_costs,
+        };
+
+        let mut rng = StdRng::seed_from_u64(0x5CA9_C057);
+        for case in 0..800 {
+            let max_rep = rng.random_range(0..=4u8);
+            let mut list_defs = Vec::with_capacity(usize::from(max_rep));
+            let mut cur_d = 0u8;
+            for _ in 0..max_rep {
+                cur_d += rng.random_range(1..=2u8);
+                list_defs.push(cur_d);
+            }
+            let max_def = cur_d + rng.random_range(0..=2u8);
+            let base = rng.random_range(8..=64u64);
+            let mut by_def = vec![0u64; usize::from(max_def) + 1];
+            let mut by_rep = vec![0u64; usize::from(max_rep) + 1];
+            let mut acc = rng.random_range(0..=32u64);
+            for (d, slot) in by_def.iter_mut().enumerate().take(usize::from(max_def) + 1) {
+                if case % 5 == 0 && d > 0 && d == usize::from(max_def) {
+                    let floor = list_defs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &ld)| usize::from(ld) <= d)
+                        .map(|(idx, _)| by_rep[idx + 1])
+                        .max()
+                        .unwrap_or(0);
+                    acc = floor + rng.random_range(0..=16u64);
+                } else {
+                    acc += rng.random_range(0..=64u64);
+                }
+                *slot = acc;
+                if let Some(pos) = list_defs.iter().position(|&ld| usize::from(ld) == d) {
+                    by_rep[pos + 1] = (*slot).saturating_sub(rng.random_range(0..=16u64));
+                }
+            }
+            let value = if rng.random_bool(0.5) {
+                rng.random_range(0..=256u64)
+            } else {
+                0
+            };
+            let level_cost = LevelCost {
+                base,
+                by_def,
+                by_rep,
+                value,
+                value_scale: 8,
+                weight: 8,
+            };
+            let tables = CostTables::new(max_def, &list_defs, &level_cost);
+            let costs = Costs {
+                tables: &tables,
+                value,
+            };
+            let Some(spec) = costs.separable_spec() else {
+                continue;
+            };
+            let len = match case % 7 {
+                0 => 0,
+                1 => 1,
+                2 => 63,
+                3 => 64,
+                4 => 65,
+                _ => rng.random_range(2..=260),
+            };
+            let mut rep = Vec::with_capacity(len);
+            let mut def = Vec::with_capacity(len);
+            let mode = case % 4;
+            let d_const = rng.random_range(0..=max_def);
+            for _ in 0..len {
+                let d = match mode {
+                    0 => max_def,
+                    1 => d_const,
+                    _ => rng.random_range(0..=max_def),
+                };
+                let valid_max_r = list_defs.iter().take_while(|&&ld| ld <= d).count() as u8;
+                let r = if mode == 2 {
+                    0
+                } else {
+                    rng.random_range(0..=valid_max_r)
+                };
+                rep.push(r);
+                def.push(d);
+            }
+            let open0 = rng.random_bool(0.5);
+            let start = (rng.random_range(0..500u64), rng.random_range(0..500u64));
+            let base_at = 1024u64;
+            let want = match case % 6 {
+                0 => 0,
+                1 => 1,
+                2 => rng.random_range(1..=4),
+                3 => 64,
+                4 => usize::MAX,
+                _ => rng.random_range(1..=len.max(1) + 2),
+            };
+            let stop_hard = if case % 9 == 0 {
+                start.0 + rng.random_range(0..4000u64)
+            } else {
+                u64::MAX
+            };
+            let stop_soft = if case % 11 == 0 {
+                start.1 + rng.random_range(0..6000u64)
+            } else {
+                u64::MAX
+            };
+            let num_rows = if case % 13 == 0 {
+                rng.random_range(0..=len.min(80) as u64)
+            } else {
+                u64::MAX
+            };
+
+            let mut want_ends = Ends::default();
+            want_ends.push(0, 0b101, 0, 0);
+            let ends_head = 2usize;
+            let (mut want_open, mut want_begun) = (open0, 0u64);
+            let want_res = costs.levels(
+                &rep,
+                &def,
+                start,
+                &mut want_open,
+                base_at,
+                &mut want_ends,
+                (ends_head, want),
+                (stop_hard, stop_soft),
+                (&mut want_begun, num_rows),
+            );
+
+            let mut got_ends = Ends::default();
+            got_ends.push(0, 0b101, 0, 0);
+            let mut state = SeparableScanState {
+                base_at,
+                bits: start.0,
+                soft: start.1,
+                open: open0,
+                rows_begun: 0,
+                ends_len: got_ends.len(),
+            };
+            let limits = SeparableScanLimits {
+                target_ends: ends_head.saturating_add(want),
+                stop_hard,
+                stop_soft,
+                num_rows,
+            };
+            let (blocks, ends_len) = got_ends.parts_mut();
+            let (done, stop) = scan_separable_costs(&rep, &def, &spec, limits, &mut state, blocks);
+            *ends_len = state.ends_len;
+            let (mut got_open, mut got_begun) = (state.open, state.rows_begun);
+            let got_res = match stop {
+                SeparableScanStop::Rows => Ok((done, (state.bits, state.soft), Scanned::Rows)),
+                SeparableScanStop::More => Ok((done, (state.bits, state.soft), Scanned::More)),
+                SeparableScanStop::Fallback => costs
+                    .levels(
+                        &rep[done..],
+                        &def[done..],
+                        (state.bits, state.soft),
+                        &mut got_open,
+                        base_at + done as u64,
+                        &mut got_ends,
+                        (ends_head, want),
+                        (stop_hard, stop_soft),
+                        (&mut got_begun, num_rows),
+                    )
+                    .map(|(n, totals, sc)| (done + n, totals, sc)),
+            };
+
+            match (want_res, got_res) {
+                (Err(_), Err(_)) => {}
+                (Ok((wn, wt, ws)), Ok((gn, gt, gs))) => {
+                    assert_eq!(
+                        (gn, gt, got_open, got_begun),
+                        (wn, wt, want_open, want_begun)
+                    );
+                    assert_eq!(std::mem::discriminant(&gs), std::mem::discriminant(&ws));
+                    assert_eq!(got_ends.len(), want_ends.len());
+                    for idx in ends_head..want_ends.len() {
+                        let (wb, wr) = want_ends.find(idx).unwrap();
+                        let (gb, gr) = got_ends.find(idx).unwrap();
+                        let wo = (wb.at - base_at) as usize;
+                        let go = (gb.at - base_at) as usize;
+                        assert_eq!(
+                            costs.row_end(gb, gr, &rep[go..], &def[go..]),
+                            costs.row_end(wb, wr, &rep[wo..], &def[wo..]),
+                            "case={case} idx={idx}"
+                        );
+                    }
+                }
+                (w, g) => panic!("case={case}: want {:?}, got {:?}", w.is_ok(), g.is_ok()),
             }
         }
     }

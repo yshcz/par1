@@ -97,11 +97,11 @@ impl LevelWalk {
     }
 }
 
-/// ORs the low `count` (`< 64`) bits of `bits` into `words` starting at bit
+/// ORs the low `count` (`<= 64`) bits of `bits` into `words` starting at bit
 /// `start` (`start + count <= words.len() * 64`).
 #[inline(always)]
 pub(super) fn or_bits_at(words: &mut [u64], start: usize, bits: u64, count: usize) {
-    debug_assert!(count < 64 && start + count <= words.len() * 64);
+    debug_assert!(count <= 64 && start + count <= words.len() * 64);
     let wi = start >> 6;
     let bi = start & 63;
     words[wi] |= bits << bi;
@@ -298,8 +298,8 @@ mod tests {
                         ref_bits[pos..pos + step].fill(true);
                     }
                     1 => {
-                        let cnt = step.min(63);
-                        let raw: u64 = rng.random::<u64>() & ((1u64 << cnt) - 1);
+                        let cnt = step.min(64);
+                        let raw: u64 = rng.random::<u64>() & low_bits(cnt as u32);
                         or_bits_at(&mut words, pos, raw, cnt);
                         for k in 0..cnt {
                             if (raw >> k) & 1 != 0 {

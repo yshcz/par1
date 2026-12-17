@@ -35,6 +35,20 @@ pub(crate) struct ProjectedMask {
     pub(crate) all_slots_valid: bool,
 }
 
+#[inline(always)]
+fn push_slot_bits(out: &mut BitBuilder, acc: &mut u64, bits: &mut usize, word: u64, cnt: usize) {
+    debug_assert!(cnt <= 64 && (cnt == 64 || (word >> cnt) == 0));
+    let total = *bits + cnt;
+    *acc |= word << *bits;
+    if total >= 64 {
+        out.append_word(*acc, 64);
+        *acc = if *bits == 0 { 0 } else { word >> (64 - *bits) };
+        *bits = total - 64;
+    } else {
+        *bits = total;
+    }
+}
+
 struct ProjectMask<'a, 'b> {
     def: &'a [u8],
     level_mask: &'a MaskSlice<'b>,
@@ -58,6 +72,8 @@ impl BitOpsRunner for ProjectMask<'_, '_> {
         let need_slots = self.max_def > self.slot_def;
         let mut total_slots = 0usize;
         let mut all_slots_valid = true;
+        let mut slot_acc = 0u64;
+        let mut slot_acc_bits = 0usize;
 
         let mut i = 0usize;
         while i < len {
@@ -115,20 +131,33 @@ impl BitOpsRunner for ProjectMask<'_, '_> {
                     let sel_valid = sel_slot & val_word;
                     if sel_valid == sel_slot {
                         if !all_slots_valid {
-                            self.slot_val_bits.append_n(slot_cnt, true);
+                            push_slot_bits(
+                                self.slot_val_bits,
+                                &mut slot_acc,
+                                &mut slot_acc_bits,
+                                low_bits(slot_cnt as u32),
+                                slot_cnt,
+                            );
                         }
                     } else {
                         if all_slots_valid {
                             self.slot_val_bits.truncate(0);
+                            self.slot_val_bits.reserve(len);
                             self.slot_val_bits.append_n(total_slots, true);
                             all_slots_valid = false;
                         }
-                        if sel_valid == 0 {
-                            self.slot_val_bits.append_n(slot_cnt, false);
+                        let sbits = if sel_valid == 0 {
+                            0
                         } else {
-                            let sbits = ops.pext_u64(val_word, sel_slot);
-                            self.slot_val_bits.append_word(sbits, slot_cnt);
-                        }
+                            ops.pext_u64(val_word, sel_slot)
+                        };
+                        push_slot_bits(
+                            self.slot_val_bits,
+                            &mut slot_acc,
+                            &mut slot_acc_bits,
+                            sbits,
+                            slot_cnt,
+                        );
                     }
                     total_slots += slot_cnt;
                 }
@@ -137,6 +166,9 @@ impl BitOpsRunner for ProjectMask<'_, '_> {
             i += width;
         }
 
+        if !all_slots_valid && slot_acc_bits > 0 {
+            self.slot_val_bits.append_word(slot_acc, slot_acc_bits);
+        }
         vm.finish();
         if !need_slots {
             total_slots = sel_vals;

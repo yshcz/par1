@@ -1,11 +1,13 @@
 //! Compact decoded columns and validity bitmaps into selected-row order over
 //! [`par1_ir::IrColumn`] and [`par1_ir::IrData`].
 
+use std::ops::Range;
+
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::BitChunks;
 use par1_ir::buffer::{AllocId, IrBuf, RawBuf};
 use par1_ir::column::Scalar;
-use par1_ir::schema::IrType as D;
+use par1_ir::schema::{IrField, IrType as D};
 use par1_ir::values::{MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET, checked_view_buf_index};
 use par1_ir::{BitBuilder, BitSlice, IrColumn, IrData, Validity};
 use par1_kernel::bitpack::low_bits;
@@ -168,10 +170,10 @@ fn compact_column_masked(column: IrColumn, ty: &D, mask: MaskSlice<'_>) -> Resul
                     Ok(IrColumn::from_struct(children, 0, out_len, validity)?)
                 }
                 (_, IrData::List { offsets, child }) => {
-                    compact_list(ty, offsets.as_slice(), &child, mask, out_len, validity)
+                    compact_list(ty, offsets.as_slice(), *child, mask, out_len, validity)
                 }
                 (_, IrData::LargeList { offsets, child }) => {
-                    compact_list(ty, offsets.as_slice(), &child, mask, out_len, validity)
+                    compact_list(ty, offsets.as_slice(), *child, mask, out_len, validity)
                 }
                 (_, IrData::ListView { ranges, child }) => compact_list_view(
                     ty,
@@ -208,7 +210,7 @@ fn compact_column_masked(column: IrColumn, ty: &D, mask: MaskSlice<'_>) -> Resul
                             .iter_runs()
                             .map(|r| base + r.start * s..base + r.end * s)
                             .collect();
-                        gather_child(&child, field, &runs, out_len * s)?
+                        compact_child_runs(*child, field, &runs, out_len * s)?
                     };
                     Ok(IrColumn::from_fixed_list(
                         *size, child, 0, out_len, validity,
@@ -223,16 +225,298 @@ fn compact_column_masked(column: IrColumn, ty: &D, mask: MaskSlice<'_>) -> Resul
 fn compact_list<O: GatherOffset>(
     ty: &D,
     offsets: &[O],
-    child: &IrColumn,
+    child: IrColumn,
     mask: MaskSlice<'_>,
     out_len: usize,
     validity: Option<Validity>,
 ) -> Result<IrColumn> {
+    compact_list_runs(ty, offsets, child, mask.iter_runs(), out_len, validity)
+}
+
+fn compact_list_runs<O: GatherOffset>(
+    ty: &D,
+    offsets: &[O],
+    child: IrColumn,
+    runs: impl Iterator<Item = Range<usize>>,
+    out_len: usize,
+    validity: Option<Validity>,
+) -> Result<IrColumn> {
     let child_field = container_child_field(ty)?;
-    let plan = list_ranges(offsets, child.len(), out_len, mask.iter_runs())?;
-    let compacted_child = gather_child(child, &child_field, &plan.child_runs, plan.child_len)?;
+    let plan = list_ranges(offsets, child.len(), out_len, runs)?;
+    let compacted_child =
+        compact_child_runs(child, &child_field, &plan.child_runs, plan.child_len)?;
     // SAFETY: `list_ranges` outputs rebased monotonic offsets bounded by `plan.child_len`.
     unsafe { build_list_column(ty, plan.offsets, compacted_child, out_len, validity) }
+}
+
+fn validate_runs(runs: &[Range<usize>], len: usize, out_len: usize) -> Result<bool> {
+    let mut prev_end = 0usize;
+    let mut monotonic = true;
+    let mut sum = 0usize;
+    for r in runs {
+        if r.end < r.start || r.end > len {
+            return Err(invalid_layout());
+        }
+        if r.start < prev_end {
+            monotonic = false;
+        }
+        prev_end = r.end;
+        sum = sum
+            .checked_add(r.end - r.start)
+            .ok_or_else(invalid_layout)?;
+    }
+    if sum != out_len {
+        return Err(invalid_layout());
+    }
+    Ok(monotonic)
+}
+
+fn try_compact_runs_inplace_unit<U: Scalar>(
+    raw: RawBuf,
+    width: usize,
+    offset: usize,
+    len: usize,
+    runs: &[Range<usize>],
+    out_len: usize,
+) -> std::result::Result<RawBuf, RawBuf> {
+    let keep_alloc =
+        raw.allocation_size() <= INPLACE_SHRINK_BYTES || out_len.saturating_mul(4) >= len;
+    if !keep_alloc {
+        return Err(raw);
+    }
+    let mut vec = raw.try_into_vec::<U>()?;
+    let unit = size_of::<U>();
+    debug_assert!(width.is_multiple_of(unit));
+    let lanes = width / unit;
+    let base = vec.as_mut_ptr();
+    let mut dst = 0usize;
+    for r in runs {
+        let count = r.end - r.start;
+        if count != 0 {
+            let src = offset + r.start;
+            debug_assert!(dst <= src);
+            if dst != src {
+                // SAFETY: `vec` is uniquely owned, `validate_runs` verified `r.end <= len`
+                // and monotonic non-overlapping order (so `dst <= src`), and `ptr::copy`
+                // handles overlapping intra-buffer ranges.
+                unsafe {
+                    std::ptr::copy(base.add(src * lanes), base.add(dst * lanes), count * lanes);
+                }
+            }
+            dst += count;
+        }
+    }
+    vec.truncate(out_len * lanes);
+    Ok(RawBuf::from_vec(vec))
+}
+
+fn compact_runs_raw(
+    raw: RawBuf,
+    width: u32,
+    align_log2: u8,
+    offset: usize,
+    len: usize,
+    runs: &[Range<usize>],
+    out_len: usize,
+) -> Result<RawBuf> {
+    let monotonic = validate_runs(runs, len, out_len)?;
+    let w = width as usize;
+    if w == 0 || out_len == 0 {
+        return Ok(RawBuf::empty());
+    }
+    let raw = if monotonic {
+        let attempt = match align_log2 {
+            0 => try_compact_runs_inplace_unit::<u8>(raw, w, offset, len, runs, out_len),
+            1 => try_compact_runs_inplace_unit::<u16>(raw, w, offset, len, runs, out_len),
+            2 => try_compact_runs_inplace_unit::<u32>(raw, w, offset, len, runs, out_len),
+            3 => try_compact_runs_inplace_unit::<u64>(raw, w, offset, len, runs, out_len),
+            4 => try_compact_runs_inplace_unit::<u128>(raw, w, offset, len, runs, out_len),
+            _ => return Err(invalid_layout()),
+        };
+        match attempt {
+            Ok(in_place) => return Ok(in_place),
+            Err(shared) => shared,
+        }
+    } else {
+        raw
+    };
+    let out_bytes = out_len.checked_mul(w).ok_or_else(invalid_layout)?;
+    let src_base = raw.as_bytes()[offset * w..(offset + len) * w].as_ptr();
+    // SAFETY: `validate_runs` verified every run fits within `0..len` and sums to `out_len`.
+    unsafe {
+        build_aligned_raw(out_bytes, align_log2, |mut dst| {
+            for r in runs {
+                let bytes = (r.end - r.start) * w;
+                if bytes != 0 {
+                    std::ptr::copy_nonoverlapping(src_base.add(r.start * w), dst, bytes);
+                    dst = dst.add(bytes);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Compacts an owned child column across validated list/fixed-list `runs`,
+/// reusing uniquely-owned fixed, byte-view, and dictionary-key buffers in place
+/// recursively through `Struct`, `List`, `LargeList`, and `FixedSizeList` nodes.
+fn compact_child_runs(
+    child: IrColumn,
+    field: &IrField,
+    runs: &[Range<usize>],
+    out_len: usize,
+) -> Result<IrColumn> {
+    let ty = field.data_type();
+    if runs.is_empty() || out_len == 0 {
+        return Ok(IrColumn::empty_for_type(ty)?);
+    }
+    if runs.len() == 1 {
+        let r = &runs[0];
+        return Ok(child.into_slice(r.start, r.len())?);
+    }
+    if matches!(
+        child.data(),
+        IrData::Boolean { .. }
+            | IrData::Binary(_)
+            | IrData::LargeBinary(_)
+            | IrData::Utf8(_)
+            | IrData::LargeUtf8(_)
+            | IrData::ListView { .. }
+            | IrData::LargeListView { .. }
+    ) {
+        return gather_child(&child, field, runs, out_len);
+    }
+    let (data, offset, len, validity) = child.into_parts();
+    match data.into_fixed_raw() {
+        Ok((raw, width, align_log2)) => {
+            let compacted = compact_runs_raw(raw, width, align_log2, offset, len, runs, out_len)?;
+            let validity =
+                gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
+            Ok(IrColumn::from_fixed(ty, compacted, 0, out_len, validity)?)
+        }
+        Err(IrData::Null) if matches!(ty, D::Null) => {
+            validate_runs(runs, len, out_len)?;
+            Ok(IrColumn::from_null(out_len))
+        }
+        Err(IrData::BinaryView(leaf)) if matches!(ty, D::BinaryView) => {
+            let (views, buffers, offset, len) = leaf.into_parts();
+            let raw = compact_runs_raw(views.into_raw(), 16, 4, offset, len, runs, out_len)?;
+            let views = raw.try_into_typed::<u128>()?;
+            let validity =
+                gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
+            // SAFETY: selected view descriptors are verbatim subsets of `leaf`.
+            unsafe { build_view_column(false, views, buffers, 0, out_len, validity) }
+        }
+        Err(IrData::Utf8View(leaf)) if matches!(ty, D::Utf8View) => {
+            let (views, buffers, offset, len) = leaf.into_parts();
+            let raw = compact_runs_raw(views.into_raw(), 16, 4, offset, len, runs, out_len)?;
+            let views = raw.try_into_typed::<u128>()?;
+            let validity =
+                gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
+            // SAFETY: selected view descriptors are verbatim subsets of `leaf`.
+            unsafe { build_view_column(true, views, buffers, 0, out_len, validity) }
+        }
+        Err(IrData::Dict(leaf)) if matches!(ty, D::Dict { key, .. } if *key == leaf.key_type()) => {
+            let key = leaf.key_type();
+            let (width, align_log2) = (key.byte_width(), key.align_log2());
+            let (keys, values, offset, len) = leaf.into_parts();
+            let raw = compact_runs_raw(
+                keys.into_raw(),
+                width,
+                align_log2,
+                offset,
+                len,
+                runs,
+                out_len,
+            )?;
+            let validity =
+                gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
+            // SAFETY: selected non-null keys are a subset of the validated `Dictionary`.
+            unsafe { build_dict_column(key, raw, values, 0, out_len, validity) }
+        }
+        Err(IrData::Struct {
+            fields: children, ..
+        }) => {
+            let D::Struct(fields) = ty else {
+                return Err(invalid_layout());
+            };
+            if fields.len() != children.len() {
+                return Err(invalid_layout());
+            }
+            validate_runs(runs, len, out_len)?;
+            let validity =
+                gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
+            let children = fields
+                .iter()
+                .zip(children)
+                .map(|(f, c)| {
+                    let windowed = if offset == 0 && c.len() == len {
+                        c
+                    } else {
+                        c.into_slice(offset, len)?
+                    };
+                    compact_child_runs(windowed, f, runs, out_len)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(IrColumn::from_struct(children, 0, out_len, validity)?)
+        }
+        Err(IrData::List { offsets, child }) if matches!(ty, D::List(_) | D::Map(_)) => {
+            validate_runs(runs, len, out_len)?;
+            let validity =
+                gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
+            compact_list_runs(
+                ty,
+                offsets.as_slice(),
+                *child,
+                runs.iter().cloned(),
+                out_len,
+                validity,
+            )
+        }
+        Err(IrData::LargeList { offsets, child }) if matches!(ty, D::LargeList(_)) => {
+            validate_runs(runs, len, out_len)?;
+            let validity =
+                gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
+            compact_list_runs(
+                ty,
+                offsets.as_slice(),
+                *child,
+                runs.iter().cloned(),
+                out_len,
+                validity,
+            )
+        }
+        Err(IrData::FixedSizeList {
+            size: col_size,
+            child,
+            ..
+        }) => {
+            let D::FixedSizeList(inner_field, size) = ty else {
+                return Err(invalid_layout());
+            };
+            if col_size != *size {
+                return Err(invalid_layout());
+            }
+            validate_runs(runs, len, out_len)?;
+            let validity =
+                gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
+            let s = *size as usize;
+            let base = offset * s;
+            let child = if s == 0 {
+                IrColumn::empty_for_type(inner_field.data_type())?
+            } else {
+                let scaled: Vec<_> = runs
+                    .iter()
+                    .map(|r| base + r.start * s..base + r.end * s)
+                    .collect();
+                compact_child_runs(*child, inner_field, &scaled, out_len * s)?
+            };
+            Ok(IrColumn::from_fixed_list(
+                *size, child, 0, out_len, validity,
+            )?)
+        }
+        _ => Err(invalid_layout()),
+    }
 }
 
 fn compact_list_view<O: GatherOffset>(
@@ -685,5 +969,202 @@ pub(crate) fn compact_sparse_view_column(
             len,
             validity,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use par1_ir::offset::Offsets;
+
+    fn inline_view(s: &str) -> u128 {
+        assert!(s.len() <= 12);
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&(s.len() as u32).to_le_bytes());
+        bytes[4..4 + s.len()].copy_from_slice(s.as_bytes());
+        u128::from_le_bytes(bytes)
+    }
+
+    fn outline_view(buf_idx: u32, offset: u32, s: &str) -> u128 {
+        assert!(s.len() > 12);
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&(s.len() as u32).to_le_bytes());
+        bytes[4..8].copy_from_slice(&s.as_bytes()[..4]);
+        bytes[8..12].copy_from_slice(&buf_idx.to_le_bytes());
+        bytes[12..16].copy_from_slice(&offset.to_le_bytes());
+        u128::from_le_bytes(bytes)
+    }
+
+    fn make_view_col(words: Vec<u128>, backing: RawBuf, valid: Option<&[bool]>) -> IrColumn {
+        let len = words.len();
+        let validity = valid.map(|bits| {
+            let mut b = BitBuilder::new(bits.len());
+            b.append_slice(bits);
+            b.finish_validity().unwrap()
+        });
+        let buffers: Box<[RawBuf]> = if backing.is_empty() {
+            Box::new([])
+        } else {
+            Box::new([backing])
+        };
+        // SAFETY: test constructs valid inline UTF-8 views and outline views into `backing`.
+        unsafe {
+            build_view_column(true, IrBuf::from_vec(words), buffers, 0, len, validity).unwrap()
+        }
+    }
+
+    #[test]
+    fn compact_list_reuses_unique_nested_struct_and_view_buffers() {
+        let long_str = "overture-nested-utf8-서울-example";
+        let backing = RawBuf::from_vec(long_str.as_bytes().to_vec());
+        let raw_words = vec![
+            inline_view(""),
+            inline_view("a"),
+            outline_view(0, 0, long_str),
+            inline_view("서울"),
+            inline_view("drop0"),
+            inline_view("drop1"),
+            inline_view("keep0"),
+            outline_view(0, 0, long_str),
+        ];
+        let raw_ints: Vec<i32> = (10..18).collect();
+        let valid = [true, false, true, true, true, false, true, true];
+        let views_col = make_view_col(raw_words.clone(), backing, Some(&valid));
+        let ints_col = IrColumn::from_fixed(
+            &D::Int32,
+            RawBuf::from_vec(raw_ints.clone()),
+            0,
+            raw_ints.len(),
+            None,
+        )
+        .unwrap();
+        let orig_view_ptr = view_parts(views_col.data()).unwrap().1.as_ptr();
+        let orig_int_ptr = ints_col
+            .data()
+            .as_fixed_raw()
+            .unwrap()
+            .0
+            .as_bytes()
+            .as_ptr();
+
+        let entry_field = IrField::new(
+            "item",
+            D::Struct(
+                vec![
+                    IrField::new("s", D::Utf8View, true),
+                    IrField::new("i", D::Int32, false),
+                ]
+                .into_boxed_slice(),
+            ),
+            false,
+        );
+        let list_ty = D::List(Box::new(entry_field));
+        let entry = IrColumn::from_struct(vec![views_col, ints_col], 0, 8, None).unwrap();
+        // 4 lists of lengths [2, 2, 2, 2]; keep rows {0, 1, 3}.
+        // SAFETY: monotonic non-negative offsets matching `entry.len() == 8`.
+        let offsets =
+            unsafe { Offsets::new_unchecked(IrBuf::from_vec(vec![0i32, 2, 4, 6, 8]), 0, 4) };
+        let list_col = IrColumn::from_list(offsets, entry, None).unwrap();
+        let words = [0b1011u64];
+        let mask = MaskSlice::from_words(&words, 4);
+
+        let compacted = compact_column_view(list_col, &list_ty, SelectionView::Mask(mask)).unwrap();
+        let IrData::List { offsets, child } = compacted.data() else {
+            panic!("expected List");
+        };
+        assert_eq!(offsets.as_slice(), &[0, 2, 4, 6]);
+        let IrData::Struct { fields, .. } = child.data() else {
+            panic!("expected Struct");
+        };
+        let got_views = view_parts(fields[0].data()).unwrap().1;
+        let got_ints = fields[1].data().as_fixed_raw().unwrap().0.as_bytes();
+        assert_eq!(got_views.as_ptr(), orig_view_ptr);
+        assert_eq!(got_ints.as_ptr(), orig_int_ptr);
+        assert_eq!(
+            got_views,
+            &[
+                raw_words[0],
+                raw_words[1],
+                raw_words[2],
+                raw_words[3],
+                raw_words[6],
+                raw_words[7],
+            ]
+        );
+        let got_valid: Vec<bool> = (0..6)
+            .map(|i| fields[0].mask().unwrap().is_valid(i))
+            .collect();
+        assert_eq!(got_valid, vec![true, false, true, true, true, true]);
+        let want_ints: Vec<u8> = [10i32, 11, 12, 13, 16, 17]
+            .into_iter()
+            .flat_map(i32::to_ne_bytes)
+            .collect();
+        assert_eq!(got_ints, want_ints.as_slice());
+    }
+
+    #[test]
+    fn compact_list_copies_when_shared_or_sparse_large_and_handles_nested_lists() {
+        let raw_words: Vec<u128> = (0..6).map(|i| inline_view(&format!("v{i}"))).collect();
+        let leaf = make_view_col(raw_words.clone(), RawBuf::empty(), None);
+        let orig_ptr = view_parts(leaf.data()).unwrap().1.as_ptr();
+        let inner_field = IrField::new("item", D::Utf8View, false);
+        let inner_ty = D::List(Box::new(inner_field));
+        // SAFETY: monotonic offsets matching `leaf.len() == 6`.
+        let inner_offs =
+            unsafe { Offsets::new_unchecked(IrBuf::from_vec(vec![0i32, 2, 4, 6]), 0, 3) };
+        let inner = IrColumn::from_list(inner_offs, leaf, None).unwrap();
+        let outer_ty = D::List(Box::new(IrField::new("inner", inner_ty, false)));
+        // SAFETY: monotonic offsets matching `inner.len() == 3`.
+        let outer_offs =
+            unsafe { Offsets::new_unchecked(IrBuf::from_vec(vec![0i32, 1, 2, 3]), 0, 3) };
+        let outer = IrColumn::from_list(outer_offs, inner, None).unwrap();
+        let cloned = outer.clone();
+
+        let words = [0b101u64];
+        let mask = MaskSlice::from_words(&words, 3);
+        let compacted = compact_column_view(outer, &outer_ty, SelectionView::Mask(mask)).unwrap();
+        let IrData::List { child: c_in, .. } = compacted.data() else {
+            panic!("expected outer List");
+        };
+        let IrData::List { child: c_leaf, .. } = c_in.data() else {
+            panic!("expected inner List");
+        };
+        let got = view_parts(c_leaf.data()).unwrap().1;
+        assert_ne!(got.as_ptr(), orig_ptr);
+        assert_eq!(
+            got,
+            &[raw_words[0], raw_words[1], raw_words[4], raw_words[5]]
+        );
+
+        // Original clone remains unmodified.
+        let IrData::List { child: o_in, .. } = cloned.data() else {
+            panic!("expected outer List");
+        };
+        let IrData::List { child: o_leaf, .. } = o_in.data() else {
+            panic!("expected inner List");
+        };
+        assert_eq!(view_parts(o_leaf.data()).unwrap().1, raw_words.as_slice());
+
+        // Sparse compaction of a > INPLACE_SHRINK_BYTES allocation shrinks to a fresh buffer.
+        let big_len = (INPLACE_SHRINK_BYTES / size_of::<u128>()) + 64;
+        let big_words: Vec<u128> = (0..big_len)
+            .map(|i| inline_view(&(i % 9).to_string()))
+            .collect();
+        let big_leaf = make_view_col(big_words.clone(), RawBuf::empty(), None);
+        let big_ptr = view_parts(big_leaf.data()).unwrap().1.as_ptr();
+        let big_field = IrField::new("item", D::Utf8View, false);
+        let shrunk =
+            compact_child_runs(big_leaf, &big_field, &[1..3, big_len - 2..big_len], 4).unwrap();
+        let shrunk_slice = view_parts(shrunk.data()).unwrap().1;
+        assert_ne!(shrunk_slice.as_ptr(), big_ptr);
+        assert_eq!(
+            shrunk_slice,
+            &[
+                big_words[1],
+                big_words[2],
+                big_words[big_len - 2],
+                big_words[big_len - 1]
+            ]
+        );
     }
 }
