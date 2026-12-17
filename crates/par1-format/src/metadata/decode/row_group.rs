@@ -942,13 +942,9 @@ fn read_or_skip_histogram_fast_into(
         }
         let table = pools.size_stats_mut();
         let start = table.histograms.len();
-        table.histograms.reserve(len);
-        r.read_i64s_into(&mut table.histograms.spare_capacity_mut()[..len])
-            .ok()?;
-        // SAFETY: `read_i64s_into` initialized all `len` slots within the
-        // reserved spare capacity; `i64` requires no drop on early `None`.
-        unsafe {
-            table.histograms.set_len(start + len);
+        if r.read_i64s_into(&mut table.histograms, len).is_err() {
+            table.histograms.truncate(start);
+            return None;
         }
         pools.finish_histogram(core, is_rep, index, start, len);
         return Some(());
@@ -1176,8 +1172,6 @@ fn read_statistics_fast_into(
     if b != 0 {
         return None;
     }
-    let col = pools.statistics_column_mut(total_cols);
-    let slot = col.prepare_write_slot(index);
     let stats = build_statistics(
         t,
         max_old,
@@ -1190,16 +1184,9 @@ fn read_statistics_fast_into(
         max_exact,
         min_exact,
     );
-    let has_heap = stats.has_heap_values();
-    // SAFETY: `prepare_write_slot` returns a valid writable pointer for `index`
-    // with any prior heap value already cleared; `build_statistics` does not
-    // touch `col`, so writing and committing with `stats.has_heap_values()`
-    // keeps `StatisticsColumn`'s drop invariant intact even if `build_statistics`
-    // panics before this block.
-    unsafe {
-        slot.write(std::mem::ManuallyDrop::new(Some(stats)));
-        col.commit_write_slot(index, has_heap);
-    }
+    pools
+        .statistics_column_mut(total_cols)
+        .set(index, Some(stats));
     Some(())
 }
 

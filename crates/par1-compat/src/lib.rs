@@ -142,6 +142,8 @@
 //!
 //! [`ConvertedType::_Unknown`]: par1_format::types::ConvertedType::_Unknown
 
+#![forbid(unsafe_code)]
+
 pub mod basic;
 pub mod bloom_filter;
 mod column;

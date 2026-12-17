@@ -165,6 +165,9 @@
 //!
 //! [Parquet file]: https://github.com/apache/parquet-format/blob/master/README.md#file-format
 
+#![deny(unsafe_code)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 pub mod bloom_filter;
 pub mod errors;
 mod float16;

@@ -9,6 +9,8 @@
 //! This crate depends only on `std` and [`bytes`], keeping storage adapters
 //! decoupled from the Parquet reader and writer engines.
 
+#![forbid(unsafe_code)]
+
 use std::fs::File;
 use std::future::{Future, ready};
 use std::io;
@@ -328,21 +330,19 @@ impl ReadAt for Bytes {
 }
 
 /// Positioned reads (`pread` on Unix, `seek_read` on Windows) into a new
-/// buffer per range. A read does not ask for the file's length: a range
-/// past the end fails with [`UnexpectedEof`](io::ErrorKind::UnexpectedEof)
-/// on the short read, and its buffer, zeroed by the allocator, is not
-/// touched past the bytes the file has. Only an empty range is checked
-/// against the length. On Windows a read moves the file cursor.
+/// buffer per range. The range is checked against the file's current length
+/// before allocating so reads past the end fail with
+/// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) without reserving memory;
+/// concurrent truncation also reports `UnexpectedEof` on the short read. On
+/// Windows a read moves the file cursor.
 impl ReadAt for File {
     fn size(&self) -> io::Result<u64> {
         Ok(self.metadata()?.len())
     }
 
     fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
-        // No file is longer than `i64::MAX` bytes (`off_t` is signed).
-        let len = checked_len(&range, i64::MAX as u64)?;
+        let len = checked_len(&range, self.size()?)?;
         if len == 0 {
-            checked_len(&range, self.size()?)?;
             return Ok(Bytes::new());
         }
         let mut buf = zeroed(len)?;
@@ -352,9 +352,8 @@ impl ReadAt for File {
 }
 
 /// A zeroed buffer of `len` (> 0) bytes, or an error if it cannot be
-/// allocated. The allocator zeroes large buffers lazily, so the pages a
-/// short read never reaches cost no memory.
-fn zeroed(len: u64) -> io::Result<Box<[u8]>> {
+/// allocated.
+fn zeroed(len: u64) -> io::Result<Vec<u8>> {
     let out_of_memory = || {
         io::Error::new(
             io::ErrorKind::OutOfMemory,
@@ -362,16 +361,10 @@ fn zeroed(len: u64) -> io::Result<Box<[u8]>> {
         )
     };
     let len = usize::try_from(len).map_err(|_| out_of_memory())?;
-    let layout = std::alloc::Layout::array::<u8>(len).map_err(|_| out_of_memory())?;
-    // SAFETY: `layout` has a non-zero size (`len > 0`).
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    if ptr.is_null() {
-        return Err(out_of_memory());
-    }
-    // SAFETY: `ptr` was allocated by the global allocator with the layout of
-    // `[u8; len]`, the layout of a `Box<[u8]>` of `len` bytes, and its `len`
-    // bytes are initialized (zero).
-    Ok(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) })
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| out_of_memory())?;
+    buf.resize(len, 0);
+    Ok(buf)
 }
 
 #[cfg(unix)]

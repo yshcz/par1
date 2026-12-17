@@ -4,9 +4,9 @@
 //! [`ColumnChunkCore`] (`112` bytes, no drop glue). Optional heap-bearing or
 //! variable-length data live in per-row-group pools allocated lazily only when
 //! present and not skipped:
-//! - [`Statistics`] in [`StatisticsColumn`], skipping element-wise drops in
-//!   O(1) whenever every decoded [`StatValue`](crate::statistics::StatValue)
-//!   is stored inline.
+//! - [`Statistics`] in [`StatisticsColumn`], tracking whether any decoded
+//!   [`StatValue`](crate::statistics::StatValue) spills to the heap so
+//!   heap-size accounting stays O(1) for inline-only columns.
 //! - [`PageEncodingStats`] concatenated into one flat `Vec` per row group.
 //! - Size statistics (`unencoded_byte_array_data_bytes` and level histograms)
 //!   in a boxed side table with one flat `Vec<i64>` histogram pool.
@@ -14,7 +14,6 @@
 
 use std::fmt;
 use std::iter::FusedIterator;
-use std::mem::ManuallyDrop;
 
 use super::{ColumnChunkMetaData, LevelHistogram, PageEncodingStats, SortingColumn};
 use crate::statistics::Statistics;
@@ -121,11 +120,11 @@ impl ColumnChunkCore {
     }
 }
 
-/// Dense optional [`Statistics`] array that skips element-wise drop when every
-/// stored value is inline (`!has_heap`).
+/// Dense optional [`Statistics`] array tracking whether any stored value owns
+/// heap memory so heap-size accounting can skip scanning inline-only columns.
 #[derive(Clone, Default)]
 pub(super) struct StatisticsColumn {
-    values: Vec<ManuallyDrop<Option<Statistics>>>,
+    values: Vec<Option<Statistics>>,
     has_heap: bool,
 }
 
@@ -140,106 +139,32 @@ impl StatisticsColumn {
 
     #[inline]
     fn get(&self, index: usize) -> Option<&Statistics> {
-        let slot = self.values.get(index)?;
-        slot.as_ref()
+        self.values.get(index)?.as_ref()
     }
 
     #[inline]
-    fn set(&mut self, index: usize, value: Option<Statistics>) {
+    pub(super) fn set(&mut self, index: usize, value: Option<Statistics>) {
         if let Some(stats) = &value
             && stats.has_heap_values()
         {
             self.has_heap = true;
         }
-        if index < self.values.len() {
-            let old = std::mem::replace(&mut *self.values[index], value);
-            if self.has_heap {
-                drop(old);
-            } else {
-                std::mem::forget(old);
-            }
-        } else if value.is_some() {
-            self.values.resize_with(index, || ManuallyDrop::new(None));
-            self.values.push(ManuallyDrop::new(value));
-        }
-    }
-
-    /// Ensures `self.values` has a writable, unowned slot at `index` (either
-    /// uninitialized spare capacity at `index == len < capacity`, or a cleared
-    /// `None` slot when `index < len`). Returns a raw pointer to that slot so
-    /// callers can initialize it in place without a closure capture spill.
-    #[inline(always)]
-    pub(super) fn prepare_write_slot(
-        &mut self,
-        index: usize,
-    ) -> *mut ManuallyDrop<Option<Statistics>> {
-        let len = self.values.len();
-        if index != len || len == self.values.capacity() {
-            self.grow_and_clear_slot(index);
-        }
-        // SAFETY: Either `index == len < capacity` (fast path) or
-        // `grow_and_clear_slot` established `index < capacity` with any old
-        // value at `index` already dropped and replaced by `None`.
-        unsafe { self.values.as_mut_ptr().add(index) }
-    }
-
-    #[inline(never)]
-    fn grow_and_clear_slot(&mut self, index: usize) {
-        let len = self.values.len();
-        if index < len {
-            self.set(index, None);
-        } else {
-            if index > len {
-                self.values.resize_with(index, || ManuallyDrop::new(None));
-            }
-            self.values.reserve(1);
-        }
-    }
-
-    /// Commits a value written into the pointer returned by
-    /// [`Self::prepare_write_slot`].
-    ///
-    /// # Safety
-    /// The caller must have initialized the slot at `index` since calling
-    /// `prepare_write_slot(index)` with no intervening mutation of `self`, and
-    /// `has_heap` must be `true` whenever that value contains heap allocations.
-    #[inline(always)]
-    pub(super) unsafe fn commit_write_slot(&mut self, index: usize, has_heap: bool) {
-        if has_heap {
-            self.has_heap = true;
-        }
         if index == self.values.len() {
-            // SAFETY: Caller initialized slot `index`, and `prepare_write_slot`
-            // ensured `index < self.values.capacity()`.
-            unsafe {
-                self.values.set_len(index + 1);
+            if value.is_some() {
+                self.values.push(value);
             }
+        } else if index < self.values.len() {
+            self.values[index] = value;
+        } else if value.is_some() {
+            self.values.resize_with(index, || None);
+            self.values.push(value);
         }
-    }
-}
-
-impl Drop for StatisticsColumn {
-    fn drop(&mut self) {
-        if self.has_heap {
-            for slot in &mut self.values {
-                // SAFETY: Every slot in `self.values` is initialized and
-                // dropped at most once here when `StatisticsColumn` is dropped.
-                unsafe {
-                    ManuallyDrop::drop(slot);
-                }
-            }
-        }
-        // When `self.has_heap` is false, `Statistics::has_heap_values` returned
-        // false for every `Some(Statistics)` ever stored, so no element owns a
-        // heap allocation and releasing the backing buffer suffices.
     }
 }
 
 impl fmt::Debug for StatisticsColumn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list()
-            .entries(self.values.iter().map(|v| &**v))
-            .finish()
+        f.debug_list().entries(self.values.iter()).finish()
     }
 }
 
@@ -800,15 +725,7 @@ impl RowGroupMetaData {
             let col = self
                 .pools
                 .statistics_column_mut(self.columns.capacity().max(total));
-            let has_heap = stats.has_heap_values();
-            let slot = col.prepare_write_slot(index);
-            // SAFETY: `prepare_write_slot` guarantees `slot` is valid for writes
-            // with no live heap value; `commit_write_slot` advances `len` and
-            // records `has_heap`.
-            unsafe {
-                slot.write(ManuallyDrop::new(Some(stats)));
-                col.commit_write_slot(index, has_heap);
-            }
+            col.set(index, Some(stats));
         }
         if let Some(encoding_stats) = chunk.encoding_stats {
             self.pools

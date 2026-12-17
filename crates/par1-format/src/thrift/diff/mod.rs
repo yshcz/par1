@@ -11,7 +11,6 @@
 pub(crate) mod tree;
 
 use std::io::{Cursor, Seek};
-use std::mem::MaybeUninit;
 
 use thrift::TConfiguration;
 use thrift::protocol::{
@@ -799,14 +798,8 @@ fn varint_family_differential() {
             }
 
             let mut d_batch = Decoder::new(&stream);
-            let mut slots = vec![MaybeUninit::<i64>::uninit(); count];
-            let got_batch = d_batch.read_i64s_into(&mut slots).map(|()| {
-                // SAFETY: `read_i64s_into` returns `Ok(())` only after writing every slot.
-                slots
-                    .into_iter()
-                    .map(|s| unsafe { s.assume_init() })
-                    .collect::<Vec<_>>()
-            });
+            let mut out = Vec::with_capacity(count);
+            let got_batch = d_batch.read_i64s_into(&mut out, count).map(|()| out);
             match (got_batch, ref_batch) {
                 (Ok(got), Ok(exp)) => {
                     assert_eq!(got, exp);

@@ -59,6 +59,8 @@
 //! # }
 //! ```
 
+#![forbid(unsafe_code)]
+
 pub use object_store;
 
 #[cfg(any(feature = "reader", feature = "writer"))]
