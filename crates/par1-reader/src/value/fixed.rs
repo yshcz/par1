@@ -31,14 +31,12 @@ use par1_ir::{BitBuilder, BitSlice, Validity};
 use par1_kernel::bitops::scatter_bits_by_mask;
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
-use par1_kernel::compact::CompactPrimitive;
+use par1_kernel::compact::{CompactPrimitive, compact_by_mask};
 use par1_kernel::delta::DeltaByteArrayDecoder;
 use par1_kernel::dict::gather::{
     decode_dict, decode_dict_fixed, decode_dict_spaced, gather as gather_dict_values,
     select_dict_dense_mask,
 };
-use par1_kernel::dispatch::{CpuToken, KernelRunner};
-use par1_kernel::dispatch_tiers;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
@@ -2255,76 +2253,26 @@ fn compact_primitive_slice<T: CompactPrimitive>(
     selected: usize,
     out: &mut Vec<T>,
 ) {
-    struct Runner<'a, 'm, T> {
-        values: &'a [T],
-        sel: MaskSlice<'m>,
-        offset: usize,
-        dst: *mut T,
-        spare_cap: usize,
-    }
-
-    impl<T: CompactPrimitive> KernelRunner for Runner<'_, '_, T> {
-        type Output = usize;
-
-        #[inline(always)]
-        fn run<C: CpuToken>(self, token: C) -> usize {
-            let mut dst = self.dst;
-            let mut written = 0usize;
-            let (blocks, tail) = self.values.as_chunks::<64>();
-            for (bi, block) in blocks.iter().enumerate() {
-                let (w, _) = self.sel.word_at(self.offset + bi * 64);
-                if w == 0 {
-                    continue;
-                }
-                // SAFETY: `block` has 64 elements, `dst` lives in `out`'s spare
-                // capacity (disjoint from `values`), `spare_cap - written`
-                // retains at least the remaining selected count plus 8 slack
-                // slots, and `token` matches the active CPU features.
-                let n = unsafe {
-                    T::compact_chunk_with(block, w, dst, self.spare_cap - written, token)
-                };
-                // SAFETY: `written + n <= selected <= spare_cap`.
-                dst = unsafe { dst.add(n) };
-                written += n;
-            }
-            if !tail.is_empty() {
-                let w = self.sel.word_at(self.offset + blocks.len() * 64).0
-                    & low_bits(tail.len() as u32);
-                if w != 0 {
-                    // SAFETY: `w` has zero bits at positions `>= tail.len()`,
-                    // `dst` is disjoint from `tail`, `spare_cap - written`
-                    // covers `w.count_ones()`, and `token` matches the active
-                    // CPU features.
-                    written += unsafe {
-                        T::compact_chunk_with(tail, w, dst, self.spare_cap - written, token)
-                    };
-                }
-            }
-            written
-        }
-    }
-
     if selected == 0 {
         return;
     }
+    let abs_bit = sel.bit_offset() + offset;
+    if abs_bit.is_multiple_of(64) {
+        let start_word = abs_bit / 64;
+        let n_words = values.len().div_ceil(64);
+        compact_by_mask(values, &sel.words()[start_word..start_word + n_words], out);
+        return;
+    }
     out.reserve(selected + 8);
-    let spare = out.spare_capacity_mut();
-    let spare_cap = spare.len();
-    let dst = spare.as_mut_ptr().cast::<T>();
-    let written = dispatch_tiers!(
-        Runner {
-            values,
-            sel: *sel,
-            offset,
-            dst,
-            spare_cap,
-        };
-        when cfg!(not(miri)) => Avx2Popcnt,
-        Baseline
-    );
-    debug_assert_eq!(written, selected);
-    // SAFETY: `compact_chunk_with` initialized exactly `written` elements.
-    unsafe { out.set_len(out.len() + written) };
+    let mut words = [0u64; 64];
+    for (ci, chunk) in values.chunks(64 * 64).enumerate() {
+        let base = offset + ci * (64 * 64);
+        let n_words = chunk.len().div_ceil(64);
+        for (wi, slot) in words[..n_words].iter_mut().enumerate() {
+            *slot = sel.word_at(base + wi * 64).0;
+        }
+        compact_by_mask(chunk, &words[..n_words], out);
+    }
 }
 
 trait PlainValueSink {

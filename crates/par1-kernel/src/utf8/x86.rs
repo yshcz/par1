@@ -13,13 +13,14 @@ pub(super) fn validate(data: &[u8]) -> bool {
 }
 
 #[inline(never)]
+#[expect(unsafe_code)]
 pub(super) fn validate_large(data: &[u8]) -> bool {
     if crate::dispatch::has_avx2() {
-        // SAFETY: the feature check confirms AVX2 support.
+        // SAFETY: [cpu-feature] the feature check confirms AVX2 support.
         return unsafe { validate_avx2(data) };
     }
     if std::arch::is_x86_feature_detected!("sse4.2") {
-        // SAFETY: the feature check confirms SSE4.2 support.
+        // SAFETY: [cpu-feature] the feature check confirms SSE4.2 support.
         return unsafe { validate_sse42(data) };
     }
     data.is_ascii() || std::str::from_utf8(data).is_ok()
@@ -28,13 +29,14 @@ pub(super) fn validate_large(data: &[u8]) -> bool {
 // The caller already checked this block for ASCII. Skip that test in the
 // selected SIMD backend but check that the final scalar is complete.
 #[inline(never)]
+#[expect(unsafe_code)]
 pub(super) fn validate_64_non_ascii(data: &[u8; 64]) -> bool {
     if crate::dispatch::has_avx2() {
-        // SAFETY: the feature check confirms AVX2 support.
+        // SAFETY: [cpu-feature] the feature check confirms AVX2 support.
         return unsafe { validate_64_avx2(data) };
     }
     if std::arch::is_x86_feature_detected!("sse4.2") {
-        // SAFETY: the feature check confirms SSE4.2 support.
+        // SAFETY: [cpu-feature] the feature check confirms SSE4.2 support.
         return unsafe { validate_64_sse42(data) };
     }
     std::str::from_utf8(data).is_ok()
@@ -154,13 +156,15 @@ const fn duplicate_lanes(table: [u8; 16]) -> [u8; 32] {
     bytes
 }
 
+#[expect(unsafe_code)]
 const fn vector128(bytes: [u8; 16]) -> __m128i {
-    // SAFETY: the types have the same size and accept all bit patterns.
+    // SAFETY: [local] the types have the same size and accept all bit patterns.
     unsafe { core::mem::transmute(bytes) }
 }
 
+#[expect(unsafe_code)]
 const fn vector256(bytes: [u8; 32]) -> __m256i {
-    // SAFETY: the types have the same size and accept all bit patterns.
+    // SAFETY: [local] the types have the same size and accept all bit patterns.
     unsafe { core::mem::transmute(bytes) }
 }
 
@@ -173,11 +177,9 @@ const PREVIOUS_HIGH_128: __m128i = vector128(PREV_HIGH);
 const PREVIOUS_LOW_128: __m128i = vector128(PREV_LOW);
 const CURRENT_HIGH_128: __m128i = vector128(CURR_HIGH);
 
-/// # Safety
-/// The CPU must support AVX2.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn validate_avx2(data: &[u8]) -> bool {
+pub(super) fn validate_avx2(data: &[u8]) -> bool {
     let data = skip_ascii_prefix_avx2(data);
     validate_blocks!(
         data, load_avx2, ascii_avx2, ascii_vec_avx2, check_exact_avx2, check_avx2, pending_avx2,
@@ -258,9 +260,10 @@ fn mask_u32_avx2(
 ) -> [__m256i; 2] {
     let end = base + 64;
     #[inline(always)]
+    #[expect(unsafe_code)]
     fn keep(at: usize) -> [__m256i; 2] {
         debug_assert!(at + 64 <= super::U32_KEEP_MASK.len());
-        // SAFETY: `at` is clamped to `0..=68` and `U32_KEEP_MASK` has 132 bytes,
+        // SAFETY: [caller] `at` is clamped to `0..=68` and `U32_KEEP_MASK` has 132 bytes,
         // so both unaligned 32-byte loads stay in bounds.
         unsafe {
             let p = super::U32_KEEP_MASK.as_ptr().add(at);
@@ -279,8 +282,11 @@ fn mask_u32_avx2(
     let len = masked.len();
     let i = *next;
     let mut last = if i < len {
-        // SAFETY: `i < masked.len()`.
-        unsafe { *masked.get_unchecked(i) }
+        // SAFETY: [local] `i < masked.len()`.
+        #[expect(unsafe_code)]
+        unsafe {
+            *masked.get_unchecked(i)
+        }
     } else {
         usize::MAX
     };
@@ -289,7 +295,8 @@ fn mask_u32_avx2(
     b = _mm256_and_si256(b, hi);
     let mut j = i + usize::from(last < end);
     while j < len {
-        // SAFETY: `j < masked.len()`.
+        // SAFETY: [local] `j < masked.len()`.
+        #[expect(unsafe_code)]
         let offset = unsafe { *masked.get_unchecked(j) };
         if offset >= end {
             break;
@@ -311,15 +318,11 @@ fn mask_u32_avx2(
 /// Whether `data` is valid UTF-8 once each 4-byte `u32` from a position in
 /// `masked` is treated as ASCII. `masked` must be sorted for that answer;
 /// unsorted, the call is still memory safe.
-///
-/// # Safety
-/// The CPU must support AVX2.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn validate_masked_u32_avx2(data: &[u8], masked: &[usize]) -> bool {
+pub(super) fn validate_masked_u32_avx2(data: &[u8], masked: &[usize]) -> bool {
     if masked.is_empty() {
-        // SAFETY: forwarded from caller.
-        return unsafe { validate_avx2(data) };
+        return validate_avx2(data);
     }
     let mut unused_hits = Vec::new();
     validate_masked_u32_avx2_inner::<true, false, false>(data, masked, 0, 0, 0, &mut unused_hits)
@@ -339,6 +342,7 @@ fn push_pair_hits_avx2(base: usize, m0: u32, m1: u32, hits: &mut Vec<usize>) {
 
 #[inline]
 #[target_feature(enable = "avx2")]
+#[expect(unsafe_code)]
 fn scan_pair_block_avx2<const DELTA_ZERO: bool>(
     raw: [__m256i; 2],
     data: &[u8],
@@ -354,7 +358,7 @@ fn scan_pair_block_avx2<const DELTA_ZERO: bool>(
             _mm256_cmpeq_epi8(raw[1], vc0),
         ]
     } else {
-        // SAFETY: caller ensures `base + delta + 64 <= data.len()`.
+        // SAFETY: [caller] caller ensures `base + delta + 64 <= data.len()`.
         let [s_a, s_b] = unsafe {
             let p = data.as_ptr().add(base + delta);
             [
@@ -376,16 +380,17 @@ fn scan_pair_block_avx2<const DELTA_ZERO: bool>(
 }
 
 /// SSE2 baseline (16 bytes/iter) anchor-pair scan for x86-64.
+#[expect(unsafe_code)]
 pub(super) fn find_pair_sse2(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &mut Vec<usize>) {
     if delta >= data.len() || (delta == 0 && c0 != c1) {
         return;
     }
     let limit = data.len() - delta;
-    // SAFETY: SSE2 is baseline on x86_64.
+    // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
     let (vc0, vc1) = unsafe { (_mm_set1_epi8(c0 as i8), _mm_set1_epi8(c1 as i8)) };
     let mut base = 0usize;
     while base + 16 <= limit {
-        // SAFETY: SSE2 is baseline on x86_64 and `base + delta + 16 <= data.len()`.
+        // SAFETY: [local] SSE2 is baseline on x86_64 and `base + delta + 16 <= data.len()`.
         let mut mask = unsafe {
             let p0 = data.as_ptr().add(base);
             let a = _mm_loadu_si128(p0.cast());
@@ -409,18 +414,10 @@ pub(super) fn find_pair_sse2(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &m
 }
 
 /// AVX2 (64 bytes/iter) anchor-pair scan.
-///
-/// # Safety
-/// The CPU must support AVX2.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn find_pair_avx2(
-    data: &[u8],
-    c0: u8,
-    c1: u8,
-    delta: usize,
-    hits: &mut Vec<usize>,
-) {
+#[expect(unsafe_code)]
+pub(super) fn find_pair_avx2(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &mut Vec<usize>) {
     if delta >= data.len() || (delta == 0 && c0 != c1) {
         return;
     }
@@ -429,7 +426,7 @@ pub(super) unsafe fn find_pair_avx2(
     let vc1 = _mm256_set1_epi8(c1 as i8);
     let mut base = 0usize;
     while base + 64 <= limit {
-        // SAFETY: `base + 64 <= limit <= data.len()`.
+        // SAFETY: [local] `base + 64 <= limit <= data.len()`.
         let raw = unsafe {
             let p = data.as_ptr().add(base);
             [
@@ -689,25 +686,25 @@ fn validate_masked_u32_avx2_inner<
 }
 
 /// SSE2 baseline (16 bytes/iter) zero-allocation substring pair search.
-///
-/// # Safety
-/// `needle` must be non-empty, `offset + delta < needle.len()`, and
-/// `haystack.len() >= needle.len()` with `haystack.len() - needle.len() + 1 >= 16`.
-pub(super) unsafe fn find_subslice_pair_sse2(
+#[expect(unsafe_code)]
+pub(super) fn find_subslice_pair_sse2(
     haystack: &[u8],
     needle: &[u8],
     offset: usize,
     delta: usize,
 ) -> Option<usize> {
     let nlen = needle.len();
+    assert!(
+        nlen > 0 && haystack.len() >= nlen && offset.checked_add(delta).is_some_and(|i| i < nlen)
+    );
     let count = haystack.len() - nlen + 1;
-    debug_assert!(count >= 16);
+    assert!(count >= 16);
     let c0 = needle[offset];
     let c1 = needle[offset + delta];
-    // SAFETY: SSE2 is baseline on x86_64.
+    // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
     let (vc0, vc1) = unsafe { (_mm_set1_epi8(c0 as i8), _mm_set1_epi8(c1 as i8)) };
     let check_16 = |base: usize| -> Option<usize> {
-        // SAFETY: SSE2 is baseline on x86_64 and
+        // SAFETY: [local] SSE2 is baseline on x86_64 and
         // `base + offset + delta + 16 <= count + (nlen - 1) == haystack.len()`.
         let mask = unsafe {
             let p0 = haystack.as_ptr().add(base + offset);
@@ -738,6 +735,7 @@ pub(super) unsafe fn find_subslice_pair_sse2(
 
 #[inline]
 #[target_feature(enable = "avx2")]
+#[expect(unsafe_code)]
 fn check_subslice_32_avx2(
     haystack: &[u8],
     needle: &[u8],
@@ -748,7 +746,7 @@ fn check_subslice_32_avx2(
     vc1: __m256i,
 ) -> Option<usize> {
     let nlen = needle.len();
-    // SAFETY: AVX2 is active and
+    // SAFETY: [caller] AVX2 is active and
     // `base + offset + delta + 32 <= count + (nlen - 1) == haystack.len()`.
     let mask = unsafe {
         let p0 = haystack.as_ptr().add(base + offset);
@@ -765,21 +763,20 @@ fn check_subslice_32_avx2(
 }
 
 /// AVX2 (32 bytes/iter) zero-allocation substring pair search.
-///
-/// # Safety
-/// The CPU must support AVX2, `needle` must be non-empty,
-/// `offset + delta < needle.len()`, and `haystack.len() - needle.len() + 1 >= 32`.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn find_subslice_pair_avx2(
+pub(super) fn find_subslice_pair_avx2(
     haystack: &[u8],
     needle: &[u8],
     offset: usize,
     delta: usize,
 ) -> Option<usize> {
     let nlen = needle.len();
+    assert!(
+        nlen > 0 && haystack.len() >= nlen && offset.checked_add(delta).is_some_and(|i| i < nlen)
+    );
     let count = haystack.len() - nlen + 1;
-    debug_assert!(count >= 32);
+    assert!(count >= 32);
     let c0 = needle[offset];
     let c1 = needle[offset + delta];
     let vc0 = _mm256_set1_epi8(c0 as i8);
@@ -801,12 +798,9 @@ pub(super) unsafe fn find_subslice_pair_avx2(
 
 /// Fused single-load AVX2 UTF-8 validation (with 4-byte masked `u32` spans)
 /// and anchor-pair prefilter scan.
-///
-/// # Safety
-/// The CPU must support AVX2.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn validate_masked_u32_and_find_pair_avx2(
+pub(super) fn validate_masked_u32_and_find_pair_avx2(
     data: &[u8],
     masked: &[usize],
     c0: u8,
@@ -815,8 +809,7 @@ pub(super) unsafe fn validate_masked_u32_and_find_pair_avx2(
     hits: &mut Vec<usize>,
 ) -> bool {
     if delta == 0 && c0 != c1 {
-        // SAFETY: forwarded from caller.
-        return unsafe { validate_masked_u32_avx2(data, masked) };
+        return validate_masked_u32_avx2(data, masked);
     }
     match (masked.is_empty(), delta == 0) {
         (true, false) => {
@@ -836,9 +829,10 @@ pub(super) unsafe fn validate_masked_u32_and_find_pair_avx2(
 
 #[inline]
 #[target_feature(enable = "avx2")]
+#[expect(unsafe_code)]
 fn ascii_128_avx2(block: &[u8; 128]) -> bool {
     let p = block.as_ptr();
-    // SAFETY: all four unaligned loads fit in the initialized block.
+    // SAFETY: [local] all four unaligned loads fit in the initialized block.
     let [a, b, c, d] = unsafe {
         [
             _mm256_loadu_si256(p.cast()),
@@ -866,9 +860,10 @@ fn check_exact_avx2([a, b]: [__m256i; 2]) -> bool {
 
 #[inline]
 #[target_feature(enable = "avx2")]
+#[expect(unsafe_code)]
 fn load_avx2(block: &[u8; 64]) -> [__m256i; 2] {
     let p = block.as_ptr();
-    // SAFETY: both 32-byte loads fit in the block and accept unaligned pointers.
+    // SAFETY: [local] both 32-byte loads fit in the block and accept unaligned pointers.
     unsafe {
         [
             _mm256_loadu_si256(p.cast()),
@@ -929,11 +924,9 @@ fn check_avx2(bytes: __m256i, prev: __m256i) -> __m256i {
     )
 }
 
-/// # Safety
-/// The CPU must support SSE4.2.
 #[inline(never)]
 #[target_feature(enable = "sse4.2")]
-pub(super) unsafe fn validate_sse42(data: &[u8]) -> bool {
+pub(super) fn validate_sse42(data: &[u8]) -> bool {
     validate_blocks!(
         data, load_sse42, ascii_sse42, ascii_vec_sse42, check_exact_sse42, check_sse42, pending_sse42,
         _mm_setzero_si128, _mm_or_si128, _mm_testz_si128; 0, 1, 2, 3
@@ -956,9 +949,10 @@ fn check_exact_sse42([a, b, c, d]: [__m128i; 4]) -> bool {
 
 #[inline]
 #[target_feature(enable = "sse4.2")]
+#[expect(unsafe_code)]
 fn load_sse42(block: &[u8; 64]) -> [__m128i; 4] {
     let p = block.as_ptr();
-    // SAFETY: all four 16-byte loads fit in the block and accept unaligned pointers.
+    // SAFETY: [local] all four 16-byte loads fit in the block and accept unaligned pointers.
     unsafe {
         [
             _mm_loadu_si128(p.cast()),
@@ -1016,6 +1010,7 @@ fn check_sse42(bytes: __m128i, prev: __m128i) -> __m128i {
 }
 
 #[cfg(test)]
+#[expect(unsafe_code)]
 mod tests {
     use super::{validate_avx2, validate_masked_u32_and_find_pair_avx2, validate_masked_u32_avx2};
     use crate::test_sizes::{lengths, or_miri};

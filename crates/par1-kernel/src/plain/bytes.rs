@@ -135,7 +135,16 @@ pub trait Spans: Copy {
 
 /// Consecutive values, as an offsets window.
 #[derive(Debug, Clone, Copy)]
-pub struct Window<'a, O>(pub &'a [O]);
+pub struct Window<'a, O>(&'a [O]);
+
+impl<'a, O> Window<'a, O> {
+    /// Wraps a slice of monotonic byte-array offsets.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(offsets: &'a [O]) -> Self {
+        Self(offsets)
+    }
+}
 
 impl<O: Offset> Spans for Window<'_, O> {
     #[inline(always)]
@@ -175,12 +184,9 @@ impl<O: Offset> Spans for Window<'_, O> {
         if !O::IS_LARGE
             && let (Ok(lo), Ok(span)) = (u32::try_from(lo), u32::try_from(span))
         {
-            // SAFETY: `!O::IS_LARGE` identifies the sealed `i32` offset type (size 4),
-            // and `Window` offsets are validated ascending non-negative values.
-            let raw =
-                unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u32>(), self.0.len()) };
-            return raw.windows(2).fold(true, |ok, w| {
-                ok & (w[1].wrapping_sub(w[0]).wrapping_sub(lo) <= span)
+            return self.0.windows(2).fold(true, |ok, w| {
+                let len = (w[1].as_usize() as u32).wrapping_sub(w[0].as_usize() as u32);
+                ok & (len.wrapping_sub(lo) <= span)
             });
         }
         self.iter()
@@ -257,7 +263,7 @@ pub const PLAIN_SLACK: usize = 16;
 /// Appends the PLAIN encoding of the values `data[offsets[i]..offsets[i + 1]]` to `out`.
 pub fn encode<O: Offset>(offsets: &[O], data: &[u8], out: &mut Vec<u8>) -> Result<()> {
     check_offsets(offsets, data)?;
-    encode_spans::<_, false>(Window(offsets), data, out)?;
+    encode_spans::<_, false>(Window::new(offsets), data, out)?;
     Ok(())
 }
 
@@ -276,7 +282,7 @@ pub fn encode_min_max<O: Offset>(
     out: &mut Vec<u8>,
 ) -> Result<Option<MinMax>> {
     check_offsets(offsets, data)?;
-    encode_spans::<_, true>(Window(offsets), data, out)
+    encode_spans::<_, true>(Window::new(offsets), data, out)
 }
 
 /// [`encode_pairs`] that also returns the ranges in `data` of the smallest and
@@ -296,8 +302,9 @@ pub fn encode_pairs_min_max(
 ///
 /// `src` is readable and `dst` writable for `N` bytes.
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn copy_n<const N: usize>(src: *const u8, dst: *mut u8) {
-    // SAFETY: as the caller guarantees; `[u8; N]` has alignment 1
+    // SAFETY: [caller] as the caller guarantees; `[u8; N]` has alignment 1
     unsafe {
         dst.cast::<[u8; N]>()
             .write_unaligned(src.cast::<[u8; N]>().read_unaligned())
@@ -311,9 +318,10 @@ unsafe fn copy_n<const N: usize>(src: *const u8, dst: *mut u8) {
 ///
 /// `src` is readable and `dst` writable for 64 bytes.
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn copy_64(src: *const u8, dst: *mut u8) {
     #[cfg(all(target_arch = "aarch64", not(miri)))]
-    // SAFETY: NEON is part of the aarch64 baseline; the caller guarantees the bytes
+    // SAFETY: [caller] NEON is part of the aarch64 baseline; the caller guarantees the bytes
     unsafe {
         use std::arch::aarch64::{vld1q_u8_x4, vst1q_u8_x4};
         vst1q_u8_x4(dst, vld1q_u8_x4(src));
@@ -321,13 +329,13 @@ unsafe fn copy_64(src: *const u8, dst: *mut u8) {
 
     // Miri does not implement `vst1q_u8_x4`
     #[cfg(all(target_arch = "aarch64", miri))]
-    // SAFETY: as above
+    // SAFETY: [caller] as above
     unsafe {
         store_x4(dst, std::arch::aarch64::vld1q_u8_x4(src));
     }
 
     #[cfg(not(target_arch = "aarch64"))]
-    // SAFETY: as the caller guarantees
+    // SAFETY: [caller] as the caller guarantees
     unsafe {
         copy_n::<64>(src, dst)
     }
@@ -341,10 +349,11 @@ unsafe fn copy_64(src: *const u8, dst: *mut u8) {
 /// `dst` is writable for 64 bytes.
 #[cfg(all(target_arch = "aarch64", any(miri, test)))]
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn store_x4(dst: *mut u8, v: std::arch::aarch64::uint8x16x4_t) {
     use std::arch::aarch64::vst1q_u8;
 
-    // SAFETY: the four stores cover the 64 bytes the caller guarantees
+    // SAFETY: [caller] the four stores cover the 64 bytes the caller guarantees
     unsafe {
         vst1q_u8(dst, v.0);
         vst1q_u8(dst.add(16), v.1);
@@ -360,10 +369,11 @@ unsafe fn store_x4(dst: *mut u8, v: std::arch::aarch64::uint8x16x4_t) {
 ///
 /// `src` is readable and `dst` writable for `len` bytes.
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn copy_words(src: *const u8, dst: *mut u8, len: usize) {
     debug_assert!(len >= 16);
 
-    // SAFETY: every word lies within the first `len` bytes
+    // SAFETY: [local] every word lies within the first `len` bytes
     unsafe {
         if len <= 32 {
             copy_n::<16>(src, dst);
@@ -488,6 +498,7 @@ fn encode_spans_dispatch<S: Spans, const STATS: bool, C: CpuToken>(
 ///
 /// Same buffer bounds and slack preconditions as [`encode_spans_as`].
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn write_span_payload<const WIDTH: u8>(
     src: *const u8,
     dst: *mut u8,
@@ -495,7 +506,7 @@ unsafe fn write_span_payload<const WIDTH: u8>(
     len: usize,
     dlen: usize,
 ) {
-    // SAFETY: caller guarantees `dst` has room for `4 + len` bytes (plus slack for `<= 16`
+    // SAFETY: [caller] caller guarantees `dst` has room for `4 + len` bytes (plus slack for `<= 16`
     // byte values) and `src[s..s + len]` lies within `dlen` bytes.
     unsafe {
         dst.cast::<u32>().write_unaligned((len as u32).to_le());
@@ -524,6 +535,7 @@ unsafe fn write_span_payload<const WIDTH: u8>(
 ///
 /// Same buffer bounds and slack preconditions as [`encode_spans_as`].
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn write_span_with_head<const WIDTH: u8>(
     src: *const u8,
     dst: *mut u8,
@@ -531,7 +543,7 @@ unsafe fn write_span_with_head<const WIDTH: u8>(
     len: usize,
     dlen: usize,
 ) -> u64 {
-    // SAFETY: caller guarantees `dst` and `src` preconditions match `encode_spans_as`.
+    // SAFETY: [caller] caller guarantees `dst` and `src` preconditions match `encode_spans_as`.
     unsafe {
         dst.cast::<u32>().write_unaligned((len as u32).to_le());
         let d = dst.add(4);
@@ -573,6 +585,7 @@ fn push_edge_cold<'a>(acc: &mut Extremes<'a>, value: &'a [u8], head: u64, backin
 ///
 /// Same buffer bounds and slack preconditions as [`encode_spans_as`].
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn encode_depth_zero<'a, S: Spans, const WIDTH: u8>(
     spans: S,
     data: &'a [u8],
@@ -590,7 +603,7 @@ unsafe fn encode_depth_zero<'a, S: Spans, const WIDTH: u8>(
         let len = if WIDTH == 0 { e - s } else { width };
         debug_assert!(s <= e && e <= dlen && e - s == len);
         debug_assert!(out_off + 4 + len <= total);
-        // SAFETY: caller guarantees validated `spans` and `total + PLAIN_SLACK` capacity.
+        // SAFETY: [caller] caller guarantees validated `spans` and `total + PLAIN_SLACK` capacity.
         let head = unsafe { write_span_with_head::<WIDTH>(src, dst.add(out_off), s, len, dlen) };
         let head = prefix_of_head(head, len);
         if !(head > lo && head < hi) {
@@ -606,6 +619,7 @@ unsafe fn encode_depth_zero<'a, S: Spans, const WIDTH: u8>(
 /// all have `width` bytes: up to 16, with 16 bytes of `data` after every start, if
 /// `WIDTH` is 1, 17 to 32 if 2, and 33 to 64 if 3.
 #[inline(always)]
+#[expect(unsafe_code)]
 fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
     spans: S,
     data: &[u8],
@@ -634,19 +648,19 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
             let len = if WIDTH == 0 { e - s } else { width };
             debug_assert!(s <= e && e <= dlen && e - s == len);
             debug_assert!(o + 4 + len <= total);
-            // SAFETY: bounds checked by `total` computation and validated `spans`.
+            // SAFETY: [invariant] bounds checked by `total` computation and validated `spans`.
             unsafe { write_span_payload::<WIDTH>(src, dst.add(o), s, len, dlen) };
             o += 4 + len;
         }
         assert!(o == total, "PLAIN length mismatch");
-        // SAFETY: the loop initialized `total` bytes after `start`.
+        // SAFETY: [local] the loop initialized `total` bytes after `start`.
         unsafe { out.set_len(start + total) };
         return Ok(None);
     }
 
     let (first_s, first_e) = spans.span(0);
     let first_len = if WIDTH == 0 { first_e - first_s } else { width };
-    // SAFETY: first span fits within `total` and `dlen`.
+    // SAFETY: [local] first span fits within `total` and `dlen`.
     unsafe { write_span_payload::<WIDTH>(src, dst, first_s, first_len, dlen) };
     let mut o = 4 + first_len;
     let mut idx = 1usize;
@@ -656,7 +670,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
     // non-decreasing order; unsorted inputs leave after the first drop into the tight
     // `depth > 0` or `depth == 0` loops below.
     if WIDTH == 2 {
-        // SAFETY: `n > 0` and every span has validated length `width` in `17..=32`.
+        // SAFETY: [invariant] `n > 0` and every span has validated length `width` in `17..=32`.
         let (mut hi_h, mut hi_t) = unsafe {
             (
                 u128::from_be_bytes(src.add(first_s).cast::<[u8; 16]>().read_unaligned()),
@@ -672,7 +686,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
         for (s, e) in spans.sub(idx, n).iter() {
             debug_assert!(s <= e && e <= dlen && e - s == width);
             debug_assert!(o + 4 + width <= total);
-            // SAFETY: `o + 4 + width <= total` and `s + width <= dlen`.
+            // SAFETY: [local] `o + 4 + width <= total` and `s + width <= dlen`.
             let (hb, tb) = unsafe {
                 let d = dst.add(o);
                 d.cast::<u32>().write_unaligned((width as u32).to_le());
@@ -695,7 +709,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
         }
         let Some(bs) = broke else {
             assert!(o == total, "PLAIN length mismatch");
-            // SAFETY: the loop initialized `total` bytes after `start`.
+            // SAFETY: [local] the loop initialized `total` bytes after `start`.
             unsafe { out.set_len(start + total) };
             return Ok(Some(MinMax {
                 min: (first_s, first_s + width),
@@ -715,7 +729,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
             let len = if WIDTH == 0 { e - s } else { width };
             debug_assert!(s <= e && e <= dlen && e - s == len);
             debug_assert!(o + 4 + len <= total);
-            // SAFETY: bounds checked by `total` computation and validated `spans`.
+            // SAFETY: [invariant] bounds checked by `total` computation and validated `spans`.
             unsafe { write_span_payload::<WIDTH>(src, dst.add(o), s, len, dlen) };
             o += 4 + len;
             idx += 1;
@@ -733,7 +747,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
         }
         let Some((bs, blen)) = broke else {
             assert!(o == total, "PLAIN length mismatch");
-            // SAFETY: the loop initialized `total` bytes after `start`.
+            // SAFETY: [local] the loop initialized `total` bytes after `start`.
             unsafe { out.set_len(start + total) };
             return Ok(Some(MinMax {
                 min: (first_s, first_s + first_len),
@@ -756,7 +770,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
             debug_assert!(s <= e && e <= dlen && e - s == len);
             debug_assert!(o + 4 + len <= total);
 
-            // SAFETY: bounds checked by `total` computation and validated `spans`.
+            // SAFETY: [invariant] bounds checked by `total` computation and validated `spans`.
             let head = unsafe { write_span_with_head::<WIDTH>(src, dst.add(o), s, len, dlen) };
             let head = prefix_of_head(head, len);
             o += 4 + len;
@@ -769,7 +783,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
                 && {
                     let tail_start = s + depth;
                     let k = if dlen - tail_start >= 8 {
-                        // SAFETY: `dlen - tail_start >= 8`, so 8 bytes from `src + tail_start` are readable.
+                        // SAFETY: [local] `dlen - tail_start >= 8`, so 8 bytes from `src + tail_start` are readable.
                         let raw = unsafe {
                             u64::from_le(src.add(tail_start).cast::<u64>().read_unaligned())
                         };
@@ -791,7 +805,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
     }
 
     if idx < n {
-        // SAFETY: `spans.sub(idx, n)` is validated and its output fits in `total + PLAIN_SLACK`.
+        // SAFETY: [invariant] `spans.sub(idx, n)` is validated and its output fits in `total + PLAIN_SLACK`.
         unsafe {
             encode_depth_zero::<S, WIDTH>(
                 spans.sub(idx, n),
@@ -808,7 +822,7 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
     // Not `assert_eq!`, whose reference to `o` kept it in memory, a store per value
     assert!(o == total, "PLAIN length mismatch");
 
-    // SAFETY: the loop initialized the `total` bytes after `start`
+    // SAFETY: [local] the loop initialized the `total` bytes after `start`
     unsafe { out.set_len(start + total) };
 
     // The extremes are slices of `data`
@@ -818,8 +832,8 @@ fn encode_spans_as<S: Spans, const STATS: bool, const WIDTH: u8, C: CpuToken>(
     };
 
     Ok(Some(MinMax {
-        min: at(acc.min),
-        max: at(acc.max),
+        min: at(acc.min()),
+        max: at(acc.max()),
     }))
 }
 
@@ -936,6 +950,7 @@ pub fn encode_views<'a>(
 /// registers, and else all of one length out of line: 17 to 32 bytes if `WIDTH` is 2,
 /// 33 to 64 if 3.
 #[inline(never)]
+#[expect(unsafe_code)]
 fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
     views: &[u128],
     view_bytes: &'a [u8],
@@ -974,7 +989,7 @@ fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
         debug_assert!(o + 4 + len <= total);
 
         if WIDTH == 1 || (WIDTH == 0 && len <= MAX_INLINE_VIEW as usize) {
-            // SAFETY: `o <= total`, so `o + 16 <= total + PLAIN_SLACK` is within
+            // SAFETY: [local] `o <= total`, so `o + 16 <= total + PLAIN_SLACK` is within
             // `out`'s reserved spare capacity. Bytes `0..4 + len` of `view.to_le_bytes()`
             // are the exact 4-byte LE length prefix followed by the inline payload.
             unsafe {
@@ -993,7 +1008,7 @@ fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
         } else {
             let slice = view_slice(i, view, len);
 
-            // SAFETY: `o + 4 + len <= total`, so writing the 4-byte length and `len`
+            // SAFETY: [local] `o + 4 + len <= total`, so writing the 4-byte length and `len`
             // payload bytes stays strictly within `out`'s reserved spare capacity.
             unsafe {
                 let d = dst.add(o);
@@ -1028,7 +1043,7 @@ fn encode_views_impl<'a, const STATS: bool, const WIDTH: u8>(
 
     debug_assert_eq!(o, total);
 
-    // SAFETY: `o == total` bytes starting at `start` have been initialized above.
+    // SAFETY: [local] `o == total` bytes starting at `start` have been initialized above.
     unsafe {
         out.set_len(start + o);
     }
@@ -1069,8 +1084,8 @@ mod tests {
             assert!(buffers.iter().all(|b| b.0.get() == 1));
             assert_eq!(decode(&out), [b"first storage".to_vec()]);
             let extrema = acc.unwrap();
-            assert_eq!(extrema.min, b"first storage");
-            assert_eq!(extrema.max, b"first storage");
+            assert_eq!(extrema.min(), b"first storage");
+            assert_eq!(extrema.max(), b"first storage");
         }
     }
 
@@ -1153,6 +1168,7 @@ mod tests {
     /// at every alignment of source and destination.
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     #[test]
+    #[expect(unsafe_code)]
     fn four_stores_match_vst1q_u8_x4() {
         use std::arch::aarch64::{vld1q_u8_x4, vst1q_u8_x4};
 
@@ -1160,7 +1176,7 @@ mod tests {
         for from in 0..16 {
             for to in 0..16 {
                 let (mut native, mut stand_in) = ([0u8; 96], [0u8; 96]);
-                // SAFETY: 64 bytes from `from < 16` lie within the 80 of `src`, and 64
+                // SAFETY: [local] 64 bytes from `from < 16` lie within the 80 of `src`, and 64
                 // from `to < 16` within the 96 of each output
                 unsafe {
                     let v = vld1q_u8_x4(src.as_ptr().add(from));
@@ -1267,7 +1283,7 @@ mod tests {
                 }
 
                 let (min, max) = min_max(order).unwrap();
-                assert_eq!((e.min, e.max), (&min[..], &max[..]), "{order:?}");
+                assert_eq!((e.min(), e.max()), (&min[..], &max[..]), "{order:?}");
             }
 
             // Under Miri only from an unaligned start
@@ -1417,7 +1433,10 @@ mod tests {
             assert_eq!(&out[..3], &[9, 8, 7]);
             assert_eq!(decode(&out[3..]), values);
             let ext = acc.unwrap();
-            assert_eq!(Some((ext.min.to_vec(), ext.max.to_vec())), min_max(&values));
+            assert_eq!(
+                Some((ext.min().to_vec(), ext.max().to_vec())),
+                min_max(&values)
+            );
             let mut out_no_stats = Vec::new();
             encode_views(
                 arr.views(),

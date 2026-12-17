@@ -72,7 +72,7 @@ impl DeltaLengthEncoder {
         data: &[u8],
     ) -> Result<()> {
         check_offsets(offsets, data)?;
-        self.put_spans(out, Window(offsets))
+        self.put_spans(out, Window::new(offsets))
     }
 
     /// Appends the lengths of the values `data[s..e]` of `pairs`.

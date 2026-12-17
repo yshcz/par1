@@ -56,6 +56,8 @@
 //!   of 0, a run of bit width 0), so the caller bounds every count it asks for,
 //!   and every validity it spreads, by its batch size.
 
+#![deny(unsafe_code)]
+
 pub mod bitops;
 pub mod bitpack;
 pub mod bloom;

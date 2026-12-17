@@ -133,6 +133,7 @@ fn padded(src: &[u8], start: usize) -> [u8; 256] {
 
 /// Unpacks 32 values of `w` (`33..=63`) bits each from the first `4 * w` bytes
 /// of `input`, LSB first, directly from unaligned loads without a stack copy.
+#[expect(unsafe_code)]
 fn unpack32_wide_dyn(w: usize, input: &[u8], dst: &mut [MaybeUninit<u64>; 32]) {
     debug_assert!((33..=63).contains(&w));
     let total = 4 * w;
@@ -145,7 +146,7 @@ fn unpack32_wide_dyn(w: usize, input: &[u8], dst: &mut [MaybeUninit<u64>; 32]) {
         for slot in &mut dst[..31] {
             let byte = bit >> 3;
             let s = (bit & 7) as u32;
-            // SAFETY: for `i <= 30` and `w >= 33`, `bit <= 32 * w - 66`, so
+            // SAFETY: [local] for `i <= 30` and `w >= 33`, `bit <= 32 * w - 66`, so
             // `byte <= 4 * w - 9` and `byte + 8 < total`.
             let lo = u64::from_le(unsafe { ptr.add(byte).cast::<u64>().read_unaligned() });
             slot.write((lo >> s) & mask);
@@ -155,7 +156,7 @@ fn unpack32_wide_dyn(w: usize, input: &[u8], dst: &mut [MaybeUninit<u64>; 32]) {
         for slot in &mut dst[..31] {
             let byte = bit >> 3;
             let s = (bit & 7) as u32;
-            // SAFETY: for `i <= 30` and `w >= 58`, `byte <= 4 * w - 15`, so
+            // SAFETY: [local] for `i <= 30` and `w >= 58`, `byte <= 4 * w - 15`, so
             // `byte + 8 < total`. When `s == 0`, `(hi << 1) << 63 == 0`.
             let (lo, hi) = unsafe {
                 (
@@ -167,8 +168,7 @@ fn unpack32_wide_dyn(w: usize, input: &[u8], dst: &mut [MaybeUninit<u64>; 32]) {
             bit += w;
         }
     }
-    // SAFETY: `total = 4 * w >= 132 >= 8`; value 31 occupies the top `w` bits.
-    let last = u64::from_le(unsafe { ptr.add(total - 8).cast::<u64>().read_unaligned() });
+    let last = u64::from_le_bytes(input[total - 8..total].try_into().unwrap());
     dst[31].write(last >> (64 - w));
 }
 
@@ -196,9 +196,10 @@ fn unpack_narrow_u32_uninit(width: u8, src: &[u8], dst: &mut [[MaybeUninit<u32>;
 
 /// Unpacks `out.len() / 32` groups of `width` (`1..=32`) bits into `out`,
 /// zero-padding any trailing group whose bytes extend past `src`.
+#[expect(unsafe_code)]
 fn unpack_narrow_u32(width: u8, src: &[u8], out: &mut [u32]) {
     let (chunks, _) = out.as_chunks_mut::<32>();
-    // SAFETY: `MaybeUninit<u32>` matches `u32` layout and `unpack_groups_u32`
+    // SAFETY: [local] `MaybeUninit<u32>` matches `u32` layout and `unpack_groups_u32`
     // writes initialized values into every slot.
     let dst = unsafe {
         std::slice::from_raw_parts_mut(
@@ -243,9 +244,10 @@ fn unpack_wide_u64_uninit(width: u8, src: &[u8], dst: &mut [[MaybeUninit<u64>; 3
 
 /// Unpacks `out.len() / 32` groups of `width` (`33..=64`) bits into `out`,
 /// zero-padding any trailing group whose bytes extend past `src`.
+#[expect(unsafe_code)]
 fn unpack_wide_u64(width: u8, src: &[u8], out: &mut [u64]) {
     let (chunks, _) = out.as_chunks_mut::<32>();
-    // SAFETY: `MaybeUninit<u64>` matches `u64` layout and `unpack_wide_u64_uninit`
+    // SAFETY: [local] `MaybeUninit<u64>` matches `u64` layout and `unpack_wide_u64_uninit`
     // writes initialized values into every slot.
     let dst = unsafe {
         std::slice::from_raw_parts_mut(
@@ -276,6 +278,7 @@ fn unpack_i32_portable(width: u8, src: &[u8], out: &mut [u32]) {
 }
 
 /// Portable fallback for `i64::unpack` across `width` in `0..=64`.
+#[expect(unsafe_code)]
 fn unpack_i64_portable(width: u8, src: &[u8], out: &mut [u64]) {
     match width {
         1..=32 => {
@@ -287,7 +290,7 @@ fn unpack_i64_portable(width: u8, src: &[u8], out: &mut [u64]) {
                 let n = groups * 32;
                 let slice = src.get((done / 8).saturating_mul(w)..).unwrap_or_default();
                 unpack_narrow_u32_uninit(width, slice, &mut tmp[..groups]);
-                // SAFETY: `unpack_narrow_u32_uninit` initialized all `n` `u32` slots.
+                // SAFETY: [local] `unpack_narrow_u32_uninit` initialized all `n` `u32` slots.
                 let init = unsafe { std::slice::from_raw_parts(tmp.as_ptr().cast::<u32>(), n) };
                 for (d, &v) in dst[..n].iter_mut().zip(init) {
                     *d = u64::from(v);
@@ -334,8 +337,11 @@ impl sealed::Sealed for i32 {
                 let safe32 = avx2::safe_groups32_dyn(w, src, 0, out.len() / 32);
                 if safe32 > 0 {
                     let avx_n = 32 * safe32;
-                    // SAFETY: `safe_groups32_dyn` checked AVX2 and readable slack bytes.
-                    unsafe { avx2::unpack_u32(w, src.as_ptr(), &mut out[..avx_n]) };
+                    // SAFETY: [cpu-feature] `safe_groups32_dyn` verified AVX2 support.
+                    #[expect(unsafe_code)]
+                    unsafe {
+                        avx2::unpack_u32(w, src, &mut out[..avx_n]);
+                    }
                     avx_n
                 } else {
                     0
@@ -364,12 +370,15 @@ impl sealed::Sealed for i32 {
     ) -> Result<()> {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         if dst.len() >= 32 && crate::dispatch::has_avx2() {
-            // SAFETY: AVX2 availability verified immediately above.
+            // SAFETY: [cpu-feature] AVX2 availability verified immediately above.
+            #[expect(unsafe_code)]
             return unsafe { fill_i32_avx2(dec, dst) };
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         if dst.len() >= 32 {
-            return fill_i32_neon(dec, dst);
+            // SAFETY: [cpu-feature] NEON is statically enabled under `target_feature = "neon"`.
+            #[expect(unsafe_code)]
+            return unsafe { fill_i32_neon(dec, dst) };
         }
         dec.fill_scalar(dst)
     }
@@ -409,8 +418,11 @@ impl sealed::Sealed for i64 {
                 let safe32 = avx2::safe_groups32_dyn(w, src, 0, out.len() / 32);
                 if safe32 > 0 {
                     let avx_n = 32 * safe32;
-                    // SAFETY: `safe_groups32_dyn` checked AVX2 and readable slack bytes.
-                    unsafe { avx2::unpack_u64(w, src.as_ptr(), &mut out[..avx_n]) };
+                    // SAFETY: [cpu-feature] `safe_groups32_dyn` verified AVX2 support.
+                    #[expect(unsafe_code)]
+                    unsafe {
+                        avx2::unpack_u64(w, src, &mut out[..avx_n]);
+                    }
                     avx_n
                 } else {
                     0
@@ -419,8 +431,11 @@ impl sealed::Sealed for i64 {
                 let safe32 = avx2::safe_groups32_u64_dyn(w, src, 0, out.len() / 32);
                 if safe32 > 0 {
                     let avx_n = 32 * safe32;
-                    // SAFETY: `safe_groups32_u64_dyn` checked AVX2 and readable slack bytes.
-                    unsafe { avx2::unpack_u64_wide(w, src.as_ptr(), &mut out[..avx_n]) };
+                    // SAFETY: [cpu-feature] `safe_groups32_u64_dyn` verified AVX2 support.
+                    #[expect(unsafe_code)]
+                    unsafe {
+                        avx2::unpack_u64_wide(w, src, &mut out[..avx_n]);
+                    }
                     avx_n
                 } else {
                     0
@@ -449,12 +464,15 @@ impl sealed::Sealed for i64 {
     ) -> Result<()> {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         if dst.len() >= 32 && crate::dispatch::has_avx2() {
-            // SAFETY: AVX2 availability verified immediately above.
+            // SAFETY: [cpu-feature] AVX2 availability verified immediately above.
+            #[expect(unsafe_code)]
             return unsafe { fill_i64_avx2(dec, dst) };
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         if dst.len() >= 32 {
-            return fill_i64_neon(dec, dst);
+            // SAFETY: [cpu-feature] NEON is statically enabled under `target_feature = "neon"`.
+            #[expect(unsafe_code)]
+            return unsafe { fill_i64_neon(dec, dst) };
         }
         dec.fill_scalar(dst)
     }
@@ -463,44 +481,58 @@ impl sealed::Sealed for i64 {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn fused_unpack_prefix_i32_avx2(
+#[expect(unsafe_code)]
+fn store_i32x8_avx2(dst: &mut [MaybeUninit<i32>; 8], v: std::arch::x86_64::__m256i) {
+    // SAFETY: [local] `dst` is 8 contiguous `MaybeUninit<i32>` slots (32 writable bytes).
+    unsafe { std::arch::x86_64::_mm256_storeu_si256(dst.as_mut_ptr().cast(), v) };
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+#[target_feature(enable = "avx2")]
+#[expect(unsafe_code)]
+fn store_i64x4_avx2(dst: &mut [MaybeUninit<i64>; 4], v: std::arch::x86_64::__m256i) {
+    // SAFETY: [local] `dst` is 4 contiguous `MaybeUninit<i64>` slots (32 writable bytes).
+    unsafe { std::arch::x86_64::_mm256_storeu_si256(dst.as_mut_ptr().cast(), v) };
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn fused_unpack_prefix_i32_avx2(
     width: usize,
-    src: *const u8,
-    groups8: usize,
+    src: &[u8],
     min: u32,
     last: u32,
-    dst: *mut i32,
+    dst: &mut [MaybeUninit<i32>],
 ) -> u32 {
     use std::arch::x86_64::{
         _mm_cvtsi128_si32, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_permute2x128_si256,
         _mm256_permutevar8x32_epi32, _mm256_set1_epi32, _mm256_shuffle_epi32, _mm256_slli_si256,
-        _mm256_storeu_si256,
     };
+    assert!(dst.len().is_multiple_of(8));
+    let (chunks, _) = dst.as_chunks_mut::<8>();
     let min_v = _mm256_set1_epi32(min as i32);
     let mut carry = _mm256_set1_epi32(last as i32);
     let sevens = _mm256_set1_epi32(7);
-    // SAFETY: caller verified AVX2, readable `src` slack via
-    // `safe_groups8_unchecked_dyn`, and `dst` writable for `8 * groups8` `i32`s.
-    unsafe {
-        avx2::for_each8(width, src, groups8, |k, raw| {
-            let d = _mm256_add_epi32(raw, min_v);
-            let s1 = _mm256_add_epi32(d, _mm256_slli_si256::<4>(d));
-            let s2 = _mm256_add_epi32(s1, _mm256_slli_si256::<8>(s1));
-            let lo_sum = _mm256_shuffle_epi32::<0xFF>(s2);
-            let cross = _mm256_permute2x128_si256::<0x08>(lo_sum, lo_sum);
-            let prefix = _mm256_add_epi32(s2, cross);
-            let vals = _mm256_add_epi32(prefix, carry);
-            _mm256_storeu_si256(dst.add(8 * k).cast(), vals);
-            let total = _mm256_permutevar8x32_epi32(prefix, sevens);
-            carry = _mm256_add_epi32(carry, total);
-        });
-    }
+    avx2::for_each8(width, src, chunks.len(), |k, raw| {
+        let d = _mm256_add_epi32(raw, min_v);
+        let s1 = _mm256_add_epi32(d, _mm256_slli_si256::<4>(d));
+        let s2 = _mm256_add_epi32(s1, _mm256_slli_si256::<8>(s1));
+        let lo_sum = _mm256_shuffle_epi32::<0xFF>(s2);
+        let cross = _mm256_permute2x128_si256::<0x08>(lo_sum, lo_sum);
+        let prefix = _mm256_add_epi32(s2, cross);
+        let vals = _mm256_add_epi32(prefix, carry);
+        store_i32x8_avx2(&mut chunks[k], vals);
+        let total = _mm256_permutevar8x32_epi32(prefix, sevens);
+        carry = _mm256_add_epi32(carry, total);
+    });
     _mm_cvtsi128_si32(_mm256_castsi256_si128(carry)) as u32
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2")]
-unsafe fn fill_i32_avx2(
+fn fill_i32_avx2(
     dec: &mut DeltaBitPackDecoder<'_, i32>,
     mut dst: &mut [MaybeUninit<i32>],
 ) -> Result<()> {
@@ -533,18 +565,8 @@ unsafe fn fill_i32_avx2(
             let groups8 = full32 / 8;
             if avx2::safe_groups8_unchecked_dyn(w, dec.data.len(), dec.at, groups8) == groups8 {
                 let (head, rest) = std::mem::take(&mut dst).split_at_mut(full32);
-                // SAFETY: `safe_groups8_unchecked_dyn` verified `dec.data[dec.at..]`
-                // holds all `groups8` loads; `head` has `full32` writable slots.
-                dec.last = unsafe {
-                    fused_unpack_prefix_i32_avx2(
-                        w,
-                        dec.data.as_ptr().add(dec.at),
-                        groups8,
-                        dec.min,
-                        dec.last,
-                        head.as_mut_ptr().cast(),
-                    )
-                };
+                dec.last =
+                    fused_unpack_prefix_i32_avx2(w, &dec.data[dec.at..], dec.min, dec.last, head);
                 dec.index += full32;
                 dec.left -= full32;
                 dst = rest;
@@ -563,7 +585,7 @@ unsafe fn fill_i32_avx2(
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn prefix_step_u64x4_avx2(
+fn prefix_step_u64x4_avx2(
     raw: std::arch::x86_64::__m256i,
     min_v: std::arch::x86_64::__m256i,
     carry: &mut std::arch::x86_64::__m256i,
@@ -586,67 +608,61 @@ unsafe fn prefix_step_u64x4_avx2(
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn fused_unpack_prefix_i64_narrow_avx2(
+fn fused_unpack_prefix_i64_narrow_avx2(
     width: usize,
-    src: *const u8,
-    groups8: usize,
+    src: &[u8],
     min: u64,
     last: u64,
-    dst: *mut i64,
+    dst: &mut [MaybeUninit<i64>],
 ) -> u64 {
     use std::arch::x86_64::{
         _mm_cvtsi128_si64, _mm256_castsi256_si128, _mm256_cvtepu32_epi64, _mm256_extracti128_si256,
-        _mm256_set1_epi64x, _mm256_storeu_si256,
+        _mm256_set1_epi64x,
     };
+    assert!(dst.len().is_multiple_of(8));
+    let (chunks, _) = dst.as_chunks_mut::<8>();
     let min_v = _mm256_set1_epi64x(min as i64);
     let mut carry = _mm256_set1_epi64x(last as i64);
-    // SAFETY: caller verified AVX2, `src` slack via `safe_groups8_unchecked_dyn`,
-    // and `dst` writable for `8 * groups8` `i64`s.
-    unsafe {
-        avx2::for_each8(width, src, groups8, |k, v| {
-            let lo = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(v));
-            let hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(v));
-            let out_lo = prefix_step_u64x4_avx2(lo, min_v, &mut carry);
-            let out_hi = prefix_step_u64x4_avx2(hi, min_v, &mut carry);
-            _mm256_storeu_si256(dst.add(8 * k).cast(), out_lo);
-            _mm256_storeu_si256(dst.add(8 * k + 4).cast(), out_hi);
-        });
-    }
+    avx2::for_each8(width, src, chunks.len(), |k, v| {
+        let lo = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(v));
+        let hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(v));
+        let out_lo = prefix_step_u64x4_avx2(lo, min_v, &mut carry);
+        let out_hi = prefix_step_u64x4_avx2(hi, min_v, &mut carry);
+        let (halves, _) = chunks[k].as_chunks_mut::<4>();
+        store_i64x4_avx2(&mut halves[0], out_lo);
+        store_i64x4_avx2(&mut halves[1], out_hi);
+    });
     _mm_cvtsi128_si64(_mm256_castsi256_si128(carry)) as u64
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn fused_unpack_prefix_i64_wide_avx2(
+fn fused_unpack_prefix_i64_wide_avx2(
     width: usize,
-    src: *const u8,
-    groups8: usize,
+    src: &[u8],
     min: u64,
     last: u64,
-    dst: *mut i64,
+    dst: &mut [MaybeUninit<i64>],
 ) -> u64 {
-    use std::arch::x86_64::{
-        _mm_cvtsi128_si64, _mm256_castsi256_si128, _mm256_set1_epi64x, _mm256_storeu_si256,
-    };
+    use std::arch::x86_64::{_mm_cvtsi128_si64, _mm256_castsi256_si128, _mm256_set1_epi64x};
+    assert!(dst.len().is_multiple_of(8));
+    let (chunks, _) = dst.as_chunks_mut::<8>();
     let min_v = _mm256_set1_epi64x(min as i64);
     let mut carry = _mm256_set1_epi64x(last as i64);
-    // SAFETY: caller verified AVX2, `src` slack via
-    // `safe_groups8_u64_unchecked_dyn`, and `dst` writable for `8 * groups8` `i64`s.
-    unsafe {
-        avx2::for_each8_u64(width, src, groups8, |k, lo, hi| {
-            let out_lo = prefix_step_u64x4_avx2(lo, min_v, &mut carry);
-            let out_hi = prefix_step_u64x4_avx2(hi, min_v, &mut carry);
-            _mm256_storeu_si256(dst.add(8 * k).cast(), out_lo);
-            _mm256_storeu_si256(dst.add(8 * k + 4).cast(), out_hi);
-        });
-    }
+    avx2::for_each8_u64(width, src, chunks.len(), |k, lo, hi| {
+        let out_lo = prefix_step_u64x4_avx2(lo, min_v, &mut carry);
+        let out_hi = prefix_step_u64x4_avx2(hi, min_v, &mut carry);
+        let (halves, _) = chunks[k].as_chunks_mut::<4>();
+        store_i64x4_avx2(&mut halves[0], out_lo);
+        store_i64x4_avx2(&mut halves[1], out_hi);
+    });
     _mm_cvtsi128_si64(_mm256_castsi256_si128(carry)) as u64
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2")]
-unsafe fn fill_i64_avx2(
+fn fill_i64_avx2(
     dec: &mut DeltaBitPackDecoder<'_, i64>,
     mut dst: &mut [MaybeUninit<i64>],
 ) -> Result<()> {
@@ -681,18 +697,13 @@ unsafe fn fill_i64_avx2(
                 && avx2::safe_groups8_unchecked_dyn(w, dec.data.len(), dec.at, groups8) == groups8
             {
                 let (head, rest) = std::mem::take(&mut dst).split_at_mut(full32);
-                // SAFETY: `safe_groups8_unchecked_dyn` verified `dec.data[dec.at..]`
-                // holds all `groups8` loads; `head` has `full32` writable slots.
-                dec.last = unsafe {
-                    fused_unpack_prefix_i64_narrow_avx2(
-                        w,
-                        dec.data.as_ptr().add(dec.at),
-                        groups8,
-                        dec.min,
-                        dec.last,
-                        head.as_mut_ptr().cast(),
-                    )
-                };
+                dec.last = fused_unpack_prefix_i64_narrow_avx2(
+                    w,
+                    &dec.data[dec.at..],
+                    dec.min,
+                    dec.last,
+                    head,
+                );
                 dec.index += full32;
                 dec.left -= full32;
                 dst = rest;
@@ -703,18 +714,13 @@ unsafe fn fill_i64_avx2(
                     == groups8
             {
                 let (head, rest) = std::mem::take(&mut dst).split_at_mut(full32);
-                // SAFETY: `safe_groups8_u64_unchecked_dyn` verified `dec.data[dec.at..]`
-                // holds all `groups8` loads; `head` has `full32` writable slots.
-                dec.last = unsafe {
-                    fused_unpack_prefix_i64_wide_avx2(
-                        w,
-                        dec.data.as_ptr().add(dec.at),
-                        groups8,
-                        dec.min,
-                        dec.last,
-                        head.as_mut_ptr().cast(),
-                    )
-                };
+                dec.last = fused_unpack_prefix_i64_wide_avx2(
+                    w,
+                    &dec.data[dec.at..],
+                    dec.min,
+                    dec.last,
+                    head,
+                );
                 dec.index += full32;
                 dec.left -= full32;
                 dst = rest;
@@ -731,13 +737,56 @@ unsafe fn fill_i64_avx2(
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn load_u32x4_neon(src: &[u32; 4]) -> std::arch::aarch64::uint32x4_t {
+    use std::arch::aarch64::{vcombine_u64, vcreate_u64, vreinterpretq_u32_u64};
+    let lo = u64::from(src[0]) | (u64::from(src[1]) << 32);
+    let hi = u64::from(src[2]) | (u64::from(src[3]) << 32);
+    vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(lo), vcreate_u64(hi)))
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn load_u32x2_neon(src: &[u32; 2]) -> std::arch::aarch64::uint32x2_t {
+    std::arch::aarch64::vcreate_u32(u64::from(src[0]) | (u64::from(src[1]) << 32))
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn load_u64x2_neon(src: &[u64; 2]) -> std::arch::aarch64::uint64x2_t {
+    use std::arch::aarch64::{vcombine_u64, vcreate_u64};
+    vcombine_u64(vcreate_u64(src[0]), vcreate_u64(src[1]))
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+#[target_feature(enable = "neon")]
+#[expect(unsafe_code)]
+fn store_i32x4_neon(dst: &mut [MaybeUninit<i32>; 4], v: std::arch::aarch64::uint32x4_t) {
+    // SAFETY: [local] `dst` is 4 contiguous `MaybeUninit<i32>` slots (16 writable bytes).
+    unsafe { std::arch::aarch64::vst1q_u32(dst.as_mut_ptr().cast(), v) };
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+#[target_feature(enable = "neon")]
+#[expect(unsafe_code)]
+fn store_i64x2_neon(dst: &mut [MaybeUninit<i64>; 2], v: std::arch::aarch64::uint64x2_t) {
+    // SAFETY: [local] `dst` is 2 contiguous `MaybeUninit<i64>` slots (16 writable bytes).
+    unsafe { std::arch::aarch64::vst1q_u64(dst.as_mut_ptr().cast(), v) };
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[target_feature(enable = "neon")]
+#[expect(unsafe_code)]
 fn fill_i32_neon(
     dec: &mut DeltaBitPackDecoder<'_, i32>,
     mut dst: &mut [MaybeUninit<i32>],
 ) -> Result<()> {
-    use std::arch::aarch64::{
-        vaddq_u32, vdupq_laneq_u32, vdupq_n_u32, vextq_u32, vgetq_lane_u32, vld1q_u32, vst1q_u32,
-    };
+    use std::arch::aarch64::{vaddq_u32, vdupq_laneq_u32, vdupq_n_u32, vextq_u32, vgetq_lane_u32};
     if dec.first
         && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
     {
@@ -760,49 +809,46 @@ fn fill_i32_neon(
             let bytes = dec.data.get(dec.at..).unwrap_or_default();
             let width = dec.width;
             let (min, mut last, mut index) = (dec.min, dec.last, dec.index);
-            // SAFETY: baseline NEON on aarch64.
-            unsafe {
-                let zero = vdupq_n_u32(0);
-                let min_v = vdupq_n_u32(min);
-                while !head.is_empty() {
-                    let skip = index % 32;
-                    let groups = (skip + head.len()).div_ceil(32).min(CHUNK / 32);
-                    let src = bytes
-                        .get(index / 32 * 4 * width as usize..)
-                        .unwrap_or_default();
-                    let mut wide_buf;
-                    let deltas: &[u32] = if width <= 32 {
-                        let chunks = &mut buf.as_chunks_mut::<32>().0[..groups];
-                        unpack_narrow_u32_uninit(width, src, chunks);
-                        std::slice::from_raw_parts(buf.as_ptr().cast::<u32>(), 32 * groups)
-                    } else {
-                        wide_buf = [0u32; CHUNK];
-                        let slot = &mut wide_buf[..32 * groups];
-                        <i32 as sealed::Sealed>::unpack(width, src, slot);
-                        slot
-                    };
-                    let take = (32 * groups - skip).min(head.len());
-                    let (part, tail) = std::mem::take(&mut head).split_at_mut(take);
-                    let slice = &deltas[skip..skip + take];
-                    let vecs = take / 4;
-                    let mut carry = vdupq_n_u32(last);
-                    let src_ptr = slice.as_ptr();
-                    let dst_ptr = part.as_mut_ptr().cast::<u32>();
-                    for i in 0..vecs {
-                        let d = vaddq_u32(vld1q_u32(src_ptr.add(i * 4)), min_v);
-                        let s1 = vaddq_u32(d, vextq_u32::<3>(zero, d));
-                        let s2 = vaddq_u32(s1, vextq_u32::<2>(zero, s1));
-                        vst1q_u32(dst_ptr.add(i * 4), vaddq_u32(s2, carry));
-                        carry = vaddq_u32(carry, vdupq_laneq_u32::<3>(s2));
-                    }
-                    last = vgetq_lane_u32::<0>(carry);
-                    for (d, &r) in part[vecs * 4..].iter_mut().zip(&slice[vecs * 4..]) {
-                        last = last.wrapping_add(min.wrapping_add(r));
-                        d.write(last as i32);
-                    }
-                    index += take;
-                    head = tail;
+            let zero = vdupq_n_u32(0);
+            let min_v = vdupq_n_u32(min);
+            while !head.is_empty() {
+                let skip = index % 32;
+                let groups = (skip + head.len()).div_ceil(32).min(CHUNK / 32);
+                let src = bytes
+                    .get(index / 32 * 4 * width as usize..)
+                    .unwrap_or_default();
+                let mut wide_buf;
+                let deltas: &[u32] = if width <= 32 {
+                    let chunks = &mut buf.as_chunks_mut::<32>().0[..groups];
+                    unpack_narrow_u32_uninit(width, src, chunks);
+                    // SAFETY: [local] `unpack_narrow_u32_uninit` initialized `32 * groups` slots of `buf`.
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u32>(), 32 * groups) }
+                } else {
+                    wide_buf = [0u32; CHUNK];
+                    let slot = &mut wide_buf[..32 * groups];
+                    <i32 as sealed::Sealed>::unpack(width, src, slot);
+                    slot
+                };
+                let take = (32 * groups - skip).min(head.len());
+                let (part, tail) = std::mem::take(&mut head).split_at_mut(take);
+                let slice = &deltas[skip..skip + take];
+                let (src_vecs, src_rem) = slice.as_chunks::<4>();
+                let (dst_vecs, dst_rem) = part.as_chunks_mut::<4>();
+                let mut carry = vdupq_n_u32(last);
+                for (s, d_slot) in src_vecs.iter().zip(dst_vecs) {
+                    let d = vaddq_u32(load_u32x4_neon(s), min_v);
+                    let s1 = vaddq_u32(d, vextq_u32::<3>(zero, d));
+                    let s2 = vaddq_u32(s1, vextq_u32::<2>(zero, s1));
+                    store_i32x4_neon(d_slot, vaddq_u32(s2, carry));
+                    carry = vaddq_u32(carry, vdupq_laneq_u32::<3>(s2));
                 }
+                last = vgetq_lane_u32::<0>(carry);
+                for (d, &r) in dst_rem.iter_mut().zip(src_rem) {
+                    last = last.wrapping_add(min.wrapping_add(r));
+                    d.write(last as i32);
+                }
+                index += take;
+                head = tail;
             }
             dec.last = last;
         }
@@ -814,13 +860,14 @@ fn fill_i32_neon(
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[target_feature(enable = "neon")]
+#[expect(unsafe_code)]
 fn fill_i64_neon(
     dec: &mut DeltaBitPackDecoder<'_, i64>,
     mut dst: &mut [MaybeUninit<i64>],
 ) -> Result<()> {
     use std::arch::aarch64::{
-        vaddq_u64, vdupq_laneq_u64, vdupq_n_u64, vextq_u64, vgetq_lane_u64, vld1_u32, vld1q_u64,
-        vmovl_u32, vst1q_u64,
+        vaddq_u64, vdupq_laneq_u64, vdupq_n_u64, vextq_u64, vgetq_lane_u64, vmovl_u32,
     };
     if dec.first
         && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
@@ -845,91 +892,77 @@ fn fill_i64_neon(
             let bytes = dec.data.get(dec.at..).unwrap_or_default();
             let width = dec.width;
             let (min, mut last, mut index) = (dec.min, dec.last, dec.index);
-            // SAFETY: baseline NEON on aarch64; `unpack_narrow_u32_uninit`
-            // initializes `32 * groups` elements of `buf32`.
-            unsafe {
-                let zero = vdupq_n_u64(0);
-                let min_v = vdupq_n_u64(min);
-                while !head.is_empty() {
-                    let skip = index % 32;
-                    let groups = (skip + head.len()).div_ceil(32).min(CHUNK / 32);
-                    let src = bytes
-                        .get(index / 32 * 4 * width as usize..)
-                        .unwrap_or_default();
-                    unpack_narrow_u32_uninit(
-                        width,
-                        src,
-                        &mut buf32.as_chunks_mut::<32>().0[..groups],
-                    );
-                    let deltas =
-                        std::slice::from_raw_parts(buf32.as_ptr().cast::<u32>(), 32 * groups);
-                    let take = (32 * groups - skip).min(head.len());
-                    let (part, tail) = std::mem::take(&mut head).split_at_mut(take);
-                    let slice = &deltas[skip..skip + take];
-                    let vecs = take / 2;
-                    let mut carry = vdupq_n_u64(last);
-                    let src_ptr = slice.as_ptr();
-                    let dst_ptr = part.as_mut_ptr().cast::<u64>();
-                    for i in 0..vecs {
-                        let raw = vmovl_u32(vld1_u32(src_ptr.add(i * 2)));
-                        let d = vaddq_u64(raw, min_v);
-                        let s1 = vaddq_u64(d, vextq_u64::<1>(zero, d));
-                        vst1q_u64(dst_ptr.add(i * 2), vaddq_u64(s1, carry));
-                        carry = vaddq_u64(carry, vdupq_laneq_u64::<1>(s1));
-                    }
-                    last = vgetq_lane_u64::<0>(carry);
-                    for (d, &r) in part[vecs * 2..].iter_mut().zip(&slice[vecs * 2..]) {
-                        last = last.wrapping_add(min.wrapping_add(u64::from(r)));
-                        d.write(last as i64);
-                    }
-                    index += take;
-                    head = tail;
+            let zero = vdupq_n_u64(0);
+            let min_v = vdupq_n_u64(min);
+            while !head.is_empty() {
+                let skip = index % 32;
+                let groups = (skip + head.len()).div_ceil(32).min(CHUNK / 32);
+                let src = bytes
+                    .get(index / 32 * 4 * width as usize..)
+                    .unwrap_or_default();
+                unpack_narrow_u32_uninit(width, src, &mut buf32.as_chunks_mut::<32>().0[..groups]);
+                // SAFETY: [local] `unpack_narrow_u32_uninit` initialized `32 * groups` elements of `buf32`.
+                let deltas = unsafe {
+                    std::slice::from_raw_parts(buf32.as_ptr().cast::<u32>(), 32 * groups)
+                };
+                let take = (32 * groups - skip).min(head.len());
+                let (part, tail) = std::mem::take(&mut head).split_at_mut(take);
+                let slice = &deltas[skip..skip + take];
+                let (src_vecs, src_rem) = slice.as_chunks::<2>();
+                let (dst_vecs, dst_rem) = part.as_chunks_mut::<2>();
+                let mut carry = vdupq_n_u64(last);
+                for (s, d_slot) in src_vecs.iter().zip(dst_vecs) {
+                    let raw = vmovl_u32(load_u32x2_neon(s));
+                    let d = vaddq_u64(raw, min_v);
+                    let s1 = vaddq_u64(d, vextq_u64::<1>(zero, d));
+                    store_i64x2_neon(d_slot, vaddq_u64(s1, carry));
+                    carry = vaddq_u64(carry, vdupq_laneq_u64::<1>(s1));
                 }
+                last = vgetq_lane_u64::<0>(carry);
+                for (d, &r) in dst_rem.iter_mut().zip(src_rem) {
+                    last = last.wrapping_add(min.wrapping_add(u64::from(r)));
+                    d.write(last as i64);
+                }
+                index += take;
+                head = tail;
             }
             dec.last = last;
         } else {
             let bytes = dec.data.get(dec.at..).unwrap_or_default();
             let width = dec.width;
             let (min, mut last, mut index) = (dec.min, dec.last, dec.index);
-            // SAFETY: baseline NEON on aarch64; `unpack_wide_u64_uninit`
-            // initializes `32 * groups` elements of `buf64`.
-            unsafe {
-                let zero = vdupq_n_u64(0);
-                let min_v = vdupq_n_u64(min);
-                while !head.is_empty() {
-                    let skip = index % 32;
-                    let groups = (skip + head.len()).div_ceil(32).min(CHUNK / 32);
-                    let src = bytes
-                        .get(index / 32 * 4 * width as usize..)
-                        .unwrap_or_default();
-                    unpack_wide_u64_uninit(
-                        width,
-                        src,
-                        &mut buf64.as_chunks_mut::<32>().0[..groups],
-                    );
-                    let deltas =
-                        std::slice::from_raw_parts(buf64.as_ptr().cast::<u64>(), 32 * groups);
-                    let take = (32 * groups - skip).min(head.len());
-                    let (part, tail) = std::mem::take(&mut head).split_at_mut(take);
-                    let slice = &deltas[skip..skip + take];
-                    let vecs = take / 2;
-                    let mut carry = vdupq_n_u64(last);
-                    let src_ptr = slice.as_ptr();
-                    let dst_ptr = part.as_mut_ptr().cast::<u64>();
-                    for i in 0..vecs {
-                        let d = vaddq_u64(vld1q_u64(src_ptr.add(i * 2)), min_v);
-                        let s1 = vaddq_u64(d, vextq_u64::<1>(zero, d));
-                        vst1q_u64(dst_ptr.add(i * 2), vaddq_u64(s1, carry));
-                        carry = vaddq_u64(carry, vdupq_laneq_u64::<1>(s1));
-                    }
-                    last = vgetq_lane_u64::<0>(carry);
-                    for (d, &r) in part[vecs * 2..].iter_mut().zip(&slice[vecs * 2..]) {
-                        last = last.wrapping_add(min.wrapping_add(r));
-                        d.write(last as i64);
-                    }
-                    index += take;
-                    head = tail;
+            let zero = vdupq_n_u64(0);
+            let min_v = vdupq_n_u64(min);
+            while !head.is_empty() {
+                let skip = index % 32;
+                let groups = (skip + head.len()).div_ceil(32).min(CHUNK / 32);
+                let src = bytes
+                    .get(index / 32 * 4 * width as usize..)
+                    .unwrap_or_default();
+                unpack_wide_u64_uninit(width, src, &mut buf64.as_chunks_mut::<32>().0[..groups]);
+                // SAFETY: [local] `unpack_wide_u64_uninit` initialized `32 * groups` elements of `buf64`.
+                let deltas = unsafe {
+                    std::slice::from_raw_parts(buf64.as_ptr().cast::<u64>(), 32 * groups)
+                };
+                let take = (32 * groups - skip).min(head.len());
+                let (part, tail) = std::mem::take(&mut head).split_at_mut(take);
+                let slice = &deltas[skip..skip + take];
+                let (src_vecs, src_rem) = slice.as_chunks::<2>();
+                let (dst_vecs, dst_rem) = part.as_chunks_mut::<2>();
+                let mut carry = vdupq_n_u64(last);
+                for (s, d_slot) in src_vecs.iter().zip(dst_vecs) {
+                    let d = vaddq_u64(load_u64x2_neon(s), min_v);
+                    let s1 = vaddq_u64(d, vextq_u64::<1>(zero, d));
+                    store_i64x2_neon(d_slot, vaddq_u64(s1, carry));
+                    carry = vaddq_u64(carry, vdupq_laneq_u64::<1>(s1));
                 }
+                last = vgetq_lane_u64::<0>(carry);
+                for (d, &r) in dst_rem.iter_mut().zip(src_rem) {
+                    last = last.wrapping_add(min.wrapping_add(r));
+                    d.write(last as i64);
+                }
+                index += take;
+                head = tail;
             }
             dec.last = last;
         }
@@ -1197,11 +1230,12 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
 
     /// Appends the next `n` values to `out`.
     #[inline]
+    #[expect(unsafe_code)]
     pub fn decode(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
         self.check_count(n)?;
         reserve(out, n)?;
         T::fill_native(self, &mut out.spare_capacity_mut()[..n])?;
-        // SAFETY: `fill_native` returned `Ok`, so it initialized the `n` values
+        // SAFETY: [local] `fill_native` returned `Ok`, so it initialized the `n` values
         // after the length, which the reserve made room for.
         unsafe { out.set_len(out.len() + n) };
         Ok(())
@@ -1215,6 +1249,7 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     /// for which it may be called once: a closure that folds a check over
     /// the values it sees (a range, for a narrowing) sees every distinct one.
     #[inline]
+    #[expect(unsafe_code)]
     pub fn decode_map<U: Copy>(
         &mut self,
         n: usize,
@@ -1224,8 +1259,8 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
         self.check_count(n)?;
         reserve(out, n)?;
         self.fill(&mut out.spare_capacity_mut()[..n], &mut f)?;
-        // SAFETY: `fill` returned `Ok`, so it initialized the `n` values
-        // after the length, which the reserve made room for
+        // SAFETY: [local] `fill` returned `Ok`, so it initialized the `n` values
+        // after the length, which the reserve made room for.
         unsafe { out.set_len(out.len() + n) };
         Ok(())
     }
@@ -1233,9 +1268,10 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     /// Decodes the next `out.len()` values directly into `out` without heap
     /// allocation.
     #[inline]
+    #[expect(unsafe_code)]
     pub fn decode_into_slice(&mut self, out: &mut [T]) -> Result<()> {
         self.check_count(out.len())?;
-        // SAFETY: `fill_native` writes initialized values to `dst` and never
+        // SAFETY: [local] `fill_native` writes initialized values to `dst` and never
         // writes uninitialized bytes back into `out`.
         let dst = unsafe { as_uninit(out) };
         T::fill_native(self, dst)
@@ -1244,13 +1280,14 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     /// Decodes `f(v)` for each of the next `out.len()` values `v` directly
     /// into `out` without heap allocation.
     #[inline]
+    #[expect(unsafe_code)]
     pub fn decode_map_into_slice<U: Copy>(
         &mut self,
         out: &mut [U],
         mut f: impl FnMut(T) -> U,
     ) -> Result<()> {
         self.check_count(out.len())?;
-        // SAFETY: `fill` writes initialized values to `dst` and never writes
+        // SAFETY: [local] `fill` writes initialized values to `dst` and never writes
         // uninitialized bytes back into `out`.
         let dst = unsafe { as_uninit(out) };
         self.fill(dst, &mut f)
@@ -1260,13 +1297,16 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     /// buffer of the caller that is not a `Vec`, every element of it when it
     /// returns `Ok`; on an error `dst` is partly written.
     #[inline]
-    pub(crate) fn decode_uninit<U: Copy>(
+    #[expect(unsafe_code)]
+    pub(crate) fn decode_uninit<'b, U: Copy>(
         &mut self,
-        dst: &mut [MaybeUninit<U>],
+        dst: &'b mut [MaybeUninit<U>],
         mut f: impl FnMut(T) -> U,
-    ) -> Result<()> {
+    ) -> Result<&'b mut [U]> {
         self.check_count(dst.len())?;
-        self.fill(dst, &mut f)
+        self.fill(dst, &mut f)?;
+        // SAFETY: [invariant] `self.fill` succeeded and initialized every element of `dst`.
+        Ok(unsafe { &mut *(std::ptr::from_mut::<[MaybeUninit<U>]>(dst) as *mut [U]) })
     }
 
     /// Skips the next `n` values.
@@ -1339,6 +1379,7 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
 
     /// Writes `f(v)` for each of the next `dst.len()` values to `dst` by
     /// decoding native SIMD-accelerated chunks and mapping in L1.
+    #[expect(unsafe_code)]
     fn fill<U: Copy>(
         &mut self,
         dst: &mut [MaybeUninit<U>],
@@ -1348,7 +1389,7 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
         for part in dst.chunks_mut(CHUNK) {
             let slot = &mut tmp[..part.len()];
             T::fill_native(self, slot)?;
-            // SAFETY: `fill_native` initialized every element of `slot`.
+            // SAFETY: [local] `fill_native` initialized every element of `slot`.
             let vals = unsafe { std::slice::from_raw_parts(slot.as_ptr().cast::<T>(), part.len()) };
             for (d, &v) in part.iter_mut().zip(vals) {
                 d.write(f(v));

@@ -31,14 +31,14 @@ fn naive<'a>(vals: &[&'a [u8]]) -> (&'a [u8], &'a [u8]) {
 fn check_standalone(values: &[Vec<u8>]) {
     let Some(first) = values.first() else { return };
     let mut e = Extremes::new(first);
-    assert_eq!((e.min, e.max), (&first[..], &first[..]));
+    assert_eq!((e.min(), e.max()), (&first[..], &first[..]));
     let mut seen: Vec<&[u8]> = vec![first];
     for v in &values[1..] {
         e.push(v);
         seen.push(v);
         let (mn, mx) = naive(&seen);
         assert_eq!(
-            (e.min, e.max),
+            (e.min(), e.max()),
             (mn, mx),
             "after {} of {values:?}",
             seen.len()
@@ -61,7 +61,7 @@ fn check_standalone(values: &[Vec<u8>]) {
         let (mn, mx) = naive(&seen);
 
         assert_eq!(
-            (e.min, e.max),
+            (e.min(), e.max()),
             (mn, mx),
             "heads, after {} of {values:?}",
             seen.len()

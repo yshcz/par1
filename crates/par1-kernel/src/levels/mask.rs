@@ -22,6 +22,45 @@ pub fn le(levels: &[u8; 64], v: u8) -> u64 {
     }
 }
 
+/// The bits of the 64 `levels` equal to `v`, dispatching to AVX2 when certified
+/// by `tok`.
+#[inline(always)]
+pub(crate) fn eq_with<C: crate::dispatch::CpuToken>(_tok: C, levels: &[u8; 64], v: u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if C::HAS_AVX2 {
+        #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+        // SAFETY: [cpu-feature] `C` is a sealed witness certifying `avx2` when `HAS_AVX2` is true.
+        return unsafe { avx2::eq(levels, v) };
+    }
+    eq(levels, v)
+}
+
+/// The bits of the 64 `levels` at or above `v`, dispatching to AVX2 when
+/// certified by `tok`.
+#[inline(always)]
+pub(crate) fn ge_with<C: crate::dispatch::CpuToken>(_tok: C, levels: &[u8; 64], v: u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if C::HAS_AVX2 {
+        #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+        // SAFETY: [cpu-feature] `C` is a sealed witness certifying `avx2` when `HAS_AVX2` is true.
+        return unsafe { avx2::ge(levels, v) };
+    }
+    ge(levels, v)
+}
+
+/// The bits of the 64 `levels` at or below `v`, dispatching to AVX2 when
+/// certified by `tok`.
+#[inline(always)]
+pub(crate) fn le_with<C: crate::dispatch::CpuToken>(_tok: C, levels: &[u8; 64], v: u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if C::HAS_AVX2 {
+        #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+        // SAFETY: [cpu-feature] `C` is a sealed witness certifying `avx2` when `HAS_AVX2` is true.
+        return unsafe { avx2::le(levels, v) };
+    }
+    le(levels, v)
+}
+
 /// Pads `rest` (at most 64 levels) with trailing zeros and returns the padded
 /// tile paired with a mask covering the populated positions.
 #[inline(always)]
@@ -39,42 +78,27 @@ pub fn pad(rest: &[u8]) -> ([u8; 64], u64) {
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx2 {
     /// The bits of the 64 `levels` equal to `v`, using 32-byte AVX2 comparisons.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure `avx2` is enabled on the current CPU.
     #[target_feature(enable = "avx2")]
     #[inline]
-    pub(crate) unsafe fn eq(levels: &[u8; 64], v: u8) -> u64 {
-        // SAFETY: AVX2 is guaranteed by `#[target_feature(enable = "avx2")]`.
-        unsafe { crate::simd_cmp::x86::avx2_eq_u8_64(levels, v) }
+    pub(crate) fn eq(levels: &[u8; 64], v: u8) -> u64 {
+        crate::simd_cmp::x86::avx2_eq_u8_64(levels, v)
     }
 
     /// The bits of the 64 `levels` at or above `v`, using 32-byte AVX2
     /// comparisons.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure `avx2` is enabled on the current CPU.
     #[target_feature(enable = "avx2")]
     #[inline]
-    pub(crate) unsafe fn ge(levels: &[u8; 64], v: u8) -> u64 {
-        // SAFETY: AVX2 is guaranteed by `#[target_feature(enable = "avx2")]`.
-        unsafe { crate::simd_cmp::x86::avx2_ge_u8_64(levels, v) }
+    pub(crate) fn ge(levels: &[u8; 64], v: u8) -> u64 {
+        crate::simd_cmp::x86::avx2_ge_u8_64(levels, v)
     }
 
     /// The bits of the 64 `levels` at or below `v`, using 32-byte AVX2
     /// comparisons.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure `avx2` is enabled on the current CPU.
     #[target_feature(enable = "avx2")]
     #[inline]
-    pub(crate) unsafe fn le(levels: &[u8; 64], v: u8) -> u64 {
+    pub(crate) fn le(levels: &[u8; 64], v: u8) -> u64 {
         match v.checked_add(1) {
-            // SAFETY: AVX2 is guaranteed by `#[target_feature(enable = "avx2")]`.
-            Some(above) => !unsafe { ge(levels, above) },
+            Some(above) => !ge(levels, above),
             None => u64::MAX,
         }
     }
@@ -111,18 +135,19 @@ mod tests {
             assert_eq!(ge(&chunk, v) & bits, reference(&levels, |l| l >= v));
             assert_eq!(le(&chunk, v) & bits, reference(&levels, |l| l <= v));
             #[cfg(target_arch = "x86_64")]
+            #[expect(unsafe_code, reason = "test invokes AVX2 mask helpers directly")]
             if std::is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 support verified above.
+                // SAFETY: [cpu-feature] AVX2 support verified above.
                 assert_eq!(
                     unsafe { avx2::eq(&chunk, v) } & bits,
                     reference(&levels, |l| l == v)
                 );
-                // SAFETY: AVX2 support verified above.
+                // SAFETY: [cpu-feature] AVX2 support verified above.
                 assert_eq!(
                     unsafe { avx2::ge(&chunk, v) } & bits,
                     reference(&levels, |l| l >= v)
                 );
-                // SAFETY: AVX2 support verified above.
+                // SAFETY: [cpu-feature] AVX2 support verified above.
                 assert_eq!(
                     unsafe { avx2::le(&chunk, v) } & bits,
                     reference(&levels, |l| l <= v)

@@ -25,13 +25,11 @@
 //!   per `UTF8_CHUNK` values rather than one per such value, which a URL
 //!   column has every few values.
 
-use std::mem::MaybeUninit;
-
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
 
 use super::decode::{DecimalNative, decimal_error, decimal_from_be};
-use crate::buffers::{ByteOut, reserve};
+use crate::buffers::{ByteOut, InitCursor, try_extend_with};
 use crate::utf8;
 
 #[cfg(test)]
@@ -131,7 +129,8 @@ pub fn decode_offsets<O: Offset>(
 ) -> Result<Taken> {
     #[cfg(target_arch = "x86_64")]
     if crate::dispatch::has_avx2() {
-        // SAFETY: the CPU has AVX2
+        #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+        // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
         return unsafe { decode_offsets_avx2(input, n, utf8, max_bytes, offsets, values) };
     }
     decode_offsets_with(input, n, utf8, max_bytes, offsets, values)
@@ -139,13 +138,9 @@ pub fn decode_offsets<O: Offset>(
 
 /// [`decode_offsets_with`] compiled for AVX2, whose 32-byte moves copy a
 /// value of more than 16 bytes in half the moves of SSE2.
-///
-/// # Safety
-///
-/// The CPU has AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn decode_offsets_avx2<O: Offset>(
+fn decode_offsets_avx2<O: Offset>(
     input: &[u8],
     n: usize,
     utf8: bool,
@@ -415,145 +410,148 @@ pub fn decode_views_long(
         }
         return Err(eof(n, input.len()));
     }
-    reserve(views, n)?;
-    let dst = &mut views.spare_capacity_mut()[..n];
-    let mut page = Values::new(input);
-    let mut long = false;
-    let base_u32 = base
-        .checked_add(input.len())
-        .and_then(|e| u32::try_from(e).ok())
-        .map(|_| base as u32);
-    // Blocks of short values of one length first, then fixed-stride long
-    // blocks (13..=64 bytes), then the rest one at a time
-    let (mut k, pos, inline_ascii) = inline_blocks(input, page.pos, dst);
-    page.pos = pos;
-    let mut prefix_all_ascii = inline_ascii;
-    if let Some(b32) = base_u32
-        && dst.len() - k >= EQUAL_BLOCK
-    {
-        let (k_long, pos_long, long_ascii) = if utf8 {
-            long_blocks::<true>(input, page.pos, buffer, b32, &mut dst[k..])
-        } else {
-            long_blocks::<false>(input, page.pos, buffer, b32, &mut dst[k..])
-        };
-        if k_long > 0 {
-            k += k_long;
-            page.pos = pos_long;
-            long = true;
-            prefix_all_ascii &= long_ascii;
-        }
-    }
-    let rest = &mut dst[k..];
-    if !utf8 {
-        if let Some(b32) = base_u32 {
-            for d in rest {
-                let pos = page.pos;
-                let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
-                long |= len > 12;
-                d.write(view_from_plain_u32(input, pos, start, len, buffer, b32));
-            }
-        } else {
-            for d in rest {
-                let (view, len) = next_view(&mut page, input, n, buffer, base)?;
-                long |= len > 12;
-                d.write(view);
+    try_extend_with(views, n, |cursor| {
+        let mut page = Values::new(input);
+        let mut long = false;
+        let base_u32 = base
+            .checked_add(input.len())
+            .and_then(|e| u32::try_from(e).ok())
+            .map(|_| base as u32);
+        // Blocks of short values of one length first, then fixed-stride long
+        // blocks (13..=64 bytes), then the rest one at a time
+        let (pos, inline_ascii) = inline_blocks(input, page.pos, cursor);
+        page.pos = pos;
+        let mut prefix_all_ascii = inline_ascii;
+        if let Some(b32) = base_u32
+            && cursor.remaining_len() >= EQUAL_BLOCK
+        {
+            let before = cursor.len();
+            let (pos_long, long_ascii) = if utf8 {
+                long_blocks::<true>(input, page.pos, buffer, b32, cursor)
+            } else {
+                long_blocks::<false>(input, page.pos, buffer, b32, cursor)
+            };
+            if cursor.len() > before {
+                page.pos = pos_long;
+                long = true;
+                prefix_all_ascii &= long_ascii;
             }
         }
-    } else {
-        if page.pos > 0 && !prefix_all_ascii && !utf8::validate_run(&input[..page.pos]) {
-            return Err(invalid_utf8());
-        }
-        // The values from `run` on, up to `UTF8_CHUNK` at a time, are
-        // validated in one pass, masking out length prefixes that have a byte
-        // of 128 or more: sorted offsets from `run`. When every value in a
-        // chunk is inline (`len <= 12`) and pure ASCII, the OR of the views
-        // already proves UTF-8 without a second scan.
-        let mut masked_prefixes = [0usize; UTF8_CHUNK];
-        let mut run = page.pos;
-        if let Some(b32) = base_u32 {
-            for chunk in rest.chunks_mut(UTF8_CHUNK) {
-                let mut nm = 0;
-                let mut chunk_has_long = false;
-                let mut ascii_or = 0u128;
-                for d in chunk {
+        let rem = cursor.remaining_len();
+        if !utf8 {
+            if let Some(b32) = base_u32 {
+                cursor.try_fill::<ParquetError>(rem, || {
                     let pos = page.pos;
-                    let Some((start, len)) = page.next() else {
-                        if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
-                            && !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm])
-                        {
-                            return Err(invalid_utf8());
-                        }
-                        return Err(eof(n, input.len()));
-                    };
-                    let view = if len <= 12 {
-                        let v = inline_view(input, pos, len);
-                        ascii_or |= v;
-                        v
-                    } else {
-                        long = true;
-                        chunk_has_long = true;
-                        masked_prefixes[nm] = pos - run;
-                        nm += usize::from((len as u32) & 0x8080_8080 != 0);
-                        long_view_from_plain(input, pos, buffer, b32 + start as u32)
-                    };
-                    d.write(view);
-                }
-                if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
-                    && !utf8::validate_masked_u32(&input[run..page.pos], &masked_prefixes[..nm])
-                {
-                    return Err(invalid_utf8());
-                }
-                run = page.pos;
+                    let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
+                    long |= len > 12;
+                    Ok(view_from_plain_u32(input, pos, start, len, buffer, b32))
+                })?;
+            } else {
+                cursor.try_fill::<ParquetError>(rem, || {
+                    let (view, len) = next_view(&mut page, input, n, buffer, base)?;
+                    long |= len > 12;
+                    Ok(view)
+                })?;
             }
         } else {
-            for chunk in rest.chunks_mut(UTF8_CHUNK) {
-                let mut nm = 0;
-                let mut chunk_has_long = false;
-                let mut ascii_or = 0u128;
-                for d in chunk {
-                    let pos = page.pos;
-                    let (view, len) = match next_view(&mut page, input, n, buffer, base) {
-                        Ok(v) => v,
-                        // An invalid value before cannot hide behind a later
-                        // framing error
-                        Err(e) => {
-                            let prev_needs_check =
-                                chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0;
-                            if (prev_needs_check
+            if page.pos > 0 && !prefix_all_ascii && !utf8::validate_run(&input[..page.pos]) {
+                return Err(invalid_utf8());
+            }
+            // The values from `run` on, up to `UTF8_CHUNK` at a time, are
+            // validated in one pass, masking out length prefixes that have a byte
+            // of 128 or more: sorted offsets from `run`. When every value in a
+            // chunk is inline (`len <= 12`) and pure ASCII, the OR of the views
+            // already proves UTF-8 without a second scan.
+            let mut masked_prefixes = [0usize; UTF8_CHUNK];
+            let mut run = page.pos;
+            if let Some(b32) = base_u32 {
+                while cursor.remaining_len() > 0 {
+                    let chunk_len = cursor.remaining_len().min(UTF8_CHUNK);
+                    let mut nm = 0;
+                    let mut chunk_has_long = false;
+                    let mut ascii_or = 0u128;
+                    cursor.try_fill(chunk_len, || {
+                        let pos = page.pos;
+                        let Some((start, len)) = page.next() else {
+                            if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
                                 && !utf8::validate_masked_u32(
                                     &input[run..pos],
                                     &masked_prefixes[..nm],
-                                ))
-                                || (page.pos > pos
-                                    && !utf8::validate_run(&input[pos + 4..page.pos]))
+                                )
                             {
                                 return Err(invalid_utf8());
                             }
-                            return Err(e);
-                        }
-                    };
-                    if len <= 12 {
-                        ascii_or |= view;
-                    } else {
-                        long = true;
-                        chunk_has_long = true;
-                        masked_prefixes[nm] = pos - run;
-                        nm += usize::from((len as u32) & 0x8080_8080 != 0);
+                            return Err(eof(n, input.len()));
+                        };
+                        let view = if len <= 12 {
+                            let v = inline_view(input, pos, len);
+                            ascii_or |= v;
+                            v
+                        } else {
+                            long = true;
+                            chunk_has_long = true;
+                            masked_prefixes[nm] = pos - run;
+                            nm += usize::from((len as u32) & 0x8080_8080 != 0);
+                            long_view_from_plain(input, pos, buffer, b32 + start as u32)
+                        };
+                        Ok(view)
+                    })?;
+                    if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
+                        && !utf8::validate_masked_u32(&input[run..page.pos], &masked_prefixes[..nm])
+                    {
+                        return Err(invalid_utf8());
                     }
-                    d.write(view);
+                    run = page.pos;
                 }
-                if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
-                    && !utf8::validate_masked_u32(&input[run..page.pos], &masked_prefixes[..nm])
-                {
-                    return Err(invalid_utf8());
+            } else {
+                while cursor.remaining_len() > 0 {
+                    let chunk_len = cursor.remaining_len().min(UTF8_CHUNK);
+                    let mut nm = 0;
+                    let mut chunk_has_long = false;
+                    let mut ascii_or = 0u128;
+                    cursor.try_fill(chunk_len, || {
+                        let pos = page.pos;
+                        let (view, len) = match next_view(&mut page, input, n, buffer, base) {
+                            Ok(v) => v,
+                            // An invalid value before cannot hide behind a later
+                            // framing error
+                            Err(e) => {
+                                let prev_needs_check =
+                                    chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0;
+                                if (prev_needs_check
+                                    && !utf8::validate_masked_u32(
+                                        &input[run..pos],
+                                        &masked_prefixes[..nm],
+                                    ))
+                                    || (page.pos > pos
+                                        && !utf8::validate_run(&input[pos + 4..page.pos]))
+                                {
+                                    return Err(invalid_utf8());
+                                }
+                                return Err(e);
+                            }
+                        };
+                        if len <= 12 {
+                            ascii_or |= view;
+                        } else {
+                            long = true;
+                            chunk_has_long = true;
+                            masked_prefixes[nm] = pos - run;
+                            nm += usize::from((len as u32) & 0x8080_8080 != 0);
+                        }
+                        Ok(view)
+                    })?;
+                    if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
+                        && !utf8::validate_masked_u32(&input[run..page.pos], &masked_prefixes[..nm])
+                    {
+                        return Err(invalid_utf8());
+                    }
+                    run = page.pos;
                 }
-                run = page.pos;
             }
         }
-    }
-    // SAFETY: the loop initialized `n` views after the length
-    unsafe { views.set_len(views.len() + n) };
-    Ok((page.pos, long))
+        Ok((page.pos, long))
+    })
 }
 
 /// Decodes as many complete PLAIN byte-array values as fit in `input`, up to
@@ -587,159 +585,157 @@ pub fn decode_views_available(
             next_needed: 4,
         });
     }
-    reserve(views, cap)?;
-    let dst = &mut views.spare_capacity_mut()[..cap];
-    let base_u32 = base
-        .checked_add(input.len())
-        .and_then(|e| u32::try_from(e).ok())
-        .map(|_| base as u32);
-    let (mut k, mut pos, inline_ascii) = inline_blocks(input, 0, dst);
-    let mut prefix_all_ascii = inline_ascii;
-    let mut long = false;
-    if let Some(b32) = base_u32
-        && dst.len() - k >= EQUAL_BLOCK
-    {
-        let (k_long, pos_long, long_ascii) = if utf8 {
-            long_blocks::<true>(input, pos, buffer, b32, &mut dst[k..])
-        } else {
-            long_blocks::<false>(input, pos, buffer, b32, &mut dst[k..])
-        };
-        if k_long > 0 {
-            k += k_long;
-            pos = pos_long;
-            long = true;
-            prefix_all_ascii &= long_ascii;
-        }
-    }
-    let mut written = k;
-    let mut next_needed = 0usize;
-
-    if !utf8 {
-        for d in &mut dst[k..] {
-            let Some(prefix) = input.get(pos..).and_then(<[u8]>::first_chunk::<4>) else {
-                next_needed = 4;
-                break;
+    try_extend_with(views, cap, |cursor| {
+        let base_u32 = base
+            .checked_add(input.len())
+            .and_then(|e| u32::try_from(e).ok())
+            .map(|_| base as u32);
+        let (mut pos, inline_ascii) = inline_blocks(input, 0, cursor);
+        let mut prefix_all_ascii = inline_ascii;
+        let mut long = false;
+        if let Some(b32) = base_u32
+            && cursor.remaining_len() >= EQUAL_BLOCK
+        {
+            let before = cursor.len();
+            let (pos_long, long_ascii) = if utf8 {
+                long_blocks::<true>(input, pos, buffer, b32, cursor)
+            } else {
+                long_blocks::<false>(input, pos, buffer, b32, cursor)
             };
-            let len = u32::from_le_bytes(*prefix) as usize;
-            let start = pos + 4;
-            let Some(end) = start.checked_add(len) else {
-                next_needed = usize::MAX;
-                break;
-            };
-            if end > input.len() {
-                next_needed = 4usize.saturating_add(len);
-                break;
+            if cursor.len() > before {
+                pos = pos_long;
+                long = true;
+                prefix_all_ascii &= long_ascii;
             }
-            let view = match base_u32 {
-                Some(b32) => view_from_plain_u32(input, pos, start, len, buffer, b32),
-                None => view_from_plain(input, pos, start, len, buffer, base)?,
-            };
-            long |= len > 12;
-            d.write(view);
-            pos = end;
-            written += 1;
         }
-    } else {
-        if pos > 0 && !prefix_all_ascii && !utf8::validate_run(&input[..pos]) {
-            return Err(invalid_utf8());
-        }
-        let mut masked_prefixes = [0usize; UTF8_CHUNK];
-        let mut run = pos;
-        'chunks: for chunk in dst[k..].chunks_mut(UTF8_CHUNK) {
-            let mut nm = 0usize;
-            let mut chunk_has_long = false;
-            let mut ascii_or = 0u128;
-            for d in chunk {
+        let mut next_needed = 0usize;
+
+        if !utf8 {
+            let rem = cursor.remaining_len();
+            cursor.try_fill_some::<ParquetError>(rem, || {
                 let Some(prefix) = input.get(pos..).and_then(<[u8]>::first_chunk::<4>) else {
                     next_needed = 4;
-                    if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
-                        && !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm])
-                    {
-                        return Err(invalid_utf8());
-                    }
-                    run = pos;
-                    break 'chunks;
+                    return Ok(None);
                 };
-                let len_u32 = u32::from_le_bytes(*prefix);
-                let len = len_u32 as usize;
+                let len = u32::from_le_bytes(*prefix) as usize;
                 let start = pos + 4;
                 let Some(end) = start.checked_add(len) else {
-                    if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
-                        && !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm])
-                    {
-                        return Err(invalid_utf8());
-                    }
-                    run = pos;
                     next_needed = usize::MAX;
-                    break 'chunks;
+                    return Ok(None);
                 };
                 if end > input.len() {
-                    if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
-                        && !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm])
-                    {
-                        return Err(invalid_utf8());
-                    }
-                    run = pos;
                     next_needed = 4usize.saturating_add(len);
-                    break 'chunks;
+                    return Ok(None);
                 }
                 let view = match base_u32 {
                     Some(b32) => view_from_plain_u32(input, pos, start, len, buffer, b32),
-                    None => match view_from_plain(input, pos, start, len, buffer, base) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            let prev_needs_check =
-                                chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0;
-                            if (prev_needs_check
-                                && !utf8::validate_masked_u32(
-                                    &input[run..pos],
-                                    &masked_prefixes[..nm],
-                                ))
-                                || !utf8::validate_run(&input[start..end])
-                            {
-                                return Err(invalid_utf8());
-                            }
-                            return Err(err);
-                        }
-                    },
+                    None => view_from_plain(input, pos, start, len, buffer, base)?,
                 };
-                if len <= 12 {
-                    ascii_or |= view;
-                } else {
-                    long = true;
-                    chunk_has_long = true;
-                    masked_prefixes[nm] = pos - run;
-                    nm += usize::from(len_u32 & 0x8080_8080 != 0);
-                }
-                d.write(view);
+                long |= len > 12;
                 pos = end;
-                written += 1;
-            }
-            if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
-                && !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm])
-            {
+                Ok(Some(view))
+            })?;
+        } else {
+            if pos > 0 && !prefix_all_ascii && !utf8::validate_run(&input[..pos]) {
                 return Err(invalid_utf8());
             }
-            run = pos;
+            let mut masked_prefixes = [0usize; UTF8_CHUNK];
+            let mut run = pos;
+            while cursor.remaining_len() > 0 {
+                let chunk_len = cursor.remaining_len().min(UTF8_CHUNK);
+                let mut nm = 0usize;
+                let mut chunk_has_long = false;
+                let mut ascii_or = 0u128;
+                let full = cursor.try_fill_some(chunk_len, || {
+                    let Some(prefix) = input.get(pos..).and_then(<[u8]>::first_chunk::<4>) else {
+                        next_needed = 4;
+                        if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
+                            && !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm])
+                        {
+                            return Err(invalid_utf8());
+                        }
+                        run = pos;
+                        return Ok(None);
+                    };
+                    let len_u32 = u32::from_le_bytes(*prefix);
+                    let len = len_u32 as usize;
+                    let start = pos + 4;
+                    let Some(end) = start.checked_add(len) else {
+                        if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
+                            && !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm])
+                        {
+                            return Err(invalid_utf8());
+                        }
+                        run = pos;
+                        next_needed = usize::MAX;
+                        return Ok(None);
+                    };
+                    if end > input.len() {
+                        if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
+                            && !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm])
+                        {
+                            return Err(invalid_utf8());
+                        }
+                        run = pos;
+                        next_needed = 4usize.saturating_add(len);
+                        return Ok(None);
+                    }
+                    let view = match base_u32 {
+                        Some(b32) => view_from_plain_u32(input, pos, start, len, buffer, b32),
+                        None => match view_from_plain(input, pos, start, len, buffer, base) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                let prev_needs_check =
+                                    chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0;
+                                if (prev_needs_check
+                                    && !utf8::validate_masked_u32(
+                                        &input[run..pos],
+                                        &masked_prefixes[..nm],
+                                    ))
+                                    || !utf8::validate_run(&input[start..end])
+                                {
+                                    return Err(invalid_utf8());
+                                }
+                                return Err(err);
+                            }
+                        },
+                    };
+                    if len <= 12 {
+                        ascii_or |= view;
+                    } else {
+                        long = true;
+                        chunk_has_long = true;
+                        masked_prefixes[nm] = pos - run;
+                        nm += usize::from(len_u32 & 0x8080_8080 != 0);
+                    }
+                    pos = end;
+                    Ok(Some(view))
+                })?;
+                if !full {
+                    break;
+                }
+                if (chunk_has_long || (ascii_or & HIGH_BITS_U128) != 0)
+                    && !utf8::validate_masked_u32(&input[run..pos], &masked_prefixes[..nm])
+                {
+                    return Err(invalid_utf8());
+                }
+                run = pos;
+            }
+            if run < pos && !utf8::validate_run(&input[run..pos]) {
+                return Err(invalid_utf8());
+            }
         }
-        if run < pos && !utf8::validate_run(&input[run..pos]) {
-            return Err(invalid_utf8());
+
+        let written = cursor.len();
+        if written < max_values && next_needed == 0 {
+            next_needed = 4;
         }
-    }
-
-    if written < max_values && next_needed == 0 {
-        next_needed = 4;
-    }
-
-    // SAFETY: `inline_blocks`/`long_blocks` initialized `0..k` and the loop
-    // initialized `k..written`, so `views.len()..views.len() + written` are
-    // initialized.
-    unsafe { views.set_len(views.len() + written) };
-    Ok(AvailableViews {
-        values: written,
-        bytes: pos,
-        any_long: long,
-        next_needed,
+        Ok(AvailableViews {
+            values: written,
+            bytes: pos,
+            any_long: long,
+            next_needed,
+        })
     })
 }
 
@@ -873,20 +869,15 @@ fn equal_long_lengths(input: &[u8], pos: usize, k: usize) -> Option<usize> {
 /// Kept out of the loop of [`decode_views_long`], which was slower for
 /// values of more than 12 bytes with the blocks inlined into it.
 #[inline(never)]
-fn inline_blocks(
-    input: &[u8],
-    mut pos: usize,
-    dst: &mut [MaybeUninit<u128>],
-) -> (usize, usize, bool) {
-    let mut k = 0;
+fn inline_blocks(input: &[u8], mut pos: usize, dst: &mut InitCursor<'_, u128>) -> (usize, bool) {
     let mut ascii_or = 0u128;
-    while dst.len() - k >= EQUAL_BLOCK
+    while dst.remaining_len() >= EQUAL_BLOCK
         && let Some(w) = equal_lengths(input, pos, EQUAL_BLOCK, 12)
         && pos + EQUAL_BLOCK * (w + 4) + 12 <= input.len()
     {
         let (stride, mask) = (w + 4, u128::MAX >> (128 - 8 * (4 + w)));
         let block = &input[pos..pos + EQUAL_BLOCK * stride + 12];
-        for (j, d) in dst[k..k + EQUAL_BLOCK].iter_mut().enumerate() {
+        dst.write_array_with::<EQUAL_BLOCK>(|j| {
             // Within `block`: `31 * stride + 16 <= 32 * stride + 12`
             let at = j * stride;
             let v = block[at..at + 16]
@@ -894,12 +885,11 @@ fn inline_blocks(
                 .map_or(0, |b| u128::from_le_bytes(*b));
             let view = v & mask;
             ascii_or |= view;
-            d.write(view);
-        }
+            view
+        });
         pos += EQUAL_BLOCK * stride;
-        k += EQUAL_BLOCK;
     }
-    (k, pos, (ascii_or & HIGH_BITS_U128) == 0)
+    (pos, (ascii_or & HIGH_BITS_U128) == 0)
 }
 
 /// Writes long views of blocks of [`EQUAL_BLOCK`] fixed-stride values whose
@@ -915,11 +905,12 @@ fn long_blocks<const CHECK_ASCII: bool>(
     pos: usize,
     buffer: u32,
     base: u32,
-    dst: &mut [MaybeUninit<u128>],
-) -> (usize, usize, bool) {
+    dst: &mut InitCursor<'_, u128>,
+) -> (usize, bool) {
     #[cfg(target_arch = "x86_64")]
     if CHECK_ASCII && crate::dispatch::has_avx2() {
-        // SAFETY: the feature check confirms AVX2 support.
+        #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+        // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
         return unsafe { long_blocks_avx2(input, pos, buffer, base, dst) };
     }
     long_blocks_inner::<CHECK_ASCII>(input, pos, buffer, base, dst)
@@ -932,8 +923,8 @@ fn long_blocks_avx2(
     pos: usize,
     buffer: u32,
     base: u32,
-    dst: &mut [MaybeUninit<u128>],
-) -> (usize, usize, bool) {
+    dst: &mut InitCursor<'_, u128>,
+) -> (usize, bool) {
     long_blocks_inner::<true>(input, pos, buffer, base, dst)
 }
 
@@ -943,32 +934,31 @@ fn long_blocks_inner<const CHECK_ASCII: bool>(
     mut pos: usize,
     buffer: u32,
     base: u32,
-    dst: &mut [MaybeUninit<u128>],
-) -> (usize, usize, bool) {
-    let mut k = 0;
+    dst: &mut InitCursor<'_, u128>,
+) -> (usize, bool) {
     let mut all_ascii = true;
     let buf_hi = (buffer as u128) << 64;
-    while dst.len() - k >= EQUAL_BLOCK
+    while dst.remaining_len() >= EQUAL_BLOCK
         && let Some(w) = equal_long_lengths(input, pos, EQUAL_BLOCK)
     {
         let stride = w + 4;
         let block = &input[pos..pos + EQUAL_BLOCK * stride];
         let mut off = base + (pos as u32) + 4;
-        for (j, d) in dst[k..k + EQUAL_BLOCK].iter_mut().enumerate() {
+        dst.write_array_with::<EQUAL_BLOCK>(|j| {
             let at = j * stride;
             let low = block[at..at + 8]
                 .first_chunk::<8>()
                 .map_or(0, |b| u64::from_le_bytes(*b));
-            d.write(u128::from(low) | buf_hi | (u128::from(off) << 96));
+            let view = u128::from(low) | buf_hi | (u128::from(off) << 96);
             off = off.wrapping_add(stride as u32);
-        }
+            view
+        });
         if CHECK_ASCII && all_ascii {
             all_ascii = block_is_ascii(block);
         }
         pos += EQUAL_BLOCK * stride;
-        k += EQUAL_BLOCK;
     }
-    (k, pos, all_ascii)
+    (pos, all_ascii)
 }
 
 /// Appends the `n` PLAIN `BYTE_ARRAY` decimals at the front of `input`,
@@ -987,16 +977,12 @@ pub fn decode_decimals<T: DecimalNative>(
     if n > input.len() / 4 {
         return Err(eof(n, input.len()));
     }
-    reserve(out, n)?;
-    let dst = &mut out.spare_capacity_mut()[..n];
-    let mut page = Values::new(input);
-    for d in dst.iter_mut() {
-        let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
-        let v =
-            decimal_from_be(&input[start..start + len]).ok_or_else(|| decimal_error::<T>(len))?;
-        d.write(v);
-    }
-    // SAFETY: the loop initialized `n` values after the length
-    unsafe { out.set_len(out.len() + n) };
-    Ok(page.pos)
+    try_extend_with(out, n, |cursor| {
+        let mut page = Values::new(input);
+        cursor.try_fill(n, || {
+            let (start, len) = page.next().ok_or_else(|| eof(n, input.len()))?;
+            decimal_from_be(&input[start..start + len]).ok_or_else(|| decimal_error::<T>(len))
+        })?;
+        Ok(page.pos)
+    })
 }

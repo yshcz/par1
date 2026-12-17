@@ -25,8 +25,9 @@ pub fn has_fast_bmi2() -> bool {
             return true;
         }
 
-        // SAFETY: `cpuid` is baseline on all x86_64 CPUs; Rust 1.88 (MSRV)
-        // still marks `__cpuid` as `unsafe fn`.
+        // SAFETY: [cpu-feature] `cpuid` is baseline on all x86_64 CPUs; Rust 1.88
+        // (MSRV) still marks `__cpuid` as `unsafe fn`.
+        #[expect(unsafe_code, reason = "__cpuid requires unsafe block on MSRV 1.88")]
         #[allow(
             unused_unsafe,
             clippy::allow_attributes,

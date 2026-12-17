@@ -9,15 +9,13 @@
 //! A run of 5 bytes stands for up to `2^31 - 1` levels, and a maximum level of 0
 //! for any number, so callers bound the counts they ask for by their batch size.
 
-use std::mem::MaybeUninit;
-
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::bit::UnalignedBitChunk;
-use par1_ir::bitmap::BitBuilder;
+use par1_ir::bitmap::{BitBuilder, BitWriter};
 
 use crate::bitpack::{low_bits, packed_len, read_u64_le, unpack_into};
-use crate::buffers::{as_uninit, reserve};
+use crate::buffers::{InitCursor, InitFiller, try_extend_with_filler};
 use crate::levels::{level_bit_width, mask};
 use crate::rle::{BitRuns, HybridDecoder, Run, split_length_prefixed};
 
@@ -144,21 +142,22 @@ impl<'a> LevelDecoder<'a> {
         self.max_level
     }
 
-    /// Writes the next `dst.len()` levels to `dst`; on success every element of
-    /// `dst` is written.
-    fn levels_to(&mut self, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
+    /// Appends the next `n` levels to `cursor`; fails if fewer levels remain, or
+    /// a level exceeds the maximum.
+    #[inline(always)]
+    fn levels_to(&mut self, n: usize, cursor: &mut InitCursor<'_, u8>) -> Result<()> {
         let max_level = self.max_level;
         let top = match &mut self.inner {
             Inner::Zero => {
-                dst.fill(MaybeUninit::new(0));
+                cursor.write_fill(n, 0);
                 0
             }
             Inner::Hybrid(decoder) => {
                 if u32::from(max_level) == (1u32 << decoder.bit_width()) - 1 {
-                    decoder.decode_to::<u8, false>(dst)?;
+                    decoder.decode_cursor::<u8, false>(n, cursor)?;
                     0
                 } else {
-                    decoder.decode_to::<u8, true>(dst)?
+                    decoder.decode_cursor::<u8, true>(n, cursor)?
                 }
             }
             Inner::BitPacked {
@@ -167,34 +166,35 @@ impl<'a> LevelDecoder<'a> {
                 pos,
                 left,
             } => {
-                if dst.len() > *left {
-                    return Err(eof(dst.len()));
+                if n > *left {
+                    return Err(eof(n));
                 }
-
-                let top = unpack_msb(data, *bit_width, *pos, dst);
-                *pos += dst.len();
-                *left -= dst.len();
-                top.into()
+                let max = unpack_msb_cursor(data, *bit_width, *pos, n, cursor);
+                *pos += n;
+                *left -= n;
+                u32::from(max)
             }
         };
-
         if top > u32::from(max_level) {
             return Err(level_error(top, max_level));
         }
-
         Ok(())
     }
 
     /// Appends the next `n` levels to `out`; fails if fewer levels remain, or a
     /// level exceeds the maximum.
     pub fn decode(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
-        reserve(out, n)?;
-        let len = out.len();
-        self.levels_to(&mut out.spare_capacity_mut()[..n])?;
-        // SAFETY: `levels_to` succeeded, so it wrote the `n` elements after
-        // the first `len`
-        unsafe { out.set_len(len + n) };
-        Ok(())
+        struct LevelFiller<'a, 'b> {
+            decoder: &'b mut LevelDecoder<'a>,
+            n: usize,
+        }
+        impl InitFiller<u8, (), ParquetError> for LevelFiller<'_, '_> {
+            #[inline(always)]
+            fn fill(self, cursor: &mut InitCursor<'_, u8>) -> Result<()> {
+                self.decoder.levels_to(self.n, cursor)
+            }
+        }
+        try_extend_with_filler(out, n, LevelFiller { decoder: self, n })
     }
 
     /// Skips the next `n` levels.
@@ -218,12 +218,25 @@ impl<'a> LevelDecoder<'a> {
     fn for_each_piece(&mut self, n: usize, mut f: impl FnMut(Piece<'_>)) -> Result<()> {
         let max = self.max_level;
         let mut block = [0u8; BLOCK];
-        if matches!(self.inner, Inner::BitPacked { .. }) {
+        if let Inner::BitPacked {
+            data,
+            bit_width,
+            pos,
+            left: rem,
+        } = &mut self.inner
+        {
+            if n > *rem {
+                return Err(eof(n));
+            }
             let mut left = n;
             while left > 0 {
                 let k = left.min(BLOCK);
-                // SAFETY: `levels_to` writes only initialized values
-                self.levels_to(unsafe { as_uninit(&mut block[..k]) })?;
+                let top = unpack_msb(data, *bit_width, *pos, &mut block[..k]);
+                *pos += k;
+                *rem -= k;
+                if top > max {
+                    return Err(level_error(u32::from(top), max));
+                }
                 f(Piece::Word(validity_word(&block, k, max), k));
                 left -= k;
             }
@@ -314,18 +327,19 @@ impl<'a> LevelDecoder<'a> {
     ///
     /// Bit-packed runs of 1-bit levels are copied as they are.
     pub fn decode_validity(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
-        out.try_append_with(n, |dst, start| {
+        out.try_append_counted(n, |writer| {
             let valid = match &mut self.inner {
                 // Levels of 1 bit (a maximum of 1) are their validity.
                 Inner::Hybrid(decoder) if decoder.bit_width() == 1 => {
-                    validity_bits(decoder, n, dst, start)?
+                    validity_bits(decoder, n, writer)?
                 }
                 _ => {
-                    let mut to = ValidityOut::new(dst, start);
+                    let mut to = ValidityOut { writer };
                     self.for_each_piece(n, |piece| to.piece(piece))?;
-                    to.finish()
+                    to.writer.ones()
                 }
             };
+            debug_assert_eq!(writer.written(), n);
             Ok(n - valid)
         })
     }
@@ -360,168 +374,56 @@ impl<'a> LevelDecoder<'a> {
     }
 }
 
-/// Writes the next `n` levels of `decoder`, of 1 bit, to the bits of `out`
-/// from bit `start` on, as they are, and returns how many are set.
+/// Writes the next `n` levels of `decoder`, of 1 bit, to `writer` as they are,
+/// and returns how many are set.
 ///
 /// The loop of [`LevelDecoder::decode_validity`] for the levels of a flat
 /// nullable column, with the writer in registers.
 fn validity_bits(
     decoder: &mut HybridDecoder<'_>,
     n: usize,
-    out: &mut [u8],
-    start: usize,
+    writer: &mut BitWriter<'_>,
 ) -> Result<usize> {
-    let mut to = ValidityOut::new(out, start);
+    let mut to = ValidityOut { writer };
     decoder.for_each_bit_run(n, &mut to)?;
-    Ok(to.finish())
+    Ok(to.writer.ones())
 }
 
 /// The validity that [`LevelDecoder::decode_validity`] writes, from runs of
-/// 1-bit levels or from pieces, and the number of its set bits.
-struct ValidityOut<'s> {
-    sink: BitSink<'s>,
-    valid: usize,
+/// 1-bit levels or from pieces, through a counted [`BitWriter`].
+struct ValidityOut<'a, 's> {
+    writer: &'a mut BitWriter<'s>,
 }
 
-impl<'s> ValidityOut<'s> {
-    /// The writer of the bits of `out` from bit `start` on.
-    fn new(out: &'s mut [u8], start: usize) -> Self {
-        Self {
-            sink: BitSink::new(out, start),
-            valid: 0,
-        }
-    }
-
+impl ValidityOut<'_, '_> {
     #[inline(always)]
     fn piece(&mut self, piece: Piece<'_>) {
         match piece {
-            Piece::Const(value, len) => self.fill(value, len),
-            Piece::Word(word, k) => {
-                self.sink.push(word, k);
-                self.valid += word.count_ones() as usize;
+            Piece::Const(value, len) => self.writer.fill(value, len),
+            Piece::Word(word, k) => self.writer.push(word, k),
+            Piece::Bits(data, offset, len) => {
+                self.writer.copy_bits(data, offset, len);
             }
-            Piece::Bits(data, offset, len) => self.bits(data, offset, len),
         }
-    }
-
-    /// Writes the bits not written yet, and returns the number of set bits.
-    fn finish(self) -> usize {
-        self.sink.finish();
-        self.valid
     }
 }
 
-impl BitRuns for ValidityOut<'_> {
+impl BitRuns for ValidityOut<'_, '_> {
     #[inline(always)]
     fn fill(&mut self, value: bool, len: usize) {
-        self.sink.fill(value, len);
-        self.valid += usize::from(value) * len;
+        self.writer.fill(value, len);
     }
 
     #[inline(always)]
     fn bits(&mut self, data: &[u8], offset: usize, len: usize) {
-        self.valid += self.sink.copy(data, offset, len);
-    }
-}
-
-/// A writer of bits into a bitmap from a bit position on, a word at a time:
-/// the bits pushed are gathered in a word, written whole once it fills.
-pub(super) struct BitSink<'a> {
-    out: &'a mut [u8],
-    /// The byte of `out` where `acc` goes.
-    byte: usize,
-    /// The bits from `byte` on not written yet, `bits` of them.
-    acc: u64,
-    bits: usize,
-}
-
-impl<'a> BitSink<'a> {
-    /// The writer of the bits of `out` from bit `start` on, which keeps those
-    /// before it. The caller pushes no bit past the end of `out` (checked in
-    /// debug builds; a release build drops such bits).
-    pub(super) fn new(out: &'a mut [u8], start: usize) -> Self {
-        let (byte, bits) = (start / 8, start % 8);
-        let acc = out
-            .get(byte)
-            .map_or(0, |&b| u64::from(b) & low_bits(bits as u32));
-        Self {
-            out,
-            byte,
-            acc,
-            bits,
-        }
-    }
-
-    /// Appends the low `k` (at most 64) bits of `word`, which has no bits at
-    /// or above `k`.
-    #[inline(always)]
-    pub(super) fn push(&mut self, word: u64, k: usize) {
-        debug_assert!(k <= 64 && (k == 64 || word >> k == 0));
-        let total = self.bits + k;
-        debug_assert!(
-            self.byte + total.div_ceil(8) <= self.out.len(),
-            "bits pushed past the end of the bitmap"
-        );
-        self.acc |= word << self.bits;
-        if total < 64 {
-            self.bits = total;
-            return;
-        }
-        if let Some(dst) = self.out.get_mut(self.byte..self.byte + 8) {
-            dst.copy_from_slice(&self.acc.to_le_bytes());
-        }
-        self.byte += 8;
-        self.acc = match self.bits {
-            0 => 0,
-            b => word >> (64 - b),
-        };
-        self.bits = total - 64;
-    }
-
-    /// Appends `len` bits of `value`.
-    #[inline(always)]
-    fn fill(&mut self, value: bool, len: usize) {
-        let word = if value { u64::MAX } else { 0 };
-        let mut left = len;
-        while left >= 64 {
-            self.push(word, 64);
-            left -= 64;
-        }
-        if left > 0 {
-            self.push(word & low_bits(left as u32), left);
-        }
-    }
-
-    /// Appends the bits `offset..offset + len` of `data`, which may hold
-    /// more bytes after them, and returns how many are set.
-    #[inline(always)]
-    fn copy(&mut self, data: &[u8], offset: usize, len: usize) -> usize {
-        // 56 bits at a time from where they start a byte, so that a word read
-        // from that byte holds them
-        let (mut at, mut left, mut set) = (offset, len, 0);
-        while left > 0 {
-            let k = left.min(56);
-            let word = (read_u64_le(data, at / 8) >> (at % 8)) & low_bits(k as u32);
-            self.push(word, k);
-            set += word.count_ones() as usize;
-            (at, left) = (at + k, left - k);
-        }
-        set
-    }
-
-    /// Writes the bits not written yet.
-    pub(super) fn finish(self) {
-        let bytes = self.bits.div_ceil(8);
-        if let Some(dst) = self.out.get_mut(self.byte..self.byte + bytes) {
-            dst.copy_from_slice(&self.acc.to_le_bytes()[..bytes]);
-        }
+        self.writer.copy_bits(data, offset, len);
     }
 }
 
 /// Writes the `BIT_PACKED` levels of `bit_width` (1 to 8) bits from level `pos` of
 /// `data` to every element of `dst`, and returns their maximum. Levels past the end
 /// of `data` read as zeros.
-fn unpack_msb(data: &[u8], bit_width: u8, pos: usize, dst: &mut [MaybeUninit<u8>]) -> u8 {
+fn unpack_msb(data: &[u8], bit_width: u8, pos: usize, dst: &mut [u8]) -> u8 {
     let w = usize::from(bit_width.clamp(1, 8));
     let mask = low_bits(w as u32) as u16;
     let byte = |k: usize| data.get(k).copied().unwrap_or(0);
@@ -530,10 +432,33 @@ fn unpack_msb(data: &[u8], bit_width: u8, pos: usize, dst: &mut [MaybeUninit<u8>
         let bit = pos.saturating_add(i).saturating_mul(w);
         let window = u16::from_be_bytes([byte(bit / 8), byte(bit / 8 + 1)]);
         let v = ((window >> (16 - bit % 8 - w)) & mask) as u8;
-        l.write(v);
+        *l = v;
         max = max.max(v);
     }
 
+    max
+}
+
+#[cold]
+#[inline(never)]
+fn unpack_msb_cursor(
+    data: &[u8],
+    bit_width: u8,
+    pos: usize,
+    n: usize,
+    cursor: &mut InitCursor<'_, u8>,
+) -> u8 {
+    let w = usize::from(bit_width.clamp(1, 8));
+    let mask = low_bits(w as u32) as u16;
+    let byte = |k: usize| data.get(k).copied().unwrap_or(0);
+    let mut max = 0;
+    cursor.try_write_n(n, |i| {
+        let bit = pos.saturating_add(i).saturating_mul(w);
+        let window = u16::from_be_bytes([byte(bit / 8), byte(bit / 8 + 1)]);
+        let v = ((window >> (16 - bit % 8 - w)) & mask) as u8;
+        max = max.max(v);
+        v
+    });
     max
 }
 
@@ -1262,12 +1187,15 @@ mod tests {
     /// The validity of the next `n` levels of `dec` through
     /// [`LevelDecoder::for_each_piece`], the path of every maximum level but 1.
     fn validity_by_pieces(dec: &mut LevelDecoder<'_>, n: usize) -> Result<Vec<bool>> {
-        let mut bytes = vec![0u8; n.div_ceil(8)];
-        let mut to = ValidityOut::new(&mut bytes, 0);
-        dec.for_each_piece(n, |piece| to.piece(piece))?;
-        let valid = to.finish();
-        let bits: Vec<bool> = (0..n).map(|i| (bytes[i / 8] >> (i % 8)) & 1 == 1).collect();
+        let mut out = BitBuilder::new(n);
+        let valid = out.try_append_counted(n, |writer| {
+            let mut to = ValidityOut { writer };
+            dec.for_each_piece(n, |piece| to.piece(piece))?;
+            Ok::<usize, ParquetError>(to.writer.ones())
+        })?;
+        let bits: Vec<bool> = out.iter().collect();
         assert_eq!(valid, bits.iter().filter(|&&b| b).count());
+        assert_eq!(out.known_ones(), Some(valid));
         Ok(bits)
     }
 

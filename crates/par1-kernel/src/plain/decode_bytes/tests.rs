@@ -354,7 +354,11 @@ fn avx2_offsets_match_portable() {
             let (mut o1, mut v1) = (vec![0i32], Vec::new());
             let (mut o2, mut v2) = (vec![0i32], Vec::new());
             let a = decode_offsets_with(&page, n, utf8, limit, &mut o1, &mut v1);
-            // SAFETY: the CPU has AVX2, checked above
+            #[expect(
+                unsafe_code,
+                reason = "test invokes AVX2 decoder directly after detection"
+            )]
+            // SAFETY: [cpu-feature] AVX2 was checked above.
             let b = unsafe { decode_offsets_avx2(&page, n, utf8, limit, &mut o2, &mut v2) };
             assert_eq!(a.ok(), b.ok());
             assert_eq!((o1, v1), (o2, v2));

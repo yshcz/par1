@@ -59,13 +59,8 @@ const fn low_bytes(n: usize) -> u64 {
 pub(crate) fn short_words(data: &[u8], start: usize, len: usize) -> (u64, u64) {
     debug_assert!(len <= SHORT_LEN);
 
-    match data.get(start..start + 16) {
-        Some(w) => {
-            let a = u64::from_le_bytes(w[..8].try_into().unwrap());
-            let b = u64::from_le_bytes(w[8..].try_into().unwrap());
-            let [ma, mb] = MASKS[len & SHORT_LEN];
-            (a & ma, b & mb)
-        }
+    match data.get(start..).and_then(|s| s.first_chunk::<16>()) {
+        Some(w) => short_words_window(w, len),
         None => short_words_slow(&data[start..start + len]),
     }
 }
@@ -81,18 +76,10 @@ fn short_words_slow(value: &[u8]) -> (u64, u64) {
     )
 }
 
-/// [`short_words`] without the bounds check.
-///
-/// # Safety
-///
-/// `start + 16 <= data.len()`.
+/// The two zero-padded little-endian words of a value of at most [`SHORT_LEN`]
+/// bytes drawn from the leading bytes of the 16-byte window `w`.
 #[inline(always)]
-pub(crate) unsafe fn short_words_unchecked(data: &[u8], start: usize, len: usize) -> (u64, u64) {
-    debug_assert!(start + 16 <= data.len());
-
-    // SAFETY: the caller guarantees the 16 bytes are in `data`, and `[u8; 16]` has
-    // alignment 1
-    let w = unsafe { &*data.as_ptr().add(start).cast::<[u8; 16]>() };
+pub(crate) fn short_words_window(w: &[u8; 16], len: usize) -> (u64, u64) {
     let a = u64::from_le_bytes(w[..8].try_into().unwrap());
     let b = u64::from_le_bytes(w[8..].try_into().unwrap());
     let [ma, mb] = MASKS[len & SHORT_LEN];

@@ -40,13 +40,17 @@ use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBuilder;
 
 use super::PlainValue;
-use crate::buffers::reserve;
 #[cfg(target_endian = "little")]
-use crate::compact::CompactPrimitive;
-use crate::compact::{compact, count_set_bits};
-#[cfg(target_endian = "little")]
+use crate::buffers::try_extend_pod_bytes;
+use crate::buffers::{InitCursor, reserve, try_extend_with};
+use crate::compact::{
+    CompactPrimitive, CompactWriter, compact_append_le_bytes, compact_append_mapped,
+    count_set_bits, extend_compacted,
+};
 use crate::dispatch::{CpuToken, KernelRunner};
-use crate::spread::{exact_mask, scatter, scatter_dense};
+#[cfg(target_endian = "little")]
+use crate::spread::extend_scattered_pod;
+use crate::spread::{exact_mask, extend_scattered};
 
 /// The number of bytes of `n` values of `width` bytes, or an error if
 /// `input` is shorter.
@@ -62,43 +66,19 @@ fn bytes_of(input: &[u8], n: usize, width: usize) -> Result<usize> {
         })
 }
 
-/// Reads value `i` of the PLAIN values at `src`.
-///
-/// # Safety
-///
-/// `src` is readable for `i + 1` values of `P`.
-#[inline(always)]
-unsafe fn read<P: PlainValue>(src: *const u8, i: usize) -> P {
-    // SAFETY: as the caller guarantees; any bytes are a `P::PlainBytes`
-    P::from_plain_bytes(unsafe {
-        src.add(i * size_of::<P::PlainBytes>())
-            .cast::<P::PlainBytes>()
-            .read_unaligned()
-    })
-}
-
 /// Appends the `n` PLAIN values of `T` at the front of `input` to `out`, and
 /// returns the number of bytes consumed.
 ///
-/// On a little-endian target this is one `memcpy`.
+/// On a little-endian target this lowers to one `memcpy`.
 pub fn decode<T: PlainValue>(input: &[u8], n: usize, out: &mut Vec<T>) -> Result<usize> {
     #[cfg(target_endian = "little")]
     {
         const { assert!(size_of::<T>() == size_of::<T::PlainBytes>()) };
         let bytes = bytes_of(input, n, size_of::<T>())?;
-        reserve(out, n)?;
-        // SAFETY: `input` has the `bytes` of `n` values, which the reserve
-        // makes room for; the bytes of a little-endian `T` are its value, and
-        // any bytes are a value of the sealed `T`
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                input.as_ptr(),
-                out.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
-                bytes,
-            );
-            out.set_len(out.len() + n);
-        }
-        Ok(bytes)
+        try_extend_pod_bytes(out, n, |cursor| {
+            cursor.write_slice(&input[..bytes]);
+            Ok(bytes)
+        })
     }
 
     #[cfg(not(target_endian = "little"))]
@@ -124,20 +104,12 @@ pub fn decode_compacted<T: PlainValue>(
     if selected == n {
         return decode(input, n, out);
     }
-    let values = T::plain_chunks(&input[..bytes]);
-    reserve(out, selected)?;
-    let spare = out.spare_capacity_mut();
-    let dst = spare.as_mut_ptr().cast::<T>();
-    // SAFETY: `values` and `mask` have the same length, `dst` does not alias
-    // `values`, and `spare` is writable for at least `selected` values. On
-    // little-endian targets the sealed `T` has the same bytes as its PLAIN
-    // representation.
-    let written = unsafe {
-        compact::<T::PlainBytes, T, COPY>(mask, spare.len(), values, dst, T::from_plain_bytes)
-    };
-    debug_assert_eq!(written, selected);
-    // SAFETY: `compact` initialized the `written` values after the length.
-    unsafe { out.set_len(out.len() + written) };
+    if COPY && matches!(size_of::<T>(), 1 | 2 | 4 | 8 | 16) {
+        compact_append_le_bytes(&input[..bytes], mask, selected, out)?;
+    } else {
+        let values = T::plain_chunks(&input[..bytes]);
+        compact_append_mapped(values, mask, selected, out, T::from_plain_bytes)?;
+    }
     Ok(bytes)
 }
 
@@ -154,282 +126,94 @@ pub fn decode_map<P: PlainValue, T>(
     f: impl Fn(P) -> T,
 ) -> Result<usize> {
     let bytes = bytes_of(input, n, size_of::<P::PlainBytes>())?;
-    reserve(out, n)?;
-    let src = input.as_ptr();
-    for (i, d) in out.spare_capacity_mut()[..n].iter_mut().enumerate() {
-        // SAFETY: `i < n`, whose values `input` has
-        d.write(f(unsafe { read::<P>(src, i) }));
-    }
-    // SAFETY: the loop initialized `n` values after the length
-    unsafe { out.set_len(out.len() + n) };
-    Ok(bytes)
+    let values = P::plain_chunks(&input[..bytes]);
+    try_extend_with::<_, _, ParquetError>(out, n, |cursor| {
+        cursor.write_map(values, |raw| f(P::from_plain_bytes(raw)));
+        Ok(bytes)
+    })
 }
 
 // ---------------------------------------------------------------------------
-// SIMD INT32 -> i16 / u16 / i8 / u8 narrowing decoders
+// Auto-vectorized INT32 -> i16 / u16 / i8 / u8 narrowing decoders
 // ---------------------------------------------------------------------------
 
-#[cfg(target_endian = "little")]
-#[inline]
-unsafe fn narrow_i32_to_u16_scalar(src: *const u8, dst: *mut u16, n: usize) {
-    for i in 0..n {
-        // SAFETY: caller guarantees `src` has `4 * n` readable bytes and `dst`
-        // has `n` writable `u16` slots.
-        unsafe {
-            let lo = src.add(i * 4).cast::<[u8; 2]>().read_unaligned();
-            dst.add(i).write(u16::from_le_bytes(lo));
-        }
-    }
-}
-
-#[cfg(target_endian = "little")]
-#[inline]
-unsafe fn narrow_i32_to_u8_scalar(src: *const u8, dst: *mut u8, n: usize) {
-    for i in 0..n {
-        // SAFETY: caller guarantees `src` has `4 * n` readable bytes and `dst`
-        // has `n` writable `u8` slots.
-        unsafe {
-            dst.add(i).write(*src.add(i * 4));
-        }
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_endian = "little", not(miri)))]
-#[inline]
-unsafe fn narrow_i32_to_u16_sse2(src: *const u8, dst: *mut u16, n: usize) {
-    use std::arch::x86_64::{
-        _mm_loadu_si128, _mm_packs_epi32, _mm_slli_epi32, _mm_srai_epi32, _mm_storeu_si128,
-    };
-    let mut i = 0usize;
-    // SAFETY: SSE2 is baseline on x86_64; each iteration reads 32 bytes (8 × i32)
-    // and writes 16 bytes (8 × u16).
-    unsafe {
-        while i + 8 <= n {
-            let a = _mm_loadu_si128(src.add(i * 4).cast());
-            let b = _mm_loadu_si128(src.add(i * 4 + 16).cast());
-            let a_sext = _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(a));
-            let b_sext = _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(b));
-            _mm_storeu_si128(dst.add(i).cast(), _mm_packs_epi32(a_sext, b_sext));
-            i += 8;
-        }
-        if i < n {
-            narrow_i32_to_u16_scalar(src.add(i * 4), dst.add(i), n - i);
-        }
+#[inline(always)]
+fn narrow_i32_slice_loop<T: Copy>(src: &[[u8; 4]], dst: &mut [T], f: impl Fn([u8; 4]) -> T) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = f(s);
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_endian = "little", not(miri)))]
 #[target_feature(enable = "avx2")]
-unsafe fn narrow_i32_to_u16_avx2(src: *const u8, dst: *mut u16, n: usize) {
-    use std::arch::x86_64::{
-        _mm256_loadu_si256, _mm256_or_si256, _mm256_permute4x64_epi64, _mm256_setr_epi8,
-        _mm256_shuffle_epi8, _mm256_storeu_si256,
-    };
-    // SAFETY: AVX2 is active; each iteration reads 64 bytes (16 × i32) and
-    // writes 32 bytes (16 × u16).
-    unsafe {
-        let shuf_lo = _mm256_setr_epi8(
-            0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, //
-            0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1,
-        );
-        let shuf_hi = _mm256_setr_epi8(
-            -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 4, 5, 8, 9, 12, 13, //
-            -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 4, 5, 8, 9, 12, 13,
-        );
-        let mut i = 0usize;
-        while i + 16 <= n {
-            let v0 = _mm256_loadu_si256(src.add(i * 4).cast());
-            let v1 = _mm256_loadu_si256(src.add(i * 4 + 32).cast());
-            let p = _mm256_or_si256(
-                _mm256_shuffle_epi8(v0, shuf_lo),
-                _mm256_shuffle_epi8(v1, shuf_hi),
-            );
-            let ordered = _mm256_permute4x64_epi64::<0xD8>(p);
-            _mm256_storeu_si256(dst.add(i).cast(), ordered);
-            i += 16;
-        }
-        if i < n {
-            narrow_i32_to_u16_sse2(src.add(i * 4), dst.add(i), n - i);
-        }
-    }
+fn narrow_i32_slice_avx2<T: Copy>(src: &[[u8; 4]], dst: &mut [T], f: impl Fn([u8; 4]) -> T) {
+    narrow_i32_slice_loop(src, dst, f);
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
 #[inline]
-unsafe fn narrow_i32_to_u16_neon(src: *const u8, dst: *mut u16, n: usize) {
-    use std::arch::aarch64::{
-        vld1q_u8, vmovn_high_u32, vmovn_u32, vreinterpretq_u32_u8, vst1q_u16,
-    };
-    let mut i = 0usize;
-    // SAFETY: baseline NEON on aarch64; `vld1q_u8` permits unaligned `src` and
-    // `dst` is `u16`-aligned with room for `n` elements.
-    unsafe {
-        while i + 8 <= n {
-            let v0 = vreinterpretq_u32_u8(vld1q_u8(src.add(i * 4)));
-            let v1 = vreinterpretq_u32_u8(vld1q_u8(src.add(i * 4 + 16)));
-            let out_v = vmovn_high_u32(vmovn_u32(v0), v1);
-            vst1q_u16(dst.add(i), out_v);
-            i += 8;
-        }
-        if i < n {
-            narrow_i32_to_u16_scalar(src.add(i * 4), dst.add(i), n - i);
-        }
+fn narrow_i32_slice<T: Copy>(
+    input: &[u8],
+    dst: &mut [T],
+    min_avx2: usize,
+    f: impl Fn([u8; 4]) -> T,
+) {
+    let n = dst.len();
+    assert!(input.len() >= n * 4);
+    let src = &input[..n * 4].as_chunks::<4>().0;
+    #[cfg(all(target_arch = "x86_64", target_endian = "little", not(miri)))]
+    if n >= min_avx2 && crate::dispatch::has_avx2() {
+        #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+        // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
+        unsafe {
+            narrow_i32_slice_avx2(src, dst, f)
+        };
+        return;
     }
-}
-
-#[cfg(all(target_arch = "x86_64", target_endian = "little", not(miri)))]
-#[inline]
-unsafe fn narrow_i32_to_u8_sse2(src: *const u8, dst: *mut u8, n: usize) {
-    use std::arch::x86_64::{
-        _mm_and_si128, _mm_loadu_si128, _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi32,
-        _mm_storeu_si128,
-    };
-    let mut i = 0usize;
-    // SAFETY: SSE2 is baseline on x86_64; each iteration reads 64 bytes (16 × i32)
-    // and writes 16 bytes (16 × u8).
-    unsafe {
-        let mask_ff = _mm_set1_epi32(0xFF);
-        while i + 16 <= n {
-            let v0 = _mm_and_si128(_mm_loadu_si128(src.add(i * 4).cast()), mask_ff);
-            let v1 = _mm_and_si128(_mm_loadu_si128(src.add(i * 4 + 16).cast()), mask_ff);
-            let v2 = _mm_and_si128(_mm_loadu_si128(src.add(i * 4 + 32).cast()), mask_ff);
-            let v3 = _mm_and_si128(_mm_loadu_si128(src.add(i * 4 + 48).cast()), mask_ff);
-            let p01 = _mm_packs_epi32(v0, v1);
-            let p23 = _mm_packs_epi32(v2, v3);
-            _mm_storeu_si128(dst.add(i).cast(), _mm_packus_epi16(p01, p23));
-            i += 16;
-        }
-        if i < n {
-            narrow_i32_to_u8_scalar(src.add(i * 4), dst.add(i), n - i);
-        }
-    }
+    #[cfg(not(all(target_arch = "x86_64", target_endian = "little", not(miri))))]
+    let _ = min_avx2;
+    narrow_i32_slice_loop(src, dst, f);
 }
 
 #[cfg(all(target_arch = "x86_64", target_endian = "little", not(miri)))]
 #[target_feature(enable = "avx2")]
-unsafe fn narrow_i32_to_u8_avx2(src: *const u8, dst: *mut u8, n: usize) {
-    use std::arch::x86_64::{
-        _mm256_and_si256, _mm256_loadu_si256, _mm256_packs_epi32, _mm256_packus_epi16,
-        _mm256_permutevar8x32_epi32, _mm256_set1_epi32, _mm256_setr_epi32, _mm256_storeu_si256,
-    };
-    // SAFETY: AVX2 is active; each iteration reads 128 bytes (32 × i32) and
-    // writes 32 bytes (32 × u8).
-    unsafe {
-        let mask_ff = _mm256_set1_epi32(0xFF);
-        let fix_order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-        let mut i = 0usize;
-        while i + 32 <= n {
-            let v0 = _mm256_and_si256(_mm256_loadu_si256(src.add(i * 4).cast()), mask_ff);
-            let v1 = _mm256_and_si256(_mm256_loadu_si256(src.add(i * 4 + 32).cast()), mask_ff);
-            let v2 = _mm256_and_si256(_mm256_loadu_si256(src.add(i * 4 + 64).cast()), mask_ff);
-            let v3 = _mm256_and_si256(_mm256_loadu_si256(src.add(i * 4 + 96).cast()), mask_ff);
-            let p01 = _mm256_packs_epi32(v0, v1);
-            let p23 = _mm256_packs_epi32(v2, v3);
-            let packed = _mm256_packus_epi16(p01, p23);
-            let ordered = _mm256_permutevar8x32_epi32(packed, fix_order);
-            _mm256_storeu_si256(dst.add(i).cast(), ordered);
-            i += 32;
-        }
-        if i < n {
-            narrow_i32_to_u8_sse2(src.add(i * 4), dst.add(i), n - i);
-        }
-    }
+fn narrow_i32_cursor_avx2<T: Copy>(
+    src: &[[u8; 4]],
+    cursor: &mut InitCursor<'_, T>,
+    f: impl Fn([u8; 4]) -> T,
+) {
+    cursor.write_map(src, f);
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
 #[inline]
-unsafe fn narrow_i32_to_u8_neon(src: *const u8, dst: *mut u8, n: usize) {
-    use std::arch::aarch64::{
-        vld1q_u8, vmovn_high_u16, vmovn_high_u32, vmovn_u16, vmovn_u32, vreinterpretq_u32_u8,
-        vst1q_u8,
-    };
-    let mut i = 0usize;
-    // SAFETY: baseline NEON on aarch64; `vld1q_u8`/`vst1q_u8` permit any
-    // alignment and caller guarantees `4 * n` input bytes and `n` output bytes.
-    unsafe {
-        while i + 16 <= n {
-            let v0 = vreinterpretq_u32_u8(vld1q_u8(src.add(i * 4)));
-            let v1 = vreinterpretq_u32_u8(vld1q_u8(src.add(i * 4 + 16)));
-            let v2 = vreinterpretq_u32_u8(vld1q_u8(src.add(i * 4 + 32)));
-            let v3 = vreinterpretq_u32_u8(vld1q_u8(src.add(i * 4 + 48)));
-            let p01 = vmovn_high_u32(vmovn_u32(v0), v1);
-            let p23 = vmovn_high_u32(vmovn_u32(v2), v3);
-            let out_v = vmovn_high_u16(vmovn_u16(p01), p23);
-            vst1q_u8(dst.add(i), out_v);
-            i += 16;
-        }
-        if i < n {
-            narrow_i32_to_u8_scalar(src.add(i * 4), dst.add(i), n - i);
-        }
+fn narrow_i32_cursor<T: Copy>(
+    src: &[[u8; 4]],
+    cursor: &mut InitCursor<'_, T>,
+    min_avx2: usize,
+    f: impl Fn([u8; 4]) -> T,
+) {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little", not(miri)))]
+    if src.len() >= min_avx2 && crate::dispatch::has_avx2() {
+        #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+        // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
+        unsafe {
+            narrow_i32_cursor_avx2(src, cursor, f)
+        };
+        return;
     }
-}
-
-#[cfg(target_endian = "little")]
-#[inline]
-unsafe fn narrow_i32_to_u16_dispatch(src: *const u8, dst: *mut u16, n: usize) {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        if n >= 16 && crate::dispatch::has_avx2() {
-            // SAFETY: AVX2 checked above; caller guarantees buffer sizes.
-            unsafe { narrow_i32_to_u16_avx2(src, dst, n) };
-        } else {
-            // SAFETY: SSE2 is baseline on x86_64; caller guarantees buffer sizes.
-            unsafe { narrow_i32_to_u16_sse2(src, dst, n) };
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    {
-        // SAFETY: NEON is baseline on aarch64; caller guarantees buffer sizes.
-        unsafe { narrow_i32_to_u16_neon(src, dst, n) };
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", not(miri)),
-        all(target_arch = "aarch64", not(miri))
-    )))]
-    {
-        // SAFETY: caller guarantees buffer sizes.
-        unsafe { narrow_i32_to_u16_scalar(src, dst, n) };
-    }
-}
-
-#[cfg(target_endian = "little")]
-#[inline]
-unsafe fn narrow_i32_to_u8_dispatch(src: *const u8, dst: *mut u8, n: usize) {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        if n >= 32 && crate::dispatch::has_avx2() {
-            // SAFETY: AVX2 checked above; caller guarantees buffer sizes.
-            unsafe { narrow_i32_to_u8_avx2(src, dst, n) };
-        } else {
-            // SAFETY: SSE2 is baseline on x86_64; caller guarantees buffer sizes.
-            unsafe { narrow_i32_to_u8_sse2(src, dst, n) };
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    {
-        // SAFETY: NEON is baseline on aarch64; caller guarantees buffer sizes.
-        unsafe { narrow_i32_to_u8_neon(src, dst, n) };
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", not(miri)),
-        all(target_arch = "aarch64", not(miri))
-    )))]
-    {
-        // SAFETY: caller guarantees buffer sizes.
-        unsafe { narrow_i32_to_u8_scalar(src, dst, n) };
-    }
+    #[cfg(not(all(target_arch = "x86_64", target_endian = "little", not(miri))))]
+    let _ = min_avx2;
+    cursor.write_map(src, f);
 }
 
 macro_rules! impl_narrow_i32 {
     (
         t: $t:ty,
-        unsigned_t: $ut:ty,
         bits: $bits:literal,
+        min_avx2: $min_avx2:literal,
         bytes_fn: $bytes_fn:ident,
         decode_fn: $decode_fn:ident,
         compacted_fn: $compacted_fn:ident,
-        dispatch: $dispatch:ident,
-        read_one: |$src:ident| $read_one:expr
+        map: $map:expr
     ) => {
         #[doc = concat!(
             "Narrows `out.len()` little-endian PLAIN `INT32` values from `input` into `out` by truncating each value to its low ",
@@ -440,17 +224,7 @@ macro_rules! impl_narrow_i32 {
         )]
         #[inline]
         pub fn $bytes_fn(input: &[u8], out: &mut [$t]) {
-            assert!(input.len() >= out.len() * 4);
-            #[cfg(target_endian = "little")]
-            // SAFETY: `input` has `4 * out.len()` readable bytes, `out` is
-            // writable, and `$t` and `$ut` have identical layout.
-            unsafe {
-                $dispatch(input.as_ptr(), out.as_mut_ptr().cast::<$ut>(), out.len());
-            }
-            #[cfg(not(target_endian = "little"))]
-            for (d, c) in out.iter_mut().zip(input.chunks_exact(4)) {
-                *d = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as $t;
-            }
+            narrow_i32_slice(input, out, $min_avx2, $map);
         }
 
         #[doc = concat!(
@@ -462,22 +236,11 @@ macro_rules! impl_narrow_i32 {
         )]
         pub fn $decode_fn(input: &[u8], n: usize, out: &mut Vec<$t>) -> Result<usize> {
             let bytes = bytes_of(input, n, 4)?;
-            reserve(out, n)?;
-            #[cfg(target_endian = "little")]
-            // SAFETY: `input` has `4 * n` bytes; `out` has spare capacity for `n` values.
-            unsafe {
-                $dispatch(
-                    input.as_ptr(),
-                    out.spare_capacity_mut().as_mut_ptr().cast::<$ut>(),
-                    n,
-                );
-                out.set_len(out.len() + n);
-            }
-            #[cfg(not(target_endian = "little"))]
-            {
-                return decode_map(input, n, out, |v: i32| v as $t);
-            }
-            Ok(bytes)
+            let src = input[..bytes].as_chunks::<4>().0;
+            try_extend_with::<_, _, ParquetError>(out, n, |cursor| {
+                narrow_i32_cursor(src, cursor, $min_avx2, $map);
+                Ok(bytes)
+            })
         }
 
         #[doc = concat!(
@@ -491,33 +254,17 @@ macro_rules! impl_narrow_i32 {
             mask: &BitChunks<'_>,
             out: &mut Vec<$t>,
         ) -> Result<usize> {
-            #[cfg(target_endian = "little")]
-            {
-                unsafe fn narrow(src: *const u8, dst: *mut $t, n: usize) {
-                    // SAFETY: `$t` and `$ut` have identical layout; caller
-                    // guarantees buffer sizes.
-                    unsafe { $dispatch(src, dst.cast::<$ut>(), n) };
-                }
-                unsafe fn read_one($src: *const u8) -> $t {
-                    // SAFETY: caller guarantees at least 4 readable bytes at `$src`.
-                    unsafe { $read_one }
-                }
-                decode_compacted_i32_narrow(input, mask, out, $decode_fn, narrow, read_one)
-            }
-            #[cfg(not(target_endian = "little"))]
-            decode_compacted_i32_narrow_be(input, mask, out, |v| v as $t)
+            decode_compacted_i32_narrow(input, mask, out, $decode_fn, $map)
         }
     };
 }
 
-#[cfg(target_endian = "little")]
-fn decode_compacted_i32_narrow<T: CompactPrimitive + Default>(
+fn decode_compacted_i32_narrow<T: CompactPrimitive + Default, F: Fn([u8; 4]) -> T + Copy>(
     input: &[u8],
     mask: &BitChunks<'_>,
     out: &mut Vec<T>,
     decode_all: fn(&[u8], usize, &mut Vec<T>) -> Result<usize>,
-    narrow_block: unsafe fn(*const u8, *mut T, usize),
-    read_one: unsafe fn(*const u8) -> T,
+    map: F,
 ) -> Result<usize> {
     let n = mask.chunk_len() * 64 + mask.remainder_len();
     let bytes = bytes_of(input, n, 4)?;
@@ -528,180 +275,100 @@ fn decode_compacted_i32_narrow<T: CompactPrimitive + Default>(
     if selected == n {
         return decode_all(input, n, out);
     }
-    reserve(out, selected + 8)?;
-    let spare = out.spare_capacity_mut();
-    let spare_cap = spare.len();
-    let base_dst = spare.as_mut_ptr().cast::<T>();
-    let src = input.as_ptr();
+    let (blocks, tail) = input[..bytes].as_chunks::<4>().0.as_chunks::<64>();
 
-    struct Runner<'a, T> {
+    struct Runner<'a, 'b, 'c, T, F> {
         mask: BitChunks<'a>,
-        src: *const u8,
-        dst: *mut T,
-        spare_cap: usize,
-        narrow_block: unsafe fn(*const u8, *mut T, usize),
-        read_one: unsafe fn(*const u8) -> T,
+        blocks: &'a [[u8; 4]],
+        writer: &'b mut CompactWriter<'c, T>,
+        map: F,
     }
-    impl<T: CompactPrimitive + Default> KernelRunner for Runner<'_, T> {
-        type Output = usize;
+    impl<T: CompactPrimitive + Default, F: Fn([u8; 4]) -> T + Copy> KernelRunner
+        for Runner<'_, '_, '_, T, F>
+    {
+        type Output = ();
 
         #[inline(always)]
-        fn run<C: CpuToken>(self, token: C) -> usize {
-            let mut dst = self.dst;
-            let mut written = 0usize;
+        fn run<C: CpuToken>(self, token: C) {
             let mut tmp = [T::default(); 64];
-
-            for (chunk_idx, mut w) in self.mask.iter().enumerate() {
+            let (chunks, _) = self.blocks.as_chunks::<64>();
+            for (block_src, mut w) in chunks.iter().zip(self.mask.iter()) {
                 if w == 0 {
                     continue;
                 }
-                // SAFETY: `chunk_idx < mask.chunk_len()`, so `chunk_idx * 64 + 64 <= n`.
-                let block_src = unsafe { self.src.add(chunk_idx * 64 * 4) };
                 if w == u64::MAX {
-                    // SAFETY: `block_src` has 256 bytes and `dst` has room for 64 elements.
-                    unsafe { (self.narrow_block)(block_src, dst, 64) };
-                    // SAFETY: `written + 64 <= selected <= spare_cap`.
-                    dst = unsafe { dst.add(64) };
-                    written += 64;
+                    self.writer.write_map(block_src, self.map);
                 } else if w.count_ones() <= 12 {
                     while w != 0 {
                         let b = w.trailing_zeros() as usize;
                         w &= w - 1;
-                        // SAFETY: `b < 64` and `written < selected`.
-                        unsafe {
-                            dst.write((self.read_one)(block_src.add(b * 4)));
-                            dst = dst.add(1);
-                        }
-                        written += 1;
+                        self.writer.push((self.map)(block_src[b]));
                     }
                 } else {
-                    // SAFETY: `block_src` has 256 bytes; `tmp` holds 64 elements.
-                    unsafe { (self.narrow_block)(block_src, tmp.as_mut_ptr(), 64) };
-                    // SAFETY: `dst` has `spare_cap - written >= w.count_ones()` capacity.
-                    let wrote = unsafe {
-                        T::compact_chunk_with(&tmp, w, dst, self.spare_cap - written, token)
-                    };
-                    // SAFETY: `written + wrote <= selected <= spare_cap`.
-                    dst = unsafe { dst.add(wrote) };
-                    written += wrote;
+                    narrow_i32_slice_loop(block_src, &mut tmp, self.map);
+                    self.writer.compact_word(&tmp, w, token);
                 }
             }
-            written
         }
     }
 
-    let mut written = crate::dispatch_tiers!(
-        Runner {
-            mask: *mask,
-            src,
-            dst: base_dst,
-            spare_cap,
-            narrow_block,
-            read_one,
-        };
-        when cfg!(not(miri)) => Avx2Popcnt,
-        Baseline
-    );
-    // SAFETY: `written <= selected <= spare_cap`.
-    let mut dst = unsafe { base_dst.add(written) };
-
-    let rem_len = mask.remainder_len();
-    if rem_len > 0 {
+    extend_compacted(out, selected + 8, |writer| {
+        crate::dispatch_tiers!(
+            Runner {
+                mask: *mask,
+                blocks: blocks.as_flattened(),
+                writer,
+                map,
+            };
+            when cfg!(not(miri)) => Avx2Popcnt,
+            Baseline
+        );
         let mut w = mask.remainder_bits();
-        // SAFETY: `mask.chunk_len() * 64 + rem_len == n`.
-        let tail_src = unsafe { src.add(mask.chunk_len() * 64 * 4) };
         while w != 0 {
             let b = w.trailing_zeros() as usize;
             w &= w - 1;
-            // SAFETY: `b < rem_len` and `written < selected`.
-            unsafe {
-                dst.write(read_one(tail_src.add(b * 4)));
-                dst = dst.add(1);
-            }
-            written += 1;
+            writer.push(map(tail[b]));
         }
-    }
-
-    debug_assert_eq!(written, selected);
-    // SAFETY: `written` elements were initialized after `out.len()`.
-    unsafe { out.set_len(out.len() + written) };
-    Ok(bytes)
-}
-
-#[cfg(not(target_endian = "little"))]
-fn decode_compacted_i32_narrow_be<T>(
-    input: &[u8],
-    mask: &BitChunks<'_>,
-    out: &mut Vec<T>,
-    f: impl Fn(i32) -> T,
-) -> Result<usize> {
-    let n = mask.chunk_len() * 64 + mask.remainder_len();
-    let bytes = bytes_of(input, n, 4)?;
-    let selected = count_set_bits(mask);
-    if selected == 0 {
-        return Ok(bytes);
-    }
-    reserve(out, selected)?;
-    let src = input.as_ptr();
-    for (chunk_idx, mut w) in mask.iter().enumerate() {
-        let base = chunk_idx * 64;
-        while w != 0 {
-            let b = w.trailing_zeros() as usize;
-            w &= w - 1;
-            // SAFETY: `base + b < n`.
-            out.push(f(unsafe { read::<i32>(src, base + b) }));
-        }
-    }
-    let base = mask.chunk_len() * 64;
-    let mut w = mask.remainder_bits();
-    while w != 0 {
-        let b = w.trailing_zeros() as usize;
-        w &= w - 1;
-        // SAFETY: `base + b < n`.
-        out.push(f(unsafe { read::<i32>(src, base + b) }));
-    }
+        debug_assert_eq!(writer.len(), selected);
+    })?;
     Ok(bytes)
 }
 
 impl_narrow_i32!(
     t: i16,
-    unsigned_t: u16,
     bits: "16",
+    min_avx2: 16,
     bytes_fn: narrow_i32_bytes_to_i16,
     decode_fn: decode_i32_to_i16,
     compacted_fn: decode_compacted_i32_to_i16,
-    dispatch: narrow_i32_to_u16_dispatch,
-    read_one: |src| i16::from_le_bytes(src.cast::<[u8; 2]>().read_unaligned())
+    map: |s| u32::from_le_bytes(s) as i16
 );
 impl_narrow_i32!(
     t: u16,
-    unsigned_t: u16,
     bits: "16",
+    min_avx2: 16,
     bytes_fn: narrow_i32_bytes_to_u16,
     decode_fn: decode_i32_to_u16,
     compacted_fn: decode_compacted_i32_to_u16,
-    dispatch: narrow_i32_to_u16_dispatch,
-    read_one: |src| u16::from_le_bytes(src.cast::<[u8; 2]>().read_unaligned())
+    map: |s| u32::from_le_bytes(s) as u16
 );
 impl_narrow_i32!(
     t: i8,
-    unsigned_t: u8,
     bits: "8",
+    min_avx2: 32,
     bytes_fn: narrow_i32_bytes_to_i8,
     decode_fn: decode_i32_to_i8,
     compacted_fn: decode_compacted_i32_to_i8,
-    dispatch: narrow_i32_to_u8_dispatch,
-    read_one: |src| *src as i8
+    map: |s| s[0] as i8
 );
 impl_narrow_i32!(
     t: u8,
-    unsigned_t: u8,
     bits: "8",
+    min_avx2: 32,
     bytes_fn: narrow_i32_bytes_to_u8,
     decode_fn: decode_i32_to_u8,
     compacted_fn: decode_compacted_i32_to_u8,
-    dispatch: narrow_i32_to_u8_dispatch,
-    read_one: |src| *src
+    map: |s| s[0]
 );
 
 /// Appends one value per slot of `validity` to `out`: `f(v)` of the next
@@ -717,60 +384,8 @@ pub fn decode_map_spaced<P: PlainValue, T: Copy + Default>(
 ) -> Result<usize> {
     let validity = &exact_mask(validity);
     let bytes = bytes_of(input, validity.valid_count(), size_of::<P::PlainBytes>())?;
-    let len = validity.len();
-    reserve(out, len)?;
-    let src = input.as_ptr();
-    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
-    // SAFETY: the reserve makes `dst` writable for `len` values, and `input`
-    // has `valid` values
-    unsafe { scatter(validity, dst, |k| f(read::<P>(src, k))) };
-    // SAFETY: `scatter` initialized `len` values after the length
-    unsafe { out.set_len(out.len() + len) };
-    Ok(bytes)
-}
-
-#[cfg(target_endian = "little")]
-#[inline(never)]
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "scatter_dense reads src with unaligned pointer loads"
-)]
-unsafe fn decode_spaced_u16(input: &[u8], validity: &BitSlice<'_>, dst: *mut u16) -> Result<usize> {
-    let validity = &exact_mask(validity);
-    let bytes = bytes_of(input, validity.valid_count(), 2)?;
-    // SAFETY: caller reserved `validity.len()` aligned `u16` slots at `dst`,
-    // and `input` holds `validity.valid_count()` 2-byte LE values.
-    unsafe { scatter_dense(validity, dst, input.as_ptr().cast::<u16>()) };
-    Ok(bytes)
-}
-
-#[cfg(target_endian = "little")]
-#[inline(never)]
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "scatter_dense reads src with unaligned pointer loads"
-)]
-unsafe fn decode_spaced_u32(input: &[u8], validity: &BitSlice<'_>, dst: *mut u32) -> Result<usize> {
-    let validity = &exact_mask(validity);
-    let bytes = bytes_of(input, validity.valid_count(), 4)?;
-    // SAFETY: caller reserved `validity.len()` aligned `u32` slots at `dst`,
-    // and `input` holds `validity.valid_count()` 4-byte LE values.
-    unsafe { scatter_dense(validity, dst, input.as_ptr().cast::<u32>()) };
-    Ok(bytes)
-}
-
-#[cfg(target_endian = "little")]
-#[inline(never)]
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "scatter_dense reads src with unaligned pointer loads"
-)]
-unsafe fn decode_spaced_u64(input: &[u8], validity: &BitSlice<'_>, dst: *mut u64) -> Result<usize> {
-    let validity = &exact_mask(validity);
-    let bytes = bytes_of(input, validity.valid_count(), 8)?;
-    // SAFETY: caller reserved `validity.len()` aligned `u64` slots at `dst`,
-    // and `input` holds `validity.valid_count()` 8-byte LE values.
-    unsafe { scatter_dense(validity, dst, input.as_ptr().cast::<u64>()) };
+    let values = P::plain_chunks(&input[..bytes]);
+    extend_scattered(validity, out, |k| f(P::from_plain_bytes(values[k])))?;
     Ok(bytes)
 }
 
@@ -787,22 +402,9 @@ pub fn decode_spaced<T: PlainValue + Default>(
             assert!(size_of::<T>() == size_of::<T::PlainBytes>());
             assert!(align_of::<T>() == size_of::<T>());
         }
-        let len = validity.len();
-        reserve(out, len)?;
-        let dst = out.spare_capacity_mut().as_mut_ptr();
-        // SAFETY: `PlainValue` is sealed to `{u16, i32, u32, f32, i64, u64, f64}`,
-        // all padding-free with zero `Default` and `align == size`, and `reserve`
-        // allocated `len` writable slots at `dst`.
-        let bytes = unsafe {
-            match size_of::<T>() {
-                2 => decode_spaced_u16(input, validity, dst.cast::<u16>())?,
-                4 => decode_spaced_u32(input, validity, dst.cast::<u32>())?,
-                8 => decode_spaced_u64(input, validity, dst.cast::<u64>())?,
-                _ => unreachable!("unsupported PlainValue width"),
-            }
-        };
-        // SAFETY: `decode_spaced_*` initialized `len` values after `out.len()`.
-        unsafe { out.set_len(out.len() + len) };
+        let validity = &exact_mask(validity);
+        let bytes = bytes_of(input, validity.valid_count(), size_of::<T>())?;
+        extend_scattered_pod(validity, &input[..bytes], out)?;
         Ok(bytes)
     }
 
@@ -837,19 +439,15 @@ pub fn decode_fixed_map<const W: usize, T>(
     input: &[u8],
     n: usize,
     out: &mut Vec<T>,
-    mut f: impl FnMut([u8; W]) -> T,
+    f: impl FnMut([u8; W]) -> T,
 ) -> Result<usize> {
     const { assert!(W > 0) };
     let bytes = bytes_of(input, n, W)?;
     let (values, _) = input[..bytes].as_chunks::<W>();
-    reserve(out, n)?;
-    for (d, &v) in out.spare_capacity_mut()[..n].iter_mut().zip(values) {
-        d.write(f(v));
-    }
-    // SAFETY: `values` has `n` values, so the loop initialized `n` values
-    // after the length
-    unsafe { out.set_len(out.len() + n) };
-    Ok(bytes)
+    try_extend_with::<_, _, ParquetError>(out, n, |cursor| {
+        cursor.write_map(values, f);
+        Ok(bytes)
+    })
 }
 
 mod private {
@@ -924,15 +522,12 @@ fn decode_wide<T: DecimalNative>(
     }
 
     let bytes = bytes_of(input, n, width)?;
-    reserve(out, n)?;
-    let dst = &mut out.spare_capacity_mut()[..n];
-    for (d, b) in dst.iter_mut().zip(input[..bytes].chunks_exact(width)) {
-        d.write(decimal_from_be(b).ok_or_else(|| decimal_error::<T>(width))?);
-    }
-    // SAFETY: `input[..bytes]` has `n` chunks of `width > 0` bytes, so the loop
-    // initialized `n` values after the length
-    unsafe { out.set_len(out.len() + n) };
-    Ok(bytes)
+    try_extend_with::<_, _, ParquetError>(out, n, |cursor| {
+        for b in input[..bytes].chunks_exact(width) {
+            cursor.push(decimal_from_be(b).ok_or_else(|| decimal_error::<T>(width))?);
+        }
+        Ok(bytes)
+    })
 }
 
 macro_rules! decimal_native {
@@ -965,35 +560,28 @@ macro_rules! decimal_native {
                     return decode_wide(input, n, width, out);
                 }
                 let bytes = bytes_of(input, n, width)?;
-                reserve(out, n)?;
-                let dst = &mut out.spare_capacity_mut()[..n];
-                if width == SIZE {
-                    for (d, raw) in dst.iter_mut().zip(input[..bytes].as_chunks::<SIZE>().0) {
-                        d.write(<$t>::from_be_bytes(*raw));
+                try_extend_with::<_, _, ParquetError>(out, n, |cursor| {
+                    if width == SIZE {
+                        cursor.write_map(input[..bytes].as_chunks::<SIZE>().0, <$t>::from_be_bytes);
+                    } else {
+                        let shift = (8 * (SIZE - width)) as u32;
+                        let safe = input
+                            .len()
+                            .checked_sub(SIZE)
+                            .map_or(0, |avail| (avail / width + 1).min(n));
+                        for i in 0..safe {
+                            let raw = *input[i * width..].first_chunk::<SIZE>().unwrap();
+                            cursor.push(<$t>::from_be_bytes(raw) >> shift);
+                        }
+                        for i in safe..n {
+                            let mut buf = [0u8; SIZE];
+                            let at = i * width;
+                            buf[..width].copy_from_slice(&input[at..at + width]);
+                            cursor.push(<$t>::from_be_bytes(buf) >> shift);
+                        }
                     }
-                } else {
-                    let shift = (8 * (SIZE - width)) as u32;
-                    let src = input.as_ptr();
-                    let safe = input
-                        .len()
-                        .checked_sub(SIZE)
-                        .map_or(0, |avail| (avail / width + 1).min(n));
-                    for (i, d) in dst[..safe].iter_mut().enumerate() {
-                        // SAFETY: `i < safe` guarantees `i * width + SIZE <= input.len()`.
-                        let raw =
-                            unsafe { src.add(i * width).cast::<[u8; SIZE]>().read_unaligned() };
-                        d.write(<$t>::from_be_bytes(raw) >> shift);
-                    }
-                    for (i, d) in dst.iter_mut().enumerate().skip(safe) {
-                        let mut buf = [0u8; SIZE];
-                        let at = i * width;
-                        buf[..width].copy_from_slice(&input[at..at + width]);
-                        d.write(<$t>::from_be_bytes(buf) >> shift);
-                    }
-                }
-                // SAFETY: all `n` slots after `out.len()` were written above.
-                unsafe { out.set_len(out.len() + n) };
-                Ok(bytes)
+                    Ok(bytes)
+                })
             }
         }
     };

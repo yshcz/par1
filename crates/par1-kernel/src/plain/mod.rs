@@ -8,7 +8,8 @@ pub mod decode_bytes;
 use par1_ir::bit::BitChunks;
 use par1_ir::{BitSlice, Pod};
 
-use crate::compact::compact;
+use crate::buffers::extend_with;
+use crate::compact::{compact_append_bytes_width, compact_append_mapped_bytes};
 
 mod sealed {
     pub trait Sealed: Sized {
@@ -80,6 +81,37 @@ macro_rules! plain_value {
 
 plain_value!(u16, i32, u32, i64, u64, f32, f64);
 
+#[inline(always)]
+fn encode_selected<T: PlainValue>(
+    values: &[T],
+    selection: BitSlice<'_>,
+    valid: usize,
+    out: &mut Vec<u8>,
+) {
+    if let Some(bytes) = T::le_slice(values)
+        && matches!(size_of::<T>(), 1 | 2 | 4 | 8 | 16)
+    {
+        assert_eq!(selection.len(), values.len(), "selection length mismatch");
+        let chunks = BitChunks::new(selection.bytes(), selection.offset(), selection.len());
+        compact_append_bytes_width(size_of::<T>(), bytes, &chunks, valid, out);
+    } else {
+        encode_mapped_selected(values, selection, valid, out, T::plain_bytes);
+    }
+}
+
+#[inline(always)]
+fn encode_mapped_selected<T: Copy, O: Pod>(
+    values: &[T],
+    selection: BitSlice<'_>,
+    valid: usize,
+    out: &mut Vec<u8>,
+    map: impl Fn(T) -> O,
+) {
+    assert_eq!(selection.len(), values.len(), "selection length mismatch");
+    let chunks = BitChunks::new(selection.bytes(), selection.offset(), selection.len());
+    compact_append_mapped_bytes(values, &chunks, valid, out, map);
+}
+
 /// Appends the PLAIN bytes of each valid value of `values` to `out`, in order.
 ///
 /// When `selection` is `Some`, it selects the values to encode; when `None`,
@@ -93,13 +125,41 @@ plain_value!(u16, i32, u32, i64, u64, f32, f64);
 pub fn encode<T: PlainValue>(values: &[T], selection: Option<BitSlice<'_>>, out: &mut Vec<u8>) {
     match selection {
         Some(selection) => {
-            const COPY: bool = cfg!(target_endian = "little");
-            encode_compacted::<T, T::PlainBytes, COPY>(values, selection, out, T::plain_bytes);
+            assert_eq!(selection.len(), values.len(), "selection length mismatch");
+            encode_selected(values, selection, selection.valid_count(), out);
         }
         None => match T::le_slice(values) {
             Some(bytes) => out.extend_from_slice(bytes),
             None => encode_mapped(values, None, out, T::plain_bytes),
         },
+    }
+}
+
+/// Like [`encode`], using a caller-provided `valid` count as the capacity hint
+/// without recounting `selection` up front and panicking if the actual number
+/// of set bits in `selection` differs from `valid`.
+///
+/// # Panics
+///
+/// Panics if the selection length differs from `values.len()`, the actual valid
+/// count differs from `valid`, or the output does not fit in a buffer.
+#[inline(always)]
+pub fn encode_with_valid<T: PlainValue>(
+    values: &[T],
+    selection: Option<BitSlice<'_>>,
+    valid: usize,
+    out: &mut Vec<u8>,
+) {
+    match selection {
+        Some(selection) => encode_selected(values, selection, valid, out),
+        None => {
+            assert_eq!(
+                valid,
+                values.len(),
+                "valid count does not match slice length"
+            );
+            encode(values, None, out);
+        }
     }
 }
 
@@ -121,54 +181,47 @@ pub fn encode_mapped<T: Copy, O: Pod>(
     map: impl Fn(T) -> O,
 ) {
     match selection {
-        Some(selection) => encode_compacted::<T, O, false>(values, selection, out, map),
+        Some(selection) => {
+            assert_eq!(selection.len(), values.len(), "selection length mismatch");
+            encode_mapped_selected(values, selection, selection.valid_count(), out, map);
+        }
         None => {
             let bytes = values
                 .len()
                 .checked_mul(size_of::<O>())
                 .expect("the mapped values fit a buffer");
-            out.reserve(bytes);
-            let dst = out.spare_capacity_mut().as_mut_ptr().cast::<O>();
-            for (i, &v) in values.iter().enumerate() {
-                // SAFETY: the reserve makes `dst` writable for `values.len()`
-                // values of `O`
-                unsafe { dst.add(i).write_unaligned(map(v)) };
-            }
-            // SAFETY: the loop initialized the `values.len()` values after the
-            // length, all of whose bytes are initialized as `O: Pod`.
-            unsafe { out.set_len(out.len() + bytes) };
+            extend_with(out, bytes, |dst| dst.write_map_pod(values, map));
         }
     }
 }
 
-/// Compacts the values `selection` selects into `out` as bytes of `O`. With
-/// `COPY`, the bytes of `f(v)` must be those of `v`.
+/// Like [`encode_mapped`], using a caller-provided `valid` count as the
+/// capacity hint without recounting `selection` up front and panicking if the
+/// actual number of set bits in `selection` differs from `valid`.
+///
+/// # Panics
+///
+/// Panics if the selection length differs from `values.len()`, the actual valid
+/// count differs from `valid`, or the output does not fit in a buffer.
 #[inline(always)]
-fn encode_compacted<T: Copy, O: Pod, const COPY: bool>(
+pub fn encode_mapped_with_valid<T: Copy, O: Pod>(
     values: &[T],
-    selection: BitSlice<'_>,
+    selection: Option<BitSlice<'_>>,
+    valid: usize,
     out: &mut Vec<u8>,
-    f: impl Fn(T) -> O,
+    map: impl Fn(T) -> O,
 ) {
-    assert_eq!(selection.len(), values.len(), "selection length mismatch");
-    let chunks = BitChunks::new(selection.bytes(), selection.offset(), selection.len());
-    let valid = selection.valid_count();
-    let bytes = valid
-        .checked_mul(size_of::<O>())
-        .expect("the selected values fit a buffer");
-    out.reserve(bytes);
-    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<O>();
-    // SAFETY: `chunks` covers `values`, and the reserve makes `dst`
-    // writable for `valid` unaligned values of `O`; whatever
-    // bytes `COPY` moves are a value of `O: Pod`. `compact` panics if
-    // `valid` is smaller than the number of set bits, before any write out
-    // of bounds, and the assert below checks the other direction before
-    // `set_len`.
-    let written = unsafe { compact::<T, O, COPY>(&chunks, valid, values, dst, f) };
-    assert_eq!(written, valid, "valid count larger than set bits");
-    // SAFETY: `compact` initialized the `valid` values after the length, all
-    // of whose bytes are initialized as `O: Pod`.
-    unsafe { out.set_len(out.len() + bytes) };
+    match selection {
+        Some(selection) => encode_mapped_selected(values, selection, valid, out, map),
+        None => {
+            assert_eq!(
+                valid,
+                values.len(),
+                "valid count does not match slice length"
+            );
+            encode_mapped(values, None, out, map);
+        }
+    }
 }
 
 #[cfg(test)]

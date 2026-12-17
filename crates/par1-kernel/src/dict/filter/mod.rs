@@ -13,14 +13,14 @@
 //!   and matches [`DictKeyPred`] (single key, 64-entry bitset, or general
 //!   bitmap) in one pass directly into output bitmap words.
 
-use std::mem::MaybeUninit;
-
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, BitWordWriter, WordMask, low_bits, read_bits64_at, read_u64_le};
 use par1_ir::bitmap::BitBuilder;
 
-use crate::bitpack::{BitPackedSlice, Whole32, packed_len, unpack_groups_u32, with_bit_width};
+use crate::bitpack::{BitPackedSlice, Whole32, packed_len, with_bit_width};
 use crate::rle::{HybridDecoder, NarrowRun};
+
+mod simd;
 
 /// Evaluates whether each dictionary key in `keys` (`keys.len() <= 64`, every
 /// key `< 64`) has its bit set in `mask`, returning a packed little-endian
@@ -41,18 +41,12 @@ pub fn match_keys_bitset64(keys: &[u32], mask: u64) -> u64 {
         keys.len()
     );
     debug_assert!(keys.iter().all(|&k| k < 64));
-    #[cfg(target_arch = "x86_64")]
-    {
-        if keys.len() >= 32 && crate::dispatch::has_avx2() {
-            // SAFETY: AVX2 availability was checked immediately above.
-            return unsafe { match_keys_bitset64_avx2(keys, mask) };
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-    {
-        if keys.len() >= 16 {
-            return match_keys_bitset64_neon(keys, mask);
-        }
+    if let Some((bits, done)) = simd::match_keys_bitset64_prefix(keys, mask) {
+        return if done < keys.len() {
+            bits | (match_keys_bitset64_scalar(&keys[done..], mask) << done)
+        } else {
+            bits
+        };
     }
     match_keys_bitset64_scalar(keys, mask)
 }
@@ -80,29 +74,19 @@ pub fn match_keys_bitset64_words(keys: &[u32], mask: u64, out: &mut [u64]) {
         return;
     }
 
-    #[cfg(target_arch = "x86_64")]
-    {
-        if keys.len() >= 32 && crate::dispatch::has_avx2() {
-            // SAFETY: AVX2 availability was checked once above; `out.len() >= need`.
-            unsafe {
-                match_keys_bitset64_words_avx2(keys, mask, &mut out[..need]);
-            }
-            return;
-        }
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-    {
-        for (dst, chunk) in out[..need].iter_mut().zip(keys.chunks(64)) {
-            *dst = if chunk.len() >= 16 {
-                match_keys_bitset64_neon(chunk, mask)
+    if let Some(done) = simd::match_keys_bitset64_words_prefix(keys, mask, &mut out[..need]) {
+        if done < keys.len() {
+            let word_idx = done / 64;
+            let bit_off = done % 64;
+            let tail_bits = match_keys_bitset64_scalar(&keys[done..], mask);
+            if bit_off == 0 {
+                out[word_idx] = tail_bits;
             } else {
-                match_keys_bitset64_scalar(chunk, mask)
-            };
+                out[word_idx] |= tail_bits << bit_off;
+            }
         }
+        return;
     }
-
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     for (dst, chunk) in out[..need].iter_mut().zip(keys.chunks(64)) {
         *dst = match_keys_bitset64_scalar(chunk, mask);
     }
@@ -120,154 +104,6 @@ fn match_keys_bitset64_scalar(keys: &[u32], mask: u64) -> u64 {
     }
     out
 }
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn match_keys_bitset64_words_avx2(keys: &[u32], mask: u64, out: &mut [u64]) {
-    use std::arch::x86_64::{
-        _mm256_set1_epi8, _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setr_epi32,
-    };
-
-    debug_assert!(keys.iter().all(|&k| k < 64));
-    let mask_lut = _mm256_set1_epi64x(mask as i64);
-    let bit_lut = _mm256_setr_epi8(
-        1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0, //
-        1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0,
-    );
-    let low3 = _mm256_set1_epi8(0x07);
-    let fix_order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-
-    let (full, tail) = keys.as_chunks::<64>();
-    for (dst, block) in out.iter_mut().zip(full) {
-        // SAFETY: AVX2 is active and `block` has 64 keys (`2 * 32`).
-        let lo = unsafe { match32_avx2(block.as_ptr(), mask_lut, bit_lut, low3, fix_order) as u64 };
-        // SAFETY: `block[32..64]` has 32 keys.
-        let hi = unsafe {
-            match32_avx2(block.as_ptr().add(32), mask_lut, bit_lut, low3, fix_order) as u64
-        };
-        *dst = lo | (hi << 32);
-    }
-    if !tail.is_empty() {
-        let last = &mut out[full.len()];
-        if tail.len() >= 32 {
-            // SAFETY: `tail` has at least 32 keys.
-            let lo =
-                unsafe { match32_avx2(tail.as_ptr(), mask_lut, bit_lut, low3, fix_order) as u64 };
-            let hi = match_keys_bitset64_scalar(&tail[32..], mask);
-            *last = lo | (hi << 32);
-        } else {
-            *last = match_keys_bitset64_scalar(tail, mask);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn match_keys_bitset64_avx2(keys: &[u32], mask: u64) -> u64 {
-    let mut out = [0u64; 1];
-    // SAFETY: AVX2 is active and `keys.len() <= 64`, so 1 output word suffices.
-    unsafe { match_keys_bitset64_words_avx2(keys, mask, &mut out) };
-    out[0]
-}
-
-/// Evaluates 32 `u32` keys (`< 64`) starting at `ptr` against the preloaded
-/// 64-bit mask LUT, returning a 32-bit match mask.
-///
-/// # Safety
-///
-/// AVX2 must be enabled and `ptr` must be readable for 32 `u32` elements.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn match32_avx2(
-    ptr: *const u32,
-    mask_lut: std::arch::x86_64::__m256i,
-    bit_lut: std::arch::x86_64::__m256i,
-    low3: std::arch::x86_64::__m256i,
-    fix_order: std::arch::x86_64::__m256i,
-) -> u32 {
-    use std::arch::x86_64::{
-        _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
-        _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permutevar8x32_epi32, _mm256_shuffle_epi8,
-        _mm256_srli_epi16,
-    };
-
-    // SAFETY: `ptr` is readable for 32 `u32` values (128 bytes) per caller contract.
-    let (k0, k1, k2, k3) = unsafe {
-        (
-            _mm256_loadu_si256(ptr.cast()),
-            _mm256_loadu_si256(ptr.add(8).cast()),
-            _mm256_loadu_si256(ptr.add(16).cast()),
-            _mm256_loadu_si256(ptr.add(24).cast()),
-        )
-    };
-    // Narrow 32 × u32 -> 32 × u8 in-lane, yielding 8 × 32-bit words ordered
-    // `[0..4, 8..12, 16..20, 24..28, 4..8, 12..16, 20..24, 28..32]`.
-    let p01 = _mm256_packus_epi32(k0, k1);
-    let p23 = _mm256_packus_epi32(k2, k3);
-    let bytes_permuted = _mm256_packus_epi16(p01, p23);
-
-    // Each byte is `< 64`, so `(b >> 3) & 7` selects the mask byte and `b & 7`
-    // selects the bit within that byte.
-    let byte_idx = _mm256_and_si256(_mm256_srli_epi16(bytes_permuted, 3), low3);
-    let bit_idx = _mm256_and_si256(bytes_permuted, low3);
-    let mask_byte = _mm256_shuffle_epi8(mask_lut, byte_idx);
-    let bit_mask = _mm256_shuffle_epi8(bit_lut, bit_idx);
-    let eq = _mm256_cmpeq_epi8(_mm256_and_si256(mask_byte, bit_mask), bit_mask);
-    let ordered = _mm256_permutevar8x32_epi32(eq, fix_order);
-    _mm256_movemask_epi8(ordered) as u32
-}
-
-/// Evaluates up to 64 keys (`< 64`) using aarch64 NEON `vqtbl4q_u8`.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-#[inline]
-fn match_keys_bitset64_neon(keys: &[u32], mask: u64) -> u64 {
-    use std::arch::aarch64::{
-        uint8x16x4_t, vaddv_u8, vandq_u8, vget_high_u8, vget_low_u8, vld1q_u8, vqtbl4q_u8,
-    };
-
-    const POS_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-
-    debug_assert!(keys.len() <= 64);
-    debug_assert!(keys.iter().all(|&k| k < 64));
-
-    let mut lut = [0u8; 64];
-    for (i, slot) in lut.iter_mut().enumerate() {
-        *slot = if (mask >> i) & 1 != 0 { 0xFF } else { 0 };
-    }
-
-    // SAFETY: NEON is baseline on aarch64, `lut` has 64 bytes, `POS_WEIGHTS`
-    // has 16 bytes, and each 16-key chunk has 16 readable `u32` elements.
-    unsafe {
-        let tbl = uint8x16x4_t(
-            vld1q_u8(lut.as_ptr()),
-            vld1q_u8(lut.as_ptr().add(16)),
-            vld1q_u8(lut.as_ptr().add(32)),
-            vld1q_u8(lut.as_ptr().add(48)),
-        );
-        let pos_weights = vld1q_u8(POS_WEIGHTS.as_ptr());
-
-        let (chunks, tail) = keys.as_chunks::<16>();
-        let mut out = 0u64;
-        for (c, chunk) in chunks.iter().enumerate() {
-            let b = super::gather::pack_16_u32_to_u8(chunk.as_ptr());
-            let hit = vqtbl4q_u8(tbl, b);
-            let weighted = vandq_u8(hit, pos_weights);
-            let lo = u64::from(vaddv_u8(vget_low_u8(weighted)));
-            let hi = u64::from(vaddv_u8(vget_high_u8(weighted)));
-            out |= (lo | (hi << 8)) << (16 * c);
-        }
-        if !tail.is_empty() {
-            let tail_bits = match_keys_bitset64_scalar(tail, mask);
-            out |= tail_bits << (16 * chunks.len());
-        }
-        out
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Register-fused bitpack-unpack -> bounds-check -> predicate evaluation
-// ---------------------------------------------------------------------------
 
 /// Dictionary-key predicate evaluated directly over a bit-packed key stream.
 #[derive(Debug, Clone, Copy)]
@@ -670,25 +506,6 @@ fn match_range_dyn(
     Ok(bits)
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-#[inline(always)]
-fn pack_2x16_u8_to_u32_neon(
-    m0: std::arch::aarch64::uint8x16_t,
-    m1: std::arch::aarch64::uint8x16_t,
-    weights: std::arch::aarch64::uint8x16_t,
-) -> u32 {
-    use std::arch::aarch64::{vandq_u8, vgetq_lane_u32, vpaddq_u8, vreinterpretq_u32_u8};
-    // SAFETY: baseline NEON on aarch64.
-    unsafe {
-        let p0 = vandq_u8(m0, weights);
-        let p1 = vandq_u8(m1, weights);
-        let s01 = vpaddq_u8(p0, p1);
-        let s2 = vpaddq_u8(s01, s01);
-        let s3 = vpaddq_u8(s2, s2);
-        vgetq_lane_u32::<0>(vreinterpretq_u32_u8(s3))
-    }
-}
-
 /// Evaluates `keys` (length a multiple of 32) against `pred`, updating
 /// `max_key` when `need_bounds` is true and emitting 32 match bits per block
 /// into `writer`. Hoists predicate setup / SIMD LUTs outside the block loop.
@@ -726,39 +543,7 @@ fn match_unpacked_blocks32(
         DictKeyPred::Single(needle) => {
             #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
             {
-                use std::arch::aarch64::{
-                    vceqq_u32, vdupq_n_u32, vld1q_u8, vld1q_u32, vreinterpretq_u8_u16,
-                    vreinterpretq_u16_u32, vuzp1q_u8, vuzp1q_u16,
-                };
-                const WEIGHTS: [u8; 16] =
-                    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-                // SAFETY: baseline NEON on aarch64; `WEIGHTS` has 16 bytes and each
-                // `block` has 32 readable `u32` elements.
-                unsafe {
-                    let c = vdupq_n_u32(needle);
-                    let w = vld1q_u8(WEIGHTS.as_ptr());
-                    for block in blocks {
-                        let p = block.as_ptr();
-                        let a0 = vceqq_u32(vld1q_u32(p), c);
-                        let a1 = vceqq_u32(vld1q_u32(p.add(4)), c);
-                        let a2 = vceqq_u32(vld1q_u32(p.add(8)), c);
-                        let a3 = vceqq_u32(vld1q_u32(p.add(12)), c);
-                        let n01 = vuzp1q_u16(vreinterpretq_u16_u32(a0), vreinterpretq_u16_u32(a1));
-                        let n23 = vuzp1q_u16(vreinterpretq_u16_u32(a2), vreinterpretq_u16_u32(a3));
-                        let lo = vuzp1q_u8(vreinterpretq_u8_u16(n01), vreinterpretq_u8_u16(n23));
-
-                        let b0 = vceqq_u32(vld1q_u32(p.add(16)), c);
-                        let b1 = vceqq_u32(vld1q_u32(p.add(20)), c);
-                        let b2 = vceqq_u32(vld1q_u32(p.add(24)), c);
-                        let b3 = vceqq_u32(vld1q_u32(p.add(28)), c);
-                        let n45 = vuzp1q_u16(vreinterpretq_u16_u32(b0), vreinterpretq_u16_u32(b1));
-                        let n67 = vuzp1q_u16(vreinterpretq_u16_u32(b2), vreinterpretq_u16_u32(b3));
-                        let hi = vuzp1q_u8(vreinterpretq_u8_u16(n45), vreinterpretq_u8_u16(n67));
-
-                        let bits32 = pack_2x16_u8_to_u32_neon(lo, hi, w);
-                        writer.push_bits(u64::from(bits32), 32);
-                    }
-                }
+                simd::match_blocks32_single_neon(blocks, needle, writer);
                 return Ok(());
             }
             #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
@@ -773,30 +558,7 @@ fn match_unpacked_blocks32(
         DictKeyPred::Small16(mask16) => {
             #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
             {
-                use std::arch::aarch64::{vld1q_u8, vqtbl1q_u8};
-                const WEIGHTS: [u8; 16] =
-                    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-                let mut lut = [0u8; 16];
-                for (i, slot) in lut.iter_mut().enumerate() {
-                    *slot = if (mask16 >> i) & 1 != 0 { 0xFF } else { 0 };
-                }
-                // SAFETY: baseline NEON on aarch64; `lut`/`WEIGHTS` have 16 bytes
-                // and each `block` has 32 readable `u32` elements.
-                unsafe {
-                    let tbl = vld1q_u8(lut.as_ptr());
-                    let w = vld1q_u8(WEIGHTS.as_ptr());
-                    for block in blocks {
-                        let p = block.as_ptr();
-                        let lo_b = super::gather::pack_16_u32_to_u8(p);
-                        let hi_b = super::gather::pack_16_u32_to_u8(p.add(16));
-                        let bits32 = pack_2x16_u8_to_u32_neon(
-                            vqtbl1q_u8(tbl, lo_b),
-                            vqtbl1q_u8(tbl, hi_b),
-                            w,
-                        );
-                        writer.push_bits(u64::from(bits32), 32);
-                    }
-                }
+                simd::match_blocks32_small16_neon(blocks, mask16, writer);
                 return Ok(());
             }
             #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
@@ -811,35 +573,7 @@ fn match_unpacked_blocks32(
         DictKeyPred::Small64(mask64) => {
             #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
             {
-                use std::arch::aarch64::{uint8x16x4_t, vld1q_u8, vqtbl4q_u8};
-                const WEIGHTS: [u8; 16] =
-                    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-                let mut lut = [0u8; 64];
-                for (i, slot) in lut.iter_mut().enumerate() {
-                    *slot = if (mask64 >> i) & 1 != 0 { 0xFF } else { 0 };
-                }
-                // SAFETY: baseline NEON on aarch64; `lut` has 64 bytes, `WEIGHTS`
-                // has 16 bytes, and each `block` has 32 readable `u32` elements.
-                unsafe {
-                    let tbl = uint8x16x4_t(
-                        vld1q_u8(lut.as_ptr()),
-                        vld1q_u8(lut.as_ptr().add(16)),
-                        vld1q_u8(lut.as_ptr().add(32)),
-                        vld1q_u8(lut.as_ptr().add(48)),
-                    );
-                    let w = vld1q_u8(WEIGHTS.as_ptr());
-                    for block in blocks {
-                        let p = block.as_ptr();
-                        let lo_b = super::gather::pack_16_u32_to_u8(p);
-                        let hi_b = super::gather::pack_16_u32_to_u8(p.add(16));
-                        let bits32 = pack_2x16_u8_to_u32_neon(
-                            vqtbl4q_u8(tbl, lo_b),
-                            vqtbl4q_u8(tbl, hi_b),
-                            w,
-                        );
-                        writer.push_bits(u64::from(bits32), 32);
-                    }
-                }
+                simd::match_blocks32_small64_neon(blocks, mask64, writer);
                 return Ok(());
             }
             #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
@@ -865,182 +599,9 @@ fn match_unpacked_blocks32(
     Ok(())
 }
 
-/// Register-fused AVX2 unpack + bounds-check + predicate evaluation over
-/// `groups32` groups of 32 `width`-bit values starting at `src`.
-///
-/// # Safety
-///
-/// AVX2 is available, `1 <= width <= crate::bitpack::avx2::MAX_WIDTH`, and
-/// `src` has `groups32 * 4 * width` bytes plus the 16-byte AVX2 tail slack
-/// checked by `safe_groups32_dyn`.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline(never)]
-#[target_feature(enable = "avx2")]
-unsafe fn match_groups32_fused_avx2(
-    width: usize,
-    src: *const u8,
-    groups32: usize,
-    dict_len: usize,
-    need_bounds: bool,
-    pred: DictKeyPred<'_>,
-    writer: &mut BitWordWriter<&mut [u64]>,
-) -> Result<u32> {
-    use std::arch::x86_64::{
-        _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi256_ps,
-        _mm256_cmpeq_epi8, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_max_epu32,
-        _mm256_movemask_epi8, _mm256_movemask_ps, _mm256_packus_epi16, _mm256_packus_epi32,
-        _mm256_permutevar8x32_epi32, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi32,
-        _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setzero_si256,
-        _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_srlv_epi32, _mm256_storeu_si256,
-    };
-
-    let half_off = (4 * width) / 8;
-    let stride = 4 * width;
-    // SAFETY: AVX2 is active; `consts_dyn(width)` returns 32-byte aligned tables;
-    // `src` is guaranteed readable for every 16-byte load in `0..groups32 * 4`.
-    unsafe {
-        let (shuf_arr, shift_arr) = crate::bitpack::avx2::consts_dyn(width);
-        let shuffle = _mm256_loadu_si256(shuf_arr.as_ptr().cast());
-        let shifts = _mm256_loadu_si256(shift_arr.as_ptr().cast());
-        let wmask = _mm256_set1_epi32(low_bits(width as u32) as i32);
-        let mut max_v = _mm256_setzero_si256();
-
-        macro_rules! unpack32_regs {
-            ($base:expr) => {{
-                let p0 = $base;
-                let k0 = {
-                    let lo = _mm_loadu_si128(p0.cast());
-                    let hi = _mm_loadu_si128(p0.add(half_off).cast());
-                    let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
-                    _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
-                };
-                let p1 = p0.add(width);
-                let k1 = {
-                    let lo = _mm_loadu_si128(p1.cast());
-                    let hi = _mm_loadu_si128(p1.add(half_off).cast());
-                    let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
-                    _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
-                };
-                let p2 = p1.add(width);
-                let k2 = {
-                    let lo = _mm_loadu_si128(p2.cast());
-                    let hi = _mm_loadu_si128(p2.add(half_off).cast());
-                    let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
-                    _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
-                };
-                let p3 = p2.add(width);
-                let k3 = {
-                    let lo = _mm_loadu_si128(p3.cast());
-                    let hi = _mm_loadu_si128(p3.add(half_off).cast());
-                    let v = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuffle);
-                    _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask)
-                };
-                if need_bounds {
-                    let m01 = _mm256_max_epu32(k0, k1);
-                    let m23 = _mm256_max_epu32(k2, k3);
-                    max_v = _mm256_max_epu32(max_v, _mm256_max_epu32(m01, m23));
-                }
-                (k0, k1, k2, k3)
-            }};
-        }
-
-        match pred {
-            DictKeyPred::None => {
-                for g in 0..groups32 {
-                    let _ = unpack32_regs!(src.add(g * stride));
-                    writer.push_bits(0, 32);
-                }
-            }
-            DictKeyPred::Single(needle) => {
-                let c = _mm256_set1_epi32(needle as i32);
-                for g in 0..groups32 {
-                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * stride));
-                    let m0 =
-                        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(k0, c))) as u32;
-                    let m1 =
-                        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(k1, c))) as u32;
-                    let m2 =
-                        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(k2, c))) as u32;
-                    let m3 =
-                        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(k3, c))) as u32;
-                    let bits32 = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
-                    writer.push_bits(u64::from(bits32), 32);
-                }
-            }
-            DictKeyPred::Small16(mask16) => {
-                let mut lut_arr = [0u8; 16];
-                for (i, slot) in lut_arr.iter_mut().enumerate() {
-                    *slot = if (mask16 >> i) & 1 != 0 { 0xFF } else { 0 };
-                }
-                let lut16 = _mm256_broadcastsi128_si256(_mm_loadu_si128(lut_arr.as_ptr().cast()));
-                let fix_order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-                for g in 0..groups32 {
-                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * stride));
-                    let p01 = _mm256_packus_epi32(k0, k1);
-                    let p23 = _mm256_packus_epi32(k2, k3);
-                    let bytes = _mm256_packus_epi16(p01, p23);
-                    let hit = _mm256_shuffle_epi8(lut16, bytes);
-                    let ordered = _mm256_permutevar8x32_epi32(hit, fix_order);
-                    let bits32 = _mm256_movemask_epi8(ordered) as u32;
-                    writer.push_bits(u64::from(bits32), 32);
-                }
-            }
-            DictKeyPred::Small64(mask64) => {
-                let mask_lut = _mm256_set1_epi64x(mask64 as i64);
-                let bit_lut = _mm256_setr_epi8(
-                    1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0, //
-                    1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0,
-                );
-                let low3 = _mm256_set1_epi8(0x07);
-                let fix_order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-                for g in 0..groups32 {
-                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * stride));
-                    let p01 = _mm256_packus_epi32(k0, k1);
-                    let p23 = _mm256_packus_epi32(k2, k3);
-                    let bytes = _mm256_packus_epi16(p01, p23);
-                    let byte_idx = _mm256_and_si256(_mm256_srli_epi16(bytes, 3), low3);
-                    let bit_idx = _mm256_and_si256(bytes, low3);
-                    let mask_byte = _mm256_shuffle_epi8(mask_lut, byte_idx);
-                    let bit_mask = _mm256_shuffle_epi8(bit_lut, bit_idx);
-                    let eq = _mm256_cmpeq_epi8(_mm256_and_si256(mask_byte, bit_mask), bit_mask);
-                    let ordered = _mm256_permutevar8x32_epi32(eq, fix_order);
-                    let bits32 = _mm256_movemask_epi8(ordered) as u32;
-                    writer.push_bits(u64::from(bits32), 32);
-                }
-            }
-            DictKeyPred::Wide(words) => {
-                let mut buf = [0u32; 32];
-                for g in 0..groups32 {
-                    let (k0, k1, k2, k3) = unpack32_regs!(src.add(g * stride));
-                    _mm256_storeu_si256(buf.as_mut_ptr().cast(), k0);
-                    _mm256_storeu_si256(buf.as_mut_ptr().add(8).cast(), k1);
-                    _mm256_storeu_si256(buf.as_mut_ptr().add(16).cast(), k2);
-                    _mm256_storeu_si256(buf.as_mut_ptr().add(24).cast(), k3);
-                    let mut bits32 = 0u32;
-                    for (i, &k) in buf.iter().enumerate() {
-                        if k as usize >= dict_len {
-                            return Err(key_oob(k, dict_len));
-                        }
-                        let ki = k as usize;
-                        bits32 |= (((words[ki / 64] >> (ki % 64)) & 1) as u32) << i;
-                    }
-                    writer.push_bits(u64::from(bits32), 32);
-                }
-            }
-        }
-
-        if !need_bounds {
-            return Ok(0);
-        }
-        let mut lanes = [0u32; 8];
-        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), max_v);
-        Ok(lanes.into_iter().fold(0u32, u32::max))
-    }
-}
-
 /// Evaluates `len` bit-packed dictionary keys of `bit_width` (`1..=32`) bits
-/// using runtime-width fused AVX2 on `x86_64` and L1-batched
-/// [`unpack_groups_u32`] + NEON/portable matching elsewhere.
+/// using runtime-width fused AVX2 on `x86_64` and L1-batched unpacking plus
+/// NEON/portable matching elsewhere.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -1106,80 +667,67 @@ fn match_bitpacked(
     let mut writer = BitWordWriter::new(out);
     let mut max_key = 0u32;
 
-    if split.head > 0 {
+    if split.head() > 0 {
         let bits = match_range_dyn(
             w,
             stream,
             offset,
-            split.head,
+            split.head(),
             dict_len,
             need_bounds,
             pred,
             &mut max_key,
         )?;
-        writer.push_bits(bits, split.head as u32);
+        writer.push_bits(bits, split.head() as u32);
     }
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     let groups_done = {
-        let first_byte = (offset + split.head) / 8 * w;
-        if w <= crate::bitpack::avx2::MAX_WIDTH && split.groups > 0 {
-            let avx_groups = crate::bitpack::avx2::safe_groups32_dyn(
-                w,
-                slice.stream(),
-                first_byte,
-                split.groups,
-            );
-            if avx_groups > 0 {
-                // SAFETY: `safe_groups32_dyn` verified AVX2 support and readable
-                // slack bytes in `slice.stream()[first_byte..]`.
-                let amax = unsafe {
-                    match_groups32_fused_avx2(
-                        w,
-                        slice.stream().as_ptr().add(first_byte),
-                        avx_groups,
-                        dict_len,
-                        need_bounds,
-                        pred,
-                        &mut writer,
-                    )?
-                };
-                max_key = max_key.max(amax);
-                avx_groups
-            } else {
-                0
-            }
-        } else {
-            0
-        }
+        let first_byte = (offset + split.head()) / 8 * w;
+        let fused_pred = match pred {
+            DictKeyPred::None => simd::FusedPred::None,
+            DictKeyPred::Single(needle) => simd::FusedPred::Single(needle),
+            DictKeyPred::Small16(mask16) => simd::FusedPred::Small16(mask16),
+            DictKeyPred::Small64(mask64) => simd::FusedPred::Small64(mask64),
+            DictKeyPred::Wide(words) => simd::FusedPred::Wide(words),
+        };
+        let (done, amax) = simd::try_match_groups32_fused(
+            w,
+            slice,
+            first_byte,
+            split.groups(),
+            dict_len,
+            need_bounds,
+            fused_pred,
+            &mut writer,
+        )
+        .map_err(|k| key_oob(k, dict_len))?;
+        max_key = max_key.max(amax);
+        done
     };
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     let groups_done = 0usize;
 
-    if groups_done < split.groups {
-        const BATCH_GROUPS: usize = 8;
+    if groups_done < split.groups() {
         let stride = 4 * w;
-        let mut buf = [[const { MaybeUninit::<u32>::uninit() }; 32]; BATCH_GROUPS];
-        let mut src_at = groups_done * stride;
-        let mut rem = split.groups - groups_done;
-        while rem > 0 {
-            let batch = rem.min(BATCH_GROUPS);
-            let bytes = batch * stride;
-            unpack_groups_u32(
-                bit_width,
-                &split.src[src_at..src_at + bytes],
-                &mut buf[..batch],
-            );
-            // SAFETY: `unpack_groups_u32` initialized all `batch * 32` slots.
-            let keys =
-                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u32>(), batch * 32) };
-            match_unpacked_blocks32(keys, dict_len, need_bounds, pred, &mut max_key, &mut writer)?;
-            src_at += bytes;
-            rem -= batch;
-        }
+        simd::for_each_unpacked_batch32(
+            bit_width,
+            &split.src()[groups_done * stride..],
+            split.groups() - groups_done,
+            |keys| {
+                match_unpacked_blocks32(
+                    keys,
+                    dict_len,
+                    need_bounds,
+                    pred,
+                    &mut max_key,
+                    &mut writer,
+                )
+            },
+        )?;
     }
 
-    let tail_start = split.tail_offset;
+    let tail_start = split.tail_offset();
     let mut tail_rem = offset + len - tail_start;
     let mut cur = tail_start;
     while tail_rem > 0 {
@@ -1994,15 +1542,29 @@ mod tests {
                     #[cfg(target_arch = "x86_64")]
                     if crate::dispatch::has_avx2() {
                         let mut avx_words = vec![0x1111_2222u64; len.div_ceil(64)];
-                        // SAFETY: runtime detection confirmed AVX2 above.
-                        unsafe { match_keys_bitset64_words_avx2(keys, mask, &mut avx_words) };
+                        let done =
+                            simd::match_keys_bitset64_words_avx2_test(keys, mask, &mut avx_words);
+                        if done < keys.len() {
+                            let tail = match_keys_bitset64_scalar(&keys[done..], mask);
+                            if done.is_multiple_of(64) {
+                                avx_words[done / 64] = tail;
+                            } else {
+                                avx_words[done / 64] |= tail << (done % 64);
+                            }
+                        }
                         assert_eq!(
                             avx_words, words,
                             "AVX2 words start={start} len={len} mask={mask:#x}"
                         );
                         if len <= 64 {
-                            // SAFETY: runtime detection confirmed AVX2 above.
-                            let avx = unsafe { match_keys_bitset64_avx2(keys, mask) };
+                            let mut one = [0u64; 1];
+                            let done =
+                                simd::match_keys_bitset64_words_avx2_test(keys, mask, &mut one);
+                            let avx = if done < keys.len() {
+                                one[0] | (match_keys_bitset64_scalar(&keys[done..], mask) << done)
+                            } else {
+                                one[0]
+                            };
                             assert_eq!(
                                 avx,
                                 match_keys_bitset64_scalar(keys, mask),
@@ -2013,8 +1575,19 @@ mod tests {
 
                     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
                     if len <= 64 {
+                        let got = if let Some((bits, done)) =
+                            simd::match_keys_bitset64_prefix(keys, mask)
+                        {
+                            if done < keys.len() {
+                                bits | (match_keys_bitset64_scalar(&keys[done..], mask) << done)
+                            } else {
+                                bits
+                            }
+                        } else {
+                            match_keys_bitset64_scalar(keys, mask)
+                        };
                         assert_eq!(
-                            match_keys_bitset64_neon(keys, mask),
+                            got,
                             match_keys_bitset64_scalar(keys, mask),
                             "NEON single start={start} len={len}"
                         );

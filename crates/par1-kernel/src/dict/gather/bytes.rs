@@ -4,8 +4,8 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
 use par1_ir::buffer::IrBuf;
 
-use crate::bitpack::Lane;
-use crate::buffers::{ByteOut, as_uninit, offset_room, reserve};
+use crate::bitpack::{unpack_stream, unpack_stream_max};
+use crate::buffers::{ByteOut, offset_room, reserve};
 use crate::rle::{HybridDecoder, Run};
 
 use super::{BLOCK, ViewDictionary, check_indices, check_max, decode_dict_fixed, eof};
@@ -113,6 +113,7 @@ impl<O: Offset> OffsetDictionary<O> {
         Ok(ViewDictionary {
             views,
             buffers: vec![self.values.clone()],
+            utf8: false,
         })
     }
 }
@@ -130,29 +131,20 @@ impl<O: Offset> Parts<'_, O> {
     }
 
     /// The bytes of `values` from the start of value `i`, and its length.
-    ///
-    /// # Safety
-    ///
-    /// `i` is below `self.len()`.
+    /// Returns the backing slice starting at entry `i` together with its byte length.
     #[inline(always)]
-    unsafe fn value_unchecked(&self, i: u32) -> (&[u8], usize) {
+    fn value_at(&self, i: u32) -> (&[u8], usize) {
         let i = i as usize;
-        // SAFETY: `i + 1` is an offset, as the caller guarantees, and the
-        // offsets ascend within `values`, as `OffsetDictionary::try_new`
-        // checked
-        unsafe {
-            let start = self.offsets.get_unchecked(i).as_usize();
-            let end = self.offsets.get_unchecked(i + 1).as_usize();
-            (self.values.get_unchecked(start..), end - start)
-        }
+        let start = self.offsets[i].as_usize();
+        let end = self.offsets[i + 1].as_usize();
+        (&self.values[start..], end - start)
     }
 
-    /// [`Self::value_unchecked`], or an error if `i` is out of range.
+    /// [`Self::value_at`], or an error if `i` is out of range.
     #[inline(always)]
     fn value(&self, i: u32) -> Result<(&[u8], usize)> {
         check_max(i, self.len())?;
-        // SAFETY: `i < self.len()`
-        Ok(unsafe { self.value_unchecked(i) })
+        Ok(self.value_at(i))
     }
 }
 
@@ -175,8 +167,7 @@ pub fn gather_bytes<D: Offset, O: Offset>(
     let dict = dict.parts();
     let mut out = ByteOut::new(offsets, values, indices.len(), max_bytes)?;
     for &i in indices {
-        // SAFETY: every index is below `dict.len()`
-        let (src, len) = unsafe { dict.value_unchecked(i) };
+        let (src, len) = dict.value_at(i);
         if !out.push(src, len)? {
             break;
         }
@@ -241,7 +232,8 @@ pub fn decode_dict_bytes<D: Offset, O: Offset>(
     let dict = dict.parts();
     #[cfg(target_arch = "x86_64")]
     if crate::dispatch::has_avx2() {
-        // SAFETY: the CPU has AVX2
+        #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+        // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
         return unsafe { gather_dict_bytes_avx2(indices, dict, n, max_bytes, offsets, values) };
     }
     gather_dict_bytes(indices, dict, n, max_bytes, offsets, values)
@@ -249,13 +241,9 @@ pub fn decode_dict_bytes<D: Offset, O: Offset>(
 
 /// [`gather_dict_bytes`] compiled for AVX2, whose 32-byte moves copy a
 /// value of more than 16 bytes in half the moves of SSE2.
-///
-/// # Safety
-///
-/// The CPU has AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn gather_dict_bytes_avx2<D: Offset, O: Offset>(
+pub(super) fn gather_dict_bytes_avx2<D: Offset, O: Offset>(
     indices: &mut HybridDecoder<'_>,
     dict: Parts<'_, D>,
     n: usize,
@@ -299,27 +287,13 @@ pub(super) fn gather_dict_bytes<D: Offset, O: Offset>(
                 'blocks: while done < len {
                     let block = &mut block[..(len - done).min(BLOCK)];
                     if guaranteed_in_bounds {
-                        // SAFETY: `unpack_stream_uninit` writes an initialized `u32` into every slot.
-                        u32::unpack_stream_uninit::<false>(
-                            bit_width,
-                            data,
-                            offset + done,
-                            unsafe { as_uninit(block) },
-                        );
+                        unpack_stream(bit_width, data, offset + done, block);
                     } else {
-                        // SAFETY: `unpack_stream_uninit` writes an initialized `u32` into every slot.
-                        let max = u32::unpack_stream_uninit::<true>(
-                            bit_width,
-                            data,
-                            offset + done,
-                            unsafe { as_uninit(block) },
-                        );
+                        let max = unpack_stream_max(bit_width, data, offset + done, block);
                         check_max(max, dict.len())?;
                     }
                     for &i in &*block {
-                        // SAFETY: either `guaranteed_in_bounds` (`(1 << bit_width) <= dict.len()`
-                        // and `unpack_stream_uninit` masks to `bit_width` bits) or `i <= max < dict.len()`.
-                        let (src, l) = unsafe { dict.value_unchecked(i) };
+                        let (src, l) = dict.value_at(i);
                         if !out.push(src, l)? {
                             break 'blocks;
                         }

@@ -59,17 +59,6 @@ impl Bmi2BitOps {
     pub fn new() -> Option<Self> {
         crate::cpu::has_fast_bmi2().then_some(Self(()))
     }
-
-    /// Constructs a capability token from a prior `crate::cpu::has_fast_bmi2`
-    /// proof.
-    ///
-    /// # Safety
-    ///
-    /// The caller must guarantee `crate::cpu::has_fast_bmi2()` returned `true`.
-    #[inline]
-    pub(crate) const unsafe fn new_unchecked() -> Self {
-        Self(())
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -78,28 +67,32 @@ impl sealed::Sealed for Bmi2BitOps {}
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
 #[inline]
-pub(crate) unsafe fn pext_u64_bmi2(src: u64, mask: u64) -> u64 {
+pub(crate) fn pext_u64_bmi2(src: u64, mask: u64) -> u64 {
     std::arch::x86_64::_pext_u64(src, mask)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
 #[inline]
-pub(crate) unsafe fn pdep_u64_bmi2(src: u64, mask: u64) -> u64 {
+pub(crate) fn pdep_u64_bmi2(src: u64, mask: u64) -> u64 {
     std::arch::x86_64::_pdep_u64(src, mask)
 }
 
 #[cfg(target_arch = "x86_64")]
+#[expect(
+    unsafe_code,
+    reason = "BMI2 witness dispatches to target_feature intrinsics"
+)]
 impl BitOps for Bmi2BitOps {
     #[inline(always)]
     fn pext_u64(self, src: u64, mask: u64) -> u64 {
-        // SAFETY: `Bmi2BitOps` is only constructed after checking BMI2 support.
+        // SAFETY: [cpu-feature] `Bmi2BitOps` is only constructed after checking BMI2 support.
         unsafe { pext_u64_bmi2(src, mask) }
     }
 
     #[inline(always)]
     fn pdep_u64(self, src: u64, mask: u64) -> u64 {
-        // SAFETY: `Bmi2BitOps` is only constructed after checking BMI2 support.
+        // SAFETY: [cpu-feature] `Bmi2BitOps` is only constructed after checking BMI2 support.
         unsafe { pdep_u64_bmi2(src, mask) }
     }
 }
@@ -120,13 +113,13 @@ pub trait BitOpsRunner {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt,bmi2")]
-unsafe fn run_avx2_popcnt_bmi2<R: BitOpsRunner>(runner: R, ops: Bmi2BitOps) -> R::Output {
+fn run_avx2_popcnt_bmi2<R: BitOpsRunner>(runner: R, ops: Bmi2BitOps) -> R::Output {
     runner.run(ops)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
-unsafe fn run_bmi2<R: BitOpsRunner>(runner: R, ops: Bmi2BitOps) -> R::Output {
+fn run_bmi2<R: BitOpsRunner>(runner: R, ops: Bmi2BitOps) -> R::Output {
     runner.run(ops)
 }
 
@@ -138,13 +131,13 @@ unsafe fn run_bmi2<R: BitOpsRunner>(runner: R, ops: Bmi2BitOps) -> R::Output {
 #[inline]
 pub fn dispatch_bitops<R: BitOpsRunner>(runner: R) -> R::Output {
     #[cfg(target_arch = "x86_64")]
+    #[expect(unsafe_code, reason = "runtime BMI2/AVX2 target_feature dispatch")]
     if let Some(ops) = Bmi2BitOps::new() {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
-            // SAFETY: `avx2`, `popcnt`, and fast `bmi2` were all verified above.
+            // SAFETY: [cpu-feature] `avx2`, `popcnt`, and fast `bmi2` were verified above.
             return unsafe { run_avx2_popcnt_bmi2(runner, ops) };
         }
-        // SAFETY: `Bmi2BitOps::new` verified `has_fast_bmi2()`, which checks
-        // `is_x86_feature_detected!("bmi2")`.
+        // SAFETY: [cpu-feature] `Bmi2BitOps::new` verified `has_fast_bmi2()`.
         return unsafe { run_bmi2(runner, ops) };
     }
     runner.run(PortableBitOps)
@@ -387,11 +380,15 @@ pub fn compact_bits_by_mask<S: BitWordSink>(
 pub fn pack_flags64(flags: &[u8; 64]) -> u64 {
     debug_assert!(flags.iter().all(|&b| b <= 1));
     #[cfg(target_arch = "x86_64")]
+    #[expect(
+        unsafe_code,
+        reason = "baseline SSE2 intrinsics inside non-target_feature fn"
+    )]
     {
         use std::arch::x86_64::{_mm_cmpgt_epi8, _mm_setzero_si128};
-        // SAFETY: SSE2 is baseline on x86_64.
+        // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
         let zero = unsafe { _mm_setzero_si128() };
-        // SAFETY: SSE2 is baseline on x86_64.
+        // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
         crate::simd_cmp::x86::sse2_movemask_u8_64(flags, |v| unsafe { _mm_cmpgt_epi8(v, zero) })
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -524,8 +521,11 @@ mod tests {
             .into_iter()
             .chain((0..or_miri(4000, 64)).map(|_| (rng.random(), biased_mask(&mut rng))))
             .collect();
-        // SAFETY: `is_x86_feature_detected!("bmi2")` returned true above.
-        unsafe { run_bmi2(Compare(cases), Bmi2BitOps(())) };
+        #[expect(unsafe_code, reason = "test invokes BMI2 trampoline after detection")]
+        // SAFETY: [cpu-feature] `is_x86_feature_detected!("bmi2")` returned true above.
+        unsafe {
+            run_bmi2(Compare(cases), Bmi2BitOps(()))
+        };
     }
 
     #[test]

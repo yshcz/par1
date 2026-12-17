@@ -246,15 +246,7 @@ macro_rules! impl_norm_int {
                             inv,
                         }
                     } else if set.len() <= SMALL_IN_MAX {
-                        const {
-                            assert!(size_of::<$t>() == size_of::<$u>());
-                            assert!(align_of::<$t>() == align_of::<$u>());
-                        }
-                        // SAFETY: `$t` and `$u` are primitive integers with
-                        // identical size, alignment, and valid bit patterns.
-                        let u_set = unsafe {
-                            std::slice::from_raw_parts(set.as_ptr().cast::<$u>(), set.len())
-                        };
+                        let u_set = cast_slice_bits::<$t, $u>(set);
                         NormIntU::SmallIn { set: u_set, inv }
                     } else {
                         NormIntU::LargeIn { inv }
@@ -427,15 +419,8 @@ impl_norm_float!(norm_f32, f32);
 impl_norm_float!(norm_f64, f64);
 
 #[inline]
-#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
 fn cast_slice_bits<A: par1_ir::Pod, B: par1_ir::Pod>(values: &[A]) -> &[B] {
-    const {
-        assert!(size_of::<A>() == size_of::<B>());
-        assert!(align_of::<A>() == align_of::<B>());
-    }
-    // SAFETY: `Pod` guarantees matching padding-free all-bit-patterns layout,
-    // and the const assertions enforce identical size and alignment.
-    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<B>(), values.len()) }
+    A::cast_pod_slice(values)
 }
 
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
@@ -521,59 +506,65 @@ fn fill_const_words(len: usize, val: bool, out: &mut [u64]) {
     };
 }
 
-/// Evaluates `blocks` (each 64 elements) using `block64`, writing into `out`.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-#[inline(always)]
-fn drive_full_blocks64<T: Copy>(
-    blocks: &[[T; 64]],
-    out: &mut [u64],
-    mut block64: impl FnMut(&[T; 64]) -> u64,
-) {
-    for (dst, block) in out[..blocks.len()].iter_mut().zip(blocks) {
-        *dst = block64(block);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // x86_64: baseline SSE2 + runtime-dispatched AVX2
 // ---------------------------------------------------------------------------
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "pointers are only passed to unaligned _mm_loadu_si128 / _mm256_loadu_si256"
-)]
 mod x86 {
     use std::arch::x86_64::{
-        _CMP_EQ_OQ, _CMP_GE_OQ, _CMP_LE_OQ, _mm_and_pd, _mm_and_ps, _mm_cmpeq_epi8,
-        _mm_cmpeq_epi16, _mm_cmpeq_epi32, _mm_cmpeq_pd, _mm_cmpeq_ps, _mm_cmpge_pd, _mm_cmpge_ps,
-        _mm_cmpgt_epi8, _mm_cmpgt_epi16, _mm_cmpgt_epi32, _mm_cmple_pd, _mm_cmple_ps, _mm_loadu_pd,
-        _mm_loadu_ps, _mm_movemask_pd, _mm_movemask_ps, _mm_or_pd, _mm_or_ps, _mm_or_si128,
+        __m128, __m128d, __m256, __m256d, _CMP_EQ_OQ, _CMP_GE_OQ, _CMP_LE_OQ, _mm_and_pd,
+        _mm_and_ps, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_cmpeq_epi32, _mm_cmpeq_pd, _mm_cmpeq_ps,
+        _mm_cmpge_pd, _mm_cmpge_ps, _mm_cmpgt_epi8, _mm_cmpgt_epi16, _mm_cmpgt_epi32, _mm_cmple_pd,
+        _mm_cmple_ps, _mm_movemask_pd, _mm_movemask_ps, _mm_or_pd, _mm_or_ps, _mm_or_si128,
         _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi64x, _mm_set1_pd, _mm_set1_ps,
-        _mm_sub_epi8, _mm_sub_epi16, _mm_sub_epi32, _mm_sub_epi64, _mm256_and_pd, _mm256_and_ps,
-        _mm256_cmp_pd, _mm256_cmp_ps, _mm256_cmpeq_epi8, _mm256_cmpeq_epi16, _mm256_cmpeq_epi32,
-        _mm256_cmpeq_epi64, _mm256_cmpgt_epi8, _mm256_cmpgt_epi16, _mm256_cmpgt_epi32,
-        _mm256_cmpgt_epi64, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_movemask_pd,
+        _mm_setr_pd, _mm_setr_ps, _mm_sub_epi8, _mm_sub_epi16, _mm_sub_epi32, _mm_sub_epi64,
+        _mm256_and_pd, _mm256_and_ps, _mm256_cmp_pd, _mm256_cmp_ps, _mm256_cmpeq_epi8,
+        _mm256_cmpeq_epi16, _mm256_cmpeq_epi32, _mm256_cmpeq_epi64, _mm256_cmpgt_epi8,
+        _mm256_cmpgt_epi16, _mm256_cmpgt_epi32, _mm256_cmpgt_epi64, _mm256_movemask_pd,
         _mm256_movemask_ps, _mm256_or_pd, _mm256_or_ps, _mm256_or_si256, _mm256_set1_epi8,
         _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_set1_ps,
-        _mm256_sub_epi8, _mm256_sub_epi16, _mm256_sub_epi32, _mm256_sub_epi64,
+        _mm256_setr_pd, _mm256_setr_ps, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_sub_epi32,
+        _mm256_sub_epi64,
     };
 
     use super::{
         NormFloat, NormIntU, PrimPred, SMALL_IN_MAX, cast_slice_bits, fill_const_words,
         match_words_scalar, norm_f32, norm_f64, tail_float, tail_u8, tail_u16, tail_u32, tail_u64,
     };
+    use crate::simd_cmp::x86::{sse2_cmpeq_epi64, sse2_cmpgt_epi64, x86_int_block};
 
     #[inline(always)]
     fn inv_mask(inv: bool) -> u64 {
         u64::from(inv).wrapping_neg()
     }
 
-    use crate::simd_cmp::x86::{sse2_cmpeq_epi64, sse2_cmpgt_epi64, x86_int_block};
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn load_sse2_f32(b: &[f32; 4]) -> __m128 {
+        _mm_setr_ps(b[0], b[1], b[2], b[3])
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load_avx2_f32(b: &[f32; 8]) -> __m256 {
+        _mm256_setr_ps(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7])
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn load_sse2_f64(b: &[f64; 2]) -> __m128d {
+        _mm_setr_pd(b[0], b[1])
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load_avx2_f64(b: &[f64; 4]) -> __m256d {
+        _mm256_setr_pd(b[0], b[1], b[2], b[3])
+    }
 
     macro_rules! define_x86_int_core {
         (
-            $(#[$meta:meta])*
-            vis: $vis:vis,
+            feature: $feature:literal,
             fn_name: $fn_name:ident,
             block: $block:ident,
             signed_t: $st:ty,
@@ -585,55 +576,47 @@ mod x86 {
             cmpeq: $cmpeq:ident,
             cmpgt: $cmpgt:ident
         ) => {
-            $(#[$meta])*
-            $vis unsafe fn $fn_name(values: &[$ut], norm: NormIntU<'_, $ut>, out: &mut [u64]) {
+            #[target_feature(enable = $feature)]
+            #[inline(never)]
+            fn $fn_name(values: &[$ut], norm: NormIntU<'_, $ut>, out: &mut [u64]) {
                 let n_words = values.len().div_ceil(64);
                 assert!(out.len() >= n_words);
                 let (blocks, tail) = values.as_chunks::<64>();
-                // SAFETY: target feature verified by caller/attribute; every
-                // `blk` from `as_chunks::<64>()` holds 64 elements of `$ut`.
-                unsafe {
-                    match norm {
-                        NormIntU::Eq { val, inv } => {
-                            let c = $set1(val as $st);
-                            let mask = inv_mask(inv);
-                            for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
-                                *dst = x86_int_block!($block, blk, x, $cmpeq(x, c)) ^ mask;
-                            }
+                match norm {
+                    NormIntU::Eq { val, inv } => {
+                        let c = $set1(val as $st);
+                        let mask = inv_mask(inv);
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            *dst = x86_int_block!($block, blk, x, $cmpeq(x, c)) ^ mask;
                         }
-                        NormIntU::Range { lo, span } => {
-                            // `(x - lo) <=_u span` iff `((x - (lo ^ MIN)) as S) <=_s ((span ^ MIN) as S)`.
-                            let shift = $set1((lo as $st) ^ <$st>::MIN);
-                            let limit = $set1((span as $st) ^ <$st>::MIN);
-                            for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
-                                *dst = !x86_int_block!(
-                                    $block,
-                                    blk,
-                                    x,
-                                    $cmpgt($sub(x, shift), limit)
-                                );
-                            }
-                        }
-                        NormIntU::SmallIn { set, inv } => {
-                            let k = set.len();
-                            let mask = inv_mask(inv);
-                            let mut cs = [$set1(set[0] as $st); SMALL_IN_MAX];
-                            for i in 1..k {
-                                cs[i] = $set1(set[i] as $st);
-                            }
-                            for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
-                                let w = x86_int_block!($block, blk, x, {
-                                    let mut eq = $cmpeq(x, cs[0]);
-                                    for c in &cs[1..k] {
-                                        eq = $or(eq, $cmpeq(x, *c));
-                                    }
-                                    eq
-                                });
-                                *dst = w ^ mask;
-                            }
-                        }
-                        _ => unreachable!(),
                     }
+                    NormIntU::Range { lo, span } => {
+                        // `(x - lo) <=_u span` iff `((x - (lo ^ MIN)) as S) <=_s ((span ^ MIN) as S)`.
+                        let shift = $set1((lo as $st) ^ <$st>::MIN);
+                        let limit = $set1((span as $st) ^ <$st>::MIN);
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            *dst = !x86_int_block!($block, blk, x, $cmpgt($sub(x, shift), limit));
+                        }
+                    }
+                    NormIntU::SmallIn { set, inv } => {
+                        let k = set.len();
+                        let mask = inv_mask(inv);
+                        let mut cs = [$set1(set[0] as $st); SMALL_IN_MAX];
+                        for i in 1..k {
+                            cs[i] = $set1(set[i] as $st);
+                        }
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            let w = x86_int_block!($block, blk, x, {
+                                let mut eq = $cmpeq(x, cs[0]);
+                                for c in &cs[1..k] {
+                                    eq = $or(eq, $cmpeq(x, *c));
+                                }
+                                eq
+                            });
+                            *dst = w ^ mask;
+                        }
+                    }
+                    _ => unreachable!(),
                 }
                 if !tail.is_empty() {
                     out[blocks.len()] = $tail_fn(tail, norm);
@@ -655,8 +638,7 @@ mod x86 {
             avx2_eq: $avx2_eq:ident, avx2_gt: $avx2_gt:ident
         ) => {
             define_x86_int_core!(
-                #[inline(never)]
-                vis: pub(super),
+                feature: "sse2",
                 fn_name: $sse2_fn,
                 block: $sse2_blk,
                 signed_t: $st,
@@ -669,9 +651,7 @@ mod x86 {
                 cmpgt: $sse2_gt
             );
             define_x86_int_core!(
-                #[target_feature(enable = "avx2")]
-                #[inline(never)]
-                vis: ,
+                feature: "avx2",
                 fn_name: $avx2_fn,
                 block: $avx2_blk,
                 signed_t: $st,
@@ -683,21 +663,6 @@ mod x86 {
                 cmpeq: $avx2_eq,
                 cmpgt: $avx2_gt
             );
-            fn $dispatch_fn(values: &[$ut], norm: NormIntU<'_, $ut>, out: &mut [u64]) {
-                match norm {
-                    NormIntU::AlwaysFalse => fill_const_words(values.len(), false, out),
-                    NormIntU::AlwaysTrue => fill_const_words(values.len(), true, out),
-                    _ => {
-                        if values.len() >= 64 && crate::dispatch::has_avx2() {
-                            // SAFETY: AVX2 was verified above.
-                            unsafe { $avx2_fn(values, norm, out) };
-                        } else {
-                            // SAFETY: SSE2 is baseline on x86_64.
-                            unsafe { $sse2_fn(values, norm, out) };
-                        }
-                    }
-                }
-            }
             pub(super) fn $match_s(values: &[$st], pred: PrimPred<'_, $st>, out: &mut [u64]) {
                 let norm = super::$norm_s(pred);
                 if let NormIntU::LargeIn { inv } = norm {
@@ -725,7 +690,7 @@ mod x86 {
 
     define_x86_int_width!(
         signed: i8, unsigned: u8, tail_fn: tail_u8,
-        sse2_fn: sse2_u8, avx2_fn: avx2_u8, dispatch_fn: dispatch_u8,
+        sse2_fn: sse2_u8_impl, avx2_fn: avx2_u8, dispatch_fn: dispatch_u8,
         match_s: match_i8, norm_s: norm_i8,
         match_u: match_u8, norm_u: norm_u8,
         sse2_block: sse2_8, avx2_block: avx2_8,
@@ -736,7 +701,7 @@ mod x86 {
     );
     define_x86_int_width!(
         signed: i16, unsigned: u16, tail_fn: tail_u16,
-        sse2_fn: sse2_u16, avx2_fn: avx2_u16, dispatch_fn: dispatch_u16,
+        sse2_fn: sse2_u16_impl, avx2_fn: avx2_u16, dispatch_fn: dispatch_u16,
         match_s: match_i16, norm_s: norm_i16,
         match_u: match_u16, norm_u: norm_u16,
         sse2_block: sse2_16, avx2_block: avx2_16,
@@ -747,7 +712,7 @@ mod x86 {
     );
     define_x86_int_width!(
         signed: i32, unsigned: u32, tail_fn: tail_u32,
-        sse2_fn: sse2_u32, avx2_fn: avx2_u32, dispatch_fn: dispatch_u32,
+        sse2_fn: sse2_u32_impl, avx2_fn: avx2_u32, dispatch_fn: dispatch_u32,
         match_s: match_i32, norm_s: norm_i32,
         match_u: match_u32, norm_u: norm_u32,
         sse2_block: sse2_32, avx2_block: avx2_32,
@@ -758,7 +723,7 @@ mod x86 {
     );
     define_x86_int_width!(
         signed: i64, unsigned: u64, tail_fn: tail_u64,
-        sse2_fn: sse2_u64, avx2_fn: avx2_u64, dispatch_fn: dispatch_u64,
+        sse2_fn: sse2_u64_impl, avx2_fn: avx2_u64, dispatch_fn: dispatch_u64,
         match_s: match_i64, norm_s: norm_i64,
         match_u: match_u64, norm_u: norm_u64,
         sse2_block: sse2_64, avx2_block: avx2_64,
@@ -767,6 +732,87 @@ mod x86 {
         sse2_eq: sse2_cmpeq_epi64, sse2_gt: sse2_cmpgt_epi64,
         avx2_eq: _mm256_cmpeq_epi64, avx2_gt: _mm256_cmpgt_epi64
     );
+
+    enum X86Job<'a, 'b> {
+        U8(&'a [u8], NormIntU<'a, u8>, &'b mut [u64]),
+        U16(&'a [u16], NormIntU<'a, u16>, &'b mut [u64]),
+        U32(&'a [u32], NormIntU<'a, u32>, &'b mut [u64]),
+        U64(&'a [u64], NormIntU<'a, u64>, &'b mut [u64]),
+        F32(&'a [f32], NormFloat<'a, f32>, &'b mut [u64]),
+        F64(&'a [f64], NormFloat<'a, f64>, &'b mut [u64]),
+    }
+
+    #[inline(always)]
+    #[expect(unsafe_code)]
+    fn run_x86(len: usize, job: X86Job<'_, '_>) {
+        if len >= 64 && crate::dispatch::has_avx2() {
+            // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
+            unsafe {
+                match job {
+                    X86Job::U8(v, n, o) => avx2_u8(v, n, o),
+                    X86Job::U16(v, n, o) => avx2_u16(v, n, o),
+                    X86Job::U32(v, n, o) => avx2_u32(v, n, o),
+                    X86Job::U64(v, n, o) => avx2_u64(v, n, o),
+                    X86Job::F32(v, n, o) => avx2_f32(v, n, o),
+                    X86Job::F64(v, n, o) => avx2_f64(v, n, o),
+                }
+            }
+        } else {
+            // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
+            unsafe {
+                match job {
+                    X86Job::U8(v, n, o) => sse2_u8_impl(v, n, o),
+                    X86Job::U16(v, n, o) => sse2_u16_impl(v, n, o),
+                    X86Job::U32(v, n, o) => sse2_u32_impl(v, n, o),
+                    X86Job::U64(v, n, o) => sse2_u64_impl(v, n, o),
+                    X86Job::F32(v, n, o) => sse2_f32_impl(v, n, o),
+                    X86Job::F64(v, n, o) => sse2_f64_impl(v, n, o),
+                }
+            }
+        }
+    }
+
+    fn dispatch_u8(values: &[u8], norm: NormIntU<'_, u8>, out: &mut [u64]) {
+        match norm {
+            NormIntU::AlwaysFalse => fill_const_words(values.len(), false, out),
+            NormIntU::AlwaysTrue => fill_const_words(values.len(), true, out),
+            _ => run_x86(values.len(), X86Job::U8(values, norm, out)),
+        }
+    }
+
+    fn dispatch_u16(values: &[u16], norm: NormIntU<'_, u16>, out: &mut [u64]) {
+        match norm {
+            NormIntU::AlwaysFalse => fill_const_words(values.len(), false, out),
+            NormIntU::AlwaysTrue => fill_const_words(values.len(), true, out),
+            _ => run_x86(values.len(), X86Job::U16(values, norm, out)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn sse2_u32(values: &[u32], norm: NormIntU<'_, u32>, out: &mut [u64]) {
+        run_x86(0, X86Job::U32(values, norm, out));
+    }
+
+    fn dispatch_u32(values: &[u32], norm: NormIntU<'_, u32>, out: &mut [u64]) {
+        match norm {
+            NormIntU::AlwaysFalse => fill_const_words(values.len(), false, out),
+            NormIntU::AlwaysTrue => fill_const_words(values.len(), true, out),
+            _ => run_x86(values.len(), X86Job::U32(values, norm, out)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn sse2_u64(values: &[u64], norm: NormIntU<'_, u64>, out: &mut [u64]) {
+        run_x86(0, X86Job::U64(values, norm, out));
+    }
+
+    fn dispatch_u64(values: &[u64], norm: NormIntU<'_, u64>, out: &mut [u64]) {
+        match norm {
+            NormIntU::AlwaysFalse => fill_const_words(values.len(), false, out),
+            NormIntU::AlwaysTrue => fill_const_words(values.len(), true, out),
+            _ => run_x86(values.len(), X86Job::U64(values, norm, out)),
+        }
+    }
 
     // --- f32 / f64 ---
 
@@ -811,12 +857,10 @@ mod x86 {
 
     macro_rules! define_x86_float_core {
         (
-            $(#[$meta:meta])*
-            vis: $vis:vis,
+            feature: $feature:literal,
             fn_name: $fn_name:ident,
             kind: $kind:ident,
             t: $t:ty,
-            iters: $iters:literal,
             lanes: $lanes:literal,
             load: $load:ident,
             set1: $set1:ident,
@@ -824,66 +868,63 @@ mod x86 {
             and: $and:ident,
             or: $or:ident
         ) => {
-            $(#[$meta])*
-            $vis unsafe fn $fn_name(values: &[$t], norm: NormFloat<'_, $t>, out: &mut [u64]) {
+            #[target_feature(enable = $feature)]
+            #[inline(never)]
+            fn $fn_name(values: &[$t], norm: NormFloat<'_, $t>, out: &mut [u64]) {
                 let n_words = values.len().div_ceil(64);
                 assert!(out.len() >= n_words);
                 let (blocks, tail) = values.as_chunks::<64>();
-                // SAFETY: target feature verified by caller/attribute; every
-                // `blk` from `as_chunks::<64>()` holds 64 float lanes.
-                unsafe {
-                    macro_rules! match_blk {
-                        ($blk:expr, $x:ident => $op:expr) => {{
-                            let ptr = $blk.as_ptr();
-                            let mut word = 0u64;
-                            for j in 0..$iters {
-                                let $x = $load(ptr.add(j * $lanes));
-                                word |= ($movemask($op) as u32 as u64) << (j * $lanes);
-                            }
-                            word
-                        }};
+                macro_rules! match_blk {
+                    ($blk:expr, $x:ident => $op:expr) => {{
+                        let (chunks, _) = $blk.as_chunks::<$lanes>();
+                        let mut word = 0u64;
+                        for (j, chunk) in chunks.iter().enumerate() {
+                            let $x = $load(chunk);
+                            word |= ($movemask($op) as u32 as u64) << (j * $lanes);
+                        }
+                        word
+                    }};
+                }
+                match norm {
+                    NormFloat::Eq { val, inv } => {
+                        let c = $set1(val);
+                        let mask = inv_mask(inv);
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            *dst = match_blk!(blk, x => x86_fcmp!($kind, eq, x, c)) ^ mask;
+                        }
                     }
-                    match norm {
-                        NormFloat::Eq { val, inv } => {
-                            let c = $set1(val);
-                            let mask = inv_mask(inv);
-                            for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
-                                *dst = match_blk!(blk, x => x86_fcmp!($kind, eq, x, c)) ^ mask;
-                            }
+                    NormFloat::BetweenInc { lo, hi } => {
+                        let vlo = $set1(lo);
+                        let vhi = $set1(hi);
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            *dst = match_blk!(
+                                blk,
+                                x => $and(
+                                    x86_fcmp!($kind, ge, x, vlo),
+                                    x86_fcmp!($kind, le, x, vhi)
+                                )
+                            );
                         }
-                        NormFloat::BetweenInc { lo, hi } => {
-                            let vlo = $set1(lo);
-                            let vhi = $set1(hi);
-                            for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
-                                *dst = match_blk!(
-                                    blk,
-                                    x => $and(
-                                        x86_fcmp!($kind, ge, x, vlo),
-                                        x86_fcmp!($kind, le, x, vhi)
-                                    )
-                                );
-                            }
-                        }
-                        NormFloat::SmallIn { set, inv } => {
-                            let k = set.len();
-                            let mask = inv_mask(inv);
-                            let mut cs = [$set1(set[0]); SMALL_IN_MAX];
-                            for i in 1..k {
-                                cs[i] = $set1(set[i]);
-                            }
-                            for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
-                                let w = match_blk!(blk, x => {
-                                    let mut eq = x86_fcmp!($kind, eq, x, cs[0]);
-                                    for c in &cs[1..k] {
-                                        eq = $or(eq, x86_fcmp!($kind, eq, x, *c));
-                                    }
-                                    eq
-                                });
-                                *dst = w ^ mask;
-                            }
-                        }
-                        _ => unreachable!(),
                     }
+                    NormFloat::SmallIn { set, inv } => {
+                        let k = set.len();
+                        let mask = inv_mask(inv);
+                        let mut cs = [$set1(set[0]); SMALL_IN_MAX];
+                        for i in 1..k {
+                            cs[i] = $set1(set[i]);
+                        }
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            let w = match_blk!(blk, x => {
+                                let mut eq = x86_fcmp!($kind, eq, x, cs[0]);
+                                for c in &cs[1..k] {
+                                    eq = $or(eq, x86_fcmp!($kind, eq, x, *c));
+                                }
+                                eq
+                            });
+                            *dst = w ^ mask;
+                        }
+                    }
+                    _ => unreachable!(),
                 }
                 if !tail.is_empty() {
                     out[blocks.len()] = tail_float(tail, norm);
@@ -892,91 +933,83 @@ mod x86 {
         };
     }
 
-    macro_rules! define_x86_float {
-        (
-            match_fn: $match_fn:ident, norm: $norm_fn:ident, t: $t:ty,
-            sse2_fn: $sse2_fn:ident, sse2_kind: $sse2_kind:ident,
-            sse2_iters: $sse2_iters:literal, sse2_lanes: $sse2_lanes:literal,
-            sse2_load: $sse2_load:ident, sse2_set1: $sse2_set1:ident,
-            sse2_movemask: $sse2_mm:ident, sse2_and: $sse2_and:ident, sse2_or: $sse2_or:ident,
-            avx2_fn: $avx2_fn:ident, avx2_kind: $avx2_kind:ident,
-            avx2_iters: $avx2_iters:literal, avx2_lanes: $avx2_lanes:literal,
-            avx2_load: $avx2_load:ident, avx2_set1: $avx2_set1:ident,
-            avx2_movemask: $avx2_mm:ident, avx2_and: $avx2_and:ident, avx2_or: $avx2_or:ident
-        ) => {
-            pub(super) fn $match_fn(values: &[$t], pred: PrimPred<'_, $t>, out: &mut [u64]) {
-                let norm = $norm_fn(pred);
-                match norm {
-                    NormFloat::AlwaysFalse => fill_const_words(values.len(), false, out),
-                    NormFloat::AlwaysTrue => fill_const_words(values.len(), true, out),
-                    NormFloat::LargeIn { set, inv } => {
-                        match_words_scalar(values, out, |v| set.contains(&v) ^ inv);
-                    }
-                    _ => {
-                        if values.len() >= 64 && crate::dispatch::has_avx2() {
-                            // SAFETY: AVX2 was verified above.
-                            unsafe { $avx2_fn(values, norm, out) };
-                        } else {
-                            // SAFETY: SSE2 is baseline on x86_64.
-                            unsafe { $sse2_fn(values, norm, out) };
-                        }
-                    }
-                }
+    define_x86_float_core!(
+        feature: "sse2",
+        fn_name: sse2_f32_impl,
+        kind: sse2_f32,
+        t: f32,
+        lanes: 4,
+        load: load_sse2_f32,
+        set1: _mm_set1_ps,
+        movemask: _mm_movemask_ps,
+        and: _mm_and_ps,
+        or: _mm_or_ps
+    );
+    define_x86_float_core!(
+        feature: "avx2",
+        fn_name: avx2_f32,
+        kind: avx2_f32,
+        t: f32,
+        lanes: 8,
+        load: load_avx2_f32,
+        set1: _mm256_set1_ps,
+        movemask: _mm256_movemask_ps,
+        and: _mm256_and_ps,
+        or: _mm256_or_ps
+    );
+    define_x86_float_core!(
+        feature: "sse2",
+        fn_name: sse2_f64_impl,
+        kind: sse2_f64,
+        t: f64,
+        lanes: 2,
+        load: load_sse2_f64,
+        set1: _mm_set1_pd,
+        movemask: _mm_movemask_pd,
+        and: _mm_and_pd,
+        or: _mm_or_pd
+    );
+    define_x86_float_core!(
+        feature: "avx2",
+        fn_name: avx2_f64,
+        kind: avx2_f64,
+        t: f64,
+        lanes: 4,
+        load: load_avx2_f64,
+        set1: _mm256_set1_pd,
+        movemask: _mm256_movemask_pd,
+        and: _mm256_and_pd,
+        or: _mm256_or_pd
+    );
+
+    pub(super) fn match_f32(values: &[f32], pred: PrimPred<'_, f32>, out: &mut [u64]) {
+        let norm = norm_f32(pred);
+        match norm {
+            NormFloat::AlwaysFalse => fill_const_words(values.len(), false, out),
+            NormFloat::AlwaysTrue => fill_const_words(values.len(), true, out),
+            NormFloat::LargeIn { set, inv } => {
+                match_words_scalar(values, out, |v| set.contains(&v) ^ inv);
             }
-            define_x86_float_core!(
-                #[inline(never)]
-                vis: pub(super),
-                fn_name: $sse2_fn,
-                kind: $sse2_kind,
-                t: $t,
-                iters: $sse2_iters,
-                lanes: $sse2_lanes,
-                load: $sse2_load,
-                set1: $sse2_set1,
-                movemask: $sse2_mm,
-                and: $sse2_and,
-                or: $sse2_or
-            );
-            define_x86_float_core!(
-                #[target_feature(enable = "avx2")]
-                #[inline(never)]
-                vis: ,
-                fn_name: $avx2_fn,
-                kind: $avx2_kind,
-                t: $t,
-                iters: $avx2_iters,
-                lanes: $avx2_lanes,
-                load: $avx2_load,
-                set1: $avx2_set1,
-                movemask: $avx2_mm,
-                and: $avx2_and,
-                or: $avx2_or
-            );
-        };
+            _ => run_x86(values.len(), X86Job::F32(values, norm, out)),
+        }
     }
 
-    define_x86_float!(
-        match_fn: match_f32, norm: norm_f32, t: f32,
-        sse2_fn: sse2_f32, sse2_kind: sse2_f32,
-        sse2_iters: 16, sse2_lanes: 4,
-        sse2_load: _mm_loadu_ps, sse2_set1: _mm_set1_ps,
-        sse2_movemask: _mm_movemask_ps, sse2_and: _mm_and_ps, sse2_or: _mm_or_ps,
-        avx2_fn: avx2_f32, avx2_kind: avx2_f32,
-        avx2_iters: 8, avx2_lanes: 8,
-        avx2_load: _mm256_loadu_ps, avx2_set1: _mm256_set1_ps,
-        avx2_movemask: _mm256_movemask_ps, avx2_and: _mm256_and_ps, avx2_or: _mm256_or_ps
-    );
-    define_x86_float!(
-        match_fn: match_f64, norm: norm_f64, t: f64,
-        sse2_fn: sse2_f64, sse2_kind: sse2_f64,
-        sse2_iters: 32, sse2_lanes: 2,
-        sse2_load: _mm_loadu_pd, sse2_set1: _mm_set1_pd,
-        sse2_movemask: _mm_movemask_pd, sse2_and: _mm_and_pd, sse2_or: _mm_or_pd,
-        avx2_fn: avx2_f64, avx2_kind: avx2_f64,
-        avx2_iters: 16, avx2_lanes: 4,
-        avx2_load: _mm256_loadu_pd, avx2_set1: _mm256_set1_pd,
-        avx2_movemask: _mm256_movemask_pd, avx2_and: _mm256_and_pd, avx2_or: _mm256_or_pd
-    );
+    #[cfg(test)]
+    pub(super) fn sse2_f64(values: &[f64], norm: NormFloat<'_, f64>, out: &mut [u64]) {
+        run_x86(0, X86Job::F64(values, norm, out));
+    }
+
+    pub(super) fn match_f64(values: &[f64], pred: PrimPred<'_, f64>, out: &mut [u64]) {
+        let norm = norm_f64(pred);
+        match norm {
+            NormFloat::AlwaysFalse => fill_const_words(values.len(), false, out),
+            NormFloat::AlwaysTrue => fill_const_words(values.len(), true, out),
+            NormFloat::LargeIn { set, inv } => {
+                match_words_scalar(values, out, |v| set.contains(&v) ^ inv);
+            }
+            _ => run_x86(values.len(), X86Job::F64(values, norm, out)),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -985,121 +1018,148 @@ mod x86 {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod neon {
     use std::arch::aarch64::{
-        uint8x16_t, uint16x8_t, uint32x4_t, uint64x2_t, vandq_u32, vandq_u64, vceqq_f32, vceqq_f64,
-        vceqq_u8, vceqq_u16, vceqq_u32, vceqq_u64, vcgeq_f32, vcgeq_f64, vcleq_f32, vcleq_f64,
-        vcleq_u8, vcleq_u16, vcleq_u32, vcleq_u64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8,
-        vdupq_n_u16, vdupq_n_u32, vdupq_n_u64, vld1q_f32, vld1q_f64, vld1q_u8, vld1q_u16,
-        vld1q_u32, vld1q_u64, vorrq_u8, vorrq_u16, vorrq_u32, vorrq_u64, vreinterpretq_u8_u16,
-        vreinterpretq_u16_u32, vreinterpretq_u32_u64, vsubq_u8, vsubq_u16, vsubq_u32, vsubq_u64,
-        vuzp1q_u8, vuzp1q_u16, vuzp1q_u32,
+        float32x4_t, float64x2_t, uint8x16_t, uint16x8_t, uint32x4_t, uint64x2_t, vandq_u32,
+        vandq_u64, vceqq_f32, vceqq_f64, vceqq_u8, vceqq_u16, vceqq_u32, vceqq_u64, vcgeq_f32,
+        vcgeq_f64, vcleq_f32, vcleq_f64, vcleq_u8, vcleq_u16, vcleq_u32, vcleq_u64, vcombine_u64,
+        vcreate_u64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vdupq_n_u64,
+        vorrq_u8, vorrq_u16, vorrq_u32, vorrq_u64, vreinterpretq_f32_u64, vreinterpretq_f64_u64,
+        vreinterpretq_u8_u16, vreinterpretq_u16_u32, vreinterpretq_u16_u64, vreinterpretq_u32_u64,
+        vsubq_u8, vsubq_u16, vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp1q_u16, vuzp1q_u32,
     };
 
     use super::{
-        NormFloat, NormIntU, PrimPred, SMALL_IN_MAX, cast_slice_bits, drive_full_blocks64,
-        fill_const_words, match_words_scalar, norm_f32, norm_f64, tail_float, tail_u8, tail_u16,
-        tail_u32, tail_u64,
+        NormFloat, NormIntU, PrimPred, SMALL_IN_MAX, cast_slice_bits, fill_const_words,
+        match_words_scalar, norm_f32, norm_f64, tail_float, tail_u8, tail_u16, tail_u32, tail_u64,
     };
+    use crate::simd_cmp::neon::{load_u8x16, load_u64x2, pack4_u8_to_u64};
 
     #[inline(always)]
     fn inv_mask(inv: bool) -> u64 {
         u64::from(inv).wrapping_neg()
     }
 
-    use crate::simd_cmp::neon::pack4_u8_to_u64;
-
-    #[inline(always)]
-    unsafe fn narrow2_u16(a: uint16x8_t, b: uint16x8_t) -> uint8x16_t {
-        // SAFETY: baseline NEON on aarch64.
-        unsafe { vuzp1q_u8(vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b)) }
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load_u16x8(b: &[u16; 8]) -> uint16x8_t {
+        let (bytes, _) = par1_ir::Pod::as_pod_bytes(b).as_chunks::<16>();
+        vreinterpretq_u16_u64(load_u64x2(&bytes[0]))
     }
 
-    #[inline(always)]
-    unsafe fn narrow4_u32(
-        a: uint32x4_t,
-        b: uint32x4_t,
-        c: uint32x4_t,
-        d: uint32x4_t,
-    ) -> uint8x16_t {
-        // SAFETY: baseline NEON on aarch64.
-        unsafe {
-            let ab = vuzp1q_u16(vreinterpretq_u16_u32(a), vreinterpretq_u16_u32(b));
-            let cd = vuzp1q_u16(vreinterpretq_u16_u32(c), vreinterpretq_u16_u32(d));
-            vuzp1q_u8(vreinterpretq_u8_u16(ab), vreinterpretq_u8_u16(cd))
-        }
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load_u32x4(b: &[u32; 4]) -> uint32x4_t {
+        let (bytes, _) = par1_ir::Pod::as_pod_bytes(b).as_chunks::<16>();
+        vreinterpretq_u32_u64(load_u64x2(&bytes[0]))
     }
 
-    #[inline(always)]
-    unsafe fn narrow8_u64(v: [uint64x2_t; 8]) -> uint8x16_t {
-        // SAFETY: baseline NEON on aarch64.
-        unsafe {
-            let a = vuzp1q_u32(vreinterpretq_u32_u64(v[0]), vreinterpretq_u32_u64(v[1]));
-            let b = vuzp1q_u32(vreinterpretq_u32_u64(v[2]), vreinterpretq_u32_u64(v[3]));
-            let c = vuzp1q_u32(vreinterpretq_u32_u64(v[4]), vreinterpretq_u32_u64(v[5]));
-            let d = vuzp1q_u32(vreinterpretq_u32_u64(v[6]), vreinterpretq_u32_u64(v[7]));
-            narrow4_u32(a, b, c, d)
-        }
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load_u64x2_vals(b: &[u64; 2]) -> uint64x2_t {
+        vcombine_u64(vcreate_u64(b[0]), vcreate_u64(b[1]))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load_f32x4(b: &[f32; 4]) -> float32x4_t {
+        let (bytes, _) = par1_ir::Pod::as_pod_bytes(b).as_chunks::<16>();
+        vreinterpretq_f32_u64(load_u64x2(&bytes[0]))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load_f64x2(b: &[f64; 2]) -> float64x2_t {
+        let (bytes, _) = par1_ir::Pod::as_pod_bytes(b).as_chunks::<16>();
+        vreinterpretq_f64_u64(load_u64x2(&bytes[0]))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn narrow2_u16(a: uint16x8_t, b: uint16x8_t) -> uint8x16_t {
+        vuzp1q_u8(vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn narrow4_u32(a: uint32x4_t, b: uint32x4_t, c: uint32x4_t, d: uint32x4_t) -> uint8x16_t {
+        let ab = vuzp1q_u16(vreinterpretq_u16_u32(a), vreinterpretq_u16_u32(b));
+        let cd = vuzp1q_u16(vreinterpretq_u16_u32(c), vreinterpretq_u16_u32(d));
+        vuzp1q_u8(vreinterpretq_u8_u16(ab), vreinterpretq_u8_u16(cd))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn narrow8_u64(v: [uint64x2_t; 8]) -> uint8x16_t {
+        let a = vuzp1q_u32(vreinterpretq_u32_u64(v[0]), vreinterpretq_u32_u64(v[1]));
+        let b = vuzp1q_u32(vreinterpretq_u32_u64(v[2]), vreinterpretq_u32_u64(v[3]));
+        let c = vuzp1q_u32(vreinterpretq_u32_u64(v[4]), vreinterpretq_u32_u64(v[5]));
+        let d = vuzp1q_u32(vreinterpretq_u32_u64(v[6]), vreinterpretq_u32_u64(v[7]));
+        narrow4_u32(a, b, c, d)
     }
 
     macro_rules! neon_block {
-        (w8, $ld:ident, $blk:expr, $op:expr) => {{
-            let p = $blk.as_ptr();
-            let m0 = ($op)($ld(p));
-            let m1 = ($op)($ld(p.add(16)));
-            let m2 = ($op)($ld(p.add(32)));
-            let m3 = ($op)($ld(p.add(48)));
+        (w8, $ld:ident, $blk:expr, $x:ident, $op:expr) => {{
+            let (c, _) = $blk.as_chunks::<16>();
+            let $x = $ld(&c[0]);
+            let m0 = $op;
+            let $x = $ld(&c[1]);
+            let m1 = $op;
+            let $x = $ld(&c[2]);
+            let m2 = $op;
+            let $x = $ld(&c[3]);
+            let m3 = $op;
             pack4_u8_to_u64(m0, m1, m2, m3)
         }};
-        (w16, $ld:ident, $blk:expr, $op:expr) => {{
-            let p = $blk.as_ptr();
-            let m0 = narrow2_u16(($op)($ld(p)), ($op)($ld(p.add(8))));
-            let m1 = narrow2_u16(($op)($ld(p.add(16))), ($op)($ld(p.add(24))));
-            let m2 = narrow2_u16(($op)($ld(p.add(32))), ($op)($ld(p.add(40))));
-            let m3 = narrow2_u16(($op)($ld(p.add(48))), ($op)($ld(p.add(56))));
-            pack4_u8_to_u64(m0, m1, m2, m3)
-        }};
-        (w32, $ld:ident, $blk:expr, $op:expr) => {{
-            let p = $blk.as_ptr();
-            let m0 = narrow4_u32(
-                ($op)($ld(p)),
-                ($op)($ld(p.add(4))),
-                ($op)($ld(p.add(8))),
-                ($op)($ld(p.add(12))),
-            );
-            let m1 = narrow4_u32(
-                ($op)($ld(p.add(16))),
-                ($op)($ld(p.add(20))),
-                ($op)($ld(p.add(24))),
-                ($op)($ld(p.add(28))),
-            );
-            let m2 = narrow4_u32(
-                ($op)($ld(p.add(32))),
-                ($op)($ld(p.add(36))),
-                ($op)($ld(p.add(40))),
-                ($op)($ld(p.add(44))),
-            );
-            let m3 = narrow4_u32(
-                ($op)($ld(p.add(48))),
-                ($op)($ld(p.add(52))),
-                ($op)($ld(p.add(56))),
-                ($op)($ld(p.add(60))),
-            );
-            pack4_u8_to_u64(m0, m1, m2, m3)
-        }};
-        (w64, $ld:ident, $blk:expr, $op:expr) => {{
-            let p = $blk.as_ptr();
+        (w16, $ld:ident, $blk:expr, $x:ident, $op:expr) => {{
+            let (c, _) = $blk.as_chunks::<8>();
             let mut q = [vdupq_n_u8(0); 4];
             for (g, dst) in q.iter_mut().enumerate() {
-                let base = p.add(g * 16);
-                *dst = narrow8_u64([
-                    ($op)($ld(base)),
-                    ($op)($ld(base.add(2))),
-                    ($op)($ld(base.add(4))),
-                    ($op)($ld(base.add(6))),
-                    ($op)($ld(base.add(8))),
-                    ($op)($ld(base.add(10))),
-                    ($op)($ld(base.add(12))),
-                    ($op)($ld(base.add(14))),
-                ]);
+                let $x = $ld(&c[2 * g]);
+                let a = $op;
+                let $x = $ld(&c[2 * g + 1]);
+                let b = $op;
+                *dst = narrow2_u16(a, b);
+            }
+            pack4_u8_to_u64(q[0], q[1], q[2], q[3])
+        }};
+        (w32, $ld:ident, $blk:expr, $x:ident, $op:expr) => {{
+            let (c, _) = $blk.as_chunks::<4>();
+            let mut q = [vdupq_n_u8(0); 4];
+            for (g, dst) in q.iter_mut().enumerate() {
+                let base = g * 4;
+                let $x = $ld(&c[base]);
+                let a = $op;
+                let $x = $ld(&c[base + 1]);
+                let b = $op;
+                let $x = $ld(&c[base + 2]);
+                let cc = $op;
+                let $x = $ld(&c[base + 3]);
+                let d = $op;
+                *dst = narrow4_u32(a, b, cc, d);
+            }
+            pack4_u8_to_u64(q[0], q[1], q[2], q[3])
+        }};
+        (w64, $ld:ident, $blk:expr, $x:ident, $op:expr) => {{
+            let (c, _) = $blk.as_chunks::<2>();
+            let mut q = [vdupq_n_u8(0); 4];
+            for (g, dst) in q.iter_mut().enumerate() {
+                let base = g * 8;
+                let $x = $ld(&c[base]);
+                let v0 = $op;
+                let $x = $ld(&c[base + 1]);
+                let v1 = $op;
+                let $x = $ld(&c[base + 2]);
+                let v2 = $op;
+                let $x = $ld(&c[base + 3]);
+                let v3 = $op;
+                let $x = $ld(&c[base + 4]);
+                let v4 = $op;
+                let $x = $ld(&c[base + 5]);
+                let v5 = $op;
+                let $x = $ld(&c[base + 6]);
+                let v6 = $op;
+                let $x = $ld(&c[base + 7]);
+                let v7 = $op;
+                *dst = narrow8_u64([v0, v1, v2, v3, v4, v5, v6, v7]);
             }
             pack4_u8_to_u64(q[0], q[1], q[2], q[3])
         }};
@@ -1107,11 +1167,12 @@ mod neon {
 
     macro_rules! impl_neon_int_width {
         (
-            $width:ident, $core:ident, $tail:ident,
+            $width:ident, $core:ident, $run_core:ident, $tail:ident,
             $st:ty, $match_s:ident, $norm_s:ident,
             $ut:ty, $match_u:ident, $norm_u:ident,
             $ld:ident, $dup:ident, $sub:ident, $eq:ident, $le:ident, $or:ident
         ) => {
+            #[target_feature(enable = "neon")]
             #[inline(never)]
             fn $core(values: &[$ut], norm: NormIntU<'_, $ut>, out: &mut [u64]) {
                 match norm {
@@ -1128,43 +1189,39 @@ mod neon {
                 let n_words = values.len().div_ceil(64);
                 assert!(out.len() >= n_words);
                 let (blocks, tail) = values.as_chunks::<64>();
-                // SAFETY: baseline NEON is always available on aarch64; every
-                // `blk` from `as_chunks::<64>()` holds 64 elements.
-                unsafe {
-                    match norm {
-                        NormIntU::Eq { val, inv } => {
-                            let c = $dup(val);
-                            let mask = inv_mask(inv);
-                            drive_full_blocks64(blocks, out, |blk| {
-                                neon_block!($width, $ld, blk, |x| $eq(x, c)) ^ mask
-                            });
+                match norm {
+                    NormIntU::Eq { val, inv } => {
+                        let c = $dup(val);
+                        let mask = inv_mask(inv);
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            *dst = neon_block!($width, $ld, blk, x, $eq(x, c)) ^ mask;
                         }
-                        NormIntU::Range { lo, span } => {
-                            let vlo = $dup(lo);
-                            let vspan = $dup(span);
-                            drive_full_blocks64(blocks, out, |blk| {
-                                neon_block!($width, $ld, blk, |x| $le($sub(x, vlo), vspan))
-                            });
-                        }
-                        NormIntU::SmallIn { set, inv } => {
-                            let k = set.len();
-                            let mask = inv_mask(inv);
-                            let mut cs = [$dup(set[0]); SMALL_IN_MAX];
-                            for i in 1..k {
-                                cs[i] = $dup(set[i]);
-                            }
-                            drive_full_blocks64(blocks, out, |blk| {
-                                neon_block!($width, $ld, blk, |x| {
-                                    let mut eq = $eq(x, cs[0]);
-                                    for c in &cs[1..k] {
-                                        eq = $or(eq, $eq(x, *c));
-                                    }
-                                    eq
-                                }) ^ mask
-                            });
-                        }
-                        _ => unreachable!(),
                     }
+                    NormIntU::Range { lo, span } => {
+                        let vlo = $dup(lo);
+                        let vspan = $dup(span);
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            *dst = neon_block!($width, $ld, blk, x, $le($sub(x, vlo), vspan));
+                        }
+                    }
+                    NormIntU::SmallIn { set, inv } => {
+                        let k = set.len();
+                        let mask = inv_mask(inv);
+                        let mut cs = [$dup(set[0]); SMALL_IN_MAX];
+                        for i in 1..k {
+                            cs[i] = $dup(set[i]);
+                        }
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            *dst = neon_block!($width, $ld, blk, x, {
+                                let mut eq = $eq(x, cs[0]);
+                                for c in &cs[1..k] {
+                                    eq = $or(eq, $eq(x, *c));
+                                }
+                                eq
+                            }) ^ mask;
+                        }
+                    }
+                    _ => unreachable!(),
                 }
                 if !tail.is_empty() {
                     out[blocks.len()] = $tail(tail, norm);
@@ -1179,7 +1236,7 @@ mod neon {
                     match_words_scalar(values, out, |v| set.binary_search(&v).is_ok() ^ inv);
                     return;
                 }
-                $core(cast_slice_bits::<$st, $ut>(values), norm, out);
+                $run_core(cast_slice_bits::<$st, $ut>(values), norm, out);
             }
             pub(super) fn $match_u(values: &[$ut], pred: PrimPred<'_, $ut>, out: &mut [u64]) {
                 let norm = super::$norm_u(pred);
@@ -1190,18 +1247,19 @@ mod neon {
                     match_words_scalar(values, out, |v| set.binary_search(&v).is_ok() ^ inv);
                     return;
                 }
-                $core(values, norm, out);
+                $run_core(values, norm, out);
             }
         };
     }
 
     impl_neon_int_width!(
-        w8, core_u8, tail_u8, i8, match_i8, norm_i8, u8, match_u8, norm_u8, vld1q_u8, vdupq_n_u8,
-        vsubq_u8, vceqq_u8, vcleq_u8, vorrq_u8
+        w8, core_u8, run_u8, tail_u8, i8, match_i8, norm_i8, u8, match_u8, norm_u8, load_u8x16,
+        vdupq_n_u8, vsubq_u8, vceqq_u8, vcleq_u8, vorrq_u8
     );
     impl_neon_int_width!(
         w16,
         core_u16,
+        run_u16,
         tail_u16,
         i16,
         match_i16,
@@ -1209,7 +1267,7 @@ mod neon {
         u16,
         match_u16,
         norm_u16,
-        vld1q_u16,
+        load_u16x8,
         vdupq_n_u16,
         vsubq_u16,
         vceqq_u16,
@@ -1219,6 +1277,7 @@ mod neon {
     impl_neon_int_width!(
         w32,
         core_u32,
+        run_u32,
         tail_u32,
         i32,
         match_i32,
@@ -1226,7 +1285,7 @@ mod neon {
         u32,
         match_u32,
         norm_u32,
-        vld1q_u32,
+        load_u32x4,
         vdupq_n_u32,
         vsubq_u32,
         vceqq_u32,
@@ -1236,6 +1295,7 @@ mod neon {
     impl_neon_int_width!(
         w64,
         core_u64,
+        run_u64,
         tail_u64,
         i64,
         match_i64,
@@ -1243,7 +1303,7 @@ mod neon {
         u64,
         match_u64,
         norm_u64,
-        vld1q_u64,
+        load_u64x2_vals,
         vdupq_n_u64,
         vsubq_u64,
         vceqq_u64,
@@ -1251,10 +1311,52 @@ mod neon {
         vorrq_u64
     );
 
+    enum NeonJob<'a, 'b> {
+        U8(&'a [u8], NormIntU<'a, u8>, &'b mut [u64]),
+        U16(&'a [u16], NormIntU<'a, u16>, &'b mut [u64]),
+        U32(&'a [u32], NormIntU<'a, u32>, &'b mut [u64]),
+        U64(&'a [u64], NormIntU<'a, u64>, &'b mut [u64]),
+        F32(&'a [f32], PrimPred<'a, f32>, &'b mut [u64]),
+        F64(&'a [f64], PrimPred<'a, f64>, &'b mut [u64]),
+    }
+
+    #[inline(always)]
+    #[expect(unsafe_code)]
+    fn run_neon(job: NeonJob<'_, '_>) {
+        // SAFETY: [cpu-feature] baseline NEON is enabled by cfg.
+        unsafe {
+            match job {
+                NeonJob::U8(v, n, o) => core_u8(v, n, o),
+                NeonJob::U16(v, n, o) => core_u16(v, n, o),
+                NeonJob::U32(v, n, o) => core_u32(v, n, o),
+                NeonJob::U64(v, n, o) => core_u64(v, n, o),
+                NeonJob::F32(v, p, o) => core_f32(v, p, o),
+                NeonJob::F64(v, p, o) => core_f64(v, p, o),
+            }
+        }
+    }
+
+    fn run_u8(values: &[u8], norm: NormIntU<'_, u8>, out: &mut [u64]) {
+        run_neon(NeonJob::U8(values, norm, out));
+    }
+
+    fn run_u16(values: &[u16], norm: NormIntU<'_, u16>, out: &mut [u64]) {
+        run_neon(NeonJob::U16(values, norm, out));
+    }
+
+    fn run_u32(values: &[u32], norm: NormIntU<'_, u32>, out: &mut [u64]) {
+        run_neon(NeonJob::U32(values, norm, out));
+    }
+
+    fn run_u64(values: &[u64], norm: NormIntU<'_, u64>, out: &mut [u64]) {
+        run_neon(NeonJob::U64(values, norm, out));
+    }
+
     macro_rules! impl_neon_float {
-        ($width:ident, $fn_name:ident, $norm_fn:ident, $t:ty, $ld:ident, $dup:ident, $eq:ident, $le:ident, $ge:ident, $and:ident, $or:ident) => {
+        ($width:ident, $core:ident, $norm_fn:ident, $t:ty, $ld:ident, $dup:ident, $eq:ident, $le:ident, $ge:ident, $and:ident, $or:ident) => {
+            #[target_feature(enable = "neon")]
             #[inline(never)]
-            pub(super) fn $fn_name(values: &[$t], pred: PrimPred<'_, $t>, out: &mut [u64]) {
+            fn $core(values: &[$t], pred: PrimPred<'_, $t>, out: &mut [u64]) {
                 let norm = $norm_fn(pred);
                 match norm {
                     NormFloat::AlwaysFalse => {
@@ -1274,41 +1376,38 @@ mod neon {
                 let n_words = values.len().div_ceil(64);
                 assert!(out.len() >= n_words);
                 let (blocks, tail) = values.as_chunks::<64>();
-                // SAFETY: baseline NEON is always available on aarch64.
-                unsafe {
-                    match norm {
-                        NormFloat::Eq { val, inv } => {
-                            let c = $dup(val);
-                            let mask = inv_mask(inv);
-                            drive_full_blocks64(blocks, out, |blk| {
-                                neon_block!($width, $ld, blk, |x| $eq(x, c)) ^ mask
-                            });
+                match norm {
+                    NormFloat::Eq { val, inv } => {
+                        let c = $dup(val);
+                        let mask = inv_mask(inv);
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            *dst = neon_block!($width, $ld, blk, x, $eq(x, c)) ^ mask;
                         }
-                        NormFloat::BetweenInc { lo, hi } => {
-                            let (vlo, vhi) = ($dup(lo), $dup(hi));
-                            drive_full_blocks64(blocks, out, |blk| {
-                                neon_block!($width, $ld, blk, |x| $and($ge(x, vlo), $le(x, vhi)))
-                            });
-                        }
-                        NormFloat::SmallIn { set, inv } => {
-                            let k = set.len();
-                            let mask = inv_mask(inv);
-                            let mut cs = [$dup(set[0]); SMALL_IN_MAX];
-                            for i in 1..k {
-                                cs[i] = $dup(set[i]);
-                            }
-                            drive_full_blocks64(blocks, out, |blk| {
-                                neon_block!($width, $ld, blk, |x| {
-                                    let mut eq = $eq(x, cs[0]);
-                                    for c in &cs[1..k] {
-                                        eq = $or(eq, $eq(x, *c));
-                                    }
-                                    eq
-                                }) ^ mask
-                            });
-                        }
-                        _ => unreachable!(),
                     }
+                    NormFloat::BetweenInc { lo, hi } => {
+                        let (vlo, vhi) = ($dup(lo), $dup(hi));
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            *dst = neon_block!($width, $ld, blk, x, $and($ge(x, vlo), $le(x, vhi)));
+                        }
+                    }
+                    NormFloat::SmallIn { set, inv } => {
+                        let k = set.len();
+                        let mask = inv_mask(inv);
+                        let mut cs = [$dup(set[0]); SMALL_IN_MAX];
+                        for i in 1..k {
+                            cs[i] = $dup(set[i]);
+                        }
+                        for (dst, blk) in out[..blocks.len()].iter_mut().zip(blocks) {
+                            *dst = neon_block!($width, $ld, blk, x, {
+                                let mut eq = $eq(x, cs[0]);
+                                for c in &cs[1..k] {
+                                    eq = $or(eq, $eq(x, *c));
+                                }
+                                eq
+                            }) ^ mask;
+                        }
+                    }
+                    _ => unreachable!(),
                 }
                 if !tail.is_empty() {
                     out[blocks.len()] = tail_float(tail, norm);
@@ -1319,10 +1418,10 @@ mod neon {
 
     impl_neon_float!(
         w32,
-        match_f32,
+        core_f32,
         norm_f32,
         f32,
-        vld1q_f32,
+        load_f32x4,
         vdupq_n_f32,
         vceqq_f32,
         vcleq_f32,
@@ -1332,10 +1431,10 @@ mod neon {
     );
     impl_neon_float!(
         w64,
-        match_f64,
+        core_f64,
         norm_f64,
         f64,
-        vld1q_f64,
+        load_f64x2,
         vdupq_n_f64,
         vceqq_f64,
         vcleq_f64,
@@ -1343,6 +1442,14 @@ mod neon {
         vandq_u64,
         vorrq_u64
     );
+
+    pub(super) fn match_f32(values: &[f32], pred: PrimPred<'_, f32>, out: &mut [u64]) {
+        run_neon(NeonJob::F32(values, pred, out));
+    }
+
+    pub(super) fn match_f64(values: &[f64], pred: PrimPred<'_, f64>, out: &mut [u64]) {
+        run_neon(NeonJob::F64(values, pred, out));
+    }
 }
 
 macro_rules! impl_match_primitive {
@@ -1709,8 +1816,7 @@ mod tests {
             PrimPred::In(&set_i32),
             PrimPred::NotIn(&set_i32),
         ] {
-            // SAFETY: SSE2 is baseline on x86_64.
-            unsafe { x86::sse2_u32(cast_slice_bits(&v_i32), norm_i32(pred), &mut got) };
+            x86::sse2_u32(cast_slice_bits(&v_i32), norm_i32(pred), &mut got);
             match_words_scalar(&v_i32, &mut exp, |v| match_int_scalar(v, pred));
             assert_eq!(got, exp);
         }
@@ -1720,8 +1826,7 @@ mod tests {
             PrimPred::LtEq(u64::MAX / 2),
             PrimPred::In(&set_u64),
         ] {
-            // SAFETY: SSE2 is baseline on x86_64.
-            unsafe { x86::sse2_u64(&v_u64, norm_u64(pred), &mut got) };
+            x86::sse2_u64(&v_u64, norm_u64(pred), &mut got);
             match_words_scalar(&v_u64, &mut exp, |v| match_int_scalar(v, pred));
             assert_eq!(got, exp);
         }
@@ -1736,8 +1841,7 @@ mod tests {
             },
             PrimPred::NotNan,
         ] {
-            // SAFETY: SSE2 is baseline on x86_64.
-            unsafe { x86::sse2_f64(&v_f64, norm_f64(pred), &mut got) };
+            x86::sse2_f64(&v_f64, norm_f64(pred), &mut got);
             match_words_scalar(&v_f64, &mut exp, |v| match_float_scalar(v, pred));
             assert_eq!(got, exp);
         }

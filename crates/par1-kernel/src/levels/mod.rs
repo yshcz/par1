@@ -212,35 +212,32 @@ fn fill_reached_avx2_bmi2<I: Iterator<Item = u64>, C: CpuToken>(
     use std::arch::x86_64::*;
 
     let (chunks, tail) = def.as_chunks_mut::<32>();
-    // SAFETY: caller certifies `avx2,popcnt,bmi2`; each chunk is a valid 32-byte slice.
-    unsafe {
-        let marker_v = _mm256_set1_epi8(marker.cast_signed());
-        let lo_v = _mm256_set1_epi8(levels[0].cast_signed());
-        let hi_v = _mm256_set1_epi8(levels[1].cast_signed());
-        let byte_shuf = _mm256_setr_epi8(
-            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
-            3, 3, 3,
-        );
-        let bit_mask = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
-        for chunk in chunks {
-            let ptr = chunk.as_mut_ptr();
-            let cur = _mm256_loadu_si256(ptr.cast());
-            let is_reached = _mm256_cmpeq_epi8(cur, marker_v);
-            let reached_mask = _mm256_movemask_epi8(is_reached) as u32;
-            if reached_mask == 0 {
-                continue;
-            }
-            let bits = reservoir.take(reached_mask.count_ones(), token);
-            let placed = if reached_mask == u32::MAX {
-                bits
-            } else {
-                token.pdep_u64(u64::from(bits), u64::from(reached_mask)) as u32
-            };
-            let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(placed.cast_signed()), byte_shuf);
-            let bit_set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bit_mask), bit_mask);
-            let filled = _mm256_blendv_epi8(lo_v, hi_v, bit_set);
-            _mm256_storeu_si256(ptr.cast(), _mm256_blendv_epi8(cur, filled, is_reached));
+    let marker_v = _mm256_set1_epi8(marker.cast_signed());
+    let lo_v = _mm256_set1_epi8(levels[0].cast_signed());
+    let hi_v = _mm256_set1_epi8(levels[1].cast_signed());
+    let byte_shuf = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    );
+    let bit_mask = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
+    for chunk in chunks {
+        let cur = crate::simd_cmp::x86::load_m256i(chunk);
+        let is_reached = _mm256_cmpeq_epi8(cur, marker_v);
+        let reached_mask = _mm256_movemask_epi8(is_reached) as u32;
+        if reached_mask == 0 {
+            continue;
         }
+        let bits = reservoir.take(reached_mask.count_ones(), token);
+        let placed = if reached_mask == u32::MAX {
+            bits
+        } else {
+            token.pdep_u64(u64::from(bits), u64::from(reached_mask)) as u32
+        };
+        let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(placed.cast_signed()), byte_shuf);
+        let bit_set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bit_mask), bit_mask);
+        let filled = _mm256_blendv_epi8(lo_v, hi_v, bit_set);
+        let out = _mm256_blendv_epi8(cur, filled, is_reached);
+        crate::simd_cmp::x86::store_m256i(chunk, out);
     }
     fill_reached_scalar(tail, marker, reservoir, levels, token);
 }
@@ -275,7 +272,8 @@ pub fn fill_reached_levels(
             let mut reservoir = new_reservoir(self.reach, self.valid);
             #[cfg(target_arch = "x86_64")]
             if C::HAS_FAST_BMI2 {
-                // SAFETY: `C::HAS_FAST_BMI2` certifies `avx2,popcnt,bmi2`.
+                #[expect(unsafe_code, reason = "AVX2/POPCNT/BMI2 witness dispatch")]
+                // SAFETY: [cpu-feature] `C::HAS_FAST_BMI2` certifies `avx2,popcnt,bmi2`.
                 unsafe {
                     fill_reached_avx2_bmi2(
                         self.def,

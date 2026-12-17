@@ -26,14 +26,11 @@
 //! bounded by its length: callers bound the counts they ask for by their batch
 //! size.
 
-use std::mem::MaybeUninit;
-
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBuilder;
 
 use crate::bitpack::{BitPackedSlice, Lane, low_bits};
-use crate::buffers::reserve;
 
 /// Run yielded by [`HybridDecoder::for_each_narrow_run`], distinguishing
 /// group-aligned bit-packed slices (`offset == 0`) from residual shifted runs.
@@ -147,6 +144,14 @@ fn value_too_wide(value: u32, bit_width: u8) -> ParquetError {
 
 fn eof_values(n: usize) -> ParquetError {
     eof(&format!("{n} values"))
+}
+
+#[cold]
+#[inline(never)]
+fn bit_width_exceeds(bit_width: u8, max_width: u8) -> ParquetError {
+    ParquetError::general_fmt(format_args!(
+        "bit width {bit_width} exceeds {max_width} bits"
+    ))
 }
 
 /// Splits a block of the RLE / bit-packing hybrid encoding behind its 4-byte
@@ -750,31 +755,73 @@ impl<'a> HybridDecoder<'a> {
         out: &mut Vec<T>,
         check: impl FnOnce(u32) -> Result<()>,
     ) -> Result<u32> {
-        reserve(out, n)?;
-        let len = out.len();
-        let max = self.decode_to::<T, MAX>(&mut out.spare_capacity_mut()[..n])?;
-        check(max)?;
-        // SAFETY: `decode_to` succeeded, so it wrote the `n` elements after
-        // the first `len`
-        unsafe { out.set_len(len + n) };
+        if self.bit_width > T::MAX_WIDTH {
+            return Err(bit_width_exceeds(self.bit_width, T::MAX_WIDTH));
+        }
+        struct DecodeFiller<'a, 'b, T: Lane, F, const MAX: bool> {
+            decoder: &'b mut HybridDecoder<'a>,
+            n: usize,
+            check: F,
+            _marker: std::marker::PhantomData<T>,
+        }
+        impl<T: Lane, F: FnOnce(u32) -> Result<()>, const MAX: bool>
+            crate::buffers::InitFiller<T, u32, ParquetError> for DecodeFiller<'_, '_, T, F, MAX>
+        {
+            #[inline(always)]
+            fn fill(self, cursor: &mut crate::buffers::InitCursor<'_, T>) -> Result<u32> {
+                let max = self.decoder.decode_cursor::<T, MAX>(self.n, cursor)?;
+                (self.check)(max)?;
+                Ok(max)
+            }
+        }
+        crate::buffers::try_extend_with_filler(
+            out,
+            n,
+            DecodeFiller::<T, _, MAX> {
+                decoder: self,
+                n,
+                check,
+                _marker: std::marker::PhantomData,
+            },
+        )
+    }
+
+    /// Appends the next `n` values into `cursor`, returning their maximum if
+    /// `MAX` (else at most it).
+    #[inline(always)]
+    pub(crate) fn decode_cursor<T: Lane, const MAX: bool>(
+        &mut self,
+        n: usize,
+        cursor: &mut crate::buffers::InitCursor<'_, T>,
+    ) -> Result<u32> {
+        if self.bit_width > T::MAX_WIDTH {
+            return Err(bit_width_exceeds(self.bit_width, T::MAX_WIDTH));
+        }
+        let mut max = 0;
+        let mut left = n;
+        while left > 0 {
+            let Some(run) = self.next_run(left)? else {
+                return Err(eof_values(n));
+            };
+            let k = run.len().min(left);
+            match run {
+                Run::Rle { value, .. } => {
+                    cursor.write_fill(k, T::from_u32(value));
+                    max = max.max(value);
+                }
+                Run::BitPacked { data, offset, .. } => {
+                    let m = cursor.unpack_lane::<MAX>(self.bit_width, data, offset, k);
+                    max = max.max(m);
+                }
+            }
+            left -= k;
+        }
         Ok(max)
     }
 
-    /// Writes the next `dst.len()` values to `dst`, and returns their maximum if
-    /// `MAX` (else at most it). On success every element of `dst` is written.
+    /// Writes the next `dst.len()` `u32` values into `dst` and returns their maximum.
     #[inline]
-    pub(crate) fn decode_to<T: Lane, const MAX: bool>(
-        &mut self,
-        dst: &mut [MaybeUninit<T>],
-    ) -> Result<u32> {
-        if self.bit_width > T::MAX_WIDTH {
-            return Err(ParquetError::general_fmt(format_args!(
-                "bit width {} exceeds {} bits",
-                self.bit_width,
-                T::MAX_WIDTH
-            )));
-        }
-
+    pub(crate) fn decode_u32_slice_max(&mut self, dst: &mut [u32]) -> Result<u32> {
         let n = dst.len();
         let mut max = 0;
         let mut rest = dst;
@@ -782,23 +829,20 @@ impl<'a> HybridDecoder<'a> {
             let Some(run) = self.next_run(rest.len())? else {
                 return Err(eof_values(n));
             };
-
             let k = run.len().min(rest.len());
             let (d, tail) = std::mem::take(&mut rest).split_at_mut(k);
             match run {
                 Run::Rle { value, .. } => {
-                    d.fill(MaybeUninit::new(T::from_u32(value)));
+                    d.fill(value);
                     max = max.max(value);
                 }
                 Run::BitPacked { data, offset, .. } => {
-                    let m = T::unpack_stream_uninit::<MAX>(self.bit_width, data, offset, d);
+                    let m = crate::bitpack::unpack_stream_max(self.bit_width, data, offset, d);
                     max = max.max(m);
                 }
             }
-
             rest = tail;
         }
-
         Ok(max)
     }
 
