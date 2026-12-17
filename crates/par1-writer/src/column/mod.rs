@@ -147,6 +147,12 @@ struct LevelSpan {
     level_range: std::ops::Range<usize>,
 }
 
+pub(super) struct PageStream<'a> {
+    write: &'a mut dyn FnMut(&[u8]) -> Result<()>,
+    written: u64,
+    dict_written: bool,
+}
+
 impl ColumnEncoder {
     /// Creates an encoder for the leaf column `descr` of the IR `field`,
     /// the leaf's own field: for a column nested in a struct, list or map,
@@ -252,16 +258,49 @@ impl ColumnEncoder {
     /// Writes the rows `start..end` of a `leaf` that passed [`Self::check`].
     pub(crate) fn write_range(&mut self, leaf: &WriteLeaf, start: usize, end: usize) -> Result<()> {
         self.check_usable()?;
-        let result = match leaf.levels() {
-            None => self.write_rows(leaf.data(), start, end),
-            Some(levels) => {
-                let level = levels.level(start);
-                self.write_nested(leaf.data(), levels, start, end, level)
-            }
-        };
-
+        let result = self.write_range_inner(leaf, start, end, None);
         self.failed = result.is_err();
         result
+    }
+
+    /// Encodes a complete single-batch column chunk covering `start..end`,
+    /// streaming the frozen dictionary page (if any) and flushed data pages to
+    /// `write` as soon as the encoder enters fallback mode so large chunks reuse
+    /// a single page segment buffer.
+    pub(crate) fn encode_chunk_streamed(
+        &mut self,
+        leaf: &WriteLeaf,
+        start: usize,
+        end: usize,
+        write: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<(u64, EncodedChunk)> {
+        self.check_usable()?;
+        let mut stream = PageStream {
+            write,
+            written: 0,
+            dict_written: false,
+        };
+        let result = self
+            .write_range_inner(leaf, start, end, Some(&mut stream))
+            .and_then(|()| self.close_chunk_inner(Some(&mut stream)));
+        self.failed = result.is_err();
+        result.map(|chunk| (stream.written, chunk))
+    }
+
+    fn write_range_inner(
+        &mut self,
+        leaf: &WriteLeaf,
+        start: usize,
+        end: usize,
+        stream: Option<&mut PageStream<'_>>,
+    ) -> Result<()> {
+        match leaf.levels() {
+            None => self.write_rows(leaf.data(), start, end, stream),
+            Some(levels) => {
+                let level = levels.level(start);
+                self.write_nested(leaf.data(), levels, start, end, level, stream)
+            }
+        }
     }
 
     /// Returns an error if an earlier encoding error poisoned this encoder
@@ -287,6 +326,7 @@ impl ColumnEncoder {
         array: &Arc<LeafColumnData>,
         mut offset: usize,
         end: usize,
+        mut stream: Option<&mut PageStream<'_>>,
     ) -> Result<()> {
         while offset < end {
             let page_rows = self.values.page_rows();
@@ -294,11 +334,11 @@ impl ColumnEncoder {
             let (rows, values) = match self.values.step(array.as_ref(), offset, cap, false)? {
                 Step::Took { rows, values } => (rows, values),
                 Step::FlushPage => {
-                    self.flush_page()?;
+                    self.flush_page(stream.as_deref_mut())?;
                     continue;
                 }
                 Step::Check => {
-                    self.check_dictionary()?;
+                    self.check_dictionary(stream.as_deref_mut())?;
                     continue;
                 }
             };
@@ -318,11 +358,11 @@ impl ColumnEncoder {
             offset += rows;
 
             if self.values.check_due() {
-                self.check_dictionary()?;
+                self.check_dictionary(stream.as_deref_mut())?;
             }
 
             if self.page.rows == self.values.page_rows() {
-                self.flush_page()?;
+                self.flush_page(stream.as_deref_mut())?;
             }
         }
 
@@ -330,7 +370,10 @@ impl ColumnEncoder {
     }
 
     /// Acts on the value encoder's dictionary check, and returns its decision.
-    fn check_dictionary(&mut self) -> Result<Decision> {
+    pub(super) fn check_dictionary(
+        &mut self,
+        mut stream: Option<&mut PageStream<'_>>,
+    ) -> Result<Decision> {
         let decision = self.values.check();
 
         match decision {
@@ -344,20 +387,33 @@ impl ColumnEncoder {
 
                 if self.nested.is_none() {
                     for s in &segments {
-                        self.write_rows(&s.array, s.offset, s.offset + s.len)?;
+                        self.write_rows(
+                            &s.array,
+                            s.offset,
+                            s.offset + s.len,
+                            stream.as_deref_mut(),
+                        )?;
                     }
                 }
 
                 for s in &spans {
                     let (rows, level) = (s.rows.clone(), s.level_range.start);
-                    self.write_nested(&s.array, &s.levels, rows.start, rows.end, level)?;
+                    self.write_nested(
+                        &s.array,
+                        &s.levels,
+                        rows.start,
+                        rows.end,
+                        level,
+                        stream.as_deref_mut(),
+                    )?;
                 }
             }
             Decision::Fallback => {
                 if self.page.levels > 0 {
-                    self.flush_page()?;
+                    self.flush_page(stream.as_deref_mut())?;
                 }
                 self.values.switch_to_fallback();
+                self.maybe_stream_pages(stream)?;
             }
         }
 
@@ -427,11 +483,22 @@ impl ColumnEncoder {
     }
 
     fn close_chunk(&mut self) -> Result<EncodedChunk> {
+        self.close_chunk_inner(None)
+    }
+
+    fn close_chunk_inner(
+        &mut self,
+        mut stream: Option<&mut PageStream<'_>>,
+    ) -> Result<EncodedChunk> {
         if self.page.levels > 0 {
-            self.flush_page()?;
+            self.flush_page(stream.as_deref_mut())?;
         }
 
-        let dictionary = self.write_dictionary_page()?;
+        let dictionary = if stream.as_deref().is_some_and(|s| s.dict_written) {
+            (Vec::new(), 0..0)
+        } else {
+            self.write_dictionary_page()?
+        };
         let bloom = self.bloom_for_dictionary_chunks || self.chunk.has_non_dictionary_page();
         let summary = self.values.take_summary(bloom)?;
         let pages = self.store.take();
@@ -478,8 +545,9 @@ impl ColumnEncoder {
         self.store.recycle(pages);
     }
 
-    /// Encodes the open page into the chunk store and records it.
-    fn flush_page(&mut self) -> Result<()> {
+    /// Encodes the open page into the chunk store, records it, and streams buffered
+    /// pages immediately when `stream` is attached and the dictionary is finalized.
+    pub(super) fn flush_page(&mut self, stream: Option<&mut PageStream<'_>>) -> Result<()> {
         let counts = PageCounts {
             rows: self.page.rows,
             levels: self.page.levels,
@@ -495,7 +563,32 @@ impl ColumnEncoder {
         self.page.clear();
         let page = result?;
         self.chunk
-            .record_data_page(page, counts, histograms?, self.values.as_ref())
+            .record_data_page(page, counts, histograms?, self.values.as_ref())?;
+        self.maybe_stream_pages(stream)
+    }
+
+    fn maybe_stream_pages(&mut self, stream: Option<&mut PageStream<'_>>) -> Result<()> {
+        let Some(stream) = stream else {
+            return Ok(());
+        };
+        if !self.values.dictionary_finalized() {
+            return Ok(());
+        }
+        if !stream.dict_written {
+            stream.dict_written = true;
+            let (dict_buf, range) = self.write_dictionary_page()?;
+            if !range.is_empty() {
+                (stream.write)(&dict_buf[range.clone()])?;
+                stream.written += range.len() as u64;
+            }
+            if dict_buf.capacity() > self.spare_dictionary.capacity() {
+                self.spare_dictionary = SegmentBuf::from_vec(dict_buf);
+            }
+        }
+        if self.store.buffered_len() > 0 {
+            stream.written += self.store.drain_into(&mut *stream.write)?;
+        }
+        Ok(())
     }
 }
 

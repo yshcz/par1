@@ -317,6 +317,10 @@ impl<B: DictFallbackBackend> ValueEncoder for DictFallbackEncoder<B> {
         self.dict.dictionary_page()
     }
 
+    fn dictionary_finalized(&self) -> bool {
+        self.dict.is_fallback()
+    }
+
     fn index_order(&self) -> IndexOrder {
         self.backend.index_order()
     }

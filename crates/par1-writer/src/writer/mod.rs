@@ -224,6 +224,12 @@ impl EncoderState {
         Ok(())
     }
 
+    pub(super) fn can_stream_full_row_group(&self, take: usize) -> bool {
+        self.buffered_rows == 0
+            && self.max_row_group_bytes.is_none()
+            && self.max_row_group_rows.is_some_and(|max| take == max)
+    }
+
     pub(super) fn is_row_group_full(&self) -> bool {
         let full_rows = self
             .max_row_group_rows

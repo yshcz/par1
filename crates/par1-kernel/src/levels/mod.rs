@@ -6,15 +6,306 @@
 //! runs are LSB-first, so a mixed 64-bit word of a bitmap is copied as eight
 //! bit-packed bytes, and all-valid / all-null words become RLE runs.
 
+use par1_ir::BitSlice;
 use par1_ir::bit::BitChunks;
 
 use crate::bitpack::low_bits;
+use crate::dispatch::{CpuToken, KernelRunner};
 
 mod decode;
 pub mod mask;
 pub mod nested;
 
 pub use decode::LevelDecoder;
+
+/// Streaming FIFO reservoir of validity bits filtered by an optional reachability bitmap.
+struct BitReservoir<I> {
+    v_iter: I,
+    r_iter: Option<I>,
+    v_rem: u64,
+    r_rem: u64,
+    rem_len: usize,
+    rem_fed: bool,
+    buf: u128,
+    avail: u32,
+}
+
+#[inline(always)]
+fn new_reservoir<'a>(
+    reach: Option<BitSlice<'a>>,
+    valid: BitSlice<'a>,
+) -> BitReservoir<impl Iterator<Item = u64> + 'a> {
+    let vc = BitChunks::new(valid.bytes(), valid.offset(), valid.len());
+    let (r_iter, r_rem) = match reach {
+        Some(r) => {
+            assert_eq!(r.len(), valid.len(), "reach and valid length mismatch");
+            let rc = BitChunks::new(r.bytes(), r.offset(), r.len());
+            (Some(rc.iter()), rc.remainder_bits())
+        }
+        None => (None, 0),
+    };
+    BitReservoir {
+        v_iter: vc.iter(),
+        r_iter,
+        v_rem: vc.remainder_bits(),
+        r_rem,
+        rem_len: vc.remainder_len(),
+        rem_fed: false,
+        buf: 0,
+        avail: 0,
+    }
+}
+
+impl<I: Iterator<Item = u64>> BitReservoir<I> {
+    #[inline(always)]
+    fn refill<C: CpuToken>(&mut self, need: u32, token: C) {
+        debug_assert!(need <= 32);
+        while self.avail < need {
+            let (bits, count) = if let Some(vw) = self.v_iter.next() {
+                if let Some(r_iter) = &mut self.r_iter {
+                    let rw = r_iter.next().expect("reach and valid have equal length");
+                    if rw == 0 {
+                        continue;
+                    }
+                    if rw == u64::MAX {
+                        (vw, 64)
+                    } else {
+                        (token.pext_u64(vw, rw), rw.count_ones())
+                    }
+                } else {
+                    (vw, 64)
+                }
+            } else {
+                assert!(!self.rem_fed, "each reached entry has a slot");
+                self.rem_fed = true;
+                let mask = if self.rem_len == 0 {
+                    0
+                } else {
+                    (1u64 << self.rem_len) - 1
+                };
+                let vw = self.v_rem & mask;
+                if self.r_iter.is_some() {
+                    let rw = self.r_rem & mask;
+                    (token.pext_u64(vw, rw), rw.count_ones())
+                } else {
+                    (vw, self.rem_len as u32)
+                }
+            };
+            debug_assert!(self.avail + count <= 128);
+            self.buf |= u128::from(bits) << self.avail;
+            self.avail += count;
+        }
+    }
+
+    #[inline(always)]
+    fn take<C: CpuToken>(&mut self, need: u32, token: C) -> u32 {
+        debug_assert!((1..=32).contains(&need));
+        if self.avail < need {
+            self.refill(need, token);
+        }
+        let raw = self.buf as u32;
+        self.buf >>= need;
+        self.avail -= need;
+        if need == 32 {
+            raw
+        } else {
+            raw & ((1u32 << need) - 1)
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn is_exhausted(&mut self) -> bool {
+        if self.avail != 0 {
+            return false;
+        }
+        for _ in self.v_iter.by_ref() {
+            if let Some(r_iter) = &mut self.r_iter {
+                if r_iter.next().unwrap_or(0) != 0 {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if !self.rem_fed && self.rem_len != 0 {
+            let mask = (1u64 << self.rem_len) - 1;
+            return self.r_iter.is_some() && (self.r_rem & mask) == 0;
+        }
+        true
+    }
+}
+
+static BYTE_SPREAD: [u64; 256] = {
+    let mut table = [0u64; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut bit = 0;
+        while bit < 8 {
+            table[i] |= (((i >> bit) & 1) as u64) << (bit * 8);
+            bit += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn eq_marker_bytes(word: u64, marker: u8) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let x = word ^ (u64::from(marker) * ONES);
+    let high = !(((x & LOW) + LOW) | x | LOW);
+    (high >> 7) * 0xff
+}
+
+#[inline(always)]
+fn fill_reached_scalar<I: Iterator<Item = u64>, C: CpuToken>(
+    def: &mut [u8],
+    marker: u8,
+    reservoir: &mut BitReservoir<I>,
+    levels: [u8; 2],
+    token: C,
+) {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let base = u64::from(levels[0]) * ONES;
+    let (chunks, tail) = def.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let eq = eq_marker_bytes(u64::from_le_bytes(*chunk), marker);
+        if eq == 0 {
+            continue;
+        }
+        if eq == u64::MAX {
+            let byte = reservoir.take(8, token) as usize;
+            let sel = BYTE_SPREAD[byte] * 0xff;
+            let hi = u64::from(levels[1]) * ONES;
+            *chunk = ((base & !sel) | (hi & sel)).to_le_bytes();
+            continue;
+        }
+        let need = (eq & ONES).count_ones();
+        let bits = reservoir.take(need, token);
+        let mut used = 0u32;
+        for d in chunk {
+            let hit = *d == marker;
+            if hit {
+                *d = levels[((bits >> used) & 1) as usize];
+                used += 1;
+            }
+        }
+    }
+    for d in tail {
+        if *d == marker {
+            *d = levels[reservoir.take(1, token) as usize];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,bmi2")]
+#[inline]
+fn fill_reached_avx2_bmi2<I: Iterator<Item = u64>, C: CpuToken>(
+    def: &mut [u8],
+    marker: u8,
+    reservoir: &mut BitReservoir<I>,
+    levels: [u8; 2],
+    token: C,
+) {
+    use std::arch::x86_64::*;
+
+    let (chunks, tail) = def.as_chunks_mut::<32>();
+    // SAFETY: caller certifies `avx2,popcnt,bmi2`; each chunk is a valid 32-byte slice.
+    unsafe {
+        let marker_v = _mm256_set1_epi8(marker.cast_signed());
+        let lo_v = _mm256_set1_epi8(levels[0].cast_signed());
+        let hi_v = _mm256_set1_epi8(levels[1].cast_signed());
+        let byte_shuf = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
+            3, 3, 3,
+        );
+        let bit_mask = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
+        for chunk in chunks {
+            let ptr = chunk.as_mut_ptr();
+            let cur = _mm256_loadu_si256(ptr.cast());
+            let is_reached = _mm256_cmpeq_epi8(cur, marker_v);
+            let reached_mask = _mm256_movemask_epi8(is_reached) as u32;
+            if reached_mask == 0 {
+                continue;
+            }
+            let bits = reservoir.take(reached_mask.count_ones(), token);
+            let placed = if reached_mask == u32::MAX {
+                bits
+            } else {
+                token.pdep_u64(u64::from(bits), u64::from(reached_mask)) as u32
+            };
+            let bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(placed.cast_signed()), byte_shuf);
+            let bit_set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bit_mask), bit_mask);
+            let filled = _mm256_blendv_epi8(lo_v, hi_v, bit_set);
+            _mm256_storeu_si256(ptr.cast(), _mm256_blendv_epi8(cur, filled, is_reached));
+        }
+    }
+    fill_reached_scalar(tail, marker, reservoir, levels, token);
+}
+
+/// Replaces each byte in `def` equal to `reached_marker` with `levels[bit]` drawn
+/// sequentially from the validity bits of `valid` at positions where `reach` is set
+/// (or every position of `valid` when `reach` is `None`).
+///
+/// # Panics
+///
+/// Panics if `reach` is present with a different length than `valid`, or if `def`
+/// contains more `reached_marker` bytes than reached slots in `valid`.
+pub fn fill_reached_levels(
+    def: &mut [u8],
+    reached_marker: u8,
+    reach: Option<BitSlice<'_>>,
+    valid: BitSlice<'_>,
+    levels: [u8; 2],
+) {
+    struct Runner<'a> {
+        def: &'a mut [u8],
+        marker: u8,
+        reach: Option<BitSlice<'a>>,
+        valid: BitSlice<'a>,
+        levels: [u8; 2],
+    }
+    impl KernelRunner for Runner<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn run<C: CpuToken>(self, token: C) {
+            let mut reservoir = new_reservoir(self.reach, self.valid);
+            #[cfg(target_arch = "x86_64")]
+            if C::HAS_FAST_BMI2 {
+                // SAFETY: `C::HAS_FAST_BMI2` certifies `avx2,popcnt,bmi2`.
+                unsafe {
+                    fill_reached_avx2_bmi2(
+                        self.def,
+                        self.marker,
+                        &mut reservoir,
+                        self.levels,
+                        token,
+                    );
+                }
+                #[cfg(debug_assertions)]
+                assert!(reservoir.is_exhausted(), "unconsumed reached slots");
+                return;
+            }
+            fill_reached_scalar(self.def, self.marker, &mut reservoir, self.levels, token);
+            #[cfg(debug_assertions)]
+            assert!(reservoir.is_exhausted(), "unconsumed reached slots");
+        }
+    }
+    let use_simd = !cfg!(miri) && def.len() >= 32;
+    crate::dispatch_tiers!(
+        Runner {
+            def,
+            marker: reached_marker,
+            reach,
+            valid,
+            levels,
+        };
+        when use_simd => Avx2FastBmi2, Baseline
+    );
+}
 
 /// Position of the `k`th row start after `from`, or `rep.len()` if there
 /// are fewer. Level `from` starts the first row skipped; `k == 0` returns
@@ -822,6 +1113,86 @@ mod tests {
                             skip_rows(&rep, from, k),
                             expected,
                             "len={len}, pattern={pattern}, from={from}, k={k}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_reached_levels_matches_scalar() {
+        const MARKER: u8 = u8::MAX;
+        let fill_ref =
+            |def: &mut [u8], reach: Option<BitSlice<'_>>, valid: BitSlice<'_>, lv: [u8; 2]| {
+                let mut slots = (0..valid.len()).filter(|&i| reach.is_none_or(|r| r.is_valid(i)));
+                for d in def.iter_mut().filter(|d| **d == MARKER) {
+                    let s = slots.next().unwrap();
+                    *d = lv[usize::from(valid.is_valid(s))];
+                }
+                assert_eq!(slots.next(), None);
+            };
+        for def_len in [0, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 130, 317] {
+            for v_off in [0, 3, 7] {
+                for r_off in [0, 5] {
+                    for mode in [0u8, 1, 2, 3] {
+                        let base_def: Vec<u8> = (0..def_len)
+                            .map(|i| match mode {
+                                0 => MARKER,
+                                1 => 1,
+                                2 if (i * 7 + 3) % 5 != 0 => MARKER,
+                                3 if (i * 13 + 1) % 11 == 0 => MARKER,
+                                _ => (i % 4) as u8,
+                            })
+                            .collect();
+                        let reached_cnt = base_def
+                            .iter()
+                            .fold(0usize, |n, &d| n + usize::from(d == MARKER));
+                        // Dense (`reach = None`).
+                        let v_bytes: Vec<u8> = (0..(v_off + reached_cnt).div_ceil(8) + 1)
+                            .map(|i| ((i * 53 + 17) & 0xff) as u8)
+                            .collect();
+                        let valid = BitSlice::try_new(&v_bytes, v_off, reached_cnt).unwrap();
+                        let mut got = base_def.clone();
+                        let mut want = base_def.clone();
+                        fill_reached_levels(&mut got, MARKER, None, valid, [2, 3]);
+                        fill_ref(&mut want, None, valid, [2, 3]);
+                        assert_eq!(got, want, "dense len={def_len} v_off={v_off} mode={mode}");
+
+                        // Filtered (`reach = Some`, including reversed level pair and all-zero words).
+                        let mut reach_bits = Vec::new();
+                        let mut placed = 0usize;
+                        let mut idx = 0usize;
+                        while placed < reached_cnt {
+                            let set = if idx / 64 == 1 {
+                                false
+                            } else {
+                                !(idx * 11 + 3).is_multiple_of(3)
+                            };
+                            reach_bits.push(set);
+                            placed += usize::from(set);
+                            idx += 1;
+                        }
+                        reach_bits.extend([false; 9]);
+                        let slot_len = reach_bits.len();
+                        let mut r_bytes = vec![0u8; (r_off + slot_len).div_ceil(8) + 1];
+                        for (i, &bit) in reach_bits.iter().enumerate() {
+                            if bit {
+                                r_bytes[(r_off + i) >> 3] |= 1 << ((r_off + i) & 7);
+                            }
+                        }
+                        let v_bytes2: Vec<u8> = (0..(v_off + slot_len).div_ceil(8) + 1)
+                            .map(|i| ((i * 97 + 11) & 0xff) as u8)
+                            .collect();
+                        let reach = BitSlice::try_new(&r_bytes, r_off, slot_len).unwrap();
+                        let valid2 = BitSlice::try_new(&v_bytes2, v_off, slot_len).unwrap();
+                        let mut got2 = base_def.clone();
+                        let mut want2 = base_def.clone();
+                        fill_reached_levels(&mut got2, MARKER, Some(reach), valid2, [5, 2]);
+                        fill_ref(&mut want2, Some(reach), valid2, [5, 2]);
+                        assert_eq!(
+                            got2, want2,
+                            "reach len={def_len} v_off={v_off} r_off={r_off}"
                         );
                     }
                 }
