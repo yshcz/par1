@@ -3,11 +3,11 @@
 //! fixed-width scans), host-side fallback execution, adaptive filter
 //! reordering, and live-column mask compaction.
 
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::bit::{BitChunks, low_bits};
 use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, Validity};
@@ -821,25 +821,12 @@ impl RowGroupState {
                 let next_pos = match rel_pos {
                     Some(mut pos) => {
                         debug_assert_eq!(pos.len(), rel_len);
-                        let mut write = 0usize;
-                        rel_sel.for_each_run(|run| {
-                            for r in run {
-                                pos[write] = pos[r];
-                                write += 1;
-                            }
-                        });
-                        pos.truncate(write);
+                        compact_u16_in_place(&mut pos, rel_sel);
                         pos
                     }
                     None => {
                         debug_assert_eq!(col.len(), rel_len);
-                        let mut pos = Vec::with_capacity(next_len);
-                        rel_sel.for_each_run(|run| {
-                            for r in run {
-                                pos.push(r as u16);
-                            }
-                        });
-                        pos
+                        collect_u16_positions(next_len, rel_sel)
                     }
                 };
                 let is_view = matches!(
@@ -956,10 +943,99 @@ impl RelativeMask<'_> {
     }
 
     #[inline]
-    fn for_each_run(self, mut f: impl FnMut(Range<usize>)) {
+    fn for_each_word(self, mut f: impl FnMut(usize, u64)) {
         match self {
-            Self::View(view) => view.iter_runs().for_each(f),
-            Self::Borrowed { mask, .. } => mask.valid_runs().for_each(|(s, e)| f(s..e)),
+            Self::View(SelectionView::Empty(_)) => {}
+            Self::View(SelectionView::All(len)) => {
+                let full = len / 64;
+                for wi in 0..full {
+                    f(wi * 64, u64::MAX);
+                }
+                let rem = len % 64;
+                if rem > 0 {
+                    f(full * 64, low_bits(rem as u32));
+                }
+            }
+            Self::View(SelectionView::Mask(mask)) => {
+                if mask.bit_offset() == 0 {
+                    let words = mask.words();
+                    let full = mask.len() / 64;
+                    for (wi, &word) in words[..full].iter().enumerate() {
+                        f(wi * 64, word);
+                    }
+                    let rem = mask.len() % 64;
+                    if rem > 0 {
+                        f(full * 64, words[full] & low_bits(rem as u32));
+                    }
+                } else {
+                    let mut base = 0usize;
+                    while base < mask.len() {
+                        let (word, width) = mask.word_at(base);
+                        f(base, word);
+                        base += width;
+                    }
+                }
+            }
+            Self::Borrowed { mask, .. } => {
+                let chunks = BitChunks::new(mask.bytes(), mask.offset(), mask.len());
+                let full = chunks.chunk_len();
+                for (wi, word) in chunks.iter().enumerate() {
+                    f(wi * 64, word);
+                }
+                let rem = chunks.remainder_len();
+                if rem > 0 {
+                    f(full * 64, chunks.remainder_bits() & low_bits(rem as u32));
+                }
+            }
         }
     }
+}
+
+/// Compacts deferred `u16` row positions in place across set bit words of
+/// `rel_sel`, avoiding per-bit run stitching on scattered filter masks.
+#[inline]
+fn compact_u16_in_place(pos: &mut Vec<u16>, rel_sel: RelativeMask<'_>) {
+    let mut write = 0usize;
+    rel_sel.for_each_word(|base, mut word| {
+        if word == 0 {
+            return;
+        }
+        if word == u64::MAX {
+            if write != base {
+                pos.copy_within(base..base + 64, write);
+            }
+            write += 64;
+            return;
+        }
+        while word != 0 {
+            let tz = word.trailing_zeros() as usize;
+            pos[write] = pos[base + tz];
+            write += 1;
+            word &= word - 1;
+        }
+    });
+    pos.truncate(write);
+}
+
+/// Collects ascending set bit indices (`< 65_536`) of `rel_sel` via a 64-entry
+/// stack buffer so each 64-bit word performs one slice extend without per-bit
+/// capacity checks.
+#[inline]
+fn collect_u16_positions(next_len: usize, rel_sel: RelativeMask<'_>) -> Vec<u16> {
+    let mut pos = Vec::with_capacity(next_len);
+    let mut tmp = [0u16; 64];
+    rel_sel.for_each_word(|base, mut word| {
+        if word == 0 {
+            return;
+        }
+        let mut n = 0usize;
+        while word != 0 {
+            tmp[n & 63] = (base + word.trailing_zeros() as usize) as u16;
+            n += 1;
+            word &= word - 1;
+        }
+        pos.extend_from_slice(&tmp[..n]);
+    });
+    debug_assert_eq!(pos.len(), next_len);
+    pos
 }

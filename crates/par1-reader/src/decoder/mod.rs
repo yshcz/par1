@@ -64,6 +64,25 @@ use row_group::{
 /// slices, ordinary decoder state, and spare hash table capacity are excluded.
 const MAX_DICT_FILTER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum `(row_group, leaf)` bloom-filter targets loaded together in one
+/// remote round when prefetching ahead of the front row group.
+const MAX_BATCHED_BLOOM_TARGETS: usize = 64;
+
+/// Maximum aggregate compressed bloom-filter bytes batched across upcoming row
+/// groups in one remote round (further capped by `ReadSettings::prefetch_bytes`).
+const MAX_BATCHED_BLOOM_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Returns `IoIntent::Required` for bloom requests belonging to `front_rg` and
+/// `IoIntent::Prefetch` for lookahead bloom requests belonging to later row groups.
+#[inline]
+fn bloom_request_intent(front_rg: usize, req: &IoRequest) -> IoIntent {
+    if req.row_group == u32::try_from(front_rg).ok() {
+        IoIntent::Required
+    } else {
+        IoIntent::Prefetch
+    }
+}
+
 /// The settings [`ReadOptions`](crate::ReadOptions) gathers, read by the
 /// [`FileDecoder`].
 #[derive(Debug, Clone)]
@@ -288,6 +307,9 @@ pub struct FileDecoder {
     ledger: RequestLedger<ReqKey>,
     /// The counters of finished and reported row group decoders, and of skips.
     metrics: DecodeMetrics,
+    /// Cached whole-SBBF bloom filters prefetched for upcoming row groups so
+    /// remote reads probe consecutive row groups in batched rounds.
+    bloom_cache: HashMap<(usize, usize), par1_format::bloom_filter::Sbbf>,
     /// Reusable payload and validity buffer pool retained across row groups
     /// for [`Self::poll_batch_into`].
     pool: BufPool,
@@ -350,6 +372,7 @@ impl FileDecoder {
             active: ActiveRowGroup::Idle,
             ledger: RequestLedger::new(),
             metrics: DecodeMetrics::default(),
+            bloom_cache: HashMap::new(),
             pool: BufPool::new(),
         }
     }
@@ -419,10 +442,15 @@ impl FileDecoder {
                 if let ActiveRowGroup::Bloom(stage) = &mut self.active
                     && stage.plan_idx == plan_idx
                 {
+                    let front_rg = stage.row_group;
                     stage.loader.complete(id, data)?;
                     let mut reqs = Vec::new();
                     stage.loader.drain_requests(&mut reqs);
-                    self.ledger.push_forwarded(ReqKey::Bloom { plan_idx }, reqs);
+                    self.ledger.push_forwarded_with_intent(
+                        ReqKey::Bloom { plan_idx },
+                        reqs,
+                        |req| bloom_request_intent(front_rg, req),
+                    );
                 }
             }
             ReqKey::PageIndex { plan_idx } => {
@@ -600,7 +628,10 @@ impl FileDecoder {
     /// Merges already-completed row-group handoff stats into adaptive feedback
     /// and cumulative file metrics.
     fn record_handoff_stats(&mut self, done: HandoffStats) {
-        if let Some(ratio) = done.pages_survival_ratio {
+        if let Some(ratio) = done
+            .payload_bytes_survival_ratio
+            .or(done.pages_survival_ratio)
+        {
             self.adaptive.record_survival_ratio(ratio);
         }
         if !done.filter_metrics.is_empty() {
@@ -913,7 +944,10 @@ impl FileDecoder {
     /// out-of-order reports are safe and never affect `offset` or `limit`.
     pub fn report_row_group(&mut self, report: RowGroupReport) {
         if let Some(plan) = &self.filter_plan {
-            if let Some(ratio) = report.pages_survival_ratio {
+            if let Some(ratio) = report
+                .payload_bytes_survival_ratio
+                .or(report.pages_survival_ratio)
+            {
                 self.adaptive.record_survival_ratio(ratio);
             }
             if let Some(hit) = report.predicate_hit {
@@ -933,7 +967,10 @@ impl FileDecoder {
         if !stepper.is_dynamic() {
             return;
         }
-        if let Some(ratio) = stepper.pages_survival_ratio() {
+        if let Some(ratio) = stepper
+            .payload_bytes_survival_ratio()
+            .or_else(|| stepper.pages_survival_ratio())
+        {
             self.adaptive.record_survival_ratio(ratio);
         }
         if let Some(hit) = stepper.complete_predicate_hit_with(self.budget) {
@@ -1235,17 +1272,33 @@ impl FileDecoder {
             return;
         }
         self.active = ActiveRowGroup::Failed(Some(error));
+        self.bloom_cache.clear();
         self.ledger.abandon_all();
     }
 
-    /// Marks the leaf slot owned by a declined or failed prefetch as
-    /// [`SlotState::Declined`](plan::SlotState::Declined).
+    /// Marks the leaf slot (or prefetched lookahead bloom entry) owned by a
+    /// declined or failed prefetch so the front row group can request it as
+    /// [`IoIntent::Required`] if reached.
     fn mark_prefetch_declined(&mut self, key: ReqKey, id: RequestId) {
-        if let ReqKey::Leaf { plan_idx, slot } = key
-            && let ActiveRowGroup::RowGroup(active) = &mut self.active
-            && active.plan_idx == plan_idx
-        {
-            active.store.mark_prefetch_declined(slot, id);
+        match key {
+            ReqKey::Leaf { plan_idx, slot } => {
+                if let ActiveRowGroup::RowGroup(active) = &mut self.active
+                    && active.plan_idx == plan_idx
+                {
+                    active.store.mark_prefetch_declined(slot, id);
+                }
+            }
+            ReqKey::Bloom { plan_idx } => {
+                if let ActiveRowGroup::Bloom(stage) = &mut self.active
+                    && stage.plan_idx == plan_idx
+                {
+                    stage.loader.fail(
+                        id,
+                        io::Error::new(io::ErrorKind::WouldBlock, "bloom prefetch declined"),
+                    );
+                }
+            }
+            ReqKey::PageIndex { .. } => {}
         }
     }
 
@@ -1311,38 +1364,22 @@ impl FileDecoder {
                     mut loader,
                 } = stage;
                 let loaded = loader.poll_filters()?.unwrap_or_default();
-                let by_leaf: HashMap<usize, par1_format::bloom_filter::Sbbf> = loaded
-                    .into_iter()
-                    .filter(|((rg, _), _)| *rg == row_group)
-                    .map(|((_, leaf), f)| (leaf, f))
-                    .collect();
-                let parquet = self.metadata.parquet_metadata();
-                let rg_meta = parquet.row_group(row_group);
-                let res = probe_bloom(
-                    parquet.file_metadata(),
-                    rg_meta,
-                    &filters.chain.plan,
-                    &filters.chain.skip_filter,
+                let mut by_leaf = HashMap::new();
+                for ((rg, leaf), sbbf) in loaded {
+                    if rg == row_group {
+                        by_leaf.insert(leaf, sbbf);
+                    } else {
+                        self.bloom_cache.insert((rg, leaf), sbbf);
+                    }
+                }
+                self.take_cached_blooms_for_rg(row_group, &mut by_leaf);
+                return self.finish_bloom_probe(
+                    (plan_idx, row_group),
+                    base_selection,
+                    filters,
+                    for_batch && stage_for_batch,
                     &by_leaf,
-                    StatisticsTrustPolicy::SpecCompliant,
                 );
-                return match res {
-                    BloomPruningResult::Excluded => {
-                        self.pop_planned_row_group();
-                        Ok(self.skipped(row_group, SkipReason::BloomPruned))
-                    }
-                    BloomPruningResult::DynamicExcluded => {
-                        self.pop_planned_row_group();
-                        Ok(self.skipped(row_group, SkipReason::DynamicFilterPruned))
-                    }
-                    BloomPruningResult::Keep => self.enter_page_index_or_fetch(
-                        plan_idx,
-                        row_group,
-                        base_selection,
-                        Some(filters),
-                        for_batch && stage_for_batch,
-                    ),
-                };
             }
             ActiveRowGroup::PageIndex(stage) => {
                 let PageIndexStage {
@@ -1377,6 +1414,7 @@ impl FileDecoder {
         }
 
         let Some(planned) = self.plan.front().cloned() else {
+            self.bloom_cache.clear();
             self.ledger.clear_abandoned();
             return Ok(AdvanceStep::Finished);
         };
@@ -1433,18 +1471,35 @@ impl FileDecoder {
                 StatisticsTrustPolicy::SpecCompliant,
             );
             if !bloom_leaves.is_empty() {
-                let targets: Vec<(usize, usize)> =
-                    bloom_leaves.into_iter().map(|c| (row_group, c)).collect();
+                let mut targets: Vec<(usize, usize)> = bloom_leaves
+                    .into_iter()
+                    .filter(|leaf| !self.bloom_cache.contains_key(&(row_group, *leaf)))
+                    .map(|leaf| (row_group, leaf))
+                    .collect();
+                if targets.is_empty() {
+                    let filters = filters.take().expect("bloom targets come from filters");
+                    let mut by_leaf = HashMap::new();
+                    self.take_cached_blooms_for_rg(row_group, &mut by_leaf);
+                    return self.finish_bloom_probe(
+                        (planned.plan_idx, row_group),
+                        base_selection,
+                        filters,
+                        for_batch,
+                        &by_leaf,
+                    );
+                }
+                self.append_future_bloom_targets(row_group, &rt.chain.plan, &mut targets);
                 let mut loader = BloomFilterLoader::new(&self.metadata, &targets)?;
                 let mut reqs = Vec::new();
                 loader.drain_requests(&mut reqs);
                 if !reqs.is_empty() {
                     let filters = filters.take().expect("bloom targets come from filters");
-                    self.ledger.push_forwarded(
+                    self.ledger.push_forwarded_with_intent(
                         ReqKey::Bloom {
                             plan_idx: planned.plan_idx,
                         },
                         reqs,
+                        |req| bloom_request_intent(row_group, req),
                     );
                     self.active = ActiveRowGroup::Bloom(BloomStage {
                         plan_idx: planned.plan_idx,
@@ -1466,6 +1521,166 @@ impl FileDecoder {
             filters,
             for_batch,
         )
+    }
+
+    /// Moves any previously prefetched bloom filters for `row_group` out of
+    /// `self.bloom_cache` into `by_leaf` without overwriting freshly read ones.
+    fn take_cached_blooms_for_rg(
+        &mut self,
+        row_group: usize,
+        by_leaf: &mut HashMap<usize, par1_format::bloom_filter::Sbbf>,
+    ) {
+        if self.bloom_cache.is_empty() {
+            return;
+        }
+        let cached_leaves: Vec<usize> = self
+            .bloom_cache
+            .keys()
+            .filter_map(|&(rg, leaf)| (rg == row_group).then_some(leaf))
+            .collect();
+        for leaf in cached_leaves {
+            if let Some(sbbf) = self.bloom_cache.remove(&(row_group, leaf)) {
+                by_leaf.entry(leaf).or_insert(sbbf);
+            }
+        }
+    }
+
+    /// Appends single-round (`bloom_filter_length > 0`) bloom targets from
+    /// upcoming stats-surviving row groups when reading remotely without an
+    /// active row limit, bounded by target count and prefetch memory budget.
+    fn append_future_bloom_targets(
+        &self,
+        front_rg: usize,
+        plan: &FilterPlan,
+        targets: &mut Vec<(usize, usize)>,
+    ) {
+        let hints = self.effective_io_hints();
+        let target_limit = hints.concurrency().min(MAX_BATCHED_BLOOM_TARGETS);
+        if hints.in_memory()
+            || target_limit <= 1
+            || self.budget.limit.is_some()
+            || self.settings.prefetch_bytes == 0
+            || plan.is_statically_false()
+        {
+            return;
+        }
+        let parquet = self.metadata.parquet_metadata();
+        let file_meta = parquet.file_metadata();
+        let bloom_budget = self.settings.prefetch_bytes.min(MAX_BATCHED_BLOOM_BYTES);
+        let mut est_bytes: u64 = targets
+            .iter()
+            .filter_map(|&(rg, leaf)| {
+                parquet
+                    .row_group(rg)
+                    .get_column(leaf)?
+                    .bloom_filter_length()
+            })
+            .filter_map(|len| u64::try_from(len).ok())
+            .fold(0, u64::saturating_add);
+        let no_skips = vec![false; plan.filters().len()];
+        for future in self.plan.iter().skip(1) {
+            if targets.len() >= target_limit {
+                break;
+            }
+            let rg = future.row_group;
+            if rg == front_rg
+                || !future.apply_filters
+                || self.skip_of(future).is_some()
+                || future
+                    .selection
+                    .as_ref()
+                    .is_some_and(RowSelection::selects_none)
+            {
+                continue;
+            }
+            let Some(rg_meta) = parquet.row_groups().get(rg) else {
+                continue;
+            };
+            if rg_meta.num_rows() <= 0 {
+                continue;
+            }
+            let matched_storage;
+            let skip_filter: &[bool] = if self.settings.pruning.row_group_stats {
+                let pruned = prune_row_group(
+                    file_meta,
+                    rg_meta,
+                    plan,
+                    StatisticsTrustPolicy::SpecCompliant,
+                );
+                if pruned.outcome != RowGroupStatsOutcome::Partial {
+                    continue;
+                }
+                matched_storage = pruned.matched_filters;
+                &matched_storage
+            } else {
+                &no_skips
+            };
+            let leaves = bloom_probe_targets(
+                file_meta,
+                rg_meta,
+                plan,
+                skip_filter,
+                StatisticsTrustPolicy::SpecCompliant,
+            );
+            for leaf in leaves {
+                if self.bloom_cache.contains_key(&(rg, leaf)) || targets.contains(&(rg, leaf)) {
+                    continue;
+                }
+                // Only batch future bloom filters with an explicit length so
+                // two-round legacy probes cannot delay advancing `front_rg`.
+                let Some(len) = rg_meta
+                    .get_column(leaf)
+                    .and_then(|c| c.bloom_filter_length())
+                    .and_then(|l| u64::try_from(l).ok())
+                    .filter(|&l| l > 0)
+                else {
+                    continue;
+                };
+                if targets.len() >= target_limit || est_bytes.saturating_add(len) > bloom_budget {
+                    return;
+                }
+                est_bytes = est_bytes.saturating_add(len);
+                targets.push((rg, leaf));
+            }
+        }
+    }
+
+    /// Evaluates loaded bloom filters for `row_group`, pruning it or entering
+    /// page-index pruning and data fetch.
+    fn finish_bloom_probe(
+        &mut self,
+        (plan_idx, row_group): (usize, usize),
+        base_selection: RowSelection,
+        filters: FilterRuntime,
+        for_batch: bool,
+        by_leaf: &HashMap<usize, par1_format::bloom_filter::Sbbf>,
+    ) -> Result<AdvanceStep> {
+        let parquet = self.metadata.parquet_metadata();
+        let rg_meta = parquet.row_group(row_group);
+        match probe_bloom(
+            parquet.file_metadata(),
+            rg_meta,
+            &filters.chain.plan,
+            &filters.chain.skip_filter,
+            by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
+        ) {
+            BloomPruningResult::Excluded => {
+                self.pop_planned_row_group();
+                Ok(self.skipped(row_group, SkipReason::BloomPruned))
+            }
+            BloomPruningResult::DynamicExcluded => {
+                self.pop_planned_row_group();
+                Ok(self.skipped(row_group, SkipReason::DynamicFilterPruned))
+            }
+            BloomPruningResult::Keep => self.enter_page_index_or_fetch(
+                plan_idx,
+                row_group,
+                base_selection,
+                Some(filters),
+                for_batch,
+            ),
+        }
     }
 
     /// Uses attached `PreparedMetadata::page_index()` (0 I/O), or lazily runs
@@ -1561,12 +1776,12 @@ impl FileDecoder {
         plan_idx: usize,
         row_group: usize,
         mut selection: RowSelection,
-        filters: Option<FilterRuntime>,
+        mut filters: Option<FilterRuntime>,
         for_batch: bool,
         provider: Option<&dyn PageIndexProvider>,
         run_ci_pruning: bool,
     ) -> Result<AdvanceStep> {
-        let prevalidated_offset_indexes =
+        let (prevalidated_offset_indexes, partial_selection) =
             if run_ci_pruning && let (Some(prov), Some(rt)) = (provider, &filters) {
                 let pruned = prune_pages(
                     &self.metadata,
@@ -1597,11 +1812,18 @@ impl FileDecoder {
                         ..
                     } => {
                         selection = pruned_sel;
+                        if pruned
+                            .partial_selection
+                            .as_ref()
+                            .is_some_and(RowSelection::selects_none)
+                        {
+                            filters = None;
+                        }
                     }
                 }
-                pruned.validated_offset_indexes
+                (pruned.validated_offset_indexes, pruned.partial_selection)
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
 
         let eff_batch = compute_footer_batch_rows(
@@ -1675,6 +1897,7 @@ impl FileDecoder {
             self.effective_io_hints(),
             &leaves,
             &selection,
+            partial_selection.as_ref(),
             &self.adaptive,
         );
         let win_rows = compute_window_rows(

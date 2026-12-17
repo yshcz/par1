@@ -94,7 +94,11 @@ pub struct RowGroupReport {
     /// payload offset index is available) that survived filtering (`0.0..=1.0`),
     /// or `None` when no filtered rows were decoded.
     pub pages_survival_ratio: Option<f64>,
-    /// Whether a complete filtered row group had survivors before offset and limit.
+    /// Compressed-byte-weighted fraction of candidate indexed payload pages
+    /// that survived filtering (`0.0..=1.0`), or `None` when no indexed payload
+    /// pages were candidates. Used internally for adaptive fetch scheduling.
+    pub(crate) payload_bytes_survival_ratio: Option<f64>,
+    /// Whether a complete filtered row group had any survivors before offset and limit.
     pub(crate) predicate_hit: Option<bool>,
     /// Internal per-filter scanned row counts aligned with `filter_metrics`
     /// for unbiased per-row cost estimation across row groups.

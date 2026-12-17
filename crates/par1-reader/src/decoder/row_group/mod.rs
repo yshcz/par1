@@ -360,6 +360,7 @@ impl RowGroupStepper {
     /// Consumes this stepper and constructs its [`RowGroupReport`].
     pub(crate) fn into_report(self, budget: RowBudget) -> RowGroupReport {
         let pages_survival_ratio = self.pages_survival_ratio();
+        let payload_bytes_survival_ratio = self.payload_bytes_survival_ratio();
         let predicate_hit = self.complete_predicate_hit_with(budget);
         let (filter_metrics, filter_input_rows) = match self.filters {
             Some(filters) => (filters.stats.metrics, filters.stats.input_rows),
@@ -371,6 +372,7 @@ impl RowGroupStepper {
             metrics: self.state.metrics.handoff.decode,
             filter_metrics,
             pages_survival_ratio,
+            payload_bytes_survival_ratio,
             predicate_hit,
             filter_input_rows,
         }
@@ -400,6 +402,30 @@ impl RowGroupStepper {
             return Some((touched as f64 / total_candidates as f64).clamp(0.0, 1.0));
         }
         Some((self.state.metrics.handoff.survivors as f64 / rows_decoded as f64).clamp(0.0, 1.0))
+    }
+
+    /// Compressed-byte-weighted payload page survival ratio for indexed payload
+    /// columns since construction or last hand-off, or `None` when no indexed
+    /// payload pages were candidates.
+    pub(crate) fn payload_bytes_survival_ratio(&self) -> Option<f64> {
+        let rows_decoded = self.state.metrics.handoff.decode.rows_decoded;
+        if !self.is_dynamic() || rows_decoded == 0 {
+            return None;
+        }
+        let total_candidate_bytes: u64 = self
+            .state
+            .payload_page_trackers
+            .iter()
+            .fold(0, |acc, t| acc.saturating_add(t.candidate_bytes));
+        if total_candidate_bytes > 0 {
+            let touched_bytes: u64 = self
+                .state
+                .payload_page_trackers
+                .iter()
+                .fold(0, |acc, t| acc.saturating_add(t.touched_bytes));
+            return Some((touched_bytes as f64 / total_candidate_bytes as f64).clamp(0.0, 1.0));
+        }
+        None
     }
 
     /// Whether a completely evaluated row group had any survivors, before
@@ -489,6 +515,7 @@ impl RowGroupStepper {
     /// when handing out a partly decoded row group.
     pub(crate) fn hand_off(&mut self) -> HandoffStats {
         let pages_survival_ratio = self.pages_survival_ratio();
+        let payload_bytes_survival_ratio = self.payload_bytes_survival_ratio();
         let start = self
             .state
             .row_range
@@ -508,6 +535,7 @@ impl RowGroupStepper {
             filter_metrics,
             filter_input_rows,
             pages_survival_ratio,
+            payload_bytes_survival_ratio,
         }
     }
 

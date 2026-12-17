@@ -11,8 +11,9 @@ use arrow_buffer::BooleanBuffer;
 #[cfg(test)]
 use par1_ir::BitBuf;
 use par1_ir::BitSlice;
-use par1_ir::bit::BitChunks;
+use par1_ir::bit::{BitChunks, read_u64_le};
 use par1_ir::bitmap::BitBuilder;
+use par1_kernel::dispatch::{CpuToken, KernelRunner, dispatch_tiers};
 
 pub(crate) use cursor::OwnedSelectionCursor;
 pub(crate) use mask_slice::{MaskSlice, MaskSliceRuns, SelectionRuns, SelectionView};
@@ -52,6 +53,119 @@ pub(super) fn set_bit_range(words: &mut [u64], start: usize, count: usize) {
             (1u64 << (last_bit + 1)) - 1
         };
         words[last_word] |= tail;
+    }
+}
+
+/// Reads at least `count` (`1 <= count <= 64`) LSB-first bits from `data`
+/// starting at `bit_offset`; bits at positions `>= count` are unspecified.
+///
+/// Caller must ensure `bit_offset + count <= data.len() * 8`.
+#[inline(always)]
+fn read_unmasked_bits64(data: &[u8], bit_offset: usize, count: usize) -> u64 {
+    debug_assert!((1..=64).contains(&count));
+    debug_assert!(bit_offset + count <= data.len() * 8);
+    let byte = bit_offset >> 3;
+    let shift = (bit_offset & 7) as u32;
+    if let Some(chunk) = data.get(byte..).and_then(<[u8]>::first_chunk::<8>) {
+        let mut raw = u64::from_le_bytes(*chunk) >> shift;
+        if shift as usize + count > 64 {
+            raw |= u64::from(data[byte + 8]) << (64 - shift);
+        }
+        raw
+    } else {
+        read_u64_le(data, byte) >> shift
+    }
+}
+
+struct AndMaskReturningRelative<'a> {
+    words: &'a mut [u64],
+    first_w: usize,
+    mask_bytes: &'a [u8],
+    mask_offset: usize,
+    span_len: usize,
+    rel_bits: &'a mut BitBuilder,
+}
+
+impl KernelRunner for AndMaskReturningRelative<'_> {
+    type Output = (usize, usize, usize);
+
+    #[inline(always)]
+    fn run<T: CpuToken>(self, token: T) -> (usize, usize, usize) {
+        let chunks = BitChunks::new(self.mask_bytes, self.mask_offset, self.span_len);
+        let mut new_selected = 0usize;
+        let mut apply_word = |w: &mut u64, m: u64| {
+            let prev_w = *w;
+            if prev_w == 0 {
+                return;
+            }
+            let kept = prev_w & m;
+            *w = kept;
+            let prev_ones = prev_w.count_ones() as usize;
+            if kept == prev_w {
+                new_selected += prev_ones;
+                self.rel_bits.append_n(prev_ones, true);
+            } else if kept == 0 {
+                self.rel_bits.append_n(prev_ones, false);
+            } else {
+                new_selected += kept.count_ones() as usize;
+                let rel_word = token.pext_u64(kept, prev_w);
+                self.rel_bits.append_word(rel_word, prev_ones);
+            }
+        };
+        for (w, m) in self.words.iter_mut().zip(chunks.iter()) {
+            apply_word(w, m);
+        }
+        let rem = chunks.remainder_len();
+        if rem > 0 {
+            let last = self.words.last_mut().expect("non-empty word span");
+            apply_word(last, chunks.remainder_bits() & tail_mask(rem));
+        }
+        if new_selected == 0 {
+            (0, 0, 0)
+        } else {
+            let (rel_first, rel_last) = words_bounds(self.words);
+            (
+                new_selected,
+                self.first_w * 64 + rel_first,
+                self.first_w * 64 + rel_last,
+            )
+        }
+    }
+}
+
+struct AndRelative<'a> {
+    words: &'a mut [u64],
+    first_w: usize,
+    rel_bytes: &'a [u8],
+    rel_offset: usize,
+}
+
+impl KernelRunner for AndRelative<'_> {
+    type Output = (usize, usize, usize);
+
+    #[inline(always)]
+    fn run<T: CpuToken>(self, token: T) -> (usize, usize, usize) {
+        let mut rel_pos = self.rel_offset;
+        for word in self.words.iter_mut() {
+            let w = *word;
+            if w == 0 {
+                continue;
+            }
+            let ones = w.count_ones() as usize;
+            let src = read_unmasked_bits64(self.rel_bytes, rel_pos, ones);
+            rel_pos += ones;
+            *word = if !T::HAS_FAST_BMI2 && w == u64::MAX {
+                src
+            } else {
+                token.pdep_u64(src, w)
+            };
+        }
+        let (rel_first, rel_last) = words_bounds(self.words);
+        (
+            self.first_w * 64 + rel_first,
+            self.first_w * 64 + rel_last,
+            rel_pos,
+        )
     }
 }
 
@@ -315,54 +429,20 @@ impl WindowSelection {
             } => {
                 let prev_selected = *selected;
                 let mut rel_bits = BitBuilder::new(prev_selected);
-                let chunks = BitChunks::new(mask.bytes(), mask.offset(), *len);
-                let mut new_selected = 0usize;
-                let mut new_first = usize::MAX;
-                let mut new_last = 0usize;
-                let mut apply_word = |wi: usize, w: &mut u64, m: u64| {
-                    let prev_w = *w;
-                    if prev_w == 0 {
-                        return;
-                    }
-                    let kept = prev_w & m;
-                    *w = kept;
-                    let prev_ones = prev_w.count_ones() as usize;
-                    if kept == prev_w {
-                        new_selected += prev_ones;
-                        if new_first == usize::MAX {
-                            new_first = wi * 64 + kept.trailing_zeros() as usize;
-                        }
-                        new_last = wi * 64 + (63 - kept.leading_zeros() as usize);
-                        rel_bits.append_n(prev_ones, true);
-                    } else if kept == 0 {
-                        rel_bits.append_n(prev_ones, false);
-                    } else {
-                        new_selected += kept.count_ones() as usize;
-                        if new_first == usize::MAX {
-                            new_first = wi * 64 + kept.trailing_zeros() as usize;
-                        }
-                        new_last = wi * 64 + (63 - kept.leading_zeros() as usize);
-                        let mut p = prev_w;
-                        let mut rel_word = 0u64;
-                        let mut rel_len = 0usize;
-                        while p != 0 {
-                            let tz = p.trailing_zeros();
-                            rel_word |= ((kept >> tz) & 1) << rel_len;
-                            rel_len += 1;
-                            p &= p - 1;
-                        }
-                        rel_bits.append_word(rel_word, rel_len);
-                    }
-                };
-                for (wi, (w, m)) in words.iter_mut().zip(chunks.iter()).enumerate() {
-                    apply_word(wi, w, m);
-                }
-                let rem = chunks.remainder_len();
-                if rem > 0 {
-                    let wi = words.len() - 1;
-                    let last = &mut words[wi];
-                    apply_word(wi, last, chunks.remainder_bits() & tail_mask(rem));
-                }
+                let first_w = *first_set / 64;
+                let last_w = *last_set / 64;
+                let span_len = (*len).min((last_w + 1) * 64) - first_w * 64;
+                let (new_selected, new_first, new_last) = dispatch_tiers!(
+                    AndMaskReturningRelative {
+                        words: &mut words[first_w..=last_w],
+                        first_w,
+                        mask_bytes: mask.bytes(),
+                        mask_offset: mask.offset() + first_w * 64,
+                        span_len,
+                        rel_bits: &mut rel_bits,
+                    };
+                    Avx2FastBmi2, Popcnt, Baseline
+                );
                 if new_selected == 0 {
                     *self = Self::None(*len);
                     Self::None(prev_selected)
@@ -407,36 +487,23 @@ impl WindowSelection {
                 if rel_selected == *selected {
                     return;
                 }
-                let mut rel_idx = 0usize;
-                let mut new_selected = 0usize;
-                let mut new_first = usize::MAX;
-                let mut new_last = 0usize;
-                for (wi, word) in words.iter_mut().enumerate() {
-                    let mut w = *word;
-                    if w == 0 {
-                        continue;
-                    }
-                    let mut keep = 0u64;
-                    while w != 0 {
-                        let bit = w.trailing_zeros();
-                        if relative.is_valid(rel_idx) {
-                            keep |= 1u64 << bit;
-                            new_selected += 1;
-                        }
-                        rel_idx += 1;
-                        w &= w - 1;
-                    }
-                    *word = keep;
-                    if keep != 0 {
-                        if new_first == usize::MAX {
-                            new_first = wi * 64 + keep.trailing_zeros() as usize;
-                        }
-                        new_last = wi * 64 + (63 - keep.leading_zeros() as usize);
-                    }
-                }
-                debug_assert_eq!(rel_idx, *selected);
-                debug_assert_eq!(new_selected, rel_selected);
-                *selected = new_selected;
+                let first_w = *first_set / 64;
+                let last_w = *last_set / 64;
+                let (new_first, new_last, rel_end) = dispatch_tiers!(
+                    AndRelative {
+                        words: &mut words[first_w..=last_w],
+                        first_w,
+                        rel_bytes: relative.bytes(),
+                        rel_offset: relative.offset(),
+                    };
+                    Avx2FastBmi2, Popcnt, Baseline
+                );
+                debug_assert_eq!(rel_end - relative.offset(), *selected);
+                debug_assert_eq!(
+                    words.iter().map(|w| w.count_ones() as usize).sum::<usize>(),
+                    rel_selected
+                );
+                *selected = rel_selected;
                 *first_set = new_first;
                 *last_set = new_last;
             }
@@ -745,3 +812,101 @@ impl Iterator for WindowIndices<'_> {
 }
 
 impl ExactSizeIterator for WindowIndices<'_> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use par1_ir::bit::{get_bit, set_bit};
+
+    fn make_bits(flags: &[bool], bit_offset: usize) -> Vec<u8> {
+        let mut bytes = vec![0xA5u8; (bit_offset + flags.len()).div_ceil(8) + 1];
+        for (i, &b) in flags.iter().enumerate() {
+            set_bit(&mut bytes, bit_offset + i, b);
+        }
+        bytes
+    }
+
+    #[test]
+    fn and_relative_and_returning_relative_match_scalar_across_offsets() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_bool = |num: u64, den: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) % den < num
+        };
+        for len in [1usize, 7, 63, 64, 65, 128, 195, 321] {
+            for bit_off in [0usize, 1, 7, 13, 63, 65] {
+                for (lead_zero, trail_zero) in [(0, 0), (64.min(len / 2), 64.min(len / 2))] {
+                    let base_flags: Vec<bool> = (0..len)
+                        .map(|i| {
+                            if i < lead_zero || i >= len - trail_zero {
+                                false
+                            } else if i / 64 == 1 && len > 192 {
+                                true
+                            } else {
+                                next_bool(3, 7)
+                            }
+                        })
+                        .collect();
+                    let base_bytes = make_bits(&base_flags, bit_off);
+                    let base_slice = BitSlice::try_new(&base_bytes, bit_off, len).unwrap();
+                    let base_sel = WindowSelection::from_mask(base_slice);
+                    let sel_count = base_sel.selected_count();
+
+                    // Test and_relative.
+                    let rel_flags: Vec<bool> = (0..sel_count).map(|_| next_bool(2, 5)).collect();
+                    let rel_bytes = make_bits(&rel_flags, bit_off);
+                    let rel_slice = BitSlice::try_new(&rel_bytes, bit_off, sel_count).unwrap();
+                    let mut got = base_sel.clone();
+                    got.and_relative(rel_slice);
+
+                    let mut want_flags = vec![false; len];
+                    let mut r = 0;
+                    for i in 0..len {
+                        if base_flags[i] {
+                            want_flags[i] = rel_flags[r];
+                            r += 1;
+                        }
+                    }
+                    let want_bytes = make_bits(&want_flags, 0);
+                    let want_sel =
+                        WindowSelection::from_mask(BitSlice::try_new(&want_bytes, 0, len).unwrap());
+                    assert_eq!(got, want_sel, "and_relative len={len} off={bit_off}");
+                    if let Some(m) = got.as_mask_slice() {
+                        for (i, &w) in want_flags.iter().enumerate() {
+                            assert_eq!(m.bit(i), w);
+                        }
+                    }
+
+                    // Test and_mask_returning_relative.
+                    let other_flags: Vec<bool> = (0..len).map(|_| next_bool(3, 5)).collect();
+                    let other_bytes = make_bits(&other_flags, bit_off);
+                    let other_slice = BitSlice::try_new(&other_bytes, bit_off, len).unwrap();
+                    let mut got_and = base_sel.clone();
+                    let got_rel = got_and.and_mask_returning_relative(other_slice);
+
+                    let want_and_flags: Vec<bool> =
+                        (0..len).map(|i| base_flags[i] && other_flags[i]).collect();
+                    let want_rel_flags: Vec<bool> = (0..len)
+                        .filter(|&i| base_flags[i])
+                        .map(|i| other_flags[i])
+                        .collect();
+                    let wa_bytes = make_bits(&want_and_flags, 0);
+                    let wr_bytes = make_bits(&want_rel_flags, 0);
+                    assert_eq!(
+                        got_and,
+                        WindowSelection::from_mask(BitSlice::try_new(&wa_bytes, 0, len).unwrap()),
+                        "and_mask len={len} off={bit_off}"
+                    );
+                    assert_eq!(
+                        got_rel,
+                        WindowSelection::from_mask(
+                            BitSlice::try_new(&wr_bytes, 0, want_rel_flags.len()).unwrap()
+                        ),
+                        "ret_rel len={len} off={bit_off}"
+                    );
+                    assert!(!get_bit(&[0], 0));
+                }
+            }
+        }
+    }
+}

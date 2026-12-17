@@ -3599,3 +3599,395 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         }
     }
 }
+
+#[test]
+fn page_index_partial_selection_edge_cases() {
+    use crate::selection::RowSelection;
+
+    let run = |meta: &PreparedMetadata, filters: &[Filter]| {
+        let compiled = compile_for_meta(meta, filters, false);
+        let skip = vec![false; filters.len()];
+        super::page_index::prune_pages(
+            meta,
+            meta.page_index().unwrap().as_ref(),
+            0,
+            &compiled,
+            &skip,
+            None,
+            false,
+        )
+    };
+    let page =
+        |min: Vec<u8>, max: Vec<u8>, null_count: Option<i64>, nan_count: Option<i64>| PageSpec {
+            null_page: false,
+            min,
+            max,
+            null_count,
+            nan_count,
+            rows: 10,
+        };
+
+    // 1. Sorted Int64: excluded, AllMatched, and boundary Partial pages.
+    let i64_specs = [
+        page(
+            0i64.to_le_bytes().to_vec(),
+            9i64.to_le_bytes().to_vec(),
+            Some(0),
+            None,
+        ),
+        page(
+            10i64.to_le_bytes().to_vec(),
+            19i64.to_le_bytes().to_vec(),
+            Some(0),
+            None,
+        ),
+        page(
+            20i64.to_le_bytes().to_vec(),
+            29i64.to_le_bytes().to_vec(),
+            Some(0),
+            None,
+        ),
+    ];
+    let (i64_meta, _, _) = build_single_leaf_page_index_meta(
+        prim_field("k", PhysicalType::INT64, None, None, None, None),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::ASCENDING,
+        &i64_specs,
+    );
+    let partial_res = run(
+        &i64_meta,
+        &[Filter::Pred {
+            target: ColumnTarget::Name("k".into()),
+            pred: ColumnPred::Range {
+                lower: Some((ScalarValue::Int64(10), true)),
+                upper: Some((ScalarValue::Int64(25), false)),
+            },
+            null_allowed: false,
+        }],
+    );
+    assert_eq!(
+        partial_res.outcome,
+        super::page_index::PageIndexPruning::Selection {
+            selection: RowSelection::from_ranges(30, std::iter::once(10..30)),
+            pages_skipped: 1,
+        }
+    );
+    assert_eq!(
+        partial_res.partial_selection,
+        Some(RowSelection::from_ranges(30, std::iter::once(20..30)))
+    );
+
+    // Page-aligned range: all surviving pages are statically AllMatched.
+    let aligned_res = run(
+        &i64_meta,
+        &[Filter::Pred {
+            target: ColumnTarget::Name("k".into()),
+            pred: ColumnPred::Range {
+                lower: Some((ScalarValue::Int64(10), true)),
+                upper: None,
+            },
+            null_allowed: false,
+        }],
+    );
+    assert_eq!(aligned_res.partial_selection, Some(RowSelection::none(30)));
+
+    // 2. Nullability: present null_counts (0, 1, all-null page) and absent null_counts.
+    let null_specs = [
+        page(
+            10i64.to_le_bytes().to_vec(),
+            15i64.to_le_bytes().to_vec(),
+            Some(0),
+            None,
+        ),
+        page(
+            10i64.to_le_bytes().to_vec(),
+            15i64.to_le_bytes().to_vec(),
+            Some(1),
+            None,
+        ),
+        PageSpec {
+            null_page: true,
+            min: Vec::new(),
+            max: Vec::new(),
+            null_count: Some(10),
+            nan_count: None,
+            rows: 10,
+        },
+    ];
+    let (null_meta, _, _) = build_single_leaf_page_index_meta(
+        prim_field("n", PhysicalType::INT64, None, None, None, None),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::UNORDERED,
+        &null_specs,
+    );
+    let range_pred = ColumnPred::Range {
+        lower: Some((ScalarValue::Int64(10), true)),
+        upper: Some((ScalarValue::Int64(20), true)),
+    };
+    let reject_nulls = run(
+        &null_meta,
+        &[Filter::Pred {
+            target: ColumnTarget::Name("n".into()),
+            pred: range_pred.clone(),
+            null_allowed: false,
+        }],
+    );
+    assert_eq!(
+        reject_nulls.partial_selection,
+        Some(RowSelection::from_ranges(30, std::iter::once(10..20)))
+    );
+    let allow_nulls = run(
+        &null_meta,
+        &[Filter::Pred {
+            target: ColumnTarget::Name("n".into()),
+            pred: range_pred.clone(),
+            null_allowed: true,
+        }],
+    );
+    assert_eq!(allow_nulls.partial_selection, Some(RowSelection::none(30)));
+
+    let unknown_null_specs = [page(
+        10i64.to_le_bytes().to_vec(),
+        15i64.to_le_bytes().to_vec(),
+        None,
+        None,
+    )];
+    let (unknown_null_meta, _, _) = build_single_leaf_page_index_meta(
+        prim_field("n", PhysicalType::INT64, None, None, None, None),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::UNORDERED,
+        &unknown_null_specs,
+    );
+    assert_eq!(
+        run(
+            &unknown_null_meta,
+            &[Filter::Pred {
+                target: ColumnTarget::Name("n".into()),
+                pred: range_pred.clone(),
+                null_allowed: false,
+            }],
+        )
+        .partial_selection,
+        Some(RowSelection::all(10))
+    );
+    assert_eq!(
+        run(
+            &unknown_null_meta,
+            &[Filter::Pred {
+                target: ColumnTarget::Name("n".into()),
+                pred: range_pred,
+                null_allowed: true,
+            }],
+        )
+        .partial_selection,
+        Some(RowSelection::none(10))
+    );
+
+    // 3. Float64 present/absent NaN counts and -0.0 / +0.0 equivalence.
+    let f64_specs = [
+        page(
+            1.0f64.to_le_bytes().to_vec(),
+            5.0f64.to_le_bytes().to_vec(),
+            Some(0),
+            Some(0),
+        ),
+        page(
+            1.0f64.to_le_bytes().to_vec(),
+            5.0f64.to_le_bytes().to_vec(),
+            Some(0),
+            Some(1),
+        ),
+        page(
+            20.0f64.to_le_bytes().to_vec(),
+            30.0f64.to_le_bytes().to_vec(),
+            Some(0),
+            Some(0),
+        ),
+    ];
+    let (f64_meta, _, _) = build_single_leaf_page_index_meta(
+        prim_field("f", PhysicalType::DOUBLE, None, None, None, None),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::UNORDERED,
+        &f64_specs,
+    );
+    let f64_filter = [Filter::Pred {
+        target: ColumnTarget::Name("f".into()),
+        pred: ColumnPred::Range {
+            lower: Some((ScalarValue::Float64(0.0), true)),
+            upper: Some((ScalarValue::Float64(10.0), true)),
+        },
+        null_allowed: false,
+    }];
+    assert_eq!(
+        run(&f64_meta, &f64_filter).partial_selection,
+        Some(RowSelection::from_ranges(30, std::iter::once(10..20)))
+    );
+    let unknown_nan_specs = [page(
+        1.0f64.to_le_bytes().to_vec(),
+        5.0f64.to_le_bytes().to_vec(),
+        Some(0),
+        None,
+    )];
+    let (unknown_nan_meta, _, _) = build_single_leaf_page_index_meta(
+        prim_field("f", PhysicalType::DOUBLE, None, None, None, None),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::UNORDERED,
+        &unknown_nan_specs,
+    );
+    assert_eq!(
+        run(&unknown_nan_meta, &f64_filter).partial_selection,
+        Some(RowSelection::all(10))
+    );
+
+    let zero_specs = [
+        page(
+            (-0.0f64).to_le_bytes().to_vec(),
+            0.0f64.to_le_bytes().to_vec(),
+            Some(0),
+            Some(0),
+        ),
+        page(
+            (-0.0f64).to_le_bytes().to_vec(),
+            1.0f64.to_le_bytes().to_vec(),
+            Some(0),
+            Some(0),
+        ),
+    ];
+    let (zero_meta, _, _) = build_single_leaf_page_index_meta(
+        prim_field("z", PhysicalType::DOUBLE, None, None, None, None),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::UNORDERED,
+        &zero_specs,
+    );
+    let zero_res = run(
+        &zero_meta,
+        &[Filter::Pred {
+            target: ColumnTarget::Name("z".into()),
+            pred: ColumnPred::Eq(ScalarValue::Float64(0.0)),
+            null_allowed: false,
+        }],
+    );
+    assert_eq!(
+        zero_res.partial_selection,
+        Some(RowSelection::from_ranges(20, std::iter::once(10..20)))
+    );
+
+    // 4. UTF-8 enclosing bounds (truncated bounds widen outward, preserving AllMatched).
+    let str_specs = [
+        page(b"b".to_vec(), b"d".to_vec(), Some(0), None),
+        page(b"b".to_vec(), b"f".to_vec(), Some(0), None),
+        page(b"g".to_vec(), b"z".to_vec(), Some(0), None),
+    ];
+    let (str_meta, _, _) = build_single_leaf_page_index_meta(
+        prim_field(
+            "s",
+            PhysicalType::BYTE_ARRAY,
+            Some(LogicalType::String),
+            Some(ConvertedType::UTF8),
+            None,
+            None,
+        ),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::UNORDERED,
+        &str_specs,
+    );
+    let str_res = run(
+        &str_meta,
+        &[Filter::Pred {
+            target: ColumnTarget::Name("s".into()),
+            pred: ColumnPred::Range {
+                lower: Some((ScalarValue::Bytes(Bytes::from_static(b"a")), true)),
+                upper: Some((ScalarValue::Bytes(Bytes::from_static(b"e")), true)),
+            },
+            null_allowed: false,
+        }],
+    );
+    assert_eq!(
+        str_res.partial_selection,
+        Some(RowSelection::from_ranges(30, std::iter::once(10..20)))
+    );
+
+    // 5. Unsigned UInt32 ordering: TYPE_DEFINED_ORDER classifies accurately; UNDEFINED stays partial.
+    let u32_specs = [
+        page(
+            10u32.to_le_bytes().to_vec(),
+            20u32.to_le_bytes().to_vec(),
+            Some(0),
+            None,
+        ),
+        page(
+            20u32.to_le_bytes().to_vec(),
+            u32::MAX.to_le_bytes().to_vec(),
+            Some(0),
+            None,
+        ),
+    ];
+    let u32_filter = [Filter::Pred {
+        target: ColumnTarget::Name("u".into()),
+        pred: ColumnPred::Range {
+            lower: Some((ScalarValue::Int32(0), true)),
+            upper: Some((ScalarValue::Int32(100), true)),
+        },
+        null_allowed: false,
+    }];
+    let u32_field = prim_field(
+        "u",
+        PhysicalType::INT32,
+        Some(LogicalType::Integer(IntType {
+            bit_width: 32,
+            is_signed: false,
+        })),
+        Some(ConvertedType::UINT_32),
+        None,
+        None,
+    );
+    let (u32_typed, _, _) = build_single_leaf_page_index_meta(
+        u32_field.clone(),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::ASCENDING,
+        &u32_specs,
+    );
+    assert_eq!(
+        run(&u32_typed, &u32_filter).partial_selection,
+        Some(RowSelection::from_ranges(20, std::iter::once(10..20)))
+    );
+    let (u32_undef, _, _) = build_single_leaf_page_index_meta(
+        u32_field,
+        ColumnOrder::_Unknown,
+        SchemaOptions::default(),
+        BoundaryOrder::UNORDERED,
+        &u32_specs,
+    );
+    let undef_partial = run(&u32_undef, &u32_filter).partial_selection;
+    assert!(undef_partial.is_none() || undef_partial == Some(RowSelection::all(20)));
+
+    // 6. Dynamic filters remain conservatively unproved (`partial_selection = None`).
+    struct ConstDynamic;
+    impl crate::filter::DynamicFilter for ConstDynamic {
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn current(&self) -> Option<ColumnPred> {
+            Some(ColumnPred::Range {
+                lower: Some((ScalarValue::Int64(10), true)),
+                upper: None,
+            })
+        }
+    }
+    let dyn_res = run(
+        &i64_meta,
+        &[Filter::Dynamic {
+            target: ColumnTarget::Name("k".into()),
+            source: Arc::new(ConstDynamic),
+        }],
+    );
+    assert_eq!(dyn_res.partial_selection, None);
+}
