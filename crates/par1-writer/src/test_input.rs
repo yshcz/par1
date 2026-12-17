@@ -236,7 +236,7 @@ impl<'a> ColumnInput for TestArrowInput<'a> {
         if buf.is_empty() {
             return RawBuf::empty();
         }
-        RawBuf::from_typed_owner(TestBufOwner(buf.clone()))
+        RawBuf::from_owner(TestBufOwner(buf.clone()))
     }
 }
 

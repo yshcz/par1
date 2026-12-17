@@ -3,68 +3,19 @@
 use std::alloc::{self, Layout};
 use std::marker::PhantomData;
 use std::mem::{self, ManuallyDrop, MaybeUninit};
-use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 
-use super::{AllocId, MAX_BUF_ALIGN};
+use super::AllocId;
+use super::layout::{
+    MAX_BUF_ALIGN, align_from_log2, align_to_log2, aligned_layout, assert_inline_scalar,
+    dangling_aligned, max_cap_for_align, vec_into_raw_parts,
+};
 use crate::error::{IrError, Result};
 use crate::scalar::Scalar;
-
-const MAX_BUF_ALIGN_LOG2: u8 = 6;
-
-#[inline]
-const fn align_from_log2(align_log2: u8) -> usize {
-    1usize << align_log2
-}
-
-#[inline]
-const fn dangling_aligned(align_log2: u8) -> NonNull<u8> {
-    let align = NonZeroUsize::new(align_from_log2(align_log2)).expect("power of two is non-zero");
-    NonNull::new(ptr::without_provenance_mut(align.get())).expect("non-zero address is non-null")
-}
-
-#[inline]
-fn vec_into_raw_parts<T>(vec: Vec<T>) -> (*mut T, usize, usize) {
-    let mut vec = ManuallyDrop::new(vec);
-    (vec.as_mut_ptr(), vec.len(), vec.capacity())
-}
-
-#[inline]
-pub(super) const fn max_cap_for_align(align: usize) -> usize {
-    (isize::MAX as usize) - (align - 1)
-}
-
-#[inline]
-fn align_to_log2(align: usize) -> Result<u8> {
-    if !align.is_power_of_two() || align > MAX_BUF_ALIGN {
-        return Err(IrError::invalid(
-            "buffer alignment must be a power of two up to 64 bytes",
-        ));
-    }
-    Ok(align.trailing_zeros() as u8)
-}
-
-fn aligned_layout(min_cap: usize, align_log2: u8) -> Result<Layout> {
-    debug_assert!(align_log2 <= MAX_BUF_ALIGN_LOG2 && min_cap > 0);
-    let align = align_from_log2(align_log2);
-    let max_cap = max_cap_for_align(align);
-    let cap = min_cap
-        .checked_next_multiple_of(align)
-        .filter(|&c| c <= max_cap)
-        .ok_or_else(|| IrError::count("init buffer bytes", min_cap, max_cap))?;
-    Layout::from_size_align(cap, align).map_err(|_| IrError::invalid("invalid buffer layout"))
-}
-
-#[inline]
-const fn assert_inline_scalar<T: Scalar>() {
-    const {
-        assert!(size_of::<T>() > 0 && align_of::<T>() <= MAX_BUF_ALIGN);
-    }
-}
 
 /// An external immutable allocation backing a [`RawBuf`] or [`IrBuf`].
 ///
@@ -229,12 +180,6 @@ enum SharedBuf {
 
 impl SharedBuf {
     #[inline]
-    fn from_external<O: BufOwner>(owner: O, alloc_id: AllocId) -> Self {
-        let alloc: Arc<SharedAlloc<O>> = Arc::new(SharedAlloc { alloc_id, owner });
-        Self::External(alloc)
-    }
-
-    #[inline]
     fn alloc_id(&self) -> AllocId {
         match self {
             Self::Owned(alloc) => alloc.alloc_id,
@@ -347,13 +292,8 @@ impl RawBuf {
         }
     }
 
-    /// Wraps `owner` in a single shared control block with a fresh [`AllocId`].
-    #[must_use]
-    pub fn from_typed_owner<O: BufOwner>(owner: O) -> Self {
-        let shared = SharedBuf::from_external(owner, AllocId::fresh());
-        let bytes = shared.owner_bytes();
-        let ptr = NonNull::from(bytes).cast::<u8>();
-        let byte_len = bytes.len();
+    #[inline]
+    fn from_shared(ptr: NonNull<u8>, byte_len: usize, shared: SharedBuf) -> Self {
         Self {
             ptr,
             byte_len,
@@ -361,6 +301,20 @@ impl RawBuf {
             align_log2: 0,
             shared: OnceLock::from(shared),
         }
+    }
+
+    /// Wraps `owner` in a single shared control block with a fresh [`AllocId`].
+    #[must_use]
+    pub fn from_owner<O: BufOwner>(owner: O) -> Self {
+        let alloc: Arc<SharedAlloc<O>> = Arc::new(SharedAlloc {
+            alloc_id: AllocId::fresh(),
+            owner,
+        });
+        let shared = SharedBuf::External(alloc);
+        let bytes = shared.owner_bytes();
+        let ptr = NonNull::from(bytes).cast::<u8>();
+        let byte_len = bytes.len();
+        Self::from_shared(ptr, byte_len, shared)
     }
 
     /// Borrows the raw bytes covered by this buffer.
@@ -510,13 +464,7 @@ impl RawBuf {
         // one byte past the allocation kept alive by `shared`.
         #[expect(unsafe_code, reason = "offsets RawBuf window pointer within bounds")]
         let ptr = unsafe { self.ptr.add(range.start) };
-        Ok(Self {
-            ptr,
-            byte_len: range.len(),
-            byte_cap: 0,
-            align_log2: 0,
-            shared: OnceLock::from(shared),
-        })
+        Ok(Self::from_shared(ptr, range.len(), shared))
     }
 
     /// Views these bytes as typed scalars [`IrBuf<T>`] without copying or
@@ -651,7 +599,7 @@ impl RawBuf {
     ///
     /// Returns `self` unchanged if the buffer is shared, backed by `Bytes`, a
     /// static slice, or an external [`BufOwner`], or has zero heap capacity.
-    pub fn try_into_spare(self) -> std::result::Result<InitBuf, Self> {
+    pub fn try_into_init_buf(self) -> std::result::Result<InitBuf, Self> {
         let (owner, _) = self.try_take_owned_bytes(None)?;
         let owner = ManuallyDrop::new(owner);
         Ok(InitBuf {
@@ -667,14 +615,7 @@ impl RawBuf {
 impl Clone for RawBuf {
     #[inline]
     fn clone(&self) -> Self {
-        let shared = self.ensure_shared().clone();
-        Self {
-            ptr: self.ptr,
-            byte_len: self.byte_len,
-            byte_cap: 0,
-            align_log2: 0,
-            shared: OnceLock::from(shared),
-        }
+        Self::from_shared(self.ptr, self.byte_len, self.ensure_shared().clone())
     }
 }
 
@@ -695,36 +636,28 @@ impl From<Bytes> for RawBuf {
     fn from(bytes: Bytes) -> Self {
         let ptr = NonNull::from(bytes.as_ref()).cast::<u8>();
         let byte_len = bytes.len();
-        let shared = SharedBuf::Bytes {
-            id: AllocId::fresh(),
-            bytes,
-        };
-        Self {
+        Self::from_shared(
             ptr,
             byte_len,
-            byte_cap: 0,
-            align_log2: 0,
-            shared: OnceLock::from(shared),
-        }
+            SharedBuf::Bytes {
+                id: AllocId::fresh(),
+                bytes,
+            },
+        )
     }
 }
 
 impl From<&'static [u8]> for RawBuf {
     #[inline]
     fn from(bytes: &'static [u8]) -> Self {
-        let ptr = NonNull::from(bytes).cast::<u8>();
-        let byte_len = bytes.len();
-        let shared = SharedBuf::Static {
-            id: AllocId::fresh(),
-            bytes,
-        };
-        Self {
-            ptr,
-            byte_len,
-            byte_cap: 0,
-            align_log2: 0,
-            shared: OnceLock::from(shared),
-        }
+        Self::from_shared(
+            NonNull::from(bytes).cast::<u8>(),
+            bytes.len(),
+            SharedBuf::Static {
+                id: AllocId::fresh(),
+                bytes,
+            },
+        )
     }
 }
 
@@ -792,13 +725,7 @@ impl InitBuf {
     pub fn try_with_capacity_aligned(min_cap: usize, align: usize) -> Result<Self> {
         let align_log2 = align_to_log2(align)?;
         if min_cap == 0 {
-            return Ok(Self {
-                ptr: dangling_aligned(align_log2),
-                cap: 0,
-                len: 0,
-                init_len: 0,
-                align_log2,
-            });
+            return Ok(Self::empty_aligned(align));
         }
         let layout = aligned_layout(min_cap, align_log2)?;
         // SAFETY: [local] `layout.size() > 0` as guaranteed by `aligned_layout`.
@@ -982,8 +909,8 @@ impl InitBuf {
     /// Before calling `fill`, [`Self::init_len`] is lowered to `prefix.len()`
     /// (and [`Self::len`] is clamped to it) so an error or panic in `fill`
     /// never leaves stale initialization claims over `[prefix.len()..len)`.
-    /// `fill` is always invoked even when `prefix.len() == len` so compressed
-    /// zero-byte payloads are still validated.
+    /// `fill` is always invoked even when `prefix.len() == len` so zero-length
+    /// inputs are still validated by the initializer.
     ///
     /// On `Ok`, `fill` must return the entire initialized slice covering the
     /// exact tail slice handed to it; [`Self::init_len`] then advances to at
@@ -1025,31 +952,26 @@ impl InitBuf {
             self.len = prefix_len;
         }
         let tail_len = len - prefix_len;
-        if tail_len == 0 {
-            let initialized = fill(&mut [])?;
-            assert!(
-                initialized.is_empty(),
-                "initializer returned {} bytes for empty tail",
-                initialized.len()
-            );
-            self.init_len = prev_init.max(len);
-            return Ok(());
-        }
-        // SAFETY: [local] `prefix_len < len <= self.cap`, so `[0..len)` lies
-        // inside the live allocation and `&mut self` grants exclusive access.
-        // Only the `[prefix_len..len)` subslice is exposed to `fill`.
-        #[expect(
-            unsafe_code,
-            reason = "borrows uninitialized tail of InitBuf after lowering init_len"
-        )]
-        let full = unsafe {
-            std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<MaybeUninit<u8>>(), len)
+        let tail = if tail_len == 0 {
+            &mut []
+        } else {
+            // SAFETY: [local] `prefix_len < len <= self.cap`, so `[0..len)` lies
+            // inside the live allocation and `&mut self` grants exclusive access.
+            // Only the `[prefix_len..len)` subslice is exposed to `fill`.
+            #[expect(
+                unsafe_code,
+                reason = "borrows uninitialized tail of InitBuf after lowering init_len"
+            )]
+            let full = unsafe {
+                std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<MaybeUninit<u8>>(), len)
+            };
+            &mut full[prefix_len..]
         };
-        let tail = &mut full[prefix_len..];
         let base_addr = tail.as_ptr().addr();
         let initialized = fill(tail)?;
         assert!(
-            initialized.len() == tail_len && initialized.as_ptr().addr() == base_addr,
+            initialized.len() == tail_len
+                && (tail_len == 0 || initialized.as_ptr().addr() == base_addr),
             "initializer returned a slice that does not cover the provided tail"
         );
         self.init_len = prev_init.max(len);
@@ -1266,13 +1188,6 @@ impl<T: Scalar> IrBuf<T> {
                 self.0.byte_len / size_of::<T>(),
             )
         }
-    }
-
-    /// Consumes this buffer as an `IrBuf<u8>` without copying or promoting.
-    #[inline]
-    #[must_use]
-    pub fn into_byte_buf(self) -> IrBuf<u8> {
-        IrBuf(self.0, PhantomData)
     }
 
     /// Recovers the underlying `Vec<T>` without copying if this buffer owns the

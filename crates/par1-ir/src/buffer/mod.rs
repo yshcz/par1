@@ -11,7 +11,12 @@
 //! directly without an extra `Arc` wrapper while retaining a stable [`AllocId`].
 //! If a `Vec`-backed buffer has a single owner, you can reclaim its memory
 //! either as a `Vec<T>` with [`RawBuf::try_into_vec`] or as a reusable
-//! [`InitBuf`] with [`RawBuf::try_into_spare`] for pooling in a [`BufPool`].
+//! [`InitBuf`] with [`RawBuf::try_into_init_buf`] for pooling in a [`BufPool`].
+//!
+//! For decoders and compaction kernels, this module also provides checked
+//! spare-capacity and stack scratch writers ([`with_spare`], [`SpareSlice`],
+//! [`StackBuf`], [`SliceBatch`]) alongside fixed-width bitmask compaction
+//! helpers ([`compact_bytes_in_place`], [`compact_bytes_into`]).
 
 use std::fmt;
 use std::ops::Range;
@@ -22,14 +27,63 @@ use bytes::Bytes;
 use crate::error::{IrError, Result};
 use crate::scalar::Scalar;
 
+mod compact;
+mod layout;
 mod raw;
+mod spare;
 
-use raw::max_cap_for_align;
+pub use compact::{compact_bytes_in_place, compact_bytes_into};
+pub use layout::MAX_BUF_ALIGN;
+use layout::max_cap_for_align;
 pub use raw::{BufOwner, InitBuf, IrBuf, RawBuf};
+pub use spare::{SliceBatch, SpareSlice, StackBuf, with_spare};
 
-/// Maximum power-of-two byte alignment supported by [`InitBuf`] and inline
-/// [`RawBuf`] allocations (64 bytes, cache-line aligned).
-pub const MAX_BUF_ALIGN: usize = 64;
+impl<T: Copy, const N: usize> Default for StackBuf<T, N> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy, const N: usize> StackBuf<T, N> {
+    /// Whether no entries are currently stored.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<const MIN_INLINE: usize, const N: usize> Default for SliceBatch<'_, MIN_INLINE, N> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MIN_INLINE: usize, const N: usize> SliceBatch<'_, MIN_INLINE, N> {
+    /// Whether no slices have been pushed.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<T: Copy> SpareSlice<'_, T> {
+    /// Writes one element per entry in `items` directly into spare capacity,
+    /// checking capacity once up front and advancing the cursor only after all
+    /// `items.len()` slots are initialized.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `items.len()` exceeds the remaining reserved spare capacity.
+    #[inline(always)]
+    pub fn write_mapped<U>(&mut self, items: &[U], mut f: impl FnMut(&U) -> T) {
+        let Ok(()) =
+            self.try_write_mapped(items, |item| Ok::<T, std::convert::Infallible>(f(item)));
+    }
+}
 
 /// Default maximum byte capacity retained per slot inside [`BufPool`].
 pub const DEFAULT_POOL_SLOT_CAP_BYTES: usize = 8 * 1024 * 1024;
@@ -190,7 +244,7 @@ impl InitBuf {
         self.len() == 0
     }
 
-    /// Immutable slice over the logical prefix `[0..self.len()())`.
+    /// Immutable slice over the logical prefix `[0..self.len())`.
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
@@ -291,10 +345,10 @@ impl BufPool {
         true
     }
 
-    /// Attempts to reclaim `raw` via [`RawBuf::try_into_spare`] and place it in
-    /// `slot`. Returns `true` if the buffer was retained.
+    /// Attempts to reclaim `raw` via [`RawBuf::try_into_init_buf`] and place it
+    /// in `slot`. Returns `true` if the buffer was retained.
     pub fn try_recycle(&mut self, slot: usize, raw: RawBuf) -> bool {
-        let Ok(spare) = raw.try_into_spare() else {
+        let Ok(spare) = raw.try_into_init_buf() else {
             return false;
         };
         self.put(slot, spare)
@@ -494,21 +548,57 @@ impl<T: Scalar> IrBuf<T> {
         self.as_raw().owner_bytes_if_bytes()
     }
 
-    /// [`Self::as_bytes_if_bytes`] by value.
+    /// Consumes this buffer as an `IrBuf<u8>` without copying or promoting.
     #[inline]
     #[must_use]
-    pub fn into_bytes(self) -> Option<Bytes> {
-        self.as_raw().as_bytes_if_bytes()
+    pub fn into_byte_buf(self) -> IrBuf<u8> {
+        self.into_raw()
+            .try_into_typed()
+            .expect("u8 bytes are always aligned")
+    }
+}
+
+struct DropVecOwner<F: FnOnce(Vec<u8>) + Send + 'static> {
+    vec: Vec<u8>,
+    on_drop: Option<F>,
+}
+
+impl<F: FnOnce(Vec<u8>) + Send + 'static> AsRef<[u8]> for DropVecOwner<F> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.vec
+    }
+}
+
+impl<F: FnOnce(Vec<u8>) + Send + 'static> Drop for DropVecOwner<F> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(f) = self.on_drop.take() {
+            f(std::mem::take(&mut self.vec));
+        }
     }
 }
 
 impl IrBuf<u8> {
     /// A byte buffer over `owner` stored in a single shared control block.
     #[must_use]
-    pub fn from_typed_owner<O: BufOwner>(owner: O) -> Self {
-        RawBuf::from_typed_owner(owner)
+    pub fn from_owner<O: BufOwner>(owner: O) -> Self {
+        RawBuf::from_owner(owner)
             .try_into_typed()
             .expect("u8 bytes are always aligned")
+    }
+
+    /// Wraps `vec` as an immutable byte buffer backed by [`Bytes`] whose
+    /// underlying `Vec<u8>` is passed to `on_drop` once the last clone drops.
+    #[must_use]
+    pub fn from_vec_with_drop<F>(vec: Vec<u8>, on_drop: F) -> Self
+    where
+        F: FnOnce(Vec<u8>) + Send + 'static,
+    {
+        Self::from(Bytes::from_owner(DropVecOwner {
+            vec,
+            on_drop: Some(on_drop),
+        }))
     }
 
     /// Borrows the raw bytes.
@@ -539,11 +629,12 @@ impl IrBuf<u8> {
             .expect("u8 bytes are always aligned")
     }
 
-    /// [`Self::slice`] that reports a range past the end.
+    /// [`Self::slice`] that reports an invalid or out-of-bounds range.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::IrErrorKind::RowRange`] if `range` is out of bounds.
+    /// Returns [`crate::IrErrorKind::Invalid`] if `range` is inverted, or
+    /// [`crate::IrErrorKind::RowRange`] if it extends past `self.len()`.
     pub fn try_slice(&self, range: Range<usize>) -> Result<Self> {
         self.as_raw()
             .try_slice(range)
@@ -695,8 +786,26 @@ mod tests {
         let slice = buffer.slice(2..5);
         let got = slice.as_bytes_if_bytes().unwrap();
         assert_eq!(got, Bytes::from_static(b"cde"));
-        assert_eq!(slice.clone().into_bytes().unwrap(), got);
-        assert_eq!(IrBuf::from_vec(vec![1]).into_bytes(), None);
+        assert_eq!(IrBuf::from_vec(vec![1]).as_bytes_if_bytes(), None);
+
+        let returned = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+        let slot = Arc::clone(&returned);
+        let mut backing = Vec::with_capacity(64);
+        backing.extend_from_slice(b"pooled-bytes");
+        let ptr = backing.as_ptr();
+        let buf = IrBuf::from_vec_with_drop(backing, move |vec| {
+            *slot.lock().unwrap() = Some(vec);
+        });
+        assert_eq!(buf.bytes(), b"pooled-bytes");
+        assert!(std::ptr::eq(buf.bytes().as_ptr(), ptr));
+        let b = buf.as_bytes_if_bytes().unwrap();
+        assert_eq!(&b[..], b"pooled-bytes");
+        drop(buf);
+        assert!(returned.lock().unwrap().is_none());
+        drop(b);
+        let reclaimed = returned.lock().unwrap().take().unwrap();
+        assert!(std::ptr::eq(reclaimed.as_ptr(), ptr));
+        assert_eq!(reclaimed.capacity(), 64);
     }
 
     #[test]
@@ -933,13 +1042,13 @@ mod tests {
             }
         }
 
-        let over = RawBuf::from_typed_owner(OverAligned(vec![10, 20, 30]));
+        let over = RawBuf::from_owner(OverAligned(vec![10, 20, 30]));
         assert_eq!(over.as_bytes(), &[10, 20, 30]);
         let over_clone = over.clone();
         drop(over);
         assert_eq!(over_clone.as_bytes(), &[10, 20, 30]);
 
-        let zst = RawBuf::from_typed_owner(EmptyZstOwner);
+        let zst = RawBuf::from_owner(EmptyZstOwner);
         assert!(zst.is_empty());
         assert_eq!(zst.as_bytes(), &[]);
         assert_eq!(zst.clone().alloc_id(), zst.alloc_id());
@@ -1004,7 +1113,7 @@ mod tests {
 
     #[test]
     fn try_into_vec_rejects_external_offset_and_retyped_views() {
-        let external = IrBuf::from_typed_owner(vec![1u8, 2, 3, 4]);
+        let external = IrBuf::from_owner(vec![1u8, 2, 3, 4]);
         assert!(external.try_into_vec().is_err());
 
         let base = IrBuf::from_vec(vec![1_u32, 2, 3, 4]).into_byte_buf();
@@ -1017,13 +1126,13 @@ mod tests {
     }
 
     #[test]
-    fn try_into_spare_reclaims_sliced_allocation_and_pools_by_layout() {
+    fn try_into_init_buf_reclaims_sliced_allocation_and_pools_by_layout() {
         let mut raw = Vec::with_capacity(16);
         raw.extend(0_i32..8);
         let base_ptr = raw.as_ptr();
         let buf = RawBuf::from_vec(raw);
         let tail = buf.slice(8..24);
-        assert!(buf.try_into_spare().is_err());
+        assert!(buf.try_into_init_buf().is_err());
         let mut pool = BufPool::with_max_slot_bytes(256);
         assert!(pool.try_recycle(2, tail));
 
@@ -1038,10 +1147,10 @@ mod tests {
         let oversized = RawBuf::from_vec(vec![0_u8; 512]);
         assert!(!pool.try_recycle(0, oversized));
 
-        assert!(RawBuf::empty().try_into_spare().is_err());
+        assert!(RawBuf::empty().try_into_init_buf().is_err());
         assert!(
             RawBuf::from(Bytes::from_static(b"abcd"))
-                .try_into_spare()
+                .try_into_init_buf()
                 .is_err()
         );
     }
