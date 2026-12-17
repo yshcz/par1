@@ -2,6 +2,7 @@
 //! dictionary resolution shared by row-aligned and repeated leaf readers.
 
 use par1_format::errors::Result;
+use par1_ir::BitSlice;
 use par1_kernel::rle::HybridDecoder;
 
 use super::header::PageHeaderStream;
@@ -72,15 +73,15 @@ pub(crate) fn flush_pending_dict(
 }
 
 /// Decodes `valid` checked dictionary indices (out of `slots` output slots,
-/// using packed `validity_bits` when `0 < valid < slots`) into `pending`,
-/// returning the count of dictionary indices consumed.
+/// using `validity_mask` when `0 < valid < slots`) into `pending`, returning
+/// the count of dictionary indices consumed.
 #[inline]
 pub(crate) fn push_dict_key_slots(
     indices: &mut HybridDecoder<'_>,
     dict_len: u32,
     slots: usize,
     valid: usize,
-    validity_bits: &[u8],
+    validity_mask: Option<BitSlice<'_>>,
     pending: &mut PendingSparseDict,
 ) -> Result<usize> {
     if slots == 0 {
@@ -95,7 +96,10 @@ pub(crate) fn push_dict_key_slots(
         pending.push_nulls(slots);
         return Ok(0);
     }
+    let mask = validity_mask.expect("mixed slot validity mask");
+    debug_assert_eq!(mask.len(), slots);
+    debug_assert_eq!(mask.valid_count(), valid);
     indices.decode_checked(valid, dict_len, &mut pending.keys)?;
-    pending.push_bits(validity_bits, slots);
+    pending.push_mask(mask);
     Ok(valid)
 }

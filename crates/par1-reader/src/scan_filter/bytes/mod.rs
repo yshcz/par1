@@ -13,7 +13,7 @@
 //!   work, stage scattered UTF-8 checks across gaps via `StagedUtf8`,
 //!   truncate dead page tails via [`PageExtent`](crate::value::extent::PageExtent), and defer trailing skips.
 //! - In [`FilterMode::Select`], dense surviving pages stay zero-copy via
-//!   `Views::page_views`, while sparse passing chunks direct-pack long
+//!   [`Views::page_writer`], while sparse passing chunks direct-pack long
 //!   (`> 12B`) surviving strings into a pooled arena.
 
 mod plan;
@@ -36,7 +36,7 @@ use crate::leaf::slot::{
 use crate::selection::WindowSelection;
 use crate::value::bytes::plain_source::{ByteCursor, SliceSource};
 use crate::value::bytes::{ViewRetentionBudget, Views};
-use crate::value::{Batch, BufMode, DynValueDecoder, PageCtl, reserve};
+use crate::value::{Batch, BufMode, DynValueDecoder, PageCtl, rest};
 use plan::{PlainPagePlan, plan_plain_page};
 use pred::{is_dense_survival_pred, keep_not_empty_zero_copy};
 use scan::{
@@ -222,23 +222,14 @@ fn run_zero_copy(
     reserve_len: usize,
     scan: impl FnOnce(&mut ChunkViewSink<'_>) -> Result<()>,
 ) -> Result<bool> {
-    let mut any_long = false;
-    views.page_views(ctx, |dst, index| {
-        reserve(dst, reserve_len)?;
-        let mut sink = ChunkViewSink::ZeroCopy {
-            dst,
-            base: ctx.values_start,
-            index,
-            long: false,
-        };
-        scan(&mut sink)?;
-        let ChunkViewSink::ZeroCopy { long, .. } = sink else {
-            unreachable!()
-        };
-        any_long = long;
-        Ok(Some(long))
-    })?;
-    Ok(any_long)
+    views.reserve_views(reserve_len)?;
+    let writer = views.page_writer(ctx)?;
+    let mut sink = ChunkViewSink::ZeroCopy(writer);
+    scan(&mut sink)?;
+    let ChunkViewSink::ZeroCopy(writer) = sink else {
+        unreachable!()
+    };
+    Ok(writer.any_long())
 }
 
 /// Evaluates one active slice of an open [`PageStage::Decompressing`] page
@@ -276,14 +267,11 @@ fn filter_loaded_page(
 ) -> Result<bool> {
     data_page.flush_skips(values)?;
     let cfg = scanner.cfg;
-    let Some(data_len) = values
-        .plain_mut(data_page.values_mut())
-        .map(|(data, _)| data.len())
-    else {
+    let Some((data_len, start_pos)) = data_page.plain_len_and_pos(values) else {
         return Ok(false);
     };
     let fits_u32 = data_page.values_fit_view_offset(data_len);
-    // Guard byte-view `i32` offsets BEFORE advancing `decoders.levels`.
+    // Guard byte-view `i32` offsets BEFORE advancing definition levels.
     if demand.is_full()
         && cfg.want_empty.is_some()
         && cfg.select()
@@ -293,92 +281,95 @@ fn filter_loaded_page(
         return Ok(false);
     }
 
-    let (values_start, page_id) = (data_page.values_start, data_page.id);
-    let (decoders, buffer) = data_page.pinned.split_mut();
-    let Some((data, pos)) = values.plain_mut(decoders.values.as_mut()) else {
-        return Ok(false);
-    };
-    let valid = levels.decode(&mut decoders.levels, demand.active_rows())?;
-    let page_bytes = buffer.len();
-    let start_pos = *pos;
-    let window = PageByteWindow {
-        remaining: data.len().saturating_sub(start_pos),
-        rows_left,
-    };
-    let page_ctl = |buf_mode| PageCtl {
-        buffer,
-        values_start,
-        id: page_id,
-        rows_left,
-        buf_mode,
-    };
-    let mut slice = SliceSource::new(data);
-    let mut cursor = ByteCursor::new(&mut slice, pos, &mut data_page.deferred_value_skips);
-    match (demand.mask, cfg.want_empty) {
-        (ActiveMask::Full, Some(want_empty)) => {
-            if let Some(views) = values.as_views().filter(|_| cfg.select()) {
-                let ctx = page_ctl(BufMode::Auto);
-                run_zero_copy(views, &ctx, demand.len, |sink| {
-                    scanner.scan(&mut cursor, demand, valid, sink)
-                })?;
-                let consumed = cursor.pos() - start_pos;
-                views.try_keep_not_empty_page(page_id, |shared| {
-                    keep_not_empty_zero_copy(
-                        want_empty, consumed, demand.len, total_rows, page_bytes, shared,
-                    )
-                });
-            } else {
-                let mut sink = ChunkViewSink::None;
-                scanner.scan(&mut cursor, demand, valid, &mut sink)?;
-            }
-        }
-        (ActiveMask::Full, None) => {
-            let ctx = page_ctl(BufMode::Auto);
-            let batch_start = scanner.batch.len();
-            if let Some(views) = values.as_views().filter(|_| cfg.select()) {
-                let mut sink = AdaptiveSink {
-                    views,
-                    ctx: &ctx,
-                    est: cfg.pack_est(window, demand),
-                };
-                scanner.scan_adaptive(&mut cursor, demand.len, valid, &mut sink)?;
-                let passed = scanner.batch.len() - batch_start;
-                views.try_keep_filtered_page(page_id, passed, demand.len, total_rows, page_bytes);
-            } else {
-                let mut sink = ChunkViewSink::None;
-                scanner.scan(&mut cursor, demand, valid, &mut sink)?;
-            }
-        }
-        (ActiveMask::Masked { active, .. }, _) => {
-            let selected = active.selected();
-            let views = values.as_views().filter(|_| cfg.select());
-            let pin_zero_copy = fits_u32
-                && cfg.dense_survival
-                && views.as_ref().is_some_and(|v| {
-                    v.page_buf_mode(
-                        Some(page_id),
-                        true,
-                        selected,
-                        demand.len,
-                        total_rows,
-                        page_bytes,
-                    ) == BufMode::Pin
-                });
-            if pin_zero_copy {
-                let views = views.expect("checked above");
-                let ctx = page_ctl(BufMode::Pin);
-                let any_long = run_zero_copy(views, &ctx, selected, |sink| {
-                    scanner.scan(&mut cursor, demand, valid, sink)
-                })?;
-                if any_long {
-                    views.record_page_pin(page_id, page_bytes, selected, total_rows);
+    let valid = levels.decode_data_page(data_page, demand.active_rows())?;
+    let (values_start, page_id) = (data_page.values_start(), data_page.id());
+    let mut pos = start_pos;
+    let mut deferred = data_page.deferred_value_skips();
+    let result: Result<()> = {
+        let buffer = data_page.buffer();
+        let data = &rest(buffer.as_slice(), values_start)[..data_len];
+        let page_bytes = buffer.len();
+        let window = PageByteWindow {
+            remaining: data.len().saturating_sub(start_pos),
+            rows_left,
+        };
+        let page_ctl = |buf_mode| PageCtl::new(buffer, values_start, page_id, rows_left, buf_mode);
+        let mut slice = SliceSource::new(data);
+        let mut cursor = ByteCursor::new(&mut slice, &mut pos, &mut deferred);
+        match (demand.mask, cfg.want_empty) {
+            (ActiveMask::Full, Some(want_empty)) => {
+                if let Some(views) = values.as_views().filter(|_| cfg.select()) {
+                    let ctx = page_ctl(BufMode::Auto);
+                    run_zero_copy(views, &ctx, demand.len, |sink| {
+                        scanner.scan(&mut cursor, demand, valid, sink)
+                    })?;
+                    let consumed = cursor.pos() - start_pos;
+                    views.try_keep_not_empty_page(page_id, |shared| {
+                        keep_not_empty_zero_copy(
+                            want_empty, consumed, demand.len, total_rows, page_bytes, shared,
+                        )
+                    });
+                    Ok(())
+                } else {
+                    let mut sink = ChunkViewSink::None;
+                    scanner.scan(&mut cursor, demand, valid, &mut sink)
                 }
-            } else {
-                let mut sink = cfg.direct_pack_sink(views, window, demand)?;
-                scanner.scan(&mut cursor, demand, valid, &mut sink)?;
+            }
+            (ActiveMask::Full, None) => {
+                let ctx = page_ctl(BufMode::Auto);
+                let batch_start = scanner.batch.len();
+                if let Some(views) = values.as_views().filter(|_| cfg.select()) {
+                    let mut sink = AdaptiveSink {
+                        views,
+                        ctx: &ctx,
+                        est: cfg.pack_est(window, demand),
+                    };
+                    scanner.scan_adaptive(&mut cursor, demand.len, valid, &mut sink)?;
+                    let passed = scanner.batch.len() - batch_start;
+                    views.try_keep_filtered_page(
+                        page_id, passed, demand.len, total_rows, page_bytes,
+                    );
+                    Ok(())
+                } else {
+                    let mut sink = ChunkViewSink::None;
+                    scanner.scan(&mut cursor, demand, valid, &mut sink)
+                }
+            }
+            (ActiveMask::Masked { active, .. }, _) => {
+                let selected = active.selected();
+                let views = values.as_views().filter(|_| cfg.select());
+                let pin_zero_copy = fits_u32
+                    && cfg.dense_survival
+                    && views.as_ref().is_some_and(|v| {
+                        v.page_buf_mode(
+                            Some(page_id),
+                            true,
+                            selected,
+                            demand.len,
+                            total_rows,
+                            page_bytes,
+                        ) == BufMode::Pin
+                    });
+                if pin_zero_copy {
+                    let views = views.expect("checked above");
+                    let ctx = page_ctl(BufMode::Pin);
+                    let any_long = run_zero_copy(views, &ctx, selected, |sink| {
+                        scanner.scan(&mut cursor, demand, valid, sink)
+                    })?;
+                    if any_long {
+                        views.record_page_pin(page_id, page_bytes, selected, total_rows);
+                    }
+                    Ok(())
+                } else {
+                    let mut sink = cfg.direct_pack_sink(views, window, demand)?;
+                    scanner.scan(&mut cursor, demand, valid, &mut sink)
+                }
             }
         }
-    }
+    };
+    data_page.set_plain_pos(values, pos);
+    data_page.set_deferred_value_skips(deferred);
+    result?;
 
     Ok(true)
 }
@@ -398,7 +389,13 @@ pub(crate) fn filter_bytes_rows(
     mode: FilterMode,
 ) -> Result<FilterStep> {
     let cfg = PlainFilterCtl::new(pred, null_allowed, utf8, mode);
-    if cfg.select() && core.values.as_views().is_none() {
+    if let Some(views) = core.values.as_views() {
+        assert_eq!(
+            views.is_utf8(),
+            utf8,
+            "filter_bytes_rows UTF-8 mode disagrees with Views policy"
+        );
+    } else if cfg.select() {
         return Ok(FilterStep::Fallback);
     }
     debug_assert_eq!(core.batch.len(), 0, "no read in progress");

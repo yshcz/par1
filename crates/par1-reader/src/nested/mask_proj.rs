@@ -186,17 +186,17 @@ pub(super) fn rows_before_zero_word(
     None
 }
 
+#[cold]
+#[inline(never)]
+fn pack_levels_bounds_error() -> ! {
+    panic!("level pack mask exceeds source or reserved output bounds");
+}
+
 /// Packs selected `rep` (and optional `def`) bytes directly from aligned
 /// 64-bit mask words into pre-reserved output buffers, handling full words in
 /// one 64-byte copy and partial words via intra-word run copies.
-///
-/// # Safety
-/// - When `src_def` is `Some(def)`, `def.len()` must equal `src_rep.len()`.
-/// - Every set bit in `words` must address an index strictly less than
-///   `src_rep.len()`.
-/// - The total number of set bits across `words` must equal `expected`.
 #[inline(never)]
-pub(super) unsafe fn pack_levels(
+pub(super) fn pack_levels(
     src_rep: &[u8],
     src_def: Option<&[u8]>,
     words: &[u64],
@@ -204,12 +204,29 @@ pub(super) unsafe fn pack_levels(
     dst_rep: &mut Vec<u8>,
     dst_def: &mut Vec<u8>,
 ) {
-    debug_assert!(src_def.is_none_or(|d| d.len() == src_rep.len()));
+    if src_def.is_some_and(|def| def.len() != src_rep.len()) {
+        pack_levels_bounds_error();
+    }
+    if let Some(last_wi) = words.iter().rposition(|&w| w != 0) {
+        let used = 64 - words[last_wi].leading_zeros() as usize;
+        let Some(max_bit) = last_wi
+            .checked_mul(64)
+            .and_then(|base| base.checked_add(used))
+        else {
+            pack_levels_bounds_error();
+        };
+        if max_bit > src_rep.len() {
+            pack_levels_bounds_error();
+        }
+    }
+    let total: usize = words.iter().map(|&w| w.count_ones() as usize).sum();
+    if total > expected {
+        pack_levels_bounds_error();
+    }
     dst_rep.reserve(expected);
     let rep_old = dst_rep.len();
     let rep_dst = dst_rep.spare_capacity_mut().as_mut_ptr().cast::<u8>();
     let rep_src = src_rep.as_ptr();
-
     let (def_old, def_dst, def_src) = match src_def {
         Some(def) => {
             dst_def.reserve(expected);
@@ -229,11 +246,14 @@ pub(super) unsafe fn pack_levels(
         }
         let base = wi * 64;
         if word == u64::MAX {
-            debug_assert!(base + 64 <= src_rep.len());
-            debug_assert!(out + 64 <= expected);
-            // SAFETY: every set bit in `words` lies within `0..src_rep.len()`,
-            // total set bits equal `expected`, and both destination vectors
-            // reserved at least `expected` spare bytes.
+            // SAFETY: [local] the `last_wi` check guarantees `base + 64 <= src_rep.len()`
+            // (and matching `src_def.len()` when present), `total <= expected` keeps
+            // every written set bit inside reserved spare capacity, and source/dest
+            // do not overlap.
+            #[expect(
+                unsafe_code,
+                reason = "copies full 64-byte level chunks into reserved spare capacity without per-run grow checks"
+            )]
             unsafe {
                 std::ptr::copy_nonoverlapping(rep_src.add(base), rep_dst.add(out), 64);
                 if let Some(d_src) = def_src {
@@ -248,10 +268,13 @@ pub(super) unsafe fn pack_levels(
             let tz = w.trailing_zeros() as usize;
             let shifted = w >> tz;
             let run = shifted.trailing_ones() as usize;
-            debug_assert!(base + tz + run <= src_rep.len());
-            debug_assert!(out + run <= expected);
-            // SAFETY: as above; `base + tz..base + tz + run` lies within `src_rep`
-            // (and `src_def` when present) and `out..out + run` within reserved spare capacity.
+            // SAFETY: [local] the `last_wi` check guarantees `base + tz + run <= src_rep.len()`
+            // (and matching `src_def.len()` when present), and `total <= expected` keeps
+            // every written set bit inside reserved spare capacity.
+            #[expect(
+                unsafe_code,
+                reason = "copies short masked level runs into reserved spare capacity without per-run grow checks"
+            )]
             unsafe {
                 std::ptr::copy_nonoverlapping(rep_src.add(base + tz), rep_dst.add(out), run);
                 if let Some(d_src) = def_src {
@@ -266,8 +289,12 @@ pub(super) unsafe fn pack_levels(
         }
     }
     debug_assert_eq!(out, expected);
-    // SAFETY: exactly `out` bytes were initialized at `dst_rep[rep_old..]`
-    // (and `dst_def[def_old..]` when `src_def.is_some()`).
+    // SAFETY: [local] every slot in `0..out` (with `out <= expected`) was initialized
+    // in `dst_rep` (and in `dst_def` whenever `src_def.is_some()`).
+    #[expect(
+        unsafe_code,
+        reason = "commits packed level bytes initialized in reserved spare capacity"
+    )]
     unsafe {
         dst_rep.set_len(rep_old + out);
         if def_src.is_some() {
@@ -331,18 +358,14 @@ mod tests {
 
             let mut dst_rep = Vec::new();
             let mut dst_def = Vec::new();
-            // SAFETY: `src_def.len() == src_rep.len() == len`, `words` only sets
-            // bits in `0..len`, and `expected_rep.len()` counts those set bits.
-            unsafe {
-                pack_levels(
-                    &src_rep,
-                    Some(&src_def),
-                    &words,
-                    expected_rep.len(),
-                    &mut dst_rep,
-                    &mut dst_def,
-                );
-            }
+            pack_levels(
+                &src_rep,
+                Some(&src_def),
+                &words,
+                expected_rep.len(),
+                &mut dst_rep,
+                &mut dst_def,
+            );
             assert_eq!(dst_rep, expected_rep);
             assert_eq!(dst_def, expected_def);
 

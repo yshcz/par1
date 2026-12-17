@@ -5,12 +5,12 @@
 //!   or [`ColumnFilter`](crate::filter::ColumnFilter) once per dictionary page,
 //!   caching a packed key-match bitset (`u64` bitset for `<= 64` entries,
 //!   general bitmap otherwise) or bypassing whole pages when zero entries match.
-//! - **Key-stream scan** ([`scan`]): matches `RLE_DICTIONARY` data pages
-//!   directly in [`PageStage::DictKeysOpened`] without building decoded values,
-//!   and supports fused select-gather ([`DictFilterMode::Select`]) in one pass.
+//! - **Key-stream scan** ([`crate::value::dict_scan`]): matches `RLE_DICTIONARY`
+//!   data pages directly in [`PageStage::DictKeysOpened`] without building
+//!   decoded values, and supports fused select-gather
+//!   ([`DictFilterMode::Select`]) in one pass.
 
 mod raw_bytes;
-mod scan;
 #[cfg(test)]
 mod tests;
 
@@ -21,103 +21,20 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::{BitBuf, IrColumn, IrData, RawBuf};
-use par1_kernel::levels::LevelDecoder;
-use par1_kernel::rle::HybridDecoder;
 
 use super::{DictFilterMode, FilterStep};
 use crate::filter::compile::BytesPred;
 use crate::leaf::LeafCore;
 use crate::leaf::header::validate_sparse_location;
-use crate::leaf::slot::{LevelScratch, PageSlot, PageStage};
+use crate::leaf::slot::{PageSlot, PageStage};
 use crate::page::{DataHeader, DataKind, PageBuffer};
 use crate::selection::WindowSelection;
 use crate::value::bytes::Utf8Policy;
-use crate::value::dict_filter::{
-    DictCacheKey, DictFilterState, DictMaskCache, DictSelectCtl, is_dict_encoding,
-};
-use crate::value::extent::{ExtentMask, PageExtent};
+use crate::value::dict_filter::{DictCacheKey, DictFilterState, DictMaskCache, is_dict_encoding};
+use crate::value::dict_scan::DictMatchCtl;
+use crate::value::extent::PageExtent;
 use crate::value::known;
 use raw_bytes::match_raw_plain_dict_bytes;
-use scan::{match_dict_keys, match_dict_keys_selected};
-
-/// Reusable scratch context for matching a [`PageExtent`] against a page's
-/// definition levels and dictionary index stream.
-struct DictExtentMatcher<'a> {
-    levels: &'a mut LevelScratch,
-    cache: &'a DictMaskCache,
-    scratch_dense: &'a mut BitBuilder,
-    out: &'a mut BitBuilder,
-}
-
-impl DictExtentMatcher<'_> {
-    /// Evaluates `demand` against `level_dec` and `indices`, appending
-    /// `demand.len` match bits to `self.out` and returning the count of
-    /// non-null indices consumed. When `peek` is `true`, non-hole demands clone
-    /// `level_dec` and `indices` so the caller's cursors remain untouched
-    /// (returning `0`).
-    fn match_extent(
-        &mut self,
-        level_dec: &mut LevelDecoder<'static>,
-        indices: &mut HybridDecoder<'static>,
-        demand: PageExtent<'_>,
-        peek: bool,
-    ) -> Result<usize> {
-        if matches!(demand.mask, ExtentMask::Hole) {
-            let skipped = if !peek && !demand.is_page_tail {
-                let dense = self.levels.count_valid(level_dec, demand.len)?;
-                if dense > 0 {
-                    indices.skip(dense)?;
-                }
-                dense
-            } else {
-                0
-            };
-            self.out.append_n(demand.len, false);
-            return Ok(skipped);
-        }
-
-        let mut cloned;
-        let (level_dec, indices) = if peek {
-            cloned = (level_dec.clone(), indices.clone());
-            (&mut cloned.0, &mut cloned.1)
-        } else {
-            (level_dec, indices)
-        };
-        let nullable = self.levels.is_nullable();
-        let scratch = self.levels.bits_mut();
-        let consumed = match demand.mask {
-            ExtentMask::Full => match_dict_keys(
-                nullable,
-                level_dec,
-                indices,
-                demand.len,
-                self.cache,
-                scratch,
-                self.scratch_dense,
-                self.out,
-            )?,
-            ExtentMask::Masked { active, dead_tail } => {
-                let valid = match_dict_keys_selected(
-                    nullable,
-                    level_dec,
-                    indices,
-                    active,
-                    self.cache,
-                    scratch,
-                    self.scratch_dense,
-                    self.out,
-                )?;
-                if dead_tail > 0 {
-                    debug_assert!(demand.is_page_tail);
-                    self.out.append_n(dead_tail, false);
-                }
-                valid
-            }
-            ExtentMask::Hole | ExtentMask::Runs { .. } => unreachable!(),
-        };
-        Ok(if peek { 0 } else { consumed })
-    }
-}
 
 fn view_buffers_bytes(views_alloc: usize, buffers: &[RawBuf], body: &PageBuffer) -> (usize, bool) {
     let mut shares_body = false;
@@ -437,11 +354,7 @@ pub(crate) fn filter_dict_rows(
                 break;
             }
             if let Some(data) = page.as_materialized_mut() {
-                if core
-                    .values
-                    .dictionary_indices_mut(data.values_mut())
-                    .is_none()
-                {
+                if !data.is_dict_encoded(core.values.as_ref()) {
                     return Ok(FilterStep::Fallback);
                 }
                 break;
@@ -521,7 +434,7 @@ pub(crate) fn filter_dict_rows(
                         && k < page_rows
                         && core.levels.is_nullable()
                     {
-                        p.levels.get_mut().skip(k)?;
+                        p.skip_levels(k)?;
                     }
                     core.advance_open_page(k)?;
                     done += k;
@@ -569,25 +482,16 @@ pub(crate) fn filter_dict_rows(
                         core.materialize_page()?;
                         continue;
                     };
-                    if data.split_dict_indices_mut(values.as_mut()).is_none() {
-                        break;
-                    }
-                    data.flush_skips(values.as_mut())?;
-                    let handled = {
-                        let decoders = data.pinned.get_mut();
-                        let nullable = levels.is_nullable();
-                        let mut ctx = DictSelectCtl {
-                            nullable,
-                            levels: &mut decoders.levels,
-                            rows: k,
-                            cache: &cache,
-                            scratch_validity: levels.bits_mut(),
-                            scratch_keys,
-                            out_mask: &mut out,
-                            batch,
-                        };
-                        values.select_matching_dict_page(decoders.values.as_mut(), &mut ctx)?
-                    };
+                    let handled = data.select_matching_dict_page(
+                        values.as_mut(),
+                        levels.is_nullable(),
+                        k,
+                        &cache,
+                        levels.bits_mut(),
+                        scratch_keys,
+                        &mut out,
+                        batch,
+                    )?;
                     if !handled {
                         break;
                     }
@@ -605,26 +509,22 @@ pub(crate) fn filter_dict_rows(
                         scratch_dense,
                         ..
                     } = core;
-                    let mut matcher = DictExtentMatcher {
-                        levels,
+                    let nullable = levels.is_nullable();
+                    let mut ctl = DictMatchCtl {
+                        nullable,
                         cache: &cache,
+                        scratch_validity: levels.bits_mut(),
                         scratch_dense,
                         out: &mut out,
                     };
                     match &mut page.as_mut().expect("checked").stage {
                         PageStage::DictKeysOpened(dk) => {
-                            let (level_dec, indices, consumed) = dk.split_mut();
-                            *consumed += matcher.match_extent(level_dec, indices, demand, peek)?;
+                            dk.match_dict_extent(demand, peek, &mut ctl)?;
                         }
                         PageStage::Materialized(data) => {
-                            let decoder = values.as_mut();
-                            if data.split_dict_indices_mut(decoder).is_none() {
+                            if !data.match_dict_extent(values.as_mut(), demand, peek, &mut ctl)? {
                                 break;
                             }
-                            data.flush_skips(decoder)?;
-                            let (level_dec, indices) =
-                                data.split_dict_indices_mut(decoder).expect("checked");
-                            matcher.match_extent(level_dec, indices, demand, peek)?;
                         }
                         _ => unreachable!(),
                     }

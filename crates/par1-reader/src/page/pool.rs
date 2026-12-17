@@ -1,4 +1,4 @@
-//! Reader-scoped page buffer pooling and pinned self-referential handles.
+//! Reader-scoped page buffer pooling and stable immutable backing buffers.
 //!
 //! Decompressing every page into a fresh `Vec<u8>` triggers repeated allocator
 //! churn and page-fault zero-filling. This module layers three small primitives
@@ -10,9 +10,9 @@
 //! - [`PagePool`]: a reader-scoped, 22-bucket size-classed sharded LIFO pool
 //!   (with headroom rounded and capped below `128 KiB` for small pages to stay
 //!   under glibc's `mmap` threshold).
-//! - [`PageBuffer`], [`PinnedPage`], and [`PinnedSlice`]: ref-counted shared
-//!   handles that return buffers to [`PagePool`] on last drop while letting
-//!   page/level decoders borrow slices from their own backing buffer safely.
+//! - [`PageBuffer`]: ref-counted shared handle that returns buffers to
+//!   [`PagePool`] on last drop while giving leaf page/level decoders a stable
+//!   backing address.
 
 use std::borrow::Borrow;
 use std::ops::{Deref, DerefMut};
@@ -654,11 +654,11 @@ pub(crate) fn pooled_bytes(vec: Vec<u8>, pool: &Arc<PagePool>) -> Bytes {
 /// Page bytes and the capacity of their decompression allocation, if any.
 #[derive(Debug, Clone)]
 pub(crate) struct PageBuffer {
-    pub(super) bytes: Bytes,
-    pub(super) capacity: usize,
+    bytes: Bytes,
+    capacity: usize,
     /// True when `bytes` is backed by a [`PooledOwner`], which returns its
     /// allocation to [`PagePool`] automatically on last drop.
-    pub(super) pooled: bool,
+    pooled: bool,
 }
 
 impl PageBuffer {
@@ -717,6 +717,16 @@ impl PageBuffer {
     pub(crate) fn bytes(&self) -> Bytes {
         self.bytes.clone()
     }
+
+    /// Consumes a uniquely owned, non-pooled `Vec`-backed buffer for recycling
+    /// without copying, returning `None` if shared, borrowed, or already pooled.
+    #[inline]
+    pub(super) fn into_reusable_vec(self) -> Option<Vec<u8>> {
+        if self.pooled || self.capacity == 0 || !self.bytes.is_unique() {
+            return None;
+        }
+        Some(self.bytes.into())
+    }
 }
 
 impl Deref for PageBuffer {
@@ -724,118 +734,5 @@ impl Deref for PageBuffer {
 
     fn deref(&self) -> &[u8] {
         self.as_slice()
-    }
-}
-
-/// Backing byte storage whose slice stays immutable at a stable heap address
-/// across moves of the owning handle until dropped.
-///
-/// # Safety
-/// Moving `Self` must not relocate or invalidate the byte slice returned by
-/// [`Self::as_stable_slice`], and that slice must remain valid and immutable
-/// until `Self` is dropped.
-pub(crate) unsafe trait StableSlice {
-    fn as_stable_slice(&self) -> &[u8];
-}
-
-// SAFETY: `Bytes` owns immutable heap (or static) storage at a fixed address
-// that does not relocate when the `Bytes` handle moves.
-unsafe impl StableSlice for Bytes {
-    #[inline]
-    fn as_stable_slice(&self) -> &[u8] {
-        self.as_ref()
-    }
-}
-
-// SAFETY: `PageBuffer` stores its backing bytes in an owned `Bytes` handle.
-unsafe impl StableSlice for PageBuffer {
-    #[inline]
-    fn as_stable_slice(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-/// Pairs a dependent value `T` (decoders borrowing `'static` slices from
-/// `owner`) with its owning [`StableSlice`] `B`.
-///
-/// Field privacy and declaration order (`value` before `owner`) guarantee that
-/// `value` always drops before `owner` and neither field can be separated while
-/// `value` is alive.
-pub(crate) struct PinnedSlice<T, B = PageBuffer> {
-    // Field order is load-bearing: `value` borrows from `owner` and MUST drop
-    // before `owner`.
-    value: T,
-    owner: B,
-}
-
-/// Dependent decoders pinned to an owning [`PageBuffer`].
-pub(crate) type PinnedPage<T> = PinnedSlice<T, PageBuffer>;
-
-impl<T, B: StableSlice> PinnedSlice<T, B> {
-    /// Builds `T` from a `'static` view of `owner` and stores both together so
-    /// `T` always drops before `owner`.
-    ///
-    /// # Safety
-    /// `build` must not allow the `&'static [u8]` slice (or any borrow derived
-    /// from it) to escape outside the returned `T`.
-    pub(crate) unsafe fn try_new<E>(
-        owner: B,
-        build: impl FnOnce(&'static [u8]) -> std::result::Result<T, E>,
-    ) -> std::result::Result<Self, E> {
-        // SAFETY: `owner` implements `StableSlice` and stays alive until after
-        // `value` (or any temporary in `build` on `Err`) drops; caller
-        // guarantees `build` does not leak the slice outside `T`.
-        let slice: &'static [u8] = unsafe { &*std::ptr::from_ref::<[u8]>(owner.as_stable_slice()) };
-        let value = build(slice)?;
-        Ok(Self { value, owner })
-    }
-
-    /// Transforms `T` into `U` while keeping the same backing `owner`, ensuring
-    /// `T` (and any intermediate `U`) always drops before `owner` even on error
-    /// or unwind.
-    ///
-    /// # Safety
-    /// `map` must not allow the `&'static [u8]` slice (or any borrow derived
-    /// from it or from `T`) to escape outside the returned `U`.
-    pub(crate) unsafe fn try_map<U, E>(
-        self,
-        map: impl FnOnce(T, &'static [u8]) -> std::result::Result<U, E>,
-    ) -> std::result::Result<PinnedSlice<U, B>, E> {
-        // Bind `owner` before `value` so reverse local drop order drops `value`
-        // (and anything inside `map`) before `owner`.
-        let owner = self.owner;
-        let value = self.value;
-        // SAFETY: `owner` implements `StableSlice` and outlives `value`, `map`,
-        // and the returned `PinnedSlice<U, B>`; caller guarantees no borrow
-        // escapes outside `U`.
-        let slice: &'static [u8] = unsafe { &*std::ptr::from_ref::<[u8]>(owner.as_stable_slice()) };
-        let mapped = map(value, slice)?;
-        Ok(PinnedSlice {
-            value: mapped,
-            owner,
-        })
-    }
-}
-
-impl<T, B> PinnedSlice<T, B> {
-    #[inline]
-    pub(crate) fn get_mut(&mut self) -> &mut T {
-        &mut self.value
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn get(&self) -> &T {
-        &self.value
-    }
-
-    #[inline]
-    pub(crate) fn owner(&self) -> &B {
-        &self.owner
-    }
-
-    #[inline]
-    pub(crate) fn split_mut(&mut self) -> (&mut T, &B) {
-        (&mut self.value, &self.owner)
     }
 }

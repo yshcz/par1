@@ -5,28 +5,24 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrColumn;
-use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::ColumnPool;
-use par1_kernel::levels::LevelDecoder;
 
 use super::header::{
     ChunkRows, GapOutcome, PageHeaderStream, no_row_read, validate_sparse_location,
 };
 use super::mask::{copy_selected_bytes, count_mask_runs};
 use super::slot::{
-    DataDecoders, DataPage, DictKeysPage, LevelScratch, LevelsPage, MaskedScratch, PageSlot,
-    PageStage, ParsedPage, SlotValuesSink, StreamPage, decode_masked_slot_slice, emit_slot_values,
-    extract_owned_stream_levels, skip_slot_values, take_slot_values,
+    LevelScratch, LevelsPage, MaskedScratch, PageSlot, PageStage, ParsedPage, SlotValuesSink,
+    StreamPage, decode_masked_slot_slice, emit_slot_values, extract_owned_stream_levels,
+    skip_slot_values, take_slot_values,
 };
-use super::sparse_dict::{SparseDictHint, flush_pending_dict, push_dict_key_slots};
-use crate::page::{DataHeader, PageBuffer, PageMetrics, Pages, PinnedPage, SparsePage, v2_levels};
+use super::sparse_dict::{SparseDictHint, flush_pending_dict};
+use crate::page::{DataHeader, PageBuffer, PageMetrics, Pages, SparsePage};
 use crate::selection::MaskSlice;
 use crate::value::bytes::Views;
 use crate::value::extent::PageExtent;
-use crate::value::{
-    Batch, BufMode, DynValueDecoder, MAX_RESERVE, PageCtl, PendingSparseDict, Slots, rest,
-};
+use crate::value::{Batch, BufMode, DynValueDecoder, MAX_RESERVE, PendingSparseDict};
 
 /// Minimum average selected run length before switching from masked value
 /// decoding to per-run skip-and-decode across both flat and non-repeated nested
@@ -263,58 +259,24 @@ impl LeafCore {
                     let data = loaded
                         .as_materialized_mut()
                         .expect("load sets Materialized");
-                    let dense = self.levels.count_valid(data.levels_mut(), rows_consumed)?;
-                    if dense > 0 {
-                        self.values.skip(data.values_mut(), dense)?;
-                    }
+                    data.skip_rows(
+                        self.levels.is_nullable(),
+                        self.values.as_mut(),
+                        rows_consumed,
+                    )?;
                     loaded.advance(rows_consumed);
                 }
             }
-            PageStage::DictKeysOpened(DictKeysPage {
-                header,
-                pinned,
-                values_consumed,
-                values_start,
-                ..
-            }) => {
-                // SAFETY: `open_values` builds decoders borrowing only from
-                // `data` inside `DataDecoders`, never leaking the `'static`
-                // slice; `try_map` drops `dk` before the buffer on error.
-                let pinned = unsafe {
-                    pinned.try_map(|dk, data| {
-                        let section = rest(data, values_start);
-                        let mut values = self.values.open_values(
-                            header.encoding,
-                            section,
-                            &mut self.stream.dictionary,
-                            &mut self.stream.pages,
-                        )?;
-                        if let Some(val_indices) =
-                            self.values.dictionary_indices_mut(values.as_mut())
-                        {
-                            *val_indices = dk.indices;
-                        } else if values_consumed > 0 {
-                            self.values.skip(values.as_mut(), values_consumed)?;
-                        }
-                        Ok::<_, ParquetError>(DataDecoders {
-                            rep: dk.rep,
-                            levels: dk.levels,
-                            values,
-                        })
-                    })?
-                };
+            PageStage::DictKeysOpened(dict_page) => {
                 let id = self.next_id;
                 self.next_id += 1;
-                self.page = Some(PageSlot::materialized(
-                    header.rows,
+                self.page = Some(PageSlot::from_dict_keys(
+                    dict_page,
+                    &mut self.stream,
+                    self.values.as_mut(),
                     rows_consumed,
-                    DataPage {
-                        pinned,
-                        values_start,
-                        id,
-                        deferred_value_skips: 0,
-                    },
-                ));
+                    id,
+                )?);
             }
             PageStage::Decompressing(StreamPage {
                 header,
@@ -335,13 +297,11 @@ impl LeafCore {
                     .and_then(PageSlot::as_materialized_mut)
                     .expect("load_buffer_with_id sets Materialized");
                 if rows_consumed > 0 && self.levels.is_nullable() {
-                    data.levels_mut().skip(rows_consumed)?;
+                    data.skip_levels(rows_consumed)?;
                 }
-                if let Some((_, pos)) = self.values.plain_mut(data.values_mut()) {
-                    debug_assert!(val_pos >= values_start);
-                    *pos = val_pos - values_start;
-                }
-                data.deferred_value_skips = deferred_value_skips;
+                debug_assert!(val_pos >= values_start);
+                data.set_plain_pos(self.values.as_ref(), val_pos - values_start);
+                data.set_deferred_value_skips(deferred_value_skips);
             }
         }
         Ok(())
@@ -360,9 +320,7 @@ impl LeafCore {
         };
         let (mut levels, values_start) =
             extract_owned_stream_levels(&mut stream, &header, self.levels.max_def())?;
-        let deferred_value_skips = self
-            .levels
-            .count_valid(levels.decoder_mut(), rows_consumed)?;
+        let deferred_value_skips = levels.count_valid(self.levels.is_nullable(), rows_consumed)?;
         self.page = Some(PageSlot::decompressing(
             header,
             stream,
@@ -386,19 +344,14 @@ impl LeafCore {
         debug_assert!(self.page.is_none());
         let buffer = self.stream.pages.v2_raw_body(&header.body)?;
         let max_def = self.levels.max_def();
-        // SAFETY: `LevelDecoder` stores only slices borrowed from `data` inside
-        // the returned `PinnedPage`, never leaking the `'static` reference.
-        let levels = unsafe {
-            PinnedPage::try_new(buffer, |data| {
-                let (_, def, _) = v2_levels(data, rep_levels_len, def_levels_len)?;
-                let mut levels = LevelDecoder::rle(def, max_def)?;
-                if rows_consumed > 0 && max_def > 0 {
-                    levels.skip(rows_consumed)?;
-                }
-                Ok::<_, ParquetError>(levels)
-            })?
-        };
-        self.page = Some(PageSlot::levels_opened(header, levels, rows_consumed));
+        self.page = Some(PageSlot::open_v2_levels(
+            header,
+            buffer,
+            rep_levels_len,
+            def_levels_len,
+            max_def,
+            rows_consumed,
+        )?);
         Ok(())
     }
 
@@ -543,8 +496,7 @@ impl LeafCore {
     fn skip_in_loaded_page(&mut self, count: usize) -> Result<()> {
         let page = self.page.as_mut().expect("open page present");
         if count < page.rows_left() {
-            let levels = page.levels_mut().expect("loaded page has levels");
-            let dense = self.levels.count_valid(levels, count)?;
+            let dense = page.count_valid_levels(self.levels.is_nullable(), count)?;
             skip_slot_values(self.values.as_mut(), page, dense)?;
         }
         self.advance_open_page(count)
@@ -570,10 +522,11 @@ impl LeafCore {
                 if k < rows_left {
                     if let PageStage::LevelsOpened(p) = &mut page.stage {
                         if self.levels.is_nullable() {
-                            p.levels.get_mut().skip(k)?;
+                            p.skip_levels(k)?;
                         }
-                    } else if let Some(levels) = page.levels_mut() {
-                        let dense = self.levels.count_valid(levels, k)?;
+                    } else if let Some(dense) =
+                        page.try_count_valid_levels(self.levels.is_nullable(), k)?
+                    {
                         page.defer_or_skip_non_nulls(dense, false)?;
                     }
                 }
@@ -633,10 +586,7 @@ impl LeafCore {
                 let Some(data) = self.page.as_mut().and_then(PageSlot::as_materialized_mut) else {
                     break;
                 };
-                let dense = self.levels.count_valid(data.levels_mut(), k)?;
-                if dense > 0 {
-                    self.values.skip(data.values_mut(), dense)?;
-                }
+                data.skip_rows(self.levels.is_nullable(), self.values.as_mut(), k)?;
             }
             self.advance_open_page(k)?;
             done += k;
@@ -711,80 +661,16 @@ pub(super) fn read_page_on(
     let PageStage::Materialized(data) = &mut page.stage else {
         return Ok(0);
     };
-    let (decoders, buffer) = data.pinned.split_mut();
-    let mut ctl = PageCtl {
-        buffer,
-        values_start: data.values_start,
-        id: data.id,
-        rows_left: total_rows - *rows_consumed,
+    data.read_rows(
+        decoder,
+        scratch,
+        batch,
+        nullable,
+        total_rows,
+        rows_consumed,
+        want,
         buf_mode,
-    };
-
-    if !nullable {
-        let t = decoder.dense(decoders.values.as_mut(), &ctl, want)?;
-        *rows_consumed += t;
-        batch.valid(t);
-        return Ok(t);
-    }
-
-    let saved = decoders.levels.clone();
-    let m = decoders.levels.skip_max_runs(want)?;
-    let mut done = 0;
-    if m > 0 {
-        let t = decoder.dense(decoders.values.as_mut(), &ctl, m)?;
-        *rows_consumed += t;
-        batch.valid(t);
-        done = t;
-        if t < m {
-            decoders.levels = saved;
-            decoders.levels.skip(t)?;
-            return Ok(done);
-        }
-    }
-
-    let tail = want - m;
-    if tail == 0 {
-        return Ok(done);
-    }
-
-    ctl.rows_left = total_rows - *rows_consumed;
-    let saved = decoders.levels.clone();
-    scratch.truncate(0);
-    let nulls = decoders.levels.decode_validity(tail, scratch)?;
-    let valid = tail - nulls;
-    let rows = if nulls == 0 {
-        decoder.dense(decoders.values.as_mut(), &ctl, tail)?
-    } else if valid == 0 {
-        decoder.nulls(tail)?;
-        tail
-    } else {
-        let slots = Slots {
-            bits: scratch.as_slice(),
-            len: tail,
-            valid,
-        };
-        decoder.spaced(decoders.values.as_mut(), &ctl, &slots)?
-    };
-
-    if rows < tail {
-        decoders.levels = saved;
-        decoders.levels.skip(rows)?;
-    }
-    if nulls == 0 {
-        batch.valid(rows);
-    } else if valid == 0 {
-        batch.null(rows);
-    } else {
-        let bits = scratch.as_slice();
-        let valid = match rows == tail {
-            true => valid,
-            false => UnalignedBitChunk::new(bits, 0, rows).count_ones(),
-        };
-        batch.bits(bits, rows, valid);
-    }
-    *rows_consumed += rows;
-    debug_assert!(*rows_consumed <= total_rows);
-    Ok(done + rows)
+    )
 }
 
 /// Zero-cost definition-level sink parameterizing [`RowAlignedLeaf`].
@@ -829,16 +715,7 @@ impl DefSink for Required {
         else {
             unreachable!("caller verified DictKeysOpened");
         };
-        let (_, indices, values_consumed) = dk.split_mut();
-        *values_consumed += push_dict_key_slots(
-            indices,
-            bound,
-            run_len,
-            run_len,
-            &[],
-            &mut core.pending_dict,
-        )?;
-        Ok(())
+        dk.collect_required_run(run_len, bound, &mut core.pending_dict)
     }
 }
 
@@ -871,27 +748,12 @@ impl DefSink for Bitmask {
         else {
             unreachable!("caller verified DictKeysOpened");
         };
-        let (levels, indices, values_consumed) = dk.split_mut();
-        let k = levels.skip_max_runs(run_len)?;
-        if k > 0 {
-            *values_consumed +=
-                push_dict_key_slots(indices, bound, k, k, &[], &mut core.pending_dict)?;
-        }
-        let rem = run_len - k;
-        if rem > 0 {
-            let scratch = core.levels.bits_mut();
-            scratch.truncate(0);
-            let nulls = levels.decode_validity(rem, scratch)?;
-            *values_consumed += push_dict_key_slots(
-                indices,
-                bound,
-                rem,
-                rem - nulls,
-                scratch.as_slice(),
-                &mut core.pending_dict,
-            )?;
-        }
-        Ok(())
+        dk.collect_nullable_run(
+            run_len,
+            bound,
+            core.levels.bits_mut(),
+            &mut core.pending_dict,
+        )
     }
 }
 
@@ -988,18 +850,13 @@ fn take_raw_levels_from_open(
     };
     let (slot, mut sink) = core.open_slot_sink(prefer_cached, buf_mode, retain_cursor);
     let valid = if raw.all_max {
-        let k = slot
-            .levels_mut()
-            .expect("loaded slot has levels")
-            .skip_max_runs(take)?;
+        let k = slot.skip_max_level_runs(take)?;
         if k == take {
             emit_slot_values(slot, 0, take, take, &mut sink)?;
             take
         } else {
             def_buf.resize(prefix_len + k, max_def);
-            slot.levels_mut()
-                .expect("loaded slot has levels")
-                .decode(take - k, def_buf)?;
+            slot.decode_levels(take - k, def_buf)?;
             raw.all_max = false;
             take_slot_values(
                 slot,
@@ -1013,9 +870,7 @@ fn take_raw_levels_from_open(
     } else {
         let at = def_buf.len();
         if max_def > 0 {
-            slot.levels_mut()
-                .expect("loaded slot has levels")
-                .decode(take, def_buf)?;
+            slot.decode_levels(take, def_buf)?;
         }
         let def = def_buf.get(at..).unwrap_or_default();
         take_slot_values(slot, 0, take, def, (max_def, slot_def), &mut sink)?
@@ -1135,7 +990,7 @@ impl<S: DefSink> RowAlignedLeaf<S> {
                 let want = (n - done).min(page.rows_left());
                 let total_rows = page.total_rows;
                 let data = page.as_materialized_mut().expect("materialized above");
-                (want, total_rows, data.id, data.buffer().len())
+                (want, total_rows, data.id(), data.buffer().len())
             };
             let pack_mode =
                 self.choose_page_buf_mode(page_id, compact_views, want, total_rows, page_bytes);
@@ -1374,9 +1229,7 @@ impl RawLevelLeaf {
                 let raw = &mut self.raw;
                 let (slot, mut sink) = self.core.open_slot_sink(prefer_cached, buf_mode, true);
                 let k = if raw.all_max {
-                    slot.levels_mut()
-                        .expect("loaded slot has levels")
-                        .skip_max_runs(active_len)?
+                    slot.skip_max_level_runs(active_len)?
                 } else {
                     0
                 };
@@ -1395,9 +1248,7 @@ impl RawLevelLeaf {
                     if k > 0 {
                         raw.def.resize(k, max_def);
                     }
-                    slot.levels_mut()
-                        .expect("loaded slot has levels")
-                        .decode(active_len - k, &mut raw.def)?;
+                    slot.decode_levels(active_len - k, &mut raw.def)?;
                     let def_slice = &raw.def[..active_len];
                     let sel_vals = decode_masked_slot_slice(
                         slot,

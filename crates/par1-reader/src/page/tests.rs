@@ -4,8 +4,6 @@ use par1_format::page_header::{
 };
 use par1_format::types::{Compression, CompressionCodec, Encoding};
 
-use std::sync::Mutex;
-
 use super::*;
 
 #[test]
@@ -1070,100 +1068,6 @@ fn decompressing_page_fills_recycles_and_verifies_crc() {
         assert!(page_fail.fill_to(4096).is_err());
         assert!(page_fail.into_page_buffer().is_err());
     }
-}
-
-#[test]
-fn pinned_slice_drops_dependent_before_owner_on_normal_and_error_paths() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct DropOrder {
-        events: Arc<Mutex<Vec<&'static str>>>,
-        label: &'static str,
-    }
-
-    impl Drop for DropOrder {
-        fn drop(&mut self) {
-            self.events.lock().unwrap().push(self.label);
-        }
-    }
-
-    struct TrackedOwner {
-        bytes: Bytes,
-        _drop: DropOrder,
-    }
-
-    // SAFETY: delegates to owned `Bytes` with a fixed heap address.
-    unsafe impl StableSlice for TrackedOwner {
-        fn as_stable_slice(&self) -> &[u8] {
-            self.bytes.as_ref()
-        }
-    }
-
-    struct Dependent {
-        slice: &'static [u8],
-        _drop: DropOrder,
-    }
-
-    let seq = Arc::new(AtomicUsize::new(0));
-
-    // 1. Normal drop: dependent drops before owner.
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let owner = TrackedOwner {
-        bytes: Bytes::from(vec![1u8, 2, 3, 4]),
-        _drop: DropOrder {
-            events: Arc::clone(&events),
-            label: "owner",
-        },
-    };
-    // SAFETY: `Dependent` does not leak `s` outside itself.
-    let pinned = unsafe {
-        PinnedSlice::try_new(owner, |s| {
-            seq.fetch_add(1, Ordering::Relaxed);
-            Ok::<_, ()>(Dependent {
-                slice: s,
-                _drop: DropOrder {
-                    events: Arc::clone(&events),
-                    label: "dep",
-                },
-            })
-        })
-        .unwrap()
-    };
-    assert_eq!(pinned.get().slice, &[1, 2, 3, 4]);
-    drop(pinned);
-    assert_eq!(*events.lock().unwrap(), vec!["dep", "owner"]);
-
-    // 2. `try_map` error path: old dependent drops before owner.
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let owner = TrackedOwner {
-        bytes: Bytes::from(vec![5u8, 6, 7, 8]),
-        _drop: DropOrder {
-            events: Arc::clone(&events),
-            label: "owner",
-        },
-    };
-    // SAFETY: `Dependent` does not leak `s` outside itself.
-    let pinned = unsafe {
-        PinnedSlice::try_new(owner, |s| {
-            Ok::<_, ()>(Dependent {
-                slice: s,
-                _drop: DropOrder {
-                    events: Arc::clone(&events),
-                    label: "dep1",
-                },
-            })
-        })
-        .unwrap()
-    };
-    // SAFETY: closure does not leak `s` or `dep.slice`.
-    let err: std::result::Result<PinnedSlice<Dependent, TrackedOwner>, &'static str> = unsafe {
-        pinned.try_map(|dep, s| {
-            assert_eq!(dep.slice, s);
-            Err("boom")
-        })
-    };
-    assert!(err.is_err());
-    assert_eq!(*events.lock().unwrap(), vec!["dep1", "owner"]);
 }
 
 #[test]

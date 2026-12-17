@@ -1571,45 +1571,6 @@ impl IrColumn {
         }))
     }
 
-    /// Builds a dictionary column without re-checking key bounds in release
-    /// builds.
-    ///
-    /// # Safety
-    ///
-    /// `offset + len <= keys.len()` must hold without overflow, `validity` (if
-    /// `Some`) must have length `len`, and every valid row's key in
-    /// `keys[offset..offset + len]` must satisfy
-    /// `usize::try_from(k) < values.len()`.
-    #[inline]
-    #[must_use]
-    #[expect(
-        unsafe_code,
-        reason = "unchecked constructor skips re-scanning caller-validated dictionary keys"
-    )]
-    pub unsafe fn from_dict_unchecked(
-        keys: DictKeys,
-        values: SharedDict,
-        offset: usize,
-        len: usize,
-        validity: Option<Validity>,
-    ) -> Self {
-        debug_assert!(
-            Dictionary::validate(&keys, &values, offset, len, validity.as_ref()).is_ok(),
-            "IrColumn::from_dict_unchecked precondition violated"
-        );
-        let leaf = Dictionary {
-            keys,
-            values,
-            offset,
-            len,
-            all_keys_in_bounds: validity.is_none() || len == 0,
-        };
-        Self(IrColumnRepr::Data {
-            validity,
-            data: IrData::Dict(leaf),
-        })
-    }
-
     #[inline]
     pub(crate) const fn from_dict_sealed(leaf: Dictionary, validity: Option<Validity>) -> Self {
         Self(IrColumnRepr::Data {

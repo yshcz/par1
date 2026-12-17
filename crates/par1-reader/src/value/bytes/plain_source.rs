@@ -5,7 +5,9 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_kernel::plain::decode_bytes::skip;
+use par1_kernel::utf8::validate_masked_u32;
 
+use super::utf8_run::invalid_utf8;
 use crate::page::DecompressingPage;
 use crate::value::rest;
 
@@ -182,11 +184,31 @@ pub(crate) enum FrameEof {
 
 /// Byte bounds of one framed `PLAIN` `BYTE_ARRAY` value inside the source's
 /// resident `avail` slice (`start == pos + 4`, `end == start + len as usize`).
+///
+/// Private fields ensure every [`PlainFrame`] originates from
+/// [`try_read_frame`] or [`PlainFrameCursor`] with `start <= end <= avail.len()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlainFrame {
-    pub(crate) len: u32,
-    pub(crate) start: usize,
-    pub(crate) end: usize,
+    len: u32,
+    start: usize,
+    end: usize,
+}
+
+impl PlainFrame {
+    #[inline(always)]
+    pub(crate) const fn len(self) -> u32 {
+        self.len
+    }
+
+    #[inline(always)]
+    pub(crate) const fn start(self) -> usize {
+        self.start
+    }
+
+    #[inline(always)]
+    pub(crate) const fn end(self) -> usize {
+        self.end
+    }
 }
 
 #[cold]
@@ -323,18 +345,6 @@ impl<'a, S: PlainSource + ?Sized> PlainFrameCursor<'a, S> {
         }
         self.refill_at(pos, on_eof)
     }
-
-    /// Ensures at least `need` absolute bytes are resident, mapping EOF via
-    /// [`plain_eof_error`].
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn ensure_slow(&mut self, need: usize, kind: FrameEof) -> Result<()> {
-        if self.src.ensure(need)? {
-            Ok(())
-        } else {
-            Err(plain_eof_error(kind))
-        }
-    }
 }
 
 /// Skips `n` PLAIN byte-array values starting at `*val_pos` in `page`,
@@ -370,4 +380,35 @@ pub(crate) fn skip_plain_bytes_streamed(
     cursor.set_pos(pos);
     *val_pos = cursor.pos();
     Ok(())
+}
+
+#[cold]
+pub(crate) fn truncated_plain_page(len: usize) -> ParquetError {
+    ParquetError::eof_fmt(format_args!(
+        "PLAIN byte array value past the end of a page of {len} bytes"
+    ))
+}
+
+/// Cold tile-refill and UTF-8 error-precedence boundary for `PLAIN` empty-string
+/// scans.
+///
+/// Validates any pending UTF-8 span `[run..pos]` (masking sorted 4-byte length
+/// prefixes listed in `masked`, relative to `run`) before refilling or
+/// returning EOF, ensures the next 4-byte length prefix and value payload are
+/// available, and returns `(new_run, frame)` by value so `run` stays in a
+/// register across the hot loop.
+#[cold]
+#[inline(never)]
+pub(crate) fn walk_refill_masked<'d>(
+    cursor: &mut PlainFrameCursor<'_, dyn PlainSource + 'd>,
+    run: usize,
+    pos: usize,
+    masked: &[usize],
+    utf8: bool,
+) -> Result<(usize, PlainFrame)> {
+    if utf8 && !validate_masked_u32(&cursor.avail()[run..pos], masked) {
+        return Err(invalid_utf8());
+    }
+    let frame = cursor.refill_at(pos, |_, _, total| truncated_plain_page(total))?;
+    Ok((pos, frame))
 }

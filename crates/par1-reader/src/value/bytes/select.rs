@@ -11,17 +11,16 @@
 //! Conditional-NUL boundary isolation while scattered short runs stage into an
 //! L1-resident [`StagedUtf8`] scratch buffer before calling SIMD validation.
 
-use par1_format::errors::Result;
+use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBuilder;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::levels::LevelDecoder;
-use par1_kernel::plain::decode_bytes::{decode_views_available, view_of};
 
 use super::plain_source::{
-    FrameEof, PlainFrameCursor, PlainSource, SliceSource, plain_eof_error, plain_eof_prefix,
-    plain_eof_value, try_read_frame,
+    FrameEof, PlainFrameCursor, PlainSource, SliceSource, plain_eof_error, try_read_frame,
 };
 use super::utf8_run::StagedUtf8;
+use super::view_buf::{DirectPackWriter, PageViewWriter, Utf8PageSectionWriter, Utf8StagedSink};
 use crate::selection::MaskSlice;
 use crate::value::{Batch, ByteValues, DictEmit, nth_set_in_mask};
 
@@ -284,13 +283,13 @@ fn emit_plain_value_one<S: PlainSource>(
 ) -> Result<DictEmit> {
     let mut cursor = PlainFrameCursor::new(source, *pos);
     let frame = cursor.frame_at(*pos, |_, kind, _| plain_eof_error(kind))?;
-    let slice = &cursor.avail()[frame.start..frame.end];
-    let action = emit(frame.start, slice)?;
+    let slice = &cursor.avail()[frame.start()..frame.end()];
+    let action = emit(frame.start(), slice)?;
     if matches!(action, DictEmit::Continue) {
         if validate_utf8 {
             staged.push(slice)?;
         }
-        *pos = frame.end;
+        *pos = frame.end();
     }
     Ok(action)
 }
@@ -416,39 +415,12 @@ pub(super) fn select_plain_bytes(
     })
 }
 
-/// Output operations required by the run-driven `DirectPack` selective byte
-/// scanner, implemented by `Views` so `select` stays strictly below `views`.
-pub(crate) trait DirectPackTarget {
-    fn is_utf8(&self) -> bool;
-    fn packed_len(&self) -> usize;
-    fn flush_packed_utf8(&self, mark: &mut usize) -> Result<()>;
-    fn decode_plain_direct_pack_slice(
-        &mut self,
-        input: &[u8],
-        n: usize,
-        est: usize,
-    ) -> Result<usize>;
-    fn push_direct_pack_isolated(
-        &mut self,
-        slice: &[u8],
-        est: usize,
-        need_utf8: bool,
-        packed_mark: &mut usize,
-        staged_inline: &mut StagedUtf8,
-    ) -> Result<()>;
-    fn push_null_views(&mut self, n: usize) -> Result<()>;
-    fn push_null_view(&mut self) -> Result<()>;
-}
-
-struct DirectPackSink<'a, V: ?Sized> {
-    validate_utf8: bool,
-    views: &'a mut V,
+struct DirectPackSink<'a, 'b> {
+    writer: &'a mut Utf8StagedSink<'b>,
     est: usize,
-    packed_mark: &'a mut usize,
-    staged_inline: &'a mut StagedUtf8,
 }
 
-impl<V: DirectPackTarget + ?Sized> PlainValueSink for DirectPackSink<'_, V> {
+impl PlainValueSink for DirectPackSink<'_, '_> {
     #[inline]
     fn emit_valid_run<S: PlainSource>(
         &mut self,
@@ -458,16 +430,9 @@ impl<V: DirectPackTarget + ?Sized> PlainValueSink for DirectPackSink<'_, V> {
     ) -> Result<Option<usize>> {
         const BULK_RUN_THRESHOLD: usize = 8;
         if count >= BULK_RUN_THRESHOLD && source.is_complete() {
-            if self.validate_utf8 {
-                self.staged_inline.flush()?;
-                self.views.flush_packed_utf8(self.packed_mark)?;
-            }
             let input = source.avail().get(*pos..).unwrap_or_default();
-            let consumed = self
-                .views
-                .decode_plain_direct_pack_slice(input, count, self.est)?;
+            let consumed = self.writer.decode_plain_run(input, count, self.est)?;
             *pos += consumed;
-            *self.packed_mark = self.views.packed_len();
             return Ok(None);
         }
         let mut p = *pos;
@@ -482,15 +447,10 @@ impl<V: DirectPackTarget + ?Sized> PlainValueSink for DirectPackSink<'_, V> {
                     frame
                 }
             };
-            let slice = &avail[frame.start..frame.end];
-            self.views.push_direct_pack_isolated(
-                slice,
-                self.est.max(slice.len()),
-                self.validate_utf8,
-                self.packed_mark,
-                self.staged_inline,
-            )?;
-            p = frame.end;
+            let slice = &avail[frame.start()..frame.end()];
+            self.writer
+                .push_direct_pack(slice, self.est.max(slice.len()))?;
+            p = frame.end();
         }
         *pos = p;
         Ok(None)
@@ -504,67 +464,38 @@ impl<V: DirectPackTarget + ?Sized> PlainValueSink for DirectPackSink<'_, V> {
     ) -> Result<DictEmit> {
         let mut cursor = PlainFrameCursor::new(source, *pos);
         let frame = cursor.frame_at(*pos, |_, kind, _| plain_eof_error(kind))?;
-        let slice = &cursor.avail()[frame.start..frame.end];
-        self.views.push_direct_pack_isolated(
-            slice,
-            self.est.max(slice.len()),
-            self.validate_utf8,
-            self.packed_mark,
-            self.staged_inline,
-        )?;
-        *pos = frame.end;
+        let slice = &cursor.avail()[frame.start()..frame.end()];
+        self.writer
+            .push_direct_pack(slice, self.est.max(slice.len()))?;
+        *pos = frame.end();
         Ok(DictEmit::Continue)
     }
 }
 
-impl<V: DirectPackTarget + ?Sized> PlainSelectSink for DirectPackSink<'_, V> {
+impl PlainSelectSink for DirectPackSink<'_, '_> {
     #[inline]
     fn emit_null_run(&mut self, count: usize) -> Result<Option<usize>> {
-        self.views.push_null_views(count)?;
+        self.writer.push_nulls(count)?;
         Ok(None)
     }
 
     #[inline]
     fn emit_null(&mut self) -> Result<DictEmit> {
-        self.views.push_null_view()?;
+        self.writer.push_null()?;
         Ok(DictEmit::Continue)
     }
 }
 
-#[inline]
-fn run_direct_pack<V: DirectPackTarget + ?Sized>(
-    views: &mut V,
-    est: usize,
-    run: impl FnOnce(&mut DirectPackSink<'_, V>) -> Result<usize>,
-) -> Result<usize> {
-    let validate_utf8 = views.is_utf8();
-    let mut packed_mark = views.packed_len();
-    let result = StagedUtf8::scope(validate_utf8, |staged_inline| {
-        let mut sink = DirectPackSink {
-            validate_utf8,
-            views,
-            est,
-            packed_mark: &mut packed_mark,
-            staged_inline,
-        };
-        run(&mut sink)
-    });
-    if validate_utf8 {
-        views.flush_packed_utf8(&mut packed_mark)?;
-    }
-    result
-}
-
 /// Run-driven `DirectPack` selective decoder over any [`PlainSource`] using
-/// Conditional-NUL Boundary Isolation bulk UTF-8 validation directly on
-/// `views.packed[packed_mark..]` and [`StagedUtf8`] for non-ASCII inline
-/// (`<= 12B`) strings. Retained for streaming decompression scans.
+/// Conditional-NUL Boundary Isolation bulk UTF-8 validation owned by
+/// [`DirectPackWriter::with_staged`]. Retained for streaming decompression
+/// scans.
 #[inline]
 #[expect(
     clippy::too_many_arguments,
     reason = "run-driven DirectPack PLAIN selective decode reusing caller state"
 )]
-pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource, V: DirectPackTarget + ?Sized>(
+pub(super) fn select_plain_views_direct_pack_from<S: PlainSource>(
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
     source: &mut S,
@@ -572,12 +503,13 @@ pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource, V: DirectPackT
     sel: &MaskSlice<'_>,
     scratch: &mut BitBuilder,
     batch: &mut Batch,
-    views: &mut V,
+    dp: &mut DirectPackWriter<'_>,
     est: usize,
 ) -> Result<usize> {
-    run_direct_pack(views, est, |sink| {
+    dp.with_staged(|writer| {
+        let mut sink = DirectPackSink { writer, est };
         select_plain_with_sink::<S, _, false>(
-            nullable, levels, source, pos, sel, scratch, batch, sink,
+            nullable, levels, source, pos, sel, scratch, batch, &mut sink,
         )
     })
 }
@@ -585,82 +517,35 @@ pub(crate) fn select_plain_views_direct_pack_from<S: PlainSource, V: DirectPackT
 /// Value-space `DirectPack` selective decoder over a materialized `PLAIN` page
 /// slice, returning the number of decoded selected values.
 #[inline]
-pub(super) fn select_plain_views_direct_pack_values<V: DirectPackTarget + ?Sized>(
+pub(super) fn select_plain_views_direct_pack_values(
     data: &[u8],
     pos: &mut usize,
     vals: &MaskSlice<'_>,
-    views: &mut V,
+    dp: &mut DirectPackWriter<'_>,
     est: usize,
 ) -> Result<usize> {
     let mut source = SliceSource::new(data);
-    run_direct_pack(views, est, |sink| {
-        select_plain_values::<_, _, false>(&mut source, pos, vals, sink)
+    dp.with_staged(|writer| {
+        let mut sink = DirectPackSink { writer, est };
+        select_plain_values::<_, _, false>(&mut source, pos, vals, &mut sink)
     })
 }
 
-/// Decodes a dense non-null run of `rem` consecutive views via
-/// [`decode_views_available`] directly over `source`.
+#[cold]
 #[inline(never)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal bulk zero-copy PLAIN view run decoder"
-)]
-fn decode_views_run_from<S: PlainSource>(
-    source: &mut S,
-    pos: &mut usize,
-    mut rem: usize,
-    validate_utf8: bool,
-    buf_idx: u32,
-    base_offset: usize,
-    views_vec: &mut Vec<u128>,
-    any_long: &mut bool,
-) -> Result<()> {
-    let mut p = *pos;
-    let mut cursor = PlainFrameCursor::new(source, p);
-    while rem > 0 {
-        if cursor.avail().len().saturating_sub(p) < 4 {
-            let need = p.checked_add(4).ok_or_else(plain_eof_prefix)?;
-            cursor.ensure_slow(need, FrameEof::Prefix)?;
-        }
-        let avail = cursor.avail();
-        let decoded = decode_views_available(
-            &avail[p..],
-            rem,
-            validate_utf8,
-            buf_idx,
-            base_offset + p,
-            views_vec,
-        )?;
-        p += decoded.bytes;
-        *any_long |= decoded.any_long;
-        rem -= decoded.values;
-        if rem == 0 {
-            break;
-        }
-        let abs_need = p
-            .checked_add(decoded.next_needed)
-            .ok_or_else(plain_eof_value)?;
-        let kind = if decoded.next_needed <= 4 {
-            FrameEof::Prefix
-        } else {
-            FrameEof::Value
-        };
-        cursor.ensure_slow(abs_need, kind)?;
-    }
-    *pos = p;
-    Ok(())
+fn slice_frame_eof(avail_len: usize, pos: usize) -> ParquetError {
+    plain_eof_error(if avail_len.saturating_sub(pos) < 4 {
+        FrameEof::Prefix
+    } else {
+        FrameEof::Value
+    })
 }
 
-struct ZeroCopySink<'a> {
-    validate_utf8: bool,
-    buf_idx: u32,
-    base_offset: usize,
-    views_vec: &'a mut Vec<u128>,
-    any_long: &'a mut bool,
-    staged: &'a mut StagedUtf8,
+struct ZeroCopySink<'a, 'w, 's> {
+    writer: &'a mut Utf8PageSectionWriter<'w, 's>,
 }
 
-impl PlainValueSink for ZeroCopySink<'_> {
+impl PlainValueSink for ZeroCopySink<'_, '_, '_> {
     #[inline]
     fn emit_valid_run<S: PlainSource>(
         &mut self,
@@ -670,23 +555,19 @@ impl PlainValueSink for ZeroCopySink<'_> {
     ) -> Result<Option<usize>> {
         const BULK_RUN_THRESHOLD: usize = 8;
         if count >= BULK_RUN_THRESHOLD {
-            if self.validate_utf8 {
-                self.staged.flush()?;
-            }
-            decode_views_run_from(
-                source,
-                pos,
-                count,
-                self.validate_utf8,
-                self.buf_idx,
-                self.base_offset,
-                self.views_vec,
-                self.any_long,
-            )?;
+            self.writer.decode_plain_run(pos, count)?;
         } else {
+            let avail = source.avail();
+            let mut p = *pos;
             for _ in 0..count {
-                let _ = self.emit_valid_one(source, pos)?;
+                let Some(frame) = try_read_frame(avail, p) else {
+                    return Err(slice_frame_eof(avail.len(), p));
+                };
+                self.writer
+                    .push_entry(frame.start(), frame.len() as usize)?;
+                p = frame.end();
             }
+            *pos = p;
         }
         Ok(None)
     }
@@ -697,55 +578,31 @@ impl PlainValueSink for ZeroCopySink<'_> {
         source: &mut S,
         pos: &mut usize,
     ) -> Result<DictEmit> {
-        let mut cursor = PlainFrameCursor::new(source, *pos);
-        let frame = cursor.frame_at(*pos, |_, kind, _| plain_eof_error(kind))?;
-        let slice = &cursor.avail()[frame.start..frame.end];
-        if slice.len() > 12 {
-            *self.any_long = true;
-            self.views_vec.push(view_of(
-                slice,
-                self.buf_idx,
-                (self.base_offset + frame.start) as u32,
-            ));
-        } else {
-            self.views_vec.push(view_of(slice, 0, 0));
-        }
-        if self.validate_utf8 {
-            self.staged.push(slice)?;
-        }
-        *pos = frame.end;
+        let avail = source.avail();
+        let Some(frame) = try_read_frame(avail, *pos) else {
+            return Err(slice_frame_eof(avail.len(), *pos));
+        };
+        self.writer
+            .push_entry(frame.start(), frame.len() as usize)?;
+        *pos = frame.end();
         Ok(DictEmit::Continue)
     }
 }
 
 /// Value-space zero-copy selective view decoder over a materialized `PLAIN`
-/// page slice, using bulk [`decode_views_available`] on runs of length `>= 8`
-/// and staging scattered non-ASCII values in [`StagedUtf8`].
+/// page slice, using bulk [`Utf8PageSectionWriter::decode_plain_run`] on runs
+/// of length `>= 8` and staging scattered non-ASCII values inside
+/// [`PageViewWriter::with_staged_section`].
 #[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "value-space ZeroCopy PLAIN selective decode parameters"
-)]
 pub(super) fn select_plain_views_zero_copy_values(
-    validate_utf8: bool,
     data: &[u8],
     pos: &mut usize,
     vals: &MaskSlice<'_>,
-    buf_idx: u32,
-    base_offset: usize,
-    views_vec: &mut Vec<u128>,
-    any_long: &mut bool,
+    page_writer: &mut PageViewWriter<'_>,
 ) -> Result<usize> {
     let mut source = SliceSource::new(data);
-    StagedUtf8::scope(validate_utf8, |staged| {
-        let mut sink = ZeroCopySink {
-            validate_utf8,
-            buf_idx,
-            base_offset,
-            views_vec,
-            any_long,
-            staged,
-        };
+    page_writer.with_staged_section(data, |writer| {
+        let mut sink = ZeroCopySink { writer };
         select_plain_values::<_, _, false>(&mut source, pos, vals, &mut sink)
     })
 }

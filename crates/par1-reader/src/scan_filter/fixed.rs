@@ -21,7 +21,6 @@ use par1_ir::schema::IrType;
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::compact::{CompactPrimitive, compact_by_mask};
 use par1_kernel::compare::{MatchPrimitive, PrimPred, match_float_scalar, match_int_scalar};
-use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode::{
     narrow_i32_bytes_to_i8, narrow_i32_bytes_to_i16, narrow_i32_bytes_to_u8,
     narrow_i32_bytes_to_u16,
@@ -35,7 +34,7 @@ use crate::leaf::slot::{ActiveDemand, ActiveMask, DataPage, LevelScratch, PageSt
 use crate::selection::{MaskSlice, WindowSelection, for_each_nullable_filter_chunk};
 pub(crate) use crate::value::PlainFixedKind;
 use crate::value::fixed::as_aligned_le_slice;
-use crate::value::{Batch, DynValueDecoder};
+use crate::value::{Batch, DynValueDecoder, rest};
 
 /// L1-hot chunk size (256 rows = at most 2 KiB of 64-bit values).
 const CHUNK_ROWS: usize = 256;
@@ -68,22 +67,10 @@ macro_rules! impl_native_spec {
 
             #[inline(always)]
             fn decode_chunk(raw: &[u8], out: &mut [$t]) {
-                #[cfg(target_endian = "little")]
-                {
-                    debug_assert_eq!(raw.len(), out.len() * $width);
-                    // SAFETY: `raw` has `out.len() * $width` bytes; `$t` is a
-                    // little-endian primitive with no invalid bit patterns.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            raw.as_ptr(),
-                            out.as_mut_ptr().cast::<u8>(),
-                            raw.len(),
-                        );
-                    }
-                }
-                #[cfg(not(target_endian = "little"))]
-                for (d, c) in out.iter_mut().zip(raw.chunks_exact($width)) {
-                    *d = Self::read_one(c);
+                debug_assert_eq!(raw.len(), out.len() * $width);
+                let (chunks, _) = raw.as_chunks::<$width>();
+                for (d, c) in out.iter_mut().zip(chunks) {
+                    *d = <$t>::from_le_bytes(*c);
                 }
             }
 
@@ -379,8 +366,8 @@ impl<S: PlainFixedSpec> FixedFilter for TypedFixedFilter<'_, S> {
             return;
         };
         let dense_slice: &[S::Out] = if used_zero_copy {
-            // SAFETY: `filter_dense_chunk` verified native LE alignment and length.
-            unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<S::Out>(), valid_count) }
+            crate::value::fixed::as_aligned_le_slice(raw, valid_count)
+                .expect("filter_dense_chunk verified native LE alignment and length")
         } else {
             &self.tmp[..valid_count]
         };
@@ -443,7 +430,7 @@ struct FixedPageFilter<'a, 'f> {
     filter: &'a mut (dyn FixedFilter + 'f),
     data: &'a [u8],
     pos: &'a mut usize,
-    levels: &'a mut LevelDecoder<'static>,
+    page: &'a mut DataPage,
     scratch: &'a mut LevelScratch,
     out: &'a mut BitBuilder,
 }
@@ -599,7 +586,7 @@ impl FixedPageFilter<'_, '_> {
         match demand.mask {
             ActiveMask::Full => {
                 let k = demand.len;
-                let leading = self.levels.skip_max_runs(k)?;
+                let leading = self.page.skip_max_level_runs(k)?;
                 if leading > 0 {
                     self.filter_all_non_null(leading)?;
                 }
@@ -608,7 +595,7 @@ impl FixedPageFilter<'_, '_> {
                     let chunk_rows = rem.min(CHUNK_ROWS);
                     let scratch = self.scratch.bits_mut();
                     scratch.truncate(0);
-                    let nulls = self.levels.decode_validity(chunk_rows, scratch)?;
+                    let nulls = self.page.decode_validity(chunk_rows, scratch)?;
                     let valid_count = chunk_rows - nulls;
                     if nulls == 0 {
                         self.filter_all_non_null(chunk_rows)?;
@@ -635,7 +622,7 @@ impl FixedPageFilter<'_, '_> {
                 while row < active_rows {
                     let chunk_rows = (active_rows - row).min(CHUNK_ROWS);
                     if !active.any_in(row, chunk_rows) {
-                        let skip_dense = self.levels.count_max(chunk_rows)?;
+                        let skip_dense = self.page.count_max_levels(chunk_rows)?;
                         *self.pos = checked_end(*self.pos, skip_dense, width, self.data.len())?;
                         self.out.append_n(chunk_rows, false);
                         row += chunk_rows;
@@ -643,7 +630,7 @@ impl FixedPageFilter<'_, '_> {
                     }
                     let scratch = self.scratch.bits_mut();
                     scratch.truncate(0);
-                    let nulls = self.levels.decode_validity(chunk_rows, scratch)?;
+                    let nulls = self.page.decode_validity(chunk_rows, scratch)?;
                     let valid_count = chunk_rows - nulls;
                     if nulls == 0 {
                         self.filter_selected_non_null(active, row, chunk_rows)?;
@@ -718,19 +705,22 @@ fn filter_loaded_fixed_page(
     out: &mut BitBuilder,
 ) -> Result<bool> {
     data_page.flush_skips(values)?;
-    let decoders = data_page.pinned.get_mut();
-    let Some((data, pos)) = values.plain_mut(decoders.values.as_mut()) else {
+    let Some((data_len, mut pos)) = data_page.plain_len_and_pos(values) else {
         return Ok(false);
     };
-    FixedPageFilter {
+    let buf_bytes = data_page.buffer().bytes();
+    let data = &rest(buf_bytes.as_ref(), data_page.values_start())[..data_len];
+    let result = FixedPageFilter {
         filter,
         data,
-        pos,
-        levels: &mut decoders.levels,
+        pos: &mut pos,
+        page: data_page,
         scratch: levels,
         out,
     }
-    .filter_demand(demand, null_allowed)?;
+    .filter_demand(demand, null_allowed);
+    data_page.set_plain_pos(values, pos);
+    result?;
     Ok(true)
 }
 

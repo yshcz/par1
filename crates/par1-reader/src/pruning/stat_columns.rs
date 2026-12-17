@@ -5,7 +5,9 @@ use par1_format::types::PhysicalType;
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::column::IrBuf;
 use par1_ir::schema::{IrType as T, TimeUnit};
-use par1_ir::{BinaryViews, IrColumn, RawBuf, Utf8Views, Validity};
+use par1_ir::{
+    BinaryValues, BinaryViews, IrColumn, Offsets, RawBuf, Utf8Values, Utf8Views, Validity,
+};
 use par1_kernel::plain::decode_bytes::view_of;
 
 use super::trust::StatValueRef;
@@ -86,13 +88,10 @@ pub(super) fn stat_column(
                 v.and_then(StatValueRef::as_bytes)
                     .filter(|b| !is_utf8 || std::str::from_utf8(b).is_ok())
             });
-            // SAFETY: when `is_utf8` is true, every `Some` byte slice passed `str::from_utf8` above.
-            unsafe {
-                match target {
-                    T::Binary | T::Utf8 => offset_bytes::<i32>(is_utf8, bytes, valid),
-                    T::LargeBinary | T::LargeUtf8 => offset_bytes::<i64>(is_utf8, bytes, valid),
-                    _ => view_bytes(is_utf8, bytes, valid),
-                }
+            match target {
+                T::Binary | T::Utf8 => offset_bytes::<i32>(is_utf8, bytes, valid),
+                T::LargeBinary | T::LargeUtf8 => offset_bytes::<i64>(is_utf8, bytes, valid),
+                _ => view_bytes(is_utf8, bytes, valid),
             }
         }
         T::FixedSizeBinary(_) | T::Uuid => {
@@ -127,7 +126,7 @@ pub(super) fn stat_column(
     }
 }
 
-unsafe fn offset_bytes<'a, O: par1_ir::Offset + par1_ir::column::Scalar + TryFrom<usize>>(
+fn offset_bytes<'a, O: par1_ir::Offset + par1_ir::column::Scalar + TryFrom<usize>>(
     is_utf8: bool,
     values: impl ExactSizeIterator<Item = Option<&'a [u8]>>,
     mut valid: BitBuilder,
@@ -145,12 +144,37 @@ unsafe fn offset_bytes<'a, O: par1_ir::Offset + par1_ir::column::Scalar + TryFro
     }
     let validity = Validity::from_bit_buf(valid.finish_bit_buf());
     let raw = RawBuf::from_vec(bytes);
-    // SAFETY: `ends` starts at zero, appends monotonically non-decreasing byte
-    // totals matching `raw.len()`, and `is_utf8` slices passed `from_utf8`.
-    unsafe { crate::col_ops::gather::build_bytes_column(is_utf8, ends, raw, len, validity) }
+    let raw_offsets = IrBuf::from_vec(ends).into_raw();
+    if O::IS_LARGE {
+        let offsets = Offsets::try_new(raw_offsets.try_into_typed::<i64>()?, 0, len)?;
+        if is_utf8 {
+            Ok(IrColumn::from_large_utf8(
+                Utf8Values::try_new(offsets, raw)?,
+                validity,
+            )?)
+        } else {
+            Ok(IrColumn::from_large_binary(
+                BinaryValues::try_new(offsets, raw)?,
+                validity,
+            )?)
+        }
+    } else {
+        let offsets = Offsets::try_new(raw_offsets.try_into_typed::<i32>()?, 0, len)?;
+        if is_utf8 {
+            Ok(IrColumn::from_utf8(
+                Utf8Values::try_new(offsets, raw)?,
+                validity,
+            )?)
+        } else {
+            Ok(IrColumn::from_binary(
+                BinaryValues::try_new(offsets, raw)?,
+                validity,
+            )?)
+        }
+    }
 }
 
-unsafe fn view_bytes<'a>(
+fn view_bytes<'a>(
     is_utf8: bool,
     values: impl ExactSizeIterator<Item = Option<&'a [u8]>>,
     mut valid: BitBuilder,
@@ -181,15 +205,13 @@ unsafe fn view_bytes<'a>(
     let views = IrBuf::from_vec(views);
     let buffers = buffers.into_boxed_slice();
     if is_utf8 {
-        // SAFETY: caller filtered every non-empty slice with `std::str::from_utf8`.
         Ok(IrColumn::from_utf8_view(
-            unsafe { Utf8Views::new_unchecked(views, buffers, 0, len) },
+            Utf8Views::try_new(views, buffers, 0, len)?,
             validity,
         )?)
     } else {
-        // SAFETY: every long view references exact bytes just appended into `buffers`.
         Ok(IrColumn::from_binary_view(
-            unsafe { BinaryViews::new_unchecked(views, buffers, 0, len) },
+            BinaryViews::try_new(views, buffers, 0, len)?,
             validity,
         )?)
     }

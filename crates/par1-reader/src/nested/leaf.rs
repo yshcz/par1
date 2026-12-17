@@ -334,6 +334,7 @@ impl RepeatedCursor {
     }
 
     /// Row end `i` in `self.ahead` (indexed from the start of `ends`).
+    #[inline]
     fn row_end(&self, i: usize) -> Option<RowEnd> {
         let a = &self.ahead;
         let (block, rank) = a.ends.find(i)?;
@@ -795,9 +796,8 @@ impl RepeatedLeaf {
         };
         let k = page.levels_left().min(block_cap);
         let at = rep.ahead.rep.len();
-        let (rep_dec, def_dec) = page.slot.rep_def_mut();
-        rep_dec.decode(k, &mut rep.ahead.rep)?;
-        def_dec.decode(k, &mut rep.ahead.def)?;
+        page.slot
+            .decode_rep_def(k, &mut rep.ahead.rep, &mut rep.ahead.def)?;
         let rep_slice = rep.ahead.rep.get(at..).unwrap_or_default();
         let def_slice = rep.ahead.def.get(at..).unwrap_or_default();
         if rep.fresh
@@ -868,6 +868,7 @@ impl RepeatedLeaf {
     /// Consumes the next `levels` buffered levels, reading their slot values
     /// when `read` is true or skipping them otherwise. Returns the count at
     /// `max_def`.
+    #[inline]
     fn consume(&mut self, levels: usize, read: bool, buf_mode: BufMode) -> Result<usize> {
         let Self {
             pages,
@@ -912,6 +913,7 @@ impl RepeatedLeaf {
 
     /// Takes the next `rows` complete buffered rows, reading values if `read`;
     /// returns `(levels, at_max)`.
+    #[inline]
     fn take_rows(&mut self, rows: usize, read: bool) -> Result<(usize, usize)> {
         let rows = rows.min(self.rep.ahead.ready());
         let Some(end) = rows
@@ -1390,21 +1392,9 @@ impl RepeatedLeaf {
                 return Ok((starts, false));
             };
             let levels_left = page.levels_left();
-            let (rep_dec, def_dec) = page.slot.rep_def_mut();
-            if fresh {
-                let mut first = Vec::new();
-                rep_dec.clone().decode(1, &mut first)?;
-                if let Some(&r) = first.first().filter(|&&r| r != 0) {
-                    return Err(not_a_row_start(r));
-                }
-            }
             debug_assert_eq!(page.buffered, 0);
-            let skip = rep_dec.skip_rows(rows - starts, levels_left)?;
-            let values_to_skip = if skip.levels < levels_left {
-                def_dec.count_max(skip.levels)?
-            } else {
-                0
-            };
+            let (skip, values_to_skip) =
+                page.slot.skip_rep_rows(rows - starts, levels_left, fresh)?;
             page.slot.advance(skip.levels);
             starts += skip.rows;
             self.rep.stream += skip.levels as u64;
@@ -1523,20 +1513,14 @@ impl LevelWalkSink for RepeatedLeaf {
         let prefer_cached = !self.selected.compact_views();
         let level_mask = MaskSlice::from_words(&bits[..used_words], levels);
 
-        // SAFETY: `block.start..block.end` spans `levels` bytes of `ahead.rep`
-        // (and `ahead.def` of matching length whenever `max_def > 0`), and
-        // `bits[..used_words]` only sets bits in `0..levels` with exact popcount
-        // `block.sel_levels`.
-        unsafe {
-            pack_levels(
-                &self.rep.ahead.rep[block.start..block.end],
-                (max_def > 0).then(|| &self.rep.ahead.def[block.start..block.end]),
-                &bits[..used_words],
-                block.sel_levels,
-                &mut self.selected.rep,
-                &mut self.selected.def,
-            );
-        }
+        pack_levels(
+            &self.rep.ahead.rep[block.start..block.end],
+            (max_def > 0).then(|| &self.rep.ahead.def[block.start..block.end]),
+            &bits[..used_words],
+            block.sel_levels,
+            &mut self.selected.rep,
+            &mut self.selected.def,
+        );
 
         let mut at_max = 0usize;
         let Self {

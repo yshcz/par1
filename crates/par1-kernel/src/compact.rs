@@ -477,42 +477,6 @@ pub fn compact_mask_copy_into<T: Pod>(values: &[T], mask: BitSlice<'_>, out: &mu
     compact_copy_with_count(values, &chunks, mask.valid_count(), out);
 }
 
-/// Compacts `len` tightly packed elements of byte width `width` (`1`, `2`, `4`,
-/// `8`, or `16`) selected by `mask` from `src` into `dst`, returning the number
-/// of elements written.
-///
-/// # Safety
-///
-/// - `width` must be one of `1`, `2`, `4`, `8`, or `16`.
-/// - `src` and `dst` must be non-overlapping and aligned to `width`.
-/// - `src` must be valid for reads of `len * width` initialized bytes and match
-///   the logical bit length of `mask`.
-/// - `dst` must be valid for writes of `writable * width` bytes, where
-///   `writable` is at least the number of set bits in `mask`.
-#[inline(never)]
-#[expect(
-    unsafe_code,
-    reason = "compatibility wrapper for raw-pointer compaction caller"
-)]
-pub unsafe fn compact_copy_width(
-    width: usize,
-    src: *const u8,
-    len: usize,
-    mask: &BitChunks<'_>,
-    writable: usize,
-    dst: *mut u8,
-) -> usize {
-    // SAFETY: [caller] `src` holds `len * width` initialized bytes and `dst`
-    // holds `writable * width` disjoint writable bytes.
-    let (src_bytes, dst_bytes) = unsafe {
-        (
-            std::slice::from_raw_parts(src, len * width),
-            std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), writable * width),
-        )
-    };
-    compact_copy_bytes_width(width, src_bytes, mask, dst_bytes)
-}
-
 pub(crate) fn count_set_bits(chunks: &BitChunks<'_>) -> usize {
     chunks.count_ones()
 }

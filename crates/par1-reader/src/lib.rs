@@ -90,6 +90,8 @@
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 
+#![deny(unsafe_code)]
+
 mod col_ops;
 pub mod decoder;
 pub mod filter;

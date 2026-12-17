@@ -23,9 +23,10 @@ use std::sync::Arc;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::bit::{BitChunks as IrBitChunks, WordMask};
+use par1_ir::bit::BitChunks as IrBitChunks;
 use par1_ir::buffer::{ColumnPool, IrBuf, RawBuf};
 use par1_ir::column::{IrColumn, Scalar};
+use par1_ir::scalar::Pod;
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuilder, BitSlice, Validity};
 use par1_kernel::bitops::scatter_bits_by_mask;
@@ -41,7 +42,7 @@ use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
 use par1_kernel::plain::decode_bytes;
-use par1_kernel::rle::{HybridDecoder, RleBoolDecoder};
+use par1_kernel::rle::{HybridDecoder, RleBoolDecoder, RleBoolState};
 use par1_kernel::spread::{spread_bytes_in_place, spread_in_place};
 #[cfg(target_endian = "little")]
 use par1_kernel::validity::compact_copy_into;
@@ -52,11 +53,12 @@ use crate::selection::MaskSlice;
 
 use super::dict_filter::{DictSelectCtl, filter_select_dict_rows};
 use super::{
-    Batch, BufMode, ByteValues, DecodeCtl, DictCtl, DictEmit, FlbaValues, Indices, IntValues,
-    Lossy, MaskedStep, Never, PageCtl, SelectCtl, Slots, SparseDictCursor, ValueDecoder, ValueMask,
-    Values, check_nulls_len, default_dictionary_column, finish_masked_slots, indices, reserve,
-    rest, select_dict_dense_runs, select_dict_values, select_page_via_decode_masked,
-    skip_empty_masked,
+    Batch, BindOp, BoundValues, BufMode, ByteValues, ByteValuesState, DecodeCtl, DecoderState,
+    DictCtl, DictEmit, FlbaValues, FlbaValuesState, Indices, IndicesState, IntValues,
+    IntValuesState, Lossy, MaskedStep, Never, PageCtl, SelectCtl, Slots, SparseDictCursor,
+    ValueDecoder, ValueMask, Values, check_nulls_len, default_dictionary_column,
+    enter_dict_dense_mask, finish_masked_slots, indices, reserve, rest, select_dict_values,
+    select_page_via_decode_masked, skip_empty_masked,
 };
 
 fn eof(n: usize, width: usize, len: usize) -> ParquetError {
@@ -74,20 +76,8 @@ pub(crate) fn as_aligned_le_slice<T: Scalar>(raw: &[u8], count: usize) -> Option
         return None;
     }
     let byte_len = count.checked_mul(size_of::<T>())?;
-    if raw.len() < byte_len {
-        return None;
-    }
-    if count == 0 {
-        return Some(&[]);
-    }
-    let ptr = raw.as_ptr();
-    if !(ptr as usize).is_multiple_of(align_of::<T>()) {
-        return None;
-    }
-    // SAFETY: target is little-endian, `raw` holds at least
-    // `count * size_of::<T>()` initialized immutable bytes, `ptr` is aligned
-    // for `T`, and `T: Scalar` has no padding or invalid bit patterns.
-    Some(unsafe { std::slice::from_raw_parts(ptr.cast::<T>(), count) })
+    let bytes = raw.get(..byte_len)?;
+    T::try_from_pod_bytes(bytes)
 }
 
 /// The bytes of `n` PLAIN values of `width` bytes, if `input` has them.
@@ -123,6 +113,37 @@ impl PlainFlags {
             compact_simd: false,
             zero_copy_plain: false,
         }
+    }
+}
+
+/// Lifetime-free state for [`FixedOther`].
+pub(crate) enum FixedOtherState {
+    Int32(IntValuesState<i32>),
+    Int64(IntValuesState<i64>),
+    Flba(FlbaValuesState),
+    Bytes(ByteValuesState),
+}
+
+impl DecoderState for FixedOtherState {
+    type Bound<'a> = FixedOther<'a>;
+
+    #[inline(always)]
+    fn with_bound<O: BindOp<Self>>(&mut self, section: &[u8], op: O) -> O::Output {
+        let bound = match self {
+            Self::Int32(s) => FixedOther::Int32(s.bind(section)),
+            Self::Int64(s) => FixedOther::Int64(s.bind(section)),
+            Self::Flba(s) => FixedOther::Flba(s.bind(section)),
+            Self::Bytes(s) => FixedOther::Bytes(s.bind(section)),
+        };
+        let (bound, res) = op.call(bound);
+        match (self, bound) {
+            (Self::Int32(s), FixedOther::Int32(d)) => s.commit(d),
+            (Self::Int64(s), FixedOther::Int64(d)) => s.commit(d),
+            (Self::Flba(s), FixedOther::Flba(d)) => s.commit(d),
+            (Self::Bytes(s), FixedOther::Bytes(d)) => s.commit(d),
+            _ => unreachable!("FixedOther variant matches FixedOtherState"),
+        }
+        res
     }
 }
 
@@ -225,20 +246,20 @@ fn try_zero_copy_plain(
 ) -> Result<Option<IrBuf<u8>>> {
     let input = rest(data, *pos);
     let bytes = fixed_len(input, n, width)?;
-    let slice_start = page.values_start.saturating_add(*pos);
+    let slice_start = page.values_start().saturating_add(*pos);
     let slice_end = slice_start.saturating_add(bytes);
     let ptr = input.as_ptr();
-    let page_len = page.buffer.len();
+    let page_len = page.buffer().len();
     let worth_zero_copy =
         bytes >= 4096 || bytes.saturating_mul(4) >= page_len || page_len <= (64 << 10);
     if worth_zero_copy
         && (ptr as usize).is_multiple_of(align)
         && slice_end <= page_len
-        && page.buffer.as_slice()[slice_start..slice_end].as_ptr() == ptr
+        && page.buffer().as_slice()[slice_start..slice_end].as_ptr() == ptr
     {
         *pos += bytes;
         return Ok(Some(IrBuf::from(
-            page.buffer.bytes().slice(slice_start..slice_end),
+            page.buffer().bytes().slice(slice_start..slice_end),
         )));
     }
     Ok(None)
@@ -299,9 +320,9 @@ pub(crate) trait Plain<T: Scalar + Default>: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// The decoder of the values section `section` of a page in `encoding`,
-    /// a DELTA encoding or BYTE_STREAM_SPLIT, if the physical type allows it.
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>>;
+    /// Opens lifetime-free state for `section` in `encoding` (a DELTA encoding
+    /// or BYTE_STREAM_SPLIT), if the physical type allows it.
+    fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<FixedOtherState>>;
 
     /// Appends the next `n` values of `values` to `out`, with `scratch` for
     /// the decodings that need a buffer.
@@ -409,7 +430,7 @@ pub(crate) trait Stored: PlainValue + CompactPrimitive {
         encoding: Encoding,
         section: &[u8],
         allow_delta: bool,
-    ) -> Option<Result<FixedOther<'_>>>;
+    ) -> Option<Result<FixedOtherState>>;
 
     /// Appends the next `n` values of `values` to `out`, with `scratch` for
     /// the decodings that need a buffer.
@@ -448,11 +469,12 @@ macro_rules! stored_int {
                 encoding: Encoding,
                 section: &[u8],
                 allow_delta: bool,
-            ) -> Option<Result<FixedOther<'_>>> {
+            ) -> Option<Result<FixedOtherState>> {
                 if !allow_delta && encoding == Encoding::DELTA_BINARY_PACKED {
                     return None;
                 }
-                IntValues::<$t>::new(encoding, section).map(|r| r.map(FixedOther::$variant))
+                IntValuesState::<$t>::new(encoding, section)
+                    .map(|r| r.map(FixedOtherState::$variant))
             }
 
             #[inline]
@@ -509,8 +531,8 @@ impl Stored for u16 {
         encoding: Encoding,
         section: &[u8],
         _allow_delta: bool,
-    ) -> Option<Result<FixedOther<'_>>> {
-        FlbaValues::new(encoding, section, 2).map(|r| r.map(FixedOther::Flba))
+    ) -> Option<Result<FixedOtherState>> {
+        FlbaValuesState::new(encoding, section, 2).map(|r| r.map(FixedOtherState::Flba))
     }
 
     fn decode(
@@ -605,7 +627,7 @@ impl<P: Stored + Scalar + Default> Plain<P> for Native<P> {
         fixed_len(input, n, P::WIDTH)
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
+    fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<FixedOtherState>> {
         P::other(encoding, section, self.allow_delta)
     }
 
@@ -681,7 +703,7 @@ where
         fixed_len(input, n, P::WIDTH)
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
+    fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<FixedOtherState>> {
         P::other(encoding, section, true)
     }
 
@@ -742,11 +764,7 @@ macro_rules! impl_narrow_i32 {
                 fixed_len(input, n, 4)
             }
 
-            fn other<'a>(
-                &self,
-                encoding: Encoding,
-                section: &'a [u8],
-            ) -> Option<Result<FixedOther<'a>>> {
+            fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<FixedOtherState>> {
                 <i32 as Stored>::other(encoding, section, true)
             }
 
@@ -887,8 +905,8 @@ impl Plain<i32> for NarrowI64 {
         }))
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
-        IntValues::<i64>::new(encoding, section).map(|r| r.map(FixedOther::Int64))
+    fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<FixedOtherState>> {
+        IntValuesState::<i64>::new(encoding, section).map(|r| r.map(FixedOtherState::Int64))
     }
 
     fn decode_other(
@@ -985,7 +1003,7 @@ impl Plain<i64> for Int96 {
         fixed_len(input, n, 12)
     }
 
-    fn other<'a>(&self, _encoding: Encoding, _section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
+    fn other(&self, _encoding: Encoding, _section: &[u8]) -> Option<Result<FixedOtherState>> {
         None
     }
 
@@ -1167,8 +1185,8 @@ impl<U: IntervalParts> Plain<U::T> for NarrowInterval<U> {
         }))
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
-        FlbaValues::new(encoding, section, 12).map(|r| r.map(FixedOther::Flba))
+    fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<FixedOtherState>> {
+        FlbaValuesState::new(encoding, section, 12).map(|r| r.map(FixedOtherState::Flba))
     }
 
     fn decode_other(
@@ -1276,8 +1294,8 @@ impl<T: DecimalNative + Scalar> Plain<T> for FlbaDecimal<T> {
         fixed_len(input, n, self.width)
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
-        FlbaValues::new(encoding, section, self.width).map(|r| r.map(FixedOther::Flba))
+    fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<FixedOtherState>> {
+        FlbaValuesState::new(encoding, section, self.width).map(|r| r.map(FixedOtherState::Flba))
     }
 
     fn decode_other(
@@ -1323,8 +1341,8 @@ where
         fixed_len(input, n, W)
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
-        FlbaValues::new(encoding, section, W).map(|r| r.map(FixedOther::Flba))
+    fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<FixedOtherState>> {
+        FlbaValuesState::new(encoding, section, W).map(|r| r.map(FixedOtherState::Flba))
     }
 
     fn decode_other(
@@ -1394,8 +1412,8 @@ impl<T: DecimalNative + Scalar> Plain<T> for ByteDecimal<T> {
         decode_bytes::skip(input, n)
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
-        ByteValues::new(encoding, section).map(|r| r.map(FixedOther::Bytes))
+    fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<FixedOtherState>> {
+        ByteValuesState::new(encoding, section).map(|r| r.map(FixedOtherState::Bytes))
     }
 
     fn decode_other(
@@ -1432,15 +1450,8 @@ impl<T: Scalar> FixedDictValues<T> {
                 if *len == 0 {
                     return &[];
                 }
-                let byte_len = *len * size_of::<T>();
-                // SAFETY: `FixedDictValues::Borrowed` is only constructed on
-                // little-endian targets when `buf.as_slice()[..byte_len]` is
-                // aligned to `align_of::<T>()` and has exact byte length
-                // `len * size_of::<T>()`, and `T: Scalar` has no padding or
-                // invalid bit patterns.
-                let (head, slice, tail) = unsafe { buf.as_slice()[..byte_len].align_to::<T>() };
-                debug_assert!(head.is_empty() && tail.is_empty() && slice.len() == *len);
-                slice
+                as_aligned_le_slice(buf.as_slice(), *len)
+                    .expect("borrowed fixed dictionary values stay aligned and native LE")
             }
         }
     }
@@ -1585,12 +1596,8 @@ impl<T: Scalar> FixedBatch<T> {
                     reserve(&mut vec, cap)?;
                 }
                 if len > 0 {
-                    // SAFETY: `FixedBatch::ZeroCopy` is only constructed on
-                    // little-endian targets when `buffer.bytes()` is aligned to
-                    // `align_of::<T>()` with byte length `len * size_of::<T>()`,
-                    // and `T: Scalar` has no padding or invalid bit patterns.
-                    let (head, slice, tail) = unsafe { buffer.bytes().align_to::<T>() };
-                    debug_assert!(head.is_empty() && tail.is_empty() && slice.len() == len);
+                    let slice = as_aligned_le_slice(buffer.bytes(), len)
+                        .expect("zero-copy fixed batch stays aligned and native LE");
                     vec.extend_from_slice(slice);
                 }
                 *self = Self::Owned(vec);
@@ -1687,21 +1694,21 @@ impl<T: Scalar + Default> Fixed<T> {
 
 impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
     type Dict = FixedDict<T>;
-    type Encoded<'a> = Indices<'a, FixedDict<T>>;
-    type Other<'a> = FixedOther<'a>;
+    type Encoded = IndicesState<FixedDict<T>>;
+    type Other = FixedOtherState;
 
-    fn encoded<'a>(
+    fn encoded(
         &self,
         encoding: Encoding,
-        section: &'a [u8],
+        section: &[u8],
         dictionary: DictCtl<'_>,
-    ) -> Option<Result<Self::Encoded<'a>>> {
+    ) -> Option<Result<Self::Encoded>> {
         indices(encoding, section, dictionary, |page, n| {
             self.decode_fixed_dict(page, n)
         })
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FixedOther<'a>>> {
+    fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<FixedOtherState>> {
         self.kind.other(encoding, section)
     }
 
@@ -1709,9 +1716,9 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         self.batch.reserve(rows)
     }
 
-    fn dense<'a>(
+    fn dense(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut BoundValues<'_, Self>,
         page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
@@ -1722,7 +1729,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
                     && self.flags.zero_copy_plain
                     && n > 0
                     && matches!(self.batch, FixedBatch::Empty { .. })
-                    && page.buf_mode != BufMode::Pack
+                    && page.buf_mode() != BufMode::Pack
                     && let Some(buffer) =
                         try_zero_copy_plain(page, data, pos, n, size_of::<T>(), align_of::<T>())?
                 {
@@ -1757,14 +1764,14 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         Ok(n)
     }
 
-    fn spaced<'a>(
+    fn spaced(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut BoundValues<'_, Self>,
         _page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
-        let validity = slots.validity(slots.len)?;
-        let out = self.batch.ensure_owned(slots.len)?;
+        let validity = slots.validity(slots.len())?;
+        let out = self.batch.ensure_owned(slots.len())?;
         match values {
             Values::Plain { data, pos } => {
                 *pos += self.kind.decode_spaced(rest(data, *pos), &validity, out)?;
@@ -1778,11 +1785,11 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
             Values::Other(d) => {
                 let start = out.len();
                 self.kind
-                    .decode_other(d, slots.valid, out, &mut self.scratch)?;
+                    .decode_other(d, slots.valid(), out, &mut self.scratch)?;
                 spread_in_place(out, start, &validity)?;
             }
         }
-        Ok(slots.len)
+        Ok(slots.len())
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {
@@ -1791,11 +1798,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         Ok(())
     }
 
-    fn skip<'a>(
-        &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        n: usize,
-    ) -> Result<()> {
+    fn skip(&mut self, values: &mut BoundValues<'_, Self>, n: usize) -> Result<()> {
         match values {
             Values::Plain { data, pos } => *pos += self.kind.skip(rest(data, *pos), n)?,
             Values::Encoded(Indices { indices, .. }) => indices.skip(n)?,
@@ -1834,7 +1837,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         dict_header: &crate::page::DictionaryHeader,
         keys: &[u32],
         slots: usize,
-        slots_validity: Option<&[u8]>,
+        slots_validity: Option<BitSlice<'_>>,
         cursor_out: Option<&mut Option<super::SparseDictCursor>>,
     ) -> Result<()> {
         if keys.is_empty() {
@@ -1856,10 +1859,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         if Self::HAS_ZERO_COPY && self.flags.zero_copy_plain && width == size_of::<T>() {
             for &k in keys {
                 let off = (k as usize) * width;
-                // SAFETY: `width == size_of::<T>()`, `open_sparse_fixed_dict`
-                // verified `off + width <= avail.len()`, and `T: Scalar` has no
-                // padding or invalid bit patterns.
-                out.push(unsafe { avail.as_ptr().add(off).cast::<T>().read_unaligned() });
+                out.push(<T as Pod>::read_pod_unaligned(&avail[off..off + width]));
             }
         } else {
             for &k in keys {
@@ -1873,13 +1873,11 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
             self.kind.decode_one(&avail[off..off + width], out)?;
         }
         src.finalize(cursor_out)?;
-        if let Some(bits) = slots_validity {
-            let slots_spec = Slots {
-                bits,
-                len: slots,
-                valid: keys.len(),
-            };
-            spread_in_place(out, start, &slots_spec.validity(slots)?)?;
+        if let Some(mask) = slots_validity {
+            let mask = mask.verify();
+            assert_eq!(mask.len(), slots);
+            assert_eq!(mask.valid_count(), keys.len());
+            spread_in_place(out, start, &mask)?;
         }
         Ok(())
     }
@@ -1890,7 +1888,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         dictionary: &mut super::Dictionary,
         keys: &[u32],
         slots: usize,
-        slots_validity: Option<&[u8]>,
+        slots_validity: Option<BitSlice<'_>>,
     ) -> Result<()> {
         if keys.is_empty() {
             return self.nulls(slots);
@@ -1904,13 +1902,11 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         let out = self.batch.ensure_owned(slots)?;
         let start = out.len();
         gather_dict_values(dict_slice, keys, out)?;
-        if let Some(bits) = slots_validity {
-            let slots_spec = Slots {
-                bits,
-                len: slots,
-                valid: keys.len(),
-            };
-            spread_in_place(out, start, &slots_spec.validity(slots)?)?;
+        if let Some(mask) = slots_validity {
+            let mask = mask.verify();
+            assert_eq!(mask.len(), slots);
+            assert_eq!(mask.valid_count(), keys.len());
+            spread_in_place(out, start, &mask)?;
         }
         Ok(())
     }
@@ -1925,20 +1921,7 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         Ok(Some((self.finish_ir(None)?, lossy)))
     }
 
-    fn dictionary_indices_mut<'a, 'b>(
-        values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-    ) -> Option<&'b mut HybridDecoder<'a>> {
-        match values {
-            Values::Encoded(Indices { indices, .. }) => Some(indices),
-            _ => None,
-        }
-    }
-
-    fn can_select_masked<'a>(
-        &self,
-        values: &Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        sel: &MaskSlice<'_>,
-    ) -> bool {
+    fn can_select_masked(&self, values: &BoundValues<'_, Self>, sel: &MaskSlice<'_>) -> bool {
         match values {
             Values::Plain { .. } => {
                 // Native PLAIN gathers across page boundaries even for dense
@@ -1952,9 +1935,9 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         }
     }
 
-    fn select_page<'a>(
+    fn select_page(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut BoundValues<'_, Self>,
         ctx: &mut SelectCtl<'_, '_>,
     ) -> Result<MaskedStep> {
         // Opt-in fused row-space path for dense nullable little-endian native
@@ -2022,9 +2005,9 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         select_page_via_decode_masked(self, values, ctx)
     }
 
-    fn decode_masked<'a>(
+    fn decode_masked(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut BoundValues<'_, Self>,
         mask: &ValueMask<'_>,
         ctl: &mut DecodeCtl<'_>,
     ) -> Result<MaskedStep> {
@@ -2070,10 +2053,15 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
                 };
                 if let Some(lossy) = dict.lossy.as_ref() {
                     select_dict_lossy(vals, indices, dict_values, lossy, ctl.scratch_keys, out)?
+                } else if let Some((mask, tail)) = enter_dict_dense_mask(vals, indices)? {
+                    let emitted = select_dict_dense_mask(indices, dict_values, mask, out)?;
+                    debug_assert_eq!(emitted, vals.selected());
+                    if tail > 0 {
+                        indices.skip(tail)?;
+                    }
+                    emitted
                 } else {
-                    select_dict_dense_runs(vals, indices, out, |idx, mask, out| {
-                        select_dict_dense_mask(idx, dict_values, mask, out)
-                    })?
+                    0
                 }
             }
             Values::Other(other) => {
@@ -2085,8 +2073,8 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
             let FixedBatch::Owned(out) = &mut self.batch else {
                 unreachable!()
             };
-            spread_in_place(out, start, &slots.validity(slots.len)?)?;
-            Ok(slots.len)
+            spread_in_place(out, start, &slots.validity(slots.len())?)?;
+            Ok(slots.len())
         })
     }
 
@@ -2094,9 +2082,9 @@ impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
         true
     }
 
-    fn select_matching_dict_page<'a>(
+    fn select_matching_dict_page(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut BoundValues<'_, Self>,
         ctx: &mut DictSelectCtl<'_, '_>,
     ) -> Result<bool> {
         let Values::Encoded(Indices { indices, dict }) = values else {
@@ -2225,15 +2213,10 @@ fn select_bss_native<T: PlainValue + CompactPrimitive + Default>(
     vals: &MaskSlice<'_>,
     out: &mut Vec<T>,
 ) -> Result<()> {
-    let bounds = vals.selected_bounds().expect("nonempty value selection");
+    let (bounds, mask) = super::selected_word_mask(vals)?.expect("nonempty value selection");
     if bounds.start > 0 {
         split.skip(bounds.start)?;
     }
-    let mask = WordMask::try_new(vals.words(), vals.bit_offset() + bounds.start, bounds.len())?;
-    // SAFETY: `MaskSlice::selected_bounds` encloses every set bit of `vals`, so
-    // the sub-window `bounds.start..bounds.end` has exact popcount
-    // `vals.selected()`.
-    let mask = unsafe { mask.with_valid_unchecked(vals.selected()) };
     split.select_dense_into(mask, out)?;
     let trailing = vals.len() - bounds.end;
     if trailing > 0 {
@@ -2261,6 +2244,10 @@ fn compact_primitive_slice<T: CompactPrimitive>(
         let start_word = abs_bit / 64;
         let n_words = values.len().div_ceil(64);
         compact_by_mask(values, &sel.words()[start_word..start_word + n_words], out);
+        return;
+    }
+    if values.len() <= 64 {
+        compact_by_mask(values, &[sel.word_at(offset).0], out);
         return;
     }
     out.reserve(selected + 8);
@@ -2297,10 +2284,7 @@ fn push_fixed_raw<T: Scalar + Default>(
     #[cfg(target_endian = "little")]
     if zero_copy_plain {
         debug_assert_eq!(slice.len(), size_of::<T>());
-        // SAFETY: caller passes `width == size_of::<T>()` bytes in bounds
-        // when `zero_copy_plain` is true, and `T: Scalar` has no padding or
-        // invalid bit patterns.
-        out.push(unsafe { slice.as_ptr().cast::<T>().read_unaligned() });
+        out.push(<T as Pod>::read_pod_unaligned(slice));
         return Ok(());
     }
     #[cfg(not(target_endian = "little"))]
@@ -2407,23 +2391,24 @@ fn decode_bools(
 impl ValueDecoder for Bool {
     /// Booleans have no dictionary encoding here.
     type Dict = ();
-    type Encoded<'a> = RleBoolDecoder<'a>;
+    type Encoded = RleBoolState;
     /// Booleans have no DELTA encoding nor BYTE_STREAM_SPLIT.
-    type Other<'a> = Never;
+    type Other = Never;
 
-    fn encoded<'a>(
+    fn encoded(
         &self,
         encoding: Encoding,
-        section: &'a [u8],
+        section: &[u8],
         _dictionary: DictCtl<'_>,
-    ) -> Option<Result<RleBoolDecoder<'a>>> {
+    ) -> Option<Result<RleBoolState>> {
         // A page of nulls only may have no values at all, not even the
-        // length of the runs
+        // length of the runs.
         (encoding == Encoding::RLE).then(|| {
-            RleBoolDecoder::new(match section {
-                [] => &[0; 4],
-                s => s,
-            })
+            if section.is_empty() {
+                Ok(RleBoolState::empty())
+            } else {
+                RleBoolState::new(section)
+            }
         })
     }
 
@@ -2453,9 +2438,9 @@ impl ValueDecoder for Bool {
         slots: &Slots<'_>,
     ) -> Result<usize> {
         self.dense.truncate(0);
-        decode_bools(values, slots.valid, &mut self.dense)?;
+        decode_bools(values, slots.valid(), &mut self.dense)?;
         deposit_bits(self.dense.as_slice(), slots, &mut self.values)?;
-        Ok(slots.len)
+        Ok(slots.len())
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {
@@ -2515,7 +2500,7 @@ fn deposit_bits(dense: &[u8], slots: &Slots<'_>, out: &mut BitBuilder) -> Result
     Ok(scatter_bits_by_mask(
         dense,
         0,
-        IrBitChunks::new(slots.bits, 0, slots.len),
+        slots.mask().bit_chunks(),
         false,
         out,
     )?)
@@ -2569,15 +2554,15 @@ impl FixedBinary {
 
 impl ValueDecoder for FixedBinary {
     type Dict = Vec<u8>;
-    type Encoded<'a> = Indices<'a, Vec<u8>>;
-    type Other<'a> = FlbaValues<'a>;
+    type Encoded = IndicesState<Vec<u8>>;
+    type Other = FlbaValuesState;
 
-    fn encoded<'a>(
+    fn encoded(
         &self,
         encoding: Encoding,
-        section: &'a [u8],
+        section: &[u8],
         dictionary: DictCtl<'_>,
-    ) -> Option<Result<Self::Encoded<'a>>> {
+    ) -> Option<Result<Self::Encoded>> {
         indices(encoding, section, dictionary, |page, n| {
             let mut dict = Vec::new();
             plain::decode_fixed_binary(page.as_slice(), n, self.width.get(), &mut dict)?;
@@ -2585,8 +2570,8 @@ impl ValueDecoder for FixedBinary {
         })
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<FlbaValues<'a>>> {
-        FlbaValues::new(encoding, section, self.width.get())
+    fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<FlbaValuesState>> {
+        FlbaValuesState::new(encoding, section, self.width.get())
     }
 
     fn max_rows(&self) -> usize {
@@ -2598,9 +2583,9 @@ impl ValueDecoder for FixedBinary {
         reserve(&mut self.values, bytes)
     }
 
-    fn dense<'a>(
+    fn dense(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut BoundValues<'_, Self>,
         _page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
@@ -2617,23 +2602,23 @@ impl ValueDecoder for FixedBinary {
         Ok(n)
     }
 
-    fn spaced<'a>(
+    fn spaced(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut BoundValues<'_, Self>,
         page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         let start = self.values.len();
-        self.dense(values, page, slots.valid)?;
-        let null_bytes = self.bytes(slots.len - slots.valid)?;
+        self.dense(values, page, slots.valid())?;
+        let null_bytes = self.bytes(slots.len() - slots.valid())?;
         reserve(&mut self.values, null_bytes)?;
         spread_bytes_in_place(
             &mut self.values,
             start,
             self.width.get(),
-            &slots.validity(slots.len)?,
+            &slots.validity(slots.len())?,
         )?;
-        Ok(slots.len)
+        Ok(slots.len())
     }
 
     fn nulls(&mut self, n: usize) -> Result<()> {
@@ -2643,11 +2628,7 @@ impl ValueDecoder for FixedBinary {
         Ok(())
     }
 
-    fn skip<'a>(
-        &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        n: usize,
-    ) -> Result<()> {
+    fn skip(&mut self, values: &mut BoundValues<'_, Self>, n: usize) -> Result<()> {
         match values {
             Values::Plain { data, pos } => {
                 *pos += fixed_len(rest(data, *pos), n, self.width.get())?
@@ -2687,15 +2668,6 @@ impl ValueDecoder for FixedBinary {
         )?)
     }
 
-    fn dictionary_indices_mut<'a, 'b>(
-        values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-    ) -> Option<&'b mut HybridDecoder<'a>> {
-        match values {
-            Values::Encoded(Indices { indices, .. }) => Some(indices),
-            _ => None,
-        }
-    }
-
     fn dictionary_column(
         &mut self,
         body: &PageBuffer,
@@ -2708,11 +2680,7 @@ impl ValueDecoder for FixedBinary {
         res
     }
 
-    fn can_select_masked<'a>(
-        &self,
-        values: &Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        sel: &MaskSlice<'_>,
-    ) -> bool {
+    fn can_select_masked(&self, values: &BoundValues<'_, Self>, sel: &MaskSlice<'_>) -> bool {
         match values {
             Values::Plain { .. } => sel.selected().saturating_mul(4) < sel.len(),
             Values::Encoded(_) => true,
@@ -2720,9 +2688,9 @@ impl ValueDecoder for FixedBinary {
         }
     }
 
-    fn decode_masked<'a>(
+    fn decode_masked(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut BoundValues<'_, Self>,
         mask: &ValueMask<'_>,
         ctl: &mut DecodeCtl<'_>,
     ) -> Result<MaskedStep> {
@@ -2761,8 +2729,13 @@ impl ValueDecoder for FixedBinary {
             Values::Other(_) => unreachable!(),
         };
         finish_masked_slots(mask, ctl, taken, |slots, _| {
-            spread_bytes_in_place(&mut self.values, start, width, &slots.validity(slots.len)?)?;
-            Ok(slots.len)
+            spread_bytes_in_place(
+                &mut self.values,
+                start,
+                width,
+                &slots.validity(slots.len())?,
+            )?;
+            Ok(slots.len())
         })
     }
 }
@@ -2770,6 +2743,7 @@ impl ValueDecoder for FixedBinary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::ValuesState;
 
     fn check_native_plain_selection<P>(
         data_type: IrType,
@@ -2835,13 +2809,7 @@ mod tests {
                         &mut SelectCtl {
                             nullable,
                             levels: &mut levels,
-                            page: &PageCtl {
-                                buffer: &body,
-                                values_start: 1,
-                                id: start as u64,
-                                rows_left: PAGE_ROWS,
-                                buf_mode: BufMode::Auto,
-                            },
+                            page: &PageCtl::new(&body, 1, start as u64, PAGE_ROWS, BufMode::Auto),
                             sel: &mask.subslice(start, PAGE_ROWS),
                             scratch: &mut scratch,
                             scratch_keys: &mut Vec::new(),
@@ -2864,13 +2832,7 @@ mod tests {
                     let mut scalar_ctl = SelectCtl {
                         nullable: true,
                         levels: &mut levels,
-                        page: &PageCtl {
-                            buffer: &body,
-                            values_start: 1,
-                            id: start as u64,
-                            rows_left: PAGE_ROWS,
-                            buf_mode: BufMode::Auto,
-                        },
+                        page: &PageCtl::new(&body, 1, start as u64, PAGE_ROWS, BufMode::Auto),
                         sel: &sel,
                         scratch: &mut scratch,
                         scratch_keys: &mut Vec::new(),
@@ -2905,8 +2867,8 @@ mod tests {
                                 &mut scalar_sink,
                             )?;
                             finish_masked_slots(vmask, dctl, taken, |slots, _| {
-                                spread_in_place(out, base_out, &slots.validity(slots.len)?)?;
-                                Ok(slots.len)
+                                spread_in_place(out, base_out, &slots.validity(slots.len())?)?;
+                                Ok(slots.len())
                             })
                         },
                     )
@@ -2940,13 +2902,7 @@ mod tests {
                         &mut SelectCtl {
                             nullable,
                             levels: &mut levels,
-                            page: &PageCtl {
-                                buffer: &body,
-                                values_start: 1,
-                                id: start as u64,
-                                rows_left: PAGE_ROWS,
-                                buf_mode: BufMode::Auto,
-                            },
+                            page: &PageCtl::new(&body, 1, start as u64, PAGE_ROWS, BufMode::Auto),
                             sel: &mask.subslice(start, PAGE_ROWS),
                             scratch: &mut scratch,
                             scratch_keys: &mut Vec::new(),
@@ -3025,11 +2981,7 @@ mod tests {
             let lead = (next() % 70) as usize;
             let mut out = BitBuilder::new(0);
             out.append_n(lead, true);
-            let slots = Slots {
-                bits: bits.as_slice(),
-                len,
-                valid: ones,
-            };
+            let slots = Slots::new(bits.as_mask());
             deposit_bits(dense.as_slice(), &slots, &mut out).unwrap();
             let got = out;
             let mut it = values.iter();
@@ -3095,13 +3047,7 @@ mod tests {
             data: aligned_page.as_slice(),
             pos: 0,
         };
-        let ctx = PageCtl {
-            buffer: &aligned_page,
-            values_start: 0,
-            id: 1,
-            rows_left: expected.len(),
-            buf_mode: BufMode::Auto,
-        };
+        let ctx = PageCtl::new(&aligned_page, 0, 1, expected.len(), BufMode::Auto);
         assert_eq!(
             fixed.dense(&mut vals, &ctx, expected.len()).unwrap(),
             expected.len()
@@ -3128,13 +3074,7 @@ mod tests {
             data: &misaligned_page.as_slice()[3..],
             pos: 0,
         };
-        let ctx = PageCtl {
-            buffer: &misaligned_page,
-            values_start: 3,
-            id: 2,
-            rows_left: expected.len(),
-            buf_mode: BufMode::Auto,
-        };
+        let ctx = PageCtl::new(&misaligned_page, 3, 2, expected.len(), BufMode::Auto);
         assert_eq!(
             fixed.dense(&mut vals, &ctx, expected.len()).unwrap(),
             expected.len()
@@ -3163,13 +3103,7 @@ mod tests {
             data: aligned_page.as_slice(),
             pos: 0,
         };
-        let ctx = PageCtl {
-            buffer: &aligned_page,
-            values_start: 0,
-            id: 3,
-            rows_left: expected.len(),
-            buf_mode: BufMode::Auto,
-        };
+        let ctx = PageCtl::new(&aligned_page, 0, 3, expected.len(), BufMode::Auto);
         fixed.dense(&mut vals_a, &ctx, 100).unwrap();
         assert!(matches!(fixed.batch, FixedBatch::ZeroCopy { len: 100, .. }));
         fixed.dense(&mut vals_b, &ctx, 50).unwrap();
@@ -3200,11 +3134,7 @@ mod tests {
         fixed.dense(&mut vals, &ctx, 8).unwrap();
         assert!(matches!(fixed.batch, FixedBatch::ZeroCopy { len: 8, .. }));
         let bits = [0b0101u8]; // slots 0 and 2 valid, 1 and 3 null
-        let slots = Slots {
-            bits: &bits,
-            len: 4,
-            valid: 2,
-        };
+        let slots = Slots::new(BitSlice::try_new(&bits, 0, 4).unwrap());
         fixed.spaced(&mut vals, &ctx, &slots).unwrap();
         let col_spaced = fixed.finish_ir(None).unwrap();
         let mut want_spaced = expected[..8].to_vec();
@@ -3300,12 +3230,13 @@ mod tests {
             d_enc.finish(&mut d_page).unwrap();
             let d_buf = PageBuffer::from_vec(d_page);
             let mut d_fixed = Fixed::new(Native::<i64>::new(), IrType::Int64, IrBuf::into_raw);
-            let mut d_vals = Values::Other(
-                d_fixed
-                    .other(Encoding::DELTA_BINARY_PACKED, d_buf.as_slice())
-                    .unwrap()
-                    .unwrap(),
-            );
+            let mut d_vals: ValuesState<IndicesState<FixedDict<i64>>, FixedOtherState> =
+                ValuesState::Other(
+                    d_fixed
+                        .other(Encoding::DELTA_BINARY_PACKED, d_buf.as_slice())
+                        .unwrap()
+                        .unwrap(),
+                );
             let mut d_levels = LevelDecoder::rle(&def_bytes, u8::from(nullable)).unwrap();
             let mut scratch = BitBuilder::new(0);
             let mut d_batch = Batch::default();
@@ -3317,28 +3248,26 @@ mod tests {
                     } else {
                         len
                     };
-                    d_fixed.skip(&mut d_vals, v).unwrap();
+                    d_vals
+                        .with_bound(d_buf.as_slice(), |vals| d_fixed.skip(vals, v))
+                        .unwrap();
                     continue;
                 }
-                let out = d_fixed
-                    .select_page(
-                        &mut d_vals,
-                        &mut SelectCtl {
-                            nullable,
-                            levels: &mut d_levels,
-                            page: &PageCtl {
-                                buffer: &d_buf,
-                                values_start: 0,
-                                id: 10,
-                                rows_left: ROWS - off,
-                                buf_mode: BufMode::Auto,
+                let out = d_vals
+                    .with_bound(d_buf.as_slice(), |vals| {
+                        d_fixed.select_page(
+                            vals,
+                            &mut SelectCtl {
+                                nullable,
+                                levels: &mut d_levels,
+                                page: &PageCtl::new(&d_buf, 0, 10, ROWS - off, BufMode::Auto),
+                                sel: &sub,
+                                scratch: &mut scratch,
+                                scratch_keys: &mut Vec::new(),
+                                batch: &mut d_batch,
                             },
-                            sel: &sub,
-                            scratch: &mut scratch,
-                            scratch_keys: &mut Vec::new(),
-                            batch: &mut d_batch,
-                        },
-                    )
+                        )
+                    })
                     .unwrap();
                 assert!(matches!(out, MaskedStep::Done(consumed_rows) if consumed_rows == len));
             }
@@ -3368,12 +3297,13 @@ mod tests {
             let mut b_fixed = Fixed::new(Native::<i64>::bss_only(), IrType::Float64, |s| {
                 reinterpret_storage::<i64, f64>(s).into_raw()
             });
-            let mut b_vals = Values::Other(
-                b_fixed
-                    .other(Encoding::BYTE_STREAM_SPLIT, b_buf.as_slice())
-                    .unwrap()
-                    .unwrap(),
-            );
+            let mut b_vals: ValuesState<IndicesState<FixedDict<i64>>, FixedOtherState> =
+                ValuesState::Other(
+                    b_fixed
+                        .other(Encoding::BYTE_STREAM_SPLIT, b_buf.as_slice())
+                        .unwrap()
+                        .unwrap(),
+                );
             let mut b_levels = LevelDecoder::rle(&def_bytes, u8::from(nullable)).unwrap();
             let mut b_batch = Batch::default();
             for (off, len) in [(0, SPLIT), (SPLIT, ROWS - SPLIT)] {
@@ -3384,28 +3314,26 @@ mod tests {
                     } else {
                         len
                     };
-                    b_fixed.skip(&mut b_vals, v).unwrap();
+                    b_vals
+                        .with_bound(b_buf.as_slice(), |vals| b_fixed.skip(vals, v))
+                        .unwrap();
                     continue;
                 }
-                let out = b_fixed
-                    .select_page(
-                        &mut b_vals,
-                        &mut SelectCtl {
-                            nullable,
-                            levels: &mut b_levels,
-                            page: &PageCtl {
-                                buffer: &b_buf,
-                                values_start: 0,
-                                id: 11,
-                                rows_left: ROWS - off,
-                                buf_mode: BufMode::Auto,
+                let out = b_vals
+                    .with_bound(b_buf.as_slice(), |vals| {
+                        b_fixed.select_page(
+                            vals,
+                            &mut SelectCtl {
+                                nullable,
+                                levels: &mut b_levels,
+                                page: &PageCtl::new(&b_buf, 0, 11, ROWS - off, BufMode::Auto),
+                                sel: &sub,
+                                scratch: &mut scratch,
+                                scratch_keys: &mut Vec::new(),
+                                batch: &mut b_batch,
                             },
-                            sel: &sub,
-                            scratch: &mut scratch,
-                            scratch_keys: &mut Vec::new(),
-                            batch: &mut b_batch,
-                        },
-                    )
+                        )
+                    })
                     .unwrap();
                 assert!(matches!(out, MaskedStep::Done(consumed_rows) if consumed_rows == len));
             }

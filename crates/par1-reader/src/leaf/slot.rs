@@ -2,8 +2,6 @@
 //! late-materialization stages ([`PageStage`]), level extraction, and shared
 //! slot-emission helpers used by both row-aligned and repeated leaf readers.
 
-use std::any::Any;
-
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
@@ -11,23 +9,20 @@ use par1_format::types::Encoding;
 use par1_ir::bitmap::BitBuilder;
 use par1_kernel::bitpack::packed_len;
 use par1_kernel::levels::count_eq;
-use par1_kernel::levels::nested::{RepDecoder, SlotLevels, count_ge, slot_bits};
-use par1_kernel::levels::{LevelDecoder, level_bit_width};
-use par1_kernel::rle::HybridDecoder;
+use par1_kernel::levels::level_bit_width;
+use par1_kernel::levels::nested::{RowSkip, SlotLevels, count_ge, slot_bits};
 
 use super::header::PageHeaderStream;
 use super::mask::project_mask;
-use super::sparse_dict::{flush_pending_dict, push_dict_key_slots};
-use crate::page::{
-    DataHeader, DataKind, DecompressingPage, PageBuffer, Pages, PinnedPage, PinnedSlice, v2_levels,
-};
+pub(crate) use super::pinned::{DataPage, DictKeysPage, LevelsPage, OwnedLevels, not_a_row_start};
+use super::sparse_dict::flush_pending_dict;
+use crate::page::{DataHeader, DataKind, DecompressingPage, PageBuffer, Pages};
 use crate::selection::MaskSlice;
 use crate::value::bytes::plain_source::{ByteCursor, StreamSource, skip_plain_bytes_streamed};
-use crate::value::bytes::{ViewRetentionBudget, page_supply};
-use crate::value::extent::{ExtentMask, PageExtent, checked_view_offset, decide_buf_mode};
+use crate::value::bytes::{ViewRetentionBudget, Views, page_supply};
+use crate::value::extent::{ExtentMask, PageExtent, decide_buf_mode};
 use crate::value::{
-    Batch, BufMode, DecodeCtl, DynValueDecoder, ErasedValues, MaskedStep, PageCtl,
-    PendingSparseDict, Slots, ValueMask, known, rest,
+    Batch, BufMode, DynValueDecoder, MaskedStep, PendingSparseDict, Slots, ValueMask, known,
 };
 
 /// Leaf maximum definition level paired with the reusable validity bit buffer.
@@ -60,22 +55,28 @@ impl LevelScratch {
         &mut self.bits
     }
 
-    /// Counts non-null values among the next `rows` levels (`rows` verbatim
-    /// when required).
+    /// Decodes validity bits for the next `rows` levels of `data` into the
+    /// scratch buffer, returning `None` for required leaves or all-valid spans.
     #[inline]
-    pub(crate) fn count_valid(&self, levels: &mut LevelDecoder<'_>, rows: usize) -> Result<usize> {
-        if rows == 0 || !self.is_nullable() {
-            return Ok(rows);
+    pub(crate) fn decode_data_page(
+        &mut self,
+        data: &mut DataPage,
+        rows: usize,
+    ) -> Result<Option<&[u8]>> {
+        if !self.is_nullable() {
+            return Ok(None);
         }
-        levels.count_max(rows)
+        self.bits.truncate(0);
+        let nulls = data.decode_validity(rows, &mut self.bits)?;
+        Ok((nulls > 0).then(|| self.bits.as_slice()))
     }
 
-    /// Decodes validity bits for the next `rows` levels into the scratch
-    /// buffer, returning `None` for required leaves or all-valid spans.
+    /// Decodes validity bits for the next `rows` levels of `levels` into the
+    /// scratch buffer, returning `None` for required leaves or all-valid spans.
     #[inline]
-    pub(crate) fn decode(
+    pub(crate) fn decode_owned_levels(
         &mut self,
-        levels: &mut LevelDecoder<'_>,
+        levels: &mut OwnedLevels,
         rows: usize,
     ) -> Result<Option<&[u8]>> {
         if !self.is_nullable() {
@@ -182,201 +183,12 @@ impl<'a> ActiveDemand<'a> {
     }
 }
 
-/// Decoders pinned inside a [`DataPage`], borrowing from its owning
-/// [`PageBuffer`] via [`PinnedPage`].
-///
-/// `rep` is boxed so non-repeated (`max_rep == 0`) leaves pay only one null
-/// pointer with zero allocation.
-pub(crate) struct DataDecoders {
-    pub(crate) rep: Option<Box<RepDecoder<'static>>>,
-    /// Definition levels (zero decoder when `max_def == 0`).
-    pub(crate) levels: LevelDecoder<'static>,
-    pub(crate) values: ErasedValues,
-}
-
-/// A fully materialized data page inside [`PageStage::Materialized`].
-///
-/// The decoders and backing page buffer are paired inside [`PinnedPage`] so
-/// the decoders always drop before the buffer and no bare `'static` slice
-/// escapes. Page-level row progress (`total_rows`, `rows_consumed`) lives on
-/// the enclosing [`PageSlot`].
-pub(crate) struct DataPage {
-    pub(crate) pinned: PinnedPage<DataDecoders>,
-    pub(crate) values_start: usize,
-    pub(crate) id: u64,
-    /// Non-null values whose definition levels were consumed by nullability
-    /// filtering without advancing `values`; flushed before any value read or
-    /// discarded for free when the page ends.
-    pub(crate) deferred_value_skips: usize,
-}
-
-impl DataPage {
-    #[inline]
-    pub(crate) fn levels_mut(&mut self) -> &mut LevelDecoder<'static> {
-        &mut self.pinned.get_mut().levels
-    }
-
-    #[inline]
-    pub(crate) fn values_mut(&mut self) -> &mut dyn Any {
-        self.pinned.get_mut().values.as_mut()
-    }
-
-    #[inline]
-    pub(crate) fn buffer(&self) -> &PageBuffer {
-        self.pinned.owner()
-    }
-
-    /// Skips any non-null values deferred on this materialized page.
-    #[inline]
-    pub(crate) fn flush_skips(&mut self, values: &mut dyn DynValueDecoder) -> Result<()> {
-        if self.deferred_value_skips > 0 {
-            let skip = std::mem::take(&mut self.deferred_value_skips);
-            values.skip(self.values_mut(), skip)?;
-        }
-        Ok(())
-    }
-
-    /// Whether `values_start..values_start + data_len` stays within
-    /// [`MAX_VIEW_OFFSET`](crate::value::extent::MAX_VIEW_OFFSET).
-    #[inline]
-    pub(crate) fn values_fit_view_offset(&self, data_len: usize) -> bool {
-        checked_view_offset(self.values_start, data_len).is_some()
-    }
-
-    /// Borrows definition levels and dictionary index decoder when this page is
-    /// dictionary-encoded.
-    #[inline]
-    pub(crate) fn split_dict_indices_mut(
-        &mut self,
-        decoder: &dyn DynValueDecoder,
-    ) -> Option<(&mut LevelDecoder<'static>, &mut HybridDecoder<'static>)> {
-        let decoders = self.pinned.get_mut();
-        let indices = decoder.dictionary_indices_mut(decoders.values.as_mut())?;
-        Some((&mut decoders.levels, indices))
-    }
-}
-
-/// Optional repetition-level, definition-level, and dictionary-index decoders
-/// pinned to a page buffer inside [`PageStage::DictKeysOpened`].
-pub(crate) struct DictKeysDecoders {
-    pub(crate) rep: Option<Box<RepDecoder<'static>>>,
-    pub(crate) levels: LevelDecoder<'static>,
-    pub(crate) indices: HybridDecoder<'static>,
-}
-
-/// Definition-level decoder paired with its owning immutable [`Bytes`] storage
-/// inside [`PageStage::Decompressing`] so drop order is structurally
-/// guaranteed and no bare `'static` decoder escapes.
-pub(crate) struct OwnedLevels(PinnedSlice<LevelDecoder<'static>, Bytes>);
-
-impl OwnedLevels {
-    fn empty(num_values: usize) -> Result<Self> {
-        // SAFETY: `LevelDecoder` only stores slices borrowed from `raw` and
-        // never leaks the `'static` reference outside `Self`.
-        let pinned = unsafe {
-            PinnedSlice::try_new(Bytes::new(), |raw| {
-                let (levels, _) = LevelDecoder::v1(Encoding::RLE, raw, 0, num_values)?;
-                Ok::<_, ParquetError>(levels)
-            })?
-        };
-        Ok(Self(pinned))
-    }
-
-    fn from_v1(
-        bytes: Bytes,
-        encoding: Encoding,
-        max_def: u8,
-        num_values: usize,
-    ) -> Result<(Self, usize)> {
-        let mut values_start = 0usize;
-        // SAFETY: `LevelDecoder` only stores slices borrowed from `raw` and
-        // never leaks the `'static` reference outside `Self`.
-        let pinned = unsafe {
-            PinnedSlice::try_new(bytes, |raw| {
-                let (levels, tail) = LevelDecoder::v1(encoding, raw, max_def, num_values)?;
-                values_start = raw.len() - tail.len();
-                Ok::<_, ParquetError>(levels)
-            })?
-        };
-        Ok((Self(pinned), values_start))
-    }
-
-    fn from_v2(
-        bytes: Bytes,
-        rep_levels_len: usize,
-        def_levels_len: usize,
-        max_def: u8,
-        total_size: usize,
-    ) -> Result<(Self, usize)> {
-        let mut values_start = 0usize;
-        // SAFETY: `LevelDecoder` only stores slices borrowed from `raw` and
-        // never leaks the `'static` reference outside `Self`.
-        let pinned = unsafe {
-            PinnedSlice::try_new(bytes, |raw| {
-                let (_, def, end) = v2_levels(raw, rep_levels_len, def_levels_len)?;
-                if end > total_size {
-                    return Err(ParquetError::eof_fmt(format_args!(
-                        "levels of {rep_levels_len} and {def_levels_len} bytes overrun a page of {total_size} bytes"
-                    )));
-                }
-                values_start = end;
-                LevelDecoder::rle(def, max_def)
-            })?
-        };
-        Ok((Self(pinned), values_start))
-    }
-
-    #[inline]
-    pub(crate) fn decoder_mut(&mut self) -> &mut LevelDecoder<'static> {
-        self.0.get_mut()
-    }
-}
-
 /// Page header parsed; body has neither been checksummed nor decompressed.
 pub(crate) struct ParsedPage {
     pub(crate) header: DataHeader,
     /// Whether completing this page without decompressing should increment
     /// `pages_skipped`.
     pub(crate) count_as_skipped: bool,
-}
-
-/// Data Page v2 whose uncompressed definition levels were opened without
-/// decompressing its value payload.
-pub(crate) struct LevelsPage {
-    pub(crate) header: DataHeader,
-    pub(crate) levels: PinnedPage<LevelDecoder<'static>>,
-}
-
-/// Dictionary-encoded page with levels and index stream opened, without
-/// decoding the value decoder's dictionary.
-pub(crate) struct DictKeysPage {
-    pub(crate) header: DataHeader,
-    pub(crate) pinned: PinnedPage<DictKeysDecoders>,
-    pub(crate) values_consumed: usize,
-    pub(crate) values_start: usize,
-    pub(crate) dict_len: u32,
-}
-
-impl DictKeysPage {
-    #[inline]
-    pub(crate) fn split_mut(
-        &mut self,
-    ) -> (
-        &mut LevelDecoder<'static>,
-        &mut HybridDecoder<'static>,
-        &mut usize,
-    ) {
-        let dk = self.pinned.get_mut();
-        (&mut dk.levels, &mut dk.indices, &mut self.values_consumed)
-    }
-
-    /// Skips `count` dictionary indices and updates `values_consumed` together.
-    #[inline]
-    pub(crate) fn skip_values(&mut self, count: usize) -> Result<()> {
-        self.pinned.get_mut().indices.skip(count)?;
-        self.values_consumed += count;
-        Ok(())
-    }
 }
 
 /// Compressed `PLAIN` byte-array page being streamed in cache-resident tiles,
@@ -438,7 +250,7 @@ impl StreamPage {
         levels: &LevelScratch,
         tile_step: usize,
     ) -> Result<()> {
-        let lead_vals = levels.count_valid(self.levels.decoder_mut(), extra_rows)?;
+        let lead_vals = self.levels.count_valid(levels.is_nullable(), extra_rows)?;
         let skip = std::mem::take(&mut self.deferred_value_skips) + lead_vals;
         if skip > 0 {
             skip_plain_bytes_streamed(&mut self.stream, &mut self.val_pos, skip, tile_step)?;
@@ -450,7 +262,7 @@ impl StreamPage {
     /// values as deferred skips so the tail stays undecompressed.
     #[inline]
     pub(crate) fn defer_trailing_rows(&mut self, rows: usize, levels: &LevelScratch) -> Result<()> {
-        self.deferred_value_skips += levels.count_valid(self.levels.decoder_mut(), rows)?;
+        self.deferred_value_skips += self.levels.count_valid(levels.is_nullable(), rows)?;
         Ok(())
     }
 
@@ -460,7 +272,7 @@ impl StreamPage {
         rows: usize,
         scratch: &'a mut LevelScratch,
     ) -> Result<Option<&'a [u8]>> {
-        scratch.decode(self.levels.decoder_mut(), rows)
+        scratch.decode_owned_levels(&mut self.levels, rows)
     }
 
     #[inline]
@@ -473,14 +285,30 @@ impl StreamPage {
     }
 
     #[inline]
-    pub(crate) fn split_for_read(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards streaming tile source and pinned levels into DirectPack selection"
+    )]
+    pub(crate) fn select_plain_views_direct_pack(
         &mut self,
         tile_step: usize,
-    ) -> (&mut LevelDecoder<'static>, StreamSource<'_>, &mut usize) {
-        (
-            self.levels.decoder_mut(),
-            StreamSource::new(&mut self.stream, tile_step),
+        nullable: bool,
+        sel: &MaskSlice<'_>,
+        scratch: &mut BitBuilder,
+        batch: &mut Batch,
+        views: &mut Views,
+        est: usize,
+    ) -> Result<usize> {
+        let mut source = StreamSource::new(&mut self.stream, tile_step);
+        self.levels.select_plain_views_direct_pack(
+            nullable,
+            &mut source,
             &mut self.val_pos,
+            sel,
+            scratch,
+            batch,
+            views,
+            est,
         )
     }
 }
@@ -529,43 +357,46 @@ impl PageSlot {
         }
     }
 
-    #[inline]
-    pub(crate) fn levels_opened(
+    /// Opens and pins a Data Page v2's uncompressed definition levels into
+    /// [`PageStage::LevelsOpened`] without decompressing its value payload.
+    pub(crate) fn open_v2_levels(
         header: DataHeader,
-        levels: PinnedPage<LevelDecoder<'static>>,
+        buffer: PageBuffer,
+        rep_levels_len: usize,
+        def_levels_len: usize,
+        max_def: u8,
         rows_consumed: usize,
-    ) -> Self {
+    ) -> Result<Self> {
         let total_rows = header.rows;
+        let page = LevelsPage::open_v2(
+            header,
+            buffer,
+            rep_levels_len,
+            def_levels_len,
+            max_def,
+            rows_consumed,
+        )?;
         debug_assert!(rows_consumed <= total_rows);
-        Self {
+        Ok(Self {
             total_rows,
             rows_consumed,
-            stage: PageStage::LevelsOpened(LevelsPage { header, levels }),
-        }
+            stage: PageStage::LevelsOpened(page),
+        })
     }
 
+    /// Transitions a dictionary-keys-only page into a materialized [`PageSlot`]
+    /// pinned to the same backing [`PageBuffer`].
     #[inline]
-    pub(crate) fn dict_keys_opened(
-        header: DataHeader,
-        pinned: PinnedPage<DictKeysDecoders>,
+    pub(crate) fn from_dict_keys(
+        dict_page: DictKeysPage,
+        stream: &mut PageHeaderStream,
+        family: &mut dyn DynValueDecoder,
         rows_consumed: usize,
-        values_consumed: usize,
-        values_start: usize,
-        dict_len: u32,
-    ) -> Self {
-        let total_rows = header.rows;
-        debug_assert!(rows_consumed <= total_rows);
-        Self {
-            total_rows,
-            rows_consumed,
-            stage: PageStage::DictKeysOpened(DictKeysPage {
-                header,
-                pinned,
-                values_consumed,
-                values_start,
-                dict_len,
-            }),
-        }
+        id: u64,
+    ) -> Result<Self> {
+        let (total_rows, data) =
+            dict_page.into_data_page(&mut stream.dictionary, &mut stream.pages, family, id)?;
+        Ok(Self::materialized(total_rows, rows_consumed, data))
     }
 
     #[inline]
@@ -617,44 +448,23 @@ impl PageSlot {
     ) -> Result<(Self, usize)> {
         let buffer = stream.pages.body(&header.body)?;
         let body_bytes = charged_body_bytes(&stream.pages, &header, &buffer);
-        let mut values_start = 0usize;
-        let mut values_consumed = 0usize;
-        // SAFETY: `decode_rep_def_levels` and `HybridDecoder::dictionary_indices`
-        // store only slices borrowed from `data` inside `DictKeysDecoders`,
-        // never leaking the `'static` reference.
-        let pinned = unsafe {
-            PinnedPage::try_new(buffer, |data| {
-                let (rep, mut levels, start) =
-                    decode_rep_def_levels(&header, data, max_rep, max_def, check_row_start)?;
-                values_start = start;
-                let mut indices = HybridDecoder::dictionary_indices(rest(data, start))?;
-                if rows_consumed > 0 {
-                    let dense = if max_def > 0 {
-                        levels.count_max(rows_consumed)?
-                    } else {
-                        rows_consumed
-                    };
-                    if dense > 0 {
-                        indices.skip(dense)?;
-                    }
-                    values_consumed = dense;
-                }
-                Ok::<_, ParquetError>(DictKeysDecoders {
-                    rep,
-                    levels,
-                    indices,
-                })
-            })?
-        };
+        let total_rows = header.rows;
+        let page = DictKeysPage::from_buffer(
+            header,
+            buffer,
+            max_rep,
+            max_def,
+            rows_consumed,
+            dict_len,
+            check_row_start,
+        )?;
+        debug_assert!(rows_consumed <= total_rows);
         Ok((
-            Self::dict_keys_opened(
-                header,
-                pinned,
+            Self {
+                total_rows,
                 rows_consumed,
-                values_consumed,
-                values_start,
-                dict_len,
-            ),
+                stage: PageStage::DictKeysOpened(page),
+            },
             body_bytes,
         ))
     }
@@ -695,38 +505,17 @@ impl PageSlot {
         (total_rows, rows_consumed, id): (usize, usize, u64),
         check_row_start: bool,
     ) -> Result<Self> {
-        let mut values_start = 0usize;
-        // SAFETY: `decode_rep_def_levels` and `family.open_values` store only
-        // borrows of `data` inside `DataDecoders`, never leaking the `'static`
-        // slice.
-        let pinned = unsafe {
-            PinnedPage::try_new(buffer, |data| {
-                let (rep, levels, start) =
-                    decode_rep_def_levels(header, data, max_rep, max_def, check_row_start)?;
-                values_start = start;
-                let values = family.open_values(
-                    header.encoding,
-                    rest(data, start),
-                    &mut stream.dictionary,
-                    &mut stream.pages,
-                )?;
-                Ok::<_, ParquetError>(DataDecoders {
-                    rep,
-                    levels,
-                    values,
-                })
-            })?
-        };
-        Ok(Self::materialized(
-            total_rows,
-            rows_consumed,
-            DataPage {
-                pinned,
-                values_start,
-                id,
-                deferred_value_skips: 0,
-            },
-        ))
+        let data = DataPage::from_buffer(
+            &mut stream.dictionary,
+            &mut stream.pages,
+            family,
+            header,
+            buffer,
+            (max_rep, max_def),
+            id,
+            check_row_start,
+        )?;
+        Ok(Self::materialized(total_rows, rows_consumed, data))
     }
 
     /// Remaining unread rows (or levels) in this page.
@@ -767,33 +556,105 @@ impl PageSlot {
         }
     }
 
-    /// Mutable repetition and definition level decoders for a loaded repeated
+    /// Decodes `count` repetition and definition levels from a loaded repeated
     /// slot (`DictKeysOpened` or `Materialized`).
     #[inline]
-    pub(crate) fn rep_def_mut(&mut self) -> (&mut RepDecoder<'static>, &mut LevelDecoder<'static>) {
+    pub(crate) fn decode_rep_def(
+        &mut self,
+        count: usize,
+        rep_out: &mut Vec<u8>,
+        def_out: &mut Vec<u8>,
+    ) -> Result<()> {
         match &mut self.stage {
-            PageStage::Materialized(data) => {
-                let d = data.pinned.get_mut();
-                (d.rep.as_deref_mut().expect("repeated page"), &mut d.levels)
-            }
-            PageStage::DictKeysOpened(dk) => {
-                let d = dk.pinned.get_mut();
-                (d.rep.as_deref_mut().expect("repeated page"), &mut d.levels)
-            }
+            PageStage::Materialized(data) => data.decode_rep_def(count, rep_out, def_out),
+            PageStage::DictKeysOpened(dk) => dk.decode_rep_def(count, rep_out, def_out),
             _ => unreachable!("repeated page slot must be DictKeysOpened or Materialized"),
         }
     }
 
-    /// Mutable definition-level decoder for any stage beyond
-    /// [`PageStage::Parsed`].
+    /// Skips up to `rows` rows (capped at `levels_left` levels) on a loaded
+    /// repeated slot, returning `(row_skip, values_to_skip)`.
     #[inline]
-    pub(crate) fn levels_mut(&mut self) -> Option<&mut LevelDecoder<'static>> {
+    pub(crate) fn skip_rep_rows(
+        &mut self,
+        rows: usize,
+        levels_left: usize,
+        check_first: bool,
+    ) -> Result<(RowSkip, usize)> {
         match &mut self.stage {
-            PageStage::Parsed(_) => None,
-            PageStage::LevelsOpened(p) => Some(p.levels.get_mut()),
-            PageStage::DictKeysOpened(p) => Some(&mut p.pinned.get_mut().levels),
-            PageStage::Decompressing(p) => Some(p.levels.decoder_mut()),
-            PageStage::Materialized(data) => Some(data.levels_mut()),
+            PageStage::Materialized(data) => data.skip_rep_rows(rows, levels_left, check_first),
+            PageStage::DictKeysOpened(dk) => dk.skip_rep_rows(rows, levels_left, check_first),
+            _ => unreachable!("repeated page slot must be DictKeysOpened or Materialized"),
+        }
+    }
+
+    /// Counts non-null values among the next `rows` levels for any stage beyond
+    /// [`PageStage::Parsed`], returning `Ok(None)` when still `Parsed`.
+    #[inline]
+    pub(crate) fn try_count_valid_levels(
+        &mut self,
+        nullable: bool,
+        rows: usize,
+    ) -> Result<Option<usize>> {
+        if matches!(self.stage, PageStage::Parsed(_)) {
+            return Ok(None);
+        }
+        if rows == 0 || !nullable {
+            return Ok(Some(rows));
+        }
+        let valid = match &mut self.stage {
+            PageStage::Parsed(_) => unreachable!(),
+            PageStage::LevelsOpened(p) => p.count_max_levels(rows)?,
+            PageStage::DictKeysOpened(p) => p.count_max_levels(rows)?,
+            PageStage::Decompressing(p) => p.levels.count_max(rows)?,
+            PageStage::Materialized(data) => data.count_max_levels(rows)?,
+        };
+        Ok(Some(valid))
+    }
+
+    /// Counts non-null values among the next `rows` levels on a loaded slot.
+    #[inline]
+    pub(crate) fn count_valid_levels(&mut self, nullable: bool, rows: usize) -> Result<usize> {
+        Ok(self
+            .try_count_valid_levels(nullable, rows)?
+            .expect("loaded page has levels"))
+    }
+
+    /// Decodes `rows` raw definition levels on a loaded slot into `out`.
+    #[inline]
+    pub(crate) fn decode_levels(&mut self, rows: usize, out: &mut Vec<u8>) -> Result<()> {
+        match &mut self.stage {
+            PageStage::LevelsOpened(p) => p.decode_levels(rows, out),
+            PageStage::DictKeysOpened(p) => p.decode_levels(rows, out),
+            PageStage::Decompressing(p) => p.levels.decode(rows, out),
+            PageStage::Materialized(data) => data.decode_levels(rows, out),
+            PageStage::Parsed(_) => unreachable!("loaded slot has levels"),
+        }
+    }
+
+    /// Decodes `rows` validity bits on a loaded slot into `out`, returning the
+    /// number of nulls decoded.
+    #[inline]
+    pub(crate) fn decode_validity(&mut self, rows: usize, out: &mut BitBuilder) -> Result<usize> {
+        match &mut self.stage {
+            PageStage::LevelsOpened(p) => p.decode_validity(rows, out),
+            PageStage::DictKeysOpened(p) => p.decode_validity(rows, out),
+            PageStage::Decompressing(p) => p.levels.decode_validity(rows, out),
+            PageStage::Materialized(data) => data.decode_validity(rows, out),
+            PageStage::Parsed(_) => unreachable!("loaded slot has levels"),
+        }
+    }
+
+    /// Skips up to `limit` leading all-max definition-level runs on a loaded
+    /// slot, returning how many rows were skipped.
+    #[inline]
+    pub(crate) fn skip_max_level_runs(&mut self, limit: usize) -> Result<usize> {
+        match &mut self.stage {
+            PageStage::LevelsOpened(p) => p.skip_max_level_runs(limit),
+            PageStage::DictKeysOpened(p) => p.skip_max_level_runs(limit),
+            PageStage::Decompressing(p) => p.levels.skip_max_runs(limit),
+            PageStage::Materialized(data) => data.skip_max_level_runs(limit),
+            PageStage::Parsed(_) => unreachable!("loaded slot has levels"),
         }
     }
 
@@ -813,7 +674,7 @@ impl PageSlot {
             PageStage::Parsed(_) | PageStage::LevelsOpened(_) => {}
             PageStage::DictKeysOpened(p) => p.skip_values(valid)?,
             PageStage::Decompressing(p) => p.deferred_value_skips += valid,
-            PageStage::Materialized(data) => data.deferred_value_skips += valid,
+            PageStage::Materialized(data) => data.add_deferred_value_skips(valid),
         }
         Ok(())
     }
@@ -862,8 +723,8 @@ impl PageSlot {
     pub(crate) fn page_address(&self) -> Option<usize> {
         match &self.stage {
             PageStage::Materialized(p) => Some(p.buffer().as_ptr() as usize),
-            PageStage::LevelsOpened(p) => Some(p.levels.owner().as_ptr() as usize),
-            PageStage::DictKeysOpened(p) => Some(p.pinned.owner().as_ptr() as usize),
+            PageStage::LevelsOpened(p) => Some(p.buffer_address()),
+            PageStage::DictKeysOpened(p) => Some(p.buffer_address()),
             PageStage::Decompressing(p) => Some(p.stream.avail().as_ptr() as usize),
             PageStage::Parsed(_) => None,
         }
@@ -876,98 +737,6 @@ fn charged_body_bytes(pages: &Pages, header: &DataHeader, buffer: &PageBuffer) -
         buffer.capacity().max(buffer.len())
     } else {
         0
-    }
-}
-
-/// Parses optional repetition levels, definition levels, and the value-section
-/// byte offset from a decompressed data page body.
-fn decode_rep_def_levels(
-    header: &DataHeader,
-    data: &'static [u8],
-    max_rep: u8,
-    max_def: u8,
-    check_row_start: bool,
-) -> Result<(
-    Option<Box<RepDecoder<'static>>>,
-    LevelDecoder<'static>,
-    usize,
-)> {
-    if max_rep == 0 {
-        let (def, start) = decode_page_levels(header, data, max_def)?;
-        return Ok((None, def, start));
-    }
-    let level_enc = |max: u8, code| match max {
-        0 => Ok(Encoding::RLE),
-        _ => known(code),
-    };
-    let (rep, def, start) = match header.kind {
-        DataKind::V1 {
-            num_values,
-            def_level_encoding,
-            rep_level_encoding,
-        } => {
-            let n = num_values as usize;
-            let (rep, after) =
-                RepDecoder::v1(level_enc(max_rep, rep_level_encoding)?, data, max_rep, n)?;
-            let (def, after) =
-                LevelDecoder::v1(level_enc(max_def, def_level_encoding)?, after, max_def, n)?;
-            (rep, def, data.len() - after.len())
-        }
-        DataKind::V2 {
-            rep_levels_len,
-            def_levels_len,
-            ..
-        } => {
-            let (rep, def, end) = v2_levels(data, rep_levels_len, def_levels_len)?;
-            (
-                RepDecoder::rle(rep, max_rep)?,
-                LevelDecoder::rle(def, max_def)?,
-                end,
-            )
-        }
-    };
-    // Every indexed/sparse or Data Page v2 page of a repeated column must begin
-    // at a row boundary (`rep[0] == 0`); reject mid-list continuation pages
-    // before corrupting list offsets.
-    if check_row_start && header.rows > 0 {
-        let mut first = Vec::with_capacity(1);
-        rep.clone().decode(1, &mut first)?;
-        if let Some(&r) = first.first().filter(|&&r| r != 0) {
-            return Err(not_a_row_start(r));
-        }
-    }
-    Ok((Some(Box::new(rep)), def, start))
-}
-
-/// Parses definition levels and value-section start offset from a decompressed
-/// flat (`max_rep == 0`) data page body.
-pub(crate) fn decode_page_levels(
-    header: &DataHeader,
-    data: &'static [u8],
-    max_def: u8,
-) -> Result<(LevelDecoder<'static>, usize)> {
-    match header.kind {
-        DataKind::V1 {
-            num_values,
-            def_level_encoding,
-            ..
-        } => {
-            let level_encoding = match max_def {
-                0 => Encoding::RLE,
-                _ => known(def_level_encoding)?,
-            };
-            let (levels, tail) =
-                LevelDecoder::v1(level_encoding, data, max_def, num_values as usize)?;
-            Ok((levels, data.len() - tail.len()))
-        }
-        DataKind::V2 {
-            rep_levels_len,
-            def_levels_len,
-            ..
-        } => {
-            let (_, def, end) = v2_levels(data, rep_levels_len, def_levels_len)?;
-            Ok((LevelDecoder::rle(def, max_def)?, end))
-        }
     }
 }
 
@@ -1126,7 +895,7 @@ pub(crate) fn skip_slot_values(
         return Ok(());
     }
     match &mut slot.stage {
-        PageStage::Materialized(data) => family.skip(data.values_mut(), count),
+        PageStage::Materialized(data) => data.skip_values(family, count),
         PageStage::DictKeysOpened(dk) => dk.skip_values(count),
         _ => unreachable!("slot must be DictKeysOpened or Materialized"),
     }
@@ -1155,16 +924,8 @@ pub(crate) fn emit_slot_values(
     let rows_left = buffered + slot.rows_left();
     match &mut slot.stage {
         PageStage::DictKeysOpened(dk) => {
-            let dict_len = dk.dict_len;
-            let consumed = push_dict_key_slots(
-                &mut dk.pinned.get_mut().indices,
-                dict_len,
-                slots,
-                valid,
-                sink.scratch.as_slice(),
-                sink.pending_dict,
-            )?;
-            dk.values_consumed += consumed;
+            let mask = (valid > 0 && valid < slots).then(|| sink.scratch.as_mask());
+            dk.push_key_slots(slots, valid, mask, sink.pending_dict)?;
         }
         PageStage::Materialized(data) => {
             flush_pending_dict(
@@ -1177,38 +938,21 @@ pub(crate) fn emit_slot_values(
             )?;
             sink.family.reserve(slots)?;
             sink.batch.reserve(slots)?;
-            let (decoders, buffer) = data.pinned.split_mut();
-            let page_ctl = PageCtl {
-                buffer,
-                values_start: data.values_start,
-                id: data.id,
-                rows_left,
-                buf_mode: sink.buf_mode,
-            };
-            if valid == slots {
-                let t = sink
-                    .family
-                    .dense(decoders.values.as_mut(), &page_ctl, slots)?;
-                if t < slots {
-                    return Err(nested_slots_overflow(total));
-                }
-                sink.batch.valid(slots);
-            } else if valid == 0 {
+            if valid == 0 {
                 sink.family.nulls(slots)?;
                 sink.batch.null(slots);
             } else {
-                let bits = Slots {
-                    bits: sink.scratch.as_slice(),
-                    len: slots,
-                    valid,
-                };
-                let t = sink
-                    .family
-                    .spaced(decoders.values.as_mut(), &page_ctl, &bits)?;
+                let mask = (valid < slots).then(|| sink.scratch.as_mask());
+                let t =
+                    data.emit_values(sink.family, rows_left, sink.buf_mode, slots, valid, mask)?;
                 if t < slots {
                     return Err(nested_slots_overflow(total));
                 }
-                sink.batch.bits(sink.scratch.as_slice(), slots, valid);
+                if valid == slots {
+                    sink.batch.valid(slots);
+                } else {
+                    sink.batch.mask(sink.scratch.as_mask());
+                }
             }
         }
         _ => unreachable!("slot must be DictKeysOpened or Materialized"),
@@ -1258,7 +1002,7 @@ fn dispatch_masked_slot_values(
 ) -> Result<MaskedStep> {
     let total_vals = mask.vals.len();
     let sel_vals = mask.vals.selected();
-    let total_slots = mask.slots.as_ref().map_or(sel_vals, |s| s.len);
+    let total_slots = mask.slots.as_ref().map_or(sel_vals, Slots::len);
     if total_slots == 0 {
         debug_assert_eq!(sel_vals, 0);
         skip_slot_values(sink.family, slot, total_vals)?;
@@ -1275,36 +1019,7 @@ fn dispatch_masked_slot_values(
     let rows_left = buffered + slot.rows_left();
     match &mut slot.stage {
         PageStage::DictKeysOpened(dk) => {
-            if sel_vals == 0 {
-                if total_vals > 0 {
-                    dk.skip_values(total_vals)?;
-                }
-                sink.pending_dict.push_nulls(total_slots);
-            } else {
-                let dict_len = dk.dict_len;
-                let (_, indices, values_consumed) = dk.split_mut();
-                let mut pos = 0usize;
-                for run in mask.vals.runs_in(0, total_vals) {
-                    if run.start > pos {
-                        let gap = run.start - pos;
-                        indices.skip(gap)?;
-                        *values_consumed += gap;
-                    }
-                    let run_len = run.end - run.start;
-                    indices.decode_checked(run_len, dict_len, &mut sink.pending_dict.keys)?;
-                    *values_consumed += run_len;
-                    pos = run.end;
-                }
-                if pos < total_vals {
-                    let trail = total_vals - pos;
-                    indices.skip(trail)?;
-                    *values_consumed += trail;
-                }
-                match &mask.slots {
-                    None => sink.pending_dict.push_valid(total_slots),
-                    Some(slots) => sink.pending_dict.push_bits(slots.bits, slots.len),
-                }
-            }
+            dk.decode_masked_keys(mask, total_slots, sink.pending_dict)?;
             Ok(MaskedStep::Done(sel_vals))
         }
         PageStage::Materialized(data) => {
@@ -1318,54 +1033,15 @@ fn dispatch_masked_slot_values(
             )?;
             sink.family.reserve(total_slots)?;
             sink.batch.reserve(total_slots)?;
-            let (decoders, buffer) = data.pinned.split_mut();
-            if sel_vals == 0 {
-                if total_vals > 0 {
-                    sink.family.skip(decoders.values.as_mut(), total_vals)?;
-                }
-                sink.family.nulls(total_slots)?;
-                sink.batch.null(total_slots);
-                return Ok(MaskedStep::Done(0));
-            }
-            let page_ctl = PageCtl {
-                buffer,
-                values_start: data.values_start,
-                id: data.id,
+            match data.decode_masked_values(
+                sink.family,
                 rows_left,
-                buf_mode: sink.buf_mode,
-            };
-            if sel_vals == total_vals {
-                match &mask.slots {
-                    None => {
-                        let t =
-                            sink.family
-                                .dense(decoders.values.as_mut(), &page_ctl, total_slots)?;
-                        if t < total_slots {
-                            return Err(nested_slots_overflow(total));
-                        }
-                        sink.batch.valid(total_slots);
-                    }
-                    Some(slots) => {
-                        let t = sink
-                            .family
-                            .spaced(decoders.values.as_mut(), &page_ctl, slots)?;
-                        if t < total_slots {
-                            return Err(nested_slots_overflow(total));
-                        }
-                        sink.batch.bits(slots.bits, slots.len, slots.valid);
-                    }
-                }
-                return Ok(MaskedStep::Done(sel_vals));
-            }
-            let mut ctl = DecodeCtl {
-                page: &page_ctl,
+                sink.buf_mode,
+                mask,
+                total_slots,
                 scratch_keys,
-                batch: sink.batch,
-            };
-            match sink
-                .family
-                .decode_masked(decoders.values.as_mut(), mask, &mut ctl)?
-            {
+                sink.batch,
+            )? {
                 MaskedStep::Done(taken) if taken < sel_vals => Err(nested_slots_overflow(total)),
                 step => Ok(step),
             }
@@ -1407,10 +1083,11 @@ pub(crate) fn decode_masked_slot_slice(
             (
                 ValueMask {
                     vals: MaskSlice::from_words(&scratch.value_mask_words, proj.total_vals),
-                    slots: (!proj.all_slots_valid).then(|| Slots {
-                        bits: scratch.slot_val_bits.as_slice(),
-                        len: proj.total_slots,
-                        valid: proj.sel_vals,
+                    slots: (!proj.all_slots_valid).then(|| {
+                        let mask = scratch.slot_val_bits.as_mask();
+                        debug_assert_eq!(mask.len(), proj.total_slots);
+                        debug_assert_eq!(mask.known_valid_count(), Some(proj.sel_vals));
+                        Slots::new(mask)
                     }),
                 },
                 proj.sel_vals,
@@ -1462,13 +1139,5 @@ fn nested_slots_overflow(slots: usize) -> ParquetError {
     ParquetError::general_fmt(format_args!(
         "the {slots} values of a read of a nested column overflow its array; read with a smaller \
          batch size"
-    ))
-}
-
-/// Error for a column chunk whose first level continues a row.
-#[cold]
-pub(crate) fn not_a_row_start(rep: u8) -> ParquetError {
-    ParquetError::general_fmt(format_args!(
-        "the first level of a column chunk has repetition level {rep}, not 0: it starts no row"
     ))
 }

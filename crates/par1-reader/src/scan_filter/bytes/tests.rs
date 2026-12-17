@@ -8,15 +8,15 @@ use par1_ir::{BitBuf, IrColumn};
 use super::super::{FilterMode, FilterStep, filter_nulls_rows};
 use super::filter_bytes_rows;
 use super::scan::{filter_plain_chunked, walk_plain_empty};
-use super::sink::{ChunkViewSink, plain_view};
+use super::sink::ChunkViewSink;
 use crate::filter::compile::{BytesPred, CmpPred};
 use crate::filter::pattern::{CompiledContains, LoweredLike, compile_like};
 use crate::leaf::FlatLeaf;
-use crate::page::Pages;
+use crate::page::{PageBuffer, Pages};
 use crate::selection::WindowSelection;
-use crate::value::Batch;
 use crate::value::bytes::plain_source::SliceSource;
-use crate::value::bytes::{Utf8Policy, Views};
+use crate::value::bytes::{Utf8Policy, Views, plain_view};
+use crate::value::{Batch, BufMode, PageCtl};
 
 impl FlatLeaf {
     fn test_filter_bytes(
@@ -135,16 +135,17 @@ fn walk_non_null_zero_copy_batched_masks_and_l1_flush() {
     let (data, _) = page(&values);
 
     for want_empty in [false, true] {
+        let mut raw_page = vec![0u8; 16];
+        raw_page.extend_from_slice(&data);
+        let page_buf = PageBuffer::from_vec(raw_page);
+        let page_ctl = PageCtl::new(&page_buf, 16, 7, values.len(), BufMode::Auto);
         let mut out = BitBuilder::new(0);
-        let mut source = SliceSource::new(&data);
+        let mut source = SliceSource::new(&page_buf.as_slice()[16..]);
         let mut batch = Batch::default();
-        let mut dst = Vec::with_capacity(values.len());
-        let mut sink = ChunkViewSink::ZeroCopy {
-            dst: &mut dst,
-            base: 16,
-            index: 3,
-            long: false,
-        };
+        let mut views = Views::new(Utf8Policy::Strict);
+        views.reserve_views(values.len()).unwrap();
+        let writer = views.page_writer(&page_ctl).unwrap();
+        let mut sink = ChunkViewSink::ZeroCopy(writer);
         let end = walk_plain_empty(
             &mut source,
             0,
@@ -158,9 +159,10 @@ fn walk_non_null_zero_copy_batched_masks_and_l1_flush() {
             &mut out,
         )
         .unwrap();
-        let ChunkViewSink::ZeroCopy { long, .. } = sink else {
+        let ChunkViewSink::ZeroCopy(writer) = sink else {
             unreachable!()
         };
+        let long = writer.any_long();
         assert_eq!(end, data.len());
         let got_bits = bits(&out.finish_bit_buf());
         let mut expected_bits = Vec::with_capacity(values.len());
@@ -171,12 +173,12 @@ fn walk_non_null_zero_copy_batched_masks_and_l1_flush() {
             let ok = v.is_empty() == want_empty;
             expected_bits.push(ok);
             if ok {
-                expected_views.push(plain_view(&data, start, v.len(), 3, (16 + start) as u32));
+                expected_views.push(plain_view(&data, start, v.len(), 0, (16 + start) as u32));
             }
             pos = start + v.len();
         }
         assert_eq!(got_bits, expected_bits);
-        assert_eq!(dst, expected_views);
+        assert_eq!(views.test_views_slice(), expected_views);
         assert_eq!(batch.len(), expected_views.len());
         assert_eq!(long, !want_empty);
     }

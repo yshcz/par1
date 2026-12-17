@@ -57,29 +57,30 @@
 //! fallibly, and the arrays of values built here are sized before they are
 //! filled.
 
-use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
-use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::buffer::RawBuf;
 use par1_ir::column::{DictKeys, SharedDict};
 use par1_ir::schema::{DictKey, IrType};
 use par1_ir::{BitSlice, IrColumn, IrData, Validity};
 use par1_kernel::dict::keys::{Key, decode_keys};
 use par1_kernel::dict::{ByteDictionary, FixedDictionary};
-use par1_kernel::rle::HybridDecoder;
+use par1_kernel::levels::LevelDecoder;
+use par1_kernel::rle::{HybridDecoder, HybridState};
 use par1_kernel::spread::spread_in_place;
 
 use crate::col_ops::gather::{Span, gather as gather_spans};
 use crate::page::{PageBuffer, Pages};
 
+use super::dict_scan::{DictMatchCtl, match_dict_extent};
+use super::extent::PageExtent;
 use super::{
-    DictCtl, DictEmit, Dictionary, DynValueDecoder, ErasedValues, Indices, LazyValidity, Lossy,
-    MaskedStep, PageCtl, SelectCtl, Slots, check_nulls_len, finish_masked_slots, indices, known,
-    select_dict_values, select_page_via_decode_masked_with,
+    DictCtl, DictEmit, Dictionary, DynValueDecoder, ErasedValues, IndicesState, LazyValidity,
+    Lossy, MaskedStep, PageCtl, SelectCtl, Slots, check_nulls_len, finish_masked_slots, indices,
+    known, rest, select_dict_values, select_page_via_decode_masked_with,
 };
 
 /// The dictionary page of a chunk: its PLAIN body and number of values, and
@@ -109,10 +110,10 @@ impl DictPage {
 }
 
 /// The values section of a page of a column read as a dictionary: the
-/// indices of a dictionary-encoded page, or the inner decoder's erased page
-/// values.
+/// lifetime-free indices cursor of a dictionary-encoded page, or the inner
+/// decoder's erased page values.
 enum DictPageValues {
-    Keys(Indices<'static, DictPage>),
+    Keys(IndicesState<DictPage>),
     Inner(ErasedValues),
 }
 
@@ -210,12 +211,11 @@ impl KeyBuf {
     }
 
     /// Appends the next `n` indices of `indices` as keys of a dictionary of
-    /// `len` values.
+    /// `dict_len` values.
     #[inline(never)]
-    fn decode(&mut self, ix: &mut Indices<'_, DictPage>, n: usize) -> Result<()> {
-        let len = ix.dict.len;
-        debug_assert!(len as u64 <= self.entries());
-        with_keys!(self, v: _K => decode_keys(&mut ix.indices, len, n, v))
+    fn decode(&mut self, indices: &mut HybridDecoder<'_>, dict_len: usize, n: usize) -> Result<()> {
+        debug_assert!(dict_len as u64 <= self.entries());
+        with_keys!(self, v: _K => decode_keys(indices, dict_len, n, v))
     }
 
     /// Appends one key per slot of `validity`: the next index of `indices`
@@ -223,14 +223,14 @@ impl KeyBuf {
     #[inline(never)]
     fn decode_spaced(
         &mut self,
-        ix: &mut Indices<'_, DictPage>,
+        indices: &mut HybridDecoder<'_>,
+        dict_len: usize,
         validity: &BitSlice<'_>,
     ) -> Result<()> {
-        let len = ix.dict.len;
-        debug_assert!(len as u64 <= self.entries());
+        debug_assert!(dict_len as u64 <= self.entries());
         with_keys!(self, v: _K => {
             let start = v.len();
-            decode_keys(&mut ix.indices, len, validity.valid_count(), v)?;
+            decode_keys(indices, dict_len, validity.valid_count(), v)?;
             spread_in_place(v, start, validity)
         })
     }
@@ -248,9 +248,9 @@ impl KeyBuf {
     /// Spreads dense keys appended since `start` across `slots`.
     #[inline(never)]
     fn spread(&mut self, start: usize, slots: &Slots<'_>) -> Result<usize> {
-        let validity = slots.validity(slots.len)?;
+        let validity = slots.validity(slots.len())?;
         with_keys!(self, v: _K => spread_in_place(v, start, &validity))?;
-        Ok(slots.len)
+        Ok(slots.len())
     }
 
     /// Appends one dictionary index key (`idx < Self::entries()`).
@@ -315,10 +315,7 @@ impl KeyBuf {
             (false, UnsignedKeys::U64(v)) => (DictKey::U64, RawBuf::from_vec(std::mem::take(v))),
         };
         let keys = DictKeys::from_raw(key_type, raw)?;
-        // SAFETY: `DictFamily` checks every non-null decoded or interned key
-        // against `values.len()` and synthesizes a 1-entry table for unmasked
-        // empty-dictionary placeholder batches.
-        Ok(unsafe { IrColumn::from_dict_unchecked(keys, values, 0, len, nulls) })
+        Ok(IrColumn::try_new_dict(keys, values, 0, len, nulls)?)
     }
 }
 
@@ -656,11 +653,10 @@ impl DictFamily {
         }
     }
 
-    /// Appends the first `len` slots of `bits`, of which `valid` are set, to
-    /// the nested slot validity record.
-    fn slot_bits(&mut self, bits: &[u8], len: usize, valid: usize) {
+    /// Appends the validity mask of `mask` to the nested slot validity record.
+    fn slot_mask(&mut self, mask: BitSlice<'_>) {
         if let BatchBoundary::MultiSegment { slots, .. } = &mut self.boundary {
-            slots.append_packed(bits, len, valid, 64);
+            slots.append_mask(mask, 64);
         }
     }
 
@@ -699,7 +695,7 @@ impl DictFamily {
         let held = if let Some(nulls) = &nulls {
             Some(nulls.mask())
         } else {
-            record.as_mixed_mask()?
+            record.as_mixed_mask()
         };
         let has_segments = matches!(
             self.boundary,
@@ -1265,33 +1261,45 @@ impl Interner {
     }
 }
 
+impl super::sealed::Sealed for DictFamily {}
+
+/// Opens lifetime-free dictionary key cursor state over `section`.
+fn open_dict_keys(
+    e: Encoding,
+    section: &[u8],
+    dictionary: &mut Dictionary,
+    pages: &mut Pages,
+) -> Result<IndicesState<DictPage>> {
+    let ctx = DictCtl::new(dictionary, pages);
+    indices(e, section, ctx, |body, len| {
+        Ok(DictPage {
+            body: body.clone(),
+            len,
+            values: OnceLock::new(),
+        })
+    })
+    .expect("matched dictionary encoding")
+}
+
 impl DynValueDecoder for DictFamily {
     fn open_values(
-        &self,
+        &mut self,
         encoding: EncodingCode,
-        section: &'static [u8],
+        section: &[u8],
         dictionary: &mut Dictionary,
         pages: &mut Pages,
     ) -> Result<ErasedValues> {
         match known(encoding)? {
             e @ (Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY) => {
-                let ctx = DictCtl::new(dictionary, pages);
-                let ix = indices(e, section, ctx, |body, len| {
-                    Ok(DictPage {
-                        body: body.clone(),
-                        len,
-                        values: OnceLock::new(),
-                    })
-                })
-                .expect("matched dictionary encoding")?;
-                Ok(Box::new(DictPageValues::Keys(ix)))
+                let ix = open_dict_keys(e, section, dictionary, pages)?;
+                Ok(ErasedValues::new(DictPageValues::Keys(ix)))
             }
             _ => {
                 let mut none = Dictionary::new();
                 let inner = self
                     .inner
                     .open_values(encoding, section, &mut none, pages)?;
-                Ok(Box::new(DictPageValues::Inner(inner)))
+                Ok(ErasedValues::new(DictPageValues::Inner(inner)))
             }
         }
     }
@@ -1310,30 +1318,34 @@ impl DynValueDecoder for DictFamily {
         }
     }
 
-    fn dense(&mut self, values: &mut dyn Any, page: &PageCtl<'_>, n: usize) -> Result<usize> {
+    fn dense(&mut self, values: &mut ErasedValues, page: &PageCtl<'_>, n: usize) -> Result<usize> {
         let values = values
             .downcast_mut::<DictPageValues>()
             .expect("page values type matches DictFamily");
         let taken = match values {
             DictPageValues::Keys(ix) => {
                 let dict = Arc::clone(&ix.dict);
+                let section = rest(page.buffer().as_slice(), page.values_start());
                 match self.enter_dict(&dict)? {
                     None => 0,
                     Some(DictKind::Keys) => {
-                        self.keys.decode(ix, n)?;
+                        ix.indices.with_decoder(section, |indices| {
+                            self.keys.decode(indices, dict.len, n)
+                        })?;
                         n
                     }
                     Some(DictKind::Indices) => {
                         let start = self.indices.len();
-                        ix.indices
-                            .decode_checked(n, dict.len as u32, &mut self.indices)?;
+                        ix.indices.with_decoder(section, |indices| {
+                            indices.decode_checked(n, dict.len as u32, &mut self.indices)
+                        })?;
                         dict.check(&self.indices[start..])?;
                         n
                     }
                 }
             }
             DictPageValues::Inner(v) => match self.enter_values()? {
-                true => self.inner.dense(v.as_mut(), page, n)?,
+                true => self.inner.dense(v, page, n)?,
                 false => 0,
             },
         };
@@ -1344,7 +1356,7 @@ impl DynValueDecoder for DictFamily {
 
     fn spaced(
         &mut self,
-        values: &mut dyn Any,
+        values: &mut ErasedValues,
         page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
@@ -1354,37 +1366,34 @@ impl DynValueDecoder for DictFamily {
         let taken = match values {
             DictPageValues::Keys(ix) => {
                 let dict = Arc::clone(&ix.dict);
-                let validity = slots.validity(slots.len)?;
+                let section = rest(page.buffer().as_slice(), page.values_start());
+                let validity = slots.validity(slots.len())?;
                 match self.enter_dict(&dict)? {
                     None => 0,
                     Some(DictKind::Keys) => {
-                        self.keys.decode_spaced(ix, &validity)?;
-                        slots.len
+                        ix.indices.with_decoder(section, |indices| {
+                            self.keys.decode_spaced(indices, dict.len, &validity)
+                        })?;
+                        slots.len()
                     }
                     Some(DictKind::Indices) => {
                         let start = self.indices.len();
                         let bound = dict.len as u32;
-                        ix.indices.decode_checked(
-                            validity.valid_count(),
-                            bound,
-                            &mut self.indices,
-                        )?;
+                        ix.indices.with_decoder(section, |indices| {
+                            indices.decode_checked(validity.valid_count(), bound, &mut self.indices)
+                        })?;
                         dict.check(&self.indices[start..])?;
                         spread_in_place(&mut self.indices, start, &validity)?;
-                        slots.len
+                        slots.len()
                     }
                 }
             }
             DictPageValues::Inner(v) => match self.enter_values()? {
-                true => self.inner.spaced(v.as_mut(), page, slots)?,
+                true => self.inner.spaced(v, page, slots)?,
                 false => 0,
             },
         };
-        let valid = match taken == slots.len {
-            true => slots.valid,
-            false => UnalignedBitChunk::new(slots.bits, 0, taken).count_ones(),
-        };
-        self.slot_bits(slots.bits, taken, valid);
+        self.slot_mask(slots.mask().window(0, taken)?);
         self.len += taken;
         Ok(taken)
     }
@@ -1404,13 +1413,13 @@ impl DynValueDecoder for DictFamily {
         Ok(())
     }
 
-    fn skip(&mut self, values: &mut dyn Any, n: usize) -> Result<()> {
+    fn skip(&mut self, values: &mut ErasedValues, section: &[u8], n: usize) -> Result<()> {
         let values = values
             .downcast_mut::<DictPageValues>()
             .expect("page values type matches DictFamily");
         match values {
-            DictPageValues::Keys(ix) => ix.indices.skip(n),
-            DictPageValues::Inner(v) => self.inner.skip(v.as_mut(), n),
+            DictPageValues::Keys(ix) => ix.indices.with_decoder(section, |indices| indices.skip(n)),
+            DictPageValues::Inner(v) => self.inner.skip(v, section, n),
         }
     }
 
@@ -1426,32 +1435,72 @@ impl DynValueDecoder for DictFamily {
         self.inner.dictionary_column(body, n)
     }
 
-    fn dictionary_indices_mut<'b>(
-        &self,
-        values: &'b mut dyn Any,
-    ) -> Option<&'b mut HybridDecoder<'static>> {
+    fn is_dictionary(&self, values: &ErasedValues) -> bool {
+        let values = values
+            .downcast_ref::<DictPageValues>()
+            .expect("page values type matches DictFamily");
+        matches!(values, DictPageValues::Keys(_))
+    }
+
+    fn replace_dictionary_indices(&self, values: &mut ErasedValues, indices: HybridState) -> bool {
         let values = values
             .downcast_mut::<DictPageValues>()
             .expect("page values type matches DictFamily");
         match values {
-            DictPageValues::Keys(ix) => Some(&mut ix.indices),
-            DictPageValues::Inner(_) => None,
+            DictPageValues::Keys(ix) => {
+                ix.indices = indices;
+                true
+            }
+            DictPageValues::Inner(_) => false,
         }
     }
 
-    fn plain_mut<'b>(&self, values: &'b mut dyn Any) -> Option<(&'b [u8], &'b mut usize)> {
+    fn match_dict_page(
+        &self,
+        values: &mut ErasedValues,
+        section: &[u8],
+        levels: &mut LevelDecoder<'_>,
+        demand: PageExtent<'_>,
+        peek: bool,
+        ctl: &mut DictMatchCtl<'_>,
+    ) -> Result<Option<usize>> {
         let values = values
             .downcast_mut::<DictPageValues>()
             .expect("page values type matches DictFamily");
         match values {
+            DictPageValues::Keys(ix) => ix
+                .indices
+                .with_decoder(section, |indices| {
+                    match_dict_extent(levels, indices, demand, peek, ctl)
+                })
+                .map(Some),
+            DictPageValues::Inner(_) => Ok(None),
+        }
+    }
+
+    fn plain_pos(&self, values: &ErasedValues) -> Option<usize> {
+        let values = values
+            .downcast_ref::<DictPageValues>()
+            .expect("page values type matches DictFamily");
+        match values {
             DictPageValues::Keys(_) => None,
-            DictPageValues::Inner(v) => self.inner.plain_mut(v.as_mut()),
+            DictPageValues::Inner(v) => self.inner.plain_pos(v),
+        }
+    }
+
+    fn set_plain_pos(&self, values: &mut ErasedValues, new_pos: usize) -> bool {
+        let values = values
+            .downcast_mut::<DictPageValues>()
+            .expect("page values type matches DictFamily");
+        match values {
+            DictPageValues::Keys(_) => false,
+            DictPageValues::Inner(v) => self.inner.set_plain_pos(v, new_pos),
         }
     }
 
     fn select_page(
         &mut self,
-        values: &mut dyn Any,
+        values: &mut ErasedValues,
         ctl: &mut SelectCtl<'_, '_>,
     ) -> Result<MaskedStep> {
         debug_assert!(
@@ -1465,66 +1514,72 @@ impl DynValueDecoder for DictFamily {
         let outcome = match values {
             DictPageValues::Keys(ix) => {
                 let dict = Arc::clone(&ix.dict);
+                let page = ctl.page;
+                let section = rest(page.buffer().as_slice(), page.values_start());
                 match self.enter_dict(&dict)? {
                     None => MaskedStep::Done(0),
                     Some(DictKind::Keys) => {
                         self.keys.reserve(ctl.sel.selected())?;
                         let dict_len = dict.len;
-                        let mut state = (&mut self.keys, &mut ix.indices);
-                        select_page_via_decode_masked_with(
-                            &mut state,
-                            ctl,
-                            |(_, indices), n| indices.skip(n),
-                            |(keys, _), n| keys.nulls(n),
-                            |(keys, indices), mask, dctl| {
-                                let start = keys.len();
-                                let taken = select_dict_values::<false>(
-                                    &mask.vals,
-                                    indices,
-                                    dict_len,
-                                    dctl.scratch_keys,
-                                    |k| {
-                                        keys.push_index(k)?;
-                                        Ok(DictEmit::Continue)
-                                    },
-                                )?;
-                                finish_masked_slots(mask, dctl, taken, |slots, _| {
-                                    keys.spread(start, slots)
-                                })
-                            },
-                        )?
+                        ix.indices.with_decoder(section, |indices| {
+                            let mut state = (&mut self.keys, indices);
+                            select_page_via_decode_masked_with(
+                                &mut state,
+                                ctl,
+                                |(_, indices), n| indices.skip(n),
+                                |(keys, _), n| keys.nulls(n),
+                                |(keys, indices), mask, dctl| {
+                                    let start = keys.len();
+                                    let taken = select_dict_values::<false>(
+                                        &mask.vals,
+                                        indices,
+                                        dict_len,
+                                        dctl.scratch_keys,
+                                        |k| {
+                                            keys.push_index(k)?;
+                                            Ok(DictEmit::Continue)
+                                        },
+                                    )?;
+                                    finish_masked_slots(mask, dctl, taken, |slots, _| {
+                                        keys.spread(start, slots)
+                                    })
+                                },
+                            )
+                        })?
                     }
                     Some(DictKind::Indices) => {
                         super::reserve(&mut self.indices, ctl.sel.selected())?;
-                        let mut state = (&mut self.indices, &mut ix.indices);
-                        select_page_via_decode_masked_with(
-                            &mut state,
-                            ctl,
-                            |(_, indices), n| indices.skip(n),
-                            |(out, _), n| {
-                                super::reserve(out, n)?;
-                                out.resize(out.len() + n, 0);
-                                Ok(())
-                            },
-                            |(out, indices), mask, dctl| {
-                                let start = out.len();
-                                let taken = select_dict_values::<false>(
-                                    &mask.vals,
-                                    indices,
-                                    dict.len,
-                                    dctl.scratch_keys,
-                                    |k| {
-                                        dict.check(&[k])?;
-                                        out.push(k);
-                                        Ok(DictEmit::Continue)
-                                    },
-                                )?;
-                                finish_masked_slots(mask, dctl, taken, |slots, _| {
-                                    spread_in_place(out, start, &slots.validity(slots.len)?)?;
-                                    Ok(slots.len)
-                                })
-                            },
-                        )?
+                        ix.indices.with_decoder(section, |indices| {
+                            let mut state = (&mut self.indices, indices);
+                            select_page_via_decode_masked_with(
+                                &mut state,
+                                ctl,
+                                |(_, indices), n| indices.skip(n),
+                                |(out, _), n| {
+                                    super::reserve(out, n)?;
+                                    out.resize(out.len() + n, 0);
+                                    Ok(())
+                                },
+                                |(out, indices), mask, dctl| {
+                                    let start = out.len();
+                                    let taken = select_dict_values::<false>(
+                                        &mask.vals,
+                                        indices,
+                                        dict.len,
+                                        dctl.scratch_keys,
+                                        |k| {
+                                            dict.check(&[k])?;
+                                            out.push(k);
+                                            Ok(DictEmit::Continue)
+                                        },
+                                    )?;
+                                    finish_masked_slots(mask, dctl, taken, |slots, _| {
+                                        spread_in_place(out, start, &slots.validity(slots.len())?)?;
+                                        Ok(slots.len())
+                                    })
+                                },
+                            )
+                        })?
                     }
                 }
             }
@@ -1532,7 +1587,7 @@ impl DynValueDecoder for DictFamily {
                 if !self.enter_values()? {
                     MaskedStep::Done(0)
                 } else {
-                    self.inner.select_page(v.as_mut(), ctl)?
+                    self.inner.select_page(v, ctl)?
                 }
             }
         };

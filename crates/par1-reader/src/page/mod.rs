@@ -39,10 +39,7 @@ use codec::{decompress_bounded_page, reserve_page};
 pub(crate) use decompressing::DecompressingPage;
 #[cfg(test)]
 pub(crate) use pool::PAGE_ALIGN;
-pub(crate) use pool::PagePool;
-#[cfg(test)]
-use pool::StableSlice;
-pub(crate) use pool::{PageBuffer, PinnedPage, PinnedSlice, pooled_bytes};
+pub(crate) use pool::{PageBuffer, PagePool, pooled_bytes};
 
 /// Row-group-scoped cache of verified, fully decompressed [`PageBuffer`]s
 /// shared only by physical leaves that appear in both a `FilterOnly` column
@@ -906,12 +903,9 @@ impl Pages {
     /// A body still shared, a slice of the input, or one already pooled
     /// (which returns itself on its last drop) is just dropped.
     pub(crate) fn recycle(&self, buffer: PageBuffer) {
-        if buffer.pooled || buffer.capacity == 0 || !buffer.bytes.is_unique() {
-            return;
-        }
-        if let Some(pool) = &self.pool {
-            // Unique and backed by a `Vec`: taken back without a copy
-            let vec: Vec<u8> = buffer.bytes.into();
+        if let Some(pool) = &self.pool
+            && let Some(vec) = buffer.into_reusable_vec()
+        {
             pool.release(vec);
         }
     }
@@ -926,6 +920,7 @@ impl Pages {
         self.body_inner(body, true)
     }
 
+    #[inline]
     fn body_inner(&mut self, body: &Body, pooled: bool) -> Result<PageBuffer> {
         if !self.decompresses(body) {
             self.verify_crc(body)?;

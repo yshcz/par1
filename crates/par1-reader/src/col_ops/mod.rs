@@ -3,8 +3,10 @@
 //! and [`par1_ir::IrData`].
 
 pub(crate) mod coalesce;
+mod common;
 pub(crate) mod compact;
 pub(crate) mod gather;
+mod raw;
 pub(crate) mod retention;
 pub(crate) mod views;
 

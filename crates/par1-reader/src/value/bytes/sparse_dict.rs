@@ -10,14 +10,11 @@
 //! immediately to [`PagePool`](crate::page::PagePool).
 
 use par1_format::errors::{ParquetError, Result};
-use par1_kernel::spread::spread_in_place;
-use par1_kernel::utf8::validate_run;
+use par1_ir::BitSlice;
 
-use super::Utf8Policy;
 use super::plain_source::{
     PlainFrameCursor, PlainSource, SliceSource, StreamSource, try_read_frame,
 };
-use super::utf8_run::{invalid_utf8, replaced_len, write_replaced};
 use crate::page::{DictionaryHeader, Pages};
 use crate::value::{Slots, SparseDictCursor, reserve};
 
@@ -109,7 +106,7 @@ fn skip_plain_entries<S: PlainSource>(
             let Some(frame) = try_read_frame(avail, p) else {
                 break;
             };
-            p = frame.end;
+            p = frame.end();
             rem -= 1;
         }
 
@@ -119,7 +116,7 @@ fn skip_plain_entries<S: PlainSource>(
 
         let entry = start_entry + (start_rem - rem);
         let frame = cursor.refill_at(p, |a, _, _| truncated_dict(entry, dict_len, a.len()))?;
-        p = frame.end;
+        p = frame.end();
         rem -= 1;
     }
 
@@ -129,7 +126,8 @@ fn skip_plain_entries<S: PlainSource>(
 }
 
 /// Output sink required by sparse dictionary byte-view resolution, implemented
-/// by `Views` so `sparse_dict` stays strictly below `views`.
+/// by `Views` so `sparse_dict` stays strictly below `views` without exposing
+/// mutable access to `Views::views`.
 pub(super) trait SparseViewTarget {
     fn push_null_views(&mut self, n: usize) -> Result<()>;
     fn views_len(&self) -> usize;
@@ -138,38 +136,15 @@ pub(super) trait SparseViewTarget {
         total_slots: usize,
         init_count: usize,
     ) -> Result<()>;
-    fn pack_direct_view(&mut self, slice: &[u8], est: usize) -> Result<u128>;
-    fn views_tail_mut(&mut self, start: usize) -> &mut [u128];
-    fn views_vec_mut(&mut self) -> &mut Vec<u128>;
-}
-
-#[inline]
-fn pack_sparse_entry<V: SparseViewTarget + ?Sized>(
-    views: &mut V,
-    val: &[u8],
-    est_bytes: usize,
-    utf8_mode: Utf8Policy,
-    replaced_scratch: &mut Vec<u8>,
-) -> Result<u128> {
-    match utf8_mode {
-        Utf8Policy::Binary => views.pack_direct_view(val, est_bytes),
-        Utf8Policy::Strict => {
-            if !validate_run(val) {
-                return Err(invalid_utf8());
-            }
-            views.pack_direct_view(val, est_bytes)
-        }
-        Utf8Policy::Replace => {
-            if validate_run(val) {
-                views.pack_direct_view(val, est_bytes)
-            } else {
-                replaced_scratch.clear();
-                let rep_len = replaced_len(val);
-                write_replaced(val, rep_len, replaced_scratch)?;
-                views.pack_direct_view(replaced_scratch, est_bytes)
-            }
-        }
-    }
+    fn scatter_sparse_view(
+        &mut self,
+        slice: &[u8],
+        est: usize,
+        start_view: usize,
+        targets: &[(u32, u32)],
+        replaced_scratch: &mut Vec<u8>,
+    ) -> Result<()>;
+    fn spread_views(&mut self, start_view: usize, slots: &Slots<'_>) -> Result<()>;
 }
 
 #[derive(Clone, Copy)]
@@ -178,7 +153,6 @@ struct SparseResolveSpec<'a> {
     order: &'a [(u32, u32)],
     start_view: usize,
     est_bytes: usize,
-    utf8_mode: Utf8Policy,
 }
 
 fn resolve_from_source<S: PlainSource, V: SparseViewTarget + ?Sized>(
@@ -220,20 +194,19 @@ fn resolve_from_source<S: PlainSource, V: SparseViewTarget + ?Sized>(
                 frame
             }
         };
-        let val = &avail[frame.start..frame.end];
-        let view = pack_sparse_entry(
-            views,
-            val,
-            spec.est_bytes,
-            spec.utf8_mode,
-            &mut replaced_scratch,
-        )?;
-        let dst = views.views_tail_mut(spec.start_view);
+        let val = &avail[frame.start()..frame.end()];
+        let run_start = oi;
         while oi < spec.order.len() && spec.order[oi].0 == key_u32 {
-            dst[spec.order[oi].1 as usize] = view;
             oi += 1;
         }
-        pos = frame.end;
+        views.scatter_sparse_view(
+            val,
+            spec.est_bytes,
+            spec.start_view,
+            &spec.order[run_start..oi],
+            &mut replaced_scratch,
+        )?;
+        pos = frame.end();
         cur_entry += 1;
     }
     Ok(())
@@ -256,18 +229,13 @@ fn key_out_of_range(key: u32, dict_len: usize) -> ParquetError {
 /// Resolves `keys` (valid dictionary indices for `slots` output slots) from
 /// `dict_header` into `views` via `DirectPack`, leaving `Dictionary::decoded`
 /// untouched.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "sparse resolution context with optional resumable cursor output"
-)]
 pub(super) fn resolve_sparse_dict_views<V: SparseViewTarget + ?Sized>(
     views: &mut V,
     pages: &mut Pages,
     dict_header: &DictionaryHeader,
     keys: &[u32],
     slots: usize,
-    slots_validity: Option<&[u8]>,
-    utf8_mode: Utf8Policy,
+    slots_validity: Option<BitSlice<'_>>,
     cursor_out: Option<&mut Option<SparseDictCursor>>,
 ) -> Result<()> {
     if keys.is_empty() {
@@ -311,7 +279,6 @@ pub(super) fn resolve_sparse_dict_views<V: SparseViewTarget + ?Sized>(
         order: &order,
         start_view,
         est_bytes,
-        utf8_mode,
     };
 
     // Stream-decompress only the prefix through `max_key` when `max_key` falls
@@ -338,17 +305,11 @@ pub(super) fn resolve_sparse_dict_views<V: SparseViewTarget + ?Sized>(
     }
     src.finalize(cursor_out)?;
 
-    if let Some(bits) = slots_validity {
-        let slots_spec = Slots {
-            bits,
-            len: slots,
-            valid: keys.len(),
-        };
-        spread_in_place(
-            views.views_vec_mut(),
-            start_view,
-            &slots_spec.validity(slots)?,
-        )?;
+    if let Some(mask) = slots_validity {
+        let slots_spec = Slots::new(mask);
+        assert_eq!(slots_spec.len(), slots);
+        assert_eq!(slots_spec.valid(), keys.len());
+        views.spread_views(start_view, &slots_spec)?;
     }
     Ok(())
 }
@@ -367,6 +328,7 @@ mod tests {
     use par1_ir::buffer::IrBuf;
     use par1_ir::schema::IrType;
 
+    use super::super::Utf8Policy;
     use super::super::views::Views;
     use super::*;
     use crate::leaf::FlatLeaf;
@@ -508,7 +470,7 @@ mod tests {
                 &hdr,
                 &keys_valid,
                 7,
-                Some(val_bits.as_slice()),
+                Some(val_bits.as_mask()),
                 None,
             )
             .unwrap();

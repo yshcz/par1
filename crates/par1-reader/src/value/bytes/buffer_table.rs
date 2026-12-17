@@ -2,18 +2,11 @@
 //! byte arena ([`PooledArena`]) shared by byte-view decoders and batch
 //! compaction.
 
-use std::sync::Arc;
-
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::RawBuf;
-use par1_ir::buffer::{ColumnPool, DEFAULT_POOL_SLOT_CAP_BYTES, IrBuf};
+use par1_ir::buffer::IrBuf;
 
-use super::KEPT_ROOM;
-use crate::page::{PagePool, pooled_bytes};
-use crate::value::extent::{
-    MAX_VIEW_OFFSET, ViewRetentionPolicy, checked_view_buf_index, checked_view_offset,
-};
-use crate::value::reserve;
+use crate::value::extent::{checked_view_buf_index, checked_view_offset};
 
 #[cold]
 pub(super) fn too_many_view_buffers() -> ParquetError {
@@ -305,6 +298,12 @@ impl ViewBufferTable {
         Ok(shift)
     }
 
+    /// Returns the open built slot index if already registered.
+    #[inline]
+    pub(super) fn built_index(&self) -> Option<u32> {
+        self.built_index
+    }
+
     /// Returns the open built slot index if registered, otherwise the index
     /// that the next slot push will occupy.
     #[inline]
@@ -436,185 +435,5 @@ impl ViewBufferTable {
     #[cfg(test)]
     pub(super) fn slot_bytes(&self, index: usize) -> Option<&[u8]> {
         self.slots.get(index).map(BufferSlot::sealed_bytes)
-    }
-}
-
-/// Pooled direct-pack byte arena for copying surviving `> 12B` byte-view
-/// payloads with rollover at [`MAX_VIEW_OFFSET`].
-#[derive(Default)]
-pub(super) struct PooledArena {
-    buf: Vec<u8>,
-    pool_max_slot_bytes: Option<usize>,
-}
-
-impl PooledArena {
-    #[inline]
-    pub(super) fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    #[inline]
-    pub(super) fn capacity(&self) -> usize {
-        self.buf.capacity()
-    }
-
-    #[inline]
-    pub(super) fn as_slice(&self) -> &[u8] {
-        &self.buf
-    }
-
-    #[inline]
-    pub(super) fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.buf.as_mut_ptr()
-    }
-
-    /// # Safety
-    ///
-    /// Matches [`Vec::set_len`]: `new_len <= self.capacity()` and elements in
-    /// `self.len()..new_len` must be initialized.
-    #[inline]
-    pub(super) unsafe fn set_len(&mut self, new_len: usize) {
-        // SAFETY: forwarded from caller precondition.
-        unsafe { self.buf.set_len(new_len) };
-    }
-
-    #[inline]
-    pub(super) fn push(&mut self, byte: u8) {
-        self.buf.push(byte);
-    }
-
-    #[inline]
-    pub(super) fn extend_from_slice(&mut self, slice: &[u8]) {
-        self.buf.extend_from_slice(slice);
-    }
-
-    #[inline]
-    pub(super) fn would_overflow(&self, table: &ViewBufferTable, need: usize) -> bool {
-        table.packed_index().is_some() && self.buf.len().saturating_add(need) > MAX_VIEW_OFFSET
-    }
-
-    /// Ensures the active arena has a kept slot in `table` and spare capacity
-    /// for `need` additional bytes without exceeding [`MAX_VIEW_OFFSET`],
-    /// rolling over to a new slot when required.
-    pub(super) fn ensure_room(
-        &mut self,
-        table: &mut ViewBufferTable,
-        pool: Option<&Arc<PagePool>>,
-        need: usize,
-        est: usize,
-    ) -> Result<u32> {
-        if need > MAX_VIEW_OFFSET {
-            return Err(packed_overflow(need));
-        }
-        if self.would_overflow(table, need) {
-            self.seal(table, pool);
-        }
-        if let Some(idx) = table.packed_index() {
-            reserve(&mut self.buf, need)?;
-            return Ok(idx);
-        }
-        let target = need.max(est).min(MAX_VIEW_OFFSET);
-        let max_cap = ViewRetentionPolicy::BATCH_COMPACT.max_arena_cap(target);
-        if self.buf.capacity() == 0
-            && target >= 4096
-            && let Some(pool) = pool
-            && let Some(mut vec) = pool.acquire_within(target, max_cap)
-        {
-            vec.clear();
-            self.buf = vec;
-        } else {
-            let room = if target >= 4096 && pool.is_some() {
-                target.saturating_add(target / 8).min(MAX_VIEW_OFFSET)
-            } else {
-                target
-            };
-            reserve(&mut self.buf, room)?;
-        }
-        table.open_packed()
-    }
-
-    /// Appends `slice` into the active arena (rolling over if needed) and
-    /// returns `(buf_index, offset)`.
-    #[inline]
-    pub(super) fn append(
-        &mut self,
-        table: &mut ViewBufferTable,
-        pool: Option<&Arc<PagePool>>,
-        slice: &[u8],
-        est: usize,
-    ) -> Result<(u32, u32)> {
-        let len = slice.len();
-        if len > MAX_VIEW_OFFSET {
-            return Err(packed_overflow(len));
-        }
-        let buf_idx = self.ensure_room(table, pool, len, est)?;
-        let start = self.buf.len();
-        let offset =
-            ViewBufferTable::checked_range(start, len).ok_or_else(|| packed_overflow(len))?;
-        self.buf.extend_from_slice(slice);
-        Ok((buf_idx, offset))
-    }
-
-    /// Seals the active arena into its open slot in `table`, shrinking
-    /// allocations that retain more than `len + KEPT_ROOM` spare bytes and
-    /// returning oversized buffers to `pool`.
-    pub(super) fn seal(&mut self, table: &mut ViewBufferTable, pool: Option<&Arc<PagePool>>) {
-        if table.packed_index().is_none() {
-            return;
-        }
-        let mut packed = std::mem::take(&mut self.buf);
-        let storage = if self
-            .pool_max_slot_bytes
-            .is_some_and(|max| packed.capacity() <= max)
-        {
-            IrBuf::from_vec(packed)
-        } else {
-            let len = packed.len();
-            let cap = packed.capacity();
-            if cap.saturating_sub(len) > len.saturating_add(KEPT_ROOM) {
-                let max_cap = len.saturating_add(KEPT_ROOM);
-                let mut exact = pool
-                    .and_then(|pool| pool.acquire_within(len, max_cap))
-                    .unwrap_or_else(|| Vec::with_capacity(len));
-                exact.clear();
-                exact.extend_from_slice(&packed);
-                if let Some(pool) = pool
-                    && cap >= 4096
-                {
-                    pool.release(packed);
-                }
-                packed = exact;
-            }
-            if let Some(pool) = pool
-                && packed.capacity() >= 4096
-            {
-                pooled_bytes(packed, pool).into()
-            } else {
-                IrBuf::from_vec(packed)
-            }
-        };
-        table.seal_packed(|| storage);
-    }
-
-    pub(super) fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
-        self.pool_max_slot_bytes = Some(DEFAULT_POOL_SLOT_CAP_BYTES);
-        if self.buf.is_empty() && self.buf.capacity() == 0 {
-            let packed = pool.take_view_slab();
-            if packed.capacity() > 0 {
-                self.buf = packed;
-            }
-        }
-    }
-
-    pub(super) fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
-        self.pool_max_slot_bytes = None;
-        if self.buf.is_empty() {
-            let _ = pool.put_view_slab(std::mem::take(&mut self.buf));
-        }
-    }
-
-    #[inline]
-    pub(super) fn clear_pool_mode(&mut self) {
-        self.pool_max_slot_bytes = None;
     }
 }

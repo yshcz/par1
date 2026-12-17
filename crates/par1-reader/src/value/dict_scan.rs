@@ -14,6 +14,7 @@ use par1_kernel::rle::{HybridDecoder, Run};
 
 use crate::selection::{MaskSlice, for_each_nullable_chunk, for_each_nullable_filter_chunk};
 use crate::value::dict_filter::{DICT_KEY_CHUNK, DictMaskCache, dict_stream_eof};
+use crate::value::extent::{ExtentMask, PageExtent};
 
 /// Chunk size (4096 rows = 64 output words) for fused dense bit-packed
 /// dictionary predicate evaluation.
@@ -510,7 +511,7 @@ fn match_dict_keys_impl<M: RowMask>(
     clippy::too_many_arguments,
     reason = "internal helper reusing caller scratch buffers to avoid allocations"
 )]
-pub(super) fn match_dict_keys(
+fn match_dict_keys(
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
     indices: &mut HybridDecoder<'_>,
@@ -539,7 +540,7 @@ pub(super) fn match_dict_keys(
     clippy::too_many_arguments,
     reason = "internal helper reusing caller scratch buffers to avoid allocations"
 )]
-pub(super) fn match_dict_keys_selected(
+pub(crate) fn match_dict_keys_selected(
     nullable: bool,
     levels: &mut LevelDecoder<'_>,
     indices: &mut HybridDecoder<'_>,
@@ -559,4 +560,85 @@ pub(super) fn match_dict_keys_selected(
         scratch_dense,
         out,
     )
+}
+
+/// Reusable scratch and filter context for evaluating one [`PageExtent`]
+/// against a dictionary-encoded page's levels and index stream.
+pub(crate) struct DictMatchCtl<'a> {
+    pub(crate) nullable: bool,
+    pub(crate) cache: &'a DictMaskCache,
+    pub(crate) scratch_validity: &'a mut BitBuilder,
+    pub(crate) scratch_dense: &'a mut BitBuilder,
+    pub(crate) out: &'a mut BitBuilder,
+}
+
+/// Evaluates `demand` against `level_dec` and `indices`, appending
+/// `demand.len` match bits to `ctl.out` and returning the count of non-null
+/// indices consumed. When `peek` is `true`, non-hole demands clone `level_dec`
+/// and `indices` locally so the caller's cursors remain untouched (returning
+/// `0`).
+#[inline]
+pub(crate) fn match_dict_extent(
+    level_dec: &mut LevelDecoder<'_>,
+    indices: &mut HybridDecoder<'_>,
+    demand: PageExtent<'_>,
+    peek: bool,
+    ctl: &mut DictMatchCtl<'_>,
+) -> Result<usize> {
+    if matches!(demand.mask, ExtentMask::Hole) {
+        let skipped = if !peek && !demand.is_page_tail {
+            let dense = if demand.len == 0 || !ctl.nullable {
+                demand.len
+            } else {
+                level_dec.count_max(demand.len)?
+            };
+            if dense > 0 {
+                indices.skip(dense)?;
+            }
+            dense
+        } else {
+            0
+        };
+        ctl.out.append_n(demand.len, false);
+        return Ok(skipped);
+    }
+
+    let mut cloned;
+    let (level_dec, indices) = if peek {
+        cloned = (level_dec.clone(), indices.clone());
+        (&mut cloned.0, &mut cloned.1)
+    } else {
+        (level_dec, indices)
+    };
+    let consumed = match demand.mask {
+        ExtentMask::Full => match_dict_keys(
+            ctl.nullable,
+            level_dec,
+            indices,
+            demand.len,
+            ctl.cache,
+            ctl.scratch_validity,
+            ctl.scratch_dense,
+            ctl.out,
+        )?,
+        ExtentMask::Masked { active, dead_tail } => {
+            let valid = match_dict_keys_selected(
+                ctl.nullable,
+                level_dec,
+                indices,
+                active,
+                ctl.cache,
+                ctl.scratch_validity,
+                ctl.scratch_dense,
+                ctl.out,
+            )?;
+            if dead_tail > 0 {
+                debug_assert!(demand.is_page_tail);
+                ctl.out.append_n(dead_tail, false);
+            }
+            valid
+        }
+        ExtentMask::Hole | ExtentMask::Runs { .. } => unreachable!(),
+    };
+    Ok(if peek { 0 } else { consumed })
 }
