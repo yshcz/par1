@@ -22,11 +22,22 @@ mod sealed {
     impl Sealed for i64 {}
 }
 
+/// Borrowed slice of concrete signed offsets produced by
+/// [`Offset::as_offset_slice`], letting generic callers over [`Offset`] branch
+/// directly on 32-bit vs 64-bit offset storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffsetSlice<'a> {
+    /// 32-bit signed offsets.
+    I32(&'a [i32]),
+    /// 64-bit signed offsets.
+    I64(&'a [i64]),
+}
+
 /// An `i32` or an `i64` offset.
 ///
 /// The crate builds only non-negative offsets. [`Self::usize_as`] casts
 /// without a check; use [`Self::try_from_usize`] for untrusted lengths.
-pub trait Offset: sealed::Sealed + Copy + Ord + Default + Send + Sync + 'static {
+pub trait Offset: sealed::Sealed + Scalar + Copy + Ord + Default + Send + Sync + 'static {
     /// Whether the offset is 64 bits wide.
     const IS_LARGE: bool;
     /// The width of the offset in bytes.
@@ -77,6 +88,11 @@ pub trait Offset: sealed::Sealed + Copy + Ord + Default + Send + Sync + 'static 
     /// The offset of the first [`Self::BYTES`] of `bytes`, or an error when
     /// `bytes` is shorter.
     fn from_le_bytes(bytes: &[u8]) -> Result<Self, IrError>;
+
+    /// Dispatches a generic offset slice to its concrete `i32` or `i64`
+    /// [`OffsetSlice`] variant.
+    #[must_use]
+    fn as_offset_slice(offsets: &[Self]) -> OffsetSlice<'_>;
 }
 
 impl Offset for i32 {
@@ -126,6 +142,11 @@ impl Offset for i32 {
         buf.copy_from_slice(bytes);
         Ok(Self::from_le_bytes(buf))
     }
+
+    #[inline(always)]
+    fn as_offset_slice(offsets: &[Self]) -> OffsetSlice<'_> {
+        OffsetSlice::I32(offsets)
+    }
 }
 
 impl Offset for i64 {
@@ -171,6 +192,11 @@ impl Offset for i64 {
         let mut buf = [0u8; 8];
         buf.copy_from_slice(bytes);
         Ok(Self::from_le_bytes(buf))
+    }
+
+    #[inline(always)]
+    fn as_offset_slice(offsets: &[Self]) -> OffsetSlice<'_> {
+        OffsetSlice::I64(offsets)
     }
 }
 
@@ -712,5 +738,21 @@ mod tests {
         // Window offset ignores out-of-order prefix/suffix outside active slice.
         let windowed = IrBuf::from_vec(vec![-9i32, 2, 2, 5, 1]);
         assert!(Offsets::try_new(windowed, 1, 2).is_ok());
+    }
+
+    #[test]
+    fn offset_as_offset_slice_dispatches_by_width() {
+        fn inspect<O: Offset>(slice: &[O]) -> (bool, usize) {
+            match O::as_offset_slice(slice) {
+                OffsetSlice::I32(s) => (false, s.len()),
+                OffsetSlice::I64(s) => (true, s.len()),
+            }
+        }
+        let a = [0i32, 3, 7];
+        let b = [0i64, 5, 11, 20];
+        assert_eq!(inspect(&a), (false, 3));
+        assert_eq!(inspect(&b), (true, 4));
+        assert_eq!(i32::as_offset_slice(&a), OffsetSlice::I32(&a));
+        assert_eq!(i64::as_offset_slice(&b), OffsetSlice::I64(&b));
     }
 }

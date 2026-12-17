@@ -13,6 +13,7 @@ on:
     branches: [main]
     paths:
       - crates/par1-kernel/**
+      - crates/par1-ir/**
       - crates/par1-format/**
       - Cargo.toml
       - Cargo.lock
@@ -22,6 +23,7 @@ on:
   pull_request:
     paths:
       - crates/par1-kernel/**
+      - crates/par1-ir/**
       - crates/par1-format/**
       - Cargo.toml
       - Cargo.lock
