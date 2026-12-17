@@ -115,6 +115,82 @@ fn walk_matches_lengths_nulls_and_blocks() {
 }
 
 #[test]
+fn walk_non_null_zero_copy_batched_masks_and_l1_flush() {
+    let long_ascii = "a".repeat(200);
+    let long_utf8 = "Привет世界".repeat(16); // 288 bytes (>128)
+    let short_utf8 = "Москва"; // 12 bytes (inline max)
+    let mut values: Vec<Option<&[u8]>> = Vec::new();
+    // Over 70 values with len >= 128 (> EMPTY_MASK_CAP = 64) and > 16 KiB total
+    // (> EMPTY_UTF8_FLUSH_BYTES = 12 KiB), plus long empty runs crossing word edges.
+    for i in 0..220usize {
+        values.push(match i % 3 {
+            0 if i % 9 == 0 => Some(b""),
+            0 => Some(long_ascii.as_bytes()),
+            1 => Some(long_utf8.as_bytes()),
+            _ => Some(short_utf8.as_bytes()),
+        });
+    }
+    values.extend(std::iter::repeat_n(Some(b"".as_slice()), 135));
+    values.push(Some(b"tail-value-over-12-bytes"));
+    let (data, _) = page(&values);
+
+    for want_empty in [false, true] {
+        let mut out = BitBuilder::new(0);
+        let mut source = SliceSource::new(&data);
+        let mut batch = Batch::default();
+        let mut dst = Vec::with_capacity(values.len());
+        let mut sink = ChunkViewSink::ZeroCopy {
+            dst: &mut dst,
+            base: 16,
+            index: 3,
+            long: false,
+        };
+        let end = walk_plain_empty(
+            &mut source,
+            0,
+            values.len(),
+            None,
+            want_empty,
+            false,
+            true,
+            &mut sink,
+            &mut batch,
+            &mut out,
+        )
+        .unwrap();
+        let ChunkViewSink::ZeroCopy { long, .. } = sink else {
+            unreachable!()
+        };
+        assert_eq!(end, data.len());
+        let got_bits = bits(&out.finish_bit_buf());
+        let mut expected_bits = Vec::with_capacity(values.len());
+        let mut expected_views = Vec::new();
+        let mut pos = 0usize;
+        for v in values.iter().map(|v| v.unwrap()) {
+            let start = pos + 4;
+            let ok = v.is_empty() == want_empty;
+            expected_bits.push(ok);
+            if ok {
+                expected_views.push(plain_view(&data, start, v.len(), 3, (16 + start) as u32));
+            }
+            pos = start + v.len();
+        }
+        assert_eq!(got_bits, expected_bits);
+        assert_eq!(dst, expected_views);
+        assert_eq!(batch.len(), expected_views.len());
+        assert_eq!(long, !want_empty);
+    }
+
+    // Invalid UTF-8 after crossing the 64-mask flush must still fail.
+    let mut bad = data.clone();
+    let len = bad.len();
+    bad[len - 1] = 0xff;
+    assert!(empty_bits(&bad, values.len(), None, false, false, true).is_err());
+    // Binary (utf8 = false) accepts the same invalid byte.
+    assert!(empty_bits(&bad, values.len(), None, false, false, false).is_ok());
+}
+
+#[test]
 fn walk_checks_utf8_and_framing() {
     // An invalid byte in a value, and a character split across two
     // values whose length prefixes hold a high byte, are both errors.

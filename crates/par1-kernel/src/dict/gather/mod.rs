@@ -40,7 +40,7 @@ use par1_ir::{BitSlice, Pod};
 
 use crate::bitpack::{BitPackedSlice, Lane, read_u64_le, with_bit_width};
 use crate::buffers::{as_uninit, is_erased_aligned, is_erased_width, reserve};
-use crate::rle::{HybridDecoder, Run};
+use crate::rle::{HybridDecoder, NarrowRun, Run};
 use crate::spread::{checked_dense, exact_mask, scatter, scatter_with_default};
 
 mod bytes;
@@ -129,9 +129,65 @@ unsafe fn get_unit<U: Copy>(dict: *const U, dict_len: usize, i: u32) -> Result<U
 
 #[inline(always)]
 unsafe fn fill_unit<U: Copy>(dst: *mut U, count: usize, value: U) {
-    for i in 0..count {
-        // SAFETY: caller guarantees `dst` is writable for `count` unaligned `U` values.
-        unsafe { dst.add(i).write_unaligned(value) };
+    // SAFETY: caller guarantees `dst` is writable for `count` unaligned `U` values.
+    unsafe {
+        if size_of::<U>() == 8 {
+            if count >= 4 {
+                let quad = [value; 4];
+                let mut i = 0;
+                while i + 4 < count {
+                    dst.add(i).cast::<[U; 4]>().write_unaligned(quad);
+                    i += 4;
+                }
+                dst.add(count - 4).cast::<[U; 4]>().write_unaligned(quad);
+            } else if count >= 2 {
+                dst.write_unaligned(value);
+                dst.add(1).write_unaligned(value);
+                dst.add(count - 1).write_unaligned(value);
+            } else if count == 1 {
+                dst.write_unaligned(value);
+            }
+            return;
+        }
+        if size_of::<U>() == 4 {
+            if count >= 8 {
+                let oct = [value; 8];
+                let mut i = 0;
+                while i + 8 < count {
+                    dst.add(i).cast::<[U; 8]>().write_unaligned(oct);
+                    i += 8;
+                }
+                dst.add(count - 8).cast::<[U; 8]>().write_unaligned(oct);
+            } else if count >= 4 {
+                let quad = [value; 4];
+                dst.cast::<[U; 4]>().write_unaligned(quad);
+                dst.add(count - 4).cast::<[U; 4]>().write_unaligned(quad);
+            } else if count >= 2 {
+                dst.write_unaligned(value);
+                dst.add(1).write_unaligned(value);
+                dst.add(count - 1).write_unaligned(value);
+            } else if count == 1 {
+                dst.write_unaligned(value);
+            }
+            return;
+        }
+        if size_of::<U>() == 16 {
+            if count >= 2 {
+                let pair = [value; 2];
+                let mut i = 0;
+                while i + 2 < count {
+                    dst.add(i).cast::<[U; 2]>().write_unaligned(pair);
+                    i += 2;
+                }
+                dst.add(count - 2).cast::<[U; 2]>().write_unaligned(pair);
+            } else if count == 1 {
+                dst.write_unaligned(value);
+            }
+            return;
+        }
+        for i in 0..count {
+            dst.add(i).write_unaligned(value);
+        }
     }
 }
 
@@ -261,9 +317,50 @@ unsafe fn load_group8_u64_unchecked<const W: usize>(ptr: *const u8, byte: usize)
     }
 }
 
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal specialized narrow tail loop taking raw dictionary pointers"
+)]
+unsafe fn gather_packed_narrow_tail_loop<U: Copy, const CHECKED: bool, const FAST_LOAD: bool>(
+    w: usize,
+    data: &[u8],
+    stream_ptr: *const u8,
+    pos: usize,
+    dict: *const U,
+    dict_len: usize,
+    dst: *mut U,
+    len: usize,
+) -> Result<()> {
+    let mask = (1u64 << w) - 1;
+    let mut bit = pos * w;
+    for i in 0..len {
+        let word = if FAST_LOAD {
+            // SAFETY: caller proved `(bit >> 3) + 8 <= stream.len()` and
+            // `bit + w <= data.len() * 8` for every `i in 0..len`.
+            u64::from_le(unsafe { stream_ptr.add(bit >> 3).cast::<u64>().read_unaligned() })
+        } else {
+            read_u64_le(data, bit >> 3)
+        };
+        let k = ((word >> (bit & 7)) & mask) as u32;
+        if CHECKED {
+            // SAFETY: `dict` is readable for `dict_len` and `i < len`.
+            let v = unsafe { get_unit(dict, dict_len, k)? };
+            unsafe { dst.add(i).write_unaligned(v) };
+        } else {
+            // SAFETY: `!CHECKED` guarantees `(1 << w) <= dict_len` and `i < len`.
+            unsafe {
+                dst.add(i)
+                    .write_unaligned(dict.add(k as usize).read_unaligned());
+            }
+        }
+        bit += w;
+    }
+    Ok(())
+}
+
 /// Runtime-width scalar narrow gather used for unaligned starts, trailing
-/// `< 8` values, odd-width groups without 8 bytes of stream slack, and short
-/// (`< 32`) `u8`/`u16` runs.
+/// `< 8` values, and odd-width groups without 8 bytes of stream slack.
 ///
 /// # Safety
 ///
@@ -276,7 +373,7 @@ unsafe fn load_group8_u64_unchecked<const W: usize>(ptr: *const u8, byte: usize)
 )]
 unsafe fn gather_packed_narrow_tail<U: Copy>(
     w: usize,
-    data: &[u8],
+    slice: BitPackedSlice<'_>,
     pos: usize,
     dict: *const U,
     dict_len: usize,
@@ -285,23 +382,40 @@ unsafe fn gather_packed_narrow_tail<U: Copy>(
     checked: bool,
 ) -> Result<()> {
     debug_assert!((1..=8).contains(&w));
-    let mask = (1u64 << w) - 1;
-    for i in 0..len {
-        let bit = (pos + i) * w;
-        let k = ((read_u64_le(data, bit >> 3) >> (bit & 7)) & mask) as u32;
-        if checked {
-            // SAFETY: `dict` is readable for `dict_len` and `i < len`.
-            let v = unsafe { get_unit(dict, dict_len, k)? };
-            unsafe { dst.add(i).write_unaligned(v) };
-        } else {
-            // SAFETY: `!checked` guarantees `(1 << w) <= dict_len` and `i < len`.
-            unsafe {
-                dst.add(i)
-                    .write_unaligned(dict.add(k as usize).read_unaligned());
-            }
+    if len == 0 {
+        return Ok(());
+    }
+    let data = slice.data();
+    let stream = slice.stream();
+    let stream_ptr = stream.as_ptr();
+    let fast_load = pos
+        .checked_add(len - 1)
+        .and_then(|last| last.checked_mul(w))
+        .is_some_and(|last_bit| {
+            last_bit
+                .checked_add(w)
+                .is_some_and(|end_bit| end_bit.div_ceil(8) <= data.len())
+                && (last_bit >> 3)
+                    .checked_add(8)
+                    .is_some_and(|end_byte| end_byte <= stream.len())
+        });
+    // SAFETY: forwarded from caller; `fast_load` proves bounds for unchecked 8-byte reads.
+    unsafe {
+        match (checked, fast_load) {
+            (false, true) => gather_packed_narrow_tail_loop::<U, false, true>(
+                w, data, stream_ptr, pos, dict, dict_len, dst, len,
+            ),
+            (true, true) => gather_packed_narrow_tail_loop::<U, true, true>(
+                w, data, stream_ptr, pos, dict, dict_len, dst, len,
+            ),
+            (false, false) => gather_packed_narrow_tail_loop::<U, false, false>(
+                w, data, stream_ptr, pos, dict, dict_len, dst, len,
+            ),
+            (true, false) => gather_packed_narrow_tail_loop::<U, true, false>(
+                w, data, stream_ptr, pos, dict, dict_len, dst, len,
+            ),
         }
     }
-    Ok(())
 }
 
 /// Direct single-pass unpack-and-gather for aligned 8-value groups of narrow
@@ -312,9 +426,8 @@ unsafe fn gather_packed_narrow_tail<U: Copy>(
 /// `pos` must be a multiple of 8, `dict` must be readable for `dict_len`
 /// initialized unaligned `U` elements, and `dst` must be writable for `len`
 /// unaligned `U` elements. When `!CHECKED`, `(1 << W) <= dict_len`.
-#[cfg_attr(target_arch = "x86_64", inline(never))]
-#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-unsafe fn gather_packed_narrow_groups<U: Copy, const W: usize, const CHECKED: bool>(
+#[inline(always)]
+unsafe fn gather_packed_narrow_groups_inline<U: Copy, const W: usize, const CHECKED: bool>(
     slice: BitPackedSlice<'_>,
     pos: usize,
     dict: *const U,
@@ -443,79 +556,199 @@ unsafe fn gather_packed_narrow_groups<U: Copy, const W: usize, const CHECKED: bo
     Ok(groups * 8)
 }
 
-unsafe fn decode_to_narrow<U: Copy>(
-    indices: &mut HybridDecoder<'_>,
+#[cfg_attr(target_arch = "x86_64", inline(never))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+unsafe fn gather_packed_narrow_groups<U: Copy, const W: usize, const CHECKED: bool>(
+    slice: BitPackedSlice<'_>,
+    pos: usize,
+    dict: *const U,
+    dict_len: usize,
+    dst: *mut U,
+    len: usize,
+) -> Result<usize> {
+    // SAFETY: forwarded from caller.
+    unsafe {
+        gather_packed_narrow_groups_inline::<U, W, CHECKED>(slice, pos, dict, dict_len, dst, len)
+    }
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal narrow unpack-and-gather helper taking raw slice and dictionary parts"
+)]
+unsafe fn gather_packed_narrow<U: Copy>(
     bit_width: u8,
+    data: BitPackedSlice<'_>,
+    offset: usize,
+    dict: *const U,
+    dict_len: usize,
+    dst: *mut U,
+    k: usize,
+    checked: bool,
+) -> Result<()> {
+    let done = if offset.is_multiple_of(8) && k >= 8 {
+        if checked {
+            with_bit_width!(
+                bit_width,
+                [1 2 3 4 5 6 7 8],
+                // SAFETY: forwarded from caller.
+                W => unsafe {
+                    gather_packed_narrow_groups::<U, W, true>(
+                        data, offset, dict, dict_len, dst, k,
+                    )?
+                },
+                _ => unreachable!()
+            )
+        } else {
+            with_bit_width!(
+                bit_width,
+                [1 2 3 4 5 6 7 8],
+                // SAFETY: `!checked` guarantees `(1 << W) <= dict_len`.
+                W => unsafe {
+                    gather_packed_narrow_groups::<U, W, false>(
+                        data, offset, dict, dict_len, dst, k,
+                    )?
+                },
+                _ => unreachable!()
+            )
+        }
+    } else {
+        0
+    };
+    if done < k {
+        // SAFETY: `done <= k` and `dst.add(done)` has `k - done` writable slots.
+        unsafe {
+            gather_packed_narrow_tail(
+                usize::from(bit_width),
+                data,
+                offset + done,
+                dict,
+                dict_len,
+                dst.add(done),
+                k - done,
+                checked,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+unsafe fn decode_to_narrow_width<U: Copy, const W: usize, const CHECKED: bool>(
+    indices: &mut HybridDecoder<'_>,
     dict: *const U,
     dict_len: usize,
     mut dst: *mut U,
     n: usize,
 ) -> Result<()> {
-    let checked = (1usize << bit_width) > dict_len;
-    let mut left = n;
-    while left > 0 {
-        let Some(run) = indices.next_run(left)? else {
-            return Err(eof(n));
-        };
-        let k = run.len().min(left);
-        match run {
-            Run::Rle { value, .. } => {
-                // SAFETY: `dict` holds `dict_len` entries and `dst` holds `k <= left` slots.
-                let v = unsafe { get_unit(dict, dict_len, value)? };
-                unsafe { fill_unit(dst, k, v) };
+    let complete = indices.for_each_narrow_run::<W>(n, |run| {
+        let k = match run {
+            NarrowRun::Rle { value, len } => {
+                // SAFETY: `dict` holds `dict_len` entries; when `!CHECKED`,
+                // `for_each_narrow_run::<W>` enforces `value < (1 << W) <= dict_len`.
+                let v = if CHECKED {
+                    unsafe { get_unit(dict, dict_len, value)? }
+                } else {
+                    debug_assert!((value as usize) < dict_len);
+                    unsafe { dict.add(value as usize).read_unaligned() }
+                };
+                // SAFETY: total emitted `len` across callbacks is at most `n`.
+                unsafe { fill_unit(dst, len, v) };
+                len
             }
-            Run::BitPacked { data, offset, .. } => {
-                let done = if offset.is_multiple_of(8) && k >= 8 {
-                    if checked {
-                        with_bit_width!(
-                            bit_width,
-                            [1 2 3 4 5 6 7 8],
-                            // SAFETY: forwarded from caller.
-                            W => unsafe {
-                                gather_packed_narrow_groups::<U, W, true>(
-                                    data, offset, dict, dict_len, dst, k,
-                                )?
-                            },
-                            _ => unreachable!()
-                        )
-                    } else {
-                        with_bit_width!(
-                            bit_width,
-                            [1 2 3 4 5 6 7 8],
-                            // SAFETY: `!checked` guarantees `(1 << W) <= dict_len`.
-                            W => unsafe {
-                                gather_packed_narrow_groups::<U, W, false>(
-                                    data, offset, dict, dict_len, dst, k,
-                                )?
-                            },
-                            _ => unreachable!()
-                        )
+            NarrowRun::PackedAligned { data, len } => {
+                let done = if len >= 8 {
+                    // SAFETY: `offset == 0` is a multiple of 8; forwarded from caller.
+                    unsafe {
+                        gather_packed_narrow_groups_inline::<U, W, CHECKED>(
+                            data, 0, dict, dict_len, dst, len,
+                        )?
                     }
                 } else {
                     0
                 };
-                if done < k {
-                    // SAFETY: `done <= k <= left` and `dst.add(done)` has `k - done` slots.
+                if done < len {
+                    // SAFETY: `done <= len` and `dst.add(done)` has `len - done` writable slots.
                     unsafe {
                         gather_packed_narrow_tail(
-                            usize::from(bit_width),
-                            data.data(),
+                            W,
+                            data,
+                            done,
+                            dict,
+                            dict_len,
+                            dst.add(done),
+                            len - done,
+                            CHECKED,
+                        )?;
+                    }
+                }
+                len
+            }
+            NarrowRun::Packed { data, offset, len } => {
+                let done = if offset.is_multiple_of(8) && len >= 8 {
+                    // SAFETY: forwarded from caller.
+                    unsafe {
+                        gather_packed_narrow_groups_inline::<U, W, CHECKED>(
+                            data, offset, dict, dict_len, dst, len,
+                        )?
+                    }
+                } else {
+                    0
+                };
+                if done < len {
+                    // SAFETY: `done <= len` and `dst.add(done)` has `len - done` writable slots.
+                    unsafe {
+                        gather_packed_narrow_tail(
+                            W,
+                            data,
                             offset + done,
                             dict,
                             dict_len,
                             dst.add(done),
-                            k - done,
-                            checked,
+                            len - done,
+                            CHECKED,
                         )?;
                     }
                 }
+                len
             }
-        }
-        // SAFETY: `k <= left`.
+        };
+        // SAFETY: total emitted `len` across callbacks is at most `n`.
         dst = unsafe { dst.add(k) };
-        left -= k;
+        Ok(())
+    })?;
+    if !complete {
+        return Err(eof(n));
     }
     Ok(())
+}
+
+unsafe fn decode_to_narrow<U: Copy>(
+    indices: &mut HybridDecoder<'_>,
+    bit_width: u8,
+    dict: *const U,
+    dict_len: usize,
+    dst: *mut U,
+    n: usize,
+) -> Result<()> {
+    if (1usize << bit_width) > dict_len {
+        with_bit_width!(
+            bit_width,
+            [1 2 3 4 5 6 7 8],
+            // SAFETY: forwarded from caller.
+            W => unsafe { decode_to_narrow_width::<U, W, true>(indices, dict, dict_len, dst, n) },
+            _ => unreachable!()
+        )
+    } else {
+        with_bit_width!(
+            bit_width,
+            [1 2 3 4 5 6 7 8],
+            // SAFETY: `(1 << W) <= dict_len`.
+            W => unsafe { decode_to_narrow_width::<U, W, false>(indices, dict, dict_len, dst, n) },
+            _ => unreachable!()
+        )
+    }
 }
 
 /// Decodes `n` values from `indices` into `dst` using the erased scalar unit `U`.
@@ -537,33 +770,34 @@ unsafe fn decode_to_unit<U: Copy>(
         // SAFETY: forwarded from caller.
         return unsafe { decode_to_narrow(indices, bit_width, dict, dict_len, dst, n) };
     }
-    if !matches!(size_of::<U>(), 1 | 2) || !allow_lut {
-        // SAFETY: forwarded from caller.
-        return unsafe {
-            decode_to_with(indices, dict, dict_len, ScalarGather { aligned }, dst, n)
-        };
-    }
-    // SAFETY: `allow_lut` guarantees initialized padding-free bytes.
-    let prepared = unsafe { prepare_lut_unit(dict, dict_len, true) };
-    if prepared.is_active() {
-        // SAFETY: forwarded from caller.
-        unsafe {
-            decode_to_with(
-                indices,
-                dict,
-                dict_len,
-                LutGather {
-                    lut: &prepared,
-                    aligned,
-                },
-                dst,
-                n,
-            )
+    if matches!(size_of::<U>(), 1 | 2) {
+        if allow_lut {
+            // SAFETY: `allow_lut` guarantees initialized padding-free bytes.
+            let prepared = unsafe { prepare_lut_unit(dict, dict_len, true) };
+            if prepared.is_active() {
+                // SAFETY: forwarded from caller.
+                return unsafe {
+                    decode_to_with(
+                        indices,
+                        dict,
+                        dict_len,
+                        LutGather {
+                            lut: &prepared,
+                            aligned,
+                        },
+                        dst,
+                        n,
+                    )
+                };
+            }
         }
-    } else {
-        // SAFETY: forwarded from caller.
-        unsafe { decode_to_with(indices, dict, dict_len, ScalarGather { aligned }, dst, n) }
+        if (1..=8).contains(&bit_width) {
+            // SAFETY: forwarded from caller.
+            return unsafe { decode_to_narrow(indices, bit_width, dict, dict_len, dst, n) };
+        }
     }
+    // SAFETY: forwarded from caller.
+    unsafe { decode_to_with(indices, dict, dict_len, ScalarGather { aligned }, dst, n) }
 }
 
 #[inline(never)]
@@ -624,9 +858,9 @@ unsafe fn gather_packed<U: Copy, G: BlockGather<U>>(
     if size_of::<U>() < 4 && len < 32 && (1..=8).contains(&bit_width) {
         // SAFETY: forwarded from caller.
         return unsafe {
-            gather_packed_narrow_tail(
-                usize::from(bit_width),
-                slice.data(),
+            gather_packed_narrow(
+                bit_width,
+                slice,
                 offset,
                 dict,
                 dict_len,

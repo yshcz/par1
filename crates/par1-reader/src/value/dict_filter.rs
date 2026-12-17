@@ -12,7 +12,7 @@ use par1_ir::bitmap::BitBuilder;
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, IrColumn};
 use par1_kernel::bitpack::{low_bits, unpack_max_in_stream};
-use par1_kernel::dict::DictKeyPred;
+use par1_kernel::dict::{DictKeyPred, match_bitpacked_keys, match_dict_runs_all};
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::rle::{HybridDecoder, Run};
 
@@ -438,9 +438,31 @@ fn select_matching_dict_dense(
     batch: &mut Batch,
 ) -> Result<()> {
     debug_assert_eq!(cache.dict_len(), dict_len);
-    let mut left = count;
     let bit_width = indices.bit_width();
     let pred = cache.as_key_pred();
+    let single_hit = cache.single_hit();
+    let no_gather = cache.match_count() == 0 || single_hit.is_some();
+    if no_gather && (1..=8).contains(&bit_width) {
+        let hits = match_dict_runs_all(
+            indices,
+            count,
+            dict_len,
+            pred,
+            single_hit.is_some(),
+            out_mask,
+        )?
+        .ok_or_else(|| dict_stream_eof(count))?;
+        if hits > 0
+            && let Some(needle) = single_hit
+        {
+            // SAFETY: `needle` was derived from a set bit `< dict_len`.
+            unsafe { sink.push_repeated(needle, hits)? };
+            batch.valid(hits);
+        }
+        return Ok(());
+    }
+    let mut words = [0u64; DICT_KEY_CHUNK.div_ceil(64)];
+    let mut left = count;
     while left > 0 {
         let Some(run) = indices.next_run(left)? else {
             return Err(dict_stream_eof(count));
@@ -458,6 +480,37 @@ fn select_matching_dict_dense(
             }
             Run::BitPacked { data, offset, len } => {
                 let mut pos = 0usize;
+                if no_gather && bit_width > 0 {
+                    let mut run_hits = 0usize;
+                    while pos < len {
+                        let chunk = (len - pos).min(DICT_KEY_CHUNK);
+                        let n_words = chunk.div_ceil(64);
+                        match_bitpacked_keys(
+                            bit_width,
+                            data,
+                            offset + pos,
+                            chunk,
+                            dict_len,
+                            pred,
+                            &mut words[..n_words],
+                        )?;
+                        if cache.match_count() == 0 {
+                            out_mask.append_n(chunk, false);
+                        } else {
+                            run_hits += append_mask_words(out_mask, &words[..n_words], chunk);
+                        }
+                        pos += chunk;
+                    }
+                    if run_hits > 0
+                        && let Some(needle) = single_hit
+                    {
+                        // SAFETY: `needle` was derived from a set bit `< dict_len`.
+                        unsafe { sink.push_repeated(needle, run_hits)? };
+                        batch.valid(run_hits);
+                    }
+                    left -= len;
+                    continue;
+                }
                 while pos < len {
                     let chunk = (len - pos).min(DICT_KEY_CHUNK);
                     scratch_keys.clear();
@@ -469,11 +522,10 @@ fn select_matching_dict_dense(
                     if cache.match_count() == 0 {
                         out_mask.append_n(chunk, false);
                     } else {
-                        let mut words = [0u64; DICT_KEY_CHUNK.div_ceil(64)];
                         let n_words = pred.match_slice(scratch_keys, &mut words);
                         let hits = append_mask_words(out_mask, &words[..n_words], chunk);
                         if hits > 0 {
-                            if let Some(needle) = cache.single_hit() {
+                            if let Some(needle) = single_hit {
                                 // SAFETY: `needle` was derived from a set bit `< dict_len`.
                                 unsafe { sink.push_repeated(needle, hits)? };
                             } else {

@@ -24,8 +24,8 @@ pub mod wide;
 
 pub use bytes::ByteDictionary;
 pub use filter::{
-    DictKeyPred, match_bitpacked_keys, match_bitpacked_keys_selected, match_keys_bitset64,
-    match_keys_bitset64_words,
+    DictKeyPred, match_bitpacked_keys, match_bitpacked_keys_selected, match_dict_runs_all,
+    match_dict_runs_selected, match_keys_bitset64, match_keys_bitset64_words,
 };
 pub use fixed::{Bits, FixedDictionary, FixedValue};
 pub use wide::WideTable;

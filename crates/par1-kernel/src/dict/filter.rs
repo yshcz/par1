@@ -19,7 +19,8 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, BitWordWriter, WordMask, low_bits, read_bits64_at, read_u64_le};
 use par1_ir::bitmap::BitBuilder;
 
-use crate::bitpack::{BitPackedSlice, Whole32, packed_len, unpack_groups_u32};
+use crate::bitpack::{BitPackedSlice, Whole32, packed_len, unpack_groups_u32, with_bit_width};
+use crate::rle::{HybridDecoder, NarrowRun};
 
 /// Evaluates whether each dictionary key in `keys` (`keys.len() <= 64`, every
 /// key `< 64`) has its bit set in `mask`, returning a packed little-endian
@@ -1406,6 +1407,396 @@ pub fn match_bitpacked_keys_selected(
     Ok(())
 }
 
+const RUN_MATCH_CHUNK: usize = 4096;
+
+/// Register-buffered 64-bit accumulator feeding [`BitBuilder`] in full words
+/// across short RLE and bit-packed dictionary runs.
+struct BitAcc {
+    bits: u64,
+    len: usize,
+    hits: usize,
+}
+
+impl BitAcc {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            bits: 0,
+            len: 0,
+            hits: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push_bits<const COUNT_HITS: bool>(&mut self, w: u64, n: usize, out: &mut BitBuilder) {
+        debug_assert!((1..=64).contains(&n));
+        let w = w & low_bits(n as u32);
+        if COUNT_HITS {
+            self.hits += w.count_ones() as usize;
+        }
+        let room = 64 - self.len;
+        if n < room {
+            self.bits |= w << self.len;
+            self.len += n;
+        } else {
+            out.append_word(self.bits | (w << self.len), 64);
+            if n == room {
+                self.bits = 0;
+                self.len = 0;
+            } else {
+                self.bits = w >> room;
+                self.len = n - room;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn push_repeat<const COUNT_HITS: bool>(&mut self, n: usize, val: bool, out: &mut BitBuilder) {
+        if n == 0 {
+            return;
+        }
+        if COUNT_HITS && val {
+            self.hits += n;
+        }
+        if n <= 64 {
+            let w = if val { low_bits(n as u32) } else { 0 };
+            self.push_bits::<false>(w, n, out);
+            return;
+        }
+        self.flush(out);
+        out.append_n(n, val);
+    }
+
+    #[inline(always)]
+    fn flush(&mut self, out: &mut BitBuilder) {
+        if self.len > 0 {
+            out.append_word(self.bits, self.len);
+            self.bits = 0;
+            self.len = 0;
+        }
+    }
+}
+
+#[inline(always)]
+fn match_narrow_word<const W: usize>(
+    stream: &[u8],
+    offset: usize,
+    len: usize,
+    dict_len: usize,
+    need_bounds: bool,
+    pred: DictKeyPred<'_>,
+) -> Result<u64> {
+    debug_assert!((1..=64).contains(&len));
+    match W {
+        1 => match_w1_range(stream, offset, len, dict_len, need_bounds, pred),
+        2 => {
+            let m = pred_mask16(pred, dict_len, 4);
+            if len <= 32 {
+                match_w2_chunk32(stream, offset, len, dict_len, need_bounds, m)
+            } else {
+                let lo = match_w2_chunk32(stream, offset, 32, dict_len, need_bounds, m)?;
+                let hi = match_w2_chunk32(stream, offset + 32, len - 32, dict_len, need_bounds, m)?;
+                Ok(lo | (hi << 32))
+            }
+        }
+        3 => match_w3_or_w4_range::<3>(stream, offset, len, dict_len, need_bounds, pred),
+        4 => match_w3_or_w4_range::<4>(stream, offset, len, dict_len, need_bounds, pred),
+        _ => unreachable!(),
+    }
+}
+
+#[inline]
+fn word_mask_any_in(sel: WordMask<'_>, start: usize, len: usize) -> bool {
+    let mut done = 0usize;
+    while done < len {
+        let (w, width) = sel.word_at_bounded(start + done, len - done);
+        if w != 0 {
+            return true;
+        }
+        done += width;
+    }
+    false
+}
+
+#[inline(never)]
+fn match_dict_runs_all_width<const W: usize, const COUNT_HITS: bool>(
+    indices: &mut HybridDecoder<'_>,
+    count: usize,
+    dict_len: usize,
+    pred: DictKeyPred<'_>,
+    out: &mut BitBuilder,
+) -> Result<Option<usize>> {
+    let need_bounds = (1usize << W) > dict_len;
+    let w1_mask = if W == 1 {
+        pred_mask16(pred, dict_len, 2)
+    } else {
+        0
+    };
+    let mut words = [0u64; RUN_MATCH_CHUNK / 64];
+    let mut acc = BitAcc::new();
+    let complete = indices.for_each_narrow_run::<W>(count, |run| {
+        let (data, offset, len) = match run {
+            NarrowRun::Rle { value, len } => {
+                if need_bounds && value as usize >= dict_len {
+                    return Err(key_oob(value, dict_len));
+                }
+                acc.push_repeat::<COUNT_HITS>(len, pred.matches(value), out);
+                return Ok(());
+            }
+            NarrowRun::PackedAligned { data, len } => (data, 0usize, len),
+            NarrowRun::Packed { data, offset, len } => (data, offset, len),
+        };
+        if len == 0 {
+            return Ok(());
+        }
+        if dict_len == 0 {
+            return Err(key_oob(0, 0));
+        }
+        if W == 1 {
+            if !need_bounds && (w1_mask == 0 || w1_mask == 3) {
+                acc.push_repeat::<COUNT_HITS>(len, w1_mask == 3, out);
+                return Ok(());
+            }
+            for (bits, width) in BitChunks::new(data.stream(), offset, len).iter_sized() {
+                if need_bounds && bits != 0 {
+                    return Err(key_oob(1, dict_len));
+                }
+                let mapped = match w1_mask {
+                    0 => 0,
+                    1 => (!bits) & low_bits(width as u32),
+                    2 => bits,
+                    _ => low_bits(width as u32),
+                };
+                acc.push_bits::<COUNT_HITS>(mapped, width, out);
+            }
+            return Ok(());
+        }
+        if matches!(W, 2..=4) && len <= 64 {
+            let bits =
+                match_narrow_word::<W>(data.stream(), offset, len, dict_len, need_bounds, pred)?;
+            acc.push_bits::<COUNT_HITS>(bits, len, out);
+            return Ok(());
+        }
+        let mut pos = 0usize;
+        while pos < len {
+            let chunk = (len - pos).min(RUN_MATCH_CHUNK);
+            let n_words = chunk.div_ceil(64);
+            match_bitpacked(
+                W as u8,
+                data,
+                offset + pos,
+                chunk,
+                dict_len,
+                need_bounds,
+                pred,
+                &mut words[..n_words],
+            )?;
+            if matches!(pred, DictKeyPred::None) {
+                acc.push_repeat::<false>(chunk, false, out);
+            } else if chunk <= 64 {
+                acc.push_bits::<COUNT_HITS>(words[0], chunk, out);
+            } else {
+                let rem = chunk % 64;
+                if rem != 0 {
+                    words[n_words - 1] &= low_bits(rem as u32);
+                }
+                if COUNT_HITS {
+                    for &w in &words[..n_words] {
+                        acc.hits += w.count_ones() as usize;
+                    }
+                }
+                acc.flush(out);
+                out.append_words(&words[..n_words], chunk);
+            }
+            pos += chunk;
+        }
+        Ok(())
+    })?;
+    if !complete {
+        return Ok(None);
+    }
+    acc.flush(out);
+    Ok(Some(acc.hits))
+}
+
+#[inline(never)]
+fn match_dict_runs_selected_width<const W: usize>(
+    indices: &mut HybridDecoder<'_>,
+    sel: WordMask<'_>,
+    dict_len: usize,
+    pred: DictKeyPred<'_>,
+    out: &mut BitBuilder,
+) -> Result<bool> {
+    let count = sel.len();
+    let need_bounds = (1usize << W) > dict_len;
+    let mut acc = BitAcc::new();
+    let mut cur_row = 0usize;
+    let complete = indices.for_each_narrow_run::<W>(count, |run| {
+        let (data, offset, len) = match run {
+            NarrowRun::Rle { value, len } => {
+                if len <= 64 {
+                    let (sw, _) = sel.word_at_bounded(cur_row, len);
+                    if sw == 0 {
+                        acc.push_repeat::<false>(len, false, out);
+                    } else {
+                        if need_bounds && value as usize >= dict_len {
+                            return Err(key_oob(value, dict_len));
+                        }
+                        let bits = if pred.matches(value) { sw } else { 0 };
+                        acc.push_bits::<false>(bits, len, out);
+                    }
+                } else if !word_mask_any_in(sel, cur_row, len) {
+                    acc.push_repeat::<false>(len, false, out);
+                } else {
+                    if need_bounds && value as usize >= dict_len {
+                        return Err(key_oob(value, dict_len));
+                    }
+                    if pred.matches(value) {
+                        let mut done = 0usize;
+                        while done < len {
+                            let (sw, width) = sel.word_at_bounded(cur_row + done, len - done);
+                            acc.push_bits::<false>(sw, width, out);
+                            done += width;
+                        }
+                    } else {
+                        acc.push_repeat::<false>(len, false, out);
+                    }
+                }
+                cur_row += len;
+                return Ok(());
+            }
+            NarrowRun::PackedAligned { data, len } => (data, 0usize, len),
+            NarrowRun::Packed { data, offset, len } => (data, offset, len),
+        };
+        if len == 0 {
+            return Ok(());
+        }
+        if len <= 64 {
+            let (sw, _) = sel.word_at_bounded(cur_row, len);
+            if sw == 0 {
+                acc.push_repeat::<false>(len, false, out);
+                cur_row += len;
+                return Ok(());
+            }
+            if dict_len == 0 {
+                return Err(key_oob(0, 0));
+            }
+            if matches!(W, 1..=4) {
+                let hit_w = match match_narrow_word::<W>(
+                    data.stream(),
+                    offset,
+                    len,
+                    dict_len,
+                    need_bounds,
+                    pred,
+                ) {
+                    Ok(bits) => bits & sw,
+                    Err(_) if need_bounds => {
+                        match_sparse_selected_word(W as u8, data, offset, sw, dict_len, pred)?
+                    }
+                    Err(e) => return Err(e),
+                };
+                acc.push_bits::<false>(hit_w, len, out);
+                cur_row += len;
+                return Ok(());
+            }
+        }
+        acc.flush(out);
+        let sub_sel = sel
+            .slice(cur_row, len)
+            .expect("narrow run stays within selection mask");
+        match_bitpacked_keys_selected(W as u8, data, offset, len, sub_sel, dict_len, pred, out)?;
+        cur_row += len;
+        Ok(())
+    })?;
+    if !complete {
+        return Ok(false);
+    }
+    acc.flush(out);
+    Ok(true)
+}
+
+/// Evaluates `count` non-null dictionary indices of narrow bit width (`1..=8`)
+/// directly from `indices` against `pred`, appending `count` result bits to
+/// `out` via a 64-bit register accumulator.
+///
+/// Returns `Ok(Some(hits))` with the number of appended set bits when all
+/// `count` keys are present (when `count_hits` is `false`, the count is `0`),
+/// or `Ok(None)` if `indices` terminates before `count` keys.
+///
+/// # Errors
+///
+/// Returns an error if `indices.bit_width()` is outside `1..=8`, the hybrid
+/// stream is malformed, or any decoded key is `>= dict_len`.
+pub fn match_dict_runs_all(
+    indices: &mut HybridDecoder<'_>,
+    count: usize,
+    dict_len: usize,
+    pred: DictKeyPred<'_>,
+    count_hits: bool,
+    out: &mut BitBuilder,
+) -> Result<Option<usize>> {
+    let bw = indices.bit_width();
+    if !(1..=8).contains(&bw) {
+        return Err(ParquetError::invalid_input(format!(
+            "narrow dictionary run matcher requires bit width 1..=8, got {bw}"
+        )));
+    }
+    if count == 0 {
+        return Ok(Some(0));
+    }
+    if count_hits {
+        with_bit_width!(
+            bw,
+            [1 2 3 4 5 6 7 8],
+            W => match_dict_runs_all_width::<W, true>(indices, count, dict_len, pred, out),
+            _ => unreachable!()
+        )
+    } else {
+        with_bit_width!(
+            bw,
+            [1 2 3 4 5 6 7 8],
+            W => match_dict_runs_all_width::<W, false>(indices, count, dict_len, pred, out),
+            _ => unreachable!()
+        )
+    }
+}
+
+/// Evaluates the subset of non-null dictionary indices of narrow bit width
+/// (`1..=8`) selected by `sel` directly from `indices` against `pred`,
+/// appending `sel.len()` match bits (cleared on unselected positions) to `out`.
+///
+/// Only selected keys are bounds-checked against `dict_len`. Returns `Ok(true)`
+/// when all `sel.len()` keys are present, or `Ok(false)` on early stream EOF.
+///
+/// # Errors
+///
+/// Returns an error if `indices.bit_width()` is outside `1..=8`, the hybrid
+/// stream is malformed, or any selected key is `>= dict_len`.
+pub fn match_dict_runs_selected(
+    indices: &mut HybridDecoder<'_>,
+    sel: WordMask<'_>,
+    dict_len: usize,
+    pred: DictKeyPred<'_>,
+    out: &mut BitBuilder,
+) -> Result<bool> {
+    let bw = indices.bit_width();
+    if !(1..=8).contains(&bw) {
+        return Err(ParquetError::invalid_input(format!(
+            "narrow dictionary run matcher requires bit width 1..=8, got {bw}"
+        )));
+    }
+    if sel.is_empty() {
+        return Ok(true);
+    }
+    with_bit_width!(
+        bw,
+        [1 2 3 4 5 6 7 8],
+        W => match_dict_runs_selected_width::<W>(indices, sel, dict_len, pred, out),
+        _ => unreachable!()
+    )
+}
+
 /// Matches `len` bit-packed dictionary keys of `bit_width` bits starting at
 /// value index `offset` in `slice`, validating that every key is `< dict_len`
 /// and writing `len.div_ceil(64)` little-endian match words into `out` (with
@@ -2014,5 +2405,147 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn match_dict_runs_all_and_selected_match_model() {
+        let sel_words = [
+            0xA5A5_00FF_1234_5678u64,
+            0x0000_0000_0000_0000,
+            0xFFFF_FFFF_FFFF_FFFF,
+            0x8001_0000_0F0F_3333,
+            0x5555_AAAA_0102_0408,
+            0xF00F_0FF0_C3C3_3C3C,
+        ];
+        for bw in 1u8..=8 {
+            let full = 1usize << bw;
+            for dict_len in [full, (full - 1).max(1)] {
+                let mut keys = Vec::new();
+                for r in 0..8usize {
+                    let v = (r % dict_len) as u32;
+                    keys.extend(std::iter::repeat_n(v, [1, 3, 8, 17, 64, 70, 5, 2][r]));
+                    let bp_len = if r == 3 { 72 } else { 8 };
+                    for k in 0..bp_len {
+                        keys.push(((r * 3 + k) % dict_len) as u32);
+                    }
+                }
+                let mut stream = Vec::new();
+                crate::rle::encode_hybrid(&keys, bw, &mut stream).unwrap();
+                let wide = [0x0005_0011_0103_000Au64; 4];
+                let mut preds = vec![
+                    DictKeyPred::None,
+                    DictKeyPred::Single((dict_len - 1) as u32),
+                ];
+                if dict_len <= 16 {
+                    preds.push(DictKeyPred::Small16(0b1010_0101_0011_0001));
+                }
+                if dict_len <= 64 {
+                    preds.push(DictKeyPred::Small64(0x0123_4567_89AB_CDEF));
+                }
+                preds.push(DictKeyPred::Wide(&wide));
+                for pred in preds {
+                    let want: Vec<bool> = keys.iter().map(|&k| pred.matches(k)).collect();
+                    let want_hits = want.iter().filter(|&&b| b).count();
+                    for chunk in [1usize, 7, 64, 129, keys.len()] {
+                        let mut dec = HybridDecoder::new(&stream, bw).unwrap();
+                        let mut out = BitBuilder::new(keys.len() + 3);
+                        // Start unaligned to verify accumulator flushing across bit offsets.
+                        out.append_word(0b101, 3);
+                        let mut pos = 0;
+                        let mut hits = 0;
+                        while pos < keys.len() {
+                            let take = chunk.min(keys.len() - pos);
+                            hits +=
+                                match_dict_runs_all(&mut dec, take, dict_len, pred, true, &mut out)
+                                    .unwrap()
+                                    .unwrap();
+                            pos += take;
+                        }
+                        let got: Vec<bool> = out.iter().skip(3).collect();
+                        assert_eq!(got, want, "all bw={bw} dict={dict_len} chunk={chunk}");
+                        assert_eq!(
+                            hits, want_hits,
+                            "hits bw={bw} dict={dict_len} chunk={chunk}"
+                        );
+                    }
+                    let sel = WordMask::try_new(&sel_words, 5, keys.len()).unwrap();
+                    let want_sel: Vec<bool> = keys
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &k)| sel.word_at_bounded(i, 1).0 != 0 && pred.matches(k))
+                        .collect();
+                    let mut dec = HybridDecoder::new(&stream, bw).unwrap();
+                    let mut out = BitBuilder::new(keys.len() + 5);
+                    out.append_word(0b11001, 5);
+                    assert!(
+                        match_dict_runs_selected(&mut dec, sel, dict_len, pred, &mut out).unwrap()
+                    );
+                    let got_sel: Vec<bool> = out.iter().skip(5).collect();
+                    assert_eq!(got_sel, want_sel, "sel bw={bw} dict={dict_len}");
+                }
+                if dict_len < full {
+                    // Unselected OOB key must succeed under match_dict_runs_selected.
+                    let mut bad = vec![0u32; 8];
+                    bad[6] = dict_len as u32;
+                    let mut bad_stream = Vec::new();
+                    crate::rle::encode_hybrid(&bad, bw, &mut bad_stream).unwrap();
+                    let keep_low = WordMask::try_new(&[0b0011_1111u64], 0, 8).unwrap();
+                    let keep_bad = WordMask::try_new(&[0b0100_0000u64], 0, 8).unwrap();
+                    let mut dec = HybridDecoder::new(&bad_stream, bw).unwrap();
+                    let mut out = BitBuilder::new(8);
+                    assert!(
+                        match_dict_runs_selected(
+                            &mut dec,
+                            keep_low,
+                            dict_len,
+                            DictKeyPred::Single(0),
+                            &mut out
+                        )
+                        .unwrap()
+                    );
+                    let mut dec2 = HybridDecoder::new(&bad_stream, bw).unwrap();
+                    let mut out2 = BitBuilder::new(8);
+                    assert!(
+                        match_dict_runs_selected(
+                            &mut dec2,
+                            keep_bad,
+                            dict_len,
+                            DictKeyPred::Single(0),
+                            &mut out2
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            // Empty dictionary (`dict_len == 0`) errors on all-rows and selected rows,
+            // and succeeds when no row is selected.
+            let zeros = vec![0u32; 8];
+            let mut zstream = Vec::new();
+            crate::rle::encode_hybrid(&zeros, bw, &mut zstream).unwrap();
+            let mut dec = HybridDecoder::new(&zstream, bw).unwrap();
+            assert!(
+                match_dict_runs_all(
+                    &mut dec,
+                    8,
+                    0,
+                    DictKeyPred::None,
+                    false,
+                    &mut BitBuilder::new(8)
+                )
+                .is_err()
+            );
+            let mut dec_s = HybridDecoder::new(&zstream, bw).unwrap();
+            let empty_sel = WordMask::try_new(&[0u64], 0, 8).unwrap();
+            assert!(
+                match_dict_runs_selected(
+                    &mut dec_s,
+                    empty_sel,
+                    0,
+                    DictKeyPred::None,
+                    &mut BitBuilder::new(8)
+                )
+                .unwrap()
+            );
+        }
     }
 }
