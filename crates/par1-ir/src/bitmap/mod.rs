@@ -5,7 +5,7 @@
 //! running count of set bits across word/fill appends so finishing into a
 //! [`BitBuf`] or [`crate::Validity`] avoids a trailing popcount pass.
 
-pub(crate) mod buf;
+mod buf;
 
 pub use crate::bit::BitCount;
 use crate::bit::{BitWordSink, bytes_for_bits, count_set_bits, get_bit, low_bits};
@@ -130,6 +130,72 @@ impl Drop for CountedAppend<'_> {
             self.builder.truncate_tail(self.start);
             self.builder.ones = self.prev_ones;
         }
+    }
+}
+
+/// Closure-free bulk-append operation for [`BitBuilder::try_append_with_op`].
+///
+/// Using a trait implementation with `#[inline(always)]` instead of a closure
+/// lets callers inside `#[target_feature]` functions keep the entire write loop
+/// inlined with the caller's target features.
+pub trait BitAppendOp {
+    /// Value returned on success.
+    type Output;
+    /// Error type returned on failure.
+    type Error: From<IrError>;
+
+    /// Writes `bytes` starting at bit `lead` (`0..8`) of `bytes[0]`.
+    fn run(self, bytes: &mut [u8], lead: usize) -> std::result::Result<Self::Output, Self::Error>;
+}
+
+struct FnAppendOp<F>(F);
+
+impl<T, E: From<IrError>, F: FnOnce(&mut [u8], usize) -> std::result::Result<T, E>> BitAppendOp
+    for FnAppendOp<F>
+{
+    type Output = T;
+    type Error = E;
+
+    #[inline(always)]
+    fn run(self, bytes: &mut [u8], lead: usize) -> std::result::Result<T, E> {
+        (self.0)(bytes, lead)
+    }
+}
+
+/// Closure-free packed-bit writer operation for
+/// [`BitBuilder::try_append_counted_op`] and [`BitBuilder::append_counted_op`].
+///
+/// Using a trait implementation with `#[inline(always)]` instead of a closure
+/// lets callers inside `#[target_feature]` functions keep the entire write loop
+/// inlined with the caller's target features.
+pub trait BitWriterOp<const COUNT: bool = true> {
+    /// Value returned on success.
+    type Output;
+    /// Error type returned on failure.
+    type Error: From<IrError>;
+
+    /// Appends up to the reserved bound of bits through `writer`.
+    fn run(
+        self,
+        writer: &mut BitWriter<'_, COUNT>,
+    ) -> std::result::Result<Self::Output, Self::Error>;
+}
+
+struct FnWriterOp<F>(F);
+
+impl<
+    const COUNT: bool,
+    T,
+    E: From<IrError>,
+    F: FnOnce(&mut BitWriter<'_, COUNT>) -> std::result::Result<T, E>,
+> BitWriterOp<COUNT> for FnWriterOp<F>
+{
+    type Output = T;
+    type Error = E;
+
+    #[inline(always)]
+    fn run(self, writer: &mut BitWriter<'_, COUNT>) -> std::result::Result<T, E> {
+        (self.0)(writer)
     }
 }
 
@@ -418,6 +484,14 @@ impl BitBuilder {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn try_reserve_cold(&mut self, need: usize) -> Result<()> {
+        self.data
+            .try_reserve(need - self.data.len())
+            .map_err(|e| IrError::allocation(need, e))
+    }
+
     /// Reserves room for `additional` more bits, so that
     /// appending them will not grow the allocation. The logical and
     /// initialized lengths do not change.
@@ -432,9 +506,7 @@ impl BitBuilder {
             .ok_or_else(|| IrError::count("bitmap reserve", additional, usize::MAX - self.len))?;
         let need = bytes_for_bits(bits) + HEADROOM;
         if need > self.data.capacity() {
-            self.data
-                .try_reserve(need - self.data.len())
-                .map_err(|e| IrError::allocation(need, e))?;
+            self.try_reserve_cold(need)?;
         }
         Ok(())
     }
@@ -448,8 +520,13 @@ impl BitBuilder {
 
     #[inline]
     fn try_ensure(&mut self, bits: usize) -> Result<()> {
-        self.try_reserve(bits - self.len)?;
-        self.data.resize(bytes_for_bits(bits) + HEADROOM, 0);
+        let need = bytes_for_bits(bits) + HEADROOM;
+        if need > self.data.capacity() {
+            self.try_reserve_cold(need)?;
+        }
+        if need > self.data.len() {
+            self.data.resize(need, 0);
+        }
         Ok(())
     }
 
@@ -493,21 +570,16 @@ impl BitBuilder {
         self.try_append(value).expect("cannot append a bitmap bit");
     }
 
-    /// Reserves and writes `n` new bits in one operation. `write` receives
-    /// initialized bytes starting at the byte containing the first new bit,
-    /// and the offset of that bit within the byte. The closure must overwrite
-    /// all `n` bits, not just OR in the set bits: unwritten bits can retain
-    /// prior scratch contents. The builder preserves the earlier bits and
-    /// clears padding.
-    /// On an error or unwind, its logical contents and length are unchanged.
-    #[inline]
-    pub fn try_append_with<T, E: From<IrError>>(
+    /// Closure-free variant of [`Self::try_append_with`] for callers inside
+    /// `#[target_feature]` functions.
+    #[inline(always)]
+    pub fn try_append_with_op<Op: BitAppendOp>(
         &mut self,
         n: usize,
-        write: impl FnOnce(&mut [u8], usize) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
+        op: Op,
+    ) -> std::result::Result<Op::Output, Op::Error> {
         if n == 0 {
-            return write(&mut [], 0);
+            return op.run(&mut [], 0);
         }
 
         let start = self.len;
@@ -528,11 +600,50 @@ impl BitBuilder {
             prev_ones,
         };
 
-        let result = write(&mut guard.builder.data[at..bytes_for_bits(end)], lead);
+        let result = op.run(&mut guard.builder.data[at..bytes_for_bits(end)], lead);
         if result.is_ok() {
             guard.builder.len = end;
         }
         result
+    }
+
+    /// Reserves and writes `n` new bits in one operation. `write` receives
+    /// initialized bytes starting at the byte containing the first new bit,
+    /// and the offset of that bit within the byte. The closure must overwrite
+    /// all `n` bits, not just OR in the set bits: unwritten bits can retain
+    /// prior scratch contents. The builder preserves the earlier bits and
+    /// clears padding.
+    /// On an error or unwind, its logical contents and length are unchanged.
+    #[inline]
+    pub fn try_append_with<T, E: From<IrError>>(
+        &mut self,
+        n: usize,
+        write: impl FnOnce(&mut [u8], usize) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.try_append_with_op(n, FnAppendOp(write))
+    }
+
+    /// Closure-free variant of [`Self::try_append_counted`] for callers inside
+    /// `#[target_feature]` functions.
+    #[inline(always)]
+    pub fn try_append_counted_op<Op: BitWriterOp<true>>(
+        &mut self,
+        max_bits: usize,
+        op: Op,
+    ) -> std::result::Result<Op::Output, Op::Error> {
+        self.try_append_writer_op(max_bits, op)
+    }
+
+    /// Closure-free variant of [`Self::append_counted`] for callers inside
+    /// `#[target_feature]` functions.
+    #[inline(always)]
+    pub fn append_counted_op<Op: BitWriterOp<true, Error = IrError>>(
+        &mut self,
+        max_bits: usize,
+        op: Op,
+    ) -> Op::Output {
+        self.try_append_writer_op(max_bits, op)
+            .expect("cannot append counted bitmap bits")
     }
 
     /// Reserves room for up to `max_bits` new bits, lets `write` emit packed
@@ -548,7 +659,7 @@ impl BitBuilder {
         max_bits: usize,
         write: impl FnOnce(&mut BitWriter<'_>) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        self.try_append_writer(max_bits, write)
+        self.try_append_writer_op(max_bits, FnWriterOp(write))
     }
 
     /// [`Self::append_counted`] through a [`BitWriter`] that skips counting
@@ -560,16 +671,19 @@ impl BitBuilder {
         max_bits: usize,
         write: impl FnOnce(&mut BitWriter<'_, false>) -> T,
     ) -> T {
-        self.try_append_writer(max_bits, |w| Ok::<T, IrError>(write(w)))
-            .expect("cannot append bitmap bits")
+        self.try_append_writer_op(
+            max_bits,
+            FnWriterOp(|w: &mut BitWriter<'_, false>| Ok::<T, IrError>(write(w))),
+        )
+        .expect("cannot append bitmap bits")
     }
 
     #[inline(always)]
-    fn try_append_writer<const COUNT: bool, T, E: From<IrError>>(
+    fn try_append_writer_op<const COUNT: bool, Op: BitWriterOp<COUNT>>(
         &mut self,
         max_bits: usize,
-        write: impl FnOnce(&mut BitWriter<'_, COUNT>) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
+        op: Op,
+    ) -> std::result::Result<Op::Output, Op::Error> {
         if max_bits == 0 {
             // Scratch so that empty pushes stay harmless; any bit written
             // into it is rejected below.
@@ -583,7 +697,7 @@ impl BitBuilder {
                 max_bits: 0,
                 ones: 0,
             };
-            let result = write(&mut writer);
+            let result = op.run(&mut writer);
             assert_eq!(writer.written(), 0, "bit writer overflow");
             return result;
         }
@@ -615,7 +729,7 @@ impl BitBuilder {
             max_bits,
             ones: 0,
         };
-        let result = write(&mut writer);
+        let result = op.run(&mut writer);
         if result.is_ok() {
             let written = writer.written();
             // The one bound check of the append: pushes past `max_bits` can
@@ -788,8 +902,20 @@ impl BitBuilder {
     pub fn append_word(&mut self, word: u64, n: usize) {
         assert!(n <= 64);
         if n != 0 {
-            self.try_ensure(self.len.checked_add(n).expect("bitmap length overflow"))
-                .expect("cannot append bitmap word");
+            let end = self.len.checked_add(n).expect("bitmap length overflow");
+            let need = bytes_for_bits(end) + HEADROOM;
+            let cur = self.data.len();
+            if need > cur {
+                if need - cur == 8 && self.data.capacity() - cur >= 8 {
+                    self.data.extend_from_slice(&[0u8; 8]);
+                } else {
+                    if need > self.data.capacity() {
+                        self.try_reserve_cold(need)
+                            .expect("cannot append bitmap word");
+                    }
+                    self.data.resize(need, 0);
+                }
+            }
             self.write_word(word, n);
         }
     }
@@ -1054,7 +1180,9 @@ mod tests {
             .verify();
         let whole = bitmap.slice(0, 7).unwrap();
         assert_eq!(whole.mask().known_valid_count(), Some(5));
-        let slice = whole.slice(3, 4).unwrap();
+        let borrowed_slice = whole.slice(3, 4).unwrap();
+        assert_eq!(borrowed_slice.count_set(), 2);
+        let slice = whole.into_slice(3, 4).unwrap();
         let mask = slice.mask();
         assert_eq!(mask.offset(), 9);
         assert_eq!(mask.known_valid_count(), None);
@@ -1067,7 +1195,7 @@ mod tests {
         assert!(
             BitBuf::try_new(RawBuf::from_vec(vec![0xff]), 0, 4)
                 .unwrap()
-                .slice(3, 2)
+                .into_slice(3, 2)
                 .is_err()
         );
         let (bits, offset, len) = slice.into_parts();

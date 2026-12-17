@@ -1,4 +1,4 @@
-//! Private-field invariant core for [`BitBuf`] and [`Validity`].
+//! Private-field invariant core for [`BitBuf`].
 
 use crate::bit::{BitCount, bytes_for_bits, count_set_bits};
 use crate::buffer::RawBuf;
@@ -82,6 +82,34 @@ impl BitBuf {
         })
     }
 
+    /// Validates bit bounds and constructs a [`BitBuf`], reusing `mask`'s
+    /// verified set-bit count without rescanning when `raw` and `offset` refer
+    /// to the exact same immutable backing bytes and offset as `mask`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::BitRange`] if `[offset, offset +
+    /// mask.len())` overflows or exceeds `raw`.
+    pub(crate) fn try_from_raw_matching(
+        raw: RawBuf,
+        offset: usize,
+        mask: BitSlice<'_>,
+    ) -> Result<Self> {
+        let len = mask.len();
+        let mut buf = Self::try_new(raw, offset, len)?;
+        let same_backing = offset == mask.offset()
+            && buf
+                .bits
+                .as_bytes()
+                .get(..mask.bytes().len())
+                .is_some_and(|prefix| std::ptr::eq(prefix, mask.bytes()));
+        if same_backing && let Some(valid) = mask.known_valid_count() {
+            debug_assert_eq!(count_set_bits(buf.bits.as_bytes(), offset, len), valid);
+            buf.count = BitCount::new_verified(valid);
+        }
+        Ok(buf)
+    }
+
     /// Ensures the cached set-bit count is verified, returning `self` unchanged
     /// in O(1) when already verified or popcounting the window once otherwise.
     #[inline]
@@ -142,17 +170,7 @@ impl BitBuf {
     ///
     /// Returns [`crate::IrErrorKind::Window`] if the window exceeds `self.len()`.
     #[inline]
-    pub fn slice(mut self, offset: usize, len: usize) -> Result<Self> {
-        let window = self.mask().window(offset, len)?;
-        let (new_offset, new_count) = (window.offset(), window.count());
-        self.offset = new_offset;
-        self.count = new_count;
-        self.len = len;
-        Ok(self)
-    }
-
-    #[inline]
-    pub(crate) fn slice_ref(&self, offset: usize, len: usize) -> Result<Self> {
+    pub fn slice(&self, offset: usize, len: usize) -> Result<Self> {
         let window = self.mask().window(offset, len)?;
         Ok(Self {
             bits: self.bits.clone(),
@@ -161,108 +179,20 @@ impl BitBuf {
             count: window.count(),
         })
     }
-}
 
-/// An immutable, non-empty LSB-first validity bitmap slice wrapping [`BitBuf`].
-///
-/// Every non-lazy constructor normalizes an all-valid (or zero-row) bitmap to
-/// `None` and stores a verified null count strictly in `1..=self.len()`.
-/// Calling [`Self::slice_lazy`] or [`Self::into_slice_lazy`] on a strict
-/// non-empty subrange leaves the count unverified (`known_null_count() == None`)
-/// until queried with [`Self::null_count`] or restored to the strictly positive
-/// invariant via [`Self::into_normalized`].
-#[derive(Clone, Debug)]
-pub struct Validity {
-    buf: BitBuf,
-}
-
-impl Validity {
-    /// Validates bit bounds and constructs a normalized [`Validity`], reusing
-    /// `mask`'s verified set-bit count without rescanning when `raw` and
-    /// `bit_offset` refer to the exact same immutable backing bytes and offset
-    /// as `mask`.
+    /// Narrows this bitmap by value in O(1) without promoting the underlying
+    /// buffer.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if `[bit_offset, bit_offset +
-    /// mask.len())` overflows or exceeds `raw`.
-    pub fn try_from_raw_matching(
-        raw: RawBuf,
-        bit_offset: usize,
-        mask: BitSlice<'_>,
-    ) -> Result<Option<Self>> {
-        let len = mask.len();
-        let mut buf = BitBuf::try_new(raw, bit_offset, len)?;
-        let same_backing = bit_offset == mask.offset()
-            && buf
-                .bits
-                .as_bytes()
-                .get(..mask.bytes().len())
-                .is_some_and(|prefix| std::ptr::eq(prefix, mask.bytes()));
-        if same_backing && let Some(valid) = mask.known_valid_count() {
-            debug_assert_eq!(count_set_bits(buf.bits.as_bytes(), bit_offset, len), valid);
-            buf.count = BitCount::new_verified(valid);
-        }
-        Ok(Self::from_bit_buf(buf))
-    }
-
-    /// Converts an owned [`BitBuf`] into a normalized [`Validity`], reusing any
-    /// already-verified [`BitCount`] without rescanning and returning `None`
-    /// when every bit is set (or `buf` is empty).
+    /// Returns [`crate::IrErrorKind::Window`] if the window exceeds `self.len()`.
     #[inline]
-    #[must_use]
-    pub fn from_bit_buf(buf: BitBuf) -> Option<Self> {
-        if buf.len == 0 {
-            return None;
-        }
-        let buf = buf.verify();
-        if buf.count.verified() == Some(buf.len) {
-            return None;
-        }
-        Some(Self { buf })
-    }
-
-    /// Borrows the underlying [`BitBuf`].
-    #[inline]
-    #[must_use]
-    pub const fn as_bit_buf(&self) -> &BitBuf {
-        &self.buf
-    }
-
-    /// Consumes this validity and returns its underlying [`BitBuf`].
-    #[inline]
-    #[must_use]
-    pub(crate) fn into_bit_buf(self) -> BitBuf {
-        self.buf
-    }
-
-    /// Narrows the window by value in O(1) without popcounting strict slices.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::Window`] if `[start, start + len)` exceeds
-    /// `self.len()`.
-    #[inline]
-    pub fn into_slice_lazy(self, start: usize, len: usize) -> Result<Option<Self>> {
-        let buf = self.buf.slice(start, len)?;
-        if buf.len == 0 {
-            return Ok(None);
-        }
-        Ok(Some(Self { buf }))
-    }
-
-    /// Clones and narrows the window in O(1) without popcounting strict slices.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::Window`] if `[start, start + len)` exceeds
-    /// `self.len()`.
-    #[inline]
-    pub fn slice_lazy(&self, start: usize, len: usize) -> Result<Option<Self>> {
-        let buf = self.buf.slice_ref(start, len)?;
-        if buf.len == 0 {
-            return Ok(None);
-        }
-        Ok(Some(Self { buf }))
+    pub fn into_slice(mut self, offset: usize, len: usize) -> Result<Self> {
+        let window = self.mask().window(offset, len)?;
+        let (new_offset, new_count) = (window.offset(), window.count());
+        self.offset = new_offset;
+        self.count = new_count;
+        self.len = len;
+        Ok(self)
     }
 }

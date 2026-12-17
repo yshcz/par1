@@ -9,9 +9,13 @@
 //!   then the bits of the remainder.
 //! - [`UnalignedBitChunk`] yields aligned 64-bit words plus the unaligned
 //!   prefix and suffix, in the order of the logical bits.
-//! - [`BitSliceIterator`] yields the `(start, end)` ranges of the set bits.
-//! - [`Runs`] yields the `(start, end)` ranges of the rows a mask selects,
-//!   including the single range of an all-valid bitmap.
+//! - [`WordMask`] borrows a `u64`-backed bit window paired with a cached
+//!   [`BitCount`].
+//! - [`BitSliceIterator`] and [`BitIndexIterator`] yield contiguous `(start, end)`
+//!   runs and individual positions of set bits, while [`Runs`] yields the
+//!   selected ranges of a mask including the single run of an all-valid bitmap.
+//! - [`BitWordWriter`] packs arbitrary `0..=64`-bit LSB-first fragments into
+//!   64-bit words for a [`BitWordSink`].
 //!
 //! Every type reports positions relative to the first bit of the range it was
 //! given, not relative to the start of the bitmap. A constructor panics if the
@@ -31,11 +35,8 @@ enum BitCountRepr {
 
 /// Cached count of set (`1`) bits for a bitmap window.
 ///
-/// Safe construction of a verified count is restricted to `par1-ir` (via
-/// popcounting or word-counting builders such as [`crate::BitBuilder`]).
-/// External bulk writers that establish an exact count independently attach it
-/// through the checked `unsafe` constructors on [`crate::BitSlice`],
-/// [`crate::Validity`], or [`WordMask`].
+/// Verified counts are constructed strictly inside `par1-ir` via popcounting or
+/// word-counting builders such as [`crate::BitBuilder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BitCount(BitCountRepr);
 
@@ -251,7 +252,7 @@ pub fn try_count_set_bits(
 /// then its remainder.
 ///
 /// The first bit of the range is the least significant bit of the first word
-/// [`Self::iter`] yields. The last work of the remainder has its high bits
+/// [`Self::iter`] yields. The last word of the remainder has its high bits
 /// zero, so a caller that counts or packs them sees exactly the range.
 #[derive(Debug, Clone, Copy)]
 pub struct BitChunks<'a> {
@@ -334,24 +335,28 @@ impl<'a> BitChunks<'a> {
     #[inline]
     #[must_use]
     pub fn chunk(&self, index: usize) -> u64 {
-        assert!(index < self.chunk_len, "chunk index out of bounds");
-        read_chunk(self.buffer, self.bit_offset, index)
+        self.iter().nth(index).expect("chunk index out of bounds")
     }
 
     /// Iterates over the whole 64-bit chunks.
-    #[inline]
+    #[inline(always)]
     pub fn iter(&self) -> BitChunkIterator<'a> {
+        let words = &self.buffer.as_chunks::<8>().0[..self.chunk_len];
+        let tail_byte = if self.bit_offset != 0 && self.chunk_len != 0 {
+            self.buffer[self.chunk_len * 8]
+        } else {
+            0
+        };
         BitChunkIterator {
-            buffer: self.buffer,
-            bit_offset: self.bit_offset,
-            chunk_len: self.chunk_len,
-            index: 0,
+            words,
+            bit_offset: self.bit_offset as u8,
+            tail_byte,
         }
     }
 
     /// Iterates over the whole chunks, then the remainder as a zero-padded
     /// word.
-    #[inline]
+    #[inline(always)]
     pub fn iter_padded(&self) -> impl Iterator<Item = u64> + 'a {
         self.iter().chain(std::iter::once(self.remainder_bits()))
     }
@@ -361,12 +366,13 @@ impl<'a> BitChunks<'a> {
     ///
     /// Every yielded `width` lies in `1..=64`, and bits of `word` at positions
     /// `>= width` are zero.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn iter_sized(&self) -> BitSizedChunkIterator<'a> {
         BitSizedChunkIterator {
-            chunks: *self,
-            index: 0,
+            iter: self.iter(),
+            rem_bits: self.remainder_bits(),
+            rem_len: self.remainder_len as u8,
         }
     }
 
@@ -401,55 +407,43 @@ impl<'a> BitChunks<'a> {
     }
 }
 
-/// Reads the `index`th whole chunk of `buffer`, whose first bit is bit
-/// `bit_offset` of the buffer.
-#[inline]
-fn read_chunk(buffer: &[u8], bit_offset: usize, index: usize) -> u64 {
-    let at = index * 8;
-    // The constructor guarantees the bytes of the chunk and, when the range
-    // does not start on a byte boundary, the byte after it
-    debug_assert!(at + 8 <= buffer.len());
-    let word = u64::from_le_bytes(*buffer[at..].first_chunk::<8>().expect("full bitmap word"));
-    match bit_offset {
-        0 => word,
-        offset => {
-            let next = buffer.get(at + 8).copied().map_or(0, u64::from);
-            (word >> offset) | (next << (64 - offset))
-        }
-    }
-}
-
 /// Iterates over the whole 64-bit chunks of a [`BitChunks`].
 #[derive(Debug, Clone)]
 pub struct BitChunkIterator<'a> {
-    buffer: &'a [u8],
-    bit_offset: usize,
-    chunk_len: usize,
-    index: usize,
+    words: &'a [[u8; 8]],
+    bit_offset: u8,
+    tail_byte: u8,
 }
 
 impl Iterator for BitChunkIterator<'_> {
     type Item = u64;
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<u64> {
-        if self.index >= self.chunk_len {
-            return None;
+        let (head, rest) = self.words.split_first()?;
+        self.words = rest;
+        let word = u64::from_le_bytes(*head);
+        if self.bit_offset == 0 {
+            return Some(word);
         }
-        let word = read_chunk(self.buffer, self.bit_offset, self.index);
-        self.index += 1;
-        Some(word)
+        let next = if let Some(next_word) = rest.first() {
+            next_word[0]
+        } else {
+            self.tail_byte
+        };
+        Some((word >> self.bit_offset) | (u64::from(next) << (64 - self.bit_offset)))
     }
 
-    #[inline]
+    #[inline(always)]
     fn nth(&mut self, n: usize) -> Option<u64> {
-        self.index = self.index.saturating_add(n).min(self.chunk_len);
+        let skip = n.min(self.words.len());
+        self.words = &self.words[skip..];
         self.next()
     }
 
-    #[inline]
+    #[inline(always)]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.chunk_len - self.index;
+        let left = self.words.len();
         (left, Some(left))
     }
 }
@@ -460,30 +454,30 @@ impl ExactSizeIterator for BitChunkIterator<'_> {}
 /// trailing remainder.
 #[derive(Debug, Clone)]
 pub struct BitSizedChunkIterator<'a> {
-    chunks: BitChunks<'a>,
-    index: usize,
+    iter: BitChunkIterator<'a>,
+    rem_bits: u64,
+    rem_len: u8,
 }
 
 impl Iterator for BitSizedChunkIterator<'_> {
     type Item = (u64, usize);
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.index < self.chunks.chunk_len {
-            let word = read_chunk(self.chunks.buffer, self.chunks.bit_offset, self.index);
-            self.index += 1;
+        if let Some(word) = self.iter.next() {
             Some((word, 64))
-        } else if self.index == self.chunks.chunk_len && self.chunks.remainder_len > 0 {
-            self.index += 1;
-            Some((self.chunks.remainder_bits(), self.chunks.remainder_len))
+        } else if self.rem_len > 0 {
+            let len = usize::from(self.rem_len);
+            self.rem_len = 0;
+            Some((self.rem_bits, len))
         } else {
             None
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.chunks.num_u64s() - self.index;
+        let left = self.iter.len() + usize::from(self.rem_len > 0);
         (left, Some(left))
     }
 }
@@ -677,7 +671,7 @@ impl WordMask<'_> {
 
     /// Returns up to 64 LSB-first bits starting at `pos` as `(word, width)`,
     /// with bits at positions `>= width` cleared to zero. Returns `(0, 0)`
-    /// when `pos >= self.len()()`.
+    /// when `pos >= self.len()`.
     #[inline(always)]
     #[must_use]
     pub fn word_at(&self, pos: usize) -> (u64, usize) {
@@ -686,7 +680,7 @@ impl WordMask<'_> {
 
     /// Returns up to `max_bits.min(64)` LSB-first bits starting at `pos` as
     /// `(word, width)`, with bits at positions `>= width` cleared to zero.
-    /// Returns `(0, 0)` when `pos >= self.len()()` or `max_bits == 0`.
+    /// Returns `(0, 0)` when `pos >= self.len()` or `max_bits == 0`.
     #[inline(always)]
     #[must_use]
     pub fn word_at_bounded(&self, pos: usize, max_bits: usize) -> (u64, usize) {
@@ -752,11 +746,12 @@ impl WordMask<'_> {
         total
     }
 
-    /// Counts all set bits in this window.
+    /// Returns the exact number of set bits in this window, reusing the cached
+    /// count when verified.
     #[inline]
     #[must_use]
     pub fn count_ones(&self) -> usize {
-        self.count_range(0, self.len())
+        self.valid_count()
     }
 
     /// Returns whether any bit in `start..start + count` is set.
@@ -1129,7 +1124,6 @@ impl Iterator for Runs<'_> {
 }
 
 #[cfg(test)]
-#[expect(unsafe_code, reason = "exercises WordMask::with_valid_unchecked")]
 mod tests {
     use super::*;
     use rand::prelude::*;
@@ -1461,9 +1455,9 @@ mod tests {
                 assert_eq!(mask.count_ones(), ones);
                 assert_eq!(mask.known_valid_count(), (len == 0).then_some(0));
                 assert_eq!(mask.valid_count(), ones);
-                // SAFETY: `ones` equals the exact set-bit count for `offset..offset + len`.
-                let counted = unsafe { mask.with_valid_unchecked(ones) };
+                let counted = mask.verify();
                 assert_eq!(counted.known_valid_count(), Some(ones));
+                assert_eq!(counted.verify().known_valid_count(), Some(ones));
                 assert_eq!(counted.valid_count(), ones);
                 assert_eq!(
                     counted.slice(0, len).unwrap().known_valid_count(),

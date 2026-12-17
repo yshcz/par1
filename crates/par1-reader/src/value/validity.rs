@@ -266,14 +266,8 @@ pub(super) fn selected_word_mask<'a>(
     let Some(bounds) = vals.selected_bounds() else {
         return Ok(None);
     };
-    let mask = WordMask::try_new(vals.words(), vals.bit_offset() + bounds.start, bounds.len())?;
-    // SAFETY: [invariant] `MaskSlice::selected_bounds` encloses every set bit
-    // of `vals`, so `bounds` carries exact popcount `vals.selected()`.
-    #[expect(
-        unsafe_code,
-        reason = "reuses MaskSlice cached popcount to avoid rescanning sparse selection masks"
-    )]
-    let mask = unsafe { mask.with_valid_unchecked(vals.selected()) };
+    let mask =
+        WordMask::try_new(vals.words(), vals.bit_offset() + bounds.start, bounds.len())?.verify();
     Ok(Some((bounds, mask)))
 }
 

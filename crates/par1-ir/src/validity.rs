@@ -13,13 +13,25 @@
 
 use std::num::NonZeroUsize;
 
-pub(crate) use crate::bit::check_bit_range;
-use crate::bit::{BitChunks, low_bits};
-pub use crate::bitmap::buf::Validity;
+use crate::bit::{BitChunks, check_bit_range, low_bits};
 use crate::bitmap::{BitBuf, BitBuilder};
 use crate::buffer::RawBuf;
 use crate::error::{IrError, Result};
 use crate::mask::BitSlice;
+
+/// An immutable, non-empty LSB-first validity bitmap slice wrapping [`BitBuf`].
+///
+/// Every non-lazy constructor normalizes an all-valid (or zero-row) bitmap to
+/// `None` and stores a verified null count strictly in `1..=self.len()`.
+/// Calling [`Self::slice_lazy`] or [`Self::into_slice_lazy`] on a strict
+/// non-empty subrange leaves the count unverified (`known_null_count() == None`,
+/// and the window may temporarily cover zero nulls) until
+/// [`Self::into_normalized`] recounts it and restores the strictly positive
+/// invariant (collapsing an all-valid window to `None`).
+#[derive(Clone, Debug)]
+pub struct Validity {
+    buf: BitBuf,
+}
 
 impl Validity {
     /// Validates bit bounds, counts nulls in `[bit_offset, bit_offset + len)`,
@@ -27,20 +39,46 @@ impl Validity {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if `len == usize::MAX` or
-    /// `[bit_offset, bit_offset + len)` extends past `bits`.
+    /// Returns [`crate::IrErrorKind::BitRange`] if `[bit_offset, bit_offset +
+    /// len)` overflows or extends past `bits`.
     pub fn try_new(bits: RawBuf, bit_offset: usize, len: usize) -> Result<Option<Self>> {
-        if len == usize::MAX {
-            return Err(IrError::bit_range(
-                "validity",
-                bit_offset,
-                len,
-                bits.len().saturating_mul(8),
-            ));
-        }
         check_bit_range("validity", bits.len(), bit_offset, len)?;
         let buf = BitBuf::try_new(bits, bit_offset, len)?;
         Ok(Self::from_bit_buf(buf))
+    }
+
+    /// Validates bit bounds and constructs a normalized [`Validity`], reusing
+    /// `mask`'s verified set-bit count without rescanning when `raw` and
+    /// `bit_offset` refer to the exact same immutable backing bytes and offset
+    /// as `mask`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::BitRange`] if `[bit_offset, bit_offset +
+    /// mask.len())` overflows or exceeds `raw`.
+    pub fn try_from_raw_matching(
+        raw: RawBuf,
+        bit_offset: usize,
+        mask: BitSlice<'_>,
+    ) -> Result<Option<Self>> {
+        let buf = BitBuf::try_from_raw_matching(raw, bit_offset, mask)?;
+        Ok(Self::from_bit_buf(buf))
+    }
+
+    /// Converts an owned [`BitBuf`] into a normalized [`Validity`], reusing any
+    /// already-verified [`crate::BitCount`] without rescanning and returning
+    /// `None` when every bit is set (or `buf` is empty).
+    #[inline]
+    #[must_use]
+    pub fn from_bit_buf(buf: BitBuf) -> Option<Self> {
+        if buf.is_empty() {
+            return None;
+        }
+        let buf = buf.verify();
+        if buf.known_set_count() == Some(buf.len()) {
+            return None;
+        }
+        Some(Self { buf })
     }
 
     /// Creates an all-null validity bitmap for `len` rows, or `None` when
@@ -48,12 +86,9 @@ impl Validity {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if `len == usize::MAX`, or
-    /// [`crate::IrErrorKind::Count`] if reserving the backing byte buffer fails.
+    /// Returns [`crate::IrErrorKind::Count`] if reserving the backing byte
+    /// buffer fails.
     pub fn all_null(len: usize) -> Result<Option<Self>> {
-        if len == usize::MAX {
-            return Err(IrError::bit_range("validity", 0, len, 0));
-        }
         if len == 0 {
             return Ok(None);
         }
@@ -67,19 +102,10 @@ impl Validity {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if `mask.len() == usize::MAX`,
-    /// or [`crate::IrErrorKind::Count`] if reserving the copy fails.
+    /// Returns [`crate::IrErrorKind::Count`] if reserving the copy fails.
     pub fn from_mask(mask: BitSlice<'_>) -> Result<Option<Self>> {
         if mask.is_empty() {
             return Ok(None);
-        }
-        if mask.len() == usize::MAX {
-            return Err(IrError::bit_range(
-                "validity",
-                mask.offset(),
-                mask.len(),
-                mask.bytes().len().saturating_mul(8),
-            ));
         }
         let mask = mask.verify();
         if mask.valid_count() == mask.len() {
@@ -87,6 +113,50 @@ impl Validity {
         }
         let buf = BitBuf::try_from_mask(mask)?;
         Ok(Self::from_bit_buf(buf))
+    }
+
+    /// Borrows the underlying [`BitBuf`].
+    #[inline]
+    #[must_use]
+    pub const fn as_bit_buf(&self) -> &BitBuf {
+        &self.buf
+    }
+
+    /// Consumes this validity and returns its underlying [`BitBuf`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn into_bit_buf(self) -> BitBuf {
+        self.buf
+    }
+
+    /// Narrows the window by value in O(1) without popcounting strict slices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Window`] if `[start, start + len)` exceeds
+    /// `self.len()`.
+    #[inline]
+    pub fn into_slice_lazy(self, start: usize, len: usize) -> Result<Option<Self>> {
+        let buf = self.buf.into_slice(start, len)?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self { buf }))
+    }
+
+    /// Clones and narrows the window in O(1) without popcounting strict slices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Window`] if `[start, start + len)` exceeds
+    /// `self.len()`.
+    #[inline]
+    pub fn slice_lazy(&self, start: usize, len: usize) -> Result<Option<Self>> {
+        let buf = self.buf.slice(start, len)?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self { buf }))
     }
 
     pub(crate) fn and_mask_opt(existing: Option<Self>, mask: BitSlice<'_>) -> Result<Option<Self>> {
