@@ -457,18 +457,22 @@ pub(crate) struct HandoffStats {
     pub(crate) filter_metrics: Vec<FilterMetrics>,
     pub(crate) filter_input_rows: Vec<u64>,
     pub(crate) pages_survival_ratio: Option<f64>,
+    pub(crate) payload_bytes_survival_ratio: Option<f64>,
 }
 
-/// Tracks distinct candidate and surviving payload pages for
-/// [`RowGroupReport::pages_survival_ratio`], recorded per window right after
-/// filter evaluation (before `OFFSET`/`LIMIT`) and reset on mid-RG hand-off.
+/// Tracks distinct candidate and surviving payload pages (both counts for
+/// [`RowGroupReport::pages_survival_ratio`] and compressed bytes for adaptive
+/// fetch policy decisions), recorded per window right after filter evaluation
+/// (before `OFFSET`/`LIMIT`) and reset on mid-RG hand-off.
 #[derive(Debug)]
 pub(super) struct PayloadPageTracker {
     oi: ValidatedOffsetIndex,
     highest_candidate: Option<usize>,
     pub(super) candidate_pages: usize,
+    pub(super) candidate_bytes: u64,
     highest_touched: Option<usize>,
     pub(super) touched_pages: usize,
+    pub(super) touched_bytes: u64,
 }
 
 impl PayloadPageTracker {
@@ -477,16 +481,20 @@ impl PayloadPageTracker {
             oi,
             highest_candidate: None,
             candidate_pages: 0,
+            candidate_bytes: 0,
             highest_touched: None,
             touched_pages: 0,
+            touched_bytes: 0,
         }
     }
 
     pub(super) fn reset(&mut self) {
         self.highest_candidate = None;
         self.candidate_pages = 0;
+        self.candidate_bytes = 0;
         self.highest_touched = None;
         self.touched_pages = 0;
+        self.touched_bytes = 0;
     }
 
     pub(super) fn record_candidates(&mut self, rg_start: usize, pre_filter_sel: &WindowSelection) {
@@ -496,6 +504,7 @@ impl PayloadPageTracker {
             pre_filter_sel,
             &mut self.highest_candidate,
             &mut self.candidate_pages,
+            &mut self.candidate_bytes,
         );
     }
 
@@ -506,6 +515,7 @@ impl PayloadPageTracker {
             post_filter_sel,
             &mut self.highest_touched,
             &mut self.touched_pages,
+            &mut self.touched_bytes,
         );
     }
 }
@@ -516,6 +526,7 @@ fn record_pages_in_window(
     sel: &WindowSelection,
     highest: &mut Option<usize>,
     count: &mut usize,
+    bytes: &mut u64,
 ) {
     let Some(bounds) = sel.selected_bounds() else {
         return;
@@ -533,6 +544,7 @@ fn record_pages_in_window(
         if sel.any_selected_in(rel_start..rel_end) {
             *highest = Some(ord);
             *count += 1;
+            *bytes = bytes.saturating_add(p.compressed_page_size);
         }
     }
 }
@@ -957,4 +969,63 @@ pub(crate) struct RowGroupInit {
     pub(crate) dictionary_pruning: bool,
     /// Memory budget (bytes) for dictionary-page filter pre-evaluation.
     pub(crate) dict_filter_budget: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PayloadPageTracker;
+    use crate::metadata::validate::{ValidatedOffsetIndex, ValidatedPage};
+    use crate::selection::WindowSelection;
+
+    #[test]
+    fn payload_page_tracker_weights_bytes_separately_from_counts() {
+        let oi = ValidatedOffsetIndex {
+            pages: vec![
+                ValidatedPage {
+                    offset: 0,
+                    compressed_page_size: 1_000,
+                    first_row_index: 0,
+                    row_count: 10,
+                },
+                ValidatedPage {
+                    offset: 1_000,
+                    compressed_page_size: 100,
+                    first_row_index: 10,
+                    row_count: 10,
+                },
+                ValidatedPage {
+                    offset: 1_100,
+                    compressed_page_size: 100,
+                    first_row_index: 20,
+                    row_count: 10,
+                },
+                ValidatedPage {
+                    offset: 1_200,
+                    compressed_page_size: 100,
+                    first_row_index: 30,
+                    row_count: 10,
+                },
+            ],
+            rg_num_rows: 40,
+        };
+        let mut tracker = PayloadPageTracker::new(oi);
+        tracker.record_candidates(0, &WindowSelection::All(40));
+        // Two touches inside page 0 count its page and compressed bytes once.
+        tracker.record_surviving(0, &WindowSelection::All(5));
+        tracker.record_surviving(5, &WindowSelection::All(5));
+        assert_eq!((tracker.candidate_pages, tracker.touched_pages), (4, 1));
+        assert_eq!(
+            (tracker.candidate_bytes, tracker.touched_bytes),
+            (1_300, 1_000)
+        );
+        let page_ratio = tracker.touched_pages as f64 / tracker.candidate_pages as f64;
+        let byte_ratio = tracker.touched_bytes as f64 / tracker.candidate_bytes as f64;
+        assert!(page_ratio < 0.5 && byte_ratio > 0.5);
+
+        tracker.reset();
+        assert_eq!((tracker.candidate_pages, tracker.touched_pages), (0, 0));
+        assert_eq!((tracker.candidate_bytes, tracker.touched_bytes), (0, 0));
+        tracker.record_candidates(20, &WindowSelection::All(10));
+        assert_eq!((tracker.candidate_pages, tracker.candidate_bytes), (1, 100));
+    }
 }

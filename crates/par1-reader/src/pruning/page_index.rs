@@ -7,7 +7,7 @@
 use par1_format::metadata::{ColumnIndex, FileMetaData};
 use par1_format::schema::ColumnDescriptor;
 
-use crate::filter::compile::{CompiledPred, FilterPlan};
+use crate::filter::compile::{CompiledPred, FilterPlan, FilterProg};
 use crate::metadata::validate::{
     ValidatedOffsetIndex, chunk_range, pad_range, validate_column_index, validate_offset_index,
 };
@@ -37,11 +37,18 @@ pub(crate) enum PageIndexPruning {
 /// Output of [`prune_pages`], pairing the pruning outcome with every
 /// `OffsetIndex` validated across candidate filter leaves (sorted strictly
 /// ascending by leaf index) so fetch planning reuses them without validating a
-/// second time.
+/// second time, plus an optional `partial_selection` restricting which
+/// surviving rows still require residual filter evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageIndexPruneResult {
     pub(crate) outcome: PageIndexPruning,
     pub(crate) validated_offset_indexes: Vec<(usize, ValidatedOffsetIndex)>,
+    /// When `Some(partial)`, every row selected by `outcome` outside `partial`
+    /// is statically proven `AllMatched` by every active filter (with no
+    /// active dynamic/callback predicates, repeated filter columns, or
+    /// missing/invalid column indexes). `None` conservatively treats all
+    /// surviving rows as partial.
+    pub(crate) partial_selection: Option<RowSelection>,
 }
 
 impl PageIndexPruneResult {
@@ -49,6 +56,7 @@ impl PageIndexPruneResult {
         Self {
             outcome: PageIndexPruning::Unchanged,
             validated_offset_indexes: Vec::new(),
+            partial_selection: None,
         }
     }
 
@@ -150,19 +158,34 @@ pub(crate) fn prune_pages(
     let mut validated_offset_indexes: Vec<(usize, ValidatedOffsetIndex)> = Vec::new();
     let mut combined_sel: Option<RowSelection> = None;
     let mut static_sel: Option<RowSelection> = None;
+    let mut partial_sel: Option<RowSelection> = None;
+    // Dynamic filters may tighten after pruning, and callback filters are
+    // opaque to page metadata, so either disables `AllMatched` tracking.
+    let mut all_partial = compiled_filters
+        .filters()
+        .iter()
+        .any(|cf| !cf.is_skipped(skip_filter) && !matches!(cf, FilterProg::Pred { .. }));
+    let track_static_separately = !all_dynamic.is_empty();
     let mut pages_skipped: u64 = 0;
 
     for leaf in candidate_leaves {
         let Some(chunk) = rg_meta.get_column(leaf) else {
+            all_partial = true;
             continue;
         };
         let Some(descr) = schema.columns().get(leaf) else {
+            all_partial = true;
             continue;
         };
+        if descr.max_rep_level() > 0 {
+            all_partial = true;
+        }
         let Some(oi) = provider.offset_index(row_group, leaf) else {
+            all_partial = true;
             continue;
         };
         let Ok(chunk_range) = chunk_range(chunk, file_size) else {
+            all_partial = true;
             continue;
         };
         let chunk_range = if pad_parquet_816 {
@@ -171,6 +194,7 @@ pub(crate) fn prune_pages(
             chunk_range
         };
         let Some(validated_oi) = validate_offset_index(&oi, chunk_range, rg_meta.num_rows()) else {
+            all_partial = true;
             continue;
         };
         validated_offset_indexes.push((leaf, validated_oi));
@@ -181,16 +205,18 @@ pub(crate) fn prune_pages(
         let Some(ci) = provider.column_index(row_group, leaf) else {
             // Partial index graceful degradation: missing index on this leaf
             // never disables pruning on other leaves.
+            all_partial = true;
             continue;
         };
         if !validate_column_index(&ci, validated_oi, parquet.file_metadata(), leaf, descr) {
+            all_partial = true;
             continue;
         }
 
         let static_preds = leaf_slice(&all_static, leaf);
         let dynamic_preds = leaf_slice(&all_dynamic, leaf);
 
-        let (keep_static, keep_all) = prune_leaf_pages(
+        let (keep_static, keep_all, partial_static) = classify_leaf_pages(
             parquet.file_metadata(),
             leaf,
             descr,
@@ -209,15 +235,24 @@ pub(crate) fn prune_pages(
             None => col_all_sel,
             Some(prev) => prev.intersect(&col_all_sel),
         });
-        if !static_preds.is_empty() {
+        if track_static_separately && !static_preds.is_empty() {
             let col_static_sel = RowSelection::from_page_mask(rg_rows, &page_ranges, &keep_static);
             static_sel = Some(match static_sel {
                 None => col_static_sel,
                 Some(prev) => prev.intersect(&col_static_sel),
             });
         }
+        if !all_partial {
+            let col_partial_sel =
+                RowSelection::from_page_mask(rg_rows, &page_ranges, &partial_static);
+            partial_sel = Some(match partial_sel {
+                None => col_partial_sel,
+                Some(prev) => prev.union(&col_partial_sel),
+            });
+        }
     }
 
+    let mut partial_selection = None;
     let outcome = match combined_sel {
         None => PageIndexPruning::Unchanged,
         Some(mut sel) => {
@@ -225,16 +260,27 @@ pub(crate) fn prune_pages(
                 sel = init.intersect(&sel);
             }
             if sel.selects_none() {
-                let static_eliminated = match (static_sel, initial_selection) {
-                    (Some(s), Some(init)) => init.intersect(&s).selects_none(),
-                    (Some(s), None) => s.selects_none(),
-                    (None, Some(init)) => init.selects_none(),
-                    (None, None) => false,
+                let static_eliminated = if !track_static_separately {
+                    true
+                } else {
+                    match (static_sel, initial_selection) {
+                        (Some(s), Some(init)) => init.intersect(&s).selects_none(),
+                        (Some(s), None) => s.selects_none(),
+                        (None, Some(init)) => init.selects_none(),
+                        (None, None) => false,
+                    }
                 };
                 PageIndexPruning::AllExcluded {
                     by_dynamic: !static_eliminated,
                 }
             } else {
+                if !all_partial {
+                    partial_selection = Some(
+                        partial_sel
+                            .unwrap_or_else(|| RowSelection::none(rg_rows))
+                            .intersect(&sel),
+                    );
+                }
                 PageIndexPruning::Selection {
                     selection: sel,
                     pages_skipped,
@@ -246,11 +292,13 @@ pub(crate) fn prune_pages(
     PageIndexPruneResult {
         outcome,
         validated_offset_indexes,
+        partial_selection,
     }
 }
 
 /// Evaluates `static_preds` and `dynamic_preds` linearly across one validated
-/// column chunk.
+/// column chunk (test wrapper preserving the original tuple shape).
+#[cfg(test)]
 pub(super) fn prune_leaf_pages(
     file_meta: &FileMetaData,
     leaf: usize,
@@ -260,18 +308,52 @@ pub(super) fn prune_leaf_pages(
     static_preds: &[CompiledPred],
     dynamic_preds: &[CompiledPred],
 ) -> (Vec<bool>, Vec<bool>) {
+    let (keep_static, keep_all, _) = classify_leaf_pages(
+        file_meta,
+        leaf,
+        descr,
+        validated_oi,
+        ci,
+        static_preds,
+        dynamic_preds,
+    );
+    (keep_static, keep_all)
+}
+
+/// Evaluates `static_preds` and `dynamic_preds` linearly across one validated
+/// column chunk, returning `(keep_static, keep_all, partial_static)`.
+///
+/// `partial_static[i]` is `true` iff page `i` survives `static_preds` and at
+/// least one predicate in `static_preds` evaluated to [`PruningResult::Partial`].
+fn classify_leaf_pages(
+    file_meta: &FileMetaData,
+    leaf: usize,
+    descr: &ColumnDescriptor,
+    validated_oi: &ValidatedOffsetIndex,
+    ci: &ColumnIndex,
+    static_preds: &[CompiledPred],
+    dynamic_preds: &[CompiledPred],
+) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let num_pages = validated_oi.pages.len();
     let mut keep_static = vec![true; num_pages];
     let mut keep_all = vec![true; num_pages];
+    let mut partial_static = vec![false; num_pages];
 
     for (page_idx, page) in validated_oi.pages.iter().enumerate() {
         let page_value_count = (descr.max_rep_level() == 0).then_some(page.row_count as u64);
         let resolved = resolve_page_stats(file_meta, leaf, descr, ci, page_idx, page_value_count);
         for pred in static_preds {
-            if prune_stats_pred(pred, &resolved) == PruningResult::AllExcluded {
-                keep_static[page_idx] = false;
-                keep_all[page_idx] = false;
-                break;
+            match prune_stats_pred(pred, &resolved) {
+                PruningResult::AllExcluded => {
+                    keep_static[page_idx] = false;
+                    keep_all[page_idx] = false;
+                    partial_static[page_idx] = false;
+                    break;
+                }
+                PruningResult::AllMatched => {}
+                PruningResult::Partial => {
+                    partial_static[page_idx] = true;
+                }
             }
         }
         if keep_all[page_idx] {
@@ -284,5 +366,5 @@ pub(super) fn prune_leaf_pages(
         }
     }
 
-    (keep_static, keep_all)
+    (keep_static, keep_all, partial_static)
 }

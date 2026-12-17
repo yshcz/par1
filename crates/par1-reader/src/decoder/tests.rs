@@ -1688,3 +1688,209 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn remote_bloom_filters_are_batched_across_row_groups() {
+    use super::{FileDecoder, PollDecode, ReadOptions, SkipReason};
+    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::io::{IoHints, IoIntent};
+    use crate::metadata::OpenOptions;
+    use crate::reader::ParquetReader;
+    use crate::settings::PruningOptions;
+    use arrow_array::Int64Array;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_bloom_filter_enabled(true)
+        .build();
+    let mut out = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(props)).unwrap();
+    for _ in 0..3 {
+        let keys: Int64Array = (0..100).map(|i| i * 2).collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(keys)]).unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    let file = Bytes::from(out);
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
+    assert_eq!(meta.parquet_metadata().num_row_groups(), 3);
+    assert!(
+        (0..3).all(|rg| {
+            meta.parquet_metadata()
+                .row_group(rg)
+                .column(0)
+                .bloom_filter_length()
+                .is_some_and(|len| len > 0)
+        }),
+        "expected explicit bloom filter lengths"
+    );
+
+    let miss_filter = Filter::Pred {
+        target: ColumnTarget::Name("k".into()),
+        pred: ColumnPred::Eq(ScalarValue::Int64(77)),
+        null_allowed: false,
+    };
+    let slice_req =
+        |range: &std::ops::Range<u64>| file.slice(range.start as usize..range.end as usize);
+
+    // Remote scan without limit batches all three row groups into one round:
+    // front row group Required, upcoming row groups Prefetch.
+    let mut dec = FileDecoder::try_new(
+        meta.clone(),
+        ReadOptions::new()
+            .with_filter(miss_filter.clone())
+            .with_pruning(PruningOptions::ALL)
+            .with_io_hints(IoHints::REMOTE),
+    )
+    .unwrap();
+    assert!(matches!(dec.poll_batch().unwrap(), PollDecode::NeedIo));
+    let mut reqs = Vec::new();
+    dec.drain_requests(&mut reqs);
+    let summary: Vec<(Option<u32>, IoIntent)> =
+        reqs.iter().map(|r| (r.row_group, r.intent)).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (Some(0), IoIntent::Required),
+            (Some(1), IoIntent::Prefetch),
+            (Some(2), IoIntent::Prefetch),
+        ]
+    );
+    for req in std::mem::take(&mut reqs) {
+        dec.complete(req.id, slice_req(&req.range)).unwrap();
+    }
+    let mut skipped = Vec::new();
+    loop {
+        match dec.poll_batch().unwrap() {
+            PollDecode::RowGroupSkipped { row_group, reason } => skipped.push((row_group, reason)),
+            PollDecode::Finished => break,
+            PollDecode::NeedIo => panic!("expected all row groups resolved in one bloom round"),
+            PollDecode::Ready(_) => panic!("unexpected matching batch"),
+        }
+    }
+    assert_eq!(
+        skipped,
+        vec![
+            (0, SkipReason::BloomPruned),
+            (1, SkipReason::BloomPruned),
+            (2, SkipReason::BloomPruned),
+        ]
+    );
+
+    // Declining a prefetched bloom filter omits it from cache and retries it as
+    // Required when that row group reaches the front, while keeping cached peers.
+    let mut dec = FileDecoder::try_new(
+        meta.clone(),
+        ReadOptions::new()
+            .with_filter(miss_filter.clone())
+            .with_pruning(PruningOptions::ALL)
+            .with_io_hints(IoHints::REMOTE),
+    )
+    .unwrap();
+    assert!(matches!(dec.poll_batch().unwrap(), PollDecode::NeedIo));
+    dec.drain_requests(&mut reqs);
+    for req in std::mem::take(&mut reqs) {
+        if req.row_group == Some(1) {
+            dec.decline(req.id).unwrap();
+        } else {
+            dec.complete(req.id, slice_req(&req.range)).unwrap();
+        }
+    }
+    assert!(matches!(
+        dec.poll_batch().unwrap(),
+        PollDecode::RowGroupSkipped {
+            row_group: 0,
+            reason: SkipReason::BloomPruned
+        }
+    ));
+    assert!(matches!(dec.poll_batch().unwrap(), PollDecode::NeedIo));
+    dec.drain_requests(&mut reqs);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        (reqs[0].row_group, reqs[0].intent),
+        (Some(1), IoIntent::Required)
+    );
+    let retry = reqs.pop().unwrap();
+    dec.complete(retry.id, slice_req(&retry.range)).unwrap();
+    assert!(matches!(
+        dec.poll_batch().unwrap(),
+        PollDecode::RowGroupSkipped {
+            row_group: 1,
+            reason: SkipReason::BloomPruned
+        }
+    ));
+    assert!(matches!(
+        dec.poll_batch().unwrap(),
+        PollDecode::RowGroupSkipped {
+            row_group: 2,
+            reason: SkipReason::BloomPruned
+        }
+    ));
+    assert!(matches!(dec.poll_batch().unwrap(), PollDecode::Finished));
+
+    // Active row limit, in-memory hints, and concurrency == 1 stay single-RG.
+    for opts in [
+        ReadOptions::new()
+            .with_filter(miss_filter.clone())
+            .with_pruning(PruningOptions::ALL)
+            .with_io_hints(IoHints::REMOTE)
+            .with_limit(1),
+        ReadOptions::new()
+            .with_filter(miss_filter.clone())
+            .with_pruning(PruningOptions::ALL)
+            .with_io_hints(IoHints::IN_MEMORY),
+        ReadOptions::new()
+            .with_filter(miss_filter)
+            .with_pruning(PruningOptions::ALL)
+            .with_io_hints(IoHints::REMOTE.with_concurrency(1)),
+    ] {
+        let mut dec = FileDecoder::try_new(meta.clone(), opts).unwrap();
+        assert!(matches!(dec.poll_batch().unwrap(), PollDecode::NeedIo));
+        dec.drain_requests(&mut reqs);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            (reqs[0].row_group, reqs[0].intent),
+            (Some(0), IoIntent::Required)
+        );
+        reqs.clear();
+    }
+
+    // Matching equality query returns all three rows across the three row groups.
+    let mut dec = FileDecoder::try_new(
+        meta,
+        ReadOptions::new()
+            .with_filter(Filter::Pred {
+                target: ColumnTarget::Name("k".into()),
+                pred: ColumnPred::Eq(ScalarValue::Int64(42)),
+                null_allowed: false,
+            })
+            .with_pruning(PruningOptions::ALL)
+            .with_io_hints(IoHints::REMOTE),
+    )
+    .unwrap();
+    let mut rows_out = 0usize;
+    let mut bloom_rounds = 0usize;
+    loop {
+        match dec.poll_batch().unwrap() {
+            PollDecode::Ready(batch) => rows_out += batch.num_rows(),
+            PollDecode::RowGroupSkipped { .. } => {}
+            PollDecode::NeedIo => {
+                dec.drain_requests(&mut reqs);
+                if reqs.iter().all(|r| {
+                    r.row_group.is_some() && r.kind == crate::io::RangeKind::BloomFilterBitset
+                }) {
+                    bloom_rounds += 1;
+                }
+                for req in std::mem::take(&mut reqs) {
+                    dec.complete(req.id, slice_req(&req.range)).unwrap();
+                }
+            }
+            PollDecode::Finished => break,
+        }
+    }
+    assert_eq!(rows_out, 3);
+    assert_eq!(bloom_rounds, 1);
+}

@@ -213,6 +213,19 @@ impl<K: Copy> RequestLedger<K> {
         }
     }
 
+    pub(super) fn push_forwarded_with_intent(
+        &mut self,
+        key: K,
+        reqs: Vec<IoRequest>,
+        mut intent_of: impl FnMut(&IoRequest) -> IoIntent,
+    ) {
+        for mut req in reqs {
+            let intent = intent_of(&req);
+            req.intent = intent;
+            self.push_existing(key, intent, req);
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal helper registering one fresh logical byte-range request"
@@ -854,10 +867,11 @@ impl LeafFetchStore {
         projected_bytes: &mut u64,
         in_memory: bool,
     ) {
-        // Bound bitmap scanning separately from leaf/page visits: a single
-        // bitmap run can cross many rejected rows before finding a candidate.
+        // Bound bitmap scanning and newly queued tail pages independently so
+        // scattered single-row survivors sharing already-queued pages do not
+        // exhaust the budget before reaching later pages in the window.
         const SCAN_ROWS: usize = 64 * 1024;
-        const WORK: usize = 512;
+        const WORK: usize = 4096;
         if in_memory
             || prefetch_budget == 0
             || ledger.pending_len() > WORK
@@ -865,80 +879,142 @@ impl LeafFetchStore {
         {
             return;
         }
+        self.prefetch_payload_tail_runs(
+            ledger,
+            (plan_idx, row_group),
+            prefetch_budget,
+            projected_bytes,
+            WORK,
+            |visit| stepper.visit_filtered_payload_tail(budget, SCAN_ROWS, visit),
+        );
+    }
+
+    fn prefetch_payload_tail_runs(
+        &mut self,
+        ledger: &mut RequestLedger<ReqKey>,
+        (plan_idx, row_group): (usize, usize),
+        prefetch_budget: u64,
+        projected_bytes: &mut u64,
+        work_limit: usize,
+        visit_runs: impl FnOnce(&mut dyn FnMut(Range<usize>) -> bool),
+    ) {
+        struct TailLeafCursor {
+            leaf_idx: usize,
+            next_ord: usize,
+            covered_end: usize,
+        }
+
         let leaves = &mut self.leaves;
-        let mut work = WORK;
-        stepper.visit_filtered_payload_tail(budget, SCAN_ROWS, |rows| {
-            for (leaf_idx, leaf) in leaves.iter_mut().enumerate() {
-                if work == 0 {
-                    return false;
-                }
-                work -= 1;
-                if !leaf.plan.usage.is_output_only() {
-                    continue;
-                }
-                let LeafLayout::Sparse {
-                    dict,
-                    pages,
-                    highest_delivered_ordinal,
-                    ..
-                } = &mut leaf.layout
-                else {
-                    continue;
-                };
-                let oi = leaf
-                    .plan
-                    .validated_oi
-                    .as_ref()
-                    .expect("sparse leaf carries validated OffsetIndex");
-                // The head requests each payload leaf's dictionary prefix
-                // first; a declined prefix is never retried by lookahead.
-                if leaf.plan.dict_prefix_range.is_some()
-                    && !matches!(
-                        dict,
-                        SlotState::Delivered | SlotState::Ready(_) | SlotState::InFlight { .. }
-                    )
-                {
-                    continue;
-                }
-                let start = oi.pages.partition_point(|p| {
-                    p.first_row_index.saturating_add(p.row_count) <= rows.start
-                });
-                for (ordinal, page) in oi.pages.iter().enumerate().skip(start) {
-                    if work == 0 {
-                        return false;
-                    }
-                    work -= 1;
-                    if page.first_row_index >= rows.end {
-                        break;
-                    }
-                    if highest_delivered_ordinal.is_some_and(|n| ordinal <= n)
-                        || pages.get(ordinal).is_some()
-                    {
-                        continue;
-                    }
-                    if let Some(next) = issue_slot(
-                        ledger,
-                        plan_idx,
-                        row_group,
-                        leaf.plan.leaf,
-                        LeafSlot {
-                            leaf_idx,
-                            kind: SlotKind::Page(ordinal),
-                        },
-                        page_byte_range(page),
-                        IoIntent::Prefetch,
-                        prefetch_budget,
-                        projected_bytes,
-                    ) {
-                        pages.insert(ordinal, next);
-                        if *projected_bytes >= prefetch_budget {
-                            return false;
-                        }
-                    }
-                }
+        let mut eligible = Vec::with_capacity(leaves.len());
+        for (leaf_idx, leaf) in leaves.iter().enumerate() {
+            if !leaf.plan.usage.is_output_only() {
+                continue;
             }
-            true
-        });
+            let LeafLayout::Sparse {
+                dict,
+                highest_delivered_ordinal,
+                ..
+            } = &leaf.layout
+            else {
+                continue;
+            };
+            // The head requests each payload leaf's dictionary prefix first; a
+            // declined prefix is never retried by lookahead.
+            if leaf.plan.dict_prefix_range.is_some()
+                && !matches!(
+                    dict,
+                    SlotState::Delivered | SlotState::Ready(_) | SlotState::InFlight { .. }
+                )
+            {
+                continue;
+            }
+            let oi = leaf
+                .plan
+                .validated_oi
+                .as_ref()
+                .expect("sparse leaf carries validated OffsetIndex");
+            let next_ord = highest_delivered_ordinal.map_or(0, |n| n.saturating_add(1));
+            let Some(first_page) = oi.pages.get(next_ord) else {
+                continue;
+            };
+            eligible.push(TailLeafCursor {
+                leaf_idx,
+                next_ord,
+                covered_end: first_page.first_row_index,
+            });
+        }
+        if eligible.is_empty() {
+            return;
+        }
+
+        let mut min_covered_end = eligible
+            .iter()
+            .map(|c| c.covered_end)
+            .min()
+            .unwrap_or(usize::MAX);
+        let mut work = work_limit;
+        let mut visit_fn = |rows: Range<usize>| -> bool {
+            if rows.is_empty() || rows.end <= min_covered_end {
+                return true;
+            }
+            let mut next_min = usize::MAX;
+            for cursor in &mut eligible {
+                if cursor.covered_end < rows.end {
+                    let leaf = &mut leaves[cursor.leaf_idx];
+                    let oi = leaf
+                        .plan
+                        .validated_oi
+                        .as_ref()
+                        .expect("sparse leaf carries validated OffsetIndex");
+                    let LeafLayout::Sparse { pages, .. } = &mut leaf.layout else {
+                        unreachable!("eligible cursor references sparse leaf");
+                    };
+                    let rel = oi.pages[cursor.next_ord..].partition_point(|p| {
+                        p.first_row_index < rows.start
+                            && p.first_row_index.saturating_add(p.row_count) <= rows.start
+                    });
+                    let mut ord = cursor.next_ord + rel;
+                    while let Some(page) = oi.pages.get(ord) {
+                        if page.first_row_index >= rows.end {
+                            break;
+                        }
+                        if pages.get(ord).is_none() {
+                            if work == 0 {
+                                return false;
+                            }
+                            work -= 1;
+                            if let Some(next) = issue_slot(
+                                ledger,
+                                plan_idx,
+                                row_group,
+                                leaf.plan.leaf,
+                                LeafSlot {
+                                    leaf_idx: cursor.leaf_idx,
+                                    kind: SlotKind::Page(ord),
+                                },
+                                page_byte_range(page),
+                                IoIntent::Prefetch,
+                                prefetch_budget,
+                                projected_bytes,
+                            ) {
+                                pages.insert(ord, next);
+                                if *projected_bytes >= prefetch_budget {
+                                    return false;
+                                }
+                            }
+                        }
+                        ord += 1;
+                    }
+                    cursor.next_ord = ord;
+                    cursor.covered_end =
+                        oi.pages.get(ord).map_or(usize::MAX, |p| p.first_row_index);
+                }
+                next_min = next_min.min(cursor.covered_end);
+            }
+            min_covered_end = next_min;
+            min_covered_end != usize::MAX
+        };
+        visit_runs(&mut visit_fn);
     }
 
     /// Transitions `slot` from matching `InFlight { id, .. }` to `Ready(data)`
@@ -1281,6 +1357,10 @@ impl ActiveRowGroup {
 
 /// Resolves whether to use [`FetchStrategy::FilterFirst`] or
 /// [`FetchStrategy::RowGroup`] for a row group.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single fetch-strategy decision point incorporating optional partial-page mask"
+)]
 pub(crate) fn resolve_fetch_strategy(
     policy: FetchPolicy,
     for_batch: bool,
@@ -1288,6 +1368,7 @@ pub(crate) fn resolve_fetch_strategy(
     hints: IoHints,
     leaves: &[LeafFetchPlan],
     selection: &RowSelection,
+    partial_selection: Option<&RowSelection>,
     feedback: &AdaptiveFeedback,
 ) -> FetchStrategy {
     if !for_batch || !has_active_filters {
@@ -1316,24 +1397,30 @@ pub(crate) fn resolve_fetch_strategy(
             if total_bytes == 0 {
                 return FetchStrategy::RowGroup;
             }
+            let has_guaranteed_rows = partial_selection
+                .is_some_and(|partial| partial.selected_rows() < selection.selected_rows());
+            let target = partial_selection.unwrap_or(selection);
+            let (indexed_page_bytes, whole_rg_bytes) =
+                estimate_skippable_payload_bytes(leaves, target, has_guaranteed_rows);
+            if indexed_page_bytes == 0 && whole_rg_bytes == 0 {
+                return FetchStrategy::RowGroup;
+            }
             let filter_share_small = filter_bytes.saturating_mul(4) <= total_bytes;
-            let has_indexed_payload = leaves
-                .iter()
-                .any(|l| l.usage.is_output_only() && l.validated_oi.is_some());
-            let est_saved = if has_indexed_payload {
-                match feedback.survival_ratio() {
-                    Some(ratio) if ratio >= 0.5 => return FetchStrategy::RowGroup,
-                    Some(ratio) => (payload_bytes as f64 * (1.0 - ratio)) as u64,
-                    None => payload_bytes,
+            let indexed_saved = match feedback.survival_ratio() {
+                Some(ratio) if ratio >= 0.5 => {
+                    if feedback.row_group_hit_rate().is_none() {
+                        return FetchStrategy::RowGroup;
+                    }
+                    0
                 }
-            } else {
-                // Without an index, even one surviving row needs the entire
-                // payload chunk. Only row groups with no survivors save I/O.
-                match feedback.row_group_hit_rate() {
-                    Some(hit_rate) => (payload_bytes as f64 * (1.0 - hit_rate)) as u64,
-                    None => payload_bytes,
-                }
+                Some(ratio) => (indexed_page_bytes as f64 * (1.0 - ratio)) as u64,
+                None => indexed_page_bytes,
             };
+            let whole_rg_saved = match feedback.row_group_hit_rate() {
+                Some(hit_rate) => (whole_rg_bytes as f64 * (1.0 - hit_rate)) as u64,
+                None => whole_rg_bytes,
+            };
+            let est_saved = indexed_saved.saturating_add(whole_rg_saved);
             if filter_share_small && est_saved > hints.coalesce_gap() {
                 FetchStrategy::FilterFirst
             } else {
@@ -1367,6 +1454,51 @@ fn estimate_selected_bytes(leaves: &[LeafFetchPlan], selection: &RowSelection) -
         }
     }
     (filter_bytes, payload_bytes)
+}
+
+/// Splits potentially skippable compressed bytes of output-only payload leaves
+/// into `(indexed_page_bytes, whole_rg_bytes)`:
+/// - `indexed_page_bytes`: data pages overlapping `target` that can be omitted
+///   individually via page-level filtering.
+/// - `whole_rg_bytes`: dictionary prefixes of overlapping indexed leaves and
+///   full ranges of unindexed leaves, which can only be skipped when an entire
+///   row group yields zero surviving rows (`!has_guaranteed_rows`).
+fn estimate_skippable_payload_bytes(
+    leaves: &[LeafFetchPlan],
+    target: &RowSelection,
+    has_guaranteed_rows: bool,
+) -> (u64, u64) {
+    if target.selects_none() {
+        return (0, 0);
+    }
+    let mut indexed_page_bytes: u64 = 0;
+    let mut whole_rg_bytes: u64 = 0;
+    for l in leaves {
+        if !l.usage.is_output_only() {
+            continue;
+        }
+        if let Some(oi) = &l.validated_oi {
+            let partial_ords = pages_for_selection(oi, target);
+            if !partial_ords.is_empty() {
+                let page_sum: u64 = partial_ords
+                    .into_iter()
+                    .map(|o| oi.pages[o].compressed_page_size)
+                    .fold(0, u64::saturating_add);
+                indexed_page_bytes = indexed_page_bytes.saturating_add(page_sum);
+                if !has_guaranteed_rows {
+                    let dict = l
+                        .dict_prefix_range
+                        .as_ref()
+                        .map_or(0, |r| r.end.saturating_sub(r.start));
+                    whole_rg_bytes = whole_rg_bytes.saturating_add(dict);
+                }
+            }
+        } else if !has_guaranteed_rows {
+            whole_rg_bytes = whole_rg_bytes
+                .saturating_add(l.chunk_range.end.saturating_sub(l.chunk_range.start));
+        }
+    }
+    (indexed_page_bytes, whole_rg_bytes)
 }
 
 /// Validates chunk ranges and optional `OffsetIndex` for every unique leaf
@@ -1698,5 +1830,271 @@ mod tests {
         assert!(!missing);
         assert_eq!(ledger.pending_len(), 0);
         assert_eq!(store.total_omitted_pages(), 2);
+    }
+
+    #[test]
+    fn prefetch_payload_tail_skips_covered_runs_and_keeps_spanning_pages() {
+        let leaf = LeafFetchPlan {
+            leaf: 0,
+            usage: ColumnUsage::OUTPUT,
+            meta: ChunkMeta {
+                codec: CompressionCodec::UNCOMPRESSED,
+                num_values: 300,
+                num_rows: 300,
+                file_offset: 100,
+            },
+            uncompressed_size: 80,
+            chunk_range: 100..180,
+            padded_range: 100..180,
+            validated_oi: Some(ValidatedOffsetIndex {
+                pages: vec![
+                    ValidatedPage {
+                        offset: 100,
+                        compressed_page_size: 20,
+                        first_row_index: 0,
+                        row_count: 100,
+                    },
+                    ValidatedPage {
+                        offset: 120,
+                        compressed_page_size: 20,
+                        first_row_index: 100,
+                        row_count: 0,
+                    },
+                    ValidatedPage {
+                        offset: 140,
+                        compressed_page_size: 20,
+                        first_row_index: 100,
+                        row_count: 100,
+                    },
+                    ValidatedPage {
+                        offset: 160,
+                        compressed_page_size: 20,
+                        first_row_index: 200,
+                        row_count: 100,
+                    },
+                ],
+                rg_num_rows: 300,
+            }),
+            dict_prefix_range: None,
+        };
+
+        let mut store = LeafFetchStore::for_strategy(
+            FetchStrategy::FilterFirst,
+            vec![leaf],
+            &RowSelection::all(300),
+        );
+        let mut ledger = RequestLedger::new();
+        let mut projected = 0;
+        assert!(store.request_range(
+            &mut ledger,
+            0,
+            0,
+            ColumnUsage::OUTPUT,
+            0..1,
+            IoIntent::Required,
+            u64::MAX,
+            &mut projected,
+        ));
+        assert_eq!(ledger.pending_len(), 1);
+
+        store.prefetch_payload_tail_runs(
+            &mut ledger,
+            (0, 0),
+            u64::MAX,
+            &mut projected,
+            3,
+            |visit| {
+                for row in 1..100 {
+                    if !visit(row..row + 1) {
+                        return;
+                    }
+                }
+                if !visit(100..101) {
+                    return;
+                }
+                let _ = visit(250..251);
+            },
+        );
+        assert_eq!(ledger.pending_len(), 4);
+        assert_eq!(projected, 80);
+    }
+
+    #[test]
+    fn adaptive_fetch_bounds_estimated_savings_to_partial_pages() {
+        let make_leaf = |leaf: usize, usage: ColumnUsage, page_size: u64, dict_size: u64| {
+            let data_start = 100 + dict_size;
+            LeafFetchPlan {
+                leaf,
+                usage,
+                meta: ChunkMeta {
+                    codec: CompressionCodec::UNCOMPRESSED,
+                    num_values: 1000,
+                    num_rows: 1000,
+                    file_offset: 100,
+                },
+                uncompressed_size: dict_size + page_size * 2,
+                chunk_range: 100..data_start + page_size * 2,
+                padded_range: 100..data_start + page_size * 2,
+                validated_oi: Some(ValidatedOffsetIndex {
+                    pages: vec![
+                        ValidatedPage {
+                            offset: data_start,
+                            compressed_page_size: page_size,
+                            first_row_index: 0,
+                            row_count: 500,
+                        },
+                        ValidatedPage {
+                            offset: data_start + page_size,
+                            compressed_page_size: page_size,
+                            first_row_index: 500,
+                            row_count: 500,
+                        },
+                    ],
+                    rg_num_rows: 1000,
+                }),
+                dict_prefix_range: (dict_size > 0).then_some(100..data_start),
+            }
+        };
+        // Payload is > 2 MiB (above REMOTE 1 MiB coalesce_gap), with a 1.5 MiB
+        // dictionary prefix and two 600 KiB pages.
+        let leaves = vec![
+            make_leaf(0, ColumnUsage::FILTER, 4 * 1024, 0),
+            make_leaf(1, ColumnUsage::OUTPUT, 600 * 1024, 1500 * 1024),
+        ];
+        let full = RowSelection::all(1000);
+        let boundary_only = RowSelection::from_ranges(1000, std::iter::once(500..1000));
+        let feedback = AdaptiveFeedback::default();
+
+        // Without partial bounds, full payload (2.7 MiB) triggers FilterFirst.
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                true,
+                IoHints::REMOTE,
+                &leaves,
+                &full,
+                None,
+                &feedback,
+            ),
+            FetchStrategy::FilterFirst
+        );
+        // When page 0 is statically proven AllMatched, neither page 0 nor the
+        // dictionary prefix can be skipped, leaving only 600 KiB <= 1 MiB.
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                true,
+                IoHints::REMOTE,
+                &leaves,
+                &full,
+                Some(&boundary_only),
+                &feedback,
+            ),
+            FetchStrategy::RowGroup
+        );
+        // If every surviving row is partial, both pages and dict prefix count.
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                true,
+                IoHints::REMOTE,
+                &leaves,
+                &full,
+                Some(&full),
+                &feedback,
+            ),
+            FetchStrategy::FilterFirst
+        );
+        // When prior row groups consistently hit, the 1.5 MiB dictionary prefix
+        // is not skippable; only 60% of 1.2 MiB data pages (720 KiB <= 1 MiB)
+        // can be saved, so Adaptive switches to RowGroup.
+        let mut hitting = AdaptiveFeedback::default();
+        hitting.record_survival_ratio(0.4);
+        hitting.record_row_group_hit(true);
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                true,
+                IoHints::REMOTE,
+                &leaves,
+                &full,
+                None,
+                &hitting,
+            ),
+            FetchStrategy::RowGroup
+        );
+        // When prior row groups matched zero rows, the dictionary prefix stays
+        // skippable so Adaptive remains on FilterFirst.
+        let mut empty = AdaptiveFeedback::default();
+        empty.record_survival_ratio(0.0);
+        empty.record_row_group_hit(false);
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                true,
+                IoHints::REMOTE,
+                &leaves,
+                &full,
+                None,
+                &empty,
+            ),
+            FetchStrategy::FilterFirst
+        );
+        // Unindexed payload with guaranteed surviving rows stays RowGroup.
+        let mut unindexed = leaves;
+        unindexed[1].validated_oi = None;
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                true,
+                IoHints::REMOTE,
+                &unindexed,
+                &full,
+                Some(&boundary_only),
+                &feedback,
+            ),
+            FetchStrategy::RowGroup
+        );
+        // Mixed indexed (100 KiB pages) + unindexed (2 MiB chunk) scales the
+        // unindexed chunk by row-group hit rate rather than page survival.
+        let mut unindexed_leaf = make_leaf(2, ColumnUsage::OUTPUT, 1024 * 1024, 0);
+        unindexed_leaf.validated_oi = None;
+        let mixed = vec![
+            make_leaf(0, ColumnUsage::FILTER, 4 * 1024, 0),
+            make_leaf(1, ColumnUsage::OUTPUT, 50 * 1024, 0),
+            unindexed_leaf,
+        ];
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                true,
+                IoHints::REMOTE,
+                &mixed,
+                &full,
+                None,
+                &hitting,
+            ),
+            FetchStrategy::RowGroup
+        );
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                true,
+                IoHints::REMOTE,
+                &mixed,
+                &full,
+                None,
+                &empty,
+            ),
+            FetchStrategy::FilterFirst
+        );
     }
 }
