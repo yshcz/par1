@@ -34,6 +34,7 @@ mod spare;
 
 pub use compact::{compact_bytes_in_place, compact_bytes_into};
 pub use layout::MAX_BUF_ALIGN;
+pub(crate) use layout::MAX_BUF_ALIGN_LOG2;
 use layout::max_cap_for_align;
 pub use raw::{BufOwner, InitBuf, IrBuf, RawBuf};
 pub use spare::{SliceBatch, SpareSlice, StackBuf, with_spare};

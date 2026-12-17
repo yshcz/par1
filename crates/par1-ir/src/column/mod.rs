@@ -12,15 +12,15 @@ use std::fmt;
 use std::mem;
 use std::sync::Arc;
 
-use crate::bit::get_bit;
-use crate::buffer::{BufPool, PoolSlot, RawBuf};
+use crate::bit::{check_bit_range, get_bit};
+use crate::buffer::{BufPool, MAX_BUF_ALIGN_LOG2, PoolSlot, RawBuf};
 pub use crate::buffer::{DictId, IrBuf};
 use crate::error::{IrError, Result};
 use crate::mask::BitSlice;
 use crate::offset::{ListViewRanges, Offset, Offsets, alloc_zero_typed};
 pub use crate::scalar::{DayTime, Int256, MonthDayNano, Pod, Scalar};
 use crate::schema::{DictKey, IrField, IrType, MAX_TYPE_DEPTH, align_log2_of, fixed_layout_of};
-use crate::validity::{Validity, check_bit_range};
+use crate::validity::Validity;
 use crate::values::{BinaryValues, BinaryViews, Utf8Values, Utf8Views};
 
 #[derive(Debug)]
@@ -1250,8 +1250,6 @@ fn check_scaled_end(
     Ok(())
 }
 
-const MAX_FIXED_ALIGN_LOG2: u8 = 6;
-
 fn check_fixed_layout(
     width: u32,
     align_log2: u8,
@@ -1259,7 +1257,7 @@ fn check_fixed_layout(
     offset: usize,
     len: usize,
 ) -> Result<()> {
-    if align_log2 > MAX_FIXED_ALIGN_LOG2 {
+    if align_log2 > MAX_BUF_ALIGN_LOG2 {
         return Err(IrError::invalid("fixed column alignment exceeds maximum"));
     }
     let align = 1usize << align_log2;

@@ -39,30 +39,15 @@ impl<'a> WordMask<'a> {
         }
     }
 
-    /// Attaches a caller-verified count of set (`1`) bits for this window
-    /// without recounting in release builds.
-    ///
-    /// # Safety
-    ///
-    /// `valid` must equal the exact number of set (`1`) bits in this window
-    /// (`self.count_range(0, self.len())`).
+    /// Ensures the cached set-bit count is verified, returning `self` unchanged
+    /// in O(1) when already verified or counting the window once otherwise.
     #[inline]
     #[must_use]
-    #[expect(
-        unsafe_code,
-        reason = "attaches a caller-verified popcount without rescanning the mask window"
-    )]
-    pub unsafe fn with_valid_unchecked(self, valid: usize) -> Self {
-        #[cfg(debug_assertions)]
-        {
-            let actual = (0..self.len)
-                .filter(|&i| {
-                    let bit = self.bit_offset + i;
-                    (self.words[bit / 64] >> (bit % 64)) & 1 != 0
-                })
-                .count();
-            assert_eq!(valid, actual);
+    pub fn verify(self) -> Self {
+        if self.count.is_verified() {
+            return self;
         }
+        let valid = self.count_range(0, self.len);
         Self {
             count: BitCount::new_verified(valid),
             ..self

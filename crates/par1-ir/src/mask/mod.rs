@@ -151,10 +151,6 @@ pub fn prefix_with_values(
 }
 
 #[cfg(test)]
-#[expect(
-    unsafe_code,
-    reason = "exercises BitSlice unchecked count constructors"
-)]
 mod tests {
     use super::*;
     use rand::prelude::*;
@@ -193,10 +189,13 @@ mod tests {
         assert!(BitSlice::try_new(&bits, 16, 1).is_err());
         assert!(BitSlice::try_new(&bits, usize::MAX, 1).is_err());
         assert!(BitSlice::try_new(&bits, 0, 17).is_err());
-        // SAFETY: `9 > 8` is rejected before the count is trusted.
-        assert!(unsafe { BitSlice::with_valid_unchecked(&bits, 0, 8, 9) }.is_err());
-        // SAFETY: all 8 bits of `bits[0]` (`0xFF`) are set.
-        assert!(unsafe { BitSlice::with_valid_unchecked(&bits, 0, 8, 8) }.is_ok());
+        assert_eq!(
+            BitSlice::try_new(&bits, 0, 8)
+                .unwrap()
+                .verify()
+                .known_valid_count(),
+            Some(8)
+        );
         assert!(BitSlice::try_new(&[], 0, 0).is_ok());
     }
 
@@ -263,16 +262,9 @@ mod tests {
             assert_eq!(valid_runs(None, 0).next(), None);
 
             if window_len > 0 {
-                // SAFETY: `window_valid` was counted directly from `window_bits`.
-                let known = unsafe {
-                    BitSlice::with_valid_unchecked(
-                        bytes.as_slice(),
-                        offset + start,
-                        window_len,
-                        window_valid,
-                    )
-                }
-                .unwrap();
+                let known = BitSlice::try_new(bytes.as_slice(), offset + start, window_len)
+                    .unwrap()
+                    .verify();
                 assert_eq!(known.valid_count(), window_valid);
                 assert_eq!(known.known_valid_count(), Some(window_valid));
             }
