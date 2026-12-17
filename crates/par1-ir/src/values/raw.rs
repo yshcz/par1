@@ -1,185 +1,13 @@
-//! Private-field invariant core and validation logic for [`ByteValues`] and
-//! [`ByteViews`].
+//! Private-field invariant core for [`ByteValues`] and [`ByteViews`].
 
-use std::fmt;
 use std::marker::PhantomData;
 
+use super::mode::{Binary, ByteMode, Utf8};
+use super::validate::{validate_values, validate_views, view_bytes};
 use crate::buffer::{IrBuf, RawBuf};
 use crate::error::{IrError, Result};
 use crate::offset::{Offset, Offsets, alloc_zero_typed};
 use crate::scalar::Scalar;
-
-mod sealed {
-    use super::*;
-
-    pub trait Sealed {
-        fn validate_values<O: Offset + Scalar>(offsets: &Offsets<O>, values: &RawBuf)
-        -> Result<()>;
-        fn validate_views(
-            views: &IrBuf<u128>,
-            buffers: &[RawBuf],
-            offset: usize,
-            len: usize,
-        ) -> Result<()>;
-    }
-}
-
-/// Marker type for raw, unvalidated byte payloads in [`ByteValues`] and
-/// [`ByteViews`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Bytes;
-
-/// Marker type for UTF-8 validated payloads in [`ByteValues`] and
-/// [`ByteViews`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Utf8;
-
-/// Payload validation mode for [`ByteValues`] and [`ByteViews`], sealed to
-/// [`Bytes`] and [`Utf8`].
-pub trait ByteMode: sealed::Sealed + Copy + fmt::Debug + Send + Sync + 'static {}
-
-fn validate_offset_bounds<O: Offset + Scalar>(offsets: &Offsets<O>, values: &RawBuf) -> Result<()> {
-    let last = offsets.last_usize();
-    if last > values.len() {
-        return Err(IrError::row_range("binary values", 0, last, values.len()));
-    }
-    Ok(())
-}
-
-fn validate_utf8_values<O: Offset + Scalar>(offsets: &Offsets<O>, values: &RawBuf) -> Result<()> {
-    validate_offset_bounds(offsets, values)?;
-    let start = offsets.first_usize();
-    let end = offsets.last_usize();
-    let bytes = values.as_bytes();
-    let span = std::str::from_utf8(&bytes[start..end])
-        .map_err(|_| IrError::invalid("utf8 leaf contains invalid UTF-8 bytes"))?;
-    for &raw in offsets.as_slice() {
-        let rel = raw.as_usize() - start;
-        if !span.is_char_boundary(rel) {
-            return Err(IrError::invalid(
-                "utf8 leaf offset does not lie on a character boundary",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_views<const UTF8: bool>(
-    views: &IrBuf<u128>,
-    buffers: &[RawBuf],
-    offset: usize,
-    len: usize,
-) -> Result<()> {
-    let Some(end) = offset.checked_add(len) else {
-        return Err(IrError::row_range("byte views", offset, len, views.len()));
-    };
-    if end > views.len() {
-        return Err(IrError::row_range("byte views", offset, len, views.len()));
-    }
-    for &view in &views.as_slice()[offset..end] {
-        let raw = view.to_le_bytes();
-        let raw_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        if raw_len > i32::MAX as u32 {
-            return Err(IrError::invalid("byte view length exceeds i32::MAX"));
-        }
-        let byte_len = usize::try_from(raw_len)
-            .map_err(|_| IrError::invalid("byte view length exceeds usize"))?;
-        let payload = if raw_len <= 12 {
-            if raw[4 + byte_len..16].iter().any(|&b| b != 0) {
-                return Err(IrError::invalid(
-                    "inline byte view tail padding is non-zero",
-                ));
-            }
-            &raw[4..4 + byte_len]
-        } else {
-            let buf_idx_raw = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-            let buf_idx = usize::try_from(buf_idx_raw)
-                .map_err(|_| IrError::invalid("byte view buffer index is negative"))?;
-            let buf = buffers
-                .get(buf_idx)
-                .ok_or_else(|| IrError::invalid("byte view buffer index out of bounds"))?
-                .as_bytes();
-            let buf_off_raw = i32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
-            let buf_off = u64::try_from(buf_off_raw)
-                .map_err(|_| IrError::invalid("byte view offset is negative"))?;
-            let buf_end = buf_off
-                .checked_add(u64::from(raw_len))
-                .ok_or_else(|| IrError::invalid("byte view range overflows u64"))?;
-            let start = usize::try_from(buf_off)
-                .map_err(|_| IrError::invalid("byte view offset exceeds usize"))?;
-            let stop = usize::try_from(buf_end)
-                .map_err(|_| IrError::invalid("byte view end exceeds usize"))?;
-            let slice = buf
-                .get(start..stop)
-                .ok_or_else(|| IrError::invalid("byte view range exceeds backing buffer"))?;
-            if slice[..4] != raw[4..8] {
-                return Err(IrError::invalid(
-                    "byte view prefix does not match target bytes",
-                ));
-            }
-            slice
-        };
-        if UTF8 && std::str::from_utf8(payload).is_err() {
-            return Err(IrError::invalid("utf8 view contains invalid UTF-8 bytes"));
-        }
-    }
-    Ok(())
-}
-
-#[inline]
-pub(super) fn view_bytes<'a>(
-    views: &'a IrBuf<u128>,
-    buffers: &'a [RawBuf],
-    slot: usize,
-) -> &'a [u8] {
-    const {
-        assert!(cfg!(target_endian = "little"));
-    }
-    let raw = views.as_slice()[slot].to_le_bytes();
-    let len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-    if len <= 12 {
-        let byte_start = slot * 16 + 4;
-        &views.as_raw().as_bytes()[byte_start..byte_start + len]
-    } else {
-        let buf_idx = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
-        let buf_off = i32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
-        &buffers[buf_idx].as_bytes()[buf_off..buf_off + len]
-    }
-}
-
-impl sealed::Sealed for Bytes {
-    fn validate_values<O: Offset + Scalar>(offsets: &Offsets<O>, values: &RawBuf) -> Result<()> {
-        validate_offset_bounds(offsets, values)
-    }
-
-    fn validate_views(
-        views: &IrBuf<u128>,
-        buffers: &[RawBuf],
-        offset: usize,
-        len: usize,
-    ) -> Result<()> {
-        validate_views::<false>(views, buffers, offset, len)
-    }
-}
-
-impl ByteMode for Bytes {}
-
-impl sealed::Sealed for Utf8 {
-    fn validate_values<O: Offset + Scalar>(offsets: &Offsets<O>, values: &RawBuf) -> Result<()> {
-        validate_utf8_values(offsets, values)
-    }
-
-    fn validate_views(
-        views: &IrBuf<u128>,
-        buffers: &[RawBuf],
-        offset: usize,
-        len: usize,
-    ) -> Result<()> {
-        validate_views::<true>(views, buffers, offset, len)
-    }
-}
-
-impl ByteMode for Utf8 {}
 
 #[derive(Debug, Clone)]
 struct RawByteValues<O: Offset + Scalar> {
@@ -200,30 +28,13 @@ pub struct ByteValues<O: Offset + Scalar, M: ByteMode> {
 }
 
 /// Offset-delimited binary payload (`offsets.last_usize() <= values.len()`).
-pub type BinaryValues<O> = ByteValues<O, Bytes>;
+pub type BinaryValues<O> = ByteValues<O, Binary>;
 
 /// Offset-delimited UTF-8 string payload (`offsets.last_usize() <= values.len()`,
 /// with valid UTF-8 and character-boundary offsets).
 pub type Utf8Values<O> = ByteValues<O, Utf8>;
 
 impl<O: Offset + Scalar, M: ByteMode> ByteValues<O, M> {
-    /// Creates `len` empty byte/UTF-8 entries backed by zero offsets and an
-    /// empty payload buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::Count`] if `len + 1` overflows or
-    /// allocation fails.
-    pub fn zeros(len: usize) -> Result<Self> {
-        Ok(Self {
-            inner: RawByteValues {
-                offsets: Offsets::zeros(len)?,
-                values: RawBuf::empty(),
-            },
-            _mode: PhantomData,
-        })
-    }
-
     /// Validates offset containment and, for [`Utf8`], UTF-8 validity and
     /// character boundaries across the full active span.
     ///
@@ -232,7 +43,7 @@ impl<O: Offset + Scalar, M: ByteMode> ByteValues<O, M> {
     /// Returns [`crate::IrErrorKind::RowRange`] if `offsets.last_usize() > values.len()`,
     /// or [`crate::IrErrorKind::Invalid`] if UTF-8 validation fails for [`Utf8`].
     pub fn try_new(offsets: Offsets<O>, values: RawBuf) -> Result<Self> {
-        M::validate_values(&offsets, &values)?;
+        validate_values(&offsets, &values, M::IS_UTF8)?;
         Ok(Self {
             inner: RawByteValues { offsets, values },
             _mode: PhantomData,
@@ -255,7 +66,7 @@ impl<O: Offset + Scalar, M: ByteMode> ByteValues<O, M> {
     )]
     pub unsafe fn new_unchecked(offsets: Offsets<O>, values: RawBuf) -> Self {
         debug_assert!(
-            M::validate_values(&offsets, &values).is_ok(),
+            validate_values(&offsets, &values, M::IS_UTF8).is_ok(),
             "ByteValues::new_unchecked precondition violated"
         );
         Self {
@@ -269,23 +80,13 @@ impl<O: Offset + Scalar, M: ByteMode> ByteValues<O, M> {
     #[must_use]
     #[expect(
         unsafe_code,
-        reason = "borrows repr(transparent) ByteValues with marker weakened to Bytes"
+        reason = "borrows repr(transparent) ByteValues with marker weakened to Binary"
     )]
     pub fn as_binary(&self) -> &BinaryValues<O> {
         // SAFETY: [invariant] `ByteValues<O, M>` is `#[repr(transparent)]` over
-        // `RawByteValues<O>` for every `M: ByteMode`, and `Bytes` imposes no
+        // `RawByteValues<O>` for every `M: ByteMode`, and `Binary` imposes no
         // invariant beyond offset containment.
         unsafe { &*std::ptr::from_ref(&self.inner).cast::<BinaryValues<O>>() }
-    }
-
-    /// Weakens this leaf into a [`BinaryValues`] without copying or scanning.
-    #[inline]
-    #[must_use]
-    pub fn into_binary(self) -> BinaryValues<O> {
-        ByteValues {
-            inner: self.inner,
-            _mode: PhantomData,
-        }
     }
 
     /// Byte offsets bounding each entry.
@@ -300,22 +101,6 @@ impl<O: Offset + Scalar, M: ByteMode> ByteValues<O, M> {
     #[must_use]
     pub const fn values(&self) -> &RawBuf {
         &self.inner.values
-    }
-
-    /// Narrows the active window in O(1).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::RowRange`] if out of bounds.
-    #[inline]
-    pub fn slice(&self, start: usize, len: usize) -> Result<Self> {
-        Ok(Self {
-            inner: RawByteValues {
-                offsets: self.inner.offsets.slice(start, len)?,
-                values: self.inner.values.clone(),
-            },
-            _mode: PhantomData,
-        })
     }
 
     /// Narrows the active window by value in O(1) without promoting buffers.
@@ -379,7 +164,7 @@ pub struct ByteViews<M: ByteMode> {
 
 /// 16-byte inline-or-referenced binary views and their backing buffers
 /// (including zeroed null slots).
-pub type BinaryViews = ByteViews<Bytes>;
+pub type BinaryViews = ByteViews<Binary>;
 
 /// 16-byte inline-or-referenced UTF-8 string views and their backing buffers
 /// (including zeroed null slots).
@@ -405,21 +190,6 @@ impl<M: ByteMode> ByteViews<M> {
         })
     }
 
-    /// Creates a zero-row byte-view payload with no allocations.
-    #[inline]
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            inner: RawByteViews {
-                views: IrBuf::empty(),
-                buffers: Box::new([]),
-                offset: 0,
-                len: 0,
-            },
-            _mode: PhantomData,
-        }
-    }
-
     /// Validates every view descriptor (and its UTF-8 bytes when `M` is
     /// [`Utf8`]) in `views[offset..offset + len]`.
     ///
@@ -432,7 +202,7 @@ impl<M: ByteMode> ByteViews<M> {
         offset: usize,
         len: usize,
     ) -> Result<Self> {
-        M::validate_views(&views, &buffers, offset, len)?;
+        validate_views(&views, &buffers, offset, len, M::IS_UTF8)?;
         Ok(Self {
             inner: RawByteViews {
                 views,
@@ -468,7 +238,7 @@ impl<M: ByteMode> ByteViews<M> {
         len: usize,
     ) -> Self {
         debug_assert!(
-            M::validate_views(&views, &buffers, offset, len).is_ok(),
+            validate_views(&views, &buffers, offset, len, M::IS_UTF8).is_ok(),
             "ByteViews::new_unchecked precondition violated"
         );
         Self {
@@ -487,11 +257,11 @@ impl<M: ByteMode> ByteViews<M> {
     #[must_use]
     #[expect(
         unsafe_code,
-        reason = "borrows repr(transparent) ByteViews with marker weakened to Bytes"
+        reason = "borrows repr(transparent) ByteViews with marker weakened to Binary"
     )]
     pub fn as_binary(&self) -> &BinaryViews {
         // SAFETY: [invariant] `ByteViews<M>` is `#[repr(transparent)]` over
-        // `RawByteViews` for every `M: ByteMode`, and `Bytes` imposes no UTF-8
+        // `RawByteViews` for every `M: ByteMode`, and `Binary` imposes no UTF-8
         // invariant.
         unsafe { &*std::ptr::from_ref(&self.inner).cast::<BinaryViews>() }
     }
@@ -532,35 +302,6 @@ impl<M: ByteMode> ByteViews<M> {
     #[must_use]
     pub const fn len(&self) -> usize {
         self.inner.len
-    }
-
-    /// Narrows the active window in O(1).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::RowRange`] if out of bounds.
-    #[inline]
-    pub fn slice(&self, start: usize, len: usize) -> Result<Self> {
-        if start
-            .checked_add(len)
-            .is_none_or(|end| end > self.inner.len)
-        {
-            return Err(IrError::row_range(
-                "byte views slice",
-                start,
-                len,
-                self.inner.len,
-            ));
-        }
-        Ok(Self {
-            inner: RawByteViews {
-                views: self.inner.views.clone(),
-                buffers: self.inner.buffers.clone(),
-                offset: self.inner.offset + start,
-                len,
-            },
-            _mode: PhantomData,
-        })
     }
 
     /// Narrows the active window by value in O(1) without promoting buffers.

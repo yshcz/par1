@@ -3,12 +3,14 @@
 //!
 //! - **Schemas** ([`schema`]): [`IrSchema`], [`IrField`], and [`IrType`]
 //!   describe logical column types and Parquet-to-batch field mappings.
-//! - **Data** ([`batch`], [`column`](mod@column), [`values`], [`offset`]): [`IrBatch`]
-//!   pairs a shared schema with owned [`IrColumn`] trees backed by typed
-//!   payloads (`BinaryValues`, `Utf8Values`, `BinaryViews`, `Utf8Views`,
-//!   `Dictionary`) and indexing buffers (`Offsets`, `ListViewRanges`).
-//!   Structural and content invariants are checked on construction via
-//!   `try_new`.
+//! - **Scalars & Data** ([`scalar`], [`batch`], [`column`](mod@column),
+//!   [`values`], [`offset`]): [`Scalar`] and [`Pod`] define padding-free
+//!   fixed-width element representations (including `Int256` and calendar
+//!   intervals). [`IrBatch`] pairs a shared schema with owned [`IrColumn`]
+//!   trees backed by typed payloads (`BinaryValues`, `Utf8Values`,
+//!   `BinaryViews`, `Utf8Views`, `Dictionary`) and indexing buffers
+//!   (`Offsets`, `ListViewRanges`). Structural and content invariants are
+//!   checked on construction via `try_new`.
 //! - **Buffers** ([`buffer`]): [`RawBuf`] and [`IrBuf`] hold immutable
 //!   contiguous memory with deferred reference counting, alongside [`InitBuf`],
 //!   [`BufPool`], and [`ColumnPool`] for aligned buffer reuse.
@@ -19,8 +21,11 @@
 //!     result), constructed with [`BitBuilder`].
 //!   - [`Validity`] wraps a non-empty [`BitBuf`] for column null bitmaps,
 //!     normalized to `None` when a column has no nulls.
-//!   - [`bit`] holds low-level word-chunk, run iterators, and
-//!     [`bit::BitWordWriter`].
+//!   - [`bit`] holds low-level word-chunk, run, and index iterators,
+//!     [`bit::WordMask`], and [`bit::BitWordWriter`].
+//! - **Predicates** ([`pred`]): column-filter AST types (`ColFilter`,
+//!   `ColumnPred`, `ColumnTarget`, `ScalarValue`) shared between row codecs and
+//!   the reader.
 //!
 //! Runtime dependencies are limited to [`par1_format`] and [`bytes`]. External
 //! adapters such as `par1-arrow` sit above this crate and share its buffers
@@ -52,8 +57,8 @@ pub use buffer::{BufOwner, BufPool, ColumnPool, DictId, InitBuf, IrBuf, RawBuf};
 pub use column::{DictKeys, DictKeysRef, Dictionary, IrColumn, IrData, SharedDict};
 pub use error::{IrError, IrErrorKind, Result};
 pub use mask::BitSlice;
-pub use offset::{ListViewRanges, Offset, Offsets};
-pub use scalar::Pod;
+pub use offset::{ListViewRanges, Offset, OffsetSlice, Offsets};
+pub use scalar::{Pod, Scalar};
 pub use schema::{DictKey, IrField, IrMap, IrSchema, IrType};
 pub use validity::Validity;
 pub use values::{BinaryValues, BinaryViews, Utf8Values, Utf8Views};
