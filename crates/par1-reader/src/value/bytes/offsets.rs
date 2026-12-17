@@ -3,11 +3,12 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
-use par1_ir::buffer::{ColumnPool, RawBuf};
+use par1_ir::buffer::{ColumnPool, IrBuf, RawBuf};
+use par1_ir::offset::Offsets as IrOffsets;
+use par1_ir::values::{BinaryValues, Utf8Values};
 use par1_ir::{IrColumn, Validity};
 use par1_kernel::dict::gather::{OffsetDictionary, decode_dict_bytes};
 use par1_kernel::plain::decode_bytes::{Taken, decode_offsets, each};
-use par1_kernel::rle::HybridDecoder;
 use par1_kernel::spread::spread_offsets_in_place;
 use par1_kernel::utf8::validate_run;
 
@@ -20,15 +21,40 @@ use super::{
 use crate::page::PageBuffer;
 use crate::selection::MaskSlice;
 use crate::value::{
-    ByteValues, DecodeCtl, DictCtl, DictEmit, Indices, Lossy, MaskedStep, PageCtl, Slots,
-    ValueDecoder, ValueMask, Values, check_nulls_len, default_dictionary_column,
-    finish_masked_slots, indices, reserve, rest, select_dict_values, skip_empty_masked,
+    BoundValues, ByteValues, ByteValuesState, DecodeCtl, DictCtl, DictEmit, Indices, IndicesState,
+    Lossy, MaskedStep, PageCtl, Slots, ValueDecoder, ValueMask, Values, check_nulls_len,
+    default_dictionary_column, finish_masked_slots, indices, reserve, rest, select_dict_values,
+    skip_empty_masked,
 };
 
-pub(crate) trait ByteOffset: par1_ir::Offset + par1_ir::column::Scalar {}
+pub(crate) trait ByteOffset: par1_ir::Offset + par1_ir::column::Scalar {
+    fn into_utf8_column(leaf: Utf8Values<Self>, nulls: Option<Validity>) -> Result<IrColumn>;
+    fn into_binary_column(leaf: BinaryValues<Self>, nulls: Option<Validity>) -> Result<IrColumn>;
+}
 
-impl ByteOffset for i32 {}
-impl ByteOffset for i64 {}
+impl ByteOffset for i32 {
+    #[inline]
+    fn into_utf8_column(leaf: Utf8Values<Self>, nulls: Option<Validity>) -> Result<IrColumn> {
+        Ok(IrColumn::from_utf8(leaf, nulls)?)
+    }
+
+    #[inline]
+    fn into_binary_column(leaf: BinaryValues<Self>, nulls: Option<Validity>) -> Result<IrColumn> {
+        Ok(IrColumn::from_binary(leaf, nulls)?)
+    }
+}
+
+impl ByteOffset for i64 {
+    #[inline]
+    fn into_utf8_column(leaf: Utf8Values<Self>, nulls: Option<Validity>) -> Result<IrColumn> {
+        Ok(IrColumn::from_large_utf8(leaf, nulls)?)
+    }
+
+    #[inline]
+    fn into_binary_column(leaf: BinaryValues<Self>, nulls: Option<Validity>) -> Result<IrColumn> {
+        Ok(IrColumn::from_large_binary(leaf, nulls)?)
+    }
+}
 
 /// Largest offset `O` can represent.
 #[inline]
@@ -103,12 +129,7 @@ impl<O: ByteOffset> Offsets<O> {
     /// Spreads the `taken` values a [`ValueDecoder::spaced`] call appended after
     /// the offsets of `start` slots to the slots of `slots` they fill, and
     /// returns how many those are.
-    pub(super) fn spread(
-        &mut self,
-        start: usize,
-        slots: &Slots<'_>,
-        taken: usize,
-    ) -> Result<usize> {
+    fn spread(&mut self, start: usize, slots: &Slots<'_>, taken: usize) -> Result<usize> {
         let rows = rows_taken(slots, taken);
         spread_offsets_in_place(&mut self.offsets, start, &slots.validity(rows)?)?;
         Ok(rows)
@@ -162,7 +183,7 @@ impl<O: ByteOffset> Offsets<O> {
         // batch at once. Dictionary indices do not tell the bytes they
         // select, which grow the buffer as they come.
         if let Values::Plain { data, pos } = values {
-            let supply = page_supply(rest(data, *pos).len(), n, page.rows_left);
+            let supply = page_supply(rest(data, *pos).len(), n, page.rows_left());
             reserve(
                 &mut self.values,
                 supply.min(room).saturating_add(COPY_SLACK),
@@ -352,7 +373,7 @@ impl<O: ByteOffset> Offsets<O> {
     /// Appends one non-null value slice to `self`, checking `limit` (and
     /// allowing one value up to `max_offset::<O>()` when the batch is empty)
     /// and validating UTF-8 immediately or in the caller's run.
-    pub(super) fn push_strict_value(
+    fn push_strict_value(
         &mut self,
         slice: &[u8],
         limit: usize,
@@ -385,54 +406,72 @@ impl<O: ByteOffset> Offsets<O> {
             .push(<O as par1_ir::Offset>::usize_as(self.values.len()));
         Ok(DictEmit::Continue)
     }
+
+    #[cfg(test)]
+    pub(super) fn test_push_strict_value(
+        &mut self,
+        slice: &[u8],
+        limit: usize,
+        check_utf8: Utf8Check,
+    ) -> Result<DictEmit> {
+        self.push_strict_value(slice, limit, check_utf8)
+    }
 }
 
 impl<O: ByteOffset> ValueDecoder for Offsets<O> {
     type Dict = OffsetDictionary<i32>;
-    type Encoded<'a> = Indices<'a, OffsetDictionary<i32>>;
-    type Other<'a> = ByteValues<'a>;
+    type Encoded = IndicesState<OffsetDictionary<i32>>;
+    type Other = ByteValuesState;
 
-    fn encoded<'a>(
+    fn encoded(
         &self,
         encoding: Encoding,
-        section: &'a [u8],
+        section: &[u8],
         dictionary: DictCtl<'_>,
-    ) -> Option<Result<Self::Encoded<'a>>> {
+    ) -> Option<Result<Self::Encoded>> {
         indices(encoding, section, dictionary, |page, n| {
             self.dictionary(page, n)
         })
     }
 
-    fn other<'a>(&self, encoding: Encoding, section: &'a [u8]) -> Option<Result<ByteValues<'a>>> {
-        ByteValues::new(encoding, section)
+    fn other(&self, encoding: Encoding, section: &[u8]) -> Option<Result<ByteValuesState>> {
+        ByteValuesState::new(encoding, section)
     }
 
     fn reserve(&mut self, rows: usize) -> Result<()> {
         reserve(&mut self.offsets, rows)
     }
 
-    fn dense<'a>(
+    fn dense(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut BoundValues<'_, Self>,
         page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
+        let (saved_offsets, saved_values) = (self.offsets.len(), self.values.len());
         match self.dense_strict(values, page, n) {
             Ok(taken) => Ok(taken),
-            Err(err) if self.utf8.is_replace() => self.replace_dense(values, n, err),
-            Err(err) => Err(err),
+            Err(err) => {
+                self.offsets.truncate(saved_offsets);
+                self.values.truncate(saved_values);
+                if self.utf8.is_replace() {
+                    self.replace_dense(values, n, err)
+                } else {
+                    Err(err)
+                }
+            }
         }
     }
 
-    fn spaced<'a>(
+    fn spaced(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut BoundValues<'_, Self>,
         page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
         // The offsets end with the start of the next value
         let start = self.offsets.len() - 1;
-        let taken = self.dense(values, page, slots.valid)?;
+        let taken = self.dense(values, page, slots.valid())?;
         self.spread(start, slots, taken)
     }
 
@@ -443,11 +482,7 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         Ok(())
     }
 
-    fn skip<'a>(
-        &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        n: usize,
-    ) -> Result<()> {
+    fn skip(&mut self, values: &mut BoundValues<'_, Self>, n: usize) -> Result<()> {
         skip_values(values, n)
     }
 
@@ -493,26 +528,24 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
             .checked_sub(1)
             .expect("offsets seeded with zero");
         check_nulls_len(len, nulls.as_ref())?;
-        // SAFETY: the offset decoder appends monotonically non-decreasing offsets
-        // starting from zero and bounded by `values.len()`; when `self.utf8`,
-        // every value was already validated and split on UTF-8 boundaries.
-        unsafe {
-            crate::col_ops::gather::build_bytes_column(
-                self.utf8.is_utf8(),
-                offsets,
-                RawBuf::from_vec(values),
-                len,
-                nulls,
-            )
-        }
-    }
-
-    fn dictionary_indices_mut<'a, 'b>(
-        values: &'b mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-    ) -> Option<&'b mut HybridDecoder<'a>> {
-        match values {
-            Values::Encoded(Indices { indices, .. }) => Some(indices),
-            _ => None,
+        let values = RawBuf::from_vec(values);
+        let offsets = IrOffsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
+        if self.utf8.is_utf8() {
+            if offsets.as_slice()[len].as_usize() > values.len() {
+                return Err(ParquetError::general("invalid byte offsets"));
+            }
+            // SAFETY: [invariant] `offsets` was verified non-negative,
+            // monotonic, `len + 1` elements long, and bounded by
+            // `values.len()`, and the decoder validated every UTF-8 slice and
+            // character boundary as bytes were appended.
+            #[expect(
+                unsafe_code,
+                reason = "avoids re-validating already verified UTF-8 byte offsets"
+            )]
+            let leaf = unsafe { Utf8Values::new_unchecked(offsets, values) };
+            O::into_utf8_column(leaf, nulls)
+        } else {
+            O::into_binary_column(BinaryValues::try_new(offsets, values)?, nulls)
         }
     }
 
@@ -528,17 +561,13 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         res
     }
 
-    fn can_select_masked<'a>(
-        &self,
-        _values: &Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
-        _sel: &MaskSlice<'_>,
-    ) -> bool {
+    fn can_select_masked(&self, _values: &BoundValues<'_, Self>, _sel: &MaskSlice<'_>) -> bool {
         true
     }
 
-    fn decode_masked<'a>(
+    fn decode_masked(
         &mut self,
-        values: &mut Values<'a, Self::Encoded<'a>, Self::Other<'a>>,
+        values: &mut BoundValues<'_, Self>,
         mask: &ValueMask<'_>,
         ctl: &mut DecodeCtl<'_>,
     ) -> Result<MaskedStep> {
@@ -548,8 +577,8 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         reserve(&mut self.offsets, mask.out_slots())?;
         let start = self.offsets.len() - 1;
         let vals = &mask.vals;
+        let (saved_offsets, saved_values) = (self.offsets.len(), self.values.len());
         let taken = if self.utf8.is_replace() && !matches!(values, Values::Encoded(_)) {
-            let (saved_offsets, saved_values) = (self.offsets.len(), self.values.len());
             let snap = ValueSnapshot::capture(values);
             match self.decode_masked_strict(values, vals, ctl.scratch_keys) {
                 Ok(taken) => taken,
@@ -561,7 +590,14 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
                 }
             }
         } else {
-            self.decode_masked_strict(values, vals, ctl.scratch_keys)?
+            match self.decode_masked_strict(values, vals, ctl.scratch_keys) {
+                Ok(taken) => taken,
+                Err(err) => {
+                    self.offsets.truncate(saved_offsets);
+                    self.values.truncate(saved_values);
+                    return Err(err);
+                }
+            }
         };
         finish_masked_slots(mask, ctl, taken, |slots, t| self.spread(start, slots, t))
     }

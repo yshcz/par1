@@ -135,12 +135,12 @@ pub(super) fn match_raw_plain_dict_bytes(
             for i in 0..count {
                 let frame =
                     read_plain_entry(body, chunk_start, pos, &masked_prefixes[..nm], utf8_mode)?;
-                if frame.len as usize == rhs_len && &body[frame.start..frame.end] == rhs {
+                if frame.len() as usize == rhs_len && &body[frame.start()..frame.end()] == rhs {
                     raw_match[i / 64] |= 1u64 << (i % 64);
                 }
                 masked_prefixes[nm] = pos - chunk_start;
-                nm += usize::from(frame.len & 0x8080_8080 != 0);
-                pos = frame.end;
+                nm += usize::from(frame.len() & 0x8080_8080 != 0);
+                pos = frame.end();
             }
             let chunk = &body[chunk_start..pos];
             if utf8_mode.is_utf8() && !validate_masked_u32(chunk, &masked_prefixes[..nm]) {
@@ -155,10 +155,10 @@ pub(super) fn match_raw_plain_dict_bytes(
         for slot in &mut val_ends[..count] {
             let frame =
                 read_plain_entry(body, chunk_start, pos, &masked_prefixes[..nm], utf8_mode)?;
-            *slot = frame.end - chunk_start;
+            *slot = frame.end() - chunk_start;
             masked_prefixes[nm] = pos - chunk_start;
-            nm += usize::from(frame.len & 0x8080_8080 != 0);
-            pos = frame.end;
+            nm += usize::from(frame.len() & 0x8080_8080 != 0);
+            pos = frame.end();
         }
 
         let chunk = &body[chunk_start..pos];

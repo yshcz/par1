@@ -1,6 +1,6 @@
 //! Private-field invariant core for [`BitBuf`] and [`Validity`].
 
-use crate::bit::{BitCount, bytes_for_bits, check_bit_range, count_set_bits};
+use crate::bit::{BitCount, bytes_for_bits, count_set_bits};
 use crate::buffer::RawBuf;
 use crate::error::{IrError, Result};
 use crate::mask::BitSlice;
@@ -177,55 +177,6 @@ pub struct Validity {
 }
 
 impl Validity {
-    /// Validates bit bounds and accepts a caller-supplied exact `null_count`,
-    /// normalizing `0` to `Ok(None)`.
-    ///
-    /// Under `debug_assertions`, the bitmap is recounted and mismatched counts
-    /// trigger a debug assertion failure.
-    ///
-    /// # Safety
-    ///
-    /// `null_count` must equal the exact number of cleared (`0`) bits in
-    /// `[bit_offset, bit_offset + len)` of `bits`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if `len == usize::MAX` or the
-    /// range exceeds `bits`, or [`crate::IrErrorKind::Count`] if
-    /// `null_count > len`.
-    #[expect(
-        unsafe_code,
-        reason = "attaches a caller-verified null count without rescanning the bitmap"
-    )]
-    pub unsafe fn with_null_count_unchecked(
-        bits: RawBuf,
-        bit_offset: usize,
-        len: usize,
-        null_count: usize,
-    ) -> Result<Option<Self>> {
-        if null_count > len {
-            return Err(IrError::count("null count", null_count, len));
-        }
-        if len == usize::MAX {
-            return Err(IrError::bit_range(
-                "validity",
-                bit_offset,
-                len,
-                bits.len().saturating_mul(8),
-            ));
-        }
-        check_bit_range("validity", bits.len(), bit_offset, len)?;
-        let mut buf = BitBuf::try_new(bits, bit_offset, len)?;
-        let valid = len - null_count;
-        debug_assert_eq!(
-            count_set_bits(buf.bits.as_bytes(), bit_offset, len),
-            valid,
-            "verified Validity count did not match bitmap"
-        );
-        buf.count = BitCount::new_verified(valid);
-        Ok(Self::from_bit_buf(buf))
-    }
-
     /// Validates bit bounds and constructs a normalized [`Validity`], reusing
     /// `mask`'s verified set-bit count without rescanning when `raw` and
     /// `bit_offset` refer to the exact same immutable backing bytes and offset

@@ -19,6 +19,7 @@
 
 pub(crate) mod header;
 pub(crate) mod mask;
+mod pinned;
 pub(crate) mod row_aligned;
 mod select;
 pub(crate) mod slot;

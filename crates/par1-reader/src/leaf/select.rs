@@ -21,14 +21,14 @@ use par1_ir::bitmap::BitBuilder;
 use par1_ir::schema::IrType;
 
 use super::header::{GapOutcome, is_plain, no_row_read};
-use super::row_aligned::{CLUSTERED_RUN_MIN, DefSink, RowAlignedLeaf, SkipMode, read_page_on};
+use super::row_aligned::{CLUSTERED_RUN_MIN, DefSink, RowAlignedLeaf, SkipMode};
 use super::slot::{LevelsPage, PageSlot, PageStage, ParsedPage};
 use super::sparse_dict::SparseDictHint;
 use crate::col_ops::compact::compact_column_view;
 use crate::selection::{MaskSlice, MaskSliceRuns, SelectionView, WindowSelection};
-use crate::value::bytes::{page_supply, select_plain_views_direct_pack_from};
+use crate::value::bytes::page_supply;
 use crate::value::extent::{ExtentMask, PageExtent};
-use crate::value::{Batch, BufMode, DynValueDecoder, MAX_RESERVE, MaskedStep, PageCtl, SelectCtl};
+use crate::value::{Batch, BufMode, DynValueDecoder, MAX_RESERVE, MaskedStep};
 
 /// Decodes selected runs (`avg_run >= 32`) directly against a materialized
 /// [`PageSlot`]. Returns `(consumed_in_page, short_read)`.
@@ -46,115 +46,22 @@ fn read_page_clustered(
     runs: MaskSliceRuns<'_>,
     pack_mode: BufMode,
 ) -> Result<(usize, bool)> {
-    let (all_valid, saved_levels) = if !nullable {
-        (true, None)
-    } else {
-        let data = page
-            .as_materialized_mut()
-            .expect("caller guarantees Materialized stage");
-        let levels = data.levels_mut();
-        let saved = levels.clone();
-        if levels.skip_max_runs(span)? == span {
-            (true, Some(saved))
-        } else {
-            *levels = saved;
-            (false, None)
-        }
+    let total_rows = page.total_rows;
+    let rows_consumed = &mut page.rows_consumed;
+    let PageStage::Materialized(data) = &mut page.stage else {
+        unreachable!("caller guarantees Materialized stage");
     };
-
-    let mut pos = 0usize;
-    let mut short_read = false;
-
-    if all_valid {
-        let total_rows = page.total_rows;
-        let rows_consumed = &mut page.rows_consumed;
-        let PageStage::Materialized(data) = &mut page.stage else {
-            unreachable!("caller guarantees Materialized stage");
-        };
-        let (decoders, buffer) = data.pinned.split_mut();
-        let mut ctx = PageCtl {
-            buffer,
-            values_start: data.values_start,
-            id: data.id,
-            rows_left: total_rows - *rows_consumed,
-            buf_mode: pack_mode,
-        };
-        for run in runs {
-            if run.start > pos {
-                let gap = run.start - pos;
-                decoder.skip(decoders.values.as_mut(), gap)?;
-                *rows_consumed += gap;
-                pos = run.start;
-            }
-            let run_len = run.end - run.start;
-            ctx.rows_left = total_rows - *rows_consumed;
-            let got = decoder.dense(decoders.values.as_mut(), &ctx, run_len)?;
-            *rows_consumed += got;
-            batch.valid(got);
-            pos += got;
-            if got < run_len {
-                short_read = true;
-                break;
-            }
-        }
-        if !short_read && pos < span {
-            let trail = span - pos;
-            if trail < total_rows - *rows_consumed {
-                decoder.skip(decoders.values.as_mut(), trail)?;
-            }
-            *rows_consumed += trail;
-            pos = span;
-        }
-        if short_read && let Some(mut saved) = saved_levels {
-            if pos > 0 {
-                saved.skip(pos)?;
-            }
-            decoders.levels = saved;
-        }
-        debug_assert!(*rows_consumed <= total_rows);
-        return Ok((pos, short_read));
-    }
-
-    for run in runs {
-        if run.start > pos {
-            let gap = run.start - pos;
-            let decoders = page
-                .as_materialized_mut()
-                .expect("caller guarantees Materialized stage")
-                .pinned
-                .get_mut();
-            let dense = decoders.levels.count_max(gap)?;
-            if dense > 0 {
-                decoder.skip(decoders.values.as_mut(), dense)?;
-            }
-            page.advance(gap);
-            pos = run.start;
-        }
-        let run_len = run.end - run.start;
-        let got = read_page_on(page, decoder, scratch, batch, true, run_len, pack_mode)?;
-        pos += got;
-        if got < run_len {
-            short_read = true;
-            break;
-        }
-    }
-    if !short_read && pos < span {
-        let trail = span - pos;
-        if trail < page.rows_left() {
-            let decoders = page
-                .as_materialized_mut()
-                .expect("caller guarantees Materialized stage")
-                .pinned
-                .get_mut();
-            let dense = decoders.levels.count_max(trail)?;
-            if dense > 0 {
-                decoder.skip(decoders.values.as_mut(), dense)?;
-            }
-        }
-        page.advance(trail);
-        pos = span;
-    }
-    Ok((pos, short_read))
+    data.read_clustered(
+        decoder,
+        scratch,
+        batch,
+        nullable,
+        total_rows,
+        rows_consumed,
+        span,
+        runs,
+        pack_mode,
+    )
 }
 
 impl<S: DefSink> RowAlignedLeaf<S> {
@@ -285,12 +192,9 @@ impl<S: DefSink> RowAlignedLeaf<S> {
             selected,
             total_rows,
         );
-        let (level_dec, mut source, val_pos) = stream.split_for_read(tile_step);
-        select_plain_views_direct_pack_from(
+        stream.select_plain_views_direct_pack(
+            tile_step,
             S::HAS_LEVELS,
-            level_dec,
-            &mut source,
-            val_pos,
             &sub_active,
             self.core.levels.bits_mut(),
             &mut self.core.batch,
@@ -543,7 +447,7 @@ impl<S: DefSink> RowAlignedLeaf<S> {
                 let page = self.core.page.as_mut().expect("materialized above");
                 let total_rows = page.total_rows;
                 let data = page.as_materialized_mut().expect("materialized above");
-                (total_rows, data.id, data.buffer().len())
+                (total_rows, data.id(), data.buffer().len())
             };
             let pack_mode = self.choose_extent_buf_mode(
                 &demand,
@@ -612,25 +516,16 @@ impl<S: DefSink> RowAlignedLeaf<S> {
                 let page = core.page.as_mut().expect("materialized above");
                 let page_rows_left = page.rows_left();
                 let data = page.as_materialized_mut().expect("materialized above");
-                let (decoders, buffer) = data.pinned.split_mut();
-                let page_ctx = PageCtl {
-                    buffer,
-                    values_start: data.values_start,
-                    id: data.id,
-                    rows_left: page_rows_left,
-                    buf_mode: pack_mode,
-                };
-                let mut select_ctx = SelectCtl {
-                    nullable: S::HAS_LEVELS,
-                    levels: &mut decoders.levels,
-                    page: &page_ctx,
-                    sel: &page_mask,
-                    scratch: core.levels.bits_mut(),
-                    scratch_keys: &mut core.scratch_keys,
-                    batch: &mut core.batch,
-                };
-                core.values
-                    .select_page(decoders.values.as_mut(), &mut select_ctx)?
+                data.select_page(
+                    core.values.as_mut(),
+                    S::HAS_LEVELS,
+                    page_rows_left,
+                    pack_mode,
+                    &page_mask,
+                    core.levels.bits_mut(),
+                    &mut core.scratch_keys,
+                    &mut core.batch,
+                )?
             };
 
             match outcome {
@@ -709,13 +604,5 @@ fn skip_dict_gap(
     let PageStage::DictKeysOpened(dk) = &mut core.page.as_mut().expect("open page").stage else {
         unreachable!("caller verified DictKeysOpened");
     };
-    let dense = if nullable {
-        dk.pinned.get_mut().levels.count_max(gap)?
-    } else {
-        gap
-    };
-    if dense > 0 {
-        dk.skip_values(dense)?;
-    }
-    Ok(())
+    dk.skip_gap(gap, nullable)
 }

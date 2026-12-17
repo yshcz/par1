@@ -8,9 +8,6 @@
 //! adjacent string boundaries, while incurring zero separator overhead on
 //! ASCII-ending strings and enabling bulk SIMD validation across gaps.
 
-use std::mem::MaybeUninit;
-use std::ptr;
-
 use par1_format::errors::{ParquetError, Result};
 use par1_kernel::plain::decode_bytes::view_of;
 use par1_kernel::utf8::validate_run;
@@ -88,7 +85,7 @@ pub(super) fn inline_replaced(value: &[u8]) -> u128 {
 /// Strings of at least [`Self::DIRECT_THRESHOLD`] bytes flush any prior staged
 /// bytes and validate directly in place without copying.
 pub(crate) struct StagedUtf8 {
-    buf: [MaybeUninit<u8>; Self::CAP],
+    buf: [u8; Self::CAP],
     len: usize,
 }
 
@@ -107,12 +104,11 @@ impl StagedUtf8 {
     /// directly without copying into the staging buffer.
     const DIRECT_THRESHOLD: usize = 1024;
 
-    /// Creates an empty staging buffer without zero-initializing its 4 KiB
-    /// backing array.
+    /// Creates an empty zero-initialized staging buffer.
     #[inline]
     pub(crate) const fn new() -> Self {
         Self {
-            buf: [MaybeUninit::uninit(); Self::CAP],
+            buf: [0; Self::CAP],
             len: 0,
         }
     }
@@ -135,10 +131,7 @@ impl StagedUtf8 {
     pub(crate) fn flush(&mut self) -> Result<()> {
         if self.len > 0 {
             let len = std::mem::replace(&mut self.len, 0);
-            // SAFETY: `self.buf[..len]` was strictly initialized by `push`
-            // writes before `self.len` was advanced.
-            let slice = unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), len) };
-            if !validate_run(slice) {
+            if !validate_run(&self.buf[..len]) {
                 return Err(invalid_utf8());
             }
         }
@@ -166,19 +159,10 @@ impl StagedUtf8 {
         if self.len + need > Self::CAP {
             self.flush()?;
         }
-        // SAFETY: `need <= DIRECT_THRESHOLD < Self::CAP`, and after the flush
-        // check above `self.len + need <= Self::CAP`. `slice` and `self.buf`
-        // are non-overlapping because `&mut self` grants unique access.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                slice.as_ptr(),
-                self.buf.as_mut_ptr().add(self.len).cast::<u8>(),
-                n,
-            );
-        }
+        self.buf[self.len..self.len + n].copy_from_slice(slice);
         self.len += n;
         if need_nul {
-            self.buf[self.len].write(0);
+            self.buf[self.len] = 0;
             self.len += 1;
         }
         Ok(())

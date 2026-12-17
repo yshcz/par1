@@ -390,7 +390,7 @@ fn checksums_are_verified() {
                 let bad = Bytes::from(bad);
 
                 let mut reader = chunk.reader_with(bad.clone(), &data_type, &verify).unwrap();
-                // A skip may pass the page without reading it
+                // A skip may pass the page without reading it.
                 if let Err(e) = drain(&mut reader, &mut rng) {
                     match e.kind() {
                         par1_format::errors::ParquetErrorKind::ChecksumMismatch {

@@ -1,17 +1,110 @@
 //! Page-local selection classification ([`PageExtent`] / [`ExtentMask`]) and
 //! byte-view buffer ownership ([`BufMode`]) shared by flat and nested leaves.
 
-use super::BufMode;
 #[cfg(test)]
 pub(crate) use crate::col_ops::retention::MAX_BATCH_PINNED_WASTE_BYTES;
 pub(crate) use crate::col_ops::retention::{
     ViewRetentionBudget, ViewRetentionPolicy, estimate_pinned_bytes,
 };
+use crate::page::PageBuffer;
 use crate::selection::{MaskSlice, MaskSliceRuns, SelectionView};
 
 pub(crate) use par1_ir::values::{
     MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET, checked_view_buf_index, checked_view_offset,
 };
+
+/// How byte-view decoders own long (`> 12B`) string bytes for the current
+/// data page slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BufMode {
+    /// Reference `page.buffer()` directly; if `finish_selected_ir` runs later,
+    /// `compact_sparse_buffers` decides whether to pin or pack it.
+    #[default]
+    Auto,
+    /// Page-lifetime zero-copy mode: pin `page.buffer()` directly and mark its
+    /// slot kept so `compact_sparse_buffers` skips it without scanning or
+    /// copying.
+    Pin,
+    /// Single-pass pack mode: never register `page.buffer()`; copy surviving
+    /// `> 12B` strings directly into a compact pooled arena while L1-hot and
+    /// mark that arena kept.
+    Pack,
+}
+
+/// Control block for the page that values come from.
+#[derive(Clone, Copy)]
+pub(crate) struct PageCtl<'a> {
+    /// The body of the page, levels included.
+    buffer: &'a PageBuffer,
+    /// Where the values section starts in `buffer`.
+    values_start: usize,
+    /// A number unique to the page among the pages of the chunk.
+    id: u64,
+    /// The rows of the page not read yet, those being decoded included: at
+    /// least its values left.
+    rows_left: usize,
+    /// Byte-view buffer ownership mode for this page slice.
+    buf_mode: BufMode,
+}
+
+impl<'a> PageCtl<'a> {
+    #[inline(always)]
+    pub(crate) fn new(
+        buffer: &'a PageBuffer,
+        values_start: usize,
+        id: u64,
+        rows_left: usize,
+        buf_mode: BufMode,
+    ) -> Self {
+        assert!(
+            values_start <= buffer.len(),
+            "page values_start ({values_start}) exceeds buffer length ({})",
+            buffer.len()
+        );
+        Self {
+            buffer,
+            values_start,
+            id,
+            rows_left,
+            buf_mode,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn buffer(&self) -> &'a PageBuffer {
+        self.buffer
+    }
+
+    #[inline(always)]
+    pub(crate) fn values_start(&self) -> usize {
+        self.values_start
+    }
+
+    #[inline(always)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline(always)]
+    pub(crate) fn rows_left(&self) -> usize {
+        self.rows_left
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_rows_left(&mut self, rows_left: usize) {
+        self.rows_left = rows_left;
+    }
+
+    #[inline(always)]
+    pub(crate) fn buf_mode(&self) -> BufMode {
+        self.buf_mode
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_buf_mode(&self, buf_mode: BufMode) -> Self {
+        Self { buf_mode, ..*self }
+    }
+}
 
 /// Page-local selection mask for a slice of `len` rows (or levels) within a
 /// data page.

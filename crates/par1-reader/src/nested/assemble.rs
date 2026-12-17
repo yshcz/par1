@@ -257,8 +257,7 @@ pub(super) fn assemble(
             let entries = IrColumn::from_struct(vec![keys, values], 0, entries_len, None)?;
             check_elements(node, &offsets, &entries)?;
             let len = offsets.len() - 1;
-            // SAFETY: `lists` produces ascending non-negative offsets and `check_elements` verified the end.
-            let offsets = unsafe { Offsets::new_unchecked(IrBuf::from_vec(offsets), 0, len) };
+            let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
             Ok(IrColumn::from_list(offsets, entries, validity)?)
         }
     }
@@ -453,20 +452,16 @@ fn list_array(
                 sizes.extend(offsets.windows(2).map(|w| w[1] - w[0]));
                 let mut trimmed = offsets;
                 trimmed.pop();
-                // SAFETY: `lists` yields monotonic non-negative offsets verified against `values.len()`.
-                let ranges = unsafe {
-                    ListViewRanges::new_unchecked(
-                        IrBuf::from_vec(trimmed),
-                        IrBuf::from_vec(sizes),
-                        0,
-                        len,
-                        values.len(),
-                    )
-                };
+                let ranges = ListViewRanges::try_new(
+                    IrBuf::from_vec(trimmed),
+                    IrBuf::from_vec(sizes),
+                    0,
+                    len,
+                    values.len(),
+                )?;
                 Ok(IrColumn::$from_view(ranges, values, nulls)?)
             } else {
-                // SAFETY: `lists` yields monotonic non-negative offsets verified against `values.len()`.
-                let offsets = unsafe { Offsets::new_unchecked(IrBuf::from_vec(offsets), 0, len) };
+                let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
                 Ok(IrColumn::$from_list(offsets, values, nulls)?)
             }
         }};

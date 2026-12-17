@@ -16,23 +16,28 @@
 //! capped by `MAX_BUILT_BYTES` so dictionary or `DELTA_BYTE_ARRAY` expansion
 //! cannot blow up memory from a tiny compressed page.
 
+mod arena;
 mod buffer_table;
-mod compact;
 mod offsets;
+mod plain_chunk;
 pub(crate) mod plain_source;
 mod select;
 mod sparse_dict;
 #[cfg(test)]
 mod tests;
 pub(crate) mod utf8_run;
+mod view_buf;
 mod views;
 
 #[cfg(test)]
 pub(crate) use crate::value::extent::MAX_BATCH_PINNED_WASTE_BYTES;
 pub(crate) use offsets::{ByteOffset, Offsets};
+pub(crate) use plain_chunk::{FramedPlainChunk, PLAIN_CHUNK_CAP, PlainChunkFrames, Utf8PlainChunk};
 #[cfg(test)]
 use select::select_plain_bytes;
-pub(crate) use select::select_plain_views_direct_pack_from;
+pub(crate) use view_buf::{DirectPackWriter, PageViewWriter, Utf8PageViewWriter, Utf8StagedSink};
+#[cfg(test)]
+pub(crate) use views::plain_view;
 pub(crate) use views::{ViewRetentionBudget, Views};
 
 use par1_compress::MAX_PAGE_LEN;
@@ -171,8 +176,8 @@ fn takes_one(taken: usize, n: usize, slots: usize) -> bool {
 /// `taken` of their valid values its values call took: all of them, or
 /// those before the first value not taken.
 fn rows_taken(slots: &Slots<'_>, taken: usize) -> usize {
-    match taken == slots.valid {
-        true => slots.len,
+    match taken == slots.valid() {
+        true => slots.len(),
         false => slots.rows_for(taken),
     }
 }

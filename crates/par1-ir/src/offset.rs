@@ -288,28 +288,6 @@ impl<O: Offset + Scalar> Offsets<O> {
         Ok(Self { buf, offset, len })
     }
 
-    /// Wraps `buf[offset..=offset + len]` without validating in release builds.
-    ///
-    /// # Safety
-    ///
-    /// `offset + len + 1 <= buf.len()` must hold without overflow, and every
-    /// element in `buf.as_slice()[offset..=offset + len]` must convert cleanly
-    /// via [`Offset::try_as_usize`] in monotonically non-decreasing order.
-    #[inline]
-    #[must_use]
-    #[expect(
-        unsafe_code,
-        reason = "skips re-validating monotonic caller-constructed offsets"
-    )]
-    pub unsafe fn new_unchecked(buf: IrBuf<O>, offset: usize, len: usize) -> Self {
-        debug_assert!(
-            Self::validate(&buf, offset, len).is_ok(),
-            "Offsets::new_unchecked precondition violated: {:?}",
-            Self::validate(&buf, offset, len)
-        );
-        Self { buf, offset, len }
-    }
-
     /// Returns the `len + 1` offsets spanning the active window.
     #[inline]
     #[must_use]
@@ -515,40 +493,6 @@ impl<O: Offset + Scalar> ListViewRanges<O> {
             len,
             child_len,
         })
-    }
-
-    /// Wraps list-view range buffers without re-validating in release builds.
-    ///
-    /// # Safety
-    ///
-    /// `offset.checked_add(len)` must not overflow and must be at most both
-    /// `offsets.len()` and `sizes.len()`, and every active `(o, s)` pair must
-    /// be non-negative, satisfy `o.checked_add(s).is_some()` in `O`, fit in
-    /// `usize`, and end at or before `child_len`.
-    #[inline]
-    #[must_use]
-    #[expect(
-        unsafe_code,
-        reason = "skips re-validating caller-constructed list-view ranges"
-    )]
-    pub unsafe fn new_unchecked(
-        offsets: IrBuf<O>,
-        sizes: IrBuf<O>,
-        offset: usize,
-        len: usize,
-        child_len: usize,
-    ) -> Self {
-        debug_assert!(
-            Self::validate(&offsets, &sizes, offset, len, child_len).is_ok(),
-            "ListViewRanges::new_unchecked precondition violated"
-        );
-        Self {
-            offsets,
-            sizes,
-            offset,
-            len,
-            child_len,
-        }
     }
 
     /// Active slice of element offsets.

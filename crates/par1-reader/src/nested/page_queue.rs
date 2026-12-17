@@ -134,6 +134,7 @@ impl PageQueue {
     /// Walks consecutive buffered page slices covering `start..end`, passing
     /// `(page, slice_start, slice_len)` to `f` before decrementing
     /// `page.buffered`, and drains exhausted pages before and after.
+    #[inline]
     pub(super) fn for_each_buffered_slice(
         &mut self,
         start: usize,
@@ -160,6 +161,7 @@ impl PageQueue {
     /// Ensures the front page holds unread levels, stepping `advanced` over
     /// sparse gaps accepted by `allow_gap` and whole data pages accepted by
     /// `skip_page`, and rejecting sparse pages positioned behind the cursor.
+    #[inline]
     pub(super) fn ensure_front_page_or_gap(
         &mut self,
         stream: &mut PageHeaderStream,

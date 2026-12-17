@@ -14,12 +14,12 @@ use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, IrColumn, IrData};
 
 use super::super::{DictFilterMode, FilterStep};
-use super::scan::match_dict_keys_selected;
 use super::{filter_dict_rows, retained_dictionary_bytes};
 use crate::leaf::FlatLeaf;
 use crate::page::{PageBuffer, Pages};
 use crate::selection::{MaskSlice, WindowSelection};
 use crate::value::dict_filter::{DictCacheKey, DictMaskCache};
+use crate::value::dict_scan::match_dict_keys_selected;
 use crate::value::fixed::{Fixed, Native};
 
 #[test]

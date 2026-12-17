@@ -236,11 +236,7 @@ pub(super) trait DictLookup {
     fn len(&self) -> usize;
 
     /// Returns dictionary entry `k`.
-    ///
-    /// # Safety
-    ///
-    /// `k as usize < self.len()`.
-    unsafe fn get_unchecked(&self, k: u32) -> Self::Out;
+    fn get(&self, k: u32) -> Self::Out;
 }
 
 impl<T: Copy + Default> DictLookup for [T] {
@@ -252,9 +248,8 @@ impl<T: Copy + Default> DictLookup for [T] {
     }
 
     #[inline(always)]
-    unsafe fn get_unchecked(&self, k: u32) -> T {
-        // SAFETY: as the caller guarantees
-        *unsafe { <[T]>::get_unchecked(self, k as usize) }
+    fn get(&self, k: u32) -> T {
+        self[k as usize]
     }
 }
 
@@ -290,26 +285,13 @@ fn dict_index_oob(key: u32, dict_len: usize) -> ParquetError {
 /// Per-chunk dictionary value sink so [`select_matching_dict_dense`] and the
 /// portable/BMI2 mixed-null drivers compile once across all element types.
 trait DictSelectSink {
-    /// # Safety
-    /// `key as usize < dict_len`.
-    unsafe fn push_repeated(&mut self, key: u32, count: usize) -> Result<()>;
+    fn push_repeated(&mut self, key: u32, count: usize) -> Result<()>;
 
     fn push_nulls(&mut self, count: usize) -> Result<()>;
 
-    /// # Safety
-    /// Every key in `keys` is `< dict_len`, and `total_hits` equals the number
-    /// of set bits in the masked low `keys.len()` bits of `words`.
-    unsafe fn gather_matched(
-        &mut self,
-        keys: &[u32],
-        words: &[u64],
-        total_hits: usize,
-    ) -> Result<()>;
+    fn gather_matched(&mut self, keys: &[u32], words: &[u64], total_hits: usize) -> Result<()>;
 
-    /// # Safety
-    /// Every key in `keys` is `< dict_len`, `keys.len() == v_word.count_ones()`,
-    /// and `total_hits` equals the total emitted rows (matched valid + null).
-    unsafe fn gather_mixed_nullable(
+    fn gather_mixed_nullable(
         &mut self,
         keys: &[u32],
         v_word: u64,
@@ -325,9 +307,8 @@ struct TypedDictSelectSink<'a, D: DictLookup + ?Sized> {
 }
 
 impl<D: DictLookup + ?Sized> DictSelectSink for TypedDictSelectSink<'_, D> {
-    unsafe fn push_repeated(&mut self, key: u32, count: usize) -> Result<()> {
-        // SAFETY: caller verified `key < dict.len()`.
-        let v = unsafe { self.dict.get_unchecked(key) };
+    fn push_repeated(&mut self, key: u32, count: usize) -> Result<()> {
+        let v = self.dict.get(key);
         reserve(self.out, count)?;
         self.out.resize(self.out.len() + count, v);
         Ok(())
@@ -339,55 +320,34 @@ impl<D: DictLookup + ?Sized> DictSelectSink for TypedDictSelectSink<'_, D> {
         Ok(())
     }
 
-    unsafe fn gather_matched(
-        &mut self,
-        keys: &[u32],
-        words: &[u64],
-        total_hits: usize,
-    ) -> Result<()> {
+    fn gather_matched(&mut self, keys: &[u32], words: &[u64], total_hits: usize) -> Result<()> {
         reserve(self.out, total_hits)?;
         let start = self.out.len();
-        let dst = &mut self.out.spare_capacity_mut()[..total_hits];
-        let mut dst_pos = 0usize;
         let mut base = 0usize;
         let mut rem = keys.len();
         for &raw_w in words {
             let take = rem.min(64);
             let full = low_bits(take as u32);
             let w = raw_w & full;
+            let chunk = &keys[base..base + take];
             if w == full {
-                for &k in &keys[base..base + take] {
-                    // SAFETY: every key `< dict.len()` and `dst_pos < total_hits`.
-                    unsafe {
-                        dst.get_unchecked_mut(dst_pos)
-                            .write(self.dict.get_unchecked(k));
-                    }
-                    dst_pos += 1;
-                }
+                self.out.extend(chunk.iter().map(|&k| self.dict.get(k)));
             } else {
                 let mut bits = w;
                 while bits != 0 {
                     let i = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    // SAFETY: `base + i < keys.len()`, key `< dict.len()`, and `dst_pos < total_hits`.
-                    unsafe {
-                        let k = *keys.get_unchecked(base + i);
-                        dst.get_unchecked_mut(dst_pos)
-                            .write(self.dict.get_unchecked(k));
-                    }
-                    dst_pos += 1;
+                    self.out.push(self.dict.get(chunk[i]));
                 }
             }
             base += take;
             rem -= take;
         }
-        debug_assert_eq!(dst_pos, total_hits);
-        // SAFETY: every slot in `out.spare_capacity_mut()[..total_hits]` was initialized.
-        unsafe { self.out.set_len(start + total_hits) };
+        debug_assert_eq!(self.out.len() - start, total_hits);
         Ok(())
     }
 
-    unsafe fn gather_mixed_nullable(
+    fn gather_mixed_nullable(
         &mut self,
         keys: &[u32],
         v_word: u64,
@@ -403,8 +363,7 @@ impl<D: DictLookup + ?Sized> DictSelectSink for TypedDictSelectSink<'_, D> {
             if (v_word >> row) & 1 != 0 {
                 if (dense_match >> d_idx) & 1 != 0 {
                     let k = keys[d_idx];
-                    // SAFETY: caller verified every key `< dict.len()`.
-                    self.out.push(unsafe { self.dict.get_unchecked(k) });
+                    self.out.push(self.dict.get(k));
                     valid_out_word |= 1u64 << out_pos;
                     out_pos += 1;
                 }
@@ -455,8 +414,7 @@ fn select_matching_dict_dense(
         if hits > 0
             && let Some(needle) = single_hit
         {
-            // SAFETY: `needle` was derived from a set bit `< dict_len`.
-            unsafe { sink.push_repeated(needle, hits)? };
+            sink.push_repeated(needle, hits)?;
             batch.valid(hits);
         }
         return Ok(());
@@ -472,8 +430,7 @@ fn select_matching_dict_dense(
                 let matched = cache.check_key(value)?;
                 out_mask.append_n(len, matched);
                 if matched {
-                    // SAFETY: `check_key` verified `value < dict_len`.
-                    unsafe { sink.push_repeated(value, len)? };
+                    sink.push_repeated(value, len)?;
                     batch.valid(len);
                 }
                 left -= len;
@@ -504,8 +461,7 @@ fn select_matching_dict_dense(
                     if run_hits > 0
                         && let Some(needle) = single_hit
                     {
-                        // SAFETY: `needle` was derived from a set bit `< dict_len`.
-                        unsafe { sink.push_repeated(needle, run_hits)? };
+                        sink.push_repeated(needle, run_hits)?;
                         batch.valid(run_hits);
                     }
                     left -= len;
@@ -526,13 +482,9 @@ fn select_matching_dict_dense(
                         let hits = append_mask_words(out_mask, &words[..n_words], chunk);
                         if hits > 0 {
                             if let Some(needle) = single_hit {
-                                // SAFETY: `needle` was derived from a set bit `< dict_len`.
-                                unsafe { sink.push_repeated(needle, hits)? };
+                                sink.push_repeated(needle, hits)?;
                             } else {
-                                // SAFETY: `max_key < dict_len` was checked above.
-                                unsafe {
-                                    sink.gather_matched(scratch_keys, &words[..n_words], hits)?;
-                                }
+                                sink.gather_matched(scratch_keys, &words[..n_words], hits)?;
                             }
                             batch.valid(hits);
                         }
@@ -662,25 +614,18 @@ fn filter_select_dict_rows_erased(
             if !passes_null {
                 let hits = dense_match.count_ones() as usize;
                 if hits > 0 {
-                    // SAFETY: `decode_checked` verified every key `< dict_len`,
-                    // and `dense_match` has zero bits at `>= w.valid_count == scratch_keys.len()`.
-                    unsafe {
-                        sink.gather_matched(scratch_keys, &[dense_match], hits)?;
-                    }
+                    sink.gather_matched(scratch_keys, &[dense_match], hits)?;
                     batch.valid(hits);
                 }
             } else {
                 let total_hits = row_hit.count_ones() as usize;
-                // SAFETY: `decode_checked` verified every key `< dict_len`.
-                let valid_out_word = unsafe {
-                    sink.gather_mixed_nullable(
-                        scratch_keys,
-                        w.valid_word,
-                        dense_match,
-                        w.width,
-                        total_hits,
-                    )?
-                };
+                let valid_out_word = sink.gather_mixed_nullable(
+                    scratch_keys,
+                    w.valid_word,
+                    dense_match,
+                    w.width,
+                    total_hits,
+                )?;
                 batch.append_word(valid_out_word, total_hits);
             }
             Ok(())

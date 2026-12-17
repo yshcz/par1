@@ -87,27 +87,12 @@ fn sparse_views(pool: &Arc<PagePool>, step: usize, span: bool) -> (Views, Vec<Ve
         }
     }
     let mut family = Views::new(Utf8Policy::Strict).with_page_pool(Some(Arc::clone(pool)));
-    family.views = views;
-    family
-        .buffers
-        .register_page(0, IrBuf::from_vec(page), Retention::Inspect)
-        .unwrap();
+    family.seed_test_page_views(views, page);
     (family, kept)
 }
 
 fn view_values(family: &Views) -> Vec<Vec<u8>> {
-    family
-        .views
-        .iter()
-        .map(|&v| {
-            let buf = family
-                .buffers
-                .slot_bytes((v >> 64) as u32 as usize)
-                .unwrap();
-            let at = (v >> 96) as u32 as usize;
-            buf[at..at + v as u32 as usize].to_vec()
-        })
-        .collect()
+    family.test_view_values()
 }
 
 #[test]
@@ -118,16 +103,16 @@ fn compaction_buffers_return_to_the_pool_within_the_retention_bound() {
         first.compact_sparse_buffers().unwrap();
         assert_eq!(view_values(&first), kept, "span={span}");
         let live: usize = kept.iter().map(Vec::len).sum();
-        let visible: usize = first.buffers.iter_sealed().map(|(b, _, _)| b.len()).sum();
+        let visible = first.test_sealed_bytes_total();
         assert!(
             visible >= live && visible.saturating_mul(3) <= live.saturating_mul(4),
             "span={span}: {visible} bytes kept for {live} live"
         );
-        let arena = first.buffers.slot_bytes(0).unwrap().as_ptr();
+        let arena = first.test_slot_ptr(0);
         assert_eq!(pool.len(), 0);
 
         // Dropping the batch hands its buffer back, within the bound
-        drop(first.buffers.take_raw_buffers());
+        first.test_drop_buffers();
         assert_eq!(pool.len(), 1, "span={span}");
         assert!(pool.total_bytes().saturating_mul(3) <= visible.saturating_mul(4));
 
@@ -135,11 +120,7 @@ fn compaction_buffers_return_to_the_pool_within_the_retention_bound() {
         let (mut second, kept) = sparse_views(&pool, 20, span);
         second.compact_sparse_buffers().unwrap();
         assert_eq!(view_values(&second), kept, "span={span}");
-        assert_eq!(
-            second.buffers.slot_bytes(0).unwrap().as_ptr(),
-            arena,
-            "span={span}"
-        );
+        assert_eq!(second.test_slot_ptr(0), arena, "span={span}");
         assert_eq!(pool.len(), 0);
         drop(second);
 
@@ -148,11 +129,7 @@ fn compaction_buffers_return_to_the_pool_within_the_retention_bound() {
         let (mut sparse, kept) = sparse_views(&pool, 400, false);
         sparse.compact_sparse_buffers().unwrap();
         assert_eq!(view_values(&sparse), kept, "span={span}");
-        assert_ne!(
-            sparse.buffers.slot_bytes(0).unwrap().as_ptr(),
-            arena,
-            "span={span}"
-        );
+        assert_ne!(sparse.test_slot_ptr(0), arena, "span={span}");
         assert_eq!(pool.len(), 1, "span={span}");
     }
 }
@@ -343,7 +320,9 @@ fn plain_utf8_stop_validates_accepted_values_and_rewinds_nullable_input() {
             &mut batch,
             |value| match value {
                 None => offsets.push_null_slot().map(|()| DictEmit::Continue),
-                Some((_, bytes)) => offsets.push_strict_value(bytes, first.len(), Utf8Check::Run),
+                Some((_, bytes)) => {
+                    offsets.test_push_strict_value(bytes, first.len(), Utf8Check::Run)
+                }
             },
         );
         if first == b"\xff" {
@@ -425,16 +404,10 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
         }
         let mut views = Views::new(Utf8Policy::Strict).with_page_pool(Some(Arc::clone(&pool)));
         let page_buf = PageBuffer::from_vec(data.clone());
-        let page_ctx = PageCtl {
-            buffer: &page_buf,
-            values_start: 0,
-            id: 0,
-            rows_left: count,
-            buf_mode: BufMode::Pack,
-        };
+        let page_ctx = PageCtl::new(&page_buf, 0, 0, count, BufMode::Pack);
         let mut pos = 0;
         views
-            .decode_plain_direct_pack(&data, &mut pos, count, &page_ctx)
+            .test_decode_plain_direct_pack(&data, &mut pos, count, &page_ctx)
             .unwrap();
         assert_eq!(pos, data.len());
         let col = views.finish_selected_ir(None).unwrap();
@@ -470,16 +443,10 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
     frame(&mut bad_split, &tail);
     let mut views = Views::new(Utf8Policy::Strict);
     let bad_split_buf = PageBuffer::from_vec(bad_split.clone());
-    let bad_split_ctx = PageCtl {
-        buffer: &bad_split_buf,
-        values_start: 0,
-        id: 0,
-        rows_left: 2,
-        buf_mode: BufMode::Pack,
-    };
+    let bad_split_ctx = PageCtl::new(&bad_split_buf, 0, 0, 2, BufMode::Pack);
     let mut pos = 0;
     let err = views
-        .decode_plain_direct_pack(&bad_split, &mut pos, 2, &bad_split_ctx)
+        .test_decode_plain_direct_pack(&bad_split, &mut pos, 2, &bad_split_ctx)
         .unwrap_err();
     assert_invalid_utf8(err);
 
@@ -489,41 +456,37 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
     bad_before_eof.extend_from_slice(&10u32.to_le_bytes());
     bad_before_eof.extend_from_slice(b"short");
     let bad_eof_buf = PageBuffer::from_vec(bad_before_eof.clone());
-    let bad_eof_ctx = PageCtl {
-        buffer: &bad_eof_buf,
-        values_start: 0,
-        id: 0,
-        rows_left: 2,
-        buf_mode: BufMode::Pack,
-    };
+    let bad_eof_ctx = PageCtl::new(&bad_eof_buf, 0, 0, 2, BufMode::Pack);
     let mut views = Views::new(Utf8Policy::Strict);
     let mut pos = 0;
     let err = views
-        .decode_plain_direct_pack(&bad_before_eof, &mut pos, 2, &bad_eof_ctx)
+        .test_decode_plain_direct_pack(&bad_before_eof, &mut pos, 2, &bad_eof_ctx)
         .unwrap_err();
     assert_invalid_utf8(err);
 
     // Even when `n > input.len() / 4` (truncated page claiming many rows),
     // invalid UTF-8 in an earlier complete value must take precedence over EOF.
-    let bad_eof_ctx_many = PageCtl {
-        buffer: &bad_eof_buf,
-        values_start: 0,
-        id: 0,
-        rows_left: 1000,
-        buf_mode: BufMode::Pack,
-    };
+    let bad_eof_ctx_many = PageCtl::new(&bad_eof_buf, 0, 0, 1000, BufMode::Pack);
     let mut views = Views::new(Utf8Policy::Strict);
     let mut pos = 0;
     let err = views
-        .decode_plain_direct_pack(&bad_before_eof, &mut pos, 1000, &bad_eof_ctx_many)
+        .test_decode_plain_direct_pack(&bad_before_eof, &mut pos, 1000, &bad_eof_ctx_many)
         .unwrap_err();
     assert_invalid_utf8(err);
 
     // Requesting a packed value larger than `MAX_VIEW_OFFSET` must error before
     // attempting a multi-GiB reservation.
     let mut views = Views::new(Utf8Policy::Binary);
-    assert!(views.ensure_packed_room(MAX_VIEW_OFFSET + 1, 0).is_err());
-    assert!(views.ensure_packed_room(u32::MAX as usize + 1, 0).is_err());
+    assert!(
+        views
+            .test_ensure_packed_room(MAX_VIEW_OFFSET + 1, 0)
+            .is_err()
+    );
+    assert!(
+        views
+            .test_ensure_packed_room(u32::MAX as usize + 1, 0)
+            .is_err()
+    );
 }
 
 #[test]
@@ -716,18 +679,18 @@ fn select_plain_views_streamed_corrupt_tail_and_utf8_precedence() {
             let mut source = super::plain_source::StreamSource::new(&mut stream, tile_step);
             let mut val_pos = 0usize;
 
-            let err = select_plain_views_direct_pack_from(
-                false,
-                &mut levels,
-                &mut source,
-                &mut val_pos,
-                &sel,
-                &mut scratch,
-                &mut batch,
-                &mut views,
-                256,
-            )
-            .unwrap_err();
+            let err = views
+                .select_plain_direct_pack_from(
+                    false,
+                    &mut levels,
+                    &mut source,
+                    &mut val_pos,
+                    &sel,
+                    &mut scratch,
+                    &mut batch,
+                    256,
+                )
+                .unwrap_err();
             if corrupt_first_utf8 {
                 assert_invalid_utf8(err);
             } else {
@@ -826,13 +789,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
                     &mut SelectCtl {
                         nullable: false,
                         levels: &mut levels,
-                        page: &PageCtl {
-                            buffer: &page_buf,
-                            values_start: 0,
-                            id: 1,
-                            rows_left: 3,
-                            buf_mode,
-                        },
+                        page: &PageCtl::new(&page_buf, 0, 1, 3, buf_mode),
                         sel: &sel,
                         scratch: &mut scratch,
                         scratch_keys: &mut Vec::new(),
@@ -882,13 +839,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
                 &mut SelectCtl {
                     nullable: false,
                     levels: &mut levels,
-                    page: &PageCtl {
-                        buffer: &page_buf,
-                        values_start: 0,
-                        id: 2,
-                        rows_left: keep.len(),
-                        buf_mode,
-                    },
+                    page: &PageCtl::new(&page_buf, 0, 2, keep.len(), buf_mode),
                     sel: &sel,
                     scratch: &mut scratch,
                     scratch_keys: &mut Vec::new(),
@@ -945,13 +896,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
                     &mut SelectCtl {
                         nullable: false,
                         levels: &mut levels,
-                        page: &PageCtl {
-                            buffer: &page_buf,
-                            values_start: 0,
-                            id: 3,
-                            rows_left: 3,
-                            buf_mode,
-                        },
+                        page: &PageCtl::new(&page_buf, 0, 3, 3, buf_mode),
                         sel: &sel,
                         scratch: &mut scratch,
                         scratch_keys: &mut Vec::new(),
@@ -1071,10 +1016,10 @@ fn decode_masked_offsets_and_lossy_codecs() {
         let vals_win = selection(&val_keep);
         let mask = ValueMask {
             vals: vals_win.as_mask_slice().unwrap(),
-            slots: slot_pattern.map(|p| Slots {
-                bits: slot_bytes.as_deref().unwrap(),
-                len: p.len(),
-                valid: p.iter().filter(|&&b| b).count(),
+            slots: slot_pattern.map(|p| {
+                Slots::new(
+                    par1_ir::BitSlice::try_new(slot_bytes.as_deref().unwrap(), 0, p.len()).unwrap(),
+                )
             }),
         };
         let build_expected = |inputs: &[&[u8]]| -> Vec<Option<String>> {
@@ -1099,13 +1044,7 @@ fn decode_masked_offsets_and_lossy_codecs() {
             mask: &ValueMask<'_>,
             expected_taken: usize,
         ) -> Vec<Option<String>> {
-            let page = PageCtl {
-                buffer: buf,
-                values_start: 0,
-                id,
-                rows_left: mask.vals.len(),
-                buf_mode: BufMode::Auto,
-            };
+            let page = PageCtl::new(buf, 0, id, mask.vals.len(), BufMode::Auto);
             let mut values = Values::Plain {
                 data: buf.as_slice(),
                 pos: 0,
@@ -1187,21 +1126,13 @@ fn decode_masked_offsets_and_lossy_codecs() {
         frame(&mut raw, b);
     }
     let page_buf = PageBuffer::from_vec(raw);
-    let page = PageCtl {
-        buffer: &page_buf,
-        values_start: 0,
-        id: 3,
-        rows_left: strict_inputs.len(),
-        buf_mode: BufMode::Auto,
-    };
+    let page = PageCtl::new(&page_buf, 0, 3, strict_inputs.len(), BufMode::Auto);
     let zero_word = [0u64];
     let mask = ValueMask {
         vals: crate::selection::MaskSlice::from_words(&zero_word, strict_inputs.len()),
-        slots: Some(Slots {
-            bits: &[0u8],
-            len: 3,
-            valid: 0,
-        }),
+        slots: Some(Slots::new(
+            par1_ir::BitSlice::try_new(&[0u8], 0, 3).unwrap(),
+        )),
     };
     let mut dec = Offsets::<i32>::new(Utf8Policy::Strict);
     let mut values = Values::Plain {
@@ -1309,13 +1240,7 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
                 &mut SelectCtl {
                     nullable: true,
                     levels: &mut levels,
-                    page: &PageCtl {
-                        buffer: buf,
-                        values_start: 0,
-                        id,
-                        rows_left: rows,
-                        buf_mode: BufMode::Auto,
-                    },
+                    page: &PageCtl::new(buf, 0, id, rows, BufMode::Auto),
                     sel,
                     scratch,
                     scratch_keys,
@@ -1384,13 +1309,7 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
                 &mut SelectCtl {
                     nullable: true,
                     levels: &mut levels,
-                    page: &PageCtl {
-                        buffer: &strict_buf,
-                        values_start: 0,
-                        id: 13,
-                        rows_left: ROWS - cursor,
-                        buf_mode: BufMode::Auto,
-                    },
+                    page: &PageCtl::new(&strict_buf, 0, 13, ROWS - cursor, BufMode::Auto),
                     sel: &sub,
                     scratch: &mut scratch,
                     scratch_keys: &mut scratch_keys,
@@ -1441,13 +1360,7 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
             data: seed_buf.as_slice(),
             pos: 0,
         };
-        let seed_page = PageCtl {
-            buffer: &seed_buf,
-            values_start: 0,
-            id: 20,
-            rows_left: 1,
-            buf_mode: BufMode::Auto,
-        };
+        let seed_page = PageCtl::new(&seed_buf, 0, 20, 1, BufMode::Auto);
         assert_eq!(dec.dense(&mut seed_vals, &seed_page, 1).unwrap(), 1);
         batch.valid(1);
 
@@ -1481,13 +1394,7 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
                 &mut SelectCtl {
                     nullable,
                     levels: &mut levels,
-                    page: &PageCtl {
-                        buffer: &page_buf,
-                        values_start: 0,
-                        id: 21,
-                        rows_left: 4,
-                        buf_mode: BufMode::Auto,
-                    },
+                    page: &PageCtl::new(&page_buf, 0, 21, 4, BufMode::Auto),
                     sel: &mask,
                     scratch: &mut scratch,
                     scratch_keys: &mut scratch_keys,
@@ -1506,13 +1413,7 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
                 &mut SelectCtl {
                     nullable,
                     levels: &mut levels,
-                    page: &PageCtl {
-                        buffer: &page_buf,
-                        values_start: 0,
-                        id: 21,
-                        rows_left: 2,
-                        buf_mode: BufMode::Auto,
-                    },
+                    page: &PageCtl::new(&page_buf, 0, 21, 2, BufMode::Auto),
                     sel: &tail,
                     scratch: &mut scratch,
                     scratch_keys: &mut scratch_keys,
@@ -1531,11 +1432,11 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
 
 #[test]
 fn decode_masked_replace_rolls_back_mid_batch_on_invalid_utf8() {
-    use crate::value::{DecodeCtl, MaskedStep, ValueMask};
+    use crate::value::{BoundValues, DecodeCtl, MaskedStep, ValueMask};
 
-    fn run_step<'a, D: ValueDecoder>(
+    fn run_step<D: ValueDecoder>(
         dec: &mut D,
-        vals: &mut Values<'a, D::Encoded<'a>, D::Other<'a>>,
+        vals: &mut BoundValues<'_, D>,
         page: &PageCtl<'_>,
         keep: &[bool],
         batch: &mut Batch,
@@ -1568,13 +1469,7 @@ fn decode_masked_replace_rolls_back_mid_batch_on_invalid_utf8() {
         frame(&mut raw, s);
     }
     let buf = PageBuffer::from_vec(raw);
-    let page = PageCtl {
-        buffer: &buf,
-        values_start: 0,
-        id: 77,
-        rows_left: 5,
-        buf_mode: BufMode::Pack,
-    };
+    let page = PageCtl::new(&buf, 0, 77, 5, BufMode::Pack);
     let mut views = Views::new(Utf8Policy::Replace);
     assert!(views.as_views().is_none());
     let mut vals = Values::Plain {
@@ -1612,13 +1507,7 @@ fn decode_masked_replace_rolls_back_mid_batch_on_invalid_utf8() {
         frame(&mut cap_raw, s);
     }
     let cap_buf = PageBuffer::from_vec(cap_raw);
-    let cap_page = PageCtl {
-        buffer: &cap_buf,
-        values_start: 0,
-        id: 78,
-        rows_left: 4,
-        buf_mode: BufMode::Auto,
-    };
+    let cap_page = PageCtl::new(&cap_buf, 0, 78, 4, BufMode::Auto);
     let mut offsets = Offsets::<i32>::with_max_bytes(Utf8Policy::Replace, 10);
     let mut cap_vals = Values::Plain {
         data: cap_buf.as_slice(),

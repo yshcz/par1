@@ -7,7 +7,6 @@ use par1_ir::BitBuf;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBuilder;
 use par1_kernel::bitpack::low_bits;
-use par1_kernel::levels::LevelDecoder;
 
 use crate::leaf::LeafCore;
 use crate::leaf::header::{no_row_read, validate_sparse_location};
@@ -36,18 +35,16 @@ fn constant_page_nullability(nullable: bool, header: &DataHeader) -> Option<bool
     }
 }
 
-/// Decodes `n` definition levels and appends `IsNull` (`keep_nulls = true`) or
-/// `IsNotNull` (`keep_nulls = false`) bits to `out`, returning the count of
-/// non-null (valid) rows consumed.
+/// Appends `IsNull` (`keep_nulls = true`) or `IsNotNull` (`keep_nulls = false`)
+/// bits for `n` rows whose validity bits were decoded into `scratch` with
+/// `nulls` nulls, returning the count of non-null (valid) rows consumed.
 fn append_null_mask(
-    levels: &mut LevelDecoder<'_>,
+    nulls: usize,
     n: usize,
     keep_nulls: bool,
-    scratch: &mut BitBuilder,
+    scratch: &BitBuilder,
     out: &mut BitBuilder,
-) -> Result<usize> {
-    scratch.truncate(0);
-    let nulls = levels.decode_validity(n, scratch)?;
+) -> usize {
     let valid = n - nulls;
     if nulls == 0 {
         out.append_n(n, !keep_nulls);
@@ -65,7 +62,7 @@ fn append_null_mask(
             out.append_word(!chunks.remainder_bits() & low_bits(rem as u32), rem);
         }
     }
-    Ok(valid)
+    valid
 }
 
 pub(crate) fn filter_nulls_rows(core: &mut LeafCore, n: usize, keep_nulls: bool) -> Result<BitBuf> {
@@ -125,8 +122,10 @@ pub(crate) fn filter_nulls_rows(core: &mut LeafCore, n: usize, keep_nulls: bool)
             out.append_n(k, !keep_nulls);
             k
         } else {
-            let levels = page.levels_mut().expect("Parsed handled above");
-            append_null_mask(levels, k, keep_nulls, core.levels.bits_mut(), &mut out)?
+            let scratch = core.levels.bits_mut();
+            scratch.truncate(0);
+            let nulls = page.decode_validity(k, scratch)?;
+            append_null_mask(nulls, k, keep_nulls, scratch, &mut out)
         };
         page.defer_or_skip_non_nulls(valid, k == rows_left)?;
         core.advance_open_page(k)?;
