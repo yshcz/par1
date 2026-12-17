@@ -13,7 +13,13 @@ use par1_format::types::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
     feature = "brotli"
 )))]
 use crate::disabled;
-#[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
+#[cfg(any(
+    feature = "snap",
+    feature = "zstd",
+    feature = "lz4",
+    feature = "flate2-rust_backend",
+    feature = "flate2-zlib-rs"
+))]
 use crate::external;
 use crate::{MAX_PAGE_LEN, SegmentBuf};
 
@@ -25,7 +31,7 @@ use crate::{MAX_PAGE_LEN, SegmentBuf};
 /// | codec     | writes into the spare capacity of `out`        | allocates per call            |
 /// |-----------|------------------------------------------------|-------------------------------|
 /// | `SNAPPY`  | after zero-filling the bound                   | nothing after warm-up         |
-/// | `ZSTD`    | uninitialised, no zero-fill                    | nothing after warm-up [^zstd] |
+/// | `ZSTD`    | uninitialized, no zero-fill                    | nothing after warm-up [^zstd] |
 /// | `LZ4_RAW` | after zero-filling the bound                   | nothing after warm-up         |
 /// | `LZ4`     | after zero-filling the bound + 8               | nothing after warm-up         |
 /// | `GZIP`    | after zero-filling each window of at most 32 KiB, about the output size | nothing |
@@ -496,7 +502,7 @@ fn compress_zstd<O: CompressOut>(
     out.reserve(zstd::zstd_safe::compress_bound(input.len()));
     out.with_vec_mut(|vec| {
         // The cursor makes zstd write after the existing bytes, into the
-        // uninitialised spare capacity, and set the length to what it wrote.
+        // uninitialized spare capacity, and set the length to what it wrote.
         let mut cursor = std::io::Cursor::new(vec);
         cursor.set_position(start as u64);
         compressor
@@ -685,7 +691,7 @@ impl Gzip {
             let status = self
                 .deflate
                 .compress(&input[read..], out.tail_from_mut(start, window), flush)
-                .map_err(|e| ParquetError::external(Box::new(e)))?;
+                .map_err(external)?;
             let consumed = (self.deflate.total_in() - in_before) as usize;
             let written = (self.deflate.total_out() - out_before) as usize;
             out.commit_tail(start, written);

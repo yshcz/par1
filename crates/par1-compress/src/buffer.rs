@@ -1,6 +1,6 @@
-//! Sealed high-water-mark invariant core for [`SegmentBuf`].
+//! Reusable byte buffer that tracks its high-water mark of initialized bytes.
 
-use std::mem::MaybeUninit;
+use std::collections::TryReserveError;
 
 /// A byte buffer whose internal `Vec` length tracks the high-water mark of
 /// initialized bytes (`len <= buf.len() <= buf.capacity()`), so reusing or
@@ -11,12 +11,17 @@ pub struct SegmentBuf {
     len: usize,
 }
 
-struct SyncLenGuard<'a>(&'a mut SegmentBuf);
+struct RestoreVecGuard<'a> {
+    seg: &'a mut SegmentBuf,
+    vec: Vec<u8>,
+}
 
-impl Drop for SyncLenGuard<'_> {
+impl Drop for RestoreVecGuard<'_> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.0.len = self.0.buf.len();
+        let vec = std::mem::take(&mut self.vec);
+        self.seg.len = vec.len();
+        self.seg.buf = vec;
     }
 }
 
@@ -46,10 +51,22 @@ impl SegmentBuf {
         self.len
     }
 
+    /// Returns `true` if the logical length is zero.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Allocated capacity of the backing buffer.
     #[inline]
     pub fn capacity(&self) -> usize {
         self.buf.capacity()
+    }
+
+    /// Remaining capacity past [`Self::len`].
+    #[inline]
+    pub fn spare_capacity(&self) -> usize {
+        self.capacity() - self.len()
     }
 
     /// Pointer to the start of the backing buffer.
@@ -139,59 +156,23 @@ impl SegmentBuf {
         Ok(())
     }
 
-    /// Exposes `start..start + len` within allocated capacity as a mutable
-    /// `MaybeUninit<u8>` slice alongside how many leading bytes of that slice
-    /// lie below the initialized high-water mark, committing `written` bytes
-    /// past `start` when `f` returns `Ok((written, out))`.
-    ///
-    /// # Safety
-    ///
-    /// `f` must not write uninitialized bytes into the first `initialized`
-    /// bytes of the yielded slice unless the caller resets or restores the
-    /// high-water mark before reading those bytes through `self`. On
-    /// `Ok((written, _))`, `written <= len` must hold and every byte in
-    /// `0..start + written` must be initialized.
+    /// Removes the backing `Vec<u8>`, resetting logical length to `0`.
     #[inline]
-    #[expect(
-        unsafe_code,
-        reason = "scoped uninitialized slice projection for decompression without redundant zero-fill"
-    )]
-    pub(crate) unsafe fn write_range_uninit<T, E>(
-        &mut self,
-        start: usize,
-        len: usize,
-        f: impl FnOnce(&mut [MaybeUninit<u8>], usize) -> Result<(usize, T), E>,
-    ) -> Result<T, E> {
-        let end = start
-            .checked_add(len)
-            .expect("segment buffer range overflow");
+    pub(crate) fn take_vec(&mut self) -> Vec<u8> {
+        self.len = 0;
+        std::mem::take(&mut self.buf)
+    }
+
+    /// Restores a backing `Vec<u8>` alongside its logical length (`len <= buf.len()`).
+    #[inline]
+    pub(crate) fn replace_vec(&mut self, buf: Vec<u8>, len: usize) {
         assert!(
-            end <= self.buf.capacity(),
-            "range {start}..+{len} exceeds capacity {}",
-            self.buf.capacity()
+            len <= buf.len(),
+            "logical length {len} exceeds initialized length {}",
+            buf.len()
         );
-        let initialized = self.buf.len().saturating_sub(start).min(len);
-        // SAFETY: [local] `start + len <= self.buf.capacity()`, `&mut self`
-        // grants exclusive access, and `MaybeUninit<u8>` matches the layout of `u8`.
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.buf.as_mut_ptr().add(start).cast::<MaybeUninit<u8>>(),
-                len,
-            )
-        };
-        let (written, out) = f(slice, initialized)?;
-        assert!(
-            written <= len,
-            "written length {written} exceeds requested range {len}"
-        );
-        let new_len = start + written;
-        if new_len > self.buf.len() {
-            // SAFETY: [caller] `f` guarantees `0..new_len` is initialized and
-            // `new_len <= end <= self.buf.capacity()`.
-            unsafe { self.buf.set_len(new_len) };
-        }
-        self.len = new_len;
-        Ok(out)
+        self.buf = buf;
+        self.len = len;
     }
 
     /// Returns a writable slice of `len` bytes starting at `self.len()`,
@@ -224,6 +205,14 @@ impl SegmentBuf {
         self.len = new_len;
     }
 
+    /// Advances the logical length by `gap` bytes for a header to be filled in
+    /// later, zero-filling only past the high-water mark.
+    #[inline]
+    pub fn skip_gap(&mut self, gap: usize) {
+        let _ = self.tail_mut(gap);
+        self.advance(gap);
+    }
+
     /// Appends `src` at `self.len()`.
     #[inline]
     pub fn extend_from_slice(&mut self, src: &[u8]) {
@@ -253,12 +242,128 @@ impl SegmentBuf {
     }
 
     /// Exposes the underlying `Vec<u8>` truncated to `self.len()` for writers
-    /// that append directly to a `Vec<u8>`, syncing the logical length on
-    /// return or unwind.
+    /// that append directly to a `Vec<u8>`, restoring it and syncing the
+    /// logical length on return or unwind.
     #[inline(always)]
     pub fn with_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
         self.buf.truncate(self.len);
-        let guard = SyncLenGuard(self);
-        f(&mut guard.0.buf)
+        let vec = std::mem::take(&mut self.buf);
+        self.len = 0;
+        let mut guard = RestoreVecGuard { seg: self, vec };
+        f(&mut guard.vec)
+    }
+
+    /// Prepares capacity for `prefix.len() + values_len` bytes, copying
+    /// `prefix` to the front and setting logical length to `prefix.len()`.
+    ///
+    /// Returns `Ok(true)` when the entire `prefix.len() + values_len` span was
+    /// already initialized in `self`, preserving the high-water mark across
+    /// reuse. Otherwise truncates the initialized prefix to `prefix.len()` and
+    /// returns `Ok(false)`. Returns `Err(None)` on length overflow or
+    /// `Err(Some((total, err)))` on reservation failure.
+    pub(crate) fn prepare_with_prefix(
+        &mut self,
+        prefix: &[u8],
+        values_len: usize,
+    ) -> std::result::Result<bool, Option<(usize, TryReserveError)>> {
+        let total = prefix.len().checked_add(values_len).ok_or(None)?;
+        let wholly_init = if total <= self.capacity() {
+            if self.init_len() >= total {
+                self.clear();
+                true
+            } else {
+                self.reset_init();
+                false
+            }
+        } else {
+            *self = Self::default();
+            self.try_reserve(total).map_err(|e| Some((total, e)))?;
+            false
+        };
+        self.extend_from_slice(prefix);
+        Ok(wholly_init)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_buf_keeps_high_water_mark_across_reuse() {
+        let mut buf = SegmentBuf::with_capacity(64);
+        buf.tail_mut(32).fill(0xAA);
+        buf.advance(10);
+        assert_eq!(buf.len(), 10);
+        assert_eq!(buf.init_len(), 32);
+        buf.truncate(4);
+        assert_eq!(buf.init_len(), 32);
+
+        // Previously written bytes in the tail remain initialized without re-zeroing
+        assert_eq!(&buf.tail_mut(6), &[0xAA; 6]);
+        buf.clear();
+        let recycled = SegmentBuf::from_vec(buf.into_vec());
+        assert_eq!(recycled.len(), 0);
+        assert_eq!(recycled.init_len(), 32);
+    }
+
+    #[test]
+    fn with_vec_mut_syncs_len_on_return_and_unwind() {
+        let mut buf = SegmentBuf::with_capacity(64);
+        buf.tail_mut(24).fill(0xAA);
+        buf.advance(10);
+        assert_eq!(buf.init_len(), 24);
+
+        let seen = buf.with_vec_mut(|v| {
+            assert_eq!(v.len(), 10);
+            v.extend_from_slice(b"hello");
+            v.len()
+        });
+        assert_eq!(seen, 15);
+        assert_eq!(buf.len(), 15);
+        assert_eq!(buf.init_len(), 15);
+        assert_eq!(&buf.as_slice()[10..], b"hello");
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            buf.with_vec_mut(|v| {
+                v.truncate(3);
+                panic!("simulated writer panic");
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf.init_len(), 3);
+        assert_eq!(buf.as_slice(), &[0xAA; 3]);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds initialized length")]
+    fn advance_past_init_len_panics() {
+        let mut buf = SegmentBuf::with_capacity(32);
+        buf.advance(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "length overflow")]
+    fn advance_overflow_panics() {
+        let mut buf = SegmentBuf::with_capacity(32);
+        buf.extend_from_slice(b"ab");
+        buf.advance(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds logical length")]
+    fn truncate_past_len_panics() {
+        let mut buf = SegmentBuf::with_capacity(32);
+        buf.tail_mut(16);
+        buf.truncate(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds logical length")]
+    fn slice_mut_past_len_panics() {
+        let mut buf = SegmentBuf::with_capacity(32);
+        buf.tail_mut(16);
+        let _ = buf.slice_mut(0..1);
     }
 }

@@ -1,14 +1,18 @@
 //! Safe Hadoop framing, LZ4 frame validation/decoding, and xxHash32 helpers
 //! for deprecated `LZ4` Parquet pages.
 
-use super::super::{Dst, decompress_lz4_raw_dst, take, take_array};
-use super::read_ext;
+use super::super::window::Dst;
+use super::super::{take, take_array};
+use super::{decompress_raw_dst, read_ext};
 
 /// The deprecated `LZ4` codec: Hadoop framing, else LZ4 frames, else a raw
 /// block. Each variant is decompressed only if the sizes it records, read
 /// without output, add up to the page, so the page is zero-filled only for
 /// a claim that some variant backs.
-pub(in crate::decompress) fn decompress_lz4(input: &[u8], dst: &mut Dst<'_>) -> Result<(), String> {
+pub(in crate::decompress) fn decompress_deprecated(
+    input: &[u8],
+    dst: &mut Dst<'_>,
+) -> Result<(), String> {
     let len = dst.len();
     let hadoop = match check_lz4_hadoop(input, len) {
         Ok(()) => match decompress_lz4_hadoop(input, dst.init_to(len)) {
@@ -32,7 +36,7 @@ pub(in crate::decompress) fn decompress_lz4(input: &[u8], dst: &mut Dst<'_>) -> 
 
     lz4_block_len(input)
         .and_then(|n| holds(n, len, "the block"))
-        .and_then(|()| decompress_lz4_raw_dst(input, dst))
+        .and_then(|()| decompress_raw_dst(input, dst))
         .map_err(|raw| {
             format!(
                 "not Hadoop-framed ({hadoop}), not LZ4 frames ({frame}), not a raw LZ4 block ({raw})"
@@ -41,8 +45,8 @@ pub(in crate::decompress) fn decompress_lz4(input: &[u8], dst: &mut Dst<'_>) -> 
 }
 
 /// Checks that some variant of the deprecated `LZ4` codec that
-/// [`decompress_lz4`] tries records sizes that hold `len` bytes.
-pub(in crate::decompress) fn check_lz4_len(input: &[u8], len: usize) -> Result<(), String> {
+/// [`decompress_deprecated`] tries records sizes that hold `len` bytes.
+pub(in crate::decompress) fn check_len(input: &[u8], len: usize) -> Result<(), String> {
     let hadoop = match check_lz4_hadoop(input, len) {
         Ok(()) => return Ok(()),
         Err(e) => e,
@@ -75,8 +79,9 @@ fn holds(n: usize, len: usize, what: &str) -> Result<(), String> {
 }
 
 /// The length a raw LZ4 block decompresses to, read from its sequences
-/// without decompressing it. It fails where `lz4_flex` fails for want of
-/// bytes; match offsets are left to `lz4_flex`.
+/// without decompressing it. Rejects truncated sequences and blocks ending
+/// with a match; back-reference offset validation is left to the block
+/// decoder.
 pub(in crate::decompress) fn lz4_block_len(input: &[u8]) -> Result<usize, String> {
     let mut r = 0usize;
     let mut len = 0usize;

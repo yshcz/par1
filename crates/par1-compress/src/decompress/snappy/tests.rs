@@ -208,7 +208,7 @@ const VARIANTS: [(&str, Decode); 4] = [
     ("2 deferred", decompress_with::<2, true>),
 ];
 
-/// Each variant into uninitialised memory and into memory that holds
+/// Each variant into uninitialized memory and into memory that holds
 /// other bytes, which must agree.
 fn decode_all(block: &[u8], len: usize) -> Option<Vec<u8>> {
     let mut results = Vec::new();
@@ -557,8 +557,8 @@ fn error_keeps_initialized_prefix() {
             b.write(0x5A);
         }
         // SAFETY: the first `init` bytes were just initialized.
-        let mut dst = unsafe { super::super::Dst::partly_init(&mut space, init) };
-        assert!(super::super::decompress_snappy(&block, &mut dst).is_err());
+        let mut dst = unsafe { Dst::partly_init(&mut space, init) };
+        assert!(decompress_dst(&block, &mut dst).is_err());
         let sum: u64 = space[..init]
             .iter()
             // SAFETY: the decoder keeps the initialized prefix initialized.
@@ -594,22 +594,28 @@ fn fill_matches_one_shot_across_tile_sizes() {
 
         for &step in steps.iter().filter(|&&s| sample(s, &[1, 64, 1024, 32_768])) {
             let mut out = vec![MaybeUninit::<u8>::uninit(); len];
-            let (mut r, mut w) = (0, 0);
+            let mut r = 0;
             let mut target = 0usize;
-            loop {
-                target = target.saturating_add(step).min(len);
-                fill(body, &mut r, &mut w, &mut out, target).unwrap();
-                assert!(w >= target);
-                assert!(w <= len);
-                // SAFETY: `fill` strictly initializes `out[..w]`.
-                let got = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), w) };
-                assert_eq!(got, &payload[..w], "step {step} w {w}");
-                if target == len {
-                    break;
+            let mut w = 0usize;
+            let mut dst = Dst::uninit(&mut out);
+            dst.with_match_window(|win| {
+                loop {
+                    target = target.saturating_add(step).min(len);
+                    fill(body, &mut r, win, target)?;
+                    w = win.written();
+                    assert!(w >= target);
+                    assert!(w <= len);
+                    if target == len {
+                        break;
+                    }
                 }
-            }
+                Ok(())
+            })
+            .unwrap();
             assert_eq!(r, body.len());
             assert_eq!(w, len);
+            let got = dst.into_init();
+            assert_eq!(got, &payload[..w], "step {step} w {w}");
         }
 
         // Trailing junk after an otherwise valid stream must be rejected once
@@ -617,14 +623,18 @@ fn fill_matches_one_shot_across_tile_sizes() {
         let mut with_junk = body.to_vec();
         with_junk.push(0x00);
         let mut out = vec![MaybeUninit::<u8>::uninit(); len];
-        let (mut r, mut w) = (0, 0);
-        assert!(fill(&with_junk, &mut r, &mut w, &mut out, len).is_err());
+        let mut r = 0;
+        assert!(
+            Dst::uninit(&mut out)
+                .with_match_window(|win| fill(&with_junk, &mut r, win, len))
+                .is_err()
+        );
     }
 }
 
 /// Exercises inline 1-byte-extra literals (`tag == 60 << 2`, lengths `1..=256`)
 /// back-to-back, interleaved with short/overlapping copies, and straddling the
-/// `fast_loop` / `slow_tag` boundary across all loop variants.
+/// `fast::run_fast_loop` / `slow_tag` boundary across all loop variants.
 #[test]
 fn inline_long_literals_and_boundaries() {
     let rng = Rng::new(47);
@@ -671,21 +681,27 @@ fn inline_long_literals_and_boundaries() {
     let body = &block[preamble..];
     for step in [17usize, 64, 199, 256, 513] {
         let mut out = vec![MaybeUninit::uninit(); len];
-        let (mut r, mut w) = (0, 0);
+        let mut r = 0;
         let mut target = 0usize;
-        loop {
-            target = target.saturating_add(step).min(len);
-            fill(body, &mut r, &mut w, &mut out, target).unwrap();
-            assert!(w >= target && w <= len);
-            // SAFETY: `fill` initializes `out[..w]`.
-            let got = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), w) };
-            assert_eq!(got, &stream.out[..w], "step={step} w={w}");
-            if target == len {
-                break;
+        let mut w = 0usize;
+        let mut dst = Dst::uninit(&mut out);
+        dst.with_match_window(|win| {
+            loop {
+                target = target.saturating_add(step).min(len);
+                fill(body, &mut r, win, target)?;
+                w = win.written();
+                assert!(w >= target && w <= len);
+                if target == len {
+                    break;
+                }
             }
-        }
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(r, body.len());
         assert_eq!(w, len);
+        let got = dst.into_init();
+        assert_eq!(got, &stream.out[..w], "step={step} w={w}");
     }
 }
 
@@ -736,47 +752,45 @@ fn fast_loop_avx2_matches_portable() {
 
         let run = |use_avx2: bool, defer: bool, target: usize| -> Vec<u8> {
             let mut dst = vec![MaybeUninit::<u8>::uninit(); len];
-            let (mut r, mut w) = (0, 0);
-            while w < target && r < src.len() {
-                if fast_room::<2>(src.len() - r, len - w) {
-                    // SAFETY: `fast_room` guarantees in-bounds reads and writes;
-                    // AVX2 availability was checked at the start of the test.
-                    let (next_r, next_w) = unsafe {
-                        match (use_avx2, defer) {
-                            (true, false) => {
-                                fast_loop_avx2::<2, false>(src, r, dst.as_mut_ptr(), len, w, target)
+            let mut w = 0usize;
+            Dst::uninit(&mut dst)
+                .with_match_window(|win| {
+                    let mut r = 0;
+                    while win.written() < target && r < src.len() {
+                        if fast::fast_room::<2>(src.len() - r, win.remaining()) {
+                            // SAFETY: `fast_room` guarantees in-bounds reads and writes;
+                            // AVX2 availability was checked at the start of the test.
+                            r = unsafe {
+                                win.with_raw_tail(|ptr, dst_len, cur_w| {
+                                    let (next_r, next_w) = match (use_avx2, defer) {
+                                        (true, false) => fast::fast_loop_avx2::<2, false>(
+                                            src, r, ptr, dst_len, cur_w, target,
+                                        ),
+                                        (true, true) => fast::fast_loop_avx2::<2, true>(
+                                            src, r, ptr, dst_len, cur_w, target,
+                                        ),
+                                        (false, false) => fast::fast_loop_portable::<2, false>(
+                                            src, r, ptr, dst_len, cur_w, target,
+                                        ),
+                                        (false, true) => fast::fast_loop_portable::<2, true>(
+                                            src, r, ptr, dst_len, cur_w, target,
+                                        ),
+                                    };
+                                    (next_w, next_r)
+                                })
+                            };
+                            if win.written() >= target {
+                                break;
                             }
-                            (true, true) => {
-                                fast_loop_avx2::<2, true>(src, r, dst.as_mut_ptr(), len, w, target)
-                            }
-                            (false, false) => fast_loop_portable::<2, false>(
-                                src,
-                                r,
-                                dst.as_mut_ptr(),
-                                len,
-                                w,
-                                target,
-                            ),
-                            (false, true) => fast_loop_portable::<2, true>(
-                                src,
-                                r,
-                                dst.as_mut_ptr(),
-                                len,
-                                w,
-                                target,
-                            ),
                         }
-                    };
-                    r = next_r;
-                    w = next_w;
-                    if w >= target {
-                        break;
+                        if r < src.len() {
+                            r = win.step(|sub| slow_tag(src, r, sub))?;
+                        }
                     }
-                }
-                if r < src.len() {
-                    (r, w) = slow_tag(src, &mut dst, r, w).unwrap();
-                }
-            }
+                    w = win.written();
+                    Ok(())
+                })
+                .unwrap();
             // SAFETY: `dst[..w]` is strictly initialized.
             unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), w) }.to_vec()
         };
