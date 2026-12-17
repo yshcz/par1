@@ -543,7 +543,7 @@ impl DefLevelEncoder {
 
 /// Bits of the levels `0..=max`.
 pub fn level_bit_width(max: u8) -> u8 {
-    max.bit_width() as u8
+    (u8::BITS - max.leading_zeros()) as u8
 }
 
 /// The number of `levels` equal to `v`.

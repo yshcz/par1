@@ -25,7 +25,14 @@ pub fn has_fast_bmi2() -> bool {
             return true;
         }
 
-        let (id, version) = (__cpuid(0), __cpuid(1));
+        // SAFETY: `cpuid` is baseline on all x86_64 CPUs; Rust 1.88 (MSRV)
+        // still marks `__cpuid` as `unsafe fn`.
+        #[allow(
+            unused_unsafe,
+            clippy::allow_attributes,
+            reason = "__cpuid requires unsafe on Rust 1.88 but is safe on newer toolchains"
+        )]
+        let (id, version) = unsafe { (__cpuid(0), __cpuid(1)) };
         let mut vendor = [0; 12];
         vendor[..4].copy_from_slice(&id.ebx.to_le_bytes());
         vendor[4..8].copy_from_slice(&id.edx.to_le_bytes());

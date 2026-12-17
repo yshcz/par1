@@ -27,7 +27,7 @@ pub(crate) const MAX_RUN: usize = i32::MAX as usize;
 
 /// Bits of the largest of the keys `0..n`.
 pub fn key_bit_width(n: usize) -> u8 {
-    n.saturating_sub(1).bit_width() as u8
+    (usize::BITS - n.saturating_sub(1).leading_zeros()) as u8
 }
 
 /// Upper bound of the bytes [`encode_hybrid`] appends for `num_values` values.

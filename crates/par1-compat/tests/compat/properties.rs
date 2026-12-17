@@ -606,7 +606,7 @@ fn random_setting(rng: &mut Rng) -> (Option<usize>, Setting) {
             *rng.pick(&[BloomFilterPosition::AfterRowGroup, BloomFilterPosition::End]),
         ),
         4 => Setting::BloomForDictionary(bool(rng)),
-        5 => Setting::CreatedBy(rng.pick(&["", "me"])),
+        5 => Setting::CreatedBy(rng.pick::<&str>(&["", "me"])),
         6 => Setting::OffsetIndex(rng.chance(30)),
         7 => Setting::PageChecksums(bool(rng)),
         8 => Setting::KeyValueMetadata(

@@ -1828,7 +1828,8 @@ mod tests {
             }
 
             assert_eq!(dict.page_bytes(), page.as_slice());
-            let bits = (self.order.len() as u32).saturating_sub(1).bit_width() as u8;
+            let bits =
+                (u32::BITS - (self.order.len() as u32).saturating_sub(1).leading_zeros()) as u8;
             assert_eq!(crate::rle::key_bit_width(dict.len()), bits);
         }
     }

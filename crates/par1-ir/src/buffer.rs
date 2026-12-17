@@ -44,7 +44,13 @@ const fn align_from_log2(align_log2: u8) -> usize {
 #[inline]
 const fn dangling_aligned(align_log2: u8) -> NonNull<u8> {
     let align = NonZeroUsize::new(align_from_log2(align_log2)).expect("power of two is non-zero");
-    NonNull::without_provenance(align)
+    NonNull::new(ptr::without_provenance_mut(align.get())).expect("non-zero address is non-null")
+}
+
+#[inline]
+fn vec_into_raw_parts<T>(vec: Vec<T>) -> (*mut T, usize, usize) {
+    let mut vec = ManuallyDrop::new(vec);
+    (vec.as_mut_ptr(), vec.len(), vec.capacity())
 }
 
 #[inline]
@@ -81,9 +87,16 @@ const fn assert_inline_scalar<T: Scalar>() {
 }
 
 fn next_id(counter: &AtomicU64, label: &str) -> u64 {
-    counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .unwrap_or_else(|_| panic!("{label} identity space exhausted"))
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("{label} identity space exhausted"));
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(prev) => return prev,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 /// A stable identity of one allocation.
@@ -349,7 +362,7 @@ impl RawBuf {
     #[must_use]
     pub fn from_vec<T: Scalar>(vec: Vec<T>) -> Self {
         assert_inline_scalar::<T>();
-        let (ptr, len, cap) = vec.into_raw_parts();
+        let (ptr, len, cap) = vec_into_raw_parts(vec);
         let ptr = NonNull::new(ptr)
             .expect("Vec pointer is non-null")
             .cast::<u8>();
@@ -875,7 +888,7 @@ impl InitBuf {
     #[must_use]
     pub fn from_vec<T: Scalar>(vec: Vec<T>) -> Option<Self> {
         assert_inline_scalar::<T>();
-        let (ptr, len, cap) = vec.into_raw_parts();
+        let (ptr, len, cap) = vec_into_raw_parts(vec);
         let byte_cap = cap * size_of::<T>();
         if byte_cap == 0 {
             return None;

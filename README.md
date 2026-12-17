@@ -5,7 +5,7 @@
 [![CI](https://github.com/yshcz/par1/actions/workflows/ci.yml/badge.svg)](https://github.com/yshcz/par1/actions/workflows/ci.yml)
 [![Miri](https://github.com/yshcz/par1/actions/workflows/miri.yml/badge.svg)](https://github.com/yshcz/par1/actions/workflows/miri.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE.txt)
-![MSRV](https://img.shields.io/badge/rustc-1.97+-blue.svg)
+![MSRV](https://img.shields.io/badge/rustc-1.88+-blue.svg)
 
 par1 is a standalone Apache Parquet implementation in Rust.
 
