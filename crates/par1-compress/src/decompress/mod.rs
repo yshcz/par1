@@ -3,35 +3,39 @@
 //! [`Decompressor`] is created once per column chunk and reused across every
 //! page, exposing two execution shapes:
 //!
-//! - **Whole-page decompression** (`decompress`, `decompress_into`,
-//!   `decompress_uninit`): produces the exact uncompressed byte
-//!   length claimed by the page header directly into uninitialized memory
+//! - **Whole-page decompression** (`decompress`, `decompress_buf`,
+//!   `decompress_into`, `decompress_uninit`, and their `_checked`
+//!   counterparts): produces the exact uncompressed byte length claimed by
+//!   the page header directly into uninitialized memory
 //!   (`&mut [MaybeUninit<u8>]`) for `SNAPPY`, `LZ4_RAW`, `ZSTD`, and zlib-rs
 //!   `GZIP`, eliminating per-page zero-fill.
 //! - **Incremental streaming** ([`DecompressStream`]): fuses a decompressor
-//!   handle, a [`SegmentBuf`], and codec cursor state to decode only as far as
-//!   the caller needs, letting sparse scans drop the stream early and skip
-//!   decompressing the dead tail of a page.
+//!   handle, a [`SegmentBuf`], and codec cursor state to
+//!   decode only as far as the caller needs, letting sparse scans drop the
+//!   stream early and skip decompressing the dead tail of a page.
 //!
 //! Codec implementations live in per-codec submodules (`snappy`, `lz4`, `zstd`,
-//! `gzip`, `brotli`), with `SNAPPY` and `LZ4_RAW` sharing short-offset
-//! overlapping pattern expansion in `pattern`. Pure construction, claim
-//! validation, and dispatch live in `codec`; this root module owns the narrow
-//! initialized-prefix output boundary ([`Dst`] and the closed `Vec` /
-//! [`SegmentBuf`] projection helpers).
+//! `gzip`, `brotli`), with `SNAPPY` and `LZ4_RAW` sharing overlapping pattern
+//! expansion kernels in `pattern` and CPU feature capability tokens in `isa`.
+//! Output-buffer ownership and initialization tracking (`Dst`, `MatchWindow`,
+//! `SlackWindow`, `StreamWindow`, `ZstdCtx`, `ZstdStreamBuf`) are sealed inside
+//! `window`, while raw-pointer wild-copy kernels live in `snappy::fast` and
+//! `pattern::kernels`, keeping this root module and codec orchestration safe.
 
+use std::fmt;
 use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::CompressionCodec;
 
-use crate::SegmentBuf;
+use crate::{MAX_PAGE_LEN, SegmentBuf};
 
 #[cfg(feature = "brotli")]
 mod brotli;
-mod codec;
 #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 mod gzip;
+#[cfg(any(feature = "snap", feature = "lz4"))]
+mod isa;
 #[cfg(feature = "lz4")]
 mod lz4;
 #[cfg(any(feature = "snap", feature = "lz4"))]
@@ -39,19 +43,13 @@ mod pattern;
 #[cfg(feature = "snap")]
 mod snappy;
 mod stream;
+mod window;
 #[cfg(feature = "zstd")]
 mod zstd;
 
-use codec::corrupt;
-pub(crate) use codec::reserve_failed;
-#[cfg(any(
-    feature = "lz4",
-    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
-))]
-use codec::{take, take_array};
+use window::{Dst, write_segment_uninit, write_vec_uninit};
+
 pub use stream::DecompressStream;
-#[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
-use stream::StreamKind;
 
 /// The variants of the Snappy decoder's main loop, for benchmarks.
 #[cfg(all(feature = "snap", feature = "test-utils"))]
@@ -92,19 +90,20 @@ mod tests;
 ///
 /// | codec     | writes the page into the destination           | allocates per call        |
 /// |-----------|------------------------------------------------|---------------------------|
-/// | `SNAPPY`  | uninitialised, no zero-fill                    | nothing                   |
-/// | `ZSTD`    | uninitialised, no zero-fill                    | nothing after warm-up     |
-/// | `LZ4_RAW` | uninitialised, no zero-fill                    | nothing                   |
-/// | `LZ4`     | after zero-filling it                          | nothing                   |
-/// | `GZIP`    | uninitialised, no zero-fill; after zero-filling it with only `flate2-rust_backend` [^miniz] | nothing after warm-up [^gzip] |
+/// | `SNAPPY`  | uninitialized, no zero-fill                    | nothing                   |
+/// | `ZSTD`    | uninitialized, no zero-fill                    | nothing after warm-up     |
+/// | `LZ4_RAW` | uninitialized, no zero-fill                    | nothing                   |
+/// | `LZ4`     | after zero-filling it for Hadoop/frame inputs; raw-block fallback writes uninitialized | nothing |
+/// | `GZIP`    | uninitialized, no zero-fill; after zero-filling it with only `flate2-rust_backend` [^miniz] | nothing after warm-up [^gzip] |
 /// | `BROTLI`  | after zero-filling as the output grows: at most the page, and at most the largest of 64 KiB, 4 times the input and twice the output | a new decoder [^brotli] |
 ///
 /// The zero-fill covers only the bytes past the high-water mark of a
-/// [`SegmentBuf`], and none of an initialized `&mut [u8]` given to
-/// [`Self::decompress_into`]. It is unavoidable in safe code: `lz4_flex`
-/// (used for deprecated `LZ4` Hadoop/frame variants) and `brotli` only write
-/// into `&mut [u8]`. zstd, `flate2`'s `decompress_uninit`, and this crate's
-/// Snappy and `LZ4_RAW` decoders write directly into uninitialised memory.
+/// [`SegmentBuf`], and none of an initialized `&mut [u8]`
+/// given to [`Self::decompress_into`]. It is unavoidable in safe code:
+/// `lz4_flex` (used for deprecated `LZ4` Hadoop and frame variants) and
+/// `brotli` only write into `&mut [u8]`. zstd, `flate2`'s `decompress_uninit`,
+/// and this crate's Snappy and `LZ4_RAW` (plus deprecated `LZ4` raw-block
+/// fallback) decoders write directly into uninitialized memory.
 ///
 /// [^miniz]: With miniz_oxide as its backend, `flate2`'s
 /// `decompress_uninit` zero-fills all the output space of every call; the
@@ -130,11 +129,15 @@ mod tests;
 /// decode to, read from their sequences) and stay within the codec's largest
 /// expansion of the input (Snappy 22, LZ4 255, deflate 1032 and ZSTD 32768
 /// times; Brotli has no useful bound). Within that, the destination is
-/// reserved up front at the claimed length, at most [`crate::MAX_PAGE_LEN`]
-/// (but by [`Decompressor::decompress`] for Brotli, which grows a `Vec` as the
-/// stream fills it, doubling):
-/// bounding the claim further, for example by the column chunk's total
-/// uncompressed size and the reader's memory limit, is the caller's job.
+/// reserved up front at the claimed length, at most [`crate::MAX_PAGE_LEN`],
+/// except in [`Decompressor::decompress`] and
+/// [`Decompressor::decompress_checked`] for Brotli, which grow a `Vec`
+/// progressively as the stream fills it, doubling up to the claim
+/// ([`Decompressor::decompress_buf`] reserves `uncompressed_len` up front for
+/// all codecs including Brotli, while still zero-filling Brotli's output
+/// progressively as it decodes): bounding the claim further, for example by
+/// the column chunk's total uncompressed size and the reader's memory limit,
+/// is the caller's job.
 ///
 /// # Codec variants
 ///
@@ -161,7 +164,7 @@ enum Codec {
     #[cfg(feature = "snap")]
     Snappy,
     #[cfg(feature = "zstd")]
-    Zstd(::zstd::zstd_safe::DCtx<'static>),
+    Zstd(window::ZstdCtx),
     #[cfg(feature = "lz4")]
     Lz4Raw,
     #[cfg(feature = "lz4")]
@@ -172,44 +175,164 @@ enum Codec {
     Brotli,
 }
 
-#[cfg(any(feature = "snap", feature = "lz4"))]
-enum RawBlockCodec {
-    #[cfg(feature = "snap")]
-    Snappy,
-    #[cfg(feature = "lz4")]
-    Lz4Raw,
+impl fmt::Debug for Decompressor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decompressor")
+            .field("codec", &self.codec)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Decompressor {
-    #[inline]
-    fn decompress_into_vec(
+    /// Validates that `codec` is supported by this build without allocating
+    /// codec state (returns `Ok(())` for [`CompressionCodec::UNCOMPRESSED`]).
+    pub fn check_codec(codec: impl Into<CompressionCodec>) -> Result<()> {
+        let codec = codec.into();
+        match codec {
+            CompressionCodec::UNCOMPRESSED => Ok(()),
+            CompressionCodec::SNAPPY => {
+                #[cfg(feature = "snap")]
+                {
+                    Ok(())
+                }
+                #[cfg(not(feature = "snap"))]
+                {
+                    Err(crate::disabled("snap"))
+                }
+            }
+            CompressionCodec::ZSTD => {
+                #[cfg(feature = "zstd")]
+                {
+                    Ok(())
+                }
+                #[cfg(not(feature = "zstd"))]
+                {
+                    Err(crate::disabled("zstd"))
+                }
+            }
+            CompressionCodec::LZ4_RAW | CompressionCodec::LZ4 => {
+                #[cfg(feature = "lz4")]
+                {
+                    Ok(())
+                }
+                #[cfg(not(feature = "lz4"))]
+                {
+                    Err(crate::disabled("lz4"))
+                }
+            }
+            CompressionCodec::GZIP => {
+                #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
+                {
+                    Ok(())
+                }
+                #[cfg(not(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")))]
+                {
+                    Err(crate::disabled("flate2"))
+                }
+            }
+            CompressionCodec::BROTLI => {
+                #[cfg(feature = "brotli")]
+                {
+                    Ok(())
+                }
+                #[cfg(not(feature = "brotli"))]
+                {
+                    Err(crate::disabled("brotli"))
+                }
+            }
+            CompressionCodec::LZO => Err(ParquetError::nyi_fmt(format_args!(
+                "The codec type {codec} is not supported yet"
+            ))),
+        }
+    }
+
+    /// Creates the decompressor of `codec`, or `None` for
+    /// [`CompressionCodec::UNCOMPRESSED`].
+    ///
+    /// Returns an error for `LZO` and for a codec whose cargo feature is
+    /// disabled. A codec id outside [`CompressionCodec`] is already an error
+    /// of `CompressionCodec::try_from`, which names it.
+    pub fn try_new(codec: impl Into<CompressionCodec>) -> Result<Option<Self>> {
+        let codec = codec.into();
+        let inner = match codec {
+            CompressionCodec::UNCOMPRESSED => return Ok(None),
+            CompressionCodec::SNAPPY => snappy()?,
+            CompressionCodec::ZSTD => zstd()?,
+            CompressionCodec::LZ4_RAW => lz4(false)?,
+            CompressionCodec::LZ4 => lz4(true)?,
+            CompressionCodec::GZIP => gzip()?,
+            CompressionCodec::BROTLI => brotli()?,
+            CompressionCodec::LZO => {
+                return Err(ParquetError::nyi_fmt(format_args!(
+                    "The codec type {codec} is not supported yet"
+                )));
+            }
+        };
+
+        Ok(Some(Self { codec, inner }))
+    }
+
+    /// The codec.
+    pub fn codec(&self) -> CompressionCodec {
+        self.codec
+    }
+
+    /// Decompresses `input` and appends exactly `uncompressed_len` bytes to
+    /// `out`.
+    ///
+    /// An empty `out` grows to exactly `uncompressed_len` bytes; one that
+    /// already holds pages grows as `Vec::reserve` does (amortized, at least
+    /// doubling). For a codec that does not [bound
+    /// claims](Self::bounds_claims), `out` grows as the stream fills it
+    /// instead, by doubling up to the claim. On an error the length of
+    /// `out` is as it was.
+    pub fn decompress(
         &mut self,
         input: &[u8],
         uncompressed_len: usize,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        if out.is_empty() {
-            out.try_reserve_exact(uncompressed_len)
-        } else {
-            out.try_reserve(uncompressed_len)
-        }
-        .map_err(|e| reserve_failed(uncompressed_len, &e))?;
-        let start = out.len();
-        let mut dst = Dst::uninit(&mut out.spare_capacity_mut()[..uncompressed_len]);
-        self.decompress_dst(input, &mut dst)?;
+        self.check_claim(input, uncompressed_len)?;
+        self.decompress_checked(input, uncompressed_len, out)
+    }
 
-        // SAFETY: [local] `decompress_dst` succeeds only with all of `dst`, the
-        // `uncompressed_len` bytes of capacity after `start`, initialized.
-        #[expect(unsafe_code, reason = "commits bytes initialized by decompress_dst")]
-        unsafe {
-            out.set_len(start + uncompressed_len);
+    /// [`Self::decompress`] of a claim that [`Self::check_claim`] accepted:
+    /// it is not checked again.
+    pub fn decompress_checked(
+        &mut self,
+        input: &[u8],
+        uncompressed_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        // As `decompress_dst`: a values section may be absent.
+        #[cfg(feature = "brotli")]
+        if matches!(self.inner, Codec::Brotli) && !(input.is_empty() && uncompressed_len == 0) {
+            let start = out.len();
+            let result = brotli::decompress_vec(input, uncompressed_len, out);
+            if result.is_err() {
+                out.truncate(start);
+            }
+            return result.map_err(|err| match err {
+                brotli::Error::Reserve(len, e) => reserve_failed(len, &e),
+                brotli::Error::Stream(message) => corrupt(self.codec, message),
+            });
         }
 
-        Ok(())
+        write_vec_uninit(
+            out,
+            uncompressed_len,
+            |e| reserve_failed(uncompressed_len, &e),
+            |dst| self.decompress_dst(input, dst),
+        )
     }
 
     /// [`Self::decompress`] that appends to a [`SegmentBuf`], zero-filling
     /// only bytes past its high-water mark where the codec needs them.
+    ///
+    /// Unlike [`Self::decompress`] and [`Self::decompress_checked`], which
+    /// grow a `Vec` progressively for `BROTLI`, this method reserves
+    /// `uncompressed_len` bytes in `out` up front for every codec (while
+    /// still zero-filling `BROTLI` output progressively as the stream decodes).
     pub fn decompress_buf(
         &mut self,
         input: &[u8],
@@ -217,294 +340,295 @@ impl Decompressor {
         out: &mut SegmentBuf,
     ) -> Result<()> {
         self.check_claim(input, uncompressed_len)?;
-        out.try_reserve(uncompressed_len)
-            .map_err(|e| reserve_failed(uncompressed_len, &e))?;
-        let start = out.len();
-        // SAFETY: [local] `decompress_dst` restores any previously initialized
-        // prefix on error and succeeds only after initializing all
-        // `uncompressed_len` bytes of `spare`.
-        #[expect(
-            unsafe_code,
-            reason = "projects SegmentBuf spare range into Dst and commits initialized bytes"
-        )]
-        unsafe {
-            out.write_range_uninit(start, uncompressed_len, |spare, initialized| {
-                let mut dst = Dst::partly_init(spare, initialized);
-                self.decompress_dst(input, &mut dst)?;
-                Ok::<_, ParquetError>((uncompressed_len, ()))
-            })?;
+        write_segment_uninit(
+            out,
+            uncompressed_len,
+            |e| reserve_failed(uncompressed_len, &e),
+            |dst| self.decompress_dst(input, dst),
+        )
+    }
+
+    /// Decompresses `input` into all of `out`, whose length is the
+    /// uncompressed length. On an error the contents of `out` are
+    /// unspecified.
+    pub fn decompress_into(&mut self, input: &[u8], out: &mut [u8]) -> Result<()> {
+        self.check_claim(input, out.len())?;
+        self.decompress_checked_into(input, out)
+    }
+
+    /// [`Self::decompress_into`] of a claim that [`Self::check_claim`]
+    /// accepted: it is not checked again.
+    pub fn decompress_checked_into(&mut self, input: &[u8], out: &mut [u8]) -> Result<()> {
+        self.decompress_dst(input, &mut Dst::init(out))
+    }
+
+    /// [`Self::decompress_into`] uninitialized memory, such as the spare
+    /// capacity of an output buffer, returning it initialized.
+    pub fn decompress_uninit<'a>(
+        &mut self,
+        input: &[u8],
+        out: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8]> {
+        self.check_claim(input, out.len())?;
+        self.decompress_checked_uninit(input, out)
+    }
+
+    /// [`Self::decompress_uninit`] of a claim that [`Self::check_claim`]
+    /// accepted: it is not checked again.
+    pub fn decompress_checked_uninit<'a>(
+        &mut self,
+        input: &[u8],
+        out: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8]> {
+        let mut dst = Dst::uninit(out);
+        self.decompress_dst(input, &mut dst)?;
+        Ok(dst.into_init())
+    }
+
+    /// Validates generic length and expansion ratio bounds before codec-specific
+    /// header inspection. Returns `Ok(true)` when `input` and `len` are both 0.
+    fn check_claim_bounds(&self, input: &[u8], len: usize) -> Result<bool> {
+        if len > MAX_PAGE_LEN {
+            return Err(ParquetError::general_fmt(format_args!(
+                "Cannot decompress a page of {len} bytes, more than the maximum of {MAX_PAGE_LEN}"
+            )));
+        }
+
+        if input.is_empty() && len == 0 {
+            return Ok(true);
+        }
+
+        if let Some(ratio) = self.max_expansion()
+            && len > input.len().saturating_mul(ratio)
+        {
+            return Err(corrupt(
+                self.codec,
+                format!("{} compressed bytes cannot hold {len} bytes", input.len()),
+            ));
+        }
+
+        Ok(false)
+    }
+
+    /// Rejects a claimed length beyond [`MAX_PAGE_LEN`], beyond what the
+    /// codec can expand `input` to, or other than the size the stream
+    /// records (for `LZ4`, the sizes of each variant: some must hold
+    /// `len`): the check every decompression runs before it allocates or
+    /// fills anything. A caller that allocates or fills the destination
+    /// itself runs it first, then decompresses with a `_checked` method.
+    ///
+    /// A claim this accepts is bounded by the input unless the codec does
+    /// not [bound claims](Self::bounds_claims).
+    pub fn check_claim(&self, input: &[u8], len: usize) -> Result<()> {
+        if self.check_claim_bounds(input, len)? {
+            return Ok(());
+        }
+
+        let recorded: std::result::Result<(), String> = match self.inner {
+            #[cfg(feature = "snap")]
+            Codec::Snappy => snappy::check_len(input, len).map(|_| ()),
+            #[cfg(feature = "zstd")]
+            Codec::Zstd(_) => zstd::check_frames(input, len).map(|_| ()),
+            #[cfg(feature = "lz4")]
+            Codec::Lz4Hadoop => lz4::check_len(input, len),
+            #[cfg(any(
+                feature = "lz4",
+                feature = "flate2-rust_backend",
+                feature = "flate2-zlib-rs",
+                feature = "brotli"
+            ))]
+            _ => Ok(()),
+        };
+
+        recorded.map_err(|message| corrupt(self.codec, message))
+    }
+
+    /// Whether [`Self::check_claim`] bounds a claim by the length of the
+    /// input: for every codec but `BROTLI`, whose expansion has no useful
+    /// bound. A caller must then not allocate a claim up front: the
+    /// decompression into a `Vec` grows it as the stream fills it.
+    pub fn bounds_claims(&self) -> bool {
+        self.max_expansion().is_some()
+    }
+
+    /// The largest ratio of output to input length the codec's format
+    /// allows, where it has one.
+    fn max_expansion(&self) -> Option<usize> {
+        match self.inner {
+            // A copy of at most 64 bytes takes at least 3 bytes.
+            #[cfg(feature = "snap")]
+            Codec::Snappy => Some(22),
+            // A block of at most 128 KiB takes at least 4 bytes (an RLE
+            // block); zstd rejects longer blocks.
+            #[cfg(feature = "zstd")]
+            Codec::Zstd(_) => Some(32768),
+            // Each byte of a match length adds at most 255.
+            #[cfg(feature = "lz4")]
+            Codec::Lz4Raw | Codec::Lz4Hadoop => Some(255),
+            // A match of 258 bytes takes at least 2 bits.
+            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
+            Codec::Gzip(_) => Some(1032),
+            // A metablock of 16 MiB with one-symbol Huffman codes takes a
+            // few bytes.
+            #[cfg(feature = "brotli")]
+            Codec::Brotli => None,
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(
+        not(any(
+            feature = "zstd",
+            feature = "flate2-rust_backend",
+            feature = "flate2-zlib-rs"
+        )),
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "enabled codecs keep no mutable state in `Codec`"
+        )
+    )]
+    fn decompress_dst(&mut self, input: &[u8], dst: &mut Dst<'_>) -> Result<()> {
+        // A Data Page v2 whose values are all null may have no values
+        // section at all.
+        if input.is_empty() && dst.len() == 0 {
+            return Ok(());
+        }
+
+        let result: std::result::Result<(), String> = match self.inner {
+            #[cfg(feature = "snap")]
+            Codec::Snappy => snappy::decompress_dst(input, dst),
+            #[cfg(feature = "zstd")]
+            Codec::Zstd(ref mut context) => zstd::decompress(context, input, dst),
+            #[cfg(feature = "lz4")]
+            Codec::Lz4Raw => lz4::decompress_raw_dst(input, dst),
+            #[cfg(feature = "lz4")]
+            Codec::Lz4Hadoop => lz4::decompress_deprecated(input, dst),
+            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
+            Codec::Gzip(ref mut inflate) => {
+                gzip::decompress(inflate, input, dst, gzip::INFLATE_UNINIT)
+            }
+            #[cfg(feature = "brotli")]
+            Codec::Brotli => brotli::decompress(input, dst),
+        };
+
+        result.map_err(|message| corrupt(self.codec, message))?;
+
+        // Each codec checks it wrote the whole page; this keeps the callers'
+        // `set_len` sound even if one did not.
+        if !dst.is_init() {
+            return Err(corrupt(self.codec, "the page was not filled"));
         }
 
         Ok(())
     }
 }
 
-/// The output space of a page: exactly the claimed length, of which a prefix
-/// is known to be initialized.
-struct Dst<'a> {
-    buf: &'a mut [MaybeUninit<u8>],
-    init: usize,
-}
-
-impl<'a> Dst<'a> {
-    fn uninit(buf: &'a mut [MaybeUninit<u8>]) -> Self {
-        Self { buf, init: 0 }
-    }
-
-    fn init(buf: &'a mut [u8]) -> Self {
-        let len = buf.len();
-
-        // SAFETY: [invariant] `MaybeUninit<u8>` has the layout of `u8`. Only initialized
-        // bytes are ever written through a `Dst` whose bytes are all
-        // initialized: zeros by `init_to`, decompressed bytes by the codec
-        // libraries given `uninit_mut`, and by the raw block decoders bytes
-        // copied from the input or from this space.
-        #[expect(
-            unsafe_code,
-            reason = "views fully initialized output slice as MaybeUninit for shared Dst API"
-        )]
-        let buf = unsafe {
-            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u8>>(), len)
-        };
-
-        Self { buf, init: len }
-    }
-
-    /// # Safety
-    ///
-    /// The first `init` bytes of `buf` must be initialized.
-    #[expect(
-        unsafe_code,
-        reason = "records caller-guaranteed initialized prefix length inside Dst"
-    )]
-    unsafe fn partly_init(buf: &'a mut [MaybeUninit<u8>], init: usize) -> Self {
-        let init = init.min(buf.len());
-        Self { buf, init }
-    }
-
-    fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    fn is_init(&self) -> bool {
-        self.init == self.buf.len()
-    }
-
-    /// The whole space, for a codec library that writes into uninitialised
-    /// memory. It must only ever write initialized bytes.
-    #[cfg(any(
-        feature = "zstd",
-        any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
-    ))]
-    fn uninit_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-        self.buf
-    }
-
-    /// Records that the first `n` bytes have been written.
-    ///
-    /// # Safety
-    ///
-    /// The first `n` bytes must be initialized.
-    #[cfg(any(
-        feature = "snap",
-        feature = "lz4",
-        feature = "zstd",
-        any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
-    ))]
-    #[expect(
-        unsafe_code,
-        reason = "advances Dst initialized high-water mark after verified writes"
-    )]
-    unsafe fn assume_init(&mut self, n: usize) {
-        self.init = self.init.max(n.min(self.buf.len()));
-    }
-
-    /// The first `n` bytes (at most the length), zero-filling those not yet
-    /// initialized.
-    #[cfg(any(
-        feature = "lz4",
-        any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
-        feature = "brotli"
-    ))]
-    fn init_to(&mut self, n: usize) -> &mut [u8] {
-        let n = n.min(self.buf.len());
-        if self.init < n {
-            #[cfg(test)]
-            tests::count_zeroed(n - self.init);
-            self.buf[self.init..n].fill(MaybeUninit::new(0));
-            self.init = n;
-        }
-
-        // SAFETY: [invariant] the first `self.init >= n` bytes are initialized.
-        #[expect(
-            unsafe_code,
-            reason = "borrows initialized prefix tracked by Dst::init"
-        )]
-        unsafe {
-            std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<u8>(), n)
-        }
-    }
-
-    fn into_init(self) -> &'a mut [u8] {
-        assert!(self.is_init());
-        let len = self.buf.len();
-
-        // SAFETY: [invariant] all `len` bytes are initialized, as just checked.
-        #[expect(unsafe_code, reason = "returns fully initialized Dst slice")]
-        unsafe {
-            std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<u8>(), len)
-        }
-    }
-}
-
-/// Decodes a raw `SNAPPY` or `LZ4_RAW` block into all of `dst` without
-/// zero-filling it, restoring any previously initialized prefix on failure.
+/// Error reported by `window::MatchWindow::copy_match`.
 #[cfg(any(feature = "snap", feature = "lz4"))]
-#[inline]
-fn decompress_raw_block(
-    codec: RawBlockCodec,
-    input: &[u8],
-    dst: &mut Dst<'_>,
-) -> std::result::Result<(), String> {
-    let result = match codec {
-        #[cfg(feature = "snap")]
-        RawBlockCodec::Snappy => snappy::decompress(input, dst.buf),
-        #[cfg(feature = "lz4")]
-        RawBlockCodec::Lz4Raw => lz4::decompress_lz4_raw_uninit(input, dst.buf),
-    };
-    match result {
-        Ok(()) => {
-            // SAFETY: [local] a successful raw block decode initializes all of `dst.buf`.
-            #[expect(
-                unsafe_code,
-                reason = "successful raw block decode initialized entire dst"
-            )]
-            unsafe {
-                dst.assume_init(dst.len());
-            }
-            Ok(())
-        }
-        Err(message) => {
-            // Wide wild copies past decoded output may have copied
-            // uninitialized scratch bytes into the previously initialized
-            // prefix: restore it so caller high-water invariants hold. A space
-            // that was wholly initialized only ever had initialized bytes
-            // copied into it.
-            if !dst.is_init() {
-                dst.buf[..dst.init].fill(MaybeUninit::new(0));
-            }
-            Err(message)
-        }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchCopyError {
+    /// Back-reference offset was zero or exceeded the initialized prefix.
+    InvalidOffset,
+    /// Match length exceeded the remaining output window capacity.
+    OutputOverflow,
+}
+
+fn corrupt(codec: CompressionCodec, message: impl fmt::Display) -> ParquetError {
+    ParquetError::general_fmt(format_args!("Corrupt {codec} page: {message}"))
+}
+
+fn reserve_failed(len: usize, e: &std::collections::TryReserveError) -> ParquetError {
+    ParquetError::general_fmt(format_args!(
+        "Cannot allocate {len} bytes for a decompressed page: {e}"
+    ))
+}
+
+fn prepare_failed(err: Option<(usize, std::collections::TryReserveError)>) -> ParquetError {
+    match err {
+        None => ParquetError::general("stream buffer length overflow"),
+        Some((len, e)) => reserve_failed(len, &e),
     }
 }
 
-/// Decodes a raw Snappy block into all of `dst` without zero-filling it.
 #[cfg(feature = "snap")]
-#[inline]
-fn decompress_snappy(input: &[u8], dst: &mut Dst<'_>) -> std::result::Result<(), String> {
-    decompress_raw_block(RawBlockCodec::Snappy, input, dst)
+fn snappy() -> Result<Codec> {
+    Ok(Codec::Snappy)
 }
 
-/// Decodes a raw `LZ4_RAW` block into all of `dst` without zero-filling it.
+#[cfg(not(feature = "snap"))]
+fn snappy() -> Result<Codec> {
+    Err(crate::disabled("snap"))
+}
+
+#[cfg(feature = "zstd")]
+fn zstd() -> Result<Codec> {
+    let context = window::ZstdCtx::try_create()
+        .ok_or_else(|| ParquetError::general("Cannot allocate zstd decompression context"))?;
+    Ok(Codec::Zstd(context))
+}
+
+#[cfg(not(feature = "zstd"))]
+fn zstd() -> Result<Codec> {
+    Err(crate::disabled("zstd"))
+}
+
 #[cfg(feature = "lz4")]
-#[inline]
-fn decompress_lz4_raw_dst(input: &[u8], dst: &mut Dst<'_>) -> std::result::Result<(), String> {
-    decompress_raw_block(RawBlockCodec::Lz4Raw, input, dst)
+fn lz4(hadoop: bool) -> Result<Codec> {
+    Ok(if hadoop {
+        Codec::Lz4Hadoop
+    } else {
+        Codec::Lz4Raw
+    })
 }
 
-/// Advances one of the internal streaming decoders inside `buf`'s reserved
-/// `prefix_len..prefix_len + values_len` region after validating cursor bounds
-/// and the buffer's initialized high-water invariant.
-#[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
-#[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal stream boundary wrapping SegmentBuf::write_range_uninit"
-)]
-fn fill_stream_range(
-    decompressor: &mut Codec,
-    kind: &mut StreamKind,
-    buf: &mut SegmentBuf,
-    prefix_len: usize,
-    values_len: usize,
-    input: &[u8],
-    r: usize,
-    w: usize,
-    done: bool,
-    target: usize,
-) -> std::result::Result<(usize, usize, bool), String> {
-    let total = prefix_len
-        .checked_add(values_len)
-        .expect("stream buffer length overflow");
-    let init_end = prefix_len.checked_add(w).expect("stream offset overflow");
-    assert!(w <= values_len, "stream cursor exceeds values length");
-    assert!(r <= input.len(), "stream input cursor exceeds input length");
-    assert!(
-        buf.init_len() >= total || buf.init_len() == init_end,
-        "stream cursor must match initialized length unless wholly initialized"
-    );
+#[cfg(not(feature = "lz4"))]
+fn lz4(_hadoop: bool) -> Result<Codec> {
+    Err(crate::disabled("lz4"))
+}
 
-    // SAFETY: [invariant] `write_range_uninit` asserts `prefix_len + values_len <= capacity`.
-    // The checks above establish that `0..prefix_len + w` is initialized and either the whole
-    // values span is already initialized (so wide copies only transfer initialized bytes) or
-    // the high-water mark stops at `prefix_len + w` (and each internal streaming codec below
-    // writes strictly at offsets `>= w`, leaving `0..prefix_len + w` untouched even on error).
-    // Each branch returns `Ok` only with `dst[..next_w]` initialized.
-    #[expect(
-        unsafe_code,
-        reason = "projects validated SegmentBuf tail to closed set of internal streaming codecs"
-    )]
-    unsafe {
-        buf.write_range_uninit(prefix_len, values_len, |dst, _| {
-            let step = match (decompressor, kind) {
-                #[cfg(feature = "snap")]
-                (Codec::Snappy, StreamKind::Snappy { preamble }) => {
-                    let src = &input[*preamble..];
-                    let mut rel_r = r
-                        .checked_sub(*preamble)
-                        .expect("stream input cursor precedes Snappy preamble");
-                    let mut next_w = w;
-                    let res = snappy::fill(src, &mut rel_r, &mut next_w, dst, target);
-                    let next_r = *preamble + rel_r;
-                    res.map(|()| {
-                        let next_done = done || (next_r == input.len() && next_w == values_len);
-                        (next_r, next_w, next_done)
-                    })
-                }
-                #[cfg(feature = "lz4")]
-                (Codec::Lz4Raw, StreamKind::Lz4Raw) => {
-                    let mut next_r = r;
-                    let mut next_w = w;
-                    let res = lz4::fill_lz4_raw(input, &mut next_r, &mut next_w, dst, target);
-                    res.map(|()| {
-                        let next_done = done || (next_r == input.len() && next_w == values_len);
-                        (next_r, next_w, next_done)
-                    })
-                }
-                #[cfg(feature = "zstd")]
-                (Codec::Zstd(dctx), StreamKind::Zstd { started, next_hint }) => {
-                    let mut next_r = r;
-                    let mut next_w = w;
-                    let mut next_done = done;
-                    zstd::fill_zstd(
-                        dctx,
-                        started,
-                        next_hint,
-                        input,
-                        &mut next_r,
-                        &mut next_w,
-                        &mut next_done,
-                        dst,
-                        target,
-                    )
-                    .map(|()| (next_r, next_w, next_done))
-                }
-                _ => unreachable!("stream kind always matches held decompressor codec"),
-            };
-            step.map(|progress| {
-                assert!(progress.1 >= w, "stream decoder rewound output cursor");
-                (progress.1, progress)
-            })
-        })
-    }
+#[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
+fn gzip() -> Result<Codec> {
+    Ok(Codec::Gzip(flate2::Decompress::new(false)))
+}
+
+#[cfg(not(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")))]
+fn gzip() -> Result<Codec> {
+    Err(crate::disabled("flate2"))
+}
+
+#[cfg(feature = "brotli")]
+fn brotli() -> Result<Codec> {
+    Ok(Codec::Brotli)
+}
+
+#[cfg(not(feature = "brotli"))]
+fn brotli() -> Result<Codec> {
+    Err(crate::disabled("brotli"))
+}
+
+/// Splits the first `n` bytes off `input`.
+#[cfg(any(
+    feature = "lz4",
+    feature = "flate2-rust_backend",
+    feature = "flate2-zlib-rs"
+))]
+fn take<'a>(input: &mut &'a [u8], n: usize) -> std::result::Result<&'a [u8], String> {
+    let (head, rest) = input
+        .split_at_checked(n)
+        .ok_or_else(|| format!("{n} bytes expected, {} left", input.len()))?;
+    *input = rest;
+    Ok(head)
+}
+
+#[cfg(any(
+    feature = "lz4",
+    feature = "flate2-rust_backend",
+    feature = "flate2-zlib-rs"
+))]
+fn take_array<const N: usize>(input: &mut &[u8]) -> std::result::Result<[u8; N], String> {
+    let (head, rest) = input
+        .split_first_chunk::<N>()
+        .ok_or_else(|| format!("{N} bytes expected, {} left", input.len()))?;
+    *input = rest;
+    Ok(*head)
 }

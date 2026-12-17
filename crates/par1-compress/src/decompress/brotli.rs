@@ -1,15 +1,15 @@
 //! `BROTLI` one-shot decompression with progressive window growth so
 //! unbacked claims do not trigger upfront allocation or zero-fill.
 
-use super::Dst;
 #[cfg(test)]
 use super::tests;
+use super::window::Dst;
 
 /// The output space zero-filled before the Brotli decoder first needs more.
 const BROTLI_FIRST_WINDOW: usize = 64 << 10;
 
 /// Why a decompression into a growing `Vec` failed.
-pub(super) enum Grow {
+pub(super) enum Error {
     /// The `Vec` could not grow by this many bytes.
     Reserve(usize, std::collections::TryReserveError),
     /// The stream is corrupt.
@@ -22,12 +22,12 @@ enum BrotliDst<'a, 'b> {
 }
 
 impl BrotliDst<'_, '_> {
-    fn prepare(&mut self, window: usize) -> Result<&mut [u8], Grow> {
+    fn prepare(&mut self, window: usize) -> Result<&mut [u8], Error> {
         match self {
             Self::Vec { out, start } => {
                 let more = (*start + window).saturating_sub(out.len());
                 out.try_reserve_exact(more)
-                    .map_err(|e| Grow::Reserve(more, e))?;
+                    .map_err(|e| Error::Reserve(more, e))?;
                 #[cfg(test)]
                 tests::count_zeroed(more);
                 out.resize(*start + window, 0);
@@ -39,11 +39,7 @@ impl BrotliDst<'_, '_> {
 }
 
 #[inline(never)]
-fn decompress_brotli_into(
-    input: &[u8],
-    len: usize,
-    target: &mut BrotliDst<'_, '_>,
-) -> Result<(), Grow> {
+fn decompress_into(input: &[u8], len: usize, target: &mut BrotliDst<'_, '_>) -> Result<(), Error> {
     use brotli::enc::StandardAlloc;
     use brotli::{BrotliDecompressStream, BrotliResult, BrotliState};
 
@@ -78,29 +74,29 @@ fn decompress_brotli_into(
                 window = window.saturating_mul(2).min(len);
             }
             BrotliResult::NeedsMoreOutput => {
-                return Err(Grow::Stream(
+                return Err(Error::Stream(
                     "decompresses to more than the page".to_string(),
                 ));
             }
             BrotliResult::NeedsMoreInput => {
-                return Err(Grow::Stream(format!(
+                return Err(Error::Stream(format!(
                     "truncated brotli stream after {output_offset} bytes"
                 )));
             }
             BrotliResult::ResultFailure => {
-                return Err(Grow::Stream("invalid brotli stream".to_string()));
+                return Err(Error::Stream("invalid brotli stream".to_string()));
             }
         }
     }
 
     if available_in != 0 {
-        return Err(Grow::Stream(format!(
+        return Err(Error::Stream(format!(
             "{available_in} bytes follow the end of the brotli stream"
         )));
     }
 
     if output_offset != len {
-        return Err(Grow::Stream(format!(
+        return Err(Error::Stream(format!(
             "decompresses to {output_offset} bytes"
         )));
     }
@@ -108,22 +104,18 @@ fn decompress_brotli_into(
     Ok(())
 }
 
-/// [`decompress_brotli`] appending to `out`, which grows as the decoder
+/// [`decompress`] appending to `out`, which grows as the decoder
 /// fills it, doubling up to `len`: a claim the stream does not back is not
 /// allocated. On an error `out` may hold more bytes than it did.
-pub(super) fn decompress_brotli_vec(
-    input: &[u8],
-    len: usize,
-    out: &mut Vec<u8>,
-) -> Result<(), Grow> {
+pub(super) fn decompress_vec(input: &[u8], len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
     let start = out.len();
-    decompress_brotli_into(input, len, &mut BrotliDst::Vec { out, start })
+    decompress_into(input, len, &mut BrotliDst::Vec { out, start })
 }
 
-pub(super) fn decompress_brotli(input: &[u8], dst: &mut Dst<'_>) -> Result<(), String> {
+pub(super) fn decompress(input: &[u8], dst: &mut Dst<'_>) -> Result<(), String> {
     let len = dst.len();
-    decompress_brotli_into(input, len, &mut BrotliDst::Dst(dst)).map_err(|err| match err {
-        Grow::Stream(msg) => msg,
-        Grow::Reserve(_, e) => e.to_string(),
+    decompress_into(input, len, &mut BrotliDst::Dst(dst)).map_err(|err| match err {
+        Error::Stream(msg) => msg,
+        Error::Reserve(_, e) => e.to_string(),
     })
 }

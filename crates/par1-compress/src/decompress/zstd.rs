@@ -1,47 +1,10 @@
-//! `ZSTD` one-shot and resumable streaming decompression directly into
-//! uninitialized memory.
+//! Safe `ZSTD` frame-header validation, one-shot driver, and resumable
+//! streaming driver built on [`Dst`] and [`ZstdStreamBuf`].
 
-use std::mem::MaybeUninit;
-
-use super::Dst;
+use super::window::{Dst, ZstdCtx, ZstdStreamBuf};
 
 /// Standard ZSTD frame magic number (little-endian).
 const ZSTD_FRAME_MAGIC: u32 = 0xFD2F_B528;
-
-/// Uninitialised output space for zstd.
-struct ZstdOut<'a> {
-    buf: &'a mut [MaybeUninit<u8>],
-    filled: usize,
-}
-
-// SAFETY: the pointer and capacity are those of `buf`, which is borrowed
-// mutably for the life of `self` and never changes; `as_slice` covers only
-// the first `filled` bytes, which `filled_until` is promised are
-// initialized.
-#[expect(
-    unsafe_code,
-    reason = "implements zstd_safe::WriteBuf for zero-copy decompression into MaybeUninit"
-)]
-unsafe impl zstd::zstd_safe::WriteBuf for ZstdOut<'_> {
-    fn as_slice(&self) -> &[u8] {
-        let filled = self.filled.min(self.buf.len());
-
-        // SAFETY: [invariant] the first `filled` bytes are initialized.
-        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), filled) }
-    }
-
-    fn capacity(&self) -> usize {
-        self.buf.len()
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.buf.as_mut_ptr().cast::<u8>()
-    }
-
-    unsafe fn filled_until(&mut self, n: usize) {
-        self.filled = n;
-    }
-}
 
 /// Summary extracted by a single pass over all ZSTD frame headers in a page.
 pub(super) struct ZstdFrames {
@@ -92,83 +55,42 @@ pub(super) fn check_frames(input: &[u8], len: usize) -> Result<ZstdFrames, Strin
 }
 
 /// Called after [`check_frames`].
-pub(super) fn decompress_zstd(
-    context: &mut zstd::zstd_safe::DCtx<'static>,
+pub(super) fn decompress(
+    context: &mut ZstdCtx,
     input: &[u8],
     dst: &mut Dst<'_>,
 ) -> Result<(), String> {
     let len = dst.len();
-    let mut out = ZstdOut {
-        buf: dst.uninit_mut(),
-        filled: 0,
-    };
-
-    context
-        .reset(zstd::zstd_safe::ResetDirective::SessionAndParameters)
-        .map_err(|e| zstd::zstd_safe::get_error_name(e).to_string())?;
-    let written = context
-        .decompress(&mut out, input)
+    let written = dst
+        .decompress_zstd(context, input)
         .map_err(|e| zstd::zstd_safe::get_error_name(e).to_string())?;
 
-    let filled = out.filled;
-
-    // SAFETY: [local] zstd marked the first `filled` bytes written.
-    #[expect(
-        unsafe_code,
-        reason = "commits byte count initialized by zstd decompression"
-    )]
-    unsafe {
-        dst.assume_init(filled);
-    }
-
-    if written != len || filled != len {
+    if written != len {
         return Err(format!("decompresses to {written} bytes"));
+    }
+    if !dst.is_init() {
+        return Err("the page was not filled".to_string());
     }
 
     Ok(())
 }
 
-/// Resumable ZSTD streaming decompression directly into pinned uninitialized
-/// memory using `ZSTD_d_stableOutBuffer` (`DParameter::StableOutBuffer(true)`).
-///
-/// # Caller Invariants
-///
-/// `dst.as_mut_ptr()` and `dst.len()` MUST remain identical across every call
-/// for the lifetime of the stream, and bytes in `dst[..*w]` MUST never be
-/// modified by the caller (`DecompressStream` enforces both via exclusive
-/// ownership of its backing `SegmentBuf`). Passing the full stable buffer with
-/// `pos = *w` allows libzstd to reference `dst[..*w]` directly as its sliding
-/// history window, eliminating internal output ring-buffer allocation and
-/// double-copying on multi-block pages while `next_hint`-driven input stepping
-/// preserves single-block incremental streaming when `target < total`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal zstd stream helper updating state fields in place"
-)]
-pub(super) fn fill_zstd(
-    dctx: &mut zstd::zstd_safe::DCtx<'static>,
-    started: &mut bool,
+/// Resumable ZSTD streaming decompression driving [`ZstdStreamBuf`] with
+/// `next_hint`-sized input steps so partial prefix reads stop after decoding
+/// the required blocks.
+pub(super) fn fill(
+    ctx: &mut ZstdCtx,
     next_hint: &mut usize,
     input: &[u8],
     r: &mut usize,
-    w: &mut usize,
     done: &mut bool,
-    dst: &mut [MaybeUninit<u8>],
+    buf: &mut ZstdStreamBuf<'_>,
     target: usize,
 ) -> Result<(), String> {
-    if !*started {
-        dctx.reset(zstd::zstd_safe::ResetDirective::SessionAndParameters)
-            .map_err(|e| zstd::zstd_safe::get_error_name(e).to_string())?;
-        dctx.set_parameter(zstd::zstd_safe::DParameter::StableOutBuffer(true))
-            .map_err(|e| zstd::zstd_safe::get_error_name(e).to_string())?;
-        *started = true;
-        *next_hint = 0;
-    }
-
-    let total = dst.len();
+    let total = buf.values_len();
     let target = target.min(total);
 
-    while !*done && (*w < target || target == total) {
+    while !*done && (buf.written() < target || target == total) {
         let rem_in = input.len() - *r;
         let step_in = if target == total {
             rem_in
@@ -180,43 +102,32 @@ pub(super) fn fill_zstd(
             // frame header plus first 3-byte block header size.
             5usize.min(rem_in)
         };
-        let mut zout = ZstdOut {
-            buf: dst,
-            filled: *w,
-        };
-        let mut out_buf = zstd::zstd_safe::OutBuffer::around_pos(&mut zout, *w);
-        let mut in_buf = zstd::zstd_safe::InBuffer::around(&input[*r..*r + step_in]);
 
-        let hint = dctx
-            .decompress_stream(&mut out_buf, &mut in_buf)
-            .map_err(|e| zstd::zstd_safe::get_error_name(e).to_string())?;
-        let new_w = out_buf.pos();
-        let produced = new_w - *w;
-        let consumed = in_buf.pos();
+        let (consumed, produced, hint) = buf.step(ctx, &input[*r..*r + step_in])?;
         *r += consumed;
-        *w = new_w;
         *next_hint = hint;
+        let w = buf.written();
 
         if *r == input.len() {
             if hint == 0 {
-                if *w != total {
-                    return Err(format!("decompresses to {} bytes", *w));
+                if w != total {
+                    return Err(format!("decompresses to {w} bytes"));
                 }
                 *done = true;
                 break;
             }
             if produced == 0 && consumed == 0 {
-                if *w >= target && target < total {
+                if w >= target && target < total {
                     break;
                 }
-                return Err(if *w == total {
+                return Err(if w == total {
                     format!("decompresses to more than {total} bytes")
                 } else {
                     "truncated zstd frame".to_string()
                 });
             }
         } else if produced == 0 && consumed == 0 {
-            if *w >= target && target < total {
+            if w >= target && target < total {
                 break;
             }
             return Err(format!("decompresses to more than {total} bytes"));

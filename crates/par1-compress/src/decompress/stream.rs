@@ -6,15 +6,10 @@ use std::ops::DerefMut;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::CompressionCodec;
 
-#[cfg(any(
-    feature = "snap",
-    feature = "zstd",
-    feature = "lz4",
-    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
-    feature = "brotli"
-))]
+#[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
 use super::Codec;
-use super::{Decompressor, corrupt};
+use super::window::StreamWindow;
+use super::{Decompressor, corrupt, prepare_failed};
 use crate::SegmentBuf;
 
 /// Preferred L1/L2-hot tile size for LZ77 codecs (`SNAPPY`, `LZ4_RAW`) whose
@@ -27,7 +22,7 @@ const LZ77_TILE_BYTES: usize = 32 << 10;
 const ZSTD_TILE_BYTES: usize = 128 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StreamKind {
+enum StreamKind {
     Empty,
     #[cfg(feature = "snap")]
     Snappy {
@@ -37,7 +32,6 @@ pub(super) enum StreamKind {
     Lz4Raw,
     #[cfg(feature = "zstd")]
     Zstd {
-        started: bool,
         next_hint: usize,
     },
 }
@@ -47,7 +41,6 @@ enum StreamPhase {
     Active {
         kind: StreamKind,
         r: usize,
-        w: usize,
         done: bool,
     },
     #[cfg_attr(
@@ -65,7 +58,7 @@ enum StreamPhase {
 ///
 /// Exclusive ownership of both the decompressor handle and destination buffer
 /// structurally prevents cross-decompressor reuse, buffer swapping, and
-/// interleaved one-shot decompression without runtime guard identifiers.
+/// interleaved one-shot decompression.
 /// When `D: Send + 'static`, `DecompressStream<D>` is also `Send + 'static`.
 ///
 /// After a mid-stream fill error, further [`Self::fill_to`] calls and
@@ -75,11 +68,8 @@ enum StreamPhase {
 #[derive(Debug)]
 pub struct DecompressStream<D: DerefMut<Target = Decompressor>> {
     decompressor: D,
-    buf: SegmentBuf,
-    prefix_len: usize,
-    values_len: usize,
+    window: StreamWindow,
     input_len: usize,
-    wholly_init: bool,
     must_finish: bool,
     phase: StreamPhase,
 }
@@ -103,14 +93,8 @@ fn init_stream(
     match decompressor.inner {
         #[cfg(feature = "snap")]
         Codec::Snappy => {
-            let (len, preamble) =
-                super::snappy::read_preamble(input).map_err(|m| corrupt(decompressor.codec, m))?;
-            if len != values_len {
-                return Err(corrupt(
-                    decompressor.codec,
-                    format!("the stream holds {len} bytes"),
-                ));
-            }
+            let preamble = super::snappy::check_len(input, values_len)
+                .map_err(|m| corrupt(decompressor.codec, m))?;
             let done = values_len == 0 && preamble == input.len();
             Ok((StreamKind::Snappy { preamble }, preamble, done, false))
         }
@@ -121,10 +105,7 @@ fn init_stream(
             let frames = super::zstd::check_frames(input, values_len)
                 .map_err(|m| corrupt(decompressor.codec, m))?;
             Ok((
-                StreamKind::Zstd {
-                    started: false,
-                    next_hint: 0,
-                },
+                StreamKind::Zstd { next_hint: 0 },
                 0,
                 false,
                 verify_checksums && frames.has_content_checksum,
@@ -132,7 +113,8 @@ fn init_stream(
         }
         #[cfg(any(
             feature = "lz4",
-            any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
+            feature = "flate2-rust_backend",
+            feature = "flate2-zlib-rs",
             feature = "brotli"
         ))]
         _ => unreachable!("non-streaming codecs rejected above"),
@@ -178,7 +160,7 @@ impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
     /// overflows, or if resizing `buf` fails.
     pub fn try_with_buf_and_prefix(
         decompressor: D,
-        mut buf: SegmentBuf,
+        buf: SegmentBuf,
         prefix: &[u8],
         input: &[u8],
         values_len: usize,
@@ -186,21 +168,13 @@ impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
     ) -> Result<Self> {
         let (kind, r, done, must_finish) =
             init_stream(&decompressor, input, values_len, verify_checksums)?;
-        let wholly_init = buf.prepare_with_prefix(prefix, values_len)?;
+        let window = StreamWindow::prepare(buf, prefix, values_len).map_err(prepare_failed)?;
         Ok(Self {
             decompressor,
-            buf,
-            prefix_len: prefix.len(),
-            values_len,
+            window,
             input_len: input.len(),
-            wholly_init,
             must_finish,
-            phase: StreamPhase::Active {
-                kind,
-                r,
-                w: 0,
-                done,
-            },
+            phase: StreamPhase::Active { kind, r, done },
         })
     }
 
@@ -219,42 +193,42 @@ impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
     #[inline]
     #[must_use]
     pub fn avail(&self) -> &[u8] {
-        self.buf.as_slice()
+        self.window.avail()
     }
 
     /// Length of [`Self::avail`] in bytes.
     #[inline]
     #[must_use]
     pub fn avail_len(&self) -> usize {
-        self.buf.len()
+        self.window.avail_len()
     }
 
     /// Length of the uncompressed prefix ahead of the stream values section.
     #[inline]
     #[must_use]
     pub fn prefix_len(&self) -> usize {
-        self.prefix_len
+        self.window.prefix_len()
     }
 
     /// Claimed uncompressed length of the stream values section.
     #[inline]
     #[must_use]
     pub fn values_len(&self) -> usize {
-        self.values_len
+        self.window.values_len()
     }
 
     /// Total claimed uncompressed length (`prefix_len + values_len`).
     #[inline]
     #[must_use]
     pub fn total_len(&self) -> usize {
-        self.prefix_len + self.values_len
+        self.window.prefix_len() + self.window.values_len()
     }
 
     /// Number of committed decompressed value bytes written after `prefix`.
     #[inline]
     #[must_use]
     pub fn written(&self) -> usize {
-        self.buf.len() - self.prefix_len
+        self.window.written()
     }
 
     /// Whether the entire compressed stream has been decoded and verified.
@@ -310,7 +284,7 @@ impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
     /// bytes.
     pub fn fill_to(&mut self, input: &[u8], target: usize) -> Result<usize> {
         let codec = self.decompressor.codec;
-        let StreamPhase::Active { kind, r, w, done } = &mut self.phase else {
+        let StreamPhase::Active { kind, r, done } = &mut self.phase else {
             return Err(corrupt(
                 codec,
                 "stream cannot be filled after a previous decompression error",
@@ -327,49 +301,87 @@ impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
             ));
         }
 
-        let target = target.min(self.values_len);
+        let values_len = self.window.values_len();
+        let target = target.min(values_len);
+        let cur_w = self.window.written();
         if *done {
-            return Ok(*w);
+            return Ok(cur_w);
         }
-        if *w >= target && target < self.values_len {
-            return Ok(*w);
+        if cur_w >= target && target < values_len {
+            return Ok(cur_w);
         }
         if matches!(kind, StreamKind::Empty) {
             *done = true;
-            return Ok(*w);
+            return Ok(cur_w);
         }
 
         #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
         {
-            let result = super::fill_stream_range(
-                &mut self.decompressor.inner,
-                kind,
-                &mut self.buf,
-                self.prefix_len,
-                self.values_len,
-                input,
-                *r,
-                *w,
-                *done,
-                target,
-            );
+            let step: std::result::Result<(usize, bool), String> =
+                match (&mut self.decompressor.inner, kind) {
+                    #[cfg(feature = "snap")]
+                    (Codec::Snappy, StreamKind::Snappy { preamble }) => {
+                        let src = &input[*preamble..];
+                        let mut rel_r = (*r)
+                            .checked_sub(*preamble)
+                            .expect("stream input cursor precedes Snappy preamble");
+                        let res = self.window.fill_match_window(|win| {
+                            super::snappy::fill(src, &mut rel_r, win, target)
+                        });
+                        res.map(|()| {
+                            let next_r = *preamble + rel_r;
+                            let next_done = *done
+                                || (next_r == input.len() && self.window.written() == values_len);
+                            (next_r, next_done)
+                        })
+                    }
+                    #[cfg(feature = "lz4")]
+                    (Codec::Lz4Raw, StreamKind::Lz4Raw) => {
+                        let mut next_r = *r;
+                        let res = self.window.fill_match_window(|win| {
+                            super::lz4::fill_raw(input, &mut next_r, win, target)
+                        });
+                        res.map(|()| {
+                            let next_done = *done
+                                || (next_r == input.len() && self.window.written() == values_len);
+                            (next_r, next_done)
+                        })
+                    }
+                    #[cfg(feature = "zstd")]
+                    (Codec::Zstd(dctx), StreamKind::Zstd { next_hint }) => {
+                        let mut next_r = *r;
+                        let mut next_done = *done;
+                        let mut zbuf = self.window.zstd_buf();
+                        super::zstd::fill(
+                            dctx,
+                            next_hint,
+                            input,
+                            &mut next_r,
+                            &mut next_done,
+                            &mut zbuf,
+                            target,
+                        )
+                        .map(|()| (next_r, next_done))
+                    }
+                    _ => unreachable!("stream kind always matches held decompressor codec"),
+                };
 
-            let (next_r, next_w, next_done) = match result {
+            let (next_r, next_done) = match step {
                 Ok(progress) => progress,
                 Err(message) => {
+                    self.window.mark_failed();
                     self.phase = StreamPhase::Failed;
                     return Err(corrupt(codec, message));
                 }
             };
             *r = next_r;
-            *w = next_w;
             *done = next_done;
-            Ok(next_w)
+            Ok(self.window.written())
         }
 
         #[cfg(not(any(feature = "snap", feature = "zstd", feature = "lz4")))]
         {
-            let _ = (r, w, done, target);
+            let _ = (r, done, target);
             unreachable!("non-empty stream requires snap, lz4, or zstd");
         }
     }
@@ -389,9 +401,8 @@ impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
                 "cannot seal a stream buffer after a decompression error",
             ));
         }
-        let avail_len = self.buf.len();
-        debug_assert!(avail_len <= self.buf.init_len());
-        Ok((self.decompressor, self.buf, avail_len))
+        let (buf, avail_len) = self.window.finish();
+        Ok((self.decompressor, buf, avail_len))
     }
 
     /// Consumes the stream and unconditionally returns `(decompressor, buf)`
@@ -401,11 +412,9 @@ impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
     /// initialized up to `total_len()`, the buffer's initialized high-water
     /// mark is cleared via [`SegmentBuf::reset_init`].
     #[must_use]
-    pub fn into_parts(mut self) -> (D, SegmentBuf) {
-        if matches!(self.phase, StreamPhase::Failed) && !self.wholly_init {
-            self.buf.reset_init();
-        }
-        (self.decompressor, self.buf)
+    pub fn into_parts(self) -> (D, SegmentBuf) {
+        let buf = self.window.into_segment_buf();
+        (self.decompressor, buf)
     }
 }
 
@@ -413,8 +422,8 @@ impl Decompressor {
     /// Whether `codec` supports incremental tiled and prefix-bounded streaming
     /// in this build (`SNAPPY`, `LZ4_RAW`, `ZSTD`).
     #[must_use]
-    pub fn codec_supports_streaming(codec: CompressionCodec) -> bool {
-        match codec {
+    pub fn codec_supports_streaming(codec: impl Into<CompressionCodec>) -> bool {
+        match codec.into() {
             #[cfg(feature = "snap")]
             CompressionCodec::SNAPPY => true,
             #[cfg(feature = "lz4")]
@@ -429,20 +438,7 @@ impl Decompressor {
     /// prefix-bounded streaming (`SNAPPY`, `LZ4_RAW`, `ZSTD`).
     #[must_use]
     pub fn supports_streaming(&self) -> bool {
-        match self.inner {
-            #[cfg(feature = "snap")]
-            Codec::Snappy => true,
-            #[cfg(feature = "lz4")]
-            Codec::Lz4Raw => true,
-            #[cfg(feature = "zstd")]
-            Codec::Zstd(_) => true,
-            #[cfg(feature = "lz4")]
-            Codec::Lz4Hadoop => false,
-            #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
-            Codec::Gzip(_) => false,
-            #[cfg(feature = "brotli")]
-            Codec::Brotli => false,
-        }
+        Self::codec_supports_streaming(self.codec)
     }
 
     /// Validates `values_len` against `input` and confirms this decompressor

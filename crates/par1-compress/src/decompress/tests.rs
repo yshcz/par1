@@ -1,12 +1,19 @@
-//! What the public API does not show: xxHash32, the LZ4 sequence scan
-//! against `lz4_flex`, both ways of calling inflate, and how many bytes each
-//! codec zero-fills.
+//! Internal decompression tests: xxHash32, LZ4 sequence scanning and raw
+//! block chains, GZIP uninitialized vs initialized inflate, zero-fill
+//! accounting, checked one-shot paths, and resumable streaming invariants.
 
 use std::cell::Cell;
 
 #[cfg(any(
     feature = "lz4",
-    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
+    feature = "flate2-rust_backend",
+    feature = "flate2-zlib-rs"
+))]
+use super::window::Dst;
+#[cfg(any(
+    feature = "lz4",
+    feature = "flate2-rust_backend",
+    feature = "flate2-zlib-rs"
 ))]
 use super::*;
 
@@ -14,10 +21,11 @@ thread_local! {
     static ZEROED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Called by [`Dst::init_to`] with the bytes it zero-fills.
+/// Called by [`super::window::Dst::init_to`] with the bytes it zero-fills.
 #[cfg(any(
     feature = "lz4",
-    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"),
+    feature = "flate2-rust_backend",
+    feature = "flate2-zlib-rs",
     feature = "brotli"
 ))]
 pub(super) fn count_zeroed(n: usize) {
@@ -27,7 +35,8 @@ pub(super) fn count_zeroed(n: usize) {
 /// The bytes zero-filled by `f`, on this thread.
 #[cfg(any(
     feature = "lz4",
-    any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs")
+    feature = "flate2-rust_backend",
+    feature = "flate2-zlib-rs"
 ))]
 fn zeroed_by<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let before = ZEROED.with(Cell::get);
@@ -120,17 +129,22 @@ fn lz4_rejects_before_zero_filling() {
     let mut hadoop = (page.len() as u32).to_be_bytes().to_vec();
     hadoop.extend_from_slice(&(block.len() as u32).to_be_bytes());
     hadoop.extend_from_slice(&block);
-    let mut frame = Vec::new();
-    {
-        use std::io::Write;
-        let mut encoder = lz4_flex::frame::FrameEncoder::new(&mut frame);
-        encoder.write_all(&page).unwrap();
-        encoder.finish().unwrap();
-    }
+    // Build a valid independent LZ4 frame holding `block` without relying on
+    // `lz4_flex`'s optional `frame` feature.
+    let mut frame = 0x184D_2204u32.to_le_bytes().to_vec();
+    let descriptor = [0x60u8, 0x40];
+    frame.extend_from_slice(&descriptor);
+    frame.push((lz4::xxh32(&descriptor, 0) >> 8) as u8);
+    frame.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&block);
+    frame.extend_from_slice(&0u32.to_le_bytes());
 
     let mut d = Decompressor::try_new(CompressionCodec::LZ4)
         .unwrap()
         .unwrap();
+    let mut verified = Vec::new();
+    d.decompress(&frame, page.len(), &mut verified).unwrap();
+    assert_eq!(verified, page);
     for input in [hadoop, frame, block, random(20_000, 4)] {
         let len = input.len() * 200;
         let mut out = Vec::<u8>::with_capacity(len);
@@ -151,7 +165,7 @@ fn empty_member() -> Vec<u8> {
         .unwrap()
 }
 
-/// `decompress_gzip` into `len` uninitialised bytes, in both ways, and the
+/// `gzip::decompress` into `len` uninitialized bytes, in both ways, and the
 /// bytes each zero-fills.
 #[cfg(any(feature = "flate2-rust_backend", feature = "flate2-zlib-rs"))]
 fn gzip_both_ways(input: &[u8], len: usize) -> [(Option<Vec<u8>>, usize); 2] {
@@ -160,7 +174,7 @@ fn gzip_both_ways(input: &[u8], len: usize) -> [(Option<Vec<u8>>, usize); 2] {
         let mut out = Vec::<u8>::with_capacity(len);
         zeroed_by(|| {
             let mut dst = Dst::uninit(&mut out.spare_capacity_mut()[..len]);
-            gzip::decompress_gzip(&mut inflate, input, &mut dst, uninit)
+            gzip::decompress(&mut inflate, input, &mut dst, uninit)
                 .ok()
                 .map(|()| dst.into_init().to_vec())
         })
@@ -795,7 +809,7 @@ fn lz4_raw_zero_fill_free_and_extended_chains() {
     // Build a block containing multi-255 literal chains (> 525B), multi-255
     // match chains (> 529B), short-offset (< 16) and mid-offset (16..=32)
     // overlapping matches, and a trailing padding region so every sequence
-    // executes inside `lz4_fast_loop_body`.
+    // executes inside `fast_loop_body`.
     let push_ext = |out: &mut Vec<u8>, mut rem: usize| {
         while rem >= 255 {
             out.push(0xFF);
@@ -932,7 +946,7 @@ fn lz4_raw_zero_fill_free_and_extended_chains() {
         }
         // SAFETY: first `init` bytes were just initialized.
         let mut dst = unsafe { Dst::partly_init(&mut space, init) };
-        assert!(super::decompress_lz4_raw_dst(&bad, &mut dst).is_err());
+        assert!(lz4::decompress_raw_dst(&bad, &mut dst).is_err());
         let sum: u64 = space[..init]
             .iter()
             // SAFETY: failed decode keeps initialized prefix initialized.
@@ -941,7 +955,7 @@ fn lz4_raw_zero_fill_free_and_extended_chains() {
         assert!(sum <= 0xFF * init as u64);
     }
 
-    // On x86_64 with AVX2, `lz4_fast_loop_avx2` must match `lz4_fast_loop_portable`.
+    // On x86_64 with AVX2, `fast_loop_avx2` must match `fast_loop_portable`.
     #[cfg(target_arch = "x86_64")]
     lz4::tests::assert_fast_loop_avx2_matches_portable(&block, &expected);
 }
@@ -959,8 +973,8 @@ fn zstd_stable_out_buffer_multi_block_multi_frame_and_corrupt() {
     use par1_format::types::CompressionCodec;
 
     // Build a 640 KiB payload whose later blocks reference history > 128 KiB
-    // earlier, directly exercising libzstd reading `dst[..*w]` across tiles
-    // without an internal output ring buffer.
+    // earlier, directly exercising libzstd reading previously written output
+    // bytes across tiles without an internal output ring buffer.
     let mut payload = Vec::with_capacity(640 << 10);
     let block_a = random(160 << 10, 0xA1);
     let block_b = random(160 << 10, 0xB2);
@@ -1138,4 +1152,51 @@ fn decompress_checked_uninit_and_append_handle_prefix_empty_and_corrupt() {
     assert_eq!(out.capacity(), cap_before);
     assert_eq!(&out[..4], b"hdr:");
     assert_eq!(&out[4..], payload.as_slice());
+}
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_stream_survives_move_to_box_mid_stream() {
+    use std::ops::{Deref, DerefMut};
+
+    use par1_format::types::CompressionCodec;
+
+    use super::{DecompressStream, Decompressor};
+
+    struct OwnedDecompressor(Decompressor);
+    impl Deref for OwnedDecompressor {
+        type Target = Decompressor;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl DerefMut for OwnedDecompressor {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    let mut payload = Vec::with_capacity(300_000);
+    for i in 0..300_000usize {
+        payload.push(((i.wrapping_mul(31) ^ (i >> 5)) & 0xFF) as u8);
+    }
+    let compressed = ::zstd::bulk::compress(&payload, 1).unwrap();
+    let dec = OwnedDecompressor(
+        Decompressor::try_new(CompressionCodec::ZSTD)
+            .unwrap()
+            .unwrap(),
+    );
+    let mut stream = DecompressStream::try_new(dec, &compressed, payload.len(), false).unwrap();
+    let first = stream.fill_to(&compressed, 1024).unwrap();
+    assert!(first >= 1024 && !stream.is_done());
+
+    // Move the active owned `DecompressStream` (and its inline `ZstdCtx`)
+    // from the stack into a heap `Box`.
+    let mut boxed = Box::new(stream);
+    let done = boxed.fill_to(&compressed, payload.len()).unwrap();
+    assert_eq!(done, payload.len());
+    assert!(boxed.is_done());
+    assert_eq!(boxed.avail(), payload.as_slice());
+    let (_, buf, len) = boxed.finish().unwrap();
+    assert_eq!(&buf.as_slice()[..len], payload.as_slice());
 }
