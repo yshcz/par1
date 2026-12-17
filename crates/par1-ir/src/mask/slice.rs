@@ -144,44 +144,6 @@ impl<'a> BitSlice<'a> {
         }
     }
 
-    /// As [`Self::window`], attaching a caller-verified valid-row count without
-    /// recounting in release builds.
-    ///
-    /// # Safety
-    ///
-    /// `valid` must equal the exact number of set (`1`) bits in row range
-    /// `start..start + len` of `self`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::Window`] if `start + len` exceeds
-    /// `self.len()`, or [`crate::IrErrorKind::Count`] if `valid > len`.
-    #[inline]
-    #[expect(
-        unsafe_code,
-        reason = "attaches a caller-verified window popcount without rescanning"
-    )]
-    pub unsafe fn window_with_valid_unchecked(
-        &self,
-        start: usize,
-        len: usize,
-        valid: usize,
-    ) -> Result<Self> {
-        let slice = self.window(start, len)?;
-        if valid > len {
-            return Err(IrError::count("mask valid rows", valid, len));
-        }
-        debug_assert_eq!(
-            count_set_bits(slice.bits, slice.offset, slice.len),
-            valid,
-            "verified BitSlice window count did not match bitmap"
-        );
-        Ok(Self {
-            count: BitCount::new_verified(valid),
-            ..slice
-        })
-    }
-
     /// The number of rows.
     #[inline]
     #[must_use]

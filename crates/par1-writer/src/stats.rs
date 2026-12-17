@@ -58,10 +58,7 @@ fn min_max_by_key<T: Copy, K: Copy + Ord>(
 #[cfg(target_endian = "little")]
 #[inline(always)]
 fn as_le_bytes<T: par1_ir::Pod>(values: &[T]) -> &[u8] {
-    // SAFETY: `T: par1_ir::Pod` guarantees no uninitialized padding bytes so
-    // every byte of `values` is initialized and safe to read as `u8`, and on
-    // `target_endian = "little"` native element layout matches PLAIN.
-    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values)) }
+    par1_ir::Pod::as_pod_bytes(values)
 }
 
 /// Min and max of PLAIN-encoded `INT32` values.

@@ -291,9 +291,7 @@ impl<'a> FlatValuesView<'a> {
             .offset
             .checked_add(self.len)
             .ok_or_else(|| invalid(expected_name))?;
-        // SAFETY: `T: Scalar` is sealed to padding-free native types valid for
-        // any bit pattern.
-        let (head, mid, _) = unsafe { raw.as_bytes().align_to::<T>() };
+        let (head, mid, _) = T::align_pod_bytes(raw.as_bytes());
         if !head.is_empty() {
             return Err(invalid(expected_name));
         }

@@ -11,10 +11,10 @@ use par1_ir::BitSlice;
 use par1_ir::column::{DayTime, Int256};
 use par1_ir::schema::{IntervalUnit, IrType, decimal_length_from_precision};
 
-use par1_kernel::plain::encode_mapped;
+use par1_kernel::plain::encode_mapped_with_valid;
 use par1_kernel::validity::valid_runs;
 
-use super::super::input::{Borrowed, borrow_raw, known_mask_window};
+use super::super::input::{Borrowed, borrow_raw, page_mask_window};
 use crate::leaf::FlatValuesView;
 
 /// Appends the `valid` non-null values of `array[offset..offset + len]` to
@@ -176,9 +176,12 @@ fn append_fsb(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let (width, _) = array.as_fixed()?;
+    if valid == 0 {
+        return Ok(());
+    }
     let bytes = borrow_fsb(array, offset, len)?;
     let data = bytes.bytes();
-    let selection = known_mask_window(array.validity(), offset, len, valid)?;
+    let selection = page_mask_window(array.validity(), offset, len, valid)?;
     for (s, e) in valid_runs(selection, len) {
         out.extend_from_slice(&data[s * width..e * width]);
     }
@@ -227,8 +230,11 @@ fn append_fixed<T: Copy, const W: usize>(
     out: &mut Vec<u8>,
     bytes: impl Fn(T) -> [u8; W],
 ) -> Result<()> {
-    let selection = known_mask_window(nulls, offset, len, valid)?;
-    encode_mapped(&values[offset..offset + len], selection, out, bytes);
+    if valid == 0 {
+        return Ok(());
+    }
+    let selection = page_mask_window(nulls, offset, len, valid)?;
+    encode_mapped_with_valid(&values[offset..offset + len], selection, valid, out, bytes);
     Ok(())
 }
 
@@ -262,33 +268,25 @@ fn append_decimal128_narrow(
 ) -> Result<()> {
     debug_assert!((1..=15).contains(&width));
     let slice = &array.as_scalar_slice::<i128>("Decimal128")?[offset..offset + len];
-    let selection = known_mask_window(array.validity(), offset, len, valid)?;
+    let selection = page_mask_window(array.validity(), offset, len, valid)?;
     if valid == 0 {
         return Ok(());
     }
     let shift = ((16 - width) * 8) as u32;
     let total_bytes = valid * width;
     let start = out.len();
-    // Reserve slack so each valid value writes one overlapping 16-byte store.
-    out.reserve(total_bytes + OVERLAPPING_STORE_SLACK);
-    // SAFETY: `start + total_bytes + 16 <= out.capacity()`; each valid value
-    // writes 16 bytes at `dst` and advances by `width`, so the last write ends
-    // at `start + total_bytes + (16 - width) <= out.capacity()`.
-    unsafe {
-        let mut dst = out.as_mut_ptr().add(start);
-        for (s, e) in valid_runs(selection, len) {
-            for &v in &slice[s..e] {
-                let bytes = v.wrapping_shl(shift).to_be_bytes();
-                dst.cast::<[u8; 16]>().write(bytes);
-                dst = dst.add(width);
-            }
+    // Append slack so each valid value writes one overlapping 16-byte store.
+    out.resize(start + total_bytes + OVERLAPPING_STORE_SLACK, 0);
+    let mut pos = start;
+    for (s, e) in valid_runs(selection, len) {
+        for &v in &slice[s..e] {
+            let bytes = v.wrapping_shl(shift).to_be_bytes();
+            out[pos..pos + 16].copy_from_slice(&bytes);
+            pos += width;
         }
-        debug_assert_eq!(
-            dst.offset_from(out.as_ptr().add(start)) as usize,
-            total_bytes
-        );
-        out.set_len(start + total_bytes);
     }
+    debug_assert_eq!(pos - start, total_bytes);
+    out.truncate(start + total_bytes);
     Ok(())
 }
 
@@ -302,46 +300,36 @@ fn append_decimal256(
 ) -> Result<()> {
     debug_assert!((1..=32).contains(&width));
     let slice = &array.as_scalar_slice::<Int256>("Decimal256")?[offset..offset + len];
-    let selection = known_mask_window(array.validity(), offset, len, valid)?;
+    let selection = page_mask_window(array.validity(), offset, len, valid)?;
     if valid == 0 {
         return Ok(());
     }
     let total_bytes = valid * width;
     let start = out.len();
-    out.reserve(total_bytes + OVERLAPPING_STORE_SLACK);
-    // SAFETY: `start + total_bytes + 16 <= out.capacity()`; for `width <= 16`
-    // the overlapping 16-byte store fits within the slack, and for `17..=32`
-    // the high 16-byte store is followed immediately by the low 16-byte store
-    // at `+ (width - 16)` covering exactly `width` bytes.
-    unsafe {
-        let mut dst = out.as_mut_ptr().add(start);
-        if width <= 16 {
-            let shift = ((16 - width) * 8) as u32;
-            for (s, e) in valid_runs(selection, len) {
-                for &v in &slice[s..e] {
-                    let bytes = v.low.wrapping_shl(shift).to_be_bytes();
-                    dst.cast::<[u8; 16]>().write(bytes);
-                    dst = dst.add(width);
-                }
-            }
-        } else {
-            let hi_w = width - 16;
-            let shift = ((16 - hi_w) * 8) as u32;
-            for (s, e) in valid_runs(selection, len) {
-                for &v in &slice[s..e] {
-                    dst.cast::<[u8; 16]>()
-                        .write(v.high.wrapping_shl(shift).to_be_bytes());
-                    dst.add(hi_w).cast::<[u8; 16]>().write(v.low.to_be_bytes());
-                    dst = dst.add(width);
-                }
+    out.resize(start + total_bytes + OVERLAPPING_STORE_SLACK, 0);
+    let mut pos = start;
+    if width <= 16 {
+        let shift = ((16 - width) * 8) as u32;
+        for (s, e) in valid_runs(selection, len) {
+            for &v in &slice[s..e] {
+                let bytes = v.low.wrapping_shl(shift).to_be_bytes();
+                out[pos..pos + 16].copy_from_slice(&bytes);
+                pos += width;
             }
         }
-        debug_assert_eq!(
-            dst.offset_from(out.as_ptr().add(start)) as usize,
-            total_bytes
-        );
-        out.set_len(start + total_bytes);
+    } else {
+        let hi_w = width - 16;
+        let shift = ((16 - hi_w) * 8) as u32;
+        for (s, e) in valid_runs(selection, len) {
+            for &v in &slice[s..e] {
+                out[pos..pos + 16].copy_from_slice(&v.high.wrapping_shl(shift).to_be_bytes());
+                out[pos + hi_w..pos + hi_w + 16].copy_from_slice(&v.low.to_be_bytes());
+                pos += width;
+            }
+        }
     }
+    debug_assert_eq!(pos - start, total_bytes);
+    out.truncate(start + total_bytes);
     Ok(())
 }
 

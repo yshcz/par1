@@ -183,12 +183,7 @@ impl ChunkHashes {
         #[cfg(target_endian = "little")]
         {
             const { assert!(size_of::<P>() == P::WIDTH) };
-            // SAFETY: `PlainValue` is implemented only for padding-free primitive
-            // numbers whose native little-endian bytes equal their PLAIN encoding.
-            let raw = unsafe {
-                std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values))
-            };
-            self.insert_fixed(raw, P::WIDTH)
+            self.insert_fixed(par1_ir::Pod::as_pod_bytes(values), P::WIDTH)
         }
         #[cfg(not(target_endian = "little"))]
         {

@@ -17,7 +17,7 @@ use crate::levels::{Layer, Levels, ListOffsets, MAX_LEVEL};
 use par1_format::errors::Result;
 use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBuilder;
-use par1_ir::buffer::{IrBuf, RawBuf};
+use par1_ir::buffer::IrBuf;
 use par1_ir::column::Scalar;
 use par1_ir::schema::{IrField, IrType as D};
 use par1_ir::{BitSlice, Offset, Validity};
@@ -481,12 +481,7 @@ impl Frontier {
             );
             self.for_entries(|_, slot| {
                 let size = match slot {
-                    // SAFETY: `slot < self.len() == valid.len()` and bounds were asserted above.
-                    Some(i)
-                        if unsafe {
-                            (*vbytes.get_unchecked((voff + i) >> 3) >> ((voff + i) & 7)) & 1 != 0
-                        } =>
-                    {
+                    Some(i) if (vbytes[(voff + i) >> 3] >> ((voff + i) & 7)) & 1 != 0 => {
                         at(i + 1) - at(i)
                     }
                     _ => 0,
@@ -511,6 +506,7 @@ impl Frontier {
             def.resize(out_len, REACHED);
             Some(def)
         };
+        let rep_slice = &mut rep[..out_len];
         let rep_in = self.rep.as_deref();
         let mut pos = 0;
         let empty_def = self.level + u8::from(nullable);
@@ -519,52 +515,144 @@ impl Frontier {
                 let mut first = start;
                 for i in 0..self.len() {
                     let last = at(i + 1);
-                    rep[pos] = rep_in.map_or(0, |r| r[i]);
+                    rep_slice[pos] = rep_in.map_or(0, |r| r[i]);
                     pos += last - first;
                     first = last;
                 }
             }
             (None, Some(def)) => {
-                let ends_def = [REACHED, self.level, empty_def];
+                let def_slice = &mut def[..out_len];
+                let rep_in = rep_in.map(|r| &r[..self.len()]);
+                let ends_def = [REACHED, self.level, empty_def, empty_def];
                 let mut first = start;
                 if let Some(valid) = valid {
-                    for_word_bits(valid, |base, mut word, count_bits| {
+                    assert_eq!(valid.len(), self.len());
+                    #[inline(always)]
+                    #[expect(clippy::too_many_arguments)]
+                    fn fill_word(
+                        base: usize,
+                        mut word: u64,
+                        count_bits: usize,
+                        first: &mut usize,
+                        pos: &mut usize,
+                        rep_slice: &mut [u8],
+                        def_slice: &mut [u8],
+                        rep_in: Option<&[u8]>,
+                        ends_def: [u8; 4],
+                        at: &impl Fn(usize) -> usize,
+                    ) {
                         for k in 0..count_bits {
                             let i = base + k;
                             let last = at(i + 1);
                             let is_valid = (word & 1) as usize;
-                            let size = (last - first) & is_valid.wrapping_neg();
+                            let size = (last - *first) & is_valid.wrapping_neg();
                             let ends = usize::from(size == 0);
-                            debug_assert!(pos < out_len);
-                            // SAFETY: `out_len` summed the identical deterministic `size.max(1)` sequence above.
-                            unsafe {
-                                *rep.get_unchecked_mut(pos) =
-                                    rep_in.map_or(0, |r| *r.get_unchecked(i));
-                                *def.get_unchecked_mut(pos) =
-                                    *ends_def.get_unchecked(ends << is_valid);
-                            }
-                            pos += size.max(1);
-                            first = last;
+                            let p = *pos;
+                            rep_slice[p] = rep_in.map_or(0, |r| r[i]);
+                            def_slice[p] = ends_def[(ends << is_valid) & 3];
+                            *pos = p + size.max(1);
+                            *first = last;
                             word >>= 1;
                         }
-                    });
+                    }
+                    let chunks = BitChunks::new(valid.bytes(), valid.offset(), valid.len());
+                    let mut base = 0usize;
+                    for word in chunks {
+                        fill_word(
+                            base, word, 64, &mut first, &mut pos, rep_slice, def_slice, rep_in,
+                            ends_def, &at,
+                        );
+                        base += 64;
+                    }
+                    let rem = chunks.remainder_len();
+                    if rem > 0 {
+                        let mask = (1u64 << rem) - 1;
+                        fill_word(
+                            base,
+                            chunks.remainder_bits() & mask,
+                            rem,
+                            &mut first,
+                            &mut pos,
+                            rep_slice,
+                            def_slice,
+                            rep_in,
+                            ends_def,
+                            &at,
+                        );
+                    }
                 } else {
                     for i in 0..self.len() {
                         let last = at(i + 1);
                         let size = last - first;
-                        debug_assert!(pos < out_len);
-                        // SAFETY: `out_len` summed the identical deterministic `size.max(1)` sequence above.
-                        unsafe {
-                            *rep.get_unchecked_mut(pos) = rep_in.map_or(0, |r| *r.get_unchecked(i));
-                            *def.get_unchecked_mut(pos) =
-                                if size == 0 { empty_def } else { REACHED };
-                        }
+                        rep_slice[pos] = rep_in.map_or(0, |r| r[i]);
+                        def_slice[pos] = if size == 0 { empty_def } else { REACHED };
                         pos += size.max(1);
                         first = last;
                     }
                 }
             }
             (Some(parent_def), Some(def)) => {
+                struct FillNested<'a, F> {
+                    parent_def: &'a [u8],
+                    rep_in: Option<&'a [u8]>,
+                    rep_slice: &'a mut [u8],
+                    def_slice: &'a mut [u8],
+                    pos: &'a mut usize,
+                    level: u8,
+                    empty_def: u8,
+                    at: F,
+                }
+                struct FillNestedValid<'a, F> {
+                    inner: FillNested<'a, F>,
+                    vbytes: &'a [u8],
+                    voff: usize,
+                }
+                impl<F: Fn(usize) -> usize> EntrySink for FillNestedValid<'_, F> {
+                    #[inline(always)]
+                    fn visit(&mut self, entry: usize, slot: Option<usize>) {
+                        let (size, stop) = match slot {
+                            None => (0, self.inner.parent_def[entry]),
+                            Some(i)
+                                if (self.vbytes[(self.voff + i) >> 3] >> ((self.voff + i) & 7))
+                                    & 1
+                                    == 0 =>
+                            {
+                                (0, self.inner.level)
+                            }
+                            Some(i) => (
+                                (self.inner.at)(i + 1) - (self.inner.at)(i),
+                                self.inner.empty_def,
+                            ),
+                        };
+                        let p = *self.inner.pos;
+                        self.inner.rep_slice[p] = self.inner.rep_in.map_or(0, |r| r[entry]);
+                        self.inner.def_slice[p] = if size == 0 { stop } else { REACHED };
+                        *self.inner.pos = p + size.max(1);
+                    }
+                }
+                impl<F: Fn(usize) -> usize> EntrySink for FillNested<'_, F> {
+                    #[inline(always)]
+                    fn visit(&mut self, entry: usize, slot: Option<usize>) {
+                        let (size, stop) = match slot {
+                            None => (0, self.parent_def[entry]),
+                            Some(i) => ((self.at)(i + 1) - (self.at)(i), self.empty_def),
+                        };
+                        let p = *self.pos;
+                        self.rep_slice[p] = self.rep_in.map_or(0, |r| r[entry]);
+                        self.def_slice[p] = if size == 0 { stop } else { REACHED };
+                        *self.pos = p + size.max(1);
+                    }
+                }
+                let inner = FillNested {
+                    parent_def,
+                    rep_in: rep_in.map(|r| &r[..parent_def.len()]),
+                    rep_slice,
+                    def_slice: &mut def[..out_len],
+                    pos: &mut pos,
+                    level: self.level,
+                    empty_def,
+                    at: &at,
+                };
                 if let Some(valid) = valid {
                     let vbytes = valid.bytes();
                     let voff = valid.offset();
@@ -572,41 +660,13 @@ impl Frontier {
                         voff.checked_add(valid.len())
                             .is_some_and(|e| e.div_ceil(8) <= vbytes.len())
                     );
-                    self.for_entries(|entry, slot| {
-                        // SAFETY: `entry < parent_def.len()`, `slot < valid.len()`, and `pos < out_len`.
-                        unsafe {
-                            let (size, stop) = match slot {
-                                None => (0, *parent_def.get_unchecked(entry)),
-                                Some(i)
-                                    if (*vbytes.get_unchecked((voff + i) >> 3)
-                                        >> ((voff + i) & 7))
-                                        & 1
-                                        == 0 =>
-                                {
-                                    (0, self.level)
-                                }
-                                Some(i) => (at(i + 1) - at(i), empty_def),
-                            };
-                            *rep.get_unchecked_mut(pos) =
-                                rep_in.map_or(0, |r| *r.get_unchecked(entry));
-                            *def.get_unchecked_mut(pos) = if size == 0 { stop } else { REACHED };
-                            pos += size.max(1);
-                        }
+                    self.for_entries_with(FillNestedValid {
+                        inner,
+                        vbytes,
+                        voff,
                     });
                 } else {
-                    self.for_entries(|entry, slot| {
-                        // SAFETY: `entry < parent_def.len()` and `pos < out_len`.
-                        unsafe {
-                            let (size, stop) = match slot {
-                                None => (0, *parent_def.get_unchecked(entry)),
-                                Some(i) => (at(i + 1) - at(i), empty_def),
-                            };
-                            *rep.get_unchecked_mut(pos) =
-                                rep_in.map_or(0, |r| *r.get_unchecked(entry));
-                            *def.get_unchecked_mut(pos) = if size == 0 { stop } else { REACHED };
-                            pos += size.max(1);
-                        }
-                    });
+                    self.for_entries_with(inner);
                 }
             }
             (Some(_), None) => unreachable!("stopped ancestors leave definition entries"),
@@ -655,17 +715,7 @@ impl Frontier {
                 (Some(m), None) | (None, Some(m)) => for_word_bits(m, push_word),
                 (None, None) => unreachable!("unfiltered lists reach all child elements"),
             }
-            let nulls = (end - start) - reached;
-            // SAFETY: `reached` counted the exact number of `true` bits appended above.
-            let v = unsafe {
-                Validity::with_null_count_unchecked(
-                    RawBuf::from_vec(bits.into_vec()),
-                    0,
-                    end - start,
-                    nulls,
-                )?
-            };
-            v.map(Arc::new)
+            bits.finish_validity().map(Arc::new)
         };
         let mut layers = self.layers.clone();
         layers.push(layer);
@@ -682,6 +732,47 @@ impl Frontier {
             end,
             layers,
         })
+    }
+
+    #[inline(always)]
+    fn for_entries_with(&self, mut sink: impl EntrySink) {
+        let def = self.def.as_deref().expect("filtered entries");
+        if self.aligned {
+            for (i, &d) in def.iter().enumerate() {
+                sink.visit(i, (d == REACHED).then_some(i));
+            }
+        } else if let Some(reach) = self.reach() {
+            let chunks = BitChunks::new(reach.bytes(), reach.offset(), reach.len());
+            let mut iter = chunks.iter();
+            let rem_len = chunks.remainder_len();
+            let rem = if rem_len == 0 {
+                0
+            } else {
+                chunks.remainder_bits() & ((1u64 << rem_len) - 1)
+            };
+            let mut done_rem = false;
+            let mut word = 0u64;
+            let mut base = 0usize.wrapping_sub(64);
+            for (i, &d) in def.iter().enumerate() {
+                let slot = (d == REACHED).then(|| {
+                    next_set_bit(&mut iter, rem, &mut done_rem, &mut word, &mut base)
+                        .expect("reached slot")
+                });
+                sink.visit(i, slot);
+            }
+        } else {
+            let mut slot = 0usize;
+            for (i, &d) in def.iter().enumerate() {
+                let cur = if d == REACHED {
+                    let s = slot;
+                    slot += 1;
+                    Some(s)
+                } else {
+                    None
+                };
+                sink.visit(i, cur);
+            }
+        }
     }
 
     #[inline(always)]
@@ -771,20 +862,15 @@ impl Frontier {
         } else {
             self.fill_reached([level, max_def], valid.expect("nulls in reached slots"));
         }
-        // SAFETY: level bounds (`<= MAX_LEVEL`), one `rep == 0` entry per root
-        // row with `def.len() == rep.len()`, non-negative monotone list layers,
-        // and `base == 0` rebasing were all enforced by `Frontier`.
-        let levels = unsafe {
-            Levels::new_unchecked(
-                Arc::unwrap_or_clone(self.def.expect("filled definition levels")),
-                self.rep,
-                max_def,
-                self.rep_level,
-                self.rows,
-                self.layers,
-                0,
-            )
-        };
+        let levels = Levels::from_verified(
+            Arc::unwrap_or_clone(self.def.expect("filled definition levels")),
+            self.rep,
+            max_def,
+            self.rep_level,
+            self.rows,
+            self.layers,
+            0,
+        );
         debug_assert_spaced(&levels, valid, slot_count);
         Ok(Some(Arc::new(levels)))
     }
@@ -969,6 +1055,10 @@ fn fill_aligned(def: &mut [u8], bits: BitSlice<'_>, levels: [u8; 2]) {
 #[cfg(test)]
 fn fill_dense_reached(def: &mut [u8], bits: BitSlice<'_>, levels: [u8; 2]) {
     par1_kernel::levels::fill_reached_levels(def, REACHED, None, bits, levels);
+}
+
+trait EntrySink {
+    fn visit(&mut self, entry: usize, slot: Option<usize>);
 }
 
 #[inline(always)]
