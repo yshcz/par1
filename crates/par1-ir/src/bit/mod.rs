@@ -19,6 +19,9 @@
 //! [`try_count_set_bits`] or build the range from a [`crate::mask::BitSlice`],
 //! which validates it.
 
+mod word_mask;
+
+pub use word_mask::WordMask;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum BitCountRepr {
     #[default]
@@ -30,8 +33,9 @@ enum BitCountRepr {
 ///
 /// Safe construction of a verified count is restricted to `par1-ir` (via
 /// popcounting or word-counting builders such as [`crate::BitBuilder`]).
-/// External bulk writers that establish an exact count independently must
-/// assert the invariant through [`Self::assume_verified`].
+/// External bulk writers that establish an exact count independently attach it
+/// through the checked `unsafe` constructors on [`crate::BitSlice`],
+/// [`crate::Validity`], or [`WordMask`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BitCount(BitCountRepr);
 
@@ -65,21 +69,6 @@ impl BitCount {
     pub(crate) const fn new_verified(count: usize) -> Self {
         Self(BitCountRepr::Verified(count))
     }
-
-    /// Wraps a set-bit count established outside `par1-ir` (for example by a
-    /// bulk vectorized bitmap writer) as verified.
-    ///
-    /// # Safety
-    ///
-    /// `count` must equal the exact number of set (`1`) bits in the specific
-    /// bitmap window to which this `BitCount` is attached. Downstream kernels
-    /// rely on a verified count to authorize unchecked dense reads without
-    /// rescanning the bitmap.
-    #[inline]
-    #[must_use]
-    pub const unsafe fn assume_verified(count: usize) -> Self {
-        Self(BitCountRepr::Verified(count))
-    }
 }
 
 /// The low `n` bits of a 64-bit word, or `u64::MAX` when `n >= 64`.
@@ -93,6 +82,26 @@ pub const fn low_bits(n: u32) -> u64 {
 #[inline(always)]
 pub(crate) const fn bytes_for_bits(bits: usize) -> usize {
     bits.div_ceil(8)
+}
+
+/// Validates that `[bit_offset, bit_offset + len)` fits inside both `usize`
+/// bit coordinates and `byte_len` backing bytes.
+#[inline]
+pub(crate) fn check_bit_range(
+    what: &'static str,
+    byte_len: usize,
+    bit_offset: usize,
+    len: usize,
+) -> crate::error::Result<()> {
+    match bit_offset.checked_add(len) {
+        Some(end) if end.div_ceil(8) <= byte_len => Ok(()),
+        _ => Err(crate::error::IrError::bit_range(
+            what,
+            bit_offset,
+            len,
+            byte_len.saturating_mul(8),
+        )),
+    }
 }
 
 /// Bit `index` of `bytes`, or `false` if it is past the end.
@@ -649,136 +658,26 @@ impl<S: BitWordSink> BitWordWriter<S> {
     }
 }
 
-/// Borrowed LSB-first bit window backed by packed `u64` words with a sound
-/// optional cached set-bit count.
-#[derive(Debug, Clone, Copy)]
-pub struct WordMask<'a> {
-    words: &'a [u64],
-    bit_offset: usize,
-    len: usize,
-    count: BitCount,
-}
-
-impl<'a> WordMask<'a> {
-    /// Creates a bounds-checked bit window covering `len` bits of `words`
-    /// starting at `bit_offset`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `bit_offset + len` overflows or exceeds
-    /// `words.len() * 64`.
-    #[inline]
-    pub fn try_new(words: &'a [u64], bit_offset: usize, len: usize) -> crate::error::Result<Self> {
-        let total_bits = words.len().saturating_mul(64);
-        match bit_offset.checked_add(len) {
-            Some(end) if end <= total_bits => Ok(Self {
-                words,
-                bit_offset,
-                len,
-                count: if len == 0 {
-                    BitCount::new_verified(0)
-                } else {
-                    BitCount::unknown()
-                },
-            }),
-            _ => Err(crate::error::IrError::bit_range(
-                "word_mask",
-                bit_offset,
-                len,
-                total_bits,
-            )),
-        }
-    }
-
-    /// Attaches a caller-verified count of set (`1`) bits for this window
-    /// without recounting in release builds.
-    ///
-    /// # Safety
-    ///
-    /// `valid` must equal the exact number of set (`1`) bits in this window
-    /// (`self.count_range(0, self.len())`).
-    #[inline]
-    #[must_use]
-    pub unsafe fn with_valid_unchecked(self, valid: usize) -> Self {
-        debug_assert_eq!(valid, self.count_range(0, self.len));
-        Self {
-            count: BitCount::new_verified(valid),
-            ..self
-        }
-    }
-
-    /// Returns the verified set-bit count if already cached.
-    #[inline(always)]
-    #[must_use]
-    pub const fn known_valid_count(&self) -> Option<usize> {
-        self.count.verified()
-    }
-
+impl WordMask<'_> {
     /// Returns the exact number of set (`1`) bits in this window, reading the
     /// cached count when verified or scanning the window otherwise.
     #[inline(always)]
     #[must_use]
     pub fn valid_count(&self) -> usize {
-        self.count
-            .verified()
-            .unwrap_or_else(|| self.count_range(0, self.len))
-    }
-
-    /// Backing `u64` word slice.
-    #[inline(always)]
-    #[must_use]
-    pub const fn words(&self) -> &'a [u64] {
-        self.words
-    }
-
-    /// Starting bit index within [`Self::words`].
-    #[inline(always)]
-    #[must_use]
-    pub const fn bit_offset(&self) -> usize {
-        self.bit_offset
-    }
-
-    /// Logical length of the mask in bits.
-    #[inline(always)]
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
+        self.known_valid_count()
+            .unwrap_or_else(|| self.count_range(0, self.len()))
     }
 
     /// Whether this mask has zero bits.
     #[inline(always)]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Returns the sub-window covering `start..start + len`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `start + len` overflows or exceeds [`Self::len`].
-    #[inline]
-    pub fn slice(&self, start: usize, len: usize) -> crate::error::Result<Self> {
-        match start.checked_add(len) {
-            Some(end) if end <= self.len => Ok(Self {
-                words: self.words,
-                bit_offset: self.bit_offset + start,
-                len,
-                count: if len == 0 {
-                    BitCount::new_verified(0)
-                } else if start == 0 && len == self.len {
-                    self.count
-                } else {
-                    BitCount::unknown()
-                },
-            }),
-            _ => Err(crate::error::IrError::window(start, len, self.len)),
-        }
+        self.len() == 0
     }
 
     /// Returns up to 64 LSB-first bits starting at `pos` as `(word, width)`,
     /// with bits at positions `>= width` cleared to zero. Returns `(0, 0)`
-    /// when `pos >= self.len()`.
+    /// when `pos >= self.len()()`.
     #[inline(always)]
     #[must_use]
     pub fn word_at(&self, pos: usize) -> (u64, usize) {
@@ -787,25 +686,25 @@ impl<'a> WordMask<'a> {
 
     /// Returns up to `max_bits.min(64)` LSB-first bits starting at `pos` as
     /// `(word, width)`, with bits at positions `>= width` cleared to zero.
-    /// Returns `(0, 0)` when `pos >= self.len()` or `max_bits == 0`.
+    /// Returns `(0, 0)` when `pos >= self.len()()` or `max_bits == 0`.
     #[inline(always)]
     #[must_use]
     pub fn word_at_bounded(&self, pos: usize, max_bits: usize) -> (u64, usize) {
-        let width = self.len.saturating_sub(pos).min(max_bits).min(64);
+        let width = self.len().saturating_sub(pos).min(max_bits).min(64);
         if width == 0 {
             return (0, 0);
         }
-        let bit = self.bit_offset + pos;
+        let bit = self.bit_offset() + pos;
         let wi = bit / 64;
         let bi = bit % 64;
         let raw = if bi == 0 {
-            self.words[wi]
+            self.words()[wi]
         } else {
-            let lo = self.words[wi] >> bi;
+            let lo = self.words()[wi] >> bi;
             if bi + width <= 64 {
                 lo
             } else {
-                lo | (self.words[wi + 1] << (64 - bi))
+                lo | (self.words()[wi + 1] << (64 - bi))
             }
         };
         (raw & low_bits(width as u32), width)
@@ -820,9 +719,11 @@ impl<'a> WordMask<'a> {
     #[must_use]
     pub fn count_range(&self, start: usize, count: usize) -> usize {
         assert!(
-            start.checked_add(count).is_some_and(|end| end <= self.len),
+            start
+                .checked_add(count)
+                .is_some_and(|end| end <= self.len()),
             "word mask range {start}..+{count} exceeds length {}",
-            self.len
+            self.len()
         );
         if count == 0 {
             return 0;
@@ -830,23 +731,23 @@ impl<'a> WordMask<'a> {
         let mut pos = start;
         let end = start + count;
         let mut total = 0usize;
-        let first_bit = self.bit_offset + pos;
+        let first_bit = self.bit_offset() + pos;
         let rem_in_word = 64 - (first_bit % 64);
         if !first_bit.is_multiple_of(64) || count < 64 {
             let take = rem_in_word.min(count);
-            let w = (self.words[first_bit / 64] >> (first_bit % 64)) & low_bits(take as u32);
+            let w = (self.words()[first_bit / 64] >> (first_bit % 64)) & low_bits(take as u32);
             total += w.count_ones() as usize;
             pos += take;
         }
-        let mut wi = (self.bit_offset + pos) / 64;
+        let mut wi = (self.bit_offset() + pos) / 64;
         while end - pos >= 64 {
-            total += self.words[wi].count_ones() as usize;
+            total += self.words()[wi].count_ones() as usize;
             wi += 1;
             pos += 64;
         }
         let tail = end - pos;
         if tail > 0 {
-            total += (self.words[wi] & low_bits(tail as u32)).count_ones() as usize;
+            total += (self.words()[wi] & low_bits(tail as u32)).count_ones() as usize;
         }
         total
     }
@@ -855,7 +756,7 @@ impl<'a> WordMask<'a> {
     #[inline]
     #[must_use]
     pub fn count_ones(&self) -> usize {
-        self.count_range(0, self.len)
+        self.count_range(0, self.len())
     }
 
     /// Returns whether any bit in `start..start + count` is set.
@@ -867,9 +768,11 @@ impl<'a> WordMask<'a> {
     #[must_use]
     pub fn any_in(&self, start: usize, count: usize) -> bool {
         assert!(
-            start.checked_add(count).is_some_and(|end| end <= self.len),
+            start
+                .checked_add(count)
+                .is_some_and(|end| end <= self.len()),
             "word mask range {start}..+{count} exceeds length {}",
-            self.len
+            self.len()
         );
         let mut pos = start;
         let end = start + count;
@@ -948,9 +851,7 @@ impl<'a> UnalignedBitChunk<'a> {
 
         let skip = offset % 8;
         let bytes = &buffer[offset / 8..(offset + len).div_ceil(8)];
-        // SAFETY: every bit pattern is a valid u64. align_to separates the
-        // bytes at either end that cannot be borrowed as aligned words.
-        let (head, mut chunks, tail) = unsafe { bytes.align_to::<u64>() };
+        let (head, mut chunks, tail) = crate::scalar::Pod::align_pod_bytes(bytes);
 
         // If the entire window is shorter than one word and none of it was
         // aligned, just keep it in a single word starting at its first byte.
@@ -1228,6 +1129,7 @@ impl Iterator for Runs<'_> {
 }
 
 #[cfg(test)]
+#[expect(unsafe_code, reason = "exercises WordMask::with_valid_unchecked")]
 mod tests {
     use super::*;
     use rand::prelude::*;

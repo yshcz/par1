@@ -7,50 +7,19 @@
 //!
 //! Strict non-empty slicing via [`Validity::slice_lazy`] or
 //! [`Validity::into_slice_lazy`] stays O(1) without atomics by clearing the
-//! inner [`BitCount`] to unknown (`known_null_count() == None`, so a lazy slice
+//! inner [`crate::BitCount`] to unknown (`known_null_count() == None`, so a lazy slice
 //! may temporarily cover zero nulls). Calling [`Validity::into_normalized`]
 //! recounts a lazy slice and collapses an all-valid window to `None`.
 
 use std::num::NonZeroUsize;
 
-use crate::bit::{BitChunks, BitCount, bytes_for_bits, low_bits};
+pub(crate) use crate::bit::check_bit_range;
+use crate::bit::{BitChunks, low_bits};
+pub use crate::bitmap::buf::Validity;
 use crate::bitmap::{BitBuf, BitBuilder};
 use crate::buffer::RawBuf;
 use crate::error::{IrError, Result};
 use crate::mask::BitSlice;
-
-/// Validates that `[bit_offset, bit_offset + len)` fits inside both `usize`
-/// bit coordinates and `byte_len` backing bytes.
-#[inline]
-pub(crate) fn check_bit_range(
-    what: &'static str,
-    byte_len: usize,
-    bit_offset: usize,
-    len: usize,
-) -> Result<()> {
-    match bit_offset.checked_add(len) {
-        Some(end) if end.div_ceil(8) <= byte_len => Ok(()),
-        _ => Err(IrError::bit_range(
-            what,
-            bit_offset,
-            len,
-            byte_len.saturating_mul(8),
-        )),
-    }
-}
-
-/// An immutable, non-empty LSB-first validity bitmap slice wrapping [`BitBuf`].
-///
-/// Every non-lazy constructor normalizes an all-valid (or zero-row) bitmap to
-/// `None` and stores a verified null count strictly in `1..=self.len()`.
-/// Calling [`Self::slice_lazy`] or [`Self::into_slice_lazy`] on a strict
-/// non-empty subrange leaves the count unverified (`known_null_count() == None`)
-/// until queried with [`Self::null_count`] or restored to the strictly positive
-/// invariant via [`Self::into_normalized`].
-#[derive(Clone, Debug)]
-pub struct Validity {
-    buf: BitBuf,
-}
 
 impl Validity {
     /// Validates bit bounds, counts nulls in `[bit_offset, bit_offset + len)`,
@@ -74,90 +43,6 @@ impl Validity {
         Ok(Self::from_bit_buf(buf))
     }
 
-    /// Validates bit bounds and attaches a caller-verified `valid_count`,
-    /// normalizing all-valid and empty windows to `Ok(None)` without rescanning
-    /// when `valid_count` is already verified.
-    ///
-    /// # Safety
-    ///
-    /// If `valid_count.verified()` is `Some(valid)`, `valid` must equal the
-    /// exact number of set (`1`) bits in `[bit_offset, bit_offset + len)` of
-    /// `bits`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if `len == usize::MAX` or the
-    /// range exceeds `bits`, or [`crate::IrErrorKind::Count`] if a verified
-    /// count exceeds `len`.
-    pub unsafe fn with_count(
-        bits: RawBuf,
-        bit_offset: usize,
-        len: usize,
-        valid_count: BitCount,
-    ) -> Result<Option<Self>> {
-        if len == usize::MAX {
-            return Err(IrError::bit_range(
-                "validity",
-                bit_offset,
-                len,
-                bits.len().saturating_mul(8),
-            ));
-        }
-        check_bit_range("validity", bits.len(), bit_offset, len)?;
-        // SAFETY: caller guarantees `valid_count` matches `bits[bit_offset..bit_offset + len]`.
-        let buf = unsafe { BitBuf::with_count(bits, bit_offset, len, valid_count)? };
-        Ok(Self::from_bit_buf(buf))
-    }
-
-    /// Validates bit bounds and accepts a caller-supplied exact `null_count`,
-    /// normalizing `0` to `Ok(None)`.
-    ///
-    /// Under `debug_assertions`, the bitmap is recounted and mismatched counts
-    /// trigger a debug assertion failure.
-    ///
-    /// # Safety
-    ///
-    /// `null_count` must equal the exact number of cleared (`0`) bits in
-    /// `[bit_offset, bit_offset + len)` of `bits`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if `len == usize::MAX` or the
-    /// range exceeds `bits`, or [`crate::IrErrorKind::Count`] if
-    /// `null_count > len`.
-    pub unsafe fn with_null_count_unchecked(
-        bits: RawBuf,
-        bit_offset: usize,
-        len: usize,
-        null_count: usize,
-    ) -> Result<Option<Self>> {
-        if null_count > len {
-            return Err(IrError::count("null count", null_count, len));
-        }
-        // SAFETY: `null_count <= len` and caller guarantees it equals cleared bits,
-        // so `len - null_count` equals the exact set-bit count.
-        let valid = unsafe { BitCount::assume_verified(len - null_count) };
-        // SAFETY: forwarded from caller.
-        unsafe { Self::with_count(bits, bit_offset, len, valid) }
-    }
-
-    /// Converts an owned [`BitBuf`] into a normalized [`Validity`], reusing any
-    /// already-verified [`BitCount`] without rescanning and returning `None`
-    /// when every bit is set (or `buf` is empty).
-    #[inline]
-    #[must_use]
-    pub fn from_bit_buf(mut buf: BitBuf) -> Option<Self> {
-        if buf.is_empty() {
-            return None;
-        }
-        let valid = buf.count_set();
-        if valid == buf.len() {
-            return None;
-        }
-        buf.count = BitCount::new_verified(valid);
-        Some(Self { buf })
-    }
-
     /// Creates an all-null validity bitmap for `len` rows, or `None` when
     /// `len == 0`.
     ///
@@ -172,20 +57,8 @@ impl Validity {
         if len == 0 {
             return Ok(None);
         }
-        let byte_len = bytes_for_bits(len);
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(byte_len)
-            .map_err(|_| IrError::count("validity bytes", byte_len, isize::MAX as usize))?;
-        bytes.resize(byte_len, 0_u8);
-        Ok(Some(Self {
-            buf: BitBuf {
-                bits: RawBuf::from_vec(bytes),
-                offset: 0,
-                len,
-                count: BitCount::new_verified(0),
-            },
-        }))
+        let buf = BitBuf::try_zeroed(len)?;
+        Ok(Self::from_bit_buf(buf))
     }
 
     /// Copies the packed bytes backing `mask`, reusing its verified count if
@@ -208,26 +81,12 @@ impl Validity {
                 mask.bytes().len().saturating_mul(8),
             ));
         }
-        let valid = mask.valid_count();
-        if valid == mask.len() {
+        let mask = mask.verify();
+        if mask.valid_count() == mask.len() {
             return Ok(None);
         }
-        let start_byte = mask.offset() / 8;
-        let bit_off = mask.offset() % 8;
-        let byte_len = bytes_for_bits(bit_off + mask.len());
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(byte_len)
-            .map_err(|_| IrError::count("validity bytes", byte_len, isize::MAX as usize))?;
-        bytes.extend_from_slice(&mask.bytes()[start_byte..start_byte + byte_len]);
-        Ok(Some(Self {
-            buf: BitBuf {
-                bits: RawBuf::from_vec(bytes),
-                offset: bit_off,
-                len: mask.len(),
-                count: BitCount::new_verified(valid),
-            },
-        }))
+        let buf = BitBuf::try_from_mask(mask)?;
+        Ok(Self::from_bit_buf(buf))
     }
 
     pub(crate) fn and_mask_opt(existing: Option<Self>, mask: BitSlice<'_>) -> Result<Option<Self>> {
@@ -237,39 +96,32 @@ impl Validity {
         }
     }
 
-    /// Borrows the underlying [`BitBuf`].
-    #[inline]
-    #[must_use]
-    pub const fn as_bit_buf(&self) -> &BitBuf {
-        &self.buf
-    }
-
     /// Number of logical rows covered by this validity window.
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.buf.len
+        self.as_bit_buf().len()
     }
 
     /// Whether this validity window spans zero rows.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.buf.len == 0
+        self.as_bit_buf().is_empty()
     }
 
     /// First bit position inside [`Self::bits`].
     #[inline]
     #[must_use]
     pub const fn bit_offset(&self) -> usize {
-        self.buf.offset
+        self.as_bit_buf().offset()
     }
 
     /// The underlying packed bitmap buffer before applying [`Self::bit_offset`].
     #[inline]
     #[must_use]
     pub const fn bits(&self) -> &RawBuf {
-        &self.buf.bits
+        self.as_bit_buf().bits()
     }
 
     /// The cached exact non-zero null count, or `None` after a strict lazy
@@ -277,8 +129,9 @@ impl Validity {
     #[inline]
     #[must_use]
     pub const fn known_null_count(&self) -> Option<NonZeroUsize> {
-        match self.buf.count.verified() {
-            Some(valid) => NonZeroUsize::new(self.buf.len - valid),
+        let buf = self.as_bit_buf();
+        match buf.known_set_count() {
+            Some(valid) => NonZeroUsize::new(buf.len() - valid),
             None => None,
         }
     }
@@ -287,14 +140,15 @@ impl Validity {
     #[inline]
     #[must_use]
     pub fn null_count(&self) -> usize {
-        self.buf.len - self.buf.count_set()
+        let buf = self.as_bit_buf();
+        buf.len() - buf.count_set()
     }
 
     /// Whether row `index` is valid (`1`), or `false` if out of bounds.
     #[inline]
     #[must_use]
     pub fn is_valid(&self, index: usize) -> bool {
-        self.buf.is_valid(index)
+        self.as_bit_buf().is_valid(index)
     }
 
     /// Borrows this window as a [`BitSlice`], carrying the verified valid count
@@ -302,7 +156,7 @@ impl Validity {
     #[inline]
     #[must_use]
     pub fn mask(&self) -> BitSlice<'_> {
-        self.buf.mask()
+        self.as_bit_buf().mask()
     }
 
     /// Borrows a subwindow `[start, start + len)` as a [`BitSlice`], reusing
@@ -315,37 +169,7 @@ impl Validity {
     /// `self.len()`.
     #[inline]
     pub fn mask_window(&self, start: usize, len: usize) -> Result<BitSlice<'_>> {
-        self.buf.mask().window(start, len)
-    }
-
-    /// Narrows the window by value in O(1) without popcounting strict slices.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::Window`] if `[start, start + len)` exceeds
-    /// `self.len()`.
-    #[inline]
-    pub fn into_slice_lazy(self, start: usize, len: usize) -> Result<Option<Self>> {
-        let buf = self.buf.slice(start, len)?;
-        if buf.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Self { buf }))
-    }
-
-    /// Clones and narrows the window in O(1) without popcounting strict slices.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::Window`] if `[start, start + len)` exceeds
-    /// `self.len()`.
-    #[inline]
-    pub fn slice_lazy(&self, start: usize, len: usize) -> Result<Option<Self>> {
-        let buf = self.buf.slice_ref(start, len)?;
-        if buf.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Self { buf }))
+        self.as_bit_buf().mask().window(start, len)
     }
 
     /// Ensures the cached null count is populated, collapsing an all-valid
@@ -355,7 +179,7 @@ impl Validity {
     #[inline]
     #[must_use]
     pub fn into_normalized(self) -> Option<Self> {
-        Self::from_bit_buf(self.buf)
+        Self::from_bit_buf(self.into_bit_buf())
     }
 
     /// Intersects `self` bitwise with `other`.
@@ -405,7 +229,8 @@ impl Validity {
     #[must_use]
     pub fn into_parts(self) -> (RawBuf, usize, usize, Option<NonZeroUsize>) {
         let null_count = self.known_null_count();
-        (self.buf.bits, self.buf.offset, self.buf.len, null_count)
+        let (bits, offset, len) = self.into_bit_buf().into_parts();
+        (bits, offset, len, null_count)
     }
 }
 

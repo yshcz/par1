@@ -11,210 +11,21 @@
 //! bit offset, row count, and a [`BitCount`] that is guaranteed to equal the
 //! exact set-bit popcount whenever verified.
 
+mod slice;
+
 pub use crate::bit::BitCount;
 use crate::bit::{BitChunks, BitSliceIterator, Runs, count_set_bits, select_nth_set};
-use crate::error::{IrError, Result};
-
-/// A borrowed LSB-first window of a packed bitmap with a sound optional set-bit
-/// count.
-///
-/// Row `index` of the slice is bit `offset + index` of [`Self::bytes`]. Every
-/// row lies within the backing slice, and whenever [`Self::known_valid_count`]
-/// returns `Some(n)`, `n` equals the exact number of set bits in the window.
-#[derive(Debug, Clone, Copy)]
-pub struct BitSlice<'a> {
-    bits: &'a [u8],
-    offset: usize,
-    len: usize,
-    count: BitCount,
-}
+pub use slice::BitSlice;
 
 impl<'a> BitSlice<'a> {
-    /// Borrows `len` bits of `bits` starting at bit `offset` without counting
-    /// set bits (empty windows carry a verified count of `0`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if `offset + len` overflows or
-    /// exceeds `bits.len() * 8`.
-    #[inline]
-    pub fn try_new(bits: &'a [u8], offset: usize, len: usize) -> Result<Self> {
-        let available = bits.len().saturating_mul(8);
-        match offset.checked_add(len) {
-            Some(end) if end <= available => Ok(Self {
-                bits,
-                offset,
-                len,
-                count: if len == 0 {
-                    BitCount::new_verified(0)
-                } else {
-                    BitCount::unknown()
-                },
-            }),
-            _ => Err(IrError::bit_range("mask", offset, len, available)),
-        }
-    }
-
-    /// Borrows `len` bits of `bits` starting at bit `offset`, attaching `count`
-    /// without recounting in release builds.
-    ///
-    /// # Safety
-    ///
-    /// If `count.verified()` is `Some(valid)`, `valid` must equal the exact
-    /// number of set (`1`) bits in `offset..offset + len` of `bits`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if the range exceeds `bits`, or
-    /// [`crate::IrErrorKind::Count`] if a verified count exceeds `len`.
-    #[inline]
-    pub unsafe fn with_count(
-        bits: &'a [u8],
-        offset: usize,
-        len: usize,
-        count: BitCount,
-    ) -> Result<Self> {
-        let slice = Self::try_new(bits, offset, len)?;
-        if let Some(valid) = count.verified() {
-            if valid > len {
-                return Err(IrError::count("mask valid rows", valid, len));
-            }
-            debug_assert_eq!(
-                count_set_bits(bits, offset, len),
-                valid,
-                "verified BitSlice count did not match bitmap"
-            );
-            return Ok(Self { count, ..slice });
-        }
-        Ok(slice)
-    }
-
-    /// Shorthand for [`Self::with_count`] with [`BitCount::assume_verified`].
-    ///
-    /// # Safety
-    ///
-    /// `valid` must equal the exact number of set (`1`) bits in
-    /// `offset..offset + len` of `bits`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if the range exceeds `bits`, or
-    /// [`crate::IrErrorKind::Count`] if `valid > len`.
-    #[inline]
-    pub unsafe fn with_valid_unchecked(
-        bits: &'a [u8],
-        offset: usize,
-        len: usize,
-        valid: usize,
-    ) -> Result<Self> {
-        // SAFETY: caller guarantees `valid` matches `bits[offset..offset + len]`.
-        unsafe { Self::with_count(bits, offset, len, BitCount::assume_verified(valid)) }
-    }
-
-    #[inline]
-    pub(crate) fn from_checked(bits: &'a [u8], offset: usize, len: usize, count: BitCount) -> Self {
-        debug_assert!(
-            offset
-                .checked_add(len)
-                .is_some_and(|end| end <= bits.len().saturating_mul(8))
-        );
-        if let Some(valid) = count.verified() {
-            debug_assert_eq!(count_set_bits(bits, offset, len), valid);
-        }
-        Self {
-            bits,
-            offset,
-            len,
-            count,
-        }
-    }
-
-    /// Ensures the cached set-bit count is verified, returning `self` unchanged
-    /// in O(1) when already verified or popcounting the window once otherwise.
-    #[inline]
-    #[must_use]
-    pub fn verify(self) -> Self {
-        if self.count.is_verified() {
-            return self;
-        }
-        let valid = count_set_bits(self.bits, self.offset, self.len);
-        Self {
-            count: BitCount::new_verified(valid),
-            ..self
-        }
-    }
-
-    /// The `len` rows of this slice from row `start` on.
-    ///
-    /// A full window preserves the slice's verified count and an empty window
-    /// yields a verified count of `0`. Strict non-empty subwindows clear the
-    /// cached count to unknown.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::Window`] if `start + len` overflows or
-    /// exceeds `self.len()`.
-    #[inline]
-    pub fn window(&self, start: usize, len: usize) -> Result<Self> {
-        if start == 0 && len == self.len {
-            return Ok(*self);
-        }
-        match start.checked_add(len) {
-            Some(end) if end <= self.len => Ok(Self {
-                bits: self.bits,
-                offset: self.offset + start,
-                len,
-                count: if len == 0 {
-                    BitCount::new_verified(0)
-                } else {
-                    BitCount::unknown()
-                },
-            }),
-            _ => Err(IrError::window(start, len, self.len)),
-        }
-    }
-
-    /// As [`Self::window`], attaching a caller-verified valid-row count without
-    /// recounting in release builds.
-    ///
-    /// # Safety
-    ///
-    /// `valid` must equal the exact number of set (`1`) bits in row range
-    /// `start..start + len` of `self`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::Window`] if `start + len` exceeds
-    /// `self.len()`, or [`crate::IrErrorKind::Count`] if `valid > len`.
-    #[inline]
-    pub unsafe fn window_with_valid_unchecked(
-        &self,
-        start: usize,
-        len: usize,
-        valid: usize,
-    ) -> Result<Self> {
-        let slice = self.window(start, len)?;
-        if valid > len {
-            return Err(IrError::count("mask valid rows", valid, len));
-        }
-        debug_assert_eq!(
-            count_set_bits(slice.bits, slice.offset, slice.len),
-            valid,
-            "verified BitSlice window count did not match bitmap"
-        );
-        // SAFETY: caller guarantees `valid` matches `self`'s window.
-        let count = unsafe { BitCount::assume_verified(valid) };
-        Ok(Self { count, ..slice })
-    }
-
     /// The exact number of valid (set) rows, returning the verified cached
     /// count in O(1) or computing it from the bitmap when unknown.
     #[inline]
     #[must_use]
     pub fn valid_count(&self) -> usize {
-        match self.count.verified() {
+        match self.count().verified() {
             Some(valid) => valid,
-            None => count_set_bits(self.bits, self.offset, self.len),
+            None => count_set_bits(self.bytes(), self.offset(), self.len()),
         }
     }
 
@@ -222,70 +33,42 @@ impl<'a> BitSlice<'a> {
     #[inline]
     #[must_use]
     pub fn null_count(&self) -> usize {
-        self.len - self.valid_count()
-    }
-
-    /// The number of rows.
-    #[inline]
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
+        self.len() - self.valid_count()
     }
 
     /// Whether the slice has no rows.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The bit of the bitmap that the first row uses.
-    #[inline]
-    #[must_use]
-    pub const fn offset(&self) -> usize {
-        self.offset
-    }
-
-    /// The backing byte slice.
-    #[inline]
-    #[must_use]
-    pub const fn bytes(&self) -> &'a [u8] {
-        self.bits
-    }
-
-    /// The cached [`BitCount`] attached to this slice.
-    #[inline]
-    #[must_use]
-    pub const fn count(&self) -> BitCount {
-        self.count
+        self.len() == 0
     }
 
     /// The verified valid-row count if already cached.
     #[inline]
     #[must_use]
     pub const fn known_valid_count(&self) -> Option<usize> {
-        self.count.verified()
+        self.count().verified()
     }
 
     /// Whether row `index` is valid, or `false` past the last row.
     #[inline]
     #[must_use]
     pub fn is_valid(&self, index: usize) -> bool {
-        index < self.len && crate::bit::get_bit(self.bits, self.offset + index)
+        index < self.len() && crate::bit::get_bit(self.bytes(), self.offset() + index)
     }
 
     /// The bits of the window as 64-bit words with their padding.
     #[inline]
     #[must_use]
     pub fn chunks(&self) -> crate::bit::UnalignedBitChunk<'a> {
-        crate::bit::UnalignedBitChunk::new(self.bits, self.offset, self.len)
+        crate::bit::UnalignedBitChunk::new(self.bytes(), self.offset(), self.len())
     }
 
     /// The bits of the window as logical LSB-first 64-bit chunks plus remainder.
     #[inline]
     #[must_use]
     pub fn bit_chunks(&self) -> BitChunks<'a> {
-        BitChunks::new(self.bits, self.offset, self.len)
+        BitChunks::new(self.bytes(), self.offset(), self.len())
     }
 
     /// The contiguous runs of valid rows.
@@ -294,8 +77,12 @@ impl<'a> BitSlice<'a> {
         match self.known_valid_count() {
             _ if self.is_empty() => Runs::All(None),
             Some(0) => Runs::All(None),
-            Some(n) if n == self.len => Runs::All(Some((0, n))),
-            _ => Runs::Some(BitSliceIterator::new(self.bits, self.offset, self.len)),
+            Some(n) if n == self.len() => Runs::All(Some((0, n))),
+            _ => Runs::Some(BitSliceIterator::new(
+                self.bytes(),
+                self.offset(),
+                self.len(),
+            )),
         }
     }
 }
@@ -364,6 +151,10 @@ pub fn prefix_with_values(
 }
 
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "exercises BitSlice unchecked count constructors"
+)]
 mod tests {
     use super::*;
     use rand::prelude::*;
@@ -434,12 +225,6 @@ mod tests {
         assert!(slice.window(20, 1).is_err());
         assert!(slice.window(21, 0).is_err());
         assert!(slice.window(usize::MAX, 1).is_err());
-        // SAFETY: `6 > 5` is rejected before the count is stored.
-        assert!(unsafe { slice.window_with_valid_unchecked(0, 5, 6) }.is_err());
-        let expected_five = count_set_bits(&bits, 2, 5);
-        // SAFETY: `expected_five` was just counted from `bits[2..7]`.
-        let checked = unsafe { slice.window_with_valid_unchecked(0, 5, expected_five) }.unwrap();
-        assert_eq!(checked.known_valid_count(), Some(expected_five));
     }
 
     #[test]

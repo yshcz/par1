@@ -5,25 +5,34 @@
 //! avoids monomorphizing `core::slice::sort` across dozens of element types
 //! and comparator closures.
 
-fn sift_down_raw(
-    mut root: usize,
-    end: usize,
-    is_less: &mut dyn FnMut(usize, usize) -> bool,
-    swap: &mut dyn FnMut(usize, usize),
-) {
+fn sift_down_with(mut root: usize, end: usize, op: &mut dyn FnMut(usize, usize, bool) -> bool) {
     loop {
         let mut child = root * 2 + 1;
         if child >= end {
             break;
         }
-        if child + 1 < end && is_less(child, child + 1) {
+        if child + 1 < end && op(child, child + 1, false) {
             child += 1;
         }
-        if !is_less(root, child) {
+        if !op(root, child, false) {
             break;
         }
-        swap(root, child);
+        op(root, child, true);
         root = child;
+    }
+}
+
+#[inline(never)]
+fn heapsort_with(len: usize, op: &mut dyn FnMut(usize, usize, bool) -> bool) {
+    if len < 2 {
+        return;
+    }
+    for start in (0..len / 2).rev() {
+        sift_down_with(start, len, op);
+    }
+    for end in (1..len).rev() {
+        op(0, end, true);
+        sift_down_with(0, end, op);
     }
 }
 
@@ -33,42 +42,34 @@ fn sift_down_raw(
 /// Always `O(n log n)` worst case with `O(1)` auxiliary space. Never calls
 /// `is_less` or `swap` simultaneously, and always passes distinct indices
 /// strictly below `len`.
-#[inline(never)]
+#[inline]
 pub fn heapsort_raw(
     len: usize,
     is_less: &mut dyn FnMut(usize, usize) -> bool,
     swap: &mut dyn FnMut(usize, usize),
 ) {
-    if len < 2 {
-        return;
-    }
-    for start in (0..len / 2).rev() {
-        sift_down_raw(start, len, is_less, swap);
-    }
-    for end in (1..len).rev() {
-        swap(0, end);
-        sift_down_raw(0, end, is_less, swap);
-    }
+    heapsort_with(len, &mut |i, j, do_swap| {
+        if do_swap {
+            swap(i, j);
+            false
+        } else {
+            is_less(i, j)
+        }
+    });
 }
 
 /// Sorts `slice` in ascending order according to the strict weak ordering
 /// `is_less`.
 #[inline]
 pub fn sort_by<T>(slice: &mut [T], mut is_less: impl FnMut(&T, &T) -> bool) {
-    let len = slice.len();
-    let ptr = slice.as_mut_ptr();
-    heapsort_raw(
-        len,
-        &mut |i, j| {
-            // SAFETY: `heapsort_raw` passes distinct indices `< len`, and `swap`
-            // is never active concurrently with `is_less`.
-            unsafe { is_less(&*ptr.add(i), &*ptr.add(j)) }
-        },
-        &mut |i, j| {
-            // SAFETY: `heapsort_raw` passes distinct indices `< len` within `slice`.
-            unsafe { std::ptr::swap(ptr.add(i), ptr.add(j)) }
-        },
-    );
+    heapsort_with(slice.len(), &mut |i, j, do_swap| {
+        if do_swap {
+            slice.swap(i, j);
+            false
+        } else {
+            is_less(&slice[i], &slice[j])
+        }
+    });
 }
 
 /// Sorts `slice` in ascending order according to [`Ord`].
