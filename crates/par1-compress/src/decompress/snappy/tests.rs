@@ -622,68 +622,6 @@ fn fill_matches_one_shot_across_tile_sizes() {
     }
 }
 
-/// Differential test for `pattern64`: verifies SIMD (`pattern64_avx2` on
-/// x86_64 with AVX2, `pattern64_neon` on aarch64) and division-free
-/// `pattern64_portable` match a byte-at-a-time reference across every offset
-/// `1..64`.
-#[test]
-fn pattern64_matches_reference_all_offsets() {
-    let rng = Rng::new(43);
-    let seed = rng.bytes(128);
-
-    for offset in 1usize..64 {
-        let history_len = offset.max(16);
-        let mut expected = vec![0u8; history_len + 64];
-        expected[..history_len].copy_from_slice(&seed[..history_len]);
-        for i in 0..64 {
-            expected[history_len + i] = expected[history_len + i - offset];
-        }
-
-        let run = |f: unsafe fn(*mut MaybeUninit<u8>, usize)| -> Vec<u8> {
-            let mut buf = vec![MaybeUninit::uninit(); history_len + 64];
-            for (dst, &b) in buf[..history_len].iter_mut().zip(&seed[..history_len]) {
-                dst.write(b);
-            }
-            // SAFETY: `offset` is in `1..64`, `history_len >= offset.max(16)`
-            // prefix bytes are initialized, and 64 trailing bytes are valid.
-            unsafe { f(buf.as_mut_ptr().add(history_len), offset) };
-            buf.iter()
-                // SAFETY: prefix and 64 written bytes are all initialized.
-                .map(|b| unsafe { b.assume_init() })
-                .collect()
-        };
-
-        assert_eq!(
-            run(pattern64_portable),
-            expected,
-            "pattern64_portable mismatch for offset={offset}"
-        );
-
-        #[cfg(all(target_arch = "aarch64", not(miri)))]
-        assert_eq!(
-            run(pattern64_neon),
-            expected,
-            "pattern64_neon mismatch for offset={offset}"
-        );
-
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            let mut buf = vec![MaybeUninit::uninit(); history_len + 64];
-            for (dst, &b) in buf[..history_len].iter_mut().zip(&seed[..history_len]) {
-                dst.write(b);
-            }
-            // SAFETY: AVX2 support checked above; buffer meets `pattern64` bounds.
-            unsafe { pattern64_avx2(buf.as_mut_ptr().add(history_len), offset) };
-            let got: Vec<u8> = buf
-                .iter()
-                // SAFETY: prefix and 64 written bytes are initialized.
-                .map(|b| unsafe { b.assume_init() })
-                .collect();
-            assert_eq!(got, expected, "pattern64_avx2 mismatch for offset={offset}");
-        }
-    }
-}
-
 /// Exercises inline 1-byte-extra literals (`tag == 60 << 2`, lengths `1..=256`)
 /// back-to-back, interleaved with short/overlapping copies, and straddling the
 /// `fast_loop` / `slow_tag` boundary across all loop variants.

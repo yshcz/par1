@@ -1056,55 +1056,6 @@ impl InitBuf {
         Ok(())
     }
 
-    /// Mutable uninitialized view over `[0..len)`.
-    ///
-    /// # Safety
-    ///
-    /// Callers must not write uninitialized bytes into `[0..self.init_len())`
-    /// unless [`Self::reset_init`] or [`Self::set_init_len`] lowers `init_len`
-    /// below the overwritten region before any subsequent read via
-    /// [`Self::as_slice`], [`Self::as_init_slice`], or [`Self::into_raw_buf`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if `len > self.capacity()`.
-    #[inline]
-    #[expect(
-        unsafe_code,
-        reason = "exposes mutable MaybeUninit view over InitBuf storage"
-    )]
-    pub unsafe fn spare_uninit_mut(&mut self, len: usize) -> &mut [MaybeUninit<u8>] {
-        assert!(
-            len <= self.cap,
-            "requested uninit slice {len} exceeds capacity {}",
-            self.cap
-        );
-        if len == 0 {
-            return &mut [];
-        }
-        // SAFETY: [local] `len <= self.cap` and `&mut self` grants exclusive access.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<MaybeUninit<u8>>(), len) }
-    }
-
-    /// Records that the first `n` bytes are initialized (`n <= self.capacity()`),
-    /// clamping [`Self::len`] to `n` if `n < self.len()`.
-    ///
-    /// # Safety
-    ///
-    /// `n <= self.capacity()` and every byte in `[0..n)` must be initialized.
-    #[inline]
-    #[expect(
-        unsafe_code,
-        reason = "advances InitBuf initialized prefix after external writes"
-    )]
-    pub unsafe fn set_init_len(&mut self, n: usize) {
-        debug_assert!(n <= self.cap);
-        self.init_len = n;
-        if self.len > n {
-            self.len = n;
-        }
-    }
-
     /// Resets [`Self::len`] to zero while preserving [`Self::init_len`].
     #[inline]
     pub const fn clear(&mut self) {

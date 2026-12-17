@@ -104,23 +104,27 @@ fn expand_period16(history: u128, offset: usize) -> u128 {
 /// initialized, and `d` has 64 bytes valid for writing.
 #[cfg(all(feature = "snap", any(not(target_arch = "aarch64"), miri, test)))]
 #[inline(never)]
-pub(super) unsafe fn pattern64_portable(d: *mut MaybeUninit<u8>, offset: usize) {
+#[expect(
+    unsafe_code,
+    reason = "wild unaligned 64-byte overlapping pattern fill"
+)]
+unsafe fn pattern64_portable(d: *mut MaybeUninit<u8>, offset: usize) {
     if offset >= 16 {
         for k in 0..4 {
-            // SAFETY: each move reads 16 bytes ending at or before the 16 it writes.
+            // SAFETY: [caller] each move reads 16 bytes ending at or before the 16 it writes.
             unsafe { ptr::copy(d.cast_const().add(16 * k).sub(offset), d.add(16 * k), 16) };
         }
         return;
     }
 
-    // SAFETY: the 16 bytes before `d` are initialized.
+    // SAFETY: [caller] the 16 bytes before `d` are initialized.
     let history =
         u128::from_le(unsafe { ptr::read_unaligned(d.cast_const().sub(16).cast::<u128>()) });
     let mut pattern = expand_period16(history, offset);
     let r_bits = u32::from(PATTERN_ROT_RIGHT_BITS[offset]);
     let l_bits = u32::from(PATTERN_ROT_LEFT_BITS[offset]);
     for k in 0..4 {
-        // SAFETY: the 64 bytes from `d` are valid for writing.
+        // SAFETY: [caller] the 64 bytes from `d` are valid for writing.
         unsafe { ptr::write_unaligned(d.add(16 * k).cast::<u128>(), pattern.to_le()) };
         pattern = (pattern >> r_bits) | (pattern << l_bits);
     }
@@ -135,10 +139,11 @@ pub(super) unsafe fn pattern64_portable(d: *mut MaybeUninit<u8>, offset: usize) 
 #[cfg(all(feature = "snap", target_arch = "x86_64", not(miri)))]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn pattern64_avx2(d: *mut MaybeUninit<u8>, offset: usize) {
+#[expect(unsafe_code, reason = "AVX2 shuffle 64-byte overlapping pattern fill")]
+unsafe fn pattern64_avx2(d: *mut MaybeUninit<u8>, offset: usize) {
     if offset >= 16 {
         for k in 0..4 {
-            // SAFETY: each move reads 16 bytes ending at or before the 16 it writes.
+            // SAFETY: [caller] each move reads 16 bytes ending at or before the 16 it writes.
             unsafe { ptr::copy(d.cast_const().add(16 * k).sub(offset), d.add(16 * k), 16) };
         }
         return;
@@ -149,7 +154,7 @@ pub(super) unsafe fn pattern64_avx2(d: *mut MaybeUninit<u8>, offset: usize) {
         _mm256_shuffle_epi8, _mm256_storeu_si256,
     };
 
-    // SAFETY: `offset < 16`, the 16 bytes before `d` are initialized,
+    // SAFETY: [caller] `offset < 16`, the 16 bytes before `d` are initialized,
     // `PATTERN_TABLE.0[offset]` is 64-byte aligned and 64 bytes long, and `d`
     // has 64 bytes valid for writing.
     #[expect(
@@ -177,10 +182,14 @@ pub(super) unsafe fn pattern64_avx2(d: *mut MaybeUninit<u8>, offset: usize) {
 /// initialized, and `d` has 64 bytes valid for writing.
 #[cfg(all(feature = "snap", target_arch = "aarch64", not(miri)))]
 #[inline(never)]
-pub(super) unsafe fn pattern64_neon(d: *mut MaybeUninit<u8>, offset: usize) {
+#[expect(
+    unsafe_code,
+    reason = "NEON table-lookup 64-byte overlapping pattern fill"
+)]
+unsafe fn pattern64_neon(d: *mut MaybeUninit<u8>, offset: usize) {
     if offset >= 16 {
         for k in 0..4 {
-            // SAFETY: each move reads 16 bytes ending at or before the 16 it writes.
+            // SAFETY: [caller] each move reads 16 bytes ending at or before the 16 it writes.
             unsafe { ptr::copy(d.cast_const().add(16 * k).sub(offset), d.add(16 * k), 16) };
         }
         return;
@@ -188,7 +197,7 @@ pub(super) unsafe fn pattern64_neon(d: *mut MaybeUninit<u8>, offset: usize) {
 
     use std::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
 
-    // SAFETY: `offset < 16`, the 16 bytes before `d` are initialized,
+    // SAFETY: [caller] `offset < 16`, the 16 bytes before `d` are initialized,
     // `PATTERN_TABLE.0[offset]` holds 64 indices in `0..16`, and `d` has 64
     // bytes valid for writing. NEON is baseline on aarch64.
     unsafe {
@@ -213,24 +222,28 @@ pub(super) unsafe fn pattern64_neon(d: *mut MaybeUninit<u8>, offset: usize) {
 /// `AVX2` is true on `x86_64`.
 #[cfg(feature = "snap")]
 #[inline(always)]
+#[expect(
+    unsafe_code,
+    reason = "dispatches unsafe raw-pointer 64-byte pattern fill"
+)]
 pub(super) unsafe fn pattern64<const AVX2: bool>(d: *mut MaybeUninit<u8>, offset: usize) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if AVX2 {
-        // SAFETY: `AVX2` is only true inside AVX2-targeted callers; caller
-        // guarantees `pattern64` preconditions.
+        // SAFETY: [caller] `AVX2` is only true inside AVX2-targeted callers;
+        // caller guarantees `pattern64` preconditions.
         unsafe { pattern64_avx2(d, offset) };
         return;
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
         let _ = AVX2;
-        // SAFETY: NEON is baseline on aarch64; caller guarantees preconditions.
+        // SAFETY: [caller] NEON is baseline on aarch64; caller guarantees preconditions.
         unsafe { pattern64_neon(d, offset) };
     }
     #[cfg(not(all(target_arch = "aarch64", not(miri))))]
     {
         let _ = AVX2;
-        // SAFETY: caller guarantees preconditions.
+        // SAFETY: [caller] caller guarantees preconditions.
         unsafe { pattern64_portable(d, offset) };
     }
 }
@@ -244,16 +257,20 @@ pub(super) unsafe fn pattern64<const AVX2: bool>(d: *mut MaybeUninit<u8>, offset
 /// has 32 bytes valid for writing.
 #[cfg(all(feature = "lz4", any(not(target_arch = "aarch64"), miri, test)))]
 #[inline(never)]
-pub(super) unsafe fn pattern32_portable(d: *mut MaybeUninit<u8>, offset: usize) {
+#[expect(
+    unsafe_code,
+    reason = "wild unaligned 32-byte overlapping pattern fill"
+)]
+unsafe fn pattern32_portable(d: *mut MaybeUninit<u8>, offset: usize) {
     debug_assert!((1..16).contains(&offset));
-    // SAFETY: the 16 bytes before `d` are initialized.
+    // SAFETY: [caller] the 16 bytes before `d` are initialized.
     let history =
         u128::from_le(unsafe { ptr::read_unaligned(d.cast_const().sub(16).cast::<u128>()) });
     let pattern0 = expand_period16(history, offset);
     let r_bits = u32::from(PATTERN_ROT_RIGHT_BITS[offset]);
     let l_bits = u32::from(PATTERN_ROT_LEFT_BITS[offset]);
     let pattern1 = (pattern0 >> r_bits) | (pattern0 << l_bits);
-    // SAFETY: the 32 bytes from `d` are valid for writing.
+    // SAFETY: [caller] the 32 bytes from `d` are valid for writing.
     unsafe {
         ptr::write_unaligned(d.cast::<u128>(), pattern0.to_le());
         ptr::write_unaligned(d.add(16).cast::<u128>(), pattern1.to_le());
@@ -270,14 +287,15 @@ pub(super) unsafe fn pattern32_portable(d: *mut MaybeUninit<u8>, offset: usize) 
 #[cfg(all(feature = "lz4", target_arch = "x86_64", not(miri)))]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn pattern32_avx2(d: *mut MaybeUninit<u8>, offset: usize) {
+#[expect(unsafe_code, reason = "AVX2 shuffle 32-byte overlapping pattern fill")]
+unsafe fn pattern32_avx2(d: *mut MaybeUninit<u8>, offset: usize) {
     debug_assert!((1..16).contains(&offset));
     use std::arch::x86_64::{
         __m128i, __m256i, _mm_loadu_si128, _mm256_broadcastsi128_si256, _mm256_load_si256,
         _mm256_shuffle_epi8, _mm256_storeu_si256,
     };
 
-    // SAFETY: `offset < 16`, the 16 bytes before `d` are initialized,
+    // SAFETY: [caller] `offset < 16`, the 16 bytes before `d` are initialized,
     // `PATTERN_TABLE.0[offset]` is 64-byte aligned, and `d` has 32 bytes valid
     // for writing.
     #[expect(
@@ -302,11 +320,15 @@ pub(super) unsafe fn pattern32_avx2(d: *mut MaybeUninit<u8>, offset: usize) {
 /// has 32 bytes valid for writing.
 #[cfg(all(feature = "lz4", target_arch = "aarch64", not(miri)))]
 #[inline(always)]
-pub(super) unsafe fn pattern32_neon(d: *mut MaybeUninit<u8>, offset: usize) {
+#[expect(
+    unsafe_code,
+    reason = "NEON table-lookup 32-byte overlapping pattern fill"
+)]
+unsafe fn pattern32_neon(d: *mut MaybeUninit<u8>, offset: usize) {
     debug_assert!((1..16).contains(&offset));
     use std::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
 
-    // SAFETY: `offset < 16`, the 16 bytes before `d` are initialized,
+    // SAFETY: [caller] `offset < 16`, the 16 bytes before `d` are initialized,
     // `PATTERN_TABLE.0[offset]` holds indices in `0..16`, and `d` has 32 bytes
     // valid for writing. NEON is baseline on aarch64.
     unsafe {
@@ -328,24 +350,142 @@ pub(super) unsafe fn pattern32_neon(d: *mut MaybeUninit<u8>, offset: usize) {
 /// `x86_64`.
 #[cfg(feature = "lz4")]
 #[inline(always)]
+#[expect(
+    unsafe_code,
+    reason = "dispatches unsafe raw-pointer 32-byte pattern fill"
+)]
 pub(super) unsafe fn pattern32<const AVX2: bool>(d: *mut MaybeUninit<u8>, offset: usize) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if AVX2 {
-        // SAFETY: `AVX2` is only true inside AVX2-targeted callers; caller
-        // guarantees `pattern32` preconditions.
+        // SAFETY: [caller] `AVX2` is only true inside AVX2-targeted callers;
+        // caller guarantees `pattern32` preconditions.
         unsafe { pattern32_avx2(d, offset) };
         return;
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
         let _ = AVX2;
-        // SAFETY: NEON is baseline on aarch64; caller guarantees preconditions.
+        // SAFETY: [caller] NEON is baseline on aarch64; caller guarantees preconditions.
         unsafe { pattern32_neon(d, offset) };
     }
     #[cfg(not(all(target_arch = "aarch64", not(miri))))]
     {
         let _ = AVX2;
-        // SAFETY: caller guarantees preconditions.
+        // SAFETY: [caller] caller guarantees preconditions.
         unsafe { pattern32_portable(d, offset) };
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "differential tests for raw-pointer pattern helpers"
+)]
+mod tests {
+    use super::*;
+
+    fn seed_bytes(len: usize, mut state: u64) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "snap")]
+    #[test]
+    fn pattern64_matches_reference_all_offsets() {
+        let seed = seed_bytes(128, 43);
+        for offset in 1usize..64 {
+            let history_len = offset.max(16);
+            let mut expected = vec![0u8; history_len + 64];
+            expected[..history_len].copy_from_slice(&seed[..history_len]);
+            for i in 0..64 {
+                expected[history_len + i] = expected[history_len + i - offset];
+            }
+            let run = |f: unsafe fn(*mut MaybeUninit<u8>, usize)| -> Vec<u8> {
+                let mut buf = vec![MaybeUninit::uninit(); history_len + 64];
+                for (d, &b) in buf[..history_len].iter_mut().zip(&seed[..history_len]) {
+                    d.write(b);
+                }
+                // SAFETY: `offset` is in `1..64`, `history_len >= offset.max(16)`,
+                // and 64 trailing bytes are valid.
+                unsafe { f(buf.as_mut_ptr().add(history_len), offset) };
+                // SAFETY: prefix and 64 written bytes are initialized.
+                buf.iter().map(|b| unsafe { b.assume_init() }).collect()
+            };
+            assert_eq!(
+                run(pattern64_portable),
+                expected,
+                "pattern64_portable mismatch for offset={offset}"
+            );
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            assert_eq!(
+                run(pattern64_neon),
+                expected,
+                "pattern64_neon mismatch for offset={offset}"
+            );
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut buf = vec![MaybeUninit::uninit(); history_len + 64];
+                for (d, &b) in buf[..history_len].iter_mut().zip(&seed[..history_len]) {
+                    d.write(b);
+                }
+                // SAFETY: AVX2 support checked above; buffer meets `pattern64` bounds.
+                unsafe { pattern64_avx2(buf.as_mut_ptr().add(history_len), offset) };
+                // SAFETY: prefix and 64 written bytes are initialized.
+                let got: Vec<u8> = buf.iter().map(|b| unsafe { b.assume_init() }).collect();
+                assert_eq!(got, expected, "pattern64_avx2 mismatch for offset={offset}");
+            }
+        }
+    }
+
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn pattern32_matches_reference_all_offsets() {
+        let seed = seed_bytes(64, 0x7777);
+        for offset in 1usize..16 {
+            let mut expected = vec![0u8; 48];
+            expected[..16].copy_from_slice(&seed[..16]);
+            for i in 0..32 {
+                expected[16 + i] = expected[16 + i - offset];
+            }
+            let run = |f: unsafe fn(*mut MaybeUninit<u8>, usize)| -> Vec<u8> {
+                let mut buf = vec![MaybeUninit::uninit(); 48];
+                for (d, &b) in buf[..16].iter_mut().zip(&seed[..16]) {
+                    d.write(b);
+                }
+                // SAFETY: 16 initialized prefix bytes and 32 trailing bytes exist.
+                unsafe { f(buf.as_mut_ptr().add(16), offset) };
+                // SAFETY: all 48 bytes are initialized.
+                buf.iter().map(|b| unsafe { b.assume_init() }).collect()
+            };
+            assert_eq!(
+                run(pattern32_portable),
+                expected,
+                "pattern32_portable offset={offset}"
+            );
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            assert_eq!(
+                run(pattern32_neon),
+                expected,
+                "pattern32_neon offset={offset}"
+            );
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut buf = vec![MaybeUninit::uninit(); 48];
+                for (d, &b) in buf[..16].iter_mut().zip(&seed[..16]) {
+                    d.write(b);
+                }
+                // SAFETY: AVX2 checked above; buffer satisfies `pattern32` bounds.
+                unsafe { pattern32_avx2(buf.as_mut_ptr().add(16), offset) };
+                // SAFETY: all 48 bytes are initialized.
+                let got: Vec<u8> = buf.iter().map(|b| unsafe { b.assume_init() }).collect();
+                assert_eq!(got, expected, "pattern32_avx2 offset={offset}");
+            }
+        }
     }
 }

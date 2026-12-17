@@ -18,11 +18,15 @@ struct ZstdOut<'a> {
 // mutably for the life of `self` and never changes; `as_slice` covers only
 // the first `filled` bytes, which `filled_until` is promised are
 // initialized.
+#[expect(
+    unsafe_code,
+    reason = "implements zstd_safe::WriteBuf for zero-copy decompression into MaybeUninit"
+)]
 unsafe impl zstd::zstd_safe::WriteBuf for ZstdOut<'_> {
     fn as_slice(&self) -> &[u8] {
         let filled = self.filled.min(self.buf.len());
 
-        // SAFETY: the first `filled` bytes are initialized.
+        // SAFETY: [invariant] the first `filled` bytes are initialized.
         unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), filled) }
     }
 
@@ -108,8 +112,14 @@ pub(super) fn decompress_zstd(
 
     let filled = out.filled;
 
-    // SAFETY: zstd marked the first `filled` bytes written.
-    unsafe { dst.assume_init(filled) };
+    // SAFETY: [local] zstd marked the first `filled` bytes written.
+    #[expect(
+        unsafe_code,
+        reason = "commits byte count initialized by zstd decompression"
+    )]
+    unsafe {
+        dst.assume_init(filled);
+    }
 
     if written != len || filled != len {
         return Err(format!("decompresses to {written} bytes"));

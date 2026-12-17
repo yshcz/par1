@@ -42,14 +42,12 @@ use std::mem::MaybeUninit;
 use std::ptr;
 
 use super::pattern::pattern64;
-#[cfg(all(test, target_arch = "x86_64"))]
-use super::pattern::pattern64_avx2;
-#[cfg(all(test, target_arch = "aarch64", not(miri)))]
-use super::pattern::pattern64_neon;
-#[cfg(test)]
-use super::pattern::pattern64_portable;
 
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "snappy unit tests exercise raw fast-loop and Dst invariants"
+)]
 mod tests;
 
 /// The input bytes a step of [`fast_loop`] may read from its tag on: the
@@ -170,6 +168,7 @@ pub(super) fn fill(
 }
 
 #[inline(always)]
+#[expect(unsafe_code, reason = "dispatches raw-pointer Snappy fast loop")]
 unsafe fn dispatch_fast_loop<const UNROLL: usize, const DEFER: bool>(
     #[cfg(target_arch = "x86_64")] use_avx2: bool,
     src: &[u8],
@@ -181,14 +180,15 @@ unsafe fn dispatch_fast_loop<const UNROLL: usize, const DEFER: bool>(
 ) -> (usize, usize) {
     #[cfg(target_arch = "x86_64")]
     if use_avx2 {
-        // SAFETY: caller verified AVX2 support and `fast_room` preconditions.
+        // SAFETY: [caller] caller verified AVX2 support and `fast_room` preconditions.
         return unsafe { fast_loop_avx2::<UNROLL, DEFER>(src, r, dst, dst_len, w, target) };
     }
-    // SAFETY: caller verified `fast_room` preconditions.
+    // SAFETY: [caller] caller verified `fast_room` preconditions.
     unsafe { fast_loop_portable::<UNROLL, DEFER>(src, r, dst, dst_len, w, target) }
 }
 
 #[inline(always)]
+#[expect(unsafe_code, reason = "enters margin-checked Snappy fast loop")]
 fn fill_with<const UNROLL: usize, const DEFER: bool>(
     src: &[u8],
     r: &mut usize,
@@ -203,8 +203,9 @@ fn fill_with<const UNROLL: usize, const DEFER: bool>(
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     while *w < target && *r < src.len() {
         if fast_room::<UNROLL>(src.len() - *r, dst_len - *w) {
-            // SAFETY: `fast_room` holds at the tag at `*r`, which is in
-            // bounds, with the first `*w` bytes of `dst` decoded.
+            // SAFETY: [local] `fast_room` holds at the tag at `*r`, which is in
+            // bounds, with the first `*w` bytes of `dst` decoded; `use_avx2`
+            // comes from `is_x86_feature_detected!`.
             (*r, *w) = unsafe {
                 dispatch_fast_loop::<UNROLL, DEFER>(
                     #[cfg(target_arch = "x86_64")]
@@ -254,10 +255,11 @@ fn fast_room<const UNROLL: usize>(input: usize, output: usize) -> bool {
 /// if `len` is over 32. The first `len` bytes at `src` must not be among
 /// the first `len` at `dst` or after them.
 #[inline(always)]
+#[expect(unsafe_code, reason = "wild 32/64-byte move inside Snappy fast loop")]
 unsafe fn move64(dst: *mut MaybeUninit<u8>, src: *const MaybeUninit<u8>, len: usize) {
-    // SAFETY: as the caller promises. `ptr::copy` allows overlap: a copy of
-    // `len` bytes from at least `len` bytes back reads its own output only
-    // past `len`, where it writes scratch.
+    // SAFETY: [caller] as the caller promises. `ptr::copy` allows overlap: a
+    // copy of `len` bytes from at least `len` bytes back reads its own output
+    // only past `len`, where it writes scratch.
     unsafe {
         ptr::copy(src, dst, 32);
         if len > 32 {
@@ -280,26 +282,38 @@ unsafe fn move64(dst: *mut MaybeUninit<u8>, src: *const MaybeUninit<u8>, len: us
 /// bytes, `dst` has `lit_len + 32` writable bytes, `lit_u8` and `dst` do not
 /// overlap, and AVX2 is supported when `AVX2 == true` on `x86_64`.
 #[inline(never)]
+#[expect(
+    unsafe_code,
+    reason = "portable specialization of wild Snappy literal copy"
+)]
 unsafe fn copy_long_literal_portable(lit_u8: *const u8, dst: *mut MaybeUninit<u8>, lit_len: usize) {
-    // SAFETY: forwarded from caller.
+    // SAFETY: [caller] forwarded from caller.
     unsafe { copy_long_literal_body(lit_u8, dst, lit_len) }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
+#[expect(
+    unsafe_code,
+    reason = "AVX2 specialization of wild Snappy literal copy"
+)]
 unsafe fn copy_long_literal_avx2(lit_u8: *const u8, dst: *mut MaybeUninit<u8>, lit_len: usize) {
-    // SAFETY: AVX2 is active and caller guarantees preconditions.
+    // SAFETY: [caller] AVX2 is active and caller guarantees preconditions.
     unsafe { copy_long_literal_body(lit_u8, dst, lit_len) }
 }
 
 #[inline(always)]
+#[expect(
+    unsafe_code,
+    reason = "wild 32-byte non-overlapping Snappy literal copy"
+)]
 unsafe fn copy_long_literal_body(lit_u8: *const u8, dst: *mut MaybeUninit<u8>, lit_len: usize) {
     let lit_src = lit_u8.cast::<MaybeUninit<u8>>();
     let mut copied = 0usize;
     while copied < lit_len {
-        // SAFETY: caller guarantees `lit_len + 32` readable bytes at `lit_u8`
-        // and `lit_len + 32` writable bytes at `dst`, non-overlapping.
+        // SAFETY: [caller] caller guarantees `lit_len + 32` readable bytes at
+        // `lit_u8` and `lit_len + 32` writable bytes at `dst`, non-overlapping.
         unsafe {
             ptr::copy_nonoverlapping(lit_src.add(copied), dst.add(copied), 32);
         }
@@ -308,6 +322,7 @@ unsafe fn copy_long_literal_body(lit_u8: *const u8, dst: *mut MaybeUninit<u8>, l
 }
 
 #[inline(always)]
+#[expect(unsafe_code, reason = "dispatches wild Snappy literal copy")]
 unsafe fn copy_long_literal<const AVX2: bool>(
     lit_u8: *const u8,
     dst: *mut MaybeUninit<u8>,
@@ -315,10 +330,10 @@ unsafe fn copy_long_literal<const AVX2: bool>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if AVX2 {
-        // SAFETY: forwarded from caller.
+        // SAFETY: [caller] forwarded from caller.
         return unsafe { copy_long_literal_avx2(lit_u8, dst, lit_len) };
     }
-    // SAFETY: forwarded from caller.
+    // SAFETY: [caller] forwarded from caller.
     unsafe { copy_long_literal_portable(lit_u8, dst, lit_len) }
 }
 
@@ -337,6 +352,7 @@ unsafe fn copy_long_literal<const AVX2: bool>(
 /// `src.len() - p` and `dst_len - op`. When `AVX2` is true on `x86_64`, the
 /// CPU must support AVX2.
 #[inline(always)]
+#[expect(unsafe_code, reason = "wild-copy Snappy decompression fast loop")]
 unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool, const AVX2: bool>(
     src: &[u8],
     p: usize,
@@ -350,7 +366,7 @@ unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool, const AVX2: boo
 
     // A round may start while the pointer past its first tag is at most
     // this, and while its first element starts at most at `op_limit`.
-    // SAFETY: `fast_room` holds, so `src.len() >= UNROLL * STEP_READ`.
+    // SAFETY: [caller] `fast_room` holds, so `src.len() >= UNROLL * STEP_READ`.
     let ip_limit = unsafe { base.add(src.len() + 1 - UNROLL * STEP_READ) };
     let op_limit = (dst_len - UNROLL * STEP_WRITE).min(op_target);
 
@@ -360,9 +376,9 @@ unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool, const AVX2: boo
     let mut deferred_len = 0;
 
     // Past the current tag.
-    // SAFETY: `p < src.len()`.
+    // SAFETY: [caller] `p < src.len()`.
     let mut ip = unsafe { base.add(p + 1) };
-    // SAFETY: as above.
+    // SAFETY: [caller] as above.
     let mut tag = usize::from(unsafe { *base.add(p) });
 
     'run: loop {
@@ -378,7 +394,7 @@ unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool, const AVX2: boo
                 let literal_len = tag >> 2;
                 let is_literal = kind == 0;
 
-                // SAFETY: at most 65 bytes past the tag at `old_ip - 1`, where
+                // SAFETY: [local] at most 65 bytes past the tag at `old_ip - 1`, where
                 // `fast_room` holds for this round: its tags are at most
                 // `61 * (UNROLL - 1)` bytes after the round's first.
                 let (next_literal, next_copy, offset_bytes, past_literal, past_copy) = unsafe {
@@ -421,7 +437,7 @@ unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool, const AVX2: boo
                     dst.cast_const().wrapping_offset(from),
                 );
 
-                // SAFETY: `fast_room` covers 64 bytes from `op` and from `at`.
+                // SAFETY: [local] `fast_room` covers 64 bytes from `op` and from `at`.
                 // A literal reads at most 64 input bytes after its tag. A copy
                 // reads from `from >= 0`, at least `len` bytes before `at`, so
                 // at most 63 bytes past `at`, and its first `len` bytes are
@@ -452,34 +468,36 @@ unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool, const AVX2: boo
             // covering `61..=256B` string literals) using only `ip_limit` and
             // `op_limit` so `base`, `src.len()`, and `dst_len` stay dead inside
             // `'run`.
-            // SAFETY: `slow_ip` is one byte past the current element's tag byte,
+            // SAFETY: [local] `slow_ip` is one byte past the current element's tag byte,
             // and `fast_room` guarantees `STEP_READ` bytes remain from that tag.
             let cur_tag = unsafe { *slow_ip.sub(1) };
             if cur_tag == (60 << 2) {
-                // SAFETY: `slow_ip` lies within `STEP_READ` of the tag.
+                // SAFETY: [local] `slow_ip` lies within `STEP_READ` of the tag.
                 let lit_len = usize::from(unsafe { *slow_ip }) + 1;
                 let at = op + deferred_len;
-                // SAFETY: both `slow_ip` and `ip_limit` lie within `src`.
+                // SAFETY: [local] both `slow_ip` and `ip_limit` lie within `src`.
                 let ip_room = unsafe { ip_limit.offset_from(slow_ip) };
                 if ip_room >= (lit_len + 2) as isize && op_limit.saturating_sub(at) >= lit_len {
                     if DEFER {
-                        // SAFETY: `fast_room` covers 64 bytes from `op`.
+                        // SAFETY: [local] `fast_room` covers 64 bytes from `op`.
                         unsafe { move64(dst.add(op), deferred_src, deferred_len) };
                         op += deferred_len;
                         deferred_src = ZEROS.as_ptr();
                         deferred_len = 0;
                     }
-                    // SAFETY: `ip_room >= lit_len + 2` implies
+                    // SAFETY: [caller] `ip_room >= lit_len + 2` implies
                     // `(slow_ip - base) + 1 + lit_len + UNROLL * STEP_READ <= src.len()`,
                     // keeping every 32-byte wild read in `src`; `op + lit_len <= op_limit <=
                     // dst_len - UNROLL * STEP_WRITE` keeps every 32-byte wild store in
                     // `dst`. `src` and `dst` do not overlap.
                     unsafe { copy_long_literal::<AVX2>(slow_ip.add(1), dst.add(op), lit_len) };
                     op += lit_len;
-                    // SAFETY: `ip_room >= lit_len + 2`, so `next_tag_ptr + 1 <= ip_limit`
+                    // SAFETY: [local] `ip_room >= lit_len + 2`, so `next_tag_ptr + 1 <= ip_limit`
                     // (both valid inside `src` and satisfying `fast_room`).
                     let next_tag_ptr = unsafe { slow_ip.add(1 + lit_len) };
+                    // SAFETY: [local] `next_tag_ptr < ip_limit <= src_end`.
                     tag = usize::from(unsafe { *next_tag_ptr });
+                    // SAFETY: [local] `next_tag_ptr + 1 <= ip_limit <= src_end`.
                     ip = unsafe { next_tag_ptr.add(1) };
                     if op >= op_limit {
                         break 'run;
@@ -493,7 +511,7 @@ unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool, const AVX2: boo
 
         // A copy that overlaps its output, or with offset 0.
         if DEFER {
-            // SAFETY: as in the move above, one element earlier.
+            // SAFETY: [local] as in the move above, one element earlier.
             unsafe { move64(dst.add(op), deferred_src, deferred_len) };
             op += deferred_len;
             deferred_src = ZEROS.as_ptr();
@@ -508,7 +526,7 @@ unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool, const AVX2: boo
             break 'run;
         }
 
-        // SAFETY: `0 < offset < slow_len <= 64`, `offset <= op`, `16 <= op`,
+        // SAFETY: [caller] `0 < offset < slow_len <= 64`, `offset <= op`, `16 <= op`,
         // and `fast_room` covers 64 bytes from `op`.
         unsafe { pattern64::<AVX2>(dst.add(op), offset) };
         op += slow_len;
@@ -518,17 +536,21 @@ unsafe fn fast_loop_body<const UNROLL: usize, const DEFER: bool, const AVX2: boo
     }
 
     if DEFER && deferred_len > 0 {
-        // SAFETY: as in the loop.
+        // SAFETY: [local] as in the loop.
         unsafe { move64(dst.add(op), deferred_src, deferred_len) };
         op += deferred_len;
     }
 
-    // SAFETY: `ip` is past a tag of `src`.
+    // SAFETY: [local] `ip` is past a tag of `src`.
     let past = unsafe { ip.offset_from_unsigned(base) };
     (past - 1, op)
 }
 
 #[inline(never)]
+#[expect(
+    unsafe_code,
+    reason = "portable specialization of wild-copy Snappy fast loop"
+)]
 unsafe fn fast_loop_portable<const UNROLL: usize, const DEFER: bool>(
     src: &[u8],
     p: usize,
@@ -537,7 +559,7 @@ unsafe fn fast_loop_portable<const UNROLL: usize, const DEFER: bool>(
     op: usize,
     op_target: usize,
 ) -> (usize, usize) {
-    // SAFETY: forwarded from caller.
+    // SAFETY: [caller] forwarded from caller.
     unsafe { fast_loop_body::<UNROLL, DEFER, false>(src, p, dst, dst_len, op, op_target) }
 }
 
@@ -549,6 +571,10 @@ unsafe fn fast_loop_portable<const UNROLL: usize, const DEFER: bool>(
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
+#[expect(
+    unsafe_code,
+    reason = "AVX2 specialization of wild-copy Snappy fast loop"
+)]
 unsafe fn fast_loop_avx2<const UNROLL: usize, const DEFER: bool>(
     src: &[u8],
     p: usize,
@@ -557,7 +583,7 @@ unsafe fn fast_loop_avx2<const UNROLL: usize, const DEFER: bool>(
     op: usize,
     op_target: usize,
 ) -> (usize, usize) {
-    // SAFETY: AVX2 is active and caller guarantees `fast_loop_body` preconditions.
+    // SAFETY: [caller] AVX2 is active and caller guarantees `fast_loop_body` preconditions.
     unsafe { fast_loop_body::<UNROLL, DEFER, true>(src, p, dst, dst_len, op, op_target) }
 }
 
@@ -609,9 +635,9 @@ fn slow_tag(
         let len = len as usize;
         let from = &src[r..r + len];
         let to = &mut dst[w..w + len];
-        // SAFETY: both are `len` bytes long; `src` is borrowed shared and
-        // `dst` exclusively, so they do not overlap.
-        unsafe { ptr::copy_nonoverlapping(from.as_ptr(), to.as_mut_ptr().cast::<u8>(), len) };
+        for (d, &b) in to.iter_mut().zip(from) {
+            d.write(b);
+        }
         return Ok((r + len, w + len));
     }
 

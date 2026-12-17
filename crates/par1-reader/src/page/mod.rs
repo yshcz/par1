@@ -13,6 +13,7 @@
 //! - **Materialize** into a pooled, 64-byte-aligned [`PageBuffer`] (`pool`)
 //!   that can be shared zero-copy with decoded Arrow view/primitive buffers.
 
+mod codec;
 mod decompressing;
 mod pool;
 #[cfg(test)]
@@ -29,15 +30,19 @@ use par1_format::page_header::{
     EncodingCode, PageHeader, PageHeaderOptions, PageKind, decode_page_header,
 };
 use par1_format::types::CompressionCodec;
+#[cfg(test)]
 use par1_ir::buffer::InitBuf;
 
 use crate::metadata::validate::ValidatedOffsetIndex;
 
+use codec::{decompress_bounded_page, reserve_page};
 pub(crate) use decompressing::DecompressingPage;
+#[cfg(test)]
+pub(crate) use pool::PAGE_ALIGN;
 pub(crate) use pool::PagePool;
 #[cfg(test)]
 use pool::StableSlice;
-pub(crate) use pool::{PAGE_ALIGN, PageBuffer, PinnedPage, PinnedSlice, pooled_bytes};
+pub(crate) use pool::{PageBuffer, PinnedPage, PinnedSlice, pooled_bytes};
 
 /// Row-group-scoped cache of verified, fully decompressed [`PageBuffer`]s
 /// shared only by physical leaves that appear in both a `FilterOnly` column
@@ -986,68 +991,20 @@ impl Pages {
             }
         }
 
-        if !pooled {
-            let mut out = Vec::new();
-            reserve_page(&mut out, len)?;
-            out.extend_from_slice(level_bytes);
-            let mut values_init = 0usize;
-            // SAFETY: `values_init == 0` requires no pre-initialized bytes in
-            // `out.spare_capacity_mut()[..values_len]`.
-            unsafe {
-                decompressor.decompress_checked_partly_init(
-                    values,
-                    &mut out.spare_capacity_mut()[..values_len],
-                    &mut values_init,
-                )?;
-                debug_assert_eq!(values_init, values_len);
-                out.set_len(len);
-            }
-            *pages_decompressed = pages_decompressed.saturating_add(1);
-            return Ok(PageBuffer::from_vec(out));
+        let buffer = decompress_bounded_page(
+            &mut decompressor,
+            level_bytes,
+            values,
+            values_len,
+            len,
+            pooled,
+            pool,
+        )?;
+        if pooled && let Some((cache, leaf)) = shared_pages {
+            cache.insert(*leaf, file_offset, buffer.clone());
         }
-
-        let max_cap = PagePool::max_fit_capacity(len);
-        let mut buf = match pool.acquire_aligned_within(len, max_cap) {
-            Some(buf) => buf,
-            None => InitBuf::try_with_capacity_aligned(PagePool::alloc_capacity(len), PAGE_ALIGN)?,
-        };
-        buf.write_prefix(level_bytes);
-        let mut values_init = buf.init_len().saturating_sub(levels).min(values_len);
-        // SAFETY: `buf.init_len() >= levels + values_init`, so the first
-        // `values_init` bytes of `spare[levels..len]` are strictly initialized.
-        let decompressed = unsafe {
-            decompressor.decompress_checked_partly_init(
-                values,
-                &mut buf.spare_uninit_mut(len)[levels..len],
-                &mut values_init,
-            )
-        };
-
-        match decompressed {
-            Ok(()) => {
-                let new_init = buf.init_len().max(levels + values_init);
-                debug_assert!(new_init >= len);
-                // SAFETY: `decompress_checked_partly_init` initialized all
-                // `values_len` bytes past `levels`, and `write_prefix`
-                // initialized `0..levels`.
-                unsafe { buf.set_init_len(new_init) };
-                let buffer = PageBuffer::from_pooled_aligned(buf, len, pool);
-                if let Some((cache, leaf)) = shared_pages {
-                    cache.insert(*leaf, file_offset, buffer.clone());
-                }
-                *pages_decompressed = pages_decompressed.saturating_add(1);
-                Ok(buffer)
-            }
-            Err(err) => {
-                // Reset recycled `init_len` to zero so any wild-copy scratch in
-                // a partially initialized buffer is never exposed on reuse.
-                buf.reset_init();
-                if buf.capacity() > 0 {
-                    pool.release_aligned(buf);
-                }
-                Err(err)
-            }
-        }
+        *pages_decompressed = pages_decompressed.saturating_add(1);
+        Ok(buffer)
     }
 
     /// Total capacity currently held in this source's recycling pool, for tests.
@@ -1064,12 +1021,6 @@ fn claim_values(values_left: &mut u64, num_values: u32) -> usize {
     *values_left -= rows;
     // At most `num_values`, a `u32`
     rows as usize
-}
-
-/// Reserves exactly `len` more bytes of `out`, for a page.
-fn reserve_page(out: &mut Vec<u8>, len: usize) -> Result<()> {
-    out.try_reserve_exact(len)
-        .map_err(|e| general(format!("cannot allocate a page of {len} bytes: {e}")))
 }
 
 /// The level blocks at the front of the body `data` of a Data Page v2,

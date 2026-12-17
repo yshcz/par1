@@ -27,7 +27,7 @@ const LZ77_TILE_BYTES: usize = 32 << 10;
 const ZSTD_TILE_BYTES: usize = 128 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamKind {
+pub(super) enum StreamKind {
     Empty,
     #[cfg(feature = "snap")]
     Snappy {
@@ -341,58 +341,18 @@ impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
 
         #[cfg(any(feature = "snap", feature = "zstd", feature = "lz4"))]
         {
-            // SAFETY: `prepare_with_prefix` reserved `prefix_len + values_len`;
-            // when `self.wholly_init` is true every byte in `dst` is already
-            // initialized, and otherwise `into_parts` clears the high-water
-            // mark on failure.
-            let dst = unsafe { self.buf.range_uninit_mut(self.prefix_len, self.values_len) };
-            let result: std::result::Result<(usize, usize, bool), String> =
-                match (&mut self.decompressor.inner, kind) {
-                    #[cfg(feature = "snap")]
-                    (Codec::Snappy, StreamKind::Snappy { preamble }) => {
-                        let src = &input[*preamble..];
-                        let mut rel_r = *r - *preamble;
-                        let mut next_w = *w;
-                        let res = super::snappy::fill(src, &mut rel_r, &mut next_w, dst, target);
-                        let next_r = *preamble + rel_r;
-                        res.map(|()| {
-                            let next_done =
-                                *done || (next_r == input.len() && next_w == self.values_len);
-                            (next_r, next_w, next_done)
-                        })
-                    }
-                    #[cfg(feature = "lz4")]
-                    (Codec::Lz4Raw, StreamKind::Lz4Raw) => {
-                        let mut next_r = *r;
-                        let mut next_w = *w;
-                        let res =
-                            super::lz4::fill_lz4_raw(input, &mut next_r, &mut next_w, dst, target);
-                        res.map(|()| {
-                            let next_done =
-                                *done || (next_r == input.len() && next_w == self.values_len);
-                            (next_r, next_w, next_done)
-                        })
-                    }
-                    #[cfg(feature = "zstd")]
-                    (Codec::Zstd(dctx), StreamKind::Zstd { started, next_hint }) => {
-                        let mut next_r = *r;
-                        let mut next_w = *w;
-                        let mut next_done = *done;
-                        super::zstd::fill_zstd(
-                            dctx,
-                            started,
-                            next_hint,
-                            input,
-                            &mut next_r,
-                            &mut next_w,
-                            &mut next_done,
-                            dst,
-                            target,
-                        )
-                        .map(|()| (next_r, next_w, next_done))
-                    }
-                    _ => unreachable!("stream kind always matches held decompressor codec"),
-                };
+            let result = super::fill_stream_range(
+                &mut self.decompressor.inner,
+                kind,
+                &mut self.buf,
+                self.prefix_len,
+                self.values_len,
+                input,
+                *r,
+                *w,
+                *done,
+                target,
+            );
 
             let (next_r, next_w, next_done) = match result {
                 Ok(progress) => progress,
@@ -404,12 +364,6 @@ impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
             *r = next_r;
             *w = next_w;
             *done = next_done;
-            // SAFETY: the codec succeeded and initialized `values[..next_w]`,
-            // while preserving prior bytes when `self.wholly_init` is true.
-            unsafe {
-                self.buf
-                    .set_logical_len(self.prefix_len + next_w, self.wholly_init);
-            }
             Ok(next_w)
         }
 
