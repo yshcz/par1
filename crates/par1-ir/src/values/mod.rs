@@ -1,54 +1,42 @@
 //! Variable-length binary, UTF-8 string, and byte-view column payloads.
 //!
 //! Each type here enforces its buffer and element invariants on construction via
-//! `try_new`, keeping internal buffers private and immutable. Decoders and
-//! compaction kernels that have just established those invariants may construct
-//! values with `unsafe fn new_unchecked`, which re-checks them when
-//! `debug_assertions` are enabled.
+//! `try_new`, keeping internal buffers private and immutable. Safe gather and
+//! compaction operations (`gather_runs`, `gather_spans`, `compact_runs`,
+//! `compact_by_mask`, `compact_by_mask_runs`, `compact_buffers`, `take_u16`)
+//! preserve those invariants without re-scanning UTF-8. Decoders that have just
+//! established the invariants directly may construct values with
+//! `unsafe fn new_unchecked`, which re-checks them when `debug_assertions` are
+//! enabled.
 
-use crate::error::Result;
-use crate::offset::Offset;
+use crate::buffer::{IrBuf, RawBuf};
+use crate::error::{IrError, Result};
+use crate::offset::{Offset, Offsets};
 use crate::scalar::Scalar;
 
+mod mode;
 mod raw;
+mod validate;
 
-use raw::view_bytes;
-pub use raw::{
-    BinaryValues, BinaryViews, ByteMode, ByteValues, ByteViews, Bytes, Utf8, Utf8Values, Utf8Views,
+pub use mode::{Binary, ByteMode, Utf8};
+pub use raw::{BinaryValues, BinaryViews, ByteValues, ByteViews, Utf8Values, Utf8Views};
+use validate::view_bytes;
+pub use validate::{
+    MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET, checked_view_buf_index, checked_view_offset,
 };
-/// Maximum byte-view backing buffer index accepted across view decoders,
-/// compaction, and span remapping (matching Arrow's signed 32-bit index field).
-pub const MAX_VIEW_BUF_INDEX: usize = i32::MAX as usize;
-
-/// Maximum byte-view payload offset (and inclusive end offset `offset + len`)
-/// within a single backing buffer (matching Arrow's signed 32-bit offset).
-pub const MAX_VIEW_OFFSET: usize = i32::MAX as usize;
-
-/// Converts a byte-view buffer index to its wire `u32` representation when it
-/// does not exceed [`MAX_VIEW_BUF_INDEX`].
-#[inline]
-#[must_use]
-pub const fn checked_view_buf_index(index: usize) -> Option<u32> {
-    if index <= MAX_VIEW_BUF_INDEX {
-        Some(index as u32)
-    } else {
-        None
-    }
-}
-
-/// Converts the start of byte range `offset..offset + len` to its wire `u32`
-/// representation when `offset + len` does not overflow or exceed
-/// [`MAX_VIEW_OFFSET`].
-#[inline]
-#[must_use]
-pub const fn checked_view_offset(offset: usize, len: usize) -> Option<u32> {
-    match offset.checked_add(len) {
-        Some(end) if end <= MAX_VIEW_OFFSET => Some(offset as u32),
-        _ => None,
-    }
-}
 
 impl<O: Offset + Scalar, M: ByteMode> ByteValues<O, M> {
+    /// Creates `len` empty byte/UTF-8 entries backed by zero offsets and an
+    /// empty payload buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::Count`] if `len + 1` overflows or
+    /// allocation fails.
+    pub fn zeros(len: usize) -> Result<Self> {
+        Self::try_new(Offsets::zeros(len)?, RawBuf::empty())
+    }
+
     /// Creates a zero-row payload backed by a single `0` offset entry.
     ///
     /// # Errors
@@ -56,6 +44,29 @@ impl<O: Offset + Scalar, M: ByteMode> ByteValues<O, M> {
     /// Returns [`crate::IrErrorKind::Count`] if allocation fails.
     pub fn empty() -> Result<Self> {
         Self::zeros(0)
+    }
+
+    /// Weakens this leaf into a [`BinaryValues`] in O(1) without copying or
+    /// scanning payload bytes.
+    #[inline]
+    #[must_use]
+    pub fn into_binary(self) -> BinaryValues<O> {
+        let (offsets, values) = self.into_parts();
+        BinaryValues::try_new(offsets, values)
+            .expect("validated ByteValues offsets stay within values")
+    }
+
+    /// Narrows the active window in O(1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::RowRange`] if out of bounds.
+    #[inline]
+    pub fn slice(&self, start: usize, len: usize) -> Result<Self> {
+        if start.checked_add(len).is_none_or(|end| end > self.len()) {
+            return Err(IrError::row_range("offsets slice", start, len, self.len()));
+        }
+        self.clone().into_slice(start, len)
     }
 
     /// Number of logical entries.
@@ -73,7 +84,7 @@ impl<O: Offset + Scalar, M: ByteMode> ByteValues<O, M> {
     }
 }
 
-impl<O: Offset + Scalar> ByteValues<O, Bytes> {
+impl<O: Offset + Scalar> ByteValues<O, Binary> {
     /// Promotes this leaf into a [`Utf8Values`] after verifying UTF-8 validity
     /// and character boundaries for every slot in the active window.
     ///
@@ -82,10 +93,8 @@ impl<O: Offset + Scalar> ByteValues<O, Bytes> {
     /// Returns [`crate::IrErrorKind::Invalid`] if the active byte span is not
     /// valid UTF-8 or any offset splits a multibyte scalar value.
     pub fn try_into_utf8(self) -> Result<Utf8Values<O>> {
-        {
-            let (offsets, values) = self.into_parts();
-            Utf8Values::try_new(offsets, values)
-        }
+        let (offsets, values) = self.into_parts();
+        Utf8Values::try_new(offsets, values)
     }
 
     /// Returns entry `index` as raw bytes.
@@ -104,6 +113,31 @@ impl<O: Offset + Scalar> ByteValues<O, Bytes> {
 }
 
 impl<M: ByteMode> ByteViews<M> {
+    /// Creates a zero-row byte-view payload with no allocations.
+    #[inline]
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::try_new(IrBuf::empty(), Box::new([]), 0, 0).expect("empty ByteViews is valid")
+    }
+
+    /// Narrows the active window in O(1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::IrErrorKind::RowRange`] if out of bounds.
+    #[inline]
+    pub fn slice(&self, start: usize, len: usize) -> Result<Self> {
+        if start.checked_add(len).is_none_or(|end| end > self.len()) {
+            return Err(IrError::row_range(
+                "byte views slice",
+                start,
+                len,
+                self.len(),
+            ));
+        }
+        self.clone().into_slice(start, len)
+    }
+
     /// Active slice of raw 16-byte view headers.
     #[inline]
     #[must_use]
@@ -119,7 +153,7 @@ impl<M: ByteMode> ByteViews<M> {
     }
 }
 
-impl ByteViews<Bytes> {
+impl ByteViews<Binary> {
     /// Promotes this leaf into a [`Utf8Views`] after checking UTF-8 on every
     /// active descriptor.
     ///
