@@ -20,226 +20,43 @@ use std::sync::Arc;
 
 use arrow_array::types::*;
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray,
-    GenericByteArray, GenericByteViewArray, GenericListArray, GenericListViewArray, MapArray,
+    ArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, GenericListArray, MapArray,
     NullArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, RecordBatchOptions, StructArray,
 };
 use arrow_buffer::{
-    ArrowNativeType, BooleanBuffer, Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer,
-    OffsetBuffer, ScalarBuffer, i256,
+    BooleanBuffer, Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer, OffsetBuffer,
+    ScalarBuffer, i256,
 };
-use arrow_schema::{
-    ArrowError, DataType as A, FieldRef, Fields, IntervalUnit, SchemaRef, TimeUnit,
-};
-use par1_format::errors::{ParquetError, Result};
-use par1_ir::buffer::{IrBuf, RawBuf};
-use par1_ir::column::{DayTime, DictKeys, Dictionary, Int256, MonthDayNano, Scalar};
-use par1_ir::offset::Offset;
-use par1_ir::offset::{ListViewRanges, Offsets};
+use arrow_schema::{DataType as A, FieldRef, Fields, IntervalUnit, SchemaRef, TimeUnit};
+use par1_format::errors::Result;
+use par1_ir::buffer::RawBuf;
+use par1_ir::column::{DayTime, Int256, MonthDayNano, Scalar};
+use par1_ir::offset::{Offset, Offsets};
 use par1_ir::schema::align_log2_of;
 use par1_ir::{IrBatch, IrColumn, IrData, Validity};
 
 use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
 pub use crate::schema::ir_to_arrow::{field_to_arrow, schema_to_arrow, type_to_arrow};
 
+mod leaf_bridge;
 mod state;
+
+#[cfg(test)]
+use arrow_array::DictionaryArray;
+#[cfg(test)]
+use leaf_bridge::typed_scalar_cached;
+use leaf_bridge::{
+    SharedBufCache, apply_window, arrow_error, binary_array, binary_view_array, build_list_view,
+    dictionary, invalid, offsets_buffer, raw_buffer_cached, raw_scalar_cached, raw_shared_cached,
+    scalar_from_buffer, utf8_array, utf8_view_array, validity,
+};
+#[cfg(test)]
+use par1_ir::buffer::IrBuf;
 use state::DictionaryCache;
 pub use state::{
     ArrowBatchConverter, ArrowColumnConverter, bitmap_to_boolean_array, bitmap_to_boolean_buffer,
     boolean_array_to_bitmap, boolean_buffer_to_bitmap,
 };
-
-fn arrow_error(error: ArrowError) -> ParquetError {
-    ParquetError::general(error.to_string())
-}
-
-fn invalid() -> ParquetError {
-    ParquetError::general("IR column storage does not match the Arrow type")
-}
-
-#[inline]
-fn raw_shared(values: RawBuf) -> Buffer {
-    let bytes = values
-        .as_bytes_if_bytes()
-        .unwrap_or_else(|| bytes::Bytes::from_owner(values));
-    Buffer::from(bytes)
-}
-
-/// One-entry per-column cache for `RawBuf -> arrow_buffer::Buffer` wrappers
-/// across consecutive batches sharing a backing page allocation.
-///
-/// Retaining the cached `Buffer` keeps `[base_ptr .. base_ptr + base_len)`
-/// alive at that exact address, preventing ABA reuse while cached, and
-/// overwriting the single entry on page transition releases the previous page
-/// immediately.
-#[derive(Debug, Default)]
-struct SharedBufCache {
-    entry: Option<(usize, usize, Buffer)>,
-}
-
-impl SharedBufCache {
-    #[inline]
-    fn get_or_insert(&mut self, values: RawBuf) -> Buffer {
-        let slice = values.as_bytes();
-        let len = slice.len();
-        if len == 0 {
-            return Buffer::from_vec(Vec::<u8>::new());
-        }
-        let ptr = slice.as_ptr() as usize;
-        if let Some((base_ptr, base_len, cached)) = &self.entry
-            && let Some(rel) = ptr.checked_sub(*base_ptr)
-            && rel.checked_add(len).is_some_and(|end| end <= *base_len)
-        {
-            return if rel == 0 && len == *base_len {
-                cached.clone()
-            } else {
-                cached.slice_with_length(rel, len)
-            };
-        }
-        if let Some(owner_bytes) = values.owner_bytes_if_bytes() {
-            let owner_ptr = owner_bytes.as_ptr() as usize;
-            let owner_len = owner_bytes.len();
-            if let Some(rel) = ptr.checked_sub(owner_ptr)
-                && rel.checked_add(len).is_some_and(|end| end <= owner_len)
-            {
-                let owner_buf = Buffer::from(owner_bytes);
-                let out = if rel == 0 && len == owner_len {
-                    owner_buf.clone()
-                } else {
-                    owner_buf.slice_with_length(rel, len)
-                };
-                self.entry = Some((owner_ptr, owner_len, owner_buf));
-                return out;
-            }
-        }
-        let buf = raw_shared(values);
-        self.entry = Some((buf.as_ptr() as usize, buf.len(), buf.clone()));
-        buf
-    }
-}
-
-#[inline]
-fn raw_shared_cached(values: RawBuf, buf_cache: Option<&mut SharedBufCache>) -> Buffer {
-    match buf_cache {
-        Some(cache) => cache.get_or_insert(values),
-        None => raw_shared(values),
-    }
-}
-
-#[inline]
-fn raw_buffer_cached<T: ArrowNativeType + Scalar>(
-    values: RawBuf,
-    buf_cache: Option<&mut SharedBufCache>,
-) -> Buffer {
-    match values.try_into_vec::<T>() {
-        Ok(vec) => Buffer::from_vec(vec),
-        Err(raw) => raw_shared_cached(raw, buf_cache),
-    }
-}
-
-#[inline]
-fn raw_scalar_cached<T: ArrowNativeType + Scalar>(
-    values: RawBuf,
-    offset: usize,
-    len: usize,
-    buf_cache: Option<&mut SharedBufCache>,
-) -> Result<ScalarBuffer<T>> {
-    if offset == 0 && len.checked_mul(size_of::<T>()) == Some(values.len()) {
-        match values.try_into_vec::<T>() {
-            Ok(vec) => Ok(ScalarBuffer::from(vec)),
-            Err(raw) => scalar_from_buffer(raw_shared_cached(raw, buf_cache), 0, len),
-        }
-    } else {
-        scalar_from_buffer(raw_buffer_cached::<T>(values, buf_cache), offset, len)
-    }
-}
-
-#[inline]
-fn typed_scalar_cached<T: ArrowNativeType + Scalar>(
-    values: IrBuf<T>,
-    offset: usize,
-    len: usize,
-    buf_cache: Option<&mut SharedBufCache>,
-) -> Result<ScalarBuffer<T>> {
-    raw_scalar_cached(values.into_raw(), offset, len, buf_cache)
-}
-
-#[inline]
-fn scalar_from_buffer<T: ArrowNativeType>(
-    values: Buffer,
-    offset: usize,
-    len: usize,
-) -> Result<ScalarBuffer<T>> {
-    if offset
-        .checked_add(len)
-        .is_none_or(|end| end > values.len() / size_of::<T>())
-    {
-        return Err(invalid());
-    }
-    if !values.as_ptr().cast::<T>().is_aligned() {
-        if len == 0 {
-            // Zero-length fixed buffers need not have a pointer aligned for T.
-            return Ok(ScalarBuffer::from(Vec::new()));
-        }
-        return Err(invalid());
-    }
-    Ok(ScalarBuffer::new(values, offset, len))
-}
-
-#[inline]
-fn apply_window(
-    offset: usize,
-    len: usize,
-    nulls: Option<Validity>,
-    win: Option<(usize, usize)>,
-) -> Result<(usize, usize, Option<Validity>)> {
-    let Some((rel_off, rel_len)) = win else {
-        return Ok((offset, len, nulls));
-    };
-    if rel_off.checked_add(rel_len).is_none_or(|end| end > len) {
-        return Err(invalid());
-    }
-    let nulls = match nulls {
-        Some(v) => v.into_slice_lazy(rel_off, rel_len).map_err(|_| invalid())?,
-        None => None,
-    };
-    Ok((offset + rel_off, rel_len, nulls))
-}
-
-#[inline]
-fn validity(nulls: Validity, buf_cache: Option<&mut SharedBufCache>) -> NullBuffer {
-    let (bits, offset, len, count) = nulls.into_parts();
-    let bits = BooleanBuffer::new(raw_buffer_cached::<u8>(bits, buf_cache), offset, len);
-    if let Some(count) = count {
-        debug_assert_eq!(len - bits.count_set_bits(), count.get());
-        // SAFETY: `Validity` maintains an exact cached null count and clears it
-        // whenever sliced lazily without recounting.
-        unsafe { NullBuffer::new_unchecked(bits, count.get()) }
-    } else {
-        NullBuffer::new(bits)
-    }
-}
-
-fn offsets_buffer<O: OffsetSizeTrait + Offset + Scalar>(
-    offsets: Offsets<O>,
-    nulls: Option<Validity>,
-    win: Option<(usize, usize)>,
-    buf_cache: Option<&mut SharedBufCache>,
-) -> Result<(OffsetBuffer<O>, Option<NullBuffer>)> {
-    let (buf, offset, len) = offsets.into_parts();
-    let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-    let values = typed_scalar_cached(
-        buf,
-        offset,
-        len.checked_add(1).ok_or_else(invalid)?,
-        buf_cache,
-    )?;
-    debug_assert!(values[0] >= O::default() && values.windows(2).all(|w| w[0] <= w[1]));
-    // SAFETY: `Offsets<O>` seals a non-empty window of non-negative,
-    // monotonically non-decreasing offsets, preserved under any subwindow.
-    let offsets = unsafe { OffsetBuffer::new_unchecked(values) };
-    Ok((offsets, nulls.map(|n| validity(n, None))))
-}
 
 #[inline]
 fn primitive_unchecked_type<T: ArrowPrimitiveType>(
@@ -250,69 +67,7 @@ fn primitive_unchecked_type<T: ArrowPrimitiveType>(
     debug_assert_eq!(values.len(), len);
     debug_assert!(nulls.as_ref().is_none_or(|n| n.len() == len));
     let _ = len;
-    // SAFETY: `values` was windowed to `len` aligned elements and `nulls` (when
-    // present) came from the same validated column window of length `len`.
-    unsafe { PrimitiveArray::<T>::new_unchecked(values, nulls) }
-}
-
-fn byte_array<T: ByteArrayType>(
-    offsets: Offsets<T::Offset>,
-    values: RawBuf,
-    nulls: Option<Validity>,
-    win: Option<(usize, usize)>,
-    buf_cache: Option<&mut SharedBufCache>,
-) -> Result<ArrayRef>
-where
-    T::Offset: Offset + Scalar,
-{
-    let (offsets, nulls) = offsets_buffer(offsets, nulls, win, None)?;
-    let values = raw_buffer_cached::<u8>(values, buf_cache);
-    debug_assert!(
-        GenericByteArray::<T>::try_new(offsets.clone(), values.clone(), nulls.clone()).is_ok()
-    );
-    // SAFETY: callers only pair `Utf8Values` with UTF-8 Arrow byte array types
-    // and `BinaryValues` with binary Arrow byte array types. Both types
-    // guarantee monotonic in-bounds offsets and valid UTF-8 on every element span.
-    Ok(Arc::new(unsafe {
-        GenericByteArray::<T>::new_unchecked(offsets, values, nulls)
-    }))
-}
-
-fn view_array<T: ByteViewType>(
-    views: IrBuf<u128>,
-    buffers: Box<[RawBuf]>,
-    offset: usize,
-    len: usize,
-    nulls: Option<Validity>,
-    win: Option<(usize, usize)>,
-    buf_cache: Option<&mut SharedBufCache>,
-) -> Result<ArrayRef> {
-    let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-    let views = typed_scalar_cached(views, offset, len, None)?;
-    let buffers: Arc<[Buffer]> = match buf_cache {
-        Some(cache) => {
-            let mut out = Vec::with_capacity(buffers.len());
-            for b in buffers {
-                out.push(raw_buffer_cached::<u8>(b, Some(cache)));
-            }
-            Arc::from(out)
-        }
-        None => buffers
-            .into_iter()
-            .map(|b| raw_buffer_cached::<u8>(b, None))
-            .collect(),
-    };
-    let nulls = nulls.map(|n| validity(n, None));
-    debug_assert!(
-        GenericByteViewArray::<T>::try_new(views.clone(), Arc::clone(&buffers), nulls.clone())
-            .is_ok()
-    );
-    // SAFETY: callers only pair `Utf8Views` with `StringViewType` and
-    // `BinaryViews` with `BinaryViewType`. Both types guarantee view
-    // lengths, inline zero-padding, prefix bytes, buffer bounds, and UTF-8.
-    Ok(Arc::new(unsafe {
-        GenericByteViewArray::<T>::new_unchecked(views, buffers, nulls)
-    }))
+    PrimitiveArray::<T>::new(values, nulls)
 }
 
 fn build_list<O: OffsetSizeTrait + Offset + Scalar>(
@@ -323,70 +78,8 @@ fn build_list<O: OffsetSizeTrait + Offset + Scalar>(
     win: Option<(usize, usize)>,
 ) -> Result<ArrayRef> {
     let (offsets, nulls) = offsets_buffer(offsets, nulls, win, None)?;
-    let array = if (field.is_nullable() || values.logical_null_count() == 0)
-        && values.data_type() == field.data_type()
-    {
-        debug_assert!(
-            GenericListArray::<O>::try_new(
-                Arc::clone(field),
-                offsets.clone(),
-                Arc::clone(&values),
-                nulls.clone(),
-            )
-            .is_ok()
-        );
-        // SAFETY: `IrData::List`/`LargeList` guarantees monotonic offsets
-        // bounded by `values.len()`, matching validity length, and the guard
-        // above confirms element type equality and required-field nullability.
-        unsafe { GenericListArray::<O>::new_unchecked(Arc::clone(field), offsets, values, nulls) }
-    } else {
-        GenericListArray::<O>::try_new(Arc::clone(field), offsets, values, nulls)
-            .map_err(arrow_error)?
-    };
-    Ok(Arc::new(array))
-}
-
-fn build_list_view<O: OffsetSizeTrait + Offset + Scalar>(
-    field: &FieldRef,
-    ranges: ListViewRanges<O>,
-    values: ArrayRef,
-    nulls: Option<Validity>,
-    win: Option<(usize, usize)>,
-) -> Result<ArrayRef> {
-    let (raw_off, raw_size, offset, len, _child_len) = ranges.into_parts();
-    let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-    let offsets = typed_scalar_cached(raw_off, offset, len, None)?;
-    let sizes = typed_scalar_cached(raw_size, offset, len, None)?;
-    let nulls = nulls.map(|n| validity(n, None));
-    let array = if (field.is_nullable() || values.logical_null_count() == 0)
-        && values.data_type() == field.data_type()
-    {
-        debug_assert!(
-            GenericListViewArray::<O>::try_new(
-                Arc::clone(field),
-                offsets.clone(),
-                sizes.clone(),
-                Arc::clone(&values),
-                nulls.clone(),
-            )
-            .is_ok()
-        );
-        // SAFETY: `ListViewRanges<O>` guarantees non-negative offset/size pairs
-        // staying within `values.len()`, matching validity length, and the guard
-        // above confirms element type equality and required-field nullability.
-        unsafe {
-            GenericListViewArray::<O>::new_unchecked(
-                Arc::clone(field),
-                offsets,
-                sizes,
-                values,
-                nulls,
-            )
-        }
-    } else {
-        GenericListViewArray::<O>::try_new(Arc::clone(field), offsets, sizes, values, nulls)
-            .map_err(arrow_error)?
-    };
+    let array = GenericListArray::<O>::try_new(Arc::clone(field), offsets, values, nulls)
+        .map_err(arrow_error)?;
     Ok(Arc::new(array))
 }
 
@@ -397,27 +90,8 @@ fn build_fixed_size_list(
     nulls: Option<NullBuffer>,
     len: usize,
 ) -> Result<ArrayRef> {
-    let array = if (field.is_nullable() || child.logical_null_count() == 0)
-        && child.data_type() == field.data_type()
-    {
-        debug_assert!(
-            FixedSizeListArray::try_new_with_length(
-                Arc::clone(field),
-                size,
-                Arc::clone(&child),
-                nulls.clone(),
-                len,
-            )
-            .is_ok()
-        );
-        // SAFETY: `child` was windowed to `len * size` validated elements,
-        // `nulls` (when present) has length `len`, and the guard above confirms
-        // element type equality and required-field nullability.
-        unsafe { FixedSizeListArray::new_unchecked(Arc::clone(field), size, child, nulls, len) }
-    } else {
-        FixedSizeListArray::try_new_with_length(Arc::clone(field), size, child, nulls, len)
-            .map_err(arrow_error)?
-    };
+    let array = FixedSizeListArray::try_new_with_length(Arc::clone(field), size, child, nulls, len)
+        .map_err(arrow_error)?;
     Ok(Arc::new(array))
 }
 
@@ -427,24 +101,7 @@ fn build_struct(
     nulls: Option<NullBuffer>,
     len: usize,
 ) -> Result<StructArray> {
-    if fields.len() == children.len()
-        && fields.iter().zip(&children).all(|(field, child)| {
-            child.len() == len
-                && child.data_type() == field.data_type()
-                && (field.is_nullable() || child.logical_null_count() == 0)
-        })
-    {
-        debug_assert!(
-            StructArray::try_new_with_length(fields.clone(), children.clone(), nulls.clone(), len)
-                .is_ok()
-        );
-        // SAFETY: every child has length `len`, matches its declared field type,
-        // `nulls` (when present) has length `len`, and required fields have no
-        // logical nulls.
-        Ok(unsafe { StructArray::new_unchecked_with_length(fields.clone(), children, nulls, len) })
-    } else {
-        StructArray::try_new_with_length(fields.clone(), children, nulls, len).map_err(arrow_error)
-    }
+    StructArray::try_new_with_length(fields.clone(), children, nulls, len).map_err(arrow_error)
 }
 
 fn build_map(
@@ -454,74 +111,9 @@ fn build_map(
     entries: StructArray,
     nulls: Option<NullBuffer>,
 ) -> Result<ArrayRef> {
-    let array = if !field.is_nullable()
-        && entries.null_count() == 0
-        && entries.data_type() == field.data_type()
-        && entries.fields().len() == 2
-        && !entries.fields()[0].is_nullable()
-    {
-        debug_assert!(
-            MapArray::try_new(
-                Arc::clone(field),
-                offsets.clone(),
-                entries.clone(),
-                nulls.clone(),
-                sorted,
-            )
-            .is_ok()
-        );
-        // SAFETY: offsets come from a validated 32-bit `List` column bounded by
-        // `entries.len()`, and the guard above confirms non-null entries, a
-        // 2-field entry struct matching `field`, and a non-nullable key field.
-        unsafe { MapArray::new_unchecked(Arc::clone(field), offsets, entries, nulls, sorted) }
-    } else {
-        MapArray::try_new(Arc::clone(field), offsets, entries, nulls, sorted)
-            .map_err(arrow_error)?
-    };
+    let array = MapArray::try_new(Arc::clone(field), offsets, entries, nulls, sorted)
+        .map_err(arrow_error)?;
     Ok(Arc::new(array))
-}
-
-fn dictionary(
-    leaf: Dictionary,
-    key_nulls: Option<Validity>,
-    key_type: &A,
-    val_type: &A,
-    val_plan: &ColumnPlan,
-    win: Option<(usize, usize)>,
-    cache: &mut DictionaryCache,
-) -> Result<ArrayRef> {
-    let (keys, dict_values, offset, len) = leaf.into_parts();
-    let (offset, len, key_nulls) = apply_window(offset, len, key_nulls, win)?;
-    let values = cache.values(&dict_values, val_type, val_plan)?;
-    let nulls = key_nulls.map(|n| validity(n, None));
-    macro_rules! dict {
-        ($k:ty, $v:expr) => {{
-            let keys = primitive_unchecked_type::<$k>(
-                typed_scalar_cached($v, offset, len, None)?,
-                len,
-                nulls,
-            );
-            debug_assert!(
-                DictionaryArray::<$k>::try_new(keys.clone(), Arc::clone(&values)).is_ok()
-            );
-            // SAFETY: `Dictionary` seals that every non-null key within
-            // `offset..offset + len` indexes `0..dict_values.len() == values.len()`.
-            Ok(Arc::new(unsafe {
-                DictionaryArray::<$k>::new_unchecked(keys, values)
-            }))
-        }};
-    }
-    match (key_type, keys) {
-        (A::Int8, DictKeys::I8(v)) => dict!(Int8Type, v),
-        (A::Int16, DictKeys::I16(v)) => dict!(Int16Type, v),
-        (A::Int32, DictKeys::I32(v)) => dict!(Int32Type, v),
-        (A::Int64, DictKeys::I64(v)) => dict!(Int64Type, v),
-        (A::UInt8, DictKeys::U8(v)) => dict!(UInt8Type, v),
-        (A::UInt16, DictKeys::U16(v)) => dict!(UInt16Type, v),
-        (A::UInt32, DictKeys::U32(v)) => dict!(UInt32Type, v),
-        (A::UInt64, DictKeys::U64(v)) => dict!(UInt64Type, v),
-        _ => Err(invalid()),
-    }
 }
 
 fn decimal256_buffer(raw: RawBuf, buf_cache: Option<&mut SharedBufCache>) -> Buffer {
@@ -575,12 +167,10 @@ fn build_fixed_size_binary(
 ) -> ArrayRef {
     let values =
         raw_buffer_cached::<u8>(data, buf_cache).slice_with_length(offset * width, len * width);
-    debug_assert!(
-        FixedSizeBinaryArray::try_new_with_len(w, values.clone(), nulls.clone(), len).is_ok()
-    );
-    // SAFETY: `IrData::Fixed` validates buffer length for `width` bytes per
-    // row; the slice holds exactly `len * width` bytes and matches `nulls`.
-    Arc::new(unsafe { FixedSizeBinaryArray::new_unchecked(w, values, nulls, len) })
+    Arc::new(
+        FixedSizeBinaryArray::try_new_with_len(w, values, nulls, len)
+            .expect("validated fixed-size binary window"),
+    )
 }
 
 /// Pre-computed leaf conversion plan inside [`ColumnPlan`].
@@ -839,7 +429,9 @@ fn convert_planned(
             let (A::Dictionary(kt, vt), IrData::Dict(leaf)) = (data_type, data) else {
                 return Err(invalid());
             };
-            dictionary(leaf, key_nulls, kt, vt, value, win, dict_cache)
+            dictionary(leaf, key_nulls, kt, win, |dict_values| {
+                dict_cache.values(dict_values, vt, value)
+            })
         }
         ColumnPlan::DepthExceeded => Err(next_depth(0).unwrap_err()),
         ColumnPlan::Invalid => Err(invalid()),
@@ -1140,11 +732,7 @@ fn convert_leaf_planned(
                 len,
             );
             let nulls = nulls.map(|n| validity(n, None));
-            debug_assert!(nulls.as_ref().is_none_or(|n| n.len() == len));
-            // SAFETY: `values` and `nulls` span the same validated window length.
-            Ok(Arc::new(unsafe {
-                BooleanArray::new_unchecked(values, nulls)
-            }))
+            Ok(Arc::new(BooleanArray::new(values, nulls)))
         }
         (
             plan,
@@ -1176,28 +764,20 @@ fn convert_leaf_planned(
             )
         }
         (LeafPlan::Binary, IrData::Binary(leaf)) => {
-            let (offsets, values) = leaf.into_parts();
-            byte_array::<BinaryType>(offsets, values, nulls, win, buf_cache)
+            binary_array::<BinaryType>(leaf, nulls, win, buf_cache)
         }
-        (LeafPlan::Utf8, IrData::Utf8(leaf)) => {
-            let (offsets, values) = leaf.into_parts();
-            byte_array::<Utf8Type>(offsets, values, nulls, win, buf_cache)
-        }
+        (LeafPlan::Utf8, IrData::Utf8(leaf)) => utf8_array::<Utf8Type>(leaf, nulls, win, buf_cache),
         (LeafPlan::LargeBinary, IrData::LargeBinary(leaf)) => {
-            let (offsets, values) = leaf.into_parts();
-            byte_array::<LargeBinaryType>(offsets, values, nulls, win, buf_cache)
+            binary_array::<LargeBinaryType>(leaf, nulls, win, buf_cache)
         }
         (LeafPlan::LargeUtf8, IrData::LargeUtf8(leaf)) => {
-            let (offsets, values) = leaf.into_parts();
-            byte_array::<LargeUtf8Type>(offsets, values, nulls, win, buf_cache)
+            utf8_array::<LargeUtf8Type>(leaf, nulls, win, buf_cache)
         }
         (LeafPlan::BinaryView, IrData::BinaryView(leaf)) => {
-            let (views, buffers, offset, len) = leaf.into_parts();
-            view_array::<BinaryViewType>(views, buffers, offset, len, nulls, win, buf_cache)
+            binary_view_array(leaf, nulls, win, buf_cache)
         }
         (LeafPlan::Utf8View, IrData::Utf8View(leaf)) => {
-            let (views, buffers, offset, len) = leaf.into_parts();
-            view_array::<StringViewType>(views, buffers, offset, len, nulls, win, buf_cache)
+            utf8_view_array(leaf, nulls, win, buf_cache)
         }
         _ => Err(invalid()),
     }
@@ -1240,32 +820,12 @@ fn finish_record_batch(
     columns: Vec<ArrayRef>,
     row_count: usize,
 ) -> Result<RecordBatch> {
-    if columns.len() == schema.fields().len()
-        && schema.fields().iter().zip(&columns).all(|(field, col)| {
-            col.len() == row_count
-                && col.data_type() == field.data_type()
-                && (field.is_nullable() || col.logical_null_count() == 0)
-        })
-    {
-        debug_assert!(
-            RecordBatch::try_new_with_options(
-                Arc::clone(&schema),
-                columns.clone(),
-                &RecordBatchOptions::new().with_row_count(Some(row_count)),
-            )
-            .is_ok()
-        );
-        // SAFETY: column count, lengths, types, and required-field nullability
-        // were all verified above against `schema`.
-        Ok(unsafe { RecordBatch::new_unchecked(schema, columns, row_count) })
-    } else {
-        RecordBatch::try_new_with_options(
-            schema,
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(row_count)),
-        )
-        .map_err(arrow_error)
-    }
+    RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(row_count)),
+    )
+    .map_err(arrow_error)
 }
 
 fn batch_with_plans(

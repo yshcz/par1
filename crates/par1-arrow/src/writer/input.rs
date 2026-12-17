@@ -219,7 +219,7 @@ impl<'a> ColumnInput for ArrayInput<'a> {
         if buf.is_empty() {
             return RawBuf::empty();
         }
-        RawBuf::from_typed_owner(crate::ArrowBufferOwner(buf.clone()))
+        RawBuf::from_typed_owner(crate::ArrowBufferOwner::new(buf.clone()))
     }
 }
 
