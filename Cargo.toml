@@ -25,7 +25,7 @@ repository = "https://github.com/yshcz/par1"
 categories = ["encoding", "data-structures"]
 keywords = ["parquet", "arrow"]
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.88"
 
 [workspace.dependencies]
 arrow = { version = "60.2.0", default-features = false }

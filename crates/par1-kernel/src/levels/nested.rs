@@ -1539,9 +1539,9 @@ fn write_offset_slots<O: Offset>(
     } else {
         let mut m = start;
         for slot in slots.iter_mut() {
-            // `isolate_lowest_one` keeps only the lowest set bit (`blsi`);
+            // `m & m.wrapping_neg()` isolates the lowest set bit (`blsi`);
             // subtracting 1 masks every strictly lower bit.
-            let before_mask = m.isolate_lowest_one().wrapping_sub(1);
+            let before_mask = (m & m.wrapping_neg()).wrapping_sub(1);
             let before = (elem & before_mask).count_ones() as usize;
             // At most `base + rep.len()`, checked by the caller to fit `O`.
             slot.write(O::usize_as(elems + before));

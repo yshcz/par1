@@ -1226,7 +1226,7 @@ fn small_lut_gather_and_fused_bounds_differential() {
         let min_bw = if dict_len <= 1 {
             0u8
         } else {
-            (dict_len - 1).bit_width() as u8
+            (usize::BITS - (dict_len - 1).leading_zeros()) as u8
         };
         // Test both exact bit width (guaranteed in-bounds when dict_len == 2^bw)
         // and +1 bit width (requires runtime bounds check). Under Miri, skip

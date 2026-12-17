@@ -832,7 +832,7 @@ fn for_each_selected_word(
         } else {
             let mut packed = low_bits(n);
             while rejected != 0 {
-                let bit = rejected.isolate_lowest_one();
+                let bit = rejected & rejected.wrapping_neg();
                 let rank = (keep & (bit - 1)).count_ones();
                 packed &= !(1 << rank);
                 rejected &= rejected - 1;
