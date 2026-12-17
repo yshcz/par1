@@ -276,7 +276,11 @@ fn avx2_bytes_match_portable() {
         let mut d2 = HybridDecoder::new(&stream, bit_width).unwrap();
         let parts = offsets_dict.parts();
         let a = bytes::gather_dict_bytes(&mut d1, parts, n, limit, &mut o1, &mut v1);
-        // SAFETY: the CPU has AVX2, checked above
+        #[expect(
+            unsafe_code,
+            reason = "test invokes AVX2 gather directly after detection"
+        )]
+        // SAFETY: [cpu-feature] AVX2 was checked above.
         let b =
             unsafe { bytes::gather_dict_bytes_avx2(&mut d2, parts, n, limit, &mut o2, &mut v2) };
         assert_eq!(a.ok(), b.ok());
@@ -1576,12 +1580,10 @@ fn select_dict_dense_mask_and_views_mask_match_reference() {
     let mask_words = [0x0F0F_0011_AAAA_5555u64, 0xFFFF_0000_1234_5678, 0x00FF];
     let offset = 3usize;
     let expected = reference_select(&keys, &dict, &mask_words, offset, keys.len());
-    let uncounted = WordMask::try_new(&mask_words, offset, keys.len()).unwrap();
-    // SAFETY: `expected.len()` equals the set-bit count of `uncounted`.
-    let counted = unsafe { uncounted.with_valid_unchecked(expected.len()) };
-    assert_eq!(counted.known_valid_count(), Some(expected.len()));
+    let mask = WordMask::try_new(&mask_words, offset, keys.len()).unwrap();
+    assert_eq!(mask.valid_count(), expected.len());
 
-    for mask in [uncounted, counted] {
+    {
         let mut dec = HybridDecoder::new(&stream, 2).unwrap();
         let mut out = vec![-1i32];
         let written = select_dict_dense_mask(&mut dec, &dict, mask, &mut out).unwrap();
@@ -1610,7 +1612,7 @@ fn select_dict_dense_mask_and_views_mask_match_reference() {
 
     // Selected out-of-range key leaves `out` unchanged.
     let mut dec = HybridDecoder::new(&stream, 2).unwrap();
-    assert!(select_dict_dense_mask(&mut dec, &dict[..3], counted, &mut out).is_err());
+    assert!(select_dict_dense_mask(&mut dec, &dict[..3], mask, &mut out).is_err());
     assert_eq!(out, [9]);
 
     let raw_views = [
@@ -1632,7 +1634,7 @@ fn select_dict_dense_mask_and_views_mask_match_reference() {
                 }
             })
             .collect();
-    for mask in [uncounted, counted] {
+    {
         let mut dec = HybridDecoder::new(&stream, 2).unwrap();
         let mut views = vec![5u128];
         let written =
@@ -1641,4 +1643,40 @@ fn select_dict_dense_mask_and_views_mask_match_reference() {
         assert_eq!(views[0], 5);
         assert_eq!(&views[1..], expected_views);
     }
+}
+
+#[test]
+fn view_dictionary_try_new_utf8_validates_entries() {
+    use crate::plain::decode_bytes::view_of;
+
+    let long_valid = b"valid-utf8-long-dictionary-entry";
+    let long_bad = b"invalid-utf8-\xff-long-dictionary-entry";
+    let buf_ok = IrBuf::from_vec(long_valid.to_vec());
+    let buf_bad = IrBuf::from_vec(long_bad.to_vec());
+
+    let ok = ViewDictionary::try_new_utf8(
+        vec![view_of(b"abc", 0, 0), view_of(long_valid, 0, 0)],
+        vec![buf_ok.clone()],
+    )
+    .unwrap();
+    assert!(ok.is_utf8());
+    assert_eq!(ok.len(), 2);
+
+    // Invalid inline UTF-8 is rejected.
+    assert!(ViewDictionary::try_new_utf8(vec![view_of(b"a\xffc", 0, 0)], vec![]).is_err());
+
+    // Invalid out-of-line UTF-8 is rejected.
+    assert!(ViewDictionary::try_new_utf8(vec![view_of(long_bad, 0, 0)], vec![buf_bad]).is_err());
+
+    // Non-zero inline trailing padding is rejected.
+    let bad_pad = view_of(b"abc", 0, 0) | (1u128 << 120);
+    assert!(ViewDictionary::try_new_utf8(vec![bad_pad], vec![]).is_err());
+
+    // Out-of-bounds buffer index and prefix mismatch are rejected.
+    assert!(
+        ViewDictionary::try_new_utf8(vec![view_of(long_valid, 1, 0)], vec![buf_ok.clone()])
+            .is_err()
+    );
+    let bad_prefix = view_of(long_valid, 0, 0) ^ (1u128 << 32);
+    assert!(ViewDictionary::try_new_utf8(vec![bad_prefix], vec![buf_ok]).is_err());
 }

@@ -24,11 +24,13 @@
 //! The outputs grow by the length of the validity, which the caller bounds by
 //! its batch size.
 
+use std::mem::MaybeUninit;
+
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::BitChunks;
 use par1_ir::{BitSlice, Offset, Pod};
 
-use crate::buffers::{is_erased_aligned, is_erased_width, reserve};
+use crate::buffers::{is_erased_width, reserve};
 use crate::compact::SPARSE_WORD;
 
 /// Ensures `mask` carries a verified valid-row count before unchecked dense
@@ -62,191 +64,278 @@ fn chunks<'a>(validity: &BitSlice<'a>) -> BitChunks<'a> {
 
 /// Writes `validity.len()` values to `dst`: `read(k)` for the `k`-th valid
 /// slot, and `T::default()` for a null slot.
-///
-/// # Safety
-///
-/// `dst` is writable for `validity.len()` values, and `read(k)` may be called
-/// for any `k < validity.valid_count()`. A cached count must match the
-/// bitmap.
 #[inline(always)]
-pub(crate) unsafe fn scatter<T: Copy + Default>(
+pub(crate) fn scatter<T: Copy + Default>(
     validity: &BitSlice<'_>,
-    dst: *mut T,
+    dst: &mut [MaybeUninit<T>],
     read: impl Fn(usize) -> T,
 ) {
-    // SAFETY: forwarded from caller.
-    unsafe { scatter_with_default(validity, dst, T::default(), read) };
+    scatter_with_default(validity, dst, T::default(), read);
 }
 
 /// Like [`scatter`], writing `default` into null slots without requiring
 /// `T: Default`.
-///
-/// # Safety
-///
-/// `dst` is writable for `validity.len()` values, and `read(k)` may be called
-/// for any `k < validity.valid_count()`. A cached count must match the
-/// bitmap.
 #[inline(always)]
-pub(crate) unsafe fn scatter_with_default<T: Copy>(
+pub(crate) fn scatter_with_default<T: Copy>(
     validity: &BitSlice<'_>,
-    dst: *mut T,
+    dst: &mut [MaybeUninit<T>],
     default: T,
     read: impl Fn(usize) -> T,
 ) {
+    let validity = &exact_mask(validity);
+    assert_eq!(dst.len(), validity.len());
     let chunks = chunks(validity);
     let valid = validity.valid_count();
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<64>();
     let mut k = 0;
-    for (w, word) in chunks.iter().enumerate() {
-        // SAFETY: the word's 64 slots are within the `len` of `dst`, and `k`
-        // plus its set bits is at most `valid`
-        k = unsafe { scatter_word_default(word, 64, dst.add(64 * w), k, valid, default, &read) };
+    for (word, out) in chunks.iter().zip(dst_chunks) {
+        k = scatter_word_default(word, out, k, valid, default, &read);
     }
-    let rem = chunks.remainder_len();
-    if rem > 0 {
+    if !dst_rem.is_empty() {
         let mut word = chunks.remainder_bits();
-        let base = 64 * chunks.chunk_len();
-        for j in 0..rem {
+        for d in dst_rem {
             let bit = (word & 1) != 0;
             word >>= 1;
-            // SAFETY: `base + j < validity.len()` and `k < valid` when `bit` is set.
-            unsafe {
-                dst.add(base + j).write_unaligned(if bit {
-                    let v = read(k);
-                    k += 1;
-                    v
-                } else {
-                    default
-                });
-            }
+            d.write(if bit {
+                let v = read(k);
+                k += 1;
+                v
+            } else {
+                default
+            });
         }
     }
     debug_assert_eq!(k, valid);
 }
 
-/// Writes the `width` slots of `word` to `dst`, reading valid ones from `k`
+/// Writes the `dst.len()` slots of `word` to `dst`, reading valid ones from `k`
 /// on, and returns `k` plus the set bits of `word`.
-///
-/// # Safety
-///
-/// `dst` is writable for `width <= 64` values, `word` has no bits at or above
-/// `width`, and `k` plus its set bits is at most `valid`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn scatter_word<T: Copy + Default>(
+fn scatter_word<T: Copy + Default>(
     word: u64,
-    width: usize,
-    dst: *mut T,
+    dst: &mut [MaybeUninit<T>],
     k: usize,
     valid: usize,
     read: &impl Fn(usize) -> T,
 ) -> usize {
-    // SAFETY: forwarded from caller.
-    unsafe { scatter_word_default(word, width, dst, k, valid, T::default(), read) }
+    scatter_word_default(word, dst, k, valid, T::default(), read)
 }
 
-/// Writes the `width` slots of `word` to `dst`, using `default` for null slots.
-///
-/// # Safety
-///
-/// `dst` is writable for `width <= 64` values, `word` has no bits at or above
-/// `width`, and `k` plus its set bits is at most `valid`.
+/// Writes the `dst.len()` slots of `word` to `dst`, using `default` for null slots.
 #[inline(always)]
-unsafe fn scatter_word_default<T: Copy>(
+fn scatter_word_default<T: Copy>(
     word: u64,
-    width: usize,
-    dst: *mut T,
+    dst: &mut [MaybeUninit<T>],
     k: usize,
     valid: usize,
     default: T,
     read: &impl Fn(usize) -> T,
 ) -> usize {
+    let width = dst.len();
     let ones = word.count_ones() as usize;
-    // SAFETY, for all the writes: `j < width`, and the reads are of valid
-    // values below `k + ones <= valid`
-    unsafe {
-        if ones == width {
-            for j in 0..width {
-                dst.add(j).write_unaligned(read(k + j));
-            }
-        } else if ones == 0 {
-            for j in 0..width {
-                dst.add(j).write_unaligned(default);
-            }
-        } else if ones <= SPARSE_WORD as usize {
-            for j in 0..width {
-                dst.add(j).write_unaligned(default);
-            }
-            let (mut m, mut i) = (word, k);
-            while m != 0 {
-                dst.add(m.trailing_zeros() as usize)
-                    .write_unaligned(read(i));
-                i += 1;
-                m &= m - 1;
-            }
-        } else if k + ones < valid {
-            // A valid value follows the word, so a null slot reads one (at
-            // most `k + ones`) and drops it; 8 slots at a time, unrolled
-            let mut i = k;
-            for c in 0..width / 8 {
-                let byte = word >> (8 * c);
-                for j in 0..8 {
-                    let bit = (byte >> j) & 1 != 0;
-                    let v = read(i);
-                    dst.add(8 * c + j)
-                        .write_unaligned(if bit { v } else { default });
-                    i += bit as usize;
-                }
-            }
-            for j in width / 8 * 8..width {
-                let bit = (word >> j) & 1 != 0;
+    if ones == width {
+        for (j, d) in dst.iter_mut().enumerate() {
+            d.write(read(k + j));
+        }
+    } else if ones == 0 {
+        dst.fill(MaybeUninit::new(default));
+    } else if ones <= SPARSE_WORD as usize {
+        dst.fill(MaybeUninit::new(default));
+        let (mut m, mut i) = (word, k);
+        while m != 0 {
+            dst[m.trailing_zeros() as usize].write(read(i));
+            i += 1;
+            m &= m - 1;
+        }
+    } else if k + ones < valid {
+        // A valid value follows the word, so a null slot reads one (at
+        // most `k + ones`) and drops it; 8 slots at a time, unrolled
+        let mut i = k;
+        let (octets, rem) = dst.as_chunks_mut::<8>();
+        for (c, octet) in octets.iter_mut().enumerate() {
+            let byte = word >> (8 * c);
+            for (j, d) in octet.iter_mut().enumerate() {
+                let bit = (byte >> j) & 1 != 0;
                 let v = read(i);
-                dst.add(j).write_unaligned(if bit { v } else { default });
-                i += bit as usize;
+                d.write(if bit { v } else { default });
+                i += usize::from(bit);
             }
-        } else {
-            // `valid >= 1`, as the word has a set bit; a null slot reads a
-            // valid value and drops it
-            let (last, mut i) = (valid - 1, k);
-            for j in 0..width {
-                let bit = (word >> j) & 1 != 0;
-                let v = read(i.min(last));
-                dst.add(j).write_unaligned(if bit { v } else { default });
-                i += bit as usize;
-            }
+        }
+        let base = octets.len() * 8;
+        for (j, d) in rem.iter_mut().enumerate() {
+            let bit = (word >> (base + j)) & 1 != 0;
+            let v = read(i);
+            d.write(if bit { v } else { default });
+            i += usize::from(bit);
+        }
+    } else {
+        // `valid >= 1`, as the word has a set bit; a null slot reads a
+        // valid value and drops it
+        let (last, mut i) = (valid - 1, k);
+        for (j, d) in dst.iter_mut().enumerate() {
+            let bit = (word >> j) & 1 != 0;
+            let v = read(i.min(last));
+            d.write(if bit { v } else { default });
+            i += usize::from(bit);
         }
     }
     k + ones
 }
 
-/// [`scatter`] of the dense values at `src`, read unaligned: on x86_64 with
-/// AVX2, values of 4 and 8 bytes whose default is zero spread a vector at a
-/// time ([`avx2`]).
-///
-/// # Safety
-///
-/// `dst` is writable for `validity.len()` values, and `src` is readable,
-/// unaligned, for `validity.valid_count()`. A cached count must match
-/// the bitmap.
+/// Reserves `validity.len()` slots in `out` and appends values scattered via
+/// `read`, placing `T::default()` at null positions.
 #[inline]
-pub(crate) unsafe fn scatter_dense<T: Pod + Default>(
+pub(crate) fn extend_scattered<T: Copy + Default>(
     validity: &BitSlice<'_>,
-    dst: *mut T,
-    src: *const T,
+    out: &mut Vec<T>,
+    read: impl Fn(usize) -> T,
+) -> Result<()> {
+    let validity = &exact_mask(validity);
+    let len = validity.len();
+    reserve(out, len)?;
+    let base = out.len();
+    scatter(validity, &mut out.spare_capacity_mut()[..len], read);
+    // SAFETY: [local] `scatter` initialized all `len` slots starting at `base`.
+    #[expect(unsafe_code)]
+    unsafe {
+        out.set_len(base + len);
+    }
+    Ok(())
+}
+
+/// Reserves `validity.len()` slots in `out` and appends dense little-endian
+/// packed elements of width 2, 4, or 8 bytes from `src`, writing `T::default()`
+/// at null positions.
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn extend_scattered_pod<T: Pod + Default>(
+    validity: &BitSlice<'_>,
+    src: &[u8],
+    out: &mut Vec<T>,
+) -> Result<()> {
+    #[inline(never)]
+    fn go_u16(validity: &BitSlice<'_>, dst: &mut [MaybeUninit<u16>], src: &[u8]) {
+        scatter_dense(validity, dst, src);
+    }
+    #[inline(never)]
+    fn go_u32(validity: &BitSlice<'_>, dst: &mut [MaybeUninit<u32>], src: &[u8]) {
+        scatter_dense(validity, dst, src);
+    }
+    #[inline(never)]
+    fn go_u64(validity: &BitSlice<'_>, dst: &mut [MaybeUninit<u64>], src: &[u8]) {
+        scatter_dense(validity, dst, src);
+    }
+
+    assert_eq!(align_of::<T>(), size_of::<T>());
+    let default = T::default();
+    assert!(
+        T::as_pod_bytes(std::slice::from_ref(&default))
+            .iter()
+            .all(|&b| b == 0)
+    );
+    let validity = &exact_mask(validity);
+    let len = validity.len();
+    reserve(out, len)?;
+    let base = out.len();
+    let dst = out.spare_capacity_mut().as_mut_ptr();
+    // SAFETY: [local] `T: Pod` has `align == size` matching the chosen unsigned
+    // integer slice over `len` reserved spare slots.
+    #[expect(unsafe_code)]
+    unsafe {
+        match size_of::<T>() {
+            2 => go_u16(
+                validity,
+                std::slice::from_raw_parts_mut(dst.cast(), len),
+                src,
+            ),
+            4 => go_u32(
+                validity,
+                std::slice::from_raw_parts_mut(dst.cast(), len),
+                src,
+            ),
+            8 => go_u64(
+                validity,
+                std::slice::from_raw_parts_mut(dst.cast(), len),
+                src,
+            ),
+            w => unreachable!("unsupported scattered width {w}"),
+        }
+        out.set_len(base + len);
+    }
+    Ok(())
+}
+
+/// [`scatter`] of the dense values packed in `src` (unaligned bytes): on x86_64
+/// with AVX2, values of 4 and 8 bytes whose default is zero spread a vector at
+/// a time ([`avx2`]).
+#[inline]
+pub(crate) fn scatter_dense<T: Pod + Default>(
+    validity: &BitSlice<'_>,
+    dst: &mut [MaybeUninit<T>],
+    src: &[u8],
 ) {
+    let validity = &exact_mask(validity);
+    let len = validity.len();
+    let valid = validity.valid_count();
+    let width = size_of::<T>();
+    assert_eq!(dst.len(), len);
+    let src = &src[..valid.checked_mul(width).expect("dense byte count overflow")];
     #[cfg(target_arch = "x86_64")]
     if avx2::applies::<T>() {
-        // SAFETY: the caller's; `applies` checked the features, the width,
-        // and that the default is zero
+        // SAFETY: [local] `dst` holds `len * width` contiguous writable bytes with alignment 1;
+        // [cpu-feature] `avx2::applies` checked AVX2, POPCNT, width 4 or 8, and zero default.
+        #[expect(unsafe_code)]
         unsafe {
-            match size_of::<T>() {
-                4 => avx2::scatter4(validity, dst.cast(), src.cast()),
-                _ => avx2::scatter8(validity, dst.cast(), src.cast()),
+            match width {
+                4 => {
+                    let out = std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), len);
+                    avx2::scatter4(validity, out, src.as_chunks::<4>().0);
+                }
+                _ => {
+                    let out = std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), len);
+                    avx2::scatter8(validity, out, src.as_chunks::<8>().0);
+                }
             }
         }
         return;
     }
-    // SAFETY: the caller's
-    unsafe { scatter(validity, dst, |k| src.add(k).read_unaligned()) };
+    let default = T::default();
+    let def_bytes = T::as_pod_bytes(std::slice::from_ref(&default));
+    fn scatter_dense_unit<const W: usize, T>(
+        validity: &BitSlice<'_>,
+        dst: &mut [MaybeUninit<T>],
+        src: &[u8],
+        def_bytes: &[u8],
+    ) {
+        const { assert!(W > 0) };
+        debug_assert_eq!(size_of::<T>(), W);
+        let def: [u8; W] = def_bytes.try_into().unwrap();
+        let src_u = src.as_chunks::<W>().0;
+        // SAFETY: [local] `dst` holds `dst.len() * W` contiguous writable bytes (`align_of::<[u8; W]>() == 1`).
+        #[expect(unsafe_code)]
+        let out = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst.as_mut_ptr().cast::<MaybeUninit<[u8; W]>>(),
+                dst.len(),
+            )
+        };
+        scatter_with_default(validity, out, def, |k| src_u[k]);
+    }
+    match width {
+        1 => scatter_dense_unit::<1, T>(validity, dst, src, def_bytes),
+        2 => scatter_dense_unit::<2, T>(validity, dst, src, def_bytes),
+        4 => scatter_dense_unit::<4, T>(validity, dst, src, def_bytes),
+        8 => scatter_dense_unit::<8, T>(validity, dst, src, def_bytes),
+        _ => scatter_with_default(validity, dst, default, |k| {
+            let chunk = &src[k * width..(k + 1) * width];
+            // SAFETY: [local] `chunk` has `size_of::<T>()` initialized bytes and `T: Pod`.
+            #[expect(unsafe_code)]
+            unsafe {
+                chunk.as_ptr().cast::<T>().read_unaligned()
+            }
+        }),
+    }
 }
 
 /// Whether [`scatter_dense`] spreads values of `T` a vector at a time.
@@ -267,8 +356,11 @@ mod avx2 {
         _mm256_loadu_si256, _mm256_permutevar8x32_epi32, _mm256_storeu_si256,
     };
 
+    use std::mem::MaybeUninit;
+
     use super::{
-        BitSlice, Pod, chunks, scatter_word, spread_word_back_scalar, spread_word_back_unit,
+        BitSlice, Pod, chunks, exact_mask, scatter_word, spread_word_back_scalar,
+        spread_word_back_unit,
     };
 
     /// For each 8-bit group, byte `j` is the number of set bits below bit `j`:
@@ -341,218 +433,233 @@ mod avx2 {
     /// or 8 bytes, and its default is all zero bytes.
     #[inline]
     pub(super) fn applies<T: Pod + Default>() -> bool {
-        let zero = match size_of::<T>() {
-            // SAFETY: `T: Pod` is padding-free with every byte initialized and
-            // matches the byte width of `u32` (or `u64`).
-            4 => unsafe { std::mem::transmute_copy::<T, u32>(&T::default()) == 0 },
-            8 => unsafe { std::mem::transmute_copy::<T, u64>(&T::default()) == 0 },
-            _ => false,
-        };
+        let default = T::default();
+        let zero = matches!(size_of::<T>(), 4 | 8)
+            && T::as_pod_bytes(std::slice::from_ref(&default))
+                .iter()
+                .all(|&b| b == 0);
         zero && crate::dispatch::has_avx2()
     }
 
-    /// [`super::scatter_dense`] of 4-byte values.
-    ///
-    /// # Safety
-    ///
-    /// That of `scatter_dense`, and AVX2 and POPCNT are available.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load_u32x8(src: &[u32; 8]) -> core::arch::x86_64::__m256i {
+        core::arch::x86_64::_mm256_setr_epi32(
+            src[0] as i32,
+            src[1] as i32,
+            src[2] as i32,
+            src[3] as i32,
+            src[4] as i32,
+            src[5] as i32,
+            src[6] as i32,
+            src[7] as i32,
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[expect(unsafe_code)]
+    fn store_32<const N: usize, const W: usize>(
+        dst: &mut [MaybeUninit<[u8; W]>; N],
+        v: core::arch::x86_64::__m256i,
+    ) {
+        const { assert!(N * W == 32) };
+        // SAFETY: [local] `dst` is `N * W == 32` contiguous writable bytes.
+        unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), v) };
+    }
+
+    #[inline]
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn scatter4(validity: &BitSlice<'_>, dst: *mut u32, src: *const u32) {
-        // SAFETY: the caller's, as in `scatter8`, with groups of 8 slots
-        // reading 8 dense values
-        unsafe {
-            words(validity, dst, src, |word, dst, src| {
-                let mut k = 0;
-                for (c, b) in word.to_le_bytes().into_iter().enumerate() {
-                    let b = usize::from(b);
-                    let idx = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(BELOW[b] as i64));
-                    let lanes = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(LANES[b] as i64));
-                    let v = _mm256_loadu_si256(src.add(k).cast());
-                    let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, idx), lanes);
-                    _mm256_storeu_si256(dst.add(8 * c).cast(), v);
-                    k += b.count_ones() as usize;
-                }
-            });
+    #[expect(unsafe_code)]
+    fn scatter4_word(word: u64, dst: &mut [MaybeUninit<[u8; 4]>; 64], src: &[[u8; 4]]) {
+        assert!(src.len() >= word.count_ones() as usize + 8);
+        let (dst_chunks, _) = dst.as_chunks_mut::<8>();
+        let mut k = 0;
+        for (b, out_blk) in word.to_le_bytes().into_iter().zip(dst_chunks) {
+            let b = usize::from(b);
+            let idx = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(BELOW[b] as i64));
+            let lanes = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(LANES[b] as i64));
+            // SAFETY: [local] entry assert guarantees `src.len() >= word.count_ones() + 8`,
+            // and `k` tracks the count of set bits across prior bytes of `word`.
+            let v = unsafe { _mm256_loadu_si256(src.as_ptr().add(k).cast()) };
+            let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, idx), lanes);
+            store_32(out_blk, v);
+            k += b.count_ones() as usize;
         }
     }
 
-    /// [`super::scatter_dense`] of 8-byte values.
-    ///
-    /// # Safety
-    ///
-    /// That of `scatter_dense`, and AVX2 and POPCNT are available.
+    #[inline]
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn scatter8(validity: &BitSlice<'_>, dst: *mut u64, src: *const u64) {
-        // SAFETY: the caller's; `words` hands out the words with at least
-        // 8 dense values after their own, so each group of 4 slots reads its
-        // 4 dense values from `src` within them, and writes its 4 slots of
-        // the 64 at `dst`
-        unsafe {
-            words(validity, dst, src, |word, dst, src| {
-                let mut k = 0;
-                for q in 0..16 {
-                    let m = (word >> (4 * q)) as usize & 15;
-                    let perm = _mm256_loadu_si256(WIDE.0[m].as_ptr().cast());
-                    let mask = _mm256_loadu_si256(WIDE.1[m].as_ptr().cast());
-                    let v = _mm256_loadu_si256(src.add(k).cast());
-                    let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, perm), mask);
-                    _mm256_storeu_si256(dst.add(4 * q).cast(), v);
-                    k += m.count_ones() as usize;
-                }
-            });
+    #[expect(unsafe_code)]
+    fn scatter8_word(word: u64, dst: &mut [MaybeUninit<[u8; 8]>; 64], src: &[[u8; 8]]) {
+        assert!(src.len() >= word.count_ones() as usize + 8);
+        let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+        let mut k = 0;
+        for (q, out_blk) in dst_chunks.iter_mut().enumerate() {
+            let m = (word >> (4 * q)) as usize & 15;
+            let perm = load_u32x8(&WIDE.0[m]);
+            let mask = load_u32x8(&WIDE.1[m]);
+            // SAFETY: [local] entry assert guarantees `src.len() >= word.count_ones() + 8`,
+            // and `k` counts set bits in prior nibbles.
+            let v = unsafe { _mm256_loadu_si256(src.as_ptr().add(k).cast()) };
+            let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, perm), mask);
+            store_32(out_blk, v);
+            k += m.count_ones() as usize;
         }
+    }
+
+    /// [`super::scatter_dense`] of 4-byte values.
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) fn scatter4(
+        validity: &BitSlice<'_>,
+        dst: &mut [MaybeUninit<[u8; 4]>],
+        src: &[[u8; 4]],
+    ) {
+        words(validity, dst, src, |word, dst, src| {
+            scatter4_word(word, dst, src);
+        });
+    }
+
+    /// [`super::scatter_dense`] of 8-byte values.
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) fn scatter8(
+        validity: &BitSlice<'_>,
+        dst: &mut [MaybeUninit<[u8; 8]>],
+        src: &[[u8; 8]],
+    ) {
+        words(validity, dst, src, |word, dst, src| {
+            scatter8_word(word, dst, src);
+        });
     }
 
     /// Spreads the words of `validity`: whole and empty words, those near the
     /// end of the dense values and the last partial word as [`scatter`]
     /// does, the others with `mixed(word, dst, src)`, given the 64 slots of
-    /// the word and its first dense value, which has 8 more after the
-    /// word's.
-    ///
-    /// # Safety
-    ///
-    /// That of `scatter_dense`.
+    /// the word and its remaining dense slice (at least `ones + 8` entries).
     #[inline(always)]
-    unsafe fn words<T: Copy + Default>(
+    fn words<T: Copy + Default>(
         validity: &BitSlice<'_>,
-        dst: *mut T,
-        src: *const T,
-        mixed: impl Fn(u64, *mut T, *const T),
+        dst: &mut [MaybeUninit<T>],
+        src: &[T],
+        mixed: impl Fn(u64, &mut [MaybeUninit<T>; 64], &[T]),
     ) {
-        let chunks = chunks(validity);
+        let validity = &exact_mask(validity);
         let valid = validity.valid_count();
-        let read = |k: usize| {
-            // SAFETY: `scatter_word` reads below `valid`
-            unsafe { src.add(k).read_unaligned() }
-        };
+        assert_eq!(dst.len(), validity.len());
+        assert_eq!(src.len(), valid);
+        let chunks = chunks(validity);
+        let read = |k: usize| src[k];
+        let (dst_chunks, dst_rem) = dst.as_chunks_mut::<64>();
         let mut k = 0;
-        for (w, word) in chunks.iter().enumerate() {
+        for (word, out) in chunks.iter().zip(dst_chunks) {
             let ones = word.count_ones() as usize;
-            // SAFETY: the word's 64 slots are within the `len` of `dst`, and
-            // `k` plus its set bits is at most `valid`
-            unsafe {
-                if ones != 64 && ones != 0 && k + ones + 8 <= valid {
-                    mixed(word, dst.add(64 * w), src.add(k));
-                    k += ones;
-                } else {
-                    k = scatter_word(word, 64, dst.add(64 * w), k, valid, &read);
-                }
+            if ones != 64 && ones != 0 && k + ones + 8 <= valid {
+                mixed(word, out, &src[k..]);
+                k += ones;
+            } else {
+                k = scatter_word(word, out, k, valid, &read);
             }
         }
-        let rem = chunks.remainder_len();
-        // SAFETY: as above, for the last `rem` slots
-        k = unsafe {
-            scatter_word(
-                chunks.remainder_bits(),
-                rem,
-                dst.add(64 * chunks.chunk_len()),
-                k,
-                valid,
-                &read,
-            )
-        };
+        k = scatter_word(chunks.remainder_bits(), dst_rem, k, valid, &read);
         debug_assert_eq!(k, valid);
     }
 
-    /// [`super::spread_in_place`] of 4-byte values, the dense ones at `p`.
-    ///
-    /// # Safety
-    ///
-    /// `p` is writable for `validity.len()` values, of which the first
-    /// `validity.valid_count()` are initialized. AVX2 and POPCNT are
-    /// available.
+    #[inline]
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn in_place4(validity: &BitSlice<'_>, p: *mut u32) {
-        // SAFETY: the caller's, as in `in_place8`, with groups of 8 slots
-        // reading the 8 dense values that end at theirs
-        unsafe {
-            words_back(validity, p, |word, base, mut k| {
-                for c in (0..8).rev() {
-                    let b = (word >> (8 * c)) as usize & 255;
-                    let ones = b.count_ones() as usize;
-                    // The group's dense values are the last `ones` of the 8
-                    // loaded, so lane `j` takes the one of rank `BELOW[b][j]`
-                    // plus `8 - ones`
-                    let below = BELOW[b] + (8 - ones) as u64 * 0x0101_0101_0101_0101;
-                    let idx = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(below as i64));
-                    let lanes = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(LANES[b] as i64));
-                    let v = _mm256_loadu_si256(p.add(k - 8).cast());
-                    let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, idx), lanes);
-                    _mm256_storeu_si256(p.add(base + 8 * c).cast(), v);
-                    k -= ones;
-                }
-            });
+    #[expect(unsafe_code)]
+    fn in_place4_word(word: u64, p: &mut [[MaybeUninit<u8>; 4]], base: usize, mut k: usize) {
+        let ones_total = word.count_ones() as usize;
+        assert!(k >= ones_total + 8 && base + 64 <= p.len() && k <= base + 64);
+        let ptr = p.as_mut_ptr();
+        for c in (0..8).rev() {
+            let b = (word >> (8 * c)) as usize & 255;
+            let ones = b.count_ones() as usize;
+            // The group's dense values are the last `ones` of the 8 loaded, so
+            // lane `j` takes the one of rank `BELOW[b][j]` plus `8 - ones`.
+            let below = BELOW[b] + (8 - ones) as u64 * 0x0101_0101_0101_0101;
+            let idx = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(below as i64));
+            let lanes = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(LANES[b] as i64));
+            // SAFETY: [local] `8 <= k <= base + 8 * c + 8 <= p.len()`, so the 8-slot load is in bounds.
+            let v = unsafe { _mm256_loadu_si256(ptr.add(k - 8).cast()) };
+            let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, idx), lanes);
+            // SAFETY: [local] `base + 8 * c + 8 <= base + 64 <= p.len()`.
+            unsafe { _mm256_storeu_si256(ptr.add(base + 8 * c).cast(), v) };
+            k -= ones;
         }
     }
 
-    /// [`super::spread_in_place`] of 8-byte values, the dense ones at `p`.
-    ///
-    /// # Safety
-    ///
-    /// That of [`in_place4`].
+    #[inline]
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn in_place8(validity: &BitSlice<'_>, p: *mut u64) {
-        // SAFETY: the caller's; `words_back` hands out the words with at
-        // least 8 dense values before their own, and each group of 4 slots,
-        // from the last, loads the 4 dense values that end at its own (none
-        // of a slot written yet: `k <= base + 4 * q + 4`) before writing
-        // its slots, at or above every dense value a group before it reads
-        unsafe {
-            words_back(validity, p, |word, base, mut k| {
-                for q in (0..16).rev() {
-                    let m = (word >> (4 * q)) as usize & 15;
-                    let perm = _mm256_loadu_si256(WIDE.2[m].as_ptr().cast());
-                    let mask = _mm256_loadu_si256(WIDE.1[m].as_ptr().cast());
-                    let v = _mm256_loadu_si256(p.add(k - 4).cast());
-                    let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, perm), mask);
-                    _mm256_storeu_si256(p.add(base + 4 * q).cast(), v);
-                    k -= m.count_ones() as usize;
-                }
-            });
+    #[expect(unsafe_code)]
+    fn in_place8_word(word: u64, p: &mut [[MaybeUninit<u8>; 8]], base: usize, mut k: usize) {
+        let ones_total = word.count_ones() as usize;
+        assert!(k >= ones_total + 8 && base + 64 <= p.len() && k <= base + 64);
+        let ptr = p.as_mut_ptr();
+        for q in (0..16).rev() {
+            let m = (word >> (4 * q)) as usize & 15;
+            let perm = load_u32x8(&WIDE.2[m]);
+            let mask = load_u32x8(&WIDE.1[m]);
+            // SAFETY: [local] entry assert guarantees `4 <= k <= p.len()`.
+            let v = unsafe { _mm256_loadu_si256(ptr.add(k - 4).cast()) };
+            let v = _mm256_and_si256(_mm256_permutevar8x32_epi32(v, perm), mask);
+            // SAFETY: [local] `base + 4 * q + 4 <= base + 64 <= p.len()`.
+            unsafe { _mm256_storeu_si256(ptr.add(base + 4 * q).cast(), v) };
+            k -= m.count_ones() as usize;
         }
+    }
+
+    /// [`super::spread_in_place`] of 4-byte values, the dense ones at `p`.
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) fn in_place4(validity: &BitSlice<'_>, p: &mut [[MaybeUninit<u8>; 4]]) {
+        words_back(validity, p, [MaybeUninit::new(0); 4], |word, p, base, k| {
+            in_place4_word(word, p, base, k);
+        });
+    }
+
+    /// [`super::spread_in_place`] of 8-byte values, the dense ones at `p`.
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) fn in_place8(validity: &BitSlice<'_>, p: &mut [[MaybeUninit<u8>; 8]]) {
+        words_back(validity, p, [MaybeUninit::new(0); 8], |word, p, base, k| {
+            in_place8_word(word, p, base, k);
+        });
     }
 
     /// Spreads the words of `validity` in place from the last, as
     /// [`super::spread_in_place`] does: whole and empty words and those with
     /// fewer than 8 dense values before them as it does, the others with
-    /// `mixed(word, base, k)`, given the first slot of the word and the
-    /// number of dense values before its end.
-    ///
-    /// # Safety
-    ///
-    /// That of [`in_place4`].
+    /// `mixed(word, p, base, k)`.
     #[inline(always)]
-    unsafe fn words_back<T: Copy + Default>(
+    fn words_back<T: Copy>(
         validity: &BitSlice<'_>,
-        p: *mut T,
-        mixed: impl Fn(u64, usize, usize),
+        p: &mut [T],
+        default: T,
+        mixed: impl Fn(u64, &mut [T], usize, usize),
     ) {
+        let validity = &exact_mask(validity);
+        assert_eq!(p.len(), validity.len());
         let chunks = chunks(validity);
         let words = chunks.chunk_len();
-        // SAFETY: as in `spread_in_place`
-        unsafe {
-            let mut k = spread_word_back_scalar(
-                chunks.remainder_bits(),
-                chunks.remainder_len(),
-                p,
-                64 * words,
-                validity.valid_count(),
-                T::default(),
-            );
-            let mut w = words;
-            while w > 0 && k < 64 * w {
-                w -= 1;
-                let word = chunks.chunk(w);
-                let ones = word.count_ones() as usize;
-                if ones != 64 && ones != 0 && k - ones >= 8 {
-                    mixed(word, 64 * w, k);
-                    k -= ones;
-                } else {
-                    k = spread_word_back_unit(word, p, 64 * w, k, T::default());
-                }
+        let mut k = spread_word_back_scalar(
+            chunks.remainder_bits(),
+            chunks.remainder_len(),
+            p,
+            64 * words,
+            validity.valid_count(),
+            default,
+        );
+        let mut w = words;
+        while w > 0 && k < 64 * w {
+            w -= 1;
+            let word = chunks.chunk(w);
+            let ones = word.count_ones() as usize;
+            if ones != 64 && ones != 0 && k - ones >= 8 {
+                mixed(word, p, 64 * w, k);
+                k -= ones;
+            } else {
+                k = spread_word_back_unit(word, p, 64 * w, k, default);
             }
-            debug_assert_eq!(k, 64 * w);
         }
+        debug_assert_eq!(k, 64 * w);
     }
 }
 
@@ -568,12 +675,16 @@ pub fn spread<T: Pod + Default>(
     let validity = &checked_dense(validity, dense.len())?;
     let len = validity.len();
     reserve(out, len)?;
-    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
-    // SAFETY: the reserve makes `dst` writable for `len` values, and `dense`
-    // has `valid` values
-    unsafe { scatter_dense(validity, dst, dense.as_ptr()) };
-    // SAFETY: `scatter` initialized `len` values after the length
-    unsafe { out.set_len(out.len() + len) };
+    scatter_dense(
+        validity,
+        &mut out.spare_capacity_mut()[..len],
+        T::as_pod_bytes(dense),
+    );
+    // SAFETY: [local] `scatter_dense` initialized all `len` slots after `out.len()`.
+    #[expect(unsafe_code)]
+    unsafe {
+        out.set_len(out.len() + len);
+    }
     Ok(())
 }
 
@@ -583,6 +694,7 @@ pub fn spread<T: Pod + Default>(
 /// null slots.
 ///
 /// Returns an error unless `values[start..]` has one value per valid slot.
+#[expect(unsafe_code)]
 pub fn spread_in_place<T: Pod + Default>(
     values: &mut Vec<T>,
     start: usize,
@@ -597,35 +709,36 @@ pub fn spread_in_place<T: Pod + Default>(
     let validity = &checked_dense(validity, dense)?;
     let (len, valid) = (validity.len(), validity.valid_count());
     reserve(values, len - valid)?;
-    // SAFETY: `start <= values.len()`
-    let p = unsafe { values.as_mut_ptr().add(start) };
+    let ptr = values.as_mut_ptr();
 
     if is_erased_width::<T>() {
         let default = T::default();
-        let aligned = is_erased_aligned::<T>();
         #[cfg(target_arch = "x86_64")]
-        let use_avx2 = aligned && avx2::applies::<T>();
+        let use_avx2 = align_of::<T>() >= size_of::<T>() && avx2::applies::<T>();
         #[cfg(not(target_arch = "x86_64"))]
         let use_avx2 = false;
-        // SAFETY: `T: Pod` guarantees padding-free layout matching
-        // `size_of::<T>()`, `aligned` reflects `align_of::<T>() >= align_of::<U>()`,
-        // and `p` holds `valid` dense values and `len` writable slots.
-        unsafe {
-            spread_in_place_width(
-                size_of::<T>(),
-                p.cast::<u8>(),
-                validity,
-                (&raw const default).cast::<u8>(),
-                aligned,
-                use_avx2,
-            );
-        }
+        // SAFETY: [local] `start <= values.len()` and `reserve` ensures capacity for `start + len` elements.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                ptr.add(start).cast::<MaybeUninit<u8>>(),
+                len * size_of::<T>(),
+            )
+        };
+        spread_in_place_width(
+            size_of::<T>(),
+            bytes,
+            validity,
+            T::as_pod_bytes(std::slice::from_ref(&default)),
+            use_avx2,
+        );
     } else {
-        // SAFETY: `p` is writable for `len` values with `valid` leading dense values.
-        unsafe { spread_in_place_fallback(p, validity) };
+        // SAFETY: [local] `start <= values.len()` and `reserve` ensures capacity for `start + len` elements.
+        let slots =
+            unsafe { std::slice::from_raw_parts_mut(ptr.add(start).cast::<MaybeUninit<T>>(), len) };
+        spread_in_place_fallback(slots, validity);
     }
 
-    // SAFETY: the slots `0..len` from `start` are initialized
+    // SAFETY: [local] all `len` slots starting at `start` are now initialized.
     unsafe { values.set_len(start + len) };
     Ok(())
 }
@@ -637,6 +750,7 @@ pub fn spread_in_place<T: Pod + Default>(
 /// Leaves `values` unchanged if `width == 0`, `start > values.len()`,
 /// `values.len() - start` does not equal `validity.valid_count() * width`, the
 /// target byte length overflows, or reservation fails.
+#[expect(unsafe_code)]
 pub fn spread_bytes_in_place(
     values: &mut Vec<u8>,
     start: usize,
@@ -676,18 +790,15 @@ pub fn spread_bytes_in_place(
     })?;
     if matches!(width, 1 | 2 | 4 | 8 | 12 | 16 | 32) {
         let zero = [0u8; 32];
-        // SAFETY: `start <= values.len()` and `reserve(values, extra_bytes)`
-        // guarantees `p` is writable for `total_bytes == len * width` bytes,
-        // with the first `valid * width` bytes initialized.
-        let p = unsafe { values.as_mut_ptr().add(start) };
-        // SAFETY: `width` matches an unaligned unit handled by
-        // `spread_in_place_width`, `zero` holds 32 initialized zero bytes, and
-        // `aligned` / `use_avx2` are `false` so no element alignment is required.
-        unsafe {
-            spread_in_place_width(width, p, &validity, zero.as_ptr(), false, false);
-        }
-        // SAFETY: `spread_in_place_width` initialized all `total_bytes` bytes
-        // starting at `start`.
+        // SAFETY: [local] `start <= values.len()` and `reserve(values, extra_bytes)` ensures capacity for `start + total_bytes`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                values.as_mut_ptr().add(start).cast::<MaybeUninit<u8>>(),
+                total_bytes,
+            )
+        };
+        spread_in_place_width(width, bytes, &validity, &zero[..width], false);
+        // SAFETY: [local] `spread_in_place_width` initialized all `total_bytes` bytes starting at `start`.
         unsafe { values.set_len(new_len) };
         return Ok(());
     }
@@ -727,121 +838,128 @@ pub fn spread_bytes_in_place(
 
 #[cold]
 #[inline(never)]
-unsafe fn spread_in_place_fallback<T: Copy + Default>(p: *mut T, validity: &BitSlice<'_>) {
+fn spread_in_place_fallback<T: Copy + Default>(p: &mut [MaybeUninit<T>], validity: &BitSlice<'_>) {
+    let validity = &exact_mask(validity);
+    assert_eq!(p.len(), validity.len());
     let valid = validity.valid_count();
     let chunks = chunks(validity);
     let words = chunks.chunk_len();
-    // SAFETY: forwarded from `spread_in_place`.
-    unsafe {
-        let mut k = spread_word_back_scalar(
-            chunks.remainder_bits(),
-            chunks.remainder_len(),
-            p,
-            64 * words,
-            valid,
-            T::default(),
-        );
-        let mut w = words;
-        while w > 0 && k < 64 * w {
-            w -= 1;
-            k = spread_word_back_scalar(chunks.chunk(w), 64, p, 64 * w, k, T::default());
-        }
-        debug_assert_eq!(k, 64 * w);
+    let default = MaybeUninit::new(T::default());
+    let mut k = spread_word_back_scalar(
+        chunks.remainder_bits(),
+        chunks.remainder_len(),
+        p,
+        64 * words,
+        valid,
+        default,
+    );
+    let mut w = words;
+    while w > 0 && k < 64 * w {
+        w -= 1;
+        k = spread_word_back_scalar(chunks.chunk(w), 64, p, 64 * w, k, default);
     }
+    debug_assert_eq!(k, 64 * w);
 }
 
 /// Scatters 16-byte values with a zero default using baseline SSE2 `__m128i`
-/// loads, masks, and stores so LLVM does not split `u128` into two 64-bit GPR
-/// copies on `x86_64`.
-///
-/// # Safety
-///
-/// `dst` must be writable for `validity.len()` 16-byte slots, and `read(k)`
-/// must be valid for every `k < validity.valid_count()`.
+/// masks and stores so LLVM does not split `u128` into two 64-bit GPR copies
+/// on `x86_64`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(crate) unsafe fn scatter_u128_zero(
+#[expect(unsafe_code)]
+pub(crate) fn scatter_u128_zero(
     validity: &BitSlice<'_>,
-    dst: *mut u128,
+    dst: &mut [MaybeUninit<[u8; 16]>],
     read: impl Fn(usize) -> core::arch::x86_64::__m128i,
 ) {
-    use core::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_set1_epi32, _mm_setzero_si128, _mm_storeu_si128,
-    };
+    // SAFETY: [cpu-feature] SSE2 is baseline on `x86_64`.
+    unsafe { scatter_u128_zero_sse2(validity, dst, read) };
+}
 
-    let dst = dst.cast::<__m128i>();
-    // SAFETY: SSE2 is part of the baseline `x86_64` target.
-    let zero = unsafe { _mm_setzero_si128() };
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sse2")]
+#[expect(unsafe_code)]
+fn store_u128_sse2(slot: &mut MaybeUninit<[u8; 16]>, v: core::arch::x86_64::__m128i) {
+    // SAFETY: [local] `slot` is 16 contiguous writable bytes.
+    unsafe { core::arch::x86_64::_mm_storeu_si128(slot.as_mut_ptr().cast(), v) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sse2")]
+fn scatter_u128_zero_sse2(
+    validity: &BitSlice<'_>,
+    dst: &mut [MaybeUninit<[u8; 16]>],
+    read: impl Fn(usize) -> core::arch::x86_64::__m128i,
+) {
+    use core::arch::x86_64::{_mm_and_si128, _mm_set1_epi32, _mm_setzero_si128};
+
+    let validity = &exact_mask(validity);
+    assert_eq!(dst.len(), validity.len());
+    let zero = _mm_setzero_si128();
     let chunks = chunks(validity);
     let valid = validity.valid_count();
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<64>();
     let mut k = 0usize;
-    for (w, word) in chunks.iter().enumerate() {
-        let out = dst.wrapping_add(64 * w);
+    for (word, out) in chunks.iter().zip(dst_chunks) {
         let ones = word.count_ones() as usize;
-        // SAFETY: `out` is writable for 64 16-byte slots within `dst`, and
-        // `k + ones <= valid`.
-        unsafe {
-            if ones == 64 {
-                for j in 0..64 {
-                    _mm_storeu_si128(out.add(j), read(k + j));
-                }
-            } else if ones == 0 {
-                for j in 0..64 {
-                    _mm_storeu_si128(out.add(j), zero);
-                }
-            } else if ones <= SPARSE_WORD as usize {
-                for j in 0..64 {
-                    _mm_storeu_si128(out.add(j), zero);
-                }
-                let (mut m, mut i) = (word, k);
-                while m != 0 {
-                    _mm_storeu_si128(out.add(m.trailing_zeros() as usize), read(i));
-                    i += 1;
-                    m &= m - 1;
-                }
-            } else if k + ones < valid {
-                let mut i = k;
-                for c in 0..8 {
-                    let byte = word >> (8 * c);
-                    for j in 0..8 {
-                        let bit = (byte >> j) & 1;
-                        let v = read(i);
-                        let mask = _mm_set1_epi32((bit as i32).wrapping_neg());
-                        _mm_storeu_si128(out.add(8 * c + j), _mm_and_si128(v, mask));
-                        i += bit as usize;
-                    }
-                }
-            } else {
-                let (last, mut i) = (valid - 1, k);
-                for j in 0..64 {
-                    let bit = (word >> j) & 1;
-                    let v = read(i.min(last));
+        if ones == 64 {
+            for (j, slot) in out.iter_mut().enumerate() {
+                store_u128_sse2(slot, read(k + j));
+            }
+        } else if ones == 0 {
+            for slot in out.iter_mut() {
+                store_u128_sse2(slot, zero);
+            }
+        } else if ones <= SPARSE_WORD as usize {
+            for slot in out.iter_mut() {
+                store_u128_sse2(slot, zero);
+            }
+            let (mut m, mut i) = (word, k);
+            while m != 0 {
+                let slot = &mut out[m.trailing_zeros() as usize];
+                store_u128_sse2(slot, read(i));
+                i += 1;
+                m &= m - 1;
+            }
+        } else if k + ones < valid {
+            let mut i = k;
+            for (c, octet) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let byte = word >> (8 * c);
+                for (j, slot) in octet.iter_mut().enumerate() {
+                    let bit = (byte >> j) & 1;
+                    let v = read(i);
                     let mask = _mm_set1_epi32((bit as i32).wrapping_neg());
-                    _mm_storeu_si128(out.add(j), _mm_and_si128(v, mask));
+                    store_u128_sse2(slot, _mm_and_si128(v, mask));
                     i += bit as usize;
                 }
+            }
+        } else {
+            let (last, mut i) = (valid - 1, k);
+            for (j, slot) in out.iter_mut().enumerate() {
+                let bit = (word >> j) & 1;
+                let v = read(i.min(last));
+                let mask = _mm_set1_epi32((bit as i32).wrapping_neg());
+                store_u128_sse2(slot, _mm_and_si128(v, mask));
+                i += bit as usize;
             }
         }
         k += ones;
     }
-    let rem = chunks.remainder_len();
-    if rem > 0 {
+    if !dst_rem.is_empty() {
         let mut word = chunks.remainder_bits();
-        let base = 64 * chunks.chunk_len();
-        for j in 0..rem {
+        for slot in dst_rem {
             let bit = (word & 1) != 0;
             word >>= 1;
-            // SAFETY: `base + j < validity.len()` and `k < valid` when `bit`.
-            unsafe {
-                let v = if bit {
-                    let v = read(k);
-                    k += 1;
-                    v
-                } else {
-                    zero
-                };
-                _mm_storeu_si128(dst.add(base + j), v);
-            }
+            let v = if bit {
+                let v = read(k);
+                k += 1;
+                v
+            } else {
+                zero
+            };
+            store_u128_sse2(slot, v);
         }
     }
     debug_assert_eq!(k, valid);
@@ -849,121 +967,107 @@ pub(crate) unsafe fn scatter_u128_zero(
 
 #[inline(never)]
 #[cfg(target_arch = "x86_64")]
-unsafe fn spread_in_place_u128_sse2(p: *mut u128, validity: &BitSlice<'_>, default: u128) {
-    use core::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi32, _mm_setzero_si128,
-        _mm_storeu_si128,
-    };
+#[target_feature(enable = "sse2")]
+#[expect(unsafe_code)]
+fn spread_in_place_u128_sse2(
+    p: &mut [[MaybeUninit<u8>; 16]],
+    validity: &BitSlice<'_>,
+    default: [u8; 16],
+) {
+    use core::arch::x86_64::{_mm_and_si128, _mm_loadu_si128, _mm_set1_epi32, _mm_storeu_si128};
 
-    if default != 0 {
-        let valid = validity.valid_count();
-        let chunks = chunks(validity);
-        let words = chunks.chunk_len();
-        // SAFETY: forwarded from caller.
-        unsafe {
-            let mut k = spread_word_back_scalar(
-                chunks.remainder_bits(),
-                chunks.remainder_len(),
-                p,
-                64 * words,
-                valid,
-                default,
-            );
-            let mut w = words;
-            while w > 0 && k < 64 * w {
-                w -= 1;
-                k = spread_word_back_scalar(chunks.chunk(w), 64, p, 64 * w, k, default);
-            }
-            debug_assert_eq!(k, 64 * w);
-        }
-        return;
-    }
+    let validity = &exact_mask(validity);
+    assert_eq!(p.len(), validity.len());
     let valid = validity.valid_count();
     let chunks = chunks(validity);
     let words = chunks.chunk_len();
-    // SAFETY: SSE2 is part of the baseline `x86_64` target.
-    let zero = unsafe { _mm_setzero_si128() };
-    let mp = p.cast::<__m128i>();
-    // SAFETY: `p` is writable for `validity.len()` 16-byte slots, with the
-    // first `valid` initialized; moving backwards ensures every read precedes
-    // any write to the same slot.
-    unsafe {
-        let mut k = spread_word_back_scalar(
-            chunks.remainder_bits(),
-            chunks.remainder_len(),
-            p,
-            64 * words,
-            valid,
-            0u128,
-        );
+    let def_uninit = default.map(MaybeUninit::new);
+    let mut k = spread_word_back_scalar(
+        chunks.remainder_bits(),
+        chunks.remainder_len(),
+        p,
+        64 * words,
+        valid,
+        def_uninit,
+    );
+    if default != [0u8; 16] {
         let mut w = words;
         while w > 0 && k < 64 * w {
             w -= 1;
-            let word = chunks.chunk(w);
-            let base = 64 * w;
-            let ones = word.count_ones() as usize;
-            let first = k - ones;
-            debug_assert!(first <= base);
-            if ones == 64 {
-                if first != base {
-                    std::ptr::copy(
-                        p.add(first).cast::<u8>(),
-                        p.add(base).cast::<u8>(),
-                        64 * size_of::<u128>(),
-                    );
-                }
-            } else if ones == 0 {
-                for j in 0..64 {
-                    _mm_storeu_si128(mp.add(base + j), zero);
-                }
-            } else if first > 0 {
-                let mut i = k;
+            k = spread_word_back_scalar(chunks.chunk(w), 64, p, 64 * w, k, def_uninit);
+        }
+        debug_assert_eq!(k, 64 * w);
+        return;
+    }
+    let mut w = words;
+    while w > 0 && k < 64 * w {
+        w -= 1;
+        let word = chunks.chunk(w);
+        let base = 64 * w;
+        let ones = word.count_ones() as usize;
+        let first = k - ones;
+        assert!(first <= base && base + 64 <= p.len() && k <= p.len());
+        if ones == 64 {
+            if first != base {
+                p.copy_within(first..first + 64, base);
+            }
+        } else if ones == 0 {
+            for slot in &mut p[base..base + 64] {
+                slot.fill(MaybeUninit::new(0));
+            }
+        } else {
+            let ptr = p.as_mut_ptr();
+            let mut i = k;
+            if first > 0 {
                 for c in (0..8).rev() {
                     let byte = word >> (8 * c);
                     for j in (0..8).rev() {
                         let bit = (byte >> j) & 1;
-                        let v = _mm_loadu_si128(mp.add(i - 1));
+                        // SAFETY: [local] `1 <= i <= k <= p.len()`.
+                        let v = unsafe { _mm_loadu_si128(ptr.add(i - 1).cast()) };
                         let mask = _mm_set1_epi32((bit as i32).wrapping_neg());
+                        let masked = _mm_and_si128(v, mask);
                         i -= bit as usize;
-                        _mm_storeu_si128(mp.add(base + 8 * c + j), _mm_and_si128(v, mask));
+                        // SAFETY: [local] `base + 8 * c + j < base + 64 <= p.len()`.
+                        unsafe { _mm_storeu_si128(ptr.add(base + 8 * c + j).cast(), masked) };
                     }
                 }
             } else {
-                let mut i = k;
                 for j in (0..64).rev() {
                     let bit = (word >> j) & 1;
-                    let v = _mm_loadu_si128(mp.add(i.saturating_sub(1)));
+                    // SAFETY: [local] `i.saturating_sub(1) < k <= p.len()` (`ones > 0`).
+                    let v = unsafe { _mm_loadu_si128(ptr.add(i.saturating_sub(1)).cast()) };
                     let mask = _mm_set1_epi32((bit as i32).wrapping_neg());
+                    let masked = _mm_and_si128(v, mask);
                     i -= bit as usize;
-                    _mm_storeu_si128(mp.add(base + j), _mm_and_si128(v, mask));
+                    // SAFETY: [local] `base + j < base + 64 <= p.len()`.
+                    unsafe { _mm_storeu_si128(ptr.add(base + j).cast(), masked) };
                 }
             }
-            k = first;
         }
-        debug_assert_eq!(k, 64 * w);
+        k = first;
     }
+    debug_assert_eq!(k, 64 * w);
 }
 
 #[inline(never)]
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "spread_in_place_unit only performs aligned accesses when aligned is true"
-)]
-unsafe fn spread_in_place_width(
+fn spread_in_place_width(
     width: usize,
-    p: *mut u8,
+    p: &mut [MaybeUninit<u8>],
     validity: &BitSlice<'_>,
-    default: *const u8,
-    aligned: bool,
+    default: &[u8],
     use_avx2: bool,
 ) {
+    assert_eq!(p.len(), validity.len() * width);
+    assert_eq!(default.len(), width);
     #[cfg(target_arch = "x86_64")]
     if use_avx2 {
-        // SAFETY: caller verified `aligned` and `avx2::applies::<T>()` (AVX2, POPCNT, zero default, width 4 or 8).
+        // SAFETY: [cpu-feature] caller checked `avx2::applies::<T>()` (AVX2, POPCNT, zero default, width 4 or 8).
+        #[expect(unsafe_code)]
         unsafe {
             match width {
-                4 => avx2::in_place4(validity, p.cast()),
-                _ => avx2::in_place8(validity, p.cast()),
+                4 => avx2::in_place4(validity, p.as_chunks_mut::<4>().0),
+                _ => avx2::in_place8(validity, p.as_chunks_mut::<8>().0),
             }
         }
         return;
@@ -971,167 +1075,136 @@ unsafe fn spread_in_place_width(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = use_avx2;
 
-    // SAFETY: caller verified `is_erased_width`, so `width` is one of the seven
-    // scalar units and `p` / `default` are valid for unaligned accesses
-    // (and aligned for `U` when `aligned` is true).
-    unsafe {
-        match width {
-            1 => spread_in_place_unit(p, validity, default.read(), true),
-            2 => spread_in_place_unit(
-                p.cast::<u16>(),
-                validity,
-                default.cast::<u16>().read_unaligned(),
-                aligned,
-            ),
-            4 => spread_in_place_unit(
-                p.cast::<u32>(),
-                validity,
-                default.cast::<u32>().read_unaligned(),
-                aligned,
-            ),
-            8 => spread_in_place_unit(
-                p.cast::<u64>(),
-                validity,
-                default.cast::<u64>().read_unaligned(),
-                aligned,
-            ),
-            12 => spread_in_place_unit(
-                p.cast::<[u8; 12]>(),
-                validity,
-                default.cast::<[u8; 12]>().read_unaligned(),
-                true,
-            ),
-            16 => {
-                let d = default.cast::<u128>().read_unaligned();
-                #[cfg(target_arch = "x86_64")]
-                spread_in_place_u128_sse2(p.cast::<u128>(), validity, d);
-                #[cfg(not(target_arch = "x86_64"))]
-                spread_in_place_unit(p.cast::<u128>(), validity, d, aligned);
+    match width {
+        1 => spread_in_place_unit(p, validity, MaybeUninit::new(default[0])),
+        2 => spread_in_place_unit(
+            p.as_chunks_mut::<2>().0,
+            validity,
+            <[u8; 2]>::try_from(default).unwrap().map(MaybeUninit::new),
+        ),
+        4 => spread_in_place_unit(
+            p.as_chunks_mut::<4>().0,
+            validity,
+            <[u8; 4]>::try_from(default).unwrap().map(MaybeUninit::new),
+        ),
+        8 => spread_in_place_unit(
+            p.as_chunks_mut::<8>().0,
+            validity,
+            <[u8; 8]>::try_from(default).unwrap().map(MaybeUninit::new),
+        ),
+        12 => spread_in_place_unit(
+            p.as_chunks_mut::<12>().0,
+            validity,
+            <[u8; 12]>::try_from(default).unwrap().map(MaybeUninit::new),
+        ),
+        16 => {
+            let d: [u8; 16] = default.try_into().unwrap();
+            let slots = p.as_chunks_mut::<16>().0;
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: [cpu-feature] SSE2 is baseline on `x86_64`.
+            #[expect(unsafe_code)]
+            unsafe {
+                spread_in_place_u128_sse2(slots, validity, d);
             }
-            32 => spread_in_place_unit(
-                p.cast::<[u128; 2]>(),
-                validity,
-                default.cast::<[u128; 2]>().read_unaligned(),
-                aligned,
-            ),
-            _ => unreachable!("unsupported erased width {width}"),
+            #[cfg(not(target_arch = "x86_64"))]
+            spread_in_place_unit(slots, validity, d.map(MaybeUninit::new));
         }
+        32 => spread_in_place_unit(
+            p.as_chunks_mut::<32>().0,
+            validity,
+            <[u8; 32]>::try_from(default).unwrap().map(MaybeUninit::new),
+        ),
+        _ => unreachable!("unsupported erased width {width}"),
     }
 }
 
 #[inline(never)]
-unsafe fn spread_in_place_unit<U: Copy>(
-    p: *mut U,
-    validity: &BitSlice<'_>,
-    default: U,
-    aligned: bool,
-) {
+fn spread_in_place_unit<U: Copy>(p: &mut [U], validity: &BitSlice<'_>, default: U) {
+    let validity = &exact_mask(validity);
+    assert_eq!(p.len(), validity.len());
     let valid = validity.valid_count();
     let chunks = chunks(validity);
     let words = chunks.chunk_len();
-    // SAFETY: `p` is writable for `validity.len()` unaligned `U` slots, of which
-    // the first `valid` hold initialized dense values. When `aligned` is true
-    // (or `align_of::<U>() == 1`), `p` is aligned for `U`.
-    unsafe {
-        let mut k = spread_word_back_scalar(
-            chunks.remainder_bits(),
-            chunks.remainder_len(),
-            p,
-            64 * words,
-            valid,
-            default,
-        );
-        let mut w = words;
-        if align_of::<U>() == 1 || aligned {
-            debug_assert!(p.is_aligned());
-            while w > 0 && k < 64 * w {
-                w -= 1;
-                k = spread_word_back_unit(chunks.chunk(w), p, 64 * w, k, default);
-            }
-        } else {
-            while w > 0 && k < 64 * w {
-                w -= 1;
-                k = spread_word_back_scalar(chunks.chunk(w), 64, p, 64 * w, k, default);
-            }
-        }
-        debug_assert_eq!(k, 64 * w);
+    let mut k = spread_word_back_scalar(
+        chunks.remainder_bits(),
+        chunks.remainder_len(),
+        p,
+        64 * words,
+        valid,
+        default,
+    );
+    let mut w = words;
+    while w > 0 && k < 64 * w {
+        w -= 1;
+        k = spread_word_back_unit(chunks.chunk(w), p, 64 * w, k, default);
     }
+    debug_assert_eq!(k, 64 * w);
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn spread_word_back_scalar<U: Copy>(
+fn spread_word_back_scalar<U: Copy>(
     word: u64,
     width: usize,
-    p: *mut U,
+    p: &mut [U],
     base: usize,
     k: usize,
     default: U,
 ) -> usize {
     let ones = word.count_ones() as usize;
     let first = k - ones;
-    debug_assert!(first <= base);
+    assert!(first <= base && base + width <= p.len() && k <= p.len());
     let mut i = k;
-    // SAFETY: slots are written from the back; each read is at `< i <= base + j`.
-    unsafe {
-        for j in (0..width).rev() {
-            let bit = (word >> j) & 1;
-            let v = if bit != 0 {
-                i -= 1;
-                p.add(i).read_unaligned()
-            } else {
-                default
-            };
-            p.add(base + j).write_unaligned(v);
-        }
+    for j in (0..width).rev() {
+        let bit = (word >> j) & 1;
+        let v = if bit != 0 {
+            i -= 1;
+            p[i]
+        } else {
+            default
+        };
+        p[base + j] = v;
     }
     first
 }
 
-/// Moves the dense values to the 64 aligned slots from `base` of `word`, from
-/// the last, returning the number of dense values before them.
+/// Moves the dense values to the 64 slots from `base` of `word`, from the
+/// last, returning the number of dense values before them.
 #[inline(always)]
-unsafe fn spread_word_back_unit<U: Copy>(
+fn spread_word_back_unit<U: Copy>(
     word: u64,
-    p: *mut U,
+    p: &mut [U],
     base: usize,
     k: usize,
     default: U,
 ) -> usize {
     let ones = word.count_ones() as usize;
     let first = k - ones;
-    debug_assert!(first <= base);
-    // SAFETY: caller verified `p` is aligned for `U`; dense value `i` of a slot
-    // `s >= i` is read before slot `s` is written, from the last.
-    unsafe {
-        if ones == 64 {
-            if first != base {
-                std::ptr::copy(p.add(first), p.add(base), 64);
-            }
-        } else if ones == 0 {
-            for j in 0..64 {
-                p.add(base + j).write(default);
-            }
-        } else if first > 0 {
-            let mut i = k;
-            for c in (0..8).rev() {
-                let byte = word >> (8 * c);
-                for j in (0..8).rev() {
-                    let bit = (byte >> j) & 1;
-                    let v = p.add(i - 1).read();
-                    i -= bit as usize;
-                    p.add(base + 8 * c + j)
-                        .write(if bit != 0 { v } else { default });
-                }
-            }
-        } else {
-            let mut i = k;
-            for j in (0..64).rev() {
-                let bit = (word >> j) & 1;
-                let v = p.add(i.saturating_sub(1)).read();
+    assert!(first <= base && base + 64 <= p.len() && k <= p.len());
+    if ones == 64 {
+        if first != base {
+            p.copy_within(first..first + 64, base);
+        }
+    } else if ones == 0 {
+        p[base..base + 64].fill(default);
+    } else if first > 0 {
+        let mut i = k;
+        for c in (0..8).rev() {
+            let byte = word >> (8 * c);
+            for j in (0..8).rev() {
+                let bit = (byte >> j) & 1;
+                let v = p[i - 1];
                 i -= bit as usize;
-                p.add(base + j).write(if bit != 0 { v } else { default });
+                p[base + 8 * c + j] = if bit != 0 { v } else { default };
             }
+        }
+    } else {
+        let mut i = k;
+        for j in (0..64).rev() {
+            let bit = (word >> j) & 1;
+            let v = p[i.saturating_sub(1)];
+            i -= bit as usize;
+            p[base + j] = if bit != 0 { v } else { default };
         }
     }
     first
@@ -1146,6 +1219,7 @@ unsafe fn spread_word_back_unit<U: Copy>(
 ///
 /// Returns an error unless `offsets[start..]` has one offset per valid slot
 /// plus one.
+#[expect(unsafe_code)]
 pub fn spread_offsets_in_place<O: Offset>(
     offsets: &mut Vec<O>,
     start: usize,
@@ -1164,31 +1238,30 @@ pub fn spread_offsets_in_place<O: Offset>(
     let validity = &checked_dense(validity, dense)?;
     let (len, valid) = (validity.len(), validity.valid_count());
     reserve(offsets, len - valid)?;
-    // SAFETY: `start < offsets.len()`
-    let q = unsafe { offsets.as_mut_ptr().add(start) };
+    // SAFETY: [local] `start < offsets.len()` and `reserve` ensures capacity for `start + len + 1` offsets.
+    let q = unsafe {
+        std::slice::from_raw_parts_mut(
+            offsets.as_mut_ptr().add(start).cast::<MaybeUninit<O>>(),
+            len + 1,
+        )
+    };
     let chunks = chunks(validity);
     let words = chunks.chunk_len();
-
-    // SAFETY: `q` is writable for `len + 1` offsets after the reserve, of
-    // which the first `valid + 1` are the dense ones; each word reads dense
-    // offsets at or below its slots before writing them
-    unsafe {
-        let mut c = spread_offsets_word_back(
-            chunks.remainder_bits(),
-            chunks.remainder_len(),
-            q,
-            64 * words,
-            valid,
-        );
-        let mut w = words;
-        while w > 0 && c < 64 * w {
-            w -= 1;
-            c = spread_offsets_word_back(chunks.chunk(w), 64, q, 64 * w, c);
-        }
-        debug_assert_eq!(c, 64 * w);
+    let mut c = spread_offsets_word_back(
+        chunks.remainder_bits(),
+        chunks.remainder_len(),
+        q,
+        64 * words,
+        valid,
+    );
+    let mut w = words;
+    while w > 0 && c < 64 * w {
+        w -= 1;
+        c = spread_offsets_word_back(chunks.chunk(w), 64, q, 64 * w, c);
     }
+    debug_assert_eq!(c, 64 * w);
 
-    // SAFETY: the `len + 1` offsets from `start` are initialized
+    // SAFETY: [local] all `len + 1` offsets starting at `start` are now initialized.
     unsafe { offsets.set_len(start + len + 1) };
     Ok(())
 }
@@ -1196,40 +1269,29 @@ pub fn spread_offsets_in_place<O: Offset>(
 /// Writes the end offsets `q[base + 1..=base + width]` of the `width` slots
 /// of `word`, from the last, where `c` dense values precede slot
 /// `base + width`, and returns the number that precede slot `base`.
-///
-/// # Safety
-///
-/// `q` is writable for `base + width + 1` offsets, `q[..=c]` are initialized,
-/// `word` has no bits at or above `width <= 64`, and `c - ones <= base`.
 #[inline(always)]
-unsafe fn spread_offsets_word_back<O: Copy>(
+fn spread_offsets_word_back<O: Copy>(
     word: u64,
     width: usize,
-    q: *mut O,
+    q: &mut [MaybeUninit<O>],
     base: usize,
     c: usize,
 ) -> usize {
     let ones = word.count_ones() as usize;
     let first = c - ones;
-    debug_assert!(first <= base);
-    // SAFETY: the end of slot `s` is dense offset `c(s + 1) <= s + 1`, read
-    // before position `s + 1` is written, from the last slot
-    unsafe {
-        if ones == width {
-            if first != base {
-                std::ptr::copy(q.add(first + 1), q.add(base + 1), width);
-            }
-        } else if ones == 0 {
-            let v = q.add(c).read();
-            for j in 1..=width {
-                q.add(base + j).write(v);
-            }
-        } else {
-            let mut i = c;
-            for j in (0..width).rev() {
-                q.add(base + j + 1).write(q.add(i).read());
-                i -= ((word >> j) & 1) as usize;
-            }
+    assert!(first <= base && base + width < q.len() && c < q.len());
+    if ones == width {
+        if first != base {
+            q.copy_within(first + 1..first + 1 + width, base + 1);
+        }
+    } else if ones == 0 {
+        let fill = q[c];
+        q[base + 1..=base + width].fill(fill);
+    } else {
+        let mut i = c;
+        for j in (0..width).rev() {
+            q[base + j + 1] = q[i];
+            i -= ((word >> j) & 1) as usize;
         }
     }
     first

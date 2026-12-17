@@ -121,11 +121,14 @@ impl Popcnt {
     pub fn invoke<R: KernelRunner>(self, runner: R) -> R::Output {
         #[target_feature(enable = "popcnt")]
         #[inline]
-        unsafe fn trampoline<R: KernelRunner>(runner: R, token: Popcnt) -> R::Output {
+        fn trampoline<R: KernelRunner>(runner: R, token: Popcnt) -> R::Output {
             runner.run(token)
         }
-        // SAFETY: `self` can only be constructed after `Popcnt::detect()`.
-        unsafe { trampoline(runner, self) }
+        #[expect(unsafe_code, reason = "POPCNT witness trampoline dispatch")]
+        // SAFETY: [cpu-feature] `self` can only be constructed after `Popcnt::detect()`.
+        unsafe {
+            trampoline(runner, self)
+        }
     }
 }
 
@@ -166,11 +169,14 @@ impl Avx2Popcnt {
     pub fn invoke<R: KernelRunner>(self, runner: R) -> R::Output {
         #[target_feature(enable = "avx2,popcnt")]
         #[inline]
-        unsafe fn trampoline<R: KernelRunner>(runner: R, token: Avx2Popcnt) -> R::Output {
+        fn trampoline<R: KernelRunner>(runner: R, token: Avx2Popcnt) -> R::Output {
             runner.run(token)
         }
-        // SAFETY: `self` can only be constructed after `Avx2Popcnt::detect()`.
-        unsafe { trampoline(runner, self) }
+        #[expect(unsafe_code, reason = "AVX2/POPCNT witness trampoline dispatch")]
+        // SAFETY: [cpu-feature] `self` can only be constructed after `Avx2Popcnt::detect()`.
+        unsafe {
+            trampoline(runner, self)
+        }
     }
 }
 
@@ -194,7 +200,7 @@ impl CpuToken for Avx2Popcnt {
 /// (non-microcoded) `bmi2` checked through [`crate::cpu::has_fast_bmi2`].
 #[cfg(target_arch = "x86_64")]
 #[derive(Debug, Clone, Copy)]
-pub struct Avx2FastBmi2(());
+pub struct Avx2FastBmi2(Bmi2BitOps);
 
 #[cfg(target_arch = "x86_64")]
 impl Avx2FastBmi2 {
@@ -203,10 +209,11 @@ impl Avx2FastBmi2 {
     #[inline]
     #[must_use]
     pub fn detect() -> Option<Self> {
-        (std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("popcnt")
-            && crate::cpu::has_fast_bmi2())
-        .then_some(Self(()))
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
+            Bmi2BitOps::new().map(Self)
+        } else {
+            None
+        }
     }
 
     /// Executes `runner` inside a
@@ -215,11 +222,14 @@ impl Avx2FastBmi2 {
     pub fn invoke<R: KernelRunner>(self, runner: R) -> R::Output {
         #[target_feature(enable = "avx2,popcnt,bmi2")]
         #[inline]
-        unsafe fn trampoline<R: KernelRunner>(runner: R, token: Avx2FastBmi2) -> R::Output {
+        fn trampoline<R: KernelRunner>(runner: R, token: Avx2FastBmi2) -> R::Output {
             runner.run(token)
         }
-        // SAFETY: `self` can only be constructed after `Avx2FastBmi2::detect()`.
-        unsafe { trampoline(runner, self) }
+        #[expect(unsafe_code, reason = "AVX2/POPCNT/BMI2 witness trampoline dispatch")]
+        // SAFETY: [cpu-feature] `self` can only be constructed after `Avx2FastBmi2::detect()`.
+        unsafe {
+            trampoline(runner, self)
+        }
     }
 }
 
@@ -236,20 +246,25 @@ impl CpuToken for Avx2FastBmi2 {
 
     #[inline(always)]
     fn bitops(self) -> Self::BitOps {
-        // SAFETY: `Avx2FastBmi2` is only built after `has_fast_bmi2()`.
-        unsafe { Bmi2BitOps::new_unchecked() }
+        self.0
     }
 
     #[inline(always)]
     fn pext_u64(self, src: u64, mask: u64) -> u64 {
-        // SAFETY: `Avx2FastBmi2` is only built after `has_fast_bmi2()`.
-        unsafe { pext_u64_bmi2(src, mask) }
+        #[expect(unsafe_code, reason = "BMI2 witness pext dispatch")]
+        // SAFETY: [cpu-feature] `Avx2FastBmi2` is only built after `has_fast_bmi2()`.
+        unsafe {
+            pext_u64_bmi2(src, mask)
+        }
     }
 
     #[inline(always)]
     fn pdep_u64(self, src: u64, mask: u64) -> u64 {
-        // SAFETY: `Avx2FastBmi2` is only built after `has_fast_bmi2()`.
-        unsafe { pdep_u64_bmi2(src, mask) }
+        #[expect(unsafe_code, reason = "BMI2 witness pdep dispatch")]
+        // SAFETY: [cpu-feature] `Avx2FastBmi2` is only built after `has_fast_bmi2()`.
+        unsafe {
+            pdep_u64_bmi2(src, mask)
+        }
     }
 }
 

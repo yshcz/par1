@@ -1,10 +1,14 @@
 //! Branchless and SIMD compress-store compaction kernels for slices selected
 //! by packed little-endian bitmasks.
 
+use std::mem::MaybeUninit;
+
+use par1_format::errors::Result;
 use par1_ir::bit::BitChunks;
 use par1_ir::{BitSlice, Pod};
 
 use crate::bitpack::low_bits;
+use crate::buffers::reserve;
 
 /// Words with at most this many valid rows are compacted one valid row at a
 /// time; denser ones use byte-indexed tables or SIMD permutes.
@@ -134,6 +138,7 @@ fn allow_simd() -> bool {
 /// # Panics
 ///
 /// Panics if the mask length differs from `values.len()`.
+#[expect(unsafe_code)]
 #[inline]
 pub fn compact_into<T: Copy, O: Copy>(
     values: &[T],
@@ -147,50 +152,158 @@ pub fn compact_into<T: Copy, O: Copy>(
             let chunks = mask.bit_chunks();
             let valid = mask.valid_count();
             out.reserve(valid);
-            let dst = out.spare_capacity_mut().as_mut_ptr().cast::<O>();
-            // SAFETY: `chunks` covers `values`, and the reserve makes `dst`
-            // writable for `valid` slots; `compact` panics if `valid` is smaller
-            // than the set-bit count, and the assertion below catches the
-            // reverse before `set_len`.
-            let written = unsafe { compact::<T, O, false>(&chunks, valid, values, dst, map) };
+            let spare = out.spare_capacity_mut();
+            let written = compact_map(&chunks, values, spare, map);
             assert_eq!(written, valid, "valid count larger than set bits");
-            // SAFETY: `compact` initialized the `valid` values after the length.
-            unsafe { out.set_len(out.len() + valid) };
+            // SAFETY: [local] `compact_map` initialized the first `written` slots of `spare`.
+            unsafe { out.set_len(out.len() + written) };
         }
         None => {
-            out.reserve(values.len());
-            let dst = out.spare_capacity_mut().as_mut_ptr().cast::<O>();
-            for (i, &v) in values.iter().enumerate() {
-                // SAFETY: `dst` is writable for `values.len()` elements.
-                unsafe { dst.add(i).write(map(v)) };
-            }
-            // SAFETY: all `values.len()` elements were initialized.
-            unsafe { out.set_len(out.len() + values.len()) };
+            out.extend(values.iter().copied().map(map));
         }
     }
 }
 
-/// Compacts the 64 `u32` lanes of `src` selected by `w` into `dst` and
-/// returns the number of lanes written.
-///
-/// # Safety
-///
-/// `dst.len()` must be at least 64 to accommodate SIMD overshoot writes past
-/// `w.count_ones()`.
+/// Compacts the 64 `u32` lanes of `src` selected by `w` into `dst` (which must
+/// hold at least 64 slots to accommodate SIMD overshoot writes) and returns the
+/// number of lanes written.
+#[expect(unsafe_code)]
 #[inline]
-pub(crate) unsafe fn compact_u32_word(w: u64, src: &[u32; 64], dst: &mut [u32]) -> usize {
-    debug_assert!(dst.len() >= 64);
+pub(crate) fn compact_u32_word(w: u64, src: &[u32; 64], dst: &mut [u32]) -> usize {
+    let dst: &mut [u32; 64] = (&mut dst[..64]).try_into().unwrap();
+    // SAFETY: [local] `MaybeUninit<u32>` matches `u32` layout and every write stores an initialized `u32`.
+    let out = unsafe { &mut *std::ptr::from_mut(dst).cast::<[MaybeUninit<u32>; 64]>() };
     #[cfg(target_arch = "x86_64")]
     if allow_simd() && crate::dispatch::has_avx2() {
-        // SAFETY: caller guarantees `dst` has at least 64 writable `u32` slots,
-        // `size_of::<u32>() == 4`, and `has_avx2()` confirmed AVX2 + POPCNT.
-        return unsafe { avx2::compact_word(w, src, dst.as_mut_ptr()) };
+        // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 + POPCNT support.
+        return unsafe { avx2::compact_word(w, src, out) };
     }
-    // SAFETY: caller guarantees `dst` has at least 64 writable `u32` slots, and
-    // the identity mapping preserves the representation of `u32`.
-    unsafe { compact_word::<u32, u32, true>(w, src, dst.as_mut_ptr(), &|v| v) }
+    compact_word::<u32, u32, true>(w, src, out, &|v| v)
 }
 
+/// Appends `selected` little-endian raw elements of width `size_of::<T>()`
+/// (`1`, `2`, `4`, `8`, or `16`) selected by `mask` from `input` into `out`.
+#[expect(unsafe_code)]
+#[inline]
+pub(crate) fn compact_append_le_bytes<T: Pod>(
+    input: &[u8],
+    mask: &BitChunks<'_>,
+    selected: usize,
+    out: &mut Vec<T>,
+) -> Result<()> {
+    const {
+        assert!(cfg!(target_endian = "little"));
+        assert!(matches!(size_of::<T>(), 1 | 2 | 4 | 8 | 16));
+    }
+    reserve(out, selected)?;
+    let spare = out.spare_capacity_mut();
+    let len = spare.len();
+    // SAFETY: [local] `spare` holds `len * size_of::<T>()` contiguous uninitialized bytes.
+    let dst_bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            spare.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+            len * size_of::<T>(),
+        )
+    };
+    let written = compact_copy_bytes_width(size_of::<T>(), input, mask, dst_bytes);
+    assert_eq!(written, selected, "valid count does not match set bits");
+    // SAFETY: [local] `compact_copy_bytes_width` initialized the first `written` elements of `spare`.
+    unsafe { out.set_len(out.len() + written) };
+    Ok(())
+}
+
+/// Appends `selected` mapped elements `f(v)` selected by `mask` from `values`
+/// into `out`.
+#[expect(unsafe_code)]
+#[inline]
+pub(crate) fn compact_append_mapped<T: Copy, O: Copy>(
+    values: &[T],
+    mask: &BitChunks<'_>,
+    selected: usize,
+    out: &mut Vec<O>,
+    f: impl Fn(T) -> O,
+) -> Result<()> {
+    reserve(out, selected)?;
+    let written = compact_map(mask, values, out.spare_capacity_mut(), f);
+    assert_eq!(written, selected, "valid count does not match set bits");
+    // SAFETY: [local] `compact_map` initialized the first `written` elements of spare capacity.
+    unsafe { out.set_len(out.len() + written) };
+    Ok(())
+}
+
+/// Safe writer appending compacted chunks directly into reserved `Vec` spare
+/// capacity while tracking the initialized prefix length.
+pub(crate) struct CompactWriter<'a, T> {
+    buf: &'a mut [MaybeUninit<T>],
+    len: usize,
+}
+
+impl<T> CompactWriter<'_, T> {
+    /// Number of initialized elements written so far.
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Appends a single initialized element.
+    #[inline(always)]
+    pub(crate) fn push(&mut self, value: T) {
+        self.buf[self.len].write(value);
+        self.len += 1;
+    }
+
+    /// Appends every element of `src` mapped through `f`.
+    #[inline(always)]
+    pub(crate) fn write_map<S: Copy>(&mut self, src: &[S], mut f: impl FnMut(S) -> T) {
+        let end = self.len + src.len();
+        for (d, &s) in self.buf[self.len..end].iter_mut().zip(src) {
+            d.write(f(s));
+        }
+        self.len = end;
+    }
+
+    /// Compacts the elements of `src` (at most 64) whose bits are set in `mask`
+    /// into the writer using SIMD dispatch certified by `token`.
+    #[inline(always)]
+    pub(crate) fn compact_word<C: crate::dispatch::CpuToken>(
+        &mut self,
+        src: &[T],
+        mask: u64,
+        token: C,
+    ) where
+        T: CompactPrimitive,
+    {
+        let ones = mask.count_ones() as usize;
+        let wrote = T::compact_chunk_with(src, mask, &mut self.buf[self.len..], token);
+        debug_assert_eq!(wrote, ones);
+        self.len += wrote;
+    }
+}
+
+/// Reserves `reserve_cap` spare slots in `out`, runs `f` against a
+/// [`CompactWriter`] covering full spare capacity (including slack for SIMD
+/// compress-store overshoot), and commits the written count.
+#[expect(unsafe_code)]
+#[inline(always)]
+pub(crate) fn extend_compacted<T: Copy, R>(
+    out: &mut Vec<T>,
+    reserve_cap: usize,
+    f: impl FnOnce(&mut CompactWriter<'_, T>) -> R,
+) -> Result<R> {
+    reserve(out, reserve_cap)?;
+    let base = out.len();
+    let mut writer = CompactWriter {
+        buf: out.spare_capacity_mut(),
+        len: 0,
+    };
+    let ret = f(&mut writer);
+    let written = writer.len();
+    // SAFETY: [invariant] `CompactWriter` only advances `len` after initializing slots `0..written`.
+    unsafe { out.set_len(base + written) };
+    Ok(ret)
+}
+
+#[expect(unsafe_code)]
 #[inline]
 fn compact_copy_with_count<T: Pod>(
     values: &[T],
@@ -200,31 +313,143 @@ fn compact_copy_with_count<T: Pod>(
 ) {
     out.reserve(selected);
     let spare = out.spare_capacity_mut();
-    let writable = spare.len();
-    let dst = spare.as_mut_ptr();
-    let written =
-        if align_of::<T>() == size_of::<T>() && matches!(size_of::<T>(), 1 | 2 | 4 | 8 | 16) {
-            // SAFETY: `T: Pod` guarantees padding-free layout with all bit patterns
-            // valid, `align == size` matches the integer width, and `dst` has
-            // `writable >= selected` disjoint slots.
-            unsafe {
-                compact_copy_width(
-                    size_of::<T>(),
-                    values.as_ptr().cast::<u8>(),
-                    values.len(),
-                    mask,
-                    writable,
-                    dst.cast::<u8>(),
-                )
-            }
-        } else {
-            // SAFETY: `mask` covers `values`, `dst` is writable for `writable`
-            // disjoint slots, and `compact` panics before writing past `writable`.
-            unsafe { compact::<T, T, true>(mask, writable, values, dst.cast::<T>(), |v| v) }
+    let written = if matches!(size_of::<T>(), 1 | 2 | 4 | 8 | 16) {
+        let len = spare.len();
+        // SAFETY: [local] `spare` holds `len * size_of::<T>()` contiguous uninitialized bytes.
+        let dst_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                spare.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                len * size_of::<T>(),
+            )
         };
+        compact_copy_bytes_width(size_of::<T>(), T::as_pod_bytes(values), mask, dst_bytes)
+    } else {
+        compact_copy(mask, values, spare)
+    };
     assert_eq!(written, selected, "valid count does not match set bits");
-    // SAFETY: `compact` initialized the `written` values after the length.
+    // SAFETY: [local] compaction initialized the first `written` slots of `spare`.
     unsafe { out.set_len(out.len() + written) };
+}
+
+/// Compacts elements of byte width `width` (`1`, `2`, `4`, `8`, or `16`)
+/// selected by `mask` from `src` into `dst`, returning how many were written.
+#[inline(never)]
+pub(crate) fn compact_copy_bytes_width(
+    width: usize,
+    src: &[u8],
+    mask: &BitChunks<'_>,
+    dst: &mut [MaybeUninit<u8>],
+) -> usize {
+    #[expect(unsafe_code)]
+    #[inline(always)]
+    fn go<const W: usize>(src: &[u8], mask: &BitChunks<'_>, dst: &mut [MaybeUninit<u8>]) -> usize {
+        let (src_u, rem) = src.as_chunks::<W>();
+        assert!(rem.is_empty());
+        let len = dst.len() / W;
+        // SAFETY: [local] `dst` holds `len * W` contiguous bytes (`align_of::<[u8; W]>() == 1`).
+        let dst_u = unsafe {
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<[u8; W]>>(), len)
+        };
+        compact_copy(mask, src_u, dst_u)
+    }
+    match width {
+        1 => compact_copy(mask, src, dst),
+        2 => go::<2>(src, mask, dst),
+        4 => go::<4>(src, mask, dst),
+        8 => go::<8>(src, mask, dst),
+        16 => go::<16>(src, mask, dst),
+        _ => unreachable!("unsupported compact width {width}"),
+    }
+}
+
+/// Appends the raw bytes of `f(v)` for each element `v` of `values` whose bit
+/// in `chunks` is set into `out`, verifying exactly `valid` elements are written.
+#[expect(unsafe_code)]
+#[inline]
+pub(crate) fn compact_append_mapped_bytes<T: Copy, O: Pod>(
+    values: &[T],
+    chunks: &BitChunks<'_>,
+    valid: usize,
+    out: &mut Vec<u8>,
+    f: impl Fn(T) -> O,
+) {
+    let width = size_of::<O>();
+    let bytes = valid
+        .checked_mul(width)
+        .expect("the selected values fit a buffer");
+    out.reserve(bytes);
+    let start = out.len();
+    let cap_elems = (out.capacity() - start) / width;
+    let spare = out.spare_capacity_mut();
+    let written = if align_of::<O>() == 1 {
+        // SAFETY: [local] `align_of::<O>() == 1` and `spare` is writable for `cap_elems` slots.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<MaybeUninit<O>>(), cap_elems)
+        };
+        compact_map(chunks, values, dst, f)
+    } else {
+        let (words, tail) = values.as_chunks::<64>();
+        let mut k = 0;
+        let mut write_one = |k: usize, v: O| {
+            let src = O::as_pod_bytes(std::slice::from_ref(&v));
+            for (d, &b) in spare[k * width..(k + 1) * width].iter_mut().zip(src) {
+                d.write(b);
+            }
+        };
+        for (mut m, rows) in chunks.iter().zip(words) {
+            assert!(
+                k + m.count_ones() as usize <= cap_elems,
+                "valid count smaller than set bits"
+            );
+            while m != 0 {
+                write_one(k, f(rows[m.trailing_zeros() as usize]));
+                k += 1;
+                m &= m - 1;
+            }
+        }
+        let mut m = chunks.remainder_bits();
+        assert!(
+            k + m.count_ones() as usize <= cap_elems,
+            "valid count smaller than set bits"
+        );
+        while m != 0 {
+            write_one(k, f(tail[m.trailing_zeros() as usize]));
+            k += 1;
+            m &= m - 1;
+        }
+        k
+    };
+    assert_eq!(written, valid, "valid count larger than set bits");
+    let written_bytes = written
+        .checked_mul(width)
+        .expect("the selected values fit a buffer");
+    // SAFETY: [local] compaction initialized `written * width == written_bytes` bytes after `start`.
+    unsafe { out.set_len(start + written_bytes) };
+}
+
+/// Appends the raw bytes of elements of width `width` (`1`, `2`, `4`, `8`, or
+/// `16`) selected by `chunks` from `src` into `out`, verifying `valid` elements
+/// are written.
+#[expect(unsafe_code)]
+#[inline]
+pub(crate) fn compact_append_bytes_width(
+    width: usize,
+    src: &[u8],
+    chunks: &BitChunks<'_>,
+    valid: usize,
+    out: &mut Vec<u8>,
+) {
+    let bytes = valid
+        .checked_mul(width)
+        .expect("the selected values fit a buffer");
+    out.reserve(bytes);
+    let written = compact_copy_bytes_width(width, src, chunks, out.spare_capacity_mut());
+    assert_eq!(written, valid, "valid count larger than set bits");
+    let written_bytes = written
+        .checked_mul(width)
+        .expect("the selected values fit a buffer");
+    // SAFETY: [local] `compact_copy_bytes_width` initialized `written * width == written_bytes` spare bytes.
+    unsafe { out.set_len(out.len() + written_bytes) };
 }
 
 /// Appends the values selected by `mask` in order, without converting them.
@@ -265,6 +490,10 @@ pub fn compact_mask_copy_into<T: Pod>(values: &[T], mask: BitSlice<'_>, out: &mu
 /// - `dst` must be valid for writes of `writable * width` bytes, where
 ///   `writable` is at least the number of set bits in `mask`.
 #[inline(never)]
+#[expect(
+    unsafe_code,
+    reason = "compatibility wrapper for raw-pointer compaction caller"
+)]
 pub unsafe fn compact_copy_width(
     width: usize,
     src: *const u8,
@@ -273,72 +502,54 @@ pub unsafe fn compact_copy_width(
     writable: usize,
     dst: *mut u8,
 ) -> usize {
-    // SAFETY: caller verified `src` and `dst` are aligned to `width`, disjoint,
-    // cover `len` / `writable` initialized/writable slots, and `width` is in `{1,2,4,8,16}`.
-    unsafe {
-        match width {
-            1 => compact::<u8, u8, true>(
-                mask,
-                writable,
-                std::slice::from_raw_parts(src, len),
-                dst,
-                |v| v,
-            ),
-            2 => compact::<u16, u16, true>(
-                mask,
-                writable,
-                std::slice::from_raw_parts(src.cast(), len),
-                dst.cast(),
-                |v| v,
-            ),
-            4 => compact::<u32, u32, true>(
-                mask,
-                writable,
-                std::slice::from_raw_parts(src.cast(), len),
-                dst.cast(),
-                |v| v,
-            ),
-            8 => compact::<u64, u64, true>(
-                mask,
-                writable,
-                std::slice::from_raw_parts(src.cast(), len),
-                dst.cast(),
-                |v| v,
-            ),
-            16 => compact::<u128, u128, true>(
-                mask,
-                writable,
-                std::slice::from_raw_parts(src.cast(), len),
-                dst.cast(),
-                |v| v,
-            ),
-            _ => unreachable!("unsupported compact width {width}"),
-        }
-    }
+    // SAFETY: [caller] `src` holds `len * width` initialized bytes and `dst`
+    // holds `writable * width` disjoint writable bytes.
+    let (src_bytes, dst_bytes) = unsafe {
+        (
+            std::slice::from_raw_parts(src, len * width),
+            std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), writable * width),
+        )
+    };
+    compact_copy_bytes_width(width, src_bytes, mask, dst_bytes)
 }
 
 pub(crate) fn count_set_bits(chunks: &BitChunks<'_>) -> usize {
     chunks.count_ones()
 }
 
-/// Writes `f(v)` to `dst`, in order, for each value `v` of `src` whose bit in
-/// `chunks` is set, and returns the number written. May also write values
-/// beyond that count, but only within `writable` slots.
-///
-/// # Safety
-///
-/// `chunks` has one bit per value of `src`, and `dst` is writable, unaligned,
-/// for `writable` values without overlapping `src`. With `COPY`, the bytes of
-/// `f(v)` are those of `v`. If `writable` is smaller than the number of set
-/// bits, this function panics before writing out of bounds.
+/// Copies each value of `src` whose bit in `chunks` is set into `dst` in order,
+/// returning how many values were written. May write beyond that count within `dst`.
 #[inline]
-pub(crate) unsafe fn compact<T: Copy, O: Copy, const COPY: bool>(
+pub(crate) fn compact_copy<T: Pod>(
     chunks: &BitChunks<'_>,
-    writable: usize,
     src: &[T],
-    dst: *mut O,
+    dst: &mut [MaybeUninit<T>],
+) -> usize {
+    compact_inner::<T, T, true>(chunks, src, dst, |v| v)
+}
+
+/// Writes `f(v)` to `dst`, in order, for each value `v` of `src` whose bit in
+/// `chunks` is set, returning how many values were written. May write beyond
+/// that count within `dst`.
+#[inline]
+pub(crate) fn compact_map<T: Copy, O: Copy>(
+    chunks: &BitChunks<'_>,
+    src: &[T],
+    dst: &mut [MaybeUninit<O>],
     f: impl Fn(T) -> O,
 ) -> usize {
+    compact_inner::<T, O, false>(chunks, src, dst, f)
+}
+
+#[expect(unsafe_code)]
+#[inline(always)]
+fn compact_inner<T: Copy, O: Copy, const COPY: bool>(
+    chunks: &BitChunks<'_>,
+    src: &[T],
+    dst: &mut [MaybeUninit<O>],
+    f: impl Fn(T) -> O,
+) -> usize {
+    assert_eq!(src.len(), chunks.chunk_len() * 64 + chunks.remainder_len());
     #[cfg(target_arch = "x86_64")]
     if COPY
         && size_of::<T>() == size_of::<O>()
@@ -346,41 +557,42 @@ pub(crate) unsafe fn compact<T: Copy, O: Copy, const COPY: bool>(
         && allow_simd()
         && crate::dispatch::has_avx2()
     {
-        // SAFETY: `has_avx2()` confirmed AVX2 + POPCNT, `size_of::<T>()` is 4
-        // or 8, and `COPY` guarantees `f(v)` preserves the bytes of `v`.
+        // SAFETY: [local] `COPY` is only set by `compact_copy` where `T == O: Pod` with size 4 or 8;
+        // [cpu-feature] `has_avx2()` confirmed AVX2 + POPCNT support.
         return unsafe {
             match size_of::<T>() {
                 4 => avx2::compact4(
                     chunks,
-                    writable,
                     std::slice::from_raw_parts(src.as_ptr().cast::<[u8; 4]>(), src.len()),
-                    dst.cast::<[u8; 4]>(),
+                    std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()),
                 ),
                 _ => avx2::compact8(
                     chunks,
-                    writable,
                     std::slice::from_raw_parts(src.as_ptr().cast::<[u8; 8]>(), src.len()),
-                    dst.cast::<[u8; 8]>(),
+                    std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()),
                 ),
             }
         };
     }
 
     let (words, tail) = src.as_chunks::<64>();
+    let writable = dst.len();
+    let dst_ptr = dst.as_mut_ptr();
     let mut k = 0;
 
     for (w, rows) in chunks.iter().zip(words) {
         k += if writable - k >= 64 {
-            // SAFETY: `dst` has at least 64 writable values after `k`, and
-            // `COPY` holds as guaranteed by the caller.
-            unsafe { compact_word::<T, O, COPY>(w, rows, dst.add(k), &f) }
+            // SAFETY: [local] `k <= writable` and `writable - k >= 64` leaves 64 writable slots at `k`.
+            let out64 = unsafe { &mut *dst_ptr.add(k).cast::<[MaybeUninit<O>; 64]>() };
+            compact_word::<T, O, COPY>(w, rows, out64, &f)
         } else {
             assert!(
                 k + w.count_ones() as usize <= writable,
                 "valid count smaller than set bits"
             );
-            // SAFETY: `k + w.count_ones() <= writable`.
-            unsafe { compact_exact(w, rows, dst.add(k), &f) }
+            // SAFETY: [local] `k <= writable` and `k + w.count_ones() <= writable` is asserted above.
+            let rem = unsafe { std::slice::from_raw_parts_mut(dst_ptr.add(k), writable - k) };
+            compact_exact(w, rows, rem, &f)
         };
     }
 
@@ -389,28 +601,33 @@ pub(crate) unsafe fn compact<T: Copy, O: Copy, const COPY: bool>(
         k + w.count_ones() as usize <= writable,
         "valid count smaller than set bits"
     );
-    // SAFETY: `k + w.count_ones() <= writable`.
-    k + unsafe { compact_exact(w, tail, dst.add(k), &f) }
+    // SAFETY: [local] `k <= writable` and `k + w.count_ones() <= writable` is asserted above.
+    let rem = unsafe { std::slice::from_raw_parts_mut(dst_ptr.add(k), writable - k) };
+    k + compact_exact(w, tail, rem, &f)
 }
 
 /// Writes `f(v)` to `dst`, in order, for each value `v` of `rows` whose bit
 /// is set in `w`, without overshoot, and returns how many it wrote.
-///
-/// # Safety
-///
-/// `dst` is writable, unaligned, for `w.count_ones()` values.
+#[expect(unsafe_code)]
 #[inline(always)]
-unsafe fn compact_exact<T: Copy, O: Copy>(
+fn compact_exact<T: Copy, O: Copy>(
     w: u64,
     rows: &[T],
-    dst: *mut O,
+    dst: &mut [MaybeUninit<O>],
     f: &impl Fn(T) -> O,
 ) -> usize {
+    let count = w.count_ones() as usize;
+    assert!(count <= dst.len());
+    if w != 0 {
+        assert!((63 - w.leading_zeros() as usize) < rows.len());
+    }
+    let dst_ptr = dst.as_mut_ptr().cast::<O>();
     let (mut m, mut k) = (w, 0);
     while m != 0 {
         let j = m.trailing_zeros() as usize;
-        // SAFETY: `k` counts the set bits of `w` below `j`.
-        unsafe { dst.add(k).write_unaligned(f(rows[j])) };
+        // SAFETY: [local] entry asserts bound both `j < rows.len()` for every set bit
+        // and `k < count <= dst.len()`.
+        unsafe { dst_ptr.add(k).write(f(*rows.get_unchecked(j))) };
         k += 1;
         m &= m - 1;
     }
@@ -419,30 +636,26 @@ unsafe fn compact_exact<T: Copy, O: Copy>(
 
 /// Writes `f(v)` for each value `v` of `rows` whose bit is set in `w` to
 /// `dst` in order, returning how many it wrote. May write up to 64 slots total.
-///
-/// # Safety
-///
-/// `dst` is writable, unaligned, for 64 values. With `COPY`, the bytes of
-/// `f(v)` are those of `v`.
+#[expect(unsafe_code)]
 #[inline(always)]
-unsafe fn compact_word<T: Copy, O: Copy, const COPY: bool>(
+fn compact_word<T: Copy, O: Copy, const COPY: bool>(
     w: u64,
     rows: &[T; 64],
-    dst: *mut O,
+    dst: &mut [MaybeUninit<O>; 64],
     f: &impl Fn(T) -> O,
 ) -> usize {
+    let dst_ptr = dst.as_mut_ptr().cast::<O>();
     if w == u64::MAX {
         for (j, &v) in rows.iter().enumerate() {
-            // SAFETY: `j < 64`.
-            unsafe { dst.add(j).write_unaligned(f(v)) };
+            // SAFETY: [local] `rows` and `dst` both have length 64.
+            unsafe { dst_ptr.add(j).write_unaligned(f(v)) };
         }
         return 64;
     }
 
     let n = w.count_ones();
     if n <= SPARSE_WORD {
-        // SAFETY: `n <= 64`.
-        return unsafe { compact_exact(w, rows, dst, f) };
+        return compact_exact(w, rows, dst, f);
     }
 
     // For 16-byte descriptors (such as `Utf8View`) with few contiguous runs,
@@ -450,18 +663,16 @@ unsafe fn compact_word<T: Copy, O: Copy, const COPY: bool>(
     if COPY && size_of::<T>() == 16 && size_of::<O>() == 16 && (w & !(w << 1)).count_ones() <= 8 {
         let mut m = w;
         let mut k = 0;
+        let src_b = rows.as_ptr().cast::<u8>();
+        let dst_b = dst.as_mut_ptr().cast::<u8>();
         while m != 0 {
             let start = m.trailing_zeros() as usize;
             let shifted = m >> start;
             let run = shifted.trailing_ones() as usize;
-            // SAFETY: `start + run <= 64`, `k + run <= 64`, `COPY` preserves
-            // representation, and `rows`/`dst` do not overlap.
+            // SAFETY: [local] `COPY` holds only for `T == O: Pod` of size 16; `start + run <= 64`
+            // and `k + run <= 64` stay within the disjoint 64-element input and output arrays.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    rows.as_ptr().add(start).cast::<u8>(),
-                    dst.add(k).cast::<u8>(),
-                    run * 16,
-                );
+                std::ptr::copy_nonoverlapping(src_b.add(start * 16), dst_b.add(k * 16), run * 16);
             }
             k += run;
             if start + run >= 64 {
@@ -476,16 +687,28 @@ unsafe fn compact_word<T: Copy, O: Copy, const COPY: bool>(
     // not for 8-byte lanes.
     #[cfg(target_arch = "aarch64")]
     if COPY && size_of::<T>() == 4 && size_of::<O>() == 4 && allow_simd() {
-        // SAFETY: `rows` and the 64 slots at `dst` cover 256 bytes.
-        return unsafe { neon::compact_word_4(w, rows.as_ptr().cast(), dst.cast()) };
+        // SAFETY: [local] `COPY` is only set when `T == O: Pod` and size is 4 (256 bytes total).
+        let (src_b, dst_b) = unsafe {
+            (
+                &*rows.as_ptr().cast::<[u8; 256]>(),
+                &mut *dst.as_mut_ptr().cast::<[MaybeUninit<u8>; 256]>(),
+            )
+        };
+        return neon::compact_word_4(w, src_b, dst_b);
     }
 
+    let dst_ptr = dst.as_mut_ptr().cast::<O>();
     let mut k = 0;
     for (&b, eight) in w.to_le_bytes().iter().zip(rows.as_chunks::<8>().0) {
         let at = &SET_BITS[b as usize];
-        for (j, &idx) in at.iter().enumerate() {
-            // SAFETY: `k` is at most the position of `eight[0]` in `rows`.
-            unsafe { dst.add(k + j).write_unaligned(f(eight[idx as usize])) };
+        // SAFETY: [local] every entry of `SET_BITS[b]` is in `0..8`, and before byte `byte_i`
+        // (`0..8`) at most `8 * byte_i` prior bits were set, so `k + j < 64 == dst.len()`.
+        unsafe {
+            for (j, &idx) in at.iter().enumerate() {
+                dst_ptr
+                    .add(k + j)
+                    .write(f(*eight.get_unchecked(idx as usize)));
+            }
         }
         k += b.count_ones() as usize;
     }
@@ -496,28 +719,30 @@ unsafe fn compact_word<T: Copy, O: Copy, const COPY: bool>(
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use std::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
+    use std::mem::MaybeUninit;
 
     use super::COMPACT_LUT_4X32;
 
     const NIBBLE_ONES: u64 = 0x4332_3221_3221_2110;
 
-    /// Copies the 4-byte values at `src` whose bit is set in `w` to `dst` in
+    /// Copies the 4-byte values of `src` whose bit is set in `w` to `dst` in
     /// order, returning the count copied. May write up to 256 bytes total.
-    ///
-    /// # Safety
-    ///
-    /// `src` is readable and `dst` writable for 256 bytes.
+    #[expect(unsafe_code)]
     #[inline(always)]
-    pub(super) unsafe fn compact_word_4(w: u64, src: *const u8, dst: *mut u8) -> usize {
+    pub(super) fn compact_word_4(
+        w: u64,
+        src: &[u8; 256],
+        dst: &mut [MaybeUninit<u8>; 256],
+    ) -> usize {
+        let dst_ptr = dst.as_mut_ptr().cast::<u8>();
         let mut k = 0;
-        for i in 0..16 {
+        for (i, chunk) in src.as_chunks::<16>().0.iter().enumerate() {
             let m = (w >> (4 * i)) as usize & 15;
-            // SAFETY: NEON is baseline on aarch64; reads cover `16 * i..16 * (i + 1)`
-            // and writes start at `4 * k <= 16 * i` within 256 bytes.
+            // SAFETY: [cpu-feature] NEON is baseline on aarch64; [local] `chunk` is 16 bytes and `4 * k <= 16 * i <= 240`.
             unsafe {
-                let v = vld1q_u8(src.add(16 * i));
+                let v = vld1q_u8(chunk.as_ptr());
                 let lanes = vld1q_u8(COMPACT_LUT_4X32.0[m].as_ptr());
-                vst1q_u8(dst.add(4 * k), vqtbl1q_u8(v, lanes));
+                vst1q_u8(dst_ptr.add(4 * k), vqtbl1q_u8(v, lanes));
             }
             k += (NIBBLE_ONES >> (4 * m)) as usize & 15;
         }
@@ -530,55 +755,46 @@ mod avx2 {
     use std::arch::x86_64::{
         __m256i, _mm_loadl_epi64, _mm256_cvtepu8_epi32, _mm256_permutevar8x32_epi32,
     };
+    use std::mem::MaybeUninit;
 
     use par1_ir::bit::BitChunks;
 
     use super::{COMPACT_LUT_4X64, SET_BITS, SPARSE_WORD, compact_exact};
 
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn compact4(
+    pub(super) fn compact4(
         chunks: &BitChunks<'_>,
-        writable: usize,
         src: &[[u8; 4]],
-        dst: *mut [u8; 4],
+        dst: &mut [MaybeUninit<[u8; 4]>],
     ) -> usize {
-        // SAFETY: forwarded from caller.
-        unsafe { compact(chunks, writable, src, dst) }
+        compact(chunks, src, dst)
     }
 
     #[target_feature(enable = "avx2,popcnt")]
-    pub(super) unsafe fn compact8(
+    pub(super) fn compact8(
         chunks: &BitChunks<'_>,
-        writable: usize,
         src: &[[u8; 8]],
-        dst: *mut [u8; 8],
+        dst: &mut [MaybeUninit<[u8; 8]>],
     ) -> usize {
-        // SAFETY: forwarded from caller.
-        unsafe { compact(chunks, writable, src, dst) }
+        compact(chunks, src, dst)
     }
 
     #[target_feature(enable = "avx2,popcnt")]
     #[inline]
-    unsafe fn compact<T: Copy>(
-        chunks: &BitChunks<'_>,
-        writable: usize,
-        src: &[T],
-        dst: *mut T,
-    ) -> usize {
+    fn compact<T: Copy>(chunks: &BitChunks<'_>, src: &[T], dst: &mut [MaybeUninit<T>]) -> usize {
         let (words, tail) = src.as_chunks::<64>();
+        let writable = dst.len();
         let mut k = 0;
 
         for (w, rows) in chunks.iter().zip(words) {
-            k += if writable - k >= 64 {
-                // SAFETY: `dst` has at least 64 writable values after `k`.
-                unsafe { compact_word(w, rows, dst.add(k)) }
+            k += if let Some(out64) = dst[k..].first_chunk_mut::<64>() {
+                compact_word(w, rows, out64)
             } else {
                 assert!(
                     k + w.count_ones() as usize <= writable,
                     "valid count smaller than set bits"
                 );
-                // SAFETY: `k + w.count_ones() <= writable`.
-                unsafe { compact_exact(w, rows, dst.add(k), &|v| v) }
+                compact_exact(w, rows, &mut dst[k..], &|v| v)
             };
         }
 
@@ -587,40 +803,38 @@ mod avx2 {
             k + w.count_ones() as usize <= writable,
             "valid count smaller than set bits"
         );
-        // SAFETY: `k + w.count_ones() <= writable`.
-        k + unsafe { compact_exact(w, tail, dst.add(k), &|v| v) }
+        k + compact_exact(w, tail, &mut dst[k..], &|v| v)
     }
 
+    #[expect(unsafe_code)]
     #[target_feature(enable = "avx2,popcnt")]
     #[inline]
-    pub(super) unsafe fn compact_word<T: Copy>(w: u64, rows: &[T; 64], dst: *mut T) -> usize {
+    pub(super) fn compact_word<T: Copy>(
+        w: u64,
+        rows: &[T; 64],
+        dst: &mut [MaybeUninit<T>; 64],
+    ) -> usize {
+        const { assert!(size_of::<T>() == 4 || size_of::<T>() == 8) };
         if w == u64::MAX {
-            // SAFETY: `dst` is writable for 64 non-overlapping values.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    rows.as_ptr().cast::<u8>(),
-                    dst.cast::<u8>(),
-                    size_of::<[T; 64]>(),
-                );
+            for (d, &v) in dst.iter_mut().zip(rows) {
+                d.write(v);
             }
             return 64;
         }
 
         let n = w.count_ones();
         if n <= SPARSE_WORD {
-            // SAFETY: `n <= 64`.
-            return unsafe { compact_exact(w, rows, dst, &|v| v) };
+            return compact_exact(w, rows, dst, &|v| v);
         }
 
-        let (src, dst) = (rows.as_ptr().cast::<u8>(), dst.cast::<u8>());
+        let (src, dst_ptr) = (rows.as_ptr().cast::<u8>(), dst.as_mut_ptr().cast::<u8>());
         let bits = if size_of::<T>() == 4 { 8 } else { 4 };
         let mut at = 0;
         for i in 0..64 / bits {
             let m = (w >> (bits * i)) as usize & ((1 << bits) - 1);
-            // SAFETY: reads stay within the 64 values of `rows`, writes start
-            // at byte `at <= 32 * i` within `dst`, and both tables are sized
-            // (and `COMPACT_LUT_4X64` 32-byte aligned) for `m`.
-            unsafe {
+            // SAFETY: [local] reads stay within `rows` (`64 * size_of::<T>()` bytes) and
+            // `at <= 32 * i`, leaving at least 32 writable bytes in `dst`.
+            let (v, lanes) = unsafe {
                 let v = src.add(32 * i).cast::<__m256i>().read_unaligned();
                 let lanes = if size_of::<T>() == 4 {
                     _mm256_cvtepu8_epi32(_mm_loadl_epi64(SET_BITS[m].as_ptr().cast()))
@@ -629,9 +843,11 @@ mod avx2 {
                         .cast::<__m256i>()
                         .read()
                 };
-                let packed = _mm256_permutevar8x32_epi32(v, lanes);
-                dst.add(at).cast::<__m256i>().write_unaligned(packed);
-            }
+                (v, lanes)
+            };
+            let packed = _mm256_permutevar8x32_epi32(v, lanes);
+            // SAFETY: [local] `at + 32 <= size_of::<[T; 64]>()`.
+            unsafe { dst_ptr.add(at).cast::<__m256i>().write_unaligned(packed) };
             at += m.count_ones() as usize * size_of::<T>();
         }
 
@@ -650,6 +866,7 @@ mod avx2 {
 /// - `mask_word` must have zero bits at positions `>= values.len()`.
 /// - `dst` must be writable for at least `mask_word.count_ones() as usize`
 ///   elements and must not overlap `values`.
+#[expect(unsafe_code)]
 #[inline(always)]
 unsafe fn compact_chunk_scalar<T: Copy>(values: &[T], mut mask_word: u64, dst: *mut T) -> usize {
     debug_assert!(values.len() <= 64);
@@ -657,7 +874,7 @@ unsafe fn compact_chunk_scalar<T: Copy>(values: &[T], mut mask_word: u64, dst: *
         return 0;
     }
     if values.len() == 64 && mask_word == u64::MAX {
-        // SAFETY: caller guarantees `dst` has room for 64 elements and does
+        // SAFETY: [caller] caller guarantees `dst` has room for 64 elements and does
         // not overlap `values`.
         unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), dst, 64) };
         return 64;
@@ -667,7 +884,7 @@ unsafe fn compact_chunk_scalar<T: Copy>(values: &[T], mut mask_word: u64, dst: *
     while mask_word != 0 {
         let bit = mask_word.trailing_zeros() as usize;
         mask_word &= mask_word - 1;
-        // SAFETY: caller guarantees `bit < values.len()` and `written < popcount`.
+        // SAFETY: [caller] caller guarantees `bit < values.len()` and `written < popcount`.
         unsafe { dst.add(written).write(src.add(bit).read()) };
         written += 1;
     }
@@ -686,6 +903,7 @@ macro_rules! define_compact_chunk64 {
         step: |$src:ident, $dst_u8:ident, $g:ident, $bits:ident, $written:ident| $step:block
     ) => {
         $(#[$meta])*
+        #[expect(unsafe_code)]
         #[inline]
         unsafe fn $fn_name(
             values: &[$u; 64],
@@ -693,7 +911,7 @@ macro_rules! define_compact_chunk64 {
             dst: *mut $u,
             spare_cap: usize,
         ) -> usize {
-            // SAFETY: target feature guaranteed by caller/attribute; `values`
+            // SAFETY: [caller] target feature guaranteed by caller/attribute; `values`
             // holds 64 elements and wide SIMD stores are guarded by
             // `written + $lanes <= spare_cap`.
             unsafe {
@@ -878,6 +1096,7 @@ fn compact_count_and_last(len: usize, mask_words: &[u64]) -> (usize, u64) {
 
 macro_rules! define_compact_unit {
     ($chunk_fn:ident, $blocks_fn:ident, $u:ty, $avx2:ident $(, $neon:ident)?) => {
+        #[expect(unsafe_code)]
         #[inline(always)]
         unsafe fn $chunk_fn(
             values: &[$u],
@@ -891,7 +1110,7 @@ macro_rules! define_compact_unit {
                 return 0;
             }
             if values.len() == 64 && mask_word == u64::MAX {
-                // SAFETY: caller guarantees `spare_cap >= 64` and non-overlap.
+                // SAFETY: [caller] caller guarantees `spare_cap >= 64` and non-overlap.
                 unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), dst, 64) };
                 return 64;
             }
@@ -901,60 +1120,60 @@ macro_rules! define_compact_unit {
                 let _ = block;
                 #[cfg(all(target_arch = "x86_64", not(miri)))]
                 if use_avx2 {
-                    // SAFETY: caller certified AVX2 before setting `use_avx2`.
+                    // SAFETY: [caller] caller certified AVX2 before setting `use_avx2`.
                     return unsafe { $avx2(block, mask_word, dst, spare_cap) };
                 }
                 $(
                     #[cfg(all(target_arch = "aarch64", not(miri)))]
                     {
-                        // SAFETY: baseline NEON on aarch64; caller upholds `dst`/`spare_cap`.
+                        // SAFETY: [caller] baseline NEON on aarch64; caller upholds `dst`/`spare_cap`.
                         return unsafe { $neon(block, mask_word, dst, spare_cap) };
                     }
                 )?
             }
             let _ = spare_cap;
-            // SAFETY: caller guarantees `dst` room and mask bounds.
+            // SAFETY: [caller] caller guarantees `dst` room and mask bounds.
             unsafe { compact_chunk_scalar(values, mask_word, dst) }
         }
 
+        #[expect(unsafe_code)]
         #[inline(never)]
         unsafe fn $blocks_fn(
             values: &[$u],
             mask_words: &[u64],
             last_word: u64,
-            dst: *mut $u,
-            spare_cap: usize,
+            dst: &mut [MaybeUninit<$u>],
         ) -> usize {
             struct Runner<'a> {
                 values: &'a [$u],
                 mask_words: &'a [u64],
                 last_word: u64,
-                dst: *mut $u,
-                spare_cap: usize,
+                dst: &'a mut [MaybeUninit<$u>],
             }
             impl crate::dispatch::KernelRunner for Runner<'_> {
                 type Output = usize;
 
                 #[inline(always)]
                 fn run<C: crate::dispatch::CpuToken>(self, _token: C) -> usize {
-                    let mut dst = self.dst;
+                    let spare_cap = self.dst.len();
+                    let mut dst = self.dst.as_mut_ptr().cast::<$u>();
                     let mut written = 0usize;
                     let (blocks, tail) = self.values.as_chunks::<64>();
                     for (block, &w) in blocks.iter().zip(&self.mask_words[..blocks.len()]) {
                         if w == 0 {
                             continue;
                         }
-                        // SAFETY: `dst` holds `spare_cap - written >= remaining_selected`,
+                        // SAFETY: [local] `dst` holds `spare_cap - written >= remaining_selected`,
                         // `block` has 64 elements, and `C::HAS_AVX2` certifies AVX2.
                         let n = unsafe {
-                            $chunk_fn(block, w, dst, self.spare_cap - written, C::HAS_AVX2)
+                            $chunk_fn(block, w, dst, spare_cap - written, C::HAS_AVX2)
                         };
-                        // SAFETY: `written + n <= spare_cap`.
+                        // SAFETY: [local] `written + n <= spare_cap`.
                         dst = unsafe { dst.add(n) };
                         written += n;
                     }
                     if !tail.is_empty() && self.last_word != 0 {
-                        // SAFETY: `last_word` is masked to `tail.len()` bits.
+                        // SAFETY: [local] `last_word` is masked to `tail.len()` bits.
                         written += unsafe { compact_chunk_scalar(tail, self.last_word, dst) };
                     }
                     written
@@ -966,7 +1185,6 @@ macro_rules! define_compact_unit {
                     mask_words,
                     last_word,
                     dst,
-                    spare_cap,
                 };
                 when cfg!(not(miri)) => Avx2Popcnt,
                 Baseline
@@ -1003,43 +1221,24 @@ define_compact_unit!(
     compact_chunk64_avx2_64
 );
 
-/// Primitive types supporting register-resident SIMD compress-store compaction.
-pub trait CompactPrimitive: Pod {
-    /// Compacts up to 64 elements selected by `mask_word` directly into `dst`,
-    /// returning `mask_word.count_ones() as usize`.
-    ///
-    /// Performs runtime feature detection on each invocation; multi-chunk loops
-    /// should hoist [`crate::dispatch_tiers!`] and call
-    /// [`Self::compact_chunk_with`] instead.
-    ///
-    /// # Safety
-    ///
-    /// - `values.len() <= 64` and `mask_word` has zero bits at positions
-    ///   `>= values.len()`.
-    /// - `dst` is writable for `spare_cap >= mask_word.count_ones() as usize`
-    ///   elements and does not overlap `values`.
-    unsafe fn compact_chunk_into(
-        values: &[Self],
-        mask_word: u64,
-        dst: *mut Self,
-        spare_cap: usize,
-    ) -> usize;
+mod sealed {
+    pub trait Sealed {}
+}
 
+/// Primitive types supporting register-resident SIMD compress-store compaction.
+pub trait CompactPrimitive: Pod + sealed::Sealed {
     /// Compacts up to 64 elements selected by `mask_word` directly into `dst`
     /// using capability witness `token` without repeating runtime feature
     /// checks, returning `mask_word.count_ones() as usize`.
     ///
-    /// # Safety
+    /// # Panics
     ///
-    /// - `values.len() <= 64` and `mask_word` has zero bits at positions
-    ///   `>= values.len()`.
-    /// - `dst` is writable for `spare_cap >= mask_word.count_ones() as usize`
-    ///   elements and does not overlap `values`.
-    unsafe fn compact_chunk_with<C: crate::dispatch::CpuToken>(
+    /// Panics if `values.len() > 64`, `mask_word` has set bits at positions
+    /// `>= values.len()`, or `dst.len() < mask_word.count_ones() as usize`.
+    fn compact_chunk_with<C: crate::dispatch::CpuToken>(
         values: &[Self],
         mask_word: u64,
-        dst: *mut Self,
-        spare_cap: usize,
+        dst: &mut [MaybeUninit<Self>],
         token: C,
     ) -> usize;
 
@@ -1054,68 +1253,42 @@ pub trait CompactPrimitive: Pod {
 
 macro_rules! impl_compact_primitive {
     ($t:ty, $u:ty, $chunk_fn:ident, $blocks_fn:ident) => {
+        impl sealed::Sealed for $t {}
+
+        #[expect(unsafe_code)]
         impl CompactPrimitive for $t {
-            #[inline]
-            unsafe fn compact_chunk_into(
-                values: &[Self],
-                mask_word: u64,
-                dst: *mut Self,
-                spare_cap: usize,
-            ) -> usize {
-                struct Runner<'a> {
-                    values: &'a [$t],
-                    mask_word: u64,
-                    dst: *mut $t,
-                    spare_cap: usize,
-                }
-                impl crate::dispatch::KernelRunner for Runner<'_> {
-                    type Output = usize;
-
-                    #[inline(always)]
-                    fn run<C: crate::dispatch::CpuToken>(self, token: C) -> usize {
-                        // SAFETY: forwarded from `compact_chunk_into` caller.
-                        unsafe {
-                            <$t as CompactPrimitive>::compact_chunk_with(
-                                self.values,
-                                self.mask_word,
-                                self.dst,
-                                self.spare_cap,
-                                token,
-                            )
-                        }
-                    }
-                }
-                crate::dispatch_tiers!(
-                    Runner {
-                        values,
-                        mask_word,
-                        dst,
-                        spare_cap,
-                    };
-                    when cfg!(not(miri)) => Avx2Popcnt,
-                    Baseline
-                )
-            }
-
             #[inline(always)]
-            unsafe fn compact_chunk_with<C: crate::dispatch::CpuToken>(
+            fn compact_chunk_with<C: crate::dispatch::CpuToken>(
                 values: &[Self],
                 mask_word: u64,
-                dst: *mut Self,
-                spare_cap: usize,
+                dst: &mut [MaybeUninit<Self>],
                 _token: C,
             ) -> usize {
                 const {
                     assert!(size_of::<$t>() == size_of::<$u>());
                     assert!(align_of::<$t>() == align_of::<$u>());
                 }
-                // SAFETY: `$t` and `$u` are `Pod` with matching size and
+                let spare_cap = dst.len();
+                let ones = mask_word.count_ones() as usize;
+                assert!(
+                    values.len() <= 64
+                        && (values.len() == 64 || (mask_word >> values.len()) == 0)
+                        && spare_cap >= ones
+                );
+                // SAFETY: [local] `$t` and `$u` are `Pod` with matching size and
                 // alignment, `C::HAS_AVX2` certifies AVX2 (gated on `not(miri)`
-                // inside `$chunk_fn`), and the caller upholds slice/dst bounds.
+                // inside `$chunk_fn`), `dst` is disjoint from `values`, and slice/dst
+                // bounds were asserted above.
                 unsafe {
                     let src =
                         std::slice::from_raw_parts(values.as_ptr().cast::<$u>(), values.len());
-                    $chunk_fn(src, mask_word, dst.cast::<$u>(), spare_cap, C::HAS_AVX2)
+                    $chunk_fn(
+                        src,
+                        mask_word,
+                        dst.as_mut_ptr().cast::<$u>(),
+                        spare_cap,
+                        C::HAS_AVX2,
+                    )
                 }
             }
 
@@ -1134,19 +1307,17 @@ macro_rules! impl_compact_primitive {
                 out.reserve(total + 8);
                 let spare = out.spare_capacity_mut();
                 let spare_cap = spare.len();
-                // SAFETY: `$t` and `$u` share size and alignment, `spare` is
+                // SAFETY: [local] `$t` and `$u` share size and alignment, `spare` is
                 // disjoint from `values` with `spare_cap >= total + 8`, and
                 // `$blocks_fn` initializes exactly `total` elements.
                 unsafe {
                     let src =
                         std::slice::from_raw_parts(values.as_ptr().cast::<$u>(), values.len());
-                    let written = $blocks_fn(
-                        src,
-                        mask_words,
-                        last_word,
-                        spare.as_mut_ptr().cast::<$u>(),
+                    let dst = std::slice::from_raw_parts_mut(
+                        spare.as_mut_ptr().cast::<MaybeUninit<$u>>(),
                         spare_cap,
                     );
+                    let written = $blocks_fn(src, mask_words, last_word, dst);
                     debug_assert_eq!(written, total);
                     out.set_len(out.len() + written);
                 }
@@ -1367,6 +1538,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[expect(unsafe_code)]
     #[test]
     fn simd_compact_by_mask_differential() {
         fn check_compact<T: CompactPrimitive + PartialEq + std::fmt::Debug>(
@@ -1404,17 +1576,28 @@ pub(crate) mod tests {
                     for &w in &[0u64, 1, u64::MAX, 0xAAAA_5555_F0F0_0F0F, rng.random()] {
                         let pop = w.count_ones() as usize;
                         let mut exact: Vec<T> = Vec::with_capacity(pop);
-                        // SAFETY: `exact` has capacity `pop == w.count_ones()`.
-                        let wrote = unsafe {
-                            T::compact_chunk_into(
-                                blk,
-                                w,
-                                exact.spare_capacity_mut().as_mut_ptr().cast(),
-                                pop,
-                            )
-                        };
+                        struct Runner<'a, U> {
+                            values: &'a [U],
+                            mask: u64,
+                            dst: &'a mut [MaybeUninit<U>],
+                        }
+                        impl<U: CompactPrimitive> crate::dispatch::KernelRunner for Runner<'_, U> {
+                            type Output = usize;
+                            fn run<C: crate::dispatch::CpuToken>(self, token: C) -> usize {
+                                U::compact_chunk_with(self.values, self.mask, self.dst, token)
+                            }
+                        }
+                        let wrote = crate::dispatch_tiers!(
+                            Runner {
+                                values: blk,
+                                mask: w,
+                                dst: exact.spare_capacity_mut(),
+                            };
+                            when cfg!(not(miri)) => Avx2Popcnt,
+                            Baseline
+                        );
                         assert_eq!(wrote, pop);
-                        // SAFETY: `wrote` elements initialized.
+                        // SAFETY: [local] `wrote` elements initialized.
                         unsafe { exact.set_len(wrote) };
                         let exp: Vec<u64> = blk
                             .iter()
@@ -1473,23 +1656,20 @@ pub(crate) mod tests {
         check_compact(&v_f64, |v| v.to_bits(), "f64");
     }
 
+    #[expect(unsafe_code)]
     #[test]
     fn compact_chunk_with_matches_scalar() {
         struct Compact64<'a, T> {
             values: &'a [T; 64],
             mask: u64,
-            dst: *mut T,
-            spare_cap: usize,
+            dst: &'a mut [MaybeUninit<T>],
         }
         impl<T: CompactPrimitive> crate::dispatch::KernelRunner for Compact64<'_, T> {
             type Output = usize;
 
             #[inline(always)]
             fn run<C: crate::dispatch::CpuToken>(self, token: C) -> usize {
-                // SAFETY: caller sized `dst` to `spare_cap >= mask.count_ones()`.
-                unsafe {
-                    T::compact_chunk_with(self.values, self.mask, self.dst, self.spare_cap, token)
-                }
+                T::compact_chunk_with(self.values, self.mask, self.dst, token)
             }
         }
         let values: [u32; 64] = std::array::from_fn(|i| (i as u32) * 13 + 7);
@@ -1502,21 +1682,17 @@ pub(crate) mod tests {
         ] {
             let pop = mask.count_ones() as usize;
             let mut out: Vec<u32> = Vec::with_capacity(pop);
-            let spare = out.spare_capacity_mut();
-            let spare_cap = spare.len();
-            let dst = spare.as_mut_ptr().cast();
             let wrote = crate::dispatch_tiers!(
                 Compact64 {
                     values: &values,
                     mask,
-                    dst,
-                    spare_cap,
+                    dst: out.spare_capacity_mut(),
                 };
                 when cfg!(not(miri)) => Avx2Popcnt,
                 Baseline
             );
             assert_eq!(wrote, pop);
-            // SAFETY: `compact_chunk_with` initialized `wrote` elements.
+            // SAFETY: [local] `compact_chunk_with` initialized `wrote` elements.
             unsafe { out.set_len(wrote) };
             let expected: Vec<u32> = (0..64)
                 .filter(|&i| (mask >> i) & 1 != 0)

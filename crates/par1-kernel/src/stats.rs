@@ -100,9 +100,9 @@ pub(crate) fn prefix_of_head(head: u64, len: usize) -> u64 {
 #[derive(Debug, Clone, Copy)]
 pub struct Extremes<'a> {
     /// Smallest byte string seen so far.
-    pub min: &'a [u8],
+    min: &'a [u8],
     /// Largest byte string seen so far.
-    pub max: &'a [u8],
+    max: &'a [u8],
     /// [`prefix_key`]s of `min` and `max`.
     min_head: u64,
     max_head: u64,
@@ -113,6 +113,20 @@ pub struct Extremes<'a> {
 }
 
 impl<'a> Extremes<'a> {
+    /// Smallest byte string seen so far.
+    #[inline(always)]
+    #[must_use]
+    pub const fn min(&self) -> &'a [u8] {
+        self.min
+    }
+
+    /// Largest byte string seen so far.
+    #[inline(always)]
+    #[must_use]
+    pub const fn max(&self) -> &'a [u8] {
+        self.max
+    }
+
     /// Initializes min and max tracking with the first observed `value`.
     pub fn new(value: &'a [u8]) -> Self {
         let mut e = Self {
@@ -296,61 +310,95 @@ impl<'a> Extremes<'a> {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn same_prefix_avx2(pa: *const u8, pb: *const u8, len: usize) -> bool {
-    use std::arch::x86_64::*;
+#[expect(unsafe_code)]
+fn load_256(bytes: &[u8; 32]) -> std::arch::x86_64::__m256i {
+    // SAFETY: [local] `bytes` provides 32 contiguous readable bytes.
+    unsafe { std::arch::x86_64::_mm256_loadu_si256(bytes.as_ptr().cast()) }
+}
 
-    // SAFETY: caller certifies AVX2 and that `pa` and `pb` are readable for `len` bytes.
-    unsafe {
-        if len >= 32 {
-            if len == 32 {
-                let x =
-                    _mm256_xor_si256(_mm256_loadu_si256(pa.cast()), _mm256_loadu_si256(pb.cast()));
-                return _mm256_testz_si256(x, x) != 0;
-            }
-            if len <= 64 {
-                let x0 =
-                    _mm256_xor_si256(_mm256_loadu_si256(pa.cast()), _mm256_loadu_si256(pb.cast()));
-                let tail = len - 32;
-                let x1 = _mm256_xor_si256(
-                    _mm256_loadu_si256(pa.add(tail).cast()),
-                    _mm256_loadu_si256(pb.add(tail).cast()),
-                );
-                let combined = _mm256_or_si256(x0, x1);
-                return _mm256_testz_si256(combined, combined) != 0;
-            }
-            let mut at = 0;
-            while at + 32 < len {
-                let x = _mm256_xor_si256(
-                    _mm256_loadu_si256(pa.add(at).cast()),
-                    _mm256_loadu_si256(pb.add(at).cast()),
-                );
-                if _mm256_testz_si256(x, x) == 0 {
-                    return false;
-                }
-                at += 32;
-            }
-            let tail = len - 32;
-            let x = _mm256_xor_si256(
-                _mm256_loadu_si256(pa.add(tail).cast()),
-                _mm256_loadu_si256(pb.add(tail).cast()),
-            );
-            return _mm256_testz_si256(x, x) != 0;
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[expect(unsafe_code)]
+fn load_128(bytes: &[u8; 16]) -> std::arch::x86_64::__m128i {
+    // SAFETY: [local] `bytes` provides 16 contiguous readable bytes.
+    unsafe { std::arch::x86_64::_mm_loadu_si128(bytes.as_ptr().cast()) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn eq_32_avx2(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let x = std::arch::x86_64::_mm256_xor_si256(load_256(a), load_256(b));
+    std::arch::x86_64::_mm256_testz_si256(x, x) != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn eq_32x2_avx2(a0: &[u8; 32], b0: &[u8; 32], a1: &[u8; 32], b1: &[u8; 32]) -> bool {
+    let x0 = std::arch::x86_64::_mm256_xor_si256(load_256(a0), load_256(b0));
+    let x1 = std::arch::x86_64::_mm256_xor_si256(load_256(a1), load_256(b1));
+    let combined = std::arch::x86_64::_mm256_or_si256(x0, x1);
+    std::arch::x86_64::_mm256_testz_si256(combined, combined) != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn eq_16_avx2(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let x = std::arch::x86_64::_mm_xor_si128(load_128(a), load_128(b));
+    std::arch::x86_64::_mm_testz_si128(x, x) != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn eq_16x2_avx2(a0: &[u8; 16], b0: &[u8; 16], a1: &[u8; 16], b1: &[u8; 16]) -> bool {
+    let x0 = std::arch::x86_64::_mm_xor_si128(load_128(a0), load_128(b0));
+    let x1 = std::arch::x86_64::_mm_xor_si128(load_128(a1), load_128(b1));
+    let combined = std::arch::x86_64::_mm_or_si128(x0, x1);
+    std::arch::x86_64::_mm_testz_si128(combined, combined) != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn eq_mask_32_avx2(a: &[u8; 32], b: &[u8; 32]) -> u32 {
+    std::arch::x86_64::_mm256_movemask_epi8(std::arch::x86_64::_mm256_cmpeq_epi8(
+        load_256(a),
+        load_256(b),
+    )) as u32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn eq_mask_16_avx2(a: &[u8; 16], b: &[u8; 16]) -> u32 {
+    std::arch::x86_64::_mm_movemask_epi8(std::arch::x86_64::_mm_cmpeq_epi8(
+        load_128(a),
+        load_128(b),
+    )) as u32
+}
+
+#[inline(always)]
+fn eq_bytes_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    u128::from_ne_bytes(*a) == u128::from_ne_bytes(*b)
+}
+
+#[inline(always)]
+fn same_prefix_16(a: &[u8], b: &[u8]) -> bool {
+    let (ac, _) = a.as_chunks::<16>();
+    let (bc, _) = b.as_chunks::<16>();
+    let n = ac.len().min(bc.len());
+    let mut i = 0;
+    while i < n {
+        if !eq_bytes_16(&ac[i], &bc[i]) {
+            return false;
         }
-        if len == 16 {
-            let x = _mm_xor_si128(_mm_loadu_si128(pa.cast()), _mm_loadu_si128(pb.cast()));
-            return _mm_testz_si128(x, x) != 0;
-        }
-        if len == 24 {
-            let x0 = _mm_xor_si128(_mm_loadu_si128(pa.cast()), _mm_loadu_si128(pb.cast()));
-            let x1 = _mm_xor_si128(
-                _mm_loadu_si128(pa.add(8).cast()),
-                _mm_loadu_si128(pb.add(8).cast()),
-            );
-            let combined = _mm_or_si128(x0, x1);
-            return _mm_testz_si128(combined, combined) != 0;
-        }
-        pa.cast::<u64>().read_unaligned() == pb.cast::<u64>().read_unaligned()
+        i += 1;
     }
+    eq_bytes_16(a.last_chunk::<16>().unwrap(), b.last_chunk::<16>().unwrap())
 }
 
 /// Whether the first `len` bytes of `a` and `b`, both at least that long, are equal;
@@ -358,137 +406,83 @@ unsafe fn same_prefix_avx2(pa: *const u8, pb: *const u8, len: usize) -> bool {
 #[inline(always)]
 pub(crate) fn same_prefix_tier<C: CpuToken>(a: &[u8], b: &[u8], len: usize, _token: C) -> bool {
     debug_assert!(len.is_multiple_of(8));
-    debug_assert!(a.len() >= len && b.len() >= len);
     if len == 0 {
         return true;
     }
+    assert!(len.is_multiple_of(8) && a.len() >= len && b.len() >= len);
     #[cfg(target_arch = "x86_64")]
     if C::HAS_AVX2 {
-        // SAFETY: `C::HAS_AVX2` certifies AVX2 and `a.len(), b.len() >= len`.
-        return unsafe { same_prefix_avx2(a.as_ptr(), b.as_ptr(), len) };
-    }
-
-    let (pa, pb) = (a.as_ptr(), b.as_ptr());
-    // SAFETY: `a.len(), b.len() >= len` and `len` is a nonzero multiple of 8.
-    unsafe {
-        if len == 8 {
+        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2; [local] entry assert guarantees `len`
+        // readable bytes in both `a` and `b`, and `len` is a nonzero multiple of 8.
+        #[expect(unsafe_code)]
+        unsafe {
+            if len >= 32 {
+                let (a0, b0) = (&*pa.cast::<[u8; 32]>(), &*pb.cast::<[u8; 32]>());
+                if len == 32 {
+                    return eq_32_avx2(a0, b0);
+                }
+                let tail = len - 32;
+                let (at, bt) = (
+                    &*pa.add(tail).cast::<[u8; 32]>(),
+                    &*pb.add(tail).cast::<[u8; 32]>(),
+                );
+                if len <= 64 {
+                    return eq_32x2_avx2(a0, b0, at, bt);
+                }
+                let mut at_off = 0;
+                while at_off + 32 < len {
+                    if !eq_32_avx2(
+                        &*pa.add(at_off).cast::<[u8; 32]>(),
+                        &*pb.add(at_off).cast::<[u8; 32]>(),
+                    ) {
+                        return false;
+                    }
+                    at_off += 32;
+                }
+                return eq_32_avx2(at, bt);
+            }
+            if len == 16 {
+                return eq_16_avx2(&*pa.cast::<[u8; 16]>(), &*pb.cast::<[u8; 16]>());
+            }
+            if len == 24 {
+                return eq_16x2_avx2(
+                    &*pa.cast::<[u8; 16]>(),
+                    &*pb.cast::<[u8; 16]>(),
+                    &*pa.add(8).cast::<[u8; 16]>(),
+                    &*pb.add(8).cast::<[u8; 16]>(),
+                );
+            }
             return pa.cast::<u64>().read_unaligned() == pb.cast::<u64>().read_unaligned();
         }
-        if len <= 32 {
-            let x0 = pa.cast::<u128>().read_unaligned() ^ pb.cast::<u128>().read_unaligned();
-            let tail = len - 16;
-            let x1 = pa.add(tail).cast::<u128>().read_unaligned()
-                ^ pb.add(tail).cast::<u128>().read_unaligned();
-            return (x0 | x1) == 0;
-        }
-        let mut at = 0;
-        while at + 16 < len {
-            if pa.add(at).cast::<u128>().read_unaligned()
-                != pb.add(at).cast::<u128>().read_unaligned()
-            {
-                return false;
-            }
-            at += 16;
-        }
-        let tail = len - 16;
-        pa.add(tail).cast::<u128>().read_unaligned() == pb.add(tail).cast::<u128>().read_unaligned()
     }
+    let (a, b) = (&a[..len], &b[..len]);
+    if len >= 16 {
+        return same_prefix_16(a, b);
+    }
+    u64::from_ne_bytes(*a.first_chunk::<8>().unwrap())
+        == u64::from_ne_bytes(*b.first_chunk::<8>().unwrap())
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn greater_from_avx2<const OR_EQUAL: bool>(
-    pa: *const u8,
-    pb: *const u8,
-    la: usize,
-    lb: usize,
-) -> bool {
-    use std::arch::x86_64::*;
-
-    let common = la.min(lb);
-    let mut i = 0;
-    // SAFETY: caller certifies AVX2 and that `pa`/`pb` are readable for `la`/`lb` bytes.
-    unsafe {
-        while i + 32 <= common {
-            let eq = _mm256_cmpeq_epi8(
-                _mm256_loadu_si256(pa.add(i).cast()),
-                _mm256_loadu_si256(pb.add(i).cast()),
-            );
-            let mask = _mm256_movemask_epi8(eq) as u32;
-            if mask != u32::MAX {
-                let diff = i + (!mask).trailing_zeros() as usize;
-                return *pa.add(diff) > *pb.add(diff);
-            }
-            i += 32;
-        }
-        if common >= 32 {
-            if i < common {
-                let off = common - 32;
-                let eq = _mm256_cmpeq_epi8(
-                    _mm256_loadu_si256(pa.add(off).cast()),
-                    _mm256_loadu_si256(pb.add(off).cast()),
-                );
-                let mask = _mm256_movemask_epi8(eq) as u32;
-                if mask != u32::MAX {
-                    let diff = off + (!mask).trailing_zeros() as usize;
-                    return *pa.add(diff) > *pb.add(diff);
-                }
-            }
-            return if OR_EQUAL { la >= lb } else { la > lb };
-        }
-        if common >= 16 {
-            let eq = _mm_cmpeq_epi8(_mm_loadu_si128(pa.cast()), _mm_loadu_si128(pb.cast()));
-            let mask = _mm_movemask_epi8(eq) as u32;
-            if mask != 0xffff {
-                let diff = (!mask).trailing_zeros() as usize;
-                return *pa.add(diff) > *pb.add(diff);
-            }
-            if common > 16 {
-                let off = common - 16;
-                let eq = _mm_cmpeq_epi8(
-                    _mm_loadu_si128(pa.add(off).cast()),
-                    _mm_loadu_si128(pb.add(off).cast()),
-                );
-                let mask = _mm_movemask_epi8(eq) as u32;
-                if mask != 0xffff {
-                    let diff = off + (!mask).trailing_zeros() as usize;
-                    return *pa.add(diff) > *pb.add(diff);
-                }
-            }
-            return if OR_EQUAL { la >= lb } else { la > lb };
-        }
-    }
-    greater_short::<OR_EQUAL>(
-        // SAFETY: `pa` and `pb` are valid for `common` bytes.
-        unsafe { std::slice::from_raw_parts(pa, common) },
-        // SAFETY: as above.
-        unsafe { std::slice::from_raw_parts(pb, common) },
-        la,
-        lb,
-    )
+#[inline(always)]
+fn chunk_gt_be16(a: &[u8; 16], b: &[u8; 16]) -> Option<bool> {
+    let (x, y) = (u128::from_be_bytes(*a), u128::from_be_bytes(*b));
+    (x != y).then_some(x > y)
 }
 
 #[inline(always)]
 fn greater_short<const OR_EQUAL: bool>(ta: &[u8], tb: &[u8], la: usize, lb: usize) -> bool {
-    let common = ta.len();
-    debug_assert_eq!(common, tb.len());
-    debug_assert!(common < 16);
-    if common >= 8 {
-        // SAFETY: `8 <= common == ta.len() == tb.len()`.
-        unsafe {
-            let x = ta.as_ptr().cast::<u64>().read_unaligned();
-            let y = tb.as_ptr().cast::<u64>().read_unaligned();
+    debug_assert_eq!(ta.len(), tb.len());
+    debug_assert!(ta.len() < 16);
+    if let (Some(ax), Some(bx)) = (ta.first_chunk::<8>(), tb.first_chunk::<8>()) {
+        let (x, y) = (u64::from_be_bytes(*ax), u64::from_be_bytes(*bx));
+        if x != y {
+            return x > y;
+        }
+        if let (Some(at), Some(bt)) = (ta.last_chunk::<8>(), tb.last_chunk::<8>()) {
+            let (x, y) = (u64::from_be_bytes(*at), u64::from_be_bytes(*bt));
             if x != y {
-                return u64::from_be(x) > u64::from_be(y);
-            }
-            if common > 8 {
-                let off = common - 8;
-                let x = ta.as_ptr().add(off).cast::<u64>().read_unaligned();
-                let y = tb.as_ptr().add(off).cast::<u64>().read_unaligned();
-                if x != y {
-                    return u64::from_be(x) > u64::from_be(y);
-                }
+                return x > y;
             }
         }
         return if OR_EQUAL { la >= lb } else { la > lb };
@@ -506,41 +500,80 @@ pub(crate) fn greater_from_tier<C: CpuToken, const OR_EQUAL: bool>(
     from: usize,
     _token: C,
 ) -> bool {
-    debug_assert!(a.len() >= from && b.len() >= from);
     let (ta, tb) = (&a[from..], &b[from..]);
     let (la, lb) = (ta.len(), tb.len());
+    let common = la.min(lb);
+    let (ca, cb) = (&ta[..common], &tb[..common]);
     #[cfg(target_arch = "x86_64")]
     if C::HAS_AVX2 {
-        // SAFETY: `C::HAS_AVX2` certifies AVX2 and `ta`/`tb` have lengths `la`/`lb`.
-        return unsafe { greater_from_avx2::<OR_EQUAL>(ta.as_ptr(), tb.as_ptr(), la, lb) };
-    }
-
-    let common = la.min(lb);
-    let (pa, pb) = (ta.as_ptr(), tb.as_ptr());
-    if common >= 16 {
-        let mut i = 0;
-        // SAFETY: every offset stays within `common <= la, lb`.
+        // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support for the tiny vector helpers below.
+        #[expect(unsafe_code)]
         unsafe {
-            while i + 16 <= common {
-                let x = pa.add(i).cast::<u128>().read_unaligned();
-                let y = pb.add(i).cast::<u128>().read_unaligned();
-                if x != y {
-                    return u128::from_be(x) > u128::from_be(y);
+            if common >= 32 {
+                let (ac, _) = ca.as_chunks::<32>();
+                let (bc, _) = cb.as_chunks::<32>();
+                for i in 0..ac.len().min(bc.len()) {
+                    let mask = eq_mask_32_avx2(&ac[i], &bc[i]);
+                    if mask != u32::MAX {
+                        let diff = (!mask).trailing_zeros() as usize & 31;
+                        return ac[i][diff] > bc[i][diff];
+                    }
                 }
-                i += 16;
-            }
-            if i < common {
-                let off = common - 16;
-                let x = pa.add(off).cast::<u128>().read_unaligned();
-                let y = pb.add(off).cast::<u128>().read_unaligned();
-                if x != y {
-                    return u128::from_be(x) > u128::from_be(y);
+                if !common.is_multiple_of(32) {
+                    let (at, bt) = (
+                        ca.last_chunk::<32>().unwrap(),
+                        cb.last_chunk::<32>().unwrap(),
+                    );
+                    let mask = eq_mask_32_avx2(at, bt);
+                    if mask != u32::MAX {
+                        let diff = (!mask).trailing_zeros() as usize & 31;
+                        return at[diff] > bt[diff];
+                    }
                 }
+                return if OR_EQUAL { la >= lb } else { la > lb };
             }
+            if common >= 16 {
+                let (a0, b0) = (
+                    ca.first_chunk::<16>().unwrap(),
+                    cb.first_chunk::<16>().unwrap(),
+                );
+                let mask = eq_mask_16_avx2(a0, b0);
+                if mask != 0xffff {
+                    let diff = (!mask).trailing_zeros() as usize & 15;
+                    return a0[diff] > b0[diff];
+                }
+                if common > 16 {
+                    let (at, bt) = (
+                        ca.last_chunk::<16>().unwrap(),
+                        cb.last_chunk::<16>().unwrap(),
+                    );
+                    let mask = eq_mask_16_avx2(at, bt);
+                    if mask != 0xffff {
+                        let diff = (!mask).trailing_zeros() as usize & 15;
+                        return at[diff] > bt[diff];
+                    }
+                }
+                return if OR_EQUAL { la >= lb } else { la > lb };
+            }
+            return greater_short::<OR_EQUAL>(ca, cb, la, lb);
+        }
+    }
+    if common >= 16 {
+        let (ac, _) = ca.as_chunks::<16>();
+        let (bc, _) = cb.as_chunks::<16>();
+        for (x, y) in ac.iter().zip(bc) {
+            if let Some(gt) = chunk_gt_be16(x, y) {
+                return gt;
+            }
+        }
+        if let (Some(x), Some(y)) = (ca.last_chunk::<16>(), cb.last_chunk::<16>())
+            && let Some(gt) = chunk_gt_be16(x, y)
+        {
+            return gt;
         }
         return if OR_EQUAL { la >= lb } else { la > lb };
     }
-    greater_short::<OR_EQUAL>(&ta[..common], &tb[..common], la, lb)
+    greater_short::<OR_EQUAL>(ca, cb, la, lb)
 }
 
 #[cfg(test)]

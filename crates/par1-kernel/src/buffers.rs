@@ -46,8 +46,9 @@ const SLACK: usize = 64;
 ///
 /// `dst + at` is writable for `N` bytes.
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn put<const N: usize>(dst: *mut u8, at: usize, block: &[u8; N]) -> u128 {
-    // SAFETY: as the caller guarantees
+    // SAFETY: [caller] as the caller guarantees
     unsafe { dst.add(at).cast::<[u8; N]>().write_unaligned(*block) };
     block
         .as_chunks::<16>()
@@ -73,6 +74,7 @@ unsafe fn put<const N: usize>(dst: *mut u8, at: usize, block: &[u8; N]) -> u128 
 ///
 /// `dst` is writable for `value.len()` bytes and does not overlap `value`.
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn copy_value(value: &[u8], dst: *mut u8) -> u128 {
     let len = value.len();
     // The first and the last `N` bytes, which together cover a value of
@@ -81,34 +83,34 @@ unsafe fn copy_value(value: &[u8], dst: *mut u8) -> u128 {
         16..=32 => {
             if let (Some(head), Some(tail)) = (value.first_chunk::<16>(), value.last_chunk::<16>())
             {
-                // SAFETY: as the caller guarantees, and above
+                // SAFETY: [caller] as the caller guarantees, and above
                 return unsafe { put(dst, 0, head) | put(dst, len - 16, tail) };
             }
         }
         33..=64 => {
             if let (Some(head), Some(tail)) = (value.first_chunk::<32>(), value.last_chunk::<32>())
             {
-                // SAFETY: as the caller guarantees, and above
+                // SAFETY: [caller] as the caller guarantees, and above
                 return unsafe { put(dst, 0, head) | put(dst, len - 32, tail) };
             }
         }
         65..=96 => {
             if let (Some(head), Some(tail)) = (value.first_chunk::<64>(), value.last_chunk::<32>())
             {
-                // SAFETY: as the caller guarantees, and above
+                // SAFETY: [caller] as the caller guarantees, and above
                 return unsafe { put(dst, 0, head) | put(dst, len - 32, tail) };
             }
         }
         97..=128 => {
             if let (Some(head), Some(tail)) = (value.first_chunk::<64>(), value.last_chunk::<64>())
             {
-                // SAFETY: as the caller guarantees, and above
+                // SAFETY: [caller] as the caller guarantees, and above
                 return unsafe { put(dst, 0, head) | put(dst, len - 64, tail) };
             }
         }
         _ => {}
     }
-    // SAFETY: as the caller guarantees
+    // SAFETY: [caller] as the caller guarantees
     unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), dst, len) };
     match value.is_ascii() {
         true => 0,
@@ -124,6 +126,7 @@ unsafe fn copy_value(value: &[u8], dst: *mut u8) -> u128 {
 /// Fails if those `p` bytes are not all in `values`, or the allocation
 /// fails; then `values` is unchanged.
 #[inline(always)]
+#[expect(unsafe_code)]
 pub(crate) fn append_prefixed(
     values: &mut Vec<u8>,
     from: usize,
@@ -141,7 +144,7 @@ pub(crate) fn append_prefixed(
         .ok_or_else(|| alloc_error(format_args!("{p} + {} bytes", suffix.len())))?;
     reserve(values, total)?;
     let base = values.as_mut_ptr();
-    // SAFETY: `from + p <= len`, checked above, so the prefix is within the
+    // SAFETY: [local] `from + p <= len`, checked above, so the prefix is within the
     // initialized bytes and before `len`, where the copies write: they do
     // not overlap it, nor `suffix`, borrowed apart from `values`. The
     // reserve made room for the `total` bytes written from `len`, which are
@@ -154,9 +157,29 @@ pub(crate) fn append_prefixed(
     Ok(())
 }
 
+/// Appends `src` to `values` using [`copy_any`] to avoid library `memcpy` calls
+/// on short byte strings; on an error `values` is unchanged.
+#[inline(always)]
+#[expect(unsafe_code)]
+pub(crate) fn append_inline(values: &mut Vec<u8>, src: &[u8]) -> Result<()> {
+    let slen = src.len();
+    if slen == 0 {
+        return Ok(());
+    }
+    let dlen = values.len();
+    reserve(values, slen)?;
+    // SAFETY: [local] `reserve` ensured room for `slen` bytes past `dlen`, and `src` cannot alias `values`.
+    unsafe {
+        copy_any(src, values.as_mut_ptr().add(dlen));
+        values.set_len(dlen + slen);
+    }
+    Ok(())
+}
+
 /// Appends `prefix`, then `suffix`, to `values`, as [`append_prefixed`]
 /// does; on an error `values` is unchanged.
 #[inline(never)]
+#[expect(unsafe_code)]
 pub(crate) fn append_two(values: &mut Vec<u8>, prefix: &[u8], suffix: &[u8]) -> Result<()> {
     let len = values.len();
     let total = prefix
@@ -165,7 +188,7 @@ pub(crate) fn append_two(values: &mut Vec<u8>, prefix: &[u8], suffix: &[u8]) -> 
         .ok_or_else(|| alloc_error(format_args!("{} + {} bytes", prefix.len(), suffix.len())))?;
     reserve(values, total)?;
     let base = values.as_mut_ptr();
-    // SAFETY: the reserve made room for the `total` bytes written from
+    // SAFETY: [local] the reserve made room for the `total` bytes written from
     // `len`, which are then all initialized; `prefix` and `suffix` are
     // borrowed apart from `values`, so the copies do not overlap them
     unsafe {
@@ -185,15 +208,16 @@ pub(crate) fn append_two(values: &mut Vec<u8>, prefix: &[u8], suffix: &[u8]) -> 
 ///
 /// As [`copy_value`].
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn copy_any(value: &[u8], dst: *mut u8) {
     let len = value.len();
     if len >= 16 {
-        // SAFETY: as the caller guarantees
+        // SAFETY: [caller] as the caller guarantees
         unsafe { copy_value(value, dst) };
         return;
     }
     if let (Some(head), Some(tail)) = (value.first_chunk::<8>(), value.last_chunk::<8>()) {
-        // SAFETY: as the caller guarantees: both moves end at `dst + len`
+        // SAFETY: [caller] as the caller guarantees: both moves end at `dst + len`
         // at most
         unsafe {
             dst.cast::<[u8; 8]>().write_unaligned(*head);
@@ -202,7 +226,7 @@ unsafe fn copy_any(value: &[u8], dst: *mut u8) {
         return;
     }
     if let (Some(head), Some(tail)) = (value.first_chunk::<4>(), value.last_chunk::<4>()) {
-        // SAFETY: as above
+        // SAFETY: [caller] both 4-byte writes stay within `dst[..len]`.
         unsafe {
             dst.cast::<[u8; 4]>().write_unaligned(*head);
             dst.add(len - 4).cast::<[u8; 4]>().write_unaligned(*tail);
@@ -210,7 +234,7 @@ unsafe fn copy_any(value: &[u8], dst: *mut u8) {
         return;
     }
     for (i, &b) in value.iter().enumerate() {
-        // SAFETY: as the caller guarantees, `i < len`
+        // SAFETY: [caller] as the caller guarantees, `i < len`
         unsafe { dst.add(i).write(b) };
     }
 }
@@ -231,6 +255,412 @@ pub(crate) fn reserve<T>(v: &mut Vec<T>, additional: usize) -> Result<()> {
         .map_err(|e| alloc_error(format_args!("{additional} values: {e}")))
 }
 
+/// Cursor tracking an initialized prefix `buf[..len]` inside an uninitialized
+/// slice so callers can fill spare capacity without writing `unsafe`.
+pub(crate) struct InitCursor<'a, T> {
+    buf: &'a mut [MaybeUninit<T>],
+    len: usize,
+}
+
+impl<'a, T> InitCursor<'a, T> {
+    /// Creates an empty cursor backed by `buf`.
+    #[inline(always)]
+    pub(crate) fn new(buf: &'a mut [MaybeUninit<T>]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    /// Number of elements initialized from the start of the backing slice.
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Number of uninitialized slots remaining in the backing slice.
+    #[inline(always)]
+    pub(crate) fn remaining_len(&self) -> usize {
+        self.buf.len() - self.len
+    }
+
+    /// Appends `value`, panicking if the backing slice is full.
+    #[inline(always)]
+    pub(crate) fn push(&mut self, value: T) {
+        self.buf[self.len].write(value);
+        self.len += 1;
+    }
+
+    /// Appends `value` if room remains, returning `true` when written.
+    #[inline(always)]
+    pub(crate) fn try_push(&mut self, value: T) -> bool {
+        let Some(slot) = self.buf.get_mut(self.len) else {
+            return false;
+        };
+        slot.write(value);
+        self.len += 1;
+        true
+    }
+
+    /// Appends `n` elements produced by calling `f(0..n)` when room remains.
+    #[inline(always)]
+    pub(crate) fn try_write_n(&mut self, n: usize, mut f: impl FnMut(usize) -> T) -> bool {
+        let Some(end) = self.len.checked_add(n) else {
+            return false;
+        };
+        let Some(slots) = self.buf.get_mut(self.len..end) else {
+            return false;
+        };
+        for (i, slot) in slots.iter_mut().enumerate() {
+            slot.write(f(i));
+        }
+        self.len = end;
+        true
+    }
+
+    /// Appends up to `count` elements yielded by `f`, stopping early when `f`
+    /// returns `Ok(None)`. Returns `true` if all `count` slots were written.
+    #[inline(always)]
+    pub(crate) fn try_fill_some<E>(
+        &mut self,
+        count: usize,
+        mut f: impl FnMut() -> std::result::Result<Option<T>, E>,
+    ) -> std::result::Result<bool, E>
+    where
+        T: Copy,
+    {
+        let end = self.len + count;
+        for (wrote, slot) in self.buf[self.len..end].iter_mut().enumerate() {
+            let Some(v) = f()? else {
+                self.len += wrote;
+                return Ok(false);
+            };
+            slot.write(v);
+        }
+        self.len = end;
+        Ok(true)
+    }
+
+    /// Appends `count` elements produced by `f`.
+    #[inline(always)]
+    pub(crate) fn try_fill<E>(
+        &mut self,
+        count: usize,
+        mut f: impl FnMut() -> std::result::Result<T, E>,
+    ) -> std::result::Result<(), E>
+    where
+        T: Copy,
+    {
+        let end = self.len + count;
+        for slot in &mut self.buf[self.len..end] {
+            slot.write(f()?);
+        }
+        self.len = end;
+        Ok(())
+    }
+
+    /// Appends `N` elements produced by calling `f(0..N)`.
+    #[inline(always)]
+    pub(crate) fn write_array_with<const N: usize>(&mut self, mut f: impl FnMut(usize) -> T) {
+        let end = self.len + N;
+        for (i, slot) in self.buf[self.len..end].iter_mut().enumerate() {
+            slot.write(f(i));
+        }
+        self.len = end;
+    }
+
+    /// Copies `src` into `dst` with a single unaligned write, avoiding
+    /// `array::map(MaybeUninit::new)` which can inhibit inlining for larger `N`.
+    #[inline(always)]
+    #[expect(unsafe_code)]
+    fn copy_init_array<const N: usize>(dst: &mut [MaybeUninit<T>], src: &[T; N])
+    where
+        T: Copy,
+    {
+        assert_eq!(dst.len(), N);
+        // SAFETY: [local] `dst` is uniquely borrowed for `N` writable slots and disjoint from `src`.
+        unsafe { dst.as_mut_ptr().cast::<[T; N]>().write_unaligned(*src) };
+    }
+
+    /// Copies the fixed-size array `src` into the cursor.
+    #[inline(always)]
+    pub(crate) fn write_array<const N: usize>(&mut self, src: &[T; N])
+    where
+        T: Copy,
+    {
+        let end = self.len + N;
+        Self::copy_init_array(&mut self.buf[self.len..end], src);
+        self.len = end;
+    }
+
+    /// Copies all elements of `src`, transformed by `f`, into the cursor.
+    #[inline(always)]
+    pub(crate) fn write_map<S: Copy>(&mut self, src: &[S], mut f: impl FnMut(S) -> T) {
+        let end = self.len + src.len();
+        for (d, &s) in self.buf[self.len..end].iter_mut().zip(src) {
+            d.write(f(s));
+        }
+        self.len = end;
+    }
+
+    /// Appends `count` copies of `value` into the cursor.
+    #[inline(always)]
+    #[expect(unsafe_code)]
+    pub(crate) fn write_fill(&mut self, count: usize, value: T)
+    where
+        T: Copy,
+    {
+        assert!(count <= self.buf.len() - self.len);
+        // SAFETY: [local] at least `count` writable slots remain starting at `self.len`.
+        let slot =
+            unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().add(self.len), count) };
+        slot.fill(MaybeUninit::new(value));
+        self.len += count;
+    }
+
+    /// Unpacks `count` bit-packed elements from `slice` starting at `offset`
+    /// into the cursor, returning their maximum when `MAX` is set.
+    #[inline(always)]
+    #[expect(unsafe_code)]
+    pub(crate) fn unpack_lane<const MAX: bool>(
+        &mut self,
+        bit_width: u8,
+        slice: crate::bitpack::BitPackedSlice<'_>,
+        offset: usize,
+        count: usize,
+    ) -> u32
+    where
+        T: crate::bitpack::Lane,
+    {
+        assert!(count <= self.buf.len() - self.len);
+        // SAFETY: [local] at least `count` writable slots remain starting at `self.len`.
+        let slot =
+            unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().add(self.len), count) };
+        let max = T::unpack_stream_uninit::<MAX>(bit_width, slice, offset, slot);
+        self.len += count;
+        max
+    }
+
+    /// Appends `count` fixed-size arrays produced by `f(0..count)` with a
+    /// single entry bounds check and register-local write pointer.
+    #[inline(always)]
+    #[expect(unsafe_code)]
+    pub(crate) fn write_arrays_with<const N: usize>(
+        &mut self,
+        count: usize,
+        mut f: impl FnMut(usize) -> [T; N],
+    ) where
+        T: Copy,
+    {
+        let end = self.len + count * N;
+        let mut dst = self.buf[self.len..end].as_mut_ptr().cast::<[T; N]>();
+        for i in 0..count {
+            // SAFETY: [local] `self.buf[self.len..end]` holds `count` writable `[T; N]` slots.
+            unsafe {
+                dst.write_unaligned(f(i));
+                dst = dst.add(1);
+            }
+        }
+        self.len = end;
+    }
+
+    /// Copies all elements of `src` into the cursor.
+    #[inline(always)]
+    #[expect(unsafe_code)]
+    pub(crate) fn write_slice(&mut self, src: &[T])
+    where
+        T: Copy,
+    {
+        let end = self.len + src.len();
+        let dst = self.buf[self.len..end].as_mut_ptr().cast::<T>();
+        // SAFETY: [local] `self.buf[self.len..end]` has length `src.len()` and cannot alias `src`.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+        self.len = end;
+    }
+
+    /// Writes `N` elements from `src` (requiring `N` bytes/slots of slack) and
+    /// advances the initialized prefix by `advance <= N`.
+    #[inline(always)]
+    #[expect(unsafe_code)]
+    pub(crate) fn write_padded<const N: usize>(&mut self, src: &[T; N], advance: usize)
+    where
+        T: Copy,
+    {
+        assert!(advance <= N && self.buf.len() - self.len >= N);
+        // SAFETY: [local] at least `N` writable slots remain at `self.len`, disjoint from `src`.
+        unsafe {
+            self.buf
+                .as_mut_ptr()
+                .add(self.len)
+                .cast::<[T; N]>()
+                .write_unaligned(*src);
+        }
+        self.len += advance;
+    }
+
+    /// Overwrites an already-initialized slot `index < self.len()`.
+    #[inline(always)]
+    pub(crate) fn set_init(&mut self, index: usize, value: T) {
+        assert!(index < self.len);
+        self.buf[index].write(value);
+    }
+
+    /// Returns the initialized prefix as a shared slice.
+    #[inline(always)]
+    #[expect(unsafe_code)]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        // SAFETY: [invariant] slots `0..self.len` were initialized through this cursor.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<T>(), self.len) }
+    }
+}
+
+impl InitCursor<'_, u8> {
+    /// Maps each element of `src` to a `Pod` value `O` and appends its raw
+    /// bytes using unaligned stores after a single entry bounds check.
+    #[inline(always)]
+    #[expect(unsafe_code)]
+    pub(crate) fn write_map_pod<S: Copy, O: Pod>(&mut self, src: &[S], mut f: impl FnMut(S) -> O) {
+        let bytes = src
+            .len()
+            .checked_mul(size_of::<O>())
+            .expect("the mapped values fit a buffer");
+        assert!(self.buf.len() - self.len >= bytes);
+        // SAFETY: [local] `bytes` writable bytes remain at `self.len`.
+        let mut dst = unsafe { self.buf.as_mut_ptr().add(self.len).cast::<O>() };
+        for &item in src {
+            // SAFETY: [local] `dst` advances strictly within `bytes` reserved bytes, and `O: Pod` has no uninit padding.
+            unsafe {
+                dst.write_unaligned(f(item));
+                dst = dst.add(1);
+            }
+        }
+        self.len += bytes;
+    }
+
+    /// Packs each 8-byte chunk through `f` into the low `W` (`1..=8`) bytes of
+    /// an overlapping 8-byte little-endian store after a single entry bounds check.
+    #[inline(always)]
+    #[expect(unsafe_code)]
+    pub(crate) fn write_packed_groups<const W: usize>(
+        &mut self,
+        chunks: &[[u8; 8]],
+        mut f: impl FnMut([u8; 8]) -> u64,
+    ) {
+        const { assert!(W >= 1 && W <= 8) };
+        if chunks.is_empty() {
+            return;
+        }
+        let bytes = chunks.len() * W;
+        assert!(self.buf.len() - self.len >= bytes - W + 8);
+        // SAFETY: [local] entry assert reserves `bytes - W + 8` writable bytes starting at `self.len`,
+        // covering the final overlapping 8-byte store and leaving `bytes` contiguous bytes initialized.
+        unsafe {
+            let mut dst = self.buf.as_mut_ptr().add(self.len).cast::<u8>();
+            for &chunk in chunks {
+                dst.cast::<u64>().write_unaligned(f(chunk).to_le());
+                dst = dst.add(W);
+            }
+        }
+        self.len += bytes;
+    }
+}
+
+/// Fallible filler passed to [`try_extend_with_filler`] so implementations can
+/// carry `#[inline(always)]` on stable Rust without outlining a closure body.
+pub(crate) trait InitFiller<T, R, E> {
+    fn fill(self, cursor: &mut InitCursor<'_, T>) -> std::result::Result<R, E>;
+}
+
+/// Reserves `reserve_cap` spare slots in `vec`, initializes a prefix via
+/// `filler`, and commits the written count. On error, `vec` stays unchanged.
+#[inline(always)]
+#[expect(unsafe_code)]
+pub(crate) fn try_extend_with_filler<T, R, E>(
+    vec: &mut Vec<T>,
+    reserve_cap: usize,
+    filler: impl InitFiller<T, R, E>,
+) -> std::result::Result<R, E>
+where
+    E: From<ParquetError>,
+{
+    reserve(vec, reserve_cap)?;
+    let base = vec.len();
+    let mut cursor = InitCursor::new(&mut vec.spare_capacity_mut()[..reserve_cap]);
+    let out = filler.fill(&mut cursor)?;
+    let written = cursor.len();
+    // SAFETY: [invariant] `InitCursor` only advances `len` after initializing slots `0..written`.
+    unsafe { vec.set_len(base + written) };
+    Ok(out)
+}
+
+/// Reserves `reserve_cap` spare slots in `vec`, lets `f` initialize a prefix
+/// via [`InitCursor`], and commits the written count. On error, `vec` is left
+/// at its original length.
+#[inline(always)]
+#[expect(unsafe_code)]
+pub(crate) fn try_extend_with<T, R, E>(
+    vec: &mut Vec<T>,
+    reserve_cap: usize,
+    f: impl FnOnce(&mut InitCursor<'_, T>) -> std::result::Result<R, E>,
+) -> std::result::Result<R, E>
+where
+    E: From<ParquetError>,
+{
+    reserve(vec, reserve_cap)?;
+    let base = vec.len();
+    let mut cursor = InitCursor::new(&mut vec.spare_capacity_mut()[..reserve_cap]);
+    let out = f(&mut cursor)?;
+    let written = cursor.len();
+    // SAFETY: [invariant] `InitCursor` only advances `len` after initializing slots `0..written`.
+    unsafe { vec.set_len(base + written) };
+    Ok(out)
+}
+
+/// Reserves `count` spare slots of `T: Pod` in `vec`, exposes their exact
+/// `count * size_of::<T>()` raw bytes through an [`InitCursor`], asserts that
+/// every byte was initialized, and commits `count` elements on `Ok`.
+#[inline(always)]
+#[expect(unsafe_code)]
+pub(crate) fn try_extend_pod_bytes<T: Pod, R>(
+    vec: &mut Vec<T>,
+    count: usize,
+    f: impl FnOnce(&mut InitCursor<'_, u8>) -> Result<R>,
+) -> Result<R> {
+    let byte_len = count
+        .checked_mul(size_of::<T>())
+        .ok_or_else(|| alloc_error(format_args!("{count} values of {} bytes", size_of::<T>())))?;
+    reserve(vec, count)?;
+    let base = vec.len();
+    let ptr = vec
+        .spare_capacity_mut()
+        .as_mut_ptr()
+        .cast::<MaybeUninit<u8>>();
+    // SAFETY: [local] `reserve(vec, count)` provides `byte_len` contiguous writable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, byte_len) };
+    let mut cursor = InitCursor::new(bytes);
+    let out = f(&mut cursor)?;
+    assert_eq!(cursor.len(), byte_len, "incomplete Pod byte initialization");
+    // SAFETY: [invariant] `InitCursor` initialized all `byte_len` bytes, valid for `T: Pod`.
+    unsafe { vec.set_len(base + count) };
+    Ok(out)
+}
+
+/// Reserves `reserve_cap` spare slots in `vec`, lets `f` initialize a prefix
+/// via [`InitCursor`], and commits the written count.
+#[inline(always)]
+#[expect(unsafe_code)]
+pub(crate) fn extend_with<T, R>(
+    vec: &mut Vec<T>,
+    reserve_cap: usize,
+    f: impl FnOnce(&mut InitCursor<'_, T>) -> R,
+) -> R {
+    vec.reserve(reserve_cap);
+    let base = vec.len();
+    let mut cursor = InitCursor::new(&mut vec.spare_capacity_mut()[..reserve_cap]);
+    let out = f(&mut cursor);
+    let written = cursor.len();
+    // SAFETY: [invariant] `InitCursor` only advances `len` after initializing slots `0..written`.
+    unsafe { vec.set_len(base + written) };
+    out
+}
+
 /// Whether a test can expect [`reserve`] to fail for a size that
 /// fits `isize::MAX` bytes but no memory. Natively the allocator refuses it; Miri stops
 /// with "resource exhaustion" instead. Sizes past `isize::MAX` fail before allocating,
@@ -243,8 +673,9 @@ pub(crate) const HUGE_RESERVATIONS_FAIL: bool = !cfg!(miri);
 ///
 /// Nothing writes an uninitialized value through the result.
 #[inline(always)]
+#[expect(unsafe_code)]
 pub(crate) unsafe fn as_uninit<T>(s: &mut [T]) -> &mut [MaybeUninit<T>] {
-    // SAFETY: `MaybeUninit<T>` has the layout of `T`, and the caller writes
+    // SAFETY: [caller] `MaybeUninit<T>` has the layout of `T`, and the caller writes
     // only initialized values
     unsafe { &mut *(std::ptr::from_mut(s) as *mut [MaybeUninit<T>]) }
 }
@@ -314,8 +745,9 @@ fn fold(x: u128) -> u64 {
 /// for `len` bytes and [`SLACK`] after them.
 #[cold]
 #[inline(never)]
+#[expect(unsafe_code)]
 fn grow_values(values: &mut Vec<u8>, keep: usize, len: usize) -> Result<()> {
-    // SAFETY: the `keep` bytes are initialized, and within the capacity;
+    // SAFETY: [invariant] the `keep` bytes are initialized, and within the capacity;
     // they are kept by a reallocation as part of the length
     unsafe { values.set_len(keep) };
     reserve(values, len.saturating_add(SLACK))
@@ -324,8 +756,9 @@ fn grow_values(values: &mut Vec<u8>, keep: usize, len: usize) -> Result<()> {
 /// Grows `offsets`, whose first `len` offsets are initialized, by one.
 #[cold]
 #[inline(never)]
+#[expect(unsafe_code)]
 fn grow_offsets<O>(offsets: &mut Vec<O>, len: usize) -> Result<()> {
-    // SAFETY: as in `grow_values`
+    // SAFETY: [invariant] as in `grow_values`
     unsafe { offsets.set_len(len) };
     reserve(offsets, 1)
 }
@@ -335,6 +768,7 @@ impl<'a, O: Offset> ByteOut<'a, O> {
     /// `offsets`, which ends with `values.len()` or is empty and then gets
     /// that offset first, reserving for `n` of them.
     #[inline(always)]
+    #[expect(unsafe_code)]
     pub(crate) fn new(
         offsets: &'a mut Vec<O>,
         values: &'a mut Vec<u8>,
@@ -365,7 +799,7 @@ impl<'a, O: Offset> ByteOut<'a, O> {
             len: offsets.len(),
             off: offsets.as_mut_ptr(),
             cap: offsets.capacity(),
-            // SAFETY: `base` is the length of `values`, within its capacity
+            // SAFETY: [invariant] `base` is the length of `values`, within its capacity
             dst: unsafe { values.as_mut_ptr().add(base) },
             offsets,
             values,
@@ -384,13 +818,14 @@ impl<'a, O: Offset> ByteOut<'a, O> {
     ///
     /// Bytes of `src` after the value make the copy of a short one cheaper.
     #[inline(always)]
+    #[expect(unsafe_code)]
     pub(crate) fn push(&mut self, src: &[u8], len: usize) -> Result<bool> {
         if len > self.fast - self.used {
             if len > self.room - self.used {
                 return Ok(false);
             }
             grow_values(self.values, self.base + self.used, len)?;
-            // SAFETY: `base` is within the capacity of `values`
+            // SAFETY: [invariant] `base` is within the capacity of `values`
             self.dst = unsafe { self.values.as_mut_ptr().add(self.base) };
             self.fast = self
                 .room
@@ -402,28 +837,28 @@ impl<'a, O: Offset> ByteOut<'a, O> {
             self.cap = self.offsets.capacity();
         }
 
-        // SAFETY: `dst + fast + SLACK` is within the capacity of `values`,
+        // SAFETY: [invariant] `dst + fast + SLACK` is within the capacity of `values`,
         // and `used + len <= fast` (or the growth above made it so), so a
         // copy of `len` bytes, or of up to `SLACK` bytes more, writes within
         // it
         let dst = unsafe { self.dst.add(self.used) };
         let seen = match (src.first_chunk::<16>(), src.first_chunk::<64>()) {
-            // SAFETY: as above
+            // SAFETY: [invariant] `dst` has at least `16 <= SLACK` writable bytes remaining.
             (Some(block), _) if len <= 16 => unsafe { put(dst, 0, block) },
             // One move of 64 bytes for any length up to 64: lengths that vary
             // there take no branch on a size class
-            // SAFETY: as above
+            // SAFETY: [invariant] `dst` has at least `64 <= SLACK` writable bytes remaining.
             (_, Some(block)) if len <= 64 => unsafe { put(dst, 0, block) },
             _ => {
                 let value = src.get(..len).ok_or_else(|| past_source(len))?;
-                // SAFETY: as above
+                // SAFETY: [invariant] `dst` has at least `len` writable bytes remaining.
                 unsafe { copy_value(value, dst) }
             }
         };
         self.seen |= fold(seen);
 
         self.used += len;
-        // SAFETY: `len < cap`, checked above, and `off` points to the
+        // SAFETY: [invariant] `len < cap`, checked above, and `off` points to the
         // `cap` offsets of `offsets`
         unsafe {
             self.off
@@ -439,6 +874,7 @@ impl<'a, O: Offset> ByteOut<'a, O> {
     /// has 16 bytes past the last; returns whether it did. The values may
     /// be at most `stride` apart, at least `w`.
     #[inline(always)]
+    #[expect(unsafe_code)]
     pub(crate) fn push_strided(&mut self, src: &[u8], k: usize, w: usize, stride: usize) -> bool {
         debug_assert!(stride >= w);
         let fits = k.checked_mul(w).is_some_and(|b| b <= self.fast - self.used)
@@ -451,7 +887,7 @@ impl<'a, O: Offset> ByteOut<'a, O> {
         }
         let mut seen = 0u128;
         for j in 0..k {
-            // SAFETY: `j * stride + max(w, 16) <= src.len()`, checked above;
+            // SAFETY: [local] `j * stride + max(w, 16) <= src.len()`, checked above;
             // `dst` is writable for the `k * w <= fast - used` bytes after
             // `used`, and 16 more (`SLACK`), so each copy of `w` bytes, or 16
             // if `w <= 16`, writes within the capacity
@@ -479,8 +915,9 @@ impl<'a, O: Offset> ByteOut<'a, O> {
 
     /// Sets the lengths of both buffers to what was appended.
     #[inline(always)]
+    #[expect(unsafe_code)]
     fn set_lens(&mut self) {
-        // SAFETY: the `used` bytes after `base` and the `len` offsets are
+        // SAFETY: [invariant] the `used` bytes after `base` and the `len` offsets are
         // initialized, and within the capacities
         unsafe {
             self.values.set_len(self.base + self.used);
@@ -502,12 +939,13 @@ impl<'a, O: Offset> ByteOut<'a, O> {
 
     /// The length of the values buffer on entry, the bytes of the values
     /// appended, and the offsets of their starts.
+    #[expect(unsafe_code)]
     pub(crate) fn appended(&mut self) -> (usize, &[u8], &[O]) {
         self.set_lens();
         // Refresh cached raw pointers after updating vector lengths, then
         // derive the returned shared slices from them so any subsequent push
         // through `self.dst` and `self.off` keeps valid provenance.
-        // SAFETY: `self.base + self.used <= self.values.capacity()` with
+        // SAFETY: [invariant] `self.base + self.used <= self.values.capacity()` with
         // `self.used` initialized bytes starting at `self.base`, and
         // `self.first < self.len <= self.cap` with `self.len` initialized
         // offsets starting at `self.off`.
@@ -629,7 +1067,10 @@ mod tests {
                 for src in [&source[source.len() - len..], &source[shift..]] {
                     let mut dst = vec![0xAAu8; len + 48];
                     // SAFETY: `dst` has room for `len` bytes after `shift`
-                    unsafe { copy_value(&src[..len], dst.as_mut_ptr().add(shift)) };
+                    #[expect(unsafe_code)]
+                    unsafe {
+                        copy_value(&src[..len], dst.as_mut_ptr().add(shift));
+                    }
                     assert_eq!(dst[shift..shift + len], src[..len], "{len} at {shift}");
                     assert!(dst[..shift].iter().all(|&b| b == 0xAA));
                     assert!(dst[shift + len..].iter().all(|&b| b == 0xAA), "{len}");

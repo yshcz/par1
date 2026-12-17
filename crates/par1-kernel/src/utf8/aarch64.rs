@@ -9,16 +9,18 @@ const PAIR_TABLES: [[u8; 16]; 3] = [PREV_HIGH, PREV_LOW, CURR_HIGH];
 type Block = [uint8x16_t; 4];
 
 #[inline]
+#[expect(unsafe_code)]
 fn load_tables() -> [uint8x16_t; 3] {
     PAIR_TABLES.each_ref().map(|table| {
-        // SAFETY: NEON is enabled and each table has 16 initialized bytes.
+        // SAFETY: [local] NEON is enabled and each table has 16 initialized bytes.
         unsafe { vld1q_u8(table.as_ptr()) }
     })
 }
 
 #[inline(always)]
+#[expect(unsafe_code)]
 fn load(block: &[u8; 64]) -> Block {
-    // SAFETY: NEON is enabled for this module. Each unaligned load fits in the
+    // SAFETY: [local] NEON is enabled for this module. Each unaligned load fits in the
     // initialized 64-byte array.
     unsafe {
         let p = block.as_ptr();
@@ -44,6 +46,7 @@ fn is_ascii([a, b, c, d]: Block) -> bool {
 
 #[inline]
 #[target_feature(enable = "neon")]
+#[expect(unsafe_code)]
 fn incomplete(last: uint8x16_t) -> uint8x16_t {
     // Leads of at least 4, 3, or 2 bytes in the final 3, 2, or 1 lanes,
     // respectively, require continuation bytes beyond this block.
@@ -51,7 +54,7 @@ fn incomplete(last: uint8x16_t) -> uint8x16_t {
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xef, 0xdf,
         0xbf,
     ];
-    // SAFETY: NEON is enabled and LIMITS is a fully initialized 16-byte array.
+    // SAFETY: [local] NEON is enabled and LIMITS is a fully initialized 16-byte array.
     vqsubq_u8(last, unsafe { vld1q_u8(LIMITS.as_ptr()) })
 }
 
@@ -87,15 +90,16 @@ fn check_block(prev: uint8x16_t, [a, b, c, d]: Block, tables: [uint8x16_t; 3]) -
 }
 
 #[inline]
+#[expect(unsafe_code)]
 pub(super) fn validate(data: &[u8]) -> bool {
     if data.len() < 64 {
         return std::str::from_utf8(data).is_ok();
     }
     if let Ok(block) = <&[u8; 64]>::try_from(data) {
-        // SAFETY: This module is only compiled with NEON enabled.
+        // SAFETY: [cpu-feature] This module is only compiled with NEON enabled.
         return unsafe { validate_one(block) };
     }
-    // SAFETY: This module is only compiled with NEON enabled.
+    // SAFETY: [cpu-feature] This module is only compiled with NEON enabled.
     unsafe { validate_neon(data) }
 }
 
@@ -110,12 +114,10 @@ fn validate_one(block: &[u8; 64]) -> bool {
     vmaxvq_u8(vorrq_u8(error, incomplete(block[3]))) == 0
 }
 
-/// # Safety
-/// The CPU must support NEON.
 #[target_feature(enable = "neon")]
 // Keep the tail buffer and SIMD loop out of the short-input dispatcher.
 #[inline(never)]
-pub(super) unsafe fn validate_neon(data: &[u8]) -> bool {
+pub(super) fn validate_neon(data: &[u8]) -> bool {
     let (blocks, tail) = data.as_chunks::<64>();
     let mut blocks = blocks.iter();
     let tables = load_tables();
@@ -163,9 +165,10 @@ fn mask_u32_neon(
 ) -> Block {
     let end = base + 64;
     #[inline(always)]
+    #[expect(unsafe_code)]
     fn keep(at: usize) -> Block {
         let p = super::U32_KEEP_MASK[at..at + 64].as_ptr();
-        // SAFETY: NEON is enabled and all four 16-byte loads fit inside U32_KEEP_MASK[at..at+64].
+        // SAFETY: [local] NEON is enabled and all four 16-byte loads fit inside U32_KEEP_MASK[at..at+64].
         unsafe {
             [
                 vld1q_u8(p),
@@ -202,12 +205,9 @@ fn mask_u32_neon(
 
 /// Validates UTF-8 across the unmasked spans of `data` outside sorted 4-byte
 /// `masked` offsets.
-///
-/// # Safety
-/// The CPU must support NEON.
 #[inline(never)]
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn validate_masked_u32_neon(data: &[u8], masked: &[usize]) -> bool {
+pub(super) fn validate_masked_u32_neon(data: &[u8], masked: &[usize]) -> bool {
     let mut unused_hits = Vec::new();
     validate_masked_u32_neon_inner::<true, false>(data, masked, 0, 0, 0, &mut unused_hits)
 }
@@ -215,9 +215,10 @@ pub(super) unsafe fn validate_masked_u32_neon(data: &[u8], masked: &[usize]) -> 
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "neon")]
+#[expect(unsafe_code)]
 fn push_neon_hits(base: usize, [eq0, eq1, eq2, eq3]: Block, hits: &mut Vec<usize>) {
     const BIT_MASK: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    // SAFETY: NEON is enabled and BIT_MASK is 16 initialized bytes.
+    // SAFETY: [local] NEON is enabled and BIT_MASK is 16 initialized bytes.
     let bits = unsafe { vld1q_u8(BIT_MASK.as_ptr()) };
     let m0 = vandq_u8(eq0, bits);
     let m1 = vandq_u8(eq1, bits);
@@ -241,6 +242,7 @@ fn push_neon_hits(base: usize, [eq0, eq1, eq2, eq3]: Block, hits: &mut Vec<usize
 
 #[inline]
 #[target_feature(enable = "neon")]
+#[expect(unsafe_code)]
 fn scan_pair_block_neon(
     raw: Block,
     data: &[u8],
@@ -258,7 +260,7 @@ fn scan_pair_block_neon(
             vceqq_u8(raw[3], vc0),
         ]
     } else {
-        // SAFETY: NEON is enabled and caller ensures `base + delta + 64 <= data.len()`.
+        // SAFETY: [caller] NEON is enabled and caller ensures `base + delta + 64 <= data.len()`.
         let shifted = unsafe {
             let p = data.as_ptr().add(base + delta);
             [
@@ -282,18 +284,10 @@ fn scan_pair_block_neon(
 }
 
 /// NEON (64 bytes/iter) anchor-pair scan.
-///
-/// # Safety
-/// The CPU must support NEON.
 #[inline(never)]
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn find_pair_neon(
-    data: &[u8],
-    c0: u8,
-    c1: u8,
-    delta: usize,
-    hits: &mut Vec<usize>,
-) {
+#[expect(unsafe_code)]
+pub(super) fn find_pair_neon(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &mut Vec<usize>) {
     if delta >= data.len() || (delta == 0 && c0 != c1) {
         return;
     }
@@ -302,7 +296,7 @@ pub(super) unsafe fn find_pair_neon(
     let vc1 = vdupq_n_u8(c1);
     let mut base = 0usize;
     while base + 64 <= limit {
-        // SAFETY: NEON is enabled and `base + 64 <= limit <= data.len()`.
+        // SAFETY: [local] NEON is enabled and `base + 64 <= limit <= data.len()`.
         let raw = unsafe {
             let p = data.as_ptr().add(base);
             [
@@ -395,6 +389,7 @@ fn validate_masked_u32_neon_inner<const HAS_MASKS: bool, const FIND_PAIR: bool>(
     clippy::too_many_arguments,
     reason = "internal NEON helper keeping vector registers in arguments"
 )]
+#[expect(unsafe_code)]
 fn check_subslice_16_neon(
     haystack: &[u8],
     needle: &[u8],
@@ -406,7 +401,7 @@ fn check_subslice_16_neon(
     bits: uint8x16_t,
 ) -> Option<usize> {
     let nlen = needle.len();
-    // SAFETY: NEON is enabled and
+    // SAFETY: [caller] NEON is enabled and
     // `base + offset + delta + 16 <= count + (nlen - 1) == haystack.len()`.
     let eq = unsafe {
         let p0 = haystack.as_ptr().add(base + offset);
@@ -429,13 +424,10 @@ fn check_subslice_16_neon(
 }
 
 /// NEON (16 bytes/iter) zero-allocation substring pair search.
-///
-/// # Safety
-/// The CPU must support NEON, `needle` must be non-empty,
-/// `offset + delta < needle.len()`, and `haystack.len() - needle.len() + 1 >= 16`.
 #[inline(never)]
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn find_subslice_pair_neon(
+#[expect(unsafe_code)]
+pub(super) fn find_subslice_pair_neon(
     haystack: &[u8],
     needle: &[u8],
     offset: usize,
@@ -443,13 +435,16 @@ pub(super) unsafe fn find_subslice_pair_neon(
 ) -> Option<usize> {
     const BIT_MASK: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     let nlen = needle.len();
+    assert!(
+        nlen > 0 && haystack.len() >= nlen && offset.checked_add(delta).is_some_and(|i| i < nlen)
+    );
     let count = haystack.len() - nlen + 1;
-    debug_assert!(count >= 16);
+    assert!(count >= 16);
     let c0 = needle[offset];
     let c1 = needle[offset + delta];
     let vc0 = vdupq_n_u8(c0);
     let vc1 = vdupq_n_u8(c1);
-    // SAFETY: NEON is enabled and BIT_MASK is 16 initialized bytes.
+    // SAFETY: [local] NEON is enabled and BIT_MASK is 16 initialized bytes.
     let bits = unsafe { vld1q_u8(BIT_MASK.as_ptr()) };
 
     let mut base = 0usize;
@@ -469,12 +464,9 @@ pub(super) unsafe fn find_subslice_pair_neon(
 
 /// Fused single-load NEON UTF-8 validation (with 4-byte masked `u32` spans)
 /// and anchor-pair prefilter scan.
-///
-/// # Safety
-/// The CPU must support NEON.
 #[inline(never)]
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn validate_masked_u32_and_find_pair_neon(
+pub(super) fn validate_masked_u32_and_find_pair_neon(
     data: &[u8],
     masked: &[usize],
     c0: u8,

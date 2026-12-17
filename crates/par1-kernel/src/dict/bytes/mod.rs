@@ -1,14 +1,18 @@
 //! Byte-array dictionary interner whose arena is the PLAIN-encoded dictionary page.
 
+mod probe;
+
 use super::hash::{
     SHORT_LEN, Seed, hash_bytes, hash_head_tail, hash_long, hash_short, short_words,
-    short_words_unchecked, view_inline_words,
+    short_words_window, view_inline_words,
 };
-use super::prefetch;
+use super::hints::prefetch;
+use crate::buffers::try_extend_with;
 use crate::dispatch::{CpuToken, KernelRunner};
 use crate::plain::bytes::{Pairs, Spans, ViewSlices, Window, check_offsets, check_pairs};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
+use probe::{Bucket, LANES, MAX_BITS, MIN_BITS, TableView, eq_mid_bytes, eq_mid_chunks};
 
 /// Values are hashed in blocks of this many, then probed.
 const BLOCK: usize = 256;
@@ -19,8 +23,6 @@ const INLINE_LEN: usize = 8;
 /// Class bits (low 4 bits of a tag) of a value stored in the page; inline values use
 /// `len + 1`, and 0 marks an empty slot.
 const LONG_CLASS: u32 = 15;
-
-const LANES: usize = 4;
 
 /// Tables larger than this are prefetched from, as they likely miss the cache: on
 /// x86_64, whose L2 holds less and streamed input evicts it, from a smaller size.
@@ -55,169 +57,6 @@ const PREFETCH_DISTANCE: usize = 8;
 
 /// Tag of a value equal to the one before it, which is not looked up.
 const SAME_AS_PREVIOUS: u32 = 0;
-
-const MIN_BITS: u32 = 6;
-
-#[cfg(target_arch = "x86_64")]
-const TZ4: [u8; 16] = [0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0];
-
-/// `m.bit_width()` for each 4-bit mask `m` in `0..16` (highest set bit index plus one, or 0).
-#[cfg(target_arch = "x86_64")]
-const BW4: [u8; 16] = [0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4];
-
-/// Bucket positions come from the 28 hash bits of the tag.
-const MAX_BITS: u32 = 26;
-
-/// One cache line of 4 slots, filled in lane order.
-///
-/// A slot has a tag (28 hash bits above 4 class bits), its key plus one, and a word: the
-/// zero-padded value if it has at most [`INLINE_LEN`] bytes, or else its length in the
-/// high and the offset of its bytes in the page in the low 32 bits. An inline value
-/// matches on tag and word alone, as the class holds its length.
-#[derive(Debug, Clone, Copy, Default)]
-#[repr(C, align(64))]
-struct Bucket {
-    tags: [u32; LANES],
-    keys: [u32; LANES],
-    words: [u64; LANES],
-}
-
-impl Bucket {
-    /// Key of the inline value with `tag` and `word` if it is in this bucket.
-    ///
-    /// With `SPARSE`, for tables most of whose values are alone in their bucket, x86_64
-    /// compares lane by lane: its branches predict well there and cost less than the
-    /// vector compare, which wins once the lane of a match varies.
-    #[inline(always)]
-    fn find_inline<const SPARSE: bool>(&self, tag: u32, word: u64) -> Option<u32> {
-        // At most one lane matches and stored keys are offset by one, so the largest
-        // masked key is the match
-        #[cfg(target_arch = "aarch64")]
-        {
-            use std::arch::aarch64::*;
-
-            // SAFETY: NEON is part of the aarch64 baseline, and each load reads 4 `u32` or
-            // 2 `u64` of a field array
-            unsafe {
-                let t = vld1q_u32(self.tags.as_ptr());
-                let k = vld1q_u32(self.keys.as_ptr());
-                let w0 = vld1q_u64(self.words.as_ptr());
-                let w1 = vld1q_u64(self.words.as_ptr().add(2));
-                let mt = vceqq_u32(t, vdupq_n_u32(tag));
-                let wd = vdupq_n_u64(word);
-                let mw = vuzp1q_u32(
-                    vreinterpretq_u32_u64(vceqq_u64(w0, wd)),
-                    vreinterpretq_u32_u64(vceqq_u64(w1, wd)),
-                );
-
-                vmaxvq_u32(vandq_u32(vandq_u32(mt, mw), k)).checked_sub(1)
-            }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::*;
-
-            if SPARSE {
-                return self.find_inline_lanes(tag, word);
-            }
-
-            // SAFETY: SSE2 is part of the x86_64 baseline; `Bucket` is 64-byte aligned,
-            // placing `tags` at offset 0 and `words` at offset 32 (both 16-byte aligned).
-            let m = unsafe {
-                let t = _mm_load_si128(self.tags.as_ptr().cast());
-                let w0 = _mm_castsi128_ps(_mm_load_si128(self.words.as_ptr().cast()));
-                let w1 = _mm_castsi128_ps(_mm_load_si128(self.words.as_ptr().add(2).cast()));
-                // The low and the high halves of the words, lane by lane: a word is equal
-                // if both of its halves are
-                let lo = _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(w0, w1));
-                let hi = _mm_castps_si128(_mm_shuffle_ps::<0b11_01_11_01>(w0, w1));
-                let eq = _mm_and_si128(
-                    _mm_and_si128(
-                        _mm_cmpeq_epi32(lo, _mm_set1_epi32(word as i32)),
-                        _mm_cmpeq_epi32(hi, _mm_set1_epi32((word >> 32) as i32)),
-                    ),
-                    _mm_cmpeq_epi32(t, _mm_set1_epi32(tag as i32)),
-                );
-                _mm_movemask_ps(_mm_castsi128_ps(eq)) as usize
-            };
-
-            // SAFETY: `_mm_movemask_ps` yields a 4-bit mask in `0..16`, and `TZ4` maps it to `0..4`.
-            (m != 0).then(|| unsafe {
-                let lane = usize::from(*TZ4.get_unchecked(m));
-                *self.keys.get_unchecked(lane) - 1
-            })
-        }
-
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        self.find_inline_lanes(tag, word)
-    }
-
-    /// [`Self::find_inline`] lane by lane.
-    #[cfg(not(target_arch = "aarch64"))]
-    #[inline(always)]
-    fn find_inline_lanes(&self, tag: u32, word: u64) -> Option<u32> {
-        let k = (0..LANES).fold(0, |a, l| {
-            let hit = (self.tags[l] == tag) & (self.words[l] == word);
-            if hit { self.keys[l] } else { a }
-        });
-        k.checked_sub(1)
-    }
-
-    /// The highest lane with `tag`, plus one, or 0.
-    #[inline(always)]
-    fn find_tag(&self, tag: u32) -> u32 {
-        #[cfg(target_arch = "aarch64")]
-        {
-            use std::arch::aarch64::*;
-            const LANE_IDS: [u32; LANES] = [1, 2, 3, 4];
-
-            // SAFETY: as in `find_inline`; `LANE_IDS` has 4 lanes
-            unsafe {
-                let t = vld1q_u32(self.tags.as_ptr());
-                let ids = vld1q_u32(LANE_IDS.as_ptr());
-                vmaxvq_u32(vandq_u32(vceqq_u32(t, vdupq_n_u32(tag)), ids))
-            }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::*;
-
-            // SAFETY: `Bucket` is 64-byte aligned (`tags` at offset 0) and `_mm_movemask_ps`
-            // produces a 4-bit index in `0..16`.
-            unsafe {
-                let t = _mm_load_si128(self.tags.as_ptr().cast());
-                let m = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
-                    t,
-                    _mm_set1_epi32(tag as i32),
-                ))) as usize;
-                u32::from(*BW4.get_unchecked(m))
-            }
-        }
-
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            (0..LANES).fold(0, |a, l| if self.tags[l] == tag { l as u32 + 1 } else { a })
-        }
-    }
-
-    #[inline(always)]
-    fn tag_mask(&self, tag: u32) -> u32 {
-        (0..LANES).fold(0, |m, l| m | (u32::from(self.tags[l] == tag) << l))
-    }
-
-    #[inline(always)]
-    fn is_full(&self) -> bool {
-        self.tags[LANES - 1] != 0
-    }
-
-    #[inline(always)]
-    fn first_free(&self) -> usize {
-        // Lanes fill in order, so the occupied ones are a prefix
-        self.tags.iter().map(|&t| usize::from(t != 0)).sum()
-    }
-}
 
 /// Table of distinct byte strings: buckets of `LANES` slots, probed linearly.
 #[derive(Debug)]
@@ -349,14 +188,16 @@ impl ByteDictionary {
     ) -> Result<()> {
         match size_of::<O>() {
             4 => {
-                // SAFETY: `Offset` is sealed to `i32` (size 4) and `i64` (size 8).
+                // SAFETY: [invariant] `Offset` is sealed to `i32` (size 4) and `i64` (size 8).
+                #[expect(unsafe_code)]
                 let raw = unsafe {
                     std::slice::from_raw_parts(offsets.as_ptr().cast::<i32>(), offsets.len())
                 };
                 self.intern_offsets_i32(raw, data, keys)
             }
             8 => {
-                // SAFETY: `Offset` is sealed to `i32` (size 4) and `i64` (size 8).
+                // SAFETY: [invariant] `Offset` is sealed to `i32` (size 4) and `i64` (size 8).
+                #[expect(unsafe_code)]
                 let raw = unsafe {
                     std::slice::from_raw_parts(offsets.as_ptr().cast::<i64>(), offsets.len())
                 };
@@ -374,7 +215,7 @@ impl ByteDictionary {
         keys: &mut Vec<u32>,
     ) -> Result<()> {
         check_offsets(offsets, data)?;
-        self.intern_spans(Window(offsets), data, keys)
+        self.intern_spans(Window::new(offsets), data, keys)
     }
 
     #[inline(never)]
@@ -407,7 +248,7 @@ impl ByteDictionary {
                     *dst = (off - base) as i32;
                 }
                 i = end;
-                self.intern_spans(Window(&rebased[..=count]), &data[first..], keys)
+                self.intern_spans(Window::new(&rebased[..=count]), &data[first..], keys)
             } else {
                 let len = (offsets[i + 1] - base) as usize;
                 i += 1;
@@ -448,94 +289,81 @@ impl ByteDictionary {
         };
         let mut chunk_out = [0u32; BLOCK];
 
-        let base = keys.len();
-        keys.reserve(n);
-        let mut prev = Prev::default();
-        let mut last = 0;
-        let mut offset = 0usize;
-        while offset < n {
-            let chunk_len = (n - offset).min(BLOCK);
-            let spans = spans.sub(offset, offset + chunk_len);
-            self.ensure_capacity(chunk_len)?;
-            let data_len = spans
-                .try_data_len()
-                .ok_or_else(|| ParquetError::general("dictionary page larger than 4 GiB"))?;
-            let bytes = data_len
-                .checked_add(4 * chunk_len)
-                .ok_or_else(|| ParquetError::general("dictionary page larger than 4 GiB"))?;
-            self.ensure_page(bytes)?;
-            let out = &mut chunk_out[..chunk_len];
-            self.page.reserve(bytes);
-            let runs = looks_like_runs(spans, data);
+        try_extend_with(keys, n, |cursor| {
+            let mut prev = Prev::default();
+            let mut last = 0;
+            let mut offset = 0usize;
+            while offset < n {
+                let chunk_len = (n - offset).min(BLOCK);
+                let spans = spans.sub(offset, offset + chunk_len);
+                self.ensure_capacity(chunk_len)?;
+                let data_len = spans
+                    .try_data_len()
+                    .ok_or_else(|| ParquetError::general("dictionary page larger than 4 GiB"))?;
+                let bytes = data_len
+                    .checked_add(4 * chunk_len)
+                    .ok_or_else(|| ParquetError::general("dictionary page larger than 4 GiB"))?;
+                self.ensure_page(bytes)?;
+                let out = &mut chunk_out[..chunk_len];
+                self.page.reserve(bytes);
+                let runs = looks_like_runs(spans, data);
 
-            // Short values are cheapest hashed and looked up in one pass, while long
-            // values hash faster in a loop of their own; tables that miss the cache need
-            // the hashes ahead of the lookups to prefetch
-            let short = bytes <= (SHORT_LEN + 4) * out.len();
-            let prefetch = self.buckets.len() * size_of::<Bucket>() > PREFETCH_TABLE_BYTES;
-            let (seed, full) = (&self.seed, self.full_hash);
-            let s = &mut scratch;
+                // Short values are cheapest hashed and looked up in one pass, while long
+                // values hash faster in a loop of their own; tables that miss the cache need
+                // the hashes ahead of the lookups to prefetch
+                let short = bytes <= (SHORT_LEN + 4) * out.len();
+                let prefetch = self.buckets.len() * size_of::<Bucket>() > PREFETCH_TABLE_BYTES;
+                let (seed, full) = (&self.seed, self.full_hash);
+                let s = &mut scratch;
 
-            if short && !runs && !prefetch {
-                if self.sparse() {
-                    self.fused_block::<S, true>(spans, data, out);
+                if short && !runs && !prefetch {
+                    if self.sparse() {
+                        self.fused_block::<S, true>(spans, data, out);
+                    } else {
+                        self.fused_block::<S, false>(spans, data, out);
+                    }
+                    prev = Prev::after(spans, data);
+                } else if !runs && is_mid(spans, data_len) {
+                    let far = self.buckets.len() * size_of::<Bucket>() + self.page.len()
+                        > MID_PREFETCH_BYTES;
+
+                    if far {
+                        self.mid_block::<S, true>(spans, data, out, s);
+                    } else {
+                        self.mid_block::<S, false>(spans, data, out, s);
+                    }
+
+                    prev = Prev::after(spans, data);
+                } else if !runs
+                    && !short
+                    && spans.start_bound() + WIDE <= data.len()
+                    && self.page.len() >= WIDE
+                {
+                    hash_block::<S, false>(seed, full, spans, data, s, &mut prev);
+                    if prefetch {
+                        self.wide_block::<S, true>(spans, data, out, s);
+                    } else {
+                        self.wide_block::<S, false>(spans, data, out, s);
+                    }
+                } else if runs {
+                    hash_block::<S, true>(seed, full, spans, data, s, &mut prev);
+                    self.probe_block::<S, true, false>(s, spans, data, out, &mut last);
                 } else {
-                    self.fused_block::<S, false>(spans, data, out);
-                }
-                prev = Prev::after(spans, data);
-            } else if !runs && is_mid(spans, data_len) {
-                let far =
-                    self.buckets.len() * size_of::<Bucket>() + self.page.len() > MID_PREFETCH_BYTES;
+                    hash_block::<S, false>(seed, full, spans, data, s, &mut prev);
 
-                if far {
-                    self.mid_block::<S, true>(spans, data, out, s);
-                } else {
-                    self.mid_block::<S, false>(spans, data, out, s);
+                    if prefetch {
+                        self.probe_block::<S, false, true>(s, spans, data, out, &mut last);
+                    } else {
+                        self.probe_block::<S, false, false>(s, spans, data, out, &mut last);
+                    }
                 }
 
-                prev = Prev::after(spans, data);
-            } else if !runs
-                && !short
-                && spans.start_bound() + WIDE <= data.len()
-                && self.page.len() >= WIDE
-            {
-                hash_block::<S, false>(seed, full, spans, data, s, &mut prev);
-                if prefetch {
-                    self.wide_block::<S, true>(spans, data, out, s);
-                } else {
-                    self.wide_block::<S, false>(spans, data, out, s);
-                }
-            } else if runs {
-                hash_block::<S, true>(seed, full, spans, data, s, &mut prev);
-                self.probe_block::<S, true, false>(s, spans, data, out, &mut last);
-            } else {
-                hash_block::<S, false>(seed, full, spans, data, s, &mut prev);
-
-                if prefetch {
-                    self.probe_block::<S, false, true>(s, spans, data, out, &mut last);
-                } else {
-                    self.probe_block::<S, false, false>(s, spans, data, out, &mut last);
-                }
+                cursor.write_slice(out);
+                last = out[chunk_len - 1];
+                offset += chunk_len;
             }
-
-            // SAFETY: `keys.reserve(n)` guaranteed room for `n` elements starting at `base`,
-            // and `offset + chunk_len <= n`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    out.as_ptr(),
-                    keys.as_mut_ptr().add(base + offset),
-                    chunk_len,
-                );
-            }
-            last = out[chunk_len - 1];
-            offset += chunk_len;
-        }
-
-        // SAFETY: every chunk covering `base..base + n` was copied above.
-        unsafe {
-            keys.set_len(base + n);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Writes the keys of the values of `spans` to `out`, hashing and looking up each
@@ -582,8 +410,10 @@ impl ByteDictionary {
             let len = e - s;
             let key = if len <= SHORT_LEN {
                 let (a, b) = if unchecked {
-                    // SAFETY: as in `hash_block`
-                    unsafe { short_words_unchecked(data, s, len) }
+                    // SAFETY: [invariant] `unchecked` certifies 16 readable bytes follow `s` in `data`.
+                    #[expect(unsafe_code)]
+                    let window = unsafe { &*data.as_ptr().add(s).cast::<[u8; 16]>() };
+                    short_words_window(window, len)
                 } else {
                     short_words(data, s, len)
                 };
@@ -675,42 +505,19 @@ impl ByteDictionary {
             }
             let len = e - s;
             debug_assert!(MID_LENS.contains(&len) && e <= data.len());
-            // SAFETY: `s + 16 <= e <= data.len()`, as the spans were checked against
-            // `data` and `is_mid` checked their lengths
-            let (head, tail) = unsafe { (load16(data, s), load16(data, e - 16)) };
-            *t = tag(hash_head_tail(head, tail, len, &seed), len);
+            // SAFETY: [invariant] `check_offsets`/`check_pairs` verified `s <= e <= data.len()`
+            // and `is_mid` verified `len >= 16`, so 16 bytes at `s` and `e - 16` are in bounds.
+            #[expect(unsafe_code)]
+            let (head, tail) = unsafe {
+                let base = data.as_ptr();
+                (
+                    &*base.add(s).cast::<[u8; 16]>(),
+                    &*base.add(e - 16).cast::<[u8; 16]>(),
+                )
+            };
+            *t = tag(hash_head_tail(load16(head), load16(tail), len, &seed), len);
         }
-        let buckets = self.buckets.as_slice();
-        assert!(self.bits >= MIN_BITS && buckets.len() == 1usize << self.bits);
-        let shift = 32 - self.bits;
-        if PREFETCH {
-            for &t in &tags[..n.min(PREFETCH_DISTANCE)] {
-                // SAFETY: `self.bits >= MIN_BITS` with `buckets.len() == 1 << self.bits`.
-                unsafe {
-                    prefetch(buckets.get_unchecked((t >> shift) as usize));
-                }
-            }
-        }
-        let pre_end = n.saturating_sub(PREFETCH_DISTANCE);
-        for i in 0..n {
-            // SAFETY: `i < n == tags.len() == words.len() == out.len()`, and bucket indices fit.
-            unsafe {
-                if PREFETCH && i < pre_end {
-                    let ahead = *tags.get_unchecked(i + PREFETCH_DISTANCE);
-                    prefetch(buckets.get_unchecked((ahead >> shift) as usize));
-                }
-                let t = *tags.get_unchecked(i);
-                let b = buckets.get_unchecked((t >> shift) as usize);
-                let l = b.find_tag(t);
-                let lane = (l.wrapping_sub(1) as usize) & (LANES - 1);
-                *words.get_unchecked_mut(i) = if l == 0 {
-                    u64::MAX
-                } else {
-                    *b.words.get_unchecked(lane)
-                };
-                *out.get_unchecked_mut(i) = b.keys.get_unchecked(lane).wrapping_sub(1);
-            }
-        }
+        probe_mid_tags::<PREFETCH>(&self.buckets, self.bits, tags, words, out);
         if PREFETCH {
             let page = self.page.as_slice();
             for &w in &words[..n.min(PREFETCH_DISTANCE)] {
@@ -720,24 +527,34 @@ impl ByteDictionary {
             }
         }
         let dptr = data.as_ptr();
-        for (i, (s, e)) in spans.iter().enumerate() {
+        for (i, ((s, e), &word)) in spans.iter().zip(words.iter()).enumerate() {
             let len = e - s;
             let page = self.page.as_slice();
-            if PREFETCH && i < pre_end {
-                // SAFETY: `i + PREFETCH_DISTANCE < n == words.len()`.
-                let w = unsafe { *words.get_unchecked(i + PREFETCH_DISTANCE) };
-                if let Some(p) = page.get(w as u32 as usize) {
-                    prefetch(p);
-                }
+            if PREFETCH
+                && let Some(&w) = words.get(i + PREFETCH_DISTANCE)
+                && let Some(p) = page.get(w as u32 as usize)
+            {
+                prefetch(p);
             }
-            // SAFETY: `i < n == words.len()`.
-            let word = unsafe { *words.get_unchecked(i) };
             let (start, stored_len) = (word as u32 as usize, (word >> 32) as usize);
             let eq = stored_len == len && {
-                debug_assert!(start + stored_len <= page.len());
-                // SAFETY: `data[s..e]` and `page[start..start + len]` are valid slices of
-                // `len` in `16..=32` bytes.
-                unsafe { eq_mid_bytes(dptr.add(s), page.as_ptr().add(start), len, token) }
+                let tail = len - 16;
+                debug_assert!(start + stored_len <= page.len() && e <= data.len());
+                // SAFETY: [invariant] `check_offsets`/`check_pairs` and `is_mid` guarantee
+                // `16 <= len <= 32` with `e <= data.len()`, and stored bucket words point to
+                // `stored_len == len` valid bytes in `self.page`.
+                #[expect(unsafe_code)]
+                let (ah, at, bh, bt) = unsafe {
+                    let a = dptr.add(s);
+                    let b = page.as_ptr().add(start);
+                    (
+                        &*a.cast::<[u8; 16]>(),
+                        &*a.add(tail).cast::<[u8; 16]>(),
+                        &*b.cast::<[u8; 16]>(),
+                        &*b.add(tail).cast::<[u8; 16]>(),
+                    )
+                };
+                eq_mid_chunks(ah, at, bh, bt, token)
             };
             if !eq {
                 // Lookups after an insert may have missed it, but no stored value moved
@@ -800,12 +617,13 @@ impl ByteDictionary {
                 let (start, stored_len) = (f as u32 as usize, (f >> 32) as usize);
                 stored_len == len
                     && if len <= WIDE {
-                        debug_assert!(s + WIDE <= data.len());
-                        // SAFETY: every value has `WIDE` bytes of `data` from its start,
-                        // as the caller checked, and the page has `WIDE` bytes from
-                        // `start`, as checked here
                         start + WIDE <= page.len()
-                            && unsafe { masked_eq(data, s, page, start, len) }
+                            && s + WIDE <= data.len()
+                            && masked_eq(
+                                data[s..s + WIDE].try_into().unwrap(),
+                                page[start..start + WIDE].try_into().unwrap(),
+                                len,
+                            )
                     } else {
                         page.get(start..start + len)
                             .is_some_and(|p| bytes_eq(p, &data[s..e]))
@@ -877,8 +695,6 @@ impl ByteDictionary {
         if views.is_empty() {
             return Ok(());
         }
-        let base = keys.len();
-        keys.reserve(views.len());
         let mut scratch = Scratch {
             tags: [0; BLOCK],
             words: [0; BLOCK],
@@ -887,64 +703,52 @@ impl ByteDictionary {
         let mut chunk_out = [0u32; BLOCK];
         // Made for the first block that needs it: blocks of inline views do not
         let mut values: Option<[&[u8]; BLOCK]> = None;
-        let mut offset = 0usize;
 
-        for chunk in views.chunks(BLOCK) {
-            self.ensure_capacity(chunk.len())?;
+        try_extend_with(keys, views.len(), |cursor| {
+            for chunk in views.chunks(BLOCK) {
+                self.ensure_capacity(chunk.len())?;
 
-            let (mut bytes, mut min_len, mut max_len) = (0usize, usize::MAX, 0usize);
+                let (mut bytes, mut min_len, mut max_len) = (0usize, usize::MAX, 0usize);
 
-            for &v in chunk {
-                let len = v as u32 as usize;
-                bytes += len + 4;
-                min_len = min_len.min(len);
-                max_len = max_len.max(len);
-            }
-
-            self.ensure_page(bytes)?;
-
-            self.page.reserve(bytes);
-            let out = &mut chunk_out[..chunk.len()];
-            let prefetch = self.buckets.len() * size_of::<Bucket>() > PREFETCH_TABLE_BYTES;
-            let far =
-                self.buckets.len() * size_of::<Bucket>() + self.page.len() > MID_PREFETCH_BYTES;
-            if max_len <= INLINE_LEN {
-                if prefetch {
-                    self.view_inline_block_prefetch(chunk, out, &mut scratch);
-                } else if self.sparse() {
-                    self.view_inline_block_fused::<true>(chunk, out);
-                } else {
-                    self.view_inline_block_fused::<false>(chunk, out);
+                for &v in chunk {
+                    let len = v as u32 as usize;
+                    bytes += len + 4;
+                    min_len = min_len.min(len);
+                    max_len = max_len.max(len);
                 }
-            } else if MID_LENS.contains(&min_len) && MID_LENS.contains(&max_len) {
-                let values = &mut values.get_or_insert([&[]; BLOCK])[..chunk.len()];
-                if far {
-                    self.view_mid_block::<true>(chunk, buffers, out, &mut scratch, values)?;
+
+                self.ensure_page(bytes)?;
+
+                self.page.reserve(bytes);
+                let out = &mut chunk_out[..chunk.len()];
+                let prefetch = self.buckets.len() * size_of::<Bucket>() > PREFETCH_TABLE_BYTES;
+                let far =
+                    self.buckets.len() * size_of::<Bucket>() + self.page.len() > MID_PREFETCH_BYTES;
+                if max_len <= INLINE_LEN {
+                    if prefetch {
+                        self.view_inline_block_prefetch(chunk, out, &mut scratch);
+                    } else if self.sparse() {
+                        self.view_inline_block_fused::<true>(chunk, out);
+                    } else {
+                        self.view_inline_block_fused::<false>(chunk, out);
+                    }
+                } else if MID_LENS.contains(&min_len) && MID_LENS.contains(&max_len) {
+                    let values = &mut values.get_or_insert([&[]; BLOCK])[..chunk.len()];
+                    if far {
+                        self.view_mid_block::<true>(chunk, buffers, out, &mut scratch, values)?;
+                    } else {
+                        self.view_mid_block::<false>(chunk, buffers, out, &mut scratch, values)?;
+                    }
+                } else if far {
+                    self.view_mixed_block::<true>(chunk, buffers, out, &mut scratch)?;
                 } else {
-                    self.view_mid_block::<false>(chunk, buffers, out, &mut scratch, values)?;
+                    self.view_mixed_block::<false>(chunk, buffers, out, &mut scratch)?;
                 }
-            } else if far {
-                self.view_mixed_block::<true>(chunk, buffers, out, &mut scratch)?;
-            } else {
-                self.view_mixed_block::<false>(chunk, buffers, out, &mut scratch)?;
-            }
 
-            // SAFETY: `keys.reserve(views.len())` guaranteed capacity for `offset + chunk.len()`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    out.as_ptr(),
-                    keys.as_mut_ptr().add(base + offset),
-                    chunk.len(),
-                );
+                cursor.write_slice(out);
             }
-            offset += chunk.len();
-        }
-
-        // SAFETY: every chunk covering `base..base + views.len()` was copied above.
-        unsafe {
-            keys.set_len(base + views.len());
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Interns a block of views that are all at most [`INLINE_LEN`] bytes in a
@@ -1086,42 +890,14 @@ impl ByteDictionary {
             let len = view as u32 as usize;
             debug_assert!(MID_LENS.contains(&len));
             let value = view_value(view, len, buffers)?;
-            // SAFETY: `value` has `len` bytes, at least 16, as the caller checked
-            let (head, tail) = unsafe { (load16(value, 0), load16(value, len - 16)) };
+            let (head, tail) = (
+                load16(value.first_chunk::<16>().expect("mid-length view >= 16")),
+                load16(value.last_chunk::<16>().expect("mid-length view >= 16")),
+            );
             *t = tag(hash_head_tail(head, tail, len, &seed), len);
             *v = value;
         }
-        let buckets = self.buckets.as_slice();
-        assert!(self.bits >= MIN_BITS && buckets.len() == 1usize << self.bits);
-        let shift = 32 - self.bits;
-        let pre_end = n.saturating_sub(PREFETCH_DISTANCE);
-        if PREFETCH {
-            for &t in &tags[..n.min(PREFETCH_DISTANCE)] {
-                // SAFETY: `self.bits >= MIN_BITS` with `buckets.len() == 1 << self.bits`.
-                unsafe {
-                    prefetch(buckets.get_unchecked((t >> shift) as usize));
-                }
-            }
-        }
-        for i in 0..n {
-            // SAFETY: `i < n == tags.len() == words.len() == out.len()`, and bucket indices fit.
-            unsafe {
-                if PREFETCH && i < pre_end {
-                    let ahead = *tags.get_unchecked(i + PREFETCH_DISTANCE);
-                    prefetch(buckets.get_unchecked((ahead >> shift) as usize));
-                }
-                let t = *tags.get_unchecked(i);
-                let b = buckets.get_unchecked((t >> shift) as usize);
-                let l = b.find_tag(t);
-                let lane = (l.wrapping_sub(1) as usize) & (LANES - 1);
-                *words.get_unchecked_mut(i) = if l == 0 {
-                    u64::MAX
-                } else {
-                    *b.words.get_unchecked(lane)
-                };
-                *out.get_unchecked_mut(i) = b.keys.get_unchecked(lane).wrapping_sub(1);
-            }
-        }
+        probe_mid_tags::<PREFETCH>(&self.buckets, self.bits, tags, words, out);
         if PREFETCH {
             let page = self.page.as_slice();
             for &w in &words[..n.min(PREFETCH_DISTANCE)] {
@@ -1130,21 +906,20 @@ impl ByteDictionary {
                 }
             }
         }
-        for (i, &value) in values.iter().enumerate() {
+        for (i, (&value, &word)) in values.iter().zip(words.iter()).enumerate() {
             let len = value.len();
             let page = self.page.as_slice();
             if PREFETCH
-                && i < pre_end
-                && let Some(p) = page.get(words[i + PREFETCH_DISTANCE] as u32 as usize)
+                && let Some(&w) = words.get(i + PREFETCH_DISTANCE)
+                && let Some(p) = page.get(w as u32 as usize)
             {
                 prefetch(p);
             }
-            let (start, stored_len) = (words[i] as u32 as usize, (words[i] >> 32) as usize);
-            let eq = stored_len == len && {
-                debug_assert!(start + stored_len <= page.len());
-                // SAFETY: `value` and `page[start..start + len]` are valid slices of `16..=32` bytes.
-                unsafe { eq_mid_bytes(value.as_ptr(), page.as_ptr().add(start), len, token) }
-            };
+            let (start, stored_len) = (word as u32 as usize, (word >> 32) as usize);
+            let eq = stored_len == len
+                && page
+                    .get(start..start + len)
+                    .is_some_and(|stored| eq_mid_bytes(value, stored, token));
             if !eq {
                 // Lookups after an insert may have missed it, but no stored value moved
                 out[i] = self.find_or_insert(tags[i], 0, value);
@@ -1501,72 +1276,47 @@ static WIDE_MASKS: [u8; 2 * WIDE] = {
     m
 };
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-fn is_zero_128_avx2(x: std::arch::x86_64::__m128i) -> bool {
-    std::arch::x86_64::_mm_testz_si128(x, x) != 0
-}
-
-/// Equality of two slices of `len` bytes (`16..=32`) via overlapping 16-byte loads.
-///
-/// # Safety
-///
-/// `len` is in `16..=32`, and `a` and `b` are readable for `len` bytes.
+/// Probes the home bucket for each mid-length tag, recording its candidate page word
+/// (`u64::MAX` on miss) and candidate key in `words` and `out`.
 #[inline(always)]
-unsafe fn eq_mid_bytes<C: CpuToken>(a: *const u8, b: *const u8, len: usize, _token: C) -> bool {
-    debug_assert!(MID_LENS.contains(&len));
-    let tail = len - 16;
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::*;
-        // SAFETY: SSE2 is baseline on x86_64 and caller guarantees `len` readable bytes.
-        unsafe {
-            let dh = _mm_xor_si128(_mm_loadu_si128(a.cast()), _mm_loadu_si128(b.cast()));
-            let dt = _mm_xor_si128(
-                _mm_loadu_si128(a.add(tail).cast()),
-                _mm_loadu_si128(b.add(tail).cast()),
-            );
-            let d = _mm_or_si128(dh, dt);
-            if C::HAS_AVX2 {
-                is_zero_128_avx2(d)
-            } else {
-                _mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_setzero_si128())) == 0xffff
-            }
+fn probe_mid_tags<const PREFETCH: bool>(
+    buckets: &[Bucket],
+    bits: u32,
+    tags: &[u32],
+    words: &mut [u64],
+    out: &mut [u32],
+) {
+    let table = TableView::new(buckets, bits);
+    let n = tags.len();
+    let tags = &tags[..n];
+    let (words, out) = (&mut words[..n], &mut out[..n]);
+    if PREFETCH {
+        for &t in &tags[..n.min(PREFETCH_DISTANCE)] {
+            prefetch(table.get(t));
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    // SAFETY: caller guarantees `len` readable bytes at `a` and `b`.
-    unsafe {
-        let ah = a.cast::<u128>().read_unaligned();
-        let at = a.add(tail).cast::<u128>().read_unaligned();
-        let bh = b.cast::<u128>().read_unaligned();
-        let bt = b.add(tail).cast::<u128>().read_unaligned();
-        ((ah ^ bh) | (at ^ bt)) == 0
+    for i in 0..n {
+        if PREFETCH && let Some(&ahead) = tags.get(i + PREFETCH_DISTANCE) {
+            prefetch(table.get(ahead));
+        }
+        let t = tags[i];
+        let b = table.get(t);
+        let l = b.find_tag(t);
+        let lane = (l.wrapping_sub(1) as usize) & (LANES - 1);
+        words[i] = if l == 0 { u64::MAX } else { b.words[lane] };
+        out[i] = b.keys[lane].wrapping_sub(1);
     }
 }
 
-/// Whether the `len` bytes at `a[i..]` and `b[j..]` are equal, `len <= WIDE`.
-///
-/// # Safety
-///
-/// `i + WIDE <= a.len()` and `j + WIDE <= b.len()`.
+/// Whether the first `len` bytes of `a` and `b` are equal, `len <= WIDE`.
 #[inline(always)]
-unsafe fn masked_eq(a: &[u8], i: usize, b: &[u8], j: usize, len: usize) -> bool {
-    debug_assert!(len <= WIDE && i + WIDE <= a.len() && j + WIDE <= b.len());
+fn masked_eq(a: &[u8; WIDE], b: &[u8; WIDE], len: usize) -> bool {
+    debug_assert!(len <= WIDE);
     let words = |w: &[u8; WIDE]| -> [u64; WIDE / 8] {
         std::array::from_fn(|k| u64::from_ne_bytes(w[8 * k..8 * k + 8].try_into().unwrap()))
     };
 
-    // SAFETY: the caller guarantees `WIDE` bytes at both; `[u8; WIDE]` has alignment 1
-    let (x, y) = unsafe {
-        (
-            a.as_ptr().add(i).cast::<[u8; WIDE]>().read_unaligned(),
-            b.as_ptr().add(j).cast::<[u8; WIDE]>().read_unaligned(),
-        )
-    };
-
-    let (x, y) = (words(&x), words(&y));
+    let (x, y) = (words(a), words(b));
     let m = words(WIDE_MASKS[WIDE - len..].first_chunk::<WIDE>().unwrap());
     (0..WIDE / 8).fold(0, |d, k| d | ((x[k] ^ y[k]) & m[k])) == 0
 }
@@ -1632,9 +1382,10 @@ fn hash_block<S: Spans, const RUNS: bool>(
         let len = e - s;
         if len <= SHORT_LEN {
             let (a, b) = if unchecked {
-                // SAFETY: `s <= spans.start_bound()`, and `unchecked` means that 16 bytes
-                // of `data` follow that bound
-                unsafe { short_words_unchecked(data, s, len) }
+                // SAFETY: [invariant] `unchecked` certifies 16 readable bytes follow `s` in `data`.
+                #[expect(unsafe_code)]
+                let window = unsafe { &*data.as_ptr().add(s).cast::<[u8; 16]>() };
+                short_words_window(window, len)
             } else {
                 short_words(data, s, len)
             };
@@ -1683,18 +1434,9 @@ fn is_mid<S: Spans>(spans: S, data_len: usize) -> bool {
     spans.all_lens_in(*MID_LENS.start(), *MID_LENS.end())
 }
 
-/// The little-endian words of the 16 bytes at `at` of `data`.
-///
-/// # Safety
-///
-/// `at + 16 <= data.len()`.
+/// The little-endian words of a 16-byte slice.
 #[inline(always)]
-unsafe fn load16(data: &[u8], at: usize) -> [u64; 2] {
-    debug_assert!(at + 16 <= data.len());
-
-    // SAFETY: the caller guarantees the 16 bytes are in `data`, and `[u8; 16]` has
-    // alignment 1
-    let w = unsafe { data.as_ptr().add(at).cast::<[u8; 16]>().read_unaligned() };
+fn load16(w: &[u8; 16]) -> [u64; 2] {
     [
         u64::from_le_bytes(w[..8].try_into().unwrap()),
         u64::from_le_bytes(w[8..].try_into().unwrap()),
@@ -2877,8 +2619,8 @@ mod tests {
             #[inline(always)]
             fn run<C: CpuToken>(self, token: C) {
                 for len in 0..=WIDE {
-                    let mut a = vec![0x3Cu8; WIDE + 3];
-                    let mut b = vec![0x3Cu8; WIDE + 3];
+                    let mut a = [0x3Cu8; WIDE + 3];
+                    let mut b = [0x3Cu8; WIDE + 3];
                     for k in 0..len {
                         let byte = ((k * 41 + 7) & 0xff) as u8;
                         a[1 + k] = byte;
@@ -2889,23 +2631,23 @@ mod tests {
                         a[1 + k] = 0xAA;
                         b[2 + k] = 0x55;
                     }
-                    // SAFETY: `a` and `b` hold `WIDE` readable bytes from offsets 1 and 2.
-                    assert!(unsafe { masked_eq(&a, 1, &b, 2, len) });
+                    assert!(masked_eq(
+                        a[1..].first_chunk::<WIDE>().unwrap(),
+                        b[2..].first_chunk::<WIDE>().unwrap(),
+                        len,
+                    ));
                     if MID_LENS.contains(&len) {
-                        // SAFETY: `len` is in `16..=32` and within both slices.
-                        assert!(unsafe {
-                            eq_mid_bytes(a.as_ptr().add(1), b.as_ptr().add(2), len, token)
-                        });
+                        assert!(eq_mid_bytes(&a[1..1 + len], &b[2..2 + len], token));
                     }
                     for flip in 0..len {
                         b[2 + flip] ^= 0x81;
-                        // SAFETY: as above.
-                        assert!(!unsafe { masked_eq(&a, 1, &b, 2, len) });
+                        assert!(!masked_eq(
+                            a[1..].first_chunk::<WIDE>().unwrap(),
+                            b[2..].first_chunk::<WIDE>().unwrap(),
+                            len,
+                        ));
                         if MID_LENS.contains(&len) {
-                            // SAFETY: as above.
-                            assert!(!unsafe {
-                                eq_mid_bytes(a.as_ptr().add(1), b.as_ptr().add(2), len, token)
-                            });
+                            assert!(!eq_mid_bytes(&a[1..1 + len], &b[2..2 + len], token));
                         }
                         b[2 + flip] ^= 0x81;
                     }

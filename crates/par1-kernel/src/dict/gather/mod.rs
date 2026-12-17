@@ -39,7 +39,7 @@ use par1_ir::buffer::IrBuf;
 use par1_ir::{BitSlice, Pod};
 
 use crate::bitpack::{BitPackedSlice, Lane, read_u64_le, with_bit_width};
-use crate::buffers::{as_uninit, is_erased_aligned, is_erased_width, reserve};
+use crate::buffers::{is_erased_aligned, is_erased_width, reserve};
 use crate::rle::{HybridDecoder, NarrowRun, Run};
 use crate::spread::{checked_dense, exact_mask, scatter, scatter_with_default};
 
@@ -115,21 +115,107 @@ fn check_indices(indices: &[u32], len: usize) -> Result<()> {
     check_max(max_index(indices), len)
 }
 
+/// Borrowed slice of dictionary indices verified strictly below `dict_len`.
+#[derive(Clone, Copy)]
+struct CheckedKeys<'a> {
+    keys: &'a [u32],
+    dict_len: usize,
+}
+
+impl<'a> CheckedKeys<'a> {
+    /// Checks that every index in `keys` is strictly below `dict_len`.
+    #[inline(always)]
+    fn try_new(keys: &'a [u32], dict_len: usize) -> Result<Self> {
+        check_indices(keys, dict_len)?;
+        Ok(Self { keys, dict_len })
+    }
+
+    /// Decodes the next `block.len()` indices from `indices` into `block`,
+    /// verifying that every decoded index is strictly below `dict_len`.
+    #[inline(never)]
+    fn decode_block(
+        indices: &mut HybridDecoder<'_>,
+        dict_len: usize,
+        block: &'a mut [u32],
+    ) -> Result<Self> {
+        let max = indices.decode_u32_slice_max(block)?;
+        // The maximum of no index is 0, which an empty dictionary does not hold.
+        if !block.is_empty() {
+            check_max(max, dict_len)?;
+        }
+        Ok(Self {
+            keys: block,
+            dict_len,
+        })
+    }
+
+    /// Unpacks `slot.len()` bit-packed indices into `slot`, verifying
+    /// `max < dict_len` when `CHECK_MAX` is `true` (or `(1 << bit_width) <= dict_len`
+    /// when `CHECK_MAX` is `false`), and returns the verified slice witness.
+    #[inline(always)]
+    fn unpack_block<const CHECK_MAX: bool>(
+        bit_width: u8,
+        slice: BitPackedSlice<'_>,
+        offset: usize,
+        dict_len: usize,
+        slot: &'a mut [MaybeUninit<u32>],
+    ) -> Result<Self> {
+        if !CHECK_MAX {
+            assert!(bit_width < 32 && (1usize << bit_width) <= dict_len);
+        }
+        let max = u32::unpack_stream_uninit::<CHECK_MAX>(bit_width, slice, offset, slot);
+        if CHECK_MAX && !slot.is_empty() {
+            check_max(max, dict_len)?;
+        }
+        // SAFETY: [local] `unpack_stream_uninit` initialized all `slot.len()`
+        // entries, and either `max < dict_len` or `(1 << bit_width) <= dict_len`
+        // was verified above.
+        #[expect(unsafe_code)]
+        let keys = unsafe { std::slice::from_raw_parts(slot.as_ptr().cast::<u32>(), slot.len()) };
+        Ok(Self { keys, dict_len })
+    }
+
+    #[inline(always)]
+    fn as_slice(self) -> &'a [u32] {
+        self.keys
+    }
+
+    #[inline(always)]
+    fn len(self) -> usize {
+        self.keys.len()
+    }
+
+    #[inline(always)]
+    fn dict_len(self) -> usize {
+        self.dict_len
+    }
+
+    #[inline(always)]
+    fn slice_from(self, start: usize) -> Self {
+        Self {
+            keys: &self.keys[start..],
+            dict_len: self.dict_len,
+        }
+    }
+}
+
 /// Reads `dict[i]` unaligned after checking `i < dict_len`.
 ///
 /// # Safety
 ///
 /// `dict` must be readable for `dict_len` initialized unaligned `U` elements.
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn get_unit<U: Copy>(dict: *const U, dict_len: usize, i: u32) -> Result<U> {
     check_max(i, dict_len)?;
-    // SAFETY: `i < dict_len`.
+    // SAFETY: [local] `i < dict_len`.
     Ok(unsafe { dict.add(i as usize).read_unaligned() })
 }
 
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn fill_unit<U: Copy>(dst: *mut U, count: usize, value: U) {
-    // SAFETY: caller guarantees `dst` is writable for `count` unaligned `U` values.
+    // SAFETY: [caller] caller guarantees `dst` is writable for `count` unaligned `U` values.
     unsafe {
         if size_of::<U>() == 8 {
             if count >= 4 {
@@ -192,19 +278,21 @@ unsafe fn fill_unit<U: Copy>(dst: *mut U, count: usize, value: U) {
 }
 
 #[inline(never)]
+#[expect(unsafe_code)]
 unsafe fn gather_scalar_aligned<U: Copy>(dict: &[U], indices: &[u32], dst: &mut [MaybeUninit<U>]) {
     debug_assert_eq!(indices.len(), dst.len());
     for (d, &i) in dst.iter_mut().zip(indices) {
-        // SAFETY: caller guarantees every index in `indices` is strictly below `dict.len()`.
+        // SAFETY: [caller] caller guarantees every index in `indices` is strictly below `dict.len()`.
         d.write(unsafe { *dict.get_unchecked(i as usize) });
     }
 }
 
 #[cold]
 #[inline(never)]
+#[expect(unsafe_code)]
 unsafe fn gather_scalar_unaligned<U: Copy>(dict: *const U, indices: &[u32], dst: *mut U) {
     for (idx, &k) in indices.iter().enumerate() {
-        // SAFETY: caller guarantees `k < dict_len` and `dst` is writable for `indices.len()` values.
+        // SAFETY: [caller] caller guarantees `k < dict_len` and `dst` is writable for `indices.len()` values.
         unsafe {
             dst.add(idx)
                 .write_unaligned(dict.add(k as usize).read_unaligned());
@@ -213,6 +301,7 @@ unsafe fn gather_scalar_unaligned<U: Copy>(dict: *const U, indices: &[u32], dst:
 }
 
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn gather_scalar_unit<U: Copy>(
     dict: *const U,
     dict_len: usize,
@@ -222,7 +311,7 @@ unsafe fn gather_scalar_unit<U: Copy>(
 ) {
     if align_of::<U>() == 1 || aligned {
         debug_assert!(dict.is_aligned() && dst.is_aligned());
-        // SAFETY: caller guarantees `dict` and `dst` are non-null, aligned to `U`
+        // SAFETY: [caller] caller guarantees `dict` and `dst` are non-null, aligned to `U`
         // (or `align_of::<U>() == 1`), disjoint, initialized for `dict_len` /
         // writable for `indices.len()` elements, and all indices are `< dict_len`.
         unsafe {
@@ -234,11 +323,12 @@ unsafe fn gather_scalar_unit<U: Copy>(
         }
         return;
     }
-    // SAFETY: forwarded from caller.
+    // SAFETY: [caller] forwarded from caller.
     unsafe { gather_scalar_unaligned(dict, indices, dst) };
 }
 
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn prepare_lut_unit<U: Copy>(
     dict: *const U,
     dict_len: usize,
@@ -247,7 +337,7 @@ unsafe fn prepare_lut_unit<U: Copy>(
     if !matches!(size_of::<U>(), 1 | 2 | 4 | 8) || !allow_lut || dict_len == 0 {
         return lut::PreparedLut::none();
     }
-    // SAFETY: `allow_lut` is only set for padding-free initialized elements.
+    // SAFETY: [local] `allow_lut` is only set for padding-free initialized elements.
     let bytes = unsafe { std::slice::from_raw_parts(dict.cast::<u8>(), dict_len * size_of::<U>()) };
     lut::PreparedLut::prepare_bytes(bytes, size_of::<U>(), dict_len)
 }
@@ -255,13 +345,14 @@ unsafe fn prepare_lut_unit<U: Copy>(
 /// Block gather strategy parameterized for [`decode_to_with`]: [`ScalarGather`]
 /// (ZST, zero LUT code) or [`LutGather`] (`W = 1..=6` in-register SIMD LUT).
 trait BlockGather<U: Copy> {
-    /// Writes `dict[i]` for each index `i` of `indices` to `dst`.
+    /// Writes `dict[i]` for each index `i` of `keys` to `dst`.
     ///
     /// # Safety
     ///
-    /// Every index in `indices` is strictly below `dict_len`, and `dst` is
-    /// writable for `indices.len()` unaligned `U` elements.
-    unsafe fn gather(&self, dict: *const U, dict_len: usize, indices: &[u32], dst: *mut U);
+    /// `dict` is readable for `keys.dict_len()` initialized unaligned `U`
+    /// elements, and `dst` is writable for `keys.len()` unaligned `U` elements.
+    #[expect(unsafe_code)]
+    unsafe fn gather(&self, dict: *const U, keys: CheckedKeys<'_>, dst: *mut U);
 }
 
 struct ScalarGather {
@@ -270,9 +361,10 @@ struct ScalarGather {
 
 impl<U: Copy> BlockGather<U> for ScalarGather {
     #[inline(always)]
-    unsafe fn gather(&self, dict: *const U, dict_len: usize, indices: &[u32], dst: *mut U) {
-        // SAFETY: forwarded from caller.
-        unsafe { gather_scalar_unit(dict, dict_len, indices, dst, self.aligned) };
+    #[expect(unsafe_code)]
+    unsafe fn gather(&self, dict: *const U, keys: CheckedKeys<'_>, dst: *mut U) {
+        // SAFETY: [caller] `CheckedKeys` guarantees every index is `< keys.dict_len()`.
+        unsafe { gather_scalar_unit(dict, keys.dict_len(), keys.as_slice(), dst, self.aligned) };
     }
 }
 
@@ -283,14 +375,29 @@ struct LutGather<'a> {
 
 impl<U: Copy> BlockGather<U> for LutGather<'_> {
     #[inline(always)]
-    unsafe fn gather(&self, dict: *const U, dict_len: usize, indices: &[u32], dst: *mut U) {
-        // SAFETY: `self.lut` was prepared from `dict`, every index is `< dict_len`,
-        // and `dst` is writable for `indices.len()` values.
-        if unsafe { lut::try_gather_small_lut_unit(dict, self.lut, indices, dst) } {
-            return;
+    #[expect(unsafe_code)]
+    unsafe fn gather(&self, dict: *const U, keys: CheckedKeys<'_>, dst: *mut U) {
+        // SAFETY: [caller] `dst` is writable for `keys.len() * size_of::<U>()` bytes.
+        let dst_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst.cast::<MaybeUninit<u8>>(),
+                keys.len() * size_of::<U>(),
+            )
+        };
+        let done = lut::gather_prepared_bytes(self.lut, size_of::<U>(), keys.as_slice(), dst_bytes);
+        if done < keys.len() {
+            let tail = keys.slice_from(done);
+            // SAFETY: [caller] `CheckedKeys` guarantees every index is `< dict_len` and `dst` holds `keys.len()` values.
+            unsafe {
+                gather_scalar_unit(
+                    dict,
+                    tail.dict_len(),
+                    tail.as_slice(),
+                    dst.add(done),
+                    self.aligned,
+                )
+            };
         }
-        // SAFETY: as above.
-        unsafe { gather_scalar_unit(dict, dict_len, indices, dst, self.aligned) };
     }
 }
 
@@ -303,9 +410,10 @@ impl<U: Copy> BlockGather<U> for LutGather<'_> {
 /// For `W` in `{1, 2, 4, 8}`, `ptr.add(byte)` must be readable for `W` bytes.
 /// For `W` in `{3, 5, 6, 7}`, `ptr.add(byte)` must be readable for 8 bytes.
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn load_group8_u64_unchecked<const W: usize>(ptr: *const u8, byte: usize) -> u64 {
     debug_assert!((1..=8).contains(&W));
-    // SAFETY: caller bounds `byte` against the backing stream length for `W`.
+    // SAFETY: [caller] caller bounds `byte` against the backing stream length for `W`.
     unsafe {
         let p = ptr.add(byte);
         match W {
@@ -322,6 +430,7 @@ unsafe fn load_group8_u64_unchecked<const W: usize>(ptr: *const u8, byte: usize)
     clippy::too_many_arguments,
     reason = "internal specialized narrow tail loop taking raw dictionary pointers"
 )]
+#[expect(unsafe_code)]
 unsafe fn gather_packed_narrow_tail_loop<U: Copy, const CHECKED: bool, const FAST_LOAD: bool>(
     w: usize,
     data: &[u8],
@@ -336,7 +445,7 @@ unsafe fn gather_packed_narrow_tail_loop<U: Copy, const CHECKED: bool, const FAS
     let mut bit = pos * w;
     for i in 0..len {
         let word = if FAST_LOAD {
-            // SAFETY: caller proved `(bit >> 3) + 8 <= stream.len()` and
+            // SAFETY: [caller] caller proved `(bit >> 3) + 8 <= stream.len()` and
             // `bit + w <= data.len() * 8` for every `i in 0..len`.
             u64::from_le(unsafe { stream_ptr.add(bit >> 3).cast::<u64>().read_unaligned() })
         } else {
@@ -344,11 +453,12 @@ unsafe fn gather_packed_narrow_tail_loop<U: Copy, const CHECKED: bool, const FAS
         };
         let k = ((word >> (bit & 7)) & mask) as u32;
         if CHECKED {
-            // SAFETY: `dict` is readable for `dict_len` and `i < len`.
+            // SAFETY: [local] `dict` is readable for `dict_len` entries.
             let v = unsafe { get_unit(dict, dict_len, k)? };
+            // SAFETY: [local] `dst` is writable for `len` entries and `i < len`.
             unsafe { dst.add(i).write_unaligned(v) };
         } else {
-            // SAFETY: `!CHECKED` guarantees `(1 << w) <= dict_len` and `i < len`.
+            // SAFETY: [local] `!CHECKED` guarantees `(1 << w) <= dict_len` and `i < len`.
             unsafe {
                 dst.add(i)
                     .write_unaligned(dict.add(k as usize).read_unaligned());
@@ -371,6 +481,7 @@ unsafe fn gather_packed_narrow_tail_loop<U: Copy, const CHECKED: bool, const FAS
     clippy::too_many_arguments,
     reason = "internal type-erased gather helper taking unpacked raw slice parts"
 )]
+#[expect(unsafe_code)]
 unsafe fn gather_packed_narrow_tail<U: Copy>(
     w: usize,
     slice: BitPackedSlice<'_>,
@@ -399,7 +510,7 @@ unsafe fn gather_packed_narrow_tail<U: Copy>(
                     .checked_add(8)
                     .is_some_and(|end_byte| end_byte <= stream.len())
         });
-    // SAFETY: forwarded from caller; `fast_load` proves bounds for unchecked 8-byte reads.
+    // SAFETY: [caller] forwarded from caller; `fast_load` proves bounds for unchecked 8-byte reads.
     unsafe {
         match (checked, fast_load) {
             (false, true) => gather_packed_narrow_tail_loop::<U, false, true>(
@@ -427,6 +538,7 @@ unsafe fn gather_packed_narrow_tail<U: Copy>(
 /// initialized unaligned `U` elements, and `dst` must be writable for `len`
 /// unaligned `U` elements. When `!CHECKED`, `(1 << W) <= dict_len`.
 #[inline(always)]
+#[expect(unsafe_code)]
 unsafe fn gather_packed_narrow_groups_inline<U: Copy, const W: usize, const CHECKED: bool>(
     slice: BitPackedSlice<'_>,
     pos: usize,
@@ -454,10 +566,10 @@ unsafe fn gather_packed_narrow_groups_inline<U: Copy, const W: usize, const CHEC
 
     let ptr = stream.as_ptr();
     if W == 1 && !CHECKED {
-        // SAFETY: `!CHECKED` guarantees `(1 << 1) <= dict_len`.
+        // SAFETY: [local] `!CHECKED` guarantees `(1 << 1) <= dict_len`.
         let (v0, v1) = unsafe { (dict.read_unaligned(), dict.add(1).read_unaligned()) };
         for g in 0..groups {
-            // SAFETY: `first_byte + g < data.len() <= stream.len()` and `g * 8 + 7 < len`.
+            // SAFETY: [local] `first_byte + g < data.len() <= stream.len()` and `g * 8 + 7 < len`.
             unsafe {
                 let b = ptr.add(first_byte + g).read();
                 let d = dst.add(g * 8);
@@ -481,7 +593,7 @@ unsafe fn gather_packed_narrow_groups_inline<U: Copy, const W: usize, const CHEC
     } else {
         let mask = (1u64 << W) - 1;
         for g in 0..groups {
-            // SAFETY: `groups` bounds `first_byte + g * W` so `W` (or 8 for odd `W`)
+            // SAFETY: [local] `groups` bounds `first_byte + g * W` so `W` (or 8 for odd `W`)
             // bytes remain inside `stream`, and the low `W` bytes lie inside `data`.
             let x = unsafe { load_group8_u64_unchecked::<W>(ptr, first_byte + g * W) };
             let k0 = (x & mask) as u32;
@@ -514,7 +626,7 @@ unsafe fn gather_packed_narrow_groups_inline<U: Copy, const W: usize, const CHEC
                     check_max(m, dict_len)?;
                 }
             }
-            // SAFETY: if `CHECKED`, `max(k0..=k7) < dict_len`;
+            // SAFETY: [local] if `CHECKED`, `max(k0..=k7) < dict_len`;
             // otherwise `(1 << W) <= dict_len`.
             unsafe {
                 let d = dst.add(g * 8);
@@ -558,6 +670,7 @@ unsafe fn gather_packed_narrow_groups_inline<U: Copy, const W: usize, const CHEC
 
 #[cfg_attr(target_arch = "x86_64", inline(never))]
 #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+#[expect(unsafe_code)]
 unsafe fn gather_packed_narrow_groups<U: Copy, const W: usize, const CHECKED: bool>(
     slice: BitPackedSlice<'_>,
     pos: usize,
@@ -566,7 +679,7 @@ unsafe fn gather_packed_narrow_groups<U: Copy, const W: usize, const CHECKED: bo
     dst: *mut U,
     len: usize,
 ) -> Result<usize> {
-    // SAFETY: forwarded from caller.
+    // SAFETY: [caller] forwarded from caller.
     unsafe {
         gather_packed_narrow_groups_inline::<U, W, CHECKED>(slice, pos, dict, dict_len, dst, len)
     }
@@ -577,6 +690,7 @@ unsafe fn gather_packed_narrow_groups<U: Copy, const W: usize, const CHECKED: bo
     clippy::too_many_arguments,
     reason = "internal narrow unpack-and-gather helper taking raw slice and dictionary parts"
 )]
+#[expect(unsafe_code)]
 unsafe fn gather_packed_narrow<U: Copy>(
     bit_width: u8,
     data: BitPackedSlice<'_>,
@@ -592,7 +706,7 @@ unsafe fn gather_packed_narrow<U: Copy>(
             with_bit_width!(
                 bit_width,
                 [1 2 3 4 5 6 7 8],
-                // SAFETY: forwarded from caller.
+                // SAFETY: [caller] forwarded from caller.
                 W => unsafe {
                     gather_packed_narrow_groups::<U, W, true>(
                         data, offset, dict, dict_len, dst, k,
@@ -604,7 +718,7 @@ unsafe fn gather_packed_narrow<U: Copy>(
             with_bit_width!(
                 bit_width,
                 [1 2 3 4 5 6 7 8],
-                // SAFETY: `!checked` guarantees `(1 << W) <= dict_len`.
+                // SAFETY: [local] `!checked` guarantees `(1 << W) <= dict_len`.
                 W => unsafe {
                     gather_packed_narrow_groups::<U, W, false>(
                         data, offset, dict, dict_len, dst, k,
@@ -617,7 +731,7 @@ unsafe fn gather_packed_narrow<U: Copy>(
         0
     };
     if done < k {
-        // SAFETY: `done <= k` and `dst.add(done)` has `k - done` writable slots.
+        // SAFETY: [local] `done <= k` and `dst.add(done)` has `k - done` writable slots.
         unsafe {
             gather_packed_narrow_tail(
                 usize::from(bit_width),
@@ -635,6 +749,7 @@ unsafe fn gather_packed_narrow<U: Copy>(
 }
 
 #[inline(never)]
+#[expect(unsafe_code)]
 unsafe fn decode_to_narrow_width<U: Copy, const W: usize, const CHECKED: bool>(
     indices: &mut HybridDecoder<'_>,
     dict: *const U,
@@ -645,21 +760,21 @@ unsafe fn decode_to_narrow_width<U: Copy, const W: usize, const CHECKED: bool>(
     let complete = indices.for_each_narrow_run::<W>(n, |run| {
         let k = match run {
             NarrowRun::Rle { value, len } => {
-                // SAFETY: `dict` holds `dict_len` entries; when `!CHECKED`,
-                // `for_each_narrow_run::<W>` enforces `value < (1 << W) <= dict_len`.
                 let v = if CHECKED {
+                    // SAFETY: [local] `dict` holds `dict_len` readable entries.
                     unsafe { get_unit(dict, dict_len, value)? }
                 } else {
                     debug_assert!((value as usize) < dict_len);
+                    // SAFETY: [local] `for_each_narrow_run::<W>` enforces `value < (1 << W) <= dict_len`.
                     unsafe { dict.add(value as usize).read_unaligned() }
                 };
-                // SAFETY: total emitted `len` across callbacks is at most `n`.
+                // SAFETY: [local] total emitted `len` across callbacks is at most `n`.
                 unsafe { fill_unit(dst, len, v) };
                 len
             }
             NarrowRun::PackedAligned { data, len } => {
                 let done = if len >= 8 {
-                    // SAFETY: `offset == 0` is a multiple of 8; forwarded from caller.
+                    // SAFETY: [caller] `offset == 0` is a multiple of 8; forwarded from caller.
                     unsafe {
                         gather_packed_narrow_groups_inline::<U, W, CHECKED>(
                             data, 0, dict, dict_len, dst, len,
@@ -669,7 +784,7 @@ unsafe fn decode_to_narrow_width<U: Copy, const W: usize, const CHECKED: bool>(
                     0
                 };
                 if done < len {
-                    // SAFETY: `done <= len` and `dst.add(done)` has `len - done` writable slots.
+                    // SAFETY: [local] `done <= len` and `dst.add(done)` has `len - done` writable slots.
                     unsafe {
                         gather_packed_narrow_tail(
                             W,
@@ -687,7 +802,7 @@ unsafe fn decode_to_narrow_width<U: Copy, const W: usize, const CHECKED: bool>(
             }
             NarrowRun::Packed { data, offset, len } => {
                 let done = if offset.is_multiple_of(8) && len >= 8 {
-                    // SAFETY: forwarded from caller.
+                    // SAFETY: [caller] forwarded from caller.
                     unsafe {
                         gather_packed_narrow_groups_inline::<U, W, CHECKED>(
                             data, offset, dict, dict_len, dst, len,
@@ -697,7 +812,7 @@ unsafe fn decode_to_narrow_width<U: Copy, const W: usize, const CHECKED: bool>(
                     0
                 };
                 if done < len {
-                    // SAFETY: `done <= len` and `dst.add(done)` has `len - done` writable slots.
+                    // SAFETY: [local] `done <= len` and `dst.add(done)` has `len - done` writable slots.
                     unsafe {
                         gather_packed_narrow_tail(
                             W,
@@ -714,7 +829,7 @@ unsafe fn decode_to_narrow_width<U: Copy, const W: usize, const CHECKED: bool>(
                 len
             }
         };
-        // SAFETY: total emitted `len` across callbacks is at most `n`.
+        // SAFETY: [local] total emitted `len` across callbacks is at most `n`.
         dst = unsafe { dst.add(k) };
         Ok(())
     })?;
@@ -724,6 +839,7 @@ unsafe fn decode_to_narrow_width<U: Copy, const W: usize, const CHECKED: bool>(
     Ok(())
 }
 
+#[expect(unsafe_code)]
 unsafe fn decode_to_narrow<U: Copy>(
     indices: &mut HybridDecoder<'_>,
     bit_width: u8,
@@ -736,7 +852,7 @@ unsafe fn decode_to_narrow<U: Copy>(
         with_bit_width!(
             bit_width,
             [1 2 3 4 5 6 7 8],
-            // SAFETY: forwarded from caller.
+            // SAFETY: [caller] forwarded from caller.
             W => unsafe { decode_to_narrow_width::<U, W, true>(indices, dict, dict_len, dst, n) },
             _ => unreachable!()
         )
@@ -744,7 +860,7 @@ unsafe fn decode_to_narrow<U: Copy>(
         with_bit_width!(
             bit_width,
             [1 2 3 4 5 6 7 8],
-            // SAFETY: `(1 << W) <= dict_len`.
+            // SAFETY: [local] `(1 << W) <= dict_len`.
             W => unsafe { decode_to_narrow_width::<U, W, false>(indices, dict, dict_len, dst, n) },
             _ => unreachable!()
         )
@@ -753,6 +869,7 @@ unsafe fn decode_to_narrow<U: Copy>(
 
 /// Decodes `n` values from `indices` into `dst` using the erased scalar unit `U`.
 #[inline(never)]
+#[expect(unsafe_code)]
 unsafe fn decode_to_unit<U: Copy>(
     indices: &mut HybridDecoder<'_>,
     dict: *const U,
@@ -767,15 +884,15 @@ unsafe fn decode_to_unit<U: Copy>(
     }
     let bit_width = indices.bit_width();
     if matches!(size_of::<U>(), 4 | 8 | 16) && (1..=8).contains(&bit_width) {
-        // SAFETY: forwarded from caller.
+        // SAFETY: [caller] forwarded from caller.
         return unsafe { decode_to_narrow(indices, bit_width, dict, dict_len, dst, n) };
     }
     if matches!(size_of::<U>(), 1 | 2) {
         if allow_lut {
-            // SAFETY: `allow_lut` guarantees initialized padding-free bytes.
+            // SAFETY: [local] `allow_lut` guarantees initialized padding-free bytes.
             let prepared = unsafe { prepare_lut_unit(dict, dict_len, true) };
             if prepared.is_active() {
-                // SAFETY: forwarded from caller.
+                // SAFETY: [caller] forwarded from caller.
                 return unsafe {
                     decode_to_with(
                         indices,
@@ -792,15 +909,16 @@ unsafe fn decode_to_unit<U: Copy>(
             }
         }
         if (1..=8).contains(&bit_width) {
-            // SAFETY: forwarded from caller.
+            // SAFETY: [caller] forwarded from caller.
             return unsafe { decode_to_narrow(indices, bit_width, dict, dict_len, dst, n) };
         }
     }
-    // SAFETY: forwarded from caller.
+    // SAFETY: [caller] forwarded from caller.
     unsafe { decode_to_with(indices, dict, dict_len, ScalarGather { aligned }, dst, n) }
 }
 
 #[inline(never)]
+#[expect(unsafe_code)]
 unsafe fn decode_to_with<U: Copy, G: BlockGather<U>>(
     indices: &mut HybridDecoder<'_>,
     dict: *const U,
@@ -819,12 +937,13 @@ unsafe fn decode_to_with<U: Copy, G: BlockGather<U>>(
         let k = run.len().min(left);
         match run {
             Run::Rle { value, .. } => {
-                // SAFETY: forwarded from caller.
+                // SAFETY: [caller] `dict` is readable for `dict_len` entries.
                 let v = unsafe { get_unit(dict, dict_len, value)? };
+                // SAFETY: [caller] `dst` is writable for `left >= k` entries.
                 unsafe { fill_unit(dst, k, v) };
             }
             Run::BitPacked { data, offset, .. } => {
-                // SAFETY: forwarded from caller.
+                // SAFETY: [caller] forwarded from caller.
                 unsafe {
                     gather_packed(
                         bit_width, data, offset, dict, dict_len, &gather, &mut block, dst, k,
@@ -832,7 +951,7 @@ unsafe fn decode_to_with<U: Copy, G: BlockGather<U>>(
                 }
             }
         }
-        // SAFETY: `k <= left`.
+        // SAFETY: [local] `k <= left`.
         dst = unsafe { dst.add(k) };
         left -= k;
     }
@@ -843,6 +962,7 @@ unsafe fn decode_to_with<U: Copy, G: BlockGather<U>>(
     clippy::too_many_arguments,
     reason = "internal helper reusing caller unpacked-index block"
 )]
+#[expect(unsafe_code)]
 unsafe fn gather_packed<U: Copy, G: BlockGather<U>>(
     bit_width: u8,
     slice: BitPackedSlice<'_>,
@@ -856,7 +976,7 @@ unsafe fn gather_packed<U: Copy, G: BlockGather<U>>(
 ) -> Result<()> {
     let guaranteed_in_bounds = bit_width < 32 && (1usize << bit_width) <= dict_len;
     if size_of::<U>() < 4 && len < 32 && (1..=8).contains(&bit_width) {
-        // SAFETY: forwarded from caller.
+        // SAFETY: [caller] forwarded from caller.
         return unsafe {
             gather_packed_narrow(
                 bit_width,
@@ -875,93 +995,96 @@ unsafe fn gather_packed<U: Copy, G: BlockGather<U>>(
         while done < len {
             let chunk_len = (len - done).min(BLOCK);
             let slot = &mut block[..chunk_len];
-            u32::unpack_stream_uninit::<false>(bit_width, slice, offset + done, slot);
-            // SAFETY: `unpack_stream_uninit` initialized `slot`; every index is `< dict_len`.
-            unsafe {
-                let indices = std::slice::from_raw_parts(slot.as_ptr().cast::<u32>(), chunk_len);
-                gather.gather(dict, dict_len, indices, dst.add(done));
-            }
+            let keys = CheckedKeys::unpack_block::<false>(
+                bit_width,
+                slice,
+                offset + done,
+                dict_len,
+                slot,
+            )?;
+            // SAFETY: [local] `keys` is verified `< dict_len`, and `dst.add(done)` has `chunk_len` writable slots.
+            unsafe { gather.gather(dict, keys, dst.add(done)) };
             done += chunk_len;
         }
     } else {
         while done < len {
             let chunk_len = (len - done).min(BLOCK);
             let slot = &mut block[..chunk_len];
-            let max = u32::unpack_stream_uninit::<true>(bit_width, slice, offset + done, slot);
-            check_max(max, dict_len)?;
-            // SAFETY: `unpack_stream_uninit` initialized `slot`; every index is `<= max < dict_len`.
-            unsafe {
-                let indices = std::slice::from_raw_parts(slot.as_ptr().cast::<u32>(), chunk_len);
-                gather.gather(dict, dict_len, indices, dst.add(done));
-            }
+            let keys =
+                CheckedKeys::unpack_block::<true>(bit_width, slice, offset + done, dict_len, slot)?;
+            // SAFETY: [local] `keys` is verified `< dict_len`, and `dst.add(done)` has `chunk_len` writable slots.
+            unsafe { gather.gather(dict, keys, dst.add(done)) };
             done += chunk_len;
         }
     }
     Ok(())
 }
 
-/// Writes the next `block.len()` indices of `indices` to `block`, or returns
-/// an error unless each is below `len`.
-#[inline(never)]
-fn decode_checked_block(
-    indices: &mut HybridDecoder<'_>,
-    len: usize,
-    block: &mut [u32],
-) -> Result<()> {
-    // SAFETY: `decode_to` writes only initialized values.
-    let max = indices.decode_to::<u32, true>(unsafe { as_uninit(block) })?;
-    // The maximum of no index is 0, which an empty dictionary does not hold.
-    if !block.is_empty() {
-        check_max(max, len)?;
-    }
-    Ok(())
-}
-
+#[expect(unsafe_code)]
 unsafe fn gather_unit<U: Copy>(
     dict: *const U,
-    dict_len: usize,
     allow_lut: bool,
     aligned: bool,
-    indices: &[u32],
+    keys: CheckedKeys<'_>,
     dst: *mut U,
-) -> Result<()> {
-    check_indices(indices, dict_len)?;
-    if matches!(size_of::<U>(), 1 | 2 | 4 | 8) && allow_lut {
-        // SAFETY: `allow_lut` guarantees initialized padding-free bytes; every index `< dict_len`.
-        let prepared = unsafe { prepare_lut_unit(dict, dict_len, true) };
-        if unsafe { lut::try_gather_small_lut_unit(dict, &prepared, indices, dst) } {
-            return Ok(());
-        }
+) {
+    let done = if matches!(size_of::<U>(), 1 | 2 | 4 | 8) && allow_lut {
+        // SAFETY: [caller] `allow_lut` guarantees initialized padding-free bytes; `dst` is writable.
+        let (prepared, dst_bytes) = unsafe {
+            (
+                prepare_lut_unit(dict, keys.dict_len(), true),
+                std::slice::from_raw_parts_mut(
+                    dst.cast::<MaybeUninit<u8>>(),
+                    keys.len() * size_of::<U>(),
+                ),
+            )
+        };
+        lut::gather_prepared_bytes(&prepared, size_of::<U>(), keys.as_slice(), dst_bytes)
+    } else {
+        0
+    };
+    if done < keys.len() {
+        let tail = keys.slice_from(done);
+        // SAFETY: [caller] `CheckedKeys` guarantees every index is `< dict_len` and `dst` holds `keys.len()` values.
+        unsafe {
+            gather_scalar_unit(
+                dict,
+                tail.dict_len(),
+                tail.as_slice(),
+                dst.add(done),
+                aligned,
+            )
+        };
     }
-    // SAFETY: every index is `< dict_len`.
-    unsafe { gather_scalar_unit(dict, dict_len, indices, dst, aligned) };
-    Ok(())
 }
 
+#[expect(unsafe_code)]
 unsafe fn gather_spaced_unit<U: Copy>(
     dict: *const U,
-    dict_len: usize,
-    indices: &[u32],
+    keys: CheckedKeys<'_>,
     validity: &BitSlice<'_>,
     default: U,
     dst: *mut U,
-) -> Result<()> {
-    let validity = &checked_dense(validity, indices.len())?;
-    check_indices(indices, dict_len)?;
-    // SAFETY: caller reserved `validity.len()` slots at `dst`; every index is `< dict_len`.
-    unsafe {
-        scatter_with_default(validity, dst, default, |k| {
+) {
+    // SAFETY: [caller] `align_of::<U>() == 1` and `dst` is writable for `validity.len()` values.
+    let out =
+        unsafe { std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<U>>(), validity.len()) };
+    let indices = keys.as_slice();
+    scatter_with_default(validity, out, default, |k| {
+        // SAFETY: [caller] `CheckedKeys` guarantees every index in `indices` is `< dict_len`,
+        // and caller verified `validity.valid_count() == indices.len()`.
+        unsafe {
             dict.add(*indices.get_unchecked(k) as usize)
                 .read_unaligned()
-        });
-    }
-    Ok(())
+        }
+    });
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "internal type-erased spaced decoder taking unpacked dictionary and mask parts"
 )]
+#[expect(unsafe_code)]
 unsafe fn decode_spaced_unit<U: Copy>(
     indices: &mut HybridDecoder<'_>,
     dict: *const U,
@@ -981,19 +1104,35 @@ unsafe fn decode_spaced_unit<U: Copy>(
         while at < len {
             let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
             let part = exact_mask(&part);
+            let part_len = part.len();
             let count = part.valid_count();
             let dense = buf.as_mut_ptr().cast::<U>();
-            // SAFETY: `buf` holds `SPACED_BLOCK >= count` aligned `U` slots, and
-            // `use_vec_scatter` requires `dict` to be aligned for `U`.
-            unsafe {
+            // SAFETY: [local] `buf` holds `SPACED_BLOCK >= count` aligned `U` slots,
+            // and `use_vec_scatter` requires `dict` to be aligned for `U`.
+            let dense_bytes = unsafe {
                 decode_to_unit(indices, dict, dict_len, false, true, dense, count)?;
-                if size_of::<U>() == 4 {
-                    crate::spread::scatter_dense::<u32>(&part, dst.add(at).cast(), dense.cast());
-                } else {
-                    crate::spread::scatter_dense::<u64>(&part, dst.add(at).cast(), dense.cast());
-                }
+                std::slice::from_raw_parts(dense.cast::<u8>(), count * size_of::<U>())
+            };
+            if size_of::<U>() == 4 {
+                // SAFETY: [caller] `dst` holds `len` 4-byte values (`align_of::<[u8; 4]>() == 1`).
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        dst.add(at).cast::<MaybeUninit<[u8; 4]>>(),
+                        part_len,
+                    )
+                };
+                crate::spread::scatter_dense(&part, out, dense_bytes);
+            } else {
+                // SAFETY: [caller] `dst` holds `len` 8-byte values (`align_of::<[u8; 8]>() == 1`).
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        dst.add(at).cast::<MaybeUninit<[u8; 8]>>(),
+                        part_len,
+                    )
+                };
+                crate::spread::scatter_dense(&part, out, dense_bytes);
             }
-            at += part.len();
+            at += part_len;
         }
         return Ok(());
     }
@@ -1005,27 +1144,38 @@ unsafe fn decode_spaced_unit<U: Copy>(
     while at < len {
         let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
         let part = exact_mask(&part);
-        let block = &mut block[..part.valid_count()];
-        decode_checked_block(indices, dict_len, block)?;
-        // SAFETY: `dst` is writable for `len` slots; every index in `block` is `< dict_len`.
-        unsafe {
-            #[cfg(target_arch = "x86_64")]
-            if size_of::<U>() == 16
-                && std::ptr::from_ref(&default).cast::<u128>().read_unaligned() == 0
-            {
-                let dict16 = dict.cast::<core::arch::x86_64::__m128i>();
-                crate::spread::scatter_u128_zero(&part, dst.add(at).cast::<u128>(), |k| {
-                    core::arch::x86_64::_mm_loadu_si128(
-                        dict16.add(*block.get_unchecked(k) as usize),
-                    )
-                });
-                at += part.len();
-                continue;
-            }
-            scatter_with_default(&part, dst.add(at), default, |k| {
-                dict.add(*block.get_unchecked(k) as usize).read_unaligned()
+        let keys = CheckedKeys::decode_block(indices, dict_len, &mut block[..part.valid_count()])?;
+        let keys = keys.as_slice();
+        #[cfg(target_arch = "x86_64")]
+        if size_of::<U>() == 16
+            // SAFETY: [local] `default` is initialized and `size_of::<U>() == 16`.
+            && unsafe { std::ptr::from_ref(&default).cast::<u128>().read_unaligned() == 0 }
+        {
+            let dict16 = dict.cast::<core::arch::x86_64::__m128i>();
+            // SAFETY: [caller] `dst` is writable for `len` 16-byte values (`align_of::<[u8; 16]>() == 1`).
+            let out16 = unsafe {
+                std::slice::from_raw_parts_mut(
+                    dst.add(at).cast::<MaybeUninit<[u8; 16]>>(),
+                    part.len(),
+                )
+            };
+            crate::spread::scatter_u128_zero(&part, out16, |k| {
+                // SAFETY: [caller] `CheckedKeys` verified every index is `< dict_len`.
+                unsafe {
+                    core::arch::x86_64::_mm_loadu_si128(dict16.add(*keys.get_unchecked(k) as usize))
+                }
             });
+            at += part.len();
+            continue;
         }
+        // SAFETY: [caller] `align_of::<U>() == 1` and `dst` is writable for `len` values.
+        let out = unsafe {
+            std::slice::from_raw_parts_mut(dst.add(at).cast::<MaybeUninit<U>>(), part.len())
+        };
+        scatter_with_default(&part, out, default, |k| {
+            // SAFETY: [caller] `CheckedKeys` verified every index is `< dict_len`.
+            unsafe { dict.add(*keys.get_unchecked(k) as usize).read_unaligned() }
+        });
         at += part.len();
     }
     Ok(())
@@ -1033,49 +1183,26 @@ unsafe fn decode_spaced_unit<U: Copy>(
 
 /// Non-generic width dispatcher for [`gather`], compiled once inside `par1-kernel`.
 #[inline(never)]
+#[expect(unsafe_code)]
 unsafe fn gather_width(
     width: usize,
     dict: *const u8,
-    dict_len: usize,
     allow_lut: bool,
     aligned: bool,
-    indices: &[u32],
+    keys: CheckedKeys<'_>,
     dst: *mut u8,
-) -> Result<()> {
-    // SAFETY: caller validated `width` matches `U`, `aligned` reflects
+) {
+    // SAFETY: [caller] caller validated `width` matches `U`, `aligned` reflects
     // `align_of::<T>() >= align_of::<U>()`, and buffer byte sizes match.
     unsafe {
         match width {
-            1 => gather_unit::<u8>(dict, dict_len, allow_lut, true, indices, dst),
-            2 => gather_unit::<u16>(
-                dict.cast(),
-                dict_len,
-                allow_lut,
-                aligned,
-                indices,
-                dst.cast(),
-            ),
-            4 => gather_unit::<u32>(
-                dict.cast(),
-                dict_len,
-                allow_lut,
-                aligned,
-                indices,
-                dst.cast(),
-            ),
-            8 => gather_unit::<u64>(
-                dict.cast(),
-                dict_len,
-                allow_lut,
-                aligned,
-                indices,
-                dst.cast(),
-            ),
-            12 => gather_unit::<[u8; 12]>(dict.cast(), dict_len, false, true, indices, dst.cast()),
-            16 => gather_unit::<u128>(dict.cast(), dict_len, false, aligned, indices, dst.cast()),
-            32 => {
-                gather_unit::<[u128; 2]>(dict.cast(), dict_len, false, aligned, indices, dst.cast())
-            }
+            1 => gather_unit::<u8>(dict, allow_lut, true, keys, dst),
+            2 => gather_unit::<u16>(dict.cast(), allow_lut, aligned, keys, dst.cast()),
+            4 => gather_unit::<u32>(dict.cast(), allow_lut, aligned, keys, dst.cast()),
+            8 => gather_unit::<u64>(dict.cast(), allow_lut, aligned, keys, dst.cast()),
+            12 => gather_unit::<[u8; 12]>(dict.cast(), false, true, keys, dst.cast()),
+            16 => gather_unit::<u128>(dict.cast(), false, aligned, keys, dst.cast()),
+            32 => gather_unit::<[u128; 2]>(dict.cast(), false, aligned, keys, dst.cast()),
             _ => unreachable!("unsupported erased width {width}"),
         }
     }
@@ -1083,23 +1210,22 @@ unsafe fn gather_width(
 
 /// Non-generic width dispatcher for [`gather_spaced`], compiled once inside `par1-kernel`.
 #[inline(never)]
+#[expect(unsafe_code)]
 unsafe fn gather_spaced_width(
     width: usize,
     dict: *const u8,
-    dict_len: usize,
-    indices: &[u32],
+    keys: CheckedKeys<'_>,
     validity: &BitSlice<'_>,
     default: *const u8,
     dst: *mut u8,
-) -> Result<()> {
+) {
     macro_rules! go {
         ($u:ty) => {
-            // SAFETY: caller validated `width == size_of::<$u>()` and buffer byte sizes.
+            // SAFETY: [caller] caller validated `width == size_of::<$u>()` and buffer byte sizes.
             unsafe {
                 gather_spaced_unit::<$u>(
                     dict.cast(),
-                    dict_len,
-                    indices,
+                    keys,
                     validity,
                     default.cast::<$u>().read_unaligned(),
                     dst.cast(),
@@ -1109,12 +1235,12 @@ unsafe fn gather_spaced_width(
     }
     match width {
         1 => go!(u8),
-        2 => go!(u16),
-        4 => go!(u32),
-        8 => go!(u64),
+        2 => go!([u8; 2]),
+        4 => go!([u8; 4]),
+        8 => go!([u8; 8]),
         12 => go!([u8; 12]),
-        16 => go!(u128),
-        32 => go!([u128; 2]),
+        16 => go!([u8; 16]),
+        32 => go!([u8; 32]),
         _ => unreachable!("unsupported erased width {width}"),
     }
 }
@@ -1125,6 +1251,7 @@ unsafe fn gather_spaced_width(
     clippy::too_many_arguments,
     reason = "internal non-generic width dispatcher for dictionary decoding"
 )]
+#[expect(unsafe_code)]
 unsafe fn decode_width(
     width: usize,
     indices: &mut HybridDecoder<'_>,
@@ -1135,7 +1262,7 @@ unsafe fn decode_width(
     dst: *mut u8,
     n: usize,
 ) -> Result<()> {
-    // SAFETY: caller validated `width` matches `U`, `aligned` reflects
+    // SAFETY: [caller] caller validated `width` matches `U`, `aligned` reflects
     // `align_of::<T>() >= align_of::<U>()`, and buffer byte sizes match.
     unsafe {
         match width {
@@ -1205,6 +1332,7 @@ unsafe fn decode_width(
     clippy::too_many_arguments,
     reason = "internal non-generic width dispatcher for spaced dictionary decoding"
 )]
+#[expect(unsafe_code)]
 unsafe fn decode_spaced_width(
     width: usize,
     indices: &mut HybridDecoder<'_>,
@@ -1218,7 +1346,7 @@ unsafe fn decode_spaced_width(
 ) -> Result<()> {
     macro_rules! go {
         ($u:ty) => {
-            // SAFETY: caller validated `width == size_of::<$u>()` and buffer byte sizes.
+            // SAFETY: [caller] caller validated `width == size_of::<$u>()` and buffer byte sizes.
             unsafe {
                 decode_spaced_unit::<$u>(
                     indices,
@@ -1235,29 +1363,30 @@ unsafe fn decode_spaced_width(
     }
     match width {
         1 => go!(u8),
-        2 => go!(u16),
-        4 => go!(u32),
-        8 => go!(u64),
+        2 => go!([u8; 2]),
+        4 => go!([u8; 4]),
+        8 => go!([u8; 8]),
         12 => go!([u8; 12]),
-        16 => go!(u128),
-        32 => go!([u128; 2]),
+        16 => go!([u8; 16]),
+        32 => go!([u8; 32]),
         _ => unreachable!("unsupported erased width {width}"),
     }
 }
 
 #[cold]
 #[inline(never)]
-fn gather_fallback<T: Copy>(dict: &[T], indices: &[u32], dst: &mut [MaybeUninit<T>]) -> Result<()> {
-    check_indices(indices, dict.len())?;
-    for (d, &i) in dst.iter_mut().zip(indices) {
-        // SAFETY: `i < dict.len()`.
+#[expect(unsafe_code)]
+fn gather_fallback<T: Copy>(dict: &[T], keys: CheckedKeys<'_>, dst: &mut [MaybeUninit<T>]) {
+    debug_assert_eq!(dict.len(), keys.dict_len());
+    for (d, &i) in dst.iter_mut().zip(keys.as_slice()) {
+        // SAFETY: [local] `CheckedKeys` verified `i < dict.len()`.
         d.write(unsafe { *dict.get_unchecked(i as usize) });
     }
-    Ok(())
 }
 
 #[cold]
 #[inline(never)]
+#[expect(unsafe_code)]
 fn decode_fallback<T: Copy>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
@@ -1265,10 +1394,9 @@ fn decode_fallback<T: Copy>(
 ) -> Result<()> {
     let mut block = [0u32; BLOCK];
     for chunk in dst.chunks_mut(BLOCK) {
-        let slot = &mut block[..chunk.len()];
-        decode_checked_block(indices, dict.len(), slot)?;
-        for (d, &k) in chunk.iter_mut().zip(&*slot) {
-            // SAFETY: `k < dict.len()`.
+        let keys = CheckedKeys::decode_block(indices, dict.len(), &mut block[..chunk.len()])?;
+        for (d, &k) in chunk.iter_mut().zip(keys.as_slice()) {
+            // SAFETY: [local] `CheckedKeys` verified `k < dict.len()`.
             d.write(unsafe { *dict.get_unchecked(k as usize) });
         }
     }
@@ -1281,7 +1409,7 @@ fn decode_spaced_fallback<T: Copy + Default>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
     validity: &BitSlice<'_>,
-    dst: *mut T,
+    dst: &mut [MaybeUninit<T>],
 ) -> Result<()> {
     let len = validity.len();
     let mut block = [0u32; SPACED_BLOCK];
@@ -1289,42 +1417,41 @@ fn decode_spaced_fallback<T: Copy + Default>(
     while at < len {
         let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
         let part = exact_mask(&part);
-        let slot = &mut block[..part.valid_count()];
-        decode_checked_block(indices, dict.len(), slot)?;
-        // SAFETY: caller reserved `len` slots at `dst`; every key is `< dict.len()`.
-        unsafe {
-            scatter(&part, dst.add(at), |k| {
-                *dict.get_unchecked(*slot.get_unchecked(k) as usize)
-            });
-        }
+        let keys =
+            CheckedKeys::decode_block(indices, dict.len(), &mut block[..part.valid_count()])?;
+        let slot = keys.as_slice();
+        scatter(&part, &mut dst[at..at + part.len()], |k| {
+            dict[slot[k] as usize]
+        });
         at += part.len();
     }
     Ok(())
 }
 
 /// Appends `dict[i]` for each index `i` of `indices` to `out`.
+#[expect(unsafe_code)]
 pub fn gather<T: Pod>(dict: &[T], indices: &[u32], out: &mut Vec<T>) -> Result<()> {
     let n = indices.len();
     reserve(out, n)?;
+    let keys = CheckedKeys::try_new(indices, dict.len())?;
     let len = out.len();
     if is_erased_width::<T>() {
-        // SAFETY: `T: Pod` guarantees padding-free layout matching `size_of::<T>()`,
-        // and `out` has `n` spare slots.
+        // SAFETY: [local] `T: Pod` guarantees padding-free layout matching `size_of::<T>()`,
+        // `CheckedKeys` verified every index is `< dict.len()`, and `out` has `n` spare slots.
         unsafe {
             gather_width(
                 size_of::<T>(),
                 dict.as_ptr().cast::<u8>(),
-                dict.len(),
                 is_lut_width::<T>(),
                 is_erased_aligned::<T>(),
-                indices,
+                keys,
                 out.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
-            )?;
+            );
         }
     } else {
-        gather_fallback(dict, indices, &mut out.spare_capacity_mut()[..n])?;
+        gather_fallback(dict, keys, &mut out.spare_capacity_mut()[..n]);
     }
-    // SAFETY: gather initialized the `n` values after `len`.
+    // SAFETY: [local] gather initialized the `n` values after `len`.
     unsafe { out.set_len(len + n) };
     Ok(())
 }
@@ -1334,6 +1461,7 @@ pub fn gather<T: Pod>(dict: &[T], indices: &[u32], out: &mut Vec<T>) -> Result<(
 ///
 /// Returns an error unless `indices` has one index per valid slot, each
 /// below `dict.len()`.
+#[expect(unsafe_code)]
 pub fn gather_spaced<T: Pod + Default>(
     dict: &[T],
     indices: &[u32],
@@ -1342,40 +1470,37 @@ pub fn gather_spaced<T: Pod + Default>(
 ) -> Result<()> {
     let len = validity.len();
     reserve(out, len)?;
+    let validity = &checked_dense(validity, indices.len())?;
+    let keys = CheckedKeys::try_new(indices, dict.len())?;
     let start = out.len();
     if is_erased_width::<T>() {
         let default = T::default();
-        // SAFETY: `T: Pod` guarantees padding-free initialized bytes,
-        // and `out` has `len` spare slots.
+        // SAFETY: [local] `T: Pod` guarantees padding-free initialized bytes,
+        // `CheckedKeys` verified every index is `< dict.len()`, and `out` has `len` spare slots.
         unsafe {
             gather_spaced_width(
                 size_of::<T>(),
                 dict.as_ptr().cast::<u8>(),
-                dict.len(),
-                indices,
+                keys,
                 validity,
                 (&raw const default).cast::<u8>(),
                 out.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
-            )?;
+            );
         }
     } else {
-        let validity = &checked_dense(validity, indices.len())?;
-        check_indices(indices, dict.len())?;
-        let dst = out.spare_capacity_mut().as_mut_ptr().cast::<T>();
-        // SAFETY: `dst` is writable for `len` values and every index is `< dict.len()`.
-        unsafe {
-            scatter(validity, dst, |k| {
-                *dict.get_unchecked(*indices.get_unchecked(k) as usize)
-            });
-        }
+        let slice = keys.as_slice();
+        scatter(validity, &mut out.spare_capacity_mut()[..len], |k| {
+            dict[slice[k] as usize]
+        });
     }
-    // SAFETY: scatter initialized the `len` slots after `start`.
+    // SAFETY: [local] scatter initialized the `len` slots after `start`.
     unsafe { out.set_len(start + len) };
     Ok(())
 }
 
 /// Appends the values that the next `n` indices of `indices` select from
 /// `dict` to `out`.
+#[expect(unsafe_code)]
 pub fn decode_dict<T: Pod>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
@@ -1385,7 +1510,7 @@ pub fn decode_dict<T: Pod>(
     reserve(out, n)?;
     let len = out.len();
     if is_erased_width::<T>() {
-        // SAFETY: `T: Pod` guarantees padding-free layout matching `size_of::<T>()`,
+        // SAFETY: [local] `T: Pod` guarantees padding-free layout matching `size_of::<T>()`,
         // and `out` has `n` spare slots.
         unsafe {
             decode_width(
@@ -1402,7 +1527,7 @@ pub fn decode_dict<T: Pod>(
     } else {
         decode_fallback(indices, dict, &mut out.spare_capacity_mut()[..n])?;
     }
-    // SAFETY: decode initialized the `n` values after `len`.
+    // SAFETY: [local] decode initialized the `n` values after `len`.
     unsafe { out.set_len(len + n) };
     Ok(())
 }
@@ -1410,6 +1535,7 @@ pub fn decode_dict<T: Pod>(
 /// Appends one value per slot of `validity` to `out`: the value of `dict` that
 /// the next index of `indices` selects at a valid slot, and `T::default()` at
 /// a null slot.
+#[expect(unsafe_code)]
 pub fn decode_dict_spaced<T: Pod + Default>(
     indices: &mut HybridDecoder<'_>,
     dict: &[T],
@@ -1425,7 +1551,7 @@ pub fn decode_dict_spaced<T: Pod + Default>(
         let use_vec_scatter = is_erased_aligned::<T>() && crate::spread::spreads_vectors::<T>();
         #[cfg(not(target_arch = "x86_64"))]
         let use_vec_scatter = false;
-        // SAFETY: `T: Pod` guarantees padding-free initialized bytes,
+        // SAFETY: [local] `T: Pod` guarantees padding-free initialized bytes,
         // `out` has `len` spare slots, and `use_vec_scatter` requires `is_erased_aligned::<T>()`.
         unsafe {
             decode_spaced_width(
@@ -1445,10 +1571,10 @@ pub fn decode_dict_spaced<T: Pod + Default>(
             indices,
             dict,
             validity,
-            out.spare_capacity_mut().as_mut_ptr().cast::<T>(),
+            &mut out.spare_capacity_mut()[..len],
         )?;
     }
-    // SAFETY: spaced decode initialized the `len` slots after `start`.
+    // SAFETY: [local] spaced decode initialized the `len` slots after `start`.
     unsafe { out.set_len(start + len) };
     Ok(())
 }
@@ -1460,6 +1586,7 @@ pub fn decode_dict_spaced<T: Pod + Default>(
 /// The usual widths (1, 2, 4, 8, 12, 16 and 32 bytes) share the fixed-width
 /// kernels, the others decode a block of indices at a time. Returns an error
 /// if `width` is 0.
+#[expect(unsafe_code)]
 pub fn decode_dict_fixed(
     indices: &mut HybridDecoder<'_>,
     dict: &[u8],
@@ -1476,7 +1603,7 @@ pub fn decode_dict_fixed(
             reserve(out, bytes)?;
             let len = out.len();
             let entries = dict.len() / width;
-            // SAFETY: `dict` holds `entries * width` initialized bytes and `out`
+            // SAFETY: [local] `dict` holds `entries * width` initialized bytes and `out`
             // has `bytes = n * width` spare bytes.
             unsafe {
                 decode_width(
@@ -1501,17 +1628,20 @@ pub fn decode_dict_fixed(
             let mut block = [0u32; BLOCK];
             let mut left = n;
             while left > 0 {
-                let block = &mut block[..left.min(BLOCK)];
-                if let Err(e) = decode_checked_block(indices, entries, block) {
-                    out.truncate(len);
-                    return Err(e);
-                }
-                for &i in &*block {
+                let step = left.min(BLOCK);
+                let keys = match CheckedKeys::decode_block(indices, entries, &mut block[..step]) {
+                    Ok(keys) => keys,
+                    Err(e) => {
+                        out.truncate(len);
+                        return Err(e);
+                    }
+                };
+                for &i in keys.as_slice() {
                     // Below `entries`, so `(i + 1) * w <= dict.len()`
                     let at = i as usize * w;
                     out.extend_from_slice(&dict[at..at + w]);
                 }
-                left -= block.len();
+                left -= step;
             }
             Ok(())
         }
@@ -1523,6 +1653,7 @@ pub fn decode_dict_fixed(
 pub struct ViewDictionary {
     views: Vec<u128>,
     buffers: Vec<IrBuf<u8>>,
+    utf8: bool,
 }
 
 impl ViewDictionary {
@@ -1536,24 +1667,33 @@ impl ViewDictionary {
         let (_, long) =
             crate::plain::decode_bytes::decode_views_long(page.bytes(), n, utf8, 0, 0, &mut views)?;
         let buffers = if long { vec![page] } else { Vec::new() };
-        Ok(Self { views, buffers })
+        Ok(Self {
+            views,
+            buffers,
+            utf8,
+        })
     }
 
-    /// Builds a dictionary of `views` into `buffers`. Inline views must
-    /// have zeros past the value. Long views must fit in their buffer
-    /// and start with the stored prefix.
-    pub fn try_new(views: Vec<u128>, buffers: Vec<IrBuf<u8>>) -> Result<Self> {
+    fn validate_views(views: &[u128], buffers: &[IrBuf<u8>], utf8: bool) -> Result<()> {
         let slices: Vec<&[u8]> = buffers.iter().map(IrBuf::bytes).collect();
         for (i, &v) in views.iter().enumerate() {
-            let len = v as u32;
+            let len = v as u32 as usize;
             let ok = if len <= 12 {
-                len == 12 || v >> (32 + 8 * len) == 0
+                let pad_ok = len == 12 || v >> (32 + 8 * len) == 0;
+                pad_ok
+                    && (!utf8 || {
+                        let inline = (v >> 32).to_le_bytes();
+                        std::str::from_utf8(&inline[..len]).is_ok()
+                    })
             } else {
                 let (b, at) = ((v >> 64) as u32 as usize, (v >> 96) as u32 as usize);
                 slices
                     .get(b)
-                    .and_then(|buf| buf.get(at..at.checked_add(len as usize)?))
-                    .is_some_and(|value| value[..4] == ((v >> 32) as u32).to_le_bytes())
+                    .and_then(|buf| buf.get(at..at.checked_add(len)?))
+                    .is_some_and(|value| {
+                        value[..4] == ((v >> 32) as u32).to_le_bytes()
+                            && (!utf8 || std::str::from_utf8(value).is_ok())
+                    })
             };
             if !ok {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
@@ -1562,7 +1702,36 @@ impl ViewDictionary {
                 )));
             }
         }
-        Ok(Self { views, buffers })
+        Ok(())
+    }
+
+    /// Builds a dictionary of `views` into `buffers`. Inline views must
+    /// have zeros past the value. Long views must fit in their buffer
+    /// and start with the stored prefix.
+    pub fn try_new(views: Vec<u128>, buffers: Vec<IrBuf<u8>>) -> Result<Self> {
+        Self::validate_views(&views, &buffers, false)?;
+        Ok(Self {
+            views,
+            buffers,
+            utf8: false,
+        })
+    }
+
+    /// Builds a UTF-8-validated dictionary of `views` into `buffers`, checking
+    /// every view layout and UTF-8 byte sequence.
+    pub fn try_new_utf8(views: Vec<u128>, buffers: Vec<IrBuf<u8>>) -> Result<Self> {
+        Self::validate_views(&views, &buffers, true)?;
+        Ok(Self {
+            views,
+            buffers,
+            utf8: true,
+        })
+    }
+
+    /// Whether every entry in this dictionary has been validated as UTF-8.
+    #[inline]
+    pub fn is_utf8(&self) -> bool {
+        self.utf8
     }
 
     /// Number of entries in the dictionary.
@@ -1640,6 +1809,7 @@ pub fn gather_views(
 
 /// Appends the views of `dict` that the next `n` indices of `indices` select
 /// to `out`, their buffer indices shifted as in [`gather_views`].
+#[expect(unsafe_code)]
 pub fn decode_dict_views(
     indices: &mut HybridDecoder<'_>,
     dict: &ViewDictionary,
@@ -1658,7 +1828,7 @@ pub fn decode_dict_views(
         let step = left.min(SHIFT_CHUNK);
         let cur = out.len();
         let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u128>();
-        // SAFETY: `reserve(out, n)` guarantees `step <= left` spare `u128` slots.
+        // SAFETY: [local] `reserve(out, n)` guarantees `step <= left` spare `u128` slots.
         if let Err(e) = unsafe {
             decode_to_unit::<u128>(
                 indices,
@@ -1673,7 +1843,7 @@ pub fn decode_dict_views(
             out.truncate(orig);
             return Err(e);
         }
-        // SAFETY: `decode_to_unit` initialized all `step` views.
+        // SAFETY: [local] `decode_to_unit` initialized all `step` views.
         unsafe { out.set_len(cur + step) };
         shift_views(&mut out[cur..cur + step], shift);
         left -= step;
@@ -1684,6 +1854,7 @@ pub fn decode_dict_views(
 /// Appends one view per slot of `validity` to `out`: the view of `dict` that
 /// the next index of `indices` selects, shifted as in [`gather_views`], at a
 /// valid slot, and the empty view at a null slot.
+#[expect(unsafe_code)]
 pub fn decode_dict_views_spaced(
     indices: &mut HybridDecoder<'_>,
     dict: &ViewDictionary,
@@ -1695,7 +1866,7 @@ pub fn decode_dict_views_spaced(
     let len = validity.len();
     reserve(out, len)?;
     let start = out.len();
-    // SAFETY: `reserve(out, len)` guarantees `len` spare `u128` slots.
+    // SAFETY: [local] `reserve(out, len)` guarantees `len` spare `u128` slots.
     unsafe {
         decode_spaced_unit::<u128>(
             indices,

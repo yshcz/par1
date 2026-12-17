@@ -978,7 +978,7 @@ mod tests {
                 }
 
                 assert_eq!(out, plain);
-                let min_max = acc.map(|e| (e.min, e.max));
+                let min_max = acc.map(|e| (e.min(), e.max()));
                 let want = expected.iter().min().zip(expected.iter().max());
 
                 if stats {

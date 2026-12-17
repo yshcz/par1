@@ -12,25 +12,36 @@
 //! place; the other widths through a block of `u32` on the stack, narrowed
 //! or widened in a pass that vectorizes.
 
-use std::mem::MaybeUninit;
-
 use par1_format::errors::{ParquetError, Result};
 
 use crate::buffers::reserve;
 use crate::rle::HybridDecoder;
 
-/// Indices unpacked at a time for the keys that go through `u32`.
+/// Indices unpacked at a time for keys converted from `u32`.
 const BLOCK: usize = 256;
 
-mod sealed {
-    use std::mem::MaybeUninit;
+fn check_max(n: usize, len: usize, max: u32) -> Result<()> {
+    // The maximum of no index is 0, which an empty dictionary does not hold.
+    if n > 0 && max as usize >= len {
+        return Err(ParquetError::general_fmt(format_args!(
+            "dictionary index {max} out of a dictionary of {len} values"
+        )));
+    }
+    Ok(())
+}
 
+mod sealed {
     use par1_format::errors::Result;
 
     use crate::rle::HybridDecoder;
 
     pub trait Sealed: Sized {
-        fn unpack(indices: &mut HybridDecoder<'_>, dst: &mut [MaybeUninit<Self>]) -> Result<u32>;
+        fn decode_into(
+            indices: &mut HybridDecoder<'_>,
+            len: usize,
+            n: usize,
+            out: &mut Vec<Self>,
+        ) -> Result<()>;
     }
 }
 
@@ -45,46 +56,51 @@ pub trait Key: Copy + Default + Send + Sync + 'static + sealed::Sealed {
     fn from_index(i: u32) -> Self;
 }
 
-/// Unpacks dictionary indices through a block of `u32`.
+/// Unpacks dictionary indices through a stack block of `u32`.
 #[inline]
-fn unpack_wide<K: Key>(indices: &mut HybridDecoder<'_>, dst: &mut [MaybeUninit<K>]) -> Result<u32> {
-    let mut block = [MaybeUninit::<u32>::uninit(); BLOCK];
+fn decode_via_u32<K: Key>(
+    indices: &mut HybridDecoder<'_>,
+    len: usize,
+    n: usize,
+    out: &mut Vec<K>,
+) -> Result<()> {
+    reserve(out, n)?;
+    let start = out.len();
+    let mut block = [0u32; BLOCK];
     let mut max = 0;
-    for d in dst.chunks_mut(BLOCK) {
-        let b = &mut block[..d.len()];
-        max = max.max(indices.decode_to::<u32, true>(b)?);
-        // SAFETY: `decode_to` succeeded, so it wrote every element of `b`,
-        // and `MaybeUninit<u32>` has the layout of `u32`
-        let b = unsafe { &*(std::ptr::from_ref::<[MaybeUninit<u32>]>(b) as *const [u32]) };
-        for (d, &i) in d.iter_mut().zip(b) {
-            d.write(K::from_index(i));
-        }
+    let mut left = n;
+    while left > 0 {
+        let k = left.min(BLOCK);
+        let b = &mut block[..k];
+        let m = match indices.decode_u32_slice_max(b) {
+            Ok(m) => m,
+            Err(err) => {
+                out.truncate(start);
+                return Err(err);
+            }
+        };
+        max = max.max(m);
+        out.extend(b.iter().map(|&i| K::from_index(i)));
+        left -= k;
     }
-    Ok(max)
-}
-
-/// `dst`, of a type of the layout of `T`, as a slice of `T`.
-///
-/// # Safety
-///
-/// `S` and `T` have the same size and alignment, and every bit pattern of
-/// either is a value of the other.
-#[inline(always)]
-unsafe fn cast_uninit<S, T>(dst: &mut [MaybeUninit<S>]) -> &mut [MaybeUninit<T>] {
-    // SAFETY: as the caller guarantees; the length is in elements of the
-    // same size
-    unsafe { &mut *(std::ptr::from_mut::<[MaybeUninit<S>]>(dst) as *mut [MaybeUninit<T>]) }
+    if let Err(err) = check_max(n, len, max) {
+        out.truncate(start);
+        return Err(err);
+    }
+    Ok(())
 }
 
 macro_rules! key {
-    ($($t:ty => $entries:expr, $from:expr, $unpack:expr;)*) => {$(
+    ($($t:ty => $entries:expr, $from:expr, $decode:expr;)*) => {$(
         impl sealed::Sealed for $t {
             #[inline]
-            fn unpack(
+            fn decode_into(
                 indices: &mut HybridDecoder<'_>,
-                dst: &mut [MaybeUninit<Self>],
-            ) -> Result<u32> {
-                $unpack(indices, dst)
+                len: usize,
+                n: usize,
+                out: &mut Vec<Self>,
+            ) -> Result<()> {
+                $decode(indices, len, n, out)
             }
         }
 
@@ -99,34 +115,44 @@ macro_rules! key {
     )*};
 }
 
-/// Unpacks 8-bit keys in place when the indices have at most 8 bits.
+/// Unpacks `u8` keys in place when the indices have at most 8 bits.
 #[inline]
-fn unpack_8<K: Key>(indices: &mut HybridDecoder<'_>, dst: &mut [MaybeUninit<K>]) -> Result<u32> {
-    const { assert!(size_of::<K>() == 1) };
+fn decode_u8(
+    indices: &mut HybridDecoder<'_>,
+    len: usize,
+    n: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     if indices.bit_width() > 8 {
-        return unpack_wide(indices, dst);
+        return decode_via_u32(indices, len, n, out);
     }
-    // SAFETY: `K` is `u8` or `i8`, of the layout of `u8`
-    indices.decode_to::<u8, true>(unsafe { cast_uninit(dst) })
+    indices
+        .decode_vec::<u8, true>(n, out, |max| check_max(n, len, max))
+        .map(|_| ())
 }
 
-/// Unpacks 32-bit keys in place.
+/// Unpacks `u32` keys in place.
 #[inline]
-fn unpack_32<K: Key>(indices: &mut HybridDecoder<'_>, dst: &mut [MaybeUninit<K>]) -> Result<u32> {
-    const { assert!(size_of::<K>() == 4 && align_of::<K>() == 4) };
-    // SAFETY: `K` is `u32` or `i32`, of the layout of `u32`
-    indices.decode_to::<u32, true>(unsafe { cast_uninit(dst) })
+fn decode_u32(
+    indices: &mut HybridDecoder<'_>,
+    len: usize,
+    n: usize,
+    out: &mut Vec<u32>,
+) -> Result<()> {
+    indices
+        .decode_vec::<u32, true>(n, out, |max| check_max(n, len, max))
+        .map(|_| ())
 }
 
 key! {
-    u8 => 1 << 8, |i: u32| i as u8, unpack_8::<u8>;
-    i8 => 1 << 7, |i: u32| i as i8, unpack_8::<i8>;
-    u16 => 1 << 16, |i: u32| i as u16, unpack_wide::<u16>;
-    i16 => 1 << 15, |i: u32| i as i16, unpack_wide::<i16>;
-    u32 => 1 << 32, |i: u32| i, unpack_32::<u32>;
-    i32 => 1 << 31, |i: u32| i as i32, unpack_32::<i32>;
-    u64 => u64::MAX, u64::from, unpack_wide::<u64>;
-    i64 => i64::MAX as u64, i64::from, unpack_wide::<i64>;
+    u8 => 1 << 8, |i: u32| i as u8, decode_u8;
+    i8 => 1 << 7, |i: u32| i as i8, decode_via_u32::<i8>;
+    u16 => 1 << 16, |i: u32| i as u16, decode_via_u32::<u16>;
+    i16 => 1 << 15, |i: u32| i as i16, decode_via_u32::<i16>;
+    u32 => 1 << 32, |i: u32| i, decode_u32;
+    i32 => 1 << 31, |i: u32| i as i32, decode_via_u32::<i32>;
+    u64 => u64::MAX, u64::from, decode_via_u32::<u64>;
+    i64 => i64::MAX as u64, i64::from, decode_via_u32::<i64>;
 }
 
 /// Appends the next `n` indices of `indices` to `out` as keys of a
@@ -146,18 +172,7 @@ pub fn decode_keys<K: Key>(
             8 * size_of::<K>()
         )));
     }
-    reserve(out, n)?;
-    let at = out.len();
-    let max = K::unpack(indices, &mut out.spare_capacity_mut()[..n])?;
-    // The maximum of no index is 0, which an empty dictionary does not hold
-    if n > 0 && max as usize >= len {
-        return Err(ParquetError::general_fmt(format_args!(
-            "dictionary index {max} out of a dictionary of {len} values"
-        )));
-    }
-    // SAFETY: `unpack` succeeded, so it wrote the `n` keys after `at`
-    unsafe { out.set_len(at + n) };
-    Ok(())
+    K::decode_into(indices, len, n, out)
 }
 
 #[cfg(test)]

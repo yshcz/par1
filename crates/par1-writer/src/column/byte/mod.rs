@@ -225,7 +225,7 @@ impl ByteArrayBackend {
             let mut acc = None;
             src.extremes(nulls, offset, p.rows, &mut acc)?;
             if let Some(e) = acc {
-                page.merge(e.min, e.max, Order::Unsigned);
+                page.merge(e.min(), e.max(), Order::Unsigned);
             }
         }
 
@@ -361,7 +361,7 @@ impl ByteArrayBackend {
         Ok(page_stats(
             &mut self.chunk_min_max,
             &self.config,
-            acc.map(|e| (e.min, e.max)),
+            acc.map(|e| (e.min(), e.max())),
             null_count,
         ))
     }
@@ -543,7 +543,7 @@ impl DictFallbackBackend for ByteArrayBackend {
                 page = rest;
             }
             if let Some(e) = acc {
-                self.chunk_min_max.merge(e.min, e.max, Order::Unsigned);
+                self.chunk_min_max.merge(e.min(), e.max(), Order::Unsigned);
             }
         }
 
@@ -680,10 +680,10 @@ fn key_min_max<'d>(
             acc.push_with_head(v, p);
             (lo, hi) = acc.heads();
             // Dictionary values are distinct slices of its page
-            if std::ptr::eq(acc.min, v) {
+            if std::ptr::eq(acc.min(), v) {
                 min_id = k;
             }
-            if std::ptr::eq(acc.max, v) {
+            if std::ptr::eq(acc.max(), v) {
                 max_id = k;
             }
         }
@@ -695,12 +695,20 @@ fn key_min_max<'d>(
         None if first_page => Some((min_id, max_id)),
         None => None,
         Some((l, h)) => Some((
-            if dict.value(l) <= acc.min { l } else { min_id },
-            if dict.value(h) >= acc.max { h } else { max_id },
+            if dict.value(l) <= acc.min() {
+                l
+            } else {
+                min_id
+            },
+            if dict.value(h) >= acc.max() {
+                h
+            } else {
+                max_id
+            },
         )),
     };
 
-    Some((acc.min, acc.max))
+    Some((acc.min(), acc.max()))
 }
 
 /// Merges a page's min and max into the chunk's, and returns the page

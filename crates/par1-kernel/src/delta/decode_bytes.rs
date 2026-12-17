@@ -242,10 +242,7 @@ impl<'a> Lengths<'a> {
     fn next<'b>(&mut self, buf: &'b mut LengthBuf, want: usize) -> Result<&'b [u32]> {
         let k = want.min(LENGTHS).min(self.decoder.len());
         let dst = &mut buf[..k];
-        self.decoder.decode_uninit(dst, |v: i32| v as u32)?;
-        // SAFETY: `decode_uninit` returned `Ok`, so it initialized `dst`, and
-        // `MaybeUninit<u32>` has the layout of `u32`
-        let lens = unsafe { &*(std::ptr::from_ref::<[MaybeUninit<u32>]>(dst) as *const [u32]) };
+        let lens = self.decoder.decode_uninit(dst, |v: i32| v as u32)?;
         if lens.iter().fold(0, |m, &l| m | l) > i32::MAX as u32 {
             return Err(ParquetError::general_fmt(format_args!(
                 "negative {} length in a DELTA_BINARY_PACKED stream",
@@ -310,45 +307,7 @@ impl<'a> MaskWordCursor<'a> {
 /// bytes to avoid per-suffix library calls during delta reconstruction.
 #[inline(always)]
 fn append_bytes_inline(dst: &mut Vec<u8>, src: &[u8]) -> Result<()> {
-    let slen = src.len();
-    if slen == 0 {
-        return Ok(());
-    }
-    let dlen = dst.len();
-    if dst.capacity() - dlen < slen {
-        reserve(dst, slen)?;
-    }
-    let sp = src.as_ptr();
-    // SAFETY: capacity for at least `dlen + slen` bytes was ensured above, `src`
-    // and `dst` cannot overlap by Rust aliasing rules, and each overlapping read
-    // pair stays strictly within `0..slen`.
-    unsafe {
-        let dp = dst.as_mut_ptr().add(dlen);
-        if slen <= 3 {
-            *dp = *sp;
-            *dp.add(slen >> 1) = *sp.add(slen >> 1);
-            *dp.add(slen - 1) = *sp.add(slen - 1);
-        } else if slen <= 8 {
-            let a = sp.cast::<u32>().read_unaligned();
-            let b = sp.add(slen - 4).cast::<u32>().read_unaligned();
-            dp.cast::<u32>().write_unaligned(a);
-            dp.add(slen - 4).cast::<u32>().write_unaligned(b);
-        } else if slen <= 16 {
-            let a = sp.cast::<u64>().read_unaligned();
-            let b = sp.add(slen - 8).cast::<u64>().read_unaligned();
-            dp.cast::<u64>().write_unaligned(a);
-            dp.add(slen - 8).cast::<u64>().write_unaligned(b);
-        } else if slen <= 32 {
-            let a = sp.cast::<u128>().read_unaligned();
-            let b = sp.add(slen - 16).cast::<u128>().read_unaligned();
-            dp.cast::<u128>().write_unaligned(a);
-            dp.add(slen - 16).cast::<u128>().write_unaligned(b);
-        } else {
-            std::ptr::copy_nonoverlapping(sp, dp, slen);
-        }
-        dst.set_len(dlen + slen);
-    }
-    Ok(())
+    crate::buffers::append_inline(dst, src)
 }
 
 /// Takes the next entries of the `K` length streams `streams`, which have
@@ -385,9 +344,7 @@ fn take_lengths<const K: usize>(
 
         let mut used = 0;
         while used < k {
-            // SAFETY: every slice of `lens` has `k` lengths (checked above),
-            // and `used < k`
-            let entry = std::array::from_fn(|i| unsafe { *lens[i].get_unchecked(used) } as usize);
+            let entry = std::array::from_fn(|i| lens[i][used] as usize);
             if !f(entry)? {
                 break;
             }
@@ -523,14 +480,11 @@ impl<'a> DeltaLengthDecoder<'a> {
                 break;
             }
             let mut end = base + bytes;
-            let dst = &mut offsets.spare_capacity_mut()[..lens.len()];
-            for (d, &l) in dst.iter_mut().zip(lens) {
+            offsets.extend(lens.iter().map(|&l| {
                 end += l as usize;
                 // At most `base + room`, which fits `O`
-                d.write(O::usize_as(end));
-            }
-            // SAFETY: the loop initialized `lens.len()` offsets after the length
-            unsafe { offsets.set_len(offsets.len() + lens.len()) };
+                O::usize_as(end)
+            }));
             taken += lens.len();
             bytes += sum;
         }

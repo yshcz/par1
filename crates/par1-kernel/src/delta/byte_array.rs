@@ -95,7 +95,7 @@ impl DeltaByteArrayEncoder {
     /// Appends the values `data[offsets[i]..offsets[i + 1]]`.
     pub fn put<O: Offset>(&mut self, out: &mut Vec<u8>, offsets: &[O], data: &[u8]) -> Result<()> {
         check_offsets(offsets, data)?;
-        self.put_spans(out, Window(offsets), data)
+        self.put_spans(out, Window::new(offsets), data)
     }
 
     /// Appends the values `data[s..e]` of `pairs`.

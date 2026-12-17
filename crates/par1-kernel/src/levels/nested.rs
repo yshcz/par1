@@ -20,7 +20,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::Offset;
-use par1_ir::bitmap::BitBuilder;
+use par1_ir::bitmap::{BitBuilder, BitWriter};
 
 use crate::bitpack::{read_u64_le, unpack_into};
 use crate::buffers::reserve;
@@ -97,20 +97,18 @@ impl<'a> RepDecoder<'a> {
             RepInner::Levels(levels) => return levels.decode(n, out),
             RepInner::Hybrid(decoder) => decoder,
         };
-        reserve(out, n)?;
-        let len = out.len();
-        let dst = &mut out.spare_capacity_mut()[..n];
-        if u32::from(self.max_level) == (1u32 << decoder.bit_width()) - 1 {
-            decoder.decode_to::<u8, false>(dst)?;
+        let max_level = self.max_level;
+        if u32::from(max_level) == (1u32 << decoder.bit_width()) - 1 {
+            decoder.decode_vec::<u8, false>(n, out, |_| Ok(()))?;
         } else {
-            let top = decoder.decode_to::<u8, true>(dst)?;
-            if top > u32::from(self.max_level) {
-                return Err(level_error(top, self.max_level));
-            }
+            decoder.decode_vec::<u8, true>(n, out, |top| {
+                if top > u32::from(max_level) {
+                    Err(level_error(top, max_level))
+                } else {
+                    Ok(())
+                }
+            })?;
         }
-        // SAFETY: `decode_to` succeeded, so it wrote the `n` elements after
-        // the first `len`
-        unsafe { out.set_len(len + n) };
         Ok(())
     }
 
@@ -642,33 +640,18 @@ pub fn check_nesting_bounded(def: &[u8], rep: &[u8], list_defs: &[u8], prev_def:
 }
 
 #[inline(always)]
-fn mask_eq<C: CpuToken>(_tok: C, levels: &[u8; 64], v: u8) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    if C::HAS_AVX2 {
-        // SAFETY: `C` is a sealed witness certifying `avx2` is enabled when `HAS_AVX2` is true.
-        return unsafe { mask::avx2::eq(levels, v) };
-    }
-    mask::eq(levels, v)
+fn mask_eq<C: CpuToken>(tok: C, levels: &[u8; 64], v: u8) -> u64 {
+    mask::eq_with(tok, levels, v)
 }
 
 #[inline(always)]
-fn mask_ge<C: CpuToken>(_tok: C, levels: &[u8; 64], v: u8) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    if C::HAS_AVX2 {
-        // SAFETY: `C` is a sealed witness certifying `avx2` is enabled when `HAS_AVX2` is true.
-        return unsafe { mask::avx2::ge(levels, v) };
-    }
-    mask::ge(levels, v)
+fn mask_ge<C: CpuToken>(tok: C, levels: &[u8; 64], v: u8) -> u64 {
+    mask::ge_with(tok, levels, v)
 }
 
 #[inline(always)]
-fn mask_le<C: CpuToken>(_tok: C, levels: &[u8; 64], v: u8) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    if C::HAS_AVX2 {
-        // SAFETY: `C` is a sealed witness certifying `avx2` is enabled when `HAS_AVX2` is true.
-        return unsafe { mask::avx2::le(levels, v) };
-    }
-    mask::le(levels, v)
+fn mask_le<C: CpuToken>(tok: C, levels: &[u8; 64], v: u8) -> u64 {
+    mask::le_with(tok, levels, v)
 }
 
 #[inline(always)]
@@ -941,109 +924,6 @@ impl SlotLevels<'_> {
     }
 }
 
-/// Branchless packed-bit writer targeting a buffer with at least 8 bytes of
-/// trailing headroom past the final written bit.
-struct FastBitSink<'a> {
-    ptr: *mut u8,
-    #[cfg(debug_assertions)]
-    len: usize,
-    byte: usize,
-    acc: u64,
-    bits: usize,
-    _marker: std::marker::PhantomData<&'a mut [u8]>,
-}
-
-impl<'a> FastBitSink<'a> {
-    /// Creates a writer starting at bit `start`, preserving bits before `start`.
-    ///
-    /// # Safety
-    ///
-    /// `out` must contain at least `(start + max_bits).div_ceil(8) + 8` bytes,
-    /// where `max_bits` is the total number of bits passed to [`Self::push`].
-    #[inline(always)]
-    unsafe fn new(out: &'a mut [u8], start: usize) -> Self {
-        let (byte, bits) = (start >> 3, start & 7);
-        #[cfg(debug_assertions)]
-        let len = out.len();
-        #[cfg(debug_assertions)]
-        assert!(byte + 8 <= len);
-        let ptr = out.as_mut_ptr();
-        // SAFETY: caller guarantees `byte + 8 <= out.len()`.
-        let first = unsafe { *ptr.add(byte) };
-        Self {
-            ptr,
-            #[cfg(debug_assertions)]
-            len,
-            byte,
-            acc: u64::from(first) & low_bits(bits),
-            bits,
-            _marker: std::marker::PhantomData,
-        }
-    }
-
-    /// Appends the low `k` (`0..=64`) bits of `word`, whose bits at or above
-    /// `k` are zero, using an unconditional unaligned 64-bit store.
-    #[inline(always)]
-    fn push(&mut self, word: u64, k: usize) {
-        debug_assert!(k <= 64 && (k == 64 || word >> k == 0));
-        #[cfg(debug_assertions)]
-        assert!(self.bits < 64 && self.byte + 8 <= self.len);
-        let total = self.bits + k;
-        let lo = self.acc | (word << self.bits);
-        let hi = (word >> 1) >> (63 - self.bits);
-        // SAFETY: `self.byte <= (start + pushed) / 8 <= (start + max_bits).div_ceil(8)`,
-        // and the constructor guarantees at least 8 bytes of headroom past that byte.
-        unsafe {
-            self.ptr
-                .add(self.byte)
-                .cast::<u64>()
-                .write_unaligned(lo.to_le());
-        }
-        let wrapped = total >= 64;
-        self.byte += usize::from(wrapped) * 8;
-        self.acc = if wrapped { hi } else { lo };
-        self.bits = total & 63;
-    }
-
-    /// Flushes any remaining partial word not yet committed at `self.byte`.
-    #[inline(always)]
-    fn finish(self) {
-        let bytes = self.bits.div_ceil(8);
-        if bytes != 0 {
-            #[cfg(debug_assertions)]
-            assert!(self.byte + bytes <= self.len);
-            let src = self.acc.to_le_bytes();
-            // SAFETY: `self.byte + bytes <= (start + pushed).div_ceil(8) <= out.len()`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(self.byte), bytes);
-            }
-        }
-    }
-}
-
-/// Appends at most `n` bits to `out` through the writer `f` is given, a
-/// word at a time, and returns what `f` does with the number of bits it
-/// wrote: room for `n` bits is made first, and cut to those written after.
-#[inline(always)]
-fn append_words<R>(
-    out: &mut BitBuilder,
-    n: usize,
-    f: impl FnOnce(&mut FastBitSink<'_>) -> (R, usize),
-) -> R {
-    let start = out.len();
-    out.append_n(n, false);
-    let buf = out.as_slice_mut();
-    assert!(buf.len() >= (start + n).div_ceil(8) + 8);
-    // SAFETY: `buf` length includes 8 bytes of trailing headroom past `start + n`,
-    // verified by the assertion above, and callers push at most `n` bits.
-    let mut sink = unsafe { FastBitSink::new(buf, start) };
-    let (r, written) = f(&mut sink);
-    sink.finish();
-    debug_assert!(written <= n);
-    out.truncate(start + written);
-    r
-}
-
 /// Appends to `out` one bit per slot of `levels` (see [`SlotLevels`]), set
 /// when its definition level is at least `level`, and returns the number of
 /// slots and of bits set.
@@ -1077,9 +957,9 @@ pub fn slot_bits(
 
     if slot_def == 0 && levels.rep.is_none() {
         // Every level is a slot: whole words of comparisons
-        return Ok(append_words(out, n, |out| {
-            let r = slot_bits_all_slots(def, level, out);
-            (r, n)
+        return Ok(out.append_counted(n, |writer| {
+            slot_bits_all_slots(def, level, writer);
+            (writer.written(), writer.ones())
         }));
     }
 
@@ -1091,13 +971,13 @@ pub fn slot_bits(
         slot_def: u8,
         slot_rep: u8,
         level: u8,
-        out: &'a mut FastBitSink<'b>,
+        out: &'a mut BitWriter<'b>,
     }
     impl KernelRunner for Runner<'_, '_> {
-        type Output = (usize, usize);
+        type Output = ();
 
         #[inline(always)]
-        fn run<C: CpuToken>(self, tok: C) -> (usize, usize) {
+        fn run<C: CpuToken>(self, tok: C) {
             slot_bits_impl(
                 tok,
                 self.def,
@@ -1106,63 +986,52 @@ pub fn slot_bits(
                 self.slot_rep,
                 self.level,
                 self.out,
-            )
+            );
         }
     }
-    Ok(append_words(out, n, |out| {
-        let r = crate::dispatch_tiers!(
+    Ok(out.append_counted(n, |writer| {
+        crate::dispatch_tiers!(
             Runner {
                 def,
                 rep,
                 slot_def,
                 slot_rep,
                 level,
-                out,
+                out: writer,
             };
             Avx2FastBmi2,
             Avx2Popcnt,
             Baseline
         );
-        (r, r.0)
+        (writer.written(), writer.ones())
     }))
 }
 
 #[inline(always)]
-fn slot_bits_all_slots_impl<C: CpuToken>(
-    tok: C,
-    def: &[u8],
-    level: u8,
-    out: &mut FastBitSink<'_>,
-) -> (usize, usize) {
+fn slot_bits_all_slots_impl<C: CpuToken>(tok: C, def: &[u8], level: u8, out: &mut BitWriter<'_>) {
     let (chunks, rest) = def.as_chunks::<64>();
-    let mut set = 0;
     for c in chunks {
-        let word = mask_ge(tok, c, level);
-        set += word.count_ones() as usize;
-        out.push(word, 64);
+        out.push_word(mask_ge(tok, c, level));
     }
     if !rest.is_empty() {
         let (c, bits) = mask::pad(rest);
-        let word = mask_ge(tok, &c, level) & bits;
-        set += word.count_ones() as usize;
-        out.push(word, rest.len());
+        out.push(mask_ge(tok, &c, level) & bits, rest.len());
     }
-    (def.len(), set)
 }
 
 #[inline]
-fn slot_bits_all_slots(def: &[u8], level: u8, out: &mut FastBitSink<'_>) -> (usize, usize) {
+fn slot_bits_all_slots(def: &[u8], level: u8, out: &mut BitWriter<'_>) {
     struct Runner<'a, 'b> {
         def: &'a [u8],
         level: u8,
-        out: &'a mut FastBitSink<'b>,
+        out: &'a mut BitWriter<'b>,
     }
     impl KernelRunner for Runner<'_, '_> {
-        type Output = (usize, usize);
+        type Output = ();
 
         #[inline(always)]
-        fn run<C: CpuToken>(self, tok: C) -> (usize, usize) {
-            slot_bits_all_slots_impl(tok, self.def, self.level, self.out)
+        fn run<C: CpuToken>(self, tok: C) {
+            slot_bits_all_slots_impl(tok, self.def, self.level, self.out);
         }
     }
     crate::dispatch_tiers!(Runner { def, level, out }; Avx2Popcnt, Popcnt, Baseline)
@@ -1207,35 +1076,35 @@ fn slot_bits_impl<C: CpuToken>(
     slot_def: u8,
     slot_rep: u8,
     level: u8,
-    out: &mut FastBitSink<'_>,
-) -> (usize, usize) {
+    out: &mut BitWriter<'_>,
+) {
     match rep {
         None => {
-            let mut acc = (0, 0);
             let (chunks, rest) = def.as_chunks::<64>();
             for d in chunks {
                 let is_slot = mask_ge(tok, d, slot_def);
-                slot_bits_chunk(tok, d, is_slot, level, &mut acc, out);
+                slot_bits_chunk(tok, d, is_slot, level, out);
             }
             if !rest.is_empty() {
                 let (d, bits) = mask::pad(rest);
                 let is_slot = mask_ge(tok, &d, slot_def) & bits;
-                slot_bits_chunk(tok, &d, is_slot, level, &mut acc, out);
+                slot_bits_chunk(tok, &d, is_slot, level, out);
             }
-            acc
         }
         Some(rep) => match (slot_def == 0, slot_rep == 0) {
             (true, true) => {
-                slot_bits_with_rep::<C, true, true>(tok, def, rep, slot_def, slot_rep, level, out)
+                slot_bits_with_rep::<C, true, true>(tok, def, rep, slot_def, slot_rep, level, out);
             }
             (true, false) => {
-                slot_bits_with_rep::<C, true, false>(tok, def, rep, slot_def, slot_rep, level, out)
+                slot_bits_with_rep::<C, true, false>(tok, def, rep, slot_def, slot_rep, level, out);
             }
             (false, true) => {
-                slot_bits_with_rep::<C, false, true>(tok, def, rep, slot_def, slot_rep, level, out)
+                slot_bits_with_rep::<C, false, true>(tok, def, rep, slot_def, slot_rep, level, out);
             }
             (false, false) => {
-                slot_bits_with_rep::<C, false, false>(tok, def, rep, slot_def, slot_rep, level, out)
+                slot_bits_with_rep::<C, false, false>(
+                    tok, def, rep, slot_def, slot_rep, level, out,
+                );
             }
         },
     }
@@ -1249,9 +1118,8 @@ fn slot_bits_with_rep<C: CpuToken, const SLOT_DEF_ZERO: bool, const SLOT_REP_ZER
     slot_def: u8,
     slot_rep: u8,
     level: u8,
-    out: &mut FastBitSink<'_>,
-) -> (usize, usize) {
-    let mut acc = (0, 0);
+    out: &mut BitWriter<'_>,
+) {
     let (chunks, rest) = def.as_chunks::<64>();
     let (rep_chunks, rep_rest) = rep.as_chunks::<64>();
     for (d, r) in chunks.iter().zip(rep_chunks) {
@@ -1265,7 +1133,7 @@ fn slot_bits_with_rep<C: CpuToken, const SLOT_DEF_ZERO: bool, const SLOT_REP_ZER
         } else {
             mask_ge(tok, d, slot_def) & r_mask
         };
-        slot_bits_chunk(tok, d, is_slot, level, &mut acc, out);
+        slot_bits_chunk(tok, d, is_slot, level, out);
     }
     if !rest.is_empty() {
         let (d, bits) = mask::pad(rest);
@@ -1280,28 +1148,24 @@ fn slot_bits_with_rep<C: CpuToken, const SLOT_DEF_ZERO: bool, const SLOT_REP_ZER
         } else {
             mask_ge(tok, &d, slot_def) & r_mask & bits
         };
-        slot_bits_chunk(tok, &d, is_slot, level, &mut acc, out);
+        slot_bits_chunk(tok, &d, is_slot, level, out);
     }
-    acc
 }
 
-/// A chunk of [`slot_bits_impl`], its slots `is_slot`: adds its slots and
-/// bits set to `acc`.
+/// A chunk of [`slot_bits_impl`], its slots `is_slot`: writes the validity
+/// bits of each surviving slot into `out`.
 #[inline(always)]
 fn slot_bits_chunk<C: CpuToken>(
     tok: C,
     d: &[u8; 64],
     is_slot: u64,
     level: u8,
-    acc: &mut (usize, usize),
-    out: &mut FastBitSink<'_>,
+    out: &mut BitWriter<'_>,
 ) {
     if C::HAS_FAST_BMI2 {
         let valid = mask_ge(tok, d, level);
         let word = tok.pext_u64(valid, is_slot);
         let k = is_slot.count_ones() as usize;
-        acc.0 += k;
-        acc.1 += (valid & is_slot).count_ones() as usize;
         out.push(word, k);
         return;
     }
@@ -1311,21 +1175,15 @@ fn slot_bits_chunk<C: CpuToken>(
     }
     let valid = mask_ge(tok, d, level);
     if is_slot == u64::MAX {
-        acc.0 += 64;
-        acc.1 += valid.count_ones() as usize;
-        out.push(valid, 64);
+        out.push_word(valid);
         return;
     }
     let k = is_slot.count_ones() as usize;
-    acc.0 += k;
     if (valid & is_slot) == is_slot {
-        acc.1 += k;
-        out.push(low_bits(k), k);
+        out.push_ones(k);
         return;
     }
-    let word = compress_bits_u64(valid, is_slot);
-    acc.1 += word.count_ones() as usize;
-    out.push(word, k);
+    out.push(compress_bits_u64(valid, is_slot), k);
 }
 
 /// The number of slots of `levels` (see [`SlotLevels`]).
@@ -1417,28 +1275,20 @@ pub fn list_offsets<O: Offset>(
         }
         let len = offsets.len();
         offsets.truncate(len - 1);
-        let window = offsets.spare_capacity_mut();
-        let lists = fill_offset_window(
-            def,
-            rep,
-            list,
-            base,
-            rep.len(),
-            window,
-            validity.as_deref_mut(),
-        );
-        if lists == 0 {
-            offsets.push(O::usize_as(base));
-            return Ok(0);
-        }
-        debug_assert!(lists <= rep.len());
-        if let Some(first) = window.first_mut() {
-            first.write(O::usize_as(base));
-        }
-        // SAFETY: `offset_window_for` wrote `window[0..=lists]`, and
-        // `reserve(offsets, rep.len())` ensured capacity for at least
-        // `1 + rep.len() >= 1 + lists` slots past `len - 1`.
-        unsafe { offsets.set_len(len + lists) };
+        let lists = crate::buffers::extend_with(offsets, rep.len() + 1, |window| {
+            let lists = fill_offset_window(
+                def,
+                rep,
+                list,
+                base,
+                rep.len(),
+                window,
+                validity.as_deref_mut(),
+            );
+            debug_assert!(lists <= rep.len());
+            window.set_init(0, O::usize_as(base));
+            lists
+        });
         return Ok(lists);
     }
 
@@ -1456,50 +1306,33 @@ pub fn list_offsets<O: Offset>(
         v.try_reserve(starts)?;
     }
 
-    // The offset at each list start is written to the next free slot of a
-    // window that begins at the last offset (the start of the first list),
-    // whatever the level, and the slot taken only at a start: no branch per
-    // level. The window's first slot, the elements before the first start,
-    // is then given back the base
     let len = offsets.len();
     let bits = validity.as_deref().map(BitBuilder::len);
     offsets.truncate(len - 1);
-    let window = offsets.spare_capacity_mut();
-    let lists = fill_offset_window(
-        def,
-        rep,
-        list,
-        base,
-        starts,
-        window,
-        validity.as_deref_mut(),
-    );
-    if lists != starts {
-        // Unreachable: the levels counted as starts above are the starts
-        // taken. The window's slots are not all written: the offsets and
-        // the validity are left as they were
+    let res = crate::buffers::try_extend_with(offsets, starts + 1, |window| {
+        let lists = fill_offset_window(
+            def,
+            rep,
+            list,
+            base,
+            starts,
+            window,
+            validity.as_deref_mut(),
+        );
+        if lists != starts || window.len() != starts + 1 {
+            return Err(ParquetError::general("list starts miscounted"));
+        }
+        window.set_init(0, O::usize_as(base));
+        Ok(starts)
+    });
+    if let Err(err) = res {
         offsets.push(O::usize_as(base));
         if let (Some(v), Some(bits)) = (validity, bits) {
             v.truncate(bits);
         }
-        return Err(ParquetError::general("list starts miscounted"));
+        return Err(err);
     }
-    if let Some(first) = window.first_mut() {
-        first.write(O::usize_as(base));
-    }
-    // SAFETY: `offset_window` wrote every slot of the window from 0 to
-    // `starts` (each start takes the slot it wrote, and it wrote the last
-    // after the levels), and `reserve` made room for them: the slot of the
-    // old last offset and `starts` more
-    unsafe { offsets.set_len(len + starts) };
-    Ok(starts)
-}
-
-/// Type-erased destination buffer passed across the [`offset_window_erased`]
-/// dispatch boundary before hoisting the offset width outside the chunk loop.
-enum OffsetOut<'a> {
-    I32(&'a mut [std::mem::MaybeUninit<i32>]),
-    I64(&'a mut [std::mem::MaybeUninit<i64>]),
+    res
 }
 
 #[inline(always)]
@@ -1517,36 +1350,28 @@ fn compress_slot_mask<C: CpuToken>(tok: C, present: u64, start: u64, n: usize) -
 
 #[inline(always)]
 fn write_offset_slots<O: Offset>(
-    window: &mut [std::mem::MaybeUninit<O>],
-    k: usize,
+    window: &mut crate::buffers::InitCursor<'_, O>,
     n: usize,
     start: u64,
     elem: u64,
     elems: usize,
 ) {
-    let Some(slots) = window.get_mut(k..k + n) else {
-        return;
-    };
     if elem == 0 {
         let off = O::usize_as(elems);
-        for slot in slots.iter_mut() {
-            slot.write(off);
-        }
+        window.try_write_n(n, |_| off);
     } else if elem == start {
-        for (i, slot) in slots.iter_mut().enumerate() {
-            slot.write(O::usize_as(elems + i));
-        }
+        window.try_write_n(n, |i| O::usize_as(elems + i));
     } else {
         let mut m = start;
-        for slot in slots.iter_mut() {
+        window.try_write_n(n, |_| {
             // `m & m.wrapping_neg()` isolates the lowest set bit (`blsi`);
             // subtracting 1 masks every strictly lower bit.
             let before_mask = (m & m.wrapping_neg()).wrapping_sub(1);
             let before = (elem & before_mask).count_ones() as usize;
-            // At most `base + rep.len()`, checked by the caller to fit `O`.
-            slot.write(O::usize_as(elems + before));
             m &= m - 1;
-        }
+            // At most `base + rep.len()`, checked by the caller to fit `O`.
+            O::usize_as(elems + before)
+        });
     }
 }
 
@@ -1559,86 +1384,55 @@ fn fill_offset_window<O: Offset>(
     list: ListLevels,
     base: usize,
     max_lists: usize,
-    window: &mut [std::mem::MaybeUninit<O>],
+    window: &mut crate::buffers::InitCursor<'_, O>,
     validity: Option<&mut BitBuilder>,
 ) -> usize {
-    let mut out = if size_of::<O>() == size_of::<i32>() {
-        // SAFETY: `O` is sealed to `i32` or `i64`; sizes match `i32`.
-        OffsetOut::I32(unsafe {
-            std::slice::from_raw_parts_mut(
-                window.as_mut_ptr().cast::<std::mem::MaybeUninit<i32>>(),
-                window.len(),
-            )
-        })
-    } else {
-        const { assert!(size_of::<i64>() == 8) };
-        debug_assert_eq!(size_of::<O>(), size_of::<i64>());
-        // SAFETY: `O` is sealed to `i32` or `i64`; sizes match `i64`.
-        OffsetOut::I64(unsafe {
-            std::slice::from_raw_parts_mut(
-                window.as_mut_ptr().cast::<std::mem::MaybeUninit<i64>>(),
-                window.len(),
-            )
-        })
-    };
     match (def, validity) {
         (None, Some(v)) => {
-            let lists = offset_window_erased(None, rep, list, base, &mut out, None);
+            let lists = offset_window_erased(None, rep, list, base, window, None);
             v.append_n(lists, true);
             lists
         }
-        (Some(_), Some(v)) => append_words(v, max_lists, |sink| {
-            let lists = offset_window_erased(def, rep, list, base, &mut out, Some(sink));
-            (lists, lists)
+        (Some(_), Some(v)) => v.append_uncounted(max_lists, |sink| {
+            offset_window_erased(def, rep, list, base, window, Some(sink))
         }),
-        (_, None) => offset_window_erased(def, rep, list, base, &mut out, None),
+        (_, None) => offset_window_erased(def, rep, list, base, window, None),
     }
 }
 
 /// [`offset_window_typed`], with AVX2, POPCNT (a count per list start), and
 /// fast BMI2 (`pext` for compressed list validity) on x86_64.
 #[inline(never)]
-fn offset_window_erased(
+fn offset_window_erased<O: Offset>(
     def: Option<&[u8]>,
     rep: &[u8],
     list: ListLevels,
     base: usize,
-    window: &mut OffsetOut<'_>,
-    bits_out: Option<&mut FastBitSink<'_>>,
+    window: &mut crate::buffers::InitCursor<'_, O>,
+    bits_out: Option<&mut BitWriter<'_, false>>,
 ) -> usize {
-    struct Runner<'a, 'b, 'c> {
+    struct Runner<'a, 'b, 'c, O: Offset> {
         def: Option<&'a [u8]>,
         rep: &'a [u8],
         list: ListLevels,
         base: usize,
-        window: &'a mut OffsetOut<'b>,
-        bits_out: Option<&'a mut FastBitSink<'c>>,
+        window: &'a mut crate::buffers::InitCursor<'b, O>,
+        bits_out: Option<&'a mut BitWriter<'c, false>>,
     }
-    impl KernelRunner for Runner<'_, '_, '_> {
+    impl<O: Offset> KernelRunner for Runner<'_, '_, '_, O> {
         type Output = usize;
 
         #[inline(always)]
         fn run<C: CpuToken>(self, tok: C) -> usize {
-            match self.window {
-                OffsetOut::I32(w) => offset_window_typed(
-                    tok,
-                    self.def,
-                    self.rep,
-                    self.list,
-                    self.base,
-                    w,
-                    self.bits_out,
-                ),
-                OffsetOut::I64(w) => offset_window_typed(
-                    tok,
-                    self.def,
-                    self.rep,
-                    self.list,
-                    self.base,
-                    w,
-                    self.bits_out,
-                ),
-            }
+            offset_window_typed(
+                tok,
+                self.def,
+                self.rep,
+                self.list,
+                self.base,
+                self.window,
+                self.bits_out,
+            )
         }
     }
     crate::dispatch_tiers!(
@@ -1657,9 +1451,9 @@ fn offset_window_erased(
 }
 
 /// The loop of [`list_offsets`]: writes the elements before each list start
-/// to `window[k]`, `k` the starts before it, and the elements after the
-/// levels to `window[starts]`; appends the validity of the lists to `bits_out`
-/// if `Some`. Returns the starts. Writes no slot past `window`.
+/// to `window`, and the elements after the levels; appends the validity of the
+/// lists to `bits_out` if `Some`. Returns the starts. Writes no slot past
+/// `window`.
 #[inline(always)]
 fn offset_window_typed<C: CpuToken, O: Offset>(
     tok: C,
@@ -1667,8 +1461,8 @@ fn offset_window_typed<C: CpuToken, O: Offset>(
     rep: &[u8],
     list: ListLevels,
     base: usize,
-    window: &mut [std::mem::MaybeUninit<O>],
-    bits_out: Option<&mut FastBitSink<'_>>,
+    window: &mut crate::buffers::InitCursor<'_, O>,
+    bits_out: Option<&mut BitWriter<'_, false>>,
 ) -> usize {
     let Some(def) = def else {
         return if list.rep == 1 {
@@ -1705,7 +1499,7 @@ fn offset_window_none<C: CpuToken, O: Offset, const LIST_REP_ONE: bool>(
     rep: &[u8],
     list_rep: u8,
     base: usize,
-    window: &mut [std::mem::MaybeUninit<O>],
+    window: &mut crate::buffers::InitCursor<'_, O>,
 ) -> usize {
     let mut elems = base;
     let mut k = 0;
@@ -1719,7 +1513,7 @@ fn offset_window_none<C: CpuToken, O: Offset, const LIST_REP_ONE: bool>(
         let elem = mask_le(tok, r, list_rep);
         if start != 0 {
             let n = start.count_ones() as usize;
-            write_offset_slots(window, k, n, start, elem, elems);
+            write_offset_slots(window, n, start, elem, elems);
             k += n;
         }
         elems += elem.count_ones() as usize;
@@ -1734,14 +1528,12 @@ fn offset_window_none<C: CpuToken, O: Offset, const LIST_REP_ONE: bool>(
         let elem = mask_le(tok, &r, list_rep) & bits;
         if start != 0 {
             let n = start.count_ones() as usize;
-            write_offset_slots(window, k, n, start, elem, elems);
+            write_offset_slots(window, n, start, elem, elems);
             k += n;
         }
         elems += elem.count_ones() as usize;
     }
-    if let Some(slot) = window.get_mut(k) {
-        slot.write(O::usize_as(elems));
-    }
+    window.try_push(O::usize_as(elems));
     k
 }
 
@@ -1758,8 +1550,8 @@ fn offset_window_some<
     rep: &[u8],
     list: ListLevels,
     base: usize,
-    window: &mut [std::mem::MaybeUninit<O>],
-    mut bits_out: Option<&mut FastBitSink<'_>>,
+    window: &mut crate::buffers::InitCursor<'_, O>,
+    mut bits_out: Option<&mut BitWriter<'_, false>>,
 ) -> usize {
     let present_def = list.elem_def.saturating_sub(1);
     let mut elems = base;
@@ -1780,12 +1572,16 @@ fn offset_window_some<
         let elem = mask_ge(tok, d, list.elem_def) & mask_le(tok, r, list.rep);
         if start != 0 {
             let n = start.count_ones() as usize;
-            write_offset_slots(window, k, n, start, elem, elems);
+            write_offset_slots(window, n, start, elem, elems);
             k += n;
             if HAS_VALID && let Some(sink) = bits_out.as_deref_mut() {
                 let present = mask_ge(tok, d, present_def);
-                let valid = compress_slot_mask(tok, present, start, n);
-                sink.push(valid, n);
+                if (present & start) == start {
+                    sink.push_ones(n);
+                } else {
+                    let valid = compress_slot_mask(tok, present, start, n);
+                    sink.push(valid, n);
+                }
             }
         }
         elems += elem.count_ones() as usize;
@@ -1806,19 +1602,21 @@ fn offset_window_some<
         let elem = mask_ge(tok, &d, list.elem_def) & mask_le(tok, &r, list.rep) & bits;
         if start != 0 {
             let n = start.count_ones() as usize;
-            write_offset_slots(window, k, n, start, elem, elems);
+            write_offset_slots(window, n, start, elem, elems);
             k += n;
             if HAS_VALID && let Some(sink) = bits_out {
                 let present = mask_ge(tok, &d, present_def);
-                let valid = compress_slot_mask(tok, present, start, n);
-                sink.push(valid, n);
+                if (present & start) == start {
+                    sink.push_ones(n);
+                } else {
+                    let valid = compress_slot_mask(tok, present, start, n);
+                    sink.push(valid, n);
+                }
             }
         }
         elems += elem.count_ones() as usize;
     }
-    if let Some(slot) = window.get_mut(k) {
-        slot.write(O::usize_as(elems));
-    }
+    window.try_push(O::usize_as(elems));
     k
 }
 
