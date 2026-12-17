@@ -208,7 +208,7 @@ pub fn bitmap_to_boolean_array(bitmap: BitBuf) -> BooleanArray {
 
 /// Shares an Arrow boolean buffer with a packed bitmap, retaining its bit offset.
 pub fn boolean_buffer_to_bitmap(bits: &BooleanBuffer) -> Result<BitBuf> {
-    let values = RawBuf::from_typed_owner(crate::ArrowBufferOwner(bits.inner().clone()));
+    let values = RawBuf::from_typed_owner(crate::ArrowBufferOwner::new(bits.inner().clone()));
     Ok(BitBuf::try_new(values, bits.offset(), bits.len())?)
 }
 

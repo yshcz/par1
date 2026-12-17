@@ -131,6 +131,9 @@
 //! # fn main() {}
 //! ```
 
+#![deny(unsafe_code)]
+
+mod buffer;
 pub mod convert;
 #[cfg(feature = "reader")]
 pub mod reader;
@@ -145,46 +148,9 @@ pub use par1_writer::levels::Levels;
 #[cfg(feature = "writer")]
 pub use writer::LeafColumn;
 
-/// `par1_ir::BufOwner` wrapper retaining an immutable `arrow_buffer::Buffer`.
-pub(crate) struct ArrowBufferOwner(pub(crate) arrow_buffer::Buffer);
-
-// SAFETY: `arrow_buffer::Buffer` stores a reference-counted immutable heap
-// allocation whose pointer and length stay unchanged across moves and calls.
-unsafe impl par1_ir::BufOwner for ArrowBufferOwner {
-    fn bytes(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-
-    fn allocation_offset(&self) -> usize {
-        self.0.ptr_offset()
-    }
-
-    fn allocation_size(&self) -> usize {
-        self.0
-            .capacity()
-            .max(self.0.ptr_offset().saturating_add(self.0.len()))
-    }
-}
-
-/// Borrows a validity mask from Arrow, omitting an absent or all-valid bitmap.
-/// Use [`par1_ir::BitSlice::window`] to select rows relative to the array.
+pub(crate) use buffer::ArrowBufferOwner;
 #[cfg(feature = "writer")]
-#[must_use]
-pub(crate) fn mask(nulls: Option<&arrow_buffer::NullBuffer>) -> Option<par1_ir::BitSlice<'_>> {
-    nulls.filter(|n| n.null_count() != 0).map(|n| {
-        // SAFETY: `arrow_buffer::NullBuffer` guarantees `null_count()` equals
-        // the exact cleared-bit count for `n.offset()..n.offset() + n.len()`.
-        unsafe {
-            par1_ir::BitSlice::with_valid_unchecked(
-                n.validity(),
-                n.offset(),
-                n.len(),
-                n.len() - n.null_count(),
-            )
-        }
-        .expect("Arrow null buffer bounds match its bitmap")
-    })
-}
+pub(crate) use buffer::mask;
 
 #[cfg(all(test, feature = "writer"))]
 mod tests {
