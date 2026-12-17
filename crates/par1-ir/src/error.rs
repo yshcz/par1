@@ -9,7 +9,6 @@
 use std::collections::TryReserveError;
 use std::error::Error;
 use std::fmt;
-use std::mem::ManuallyDrop;
 
 use par1_format::errors::ParquetError;
 
@@ -89,7 +88,7 @@ pub enum IrErrorKind {
 
 /// An error produced by the intermediate representation, boxed so that
 /// `size_of::<Result<()>>() == size_of::<usize>()`.
-pub struct IrError(ManuallyDrop<Box<IrErrorKind>>);
+pub struct IrError(Box<IrErrorKind>);
 
 const _: () = {
     assert!(size_of::<IrError>() == size_of::<usize>());
@@ -100,7 +99,7 @@ impl IrError {
     #[cold]
     #[inline(never)]
     fn from_kind(kind: IrErrorKind) -> Self {
-        Self(ManuallyDrop::new(Box::new(kind)))
+        Self(Box::new(kind))
     }
 
     /// Returns a reference to the underlying [`IrErrorKind`].
@@ -115,9 +114,7 @@ impl IrError {
     #[inline(never)]
     #[must_use]
     pub fn into_kind(self) -> IrErrorKind {
-        let mut this = ManuallyDrop::new(self);
-        // SAFETY: `this` is wrapped in `ManuallyDrop`, suppressing `Drop`.
-        *unsafe { ManuallyDrop::take(&mut this.0) }
+        *self.0
     }
 
     /// Invalid physical storage or levels.
@@ -202,14 +199,6 @@ impl IrError {
     #[must_use]
     pub fn allocation(requested: usize, reason: TryReserveError) -> Self {
         Self::from_kind(IrErrorKind::Allocation { requested, reason })
-    }
-}
-
-impl Drop for IrError {
-    #[inline(never)]
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is initialized until dropped here or taken in `into_kind`.
-        unsafe { ManuallyDrop::drop(&mut self.0) };
     }
 }
 

@@ -5,144 +5,35 @@
 //! running count of set bits across word/fill appends so finishing into a
 //! [`BitBuf`] or [`crate::Validity`] avoids a trailing popcount pass.
 
+pub(crate) mod buf;
+
 pub use crate::bit::BitCount;
 use crate::bit::{BitWordSink, bytes_for_bits, count_set_bits, get_bit, low_bits};
 use crate::buffer::RawBuf;
 use crate::error::{IrError, Result};
 use crate::mask::BitSlice;
-
-/// An owned immutable window of packed bits, numbered least significant bit
-/// first in each byte, paired with a sound cached [`BitCount`].
-#[derive(Debug, Clone)]
-pub struct BitBuf {
-    pub(crate) bits: RawBuf,
-    pub(crate) offset: usize,
-    pub(crate) len: usize,
-    pub(crate) count: BitCount,
-}
+pub use buf::BitBuf;
 
 impl BitBuf {
-    /// Creates a bitmap over `len` bits starting at bit `offset` without
-    /// counting set bits (empty windows carry a verified count of `0`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if the window exceeds `bits`.
-    pub fn try_new(bits: RawBuf, offset: usize, len: usize) -> Result<Self> {
-        let slice = BitSlice::try_new(bits.as_bytes(), offset, len)?;
-        let count = slice.count();
-        Ok(Self {
-            bits,
-            offset,
-            len,
-            count,
-        })
-    }
-
-    /// As [`Self::try_new`], attaching a caller-verified [`BitCount`] without
-    /// recounting in release builds.
-    ///
-    /// # Safety
-    ///
-    /// If `count.verified()` is `Some(valid)`, `valid` must equal the exact
-    /// number of set (`1`) bits in `offset..offset + len` of `bits`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if the window exceeds `bits`,
-    /// or [`crate::IrErrorKind::Count`] if a verified count exceeds `len`.
-    pub unsafe fn with_count(
-        bits: RawBuf,
-        offset: usize,
-        len: usize,
-        count: BitCount,
-    ) -> Result<Self> {
-        // SAFETY: caller guarantees `count` matches `bits[offset..offset + len]`.
-        let slice = unsafe { BitSlice::with_count(bits.as_bytes(), offset, len, count)? };
-        let count = slice.count();
-        Ok(Self {
-            bits,
-            offset,
-            len,
-            count,
-        })
-    }
-
-    /// Shorthand for [`Self::with_count`] with [`BitCount::assume_verified`].
-    ///
-    /// # Safety
-    ///
-    /// `valid` must equal the exact number of set (`1`) bits in
-    /// `offset..offset + len` of `bits`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if the window exceeds `bits`,
-    /// or [`crate::IrErrorKind::Count`] if `valid > len`.
-    pub unsafe fn with_valid_unchecked(
-        bits: RawBuf,
-        offset: usize,
-        len: usize,
-        valid: usize,
-    ) -> Result<Self> {
-        // SAFETY: caller guarantees `valid` matches `bits[offset..offset + len]`.
-        unsafe { Self::with_count(bits, offset, len, BitCount::assume_verified(valid)) }
-    }
-
-    /// Borrows this bitmap as a [`BitSlice`] with its verified count, if any.
-    #[inline]
-    #[must_use]
-    pub fn mask(&self) -> BitSlice<'_> {
-        BitSlice::from_checked(self.bits.as_bytes(), self.offset, self.len, self.count)
-    }
-
-    /// Underlying backing buffer before applying [`Self::offset`].
-    #[inline]
-    #[must_use]
-    pub const fn bits(&self) -> &RawBuf {
-        &self.bits
-    }
-
-    /// Starting bit index within [`Self::bits`].
-    #[inline]
-    #[must_use]
-    pub const fn offset(&self) -> usize {
-        self.offset
-    }
-
-    /// The number of bits in this window, set or unset.
-    #[inline]
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
     /// Whether this window has zero bits.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Cached [`BitCount`] for this window.
-    #[inline]
-    #[must_use]
-    pub const fn count(&self) -> BitCount {
-        self.count
+        self.len() == 0
     }
 
     /// Verified set-bit count, if already cached.
     #[inline]
     #[must_use]
     pub const fn known_set_count(&self) -> Option<usize> {
-        self.count.verified()
+        self.count().verified()
     }
 
     /// Whether bit `index` is set (`1`), or `false` if out of bounds.
     #[inline]
     #[must_use]
     pub fn is_valid(&self, index: usize) -> bool {
-        index < self.len && get_bit(self.bits.as_bytes(), self.offset + index)
+        index < self.len() && get_bit(self.bits().as_bytes(), self.offset() + index)
     }
 
     /// The exact number of set bits in this window, counted only when unknown.
@@ -150,39 +41,6 @@ impl BitBuf {
     #[must_use]
     pub fn count_set(&self) -> usize {
         self.mask().valid_count()
-    }
-
-    /// Moves out the backing buffer, bit offset, and bit length.
-    #[inline]
-    #[must_use]
-    pub fn into_parts(self) -> (RawBuf, usize, usize) {
-        (self.bits, self.offset, self.len)
-    }
-
-    /// Narrows this bitmap to a window relative to its start without copying.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::Window`] if the window exceeds `self.len()`.
-    #[inline]
-    pub fn slice(mut self, offset: usize, len: usize) -> Result<Self> {
-        let window = self.mask().window(offset, len)?;
-        let (new_offset, new_count) = (window.offset(), window.count());
-        self.offset = new_offset;
-        self.count = new_count;
-        self.len = len;
-        Ok(self)
-    }
-
-    #[inline]
-    pub(crate) fn slice_ref(&self, offset: usize, len: usize) -> Result<Self> {
-        let window = self.mask().window(offset, len)?;
-        Ok(Self {
-            bits: self.bits.clone(),
-            offset: window.offset(),
-            len,
-            count: window.count(),
-        })
     }
 }
 
@@ -252,6 +110,205 @@ impl Drop for Append<'_> {
     }
 }
 
+/// Restores prefix, length, headroom, and verified set-bit count if a counted
+/// append aborts via error or unwind before committing.
+struct CountedAppend<'a> {
+    builder: &'a mut BitBuilder,
+    start: usize,
+    prefix: u8,
+    prev_ones: BitCount,
+    committed: bool,
+}
+
+impl Drop for CountedAppend<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.committed {
+            let prefix_mask = low_bits((self.start % 8) as u32) as u8;
+            let first = &mut self.builder.data[self.start / 8];
+            *first = (*first & !prefix_mask) | self.prefix;
+            self.builder.truncate_tail(self.start);
+            self.builder.ones = self.prev_ones;
+        }
+    }
+}
+
+/// Branchless packed-bit writer into a [`BitBuilder`]'s reserved tail.
+///
+/// With `COUNT` (the default) it also tracks the set-bit count so the builder
+/// retains a verified [`BitCount`] without rescanning; without it the builder's
+/// count becomes unknown once bits are written. The reserved bound is checked
+/// once, when the append commits, rather than on every push.
+pub struct BitWriter<'a, const COUNT: bool = true> {
+    out: &'a mut [u8],
+    byte: usize,
+    acc: u64,
+    bits: usize,
+    /// Bit position of the first written bit in `out`.
+    origin: usize,
+    max_bits: usize,
+    ones: usize,
+}
+
+impl BitWriter<'_, true> {
+    /// Number of set (`1`) bits written through this writer so far.
+    #[inline(always)]
+    #[must_use]
+    pub const fn ones(&self) -> usize {
+        self.ones
+    }
+}
+
+impl<const COUNT: bool> BitWriter<'_, COUNT> {
+    /// Number of bits written through this writer so far.
+    #[inline(always)]
+    #[must_use]
+    pub const fn written(&self) -> usize {
+        self.byte * 8 + self.bits - self.origin
+    }
+
+    /// Appends the low `k` (`0..=64`) bits of `word`, whose bits at or above
+    /// `k` are clear; with `COUNT`, `ones` of them are set.
+    ///
+    /// A `k` of `0` stores the pending word unchanged and advances nothing.
+    /// Bits past the reserved bound land in [`HEADROOM`] or panic on the
+    /// bounds of `out`; the commit rejects them either way.
+    #[inline(always)]
+    fn push_masked(&mut self, word: u64, k: usize, ones: usize) {
+        debug_assert!(k <= 64);
+        debug_assert!(k == 64 || (word >> k) == 0);
+        debug_assert!(!COUNT || word.count_ones() as usize == ones);
+        let total = self.bits + k;
+        let lo = self.acc | (word << self.bits);
+        let hi = (word >> 1) >> (63 - self.bits);
+        self.out[self.byte..self.byte + 8].copy_from_slice(&lo.to_le_bytes());
+        let wrapped = total >= 64;
+        self.byte += usize::from(wrapped) * 8;
+        self.acc = if wrapped { hi } else { lo };
+        self.bits = total & 63;
+        if COUNT {
+            self.ones += ones;
+        }
+    }
+
+    /// Appends the low `k` (`0..=64`) bits of `word`, ignoring bits at or above
+    /// `k`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `k > 64`, or when the append commits if the writes exceeded
+    /// the reserved bound.
+    #[inline(always)]
+    pub fn push(&mut self, word: u64, k: usize) {
+        assert!(k <= 64, "bit writer word width {k} exceeds 64");
+        let word = word & low_bits(k as u32);
+        let ones = if COUNT { word.count_ones() as usize } else { 0 };
+        self.push_masked(word, k, ones);
+    }
+
+    /// Appends all 64 bits of `word`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the append commits if the writes exceeded the reserved
+    /// bound.
+    #[inline(always)]
+    pub fn push_word(&mut self, word: u64) {
+        let ones = if COUNT { word.count_ones() as usize } else { 0 };
+        self.push_masked(word, 64, ones);
+    }
+
+    /// Appends `k` (`0..=64`) set (`1`) bits without running `popcnt`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `k > 64`, or when the append commits if the writes exceeded
+    /// the reserved bound.
+    #[inline(always)]
+    pub fn push_ones(&mut self, k: usize) {
+        assert!(k <= 64, "bit writer word width {k} exceeds 64");
+        self.push_masked(low_bits(k as u32), k, k);
+    }
+
+    /// Appends `k` (`0..=64`) cleared (`0`) bits without running `popcnt`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `k > 64`, or when the append commits if the writes exceeded
+    /// the reserved bound.
+    #[inline(always)]
+    pub fn push_zeros(&mut self, k: usize) {
+        assert!(k <= 64, "bit writer word width {k} exceeds 64");
+        self.push_masked(0, k, 0);
+    }
+
+    /// Room left under the reserved bound, in bits.
+    #[inline(always)]
+    fn room(&self) -> usize {
+        self.max_bits.saturating_sub(self.written())
+    }
+
+    /// Appends `len` copies of `value` without running `popcnt`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if pushing `len` bits would exceed the reserved bound.
+    #[inline(always)]
+    pub fn fill(&mut self, value: bool, len: usize) {
+        assert!(len <= self.room(), "bit writer overflow");
+        let word = if value { u64::MAX } else { 0 };
+        let full_ones = if value { 64 } else { 0 };
+        let mut left = len;
+        while left >= 64 {
+            self.push_masked(word, 64, full_ones);
+            left -= 64;
+        }
+        if left > 0 {
+            let tail = word & low_bits(left as u32);
+            self.push_masked(tail, left, if value { left } else { 0 });
+        }
+    }
+
+    /// Copies `len` LSB-first bits from `data` starting at bit `offset`,
+    /// returning the number of set bits copied.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `[offset, offset + len)` exceeds `data` or pushing `len` bits
+    /// would exceed the reserved bound.
+    #[inline(always)]
+    pub fn copy_bits(&mut self, data: &[u8], offset: usize, len: usize) -> usize {
+        assert!(len <= self.room(), "bit writer overflow");
+        assert!(
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end <= data.len().saturating_mul(8)),
+            "bit copy source out of bounds"
+        );
+        // 56 bits at a time from where they start a byte so one unaligned
+        // 64-bit load covers the window.
+        let (mut at, mut left, mut set) = (offset, len, 0);
+        while left > 0 {
+            let k = left.min(56);
+            let word = (crate::bit::read_u64_le(data, at / 8) >> (at % 8)) & low_bits(k as u32);
+            let ones = word.count_ones() as usize;
+            self.push_masked(word, k, ones);
+            set += ones;
+            (at, left) = (at + k, left - k);
+        }
+        set
+    }
+
+    #[inline(always)]
+    fn finish(self) {
+        let bytes = self.bits.div_ceil(8);
+        if bytes != 0 {
+            let src = self.acc.to_le_bytes();
+            self.out[self.byte..self.byte + bytes].copy_from_slice(&src[..bytes]);
+        }
+    }
+}
+
 impl BitBuilder {
     /// An empty builder with room for `capacity_bits` bits.
     #[inline]
@@ -315,6 +372,14 @@ impl BitBuilder {
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         &self.data[..bytes_for_bits(self.len)]
+    }
+
+    /// Borrows the written bits as a [`BitSlice`], preserving the tracked
+    /// verified [`BitCount`] when available.
+    #[inline]
+    #[must_use]
+    pub fn as_mask(&self) -> BitSlice<'_> {
+        BitSlice::from_checked(self.as_slice(), 0, self.len, self.ones)
     }
 
     /// The logical bytes and the initialized, writable scratch space.
@@ -468,6 +533,140 @@ impl BitBuilder {
             guard.builder.len = end;
         }
         result
+    }
+
+    /// Reserves room for up to `max_bits` new bits, lets `write` emit packed
+    /// words through a [`BitWriter`] that tracks both length and set-bit count,
+    /// and commits the written bits while preserving the builder's verified
+    /// [`BitCount`].
+    ///
+    /// On error or unwind, the builder's logical contents, length, headroom,
+    /// and cached count are restored to their state before the call.
+    #[inline]
+    pub fn try_append_counted<T, E: From<IrError>>(
+        &mut self,
+        max_bits: usize,
+        write: impl FnOnce(&mut BitWriter<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.try_append_writer(max_bits, write)
+    }
+
+    /// [`Self::append_counted`] through a [`BitWriter`] that skips counting
+    /// set bits, for callers that never read the count back: the builder's
+    /// [`BitCount`] becomes unknown once any bit is written.
+    #[inline]
+    pub fn append_uncounted<T>(
+        &mut self,
+        max_bits: usize,
+        write: impl FnOnce(&mut BitWriter<'_, false>) -> T,
+    ) -> T {
+        self.try_append_writer(max_bits, |w| Ok::<T, IrError>(write(w)))
+            .expect("cannot append bitmap bits")
+    }
+
+    #[inline(always)]
+    fn try_append_writer<const COUNT: bool, T, E: From<IrError>>(
+        &mut self,
+        max_bits: usize,
+        write: impl FnOnce(&mut BitWriter<'_, COUNT>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        if max_bits == 0 {
+            // Scratch so that empty pushes stay harmless; any bit written
+            // into it is rejected below.
+            let mut scratch = [0u8; HEADROOM];
+            let mut writer = BitWriter {
+                out: &mut scratch,
+                byte: 0,
+                acc: 0,
+                bits: 0,
+                origin: 0,
+                max_bits: 0,
+                ones: 0,
+            };
+            let result = write(&mut writer);
+            assert_eq!(writer.written(), 0, "bit writer overflow");
+            return result;
+        }
+
+        let start = self.len;
+        let end = start
+            .checked_add(max_bits)
+            .ok_or_else(|| IrError::count("bitmap append", max_bits, usize::MAX - start))?;
+        self.try_ensure(end)?;
+
+        let at = start / 8;
+        let lead = start % 8;
+        let prefix = self.data[at] & low_bits(lead as u32) as u8;
+        let prev_ones = self.ones;
+        let mut guard = CountedAppend {
+            builder: self,
+            start,
+            prefix,
+            prev_ones,
+            committed: false,
+        };
+
+        let mut writer = BitWriter {
+            out: &mut guard.builder.data[..bytes_for_bits(end) + HEADROOM],
+            byte: at,
+            acc: u64::from(prefix),
+            bits: lead,
+            origin: start,
+            max_bits,
+            ones: 0,
+        };
+        let result = write(&mut writer);
+        if result.is_ok() {
+            let written = writer.written();
+            // The one bound check of the append: pushes past `max_bits` can
+            // only have reached the headroom, which the rollback discards.
+            assert!(written <= max_bits, "bit writer overflow");
+            let added_ones = writer.ones;
+            writer.finish();
+            guard.builder.truncate_tail(start + written);
+            guard.builder.ones = match prev_ones.verified() {
+                Some(prev) if COUNT => BitCount::new_verified(prev + added_ones),
+                _ if written == 0 => prev_ones,
+                _ => BitCount::unknown(),
+            };
+            guard.committed = true;
+        }
+        result
+    }
+
+    /// [`Self::try_append_counted`] for an infallible writer, panicking only on
+    /// a failed allocation.
+    #[inline]
+    pub fn append_counted<T>(
+        &mut self,
+        max_bits: usize,
+        write: impl FnOnce(&mut BitWriter<'_>) -> T,
+    ) -> T {
+        self.try_append_counted(max_bits, |w| Ok::<T, IrError>(write(w)))
+            .expect("cannot append counted bitmap bits")
+    }
+
+    /// Appends the bits of `mask`, preserving the tracked verified [`BitCount`]
+    /// when both `self` and `mask` carry verified counts.
+    #[inline]
+    pub fn try_append_mask(&mut self, mask: BitSlice<'_>) -> Result<()> {
+        if mask.is_empty() {
+            return Ok(());
+        }
+        let next_ones = match (self.ones.verified(), mask.known_valid_count()) {
+            (Some(a), Some(b)) => BitCount::new_verified(a + b),
+            _ => BitCount::unknown(),
+        };
+        self.try_append_bitmap(mask.bytes(), mask.offset(), mask.len())?;
+        self.ones = next_ones;
+        Ok(())
+    }
+
+    /// [`Self::try_append_mask`] that panics on a failed allocation.
+    #[inline]
+    pub fn append_mask(&mut self, mask: BitSlice<'_>) {
+        self.try_append_mask(mask)
+            .expect("cannot append validity mask");
     }
 
     /// Appends the `len` bits of `bits` from bit `offset` on.
@@ -702,12 +901,7 @@ impl BitBuilder {
     #[must_use]
     pub fn finish_bit_buf(self) -> BitBuf {
         let (bits, len, count) = self.finish_with_count();
-        BitBuf {
-            bits: RawBuf::from_vec(bits),
-            offset: 0,
-            len,
-            count,
-        }
+        BitBuf::from_builder(RawBuf::from_vec(bits), len, count)
     }
 
     /// The written bytes, without the length.
@@ -841,17 +1035,9 @@ mod tests {
     }
 
     #[test]
-    fn bitmap_checks_window_and_known_count() {
+    fn bitmap_checks_window_and_empty_count() {
         assert!(BitBuf::try_new(RawBuf::from_vec(vec![0u8]), 7, 2).is_err());
         assert!(BitBuf::try_new(RawBuf::from_vec(vec![0u8]), usize::MAX, 2).is_err());
-        // SAFETY: `9 > 8` is rejected by bounds/count validation.
-        assert!(
-            unsafe { BitBuf::with_valid_unchecked(RawBuf::from_vec(vec![0u8]), 0, 8, 9) }.is_err()
-        );
-        // SAFETY: bit window `7..9` exceeds the 1-byte buffer and is rejected.
-        assert!(
-            unsafe { BitBuf::with_valid_unchecked(RawBuf::from_vec(vec![0u8]), 7, 2, 1) }.is_err()
-        );
         let bitmap = BitBuf::try_new(RawBuf::from_vec(vec![0xffu8]), 8, 0).unwrap();
         assert!(bitmap.is_empty());
         assert_eq!(bitmap.known_set_count(), Some(0));
@@ -863,9 +1049,9 @@ mod tests {
         let bits = vec![0xff, 0x15];
         let ptr = bits.as_ptr();
         // bits 6..13: 1, 1, 1, 0, 1, 0, 1 (5 set bits)
-        // SAFETY: exact count in `bits[6..13]` is 5.
-        let bitmap =
-            unsafe { BitBuf::with_valid_unchecked(RawBuf::from_vec(bits), 6, 7, 5) }.unwrap();
+        let bitmap = BitBuf::try_new(RawBuf::from_vec(bits), 6, 7)
+            .unwrap()
+            .verify();
         let whole = bitmap.slice(0, 7).unwrap();
         assert_eq!(whole.mask().known_valid_count(), Some(5));
         let slice = whole.slice(3, 4).unwrap();
@@ -891,9 +1077,10 @@ mod tests {
 
     #[test]
     fn explicit_validity_conversion_preserves_window_and_count() {
-        // SAFETY: `0x0a` bits 1..5 are `[1, 0, 1, 0]` (2 set bits).
-        let bitmap =
-            unsafe { BitBuf::with_valid_unchecked(RawBuf::from_vec(vec![0x0a]), 1, 4, 2) }.unwrap();
+        // `0x0a` bits 1..5 are `[1, 0, 1, 0]` (2 set bits).
+        let bitmap = BitBuf::try_new(RawBuf::from_vec(vec![0x0a]), 1, 4)
+            .unwrap()
+            .verify();
         let ptr = bitmap.mask().bytes().as_ptr();
         let nulls = crate::Validity::from_bit_buf(bitmap).unwrap();
         let mask = nulls.mask();
@@ -1112,5 +1299,150 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counted_append_tracks_exact_ones_masks_high_bits_and_rolls_back() {
+        for prefix in [0usize, 1, 7, 8, 63, 64, 65] {
+            let mut b = BitBuilder::new(prefix);
+            b.append_n(prefix, true);
+            assert_eq!(b.known_ones(), Some(prefix));
+
+            // Error rollback keeps prefix, length, headroom, and verified ones.
+            let err = b.try_append_counted(128, |w| {
+                w.push(u64::MAX, 5);
+                w.push_word(0xAAAA_5555_1234_5678);
+                Err::<(), _>(IrError::invalid("abort counted append"))
+            });
+            assert!(err.is_err());
+            assert_eq!(b.len(), prefix);
+            assert_eq!(b.known_ones(), Some(prefix));
+            assert_eq!(reference(&b), vec![true; prefix]);
+
+            // Unwind rollback restores identical state.
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _: Result<()> = b.try_append_counted(64, |w| {
+                    w.push_ones(13);
+                    panic!("unwind counted append");
+                });
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(b.len(), prefix);
+            assert_eq!(b.known_ones(), Some(prefix));
+            assert_eq!(reference(&b), vec![true; prefix]);
+
+            // Mix push (with dirty high bits), push_ones, push_zeros, fill, copy_bits,
+            // writing strictly fewer bits than max_bits.
+            let src = [0b1011_0010u8, 0b0101_1101, 0xF0, 0x0F];
+            let (written, added_ones) = b
+                .try_append_counted(256, |w| -> Result<(usize, usize)> {
+                    w.push(u64::MAX, 3); // high bits must be masked off -> 3 ones
+                    w.push_zeros(4);
+                    w.push_ones(11);
+                    w.push(0xFFFF_FFFF_FFFF_FF00 | 0b10101, 5); // only low 5 bits: 3 ones
+                    w.fill(true, 67);
+                    w.fill(false, 65);
+                    let copied = w.copy_bits(&src, 3, 21);
+                    assert_eq!(copied, count_set_bits(&src, 3, 21));
+                    Ok((w.written(), w.ones()))
+                })
+                .unwrap();
+
+            assert_eq!(written, 3 + 4 + 11 + 5 + 67 + 65 + 21);
+            assert_eq!(b.len(), prefix + written);
+            assert_eq!(b.known_ones(), Some(prefix + added_ones));
+            let mask = b.as_mask();
+            assert_eq!(mask.known_valid_count(), Some(prefix + added_ones));
+            assert_eq!(
+                count_set_bits(mask.bytes(), mask.offset(), mask.len()),
+                prefix + added_ones
+            );
+
+            // Appending a verified mask preserves verified count on the target.
+            let mut target = BitBuilder::new(0);
+            target.append_n(5, false);
+            target.append_mask(mask);
+            assert_eq!(target.len(), 5 + prefix + written);
+            assert_eq!(target.known_ones(), Some(prefix + added_ones));
+            let finished = target.finish_bit_buf();
+            assert_eq!(finished.known_set_count(), Some(prefix + added_ones));
+        }
+    }
+
+    #[test]
+    fn writer_overflow_is_rejected_at_commit_and_uncounted_appends_drop_the_count() {
+        for prefix in [0usize, 3, 64] {
+            let mut b = BitBuilder::new(prefix);
+            b.append_n(prefix, true);
+
+            // Pushing past the reserved bound panics at the commit and rolls
+            // back to the prefix with clean headroom.
+            for max_bits in [0usize, 1, 10] {
+                let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    b.append_counted(max_bits, |w| {
+                        w.push(0, 0);
+                        w.push_ones(max_bits.min(64));
+                        w.push_ones(1);
+                    });
+                }));
+                assert!(unwound.is_err());
+                assert_eq!(b.len(), prefix);
+                assert_eq!(b.known_ones(), Some(prefix));
+                assert_eq!(reference(&b), vec![true; prefix]);
+                let bytes = bytes_for_bits(prefix);
+                assert_eq!(&b.clone().as_slice_mut()[bytes..], &[0; HEADROOM]);
+            }
+
+            // An empty uncounted append keeps the verified count.
+            b.append_uncounted(0, |w| w.push(u64::MAX, 0));
+            assert_eq!(b.known_ones(), Some(prefix));
+
+            let written = b.append_uncounted(70, |w| {
+                w.push(0b1011, 4);
+                w.push_word(u64::MAX);
+                w.written()
+            });
+            assert_eq!(written, 68);
+            assert_eq!(b.len(), prefix + 68);
+            assert_eq!(b.known_ones(), None);
+            let mut expected = vec![true; prefix];
+            expected.extend([true, true, false, true]);
+            expected.extend([true; 64]);
+            assert_eq!(reference(&b), expected);
+        }
+    }
+
+    #[test]
+    fn validity_try_from_raw_matching_reuses_count_and_handles_copies() {
+        let raw = RawBuf::from_vec(vec![0b1011_0100u8, 0b0000_1101]);
+        let full = BitSlice::try_new(raw.as_bytes(), 0, 12).unwrap();
+        let sub = full.window(2, 9).unwrap().verify();
+        let expected_nulls = sub.null_count();
+
+        // Matching raw buffer + offset reuses verified count without rescanning.
+        let v_same = crate::Validity::try_from_raw_matching(raw.clone(), 2, sub)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            v_same.known_null_count().map(usize::from),
+            Some(expected_nulls)
+        );
+        assert_eq!(v_same.mask().offset(), 2);
+        assert_eq!(v_same.mask().len(), 9);
+
+        // Distinct allocation with identical bytes still produces exact count.
+        let copied = RawBuf::from_vec(raw.as_bytes().to_vec());
+        let v_copy = crate::Validity::try_from_raw_matching(copied, 2, sub)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v_copy.null_count(), expected_nulls);
+
+        // Distinct allocation with all-valid bytes normalizes to None even when `sub` had nulls.
+        let all_valid = RawBuf::from_vec(vec![0xffu8, 0xff]);
+        assert!(
+            crate::Validity::try_from_raw_matching(all_valid, 2, sub)
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -9,7 +9,7 @@
 //! [`Offsets`] guarantees non-negative, monotonically non-decreasing `len + 1`
 //! entries within its buffer, and [`ListViewRanges`] guarantees non-negative
 //! `(offset, size)` pairs within its target child length. Both invariants are
-//! checked in `try_new` (and under `debug_assertions` in `new_unchecked`).
+//! checked in `try_new`.
 
 use crate::buffer::IrBuf;
 use crate::error::{IrError, Result};
@@ -191,6 +191,42 @@ pub struct Offsets<O: Offset + Scalar> {
     len: usize,
 }
 
+#[inline]
+fn is_non_decreasing<O: Offset>(slice: &[O]) -> bool {
+    let mut bad = false;
+    let (head_chunks, head_rem) = slice[..slice.len() - 1].as_chunks::<16>();
+    let (next_chunks, next_rem) = slice[1..].as_chunks::<16>();
+    for (a, b) in head_chunks.iter().zip(next_chunks) {
+        let mut chunk_bad = false;
+        for i in 0..16 {
+            chunk_bad |= b[i] < a[i];
+        }
+        bad |= chunk_bad;
+    }
+    for (&a, &b) in head_rem.iter().zip(next_rem) {
+        bad |= b < a;
+    }
+    !bad
+}
+
+#[cold]
+#[inline(never)]
+fn validate_offsets_slow<O: Offset>(slice: &[O]) -> Result<()> {
+    let mut prev = 0_usize;
+    for &raw in slice {
+        let cur = raw
+            .try_as_usize()
+            .ok_or_else(|| IrError::invalid("offset is negative or exceeds usize"))?;
+        if cur < prev {
+            return Err(IrError::invalid(
+                "offsets are not monotonically non-decreasing",
+            ));
+        }
+        prev = cur;
+    }
+    Ok(())
+}
+
 impl<O: Offset + Scalar> Offsets<O> {
     fn validate(buf: &IrBuf<O>, offset: usize, len: usize) -> Result<()> {
         let Some(count) = len.checked_add(1) else {
@@ -203,19 +239,13 @@ impl<O: Offset + Scalar> Offsets<O> {
             return Err(IrError::row_range("offsets", offset, count, buf.len()));
         }
         let slice = &buf.as_slice()[offset..end];
-        let mut prev = 0_usize;
-        for &raw in slice {
-            let cur = raw
-                .try_as_usize()
-                .ok_or_else(|| IrError::invalid("offset is negative or exceeds usize"))?;
-            if cur < prev {
-                return Err(IrError::invalid(
-                    "offsets are not monotonically non-decreasing",
-                ));
-            }
-            prev = cur;
+        if slice[0].try_as_usize().is_some()
+            && slice[len].try_as_usize().is_some()
+            && is_non_decreasing(slice)
+        {
+            return Ok(());
         }
-        Ok(())
+        validate_offsets_slow(slice)
     }
 
     /// Creates `len + 1` zero offsets spanning `len` empty logical slots.
@@ -267,6 +297,10 @@ impl<O: Offset + Scalar> Offsets<O> {
     /// via [`Offset::try_as_usize`] in monotonically non-decreasing order.
     #[inline]
     #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "skips re-validating monotonic caller-constructed offsets"
+    )]
     pub unsafe fn new_unchecked(buf: IrBuf<O>, offset: usize, len: usize) -> Self {
         debug_assert!(
             Self::validate(&buf, offset, len).is_ok(),
@@ -493,6 +527,10 @@ impl<O: Offset + Scalar> ListViewRanges<O> {
     /// `usize`, and end at or before `child_len`.
     #[inline]
     #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "skips re-validating caller-constructed list-view ranges"
+    )]
     pub unsafe fn new_unchecked(
         offsets: IrBuf<O>,
         sizes: IrBuf<O>,
@@ -659,5 +697,76 @@ mod tests {
         }
         assert_eq!(add(3i32, 4), 7);
         assert_eq!(add(3i64, 4), 7);
+    }
+
+    #[test]
+    fn offsets_try_new_checks_monotonicity_and_error_kinds() {
+        use crate::error::IrErrorKind;
+
+        for len in [0usize, 1, 15, 16, 17, 31, 32, 33] {
+            let vals: Vec<i32> = (0..=len).map(|i| (i * 2) as i32).collect();
+            assert!(Offsets::try_new(IrBuf::from_vec(vals), 0, len).is_ok());
+
+            let vals64: Vec<i64> = (0..=len).map(|i| (i * 3) as i64).collect();
+            assert!(Offsets::try_new(IrBuf::from_vec(vals64), 0, len).is_ok());
+        }
+
+        // RowRange bounds and overflow checks.
+        assert!(matches!(
+            Offsets::try_new(IrBuf::from_vec(vec![0i32]), 0, usize::MAX)
+                .unwrap_err()
+                .kind(),
+            IrErrorKind::RowRange { .. }
+        ));
+        assert!(matches!(
+            Offsets::try_new(IrBuf::from_vec(vec![0i32]), usize::MAX, 0)
+                .unwrap_err()
+                .kind(),
+            IrErrorKind::RowRange { .. }
+        ));
+        assert!(matches!(
+            Offsets::try_new(IrBuf::from_vec(vec![0i32, 1]), 0, 2)
+                .unwrap_err()
+                .kind(),
+            IrErrorKind::RowRange { .. }
+        ));
+
+        // Negative offsets (leading, interior past chunk stride, trailing, and wrap pair).
+        for bad in [
+            vec![-1i32],
+            vec![-2, -1],
+            vec![0, -1, 5],
+            vec![i32::MAX, i32::MIN],
+        ] {
+            let len = bad.len() - 1;
+            let err = Offsets::try_new(IrBuf::from_vec(bad), 0, len).unwrap_err();
+            assert!(matches!(
+                err.kind(),
+                IrErrorKind::Invalid("offset is negative or exceeds usize")
+            ));
+        }
+
+        // Decrease across and past the 16-element chunk boundary.
+        for pos in [1usize, 15, 16, 17, 33] {
+            let mut vals: Vec<i32> = (1..=36).collect();
+            vals[pos] = vals[pos - 1] - 1;
+            let err = Offsets::try_new(IrBuf::from_vec(vals), 0, 35).unwrap_err();
+            assert!(matches!(
+                err.kind(),
+                IrErrorKind::Invalid("offsets are not monotonically non-decreasing")
+            ));
+
+            let mut neg: Vec<i64> = (0..=35).collect();
+            neg[pos] = -5;
+            let err = Offsets::try_new(IrBuf::from_vec(neg), 0, 35).unwrap_err();
+            assert!(matches!(
+                err.kind(),
+                IrErrorKind::Invalid("offset is negative or exceeds usize")
+            ));
+        }
+
+        // Window offset ignores out-of-order prefix/suffix outside active slice.
+        let windowed = IrBuf::from_vec(vec![-9i32, 2, 2, 5, 1]);
+        assert!(Offsets::try_new(windowed, 1, 2).is_ok());
     }
 }

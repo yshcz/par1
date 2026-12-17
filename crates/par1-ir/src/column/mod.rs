@@ -270,7 +270,82 @@ impl DictKeys {
     }
 }
 
-fn check_key_slice<T: Copy>(keys: &[T], validity: Option<&Validity>, dict_len: usize) -> Result<()>
+trait DictKeyInt: Copy
+where
+    usize: TryFrom<Self>,
+{
+    fn all_in_bounds(keys: &[Self], dict_len: usize) -> bool;
+}
+
+#[inline]
+fn all_below_unsigned<U: Copy + Ord>(keys: &[U], limit: U) -> bool {
+    let mut bad = false;
+    let (chunks, rem) = keys.as_chunks::<16>();
+    for chunk in chunks {
+        let mut chunk_bad = false;
+        for &k in chunk {
+            chunk_bad |= k >= limit;
+        }
+        bad |= chunk_bad;
+    }
+    for &k in rem {
+        bad |= k >= limit;
+    }
+    !bad
+}
+
+macro_rules! impl_dict_key_int {
+    ($(($s:ty, $u:ty)),+ $(,)?) => {$(
+        impl DictKeyInt for $u {
+            #[inline]
+            fn all_in_bounds(keys: &[Self], dict_len: usize) -> bool {
+                match Self::try_from(dict_len) {
+                    Ok(0) => keys.is_empty(),
+                    Ok(limit) => all_below_unsigned(keys, limit),
+                    Err(_) => true,
+                }
+            }
+        }
+
+        impl DictKeyInt for $s {
+            #[inline]
+            fn all_in_bounds(keys: &[Self], dict_len: usize) -> bool {
+                match Self::try_from(dict_len) {
+                    Ok(0) => keys.is_empty(),
+                    Ok(limit) => all_below_unsigned(
+                        crate::scalar::Pod::cast_pod_slice::<$u>(keys),
+                        limit as $u,
+                    ),
+                    Err(_) => {
+                        let mut acc: Self = 0;
+                        let (chunks, rem) = keys.as_chunks::<16>();
+                        for chunk in chunks {
+                            let mut chunk_acc: Self = 0;
+                            for &k in chunk {
+                                chunk_acc |= k;
+                            }
+                            acc |= chunk_acc;
+                        }
+                        for &k in rem {
+                            acc |= k;
+                        }
+                        acc >= 0
+                    }
+                }
+            }
+        }
+    )+};
+}
+
+impl_dict_key_int!((i8, u8), (i16, u16), (i32, u32), (i64, u64));
+
+#[cold]
+#[inline(never)]
+fn check_key_slice_slow<T: Copy>(
+    keys: &[T],
+    validity: Option<&Validity>,
+    dict_len: usize,
+) -> Result<()>
 where
     usize: TryFrom<T>,
 {
@@ -300,6 +375,20 @@ where
         }
     }
     Ok(())
+}
+
+fn check_key_slice<T: DictKeyInt>(
+    keys: &[T],
+    validity: Option<&Validity>,
+    dict_len: usize,
+) -> Result<()>
+where
+    usize: TryFrom<T>,
+{
+    if T::all_in_bounds(keys, dict_len) {
+        return Ok(());
+    }
+    check_key_slice_slow(keys, validity, dict_len)
 }
 
 /// Dictionary-encoded column payload pairing `keys`, shared `values`, and a
@@ -395,27 +484,6 @@ impl Dictionary {
             len,
             all_keys_in_bounds: validity.is_none() || len == 0,
         })
-    }
-
-    #[inline]
-    unsafe fn new_for_column_unchecked(
-        keys: DictKeys,
-        values: SharedDict,
-        offset: usize,
-        len: usize,
-        validity: Option<&Validity>,
-    ) -> Self {
-        debug_assert!(
-            Self::validate(&keys, &values, offset, len, validity).is_ok(),
-            "IrColumn::from_dict_unchecked precondition violated"
-        );
-        Self {
-            keys,
-            values,
-            offset,
-            len,
-            all_keys_in_bounds: validity.is_none() || len == 0,
-        }
     }
 
     pub(super) fn zeros(
@@ -817,18 +885,7 @@ impl IrData {
             return None;
         }
         let end = offset.checked_add(*len)?;
-        let bytes = values.as_bytes();
-        if bytes.is_empty() {
-            return (end == 0).then_some(&[][..]);
-        }
-        let ptr = bytes.as_ptr().cast::<T>();
-        if !ptr.is_aligned() || !bytes.len().is_multiple_of(size_of::<T>()) {
-            return None;
-        }
-        // SAFETY: `Scalar` is sealed to padding-free, all-bit-patterns-valid
-        // `Copy` types; `ptr` is non-null, aligned for `T`, and covers
-        // `bytes.len()` initialized immutable bytes divisible by `size_of::<T>()`.
-        let full = unsafe { std::slice::from_raw_parts(ptr, bytes.len() / size_of::<T>()) };
+        let full = crate::scalar::Pod::try_from_pod_bytes(values.as_bytes())?;
         full.get(*offset..end)
     }
 
@@ -1525,6 +1582,10 @@ impl IrColumn {
     /// `usize::try_from(k) < values.len()`.
     #[inline]
     #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "unchecked constructor skips re-scanning caller-validated dictionary keys"
+    )]
     pub unsafe fn from_dict_unchecked(
         keys: DictKeys,
         values: SharedDict,
@@ -1532,9 +1593,16 @@ impl IrColumn {
         len: usize,
         validity: Option<Validity>,
     ) -> Self {
-        // SAFETY: forwarded from caller.
-        let leaf = unsafe {
-            Dictionary::new_for_column_unchecked(keys, values, offset, len, validity.as_ref())
+        debug_assert!(
+            Dictionary::validate(&keys, &values, offset, len, validity.as_ref()).is_ok(),
+            "IrColumn::from_dict_unchecked precondition violated"
+        );
+        let leaf = Dictionary {
+            keys,
+            values,
+            offset,
+            len,
+            all_keys_in_bounds: validity.is_none() || len == 0,
         };
         Self(IrColumnRepr::Data {
             validity,
@@ -2743,5 +2811,88 @@ mod tests {
         )
         .unwrap();
         assert_eq!(same_layout.as_scalar_slice::<u32>(), Some(&[0, 0][..]));
+    }
+
+    #[test]
+    fn check_key_slice_validates_bounds_and_nullable_sentinels() {
+        use crate::error::IrErrorKind;
+
+        for len in [0usize, 1, 15, 16, 17, 33] {
+            let signed: Vec<i32> = (0..len).map(|i| (i % 5) as i32).collect();
+            assert!(check_key_slice(&signed, None, 5).is_ok());
+            let unsigned: Vec<u16> = (0..len).map(|i| (i % 5) as u16).collect();
+            assert!(check_key_slice(&unsigned, None, 5).is_ok());
+        }
+
+        // Empty dictionary accepts empty keys or all-null keys, rejects valid rows.
+        assert!(check_key_slice::<i32>(&[], None, 0).is_ok());
+        let all_null = Validity::try_new(RawBuf::from_vec(vec![0u8]), 0, 4).unwrap();
+        assert!(check_key_slice(&[-1i32, 99, 0, i32::MIN], all_null.as_ref(), 0).is_ok());
+        assert!(matches!(
+            check_key_slice(&[0u8], None, 0).unwrap_err().kind(),
+            IrErrorKind::Invalid("dictionary key exceeds dictionary length")
+        ));
+
+        // dict_len exceeding type max: unsigned passes unconditionally, signed rejects negatives.
+        assert!(check_key_slice(&[0u8, 127, 255], None, 256).is_ok());
+        assert!(check_key_slice(&[0i8, 1, 127], None, 128).is_ok());
+        let mut signed_bytes = vec![127i8; 20];
+        signed_bytes[17] = -1;
+        assert!(matches!(
+            check_key_slice(&signed_bytes, None, 128)
+                .unwrap_err()
+                .kind(),
+            IrErrorKind::Invalid("dictionary key is negative or exceeds usize")
+        ));
+
+        // Out-of-bounds and negative positions across the 16-lane chunk boundary.
+        for pos in [0usize, 15, 16, 17, 32] {
+            let mut neg = vec![0i32; 34];
+            neg[pos] = -1;
+            assert!(matches!(
+                check_key_slice(&neg, None, 4).unwrap_err().kind(),
+                IrErrorKind::Invalid("dictionary key is negative or exceeds usize")
+            ));
+
+            let mut oob = vec![0i32; 34];
+            oob[pos] = 4;
+            assert!(matches!(
+                check_key_slice(&oob, None, 4).unwrap_err().kind(),
+                IrErrorKind::Invalid("dictionary key exceeds dictionary length")
+            ));
+
+            // Error precedence matches sequential scan order.
+            if pos > 0 {
+                let mut both = vec![0i32; 34];
+                both[0] = 4;
+                both[pos] = -1;
+                assert!(matches!(
+                    check_key_slice(&both, None, 4).unwrap_err().kind(),
+                    IrErrorKind::Invalid("dictionary key exceeds dictionary length")
+                ));
+            }
+        }
+
+        // Nullable column allows sentinel keys in null slots and flags invalid valid slots.
+        let mut mask_bytes = vec![0xFFu8; 3];
+        mask_bytes[2] &= !(1 << 1); // row 17 is null
+        let validity = Validity::try_new(RawBuf::from_vec(mask_bytes), 0, 20).unwrap();
+        let mut keys = vec![2i64; 20];
+        keys[17] = -7;
+        assert!(check_key_slice(&keys, validity.as_ref(), 4).is_ok());
+        keys[18] = -3;
+        assert!(matches!(
+            check_key_slice(&keys, validity.as_ref(), 4)
+                .unwrap_err()
+                .kind(),
+            IrErrorKind::Invalid("dictionary key is negative or exceeds usize")
+        ));
+        keys[18] = 4;
+        assert!(matches!(
+            check_key_slice(&keys, validity.as_ref(), 4)
+                .unwrap_err()
+                .kind(),
+            IrErrorKind::Invalid("dictionary key exceeds dictionary length")
+        ));
     }
 }

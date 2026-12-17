@@ -26,6 +26,7 @@
 //! adapters such as `par1-arrow` sit above this crate and share its buffers
 //! without copying.
 
+#![deny(unsafe_code)]
 #![doc(test(attr(deny(warnings))))]
 
 pub mod batch;
