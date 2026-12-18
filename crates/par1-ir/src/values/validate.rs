@@ -1,5 +1,6 @@
-//! Byte-value and byte-view validation and view-offset bounds helpers shared
-//! across [`super::raw`].
+//! Byte-value and byte-view validation, view-offset bounds helpers, and
+//! buffer-remapping utilities shared across [`super::raw`] and
+//! [`super::builder`].
 
 use crate::buffer::{IrBuf, RawBuf};
 use crate::error::{IrError, Result};
@@ -13,6 +14,8 @@ pub const MAX_VIEW_BUF_INDEX: usize = i32::MAX as usize;
 /// Maximum byte-view payload offset (and inclusive end offset `offset + len`)
 /// within a single backing buffer (matching Arrow's signed 32-bit offset).
 pub const MAX_VIEW_OFFSET: usize = i32::MAX as usize;
+
+pub(super) const UNMAPPED_BUF: u32 = u32::MAX;
 
 /// Converts a byte-view buffer index to its wire `u32` representation when it
 /// does not exceed [`MAX_VIEW_BUF_INDEX`].
@@ -136,4 +139,67 @@ pub(super) fn view_bytes<'a>(
         let buf_off = i32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
         &buffers[buf_idx].as_bytes()[buf_off..buf_off + len]
     }
+}
+
+#[inline]
+pub(super) fn try_reserve_exact<T>(vec: &mut Vec<T>, additional: usize) -> Result<()> {
+    vec.try_reserve_exact(additional)
+        .map_err(|reason| IrError::allocation(additional.saturating_mul(size_of::<T>()), reason))
+}
+
+#[inline]
+pub(super) fn try_reserve<T>(vec: &mut Vec<T>, additional: usize) -> Result<()> {
+    vec.try_reserve(additional)
+        .map_err(|reason| IrError::allocation(additional.saturating_mul(size_of::<T>()), reason))
+}
+
+#[inline]
+pub(super) fn checked_add_offset<O: Offset>(base: O, delta: usize) -> Result<O> {
+    let sum = base
+        .as_usize()
+        .checked_add(delta)
+        .ok_or_else(|| IrError::offset_overflow(usize::MAX, 8 * O::BYTES as u32))?;
+    O::try_from_usize(sum)
+}
+
+#[inline(always)]
+pub(super) fn with_buf_idx(word: u128, idx: u32) -> u128 {
+    (word & !(u128::from(u32::MAX) << 64)) | (u128::from(idx) << 64)
+}
+
+#[inline]
+pub(super) fn push_buf(dst: &mut Vec<RawBuf>, buf: &RawBuf) -> Result<u32> {
+    let idx = checked_view_buf_index(dst.len())
+        .ok_or_else(|| IrError::invalid("byte-view buffer count exceeds i32::MAX"))?;
+    dst.push(buf.clone());
+    Ok(idx)
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn map_source_buf_inner(
+    dst_buffers: &mut Vec<RawBuf>,
+    packed: &mut Vec<u8>,
+    packed_idx: &mut Option<u32>,
+    src_buffers: &[RawBuf],
+    remap: &mut [u32],
+    old_idx: usize,
+) -> Result<u32> {
+    if packed_idx.take().is_some() {
+        dst_buffers.push(RawBuf::from_vec(std::mem::take(packed)));
+    }
+    let buf = &src_buffers[old_idx];
+    let key = (buf.as_bytes().as_ptr(), buf.len());
+    let mapped = match dst_buffers
+        .iter()
+        .enumerate()
+        .rev()
+        .take(16)
+        .find(|(_, b)| (b.as_bytes().as_ptr(), b.len()) == key)
+    {
+        Some((i, _)) => i as u32,
+        None => push_buf(dst_buffers, buf)?,
+    };
+    remap[old_idx] = mapped;
+    Ok(mapped)
 }

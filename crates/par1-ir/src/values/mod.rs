@@ -14,11 +14,14 @@ use crate::error::{IrError, Result};
 use crate::offset::{Offset, Offsets};
 use crate::scalar::Scalar;
 
+mod builder;
 mod mode;
+mod ops;
 mod raw;
 mod validate;
 
 pub use mode::{Binary, ByteMode, Utf8};
+pub use ops::{ByteSpan, ViewSpan};
 pub use raw::{BinaryValues, BinaryViews, ByteValues, ByteViews, Utf8Values, Utf8Views};
 use validate::view_bytes;
 pub use validate::{
