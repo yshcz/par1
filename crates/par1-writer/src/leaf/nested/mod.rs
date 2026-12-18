@@ -133,7 +133,7 @@ impl Frontier {
         .map(SlotValidity::Owned))
     }
 
-    fn apply_struct_non_generic(
+    fn apply_struct(
         &mut self,
         col_offset: usize,
         col_len: usize,
@@ -1052,11 +1052,6 @@ fn fill_aligned(def: &mut [u8], bits: BitSlice<'_>, levels: [u8; 2]) {
     }
 }
 
-#[cfg(test)]
-fn fill_dense_reached(def: &mut [u8], bits: BitSlice<'_>, levels: [u8; 2]) {
-    par1_kernel::levels::fill_reached_levels(def, REACHED, None, bits, levels);
-}
-
 trait EntrySink {
     fn visit(&mut self, entry: usize, slot: Option<usize>);
 }
@@ -1163,7 +1158,7 @@ fn visit<C: ColumnInput>(
     }
     match (expected.data_type(), input.kind()?) {
         (D::Struct(fields), InputKind::Struct { child_count }) if fields.len() == child_count => {
-            or_defer!(frontier.apply_struct_non_generic(
+            or_defer!(frontier.apply_struct(
                 input.offset(),
                 input.len(),
                 input.validity(),

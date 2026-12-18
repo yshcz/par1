@@ -1,6 +1,6 @@
 //! Statistics of byte string values, `BYTE_ARRAY` and `FIXED_LEN_BYTE_ARRAY`:
 //! sort orders, running min / max, and min/max truncation rules. Byte arrays
-//! of the supported Arrow types are never decimals, so they compare as
+//! of the supported IR types are never decimals, so they compare as
 //! unsigned bytes.
 
 use par1_format::statistics::{StatValue, Statistics};

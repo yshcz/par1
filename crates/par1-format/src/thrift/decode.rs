@@ -660,8 +660,8 @@ impl<'a> Decoder<'a> {
             }
             return Ok(());
         }
-        // Unexpected element type: rewind one byte and let the general skipper
-        // validate and skip it.
+        // Unexpected element type: pass the consumed header byte to the general
+        // skipper to validate and skip it.
         self.skip_list_after_header(b)
     }
 

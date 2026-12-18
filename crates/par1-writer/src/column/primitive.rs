@@ -722,7 +722,7 @@ fn append_native_u64(
     Ok(())
 }
 
-/// Appends Arrow values whose native representation is the PLAIN encoding.
+/// Appends input values whose native representation is the PLAIN encoding.
 fn append_native_values<S>(
     array: FlatValuesView<'_>,
     offset: usize,
@@ -755,7 +755,7 @@ where
     }
 }
 
-/// Appends `convert(v)` for the valid Arrow values `v`.
+/// Appends `convert(v)` for the valid input values `v`.
 #[inline(always)]
 fn append_converted_values<S, P>(
     array: FlatValuesView<'_>,
@@ -789,7 +789,7 @@ where
     Ok(())
 }
 
-/// Gathers Arrow values whose bits are already physical values `P`, see [`GatherFn`].
+/// Gathers input values whose bits are already physical values `P`, see [`GatherFn`].
 fn gather_native_as<'a, S, P>(
     array: FlatValuesView<'a>,
     offset: usize,
@@ -822,7 +822,7 @@ where
     }
 }
 
-/// Gathers `convert(v)` for the valid Arrow values `v`, see [`GatherFn`].
+/// Gathers `convert(v)` for the valid input values `v`, see [`GatherFn`].
 #[inline(always)]
 fn gather_converted<'a, S, P>(
     array: FlatValuesView<'a>,
@@ -868,7 +868,7 @@ fn borrow_native<S: InputPrimitive>(
     Ok(Some(borrow_raw(raw, start..start + len * width)))
 }
 
-/// The kernels of an Arrow type whose values are physical values.
+/// The kernels of an input type whose values are physical values.
 macro_rules! native {
     ($t:ty) => {
         Kernels {
@@ -882,7 +882,7 @@ macro_rules! native {
     };
 }
 
-/// The kernels of an Arrow type whose values are converted with `$conv`.
+/// The kernels of an input type whose values are converted with `$conv`.
 macro_rules! converted {
     ($t:ty => $p:ty, $conv:expr) => {{
         fn append(
@@ -911,7 +911,7 @@ macro_rules! converted {
     }};
 }
 
-/// The kernels of an Arrow type whose values have the bits of physical
+/// The kernels of an input type whose values have the bits of physical
 /// values of another type (zero-copy when non-null).
 macro_rules! reinterpreted {
     ($t:ty => $p:ty) => {

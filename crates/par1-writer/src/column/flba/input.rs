@@ -3,8 +3,9 @@
 //! length, `Float16` as its little-endian bits, and intervals as 12 bytes of
 //! months, days and milliseconds.
 //!
-//! Conversions are monomorphized per value length, so that each value is a
-//! byte swap and fixed-size stores.
+//! Narrowed decimal encoders iterate with a runtime byte width using
+//! overlapping 16-byte stores, while fixed-size binary, `Float16`, and
+//! 16-byte decimals convert directly in fixed-size chunks.
 
 use par1_format::errors::Result;
 use par1_ir::BitSlice;
@@ -68,18 +69,6 @@ impl FlbaInput {
         (self.append_fn)(array, offset, len, valid, self.width, out)
     }
 }
-
-/// Calls `$f::<W>` with the literal `W` that equals `$w`, among `$n`, or
-/// returns `None`.
-macro_rules! by_width {
-    ($w:expr, $f:ident, [$($n:literal),*]) => {
-        match $w {
-            $($n => Some($f::<$n> as _),)*
-            _ => None,
-        }
-    };
-}
-pub(crate) use by_width;
 
 /// Byte width required for a decimal of `precision` digits.
 fn decimal_length(precision: u8) -> usize {

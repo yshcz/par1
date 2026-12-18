@@ -3,15 +3,14 @@
 //! (a slice of only NaN yields its extreme NaNs), and everything else as
 //! unsigned bytes. Intervals have no order, so no min / max.
 //!
-//! Values of up to 32 bytes are compared as one or two integers whose order
-//! is the value order: the bytes read big-endian, with the sign bit flipped
-//! for decimals. The loops over them are monomorphized per value length.
+//! Common widths up to 16 bytes (`1`, `2`, `4`, `8`, `12`, `16`) are compared
+//! as big-endian integers (with the sign bit flipped for decimals) via
+//! monomorphized loops; all other widths compare slices directly.
 
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{ConvertedType, LogicalType, SortOrder};
 
 use super::super::byte::stats::{ByteMinMax, Order, f16_is_nan, f16_key};
-use super::input::by_width;
 
 /// Merges the min and max of `values`, PLAIN values of `width` bytes, into
 /// the accumulator, and returns how many of them are NaN.

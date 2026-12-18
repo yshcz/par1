@@ -12,6 +12,17 @@
 //! their min and max from the distinct values they refer to when few distinct
 //! keys are present, except for `Float16`, whose NaNs are counted per row.
 
+/// Calls `$f::<W>` with the literal `W` that equals `$w`, among `$n`, or
+/// returns `None`.
+macro_rules! by_width {
+    ($w:expr, $f:ident, [$($n:literal),*]) => {
+        match $w {
+            $($n => Some($f::<$n> as _),)*
+            _ => None,
+        }
+    };
+}
+
 pub(crate) mod dict;
 mod input;
 mod stats;

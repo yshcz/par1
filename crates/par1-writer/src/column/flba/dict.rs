@@ -12,7 +12,6 @@
 use par1_format::errors::{ParquetError, Result};
 
 use super::super::dictionary::Interner;
-use super::input::by_width;
 use par1_kernel::dict::{Bits, FixedDictionary, FixedValue, WideDictionary};
 
 /// Probe length, in buckets of [`FixedDictionary`] or slots of [`WideDictionary`],
