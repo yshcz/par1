@@ -27,8 +27,8 @@ use par1_ir::bitmap::{BitBuilder, BitWriter};
 use crate::bitpack::{read_u64_le, unpack_into};
 use crate::buffers::reserve;
 use crate::dispatch::{CpuToken, KernelRunner};
-use crate::levels::{LevelDecoder, LevelState, count_eq, level_bit_width, mask};
-use crate::rle::{HybridDecoder, HybridState, Run, split_length_prefixed};
+use crate::levels::{BoundLevel, LevelDecoder, LevelState, count_eq, level_bit_width, mask};
+use crate::rle::{BoundHybrid, Checkpoint, HybridDecoder, HybridState, Run, split_length_prefixed};
 
 /// Decoder of the repetition levels of a data page, which skips rows a run
 /// at a time ([`Self::skip_rows`]).
@@ -63,41 +63,47 @@ pub struct RowSkip {
 /// Levels unpacked at a time by [`RepDecoder::skip_rows`] outside RLE runs.
 const SKIP_BLOCK: usize = 256;
 
-impl<'a> RepDecoder<'a> {
-    /// A decoder of levels up to `max_level` RLE / bit-packing hybrid
-    /// encoded in `data`, without length prefix: a Data Page v2 level block.
-    pub fn rle(data: &'a [u8], max_level: u8) -> Result<Self> {
-        let inner = match max_level {
-            0 => RepInner::Levels(LevelDecoder::rle(data, 0)?),
-            _ => RepInner::Hybrid(HybridDecoder::new(data, level_bit_width(max_level))?),
-        };
-        Ok(Self { inner, max_level })
+/// Live repetition-level decoder borrowing a [`RepState`]'s cursor directly
+/// alongside its backing slice.
+#[derive(Debug)]
+pub struct BoundRep<'a> {
+    inner: BoundRepInner<'a>,
+    max_level: u8,
+}
+
+#[derive(Debug)]
+enum BoundRepInner<'a> {
+    Hybrid(BoundHybrid<'a>),
+    Levels(BoundLevel<'a>),
+}
+
+impl<'a> BoundRep<'a> {
+    /// Maximum repetition level accepted by this decoder.
+    #[inline(always)]
+    pub fn max_level(&self) -> u8 {
+        self.max_level
     }
 
-    /// A decoder of the `num_values` levels up to `max_level` at the start
-    /// of the data `data` of a Data Page v1, in `encoding` (`RLE` or
-    /// `BIT_PACKED`), and the bytes after them, as [`LevelDecoder::v1`].
-    pub fn v1(
-        encoding: Encoding,
-        data: &'a [u8],
-        max_level: u8,
-        num_values: usize,
-    ) -> Result<(Self, &'a [u8])> {
-        if max_level > 0 && encoding == Encoding::RLE {
-            let (block, rest) = split_length_prefixed(data, "levels")?;
-            return Ok((Self::rle(block, max_level)?, rest));
+    /// Clones the current stream view and cursor into an independent owned
+    /// [`RepDecoder`] for read-only lookahead.
+    #[inline(always)]
+    pub fn fork(&self) -> RepDecoder<'a> {
+        let inner = match &self.inner {
+            BoundRepInner::Hybrid(h) => RepInner::Hybrid(h.fork()),
+            BoundRepInner::Levels(l) => RepInner::Levels(l.fork()),
+        };
+        RepDecoder {
+            inner,
+            max_level: self.max_level,
         }
-        let (levels, rest) = LevelDecoder::v1(encoding, data, max_level, num_values)?;
-        let inner = RepInner::Levels(levels);
-        Ok((Self { inner, max_level }, rest))
     }
 
     /// Appends the next `n` levels to `out`; fails if fewer levels remain,
     /// or a level exceeds the maximum.
     pub fn decode(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
         let decoder = match &mut self.inner {
-            RepInner::Levels(levels) => return levels.decode(n, out),
-            RepInner::Hybrid(decoder) => decoder,
+            BoundRepInner::Levels(levels) => return levels.decode(n, out),
+            BoundRepInner::Hybrid(decoder) => decoder,
         };
         let max_level = self.max_level;
         if u32::from(max_level) == (1u32 << decoder.bit_width()) - 1 {
@@ -117,20 +123,14 @@ impl<'a> RepDecoder<'a> {
     /// Skips the next `n` levels.
     pub fn skip(&mut self, n: usize) -> Result<()> {
         match &mut self.inner {
-            RepInner::Levels(levels) => levels.skip(n),
-            RepInner::Hybrid(decoder) => decoder.skip(n),
+            BoundRepInner::Levels(levels) => levels.skip(n),
+            BoundRepInner::Hybrid(decoder) => decoder.skip(n),
         }
     }
 
     /// Skips levels, at most `max`, up to the level that starts row `rows`
     /// (from 0, counting the next level of repetition level 0 as the start
     /// of row 0): `rows` rows if the next level starts a row.
-    ///
-    /// Costs a few operations per RLE run, whatever its length, and unpacks
-    /// bit-packed levels in blocks of a fixed size: the work is bounded by
-    /// the bytes of the levels and by `rows`, not by the number of levels a
-    /// run stands for. Fails on a level above the maximum, or if fewer than
-    /// the levels to skip remain.
     pub fn skip_rows(&mut self, rows: usize, max: usize) -> Result<RowSkip> {
         let mut skip = RowSkip {
             levels: 0,
@@ -146,7 +146,7 @@ impl<'a> RepDecoder<'a> {
             return Ok(skip);
         }
         match &mut self.inner {
-            RepInner::Hybrid(decoder) => {
+            BoundRepInner::Hybrid(decoder) => {
                 let bit_width = decoder.bit_width();
                 let max_level = self.max_level;
                 if bit_width == 1 && max_level >= 1 {
@@ -181,83 +181,163 @@ impl<'a> RepDecoder<'a> {
                     }
 
                     let k = (max - skip.levels).min(SKIP_BLOCK);
-                    let saved = decoder.clone();
-                    let Some(run) = decoder.next_run(k)? else {
-                        return Err(ParquetError::eof_fmt(format_args!(
-                            "expected {k} repetition levels"
-                        )));
-                    };
-                    let len = match run {
-                        Run::BitPacked { data, offset, len } => {
-                            if exact_width {
-                                unpack_into::<u8, false>(
-                                    bit_width,
-                                    data.data(),
-                                    offset,
-                                    &mut block[..len],
-                                );
-                            } else {
-                                let top = unpack_into::<u8, true>(
-                                    bit_width,
-                                    data.data(),
-                                    offset,
-                                    &mut block[..len],
-                                );
-                                if top > u32::from(max_level) {
-                                    return Err(level_error(top, max_level));
+                    let found = decoder.checkpoint(|decoder| {
+                        let Some(run) = decoder.next_run(k)? else {
+                            return Err(ParquetError::eof_fmt(format_args!(
+                                "expected {k} repetition levels"
+                            )));
+                        };
+                        let len = match run {
+                            Run::BitPacked { data, offset, len } => {
+                                if exact_width {
+                                    unpack_into::<u8, false>(
+                                        bit_width,
+                                        data.data(),
+                                        offset,
+                                        &mut block[..len],
+                                    );
+                                } else {
+                                    let top = unpack_into::<u8, true>(
+                                        bit_width,
+                                        data.data(),
+                                        offset,
+                                        &mut block[..len],
+                                    );
+                                    if top > u32::from(max_level) {
+                                        return Err(level_error(top, max_level));
+                                    }
                                 }
+                                len
                             }
-                            len
-                        }
-                        Run::Rle { value, len } => {
-                            if value > u32::from(max_level) {
-                                return Err(level_error(value, max_level));
+                            Run::Rle { value, len } => {
+                                if value > u32::from(max_level) {
+                                    return Err(level_error(value, max_level));
+                                }
+                                block[..len].fill(value as u8);
+                                len
                             }
-                            block[..len].fill(value as u8);
-                            len
+                        };
+                        match find_row_start(&block[..len], rows - skip.rows) {
+                            Ok(pos) => {
+                                skip.levels += pos;
+                                skip.rows = rows;
+                                skip.at_row_start = true;
+                                Ok(Checkpoint::Rewind {
+                                    advance: pos,
+                                    value: true,
+                                })
+                            }
+                            Err(zeros) => {
+                                skip.levels += len;
+                                skip.rows += zeros;
+                                Ok(Checkpoint::Keep(false))
+                            }
                         }
-                    };
-                    match find_row_start(&block[..len], rows - skip.rows) {
-                        Ok(pos) => {
-                            *decoder = saved;
-                            decoder.skip(pos)?;
-                            skip.levels += pos;
-                            skip.rows = rows;
-                            skip.at_row_start = true;
-                            return Ok(skip);
-                        }
-                        Err(zeros) => {
-                            skip.levels += len;
-                            skip.rows += zeros;
-                        }
+                    })?;
+                    if found {
+                        return Ok(skip);
                     }
                 }
             }
-            RepInner::Levels(levels) => {
+            BoundRepInner::Levels(levels) => {
                 let mut block = Vec::new();
                 while skip.levels < max {
                     let k = (max - skip.levels).min(SKIP_BLOCK);
-                    let saved = levels.clone();
-                    block.clear();
-                    levels.decode(k, &mut block)?;
-                    match find_row_start(&block, rows - skip.rows) {
-                        Ok(pos) => {
-                            *levels = saved;
-                            levels.skip(pos)?;
-                            skip.levels += pos;
-                            skip.rows = rows;
-                            skip.at_row_start = true;
-                            return Ok(skip);
+                    let found = levels.checkpoint(|levels| {
+                        block.clear();
+                        levels.decode(k, &mut block)?;
+                        match find_row_start(&block, rows - skip.rows) {
+                            Ok(pos) => {
+                                skip.levels += pos;
+                                skip.rows = rows;
+                                skip.at_row_start = true;
+                                Ok(Checkpoint::Rewind {
+                                    advance: pos,
+                                    value: true,
+                                })
+                            }
+                            Err(zeros) => {
+                                skip.levels += k;
+                                skip.rows += zeros;
+                                Ok(Checkpoint::Keep(false))
+                            }
                         }
-                        Err(zeros) => {
-                            skip.levels += k;
-                            skip.rows += zeros;
-                        }
+                    })?;
+                    if found {
+                        return Ok(skip);
                     }
                 }
             }
         }
         Ok(skip)
+    }
+}
+
+impl<'a> RepDecoder<'a> {
+    /// A decoder of levels up to `max_level` RLE / bit-packing hybrid
+    /// encoded in `data`, without length prefix: a Data Page v2 level block.
+    pub fn rle(data: &'a [u8], max_level: u8) -> Result<Self> {
+        let inner = match max_level {
+            0 => RepInner::Levels(LevelDecoder::rle(data, 0)?),
+            _ => RepInner::Hybrid(HybridDecoder::new(data, level_bit_width(max_level))?),
+        };
+        Ok(Self { inner, max_level })
+    }
+
+    /// A decoder of the `num_values` levels up to `max_level` at the start
+    /// of the data `data` of a Data Page v1, in `encoding` (`RLE` or
+    /// `BIT_PACKED`), and the bytes after them, as [`LevelDecoder::v1`].
+    pub fn v1(
+        encoding: Encoding,
+        data: &'a [u8],
+        max_level: u8,
+        num_values: usize,
+    ) -> Result<(Self, &'a [u8])> {
+        if max_level > 0 && encoding == Encoding::RLE {
+            let (block, rest) = split_length_prefixed(data, "levels")?;
+            return Ok((Self::rle(block, max_level)?, rest));
+        }
+        let (levels, rest) = LevelDecoder::v1(encoding, data, max_level, num_values)?;
+        let inner = RepInner::Levels(levels);
+        Ok((Self { inner, max_level }, rest))
+    }
+
+    /// Maximum repetition level accepted by this decoder.
+    #[inline(always)]
+    pub fn max_level(&self) -> u8 {
+        self.max_level
+    }
+
+    /// Borrows this decoder as a [`BoundRep`].
+    #[inline(always)]
+    pub fn as_bound(&mut self) -> BoundRep<'_> {
+        let inner = match &mut self.inner {
+            RepInner::Hybrid(h) => BoundRepInner::Hybrid(h.as_bound()),
+            RepInner::Levels(l) => BoundRepInner::Levels(l.as_bound()),
+        };
+        BoundRep {
+            inner,
+            max_level: self.max_level,
+        }
+    }
+
+    /// Appends the next `n` levels to `out`; fails if fewer levels remain,
+    /// or a level exceeds the maximum.
+    #[inline(always)]
+    pub fn decode(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
+        self.as_bound().decode(n, out)
+    }
+
+    /// Skips the next `n` levels.
+    #[inline(always)]
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        self.as_bound().skip(n)
+    }
+
+    /// Skips levels, at most `max`, up to the level that starts row `rows`.
+    #[inline(always)]
+    pub fn skip_rows(&mut self, rows: usize, max: usize) -> Result<RowSkip> {
+        self.as_bound().skip_rows(rows, max)
     }
 }
 
@@ -329,41 +409,23 @@ impl RepState {
         Self::v1_at(encoding, data, 0, max_level, num_values)
     }
 
-    /// Binds this state to its backing `buf`, returning a live [`RepDecoder`].
+    /// Maximum repetition level accepted by this decoder.
     #[inline(always)]
-    pub fn bind<'a>(&self, buf: &'a [u8]) -> RepDecoder<'a> {
-        let inner = match &self.inner {
-            RepInnerState::Hybrid(h) => RepInner::Hybrid(h.bind(buf)),
-            RepInnerState::Levels(l) => RepInner::Levels(l.bind(buf)),
+    pub fn max_level(&self) -> u8 {
+        self.max_level
+    }
+
+    /// Binds this state to its backing `buf`, returning a live [`BoundRep`].
+    #[inline(always)]
+    pub fn bind<'a>(&'a mut self, buf: &'a [u8]) -> BoundRep<'a> {
+        let inner = match &mut self.inner {
+            RepInnerState::Hybrid(h) => BoundRepInner::Hybrid(h.bind(buf)),
+            RepInnerState::Levels(l) => BoundRepInner::Levels(l.bind(buf)),
         };
-        RepDecoder {
+        BoundRep {
             inner,
             max_level: self.max_level,
         }
-    }
-
-    /// Commits `dec`'s updated cursor position back into `self`.
-    #[inline(always)]
-    pub fn commit(&mut self, dec: RepDecoder<'_>) {
-        match (&mut self.inner, dec.inner) {
-            (RepInnerState::Hybrid(state), RepInner::Hybrid(decoder)) => state.commit(decoder),
-            (RepInnerState::Levels(state), RepInner::Levels(decoder)) => state.commit(decoder),
-            _ => unreachable!("RepDecoder variant matches RepState"),
-        }
-    }
-
-    /// Binds a live [`RepDecoder`] over `buf`, runs `f`, and commits the
-    /// updated cursor back into `self`.
-    #[inline(always)]
-    pub fn with_decoder<'a, R>(
-        &mut self,
-        buf: &'a [u8],
-        f: impl FnOnce(&mut RepDecoder<'a>) -> R,
-    ) -> R {
-        let mut dec = self.bind(buf);
-        let res = f(&mut dec);
-        self.commit(dec);
-        res
     }
 }
 
@@ -399,7 +461,7 @@ fn select_nth_bit<C: CpuToken>(tok: C, mask: u64, n: usize) -> usize {
 #[inline(always)]
 fn skip_rows_bw1_impl<C: CpuToken>(
     tok: C,
-    decoder: &mut HybridDecoder<'_>,
+    decoder: &mut BoundHybrid<'_>,
     max_level: u8,
     rows: usize,
     max: usize,
@@ -484,13 +546,13 @@ fn skip_rows_bw1_impl<C: CpuToken>(
 }
 
 fn skip_rows_bw1(
-    decoder: &mut HybridDecoder<'_>,
+    decoder: &mut BoundHybrid<'_>,
     max_level: u8,
     rows: usize,
     max: usize,
 ) -> Result<RowSkip> {
     struct Runner<'a, 'b> {
-        decoder: &'a mut HybridDecoder<'b>,
+        decoder: &'a mut BoundHybrid<'b>,
         max_level: u8,
         rows: usize,
         max: usize,
@@ -520,7 +582,7 @@ fn skip_rows_bw1(
 #[inline(always)]
 fn skip_rows_bw2_impl<C: CpuToken>(
     tok: C,
-    decoder: &mut HybridDecoder<'_>,
+    decoder: &mut BoundHybrid<'_>,
     max_level: u8,
     rows: usize,
     max: usize,
@@ -626,13 +688,13 @@ fn skip_rows_bw2_impl<C: CpuToken>(
 }
 
 fn skip_rows_bw2(
-    decoder: &mut HybridDecoder<'_>,
+    decoder: &mut BoundHybrid<'_>,
     max_level: u8,
     rows: usize,
     max: usize,
 ) -> Result<RowSkip> {
     struct Runner<'a, 'b> {
-        decoder: &'a mut HybridDecoder<'b>,
+        decoder: &'a mut BoundHybrid<'b>,
         max_level: u8,
         rows: usize,
         max: usize,
@@ -1824,18 +1886,6 @@ pub enum SeparableScanStop {
 }
 
 #[inline(always)]
-fn nth_set_bit<C: CpuToken>(tok: C, mut mask: u64, rank: usize) -> usize {
-    debug_assert!(rank < mask.count_ones() as usize);
-    if C::HAS_FAST_BMI2 {
-        return tok.pdep_u64(1u64 << rank, mask).trailing_zeros() as usize;
-    }
-    for _ in 0..rank {
-        mask &= mask - 1;
-    }
-    mask.trailing_zeros() as usize
-}
-
-#[inline(always)]
 fn separable_sum<C: CpuToken, const FULL: bool>(
     tok: C,
     rep: &[u8; 64],
@@ -1958,7 +2008,7 @@ fn scan_separable_chunk<C: CpuToken, const FULL: bool>(
         return None;
     }
 
-    let pos = nth_set_bit(tok, row_ends, need - 1);
+    let pos = select_nth_bit(tok, row_ends, need - 1);
     let prefix_mask = low_bits(pos);
     let starts_before = (row_starts_all & prefix_mask).count_ones() as u64;
     if starts_before >= limits.num_rows.saturating_sub(state.rows_begun) {
@@ -3017,5 +3067,48 @@ mod tests {
         assert_eq!(count, want_val.len());
         assert_eq!(got_offs, want_offs);
         assert_eq!(bits(&got_val), want_val);
+    }
+
+    #[test]
+    fn rep_bound_swap_fork_and_short_slice() {
+        let rep1 = vec![0u8, 1, 1, 0, 1, 0, 0, 1, 1, 0];
+        let rep5 = vec![0u8, 1, 2, 3, 4, 5, 0, 2, 0, 5, 1, 0];
+        let mut b1 = Vec::new();
+        crate::rle::encode_levels(&rep1, 1, &mut b1).unwrap();
+        let mut b5 = Vec::new();
+        crate::rle::encode_levels(&rep5, 3, &mut b5).unwrap();
+
+        let mut st1 = RepState::rle_range(&b1, 0..b1.len(), 1).unwrap();
+        let mut st5 = RepState::rle_range(&b5, 0..b5.len(), 5).unwrap();
+        {
+            let mut r1 = st1.bind(&b1);
+            let mut r5 = st5.bind(&b5);
+            let mut peek = Vec::new();
+            r1.fork().decode(3, &mut peek).unwrap();
+            assert_eq!(peek, rep1[..3]);
+
+            std::mem::swap(&mut r1, &mut r5);
+            // r1 now borrows st5 (max_rep=5), r5 borrows st1 (max_rep=1)
+            let s5 = r1.skip_rows(1, rep5.len()).unwrap();
+            assert_eq!(s5.levels, 6);
+            assert_eq!(s5.rows, 1);
+            let s1 = r5.skip_rows(1, rep1.len()).unwrap();
+            assert_eq!(s1.levels, 3);
+            assert_eq!(s1.rows, 1);
+        }
+        let mut tail1 = Vec::new();
+        st1.bind(&b1).decode(rep1.len() - 3, &mut tail1).unwrap();
+        assert_eq!(tail1, rep1[3..]);
+        let mut tail5 = Vec::new();
+        st5.bind(&b5).decode(rep5.len() - 6, &mut tail5).unwrap();
+        assert_eq!(tail5, rep5[6..]);
+
+        let mut short_st = RepState::rle_range(&b5, 0..b5.len(), 5).unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = short_st.bind(&b5[..b5.len() - 1]);
+            }))
+            .is_err()
+        );
     }
 }

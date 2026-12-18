@@ -9,8 +9,8 @@ use par1_kernel::dict::{
     DictKeyPred, match_bitpacked_keys, match_bitpacked_keys_selected, match_dict_runs_all,
     match_dict_runs_selected,
 };
-use par1_kernel::levels::LevelDecoder;
-use par1_kernel::rle::{HybridDecoder, Run};
+use par1_kernel::levels::BoundLevel;
+use par1_kernel::rle::{BoundHybrid, Run};
 
 use crate::selection::{MaskSlice, for_each_nullable_chunk, for_each_nullable_filter_chunk};
 use crate::value::dict_filter::{DICT_KEY_CHUNK, DictMaskCache, dict_stream_eof};
@@ -219,7 +219,7 @@ impl RowMask for MaskSlice<'_> {
 /// `sel[sel_off..sel_off + count]`, appending `count` result bits (cleared on
 /// unselected rows) to `out`.
 fn match_dense_keys<M: RowMask>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     sel: M,
     sel_off: usize,
     count: usize,
@@ -356,8 +356,8 @@ fn scatter_row_mask<M: RowMask>(
     reason = "internal helper reusing caller scratch buffers to avoid allocations"
 )]
 fn match_nullable_dict_keys<M: RowMask>(
-    levels: &mut LevelDecoder<'_>,
-    indices: &mut HybridDecoder<'_>,
+    levels: &mut BoundLevel<'_>,
+    indices: &mut BoundHybrid<'_>,
     sel: M,
     start_row: usize,
     cache: &DictMaskCache,
@@ -464,8 +464,8 @@ fn match_nullable_dict_keys<M: RowMask>(
 )]
 fn match_dict_keys_impl<M: RowMask>(
     nullable: bool,
-    levels: &mut LevelDecoder<'_>,
-    indices: &mut HybridDecoder<'_>,
+    levels: &mut BoundLevel<'_>,
+    indices: &mut BoundHybrid<'_>,
     sel: M,
     cache: &DictMaskCache,
     scratch_validity: &mut BitBuilder,
@@ -513,8 +513,8 @@ fn match_dict_keys_impl<M: RowMask>(
 )]
 fn match_dict_keys(
     nullable: bool,
-    levels: &mut LevelDecoder<'_>,
-    indices: &mut HybridDecoder<'_>,
+    levels: &mut BoundLevel<'_>,
+    indices: &mut BoundHybrid<'_>,
     n: usize,
     cache: &DictMaskCache,
     scratch_validity: &mut BitBuilder,
@@ -542,8 +542,8 @@ fn match_dict_keys(
 )]
 pub(crate) fn match_dict_keys_selected(
     nullable: bool,
-    levels: &mut LevelDecoder<'_>,
-    indices: &mut HybridDecoder<'_>,
+    levels: &mut BoundLevel<'_>,
+    indices: &mut BoundHybrid<'_>,
     sel: MaskSlice<'_>,
     cache: &DictMaskCache,
     scratch_validity: &mut BitBuilder,
@@ -579,8 +579,8 @@ pub(crate) struct DictMatchCtl<'a> {
 /// `0`).
 #[inline]
 pub(crate) fn match_dict_extent(
-    level_dec: &mut LevelDecoder<'_>,
-    indices: &mut HybridDecoder<'_>,
+    level_dec: &mut BoundLevel<'_>,
+    indices: &mut BoundHybrid<'_>,
     demand: PageExtent<'_>,
     peek: bool,
     ctl: &mut DictMatchCtl<'_>,
@@ -603,42 +603,48 @@ pub(crate) fn match_dict_extent(
         return Ok(skipped);
     }
 
-    let mut cloned;
-    let (level_dec, indices) = if peek {
-        cloned = (level_dec.clone(), indices.clone());
-        (&mut cloned.0, &mut cloned.1)
-    } else {
-        (level_dec, indices)
-    };
-    let consumed = match demand.mask {
-        ExtentMask::Full => match_dict_keys(
-            ctl.nullable,
-            level_dec,
-            indices,
-            demand.len,
-            ctl.cache,
-            ctl.scratch_validity,
-            ctl.scratch_dense,
-            ctl.out,
-        )?,
-        ExtentMask::Masked { active, dead_tail } => {
-            let valid = match_dict_keys_selected(
-                ctl.nullable,
-                level_dec,
-                indices,
-                active,
-                ctl.cache,
-                ctl.scratch_validity,
-                ctl.scratch_dense,
-                ctl.out,
-            )?;
-            if dead_tail > 0 {
-                debug_assert!(demand.is_page_tail);
-                ctl.out.append_n(dead_tail, false);
+    let mut run =
+        |level_dec: &mut BoundLevel<'_>, indices: &mut BoundHybrid<'_>| -> Result<usize> {
+            match demand.mask {
+                ExtentMask::Full => match_dict_keys(
+                    ctl.nullable,
+                    level_dec,
+                    indices,
+                    demand.len,
+                    ctl.cache,
+                    ctl.scratch_validity,
+                    ctl.scratch_dense,
+                    ctl.out,
+                ),
+                ExtentMask::Masked { active, dead_tail } => {
+                    let valid = match_dict_keys_selected(
+                        ctl.nullable,
+                        level_dec,
+                        indices,
+                        active,
+                        ctl.cache,
+                        ctl.scratch_validity,
+                        ctl.scratch_dense,
+                        ctl.out,
+                    )?;
+                    if dead_tail > 0 {
+                        debug_assert!(demand.is_page_tail);
+                        ctl.out.append_n(dead_tail, false);
+                    }
+                    Ok(valid)
+                }
+                ExtentMask::Hole | ExtentMask::Runs { .. } => unreachable!(),
             }
-            valid
-        }
-        ExtentMask::Hole | ExtentMask::Runs { .. } => unreachable!(),
-    };
-    Ok(if peek { 0 } else { consumed })
+        };
+    if peek {
+        let mut forked_levels = level_dec.fork();
+        let mut forked_indices = indices.fork();
+        let _ = run(
+            &mut forked_levels.as_bound(),
+            &mut forked_indices.as_bound(),
+        )?;
+        Ok(0)
+    } else {
+        run(level_dec, indices)
+    }
 }

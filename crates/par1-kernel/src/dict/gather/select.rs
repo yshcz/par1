@@ -7,7 +7,7 @@ use par1_ir::bit::{WordMask, low_bits};
 
 use crate::bitpack::{BitPackedSlice, read_u64_le, unpack_stream_max};
 use crate::buffers::{is_erased_aligned, is_erased_width, reserve};
-use crate::rle::{HybridDecoder, Run};
+use crate::rle::{BoundHybrid, Run};
 use par1_ir::Pod;
 
 use crate::compact::compact_u32_word;
@@ -364,7 +364,7 @@ fn select_packed(
 #[expect(unsafe_code)]
 #[inline(never)]
 fn select_dict_to(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     ops: &SelectOps,
     mask: WordMask<'_>,
     dst: *mut u8,
@@ -443,7 +443,7 @@ fn select_dict_to(
 /// Returns the verified count of selected entries in `mask`, skipping
 /// `indices` immediately when zero rows match.
 #[inline(never)]
-fn prepare_mask(indices: &mut HybridDecoder<'_>, mask: WordMask<'_>) -> Result<usize> {
+fn prepare_mask(indices: &mut BoundHybrid<'_>, mask: WordMask<'_>) -> Result<usize> {
     let len = mask.len();
     if len == 0 {
         return Ok(0);
@@ -471,7 +471,7 @@ fn prepare_mask(indices: &mut HybridDecoder<'_>, mask: WordMask<'_>) -> Result<u
 )]
 unsafe fn select_width_to(
     width: usize,
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: *const u8,
     dict_len: usize,
     allow_lut: bool,
@@ -513,7 +513,7 @@ unsafe fn select_width_to(
 #[cold]
 #[inline(never)]
 fn select_fallback_to<T: Copy>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &[T],
     mask: WordMask<'_>,
     dst: *mut u8,
@@ -538,7 +538,7 @@ fn select_fallback_to<T: Copy>(
 #[expect(unsafe_code)]
 #[inline]
 pub(super) fn select_slice<T: Pod>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &[T],
     mask: WordMask<'_>,
     out: &mut Vec<T>,
@@ -582,7 +582,7 @@ pub(super) fn select_slice<T: Pod>(
 /// Only selected indices are bounds-checked against `dict.len()`. On error,
 /// `out` is left unchanged.
 pub fn select_dict_dense<T: Pod>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &[T],
     mask_words: &[u64],
     mask_bit_offset: usize,
@@ -601,7 +601,7 @@ pub fn select_dict_dense<T: Pod>(
 /// bitmap. Only selected indices are bounds-checked against `dict.len()`. On
 /// error, `out` is left unchanged.
 pub fn select_dict_dense_mask<T: Pod>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &[T],
     mask: WordMask<'_>,
     out: &mut Vec<T>,

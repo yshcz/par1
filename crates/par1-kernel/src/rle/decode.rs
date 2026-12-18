@@ -34,7 +34,7 @@ use par1_ir::bitmap::BitBuilder;
 
 use crate::bitpack::{BitPackedSlice, Lane, low_bits};
 
-/// Run yielded by [`HybridDecoder::for_each_narrow_run`], distinguishing
+/// Run yielded by [`BoundHybrid::for_each_narrow_run`], distinguishing
 /// group-aligned bit-packed slices (`offset == 0`) from residual shifted runs.
 #[derive(Clone, Copy)]
 pub(crate) enum NarrowRun<'a> {
@@ -51,6 +51,16 @@ pub(crate) enum NarrowRun<'a> {
         offset: usize,
         len: usize,
     },
+}
+
+/// Sink driven by [`BoundHybrid::drive_narrow_runs`], separating the hot
+/// inlined full-run callbacks (`rle`, `packed_aligned`) from the rare
+/// mid-run/boundary callback (`packed`) so callers keep hot gather loops
+/// inlined once without duplicating code across boundary paths.
+pub(crate) trait NarrowSink<'a> {
+    fn rle(&mut self, value: u32, len: usize) -> Result<()>;
+    fn packed_aligned(&mut self, data: BitPackedSlice<'a>, len: usize) -> Result<()>;
+    fn packed(&mut self, data: BitPackedSlice<'a>, offset: usize, len: usize) -> Result<()>;
 }
 
 /// The next values of a hybrid stream, as handed out by [`HybridDecoder::next_run`].
@@ -99,7 +109,7 @@ impl Run<'_> {
     }
 }
 
-/// A receiver of values of 1 bit, as [`HybridDecoder::for_each_bit_run`]
+/// A receiver of values of 1 bit, as [`BoundHybrid::for_each_bit_run`]
 /// hands them out.
 pub(crate) trait BitRuns {
     /// `len` copies of `value`.
@@ -109,6 +119,47 @@ pub(crate) trait BitRuns {
     fn bits(&mut self, data: &[u8], offset: usize, len: usize);
 }
 
+/// Outcome returned by a scoped decoder checkpoint
+/// ([`BoundHybrid::checkpoint`], [`crate::levels::BoundLevel::checkpoint`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checkpoint<T> {
+    /// Keep the decoder at its current advanced position and return `T`.
+    Keep(T),
+    /// Rewind to the saved checkpoint, skip `advance` values from it, and
+    /// return `T`.
+    Rewind {
+        /// Number of values to skip from the saved checkpoint.
+        advance: usize,
+        /// Value returned to the caller after rewinding.
+        value: T,
+    },
+}
+
+/// Mutable cursor position inside a hybrid RLE / bit-packing stream,
+/// stored as byte offsets relative to the stream start.
+#[derive(Debug, Clone, Copy)]
+struct HybridCursor {
+    data_pos: usize,
+    rle_left: usize,
+    rle_value: u32,
+    packed_start: usize,
+    packed_len: usize,
+    packed_pos: usize,
+    packed_left: usize,
+}
+
+impl HybridCursor {
+    const EMPTY: Self = Self {
+        data_pos: 0,
+        rle_left: 0,
+        rle_value: 0,
+        packed_start: 0,
+        packed_len: 0,
+        packed_pos: 0,
+        packed_left: 0,
+    };
+}
+
 /// Decoder of a stream of values in the RLE / bit-packing hybrid encoding, without
 /// length prefix, at a fixed bit width of at most 32.
 ///
@@ -116,17 +167,42 @@ pub(crate) trait BitRuns {
 /// the counts it asks for by its batch size.
 #[derive(Debug, Clone)]
 pub struct HybridDecoder<'a> {
-    /// The bytes after the current run.
+    stream: &'a [u8],
+    bit_width: u8,
+    cursor: HybridCursor,
+}
+
+/// Live decoder holding pre-sliced stream state alongside a direct mutable
+/// borrow of its [`HybridState`] cursor, written back once in [`Drop`].
+///
+/// Because the live stream slices, bit width, and cursor borrow travel
+/// together without a separate commit step, swapping, overwriting, or
+/// forgetting a `BoundHybrid` cannot inject cursor state or bit widths across
+/// streams.
+#[derive(Debug)]
+pub struct BoundHybrid<'a> {
+    regs: HybridRegs<'a>,
+    stream: &'a [u8],
+    out: &'a mut HybridCursor,
+}
+
+impl Drop for BoundHybrid<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.regs.write_back(self.stream.len(), self.out);
+    }
+}
+
+/// Live pre-sliced hybrid stream state stored inline in [`BoundHybrid`] so
+/// per-run operations stay free of slice bounds checks and `&mut HybridCursor`
+/// indirection.
+#[derive(Debug, Clone, Copy)]
+struct HybridRegs<'a> {
     data: &'a [u8],
     bit_width: u8,
-    /// Values left in the current RLE run.
     rle_left: usize,
     rle_value: u32,
-    /// The present bytes of the current bit-packed run, the position of its next
-    /// value, and the number of its values left, all of whose bits are in `packed`.
     packed: &'a [u8],
-    /// The stream from the start of the current bit-packed run on: `packed`
-    /// and the bytes after it.
     packed_stream: &'a [u8],
     packed_pos: usize,
     packed_left: usize,
@@ -181,75 +257,69 @@ pub(crate) fn split_length_prefixed<'a>(
         })
 }
 
-impl<'a> HybridDecoder<'a> {
-    /// A decoder of the stream `data` of values of `bit_width` bits.
-    pub fn new(data: &'a [u8], bit_width: u8) -> Result<Self> {
-        if bit_width > 32 {
-            return Err(ParquetError::general_fmt(format_args!(
-                "invalid RLE bit width {bit_width}"
-            )));
+/// Reads a multi-byte ULEB128 run header (first byte has bit 7 set),
+/// returning `(header, bytes_consumed)`.
+#[inline(never)]
+fn read_long_header(data: &[u8]) -> Result<(u32, usize)> {
+    let mut v = 0u64;
+    for (i, &b) in data.iter().take(10).enumerate() {
+        if i == 9 && b > 1 {
+            break;
         }
 
-        // Bit positions within `data` must fit in `usize`
-        if data.len() > usize::MAX / 8 {
-            return Err(ParquetError::general("RLE stream too long"));
-        }
+        v |= u64::from(b & 0x7F) << (7 * i);
 
-        Ok(Self {
+        if b & 0x80 == 0 {
+            let header = u32::try_from(v).map_err(|_| {
+                ParquetError::general_fmt(format_args!("RLE run header {v} exceeds u32"))
+            })?;
+            return Ok((header, i + 1));
+        }
+    }
+
+    if data.len() < 10 && data.iter().all(|&b| b & 0x80 != 0) {
+        Err(eof("a run header ends"))
+    } else {
+        Err(ParquetError::general("RLE run header overflows u64"))
+    }
+}
+
+impl<'a> HybridRegs<'a> {
+    #[inline(always)]
+    fn from_parts(stream: &'a [u8], bit_width: u8, c: HybridCursor) -> Self {
+        let data = &stream[c.data_pos..];
+        let packed_stream = &stream[c.packed_start..];
+        let packed = &packed_stream[..c.packed_len];
+        Self {
             data,
             bit_width,
-            rle_left: 0,
-            rle_value: 0,
-            packed: &[],
-            packed_stream: &[],
-            packed_pos: 0,
-            packed_left: 0,
-        })
-    }
-
-    /// A decoder of the dictionary indices of the values section `data` of an
-    /// `RLE_DICTIONARY` or `PLAIN_DICTIONARY` data page: a byte of bit width,
-    /// then the stream. An empty section, as some writers leave in a page of
-    /// nulls only, holds no indices.
-    pub fn dictionary_indices(data: &'a [u8]) -> Result<Self> {
-        match data.split_first() {
-            Some((&bit_width, stream)) => Self::new(stream, bit_width),
-            None => Self::new(&[], 0),
+            rle_left: c.rle_left,
+            rle_value: c.rle_value,
+            packed,
+            packed_stream,
+            packed_pos: c.packed_pos,
+            packed_left: c.packed_left,
         }
     }
 
-    /// Bit width of each encoded value in this stream.
-    pub fn bit_width(&self) -> u8 {
-        self.bit_width
-    }
-
-    /// Reads a multi-byte ULEB128 run header (first byte has bit 7 set).
-    #[inline(never)]
-    fn read_long_header(&mut self) -> Result<u32> {
-        let mut v = 0u64;
-        for (i, &b) in self.data.iter().take(10).enumerate() {
-            if i == 9 && b > 1 {
-                break;
-            }
-
-            v |= u64::from(b & 0x7F) << (7 * i);
-
-            if b & 0x80 == 0 {
-                self.data = self.data.get(i + 1..).unwrap_or_default();
-                return u32::try_from(v).map_err(|_| {
-                    ParquetError::general_fmt(format_args!("RLE run header {v} exceeds u32"))
-                });
-            }
-        }
-
-        if self.data.len() < 10 && self.data.iter().all(|&b| b & 0x80 != 0) {
-            Err(eof("a run header ends"))
-        } else {
-            Err(ParquetError::general("RLE run header overflows u64"))
+    #[inline(always)]
+    fn snapshot(&self, stream_len: usize) -> HybridCursor {
+        HybridCursor {
+            data_pos: stream_len - self.data.len(),
+            rle_left: self.rle_left,
+            rle_value: self.rle_value,
+            packed_start: stream_len - self.packed_stream.len(),
+            packed_len: self.packed.len(),
+            packed_pos: self.packed_pos,
+            packed_left: self.packed_left,
         }
     }
 
-    /// Starts the next run, or returns `false` at the end of the stream.
+    #[inline(always)]
+    fn write_back(&self, stream_len: usize, cursor: &mut HybridCursor) {
+        *cursor = self.snapshot(stream_len);
+    }
+
     #[inline(always)]
     fn load_run(&mut self) -> Result<bool> {
         let Some((&first, after_first)) = self.data.split_first() else {
@@ -260,7 +330,9 @@ impl<'a> HybridDecoder<'a> {
             self.data = after_first;
             u32::from(first)
         } else {
-            self.read_long_header()?
+            let (h, consumed) = read_long_header(self.data)?;
+            self.data = &self.data[consumed..];
+            h
         };
 
         if header == 0 {
@@ -331,8 +403,8 @@ impl<'a> HybridDecoder<'a> {
         true
     }
 
-    /// Out-of-line RLE payload loader for `bit_width > 8` (`2..=4` bytes).
-    #[inline(never)]
+    /// RLE payload loader for `bit_width > 8` (`2..=4` bytes).
+    #[inline(always)]
     fn load_rle_wide(&mut self, count: u64) -> Result<bool> {
         let nb = self.bit_width.div_ceil(8) as usize;
         let Some((bytes, rest)) = self.data.split_at_checked(nb) else {
@@ -353,54 +425,60 @@ impl<'a> HybridDecoder<'a> {
         Ok(true)
     }
 
-    /// Consumes and returns at most `max` values of the current run, starting the
-    /// next run if the current one is exhausted, or `None` at the end of the
-    /// stream.
-    ///
-    /// A `max` of 0 is an error, so that `None` always means the end. For a
-    /// [`Run::BitPacked`] run, `data` carries both the exact run slice and any
-    /// trailing slack bytes from the input stream.
+    /// Consumes up to `max` values from an active pending bit-packed run
+    /// (`self.packed_left > 0`) without touching run-header decoding.
     #[inline(always)]
-    pub fn next_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
-        if max == 0 {
-            return Err(ParquetError::invalid_input("next run of at most 0 values"));
+    fn take_pending_packed<const W: usize>(
+        &mut self,
+        max: usize,
+    ) -> Result<(BitPackedSlice<'a>, usize, usize)> {
+        debug_assert!(self.packed_left > 0);
+        let len = max.min(self.packed_left);
+        let pos = self.packed_pos;
+        let start = (pos / 8) * W;
+        let end = ((pos + len) * W).div_ceil(8);
+        if end > self.packed.len() {
+            return Err(eof("a bit-packed run ends"));
         }
+        let stream = &self.packed_stream[start..];
+        let data = BitPackedSlice::from_stream(stream, end - start);
+        self.packed_pos = pos + len;
+        self.packed_left -= len;
+        Ok((data, pos % 8, len))
+    }
 
+    #[inline(always)]
+    fn next_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
         loop {
             if self.rle_left > 0 {
                 let len = max.min(self.rle_left);
                 self.rle_left -= len;
-                let run = Run::Rle {
+                return Ok(Some(Run::Rle {
                     value: self.rle_value,
                     len,
-                };
-                return Ok(Some(run));
+                }));
             }
 
             if self.packed_left > 0 {
                 let len = max.min(self.packed_left);
                 let w = self.bit_width as usize;
                 let pos = self.packed_pos;
-
-                // In bounds and without overflow: the bits of the run's values are
-                // all in `packed`, whose length in bits fits in `usize`.
+                // In bounds and without overflow: the bits of the run's values
+                // are all in `packed`, whose length in bits fits in `usize`.
                 let start = pos / 8 * w;
                 let end = ((pos + len) * w).div_ceil(8);
                 if end > self.packed.len() {
                     return Err(eof("a bit-packed run ends"));
                 }
-
-                // `packed` is the front of `packed_stream`, so `start <= end <= packed.len() <= packed_stream.len()`.
                 let stream = &self.packed_stream[start..];
                 let data = BitPackedSlice::from_stream(stream, end - start);
                 self.packed_pos += len;
                 self.packed_left -= len;
-                let run = Run::BitPacked {
+                return Ok(Some(Run::BitPacked {
                     data,
                     offset: pos % 8,
                     len,
-                };
-                return Ok(Some(run));
+                }));
             }
 
             if !self.load_run()? {
@@ -409,283 +487,8 @@ impl<'a> HybridDecoder<'a> {
         }
     }
 
-    /// Consumes up to `n` values from a constant narrow bit width (`W = 1..=8`),
-    /// returning `Ok(true)` if all `n` values were emitted or `Ok(false)` if the
-    /// stream ended early. Keeps the remaining slice cursor in locals across
-    /// completed runs so callers that specialize on `W` avoid per-run struct
-    /// reloads, division/ceil checks, and out-of-line 2-byte header decoding.
     #[inline(always)]
-    pub(crate) fn for_each_narrow_run<const W: usize>(
-        &mut self,
-        n: usize,
-        mut emit: impl FnMut(NarrowRun<'a>) -> Result<()>,
-    ) -> Result<bool> {
-        const { assert!(W >= 1 && W <= 8) };
-        debug_assert_eq!(self.bit_width as usize, W);
-        let mut left = n;
-        if left == 0 {
-            return Ok(true);
-        }
-        if self.rle_left > 0 {
-            let len = left.min(self.rle_left);
-            self.rle_left -= len;
-            emit(NarrowRun::Rle {
-                value: self.rle_value,
-                len,
-            })?;
-            left -= len;
-            if left == 0 {
-                return Ok(true);
-            }
-        }
-        if self.packed_left > 0 {
-            let Some(run) = self.next_run(left)? else {
-                return Ok(false);
-            };
-            match run {
-                Run::Rle { value, len } => {
-                    emit(NarrowRun::Rle { value, len })?;
-                    left -= len;
-                }
-                Run::BitPacked { data, offset, len } => {
-                    if offset == 0 {
-                        emit(NarrowRun::PackedAligned { data, len })?;
-                    } else {
-                        emit(NarrowRun::Packed { data, offset, len })?;
-                    }
-                    left -= len;
-                }
-            }
-            if left == 0 {
-                return Ok(true);
-            }
-        }
-
-        let mut data = self.data;
-        while left > 0 {
-            let Some((&first, after_first)) = data.split_first() else {
-                self.data = data;
-                return Ok(false);
-            };
-            let header = if first & 0x80 == 0 {
-                data = after_first;
-                u32::from(first)
-            } else if let Some((&second, after_second)) = after_first.split_first()
-                && second & 0x80 == 0
-            {
-                data = after_second;
-                u32::from(first & 0x7f) | (u32::from(second) << 7)
-            } else {
-                self.data = data;
-                let h = self.read_long_header()?;
-                data = self.data;
-                h
-            };
-            if header == 0 {
-                self.data = &[];
-                return Ok(false);
-            }
-            let count = u64::from(header >> 1);
-            if header & 1 != 0 {
-                let declared_u64 = count * W as u64;
-                if declared_u64 <= data.len() as u64 {
-                    let declared = declared_u64 as usize;
-                    let values_u64 = count * 8;
-                    if values_u64 <= left as u64 {
-                        let len = values_u64 as usize;
-                        let slice = BitPackedSlice::from_stream(data, declared);
-                        data = &data[declared..];
-                        if let Err(e) = emit(NarrowRun::PackedAligned { data: slice, len }) {
-                            self.data = data;
-                            return Err(e);
-                        }
-                        left -= len;
-                        continue;
-                    }
-                    let (packed, rest) = data.split_at(declared);
-                    self.packed_stream = data;
-                    self.packed = packed;
-                    self.data = rest;
-                    self.packed_pos = left;
-                    self.packed_left = usize::try_from(values_u64).unwrap_or(usize::MAX) - left;
-                    let end = (left * W).div_ceil(8);
-                    let slice = BitPackedSlice::from_stream(self.packed_stream, end);
-                    emit(NarrowRun::PackedAligned {
-                        data: slice,
-                        len: left,
-                    })?;
-                    return Ok(true);
-                }
-                self.data = data;
-                self.load_bitpacked_slow(count, W as u64);
-                while left > 0 {
-                    let Some(run) = self.next_run(left)? else {
-                        return Ok(false);
-                    };
-                    match run {
-                        Run::Rle { value, len } => {
-                            emit(NarrowRun::Rle { value, len })?;
-                            left -= len;
-                        }
-                        Run::BitPacked { data, offset, len } => {
-                            emit(NarrowRun::Packed { data, offset, len })?;
-                            left -= len;
-                        }
-                    }
-                }
-                return Ok(true);
-            }
-
-            let Some((&byte, rest)) = data.split_first() else {
-                self.data = data;
-                return Err(eof("an RLE run value ends"));
-            };
-            let value = u32::from(byte);
-            if W < 8 && value >= (1u32 << W) {
-                self.data = data;
-                return Err(value_too_wide(value, W as u8));
-            }
-            data = rest;
-            let count_usize = usize::try_from(count).unwrap_or(usize::MAX);
-            let len = left.min(count_usize);
-            if let Err(e) = emit(NarrowRun::Rle { value, len }) {
-                self.data = data;
-                return Err(e);
-            }
-            left -= len;
-            if count_usize > len {
-                self.data = data;
-                self.rle_value = value;
-                self.rle_left = count_usize - len;
-                return Ok(true);
-            }
-        }
-        self.data = data;
-        Ok(true)
-    }
-
-    /// Consumes the next `n` values, of bit width 1, handing them to `to` in
-    /// order, as runs of one value and as bits of the stream.
-    ///
-    /// [`Self::next_run`] in one loop over the run headers, which
-    /// keeps the position in the stream in registers: the levels of a column
-    /// with scattered nulls are mostly short runs.
-    ///
-    /// It repeats the run logic of [`Self::load_run`] at bit width 1 (the end
-    /// at a header of 0, empty and cut bit-packed runs, the width of RLE
-    /// values, the run left half-consumed); the test
-    /// `bit_runs_agree_with_the_run_path` of the level decoder drives both
-    /// over the same hostile streams.
-    #[inline(always)]
-    pub(crate) fn for_each_bit_run(&mut self, n: usize, to: &mut impl BitRuns) -> Result<()> {
-        if self.bit_width != 1 {
-            return Err(ParquetError::general_fmt(format_args!(
-                "bit width {} is not 1",
-                self.bit_width
-            )));
-        }
-
-        let mut left = n;
-        // The rest of a run already started
-        while left > 0 && (self.rle_left > 0 || self.packed_left > 0) {
-            let Some(run) = self.next_run(left)? else {
-                return Err(eof_values(n));
-            };
-            match run {
-                Run::Rle { value, len } => to.fill(value != 0, len),
-                Run::BitPacked { data, offset, len } => to.bits(data.stream(), offset, len),
-            }
-            left -= run.len();
-        }
-
-        let mut data = self.data;
-        while left > 0 {
-            let header = match data.split_first() {
-                Some((&b, rest)) if b & 0x80 == 0 => {
-                    data = rest;
-                    u32::from(b)
-                }
-                Some(_) => {
-                    self.data = data;
-                    let header = self.read_long_header()?;
-                    data = self.data;
-                    header
-                }
-                None => break,
-            };
-            // As in `load_run`: a header of 0 ends the stream
-            if header == 0 {
-                data = &[];
-                break;
-            }
-
-            // As in `load_run`, a count that `usize` does not hold (on
-            // targets narrower than 32 bits) is clamped
-            let count = usize::try_from(header >> 1).unwrap_or(usize::MAX);
-            if header & 1 == 1 {
-                // `count` groups of 8 values of a byte each; those whose
-                // bytes are present. `avail * 8` cannot overflow: `avail` is
-                // at most the length of the stream, at most `usize::MAX / 8`
-                // (checked in `new`)
-                let avail = count.min(data.len());
-                let (stream, values) = (data, avail * 8);
-                data = data.get(avail..).unwrap_or_default();
-                if values == 0 {
-                    continue;
-                }
-                let k = values.min(left);
-                to.bits(stream, 0, k);
-                left -= k;
-                if k < values {
-                    self.packed_stream = stream;
-                    self.packed = stream.get(..avail).unwrap_or_default();
-                    self.packed_pos = k;
-                    self.packed_left = values - k;
-                }
-            } else {
-                let Some((&value, rest)) = data.split_first() else {
-                    return Err(eof("an RLE run value ends"));
-                };
-                if value > 1 {
-                    return Err(value_too_wide(value.into(), 1));
-                }
-                data = rest;
-                let k = count.min(left);
-                to.fill(value != 0, k);
-                left -= k;
-                if k < count {
-                    self.rle_value = value.into();
-                    self.rle_left = count - k;
-                }
-            }
-        }
-
-        self.data = data;
-        if left > 0 {
-            return Err(eof_values(n));
-        }
-        Ok(())
-    }
-
-    /// If the next value is in an RLE run, that run's value and number of values
-    /// left. Starts the next run if the current one is exhausted, and consumes no
-    /// value.
-    pub fn peek_rle(&mut self) -> Result<Option<(u32, usize)>> {
-        while self.rle_left == 0 && self.packed_left == 0 {
-            if !self.load_run()? {
-                return Ok(None);
-            }
-        }
-
-        Ok((self.rle_left > 0).then_some((self.rle_value, self.rle_left)))
-    }
-
-    /// Peeks the next run of at most `max` values without consuming it.
-    pub fn peek_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
-        if max == 0 {
-            return Err(ParquetError::invalid_input("peek run of at most 0 values"));
-        }
-
+    fn peek_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
         while self.rle_left == 0 && self.packed_left == 0 {
             if !self.load_run()? {
                 return Ok(None);
@@ -716,6 +519,379 @@ impl<'a> HybridDecoder<'a> {
             offset: pos % 8,
             len,
         }))
+    }
+}
+
+impl<'a> BoundHybrid<'a> {
+    /// Bit width of each encoded value in this stream.
+    #[inline(always)]
+    pub fn bit_width(&self) -> u8 {
+        self.regs.bit_width
+    }
+
+    /// Clones the current stream view and cursor into an independent owned
+    /// [`HybridDecoder`] for read-only lookahead.
+    #[inline(always)]
+    pub fn fork(&self) -> HybridDecoder<'a> {
+        HybridDecoder {
+            stream: self.stream,
+            bit_width: self.regs.bit_width,
+            cursor: self.regs.snapshot(self.stream.len()),
+        }
+    }
+
+    /// Runs `f` with a scoped checkpoint handle of `self`. If `f` returns
+    /// [`Checkpoint::Rewind`] or `Err`, restores this decoder's position to
+    /// the saved checkpoint (and skips `advance` values on `Rewind`).
+    #[inline(always)]
+    pub fn checkpoint<T>(
+        &mut self,
+        f: impl FnOnce(&mut BoundHybrid<'_>) -> Result<Checkpoint<T>>,
+    ) -> Result<T> {
+        self.checkpoint_owned(|mut scoped| f(&mut scoped))
+    }
+
+    #[inline(always)]
+    pub(crate) fn checkpoint_owned<T>(
+        &mut self,
+        f: impl FnOnce(BoundHybrid<'_>) -> Result<Checkpoint<T>>,
+    ) -> Result<T> {
+        let saved_regs = self.regs;
+        let mut cp = saved_regs.snapshot(self.stream.len());
+        let res = {
+            let scoped = BoundHybrid {
+                regs: saved_regs,
+                stream: self.stream,
+                out: &mut cp,
+            };
+            f(scoped)
+        };
+        match res {
+            Ok(Checkpoint::Keep(v)) => {
+                self.regs = HybridRegs::from_parts(self.stream, saved_regs.bit_width, cp);
+                Ok(v)
+            }
+            Ok(Checkpoint::Rewind { advance, value }) => {
+                if advance > 0 {
+                    self.skip(advance)?;
+                }
+                Ok(value)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Consumes and returns at most `max` values of the current run, starting the
+    /// next run if the current one is exhausted, or `None` at the end of the
+    /// stream.
+    #[inline(always)]
+    pub fn next_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
+        if max == 0 {
+            return Err(ParquetError::invalid_input("next run of at most 0 values"));
+        }
+        self.regs.next_run(max)
+    }
+
+    /// Consumes up to `n` values across runs, returning `Ok(true)` if all `n`
+    /// values were emitted or `Ok(false)` if the stream ended early.
+    #[inline(always)]
+    pub(crate) fn for_each_run(
+        &mut self,
+        n: usize,
+        mut emit: impl FnMut(Run<'a>) -> Result<()>,
+    ) -> Result<bool> {
+        let mut left = n;
+        while left > 0 {
+            let Some(run) = self.regs.next_run(left)? else {
+                return Ok(false);
+            };
+            let len = run.len();
+            emit(run)?;
+            left -= len;
+        }
+        Ok(true)
+    }
+
+    /// Consumes up to `n` values from a constant narrow bit width (`W = 1..=8`),
+    /// driving `sink` with inlined `rle`/`packed_aligned` callbacks on the main
+    /// run loop and `packed` on boundary/slow runs. Returns `Ok(true)` if all
+    /// `n` values were emitted or `Ok(false)` if the stream ended early.
+    #[inline(always)]
+    pub(crate) fn drive_narrow_runs<const W: usize>(
+        &mut self,
+        n: usize,
+        sink: &mut impl NarrowSink<'a>,
+    ) -> Result<bool> {
+        const { assert!(W >= 1 && W <= 8) };
+        debug_assert_eq!(self.regs.bit_width as usize, W);
+        let mut left = n;
+        if left == 0 {
+            return Ok(true);
+        }
+        if self.regs.rle_left > 0 {
+            let len = left.min(self.regs.rle_left);
+            self.regs.rle_left -= len;
+            sink.rle(self.regs.rle_value, len)?;
+            left -= len;
+            if left == 0 {
+                return Ok(true);
+            }
+        }
+        if self.regs.packed_left > 0 {
+            let (data, offset, len) = self.regs.take_pending_packed::<W>(left)?;
+            sink.packed(data, offset, len)?;
+            left -= len;
+            if left == 0 {
+                return Ok(true);
+            }
+        }
+
+        let mut data = self.regs.data;
+        while left > 0 {
+            let Some((&first, after_first)) = data.split_first() else {
+                self.regs.data = data;
+                return Ok(false);
+            };
+            let header = if first & 0x80 == 0 {
+                data = after_first;
+                u32::from(first)
+            } else if let Some((&second, after_second)) = after_first.split_first()
+                && second & 0x80 == 0
+            {
+                data = after_second;
+                u32::from(first & 0x7f) | (u32::from(second) << 7)
+            } else {
+                match read_long_header(data) {
+                    Ok((h, consumed)) => {
+                        data = &data[consumed..];
+                        h
+                    }
+                    Err(e) => {
+                        self.regs.data = data;
+                        return Err(e);
+                    }
+                }
+            };
+            if header == 0 {
+                self.regs.data = &[];
+                return Ok(false);
+            }
+            let count = u64::from(header >> 1);
+            if header & 1 != 0 {
+                let declared_u64 = count * W as u64;
+                if declared_u64 <= data.len() as u64 {
+                    let declared = declared_u64 as usize;
+                    let values_u64 = count * 8;
+                    if values_u64 <= left as u64 {
+                        let len = values_u64 as usize;
+                        let slice = BitPackedSlice::from_stream(data, declared);
+                        data = &data[declared..];
+                        if let Err(e) = sink.packed_aligned(slice, len) {
+                            self.regs.data = data;
+                            return Err(e);
+                        }
+                        left -= len;
+                        continue;
+                    }
+                    let (packed, rest) = data.split_at(declared);
+                    self.regs.packed_stream = data;
+                    self.regs.packed = packed;
+                    self.regs.data = rest;
+                    self.regs.packed_pos = left;
+                    self.regs.packed_left =
+                        usize::try_from(values_u64).unwrap_or(usize::MAX) - left;
+                    let end = (left * W).div_ceil(8);
+                    let slice = BitPackedSlice::from_stream(data, end);
+                    sink.packed(slice, 0, left)?;
+                    return Ok(true);
+                }
+                self.regs.data = data;
+                self.regs.load_bitpacked_slow(count, W as u64);
+                if self.regs.packed_left == 0 {
+                    return Ok(false);
+                }
+                let (slice, offset, len) = self.regs.take_pending_packed::<W>(left)?;
+                sink.packed(slice, offset, len)?;
+                return Ok(len == left);
+            }
+
+            let Some((&byte, rest)) = data.split_first() else {
+                self.regs.data = data;
+                return Err(eof("an RLE run value ends"));
+            };
+            let value = u32::from(byte);
+            if W < 8 && value >= (1u32 << W) {
+                self.regs.data = data;
+                return Err(value_too_wide(value, W as u8));
+            }
+            data = rest;
+            let count_usize = usize::try_from(count).unwrap_or(usize::MAX);
+            let len = left.min(count_usize);
+            if let Err(e) = sink.rle(value, len) {
+                self.regs.data = data;
+                return Err(e);
+            }
+            left -= len;
+            if count_usize > len {
+                self.regs.data = data;
+                self.regs.rle_value = value;
+                self.regs.rle_left = count_usize - len;
+                return Ok(true);
+            }
+        }
+        self.regs.data = data;
+        Ok(true)
+    }
+
+    /// Consumes up to `n` values from a constant narrow bit width (`W = 1..=8`),
+    /// returning `Ok(true)` if all `n` values were emitted or `Ok(false)` if the
+    /// stream ended early. Keeps the remaining slice cursor in locals across
+    /// completed runs so callers that specialize on `W` avoid per-run struct
+    /// reloads, division/ceil checks, and out-of-line 2-byte header decoding.
+    #[inline(always)]
+    pub(crate) fn for_each_narrow_run<const W: usize>(
+        &mut self,
+        n: usize,
+        emit: impl FnMut(NarrowRun<'a>) -> Result<()>,
+    ) -> Result<bool> {
+        struct FnSink<F>(F);
+        impl<'a, F: FnMut(NarrowRun<'a>) -> Result<()>> NarrowSink<'a> for FnSink<F> {
+            #[inline(always)]
+            fn rle(&mut self, value: u32, len: usize) -> Result<()> {
+                (self.0)(NarrowRun::Rle { value, len })
+            }
+            #[inline(always)]
+            fn packed_aligned(&mut self, data: BitPackedSlice<'a>, len: usize) -> Result<()> {
+                (self.0)(NarrowRun::PackedAligned { data, len })
+            }
+            #[inline(always)]
+            fn packed(
+                &mut self,
+                data: BitPackedSlice<'a>,
+                offset: usize,
+                len: usize,
+            ) -> Result<()> {
+                if offset == 0 {
+                    (self.0)(NarrowRun::PackedAligned { data, len })
+                } else {
+                    (self.0)(NarrowRun::Packed { data, offset, len })
+                }
+            }
+        }
+        self.drive_narrow_runs::<W>(n, &mut FnSink(emit))
+    }
+
+    /// Consumes the next `n` values, of bit width 1, handing them to `to` in
+    /// order, as runs of one value and as bits of the stream.
+    #[inline(always)]
+    pub(crate) fn for_each_bit_run(&mut self, n: usize, to: &mut impl BitRuns) -> Result<()> {
+        if self.regs.bit_width != 1 {
+            return Err(ParquetError::general_fmt(format_args!(
+                "bit width {} is not 1",
+                self.regs.bit_width
+            )));
+        }
+
+        let mut left = n;
+        // The rest of a run already started
+        while left > 0 && (self.regs.rle_left > 0 || self.regs.packed_left > 0) {
+            let Some(run) = self.regs.next_run(left)? else {
+                return Err(eof_values(n));
+            };
+            match run {
+                Run::Rle { value, len } => to.fill(value != 0, len),
+                Run::BitPacked { data, offset, len } => to.bits(data.stream(), offset, len),
+            }
+            left -= run.len();
+        }
+
+        let mut data = self.regs.data;
+        while left > 0 {
+            let header = match data.split_first() {
+                Some((&b, rest)) if b & 0x80 == 0 => {
+                    data = rest;
+                    u32::from(b)
+                }
+                Some(_) => match read_long_header(data) {
+                    Ok((header, consumed)) => {
+                        data = &data[consumed..];
+                        header
+                    }
+                    Err(e) => {
+                        self.regs.data = data;
+                        return Err(e);
+                    }
+                },
+                None => break,
+            };
+            // As in `load_run`: a header of 0 ends the stream
+            if header == 0 {
+                data = &[];
+                break;
+            }
+
+            let count = usize::try_from(header >> 1).unwrap_or(usize::MAX);
+            if header & 1 == 1 {
+                let avail = count.min(data.len());
+                let (stream, values) = (data, avail * 8);
+                data = data.get(avail..).unwrap_or_default();
+                if values == 0 {
+                    continue;
+                }
+                let k = values.min(left);
+                to.bits(stream, 0, k);
+                left -= k;
+                if k < values {
+                    self.regs.packed_stream = stream;
+                    self.regs.packed = &stream[..avail];
+                    self.regs.packed_pos = k;
+                    self.regs.packed_left = values - k;
+                }
+            } else {
+                let Some((&value, rest)) = data.split_first() else {
+                    self.regs.data = data;
+                    return Err(eof("an RLE run value ends"));
+                };
+                if value > 1 {
+                    self.regs.data = data;
+                    return Err(value_too_wide(value.into(), 1));
+                }
+                data = rest;
+                let k = count.min(left);
+                to.fill(value != 0, k);
+                left -= k;
+                if k < count {
+                    self.regs.rle_value = value.into();
+                    self.regs.rle_left = count - k;
+                }
+            }
+        }
+
+        self.regs.data = data;
+        if left > 0 {
+            return Err(eof_values(n));
+        }
+        Ok(())
+    }
+
+    /// If the next value is in an RLE run, that run's value and number of values
+    /// left. Starts the next run if the current one is exhausted, and consumes no
+    /// value.
+    pub fn peek_rle(&mut self) -> Result<Option<(u32, usize)>> {
+        while self.regs.rle_left == 0 && self.regs.packed_left == 0 {
+            if !self.regs.load_run()? {
+                return Ok(None);
+            }
+        }
+        Ok((self.regs.rle_left > 0).then_some((self.regs.rle_value, self.regs.rle_left)))
+    }
+
+    /// Peeks the next run of at most `max` values without consuming it.
+    pub fn peek_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
+        if max == 0 {
+            return Err(ParquetError::invalid_input("peek run of at most 0 values"));
+        }
+        self.regs.peek_run(max)
     }
 
     /// Appends the next `n` values to `out`; fails if the stream holds fewer.
@@ -757,35 +933,14 @@ impl<'a> HybridDecoder<'a> {
         out: &mut Vec<T>,
         check: impl FnOnce(u32) -> Result<()>,
     ) -> Result<u32> {
-        if self.bit_width > T::MAX_WIDTH {
-            return Err(bit_width_exceeds(self.bit_width, T::MAX_WIDTH));
+        if self.regs.bit_width > T::MAX_WIDTH {
+            return Err(bit_width_exceeds(self.regs.bit_width, T::MAX_WIDTH));
         }
-        struct DecodeFiller<'a, 'b, T: Lane, F, const MAX: bool> {
-            decoder: &'b mut HybridDecoder<'a>,
-            n: usize,
-            check: F,
-            _marker: std::marker::PhantomData<T>,
-        }
-        impl<T: Lane, F: FnOnce(u32) -> Result<()>, const MAX: bool>
-            crate::buffers::InitFiller<T, u32, ParquetError> for DecodeFiller<'_, '_, T, F, MAX>
-        {
-            #[inline(always)]
-            fn fill(self, cursor: &mut crate::buffers::InitCursor<'_, T>) -> Result<u32> {
-                let max = self.decoder.decode_cursor::<T, MAX>(self.n, cursor)?;
-                (self.check)(max)?;
-                Ok(max)
-            }
-        }
-        crate::buffers::try_extend_with_filler(
-            out,
-            n,
-            DecodeFiller::<T, _, MAX> {
-                decoder: self,
-                n,
-                check,
-                _marker: std::marker::PhantomData,
-            },
-        )
+        crate::buffers::try_extend_with(out, n, |cursor| {
+            let max = self.decode_cursor::<T, MAX>(n, cursor)?;
+            check(max)?;
+            Ok(max)
+        })
     }
 
     /// Appends the next `n` values into `cursor`, returning their maximum if
@@ -796,27 +951,26 @@ impl<'a> HybridDecoder<'a> {
         n: usize,
         cursor: &mut crate::buffers::InitCursor<'_, T>,
     ) -> Result<u32> {
-        if self.bit_width > T::MAX_WIDTH {
-            return Err(bit_width_exceeds(self.bit_width, T::MAX_WIDTH));
+        let bw = self.regs.bit_width;
+        if bw > T::MAX_WIDTH {
+            return Err(bit_width_exceeds(bw, T::MAX_WIDTH));
         }
         let mut max = 0;
-        let mut left = n;
-        while left > 0 {
-            let Some(run) = self.next_run(left)? else {
-                return Err(eof_values(n));
-            };
-            let k = run.len().min(left);
+        let complete = self.for_each_run(n, |run| {
             match run {
-                Run::Rle { value, .. } => {
-                    cursor.write_fill(k, T::from_u32(value));
+                Run::Rle { value, len } => {
+                    cursor.write_fill(len, T::from_u32(value));
                     max = max.max(value);
                 }
-                Run::BitPacked { data, offset, .. } => {
-                    let m = T::unpack_stream_cursor::<MAX>(self.bit_width, data, offset, cursor, k);
+                Run::BitPacked { data, offset, len } => {
+                    let m = T::unpack_stream_cursor::<MAX>(bw, data, offset, cursor, len);
                     max = max.max(m);
                 }
             }
-            left -= k;
+            Ok(())
+        })?;
+        if !complete {
+            return Err(eof_values(n));
         }
         Ok(max)
     }
@@ -825,13 +979,11 @@ impl<'a> HybridDecoder<'a> {
     #[inline]
     pub(crate) fn decode_u32_slice_max(&mut self, dst: &mut [u32]) -> Result<u32> {
         let n = dst.len();
+        let bw = self.regs.bit_width;
         let mut max = 0;
         let mut rest = dst;
-        while !rest.is_empty() {
-            let Some(run) = self.next_run(rest.len())? else {
-                return Err(eof_values(n));
-            };
-            let k = run.len().min(rest.len());
+        let complete = self.for_each_run(n, |run| {
+            let k = run.len();
             let (d, tail) = std::mem::take(&mut rest).split_at_mut(k);
             match run {
                 Run::Rle { value, .. } => {
@@ -839,11 +991,15 @@ impl<'a> HybridDecoder<'a> {
                     max = max.max(value);
                 }
                 Run::BitPacked { data, offset, .. } => {
-                    let m = crate::bitpack::unpack_stream_max(self.bit_width, data, offset, d);
+                    let m = crate::bitpack::unpack_stream_max(bw, data, offset, d);
                     max = max.max(m);
                 }
             }
             rest = tail;
+            Ok(())
+        })?;
+        if !complete {
+            return Err(eof_values(n));
         }
         Ok(max)
     }
@@ -851,10 +1007,10 @@ impl<'a> HybridDecoder<'a> {
     /// Appends the next `n` values, of bit width 1, to `out` as bits, and returns how
     /// many are set.
     pub fn decode_bits(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
-        if self.bit_width != 1 {
+        if self.regs.bit_width != 1 {
             return Err(ParquetError::general_fmt(format_args!(
                 "bit width {} is not 1",
-                self.bit_width
+                self.regs.bit_width
             )));
         }
 
@@ -869,28 +1025,23 @@ impl<'a> HybridDecoder<'a> {
 
     fn append_bits(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
         let mut ones = 0;
-        let mut left = n;
-        while left > 0 {
-            let Some(run) = self.next_run(left)? else {
-                return Err(eof_values(n));
-            };
-
+        let complete = self.for_each_run(n, |run| {
             match run {
                 Run::Rle { value, len } => {
                     out.append_n(len, value != 0);
                     ones += if value != 0 { len } else { 0 };
                 }
                 Run::BitPacked { data, offset, len } => {
-                    // `data.data()` holds the `ceil((offset + len) / 8)` bytes both need
                     let bytes = data.data();
                     out.append_packed_range(offset..offset + len, bytes);
                     ones += UnalignedBitChunk::new(bytes, offset, len).count_ones();
                 }
             }
-
-            left -= run.len();
+            Ok(())
+        })?;
+        if !complete {
+            return Err(eof_values(n));
         }
-
         Ok(ones)
     }
 
@@ -898,42 +1049,160 @@ impl<'a> HybridDecoder<'a> {
     pub fn skip(&mut self, n: usize) -> Result<()> {
         let mut left = n;
         while left > 0 {
-            if self.rle_left > 0 {
-                let k = left.min(self.rle_left);
-                self.rle_left -= k;
+            if self.regs.rle_left > 0 {
+                let k = left.min(self.regs.rle_left);
+                self.regs.rle_left -= k;
                 left -= k;
-            } else if self.packed_left > 0 {
-                let k = left.min(self.packed_left);
-                self.packed_pos += k;
-                self.packed_left -= k;
+            } else if self.regs.packed_left > 0 {
+                let k = left.min(self.regs.packed_left);
+                self.regs.packed_pos += k;
+                self.regs.packed_left -= k;
                 left -= k;
-            } else if !self.load_run()? {
+            } else if !self.regs.load_run()? {
                 return Err(eof_values(n));
             }
         }
-
         Ok(())
+    }
+}
+
+impl<'a> HybridDecoder<'a> {
+    /// A decoder of the stream `data` of values of `bit_width` bits.
+    pub fn new(data: &'a [u8], bit_width: u8) -> Result<Self> {
+        if bit_width > 32 {
+            return Err(ParquetError::general_fmt(format_args!(
+                "invalid RLE bit width {bit_width}"
+            )));
+        }
+
+        // Bit positions within `data` must fit in `usize`
+        if data.len() > usize::MAX / 8 {
+            return Err(ParquetError::general("RLE stream too long"));
+        }
+
+        Ok(Self {
+            stream: data,
+            bit_width,
+            cursor: HybridCursor::EMPTY,
+        })
+    }
+
+    /// A decoder of the dictionary indices of the values section `data` of an
+    /// `RLE_DICTIONARY` or `PLAIN_DICTIONARY` data page: a byte of bit width,
+    /// then the stream. An empty section, as some writers leave in a page of
+    /// nulls only, holds no indices.
+    pub fn dictionary_indices(data: &'a [u8]) -> Result<Self> {
+        match data.split_first() {
+            Some((&bit_width, stream)) => Self::new(stream, bit_width),
+            None => Self::new(&[], 0),
+        }
+    }
+
+    /// Bit width of each encoded value in this stream.
+    #[inline(always)]
+    pub fn bit_width(&self) -> u8 {
+        self.bit_width
+    }
+
+    /// Borrows this decoder as a [`BoundHybrid`] over its stream and cursor.
+    #[inline(always)]
+    pub fn as_bound(&mut self) -> BoundHybrid<'_> {
+        BoundHybrid {
+            regs: HybridRegs::from_parts(self.stream, self.bit_width, self.cursor),
+            stream: self.stream,
+            out: &mut self.cursor,
+        }
+    }
+
+    /// Consumes and returns at most `max` values of the current run, starting the
+    /// next run if the current one is exhausted, or `None` at the end of the
+    /// stream.
+    #[inline(always)]
+    pub fn next_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
+        if max == 0 {
+            return Err(ParquetError::invalid_input("next run of at most 0 values"));
+        }
+        let mut regs = HybridRegs::from_parts(self.stream, self.bit_width, self.cursor);
+        let res = regs.next_run(max);
+        regs.write_back(self.stream.len(), &mut self.cursor);
+        res
+    }
+
+    /// If the next value is in an RLE run, that run's value and number of values
+    /// left.
+    #[inline(always)]
+    pub fn peek_rle(&mut self) -> Result<Option<(u32, usize)>> {
+        self.as_bound().peek_rle()
+    }
+
+    /// Peeks the next run of at most `max` values without consuming it.
+    #[inline(always)]
+    pub fn peek_run(&mut self, max: usize) -> Result<Option<Run<'a>>> {
+        if max == 0 {
+            return Err(ParquetError::invalid_input("peek run of at most 0 values"));
+        }
+        let mut regs = HybridRegs::from_parts(self.stream, self.bit_width, self.cursor);
+        let res = regs.peek_run(max);
+        regs.write_back(self.stream.len(), &mut self.cursor);
+        res
+    }
+
+    /// Appends the next `n` values to `out`; fails if the stream holds fewer.
+    #[inline(always)]
+    pub fn decode(&mut self, n: usize, out: &mut Vec<u32>) -> Result<()> {
+        self.as_bound().decode(n, out)
+    }
+
+    /// Appends the next `n` values to `out` and returns their maximum, 0 if `n` is 0.
+    #[inline(always)]
+    pub fn decode_max(&mut self, n: usize, out: &mut Vec<u32>) -> Result<u32> {
+        self.as_bound().decode_max(n, out)
+    }
+
+    /// Appends the next `n` values to `out`, failing if one of them is not below
+    /// `bound`.
+    #[inline(always)]
+    pub fn decode_checked(&mut self, n: usize, bound: u32, out: &mut Vec<u32>) -> Result<()> {
+        self.as_bound().decode_checked(n, bound, out)
+    }
+
+    /// Appends the next `n` values, of a bit width of at most 8, to `out`.
+    #[inline(always)]
+    pub fn decode_u8(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
+        self.as_bound().decode_u8(n, out)
+    }
+
+    /// Appends the next `n` values, of bit width 1, to `out` as bits, and returns how
+    /// many are set.
+    #[inline(always)]
+    pub fn decode_bits(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
+        self.as_bound().decode_bits(n, out)
+    }
+
+    /// Skips the next `n` values; bit-packed values are skipped without unpacking.
+    #[inline(always)]
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        self.as_bound().skip(n)
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn for_each_bit_run(&mut self, n: usize, to: &mut impl BitRuns) -> Result<()> {
+        self.as_bound().for_each_bit_run(n, to)
     }
 }
 
 /// Lifetime-free cursor state for [`HybridDecoder`], storing byte offsets into
 /// an external page buffer rather than borrowing `&'a [u8]`.
 ///
-/// Bind to the backing buffer once per batch or extent via [`Self::bind`] or
-/// [`Self::with_decoder`] so inner loops operate directly on borrowed slice
-/// registers, then commit the updated cursor back on exit.
+/// Bind to the backing buffer via [`Self::bind`] to obtain a [`BoundHybrid`]
+/// that mutates the stored cursor directly.
 #[derive(Debug, Clone)]
 pub struct HybridState {
     stream_start: usize,
     stream_end: usize,
-    data_pos: usize,
     bit_width: u8,
-    rle_left: usize,
-    rle_value: u32,
-    packed_start: usize,
-    packed_len: usize,
-    packed_pos: usize,
-    packed_left: usize,
+    cursor: HybridCursor,
 }
 
 impl HybridState {
@@ -949,18 +1218,11 @@ impl HybridState {
             )));
         };
         let dec = HybridDecoder::new(stream, bit_width)?;
-        let stream_len = stream.len();
         Ok(Self {
             stream_start: range.start,
             stream_end: range.end,
-            data_pos: stream_len - dec.data.len(),
             bit_width: dec.bit_width,
-            rle_left: dec.rle_left,
-            rle_value: dec.rle_value,
-            packed_start: stream_len - dec.packed_stream.len(),
-            packed_len: dec.packed.len(),
-            packed_pos: dec.packed_pos,
-            packed_left: dec.packed_left,
+            cursor: dec.cursor,
         })
     }
 
@@ -986,50 +1248,15 @@ impl HybridState {
     }
 
     /// Binds this cursor state to its owning `buf`, returning a live
-    /// [`HybridDecoder`] over `buf[stream_start..stream_end]`.
+    /// [`BoundHybrid`] over `buf[stream_start..stream_end]`.
     #[inline(always)]
-    pub fn bind<'a>(&self, buf: &'a [u8]) -> HybridDecoder<'a> {
+    pub fn bind<'a>(&'a mut self, buf: &'a [u8]) -> BoundHybrid<'a> {
         let stream = &buf[self.stream_start..self.stream_end];
-        let data = &stream[self.data_pos..];
-        let packed_stream = &stream[self.packed_start..];
-        let packed = &packed_stream[..self.packed_len];
-        HybridDecoder {
-            data,
-            bit_width: self.bit_width,
-            rle_left: self.rle_left,
-            rle_value: self.rle_value,
-            packed,
-            packed_stream,
-            packed_pos: self.packed_pos,
-            packed_left: self.packed_left,
+        BoundHybrid {
+            regs: HybridRegs::from_parts(stream, self.bit_width, self.cursor),
+            stream,
+            out: &mut self.cursor,
         }
-    }
-
-    /// Writes the updated cursor position of `dec` back into `self`.
-    #[inline(always)]
-    pub fn commit(&mut self, dec: HybridDecoder<'_>) {
-        let stream_len = self.stream_end - self.stream_start;
-        self.data_pos = stream_len - dec.data.len();
-        self.rle_left = dec.rle_left;
-        self.rle_value = dec.rle_value;
-        self.packed_start = stream_len - dec.packed_stream.len();
-        self.packed_len = dec.packed.len();
-        self.packed_pos = dec.packed_pos;
-        self.packed_left = dec.packed_left;
-    }
-
-    /// Binds a live [`HybridDecoder`] over `buf`, runs `f`, and commits the
-    /// updated cursor back into `self`.
-    #[inline(always)]
-    pub fn with_decoder<'a, R>(
-        &mut self,
-        buf: &'a [u8],
-        f: impl FnOnce(&mut HybridDecoder<'a>) -> R,
-    ) -> R {
-        let mut dec = self.bind(buf);
-        let res = f(&mut dec);
-        self.commit(dec);
-        res
     }
 }
 
@@ -1956,12 +2183,10 @@ pub(crate) mod tests {
             while pos < n {
                 let step = rng.random_range(1..=19).min(n - pos);
                 if rng.random_bool(0.25) {
-                    state.with_decoder(&framed, |d| d.skip(step)).unwrap();
+                    state.bind(&framed).skip(step).unwrap();
                     got.extend_from_slice(&values[pos..pos + step]);
                 } else {
-                    state
-                        .with_decoder(&framed, |d| d.decode(step, &mut got))
-                        .unwrap();
+                    state.bind(&framed).decode(step, &mut got).unwrap();
                 }
                 pos += step;
             }
@@ -1969,6 +2194,120 @@ pub(crate) mod tests {
         }
         let mut empty = HybridState::dictionary_indices(&[]).unwrap();
         let mut out = Vec::new();
-        assert!(empty.with_decoder(&[], |d| d.decode(1, &mut out)).is_err());
+        assert!(empty.bind(&[]).decode(1, &mut out).is_err());
+    }
+
+    #[test]
+    fn hybrid_bound_swap_replace_checkpoint_and_short_slice() {
+        let mut s1_bytes = Vec::new();
+        rle(&mut s1_bytes, 16, 1, 1);
+        packed(&mut s1_bytes, &[0, 1, 1, 0, 1, 0, 0, 1], 1);
+
+        let mut s2_bytes = Vec::new();
+        rle(&mut s2_bytes, 12, 500, 16);
+        packed(
+            &mut s2_bytes,
+            &[300, 400, 500, 600, 700, 800, 900, 1000],
+            16,
+        );
+
+        let mut st1 = HybridState::new(&s1_bytes, 0..s1_bytes.len(), 1).unwrap();
+        let mut st2 = HybridState::new(&s2_bytes, 0..s2_bytes.len(), 16).unwrap();
+
+        // Swapping two bound decoders swaps (stream, bit_width, cursor) atomically,
+        // so bit-width 16 (with rle_value = 500) cannot leak into bit-width 1 state.
+        {
+            let mut b1 = st1.bind(&s1_bytes);
+            let mut b2 = st2.bind(&s2_bytes);
+            let mut out = Vec::new();
+            b1.decode(4, &mut out).unwrap();
+            assert_eq!(out, [1, 1, 1, 1]);
+            out.clear();
+            b2.decode(5, &mut out).unwrap();
+            assert_eq!(out, [500; 5]);
+
+            std::mem::swap(&mut b1, &mut b2);
+            assert_eq!(b1.bit_width(), 16);
+            assert_eq!(b2.bit_width(), 1);
+            out.clear();
+            b1.decode(7, &mut out).unwrap();
+            assert_eq!(out, [500; 7]);
+            out.clear();
+            b2.decode(12, &mut out).unwrap();
+            assert_eq!(out, [1; 12]);
+        }
+
+        // Replacing `*b1 = b2` leaves `st1` at its prior cursor and advances `st2`.
+        {
+            let mut b1 = st1.bind(&s1_bytes);
+            assert_eq!(b1.bit_width(), 1);
+            let b2 = st2.bind(&s2_bytes);
+            b1 = b2;
+            let mut out = Vec::new();
+            b1.decode(4, &mut out).unwrap();
+            assert_eq!(out, [300, 400, 500, 600]);
+        }
+
+        // Both states retain exact remaining streams and bit widths.
+        let mut tail1 = Vec::new();
+        st1.bind(&s1_bytes).decode(8, &mut tail1).unwrap();
+        assert_eq!(tail1, [0, 1, 1, 0, 1, 0, 0, 1]);
+        let mut tail2 = Vec::new();
+        st2.bind(&s2_bytes).decode(4, &mut tail2).unwrap();
+        assert_eq!(tail2, [700, 800, 900, 1000]);
+
+        // Scoped `checkpoint` handles Keep, Rewind, Err, and `mem::forget` cleanly.
+        let mut st_cp = HybridState::new(&s1_bytes, 0..s1_bytes.len(), 1).unwrap();
+        let mut st_other = HybridState::new(&s2_bytes, 0..s2_bytes.len(), 16).unwrap();
+        {
+            let mut b_cp = st_cp.bind(&s1_bytes);
+            let mut b_other = st_other.bind(&s2_bytes);
+            let rewound = b_cp
+                .checkpoint(|scoped| {
+                    let mut tmp = Vec::new();
+                    scoped.decode(10, &mut tmp)?;
+                    tmp.clear();
+                    b_other.decode(2, &mut tmp)?;
+                    assert_eq!(tmp, [500, 500]);
+                    Ok(Checkpoint::Rewind {
+                        advance: 3,
+                        value: 77usize,
+                    })
+                })
+                .unwrap();
+            assert_eq!(rewound, 77);
+            // `st_cp` was restored to 0 then advanced by 3 (13 ones + 8 packed remain).
+            let mut got = Vec::new();
+            b_cp.decode(13 + 8, &mut got).unwrap();
+            assert_eq!(&got[..13], &[1; 13]);
+            assert_eq!(&got[13..], &[0, 1, 1, 0, 1, 0, 0, 1]);
+            // `st_other` kept its 2 decoded values and still holds 10 more `500`s.
+            let mut got_other = Vec::new();
+            b_other.decode(10, &mut got_other).unwrap();
+            assert_eq!(got_other, [500; 10]);
+        }
+
+        // Forgetting a bound decoder leaves the state at its valid pre-bind cursor.
+        let mut st_forget = HybridState::new(&s1_bytes, 0..s1_bytes.len(), 1).unwrap();
+        {
+            let mut b = st_forget.bind(&s1_bytes);
+            let mut tmp = Vec::new();
+            b.decode(6, &mut tmp).unwrap();
+            assert_eq!(tmp, [1; 6]);
+            std::mem::forget(b);
+        }
+        let mut replay = Vec::new();
+        st_forget.bind(&s1_bytes).decode(16, &mut replay).unwrap();
+        assert_eq!(replay, [1; 16]);
+
+        // Binding a shorter slice panics cleanly on bounds check.
+        let mut short_state = HybridState::new(&s2_bytes, 0..s2_bytes.len(), 16).unwrap();
+        let short_slice = &s2_bytes[..s2_bytes.len() - 1];
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = short_state.bind(short_slice);
+            }))
+            .is_err()
+        );
     }
 }

@@ -87,34 +87,35 @@ impl Utf8Policy {
     }
 }
 
-/// Saved cursor for rewinding a non-dictionary byte stream when the strict
-/// SIMD UTF-8 attempt fails under [`Utf8Policy::Replace`].
-#[expect(
-    clippy::large_enum_variant,
-    reason = "stack-local checkpoint kept unboxed to avoid heap allocation on masked Replace decode"
-)]
-pub(super) enum ValueSnapshot<'a> {
-    Plain(usize),
-    Delta(ByteValues<'a>),
-}
-
-impl<'a> ValueSnapshot<'a> {
-    #[inline]
-    pub(super) fn capture<D>(values: &Values<'a, Indices<'a, D>, ByteValues<'a>>) -> Self {
-        match values {
-            Values::Plain { pos, .. } => Self::Plain(*pos),
-            Values::Other(d) => Self::Delta(d.clone()),
-            Values::Encoded(_) => unreachable!("dictionary entries are repaired on load"),
+/// Runs `f` against a non-dictionary byte stream, rewinding the stream cursor
+/// if `f` returns `Err` (used for [`Utf8Policy::Replace`] fallback after a
+/// strict SIMD attempt fails).
+#[inline]
+pub(super) fn try_with_checkpoint<D, R>(
+    values: &mut Values<'_, Indices<'_, D>, ByteValues<'_>>,
+    f: impl FnOnce(&mut Values<'_, Indices<'_, D>, ByteValues<'_>>) -> Result<R>,
+) -> Result<R> {
+    match values {
+        Values::Plain { data, pos } => {
+            let saved = *pos;
+            let mut v = Values::Plain { data, pos: saved };
+            let res = f(&mut v);
+            if res.is_ok()
+                && let Values::Plain { pos: new_pos, .. } = v
+            {
+                *pos = new_pos;
+            }
+            res
         }
-    }
-
-    #[cold]
-    pub(super) fn restore<D>(self, values: &mut Values<'a, Indices<'a, D>, ByteValues<'a>>) {
-        match (self, values) {
-            (Self::Plain(saved), Values::Plain { pos, .. }) => *pos = saved,
-            (Self::Delta(saved), Values::Other(d)) => *d = saved,
-            _ => unreachable!(),
-        }
+        Values::Other(ByteValues::Length(d)) => d.checkpoint(|scoped| {
+            let mut v = Values::Other(ByteValues::Length(scoped));
+            f(&mut v)
+        }),
+        Values::Other(ByteValues::Bytes(d)) => d.checkpoint(|scoped| {
+            let mut v = Values::Other(ByteValues::Bytes(scoped));
+            f(&mut v)
+        }),
+        Values::Encoded(_) => unreachable!("dictionary entries are repaired on load"),
     }
 }
 

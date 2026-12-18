@@ -491,8 +491,8 @@ fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
                     let mut out = BitBuilder::new(rows);
                     let consumed = match_dict_keys_selected(
                         nullable,
-                        &mut levels,
-                        &mut indices,
+                        &mut levels.as_bound(),
+                        &mut indices.as_bound(),
                         sel,
                         &cache,
                         &mut sv,
@@ -545,8 +545,8 @@ fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
     let mut out = BitBuilder::new(192);
     match_dict_keys_selected(
         false,
-        &mut levels,
-        &mut indices,
+        &mut levels.as_bound(),
+        &mut indices.as_bound(),
         sel_ok,
         &cache,
         &mut sv,
@@ -565,8 +565,8 @@ fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
     assert!(
         match_dict_keys_selected(
             false,
-            &mut levels,
-            &mut indices,
+            &mut levels.as_bound(),
+            &mut indices.as_bound(),
             sel_oob,
             &cache,
             &mut sv,
@@ -604,8 +604,8 @@ fn eval_dict_keys_selected_nullable_sparse_dense_and_oob_contract() {
                 let mut out = BitBuilder::new(len);
                 let consumed = match_dict_keys_selected(
                     false,
-                    &mut levels,
-                    &mut indices,
+                    &mut levels.as_bound(),
+                    &mut indices.as_bound(),
                     sel_sub,
                     &bin_cache,
                     &mut sv,

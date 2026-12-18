@@ -3,7 +3,7 @@
 //!
 //! A Parquet dictionary-encoded column stores unique values once in a
 //! dictionary page and encodes each data page as a stream of `u32` indices
-//! (RLE / bit-packed via [`HybridDecoder`]). This module turns those indices
+//! (RLE / bit-packed via [`BoundHybrid`]). This module turns those indices
 //! back into materialized column buffers across three dictionary layouts:
 //!
 //! - **Fixed-width primitives** (`&[T]`): erased by scalar byte width
@@ -21,7 +21,7 @@
 //!   and applying any non-zero buffer-index shift in an L1-hot pass.
 //!
 //! Every entry point comes in two input shapes — fused directly over a
-//! [`HybridDecoder`] (`decode_dict*`, plus `select_dict_*` in `select` for
+//! [`BoundHybrid`] (`decode_dict*`, plus `select_dict_*` in `select` for
 //! bitmask-selected rows) or over a pre-unpacked `&[u32]` slice (`gather*`).
 //!
 //! To keep inner loops branch- and bounds-check-free without losing safety:
@@ -40,7 +40,7 @@ use par1_ir::{BitSlice, Pod};
 
 use crate::bitpack::{BitPackedSlice, Lane, read_u64_le, with_bit_width};
 use crate::buffers::{InitCursor, is_erased_aligned, is_erased_width, reserve};
-use crate::rle::{HybridDecoder, NarrowRun, Run};
+use crate::rle::{BoundHybrid, NarrowRun, Run};
 use crate::spread::{checked_dense, exact_mask, scatter, scatter_with_default};
 
 mod bytes;
@@ -134,7 +134,7 @@ impl<'a> CheckedKeys<'a> {
     /// verifying that every decoded index is strictly below `dict_len`.
     #[inline(never)]
     fn decode_block(
-        indices: &mut HybridDecoder<'_>,
+        indices: &mut BoundHybrid<'_>,
         dict_len: usize,
         block: &'a mut [u32],
     ) -> Result<Self> {
@@ -749,7 +749,7 @@ unsafe fn gather_packed_narrow<U: Copy>(
 #[inline(never)]
 #[expect(unsafe_code)]
 unsafe fn decode_to_narrow_width<U: Copy, const W: usize, const CHECKED: bool>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: *const U,
     dict_len: usize,
     mut dst: *mut U,
@@ -839,7 +839,7 @@ unsafe fn decode_to_narrow_width<U: Copy, const W: usize, const CHECKED: bool>(
 
 #[expect(unsafe_code)]
 unsafe fn decode_to_narrow<U: Copy>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     bit_width: u8,
     dict: *const U,
     dict_len: usize,
@@ -869,7 +869,7 @@ unsafe fn decode_to_narrow<U: Copy>(
 #[inline(never)]
 #[expect(unsafe_code)]
 unsafe fn decode_to_unit<U: Copy>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: *const U,
     dict_len: usize,
     allow_lut: bool,
@@ -918,7 +918,7 @@ unsafe fn decode_to_unit<U: Copy>(
 #[inline(never)]
 #[expect(unsafe_code)]
 unsafe fn decode_to_with<U: Copy, G: BlockGather<U>>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: *const U,
     dict_len: usize,
     gather: G,
@@ -927,17 +927,13 @@ unsafe fn decode_to_with<U: Copy, G: BlockGather<U>>(
 ) -> Result<()> {
     let bit_width = indices.bit_width();
     let mut block = [const { MaybeUninit::<u32>::uninit() }; BLOCK];
-    let mut left = n;
-    while left > 0 {
-        let Some(run) = indices.next_run(left)? else {
-            return Err(eof(n));
-        };
-        let k = run.len().min(left);
+    let complete = indices.for_each_run(n, |run| {
+        let k = run.len();
         match run {
             Run::Rle { value, .. } => {
                 // SAFETY: [caller] `dict` is readable for `dict_len` entries.
                 let v = unsafe { get_unit(dict, dict_len, value)? };
-                // SAFETY: [caller] `dst` is writable for `left >= k` entries.
+                // SAFETY: [caller] `dst` is writable for remaining `>= k` entries.
                 unsafe { fill_unit(dst, k, v) };
             }
             Run::BitPacked { data, offset, .. } => {
@@ -949,9 +945,12 @@ unsafe fn decode_to_with<U: Copy, G: BlockGather<U>>(
                 }
             }
         }
-        // SAFETY: [local] `k <= left`.
+        // SAFETY: [local] total `k` emitted across callbacks is at most `n`.
         dst = unsafe { dst.add(k) };
-        left -= k;
+        Ok(())
+    })?;
+    if !complete {
+        return Err(eof(n));
     }
     Ok(())
 }
@@ -1084,7 +1083,7 @@ unsafe fn gather_spaced_unit<U: Copy>(
 )]
 #[expect(unsafe_code)]
 unsafe fn decode_spaced_unit<U: Copy>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: *const U,
     dict_len: usize,
     allow_lut: bool,
@@ -1252,7 +1251,7 @@ unsafe fn gather_spaced_width(
 #[expect(unsafe_code)]
 unsafe fn decode_width(
     width: usize,
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: *const u8,
     dict_len: usize,
     allow_lut: bool,
@@ -1333,7 +1332,7 @@ unsafe fn decode_width(
 #[expect(unsafe_code)]
 unsafe fn decode_spaced_width(
     width: usize,
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: *const u8,
     dict_len: usize,
     allow_lut: bool,
@@ -1386,7 +1385,7 @@ fn gather_fallback<T: Copy>(dict: &[T], keys: CheckedKeys<'_>, dst: &mut [MaybeU
 #[inline(never)]
 #[expect(unsafe_code)]
 fn decode_fallback<T: Copy>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &[T],
     dst: &mut [MaybeUninit<T>],
 ) -> Result<()> {
@@ -1404,7 +1403,7 @@ fn decode_fallback<T: Copy>(
 #[cold]
 #[inline(never)]
 fn decode_spaced_fallback<T: Copy + Default>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &[T],
     validity: &BitSlice<'_>,
     dst: &mut [MaybeUninit<T>],
@@ -1500,7 +1499,7 @@ pub fn gather_spaced<T: Pod + Default>(
 /// `dict` to `out`.
 #[expect(unsafe_code)]
 pub fn decode_dict<T: Pod>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &[T],
     n: usize,
     out: &mut Vec<T>,
@@ -1535,7 +1534,7 @@ pub fn decode_dict<T: Pod>(
 /// a null slot.
 #[expect(unsafe_code)]
 pub fn decode_dict_spaced<T: Pod + Default>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &[T],
     validity: &BitSlice<'_>,
     out: &mut Vec<T>,
@@ -1586,7 +1585,7 @@ pub fn decode_dict_spaced<T: Pod + Default>(
 /// if `width` is 0.
 #[expect(unsafe_code)]
 pub fn decode_dict_fixed(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &[u8],
     width: usize,
     n: usize,
@@ -1809,7 +1808,7 @@ pub fn gather_views(
 /// to `out`, their buffer indices shifted as in [`gather_views`].
 #[expect(unsafe_code)]
 pub fn decode_dict_views(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &ViewDictionary,
     shift: u32,
     n: usize,
@@ -1854,7 +1853,7 @@ pub fn decode_dict_views(
 /// valid slot, and the empty view at a null slot.
 #[expect(unsafe_code)]
 pub fn decode_dict_views_spaced(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &ViewDictionary,
     shift: u32,
     validity: &BitSlice<'_>,
@@ -1892,7 +1891,7 @@ pub fn decode_dict_views_spaced(
 /// Only selected indices are bounds-checked against `dict.len()`. On error,
 /// `out` is left unchanged.
 pub fn select_dict_views_dense(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &ViewDictionary,
     shift: u32,
     mask_words: &[u64],
@@ -1912,7 +1911,7 @@ pub fn select_dict_views_dense(
 /// bitmap. Only selected indices are bounds-checked against `dict.len()`. On
 /// error, `out` is left unchanged.
 pub fn select_dict_views_dense_mask(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &ViewDictionary,
     shift: u32,
     mask: WordMask<'_>,

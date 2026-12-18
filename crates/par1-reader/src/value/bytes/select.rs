@@ -14,7 +14,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBuilder;
 use par1_kernel::bitpack::{low_bits, read_u64_le};
-use par1_kernel::levels::LevelDecoder;
+use par1_kernel::levels::{BoundLevel, Checkpoint};
 
 use super::plain_source::{
     FrameEof, PlainFrameCursor, PlainSource, SliceSource, plain_eof_error, try_read_frame,
@@ -28,7 +28,7 @@ use crate::value::{Batch, ByteValues, DictEmit, nth_set_in_mask};
 #[inline]
 fn skip_gap<S: PlainSource>(
     nullable: bool,
-    levels: &mut LevelDecoder<'_>,
+    levels: &mut BoundLevel<'_>,
     source: &mut S,
     pos: &mut usize,
     gap: usize,
@@ -47,20 +47,20 @@ fn skip_gap<S: PlainSource>(
     Ok(())
 }
 
-/// Rewinds `levels` to `saved` advanced by `advance` rows after an early stop.
-#[inline]
-fn rewind_levels<'a>(
-    levels: &mut LevelDecoder<'a>,
-    saved: Option<LevelDecoder<'a>>,
-    advance: usize,
-) -> Result<()> {
-    if let Some(mut lv) = saved {
-        if advance > 0 {
-            lv.skip(advance)?;
+/// Checkpoints `levels` only when `CAN_STOP` is enabled, compiling away cursor
+/// snapshotting on non-stopping sinks.
+#[inline(always)]
+fn maybe_checkpoint<const CAN_STOP: bool, T>(
+    levels: &mut BoundLevel<'_>,
+    f: impl FnOnce(&mut BoundLevel<'_>) -> Result<Checkpoint<T>>,
+) -> Result<T> {
+    if CAN_STOP {
+        levels.checkpoint(f)
+    } else {
+        match f(levels)? {
+            Checkpoint::Keep(v) | Checkpoint::Rewind { value: v, .. } => Ok(v),
         }
-        *levels = lv;
     }
-    Ok(())
 }
 
 /// Value-space sink driven by [`select_plain_values`].
@@ -140,7 +140,7 @@ fn select_plain_values<S: PlainSource, K: PlainValueSink, const CAN_STOP: bool>(
 #[expect(clippy::too_many_arguments, reason = "shared selective scan state")]
 fn select_plain_with_sink<S: PlainSource, K: PlainSelectSink, const CAN_STOP: bool>(
     nullable: bool,
-    levels: &mut LevelDecoder<'_>,
+    levels: &mut BoundLevel<'_>,
     source: &mut S,
     pos: &mut usize,
     sel: &MaskSlice<'_>,
@@ -168,101 +168,114 @@ fn select_plain_with_sink<S: PlainSource, K: PlainSelectSink, const CAN_STOP: bo
         let mut run_row = run.start;
         while run_row < run.end {
             let rem = run.end - run_row;
-            let saved_levels = CAN_STOP.then(|| levels.clone());
-            let all_valid = levels.skip_max_runs(rem)?;
-            if all_valid > 0 {
-                if let Some(stop_at) = sink.emit_valid_run(source, pos, all_valid)? {
-                    debug_assert!(CAN_STOP, "non-stopping PlainSelectSink returned early");
-                    if stop_at > 0 {
-                        batch.valid(stop_at);
-                    }
-                    if CAN_STOP {
-                        rewind_levels(levels, saved_levels, stop_at)?;
-                        return Ok(run_row + stop_at);
-                    }
-                }
-                batch.valid(all_valid);
-                run_row += all_valid;
-                continue;
-            }
-
-            let chunk_rows = rem.min(64);
-            scratch.truncate(0);
-            let nulls = levels.decode_validity(chunk_rows, scratch)?;
-            if nulls == chunk_rows {
-                if let Some(stop_at) = sink.emit_null_run(chunk_rows)? {
-                    debug_assert!(CAN_STOP, "non-stopping PlainSelectSink returned early");
-                    if stop_at > 0 {
-                        batch.null(stop_at);
-                    }
-                    if CAN_STOP {
-                        rewind_levels(levels, saved_levels, stop_at)?;
-                        return Ok(run_row + stop_at);
-                    }
-                }
-                batch.null(chunk_rows);
-                run_row += chunk_rows;
-                continue;
-            }
-            if nulls == 0 {
-                if let Some(stop_at) = sink.emit_valid_run(source, pos, chunk_rows)? {
-                    debug_assert!(CAN_STOP, "non-stopping PlainSelectSink returned early");
-                    if stop_at > 0 {
-                        batch.valid(stop_at);
-                    }
-                    if CAN_STOP {
-                        rewind_levels(levels, saved_levels, stop_at)?;
-                        return Ok(run_row + stop_at);
-                    }
-                }
-                batch.valid(chunk_rows);
-                run_row += chunk_rows;
-                continue;
-            }
-
-            let v_word = read_u64_le(scratch.as_slice(), 0) & low_bits(chunk_rows as u32);
-            if CAN_STOP {
-                let mut out_valid_word = 0u64;
-                let mut out_count = 0usize;
-                let mut stopped_at: Option<usize> = None;
-                for i in 0..chunk_rows {
-                    if ((v_word >> i) & 1) == 0 {
-                        if matches!(sink.emit_null()?, DictEmit::Stop) {
-                            stopped_at = Some(i);
-                            break;
+            let stop_row = maybe_checkpoint::<CAN_STOP, _>(levels, |levels| {
+                let all_valid = levels.skip_max_runs(rem)?;
+                if all_valid > 0 {
+                    if let Some(stop_at) = sink.emit_valid_run(source, pos, all_valid)? {
+                        debug_assert!(CAN_STOP, "non-stopping PlainSelectSink returned early");
+                        if stop_at > 0 {
+                            batch.valid(stop_at);
                         }
-                        out_count += 1;
-                    } else {
-                        match sink.emit_valid_one(source, pos)? {
-                            DictEmit::Continue => {
-                                out_valid_word |= 1u64 << out_count;
-                                out_count += 1;
-                            }
-                            DictEmit::Stop => {
+                        if CAN_STOP {
+                            return Ok(Checkpoint::Rewind {
+                                advance: stop_at,
+                                value: Some(run_row + stop_at),
+                            });
+                        }
+                    }
+                    batch.valid(all_valid);
+                    run_row += all_valid;
+                    return Ok(Checkpoint::Keep(None));
+                }
+
+                let chunk_rows = rem.min(64);
+                scratch.truncate(0);
+                let nulls = levels.decode_validity(chunk_rows, scratch)?;
+                if nulls == chunk_rows {
+                    if let Some(stop_at) = sink.emit_null_run(chunk_rows)? {
+                        debug_assert!(CAN_STOP, "non-stopping PlainSelectSink returned early");
+                        if stop_at > 0 {
+                            batch.null(stop_at);
+                        }
+                        if CAN_STOP {
+                            return Ok(Checkpoint::Rewind {
+                                advance: stop_at,
+                                value: Some(run_row + stop_at),
+                            });
+                        }
+                    }
+                    batch.null(chunk_rows);
+                    run_row += chunk_rows;
+                    return Ok(Checkpoint::Keep(None));
+                }
+                if nulls == 0 {
+                    if let Some(stop_at) = sink.emit_valid_run(source, pos, chunk_rows)? {
+                        debug_assert!(CAN_STOP, "non-stopping PlainSelectSink returned early");
+                        if stop_at > 0 {
+                            batch.valid(stop_at);
+                        }
+                        if CAN_STOP {
+                            return Ok(Checkpoint::Rewind {
+                                advance: stop_at,
+                                value: Some(run_row + stop_at),
+                            });
+                        }
+                    }
+                    batch.valid(chunk_rows);
+                    run_row += chunk_rows;
+                    return Ok(Checkpoint::Keep(None));
+                }
+
+                let v_word = read_u64_le(scratch.as_slice(), 0) & low_bits(chunk_rows as u32);
+                if CAN_STOP {
+                    let mut out_valid_word = 0u64;
+                    let mut out_count = 0usize;
+                    let mut stopped_at: Option<usize> = None;
+                    for i in 0..chunk_rows {
+                        if ((v_word >> i) & 1) == 0 {
+                            if matches!(sink.emit_null()?, DictEmit::Stop) {
                                 stopped_at = Some(i);
                                 break;
                             }
+                            out_count += 1;
+                        } else {
+                            match sink.emit_valid_one(source, pos)? {
+                                DictEmit::Continue => {
+                                    out_valid_word |= 1u64 << out_count;
+                                    out_count += 1;
+                                }
+                                DictEmit::Stop => {
+                                    stopped_at = Some(i);
+                                    break;
+                                }
+                            }
                         }
                     }
-                }
-                if out_count > 0 {
-                    batch.append_word(out_valid_word, out_count);
-                }
-                if let Some(stop_bit) = stopped_at {
-                    rewind_levels(levels, saved_levels, stop_bit)?;
-                    return Ok(run_row + stop_bit);
-                }
-            } else {
-                for i in 0..chunk_rows {
-                    if ((v_word >> i) & 1) == 0 {
-                        let _ = sink.emit_null()?;
-                    } else {
-                        let _ = sink.emit_valid_one(source, pos)?;
+                    if out_count > 0 {
+                        batch.append_word(out_valid_word, out_count);
                     }
+                    if let Some(stop_bit) = stopped_at {
+                        return Ok(Checkpoint::Rewind {
+                            advance: stop_bit,
+                            value: Some(run_row + stop_bit),
+                        });
+                    }
+                } else {
+                    for i in 0..chunk_rows {
+                        if ((v_word >> i) & 1) == 0 {
+                            let _ = sink.emit_null()?;
+                        } else {
+                            let _ = sink.emit_valid_one(source, pos)?;
+                        }
+                    }
+                    batch.append_word(v_word, chunk_rows);
                 }
-                batch.append_word(v_word, chunk_rows);
+                run_row += chunk_rows;
+                Ok(Checkpoint::Keep(None))
+            })?;
+            if let Some(stopped) = stop_row {
+                return Ok(stopped);
             }
-            run_row += chunk_rows;
         }
         row_pos = run.end;
     }
@@ -387,7 +400,7 @@ impl<F: FnMut(Option<(usize, &[u8])>) -> Result<DictEmit>> PlainSelectSink for E
 pub(super) fn select_plain_bytes(
     nullable: bool,
     validate_utf8: bool,
-    levels: &mut LevelDecoder<'_>,
+    levels: &mut BoundLevel<'_>,
     data: &[u8],
     pos: &mut usize,
     sel: &MaskSlice<'_>,
@@ -497,7 +510,7 @@ impl PlainSelectSink for DirectPackSink<'_, '_> {
 )]
 pub(super) fn select_plain_views_direct_pack_from<S: PlainSource>(
     nullable: bool,
-    levels: &mut LevelDecoder<'_>,
+    levels: &mut BoundLevel<'_>,
     source: &mut S,
     pos: &mut usize,
     sel: &MaskSlice<'_>,

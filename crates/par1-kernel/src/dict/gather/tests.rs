@@ -1,6 +1,6 @@
 use super::*;
 use crate::plain::decode_bytes::decode_views;
-use crate::rle::{encode_hybrid, foreign_stream, key_bit_width};
+use crate::rle::{HybridDecoder, encode_hybrid, foreign_stream, key_bit_width};
 use crate::spread::tests::random_validity;
 use crate::test_sizes::{StdRng, lengths, or_miri, random_bytes};
 use arrow_array::{Array, BinaryArray, BinaryViewArray};
@@ -72,8 +72,8 @@ fn narrow_u8_u16_short_and_unaligned_runs_match_model() {
                         let split = split.min(n);
                         let mut dec = HybridDecoder::new(&stream, bw).unwrap();
                         let mut out = Vec::new();
-                        decode_dict(&mut dec, &dict, split, &mut out).unwrap();
-                        decode_dict(&mut dec, &dict, n - split, &mut out).unwrap();
+                        decode_dict(&mut dec.as_bound(), &dict, split, &mut out).unwrap();
+                        decode_dict(&mut dec.as_bound(), &dict, n - split, &mut out).unwrap();
                         assert_eq!(out, want, "bw={bw} dict_len={dict_len} n={n} split={split}");
                     }
                     if dict_len < full && n > 0 {
@@ -83,7 +83,7 @@ fn narrow_u8_u16_short_and_unaligned_runs_match_model() {
                         encode_hybrid(&bad, bw, &mut stream).unwrap();
                         let mut dec = HybridDecoder::new(&stream, bw).unwrap();
                         let mut out = Vec::new();
-                        assert!(decode_dict(&mut dec, &dict, n, &mut out).is_err());
+                        assert!(decode_dict(&mut dec.as_bound(), &dict, n, &mut out).is_err());
                     }
                 }
             }
@@ -120,7 +120,7 @@ fn narrow_wide_units_cover_rle_fill_lengths_and_two_byte_headers() {
                     let mut pos = 0;
                     while pos < indices.len() {
                         let take = chunk.min(indices.len() - pos);
-                        decode_dict(&mut dec, &dict, take, &mut out).unwrap();
+                        decode_dict(&mut dec.as_bound(), &dict, take, &mut out).unwrap();
                         pos += take;
                     }
                     assert_eq!(out, want, "bw={bw} dict_len={dict_len} chunk={chunk}");
@@ -151,8 +151,8 @@ fn fixed_matches_model() {
         let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
         let split = rng.random_range(0..=n);
         let mut out = vec![1i64];
-        decode_dict(&mut dec, &dict, split, &mut out).unwrap();
-        decode_dict(&mut dec, &dict, n - split, &mut out).unwrap();
+        decode_dict(&mut dec.as_bound(), &dict, split, &mut out).unwrap();
+        decode_dict(&mut dec.as_bound(), &dict, n - split, &mut out).unwrap();
         assert_eq!(out[1..], want);
 
         if n > 0 {
@@ -165,7 +165,7 @@ fn fixed_matches_model() {
             assert!(gather(&dict[..0], &indices, &mut out).is_err());
             let short = &dict[..*indices.iter().max().unwrap() as usize];
             let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
-            assert!(decode_dict(&mut dec, short, n, &mut out).is_err());
+            assert!(decode_dict(&mut dec.as_bound(), short, n, &mut out).is_err());
             assert_eq!(out, [1]);
         }
     }
@@ -192,7 +192,7 @@ fn spaced_matches_model() {
         let (stream, bit_width) = encoded(&indices, dict.len());
         let mut out = vec![9];
         let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
-        decode_dict_spaced(&mut dec, &dict, &validity, &mut out).unwrap();
+        decode_dict_spaced(&mut dec.as_bound(), &dict, &validity, &mut out).unwrap();
         assert_eq!(out[1..], want);
 
         if !indices.is_empty() {
@@ -203,7 +203,7 @@ fn spaced_matches_model() {
             let short = &dict[..*indices.iter().max().unwrap() as usize];
             let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
             let mut out = vec![9];
-            assert!(decode_dict_spaced(&mut dec, short, &validity, &mut out).is_err());
+            assert!(decode_dict_spaced(&mut dec.as_bound(), short, &validity, &mut out).is_err());
             assert_eq!(out, [9]);
         }
     }
@@ -275,14 +275,15 @@ fn avx2_bytes_match_portable() {
         let mut d1 = HybridDecoder::new(&stream, bit_width).unwrap();
         let mut d2 = HybridDecoder::new(&stream, bit_width).unwrap();
         let parts = offsets_dict.parts();
-        let a = bytes::gather_dict_bytes(&mut d1, parts, n, limit, &mut o1, &mut v1);
+        let a = bytes::gather_dict_bytes(&mut d1.as_bound(), parts, n, limit, &mut o1, &mut v1);
         #[expect(
             unsafe_code,
             reason = "test invokes AVX2 gather directly after detection"
         )]
         // SAFETY: [cpu-feature] AVX2 was checked above.
-        let b =
-            unsafe { bytes::gather_dict_bytes_avx2(&mut d2, parts, n, limit, &mut o2, &mut v2) };
+        let b = unsafe {
+            bytes::gather_dict_bytes_avx2(&mut d2.as_bound(), parts, n, limit, &mut o2, &mut v2)
+        };
         assert_eq!(a.ok(), b.ok());
         assert_eq!((o1, v1), (o2, v2));
     }
@@ -318,7 +319,7 @@ fn equal_width_bytes_match_model() {
             let (mut offsets, mut values) = (vec![0i32, 3], vec![1u8, 2, 3]);
             for k in [split, n - split] {
                 let taken = decode_dict_bytes(
-                    &mut dec,
+                    &mut dec.as_bound(),
                     &offsets_dict,
                     k,
                     usize::MAX,
@@ -334,12 +335,18 @@ fn equal_width_bytes_match_model() {
             let limit = rng.random_range(0..=n * width + 1);
             let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
             let (mut offsets, mut values) = (Vec::<i64>::new(), Vec::new());
-            let taken =
-                decode_dict_bytes(&mut dec, &offsets_dict, n, limit, &mut offsets, &mut values)
-                    .unwrap();
+            let taken = decode_dict_bytes(
+                &mut dec.as_bound(),
+                &offsets_dict,
+                n,
+                limit,
+                &mut offsets,
+                &mut values,
+            )
+            .unwrap();
             assert_eq!(taken, n.min(limit / width));
             let rest = decode_dict_bytes(
-                &mut dec,
+                &mut dec.as_bound(),
                 &offsets_dict,
                 n - taken,
                 usize::MAX,
@@ -357,7 +364,7 @@ fn equal_width_bytes_match_model() {
                 let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
                 let (mut offsets, mut values) = (vec![0i32, 3], vec![1u8, 2, 3]);
                 let r = decode_dict_bytes(
-                    &mut dec,
+                    &mut dec.as_bound(),
                     &offsets_dict,
                     n,
                     usize::MAX,
@@ -411,7 +418,7 @@ fn bytes_match_model() {
         let (mut offsets, mut values) = (Vec::<i64>::new(), Vec::new());
         for k in [split, n - split] {
             let taken = decode_dict_bytes(
-                &mut dec,
+                &mut dec.as_bound(),
                 &offsets_dict,
                 k,
                 usize::MAX,
@@ -434,8 +441,15 @@ fn bytes_match_model() {
 
         let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
         let mut views = vec![0];
-        decode_dict_views(&mut dec, &views_dict, shift, split, &mut views).unwrap();
-        decode_dict_views(&mut dec, &views_dict, shift, n - split, &mut views).unwrap();
+        decode_dict_views(&mut dec.as_bound(), &views_dict, shift, split, &mut views).unwrap();
+        decode_dict_views(
+            &mut dec.as_bound(),
+            &views_dict,
+            shift,
+            n - split,
+            &mut views,
+        )
+        .unwrap();
         assert_eq!(view_values(&views[1..], &buffers), want);
 
         let len = rng.random_range(0..600);
@@ -445,7 +459,14 @@ fn bytes_match_model() {
         let (stream, bit_width) = encoded(&indices, dict.len());
         let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
         let mut views = Vec::new();
-        decode_dict_views_spaced(&mut dec, &views_dict, shift, &validity, &mut views).unwrap();
+        decode_dict_views_spaced(
+            &mut dec.as_bound(),
+            &views_dict,
+            shift,
+            &validity,
+            &mut views,
+        )
+        .unwrap();
         let mut it = indices.iter();
         let want: Vec<Vec<u8>> = valid
             .iter()
@@ -490,7 +511,7 @@ fn byte_limits() {
                 let before = values.len();
                 let taken = if fused {
                     decode_dict_bytes(
-                        &mut dec,
+                        &mut dec.as_bound(),
                         &offsets_dict,
                         n - got,
                         limit,
@@ -563,7 +584,7 @@ fn foreign_streams_interleaved() {
             let (ok, reads) = match rng.random_range(0..7) {
                 0 => {
                     let mut out = vec![7];
-                    let r = decode_dict(&mut probe, &fixed, k, &mut out);
+                    let r = decode_dict(&mut probe.as_bound(), &fixed, k, &mut out);
                     if r.is_ok() {
                         assert_eq!(out[1..], model(&fixed, window, None));
                     } else {
@@ -573,7 +594,7 @@ fn foreign_streams_interleaved() {
                 }
                 1 => {
                     let mut out = Vec::new();
-                    let r = decode_dict_views(&mut probe, &views_dict, 0, k, &mut out);
+                    let r = decode_dict_views(&mut probe.as_bound(), &views_dict, 0, k, &mut out);
                     if r.is_ok() {
                         let want: Vec<Vec<u8>> =
                             window.iter().map(|&i| bytes[i as usize].clone()).collect();
@@ -586,7 +607,7 @@ fn foreign_streams_interleaved() {
                 2 => {
                     let (mut offsets, mut out) = (vec![0i32], Vec::new());
                     let r = decode_dict_bytes(
-                        &mut probe,
+                        &mut probe.as_bound(),
                         &offsets_dict,
                         k,
                         usize::MAX,
@@ -610,7 +631,7 @@ fn foreign_streams_interleaved() {
                     let k = validity.valid_count();
                     let window = &values[pos..pos + k];
                     let mut out = Vec::new();
-                    let r = decode_dict_spaced(&mut probe, &fixed, &validity, &mut out);
+                    let r = decode_dict_spaced(&mut probe.as_bound(), &fixed, &validity, &mut out);
                     if r.is_ok() {
                         assert_eq!(out, model(&fixed, window, Some(&valid)));
                     } else {
@@ -682,8 +703,9 @@ fn every_bit_width_and_bad_index_position() {
             // A split point, so that a run starts at any offset
             let split = rng.random_range(0..=n);
             let mut out = vec![5u64];
-            let r = decode_dict(&mut dec, &dict, split, &mut out)
-                .and_then(|()| decode_dict(&mut dec, &dict, n - split, &mut out));
+            let mut bound = dec.as_bound();
+            let r = decode_dict(&mut bound, &dict, split, &mut out)
+                .and_then(|()| decode_dict(&mut bound, &dict, n - split, &mut out));
             match bad {
                 None => {
                     r.unwrap();
@@ -720,8 +742,8 @@ fn fixed_size_binaries() {
             let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
             let split = rng.random_range(0..=n);
             let mut out = vec![9u8; 3];
-            decode_dict_fixed(&mut dec, &dict, width, split, &mut out).unwrap();
-            decode_dict_fixed(&mut dec, &dict, width, n - split, &mut out).unwrap();
+            decode_dict_fixed(&mut dec.as_bound(), &dict, width, split, &mut out).unwrap();
+            decode_dict_fixed(&mut dec.as_bound(), &dict, width, n - split, &mut out).unwrap();
             assert_eq!(out[..3], [9; 3]);
             assert_eq!(out[3..], want, "width {width}");
 
@@ -731,23 +753,24 @@ fn fixed_size_binaries() {
                 let short = &dict[..(*indices.iter().max().unwrap() as usize) * width];
                 let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
                 let mut out = vec![1u8];
-                assert!(decode_dict_fixed(&mut dec, short, width, n, &mut out).is_err());
+                assert!(decode_dict_fixed(&mut dec.as_bound(), short, width, n, &mut out).is_err());
                 assert_eq!(out, [1]);
             }
             let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
             let mut out = vec![1u8];
-            assert!(decode_dict_fixed(&mut dec, &dict, width, n + 9, &mut out).is_err());
+            assert!(decode_dict_fixed(&mut dec.as_bound(), &dict, width, n + 9, &mut out).is_err());
             assert_eq!(out, [1]);
         }
     }
     let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
     let mut out = Vec::new();
-    assert!(decode_dict_fixed(&mut dec, &[1, 2], 0, 1, &mut out).is_err());
+    assert!(decode_dict_fixed(&mut dec.as_bound(), &[1, 2], 0, 1, &mut out).is_err());
     // A size that overflows, not an end of the indices
     for n in [usize::MAX / 2, usize::MAX] {
         for width in [15, 16] {
             let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
-            let e = decode_dict_fixed(&mut dec, &[0; 32], width, n, &mut out).unwrap_err();
+            let e =
+                decode_dict_fixed(&mut dec.as_bound(), &[0; 32], width, n, &mut out).unwrap_err();
             assert!(
                 matches!(e.kind(), par1_format::errors::ParquetErrorKind::General(_)),
                 "{e}"
@@ -796,7 +819,7 @@ fn fixed_size_binaries_from_hostile_streams() {
                             .collect::<Vec<u8>>()
                     });
                 let mut out = vec![5u8];
-                let r = decode_dict_fixed(&mut dec, &dict, width, n, &mut out);
+                let r = decode_dict_fixed(&mut dec.as_bound(), &dict, width, n, &mut out);
                 match want {
                     Some(want) => {
                         r.unwrap();
@@ -834,7 +857,7 @@ fn hostile_dictionaries() {
         0
     );
     let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
-    assert!(decode_dict_bytes(&mut dec, &dict, 1, usize::MAX, &mut o, &mut v).is_err());
+    assert!(decode_dict_bytes(&mut dec.as_bound(), &dict, 1, usize::MAX, &mut o, &mut v).is_err());
 
     // Views out of their buffers, with a wrong prefix or padding, and buffer
     // indices that overflow
@@ -860,7 +883,7 @@ fn hostile_dictionaries() {
     let mut out = vec![1];
     assert!(gather_views(&ok, &[0], u32::MAX, &mut out).is_err());
     let mut dec = HybridDecoder::new(&[2, 0], 1).unwrap();
-    assert!(decode_dict_views(&mut dec, &ok, u32::MAX, 1, &mut out).is_err());
+    assert!(decode_dict_views(&mut dec.as_bound(), &ok, u32::MAX, 1, &mut out).is_err());
     assert_eq!(out, [1]);
     gather_views(&ok, &[1, 0], u32::MAX - 1, &mut out).unwrap();
     assert_eq!(
@@ -939,17 +962,27 @@ fn errors_leave_outputs_unchanged() {
         let validity = BitSlice::try_new(&validity_bits, 0, n.min(2000)).unwrap();
         let mut a = vec![1u64];
         if huge_fails {
-            assert!(decode_dict(&mut fresh(), &fixed, n, &mut a).is_err());
+            assert!(decode_dict(&mut fresh().as_bound(), &fixed, n, &mut a).is_err());
         }
-        assert!(decode_dict_spaced(&mut fresh(), &fixed, &validity, &mut a).is_err());
+        assert!(decode_dict_spaced(&mut fresh().as_bound(), &fixed, &validity, &mut a).is_err());
         assert_eq!(a, [1]);
         let mut v = vec![1u128];
-        assert!(decode_dict_views(&mut fresh(), &views, 0, n, &mut v).is_err());
-        assert!(decode_dict_views_spaced(&mut fresh(), &views, 0, &validity, &mut v).is_err());
+        assert!(decode_dict_views(&mut fresh().as_bound(), &views, 0, n, &mut v).is_err());
+        assert!(
+            decode_dict_views_spaced(&mut fresh().as_bound(), &views, 0, &validity, &mut v)
+                .is_err()
+        );
         assert_eq!(v, [1]);
         let (mut o, mut b) = (vec![0i64, 1], vec![9u8]);
         if huge_fails {
-            let r = decode_dict_bytes(&mut fresh(), &bytes, n, usize::MAX, &mut o, &mut b);
+            let r = decode_dict_bytes(
+                &mut fresh().as_bound(),
+                &bytes,
+                n,
+                usize::MAX,
+                &mut o,
+                &mut b,
+            );
             assert!(r.is_err());
         }
         assert_eq!((o, b), (vec![0, 1], vec![9]));
@@ -972,14 +1005,37 @@ fn errors_leave_outputs_unchanged() {
 
     let mut sel_out = vec![99u64];
     let mask = [u64::MAX; 4];
-    assert!(select_dict_dense(&mut fresh(), &fixed, &mask, 0, 18, &mut sel_out).is_err());
-    assert!(select_dict_dense(&mut fresh(), &fixed, &mask, 250, 20, &mut sel_out).is_err());
-    assert!(select_dict_dense(&mut fresh(), &fixed, &mask, 0, 100, &mut sel_out).is_err());
+    assert!(
+        select_dict_dense(&mut fresh().as_bound(), &fixed, &mask, 0, 18, &mut sel_out).is_err()
+    );
+    assert!(
+        select_dict_dense(
+            &mut fresh().as_bound(),
+            &fixed,
+            &mask,
+            250,
+            20,
+            &mut sel_out
+        )
+        .is_err()
+    );
+    assert!(
+        select_dict_dense(&mut fresh().as_bound(), &fixed, &mask, 0, 100, &mut sel_out).is_err()
+    );
     assert_eq!(sel_out, [99]);
 
     let mut sel_views = vec![7u128];
     assert!(
-        select_dict_views_dense(&mut fresh(), &views, 3, &mask, 0, 18, &mut sel_views).is_err()
+        select_dict_views_dense(
+            &mut fresh().as_bound(),
+            &views,
+            3,
+            &mask,
+            0,
+            18,
+            &mut sel_views
+        )
+        .is_err()
     );
     assert_eq!(sel_views, [7]);
 }
@@ -1064,7 +1120,7 @@ fn select_dict_dense_matches_reference_across_widths_densities_and_offsets() {
                 let mut dec = HybridDecoder::new(&encoded, bit_width).unwrap();
                 let mut out = Vec::new();
                 let n = select_dict_dense(
-                    &mut dec,
+                    &mut dec.as_bound(),
                     &dict,
                     &mask_words,
                     bit_offset,
@@ -1121,8 +1177,15 @@ fn select_dict_dense_mixed_sparse_dense_words_and_large_dict_prefetch() {
         let expected = reference_select(&keys, &dict, &mask_words, bit_offset, len);
         let mut dec = HybridDecoder::new(&encoded, bit_width).unwrap();
         let mut out = Vec::new();
-        let written =
-            select_dict_dense(&mut dec, &dict, &mask_words, bit_offset, len, &mut out).unwrap();
+        let written = select_dict_dense(
+            &mut dec.as_bound(),
+            &dict,
+            &mask_words,
+            bit_offset,
+            len,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(written, expected.len());
         assert_eq!(out, expected);
     }
@@ -1153,8 +1216,16 @@ fn select_dict_dense_mixed_sparse_dense_words_and_large_dict_prefetch() {
     for shift in [0u32, 5] {
         let mut dec = HybridDecoder::new(&v_enc, v_bw).unwrap();
         let mut out = Vec::new();
-        let n = select_dict_views_dense(&mut dec, &views, shift, &mask_words, 3, 1024, &mut out)
-            .unwrap();
+        let n = select_dict_views_dense(
+            &mut dec.as_bound(),
+            &views,
+            shift,
+            &mask_words,
+            3,
+            1024,
+            &mut out,
+        )
+        .unwrap();
         let expected_raw = reference_select(&v_keys, views.views(), &mask_words, 3, 1024);
         let expected: Vec<u128> = expected_raw
             .into_iter()
@@ -1200,7 +1271,15 @@ fn select_dict_dense_ignores_unselected_oob_and_errors_on_selected_oob() {
     ];
     let mut dec = HybridDecoder::new(&encoded, 2).unwrap();
     let mut out = Vec::new();
-    let got = select_dict_dense(&mut dec, &dict, &mask_ok, 0, keys.len(), &mut out).unwrap();
+    let got = select_dict_dense(
+        &mut dec.as_bound(),
+        &dict,
+        &mask_ok,
+        0,
+        keys.len(),
+        &mut out,
+    )
+    .unwrap();
     assert_eq!(got, 31 + 4 + 64 + 64);
     assert_eq!(out.len(), got);
 
@@ -1211,7 +1290,15 @@ fn select_dict_dense_ignores_unselected_oob_and_errors_on_selected_oob() {
         let mut dec = HybridDecoder::new(&encoded, 2).unwrap();
         let mut buf = vec![42u32];
         assert!(
-            select_dict_dense(&mut dec, &dict, &bad_mask, 0, keys.len(), &mut buf).is_err(),
+            select_dict_dense(
+                &mut dec.as_bound(),
+                &dict,
+                &bad_mask,
+                0,
+                keys.len(),
+                &mut buf
+            )
+            .is_err(),
             "expected error when OOB bit {bad_bit} is selected"
         );
         assert_eq!(buf, [42]);
@@ -1266,7 +1353,7 @@ fn small_lut_gather_and_fused_bounds_differential() {
                 // 1. Dense `decode_dict` (zero trailing slack bytes past run!).
                 let mut dec = HybridDecoder::new(&encoded, bw).unwrap();
                 let mut got = Vec::new();
-                decode_dict(&mut dec, &dict, n, &mut got).unwrap();
+                decode_dict(&mut dec.as_bound(), &dict, n, &mut got).unwrap();
                 let exp: Vec<u128> = keys.iter().map(|&k| to_bits(dict[k as usize])).collect();
                 let got_bits: Vec<u128> = got.iter().map(|&v| to_bits(v)).collect();
                 assert_eq!(got_bits, exp, "decode_dict dlen={dict_len} bw={bw} n={n}");
@@ -1291,7 +1378,8 @@ fn small_lut_gather_and_fused_bounds_differential() {
                     let mut dec = HybridDecoder::new(&encoded, bw).unwrap();
                     let mut sel_out = Vec::new();
                     let got_n =
-                        select_dict_dense(&mut dec, &dict, &mask, 3, n, &mut sel_out).unwrap();
+                        select_dict_dense(&mut dec.as_bound(), &dict, &mask, 3, n, &mut sel_out)
+                            .unwrap();
                     assert_eq!(got_n, exp_sel.len());
                     let sel_bits: Vec<u128> = sel_out.iter().map(|&v| to_bits(v)).collect();
                     assert_eq!(sel_bits, exp_sel, "select dlen={dict_len} bw={bw} n={n}");
@@ -1308,7 +1396,7 @@ fn small_lut_gather_and_fused_bounds_differential() {
                     let mut dec = HybridDecoder::new(&encoded, bw).unwrap();
                     let mut out = Vec::new();
                     assert!(
-                        decode_dict(&mut dec, &dict, oob_n, &mut out).is_err(),
+                        decode_dict(&mut dec.as_bound(), &dict, oob_n, &mut out).is_err(),
                         "expected OOB error dlen={dict_len} bw={bw} bad_pos={bad_pos}"
                     );
                 }
@@ -1482,7 +1570,7 @@ fn under_aligned_erased_buffers_match_reference() {
         out.resize(pad, 0xA5);
 
         let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
-        decode_dict_fixed(&mut dec, dict, width, indices.len(), &mut out).unwrap();
+        decode_dict_fixed(&mut dec.as_bound(), dict, width, indices.len(), &mut out).unwrap();
 
         assert!(out[..pad].iter().all(|&b| b == 0xA5));
         let expected: Vec<u8> = indices
@@ -1508,14 +1596,14 @@ fn under_aligned_erased_buffers_match_reference() {
 
         let mut dec = HybridDecoder::new(stream, bit_width).unwrap();
         let mut out = Vec::new();
-        decode_dict(&mut dec, &dict, indices.len(), &mut out).unwrap();
+        decode_dict(&mut dec.as_bound(), &dict, indices.len(), &mut out).unwrap();
         assert_eq!(out, expected);
 
         let valid_bits = [0xAAu8; 10]; // 80 slots, 40 valid
         let validity = BitSlice::try_new(&valid_bits, 0, 80).unwrap();
         let mut dec = HybridDecoder::new(stream, bit_width).unwrap();
         let mut out = Vec::new();
-        decode_dict_spaced(&mut dec, &dict, &validity, &mut out).unwrap();
+        decode_dict_spaced(&mut dec.as_bound(), &dict, &validity, &mut out).unwrap();
         let mut it = expected.iter().copied();
         let spaced_expected: Vec<T> = (0..80)
             .map(|i| {
@@ -1531,8 +1619,15 @@ fn under_aligned_erased_buffers_match_reference() {
         let mask_words = [0xAAAA_AAAA_AAAA_AAAAu64];
         let mut dec = HybridDecoder::new(stream, bit_width).unwrap();
         let mut sel = Vec::new();
-        let got =
-            select_dict_dense(&mut dec, &dict, &mask_words, 0, indices.len(), &mut sel).unwrap();
+        let got = select_dict_dense(
+            &mut dec.as_bound(),
+            &dict,
+            &mask_words,
+            0,
+            indices.len(),
+            &mut sel,
+        )
+        .unwrap();
         let sel_expected: Vec<T> = expected
             .iter()
             .enumerate()
@@ -1586,7 +1681,7 @@ fn select_dict_dense_mask_and_views_mask_match_reference() {
     {
         let mut dec = HybridDecoder::new(&stream, 2).unwrap();
         let mut out = vec![-1i32];
-        let written = select_dict_dense_mask(&mut dec, &dict, mask, &mut out).unwrap();
+        let written = select_dict_dense_mask(&mut dec.as_bound(), &dict, mask, &mut out).unwrap();
         assert_eq!(written, expected.len());
         assert_eq!(out[0], -1);
         assert_eq!(&out[1..], expected);
@@ -1596,7 +1691,7 @@ fn select_dict_dense_mask_and_views_mask_match_reference() {
     let mut dec = HybridDecoder::new(&stream, 2).unwrap();
     let mut out = vec![9i32];
     assert_eq!(
-        select_dict_dense_mask(&mut dec, &dict, empty, &mut out).unwrap(),
+        select_dict_dense_mask(&mut dec.as_bound(), &dict, empty, &mut out).unwrap(),
         0
     );
     assert_eq!(out, [9]);
@@ -1605,14 +1700,14 @@ fn select_dict_dense_mask_and_views_mask_match_reference() {
     let zero_mask = WordMask::try_new(&zeros, 0, keys.len()).unwrap();
     let mut dec = HybridDecoder::new(&stream, 2).unwrap();
     assert_eq!(
-        select_dict_dense_mask(&mut dec, &dict, zero_mask, &mut out).unwrap(),
+        select_dict_dense_mask(&mut dec.as_bound(), &dict, zero_mask, &mut out).unwrap(),
         0
     );
     assert_eq!(out, [9]);
 
     // Selected out-of-range key leaves `out` unchanged.
     let mut dec = HybridDecoder::new(&stream, 2).unwrap();
-    assert!(select_dict_dense_mask(&mut dec, &dict[..3], mask, &mut out).is_err());
+    assert!(select_dict_dense_mask(&mut dec.as_bound(), &dict[..3], mask, &mut out).is_err());
     assert_eq!(out, [9]);
 
     let raw_views = [
@@ -1638,7 +1733,8 @@ fn select_dict_dense_mask_and_views_mask_match_reference() {
         let mut dec = HybridDecoder::new(&stream, 2).unwrap();
         let mut views = vec![5u128];
         let written =
-            select_dict_views_dense_mask(&mut dec, &view_dict, shift, mask, &mut views).unwrap();
+            select_dict_views_dense_mask(&mut dec.as_bound(), &view_dict, shift, mask, &mut views)
+                .unwrap();
         assert_eq!(written, expected_views.len());
         assert_eq!(views[0], 5);
         assert_eq!(&views[1..], expected_views);

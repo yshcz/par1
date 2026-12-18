@@ -9,14 +9,13 @@
 //! section, not one of the page header.
 //!
 //! [`ByteStreamSplitDecoder`] gathers the values `pos..pos + n` back from the
-//! streams, from any position of the page: widths 2 and 4 in one loop over
-//! the streams zipped, a byte stored at a time, with no bounds check or
-//! branch in it, the shape the compiler vectorizes into interleaving
-//! stores; width 8 in two such passes per block (pairs of streams, then 4
-//! streams of pairs);
-//! widths 3, 5, 6, 7, 12, 16 and 32 a group of 16 values at a time with the
-//! width known at compile time; and any other width a stream at a time over
-//! blocks of values.
+//! streams, from any position of the page: width 1 as a direct slice copy;
+//! widths 2 and 4 in one loop over the streams zipped (plus AVX2 on `x86_64`
+//! for width 4), with no bounds check or branch in the inner loop so the
+//! compiler vectorizes into interleaving stores; width 8 in two such passes per
+//! block (pairs of streams, then 4 streams of pairs, plus AVX2 on `x86_64`);
+//! width 16 a group of 16 values at a time with compile-time width; and any
+//! other width a stream at a time over blocks of values.
 //!
 //! The outputs are those of PLAIN decoding ([`crate::plain::decode`]), so
 //! that a reader converts the values of both encodings the same way: values
@@ -54,6 +53,32 @@ const BLOCK: usize = 256;
 /// Bytes of values gathered at a time for [`ByteStreamSplitDecoder::decode_decimal`].
 const DECIMAL_BYTES: usize = 4096;
 
+/// Mutable value cursor inside a `BYTE_STREAM_SPLIT` page.
+#[derive(Debug, Clone, Copy)]
+struct ByteStreamSplitCursor {
+    /// Index of the next value.
+    pos: usize,
+}
+
+/// Live decoder holding a working copy of a [`ByteStreamSplitState`]'s cursor
+/// inline alongside a direct mutable borrow written back once in [`Drop`].
+#[derive(Debug)]
+pub struct BoundByteStreamSplit<'a> {
+    /// The streams, `count * width` bytes.
+    data: &'a [u8],
+    width: usize,
+    count: usize,
+    cursor: ByteStreamSplitCursor,
+    out: &'a mut ByteStreamSplitCursor,
+}
+
+impl Drop for BoundByteStreamSplit<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        *self.out = self.cursor;
+    }
+}
+
 /// Decoder of a page of `BYTE_STREAM_SPLIT` values of `width` bytes, a batch
 /// at a time: see the [module documentation](self).
 #[derive(Debug, Clone)]
@@ -62,41 +87,38 @@ pub struct ByteStreamSplitDecoder<'a> {
     data: &'a [u8],
     width: usize,
     count: usize,
-    /// The index of the next value.
-    pos: usize,
+    cursor: ByteStreamSplitCursor,
 }
 
-impl<'a> ByteStreamSplitDecoder<'a> {
-    /// A decoder of the values section `data` of a page of values of `width`
-    /// (at least 1) bytes, whose length must be a multiple of `width`.
-    pub fn try_new(data: &'a [u8], width: usize) -> Result<Self> {
-        if width == 0 || !data.len().is_multiple_of(width) {
-            return Err(ParquetError::general_fmt(format_args!(
-                "BYTE_STREAM_SPLIT section of {} bytes is not of values of {width} bytes",
-                data.len()
-            )));
-        }
-        Ok(Self {
-            data,
-            width,
-            count: data.len() / width,
-            pos: 0,
-        })
-    }
-
+impl<'a> BoundByteStreamSplit<'a> {
     /// The width of the values, in bytes.
+    #[inline(always)]
     pub fn width(&self) -> usize {
         self.width
     }
 
     /// The number of values left.
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        self.count - self.pos
+        self.count - self.cursor.pos
     }
 
     /// Whether no value is left.
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Clones the current stream view and cursor into an independent owned
+    /// [`ByteStreamSplitDecoder`] for read-only lookahead.
+    #[inline(always)]
+    pub fn fork(&self) -> ByteStreamSplitDecoder<'a> {
+        ByteStreamSplitDecoder {
+            data: self.data,
+            width: self.width,
+            count: self.count,
+            cursor: self.cursor,
+        }
     }
 
     fn check_count(&self, n: usize) -> Result<()> {
@@ -124,7 +146,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     #[inline(never)]
     fn gather(&mut self, n: usize, dst: &mut InitCursor<'_, u8>) {
         debug_assert!(n <= self.len());
-        let (page, count, at) = (self.data, self.count, self.pos);
+        let (page, count, at) = (self.data, self.count, self.cursor.pos);
         match self.width {
             1 => dst.write_slice(&page[at..at + n]),
             2 => gather2(page, count, at, n, dst),
@@ -133,7 +155,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
             16 => gather_w::<16>(page, count, at, n, dst),
             w => gather_any(page, w, count, at, n, dst),
         }
-        self.pos += n;
+        self.cursor.pos += n;
     }
 
     /// Appends the next `n` values to `out`, whose type has the width of the
@@ -157,9 +179,6 @@ impl<'a> ByteStreamSplitDecoder<'a> {
 
     /// Appends `f(v)` for each of the next `n` values `v` of `P` to `out`,
     /// for the casts of the values to the Arrow types, as `|v: i32| v as i64`.
-    ///
-    /// `f` is called once per value, in order, so that a closure can fold a
-    /// check over the values (a range, for a narrowing).
     pub fn decode_map<P: PlainValue, T>(
         &mut self,
         n: usize,
@@ -197,8 +216,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     }
 
     /// Appends `f(v)` for each of the next `n` values `v`, the `W` bytes of a
-    /// `FIXED_LEN_BYTE_ARRAY(W)` value, to `out`, as
-    /// [`crate::plain::decode::decode_fixed_map`] does: for intervals, say.
+    /// `FIXED_LEN_BYTE_ARRAY(W)` value, to `out`.
     pub fn decode_fixed_map<const W: usize, T>(
         &mut self,
         n: usize,
@@ -223,13 +241,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     }
 
     /// Appends the next `n` values, `FIXED_LEN_BYTE_ARRAY` decimals in
-    /// big-endian two's complement, to `out` as `T`, as
-    /// [`crate::plain::decode::decode_decimal`] does: a decimal wider than
-    /// `T` is accepted when its extra leading bytes only repeat the sign,
-    /// and a decimal of more than [`MAX_DECIMAL_LEN`] bytes is an error.
-    ///
-    /// The values are gathered 4096 bytes at a time into a buffer on the
-    /// stack.
+    /// big-endian two's complement, to `out` as `T`.
     pub fn decode_decimal<T: DecimalNative>(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
         self.check_count(n)?;
         if self.width > MAX_DECIMAL_LEN {
@@ -245,8 +257,6 @@ impl<'a> ByteStreamSplitDecoder<'a> {
         r
     }
 
-    /// The decimals of [`Self::decode_decimal`], gathered into `buf`, of at
-    /// least one value.
     fn decimals_through<T: DecimalNative>(
         &mut self,
         n: usize,
@@ -268,17 +278,12 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     /// Skips the next `n` values.
     pub fn skip(&mut self, n: usize) -> Result<()> {
         self.check_count(n)?;
-        self.pos += n;
+        self.cursor.pos += n;
         Ok(())
     }
 
     /// Appends the values selected by `mask` to `out` and advances `self` by
     /// `mask.len()` values.
-    ///
-    /// When selectivity is at most 12.5% (`selected * 8 <= len`), gathers only
-    /// the selected bytes directly from each plane without transposing
-    /// unselected rows. Otherwise transposes active 256-value chunks on the
-    /// stack and compacts selected lanes directly into `out`'s spare capacity.
     #[inline]
     pub fn select_dense_into<T: PlainValue + CompactPrimitive + Default>(
         &mut self,
@@ -296,7 +301,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
             self.check_count(len)?;
             let selected = mask.valid_count();
             if selected == 0 {
-                self.pos += len;
+                self.cursor.pos += len;
                 return Ok(());
             }
             self.select_dense_unit(mask, selected, out)
@@ -320,18 +325,18 @@ impl<'a> ByteStreamSplitDecoder<'a> {
         if selected.saturating_mul(8) <= len {
             let page = self.data;
             let count = self.count;
-            let base = self.pos;
+            let base = self.cursor.pos;
             try_extend_with::<_, _, ParquetError>(out, selected, |dst| {
                 emit_sparse::<T>(page, count, base, mask, |v| dst.push(v));
                 debug_assert_eq!(dst.len(), selected);
                 Ok(())
             })?;
-            self.pos += len;
+            self.cursor.pos += len;
             return Ok(());
         }
 
         struct DenseRunner<'a, 'b, 'c, 'm, T> {
-            decoder: &'b mut ByteStreamSplitDecoder<'a>,
+            decoder: &'b mut BoundByteStreamSplit<'a>,
             mask: WordMask<'m>,
             writer: &'b mut InitCursor<'c, T>,
         }
@@ -355,7 +360,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
                         any |= w;
                     }
                     if any == 0 {
-                        self.decoder.pos += k;
+                        self.decoder.cursor.pos += k;
                         done += k;
                         continue;
                     }
@@ -389,7 +394,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
                 Baseline
             );
             debug_assert_eq!(writer.len(), selected);
-            Ok::<(), ParquetError>(())
+            Ok(())
         })
     }
 
@@ -407,7 +412,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
         self.check_count(len)?;
         let selected = mask.valid_count();
         if selected == 0 {
-            self.pos += len;
+            self.cursor.pos += len;
             return Ok(());
         }
         try_extend_with::<_, _, ParquetError>(out, selected, |dst| {
@@ -465,13 +470,13 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     ) {
         let len = mask.len();
         if selected == 0 {
-            self.pos += len;
+            self.cursor.pos += len;
             return;
         }
         if selected.saturating_mul(8) <= len {
             let page = self.data;
             let count = self.count;
-            let base = self.pos;
+            let base = self.cursor.pos;
             let mut row = 0usize;
             while row < len {
                 let (mut w, width) = mask.word_at(row);
@@ -482,7 +487,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
                 }
                 row += width;
             }
-            self.pos += len;
+            self.cursor.pos += len;
             return;
         }
 
@@ -499,7 +504,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
                 any |= w;
             }
             if any == 0 {
-                self.pos += k;
+                self.cursor.pos += k;
                 done += k;
                 continue;
             }
@@ -520,12 +525,140 @@ impl<'a> ByteStreamSplitDecoder<'a> {
     }
 }
 
+impl<'a> ByteStreamSplitDecoder<'a> {
+    /// A decoder of the values section `data` of a page of values of `width`
+    /// (at least 1) bytes, whose length must be a multiple of `width`.
+    pub fn try_new(data: &'a [u8], width: usize) -> Result<Self> {
+        if width == 0 || !data.len().is_multiple_of(width) {
+            return Err(ParquetError::general_fmt(format_args!(
+                "BYTE_STREAM_SPLIT section of {} bytes is not of values of {width} bytes",
+                data.len()
+            )));
+        }
+        Ok(Self {
+            data,
+            width,
+            count: data.len() / width,
+            cursor: ByteStreamSplitCursor { pos: 0 },
+        })
+    }
+
+    /// The width of the values, in bytes.
+    #[inline(always)]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// The number of values left.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.count - self.cursor.pos
+    }
+
+    /// Whether no value is left.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrows this decoder as a [`BoundByteStreamSplit`].
+    #[inline(always)]
+    pub fn as_bound(&mut self) -> BoundByteStreamSplit<'_> {
+        let cursor = self.cursor;
+        BoundByteStreamSplit {
+            data: self.data,
+            width: self.width,
+            count: self.count,
+            cursor,
+            out: &mut self.cursor,
+        }
+    }
+
+    /// Appends the next `n` values to `out`.
+    #[inline(always)]
+    pub fn decode<T: PlainValue>(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
+        self.as_bound().decode(n, out)
+    }
+
+    /// Appends `f(v)` for each of the next `n` values `v` of `P` to `out`.
+    #[inline(always)]
+    pub fn decode_map<P: PlainValue, T>(
+        &mut self,
+        n: usize,
+        out: &mut Vec<T>,
+        f: impl FnMut(P) -> T,
+    ) -> Result<()> {
+        self.as_bound().decode_map(n, out, f)
+    }
+
+    /// Appends the bytes of the next `n` values to `out`.
+    #[inline(always)]
+    pub fn decode_fixed(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
+        self.as_bound().decode_fixed(n, out)
+    }
+
+    /// Appends `f(v)` for each of the next `n` values `v` of `W` bytes to `out`.
+    #[inline(always)]
+    pub fn decode_fixed_map<const W: usize, T>(
+        &mut self,
+        n: usize,
+        out: &mut Vec<T>,
+        f: impl FnMut([u8; W]) -> T,
+    ) -> Result<()> {
+        self.as_bound().decode_fixed_map(n, out, f)
+    }
+
+    /// Appends the next `n` decimal values to `out`.
+    #[inline(always)]
+    pub fn decode_decimal<T: DecimalNative>(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
+        self.as_bound().decode_decimal(n, out)
+    }
+
+    /// Skips the next `n` values.
+    #[inline(always)]
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        self.as_bound().skip(n)
+    }
+
+    /// Appends the values selected by `mask` to `out`.
+    #[inline(always)]
+    pub fn select_dense_into<T: PlainValue + CompactPrimitive + Default>(
+        &mut self,
+        mask: WordMask<'_>,
+        out: &mut Vec<T>,
+    ) -> Result<()> {
+        self.as_bound().select_dense_into(mask, out)
+    }
+
+    /// Appends `f(v)` for each value selected by `mask` to `out`.
+    #[inline(always)]
+    pub fn select_dense_map_into<P: PlainValue, T: Copy>(
+        &mut self,
+        mask: WordMask<'_>,
+        out: &mut Vec<T>,
+        f: impl FnMut(P) -> T,
+    ) -> Result<()> {
+        self.as_bound().select_dense_map_into(mask, out, f)
+    }
+
+    /// Writes `f(v)` for each value selected by `mask` into `out`.
+    #[inline(always)]
+    pub fn select_dense_map_slice<P: PlainValue, T: Copy>(
+        &mut self,
+        mask: WordMask<'_>,
+        out: &mut [T],
+        f: impl FnMut(P) -> T,
+    ) -> Result<()> {
+        self.as_bound().select_dense_map_slice(mask, out, f)
+    }
+}
+
 /// Lifetime-free cursor state for [`ByteStreamSplitDecoder`].
 #[derive(Debug, Clone, Copy)]
 pub struct ByteStreamSplitState {
     width: usize,
     count: usize,
-    pos: usize,
+    cursor: ByteStreamSplitCursor,
 }
 
 impl ByteStreamSplitState {
@@ -536,7 +669,7 @@ impl ByteStreamSplitState {
         Ok(Self {
             width: dec.width,
             count: dec.count,
-            pos: dec.pos,
+            cursor: dec.cursor,
         })
     }
 
@@ -549,7 +682,7 @@ impl ByteStreamSplitState {
     /// Number of values left in the stream.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.count - self.pos
+        self.count - self.cursor.pos
     }
 
     /// Whether no values remain in the stream.
@@ -559,36 +692,18 @@ impl ByteStreamSplitState {
     }
 
     /// Binds this state to its backing values section `data`, returning a live
-    /// [`ByteStreamSplitDecoder`].
+    /// [`BoundByteStreamSplit`].
     #[inline(always)]
-    pub fn bind<'a>(&self, data: &'a [u8]) -> ByteStreamSplitDecoder<'a> {
+    pub fn bind<'a>(&'a mut self, data: &'a [u8]) -> BoundByteStreamSplit<'a> {
         let byte_len = self.count * self.width;
-        ByteStreamSplitDecoder {
+        let cursor = self.cursor;
+        BoundByteStreamSplit {
             data: &data[..byte_len],
             width: self.width,
             count: self.count,
-            pos: self.pos,
+            cursor,
+            out: &mut self.cursor,
         }
-    }
-
-    /// Commits `dec`'s updated cursor position back into `self`.
-    #[inline(always)]
-    pub fn commit(&mut self, dec: ByteStreamSplitDecoder<'_>) {
-        self.pos = dec.pos;
-    }
-
-    /// Binds a live [`ByteStreamSplitDecoder`] over `data`, runs `f`, and
-    /// commits the updated cursor back into `self`.
-    #[inline(always)]
-    pub fn with_decoder<'a, R>(
-        &mut self,
-        data: &'a [u8],
-        f: impl FnOnce(&mut ByteStreamSplitDecoder<'a>) -> R,
-    ) -> R {
-        let mut dec = self.bind(data);
-        let res = f(&mut dec);
-        self.commit(dec);
-        res
     }
 }
 
@@ -1495,5 +1610,50 @@ mod tests {
             f64_flat.extend_from_slice(&bits.to_le_bytes());
         }
         check_select::<f64>(&mut rng, &f64_flat, count);
+    }
+
+    #[test]
+    fn bss_bound_swap_fork_and_short_slice() {
+        let v4: Vec<u32> = vec![10, 20, 30, 40, 50, 60];
+        let f4: Vec<u8> = v4.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p4 = encode(&f4, 4);
+
+        let v8: Vec<u64> = vec![100, 200, 300, 400, 500, 600, 700, 800];
+        let f8: Vec<u8> = v8.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p8 = encode(&f8, 8);
+
+        let mut st4 = ByteStreamSplitState::try_new(&p4, 4).unwrap();
+        let mut st8 = ByteStreamSplitState::try_new(&p8, 8).unwrap();
+        {
+            let mut b4 = st4.bind(&p4);
+            let mut b8 = st8.bind(&p8);
+            let mut peek = Vec::new();
+            b4.fork().decode::<u32>(2, &mut peek).unwrap();
+            assert_eq!(peek, [10, 20]);
+
+            std::mem::swap(&mut b4, &mut b8);
+            assert_eq!(b4.width(), 8);
+            assert_eq!(b8.width(), 4);
+            let mut o8 = Vec::new();
+            b4.decode::<u64>(3, &mut o8).unwrap();
+            assert_eq!(o8, [100, 200, 300]);
+            let mut o4 = Vec::new();
+            b8.decode::<u32>(2, &mut o4).unwrap();
+            assert_eq!(o4, [10, 20]);
+        }
+        let mut rem4 = Vec::new();
+        st4.bind(&p4).decode::<u32>(4, &mut rem4).unwrap();
+        assert_eq!(rem4, [30, 40, 50, 60]);
+        let mut rem8 = Vec::new();
+        st8.bind(&p8).decode::<u64>(5, &mut rem8).unwrap();
+        assert_eq!(rem8, [400, 500, 600, 700, 800]);
+
+        let mut short_st = ByteStreamSplitState::try_new(&p8, 8).unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = short_st.bind(&p8[..p8.len() - 1]);
+            }))
+            .is_err()
+        );
     }
 }

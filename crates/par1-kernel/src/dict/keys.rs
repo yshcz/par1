@@ -15,7 +15,7 @@
 use par1_format::errors::{ParquetError, Result};
 
 use crate::buffers::reserve;
-use crate::rle::HybridDecoder;
+use crate::rle::BoundHybrid;
 
 /// Indices unpacked at a time for keys converted from `u32`.
 const BLOCK: usize = 256;
@@ -33,11 +33,11 @@ fn check_max(n: usize, len: usize, max: u32) -> Result<()> {
 mod sealed {
     use par1_format::errors::Result;
 
-    use crate::rle::HybridDecoder;
+    use crate::rle::BoundHybrid;
 
     pub trait Sealed: Sized {
         fn decode_into(
-            indices: &mut HybridDecoder<'_>,
+            indices: &mut BoundHybrid<'_>,
             len: usize,
             n: usize,
             out: &mut Vec<Self>,
@@ -59,7 +59,7 @@ pub trait Key: Copy + Default + Send + Sync + 'static + sealed::Sealed {
 /// Unpacks dictionary indices through a stack block of `u32`.
 #[inline]
 fn decode_via_u32<K: Key>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     len: usize,
     n: usize,
     out: &mut Vec<K>,
@@ -95,7 +95,7 @@ macro_rules! key {
         impl sealed::Sealed for $t {
             #[inline]
             fn decode_into(
-                indices: &mut HybridDecoder<'_>,
+                indices: &mut BoundHybrid<'_>,
                 len: usize,
                 n: usize,
                 out: &mut Vec<Self>,
@@ -117,12 +117,7 @@ macro_rules! key {
 
 /// Unpacks `u8` keys in place when the indices have at most 8 bits.
 #[inline]
-fn decode_u8(
-    indices: &mut HybridDecoder<'_>,
-    len: usize,
-    n: usize,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+fn decode_u8(indices: &mut BoundHybrid<'_>, len: usize, n: usize, out: &mut Vec<u8>) -> Result<()> {
     if indices.bit_width() > 8 {
         return decode_via_u32(indices, len, n, out);
     }
@@ -134,7 +129,7 @@ fn decode_u8(
 /// Unpacks `u32` keys in place.
 #[inline]
 fn decode_u32(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     len: usize,
     n: usize,
     out: &mut Vec<u32>,
@@ -161,7 +156,7 @@ key! {
 /// Returns an error unless every index is below `len`, and if `len` is more
 /// than the keys index ([`Key::ENTRIES`]); then `out` is unchanged.
 pub fn decode_keys<K: Key>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     len: usize,
     n: usize,
     out: &mut Vec<K>,
@@ -178,7 +173,7 @@ pub fn decode_keys<K: Key>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rle::encode_hybrid;
+    use crate::rle::{HybridDecoder, encode_hybrid};
     use crate::test_sizes::{StdRng, or_miri};
     use rand::prelude::*;
 
@@ -200,7 +195,7 @@ mod tests {
             let mut indices = Vec::new();
             let ok = want.decode_checked(k, len as u32, &mut indices).is_ok()
                 && len as u64 <= K::ENTRIES;
-            match decode_keys(&mut got, len, k, &mut keys) {
+            match decode_keys(&mut got.as_bound(), len, k, &mut keys) {
                 Ok(()) => {
                     assert!(ok);
                     let tail = &keys[keys.len() - k..];
@@ -243,7 +238,7 @@ mod tests {
             let largest = values.iter().copied().max().unwrap_or(0) as usize;
             let len = [largest + 1, largest, 0, 127, 128, 300][rng.random_range(0..6)];
             // Under Miri each call length in turn, so that round 9 takes 300
-            // indices of 31 bits in one call, two blocks of `unpack_wide`
+            // indices of 31 bits in one call across multiple 128-key blocks.
             let n = [1, 7, 64, 256, 1000][or_miri(rng.random_range(0..5), round % 5)];
             // Under Miri check half the key widths per round so every key type
             // still runs across both short and wide-block streams.
@@ -274,18 +269,18 @@ mod tests {
             let mut keys: Vec<i16> = Vec::new();
             let n = rng.random_range(0..or_miri(5000, 1000));
             let len = rng.random_range(0..40_000);
-            if decode_keys(&mut d, len, n, &mut keys).is_err() {
+            if decode_keys(&mut d.as_bound(), len, n, &mut keys).is_err() {
                 assert!(keys.is_empty());
             }
         }
         // A dictionary larger than the keys index
         let mut d = HybridDecoder::new(&[2, 0], 1).unwrap();
         let mut keys: Vec<i8> = Vec::new();
-        assert!(decode_keys(&mut d, 129, 1, &mut keys).is_err());
-        assert!(decode_keys(&mut d, 128, 1, &mut keys).is_ok());
+        assert!(decode_keys(&mut d.as_bound(), 129, 1, &mut keys).is_err());
+        assert!(decode_keys(&mut d.as_bound(), 128, 1, &mut keys).is_ok());
         // An empty dictionary holds no index, but takes no key
         let mut d = HybridDecoder::new(&[2, 0], 1).unwrap();
-        assert!(decode_keys(&mut d, 0, 0, &mut keys).is_ok());
-        assert!(decode_keys(&mut d, 0, 1, &mut keys).is_err());
+        assert!(decode_keys(&mut d.as_bound(), 0, 0, &mut keys).is_ok());
+        assert!(decode_keys(&mut d.as_bound(), 0, 1, &mut keys).is_err());
     }
 }

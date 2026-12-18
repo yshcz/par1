@@ -1,5 +1,8 @@
-//! Parquet RLE / bit-packing hybrid encoder for `u32` values, and its decoder
-//! [`HybridDecoder`].
+//! Parquet RLE / bit-packing hybrid encoding ([`encode_hybrid`],
+//! [`encode_levels`]) and decoding ([`HybridDecoder`], [`HybridState`],
+//! [`BoundHybrid`]), plus RLE boolean encoding and decoding
+//! ([`RleBoolEncoder`], [`RleBoolDecoder`], [`RleBoolState`],
+//! [`BoundRleBool`]).
 //!
 //! The input is split into groups of 8 values from the start of each bit-packed run. A
 //! group holding a single value starts an RLE run that extends over every following
@@ -8,11 +11,11 @@
 pub mod boolean;
 mod decode;
 
-pub use boolean::{RleBoolDecoder, RleBoolEncoder, RleBoolState};
+pub use boolean::{BoundRleBool, RleBoolDecoder, RleBoolEncoder, RleBoolState};
 #[cfg(test)]
 pub(crate) use decode::tests::{foreign_stream, hostile_bit_stream};
 pub(crate) use decode::{BitRuns, NarrowRun, split_length_prefixed};
-pub use decode::{HybridDecoder, HybridState, Run};
+pub use decode::{BoundHybrid, Checkpoint, HybridDecoder, HybridState, Run};
 
 use crate::bitpack;
 use crate::dispatch::{CpuToken, KernelRunner};
@@ -225,8 +228,8 @@ fn pack8<const W: usize, C: CpuToken>(g: u64, token: C) -> u64 {
 }
 
 /// Packs `values` (padded with zeros to the next group of 8) at `bit_width`
-/// (`1..=8`) bits per byte into `out` (which must provide at least 8 bytes of slack
-/// past the start of the last group), returning the number of bytes written.
+/// (`1..=8`) bits per byte into `out` (which must provide at least 8 bytes of
+/// slack past the start of the last group).
 #[inline(always)]
 fn pack_u8_run<C: CpuToken>(
     bit_width: usize,

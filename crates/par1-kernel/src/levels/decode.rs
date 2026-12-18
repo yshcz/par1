@@ -17,12 +17,21 @@ use par1_ir::bit::UnalignedBitChunk;
 use par1_ir::bitmap::{BitBuilder, BitWriter};
 
 use crate::bitpack::{low_bits, packed_len, read_u64_le, unpack_into};
-use crate::buffers::{InitCursor, InitFiller, try_extend_with_filler};
+use crate::buffers::{InitCursor, try_extend_with};
 use crate::levels::{level_bit_width, mask};
-use crate::rle::{BitRuns, HybridDecoder, HybridState, Run, split_length_prefixed};
+use crate::rle::{
+    BitRuns, BoundHybrid, Checkpoint, HybridDecoder, HybridState, Run, split_length_prefixed,
+};
 
 /// Levels unpacked at a time to compute validity or counts.
 const BLOCK: usize = 64;
+
+/// Mutable cursor for deprecated MSB-first `BIT_PACKED` level streams.
+#[derive(Debug, Clone, Copy)]
+struct BitPackedCursor {
+    pos: usize,
+    left: usize,
+}
 
 /// Decoder of the definition or repetition levels of a page.
 ///
@@ -38,14 +47,43 @@ pub struct LevelDecoder<'a> {
 enum Inner<'a> {
     Zero,
     Hybrid(HybridDecoder<'a>),
-    /// `left` values of `bit_width` bits, packed MSB-first, from value `pos` of
-    /// `data`, which holds all their bits.
+    /// `cursor.left` values of `bit_width` bits, packed MSB-first, from value
+    /// `cursor.pos` of `data`, which holds all their bits.
     BitPacked {
         data: &'a [u8],
         bit_width: u8,
-        pos: usize,
-        left: usize,
+        cursor: BitPackedCursor,
     },
+}
+
+/// Live level decoder borrowing a [`LevelState`]'s cursor directly alongside
+/// its backing buffer slice.
+#[derive(Debug)]
+pub struct BoundLevel<'a> {
+    inner: BoundInner<'a>,
+    max_level: u8,
+}
+
+#[derive(Debug)]
+struct BoundBitPacked<'a> {
+    data: &'a [u8],
+    bit_width: u8,
+    cursor: BitPackedCursor,
+    out: &'a mut BitPackedCursor,
+}
+
+impl Drop for BoundBitPacked<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        *self.out = self.cursor;
+    }
+}
+
+#[derive(Debug)]
+enum BoundInner<'a> {
+    Zero,
+    Hybrid(BoundHybrid<'a>),
+    BitPacked(BoundBitPacked<'a>),
 }
 
 /// Consecutive levels as validity, set at the levels at the maximum.
@@ -67,6 +105,301 @@ fn level_error(level: u32, max: u8) -> ParquetError {
 
 fn eof(n: usize) -> ParquetError {
     ParquetError::eof_fmt(format_args!("levels end before {n} more levels"))
+}
+
+impl<'a> BoundLevel<'a> {
+    /// Maximum level value accepted by this decoder.
+    #[inline(always)]
+    pub fn max_level(&self) -> u8 {
+        self.max_level
+    }
+
+    /// Clones the current stream view and cursor into an independent owned
+    /// [`LevelDecoder`] for read-only lookahead.
+    #[inline(always)]
+    pub fn fork(&self) -> LevelDecoder<'a> {
+        let inner = match &self.inner {
+            BoundInner::Zero => Inner::Zero,
+            BoundInner::Hybrid(h) => Inner::Hybrid(h.fork()),
+            BoundInner::BitPacked(bp) => Inner::BitPacked {
+                data: bp.data,
+                bit_width: bp.bit_width,
+                cursor: bp.cursor,
+            },
+        };
+        LevelDecoder {
+            inner,
+            max_level: self.max_level,
+        }
+    }
+
+    /// Runs `f` with a scoped checkpoint handle of `self`. On
+    /// [`Checkpoint::Rewind`] or `Err`, restores this decoder's cursor to its
+    /// saved position (and skips `advance` levels on `Rewind`).
+    #[inline(always)]
+    pub fn checkpoint<T>(
+        &mut self,
+        f: impl FnOnce(&mut BoundLevel<'_>) -> Result<Checkpoint<T>>,
+    ) -> Result<T> {
+        let max_level = self.max_level;
+        match &mut self.inner {
+            BoundInner::Zero => {
+                let mut scoped = BoundLevel {
+                    inner: BoundInner::Zero,
+                    max_level,
+                };
+                match f(&mut scoped)? {
+                    Checkpoint::Keep(v) | Checkpoint::Rewind { value: v, .. } => Ok(v),
+                }
+            }
+            BoundInner::Hybrid(h) => h.checkpoint_owned(|hb| {
+                let mut scoped = BoundLevel {
+                    inner: BoundInner::Hybrid(hb),
+                    max_level,
+                };
+                f(&mut scoped)
+            }),
+            BoundInner::BitPacked(bp) => {
+                let mut cp = bp.cursor;
+                let res = {
+                    let mut scoped = BoundLevel {
+                        inner: BoundInner::BitPacked(BoundBitPacked {
+                            data: bp.data,
+                            bit_width: bp.bit_width,
+                            cursor: bp.cursor,
+                            out: &mut cp,
+                        }),
+                        max_level,
+                    };
+                    f(&mut scoped)
+                };
+                match res {
+                    Ok(Checkpoint::Keep(v)) => {
+                        bp.cursor = cp;
+                        Ok(v)
+                    }
+                    Ok(Checkpoint::Rewind { advance, value }) => {
+                        if advance > bp.cursor.left {
+                            return Err(eof(advance));
+                        }
+                        bp.cursor.pos += advance;
+                        bp.cursor.left -= advance;
+                        Ok(value)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    /// Appends the next `n` levels to `cursor`; fails if fewer levels remain, or
+    /// a level exceeds the maximum.
+    #[inline(always)]
+    fn levels_to(&mut self, n: usize, cursor: &mut InitCursor<'_, u8>) -> Result<()> {
+        let max_level = self.max_level;
+        let top = match &mut self.inner {
+            BoundInner::Zero => {
+                cursor.write_fill(n, 0);
+                0
+            }
+            BoundInner::Hybrid(decoder) => {
+                if u32::from(max_level) == (1u32 << decoder.bit_width()) - 1 {
+                    decoder.decode_cursor::<u8, false>(n, cursor)?;
+                    0
+                } else {
+                    decoder.decode_cursor::<u8, true>(n, cursor)?
+                }
+            }
+            BoundInner::BitPacked(bp) => {
+                if n > bp.cursor.left {
+                    return Err(eof(n));
+                }
+                let max = unpack_msb_cursor(bp.data, bp.bit_width, bp.cursor.pos, n, cursor);
+                bp.cursor.pos += n;
+                bp.cursor.left -= n;
+                u32::from(max)
+            }
+        };
+        if top > u32::from(max_level) {
+            return Err(level_error(top, max_level));
+        }
+        Ok(())
+    }
+
+    /// Appends the next `n` levels to `out`; fails if fewer levels remain, or a
+    /// level exceeds the maximum.
+    pub fn decode(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
+        try_extend_with(out, n, |cursor| self.levels_to(n, cursor))
+    }
+
+    /// Skips the next `n` levels.
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        match &mut self.inner {
+            BoundInner::Zero => Ok(()),
+            BoundInner::Hybrid(decoder) => decoder.skip(n),
+            BoundInner::BitPacked(bp) => {
+                if n > bp.cursor.left {
+                    return Err(eof(n));
+                }
+
+                bp.cursor.pos += n;
+                bp.cursor.left -= n;
+                Ok(())
+            }
+        }
+    }
+
+    /// Consumes the next `n` levels, handing them to `f` as validity in order.
+    fn for_each_piece(&mut self, n: usize, mut f: impl FnMut(Piece<'_>)) -> Result<()> {
+        let max = self.max_level;
+        let mut block = [0u8; BLOCK];
+        if let BoundInner::BitPacked(bp) = &mut self.inner {
+            if n > bp.cursor.left {
+                return Err(eof(n));
+            }
+            let mut left = n;
+            while left > 0 {
+                let k = left.min(BLOCK);
+                let top = unpack_msb(bp.data, bp.bit_width, bp.cursor.pos, &mut block[..k]);
+                bp.cursor.pos += k;
+                bp.cursor.left -= k;
+                if top > max {
+                    return Err(level_error(u32::from(top), max));
+                }
+                f(Piece::Word(validity_word(&block, k, max), k));
+                left -= k;
+            }
+
+            return Ok(());
+        }
+
+        let BoundInner::Hybrid(decoder) = &mut self.inner else {
+            f(Piece::Const(true, n));
+            return Ok(());
+        };
+
+        let bit_width = decoder.bit_width();
+        let mut left = n;
+        let complete = decoder.for_each_run(n, |run| {
+            match run {
+                Run::Rle { value, len } => {
+                    if value > u32::from(max) {
+                        return Err(level_error(value, max));
+                    }
+
+                    f(Piece::Const(value == u32::from(max), len));
+                }
+                // Levels of 1 bit cannot exceed the maximum of 1
+                Run::BitPacked { data, offset, len } if bit_width == 1 => {
+                    f(Piece::Bits(data.stream(), offset, len));
+                }
+                Run::BitPacked { data, offset, len } => {
+                    let bytes = data.data();
+                    let mut done = 0;
+                    while done < len {
+                        let k = (len - done).min(BLOCK);
+                        let levels = &mut block[..k];
+                        let top = unpack_into::<u8, true>(bit_width, bytes, offset + done, levels);
+                        if top > u32::from(max) {
+                            return Err(level_error(top, max));
+                        }
+
+                        f(Piece::Word(validity_word(&block, k, max), k));
+                        done += k;
+                    }
+                }
+            }
+            left -= run.len();
+            Ok(())
+        })?;
+        if !complete {
+            return Err(eof(left));
+        }
+
+        Ok(())
+    }
+
+    /// Consumes the next `n` levels and returns how many equal the maximum level:
+    /// for definition levels, the number of values they hold.
+    pub fn count_max(&mut self, n: usize) -> Result<usize> {
+        let max = self.max_level;
+        if let BoundInner::Hybrid(decoder) = &mut self.inner {
+            let bw = decoder.bit_width();
+            if bw == 1 && max == 1 {
+                return count_max_bw1(decoder, max, n);
+            }
+            if bw == 2 && (1..=3).contains(&max) {
+                return count_max_bw2(decoder, max, n);
+            }
+            if bw == 3 && (4..=7).contains(&max) {
+                return count_max_bw3(decoder, max, n);
+            }
+        }
+        let mut count = 0;
+        self.for_each_piece(n, |piece| {
+            count += match piece {
+                Piece::Const(valid, len) => usize::from(valid) * len,
+                Piece::Word(word, _) => word.count_ones() as usize,
+                Piece::Bits(data, offset, len) => {
+                    UnalignedBitChunk::new(data, offset, len).count_ones()
+                }
+            };
+        })?;
+
+        Ok(count)
+    }
+
+    /// Appends the validity of the next `n` levels to `out`, set where a level
+    /// equals the maximum level, and returns the number of unset bits: for the
+    /// definition levels of a flat nullable column, its null count.
+    ///
+    /// Bit-packed runs of 1-bit levels are copied as they are.
+    pub fn decode_validity(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
+        out.try_append_counted(n, |writer| {
+            let valid = match &mut self.inner {
+                // Levels of 1 bit (a maximum of 1) are their validity.
+                BoundInner::Hybrid(decoder) if decoder.bit_width() == 1 => {
+                    validity_bits(decoder, n, writer)?
+                }
+                _ => {
+                    let mut to = ValidityOut { writer };
+                    self.for_each_piece(n, |piece| to.piece(piece))?;
+                    to.writer.ones()
+                }
+            };
+            debug_assert_eq!(writer.written(), n);
+            Ok(n - valid)
+        })
+    }
+
+    /// Consumes the levels at the maximum level that come next in RLE runs, at most
+    /// `limit`, and returns their number: `limit` means that the next `limit`
+    /// levels are all at the maximum, such as a page without nulls, and the caller
+    /// needs no validity for them.
+    ///
+    /// Costs a few operations per run, and never unpacks; levels at the maximum in
+    /// bit-packed runs are not counted.
+    pub fn skip_max_runs(&mut self, limit: usize) -> Result<usize> {
+        let decoder = match &mut self.inner {
+            BoundInner::Zero => return Ok(limit),
+            BoundInner::Hybrid(decoder) => decoder,
+            BoundInner::BitPacked(_) => return Ok(0),
+        };
+
+        let mut done = 0;
+        while done < limit {
+            match decoder.peek_rle()? {
+                Some((value, len)) if value == u32::from(self.max_level) => {
+                    let k = len.min(limit - done);
+                    decoder.skip(k)?;
+                    done += k;
+                }
+                _ => break,
+            }
+        }
+
+        Ok(done)
+    }
 }
 
 impl<'a> LevelDecoder<'a> {
@@ -98,8 +431,10 @@ impl<'a> LevelDecoder<'a> {
             _ => Inner::BitPacked {
                 data,
                 bit_width,
-                pos: 0,
-                left: num_values,
+                cursor: BitPackedCursor {
+                    pos: 0,
+                    left: num_values,
+                },
             },
         };
 
@@ -140,239 +475,66 @@ impl<'a> LevelDecoder<'a> {
     }
 
     /// Maximum level value accepted by this decoder.
+    #[inline(always)]
     pub fn max_level(&self) -> u8 {
         self.max_level
     }
 
-    /// Appends the next `n` levels to `cursor`; fails if fewer levels remain, or
-    /// a level exceeds the maximum.
+    /// Borrows this decoder as a [`BoundLevel`].
     #[inline(always)]
-    fn levels_to(&mut self, n: usize, cursor: &mut InitCursor<'_, u8>) -> Result<()> {
-        let max_level = self.max_level;
-        let top = match &mut self.inner {
-            Inner::Zero => {
-                cursor.write_fill(n, 0);
-                0
-            }
-            Inner::Hybrid(decoder) => {
-                if u32::from(max_level) == (1u32 << decoder.bit_width()) - 1 {
-                    decoder.decode_cursor::<u8, false>(n, cursor)?;
-                    0
-                } else {
-                    decoder.decode_cursor::<u8, true>(n, cursor)?
-                }
-            }
+    pub fn as_bound(&mut self) -> BoundLevel<'_> {
+        let inner = match &mut self.inner {
+            Inner::Zero => BoundInner::Zero,
+            Inner::Hybrid(h) => BoundInner::Hybrid(h.as_bound()),
             Inner::BitPacked {
                 data,
                 bit_width,
-                pos,
-                left,
+                cursor,
             } => {
-                if n > *left {
-                    return Err(eof(n));
-                }
-                let max = unpack_msb_cursor(data, *bit_width, *pos, n, cursor);
-                *pos += n;
-                *left -= n;
-                u32::from(max)
+                let live = *cursor;
+                BoundInner::BitPacked(BoundBitPacked {
+                    data,
+                    bit_width: *bit_width,
+                    cursor: live,
+                    out: cursor,
+                })
             }
         };
-        if top > u32::from(max_level) {
-            return Err(level_error(top, max_level));
+        BoundLevel {
+            inner,
+            max_level: self.max_level,
         }
-        Ok(())
     }
 
     /// Appends the next `n` levels to `out`; fails if fewer levels remain, or a
     /// level exceeds the maximum.
+    #[inline(always)]
     pub fn decode(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
-        struct LevelFiller<'a, 'b> {
-            decoder: &'b mut LevelDecoder<'a>,
-            n: usize,
-        }
-        impl InitFiller<u8, (), ParquetError> for LevelFiller<'_, '_> {
-            #[inline(always)]
-            fn fill(self, cursor: &mut InitCursor<'_, u8>) -> Result<()> {
-                self.decoder.levels_to(self.n, cursor)
-            }
-        }
-        try_extend_with_filler(out, n, LevelFiller { decoder: self, n })
+        self.as_bound().decode(n, out)
     }
 
     /// Skips the next `n` levels.
+    #[inline(always)]
     pub fn skip(&mut self, n: usize) -> Result<()> {
-        match &mut self.inner {
-            Inner::Zero => Ok(()),
-            Inner::Hybrid(decoder) => decoder.skip(n),
-            Inner::BitPacked { pos, left, .. } => {
-                if n > *left {
-                    return Err(eof(n));
-                }
-
-                *pos += n;
-                *left -= n;
-                Ok(())
-            }
-        }
+        self.as_bound().skip(n)
     }
 
-    /// Consumes the next `n` levels, handing them to `f` as validity in order.
-    fn for_each_piece(&mut self, n: usize, mut f: impl FnMut(Piece<'_>)) -> Result<()> {
-        let max = self.max_level;
-        let mut block = [0u8; BLOCK];
-        if let Inner::BitPacked {
-            data,
-            bit_width,
-            pos,
-            left: rem,
-        } = &mut self.inner
-        {
-            if n > *rem {
-                return Err(eof(n));
-            }
-            let mut left = n;
-            while left > 0 {
-                let k = left.min(BLOCK);
-                let top = unpack_msb(data, *bit_width, *pos, &mut block[..k]);
-                *pos += k;
-                *rem -= k;
-                if top > max {
-                    return Err(level_error(u32::from(top), max));
-                }
-                f(Piece::Word(validity_word(&block, k, max), k));
-                left -= k;
-            }
-
-            return Ok(());
-        }
-
-        let Inner::Hybrid(decoder) = &mut self.inner else {
-            f(Piece::Const(true, n));
-            return Ok(());
-        };
-
-        let bit_width = decoder.bit_width();
-        let mut left = n;
-        while left > 0 {
-            let Some(run) = decoder.next_run(left)? else {
-                return Err(eof(left));
-            };
-
-            match run {
-                Run::Rle { value, len } => {
-                    if value > u32::from(max) {
-                        return Err(level_error(value, max));
-                    }
-
-                    f(Piece::Const(value == u32::from(max), len));
-                }
-                // Levels of 1 bit cannot exceed the maximum of 1
-                Run::BitPacked { data, offset, len } if bit_width == 1 => {
-                    f(Piece::Bits(data.stream(), offset, len));
-                }
-                Run::BitPacked { data, offset, len } => {
-                    let bytes = data.data();
-                    let mut done = 0;
-                    while done < len {
-                        let k = (len - done).min(BLOCK);
-                        let levels = &mut block[..k];
-                        let top = unpack_into::<u8, true>(bit_width, bytes, offset + done, levels);
-                        if top > u32::from(max) {
-                            return Err(level_error(top, max));
-                        }
-
-                        f(Piece::Word(validity_word(&block, k, max), k));
-                        done += k;
-                    }
-                }
-            }
-
-            left -= run.len();
-        }
-
-        Ok(())
-    }
-
-    /// Consumes the next `n` levels and returns how many equal the maximum level:
-    /// for definition levels, the number of values they hold.
+    /// Consumes the next `n` levels and returns how many equal the maximum level.
+    #[inline(always)]
     pub fn count_max(&mut self, n: usize) -> Result<usize> {
-        let max = self.max_level;
-        if let Inner::Hybrid(decoder) = &mut self.inner {
-            let bw = decoder.bit_width();
-            if bw == 1 && max == 1 {
-                return count_max_bw1(decoder, max, n);
-            }
-            if bw == 2 && (1..=3).contains(&max) {
-                return count_max_bw2(decoder, max, n);
-            }
-            if bw == 3 && (4..=7).contains(&max) {
-                return count_max_bw3(decoder, max, n);
-            }
-        }
-        let mut count = 0;
-        self.for_each_piece(n, |piece| {
-            count += match piece {
-                Piece::Const(valid, len) => usize::from(valid) * len,
-                Piece::Word(word, _) => word.count_ones() as usize,
-                Piece::Bits(data, offset, len) => {
-                    UnalignedBitChunk::new(data, offset, len).count_ones()
-                }
-            };
-        })?;
-
-        Ok(count)
+        self.as_bound().count_max(n)
     }
 
-    /// Appends the validity of the next `n` levels to `out`, set where a level
-    /// equals the maximum level, and returns the number of unset bits: for the
-    /// definition levels of a flat nullable column, its null count.
-    ///
-    /// Bit-packed runs of 1-bit levels are copied as they are.
+    /// Appends the validity of the next `n` levels to `out`, returning the null count.
+    #[inline(always)]
     pub fn decode_validity(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
-        out.try_append_counted(n, |writer| {
-            let valid = match &mut self.inner {
-                // Levels of 1 bit (a maximum of 1) are their validity.
-                Inner::Hybrid(decoder) if decoder.bit_width() == 1 => {
-                    validity_bits(decoder, n, writer)?
-                }
-                _ => {
-                    let mut to = ValidityOut { writer };
-                    self.for_each_piece(n, |piece| to.piece(piece))?;
-                    to.writer.ones()
-                }
-            };
-            debug_assert_eq!(writer.written(), n);
-            Ok(n - valid)
-        })
+        self.as_bound().decode_validity(n, out)
     }
 
-    /// Consumes the levels at the maximum level that come next in RLE runs, at most
-    /// `limit`, and returns their number: `limit` means that the next `limit`
-    /// levels are all at the maximum, such as a page without nulls, and the caller
-    /// needs no validity for them.
-    ///
-    /// Costs a few operations per run, and never unpacks; levels at the maximum in
-    /// bit-packed runs are not counted.
+    /// Consumes leading RLE runs at the maximum level, at most `limit`.
+    #[inline(always)]
     pub fn skip_max_runs(&mut self, limit: usize) -> Result<usize> {
-        let decoder = match &mut self.inner {
-            Inner::Zero => return Ok(limit),
-            Inner::Hybrid(decoder) => decoder,
-            Inner::BitPacked { .. } => return Ok(0),
-        };
-
-        let mut done = 0;
-        while done < limit {
-            match decoder.peek_rle()? {
-                Some((value, len)) if value == u32::from(self.max_level) => {
-                    let k = len.min(limit - done);
-                    decoder.skip(k)?;
-                    done += k;
-                }
-                _ => break,
-            }
-        }
-
-        Ok(done)
+        self.as_bound().skip_max_runs(limit)
     }
 }
 
@@ -392,8 +554,7 @@ enum InnerState {
         start: usize,
         end: usize,
         bit_width: u8,
-        pos: usize,
-        left: usize,
+        cursor: BitPackedCursor,
     },
 }
 
@@ -438,8 +599,10 @@ impl LevelState {
                 start: offset,
                 end,
                 bit_width,
-                pos: 0,
-                left: num_values,
+                cursor: BitPackedCursor {
+                    pos: 0,
+                    left: num_values,
+                },
             },
         };
         Ok((Self { inner, max_level }, end))
@@ -490,74 +653,41 @@ impl LevelState {
         self.max_level
     }
 
-    /// Binds this state to its backing `buf`, returning a live [`LevelDecoder`].
+    /// Binds this state to its backing `buf`, returning a live [`BoundLevel`].
     #[inline(always)]
-    pub fn bind<'a>(&self, buf: &'a [u8]) -> LevelDecoder<'a> {
-        let inner = match &self.inner {
-            InnerState::Zero => Inner::Zero,
-            InnerState::Hybrid(h) => Inner::Hybrid(h.bind(buf)),
-            &InnerState::BitPacked {
+    pub fn bind<'a>(&'a mut self, buf: &'a [u8]) -> BoundLevel<'a> {
+        let inner = match &mut self.inner {
+            InnerState::Zero => BoundInner::Zero,
+            InnerState::Hybrid(h) => BoundInner::Hybrid(h.bind(buf)),
+            InnerState::BitPacked {
                 start,
                 end,
                 bit_width,
-                pos,
-                left,
-            } => Inner::BitPacked {
-                data: &buf[start..end],
-                bit_width,
-                pos,
-                left,
-            },
+                cursor,
+            } => {
+                let live = *cursor;
+                BoundInner::BitPacked(BoundBitPacked {
+                    data: &buf[*start..*end],
+                    bit_width: *bit_width,
+                    cursor: live,
+                    out: cursor,
+                })
+            }
         };
-        LevelDecoder {
+        BoundLevel {
             inner,
             max_level: self.max_level,
         }
-    }
-
-    /// Commits `dec`'s updated cursor position back into `self`.
-    #[inline(always)]
-    pub fn commit(&mut self, dec: LevelDecoder<'_>) {
-        match (&mut self.inner, dec.inner) {
-            (InnerState::Zero, Inner::Zero) => {}
-            (InnerState::Hybrid(state), Inner::Hybrid(decoder)) => state.commit(decoder),
-            (
-                InnerState::BitPacked { pos, left, .. },
-                Inner::BitPacked {
-                    pos: new_pos,
-                    left: new_left,
-                    ..
-                },
-            ) => {
-                *pos = new_pos;
-                *left = new_left;
-            }
-            _ => unreachable!("LevelDecoder variant matches LevelState"),
-        }
-    }
-
-    /// Binds a live [`LevelDecoder`] over `buf`, runs `f`, and commits the
-    /// updated cursor back into `self`.
-    #[inline(always)]
-    pub fn with_decoder<'a, R>(
-        &mut self,
-        buf: &'a [u8],
-        f: impl FnOnce(&mut LevelDecoder<'a>) -> R,
-    ) -> R {
-        let mut dec = self.bind(buf);
-        let res = f(&mut dec);
-        self.commit(dec);
-        res
     }
 }
 
 /// Writes the next `n` levels of `decoder`, of 1 bit, to `writer` as they are,
 /// and returns how many are set.
 ///
-/// The loop of [`LevelDecoder::decode_validity`] for the levels of a flat
+/// The loop of [`BoundLevel::decode_validity`] for the levels of a flat
 /// nullable column, with the writer in registers.
 fn validity_bits(
-    decoder: &mut HybridDecoder<'_>,
+    decoder: &mut BoundHybrid<'_>,
     n: usize,
     writer: &mut BitWriter<'_>,
 ) -> Result<usize> {
@@ -649,14 +779,11 @@ fn validity_word(block: &[u8; BLOCK], k: usize, max: u8) -> u64 {
 /// validating `<= max` and counting `== max` 32 levels at a time without
 /// unpacking to `[u8; 64]`.
 #[inline(always)]
-fn count_max_bw2_impl(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+fn count_max_bw2_impl(decoder: &mut BoundHybrid<'_>, max: u8, n: usize) -> Result<usize> {
     const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
     let mut left = n;
     let mut count = 0usize;
-    while left > 0 {
-        let Some(run) = decoder.next_run(left)? else {
-            return Err(eof(left));
-        };
+    let complete = decoder.for_each_run(n, |run| {
         match run {
             Run::Rle { value, len } => {
                 if value > u32::from(max) {
@@ -716,24 +843,28 @@ fn count_max_bw2_impl(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Res
             }
         }
         left -= run.len();
+        Ok(())
+    })?;
+    if !complete {
+        return Err(eof(left));
     }
     Ok(count)
 }
 
 #[inline(always)]
 fn dispatch_count_max<'b>(
-    decoder: &mut HybridDecoder<'b>,
+    decoder: &mut BoundHybrid<'b>,
     max: u8,
     n: usize,
-    f: impl FnOnce(&mut HybridDecoder<'b>, u8, usize) -> Result<usize>,
+    f: impl FnOnce(&mut BoundHybrid<'b>, u8, usize) -> Result<usize>,
 ) -> Result<usize> {
     struct Runner<'a, 'b, F> {
-        decoder: &'a mut HybridDecoder<'b>,
+        decoder: &'a mut BoundHybrid<'b>,
         max: u8,
         n: usize,
         f: F,
     }
-    impl<'b, F: FnOnce(&mut HybridDecoder<'b>, u8, usize) -> Result<usize>>
+    impl<'b, F: FnOnce(&mut BoundHybrid<'b>, u8, usize) -> Result<usize>>
         crate::dispatch::KernelRunner for Runner<'_, 'b, F>
     {
         type Output = Result<usize>;
@@ -753,13 +884,10 @@ fn dispatch_count_max<'b>(
 /// Direct `POPCNT`-dispatched `count_max` for `bit_width == 1` (`max == 1`),
 /// scanning 64-bit little-endian words without constructing `UnalignedBitChunk`.
 #[inline(always)]
-fn count_max_bw1_impl(decoder: &mut HybridDecoder<'_>, _max: u8, n: usize) -> Result<usize> {
+fn count_max_bw1_impl(decoder: &mut BoundHybrid<'_>, _max: u8, n: usize) -> Result<usize> {
     let mut left = n;
     let mut count = 0usize;
-    while left > 0 {
-        let Some(run) = decoder.next_run(left)? else {
-            return Err(eof(left));
-        };
+    let complete = decoder.for_each_run(n, |run| {
         match run {
             Run::Rle { value, len } => {
                 if value > 1 {
@@ -822,15 +950,19 @@ fn count_max_bw1_impl(decoder: &mut HybridDecoder<'_>, _max: u8, n: usize) -> Re
             }
         }
         left -= run.len();
+        Ok(())
+    })?;
+    if !complete {
+        return Err(eof(left));
     }
     Ok(count)
 }
 
-fn count_max_bw1(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+fn count_max_bw1(decoder: &mut BoundHybrid<'_>, max: u8, n: usize) -> Result<usize> {
     dispatch_count_max(decoder, max, n, count_max_bw1_impl)
 }
 
-fn count_max_bw2(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+fn count_max_bw2(decoder: &mut BoundHybrid<'_>, max: u8, n: usize) -> Result<usize> {
     dispatch_count_max(decoder, max, n, count_max_bw2_impl)
 }
 
@@ -838,15 +970,12 @@ fn count_max_bw2(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<u
 /// validating `<= max` and counting `== max` 16 levels (48 bits) at a time
 /// without unpacking to `[u8; 64]`.
 #[inline(always)]
-fn count_max_bw3_impl(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+fn count_max_bw3_impl(decoder: &mut BoundHybrid<'_>, max: u8, n: usize) -> Result<usize> {
     // Low bit of each of the 16 3-bit lanes in bits `0..48` (`0, 3, 6, ..., 45`).
     const LANE0: u64 = 0x0000_2492_4924_9249;
     let mut left = n;
     let mut count = 0usize;
-    while left > 0 {
-        let Some(run) = decoder.next_run(left)? else {
-            return Err(eof(left));
-        };
+    let complete = decoder.for_each_run(n, |run| {
         match run {
             Run::Rle { value, len } => {
                 if value > u32::from(max) {
@@ -922,11 +1051,15 @@ fn count_max_bw3_impl(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Res
             }
         }
         left -= run.len();
+        Ok(())
+    })?;
+    if !complete {
+        return Err(eof(left));
     }
     Ok(count)
 }
 
-fn count_max_bw3(decoder: &mut HybridDecoder<'_>, max: u8, n: usize) -> Result<usize> {
+fn count_max_bw3(decoder: &mut BoundHybrid<'_>, max: u8, n: usize) -> Result<usize> {
     dispatch_count_max(decoder, max, n, count_max_bw3_impl)
 }
 
@@ -1155,8 +1288,8 @@ mod tests {
         }
     }
 
-    /// Contract A: on every error the outputs are as they were, and no count
-    /// panics.
+    /// Under the [decoding contract](crate#decoding-contract), every error
+    /// leaves the outputs as they were, and no count panics.
     #[test]
     fn errors_leave_outputs_unchanged() {
         let mut block = Vec::new();
@@ -1367,7 +1500,7 @@ mod tests {
         let mut out = BitBuilder::new(n);
         let valid = out.try_append_counted(n, |writer| {
             let mut to = ValidityOut { writer };
-            dec.for_each_piece(n, |piece| to.piece(piece))?;
+            dec.as_bound().for_each_piece(n, |piece| to.piece(piece))?;
             Ok::<usize, ParquetError>(to.writer.ones())
         })?;
         let bits: Vec<bool> = out.iter().collect();
@@ -1607,9 +1740,7 @@ mod tests {
             let mut pos = 0;
             while pos < n {
                 let step = rng.random_range(1..=17).min(n - pos);
-                state
-                    .with_decoder(&page, |d| d.decode(step, &mut got))
-                    .unwrap();
+                state.bind(&page).decode(step, &mut got).unwrap();
                 pos += step;
             }
             assert_eq!(got, levels, "max={max}");
@@ -1623,11 +1754,93 @@ mod tests {
                 let (mut state, bp_end) = LevelState::v1_at(enc, &bp_page, 1, max, n).unwrap();
                 assert_eq!(bp_end, bp_page.len());
                 let mut bp_got = Vec::new();
-                state
-                    .with_decoder(&bp_page, |d| d.decode(n, &mut bp_got))
-                    .unwrap();
+                state.bind(&bp_page).decode(n, &mut bp_got).unwrap();
                 assert_eq!(bp_got, levels, "BIT_PACKED max={max}");
             }
         }
+    }
+
+    #[test]
+    fn level_bound_swap_variants_checkpoint_and_short_slice() {
+        let lv_hyb = vec![0u8, 1, 1, 0, 1, 1, 1, 0, 1, 0];
+        let mut hyb_block = Vec::new();
+        encode_levels(&lv_hyb, 1, &mut hyb_block).unwrap();
+
+        let lv_bp = vec![0u8, 1, 2, 3, 2, 1, 0, 3, 1, 2, 3, 0, 2, 2, 1, 3];
+        let bp_bytes = bit_packed(&lv_bp, 2);
+
+        let mut st_zero = LevelState::rle(&[], 0).unwrap();
+        let mut st_hyb = LevelState::rle(&hyb_block, 1).unwrap();
+        let (mut st_bp, _) = LevelState::bit_packed_at(&bp_bytes, 0, 3, lv_bp.len()).unwrap();
+
+        // Swap across Zero, Hybrid, and BitPacked variants.
+        {
+            let mut bz = st_zero.bind(&[]);
+            let mut bh = st_hyb.bind(&hyb_block);
+            let mut bb = st_bp.bind(&bp_bytes);
+
+            std::mem::swap(&mut bz, &mut bh);
+            std::mem::swap(&mut bh, &mut bb);
+            // bz -> st_hyb, bh -> st_bp, bb -> st_zero
+            let mut out = Vec::new();
+            bz.decode(4, &mut out).unwrap();
+            assert_eq!(out, lv_hyb[..4]);
+            out.clear();
+            bh.decode(6, &mut out).unwrap();
+            assert_eq!(out, lv_bp[..6]);
+            out.clear();
+            bb.decode(3, &mut out).unwrap();
+            assert_eq!(out, [0, 0, 0]);
+        }
+
+        // Checkpoints on Hybrid and BitPacked restore + advance cleanly.
+        {
+            let mut bh = st_hyb.bind(&hyb_block);
+            let v = bh
+                .checkpoint(|scoped| {
+                    let mut tmp = Vec::new();
+                    scoped.decode(6, &mut tmp)?;
+                    assert_eq!(tmp, lv_hyb[4..]);
+                    Ok(Checkpoint::Rewind {
+                        advance: 2,
+                        value: 11usize,
+                    })
+                })
+                .unwrap();
+            assert_eq!(v, 11);
+            let mut rem = Vec::new();
+            bh.decode(4, &mut rem).unwrap();
+            assert_eq!(rem, lv_hyb[6..]);
+        }
+        {
+            let mut bb = st_bp.bind(&bp_bytes);
+            assert!(
+                bb.checkpoint(|scoped| {
+                    let mut tmp = Vec::new();
+                    scoped.decode(5, &mut tmp)?;
+                    Err::<Checkpoint<()>, _>(ParquetError::general("abort"))
+                })
+                .is_err()
+            );
+            let mut rem = Vec::new();
+            bb.decode(lv_bp.len() - 6, &mut rem).unwrap();
+            assert_eq!(rem, lv_bp[6..]);
+        }
+
+        // Short slices panic cleanly for both Hybrid and BitPacked states.
+        let mut st_h2 = LevelState::rle(&hyb_block, 1).unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = st_h2.bind(&hyb_block[..hyb_block.len() - 1]);
+            }))
+            .is_err()
+        );
+        let (mut st_b2, _) = LevelState::bit_packed_at(&bp_bytes, 0, 3, lv_bp.len()).unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = st_b2.bind(&bp_bytes[..bp_bytes.len() - 1]);
+            }))
+            .is_err()
+        );
     }
 }

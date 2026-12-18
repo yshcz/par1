@@ -6,7 +6,6 @@ mod cursor;
 
 use par1_ir::Offset;
 use std::convert::Infallible;
-use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Pod;
@@ -179,39 +178,6 @@ pub(crate) fn extend_with<T, R>(
     match cursor::commit_spare(vec, Some(reserve_cap), |c| Ok::<_, Infallible>(f(c))) {
         Ok(out) => out,
     }
-}
-
-/// Fallible filler passed to [`try_extend_with_filler`] so implementations can
-/// carry `#[inline(always)]` on stable Rust without outlining a closure body.
-pub(crate) trait InitFiller<T, R, E> {
-    fn fill(self, cursor: &mut InitCursor<'_, T>) -> std::result::Result<R, E>;
-}
-
-/// Reserves `reserve_cap` spare slots in `vec`, initializes a prefix via
-/// `filler`, and commits the written count. On error, `vec` stays unchanged.
-#[inline(always)]
-pub(crate) fn try_extend_with_filler<T, R, E>(
-    vec: &mut Vec<T>,
-    reserve_cap: usize,
-    filler: impl InitFiller<T, R, E>,
-) -> std::result::Result<R, E>
-where
-    E: From<ParquetError>,
-{
-    try_extend_with(vec, reserve_cap, |cursor| filler.fill(cursor))
-}
-
-/// `s` as a slice of possibly uninitialized elements, for a writer.
-///
-/// # Safety
-///
-/// Nothing writes an uninitialized value through the result.
-#[inline(always)]
-#[expect(unsafe_code)]
-pub(crate) unsafe fn as_uninit<T>(s: &mut [T]) -> &mut [MaybeUninit<T>] {
-    // SAFETY: [caller] `MaybeUninit<T>` has the layout of `T`, and the caller writes
-    // only initialized values
-    unsafe { &mut *(std::ptr::from_mut(s) as *mut [MaybeUninit<T>]) }
 }
 
 /// Bytes past the values that [`ByteOut`] keeps reserved and may write, to

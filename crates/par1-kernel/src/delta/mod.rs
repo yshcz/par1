@@ -1,7 +1,9 @@
 //! Parquet delta encodings and decoders.
 //!
-//! Covers all three Parquet delta formats, each split into an encoder and a
-//! streaming page decoder:
+//! Covers all three Parquet delta formats, each split into an encoder, an
+//! owned page decoder, and a lifetime-free `*State` / `Bound*` cursor pair
+//! (`DeltaBitPackState` / `BoundDeltaBitPack`, `DeltaLengthState` /
+//! `BoundDeltaLength`, and `DeltaByteArrayState` / `BoundDeltaByteArray`):
 //!
 //! - **`DELTA_BINARY_PACKED`** ([`binary_packed`] / [`decode`]): block/miniblock
 //!   bit-packed deltas for `INT32` and `INT64`, decoded with partial-tail AVX2
@@ -20,13 +22,12 @@ pub mod decode_bytes;
 #[cfg(test)]
 mod fixtures;
 pub mod length;
-pub mod state;
 
 pub use binary_packed::{DeltaBitPackEncoder, DeltaInt, DeltaLayout};
 pub use byte_array::DeltaByteArrayEncoder;
-pub use decode::{DeltaBitPackDecoder, DeltaValue};
+pub use decode::{BoundDeltaBitPack, DeltaBitPackDecoder, DeltaBitPackState, DeltaValue};
 pub use decode_bytes::{
-    DeltaByteArrayDecoder, DeltaByteArrayState, DeltaLengthDecoder, DeltaLengthState,
+    BoundDeltaByteArray, BoundDeltaLength, DeltaByteArrayDecoder, DeltaByteArrayState,
+    DeltaLengthDecoder, DeltaLengthState,
 };
 pub use length::DeltaLengthEncoder;
-pub use state::DeltaBitPackState;

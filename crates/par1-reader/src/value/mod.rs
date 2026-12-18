@@ -22,7 +22,6 @@ use validity::selected_word_mask;
 pub(crate) use validity::{LazyValidity, Slots};
 
 use std::any::Any;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
@@ -32,13 +31,13 @@ use par1_ir::bit::WordMask;
 use par1_ir::buffer::ColumnPool;
 use par1_ir::{BitBuilder, BitSlice, IrColumn, Validity};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
-use par1_kernel::byte_stream_split::{ByteStreamSplitDecoder, ByteStreamSplitState};
+use par1_kernel::byte_stream_split::{BoundByteStreamSplit, ByteStreamSplitState};
 use par1_kernel::delta::{
-    DeltaBitPackDecoder, DeltaBitPackState, DeltaByteArrayDecoder, DeltaByteArrayState,
-    DeltaLengthDecoder, DeltaLengthState, DeltaValue,
+    BoundDeltaBitPack, BoundDeltaByteArray, BoundDeltaLength, DeltaBitPackState,
+    DeltaByteArrayState, DeltaLengthState, DeltaValue,
 };
-use par1_kernel::levels::LevelDecoder;
-use par1_kernel::rle::{HybridDecoder, HybridState, RleBoolDecoder, RleBoolState};
+use par1_kernel::levels::{BoundLevel, Checkpoint};
+use par1_kernel::rle::{BoundHybrid, BoundRleBool, HybridState, RleBoolState};
 
 use crate::page::{DataHeader, DecompressingPage, DictionaryHeader, Page, PageBuffer, Pages};
 use crate::selection::{MaskSlice, for_each_nullable_chunk};
@@ -240,26 +239,16 @@ impl PendingSparseDict {
     }
 }
 
-/// Callback executed inside [`DecoderState::with_bound`] with an owned live
-/// decoder bound to a single page slice lifetime `'a`, returning both the
-/// advanced decoder (to commit back) and the call's output.
-pub(crate) trait BindOp<S: DecoderState + ?Sized> {
-    type Output;
-
-    fn call(self, bound: S::Bound<'_>) -> (S::Bound<'_>, Self::Output);
-}
-
 /// Lifetime-free per-page decoder state bound once per batch or extent to its
 /// page values slice `&[u8]`.
 ///
-/// Inner loops operate directly on borrowed `'a` decoders in registers, then
-/// commit the updated cursor back into `self` once the batch/extent finishes.
+/// Live decoders borrow `self`'s cursor directly, so progress updates in place
+/// without a separate commit step.
 pub(crate) trait DecoderState: Send + 'static {
     type Bound<'a>;
 
-    /// Binds an owned live decoder to `section`, runs `op`, and commits the
-    /// updated cursor back into `self`.
-    fn with_bound<O: BindOp<Self>>(&mut self, section: &[u8], op: O) -> O::Output;
+    /// Binds a live decoder borrowing `self`'s cursor directly over `section`.
+    fn bind<'a>(&'a mut self, section: &'a [u8]) -> Self::Bound<'a>;
 
     /// Shared access to dictionary index state when this decoder holds
     /// dictionary indices.
@@ -280,9 +269,7 @@ impl DecoderState for () {
     type Bound<'a> = ();
 
     #[inline(always)]
-    fn with_bound<O: BindOp<Self>>(&mut self, _section: &[u8], op: O) -> O::Output {
-        op.call(()).1
-    }
+    fn bind<'a>(&'a mut self, _section: &'a [u8]) {}
 }
 
 /// Lifetime-free per-page values state stored inside [`ErasedValues`].
@@ -299,54 +286,13 @@ pub(crate) enum ValuesState<E, X> {
 }
 
 impl<E: DecoderState, X: DecoderState> ValuesState<E, X> {
-    /// Binds a live borrowed [`Values`] over `section` once for `f`, writing
-    /// the updated cursor back into `self` on return.
+    /// Binds a live borrowed [`Values`] over `section` once for `f`.
     #[inline(always)]
     pub(crate) fn with_bound<R>(
         &mut self,
         section: &[u8],
         f: impl for<'a> FnOnce(&mut Values<'a, E::Bound<'a>, X::Bound<'a>>) -> R,
     ) -> R {
-        struct EncodedOp<F, X>(F, PhantomData<fn() -> X>);
-        impl<E, X, F, R> BindOp<E> for EncodedOp<F, X>
-        where
-            E: DecoderState,
-            X: DecoderState,
-            F: for<'a> FnOnce(&mut Values<'a, E::Bound<'a>, X::Bound<'a>>) -> R,
-        {
-            type Output = R;
-
-            #[inline(always)]
-            fn call(self, enc: E::Bound<'_>) -> (E::Bound<'_>, R) {
-                let mut v = Values::Encoded(enc);
-                let res = (self.0)(&mut v);
-                let Values::Encoded(enc) = v else {
-                    unreachable!("ValueDecoder preserves Values::Encoded variant");
-                };
-                (enc, res)
-            }
-        }
-
-        struct OtherOp<F, E>(F, PhantomData<fn() -> E>);
-        impl<E, X, F, R> BindOp<X> for OtherOp<F, E>
-        where
-            E: DecoderState,
-            X: DecoderState,
-            F: for<'a> FnOnce(&mut Values<'a, E::Bound<'a>, X::Bound<'a>>) -> R,
-        {
-            type Output = R;
-
-            #[inline(always)]
-            fn call(self, other: X::Bound<'_>) -> (X::Bound<'_>, R) {
-                let mut v = Values::Other(other);
-                let res = (self.0)(&mut v);
-                let Values::Other(other) = v else {
-                    unreachable!("ValueDecoder preserves Values::Other variant");
-                };
-                (other, res)
-            }
-        }
-
         match self {
             Self::Plain { pos } => {
                 let mut v = Values::Plain {
@@ -359,8 +305,14 @@ impl<E: DecoderState, X: DecoderState> ValuesState<E, X> {
                 }
                 res
             }
-            Self::Encoded(e) => e.with_bound(section, EncodedOp::<_, X>(f, PhantomData)),
-            Self::Other(x) => x.with_bound(section, OtherOp::<_, E>(f, PhantomData)),
+            Self::Encoded(e) => {
+                let mut v = Values::Encoded(e.bind(section));
+                f(&mut v)
+            }
+            Self::Other(x) => {
+                let mut v = Values::Other(x.bind(section));
+                f(&mut v)
+            }
         }
     }
 
@@ -425,20 +377,17 @@ impl DecoderState for Never {
     type Bound<'a> = Never;
 
     #[inline(always)]
-    fn with_bound<O: BindOp<Self>>(&mut self, _section: &[u8], _op: O) -> O::Output {
+    fn bind<'a>(&'a mut self, _section: &'a [u8]) -> Never {
         self.absurd()
     }
 }
 
 impl DecoderState for RleBoolState {
-    type Bound<'a> = RleBoolDecoder<'a>;
+    type Bound<'a> = BoundRleBool<'a>;
 
     #[inline(always)]
-    fn with_bound<O: BindOp<Self>>(&mut self, section: &[u8], op: O) -> O::Output {
-        let bound = self.bind(section);
-        let (bound, res) = op.call(bound);
-        self.commit(bound);
-        res
+    fn bind<'a>(&'a mut self, section: &'a [u8]) -> BoundRleBool<'a> {
+        RleBoolState::bind(self, section)
     }
 }
 
@@ -462,19 +411,10 @@ impl<T: DeltaValue> IntValuesState<T> {
     }
 
     #[inline(always)]
-    pub(crate) fn bind<'a>(&self, section: &'a [u8]) -> IntValues<'a, T> {
+    pub(crate) fn bind<'a>(&'a mut self, section: &'a [u8]) -> IntValues<'a, T> {
         match self {
             Self::Delta(s) => IntValues::Delta(s.bind(section)),
             Self::Split(s) => IntValues::Split(s.bind(section)),
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn commit(&mut self, bound: IntValues<'_, T>) {
-        match (self, bound) {
-            (Self::Delta(s), IntValues::Delta(d)) => s.commit(d),
-            (Self::Split(s), IntValues::Split(d)) => s.commit(d),
-            _ => unreachable!("IntValues variant matches IntValuesState"),
         }
     }
 }
@@ -482,8 +422,8 @@ impl<T: DeltaValue> IntValuesState<T> {
 /// An `INT32` (`T` = `i32`) or `INT64` (`i64`) values section in
 /// `DELTA_BINARY_PACKED` or `BYTE_STREAM_SPLIT`.
 pub(crate) enum IntValues<'a, T: DeltaValue> {
-    Delta(DeltaBitPackDecoder<'a, T>),
-    Split(ByteStreamSplitDecoder<'a>),
+    Delta(BoundDeltaBitPack<'a, T>),
+    Split(BoundByteStreamSplit<'a>),
 }
 
 impl<T: DeltaValue> IntValues<'_, T> {
@@ -519,19 +459,10 @@ impl FlbaValuesState {
     }
 
     #[inline(always)]
-    pub(crate) fn bind<'a>(&mut self, section: &'a [u8]) -> FlbaValues<'a> {
+    pub(crate) fn bind<'a>(&'a mut self, section: &'a [u8]) -> FlbaValues<'a> {
         match self {
             Self::Bytes(s) => FlbaValues::Bytes(s.bind(section)),
             Self::Split(s) => FlbaValues::Split(s.bind(section)),
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn commit(&mut self, bound: FlbaValues<'_>) {
-        match (self, bound) {
-            (Self::Bytes(s), FlbaValues::Bytes(d)) => s.commit(d),
-            (Self::Split(s), FlbaValues::Split(d)) => s.commit(d),
-            _ => unreachable!("FlbaValues variant matches FlbaValuesState"),
         }
     }
 }
@@ -540,11 +471,8 @@ impl DecoderState for FlbaValuesState {
     type Bound<'a> = FlbaValues<'a>;
 
     #[inline(always)]
-    fn with_bound<O: BindOp<Self>>(&mut self, section: &[u8], op: O) -> O::Output {
-        let bound = self.bind(section);
-        let (bound, res) = op.call(bound);
-        self.commit(bound);
-        res
+    fn bind<'a>(&'a mut self, section: &'a [u8]) -> FlbaValues<'a> {
+        FlbaValuesState::bind(self, section)
     }
 }
 
@@ -552,11 +480,11 @@ impl DecoderState for FlbaValuesState {
 /// `BYTE_STREAM_SPLIT`.
 #[expect(
     clippy::large_enum_variant,
-    reason = "one per data page, which holds it once: its size does not matter"
+    reason = "short-lived stack borrow per batch; boxing would heap-allocate on every bind"
 )]
 pub(crate) enum FlbaValues<'a> {
-    Bytes(DeltaByteArrayDecoder<'a>),
-    Split(ByteStreamSplitDecoder<'a>),
+    Bytes(BoundDeltaByteArray<'a>),
+    Split(BoundByteStreamSplit<'a>),
 }
 
 impl FlbaValues<'_> {
@@ -597,19 +525,10 @@ impl ByteValuesState {
     }
 
     #[inline(always)]
-    pub(crate) fn bind<'a>(&mut self, section: &'a [u8]) -> ByteValues<'a> {
+    pub(crate) fn bind<'a>(&'a mut self, section: &'a [u8]) -> ByteValues<'a> {
         match self {
             Self::Length(s) => ByteValues::Length(s.bind(section)),
             Self::Bytes(s) => ByteValues::Bytes(s.bind(section)),
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn commit(&mut self, bound: ByteValues<'_>) {
-        match (self, bound) {
-            (Self::Length(s), ByteValues::Length(d)) => s.commit(d),
-            (Self::Bytes(s), ByteValues::Bytes(d)) => s.commit(d),
-            _ => unreachable!("ByteValues variant matches ByteValuesState"),
         }
     }
 }
@@ -618,20 +537,16 @@ impl DecoderState for ByteValuesState {
     type Bound<'a> = ByteValues<'a>;
 
     #[inline(always)]
-    fn with_bound<O: BindOp<Self>>(&mut self, section: &[u8], op: O) -> O::Output {
-        let bound = self.bind(section);
-        let (bound, res) = op.call(bound);
-        self.commit(bound);
-        res
+    fn bind<'a>(&'a mut self, section: &'a [u8]) -> ByteValues<'a> {
+        ByteValuesState::bind(self, section)
     }
 }
 
 /// A `BYTE_ARRAY` values section in `DELTA_LENGTH_BYTE_ARRAY` or
 /// `DELTA_BYTE_ARRAY`.
-#[derive(Clone)]
 pub(crate) enum ByteValues<'a> {
-    Length(DeltaLengthDecoder<'a>),
-    Bytes(DeltaByteArrayDecoder<'a>),
+    Length(BoundDeltaLength<'a>),
+    Bytes(BoundDeltaByteArray<'a>),
 }
 
 impl ByteValues<'_> {
@@ -705,7 +620,7 @@ fn not_decoded(encoding: Encoding) -> ParquetError {
 /// Borrowed dictionary indices and shared dictionary reference bound for a
 /// single decode/skip/select call.
 pub(crate) struct Indices<'a, D> {
-    pub(crate) indices: HybridDecoder<'a>,
+    pub(crate) indices: BoundHybrid<'a>,
     pub(crate) dict: &'a D,
 }
 
@@ -719,16 +634,11 @@ impl<D: Send + Sync + 'static> DecoderState for IndicesState<D> {
     type Bound<'a> = Indices<'a, D>;
 
     #[inline(always)]
-    fn with_bound<O: BindOp<Self>>(&mut self, section: &[u8], op: O) -> O::Output {
-        let dict: &D = &self.dict;
-        let bound = Indices {
+    fn bind<'a>(&'a mut self, section: &'a [u8]) -> Indices<'a, D> {
+        Indices {
             indices: self.indices.bind(section),
-            dict,
-        };
-        let (bound, res) = op.call(bound);
-        let Indices { indices, .. } = bound;
-        self.indices.commit(indices);
-        res
+            dict: &self.dict,
+        }
     }
 
     #[inline(always)]
@@ -1251,11 +1161,11 @@ impl Lossy {
     /// without consuming them, with `buf` for them.
     pub(crate) fn check_next(
         &self,
-        indices: &HybridDecoder<'_>,
+        indices: &BoundHybrid<'_>,
         n: usize,
         buf: &mut Vec<u32>,
     ) -> Result<()> {
-        let mut ahead = indices.clone();
+        let mut ahead = indices.fork();
         buf.clear();
         ahead.decode_checked(n, u32::MAX, buf)?;
         self.check(buf)
@@ -1329,7 +1239,7 @@ pub(crate) const MAX_RESERVE: usize = 1 << 16;
 /// scratch buffers without heap allocations.
 pub(crate) struct SelectCtl<'a, 'l> {
     pub(crate) nullable: bool,
-    pub(crate) levels: &'a mut LevelDecoder<'l>,
+    pub(crate) levels: &'a mut BoundLevel<'l>,
     pub(crate) page: &'a PageCtl<'a>,
     pub(crate) sel: &'a MaskSlice<'a>,
     pub(crate) scratch: &'a mut BitBuilder,
@@ -1682,20 +1592,6 @@ fn nth_set_in_words(words: &[u64], lens: &[u8], mut n: usize) -> usize {
     unreachable!("nth_set_in_words index out of bounds")
 }
 
-/// Restores `levels` to `saved` advanced by `advance` rows after an early stop.
-#[cold]
-fn rewind_levels<'l>(
-    levels: &mut LevelDecoder<'l>,
-    mut saved: LevelDecoder<'l>,
-    advance: usize,
-) -> Result<()> {
-    if advance > 0 {
-        saved.skip(advance)?;
-    }
-    *levels = saved;
-    Ok(())
-}
-
 /// Nullable loop of [`select_page_via_decode_masked_with`], packing mixed-null
 /// words through [`for_each_nullable_chunk`].
 fn select_page_nullable_with<S, FSkip, FNulls, FDecode>(
@@ -1737,19 +1633,98 @@ where
         }
 
         let rem = active_end - pos;
-        let saved_levels = ctx.levels.clone();
-        let all_valid = ctx.levels.skip_max_runs(rem)?;
-        if all_valid > 0 {
-            let sub = ctx.sel.subslice(pos, all_valid);
-            let sel_vals = sub.selected();
-            if sel_vals == 0 {
-                skip(state, all_valid)?;
+        let stop_at = ctx.levels.checkpoint(|levels| {
+            let all_valid = levels.skip_max_runs(rem)?;
+            if all_valid > 0 {
+                let sub = ctx.sel.subslice(pos, all_valid);
+                let sel_vals = sub.selected();
+                if sel_vals == 0 {
+                    skip(state, all_valid)?;
+                    pos += all_valid;
+                    return Ok(Checkpoint::Keep(None));
+                }
+                let mask = ValueMask {
+                    vals: sub,
+                    slots: None,
+                };
+                let mut dctl = DecodeCtl {
+                    page: ctx.page,
+                    scratch_keys: ctx.scratch_keys,
+                    batch: ctx.batch,
+                };
+                let MaskedStep::Done(taken) = decode(state, &mask, &mut dctl)? else {
+                    unreachable!(
+                        "decode_masked returned Fallback after can_select_masked succeeded"
+                    );
+                };
+                if taken < sel_vals {
+                    let stop = nth_set_in_mask(&sub, taken);
+                    return Ok(Checkpoint::Rewind {
+                        advance: stop,
+                        value: Some(pos + stop),
+                    });
+                }
                 pos += all_valid;
-                continue;
+                return Ok(Checkpoint::Keep(None));
             }
+
+            let mut v_bytes = [0u8; MASKED_CHUNK_WORDS * 8];
+            let mut n_words = 0usize;
+            let mut chunk_rows = 0usize;
+            while n_words < MASKED_CHUNK_WORDS && chunk_rows < rem {
+                let (raw_w, raw_width) = ctx.sel.word_at(pos + chunk_rows);
+                let width = raw_width.min(rem - chunk_rows);
+                let w = raw_w & low_bits(width as u32);
+                if w == 0 {
+                    break;
+                }
+                let v_word = decode_validity_word(levels, width, ctx.scratch)?;
+                v_bytes[n_words * 8..n_words * 8 + 8].copy_from_slice(&v_word.to_le_bytes());
+                row_len[n_words] = width as u8;
+                n_words += 1;
+                chunk_rows += width;
+            }
+            let mut val_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
+            let mut slot_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
+            let mut word_idx = 0usize;
+            let mut sel_vals = 0usize;
+            for_each_nullable_chunk::<true, _>(&v_bytes, chunk_rows, Some((*ctx.sel, pos)), |w| {
+                let sel_valid = w.sel_word & w.valid_word;
+                let sel_total = w.sel_word.count_ones() as usize;
+                val_bits.push(w.dense_sel_word, w.valid_count);
+                slot_bits.push(w.slot_valid_word, sel_total);
+                row_sel_valid[word_idx] = sel_valid;
+                word_idx += 1;
+                sel_vals += sel_valid.count_ones() as usize;
+                Ok(())
+            })?;
+            debug_assert_eq!(word_idx, n_words);
+            debug_assert!(n_words > 0 && chunk_rows > 0);
+
+            if sel_vals == 0 {
+                if val_bits.len > 0 {
+                    skip(state, val_bits.len)?;
+                }
+                nulls(state, slot_bits.len)?;
+                ctx.batch.null(slot_bits.len);
+                pos += chunk_rows;
+                return Ok(Checkpoint::Keep(None));
+            }
+
+            let slots = if sel_vals == slot_bits.len {
+                None
+            } else {
+                let n_slot_words = slot_bits.len.div_ceil(64);
+                for (i, &word) in slot_bits.words[..n_slot_words].iter().enumerate() {
+                    slot_bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                let mask =
+                    BitSlice::try_new(&slot_bytes[..slot_bits.len.div_ceil(8)], 0, slot_bits.len)?;
+                Some(Slots::new(mask))
+            };
             let mask = ValueMask {
-                vals: sub,
-                slots: None,
+                vals: val_bits.as_mask(),
+                slots,
             };
             let mut dctl = DecodeCtl {
                 page: ctx.page,
@@ -1760,86 +1735,18 @@ where
                 unreachable!("decode_masked returned Fallback after can_select_masked succeeded");
             };
             if taken < sel_vals {
-                let stop = nth_set_in_mask(&sub, taken);
-                rewind_levels(ctx.levels, saved_levels, stop)?;
-                return Ok(MaskedStep::Done(pos + stop));
+                let stop = nth_set_in_words(&row_sel_valid[..n_words], &row_len[..n_words], taken);
+                return Ok(Checkpoint::Rewind {
+                    advance: stop,
+                    value: Some(pos + stop),
+                });
             }
-            pos += all_valid;
-            continue;
-        }
-
-        let mut v_bytes = [0u8; MASKED_CHUNK_WORDS * 8];
-        let mut n_words = 0usize;
-        let mut chunk_rows = 0usize;
-        while n_words < MASKED_CHUNK_WORDS && chunk_rows < rem {
-            let (raw_w, raw_width) = ctx.sel.word_at(pos + chunk_rows);
-            let width = raw_width.min(rem - chunk_rows);
-            let w = raw_w & low_bits(width as u32);
-            if w == 0 {
-                break;
-            }
-            let v_word = decode_validity_word(ctx.levels, width, ctx.scratch)?;
-            v_bytes[n_words * 8..n_words * 8 + 8].copy_from_slice(&v_word.to_le_bytes());
-            row_len[n_words] = width as u8;
-            n_words += 1;
-            chunk_rows += width;
-        }
-        let mut val_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
-        let mut slot_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
-        let mut word_idx = 0usize;
-        let mut sel_vals = 0usize;
-        for_each_nullable_chunk::<true, _>(&v_bytes, chunk_rows, Some((*ctx.sel, pos)), |w| {
-            let sel_valid = w.sel_word & w.valid_word;
-            let sel_total = w.sel_word.count_ones() as usize;
-            val_bits.push(w.dense_sel_word, w.valid_count);
-            slot_bits.push(w.slot_valid_word, sel_total);
-            row_sel_valid[word_idx] = sel_valid;
-            word_idx += 1;
-            sel_vals += sel_valid.count_ones() as usize;
-            Ok(())
-        })?;
-        debug_assert_eq!(word_idx, n_words);
-        debug_assert!(n_words > 0 && chunk_rows > 0);
-
-        if sel_vals == 0 {
-            if val_bits.len > 0 {
-                skip(state, val_bits.len)?;
-            }
-            nulls(state, slot_bits.len)?;
-            ctx.batch.null(slot_bits.len);
             pos += chunk_rows;
-            continue;
+            Ok(Checkpoint::Keep(None))
+        })?;
+        if let Some(stopped) = stop_at {
+            return Ok(MaskedStep::Done(stopped));
         }
-
-        let slots = if sel_vals == slot_bits.len {
-            None
-        } else {
-            let n_slot_words = slot_bits.len.div_ceil(64);
-            for (i, &word) in slot_bits.words[..n_slot_words].iter().enumerate() {
-                slot_bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
-            }
-            let mask =
-                BitSlice::try_new(&slot_bytes[..slot_bits.len.div_ceil(8)], 0, slot_bits.len)?;
-            Some(Slots::new(mask))
-        };
-        let mask = ValueMask {
-            vals: val_bits.as_mask(),
-            slots,
-        };
-        let mut dctl = DecodeCtl {
-            page: ctx.page,
-            scratch_keys: ctx.scratch_keys,
-            batch: ctx.batch,
-        };
-        let MaskedStep::Done(taken) = decode(state, &mask, &mut dctl)? else {
-            unreachable!("decode_masked returned Fallback after can_select_masked succeeded");
-        };
-        if taken < sel_vals {
-            let stop = nth_set_in_words(&row_sel_valid[..n_words], &row_len[..n_words], taken);
-            rewind_levels(ctx.levels, saved_levels, stop)?;
-            return Ok(MaskedStep::Done(pos + stop));
-        }
-        pos += chunk_rows;
     }
     let tail = total - active_end;
     if tail > 0 {
@@ -2000,7 +1907,7 @@ fn scan_zero_mask_words(sel: &MaskSlice<'_>, pos: usize, end: usize) -> usize {
 /// of a `u64`, reusing `scratch`.
 #[inline(always)]
 fn decode_validity_word(
-    levels: &mut LevelDecoder<'_>,
+    levels: &mut BoundLevel<'_>,
     width: usize,
     scratch: &mut BitBuilder,
 ) -> Result<u64> {
@@ -2106,7 +2013,7 @@ pub(crate) trait DynValueDecoder: sealed::Sealed + Send + 'static {
         &self,
         values: &mut ErasedValues,
         section: &[u8],
-        levels: &mut LevelDecoder<'_>,
+        levels: &mut BoundLevel<'_>,
         demand: PageExtent<'_>,
         peek: bool,
         ctl: &mut DictMatchCtl<'_>,
@@ -2252,7 +2159,7 @@ impl<F: ValueDecoder> DynValueDecoder for F {
         &self,
         values: &mut ErasedValues,
         section: &[u8],
-        levels: &mut LevelDecoder<'_>,
+        levels: &mut BoundLevel<'_>,
         demand: PageExtent<'_>,
         peek: bool,
         ctl: &mut DictMatchCtl<'_>,
@@ -2260,11 +2167,8 @@ impl<F: ValueDecoder> DynValueDecoder for F {
         let Some(indices_state) = downcast_values_mut::<F>(values).dictionary_indices_mut() else {
             return Ok(None);
         };
-        indices_state
-            .with_decoder(section, |indices| {
-                match_dict_extent(levels, indices, demand, peek, ctl)
-            })
-            .map(Some)
+        let mut indices = indices_state.bind(section);
+        match_dict_extent(levels, &mut indices, demand, peek, ctl).map(Some)
     }
 
     fn plain_pos(&self, values: &ErasedValues) -> Option<usize> {
@@ -2403,7 +2307,7 @@ pub(crate) enum DictEmit {
 #[inline]
 pub(super) fn enter_dict_dense_mask<'a>(
     vals: &MaskSlice<'a>,
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
 ) -> Result<Option<(WordMask<'a>, usize)>> {
     let total = vals.len();
     let Some((bounds, mask)) = selected_word_mask(vals)? else {
@@ -2420,15 +2324,15 @@ pub(super) fn enter_dict_dense_mask<'a>(
 
 /// Value-space 64-bit word-mask dictionary index selection helper.
 ///
-/// Coalesces consecutive all-zero words into a single [`HybridDecoder::skip`].
+/// Coalesces consecutive all-zero words into a single [`BoundHybrid::skip`].
 /// When `CAN_STOP` is `false`, batches up to 16 consecutive non-zero words
-/// (1024 values) per [`HybridDecoder::decode_checked`] without cloning
+/// (1024 values) per [`BoundHybrid::decode_checked`] without checkpointing
 /// `indices`. When `CAN_STOP` is `true`, processes one non-zero word at a time
 /// and rewinds `indices` immediately before the stopped entry on
 /// [`DictEmit::Stop`], returning the number of accepted selected values.
 pub(super) fn select_dict_values<const CAN_STOP: bool>(
     vals: &MaskSlice<'_>,
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict_len: usize,
     scratch_keys: &mut Vec<u32>,
     mut emit: impl FnMut(u32) -> Result<DictEmit>,
@@ -2490,22 +2394,25 @@ pub(super) fn select_dict_values<const CAN_STOP: bool>(
         let (raw, width) = vals.word_at(pos);
         let w = raw & low_bits(width as u32);
         debug_assert!(w != 0 && width > 0);
-        let saved_indices = indices.clone();
-        scratch_keys.clear();
-        indices.decode_checked(width, dict_len as u32, scratch_keys)?;
-        let mut bits = w;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if matches!(emit(scratch_keys[i])?, DictEmit::Stop) {
-                let mut rewound = saved_indices;
-                if i > 0 {
-                    rewound.skip(i)?;
+        let stopped = indices.checkpoint(|indices| {
+            scratch_keys.clear();
+            indices.decode_checked(width, dict_len as u32, scratch_keys)?;
+            let mut bits = w;
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if matches!(emit(scratch_keys[i])?, DictEmit::Stop) {
+                    return Ok(Checkpoint::Rewind {
+                        advance: i,
+                        value: true,
+                    });
                 }
-                *indices = rewound;
-                return Ok(taken);
+                taken += 1;
             }
-            taken += 1;
+            Ok(Checkpoint::Keep(false))
+        })?;
+        if stopped {
+            return Ok(taken);
         }
         pos += width;
     }

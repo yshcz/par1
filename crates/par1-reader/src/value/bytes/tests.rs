@@ -41,7 +41,7 @@ fn scan(
     let took = select_plain_bytes(
         def.is_some(),
         validate_utf8,
-        &mut levels,
+        &mut levels.as_bound(),
         data,
         &mut pos,
         &selection(keep).as_mask_slice().unwrap(),
@@ -271,7 +271,7 @@ fn plain_utf8_run_flushes_before_later_errors() {
     let err = select_plain_bytes(
         false,
         true,
-        &mut levels,
+        &mut levels.as_bound(),
         &data,
         &mut 0,
         &selection(&[true, true, false]).as_mask_slice().unwrap(),
@@ -310,7 +310,7 @@ fn plain_utf8_stop_validates_accepted_values_and_rewinds_nullable_input() {
         let result = select_plain_bytes(
             true,
             true,
-            &mut levels,
+            &mut levels.as_bound(),
             &data,
             &mut pos,
             &selection(&[true, true, true, false, true])
@@ -340,10 +340,11 @@ fn plain_utf8_stop_validates_accepted_values_and_rewinds_nullable_input() {
         let mask = keep.as_mask_slice().unwrap();
         let mut seen = Vec::new();
         let mut trial_pos = pos;
+        let mut trial_levels = levels.clone();
         let err = select_plain_bytes(
             true,
             true,
-            &mut levels.clone(),
+            &mut trial_levels.as_bound(),
             &data,
             &mut trial_pos,
             &mask,
@@ -369,7 +370,7 @@ fn plain_utf8_stop_validates_accepted_values_and_rewinds_nullable_input() {
         let rows = select_plain_bytes(
             true,
             false,
-            &mut levels,
+            &mut levels.as_bound(),
             &data,
             &mut pos,
             &mask,
@@ -682,7 +683,7 @@ fn select_plain_views_streamed_corrupt_tail_and_utf8_precedence() {
             let err = views
                 .select_plain_direct_pack_from(
                     false,
-                    &mut levels,
+                    &mut levels.as_bound(),
                     &mut source,
                     &mut val_pos,
                     &sel,
@@ -788,7 +789,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
                     &mut values,
                     &mut SelectCtl {
                         nullable: false,
-                        levels: &mut levels,
+                        levels: &mut levels.as_bound(),
                         page: &PageCtl::new(&page_buf, 0, 1, 3, buf_mode),
                         sel: &sel,
                         scratch: &mut scratch,
@@ -838,7 +839,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
                 &mut values,
                 &mut SelectCtl {
                     nullable: false,
-                    levels: &mut levels,
+                    levels: &mut levels.as_bound(),
                     page: &PageCtl::new(&page_buf, 0, 2, keep.len(), buf_mode),
                     sel: &sel,
                     scratch: &mut scratch,
@@ -895,7 +896,7 @@ fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
                     &mut values,
                     &mut SelectCtl {
                         nullable: false,
-                        levels: &mut levels,
+                        levels: &mut levels.as_bound(),
                         page: &PageCtl::new(&page_buf, 0, 3, 3, buf_mode),
                         sel: &sel,
                         scratch: &mut scratch,
@@ -1239,7 +1240,7 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
                 &mut values,
                 &mut SelectCtl {
                     nullable: true,
-                    levels: &mut levels,
+                    levels: &mut levels.as_bound(),
                     page: &PageCtl::new(buf, 0, id, rows, BufMode::Auto),
                     sel,
                     scratch,
@@ -1308,7 +1309,7 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
                 &mut values,
                 &mut SelectCtl {
                     nullable: true,
-                    levels: &mut levels,
+                    levels: &mut levels.as_bound(),
                     page: &PageCtl::new(&strict_buf, 0, 13, ROWS - cursor, BufMode::Auto),
                     sel: &sub,
                     scratch: &mut scratch,
@@ -1393,7 +1394,7 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
                 &mut vals,
                 &mut SelectCtl {
                     nullable,
-                    levels: &mut levels,
+                    levels: &mut levels.as_bound(),
                     page: &PageCtl::new(&page_buf, 0, 21, 4, BufMode::Auto),
                     sel: &mask,
                     scratch: &mut scratch,
@@ -1412,7 +1413,7 @@ fn chunked_nullable_select_page_spans_chunks_and_rewinds_on_max_bytes() {
                 &mut vals,
                 &mut SelectCtl {
                     nullable,
-                    levels: &mut levels,
+                    levels: &mut levels.as_bound(),
                     page: &PageCtl::new(&page_buf, 0, 21, 2, BufMode::Auto),
                     sel: &tail,
                     scratch: &mut scratch,
