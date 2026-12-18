@@ -12,20 +12,34 @@ use super::{
     ColumnPred, ColumnTarget, DynamicFilter, Projection, Result, RowSelector, filter_adapter,
 };
 
-/// An opaque filter hook over an Arrow column or its dictionary values.
+/// Opaque single-column filter hook evaluated over an Arrow array or its
+/// dictionary values.
+///
+/// For dictionary-encoded columns, the reader may pass the dictionary values
+/// array to [`Self::filter`] once per dictionary page and cache the resulting
+/// bitmask across all rows referencing that dictionary, combining it with
+/// [`Self::passes_null`] for null keys. Implementations must therefore
+/// evaluate each element independently of row position or batch length and
+/// agree with [`Self::passes_null`] on NULL entries.
 pub trait ArrayFilter: Send + Sync {
-    /// Returns one bit per input row; a NULL mask entry does not pass.
+    /// Returns one bit per input element; a NULL entry in the returned mask
+    /// does not pass.
     fn filter(&self, values: &dyn Array) -> Result<BooleanArray>;
 
-    /// Whether a NULL input value passes. Defaults to `false`.
+    /// Whether a logically NULL input value passes (defaults to `false`).
     fn passes_null(&self) -> bool {
         false
     }
 }
 
-/// An opaque filter hook over projected Arrow columns in schema order.
+/// Opaque multi-column filter hook evaluated over a projected Arrow
+/// [`RecordBatch`] whose columns are ordered according to the read schema.
+///
+/// Any closure `Fn(&RecordBatch) -> Result<BooleanArray> + Send + Sync`
+/// implements `BatchFilter` via the blanket implementation below.
 pub trait BatchFilter: Send + Sync {
-    /// Returns one bit per input row; a NULL mask entry does not pass.
+    /// Returns one bit per input row; a NULL entry in the returned mask does
+    /// not pass.
     fn filter(&self, batch: &RecordBatch) -> Result<BooleanArray>;
 }
 
@@ -38,15 +52,26 @@ where
     }
 }
 
-/// An Arrow caller's filter. A row must pass all registered filters.
+/// Pushdown filter registered on an Arrow read; a row is returned only if it
+/// passes every registered filter.
 ///
-/// Register it with [`ReadOptions::with_filter`](super::ReadOptions::with_filter).
-/// The hooks are not available through a native filter:
+/// Register filters with
+/// [`ReadOptions::with_filter`](super::ReadOptions::with_filter) or
+/// [`ReadOptions::with_filters`](super::ReadOptions::with_filters). Structured
+/// [`Filter::Pred`] and [`Filter::Dynamic`] predicates participate in metadata
+/// pruning (statistics, Bloom filters, and page indexes) and page-level
+/// evaluation; [`Filter::Column`] and [`Filter::Batch`] run opaque Arrow hooks
+/// during row-window evaluation.
 ///
-/// ```compile_fail
-/// fn convert(filter: par1_arrow::reader::Filter) -> par1_reader::Filter {
-///     filter.into()
-/// }
+/// ```
+/// use par1_arrow::reader::{ColumnPred, ColumnTarget, Filter, ReadOptions, ScalarValue};
+///
+/// let filter = Filter::Pred {
+///     target: ColumnTarget::Name("id".into()),
+///     pred: ColumnPred::Eq(ScalarValue::Int64(42)),
+///     null_allowed: false,
+/// };
+/// let _options = ReadOptions::new().with_filter(filter);
 /// ```
 #[derive(Clone)]
 #[non_exhaustive]
@@ -141,6 +166,11 @@ impl fmt::Debug for Filter {
 }
 
 /// A column supplied by the reader rather than read from the file.
+///
+/// Not implemented yet: configuring virtual columns on
+/// [`ReadOptions::with_virtual_columns`](super::ReadOptions::with_virtual_columns)
+/// currently returns
+/// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VirtualColumn {
@@ -179,7 +209,14 @@ impl From<VirtualColumn> for par1_reader::settings::VirtualColumn {
     }
 }
 
-/// A row selection with Arrow bitmap helpers.
+/// Run-length encoded row selection with Arrow [`BooleanBuffer`] conversions.
+///
+/// Stores an ordered sequence of alternating select and skip [`RowSelector`]
+/// runs covering [`Self::total_rows`] rows, normalized so empty runs are
+/// dropped and adjacent runs of the same kind are merged. Supports set
+/// algebra ([`Self::intersect`], [`Self::union`], [`Self::and_then`],
+/// [`Self::slice`]) and bitmap interop via [`Self::from_mask`] and
+/// [`Self::to_mask`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RowSelection(pub(super) par1_reader::RowSelection);
 
@@ -256,6 +293,7 @@ impl RowSelection {
     pub fn selectors(&self) -> impl ExactSizeIterator<Item = RowSelector> + '_ {
         self.0.selectors()
     }
+
     /// Selects the rows set in `mask`, including non-zero bit offsets.
     pub fn from_mask(mask: BooleanBuffer) -> Self {
         let mask = par1_ir::BitSlice::try_new(mask.values(), mask.offset(), mask.len())

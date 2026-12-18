@@ -26,7 +26,57 @@ enum TargetSpec {
 ///
 /// Generated on `<Struct>Cols` by `T::cols()`. Predicate methods build
 /// [`ColFilter`] values whose literal types are checked against `T` at compile
-/// time, and convert directly into `par1_reader::Filter`.
+/// time via [`IntoColScalar`], and convert directly into
+/// `par1_reader::Filter`.
+///
+/// # NULL semantics
+///
+/// Every comparison and pattern method (`eq`, `ne`, `lt`, `le`, `gt`, `ge`,
+/// `between`, `in_range`, `is_in`, `not_in`, `starts_with`, `ends_with`,
+/// `contains`, `not_contains`, `like`, `not_like`) follows SQL three-valued
+/// logic and excludes NULL rows (`null_allowed = false`). Chain
+/// [`ColFilter::or_null`] to allow NULL rows to match as well, or use
+/// [`Self::is_null`] and [`Self::is_not_null`].
+///
+/// # String, byte, and typed literals
+///
+/// When `T: `[`BytesColType`] (strings, byte slices, fixed-width byte arrays,
+/// and derived unit enums), `Col<T>` also exposes prefix, suffix, substring,
+/// and SQL `LIKE` predicates. [`Self::like`] and [`Self::not_like`] treat `%`
+/// as zero or more elements and `_` as one Unicode scalar value (UTF-8) or one
+/// byte (binary) with no escape character (`escape: None`).
+///
+/// Derived unit enums accept enum values and references directly via
+/// [`ParquetEnumStr`]; with the `uuid`, `jiff`, or `chrono` features enabled,
+/// handles also accept `uuid::Uuid` and temporal values by value or reference.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "derive")]
+/// # fn main() {
+/// use par1_row::ParquetRow;
+///
+/// #[derive(ParquetRow)]
+/// #[parquet(crate = "par1_row")]
+/// struct User {
+///     #[parquet(field_id = 1)]
+///     id: i64,
+///     name: Option<String>,
+/// }
+///
+/// let c = User::cols();
+/// let by_id = c.id.between(10, 20);
+/// let by_name = c.name.starts_with("A").or_null();
+///
+/// assert_eq!(c.id.field_id(), Some(1));
+/// assert_eq!(c.name.path(), Some(&["name".to_string()][..]));
+/// assert!(!by_id.null_allowed);
+/// assert!(by_name.null_allowed);
+/// # }
+/// # #[cfg(not(feature = "derive"))]
+/// # fn main() {}
+/// ```
 pub struct Col<T> {
     spec: TargetSpec,
     _ty: PhantomData<fn() -> T>,
@@ -241,7 +291,9 @@ impl<T: BytesColType> Col<T> {
         )))
     }
 
-    /// Matches rows matching SQL `LIKE` `pattern`.
+    /// Matches rows matching SQL `LIKE` `pattern` (`%` for zero or more
+    /// elements, `_` for one Unicode scalar value on UTF-8 or one byte on
+    /// binary, with no escape character).
     #[must_use]
     pub fn like(&self, pattern: impl AsRef<[u8]>) -> ColFilter {
         self.pred(ColumnPred::Like {
@@ -251,7 +303,9 @@ impl<T: BytesColType> Col<T> {
         })
     }
 
-    /// Matches rows not matching SQL `LIKE` `pattern`.
+    /// Matches rows not matching SQL `LIKE` `pattern` (`%` for zero or more
+    /// elements, `_` for one Unicode scalar value on UTF-8 or one byte on
+    /// binary, with no escape character).
     #[must_use]
     pub fn not_like(&self, pattern: impl AsRef<[u8]>) -> ColFilter {
         self.pred(ColumnPred::Like {
@@ -262,8 +316,12 @@ impl<T: BytesColType> Col<T> {
     }
 }
 
-/// Handle for a repeated or non-scalar column (`Vec<T>`, `HashMap`, `BTreeMap`)
-/// where single-column leaf predicates do not apply.
+/// Handle for a repeated or non-scalar column (`Vec<T>`, `&[T]` where
+/// `T: ParquetListElement`, `HashMap`, `BTreeMap`) where single-column leaf
+/// predicates do not apply.
+///
+/// Retains the column's Parquet path or `field_id` for inspection via
+/// [`Self::path`] and [`Self::field_id`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpaqueCol {
     spec: TargetSpec,
@@ -307,9 +365,14 @@ impl OpaqueCol {
 
 /// Maps a Rust field type to the handle type exposed on `<Struct>Cols`.
 ///
-/// Primitives, strings, byte arrays, and derived unit enums resolve to
-/// [`Col<T>`]; derived nested structs resolve to their generated `<Inner>Cols`;
-/// lists and maps resolve to [`OpaqueCol`]. `Option<T>` delegates to `T`.
+/// - Primitives, strings (`String`, `&str`), binary buffers (`Vec<u8>`,
+///   `&[u8]`, `bytes::Bytes`, `[u8; N]`), derived unit enums, and enabled
+///   `uuid::Uuid` / `jiff` / `chrono` types resolve to [`Col`].
+/// - Derived nested named structs resolve to their generated `<Inner>Cols`.
+/// - `Option<T>` and `#[parquet(transparent)]` tuple structs delegate to their
+///   inner type's `Handle`.
+/// - Lists (`Vec<T>`, `&[T]` for `T: ParquetListElement`) and maps
+///   (`BTreeMap`, `HashMap`) resolve to [`OpaqueCol`].
 pub trait ParquetFieldCol {
     /// Handle type placed in `<Struct>Cols`.
     type Handle;
@@ -418,8 +481,12 @@ impl<K, V, S> ParquetFieldCol for HashMap<K, V, S> {
     }
 }
 
-/// Marker trait for string/byte column types supporting prefix, suffix,
-/// substring, and SQL `LIKE` predicates.
+/// Marker trait for string and byte column types supporting prefix, suffix,
+/// substring, and SQL `LIKE` predicates on [`Col`].
+///
+/// Implemented for `String`, `Vec<u8>`, `[u8; N]`, and derived unit enums
+/// (`&str` resolves to `Col<String>`, while `&[u8]` and `bytes::Bytes` resolve
+/// to `Col<Vec<u8>>`). Omitted for `uuid::Uuid`.
 pub trait BytesColType {}
 impl BytesColType for String {}
 impl BytesColType for Vec<u8> {}

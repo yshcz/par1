@@ -1,15 +1,39 @@
 //! Compact, immutable column null bitmaps backed by [`BitBuf`].
 //!
-//! [`Validity`] wraps a non-empty [`BitBuf`] whose verified count is strictly
-//! less than its length (`1..=len` nulls). All-valid and zero-row bitmaps
-//! normalize to `None` on construction so callers can test `validity.is_none()`
-//! in one branch without scanning.
+//! Columns represent nullability as `Option<Validity>` rather than a bare
+//! bitmap: all-valid and zero-row columns normalize to `None` on construction
+//! so hot paths test `validity.is_none()` in one branch without touching
+//! bitmap memory. Because `Validity` uses a niche inside [`RawBuf`],
+//! `Option<Validity>` has the same size as `Validity`.
 //!
-//! Strict non-empty slicing via [`Validity::slice_lazy`] or
-//! [`Validity::into_slice_lazy`] stays O(1) without atomics by clearing the
-//! inner [`crate::BitCount`] to unknown (`known_null_count() == None`, so a lazy slice
-//! may temporarily cover zero nulls). Calling [`Validity::into_normalized`]
-//! recounts a lazy slice and collapses an all-valid window to `None`.
+//! Slicing via [`Validity::slice_lazy`] or [`Validity::into_slice_lazy`] stays
+//! O(1) without popcounting strict subwindows; the slice keeps its cached
+//! count unset (`known_null_count() == None`) until
+//! [`Validity::into_normalized`] recounts it and collapses an all-valid window
+//! to `None`.
+//!
+//! # Example
+//!
+//! ```
+//! use par1_ir::{BitBuilder, Validity};
+//!
+//! let mut all_valid = BitBuilder::new(4);
+//! all_valid.append_n(4, true);
+//! assert!(all_valid.finish_validity().is_none());
+//!
+//! let mut bits = BitBuilder::new(4);
+//! bits.append(true);
+//! bits.append(false);
+//! bits.append_n(2, true);
+//! let validity: Validity = bits.finish_validity().unwrap();
+//! assert_eq!(validity.null_count(), 1);
+//!
+//! // Strict lazy slicing stays O(1); normalizing recounts and drops all-valid windows.
+//! let clean = validity.slice_lazy(2, 2)?.unwrap();
+//! assert_eq!(clean.known_null_count(), None);
+//! assert!(clean.into_normalized().is_none());
+//! # Ok::<(), par1_ir::IrError>(())
+//! ```
 
 use std::num::NonZeroUsize;
 
@@ -21,13 +45,18 @@ use crate::mask::BitSlice;
 
 /// An immutable, non-empty LSB-first validity bitmap slice wrapping [`BitBuf`].
 ///
-/// Every non-lazy constructor normalizes an all-valid (or zero-row) bitmap to
-/// `None` and stores a verified null count strictly in `1..=self.len()`.
-/// Calling [`Self::slice_lazy`] or [`Self::into_slice_lazy`] on a strict
-/// non-empty subrange leaves the count unverified (`known_null_count() == None`,
-/// and the window may temporarily cover zero nulls) until
-/// [`Self::into_normalized`] recounts it and restores the strictly positive
-/// invariant (collapsing an all-valid window to `None`).
+/// Construct via [`Self::try_new`], [`Self::from_bit_buf`],
+/// [`Self::from_mask`], [`Self::all_null`], or
+/// [`BitBuilder::finish_validity`]. Every eager constructor returns `None` for
+/// zero-row or all-valid inputs and otherwise caches a verified null count in
+/// `1..=self.len()`.
+///
+/// Strict subranges created with [`Self::slice_lazy`] or
+/// [`Self::into_slice_lazy`] may temporarily cover zero nulls with
+/// [`Self::known_null_count`] returning `None`; call [`Self::into_normalized`]
+/// to restore the positive-null invariant. Borrow as a [`BitSlice`] via
+/// [`Self::mask`] or combine bitmaps with [`Self::and`] and
+/// [`Self::intersect_mask`].
 #[derive(Clone, Debug)]
 pub struct Validity {
     buf: BitBuf,

@@ -1,6 +1,25 @@
 //! Hashing for Apache Parquet split block bloom filters: xxHash64 with seed 0
-//! over the PLAIN-encoded bytes of each value (for `BYTE_ARRAY`, the raw value
-//! bytes without a length prefix).
+//! ([`XXHASH_SEED`]) over the PLAIN-encoded bytes of each value (for
+//! `BYTE_ARRAY`, the raw value bytes without a length prefix).
+//!
+//! Pass the 64-bit hashes from [`hash_bytes`] directly to
+//! [`par1_format::bloom_filter::Sbbf::insert_hash`] and
+//! [`par1_format::bloom_filter::Sbbf::check_hash`].
+//!
+//! # Example
+//!
+//! ```
+//! use par1_format::bloom_filter::Sbbf;
+//! use par1_kernel::bloom::hash_bytes;
+//!
+//! let mut filter = Sbbf::new_with_ndv_fpp(128, 0.01)?;
+//! filter.insert_hash(hash_bytes(b"parquet"));
+//! filter.insert_hash(hash_bytes(&42_i32.to_le_bytes()));
+//!
+//! assert!(filter.check_hash(hash_bytes(b"parquet")));
+//! assert!(filter.check_hash(hash_bytes(&42_i32.to_le_bytes())));
+//! # Ok::<(), par1_format::errors::ParquetError>(())
+//! ```
 
 use twox_hash::XxHash64;
 

@@ -3,8 +3,8 @@
 //!
 //! Every builder here constructs outputs strictly from empty slots and
 //! validated entries borrowed or moved from leaves with the same [`ByteMode`]
-//! `M`, confining `new_unchecked` commits to this module while keeping caller
-//! loops in [`super::ops`] free of `unsafe`.
+//! `M`, confining `new_unchecked` commits to this module and keeping caller
+//! loops in [`super::ops`] focused on traversal logic.
 
 use std::marker::PhantomData;
 use std::ops::Range;

@@ -56,15 +56,67 @@ enum StreamPhase {
 /// Fused resumable decompression session owning or borrowing a [`Decompressor`]
 /// alongside its output [`SegmentBuf`] and codec cursor.
 ///
-/// Exclusive ownership of both the decompressor handle and destination buffer
-/// structurally prevents cross-decompressor reuse, buffer swapping, and
-/// interleaved one-shot decompression.
-/// When `D: Send + 'static`, `DecompressStream<D>` is also `Send + 'static`.
+/// Supported codecs are `SNAPPY`, `LZ4_RAW`, and `ZSTD` when their Cargo
+/// features are enabled; check [`Decompressor::supports_streaming`] or
+/// [`Decompressor::codec_supports_streaming`] before opening a stream.
+///
+/// # Lifecycle
+///
+/// 1. Open with [`Self::try_new`] (fresh buffer) or
+///    [`Self::try_with_buf_and_prefix`] (reusing a [`SegmentBuf`] with an
+///    optional uncompressed prefix, such as Data Page v2 levels).
+/// 2. Advance in steps with [`Self::fill_to`], typically advancing by
+///    [`Self::preferred_tile_bytes`], and read decoded bytes from
+///    [`Self::avail`]. Check [`Self::must_finish`] if content checksums must
+///    be verified before stopping early.
+/// 3. Release resources with [`Self::finish`] (returning `(decompressor, buf,
+///    avail_len)` for a non-failed stream) or [`Self::into_parts`] (reclaiming
+///    `decompressor` and `buf` unconditionally, including after an error or
+///    early exit).
+///
+/// Holding exclusive access to both the decompressor handle and destination
+/// buffer prevents cross-decompressor reuse, buffer swapping, and interleaved
+/// whole-page calls. When `D: Send + 'static`, `DecompressStream<D>` is also
+/// `Send + 'static`.
 ///
 /// After a mid-stream fill error, further [`Self::fill_to`] calls and
 /// [`Self::finish`] fail while [`Self::avail`] remains valid for the
 /// uncompressed prefix plus all value bytes committed before the error until
 /// the caller consumes the handle via [`Self::into_parts`].
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "snap")]
+/// # fn main() -> par1_format::errors::Result<()> {
+/// use par1_compress::{Compressor, DecompressStream, Decompressor};
+/// use par1_format::types::{Compression, CompressionCodec};
+///
+/// let input = vec![b'x'; 65_536];
+/// let mut compressed = Vec::new();
+/// Compressor::try_new(Compression::SNAPPY)?
+///     .unwrap()
+///     .compress(&input, &mut compressed)?;
+///
+/// let mut decompressor = Decompressor::try_new(CompressionCodec::SNAPPY)?.unwrap();
+/// assert!(decompressor.supports_streaming());
+///
+/// let mut stream = DecompressStream::try_new(&mut decompressor, &compressed, input.len(), false)?;
+/// let tile = stream.preferred_tile_bytes();
+/// let _ = stream.fill_to(&compressed, tile)?;
+/// assert!(stream.avail().len() >= tile);
+/// assert!(stream.avail().starts_with(&input[..128]));
+///
+/// stream.fill_to(&compressed, input.len())?;
+/// assert!(stream.is_done());
+/// let (_decompressor, buf, avail_len) = stream.finish()?;
+/// assert_eq!(avail_len, input.len());
+/// assert_eq!(buf.as_slice(), input.as_slice());
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "snap"))]
+/// # fn main() {}
+/// ```
 #[derive(Debug)]
 pub struct DecompressStream<D: DerefMut<Target = Decompressor>> {
     decompressor: D,
@@ -386,8 +438,10 @@ impl<D: DerefMut<Target = Decompressor>> DecompressStream<D> {
         }
     }
 
-    /// Consumes the stream and returns `(decompressor, buf, avail_len)` for
-    /// sealing `[0..avail_len]`, rejecting streams that terminated in error.
+    /// Consumes the stream and returns `(decompressor, buf, avail_len)`, where
+    /// `buf.as_slice()` holds the `avail_len` initialized bytes (the
+    /// uncompressed prefix plus all committed value bytes). Rejects streams
+    /// that terminated in error.
     ///
     /// Use [`Self::into_parts`] to reclaim `decompressor` and `buf` for
     /// recycling unconditionally, including after an error.

@@ -16,7 +16,17 @@ use crate::column::IrColumn;
 use crate::error::{IrError, Result};
 use crate::schema::IrSchema;
 
-/// A shared schema paired with owned column trees and a row count.
+/// A shared [`IrSchema`] paired with owned [`IrColumn`] trees and a row count.
+///
+/// Construct a batch with [`Self::try_new`] (or [`Self::empty`] for zero rows).
+/// Construction checks column count, per-column row counts, physical-to-logical
+/// type conformance, nullability, and nesting depth, normalizing lazily sliced
+/// all-valid bitmaps on non-nullable nodes to `None`.
+///
+/// Slice or split an existing batch in O(1) without copying payload buffers or
+/// revalidating via [`Self::slice`], [`Self::into_slice`], and
+/// [`Self::split_at`]. When a consumer finishes with a batch, pass it to
+/// [`BufPool::recycle_batch`] to reclaim uniquely owned leaf allocations.
 #[derive(Debug, Clone)]
 pub struct IrBatch {
     schema: Arc<IrSchema>,

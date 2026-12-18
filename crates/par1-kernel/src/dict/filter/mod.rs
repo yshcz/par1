@@ -5,10 +5,10 @@
 //! a compact key-match representation ([`DictKeyPred`]), then matches each data
 //! page's key stream straight into packed 64-bit bitmap words:
 //!
-//! - **Small dictionaries (`<= 64` entries)**: the entire match set fits in one
+//! - Small dictionaries (`<= 64` entries): the entire match set fits in one
 //!   `u64` bitmask; [`match_keys_bitset64`] and [`match_keys_bitset64_words`]
 //!   test keys directly in AVX2 / NEON registers without memory lookups.
-//! - **Fused bit-packed key matching**: [`match_bitpacked_keys`] unpacks
+//! - Fused bit-packed key matching: [`match_bitpacked_keys`] unpacks
 //!   bit-packed `RLE_DICTIONARY` groups, validates key bounds (`key < dict_len`),
 //!   and matches [`DictKeyPred`] (single key, 64-entry bitset, or general
 //!   bitmap) in one pass directly into output bitmap words.

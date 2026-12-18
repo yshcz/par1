@@ -313,6 +313,18 @@ pub(crate) struct KeyedLeafView<'a> {
 /// Shares only its own backing payload buffers across open pages (never
 /// sibling columns) and optionally carries definition and repetition
 /// [`Levels`] for nested inputs.
+///
+/// Construct leaves in schema order from a top-level column using
+/// [`shred_column`](crate::shred_column),
+/// [`shred_column_into`](crate::shred_column_into), or
+/// [`shred_column_with_mode`](crate::shred_column_with_mode), or prepare a
+/// single flat or pre-leveled leaf directly with [`Self::try_from_input`].
+/// Pass the resulting leaves to
+/// [`ColumnEncoder::write`](crate::ColumnEncoder::write) for column-parallel
+/// encoding, or to
+/// [`ParquetWriter::write_leaves`](crate::ParquetWriter::write_leaves) /
+/// [`AsyncParquetWriter::write_leaves`](crate::AsyncParquetWriter::write_leaves)
+/// for sequential row-group writing.
 #[derive(Debug, Clone)]
 pub struct WriteLeaf {
     pub(crate) data: Arc<LeafColumnData>,

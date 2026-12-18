@@ -35,6 +35,20 @@ use crate::value::{ChunkMeta, ChunkOptions};
 /// [`AsyncParquetReader::from_metadata`](crate::AsyncParquetReader::from_metadata),
 /// or [`FileDecoder::try_new`].
 ///
+/// Options fall into five groups:
+/// - Columns: [`Self::with_projection`], [`Self::with_virtual_columns`].
+/// - Row selection and slicing: [`Self::with_row_groups`],
+///   [`Self::with_row_group_specs`], [`Self::with_offset`],
+///   [`Self::with_limit`].
+/// - Pushdown filtering and pruning: [`Self::with_filter`],
+///   [`Self::with_filters`], [`Self::with_filter_order`],
+///   [`Self::with_pruning`].
+/// - Batch and window sizing: [`Self::with_batch_size`],
+///   [`Self::with_batch_bytes`], [`Self::with_window_bytes`].
+/// - I/O and integrity: [`Self::with_fetch_policy`],
+///   [`Self::with_prefetch_bytes`], [`Self::with_io_hints`],
+///   [`Self::with_verify_checksums`].
+///
 /// Setting a scalar field twice keeps the last value; filters added with
 /// [`Self::with_filter`] or [`Self::with_filters`] accumulate conjunctively
 /// (a row must pass every filter). Clone and reuse across files or row groups.
@@ -60,9 +74,10 @@ impl ReadOptions {
         self
     }
 
-    /// Appends `columns`, made up by the reader, after the file's columns.
+    /// Appends `columns`, synthesized by the reader, after the file's columns.
     ///
-    /// Not built yet: any column makes the build return
+    /// Not implemented yet: passing any column causes [`FileDecoder::try_new`]
+    /// to return
     /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
         self.settings.virtual_columns = columns;
@@ -125,23 +140,34 @@ impl ReadOptions {
         self
     }
 
-    /// The most rows per batch (default: 8192). It does not apply to a
-    /// read of no columns ([`Projection::None`]), which yields one batch
-    /// per row group.
+    /// The most rows per batch (default: 8192). Passing `0` fails
+    /// [`FileDecoder::try_new`] with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    /// Does not apply to a read of no columns ([`Projection::None`]), which
+    /// yields one batch per row group.
     pub fn with_batch_size(mut self, rows: usize) -> Self {
         self.settings.batch_size = rows;
         self
     }
 
-    /// A soft limit on the bytes of a batch (default: 16 MiB): wide rows and
-    /// nested columns get fewer rows per batch while still allowing at least
-    /// one row up to `max_row_bytes`.
+    /// A soft limit on the decoded bytes of a batch (default: 16 MiB): wide
+    /// rows and nested columns yield fewer rows per batch while still allowing
+    /// at least one row (up to the 1 GiB per-row nested column limit). Passing
+    /// `0` fails [`FileDecoder::try_new`] with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn with_batch_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.batch_bytes = max_bytes;
         self
     }
 
     /// The target byte budget of each filter row window (default: 16 MiB).
+    ///
+    /// When row filters are active, each row group is processed in row windows
+    /// capped by batch size and sized from footer byte estimates against this
+    /// budget. Filter columns run on one window at a time so non-matching rows
+    /// are eliminated before payload columns are decoded or fetched for that
+    /// window. Passing `0` fails [`FileDecoder::try_new`] with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn with_window_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.window_bytes = max_bytes;
         self
@@ -576,17 +602,23 @@ fn field_leaves(field: &ParquetField) -> Vec<usize> {
 }
 
 impl FileDecoder {
-    /// Builds a pull-driven decoder for `metadata` with `options`.
+    /// Builds a pull-driven decoder for `metadata` ([`PreparedMetadata`]) with
+    /// `options` ([`ReadOptions`]).
     ///
-    /// Fails on a setting that does not fit the file: a column that does not
-    /// exist, a row group that does not exist, a selection whose length is not
-    /// its row group's, an invalid filter target or scalar, or a zero
-    /// `batch_size`, `batch_bytes`, or `window_bytes`
-    /// ([`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)).
+    /// Fails with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// when `options` does not fit the file: a [`Projection`] column or
+    /// [`RowGroupSpec`] row group that does not exist, a
+    /// [`RowSelection`](crate::RowSelection) whose length disagrees with its
+    /// row group, an invalid [`Filter`] target or scalar, or a zero
+    /// [`ReadOptions::with_batch_size`], [`ReadOptions::with_batch_bytes`], or
+    /// [`ReadOptions::with_window_bytes`].
     ///
-    /// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI), naming it, for what is not built yet: a
-    /// projected or filter column with levels deeper than 255, or virtual
-    /// columns.
+    /// Returns
+    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI),
+    /// naming it, for unimplemented features: a projected or filter column with
+    /// definition or repetition levels deeper than 255, or
+    /// [`ReadOptions::with_virtual_columns`].
     pub fn try_new(metadata: PreparedMetadata, options: ReadOptions) -> Result<Self> {
         DecoderBuilder {
             metadata,

@@ -17,6 +17,26 @@
 //! spare-capacity and stack scratch writers ([`with_spare`], [`SpareSlice`],
 //! [`StackBuf`], [`SliceBatch`]) alongside fixed-width bitmask compaction
 //! helpers ([`compact_bytes_in_place`], [`compact_bytes_into`]).
+//!
+//! # Example
+//!
+//! ```
+//! use par1_ir::buffer::{BufPool, IrBuf, RawBuf};
+//!
+//! let bytes = RawBuf::from_vec(b"parquet".to_vec());
+//! let part = bytes.try_slice(0..3)?;
+//! assert_eq!(part.as_bytes(), b"par");
+//! assert_eq!(part.alloc_id(), bytes.alloc_id());
+//!
+//! let typed: IrBuf<i32> = RawBuf::from_vec(vec![10_i32, 20, 30]).try_into_typed()?;
+//! assert_eq!(typed.as_slice(), &[10, 20, 30]);
+//!
+//! let mut pool = BufPool::new();
+//! assert!(pool.try_recycle(0, typed.into_raw()));
+//! let spare: Vec<i32> = pool.take_vec(0);
+//! assert!(spare.is_empty() && spare.capacity() >= 3);
+//! # Ok::<(), par1_ir::IrError>(())
+//! ```
 
 use std::fmt;
 use std::ops::Range;
@@ -405,6 +425,14 @@ impl Default for BufPool {
 
 /// Typed buffer-pool view scoped to a single top-level column inside a
 /// [`BufPool`].
+///
+/// Obtained from [`BufPool::column_mut`], each `ColumnPool` manages four
+/// dedicated reuse slots for that column: primary values/offsets/views
+/// (`take_primary` / `put_primary`), variable-width byte payloads (`take_data`
+/// / `put_data`), validity bitmaps (`take_validity` / `put_validity`), and
+/// variadic view slabs (`take_view_slab` / `put_view_slab`). Pair with
+/// [`BufPool::recycle_batch`] to return uniquely owned allocations from
+/// completed batches back to these slots.
 #[derive(Debug)]
 pub struct ColumnPool<'a> {
     pool: &'a mut BufPool,

@@ -7,6 +7,14 @@ use crate::mask::BitSlice;
 
 /// An owned immutable window of packed bits, numbered least significant bit
 /// first in each byte, paired with a sound cached [`BitCount`].
+///
+/// Build a `BitBuf` from an existing [`RawBuf`] with [`Self::try_new`] or from
+/// a [`super::BitBuilder`] with [`super::BitBuilder::finish_bit_buf`]. Borrow
+/// it as a [`BitSlice`] via [`Self::mask`], narrow it in O(1) with
+/// [`Self::slice`] or [`Self::into_slice`], and query or materialize the
+/// set-bit count with [`Self::count_set`] and [`Self::verify`]. For column
+/// nullability that normalizes all-valid windows to `None`, convert via
+/// [`crate::Validity::from_bit_buf`].
 #[derive(Debug, Clone)]
 pub struct BitBuf {
     bits: RawBuf,

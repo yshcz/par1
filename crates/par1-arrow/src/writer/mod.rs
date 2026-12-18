@@ -1,8 +1,13 @@
-//! Parquet writers and column encoders that accept Arrow input.
+//! Write Arrow record batches or pre-encoded column chunks to Parquet.
 //!
-//! Mirrors [`par1_writer`] 1:1 with [`RecordBatch`] / [`LeafColumn`] inputs and
-//! embedded Arrow schema metadata controlled by
-//! [`WriteOptions::with_embed_arrow_schema`].
+//! Use [`ParquetWriter`] with a [`std::io::Write`] sink or
+//! [`AsyncParquetWriter`] with an [`AsyncWriteSink`]. Both accept
+//! [`RecordBatch`] values directly through [`ArrayInput`]. For parallel
+//! writes, split each array into leaves with [`LeafColumn::compute`] and
+//! pass them to independent [`ColumnEncoder`] instances.
+//!
+//! With `ipc` enabled, the writer embeds the Arrow schema by default.
+//! Call [`WriteOptions::with_embed_arrow_schema`] to change this setting.
 
 mod input;
 mod leaf;
@@ -79,9 +84,28 @@ fn shred_batch(
 /// Writes Arrow [`RecordBatch`]es or pre-encoded [`EncodedChunk`]s
 /// synchronously to any [`std::io::Write`] sink.
 ///
-/// Mirrors [`par1_writer::ParquetWriter`] 1:1, shredding columns directly via
-/// [`ArrayInput`] and pinning only the leaf Arrow buffers kept for open or
-/// referred uncompressed pages.
+/// Supports two writing modes on the same writer:
+///
+/// - Sequential mode: call [`Self::write`] to shred and encode Arrow
+///   [`RecordBatch`]es in order. Internal column encoders are allocated lazily
+///   on the first call and split row groups automatically whenever
+///   [`WriteOptions::max_row_group_rows`] or
+///   [`WriteOptions::max_row_group_bytes`] is reached. Call
+///   [`Self::flush_row_group`] to close buffered rows early.
+/// - Parallel or pre-encoded mode: call [`Self::column_encoders`] to obtain
+///   independent `Send` [`ColumnEncoder`]s, shred batches into [`LeafColumn`]s
+///   via [`LeafColumn::compute`], encode columns across threads, and append
+///   the resulting [`EncodedChunk`]s with [`Self::write_row_group`] or the
+///   scoped [`Self::begin_row_group`] guard. When only pre-encoded chunks are
+///   written, no internal encoder buffers are allocated.
+///
+/// Call [`Self::flush_row_group`] before switching from buffered rows to
+/// pre-encoded chunks. [`Self::flush`] drains bytes and keeps the row group
+/// open. [`Self::finish`] and [`Self::finish_into_inner`] consume the writer.
+///
+/// A schema mismatch or an attempt to append chunks while rows are buffered
+/// leaves the writer open. After a sink or encoding failure, further writes
+/// return an error and emit no bytes.
 pub struct ParquetWriter<W> {
     inner: par1_writer::ParquetWriter<W>,
     schema: SchemaRef,
@@ -243,6 +267,12 @@ impl<W: Write> ParquetWriter<W> {
 
 /// Scoped guard for appending the pre-encoded column chunks of one row group to
 /// an Arrow [`ParquetWriter`].
+///
+/// Created by [`ParquetWriter::begin_row_group`]. Mutably borrows the writer
+/// until finished; call [`Self::append`] once per leaf column in schema order
+/// and then call [`Self::finish`]. Dropping before `finish` rolls back an
+/// empty row group (leaving the writer open) if zero chunks were appended, or
+/// marks the writer failed if any chunk was already written.
 #[derive(Debug)]
 pub struct RowGroupWriter<'a, W>(par1_writer::RowGroupWriter<'a, W>);
 
@@ -269,7 +299,27 @@ impl<W: Write> RowGroupWriter<'_, W> {
 /// Writes Arrow [`RecordBatch`]es or pre-encoded [`EncodedChunk`]s
 /// asynchronously to any [`AsyncWriteSink`].
 ///
-/// Mirrors [`par1_writer::AsyncParquetWriter`] 1:1.
+/// Use [`Self::write`] for sequential batches. For parallel encoding, call
+/// [`Self::column_encoders`] and assemble the chunks with [`Self::write_row_group`]
+/// or [`Self::begin_row_group`].
+///
+/// Construction buffers the leading `PAR1` magic and performs no I/O.
+/// The writer streams column chunks to the sink, gathering small writes
+/// into a buffer. Large shared `PLAIN` buffers can pass directly to
+/// [`AsyncWriteSink::write`] as [`Bytes`](bytes::Bytes).
+///
+/// # Errors and cancellation
+///
+/// A sink error or cancellation during sink I/O leaves the writer in a
+/// failed state. If you still own the writer after a failed or cancelled
+/// write or flush, call [`Self::abort`] to discard staged output.
+///
+/// [`Self::finish`] and [`Self::finish_into_inner`] consume the writer.
+/// Both attempt [`AsyncWriteSink::abort`] before returning an error.
+/// Await finalization to completion. Dropping its future also drops the
+/// writer, so you cannot call [`Self::abort`] afterwards. If you need to
+/// retain access to the sink across cancellation, pass `&mut sink` to
+/// the constructor.
 pub struct AsyncParquetWriter<W> {
     inner: par1_writer::AsyncParquetWriter<W>,
     schema: SchemaRef,
@@ -452,6 +502,11 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
 
 /// Scoped guard for streaming the pre-encoded column chunks of one row group to
 /// an Arrow [`AsyncParquetWriter`].
+///
+/// Created by [`AsyncParquetWriter::begin_row_group`]. Call [`Self::append`]
+/// once per leaf column in schema order, then call [`Self::finish`]. Dropping
+/// before `finish` rolls back an empty row group if the writer is still open
+/// and zero chunks were appended; otherwise it marks the writer failed.
 #[derive(Debug)]
 pub struct AsyncRowGroupWriter<'a, W>(par1_writer::AsyncRowGroupWriter<'a, W>);
 
@@ -475,7 +530,22 @@ impl<W: AsyncWriteSink> AsyncRowGroupWriter<'_, W> {
     }
 }
 
-/// Encodes Arrow leaves for a single Parquet column, one chunk per row group.
+/// Encodes [`LeafColumn`] values for one Parquet leaf column into
+/// [`EncodedChunk`]s, one chunk per row group.
+///
+/// `ColumnEncoder` is `Send`, allowing each leaf column of a row group to be
+/// encoded on its own worker thread before appending chunks in schema order
+/// via [`ParquetWriter::write_row_group`] or [`RowGroupWriter::append`] (and
+/// their async counterparts on [`AsyncParquetWriter`]).
+///
+/// Reuse each encoder across row groups: [`Self::finish_chunk`] resets
+/// per-row-group state (including dictionary decisions) while retaining
+/// internal buffers, and passing each appended chunk back to [`Self::recycle`]
+/// reuses its page and dictionary allocations. Input validation errors
+/// (including deferred required-null errors carried on a [`LeafColumn`]) leave
+/// the encoder usable; any other encoding failure poisons the encoder so
+/// subsequent calls to [`Self::write`] or [`Self::finish_chunk`] return an
+/// error.
 #[derive(Debug)]
 pub struct ColumnEncoder {
     inner: par1_writer::ColumnEncoder,

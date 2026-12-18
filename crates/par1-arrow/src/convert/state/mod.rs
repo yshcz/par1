@@ -189,13 +189,15 @@ impl ArrowColumnConverter {
     }
 }
 
-/// Converts successive batches of one projected schema.
+/// Converts successive [`IrBatch`]es of one projected schema into Arrow
+/// [`RecordBatch`]es without copying or rescanning leaf payloads.
 ///
-/// The Arrow schema and per-column conversion plans are computed once. Each
-/// dictionary slot retains its most recent converted values keyed by
-/// [`DictId`], and each leaf column caches its most recent shared page buffer
-/// wrapper so consecutive batches slicing the same page avoid repeated wrapper
-/// heap allocations.
+/// Translates the Arrow schema and builds per-column conversion plans once in
+/// [`Self::try_new`]. Across calls to [`Self::convert`], each dictionary slot
+/// caches its most recent converted values array keyed by [`DictId`], and each
+/// leaf column caches its most recent shared page-buffer wrapper so
+/// consecutive batches slicing the same decoded page reuse the same
+/// [`Buffer`] allocation.
 #[derive(Debug)]
 pub struct ArrowBatchConverter {
     native: Arc<IrSchema>,
@@ -206,7 +208,8 @@ pub struct ArrowBatchConverter {
 }
 
 impl ArrowBatchConverter {
-    /// Creates a converter for a read's native output schema.
+    /// Creates a converter for a read's native output `schema`, translating
+    /// the target Arrow schema and precomputing per-column plans once.
     pub fn try_new(schema: Arc<IrSchema>) -> Result<Self> {
         let arrow = schema_to_arrow(&schema)?;
         Ok(Self::from_parts(schema, arrow))
@@ -239,13 +242,17 @@ impl ArrowBatchConverter {
         }
     }
 
-    /// Returns the cached Arrow schema used for every output batch.
+    /// Returns the cached Arrow schema shared by every converted batch.
     pub fn schema(&self) -> &SchemaRef {
         &self.arrow
     }
 
-    /// Converts a validated IR batch of the configured schema into an Arrow
-    /// [`RecordBatch`] without copying or rescanning leaf payloads.
+    /// Converts a validated [`IrBatch`] whose schema matches this converter
+    /// into an Arrow [`RecordBatch`] without copying or rescanning leaf
+    /// payloads.
+    ///
+    /// Returns an error if `batch`'s schema differs from the configured native
+    /// schema or if a column violates target Arrow layout or nullability rules.
     pub fn convert(&mut self, batch: IrBatch) -> Result<RecordBatch> {
         if !std::ptr::eq(batch.schema(), self.native.as_ref())
             && batch.schema() != self.native.as_ref()

@@ -1,17 +1,28 @@
-//! Core read execution engine: [`FileDecoder`] orchestrates row-group plans,
-//! pruning stages (statistics, bloom filters, page index), and logical
-//! byte-range requests ([`IoRequest`]), while [`RowGroupDecoder`] decodes one
-//! row group from owned column-chunk or sparse-page bytes into [`IrBatch`]es.
+//! Decode Parquet batches with caller-managed I/O.
 //!
-//! # Execution model
+//! [`FileDecoder`] uses [`ReadOptions`] to plan row groups, apply pruning,
+//! track the global offset and limit, and request byte ranges. Polling returns
+//! [`PollDecode`]. Inspect [`SkipReason`] for skipped row groups and
+//! [`MemoryUsage`], [`DecodeMetrics`], and [`FilterMetrics`] for scan metrics.
 //!
-//! 1. Call [`FileDecoder::poll_batch`] to decode batches directly, or
-//!    [`FileDecoder::poll_row_group`] to take each [`RowGroupDecoder`] as its
-//!    row group's bytes become ready.
+//! # Choosing where to decode
+//!
+//! - Call [`FileDecoder::poll_batch`] to decode on the current thread. Use
+//!   [`FileDecoder::poll_batch_into`] to reuse batch buffers. With
+//!   [`FetchPolicy::FilterFirst`], the decoder can skip requests for payload
+//!   pages ruled out by filters.
+//! - Call [`FileDecoder::poll_row_group`] to fetch the required bytes up front
+//!   and pass a self-contained [`RowGroupDecoder`] (`Send + 'static`) to a
+//!   worker. Return its [`RowGroupReport`] via [`FileDecoder::report_row_group`]
+//!   to update metrics and adaptive feedback.
+//!
+//! # Driving I/O
+//!
+//! 1. Poll [`FileDecoder::poll_batch`] (or [`FileDecoder::poll_row_group`]).
 //! 2. When [`PollDecode::NeedIo`] is returned, drain pending requests with
-//!    [`FileDecoder::drain_requests`] and schedule them through an
-//!    [`IoScheduler`](crate::IoScheduler) or custom I/O driver.
-//! 3. Deliver results back by [`RequestId`] via [`FileDecoder::complete`],
+//!    [`FileDecoder::drain_requests`] and dispatch them through
+//!    [`IoScheduler`](crate::IoScheduler) or a custom storage driver.
+//! 3. Deliver answers back by [`RequestId`] via [`FileDecoder::complete`],
 //!    [`FileDecoder::decline`], or [`FileDecoder::fail`].
 
 mod adaptive;
@@ -134,23 +145,28 @@ impl Default for ReadSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SkipReason {
-    /// It has no rows, or its selection selects none.
+    /// It has zero rows, or its [`RowGroupSpec::selection`] selects none.
     Empty,
-    /// The caller skipped it ([`FileDecoder::skip_row_group`]).
+    /// The caller skipped it via [`FileDecoder::skip_row_group`].
     CallerSkipped,
-    /// Its statistics prove that no row passes the filters.
+    /// Its column-chunk statistics ([`PruningOptions::row_group_stats`]) prove
+    /// that no row passes the filters.
     StatsPruned,
-    /// Its bloom filters prove that no row passes the filters.
+    /// Its Split Block Bloom Filters ([`PruningOptions::bloom_filters`]) prove
+    /// that no row passes the filters.
     BloomPruned,
-    /// Its page index proves that no row passes the filters.
+    /// Its page index ([`PruningOptions::page_index`]) proves that no row
+    /// passes the filters.
     PageIndexPruned,
-    /// A dynamic filter, as it is now, rules every row out.
+    /// A [`DynamicFilter`](crate::DynamicFilter), at its current snapshot,
+    /// rules every row out.
     DynamicFilterPruned,
-    /// It was decoded and no row passed the filters.
+    /// It was decoded and no row passed the registered [`Filter`]s.
     FilteredOut,
-    /// The limit was reached before it.
+    /// The row limit ([`ReadOptions::with_limit`] or
+    /// [`FileDecoder::tighten_limit`]) was reached before it.
     LimitReached,
-    /// The offset ([`ReadOptions::with_offset`](crate::ReadOptions::with_offset)) skips every row of it.
+    /// The row offset ([`ReadOptions::with_offset`]) skips every row of it.
     OffsetSkipped,
 }
 
@@ -235,43 +251,82 @@ fn committed_bytes(
 /// (statistics, bloom filters, page index), late-materialization fetch
 /// policies, `offset` and `limit`, and logical byte-range requests.
 ///
-/// Built by [`FileDecoder::try_new`].
-/// It emits byte-range requests through [`Self::drain_requests`] and receives
-/// answers by [`RequestId`]. It runs either via [`Self::poll_batch`] (decoding
-/// batches in place, including [`FetchPolicy::FilterFirst`] late
-/// materialization) or via [`Self::poll_row_group`] (handing out a
-/// self-contained [`RowGroupDecoder`] per row group); calling `poll_row_group`
-/// while a `poll_batch` row group is partly decoded fetches any remaining
-/// needed pages and hands out the rest of it. The plan can change mid-read
-/// without rebuilding the decoder.
+/// Built by [`FileDecoder::try_new`]. It emits [`IoRequest`]s through
+/// [`Self::drain_requests`] and receives answers by [`RequestId`] through
+/// [`Self::complete`], [`Self::decline`], and [`Self::fail`]. Drive it either
+/// via [`Self::poll_batch`] / [`Self::poll_batch_into`] (decoding [`IrBatch`]es
+/// in place, including [`FetchPolicy::FilterFirst`] late materialization) or
+/// via [`Self::poll_row_group`] (handing out a self-contained
+/// [`RowGroupDecoder`] per row group). Calling [`Self::poll_row_group`] while
+/// [`Self::poll_batch`] has partly decoded a row group fetches any remaining
+/// needed pages and hands out a decoder for the rest. The plan can change
+/// mid-read through [`Self::skip_row_group`],
+/// [`Self::set_row_group_filter_enabled`], and [`Self::tighten_limit`] without
+/// rebuilding the decoder.
+///
+/// # Example
+///
+/// ```no_run
+/// # fn example(
+/// #     source: Box<dyn par1_reader::ReadAt>,
+/// #     metadata: par1_reader::PreparedMetadata,
+/// # ) -> par1_reader::Result<()> {
+/// use par1_reader::{FileDecoder, PollDecode, ReadOptions};
+///
+/// let mut decoder = FileDecoder::try_new(metadata, ReadOptions::new())?;
+/// let mut requests = Vec::new();
+/// loop {
+///     match decoder.poll_batch()? {
+///         PollDecode::Ready(batch) => {
+///             let _rows = batch.num_rows();
+///         }
+///         PollDecode::RowGroupSkipped { .. } => {}
+///         PollDecode::NeedIo => {
+///             decoder.drain_requests(&mut requests);
+///             for req in requests.drain(..) {
+///                 match source.read_at(req.range) {
+///                     Ok(bytes) => decoder.complete(req.id, bytes)?,
+///                     Err(err) => decoder.fail(req.id, err),
+///                 }
+///             }
+///         }
+///         PollDecode::Finished => break,
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// # let _ = example;
+/// ```
 ///
 /// # The plan
 ///
-/// The row groups are read in the order of the plan
-/// ([`ReadOptions::with_row_groups`](crate::ReadOptions::with_row_groups)),
-/// one [`RowGroupDecoder`] per row group. For unfiltered or statically proven
-/// row groups, offset and limit are applied directly from footer counts and
-/// selections without I/O; for dynamically filtered row groups, surviving rows
-/// are counted after filtering and global offset/limit advance strictly in plan
-/// order. Each handed-out [`RowGroupDecoder`] is independent of later plan
-/// changes.
+/// Row groups are processed in plan order
+/// ([`ReadOptions::with_row_groups`] or [`ReadOptions::with_row_group_specs`]),
+/// producing one [`RowGroupDecoder`] or one stream of batches per surviving
+/// row group. For unfiltered or statically proven row groups,
+/// [`ReadOptions::with_offset`] and [`ReadOptions::with_limit`] are applied
+/// directly from footer counts and selections without I/O; for dynamically
+/// filtered row groups, surviving rows are counted after filtering and global
+/// offset/limit advance strictly in plan order. Each handed-out
+/// [`RowGroupDecoder`] is independent of later plan changes.
 ///
 /// Chunk ranges are computed from page offsets and compressed sizes (never from
 /// `file_offset`) and checked against [`PreparedMetadata::file_size`]. For old
-/// parquet-mr files whose chunk sizes omit the dictionary page header
+/// `parquet-mr` files whose chunk sizes omit the dictionary page header
 /// (PARQUET-816), chunk ranges are padded by 100 bytes within the file. When a
 /// validated `OffsetIndex` is available and only a subset of pages is needed,
 /// only the dictionary prefix (if any) and selected data pages are fetched.
 ///
 /// A read that projects no column ([`Projection::None`]) yields one batch of
 /// no columns per surviving row group (decoding only filter-referenced columns
-/// when filters are active): the batch size does not apply, as such a batch
-/// costs the same whatever its row count.
+/// when filters are active): [`ReadOptions::with_batch_size`] does not split
+/// zero-column batches.
 ///
 /// # Errors
 ///
-/// An error of a poll (a corrupt row group, a failed required data request,
-/// a declined required request) ends the read: every later poll fails.
+/// An error returned by a poll (a corrupt row group, a failed required data
+/// request, or a declined required request) ends the read: every later poll
+/// fails.
 #[derive(Debug)]
 pub struct FileDecoder {
     metadata: PreparedMetadata,
@@ -532,17 +587,29 @@ impl FileDecoder {
         }
     }
 
-    /// Advances the read and returns the next [`RowGroupDecoder`], a skipped row
-    /// group, [`PollDecode::NeedIo`], or [`PollDecode::Finished`].
+    /// Advances the read and returns the next self-contained
+    /// [`RowGroupDecoder`], a skipped row group, [`PollDecode::NeedIo`], or
+    /// [`PollDecode::Finished`].
     ///
-    /// Rows of the row group decoders handed out belong to those decoders: the
-    /// file decoder does not count them again (see [`Self::tighten_limit`]).
+    /// Unlike [`Self::poll_batch`], this method does not use
+    /// [`FetchPolicy::FilterFirst`] late materialization: it loads all
+    /// remaining needed bytes for the row group so the returned
+    /// [`RowGroupDecoder`] is resident and `Send + 'static`. When active row
+    /// filters are combined with a global `offset` or `limit`, the remaining
+    /// rows of that row group are resolved before handoff so global offset and
+    /// limit stay exact in plan order.
     ///
-    /// Called while [`Self::poll_batch`] has returned some of the batches of
-    /// a row group, it returns a decoder for the rest: its
-    /// [`RowGroupDecoder::row_range`] and its report cover only the rows it
-    /// yields itself; the file decoder keeps the counters of the rows
-    /// `poll_batch` returned.
+    /// Rows belonging to a handed-out [`RowGroupDecoder`] are already deducted
+    /// from the file decoder's remaining row budget; the file decoder does not
+    /// count them again and later [`Self::tighten_limit`] calls apply only to
+    /// rows not yet handed out.
+    ///
+    /// When called after [`Self::poll_batch`] has already emitted some batches
+    /// from the current row group, this method fetches any remaining pages and
+    /// returns a decoder for the rest: its [`RowGroupDecoder::row_range`] and
+    /// [`RowGroupDecoder::into_report`] cover only the rows it yields itself,
+    /// while the file decoder retains the counters for the batches
+    /// [`Self::poll_batch`] emitted.
     pub fn poll_row_group(&mut self) -> Result<PollDecode<RowGroupDecoder>> {
         loop {
             match std::mem::replace(&mut self.active, ActiveRowGroup::Idle) {
@@ -716,8 +783,15 @@ impl FileDecoder {
     }
 
     /// Recycles any uniquely owned allocations held by `*slot` into this
-    /// decoder's pool (kept warm across row groups) and advances the read,
-    /// writing the next ready batch into `*slot`.
+    /// decoder's internal buffer pool (kept warm across row groups) and
+    /// advances the read.
+    ///
+    /// `*slot` is always taken and recycled before polling. On
+    /// [`PollDecode::Ready`], the next batch is written into `*slot`. On
+    /// [`PollDecode::RowGroupSkipped`] or [`PollDecode::NeedIo`], `*slot` is
+    /// left as `None` while the pool stays warm for the next poll. On
+    /// [`PollDecode::Finished`] or an error, `*slot` is left as `None` and the
+    /// pool is cleared.
     pub fn poll_batch_into(&mut self, slot: &mut Option<IrBatch>) -> Result<PollDecode<()>> {
         if let Some(prev) = slot.take() {
             self.recycle_batch(prev);
@@ -936,9 +1010,11 @@ impl FileDecoder {
         }
     }
 
-    /// Takes the report of a [`RowGroupDecoder`] from [`Self::poll_row_group`]:
-    /// its counters join [`Self::metrics`] and its filter metrics and page
-    /// survival ratio update adaptive feedback for subsequent row groups.
+    /// Merges the [`RowGroupReport`] produced by
+    /// [`RowGroupDecoder::into_report`] for a decoder obtained from
+    /// [`Self::poll_row_group`]: its counters join [`Self::metrics`] and its
+    /// filter metrics and page survival ratio update [`FilterOrder::Adaptive`]
+    /// and [`FetchPolicy::Adaptive`] feedback for subsequent row groups.
     ///
     /// Reporting is optional and strictly advisory; missing, duplicated, or
     /// out-of-order reports are safe and never affect `offset` or `limit`.
@@ -1074,8 +1150,13 @@ impl FileDecoder {
         changed
     }
 
-    /// Limits the rows still to be returned to `remaining_rows`; a limit
-    /// never grows.
+    /// Limits the remaining rows still to be returned by this decoder to at
+    /// most `remaining_rows`; an existing limit never grows.
+    ///
+    /// Applies to the active row group decoded via [`Self::poll_batch`] and to
+    /// upcoming row groups in the plan. Rows in [`RowGroupDecoder`]s already
+    /// handed out by [`Self::poll_row_group`] are already accounted for and are
+    /// not affected.
     pub fn tighten_limit(&mut self, remaining_rows: usize) {
         let mut budget = remaining_rows;
         match &mut self.active {

@@ -1,5 +1,11 @@
 //! Row-level selection masks ([`RowSelection`], [`RowSelector`]) representing
-//! runs of selected and skipped rows within a row group.
+//! runs of selected and skipped rows within a single row group.
+//!
+//! Pass selections to a read plan via
+//! [`RowGroupSpec::with_selection`](crate::RowGroupSpec::with_selection) and
+//! [`ReadOptions::with_row_group_specs`](crate::ReadOptions::with_row_group_specs)
+//! to restrict decoding to specific row ranges (for example after external
+//! index lookup or page-index pruning).
 
 mod nullable;
 mod window;
@@ -30,13 +36,31 @@ pub struct RowSelector {
 /// is the row group's first row; there are no file-global selections).
 ///
 /// It covers [`total_rows`](Self::total_rows) rows, each selected or not,
-/// and is kept as runs: no run is empty, and neighbouring runs differ, so
+/// and is kept as runs: no run is empty, and neighboring runs differ, so
 /// two selections of the same rows are equal. The binary operations accept
 /// selections of different lengths: a row past the end of a selection
 /// counts as not selected. A selection never covers more than `usize::MAX`
 /// rows; rows past that are dropped. A selection of zero rows is
 /// [`none(0)`](Self::none), which is also [`all(0)`](Self::all) and the
 /// default.
+///
+/// # Example
+///
+/// ```
+/// use par1_reader::RowSelection;
+///
+/// // Select rows 1..5 and 8..10 out of a 10-row group (6 rows selected).
+/// let base = RowSelection::from_ranges(10, [1..5, 8..10]);
+/// let window = RowSelection::from_ranges(10, [2..9]);
+///
+/// // Rows selected by both: 2..5 and 8..9 (4 rows).
+/// let both = base.intersect(&window);
+/// assert_eq!(both.selected_rows(), 4);
+///
+/// // Refine relative to `both`'s 4 selected rows: keep the 2nd and 4th (rows 3 and 8).
+/// let refined = both.and_then(&RowSelection::from_ranges(4, [1..2, 3..4]));
+/// assert_eq!(refined, RowSelection::from_ranges(10, [3..4, 8..9]));
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RowSelection {
     selectors: Vec<RowSelector>,
@@ -60,7 +84,7 @@ impl RowSelection {
     }
 
     /// The selection of these runs, in order. Empty runs are dropped and
-    /// neighbouring runs of the same kind are merged.
+    /// neighboring runs of the same kind are merged.
     pub fn from_selectors(selectors: Vec<RowSelector>) -> Self {
         let mut s = Self::default();
         for r in selectors {
@@ -197,7 +221,7 @@ impl RowSelection {
     }
 
     /// The runs of the selection, in row order: none is empty, and
-    /// neighbouring runs differ.
+    /// neighboring runs differ.
     pub fn selectors(&self) -> impl ExactSizeIterator<Item = RowSelector> + '_ {
         self.selectors.iter().copied()
     }

@@ -2,7 +2,7 @@
 //! `NEON` on `aarch64`) for small primitive dictionaries.
 //!
 //! Uses only register-resident shuffles (`vpshufb` / `vpermd` on AVX2;
-//! `vqtbl1q_u8` / `vqtbl2q_u8` / `vqtbl4q_u8` on NEON) — never `vpgather*` —
+//! `vqtbl1q_u8` / `vqtbl2q_u8` / `vqtbl4q_u8` on NEON), never `vpgather*`,
 //! and is gated on padding-free [`par1_ir::Pod`] values of width 1, 2, 4, or 8
 //! bytes so copying elements bitwise through SIMD registers is always sound.
 //!

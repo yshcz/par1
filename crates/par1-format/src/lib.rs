@@ -57,8 +57,8 @@
 //! | Structure | Holds | Used for | Location & encoding |
 //! | --- | --- | --- | --- |
 //! | [`metadata::FileMetaData`] | Schema tree, total rows, key-value metadata, column sort orders, row-group list | Planning projection and pruning before reading data | End of file (footer); Thrift Compact |
-//! | [`metadata::RowGroupMetaData`] | Row count, byte size, sorting columns, one chunk per leaf column | Splitting reads and pruning whole row groups | Inside `FileMetaData`; Thrift Compact |
-//! | [`metadata::ColumnChunkMetaData`] | Page offsets, sizes, codec, encodings, optional stats, encoding stats, histograms, bloom/index offsets | Locating a column's pages and pruning one chunk | Back-to-back in a row group (no offset table); Thrift Compact |
+//! | [`metadata::RowGroupMetaData`] | Row count, byte size, sorting columns, compact storage for all leaf chunks (accessed via [`metadata::ColumnChunkRef`] / [`metadata::ColumnChunkMut`]) | Splitting reads and pruning whole row groups | Inside `FileMetaData`; Thrift Compact |
+//! | [`metadata::ColumnChunkMetaData`] | Standalone owned chunk metadata (page offsets, sizes, codec, encodings, optional stats, encoding stats, histograms, bloom/index offsets) | Building a row group or copying out a chunk view | Back-to-back in a row group (no offset table); Thrift Compact |
 //! | [`page_header::PageHeader`] | Page kind (dict, v1, v2), sizes, value/row counts, encoding, optional CRC-32 and page stats | Framing the next page from a small prefix before decompressing | Inline before each page body; Thrift Compact |
 //! | [`bloom_filter::Sbbf`] | Header + uncompressed split-block bitset (256-bit aligned blocks) | Rejecting equality lookups (`=`, `IN`) using caller-supplied 64-bit hashes | Out-of-line by file offset; Thrift header + raw bitset |
 //! | [`metadata::ColumnIndex`] | Per-page null flags, min/max bounds, boundary order, level histograms | Page-level pruning without scanning page headers | Out-of-line by file offset; Thrift Compact |
@@ -77,8 +77,12 @@
 //! [`thrift::Decoder`] and [`thrift::StructEncoder`].
 //!
 //! A wide row group can hold thousands of `ColumnChunk` entries, so
-//! [`metadata::RowGroupMetaData`] avoids giving every chunk its own heap
-//! vectors:
+//! [`metadata::RowGroupMetaData`] packs all chunks in structure-of-arrays
+//! pools and exposes borrowed [`metadata::ColumnChunkRef`] and
+//! [`metadata::ColumnChunkMut`] views from [`metadata::RowGroupMetaData::column`],
+//! [`metadata::RowGroupMetaData::columns`], and
+//! [`metadata::RowGroupMetaData::column_mut`] instead of giving every chunk
+//! its own heap vectors:
 //!
 //! ```text
 //! Per-chunk allocations (naive)        RowGroupMetaData (per row group)
@@ -147,15 +151,19 @@
 //!                 └─────────────────────────────────────────────────────┘
 //! ```
 //!
-//! # Modules
+//! # Crate root and modules
 //!
+//! - [`F16`]: IEEE 754 binary16 value wrapper with total ordering for
+//!   `FLOAT16` metadata bounds and statistics.
 //! - [`types`]: Parquet format enums, logical and converted types, sort orders,
 //!   and compression settings.
 //! - [`schema`]: Parquet schema trees, Thrift `SchemaElement` encoding, and
 //!   [`schema::SchemaDescriptor`].
 //! - [`statistics`]: column chunk and page statistics values.
-//! - [`metadata`]: file, row group, and column chunk metadata, page indexes,
-//!   Thrift footer/index encoding and decoding, and fast column chunk skipping
+//! - [`metadata`]: file, row group, and column chunk metadata
+//!   ([`metadata::ColumnChunkRef`], [`metadata::ColumnChunkMut`],
+//!   [`metadata::ColumnChunkMetaData`]), page indexes, Thrift footer/index
+//!   encoding and decoding, and fast column chunk skipping
 //!   ([`metadata::ColumnChunkSkipper`], [`metadata::skip_column_chunk`]).
 //! - [`page_header`]: Data Page v1/v2 and dictionary page header encoding and
 //!   decoding.

@@ -61,7 +61,21 @@ const PREFETCH_DISTANCE: usize = 8;
 /// Tag of a value equal to the one before it, which is not looked up.
 const SAME_AS_PREVIOUS: u32 = 0;
 
-/// Table of distinct byte strings: buckets of `LANES` slots, probed linearly.
+/// Open-addressing hash table of distinct variable-length byte strings whose
+/// arena is the PLAIN-encoded dictionary page itself.
+///
+/// Intern batches of byte strings from offset buffers ([`Self::intern_offsets`]),
+/// `(start, end)` span pairs ([`Self::intern_pairs`]), or 16-byte views
+/// ([`Self::intern_views`], [`Self::intern_view_slices`]) to assign monotonic
+/// `u32` dictionary keys while appending each distinct value once into the
+/// backing PLAIN page ([`Self::page_bytes`]). Look up stored entries by key
+/// with [`Self::value`], query the entry count with [`Self::len`], and reset
+/// between column chunks with [`Self::clear`] or [`Self::clear_sparse`].
+///
+/// Buckets hold four tag-and-slot lanes probed linearly with SIMD tag matches;
+/// short values (`<= 8` bytes) live inline in the bucket slot, while long
+/// values compare head/tail hashes first and switch to full-value hashing if
+/// false tag matches accumulate.
 #[derive(Debug)]
 pub struct ByteDictionary {
     seed: Seed,

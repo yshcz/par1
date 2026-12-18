@@ -20,7 +20,8 @@ pub(crate) fn fallback_encoding(descr: &ColumnDescriptor, props: &WriteOptions) 
 }
 
 /// Validates the configured encoding for the physical type of `descr`,
-/// returning [`ParquetError::NYI`] for encodings not implemented yet.
+/// returning [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI)
+/// for encodings not implemented yet.
 pub(crate) fn check_encoding(descr: &ColumnDescriptor, props: &WriteOptions) -> Result<()> {
     let Some(encoding) = props.column_encoding(descr.path()) else {
         return Ok(());
@@ -42,7 +43,7 @@ pub(crate) fn check_encoding(descr: &ColumnDescriptor, props: &WriteOptions) -> 
         }
         // `INT96` writing is unsupported, matching `primitive::try_new`.
         PhysicalType::INT96 => false,
-        // `ArrowWriter` encodes byte arrays itself
+        // `BYTE_ARRAY` reports unsupported encodings as a general error.
         PhysicalType::BYTE_ARRAY => {
             return match encoding {
                 Encoding::PLAIN
@@ -85,8 +86,8 @@ pub(crate) fn check_encoding(descr: &ColumnDescriptor, props: &WriteOptions) -> 
 /// The `DELTA_BINARY_PACKED` layout of the integers of `descr`, and of its
 /// prefix and suffix lengths if it is a `FIXED_LEN_BYTE_ARRAY` column.
 ///
-/// Byte array columns always use the default layout: `parquet`'s
-/// `ArrowWriter` ignores the options for them.
+/// Byte array columns always use the default delta layout, ignoring custom
+/// [`DeltaBinaryPackedOptions`](crate::DeltaBinaryPackedOptions).
 pub(crate) fn delta_layout<T: DeltaInt>(
     descr: &ColumnDescriptor,
     props: &WriteOptions,

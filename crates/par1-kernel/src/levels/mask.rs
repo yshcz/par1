@@ -1,5 +1,12 @@
-//! Masks of up to 64 levels: bit `i` set when level `i` matches the requested
-//! comparison, with the first level in the lowest bit.
+//! SIMD comparison masks over 64-byte tiles of decoded definition or
+//! repetition levels, used by [`super::nested`] assembly and row-boundary
+//! scans.
+//!
+//! [`eq`], [`ge`], and [`le`] compare all 64 level bytes against a threshold
+//! `v` and return a 64-bit little-endian bitmask where bit `i` is set iff
+//! `levels[i]` satisfies the predicate. For final tiles shorter than 64
+//! levels, [`pad`] copies the tail into a zero-padded `[u8; 64]` buffer paired
+//! with a validity mask covering the populated lanes.
 
 /// The bits of the 64 `levels` equal to `v`.
 #[inline(always)]

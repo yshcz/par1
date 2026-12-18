@@ -1,5 +1,12 @@
-//! Open-addressing dictionary table for fixed-width byte values longer than 16
-//! bytes.
+//! Open-addressing dictionary table ([`WideDictionary`]) for fixed-width byte
+//! values longer than 16 bytes (such as `Decimal256` or wide
+//! `FIXED_LEN_BYTE_ARRAY` columns).
+//!
+//! Unlike [`super::FixedDictionary`] (which stores `<= 16`-byte values inside
+//! its buckets), [`WideDictionary`] stores only key indices in its hash slots
+//! and compares candidates against a caller-owned contiguous PLAIN dictionary
+//! page passed to [`WideDictionary::intern`]. Reset between column chunks with
+//! [`WideDictionary::clear`].
 
 use std::hash::BuildHasher;
 

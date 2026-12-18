@@ -1,35 +1,81 @@
-//! Row-oriented mapping between Rust types and `par1`'s columnar [`IrBatch`].
+//! Map Rust structs to Parquet columns and build typed filters.
 //!
-//! `par1`'s reader and writer move data in columnar batches, while application
-//! code usually works with plain Rust structs. This crate bridges the two with
-//! traits and built-in codecs for schemas, batch conversion, and typed filters.
+//! Use the `par1` crate with `full` for file I/O and derive macros. If you
+//! depend directly on `par1-row`, the default build supports schema mapping,
+//! conversion to and from [`IrBatch`], and typed filters. Enable `reader`
+//! or `writer` for file I/O and `derive` to generate trait implementations.
 //!
-//! For reading and writing Parquet files (`RowReader`, `RowWriter`,
-//! `read_file`, `write_file`), enable the `reader` and `writer` features on
-//! `par1-row` (or on the `par1` facade with `row`). Depend on `par1-row` with
-//! default features when you only need to define row types, convert
-//! [`IrBatch`]es, or build filters without pulling in reader or writer crates.
+//! # Quick start
+//!
+//! This example uses `reader`, `writer`, and `derive`. The `crate` attribute
+//! tells the derive macro to use `par1_row` directly.
+//!
+//! ```
+//! # #[cfg(all(feature = "reader", feature = "writer", feature = "derive"))]
+//! # fn main() -> par1_row::Result<()> {
+//! use par1_row::{ParquetRow, read_from_bytes, write_to_bytes};
+//!
+//! #[derive(Debug, PartialEq, ParquetRow)]
+//! #[parquet(crate = "par1_row")]
+//! struct User {
+//!     id: i64,
+//!     name: String,
+//!     active: Option<bool>,
+//! }
+//!
+//! let rows = vec![
+//!     User { id: 1, name: "Ada".into(), active: Some(true) },
+//!     User { id: 2, name: "Lin".into(), active: None },
+//! ];
+//! let bytes = write_to_bytes(&rows)?;
+//! let back: Vec<User> = read_from_bytes(bytes)?;
+//! assert_eq!(back, rows);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "reader", feature = "writer", feature = "derive")))]
+//! # fn main() {}
+//! ```
 //!
 //! # Mapping to `IrColumn` and `IrBatch`
 //!
-//! A Parquet file stores a table of named columns ([`IrBatch`]), while each
-//! field maps to a single column ([`IrColumn`]) that may be nullable or nested.
-//! Because a bare type like `i64` is a valid column but not a valid file,
-//! `par1-row` uses two sets of three traits (schema, write, and read):
+//! Each row type describes a schema. A batch of rows maps to an [`IrBatch`],
+//! with one [`IrColumn`] per field. A scalar such as `i64` can represent a
+//! field, while a named struct can represent a row or a nested field.
+//! Each level has separate traits for schema, writing, and reading.
 //!
-//! - **Type ↔ [`IrColumn`]**: [`ParquetType`], [`ParquetValueWrite`], and
+//! - Value to [`IrColumn`]: [`ParquetType`], [`ParquetValueWrite`], and
 //!   [`ParquetValueRead`] (plus [`ParquetListElement`] to separate `Vec<u8>`
 //!   bytes from `Vec<T>` lists).
-//! - **Struct ↔ [`IrBatch`]**: [`ParquetSchema`](trait@ParquetSchema),
+//! - Struct to [`IrBatch`]: [`ParquetSchema`](trait@ParquetSchema),
 //!   [`ParquetWrite`](trait@ParquetWrite), and
 //!   [`ParquetRead`](trait@ParquetRead).
 //!
-//! A struct with named fields can implement both, so it works either as a
-//! standalone batch or as a field inside another struct.
+//! # Type mapping
+//!
+//! | Rust type | Default IR / Parquet type | Notes |
+//! | --- | --- | --- |
+//! | `bool` | `Boolean` | Packed LSB-first bitmap |
+//! | `i8`, `i16`, `i32`, `i64` | `Int8`, `Int16`, `Int32`, `Int64` | `i32`/`i64` also read temporal and decimal columns |
+//! | `u8`, `u16`, `u32`, `u64` | `UInt8`, `UInt16`, `UInt32`, `UInt64` | `u16` also reads/writes `Float16` (`#[parquet(float16)]`) |
+//! | `f32`, `f64` | `Float32`, `Float64` | IEEE 754 single/double |
+//! | `i128` | `Decimal128(38, 0)` | Override with `#[parquet(decimal(p, s))]` |
+//! | `String`, `&str` | `Utf8` | Reads `Utf8`, `LargeUtf8`, `Utf8View`, `Dict` |
+//! | `Vec<u8>`, `&[u8]`, `bytes::Bytes` | `Binary` | Raw bytes, not `List(UInt8)` |
+//! | `[u8; N]` | `FixedSizeBinary(N)` | `[u8; 16]` + `#[parquet(uuid)]` maps to `Uuid` |
+//! | `Option<T>` | Nullable `T` | Sets `NULLABLE = true` |
+//! | `Vec<T>`, `&[T]` (`T: ParquetListElement`) | `List(T)` | Read lists into `Vec<T>`. Borrowed slices support writing only. |
+//! | `BTreeMap<K, V>` | `Map(K, V)` (`keys_sorted = true`) | `K` must be non-nullable (checked at compile time) |
+//! | `HashMap<K, V, S>` | `Map(K, V)` (`keys_sorted = false`) | `K` must be non-nullable (checked at compile time) |
+//! | `uuid::Uuid` (`uuid` feature) | `Uuid` | Strict `IrType::Uuid` check on read |
+//! | `jiff::civil::Date`, `chrono::NaiveDate` | `Date32` | Requires `jiff` or `chrono` feature |
+//! | `jiff::civil::Time`, `chrono::NaiveTime` | `Time64(Nanosecond)` | Override with `time_ms`/`time_us`/`time_ns` |
+//! | `jiff::civil::DateTime`, `chrono::NaiveDateTime` | `Timestamp(Microsecond, None)` | Timezone-naive; override unit with `timestamp_*` |
+//! | `jiff::Timestamp`, `chrono::DateTime<chrono::Utc>` | `Timestamp(Microsecond, Some("UTC"))` | UTC-adjusted; override with `timestamp_*`, `tz` |
+//! | Derived named struct | `Struct(...)` | Top-level record or nested field |
+//! | Derived `#[parquet(transparent)]` tuple struct | Inner type's `IrType` | Field value type reusing inner column layout |
+//! | Derived unit enum | `Utf8` | Variant names serialized as strings |
 //!
 //! # Batch execution
-//!
-//! Conversion happens a batch at a time rather than row by row.
 //!
 //! When writing, a [`RowBatchBuilder`] accumulates rows into one
 //! [`ColumnBuilder`] per field and resets after emitting each batch. Writing a
@@ -48,13 +94,36 @@
 //! types are checked at compile time.
 //!
 //! The predicate types live in `par1_ir::pred` and are re-exported from both
-//! [`pred`] and `par1-reader`. Derived structs expose `T::cols()`, returning a
+//! [`pred`] and `par1_reader`. Derived structs expose `T::cols()`, returning a
 //! typed [`Col`] handle for each scalar field and an [`OpaqueCol`] for
 //! repeated columns where single-leaf filters do not apply.
 //!
 //! Built-in field builders and readers live in [`mod@column`]. Enable the
 //! `derive` feature to generate implementations automatically; when depending
 //! on `par1-row` directly without `par1`, add `#[parquet(crate = "par1_row")]`.
+//!
+//! # Feature flags
+//!
+//! No features are enabled by default (`default = []`):
+//!
+//! - `reader`: enables the `reader` module (`RowReader`, `AsyncRowReader`,
+//!   `read_file`, `read_from_bytes`, `for_each_row`, `open_batches`,
+//!   `open_batches_async`, `resolve_projection`).
+//! - `writer`: enables the `writer` module (`RowWriter`, `AsyncRowWriter`,
+//!   `write_file`, `write_to_vec`, `write_to_bytes`, `write_options`).
+//! - `derive` re-exports the `ParquetRow`, `ParquetRead`, `ParquetWrite`,
+//!   and `ParquetSchema` derive macros from `par1-derive`. Choose one per type.
+//! - `uuid`: enables `uuid::Uuid` mapping (`IrType::Uuid`), codecs, and typed
+//!   predicates.
+//! - `jiff`: enables `jiff` date, time, civil datetime, and UTC timestamp
+//!   mapping and predicates.
+//! - `chrono`: enables `chrono` naive date/time/datetime and `DateTime<Utc>`
+//!   mapping and predicates.
+//!
+//! Standalone `par1-row` does not expose compression codec features directly.
+//! To read or write compressed Parquet files, enable codec features on
+//! `par1-reader` and `par1-writer`, or depend on the `par1` facade (for
+//! example with `features = ["full"]`).
 
 #![forbid(unsafe_code)]
 
@@ -354,10 +423,22 @@ pub mod __rt {
     }
 }
 
-/// Default rows accumulated per internal [`IrBatch`] by typed row writers.
+/// Default number of rows staged per flush before shredding columns into
+/// Parquet leaf buffers in typed row writers (`RowWriter` and
+/// `AsyncRowWriter`).
 pub const DEFAULT_ROW_BATCH_SIZE: usize = 8192;
 
 /// Static Parquet field metadata for a Rust column value type.
+///
+/// Implemented for built-in primitives, strings, byte slices, fixed-width byte
+/// arrays, `Option<T>`, lists, maps, optional `uuid`/`jiff`/`chrono` types,
+/// and derived structs, transparent newtypes, and unit enums.
+///
+/// `Option<T>` sets [`Self::NULLABLE`] to `true` and forwards
+/// [`Self::data_type`], [`Self::collect_field_specs`], and
+/// [`Self::collect_column_settings`] to `T`. Derived named structs override
+/// the collection hooks so nested partial structs project only their declared
+/// sub-fields and nested storage attributes keep their full column paths.
 pub trait ParquetType {
     /// Whether this Rust type permits NULL values (`true` for `Option<T>`).
     const NULLABLE: bool = false;
@@ -401,11 +482,13 @@ pub trait ParquetType {
 /// Marker trait distinguishing `Vec<T>` (`LIST<T>`) from `Vec<u8>` (`BINARY`).
 ///
 /// Implemented for every built-in Parquet value type except `u8`, and
-/// automatically derived for structs and unit enums. As a result:
-/// - `Vec<u8>` and `&[u8]` map to `IrType::Binary`.
-/// - `Vec<Vec<u8>>` maps to `IrType::List(Binary)`.
+/// automatically derived for named structs, `#[parquet(transparent)]`
+/// newtypes, and unit enums. As a result:
+/// - `Vec<u8>`, `&[u8]`, and `bytes::Bytes` map to `IrType::Binary`.
+/// - `Vec<Vec<u8>>` and `Vec<bytes::Bytes>` map to `IrType::List(Binary)`.
 /// - `Vec<Option<u8>>` maps to `IrType::List(Option<UInt8>)`.
-/// - `Vec<i32>`, `Vec<String>`, `Vec<MyStruct>`, etc. map to `IrType::List`.
+/// - `Vec<i32>`, `Vec<String>`, `Vec<MyStruct>`, and `Vec<MyNewtype>` map to
+///   `IrType::List`.
 pub trait ParquetListElement: ParquetType {}
 
 /// One field or subtree requested when resolving a struct's read projection.
@@ -468,8 +551,13 @@ pub struct SortSpec {
     pub nulls_first: bool,
 }
 
-/// Static schema, projection, and writer configuration metadata for a row
-/// struct.
+/// Static schema, projection, and writer configuration metadata for a
+/// top-level row struct.
+///
+/// Typically derived via `#[derive(ParquetSchema)]` (or `ParquetRow`,
+/// `ParquetRead`, `ParquetWrite`) on a named struct. Drives schema creation
+/// when writing, automatic projection when reading (`resolve_projection`), and
+/// default [`ColumnSetting`] / [`SortSpec`] population in `write_options`.
 pub trait ParquetSchema {
     /// Logical IR schema containing every non-skipped field in declaration
     /// order.
@@ -491,6 +579,14 @@ pub trait ParquetSchema {
 }
 
 /// Columnar write accumulator for values of type `T`.
+///
+/// Accumulates values into column buffers for a single field. Outer
+/// [`column::OptionBuilder`] calls [`Self::push_null_slot`] for `None` entries
+/// to keep child buffers aligned with the validity bitmap, and
+/// [`Self::finish`] returns the built [`IrColumn`] while resetting the builder
+/// for reuse. Variable-width, list, and map builders return
+/// [`ParquetError::invalid_input`] if accumulated byte or element offsets
+/// exceed `i32::MAX`.
 pub trait ColumnBuilder<T: ?Sized> {
     /// Reserves capacity for `additional` entries.
     fn reserve(&mut self, additional: usize);
@@ -528,6 +624,12 @@ pub trait ParquetValueWrite: ParquetType {
 }
 
 /// Reusable columnar batch accumulator for a row struct `T`.
+///
+/// Buffers rows into one [`ColumnBuilder`] per non-skipped field. Calling
+/// [`Self::finish`] emits a self-contained [`IrBatch`] and resets internal
+/// buffers; typed row writers call [`Self::finish_columns`] to shred column
+/// buffers directly into Parquet leaf payloads without constructing an
+/// intermediate [`IrBatch`].
 pub trait RowBatchBuilder<T: ?Sized>: Send {
     /// Appends one row.
     fn push(&mut self, row: &T) -> Result<()>;
@@ -564,7 +666,13 @@ pub trait RowBatchBuilder<T: ?Sized>: Send {
     }
 }
 
-/// Encodes row structs into columnar [`IrBatch`]es.
+/// Encodes row structs into columnar [`IrBatch`]es or typed Parquet writers.
+///
+/// Pairs a [`ParquetSchema`](trait@ParquetSchema) record type with a reusable
+/// [`RowBatchBuilder`] (`Self::BatchBuilder`). Use [`Self::to_batch`] for
+/// one-shot conversion to an [`IrBatch`], or pass `T` to `write_file`,
+/// `write_to_bytes`, `RowWriter`, or `AsyncRowWriter` (with the `writer`
+/// feature).
 pub trait ParquetWrite: ParquetSchema {
     /// Reusable per-column accumulator for batches of `Self`.
     type BatchBuilder: RowBatchBuilder<Self>;
@@ -585,8 +693,9 @@ pub trait ParquetWrite: ParquetSchema {
 
 /// Per-batch bound column reader yielding values of type `T`.
 ///
-/// Created once per decoded [`IrBatch`] so physical representation dispatch and
-/// window slicing happen outside the per-row loop.
+/// Created once per decoded [`IrBatch`] via [`ParquetValueRead::bind`] so type
+/// checks, physical layout dispatch, dictionary unwrapping, and window slicing
+/// happen outside the per-row loop.
 pub trait ColumnReader<'a, T> {
     /// Number of logical rows in the bound column.
     fn len(&self) -> usize;
@@ -599,8 +708,12 @@ pub trait ColumnReader<'a, T> {
     /// Whether row `index` is NULL.
     fn is_null(&self, index: usize) -> bool;
 
-    /// Reads row `index`, failing on out-of-bounds, invalid UTF-8, or an
-    /// unexpected NULL for a non-optional `T`.
+    /// Reads row `index`.
+    ///
+    /// Fails with [`ParquetError::invalid_input`] on out-of-bounds `index`, an
+    /// unexpected NULL for a non-optional `T`, narrowing decimal overflow, a
+    /// temporal value outside `T`'s representable range, or an unknown unit
+    /// enum variant.
     fn read(&self, index: usize) -> Result<T>;
 }
 
@@ -618,6 +731,10 @@ pub trait ParquetValueRead<'a>: Sized {
 }
 
 /// Per-batch bound row reader yielding values of type `T`.
+///
+/// Produced by [`ParquetRead::bind_batch`]. Holds bound [`ColumnReader`]s for
+/// every active field so [`Self::read_row`] checks batch bounds and assembles
+/// one `T` per row without repeating schema lookup.
 pub trait RowBatchReader<'a, T> {
     /// Number of rows in the bound batch.
     fn len(&self) -> usize;
@@ -632,6 +749,11 @@ pub trait RowBatchReader<'a, T> {
 }
 
 /// Decodes row structs from an [`IrBatch`] with per-batch column binding.
+///
+/// Owned row structs implement `for<'a> ParquetRead<'a>` and work with
+/// `read_file`, `read_from_bytes`, `RowReader`, and `AsyncRowReader`.
+/// Zero-copy borrowed views (`struct Row<'a> { s: &'a str }`) bind `'a` to the
+/// borrowed [`IrBatch`] and are read through [`iter_batch`] or `for_each_row`.
 pub trait ParquetRead<'a>: ParquetSchema + Sized {
     /// Per-batch bound reader.
     type BatchReader: RowBatchReader<'a, Self>;
@@ -682,8 +804,15 @@ impl<'a, T: ParquetRead<'a>> Iterator for BatchRows<'a, T> {
 impl<'a, T: ParquetRead<'a>> ExactSizeIterator for BatchRows<'a, T> {}
 
 /// Associates a derived or hand-implemented row type (owned or borrowing a
-/// single lifetime) with its [`ParquetRead`] instantiation over any batch
-/// lifetime `'a`.
+/// single lifetime) with its [`ParquetRead`](trait@ParquetRead) instantiation
+/// over any batch lifetime `'a`.
+///
+/// Enables higher-ranked streaming helpers such as `for_each_row` to resolve a
+/// projection from `Self` once and then borrow each decoded batch as
+/// `Self::View<'a>` while recycling batch buffers between iterations.
+/// Automatically derived on named structs with `#[derive(ParquetRow)]` or
+/// `#[derive(ParquetRead)]` (unless a `where` clause references the struct's
+/// lifetime parameter directly).
 pub trait ParquetRowView: ParquetSchema {
     /// Row representation borrowing directly from a batch with lifetime `'a`.
     type View<'a>: ParquetRead<'a>;
@@ -712,13 +841,19 @@ pub fn field_with_id(mut field: IrField, field_id: i32) -> IrField {
     field
 }
 
-/// Compile-time check for `#[parquet(date)]` (`i32`, enabled date types, or
-/// their `Option` wrappers).
+/// Compile-time check for `#[parquet(date)]` (`IrType::Date32`).
+///
+/// Implemented for `i32`, `jiff::civil::Date` (`jiff` feature),
+/// `chrono::NaiveDate` (`chrono` feature), and their `Option` wrappers.
 pub trait DateTarget: ParquetType {}
 impl DateTarget for i32 {}
 impl<T: DateTarget> DateTarget for Option<T> {}
 
-/// Compile-time check and writer builder selector for `#[parquet(time_ms)]`.
+/// Compile-time check and writer builder selector for `#[parquet(time_ms)]`
+/// (`IrType::Time32(Millisecond)`).
+///
+/// Implemented for `i32`, `jiff::civil::Time` (`jiff` feature),
+/// `chrono::NaiveTime` (`chrono` feature), and their `Option` wrappers.
 pub trait Time32Target: ParquetType {
     /// Column builder writing values as `Time32(Millisecond)`.
     type MillisBuilder: ColumnBuilder<Self> + Default;
@@ -732,8 +867,11 @@ impl<T: Time32Target> Time32Target for Option<T> {
     type MillisBuilder = column::OptionBuilder<T::MillisBuilder>;
 }
 
-/// Compile-time check and writer builder selector for `#[parquet(time_us)]` and
-/// `#[parquet(time_ns)]`.
+/// Compile-time check and writer builder selector for `#[parquet(time_us)]`
+/// and `#[parquet(time_ns)]` (`IrType::Time64`).
+///
+/// Implemented for `i64`, `jiff::civil::Time` (`jiff` feature),
+/// `chrono::NaiveTime` (`chrono` feature), and their `Option` wrappers.
 pub trait Time64Target: ParquetType {
     /// Column builder writing values as `Time64(Microsecond)`.
     type MicrosBuilder: ColumnBuilder<Self> + Default;
@@ -753,7 +891,14 @@ impl<T: Time64Target> Time64Target for Option<T> {
 }
 
 /// Compile-time check and writer builder selector for
-/// `#[parquet(timestamp_ms / us / ns)]`.
+/// `#[parquet(timestamp_ms)]`, `#[parquet(timestamp_us)]`, and
+/// `#[parquet(timestamp_ns)]` (`IrType::Timestamp`).
+///
+/// Implemented for `i64`, `jiff::civil::DateTime` and `jiff::Timestamp`
+/// (`jiff` feature), `chrono::NaiveDateTime` and
+/// `chrono::DateTime<chrono::Utc>` (`chrono` feature), and their `Option`
+/// wrappers. Supplies [`Self::DEFAULT_TZ`] (`Some("UTC")` for UTC instant
+/// types, `None` for `i64` and civil/naive types) when `tz` is omitted.
 pub trait TimestampTarget: ParquetType {
     /// Default timezone metadata applied when `tz = "..."` is omitted.
     const DEFAULT_TZ: Option<&'static str> = None;
@@ -781,22 +926,31 @@ impl<T: TimestampTarget> TimestampTarget for Option<T> {
     type NanosBuilder = column::OptionBuilder<T::NanosBuilder>;
 }
 
-/// Compile-time gate allowing `tz = "..."` on `#[parquet(timestamp_ms / us / ns)]`.
+/// Compile-time gate allowing `tz = "..."` on
+/// `#[parquet(timestamp_ms / us / ns)]`.
 ///
-/// Implemented for `i64` and UTC instant types, and intentionally omitted for
-/// civil (timezone-naive) datetime types.
+/// Implemented for `i64`, `jiff::Timestamp` (`jiff` feature),
+/// `chrono::DateTime<chrono::Utc>` (`chrono` feature), and their `Option`
+/// wrappers. Omitted for civil and naive datetime types so timezone metadata
+/// cannot be attached to timezone-naive Rust values.
 pub trait ZonedTimestampTarget: TimestampTarget {}
 impl ZonedTimestampTarget for i64 {}
 impl<T: ZonedTimestampTarget> ZonedTimestampTarget for Option<T> {}
 
-/// Compile-time check for `#[parquet(uuid)]` (`[u8; 16]`, `uuid::Uuid` with the
-/// `uuid` feature, or their `Option` wrappers).
+/// Compile-time check for `#[parquet(uuid)]` (`IrType::Uuid`).
+///
+/// Implemented for `[u8; 16]`, `uuid::Uuid` (`uuid` feature), and their
+/// `Option` wrappers.
 pub trait UuidTarget: ParquetType {}
 impl UuidTarget for [u8; 16] {}
 impl<T: UuidTarget> UuidTarget for Option<T> {}
 
 /// Per-batch strict `IrType::Uuid` reader binder used for fields annotated
 /// with `#[parquet(uuid)]`.
+///
+/// Implemented for `[u8; 16]`, `uuid::Uuid` (`uuid` feature), and their
+/// `Option` wrappers. Unlike plain `[u8; 16]` (`ParquetValueRead`), this trait
+/// requires `IrType::Uuid` and rejects unannotated `FixedSizeBinary(16)`.
 pub trait UuidRead<'a>: UuidTarget + Sized {
     /// Bound column reader decoding `IrType::Uuid` into `Self`.
     type UuidReader: ColumnReader<'a, Self>;
@@ -822,14 +976,22 @@ impl<'a, T: UuidRead<'a>> UuidRead<'a> for Option<T> {
     }
 }
 
-/// Compile-time check for `#[parquet(float16)]` (`u16` or `Option<u16>`).
+/// Compile-time check for `#[parquet(float16)]` (`IrType::Float16`, stored as
+/// raw IEEE 754 binary16 bit patterns).
+///
+/// Implemented for `u16` and `Option<u16>`.
 pub trait Float16Target: ParquetType {}
 impl Float16Target for u16 {}
 impl Float16Target for Option<u16> {}
 
 /// Compile-time check and [`IrType`] constructor for
-/// `#[parquet(decimal(precision, scale))]` (`i32`, `i64`, `i128`, or their
-/// `Option` wrappers).
+/// `#[parquet(decimal(precision, scale))]`.
+///
+/// Implemented for `i32` (`MAX_PRECISION = 9`, `Decimal32`), `i64`
+/// (`MAX_PRECISION = 18`, `Decimal64`), `i128` (`MAX_PRECISION = 38`,
+/// `Decimal128`), and their `Option` wrappers. Enforces
+/// `1 <= precision <= MAX_PRECISION` and `0 <= scale <= precision` at compile
+/// time.
 pub trait DecimalTarget: ParquetType {
     /// Maximum supported decimal precision for this integer width.
     const MAX_PRECISION: u8;

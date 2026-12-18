@@ -446,8 +446,8 @@ fn gather_dict_bytes_into_portable<D: Offset + Scalar, O: Offset>(
 }
 
 /// Appends the values of `dict` selected by the next `n` indices of `indices`
-/// directly into a sealed [`OffsetSink`], stopping cleanly at `max_bytes` or
-/// `O::MAX_OFFSET` and leaving unused indices in `indices`.
+/// directly into an [`OffsetSink`], stopping at `max_bytes` or `O::MAX_OFFSET`
+/// and leaving unused indices in `indices`.
 pub fn decode_dict_bytes_into<D: Offset + Scalar, O: Offset>(
     indices: &mut BoundHybrid<'_>,
     dict: &OffsetDictionary<D>,

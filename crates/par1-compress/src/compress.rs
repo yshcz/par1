@@ -26,6 +26,16 @@ use crate::{MAX_PAGE_LEN, SegmentBuf};
 /// A compressor for one Parquet codec, created once per column encoder and
 /// reused for every page.
 ///
+/// Construct with [`Self::try_new`], which returns `Ok(None)` for
+/// [`Compression::UNCOMPRESSED`]. Append compressed bytes to a `Vec<u8>` via
+/// [`Self::compress`] (or [`Self::compress_within`] to refuse reallocation),
+/// or into a reusable [`SegmentBuf`] via [`Self::compress_buf`] and
+/// [`Self::compress_within_buf`] to skip zero-filling bytes below the
+/// segment's initialized high-water mark. Query [`Self::max_compressed_len`]
+/// to pre-size an output buffer up front.
+///
+/// # Per-codec buffer and allocation behavior
+///
 /// Per codec, [`Compressor::compress`]:
 ///
 /// | codec     | writes into the spare capacity of `out`        | allocates per call            |
@@ -37,10 +47,10 @@ use crate::{MAX_PAGE_LEN, SegmentBuf};
 /// | `GZIP`    | after zero-filling each window of at most 32 KiB, about the output size | nothing |
 /// | `BROTLI`  | after zero-filling the bound                   | a new encoder [^brotli]       |
 ///
-/// The zero-fills are unavoidable in safe code: `snap`, `lz4_flex` and
-/// `brotli` only write into `&mut [u8]`, and `flate2` writes into spare
-/// capacity only through `compress_vec`, which cannot limit the output space
-/// of a call as `GZIP` must.
+/// `snap`, `lz4_flex`, and `brotli` accept `&mut [u8]` output slices, so bytes
+/// past a buffer's initialized high-water mark are zero-filled before calling
+/// them. `flate2` writes into spare capacity only through `compress_vec`,
+/// which cannot cap the output space of a call as `GZIP` requires.
 ///
 /// [^zstd]: The context's workspace grows when a page needs larger tables
 /// than any before it, and zstd shrinks it again after 128 consecutive pages

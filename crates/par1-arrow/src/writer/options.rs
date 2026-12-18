@@ -1,5 +1,8 @@
-//! Declarative Arrow writer configuration mirroring [`par1_writer::options`],
-//! adding [`WriteOptions::with_embed_arrow_schema`].
+//! Configure Arrow schema embedding, file layout, and column encoding.
+//!
+//! Use [`WriteOptions::validate`] to check option values before opening a
+//! writer. The writer also checks encoding compatibility with each column
+//! and whether the requested codecs are enabled.
 
 use arrow_schema::Schema;
 
@@ -23,13 +26,48 @@ use par1_writer::{
     ColumnPath, Compression, Encoding, KeyValue, Result, SchemaDescriptor, SortingColumn,
 };
 
-/// Declarative configuration for Arrow [`ParquetWriter`](super::ParquetWriter),
+/// Options for [`ParquetWriter`](super::ParquetWriter),
 /// [`AsyncParquetWriter`](super::AsyncParquetWriter), and
 /// [`ColumnEncoder`](super::ColumnEncoder).
 ///
-/// Mirrors [`par1_writer::WriteOptions`] 1:1 and adds
-/// [`Self::with_embed_arrow_schema`] (enabled by default, symmetric with
-/// `SchemaOptions::with_use_embedded_arrow_schema` on the reader).
+/// [`Self::with_column`] replaces the overrides for one leaf path.
+/// Unset fields in [`ColumnOptions`] inherit file-wide defaults.
+/// Repeated scalar settings keep the last value. [`Self::with_metadata`]
+/// and [`Self::with_key_value_metadata`] append entries.
+///
+/// With the `ipc` feature, writers embed the Arrow schema by default under
+/// `ARROW:schema`. Use [`Self::with_embed_arrow_schema`] to disable embedding.
+///
+/// # Example
+///
+/// ```
+/// use par1_arrow::writer::{
+///     BloomFilterOptions, ColumnOptions, DataPageVersion, Encoding, WriteOptions,
+/// };
+///
+/// # fn main() -> par1_arrow::writer::Result<()> {
+/// let options = WriteOptions::new()
+///     .with_data_page_version(DataPageVersion::V2)
+///     .with_max_row_group_rows(Some(256 * 1024))
+///     .with_column(
+///         "user_id",
+///         ColumnOptions::new()
+///             .with_dictionary(false)
+///             .with_encoding(Encoding::DELTA_BINARY_PACKED)
+///             .with_bloom_filter(Some(BloomFilterOptions::new().with_fpp(0.01))),
+///     );
+/// options.validate()?;
+///
+/// assert!(options.embed_arrow_schema());
+/// assert_eq!(
+///     options.column_encoding(&"user_id".into()),
+///     Some(Encoding::DELTA_BINARY_PACKED)
+/// );
+/// assert!(!options.column_dictionary(&"user_id".into()));
+/// assert!(options.column_bloom_filter(&"user_id".into()).is_some());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct WriteOptions {
     pub(super) native: par1_writer::WriteOptions,
@@ -78,32 +116,52 @@ impl WriteOptions {
         self.embed_arrow_schema
     }
 
-    /// Sets the default data page wire format version.
+    /// Sets the default data page wire format version (defaults to
+    /// [`DEFAULT_DATA_PAGE_VERSION`]).
+    ///
+    /// Controls only data page layout (`DATA_PAGE` vs `DATA_PAGE_V2`);
+    /// `FileMetaData.version` is always written as `1` per the Parquet
+    /// specification.
     pub fn with_data_page_version(mut self, version: DataPageVersion) -> Self {
         self.native = self.native.with_data_page_version(version);
         self
     }
 
-    /// Sets the maximum rows per row group, or `None` for unlimited.
+    /// Sets the maximum rows per row group, or `None` for unlimited (defaults
+    /// to `Some(DEFAULT_MAX_ROW_GROUP_ROWS)`).
+    ///
+    /// When [`Self::with_max_row_group_bytes`] is also set, sequential writers
+    /// close a row group at whichever limit is reached first. Must be at least
+    /// `1` when `Some`.
     pub fn with_max_row_group_rows(mut self, rows: Option<usize>) -> Self {
         self.native = self.native.with_max_row_group_rows(rows);
         self
     }
 
     /// Sets the maximum estimated encoded bytes per row group, or `None` for
-    /// unlimited.
+    /// unlimited (the default).
+    ///
+    /// When [`Self::with_max_row_group_rows`] is also set, sequential writers
+    /// close a row group at whichever limit is reached first. Must be at least
+    /// `1` when `Some`.
     pub fn with_max_row_group_bytes(mut self, bytes: Option<usize>) -> Self {
         self.native = self.native.with_max_row_group_bytes(bytes);
         self
     }
 
-    /// Sets whether per-page CRC-32 checksums are written.
+    /// Sets whether per-page CRC-32 checksums are written (defaults to
+    /// [`DEFAULT_PAGE_CHECKSUMS`]).
     pub fn with_page_checksums(mut self, enabled: bool) -> Self {
         self.native = self.native.with_page_checksums(enabled);
         self
     }
 
-    /// Sets whether Offset Indexes are written.
+    /// Sets whether Offset Indexes are written (defaults to
+    /// [`DEFAULT_OFFSET_INDEX`]).
+    ///
+    /// Even when set to `false`, Offset Indexes remain enabled automatically
+    /// whenever [`StatisticsLevel::Page`] is explicitly configured file-wide
+    /// or on any column, keeping Column Indexes paired with page locations.
     pub fn with_offset_index(mut self, enabled: bool) -> Self {
         self.native = self.native.with_offset_index(enabled);
         self
@@ -194,49 +252,60 @@ impl WriteOptions {
         self
     }
 
-    /// Sets per-column overrides for `path`.
+    /// Replaces the overrides for `path`. Unset fields inherit file-wide defaults.
     pub fn with_column(mut self, path: impl Into<ColumnPath>, options: ColumnOptions) -> Self {
         self.native = self.native.with_column(path, options);
         self
     }
 
-    /// Sets the default page compression codec for all columns.
+    /// Sets the default page compression codec for all columns (defaults to
+    /// [`DEFAULT_COMPRESSION`]).
     pub fn with_compression(mut self, compression: Compression) -> Self {
         self.native = self.native.with_compression(compression);
         self
     }
 
-    /// Sets the default fallback encoding for all columns.
+    /// Sets the default fallback encoding used when dictionary encoding is
+    /// disabled or abandoned (defaults to `PLAIN`).
+    ///
+    /// Dictionary encodings (`PLAIN_DICTIONARY` and `RLE_DICTIONARY`) are
+    /// rejected by [`Self::validate`]; control dictionary encoding with
+    /// [`Self::with_dictionary`] instead.
     pub fn with_encoding(mut self, encoding: Encoding) -> Self {
         self.native = self.native.with_encoding(encoding);
         self
     }
 
-    /// Sets whether dictionary encoding is enabled by default for all columns.
+    /// Sets whether dictionary encoding is attempted by default for all
+    /// columns (defaults to [`DEFAULT_DICTIONARY_ENABLED`]).
     pub fn with_dictionary(mut self, enabled: bool) -> Self {
         self.native = self.native.with_dictionary(enabled);
         self
     }
 
-    /// Sets the default dictionary page byte limit for all columns.
+    /// Sets the default dictionary page byte limit before falling back to
+    /// [`Self::with_encoding`] (defaults to [`DEFAULT_DICTIONARY_PAGE_BYTES`]).
     pub fn with_dictionary_page_bytes(mut self, limit: usize) -> Self {
         self.native = self.native.with_dictionary_page_bytes(limit);
         self
     }
 
-    /// Sets the default uncompressed data page byte target for all columns.
+    /// Sets the default uncompressed data page byte target for all columns
+    /// (defaults to [`DEFAULT_PAGE_BYTES`]).
     pub fn with_data_page_bytes(mut self, limit: usize) -> Self {
         self.native = self.native.with_data_page_bytes(limit);
         self
     }
 
-    /// Sets the default maximum rows per data page for all columns.
+    /// Sets the default maximum rows per data page for all columns (defaults
+    /// to [`DEFAULT_DATA_PAGE_ROWS`]; must be at least `1`).
     pub fn with_data_page_rows(mut self, limit: usize) -> Self {
         self.native = self.native.with_data_page_rows(limit);
         self
     }
 
-    /// Sets the default statistics level for all columns.
+    /// Sets the default statistics level for all columns (defaults to
+    /// [`DEFAULT_STATISTICS_LEVEL`]).
     pub fn with_statistics(mut self, level: StatisticsLevel) -> Self {
         self.native = self.native.with_statistics(level);
         self

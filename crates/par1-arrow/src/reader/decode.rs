@@ -59,7 +59,77 @@ impl<R: AsyncReadAt> AsyncReadAt for HintedSource<R> {
     }
 }
 
-/// A caller-driven decoder yielding Arrow batches or independent row groups.
+/// Pull-driven Arrow Parquet decoder that performs no I/O directly.
+///
+/// Construct a decoder from [`PreparedMetadata`] and [`ReadOptions`] with
+/// [`Self::try_new`], then drive it in one of two ways:
+///
+/// - In-place decoding: call [`Self::poll_batch`] to receive Arrow
+///   [`RecordBatch`]es directly, including late-materialization fetch policies.
+/// - Parallel row-group handoff: call [`Self::poll_row_group`] to take each
+///   ready, `Send + 'static` [`RowGroupDecoder`] and run it on a worker
+///   thread, optionally feeding its [`RowGroupReport`] back via
+///   [`Self::report_row_group`].
+///
+/// Whenever polling returns [`PollDecode::NeedIo`], call
+/// [`Self::drain_requests`] to fetch pending [`IoRequest`] byte ranges
+/// (typically scheduled via [`IoScheduler`](super::IoScheduler)) and reply by
+/// [`RequestId`] with [`Self::complete`], [`Self::decline`], or
+/// [`Self::fail`]. The read plan can be adjusted mid-stream with
+/// [`Self::skip_row_group`], [`Self::set_row_group_filter_enabled`], and
+/// [`Self::tighten_limit`].
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(all(feature = "reader", feature = "writer"))]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::sync::Arc;
+///
+/// use arrow_array::{Int64Array, RecordBatch};
+/// use arrow_schema::{DataType, Field, Schema};
+/// use bytes::Bytes;
+/// use par1_arrow::reader::{
+///     FileDecoder, OpenOptions, ParquetReader, PollDecode, ReadOptions,
+/// };
+/// use par1_arrow::writer::ParquetWriter;
+///
+/// let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+/// let batch = RecordBatch::try_new(
+///     Arc::clone(&schema),
+///     vec![Arc::new(Int64Array::from(vec![10, 20, 30]))],
+/// )?;
+/// let mut buf = Vec::new();
+/// let mut writer = ParquetWriter::try_new(&mut buf, schema)?;
+/// writer.write(&batch)?;
+/// writer.finish()?;
+/// let bytes = Bytes::from(buf);
+///
+/// let metadata = ParquetReader::open_metadata(&bytes, OpenOptions::default())?;
+/// let mut decoder = FileDecoder::try_new(metadata, ReadOptions::default())?;
+/// let mut requests = Vec::new();
+/// let mut rows = 0;
+/// loop {
+///     match decoder.poll_batch()? {
+///         PollDecode::Ready(batch) => rows += batch.num_rows(),
+///         PollDecode::NeedIo => {
+///             decoder.drain_requests(&mut requests);
+///             for req in requests.drain(..) {
+///                 let start = usize::try_from(req.range.start)?;
+///                 let end = usize::try_from(req.range.end)?;
+///                 decoder.complete(req.id, bytes.slice(start..end))?;
+///             }
+///         }
+///         PollDecode::RowGroupSkipped { .. } => {}
+///         PollDecode::Finished => break,
+///     }
+/// }
+/// assert_eq!(rows, 3);
+/// # Ok(())
+/// # }
+/// # #[cfg(not(all(feature = "reader", feature = "writer")))]
+/// # fn main() {}
+/// ```
 #[derive(Debug)]
 pub struct FileDecoder {
     native: par1_reader::FileDecoder,
@@ -170,36 +240,43 @@ impl FileDecoder {
         self.native.complete(id, data)
     }
 
-    /// Declines prefetch `id`; the decoder asks for its range again, as
-    /// required, if it comes to need it. Fails if `id` is required (which
-    /// also fails the read: the next poll returns the error) or not a
-    /// request awaiting an answer.
+    /// Declines an [`IoIntent::Prefetch`](super::IoIntent::Prefetch) request
+    /// `id`.
     ///
-    /// The decoder makes no prefetches yet: every request it makes is
-    /// required.
+    /// The decoder does not immediately re-issue `id` as a prefetch, and
+    /// instead asks for its range once as
+    /// [`IoIntent::Required`](super::IoIntent::Required) if execution comes to
+    /// need it. Fails if `id` is required (which also fails the read so the
+    /// next poll returns the error) or is not a request awaiting an answer.
     pub fn decline(&mut self, id: RequestId) -> Result<()> {
         self.native.decline(id)
     }
 
-    /// Reports that request `id` failed. A failed prefetch counts as
-    /// declined; a failed required request fails the read, and the next poll
-    /// returns the error as [`ParquetErrorKind::Io`](par1_format::errors::ParquetErrorKind::Io).
+    /// Reports that request `id` failed with `error`.
+    ///
+    /// A failed prefetch counts as declined; a failed optional pruning request
+    /// (Bloom filter or page index) is omitted leniently so the read proceeds
+    /// without that pruning aid; a failed required data request fails the read,
+    /// and the next poll returns the error as
+    /// [`ParquetErrorKind::Io`](par1_format::errors::ParquetErrorKind::Io).
     ///
     /// Unlike [`Self::complete`] and [`Self::decline`], an `id` not awaiting
-    /// an answer is ignored, not an error: a failure carries no bytes that
-    /// could go to the wrong request, and a driver whose physical read
-    /// failed reports the failure to every request that read covered, some
-    /// of which this decoder may no longer know (abandoned ones, after the
-    /// read finished). Answering an unknown id with bytes, or declining
-    /// one, is a driver's bug, and is reported as one.
+    /// an answer is ignored rather than returning an error, because a single
+    /// failed physical read may cover requests that were already abandoned or
+    /// belonged to a finished read.
     pub fn fail(&mut self, id: RequestId, error: io::Error) {
         self.native.fail(id, error);
     }
 
-    /// Takes the report of a [`RowGroupDecoder`] from [`Self::poll_row_group`]:
-    /// its counters join the decoder's [`Self::metrics`]. The rows of a
-    /// [`RowGroupDecoder`] are fixed when it is handed out, so the report does
-    /// not change the plan.
+    /// Takes the [`RowGroupReport`] of a [`RowGroupDecoder`] produced by
+    /// [`Self::poll_row_group`].
+    ///
+    /// Merges the row group's counters into [`Self::metrics`] and feeds its
+    /// filter metrics and page survival ratio into adaptive filter ordering
+    /// ([`FilterOrder::Adaptive`]) and fetch scheduling
+    /// ([`FetchPolicy::Adaptive`]) for subsequent row groups. Reporting is
+    /// optional and strictly advisory; omitting, duplicating, or reordering
+    /// reports never affects global `offset` or `limit` accounting.
     pub fn report_row_group(&mut self, report: RowGroupReport) {
         self.native.report_row_group(report);
     }
@@ -231,9 +308,14 @@ impl FileDecoder {
         self.native.skip_row_group(row_group)
     }
 
-    /// Turns the row filters on or off for `row_group` if it is still to
-    /// come. Returns whether the change applies: never yet, as the reads
-    /// built so far have no filters.
+    /// Turns row filters on or off for upcoming, not-yet-handed-off
+    /// occurrences of `row_group` in the plan.
+    ///
+    /// Leaves any already handed-out [`RowGroupDecoder`] and any in-progress
+    /// row group being decoded by [`Self::poll_batch`] untouched. Returns
+    /// `true` if at least one upcoming occurrence changed, or `false` if no
+    /// filters are configured, `row_group` was skipped or already passed, or
+    /// its setting already matched `enabled`.
     pub fn set_row_group_filter_enabled(&mut self, row_group: usize, enabled: bool) -> bool {
         self.native.set_row_group_filter_enabled(row_group, enabled)
     }
@@ -256,15 +338,24 @@ impl FileDecoder {
         self.native.memory_usage()
     }
 
-    /// The counters of the read so far: those of the row groups decoded in
-    /// place and of the reported row group decoders, and the skips. Pages are
-    /// not counted yet.
+    /// Cumulative [`DecodeMetrics`] for the read so far, combining row groups
+    /// decoded in place, reported [`RowGroupDecoder`]s, and skipped row
+    /// groups, including page counters ([`DecodeMetrics::pages_decompressed`]
+    /// and [`DecodeMetrics::pages_skipped`]).
     pub fn metrics(&self) -> DecodeMetrics {
         self.native.metrics()
     }
 }
 
-/// A row group of owned Parquet column chunks, decoded to Arrow batches.
+/// Self-contained decoder for one Parquet row group, yielding Arrow
+/// [`RecordBatch`]es via [`Iterator`].
+///
+/// Returned by [`FileDecoder::poll_row_group`] once the row group's column
+/// bytes are resident. Because `RowGroupDecoder` owns its chunk buffers and is
+/// `Send + 'static`, a coordinator can hand each instance to a worker thread
+/// or task while continuing to fetch subsequent row groups. Iteration stops
+/// after the first error; call [`Self::into_report`] when finished to feed
+/// counters and adaptive statistics back to [`FileDecoder::report_row_group`].
 #[derive(Debug)]
 pub struct RowGroupDecoder {
     native: par1_reader::RowGroupDecoder,
@@ -348,6 +439,10 @@ impl ReadOptions {
     }
 
     /// Appends virtual `columns` after the file's columns.
+    ///
+    /// Not implemented yet: passing any virtual column causes decoder
+    /// construction to return
+    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
         self.native = self
             .native
@@ -414,14 +509,16 @@ impl ReadOptions {
         self
     }
 
-    /// A soft limit on the bytes of a batch: wide rows get fewer rows per
-    /// batch.
+    /// Soft limit on the decoded bytes of a batch (default: `16 MiB`): wide
+    /// rows and nested columns get fewer rows per batch while still allowing
+    /// at least one row. Must be at least `1`.
     pub fn with_batch_bytes(mut self, max_bytes: usize) -> Self {
         self.native = self.native.with_batch_bytes(max_bytes);
         self
     }
 
-    /// The bytes of the row windows the filters run on.
+    /// Target byte budget of each filter evaluation row window (default:
+    /// `16 MiB`). Must be at least `1`.
     pub fn with_window_bytes(mut self, max_bytes: usize) -> Self {
         self.native = self.native.with_window_bytes(max_bytes);
         self
@@ -433,8 +530,8 @@ impl ReadOptions {
         self
     }
 
-    /// The bytes the reader may hold ahead of the decoding, buffered or in
-    /// flight, before it declines prefetches.
+    /// Maximum bytes the reader may hold ahead of decoding, buffered or in
+    /// flight, before declining prefetches (default: `192 MiB`).
     pub fn with_prefetch_bytes(mut self, max_bytes: u64) -> Self {
         self.native = self.native.with_prefetch_bytes(max_bytes);
         self
@@ -464,7 +561,14 @@ impl ReadOptions {
     }
 }
 
-/// A synchronous Arrow reader over a [`ReadAt`] source.
+/// Synchronous Arrow Parquet reader over any [`ReadAt`] source (such as
+/// [`std::fs::File`] or [`Bytes`]).
+///
+/// Implements [`Iterator`]`<Item = Result<RecordBatch>>`, stopping after the
+/// first error. Use [`Self::open`] or [`Self::open_with`] for one-shot reads;
+/// use [`Self::open_metadata`] followed by [`Self::from_metadata`] to apply
+/// custom [`OpenOptions`] or reuse parsed [`PreparedMetadata`] across multiple
+/// reads without re-reading the footer.
 #[derive(Debug)]
 pub struct ParquetReader<R: ?Sized> {
     metadata: PreparedMetadata,
@@ -574,7 +678,14 @@ impl<R: ReadAt> Iterator for ParquetReader<R> {
     }
 }
 
-/// An asynchronous Arrow reader over an [`AsyncReadAt`] source.
+/// Asynchronous Arrow Parquet reader over any [`AsyncReadAt`] source.
+///
+/// Pipelines coalesced range reads and yields Arrow [`RecordBatch`]es via its
+/// cancellation-safe [`Self::next_batch`] method. Use [`Self::open`] or
+/// [`Self::open_with`] for one-shot reads; use [`Self::open_metadata`]
+/// followed by [`Self::from_metadata`] to apply custom [`OpenOptions`] or
+/// reuse parsed [`PreparedMetadata`] across multiple reads without re-reading
+/// the footer.
 #[derive(Debug)]
 pub struct AsyncParquetReader<R: ?Sized> {
     metadata: PreparedMetadata,

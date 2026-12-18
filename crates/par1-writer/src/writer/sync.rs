@@ -26,24 +26,22 @@ use super::{
 /// Supports both sequential [`IrBatch`] encoding and pre-encoded
 /// [`EncodedChunk`] assembly on the same type:
 ///
-/// - **Sequential:** call [`Self::write`] (or [`Self::write_leaves`]). Internal
-///   [`ColumnEncoder`]s are allocated lazily on the first call and split row
-///   groups according to [`WriteOptions::max_row_group_rows`] and
+/// - Sequential mode: call [`Self::write`] (or [`Self::write_leaves`]).
+///   Internal [`ColumnEncoder`]s are allocated lazily on the first call and
+///   split row groups according to [`WriteOptions::max_row_group_rows`] and
 ///   [`WriteOptions::max_row_group_bytes`]. Call [`Self::flush_row_group`] to
 ///   close the current row group early.
-/// - **Parallel / pre-encoded:** call [`Self::column_encoders`] to obtain
+/// - Parallel or pre-encoded mode: call [`Self::column_encoders`] to obtain
 ///   independent `Send` encoders, encode columns on worker threads, and append
 ///   the resulting [`EncodedChunk`]s with [`Self::write_row_group`] or the
 ///   scoped [`Self::begin_row_group`] handle. When only pre-encoded chunks are
 ///   written, no internal encoder buffers are allocated.
 ///
-/// Finalization consumes `self` via [`Self::finish`] or
-/// [`Self::finish_into_inner`], eliminating any post-finish state at compile
-/// time. Input validation errors (schema mismatch, row-count or leaf-count
-/// mismatch on [`Self::write_leaves`], attempting to append pre-encoded chunks while rows are buffered) leave the
-/// writer open and unchanged. Any sink or encoding error transitions the writer
-/// to *Failed*, after which every writing call returns an error without
-/// emitting further bytes.
+/// [`Self::finish`] and [`Self::finish_into_inner`] consume the writer.
+/// Schema mismatches, incorrect row or leaf counts in [`Self::write_leaves`],
+/// and attempts to append chunks while rows are buffered leave it open.
+/// After a sink or encoding failure, further writes return an error and
+/// emit no bytes.
 pub struct ParquetWriter<W> {
     framer: FileFramer<W>,
     enc: EncoderState,
@@ -92,9 +90,8 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// # Errors
     ///
-    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) for invalid `options`,
-    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for unsupported column types or options, or an
-    /// error if initializing the file fails.
+    /// Returns an error for invalid options, unsupported schemas or
+    /// encodings, a disabled codec, or failure to initialize the file.
     pub fn try_new_with(sink: W, schema: Arc<IrSchema>, options: WriteOptions) -> Result<Self> {
         let (parquet, framer_options) = resolve_file(&schema, &options)?;
         let framer = FileFramer::try_new(sink, parquet, framer_options)?;
@@ -215,9 +212,10 @@ impl<W: Write> ParquetWriter<W> {
     /// order.
     ///
     /// Afterwards, pass each chunk back to [`ColumnEncoder::recycle`] to reuse
-    /// its buffers. Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) (leaving the writer
-    /// open and unchanged) if sequential rows are still buffered — call
-    /// [`Self::flush_row_group`] first.
+    /// its buffers. Returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// (leaving the writer open and unchanged) if sequential rows are still
+    /// buffered; call [`Self::flush_row_group`] first.
     ///
     /// # Errors
     ///

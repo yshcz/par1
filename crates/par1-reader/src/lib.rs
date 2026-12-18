@@ -1,60 +1,51 @@
-//! A standalone [Apache Parquet] reader that decodes directly into
-//! [`par1_ir::IrBatch`] with no Arrow or async-runtime dependency.
+//! Read [Apache Parquet] files into native [`par1_ir::IrBatch`] values.
 //!
-//! # Should you use this crate?
+//! Use `par1-reader` directly to embed scans in a query engine or custom I/O
+//! loop. It has no dependency on Arrow or an async runtime. For typed Rust
+//! rows, use `par1` with the `reader` and `derive` features. For Arrow
+//! `RecordBatch` output, use `par1-arrow` with `reader`.
 //!
-//! Most callers should start with `par1` (adds writing and `#[derive]` row
-//! mapping behind feature flags) or `par1-arrow` (returns Arrow `RecordBatch`
-//! values by wrapping this reader's decoded buffers without copying). Depend on
-//! `par1-reader` directly when you want the read engine alone, such as
-//! embedding Parquet scans inside a query engine or custom I/O loop without
-//! coupling upgrades to Arrow or Tokio.
+//! The reader supports data pages v1 and v2, nested projection, dictionary
+//! and view output, optional page CRC-32 checks, and strict or lossy UTF-8
+//! handling ([`Utf8Mode`]). Supported encodings include `PLAIN`,
+//! `RLE_DICTIONARY`, `RLE`, `DELTA_*`, and `BYTE_STREAM_SPLIT`.
+//! Encryption, Variant, Geometry, Geography, `ALP`, and virtual columns are
+//! currently unsupported.
 //!
-//! It handles Data Page v1 and v2, flat and nested types (including nested
-//! sub-field projection and dictionary/view outputs), `PLAIN`,
-//! `RLE_DICTIONARY`, `RLE`, `DELTA_*`, and `BYTE_STREAM_SPLIT` encodings,
-//! optional page CRC-32 checks, and strict or lossy UTF-8 handling
-//! ([`Utf8Mode`]). **Not supported yet:** Parquet Modular Encryption,
-//! Variant/Geometry/Geography logical types, `ALP` decoding, and virtual
-//! columns (the latter two return [`ParquetErrorKind::NYI`]).
-//!
-//! No codecs are enabled by default; add `features = ["codecs"]` for `snap`,
-//! `zstd`, `lz4`, `brotli`, and `flate2-zlib-rs`, or pick individual flags
-//! (plus `flate2-rust_backend`) so you only compile the codecs your files use.
+//! The default build reads uncompressed pages. Enable `codecs` for `snap`,
+//! `zstd`, `lz4`, `brotli`, and `flate2-zlib-rs`, or select individual
+//! codecs. `flate2-rust_backend` is also available for GZIP.
 //!
 //! # How a read works
 //!
-//! - **Metadata outlives scans.** Opening a file parses its footer and resolves
-//!   the read schema into an immutable, `Clone + Send + Sync`
-//!   [`PreparedMetadata`] holding no file handle or decode buffers. Cache and
-//!   clone it across repeated or concurrent reads, varying projection, filters,
-//!   row-group selection, `offset`, `limit`, and batch size per scan through
-//!   [`ReadOptions`].
-//! - **I/O stays outside the decoder.** [`FileDecoder`] is a sans-I/O state
-//!   machine: polling it yields either the next [`par1_ir::IrBatch`] or logical
-//!   byte ranges ([`IoRequest`]) to fetch. [`ParquetReader`] and
-//!   [`AsyncParquetReader`] pair it with [`IoScheduler`] to coalesce and
-//!   pipeline positioned reads over [`ReadAt`] or [`AsyncReadAt`]. If you run
-//!   your own executor or thread pool, drive [`FileDecoder`] directly and move
-//!   each owned [`RowGroupDecoder`] (`Send + 'static`) onto any worker thread.
-//! - **Rows narrow before payload columns are read.** Row groups and pages are
-//!   eliminated first via statistics, bloom filters, and page indexes; under
-//!   the default [`StatisticsTrustPolicy`], legacy writer bounds with known
-//!   ordering or buffer-reuse bugs are distrusted rather than risking skipped
-//!   matches. In surviving row groups, predicate columns run ahead of projected
-//!   payload columns—matching straight against dictionary pages, definition
-//!   levels, or raw encoded buffers when possible—so excluded payload pages are
-//!   skipped instead of fetched and materialized.
-//! - **Batches are owned; buffer reuse is opt-in.** Iterating yields
-//!   self-contained batches you can hold for as long as needed. In a streaming
-//!   loop that processes one batch at a time, pass the previous `Option` back
-//!   into [`ParquetReader::next_batch_into`] (or
-//!   [`AsyncParquetReader::next_batch_into`] / [`FileDecoder::poll_batch_into`])
-//!   so uniquely owned column allocations return to the reader's internal pool.
-//! - **Untrusted files are bounded before allocation.** Footer metadata,
-//!   declared decompressed page sizes, and per-row nested growth are checked
-//!   against configured limits before reserving buffers, returning errors
-//!   instead of panicking or honoring bogus expansion claims.
+//! Opening a file reads the footer and resolves the schema ([`par1_ir::IrSchema`]).
+//! The resulting [`PreparedMetadata`] has no file handle or decode buffers.
+//! Clone it to run concurrent scans of the same file. Configure [`Projection`],
+//! [`Filter`] predicates, row groups ([`RowGroupSpec`]), offset, limit, and
+//! batch size independently for each scan with [`ReadOptions`].
+//!
+//! [`FileDecoder`] requests byte ranges through [`IoRequest`]. [`ParquetReader`]
+//! and [`AsyncParquetReader`] use [`IoScheduler`] to group these requests and
+//! issue reads through [`ReadAt`] or [`AsyncReadAt`]. To manage I/O yourself,
+//! drive [`FileDecoder`] directly. You can send each [`RowGroupDecoder`] to
+//! a worker thread.
+//!
+//! Statistics, Bloom filters, and page indexes can rule out entire row groups
+//! or pages. [`StatisticsTrustPolicy::SpecCompliant`] ignores unreliable
+//! bounds from legacy writers. For custom pruning, choose a policy with
+//! [`StatisticsConverter::with_trust_policy`]. Within a row group, the reader
+//! can evaluate predicates against dictionary pages, definition levels, or
+//! encoded values before fetching other columns.
+//!
+//! Each returned batch owns its data. To reuse buffers in a streaming loop,
+//! pass the previous batch back in an `Option<IrBatch>` to
+//! [`ParquetReader::next_batch_into`], [`AsyncParquetReader::next_batch_into`],
+//! or [`FileDecoder::poll_batch_into`]. The reader recycles uniquely owned
+//! allocations.
+//!
+//! Footer metadata, declared decompressed page sizes, and per-row nested
+//! growth are checked against configured limits before reserving buffers,
+//! returning errors when a file exceeds those limits.
 //!
 //! # Example
 //!

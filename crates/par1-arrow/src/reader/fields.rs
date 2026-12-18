@@ -42,6 +42,9 @@ impl SchemaOptions {
 
     /// Follow the Arrow schema embedded in the file's `ARROW:schema` metadata
     /// when present (default: `true`).
+    ///
+    /// Requires the `ipc` feature; when `ipc` is disabled, embedded schemas
+    /// are ignored and Arrow types are derived from the Parquet schema alone.
     pub fn with_use_embedded_arrow_schema(mut self, use_embedded_arrow_schema: bool) -> Self {
         self.use_embedded_arrow_schema = use_embedded_arrow_schema;
         self
@@ -70,10 +73,10 @@ impl SchemaOptions {
     /// Sets the unit of `INT96` timestamps (default: nanoseconds).
     ///
     /// With this default and no [`Self::int96_timezone`], an embedded Arrow
-    /// schema chooses the type of each `INT96` leaf (arrow-rs writes
-    /// microseconds as such a hint), else it is `Timestamp(Nanosecond,
-    /// None)`; any other unit or a timezone applies to every `INT96` leaf,
-    /// over the embedded schema.
+    /// schema determines the unit and timezone of each `INT96` leaf when
+    /// present, falling back to `Timestamp(Nanosecond, None)`. Setting any
+    /// other unit or a timezone overrides the embedded schema for every
+    /// `INT96` leaf.
     pub fn with_int96_time_unit(mut self, int96_time_unit: TimeUnit) -> Self {
         self.int96_time_unit = int96_time_unit;
         self
@@ -266,7 +269,21 @@ impl From<OpenOptions> for par1_reader::OpenOptions {
     }
 }
 
-/// Maps output Arrow fields to Parquet leaves.
+/// Maps output Arrow field names, Parquet paths, and Parquet `field_id`s to
+/// Parquet leaf column indices, and resolves leaves back to output Arrow
+/// fields.
+///
+/// Lookup keys follow the same conventions as [`Projection`] and
+/// [`ColumnTarget`](super::ColumnTarget):
+///
+/// - A name refers to a flat top-level field of [`PreparedMetadata::arrow_schema`]
+///   (including any rename applied by
+///   [`PreparedMetadata::with_requested_schema`]).
+/// - A path is a Parquet column path with one Parquet element name per schema
+///   level (including intermediate list/element groups).
+/// - A field id is a Parquet `field_id`. Leaves omitted by a requested schema
+///   remain reachable by path and field id, while
+///   [`Self::arrow_field_for_leaf`] returns `None` for unread leaves.
 #[derive(Debug, Clone)]
 pub struct LeafMapping {
     metadata: par1_reader::PreparedMetadata,
@@ -300,9 +317,13 @@ impl LeafMapping {
     }
 }
 
-/// Prepared metadata of an opened Parquet file, with its mapped Arrow fields.
+/// Prepared metadata of an opened Parquet file: its parsed footer, mapped
+/// Arrow schema, [`LeafMapping`], file length bound, and optional
+/// [`PageIndexProvider`].
 ///
-/// Load one from a source with
+/// Holds no I/O handle, is `Send + Sync`, and clones cheaply via internal
+/// reference counts, so one instance can live in a metadata cache and serve
+/// concurrent reads. Load one from a source with
 /// [`ParquetReader::open_metadata`](super::ParquetReader::open_metadata) or
 /// [`AsyncParquetReader::open_metadata`](super::AsyncParquetReader::open_metadata),
 /// drive a [`MetadataDecoder`] directly, or build from a cached footer with
@@ -363,7 +384,14 @@ impl PreparedMetadata {
         })
     }
 
-    /// Maps an already parsed footer and the file size to Arrow metadata.
+    /// Maps an already parsed footer and `file_size` to Arrow metadata under
+    /// `options`.
+    ///
+    /// `file_size` is the byte length of the underlying file; subsequent reads
+    /// bounds-check every requested byte range against it, so a value smaller
+    /// than the actual file causes valid reads to fail rather than reading
+    /// past the end. Any page indexes already embedded on `parquet` are not
+    /// used automatically; attach them via [`Self::with_page_index`].
     pub fn try_new(
         parquet: Arc<ParquetMetaData>,
         file_size: u64,
@@ -417,7 +445,15 @@ impl PreparedMetadata {
         }
     }
 
-    /// Attempts to read the file with the caller's Arrow schema.
+    /// Remaps the file to a caller-supplied Arrow `schema`, retaining the
+    /// underlying footer and page indexes without copying them.
+    ///
+    /// Columns are matched against the Parquet schema using the
+    /// [`FieldMatching`] strategy configured in
+    /// [`SchemaOptions::with_field_matching`] (`Name`, `FieldId`, or
+    /// `Position`). Returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// if a requested field or Arrow type cannot be mapped from the file.
     pub fn with_requested_schema(&self, schema: SchemaRef) -> Result<Self> {
         let requested = schema_from_arrow(&schema).map_err(|error| {
             if let par1_format::errors::ParquetErrorKind::NYI(message) = error.kind() {
@@ -450,7 +486,16 @@ impl PreparedMetadata {
     }
 }
 
-/// A pull-driven footer and page index decoder.
+/// Pull-driven footer and optional page-index decoder that performs no I/O
+/// directly.
+///
+/// Construct with [`Self::new`] when only the file length is known, or
+/// [`Self::from_suffix`] when a tail suffix is already in memory. Loop over
+/// [`Self::poll_metadata`], draining pending byte-range requests via
+/// [`Self::drain_requests`] and answering them via [`Self::complete`] or
+/// [`Self::fail`], until `Ok(Some(PreparedMetadata))` is returned with the
+/// Arrow schema mapped (applying embedded `ARROW:schema` hints when configured
+/// and the `ipc` feature is enabled).
 #[derive(Debug)]
 pub struct MetadataDecoder {
     native: par1_reader::MetadataDecoder,

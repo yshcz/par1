@@ -2,9 +2,40 @@
 
 use std::collections::TryReserveError;
 
-/// A byte buffer whose internal `Vec` length tracks the high-water mark of
-/// initialized bytes (`len <= buf.len() <= buf.capacity()`), so reusing or
-/// writing within previously initialized bytes needs no zero-fill.
+/// A reusable byte buffer that tracks its high-water mark of initialized
+/// bytes (`len() <= init_len() <= capacity()`).
+///
+/// Reusing a `SegmentBuf` across pages lets codecs that write into `&mut [u8]`
+/// slices overwrite previously initialized bytes without repeating zero-fills.
+/// Pass it to [`crate::Compressor::compress_buf`],
+/// [`crate::Decompressor::decompress_buf`], or [`crate::DecompressStream`], or
+/// write directly via [`Self::tail_mut`] and [`Self::advance`].
+///
+/// Call [`Self::clear`] between pages to reset the logical length to `0` while
+/// keeping [`Self::init_len`] intact; call [`Self::reset_init`] to drop the
+/// initialized high-water mark back to `0` while retaining allocated capacity.
+///
+/// # Example
+///
+/// ```
+/// use par1_compress::SegmentBuf;
+///
+/// let mut buf = SegmentBuf::with_capacity(64);
+/// buf.tail_mut(16).fill(b'a');
+/// buf.advance(5);
+/// assert_eq!(buf.as_slice(), b"aaaaa");
+/// assert_eq!(buf.init_len(), 16);
+///
+/// // `clear` resets logical length while keeping the initialized prefix.
+/// buf.clear();
+/// assert!(buf.is_empty());
+/// assert_eq!(buf.init_len(), 16);
+///
+/// // `reset_init` clears both logical length and high-water mark, keeping capacity.
+/// buf.reset_init();
+/// assert_eq!(buf.init_len(), 0);
+/// assert!(buf.capacity() >= 64);
+/// ```
 #[derive(Debug, Default)]
 pub struct SegmentBuf {
     buf: Vec<u8>,

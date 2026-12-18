@@ -5,7 +5,7 @@
 //! [`FramerCore`] to [`State::Failed`] up front and restores [`State::Open`]
 //! only after the future resolves to `Ok(())`, so I/O errors and dropped
 //! futures permanently poison subsequent writes while still allowing
-//! [`Self::abort`].
+//! [`AsyncFileFramer::abort`].
 
 use std::fmt;
 use std::sync::Arc;

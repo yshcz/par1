@@ -24,9 +24,13 @@ pub fn schema_from_arrow(schema: &ArrowSchema) -> Result<IrSchema> {
     translate_schema(schema, Policy::Strict)
 }
 
-/// Translates an Arrow schema for the write pipeline, unwrapping run-end
-/// encoded wrappers while hoisting inner value nullability onto the enclosing
-/// IR field and validating map keys on the translated IR.
+/// Translates an Arrow schema to an [`IrSchema`] for writing Parquet files.
+///
+/// Unlike [`schema_from_arrow`], this enforces writer schema rules: it checks
+/// nesting depth limits, unwraps `RunEndEncoded` wrappers while hoisting inner
+/// value nullability and dictionary ordering onto the enclosing [`IrField`],
+/// validates that map entries are two-field structs with non-nullable valid
+/// map keys, and rejects union fields.
 #[cfg(feature = "writer")]
 pub fn write_schema_from_arrow(schema: &ArrowSchema) -> Result<IrSchema> {
     write_schema_inner(schema)
@@ -41,8 +45,13 @@ pub(crate) fn write_schema_inner(schema: &ArrowSchema) -> Result<IrSchema> {
     Ok(ir)
 }
 
-/// Translates an Arrow field for the write pipeline, validating map keys and
-/// unwrapping run-end encoded wrappers while hoisting value nullability.
+/// Translates a single Arrow field to an [`IrField`] for writing Parquet
+/// files.
+///
+/// Checks nesting depth limits, unwraps `RunEndEncoded` wrappers while
+/// hoisting inner value nullability and dictionary ordering onto the returned
+/// [`IrField`], validates map entry structure and map key types, and rejects
+/// union fields.
 #[cfg(feature = "writer")]
 pub fn write_field_from_arrow(field: &ArrowField) -> Result<IrField> {
     super::depth::check_depth([field.data_type()])?;
@@ -51,8 +60,12 @@ pub fn write_field_from_arrow(field: &ArrowField) -> Result<IrField> {
     Ok(ir)
 }
 
-/// Translates an Arrow logical type for the write pipeline, validating map
-/// keys and unwrapping run-end encoded wrappers.
+/// Translates an Arrow [`DataType`](arrow_schema::DataType) to an
+/// [`IrType`](par1_ir::schema::IrType) for writing Parquet files.
+///
+/// Unlike [`type_from_arrow_checked`], this checks nesting depth limits,
+/// unwraps `RunEndEncoded` wrappers to their value type, validates map entry
+/// structure and map key types, and rejects union types.
 #[cfg(feature = "writer")]
 pub fn write_type_from_arrow(data: &A) -> Result<I> {
     super::depth::check_depth([data])?;

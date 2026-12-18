@@ -26,177 +26,94 @@ pub const DEFAULT_PART_SIZE: usize = 10 * 1024 * 1024;
 /// Default maximum number of multipart parts uploaded concurrently.
 pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
 
-/// Asynchronous byte sink for a single object in an
+/// Asynchronous byte sink for writing a single object to an
 /// [`object_store::ObjectStore`].
 ///
-/// Pairs a shared `Arc<dyn ObjectStore>` handle with one object [`Path`] for a
-/// single upload, without performing I/O on construction.
+/// Create a writer for each output path and pass it to
+/// `par1_writer::AsyncParquetWriter`. Construction performs no I/O.
+/// Use `finish_into_inner` to retrieve the sink and inspect [`Self::put_result`]
+/// for the published ETag or version.
 ///
-/// # About `object_store`
+/// # Example
 ///
-/// `ObjectStoreWriter` uses 2 methods of [`ObjectStore`]
-/// ([`ObjectStore::put_opts`] and [`ObjectStore::put_multipart_opts`]) plus the
-/// 3 methods of the returned [`MultipartUpload`] ([`MultipartUpload::put_part`],
-/// [`MultipartUpload::complete`], and [`MultipartUpload::abort`]).
+/// ```no_run
+/// # async fn example(
+/// #     store: std::sync::Arc<dyn object_store::ObjectStore>,
+/// #     batch: par1_ir::IrBatch,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// use std::sync::Arc;
+/// use object_store::path::Path;
+/// use par1_object_store::ObjectStoreWriter;
+/// use par1_writer::AsyncParquetWriter;
 ///
-/// Its design follows from how those methods behave (transport details like
-/// retries, pooling, and HTTP buffering are up to each store implementation):
+/// let sink = ObjectStoreWriter::new(store, Path::from("events/part-000.parquet"))
+///     .with_part_size(8 * 1024 * 1024)
+///     .with_max_concurrency(4);
+/// let mut writer = AsyncParquetWriter::try_new(sink, Arc::clone(batch.schema_arc()))?;
+/// if let Err(err) = writer.write(&batch).await {
+///     let _ = writer.abort().await;
+///     return Err(err.into());
+/// }
+/// let (_meta, sink) = writer.finish_into_inner().await?;
+/// let _etag = sink.put_result().and_then(|r| r.e_tag.as_deref());
+/// # Ok(())
+/// # }
+/// # let _ = example;
+/// ```
 ///
-/// ## Single-shot vs. multipart
+/// # Upload behavior
 ///
-/// [`ObjectStore::put_multipart_opts`] adds initiation and completion round
-/// trips on top of uploading data parts. Objects totaling `<= part_size` stay
-/// buffered in memory and publish with a single [`ObjectStore::put_opts`] call
-/// on `complete()`.
-///
-/// ## Fixed-size non-final parts
+/// Objects whose total length is at most `part_size` stay buffered in memory
+/// and are published with a single [`ObjectStore::put_opts`] call on
+/// [`AsyncWriteSink::complete`], avoiding multipart initiation and completion
+/// round trips. Once buffered bytes exceed `part_size`, the writer initiates a
+/// multipart upload via [`ObjectStore::put_multipart_opts`] and dispatches
+/// parts through [`MultipartUpload::put_part`].
 ///
 /// Most object stores require every non-final part to be at least 5 MiB, and
-/// some (such as Cloudflare R2) require all non-final parts to have the exact
-/// same length (`InvalidPart` otherwise). `part_size` therefore defaults to
-/// 10 MiB, every non-final part is cut to exact length `part_size`, and
-/// `flush()` only drains in-flight parts instead of emitting a short part from
-/// staged bytes.
+/// some (such as Cloudflare R2) require all non-final parts to share the exact
+/// same byte length. `part_size` defaults to [`DEFAULT_PART_SIZE`] (10 MiB),
+/// every non-final part is cut to exact length `part_size`, and
+/// [`AsyncWriteSink::flush`] only awaits in-flight part uploads without
+/// emitting a short non-final part.
 ///
-/// ## No `PutMode` (always overwrites)
+/// Caller [`Bytes`] chunks are staged without copying into a new buffer and
+/// split only at `part_size` boundaries, so each backing allocation remains
+/// alive until its part upload finishes. Up to `max_concurrency` (default
+/// [`DEFAULT_MAX_CONCURRENCY`]) part uploads are polled concurrently inside
+/// [`AsyncWriteSink::write`], [`AsyncWriteSink::flush`], and
+/// [`AsyncWriteSink::complete`] without spawning background tasks.
 ///
-/// [`PutOptions`] supports conditional writes via [`object_store::PutMode`]
-/// (`Overwrite`, `Create`, `Update`), but [`PutMultipartOptions`] does not.
-/// `ObjectStoreWriter` therefore exposes only the common options (`attributes`,
-/// `tags`, `extensions`) and always overwrites.
+/// Because [`PutMultipartOptions`] does not support conditional `PutMode`,
+/// `ObjectStoreWriter` exposes only the options common to
+/// [`ObjectStore::put_opts`] and [`ObjectStore::put_multipart_opts`]
+/// (`attributes`, `tags`, `extensions`) and always overwrites existing objects.
 ///
-/// ## `complete()` ordering
+/// # Completion, errors, and cancellation
 ///
-/// [`MultipartUpload`] has these method signatures:
+/// [`AsyncWriteSink::complete`] uploads any trailing partial part, awaits all
+/// in-flight parts before calling [`MultipartUpload::complete`], and stores
+/// the resulting [`PutResult`] for [`Self::put_result`]. Once completion
+/// succeeds, subsequent [`AsyncWriteSink::write`], [`AsyncWriteSink::flush`],
+/// [`AsyncWriteSink::complete`], and [`AsyncWriteSink::abort`] calls return an
+/// error.
 ///
-/// ```text
-/// fn put_part(&mut self, data: PutPayload) -> BoxFuture<'static, Result<()>>;
-/// async fn complete(&mut self) -> Result<PutResult>;
-/// async fn abort(&mut self) -> Result<()>;
-/// ```
+/// If any upload operation returns an error, or if a pending
+/// [`AsyncWriteSink::write`], [`AsyncWriteSink::flush`], or
+/// [`AsyncWriteSink::complete`] future is dropped before resolving (for example
+/// on timeout or `select!`), the writer enters a failed state: later writes,
+/// flushes, and completions return an error without publishing partial data.
 ///
-/// The Rust compiler cannot prevent invalid call orders here, and backends
-/// behave differently when the order is broken: `InMemory` appends part bytes
-/// inside `put_part()` and succeeds, while S3 records a part's ETag only when
-/// its future finishes and fails on missing parts or repeated `complete()`
-/// calls.
+/// After a failed or cancelled sink operation, call [`AsyncWriteSink::abort`]
+/// to discard staged parts. You can retry a failed abort. After a successful
+/// abort, further aborts are no-ops and the sink rejects writes and completion.
 ///
-/// `ObjectStoreWriter` enforces the valid order via `WriterState`:
-///
-/// 1. `complete()` awaits every `in_flight` part before calling
-///    `upload.complete()`.
-/// 2. If any part fails, `upload.complete()` is skipped and the writer enters
-///    `Failed`.
-/// 3. Once `Completed` or `Aborted`, further `complete()` calls return an error
-///    without calling `upload.complete()`.
-///
-/// ## Explicit `abort()`
-///
-/// Stores such as S3 and GCS cannot clean up staged parts on `Drop`, and
-/// calling [`MultipartUpload::abort`] after a prior completion or abort has
-/// implementation-defined behavior. This writer keeps the `upload` handle
-/// across errors and cancelled futures so `abort()` can clean up once (with
-/// retries if `upload.abort()` fails), and turns subsequent `abort()` calls
-/// into no-ops once `Aborted`. Bucket lifecycle rules are still recommended for
-/// unclean process crashes; see [`MultipartUpload`] for backend caveats.
-///
-/// # State transitions (`WriterState`)
-///
-/// ```text
-///   new() -> [Buffering]
-///
-///   [Buffering]
-///     |-- write() (total <= part_size) ----------> [Buffering] (stage Bytes)
-///     |-- write() (total > part_size)
-///     |     put_multipart_opts() + emit parts ---> [Uploading]
-///     |-- flush() (no-op) -----------------------> [Buffering]
-///     |-- complete() -> put_opts() --------------> [Completed] (saves PutResult)
-///     |-- abort() (no I/O) ----------------------> [Aborted]
-///     '-- error / cancelled .await --------------> [Failed] (upload: None)
-///
-///   [Uploading]
-///     |-- write() (staging >= part_size)
-///     |     put_part() + poll once --------------> [Uploading]
-///     |-- flush() (drain in_flight only) --------> [Uploading]
-///     |-- complete()
-///     |     tail, drain, upload.complete() ------> [Completed] (saves PutResult)
-///     |-- abort()
-///     |     drop in_flight, upload.abort() ------> [Aborted] (or [Failed] on Err)
-///     '-- error / cancelled .await --------------> [Failed] (upload: Some)
-///
-///   [Failed] (also entered logically via `poisoned = true` on cancelled .await)
-///     |-- write() / flush() / complete() --------> Err (stays [Failed])
-///     '-- abort() -> upload.abort() if Some
-///           |-- Ok ------------------------------> [Aborted]
-///           '-- Err -----------------------------> [Failed] (retryable)
-///
-///   [Completed]: write() / flush() / complete() / abort() -> Err
-///   [Aborted]  : write() / flush() / complete() -> Err; abort() -> Ok (no-op)
-/// ```
-///
-/// # Data flow and part staging
-///
-/// ```text
-///   caller (e.g. AsyncParquetWriter)
-///     |  write(buf: Bytes)
-///     v
-///   staging: Vec<Bytes>  (no copy; split only at part_size boundary)
-///     |  when staging_len >= part_size -> take_exact_part()
-///     v
-///   PutPayload (Arc<[Bytes]>, exact length == part_size)
-///     |  upload.put_part()
-///     v
-///   in_flight: Vec<UploadPart>  (len <= max_concurrency, polled via poll_fn)
-///     |  complete() drains all parts, then upload.complete()
-///     v
-///   ObjectStore -> PutResult (ETag / version)
-/// ```
-///
-/// Example boundary split for `part_size = 10M`:
-///
-/// ```text
-///   write(b0: 4M), write(b1: 4M), write(b2: 5M)
-///
-///   staging: [ b0 (4M) | b1 (4M) | b2 (5M) ]
-///                                  `-- split_to(2M)
-///   part 0 : PutPayload([b0 (4M), b1 (4M), b2[..2M] (2M)]) -> put_part()
-///   staging: [ b2[2M..] (3M) ]
-/// ```
-///
-/// Because slices are not copied into a fresh buffer, each caller [`Bytes`]
-/// backing allocation stays alive until its part upload completes.
-///
-/// # Concurrency and cancellation
-///
-/// ## Concurrent uploads (`poll_fn` + `poll_once`)
-///
-/// To avoid depending on `tokio::spawn`, active [`UploadPart`] futures are kept
-/// in `in_flight: Vec<UploadPart>` (at most `max_concurrency`) and polled
-/// together inside [`std::future::poll_fn`].
-///
-/// Rust futures do nothing until polled. If `write()` only pushed futures into
-/// `in_flight`, nothing would start until `in_flight` hit `max_concurrency`.
-/// Calling `poll_once()` right after `push` starts async requests right away
-/// (returning if still `Pending`) and clears parts that finish or fail
-/// immediately (such as `InMemory`). Because no background task is spawned,
-/// further steps in a pending future advance on the next `write()`, `flush()`,
-/// or `complete()`.
-///
-/// ## Cancellation safety (`poisoned`)
-///
-/// A future can be dropped mid-`.await` (for example via `select!` or a
-/// timeout), leaving a multipart write halfway through:
-///
-/// ```text
-/// self.poisoned = true;       // 1. assume broken before .await
-/// do_async_upload().await?;   // 2. if cancelled here, line 3 never runs
-/// self.poisoned = false;      // 3. cleared only on Ok
-/// ```
-///
-/// If cancelled, `poisoned` stays `true` so later `write()`, `flush()`, and
-/// `complete()` calls return an error instead of appending to a partial upload.
-/// The [`MultipartUpload`] handle stays inside `self.state` rather than being
-/// dropped, so a follow-up `abort().await` can still clean up remote parts.
+/// When using `AsyncParquetWriter`, call its `abort` method while you still
+/// own the writer. The `finish` and `finish_into_inner` futures take ownership
+/// and attempt cleanup on error. Dropping either future can leave a multipart
+/// upload behind. To keep the sink available for cleanup, construct the
+/// Parquet writer with `&mut sink`. Configure a bucket lifecycle rule for
+/// incomplete uploads that survive a process crash.
 pub struct ObjectStoreWriter {
     store: Arc<dyn ObjectStore>,
     location: Path,
@@ -272,9 +189,9 @@ impl ObjectStoreWriter {
     }
 
     /// Sets the fixed byte size of each non-final multipart part and the
-    /// threshold for switching from single-request `put_opts` to multipart
-    /// upload. Must be `>= 1` (zero yields [`ErrorKind::InvalidInput`] on the
-    /// first I/O call).
+    /// threshold for switching from single-request [`ObjectStore::put_opts`] to
+    /// multipart upload. Must be `>= 1` (zero yields [`ErrorKind::InvalidInput`]
+    /// on the first I/O call).
     pub fn with_part_size(mut self, part_size: usize) -> Self {
         self.part_size = part_size;
         self
@@ -299,8 +216,8 @@ impl ObjectStoreWriter {
         self
     }
 
-    /// Sets store-specific [`Extensions`] forwarded to `put_opts` /
-    /// `put_multipart_opts`.
+    /// Sets store-specific [`Extensions`] forwarded to [`ObjectStore::put_opts`]
+    /// and [`ObjectStore::put_multipart_opts`].
     pub fn with_extensions(mut self, extensions: Extensions) -> Self {
         self.extensions = extensions;
         self

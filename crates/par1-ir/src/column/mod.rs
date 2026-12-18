@@ -1,10 +1,17 @@
 //! Owned column trees representing one field of an [`crate::IrBatch`].
 //!
-//! Every [`IrColumn`] is internally either a bufferless `Null(len)` count or a
-//! non-null payload `Data { validity, data }` where every [`IrData`] variant is
-//! self-windowed. Dictionary row validity lives directly on `IrColumn` alongside
-//! every other non-`Null` variant, so `Null` cannot carry a bitmap and
-//! self-windowed variants share a single windowing contract.
+//! Construct an [`IrColumn`] either as a bufferless all-null column via
+//! [`IrColumn::from_null`] or from a self-windowed [`IrData`] payload paired
+//! with optional row-level [`Validity`] via [`IrColumn::try_new`] and the
+//! typed `IrColumn::from_*` / [`IrColumn::try_new_dict`] constructors.
+//! Dictionary row validity lives directly on [`IrColumn`] alongside every
+//! other non-`Null` payload, while bufferless null columns
+//! ([`IrColumn::is_null_column`]) never carry a bitmap.
+//!
+//! Inspect columns through [`IrColumn::data`], [`IrColumn::len`],
+//! [`IrColumn::offset`], [`IrColumn::validity`], [`IrColumn::mask`],
+//! [`IrColumn::is_valid`], and [`IrColumn::as_scalar_slice`], or narrow them
+//! in O(1) with [`IrColumn::slice`] and [`IrColumn::into_slice`].
 
 mod null;
 
@@ -396,8 +403,7 @@ where
 ///
 /// Row-level validity lives on the enclosing [`IrColumn`], keeping a single
 /// source of truth shared with every other non-`Null` column variant. Every
-/// valid row's key converts cleanly via `usize::try_from` into
-/// `0..values.len()`.
+/// valid row's key converts via `usize::try_from` into `0..values.len()`.
 #[derive(Debug, Clone)]
 pub struct Dictionary {
     keys: DictKeys,
@@ -1180,6 +1186,17 @@ fn clone_nested_data(root: &IrData) -> IrData {
 
 /// An owned column tree representing either a bufferless all-null column or a
 /// self-windowed [`IrData`] payload paired with optional row [`Validity`].
+///
+/// Build a column with [`Self::from_null`], [`Self::try_new`], or a typed
+/// constructor such as [`Self::from_typed`], [`Self::from_utf8`],
+/// [`Self::from_list`], [`Self::from_struct`], or [`Self::try_new_dict`]. All
+/// constructors validate window bounds, alignment, UTF-8/offset invariants,
+/// validity length, and dictionary key ranges up front.
+///
+/// Slicing via [`Self::slice`] or [`Self::into_slice`] runs in O(1) without
+/// copying payload buffers or recounting strict validity windows. Nested
+/// column trees clone and drop iteratively to avoid stack overflow on deep
+/// schemas, and [`Self::visit_buffers`] traverses every backing [`RawBuf`].
 pub struct IrColumn(IrColumnRepr);
 
 impl fmt::Debug for IrColumn {

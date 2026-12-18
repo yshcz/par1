@@ -1,18 +1,95 @@
-//! Arrow-facing Parquet reader facade over `par1-reader`.
+//! Read Parquet files into Arrow record batches.
 //!
-//! Separates immutable file metadata ([`PreparedMetadata`], parsed once and
-//! shared across reads) from per-read execution configured via
-//! [`ReadOptions`] (projection, pushdown [`Filter`]s, row selections,
-//! `offset`/`limit`, and batch size):
-//! - **Synchronous**: [`ParquetReader`] drives I/O and yields Arrow
-//!   `RecordBatch`es over any [`ReadAt`] source.
-//! - **Asynchronous**: [`AsyncParquetReader`] pipelines I/O and yields Arrow
-//!   `RecordBatch`es over any [`AsyncReadAt`] source.
-//! - **Pull-driven**: [`FileDecoder`] + [`IoScheduler`] let
-//!   callers schedule physical reads externally and hand owned row-group bytes
-//!   to [`RowGroupDecoder`] tasks (`Send + 'static`).
-//! - **Pruning helpers**: [`pruning`] exposes Arrow-typed statistics and Bloom
+//! Reuse [`PreparedMetadata`] across scans of the same file. Configure
+//! projection, [`Filter`] predicates, row selections, offsets, limits, and
+//! batch size for each scan with [`ReadOptions`].
+//!
+//! - Synchronous reading: [`ParquetReader`] drives I/O and yields Arrow
+//!   `RecordBatch`es via [`Iterator`] over any [`ReadAt`] source.
+//! - Asynchronous reading: [`AsyncParquetReader`] pipelines I/O and yields
+//!   Arrow `RecordBatch`es via [`AsyncParquetReader::next_batch`] over any
+//!   [`AsyncReadAt`] source.
+//! - Pull-driven decoding: [`FileDecoder`] and [`IoScheduler`] let callers
+//!   schedule physical reads externally and hand owned row-group bytes to
+//!   `Send + 'static` [`RowGroupDecoder`] tasks.
+//! - Pruning helpers: [`pruning`] exposes Arrow-typed statistics and Bloom
 //!   filter checks ([`StatisticsConverter`], [`check_bloom_filter`]).
+//!
+//! All primary reader types are re-exported flat at `par1_arrow::reader::*`
+//! for convenience, and are also grouped into categorized submodules
+//! ([`reader`](mod@reader), [`decoder`], [`metadata`], [`filter`],
+//! [`selection`], [`settings`], [`io`], and [`pruning`]).
+//!
+//! # Example
+//!
+//! ```
+//! # #[cfg(all(feature = "reader", feature = "writer"))]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::sync::Arc;
+//!
+//! use arrow_array::{Int64Array, RecordBatch, StringArray};
+//! use arrow_schema::{DataType, Field, Schema};
+//! use bytes::Bytes;
+//! use par1_arrow::reader::{
+//!     ColumnPred, ColumnTarget, Filter, OpenOptions, ParquetReader, Projection, ReadOptions,
+//!     ScalarValue,
+//! };
+//! use par1_arrow::writer::ParquetWriter;
+//!
+//! let schema = Arc::new(Schema::new(vec![
+//!     Field::new("id", DataType::Int64, false),
+//!     Field::new("name", DataType::Utf8, false),
+//! ]));
+//! let batch = RecordBatch::try_new(
+//!     Arc::clone(&schema),
+//!     vec![
+//!         Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+//!         Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+//!     ],
+//! )?;
+//! let mut buf = Vec::new();
+//! let mut writer = ParquetWriter::try_new(&mut buf, schema)?;
+//! writer.write(&batch)?;
+//! writer.finish()?;
+//! let file = Bytes::from(buf);
+//!
+//! // Open footer metadata once and reuse it across multiple reads.
+//! let metadata = ParquetReader::open_metadata(&file, OpenOptions::default())?;
+//!
+//! let options = ReadOptions::new()
+//!     .with_projection(Projection::names(["name"]))
+//!     .with_filter(Filter::Pred {
+//!         target: ColumnTarget::Name("id".into()),
+//!         pred: ColumnPred::Range {
+//!             lower: Some((ScalarValue::Int64(3), true)),
+//!             upper: None,
+//!         },
+//!         null_allowed: false,
+//!     });
+//! let filtered: Vec<RecordBatch> =
+//!     ParquetReader::from_metadata(file.clone(), metadata.clone(), options)?
+//!         .collect::<Result<_, _>>()?;
+//! let matched_rows: usize = filtered.iter().map(RecordBatch::num_rows).sum();
+//! assert_eq!(matched_rows, 2);
+//! assert_eq!(filtered[0].num_columns(), 1);
+//! assert_eq!(filtered[0].schema().field(0).name(), "name");
+//!
+//! let count_only = ParquetReader::from_metadata(
+//!     file,
+//!     metadata,
+//!     ReadOptions::new().with_projection(Projection::None),
+//! )?;
+//! let all_rows: usize = count_only
+//!     .collect::<Result<Vec<_>, _>>()?
+//!     .iter()
+//!     .map(RecordBatch::num_rows)
+//!     .sum();
+//! assert_eq!(all_rows, 4);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "reader", feature = "writer")))]
+//! # fn main() {}
+//! ```
 
 mod decode;
 mod fields;

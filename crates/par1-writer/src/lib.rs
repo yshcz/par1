@@ -1,31 +1,66 @@
-//! An [Apache Parquet] writer for columnar batches.
+//! Write native columnar batches to [Apache Parquet] files.
 //!
-//! [`ParquetWriter`] (synchronous, over [`std::io::Write`]) and
-//! [`AsyncParquetWriter`] (asynchronous, over [`AsyncWriteSink`]) write
-//! [`IrBatch`](par1_ir::IrBatch)es sequentially with automatic row-group
-//! splitting configured by [`WriteOptions`]. Both writers also assemble
-//! pre-encoded [`EncodedChunk`]s produced by independent `Send`
-//! [`ColumnEncoder`]s via `column_encoders`, `write_row_group`, or scoped
-//! [`RowGroupWriter`] / [`AsyncRowGroupWriter`] handles — allocating zero
-//! internal encoder buffers when only pre-encoded chunks are written.
+//! Use [`ParquetWriter`] with a [`std::io::Write`] sink or
+//! [`AsyncParquetWriter`] with an [`AsyncWriteSink`]. Both support
+//! sequential writes and parallel column encoding.
 //!
-//! Each encoder reuses its buffers across row groups via
-//! [`ColumnEncoder::recycle`] and resets its dictionary decision independently
-//! for each row group, presizing table allocations when the prior row group
+//! - Sequential writes: pass [`IrBatch`](par1_ir::IrBatch) values to
+//!   `write` or precomputed [`WriteLeaf`] slices to `write_leaves`. The
+//!   writer allocates encoders on demand and splits row groups according to
+//!   the row count and estimated byte limits in [`WriteOptions`].
+//! - Parallel encoding: call [`ParquetWriter::column_encoders`] or
+//!   [`AsyncParquetWriter::column_encoders`] to obtain one independent
+//!   [`ColumnEncoder`] per leaf column. Encode on worker threads, then pass
+//!   the [`EncodedChunk`] values to `write_row_group` in schema order. To
+//!   append one chunk at a time, use [`RowGroupWriter`] or [`AsyncRowGroupWriter`].
+//!
+//! Call `flush_row_group` before switching from buffered sequential writes
+//! to pre-encoded chunks. `flush` drains bytes to the sink and leaves the
+//! current row group open. Call `finish` to write the footer or
+//! `finish_into_inner` to also recover the sink.
+//!
+//! Each [`ColumnEncoder`] reuses its page and dictionary buffers across row
+//! groups via [`ColumnEncoder::recycle`] and resets its dictionary decision
+//! independently per row group, presizing hash tables when the prior row group
 //! kept its dictionary.
 //!
-//! Supports Data Page v1 and v2 ([`DataPageVersion`], orthogonal to fallback
-//! encodings; `FileMetaData.version` is always written as `1` per the Parquet
-//! specification); flat primitives, decimals (`Decimal32` through
-//! `Decimal256`), temporals, strings/binaries/views, `Dictionary` and
-//! `RunEndEncoded` inputs, and nested `Struct`, `List*`, `FixedSizeList`, and
-//! `Map` columns; `PLAIN`, `RLE_DICTIONARY`, `RLE`, `DELTA_BINARY_PACKED`,
-//! `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT`; all
-//! six Parquet compression codecs (`SNAPPY`, `ZSTD`, `LZ4_RAW`, `LZ4`, `GZIP`,
-//! `BROTLI`), optional page CRC-32 checksums, column and page statistics,
-//! Column and Offset Indexes, Split Block Bloom Filters, and explicit Parquet
-//! schema overrides. Content-defined chunking, `ALP`, and encryption are not
-//! implemented yet.
+//! [`DataPageVersion`] selects the page layout (`DATA_PAGE` or `DATA_PAGE_V2`).
+//! Both layouts use `PLAIN` as the default fallback encoding and record
+//! `1` in `FileMetaData.version`. Set [`WriteOptions::with_encoding`] to
+//! choose a different fallback.
+//!
+//! Supported inputs include primitive values, decimals, temporal values,
+//! strings, binary data, views, dictionaries, structs, lists, fixed-size
+//! lists, and maps. Custom [`ColumnInput`] implementations can also provide
+//! run-end encoded values. Use [`WriteOptions`] to configure page checksums,
+//! statistics, column and offset indexes, Bloom filters, or a custom schema.
+//! Content-defined chunking, `ALP`, and encryption are currently unsupported.
+//!
+//! # Modules
+//!
+//! - [`options`]: [`WriteOptions`], [`ColumnOptions`], page/statistics/Bloom
+//!   filter settings, and validation.
+//! - [`input`]: borrowed [`ColumnInput`] trait and [`IrColumnInput`] adapter
+//!   for leaf shredding.
+//! - [`levels`]: definition/repetition [`Levels`] and nested slot mappings
+//!   produced during shredding.
+//! - [`file`](mod@file): low-level [`file::FileFramer`] for assembling Parquet files
+//!   directly from encoded column chunks.
+//! - [`io`]: runtime-agnostic [`AsyncWriteSink`] and [`WriteFuture`] traits
+//!   re-exported from `par1-io`.
+//!
+//! # Feature flags
+//!
+//! - `default = []`: compiles only [`Compression::UNCOMPRESSED`]; requesting a
+//!   disabled codec returns an error.
+//! - `codecs`: enables `snap`, `brotli`, `flate2-zlib-rs`, `lz4`, and `zstd`.
+//! - `snap`: enables Snappy (`SNAPPY`).
+//! - `zstd`: enables Zstandard (`ZSTD`).
+//! - `lz4`: enables `LZ4` and `LZ4_RAW`.
+//! - `brotli`: enables Brotli (`BROTLI`).
+//! - `flate2-zlib-rs`: enables `GZIP` with `flate2`'s `zlib-rs` backend.
+//! - `flate2-rust_backend`: enables `GZIP` with `flate2`'s default Rust
+//!   backend.
 //!
 //! # Example
 //!

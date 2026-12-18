@@ -5,10 +5,10 @@
 //!   contiguous offset-based buffers (`Utf8`, `Binary`, `LargeUtf8`,
 //!   `LargeBinary`), maintaining monotonic offsets and optional UTF-8 validity
 //!   with atomic rollback on error or unwind.
-//! - `ViewSink`, `ViewBatch`, and `DictViewSink` accumulate 16-byte Arrow
+//! - [`ViewSink`], [`ViewBatch`], and [`DictViewSink`] accumulate 16-byte
 //!   byte views (`Utf8View`, `BinaryView`) over zero-copy page/dictionary slots
-//!   and pooled open arenas (`ArenaPool`, `SlabOps`), with slot compaction
-//!   via `compact_views`.
+//!   and pooled open arenas ([`ArenaPool`], [`SlabOps`]), with slot compaction
+//!   via [`compact_views`].
 //! - [`PlainChunkFrames`], [`FramedPlainChunk`], [`Utf8PlainChunk`], and
 //!   [`PlainSliceRun`] frame 4-byte length-prefixed `PLAIN` byte arrays in
 //!   L1-sized chunks with masked SIMD UTF-8 validation.

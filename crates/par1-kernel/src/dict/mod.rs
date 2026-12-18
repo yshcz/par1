@@ -1,16 +1,16 @@
 //! Dictionary encoding, decoding, and key-matching kernels.
 //!
-//! Split cleanly between the write path and the read path:
+//! Organized into write-side interners and read-side decoding and filtering:
 //!
-//! - **Write-side interning**: [`fixed`] ([`FixedDictionary`]), [`wide`]
-//!   ([`WideDictionary`]), [`bytes`] ([`ByteDictionary`]), and [`hash`] map values
-//!   to compact dictionary keys while building a column chunk's dictionary
-//!   page.
-//! - **Read-side value resolution**: [`gather`] resolves RLE/bit-packed index
+//! - Write-side interning: [`fixed`] ([`FixedDictionary`]), [`wide`]
+//!   ([`WideDictionary`]), [`bytes`] ([`ByteDictionary`]), and [`hash`] map
+//!   values to compact dictionary keys while building a column chunk's
+//!   dictionary page.
+//! - Read-side value resolution: [`gather`] resolves RLE / bit-packed index
 //!   streams against a decoded dictionary into flat primitive, offset, or view
 //!   buffers.
-//! - **Read-side key & filter fast paths**: [`keys`] extracts normalized
-//!   dictionary key arrays directly when the output stays dictionary-encoded,
+//! - Read-side key and filter fast paths: [`keys`] extracts normalized
+//!   dictionary key buffers directly when the output stays dictionary-encoded,
 //!   and [`filter`] matches predicates directly on dictionary index streams
 //!   without materializing rejected values.
 

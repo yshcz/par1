@@ -15,10 +15,35 @@ use crate::error::to_io_error;
 /// Asynchronous positioned reader for a single object in an
 /// [`object_store::ObjectStore`].
 ///
-/// Pairs a shared `Arc<dyn ObjectStore>` handle with one object [`Path`]
-/// without performing I/O on construction. It is stateless and cheap to clone,
-/// so share it across concurrent reads of the same object and create a new
-/// reader per path.
+/// Pairs a shared [`Arc<dyn ObjectStore>`](ObjectStore) handle with one object
+/// [`Path`] without performing I/O on construction. It is stateless and cheap
+/// to clone, so share it across concurrent reads of the same object and create
+/// a new reader per path.
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn example(
+/// #     store: std::sync::Arc<dyn object_store::ObjectStore>,
+/// #     meta: object_store::ObjectMeta,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// use par1_io::IoHints;
+/// use par1_object_store::ObjectStoreReader;
+/// use par1_reader::AsyncParquetReader;
+///
+/// let mut source = ObjectStoreReader::from_meta(store, &meta)
+///     .with_hints(IoHints::REMOTE.with_coalesce_gap(512 * 1024));
+/// if let Some(etag) = meta.e_tag.as_deref() {
+///     source = source.with_if_match(etag);
+/// }
+/// let mut reader = AsyncParquetReader::open(source).await?;
+/// while let Some(batch) = reader.next_batch().await? {
+///     let _rows = batch.num_rows();
+/// }
+/// # Ok(())
+/// # }
+/// # let _ = example;
+/// ```
 ///
 /// # How `par1` reads through this adapter
 ///
@@ -35,51 +60,51 @@ use crate::error::to_io_error;
 ///   ObjectStore
 /// ```
 ///
-/// - **Scheduling hints ([`IoHints`])**: `par1-reader` does not forward every
-///   tiny page request directly to storage. Its `IoScheduler` merges nearby
-///   ranges, splits large ones, and caps in-flight concurrency using the
-///   [`IoHints`] returned by [`AsyncReadAt::hints`]. `ObjectStoreReader`
-///   defaults to [`IoHints::REMOTE`] (tuned for high-latency object storage);
-///   call [`Self::with_hints`] to adjust it (for example, [`IoHints::LOCAL`]
-///   or a zero coalesce gap if a backing store already coalesces).
-/// - **Opening a file**: a Parquet footer sits at the end of the object, so
-///   opening a file needs a tail read. [`Self::new`] does not take the object's
-///   byte length; instead of `HEAD` + `GET`, [`AsyncReadAt::read_suffix`] sends
-///   a single [`GetRange::Suffix`] request to fetch both the length and footer.
-///   If you already have the size (e.g. from `ObjectStore::list`), pass it via
-///   [`Self::from_meta`] or [`Self::with_size`] so [`AsyncReadAt::size`] does
-///   no I/O and tail reads use a bounded range.
+/// `par1-reader` does not forward every tiny page request directly to storage.
+/// Its `IoScheduler` merges nearby ranges, splits large ones, and caps
+/// in-flight concurrency using the [`IoHints`] returned by
+/// [`AsyncReadAt::hints`]. `ObjectStoreReader` defaults to [`IoHints::REMOTE`]
+/// (tuned for high-latency object storage); call [`Self::with_hints`] to adjust
+/// it (for example, [`IoHints::LOCAL`] or a zero coalesce gap if a backing
+/// store already coalesces).
 ///
-/// # About `object_store`
+/// A Parquet footer sits at the end of the object, so opening a file needs a
+/// tail read. [`Self::new`] does not take the object's byte length; instead of
+/// `HEAD` + `GET`, [`AsyncReadAt::read_suffix`] sends a single
+/// [`GetRange::Suffix`] request to fetch both the length and footer. If you
+/// already have the size (for example from [`ObjectStore::list`]), pass it via
+/// [`Self::from_meta`] or [`Self::with_size`] so [`AsyncReadAt::size`] performs
+/// no I/O and tail reads use a bounded range.
 ///
-/// `ObjectStoreReader` uses 1 method of [`ObjectStore`]:
-/// [`ObjectStore::get_opts`] (with `head = true` for size lookups,
-/// [`GetRange::Bounded`] for range reads, and [`GetRange::Suffix`] for tail
-/// reads when size is unknown).
+/// # Mapping to `object_store`
 ///
-/// It adjusts a few differences between [`ObjectStore::get_opts`] and
+/// Every operation dispatches through [`ObjectStore::get_opts`] (with
+/// `head = true` for size lookups, [`GetRange::Bounded`] for range reads, and
+/// [`GetRange::Suffix`] for tail reads when the size is unknown), reconciling
+/// a few behavioral differences between [`ObjectStore::get_opts`] and
 /// [`AsyncReadAt`]:
 ///
 /// ## Zero-length ranges
 ///
 /// [`GetRange::Bounded`] rejects empty ranges (`start == end`), whereas
 /// [`AsyncReadAt::read_at`] returns empty bytes when `end <= size` and
-/// `UnexpectedEof` otherwise. Empty ranges are checked against cached size or a
-/// `HEAD` request (`head = true`).
+/// [`ErrorKind::UnexpectedEof`] otherwise. Empty ranges are checked against the
+/// cached size or a `HEAD` request (`head = true`).
 ///
 /// ## EOF clamping
 ///
 /// [`GetRange::Bounded`] clamps `end > size` to the remainder of the object
 /// instead of failing, whereas [`AsyncReadAt::read_at`] requires the exact
-/// requested length or `UnexpectedEof`. Every range read checks both
-/// `meta.size` and the returned byte count.
+/// requested length or [`ErrorKind::UnexpectedEof`]. Every range read checks
+/// both `meta.size` and the returned byte count.
 ///
 /// ## Suffix reads
 ///
-/// [`GetRange::Suffix`]`(0)` formats as `bytes=-0`, which some HTTP stores
-/// reject, so `read_suffix(0)` resolves the size via `HEAD` (or cached size)
-/// and returns empty bytes. When the object size is already known,
-/// `read_suffix` issues a bounded tail range instead of a suffix request.
+/// A zero-length [`GetRange::Suffix`] formats as `bytes=-0`, which some HTTP
+/// stores reject, so [`AsyncReadAt::read_suffix`] with length `0` resolves the
+/// size via `HEAD` (or cached size) and returns empty bytes. When the object
+/// size is already known, [`AsyncReadAt::read_suffix`] issues a bounded tail
+/// range instead of a suffix request.
 ///
 /// ## Multi-range dispatch
 ///

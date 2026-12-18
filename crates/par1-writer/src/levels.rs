@@ -1,5 +1,16 @@
 //! Definition and repetition levels and row-to-leaf slot mappings produced when
 //! shredding nested columns for writing.
+//!
+//! When [`shred_column`](crate::shred_column) (or
+//! [`shred_column_into`](crate::shred_column_into)) shreds a nested struct,
+//! list, fixed-size list, or map column, each resulting
+//! [`WriteLeaf`](crate::WriteLeaf) carries a shared [`Levels`] alongside its
+//! leaf payload (flat columns have `WriteLeaf::levels() == None`). Each
+//! [`Levels`] pairs Parquet definition and repetition level arrays with the
+//! chain of parent-to-child [`Layer`] mappings ([`ListOffsets`] or fixed
+//! strides) so [`ColumnEncoder`](crate::ColumnEncoder) can locate row ranges
+//! via [`Levels::level`] and [`Levels::slot`] while splitting pages and row
+//! groups without re-traversing nested containers.
 
 use std::sync::{Arc, OnceLock};
 

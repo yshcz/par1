@@ -1,5 +1,40 @@
-//! Bidirectional Arrow ↔ Parquet schema conversion: [`mod@write`] (Arrow → Parquet)
-//! and [`read`] (Parquet → Arrow).
+//! Bidirectional Arrow <-> Parquet schema conversion and IR schema helpers.
+//!
+//! - [`mod@write`] (Arrow -> Parquet): converts an Arrow `Schema` into a
+//!   Parquet [`SchemaDescriptor`](par1_format::schema::SchemaDescriptor) via
+//!   [`arrow_to_parquet_schema`] and optionally serializes the Arrow schema
+//!   into `ARROW:schema` footer metadata via [`embed_arrow_schema`] (requires
+//!   the `ipc` feature).
+//! - [`read`] (Parquet -> Arrow): derives an Arrow schema and per-field
+//!   assembly trees ([`ArrowSchemaMapping`]) from Parquet metadata via
+//!   [`parquet_to_arrow`] (optionally applying embedded `ARROW:schema` hints
+//!   when the `ipc` feature is enabled) or maps onto a caller-requested schema
+//!   via [`parquet_to_arrow_requested`].
+//! - Direct IR-to-Arrow translation: [`schema_to_arrow`] and [`type_to_arrow`]
+//!   translate `par1-ir` schemas and types directly to Arrow.
+//!
+//! # Example
+//!
+//! ```
+//! use arrow_schema::{DataType, Field, Schema};
+//! use par1_arrow::schema::{
+//!     ArrowSchemaOptions, arrow_to_parquet_schema, parquet_to_arrow,
+//! };
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let arrow_schema = Schema::new(vec![
+//!     Field::new("id", DataType::Int64, false),
+//!     Field::new("name", DataType::Utf8, true),
+//! ]);
+//! let parquet_schema = arrow_to_parquet_schema(&arrow_schema, false, None)?;
+//! let mapping = parquet_to_arrow(&parquet_schema, None, &ArrowSchemaOptions::default())?;
+//!
+//! assert_eq!(mapping.schema().fields().len(), 2);
+//! assert_eq!(mapping.schema().field(0).data_type(), &DataType::Int64);
+//! assert_eq!(mapping.schema().field(1).data_type(), &DataType::Utf8);
+//! # Ok(())
+//! # }
+//! ```
 
 pub(crate) mod arrow_to_ir;
 pub(crate) mod depth;

@@ -30,10 +30,14 @@ pub type IoFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'stat
 /// coupling.
 pub type WriteFuture<'a, T = ()> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
 
-/// What a source tells the reader about its storage.
+/// Storage latency and batching characteristics advertised by a source to
+/// `par1`'s read scheduler.
 ///
-/// The presets balance the number of reads against the bytes read. A source
-/// with different costs can start from a preset and override fields:
+/// The scheduler uses these hints to coalesce nearby byte ranges, bound
+/// overread, split oversized fetches, cap in-flight concurrency, size the
+/// initial footer tail read, and bypass scheduling for in-memory buffers.
+/// Start from [`Self::LOCAL`], [`Self::REMOTE`], or [`Self::IN_MEMORY`] and
+/// override individual fields when a storage backend has different costs:
 ///
 /// ```
 /// # use par1_io::IoHints;
@@ -189,16 +193,50 @@ impl IoHints {
 /// Dyn-compatible. Implemented for [`Bytes`] (memory, or an mmap through
 /// [`Bytes::from_owner`]), [`std::fs::File`], and for `&R`, [`Arc<R>`] and
 /// [`Box<R>`] of a source `R`.
+///
+/// # Example
+///
+/// ```
+/// use std::io;
+/// use std::ops::Range;
+/// use bytes::Bytes;
+/// use par1_io::ReadAt;
+///
+/// struct MemSource(Bytes);
+///
+/// impl ReadAt for MemSource {
+///     fn size(&self) -> io::Result<u64> {
+///         Ok(self.0.len() as u64)
+///     }
+///
+///     fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
+///         if range.start > range.end {
+///             return Err(io::Error::from(io::ErrorKind::InvalidInput));
+///         }
+///         if range.end > self.0.len() as u64 {
+///             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+///         }
+///         Ok(self.0.slice(range.start as usize..range.end as usize))
+///     }
+/// }
+///
+/// let source = MemSource(Bytes::from_static(b"PAR1dataPAR1"));
+/// assert_eq!(source.size().unwrap(), 12);
+/// assert_eq!(&source.read_at(4..8).unwrap()[..], b"data");
+/// ```
 pub trait ReadAt: Send + Sync {
     /// The length of the source in bytes.
     fn size(&self) -> io::Result<u64>;
 
     /// Reads exactly the bytes of `range`.
     ///
-    /// A range that ends past the end of the source, or a short read, is an
-    /// error of kind [`UnexpectedEof`](io::ErrorKind::UnexpectedEof); a range
-    /// whose start is after its end is one of kind
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput). Neither panics.
+    /// A range that ends past the end of the source, or a short read, returns
+    /// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof); a range whose start is
+    /// after its end returns [`InvalidInput`](io::ErrorKind::InvalidInput). An
+    /// empty range (`range.start == range.end`) returns an empty [`Bytes`]
+    /// buffer when `range.end <= size` and
+    /// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) when `range.end > size`.
+    /// Neither error case panics.
     fn read_at(&self, range: Range<u64>) -> io::Result<Bytes>;
 
     /// Reads several ranges, returning one buffer per range in the same
@@ -216,10 +254,46 @@ pub trait ReadAt: Send + Sync {
 
 /// A source of positioned, asynchronous reads.
 ///
-/// Every method takes `&self` and returns a `'static` future, so that many
-/// requests can be in flight at once and the caller can spawn them on an
-/// I/O runtime. Dyn-compatible. Implemented for [`Arc<R>`] and [`Box<R>`]
-/// of a source `R`.
+/// Requests borrow `&self` only to create a `'static` [`IoFuture`]. You can
+/// run several requests concurrently and spawn each one on an I/O runtime.
+/// [`Arc<R>`] and [`Box<R>`] forward requests to the underlying source.
+///
+/// # Example
+///
+/// ```
+/// use std::io;
+/// use std::ops::Range;
+/// use std::sync::Arc;
+/// use bytes::Bytes;
+/// use par1_io::{AsyncReadAt, IoFuture, ReadAt};
+///
+/// struct SharedMem(Arc<Bytes>);
+///
+/// impl AsyncReadAt for SharedMem {
+///     fn size(&self) -> IoFuture<u64> {
+///         let data = Arc::clone(&self.0);
+///         Box::pin(async move { Ok(data.len() as u64) })
+///     }
+///
+///     fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+///         let data = Arc::clone(&self.0);
+///         Box::pin(async move { data.read_at(range) })
+///     }
+/// }
+///
+/// async fn example() -> io::Result<()> {
+///     let source = SharedMem(Arc::new(Bytes::from_static(b"PAR1dataPAR1")));
+///     assert_eq!(source.size().await?, 12);
+///     assert_eq!(&source.read_at(4..8).await?[..], b"data");
+///     Ok(())
+/// }
+/// # let mut future = std::pin::pin!(example());
+/// # let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// # match future.as_mut().poll(&mut cx) {
+/// #     std::task::Poll::Ready(result) => result.unwrap(),
+/// #     std::task::Poll::Pending => panic!("in-memory I/O should be ready"),
+/// # }
+/// ```
 pub trait AsyncReadAt: Send + Sync + 'static {
     /// The length of the source in bytes.
     fn size(&self) -> IoFuture<u64>;
@@ -252,19 +326,71 @@ pub trait AsyncReadAt: Send + Sync + 'static {
     }
 }
 
-/// A sequential, asynchronous byte sink.
+/// A sequential, asynchronous byte sink accepting owned [`Bytes`] chunks.
 ///
-/// Only [`Self::write`] and [`Self::complete`] are required; [`Self::flush`]
-/// and [`Self::abort`] default to no-ops. No blanket implementation for third-
-/// party async-write traits is provided, keeping forwarding implementations for
-/// `&mut W` and [`Box<W>`] coherent and free of runtime dependencies.
+/// Append buffers in order with [`Self::write`]. An empty buffer is a
+/// no-op on an open sink. Call [`Self::flush`] to drain buffered work,
+/// [`Self::complete`] to publish the output, or [`Self::abort`] to discard
+/// incomplete state after an error or cancellation.
 ///
-/// Dyn-compatible. Implemented for [`Vec<u8>`], `&mut W`, and [`Box<W>`].
+/// Implement [`Self::write`] and [`Self::complete`] for your storage backend.
+/// The default [`Self::flush`] and [`Self::abort`] implementations do nothing.
+/// After completion or abort, stop writing to the sink. Multipart uploaders
+/// can reject further calls even though [`Vec<u8>`] accepts them.
+///
+/// The trait is dyn-compatible. `&mut W` and [`Box<W>`] forward operations
+/// to the underlying sink.
+///
+/// # Example
+///
+/// ```
+/// use bytes::Bytes;
+/// use par1_io::{AsyncWriteSink, WriteFuture};
+///
+/// struct MemSink {
+///     buf: Vec<u8>,
+///     committed: bool,
+/// }
+///
+/// impl AsyncWriteSink for MemSink {
+///     fn write(&mut self, buf: Bytes) -> WriteFuture<'_, ()> {
+///         Box::pin(async move {
+///             self.buf.extend_from_slice(&buf);
+///             Ok(())
+///         })
+///     }
+///
+///     fn complete(&mut self) -> WriteFuture<'_, ()> {
+///         Box::pin(async move {
+///             self.committed = true;
+///             Ok(())
+///         })
+///     }
+/// }
+///
+/// async fn example() -> std::io::Result<()> {
+///     let mut sink = MemSink { buf: Vec::new(), committed: false };
+///     sink.write(Bytes::from_static(b"PAR1")).await?;
+///     sink.complete().await?;
+///     assert!(sink.committed);
+///     assert_eq!(sink.buf, b"PAR1");
+///     Ok(())
+/// }
+/// # let mut future = std::pin::pin!(example());
+/// # let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// # match future.as_mut().poll(&mut cx) {
+/// #     std::task::Poll::Ready(result) => result.unwrap(),
+/// #     std::task::Poll::Pending => panic!("in-memory I/O should be ready"),
+/// # }
+/// ```
 pub trait AsyncWriteSink: Send {
     /// Appends `buf` to the sink in order.
     ///
-    /// Implementations may buffer bytes, dispatch background uploads (such as
-    /// multipart upload parts), and apply backpressure before resolving.
+    /// An empty `buf` is a valid no-op on an open sink (stateful sinks may
+    /// still return an error if the sink has already failed, completed, or
+    /// aborted). Implementations may buffer bytes, dispatch background uploads
+    /// (such as multipart upload parts), and apply backpressure before
+    /// resolving.
     fn write(&mut self, buf: Bytes) -> WriteFuture<'_, ()>;
 
     /// Flushes any remaining buffered bytes and commits or publishes the output
@@ -272,7 +398,9 @@ pub trait AsyncWriteSink: Send {
     ///
     /// Takes `&mut self` rather than `self` so callers can inspect sink state
     /// afterwards via `AsyncParquetWriter::finish_into_inner` (such as an
-    /// object store `PutResult` ETag).
+    /// object store `PutResult` ETag). Stateful sinks reject further
+    /// [`Self::write`], [`Self::flush`], [`Self::complete`], or [`Self::abort`]
+    /// calls once completion succeeds.
     fn complete(&mut self) -> WriteFuture<'_, ()>;
 
     /// Flushes buffered bytes or awaits in-flight uploads without committing or
@@ -285,7 +413,10 @@ pub trait AsyncWriteSink: Send {
     /// example, aborting an in-progress multipart upload). Defaults to a no-op.
     ///
     /// Must remain safe to call after a prior [`Self::write`], [`Self::flush`],
-    /// or [`Self::complete`] error.
+    /// or [`Self::complete`] error. After an abort succeeds, stateful sinks
+    /// reject subsequent [`Self::write`], [`Self::flush`], and
+    /// [`Self::complete`] calls and treat repeated [`Self::abort`] calls as
+    /// no-ops.
     fn abort(&mut self) -> WriteFuture<'_, ()> {
         Box::pin(ready(Ok(())))
     }
@@ -333,7 +464,8 @@ impl ReadAt for Bytes {
 /// buffer per range. The range is checked against the file's current length
 /// before allocating so reads past the end fail with
 /// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) without reserving memory;
-/// concurrent truncation also reports `UnexpectedEof` on the short read. On
+/// concurrent truncation also reports
+/// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) on the short read. On
 /// Windows a read moves the file cursor.
 impl ReadAt for File {
     fn size(&self) -> io::Result<u64> {

@@ -1,4 +1,65 @@
-//! Typed sync and async row writers and one-line helpers backed by `par1-row`.
+//! Write Rust structs to Parquet files.
+//!
+//! # Choosing an entry point
+//!
+//! - Use [`write_file`], [`write_to_vec`], or [`write_to_bytes`] to write
+//!   a slice of rows in one call.
+//! - Use [`RowWriter`] or [`AsyncRowWriter`] to write rows incrementally
+//!   with `write`, `write_slice`, or `write_iter`.
+//!
+//! # Batches and writer options
+//!
+//! The writer collects up to [`DEFAULT_ROW_BATCH_SIZE`] rows at a time.
+//! Set `with_batch_size` to change this threshold. Each batch feeds the
+//! underlying Parquet writer directly through reusable [`WriteLeaf`] buffers.
+//! A row group can span multiple batches.
+//!
+//! `try_new` and `create_path` use [`write_options::<T>()`](write_options)
+//! to apply the type's column settings and `sort_by` metadata. The writer
+//! records the declared sort order and expects the input to be sorted.
+//! When calling `try_new_with` or `create_path_with`, start with
+//! `write_options::<T>()` to preserve these settings.
+//!
+//! # Flushing and finalization
+//!
+//! - `flush_batch()` sends staged rows to the Parquet writer. The configured
+//!   row and byte limits can still trigger a row group boundary.
+//! - `flush_row_group()` sends staged rows and closes the current row group.
+//! - `flush()` drains encoded bytes to the sink. Staged rows and the current
+//!   row group stay open.
+//! - `finish()` and `finish_into_inner()` consume the writer, write remaining
+//!   rows and the footer, and commit the async sink. Use `finish_into_inner()`
+//!   to recover the sink. Dropping the writer skips finalization.
+//! - Call [`AsyncRowWriter::abort`] to discard an incomplete async write
+//!   while you still own the writer.
+//!
+//! # Example
+//!
+//! ```
+//! # #[cfg(all(feature = "writer", feature = "derive"))]
+//! # fn main() -> par1_row::Result<()> {
+//! use par1_row::ParquetRow;
+//! use par1_row::writer::{RowWriter, write_options};
+//!
+//! #[derive(ParquetRow)]
+//! #[parquet(crate = "par1_row")]
+//! struct Metric {
+//!     ts: i64,
+//!     value: f64,
+//! }
+//!
+//! let opts = write_options::<Metric>().with_max_row_group_rows(Some(1024));
+//! let mut writer = RowWriter::<Metric, _>::try_new_with(Vec::new(), opts)?;
+//! writer.write(&Metric { ts: 1, value: 0.5 })?;
+//! writer.write_slice(&[Metric { ts: 2, value: 1.5 }])?;
+//! let (meta, buf) = writer.finish_into_inner()?;
+//! assert_eq!(meta.file_metadata().num_rows(), 2);
+//! assert!(!buf.is_empty());
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "writer", feature = "derive")))]
+//! # fn main() {}
+//! ```
 
 use std::fmt;
 use std::fs::File;
@@ -23,6 +84,11 @@ use crate::{DEFAULT_ROW_BATCH_SIZE, ParquetSchema, ParquetWrite, RowBatchBuilder
 /// Builds [`WriteOptions`] pre-populated with every field-level compression,
 /// encoding, dictionary, bloom filter, statistics, and container `sort_by`
 /// attribute declared on `T`.
+///
+/// Container `#[parquet(sort_by(...))]` attributes populate Parquet row-group
+/// `sorting_columns` metadata only (skipping any path that does not resolve to
+/// a Parquet leaf column). The writer does not sort rows; callers must write
+/// rows already ordered as declared.
 pub fn write_options<T: ParquetSchema>() -> WriteOptions {
     let mut opts = WriteOptions::new();
     for setting in T::column_settings() {
@@ -191,8 +257,13 @@ pub fn write_to_bytes<T: ParquetWrite>(rows: &[T]) -> Result<Bytes> {
     write_to_vec(rows).map(Bytes::from)
 }
 
-/// Synchronous typed Parquet writer buffering rows into internal columnar
-/// batches before encoding through [`ParquetWriter`].
+/// Synchronous typed Parquet writer staging rows into `T::BatchBuilder`
+/// before shredding and encoding through [`ParquetWriter`].
+///
+/// Stages up to [`DEFAULT_ROW_BATCH_SIZE`] rows per internal flush by default
+/// (override with [`Self::with_batch_size`]). Call [`Self::finish`] or
+/// [`Self::finish_into_inner`] to flush remaining rows and write the Parquet
+/// footer; dropping a `RowWriter` without finishing leaves an incomplete file.
 pub struct RowWriter<T: ParquetWrite, W> {
     writer: ParquetWriter<W>,
     stage: RowStage<T>,
@@ -216,6 +287,9 @@ impl<T: ParquetWrite> RowWriter<T, File> {
     }
 
     /// Creates a new file at `path` configured with explicit `options`.
+    ///
+    /// Start from [`write_options::<T>()`](write_options) to keep field
+    /// attributes while overriding file-level settings.
     pub fn create_path_with(path: impl AsRef<Path>, options: WriteOptions) -> Result<Self> {
         Self::try_new_with(File::create(path)?, options)
     }
@@ -298,8 +372,8 @@ impl<T: ParquetWrite, W: Write> RowWriter<T, W> {
         self.writer.flush_row_group()
     }
 
-    /// Flushes gathered bytes to the underlying sink without closing the
-    /// row group.
+    /// Flushes gathered bytes to the underlying sink without flushing
+    /// [`Self::pending_rows`] or closing the current row group.
     pub fn flush(&mut self) -> Result<()> {
         self.writer.flush()
     }
@@ -340,8 +414,15 @@ impl<T: ParquetWrite, W: Write> RowWriter<T, W> {
     }
 }
 
-/// Asynchronous typed Parquet writer buffering rows into internal columnar
-/// batches before streaming through [`AsyncParquetWriter`].
+/// Asynchronous typed Parquet writer staging rows into `T::BatchBuilder`
+/// before shredding and streaming through [`AsyncParquetWriter`].
+///
+/// Stages up to [`DEFAULT_ROW_BATCH_SIZE`] rows per internal flush by default
+/// (override with [`Self::with_batch_size`]). Call [`Self::finish`] or
+/// [`Self::finish_into_inner`] to flush remaining rows, write the footer, and
+/// commit the sink, or [`Self::abort`] to discard an incomplete write. Both
+/// `finish` methods attempt a best-effort abort if flushing or finalizing
+/// fails.
 pub struct AsyncRowWriter<T: ParquetWrite, W> {
     writer: AsyncParquetWriter<W>,
     stage: RowStage<T>,
@@ -366,6 +447,9 @@ impl<T: ParquetWrite, W: AsyncWriteSink> AsyncRowWriter<T, W> {
 
     /// Creates an async writer targeting `sink` with explicit `options`.
     /// Performs no I/O.
+    ///
+    /// Start from [`write_options::<T>()`](write_options) to keep field
+    /// attributes while overriding file-level settings.
     pub fn try_new_with(sink: W, options: WriteOptions) -> Result<Self> {
         let writer = AsyncParquetWriter::try_new_with(sink, Arc::new(T::schema()), options)?;
         Ok(Self {
@@ -430,7 +514,8 @@ impl<T: ParquetWrite, W: AsyncWriteSink> AsyncRowWriter<T, W> {
         self.writer.flush_row_group().await
     }
 
-    /// Flushes gathered bytes to the sink without closing the row group.
+    /// Flushes gathered bytes to the sink without flushing
+    /// [`Self::pending_rows`] or closing the current row group.
     pub async fn flush(&mut self) -> Result<()> {
         self.writer.flush().await
     }

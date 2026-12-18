@@ -2,8 +2,8 @@
 //! dispatch via [`dispatch_tiers!`].
 //!
 //! Each kernel lists only the capability tokens it specializes against,
-//! ending in [`Baseline`]. On `x86_64`, `Avx2FastBmi2` is always gated on
-//! `crate::cpu::has_fast_bmi2` so processors with microcoded `pext`/`pdep`
+//! ending in [`Baseline`]. On `x86_64`, `Avx2FastBmi2` checks for fast
+//! (non-microcoded) hardware BMI2 so processors with microcoded `pext`/`pdep`
 //! stay on the non-BMI2 path. On non-`x86_64` targets only [`Baseline`] is
 //! compiled and executed.
 
@@ -30,8 +30,8 @@ pub trait CpuToken: sealed::Sealed + Copy + Send + Sync + 'static {
     /// enabled.
     const HAS_AVX2: bool = false;
 
-    /// Whether `x86_64` fast (non-microcoded) `bmi2` is certified enabled via
-    /// `crate::cpu::has_fast_bmi2`.
+    /// Whether `x86_64` fast (non-microcoded) hardware `bmi2` is certified
+    /// enabled.
     const HAS_FAST_BMI2: bool = false;
 
     /// Returns the paired [`BitOps`] capability token without re-checking CPU
@@ -197,15 +197,15 @@ impl CpuToken for Avx2Popcnt {
 }
 
 /// `x86_64` capability witness certifying hardware `avx2`, `popcnt`, and fast
-/// (non-microcoded) `bmi2` checked through `crate::cpu::has_fast_bmi2`.
+/// (non-microcoded) `bmi2`.
 #[cfg(target_arch = "x86_64")]
 #[derive(Debug, Clone, Copy)]
 pub struct Avx2FastBmi2(Bmi2BitOps);
 
 #[cfg(target_arch = "x86_64")]
 impl Avx2FastBmi2 {
-    /// Returns a witness when `avx2`, `popcnt`, and `crate::cpu::has_fast_bmi2`
-    /// all report support.
+    /// Returns a witness when `avx2`, `popcnt`, and fast (non-microcoded)
+    /// `bmi2` all report support.
     #[inline]
     #[must_use]
     pub fn detect() -> Option<Self> {

@@ -4,9 +4,26 @@
 //! ([`RleBoolEncoder`], [`RleBoolDecoder`], [`RleBoolState`],
 //! [`BoundRleBool`]).
 //!
-//! The input is split into groups of 8 values from the start of each bit-packed run. A
-//! group holding a single value starts an RLE run that extends over every following
-//! copy of the value; other groups are bit-packed.
+//! The input is split into groups of 8 values from the start of each bit-packed
+//! run. A group holding a single value starts an RLE run that extends over
+//! every following copy of the value; other groups are bit-packed.
+//!
+//! # Example
+//!
+//! ```
+//! use par1_kernel::rle::{HybridDecoder, encode_hybrid, key_bit_width};
+//!
+//! let input = [0_u32, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 2, 1];
+//! let bw = key_bit_width(4);
+//! let mut encoded = Vec::new();
+//! encode_hybrid(&input, bw, &mut encoded)?;
+//!
+//! let mut dec = HybridDecoder::new(&encoded, bw)?;
+//! let mut decoded = Vec::new();
+//! dec.decode(input.len(), &mut decoded)?;
+//! assert_eq!(decoded, input);
+//! # Ok::<(), par1_format::errors::ParquetError>(())
+//! ```
 
 pub mod boolean;
 mod decode;

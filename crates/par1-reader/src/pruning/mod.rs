@@ -1,7 +1,13 @@
 //! Metadata-based pruning helpers for callers implementing custom row-group
-//! or page skipping: converting Parquet min/max/null statistics into native
-//! columns ([`StatisticsConverter`], [`StatisticsTrustPolicy`]) and probing
-//! Split Block Bloom Filters ([`check_bloom_filter`]).
+//! or page skipping or inspecting Parquet statistics directly.
+//!
+//! Normal reads configured with
+//! [`ReadOptions::with_filter`](crate::ReadOptions::with_filter) run
+//! statistics, bloom-filter, and page-index pruning automatically inside
+//! [`FileDecoder`](crate::FileDecoder). Use this module when you want to
+//! convert Parquet min/max/null/exactness statistics into native [`IrColumn`]s
+//! ([`StatisticsConverter`], [`StatisticsTrustPolicy`]) or probe Split Block
+//! Bloom Filters ([`check_bloom_filter`]) yourself.
 
 pub(crate) mod bloom;
 pub(crate) mod page_index;
@@ -52,26 +58,38 @@ fn counts_column(counts: Vec<Option<u64>>) -> Result<IrColumn> {
     )?)
 }
 
-/// Which min/max statistics a [`StatisticsConverter`] trusts.
+/// Which legacy row-group min/max statistics a [`StatisticsConverter`] trusts.
+///
+/// Applies to deprecated row-group `min`/`max` fields only; modern
+/// `min_value`/`max_value` fields and page-level
+/// [`ColumnIndex`](par1_format::metadata::ColumnIndex) bounds always follow
+/// the footer's `column_orders` and are unaffected by this policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StatisticsTrustPolicy {
-    /// The specification's rules and the known writer bugs: no deprecated
-    /// `min`/`max` for unsigned and binary types, the `created_by` checks
-    /// of PARQUET-251 and PARQUET-686, no `INT96` order.
+    /// Enforces the Parquet specification and known legacy writer workarounds:
+    /// rejects deprecated `min`/`max` bounds from older `parquet-mr` versions
+    /// that reused mutable byte buffers in place and corrupted binary min/max
+    /// values (PARQUET-251), rejects deprecated `min`/`max` on unsigned
+    /// integers, strings, binaries, and fixed-length decimals where older
+    /// writers used signed physical comparison instead of the column's logical
+    /// sort order (PARQUET-686, except when `min == max` and not affected by
+    /// buffer-reuse corruption), and rejects `INT96` columns (which have no
+    /// defined sort order).
     #[default]
     SpecCompliant,
-    /// Whatever the column order allows, without `created_by` checks.
+    /// Trusts whatever the column order allows, skipping `created_by`
+    /// writer-version corruption checks on deprecated `min`/`max` statistics.
     IgnoreWriterWorkarounds,
 }
 
-/// Turns the statistics of one leaf column into native columns, one entry per
-/// row group or page, for a caller's own pruning.
+/// Turns the statistics of one leaf column into native [`IrColumn`]s, one entry
+/// per row group or page, for custom pruning or metadata inspection.
 ///
 /// Min and max values are returned as NULL wherever the file omits them,
 /// records them with an untrusted or undefined column order, or fails the
-/// configured [`StatisticsTrustPolicy`]. For `Dictionary(K, V)` columns,
-/// min/max columns use the value type `V`.
+/// configured [`StatisticsTrustPolicy`]. For [`IrType::Dict`] columns, min/max
+/// columns use the dictionary's value type.
 #[derive(Debug, Clone, Copy)]
 pub struct StatisticsConverter<'a> {
     metadata: &'a PreparedMetadata,
@@ -168,7 +186,8 @@ impl<'a> StatisticsConverter<'a> {
         self.row_group_bounds(row_groups, false)
     }
 
-    /// The null count of each of `row_groups`; NULL where unknown (or `0` when
+    /// The null count of each of `row_groups` as an [`IrType::UInt64`] column;
+    /// NULL where unknown (or `0` when
     /// [`Self::with_missing_null_counts_as_zero`] is `true`).
     pub fn row_group_null_counts(&self, row_groups: &[usize]) -> Result<IrColumn> {
         let mut counts = Vec::with_capacity(row_groups.len());
@@ -184,7 +203,8 @@ impl<'a> StatisticsConverter<'a> {
         counts_column(counts)
     }
 
-    /// The distinct count of each of `row_groups`; NULL where unknown.
+    /// The distinct count of each of `row_groups` as an [`IrType::UInt64`]
+    /// column; NULL where unknown.
     pub fn row_group_distinct_counts(&self, row_groups: &[usize]) -> Result<IrColumn> {
         let mut counts = Vec::with_capacity(row_groups.len());
         for &rg in row_groups {
@@ -198,32 +218,40 @@ impl<'a> StatisticsConverter<'a> {
         counts_column(counts)
     }
 
-    /// Whether the minimum of each of `row_groups` is a value of the column
-    /// (not a bound); NULL where unknown or untrusted.
+    /// Whether the minimum of each of `row_groups` is an exact value of the
+    /// column (rather than a widened or truncated bound) as an
+    /// [`IrType::Boolean`] column; NULL where unknown or untrusted.
     pub fn row_group_is_min_exact(&self, row_groups: &[usize]) -> Result<IrColumn> {
         self.row_group_exactness(row_groups, true)
     }
 
-    /// Whether the maximum of each of `row_groups` is a value of the column
-    /// (not a bound); NULL where unknown or untrusted.
+    /// Whether the maximum of each of `row_groups` is an exact value of the
+    /// column (rather than a widened or truncated bound) as an
+    /// [`IrType::Boolean`] column; NULL where unknown or untrusted.
     pub fn row_group_is_max_exact(&self, row_groups: &[usize]) -> Result<IrColumn> {
         self.row_group_exactness(row_groups, false)
     }
 
-    /// The minimum of each page of `row_group`, from the page index; `None`
-    /// without one.
+    /// The minimum of each page of `row_group`, from the loaded page index;
+    /// `None` without one.
+    ///
+    /// Page-level bounds always follow the footer's modern `column_orders`
+    /// rather than [`StatisticsTrustPolicy`].
     pub fn page_mins(&self, row_group: usize) -> Result<Option<IrColumn>> {
         self.page_bounds(row_group, true)
     }
 
-    /// The maximum of each page of `row_group`, from the page index; `None`
-    /// without one.
+    /// The maximum of each page of `row_group`, from the loaded page index;
+    /// `None` without one.
+    ///
+    /// Page-level bounds always follow the footer's modern `column_orders`
+    /// rather than [`StatisticsTrustPolicy`].
     pub fn page_maxes(&self, row_group: usize) -> Result<Option<IrColumn>> {
         self.page_bounds(row_group, false)
     }
 
-    /// The null count of each page of `row_group`, from the page index;
-    /// `None` without one.
+    /// The null count of each page of `row_group` as an [`IrType::UInt64`]
+    /// column, from the loaded column index; `None` without one.
     pub fn page_null_counts(&self, row_group: usize) -> Result<Option<IrColumn>> {
         let _ = self.row_group(row_group)?;
         let Some(ci) = self
@@ -248,8 +276,8 @@ impl<'a> StatisticsConverter<'a> {
         counts_column(counts).map(Some)
     }
 
-    /// The row count of each page of `row_group`, from the offset index;
-    /// `None` without one.
+    /// The row count of each page of `row_group` as an [`IrType::UInt64`]
+    /// column, from the loaded offset index; `None` without one.
     pub fn page_row_counts(&self, row_group: usize) -> Result<Option<IrColumn>> {
         let rg_meta = self.row_group(row_group)?;
         let Some(oi) = self
@@ -388,20 +416,25 @@ impl<'a> StatisticsConverter<'a> {
     }
 }
 
-/// Whether `value` may be in a column chunk with bloom filter `filter`:
-/// `false` proves it is not.
+/// Probes a Split Block Bloom Filter ([`Sbbf`]) to test whether `value`
+/// ([`ScalarValue`]) may be present in a column chunk described by `descr`
+/// ([`ColumnDescriptor`]): `Ok(false)` proves the value is absent.
 ///
-/// The value is encoded in Parquet PLAIN format for `descr.physical_type()`
-/// (`INT32`/`INT64`/`FLOAT`/`DOUBLE` little-endian, `INT96` 12 raw bytes,
-/// `BYTE_ARRAY` raw bytes without a length prefix, `FIXED_LEN_BYTE_ARRAY`
-/// exact `type_length()` bytes) and hashed with xxHash64 (seed 0).
+/// The value is encoded in Parquet PLAIN format for
+/// [`ColumnDescriptor::physical_type`] ([`PhysicalType::INT32`],
+/// [`PhysicalType::INT64`], [`PhysicalType::FLOAT`], and
+/// [`PhysicalType::DOUBLE`] little-endian, [`PhysicalType::INT96`] 12 raw
+/// bytes, [`PhysicalType::BYTE_ARRAY`] raw bytes without a length prefix, and
+/// [`PhysicalType::FIXED_LEN_BYTE_ARRAY`] exact
+/// [`ColumnDescriptor::type_length`] bytes) and hashed with xxHash64 (seed 0).
 ///
 /// For floating-point columns (`FLOAT`, `DOUBLE`, and `FLOAT16`), `NaN`
 /// conservatively returns `Ok(true)`, and `±0.0` dual-probes both `+0.0` and
 /// `-0.0` bit patterns so SQL `-0.0 == +0.0` equality holds.
 ///
-/// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) for `BOOLEAN` columns or if `value`
-/// does not fit `descr`.
+/// Returns
+/// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+/// for [`PhysicalType::BOOLEAN`] columns or if `value` does not fit `descr`.
 pub fn check_bloom_filter(
     filter: &Sbbf,
     value: &ScalarValue,

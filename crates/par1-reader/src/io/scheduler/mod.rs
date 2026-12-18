@@ -5,16 +5,16 @@
 //! Depending on [`IoHints`] and [`IoBudget`], requests and fetches are not
 //! always 1:1:
 //!
-//! - **1 : 0 (declined):** a `Prefetch` exceeds
+//! - 1 : 0 (declined): a `Prefetch` exceeds
 //!   [`IoBudget::max_buffered_bytes`] and is dropped without fetching.
-//! - **1 : 1 (direct):** a standalone request, or every request in
+//! - 1 : 1 (direct): a standalone request, or every request in
 //!   `Mode::Bypass` when [`IoHints::in_memory`] is set.
-//! - **N : 1 (coalesced):** nearby requests merge into one `MergedRead` and
+//! - N : 1 (coalesced): nearby requests merge into one `MergedRead` and
 //!   one [`IoFetch`]; each request receives a zero-copy [`Bytes::slice`].
-//! - **1 : N (split):** a request larger than [`IoHints::max_fetch`] is split
+//! - 1 : N (split): a request larger than [`IoHints::max_fetch`] is split
 //!   into multiple [`IoFetch`]es (dispatched concurrently within budget) and
 //!   copied into one buffer once all pieces arrive.
-//! - **N : M (coalesced + split):** requests contained inside an oversized
+//! - N : M (coalesced + split): requests contained inside an oversized
 //!   request join its `MergedRead` and share its split fetches; each request
 //!   completes as soon as the splits it overlaps have arrived.
 //!
@@ -56,24 +56,24 @@
 //!
 //! # Key Design Invariants
 //!
-//! - **Two modes:** [`IoHints::in_memory`] selects `Mode::Bypass`, skipping
+//! - Two modes: [`IoHints::in_memory`] selects `Mode::Bypass`, skipping
 //!   merging, splitting, and byte budgets to emit one [`IoFetch`] per request.
 //!   All other sources use `Mode::Coalescing` (shown above).
-//! - **Failure isolation:** `Required` requests always precede `Prefetch` and
+//! - Failure isolation: `Required` requests always precede `Prefetch` and
 //!   may absorb prefetches *contained* inside their span, but a prefetch never
-//!   extends a required span—so an error outside the required range cannot fail
-//!   a required request.
-//! - **On-demand splitting:** an oversized request (up to `u64::MAX` bytes)
+//!   extends a required span, so an error outside the required range cannot
+//!   fail a required request.
+//! - On-demand splitting: an oversized request (up to `u64::MAX` bytes)
 //!   would allocate billions of entries if expanded upfront. Instead,
 //!   `MergedRead` stores only its byte `Extent` and a `next_split` cursor,
 //!   producing one split [`IoFetch`] per free concurrency slot in
 //!   `next_fetches()`.
-//! - **Zero-copy single splits:** a request covered by a single split slices
+//! - Zero-copy single splits: a request covered by a single split slices
 //!   straight from the incoming [`Bytes`] without storing it. Only a request
 //!   spanning multiple splits retains a `CompletedSplit` (dropped as soon as
 //!   its `remaining` waiter count hits zero) and copies those pieces into one
 //!   contiguous buffer once all arrive.
-//! - **Byte accounting (`committed_bytes = in_flight_bytes + held_bytes`):**
+//! - Byte accounting (`committed_bytes = in_flight_bytes + held_bytes`):
 //!   internal sums use `u128` so large overlapping ranges never overflow.
 //!   Prefetch admission checks `buffered_bytes + committed_bytes` against
 //!   [`IoBudget::max_buffered_bytes`], so undispatched or partially assembled
@@ -88,7 +88,7 @@
 //!   ```
 //!
 //!   `(*)` only when a waiter spans multiple splits.
-//! - **Incremental planning:** `PendingQueue` (`by_offset` + `by_prio`) and
+//! - Incremental planning: `PendingQueue` (`by_offset` + `by_prio`) and
 //!   `ready` keep total scheduling cost `O(N log N)` across calls instead of
 //!   rescanning all pending or merged work.
 
@@ -218,14 +218,14 @@ impl Default for IoBudget {
 /// 1. [`enqueue`](Self::enqueue) the requests a decoder drained;
 /// 2. [`next_fetches`](Self::next_fetches) to get the fetches to issue now;
 /// 3. [`complete`](Self::complete) each fetch with its bytes, which yields
-///    `(RequestId, Bytes)` pairs for the decoder, or [`fail`](Self::fail) it,
-///    which yields the requests it served;
+///    `(RequestId, Bytes)` pairs for [`FileDecoder::complete`](crate::FileDecoder::complete),
+///    or [`fail`](Self::fail) it, which yields the requests it served;
 /// 4. [`drain_declined`](Self::drain_declined) the prefetches the scheduler
-///    will not fetch, for the decoder's `decline`.
+///    will not fetch, passing them to [`FileDecoder::decline`](crate::FileDecoder::decline).
 ///
 /// Requests are merged around one initial request at a time, in order of
 /// intent (a [`Required`](IoIntent::Required) request first), then priority,
-/// then offset: the next request in that order merges with its neighbours of
+/// then offset: the next request in that order merges with its neighbors of
 /// the same intent at most [`IoHints::coalesce_gap`] bytes away, while the
 /// merged span stays within [`IoHints::max_fetch`],
 /// [`IoBudget::max_in_flight_bytes`], and
@@ -247,6 +247,84 @@ impl Default for IoBudget {
 /// [`Bytes::slice`] of it; a caller that keeps such a slice in a long-lived
 /// cache should copy it, or it keeps the whole fetch buffer alive. A request
 /// split over several fetches gets a new buffer copied from its splits.
+///
+/// # Example
+///
+/// ```
+/// use bytes::Bytes;
+/// use par1_reader::io::{
+///     IoBudget, IoHints, IoIntent, IoRequest, IoScheduler, RangeKind, RequestId,
+/// };
+///
+/// # fn main() -> par1_reader::Result<()> {
+/// let backing = Bytes::from_static(b"0123456789abcdef");
+/// let hints = IoHints::LOCAL.with_coalesce_gap(4);
+/// let budget = IoBudget::new().with_max_buffered_bytes(10);
+/// let mut scheduler = IoScheduler::new(hints, budget);
+///
+/// let req1 = RequestId::fresh();
+/// let req2 = RequestId::fresh();
+/// let pref = RequestId::fresh();
+/// scheduler.enqueue([
+///     IoRequest {
+///         id: req1,
+///         range: 0..4,
+///         intent: IoIntent::Required,
+///         priority: 0,
+///         kind: RangeKind::DataPage,
+///         row_group: Some(0),
+///         column: Some(0),
+///         page: Some(0),
+///     },
+///     IoRequest {
+///         id: req2,
+///         range: 6..10,
+///         intent: IoIntent::Required,
+///         priority: 1,
+///         kind: RangeKind::DataPage,
+///         row_group: Some(0),
+///         column: Some(0),
+///         page: Some(1),
+///     },
+///     IoRequest {
+///         id: pref,
+///         range: 12..16,
+///         intent: IoIntent::Prefetch,
+///         priority: 2,
+///         kind: RangeKind::DataPage,
+///         row_group: Some(0),
+///         column: Some(1),
+///         page: Some(0),
+///     },
+/// ])?;
+///
+/// // `req1` and `req2` are 2 bytes apart (within the 4-byte coalesce gap) and
+/// // merge into one 0..10 fetch. That 10-byte fetch fills the buffer budget,
+/// // so the separate 4-byte prefetch 12..16 is declined.
+/// let mut fetches = Vec::new();
+/// scheduler.next_fetches(0, &mut fetches);
+/// assert_eq!(fetches.len(), 1);
+/// assert_eq!(fetches[0].range, 0..10);
+///
+/// let mut declined = Vec::new();
+/// scheduler.drain_declined(&mut declined);
+/// assert_eq!(declined, vec![pref]);
+///
+/// let fetch = fetches.pop().unwrap();
+/// let data = backing.slice(fetch.range.start as usize..fetch.range.end as usize);
+/// let mut delivered = Vec::new();
+/// scheduler.complete(fetch.id, data, &mut delivered)?;
+/// delivered.sort_by_key(|(id, _)| *id);
+/// assert_eq!(
+///     delivered,
+///     vec![
+///         (req1, Bytes::from_static(b"0123")),
+///         (req2, Bytes::from_static(b"6789")),
+///     ]
+/// );
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct IoScheduler {
     mode: Mode,
@@ -288,12 +366,13 @@ impl IoScheduler {
 
     /// Appends to `out` the [`IoFetch`]es to issue now.
     ///
-    /// `buffered_bytes` is what the decoder holds already (its
-    /// `memory_usage().buffered_compressed_bytes`). A fetch is dispatched
-    /// while fewer than the concurrency limit are in flight and its bytes
-    /// fit [`IoBudget::max_in_flight_bytes`] (or nothing is in flight).
-    /// A prefetch is merged only once no required request waits, and is
-    /// declined (see [`Self::drain_declined`]) instead of fetched if its
+    /// `buffered_bytes` is what the decoder holds already
+    /// ([`FileDecoder::memory_usage`](crate::FileDecoder::memory_usage)'s
+    /// [`MemoryUsage::buffered_compressed_bytes`](crate::MemoryUsage::buffered_compressed_bytes)).
+    /// A fetch is dispatched while fewer than the concurrency limit are in
+    /// flight and its bytes fit [`IoBudget::max_in_flight_bytes`] (or nothing
+    /// is in flight). A prefetch is merged only once no required request waits,
+    /// and is declined (see [`Self::drain_declined`]) instead of fetched if its
     /// bytes, [`Self::committed_bytes`], and `buffered_bytes` exceed
     /// [`IoBudget::max_buffered_bytes`], or its bytes alone exceed
     /// `max_in_flight_bytes`; prefetches coalesce only as far as the read
@@ -327,9 +406,11 @@ impl IoScheduler {
     /// Reports that the fetch `id` failed, and appends to `out` every
     /// [`IoRequest`] it served, with its intent; the fetch's concurrency slot
     /// and bytes are free again. Those requests are done for the scheduler
-    /// (their ids may be enqueued again); the caller answers each one with its
-    /// decoder's `fail` (or `decline`, for a prefetch). Requests of the same
-    /// merged read that other fetches serve are not affected.
+    /// (their ids may be enqueued again); the caller answers each one with
+    /// [`FileDecoder::fail`](crate::FileDecoder::fail) (or
+    /// [`FileDecoder::decline`](crate::FileDecoder::decline), for a prefetch).
+    /// Requests of the same merged read that other fetches serve are not
+    /// affected.
     ///
     /// Fails, and changes nothing, if `id` is not a fetch in flight.
     pub fn fail(&mut self, id: FetchId, out: &mut Vec<(RequestId, IoIntent)>) -> Result<()> {
@@ -340,8 +421,9 @@ impl IoScheduler {
     }
 
     /// Appends to `out` the prefetch requests the scheduler declined since the
-    /// last call; the decoder learns of them through its `decline`. Their
-    /// ids may be enqueued again.
+    /// last call; forward them to
+    /// [`FileDecoder::decline`](crate::FileDecoder::decline). Their ids may be
+    /// enqueued again.
     pub fn drain_declined(&mut self, out: &mut Vec<RequestId>) {
         if let Mode::Coalescing(state) = &mut self.mode {
             out.append(&mut state.declined);

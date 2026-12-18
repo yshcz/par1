@@ -25,6 +25,12 @@ fn general(message: String) -> ParquetError {
 }
 
 /// A primitive leaf node of a Parquet schema.
+///
+/// Construct with [`Self::builder`], which validates that the physical type,
+/// fixed byte length (`FIXED_LEN_BYTE_ARRAY`), decimal precision/scale,
+/// [`LogicalType`], and legacy [`ConvertedType`] agree, and derives the leaf's
+/// [`SortOrder`]. Wrap inside a [`GroupType`] to form a complete
+/// [`SchemaDescriptor`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrimitiveType {
     name: String,
@@ -132,7 +138,13 @@ impl PrimitiveType {
     }
 }
 
-/// A group node of a Parquet schema (either the root message or a nested group).
+/// A group node of a Parquet schema (either the root message or a nested
+/// group such as a struct, list, or map container).
+///
+/// Construct with [`Self::builder`]. A root message has no [`Repetition`]
+/// (`repetition() == None`), while every nested group carries a `REQUIRED`,
+/// `OPTIONAL`, or `REPEATED` repetition and optional [`LogicalType`] /
+/// [`ConvertedType`] annotation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupType {
     name: String,
@@ -1155,7 +1167,15 @@ impl From<String> for ColumnPath {
     }
 }
 
-/// A leaf column of a schema: its primitive type, path and levels.
+/// Metadata for one flattened leaf column in a [`SchemaDescriptor`]: its
+/// [`PrimitiveType`], dot-separated [`ColumnPath`], and Dremel level bounds.
+///
+/// [`Self::max_def_level`] and [`Self::max_rep_level`] give the maximum
+/// definition and repetition levels encoded in this leaf's pages, and
+/// [`Self::repeated_ancestor_def_level`] gives the definition level of the
+/// nearest repeated ancestor (used when skipping or assembling nested rows).
+/// Convenience accessors delegate physical, logical, decimal, and sort-order
+/// queries to [`Self::primitive`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColumnDescriptor {
     primitive: Arc<PrimitiveType>,
@@ -1283,8 +1303,44 @@ impl ColumnDescriptor {
     }
 }
 
-/// The schema of a file: the root group and a [`ColumnDescriptor`] per leaf,
-/// in depth-first order.
+/// The validated schema of a Parquet file: the root [`GroupType`] paired with
+/// one [`ColumnDescriptor`] per primitive leaf in depth-first order.
+///
+/// Construct from a root group with [`Self::try_new`] (which computes each
+/// leaf's [`ColumnPath`], maximum definition/repetition levels, and repeated
+/// ancestor definition level). Flatten back to Thrift `SchemaElement` entries
+/// via [`Self::schema_elements`], or rebuild a root group from Thrift elements
+/// via [`schema_from_elements`].
+///
+/// # Example
+///
+/// ```
+/// use par1_format::schema::{
+///     GroupType, PrimitiveType, SchemaDescriptor, schema_from_elements,
+/// };
+/// use par1_format::types::{LogicalType, PhysicalType, Repetition};
+///
+/// let id = PrimitiveType::builder("id", PhysicalType::INT64)
+///     .with_repetition(Repetition::REQUIRED)
+///     .build()?;
+/// let tag = PrimitiveType::builder("tag", PhysicalType::BYTE_ARRAY)
+///     .with_repetition(Repetition::OPTIONAL)
+///     .with_logical_type(LogicalType::String)
+///     .build()?;
+/// let root = GroupType::builder("record")
+///     .with_fields(vec![id.into(), tag.into()])
+///     .build()?;
+///
+/// let schema = SchemaDescriptor::try_new(root)?;
+/// assert_eq!(schema.num_columns(), 2);
+/// assert_eq!(schema.column(0).max_def_level(), 0);
+/// assert_eq!(schema.column(1).max_def_level(), 1);
+///
+/// let elements = schema.schema_elements().collect();
+/// let rebuilt = SchemaDescriptor::try_new(schema_from_elements(elements)?)?;
+/// assert_eq!(rebuilt, schema);
+/// # Ok::<(), par1_format::errors::ParquetError>(())
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct SchemaDescriptor {
     root: GroupType,

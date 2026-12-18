@@ -1,4 +1,18 @@
-//! The error type of par1.
+//! Shared error type ([`ParquetError`]), error categories
+//! ([`ParquetErrorKind`]), and [`Result`] alias used across `par1`.
+//!
+//! [`ParquetError`] boxes [`ParquetErrorKind`] behind a single pointer so
+//! `Result<T>` stays pointer-sized on the happy path. Match on
+//! [`ParquetError::kind`] to distinguish truncated prefix reads
+//! ([`ParquetErrorKind::EOF`]), malformed data ([`ParquetErrorKind::General`]),
+//! unimplemented format features ([`ParquetErrorKind::NYI`]), invalid caller
+//! arguments ([`ParquetErrorKind::InvalidInput`]), CRC mismatches
+//! ([`ParquetErrorKind::ChecksumMismatch`]), I/O errors
+//! ([`ParquetErrorKind::Io`]), and wrapped external errors
+//! ([`ParquetErrorKind::External`]).
+//!
+//! Conversions between `ParquetError` and [`std::io::Error`] preserve the
+//! underlying `std::io::Error` when the kind is [`ParquetErrorKind::Io`].
 
 use std::borrow::Cow;
 use std::error::Error;

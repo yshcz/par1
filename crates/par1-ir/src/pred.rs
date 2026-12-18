@@ -1,6 +1,6 @@
 //! Predicate data types shared between `par1-row` (`Col`) and `par1-reader`.
 //!
-//! `par1-reader::filter` re-exports these types directly and implements
+//! `par1_reader::filter` re-exports these types directly and implements
 //! `From<ColFilter> for Filter`, so model crates can build filters that pass
 //! straight into `ReadOptions`.
 

@@ -3,35 +3,38 @@
 //!
 //! A Parquet dictionary-encoded column stores unique values once in a
 //! dictionary page and encodes each data page as a stream of `u32` indices
-//! (RLE / bit-packed via [`crate::rle::BoundHybrid`]). This module turns those indices
-//! back into materialized column buffers across three dictionary layouts:
+//! (RLE / bit-packed via [`crate::rle::BoundHybrid`]). This module turns those
+//! indices back into materialized column buffers across three dictionary
+//! layouts:
 //!
-//! - **Fixed-width primitives** (`&[T]`): naturally-aligned scalars erase to
-//!   `u8`, `u16`, `u32`, `u64`, or `u128` (with unaligned byte-array fallbacks
-//!   for `2, 4, 8, 12, 16, 32`-byte fixed-length types) inside `par1-kernel` so
-//!   semantic aliases share compiled kernels with register-wide branchless
-//!   codegen, using in-register SIMD shuffle tables (`crate::gather_table::lut`:
-//!   AVX2 `vpshufb`/`vpermd`, NEON `vqtbl*`) for small dictionaries and fused
-//!   narrow unpack-and-gather for `W = 1..=8`.
-//! - **Offset byte arrays** ([`OffsetDictionary`]): validated once at
-//!   dictionary load time; gathers copy bytes into `(offsets, values)` buffers
-//!   and stop at a caller-supplied byte limit so batches stay bounded.
-//! - **View byte arrays** ([`ViewDictionary`]): holds prebuilt 16-byte Arrow
+//! - Fixed-width primitives (`&[T]`): naturally aligned scalars erase to `u8`,
+//!   `u16`, `u32`, `u64`, or `u128` (with unaligned byte-array fallbacks for
+//!   `2, 4, 8, 12, 16, 32`-byte fixed-length types) so semantic aliases share
+//!   compiled kernels with register-wide branchless codegen, using in-register
+//!   SIMD shuffle tables (`AVX2` `vpshufb` / `vpermd`, `NEON` `vqtbl*`) for
+//!   small dictionaries and fused narrow unpack-and-gather for `W = 1..=8`.
+//! - Offset byte arrays ([`OffsetDictionary`]): validated once at dictionary
+//!   load time; gathers copy bytes into `(offsets, values)` buffers or an
+//!   [`crate::byte_sink::OffsetSink`] and stop at a caller-supplied byte limit
+//!   so batches stay bounded.
+//! - View byte arrays ([`ViewDictionary`]): holds prebuilt 16-byte `par1-ir`
 //!   views pointing into dictionary buffers, sharing the 16-byte gather kernel
 //!   and applying any non-zero buffer-index shift in an L1-hot pass.
 //!
-//! Every entry point comes in two input shapes — fused directly over a
-//! [`crate::rle::BoundHybrid`] (`decode_dict*`, plus `select_dict_views_*` here
-//! and `select_dict_dense*` in `select` for bitmask-selected rows) or over a
+//! Every entry point comes in two input shapes: fused directly over a
+//! [`crate::rle::BoundHybrid`] (`decode_dict*`, plus [`select_dict_dense`],
+//! [`select_dict_dense_mask`], [`select_dict_views_dense`], and
+//! [`select_dict_views_dense_mask`] for bitmask-selected rows) or over a
 //! pre-unpacked `&[u32]` slice (`gather*`).
 //!
-//! To keep inner loops branch- and bounds-check-free without losing safety:
+//! To keep inner loops free of per-element bounds branches:
+//!
 //! - RLE runs validate the single repeated index once, then fill.
 //! - Narrow bit-packed runs (`W = 1..=8`) gather directly through a fixed-size
-//!   `&[U; 2^W]` prefix when `dict.len() >= 2^W`, or through `GatherTable`
-//!   group-max checks when `dict.len() < 2^W`.
-//! - Wider bit-packed runs unpack a 256-index block and verify `max < dict.len()`
-//!   once per block locally inside `GatherTable` before gathering.
+//!   `&[U; 2^W]` prefix when `dict.len() >= 2^W`, or validate 8-key group
+//!   maxima before gathering when `dict.len() < 2^W`.
+//! - Wider bit-packed runs unpack a 256-index block and verify
+//!   `max < dict.len()` once per block before gathering.
 //! - Because a tiny RLE run can encode up to `2^31 - 1` rows, callers must
 //!   bound requested counts and validity lengths by their batch size.
 

@@ -1,5 +1,15 @@
-//! Word-level bit extraction, bit deposit, and flag packing kernels with
-//! once-per-call runtime BMI2 dispatch on `x86_64`.
+//! Word-level bit extraction (`pext`), bit deposit (`pdep`), bitmap
+//! scatter/compact, and flag-packing kernels.
+//!
+//! [`dispatch_bitops`] checks once per call for fast (non-microcoded) hardware
+//! BMI2 on `x86_64` and passes a zero-sized [`BitOps`] witness
+//! (`Bmi2BitOps` on supported `x86_64` CPUs, [`PortableBitOps`] everywhere
+//! else) into a [`BitOpsRunner`]. Higher-level helpers build on that dispatch:
+//! [`scatter_bits_by_mask`] scatters dense bits into a [`BitBuilder`],
+//! [`compact_bits_by_mask`] packs selected bits into a [`BitWordWriter`], and
+//! [`pack_flags64`] converts 64 byte flags into a 64-bit bitmask.
+//! [`pext_u64_portable`] and [`pdep_u64_portable`] expose the portable word
+//! kernels directly.
 
 use par1_ir::bit::{BitChunks, BitWordSink, BitWordWriter, low_bits, read_bits64_at};
 use par1_ir::bitmap::{BitAppendOp, BitBuilder};
@@ -12,8 +22,9 @@ mod sealed {
 /// selected once per kernel invocation via [`dispatch_bitops`].
 ///
 /// Implementations are zero-sized capability proofs passed by value; on
-/// `x86_64`, `Bmi2BitOps` can only be constructed after verifying hardware BMI2
-/// support so callers inside [`BitOpsRunner::run`] remain completely safe.
+/// `x86_64`, `Bmi2BitOps` can only be constructed after runtime verification
+/// of fast hardware BMI2 support, so callers inside [`BitOpsRunner::run`]
+/// invoke `pext_u64` and `pdep_u64` without per-word feature checks.
 pub trait BitOps: sealed::Sealed + Copy {
     /// Compresses the bits of `src` at set positions of `mask` into the low
     /// `mask.count_ones()` bits of the result, clearing higher bits.
@@ -45,15 +56,15 @@ impl BitOps for PortableBitOps {
 /// Hardware BMI2 implementation of [`BitOps`] on `x86_64`.
 ///
 /// Values of this zero-sized token carry a proof that the current CPU supports
-/// BMI2 (specifically passing `crate::cpu::has_fast_bmi2`).
+/// fast (non-microcoded) hardware BMI2.
 #[cfg(target_arch = "x86_64")]
 #[derive(Debug, Clone, Copy)]
 pub struct Bmi2BitOps(());
 
 #[cfg(target_arch = "x86_64")]
 impl Bmi2BitOps {
-    /// Returns a capability token when the CPU reports fast hardware BMI2 via
-    /// `crate::cpu::has_fast_bmi2`.
+    /// Returns a capability token when the CPU reports fast (non-microcoded)
+    /// hardware BMI2 support.
     #[inline]
     #[must_use]
     pub fn new() -> Option<Self> {
@@ -123,10 +134,10 @@ fn run_bmi2<R: BitOpsRunner>(runner: R, ops: Bmi2BitOps) -> R::Output {
     runner.run(ops)
 }
 
-/// Dispatches `runner` to `Bmi2BitOps` on `x86_64` CPUs reporting fast BMI2
-/// support (checked once via `crate::cpu::has_fast_bmi2`, which validates
-/// `is_x86_feature_detected!("bmi2")` and excludes microcoded implementations),
-/// also enabling `avx2` and `popcnt` in the trampoline when available, and to
+/// Dispatches `runner` to `Bmi2BitOps` on `x86_64` CPUs reporting fast
+/// (non-microcoded) BMI2 support (validating `is_x86_feature_detected!("bmi2")`
+/// while excluding microcoded `pext`/`pdep` implementations), also enabling
+/// `avx2` and `popcnt` in the trampoline when available, and to
 /// [`PortableBitOps`] everywhere else.
 #[inline]
 pub fn dispatch_bitops<R: BitOpsRunner>(runner: R) -> R::Output {
