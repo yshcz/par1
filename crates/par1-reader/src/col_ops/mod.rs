@@ -8,7 +8,6 @@ pub(crate) mod compact;
 mod compact_fixed;
 pub(crate) mod gather;
 pub(crate) mod retention;
-pub(crate) mod views;
 
 pub(crate) use coalesce::{
     IrCoalesceBudget, IrColumnBudget, concat_ir_batches, concat_ir_columns, retained_batch_bytes,

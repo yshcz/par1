@@ -4,10 +4,13 @@
 //! ([`StreamSource`]).
 
 use par1_format::errors::{ParquetError, Result};
+pub(crate) use par1_kernel::byte_sink::{
+    FrameEof, PlainChunkCursor, PlainFrame, plain_eof_error, try_read_frame,
+};
 use par1_kernel::plain::decode_bytes::skip;
 use par1_kernel::utf8::validate_masked_u32;
 
-use super::utf8_run::invalid_utf8;
+use super::utf8_replace::invalid_utf8;
 use crate::page::DecompressingPage;
 use crate::value::rest;
 
@@ -173,91 +176,13 @@ impl PlainSource for StreamSource<'_> {
     }
 }
 
-/// Reason a 4-byte length-prefixed `PLAIN` `BYTE_ARRAY` frame is incomplete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FrameEof {
-    /// Fewer than 4 bytes remain for the length header (or `pos + 4` overflows).
-    Prefix,
-    /// Fewer than `len` payload bytes remain (or `pos + 4 + len` overflows).
-    Value,
-}
-
-/// Byte bounds of one framed `PLAIN` `BYTE_ARRAY` value inside the source's
-/// resident `avail` slice (`start == pos + 4`, `end == start + len as usize`).
-///
-/// Private fields ensure every [`PlainFrame`] originates from
-/// [`try_read_frame`] or [`PlainFrameCursor`] with `start <= end <= avail.len()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlainFrame {
-    len: u32,
-    start: usize,
-    end: usize,
-}
-
-impl PlainFrame {
-    #[inline(always)]
-    pub(crate) const fn len(self) -> u32 {
-        self.len
-    }
-
-    #[inline(always)]
-    pub(crate) const fn start(self) -> usize {
-        self.start
-    }
-
-    #[inline(always)]
-    pub(crate) const fn end(self) -> usize {
-        self.end
-    }
-}
-
-#[cold]
-#[inline(never)]
-pub(crate) fn plain_eof_prefix() -> ParquetError {
-    ParquetError::eof("PLAIN byte array truncated in length prefix")
-}
-
-#[cold]
-#[inline(never)]
-pub(crate) fn plain_eof_value() -> ParquetError {
-    ParquetError::eof("PLAIN byte array value extends past end of page")
-}
-
-/// Maps a [`FrameEof`] kind to the standard `PLAIN` `BYTE_ARRAY` EOF diagnostic.
-#[inline(always)]
-pub(crate) fn plain_eof_error(kind: FrameEof) -> ParquetError {
-    match kind {
-        FrameEof::Prefix => plain_eof_prefix(),
-        FrameEof::Value => plain_eof_value(),
-    }
-}
-
-/// Reads the 4-byte length-prefixed `PLAIN` frame at `pos` when both header and
-/// payload reside completely inside `avail`, without overflow checks beyond the
-/// slice length comparison.
-#[inline(always)]
-pub(crate) fn try_read_frame(avail: &[u8], pos: usize) -> Option<PlainFrame> {
-    let tail = avail.get(pos..)?;
-    let hdr = tail.first_chunk::<4>()?;
-    let len = u32::from_le_bytes(*hdr);
-    if (len as usize) > tail.len() - 4 {
-        return None;
-    }
-    let start = pos + 4;
-    Some(PlainFrame {
-        len,
-        start,
-        end: start + len as usize,
-    })
-}
-
 /// Non-self-referential framing cursor over a materialized or streaming
 /// [`PlainSource`] (`S` may be concrete or `dyn PlainSource`).
 ///
 /// Store the cursor outside the hot loop and hoist `let mut avail = cursor.avail();`
 /// locally; refreshing `avail = cursor.avail();` strictly inside the cold
-/// `None` arm of [`try_read_frame`] keeps the shared borrow scoped without
-/// `unsafe` aliasing and eliminates vtable calls inside contiguous buffers.
+/// `None` arm of [`try_read_frame`] keeps the shared borrow scoped and
+/// eliminates vtable calls inside contiguous buffers.
 pub(crate) struct PlainFrameCursor<'a, S: PlainSource + ?Sized> {
     pos: usize,
     total_len: usize,
@@ -312,7 +237,9 @@ impl<'a, S: PlainSource + ?Sized> PlainFrameCursor<'a, S> {
         if end > self.src.avail().len() && !self.src.ensure(end)? {
             return Ok(Err(FrameEof::Value));
         }
-        Ok(Ok(PlainFrame { len, start, end }))
+        let frame = PlainFrame::from_bounds(self.src.avail().len(), start, len)
+            .expect("refill_raw ensured payload bytes");
+        Ok(Ok(frame))
     }
 
     /// Cold tile-refill path ensuring the full frame at `pos` is resident in
@@ -347,6 +274,22 @@ impl<'a, S: PlainSource + ?Sized> PlainFrameCursor<'a, S> {
     }
 }
 
+impl<S: PlainSource + ?Sized> PlainChunkCursor for PlainFrameCursor<'_, S> {
+    #[inline(always)]
+    fn avail(&self) -> &[u8] {
+        self.src.avail()
+    }
+
+    #[inline(always)]
+    fn refill_at(
+        &mut self,
+        pos: usize,
+        on_eof: impl FnOnce(&[u8], FrameEof, usize) -> ParquetError,
+    ) -> Result<PlainFrame> {
+        PlainFrameCursor::refill_at(self, pos, on_eof)
+    }
+}
+
 /// Skips `n` PLAIN byte-array values starting at `*val_pos` in `page`,
 /// filling `tile_step`-sized tiles on demand so unselected tails are never
 /// decompressed.
@@ -374,7 +317,7 @@ pub(crate) fn skip_plain_bytes_streamed(
                 }
             },
         };
-        pos = frame.end;
+        pos = frame.end();
         n -= 1;
     }
     cursor.set_pos(pos);

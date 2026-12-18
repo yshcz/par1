@@ -1,20 +1,18 @@
-//! `= ''` / `<> ''` `PLAIN` byte-array scan kernels driven over safe
-//! [`ViewBuf`](super::super::view_buf::ViewBuf) writers
-//! ([`PlainSectionWriter`], [`PageViewWriter`], [`DirectPackWriter`]).
+//! `= ''` / `<> ''` `PLAIN` byte-array scan kernels driven over
+//! [`PlainSectionWriter`], [`PageViewWriter`], and [`DirectPackWriter`].
 
 use par1_format::errors::Result;
 use par1_ir::bitmap::BitBuilder;
 use par1_kernel::utf8::{validate_masked_u32, validate_run};
 
-use super::super::plain_source::{
+use crate::value::Batch;
+use crate::value::bytes::plain_source::{
     PlainFrame, PlainFrameCursor, PlainSource, try_read_frame, walk_refill_masked,
 };
-use super::super::utf8_run::invalid_utf8;
-use super::super::view_buf::{
+use crate::value::bytes::{
     DirectPackWriter, PageViewWriter, PlainSectionWriter, Utf8PageViewWriter, Utf8StagedSink,
+    Views, invalid_utf8,
 };
-use super::Views;
-use crate::value::Batch;
 
 /// Stack capacity for masked `>= 128B` length-prefix offsets batched inside
 /// [`walk_plain_empty_non_null`].
@@ -23,21 +21,6 @@ const EMPTY_MASK_CAP: usize = 64;
 /// L1-resident byte threshold at 64-row word flushes before validating pending
 /// raw `PLAIN` bytes inside [`walk_plain_empty_non_null`].
 const EMPTY_UTF8_FLUSH_BYTES: usize = 12 * 1024;
-
-/// Test helper constructing the 16-byte view of the value of `len` bytes at
-/// `start` of `data`: inline up to 12 bytes (deriving length strictly from
-/// `len`), else out-of-line at `at` of `buffer`.
-#[cfg(test)]
-#[inline(always)]
-pub(crate) fn plain_view(data: &[u8], start: usize, len: usize, buffer: u32, at: u32) -> u128 {
-    use super::super::arena::inline_view_slice;
-    use par1_kernel::plain::decode_bytes::long_view;
-    if len <= 12 {
-        inline_view_slice(&data[start..], len)
-    } else {
-        long_view(&data[start..start + len], buffer, at)
-    }
-}
 
 #[inline]
 fn validate_masked_span(data: &[u8], masked: &[usize]) -> Result<()> {
@@ -147,13 +130,13 @@ impl EmptyRowSink for BinaryDirectPackSink<'_, '_> {
     }
 }
 
-struct StagedDirectPackSink<'a, 'b> {
-    sink: &'a mut Utf8StagedSink<'b>,
+struct StagedDirectPackSink<'a, 'b, 'c> {
+    sink: &'a mut Utf8StagedSink<'b, 'c>,
     est: usize,
     written: usize,
 }
 
-impl EmptyRowSink for StagedDirectPackSink<'_, '_> {
+impl EmptyRowSink for StagedDirectPackSink<'_, '_, '_> {
     #[inline(always)]
     fn push(&mut self, data: &[u8], start: usize, len: usize) -> Result<()> {
         self.sink
@@ -224,7 +207,7 @@ fn walk_plain_empty_non_null<const WANT_EMPTY: bool, const UTF8: bool, S: EmptyR
             }
         }
         pos = frame.end();
-        let is_empty = frame.len() == 0;
+        let is_empty = frame.is_empty();
         if is_empty == WANT_EMPTY {
             let res = if WANT_EMPTY {
                 sink.push_empty()
@@ -331,11 +314,11 @@ fn dispatch_empty_non_null<S: EmptyRowSink>(
 }
 
 /// Specialized non-null `= ''` / `<> ''` zero-copy walker backed by
-/// [`PlainSectionWriter`], writing directly into reserved `Vec<u128>` spare
-/// capacity and committing only after `PlainSectionWriter` validates UTF-8.
+/// [`PlainSectionWriter`], streaming views through `ViewBatch` and committing
+/// only after `PlainSectionWriter` validates UTF-8.
 #[inline(never)]
 fn walk_plain_empty_section<const WANT_EMPTY: bool>(
-    sec: &mut PlainSectionWriter<'_>,
+    sec: &mut PlainSectionWriter<'_, '_>,
     rows: usize,
     out: &mut BitBuilder,
 ) -> Result<(usize, usize)> {
@@ -343,13 +326,8 @@ fn walk_plain_empty_section<const WANT_EMPTY: bool>(
     let mut bits = 0usize;
     let mut row = 0usize;
     while row < rows {
-        let is_empty = sec.next_frame()?;
+        let is_empty = sec.step_frame::<WANT_EMPTY>()?;
         if is_empty == WANT_EMPTY {
-            if WANT_EMPTY {
-                sec.emit_empty();
-            } else {
-                sec.emit_current();
-            }
             word |= 1u64 << bits;
         }
         bits += 1;
@@ -494,8 +472,8 @@ impl GeneralEmptySink for BinaryPageGeneralSink<'_, '_> {
     }
 }
 
-struct StagedPageGeneralSink<'a, 'w, 'p> {
-    staged: &'a mut Utf8PageViewWriter<'w, 'p>,
+struct StagedPageGeneralSink<'a, 'b, 'c> {
+    staged: &'a mut Utf8PageViewWriter<'b, 'c>,
 }
 
 impl GeneralEmptySink for StagedPageGeneralSink<'_, '_, '_> {
@@ -593,12 +571,12 @@ impl GeneralEmptySink for BinaryDirectPackGeneralSink<'_, '_> {
     }
 }
 
-struct StagedDirectPackGeneralSink<'a, 'b> {
-    sink: &'a mut Utf8StagedSink<'b>,
+struct StagedDirectPackGeneralSink<'a, 'b, 'c> {
+    sink: &'a mut Utf8StagedSink<'b, 'c>,
     est: usize,
 }
 
-impl GeneralEmptySink for StagedDirectPackGeneralSink<'_, '_> {
+impl GeneralEmptySink for StagedDirectPackGeneralSink<'_, '_, '_> {
     #[inline(always)]
     fn push_null(&mut self, batch: &mut Batch) -> Result<()> {
         self.sink.push_null()?;
@@ -703,7 +681,7 @@ fn walk_plain_empty_general<S: GeneralEmptySink>(
                 run = frame.start();
             }
             pos = frame.end();
-            let ok = (frame.len() == 0) == want_empty;
+            let ok = frame.is_empty() == want_empty;
             if ok {
                 let res = if want_empty {
                     sink.push_empty(batch)
@@ -736,80 +714,164 @@ fn walk_plain_empty_general<S: GeneralEmptySink>(
     Ok(pos)
 }
 
-impl Views {
-    /// Runs the `= ''` / `<> ''` walker without emitting views.
-    #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal dispatch reusing caller source, validity, batch, and output mask"
-    )]
-    pub(crate) fn walk_plain_empty_none(
-        source: &mut dyn PlainSource,
-        pos: usize,
-        rows: usize,
-        valid: Option<&[u8]>,
-        want_empty: bool,
-        null_allowed: bool,
-        utf8: bool,
-        batch: &mut Batch,
-        out: &mut BitBuilder,
-    ) -> Result<usize> {
-        if valid.is_none() {
-            dispatch_empty_non_null(source, pos, rows, want_empty, utf8, NoSink, batch, out)
-        } else {
+/// Runs the `= ''` / `<> ''` walker without emitting views.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dispatch reusing caller source, validity, batch, and output mask"
+)]
+pub(super) fn walk_plain_empty_none(
+    source: &mut dyn PlainSource,
+    pos: usize,
+    rows: usize,
+    valid: Option<&[u8]>,
+    want_empty: bool,
+    null_allowed: bool,
+    utf8: bool,
+    batch: &mut Batch,
+    out: &mut BitBuilder,
+) -> Result<usize> {
+    if valid.is_none() {
+        dispatch_empty_non_null(source, pos, rows, want_empty, utf8, NoSink, batch, out)
+    } else {
+        walk_plain_empty_general(
+            source,
+            pos,
+            rows,
+            valid,
+            want_empty,
+            null_allowed,
+            utf8,
+            NoGeneralSink,
+            batch,
+            out,
+        )
+    }
+}
+
+/// Runs the `= ''` / `<> ''` walker emitting zero-copy page views through
+/// a scoped [`PageViewWriter`].
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dispatch reusing caller source, validity, page writer, batch, and output mask"
+)]
+pub(super) fn walk_plain_empty_zero_copy(
+    writer: &mut PageViewWriter<'_>,
+    source: &mut dyn PlainSource,
+    pos: usize,
+    rows: usize,
+    valid: Option<&[u8]>,
+    want_empty: bool,
+    null_allowed: bool,
+    utf8: bool,
+    batch: &mut Batch,
+    out: &mut BitBuilder,
+) -> Result<usize> {
+    let utf8 = utf8 || writer.is_utf8();
+    if valid.is_none()
+        && source.is_complete()
+        && let Some(res) = writer.with_plain_section(source.avail(), pos, rows, utf8, |sec| {
+            if want_empty {
+                walk_plain_empty_section::<true>(sec, rows, out)
+            } else {
+                walk_plain_empty_section::<false>(sec, rows, out)
+            }
+        })
+    {
+        let (end, written) = res?;
+        if written > 0 {
+            batch.valid(written);
+        }
+        return Ok(end);
+    }
+    let start_len = writer.len();
+    let res = if want_empty {
+        walk_plain_empty_general(
+            source,
+            pos,
+            rows,
+            valid,
+            true,
+            null_allowed,
+            utf8,
+            PageEmptyOnlyGeneralSink { writer },
+            batch,
+            out,
+        )
+    } else if writer.is_utf8() {
+        // Rejected non-null rows are empty (`""`), so `with_staged`
+        // validates every non-empty byte in bulk SIMD with UTF-8 error
+        // precedence and atomic rollback.
+        writer.with_staged(|staged| {
             walk_plain_empty_general(
                 source,
                 pos,
                 rows,
                 valid,
-                want_empty,
+                false,
                 null_allowed,
-                utf8,
-                NoGeneralSink,
+                false,
+                StagedPageGeneralSink { staged },
                 batch,
                 out,
             )
-        }
+        })
+    } else {
+        walk_plain_empty_general(
+            source,
+            pos,
+            rows,
+            valid,
+            false,
+            null_allowed,
+            utf8,
+            BinaryPageGeneralSink { writer },
+            batch,
+            out,
+        )
+    };
+    if res.is_err() {
+        writer.truncate_to(start_len);
     }
+    res
+}
 
-    /// Runs the `= ''` / `<> ''` walker emitting zero-copy page views through
-    /// a scoped [`PageViewWriter`].
-    #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal dispatch reusing caller source, validity, page writer, batch, and output mask"
-    )]
-    pub(crate) fn walk_plain_empty_zero_copy(
-        writer: &mut PageViewWriter<'_>,
-        source: &mut dyn PlainSource,
-        pos: usize,
-        rows: usize,
-        valid: Option<&[u8]>,
-        want_empty: bool,
-        null_allowed: bool,
-        utf8: bool,
-        batch: &mut Batch,
-        out: &mut BitBuilder,
-    ) -> Result<usize> {
-        let utf8 = utf8 || writer.is_utf8();
-        if valid.is_none()
-            && source.is_complete()
-            && let Some(res) = writer.with_plain_section(source.avail(), pos, rows, utf8, |sec| {
-                if want_empty {
-                    walk_plain_empty_section::<true>(sec, rows, out)
-                } else {
-                    walk_plain_empty_section::<false>(sec, rows, out)
-                }
-            })
-        {
-            let (end, written) = res?;
-            if written > 0 {
-                batch.valid(written);
-            }
-            return Ok(end);
-        }
-        let start_len = writer.len();
-        let res = if want_empty {
+/// Runs the `= ''` / `<> ''` walker packing surviving `> 12B` strings
+/// directly through a [`DirectPackWriter`].
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dispatch reusing caller source, validity, arena estimate, batch, and output mask"
+)]
+pub(super) fn walk_plain_empty_direct_pack_writer(
+    dp: &mut DirectPackWriter<'_>,
+    source: &mut dyn PlainSource,
+    pos: usize,
+    rows: usize,
+    valid: Option<&[u8]>,
+    want_empty: bool,
+    null_allowed: bool,
+    utf8: bool,
+    est: usize,
+    batch: &mut Batch,
+    out: &mut BitBuilder,
+) -> Result<usize> {
+    let utf8 = utf8 || dp.is_utf8();
+    let start_len = dp.len();
+    let res = if want_empty {
+        if valid.is_none() {
+            dispatch_empty_non_null(
+                source,
+                pos,
+                rows,
+                true,
+                utf8,
+                EmptyOnlyDirectPackSink { dp, written: 0 },
+                batch,
+                out,
+            )
+        } else {
             walk_plain_empty_general(
                 source,
                 pos,
@@ -818,79 +880,29 @@ impl Views {
                 true,
                 null_allowed,
                 utf8,
-                PageEmptyOnlyGeneralSink { writer },
+                EmptyOnlyDirectPackGeneralSink { dp },
                 batch,
                 out,
             )
-        } else if writer.is_utf8() {
-            // Rejected non-null rows are empty (`""`), so `with_staged`
-            // validates every non-empty byte in bulk SIMD with UTF-8 error
-            // precedence and atomic rollback.
-            writer.with_staged(|staged| {
-                walk_plain_empty_general(
-                    source,
-                    pos,
-                    rows,
-                    valid,
-                    false,
-                    null_allowed,
-                    false,
-                    StagedPageGeneralSink { staged },
-                    batch,
-                    out,
-                )
-            })
-        } else {
-            walk_plain_empty_general(
-                source,
-                pos,
-                rows,
-                valid,
-                false,
-                null_allowed,
-                utf8,
-                BinaryPageGeneralSink { writer },
-                batch,
-                out,
-            )
-        };
-        if res.is_err() {
-            writer.truncate_to(start_len);
         }
-        res
-    }
-
-    /// Runs the `= ''` / `<> ''` walker packing surviving `> 12B` strings
-    /// directly through a [`DirectPackWriter`].
-    #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal dispatch reusing caller source, validity, arena estimate, batch, and output mask"
-    )]
-    pub(crate) fn walk_plain_empty_direct_pack_writer(
-        dp: &mut DirectPackWriter<'_>,
-        source: &mut dyn PlainSource,
-        pos: usize,
-        rows: usize,
-        valid: Option<&[u8]>,
-        want_empty: bool,
-        null_allowed: bool,
-        utf8: bool,
-        est: usize,
-        batch: &mut Batch,
-        out: &mut BitBuilder,
-    ) -> Result<usize> {
-        let utf8 = utf8 || dp.is_utf8();
-        let start_len = dp.len();
-        let res = if want_empty {
+    } else if dp.is_utf8() {
+        // Rejected non-null rows are empty (`""`), so `dp.with_staged`
+        // validates every non-empty payload in bulk SIMD (Conditional-NUL
+        // in `packed` + `StagedUtf8` for non-ASCII inline) with UTF-8
+        // error precedence and atomic rollback.
+        dp.with_staged(|sink| {
             if valid.is_none() {
                 dispatch_empty_non_null(
                     source,
                     pos,
                     rows,
-                    true,
-                    utf8,
-                    EmptyOnlyDirectPackSink { dp, written: 0 },
+                    false,
+                    false,
+                    StagedDirectPackSink {
+                        sink,
+                        est,
+                        written: 0,
+                    },
                     batch,
                     out,
                 )
@@ -900,119 +912,82 @@ impl Views {
                     pos,
                     rows,
                     valid,
-                    true,
+                    false,
                     null_allowed,
-                    utf8,
-                    EmptyOnlyDirectPackGeneralSink { dp },
+                    false,
+                    StagedDirectPackGeneralSink { sink, est },
                     batch,
                     out,
                 )
             }
-        } else if dp.is_utf8() {
-            // Rejected non-null rows are empty (`""`), so `dp.with_staged`
-            // validates every non-empty payload in bulk SIMD (Conditional-NUL
-            // in `packed` + `StagedUtf8` for non-ASCII inline) with UTF-8
-            // error precedence and atomic rollback.
-            dp.with_staged(|sink| {
-                if valid.is_none() {
-                    dispatch_empty_non_null(
-                        source,
-                        pos,
-                        rows,
-                        false,
-                        false,
-                        StagedDirectPackSink {
-                            sink,
-                            est,
-                            written: 0,
-                        },
-                        batch,
-                        out,
-                    )
-                } else {
-                    walk_plain_empty_general(
-                        source,
-                        pos,
-                        rows,
-                        valid,
-                        false,
-                        null_allowed,
-                        false,
-                        StagedDirectPackGeneralSink { sink, est },
-                        batch,
-                        out,
-                    )
-                }
-            })
-        } else if valid.is_none() {
-            dispatch_empty_non_null(
-                source,
-                pos,
-                rows,
-                false,
-                utf8,
-                BinaryDirectPackSink {
-                    dp,
-                    est,
-                    written: 0,
-                },
-                batch,
-                out,
-            )
-        } else {
-            walk_plain_empty_general(
-                source,
-                pos,
-                rows,
-                valid,
-                false,
-                null_allowed,
-                utf8,
-                BinaryDirectPackGeneralSink { dp, est },
-                batch,
-                out,
-            )
-        };
-        if res.is_err() {
-            dp.truncate_to(start_len);
-        }
-        res
-    }
-
-    /// Runs the `= ''` / `<> ''` walker packing surviving `> 12B` strings
-    /// directly into `self`.
-    #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal dispatch reusing caller source, validity, arena estimate, batch, and output mask"
-    )]
-    pub(crate) fn walk_plain_empty_direct_pack(
-        &mut self,
-        source: &mut dyn PlainSource,
-        pos: usize,
-        rows: usize,
-        valid: Option<&[u8]>,
-        want_empty: bool,
-        null_allowed: bool,
-        utf8: bool,
-        est: usize,
-        batch: &mut Batch,
-        out: &mut BitBuilder,
-    ) -> Result<usize> {
-        assert!(!self.utf8.is_replace());
-        let mut dp = self.direct_pack_writer();
-        Self::walk_plain_empty_direct_pack_writer(
-            &mut dp,
+        })
+    } else if valid.is_none() {
+        dispatch_empty_non_null(
+            source,
+            pos,
+            rows,
+            false,
+            utf8,
+            BinaryDirectPackSink {
+                dp,
+                est,
+                written: 0,
+            },
+            batch,
+            out,
+        )
+    } else {
+        walk_plain_empty_general(
             source,
             pos,
             rows,
             valid,
-            want_empty,
+            false,
             null_allowed,
             utf8,
-            est,
+            BinaryDirectPackGeneralSink { dp, est },
             batch,
             out,
         )
+    };
+    if res.is_err() {
+        dp.truncate_to(start_len);
     }
+    res
+}
+
+/// Runs the `= ''` / `<> ''` walker packing surviving `> 12B` strings
+/// directly into `views`.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dispatch reusing caller source, validity, arena estimate, batch, and output mask"
+)]
+pub(super) fn walk_plain_empty_direct_pack(
+    views: &mut Views,
+    source: &mut dyn PlainSource,
+    pos: usize,
+    rows: usize,
+    valid: Option<&[u8]>,
+    want_empty: bool,
+    null_allowed: bool,
+    utf8: bool,
+    est: usize,
+    batch: &mut Batch,
+    out: &mut BitBuilder,
+) -> Result<usize> {
+    let mut dp = views.direct_pack_writer();
+    walk_plain_empty_direct_pack_writer(
+        &mut dp,
+        source,
+        pos,
+        rows,
+        valid,
+        want_empty,
+        null_allowed,
+        utf8,
+        est,
+        batch,
+        out,
+    )
 }

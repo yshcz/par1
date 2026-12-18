@@ -1,18 +1,16 @@
-//! Reader-scoped page buffer pooling and stable immutable backing buffers.
+//! Reader-scoped page buffer pooling and immutable backing buffers.
 //!
 //! Decompressing every page into a fresh `Vec<u8>` triggers repeated allocator
-//! churn and page-fault zero-filling. This module layers three small primitives
-//! to keep hot page memory aligned and warm:
+//! churn and page-fault zero-filling. This module layers two primitives over
+//! [`par1_ir::buffer::InitBuf`] (64-byte-aligned heap allocations with an
+//! initialized high-water mark so recycled buffers skip re-zeroing):
 //!
-//! - [`InitBuf`]: 64-byte-aligned heap allocation (required for zero-copy
-//!   fixed-width `PLAIN` slices and aligned SIMD loads) that tracks an
-//!   initialized high-water mark so recycled buffers skip re-zeroing.
 //! - [`PagePool`]: a reader-scoped, 22-bucket size-classed sharded LIFO pool
 //!   (with headroom rounded and capped below `128 KiB` for small pages to stay
 //!   under glibc's `mmap` threshold).
 //! - [`PageBuffer`]: ref-counted shared handle that returns buffers to
-//!   [`PagePool`] on last drop while giving leaf page/level decoders a stable
-//!   backing address.
+//!   [`PagePool`] on last drop while sharing decompressed page bytes across
+//!   decoders and emitted IR columns.
 
 use std::borrow::Borrow;
 use std::ops::{Deref, DerefMut};
@@ -306,8 +304,7 @@ pub(crate) struct PagePool {
 impl PagePool {
     /// Creates a pool sized for a reader with `open_leaves` active leaf
     /// columns, accounting for active page buffers plus one prior-page buffer
-    /// per leaf retained across page transitions by Arrow converter buffer
-    /// caches.
+    /// per leaf retained across page transitions by zero-copy decoded columns.
     pub(crate) fn for_columns(open_leaves: usize) -> Arc<Self> {
         let max_buffers = open_leaves
             .saturating_mul(3)
@@ -638,17 +635,6 @@ impl<T: PoolItem> Drop for PooledOwner<T> {
             buf.release_to(&pool);
         }
     }
-}
-
-/// `vec`, all of it, as bytes that return the allocation to `pool` once the
-/// last slice of them drops.
-pub(crate) fn pooled_bytes(vec: Vec<u8>, pool: &Arc<PagePool>) -> Bytes {
-    let len = vec.len();
-    Bytes::from_owner(PooledOwner {
-        buf: vec,
-        len,
-        pool: Arc::downgrade(pool),
-    })
 }
 
 /// Page bytes and the capacity of their decompression allocation, if any.

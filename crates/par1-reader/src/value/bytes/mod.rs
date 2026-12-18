@@ -1,44 +1,42 @@
 //! Byte-array `ValueDecoder` families for variable-length binary and UTF-8
 //! columns.
 //!
-//! Supports both Arrow layouts under [`Utf8Policy`] (`Binary`, `Strict`, and
-//! `Replace`, which runs the strict SIMD path first and substitutes `U+FFFD`
-//! only when strict validation rejects bytes):
+//! Supports both variable-length layouts under [`Utf8Policy`] (`Binary`,
+//! `Strict`, and `Replace`, which runs the strict SIMD path first and
+//! substitutes `U+FFFD` only when strict validation rejects bytes):
 //! - [`Offsets`] (`Utf8`, `Binary`, `LargeUtf8`, `LargeBinary`): contiguous
 //!   offset and payload buffers.
 //! - [`Views`] (`Utf8View`, `BinaryView`): 16-byte inline/out-of-line views
 //!   that share page/dictionary buffers zero-copy when dense and pack into a
 //!   compact arena when sparse.
 //!
-//! Submodules separate buffer construction (`offsets`, `views`), selective
-//! scanning (`select`), raw page streaming (`plain_source`), UTF-8 staging
-//! (`utf8_run`), and post-batch buffer compaction (`compact`). Batch sizes are
+//! Submodules separate raw page streaming (`plain_source`), shared selective
+//! scanning (`select`), UTF-8 replacement (`utf8_replace`), offset-based
+//! decoding (`offsets`), and byte-view decoding (`views`). Batch sizes are
 //! capped by `MAX_BUILT_BYTES` so dictionary or `DELTA_BYTE_ARRAY` expansion
 //! cannot blow up memory from a tiny compressed page.
 
-mod arena;
-mod buffer_table;
 mod offsets;
-mod plain_chunk;
 pub(crate) mod plain_source;
 mod select;
-mod sparse_dict;
 #[cfg(test)]
 mod tests;
-pub(crate) mod utf8_run;
-mod view_buf;
+mod utf8_replace;
 mod views;
 
 #[cfg(test)]
 pub(crate) use crate::value::extent::MAX_BATCH_PINNED_WASTE_BYTES;
 pub(crate) use offsets::{ByteOffset, Offsets};
-pub(crate) use plain_chunk::{FramedPlainChunk, PLAIN_CHUNK_CAP, PlainChunkFrames, Utf8PlainChunk};
+pub(crate) use par1_kernel::byte_sink::{
+    FramedPlainChunk, PLAIN_CHUNK_CAP, PlainChunkFrames, Utf8PlainChunk,
+};
 #[cfg(test)]
 use select::select_plain_bytes;
-pub(crate) use view_buf::{DirectPackWriter, PageViewWriter, Utf8PageViewWriter, Utf8StagedSink};
-#[cfg(test)]
-pub(crate) use views::plain_view;
-pub(crate) use views::{ViewRetentionBudget, Views};
+pub(crate) use utf8_replace::{StagedUtf8, invalid_utf8};
+pub(crate) use views::{
+    DirectPackWriter, PageViewWriter, PlainSectionWriter, Utf8PageViewWriter, Utf8StagedSink,
+    ViewRetentionBudget, Views,
+};
 
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::Result;
@@ -60,7 +58,7 @@ pub(crate) enum Utf8Policy {
 }
 
 impl Utf8Policy {
-    /// Combines whether the target Arrow type is UTF-8 with the reader's
+    /// Combines whether the target IR type is UTF-8 with the reader's
     /// [`Utf8Mode`].
     #[inline]
     pub(crate) const fn from_mode(utf8: bool, mode: Utf8Mode) -> Self {
@@ -173,9 +171,9 @@ fn takes_one(taken: usize, n: usize, slots: usize) -> bool {
     taken == 0 && n > 0 && slots == 0
 }
 
-/// The slots of `slots` that a call of [`ValueDecoder::spaced`] took, for the
-/// `taken` of their valid values its values call took: all of them, or
-/// those before the first value not taken.
+/// The slots of `slots` that a call of [`ValueDecoder::spaced`](super::ValueDecoder::spaced)
+/// took, for the `taken` of their valid values its values call took: all of
+/// them, or those before the first value not taken.
 fn rows_taken(slots: &Slots<'_>, taken: usize) -> usize {
     match taken == slots.valid() {
         true => slots.len(),
@@ -208,41 +206,3 @@ const COPY_SLACK: usize = 64;
 /// The room past its length that a buffer handed out in an array may keep:
 /// more, beyond its length again, and it is shrunk to its length.
 const KEPT_ROOM: usize = 64 << 10;
-
-/// `v`, shrunk to its length if its room passes its length and
-/// [`KEPT_ROOM`] bytes, for an array: a batch reserves from guesses (the
-/// mean length of a dictionary's values, a share of a page, the rows asked
-/// for), which an array must not keep, while growth by doubling stays
-/// within it and is not copied again.
-fn fit<T>(mut v: Vec<T>) -> Vec<T> {
-    let room = (v.capacity() - v.len()).saturating_mul(size_of::<T>());
-    if room > (v.len() * size_of::<T>()).saturating_add(KEPT_ROOM) {
-        v.shrink_to_fit();
-    }
-    v
-}
-
-/// Whether a view of `views` is of a value of more than 12 bytes, which
-/// points into a buffer.
-fn any_long(views: &[u128]) -> bool {
-    views
-        .iter()
-        .fold(false, |long, &v| long | ((v as u32) > 12))
-}
-
-#[derive(Clone, Copy)]
-enum Utf8Check {
-    None,
-    Immediate,
-    Run,
-}
-
-impl Utf8Check {
-    fn immediate(utf8: bool) -> Self {
-        if utf8 { Self::Immediate } else { Self::None }
-    }
-
-    fn run(utf8: bool) -> Self {
-        if utf8 { Self::Run } else { Self::None }
-    }
-}

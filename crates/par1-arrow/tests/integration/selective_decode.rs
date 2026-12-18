@@ -1168,7 +1168,7 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
         .unwrap();
         let error = reader.next().unwrap().unwrap_err();
         assert!(
-            matches!(error.kind(), par1_arrow::reader::ParquetErrorKind::General(msg) if msg == "invalid UTF-8 in string column"),
+            matches!(error.kind(), par1_arrow::reader::ParquetErrorKind::General(msg) if msg == "invalid UTF-8 in a byte array value"),
             "{name}: {error}"
         );
     }

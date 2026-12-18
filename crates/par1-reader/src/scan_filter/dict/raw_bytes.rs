@@ -4,7 +4,7 @@
 //! dictionary page in L1-hot 256-entry chunks without building a
 //! `ViewDictionary`, `Vec<u128>`, or `IrColumn`. Anchored predicates fuse
 //! UTF-8 validation with SIMD rare-pair scanning via
-//! [`validate_masked_u32_and_find_pair`].
+//! [`par1_kernel::utf8::validate_masked_u32_and_find_pair`].
 
 use par1_format::errors::{ParquetError, Result};
 use par1_kernel::utf8::validate_masked_u32;
@@ -13,8 +13,8 @@ use super::super::bytes::pred::{anchor_spec, truncated};
 use super::super::bytes::scan::match_anchored_chunk;
 use crate::filter::compile::{BytesPred, CmpPred};
 use crate::value::bytes::Utf8Policy;
+use crate::value::bytes::invalid_utf8;
 use crate::value::bytes::plain_source::{PlainFrame, try_read_frame};
-use crate::value::bytes::utf8_run::invalid_utf8;
 use crate::value::dict_filter::DictMaskCache;
 
 /// Number of dictionary entries framed and validated per L1-hot chunk.

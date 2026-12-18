@@ -4,13 +4,12 @@
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::column::IrBuf;
 
-use super::super::buffer_table::{BufferOrigin, Retention};
-use super::super::view_buf::CompactMode;
 use super::Views;
+use super::buf::CompactMode;
+use super::buffer_table::{BufferOrigin, Retention};
 use crate::col_ops::retention::ViewRetentionPolicy;
-use crate::page::{PagePool, pooled_bytes};
+use crate::page::PagePool;
 
 /// An empty buffer with room for `need` bytes, to copy surviving values
 /// into: from `pool` if a buffer there keeps at most `max_cap` bytes, so a
@@ -30,14 +29,6 @@ fn arena(pool: Option<&Arc<PagePool>>, need: usize, max_cap: usize) -> Result<Ve
         ParquetError::general_fmt(format_args!("cannot allocate {room} bytes of values: {e}"))
     })?;
     Ok(vec)
-}
-
-/// `vec` as an array buffer, returned to `pool` on its last drop.
-fn seal(pool: Option<&Arc<PagePool>>, vec: Vec<u8>) -> IrBuf<u8> {
-    match pool {
-        Some(pool) => pooled_bytes(vec, pool).into(),
-        None => IrBuf::from_vec(vec),
-    }
 }
 
 impl Views {
@@ -61,7 +52,6 @@ impl Views {
             pool,
             |span, retained| arena(pool, span, policy.max_arena_cap(retained)),
             |need| arena(pool, need, policy.max_arena_cap(need)),
-            |vec| seal(pool, vec),
             |origin, retention, b_len, r, lo, hi| {
                 let keep = retention == Retention::Keep || keep_shared_dict(origin, r, b_len);
                 if keep || policy.min_live.meets(r, b_len) {

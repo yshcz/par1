@@ -1,17 +1,19 @@
-//! Arrow view-encoded byte-array decoder ([`Views`]) for `Utf8View` and
-//! `BinaryView`.
+//! Byte-view decoder ([`Views`]) for `Utf8View` and `BinaryView`.
 //!
-//! [`Views`] sits cleanly above [`ViewBuf`](super::view_buf::ViewBuf), which
-//! owns the raw `Vec<u128>` descriptors, backing-buffer table, `DirectPack`
-//! arena, and `finish_ir` (`Utf8Views::new_unchecked` /
-//! `BinaryViews::new_unchecked`). This module handles dictionary construction,
-//! retention policy, compaction policy, `Utf8Policy::Replace` fallback, and
-//! scan orchestration using only [`ViewBuf`]'s safe, invariant-preserving
-//! methods.
+//! [`Views`] sits above [`ViewBuf`], which pairs retention
+//! metadata and pool sizing with the sealed
+//! [`ViewSink`](par1_kernel::byte_sink::ViewSink) accumulator in `par1-kernel`.
+//! This module handles dictionary construction, retention policy, compaction
+//! policy, `Utf8Policy::Replace` fallback, and scan orchestration.
 
+mod arena;
+mod buf;
+mod buffer_table;
 mod compact;
-mod empty;
 mod retention;
+mod select;
+mod sparse_dict;
+mod writers;
 
 use std::sync::Arc;
 
@@ -25,15 +27,8 @@ use par1_kernel::levels::BoundLevel;
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
 
 use super::plain_source::PlainSource;
-use super::select::{
-    select_delta_values, select_plain_bytes_values, select_plain_views_direct_pack_from,
-    select_plain_views_direct_pack_values, select_plain_views_zero_copy_values,
-};
-use super::sparse_dict::SparseViewTarget;
-use super::utf8_run::{
-    inline_replaced, invalid_utf8, replaced_len, utf8_replace_overflow, write_replaced,
-};
-use super::view_buf::{DirectPackWriter, PageViewWriter, Utf8StagedSink, ViewBuf};
+use super::select::{select_delta_values, select_plain_bytes_values};
+use super::utf8_replace::{inline_replaced, replaced_len, utf8_replace_overflow, write_replaced};
 use super::{
     MAX_BUILT_BYTES, Utf8Policy, each_value, page_supply, rows_taken, skip_values, takes_one,
     try_with_checkpoint,
@@ -45,12 +40,21 @@ use crate::value::extent::{MAX_VIEW_OFFSET, checked_view_offset};
 use crate::value::{
     Batch, BoundValues, BufMode, ByteValues, ByteValuesState, DecodeCtl, DictCtl, DictEmit,
     Indices, IndicesState, Lossy, MaskedStep, PageCtl, Slots, ValueDecoder, ValueMask, Values,
-    default_dictionary_column, enter_dict_dense_mask, finish_masked_slots, indices, rest,
-    skip_empty_masked,
+    check_nulls_len, default_dictionary_column, enter_dict_dense_mask, finish_masked_slots,
+    indices, rest, skip_empty_masked,
 };
+use buf::{ViewBuf, ViewLeaf};
 
 pub(crate) use crate::col_ops::retention::ViewRetentionBudget;
 use retention::ViewRetention;
+use select::{
+    select_plain_views_direct_pack_from, select_plain_views_direct_pack_values,
+    select_plain_views_zero_copy_values,
+};
+pub(crate) use writers::{
+    DirectPackWriter, PageViewWriter, PlainSectionWriter, Utf8PageViewWriter, Utf8StagedSink,
+};
+use writers::{filter_select_dict, gather_dict_keys, with_staged_built};
 
 /// Byte arrays as views (`Utf8View` / `BinaryView`) under [`Utf8Policy`]:
 /// values of more than 12 bytes point into the page buffers, and into the
@@ -66,6 +70,8 @@ pub(crate) struct Views {
     /// Per-column zero-copy retention accounting (batch waste counters reset
     /// at `finish_ir`; `shared_page` survives across batches of one page).
     retention: ViewRetention,
+    /// Whether the current batch's `views` buffer was taken from a `ColumnPool`.
+    views_pooled: bool,
 }
 
 impl Views {
@@ -82,6 +88,7 @@ impl Views {
             utf8,
             pool: None,
             retention: ViewRetention::default(),
+            views_pooled: false,
         }
     }
 
@@ -113,7 +120,7 @@ impl Views {
             !self.utf8.is_replace(),
             "page_writer requires non-Replace Views"
         );
-        self.buf.page_writer(page)
+        PageViewWriter::new(&mut self.buf, page)
     }
 
     /// Borrows `self` as a [`DirectPackWriter`].
@@ -123,7 +130,7 @@ impl Views {
             !self.utf8.is_replace(),
             "direct_pack_writer requires non-Replace Views"
         );
-        self.buf.direct_pack_writer(self.pool.as_ref())
+        DirectPackWriter::new(&mut self.buf, self.pool.as_ref())
     }
 
     /// Appends a raw binary slice directly into `self`'s `DirectPack` arena.
@@ -138,16 +145,17 @@ impl Views {
     /// # Panics
     ///
     /// Panics unless `self` uses strict UTF-8 validation.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn with_utf8_staged<R>(
         &mut self,
-        f: impl FnOnce(&mut Utf8StagedSink<'_>) -> Result<R>,
+        f: impl FnOnce(&mut Utf8StagedSink<'_, '_>) -> Result<R>,
     ) -> Result<R> {
         assert!(
             self.utf8.is_utf8() && !self.utf8.is_replace(),
             "with_utf8_staged requires strict UTF-8 Views"
         );
-        self.buf.with_staged(self.pool.as_ref(), f)
+        DirectPackWriter::new(&mut self.buf, self.pool.as_ref()).with_staged(f)
     }
 
     /// Run-driven `DirectPack` selective decoder over any [`PlainSource`].
@@ -168,7 +176,7 @@ impl Views {
         est: usize,
     ) -> Result<usize> {
         assert!(!self.utf8.is_replace());
-        let mut dp = self.buf.direct_pack_writer(self.pool.as_ref());
+        let mut dp = DirectPackWriter::new(&mut self.buf, self.pool.as_ref());
         select_plain_views_direct_pack_from(
             nullable, levels, source, pos, sel, scratch, batch, &mut dp, est,
         )
@@ -250,7 +258,9 @@ impl Views {
                 self.buf.push_page_str(page, at, valid, on_overflow)?;
                 return Ok(true);
             }
-            return self.buf.push_built_str(valid, max_built, on_overflow);
+            return self
+                .buf
+                .push_built_str(self.pool.as_ref(), valid, max_built, on_overflow);
         }
         let len = replaced_len(slice);
         if len > 12 && len > max_built.saturating_sub(self.buf.built_len()) {
@@ -270,7 +280,8 @@ impl Views {
             self.buf.push_str_inline(&repaired)?;
             return Ok(true);
         }
-        self.buf.push_built_str(&repaired, max_built, on_overflow)
+        self.buf
+            .push_built_str(self.pool.as_ref(), &repaired, max_built, on_overflow)
     }
 
     #[cold]
@@ -407,7 +418,7 @@ impl ValueDecoder for Views {
                 buf.decode_delta_length_page(&strict_page, d, n)?;
                 Ok(n)
             }
-            Values::Other(ByteValues::Bytes(d)) => buf.decode_delta_bytes(d, n, max_built),
+            Values::Other(ByteValues::Bytes(d)) => buf.decode_delta_bytes(pool, d, n, max_built),
         });
         match attempt {
             Ok(taken) => Ok(taken),
@@ -451,16 +462,28 @@ impl ValueDecoder for Views {
     }
 
     fn prepare_pool(&mut self, pool: &mut ColumnPool<'_>) {
-        self.buf.prepare_pool(pool);
+        self.views_pooled = true;
+        self.buf.adopt_empty_views(|| pool.take_primary::<u128>());
+        self.buf.prepare_packed_pool(pool);
     }
 
     fn release_pool(&mut self, pool: &mut ColumnPool<'_>) {
-        self.buf.release_pool(pool);
+        self.views_pooled = false;
+        if let Some(views) = self.buf.take_empty_views() {
+            let _ = pool.put_primary(views);
+        }
+        self.buf.release_packed_pool(pool);
     }
 
     fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
         self.retention.budget = ViewRetentionBudget::default();
-        self.buf.finish_ir(self.pool.as_ref(), nulls)
+        let pooled = std::mem::replace(&mut self.views_pooled, false);
+        let leaf = self.buf.finish(self.pool.as_ref(), !pooled)?;
+        check_nulls_len(leaf.len(), nulls.as_ref())?;
+        match leaf {
+            ViewLeaf::Utf8(leaf) => Ok(IrColumn::from_utf8_view(leaf, nulls)?),
+            ViewLeaf::Binary(leaf) => Ok(IrColumn::from_binary_view(leaf, nulls)?),
+        }
     }
 
     fn finish_selected_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
@@ -481,7 +504,7 @@ impl ValueDecoder for Views {
         slots_validity: Option<BitSlice<'_>>,
         cursor_out: Option<&mut Option<crate::value::SparseDictCursor>>,
     ) -> Result<()> {
-        super::sparse_dict::resolve_sparse_dict_views(
+        sparse_dict::resolve_sparse_dict_views(
             self,
             pages,
             dict_header,
@@ -501,8 +524,7 @@ impl ValueDecoder for Views {
         slots_validity: Option<BitSlice<'_>>,
     ) -> Result<()> {
         let dict = DictCtl::new(dictionary, pages).get(|page, n| self.dictionary(page, n))?;
-        self.buf
-            .gather_dict_keys(&dict, keys, slots, slots_validity)
+        gather_dict_keys(&mut self.buf, &dict, keys, slots, slots_validity)
     }
 
     fn dictionary_column(
@@ -578,7 +600,7 @@ impl ValueDecoder for Views {
         let Values::Encoded(Indices { indices, dict }) = values else {
             return Ok(false);
         };
-        self.buf.filter_select_dict(dict, indices, ctx)?;
+        filter_select_dict(&mut self.buf, dict, indices, ctx)?;
         Ok(true)
     }
 }
@@ -595,19 +617,19 @@ fn decode_masked_strict_buf(
         Values::Plain { data, pos } => {
             if page.buf_mode() == BufMode::Pack {
                 let est = page_supply(rest(data, *pos).len(), vals.selected(), page.rows_left());
-                let mut dp = buf.direct_pack_writer(pool);
+                let mut dp = DirectPackWriter::new(buf, pool);
                 select_plain_views_direct_pack_values(data, pos, vals, &mut dp, est)
             } else if page
                 .values_start()
                 .checked_add(data.len())
                 .is_some_and(|end| end <= MAX_VIEW_OFFSET)
             {
-                let mut writer = buf.page_writer(page)?;
+                let mut writer = PageViewWriter::new(buf, page)?;
                 select_plain_views_zero_copy_values(data, pos, vals, &mut writer)
             } else {
-                buf.with_staged(pool, |staged| {
+                DirectPackWriter::new(buf, pool).with_staged(|staged| {
                     select_plain_bytes_values(false, data, pos, vals, |at, slice| {
-                        staged.push_page_or_built(page, Some(at), slice, max_built)
+                        staged.push_page_slice(page, at, slice)
                     })
                 })
             }
@@ -624,94 +646,43 @@ fn decode_masked_strict_buf(
             }
             Ok(emitted)
         }
-        Values::Other(d) => {
-            let direct_pack = page.buf_mode() == BufMode::Pack;
-            let est = if direct_pack {
-                page_supply(
-                    page.buffer()
-                        .as_slice()
-                        .len()
-                        .saturating_sub(page.values_start()),
-                    vals.selected(),
-                    page.rows_left(),
-                )
-            } else {
-                0
-            };
-            buf.with_staged(pool, |staged| {
-                select_delta_values(d, vals, |at_opt, slice| {
-                    if direct_pack && at_opt.is_some() {
-                        staged
-                            .push_direct_pack(slice, est.max(slice.len()))
-                            .map(|()| DictEmit::Continue)
-                    } else {
-                        staged.push_page_or_built(page, at_opt, slice, max_built)
-                    }
+        Values::Other(d) => match d {
+            ByteValues::Length(_) => {
+                let direct_pack = page.buf_mode() == BufMode::Pack;
+                let est = if direct_pack {
+                    page_supply(
+                        page.buffer()
+                            .as_slice()
+                            .len()
+                            .saturating_sub(page.values_start()),
+                        vals.selected(),
+                        page.rows_left(),
+                    )
+                } else {
+                    0
+                };
+                DirectPackWriter::new(buf, pool).with_staged(|staged| {
+                    select_delta_values(d, vals, |at_opt, slice| {
+                        if direct_pack {
+                            staged
+                                .push_direct_pack(slice, est.max(slice.len()))
+                                .map(|()| DictEmit::Continue)
+                        } else {
+                            staged.push_page_slice(
+                                page,
+                                at_opt.expect("DeltaLength yields section offset"),
+                                slice,
+                            )
+                        }
+                    })
                 })
-            })
-        }
+            }
+            ByteValues::Bytes(_) => with_staged_built(buf, pool, |staged| {
+                select_delta_values(d, vals, |_, slice| staged.push_built(slice, max_built))
+            }),
+        },
     }
 }
-
-impl SparseViewTarget for Views {
-    #[inline(always)]
-    fn push_null_views(&mut self, n: usize) -> Result<()> {
-        self.buf.push_nulls(n)
-    }
-
-    #[inline(always)]
-    fn views_len(&self) -> usize {
-        self.buf.len()
-    }
-
-    #[inline(always)]
-    fn reserve_and_extend_zero_views(
-        &mut self,
-        total_slots: usize,
-        init_count: usize,
-    ) -> Result<()> {
-        let _ = self.buf.reserve_and_extend_zeros(total_slots, init_count)?;
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn scatter_sparse_view(
-        &mut self,
-        slice: &[u8],
-        est: usize,
-        start_view: usize,
-        targets: &[(u32, u32)],
-        replaced_scratch: &mut Vec<u8>,
-    ) -> Result<()> {
-        let pool = self.pool.as_ref();
-        if !self.utf8.is_utf8() {
-            return self
-                .buf
-                .scatter_binary(slice, pool, est, start_view, targets);
-        }
-        if let Ok(valid) = std::str::from_utf8(slice) {
-            return self.buf.scatter_str(valid, pool, est, start_view, targets);
-        }
-        if !self.utf8.is_replace() {
-            return Err(invalid_utf8());
-        }
-        replaced_scratch.clear();
-        let rep_len = replaced_len(slice);
-        write_replaced(slice, rep_len, replaced_scratch)?;
-        let valid =
-            std::str::from_utf8(replaced_scratch).expect("write_replaced emits valid UTF-8");
-        self.buf.scatter_str(valid, pool, est, start_view, targets)
-    }
-
-    #[inline(always)]
-    fn spread_views(&mut self, start_view: usize, slots: &Slots<'_>) -> Result<()> {
-        self.buf
-            .spread_in_place(start_view, &slots.validity(slots.len())?)
-    }
-}
-
-#[cfg(test)]
-pub(crate) use empty::plain_view;
 
 #[cfg(test)]
 impl Views {
@@ -739,11 +710,6 @@ impl Views {
         self.buf.test_drop_buffers();
     }
 
-    pub(super) fn test_ensure_packed_room(&mut self, need: usize, est: usize) -> Result<u32> {
-        self.buf
-            .test_ensure_packed_room(self.pool.as_ref(), need, est)
-    }
-
     pub(super) fn test_decode_plain_direct_pack(
         &mut self,
         data: &[u8],
@@ -762,7 +728,7 @@ impl Views {
 
 #[cfg(test)]
 mod tests {
-    use super::super::arena::{inline_view_slice, outline_view_slice};
+    use super::arena::{inline_view_slice, outline_view_slice};
     use super::*;
 
     #[test]
@@ -786,14 +752,14 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "raw binary push on UTF-8 Views")]
+    #[should_panic(expected = "raw binary push on UTF-8 ViewSink")]
     fn utf8_views_reject_raw_binary_direct_pack_push() {
         let mut views = Views::new(Utf8Policy::Strict);
         let _ = views.push_direct_pack_binary(b"\xff", 16);
     }
 
     #[test]
-    #[should_panic(expected = "raw binary push on UTF-8 Views")]
+    #[should_panic(expected = "raw binary push on UTF-8 ViewSink")]
     fn utf8_views_reject_raw_binary_page_slice_push() {
         let buf = PageBuffer::from_vec(vec![0u8; 32]);
         let page = PageCtl::new(&buf, 0, 1, 1, BufMode::Auto);
@@ -803,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "zero-copy UTF-8 slice does not alias page buffer")]
+    #[should_panic(expected = "slice does not alias buffer")]
     fn utf8_views_reject_unaliased_zero_copy_staged_slice() {
         let buf = PageBuffer::from_vec(vec![b'a'; 64]);
         let page = PageCtl::new(&buf, 0, 1, 1, BufMode::Auto);
@@ -982,8 +948,7 @@ mod tests {
                 writer
                     .with_plain_section(page_buf.as_slice(), 0, 17, true, |sec| {
                         for _ in 0..17 {
-                            let _ = sec.next_frame()?;
-                            sec.emit_current();
+                            let _ = sec.step_frame::<false>()?;
                             if sec.maybe_flush_utf8().is_err() {
                                 saw_inner_err = true;
                             }
@@ -1047,7 +1012,7 @@ mod tests {
 
     #[test]
     fn inline_view_length_derived_strictly_from_validated_slice_not_prefix() {
-        use super::super::plain_chunk::PlainChunkFrames;
+        use super::super::PlainChunkFrames;
 
         // Buffer with a bogus 4-byte length prefix (255) directly before valid
         // 3-byte UTF-8 "abc" and non-zero trailing garbage bytes.

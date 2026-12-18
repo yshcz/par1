@@ -12,9 +12,11 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::BitSlice;
 
-use super::plain_source::{
+use super::super::plain_source::{
     PlainFrameCursor, PlainSource, SliceSource, StreamSource, try_read_frame,
 };
+use super::super::utf8_replace::{invalid_utf8, replaced_len, write_replaced};
+use super::Views;
 use crate::page::{DictionaryHeader, Pages};
 use crate::value::{Slots, SparseDictCursor, reserve};
 
@@ -125,26 +127,32 @@ fn skip_plain_entries<S: PlainSource>(
     Ok(())
 }
 
-/// Output sink required by sparse dictionary byte-view resolution, implemented
-/// by `Views` so `sparse_dict` stays strictly below `views` without exposing
-/// mutable access to `Views::views`.
-pub(super) trait SparseViewTarget {
-    fn push_null_views(&mut self, n: usize) -> Result<()>;
-    fn views_len(&self) -> usize;
-    fn reserve_and_extend_zero_views(
-        &mut self,
-        total_slots: usize,
-        init_count: usize,
-    ) -> Result<()>;
-    fn scatter_sparse_view(
-        &mut self,
-        slice: &[u8],
-        est: usize,
-        start_view: usize,
-        targets: &[(u32, u32)],
-        replaced_scratch: &mut Vec<u8>,
-    ) -> Result<()>;
-    fn spread_views(&mut self, start_view: usize, slots: &Slots<'_>) -> Result<()>;
+#[inline(always)]
+fn scatter_sparse_view(
+    views: &mut Views,
+    slice: &[u8],
+    est: usize,
+    start_view: usize,
+    targets: &[(u32, u32)],
+    replaced_scratch: &mut Vec<u8>,
+) -> Result<()> {
+    let pool = views.pool.as_ref();
+    if !views.utf8.is_utf8() {
+        return views
+            .buf
+            .scatter_binary(slice, pool, est, start_view, targets);
+    }
+    if let Ok(valid) = std::str::from_utf8(slice) {
+        return views.buf.scatter_str(valid, pool, est, start_view, targets);
+    }
+    if !views.utf8.is_replace() {
+        return Err(invalid_utf8());
+    }
+    replaced_scratch.clear();
+    let rep_len = replaced_len(slice);
+    write_replaced(slice, rep_len, replaced_scratch)?;
+    let valid = std::str::from_utf8(replaced_scratch).expect("write_replaced emits valid UTF-8");
+    views.buf.scatter_str(valid, pool, est, start_view, targets)
 }
 
 #[derive(Clone, Copy)]
@@ -155,8 +163,8 @@ struct SparseResolveSpec<'a> {
     est_bytes: usize,
 }
 
-fn resolve_from_source<S: PlainSource, V: SparseViewTarget + ?Sized>(
-    views: &mut V,
+fn resolve_from_source<S: PlainSource>(
+    views: &mut Views,
     source: &mut S,
     spec: SparseResolveSpec<'_>,
 ) -> Result<()> {
@@ -199,7 +207,8 @@ fn resolve_from_source<S: PlainSource, V: SparseViewTarget + ?Sized>(
         while oi < spec.order.len() && spec.order[oi].0 == key_u32 {
             oi += 1;
         }
-        views.scatter_sparse_view(
+        scatter_sparse_view(
+            views,
             val,
             spec.est_bytes,
             spec.start_view,
@@ -227,10 +236,10 @@ fn key_out_of_range(key: u32, dict_len: usize) -> ParquetError {
 }
 
 /// Resolves `keys` (valid dictionary indices for `slots` output slots) from
-/// `dict_header` into `views` via `DirectPack`, leaving `Dictionary::decoded`
-/// untouched.
-pub(super) fn resolve_sparse_dict_views<V: SparseViewTarget + ?Sized>(
-    views: &mut V,
+/// `dict_header` into `views` via `DirectPack`, leaving the chunk's
+/// [`Dictionary`](crate::value::Dictionary) cache untouched.
+pub(super) fn resolve_sparse_dict_views(
+    views: &mut Views,
     pages: &mut Pages,
     dict_header: &DictionaryHeader,
     keys: &[u32],
@@ -239,7 +248,7 @@ pub(super) fn resolve_sparse_dict_views<V: SparseViewTarget + ?Sized>(
     cursor_out: Option<&mut Option<SparseDictCursor>>,
 ) -> Result<()> {
     if keys.is_empty() {
-        return views.push_null_views(slots);
+        return views.buf.push_nulls(slots);
     }
 
     let dict_len = dict_header.num_values as usize;
@@ -271,8 +280,8 @@ pub(super) fn resolve_sparse_dict_views<V: SparseViewTarget + ?Sized>(
         .max(16);
     let est_bytes = keys.len().saturating_mul(avg_bytes);
 
-    let start_view = views.views_len();
-    views.reserve_and_extend_zero_views(slots, keys.len())?;
+    let start_view = views.buf.len();
+    let _ = views.buf.reserve_and_extend_zeros(slots, keys.len())?;
 
     let spec = SparseResolveSpec {
         dict_len,
@@ -309,7 +318,9 @@ pub(super) fn resolve_sparse_dict_views<V: SparseViewTarget + ?Sized>(
         let slots_spec = Slots::new(mask);
         assert_eq!(slots_spec.len(), slots);
         assert_eq!(slots_spec.valid(), keys.len());
-        views.spread_views(start_view, &slots_spec)?;
+        views
+            .buf
+            .spread_in_place(start_view, &slots_spec.validity(slots_spec.len())?)?;
     }
     Ok(())
 }
@@ -328,8 +339,8 @@ mod tests {
     use par1_ir::buffer::IrBuf;
     use par1_ir::schema::IrType;
 
-    use super::super::Utf8Policy;
-    use super::super::views::Views;
+    use super::super::super::Utf8Policy;
+    use super::super::Views;
     use super::*;
     use crate::leaf::FlatLeaf;
     use crate::nested::leaf::{LeafBatch, LeafShape, LevelCost, NestedLeaf};
@@ -973,7 +984,7 @@ mod tests {
 
         // Total pages decompressed: 1 data page + 1 single dictionary load
         // (batch 0 retains `SparseDictCursor`, batch 1 finishes/reuses it without
-        // re-decompressing, and batches 2..6 + dense read reuse `dictionary.decoded`).
+        // re-decompressing, and batches 2..6 + dense read reuse the cached `Dictionary`).
         let decompressed = nested.take_page_metrics().pages_decompressed;
         assert_eq!(
             decompressed, 2,

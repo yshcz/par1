@@ -5,6 +5,10 @@ use par1_format::errors::Result;
 use par1_ir::bitmap::BitBuilder;
 use par1_kernel::utf8::{find_pair, validate_masked_u32_and_find_pair};
 
+use super::empty_scan::{
+    walk_plain_empty_direct_pack, walk_plain_empty_direct_pack_writer, walk_plain_empty_none,
+    walk_plain_empty_zero_copy,
+};
 use super::pred::{
     AnchorKind, AnchorSpec, WordWriter, anchor_spec, count_valid_bits, load_valid_word64, truncated,
 };
@@ -12,11 +16,11 @@ use super::sink::{AdaptiveSink, ChunkPayload, ChunkViewSink, FramedChunkSink, Pa
 use crate::filter::compile::BytesPred;
 use crate::selection::MaskSlice;
 use crate::value::Batch;
+use crate::value::bytes::StagedUtf8;
 use crate::value::bytes::plain_source::{PlainFrameCursor, PlainSource, try_read_frame};
-use crate::value::bytes::utf8_run::StagedUtf8;
 use crate::value::bytes::{
-    FramedPlainChunk, PLAIN_CHUNK_CAP, PlainChunkFrames, Utf8PageViewWriter, Utf8PlainChunk,
-    Utf8StagedSink, Views,
+    DirectPackWriter, FramedPlainChunk, PLAIN_CHUNK_CAP, PageViewWriter, PlainChunkFrames,
+    Utf8PageViewWriter, Utf8PlainChunk, Utf8StagedSink,
 };
 
 /// Walks `rows` rows of `PLAIN` byte-array values from `pos` of `source` for
@@ -42,7 +46,7 @@ pub(super) fn walk_plain_empty(
     out: &mut BitBuilder,
 ) -> Result<usize> {
     match sink {
-        ChunkViewSink::None => Views::walk_plain_empty_none(
+        ChunkViewSink::None => walk_plain_empty_none(
             source,
             pos,
             rows,
@@ -53,7 +57,7 @@ pub(super) fn walk_plain_empty(
             batch,
             out,
         ),
-        ChunkViewSink::ZeroCopy(writer) => Views::walk_plain_empty_zero_copy(
+        ChunkViewSink::ZeroCopy(writer) => walk_plain_empty_zero_copy(
             writer,
             source,
             pos,
@@ -65,7 +69,8 @@ pub(super) fn walk_plain_empty(
             batch,
             out,
         ),
-        ChunkViewSink::DirectPack { views, est } => views.walk_plain_empty_direct_pack(
+        ChunkViewSink::DirectPack { views, est } => walk_plain_empty_direct_pack(
+            views,
             source,
             pos,
             rows,
@@ -295,15 +300,28 @@ fn filter_framed_chunk(
             ChunkPayload::Binary(&framed)
         };
         let view = payload.framed();
+        let chunk = view.chunk();
+        let val_ends = view.val_ends();
         let val_to_row = view.val_to_row();
-        for (val_idx, &row_byte) in val_to_row.iter().enumerate() {
-            if pred.matches_slice(view.entry_bytes(val_idx)) {
-                let row = if validity.is_nullable {
-                    row_byte as usize
-                } else {
-                    val_idx
-                };
-                raw_match[row / 64] |= 1u64 << (row % 64);
+        let mut start = 4usize;
+        if validity.is_nullable {
+            for (&end, &row_byte) in val_ends.iter().zip(val_to_row.iter()) {
+                let bytes = &chunk[start..end];
+                start = end + 4;
+                if pred.matches_slice(bytes) {
+                    let row = usize::from(row_byte);
+                    raw_match[row / 64] |= 1u64 << (row % 64);
+                }
+            }
+        } else {
+            debug_assert!(val_ends.len() <= 256);
+            let count = val_ends.len().min(256);
+            for (val_idx, &end) in val_ends[..count].iter().enumerate() {
+                let bytes = &chunk[start..end];
+                start = end + 4;
+                if pred.matches_slice(bytes) {
+                    raw_match[val_idx / 64] |= 1u64 << (val_idx % 64);
+                }
             }
         }
         0
@@ -586,7 +604,7 @@ impl SelectedRowSink for MaskOnlyRowSink<'_> {
         if self.utf8 {
             self.staged.flush()?;
         }
-        Views::walk_plain_empty_none(
+        walk_plain_empty_none(
             source,
             pos,
             run_len,
@@ -600,12 +618,12 @@ impl SelectedRowSink for MaskOnlyRowSink<'_> {
     }
 }
 
-struct Utf8DirectPackRowSink<'a, 'b> {
-    views: &'a mut Utf8StagedSink<'b>,
+struct Utf8DirectPackRowSink<'a, 'b, 'c> {
+    views: &'a mut Utf8StagedSink<'b, 'c>,
     est: usize,
 }
 
-impl SelectedRowSink for Utf8DirectPackRowSink<'_, '_> {
+impl Utf8DirectPackRowSink<'_, '_, '_> {
     #[inline(always)]
     fn push_null(&mut self, batch: &mut Batch) -> Result<()> {
         self.views.push_null()?;
@@ -635,75 +653,13 @@ impl SelectedRowSink for Utf8DirectPackRowSink<'_, '_> {
         }
         Ok(())
     }
-
-    #[inline]
-    fn run_chunked(
-        &mut self,
-        source: &mut dyn PlainSource,
-        pos: usize,
-        run_len: usize,
-        pred: &BytesPred,
-        null_allowed: bool,
-        utf8: bool,
-        batch: &mut Batch,
-        out: &mut BitBuilder,
-        hits: &mut Vec<usize>,
-    ) -> Result<usize> {
-        let est = self.est;
-        self.views.with_flushed(|dp| {
-            let mut target = FramedChunkSink::DirectPack { dp, est };
-            filter_plain_chunked_inner(
-                source,
-                pos,
-                run_len,
-                None,
-                pred,
-                null_allowed,
-                utf8,
-                &mut target,
-                batch,
-                out,
-                hits,
-            )
-        })
-    }
-
-    #[inline]
-    fn run_empty(
-        &mut self,
-        source: &mut dyn PlainSource,
-        pos: usize,
-        run_len: usize,
-        want_empty: bool,
-        null_allowed: bool,
-        utf8: bool,
-        batch: &mut Batch,
-        out: &mut BitBuilder,
-    ) -> Result<usize> {
-        let est = self.est;
-        self.views.with_flushed(|dp| {
-            Views::walk_plain_empty_direct_pack_writer(
-                dp,
-                source,
-                pos,
-                run_len,
-                None,
-                want_empty,
-                null_allowed,
-                utf8,
-                est,
-                batch,
-                out,
-            )
-        })
-    }
 }
 
-struct Utf8ZeroCopyRowSink<'a, 'w, 'p> {
-    writer: &'a mut Utf8PageViewWriter<'w, 'p>,
+struct Utf8ZeroCopyRowSink<'a, 'b, 'c> {
+    writer: &'a mut Utf8PageViewWriter<'b, 'c>,
 }
 
-impl SelectedRowSink for Utf8ZeroCopyRowSink<'_, '_, '_> {
+impl Utf8ZeroCopyRowSink<'_, '_, '_> {
     #[inline(always)]
     fn push_null(&mut self, batch: &mut Batch) -> Result<()> {
         self.writer.push_null()?;
@@ -732,6 +688,270 @@ impl SelectedRowSink for Utf8ZeroCopyRowSink<'_, '_, '_> {
         }
         Ok(())
     }
+}
+
+/// Row-level sparse-run target used inside a scoped UTF-8 staged batch.
+trait SparseRowSink {
+    fn push_null(&mut self, batch: &mut Batch) -> Result<()>;
+    fn on_value(
+        &mut self,
+        avail: &[u8],
+        start: usize,
+        len: usize,
+        ok: bool,
+        batch: &mut Batch,
+    ) -> Result<()>;
+}
+
+impl SparseRowSink for Utf8DirectPackRowSink<'_, '_, '_> {
+    #[inline(always)]
+    fn push_null(&mut self, batch: &mut Batch) -> Result<()> {
+        Self::push_null(self, batch)
+    }
+
+    #[inline(always)]
+    fn on_value(
+        &mut self,
+        avail: &[u8],
+        start: usize,
+        len: usize,
+        ok: bool,
+        batch: &mut Batch,
+    ) -> Result<()> {
+        Self::on_value(self, avail, start, len, ok, batch)
+    }
+}
+
+impl SparseRowSink for Utf8ZeroCopyRowSink<'_, '_, '_> {
+    #[inline(always)]
+    fn push_null(&mut self, batch: &mut Batch) -> Result<()> {
+        Self::push_null(self, batch)
+    }
+
+    #[inline(always)]
+    fn on_value(
+        &mut self,
+        avail: &[u8],
+        start: usize,
+        len: usize,
+        ok: bool,
+        batch: &mut Batch,
+    ) -> Result<()> {
+        Self::on_value(self, avail, start, len, ok, batch)
+    }
+}
+
+#[inline(always)]
+fn skip_selected_gap(
+    source: &mut dyn PlainSource,
+    pos: &mut usize,
+    row_pos: usize,
+    run_start: usize,
+    valid: Option<&[u8]>,
+    writer: &mut WordWriter<'_>,
+) -> Result<()> {
+    if run_start > row_pos {
+        let gap = run_start - row_pos;
+        writer.push_zeros(gap);
+        let skip_vals = match valid {
+            Some(v) => count_valid_bits(v, row_pos, gap),
+            None => gap,
+        };
+        if skip_vals > 0 {
+            source.skip_values(pos, skip_vals)?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluates one sparse selected PLAIN run into a monomorphized row sink"
+)]
+fn eval_sparse_run<S: SparseRowSink>(
+    source: &mut dyn PlainSource,
+    pos: &mut usize,
+    run: std::ops::Range<usize>,
+    valid: Option<&[u8]>,
+    pred: &BytesPred,
+    want_empty: Option<bool>,
+    null_allowed: bool,
+    sink: &mut S,
+    batch: &mut Batch,
+    writer: &mut WordWriter<'_>,
+) -> Result<()> {
+    let mut cursor = PlainFrameCursor::new(source, *pos);
+    let mut avail = cursor.avail();
+    let mut p = *pos;
+    for r in run {
+        if valid.is_some_and(|v| (v[r / 8] >> (r % 8)) & 1 == 0) {
+            writer.push_bit(null_allowed);
+            if null_allowed {
+                sink.push_null(batch)?;
+            }
+            continue;
+        }
+        let frame = match try_read_frame(avail, p) {
+            Some(frame) => frame,
+            None => {
+                let frame = cursor.refill_at(p, |_, _, total| truncated(total))?;
+                avail = cursor.avail();
+                frame
+            }
+        };
+        p = frame.end();
+        let ok = match want_empty {
+            Some(want) => frame.is_empty() == want,
+            None => pred.matches_slice(&avail[frame.start()..frame.end()]),
+        };
+        sink.on_value(avail, frame.start(), frame.len() as usize, ok, batch)?;
+        writer.push_bit(ok);
+    }
+    *pos = p;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "drains consecutive sparse selected PLAIN runs inside one staged UTF-8 batch"
+)]
+fn drain_sparse_runs<S: SparseRowSink, I: Iterator<Item = std::ops::Range<usize>>>(
+    source: &mut dyn PlainSource,
+    pos: &mut usize,
+    row_pos: &mut usize,
+    runs: &mut std::iter::Peekable<I>,
+    valid: Option<&[u8]>,
+    pred: &BytesPred,
+    want_empty: Option<bool>,
+    null_allowed: bool,
+    stop_at_fast: bool,
+    sink: &mut S,
+    batch: &mut Batch,
+    writer: &mut WordWriter<'_>,
+) -> Result<()> {
+    loop {
+        let next = if stop_at_fast {
+            runs.next_if(|r| r.end - r.start < 16)
+        } else {
+            runs.next()
+        };
+        let Some(run) = next else {
+            break;
+        };
+        skip_selected_gap(source, pos, *row_pos, run.start, valid, writer)?;
+        let run_end = run.end;
+        eval_sparse_run(
+            source,
+            pos,
+            run,
+            valid,
+            pred,
+            want_empty,
+            null_allowed,
+            sink,
+            batch,
+            writer,
+        )?;
+        *row_pos = run_end;
+    }
+    Ok(())
+}
+
+/// Run-level target for UTF-8 selective `PLAIN` scans, isolating fast-path
+/// `>= 16`-row runs alongside scoped staged batches for `< 16`-row runs.
+trait Utf8SelectedTarget {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "opens one scoped UTF-8 staged batch for consecutive sparse runs"
+    )]
+    fn eval_sparse_group<I: Iterator<Item = std::ops::Range<usize>>>(
+        &mut self,
+        source: &mut dyn PlainSource,
+        pos: &mut usize,
+        row_pos: &mut usize,
+        runs: &mut std::iter::Peekable<I>,
+        valid: Option<&[u8]>,
+        pred: &BytesPred,
+        want_empty: Option<bool>,
+        null_allowed: bool,
+        stop_at_fast: bool,
+        batch: &mut Batch,
+        writer: &mut WordWriter<'_>,
+    ) -> Result<()>;
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards contiguous anchored run into chunked evaluator"
+    )]
+    fn run_chunked(
+        &mut self,
+        source: &mut dyn PlainSource,
+        pos: usize,
+        run_len: usize,
+        pred: &BytesPred,
+        null_allowed: bool,
+        batch: &mut Batch,
+        out: &mut BitBuilder,
+        hits: &mut Vec<usize>,
+    ) -> Result<usize>;
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards contiguous empty-comparison run into specialized walker"
+    )]
+    fn run_empty(
+        &mut self,
+        source: &mut dyn PlainSource,
+        pos: usize,
+        run_len: usize,
+        want_empty: bool,
+        null_allowed: bool,
+        batch: &mut Batch,
+        out: &mut BitBuilder,
+    ) -> Result<usize>;
+}
+
+struct Utf8DirectPackTarget<'a, 'b> {
+    dp: &'a mut DirectPackWriter<'b>,
+    est: usize,
+}
+
+impl Utf8SelectedTarget for Utf8DirectPackTarget<'_, '_> {
+    #[inline]
+    fn eval_sparse_group<I: Iterator<Item = std::ops::Range<usize>>>(
+        &mut self,
+        source: &mut dyn PlainSource,
+        pos: &mut usize,
+        row_pos: &mut usize,
+        runs: &mut std::iter::Peekable<I>,
+        valid: Option<&[u8]>,
+        pred: &BytesPred,
+        want_empty: Option<bool>,
+        null_allowed: bool,
+        stop_at_fast: bool,
+        batch: &mut Batch,
+        writer: &mut WordWriter<'_>,
+    ) -> Result<()> {
+        let est = self.est;
+        self.dp.with_staged(|views| {
+            let mut sink = Utf8DirectPackRowSink { views, est };
+            drain_sparse_runs(
+                source,
+                pos,
+                row_pos,
+                runs,
+                valid,
+                pred,
+                want_empty,
+                null_allowed,
+                stop_at_fast,
+                &mut sink,
+                batch,
+                writer,
+            )
+        })
+    }
 
     #[inline]
     fn run_chunked(
@@ -741,27 +961,27 @@ impl SelectedRowSink for Utf8ZeroCopyRowSink<'_, '_, '_> {
         run_len: usize,
         pred: &BytesPred,
         null_allowed: bool,
-        utf8: bool,
         batch: &mut Batch,
         out: &mut BitBuilder,
         hits: &mut Vec<usize>,
     ) -> Result<usize> {
-        self.writer.with_flushed(|writer| {
-            let mut target = FramedChunkSink::ZeroCopy(writer);
-            filter_plain_chunked_inner(
-                source,
-                pos,
-                run_len,
-                None,
-                pred,
-                null_allowed,
-                utf8,
-                &mut target,
-                batch,
-                out,
-                hits,
-            )
-        })
+        let mut target = FramedChunkSink::DirectPack {
+            dp: self.dp,
+            est: self.est,
+        };
+        filter_plain_chunked_inner(
+            source,
+            pos,
+            run_len,
+            None,
+            pred,
+            null_allowed,
+            true,
+            &mut target,
+            batch,
+            out,
+            hits,
+        )
     }
 
     #[inline]
@@ -772,25 +992,216 @@ impl SelectedRowSink for Utf8ZeroCopyRowSink<'_, '_, '_> {
         run_len: usize,
         want_empty: bool,
         null_allowed: bool,
-        utf8: bool,
         batch: &mut Batch,
         out: &mut BitBuilder,
     ) -> Result<usize> {
-        self.writer.with_flushed(|writer| {
-            Views::walk_plain_empty_zero_copy(
-                writer,
+        walk_plain_empty_direct_pack_writer(
+            self.dp,
+            source,
+            pos,
+            run_len,
+            None,
+            want_empty,
+            null_allowed,
+            true,
+            self.est,
+            batch,
+            out,
+        )
+    }
+}
+
+struct Utf8ZeroCopyTarget<'a, 'b> {
+    writer: &'a mut PageViewWriter<'b>,
+}
+
+impl Utf8SelectedTarget for Utf8ZeroCopyTarget<'_, '_> {
+    #[inline]
+    fn eval_sparse_group<I: Iterator<Item = std::ops::Range<usize>>>(
+        &mut self,
+        source: &mut dyn PlainSource,
+        pos: &mut usize,
+        row_pos: &mut usize,
+        runs: &mut std::iter::Peekable<I>,
+        valid: Option<&[u8]>,
+        pred: &BytesPred,
+        want_empty: Option<bool>,
+        null_allowed: bool,
+        stop_at_fast: bool,
+        batch: &mut Batch,
+        writer: &mut WordWriter<'_>,
+    ) -> Result<()> {
+        self.writer.with_staged(|staged| {
+            let mut sink = Utf8ZeroCopyRowSink { writer: staged };
+            drain_sparse_runs(
                 source,
                 pos,
-                run_len,
-                None,
+                row_pos,
+                runs,
+                valid,
+                pred,
                 want_empty,
                 null_allowed,
-                utf8,
+                stop_at_fast,
+                &mut sink,
                 batch,
-                out,
+                writer,
             )
         })
     }
+
+    #[inline]
+    fn run_chunked(
+        &mut self,
+        source: &mut dyn PlainSource,
+        pos: usize,
+        run_len: usize,
+        pred: &BytesPred,
+        null_allowed: bool,
+        batch: &mut Batch,
+        out: &mut BitBuilder,
+        hits: &mut Vec<usize>,
+    ) -> Result<usize> {
+        let mut target = FramedChunkSink::ZeroCopy(self.writer);
+        filter_plain_chunked_inner(
+            source,
+            pos,
+            run_len,
+            None,
+            pred,
+            null_allowed,
+            true,
+            &mut target,
+            batch,
+            out,
+            hits,
+        )
+    }
+
+    #[inline]
+    fn run_empty(
+        &mut self,
+        source: &mut dyn PlainSource,
+        pos: usize,
+        run_len: usize,
+        want_empty: bool,
+        null_allowed: bool,
+        batch: &mut Batch,
+        out: &mut BitBuilder,
+    ) -> Result<usize> {
+        walk_plain_empty_zero_copy(
+            self.writer,
+            source,
+            pos,
+            run_len,
+            None,
+            want_empty,
+            null_allowed,
+            true,
+            batch,
+            out,
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inner loop for UTF-8 selective PLAIN scans reusing caller source, selection, and target"
+)]
+fn filter_plain_selected_utf8_inner<T: Utf8SelectedTarget>(
+    source: &mut dyn PlainSource,
+    mut pos: usize,
+    rows: usize,
+    page_sel: MaskSlice<'_>,
+    valid: Option<&[u8]>,
+    pred: &BytesPred,
+    null_allowed: bool,
+    target: &mut T,
+    batch: &mut Batch,
+    out: &mut BitBuilder,
+    hits: &mut Vec<usize>,
+) -> Result<(usize, usize)> {
+    let mut writer = WordWriter::new(out);
+    let mut row_pos = 0usize;
+    let want_empty = pred.empty_comparison();
+    let has_anchor = anchor_spec(pred, false).is_some();
+    let fast_eligible = valid.is_none() && (has_anchor || want_empty.is_some());
+    let mut runs = page_sel.runs_in(0, rows).peekable();
+
+    if !fast_eligible {
+        target.eval_sparse_group(
+            source,
+            &mut pos,
+            &mut row_pos,
+            &mut runs,
+            valid,
+            pred,
+            want_empty,
+            null_allowed,
+            false,
+            batch,
+            &mut writer,
+        )?;
+    } else {
+        while let Some(first) = runs.peek() {
+            let run_len = first.end - first.start;
+            if run_len >= 16 {
+                let run = runs.next().expect("peeked run");
+                skip_selected_gap(source, &mut pos, row_pos, run.start, None, &mut writer)?;
+                writer.flush();
+                pos = if has_anchor {
+                    target.run_chunked(
+                        source,
+                        pos,
+                        run_len,
+                        pred,
+                        null_allowed,
+                        batch,
+                        writer.out,
+                        hits,
+                    )?
+                } else {
+                    target.run_empty(
+                        source,
+                        pos,
+                        run_len,
+                        want_empty.expect("fast_eligible without anchor requires want_empty"),
+                        null_allowed,
+                        batch,
+                        writer.out,
+                    )?
+                };
+                row_pos = run.end;
+            } else {
+                target.eval_sparse_group(
+                    source,
+                    &mut pos,
+                    &mut row_pos,
+                    &mut runs,
+                    None,
+                    pred,
+                    want_empty,
+                    null_allowed,
+                    true,
+                    batch,
+                    &mut writer,
+                )?;
+            }
+        }
+    }
+
+    let trail = rows - row_pos;
+    let deferred_skips = if trail > 0 {
+        writer.push_zeros(trail);
+        match valid {
+            Some(v) => count_valid_bits(v, row_pos, trail),
+            None => trail,
+        }
+    } else {
+        0
+    };
+    writer.flush();
+    Ok((pos, deferred_skips))
 }
 
 struct BinaryRowSink<'a, 'b> {
@@ -876,9 +1287,9 @@ impl SelectedRowSink for BinaryRowSink<'_, '_> {
 /// Evaluates `pred` on a narrowed [`MaskSlice`] (`0 < active < rows`) of a
 /// `PLAIN` page backed by `source`, skipping unselected gaps without UTF-8 or
 /// predicate work, staging scattered UTF-8 checks across gaps in bulk SIMD
-/// buffers owned by [`Views::with_utf8_staged`] / [`StagedUtf8`], packing
-/// output bits into 64-bit words, and returning `(new_pos,
-/// deferred_trailing_value_skips)`.
+/// buffers owned by [`DirectPackWriter::with_staged`],
+/// [`PageViewWriter::with_staged`], or [`StagedUtf8`], packing output bits into
+/// 64-bit words, and returning `(new_pos, deferred_trailing_value_skips)`.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -935,12 +1346,10 @@ pub(super) fn filter_plain_selected_mask(
         }),
         ChunkViewSink::DirectPack { views, est } => {
             let est = *est;
-            views.with_utf8_staged(|utf8_views| {
-                let mut target = Utf8DirectPackRowSink {
-                    views: utf8_views,
-                    est,
-                };
-                filter_plain_selected_mask_inner(
+            let mut dp = views.direct_pack_writer();
+            dp.try_transaction(|dp| {
+                let mut target = Utf8DirectPackTarget { dp, est };
+                filter_plain_selected_utf8_inner(
                     source,
                     pos,
                     rows,
@@ -948,7 +1357,6 @@ pub(super) fn filter_plain_selected_mask(
                     valid,
                     pred,
                     null_allowed,
-                    true,
                     &mut target,
                     batch,
                     out,
@@ -956,9 +1364,9 @@ pub(super) fn filter_plain_selected_mask(
                 )
             })
         }
-        ChunkViewSink::ZeroCopy(writer) => writer.with_staged(|staged| {
-            let mut target = Utf8ZeroCopyRowSink { writer: staged };
-            filter_plain_selected_mask_inner(
+        ChunkViewSink::ZeroCopy(writer) => writer.try_transaction(|writer| {
+            let mut target = Utf8ZeroCopyTarget { writer };
+            filter_plain_selected_utf8_inner(
                 source,
                 pos,
                 rows,
@@ -966,7 +1374,6 @@ pub(super) fn filter_plain_selected_mask(
                 valid,
                 pred,
                 null_allowed,
-                true,
                 &mut target,
                 batch,
                 out,
@@ -1069,7 +1476,7 @@ fn filter_plain_selected_mask_inner<S: SelectedRowSink>(
             };
             pos = frame.end();
             let ok = match want_empty {
-                Some(want) => (frame.len() == 0) == want,
+                Some(want) => frame.is_empty() == want,
                 None => pred.matches_slice(&avail[frame.start()..frame.end()]),
             };
             sink.on_value(avail, frame.start(), frame.len() as usize, ok, batch)?;

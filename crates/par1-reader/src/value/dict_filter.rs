@@ -656,6 +656,17 @@ fn filter_select_dict_rows_erased(
     for_each_nullable_filter_chunk(valid_bytes, rem, None, passes_null, &mut op)
 }
 
+/// Single-pass dictionary filter + gather driver emitting surviving entries
+/// through a custom [`DictSelectSink`] without exposing raw output buffers.
+pub(super) fn filter_select_dict_rows_with_sink(
+    indices: &mut BoundHybrid<'_>,
+    dict_len: usize,
+    sink: &mut dyn DictSelectSink,
+    ctl: &mut DictSelectCtl<'_, '_>,
+) -> Result<()> {
+    filter_select_dict_rows_erased(indices, dict_len, sink, ctl)
+}
+
 /// Single-pass dictionary filter + gather driver for slice-backed dictionaries
 /// (used by `Fixed`).
 ///
