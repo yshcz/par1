@@ -15,8 +15,21 @@ use crate::leaf::FlatLeaf;
 use crate::page::{PageBuffer, Pages};
 use crate::selection::WindowSelection;
 use crate::value::bytes::plain_source::SliceSource;
-use crate::value::bytes::{Utf8Policy, Views, plain_view};
+use crate::value::bytes::{Utf8Policy, Views};
 use crate::value::{Batch, BufMode, PageCtl};
+
+/// Test helper constructing the 16-byte view of the value of `len` bytes at
+/// `start` of `data`: inline up to 12 bytes (deriving length strictly from
+/// `len`), else out-of-line at `at` of `buffer`.
+fn plain_view(data: &[u8], start: usize, len: usize, buffer: u32, at: u32) -> u128 {
+    use par1_kernel::byte_sink::inline_view_slice;
+    use par1_kernel::plain::decode_bytes::long_view;
+    if len <= 12 {
+        inline_view_slice(&data[start..], len)
+    } else {
+        long_view(&data[start..start + len], buffer, at)
+    }
+}
 
 impl FlatLeaf {
     fn test_filter_bytes(
@@ -1063,7 +1076,7 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         match err.kind() {
             par1_format::errors::ParquetErrorKind::General(msg) => assert_eq!(
                 msg.as_ref(),
-                "invalid UTF-8 in string column",
+                "invalid UTF-8 in a byte array value",
                 "{codec:?} must report invalid UTF-8 before stream error"
             ),
             other => panic!("{codec:?}: expected invalid UTF-8 error, got {other:?}"),

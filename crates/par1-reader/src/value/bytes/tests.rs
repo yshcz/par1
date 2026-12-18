@@ -3,15 +3,12 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrData;
 use par1_ir::bitmap::BitBuilder;
-use par1_ir::buffer::IrBuf;
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::decode_bytes::view_of;
 
-use super::buffer_table::{Retention, ViewBufferTable};
 use super::*;
 use crate::page::{PageBuffer, PagePool, Pages};
 use crate::selection::WindowSelection;
-use crate::value::extent::{MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET};
 use crate::value::{Batch, BufMode, DictEmit, PageCtl, ValueDecoder};
 use arrow_buffer::BooleanBuffer;
 
@@ -58,7 +55,7 @@ fn scan(
 fn assert_invalid_utf8(error: ParquetError) {
     match error.kind() {
         par1_format::errors::ParquetErrorKind::General(s) => {
-            assert_eq!(s.as_ref(), "invalid UTF-8 in string column");
+            assert_eq!(s.as_ref(), "invalid UTF-8 in a byte array value");
         }
         other => panic!("unexpected error: {other:?}"),
     }
@@ -307,24 +304,36 @@ fn plain_utf8_stop_validates_accepted_values_and_rewinds_nullable_input() {
         let mut pos = 0;
         let mut batch = Batch::default();
         let mut offsets = Offsets::<i32>::with_max_bytes(Utf8Policy::Strict, first.len());
-        let result = select_plain_bytes(
-            true,
-            true,
-            &mut levels.as_bound(),
-            &data,
-            &mut pos,
-            &selection(&[true, true, true, false, true])
-                .as_mask_slice()
-                .unwrap(),
-            &mut scratch,
-            &mut batch,
-            |value| match value {
-                None => offsets.push_null_slot().map(|()| DictEmit::Continue),
-                Some((_, bytes)) => {
-                    offsets.test_push_strict_value(bytes, first.len(), Utf8Check::Run)
-                }
-            },
-        );
+        let result = offsets.with_staged(|sink| {
+            select_plain_bytes(
+                true,
+                false,
+                &mut levels.as_bound(),
+                &data,
+                &mut pos,
+                &selection(&[true, true, true, false, true])
+                    .as_mask_slice()
+                    .unwrap(),
+                &mut scratch,
+                &mut batch,
+                |value| match value {
+                    None => sink.push_limited(&[], first.len()).map(|ok| {
+                        if ok {
+                            DictEmit::Continue
+                        } else {
+                            DictEmit::Stop
+                        }
+                    }),
+                    Some((_, bytes)) => sink.push_limited(bytes, first.len()).map(|ok| {
+                        if ok {
+                            DictEmit::Continue
+                        } else {
+                            DictEmit::Stop
+                        }
+                    }),
+                },
+            )
+        });
         if first == b"\xff" {
             assert_invalid_utf8(result.unwrap_err());
             continue;
@@ -474,107 +483,6 @@ fn direct_pack_dense_validates_masked_prefixes_and_preserves_error_precedence() 
         .test_decode_plain_direct_pack(&bad_before_eof, &mut pos, 1000, &bad_eof_ctx_many)
         .unwrap_err();
     assert_invalid_utf8(err);
-
-    // Requesting a packed value larger than `MAX_VIEW_OFFSET` must error before
-    // attempting a multi-GiB reservation.
-    let mut views = Views::new(Utf8Policy::Binary);
-    assert!(
-        views
-            .test_ensure_packed_room(MAX_VIEW_OFFSET + 1, 0)
-            .is_err()
-    );
-    assert!(
-        views
-            .test_ensure_packed_room(u32::MAX as usize + 1, 0)
-            .is_err()
-    );
-}
-
-#[test]
-fn view_buffer_table_retention_transitions_and_i32_bounds() {
-    let mut table = ViewBufferTable::default();
-    assert!(table.is_empty());
-
-    let page_idx = table
-        .ensure_page(
-            10,
-            || IrBuf::from_vec(b"page-ten".to_vec()),
-            Retention::Inspect,
-        )
-        .unwrap();
-    assert_eq!(page_idx, 0);
-    assert_eq!(table.slot_retention(0), Some(Retention::Inspect));
-    assert!(!table.all_kept());
-    assert!(!table.mark_page_kept(99));
-    assert!(table.mark_page_kept(10));
-    assert_eq!(table.slot_retention(0), Some(Retention::Keep));
-    // Re-registering an already-kept page with `Inspect` never downgrades it.
-    let page_idx_again = table
-        .ensure_page(
-            10,
-            || unreachable!("page already registered"),
-            Retention::Inspect,
-        )
-        .unwrap();
-    assert_eq!(page_idx_again, 0);
-    assert_eq!(table.slot_retention(0), Some(Retention::Keep));
-    assert!(table.all_kept());
-
-    let dict = [
-        IrBuf::from_vec(b"dict-a".to_vec()),
-        IrBuf::from_vec(b"dict-b".to_vec()),
-    ];
-    let shift = table.ensure_dict(&dict, Retention::Inspect).unwrap();
-    assert_eq!(shift, 1);
-    assert_eq!(table.slot_retention(1), Some(Retention::Inspect));
-    assert_eq!(table.slot_retention(2), Some(Retention::Inspect));
-    assert!(!table.all_kept());
-    assert_eq!(table.ensure_dict(&dict, Retention::Keep).unwrap(), 1);
-    assert_eq!(table.slot_retention(1), Some(Retention::Keep));
-    assert_eq!(table.slot_retention(2), Some(Retention::Keep));
-    assert!(table.all_kept());
-
-    let built_idx = table.open_built().unwrap();
-    let packed_idx = table.open_packed().unwrap();
-    assert_eq!((built_idx, packed_idx), (3, 4));
-    assert_eq!(table.slot_retention(3), Some(Retention::Inspect));
-    assert_eq!(table.slot_retention(4), Some(Retention::Keep));
-    table.seal_built(|| IrBuf::from_vec(b"built".to_vec()));
-    table.seal_packed(|| IrBuf::from_vec(b"packed".to_vec()));
-    assert_eq!(table.slot_bytes(3), Some(b"built".as_slice()));
-    assert_eq!(table.slot_bytes(4), Some(b"packed".as_slice()));
-
-    table.mark_kept(built_idx);
-    assert!(table.all_kept());
-    table.clear_retention();
-    assert_eq!(table.len(), 5);
-    for i in 0..table.len() {
-        assert_eq!(table.slot_retention(i), Some(Retention::Inspect));
-    }
-
-    let raw = table.take_raw_buffers();
-    assert_eq!(raw.len(), 5);
-    assert!(table.is_empty());
-
-    assert_eq!(
-        ViewBufferTable::checked_index(MAX_VIEW_BUF_INDEX).unwrap(),
-        i32::MAX as u32
-    );
-    assert!(ViewBufferTable::checked_index(MAX_VIEW_BUF_INDEX + 1).is_err());
-    assert_eq!(
-        ViewBufferTable::checked_range(MAX_VIEW_OFFSET - 16, 16),
-        Some((MAX_VIEW_OFFSET - 16) as u32)
-    );
-    assert_eq!(
-        ViewBufferTable::checked_range(MAX_VIEW_OFFSET, 0),
-        Some(i32::MAX as u32)
-    );
-    assert_eq!(
-        ViewBufferTable::checked_range(MAX_VIEW_OFFSET - 15, 16),
-        None
-    );
-    assert_eq!(ViewBufferTable::checked_range(MAX_VIEW_OFFSET, 1), None);
-    assert_eq!(ViewBufferTable::checked_range(usize::MAX, 1), None);
 }
 
 #[test]
@@ -706,7 +614,7 @@ fn select_plain_views_streamed_corrupt_tail_and_utf8_precedence() {
 
 #[test]
 fn conditional_nul_staged_and_direct_pack_utf8_boundary_isolation() {
-    use super::utf8_run::StagedUtf8;
+    use super::utf8_replace::StagedUtf8;
     use crate::value::SelectCtl;
 
     // 1. StagedUtf8 directly: adjacent truncated lead + stray continuation must NEVER heal.

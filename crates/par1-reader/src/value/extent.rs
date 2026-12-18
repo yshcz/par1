@@ -9,9 +9,9 @@ pub(crate) use crate::col_ops::retention::{
 use crate::page::PageBuffer;
 use crate::selection::{MaskSlice, MaskSliceRuns, SelectionView};
 
-pub(crate) use par1_ir::values::{
-    MAX_VIEW_BUF_INDEX, MAX_VIEW_OFFSET, checked_view_buf_index, checked_view_offset,
-};
+#[cfg(test)]
+pub(crate) use par1_ir::values::MAX_VIEW_BUF_INDEX;
+pub(crate) use par1_ir::values::{MAX_VIEW_OFFSET, checked_view_offset};
 
 /// How byte-view decoders own long (`> 12B`) string bytes for the current
 /// data page slice.

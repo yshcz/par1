@@ -16,6 +16,7 @@
 //!   [`Views::page_writer`], while sparse passing chunks direct-pack long
 //!   (`> 12B`) surviving strings into a pooled arena.
 
+mod empty_scan;
 mod plan;
 pub(super) mod pred;
 pub(super) mod scan;

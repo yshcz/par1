@@ -10,10 +10,10 @@ use crate::value::bytes::ViewRetentionBudget;
 /// Execution strategy for a newly opened `PLAIN` byte-array page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlainPagePlan {
-    /// Open [`PageStage::Decompressing`](super::super::page::PageStage::Decompressing)
+    /// Open [`PageStage::Decompressing`](crate::leaf::slot::PageStage::Decompressing)
     /// and stream L2-hot tiles directly into `Pack` (or mask-only) output.
     StreamDirectPack,
-    /// Decompress the full page into [`PageStage::Materialized`](super::super::page::PageStage::Materialized).
+    /// Decompress the full page into [`PageStage::Materialized`](crate::leaf::slot::PageStage::Materialized).
     LoadFullPage,
 }
 
