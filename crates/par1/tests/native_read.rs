@@ -8,8 +8,8 @@ use bytes::Bytes;
 use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrBuf, IrColumn};
 use par1::{
-    ColumnPred, ColumnTarget, Filter, ParquetReader, ParquetWriter, Projection, ReadOptions,
-    Result, ScalarValue,
+    ColumnPred, ColumnTarget, Filter, ParquetReader, ParquetWriter, Projection, Result,
+    ScalarValue, ScanOptions,
 };
 
 #[test]
@@ -44,7 +44,7 @@ fn native_facade_projects_and_filters() -> Result<()> {
     writer.finish()?;
 
     let file = Bytes::from(file);
-    let options = ReadOptions::new()
+    let options = ScanOptions::new()
         .with_projection(Projection::names(["payload"]))
         .with_filter(Filter::Pred {
             target: ColumnTarget::Name("id".into()),
@@ -128,7 +128,7 @@ fn next_batch_into_reuses_flat_buffers_across_batches_and_row_groups() -> Result
     assert_eq!(meta.num_row_groups(), 2);
 
     let file = Bytes::from(file);
-    let mut reader = ParquetReader::open_with(file, ReadOptions::new().with_batch_size(512))?;
+    let mut reader = ParquetReader::open_with(file, ScanOptions::new().with_batch_size(512))?;
     let mut slot: Option<IrBatch> = None;
     let mut prev_ptrs: Option<(usize, usize, usize, usize)> = None;
     let mut pinned: Option<IrBatch> = None;
@@ -273,7 +273,7 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
         Ok(out.finish_bit_buf())
     });
 
-    let options = ReadOptions::new()
+    let options = ScanOptions::new()
         .with_filter_order(FilterOrder::Fixed)
         .with_batch_size(64)
         .with_window_bytes(64 * 1024)
@@ -331,7 +331,7 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
         &file,
         OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true)),
     )?;
-    let view_opts = ReadOptions::new()
+    let view_opts = ScanOptions::new()
         .with_filter_order(FilterOrder::Fixed)
         .with_filter(Filter::Pred {
             target: ColumnTarget::Name("a".into()),
@@ -385,7 +385,7 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
     big_writer.finish()?;
     let mut big_reader = ParquetReader::open_with(
         Bytes::from(big_file),
-        ReadOptions::new().with_batch_size(big_rows),
+        ScanOptions::new().with_batch_size(big_rows),
     )?;
     let out = big_reader.next().expect("single large batch")?;
     assert_eq!(out.num_rows(), big_rows);
@@ -433,7 +433,7 @@ fn for_each_row_streams_borrowed_views_with_recycling() -> Result<()> {
     for_each_row::<BorrowedItem<'_>, _, _>(
         bytes,
         OpenOptions::default(),
-        ReadOptions::new().with_batch_size(256),
+        ScanOptions::new().with_batch_size(256),
         |row| {
             assert_eq!(row.id, seen);
             assert_eq!(row.name, format!("borrowed_entry_{seen:04}"));

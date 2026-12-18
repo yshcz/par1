@@ -1,5 +1,5 @@
 //! Read configuration value types consumed by
-//! [`ReadOptions`](crate::ReadOptions): column selection ([`Projection`]),
+//! [`ScanOptions`](crate::ScanOptions): column selection ([`Projection`]),
 //! row-group plans ([`RowGroupSpec`]), fetch strategy ([`FetchPolicy`]),
 //! pruning toggles ([`PruningOptions`]), UTF-8 validation mode ([`Utf8Mode`]),
 //! and synthesized columns ([`VirtualColumn`]).
@@ -51,7 +51,7 @@ pub enum Utf8Mode {
 /// map reads all of its key, and of its value the leaves named (all of the
 /// value when only leaves of the key are named): a map is not read without
 /// its keys. A name, path, id, or index that selects nothing the output schema
-/// reads causes [`FileDecoder::try_new`](crate::FileDecoder::try_new) (and
+/// reads causes [`ParquetScan::try_new`](crate::ParquetScan::try_new) (and
 /// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
 /// [`ParquetReader::from_metadata`](crate::ParquetReader::from_metadata), and
 /// their async counterparts) to return an error naming it.
@@ -76,7 +76,7 @@ pub enum Projection {
     All,
     /// No column of the file: for a row count, or virtual columns only.
     /// The read yields one batch of no columns per row group, whatever the
-    /// batch size (see [`FileDecoder`](crate::FileDecoder)).
+    /// batch size (see [`ParquetScan`](crate::ParquetScan)).
     None,
     /// Top-level fields of the output schema by name (the Parquet names,
     /// unless a requested schema renamed them).
@@ -262,7 +262,7 @@ fn read_leaves(mapping: &SchemaMapping, found: Vec<usize>, out: &mut Vec<usize>)
 /// after the file's columns.
 ///
 /// Not implemented yet: configuring virtual columns on
-/// [`ReadOptions`](crate::ReadOptions) currently returns
+/// [`ScanOptions`](crate::ScanOptions) currently returns
 /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

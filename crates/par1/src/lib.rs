@@ -13,7 +13,7 @@
 //! - **Native columnar batches.** [`ParquetWriter`] and [`ParquetReader`]
 //!   work directly with [`ir::IrBatch`]. Use [`AsyncParquetWriter`] and
 //!   [`AsyncParquetReader`] for asynchronous I/O. Reuse [`PreparedMetadata`]
-//!   across scans and configure each scan with [`ReadOptions`]. For parallel
+//!   across scans and configure each scan with [`ScanOptions`]. For parallel
 //!   encoding, assign a [`ColumnEncoder`] to each leaf column.
 //!
 //! # I/O
@@ -23,7 +23,7 @@
 //! Async drivers use [`AsyncReadAt`] and [`AsyncWriteSink`] and work with
 //! any executor. For `object_store` backends, use [`par1-object-store`].
 //!
-//! To schedule reads yourself, drive [`FileDecoder`] directly. [`IoScheduler`]
+//! To schedule reads yourself, drive [`ParquetScan`] directly. [`IoScheduler`]
 //! can group requests according to [`IoHints`] and [`IoBudget`].
 //!
 //! # Quick start
@@ -37,7 +37,7 @@
 //! ```
 //! # #[cfg(all(feature = "reader", feature = "writer", feature = "derive"))]
 //! # fn main() -> par1::Result<()> {
-//! use par1::{OpenOptions, ParquetRead, ParquetRow, ReadOptions};
+//! use par1::{OpenOptions, ParquetRead, ParquetRow, ScanOptions};
 //!
 //! #[derive(ParquetRow)]
 //! struct Event {
@@ -60,7 +60,7 @@
 //!
 //! let bytes = par1::write_to_bytes(&events)?;
 //! let c = EventView::cols();
-//! let options = ReadOptions::new()
+//! let options = ScanOptions::new()
 //!     .with_filter(c.id.gt(1))
 //!     .with_filter(c.city.eq("Seoul"));
 //!
@@ -217,12 +217,12 @@ pub use writer::{
 #[cfg(feature = "reader")]
 pub use reader::{
     AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnFilter, ColumnPred, ColumnTarget,
-    DecodeMetrics, DynamicFilter, FetchId, FetchPolicy, FieldMatching, FileDecoder, Filter,
-    FilterOrder, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage,
-    MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
-    ParquetPageIndex, ParquetReader, PollDecode, PreparedMetadata, Projection, PruningOptions,
-    RangeKind, ReadOptions, RequestId, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
-    SchemaOptions, SkipReason, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
+    DynamicFilter, FetchId, FetchPolicy, FieldMatching, Filter, FilterOrder, IoBudget, IoFetch,
+    IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenOptions,
+    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ParquetReader,
+    ParquetScan, PreparedMetadata, Projection, PruningOptions, RangeKind, RequestId, RowGroupSpec,
+    RowSelection, RowSelector, ScalarValue, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions,
+    SkipReason, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
     check_bloom_filter,
 };
 
@@ -343,23 +343,23 @@ mod reader_tests {
 
         // `ParquetReader` & `AsyncParquetReader`
         let _: fn(File) -> Result<Reader> = ParquetReader::open;
-        let _: fn(File, ReadOptions) -> Result<Reader> = ParquetReader::open_with;
+        let _: fn(File, ScanOptions) -> Result<Reader> = ParquetReader::open_with;
         let _: fn(&File, OpenOptions) -> Result<PreparedMetadata> = ParquetReader::open_metadata;
         let _: fn(&dyn ReadAt, OpenOptions) -> Result<PreparedMetadata> =
             |source, options| ParquetReader::open_metadata(source, options);
-        let _: fn(File, PreparedMetadata, ReadOptions) -> Result<Reader> =
+        let _: fn(File, PreparedMetadata, ScanOptions) -> Result<Reader> =
             ParquetReader::from_metadata;
-        let _: fn(File, FileDecoder) -> Reader = ParquetReader::from_decoder;
+        let _: fn(ParquetScan, File) -> Reader = ParquetScan::into_reader;
         let _: fn(&Reader) -> &PreparedMetadata = ParquetReader::metadata;
-        let _: fn(&Reader) -> DecodeMetrics = ParquetReader::metrics;
+        let _: fn(&Reader) -> ScanMetrics = ParquetReader::metrics;
         let _: fn(Reader) -> File = ParquetReader::into_inner;
         type AsyncReader = AsyncParquetReader<Box<dyn AsyncReadAt>>;
-        let _: fn(Box<dyn AsyncReadAt>, PreparedMetadata, ReadOptions) -> Result<AsyncReader> =
+        let _: fn(Box<dyn AsyncReadAt>, PreparedMetadata, ScanOptions) -> Result<AsyncReader> =
             AsyncParquetReader::from_metadata;
-        let _: fn(Box<dyn AsyncReadAt>, FileDecoder) -> AsyncReader =
-            AsyncParquetReader::from_decoder;
+        let _: fn(ParquetScan, Box<dyn AsyncReadAt>) -> AsyncReader =
+            ParquetScan::into_async_reader;
         let _: fn(&AsyncReader) -> &PreparedMetadata = AsyncParquetReader::metadata;
-        let _: fn(&AsyncReader) -> DecodeMetrics = AsyncParquetReader::metrics;
+        let _: fn(&AsyncReader) -> ScanMetrics = AsyncParquetReader::metrics;
         let _: fn(AsyncReader) -> Box<dyn AsyncReadAt> = AsyncParquetReader::into_inner;
 
         // `PreparedMetadata`
@@ -378,8 +378,8 @@ mod reader_tests {
             IoBudget::new(),
         );
 
-        // `ReadOptions`
-        type O = ReadOptions;
+        // `ScanOptions`
+        type O = ScanOptions;
         let _: fn() -> O = O::new;
         let _: fn(O, Projection) -> O = O::with_projection;
         let _: fn(O, Vec<VirtualColumn>) -> O = O::with_virtual_columns;
@@ -389,15 +389,15 @@ mod reader_tests {
         let _: fn(O, PruningOptions) -> O = O::with_pruning;
         let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;
         let _: fn(O, IoHints) -> O = O::with_io_hints;
-        let _: fn(PreparedMetadata, O) -> Result<FileDecoder> = FileDecoder::try_new;
+        let _: fn(PreparedMetadata, O) -> Result<ParquetScan> = ParquetScan::try_new;
         let _: fn(usize) -> RowSelection = RowSelection::all;
         let _: fn(Vec<RowSelector>) -> RowSelection = RowSelection::from_selectors;
 
-        // `FileDecoder`
-        type D = FileDecoder;
+        // `ParquetScan`
+        type D = ParquetScan;
         let _: fn(&mut D, &mut Vec<IoRequest>) = D::drain_requests;
         let _: fn(&mut D, RequestId, _) -> Result<()> = D::complete;
-        let _: fn(&mut D) -> Result<PollDecode<ir::IrBatch>> = D::poll_batch;
+        let _: fn(&mut D) -> Result<ScanPoll<ir::IrBatch>> = D::poll_batch;
         let _: fn(&D) -> MemoryUsage = D::memory_usage;
         let _: fn() -> RequestId = RequestId::fresh;
         let _ = (

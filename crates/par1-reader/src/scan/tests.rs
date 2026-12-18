@@ -1,4 +1,4 @@
-//! Tests of [`RowGroupDecoder`] and [`FileDecoder`](super::FileDecoder)
+//! Tests of [`RowGroupDecoder`] and [`ParquetScan`](super::ParquetScan)
 //! internals: batches cut short by a column whose 32-bit offsets would
 //! overflow, request tracking, adaptive filter ordering, and sparse window
 //! coalescing.
@@ -179,7 +179,7 @@ fn as_arrow_batches(mut rg: RowGroupDecoder) -> Vec<RecordBatch> {
     out
 }
 
-/// A 2-row-group, 3-column (`id`, `a`, `b`) Parquet file for `FileDecoder`
+/// A 2-row-group, 3-column (`id`, `a`, `b`) Parquet file for `ParquetScan`
 /// request/prefetch tests, plus the full decoded batches.
 fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
     use arrow_array::Int64Array;
@@ -213,7 +213,7 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
 
 #[test]
 fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
-    use crate::{ColumnTarget, Filter, ParquetReader, Projection, ReadOptions};
+    use crate::{ColumnTarget, Filter, ParquetReader, Projection, ScanOptions};
     use par1_ir::bitmap::BitBuilder;
     use par1_ir::schema::IrType;
 
@@ -231,7 +231,7 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
     let mut reader = ParquetReader::from_metadata(
         file,
         meta,
-        ReadOptions::new()
+        ScanOptions::new()
             .with_projection(Projection::names(["id"]))
             .with_filter(Filter::Column {
                 target: ColumnTarget::Name("id".into()),
@@ -261,17 +261,18 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
 
 #[test]
 fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
-    use super::PollDecode;
+    use super::ScanPoll;
+    use crate::driver::ParquetReader;
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::metadata::OpenOptions;
-    use crate::reader::{ParquetReader, ReadOptions};
-    use crate::{FetchPolicy, FileDecoder, PruningOptions};
+    use crate::scan::ScanOptions;
+    use crate::{FetchPolicy, ParquetScan, PruningOptions};
 
     let (file, _) = two_rg_file();
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
         for (limit, expected) in [(Some(1), None), (None, Some(0.5))] {
-            let mut options = ReadOptions::new()
+            let mut options = ScanOptions::new()
                 .with_fetch_policy(policy)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_filter(Filter::Pred {
@@ -282,12 +283,12 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
             if let Some(limit) = limit {
                 options = options.with_limit(limit);
             }
-            let mut decoder = FileDecoder::try_new(meta.clone(), options).unwrap();
+            let mut decoder = ParquetScan::try_new(meta.clone(), options).unwrap();
             let mut emitted = 0;
             loop {
                 match decoder.poll_batch().unwrap() {
-                    PollDecode::Ready(batch) => emitted += batch.num_rows(),
-                    PollDecode::NeedIo => {
+                    ScanPoll::Ready(batch) => emitted += batch.num_rows(),
+                    ScanPoll::NeedIo => {
                         let mut requests = Vec::new();
                         decoder.drain_requests(&mut requests);
                         assert!(!requests.is_empty());
@@ -297,8 +298,8 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
                                 .unwrap();
                         }
                     }
-                    PollDecode::RowGroupSkipped { .. } => {}
-                    PollDecode::Finished => break,
+                    ScanPoll::RowGroupSkipped { .. } => {}
+                    ScanPoll::Finished => break,
                 }
             }
             assert_eq!(emitted, 1, "policy={policy:?} limit={limit:?}");
@@ -316,12 +317,13 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     use arrow_array::{BooleanArray, Int32Array};
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
 
-    use super::plan::DecodePhase;
-    use super::{ActiveRowGroup, PollDecode};
+    use super::row_group::FetchPhase;
+    use super::{ScanPhase, ScanPoll};
+    use crate::driver::ParquetReader;
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::metadata::{OpenOptions, PageIndexPolicy};
-    use crate::reader::{ParquetReader, ReadOptions};
-    use crate::{FetchPolicy, FileDecoder, Projection, PruningOptions};
+    use crate::scan::ScanOptions;
+    use crate::{FetchPolicy, ParquetScan, Projection, PruningOptions};
 
     const ROWS: usize = 192;
     let schema = Arc::new(Schema::new(vec![
@@ -356,9 +358,9 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
             .len(),
         3
     );
-    let mut decoder = FileDecoder::try_new(
+    let mut decoder = ParquetScan::try_new(
         meta,
-        ReadOptions::new()
+        ScanOptions::new()
             .with_batch_size(ROWS)
             .with_prefetch_bytes(0)
             .with_fetch_policy(FetchPolicy::FilterFirst)
@@ -374,11 +376,11 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     .unwrap();
     loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(batch) => {
+            ScanPoll::Ready(batch) => {
                 assert_eq!(batch.num_rows(), 2);
                 break;
             }
-            PollDecode::NeedIo => {
+            ScanPoll::NeedIo => {
                 let mut requests = Vec::new();
                 decoder.drain_requests(&mut requests);
                 assert!(!requests.is_empty());
@@ -394,15 +396,15 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
             other => panic!("expected first batch, got {other:?}"),
         }
     }
-    let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
+    let ScanPhase::Reading(stage) = &decoder.active else {
         panic!("expected active filter-first stage");
     };
-    assert!(matches!(stage.phase, DecodePhase::OnDemand));
+    assert!(matches!(stage.phase, FetchPhase::OnDemand));
     assert_eq!(
-        stage.stepper.filter_metrics()[0].rows_out,
+        stage.decoder.filter_metrics()[0].rows_out,
         (ROWS / 8) as u64
     );
-    assert_eq!(stage.stepper.pages_survival_ratio(), Some(1.0));
+    assert_eq!(stage.decoder.pages_survival_ratio(), Some(1.0));
 }
 
 fn slice_for(file: &Bytes, range: &std::ops::Range<u64>) -> Bytes {
@@ -446,10 +448,10 @@ fn two_rg_indexed_file() -> (Bytes, Vec<RecordBatch>) {
     (Bytes::from(out), expected)
 }
 
-fn filter_first_prefetch_options(filter_a: bool) -> crate::reader::ReadOptions {
+fn filter_first_prefetch_options(filter_a: bool) -> super::ScanOptions {
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::io::IoHints;
-    use crate::{FetchPolicy, Projection, PruningOptions, ReadOptions};
+    use crate::{FetchPolicy, Projection, PruningOptions, ScanOptions};
 
     let mut filters = vec![Filter::Pred {
         target: ColumnTarget::Name("id".into()),
@@ -463,7 +465,7 @@ fn filter_first_prefetch_options(filter_a: bool) -> crate::reader::ReadOptions {
             null_allowed: false,
         });
     }
-    ReadOptions::new()
+    ScanOptions::new()
         .with_fetch_policy(FetchPolicy::FilterFirst)
         .with_pruning(PruningOptions::DECODE_ONLY)
         .with_io_hints(IoHints::LOCAL)
@@ -475,12 +477,12 @@ fn filter_first_prefetch_options(filter_a: bool) -> crate::reader::ReadOptions {
 }
 
 #[test]
-fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() {
-    use super::PollDecode;
-    use crate::FileDecoder;
-    use crate::io::{IoBudget, IoHints, IoIntent, SyncDispatcher};
+fn declined_prefetch_recovers_via_single_required_upgrade() {
+    use super::ScanPoll;
+    use crate::ParquetScan;
+    use crate::driver::ParquetReader;
+    use crate::io::IoIntent;
     use crate::metadata::{OpenOptions, PageIndexPolicy};
-    use crate::reader::ParquetReader;
 
     let (file, expected) = two_rg_indexed_file();
     let meta = ParquetReader::open_metadata(
@@ -502,8 +504,8 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
     //    re-issue, complete window-0 Required pages and emit batch 0, then verify
     //    single fresh Required upgrade on window-1 poll without duplicating before drain.
     let mut decoder =
-        FileDecoder::try_new(meta.clone(), filter_first_prefetch_options(false)).unwrap();
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+        ParquetScan::try_new(meta.clone(), filter_first_prefetch_options(false)).unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
     assert_eq!(reqs.len(), 2);
@@ -535,7 +537,7 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
     assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
     assert_eq!(decoder.memory_usage().buffered_compressed_bytes, len0);
 
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut payload0 = Vec::new();
     decoder.drain_requests(&mut payload0);
     assert!(!payload0.is_empty());
@@ -548,7 +550,7 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
     for r in &payload0 {
         decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
     }
-    let PollDecode::Ready(batch0) = decoder.poll_batch().unwrap() else {
+    let ScanPoll::Ready(batch0) = decoder.poll_batch().unwrap() else {
         panic!("expected window-0 batch");
     };
     assert_eq!(
@@ -558,8 +560,8 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
 
     // Advancing to window 1 upgrades declined `id` page 1 once to a fresh
     // Required request; a second poll before draining must not enqueue a duplicate.
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut upgraded = Vec::new();
     decoder.drain_requests(&mut upgraded);
     let id_p1: Vec<_> = upgraded
@@ -581,8 +583,8 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
     }
     let batch1 = loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(b) => break b,
-            PollDecode::NeedIo => {
+            ScanPoll::Ready(b) => break b,
+            ScanPoll::NeedIo => {
                 let mut more = Vec::new();
                 decoder.drain_requests(&mut more);
                 for r in &more {
@@ -596,46 +598,18 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
         par1_arrow::convert::batch_to_arrow(batch1).unwrap(),
         expected[0].slice(10, 10)
     );
-
-    // 2. Real SyncDispatcher + IoScheduler with `max_buffered_bytes = 0`
-    //    (declines every prefetch): must recover without stalling.
-    let mut decoder = FileDecoder::try_new(meta, filter_first_prefetch_options(false)).unwrap();
-    let mut dispatcher =
-        SyncDispatcher::new(IoHints::LOCAL, IoBudget::new().with_max_buffered_bytes(0));
-    let mut batches = Vec::new();
-    loop {
-        match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(b) => {
-                dispatcher.progressed();
-                batches.push(par1_arrow::convert::batch_to_arrow(b).unwrap());
-            }
-            PollDecode::RowGroupSkipped { .. } => dispatcher.progressed(),
-            PollDecode::NeedIo => dispatcher.round(&file, &mut decoder).unwrap(),
-            PollDecode::Finished => break,
-        }
-    }
-    assert_eq!(
-        batches,
-        vec![
-            expected[0].slice(0, 10),
-            expected[0].slice(10, 10),
-            expected[1].slice(0, 10),
-            expected[1].slice(10, 10),
-        ]
-    );
-    assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
-    assert_eq!(decoder.memory_usage().buffered_compressed_bytes, 0);
 }
 
 #[test]
 fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     use std::io;
 
-    use super::PollDecode;
-    use crate::FileDecoder;
+    use super::ScanPoll;
+    use crate::ParquetScan;
+    use crate::driver::ParquetReader;
     use crate::io::IoIntent;
     use crate::metadata::{OpenOptions, PageIndexPolicy};
-    use crate::reader::{ParquetReader, ReadOptions};
+    use crate::scan::ScanOptions;
 
     let (file, expected) = two_rg_indexed_file();
     let meta = ParquetReader::open_metadata(
@@ -647,8 +621,8 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     // 1. Failed Prefetch counts as declined: no error, no immediate re-issue,
     //    upgrades to fresh Required on next poll, and completes without error.
     let mut decoder =
-        FileDecoder::try_new(meta.clone(), filter_first_prefetch_options(false)).unwrap();
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+        ParquetScan::try_new(meta.clone(), filter_first_prefetch_options(false)).unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
     assert_eq!(reqs.len(), 2);
@@ -668,8 +642,8 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     // Finish window 0 (payload pages + batch 0).
     let batch0 = loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(b) => break b,
-            PollDecode::NeedIo => {
+            ScanPoll::Ready(b) => break b,
+            ScanPoll::NeedIo => {
                 let mut more = Vec::new();
                 decoder.drain_requests(&mut more);
                 for r in &more {
@@ -685,7 +659,7 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     );
 
     // Advancing to window 1 upgrades the failed prefetch to a fresh Required request.
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut upgraded = Vec::new();
     decoder.drain_requests(&mut upgraded);
     let id_p1: Vec<_> = upgraded
@@ -700,8 +674,8 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     }
     let batch1 = loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(b) => break b,
-            PollDecode::NeedIo => {
+            ScanPoll::Ready(b) => break b,
+            ScanPoll::NeedIo => {
                 let mut more = Vec::new();
                 decoder.drain_requests(&mut more);
                 for r in &more {
@@ -717,8 +691,8 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     );
 
     // 2. Declined Required still fails the read immediately and on next poll.
-    let mut dec_req = FileDecoder::try_new(meta.clone(), ReadOptions::default()).unwrap();
-    assert!(matches!(dec_req.poll_batch().unwrap(), PollDecode::NeedIo));
+    let mut dec_req = ParquetScan::try_new(meta.clone(), ScanOptions::default()).unwrap();
+    assert!(matches!(dec_req.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut reqs = Vec::new();
     dec_req.drain_requests(&mut reqs);
     assert!(matches!(
@@ -731,8 +705,8 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     ));
 
     // 3. Failed Required still fails the next poll with `ParquetError::Io`.
-    let mut fail_req = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
-    assert!(matches!(fail_req.poll_batch().unwrap(), PollDecode::NeedIo));
+    let mut fail_req = ParquetScan::try_new(meta, ScanOptions::default()).unwrap();
+    assert!(matches!(fail_req.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut reqs = Vec::new();
     fail_req.drain_requests(&mut reqs);
     fail_req.fail(reqs[0].id, io::Error::other("disk read error"));
@@ -746,11 +720,11 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
 fn abandoned_prefetch_and_required_requests_preserve_memory_accounting() {
     use std::io;
 
-    use super::{PollDecode, SkipReason};
-    use crate::FileDecoder;
+    use super::{ScanPoll, SkipReason};
+    use crate::ParquetScan;
+    use crate::driver::ParquetReader;
     use crate::io::IoIntent;
     use crate::metadata::{OpenOptions, PageIndexPolicy};
-    use crate::reader::ParquetReader;
 
     let (file, _) = two_rg_indexed_file();
     let meta = ParquetReader::open_metadata(
@@ -762,8 +736,8 @@ fn abandoned_prefetch_and_required_requests_preserve_memory_accounting() {
     // Case 1: skip_row_group abandons both Prefetch and Required in-flight
     // requests and drops buffered bytes from already-completed slots.
     let mut decoder =
-        FileDecoder::try_new(meta.clone(), filter_first_prefetch_options(true)).unwrap();
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+        ParquetScan::try_new(meta.clone(), filter_first_prefetch_options(true)).unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
     assert_eq!(reqs.len(), 4);
@@ -811,7 +785,7 @@ fn abandoned_prefetch_and_required_requests_preserve_memory_accounting() {
     assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
     assert!(matches!(
         decoder.poll_batch().unwrap(),
-        PollDecode::RowGroupSkipped {
+        ScanPoll::RowGroupSkipped {
             row_group: 0,
             reason: SkipReason::CallerSkipped
         }
@@ -819,8 +793,8 @@ fn abandoned_prefetch_and_required_requests_preserve_memory_accounting() {
 
     // Case 2: tighten_limit(0) abandons requests without error and accepts
     // late `complete` replies on abandoned Prefetch/Required requests.
-    let mut decoder = FileDecoder::try_new(meta, filter_first_prefetch_options(false)).unwrap();
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    let mut decoder = ParquetScan::try_new(meta, filter_first_prefetch_options(false)).unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut reqs = Vec::new();
     decoder.drain_requests(&mut reqs);
     let total: u64 = reqs.iter().map(|r| r.range.end - r.range.start).sum();
@@ -839,11 +813,11 @@ fn abandoned_prefetch_and_required_requests_preserve_memory_accounting() {
 fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     use std::io;
 
-    use super::{PollDecode, SkipReason};
-    use crate::FileDecoder;
+    use super::{ScanPoll, SkipReason};
+    use crate::ParquetScan;
+    use crate::driver::ParquetReader;
     use crate::io::IoIntent;
     use crate::metadata::{OpenOptions, PageIndexPolicy};
-    use crate::reader::ParquetReader;
 
     let (file, expected) = two_rg_indexed_file();
     let meta = ParquetReader::open_metadata(
@@ -856,12 +830,12 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     // requests in flight, then process plan_idx=1 (first RG 1) and plan_idx=2
     // (second RG 1) with independent `plan_idx` ownership and late answers to
     // plan_idx=0's abandoned requests arriving mid-flight.
-    let mut decoder = FileDecoder::try_new(
+    let mut decoder = ParquetScan::try_new(
         meta,
         filter_first_prefetch_options(true).with_row_groups([0, 1, 1]),
     )
     .unwrap();
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     assert_eq!(decoder.active.plan_idx(), Some(0));
     let mut rg0_reqs = Vec::new();
     decoder.drain_requests(&mut rg0_reqs);
@@ -869,14 +843,14 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     assert!(decoder.skip_row_group(0));
     assert!(matches!(
         decoder.poll_batch().unwrap(),
-        PollDecode::RowGroupSkipped {
+        ScanPoll::RowGroupSkipped {
             row_group: 0,
             reason: SkipReason::CallerSkipped
         }
     ));
 
     // Occurrence 1 (plan_idx = 1, row_group = 1).
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     assert_eq!(decoder.active.plan_idx(), Some(1));
     let mut occ1_reqs = Vec::new();
     decoder.drain_requests(&mut occ1_reqs);
@@ -884,7 +858,7 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     assert!(
         occ1_reqs
             .iter()
-            .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 1)
+            .all(|r| decoder.tracker.get(r.id).unwrap().key.plan_idx() == 1)
     );
 
     // Late answers to abandoned plan_idx=0 must NOT mutate plan_idx=1.
@@ -907,13 +881,13 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     }
     let batch1_0 = loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(b) => break b,
-            PollDecode::NeedIo => {
+            ScanPoll::Ready(b) => break b,
+            ScanPoll::NeedIo => {
                 let mut more = Vec::new();
                 decoder.drain_requests(&mut more);
                 assert!(
                     more.iter()
-                        .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 1)
+                        .all(|r| decoder.tracker.get(r.id).unwrap().key.plan_idx() == 1)
                 );
                 for r in &more {
                     decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
@@ -926,12 +900,12 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
         par1_arrow::convert::batch_to_arrow(batch1_0).unwrap(),
         expected[1].slice(0, 10)
     );
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut up1 = Vec::new();
     decoder.drain_requests(&mut up1);
     assert!(
         up1.iter()
-            .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 1)
+            .all(|r| decoder.tracker.get(r.id).unwrap().key.plan_idx() == 1)
     );
     assert!(up1.iter().any(|r| r.column == Some(0)
         && r.page == Some(1)
@@ -942,13 +916,13 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     }
     let batch1_1 = loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(b) => break b,
-            PollDecode::NeedIo => {
+            ScanPoll::Ready(b) => break b,
+            ScanPoll::NeedIo => {
                 let mut more = Vec::new();
                 decoder.drain_requests(&mut more);
                 assert!(
                     more.iter()
-                        .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 1)
+                        .all(|r| decoder.tracker.get(r.id).unwrap().key.plan_idx() == 1)
                 );
                 for r in &more {
                     decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
@@ -963,7 +937,7 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     );
 
     // Occurrence 2 (plan_idx = 2, row_group = 1): fail prefetch, upgrade and complete.
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     assert_eq!(decoder.active.plan_idx(), Some(2));
     let mut occ2_reqs = Vec::new();
     decoder.drain_requests(&mut occ2_reqs);
@@ -971,7 +945,7 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     assert!(
         occ2_reqs
             .iter()
-            .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 2)
+            .all(|r| decoder.tracker.get(r.id).unwrap().key.plan_idx() == 2)
     );
     decoder.fail(occ2_reqs[2].id, io::Error::other("prefetch fail"));
     decoder.decline(occ2_reqs[3].id).unwrap();
@@ -980,13 +954,13 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     }
     let batch2_0 = loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(b) => break b,
-            PollDecode::NeedIo => {
+            ScanPoll::Ready(b) => break b,
+            ScanPoll::NeedIo => {
                 let mut more = Vec::new();
                 decoder.drain_requests(&mut more);
                 assert!(
                     more.iter()
-                        .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 2)
+                        .all(|r| decoder.tracker.get(r.id).unwrap().key.plan_idx() == 2)
                 );
                 for r in &more {
                     decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
@@ -999,12 +973,12 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
         par1_arrow::convert::batch_to_arrow(batch2_0).unwrap(),
         expected[1].slice(0, 10)
     );
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut up2 = Vec::new();
     decoder.drain_requests(&mut up2);
     assert!(
         up2.iter()
-            .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 2)
+            .all(|r| decoder.tracker.get(r.id).unwrap().key.plan_idx() == 2)
     );
     assert!(up2.iter().any(|r| r.column == Some(0)
         && r.page == Some(1)
@@ -1015,13 +989,13 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     }
     let batch2_1 = loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(b) => break b,
-            PollDecode::NeedIo => {
+            ScanPoll::Ready(b) => break b,
+            ScanPoll::NeedIo => {
                 let mut more = Vec::new();
                 decoder.drain_requests(&mut more);
                 assert!(
                     more.iter()
-                        .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 2)
+                        .all(|r| decoder.tracker.get(r.id).unwrap().key.plan_idx() == 2)
                 );
                 for r in &more {
                     decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
@@ -1034,21 +1008,18 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
         par1_arrow::convert::batch_to_arrow(batch2_1).unwrap(),
         expected[1].slice(10, 10)
     );
-    assert!(matches!(
-        decoder.poll_batch().unwrap(),
-        PollDecode::Finished
-    ));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::Finished));
     assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
     assert_eq!(decoder.memory_usage().buffered_compressed_bytes, 0);
 }
 
 #[test]
 fn filter_first_request_ledger_counts_undrained_and_in_flight_bytes() {
-    use super::PollDecode;
-    use crate::FileDecoder;
+    use super::ScanPoll;
+    use crate::ParquetScan;
+    use crate::driver::ParquetReader;
     use crate::io::IoIntent;
     use crate::metadata::{OpenOptions, PageIndexPolicy};
-    use crate::reader::ParquetReader;
 
     let (file, _) = two_rg_indexed_file();
     let meta = ParquetReader::open_metadata(
@@ -1063,47 +1034,47 @@ fn filter_first_request_ledger_counts_undrained_and_in_flight_bytes() {
     assert!(len0 > 0 && len1 > 0);
 
     // Budget fits page 1 alone, but NOT undrained required page 0 + prefetched page 1.
-    let mut tight = FileDecoder::try_new(
+    let mut tight = ParquetScan::try_new(
         meta.clone(),
         filter_first_prefetch_options(false).with_prefetch_bytes(len0 + len1 - 1),
     )
     .unwrap();
-    assert!(matches!(tight.poll_batch().unwrap(), PollDecode::NeedIo));
-    assert_eq!(tight.ledger.pending_bytes(), len0);
-    assert_eq!(tight.ledger.in_flight_bytes(), 0);
-    assert_eq!(tight.ledger.total_committed_bytes(), len0);
+    assert!(matches!(tight.poll_batch().unwrap(), ScanPoll::NeedIo));
+    assert_eq!(tight.tracker.pending_bytes(), len0);
+    assert_eq!(tight.tracker.in_flight_bytes(), 0);
+    assert_eq!(tight.tracker.total_committed_bytes(), len0);
     let mut reqs = Vec::new();
     tight.drain_requests(&mut reqs);
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].intent, IoIntent::Required);
-    assert_eq!(tight.ledger.pending_bytes(), 0);
-    assert_eq!(tight.ledger.in_flight_bytes(), len0);
+    assert_eq!(tight.tracker.pending_bytes(), 0);
+    assert_eq!(tight.tracker.in_flight_bytes(), len0);
 
     // Increasing the budget by 1 byte admits window 1's prefetch alongside undrained page 0.
-    let mut exact = FileDecoder::try_new(
+    let mut exact = ParquetScan::try_new(
         meta,
         filter_first_prefetch_options(false).with_prefetch_bytes(len0 + len1),
     )
     .unwrap();
-    assert!(matches!(exact.poll_batch().unwrap(), PollDecode::NeedIo));
-    assert_eq!(exact.ledger.pending_bytes(), len0 + len1);
-    assert_eq!(exact.ledger.total_committed_bytes(), len0 + len1);
+    assert!(matches!(exact.poll_batch().unwrap(), ScanPoll::NeedIo));
+    assert_eq!(exact.tracker.pending_bytes(), len0 + len1);
+    assert_eq!(exact.tracker.total_committed_bytes(), len0 + len1);
     let mut reqs = Vec::new();
     exact.drain_requests(&mut reqs);
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].intent, IoIntent::Required);
     assert_eq!(reqs[1].intent, IoIntent::Prefetch);
-    assert_eq!(exact.ledger.pending_bytes(), 0);
-    assert_eq!(exact.ledger.in_flight_bytes(), len0 + len1);
+    assert_eq!(exact.tracker.pending_bytes(), 0);
+    assert_eq!(exact.tracker.in_flight_bytes(), len0 + len1);
 }
 
 #[test]
 fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
-    use super::plan::DecodePhase;
-    use super::{ActiveRowGroup, PollDecode};
-    use crate::FileDecoder;
+    use super::row_group::FetchPhase;
+    use super::{ScanPhase, ScanPoll};
+    use crate::ParquetScan;
+    use crate::driver::ParquetReader;
     use crate::metadata::{OpenOptions, PageIndexPolicy};
-    use crate::reader::ParquetReader;
 
     let (file, _) = two_rg_indexed_file();
     let meta = ParquetReader::open_metadata(
@@ -1111,13 +1082,13 @@ fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
         OpenOptions::new().with_page_index(PageIndexPolicy::Required),
     )
     .unwrap();
-    let mut decoder = FileDecoder::try_new(
+    let mut decoder = ParquetScan::try_new(
         meta,
         filter_first_prefetch_options(false).with_prefetch_bytes(0),
     )
     .unwrap();
 
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut filter_reqs = Vec::new();
     decoder.drain_requests(&mut filter_reqs);
     assert_eq!(filter_reqs.len(), 1);
@@ -1127,12 +1098,15 @@ fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
         .unwrap();
 
     // Flushing window 0's filter page leaves it accounted until window 0 commits.
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
-    let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
+    let ScanPhase::Reading(stage) = &decoder.active else {
         panic!("expected active FilterFirst stage");
     };
-    assert!(matches!(stage.phase, DecodePhase::OnDemand));
-    assert_eq!(stage.stepper.buffered_bytes_with(decoder.budget), id_len0);
+    assert!(matches!(stage.phase, FetchPhase::OnDemand));
+    assert_eq!(
+        stage.decoder.buffered_bytes_with(decoder.plan.budget),
+        id_len0
+    );
 
     let mut payload_reqs = Vec::new();
     decoder.drain_requests(&mut payload_reqs);
@@ -1145,18 +1119,18 @@ fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
         decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
     }
 
-    let PollDecode::Ready(batch) = decoder.poll_batch().unwrap() else {
+    let ScanPoll::Ready(batch) = decoder.poll_batch().unwrap() else {
         panic!("expected window 0 batch");
     };
     assert_eq!(batch.num_rows(), 10);
     assert_eq!(decoder.next_row_group(), Some(1));
-    let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
+    let ScanPhase::Reading(stage) = &decoder.active else {
         panic!("expected FilterFirst stage paused before window 1");
     };
-    assert!(matches!(stage.phase, DecodePhase::OnDemand));
-    assert_eq!(stage.stepper.buffered_bytes_with(decoder.budget), 0);
+    assert!(matches!(stage.phase, FetchPhase::OnDemand));
+    assert_eq!(stage.decoder.buffered_bytes_with(decoder.plan.budget), 0);
     assert_eq!(
-        stage.stepper.metrics().compressed_bytes_consumed,
+        stage.decoder.metrics().compressed_bytes_consumed,
         id_len0 + payload_len0
     );
 }
@@ -1173,12 +1147,12 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use par1_ir::{BitBuf, IrBatch};
 
     use crate::decode::{AdaptiveFeedback, FilterMetrics, cold_filter_keys, rank_adaptive_filters};
+    use crate::driver::ParquetReader;
     use crate::filter::compile::{CompileCtl, FilterPlan};
     use crate::filter::{
         ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder, ScalarValue,
     };
     use crate::metadata::OpenOptions;
-    use crate::reader::ParquetReader;
     use crate::settings::Projection;
 
     struct DummyArrayFilter;
@@ -1456,9 +1430,10 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
     use arrow_array::{Int64Array, StringViewArray};
     use par1_ir::IrData;
 
+    use crate::driver::ParquetReader;
     use crate::filter::{ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
     use crate::metadata::{OpenOptions, SchemaOptions};
-    use crate::reader::{ParquetReader, ReadOptions};
+    use crate::scan::ScanOptions;
     use crate::{FetchPolicy, Projection, PruningOptions};
 
     const ROWS: i64 = 20_000;
@@ -1477,7 +1452,7 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
 
     for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
         for limit in [None, Some(want.len() - 3)] {
-            let mut options = ReadOptions::new()
+            let mut options = ScanOptions::new()
                 .with_projection(Projection::names(["id", "s"]))
                 .with_filters([eq("key"), eq("gate")])
                 .with_filter_order(order)
@@ -1538,9 +1513,10 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     use par1_arrow::writer::{ParquetWriter, WriteOptions};
     use par1_ir::IrData;
 
+    use crate::driver::ParquetReader;
     use crate::filter::{ColumnFilter, ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
     use crate::metadata::{OpenOptions, SchemaOptions};
-    use crate::reader::{ParquetReader, ReadOptions};
+    use crate::scan::ScanOptions;
     use crate::{FetchPolicy, Projection, PruningOptions};
 
     struct ContainsMarker;
@@ -1634,7 +1610,7 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
             let mut reader = ParquetReader::from_metadata(
                 file.clone(),
                 meta.clone(),
-                ReadOptions::new()
+                ScanOptions::new()
                     .with_projection(Projection::names(["url", "id", "payload"]))
                     .with_filters([
                         Filter::Pred {
@@ -1736,7 +1712,7 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     let mut reader = ParquetReader::from_metadata(
         file,
         meta,
-        ReadOptions::new()
+        ScanOptions::new()
             .with_projection(Projection::names(["phrase", "id", "payload"]))
             .with_filter(Filter::Pred {
                 target: ColumnTarget::Name("phrase".into()),
@@ -1805,11 +1781,11 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
 
 #[test]
 fn remote_bloom_filters_are_batched_across_row_groups() {
-    use super::{FileDecoder, PollDecode, ReadOptions, SkipReason};
+    use super::{ParquetScan, ScanOptions, ScanPoll, SkipReason};
+    use crate::driver::ParquetReader;
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::io::{IoHints, IoIntent};
     use crate::metadata::OpenOptions;
-    use crate::reader::ParquetReader;
     use crate::settings::PruningOptions;
     use arrow_array::Int64Array;
 
@@ -1852,15 +1828,15 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
 
     // Remote scan without limit batches all three row groups into one round:
     // front row group Required, upcoming row groups Prefetch.
-    let mut dec = FileDecoder::try_new(
+    let mut dec = ParquetScan::try_new(
         meta.clone(),
-        ReadOptions::new()
+        ScanOptions::new()
             .with_filter(miss_filter.clone())
             .with_pruning(PruningOptions::ALL)
             .with_io_hints(IoHints::REMOTE),
     )
     .unwrap();
-    assert!(matches!(dec.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(dec.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut reqs = Vec::new();
     dec.drain_requests(&mut reqs);
     let summary: Vec<(Option<u32>, IoIntent)> =
@@ -1879,10 +1855,10 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
     let mut skipped = Vec::new();
     loop {
         match dec.poll_batch().unwrap() {
-            PollDecode::RowGroupSkipped { row_group, reason } => skipped.push((row_group, reason)),
-            PollDecode::Finished => break,
-            PollDecode::NeedIo => panic!("expected all row groups resolved in one bloom round"),
-            PollDecode::Ready(_) => panic!("unexpected matching batch"),
+            ScanPoll::RowGroupSkipped { row_group, reason } => skipped.push((row_group, reason)),
+            ScanPoll::Finished => break,
+            ScanPoll::NeedIo => panic!("expected all row groups resolved in one bloom round"),
+            ScanPoll::Ready(_) => panic!("unexpected matching batch"),
         }
     }
     assert_eq!(
@@ -1896,15 +1872,15 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
 
     // Declining a prefetched bloom filter omits it from cache and retries it as
     // Required when that row group reaches the front, while keeping cached peers.
-    let mut dec = FileDecoder::try_new(
+    let mut dec = ParquetScan::try_new(
         meta.clone(),
-        ReadOptions::new()
+        ScanOptions::new()
             .with_filter(miss_filter.clone())
             .with_pruning(PruningOptions::ALL)
             .with_io_hints(IoHints::REMOTE),
     )
     .unwrap();
-    assert!(matches!(dec.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(dec.poll_batch().unwrap(), ScanPoll::NeedIo));
     dec.drain_requests(&mut reqs);
     for req in std::mem::take(&mut reqs) {
         if req.row_group == Some(1) {
@@ -1915,12 +1891,12 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
     }
     assert!(matches!(
         dec.poll_batch().unwrap(),
-        PollDecode::RowGroupSkipped {
+        ScanPoll::RowGroupSkipped {
             row_group: 0,
             reason: SkipReason::BloomPruned
         }
     ));
-    assert!(matches!(dec.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(dec.poll_batch().unwrap(), ScanPoll::NeedIo));
     dec.drain_requests(&mut reqs);
     assert_eq!(reqs.len(), 1);
     assert_eq!(
@@ -1931,38 +1907,38 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
     dec.complete(retry.id, slice_req(&retry.range)).unwrap();
     assert!(matches!(
         dec.poll_batch().unwrap(),
-        PollDecode::RowGroupSkipped {
+        ScanPoll::RowGroupSkipped {
             row_group: 1,
             reason: SkipReason::BloomPruned
         }
     ));
     assert!(matches!(
         dec.poll_batch().unwrap(),
-        PollDecode::RowGroupSkipped {
+        ScanPoll::RowGroupSkipped {
             row_group: 2,
             reason: SkipReason::BloomPruned
         }
     ));
-    assert!(matches!(dec.poll_batch().unwrap(), PollDecode::Finished));
+    assert!(matches!(dec.poll_batch().unwrap(), ScanPoll::Finished));
 
     // Active row limit, in-memory hints, and concurrency == 1 stay single-RG.
     for opts in [
-        ReadOptions::new()
+        ScanOptions::new()
             .with_filter(miss_filter.clone())
             .with_pruning(PruningOptions::ALL)
             .with_io_hints(IoHints::REMOTE)
             .with_limit(1),
-        ReadOptions::new()
+        ScanOptions::new()
             .with_filter(miss_filter.clone())
             .with_pruning(PruningOptions::ALL)
             .with_io_hints(IoHints::IN_MEMORY),
-        ReadOptions::new()
+        ScanOptions::new()
             .with_filter(miss_filter)
             .with_pruning(PruningOptions::ALL)
             .with_io_hints(IoHints::REMOTE.with_concurrency(1)),
     ] {
-        let mut dec = FileDecoder::try_new(meta.clone(), opts).unwrap();
-        assert!(matches!(dec.poll_batch().unwrap(), PollDecode::NeedIo));
+        let mut dec = ParquetScan::try_new(meta.clone(), opts).unwrap();
+        assert!(matches!(dec.poll_batch().unwrap(), ScanPoll::NeedIo));
         dec.drain_requests(&mut reqs);
         assert_eq!(reqs.len(), 1);
         assert_eq!(
@@ -1973,9 +1949,9 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
     }
 
     // Matching equality query returns all three rows across the three row groups.
-    let mut dec = FileDecoder::try_new(
+    let mut dec = ParquetScan::try_new(
         meta,
-        ReadOptions::new()
+        ScanOptions::new()
             .with_filter(Filter::Pred {
                 target: ColumnTarget::Name("k".into()),
                 pred: ColumnPred::Eq(ScalarValue::Int64(42)),
@@ -1989,9 +1965,9 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
     let mut bloom_rounds = 0usize;
     loop {
         match dec.poll_batch().unwrap() {
-            PollDecode::Ready(batch) => rows_out += batch.num_rows(),
-            PollDecode::RowGroupSkipped { .. } => {}
-            PollDecode::NeedIo => {
+            ScanPoll::Ready(batch) => rows_out += batch.num_rows(),
+            ScanPoll::RowGroupSkipped { .. } => {}
+            ScanPoll::NeedIo => {
                 dec.drain_requests(&mut reqs);
                 if reqs.iter().all(|r| {
                     r.row_group.is_some() && r.kind == crate::io::RangeKind::BloomFilterBitset
@@ -2002,7 +1978,7 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
                     dec.complete(req.id, slice_req(&req.range)).unwrap();
                 }
             }
-            PollDecode::Finished => break,
+            ScanPoll::Finished => break,
         }
     }
     assert_eq!(rows_out, 3);
@@ -2014,7 +1990,7 @@ fn is_at_row_group_boundary_is_true_for_exhausted_on_demand_row_group() {
     use arrow_array::Int64Array;
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
 
-    use super::{FileDecoder, PollDecode, ReadOptions};
+    use super::{ParquetScan, ScanOptions, ScanPoll};
     use crate::ParquetReader;
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::metadata::OpenOptions;
@@ -2052,9 +2028,9 @@ fn is_at_row_group_boundary_is_true_for_exhausted_on_demand_row_group() {
     let file = Bytes::from(out);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
 
-    let mut decoder = FileDecoder::try_new(
+    let mut decoder = ParquetScan::try_new(
         meta,
-        ReadOptions::new()
+        ScanOptions::new()
             .with_projection(Projection::names(["val"]))
             .with_filter(Filter::Pred {
                 target: ColumnTarget::Name("id".into()),
@@ -2071,18 +2047,18 @@ fn is_at_row_group_boundary_is_true_for_exhausted_on_demand_row_group() {
     .unwrap();
 
     let mut reqs = Vec::new();
-    let mut poll_one_batch = |r: &mut FileDecoder| -> Option<par1_ir::IrBatch> {
+    let mut poll_one_batch = |r: &mut ParquetScan| -> Option<par1_ir::IrBatch> {
         loop {
             match r.poll_batch().unwrap() {
-                PollDecode::Ready(b) => return Some(b),
-                PollDecode::NeedIo => {
+                ScanPoll::Ready(b) => return Some(b),
+                ScanPoll::NeedIo => {
                     r.drain_requests(&mut reqs);
                     for req in std::mem::take(&mut reqs) {
                         r.complete(req.id, slice_for(&file, &req.range)).unwrap();
                     }
                 }
-                PollDecode::RowGroupSkipped { .. } => {}
-                PollDecode::Finished => return None,
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::Finished => return None,
             }
         }
     };

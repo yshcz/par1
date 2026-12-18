@@ -3,7 +3,7 @@
 //!
 //! Pass selections to a read plan via
 //! [`RowGroupSpec::with_selection`](crate::RowGroupSpec::with_selection) and
-//! [`ReadOptions::with_row_group_specs`](crate::ReadOptions::with_row_group_specs)
+//! [`ScanOptions::with_row_group_specs`](crate::ScanOptions::with_row_group_specs)
 //! to restrict decoding to specific row ranges (for example after external
 //! index lookup or page-index pruning).
 

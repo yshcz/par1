@@ -1114,7 +1114,7 @@ fn projections_resolve_like_projection_masks() {
         );
         assert!(e.to_string().contains(named), "{projection:?}: {e}");
         // The decoder checks the projection before anything else.
-        let e = FileDecoder::try_new(meta.clone(), ReadOptions::new().with_projection(projection))
+        let e = ParquetScan::try_new(meta.clone(), ScanOptions::new().with_projection(projection))
             .unwrap_err();
         assert!(
             matches!(
@@ -1125,9 +1125,9 @@ fn projections_resolve_like_projection_masks() {
         );
     }
     // A nested projection builds.
-    FileDecoder::try_new(
+    ParquetScan::try_new(
         meta.clone(),
-        ReadOptions::new().with_projection(Projection::paths([["s", "x"]])),
+        ScanOptions::new().with_projection(Projection::paths([["s", "x"]])),
     )
     .unwrap();
 }

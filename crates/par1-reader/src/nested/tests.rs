@@ -34,8 +34,9 @@ use super::leaf::{
     LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder, PAGE_BYTES, ROW_END_BITS,
 };
 use super::{BatchBudget, NestedDecoder, NestedField, plan_rows};
+use crate::driver::ParquetReader;
 use crate::metadata::{OpenOptions, PreparedMetadata};
-use crate::reader::{ParquetReader, ReadOptions};
+use crate::scan::ScanOptions;
 use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
 /// The leaf of `optional group l (LIST) { repeated group list { optional
@@ -862,7 +863,7 @@ fn read_par1(
     ParquetReader::from_metadata(
         file.clone(),
         metadata,
-        ReadOptions::new()
+        ScanOptions::new()
             .with_batch_size(batch_size)
             .with_offset(offset)
             .with_max_row_bytes(max_row_bytes),

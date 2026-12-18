@@ -66,7 +66,7 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
     let mut reader = ParquetReader::from_metadata(
         file.clone(),
         metadata.clone(),
-        ReadOptions::new().with_row_group_specs(vec![
+        ScanOptions::new().with_row_group_specs(vec![
             RowGroupSpec::all(0).with_selection(RowSelection::from_mask(selected.clone())),
         ]),
     )
@@ -124,7 +124,7 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
     assert_eq!(async_meta.arrow_schema(), metadata.arrow_schema());
     let mut async_reader = block_ready(AsyncParquetReader::open_with(
         async_src,
-        ReadOptions::new().with_row_group_specs(vec![
+        ScanOptions::new().with_row_group_specs(vec![
             RowGroupSpec::all(0).with_selection(RowSelection::from_mask(selected)),
         ]),
     ))

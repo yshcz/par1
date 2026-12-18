@@ -45,7 +45,7 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
     ColumnPred, ColumnTarget, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
-    PreparedMetadata, Projection, ReadOptions, ScalarValue, SchemaOptions,
+    PreparedMetadata, Projection, ScalarValue, ScanOptions, SchemaOptions,
 };
 use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
@@ -634,7 +634,7 @@ impl<'a> PreparedQuery<'a> {
     }
 
     fn run_new(&self, fixture: &Fixture, mut visit: impl FnMut(&RecordBatch)) -> usize {
-        let mut options = ReadOptions::new()
+        let mut options = ScanOptions::new()
             .with_batch_size(BATCH_SIZE)
             .with_projection(self.par1_projection.clone());
         for filter in &self.par1_filters {

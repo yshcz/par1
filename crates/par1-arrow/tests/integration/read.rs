@@ -1,4 +1,4 @@
-//! Reading whole files: [`ParquetReader`] and [`FileDecoder`] against the
+//! Reading whole files: [`ParquetReader`] and [`ParquetScan`] against the
 //! arrow-rs reader, on random flat files of the arrow-rs and par1 writers;
 //! the decoder driven by hand; and corrupted files.
 
@@ -540,8 +540,8 @@ impl Read {
         }
     }
 
-    fn options(&self) -> ReadOptions {
-        let mut options = ReadOptions::new().with_batch_size(self.batch_size);
+    fn options(&self) -> ScanOptions {
+        let mut options = ScanOptions::new().with_batch_size(self.batch_size);
         if let Some(roots) = &self.roots {
             options = options.with_projection(Projection::roots(roots.iter().copied()));
         }
@@ -749,7 +749,7 @@ fn checksums_verify_on_good_files() {
         let batches: Vec<RecordBatch> = ParquetReader::from_metadata(
             file.clone(),
             metadata,
-            ReadOptions::new().with_verify_checksums(true),
+            ScanOptions::new().with_verify_checksums(true),
         )
         .unwrap()
         .map(Result::unwrap)
@@ -785,8 +785,8 @@ fn simple_file_with(rows: usize, row_group_rows: usize, dictionary: bool) -> Byt
     Bytes::from(out)
 }
 
-fn nyi_message(metadata: PreparedMetadata, options: ReadOptions) -> String {
-    match FileDecoder::try_new(metadata, options) {
+fn nyi_message(metadata: PreparedMetadata, options: ScanOptions) -> String {
+    match ParquetScan::try_new(metadata, options) {
         Err(e) => match e.into_kind() {
             par1_arrow::reader::ParquetErrorKind::NYI(m) => m.into_owned(),
             other => panic!("not NYI: {other:?}"),
@@ -799,7 +799,7 @@ fn nyi_message(metadata: PreparedMetadata, options: ReadOptions) -> String {
 fn settings_not_built_yet_are_nyi() {
     let meta = ParquetReader::open_metadata(&simple_file(10, 4), OpenOptions::default()).unwrap();
     let cases = [(
-        ReadOptions::new().with_virtual_columns(vec![VirtualColumn::row_number("rn")]),
+        ScanOptions::new().with_virtual_columns(vec![VirtualColumn::row_number("rn")]),
         "with_virtual_columns",
     )];
     for (options, named) in cases {
@@ -814,9 +814,9 @@ fn settings_not_built_yet_are_nyi() {
         pred: ColumnPred::IsNotNull,
         null_allowed: false,
     };
-    let decoder = FileDecoder::try_new(
+    let decoder = ParquetScan::try_new(
         meta.clone(),
-        ReadOptions::new()
+        ScanOptions::new()
             .with_filter(filter.clone())
             .with_filters([filter])
             .with_row_group_specs(vec![
@@ -835,15 +835,15 @@ fn settings_not_built_yet_are_nyi() {
 
     // Wrong settings.
     for options in [
-        ReadOptions::new().with_batch_size(0),
-        ReadOptions::new().with_batch_bytes(0),
-        ReadOptions::new().with_window_bytes(0),
-        ReadOptions::new().with_row_groups([3]),
-        ReadOptions::new().with_row_group_specs(vec![
+        ScanOptions::new().with_batch_size(0),
+        ScanOptions::new().with_batch_bytes(0),
+        ScanOptions::new().with_window_bytes(0),
+        ScanOptions::new().with_row_groups([3]),
+        ScanOptions::new().with_row_group_specs(vec![
             RowGroupSpec::all(0).with_selection(RowSelection::all(5)),
         ]),
     ] {
-        let e = FileDecoder::try_new(meta.clone(), options).unwrap_err();
+        let e = ParquetScan::try_new(meta.clone(), options).unwrap_err();
         assert!(
             matches!(
                 e.kind(),
@@ -1098,7 +1098,7 @@ fn corpus_files_with_invalid_utf8_are_replaced() {
             let batches: Vec<RecordBatch> = ParquetReader::from_metadata(
                 file.clone(),
                 metadata.clone(),
-                ReadOptions::new().with_batch_size(batch_size),
+                ScanOptions::new().with_batch_size(batch_size),
             )
             .unwrap()
             .map(Result::unwrap)
@@ -1131,7 +1131,7 @@ fn corpus_files_with_invalid_utf8_are_replaced() {
             let strict = ParquetReader::from_metadata(
                 file.clone(),
                 strict.clone(),
-                ReadOptions::new().with_batch_size(batch_size),
+                ScanOptions::new().with_batch_size(batch_size),
             )
             .unwrap()
             .collect::<Result<Vec<_>, _>>();
@@ -1142,7 +1142,7 @@ fn corpus_files_with_invalid_utf8_are_replaced() {
 
 /// Answers every request drained from `decoder` from `file`, in a random
 /// order.
-fn answer_all(decoder: &mut FileDecoder, file: &Bytes, rng: &mut StdRng) -> Vec<IoRequest> {
+fn answer_all(decoder: &mut ParquetScan, file: &Bytes, rng: &mut StdRng) -> Vec<IoRequest> {
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
     let mut shuffled = requests.clone();
@@ -1157,7 +1157,7 @@ fn answer_all(decoder: &mut FileDecoder, file: &Bytes, rng: &mut StdRng) -> Vec<
 /// Drives `decoder` with `poll_batch`, returning its batches, skips, and
 /// distinct row groups fetched in plan order.
 fn all_batches(
-    decoder: &mut FileDecoder,
+    decoder: &mut ParquetScan,
     file: &Bytes,
     rng: &mut StdRng,
 ) -> (Vec<RecordBatch>, Vec<(usize, SkipReason)>, Vec<usize>) {
@@ -1166,9 +1166,9 @@ fn all_batches(
     let mut requested_rgs = Vec::new();
     loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(batch) => batches.push(batch),
-            PollDecode::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
-            PollDecode::NeedIo => {
+            ScanPoll::Ready(batch) => batches.push(batch),
+            ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+            ScanPoll::NeedIo => {
                 let requests = answer_all(decoder, file, rng);
                 assert!(!requests.is_empty());
                 for r in &requests {
@@ -1186,7 +1186,7 @@ fn all_batches(
                 // Priorities in read order.
                 assert!(requests.windows(2).all(|w| w[0].priority < w[1].priority));
             }
-            PollDecode::Finished => return (batches, skips, requested_rgs),
+            ScanPoll::Finished => return (batches, skips, requested_rgs),
         }
     }
 }
@@ -1231,13 +1231,13 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
         }
 
         let schema = Arc::clone(
-            FileDecoder::try_new(metadata.clone(), read.options())
+            ParquetScan::try_new(metadata.clone(), read.options())
                 .unwrap()
                 .schema(),
         );
         let seeds: Vec<u64> = (0..worker_specs.len()).map(|_| rng.random()).collect();
 
-        // Each row-group partition runs an independent FileDecoder on its own
+        // Each row-group partition runs an independent ParquetScan on its own
         // thread sharing one ParquetFile, started in reverse order.
         let handles: Vec<_> = worker_specs
             .into_iter()
@@ -1249,7 +1249,7 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
                 let roots = read.roots.clone();
                 let batch_size = read.batch_size;
                 std::thread::spawn(move || {
-                    let mut opts = ReadOptions::new()
+                    let mut opts = ScanOptions::new()
                         .with_batch_size(batch_size)
                         .with_row_groups([rg])
                         .with_offset(local_off)
@@ -1257,7 +1257,7 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
                     if let Some(roots) = roots {
                         opts = opts.with_projection(Projection::roots(roots));
                     }
-                    let mut decoder = FileDecoder::try_new(metadata, opts).unwrap();
+                    let mut decoder = ParquetScan::try_new(metadata, opts).unwrap();
                     let mut worker_rng = StdRng::seed_from_u64(seed);
                     let (batches, _, _) = all_batches(&mut decoder, &file, &mut worker_rng);
                     assert!(decoder.is_at_row_group_boundary());
@@ -1277,7 +1277,7 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
     }
 }
 
-/// Independent `FileDecoder`s and `ParquetReader`s sharing one `PreparedMetadata`
+/// Independent `ParquetScan`s and `ParquetReader`s sharing one `PreparedMetadata`
 /// across threads match single-reader results for unordered aggregation,
 /// ordered merge of repeated row groups (`[2, 0, 2]`), and filtered
 /// `OFFSET`/`LIMIT` merge, while early termination or I/O failure in one
@@ -1340,7 +1340,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     let single_all: Vec<RecordBatch> = ParquetReader::from_metadata(
         bytes.clone(),
         file.clone(),
-        ReadOptions::new().with_batch_size(17),
+        ScanOptions::new().with_batch_size(17),
     )
     .unwrap()
     .map(Result::unwrap)
@@ -1354,7 +1354,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
                 let batches: Vec<RecordBatch> = ParquetReader::from_metadata(
                     bytes,
                     file,
-                    ReadOptions::new().with_row_groups([rg]).with_batch_size(17),
+                    ScanOptions::new().with_row_groups([rg]).with_batch_size(17),
                 )
                 .unwrap()
                 .map(Result::unwrap)
@@ -1374,7 +1374,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     let single_repeated: Vec<RecordBatch> = ParquetReader::from_metadata(
         bytes.clone(),
         file.clone(),
-        ReadOptions::new().with_row_groups(plan).with_batch_size(13),
+        ScanOptions::new().with_row_groups(plan).with_batch_size(13),
     )
     .unwrap()
     .map(Result::unwrap)
@@ -1391,7 +1391,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
                 let batches: Vec<RecordBatch> = ParquetReader::from_metadata(
                     bytes,
                     file,
-                    ReadOptions::new().with_row_groups([rg]).with_batch_size(13),
+                    ScanOptions::new().with_row_groups([rg]).with_batch_size(13),
                 )
                 .unwrap()
                 .map(Result::unwrap)
@@ -1417,7 +1417,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     let single_filtered: Vec<RecordBatch> = ParquetReader::from_metadata(
         bytes.clone(),
         file.clone(),
-        ReadOptions::new()
+        ScanOptions::new()
             .with_filter(filter.clone())
             .with_offset(offset)
             .with_limit(limit)
@@ -1435,7 +1435,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
                 ParquetReader::from_metadata(
                     bytes,
                     file,
-                    ReadOptions::new()
+                    ScanOptions::new()
                         .with_row_groups([rg])
                         .with_filter(filter)
                         .with_batch_size(11),
@@ -1473,7 +1473,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     );
 
     // (b) Early termination and I/O failure in sibling decoders never affect
-    //     other concurrent FileDecoders or shared ParquetFile metadata.
+    //     other concurrent ParquetScans or shared ParquetFile metadata.
     let barrier = Arc::new(Barrier::new(3));
 
     let early_drop_thread = {
@@ -1481,8 +1481,8 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
         let barrier = Arc::clone(&barrier);
         std::thread::spawn(move || {
             let mut decoder =
-                FileDecoder::try_new(file, ReadOptions::new().with_row_groups([0, 1])).unwrap();
-            assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+                ParquetScan::try_new(file, ScanOptions::new().with_row_groups([0, 1])).unwrap();
+            assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
             let mut reqs = Vec::new();
             decoder.drain_requests(&mut reqs);
             assert!(!reqs.is_empty());
@@ -1497,8 +1497,8 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
         let barrier = Arc::clone(&barrier);
         std::thread::spawn(move || {
             let mut decoder =
-                FileDecoder::try_new(file, ReadOptions::new().with_row_groups([2, 3])).unwrap();
-            assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+                ParquetScan::try_new(file, ScanOptions::new().with_row_groups([2, 3])).unwrap();
+            assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
             let mut reqs = Vec::new();
             decoder.drain_requests(&mut reqs);
             assert!(!reqs.is_empty());
@@ -1520,22 +1520,22 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
         let barrier = Arc::clone(&barrier);
         std::thread::spawn(move || {
             let mut decoder =
-                FileDecoder::try_new(file, ReadOptions::new().with_batch_size(20)).unwrap();
+                ParquetScan::try_new(file, ScanOptions::new().with_batch_size(20)).unwrap();
             let mut rng = StdRng::seed_from_u64(0x7777);
             let mut synced = false;
             let mut batches = Vec::new();
             loop {
                 match decoder.poll_batch().unwrap() {
-                    PollDecode::Ready(b) => batches.push(b),
-                    PollDecode::RowGroupSkipped { .. } => {}
-                    PollDecode::NeedIo => {
+                    ScanPoll::Ready(b) => batches.push(b),
+                    ScanPoll::RowGroupSkipped { .. } => {}
+                    ScanPoll::NeedIo => {
                         if !synced {
                             synced = true;
                             barrier.wait();
                         }
                         answer_all(&mut decoder, &bytes, &mut rng);
                     }
-                    PollDecode::Finished => break,
+                    ScanPoll::Finished => break,
                 }
             }
             batches
@@ -1549,7 +1549,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
 
     // Subsequent reads from the shared ParquetFile stay completely unaffected.
     let after_batches: Vec<RecordBatch> =
-        ParquetReader::from_metadata(bytes, file, ReadOptions::default())
+        ParquetReader::from_metadata(bytes, file, ScanOptions::default())
             .unwrap()
             .map(Result::unwrap)
             .collect();
@@ -1564,9 +1564,9 @@ fn offset_and_limit_skip_row_groups_without_io() {
     let file = simple_file(50, 10);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let mut rng = StdRng::seed_from_u64(6);
-    let mut decoder = FileDecoder::try_new(
+    let mut decoder = ParquetScan::try_new(
         meta.clone(),
-        ReadOptions::new().with_offset(15).with_limit(12),
+        ScanOptions::new().with_offset(15).with_limit(12),
     )
     .unwrap();
     let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
@@ -1593,12 +1593,12 @@ fn offset_and_limit_skip_row_groups_without_io() {
     assert_eq!(decoder.metrics().row_groups_pruned, 3);
 
     // A limit of 0 reads nothing.
-    let mut decoder = FileDecoder::try_new(meta.clone(), ReadOptions::new().with_limit(0)).unwrap();
+    let mut decoder = ParquetScan::try_new(meta.clone(), ScanOptions::new().with_limit(0)).unwrap();
     let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
     assert!(batches.is_empty() && fetched_rgs.is_empty() && skips.len() == 5);
 
     // An offset past the end.
-    let mut decoder = FileDecoder::try_new(meta, ReadOptions::new().with_offset(500)).unwrap();
+    let mut decoder = ParquetScan::try_new(meta, ScanOptions::new().with_offset(500)).unwrap();
     let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
     assert!(batches.is_empty() && fetched_rgs.is_empty());
     assert!(skips.iter().all(|s| s.1 == SkipReason::OffsetSkipped));
@@ -1612,15 +1612,15 @@ fn skip_row_group_and_tighten_limit() {
 
     // Skipping the row group being fetched drops its requests; the limit
     // goes on to the next row groups.
-    let mut decoder = FileDecoder::try_new(
+    let mut decoder = ParquetScan::try_new(
         meta.clone(),
-        ReadOptions::new()
+        ScanOptions::new()
             .with_row_groups([3, 1, 4, 0])
             .with_limit(15),
     )
     .unwrap();
     assert_eq!(decoder.next_row_group(), Some(3));
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
     assert_eq!(requests.len(), 2);
@@ -1637,7 +1637,7 @@ fn skip_row_group_and_tighten_limit() {
     assert_eq!(decoder.memory_usage(), MemoryUsage::default());
     assert!(matches!(
         decoder.poll_batch().unwrap(),
-        PollDecode::RowGroupSkipped {
+        ScanPoll::RowGroupSkipped {
             row_group: 3,
             reason: SkipReason::CallerSkipped
         }
@@ -1659,12 +1659,12 @@ fn skip_row_group_and_tighten_limit() {
 
     // Tightening the limit mid row group, in place.
     let mut decoder =
-        FileDecoder::try_new(meta.clone(), ReadOptions::new().with_batch_size(4)).unwrap();
+        ParquetScan::try_new(meta.clone(), ScanOptions::new().with_batch_size(4)).unwrap();
     let mut rows = 0;
     let mut skips = Vec::new();
     loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(batch) => {
+            ScanPoll::Ready(batch) => {
                 rows += batch.num_rows();
                 if rows == 4 {
                     decoder.tighten_limit(13);
@@ -1672,11 +1672,11 @@ fn skip_row_group_and_tighten_limit() {
                     decoder.tighten_limit(100);
                 }
             }
-            PollDecode::NeedIo => {
+            ScanPoll::NeedIo => {
                 answer_all(&mut decoder, &file, &mut rng);
             }
-            PollDecode::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
-            PollDecode::Finished => break,
+            ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+            ScanPoll::Finished => break,
         }
     }
     assert_eq!(rows, 17);
@@ -1694,8 +1694,8 @@ fn skip_row_group_and_tighten_limit() {
 
     // Tightening to 0 while a row group is fetched forgets its unanswered
     // requests once the read finishes, so late answers fail as unknown ids.
-    let mut decoder = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    let mut decoder = ParquetScan::try_new(meta, ScanOptions::default()).unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut unanswered = Vec::new();
     decoder.drain_requests(&mut unanswered);
     assert!(!unanswered.is_empty());
@@ -1720,7 +1720,7 @@ fn duplicate_row_groups_in_a_plan() {
     let mut rng = StdRng::seed_from_u64(9);
     let plan = [1, 1, 2, 1, 0];
     let mut decoder =
-        FileDecoder::try_new(meta.clone(), ReadOptions::new().with_row_groups(plan)).unwrap();
+        ParquetScan::try_new(meta.clone(), ScanOptions::new().with_row_groups(plan)).unwrap();
     let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
     assert!(skips.is_empty());
     assert_eq!(fetched_rgs, [1, 2, 1, 0]);
@@ -1733,12 +1733,12 @@ fn duplicate_row_groups_in_a_plan() {
 
     // The first occurrence is fetched; skipping the row group skips it and
     // the later ones, once; the limit goes on to the others.
-    let mut decoder = FileDecoder::try_new(
+    let mut decoder = ParquetScan::try_new(
         meta,
-        ReadOptions::new().with_row_groups(plan).with_limit(15),
+        ScanOptions::new().with_row_groups(plan).with_limit(15),
     )
     .unwrap();
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     assert!(decoder.skip_row_group(1));
     assert!(!decoder.skip_row_group(1));
     let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
@@ -1773,18 +1773,18 @@ fn skipping_every_row_group_of_a_long_plan() {
         SchemaOptions::default(),
     )
     .unwrap();
-    let mut decoder = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
+    let mut decoder = ParquetScan::try_new(meta, ScanOptions::default()).unwrap();
     for rg in 0..count {
         assert!(decoder.skip_row_group(rg));
     }
     let mut skipped = 0;
     loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::RowGroupSkipped {
+            ScanPoll::RowGroupSkipped {
                 reason: SkipReason::CallerSkipped,
                 ..
             } => skipped += 1,
-            PollDecode::Finished => break,
+            ScanPoll::Finished => break,
             other => panic!("{other:?}"),
         }
     }
@@ -1796,8 +1796,8 @@ fn failed_and_declined_requests_end_the_read() {
     let file = simple_file(50, 10);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     for decline in [false, true] {
-        let mut decoder = FileDecoder::try_new(meta.clone(), ReadOptions::default()).unwrap();
-        assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+        let mut decoder = ParquetScan::try_new(meta.clone(), ScanOptions::default()).unwrap();
+        assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
         let mut requests = Vec::new();
         decoder.drain_requests(&mut requests);
         let (first, second) = (&requests[0], &requests[1]);
@@ -1821,8 +1821,8 @@ fn failed_and_declined_requests_end_the_read() {
     }
 
     // Answers that do not fit.
-    let mut decoder = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    let mut decoder = ParquetScan::try_new(meta, ScanOptions::default()).unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
     let r = &requests[0];
@@ -1841,17 +1841,17 @@ fn failed_and_declined_requests_end_the_read() {
 
 /// Polls `decoder` to the end with `poll_batch`, without I/O: the row
 /// counts of its batches.
-fn batch_rows_without_io(decoder: &mut FileDecoder) -> Vec<usize> {
+fn batch_rows_without_io(decoder: &mut ParquetScan) -> Vec<usize> {
     let mut rows = Vec::new();
     loop {
         match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(batch) => {
+            ScanPoll::Ready(batch) => {
                 assert_eq!(batch.num_columns(), 0);
                 rows.push(batch.num_rows());
             }
-            PollDecode::NeedIo => panic!("no I/O for no columns"),
-            PollDecode::RowGroupSkipped { .. } => {}
-            PollDecode::Finished => return rows,
+            ScanPoll::NeedIo => panic!("no I/O for no columns"),
+            ScanPoll::RowGroupSkipped { .. } => {}
+            ScanPoll::Finished => return rows,
         }
     }
 }
@@ -1862,9 +1862,9 @@ fn batch_rows_without_io(decoder: &mut FileDecoder) -> Vec<usize> {
 fn no_columns_count_rows() {
     let file = simple_file(50, 10);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let mut decoder = FileDecoder::try_new(
+    let mut decoder = ParquetScan::try_new(
         meta.clone(),
-        ReadOptions::new()
+        ScanOptions::new()
             .with_projection(Projection::none())
             .with_batch_size(7)
             .with_offset(3)
@@ -1888,9 +1888,9 @@ fn no_columns_count_rows() {
         SchemaOptions::default(),
     )
     .unwrap();
-    let mut decoder = FileDecoder::try_new(
+    let mut decoder = ParquetScan::try_new(
         huge.clone(),
-        ReadOptions::new()
+        ScanOptions::new()
             .with_projection(Projection::none())
             .with_batch_size(1),
     )
@@ -1899,9 +1899,9 @@ fn no_columns_count_rows() {
     assert_eq!(batch_rows_without_io(&mut decoder), [max; 5]);
     // The counters saturate.
     assert_eq!(decoder.metrics().rows_emitted, u64::MAX);
-    let mut decoder = FileDecoder::try_new(
+    let mut decoder = ParquetScan::try_new(
         huge,
-        ReadOptions::new()
+        ScanOptions::new()
             .with_projection(Projection::none())
             .with_offset(max - 5)
             .with_limit(max),
@@ -1949,7 +1949,7 @@ fn read_corrupt(file: Bytes, verify: bool, context: &dyn std::fmt::Debug) -> boo
         let reader = ParquetReader::from_metadata(
             file.clone(),
             metadata,
-            ReadOptions::new()
+            ScanOptions::new()
                 .with_batch_size(100)
                 .with_verify_checksums(verify),
         )?;
@@ -2048,16 +2048,16 @@ fn chunk_claims_are_checked() {
         let mut edited = groups.clone();
         edit(&mut edited[1]);
         let metadata = patched(&|p| p.set_row_groups(edited.clone().into()));
-        let mut decoder = FileDecoder::try_new(metadata, ReadOptions::default()).unwrap();
+        let mut decoder = ParquetScan::try_new(metadata, ScanOptions::default()).unwrap();
         let mut rng = StdRng::seed_from_u64(8);
         let mut error = None;
         for _ in 0..20 {
             match decoder.poll_batch() {
-                Ok(PollDecode::NeedIo) => {
+                Ok(ScanPoll::NeedIo) => {
                     let requests = answer_all(&mut decoder, &file, &mut rng);
                     assert!(requests.iter().all(|r| r.row_group == Some(0)), "{name}");
                 }
-                Ok(PollDecode::Finished) => break,
+                Ok(ScanPoll::Finished) => break,
                 Ok(_) => {}
                 Err(e) => {
                     error = Some(e);
@@ -2087,7 +2087,7 @@ fn chunk_claims_are_checked() {
     .unwrap();
     assert_eq!(metadata.file_size(), file.len() as u64);
     let batches: Vec<RecordBatch> =
-        ParquetReader::from_metadata(file.clone(), metadata, ReadOptions::default())
+        ParquetReader::from_metadata(file.clone(), metadata, ScanOptions::default())
             .unwrap()
             .map(Result::unwrap)
             .collect();
@@ -2145,7 +2145,7 @@ fn overlapping_chunk_claims_are_rejected() {
         }
         p.set_row_groups(groups.into());
     });
-    let mut decoder = FileDecoder::try_new(overlapping.clone(), ReadOptions::default()).unwrap();
+    let mut decoder = ParquetScan::try_new(overlapping.clone(), ScanOptions::default()).unwrap();
     let e = decoder.poll_batch().unwrap_err();
     assert!(e.to_string().contains("claim more bytes"), "{e}");
     let mut requests = Vec::new();
@@ -2155,12 +2155,12 @@ fn overlapping_chunk_claims_are_rejected() {
 
     // Each chunk alone fits: a projection of one is requested (and fails
     // to decode, its claim being wrong).
-    let mut decoder = FileDecoder::try_new(
+    let mut decoder = ParquetScan::try_new(
         overlapping,
-        ReadOptions::new().with_projection(Projection::roots([3])),
+        ScanOptions::new().with_projection(Projection::roots([3])),
     )
     .unwrap();
-    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     decoder.drain_requests(&mut requests);
     assert_eq!(requests.len(), 1);
     assert!(requests[0].range.end <= file.len() as u64);
@@ -2174,7 +2174,7 @@ fn overlapping_chunk_claims_are_rejected() {
         }
         p.set_row_groups(groups.into());
     });
-    let mut decoder = FileDecoder::try_new(huge, ReadOptions::default()).unwrap();
+    let mut decoder = ParquetScan::try_new(huge, ScanOptions::default()).unwrap();
     assert!(decoder.poll_batch().is_err());
 }
 
@@ -2194,8 +2194,8 @@ fn old_parquet_mr_chunks_are_padded() {
     )
     .unwrap();
     let ranges = |metadata: PreparedMetadata| {
-        let mut decoder = FileDecoder::try_new(metadata, ReadOptions::default()).unwrap();
-        assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+        let mut decoder = ParquetScan::try_new(metadata, ScanOptions::default()).unwrap();
+        assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
         let mut requests = Vec::new();
         decoder.drain_requests(&mut requests);
         requests.into_iter().map(|r| r.range).collect::<Vec<_>>()
@@ -2209,7 +2209,7 @@ fn old_parquet_mr_chunks_are_padded() {
         );
     }
     let batches: Vec<RecordBatch> =
-        ParquetReader::from_metadata(file.clone(), old.clone(), ReadOptions::default())
+        ParquetReader::from_metadata(file.clone(), old.clone(), ScanOptions::default())
             .unwrap()
             .map(Result::unwrap)
             .collect();
@@ -2227,7 +2227,7 @@ fn old_parquet_mr_chunks_are_padded() {
         SchemaOptions::default(),
     )
     .unwrap();
-    let mut decoder = FileDecoder::try_new(empty, ReadOptions::default()).unwrap();
+    let mut decoder = ParquetScan::try_new(empty, ScanOptions::default()).unwrap();
     let e = decoder.poll_batch().unwrap_err();
     assert!(e.to_string().contains("no bytes"), "{e}");
     let mut requests = Vec::new();
@@ -2235,7 +2235,7 @@ fn old_parquet_mr_chunks_are_padded() {
     assert!(requests.is_empty());
 }
 
-/// `DecodeMetrics::{pages_decompressed, pages_skipped}` accurately distinguish
+/// `ScanMetrics::{pages_decompressed, pages_skipped}` accurately distinguish
 /// compressed vs uncompressed pages and whole-page skips.
 #[cfg(feature = "snap")]
 #[test]
@@ -2295,7 +2295,7 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
     let mut skipped_reader = ParquetReader::from_metadata(
         uncompressed,
         meta_uncomp,
-        ReadOptions::new().with_offset(300),
+        ScanOptions::new().with_offset(300),
     )
     .unwrap();
     let rows: usize = (&mut skipped_reader).map(|b| b.unwrap().num_rows()).sum();
@@ -2317,7 +2317,7 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
         let mut full_reader = ParquetReader::from_metadata(
             compressed.clone(),
             meta.clone(),
-            ReadOptions::new().with_batch_size(50),
+            ScanOptions::new().with_batch_size(50),
         )
         .unwrap();
         let full_rows: usize = (&mut full_reader).map(|b| b.unwrap().num_rows()).sum();
@@ -2334,7 +2334,7 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
         let mut off_reader = ParquetReader::from_metadata(
             compressed,
             meta,
-            ReadOptions::new().with_offset(300).with_batch_size(50),
+            ScanOptions::new().with_offset(300).with_batch_size(50),
         )
         .unwrap();
         let off_rows: usize = (&mut off_reader).map(|b| b.unwrap().num_rows()).sum();

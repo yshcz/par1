@@ -1335,7 +1335,7 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
                 let got: Vec<RecordBatch> = ParquetReader::from_metadata(
                     file.clone(),
                     meta,
-                    ReadOptions::new()
+                    ScanOptions::new()
                         .with_filter(filter)
                         .with_pruning(PruningOptions::DECODE_ONLY),
                 )

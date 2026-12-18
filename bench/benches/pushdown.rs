@@ -30,8 +30,8 @@ use arrow_schema::{ArrowError, Field, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, Filter, OpenOptions, PageIndexPolicy,
-    ParquetReader, PreparedMetadata, Projection, ReadAt, ReadOptions, ScalarValue,
+    ColumnPred, ColumnTarget, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
+    PreparedMetadata, Projection, ReadAt, ScalarValue, ScanMetrics, ScanOptions,
 };
 use par1_arrow::writer::{
     ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel, WriteOptions,
@@ -715,8 +715,8 @@ fn par1_read(
     policy: FetchPolicy,
     push: bool,
     visit: impl FnMut(&RecordBatch),
-) -> (usize, DecodeMetrics) {
-    let mut options = ReadOptions::new()
+) -> (usize, ScanMetrics) {
+    let mut options = ScanOptions::new()
         .with_batch_size(BATCH_ROWS)
         .with_fetch_policy(policy);
     if push {
@@ -880,7 +880,7 @@ struct Telemetry {
     bytes: u64,
     calls: u64,
     rounds: u64,
-    decode: Option<DecodeMetrics>,
+    decode: Option<ScanMetrics>,
 }
 
 /// Hash by column in row order, across batch boundaries. Hash logical string

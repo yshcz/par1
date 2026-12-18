@@ -51,8 +51,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
 use par1_arrow::reader::{
-    ColumnPred, ColumnTarget, DecodeMetrics, FetchPolicy, Filter, OpenOptions, PageIndexPolicy,
-    ParquetReader, PreparedMetadata, Projection, PruningOptions, ReadOptions, ScalarValue,
+    ColumnPred, ColumnTarget, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
+    PreparedMetadata, Projection, PruningOptions, ScalarValue, ScanMetrics, ScanOptions,
     SchemaOptions,
 };
 use par1_arrow::writer::{
@@ -162,8 +162,8 @@ struct RunTelemetry {
     io: IoCounters,
     /// Logical read rounds executed before the first non-empty batch arrived.
     first_batch_rounds: u64,
-    /// Decoder counters reported by [`ParquetReader::metrics`].
-    decode: DecodeMetrics,
+    /// Scan counters reported by [`ParquetReader::metrics`].
+    decode: ScanMetrics,
 }
 
 /// Predicate specification evaluated identically by `par1` and `parquet`.
@@ -785,7 +785,7 @@ fn run_par1(
     } else {
         fixture.par1_meta.clone()
     };
-    let mut options = ReadOptions::new()
+    let mut options = ScanOptions::new()
         .with_projection(projection)
         .with_batch_size(BATCH_SIZE)
         .with_fetch_policy(policy)

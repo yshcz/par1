@@ -18,7 +18,7 @@ use par1::format::bloom_filter::Sbbf;
 use par1::format::types::{LogicalType, PhysicalType, TimeUnit as FormatTimeUnit};
 use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrColumn};
-use par1::reader::{OpenOptions, ParquetReader, ReadOptions, check_bloom_filter};
+use par1::reader::{OpenOptions, ParquetReader, ScanOptions, check_bloom_filter};
 use par1::row::{ParquetRead, ScalarValue};
 use par1::{ParquetRead as DeriveRead, ParquetRow, RowReader, read_from_bytes, write_to_bytes};
 use uuid::Uuid;
@@ -119,7 +119,7 @@ fn uuid_roundtrip_footer_logical_types_strictness_and_filters() {
 
     // Typed column filters (`eq` with owned and borrowed `Uuid`, `is_in`).
     let cols = ReadUuidOnly::cols();
-    let opts = ReadOptions::default().with_filter(cols.id.eq(u2));
+    let opts = ScanOptions::default().with_filter(cols.id.eq(u2));
     let filtered: Vec<ReadUuidOnly> =
         RowReader::open_with(bytes.clone(), OpenOptions::default(), opts)
             .unwrap()
@@ -128,7 +128,7 @@ fn uuid_roundtrip_footer_logical_types_strictness_and_filters() {
     assert_eq!(filtered, vec![ReadUuidOnly { id: u2 }]);
 
     let missing_ref = &missing;
-    let opts = ReadOptions::default().with_filter(cols.id.eq(missing_ref));
+    let opts = ScanOptions::default().with_filter(cols.id.eq(missing_ref));
     let empty: Vec<ReadUuidOnly> =
         RowReader::open_with(bytes.clone(), OpenOptions::default(), opts)
             .unwrap()
@@ -136,7 +136,7 @@ fn uuid_roundtrip_footer_logical_types_strictness_and_filters() {
             .unwrap();
     assert!(empty.is_empty());
 
-    let opts = ReadOptions::default().with_filter(cols.id.is_in([u1, missing]));
+    let opts = ScanOptions::default().with_filter(cols.id.is_in([u1, missing]));
     let subset: Vec<ReadUuidOnly> = RowReader::open_with(bytes, OpenOptions::default(), opts)
         .unwrap()
         .collect::<Result<_, _>>()
@@ -486,7 +486,7 @@ fn temporal_filters_apply_exact_euclidean_bounds_across_units() {
     // Filter via the unannotated struct (default write unit us) against the ms column.
     let cols = TimedRowUnannotated::cols();
     let query_ids = |filter: par1::row::ColFilter| -> Vec<i32> {
-        let opts = ReadOptions::default().with_filter(filter);
+        let opts = ScanOptions::default().with_filter(filter);
         RowReader::<TimedRowUnannotated, _>::open_with(bytes.clone(), OpenOptions::default(), opts)
             .unwrap()
             .map(|r| r.unwrap().id)
@@ -541,7 +541,7 @@ fn temporal_filters_apply_exact_euclidean_bounds_across_units() {
     let err = RowReader::<TimedRowUnannotated, _>::open_with(
         bytes.clone(),
         OpenOptions::default(),
-        ReadOptions::default().with_filter(wrong_tz),
+        ScanOptions::default().with_filter(wrong_tz),
     )
     .and_then(Iterator::collect::<Result<Vec<_>, _>>);
     assert!(err.is_err());

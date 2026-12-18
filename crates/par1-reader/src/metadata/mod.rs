@@ -13,7 +13,7 @@
 //! For callers driving their own I/O, [`MetadataDecoder`], [`PageIndexLoader`],
 //! and [`BloomFilterLoader`] fetch and decode footer and index structures
 //! incrementally using the same [`IoRequest`] protocol as
-//! [`FileDecoder`](crate::FileDecoder).
+//! [`ParquetScan`](crate::ParquetScan).
 
 pub(crate) mod validate;
 pub(crate) mod value_types;
@@ -146,7 +146,7 @@ impl LeafMapping {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PageIndexPolicy {
-    /// Do not load page indexes on open. [`FileDecoder`](crate::FileDecoder)
+    /// Do not load page indexes on open. [`ParquetScan`](crate::ParquetScan)
     /// still loads needed column and offset indexes lazily on demand when
     /// filters, partial [`RowSelection`](crate::RowSelection)s, or filter-first
     /// fetches benefit from them, and callers can also preload selected
@@ -742,7 +742,7 @@ enum Step {
 }
 
 /// Reads a footer with the request protocol of
-/// [`FileDecoder`](crate::FileDecoder), for a caller doing its own I/O.
+/// [`ParquetScan`](crate::ParquetScan), for a caller doing its own I/O.
 ///
 /// It asks for the tail of the file first, and for the rest of the footer
 /// once the tail gives its length, if the tail does not hold it all; then
@@ -1153,7 +1153,7 @@ impl ParquetPageIndex {
 }
 
 /// Reads the page index of selected `(row group, leaf column)` pairs using the
-/// request protocol of [`FileDecoder`](crate::FileDecoder), producing a
+/// request protocol of [`ParquetScan`](crate::ParquetScan), producing a
 /// [`ParquetPageIndex`] to attach via [`PreparedMetadata::with_page_index`].
 ///
 /// # Lifecycle
@@ -1547,7 +1547,7 @@ fn decode_bloom_prefix(data: &[u8]) -> Option<Sbbf> {
 }
 
 /// Reads the bloom filters of some `(row group, leaf column)` pairs, with
-/// the request protocol of [`FileDecoder`](crate::FileDecoder): one round
+/// the request protocol of [`ParquetScan`](crate::ParquetScan): one round
 /// trip when a column chunk records `bloom_filter_length`, or up to two
 /// round trips when it is omitted (Parquet < 2.10).
 ///

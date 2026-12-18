@@ -1,0 +1,330 @@
+//! Pull-driven poll loops ([`ParquetScan::poll_batch`],
+//! [`ParquetScan::poll_batch_into`]) and row-group stage advancement
+//! (`Bloom` -> `PageIndex` -> `Reading`).
+
+use std::collections::HashMap;
+
+use par1_format::errors::Result;
+use par1_ir::IrBatch;
+
+use super::fetch::FetchStartOutcome;
+use super::metrics::SkipReason;
+use super::pruning::{BloomStartOutcome, PageIndexLoadOutcome, PagePruneOutcome, RgFilterPrune};
+use super::row_group::{BloomStage, PageIndexStage, ScanPhase};
+use super::{ParquetScan, ScanPoll};
+use crate::decode::FilterRuntime;
+use crate::metadata::PageIndexProvider;
+use crate::selection::RowSelection;
+
+/// Internal step result of [`ParquetScan::advance`].
+enum AdvanceStep {
+    EnteredRowGroup,
+    RowGroupSkipped {
+        row_group: usize,
+        reason: SkipReason,
+    },
+    NeedIo,
+    Finished,
+}
+
+impl ParquetScan {
+    /// Advances the scan and decodes the next batch in place.
+    pub fn poll_batch(&mut self) -> Result<ScanPoll<IrBatch>> {
+        self.poll_batch_inner(false)
+    }
+
+    /// Recycles any uniquely owned allocations held by `*slot` into this
+    /// scan's internal buffer pool (kept warm across row groups) and advances
+    /// the scan.
+    ///
+    /// `*slot` is always taken and recycled before polling. On
+    /// [`ScanPoll::Ready`], the next batch is written into `*slot`. On
+    /// [`ScanPoll::RowGroupSkipped`] or [`ScanPoll::NeedIo`], `*slot` is left
+    /// as `None` while the pool stays warm for the next poll. On
+    /// [`ScanPoll::Finished`] or an error, `*slot` is left as `None` and the
+    /// pool is cleared.
+    pub fn poll_batch_into(&mut self, slot: &mut Option<IrBatch>) -> Result<ScanPoll<()>> {
+        if let Some(prev) = slot.take() {
+            self.recycle_batch(prev);
+        }
+        match self.poll_batch_inner(true) {
+            Ok(ScanPoll::Ready(batch)) => {
+                *slot = Some(batch);
+                Ok(ScanPoll::Ready(()))
+            }
+            Ok(ScanPoll::RowGroupSkipped { row_group, reason }) => {
+                Ok(ScanPoll::RowGroupSkipped { row_group, reason })
+            }
+            Ok(ScanPoll::NeedIo) => Ok(ScanPoll::NeedIo),
+            Ok(ScanPoll::Finished) => {
+                self.pool.clear();
+                Ok(ScanPoll::Finished)
+            }
+            Err(err) => {
+                self.pool.clear();
+                Err(err)
+            }
+        }
+    }
+
+    fn poll_batch_inner(&mut self, pooled: bool) -> Result<ScanPoll<IrBatch>> {
+        loop {
+            match std::mem::replace(&mut self.active, ScanPhase::Idle) {
+                state @ ScanPhase::Failed(_) => {
+                    self.active = state;
+                    self.check_failed()?;
+                }
+                ScanPhase::Reading(active) => {
+                    let step = self.step_active_batch(active, pooled);
+                    if let Some(poll) = self.guard(step)? {
+                        return Ok(poll);
+                    }
+                }
+                state @ (ScanPhase::Idle | ScanPhase::Bloom(_) | ScanPhase::PageIndex(_)) => {
+                    self.active = state;
+                    let step = self.advance();
+                    match self.guard(step)? {
+                        AdvanceStep::EnteredRowGroup => {}
+                        AdvanceStep::RowGroupSkipped { row_group, reason } => {
+                            return Ok(ScanPoll::RowGroupSkipped { row_group, reason });
+                        }
+                        AdvanceStep::NeedIo => return Ok(ScanPoll::NeedIo),
+                        AdvanceStep::Finished => return Ok(ScanPoll::Finished),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Advances the front row group through `Bloom` -> `PageIndex` -> `Reading`.
+    fn advance(&mut self) -> Result<AdvanceStep> {
+        match &self.active {
+            ScanPhase::Bloom(stage)
+                if self
+                    .tracker
+                    .has_matching(|key| key.plan_idx() == stage.plan_idx) =>
+            {
+                return Ok(AdvanceStep::NeedIo);
+            }
+            ScanPhase::PageIndex(stage)
+                if self
+                    .tracker
+                    .has_matching(|key| key.plan_idx() == stage.plan_idx) =>
+            {
+                return Ok(AdvanceStep::NeedIo);
+            }
+            _ => {}
+        }
+        match std::mem::replace(&mut self.active, ScanPhase::Idle) {
+            ScanPhase::Bloom(stage) => {
+                let BloomStage {
+                    plan_idx,
+                    row_group,
+                    base_selection,
+                    filters,
+                    mut loader,
+                } = stage;
+                let loaded = loader.poll_filters()?.unwrap_or_default();
+                let mut by_leaf = HashMap::new();
+                for ((rg, leaf), sbbf) in loaded {
+                    if rg == row_group {
+                        by_leaf.insert(leaf, sbbf);
+                    } else {
+                        self.bloom_cache.insert((rg, leaf), sbbf);
+                    }
+                }
+                self.take_cached_blooms_for_rg(row_group, &mut by_leaf);
+                if let Some(reason) = self.finish_bloom_probe(row_group, &filters, &by_leaf) {
+                    self.plan.pop_front();
+                    return Ok(self.skipped(row_group, reason));
+                }
+                return self.enter_page_index_and_fetch(
+                    plan_idx,
+                    row_group,
+                    base_selection,
+                    Some(filters),
+                );
+            }
+            ScanPhase::PageIndex(stage) => {
+                let PageIndexStage {
+                    plan_idx,
+                    row_group,
+                    base_selection,
+                    filters,
+                    loader,
+                    run_ci_pruning,
+                } = stage;
+                let loaded_pi = loader.finish_lenient();
+                return self.finish_page_index_and_fetch(
+                    plan_idx,
+                    row_group,
+                    base_selection,
+                    filters,
+                    Some(&loaded_pi),
+                    run_ci_pruning,
+                );
+            }
+            ScanPhase::Reading(active) => {
+                self.active = ScanPhase::Reading(active);
+                return Ok(AdvanceStep::EnteredRowGroup);
+            }
+            ScanPhase::Failed(err) => {
+                self.active = ScanPhase::Failed(err);
+                self.check_failed()?;
+            }
+            ScanPhase::Idle => {}
+        }
+
+        let Some(planned) = self.plan.entries.front().cloned() else {
+            self.bloom_cache.clear();
+            self.tracker.clear_abandoned();
+            return Ok(AdvanceStep::Finished);
+        };
+        let row_group = planned.row_group;
+        if let Some(reason) = self.plan.skip_of(&planned) {
+            self.plan.pop_front();
+            return Ok(self.skipped(row_group, reason));
+        }
+
+        let rg_rows = self.row_count(row_group)?;
+        if rg_rows == 0 {
+            self.plan.pop_front();
+            return Ok(self.skipped(row_group, SkipReason::Empty));
+        }
+        if let Some(sel) = &planned.selection
+            && sel.selected_rows() == 0
+        {
+            self.plan.pop_front();
+            return Ok(self.skipped(row_group, SkipReason::Empty));
+        }
+        if self.plan.budget.limit == Some(0) {
+            self.plan.pop_front();
+            return Ok(self.skipped(row_group, SkipReason::LimitReached));
+        }
+
+        if let Some(plan) = &self.filter_plan {
+            self.adaptive.sync_dynamic_generations(plan);
+        }
+
+        // Row-group statistics pruning (0 I/O).
+        let filters = match self.prune_rg_filters(&planned) {
+            RgFilterPrune::Keep(filters) => filters,
+            RgFilterPrune::Skip(reason) => {
+                self.plan.pop_front();
+                return Ok(self.skipped(row_group, reason));
+            }
+        };
+
+        let base_selection = planned
+            .selection
+            .unwrap_or_else(|| RowSelection::all(rg_rows));
+
+        // Whole-SBBF bloom filter pruning (when enabled and eligible).
+        match self.try_start_bloom_stage(planned.plan_idx, row_group, base_selection, filters)? {
+            BloomStartOutcome::NeedIo => Ok(AdvanceStep::NeedIo),
+            BloomStartOutcome::Skip(reason) => {
+                self.plan.pop_front();
+                Ok(self.skipped(row_group, reason))
+            }
+            BloomStartOutcome::Continue {
+                base_selection,
+                filters,
+            } => self.enter_page_index_and_fetch(
+                planned.plan_idx,
+                row_group,
+                base_selection,
+                filters,
+            ),
+        }
+    }
+
+    /// Loads any needed lazy page indexes for `row_group`, then runs page
+    /// pruning and enters the data-fetch stage.
+    fn enter_page_index_and_fetch(
+        &mut self,
+        plan_idx: usize,
+        row_group: usize,
+        base_selection: RowSelection,
+        filters: Option<FilterRuntime>,
+    ) -> Result<AdvanceStep> {
+        let attached = self.metadata.page_index().cloned();
+        if let Some(attached) = attached {
+            let run_ci_pruning = self.exec.pruning.page_index && filters.is_some();
+            return self.finish_page_index_and_fetch(
+                plan_idx,
+                row_group,
+                base_selection,
+                filters,
+                Some(attached.as_ref()),
+                run_ci_pruning,
+            );
+        }
+        match self.try_start_page_index_stage(plan_idx, row_group, base_selection, filters) {
+            PageIndexLoadOutcome::NeedIo => Ok(AdvanceStep::NeedIo),
+            PageIndexLoadOutcome::Ready {
+                base_selection,
+                filters,
+            } => self.finish_page_index_and_fetch(
+                plan_idx,
+                row_group,
+                base_selection,
+                filters,
+                None,
+                false,
+            ),
+        }
+    }
+
+    /// Applies page-index pruning (when enabled) and transitions `row_group`
+    /// into data fetch.
+    fn finish_page_index_and_fetch(
+        &mut self,
+        plan_idx: usize,
+        row_group: usize,
+        selection: RowSelection,
+        filters: Option<FilterRuntime>,
+        provider: Option<&dyn PageIndexProvider>,
+        run_ci_pruning: bool,
+    ) -> Result<AdvanceStep> {
+        let (selection, filters, prevalidated_offset_indexes, partial_selection) = match self
+            .prune_row_group_pages(row_group, selection, filters, provider, run_ci_pruning)
+        {
+            PagePruneOutcome::Skip(reason) => {
+                self.plan.pop_front();
+                return Ok(self.skipped(row_group, reason));
+            }
+            PagePruneOutcome::Keep {
+                selection,
+                filters,
+                prevalidated_offset_indexes,
+                partial_selection,
+            } => (
+                selection,
+                filters,
+                prevalidated_offset_indexes,
+                partial_selection,
+            ),
+        };
+        match self.start_row_group_fetch(
+            (plan_idx, row_group),
+            selection,
+            filters,
+            provider,
+            prevalidated_offset_indexes,
+            partial_selection,
+        )? {
+            FetchStartOutcome::EnteredRowGroup => Ok(AdvanceStep::EnteredRowGroup),
+            FetchStartOutcome::NeedIo => Ok(AdvanceStep::NeedIo),
+            FetchStartOutcome::Skipped(reason) => {
+                self.plan.pop_front();
+                Ok(self.skipped(row_group, reason))
+            }
+        }
+    }
+
+    /// Reports `row_group` as skipped (without decoding any page).
+    fn skipped(&mut self, row_group: usize, reason: SkipReason) -> AdvanceStep {
+        self.metrics.row_groups_pruned += 1;
+        AdvanceStep::RowGroupSkipped { row_group, reason }
+    }
+}

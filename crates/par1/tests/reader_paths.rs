@@ -26,16 +26,15 @@ macro_rules! same_traits {
 
 macro_rules! check_module_paths {
     ($column_filter:ident, $batch_filter:ident) => {{
-    use reader::{decoder, filter, io, metadata, pruning, selection, settings};
-    same_types!(reader, reader::reader; ReadOptions);
-    let _: Option<reader::ParquetReader<File>> = None::<reader::reader::ParquetReader<File>>;
+    use reader::{driver, filter, io, metadata, pruning, scan, selection, settings};
+    let _: Option<reader::ParquetReader<File>> = None::<driver::ParquetReader<File>>;
     let _: Option<reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>> =
-        None::<reader::reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
+        None::<driver::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
 
-    same_types!(reader, decoder;
-        DecodeMetrics, FileDecoder, MemoryUsage, SkipReason,
+    same_types!(reader, scan;
+        MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, SkipReason,
     );
-    let _: Option<reader::PollDecode<()>> = None::<decoder::PollDecode<()>>;
+    let _: Option<reader::ScanPoll<()>> = None::<scan::ScanPoll<()>>;
 
     same_types!(reader, filter;
         ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue,
@@ -79,13 +78,12 @@ fn native_reader_module_paths() {
 #[test]
 fn reader_root_paths() {
     same_types!(par1, reader;
-        BloomFilterLoader, ColumnPred, ColumnTarget, DecodeMetrics, FetchId, FetchPolicy,
-        FieldMatching, FileDecoder, Filter, FilterOrder, IoBudget, IoFetch, IoHints, IoIntent,
-        IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenOptions,
-        PageIndexLoader, PageIndexPolicy, ParquetError, ParquetPageIndex, PreparedMetadata,
-        Projection, PruningOptions, RangeKind, ReadOptions, RequestId, RowGroupSpec, RowSelection,
-        RowSelector, ScalarValue, SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode,
-        VirtualColumn,
+        BloomFilterLoader, ColumnPred, ColumnTarget, FetchId, FetchPolicy, FieldMatching, Filter,
+        FilterOrder, IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping,
+        MemoryUsage, MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy, ParquetError,
+        ParquetPageIndex, ParquetScan, PreparedMetadata, Projection, PruningOptions, RangeKind,
+        RequestId, RowGroupSpec, RowSelection, RowSelector, ScalarValue, ScanMetrics, ScanOptions,
+        SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
     );
     same_traits!(par1, reader;
         AsyncReadAt, BatchFilter, ColumnFilter, DynamicFilter, PageIndexProvider, ReadAt,
@@ -95,7 +93,7 @@ fn reader_root_paths() {
     let _: Option<par1::ParquetReader<File>> = None::<reader::ParquetReader<File>>;
     let _: Option<par1::AsyncParquetReader<Box<dyn par1::AsyncReadAt>>> =
         None::<reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
-    let _: Option<par1::PollDecode<()>> = None::<reader::PollDecode<()>>;
+    let _: Option<par1::ScanPoll<()>> = None::<reader::ScanPoll<()>>;
     let _: Option<par1::StatisticsConverter<'_>> = None::<reader::StatisticsConverter<'_>>;
 }
 
@@ -104,10 +102,10 @@ fn reader_native_signatures() {
     use par1::ir::schema::IrSchema;
 
     type Reader = par1::ParquetReader<File>;
-    type DecodeBatch = par1::Result<par1::PollDecode<IrBatch>>;
+    type PollBatch = par1::Result<par1::ScanPoll<IrBatch>>;
     type NextBatch = Option<par1::Result<IrBatch>>;
     let _: fn(&mut Reader) -> NextBatch = Reader::next;
-    let _: fn(&mut par1::FileDecoder) -> DecodeBatch = par1::FileDecoder::poll_batch;
+    let _: fn(&mut par1::ParquetScan) -> PollBatch = par1::ParquetScan::poll_batch;
     let _: fn(&par1::PreparedMetadata, &IrSchema) -> par1::Result<par1::PreparedMetadata> =
         par1::PreparedMetadata::with_requested_schema;
     let _: fn(BitSlice<'_>) -> par1::RowSelection = par1::RowSelection::from_mask;

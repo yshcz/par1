@@ -1,0 +1,279 @@
+//! Asynchronous driver ([`AsyncParquetReader`]) over an [`AsyncReadAt`] source.
+
+use std::sync::Arc;
+
+use par1_format::errors::{ParquetError, Result};
+use par1_format::metadata::FOOTER_TAIL_LEN;
+use par1_ir::IrBatch;
+use par1_ir::schema::IrSchema;
+
+use super::dispatch::AsyncDispatcher;
+use crate::io::{AsyncReadAt, IoBudget, IoHints};
+use crate::metadata::{MetadataDecoder, OpenOptions, PreparedMetadata};
+use crate::scan::{ParquetScan, ScanMetrics, ScanOptions, ScanPoll};
+
+/// Reads native [`IrBatch`]es asynchronously from any [`AsyncReadAt`] source
+/// (such as an object-store adapter, [`Arc<R>`], or [`Box<R>`]).
+///
+/// Pull batches with `async fn` [`Self::next_batch`], or reuse uniquely owned
+/// column buffers across batches with [`Self::next_batch_into`] and
+/// [`Self::recycle_batch`]. Inspect the projected output schema via
+/// [`Self::schema`], or wrap a pre-built [`ParquetScan`] with
+/// [`ParquetScan::into_async_reader`].
+///
+/// Requests are coalesced, split, budgeted, and pipelined across concurrent
+/// [`AsyncReadAt::read_ranges`] futures through an
+/// [`IoScheduler`](crate::IoScheduler) with the source's
+/// [`AsyncReadAt::hints`] (or [`ScanOptions::with_io_hints`]).
+///
+/// Active fetch futures live inside the reader rather than on the stack frame
+/// of [`Self::next_batch`], so dropping a pending `next_batch` future (for
+/// example inside a `select!`) keeps in-flight reads intact for the next call.
+/// A failed prefetch is declined and retried as required if reached, and a
+/// failed optional pruning request (bloom filter or page index) is omitted; a
+/// failed required data read returns the error and ends the reader (later
+/// [`Self::next_batch`] calls return `Ok(None)`).
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn example(source: Box<dyn par1_reader::AsyncReadAt>) -> par1_reader::Result<()> {
+/// use par1_reader::{AsyncParquetReader, Projection, ScanOptions};
+///
+/// let options = ScanOptions::new().with_projection(Projection::names(["id"]));
+/// let mut reader = AsyncParquetReader::open_with(source, options).await?;
+/// while let Some(batch) = reader.next_batch().await? {
+///     let _rows = batch.num_rows();
+/// }
+/// # Ok(())
+/// # }
+/// # let _ = example;
+/// ```
+#[derive(Debug)]
+pub struct AsyncParquetReader<R: ?Sized> {
+    scan: ParquetScan,
+    dispatcher: AsyncDispatcher,
+    attach_error: Option<ParquetError>,
+    done: bool,
+    source: R,
+}
+
+impl<R: AsyncReadAt + ?Sized> AsyncParquetReader<R> {
+    /// Opens `source` asynchronously: reads and parses its footer, and its
+    /// page index if `options` ask for it. Fails on an I/O error or an invalid
+    /// footer.
+    ///
+    /// When [`OpenOptions::file_size`] is unset and
+    /// [`AsyncReadAt::read_suffix`] is supported, the file length and initial
+    /// tail are fetched in a single suffix request; otherwise
+    /// [`AsyncReadAt::size`] is awaited first. Follow-up reads (remainder of a
+    /// large footer or out-of-tail page indexes) run through an
+    /// [`IoScheduler`](crate::IoScheduler) with the source's hints.
+    ///
+    /// Embedded `ARROW:schema` metadata is ignored. To apply a schema hint or
+    /// requested output schema, call [`PreparedMetadata::with_schema_hint`],
+    /// [`PreparedMetadata::with_hint_schema`], or
+    /// [`PreparedMetadata::with_requested_schema`] on the result.
+    pub async fn open_metadata(source: &R, options: OpenOptions) -> Result<PreparedMetadata> {
+        Self::open_metadata_with_hints(source, options, source.hints()).await
+    }
+
+    async fn open_metadata_with_hints(
+        source: &R,
+        options: OpenOptions,
+        hints: IoHints,
+    ) -> Result<PreparedMetadata> {
+        let footer_size_hint = options
+            .footer_size_hint()
+            .unwrap_or_else(|| hints.footer_prefetch());
+        let suffix_len = footer_size_hint.max(FOOTER_TAIL_LEN as u64);
+        let options = options.with_footer_size_hint(footer_size_hint);
+        let mut decoder = if let Some(file_size) = options.file_size() {
+            MetadataDecoder::new(file_size, options)
+        } else if let Some(suffix) = source.read_suffix(suffix_len) {
+            let (file_size, tail) = suffix.await?;
+            MetadataDecoder::from_suffix(file_size, tail, options)?
+        } else {
+            let file_size = source.size().await?;
+            MetadataDecoder::new(file_size, options)
+        };
+        let mut dispatcher = AsyncDispatcher::new(hints, IoBudget::default());
+        loop {
+            if let Some(metadata) = decoder.poll_metadata()? {
+                return Ok(metadata);
+            }
+            dispatcher.round(source, &mut decoder).await?;
+        }
+    }
+
+    /// The projected output schema of the batches yielded by this reader.
+    pub fn schema(&self) -> &Arc<IrSchema> {
+        self.scan.schema()
+    }
+
+    /// The metadata of the file.
+    pub fn metadata(&self) -> &PreparedMetadata {
+        self.scan.metadata()
+    }
+
+    /// The counters of the scan so far.
+    pub fn metrics(&self) -> ScanMetrics {
+        self.scan.metrics()
+    }
+}
+
+impl<R: AsyncReadAt> AsyncParquetReader<R> {
+    /// Opens `source` asynchronously and reads every column of every row with
+    /// default options.
+    pub async fn open(source: R) -> Result<Self> {
+        Self::open_with(source, ScanOptions::default()).await
+    }
+
+    /// Opens `source` asynchronously with default [`OpenOptions`] and
+    /// configures the scan with `options`.
+    ///
+    /// If `options` sets [`ScanOptions::with_io_hints`], those hints also
+    /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
+    /// metadata across scans), call [`Self::open_metadata`] followed by
+    /// [`Self::from_metadata`].
+    pub async fn open_with(source: R, options: ScanOptions) -> Result<Self> {
+        let hints = options.io_hints().unwrap_or_else(|| source.hints());
+        let metadata =
+            Self::open_metadata_with_hints(&source, OpenOptions::default(), hints).await?;
+        Self::from_metadata(source, metadata, options)
+    }
+
+    /// Configures an async reader over `source` using already opened
+    /// `metadata` and `options`, without performing metadata I/O.
+    pub fn from_metadata(
+        source: R,
+        metadata: PreparedMetadata,
+        options: ScanOptions,
+    ) -> Result<Self> {
+        Ok(Self::from_scan(
+            source,
+            ParquetScan::try_new(metadata, options)?,
+        ))
+    }
+
+    fn from_scan(source: R, mut scan: ParquetScan) -> Self {
+        let source_hints = source.hints();
+        scan.set_default_io_hints(source_hints);
+        let settings = scan.settings();
+        let hints = settings.io_hints.unwrap_or(source_hints);
+        let budget = IoBudget::new().with_max_buffered_bytes(settings.prefetch_bytes);
+        let attach_error = scan.has_external_in_flight_requests().then(|| {
+            ParquetError::invalid_input(
+                "Cannot attach an AsyncParquetReader to a ParquetScan with unanswered drained \
+                 I/O requests; complete, decline, or fail them before calling into_async_reader",
+            )
+        });
+        Self {
+            scan,
+            dispatcher: AsyncDispatcher::new(hints, budget),
+            attach_error,
+            done: false,
+            source,
+        }
+    }
+
+    /// The source.
+    pub fn into_inner(self) -> R {
+        self.source
+    }
+
+    /// Reads and returns the next batch, or `Ok(None)` once the scan has
+    /// finished (or after a prior error).
+    ///
+    /// Cancellation-safe: dropping the returned future while pending preserves
+    /// all in-flight fetches inside this reader.
+    pub async fn next_batch(&mut self) -> Result<Option<IrBatch>> {
+        if self.done {
+            return Ok(None);
+        }
+        let result = self.step().await;
+        if !matches!(result, Ok(Some(_))) {
+            self.done = true;
+        }
+        result
+    }
+
+    /// Recycles any uniquely owned allocations in `*slot` into the reader's
+    /// internal buffer pool and asynchronously decodes the next batch into
+    /// `*slot`.
+    ///
+    /// Returns `Ok(true)` when `*slot` holds the next batch, or `Ok(false)` at
+    /// end-of-stream (or after a prior error), leaving `*slot` empty.
+    ///
+    /// Cancellation-safe: the previous batch is recycled on the first poll and
+    /// dropping the returned future while pending preserves all in-flight
+    /// fetches inside this reader.
+    pub async fn next_batch_into(&mut self, slot: &mut Option<IrBatch>) -> Result<bool> {
+        if self.done {
+            slot.take();
+            return Ok(false);
+        }
+        if let Some(err) = self.attach_error.take() {
+            self.done = true;
+            *slot = None;
+            self.scan.clear_pool();
+            return Err(err);
+        }
+        let result = loop {
+            match self.scan.poll_batch_into(slot) {
+                Ok(ScanPoll::Ready(())) => {
+                    self.dispatcher.progressed();
+                    break Ok(true);
+                }
+                Ok(ScanPoll::RowGroupSkipped { .. }) => self.dispatcher.progressed(),
+                Ok(ScanPoll::NeedIo) => {
+                    if let Err(err) = self.dispatcher.round(&self.source, &mut self.scan).await {
+                        break Err(err);
+                    }
+                }
+                Ok(ScanPoll::Finished) => break Ok(false),
+                Err(err) => break Err(err),
+            }
+        };
+        if !matches!(result, Ok(true)) {
+            self.done = true;
+            *slot = None;
+            self.scan.clear_pool();
+        }
+        result
+    }
+
+    /// Returns a previously decoded batch to this reader's internal buffer pool
+    /// for reuse by subsequent reads. Has no effect once iteration has ended.
+    pub fn recycle_batch(&mut self, batch: IrBatch) {
+        if !self.done {
+            self.scan.recycle_batch(batch);
+        }
+    }
+
+    async fn step(&mut self) -> Result<Option<IrBatch>> {
+        if let Some(err) = self.attach_error.take() {
+            return Err(err);
+        }
+        loop {
+            match self.scan.poll_batch()? {
+                ScanPoll::Ready(batch) => {
+                    self.dispatcher.progressed();
+                    return Ok(Some(batch));
+                }
+                ScanPoll::RowGroupSkipped { .. } => self.dispatcher.progressed(),
+                ScanPoll::NeedIo => {
+                    self.dispatcher.round(&self.source, &mut self.scan).await?;
+                }
+                ScanPoll::Finished => return Ok(None),
+            }
+        }
+    }
+}
+
+impl ParquetScan {
+    /// Wraps this scan in an asynchronous [`AsyncParquetReader`] over `source`.
+    pub fn into_async_reader<R: AsyncReadAt>(self, source: R) -> AsyncParquetReader<R> {
+        AsyncParquetReader::from_scan(source, self)
+    }
+}

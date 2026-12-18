@@ -218,10 +218,10 @@ impl Default for IoBudget {
 /// 1. [`enqueue`](Self::enqueue) the requests a decoder drained;
 /// 2. [`next_fetches`](Self::next_fetches) to get the fetches to issue now;
 /// 3. [`complete`](Self::complete) each fetch with its bytes, which yields
-///    `(RequestId, Bytes)` pairs for [`FileDecoder::complete`](crate::FileDecoder::complete),
+///    `(RequestId, Bytes)` pairs for [`ParquetScan::complete`](crate::ParquetScan::complete),
 ///    or [`fail`](Self::fail) it, which yields the requests it served;
 /// 4. [`drain_declined`](Self::drain_declined) the prefetches the scheduler
-///    will not fetch, passing them to [`FileDecoder::decline`](crate::FileDecoder::decline).
+///    will not fetch, passing them to [`ParquetScan::decline`](crate::ParquetScan::decline).
 ///
 /// Requests are merged around one initial request at a time, in order of
 /// intent (a [`Required`](IoIntent::Required) request first), then priority,
@@ -367,7 +367,7 @@ impl IoScheduler {
     /// Appends to `out` the [`IoFetch`]es to issue now.
     ///
     /// `buffered_bytes` is what the decoder holds already
-    /// ([`FileDecoder::memory_usage`](crate::FileDecoder::memory_usage)'s
+    /// ([`ParquetScan::memory_usage`](crate::ParquetScan::memory_usage)'s
     /// [`MemoryUsage::buffered_compressed_bytes`](crate::MemoryUsage::buffered_compressed_bytes)).
     /// A fetch is dispatched while fewer than the concurrency limit are in
     /// flight and its bytes fit [`IoBudget::max_in_flight_bytes`] (or nothing
@@ -407,8 +407,8 @@ impl IoScheduler {
     /// [`IoRequest`] it served, with its intent; the fetch's concurrency slot
     /// and bytes are free again. Those requests are done for the scheduler
     /// (their ids may be enqueued again); the caller answers each one with
-    /// [`FileDecoder::fail`](crate::FileDecoder::fail) (or
-    /// [`FileDecoder::decline`](crate::FileDecoder::decline), for a prefetch).
+    /// [`ParquetScan::fail`](crate::ParquetScan::fail) (or
+    /// [`ParquetScan::decline`](crate::ParquetScan::decline), for a prefetch).
     /// Requests of the same merged read that other fetches serve are not
     /// affected.
     ///
@@ -422,7 +422,7 @@ impl IoScheduler {
 
     /// Appends to `out` the prefetch requests the scheduler declined since the
     /// last call; forward them to
-    /// [`FileDecoder::decline`](crate::FileDecoder::decline). Their ids may be
+    /// [`ParquetScan::decline`](crate::ParquetScan::decline). Their ids may be
     /// enqueued again.
     pub fn drain_declined(&mut self, out: &mut Vec<RequestId>) {
         if let Mode::Coalescing(state) = &mut self.mode {
@@ -462,7 +462,7 @@ impl IoScheduler {
 
     /// Verifies every internal accounting and container consistency invariant.
     #[cfg(test)]
-    pub(super) fn assert_invariants(&self) {
+    pub(crate) fn assert_invariants(&self) {
         match &self.mode {
             Mode::Bypass(state) => state.assert_invariants(),
             Mode::Coalescing(state) => state.assert_invariants(),

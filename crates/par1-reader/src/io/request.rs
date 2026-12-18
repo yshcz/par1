@@ -1,8 +1,12 @@
 //! Logical byte-range request protocol ([`IoRequest`], [`RequestId`],
 //! [`IoIntent`], [`RangeKind`]) shared by metadata loaders,
-//! [`FileDecoder`](crate::FileDecoder), and [`IoScheduler`](super::IoScheduler).
+//! [`ParquetScan`](crate::ParquetScan), and [`IoScheduler`](super::IoScheduler).
 
+use std::io;
 use std::ops::Range;
+
+use bytes::Bytes;
+use par1_format::errors::Result;
 
 /// The identifier of one logical I/O request.
 ///
@@ -30,7 +34,7 @@ pub enum IoIntent {
     /// The decoder cannot make progress without it. It cannot be declined.
     Required,
     /// A read ahead. The driver may decline it
-    /// ([`FileDecoder::decline`](crate::FileDecoder::decline)); the decoder
+    /// ([`ParquetScan::decline`](crate::ParquetScan::decline)); the scan
     /// then asks for it again as required when it needs it.
     Prefetch,
 }
@@ -82,4 +86,25 @@ pub struct IoRequest {
     pub column: Option<u32>,
     /// The first page of the range in its column chunk, if it is pages.
     pub page: Option<u32>,
+}
+
+/// A state machine driven by a dispatcher (such as
+/// [`ParquetScan`](crate::ParquetScan) or
+/// [`MetadataDecoder`](crate::MetadataDecoder)) that emits [`IoRequest`]s and
+/// receives their outcomes.
+///
+/// The dispatcher drains newly emitted requests with [`Self::drain_requests`]
+/// and answers each [`RequestId`] once via [`Self::complete`],
+/// [`Self::decline`], or [`Self::fail`].
+pub(crate) trait Requester {
+    /// Appends the requests made since the last call.
+    fn drain_requests(&mut self, out: &mut Vec<IoRequest>);
+    /// Answers a request with its bytes.
+    fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()>;
+    /// Declines a prefetch.
+    fn decline(&mut self, id: RequestId) -> Result<()>;
+    /// Reports that a request failed.
+    fn fail(&mut self, id: RequestId, error: io::Error);
+    /// The completed bytes it holds, for the prefetch budget.
+    fn buffered_bytes(&self) -> u64;
 }

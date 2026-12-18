@@ -267,7 +267,7 @@ fn cmp_filter_rank(
         .then_with(|| cold_keys[a].cmp(&cold_keys[b]))
 }
 
-/// Runtime feedback aggregated by [`FileDecoder`](crate::FileDecoder)
+/// Runtime feedback aggregated by [`ParquetScan`](crate::ParquetScan)
 /// across completed and reported row groups for adaptive fetching and ordering.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct AdaptiveFeedback {

@@ -11,31 +11,10 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 
-use super::{
+use crate::io::{
     AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
-    ReadAt, RequestId,
+    ReadAt, RequestId, Requester,
 };
-
-/// A state machine driven by a dispatcher (such as
-/// [`FileDecoder`](crate::FileDecoder) or
-/// [`MetadataDecoder`](crate::MetadataDecoder)) that emits [`IoRequest`]s and
-/// receives their outcomes.
-///
-/// The dispatcher drains newly emitted requests with [`Self::drain_requests`]
-/// and answers each [`RequestId`] once via [`Self::complete`],
-/// [`Self::decline`], or [`Self::fail`].
-pub(crate) trait Requester {
-    /// Appends the requests made since the last call.
-    fn drain_requests(&mut self, out: &mut Vec<IoRequest>);
-    /// Answers a request with its bytes.
-    fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()>;
-    /// Declines a prefetch.
-    fn decline(&mut self, id: RequestId) -> Result<()>;
-    /// Reports that a request failed.
-    fn fail(&mut self, id: RequestId, error: io::Error);
-    /// The completed bytes it holds, for the prefetch budget.
-    fn buffered_bytes(&self) -> u64;
-}
 
 /// Shared scheduler state and reusable scratch buffers for [`SyncDispatcher`]
 /// and [`AsyncDispatcher`].

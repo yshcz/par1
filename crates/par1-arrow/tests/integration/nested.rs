@@ -500,7 +500,7 @@ fn ours(file: &Bytes, read: &Read) -> Result<Vec<RecordBatch>> {
     if let Some(schema) = &read.schema {
         metadata = metadata.with_requested_schema(Arc::clone(schema))?;
     }
-    let mut options = ReadOptions::new().with_batch_size(read.batch_size);
+    let mut options = ScanOptions::new().with_batch_size(read.batch_size);
     if let Some(roots) = &read.roots {
         options = options.with_projection(Projection::roots(roots.iter().copied()));
     }
@@ -954,7 +954,7 @@ fn invalid_utf8_of_leaves_is_replaced() {
             let got: Vec<RecordBatch> = ParquetReader::from_metadata(
                 file.clone(),
                 metadata.clone(),
-                ReadOptions::new().with_batch_size(batch_size),
+                ScanOptions::new().with_batch_size(batch_size),
             )
             .unwrap()
             .collect::<Result<_>>()
@@ -1223,7 +1223,7 @@ fn read_corrupt(file: Bytes, batch_size: usize, context: &dyn std::fmt::Debug) -
         let reader = ParquetReader::from_metadata(
             file.clone(),
             metadata,
-            ReadOptions::new().with_batch_size(batch_size),
+            ScanOptions::new().with_batch_size(batch_size),
         )?;
         for batch in reader {
             batch?;
@@ -1370,7 +1370,7 @@ fn leaves_that_disagree_are_an_error() {
         let read = ParquetReader::from_metadata(
             file.clone(),
             metadata,
-            ReadOptions::new().with_batch_size(64),
+            ScanOptions::new().with_batch_size(64),
         )
         .unwrap();
         let error = read
@@ -1419,7 +1419,7 @@ fn row_counts_of_leaves_are_checked() {
             groups[0].set_num_rows(rows);
             p.set_row_groups(groups.into());
         });
-        let mut options = ReadOptions::new().with_batch_size(7);
+        let mut options = ScanOptions::new().with_batch_size(7);
         if let Some(offset) = offset {
             options = options.with_offset(offset);
         }
@@ -1566,7 +1566,7 @@ fn partial_map_projections_match_arrow_rs() {
         let ours: Vec<RecordBatch> = ParquetReader::from_metadata(
             file.clone(),
             metadata,
-            ReadOptions::new()
+            ScanOptions::new()
                 .with_batch_size(100)
                 .with_projection(Projection::leaves(named.clone())),
         )

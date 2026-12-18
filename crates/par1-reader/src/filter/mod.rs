@@ -1,7 +1,7 @@
 //! Pushdown row filters evaluated conjunctively across metadata pruning, page
 //! offload, and host-side decode.
 //!
-//! All [`Filter`]s registered on [`ReadOptions`](crate::ReadOptions) combine
+//! All [`Filter`]s registered on [`ScanOptions`](crate::ScanOptions) combine
 //! with logical AND: a row survives only if it passes every filter. Execution
 //! falls into three tiers:
 //!
@@ -22,7 +22,7 @@
 //! [`ColumnTarget::FieldId`]). [`DynamicFilter`] adds single-column predicates
 //! that tighten monotonically during a read, such as top-K bounds or hash-join
 //! semi-join keys. All filter types are `Send + Sync` so one filter set can be
-//! shared across concurrent [`FileDecoder`](crate::FileDecoder)s.
+//! shared across concurrent [`ParquetScan`](crate::ParquetScan)s.
 
 pub(crate) mod compile;
 pub(crate) mod pattern;
@@ -116,7 +116,7 @@ where
 /// ```
 /// use std::sync::Arc;
 /// use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-/// use par1_reader::ReadOptions;
+/// use par1_reader::ScanOptions;
 /// use par1_reader::filter::{ColumnPred, ColumnTarget, DynamicFilter, Filter, ScalarValue};
 ///
 /// struct MinBound {
@@ -156,7 +156,7 @@ where
 /// assert_eq!(bound.generation(), 1);
 /// assert!(bound.current().is_some());
 ///
-/// let _options = ReadOptions::new().with_filter(Filter::Dynamic {
+/// let _options = ScanOptions::new().with_filter(Filter::Dynamic {
 ///     target: ColumnTarget::Name("score".into()),
 ///     source: bound,
 /// });
@@ -189,7 +189,7 @@ pub trait DynamicFilter: Send + Sync {
 /// use bytes::Bytes;
 /// use par1_ir::{BitBuf, BitBuilder, IrColumn, IrType};
 /// use par1_reader::filter::{ColFilter, ColumnPred, ColumnTarget, Filter, ScalarValue};
-/// use par1_reader::{ReadOptions, Result};
+/// use par1_reader::{ScanOptions, Result};
 ///
 /// let range = Filter::Pred {
 ///     target: ColumnTarget::Name("age".into()),
@@ -218,7 +218,7 @@ pub trait DynamicFilter: Send + Sync {
 ///     }),
 /// };
 ///
-/// let _options = ReadOptions::new().with_filters([range, country, even_ids]);
+/// let _options = ScanOptions::new().with_filters([range, country, even_ids]);
 /// ```
 #[derive(Clone)]
 #[non_exhaustive]

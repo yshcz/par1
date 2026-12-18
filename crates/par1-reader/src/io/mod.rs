@@ -13,11 +13,10 @@
 //!   coalesced, split, and memory-budgeted [`IoFetch`]es and delivers the
 //!   resulting bytes back to each [`RequestId`].
 
-mod dispatch;
 mod request;
 mod scheduler;
 
-pub(crate) use dispatch::{AsyncDispatcher, Requester, SyncDispatcher};
 pub use par1_io::{AsyncReadAt, IoFuture, IoHints, ReadAt};
+pub(crate) use request::Requester;
 pub use request::{IoIntent, IoRequest, RangeKind, RequestId};
 pub use scheduler::{FetchId, IoBudget, IoFetch, IoScheduler};

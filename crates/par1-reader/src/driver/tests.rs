@@ -12,10 +12,11 @@ use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_arrow::writer::{ParquetWriter as ArrowWriter, StatisticsLevel, WriteOptions};
 
-use super::{AsyncParquetReader, ParquetReader, ReadOptions};
+use super::{AsyncParquetReader, ParquetReader};
 use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
 use crate::io::{AsyncReadAt, IoFuture, IoHints, ReadAt};
 use crate::metadata::{OpenOptions, PageIndexPolicy, SchemaOptions};
+use crate::scan::ScanOptions;
 use crate::settings::Projection;
 
 fn make_two_rg_parquet() -> Bytes {
@@ -315,7 +316,7 @@ fn async_reader_matches_sync_across_open_open_with_and_from_metadata() {
 
     // open_with() respects custom io_hints during footer open as well.
     let custom_hints = IoHints::REMOTE.with_footer_prefetch(32);
-    let opts = ReadOptions::new()
+    let opts = ScanOptions::new()
         .with_projection(Projection::names(["id"]))
         .with_filter(Filter::Pred {
             target: ColumnTarget::Name("id".into()),
@@ -356,7 +357,7 @@ fn async_reader_matches_sync_across_open_open_with_and_from_metadata() {
     let mut r1 = AsyncParquetReader::from_metadata(
         Arc::clone(&shared),
         meta.clone(),
-        ReadOptions::new().with_row_groups([1]),
+        ScanOptions::new().with_row_groups([1]),
     )
     .unwrap();
     let mut rg1_ids = Vec::new();
@@ -385,7 +386,7 @@ fn async_reader_ends_after_required_error() {
         .with_hints(IoHints::REMOTE.with_coalesce_gap(0))
         .with_fail_reads(true);
     let mut reader =
-        AsyncParquetReader::from_metadata(bad_src, meta, ReadOptions::default()).unwrap();
+        AsyncParquetReader::from_metadata(bad_src, meta, ScanOptions::default()).unwrap();
     let err = block_ready(reader.next_batch()).unwrap_err();
     assert!(matches!(
         err.kind(),
@@ -403,7 +404,7 @@ fn async_reader_next_batch_is_cancellation_safe() {
     let mut reader = AsyncParquetReader::from_metadata(
         gated.clone(),
         meta,
-        ReadOptions::new()
+        ScanOptions::new()
             .with_projection(Projection::names(["id"]))
             .with_row_groups([0]),
     )
@@ -447,9 +448,101 @@ fn async_reader_futures_are_send() {
     }
     let f_open = AsyncParquetReader::open(src.clone());
     assert_send(&f_open);
-    let f_open_with = AsyncParquetReader::open_with(src, ReadOptions::default());
+    let f_open_with = AsyncParquetReader::open_with(src, ScanOptions::default());
     assert_send(&f_open_with);
     let mut reader = block_ready(f_open).unwrap();
     let f_next = reader.next_batch();
     assert_send(&f_next);
+}
+
+#[test]
+fn sync_dispatcher_recovers_when_budget_declines_every_prefetch() {
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+
+    use super::dispatch::SyncDispatcher;
+    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::io::{IoBudget, IoHints};
+    use crate::metadata::PageIndexPolicy;
+    use crate::scan::{ParquetScan, ScanPoll};
+    use crate::{FetchPolicy, Projection, PruningOptions};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(10)
+            .with_max_row_group_rows(Some(20))
+            .with_statistics(StatisticsLevel::Page),
+    )
+    .unwrap();
+    let mut expected = Vec::new();
+    for rg in 0..2i64 {
+        let base = rg * 100;
+        let ids: Int64Array = (0..20).map(|i| base + i).collect();
+        let a: Int64Array = (0..20).map(|i| base + i * 10).collect();
+        let b: Int64Array = (0..20).map(|i| base + i * 100).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(ids), Arc::new(a), Arc::new(b)],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+        expected.push(batch);
+    }
+    writer.finish().unwrap();
+    let file = Bytes::from(out);
+    let meta = ParquetReader::open_metadata(
+        &file,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    let opts = ScanOptions::new()
+        .with_fetch_policy(FetchPolicy::FilterFirst)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_io_hints(IoHints::LOCAL)
+        .with_batch_size(10)
+        .with_window_bytes(10 * 1024)
+        .with_prefetch_bytes(1024 * 1024)
+        .with_projection(Projection::names(["id", "a", "b"]))
+        .with_filter(Filter::Pred {
+            target: ColumnTarget::Name("id".into()),
+            pred: ColumnPred::NotEq(ScalarValue::Int64(-1)),
+            null_allowed: false,
+        });
+    let mut scan = ParquetScan::try_new(meta, opts).unwrap();
+    let mut dispatcher =
+        SyncDispatcher::new(IoHints::LOCAL, IoBudget::new().with_max_buffered_bytes(0));
+    let mut batches = Vec::new();
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => {
+                dispatcher.progressed();
+                batches.push(par1_arrow::convert::batch_to_arrow(b).unwrap());
+            }
+            ScanPoll::RowGroupSkipped { .. } => dispatcher.progressed(),
+            ScanPoll::NeedIo => dispatcher.round(&file, &mut scan).unwrap(),
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(
+        batches,
+        vec![
+            expected[0].slice(0, 10),
+            expected[0].slice(10, 10),
+            expected[1].slice(0, 10),
+            expected[1].slice(10, 10),
+        ]
+    );
+    assert_eq!(scan.memory_usage().in_flight_request_bytes, 0);
+    assert_eq!(scan.memory_usage().buffered_compressed_bytes, 0);
 }

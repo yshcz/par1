@@ -126,7 +126,7 @@ This second example reads the same file and leaves out `user`. It prints only ev
 use std::collections::BTreeMap;
 use std::fs::File;
 
-use par1::{OpenOptions, ParquetRead, ReadOptions};
+use par1::{OpenOptions, ParquetRead, ScanOptions};
 
 #[derive(Debug, ParquetRead)]
 struct RequestView<'a> {
@@ -142,7 +142,7 @@ struct EventView<'a> {
 
 fn main() -> par1::Result<()> {
     let c = EventView::cols();
-    let options = ReadOptions::new()
+    let options = ScanOptions::new()
         .with_filter(c.id.gt(1))
         .with_filter(c.request.city.eq("Seoul"));
 

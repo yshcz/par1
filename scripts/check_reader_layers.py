@@ -56,10 +56,10 @@ MODULE_RANK: dict[str, int] = {
     "page_filter": 7,
     # in-memory row-group decoding engine
     "decode": 8,
-    # file decoding state machine
-    "decoder": 9,
-    # sync and async reader wrappers
-    "reader": 10,
+    # pull-driven file scan state machine
+    "scan": 9,
+    # sync and async storage I/O drivers and dispatchers
+    "driver": 10,
 }
 
 # Crate-root helper items in `par1-reader` referenced via `crate::<item>`.

@@ -17,7 +17,7 @@
 //! [`open_batches_async`], and the `open*` / `from_metadata` constructors on
 //! [`RowReader`] and [`AsyncRowReader`] call [`resolve_projection`] to project
 //! only the columns referenced by `T`. This replaces any [`Projection`]
-//! previously set on the caller's [`ReadOptions`].
+//! previously set on the caller's [`ScanOptions`].
 //!
 //! Projection honors `#[parquet(field_id = ...)]`, projects only declared
 //! sub-fields of nested partial structs, and omits columns absent from older
@@ -25,14 +25,14 @@
 //!
 //! To push predicates down to metadata pruning and page decoding, pass typed
 //! [`ColFilter`](crate::ColFilter) expressions from `T::cols()` to
-//! [`ReadOptions::with_filter`].
+//! [`ScanOptions::with_filter`].
 //!
 //! # Example
 //!
 //! ```
 //! # #[cfg(all(feature = "reader", feature = "writer", feature = "derive"))]
 //! # fn main() -> par1_row::Result<()> {
-//! use par1_reader::{OpenOptions, ReadOptions};
+//! use par1_reader::{OpenOptions, ScanOptions};
 //! use par1_row::{ParquetRead, ParquetRow, for_each_row, write_to_bytes};
 //!
 //! #[derive(ParquetRow)]
@@ -55,7 +55,7 @@
 //! ])?;
 //!
 //! let c = EventView::cols();
-//! let opts = ReadOptions::new().with_filter(c.id.gt(1));
+//! let opts = ScanOptions::new().with_filter(c.id.gt(1));
 //! let mut matched = Vec::new();
 //! for_each_row::<EventView<'_>, _, _>(bytes, OpenOptions::default(), opts, |row| {
 //!     matched.push((row.id, row.city.to_owned()));
@@ -76,8 +76,8 @@ use std::path::Path;
 use bytes::Bytes;
 use par1_format::errors::{ParquetErrorKind, Result};
 use par1_reader::{
-    AsyncParquetReader, AsyncReadAt, DecodeMetrics, OpenOptions, ParquetReader, PreparedMetadata,
-    Projection, ReadAt, ReadOptions,
+    AsyncParquetReader, AsyncReadAt, OpenOptions, ParquetReader, PreparedMetadata, Projection,
+    ReadAt, ScanMetrics, ScanOptions,
 };
 
 use crate::{ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, iter_batch};
@@ -133,7 +133,7 @@ pub fn read_from_bytes<T: for<'a> ParquetRead<'a>>(bytes: impl Into<Bytes>) -> R
 pub fn for_each_row<T, R, F>(
     source: R,
     open_options: OpenOptions,
-    read_options: ReadOptions,
+    scan_options: ScanOptions,
     mut f: F,
 ) -> Result<()>
 where
@@ -141,7 +141,7 @@ where
     R: ReadAt,
     F: for<'a> FnMut(T::View<'a>) -> Result<()>,
 {
-    let mut reader = open_batches::<T, R>(source, open_options, read_options)?;
+    let mut reader = open_batches::<T, R>(source, open_options, scan_options)?;
     let mut slot = None;
     while reader.next_batch_into(&mut slot)? {
         let batch = slot.as_ref().expect("next_batch_into populated batch slot");
@@ -158,32 +158,32 @@ where
 /// Opens `source` as a [`ParquetReader`] pre-projected for `T` (useful when
 /// iterating zero-copy borrowed structs via [`iter_batch`]).
 ///
-/// Replaces any [`Projection`] already set on `read_options` with
+/// Replaces any [`Projection`] already set on `scan_options` with
 /// [`resolve_projection::<T>`](resolve_projection).
 pub fn open_batches<T: ParquetSchema, R: ReadAt>(
     source: R,
     open_options: OpenOptions,
-    read_options: ReadOptions,
+    scan_options: ScanOptions,
 ) -> Result<ParquetReader<R>> {
     let metadata = ParquetReader::open_metadata(&source, open_options)?;
     let projection = resolve_projection::<T>(&metadata)?;
-    ParquetReader::from_metadata(source, metadata, read_options.with_projection(projection))
+    ParquetReader::from_metadata(source, metadata, scan_options.with_projection(projection))
 }
 
 /// Opens `source` asynchronously as an [`AsyncParquetReader`] pre-projected
 /// for `T` (useful when iterating zero-copy borrowed structs via
 /// [`iter_batch`]).
 ///
-/// Replaces any [`Projection`] already set on `read_options` with
+/// Replaces any [`Projection`] already set on `scan_options` with
 /// [`resolve_projection::<T>`](resolve_projection).
 pub async fn open_batches_async<T: ParquetSchema, R: AsyncReadAt>(
     source: R,
     open_options: OpenOptions,
-    read_options: ReadOptions,
+    scan_options: ScanOptions,
 ) -> Result<AsyncParquetReader<R>> {
     let metadata = AsyncParquetReader::open_metadata(&source, open_options).await?;
     let projection = resolve_projection::<T>(&metadata)?;
-    AsyncParquetReader::from_metadata(source, metadata, read_options.with_projection(projection))
+    AsyncParquetReader::from_metadata(source, metadata, scan_options.with_projection(projection))
 }
 
 /// Synchronous streaming iterator decoding owned rows `T` from a [`ReadAt`]
@@ -196,7 +196,7 @@ pub async fn open_batches_async<T: ParquetSchema, R: AsyncReadAt>(
 ///
 /// Constructors (`open_path`, `open`, `open_with`, `from_metadata`) compute
 /// [`resolve_projection::<T>`](resolve_projection) automatically, replacing
-/// any [`Projection`] set on `read_options`. Error termination is sticky: once
+/// any [`Projection`] set on `scan_options`. Error termination is sticky: once
 /// [`Iterator::next`] yields `Some(Err(_))`, all subsequent calls yield `None`.
 pub struct RowReader<T, R: ?Sized> {
     buffered: VecDeque<T>,
@@ -224,32 +224,32 @@ impl<T: for<'a> ParquetRead<'a>> RowReader<T, File> {
 impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
     /// Opens `source` with default options and automatic projection for `T`.
     pub fn open(source: R) -> Result<Self> {
-        Self::open_with(source, OpenOptions::default(), ReadOptions::default())
+        Self::open_with(source, OpenOptions::default(), ScanOptions::default())
     }
 
-    /// Opens `source` with custom `open_options` and `read_options`, replacing
-    /// any projection on `read_options` with `T`'s automatic projection.
+    /// Opens `source` with custom `open_options` and `scan_options`, replacing
+    /// any projection on `scan_options` with `T`'s automatic projection.
     pub fn open_with(
         source: R,
         open_options: OpenOptions,
-        read_options: ReadOptions,
+        scan_options: ScanOptions,
     ) -> Result<Self> {
         let metadata = ParquetReader::open_metadata(&source, open_options)?;
-        Self::from_metadata(source, metadata, read_options)
+        Self::from_metadata(source, metadata, scan_options)
     }
 
     /// Builds a typed row reader from already opened `metadata`, replacing any
-    /// projection on `read_options` with `T`'s automatic projection.
+    /// projection on `scan_options` with `T`'s automatic projection.
     pub fn from_metadata(
         source: R,
         metadata: PreparedMetadata,
-        read_options: ReadOptions,
+        scan_options: ScanOptions,
     ) -> Result<Self> {
         let projection = resolve_projection::<T>(&metadata)?;
         let reader = ParquetReader::from_metadata(
             source,
             metadata,
-            read_options.with_projection(projection),
+            scan_options.with_projection(projection),
         )?;
         Ok(Self::from_reader(reader))
     }
@@ -273,8 +273,8 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
         self.reader.metadata()
     }
 
-    /// Decode metrics gathered so far.
-    pub fn metrics(&self) -> DecodeMetrics {
+    /// Scan metrics gathered so far.
+    pub fn metrics(&self) -> ScanMetrics {
         self.reader.metrics()
     }
 
@@ -341,7 +341,7 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> Iterator for RowReader<T, R> {
 ///
 /// Constructors (`open`, `open_with`, `from_metadata`) compute
 /// [`resolve_projection::<T>`](resolve_projection) automatically, replacing
-/// any [`Projection`] set on `read_options`. Error termination is sticky: once
+/// any [`Projection`] set on `scan_options`. Error termination is sticky: once
 /// [`Self::next`] returns `Err(_)`, subsequent calls return `Ok(None)`.
 pub struct AsyncRowReader<T, R: ?Sized> {
     buffered: VecDeque<T>,
@@ -362,33 +362,33 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
     /// Opens `source` asynchronously with default options and automatic
     /// projection for `T`.
     pub async fn open(source: R) -> Result<Self> {
-        Self::open_with(source, OpenOptions::default(), ReadOptions::default()).await
+        Self::open_with(source, OpenOptions::default(), ScanOptions::default()).await
     }
 
     /// Opens `source` asynchronously with custom `open_options` and
-    /// `read_options`, replacing any projection on `read_options` with `T`'s
+    /// `scan_options`, replacing any projection on `scan_options` with `T`'s
     /// automatic projection.
     pub async fn open_with(
         source: R,
         open_options: OpenOptions,
-        read_options: ReadOptions,
+        scan_options: ScanOptions,
     ) -> Result<Self> {
         let metadata = AsyncParquetReader::open_metadata(&source, open_options).await?;
-        Self::from_metadata(source, metadata, read_options)
+        Self::from_metadata(source, metadata, scan_options)
     }
 
     /// Builds a typed async row reader from pre-opened `metadata`, replacing
-    /// any projection on `read_options` with `T`'s automatic projection.
+    /// any projection on `scan_options` with `T`'s automatic projection.
     pub fn from_metadata(
         source: R,
         metadata: PreparedMetadata,
-        read_options: ReadOptions,
+        scan_options: ScanOptions,
     ) -> Result<Self> {
         let projection = resolve_projection::<T>(&metadata)?;
         let reader = AsyncParquetReader::from_metadata(
             source,
             metadata,
-            read_options.with_projection(projection),
+            scan_options.with_projection(projection),
         )?;
         Ok(Self::from_reader(reader))
     }
@@ -458,8 +458,8 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
         self.reader.metadata()
     }
 
-    /// Decode metrics gathered so far.
-    pub fn metrics(&self) -> DecodeMetrics {
+    /// Scan metrics gathered so far.
+    pub fn metrics(&self) -> ScanMetrics {
         self.reader.metrics()
     }
 

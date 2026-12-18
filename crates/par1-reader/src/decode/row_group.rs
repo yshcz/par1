@@ -19,9 +19,9 @@ use super::output::{OutputBuffer, OutputPlan};
 #[cfg(test)]
 use super::state::ColumnDecoder;
 use super::state::{
-    BoundColumn, ColumnCursor, ColumnUsage, DecodeMetrics, DecodeStage, DecodeState, DecodeStep,
-    FilterMetrics, LeafDemand, PROJECTION_NONE_FILTER_WINDOW, PayloadPageTracker, ResidencySource,
-    Resident, RowBudget, RowGroupDecodeState, RowGroupMetrics,
+    BoundColumn, ColumnCursor, ColumnUsage, DecodeStage, DecodeState, DecodeStep, FilterMetrics,
+    LeafDemand, PROJECTION_NONE_FILTER_WINDOW, PayloadPageTracker, ResidencySource, Resident,
+    RowBudget, RowGroupDecodeState, RowGroupMetrics, ScanMetrics,
 };
 use super::window::{RowWindow, SuspendedWindow, WindowColumn};
 #[cfg(test)]
@@ -181,7 +181,7 @@ impl DecodeState {
 }
 
 /// Demand-driven decoding state machine for one row group owned by
-/// [`FileDecoder`](crate::FileDecoder) across both bulk 1-RTT row-group
+/// [`ParquetScan`](crate::ParquetScan) across both bulk 1-RTT row-group
 /// fetches and late-materialization `FilterFirst` fetches.
 #[derive(Debug)]
 pub(crate) struct RowGroupDecoder {
@@ -359,7 +359,7 @@ impl RowGroupDecoder {
     }
 
     /// Replaces the cursor of an unstarted static decoder after
-    /// `FileDecoder::tighten_limit` trims its selection before initial chunk
+    /// `ParquetScan::tighten_limit` trims its selection before initial chunk
     /// delivery.
     pub(crate) fn replace_unstarted_selection(&mut self, selection: &RowSelection) {
         debug_assert!(!self.state.started && self.active_window.is_none());
@@ -515,7 +515,7 @@ impl RowGroupDecoder {
 
     /// The counters accumulated for this row group.
     #[inline]
-    pub(crate) fn metrics(&self) -> DecodeMetrics {
+    pub(crate) fn metrics(&self) -> ScanMetrics {
         self.state.metrics.decode
     }
 
