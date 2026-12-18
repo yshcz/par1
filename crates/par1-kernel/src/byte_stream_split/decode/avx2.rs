@@ -13,7 +13,7 @@ fn gather4_avx2(s: [&[u8]; 4], dst: &mut InitCursor<'_, u8>) -> usize {
 /// returning the number of values written into `dst`.
 #[inline]
 pub(super) fn try_gather4_avx2(s: [&[u8]; 4], n: usize, dst: &mut InitCursor<'_, u8>) -> usize {
-    if n >= 32 && crate::dispatch::has_avx2() {
+    if n >= 32 && crate::dispatch::has_avx2_popcnt() {
         #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
         // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
         unsafe {
@@ -134,7 +134,7 @@ fn gather8_avx2(s: [&[u8]; 8], dst: &mut InitCursor<'_, u8>) -> usize {
 /// returning the number of values written into `dst`.
 #[inline]
 pub(super) fn try_gather8_avx2(s: [&[u8]; 8], n: usize, dst: &mut InitCursor<'_, u8>) -> usize {
-    if n >= 32 && crate::dispatch::has_avx2() {
+    if n >= 32 && crate::dispatch::has_avx2_popcnt() {
         #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
         // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
         unsafe {

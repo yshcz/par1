@@ -34,7 +34,7 @@ pub(super) enum FusedPred<'a> {
 pub(super) fn match_keys_bitset64_prefix(keys: &[u32], mask: u64) -> Option<(u64, usize)> {
     #[cfg(target_arch = "x86_64")]
     {
-        if keys.len() >= 32 && crate::dispatch::has_avx2() {
+        if keys.len() >= 32 && crate::dispatch::has_avx2_popcnt() {
             let mut out = [0u64; 1];
             // SAFETY: [cpu-feature] AVX2 availability was checked immediately above.
             #[expect(unsafe_code)]
@@ -68,7 +68,7 @@ pub(super) fn match_keys_bitset64_words_prefix(
 ) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
-        if keys.len() >= 32 && crate::dispatch::has_avx2() {
+        if keys.len() >= 32 && crate::dispatch::has_avx2_popcnt() {
             // SAFETY: [cpu-feature] AVX2 availability was checked once above.
             #[expect(unsafe_code)]
             return Some(unsafe { x86::match_keys_bitset64_words_avx2(keys, mask, out) });
@@ -107,7 +107,7 @@ pub(super) fn match_keys_bitset64_words_avx2_test(
     mask: u64,
     out: &mut [u64],
 ) -> usize {
-    assert!(crate::dispatch::has_avx2());
+    assert!(crate::dispatch::has_avx2_popcnt());
     // SAFETY: [cpu-feature] AVX2 availability was asserted immediately above.
     #[expect(unsafe_code)]
     unsafe {

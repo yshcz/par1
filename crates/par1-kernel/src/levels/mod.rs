@@ -221,7 +221,7 @@ fn fill_reached_avx2_bmi2<I: Iterator<Item = u64>, C: CpuToken>(
     );
     let bit_mask = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
     for chunk in chunks {
-        let cur = crate::simd_cmp::x86::load_m256i(chunk);
+        let cur = crate::simd::x86::load_m256i(chunk);
         let is_reached = _mm256_cmpeq_epi8(cur, marker_v);
         let reached_mask = _mm256_movemask_epi8(is_reached) as u32;
         if reached_mask == 0 {
@@ -237,7 +237,7 @@ fn fill_reached_avx2_bmi2<I: Iterator<Item = u64>, C: CpuToken>(
         let bit_set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bit_mask), bit_mask);
         let filled = _mm256_blendv_epi8(lo_v, hi_v, bit_set);
         let out = _mm256_blendv_epi8(cur, filled, is_reached);
-        crate::simd_cmp::x86::store_m256i(chunk, out);
+        crate::simd::x86::store_m256i(chunk, out);
     }
     fill_reached_scalar(tail, marker, reservoir, levels, token);
 }

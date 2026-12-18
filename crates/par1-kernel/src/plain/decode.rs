@@ -161,7 +161,7 @@ fn narrow_i32_slice<T: Copy>(
     assert!(input.len() >= n * 4);
     let src = &input[..n * 4].as_chunks::<4>().0;
     #[cfg(all(target_arch = "x86_64", target_endian = "little", not(miri)))]
-    if n >= min_avx2 && crate::dispatch::has_avx2() {
+    if n >= min_avx2 && crate::dispatch::has_avx2_popcnt() {
         #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
         // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
         unsafe {
@@ -192,7 +192,7 @@ fn narrow_i32_cursor<T: Copy>(
     f: impl Fn([u8; 4]) -> T,
 ) {
     #[cfg(all(target_arch = "x86_64", target_endian = "little", not(miri)))]
-    if src.len() >= min_avx2 && crate::dispatch::has_avx2() {
+    if src.len() >= min_avx2 && crate::dispatch::has_avx2_popcnt() {
         #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
         // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
         unsafe {

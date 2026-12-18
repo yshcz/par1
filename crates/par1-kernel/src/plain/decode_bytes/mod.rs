@@ -128,7 +128,7 @@ pub fn decode_offsets<O: Offset>(
     values: &mut Vec<u8>,
 ) -> Result<Taken> {
     #[cfg(target_arch = "x86_64")]
-    if crate::dispatch::has_avx2() {
+    if crate::dispatch::has_avx2_popcnt() {
         #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
         // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
         return unsafe { decode_offsets_avx2(input, n, utf8, max_bytes, offsets, values) };
@@ -908,7 +908,7 @@ fn long_blocks<const CHECK_ASCII: bool>(
     dst: &mut InitCursor<'_, u128>,
 ) -> (usize, bool) {
     #[cfg(target_arch = "x86_64")]
-    if CHECK_ASCII && crate::dispatch::has_avx2() {
+    if CHECK_ASCII && crate::dispatch::has_avx2_popcnt() {
         #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
         // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
         return unsafe { long_blocks_avx2(input, pos, buffer, base, dst) };

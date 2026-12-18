@@ -1540,7 +1540,7 @@ mod tests {
                     }
 
                     #[cfg(target_arch = "x86_64")]
-                    if crate::dispatch::has_avx2() {
+                    if crate::dispatch::has_avx2_popcnt() {
                         let mut avx_words = vec![0x1111_2222u64; len.div_ceil(64)];
                         let done =
                             simd::match_keys_bitset64_words_avx2_test(keys, mask, &mut avx_words);

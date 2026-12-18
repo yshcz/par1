@@ -9,9 +9,11 @@
 //! - **In-place `PLAIN` pages** ([`validate_masked_u32`]): treats sorted 4-byte
 //!   `u32` length-prefix spans as ASCII zeros on the fly so an entire `PLAIN`
 //!   byte-array page validates in one SIMD pass without copying strings out.
-//! - **Fused predicate scanning** (`validate_masked_u32_and_find_pair*`):
-//!   piggybacks two-byte anchor-pair SIMD search onto the same memory load as
-//!   UTF-8 validation so `Contains` / `Like` pushdown scans raw page bytes once.
+//! - **Fused predicate scanning** ([`validate_masked_u32_and_find_pair`],
+//!   [`find_pair`], [`find_subslice_pair`], [`SubsliceMatcher`]): piggybacks
+//!   two-byte anchor-pair SIMD search onto the same memory load as UTF-8
+//!   validation (or searches slices directly) so `Contains` / `Like` pushdown
+//!   scans raw page bytes once.
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod aarch64;
@@ -81,16 +83,14 @@ pub fn validate_masked_u32(data: &[u8], masked: &[usize]) -> bool {
         return false;
     }
     #[cfg(target_arch = "x86_64")]
-    if data.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
-        #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
-        // SAFETY: [cpu-feature] the feature check confirms AVX2 support.
-        return unsafe { x86::validate_masked_u32_avx2(data, masked) };
+    if data.len() >= 64
+        && let Some(ok) = x86::try_validate_masked_u32(data, masked)
+    {
+        return ok;
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     if data.len() >= 64 {
-        #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
-        // SAFETY: [cpu-feature] NEON is enabled by target_feature cfg.
-        return unsafe { aarch64::validate_masked_u32_neon(data, masked) };
+        return aarch64::validate_masked_u32(data, masked);
     }
     validate_spans(data, masked)
 }
@@ -105,27 +105,13 @@ pub fn find_pair(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &mut Vec<usize
     }
     let limit = data.len() - delta;
     #[cfg(target_arch = "x86_64")]
-    {
-        if limit >= 64 && std::arch::is_x86_feature_detected!("avx2") {
-            #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
-            // SAFETY: [cpu-feature] the feature check confirms AVX2 support.
-            unsafe {
-                x86::find_pair_avx2(data, c0, c1, delta, hits)
-            };
-            return;
-        }
-        if limit >= 16 {
-            x86::find_pair_sse2(data, c0, c1, delta, hits);
-            return;
-        }
+    if limit >= 16 {
+        x86::find_pair(data, c0, c1, delta, hits);
+        return;
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     if limit >= 64 {
-        #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
-        // SAFETY: [cpu-feature] NEON is enabled by target_feature cfg.
-        unsafe {
-            aarch64::find_pair_neon(data, c0, c1, delta, hits)
-        };
+        aarch64::find_pair(data, c0, c1, delta, hits);
         return;
     }
     find_pair_scalar(data, 0, c0, c1, delta, hits);
@@ -157,20 +143,15 @@ pub fn validate_masked_u32_and_find_pair(
         return validate_masked_u32(data, masked);
     }
     #[cfg(target_arch = "x86_64")]
-    if data.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
-        #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
-        // SAFETY: [cpu-feature] the feature check confirms AVX2 support.
-        return unsafe {
-            x86::validate_masked_u32_and_find_pair_avx2(data, masked, c0, c1, delta, hits)
-        };
+    if data.len() >= 64
+        && let Some(ok) =
+            x86::try_validate_masked_u32_and_find_pair(data, masked, c0, c1, delta, hits)
+    {
+        return ok;
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     if data.len() >= 64 {
-        #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
-        // SAFETY: [cpu-feature] NEON is enabled by target_feature cfg.
-        return unsafe {
-            aarch64::validate_masked_u32_and_find_pair_neon(data, masked, c0, c1, delta, hits)
-        };
+        return aarch64::validate_masked_u32_and_find_pair(data, masked, c0, c1, delta, hits);
     }
     if !validate_masked_u32(data, masked) {
         return false;
@@ -245,7 +226,7 @@ pub struct SubsliceMatcher {
     offset: usize,
     delta: usize,
     #[cfg(target_arch = "x86_64")]
-    use_avx2: bool,
+    x86: x86::SubsliceDispatch,
 }
 
 impl SubsliceMatcher {
@@ -256,7 +237,7 @@ impl SubsliceMatcher {
             offset,
             delta,
             #[cfg(target_arch = "x86_64")]
-            use_avx2: std::arch::is_x86_feature_detected!("avx2"),
+            x86: x86::SubsliceDispatch::detect(),
         }
     }
 
@@ -282,25 +263,14 @@ impl SubsliceMatcher {
         }
         let count = haystack.len() - needle.len() + 1;
         #[cfg(target_arch = "x86_64")]
-        {
-            if count >= 32 && self.use_avx2 {
-                #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
-                // SAFETY: [cpu-feature] `self.use_avx2` confirmed AVX2 support at construction.
-                return unsafe {
-                    x86::find_subslice_pair_avx2(haystack, needle, self.offset, self.delta)
-                };
-            }
-            if count >= 16 {
-                return x86::find_subslice_pair_sse2(haystack, needle, self.offset, self.delta);
-            }
+        if count >= 16 {
+            return self
+                .x86
+                .find(haystack, needle, self.offset, self.delta, count);
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         if count >= 16 {
-            #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
-            // SAFETY: [cpu-feature] NEON is enabled by target_feature cfg.
-            return unsafe {
-                aarch64::find_subslice_pair_neon(haystack, needle, self.offset, self.delta)
-            };
+            return aarch64::find_subslice_pair(haystack, needle, self.offset, self.delta);
         }
         find_subslice_pair_scalar(haystack, needle, self.offset, self.delta)
     }
@@ -643,8 +613,7 @@ mod tests {
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
-            // SAFETY: [cpu-feature] NEON is enabled by target_feature cfg.
-            let actual = unsafe { aarch64::validate_masked_u32_neon(data, masked) };
+            let actual = aarch64::validate_masked_u32(data, masked);
             assert_eq!(actual, expected, "NEON, {}", ctx());
         }
     }
@@ -655,15 +624,18 @@ mod tests {
     /// character split across the masked prefix, which must fail.
     #[test]
     fn masked_u32_at_every_position() {
-        let prefixes: [[u8; 4]; 4] = [
-            [0xc8, 0, 0, 0],
-            [0x80, 0x01, 0, 0],
-            [0xff, 0xff, 0xff, 0x7f],
-            [b'a', 0x80, 0, 0],
-        ];
+        let prefixes: &[[u8; 4]] = or_miri(
+            &[
+                [0xc8, 0, 0, 0],
+                [0x80, 0x01, 0, 0],
+                [0xff, 0xff, 0xff, 0x7f],
+                [b'a', 0x80, 0, 0],
+            ][..],
+            &[[0xc8, 0, 0, 0], [0xff, 0xff, 0xff, 0x7f]][..],
+        );
         for len in [64, 130, 200] {
-            for p in 0..=len - 4 {
-                for prefix in &prefixes {
+            for p in lengths(0..=len - 4) {
+                for prefix in prefixes {
                     let mut data = vec![b'a'; len];
                     data[p..p + 4].copy_from_slice(prefix);
                     compare_masked(&data, &[p]);
@@ -810,22 +782,18 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
             let mut neon_hits = Vec::new();
-            // SAFETY: [cpu-feature] NEON is enabled by target_feature cfg.
-            unsafe { aarch64::find_pair_neon(data, c0, c1, delta, &mut neon_hits) };
+            aarch64::find_pair(data, c0, c1, delta, &mut neon_hits);
             assert_eq!(neon_hits, want_hits, "NEON find_pair len={}", data.len());
             if masked.is_sorted() {
                 let mut neon_fused = Vec::new();
-                // SAFETY: [cpu-feature] NEON is enabled by target_feature cfg.
-                let neon_ok = unsafe {
-                    aarch64::validate_masked_u32_and_find_pair_neon(
-                        data,
-                        masked,
-                        c0,
-                        c1,
-                        delta,
-                        &mut neon_fused,
-                    )
-                };
+                let neon_ok = aarch64::validate_masked_u32_and_find_pair(
+                    data,
+                    masked,
+                    c0,
+                    c1,
+                    delta,
+                    &mut neon_fused,
+                );
                 assert_eq!(neon_ok, want_utf8, "NEON fused utf8 len={}", data.len());
                 if neon_ok {
                     assert_eq!(neon_fused, want_hits, "NEON fused hits len={}", data.len());
@@ -924,9 +892,7 @@ mod tests {
             }
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             if !needle.is_empty() && haystack.len() >= needle.len() && count >= 16 {
-                // SAFETY: [cpu-feature] NEON is enabled by target_feature cfg.
-                let actual =
-                    unsafe { aarch64::find_subslice_pair_neon(haystack, needle, offset, delta) };
+                let actual = aarch64::find_subslice_pair(haystack, needle, offset, delta);
                 assert_eq!(
                     actual,
                     expected,

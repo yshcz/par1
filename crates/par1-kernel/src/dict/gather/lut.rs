@@ -81,7 +81,7 @@ impl PreparedLut {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
             let eligible = matches!((width, dlen), (1 | 2, 1..=32) | (4, 1..=16) | (8, 1..=8));
-            if eligible && crate::dispatch::has_avx2() {
+            if eligible && crate::dispatch::has_avx2_popcnt() {
                 return Self {
                     kind: prepare_avx2(bytes, width, dlen),
                 };

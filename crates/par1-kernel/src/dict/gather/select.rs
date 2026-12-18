@@ -62,7 +62,7 @@ unsafe fn gather_unit_prefetch<U: Copy>(
         if prefetch && indices.len() > DIST {
             let split = indices.len() - DIST;
             for idx in 0..split {
-                super::super::hints::prefetch(
+                crate::prefetch::prefetch(
                     &*base
                         .add(*indices.get_unchecked(idx + DIST) as usize)
                         .cast::<u8>(),

@@ -4,13 +4,13 @@
 /// The bits of the 64 `levels` equal to `v`.
 #[inline(always)]
 pub fn eq(levels: &[u8; 64], v: u8) -> u64 {
-    crate::simd_cmp::eq_u8_64(levels, v)
+    crate::simd::eq_u8_64(levels, v)
 }
 
 /// The bits of the 64 `levels` at or above `v`.
 #[inline(always)]
 pub fn ge(levels: &[u8; 64], v: u8) -> u64 {
-    crate::simd_cmp::ge_u8_64(levels, v)
+    crate::simd::ge_u8_64(levels, v)
 }
 
 /// The bits of the 64 `levels` at or below `v`.
@@ -81,7 +81,7 @@ pub(crate) mod avx2 {
     #[target_feature(enable = "avx2")]
     #[inline]
     pub(crate) fn eq(levels: &[u8; 64], v: u8) -> u64 {
-        crate::simd_cmp::x86::avx2_eq_u8_64(levels, v)
+        crate::simd::x86::avx2_eq_u8_64(levels, v)
     }
 
     /// The bits of the 64 `levels` at or above `v`, using 32-byte AVX2
@@ -89,7 +89,7 @@ pub(crate) mod avx2 {
     #[target_feature(enable = "avx2")]
     #[inline]
     pub(crate) fn ge(levels: &[u8; 64], v: u8) -> u64 {
-        crate::simd_cmp::x86::avx2_ge_u8_64(levels, v)
+        crate::simd::x86::avx2_ge_u8_64(levels, v)
     }
 
     /// The bits of the 64 `levels` at or below `v`, using 32-byte AVX2

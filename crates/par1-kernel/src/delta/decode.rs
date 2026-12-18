@@ -369,7 +369,7 @@ impl sealed::Sealed for i32 {
         dst: &mut [MaybeUninit<Self>],
     ) -> Result<()> {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
-        if dst.len() >= 32 && crate::dispatch::has_avx2() {
+        if dst.len() >= 32 && crate::dispatch::has_avx2_popcnt() {
             // SAFETY: [cpu-feature] AVX2 availability verified immediately above.
             #[expect(unsafe_code)]
             return unsafe { fill_i32_avx2(dec, dst) };
@@ -463,7 +463,7 @@ impl sealed::Sealed for i64 {
         dst: &mut [MaybeUninit<Self>],
     ) -> Result<()> {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
-        if dst.len() >= 32 && crate::dispatch::has_avx2() {
+        if dst.len() >= 32 && crate::dispatch::has_avx2_popcnt() {
             // SAFETY: [cpu-feature] AVX2 availability verified immediately above.
             #[expect(unsafe_code)]
             return unsafe { fill_i64_avx2(dec, dst) };

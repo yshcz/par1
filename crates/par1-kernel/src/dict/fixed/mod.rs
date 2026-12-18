@@ -4,8 +4,8 @@
 //! other values in an open-addressing hash table that stores each value next to its key.
 
 use super::hash::{Seed, hash_short};
-use super::hints::prefetch;
 use crate::buffers::InitCursor;
+use crate::prefetch::prefetch;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Pod;
 use std::mem::MaybeUninit;

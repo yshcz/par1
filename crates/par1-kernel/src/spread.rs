@@ -438,7 +438,7 @@ mod avx2 {
             && T::as_pod_bytes(std::slice::from_ref(&default))
                 .iter()
                 .all(|&b| b == 0);
-        zero && crate::dispatch::has_avx2()
+        zero && crate::dispatch::has_avx2_popcnt()
     }
 
     #[inline]
