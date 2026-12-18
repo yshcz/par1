@@ -127,7 +127,7 @@ pub fn evaluate_file<R: ReadAt>(
         let reader = ParquetReader::from_metadata(
             source,
             metadata.clone(),
-            ReadOptions::new()
+            ScanOptions::new()
                 .with_row_groups([spec.row_group])
                 .with_batch_size(rg_rows.max(1)),
         )?;
@@ -1491,9 +1491,9 @@ fn resolve_projected_schema(
     metadata: &PreparedMetadata,
     projection: &Projection,
 ) -> Result<SchemaRef> {
-    let decoder = FileDecoder::try_new(
+    let decoder = ParquetScan::try_new(
         metadata.clone(),
-        ReadOptions::new().with_projection(projection.clone()),
+        ScanOptions::new().with_projection(projection.clone()),
     )?;
     Ok(Arc::clone(decoder.schema()))
 }

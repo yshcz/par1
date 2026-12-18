@@ -11,7 +11,7 @@ use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringAr
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_arrow::reader::{
-    OpenOptions, ParquetError, ParquetReader, PreparedMetadata, ReadOptions, SchemaOptions,
+    OpenOptions, ParquetError, ParquetReader, PreparedMetadata, ScanOptions, SchemaOptions,
 };
 use par1_format::metadata::{
     MetadataOptions, ParquetMetaData, decode_file_metadata, encode_footer,
@@ -79,7 +79,7 @@ fn edit_footer(file: &Bytes, edit: impl FnOnce(&mut ParquetMetaData)) -> Bytes {
 /// Every batch of `file` by par1.
 fn ours(file: &Bytes) -> Result<Vec<RecordBatch>, ParquetError> {
     let metadata = ParquetReader::open_metadata(file, OpenOptions::default())?;
-    ParquetReader::from_metadata(file.clone(), metadata, ReadOptions::default())?.collect()
+    ParquetReader::from_metadata(file.clone(), metadata, ScanOptions::default())?.collect()
 }
 
 /// Every batch of `file` by arrow-rs.

@@ -27,7 +27,7 @@ pub(crate) const PROJECTION_NONE_FILTER_WINDOW: usize = 8192;
 /// Counters of a read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct DecodeMetrics {
+pub struct ScanMetrics {
     /// Row groups decoded.
     pub row_groups_read: u64,
     /// Row groups skipped without decoding any page.
@@ -44,7 +44,7 @@ pub struct DecodeMetrics {
     pub compressed_bytes_consumed: u64,
 }
 
-impl DecodeMetrics {
+impl ScanMetrics {
     /// Adds `other` to these counters.
     ///
     /// The counters saturate: row counts come from the footer, and an empty
@@ -233,7 +233,7 @@ pub(super) struct RowGroupMetrics {
     /// Post-filter survivors consumed by global `offset` (restored if an
     /// unemitted row group is cancelled before returning a batch).
     pub(super) offset_consumed: usize,
-    pub(super) decode: DecodeMetrics,
+    pub(super) decode: ScanMetrics,
 }
 
 impl RowGroupMetrics {

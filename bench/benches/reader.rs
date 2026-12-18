@@ -37,7 +37,7 @@ use std::sync::{Mutex, PoisonError};
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
-use par1_arrow::reader::{OpenOptions, ParquetReader, ReadOptions};
+use par1_arrow::reader::{OpenOptions, ParquetReader, ScanOptions};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Encoding;
 use parquet::file::properties::WriterProperties as OldProperties;
@@ -79,7 +79,7 @@ fn new_reader(file: &Bytes) -> Result<ParquetReader<Bytes>, par1::ParquetError> 
     ParquetReader::from_metadata(
         file.clone(),
         metadata,
-        ReadOptions::new().with_batch_size(BATCH_SIZE),
+        ScanOptions::new().with_batch_size(BATCH_SIZE),
     )
 }
 

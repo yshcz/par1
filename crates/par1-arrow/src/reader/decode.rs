@@ -1,4 +1,4 @@
-//! Arrow output from native decoder drivers.
+//! Arrow output from native pull-driven scans and synchronous/asynchronous readers.
 
 use std::{io, ops::Range, sync::Arc};
 
@@ -8,9 +8,9 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
 use super::{
-    AsyncReadAt, DecodeMetrics, FetchPolicy, Filter, FilterOrder, IoFuture, IoHints, IoRequest,
-    MemoryUsage, OpenOptions, PollDecode, PreparedMetadata, Projection, PruningOptions, ReadAt,
-    RequestId, Result, RowGroupSpec, VirtualColumn,
+    AsyncReadAt, FetchPolicy, Filter, FilterOrder, IoFuture, IoHints, IoRequest, MemoryUsage,
+    OpenOptions, PreparedMetadata, Projection, PruningOptions, ReadAt, RequestId, Result,
+    RowGroupSpec, ScanMetrics, ScanPoll, VirtualColumn,
 };
 
 /// Temporarily overrides `hints()` while `open_with` reads the file footer.
@@ -59,16 +59,19 @@ impl<R: AsyncReadAt> AsyncReadAt for HintedSource<R> {
     }
 }
 
-/// Pull-driven Arrow Parquet decoder that performs no I/O directly.
+/// Pull-driven Arrow Parquet scan that performs no storage I/O directly.
 ///
-/// Construct a decoder from [`PreparedMetadata`] and [`ReadOptions`] with
-/// [`Self::try_new`], then drive it via [`Self::poll_batch`] to receive Arrow
-/// [`RecordBatch`]es directly, including late-materialization fetch policies.
-/// To decode row groups in parallel across threads or tasks, clone
-/// [`PreparedMetadata`] and drive independent [`FileDecoder`] instances with
-/// disjoint row-group plans.
+/// Construct one from [`PreparedMetadata`] and [`ScanOptions`] with
+/// [`Self::try_new`], then either attach a storage source via
+/// [`Self::into_reader`] / [`Self::into_async_reader`] or drive it directly:
 ///
-/// Whenever polling returns [`PollDecode::NeedIo`], call
+/// - In-place decoding: call [`Self::poll_batch`] to receive Arrow
+///   [`RecordBatch`]es directly, including late-materialization fetch policies.
+/// - Parallel reads: clone [`PreparedMetadata`] and create independent
+///   [`ParquetScan`]s with disjoint row-group plans across worker threads or
+///   async tasks.
+///
+/// Whenever polling returns [`ScanPoll::NeedIo`], call
 /// [`Self::drain_requests`] to fetch pending [`IoRequest`] byte ranges
 /// (typically scheduled via [`IoScheduler`](super::IoScheduler)) and reply by
 /// [`RequestId`] with [`Self::complete`], [`Self::decline`], or
@@ -87,7 +90,7 @@ impl<R: AsyncReadAt> AsyncReadAt for HintedSource<R> {
 /// use arrow_schema::{DataType, Field, Schema};
 /// use bytes::Bytes;
 /// use par1_arrow::reader::{
-///     FileDecoder, OpenOptions, ParquetReader, PollDecode, ReadOptions,
+///     OpenOptions, ParquetReader, ParquetScan, ScanOptions, ScanPoll,
 /// };
 /// use par1_arrow::writer::ParquetWriter;
 ///
@@ -103,22 +106,22 @@ impl<R: AsyncReadAt> AsyncReadAt for HintedSource<R> {
 /// let bytes = Bytes::from(buf);
 ///
 /// let metadata = ParquetReader::open_metadata(&bytes, OpenOptions::default())?;
-/// let mut decoder = FileDecoder::try_new(metadata, ReadOptions::default())?;
+/// let mut scan = ParquetScan::try_new(metadata, ScanOptions::default())?;
 /// let mut requests = Vec::new();
 /// let mut rows = 0;
 /// loop {
-///     match decoder.poll_batch()? {
-///         PollDecode::Ready(batch) => rows += batch.num_rows(),
-///         PollDecode::NeedIo => {
-///             decoder.drain_requests(&mut requests);
+///     match scan.poll_batch()? {
+///         ScanPoll::Ready(batch) => rows += batch.num_rows(),
+///         ScanPoll::NeedIo => {
+///             scan.drain_requests(&mut requests);
 ///             for req in requests.drain(..) {
 ///                 let start = usize::try_from(req.range.start)?;
 ///                 let end = usize::try_from(req.range.end)?;
-///                 decoder.complete(req.id, bytes.slice(start..end))?;
+///                 scan.complete(req.id, bytes.slice(start..end))?;
 ///             }
 ///         }
-///         PollDecode::RowGroupSkipped { .. } => {}
-///         PollDecode::Finished => break,
+///         ScanPoll::RowGroupSkipped { .. } => {}
+///         ScanPoll::Finished => break,
 ///     }
 /// }
 /// assert_eq!(rows, 3);
@@ -128,18 +131,18 @@ impl<R: AsyncReadAt> AsyncReadAt for HintedSource<R> {
 /// # fn main() {}
 /// ```
 #[derive(Debug)]
-pub struct FileDecoder {
-    native: par1_reader::FileDecoder,
+pub struct ParquetScan {
+    native: par1_reader::ParquetScan,
     metadata: PreparedMetadata,
     converter: ArrowBatchConverter,
     failed: bool,
 }
 
-impl FileDecoder {
-    /// Builds a pull-driven Arrow decoder for `metadata` with `options`.
-    pub fn try_new(metadata: PreparedMetadata, options: ReadOptions) -> Result<Self> {
+impl ParquetScan {
+    /// Builds a pull-driven Arrow scan for `metadata` with `options`.
+    pub fn try_new(metadata: PreparedMetadata, options: ScanOptions) -> Result<Self> {
         let native =
-            par1_reader::FileDecoder::try_new(metadata.native.clone(), options.into_native())?;
+            par1_reader::ParquetScan::try_new(metadata.native.clone(), options.into_native())?;
 
         // An unprojected read retains the native metadata's schema. Its
         // Arrow counterpart was already assembled when opening that metadata.
@@ -160,30 +163,60 @@ impl FileDecoder {
         })
     }
 
+    /// Attaches a synchronous [`ReadAt`] storage source to this scan,
+    /// keeping the compiled Arrow batch converter without rebuilding it.
+    ///
+    /// If requests were already drained externally via [`Self::drain_requests`]
+    /// and remain unanswered, the returned [`ParquetReader`] fails on
+    /// its first read step.
+    pub fn into_reader<R: ReadAt>(self, source: R) -> ParquetReader<R> {
+        ParquetReader {
+            metadata: self.metadata,
+            converter: self.converter,
+            done: self.failed,
+            native: self.native.into_reader(source),
+        }
+    }
+
+    /// Attaches an asynchronous [`AsyncReadAt`] storage source to this scan,
+    /// keeping the compiled Arrow batch converter without rebuilding it.
+    ///
+    /// Synchronous and zero-I/O. If requests were already drained externally
+    /// via [`Self::drain_requests`] and remain unanswered, the returned
+    /// [`AsyncParquetReader`] fails on its first read step.
+    pub fn into_async_reader<R: AsyncReadAt>(self, source: R) -> AsyncParquetReader<R> {
+        AsyncParquetReader {
+            metadata: self.metadata,
+            converter: self.converter,
+            done: self.failed,
+            native: self.native.into_async_reader(source),
+        }
+    }
+
     /// The projected Arrow schema.
     pub fn schema(&self) -> &SchemaRef {
         self.converter.schema()
     }
 
-    /// The metadata from which this decoder was configured.
+    /// The metadata from which this scan was configured.
     pub fn metadata(&self) -> &PreparedMetadata {
         &self.metadata
     }
 
-    /// Advances the decoder until another Arrow batch is available.
-    pub fn poll_batch(&mut self) -> Result<PollDecode<RecordBatch>> {
+    /// Advances the scan until another Arrow batch is available.
+    pub fn poll_batch(&mut self) -> Result<ScanPoll<RecordBatch>> {
         self.check_failed()?;
         Ok(match self.native.poll_batch()? {
-            PollDecode::Ready(batch) => {
+            ScanPoll::Ready(batch) => {
                 let result = self.converter.convert(batch);
                 self.failed = result.is_err();
-                PollDecode::Ready(result?)
+                ScanPoll::Ready(result?)
             }
-            PollDecode::NeedIo => PollDecode::NeedIo,
-            PollDecode::RowGroupSkipped { row_group, reason } => {
-                PollDecode::RowGroupSkipped { row_group, reason }
+            ScanPoll::NeedIo => ScanPoll::NeedIo,
+            ScanPoll::RowGroupSkipped { row_group, reason } => {
+                ScanPoll::RowGroupSkipped { row_group, reason }
             }
-            PollDecode::Finished => PollDecode::Finished,
+            ScanPoll::Finished => ScanPoll::Finished,
         })
     }
 
@@ -203,7 +236,7 @@ impl FileDecoder {
     /// Answers request `id` with its bytes.
     ///
     /// Fails if `data` is not as long as the request's range, or if `id` is
-    /// not a request awaiting an answer. Bytes for a request the decoder no
+    /// not a request awaiting an answer. Bytes for a request the scan no
     /// longer needs (its row group was skipped or cut by the limit, or the
     /// read failed) are dropped.
     ///
@@ -211,8 +244,8 @@ impl FileDecoder {
     /// (with [`Self::complete`], [`Self::decline`] or [`Self::fail`], each
     /// accepted and dropped), cancel its read, or forget it. Until it is
     /// answered, [`MemoryUsage::in_flight_request_bytes`] counts it; once a
-    /// poll returns [`PollDecode::Finished`], the decoder forgets every
-    /// abandoned request, and an answer to one is then an unknown id.
+    /// poll returns [`ScanPoll::Finished`], the scan forgets every abandoned
+    /// request, and an answer to one is then an unknown id.
     pub fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
         self.native.complete(id, data)
     }
@@ -220,8 +253,8 @@ impl FileDecoder {
     /// Declines an [`IoIntent::Prefetch`](super::IoIntent::Prefetch) request
     /// `id`.
     ///
-    /// The decoder does not immediately re-issue `id` as a prefetch, and
-    /// instead asks for its range once as
+    /// The scan does not immediately re-issue `id` as a prefetch, and instead
+    /// asks for its range once as
     /// [`IoIntent::Required`](super::IoIntent::Required) if execution comes to
     /// need it. Fails if `id` is required (which also fails the read so the
     /// next poll returns the error) or is not a request awaiting an answer.
@@ -293,32 +326,32 @@ impl FileDecoder {
         self.native.tighten_limit(remaining_rows);
     }
 
-    /// The memory the decoder holds now: the decode state is an estimate,
-    /// of a batch of the row group [`Self::poll_batch`] decodes.
+    /// The memory the scan holds now: the decode state is an estimate, of a
+    /// batch of the row group [`Self::poll_batch`] decodes.
     pub fn memory_usage(&self) -> MemoryUsage {
         self.native.memory_usage()
     }
 
-    /// Cumulative [`DecodeMetrics`] for the read so far, combining decoded and
+    /// Cumulative [`ScanMetrics`] for the scan so far, combining decoded and
     /// skipped row groups, including page counters
-    /// ([`DecodeMetrics::pages_decompressed`] and
-    /// [`DecodeMetrics::pages_skipped`]).
-    pub fn metrics(&self) -> DecodeMetrics {
+    /// ([`ScanMetrics::pages_decompressed`] and
+    /// [`ScanMetrics::pages_skipped`]).
+    pub fn metrics(&self) -> ScanMetrics {
         self.native.metrics()
     }
 }
 
-/// Declarative options for an Arrow Parquet read, passed to
+/// Declarative options for an Arrow Parquet scan, passed to
 /// [`ParquetReader::open_with`], [`ParquetReader::from_metadata`],
 /// [`AsyncParquetReader::open_with`], [`AsyncParquetReader::from_metadata`],
-/// or [`FileDecoder::try_new`].
+/// or [`ParquetScan::try_new`].
 #[derive(Debug, Clone, Default)]
-pub struct ReadOptions {
-    native: par1_reader::ReadOptions,
+pub struct ScanOptions {
+    native: par1_reader::ScanOptions,
     filters: Vec<Filter>,
 }
 
-impl ReadOptions {
+impl ScanOptions {
     /// Default options reading every column and row.
     pub fn new() -> Self {
         Self::default()
@@ -337,7 +370,7 @@ impl ReadOptions {
 
     /// Appends virtual `columns` after the file's columns.
     ///
-    /// Not implemented yet: passing any virtual column causes decoder
+    /// Not implemented yet: passing any virtual column causes scan
     /// construction to return
     /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
@@ -448,7 +481,7 @@ impl ReadOptions {
         self
     }
 
-    fn into_native(self) -> par1_reader::ReadOptions {
+    fn into_native(self) -> par1_reader::ScanOptions {
         if self.filters.is_empty() {
             self.native
         } else {
@@ -463,9 +496,10 @@ impl ReadOptions {
 ///
 /// Implements [`Iterator`]`<Item = Result<RecordBatch>>`, stopping after the
 /// first error. Use [`Self::open`] or [`Self::open_with`] for one-shot reads;
-/// use [`Self::open_metadata`] followed by [`Self::from_metadata`] to apply
-/// custom [`OpenOptions`] or reuse parsed [`PreparedMetadata`] across multiple
-/// reads without re-reading the footer.
+/// use [`Self::open_metadata`] followed by [`Self::from_metadata`] (or
+/// [`ParquetScan::try_new`] and [`ParquetScan::into_reader`]) to apply custom
+/// [`OpenOptions`] or reuse parsed [`PreparedMetadata`] across multiple reads
+/// without re-reading the footer.
 #[derive(Debug)]
 pub struct ParquetReader<R: ?Sized> {
     metadata: PreparedMetadata,
@@ -493,8 +527,8 @@ impl<R: ReadAt + ?Sized> ParquetReader<R> {
         &self.metadata
     }
 
-    /// Current decoding metrics.
-    pub fn metrics(&self) -> DecodeMetrics {
+    /// Current scan metrics.
+    pub fn metrics(&self) -> ScanMetrics {
         self.native.metrics()
     }
 }
@@ -502,17 +536,17 @@ impl<R: ReadAt + ?Sized> ParquetReader<R> {
 impl<R: ReadAt> ParquetReader<R> {
     /// Opens a file and reads every row and column with default options.
     pub fn open(source: R) -> Result<Self> {
-        Self::open_with(source, ReadOptions::default())
+        Self::open_with(source, ScanOptions::default())
     }
 
-    /// Opens a file with default [`OpenOptions`] and configures the read with
+    /// Opens a file with default [`OpenOptions`] and configures the scan with
     /// `options`.
     ///
-    /// If `options` sets [`ReadOptions::with_io_hints`], those hints also
+    /// If `options` sets [`ScanOptions::with_io_hints`], those hints also
     /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
     /// metadata across reads), call [`Self::open_metadata`] followed by
     /// [`Self::from_metadata`].
-    pub fn open_with(source: R, options: ReadOptions) -> Result<Self> {
+    pub fn open_with(source: R, options: ScanOptions) -> Result<Self> {
         let (source, metadata) = match options.io_hints() {
             Some(hints) => {
                 let hinted = HintedSource {
@@ -535,22 +569,9 @@ impl<R: ReadAt> ParquetReader<R> {
     pub fn from_metadata(
         source: R,
         metadata: PreparedMetadata,
-        options: ReadOptions,
+        options: ScanOptions,
     ) -> Result<Self> {
-        Ok(Self::from_decoder(
-            source,
-            FileDecoder::try_new(metadata, options)?,
-        ))
-    }
-
-    /// Drives an already configured decoder synchronously over `source`.
-    pub fn from_decoder(source: R, decoder: FileDecoder) -> Self {
-        Self {
-            metadata: decoder.metadata,
-            converter: decoder.converter,
-            done: decoder.failed,
-            native: par1_reader::ParquetReader::from_decoder(source, decoder.native),
-        }
+        Ok(ParquetScan::try_new(metadata, options)?.into_reader(source))
     }
 
     /// Returns the source this reader owns.
@@ -580,7 +601,8 @@ impl<R: ReadAt> Iterator for ParquetReader<R> {
 /// Pipelines coalesced range reads and yields Arrow [`RecordBatch`]es via its
 /// cancellation-safe [`Self::next_batch`] method. Use [`Self::open`] or
 /// [`Self::open_with`] for one-shot reads; use [`Self::open_metadata`]
-/// followed by [`Self::from_metadata`] to apply custom [`OpenOptions`] or
+/// followed by [`Self::from_metadata`] (or [`ParquetScan::try_new`] and
+/// [`ParquetScan::into_async_reader`]) to apply custom [`OpenOptions`] or
 /// reuse parsed [`PreparedMetadata`] across multiple reads without re-reading
 /// the footer.
 #[derive(Debug)]
@@ -610,8 +632,8 @@ impl<R: AsyncReadAt + ?Sized> AsyncParquetReader<R> {
         &self.metadata
     }
 
-    /// Current decoding metrics.
-    pub fn metrics(&self) -> DecodeMetrics {
+    /// Current scan metrics.
+    pub fn metrics(&self) -> ScanMetrics {
         self.native.metrics()
     }
 }
@@ -620,17 +642,17 @@ impl<R: AsyncReadAt> AsyncParquetReader<R> {
     /// Opens a file asynchronously and reads every row and column with default
     /// options.
     pub async fn open(source: R) -> Result<Self> {
-        Self::open_with(source, ReadOptions::default()).await
+        Self::open_with(source, ScanOptions::default()).await
     }
 
     /// Opens a file asynchronously with default [`OpenOptions`] and configures
-    /// the read with `options`.
+    /// the scan with `options`.
     ///
-    /// If `options` sets [`ReadOptions::with_io_hints`], those hints also
+    /// If `options` sets [`ScanOptions::with_io_hints`], those hints also
     /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
     /// metadata across reads), call [`Self::open_metadata`] followed by
     /// [`Self::from_metadata`].
-    pub async fn open_with(source: R, options: ReadOptions) -> Result<Self> {
+    pub async fn open_with(source: R, options: ScanOptions) -> Result<Self> {
         let (source, metadata) = match options.io_hints() {
             Some(hints) => {
                 let hinted = HintedSource {
@@ -654,22 +676,9 @@ impl<R: AsyncReadAt> AsyncParquetReader<R> {
     pub fn from_metadata(
         source: R,
         metadata: PreparedMetadata,
-        options: ReadOptions,
+        options: ScanOptions,
     ) -> Result<Self> {
-        Ok(Self::from_decoder(
-            source,
-            FileDecoder::try_new(metadata, options)?,
-        ))
-    }
-
-    /// Drives an already configured decoder asynchronously over `source`.
-    pub fn from_decoder(source: R, decoder: FileDecoder) -> Self {
-        Self {
-            metadata: decoder.metadata,
-            converter: decoder.converter,
-            done: decoder.failed,
-            native: par1_reader::AsyncParquetReader::from_decoder(source, decoder.native),
-        }
+        Ok(ParquetScan::try_new(metadata, options)?.into_async_reader(source))
     }
 
     /// Returns the source this reader owns.
@@ -748,34 +757,31 @@ mod tests {
             let reader = ParquetReader::from_metadata(
                 file.clone(),
                 metadata.clone(),
-                ReadOptions::default(),
+                ScanOptions::default(),
             )
             .unwrap();
             assert!(Arc::ptr_eq(&expected, reader.schema()));
-            let mut decoder =
-                FileDecoder::try_new(metadata.clone(), ReadOptions::default()).unwrap();
+            let mut scan = ParquetScan::try_new(metadata.clone(), ScanOptions::default()).unwrap();
             let batch = loop {
-                match decoder.poll_batch().unwrap() {
-                    PollDecode::Ready(batch) => break batch,
-                    PollDecode::NeedIo => {
+                match scan.poll_batch().unwrap() {
+                    ScanPoll::Ready(batch) => break batch,
+                    ScanPoll::NeedIo => {
                         let mut requests = Vec::new();
-                        decoder.drain_requests(&mut requests);
+                        scan.drain_requests(&mut requests);
                         assert!(!requests.is_empty());
                         for request in requests {
                             let start = usize::try_from(request.range.start).unwrap();
                             let end = usize::try_from(request.range.end).unwrap();
-                            decoder
-                                .complete(request.id, file.slice(start..end))
-                                .unwrap();
+                            scan.complete(request.id, file.slice(start..end)).unwrap();
                         }
                     }
                     other => panic!("expected a batch, got {other:?}"),
                 }
             };
             assert!(Arc::ptr_eq(&expected, &batch.schema()));
-            let projected = FileDecoder::try_new(
+            let projected = ParquetScan::try_new(
                 metadata,
-                ReadOptions::new().with_projection(Projection::None),
+                ScanOptions::new().with_projection(Projection::None),
             )
             .unwrap();
             assert!(projected.schema().fields().is_empty());
@@ -875,7 +881,7 @@ mod tests {
             reads: Arc::clone(&sync_reads),
         };
         let sync_reader =
-            ParquetReader::open_with(sync_src, ReadOptions::new().with_io_hints(hints)).unwrap();
+            ParquetReader::open_with(sync_src, ScanOptions::new().with_io_hints(hints)).unwrap();
         assert!(sync_max.load(Ordering::Relaxed) <= cap);
         assert!(sync_reads.load(Ordering::Relaxed) >= 8);
         assert_eq!(
@@ -894,7 +900,7 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let Poll::Ready(res) = pin!(AsyncParquetReader::open_with(
             async_src,
-            ReadOptions::new().with_io_hints(hints)
+            ScanOptions::new().with_io_hints(hints)
         ))
         .poll(&mut cx) else {
             panic!("ready source must complete immediately");
@@ -979,7 +985,7 @@ mod tests {
             Bytes::from(buf)
         }
 
-        fn read_async(bytes: Bytes, options: ReadOptions) -> Vec<RecordBatch> {
+        fn read_async(bytes: Bytes, options: ScanOptions) -> Vec<RecordBatch> {
             let mut cx = Context::from_waker(Waker::noop());
             let Poll::Ready(reader) =
                 pin!(AsyncParquetReader::open_with(ReadyAsync(bytes), options)).poll(&mut cx)
@@ -1012,7 +1018,7 @@ mod tests {
         let int_file = write_batch(&int_batch);
         let float_file = write_batch(&float_batch);
 
-        let options = ReadOptions::new()
+        let options = ScanOptions::new()
             .with_filter(Filter::Column {
                 target: ColumnTarget::Name("v".to_owned()),
                 filter: Arc::new(PositiveFilter),
@@ -1081,5 +1087,142 @@ mod tests {
             .collect();
         assert_eq!(async_int, vec![3]);
         assert_eq!(async_float, vec![4.5]);
+    }
+
+    #[test]
+    fn arrow_pull_reader_drivers_preserve_schema_and_enforce_attach_guard() {
+        use std::future::ready;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        use par1_format::errors::ParquetErrorKind;
+
+        struct ReadyAsync(Bytes);
+
+        impl AsyncReadAt for ReadyAsync {
+            fn size(&self) -> IoFuture<u64> {
+                Box::pin(ready(Ok(self.0.len() as u64)))
+            }
+            fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+                Box::pin(ready(self.0.read_at(range)))
+            }
+            fn read_suffix(&self, len: u64) -> Option<IoFuture<(u64, Bytes)>> {
+                let size = self.0.len() as u64;
+                let start = size.saturating_sub(len);
+                Some(Box::pin(ready(
+                    self.0.read_at(start..size).map(|tail| (size, tail)),
+                )))
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let input = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])),
+                Arc::new(arrow_array::StringArray::from(vec![
+                    "a", "b", "c", "d", "e",
+                ])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut buf, Arc::clone(&schema), None).unwrap();
+        writer.write(&input).unwrap();
+        writer.close().unwrap();
+        let bytes = Bytes::from(buf);
+
+        let metadata = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
+        let opts = ScanOptions::new()
+            .with_projection(Projection::names(["id"]))
+            .with_batch_size(2);
+
+        // 1. Direct `ParquetScan` vs `into_reader` vs `into_async_reader` parity + shared SchemaRef.
+        let mut direct = ParquetScan::try_new(metadata.clone(), opts.clone()).unwrap();
+        let mut direct_batches = Vec::new();
+        let mut reqs = Vec::new();
+        loop {
+            match direct.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => direct_batches.push(b),
+                ScanPoll::NeedIo => {
+                    direct.drain_requests(&mut reqs);
+                    for req in std::mem::take(&mut reqs) {
+                        let data = bytes.slice(req.range.start as usize..req.range.end as usize);
+                        direct.complete(req.id, data).unwrap();
+                    }
+                }
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::Finished => break,
+            }
+        }
+        let direct_metrics = direct.metrics();
+
+        let b_scan = ParquetScan::try_new(metadata.clone(), opts.clone()).unwrap();
+        let b_schema = Arc::clone(b_scan.schema());
+        let mut blocking = b_scan.into_reader(bytes.clone());
+        assert!(Arc::ptr_eq(&b_schema, blocking.schema()));
+        let blocking_batches: Vec<RecordBatch> = blocking.by_ref().collect::<Result<_>>().unwrap();
+        assert_eq!(blocking_batches, direct_batches);
+        assert_eq!(blocking.metrics().rows_emitted, direct_metrics.rows_emitted);
+
+        let a_scan = ParquetScan::try_new(metadata.clone(), opts.clone()).unwrap();
+        let a_schema = Arc::clone(a_scan.schema());
+        let mut async_reader = a_scan.into_async_reader(ReadyAsync(bytes.clone()));
+        assert!(Arc::ptr_eq(&a_schema, async_reader.schema()));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut async_batches = Vec::new();
+        loop {
+            let Poll::Ready(res) = pin!(async_reader.next_batch()).poll(&mut cx) else {
+                panic!("ready async source must not return Pending");
+            };
+            match res.unwrap() {
+                Some(b) => async_batches.push(b),
+                None => break,
+            }
+        }
+        assert_eq!(async_batches, direct_batches);
+        assert_eq!(
+            async_reader.metrics().rows_emitted,
+            direct_metrics.rows_emitted
+        );
+
+        // 2. Attach guard on Arrow `into_reader` and `into_async_reader`.
+        let mut drained_b = ParquetScan::try_new(metadata.clone(), opts.clone()).unwrap();
+        assert!(matches!(drained_b.poll_batch().unwrap(), ScanPoll::NeedIo));
+        reqs.clear();
+        drained_b.drain_requests(&mut reqs);
+        assert!(!reqs.is_empty());
+        let mut attached_b = drained_b.into_reader(bytes.clone());
+        let err = attached_b
+            .next()
+            .expect("expected attach error")
+            .unwrap_err();
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "{err}"
+        );
+        assert!(attached_b.next().is_none());
+
+        let mut drained_a = ParquetScan::try_new(metadata, opts).unwrap();
+        assert!(matches!(drained_a.poll_batch().unwrap(), ScanPoll::NeedIo));
+        reqs.clear();
+        drained_a.drain_requests(&mut reqs);
+        let mut attached_a = drained_a.into_async_reader(ReadyAsync(bytes));
+        let Poll::Ready(res) = pin!(attached_a.next_batch()).poll(&mut cx) else {
+            panic!("attach error must fail immediately");
+        };
+        let err = res.unwrap_err();
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "{err}"
+        );
+        let Poll::Ready(after) = pin!(attached_a.next_batch()).poll(&mut cx) else {
+            panic!("post-error poll must finish immediately");
+        };
+        assert!(after.unwrap().is_none());
     }
 }

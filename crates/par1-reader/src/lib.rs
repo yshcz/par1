@@ -22,12 +22,12 @@
 //! The resulting [`PreparedMetadata`] has no file handle or decode buffers.
 //! Clone it to run concurrent scans of the same file. Configure [`Projection`],
 //! [`Filter`] predicates, row groups ([`RowGroupSpec`]), offset, limit, and
-//! batch size independently for each scan with [`ReadOptions`].
+//! batch size independently for each scan with [`ScanOptions`].
 //!
-//! [`FileDecoder`] requests byte ranges through [`IoRequest`]. [`ParquetReader`]
+//! [`ParquetScan`] requests byte ranges through [`IoRequest`]. [`ParquetReader`]
 //! and [`AsyncParquetReader`] use [`IoScheduler`] to group these requests and
 //! issue reads through [`ReadAt`] or [`AsyncReadAt`]. To manage I/O yourself,
-//! drive [`FileDecoder`] directly via [`FileDecoder::poll_batch`]. To decode
+//! drive [`ParquetScan`] directly via [`ParquetScan::poll_batch`]. To decode
 //! row groups in parallel across worker threads, clone [`PreparedMetadata`] and run
 //! independent decoders with disjoint row-group plans.
 //!
@@ -41,7 +41,7 @@
 //! Each returned batch owns its data. To reuse buffers in a streaming loop,
 //! pass the previous batch back in an `Option<IrBatch>` to
 //! [`ParquetReader::next_batch_into`], [`AsyncParquetReader::next_batch_into`],
-//! or [`FileDecoder::poll_batch_into`]. The reader recycles uniquely owned
+//! or [`ParquetScan::poll_batch_into`]. The reader recycles uniquely owned
 //! allocations.
 //!
 //! Footer metadata, declared decompressed page sizes, and per-row nested
@@ -52,7 +52,7 @@
 //!
 //! ```no_run
 //! use par1_ir::IrBatch;
-//! use par1_reader::{OpenOptions, ParquetReader, Projection, ReadOptions, Result};
+//! use par1_reader::{OpenOptions, ParquetReader, Projection, ScanOptions, Result};
 //!
 //! # fn main() -> Result<()> {
 //! # let path = "data.parquet";
@@ -62,7 +62,7 @@
 //! }
 //!
 //! // Single-file read with options.
-//! let options = ReadOptions::new()
+//! let options = ScanOptions::new()
 //!     .with_projection(Projection::names(["id", "name"]))
 //!     .with_offset(100)
 //!     .with_limit(1000);
@@ -85,7 +85,7 @@
 #![forbid(unsafe_code)]
 
 mod decode;
-pub mod decoder;
+pub mod driver;
 pub mod filter;
 pub mod io;
 mod leaf;
@@ -94,7 +94,7 @@ mod nested;
 mod page;
 mod page_filter;
 pub mod pruning;
-pub mod reader;
+pub mod scan;
 #[cfg(test)]
 #[path = "schema/tests.rs"]
 mod schema_tests;
@@ -104,7 +104,7 @@ mod stat_bounds;
 mod transform;
 mod value;
 
-pub use decoder::{DecodeMetrics, FileDecoder, MemoryUsage, PollDecode, SkipReason};
+pub use driver::{AsyncParquetReader, ParquetReader};
 pub use filter::{
     BatchFilter, ColFilter, ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter,
     FilterOrder, ScalarValue,
@@ -118,7 +118,7 @@ pub use metadata::{
     PageIndexPolicy, PageIndexProvider, ParquetPageIndex, PreparedMetadata, SchemaOptions,
 };
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
-pub use reader::{AsyncParquetReader, ParquetReader, ReadOptions};
+pub use scan::{MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, ScanPoll, SkipReason};
 pub use selection::{RowSelection, RowSelector};
 pub use settings::{
     FetchPolicy, Projection, PruningOptions, RowGroupSpec, Utf8Mode, VirtualColumn,
@@ -146,7 +146,7 @@ const _: () = {
     const fn send_sync_static<T: Send + Sync + 'static + ?Sized>() {}
     const fn send_static<T: Send + 'static>() {}
 
-    send::<FileDecoder>();
+    send::<ParquetScan>();
     clone::<PreparedMetadata>();
     send::<PreparedMetadata>();
     sync::<PreparedMetadata>();
@@ -154,8 +154,8 @@ const _: () = {
     send::<OpenOptions>();
     clone::<SchemaOptions>();
     send::<SchemaOptions>();
-    clone::<ReadOptions>();
-    send::<ReadOptions>();
+    clone::<ScanOptions>();
+    send::<ScanOptions>();
     send_sync_static::<Filter>();
     send_sync_static::<dyn ColumnFilter>();
     send_sync_static::<dyn BatchFilter>();

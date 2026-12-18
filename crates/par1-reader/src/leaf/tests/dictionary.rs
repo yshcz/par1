@@ -748,8 +748,9 @@ fn keys_then_values(len: usize, copies: usize, rows: usize, fixed: bool) -> Byte
 /// once a segment of keys.
 #[test]
 fn keys_then_values_in_a_leaf_copy_no_value_per_slot() {
+    use crate::driver::ParquetReader;
     use crate::metadata::OpenOptions;
-    use crate::reader::{ParquetReader, ReadOptions};
+    use crate::scan::ScanOptions;
     for (fixed, len, copies, rows) in [(false, 4096, 1000, 400), (true, 1024, 1000, 50)] {
         let file = keys_then_values(len, copies, rows, fixed);
         let value = match fixed {
@@ -772,7 +773,7 @@ fn keys_then_values_in_a_leaf_copy_no_value_per_slot() {
             let batches: Vec<_> = ParquetReader::from_metadata(
                 file.clone(),
                 metadata,
-                ReadOptions::new().with_batch_size(8192),
+                ScanOptions::new().with_batch_size(8192),
             )
             .unwrap()
             .map(|batch| batch.and_then(par1_arrow::convert::batch_to_arrow))

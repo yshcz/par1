@@ -2,25 +2,31 @@
 //!
 //! Reuse [`PreparedMetadata`] across scans of the same file. Configure
 //! projection, [`Filter`] predicates, row selections, offsets, limits, and
-//! batch size for each scan with [`ReadOptions`].
+//! batch size for each scan with [`ScanOptions`].
 //!
-//! - Synchronous reading: [`ParquetReader`] drives I/O and yields Arrow
-//!   `RecordBatch`es via [`Iterator`] over any [`ReadAt`] source.
-//! - Asynchronous reading: [`AsyncParquetReader`] pipelines I/O and yields
-//!   Arrow `RecordBatch`es via [`AsyncParquetReader::next_batch`] over any
-//!   [`AsyncReadAt`] source.
-//! - Pull-driven decoding: [`FileDecoder`] and [`IoScheduler`] let callers
+//! - Pull-driven scanning: [`ParquetScan`] and [`IoScheduler`] let callers
 //!   schedule physical reads externally and decode batches in place via
-//!   [`FileDecoder::poll_batch`]. To decode row groups in parallel across
+//!   [`ParquetScan::poll_batch`]. To decode row groups in parallel across
 //!   threads or tasks, clone [`PreparedMetadata`] and drive independent
-//!   [`FileDecoder`] instances with disjoint row-group plans.
+//!   [`ParquetScan`] instances with disjoint row-group plans.
+//! - Synchronous reading: [`ParquetReader`] (built via
+//!   [`ParquetReader::open`], [`ParquetReader::open_with`],
+//!   [`ParquetReader::from_metadata`], or [`ParquetScan::into_reader`]) drives
+//!   I/O and yields Arrow `RecordBatch`es via [`Iterator`] over any [`ReadAt`]
+//!   source.
+//! - Asynchronous reading: [`AsyncParquetReader`] (built via
+//!   [`AsyncParquetReader::open`], [`AsyncParquetReader::open_with`],
+//!   [`AsyncParquetReader::from_metadata`], or
+//!   [`ParquetScan::into_async_reader`]) pipelines I/O and yields Arrow
+//!   `RecordBatch`es via [`AsyncParquetReader::next_batch`] over any
+//!   [`AsyncReadAt`] source.
 //! - Pruning helpers: [`pruning`] exposes Arrow-typed statistics and Bloom
 //!   filter checks ([`StatisticsConverter`], [`check_bloom_filter`]).
 //!
 //! All primary reader types are re-exported flat at `par1_arrow::reader::*`
 //! for convenience, and are also grouped into categorized submodules
-//! ([`reader`](mod@reader), [`decoder`], [`metadata`], [`filter`],
-//! [`selection`], [`settings`], [`io`], and [`pruning`]).
+//! ([`driver`], [`scan`], [`metadata`], [`filter`], [`selection`],
+//! [`settings`], [`io`], and [`pruning`]).
 //!
 //! # Example
 //!
@@ -33,8 +39,8 @@
 //! use arrow_schema::{DataType, Field, Schema};
 //! use bytes::Bytes;
 //! use par1_arrow::reader::{
-//!     ColumnPred, ColumnTarget, Filter, OpenOptions, ParquetReader, Projection, ReadOptions,
-//!     ScalarValue,
+//!     ColumnPred, ColumnTarget, Filter, OpenOptions, ParquetReader, Projection, ScalarValue,
+//!     ScanOptions,
 //! };
 //! use par1_arrow::writer::ParquetWriter;
 //!
@@ -58,7 +64,7 @@
 //! // Open footer metadata once and reuse it across multiple reads.
 //! let metadata = ParquetReader::open_metadata(&file, OpenOptions::default())?;
 //!
-//! let options = ReadOptions::new()
+//! let options = ScanOptions::new()
 //!     .with_projection(Projection::names(["name"]))
 //!     .with_filter(Filter::Pred {
 //!         target: ColumnTarget::Name("id".into()),
@@ -79,7 +85,7 @@
 //! let count_only = ParquetReader::from_metadata(
 //!     file,
 //!     metadata,
-//!     ReadOptions::new().with_projection(Projection::None),
+//!     ScanOptions::new().with_projection(Projection::None),
 //! )?;
 //! let all_rows: usize = count_only
 //!     .collect::<Result<Vec<_>, _>>()?
@@ -99,7 +105,7 @@ mod filter_adapter;
 pub mod pruning;
 mod settings_impl;
 
-pub use decode::{AsyncParquetReader, FileDecoder, ParquetReader, ReadOptions};
+pub use decode::{AsyncParquetReader, ParquetReader, ParquetScan, ScanOptions};
 pub use fields::{LeafMapping, MetadataDecoder, OpenOptions, PreparedMetadata, SchemaOptions};
 
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
@@ -108,7 +114,6 @@ pub use settings_impl::{
 };
 
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
-pub use par1_reader::decoder::{DecodeMetrics, MemoryUsage, PollDecode, SkipReason};
 pub use par1_reader::filter::{ColumnPred, ColumnTarget, DynamicFilter, FilterOrder, ScalarValue};
 pub use par1_reader::io;
 pub use par1_reader::io::{
@@ -119,18 +124,18 @@ pub use par1_reader::metadata::{
     BloomFilterLoader, FieldMatching, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
     ParquetPageIndex, Utf8Mode,
 };
+pub use par1_reader::scan::{MemoryUsage, ScanMetrics, ScanPoll, SkipReason};
 pub use par1_reader::selection::RowSelector;
 pub use par1_reader::settings::{FetchPolicy, Projection, PruningOptions};
 
-/// Reader configuration and sync/async drivers.
-#[expect(clippy::module_inception, reason = "preserve the public module path")]
-pub mod reader {
-    pub use super::{AsyncParquetReader, ParquetReader, ReadOptions};
+/// Synchronous and asynchronous Arrow drivers.
+pub mod driver {
+    pub use super::{AsyncParquetReader, ParquetReader};
 }
 
-/// File decoder state machine and counters.
-pub mod decoder {
-    pub use super::{DecodeMetrics, FileDecoder, MemoryUsage, PollDecode, SkipReason};
+/// Pull-driven scans, options, and scan metrics.
+pub mod scan {
+    pub use super::{MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, ScanPoll, SkipReason};
 }
 
 /// File metadata and pull-driven metadata loaders.
@@ -166,20 +171,20 @@ const _: () = {
     const fn send_sync_static<T: Send + Sync + 'static + ?Sized>() {}
     const fn clone<T: Clone>() {}
 
-    send_static::<FileDecoder>();
+    send_static::<ParquetScan>();
     send_static::<ParquetReader<std::fs::File>>();
     send_static::<AsyncParquetReader<Box<dyn AsyncReadAt>>>();
     send_sync_static::<PreparedMetadata>();
     send_sync_static::<OpenOptions>();
     send_sync_static::<SchemaOptions>();
-    send_static::<ReadOptions>();
+    send_static::<ScanOptions>();
     send_sync_static::<Filter>();
     send_sync_static::<dyn ArrayFilter>();
     send_sync_static::<dyn BatchFilter>();
     clone::<PreparedMetadata>();
     clone::<OpenOptions>();
     clone::<SchemaOptions>();
-    clone::<ReadOptions>();
+    clone::<ScanOptions>();
 };
 
 #[cfg(all(test, feature = "writer", feature = "ipc"))]

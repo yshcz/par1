@@ -1,6 +1,6 @@
-//! Read configuration ([`ReadOptions`]) and decoder construction: resolves
+//! Scan configuration ([`ScanOptions`]) and scan construction: resolves
 //! projections, validates column decoders, compiles filters, and builds
-//! row-group plans for [`FileDecoder::try_new`].
+//! row-group plans for [`ParquetScan::try_new`](super::ParquetScan::try_new).
 
 use std::sync::Arc;
 
@@ -10,10 +10,10 @@ use par1_format::types::CompressionCodec;
 use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{ParquetField, ParquetFieldKind};
 
-use super::{
-    BoundColumn, BoundLeaf, ColumnUsage, FileDecoder, FilterBinding, PlannedRowGroup, ReadSettings,
-    SkipReason,
-};
+use super::metrics::SkipReason;
+use super::plan::PlannedRowGroup;
+use super::state::{ExecSettings, ScanPlan, ScanSettings};
+use crate::decode::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding, OutputPlan, RowBudget};
 use crate::filter::compile::{CompileCtl, FilterPlan, FilterProg};
 use crate::filter::{Filter, FilterOrder};
 use crate::io::IoHints;
@@ -28,12 +28,12 @@ use crate::settings::{
 };
 use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
-/// Declarative options for a Parquet read, passed to
+/// Declarative options for a Parquet scan, passed to
 /// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
 /// [`ParquetReader::from_metadata`](crate::ParquetReader::from_metadata),
 /// [`AsyncParquetReader::open_with`](crate::AsyncParquetReader::open_with),
 /// [`AsyncParquetReader::from_metadata`](crate::AsyncParquetReader::from_metadata),
-/// or [`FileDecoder::try_new`].
+/// or [`ParquetScan::try_new`](super::ParquetScan::try_new).
 ///
 /// Options fall into five groups:
 /// - Columns: [`Self::with_projection`], [`Self::with_virtual_columns`].
@@ -53,11 +53,11 @@ use crate::value::{ChunkDecodeInfo, ChunkOptions};
 /// [`Self::with_filter`] or [`Self::with_filters`] accumulate conjunctively
 /// (a row must pass every filter). Clone and reuse across files or row groups.
 #[derive(Debug, Clone, Default)]
-pub struct ReadOptions {
-    settings: ReadSettings,
+pub struct ScanOptions {
+    settings: ScanSettings,
 }
 
-impl ReadOptions {
+impl ScanOptions {
     /// Default options reading every column and row.
     pub fn new() -> Self {
         Self::default()
@@ -76,7 +76,7 @@ impl ReadOptions {
 
     /// Appends `columns`, synthesized by the reader, after the file's columns.
     ///
-    /// Not implemented yet: passing any column causes [`FileDecoder::try_new`]
+    /// Not implemented yet: passing any column causes [`ParquetScan::try_new`](super::ParquetScan::try_new)
     /// to return
     /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
@@ -141,7 +141,7 @@ impl ReadOptions {
     }
 
     /// The most rows per batch (default: 8192). Passing `0` fails
-    /// [`FileDecoder::try_new`] with
+    /// [`ParquetScan::try_new`](super::ParquetScan::try_new) with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     /// Does not apply to a read of no columns ([`Projection::None`]), which
     /// yields one batch per row group.
@@ -153,7 +153,7 @@ impl ReadOptions {
     /// A soft limit on the decoded bytes of a batch (default: 16 MiB): wide
     /// rows and nested columns yield fewer rows per batch while still allowing
     /// at least one row (up to the 1 GiB per-row nested column limit). Passing
-    /// `0` fails [`FileDecoder::try_new`] with
+    /// `0` fails [`ParquetScan::try_new`](super::ParquetScan::try_new) with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn with_batch_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.batch_bytes = max_bytes;
@@ -166,7 +166,7 @@ impl ReadOptions {
     /// capped by batch size and sized from footer byte estimates against this
     /// budget. Filter columns run on one window at a time so non-matching rows
     /// are eliminated before payload columns are decoded or fetched for that
-    /// window. Passing `0` fails [`FileDecoder::try_new`] with
+    /// window. Passing `0` fails [`ParquetScan::try_new`](super::ParquetScan::try_new) with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn with_window_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.window_bytes = max_bytes;
@@ -201,7 +201,7 @@ impl ReadOptions {
     }
 
     /// The limit on the estimated bytes of one row of the nested columns
-    /// ([`ChunkOptions::max_row_bytes`]), for tests until `ReadOptions`
+    /// ([`ChunkOptions::max_row_bytes`]), for tests until `ScanOptions`
     /// exposes it.
     #[cfg(test)]
     pub(crate) fn with_max_row_bytes(mut self, max_bytes: usize) -> Self {
@@ -210,13 +210,13 @@ impl ReadOptions {
     }
 }
 
-struct DecoderBuilder {
+struct ScanBuilder {
     metadata: PreparedMetadata,
-    settings: ReadSettings,
+    settings: ScanSettings,
 }
 
-impl DecoderBuilder {
-    fn build(self) -> Result<FileDecoder> {
+impl ScanBuilder {
+    fn build(self) -> Result<BuiltScan> {
         let resolved;
         let projection = if matches!(self.settings.projection, Projection::All) {
             self.metadata.leaf_mapping().mapping()
@@ -260,22 +260,27 @@ impl DecoderBuilder {
         let (columns, output_columns, filter_bindings) =
             self.build_columns_and_bindings(projection, filter_plan.as_deref())?;
         let plan = self.plan()?;
-        Ok(FileDecoder::new(
-            self.metadata,
-            ir_schema,
-            self.settings,
-            columns.into(),
-            output_columns,
+        let num_row_groups = self.metadata.parquet_metadata().row_groups().len();
+        let budget = RowBudget {
+            offset: self.settings.offset,
+            limit: self.settings.limit,
+        };
+        let exec = ExecSettings::from_scan_settings(&self.settings);
+        Ok(BuiltScan {
+            metadata: self.metadata,
+            output_plan: OutputPlan::new(ir_schema, output_columns),
+            exec,
+            columns: columns.into(),
             filter_plan,
-            filter_bindings.into(),
-            plan,
-        ))
+            filter_bindings: filter_bindings.into(),
+            plan: ScanPlan::new(num_row_groups, plan, budget),
+        })
     }
 
     /// Fails with [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) on a setting not built yet.
     fn check_supported(&self) -> Result<()> {
         if !self.settings.virtual_columns.is_empty() {
-            return nyi("Virtual columns (ReadOptions::with_virtual_columns)");
+            return nyi("Virtual columns (ScanOptions::with_virtual_columns)");
         }
         Ok(())
     }
@@ -601,39 +606,32 @@ fn field_leaves(field: &ParquetField) -> Vec<usize> {
     leaves
 }
 
-impl FileDecoder {
-    /// Builds a pull-driven decoder for `metadata` ([`PreparedMetadata`]) with
-    /// `options` ([`ReadOptions`]).
-    ///
-    /// Fails with
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// when `options` does not fit the file: a [`Projection`] column or
-    /// [`RowGroupSpec`] row group that does not exist, a
-    /// [`RowSelection`](crate::RowSelection) whose length disagrees with its
-    /// row group, an invalid [`Filter`] target or scalar, or a zero
-    /// [`ReadOptions::with_batch_size`], [`ReadOptions::with_batch_bytes`], or
-    /// [`ReadOptions::with_window_bytes`].
-    ///
-    /// Returns
-    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI),
-    /// naming it, for unimplemented features: a projected or filter column with
-    /// definition or repetition levels deeper than 255, or
-    /// [`ReadOptions::with_virtual_columns`].
-    pub fn try_new(metadata: PreparedMetadata, options: ReadOptions) -> Result<Self> {
-        DecoderBuilder {
-            metadata,
-            settings: options.settings,
-        }
-        .build()
+/// Validated, compiled components returned by [`build_scan`] to construct a
+/// [`ParquetScan`](super::ParquetScan).
+pub(super) struct BuiltScan {
+    pub(super) metadata: PreparedMetadata,
+    pub(super) output_plan: OutputPlan,
+    pub(super) exec: ExecSettings,
+    pub(super) columns: Arc<[BoundColumn]>,
+    pub(super) filter_plan: Option<Arc<FilterPlan>>,
+    pub(super) filter_bindings: Arc<[FilterBinding]>,
+    pub(super) plan: ScanPlan,
+}
+
+pub(super) fn build_scan(metadata: PreparedMetadata, options: ScanOptions) -> Result<BuiltScan> {
+    ScanBuilder {
+        metadata,
+        settings: options.settings,
     }
+    .build()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::ParquetReader;
     use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
     use crate::metadata::OpenOptions;
-    use crate::reader::ParquetReader;
     use arrow_array::{Float32Array, Int32Array, RecordBatch, StructArray};
     use arrow_schema::{DataType as ArrowType, Field as ArrowField, Fields as ArrowFields, Schema};
     use parquet::arrow::ArrowWriter;
@@ -670,7 +668,7 @@ mod tests {
         let file = Bytes::from(buf);
         let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
-        let options = ReadOptions::new()
+        let options = ScanOptions::new()
             .with_filter(Filter::Pred {
                 target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
                 pred: ColumnPred::Range {
@@ -695,7 +693,7 @@ mod tests {
                 },
                 null_allowed: false,
             });
-        let builder = DecoderBuilder {
+        let builder = ScanBuilder {
             metadata: meta,
             settings: options.settings,
         };

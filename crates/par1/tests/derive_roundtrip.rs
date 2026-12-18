@@ -22,7 +22,7 @@ use par1::row::{
 };
 use par1::{
     AsyncReadAt, IoFuture, OpenOptions, ParquetRead, ParquetReader, ParquetRow,
-    ParquetWrite as DeriveParquetWrite, ReadOptions, Result, SchemaOptions, StatisticsLevel,
+    ParquetWrite as DeriveParquetWrite, Result, ScanOptions, SchemaOptions, StatisticsLevel,
     read_file,
 };
 
@@ -223,7 +223,7 @@ fn full_types_and_nested_roundtrip() -> Result<()> {
     let view_open =
         OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
     let decoded_views: Vec<FullRecord> =
-        RowReader::open_with(bytes, view_open, ReadOptions::default())?.collect::<Result<_>>()?;
+        RowReader::open_with(bytes, view_open, ScanOptions::default())?.collect::<Result<_>>()?;
     assert_eq!(decoded_views, rows);
     Ok(())
 }
@@ -491,7 +491,7 @@ fn partial_projection_field_id_default_and_skip() -> Result<()> {
     let reader = open_batches::<PartialLog, _>(
         bytes.clone(),
         OpenOptions::default(),
-        ReadOptions::default(),
+        ScanOptions::default(),
     )?;
     assert_eq!(reader.schema().fields().len(), 2);
     assert_eq!(reader.schema().field(0).unwrap().name(), "uid");
@@ -571,7 +571,7 @@ fn borrowed_zero_copy_read_and_write_across_offsets_and_views() -> Result<()> {
         let open_opts =
             OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(force_views));
         let reader =
-            open_batches::<BorrowedRead<'_>, _>(bytes.clone(), open_opts, ReadOptions::default())?;
+            open_batches::<BorrowedRead<'_>, _>(bytes.clone(), open_opts, ScanOptions::default())?;
         let mut seen = Vec::new();
         for batch in reader {
             let batch = batch?;
@@ -649,7 +649,7 @@ fn typed_column_handles_build_filters() -> Result<()> {
     let bytes = write_to_bytes(&rows)?;
     let c = FilterRow::cols();
 
-    let opts = ReadOptions::new()
+    let opts = ScanOptions::new()
         .with_filter(c.id.in_range(1..=3))
         .with_filter(c.region.starts_with("ap-").or_null())
         .with_filter(c.user.city.eq("Seoul"))

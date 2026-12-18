@@ -56,22 +56,22 @@ where
 /// passes every registered filter.
 ///
 /// Register filters with
-/// [`ReadOptions::with_filter`](super::ReadOptions::with_filter) or
-/// [`ReadOptions::with_filters`](super::ReadOptions::with_filters). Structured
+/// [`ScanOptions::with_filter`](super::ScanOptions::with_filter) or
+/// [`ScanOptions::with_filters`](super::ScanOptions::with_filters). Structured
 /// [`Filter::Pred`] and [`Filter::Dynamic`] predicates participate in metadata
 /// pruning (statistics, Bloom filters, and page indexes) and page-level
 /// evaluation; [`Filter::Column`] and [`Filter::Batch`] run opaque Arrow hooks
 /// during row-window evaluation.
 ///
 /// ```
-/// use par1_arrow::reader::{ColumnPred, ColumnTarget, Filter, ReadOptions, ScalarValue};
+/// use par1_arrow::reader::{ColumnPred, ColumnTarget, Filter, ScalarValue, ScanOptions};
 ///
 /// let filter = Filter::Pred {
 ///     target: ColumnTarget::Name("id".into()),
 ///     pred: ColumnPred::Eq(ScalarValue::Int64(42)),
 ///     null_allowed: false,
 /// };
-/// let _options = ReadOptions::new().with_filter(filter);
+/// let _options = ScanOptions::new().with_filter(filter);
 /// ```
 #[derive(Clone)]
 #[non_exhaustive]
@@ -109,7 +109,7 @@ pub enum Filter {
 }
 
 impl Filter {
-    // Keep native hooks private: their input must come from the decoder.
+    // Keep native hooks private: their input must come from the scan.
     pub(super) fn into_native(self) -> par1_reader::filter::Filter {
         use par1_reader::filter::Filter as Native;
         match self {
@@ -168,7 +168,7 @@ impl fmt::Debug for Filter {
 /// A column supplied by the reader rather than read from the file.
 ///
 /// Not implemented yet: configuring virtual columns on
-/// [`ReadOptions::with_virtual_columns`](super::ReadOptions::with_virtual_columns)
+/// [`ScanOptions::with_virtual_columns`](super::ScanOptions::with_virtual_columns)
 /// currently returns
 /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
 #[derive(Debug, Clone, PartialEq, Eq)]

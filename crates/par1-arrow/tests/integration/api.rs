@@ -27,7 +27,7 @@ fn read_some(path: &Path) -> Result<usize> {
     let reader = ParquetReader::from_metadata(
         file,
         meta,
-        ReadOptions::new()
+        ScanOptions::new()
             .with_projection(Projection::names(["id", "name"]))
             .with_offset(1)
             .with_limit(1000),
@@ -46,7 +46,7 @@ fn read_filtered(path: &Path) -> Result<usize> {
     let reader = ParquetReader::from_metadata(
         file,
         meta,
-        ReadOptions::new().with_filter(Filter::Pred {
+        ScanOptions::new().with_filter(Filter::Pred {
             target: ColumnTarget::Name("id".into()),
             pred: ColumnPred::Range {
                 lower: Some((ScalarValue::Int64(100), false)),
@@ -231,7 +231,9 @@ fn reader_module_paths_and_signatures() {
     use arrow_array::ArrayRef;
     use arrow_buffer::BooleanBuffer;
     use arrow_schema::{FieldRef, SchemaRef};
-    use par1_arrow::reader::{self, decoder, filter, io, metadata, pruning, selection, settings};
+    use par1_arrow::reader::{
+        self, driver, filter, io, metadata, pruning, scan, selection, settings,
+    };
 
     macro_rules! same_types {
         ($left:path, $right:path; $($name:ident),+ $(,)?) => {{
@@ -248,14 +250,13 @@ fn reader_module_paths_and_signatures() {
         }};
     }
 
-    same_types!(reader, reader::reader; ReadOptions);
-    let _: Option<reader::ParquetReader<File>> = None::<reader::reader::ParquetReader<File>>;
+    let _: Option<reader::ParquetReader<File>> = None::<driver::ParquetReader<File>>;
     let _: Option<reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>> =
-        None::<reader::reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
-    same_types!(reader, decoder;
-        DecodeMetrics, FileDecoder, MemoryUsage, SkipReason,
+        None::<driver::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
+    same_types!(reader, scan;
+        MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, SkipReason,
     );
-    let _: Option<reader::PollDecode<()>> = None::<decoder::PollDecode<()>>;
+    let _: Option<reader::ScanPoll<()>> = None::<scan::ScanPoll<()>>;
     same_types!(reader, filter; ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue);
     same_traits!(reader, filter; ArrayFilter, BatchFilter, DynamicFilter);
     same_types!(reader, io;
@@ -283,10 +284,15 @@ fn reader_module_paths_and_signatures() {
     same_types!(reader, settings; FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn);
 
     type Reader = reader::ParquetReader<File>;
-    type DecodeBatch = reader::Result<reader::PollDecode<RecordBatch>>;
+    type AsyncSource = Box<dyn reader::AsyncReadAt>;
+    type AsyncReader = reader::AsyncParquetReader<AsyncSource>;
+    type DecodeBatch = reader::Result<reader::ScanPoll<RecordBatch>>;
     type NextBatch = Option<reader::Result<RecordBatch>>;
     let _: fn(&mut Reader) -> NextBatch = Reader::next;
-    let _: fn(&mut reader::FileDecoder) -> DecodeBatch = reader::FileDecoder::poll_batch;
+    let _: fn(&mut reader::ParquetScan) -> DecodeBatch = reader::ParquetScan::poll_batch;
+    let _: fn(reader::ParquetScan, File) -> Reader = reader::ParquetScan::into_reader;
+    let _: fn(reader::ParquetScan, AsyncSource) -> AsyncReader =
+        reader::ParquetScan::into_async_reader;
     let _: fn(&reader::PreparedMetadata) -> &SchemaRef = metadata::PreparedMetadata::arrow_schema;
     let _: fn(&reader::PreparedMetadata, SchemaRef) -> reader::Result<reader::PreparedMetadata> =
         metadata::PreparedMetadata::with_requested_schema;

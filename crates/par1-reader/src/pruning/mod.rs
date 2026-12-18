@@ -2,9 +2,9 @@
 //! or page skipping or inspecting Parquet statistics directly.
 //!
 //! Normal reads configured with
-//! [`ReadOptions::with_filter`](crate::ReadOptions::with_filter) run
+//! [`ScanOptions::with_filter`](crate::ScanOptions::with_filter) run
 //! statistics, bloom-filter, and page-index pruning automatically inside
-//! [`FileDecoder`](crate::FileDecoder). Use this module when you want to
+//! [`ParquetScan`](crate::ParquetScan). Use this module when you want to
 //! convert Parquet min/max/null/exactness statistics into native [`IrColumn`]s
 //! ([`StatisticsConverter`], [`StatisticsTrustPolicy`]) or probe Split Block
 //! Bloom Filters ([`check_bloom_filter`]) yourself.
