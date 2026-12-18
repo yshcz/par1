@@ -11,6 +11,17 @@ use par1_writer::{ColumnInput, InputKind, RunEndWidth};
 
 use crate::schema::arrow_to_ir::write_type_from_arrow;
 
+/// Borrows a validity mask from Arrow, omitting an absent or all-valid bitmap.
+/// Use [`BitSlice::window`] to select rows relative to the array.
+#[inline]
+#[must_use]
+fn mask(nulls: Option<&arrow_buffer::NullBuffer>) -> Option<BitSlice<'_>> {
+    nulls.filter(|n| n.null_count() != 0).map(|n| {
+        BitSlice::try_new(n.validity(), n.offset(), n.len())
+            .expect("Arrow null buffer bounds match its bitmap")
+    })
+}
+
 /// Borrowed zero-allocation [`ColumnInput`] viewing an Arrow [`ArrayData`].
 ///
 /// Transient buffers (parent struct validity bitmaps, shifted list offsets, and
@@ -53,7 +64,7 @@ impl<'a> ColumnInput for ArrayInput<'a> {
 
     #[inline]
     fn validity(&self) -> Option<BitSlice<'_>> {
-        crate::mask(self.0.nulls())
+        mask(self.0.nulls())
     }
 
     #[inline]
@@ -71,7 +82,7 @@ impl<'a> ColumnInput for ArrayInput<'a> {
                 .0
                 .child_data()
                 .first()
-                .and_then(|child| crate::mask(child.nulls())),
+                .and_then(|child| mask(child.nulls())),
             _ => None,
         }
     }
@@ -302,8 +313,23 @@ fn unsupported(ty: &DataType) -> ParquetError {
 mod tests {
     use super::*;
     use arrow_array::{Array, StringViewArray};
+    use arrow_buffer::NullBuffer;
     use arrow_schema::Field;
     use par1_writer::{FlatLeafValues, LeafPayload, shred_column};
+
+    #[test]
+    fn mask_omits_all_valid_and_preserves_sliced_offsets() {
+        assert!(mask(None).is_none());
+        assert!(mask(Some(&NullBuffer::new_valid(9))).is_none());
+        let nulls = NullBuffer::from(vec![true, false, true, true, false, true]);
+        let nulls = nulls.slice(1, 5);
+        let mask = mask(Some(&nulls)).unwrap();
+        assert_eq!(mask.valid_count(), 3);
+        assert_eq!(mask.verify().known_valid_count(), Some(3));
+        let window = mask.window(1, 3).unwrap();
+        assert_eq!(window.valid_runs().collect::<Vec<_>>(), [(0, 2)]);
+        assert!(mask.window(4, 2).is_err());
+    }
 
     #[test]
     fn sliced_views_and_payload_buffers_are_pinned() {

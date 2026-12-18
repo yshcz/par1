@@ -1,18 +1,86 @@
+//! Stateful per-column converters and caches shared across Arrow batches.
+
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
-use arrow_buffer::BooleanBuffer;
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_buffer::Buffer;
 use arrow_schema::{DataType, SchemaRef};
 use par1_format::errors::Result;
 use par1_ir::buffer::RawBuf;
 use par1_ir::column::{DictId, SharedDict};
 use par1_ir::schema::IrSchema;
-use par1_ir::{BitBuf, IrBatch, IrColumn};
+use par1_ir::{IrBatch, IrColumn};
 
-use super::{
-    ColumnPlan, SharedBufCache, batch_with_plans, convert_planned, invalid, raw_buffer_cached,
-    schema_to_arrow,
-};
+use super::buffers::{invalid, raw_shared_buf};
+use super::{ColumnPlan, batch_with_plans, convert_planned, schema_to_arrow};
+
+#[inline]
+fn slice_subrange(
+    buf: &Buffer,
+    base: usize,
+    full_len: usize,
+    ptr: usize,
+    len: usize,
+) -> Option<Buffer> {
+    let rel = ptr.checked_sub(base)?;
+    rel.checked_add(len)
+        .is_some_and(|end| end <= full_len)
+        .then(|| {
+            if rel == 0 && len == full_len {
+                buf.clone()
+            } else {
+                buf.slice_with_length(rel, len)
+            }
+        })
+}
+
+/// One-entry per-column cache for `RawBuf -> arrow_buffer::Buffer` wrappers
+/// across consecutive batches sharing a backing page allocation.
+///
+/// Retaining the cached `Buffer` keeps `[base_ptr .. base_ptr + base_len)`
+/// alive at that exact address, preventing ABA reuse while cached, and
+/// overwriting the single entry on page transition releases the previous page
+/// immediately.
+#[derive(Debug, Default)]
+pub(super) struct SharedBufCache {
+    entry: Option<(usize, usize, Buffer)>,
+}
+
+impl SharedBufCache {
+    #[inline]
+    fn get_or_insert(&mut self, values: RawBuf) -> Buffer {
+        let slice = values.as_bytes();
+        let len = slice.len();
+        if len == 0 {
+            return Buffer::from_vec(Vec::<u8>::new());
+        }
+        let ptr = slice.as_ptr() as usize;
+        if let Some((base_ptr, base_len, cached)) = &self.entry
+            && let Some(buf) = slice_subrange(cached, *base_ptr, *base_len, ptr, len)
+        {
+            return buf;
+        }
+        if let Some(owner_bytes) = values.owner_bytes_if_bytes() {
+            let (owner_ptr, owner_len) = (owner_bytes.as_ptr() as usize, owner_bytes.len());
+            let owner_buf = Buffer::from(owner_bytes);
+            if let Some(out) = slice_subrange(&owner_buf, owner_ptr, owner_len, ptr, len) {
+                self.entry = Some((owner_ptr, owner_len, owner_buf));
+                return out;
+            }
+        }
+        let buf = raw_shared_buf(values);
+        self.entry = Some((buf.as_ptr() as usize, buf.len(), buf.clone()));
+        buf
+    }
+}
+
+#[inline]
+pub(super) fn raw_shared_cached(values: RawBuf, buf_cache: Option<&mut SharedBufCache>) -> Buffer {
+    match buf_cache {
+        Some(cache) => cache.get_or_insert(values),
+        None => raw_shared_buf(values),
+    }
+}
 
 #[derive(Debug)]
 struct DictionaryEntry {
@@ -192,35 +260,6 @@ impl ArrowBatchConverter {
             &mut self.cache,
             &mut self.buf_caches,
         )
-    }
-}
-
-/// Transfers a packed bitmap's backing buffer and bit window to Arrow.
-pub fn bitmap_to_boolean_buffer(bitmap: BitBuf) -> BooleanBuffer {
-    let (values, offset, len) = bitmap.into_parts();
-    BooleanBuffer::new(raw_buffer_cached::<u8>(values, None), offset, len)
-}
-
-/// Converts a packed bitmap to a non-null Arrow boolean array without copying.
-pub fn bitmap_to_boolean_array(bitmap: BitBuf) -> BooleanArray {
-    BooleanArray::new(bitmap_to_boolean_buffer(bitmap), None)
-}
-
-/// Shares an Arrow boolean buffer with a packed bitmap, retaining its bit offset.
-pub fn boolean_buffer_to_bitmap(bits: &BooleanBuffer) -> Result<BitBuf> {
-    let values = RawBuf::from_owner(crate::ArrowBufferOwner::new(bits.inner().clone()));
-    Ok(BitBuf::try_new(values, bits.offset(), bits.len())?)
-}
-
-/// Converts an Arrow boolean array to a pass mask, treating NULL as false.
-/// If there are no nulls, the result shares the values buffer and bit offset.
-/// Otherwise, the two logical bit windows are intersected into a new packed buffer.
-pub fn boolean_array_to_bitmap(array: &BooleanArray) -> Result<BitBuf> {
-    let values = array.values();
-    if let Some(validity) = array.nulls().filter(|nulls| nulls.null_count() != 0) {
-        boolean_buffer_to_bitmap(&(values & validity.inner()))
-    } else {
-        boolean_buffer_to_bitmap(values)
     }
 }
 

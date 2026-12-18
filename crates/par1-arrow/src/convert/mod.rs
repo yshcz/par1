@@ -3,71 +3,75 @@
 //!
 //! Because [`IrBatch`] and [`IrColumn`] enforce their payload invariants on
 //! construction (offset monotonicity and bounds, UTF-8 validity, byte-view
-//! bounds and inline tails, list-view spans, and in-range dictionary keys), conversion transfers owned
-//! [`RawBuf`] backing storage straight into Arrow's unchecked array builders
-//! after checking Arrow type compatibility and field nullability.
+//! bounds and inline tails, and in-range dictionary keys), conversion transfers
+//! owned backing storage straight into Arrow without repeating O(n) payload
+//! validation scans after checking Arrow type compatibility and field
+//! nullability.
 //!
-//! Per-column converter state lives in `state`:
-//! - [`ArrowBatchConverter`] / [`ArrowColumnConverter`]: drive conversion along
-//!   a precomputed schema plan (`MAX_TYPE_DEPTH`-bounded for nested types).
-//! - `SharedBufCache`: caches the `RawBuf -> arrow_buffer::Buffer` wrapper
-//!   across consecutive batches slicing the same backing page, avoiding
-//!   repeated wrapper allocation and ABA reuse.
-//! - `DictionaryCache`: retains converted Arrow dictionary values keyed by
-//!   monotonic dictionary identity without pinning the native column body.
+//! - [`batch_to_arrow`] / [`column_to_arrow`]: one-shot stateless conversion.
+//! - [`ArrowBatchConverter`] / [`ArrowColumnConverter`]: stateful conversion
+//!   along a precomputed schema plan, reusing shared page-buffer wrappers and
+//!   unchanged dictionary value arrays across consecutive batches.
+//! - [`bitmap_to_boolean_buffer`], [`bitmap_to_boolean_array`],
+//!   [`boolean_buffer_to_bitmap`], and [`boolean_array_to_bitmap`]: zero-copy
+//!   bitmap conversions.
 
 use std::sync::Arc;
 
 use arrow_array::types::*;
 use arrow_array::{
-    ArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, GenericListArray, MapArray,
-    NullArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, RecordBatchOptions, StructArray,
+    ArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, GenericListArray,
+    GenericListViewArray, MapArray, NullArray, OffsetSizeTrait, PrimitiveArray, RecordBatch,
+    RecordBatchOptions, StructArray,
 };
 use arrow_buffer::{
-    BooleanBuffer, Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer, OffsetBuffer,
-    ScalarBuffer, i256,
+    ArrowNativeType, BooleanBuffer, Buffer, IntervalDayTime, IntervalMonthDayNano, NullBuffer,
+    OffsetBuffer, ScalarBuffer, i256,
 };
 use arrow_schema::{DataType as A, FieldRef, Fields, IntervalUnit, SchemaRef, TimeUnit};
 use par1_format::errors::Result;
 use par1_ir::buffer::RawBuf;
 use par1_ir::column::{DayTime, Int256, MonthDayNano, Scalar};
-use par1_ir::offset::{Offset, Offsets};
+use par1_ir::offset::{ListViewRanges, Offset, Offsets};
 use par1_ir::schema::align_log2_of;
 use par1_ir::{IrBatch, IrColumn, IrData, Validity};
 
 use crate::schema::depth::{MAX_TYPE_DEPTH, next_depth};
 pub use crate::schema::ir_to_arrow::{field_to_arrow, schema_to_arrow, type_to_arrow};
 
-mod leaf_bridge;
+mod bitmap;
+mod buffers;
 mod state;
+mod unchecked;
 
-#[cfg(test)]
-use arrow_array::DictionaryArray;
-#[cfg(test)]
-use leaf_bridge::typed_scalar_cached;
-use leaf_bridge::{
-    SharedBufCache, apply_window, arrow_error, binary_array, binary_view_array, build_list_view,
-    dictionary, invalid, offsets_buffer, raw_buffer_cached, raw_scalar_cached, raw_shared_cached,
-    scalar_from_buffer, utf8_array, utf8_view_array, validity,
+pub use bitmap::{
+    bitmap_to_boolean_array, bitmap_to_boolean_buffer, boolean_array_to_bitmap,
+    boolean_buffer_to_bitmap,
 };
-#[cfg(test)]
-use par1_ir::buffer::IrBuf;
-use state::DictionaryCache;
-pub use state::{
-    ArrowBatchConverter, ArrowColumnConverter, bitmap_to_boolean_array, bitmap_to_boolean_buffer,
-    boolean_array_to_bitmap, boolean_buffer_to_bitmap,
+use buffers::{
+    apply_window, arrow_error, invalid, raw_shared_buf, raw_to_buffer, raw_to_scalar,
+    scalar_from_buffer, typed_to_scalar, validity, window_nulls,
 };
+pub use state::{ArrowBatchConverter, ArrowColumnConverter};
+use state::{DictionaryCache, SharedBufCache, raw_shared_cached};
+use unchecked::{byte_array, dictionary_array, offsets_buffer, view_array};
 
 #[inline]
-fn primitive_unchecked_type<T: ArrowPrimitiveType>(
-    values: ScalarBuffer<T::Native>,
+fn raw_buffer_cached<T: ArrowNativeType + Scalar>(
+    values: RawBuf,
+    buf_cache: Option<&mut SharedBufCache>,
+) -> Buffer {
+    raw_to_buffer::<T>(values, |raw| raw_shared_cached(raw, buf_cache))
+}
+
+#[inline]
+fn raw_scalar_cached<T: ArrowNativeType + Scalar>(
+    values: RawBuf,
+    offset: usize,
     len: usize,
-    nulls: Option<NullBuffer>,
-) -> PrimitiveArray<T> {
-    debug_assert_eq!(values.len(), len);
-    debug_assert!(nulls.as_ref().is_none_or(|n| n.len() == len));
-    let _ = len;
-    PrimitiveArray::<T>::new(values, nulls)
+    buf_cache: Option<&mut SharedBufCache>,
+) -> Result<ScalarBuffer<T>> {
+    raw_to_scalar(values, offset, len, |raw| raw_shared_cached(raw, buf_cache))
 }
 
 fn build_list<O: OffsetSizeTrait + Offset + Scalar>(
@@ -77,9 +81,28 @@ fn build_list<O: OffsetSizeTrait + Offset + Scalar>(
     nulls: Option<Validity>,
     win: Option<(usize, usize)>,
 ) -> Result<ArrayRef> {
-    let (offsets, nulls) = offsets_buffer(offsets, nulls, win, None)?;
+    let nulls = window_nulls(nulls, offsets.len(), win)?;
+    let offsets = offsets_buffer(offsets, win)?;
     let array = GenericListArray::<O>::try_new(Arc::clone(field), offsets, values, nulls)
         .map_err(arrow_error)?;
+    Ok(Arc::new(array))
+}
+
+#[inline]
+fn build_list_view<O: OffsetSizeTrait + Offset + Scalar>(
+    field: &FieldRef,
+    ranges: ListViewRanges<O>,
+    values: ArrayRef,
+    nulls: Option<Validity>,
+    win: Option<(usize, usize)>,
+) -> Result<ArrayRef> {
+    let (raw_off, raw_size, offset, len, _child_len) = ranges.into_parts();
+    let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
+    let offsets = typed_to_scalar(raw_off, offset, len, raw_shared_buf)?;
+    let sizes = typed_to_scalar(raw_size, offset, len, raw_shared_buf)?;
+    let array =
+        GenericListViewArray::<O>::try_new(Arc::clone(field), offsets, sizes, values, nulls)
+            .map_err(arrow_error)?;
     Ok(Arc::new(array))
 }
 
@@ -164,13 +187,20 @@ fn build_fixed_size_binary(
     len: usize,
     nulls: Option<NullBuffer>,
     buf_cache: Option<&mut SharedBufCache>,
-) -> ArrayRef {
-    let values =
-        raw_buffer_cached::<u8>(data, buf_cache).slice_with_length(offset * width, len * width);
-    Arc::new(
-        FixedSizeBinaryArray::try_new_with_len(w, values, nulls, len)
-            .expect("validated fixed-size binary window"),
-    )
+) -> Result<ArrayRef> {
+    let byte_off = offset.checked_mul(width).ok_or_else(invalid)?;
+    let byte_len = len.checked_mul(width).ok_or_else(invalid)?;
+    let buf = raw_buffer_cached::<u8>(data, buf_cache);
+    if byte_off
+        .checked_add(byte_len)
+        .is_none_or(|end| end > buf.len())
+    {
+        return Err(invalid());
+    }
+    let values = buf.slice_with_length(byte_off, byte_len);
+    let array =
+        FixedSizeBinaryArray::try_new_with_len(w, values, nulls, len).map_err(arrow_error)?;
+    Ok(Arc::new(array))
 }
 
 /// Pre-computed leaf conversion plan inside [`ColumnPlan`].
@@ -429,9 +459,9 @@ fn convert_planned(
             let (A::Dictionary(kt, vt), IrData::Dict(leaf)) = (data_type, data) else {
                 return Err(invalid());
             };
-            dictionary(leaf, key_nulls, kt, win, |dict_values| {
-                dict_cache.values(dict_values, vt, value)
-            })
+            let nulls = window_nulls(key_nulls, leaf.len(), win)?;
+            let values = dict_cache.values(leaf.values(), vt, value)?;
+            dictionary_array(leaf, nulls, kt, win, values)
         }
         ColumnPlan::DepthExceeded => Err(next_depth(0).unwrap_err()),
         ColumnPlan::Invalid => Err(invalid()),
@@ -459,7 +489,6 @@ fn convert_planned(
                 return Err(invalid());
             }
             let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-            let nulls = nulls.map(|n| validity(n, None));
             let mut out = Vec::with_capacity(ir_children.len());
             for ((child_col, child_plan), field) in
                 ir_children.into_iter().zip(children).zip(fields.iter())
@@ -527,7 +556,6 @@ fn convert_planned(
                 return Err(invalid());
             }
             let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-            let nulls = nulls.map(|n| validity(n, None));
             let stride = ir_size as usize;
             let child_offset = offset.checked_mul(stride).ok_or_else(invalid)?;
             let child_len = len.checked_mul(stride).ok_or_else(invalid)?;
@@ -551,7 +579,8 @@ fn convert_planned(
             let (IrData::List { offsets, child }, _, _, nulls) = column.into_parts() else {
                 return Err(invalid());
             };
-            let (offsets, nulls) = offsets_buffer(offsets, nulls, win, None)?;
+            let nulls = window_nulls(nulls, offsets.len(), win)?;
+            let offsets = offsets_buffer(offsets, win)?;
             let (
                 IrData::Struct {
                     fields: mut entry_children,
@@ -586,7 +615,7 @@ fn convert_planned(
                 dict_cache,
                 buf_caches,
             )?;
-            let child_nulls = child_nulls.map(|n| validity(n, None));
+            let child_nulls = child_nulls.map(validity);
             let entries_struct = build_struct(fields, vec![keys, vals], child_nulls, child_len)?;
             build_map(entries, *sorted, offsets, entries_struct, nulls)
         }
@@ -596,11 +625,10 @@ fn convert_planned(
 #[inline]
 fn finish_primitive<T: ArrowPrimitiveType>(
     values: ScalarBuffer<T::Native>,
-    len: usize,
     nulls: Option<NullBuffer>,
     data_type: Option<&A>,
 ) -> ArrayRef {
-    let array = primitive_unchecked_type::<T>(values, len, nulls);
+    let array = PrimitiveArray::<T>::new(values, nulls);
     if let Some(dt) = data_type
         && *dt != T::DATA_TYPE
     {
@@ -636,17 +664,17 @@ fn convert_fixed_primitive(
         ($t:ty) => {{
             check_layout!(<$t as ArrowPrimitiveType>::Native);
             let buf = raw_scalar_cached(values, offset, len, buf_cache)?;
-            Ok(finish_primitive::<$t>(buf, len, nulls, None))
+            Ok(finish_primitive::<$t>(buf, nulls, None))
         }};
         ($t:ty, param) => {{
             check_layout!(<$t as ArrowPrimitiveType>::Native);
             let buf = raw_scalar_cached(values, offset, len, buf_cache)?;
-            Ok(finish_primitive::<$t>(buf, len, nulls, Some(data_type)))
+            Ok(finish_primitive::<$t>(buf, nulls, Some(data_type)))
         }};
         ($t:ty, layout = $layout:ty, buffer = $buf:expr, dt = $dt:expr) => {{
             check_layout!($layout);
             let buf = scalar_from_buffer($buf, offset, len)?;
-            Ok(finish_primitive::<$t>(buf, len, nulls, $dt))
+            Ok(finish_primitive::<$t>(buf, nulls, $dt))
         }};
     }
     match plan {
@@ -731,7 +759,6 @@ fn convert_leaf_planned(
                 offset,
                 len,
             );
-            let nulls = nulls.map(|n| validity(n, None));
             Ok(Arc::new(BooleanArray::new(values, nulls)))
         }
         (
@@ -744,12 +771,11 @@ fn convert_leaf_planned(
             },
         ) => {
             let (offset, len, nulls) = apply_window(offset, len, nulls, win)?;
-            let nulls = nulls.map(|n| validity(n, None));
             if let LeafPlan::FixedSizeBinary(w) = plan {
                 if i32::try_from(width) != Ok(w) || align_log2 != 0 {
                     return Err(invalid());
                 }
-                return Ok(build_fixed_size_binary(
+                return build_fixed_size_binary(
                     w,
                     width as usize,
                     values,
@@ -757,27 +783,35 @@ fn convert_leaf_planned(
                     len,
                     nulls,
                     buf_cache,
-                ));
+                );
             }
             convert_fixed_primitive(
                 plan, width, align_log2, values, offset, len, nulls, data_type, buf_cache,
             )
         }
         (LeafPlan::Binary, IrData::Binary(leaf)) => {
-            binary_array::<BinaryType>(leaf, nulls, win, buf_cache)
+            let nulls = window_nulls(nulls, leaf.len(), win)?;
+            byte_array::<BinaryType, _>(leaf, nulls, win, buf_cache)
         }
-        (LeafPlan::Utf8, IrData::Utf8(leaf)) => utf8_array::<Utf8Type>(leaf, nulls, win, buf_cache),
+        (LeafPlan::Utf8, IrData::Utf8(leaf)) => {
+            let nulls = window_nulls(nulls, leaf.len(), win)?;
+            byte_array::<Utf8Type, _>(leaf, nulls, win, buf_cache)
+        }
         (LeafPlan::LargeBinary, IrData::LargeBinary(leaf)) => {
-            binary_array::<LargeBinaryType>(leaf, nulls, win, buf_cache)
+            let nulls = window_nulls(nulls, leaf.len(), win)?;
+            byte_array::<LargeBinaryType, _>(leaf, nulls, win, buf_cache)
         }
         (LeafPlan::LargeUtf8, IrData::LargeUtf8(leaf)) => {
-            utf8_array::<LargeUtf8Type>(leaf, nulls, win, buf_cache)
+            let nulls = window_nulls(nulls, leaf.len(), win)?;
+            byte_array::<LargeUtf8Type, _>(leaf, nulls, win, buf_cache)
         }
         (LeafPlan::BinaryView, IrData::BinaryView(leaf)) => {
-            binary_view_array(leaf, nulls, win, buf_cache)
+            let nulls = window_nulls(nulls, leaf.len(), win)?;
+            view_array::<BinaryViewType, _>(leaf, nulls, win, buf_cache)
         }
         (LeafPlan::Utf8View, IrData::Utf8View(leaf)) => {
-            utf8_view_array(leaf, nulls, win, buf_cache)
+            let nulls = window_nulls(nulls, leaf.len(), win)?;
+            view_array::<StringViewType, _>(leaf, nulls, win, buf_cache)
         }
         _ => Err(invalid()),
     }
@@ -855,7 +889,8 @@ fn batch_with_plans(
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{BinaryArray, Decimal256Array};
+    use arrow_array::{BinaryArray, Decimal256Array, DictionaryArray};
+    use par1_ir::buffer::IrBuf;
     use par1_ir::column::{DictKeys, Dictionary, SharedDict};
     use par1_ir::offset::Offsets;
     use par1_ir::schema::{DictKey, IrField, IrMap, IrSchema, IrType};
@@ -869,11 +904,13 @@ mod tests {
             let source = vec![1i64, 2, 3, 4];
             let ptr = source[offset..].as_ptr();
             let want = source[offset..offset + len].to_vec();
-            let array = typed_scalar_cached(IrBuf::from_vec(source), offset, len, None).unwrap();
+            let array =
+                typed_to_scalar(IrBuf::from_vec(source), offset, len, raw_shared_buf).unwrap();
             assert_eq!(array.as_ptr(), ptr);
             assert_eq!(array.as_ref(), want);
         }
-        let empty = typed_scalar_cached(IrBuf::from_vec(Vec::<i64>::new()), 0, 0, None).unwrap();
+        let empty =
+            typed_to_scalar(IrBuf::from_vec(Vec::<i64>::new()), 0, 0, raw_shared_buf).unwrap();
         assert!(empty.is_empty());
     }
 

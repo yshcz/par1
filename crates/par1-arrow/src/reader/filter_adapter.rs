@@ -1,5 +1,6 @@
 //! Arrow filter hook adapters bridging [`ArrayFilter`] and [`BatchFilter`]
-//! onto `par1-reader`'s native [`ColumnFilter`] and [`BatchFilter`] traits.
+//! onto `par1-reader`'s native [`par1_reader::filter::ColumnFilter`] and
+//! [`par1_reader::filter::BatchFilter`] traits.
 
 use std::sync::{Arc, OnceLock};
 
