@@ -1,18 +1,21 @@
 //! Byte-array dictionary interner whose arena is the PLAIN-encoded dictionary page.
 
-mod probe;
+mod bucket;
+mod spans;
 
+use super::bucket_table::Pow2Table;
 use super::hash::{
     SHORT_LEN, Seed, hash_bytes, hash_head_tail, hash_long, hash_short, short_words,
     short_words_window, view_inline_words,
 };
 use crate::buffers::try_extend_with;
 use crate::dispatch::{CpuToken, KernelRunner};
-use crate::plain::bytes::{Pairs, Spans, ViewSlices, Window, check_offsets, check_pairs};
+use crate::plain::bytes::{ViewSlices, check_offsets};
 use crate::prefetch::prefetch;
+use bucket::{Bucket, LANES, MAX_BITS, MIN_BITS, eq_mid_bytes, eq_mid_chunks};
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::Offset;
-use probe::{Bucket, LANES, MAX_BITS, MIN_BITS, TableView, eq_mid_bytes, eq_mid_chunks};
+use par1_ir::{Offset, OffsetSlice};
+use spans::{ByteSpans, MidSpans, PaddedSpans, SpanSource};
 
 /// Values are hashed in blocks of this many, then probed.
 const BLOCK: usize = 256;
@@ -186,24 +189,9 @@ impl ByteDictionary {
         data: &[u8],
         keys: &mut Vec<u32>,
     ) -> Result<()> {
-        match size_of::<O>() {
-            4 => {
-                // SAFETY: [invariant] `Offset` is sealed to `i32` (size 4) and `i64` (size 8).
-                #[expect(unsafe_code)]
-                let raw = unsafe {
-                    std::slice::from_raw_parts(offsets.as_ptr().cast::<i32>(), offsets.len())
-                };
-                self.intern_offsets_i32(raw, data, keys)
-            }
-            8 => {
-                // SAFETY: [invariant] `Offset` is sealed to `i32` (size 4) and `i64` (size 8).
-                #[expect(unsafe_code)]
-                let raw = unsafe {
-                    std::slice::from_raw_parts(offsets.as_ptr().cast::<i64>(), offsets.len())
-                };
-                self.intern_offsets_i64(raw, data, keys)
-            }
-            _ => unreachable!("unsupported offset width"),
+        match O::as_offset_slice(offsets) {
+            OffsetSlice::I32(raw) => self.intern_offsets_i32(raw, data, keys),
+            OffsetSlice::I64(raw) => self.intern_offsets_i64(raw, data, keys),
         }
     }
 
@@ -214,8 +202,8 @@ impl ByteDictionary {
         data: &[u8],
         keys: &mut Vec<u32>,
     ) -> Result<()> {
-        check_offsets(offsets, data)?;
-        self.intern_spans(Window::new(offsets), data, keys)
+        let spans = ByteSpans::try_offsets(offsets, data)?;
+        self.intern_spans(spans, keys)
     }
 
     #[inline(never)]
@@ -248,12 +236,17 @@ impl ByteDictionary {
                     *dst = (off - base) as i32;
                 }
                 i = end;
-                self.intern_spans(Window::new(&rebased[..=count]), &data[first..], keys)
+                let spans = ByteSpans::try_offsets(&rebased[..=count], &data[first..])?;
+                self.intern_spans(spans, keys)
             } else {
                 let len = (offsets[i + 1] - base) as usize;
                 i += 1;
                 match u32::try_from(len) {
-                    Ok(len_u32) => self.intern_spans(Pairs(&[[0, len_u32]]), &data[first..], keys),
+                    Ok(len_u32) => {
+                        let pairs = [[0, len_u32]];
+                        let spans = ByteSpans::try_pairs(&pairs, &data[first..])?;
+                        self.intern_spans(spans, keys)
+                    }
                     Err(_) => self.ensure_page(len.saturating_add(4)),
                 }
             };
@@ -273,11 +266,15 @@ impl ByteDictionary {
         data: &[u8],
         keys: &mut Vec<u32>,
     ) -> Result<()> {
-        check_pairs(pairs, data)?;
-        self.intern_spans(Pairs(pairs), data, keys)
+        let spans = ByteSpans::try_pairs(pairs, data)?;
+        self.intern_spans(spans, keys)
     }
 
-    fn intern_spans<S: Spans>(&mut self, spans: S, data: &[u8], keys: &mut Vec<u32>) -> Result<()> {
+    fn intern_spans<S: SpanSource>(
+        &mut self,
+        spans: ByteSpans<'_, S>,
+        keys: &mut Vec<u32>,
+    ) -> Result<()> {
         let n = spans.count();
         if n == 0 {
             return Ok(());
@@ -306,7 +303,7 @@ impl ByteDictionary {
                 self.ensure_page(bytes)?;
                 let out = &mut chunk_out[..chunk_len];
                 self.page.reserve(bytes);
-                let runs = looks_like_runs(spans, data);
+                let runs = looks_like_runs(spans);
 
                 // Short values are cheapest hashed and looked up in one pass, while long
                 // values hash faster in a loop of their own; tables that miss the cache need
@@ -318,43 +315,43 @@ impl ByteDictionary {
 
                 if short && !runs && !prefetch {
                     if self.sparse() {
-                        self.fused_block::<S, true>(spans, data, out);
+                        self.fused_block::<S, true>(spans, out);
                     } else {
-                        self.fused_block::<S, false>(spans, data, out);
+                        self.fused_block::<S, false>(spans, out);
                     }
-                    prev = Prev::after(spans, data);
-                } else if !runs && is_mid(spans, data_len) {
+                    prev = Prev::after(spans);
+                } else if !runs && let Some(mid) = try_mid_spans(spans, data_len) {
                     let far = self.buckets.len() * size_of::<Bucket>() + self.page.len()
                         > MID_PREFETCH_BYTES;
 
                     if far {
-                        self.mid_block::<S, true>(spans, data, out, s);
+                        self.mid_block::<S, true>(mid, out, s);
                     } else {
-                        self.mid_block::<S, false>(spans, data, out, s);
+                        self.mid_block::<S, false>(mid, out, s);
                     }
 
-                    prev = Prev::after(spans, data);
+                    prev = Prev::after(spans);
                 } else if !runs
                     && !short
-                    && spans.start_bound() + WIDE <= data.len()
                     && self.page.len() >= WIDE
+                    && let Some(wide) = spans.try_padded::<WIDE>()
                 {
-                    hash_block::<S, false>(seed, full, spans, data, s, &mut prev);
+                    hash_block::<S, false>(seed, full, spans, s, &mut prev);
                     if prefetch {
-                        self.wide_block::<S, true>(spans, data, out, s);
+                        self.wide_block::<S, true>(wide, out, s);
                     } else {
-                        self.wide_block::<S, false>(spans, data, out, s);
+                        self.wide_block::<S, false>(wide, out, s);
                     }
                 } else if runs {
-                    hash_block::<S, true>(seed, full, spans, data, s, &mut prev);
-                    self.probe_block::<S, true, false>(s, spans, data, out, &mut last);
+                    hash_block::<S, true>(seed, full, spans, s, &mut prev);
+                    self.probe_block::<S, true, false>(s, spans, out, &mut last);
                 } else {
-                    hash_block::<S, false>(seed, full, spans, data, s, &mut prev);
+                    hash_block::<S, false>(seed, full, spans, s, &mut prev);
 
                     if prefetch {
-                        self.probe_block::<S, false, true>(s, spans, data, out, &mut last);
+                        self.probe_block::<S, false, true>(s, spans, out, &mut last);
                     } else {
-                        self.probe_block::<S, false, false>(s, spans, data, out, &mut last);
+                        self.probe_block::<S, false, false>(s, spans, out, &mut last);
                     }
                 }
 
@@ -369,23 +366,18 @@ impl ByteDictionary {
     /// Writes the keys of the values of `spans` to `out`, hashing and looking up each
     /// value in one pass, for tables that stay in cache.
     #[inline(never)]
-    fn fused_block<S: Spans, const SPARSE: bool>(
+    fn fused_block<S: SpanSource, const SPARSE: bool>(
         &mut self,
-        spans: S,
-        data: &[u8],
+        spans: ByteSpans<'_, S>,
         out: &mut [u32],
     ) {
         let n = out.len();
-
-        // As in `hash_block`
-        let unchecked = spans.start_bound() + 16 <= data.len();
         let mut i = 0;
         while i < n {
-            i += self.fused_run::<S, SPARSE>(spans.sub(i, n), data, &mut out[i..], unchecked);
+            i += self.fused_run::<S, SPARSE>(spans.sub(i, n), &mut out[i..]);
 
             if i < n {
-                let (s, e) = spans.span(i);
-                let value = &data[s..e];
+                let value = spans.value(i);
                 let (h, word) = hash_bytes(value, &self.seed, self.full_hash);
                 out[i] = self.find_or_insert(tag(h, value.len()), word, value);
                 i += 1;
@@ -395,48 +387,63 @@ impl ByteDictionary {
 
     /// Like [`Self::find_run`], hashing each value first.
     #[inline(always)]
-    fn fused_run<S: Spans, const SPARSE: bool>(
+    fn fused_run<S: SpanSource, const SPARSE: bool>(
         &self,
-        spans: S,
-        data: &[u8],
+        spans: ByteSpans<'_, S>,
         out: &mut [u32],
-        unchecked: bool,
     ) -> usize {
-        let buckets = self.buckets.as_slice();
-        let shift = 32 - self.bits;
+        let table = Pow2Table::new(&self.buckets, self.bits, MIN_BITS, MAX_BITS);
         let (seed, full) = (self.seed, self.full_hash);
 
-        for (i, ((s, e), o)) in spans.iter().zip(out.iter_mut()).enumerate() {
-            let len = e - s;
-            let key = if len <= SHORT_LEN {
-                let (a, b) = if unchecked {
-                    // SAFETY: [invariant] `unchecked` certifies 16 readable bytes follow `s` in `data`.
-                    #[expect(unsafe_code)]
-                    let window = unsafe { &*data.as_ptr().add(s).cast::<[u8; 16]>() };
-                    short_words_window(window, len)
+        if let Some(padded) = spans.try_padded::<16>() {
+            return padded.try_for_each(|i, _s, window, value| {
+                let len = value.len();
+                let key = if len <= SHORT_LEN {
+                    let (a, b) = short_words_window(window, len);
+                    let tag = tag(hash_short(a, b, len, &seed), len);
+                    let b = table.get_u32(tag);
+                    if len <= INLINE_LEN {
+                        b.find_inline::<SPARSE>(tag, a)
+                    } else {
+                        self.find_long(b, tag, value)
+                    }
                 } else {
-                    short_words(data, s, len)
+                    let tag = tag(hash_long(value, &seed, full), len);
+                    self.find_long(table.get_u32(tag), tag, value)
                 };
+                match key {
+                    Some(k) => {
+                        out[i] = k;
+                        true
+                    }
+                    None => false,
+                }
+            });
+        }
+
+        spans.try_for_each(|i, _s, value| {
+            let len = value.len();
+            let key = if len <= SHORT_LEN {
+                let (a, b) = short_words(value, 0, len);
                 let tag = tag(hash_short(a, b, len, &seed), len);
-                let b = &buckets[(tag >> shift) as usize];
+                let b = table.get_u32(tag);
                 if len <= INLINE_LEN {
                     b.find_inline::<SPARSE>(tag, a)
                 } else {
-                    self.find_long(b, tag, &data[s..e])
+                    self.find_long(b, tag, value)
                 }
             } else {
-                let value = &data[s..e];
                 let tag = tag(hash_long(value, &seed, full), len);
-                self.find_long(&buckets[(tag >> shift) as usize], tag, value)
+                self.find_long(table.get_u32(tag), tag, value)
             };
-
             match key {
-                Some(k) => *o = k,
-                None => return i,
+                Some(k) => {
+                    out[i] = k;
+                    true
+                }
+                None => false,
             }
-        }
-
-        out.len()
+        })
     }
 
     /// Writes the keys of the values of `spans`, of [`MID_LENS`] bytes each, to `out`.
@@ -446,28 +453,25 @@ impl ByteDictionary {
     /// the tag and comparing the stored value run as three loops, each with a short
     /// chain of dependent loads.
     #[inline(never)]
-    fn mid_block<S: Spans, const PREFETCH: bool>(
+    fn mid_block<S: SpanSource, const PREFETCH: bool>(
         &mut self,
-        spans: S,
-        data: &[u8],
+        spans: MidSpans<'_, S>,
         out: &mut [u32],
         scratch: &mut Scratch,
     ) {
-        struct Runner<'a, S: Spans, const PREFETCH: bool> {
+        struct Runner<'a, S: SpanSource, const PREFETCH: bool> {
             dict: &'a mut ByteDictionary,
-            spans: S,
-            data: &'a [u8],
+            spans: MidSpans<'a, S>,
             out: &'a mut [u32],
             scratch: &'a mut Scratch,
         }
-        impl<S: Spans, const PREFETCH: bool> KernelRunner for Runner<'_, S, PREFETCH> {
+        impl<S: SpanSource, const PREFETCH: bool> KernelRunner for Runner<'_, S, PREFETCH> {
             type Output = ();
 
             #[inline(always)]
             fn run<C: CpuToken>(self, token: C) {
                 self.dict.mid_block_tier::<S, PREFETCH, C>(
                     self.spans,
-                    self.data,
                     self.out,
                     self.scratch,
                     token,
@@ -478,7 +482,6 @@ impl ByteDictionary {
             Runner::<S, PREFETCH> {
                 dict: self,
                 spans,
-                data,
                 out,
                 scratch,
             };
@@ -487,10 +490,9 @@ impl ByteDictionary {
     }
 
     #[inline(always)]
-    fn mid_block_tier<S: Spans, const PREFETCH: bool, C: CpuToken>(
+    fn mid_block_tier<S: SpanSource, const PREFETCH: bool, C: CpuToken>(
         &mut self,
-        spans: S,
-        data: &[u8],
+        spans: MidSpans<'_, S>,
         out: &mut [u32],
         Scratch { tags, words, .. }: &mut Scratch,
         token: C,
@@ -499,24 +501,18 @@ impl ByteDictionary {
         assert_eq!(spans.count(), n);
         let (tags, words) = (&mut tags[..n], &mut words[..n]);
         let seed = self.seed;
-        for ((s, e), t) in spans.iter().zip(tags.iter_mut()) {
+        let data = spans.data();
+        spans.zip_ends16_mut(tags, |s, span, slot| {
             if INPUT_PREFETCH && let Some(p) = data.get(s + INPUT_AHEAD) {
                 prefetch(p);
             }
-            let len = e - s;
-            debug_assert!(MID_LENS.contains(&len) && e <= data.len());
-            // SAFETY: [invariant] `check_offsets`/`check_pairs` verified `s <= e <= data.len()`
-            // and `is_mid` verified `len >= 16`, so 16 bytes at `s` and `e - 16` are in bounds.
-            #[expect(unsafe_code)]
-            let (head, tail) = unsafe {
-                let base = data.as_ptr();
-                (
-                    &*base.add(s).cast::<[u8; 16]>(),
-                    &*base.add(e - 16).cast::<[u8; 16]>(),
-                )
-            };
-            *t = tag(hash_head_tail(load16(head), load16(tail), len, &seed), len);
-        }
+            let len = span.len();
+            debug_assert!(MID_LENS.contains(&len));
+            *slot = tag(
+                hash_head_tail(load16(span.head()), load16(span.tail()), len, &seed),
+                len,
+            );
+        });
         probe_mid_tags::<PREFETCH>(&self.buckets, self.bits, tags, words, out);
         if PREFETCH {
             let page = self.page.as_slice();
@@ -526,39 +522,17 @@ impl ByteDictionary {
                 }
             }
         }
-        let dptr = data.as_ptr();
-        for (i, ((s, e), &word)) in spans.iter().zip(words.iter()).enumerate() {
-            let len = e - s;
+        let prefetch_dist = if PREFETCH { PREFETCH_DISTANCE } else { 0 };
+        let mut pos = 0usize;
+        while pos < n {
             let page = self.page.as_slice();
-            if PREFETCH
-                && let Some(&w) = words.get(i + PREFETCH_DISTANCE)
-                && let Some(p) = page.get(w as u32 as usize)
-            {
-                prefetch(p);
-            }
-            let (start, stored_len) = (word as u32 as usize, (word >> 32) as usize);
-            let eq = stored_len == len && {
-                let tail = len - 16;
-                debug_assert!(start + stored_len <= page.len() && e <= data.len());
-                // SAFETY: [invariant] `check_offsets`/`check_pairs` and `is_mid` guarantee
-                // `16 <= len <= 32` with `e <= data.len()`, and stored bucket words point to
-                // `stored_len == len` valid bytes in `self.page`.
-                #[expect(unsafe_code)]
-                let (ah, at, bh, bt) = unsafe {
-                    let a = dptr.add(s);
-                    let b = page.as_ptr().add(start);
-                    (
-                        &*a.cast::<[u8; 16]>(),
-                        &*a.add(tail).cast::<[u8; 16]>(),
-                        &*b.cast::<[u8; 16]>(),
-                        &*b.add(tail).cast::<[u8; 16]>(),
-                    )
-                };
+            pos += spans.verify_mid_run(pos, page, words, prefetch_dist, |ah, at, bh, bt| {
                 eq_mid_chunks(ah, at, bh, bt, token)
-            };
-            if !eq {
+            });
+            if pos < n {
                 // Lookups after an insert may have missed it, but no stored value moved
-                out[i] = self.find_or_insert(tags[i], 0, &data[s..e]);
+                out[pos] = self.find_or_insert(tags[pos], 0, spans.value(pos));
+                pos += 1;
             }
         }
     }
@@ -571,17 +545,15 @@ impl ByteDictionary {
     /// not branch. Every value of `spans` must have [`WIDE`] bytes of `data` from its
     /// start, and the page at least [`WIDE`] bytes.
     #[inline(never)]
-    fn wide_block<S: Spans, const PREFETCH: bool>(
+    fn wide_block<S: SpanSource, const PREFETCH: bool>(
         &mut self,
-        spans: S,
-        data: &[u8],
+        spans: PaddedSpans<'_, S, WIDE>,
         out: &mut [u32],
         Scratch { tags, words, found }: &mut Scratch,
     ) {
         let n = out.len();
         let (tags, words, found) = (&tags[..n], &words[..n], &mut found[..n]);
-        let buckets = self.buckets.as_slice();
-        let shift = 32 - self.bits;
+        let table = Pow2Table::new(&self.buckets, self.bits, MIN_BITS, MAX_BITS);
         for (i, ((&t, f), o)) in tags
             .iter()
             .zip(found.iter_mut())
@@ -589,9 +561,9 @@ impl ByteDictionary {
             .enumerate()
         {
             if PREFETCH && let Some(&t) = tags.get(i + PREFETCH_DISTANCE) {
-                prefetch(&buckets[(t >> shift) as usize]);
+                prefetch(table.get_u32(t));
             }
-            let b = &buckets[(t >> shift) as usize];
+            let b = table.get_u32(t);
             let l = b.find_tag(t);
             let lane = (l.wrapping_sub(1) as usize) & (LANES - 1);
             // A lane-less value gets no key, and a word that matches no value: an
@@ -600,8 +572,8 @@ impl ByteDictionary {
             *f = if l == 0 { 0 } else { b.words[lane] };
             *o = if l == 0 { NO_KEY } else { b.keys[lane] - 1 };
         }
-        for (i, (s, e)) in spans.iter().enumerate() {
-            let len = e - s;
+        spans.try_for_each(|i, _s, win, value| {
+            let len = value.len();
             let (t, f) = (tags[i], found[i]);
             let page = self.page.as_slice();
             if PREFETCH
@@ -617,23 +589,20 @@ impl ByteDictionary {
                 let (start, stored_len) = (f as u32 as usize, (f >> 32) as usize);
                 stored_len == len
                     && if len <= WIDE {
-                        start + WIDE <= page.len()
-                            && s + WIDE <= data.len()
-                            && masked_eq(
-                                data[s..s + WIDE].try_into().unwrap(),
-                                page[start..start + WIDE].try_into().unwrap(),
-                                len,
-                            )
+                        page.get(start..start + WIDE)
+                            .and_then(|s| s.first_chunk::<WIDE>())
+                            .is_some_and(|stored| masked_eq(win, stored, len))
                     } else {
                         page.get(start..start + len)
-                            .is_some_and(|p| bytes_eq(p, &data[s..e]))
+                            .is_some_and(|p| bytes_eq(p, value))
                     }
             };
             if !eq || out[i] == NO_KEY {
                 // Lookups after an insert may have missed it, but no stored value moved
-                out[i] = self.find_or_insert(t, words[i], &data[s..e]);
+                out[i] = self.find_or_insert(t, words[i], value);
             }
-        }
+            true
+        });
     }
 
     /// Key of the long `value` with `tag` if it is in bucket `b`'s highest lane with `tag`.
@@ -648,13 +617,12 @@ impl ByteDictionary {
         }
     }
 
-    /// Writes the keys of the values of `offsets`, given their tags and words, to `out`.
+    /// Writes the keys of the values of `spans`, given their tags and words, to `out`.
     #[inline(never)]
-    fn probe_block<S: Spans, const RUNS: bool, const PREFETCH: bool>(
+    fn probe_block<S: SpanSource, const RUNS: bool, const PREFETCH: bool>(
         &mut self,
         Scratch { tags, words, .. }: &Scratch,
-        spans: S,
-        data: &[u8],
+        spans: ByteSpans<'_, S>,
         out: &mut [u32],
         last: &mut u32,
     ) {
@@ -663,10 +631,9 @@ impl ByteDictionary {
         while i < n {
             let (t, w) = (&tags[i..n], &words[i..n]);
             let rest = spans.sub(i, n);
-            i += self.find_run::<S, RUNS, PREFETCH>(t, w, rest, data, &mut out[i..], last);
+            i += self.find_run::<S, RUNS, PREFETCH>(t, w, rest, &mut out[i..], last);
             if i < n {
-                let (s, e) = spans.span(i);
-                let value = &data[s..e];
+                let value = spans.value(i);
                 *last = self.find_or_insert(tags[i], words[i], value);
                 out[i] = *last;
                 i += 1;
@@ -959,8 +926,7 @@ impl ByteDictionary {
                 *w = 0;
             }
         }
-        let buckets = self.buckets.as_slice();
-        let shift = 32 - self.bits;
+        let table = Pow2Table::new(&self.buckets, self.bits, MIN_BITS, MAX_BITS);
         for (i, ((&t, f), o)) in tags
             .iter()
             .zip(found.iter_mut())
@@ -968,9 +934,9 @@ impl ByteDictionary {
             .enumerate()
         {
             if PREFETCH && let Some(&t) = tags.get(i + PREFETCH_DISTANCE) {
-                prefetch(&buckets[(t >> shift) as usize]);
+                prefetch(table.get_u32(t));
             }
-            let b = &buckets[(t >> shift) as usize];
+            let b = table.get_u32(t);
             let l = b.find_tag(t);
             let lane = (l.wrapping_sub(1) as usize) & (LANES - 1);
             *f = if l == 0 { 0 } else { b.words[lane] };
@@ -1128,33 +1094,36 @@ impl ByteDictionary {
     /// Looks up values in their home bucket while they are found there, writing their
     /// keys to `out`; returns how many were found.
     #[inline(always)]
-    fn find_run<S: Spans, const RUNS: bool, const PREFETCH: bool>(
+    fn find_run<S: SpanSource, const RUNS: bool, const PREFETCH: bool>(
         &self,
         tags: &[u32],
         words: &[u64],
-        spans: S,
-        data: &[u8],
+        spans: ByteSpans<'_, S>,
         out: &mut [u32],
         last: &mut u32,
     ) -> usize {
-        let buckets = self.buckets.as_slice();
-        let shift = 32 - self.bits;
+        let table = Pow2Table::new(&self.buckets, self.bits, MIN_BITS, MAX_BITS);
+        assert_eq!(tags.len(), spans.count());
+        assert_eq!(words.len(), spans.count());
+        assert_eq!(out.len(), spans.count());
 
-        for (i, ((&tag, &word), (s, e))) in tags.iter().zip(words).zip(spans.iter()).enumerate() {
+        spans.try_for_each(|i, _s, value| {
+            let tag = tags[i];
+            let word = words[i];
             if PREFETCH && let Some(&t) = tags.get(i + PREFETCH_DISTANCE) {
-                prefetch(&buckets[(t >> shift) as usize]);
+                prefetch(table.get_u32(t));
             }
 
             if RUNS && tag == SAME_AS_PREVIOUS {
                 out[i] = *last;
-                continue;
+                return true;
             }
 
-            let b = &buckets[(tag >> shift) as usize];
+            let b = table.get_u32(tag);
             let key = if tag & 0xF != LONG_CLASS {
                 b.find_inline::<false>(tag, word)
             } else {
-                self.find_long(b, tag, &data[s..e])
+                self.find_long(b, tag, value)
             };
 
             match key {
@@ -1163,12 +1132,11 @@ impl ByteDictionary {
                     if RUNS {
                         *last = k;
                     }
+                    true
                 }
-                None => return i,
+                None => false,
             }
-        }
-
-        tags.len()
+        })
     }
 
     /// Key of the value with `tag` and, if inline, zero-padded `word`, inserting it if new.
@@ -1286,21 +1254,21 @@ fn probe_mid_tags<const PREFETCH: bool>(
     words: &mut [u64],
     out: &mut [u32],
 ) {
-    let table = TableView::new(buckets, bits);
+    let table = Pow2Table::new(buckets, bits, MIN_BITS, MAX_BITS);
     let n = tags.len();
     let tags = &tags[..n];
     let (words, out) = (&mut words[..n], &mut out[..n]);
     if PREFETCH {
         for &t in &tags[..n.min(PREFETCH_DISTANCE)] {
-            prefetch(table.get(t));
+            prefetch(table.get_u32(t));
         }
     }
     for i in 0..n {
         if PREFETCH && let Some(&ahead) = tags.get(i + PREFETCH_DISTANCE) {
-            prefetch(table.get(ahead));
+            prefetch(table.get_u32(ahead));
         }
         let t = tags[i];
-        let b = table.get(t);
+        let b = table.get_u32(t);
         let l = b.find_tag(t);
         let lane = (l.wrapping_sub(1) as usize) & (LANES - 1);
         words[i] = if l == 0 { u64::MAX } else { b.words[lane] };
@@ -1332,16 +1300,15 @@ struct Prev {
 
 impl Prev {
     /// The last value of `spans`.
-    fn after<S: Spans>(spans: S, data: &[u8]) -> Self {
+    fn after<S: SpanSource>(spans: ByteSpans<'_, S>) -> Self {
         let mut p = Self::default();
 
-        if let Some(last) = spans.count().checked_sub(1) {
-            let (s, e) = spans.span(last);
-            let len = e - s;
+        if let Some((s, value)) = spans.last_value_with_start() {
+            let len = value.len();
             (p.len, p.start) = (len, s);
 
             if len <= SHORT_LEN {
-                (p.a, p.b) = short_words(data, s, len);
+                (p.a, p.b) = short_words(value, 0, len);
             }
         }
 
@@ -1360,62 +1327,85 @@ impl Default for Prev {
     }
 }
 
-/// Computes the tags and words of the values of `offsets`.
+/// Computes the tags and words of the values of `spans`.
 ///
 /// With `RUNS`, a value equal to the one before it gets [`SAME_AS_PREVIOUS`] instead,
 /// which skips its hash and lookup but costs a branch that only predicts well in runs.
 #[inline(never)]
-fn hash_block<S: Spans, const RUNS: bool>(
+fn hash_block<S: SpanSource, const RUNS: bool>(
     seed: &Seed,
     full: bool,
-    spans: S,
-    data: &[u8],
+    spans: ByteSpans<'_, S>,
     Scratch { tags, words, .. }: &mut Scratch,
     prev: &mut Prev,
 ) {
     let seed = *seed;
     let mut p = *prev;
-    // Every value starts at or before the bound, so if 16 bytes follow it, they follow
-    // every value
-    let unchecked = spans.start_bound() + 16 <= data.len();
-    for (((s, e), t), word) in spans.iter().zip(tags).zip(words) {
-        let len = e - s;
-        if len <= SHORT_LEN {
-            let (a, b) = if unchecked {
-                // SAFETY: [invariant] `unchecked` certifies 16 readable bytes follow `s` in `data`.
-                #[expect(unsafe_code)]
-                let window = unsafe { &*data.as_ptr().add(s).cast::<[u8; 16]>() };
-                short_words_window(window, len)
+    let data = spans.data();
+    let n = spans.count();
+    let (tags, words) = (&mut tags[..n], &mut words[..n]);
+    if let Some(padded) = spans.try_padded::<16>() {
+        padded.try_for_each(|i, s, window, value| {
+            let len = value.len();
+            if len <= SHORT_LEN {
+                let (a, b) = short_words_window(window, len);
+                if RUNS {
+                    if (len, a, b) == (p.len, p.a, p.b) {
+                        tags[i] = SAME_AS_PREVIOUS;
+                        return true;
+                    }
+                    (p.len, p.a, p.b) = (len, a, b);
+                }
+                tags[i] = tag(hash_short(a, b, len, &seed), len);
+                words[i] = a;
             } else {
-                short_words(data, s, len)
-            };
-            if RUNS {
-                if (len, a, b) == (p.len, p.a, p.b) {
-                    *t = SAME_AS_PREVIOUS;
-                    continue;
+                // As in `mid_block`, for the values that span cache lines
+                if INPUT_PREFETCH && let Some(p) = data.get(s + INPUT_AHEAD) {
+                    prefetch(p);
                 }
-                (p.len, p.a, p.b) = (len, a, b);
-            }
-            *t = tag(hash_short(a, b, len, &seed), len);
-            *word = a;
-        } else {
-            // As in `mid_block`, for the values that span cache lines
-            if INPUT_PREFETCH && let Some(p) = data.get(s + INPUT_AHEAD) {
-                prefetch(p);
-            }
-            let value = &data[s..e];
-            if RUNS {
-                if len == p.len && bytes_eq(value, &data[p.start..p.start + len]) {
-                    *t = SAME_AS_PREVIOUS;
-                    continue;
+                if RUNS {
+                    if len == p.len && bytes_eq(value, &data[p.start..p.start + len]) {
+                        tags[i] = SAME_AS_PREVIOUS;
+                        return true;
+                    }
+                    (p.len, p.start) = (len, s);
                 }
-                (p.len, p.start) = (len, s);
+                tags[i] = tag(hash_long(value, &seed, full), len);
             }
-            *t = tag(hash_long(value, &seed, full), len);
-        }
+            true
+        });
+    } else {
+        spans.try_for_each(|i, s, value| {
+            let len = value.len();
+            if len <= SHORT_LEN {
+                let (a, b) = short_words(value, 0, len);
+                if RUNS {
+                    if (len, a, b) == (p.len, p.a, p.b) {
+                        tags[i] = SAME_AS_PREVIOUS;
+                        return true;
+                    }
+                    (p.len, p.a, p.b) = (len, a, b);
+                }
+                tags[i] = tag(hash_short(a, b, len, &seed), len);
+                words[i] = a;
+            } else {
+                if INPUT_PREFETCH && let Some(p) = data.get(s + INPUT_AHEAD) {
+                    prefetch(p);
+                }
+                if RUNS {
+                    if len == p.len && bytes_eq(value, &data[p.start..p.start + len]) {
+                        tags[i] = SAME_AS_PREVIOUS;
+                        return true;
+                    }
+                    (p.len, p.start) = (len, s);
+                }
+                tags[i] = tag(hash_long(value, &seed, full), len);
+            }
+            true
+        });
     }
     if !RUNS {
-        p = Prev::after(spans, data);
+        p = Prev::after(spans);
     }
     *prev = p;
 }
@@ -1423,15 +1413,18 @@ fn hash_block<S: Spans, const RUNS: bool>(
 /// Lengths of the values that [`ByteDictionary::mid_block`] takes.
 const MID_LENS: std::ops::RangeInclusive<usize> = SHORT_LEN + 1..=32;
 
-/// Whether every value of `spans`, which hold `data_len` bytes, has [`MID_LENS`] bytes.
-fn is_mid<S: Spans>(spans: S, data_len: usize) -> bool {
+/// Upgrades `spans` to [`MidSpans`] if every value has length in [`MID_LENS`].
+fn try_mid_spans<S: SpanSource>(
+    spans: ByteSpans<'_, S>,
+    data_len: usize,
+) -> Option<MidSpans<'_, S>> {
     let n = spans.count();
 
     if data_len < MID_LENS.start() * n || data_len > MID_LENS.end() * n {
-        return false;
+        return None;
     }
 
-    spans.all_lens_in(*MID_LENS.start(), *MID_LENS.end())
+    spans.try_mid(*MID_LENS.start(), *MID_LENS.end())
 }
 
 /// The little-endian words of a 16-byte slice.
@@ -1444,7 +1437,7 @@ fn load16(w: &[u8; 16]) -> [u64; 2] {
 }
 
 /// Whether most values of a block equal the value before them, from a sample.
-fn looks_like_runs<S: Spans>(spans: S, data: &[u8]) -> bool {
+fn looks_like_runs<S: SpanSource>(spans: ByteSpans<'_, S>) -> bool {
     const SAMPLES: usize = 8;
     const MAX_MISSES: usize = SAMPLES - (SAMPLES * 3).div_ceil(4);
     let n = spans.count();
@@ -1457,9 +1450,9 @@ fn looks_like_runs<S: Spans>(spans: S, data: &[u8]) -> bool {
     let mut misses = 0usize;
     for k in 0..SAMPLES {
         let i = k * step;
-        let (s0, e0) = spans.span(i);
-        let (s1, e1) = spans.span(i + 1);
-        if e0 - s0 != e1 - s1 || !bytes_eq(&data[s0..e0], &data[s1..e1]) {
+        let a = spans.value(i);
+        let b = spans.value(i + 1);
+        if a.len() != b.len() || !bytes_eq(a, b) {
             misses += 1;
             if misses > MAX_MISSES {
                 return false;
@@ -1752,7 +1745,7 @@ mod tests {
             let buckets = dict.buckets.len();
             dict.clear_sparse();
             assert_eq!(dict.buckets.len(), buckets);
-            assert!(dict.buckets.iter().all(|b| b.tags == [0; LANES]));
+            assert!(dict.buckets.iter().all(|b| b.tags.0 == [0; LANES]));
             assert!(dict.is_empty() && dict.page_bytes().is_empty());
         }
         // Full hashing, and the table cleared in full when the values fill it. Under
@@ -1763,7 +1756,7 @@ mod tests {
         intern_all::<i32>(&mut dict, &mut model, &values, 0, 128);
         assert_findable(&dict);
         dict.clear_sparse();
-        assert!(dict.buckets.iter().all(|b| b.tags == [0; LANES]));
+        assert!(dict.buckets.iter().all(|b| b.tags.0 == [0; LANES]));
         let mut model = Model::new();
         // Under Miri a part of them
         let again = &values[..or_miri(values.len(), 100)];
@@ -2560,53 +2553,17 @@ mod tests {
 
     #[test]
     fn intern_spans_truncates_keys_on_error() {
-        #[derive(Clone, Copy)]
-        struct OverflowSpans {
-            start: usize,
-            end: usize,
-        }
-        impl super::Spans for OverflowSpans {
-            fn count(&self) -> usize {
-                self.end - self.start
-            }
-            fn span(&self, _i: usize) -> (usize, usize) {
-                (0, 0)
-            }
-            fn sub(&self, start: usize, end: usize) -> Self {
-                Self {
-                    start: self.start + start,
-                    end: self.start + end,
-                }
-            }
-            fn iter(&self) -> impl Iterator<Item = (usize, usize)> {
-                std::iter::repeat_n((0, 0), self.count())
-            }
-            fn data_len(&self) -> usize {
-                if self.start == 0 {
-                    0
-                } else {
-                    u32::MAX as usize
-                }
-            }
-            fn start_bound(&self) -> usize {
-                0
-            }
-        }
-
         let data = b"0123456789abcdef";
         let mut dict = ByteDictionary::new();
         let mut keys = vec![42u32, 99];
         assert!(
-            dict.intern_spans(OverflowSpans { start: 1, end: 5 }, data, &mut keys)
+            dict.intern_spans(ByteSpans::overflow_for_test(1, 5, data), &mut keys)
                 .is_err()
         );
         assert_eq!(keys, [42, 99]);
 
-        let multi_block = OverflowSpans {
-            start: 0,
-            end: super::BLOCK + 1,
-        };
-        assert!(dict.intern_spans(multi_block, data, &mut keys).is_err());
+        let multi_block = ByteSpans::overflow_for_test(0, super::BLOCK + 1, data);
+        assert!(dict.intern_spans(multi_block, &mut keys).is_err());
         assert_eq!(keys, [42, 99]);
     }
 

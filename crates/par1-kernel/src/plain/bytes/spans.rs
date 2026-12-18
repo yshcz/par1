@@ -324,6 +324,9 @@ mod sealed {
     impl Sealed for Pairs<'_> {}
 }
 
+#[cfg(test)]
+pub(crate) use sealed::Sealed as SealedSpan;
+
 /// Sealed marker implemented only for immutable offset/pair span views whose
 /// range invariants are verified once at construction.
 pub(crate) trait SpanSource: sealed::Sealed {}

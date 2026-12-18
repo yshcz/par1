@@ -145,6 +145,63 @@ impl<'a, T> InitCursor<'a, T> {
         self.len = end;
     }
 
+    /// Appends up to `max_count` elements produced by `f(i)` while `f(i)` returns `Some(v)`.
+    #[inline(always)]
+    #[expect(
+        unsafe_code,
+        reason = "pointer writes inside entry-checked MaybeUninit tail"
+    )]
+    pub(crate) fn write_while(
+        &mut self,
+        max_count: usize,
+        mut f: impl FnMut(usize) -> Option<T>,
+    ) -> usize {
+        let start = self.len;
+        assert!(max_count <= self.buf.len() - start, "write_while overflow");
+        // SAFETY: [local] `start <= self.buf.len()` and `max_count <= self.buf.len() - start`.
+        let dst = unsafe { self.buf.as_mut_ptr().add(start) };
+        let mut i = 0usize;
+        while i < max_count
+            && let Some(v) = f(i)
+        {
+            // SAFETY: [local] `i < max_count <= self.buf.len() - start`.
+            unsafe { dst.add(i).write(MaybeUninit::new(v)) };
+            i += 1;
+        }
+        self.len = start + i;
+        i
+    }
+
+    /// Mutably borrows the last `count` already-initialized elements of `self`.
+    #[inline(always)]
+    #[expect(
+        unsafe_code,
+        reason = "borrow initialized cursor tail as initialized slice"
+    )]
+    pub(crate) fn tail_mut(&mut self, count: usize) -> &mut [T] {
+        assert!(count <= self.len, "tail_mut past initialized prefix");
+        let start = self.len - count;
+        // SAFETY: [invariant] slots `start..self.len` were initialized through this cursor.
+        unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().add(start).cast(), count) }
+    }
+
+    /// Reserves an exact `count`-slot local sub-cursor, runs `f(&mut sub)`,
+    /// asserts every slot was initialized on `Ok`, and commits `self.len` once.
+    /// Keeping `sub` local avoids escaping `self`'s cursor pointer across cold
+    /// fallback calls inside `f`.
+    #[inline(always)]
+    pub(crate) fn try_write_window<E>(
+        &mut self,
+        count: usize,
+        f: impl FnOnce(&mut InitCursor<'_, T>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let end = self.len.checked_add(count).expect("window overflow");
+        let (written, ()) = try_run_sub(&mut self.buf[self.len..end], f)?;
+        assert_eq!(written, count);
+        self.len = end;
+        Ok(())
+    }
+
     /// Appends `count` fixed-size arrays produced by `f(0..count)` with a
     /// single entry bounds check and register-local write pointer.
     #[inline(always)]

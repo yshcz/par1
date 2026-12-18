@@ -12,7 +12,7 @@ const WIDE_MIN_BITS: u32 = 6;
 /// Open-addressing table indexing fixed-width values longer than 16 bytes
 /// stored contiguously in a caller-owned PLAIN dictionary `page`.
 #[derive(Debug)]
-pub struct WideTable {
+pub struct WideDictionary {
     /// Key plus one per slot (`0` if empty); load factor stays at or below 0.5.
     slots: Vec<u32>,
     bits: u32,
@@ -20,13 +20,13 @@ pub struct WideTable {
     max_probe: usize,
 }
 
-impl Default for WideTable {
+impl Default for WideDictionary {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl WideTable {
+impl WideDictionary {
     /// Creates an empty table with a randomized hash multiplier.
     #[must_use]
     pub fn new() -> Self {

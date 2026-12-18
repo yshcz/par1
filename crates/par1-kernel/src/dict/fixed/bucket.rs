@@ -1,5 +1,7 @@
 //! Cache-line-aligned fixed-width hash buckets with SIMD lane lookup.
 
+use crate::dict::Aligned16;
+
 pub(super) const MIN_BITS: u32 = 4;
 
 /// Keys plus one fit in a `u32` with at most `2^29` buckets of at most 8 slots, half used.
@@ -9,37 +11,6 @@ pub(super) const MAX_BITS: u32 = if usize::BITS >= 64 {
     usize::BITS - 7
 };
 
-/// Validated power-of-two bucket slice indexed by the top `bits` of a 64-bit hash.
-#[derive(Clone, Copy)]
-pub(super) struct TableView<'a, B> {
-    buckets: &'a [B],
-    shift: u32,
-}
-
-impl<'a, B> TableView<'a, B> {
-    /// Creates a view after verifying `buckets.len() == 1 << bits` for a valid shift.
-    #[inline(always)]
-    pub(super) fn new(buckets: &'a [B], bits: u32) -> Self {
-        assert!((MIN_BITS..=MAX_BITS).contains(&bits) && buckets.len() == 1usize << bits);
-        Self {
-            buckets,
-            shift: 64 - bits,
-        }
-    }
-
-    /// Bucket addressed by the top bits of `hash`.
-    #[inline(always)]
-    pub(super) fn get(self, hash: u64) -> &'a B {
-        let idx = (hash >> self.shift) as usize;
-        // SAFETY: [invariant] `Self::new` verified `buckets.len() == 1 << (64 - shift)`
-        // with `shift <= 64 - MIN_BITS`, so `hash >> shift < buckets.len()`.
-        #[expect(unsafe_code)]
-        unsafe {
-            self.buckets.get_unchecked(idx)
-        }
-    }
-}
-
 /// One cache line of hash table slots, filled in lane order.
 ///
 /// A slot holds a value and its key plus one; empty slots hold zeros. At most one
@@ -48,8 +19,8 @@ impl<'a, B> TableView<'a, B> {
 #[derive(Debug, Clone, Copy)]
 #[repr(C, align(64))]
 pub struct Bucket<V, const L: usize> {
-    values: [V; L],
-    keys: [u32; L],
+    values: Aligned16<[V; L]>,
+    keys: Aligned16<[u32; L]>,
 }
 
 /// The operations of a [`Bucket`] of values `K`.
@@ -78,8 +49,8 @@ macro_rules! lanes {
         impl Default for Bucket<$v, $l> {
             fn default() -> Self {
                 Self {
-                    values: [0; $l],
-                    keys: [0; $l],
+                    values: Aligned16([0; $l]),
+                    keys: Aligned16([0; $l]),
                 }
             }
         }
@@ -95,7 +66,7 @@ macro_rules! lanes {
             #[inline(always)]
             fn find_portable(&self, v: $v) -> u32 {
                 (0..$l).fold(0, |a, l| {
-                    a | (self.keys[l] & u32::from(self.values[l] == v).wrapping_neg())
+                    a | (self.keys.0[l] & u32::from(self.values.0[l] == v).wrapping_neg())
                 })
             }
         }
@@ -124,24 +95,24 @@ macro_rules! lanes {
 
             #[inline(always)]
             fn used(&self) -> usize {
-                self.keys.iter().map(|&k| usize::from(k != 0)).sum()
+                self.keys.0.iter().map(|&k| usize::from(k != 0)).sum()
             }
 
             #[inline(always)]
             fn get(&self, l: usize) -> ($v, u32) {
-                (self.values[l], self.keys[l])
+                (self.values.0[l], self.keys.0[l])
             }
 
             #[inline(always)]
             fn set(&mut self, l: usize, v: $v, key: u32) {
-                self.values[l] = v;
-                self.keys[l] = key;
+                self.values.0[l] = v;
+                self.keys.0[l] = key;
             }
 
             fn remove(&mut self, v: $v) -> bool {
                 for l in 0..$l {
-                    if self.keys[l] != 0 && self.values[l] == v {
-                        (self.values[l], self.keys[l]) = (0, 0);
+                    if self.keys.0[l] != 0 && self.values.0[l] == v {
+                        (self.values.0[l], self.keys.0[l]) = (0, 0);
                         return true;
                     }
                 }
@@ -158,8 +129,8 @@ lanes!(u64, 4);
 impl Default for Bucket<u128, 3> {
     fn default() -> Self {
         Self {
-            values: [0; 3],
-            keys: [0; 3],
+            values: Aligned16([0; 3]),
+            keys: Aligned16([0; 3]),
         }
     }
 }
@@ -175,7 +146,7 @@ impl Bucket<u128, 3> {
     #[inline(always)]
     fn find_portable(&self, v: u128) -> u32 {
         (0..3).fold(0, |a, l| {
-            a | (self.keys[l] & u32::from(self.values[l] == v).wrapping_neg())
+            a | (self.keys.0[l] & u32::from(self.values.0[l] == v).wrapping_neg())
         })
     }
 }
@@ -204,24 +175,24 @@ impl Lanes<u128> for Bucket<u128, 3> {
 
     #[inline(always)]
     fn used(&self) -> usize {
-        self.keys.iter().map(|&k| usize::from(k != 0)).sum()
+        self.keys.0.iter().map(|&k| usize::from(k != 0)).sum()
     }
 
     #[inline(always)]
     fn get(&self, l: usize) -> (u128, u32) {
-        (self.values[l], self.keys[l])
+        (self.values.0[l], self.keys.0[l])
     }
 
     #[inline(always)]
     fn set(&mut self, l: usize, v: u128, key: u32) {
-        self.values[l] = v;
-        self.keys[l] = key;
+        self.values.0[l] = v;
+        self.keys.0[l] = key;
     }
 
     fn remove(&mut self, v: u128) -> bool {
         for l in 0..3 {
-            if self.keys[l] != 0 && self.values[l] == v {
-                (self.values[l], self.keys[l]) = (0, 0);
+            if self.keys.0[l] != 0 && self.values.0[l] == v {
+                (self.values.0[l], self.keys.0[l]) = (0, 0);
                 return true;
             }
         }
@@ -283,10 +254,10 @@ fn find_u32x8_neon(values: &[u32; 8], keys: &[u32; 8], v: u32) -> u32 {
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 impl Bucket<u32, 8> {
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "baseline NEON target_feature dispatch")]
     fn find_neon(&self, v: u32) -> u32 {
         // SAFETY: [cpu-feature] NEON is part of the aarch64 baseline.
-        unsafe { find_u32x8_neon(&self.values, &self.keys, v) }
+        unsafe { find_u32x8_neon(&self.values.0, &self.keys.0, v) }
     }
 }
 
@@ -311,11 +282,18 @@ fn find_u64x4_neon(values: &[u64; 4], keys: &[u32; 4], v: u64) -> u32 {
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 impl Bucket<u64, 4> {
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "baseline NEON target_feature dispatch")]
     fn find_neon(&self, v: u64) -> u32 {
         // SAFETY: [cpu-feature] NEON is part of the aarch64 baseline.
-        unsafe { find_u64x4_neon(&self.values, &self.keys, v) }
+        unsafe { find_u64x4_neon(&self.values.0, &self.keys.0, v) }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+#[inline]
+fn load_u128_sse2(v: u128) -> std::arch::x86_64::__m128i {
+    std::arch::x86_64::_mm_set_epi64x((v >> 64) as i64, v as i64)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -324,22 +302,10 @@ impl Bucket<u64, 4> {
 fn find_u32x8_sse2(bucket: &Bucket<u32, 8>, v: u32) -> u32 {
     use std::arch::x86_64::*;
 
-    const {
-        assert!(align_of::<Bucket<u32, 8>>() >= 16);
-        assert!(std::mem::offset_of!(Bucket<u32, 8>, values) == 0);
-        assert!(std::mem::offset_of!(Bucket<u32, 8>, keys) == 32);
-    }
-    // SAFETY: [invariant] `Bucket<u32, 8>` is `repr(C, align(64))` with `values` at
-    // offset 0 and `keys` at offset 32, so all four 16-byte halves are 16-byte aligned.
-    #[expect(unsafe_code)]
-    let (v0, v1, k0, k1) = unsafe {
-        (
-            _mm_load_si128(bucket.values.as_ptr().cast()),
-            _mm_load_si128(bucket.values[4..].as_ptr().cast()),
-            _mm_load_si128(bucket.keys.as_ptr().cast()),
-            _mm_load_si128(bucket.keys[4..].as_ptr().cast()),
-        )
-    };
+    let v0 = bucket.values.load_m128i::<0>();
+    let v1 = bucket.values.load_m128i::<1>();
+    let k0 = bucket.keys.load_m128i::<0>();
+    let k1 = bucket.keys.load_m128i::<1>();
     let d = _mm_set1_epi32(v.cast_signed());
     let m0 = _mm_and_si128(_mm_cmpeq_epi32(v0, d), k0);
     let m1 = _mm_and_si128(_mm_cmpeq_epi32(v1, d), k1);
@@ -349,7 +315,7 @@ fn find_u32x8_sse2(bucket: &Bucket<u32, 8>, v: u32) -> u32 {
 #[cfg(target_arch = "x86_64")]
 impl Bucket<u32, 8> {
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
     fn find_sse2(&self, v: u32) -> u32 {
         // SAFETY: [cpu-feature] SSE2 is part of the x86_64 baseline.
         unsafe { find_u32x8_sse2(self, v) }
@@ -363,21 +329,9 @@ impl Bucket<u32, 8> {
 fn find_u64x4_sse2(bucket: &Bucket<u64, 4>, v: u64) -> u32 {
     use std::arch::x86_64::*;
 
-    const {
-        assert!(align_of::<Bucket<u64, 4>>() >= 16);
-        assert!(std::mem::offset_of!(Bucket<u64, 4>, values) == 0);
-        assert!(std::mem::offset_of!(Bucket<u64, 4>, keys) == 32);
-    }
-    // SAFETY: [invariant] `Bucket<u64, 4>` is `repr(C, align(64))` with `values` at
-    // offset 0 (32 bytes) and `keys` at offset 32 (16 bytes), all 16-byte aligned.
-    #[expect(unsafe_code)]
-    let (v0, v1, k) = unsafe {
-        (
-            _mm_load_si128(bucket.values.as_ptr().cast()),
-            _mm_load_si128(bucket.values[2..].as_ptr().cast()),
-            _mm_load_si128(bucket.keys.as_ptr().cast()),
-        )
-    };
+    let v0 = bucket.values.load_m128i::<0>();
+    let v1 = bucket.values.load_m128i::<1>();
+    let k = bucket.keys.load_m128i::<0>();
     let d = _mm_set1_epi64x(v.cast_signed());
     let e0 = _mm_castsi128_ps(_mm_cmpeq_epi32(v0, d));
     let e1 = _mm_castsi128_ps(_mm_cmpeq_epi32(v1, d));
@@ -391,7 +345,7 @@ fn find_u64x4_sse2(bucket: &Bucket<u64, 4>, v: u64) -> u32 {
 #[cfg(target_arch = "x86_64")]
 impl Bucket<u64, 4> {
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
     fn find_sse2(&self, v: u64) -> u32 {
         // SAFETY: [cpu-feature] SSE2 is part of the x86_64 baseline.
         unsafe { find_u64x4_sse2(self, v) }
@@ -404,22 +358,11 @@ impl Bucket<u64, 4> {
 fn find_u128x3_sse2(bucket: &Bucket<u128, 3>, v: u128) -> u32 {
     use std::arch::x86_64::*;
 
-    const {
-        assert!(align_of::<Bucket<u128, 3>>() >= 16);
-        assert!(std::mem::offset_of!(Bucket<u128, 3>, values) == 0);
-    }
-    let keys = bucket.keys.map(u32::cast_signed);
-    // SAFETY: [invariant] `Bucket<u128, 3>` is `repr(C, align(64))` with all three
-    // 16-byte values aligned to 16 bytes from offset 0.
-    #[expect(unsafe_code)]
-    let (v0, v1, v2) = unsafe {
-        (
-            _mm_load_si128(bucket.values.as_ptr().cast()),
-            _mm_load_si128(bucket.values[1..].as_ptr().cast()),
-            _mm_load_si128(bucket.values[2..].as_ptr().cast()),
-        )
-    };
-    let d = _mm_set_epi64x((v >> 64) as i64, v as i64);
+    let k = bucket.keys.0;
+    let v0 = bucket.values.load_m128i::<0>();
+    let v1 = bucket.values.load_m128i::<1>();
+    let v2 = bucket.values.load_m128i::<2>();
+    let d = load_u128_sse2(v);
     let e0 = _mm_cmpeq_epi32(v0, d);
     let e1 = _mm_cmpeq_epi32(v1, d);
     let e2 = _mm_cmpeq_epi32(v2, d);
@@ -432,14 +375,19 @@ fn find_u128x3_sse2(bucket: &Bucket<u128, 3>, v: u128) -> u32 {
     let m = _mm_cmpeq_epi32(packed, _mm_set1_epi32(-1));
     or_lanes(_mm_and_si128(
         m,
-        _mm_set_epi32(0, keys[2], keys[1], keys[0]),
+        _mm_set_epi32(
+            0,
+            k[2].cast_signed(),
+            k[1].cast_signed(),
+            k[0].cast_signed(),
+        ),
     ))
 }
 
 #[cfg(target_arch = "x86_64")]
 impl Bucket<u128, 3> {
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
     fn find_sse2(&self, v: u128) -> u32 {
         // SAFETY: [cpu-feature] SSE2 is part of the x86_64 baseline.
         unsafe { find_u128x3_sse2(self, v) }
@@ -488,10 +436,10 @@ fn find_u128x3_neon(values: &[u128; 3], keys: &[u32; 3], v: u128) -> u32 {
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 impl Bucket<u128, 3> {
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "baseline NEON target_feature dispatch")]
     fn find_neon(&self, v: u128) -> u32 {
         // SAFETY: [cpu-feature] NEON is part of the aarch64 baseline.
-        unsafe { find_u128x3_neon(&self.values, &self.keys, v) }
+        unsafe { find_u128x3_neon(&self.values.0, &self.keys.0, v) }
     }
 }
 
@@ -518,30 +466,32 @@ mod tests {
 
     /// The stand-in Miri runs for `vpminq_u32` agrees with it on every pair of
     /// vectors of 0 and all-ones lanes.
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
     #[test]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "test invokes baseline NEON intrinsics directly")]
     fn min_masks_pairwise_matches_vpminq_u32() {
-        use std::arch::aarch64::{uint32x4_t, vld1q_u32, vpminq_u32, vst1q_u32};
+        use std::arch::aarch64::{uint32x4_t, vgetq_lane_u64, vpminq_u32, vreinterpretq_u64_u32};
+
+        #[target_feature(enable = "neon")]
+        fn unpack(x: uint32x4_t) -> [u32; 4] {
+            let q = vreinterpretq_u64_u32(x);
+            let (lo, hi) = (vgetq_lane_u64::<0>(q), vgetq_lane_u64::<1>(q));
+            [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]
+        }
 
         let mask = |bits: u32| -> uint32x4_t {
             let lanes: [u32; 4] =
                 std::array::from_fn(|l| if bits & (1 << l) != 0 { u32::MAX } else { 0 });
-            // SAFETY: [local] `lanes` is four initialized `u32` values.
-            unsafe { vld1q_u32(lanes.as_ptr()) }
-        };
-        let lanes = |x: uint32x4_t| {
-            let mut lanes = [0u32; 4];
-            // SAFETY: [local] `lanes` holds four writable `u32` slots.
-            unsafe { vst1q_u32(lanes.as_mut_ptr(), x) };
-            lanes
+            // SAFETY: [cpu-feature] NEON is part of the aarch64 baseline.
+            unsafe { load_u32x4(&lanes) }
         };
 
         for bits in 0..1 << 8 {
             let (a, b) = (mask(bits & 0xf), mask(bits >> 4));
             // SAFETY: [cpu-feature] NEON is part of the aarch64 baseline.
-            let (actual, native) = unsafe { (min_masks_pairwise(a, b), vpminq_u32(a, b)) };
-            assert_eq!(lanes(actual), lanes(native), "{bits:08b}");
+            let (actual, native) =
+                unsafe { (unpack(min_masks_pairwise(a, b)), unpack(vpminq_u32(a, b))) };
+            assert_eq!(actual, native, "{bits:08b}");
         }
     }
 
