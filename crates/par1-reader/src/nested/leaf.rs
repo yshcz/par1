@@ -65,7 +65,7 @@ use super::cost::{
     CostTables, Costs, Ends, MAX_LEVEL_BITS, RowEnd, SCAN_CHUNK, Scanned, too_many_rows,
 };
 pub(crate) use super::cost::{LevelCost, ROW_END_BITS};
-use super::mask_proj::{
+use super::level_walk::{
     LevelBlock, LevelWalk, LevelWalkSink, SCAN_BLOCK, or_bits_at, pack_levels,
     rows_before_zero_word,
 };
@@ -557,7 +557,7 @@ struct SelectedWindow {
     rows: usize,
     /// Estimated retained bytes accumulated across runs of the active window.
     retained_bytes: u64,
-    /// Whether [`RepeatedLeaf::levels`] serves from this window instead of
+    /// Whether [`NestedLeaf::levels`] serves from this window instead of
     /// `ahead`.
     active: bool,
     buf_mode: BufMode,

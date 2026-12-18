@@ -2,15 +2,10 @@
 //! avoid rescanning packed bitmaps on targets without baseline hardware
 //! `popcnt`.
 
-use std::ops::Range;
-
 use par1_format::errors::Result;
-use par1_ir::bit::WordMask;
 use par1_ir::buffer::ColumnPool;
 use par1_ir::{BitBuilder, BitSlice, Validity};
 use par1_kernel::bitpack::low_bits;
-
-use crate::selection::MaskSlice;
 
 enum LazyValidityState {
     AllValid { len: usize, spare: Option<Vec<u8>> },
@@ -254,21 +249,6 @@ fn rows_for(mask: BitSlice<'_>, t: usize) -> usize {
         left -= ones;
     }
     len
-}
-
-/// Builds the tightened [`WordMask`] enclosing every set bit of `vals` and
-/// reuses its cached popcount so selective decoders do not rescan words on
-/// targets without baseline hardware `popcnt`.
-#[inline]
-pub(super) fn selected_word_mask<'a>(
-    vals: &MaskSlice<'a>,
-) -> Result<Option<(Range<usize>, WordMask<'a>)>> {
-    let Some(bounds) = vals.selected_bounds() else {
-        return Ok(None);
-    };
-    let mask =
-        WordMask::try_new(vals.words(), vals.bit_offset() + bounds.start, bounds.len())?.verify();
-    Ok(Some((bounds, mask)))
 }
 
 #[cfg(test)]

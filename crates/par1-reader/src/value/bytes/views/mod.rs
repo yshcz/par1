@@ -351,7 +351,6 @@ impl Views {
 }
 
 impl ValueDecoder for Views {
-    type Dict = ViewDictionary;
     type Encoded = IndicesState<ViewDictionary>;
     type Other = ByteValuesState;
 

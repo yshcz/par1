@@ -35,7 +35,8 @@ fn read_word_at(words: &[u64], bit_offset: usize, len: usize, rel: usize) -> (u6
     ((lo | hi) & mask, width)
 }
 
-/// Zero-allocation bit-sliced view over a [`WindowSelection::Mask`]'s packed
+/// Zero-allocation bit-sliced view over a
+/// [`WindowSelection::Mask`](super::WindowSelection::Mask)'s packed
 /// 64-bit words for per-page selective decoding.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MaskSlice<'a> {

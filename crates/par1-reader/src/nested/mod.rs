@@ -10,8 +10,7 @@
 //! a page can claim billions of them: the batch size alone does not bound
 //! the memory of a batch. Its rows are fixed before any value is decoded
 //! ([`plan_rows`]): every leaf of the nested columns of the batch decodes the
-//! levels of the rows to come into a buffer it keeps (see
-//! `NestedLeafDecoder::extend_uncompacted`), the batch takes the most rows
+//! levels of the rows to come into a buffer it keeps, the batch takes the most rows
 //! whose estimate, summed over the leaves, is within a soft target, and
 //! every column, nested or flat, reads that many rows. Levels decoded past
 //! the batch stay buffered for the next ones: each level is decoded once.
@@ -75,7 +74,7 @@
 mod assemble;
 mod cost;
 pub(crate) mod leaf;
-mod mask_proj;
+mod level_walk;
 mod page_queue;
 
 #[cfg(test)]
@@ -282,7 +281,9 @@ fn bad_tree(field: &ParquetField) -> ParquetError {
 impl NestedField {
     /// The tree of the top-level field `field`.
     ///
-    /// Fails on levels deeper than 255 ([`ParquetError::NYI`]) and on a tree
+    /// Fails on levels deeper than 255
+    /// ([`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI))
+    /// and on a tree
     /// whose levels do not nest: a list one repetition level below its slot,
     /// a child's slots at its parent's levels.
     pub(crate) fn new(field: &ParquetField) -> Result<Self> {
@@ -1135,7 +1136,7 @@ impl NestedDecoder {
         #[cfg(test)]
         let converter = ArrowColumnConverter::new(
             par1_arrow::convert::type_to_arrow(field.root.field.data_type())
-                .expect("decoder target has an Arrow representation"),
+                .expect("test target converts to Arrow"),
         );
         Self {
             field,

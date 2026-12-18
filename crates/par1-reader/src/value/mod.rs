@@ -1,7 +1,8 @@
 //! Value-decoding contracts ([`ValueDecoder`]), encoding families ([`fixed`],
 //! [`bytes`], [`dict`]), page-local selection extents ([`extent`]), dictionary
-//! filter contracts ([`dict_filter`]), and `(PhysicalType, IrType)` decoder
-//! construction ([`factory`]) shared by [`crate::leaf`] and [`crate::nested`].
+//! filter and scan helpers ([`dict_filter`], [`dict_scan`]), validity helpers
+//! ([`validity`]), and `(PhysicalType, IrType)` decoder construction
+//! ([`factory`]) shared by [`crate::leaf`] and [`crate::nested`].
 
 pub(crate) mod bytes;
 pub(crate) mod dict;
@@ -18,10 +19,10 @@ pub(crate) use factory::{
     ChunkMeta, ChunkOptions, DEFAULT_MAX_ROW_BYTES, PlainFixedKind, build_decoder, open_pages,
     open_sparse_pages,
 };
-use validity::selected_word_mask;
 pub(crate) use validity::{LazyValidity, Slots};
 
 use std::any::Any;
+use std::ops::Range;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
@@ -40,7 +41,7 @@ use par1_kernel::levels::{BoundLevel, Checkpoint};
 use par1_kernel::rle::{BoundHybrid, BoundRleBool, HybridState, RleBoolState};
 
 use crate::page::{DataHeader, DecompressingPage, DictionaryHeader, Page, PageBuffer, Pages};
-use crate::selection::{MaskSlice, for_each_nullable_chunk};
+use crate::selection::{MaskSlice, NullableChunkOp, NullableWord, for_each_nullable_chunk};
 use dict_filter::{DictFilterState, DictSelectCtl};
 use dict_scan::{DictMatchCtl, match_dict_extent};
 use extent::PageExtent;
@@ -1277,16 +1278,13 @@ pub(crate) struct DecodeCtl<'a> {
     pub(crate) batch: &'a mut Batch,
 }
 
-/// Decoding of the values of a column of one physical type to one Arrow
-/// type: the buffers of the batch being built, and how each encoding of a
-/// page appends to them.
+/// Decoding of the values of a column of one physical type to one IR type:
+/// the buffers of the batch being built, and how each encoding of a page
+/// appends to them.
 ///
 /// Every method appends to the batch's buffers and advances `values`; on an
 /// error the reader is not used again, so neither needs restoring.
 pub(crate) trait ValueDecoder: Send + 'static {
-    /// The decoded dictionary page, for a decoder whose other encoding is
-    /// the dictionary.
-    type Dict: Send + Sync + 'static;
     /// Lifetime-free state for the decoder's encoding besides PLAIN.
     type Encoded: DecoderState;
     /// Lifetime-free state for the DELTA encodings and BYTE_STREAM_SPLIT that
@@ -1317,8 +1315,8 @@ pub(crate) trait ValueDecoder: Send + 'static {
 
     /// Appends `n` slots of the next `n` values; returns how many it took,
     /// fewer than `n` only if 32-bit offsets would overflow, the batch
-    /// reached its cap on value bytes, or (for a flat leaf read as an
-    /// Arrow dictionary) the batch holds slots of another kind of page,
+    /// reached its cap on value bytes, or (for a flat leaf read as a
+    /// dictionary column) the batch holds slots of another kind of page,
     /// with exactly those values consumed.
     fn dense(
         &mut self,
@@ -1373,10 +1371,10 @@ pub(crate) trait ValueDecoder: Send + 'static {
         false
     }
 
-    /// Evaluates the cached dictionary predicate on the next `ctx.rows` rows
+    /// Evaluates the cached dictionary predicate on the next `ctl.rows` rows
     /// of a dictionary-encoded `values` stream, appending the evaluation mask
-    /// to `ctx.out_mask` and gathering only surviving values directly into
-    /// `self` and `ctx.batch` in a single pass.
+    /// to `ctl.out_mask` and gathering only surviving values directly into
+    /// `self` and `ctl.batch` in a single pass.
     ///
     /// Returns `Ok(true)` if handled, or `Ok(false)` with zero state modified
     /// if this decoder or page does not support fused dictionary selection.
@@ -1443,13 +1441,15 @@ pub(crate) trait ValueDecoder: Send + 'static {
     }
 
     /// Whether this decoder supports resolving sparse dictionary keys directly
-    /// from a raw `PLAIN` dictionary page without materializing `Self::Dict`.
+    /// from a raw `PLAIN` dictionary page without materializing a full decoded
+    /// dictionary.
     fn supports_sparse_dict(&self) -> bool {
         false
     }
 
     /// Resolves `keys` (valid dictionary indices for `slots` output slots)
-    /// directly from `dict_header` without populating `Dictionary::decoded`.
+    /// directly from `dict_header` without populating the chunk's
+    /// [`Dictionary`] cache.
     /// When `slots_validity` is `Some(mask)`, `mask` holds `slots` validity
     /// bits with `keys.len()` set bits; when `None`, all `slots == keys.len()`
     /// slots are valid.
@@ -1465,9 +1465,10 @@ pub(crate) trait ValueDecoder: Send + 'static {
         unreachable!("resolve_sparse_dict called when supports_sparse_dict is false")
     }
 
-    /// Materializes or reuses `dictionary.decoded` and gathers `keys` (valid
-    /// dictionary indices for `slots` output slots) from the cached dictionary
-    /// without re-decompressing the dictionary page on subsequent batches.
+    /// Materializes or reuses `dictionary`'s cached entries and gathers `keys`
+    /// (valid dictionary indices for `slots` output slots) from the cached
+    /// dictionary without re-decompressing the dictionary page on subsequent
+    /// batches.
     fn gather_sparse_dict_cached(
         &mut self,
         _pages: &mut Pages,
@@ -1592,6 +1593,28 @@ fn nth_set_in_words(words: &[u64], lens: &[u8], mut n: usize) -> usize {
     unreachable!("nth_set_in_words index out of bounds")
 }
 
+struct CollectNullableWindowOp<'a> {
+    val_bits: &'a mut StackBits<MASKED_CHUNK_WORDS>,
+    slot_bits: &'a mut StackBits<MASKED_CHUNK_WORDS>,
+    row_sel_valid: &'a mut [u64; MASKED_CHUNK_WORDS],
+    word_idx: usize,
+    sel_vals: usize,
+}
+
+impl NullableChunkOp for CollectNullableWindowOp<'_> {
+    #[inline(always)]
+    fn on_word(&mut self, w: NullableWord) -> Result<()> {
+        let sel_valid = w.sel_word & w.valid_word;
+        let sel_total = w.sel_word.count_ones() as usize;
+        self.val_bits.push(w.dense_sel_word, w.valid_count);
+        self.slot_bits.push(w.slot_valid_word, sel_total);
+        self.row_sel_valid[self.word_idx] = sel_valid;
+        self.word_idx += 1;
+        self.sel_vals += sel_valid.count_ones() as usize;
+        Ok(())
+    }
+}
+
 /// Nullable loop of [`select_page_via_decode_masked_with`], packing mixed-null
 /// words through [`for_each_nullable_chunk`].
 fn select_page_nullable_with<S, FSkip, FNulls, FDecode>(
@@ -1686,18 +1709,21 @@ where
             }
             let mut val_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
             let mut slot_bits = StackBits::<MASKED_CHUNK_WORDS>::new();
-            let mut word_idx = 0usize;
-            let mut sel_vals = 0usize;
-            for_each_nullable_chunk::<true, _>(&v_bytes, chunk_rows, Some((*ctx.sel, pos)), |w| {
-                let sel_valid = w.sel_word & w.valid_word;
-                let sel_total = w.sel_word.count_ones() as usize;
-                val_bits.push(w.dense_sel_word, w.valid_count);
-                slot_bits.push(w.slot_valid_word, sel_total);
-                row_sel_valid[word_idx] = sel_valid;
-                word_idx += 1;
-                sel_vals += sel_valid.count_ones() as usize;
-                Ok(())
-            })?;
+            let mut op = CollectNullableWindowOp {
+                val_bits: &mut val_bits,
+                slot_bits: &mut slot_bits,
+                row_sel_valid: &mut row_sel_valid,
+                word_idx: 0,
+                sel_vals: 0,
+            };
+            for_each_nullable_chunk::<true, _>(
+                &v_bytes,
+                chunk_rows,
+                Some((*ctx.sel, pos)),
+                &mut op,
+            )?;
+            let word_idx = op.word_idx;
+            let sel_vals = op.sel_vals;
             debug_assert_eq!(word_idx, n_words);
             debug_assert!(n_words > 0 && chunk_rows > 0);
 
@@ -2300,8 +2326,20 @@ pub(crate) enum DictEmit {
     Stop,
 }
 
+/// Builds the tightened [`WordMask`] enclosing every set bit of `vals`.
+#[inline]
+pub(super) fn selected_word_mask<'a>(
+    vals: &MaskSlice<'a>,
+) -> Result<Option<(Range<usize>, WordMask<'a>)>> {
+    let Some(bounds) = vals.selected_bounds() else {
+        return Ok(None);
+    };
+    let mask = WordMask::try_new(vals.words(), vals.bit_offset() + bounds.start, bounds.len())?;
+    Ok(Some((bounds, mask)))
+}
+
 /// Prepares a tightened [`WordMask`] over `vals` for dense dictionary-gather
-/// kernels (`select_dict_dense_mask` / `select_dict_views_dense_mask`),
+/// kernels (`select_dict_dense_mask` / `select_dict_views_dense_mask_into`),
 /// advancing `indices` past any leading unselected prefix (or all `vals.len()`
 /// entries when empty) and returning `(mask, trailing_skips)`.
 #[inline]
@@ -2427,7 +2465,6 @@ pub(crate) struct NullValues {
 }
 
 impl ValueDecoder for NullValues {
-    type Dict = ();
     type Encoded = ();
     type Other = ();
 

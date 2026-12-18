@@ -419,7 +419,6 @@ impl<O: ByteOffset> Offsets<O> {
 }
 
 impl<O: ByteOffset> ValueDecoder for Offsets<O> {
-    type Dict = OffsetDictionary<i32>;
     type Encoded = IndicesState<OffsetDictionary<i32>>;
     type Other = ByteValuesState;
 

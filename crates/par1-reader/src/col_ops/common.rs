@@ -1,13 +1,15 @@
-//! Shared safe types, allocation wrappers, and offset helpers used across
-//! `col_ops` gather, compaction, and raw buffer modules.
+//! Shared types, allocation wrappers, and offset helpers used across
+//! `col_ops` gather and compaction modules.
 
 use std::ops::Range;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::bit::BitChunks;
 use par1_ir::buffer::RawBuf;
 use par1_ir::column::Scalar;
-use par1_ir::values::{BinaryValues, Utf8Values};
-use par1_ir::{IrColumn, IrData, Offset, Validity};
+use par1_ir::{IrColumn, IrData, Offset};
+
+use crate::selection::MaskSlice;
 
 /// A contiguous slice of rows from a validated column, or `None` for padding.
 #[derive(Clone, Copy)]
@@ -84,12 +86,8 @@ pub(crate) trait GatherOffset: Offset + Scalar {
     fn from_len(len: usize) -> Result<Self>;
     fn checked_add_len(self, delta: usize) -> Result<Self>;
     fn max_usize() -> usize;
-    fn bytes_parts(data: &IrData, is_utf8: bool) -> Option<(&[Self], &[u8])>;
     fn list_parts(data: &IrData) -> Option<(&[Self], &IrColumn)>;
     fn list_view_parts(data: &IrData) -> Option<(&[Self], &[Self], &IrColumn)>;
-    fn into_utf8_column(leaf: Utf8Values<Self>, validity: Option<Validity>) -> Result<IrColumn>;
-    fn into_binary_column(leaf: BinaryValues<Self>, validity: Option<Validity>)
-    -> Result<IrColumn>;
 }
 
 impl GatherOffset for i32 {
@@ -115,16 +113,6 @@ impl GatherOffset for i32 {
     }
 
     #[inline]
-    fn bytes_parts(data: &IrData, is_utf8: bool) -> Option<(&[Self], &[u8])> {
-        let bin = match (data, is_utf8) {
-            (IrData::Binary(leaf), false) => leaf,
-            (IrData::Utf8(leaf), true) => leaf.as_binary(),
-            _ => return None,
-        };
-        Some((bin.offsets().as_slice(), bin.values().as_bytes()))
-    }
-
-    #[inline]
     fn list_parts(data: &IrData) -> Option<(&[Self], &IrColumn)> {
         match data {
             IrData::List { offsets, child } => Some((offsets.as_slice(), child.as_ref())),
@@ -140,19 +128,6 @@ impl GatherOffset for i32 {
             }
             _ => None,
         }
-    }
-
-    #[inline]
-    fn into_utf8_column(leaf: Utf8Values<Self>, validity: Option<Validity>) -> Result<IrColumn> {
-        Ok(IrColumn::from_utf8(leaf, validity)?)
-    }
-
-    #[inline]
-    fn into_binary_column(
-        leaf: BinaryValues<Self>,
-        validity: Option<Validity>,
-    ) -> Result<IrColumn> {
-        Ok(IrColumn::from_binary(leaf, validity)?)
     }
 }
 
@@ -179,16 +154,6 @@ impl GatherOffset for i64 {
     }
 
     #[inline]
-    fn bytes_parts(data: &IrData, is_utf8: bool) -> Option<(&[Self], &[u8])> {
-        let bin = match (data, is_utf8) {
-            (IrData::LargeBinary(leaf), false) => leaf,
-            (IrData::LargeUtf8(leaf), true) => leaf.as_binary(),
-            _ => return None,
-        };
-        Some((bin.offsets().as_slice(), bin.values().as_bytes()))
-    }
-
-    #[inline]
     fn list_parts(data: &IrData) -> Option<(&[Self], &IrColumn)> {
         match data {
             IrData::LargeList { offsets, child } => Some((offsets.as_slice(), child.as_ref())),
@@ -205,18 +170,20 @@ impl GatherOffset for i64 {
             _ => None,
         }
     }
+}
 
-    #[inline]
-    fn into_utf8_column(leaf: Utf8Values<Self>, validity: Option<Validity>) -> Result<IrColumn> {
-        Ok(IrColumn::from_large_utf8(leaf, validity)?)
+#[inline]
+pub(super) fn with_mask_chunks<R>(mask: MaskSlice<'_>, f: impl FnOnce(&BitChunks<'_>) -> R) -> R {
+    #[cfg(target_endian = "little")]
+    {
+        let chunks = mask.bit_chunks();
+        f(&chunks)
     }
-
-    #[inline]
-    fn into_binary_column(
-        leaf: BinaryValues<Self>,
-        validity: Option<Validity>,
-    ) -> Result<IrColumn> {
-        Ok(IrColumn::from_large_binary(leaf, validity)?)
+    #[cfg(not(target_endian = "little"))]
+    {
+        let bitmap = mask.to_le_bitmap();
+        let chunks = BitChunks::new(bitmap.mask().bytes(), 0, bitmap.len());
+        f(&chunks)
     }
 }
 

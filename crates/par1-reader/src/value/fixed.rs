@@ -88,13 +88,6 @@ fn fixed_len(input: &[u8], n: usize, width: usize) -> Result<usize> {
         .ok_or_else(|| eof(n, width, input.len()))
 }
 
-/// Reinterprets fixed-width column storage between two padding-free [`Scalar`]
-/// types with identical size and alignment (zero allocation, zero copy).
-#[cfg(test)]
-pub(crate) fn reinterpret_storage<A: Scalar, B: Scalar>(storage: IrBuf<A>) -> IrBuf<B> {
-    crate::col_ops::gather::reinterpret_values(storage)
-}
-
 /// Static capabilities cached by [`Fixed`] so hot branches avoid virtual calls.
 #[derive(Clone, Copy)]
 pub(crate) struct PlainFlags {
@@ -1010,7 +1003,7 @@ impl Plain<i64> for Int96 {
     }
 }
 
-/// An Arrow interval that keeps some of the parts of a Parquet `INTERVAL`
+/// An interval type that keeps some of the parts of a Parquet `INTERVAL`
 /// (months, days and milliseconds, little-endian `u32`s, read as `i32` as
 /// arrow-rs reads them).
 pub(crate) trait IntervalParts: Send + Sync + 'static {
@@ -1076,13 +1069,12 @@ impl IntervalParts for DayTime {
     }
 }
 
-/// `INTERVAL` values (`FIXED_LEN_BYTE_ARRAY(12)`) as an Arrow interval that
-/// drops some of their parts (`par1_arrow`'s `LossyTarget`): a value whose
-/// dropped parts are not all zero is an error that names it, when a read
-/// returns it. The values a call takes are checked with one reduction over
-/// them and no branch per value; the entries of a dictionary are checked
-/// when its page is decoded, and those that fail are refused to the reads
-/// that select them ([`Lossy`]).
+/// `INTERVAL` values (`FIXED_LEN_BYTE_ARRAY(12)`) as an interval type that
+/// drops some of their parts: a value whose dropped parts are not all zero is
+/// an error that names it, when a read returns it. The values a call takes are
+/// checked with one reduction over them and no branch per value; the entries of
+/// a dictionary are checked when its page is decoded, and those that fail are
+/// refused to the reads that select them ([`Lossy`]).
 pub(crate) struct NarrowInterval<U> {
     /// The column and the target, for errors.
     what: Arc<str>,
@@ -1685,7 +1677,6 @@ impl<T: Scalar + Default> Fixed<T> {
 }
 
 impl<T: Scalar + Default> ValueDecoder for Fixed<T> {
-    type Dict = FixedDict<T>;
     type Encoded = IndicesState<FixedDict<T>>;
     type Other = FixedOtherState;
 
@@ -2381,8 +2372,6 @@ fn decode_bools(
 }
 
 impl ValueDecoder for Bool {
-    /// Booleans have no dictionary encoding here.
-    type Dict = ();
     type Encoded = RleBoolState;
     /// Booleans have no DELTA encoding nor BYTE_STREAM_SPLIT.
     type Other = Never;
@@ -2545,7 +2534,6 @@ impl FixedBinary {
 }
 
 impl ValueDecoder for FixedBinary {
-    type Dict = Vec<u8>;
     type Encoded = IndicesState<Vec<u8>>;
     type Other = FlbaValuesState;
 
@@ -2934,7 +2922,7 @@ mod tests {
         });
         check_native_plain_selection(
             IrType::Float64,
-            |s| reinterpret_storage::<i64, f64>(s).into_raw(),
+            |s| crate::col_ops::gather::reinterpret_values::<i64, f64>(s).into_raw(),
             |i| {
                 (match i % 5 {
                     0 => 0u64,
@@ -3288,7 +3276,7 @@ mod tests {
             b_enc.finish().unwrap();
             let b_buf = PageBuffer::from_vec(b_page);
             let mut b_fixed = Fixed::new(Native::<i64>::bss_only(), IrType::Float64, |s| {
-                reinterpret_storage::<i64, f64>(s).into_raw()
+                crate::col_ops::gather::reinterpret_values::<i64, f64>(s).into_raw()
             });
             let mut b_vals: ValuesState<IndicesState<FixedDict<i64>>, FixedOtherState> =
                 ValuesState::Other(
@@ -3350,7 +3338,7 @@ mod tests {
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let aligned_page = PageBuffer::from_vec(raw.clone());
         let fixed = Fixed::new(Native::<i64>::bss_only(), IrType::Float64, |s| {
-            reinterpret_storage::<i64, f64>(s).into_raw()
+            crate::col_ops::gather::reinterpret_values::<i64, f64>(s).into_raw()
         });
 
         // Aligned little-endian page borrows `PageBuffer` zero-copy.

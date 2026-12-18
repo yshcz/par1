@@ -1,5 +1,5 @@
-//! Columns read as Arrow dictionaries: the family [`DictFamily`], which
-//! wraps the family of the dictionary's value type.
+//! Columns read as dictionary-encoded IR columns: the family [`DictFamily`],
+//! which wraps the family of the dictionary's value type.
 //!
 //! # Dictionary-encoded pages
 //!
@@ -126,7 +126,7 @@ enum UnsignedKeys {
 }
 
 /// The key buffer of a batch, stored in the unsigned integer of the key width
-/// and tagged with whether the logical Arrow dictionary key type is signed.
+/// and tagged with whether the logical dictionary key type is signed.
 pub(crate) struct KeyBuf {
     signed: bool,
     buf: UnsignedKeys,
@@ -365,8 +365,8 @@ enum BatchBoundary {
     },
 }
 
-/// A column read as an Arrow dictionary whose values `inner` decodes: see the
-/// [module documentation](self).
+/// A column read as a dictionary-encoded IR column whose values `inner`
+/// decodes: see the [module documentation](self).
 pub(crate) struct DictFamily {
     inner: Box<dyn DynValueDecoder>,
     keys: KeyBuf,
@@ -681,8 +681,8 @@ impl DictFamily {
         Ok(olds)
     }
 
-    /// The dictionary array of the batch of `len` slots: see
-    /// [`ValueDecoder::finish`].
+    /// The dictionary column of the batch of `len` slots: see
+    /// [`ValueDecoder::finish_ir`](super::ValueDecoder::finish_ir).
     fn finish_batch(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
         let len = self.len;
         check_nulls_len(len, nulls.as_ref())?;
@@ -977,7 +977,7 @@ pub(crate) fn most_built() -> usize {
     MOST_BUILT.replace(0)
 }
 
-/// Records `array` for [`most_built`].
+/// Records `array` for `most_built` in tests.
 fn built(array: IrColumn) -> IrColumn {
     #[cfg(test)]
     MOST_BUILT.with(|m| m.set(m.get().max(test_buffer_size(&array))));
