@@ -109,6 +109,16 @@ impl PreparedLut {
         Self::none()
     }
 
+    /// Prepares a LUT for uniform-width dictionary bytes (`width` in `{2, 4, 8}`).
+    #[inline]
+    pub(crate) fn prepare_fixed_width(bytes: &[u8], width: usize) -> Self {
+        if matches!(width, 2 | 4 | 8) {
+            Self::prepare_bytes(bytes, width, bytes.len() / width)
+        } else {
+            Self::none()
+        }
+    }
+
     /// Whether an in-register SIMD LUT was built for the dictionary.
     #[inline(always)]
     pub(crate) fn is_active(&self) -> bool {

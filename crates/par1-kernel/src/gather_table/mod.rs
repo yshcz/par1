@@ -6,6 +6,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::BitSlice;
 use par1_ir::Pod;
 
+use crate::bitpack::BitPackedSlice;
 use crate::buffers::InitCursor;
 
 pub(crate) mod lut;
@@ -207,4 +208,136 @@ pub(crate) fn check_group8<const W: usize>(x: u64, dict_len: usize) -> Result<()
         return Ok(());
     }
     check_max(max_group8::<W>(x), dict_len)
+}
+
+/// Gathers `len` elements indexed by narrow (`W = 1..=8`) bit-packed keys from
+/// `slice` starting at `offset` into `dst`.
+#[inline(always)]
+pub(crate) fn gather_narrow_into<U: Copy, const W: usize, const N: usize>(
+    dict: &[U],
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    len: usize,
+    dst: &mut InitCursor<'_, U>,
+) -> Result<()> {
+    const { assert!(W >= 1 && W <= 8 && N == (1usize << W)) };
+    let done = if let Some(groups) = slice.narrow_groups8::<W>(offset, len) {
+        let ng = groups.len();
+        if let Some(direct) = dict.first_chunk::<N>() {
+            if W == 1 {
+                dst.write_bit_select8(ng, direct[0], direct[1], |g| groups.load(g) as u8);
+            } else {
+                let mask = N - 1;
+                let Ok(()) = dst.try_write_groups8::<u64, std::convert::Infallible>(
+                    ng,
+                    |g| Ok(groups.load(g)),
+                    |&x, i| direct[((x >> (i * W)) as usize) & mask],
+                );
+            }
+        } else {
+            table::GatherTable::new(dict).gather_narrow_groups(&groups, dst)?;
+        }
+        ng * 8
+    } else {
+        0
+    };
+    if done < len {
+        let table = table::GatherTable::new(dict);
+        slice.for_each_narrow_tail(W, offset + done, len - done, |k| {
+            dst.push(*table.get(k)?);
+            Ok::<(), par1_format::errors::ParquetError>(())
+        })?;
+    }
+    Ok(())
+}
+
+macro_rules! dispatch_width {
+    ($width:expr, $bytes:expr, |$dict:ident, $unit:ty| $body:expr) => {
+        match $width {
+            2 => {
+                type Unit = [u8; 2];
+                let $dict = $bytes.as_chunks::<2>().0;
+                $body
+            }
+            4 => {
+                type Unit = [u8; 4];
+                let $dict = $bytes.as_chunks::<4>().0;
+                $body
+            }
+            8 => {
+                type Unit = [u8; 8];
+                let $dict = $bytes.as_chunks::<8>().0;
+                $body
+            }
+            12 => {
+                type Unit = [u8; 12];
+                let $dict = $bytes.as_chunks::<12>().0;
+                $body
+            }
+            16 => {
+                type Unit = [u8; 16];
+                let $dict = $bytes.as_chunks::<16>().0;
+                $body
+            }
+            32 => {
+                type Unit = [u8; 32];
+                let $dict = $bytes.as_chunks::<32>().0;
+                $body
+            }
+            _ => unreachable!("unsupported equal-width dict width"),
+        }
+    };
+}
+
+/// Fills `count` copies of `dict_bytes[key]` (uniform width in `{2,4,8,12,16,32}`)
+/// into byte cursor `dst`.
+#[inline]
+pub(crate) fn gather_uniform_rle(
+    width: usize,
+    dict_bytes: &[u8],
+    key: u32,
+    count: usize,
+    dst: &mut InitCursor<'_, u8>,
+) -> Result<()> {
+    dispatch_width!(width, dict_bytes, |dict, Unit| {
+        let v = *table::GatherTable::new(dict).get(key)?;
+        dst.write_unaligned_pod::<Unit, _>(|out| {
+            out.write_fill_fast(count, v);
+            Ok(())
+        })
+    })
+}
+
+/// Gathers `keys` from uniform-width `dict_bytes` into byte cursor `dst`.
+#[inline]
+pub(crate) fn gather_uniform_keys(
+    width: usize,
+    dict_bytes: &[u8],
+    keys: &[u32],
+    prepared: &lut::PreparedLut,
+    dst: &mut InitCursor<'_, u8>,
+) -> Result<()> {
+    dispatch_width!(width, dict_bytes, |dict, Unit| {
+        dst.write_unaligned_pod::<Unit, _>(|out| {
+            table::GatherTable::new(dict).gather_lut_or_scalar(keys, prepared, false, out)
+        })
+    })
+}
+
+/// Gathers narrow (`W = 1..=8`) bit-packed keys from uniform-width `dict_bytes`
+/// into byte cursor `dst`.
+#[inline]
+pub(crate) fn gather_uniform_narrow<const W: usize, const N: usize>(
+    width: usize,
+    dict_bytes: &[u8],
+    slice: BitPackedSlice<'_>,
+    offset: usize,
+    len: usize,
+    dst: &mut InitCursor<'_, u8>,
+) -> Result<()> {
+    dispatch_width!(width, dict_bytes, |dict, Unit| {
+        dst.write_unaligned_pod::<Unit, _>(|out| {
+            gather_narrow_into::<Unit, W, N>(dict, slice, offset, len, out)
+        })
+    })
 }

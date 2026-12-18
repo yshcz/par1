@@ -522,6 +522,12 @@ impl<'a> HybridRegs<'a> {
     }
 }
 
+/// Closure-free checkpoint body for [`BoundHybrid::checkpoint_op`] so
+/// `#[target_feature]` callers can force full inlining across the checkpoint.
+pub(crate) trait HybridCheckpointOp<T> {
+    fn run(self, indices: &mut BoundHybrid<'_>) -> Result<Checkpoint<T>>;
+}
+
 impl<'a> BoundHybrid<'a> {
     /// Bit width of each encoded value in this stream.
     #[inline(always)]
@@ -549,6 +555,35 @@ impl<'a> BoundHybrid<'a> {
         f: impl FnOnce(&mut BoundHybrid<'_>) -> Result<Checkpoint<T>>,
     ) -> Result<T> {
         self.checkpoint_owned(|mut scoped| f(&mut scoped))
+    }
+
+    /// Runs `op` with a scoped checkpoint handle of `self` without introducing a
+    /// closure boundary, preserving `#[target_feature]` inlining.
+    #[inline(always)]
+    pub(crate) fn checkpoint_op<T>(&mut self, op: impl HybridCheckpointOp<T>) -> Result<T> {
+        let saved_regs = self.regs;
+        let mut cp = saved_regs.snapshot(self.stream.len());
+        let res = {
+            let mut scoped = BoundHybrid {
+                regs: saved_regs,
+                stream: self.stream,
+                out: &mut cp,
+            };
+            op.run(&mut scoped)
+        };
+        match res {
+            Ok(Checkpoint::Keep(v)) => {
+                self.regs = HybridRegs::from_parts(self.stream, saved_regs.bit_width, cp);
+                Ok(v)
+            }
+            Ok(Checkpoint::Rewind { advance, value }) => {
+                if advance > 0 {
+                    self.skip(advance)?;
+                }
+                Ok(value)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     #[inline(always)]

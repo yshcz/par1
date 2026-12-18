@@ -274,7 +274,7 @@ fn avx2_bytes_match_portable() {
         let (mut o2, mut v2) = (vec![0i32], Vec::new());
         let mut d1 = HybridDecoder::new(&stream, bit_width).unwrap();
         let mut d2 = HybridDecoder::new(&stream, bit_width).unwrap();
-        let parts = offsets_dict.parts();
+        let parts = bytes::Parts::from_dict(&offsets_dict);
         let a = bytes::gather_dict_bytes(&mut d1.as_bound(), parts, n, limit, &mut o1, &mut v1);
         #[expect(
             unsafe_code,
@@ -308,7 +308,7 @@ fn equal_width_bytes_match_model() {
                 .map(|_| (0..width).map(|_| rng.random()).collect())
                 .collect();
             let offsets_dict = offset_dict(&dict, rng.random_range(0..3));
-            assert_eq!(offsets_dict.width, Some(width));
+            assert_eq!(offsets_dict.width(), Some(width));
             let n = rng.random_range(0..or_miri(500, 200));
             let indices = random_indices(&mut rng, n, dict.len());
             let want: Vec<Vec<u8>> = indices.iter().map(|&i| dict[i as usize].clone()).collect();
@@ -378,9 +378,9 @@ fn equal_width_bytes_match_model() {
     }
     // Not of one width: empty values, or values of two lengths
     let dict = offset_dict(&[vec![], vec![]], 0);
-    assert_eq!(dict.width, None);
+    assert_eq!(dict.width(), None);
     let dict = offset_dict(&[vec![1], vec![2, 3]], 1);
-    assert_eq!(dict.width, None);
+    assert_eq!(dict.width(), None);
 }
 
 #[test]
