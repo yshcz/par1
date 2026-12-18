@@ -69,6 +69,19 @@ impl<T> InitCursor<'_, T> {
         self.write_slice(src);
     }
 
+    /// Maps each element of `src` through `f` into a `[T; N]` array and appends
+    /// them with a single entry bounds check and register-local write pointer.
+    #[inline(always)]
+    pub(crate) fn write_map_arrays<S, const N: usize>(
+        &mut self,
+        src: &[S],
+        mut f: impl FnMut(&S) -> [T; N],
+    ) where
+        T: Copy,
+    {
+        self.write_arrays_with(src.len(), |i| f(&src[i]));
+    }
+
     /// Appends `count` elements produced by `f`.
     #[inline(always)]
     pub(crate) fn try_fill<E>(

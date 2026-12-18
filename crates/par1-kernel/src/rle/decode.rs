@@ -812,7 +812,7 @@ impl<'a> HybridDecoder<'a> {
                     max = max.max(value);
                 }
                 Run::BitPacked { data, offset, .. } => {
-                    let m = cursor.unpack_lane::<MAX>(self.bit_width, data, offset, k);
+                    let m = T::unpack_stream_cursor::<MAX>(self.bit_width, data, offset, cursor, k);
                     max = max.max(m);
                 }
             }

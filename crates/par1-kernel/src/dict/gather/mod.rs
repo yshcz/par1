@@ -39,7 +39,7 @@ use par1_ir::buffer::IrBuf;
 use par1_ir::{BitSlice, Pod};
 
 use crate::bitpack::{BitPackedSlice, Lane, read_u64_le, with_bit_width};
-use crate::buffers::{is_erased_aligned, is_erased_width, reserve};
+use crate::buffers::{InitCursor, is_erased_aligned, is_erased_width, reserve};
 use crate::rle::{HybridDecoder, NarrowRun, Run};
 use crate::spread::{checked_dense, exact_mask, scatter, scatter_with_default};
 
@@ -163,15 +163,13 @@ impl<'a> CheckedKeys<'a> {
         if !CHECK_MAX {
             assert!(bit_width < 32 && (1usize << bit_width) <= dict_len);
         }
-        let max = u32::unpack_stream_uninit::<CHECK_MAX>(bit_width, slice, offset, slot);
-        if CHECK_MAX && !slot.is_empty() {
+        let n = slot.len();
+        let mut cursor = InitCursor::new(slot);
+        let max = u32::unpack_stream_cursor::<CHECK_MAX>(bit_width, slice, offset, &mut cursor, n);
+        if CHECK_MAX && n != 0 {
             check_max(max, dict_len)?;
         }
-        // SAFETY: [local] `unpack_stream_uninit` initialized all `slot.len()`
-        // entries, and either `max < dict_len` or `(1 << bit_width) <= dict_len`
-        // was verified above.
-        #[expect(unsafe_code)]
-        let keys = unsafe { std::slice::from_raw_parts(slot.as_ptr().cast::<u32>(), slot.len()) };
+        let keys = cursor.into_init_exact();
         Ok(Self { keys, dict_len })
     }
 
