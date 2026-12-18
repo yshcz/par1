@@ -1,8 +1,7 @@
 //! AVX2 `BYTE_STREAM_SPLIT` gather kernels for 4-byte and 8-byte values.
 
-use std::mem::MaybeUninit;
-
 use crate::buffers::InitCursor;
+use crate::simd::x86::{load_m256i, store_m256i};
 
 #[target_feature(enable = "avx2")]
 fn gather4_avx2(s: [&[u8]; 4], dst: &mut InitCursor<'_, u8>) -> usize {
@@ -15,7 +14,7 @@ fn gather4_avx2(s: [&[u8]; 4], dst: &mut InitCursor<'_, u8>) -> usize {
 pub(super) fn try_gather4_avx2(s: [&[u8]; 4], n: usize, dst: &mut InitCursor<'_, u8>) -> usize {
     if n >= 32 && crate::dispatch::has_avx2_popcnt() {
         #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
-        // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
+        // SAFETY: [cpu-feature] `has_avx2_popcnt()` confirmed AVX2 support.
         unsafe {
             gather4_avx2(s, dst)
         }
@@ -54,13 +53,10 @@ fn interleave_values8_avx2(
 }
 
 /// Single-pass in-register AVX2 interleave of `32 * (n / 32)` 8-byte values
-/// from 8 streams, keeping all shuffle intrinsics safe and isolating raw
-/// unaligned vector loads and stores to fixed-width chunk references.
+/// from 8 streams using safe fixed-array vector loads and stores.
 #[target_feature(enable = "avx2")]
 fn gather8_avx2(s: [&[u8]; 8], dst: &mut InitCursor<'_, u8>) -> usize {
-    use std::arch::x86_64::{
-        _mm256_loadu_si256, _mm256_storeu_si256, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
-    };
+    use std::arch::x86_64::{_mm256_unpackhi_epi8, _mm256_unpacklo_epi8};
     let (c0, _) = s[0].as_chunks::<32>();
     let (c1, _) = s[1].as_chunks::<32>();
     let (c2, _) = s[2].as_chunks::<32>();
@@ -80,20 +76,16 @@ fn gather8_avx2(s: [&[u8]; 8], dst: &mut InitCursor<'_, u8>) -> usize {
             && c7.len() == groups
     );
     dst.write_arrays_with::<256>(groups, |g| {
-        #[expect(unsafe_code, reason = "unaligned 32-byte AVX2 stream loads")]
-        // SAFETY: [local] each `c*[g]` is an initialized 32-byte array.
-        let (v0, v1, v2, v3, v4, v5, v6, v7) = unsafe {
-            (
-                _mm256_loadu_si256(c0[g].as_ptr().cast()),
-                _mm256_loadu_si256(c1[g].as_ptr().cast()),
-                _mm256_loadu_si256(c2[g].as_ptr().cast()),
-                _mm256_loadu_si256(c3[g].as_ptr().cast()),
-                _mm256_loadu_si256(c4[g].as_ptr().cast()),
-                _mm256_loadu_si256(c5[g].as_ptr().cast()),
-                _mm256_loadu_si256(c6[g].as_ptr().cast()),
-                _mm256_loadu_si256(c7[g].as_ptr().cast()),
-            )
-        };
+        let (v0, v1, v2, v3, v4, v5, v6, v7) = (
+            load_m256i(&c0[g]),
+            load_m256i(&c1[g]),
+            load_m256i(&c2[g]),
+            load_m256i(&c3[g]),
+            load_m256i(&c4[g]),
+            load_m256i(&c5[g]),
+            load_m256i(&c6[g]),
+            load_m256i(&c7[g]),
+        );
         let lo = [
             _mm256_unpacklo_epi8(v0, v1),
             _mm256_unpacklo_epi8(v2, v3),
@@ -108,24 +100,17 @@ fn gather8_avx2(s: [&[u8]; 8], dst: &mut InitCursor<'_, u8>) -> usize {
         ];
         let (a0, a1, a4, a5) = interleave_values8_avx2(lo);
         let (a2, a3, a6, a7) = interleave_values8_avx2(hi);
-        let mut out = MaybeUninit::<[u8; 256]>::uninit();
-        let o = out.as_mut_ptr().cast::<u8>();
-        #[expect(
-            unsafe_code,
-            reason = "unaligned 32-byte AVX2 stores covering 256-byte block"
-        )]
-        // SAFETY: [local] the eight disjoint 32-byte stores initialize every byte of `out`.
-        unsafe {
-            _mm256_storeu_si256(o.cast(), a0);
-            _mm256_storeu_si256(o.add(32).cast(), a1);
-            _mm256_storeu_si256(o.add(64).cast(), a2);
-            _mm256_storeu_si256(o.add(96).cast(), a3);
-            _mm256_storeu_si256(o.add(128).cast(), a4);
-            _mm256_storeu_si256(o.add(160).cast(), a5);
-            _mm256_storeu_si256(o.add(192).cast(), a6);
-            _mm256_storeu_si256(o.add(224).cast(), a7);
-            out.assume_init()
-        }
+        let mut out = [0u8; 256];
+        let (blocks, _) = out.as_chunks_mut::<32>();
+        store_m256i(&mut blocks[0], a0);
+        store_m256i(&mut blocks[1], a1);
+        store_m256i(&mut blocks[2], a2);
+        store_m256i(&mut blocks[3], a3);
+        store_m256i(&mut blocks[4], a4);
+        store_m256i(&mut blocks[5], a5);
+        store_m256i(&mut blocks[6], a6);
+        store_m256i(&mut blocks[7], a7);
+        out
     });
     32 * groups
 }
@@ -136,7 +121,7 @@ fn gather8_avx2(s: [&[u8]; 8], dst: &mut InitCursor<'_, u8>) -> usize {
 pub(super) fn try_gather8_avx2(s: [&[u8]; 8], n: usize, dst: &mut InitCursor<'_, u8>) -> usize {
     if n >= 32 && crate::dispatch::has_avx2_popcnt() {
         #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
-        // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
+        // SAFETY: [cpu-feature] `has_avx2_popcnt()` confirmed AVX2 support.
         unsafe {
             gather8_avx2(s, dst)
         }
