@@ -97,33 +97,6 @@ fn chunks<'a>(validity: &BitSlice<'a>) -> BitChunks<'a> {
 /// Appends `validity.len()` values to `dst`: `read(k)` for the `k`-th valid
 /// slot, and `T::default()` for a null slot.
 #[inline(always)]
-pub(crate) fn scatter<T: Copy + Default>(
-    validity: &BitSlice<'_>,
-    dst: &mut [std::mem::MaybeUninit<T>],
-    read: impl Fn(usize) -> T,
-) {
-    let mut cur = InitCursor::new(dst);
-    scatter_cursor(validity, &mut cur, read);
-    assert_eq!(cur.len(), validity.len());
-}
-
-/// Like [`scatter`], writing `default` into null slots without requiring
-/// `T: Default`.
-#[inline(always)]
-pub(crate) fn scatter_with_default<T: Copy>(
-    validity: &BitSlice<'_>,
-    dst: &mut [std::mem::MaybeUninit<T>],
-    default: T,
-    read: impl Fn(usize) -> T,
-) {
-    let mut cur = InitCursor::new(dst);
-    scatter_cursor_with_default(validity, &mut cur, default, read);
-    assert_eq!(cur.len(), validity.len());
-}
-
-/// Appends `validity.len()` values to `dst`: `read(k)` for the `k`-th valid
-/// slot, and `T::default()` for a null slot.
-#[inline(always)]
 pub(crate) fn scatter_cursor<T: Copy + Default>(
     validity: &BitSlice<'_>,
     dst: &mut InitCursor<'_, T>,
@@ -363,18 +336,6 @@ fn scatter_dense_bytes(
             debug_assert_eq!(k, valid);
         }
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn scatter_dense<T: Pod + Default>(
-    validity: &BitSlice<'_>,
-    dst: &mut [std::mem::MaybeUninit<T>],
-    src: &[u8],
-) {
-    let mut cur = InitCursor::new(dst);
-    scatter_dense_cursor(validity, &mut cur, src);
-    assert_eq!(cur.len(), validity.len());
 }
 
 /// [`scatter_cursor`] of the dense values packed in `src` (unaligned bytes):
@@ -845,18 +806,6 @@ fn spread_in_place_fallback<T: Copy + Default>(
     validity: &BitSlice<'_>,
 ) {
     spread_in_place_unit(spread, validity, T::default());
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn scatter_u128_zero(
-    validity: &BitSlice<'_>,
-    dst: &mut [std::mem::MaybeUninit<[u8; 16]>],
-    read: impl Fn(usize) -> core::arch::x86_64::__m128i,
-) {
-    let mut cur = InitCursor::new(dst);
-    scatter_u128_zero_cursor(validity, &mut cur, read);
-    assert_eq!(cur.len(), validity.len());
 }
 
 /// Scatters 16-byte values with a zero default using baseline SSE2 `__m128i`

@@ -45,6 +45,104 @@ pub(super) fn for_each_selected_fast<E>(
     Ok(())
 }
 
+/// Bounds-checked loader for aligned 8-value narrow (`W = 1..=8`) bit-packed
+/// groups, validating exact byte bounds once at construction so callers can
+/// drive a single loop counter inside [`crate::buffers::InitCursor::write_arrays_with`].
+pub(crate) struct NarrowGroups8<'a, const W: usize> {
+    stream: &'a [u8],
+    first_byte: usize,
+    groups: usize,
+}
+
+impl<'a, const W: usize> NarrowGroups8<'a, W> {
+    #[inline(always)]
+    pub(super) fn try_new(
+        data: &'a [u8],
+        stream: &'a [u8],
+        pos: usize,
+        len: usize,
+    ) -> Option<Self> {
+        const { assert!(W >= 1 && W <= 8) };
+        if !pos.is_multiple_of(8) || data.len() > stream.len() {
+            return None;
+        }
+        let first_byte = (pos / 8).checked_mul(W)?;
+        let max_groups = (len / 8).min(data.len().saturating_sub(first_byte) / W);
+        let groups = if matches!(W, 1 | 2 | 4 | 8) {
+            max_groups
+        } else {
+            let rem = stream.len().saturating_sub(first_byte).checked_sub(8)?;
+            max_groups.min(rem / W + 1)
+        };
+        (groups > 0).then_some(Self {
+            stream,
+            first_byte,
+            groups,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.groups
+    }
+
+    /// Loads the `g`-th aligned 8-value narrow group (`g < self.len()`).
+    #[inline(always)]
+    #[expect(
+        unsafe_code,
+        reason = "unaligned narrow group load within validated NarrowGroups8 bounds"
+    )]
+    pub(crate) fn load(&self, g: usize) -> u64 {
+        assert!(g < self.groups);
+        // SAFETY: [invariant] `g < self.groups`, so `first_byte + g * W + load_width <= stream.len()`.
+        unsafe {
+            let p = self.stream.as_ptr().add(self.first_byte + g * W);
+            match W {
+                1 => u64::from(p.read()),
+                2 => u64::from(u16::from_le(p.cast::<u16>().read_unaligned())),
+                4 => u64::from(u32::from_le(p.cast::<u32>().read_unaligned())),
+                _ => u64::from_le(p.cast::<u64>().read_unaligned()),
+            }
+        }
+    }
+}
+
+/// Invokes `f(value)` for `len` consecutive `w`-bit (`1..=8`) values starting
+/// at `pos` with unchecked unaligned 8-byte loads after validating bounds once.
+#[expect(
+    unsafe_code,
+    reason = "unaligned u64 tail load after single entry bounds check"
+)]
+#[inline(always)]
+pub(super) fn for_each_narrow_tail_fast<E>(
+    w: usize,
+    stream: &[u8],
+    pos: usize,
+    len: usize,
+    mut f: impl FnMut(u32) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    assert!((1..=8).contains(&w));
+    if len == 0 {
+        return Ok(());
+    }
+    let last_byte = pos
+        .checked_add(len - 1)
+        .and_then(|last| last.checked_mul(w))
+        .and_then(|bit| (bit >> 3).checked_add(8))
+        .expect("narrow tail offset overflow");
+    assert!(last_byte <= stream.len());
+    let mask = (1u64 << w) - 1;
+    let ptr = stream.as_ptr();
+    let mut bit = pos * w;
+    for _ in 0..len {
+        // SAFETY: [local] `(bit >> 3) + 8 <= last_byte <= stream.len()` for all `0..len`.
+        let word = u64::from_le(unsafe { ptr.add(bit >> 3).cast::<u64>().read_unaligned() });
+        f(((word >> (bit & 7)) & mask) as u32)?;
+        bit += w;
+    }
+    Ok(())
+}
+
 /// Bounds-checked loader of `K` 16-byte slices per strided group (`k < groups`).
 #[cfg(target_arch = "x86_64")]
 pub(super) struct StridedChunks16<'a, const K: usize> {

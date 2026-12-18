@@ -17,27 +17,6 @@ pub(crate) use alloc::{
 };
 pub(crate) use cursor::{InitCursor, overwrite_slice};
 
-/// Alignment of the erased scalar unit chosen for `width` bytes.
-#[inline(always)]
-const fn erased_unit_align(width: usize) -> usize {
-    match width {
-        1 => align_of::<u8>(),
-        2 => align_of::<u16>(),
-        4 => align_of::<u32>(),
-        8 => align_of::<u64>(),
-        12 => align_of::<[u8; 12]>(),
-        16 => align_of::<u128>(),
-        32 => align_of::<[u128; 2]>(),
-        _ => usize::MAX,
-    }
-}
-
-/// Whether `T` satisfies the alignment of its erased scalar unit.
-#[inline(always)]
-pub(crate) const fn is_erased_aligned<T>() -> bool {
-    align_of::<T>() >= erased_unit_align(size_of::<T>())
-}
-
 impl<T> InitCursor<'_, T> {
     /// Appends `value` if room remains, returning `true` when written.
     #[inline(always)]
@@ -693,5 +672,102 @@ mod tests {
             }
         });
         assert_eq!(out, [7, 0, 10, 21, 31, 41]);
+    }
+
+    #[test]
+    fn write_array_pairs_and_try_write_groups8() {
+        let mut out = vec![10i64];
+        extend_with(&mut out, 16, |cursor| {
+            cursor
+                .try_write_groups8::<i64, ()>(1, |_| Ok(1), |&base, i| base + i as i64)
+                .unwrap();
+            cursor.write_array_pairs_with::<4>(1, |_| ([9, 10, 11, 12], [13, 14, 15, 16]));
+        });
+        assert_eq!(
+            out,
+            [10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+
+        let mut rollback = vec![99i64];
+        let res: Result<(), ParquetError> = try_extend_with(&mut rollback, 16, |cursor| {
+            cursor
+                .try_write_groups8::<i64, &'static str>(
+                    2,
+                    |g| if g == 0 { Ok(1) } else { Err("stop") },
+                    |&base, i| base + i as i64,
+                )
+                .map_err(|_| ParquetError::general("stop"))
+        });
+        assert!(res.is_err());
+        assert_eq!(rollback, [99]);
+    }
+
+    #[test]
+    fn write_fill_fast_covers_every_width_and_short_length() {
+        for len in 0..=36 {
+            let mut v2 = vec![9u16];
+            extend_with(&mut v2, len, |c| c.write_fill_fast(len, 0x1234));
+            assert_eq!(v2.len(), 1 + len);
+            assert!(v2[1..].iter().all(|&x| x == 0x1234));
+
+            let mut v4 = vec![9u32];
+            extend_with(&mut v4, len, |c| c.write_fill_fast(len, 0x1234_5678));
+            assert_eq!(v4.len(), 1 + len);
+            assert!(v4[1..].iter().all(|&x| x == 0x1234_5678));
+
+            let mut v8 = vec![9u64];
+            extend_with(&mut v8, len, |c| {
+                c.write_fill_fast(len, 0x0102_0304_0506_0708)
+            });
+            assert_eq!(v8.len(), 1 + len);
+            assert!(v8[1..].iter().all(|&x| x == 0x0102_0304_0506_0708));
+
+            let mut v16 = vec![9u128];
+            extend_with(&mut v16, len, |c| {
+                c.write_fill_fast(len, 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00)
+            });
+            assert_eq!(v16.len(), 1 + len);
+            assert!(
+                v16[1..]
+                    .iter()
+                    .all(|&x| x == 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00)
+            );
+
+            let mut v1 = vec![9u8];
+            extend_with(&mut v1, len, |c| c.write_fill_fast(len, 0xAB));
+            assert_eq!(v1.len(), 1 + len);
+            assert!(v1[1..].iter().all(|&x| x == 0xAB));
+        }
+    }
+
+    #[test]
+    fn write_bit_select8_try_write_window_and_as_pod_cursor() {
+        let mut out = vec![0i32];
+        try_extend_with(&mut out, 16, |cursor| {
+            cursor.try_write_window(16, |sub| {
+                sub.as_pod_cursor::<u32, _>(|u| {
+                    let bytes = [0b1010_0101u8, 0b0101_1010u8];
+                    u.write_bit_select8(2, 10, 20, |g| bytes[g]);
+                });
+                Ok::<(), ParquetError>(())
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            out,
+            [
+                0, 20, 10, 20, 10, 10, 20, 10, 20, 10, 20, 10, 20, 20, 10, 20, 10
+            ]
+        );
+
+        let mut rollback = vec![5i32];
+        let err: Result<()> = try_extend_with(&mut rollback, 4, |cursor| {
+            cursor.try_write_window(4, |sub| {
+                sub.push(1);
+                Err(ParquetError::general("abort"))
+            })
+        });
+        assert!(err.is_err());
+        assert_eq!(rollback, [5]);
     }
 }
