@@ -65,11 +65,9 @@ use std::mem::MaybeUninit;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
 
-use super::decode::DeltaBitPackState;
-use super::decode::{BoundDeltaBitPack, DeltaBitPackDecoder, DeltaCursor};
-use crate::buffers::{append_prefixed, append_two, offset_room, reserve};
-#[cfg(doc)]
-use crate::plain::decode::MAX_DECIMAL_LEN;
+use super::decode::{BoundDeltaBitPack, DeltaBitPackDecoder, DeltaBitPackState, DeltaCursor};
+use crate::buffers::{offset_room, reserve};
+use crate::byte_sink::{OffsetSink, append_inline, append_prefixed, append_two};
 use crate::plain::decode::{DecimalNative, decimal_error, decimal_from_be};
 use crate::plain::decode_bytes::{invalid_utf8, is_utf8, long_view, starts_at_boundaries};
 use crate::utf8;
@@ -356,7 +354,7 @@ impl<'a> MaskWordCursor<'a> {
 /// bytes to avoid per-suffix library calls during delta reconstruction.
 #[inline(always)]
 fn append_bytes_inline(dst: &mut Vec<u8>, src: &[u8]) -> Result<()> {
-    crate::buffers::append_inline(dst, src)
+    append_inline(dst, src)
 }
 
 /// Takes the next entries of the `K` length streams `streams`, which have
@@ -615,6 +613,23 @@ impl<'a> BoundDeltaLength<'a> {
         self.checkpoint(|mut d| d.offsets(n, utf8, max_bytes, offsets, values))
     }
 
+    /// Appends up to `n` values into [`OffsetSink`], capped by
+    /// `max_bytes` and `O::MAX_OFFSET`.
+    pub fn decode_offsets_into<O: Offset>(
+        &mut self,
+        n: usize,
+        max_bytes: usize,
+        sink: &mut OffsetSink<O>,
+    ) -> Result<usize> {
+        self.checkpoint(|mut d| {
+            sink.with_batch(n.min(d.len()), max_bytes, |batch| {
+                let room = batch.room();
+                let (taken, _) = d.walk(n, room, |_, v| batch.push_span(v))?;
+                Ok(taken)
+            })
+        })
+    }
+
     fn offsets<O: Offset>(
         &mut self,
         n: usize,
@@ -735,8 +750,8 @@ impl<'a> BoundDeltaLength<'a> {
     }
 
     /// Calls `f` with each of the next values, `n` of them or fewer, and its
-    /// offset in the section given to [`DeltaLengthDecoder::try_new`], until
-    /// `f` returns `false`.
+    /// offset in the section given to [`DeltaLengthState::try_new`] /
+    /// [`DeltaLengthDecoder::try_new`], until `f` returns `false`.
     #[inline]
     pub fn each(
         &mut self,
@@ -847,6 +862,17 @@ impl<'a> DeltaLengthDecoder<'a> {
     ) -> Result<usize> {
         self.as_bound()
             .decode_offsets(n, utf8, max_bytes, offsets, values)
+    }
+
+    /// Appends up to `n` values into [`OffsetSink`].
+    #[inline(always)]
+    pub fn decode_offsets_into<O: Offset>(
+        &mut self,
+        n: usize,
+        max_bytes: usize,
+        sink: &mut OffsetSink<O>,
+    ) -> Result<usize> {
+        self.as_bound().decode_offsets_into(n, max_bytes, sink)
     }
 
     /// Appends byte views of the next `n` values.
@@ -1100,6 +1126,29 @@ impl<'a> BoundDeltaByteArray<'a> {
         values: &mut Vec<u8>,
     ) -> Result<usize> {
         self.restoring_cursors(|d| d.offsets(n, utf8, max_bytes, offsets, values))
+    }
+
+    /// Appends up to `n` values into [`OffsetSink`].
+    pub fn decode_offsets_into<O: Offset>(
+        &mut self,
+        n: usize,
+        max_bytes: usize,
+        sink: &mut OffsetSink<O>,
+    ) -> Result<usize> {
+        self.restoring_cursors(|d| {
+            sink.try_transaction(|sink| {
+                let prev = &*d.prev;
+                let taken = sink.with_batch(n.min(d.len()), max_bytes, |batch| {
+                    walk(&mut d.prefixes, &mut d.suffixes, prev.len(), n, |p, s| {
+                        batch.push_prefixed(prev, p, s)
+                    })
+                })?;
+                if taken > 0 {
+                    d.keep(sink.last_value().expect("taken > 0"))?;
+                }
+                Ok(taken)
+            })
+        })
     }
 
     fn offsets<O: Offset>(
@@ -1435,6 +1484,17 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     ) -> Result<usize> {
         self.as_bound()
             .decode_offsets(n, utf8, max_bytes, offsets, values)
+    }
+
+    /// Appends up to `n` values into [`OffsetSink`].
+    #[inline(always)]
+    pub fn decode_offsets_into<O: Offset>(
+        &mut self,
+        n: usize,
+        max_bytes: usize,
+        sink: &mut OffsetSink<O>,
+    ) -> Result<usize> {
+        self.as_bound().decode_offsets_into(n, max_bytes, sink)
     }
 
     /// Appends up to `n` byte views.

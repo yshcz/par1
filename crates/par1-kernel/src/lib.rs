@@ -61,6 +61,7 @@ pub mod bitops;
 pub mod bitpack;
 pub mod bloom;
 mod buffers;
+pub mod byte_sink;
 pub mod byte_stream_split;
 pub mod compact;
 pub mod compare;

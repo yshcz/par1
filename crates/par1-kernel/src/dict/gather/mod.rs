@@ -44,6 +44,7 @@ use par1_ir::{BitSlice, Pod};
 
 use crate::bitpack::{BitPackedSlice, Lane};
 use crate::buffers::{InitCursor, is_erased_width, reserve, try_extend_with};
+pub use crate::byte_sink::ViewDictionary;
 use crate::rle::{BoundHybrid, NarrowSink, Run};
 use crate::spread::exact_mask;
 
@@ -54,7 +55,7 @@ mod tests;
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 pub(super) use crate::gather_table::lut::pack_16_u32_to_u8;
-pub use bytes::{OffsetDictionary, decode_dict_bytes, gather_bytes};
+pub use bytes::{OffsetDictionary, decode_dict_bytes, decode_dict_bytes_into, gather_bytes};
 pub use select::{select_dict_dense, select_dict_dense_mask};
 
 use crate::gather_table::lut;
@@ -1087,14 +1088,6 @@ pub fn decode_dict_fixed(
     }
 }
 
-/// A dictionary of byte arrays stored as validated views into buffers.
-#[derive(Debug, Clone)]
-pub struct ViewDictionary {
-    views: Vec<u128>,
-    buffers: Vec<IrBuf<u8>>,
-    utf8: bool,
-}
-
 impl ViewDictionary {
     /// Decodes `n` PLAIN byte-array dictionary entries from `page` directly
     /// into a validated [`ViewDictionary`] without a second validation pass.
@@ -1106,96 +1099,11 @@ impl ViewDictionary {
         let (_, long) =
             crate::plain::decode_bytes::decode_views_long(page.bytes(), n, utf8, 0, 0, &mut views)?;
         let buffers = if long { vec![page] } else { Vec::new() };
-        Ok(Self {
-            views,
-            buffers,
-            utf8,
-        })
-    }
-
-    fn validate_views(views: &[u128], buffers: &[IrBuf<u8>], utf8: bool) -> Result<()> {
-        let slices: Vec<&[u8]> = buffers.iter().map(IrBuf::bytes).collect();
-        for (i, &v) in views.iter().enumerate() {
-            let len = v as u32 as usize;
-            let ok = if len <= 12 {
-                let pad_ok = len == 12 || v >> (32 + 8 * len) == 0;
-                pad_ok
-                    && (!utf8 || {
-                        let inline = (v >> 32).to_le_bytes();
-                        std::str::from_utf8(&inline[..len]).is_ok()
-                    })
-            } else {
-                let (b, at) = ((v >> 64) as u32 as usize, (v >> 96) as u32 as usize);
-                slices
-                    .get(b)
-                    .and_then(|buf| buf.get(at..at.checked_add(len)?))
-                    .is_some_and(|value| {
-                        value[..4] == ((v >> 32) as u32).to_le_bytes()
-                            && (!utf8 || std::str::from_utf8(value).is_ok())
-                    })
-            };
-            if !ok {
-                return Err(ParquetError::invalid_input_fmt(format_args!(
-                    "dictionary view {i} is invalid for its {} buffers",
-                    buffers.len()
-                )));
-            }
+        if utf8 {
+            Self::try_new_utf8(views, buffers)
+        } else {
+            Self::try_new(views, buffers)
         }
-        Ok(())
-    }
-
-    /// Builds a dictionary of `views` into `buffers`. Inline views must
-    /// have zeros past the value. Long views must fit in their buffer
-    /// and start with the stored prefix.
-    pub fn try_new(views: Vec<u128>, buffers: Vec<IrBuf<u8>>) -> Result<Self> {
-        Self::validate_views(&views, &buffers, false)?;
-        Ok(Self {
-            views,
-            buffers,
-            utf8: false,
-        })
-    }
-
-    /// Builds a UTF-8-validated dictionary of `views` into `buffers`, checking
-    /// every view layout and UTF-8 byte sequence.
-    pub fn try_new_utf8(views: Vec<u128>, buffers: Vec<IrBuf<u8>>) -> Result<Self> {
-        Self::validate_views(&views, &buffers, true)?;
-        Ok(Self {
-            views,
-            buffers,
-            utf8: true,
-        })
-    }
-
-    /// Whether every entry in this dictionary has been validated as UTF-8.
-    #[inline]
-    pub fn is_utf8(&self) -> bool {
-        self.utf8
-    }
-
-    /// Number of entries in the dictionary.
-    pub fn len(&self) -> usize {
-        self.views.len()
-    }
-
-    /// Whether the dictionary has no entries.
-    pub fn is_empty(&self) -> bool {
-        self.views.is_empty()
-    }
-
-    /// Byte view descriptors for each dictionary entry.
-    pub fn views(&self) -> &[u128] {
-        &self.views
-    }
-
-    /// Takes ownership of the descriptors and their shared data buffers.
-    pub fn into_parts(self) -> (Vec<u128>, Vec<IrBuf<u8>>) {
-        (self.views, self.buffers)
-    }
-
-    /// The data buffers the views point into.
-    pub fn buffers(&self) -> &[IrBuf<u8>] {
-        &self.buffers
     }
 }
 
