@@ -1,26 +1,22 @@
 //! Page decompression for all Parquet compression codecs.
 //!
 //! [`Decompressor`] is created once per column chunk and reused across every
-//! page, exposing two execution shapes:
-//!
-//! - **Whole-page decompression** (`decompress`, `decompress_buf`,
-//!   `decompress_into`, `decompress_uninit`, and their `_checked`
-//!   counterparts): produces the exact uncompressed byte length claimed by
-//!   the page header directly into uninitialized memory
-//!   (`&mut [MaybeUninit<u8>]`) for `SNAPPY`, `LZ4_RAW`, `ZSTD`, and zlib-rs
-//!   `GZIP`, eliminating per-page zero-fill.
-//! - **Incremental streaming** ([`DecompressStream`]): fuses a decompressor
-//!   handle, a [`SegmentBuf`], and codec cursor state to
-//!   decode only as far as the caller needs, letting sparse scans drop the
-//!   stream early and skip decompressing the dead tail of a page.
+//! page. Whole-page methods (`decompress`, `decompress_buf`, `decompress_into`,
+//! `decompress_uninit`, and their `_checked` counterparts) produce the exact
+//! uncompressed byte length claimed by the page header, writing directly into
+//! uninitialized memory (`&mut [MaybeUninit<u8>]`) for `SNAPPY`, `LZ4_RAW`,
+//! `ZSTD`, and `flate2-zlib-rs` `GZIP`. For incremental tiled or prefix-bounded
+//! decoding, [`DecompressStream`] fuses a decompressor handle, a
+//! [`SegmentBuf`], and codec cursor state so sparse scans can drop the stream
+//! early and skip the trailing bytes of a page.
 //!
 //! Codec implementations live in per-codec submodules (`snappy`, `lz4`, `zstd`,
 //! `gzip`, `brotli`), with `SNAPPY` and `LZ4_RAW` sharing overlapping pattern
 //! expansion kernels in `pattern` and CPU feature capability tokens in `isa`.
 //! Output-buffer ownership and initialization tracking (`Dst`, `MatchWindow`,
-//! `SlackWindow`, `StreamWindow`, `ZstdCtx`, `ZstdStreamBuf`) are sealed inside
-//! `window`, while raw-pointer wild-copy kernels live in `snappy::fast` and
-//! `pattern::kernels`, keeping this root module and codec orchestration safe.
+//! `SlackWindow`, `StreamWindow`, `ZstdCtx`, `ZstdStreamBuf`) are encapsulated
+//! in `window`, while raw-pointer wild-copy kernels live in `snappy::fast` and
+//! `pattern::kernels`.
 
 use std::fmt;
 use std::mem::MaybeUninit;
@@ -80,13 +76,28 @@ mod tests;
 /// A decompressor for one Parquet codec, created once per column chunk
 /// reader and reused for every page.
 ///
-/// Every call is given the uncompressed length from the page header and
-/// produces exactly that many bytes: a page that decompresses to fewer or
-/// more bytes, or that has bytes left over after its compressed stream, is an
-/// error. For a Data Page v2, pass only the values section; its levels are
-/// stored uncompressed in front of it.
+/// Construct with [`Self::try_new`], which returns `Ok(None)` for
+/// [`CompressionCodec::UNCOMPRESSED`]. Choose an output path based on how the
+/// caller owns memory:
 ///
-/// Per codec, a call:
+/// - [`Self::decompress`] appends to a `Vec<u8>`, and [`Self::decompress_buf`]
+///   appends to a reusable [`SegmentBuf`].
+/// - [`Self::decompress_into`] and [`Self::decompress_uninit`] decode into a
+///   caller-owned `&mut [u8]` or `&mut [MaybeUninit<u8>]`.
+/// - Pair [`Self::check_claim`] with the `_checked` methods when the caller
+///   validates the header length before allocating its own output buffer.
+/// - When [`Self::supports_streaming`] is `true`, wrap the decompressor in
+///   [`DecompressStream`] to decode a page incrementally by tile or prefix.
+///
+/// Every whole-page call takes the uncompressed length from the page header
+/// and produces exactly that many bytes: a page that decompresses to fewer or
+/// more bytes, or leaves trailing bytes after the compressed stream, is an
+/// error. For a Data Page v2, pass only the values section; its levels are
+/// stored uncompressed ahead of it.
+///
+/// # Per-codec buffer and allocation behavior
+///
+/// Per codec, a whole-page call:
 ///
 /// | codec     | writes the page into the destination           | allocates per call        |
 /// |-----------|------------------------------------------------|---------------------------|
@@ -97,13 +108,13 @@ mod tests;
 /// | `GZIP`    | uninitialized, no zero-fill; after zero-filling it with only `flate2-rust_backend` [^miniz] | nothing after warm-up [^gzip] |
 /// | `BROTLI`  | after zero-filling as the output grows: at most the page, and at most the largest of 64 KiB, 4 times the input and twice the output | a new decoder [^brotli] |
 ///
-/// The zero-fill covers only the bytes past the high-water mark of a
-/// [`SegmentBuf`], and none of an initialized `&mut [u8]`
-/// given to [`Self::decompress_into`]. It is unavoidable in safe code:
-/// `lz4_flex` (used for deprecated `LZ4` Hadoop and frame variants) and
-/// `brotli` only write into `&mut [u8]`. zstd, `flate2`'s `decompress_uninit`,
-/// and this crate's Snappy and `LZ4_RAW` (plus deprecated `LZ4` raw-block
-/// fallback) decoders write directly into uninitialized memory.
+/// The zero-fill covers only bytes past the high-water mark of a
+/// [`SegmentBuf`], and none of an initialized `&mut [u8]` passed to
+/// [`Self::decompress_into`]. `lz4_flex` (used for deprecated `LZ4` Hadoop and
+/// frame variants) and `brotli` accept `&mut [u8]` output slices, while
+/// `zstd`, `flate2`'s `decompress_uninit`, and this crate's `SNAPPY` and
+/// `LZ4_RAW` (plus deprecated `LZ4` raw-block fallback) decoders write
+/// directly into uninitialized memory.
 ///
 /// [^miniz]: With miniz_oxide as its backend, `flate2`'s
 /// `decompress_uninit` zero-fills all the output space of every call; the

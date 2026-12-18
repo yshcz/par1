@@ -3,12 +3,19 @@
 use crate::bit::{BitCount, count_set_bits};
 use crate::error::{IrError, Result};
 
-/// A borrowed LSB-first window of a packed bitmap with a sound optional set-bit
-/// count.
+/// A borrowed LSB-first window of a packed bitmap with a sound optional
+/// set-bit count.
 ///
-/// Row `index` of the slice is bit `offset + index` of [`Self::bytes`]. Every
-/// row lies within the backing slice, and whenever [`Self::known_valid_count`]
-/// returns `Some(n)`, `n` equals the exact number of set bits in the window.
+/// Obtain a `BitSlice` directly from raw bytes with [`Self::try_new`], or
+/// borrow one from owned bitmaps via [`crate::BitBuf::mask`],
+/// [`crate::Validity::mask`], or [`crate::IrColumn::mask`]. Row `index` maps
+/// to bit `offset + index` of [`Self::bytes`]. Every row lies within the
+/// backing slice, and whenever [`Self::known_valid_count`] returns `Some(n)`,
+/// `n` equals the exact number of set bits in the window.
+///
+/// Narrow a slice in O(1) with [`Self::window`], materialize its verified
+/// count once with [`Self::verify`], or iterate set rows and contiguous runs
+/// through [`Self::valid_count`] and [`Self::valid_runs`].
 #[derive(Debug, Clone, Copy)]
 pub struct BitSlice<'a> {
     bits: &'a [u8],

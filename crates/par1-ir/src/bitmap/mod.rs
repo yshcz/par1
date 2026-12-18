@@ -1,9 +1,22 @@
-//! Packed bitmaps and their fallible builder.
+//! Owned packed bitmaps ([`BitBuf`]) and their fallible builder
+//! ([`BitBuilder`]).
 //!
-//! [`BitBuilder`] keeps eight initialized scratch bytes beyond the logical
-//! bitmap so kernels can store an unaligned `u64` at its end, and tracks the
-//! running count of set bits across word/fill appends so finishing into a
-//! [`BitBuf`] or [`crate::Validity`] avoids a trailing popcount pass.
+//! `par1-ir` splits bitmask roles across four types:
+//!
+//! - [`BitSlice`] is a `Copy` borrowed view over LSB-first bytes with a cached
+//!   [`BitCount`].
+//! - [`BitBuf`] owns an immutable bit window (for example, a filter selection
+//!   mask) backed by a [`RawBuf`].
+//! - [`BitBuilder`] constructs a packed bitmap incrementally and finishes into
+//!   either a [`BitBuf`] ([`BitBuilder::finish_bit_buf`]) or a normalized
+//!   [`crate::Validity`] ([`BitBuilder::finish_validity`]).
+//! - [`crate::Validity`] wraps a non-empty [`BitBuf`] for column null bitmaps
+//!   and collapses all-valid columns to `None`.
+//!
+//! Internally, [`BitBuilder`] tracks the running set-bit count across word and
+//! fill appends so finishing avoids a trailing popcount pass, and retains
+//! [`HEADROOM`] initialized scratch bytes past the logical tail so bulk
+//! kernels can store an unaligned `u64` at the end.
 
 mod buf;
 

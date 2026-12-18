@@ -1,35 +1,39 @@
-//! [`object_store`] adapters for `par1` async readers and writers.
+//! Read and write Parquet files asynchronously through [`object_store`].
 //!
-//! This is a thin convenience crate implementing `par1`'s async I/O traits over
-//! [`object_store`]. You can also implement those traits directly if you want
-//! custom behavior or a different storage client.
+//! # Feature flags
 //!
-//! To keep `par1`'s versioning stable, `par1-object-store` is versioned
-//! independently of `par1`.
+//! The default build re-exports [`object_store`]. Enable `reader` for
+//! `ObjectStoreReader` (`par1_io::AsyncReadAt`), `writer` for
+//! `ObjectStoreWriter` (`par1_io::AsyncWriteSink`), or `full` for both.
 //!
-//! There are three features (`reader`, `writer`, and `full`), with none enabled
-//! by default; `full` is recommended for most users:
+//! # Sharing a store
 //!
-//! - `reader`: `ObjectStoreReader` implementing `par1_io::AsyncReadAt`
-//!   (re-exported at `par1_reader::io::AsyncReadAt`).
-//! - `writer`: `ObjectStoreWriter` implementing `par1_io::AsyncWriteSink`
-//!   (re-exported at `par1_writer::io::AsyncWriteSink`).
-//! - `full`: enables both `reader` and `writer`.
+//! Share an [`Arc<dyn ObjectStore>`](object_store::ObjectStore) across
+//! operations. Each adapter pairs the store with one [`object_store::path::Path`].
+//! You can clone a reader and use it for concurrent reads of the same object.
+//! Create a fresh writer for each upload. It owns the buffered bytes and
+//! tracks the multipart upload until completion or abort.
 //!
-//! # Sharing and state
+//! # Errors
 //!
-//! `Arc<dyn ObjectStore>` is the shared store handle; each adapter pairs it
-//! with a single object `Path`.
+//! The adapters wrap each [`object_store::Error`] in a [`std::io::Error`].
+//! Use [`std::io::Error::get_ref`] to inspect the original error. The
+//! [`std::io::ErrorKind`] depends on the store error.
 //!
-//! - `ObjectStoreReader` is stateless (`Clone + Send + Sync`): each read passes
-//!   an explicit byte range, so one instance can be shared across readers of
-//!   the same object.
-//! - `ObjectStoreWriter` is stateful and single-use (`Send`, `!Clone`): uploads
-//!   buffer staged bytes and track an active multipart session. Share the
-//!   `Arc<dyn ObjectStore>` and create a fresh `ObjectStoreWriter` per output
-//!   object.
+//! - `NotFound` maps to [`std::io::ErrorKind::NotFound`].
+//! - `AlreadyExists` maps to [`std::io::ErrorKind::AlreadyExists`].
+//! - `PermissionDenied` and `Unauthenticated` map to
+//!   [`std::io::ErrorKind::PermissionDenied`].
+//! - `InvalidPath` and `UnknownConfigurationKey` map to
+//!   [`std::io::ErrorKind::InvalidInput`].
+//! - `NotSupported` and `NotImplemented` map to
+//!   [`std::io::ErrorKind::Unsupported`].
+//! - All other variants map to [`std::io::ErrorKind::Other`].
 //!
 //! # Example
+//!
+//! This round trip uses `full`, an in-memory store, and the native reader
+//! and writer from `par1-reader` and `par1-writer`.
 //!
 //! ```no_run
 //! # #[cfg(all(feature = "reader", feature = "writer"))]
@@ -37,6 +41,7 @@
 //! use std::sync::Arc;
 //! use object_store::memory::InMemory;
 //! use object_store::path::Path;
+//! use par1_ir::{IrBatch, IrBuf, IrColumn, IrField, IrSchema, IrType};
 //! use par1_object_store::{ObjectStoreReader, ObjectStoreWriter};
 //! use par1_reader::AsyncParquetReader;
 //! use par1_writer::AsyncParquetWriter;
@@ -44,19 +49,25 @@
 //! let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
 //! let path = Path::from("events.parquet");
 //!
+//! let schema = Arc::new(IrSchema::new(vec![IrField::new("id", IrType::Int64, false)]));
+//! let ids = IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1i64, 2, 3]), 0, 3, None)?;
+//! let batch = IrBatch::try_new(Arc::clone(&schema), vec![ids], 3)?;
+//!
 //! let sink = ObjectStoreWriter::new(Arc::clone(&store), path.clone());
-//! # let schema = Arc::new(par1_ir::schema::IrSchema::new(vec![]));
-//! let writer = AsyncParquetWriter::try_new(sink, schema)?;
+//! let mut writer = AsyncParquetWriter::try_new(sink, schema)?;
+//! writer.write(&batch).await?;
 //! let (_meta, sink) = writer.finish_into_inner().await?;
 //! let _etag = sink.put_result().and_then(|r| r.e_tag.as_deref());
 //!
 //! let source = ObjectStoreReader::new(store, path);
 //! let mut reader = AsyncParquetReader::open(source).await?;
 //! while let Some(batch) = reader.next_batch().await? {
-//!     let _batch = batch;
+//!     assert_eq!(batch.num_rows(), 3);
 //! }
 //! # Ok(())
 //! # }
+//! # #[cfg(all(feature = "reader", feature = "writer"))]
+//! # let _ = example;
 //! ```
 
 #![forbid(unsafe_code)]

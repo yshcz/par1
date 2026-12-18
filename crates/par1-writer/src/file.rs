@@ -1,5 +1,20 @@
-//! Parquet file framing: magic, column chunks, bloom filters, page indexes
-//! and footer.
+//! Low-level Parquet file framing: leading magic, column chunks, Bloom
+//! filters, page indexes, and footer.
+//!
+//! [`FileFramer`] sits directly below [`ParquetWriter`](crate::ParquetWriter).
+//! It writes the leading `PAR1` magic, gathers short writes below
+//! [`DIRECT_WRITE_MIN`], validates each incoming [`ColumnCloseResult`] against
+//! the schema and row count, rebases chunk-relative page and offset-index
+//! positions into file offsets, places Bloom filters (after each row group or
+//! at the end of the file), and serializes Column Indexes, Offset Indexes, and
+//! the Thrift footer.
+//!
+//! Most callers should use [`ParquetWriter`](crate::ParquetWriter) or
+//! [`AsyncParquetWriter`](crate::AsyncParquetWriter), which layer schema
+//! resolution, sequential [`ColumnEncoder`](crate::ColumnEncoder) management,
+//! and automatic row-group splitting on top. Use [`FileFramer`] directly when
+//! assembling a Parquet file from externally produced column chunks or
+//! building a custom writer driver.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -78,11 +93,14 @@ pub enum BloomFilterPosition {
     End,
 }
 
-/// The settings of the file that [`FileFramer`] writes, from the writer
-/// properties.
+/// File-level framing settings for [`FileFramer`], derived from
+/// [`WriteOptions`](crate::WriteOptions) when used through
+/// [`ParquetWriter`](crate::ParquetWriter).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FramerOptions {
-    /// The format version of the footer: 1 or 2 (`WriterVersion::as_num`).
+    /// The `FileMetaData.version` value recorded in the footer (typically `1`,
+    /// which [`ParquetWriter`](crate::ParquetWriter) always writes per the
+    /// Parquet specification).
     pub writer_version: i32,
     /// The `created_by` of the footer.
     pub created_by: String,
@@ -752,10 +770,10 @@ impl<W: Write> FileFramer<W> {
     /// `buffers` hold the chunk bytes in file order (e.g. the dictionary page,
     /// then the data pages) and together must be exactly the
     /// `compressed_size` bytes that start at the chunk's first page offset.
-    /// The offsets in `close` are relative to the buffer that holds the whole
-    /// chunk, as for `SerializedRowGroupWriter::append_column`; they are
-    /// rebased to file offsets here. `close.column_descr` must equal the
-    /// leaf of the schema at the chunk's position in the row group.
+    /// The offsets in `close` are relative to the start of the concatenated
+    /// chunk bytes (`close.metadata.start_offset()`, typically `0`) and are
+    /// rebased to file offsets here. `close.column_descr` must equal the leaf
+    /// of the schema at the chunk's position in the row group.
     ///
     /// On an error from validation the row group is left unchanged.
     pub fn append_chunk(&mut self, buffers: &[&[u8]], close: ColumnCloseResult) -> Result<()> {
@@ -954,9 +972,10 @@ impl<W: Write> Gather<W> {
     }
 }
 
-/// Clears the fields `SerializedRowGroupWriter::append_column` does not
-/// keep, and moves the page offsets by `shift`. The offsets left were
-/// checked to lie in the chunk, so they do not overflow.
+/// Clears file-level metadata fields that [`FileFramer`] populates itself
+/// (index and Bloom filter locations, file path, and file offset) and moves
+/// page offsets by `shift`. Callers check offsets lie in the chunk beforehand,
+/// so rebasing cannot overflow.
 fn rebase(metadata: &mut ColumnChunkMetaData, shift: i64) -> Result<()> {
     metadata.set_index_page_offset(None);
     metadata.shift_page_offsets(shift)?;

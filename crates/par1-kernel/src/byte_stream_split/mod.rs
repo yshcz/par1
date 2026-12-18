@@ -7,6 +7,25 @@
 //! supports both dense interleaving (AVX2 on `x86_64` and auto-vectorized
 //! portable paths for 4- and 8-byte values) and O(1) direct plane gathering for
 //! sparse row selections without decoding skipped rows.
+//!
+//! # Example
+//!
+//! ```
+//! use par1_kernel::byte_stream_split::{ByteStreamSplitDecoder, ByteStreamSplitEncoder};
+//!
+//! let input = [1.5_f32, -2.25, 3.75, 0.0];
+//! let mut enc = ByteStreamSplitEncoder::try_new(size_of::<f32>())?;
+//! let mut page = Vec::new();
+//! enc.begin(&mut page, input.len());
+//! enc.put_values(&mut page, &input)?;
+//! enc.finish()?;
+//!
+//! let mut dec = ByteStreamSplitDecoder::try_new(&page, size_of::<f32>())?;
+//! let mut decoded = Vec::new();
+//! dec.decode::<f32>(input.len(), &mut decoded)?;
+//! assert_eq!(decoded, input);
+//! # Ok::<(), par1_format::errors::ParquetError>(())
+//! ```
 
 pub mod decode;
 

@@ -231,11 +231,18 @@ fn byte_offset_in(shared: &SharedBuf, ptr: NonNull<u8>) -> usize {
     ptr.as_ptr().addr() - base
 }
 
-/// An immutable, contiguous byte buffer with lazy reference counting.
+/// An immutable, contiguous byte buffer with deferred reference counting.
 ///
-/// Unshared buffers built from `Vec<T>` keep the raw allocation inline until
-/// cloned, sliced, or queried for an [`AllocId`], at which point a [`OnceLock`]
-/// publishes a shared `Arc` backed by a single non-generic `OwnedBytes` owner.
+/// Construct a `RawBuf` from a `Vec<T>` via [`Self::from_vec`], from a
+/// `bytes::Bytes` via `From<Bytes>`, or from an external allocation via
+/// [`Self::from_owner`]. Slice windows in O(1) with [`Self::try_slice`],
+/// reinterpret aligned bytes as typed scalars with [`Self::try_into_typed`],
+/// and reclaim uniquely owned `Vec`-backed storage via [`Self::try_into_vec`]
+/// or [`Self::try_into_init_buf`].
+///
+/// Buffers created from `Vec<T>` keep the allocation inline without touching
+/// atomics until cloned, sliced, or queried for an [`AllocId`], at which point
+/// a [`OnceLock`] promotes ownership into a shared [`Arc`].
 pub struct RawBuf {
     ptr: NonNull<u8>,
     byte_len: usize,
@@ -1130,11 +1137,17 @@ impl Drop for InitBuf {
     }
 }
 
-/// Immutable contiguous scalar values in native byte order.
+/// Immutable contiguous [`Scalar`] values in native byte order.
 ///
-/// This is a transparent typed wrapper over [`RawBuf`]. Alignment and element
-/// stride are checked on construction, so [`Self::as_slice`] is infallible,
-/// while cloning, dropping, and promotion share [`RawBuf`]'s non-generic
+/// Construct directly from a `Vec<T>` with [`Self::from_vec`], or validate an
+/// existing [`RawBuf`] without copying via [`Self::from_raw`] or
+/// [`RawBuf::try_into_typed`]. Alignment and element stride are checked once on
+/// construction so [`Self::as_slice`] is infallible. Unwrap back to [`RawBuf`]
+/// with [`Self::into_raw`] without promoting an unshared buffer, or reclaim
+/// exclusive storage with [`Self::try_into_vec`].
+///
+/// `IrBuf<T>` is a `#[repr(transparent)]` wrapper around [`RawBuf`], so
+/// cloning, dropping, and lazy sharing reuse [`RawBuf`]'s non-generic
 /// implementation.
 #[repr(transparent)]
 pub struct IrBuf<T: Scalar>(RawBuf, PhantomData<[T]>);

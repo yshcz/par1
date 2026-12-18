@@ -1,5 +1,33 @@
-//! PLAIN encoding of fixed-width values and byte arrays into a page buffer,
-//! and PLAIN decoding ([`decode`], [`decode_bytes`]).
+//! PLAIN encoding and decoding for fixed-width values, booleans, and byte
+//! arrays.
+//!
+//! Fixed-width [`PlainValue`] types (`u16`, `i32`, `u32`, `i64`, `u64`, `f32`,
+//! `f64`) encode to little-endian bytes via [`encode`] and [`encode_with_valid`],
+//! compacting out nulls in one pass when given an optional [`BitSlice`]
+//! selection. Use [`encode_mapped`] / [`encode_mapped_with_valid`] for values
+//! that convert into another [`Pod`] wire representation (such as big-endian
+//! decimals or narrowed integers).
+//!
+//! Variable-length byte-array encoding lives in [`bytes`], fixed-width and
+//! boolean decoding in [`decode`], and byte-array decoding in [`decode_bytes`].
+//!
+//! # Example
+//!
+//! ```
+//! use par1_ir::BitSlice;
+//! use par1_kernel::plain::{decode, encode};
+//!
+//! let values = [10_i32, 20, 30, 40];
+//! let mask = BitSlice::try_new(&[0b1011_u8], 0, 4)?;
+//! let mut encoded = Vec::new();
+//! encode(&values, Some(mask), &mut encoded);
+//!
+//! let mut decoded = Vec::new();
+//! let consumed = decode::decode::<i32>(&encoded, 3, &mut decoded)?;
+//! assert_eq!(consumed, encoded.len());
+//! assert_eq!(decoded, [10, 20, 40]);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 pub mod bytes;
 pub mod decode;

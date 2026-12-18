@@ -20,8 +20,20 @@ pub(super) enum LeafState {
 
 /// Prepared input for one Parquet leaf column shredded from an Arrow array.
 ///
-/// Shares only its own pinned leaf payload buffers across open pages and keeps
-/// any nested definition/repetition [`Levels`].
+/// Produced in Parquet schema order by [`Self::compute`] and passed to
+/// [`ColumnEncoder::write`](super::ColumnEncoder::write) for column-parallel
+/// encoding. Each `LeafColumn` pins only its own leaf payload buffers (never
+/// sibling columns) and retains definition/repetition [`Levels`] for nested
+/// inputs.
+///
+/// Structural and type errors (type mismatches, unsupported types, or
+/// excessive nesting depth) fail [`Self::compute`] immediately. By contrast,
+/// nulls encountered in a non-nullable field or in a reached non-nullable
+/// descendant are deferred onto the affected leaf (inspectable via
+/// [`Self::error`]) so sibling leaves still finish shredding; passing such a
+/// leaf to [`ColumnEncoder::write`](super::ColumnEncoder::write) returns
+/// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+/// with the column path while leaving an open encoder usable.
 #[derive(Debug, Clone)]
 pub struct LeafColumn {
     pub(super) state: LeafState,

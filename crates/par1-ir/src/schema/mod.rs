@@ -4,12 +4,32 @@
 //! enums describe the logical shape of a batch, while physical buffer layouts
 //! live in [`crate::column`]. [`ParquetField`] pairs each batch node with the
 //! definition and repetition levels used during decoding and nested assembly,
-//! and [`LeafLookup`] resolves leaves of a `par1_format::SchemaDescriptor` by
-//! path or Parquet field id.
+//! and [`LeafLookup`] resolves leaves of a
+//! [`par1_format::schema::SchemaDescriptor`] by path or Parquet field id.
 //!
-//! [`read`] maps Parquet metadata (with optional caller-supplied or embedded
-//! schema hints) into [`ParquetField`] trees; adapters such as `par1-arrow`
-//! translate between these schema types and their external representations.
+//! [`ir_to_parquet_schema`] converts an [`IrSchema`] into a Parquet schema for
+//! writing, and [`read`] maps Parquet metadata (with optional caller-supplied
+//! or embedded schema hints) back into [`ParquetField`] trees. External
+//! adapters such as `par1-arrow` translate between these schema types and
+//! their own representations.
+//!
+//! # Example
+//!
+//! ```
+//! use par1_ir::schema::read::{ReadSchemaOptions, parquet_to_schema};
+//! use par1_ir::schema::{IrField, IrSchema, IrType, ir_to_parquet_schema};
+//!
+//! let schema = IrSchema::new(vec![
+//!     IrField::new("id", IrType::Int64, false),
+//!     IrField::new("name", IrType::Utf8, true),
+//! ]);
+//! let parquet = ir_to_parquet_schema(&schema, false, None)?;
+//! let mapped = parquet_to_schema(&parquet, None, &ReadSchemaOptions::default(), None)?;
+//!
+//! assert_eq!(mapped.schema().as_ref(), &schema);
+//! assert_eq!(mapped.leaf_for_path(&["name"]), Some(1));
+//! # Ok::<(), par1_format::errors::ParquetError>(())
+//! ```
 
 pub mod read;
 mod write;
@@ -255,10 +275,18 @@ impl fmt::Display for IntervalUnit {
     }
 }
 
-/// The type of a field.
+/// The logical type of a batch field.
 ///
-/// The variants mirror `arrow_schema::DataType`. The column data layout lives
-/// in [`crate::column`]; this type is the logical type of the schema.
+/// The variants mirror `arrow_schema::DataType` and distinguish nominal types
+/// that share a physical representation (such as `Int32`, `Date32`, and
+/// `Decimal32`). Physical column buffers live in [`crate::column::IrData`],
+/// and [`crate::IrBatch::try_new`] checks that each column's storage matches
+/// its field's `IrType`.
+///
+/// Deeply nested trees (`List`, `Struct`, `Map`, `Dict`) clone and drop
+/// iteratively so untrusted inputs cannot overflow the call stack. Use
+/// [`fixed_layout_of`] to query the `(byte_width, align_log2)` of fixed-width
+/// leaf variants.
 #[derive(Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum IrType {
@@ -643,7 +671,13 @@ impl fmt::Display for IrType {
     }
 }
 
-/// One field of a batch: name, type, nullability, and metadata.
+/// One field of an [`IrSchema`]: name, logical [`IrType`], nullability, and
+/// string key-value metadata.
+///
+/// Non-nullable fields (`is_nullable() == false`) reject columns containing
+/// nulls during [`crate::IrBatch::try_new`]. Field metadata carries optional
+/// annotations such as [`PARQUET_FIELD_ID_META_KEY`], parsed by
+/// [`Self::field_id`].
 #[derive(PartialEq, Eq, Hash)]
 pub struct IrField {
     name: String,
@@ -818,7 +852,12 @@ impl fmt::Display for IrField {
     }
 }
 
-/// The fields of a batch and their metadata.
+/// Ordered schema of an [`crate::IrBatch`], pairing top-level [`IrField`]
+/// definitions with batch-level string key-value metadata.
+///
+/// Batches hold schemas inside an `Arc<IrSchema>` so slicing and cloning
+/// batches share schema metadata without copying. Convert to and from Parquet
+/// schemas with [`ir_to_parquet_schema`] and [`read::parquet_to_schema`].
 #[derive(Default, PartialEq, Eq)]
 pub struct IrSchema {
     fields: Vec<IrField>,

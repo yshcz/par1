@@ -1,7 +1,7 @@
 //! Scoped spare-capacity writers and uninitialized stack scratch buffers.
 //!
 //! Encapsulates `Vec::set_len` and `MaybeUninit` stack batch projection behind
-//! entry-checked handles so callers stay free of `unsafe`.
+//! entry-checked handles.
 
 use std::mem::MaybeUninit;
 

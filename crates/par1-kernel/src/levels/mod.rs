@@ -2,9 +2,9 @@
 //! bitmaps, multi-bit levels of nested columns, and [`LevelDecoder`], which
 //! decodes levels of either kind back to levels, validity or counts.
 //!
-//! The levels are one bit wide, and both Arrow bitmaps and Parquet bit-packed
-//! runs are LSB-first, so a mixed 64-bit word of a bitmap is copied as eight
-//! bit-packed bytes, and all-valid / all-null words become RLE runs.
+//! The levels are one bit wide, and both `par1-ir` bitmaps and Parquet
+//! bit-packed runs are LSB-first, so a mixed 64-bit word of a bitmap is copied
+//! as eight bit-packed bytes, and all-valid / all-null words become RLE runs.
 
 use par1_ir::BitSlice;
 use par1_ir::bit::BitChunks;

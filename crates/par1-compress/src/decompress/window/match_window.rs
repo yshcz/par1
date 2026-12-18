@@ -114,7 +114,7 @@ impl<'a> MatchWindow<'a> {
     }
 
     /// Copies `len` bytes starting `offset` bytes back in the initialized
-    /// prefix into the tail, handling overlapping patterns cleanly.
+    /// prefix into the tail, including overlapping RLE/repeating patterns.
     #[inline]
     pub(in crate::decompress) fn copy_match(
         &mut self,

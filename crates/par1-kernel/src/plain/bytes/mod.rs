@@ -1,5 +1,13 @@
-//! PLAIN encoding of byte arrays: each value as a little-endian `u32` length
-//! followed by its bytes.
+//! PLAIN encoding of variable-length byte arrays: each value written as a
+//! little-endian `u32` byte length followed by its raw bytes.
+//!
+//! Encode contiguous offset-indexed slices with [`encode`] (or
+//! [`encode_min_max`] to track min/max byte ranges in the same pass),
+//! `(start, end)` span pairs with [`encode_pairs`] / [`encode_pairs_min_max`],
+//! and 16-byte byte views with [`encode_views`]. Span validation and
+//! windowing helpers ([`Spans`], [`Pairs`], [`Window`], [`PLAIN_SLACK`]) let
+//! callers split large inputs across page boundaries without re-validating
+//! offsets.
 
 use par1_format::errors::Result;
 use par1_ir::{Offset, OffsetSlice};

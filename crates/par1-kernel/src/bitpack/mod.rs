@@ -1,5 +1,14 @@
-//! LSB-first bit packing and unpacking of `u32` values, as used by Parquet's
-//! bit-packed runs.
+//! LSB-first bit packing and unpacking of `u32` values for Parquet bit-packed
+//! runs (`bit_width` in `0..=32`).
+//!
+//! Encode fixed-width runs with [`pack`] or 32-value blocks with [`pack32`],
+//! compute packed byte lengths with [`packed_len`], and decode with [`unpack`],
+//! [`unpack32`], or [`unpack_max_in_stream`] (which tracks the maximum value
+//! alongside unpacking for dictionary key bounds checks).
+//!
+//! [`BitPackedSlice`] pairs a run's exact byte payload with any trailing slack
+//! bytes from the same backing page stream so word-wide and SIMD unpackers can
+//! load wide vectors up to the end of the run without per-group tail branches.
 
 mod raw;
 #[cfg(target_arch = "x86_64")]

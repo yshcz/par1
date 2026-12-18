@@ -562,22 +562,28 @@ impl RowGroupStepper {
     }
 }
 
-/// Decodes selected rows of one row group from owned column-chunk bytes into
-/// [`IrBatch`]es.
+/// Decodes selected rows of one row group from owned column-chunk or
+/// sparse-page bytes into [`IrBatch`]es.
 ///
-/// A [`RowGroupDecoder`] is `Send + 'static` and self-contained: it owns every
-/// compressed column chunk it needs and yields batches of up to the configured
-/// batch size. Once finished (or dropped early), [`Self::into_report`]
-/// produces a [`RowGroupReport`] for
+/// Obtained from
+/// [`FileDecoder::poll_row_group`](crate::FileDecoder::poll_row_group), a
+/// [`RowGroupDecoder`] is `Send + 'static` and self-contained: it owns every
+/// compressed column chunk or sparse page it needs and can be moved onto a
+/// worker thread. Iterate it via [`Iterator`] (or [`Self::next_batch`]), or
+/// reuse column buffers across batches with [`Self::next_batch_into`]. Once
+/// finished or stopped early, [`Self::into_report`] produces a
+/// [`RowGroupReport`] for
 /// [`FileDecoder::report_row_group`](crate::FileDecoder::report_row_group).
 ///
-/// A batch is shorter than the batch size also when a column cannot hold more
-/// of the rows in one array (a `Utf8` or `Binary` column past the 2 GiB of its
-/// 32-bit offsets, a `FixedSizeBinary` column past 2 GiB of values), or when
-/// the rows of the nested columns hold more than the estimated bytes of a batch
-/// (see `crate::nested`): the batch is cut to the rows every column holds, and
-/// the next one starts after them. A row of nested columns past the limit on
-/// one row is an error.
+/// A batch can be shorter than the configured batch size when a flat column
+/// reaches its 2 GiB buffer limit (`Utf8` or `Binary` 32-bit offsets, or
+/// `FixedSizeBinary` values), or when the estimated decoded bytes of nested
+/// columns exceed
+/// [`ReadOptions::with_batch_bytes`](crate::ReadOptions::with_batch_bytes): the
+/// batch is cut to the rows every column fits, and the next batch starts after
+/// them. Every batch still allows at least one row; a single row of nested
+/// columns exceeding the 1 GiB per-row limit returns an error before its values
+/// are decoded.
 #[derive(Debug)]
 pub struct RowGroupDecoder {
     stepper: RowGroupStepper,
@@ -651,10 +657,15 @@ impl RowGroupDecoder {
         self.stepper.row_group()
     }
 
-    /// The rows of the row group this decoder yields, in row-group-local
-    /// coordinates, from when it was handed out: for a decoder of the rest of
-    /// a row group ([`FileDecoder::poll_row_group`](crate::FileDecoder::poll_row_group)
-    /// after [`poll_batch`](crate::FileDecoder::poll_batch)), the rest only.
+    /// The bounding row-group-local row span (`first..last`) that this decoder
+    /// covers from when it was handed out.
+    ///
+    /// When row filters or a sparse [`RowSelection`] are active, rows inside
+    /// this span may be skipped rather than emitted. For a decoder handed out
+    /// by [`FileDecoder::poll_row_group`](crate::FileDecoder::poll_row_group)
+    /// after [`FileDecoder::poll_batch`](crate::FileDecoder::poll_batch)
+    /// already emitted part of the row group, this span covers only the
+    /// remaining rows.
     pub fn row_range(&self) -> Range<usize> {
         self.stepper.row_range()
     }
@@ -732,7 +743,11 @@ impl RowGroupDecoder {
         }
     }
 
-    /// Yields the next batch in row order.
+    /// Decodes and yields the next batch in row order, or `None` once the row
+    /// group is exhausted or a previous batch returned an error.
+    ///
+    /// For streaming loops that process one batch at a time and want to reuse
+    /// column allocations across batches, use [`Self::next_batch_into`].
     pub fn next_batch(&mut self) -> Option<Result<IrBatch>> {
         self.stepper
             .step_resident(self.resident, &mut self.budget, None)

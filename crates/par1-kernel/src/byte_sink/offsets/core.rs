@@ -428,8 +428,18 @@ impl<O: Offset> Drop for Rollback<'_, O> {
     }
 }
 
-/// Invariant-preserving accumulator for Arrow `Utf8`, `Binary`, `LargeUtf8`,
-/// and `LargeBinary` columns.
+/// Invariant-preserving accumulator for `par1-ir` offset-backed leaves
+/// ([`Utf8Values`] / [`BinaryValues`] with `i32` or `i64` offsets).
+///
+/// Maintains monotonic non-overflowing offsets and (when `is_utf8` is `true`)
+/// strict UTF-8 validity across every append. Append values through
+/// [`Self::with_batch`], `decode_offsets_into`, or `decode_dict_bytes_into`,
+/// pad or scatter nulls with [`Self::push_nulls`] and
+/// [`Self::spread_in_place`], and wrap multi-step appends in
+/// [`Self::try_transaction`] for atomic rollback on error or unwind. Reuse
+/// backing allocations across batches via [`Self::adopt_pool`] /
+/// [`Self::take_empty_pool`], and materialize the validated [`OffsetLeaf`]
+/// with [`Self::finish`].
 pub struct OffsetSink<O: Offset> {
     offsets: Vec<O>,
     values: Vec<u8>,

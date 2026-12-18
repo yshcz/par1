@@ -1,11 +1,31 @@
-//! High-level read entry points: [`ReadOptions`] for configuring a read,
-//! [`ParquetReader`] for iterating [`IrBatch`]es synchronously from any
-//! [`ReadAt`] source, and [`AsyncParquetReader`] for streaming [`IrBatch`]es
-//! asynchronously from any [`AsyncReadAt`] source.
+//! Read native batches with [`ParquetReader`] over a [`ReadAt`] source
+//! or [`AsyncParquetReader`] over an [`AsyncReadAt`] source.
 //!
-//! Together they sit at the top of the reader stack, driving a
-//! [`FileDecoder`] (and [`MetadataDecoder`] during open) through
-//! [`IoScheduler`](crate::IoScheduler).
+//! Both readers use [`IoScheduler`](crate::IoScheduler) to fetch the ranges
+//! requested by [`MetadataDecoder`] during opening and [`FileDecoder`]
+//! during a scan.
+//!
+//! # Construction paths
+//!
+//! - `open`: reads every column of every row with default [`OpenOptions`] and
+//!   [`ReadOptions`].
+//! - `open_with`: opens with default [`OpenOptions`] and applies custom
+//!   [`ReadOptions`] (including any [`ReadOptions::with_io_hints`] override).
+//! - `open_metadata` followed by `from_metadata`: customizes [`OpenOptions`]
+//!   (such as file size, schema options, or eager page indexes) and produces a
+//!   `Clone + Send + Sync` [`PreparedMetadata`] you can cache and reuse across
+//!   scans.
+//! - `from_decoder`: wraps a pre-built [`FileDecoder`], letting callers adjust
+//!   or inspect the decoder before handing I/O execution to the reader.
+//!
+//! # Buffer reuse
+//!
+//! Iterating [`ParquetReader`] or calling [`AsyncParquetReader::next_batch`]
+//! returns owned batches. In a streaming loop that consumes one batch at a
+//! time, pass an `Option<IrBatch>` slot to [`ParquetReader::next_batch_into`]
+//! or [`AsyncParquetReader::next_batch_into`] (or return finished batches via
+//! `recycle_batch`) so uniquely owned column allocations are reused across
+//! batches.
 
 #[cfg(test)]
 mod tests;
@@ -28,14 +48,40 @@ use crate::io::{
 };
 use crate::metadata::{MetadataDecoder, OpenOptions, PreparedMetadata};
 
-/// Reads native batches from a [`ReadAt`] source on the calling thread.
+/// Reads native [`IrBatch`]es synchronously from any [`ReadAt`] source (such as
+/// [`std::fs::File`], [`Bytes`], `&R`, [`Arc<R>`], or [`Box<R>`]) on the
+/// calling thread.
+///
+/// Implements [`Iterator`] yielding `Result<IrBatch>`. For streaming loops that
+/// process one batch at a time, call [`Self::next_batch_into`] (or return
+/// finished batches via [`Self::recycle_batch`]) to reuse uniquely owned column
+/// buffers. Inspect the projected output schema via [`Self::schema`], or wrap
+/// a pre-built [`FileDecoder`] with [`Self::from_decoder`].
 ///
 /// The decoder's requests go through an [`IoScheduler`](crate::IoScheduler)
-/// with the source's [`ReadAt::hints`] (or those of
-/// [`ReadOptions::with_io_hints`]), and each round of physical reads goes to
-/// [`ReadAt::read_ranges`]. A failed prefetch is declined and read again when
-/// needed; a failed required read ends the read with its error. After an error
-/// the iterator ends.
+/// with the source's [`ReadAt::hints`] (or [`ReadOptions::with_io_hints`]),
+/// and each round of physical reads goes to [`ReadAt::read_ranges`]. A failed
+/// prefetch is declined and retried as required if reached, and a failed
+/// optional pruning request (bloom filter or page index) is omitted; a failed
+/// required data read ends the reader with its error, after which iteration
+/// returns `None`.
+///
+/// # Example
+///
+/// ```no_run
+/// use par1_reader::{ParquetReader, ReadOptions, Result};
+///
+/// # fn main() -> Result<()> {
+/// let file = std::fs::File::open("data.parquet")?;
+/// let mut reader = ParquetReader::open_with(file, ReadOptions::new())?;
+/// let mut slot = None;
+/// while reader.next_batch_into(&mut slot)? {
+///     let batch = slot.as_ref().expect("ready batch");
+///     let _rows = batch.num_rows();
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct ParquetReader<R: ?Sized> {
     decoder: FileDecoder,
@@ -77,8 +123,10 @@ impl<R: ReadAt + ?Sized> ParquetReader<R> {
     /// [`IoHints::footer_prefetch`]. Reads go through an
     /// [`IoScheduler`](crate::IoScheduler) with the source's hints.
     ///
-    /// Embedded `ARROW:schema` metadata is ignored. To apply an explicit
-    /// schema hint, call [`PreparedMetadata::with_schema_hint`] on the result.
+    /// Embedded `ARROW:schema` metadata is ignored. To apply a schema hint or
+    /// requested output schema, call [`PreparedMetadata::with_schema_hint`],
+    /// [`PreparedMetadata::with_hint_schema`], or
+    /// [`PreparedMetadata::with_requested_schema`] on the result.
     pub fn open_metadata(source: &R, options: OpenOptions) -> Result<PreparedMetadata> {
         Self::open_metadata_with_hints(source, options, source.hints())
     }
@@ -106,7 +154,7 @@ impl<R: ReadAt + ?Sized> ParquetReader<R> {
         }
     }
 
-    /// The schema of the batches.
+    /// The projected output schema of the batches yielded by this reader.
     pub fn schema(&self) -> &Arc<IrSchema> {
         self.decoder.schema()
     }
@@ -247,19 +295,43 @@ impl<R: ReadAt> Iterator for ParquetReader<R> {
     }
 }
 
-/// Reads native batches asynchronously from an [`AsyncReadAt`] source.
+/// Reads native [`IrBatch`]es asynchronously from any [`AsyncReadAt`] source
+/// (such as an object-store adapter, [`Arc<R>`], or [`Box<R>`]).
+///
+/// Pull batches with `async fn` [`Self::next_batch`], or reuse uniquely owned
+/// column buffers across batches with [`Self::next_batch_into`] and
+/// [`Self::recycle_batch`]. Inspect the projected output schema via
+/// [`Self::schema`], or wrap a pre-built [`FileDecoder`] with
+/// [`Self::from_decoder`].
 ///
 /// Requests are coalesced, split, budgeted, and pipelined across concurrent
 /// [`AsyncReadAt::read_ranges`] futures through an
 /// [`IoScheduler`](crate::IoScheduler) with the source's
-/// [`AsyncReadAt::hints`] (or those of [`ReadOptions::with_io_hints`]).
+/// [`AsyncReadAt::hints`] (or [`ReadOptions::with_io_hints`]).
 ///
 /// Active fetch futures live inside the reader rather than on the stack frame
 /// of [`Self::next_batch`], so dropping a pending `next_batch` future (for
 /// example inside a `select!`) keeps in-flight reads intact for the next call.
-/// A failed prefetch is declined and read again when needed; a failed required
-/// read returns the error and ends the reader (later [`Self::next_batch`]
-/// calls return `Ok(None)`).
+/// A failed prefetch is declined and retried as required if reached, and a
+/// failed optional pruning request (bloom filter or page index) is omitted; a
+/// failed required data read returns the error and ends the reader (later
+/// [`Self::next_batch`] calls return `Ok(None)`).
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn example(source: Box<dyn par1_reader::AsyncReadAt>) -> par1_reader::Result<()> {
+/// use par1_reader::{AsyncParquetReader, Projection, ReadOptions};
+///
+/// let options = ReadOptions::new().with_projection(Projection::names(["id"]));
+/// let mut reader = AsyncParquetReader::open_with(source, options).await?;
+/// while let Some(batch) = reader.next_batch().await? {
+///     let _rows = batch.num_rows();
+/// }
+/// # Ok(())
+/// # }
+/// # let _ = example;
+/// ```
 #[derive(Debug)]
 pub struct AsyncParquetReader<R: ?Sized> {
     decoder: FileDecoder,
@@ -280,8 +352,10 @@ impl<R: AsyncReadAt + ?Sized> AsyncParquetReader<R> {
     /// large footer or out-of-tail page indexes) run through an
     /// [`IoScheduler`](crate::IoScheduler) with the source's hints.
     ///
-    /// Embedded `ARROW:schema` metadata is ignored. To apply an explicit
-    /// schema hint, call [`PreparedMetadata::with_schema_hint`] on the result.
+    /// Embedded `ARROW:schema` metadata is ignored. To apply a schema hint or
+    /// requested output schema, call [`PreparedMetadata::with_schema_hint`],
+    /// [`PreparedMetadata::with_hint_schema`], or
+    /// [`PreparedMetadata::with_requested_schema`] on the result.
     pub async fn open_metadata(source: &R, options: OpenOptions) -> Result<PreparedMetadata> {
         Self::open_metadata_with_hints(source, options, source.hints()).await
     }
@@ -314,7 +388,7 @@ impl<R: AsyncReadAt + ?Sized> AsyncParquetReader<R> {
         }
     }
 
-    /// The schema of the batches.
+    /// The projected output schema of the batches yielded by this reader.
     pub fn schema(&self) -> &Arc<IrSchema> {
         self.decoder.schema()
     }

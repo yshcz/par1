@@ -1,12 +1,22 @@
 //! Zero-copy borrowed write-input boundary feeding leaf shredding.
 //!
-//! [`ColumnInput`] isolates write-only input shapes—such as run-end encoding
-//! and masked nulls underneath nullable or list ancestors—inside `par1-writer`
-//! so callers like `par1-arrow` can shred arrays directly into
-//! [`crate::WriteLeaf`] values without building an intermediate `IrBatch`.
-//! Splitting [`ColumnInput::bytes`] from [`ColumnInput::to_raw_buf`] ensures
-//! transient parent validity bitmaps and list-view/shifted-list buffers are
-//! read directly without taking reference-counted ownership.
+//! [`ColumnInput`] lets [`shred_column`](crate::shred_column) and
+//! [`WriteLeaf::try_from_input`](crate::WriteLeaf::try_from_input) read
+//! columnar data directly into normalized [`WriteLeaf`](crate::WriteLeaf)
+//! values without constructing an intermediate [`IrBatch`](par1_ir::IrBatch):
+//!
+//! - Use [`IrColumnInput`] to wrap an existing [`IrColumn`] and its schema
+//!   [`IrType`] when shredding native IR columns (for example, before feeding
+//!   parallel [`ColumnEncoder`](crate::ColumnEncoder) instances).
+//! - Implement [`ColumnInput`] directly when adapting external columnar memory
+//!   such as Arrow arrays. This boundary isolates write-only shapes, including
+//!   run-end encoded columns ([`InputKind::RunEnd`]) and masked nulls beneath
+//!   nullable structs or lists, inside `par1-writer`.
+//!
+//! Splitting [`ColumnInput::bytes`] from [`ColumnInput::to_raw_buf`] keeps
+//! transient parent validity bitmaps and list offsets borrowed during level
+//! calculation, retaining shared [`RawBuf`] ownership only for leaf buffers
+//! stored inside a [`WriteLeaf`](crate::WriteLeaf).
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::RawBuf;

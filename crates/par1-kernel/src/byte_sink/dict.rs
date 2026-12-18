@@ -168,7 +168,7 @@ impl<O: Offset + Scalar> OffsetDictionary<O> {
     }
 }
 
-/// A dictionary of byte arrays stored as validated Arrow views backed by a
+/// A dictionary of byte arrays stored as validated 16-byte views backed by a
 /// `par1-ir` view leaf.
 #[derive(Debug, Clone)]
 pub struct ViewDictionary {

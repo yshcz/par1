@@ -1,12 +1,12 @@
-//! Arrow dictionary keys from the indices of a dictionary-encoded data page,
+//! Typed dictionary keys from the indices of a dictionary-encoded data page,
 //! under the [decoding contract](crate#decoding-contract): [`decode_keys`].
 //!
-//! The indices of a page are the keys of a dictionary array whose values
-//! are the dictionary page, so a reader that keeps the dictionary unpacks
-//! them straight into the key buffer instead of gathering values. An RLE run
-//! is a fill, a bit-packed run is unpacked with its maximum computed in the
-//! same pass, and the maximum of the call is checked once against the length
-//! of the dictionary: no branch per key.
+//! The indices of a page are the keys of a `par1-ir` dictionary column whose
+//! values are the dictionary page, so a reader that keeps the dictionary
+//! unpacks them straight into the key buffer instead of gathering values. An
+//! RLE run is a fill, a bit-packed run is unpacked with its maximum computed
+//! in the same pass, and the maximum of the call is checked once against the
+//! length of the dictionary: no branch per key.
 //!
 //! Keys of 32 bits (and of 8, for indices of at most 8 bits) are unpacked in
 //! place; the other widths through a block of `u32` on the stack, narrowed
@@ -45,8 +45,8 @@ mod sealed {
     }
 }
 
-/// The native type of an Arrow dictionary key: `i8`, `i16`, `i32`, `i64`,
-/// `u8`, `u16`, `u32` or `u64`.
+/// Native integer type of a `par1-ir` dictionary key ([`par1_ir::DictKey`]):
+/// `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, or `u64`.
 pub trait Key: Copy + Default + Send + Sync + 'static + sealed::Sealed {
     /// The most entries a dictionary of these keys indexes: the largest key,
     /// plus one.

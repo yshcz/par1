@@ -1,4 +1,54 @@
-//! Arrow-typed statistics helpers.
+//! Arrow-typed metadata pruning helpers for custom row-group and page
+//! skipping.
+//!
+//! Extract row-group and page min/max, null-count, distinct-count, and
+//! page-row-count statistics as Arrow arrays with [`StatisticsConverter`]
+//! under a chosen [`StatisticsTrustPolicy`], or probe loaded Split Block Bloom
+//! Filters with [`check_bloom_filter`]. Pass the surviving row groups and
+//! optional per-row-group selections into
+//! [`ReadOptions::with_row_group_specs`](super::ReadOptions::with_row_group_specs)
+//! via [`RowGroupSpec`](super::RowGroupSpec).
+//!
+//! # Example
+//!
+//! ```
+//! # #[cfg(all(feature = "reader", feature = "writer"))]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::sync::Arc;
+//!
+//! use arrow_array::{Int64Array, RecordBatch};
+//! use arrow_schema::{DataType, Field, Schema};
+//! use bytes::Bytes;
+//! use par1_arrow::reader::{OpenOptions, ParquetReader, StatisticsConverter};
+//! use par1_arrow::writer::{ParquetWriter, WriteOptions};
+//!
+//! let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+//! let batch = RecordBatch::try_new(
+//!     Arc::clone(&schema),
+//!     vec![Arc::new(Int64Array::from(vec![10, 20, 30, 40]))],
+//! )?;
+//! let mut buf = Vec::new();
+//! let opts = WriteOptions::new().with_max_row_group_rows(Some(2));
+//! let mut writer = ParquetWriter::try_new_with(&mut buf, schema, opts)?;
+//! writer.write(&batch)?;
+//! writer.finish()?;
+//!
+//! let metadata = ParquetReader::open_metadata(&Bytes::from(buf), OpenOptions::default())?;
+//! let conv = StatisticsConverter::for_name(&metadata, "id")?;
+//! assert!(conv.min_max_trusted());
+//!
+//! let mins = conv.row_group_mins(&[0, 1])?;
+//! let mins = mins.as_any().downcast_ref::<Int64Array>().expect("Int64 mins");
+//! assert_eq!(mins.values().as_ref(), &[10, 30]);
+//!
+//! let maxes = conv.row_group_maxes(&[0, 1])?;
+//! let maxes = maxes.as_any().downcast_ref::<Int64Array>().expect("Int64 maxes");
+//! assert_eq!(maxes.values().as_ref(), &[20, 40]);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "reader", feature = "writer")))]
+//! # fn main() {}
+//! ```
 
 use crate::convert::column_to_arrow;
 use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
@@ -13,6 +63,12 @@ fn wrong_type() -> ParquetError {
 
 /// Turns the statistics of one leaf column into Arrow arrays, one entry per
 /// row group or page, for a caller's own pruning.
+///
+/// For `Dictionary(K, V)` columns, min and max arrays are unwrapped to the
+/// value type `V`. Wherever statistics are missing or the column's min/max
+/// order is untrusted under the active [`StatisticsTrustPolicy`] (when
+/// [`Self::min_max_trusted`] is `false`), min and max entries are returned as
+/// NULL (producing all-NULL arrays for untrusted columns).
 #[derive(Debug, Clone, Copy)]
 pub struct StatisticsConverter<'a> {
     inner: par1_reader::StatisticsConverter<'a>,

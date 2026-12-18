@@ -21,25 +21,54 @@ use super::{EncoderState, SplitDecision, WriteMetrics, check_row_group_columns, 
 
 /// Writes a Parquet file asynchronously to any [`AsyncWriteSink`].
 ///
-/// Mirrors [`ParquetWriter`](crate::ParquetWriter) 1:1 while keeping encoding
-/// and chunk framing decoupled from any async runtime:
+/// Like [`ParquetWriter`](crate::ParquetWriter), this writer accepts
+/// [`IrBatch`] values or pre-encoded [`EncodedChunk`] values.
 ///
-/// - **Zero I/O at creation:** [`Self::try_new`] and [`Self::try_new_with`] are
-///   non-async because the 4-byte leading `PAR1` magic sits in the internal
-///   gather buffer until the first chunk flush or finish.
-/// - **Streaming per-chunk I/O:** column chunks are flushed directly rather
-///   than concatenating an entire row group into one contiguous `Vec<u8>`.
-///   Referred uncompressed `PLAIN` pages backed by [`IrBuf`](par1_ir::IrBuf)
-///   are handed to [`AsyncWriteSink::write`] as zero-copy
-///   [`Bytes`](bytes::Bytes) while still letting callers reuse chunk buffers
-///   via [`ColumnEncoder::recycle`].
-/// - **Cancellation & failure safety:** dropping a pending async write, flush,
-///   or finish future mid-flight leaves the framer *Failed* so partial byte
-///   offsets can never be committed as a valid Parquet file. Call
-///   [`Self::abort`] from either *Open* or *Failed* state to discard staged
-///   remote state (such as a multipart upload). A failing [`Self::finish`] or
-///   [`Self::finish_into_inner`] performs a best-effort
-///   [`AsyncWriteSink::abort`] before returning the original error.
+/// Construction buffers the leading `PAR1` magic and performs no I/O.
+/// The writer streams column chunks to the sink, gathering small writes
+/// into a buffer. Large shared `PLAIN` buffers can pass directly to
+/// [`AsyncWriteSink::write`] as [`Bytes`](bytes::Bytes).
+///
+/// # Errors and cancellation
+///
+/// A sink error or cancellation during sink I/O leaves the writer in a
+/// failed state. If you still own the writer after a failed or cancelled
+/// write or flush, call [`Self::abort`] to discard staged output.
+///
+/// [`Self::finish`] and [`Self::finish_into_inner`] consume the writer.
+/// Both attempt [`AsyncWriteSink::abort`] before returning an error.
+/// Await finalization to completion. Dropping its future also drops the
+/// writer, so you cannot call [`Self::abort`] afterwards. If you need to
+/// retain access to the sink across cancellation, pass `&mut sink` to
+/// the constructor.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use par1_ir::{IrBatch, IrBuf, IrColumn, IrField, IrSchema, IrType};
+/// use par1_writer::AsyncParquetWriter;
+///
+/// async fn example() -> par1_writer::Result<()> {
+///     let schema = Arc::new(IrSchema::new(vec![IrField::new("id", IrType::Int64, false)]));
+///     let ids = IrBuf::from_vec(vec![1i64, 2, 3]);
+///     let col = IrColumn::from_typed(&IrType::Int64, ids, 0, 3, None)?;
+///     let batch = IrBatch::try_new(Arc::clone(&schema), vec![col], 3)?;
+///
+///     let mut writer = AsyncParquetWriter::try_new(Vec::new(), schema)?;
+///     writer.write(&batch).await?;
+///     let (metadata, bytes) = writer.finish_into_inner().await?;
+///     assert_eq!(metadata.file_metadata().num_rows(), 3);
+///     assert!(bytes.starts_with(b"PAR1"));
+///     Ok(())
+/// }
+/// # let mut future = std::pin::pin!(example());
+/// # let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// # match future.as_mut().poll(&mut cx) {
+/// #     std::task::Poll::Ready(result) => result.unwrap(),
+/// #     std::task::Poll::Pending => panic!("in-memory I/O should be ready"),
+/// # }
+/// ```
 pub struct AsyncParquetWriter<W> {
     framer: AsyncFileFramer<W>,
     enc: EncoderState,
@@ -88,8 +117,8 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     ///
     /// # Errors
     ///
-    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) for invalid `options` or
-    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for unsupported column types or options.
+    /// Returns an error for invalid options, unsupported schemas or
+    /// encodings, or a codec disabled at compile time.
     pub fn try_new_with(sink: W, schema: Arc<IrSchema>, options: WriteOptions) -> Result<Self> {
         let (parquet, framer_options) = resolve_file(&schema, &options)?;
         Ok(Self {
@@ -205,9 +234,10 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     /// order.
     ///
     /// Afterwards, pass each chunk back to [`ColumnEncoder::recycle`] to reuse
-    /// its buffers. Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) (leaving the writer
-    /// open and unchanged) if sequential rows are still buffered — call
-    /// [`Self::flush_row_group`] first.
+    /// its buffers. Returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// (leaving the writer open and unchanged) if sequential rows are still
+    /// buffered; call [`Self::flush_row_group`] first.
     ///
     /// # Errors
     ///

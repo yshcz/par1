@@ -114,7 +114,9 @@ fn out_of_range(
     ))
 }
 
-/// Column write accumulator encoding calendar dates as `IrType::Date32`.
+/// Column write accumulator encoding calendar dates (`jiff::civil::Date` or
+/// `chrono::NaiveDate`) as signed `i32` days since the Unix epoch
+/// (`1970-01-01`) in `IrType::Date32`.
 #[derive(Debug)]
 pub struct DateBuilder<T> {
     inner: PrimitiveBuilder<i32>,
@@ -155,7 +157,11 @@ impl<T: DateRepr> ColumnBuilder<T> for DateBuilder<T> {
     }
 }
 
-/// Per-batch bound reader decoding `IrType::Date32` into `T`.
+/// Per-batch bound reader decoding `IrType::Date32` (including
+/// dictionary-encoded columns) into `T`.
+///
+/// Returns [`ParquetError::invalid_input`] per row if an epoch-day value falls
+/// outside `T`'s representable calendar range.
 #[derive(Debug)]
 pub struct DateReader<'a, T> {
     name: &'a str,
@@ -198,8 +204,12 @@ impl<'a, T: DateRepr> ColumnReader<'a, T> for DateReader<'a, T> {
     }
 }
 
-/// Column write accumulator encoding wall-clock times as `Time32(Millisecond)`
-/// using Euclidean floor rounding.
+/// Column write accumulator encoding wall-clock times (`jiff::civil::Time` or
+/// `chrono::NaiveTime`) as `IrType::Time32(Millisecond)` using Euclidean floor
+/// rounding (`div_euclid`).
+///
+/// Rejects `chrono` leap seconds and out-of-range values with
+/// [`ParquetError::invalid_input`].
 #[derive(Debug)]
 pub struct TimeMillisBuilder<T> {
     inner: PrimitiveBuilder<i32>,
@@ -247,8 +257,12 @@ impl<T: TimeRepr> ColumnBuilder<T> for TimeMillisBuilder<T> {
     }
 }
 
-/// Column write accumulator encoding wall-clock times as `Time64` in unit `U`
-/// ([`Micros`] or [`Nanos`]) using Euclidean floor rounding.
+/// Column write accumulator encoding wall-clock times (`jiff::civil::Time` or
+/// `chrono::NaiveTime`) as `IrType::Time64` in unit `U` ([`Micros`] or
+/// [`Nanos`]) using Euclidean floor rounding (`div_euclid`).
+///
+/// Rejects `chrono` leap seconds and `i64` overflow with
+/// [`ParquetError::invalid_input`].
 #[derive(Debug)]
 pub struct Time64Builder<T, U> {
     inner: PrimitiveBuilder<i64>,
@@ -309,8 +323,14 @@ enum TimeReaderKind<'a> {
     },
 }
 
-/// Per-batch bound reader decoding `Time32` and `Time64` columns losslessly
-/// into `T`.
+/// Per-batch bound reader decoding `Time32` (`Second` or `Millisecond`) and
+/// `Time64` (`Microsecond` or `Nanosecond`) columns losslessly into `T`,
+/// including dictionary-encoded columns.
+///
+/// Dispatches once on the column's [`TimeUnit`] during bind and widens to
+/// nanoseconds since midnight. Rejects values outside
+/// `0..86_400_000_000_000` ns (or `i64` scaling overflow) with
+/// [`ParquetError::invalid_input`].
 #[derive(Debug)]
 pub struct TimeReader<'a, T> {
     name: &'a str,
@@ -404,9 +424,14 @@ impl<'a, T: TimeRepr> ColumnReader<'a, T> for TimeReader<'a, T> {
     }
 }
 
-/// Column write accumulator encoding timestamps as `IrType::Timestamp` in
-/// unit `U` ([`Millis`], [`Micros`], or [`Nanos`]) using Euclidean floor
-/// rounding.
+/// Column write accumulator encoding civil datetimes (`jiff::civil::DateTime`,
+/// `chrono::NaiveDateTime`) or UTC instants (`jiff::Timestamp`,
+/// `chrono::DateTime<chrono::Utc>`) as `IrType::Timestamp` in unit `U`
+/// ([`Millis`], [`Micros`], or [`Nanos`]) using Euclidean floor rounding
+/// (`div_euclid`) so pre-1970 values stay monotonic.
+///
+/// Rejects `chrono` leap seconds and `i64` overflow with
+/// [`ParquetError::invalid_input`].
 #[derive(Debug)]
 pub struct TimestampBuilder<T, U> {
     inner: PrimitiveBuilder<i64>,
@@ -455,8 +480,14 @@ impl<T: TimestampRepr, U: SubSecUnit> ColumnBuilder<T> for TimestampBuilder<T, U
     }
 }
 
-/// Per-batch bound reader decoding `IrType::Timestamp` columns losslessly
-/// across units while enforcing `T`'s UTC-adjustment semantics.
+/// Per-batch bound reader decoding `IrType::Timestamp` columns (including
+/// dictionary-encoded columns) losslessly across `Second`, `Millisecond`,
+/// `Microsecond`, and `Nanosecond` units into `T`.
+///
+/// Strictly enforces UTC-adjustment matching during bind: UTC instant types
+/// require a non-empty timezone string, while civil and naive datetime types
+/// require `None` or an empty timezone. Returns [`ParquetError::invalid_input`]
+/// per row if a timestamp falls outside `T`'s calendar bounds.
 #[derive(Debug)]
 pub struct TimestampReader<'a, T> {
     name: &'a str,

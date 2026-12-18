@@ -1,5 +1,12 @@
-//! Prefix-key accelerated min / max tracking for byte strings and dispatched
-//! slice min / max folding.
+//! Statistics kernels for tracking column and page min/max bounds.
+//!
+//! - [`fold_min_max`] computes `(min, max)` over a fixed-width slice through a
+//!   key projection, dispatching once per call to AVX2 on `x86_64` where
+//!   baseline SSE2 lacks 64-bit integer comparisons and 32-bit min/max.
+//! - [`Extremes`], [`MinMax`], and [`prefix_key`] track running byte-string
+//!   minima and maxima by comparing 8-byte big-endian prefix keys first and
+//!   skipping the shared prefix between the current minimum and maximum before
+//!   falling back to full byte comparisons on ties.
 
 use crate::dispatch::{CpuToken, KernelRunner};
 

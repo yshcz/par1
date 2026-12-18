@@ -1,5 +1,16 @@
 //! Plain-old-data marker traits and fixed-width scalar representations shared
 //! across buffers, offsets, values, schemas, and columns.
+//!
+//! Two sealed traits govern byte-level reinterpretation:
+//!
+//! - [`Pod`] marks padding-free types where every bit pattern is valid and
+//!   provides checked slice casting (`as_pod_bytes`, `try_from_pod_bytes`,
+//!   `align_pod_bytes`). It covers all [`Scalar`] types plus fixed-size arrays
+//!   `[T; N]` of `Pod` elements.
+//! - [`Scalar`] is the subset of [`Pod`] types allowed as element types of
+//!   [`crate::IrBuf`] and [`crate::RawBuf::from_vec`]: the primitive integers
+//!   (`u8`..`u128`, `i8`..`i128`), floats (`f32`, `f64`), and the composite
+//!   Parquet/Arrow scalar types [`Int256`], [`DayTime`], and [`MonthDayNano`].
 
 mod int256;
 mod pod;

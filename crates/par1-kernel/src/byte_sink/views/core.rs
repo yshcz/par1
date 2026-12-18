@@ -1,5 +1,5 @@
-//! Invariant-preserving byte-view accumulator ([`ViewSink`]) for Arrow
-//! `Utf8View` and `BinaryView` columns.
+//! Invariant-preserving byte-view accumulator ([`ViewSink`]) for `par1-ir`
+//! `Utf8View` and `BinaryView` leaves.
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::BitSlice;
@@ -104,7 +104,17 @@ impl Drop for Rollback<'_> {
     }
 }
 
-/// Invariant-preserving accumulator for Arrow `Utf8View` and `BinaryView` columns.
+/// Invariant-preserving accumulator for `par1-ir` 16-byte view leaves
+/// ([`Utf8Views`] and [`BinaryViews`]).
+///
+/// Tracks inline views (`<= 12` bytes), zero-copy slices referencing sealed
+/// page or dictionary buffers (`push_slice`, [`Self::with_batch`],
+/// [`Self::with_dict_sink`]), and copied payloads staged in an open arena
+/// (`push_arena`), enforcing UTF-8 validity when `is_utf8` is `true`. Supports
+/// null padding and in-place spreading ([`Self::push_nulls`],
+/// [`Self::spread_in_place`]), atomic rollback via [`Self::try_transaction`],
+/// buffer-slot compaction via [`Self::compact_slots`], and finishing into a
+/// validated [`ViewLeaf`] with [`Self::finish`].
 pub struct ViewSink {
     views: Vec<u128>,
     slots: Vec<Slot>,

@@ -12,22 +12,20 @@
 //!
 //! The generic [`Decoder::skip`] walks arbitrary nested Thrift through a
 //! 14-way type switch on every field header. This module replaces it with two
-//! safe fast paths (pure safe Rust, zero platform intrinsics) while
-//! preserving identical byte boundaries and error semantics (including
-//! [`MAX_SKIP_DEPTH`] and 10-byte varint overflow checks):
+//! specialized fast paths while preserving identical byte boundaries and error
+//! semantics (including [`MAX_SKIP_DEPTH`] and 10-byte varint overflow
+//! checks):
 //!
-//! 1. **Straight-line schema skip** ([`skip_column_chunk`]): checks the
-//!    canonical ascending short-delta `ColumnChunk` and `ColumnMetaData` field
-//!    headers in linear order, avoiding indirect jump tables and reusing the
-//!    canonical `Statistics`, `PageEncodingStats`, and `SizeStatistics`
-//!    skippers from [`super::row_group`]. Any non-canonical order, unknown
-//!    field, long field header, or error rewinds the cursor and delegates to
-//!    [`Decoder::skip`].
-//! 2. **Structural template match** ([`ColumnChunkSkipper`]): records a
+//! 1. Straight-line schema skip ([`skip_column_chunk`]): checks the canonical
+//!    ascending short-delta `ColumnChunk` and `ColumnMetaData` field headers
+//!    in linear order, avoiding indirect jump tables and reusing the canonical
+//!    `Statistics`, `PageEncodingStats`, and `SizeStatistics` skippers from
+//!    [`super::row_group`]. Any non-canonical order, unknown field, long field
+//!    header, or error rewinds the cursor and delegates to [`Decoder::skip`].
+//! 2. Structural template match ([`ColumnChunkSkipper`]): records a
 //!    whole-chunk `(bytes & mask) == pat` syntax fingerprint once from a valid
-//!    `ColumnChunk`, then validates subsequent chunks in parallel using
-//!    fixed-width unrolled 16-byte lanes that LLVM auto-vectorizes to NEON
-//!    (`aarch64`) and SSE2 (default `x86-64`).
+//!    `ColumnChunk`, then validates subsequent chunks using fixed-width
+//!    unrolled 16-byte lanes.
 //!
 //! # Module layout
 //!
@@ -289,7 +287,7 @@ fn matches_unrolled_16(
 ///
 /// Any condition that would exceed [`MAX_TEMPLATE_LEN`], hit a rarely-seen
 /// Thrift construct (maps or long field-id headers), or violate the wire
-/// grammar aborts recording cleanly (`None`); the caller then skips the chunk
+/// grammar aborts recording (`None`); the caller then skips the chunk
 /// through [`skip_column_chunk_straight_depth`] / [`Decoder::skip`] so every
 /// valid and invalid input behaves identically to the generic skipper.
 struct Recorder {
@@ -754,85 +752,37 @@ enum Mode {
     Cooldown { remaining: usize },
 }
 
-/// Skips Thrift `ColumnChunk` and `RowGroup` structs in wide Parquet footers
-/// using pure safe Rust (zero platform intrinsics,
-/// zero heap allocation).
+/// Skips Thrift `ColumnChunk` and `RowGroup` structs in Parquet footers
+/// without decoding or allocating unprojected fields.
 ///
-/// # Three-tier skip hierarchy
+/// Every skipped `ColumnChunk` advances the [`Decoder`] to the exact same byte
+/// offset and enforces the same [`ThriftError`] checks as [`Decoder::skip`].
 ///
-/// Every skipped `ColumnChunk` is consumed by the fastest tier that proves its
-/// exact wire length, with identical byte boundaries and [`ThriftError`]
-/// checks to [`Decoder::skip`]:
+/// # Skipping tiers
 ///
-/// | Tier | Mechanism | Typical rate\* | When used |
-/// | --- | --- | --- | --- |
-/// | Template (safe) | `(bytes & mask) == pat` over unrolled 16-byte lanes (NEON/SSE2) | ~15–29 GiB/s (~4 ns/chunk) | Homogeneous numeric / wide layouts (hit `>= ~22%`) |
-/// | Straight | Linear cascade over canonical `ColumnChunk` / `ColumnMetaData` ids | ~2.6–4.4 GiB/s (~29 ns/chunk) | Template misses, variable string stats, cooldown |
-/// | Generic fallback | `Decoder::skip` (14-way type switch, full depth validation) | ~0.6–1.1 GiB/s (~120 ns/chunk) | Out-of-order / unknown / encrypted / malformed |
+/// `ColumnChunkSkipper` combines three tiers, falling through automatically on
+/// non-matching or non-canonical inputs:
 ///
-/// \* Measured on ~107 B real-world `ColumnChunk` entries (L3-hot single core;
-/// multi-tens-of-MiB DRAM streaming caps template speed at memory bandwidth).
+/// 1. Template match: validates that the next chunk matches a previously
+///    recorded structural byte mask `(bytes & mask) == pat` and advances past
+///    it in one step. Only Thrift grammar bytes (field/list tags, binary
+///    lengths, varint continuation bits, and struct stop bytes) are checked;
+///    scalar and binary payloads are masked out, so two chunks match whenever
+///    their field layout and varint/binary byte widths agree, even if payload
+///    bytes contain `0x00` or `0x80`.
+/// 2. Straight-line schema skip: scans canonical ascending short-delta
+///    `ColumnChunk` and `ColumnMetaData` fields in linear order.
+/// 3. Generic fallback: rewinds and delegates to [`Decoder::skip`] for
+///    out-of-order, unknown, encrypted, or malformed structs.
 ///
-/// # Structural bitmask soundness (`(bytes & mask) == pat`)
+/// Individual misses take the straight-line path without immediately
+/// re-recording. When hit rates remain low on heterogeneous streams (such as
+/// variable-length string statistics), the skipper backs off into straight-line
+/// mode for a cooldown interval before probing template mode again.
 ///
-/// Rather than assuming two chunks are identical, a `Template` keeps a mask
-/// of only the bytes and bits that govern the Thrift Compact Protocol grammar,
-/// masking payload values out to `0`:
-///
-/// | Wire byte role | `mask` | `pat` |
-/// | --- | --- | --- |
-/// | Field headers, list headers, binary lengths, struct stop byte (`0x00`) | `0xff` | exact recorded byte |
-/// | Non-final varint byte (bytes 1..=9) | `0x80` | `0x80` (MSB = continue) |
-/// | Final varint byte (bytes 1..=9) | `0x80` | `0x00` (MSB = stop) |
-/// | 10th varint byte (bit 63; rejects overflow) | `0xfe` | `0x00` (allows `0` or `1`) |
-/// | Fixed-width scalars, binary/string payloads, trailing 16B padding | `0x00` | `0x00` (any byte ok) |
-///
-/// Worked example (`file_offset = 1000` as a 2-byte varint, 4-byte `f32`
-/// `min_value`, stop byte):
-///
-/// ```text
-/// input : [0x26] [0xd0]  [0x0f]  [0x18] [0x04] [b0 b1 b2 b3] [0x00]
-///          tag    varint  varint  tag    len=4  f32 payload   stop
-///                 (cont)  (end)
-/// mask  : [0xff] [0x80]  [0x80]  [0xff] [0xff] [00 00 00 00] [0xff]
-/// pat   : [0x26] [0x80]  [0x00]  [0x18] [0x04] [00 00 00 00] [0x00]
-/// ```
-///
-/// When `(input & mask) == pat` holds, `input` is guaranteed to begin with a
-/// syntactically valid struct of the exact recorded length—even if payload
-/// bytes contain `0x00` or `0x80`. Whenever a varint grows by a byte or a
-/// string changes length, the test returns `false` and the chunk falls through
-/// to the straight-line tier.
-///
-/// # Adaptive batch state machine
-///
-/// Recording a new template costs ~270 ns, whereas a straight-line skip costs
-/// ~29 ns. Re-recording on every miss would require `> 90%` hits just to break
-/// even. Instead, individual misses take the **straight-line path without
-/// re-recording** (lowering the break-even hit rate to `~14%`), and mode
-/// switches happen only at 128-chunk window boundaries:
-///
-/// ```text
-///                 ┌──────────────────────────────────────────────┐
-///                 │                  Template                    │
-///                 │  • Hit: advance by template.len (~4 ns)      │
-///   start ───────▶│  • Miss: skip straight (~29 ns)              │
-///                 │  • Re-record only after 4 consecutive misses │
-///                 │    (at most 3 times per 128-chunk window)    │
-///                 └────────┬────────────────────────────▲────────┘
-///                          │                            │
-///     window hits < 28/128 │                            │ cooldown expires
-///     (cooldown *= 2,      │                            │ (clears stale
-///      max 16,384 chunks)  ▼                            │  template)
-///                 ┌─────────────────────────────────────┴────────┐
-///                 │                  Cooldown                    │
-///                 │  • Tight straight-line loop (zero template   │
-///                 │    checks) for 1,024 .. 16,384 chunks        │
-///                 └──────────────────────────────────────────────┘
-/// ```
-///
-/// Use [`ColumnChunkSkipper::straight_only`] when template matching is known
-/// to be unnecessary or you want fixed per-chunk latency without probing.
+/// Use [`ColumnChunkSkipper::straight_only`] when template probing is
+/// unnecessary or fixed per-chunk behavior is preferred, or
+/// [`skip_column_chunk`] for a stateless one-shot skip.
 ///
 /// # Example
 ///
@@ -1376,8 +1326,8 @@ mod tests {
         encode_file_metadata(&mut footer, &fm, &rgs, true).unwrap();
         assert_footer_skip_parity(&footer, rgs.len());
 
-        // Verify adaptive skipper actually backed off into cooldown on the
-        // variable-length stream, and that `reset()` returns it cleanly.
+        // Verify adaptive skipper backed off into cooldown on the
+        // variable-length stream, and that `reset()` restores template mode.
         let off = locate_rg_list(&footer);
         let mut dec = Decoder::new(&footer[off..]);
         let mut skipper = ColumnChunkSkipper::new();
@@ -1474,7 +1424,7 @@ mod tests {
         assert!(try_skip_column_chunk_straight(&mut d_fast).is_some());
         assert_eq!(d_fast.remaining(), 0);
 
-        // Long field-id header (`delta == 0`, field id = 99) falls back cleanly.
+        // Long field-id header (`delta == 0`, field id = 99) falls back to generic skip.
         chunk.pop(); // remove outer stop
         chunk.extend([0x05, 0xc6, 0x01, 0x02, 0x00]); // field 99: i32 = 1, stop
         let mut d_gen = Decoder::new(&chunk);

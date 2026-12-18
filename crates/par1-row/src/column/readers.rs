@@ -220,7 +220,11 @@ impl<'a, T: Scalar> LeafAccess<'a, T> for &'a [T] {
 }
 
 /// Per-batch bound reader for contiguous non-decimal primitive scalar columns
-/// (including dictionary-encoded columns).
+/// (`i8`, `i16`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`), including
+/// dictionary-encoded columns.
+///
+/// `u16` binds to both `IrType::UInt16` and `IrType::Float16` (exposing raw
+/// IEEE 754 binary16 bit patterns).
 #[derive(Debug)]
 pub struct PrimitiveReader<'a, T: Scalar> {
     inner: MaybeDict<'a, LeafReader<'a, &'a [T]>>,
@@ -314,9 +318,20 @@ impl<'a, T: Scalar> LeafAccess<'a, T> for DecimalLeaf<'a, T> {
     }
 }
 
-/// Per-batch bound reader for integer columns (`i32`, `i64`, `i128`) that also
-/// convert across `Decimal32`, `Decimal64`, and `Decimal128` widths (including
+/// Per-batch bound reader for `i32`, `i64`, and `i128` columns, covering
+/// integer, raw temporal, and cross-width decimal reads (including
 /// dictionary-encoded columns).
+///
+/// Accepted IR column types per target:
+/// - `i32`: `Int32`, `Date32`, `Time32`, and
+///   `Decimal32`/`Decimal64`/`Decimal128`.
+/// - `i64`: `Int64`, `Date64`, `Time64`, `Timestamp`, `Duration`, and
+///   `Decimal32`/`Decimal64`/`Decimal128`.
+/// - `i128`: `Decimal32`, `Decimal64`, and `Decimal128`.
+///
+/// Narrowing decimal conversions (`Decimal64`/`Decimal128` into `i32`, or
+/// `Decimal128` into `i64`) fail per row with [`ParquetError::invalid_input`]
+/// if a value overflows the target integer width.
 #[derive(Debug)]
 pub struct DecimalReader<'a, T: Scalar> {
     inner: MaybeDict<'a, LeafReader<'a, DecimalLeaf<'a, T>>>,
@@ -670,8 +685,15 @@ impl<'a, const N: usize> LeafAccess<'a, [u8; N]> for FixedBytesLeaf<'a, N> {
     }
 }
 
-/// Per-batch bound reader for `FixedSizeBinary(N)` and `Uuid` columns
-/// (including dictionary-encoded columns).
+/// Per-batch bound reader for fixed-width byte arrays (`[u8; N]`), including
+/// dictionary-encoded columns.
+///
+/// Fixed-width binary and UUID columns are kept strictly separate:
+/// - Plain `[u8; N]` (`ParquetValueRead`) accepts only
+///   `IrType::FixedSizeBinary(N)` and rejects `IrType::Uuid`.
+/// - `#[parquet(uuid)]` fields ([`UuidRead`](crate::UuidRead) on `[u8; 16]`
+///   and `uuid::Uuid`) accept only `IrType::Uuid` and reject unannotated
+///   `IrType::FixedSizeBinary(16)`.
 #[derive(Debug)]
 pub struct FixedBytesReader<'a, const N: usize> {
     inner: MaybeDict<'a, LeafReader<'a, FixedBytesLeaf<'a, N>>>,

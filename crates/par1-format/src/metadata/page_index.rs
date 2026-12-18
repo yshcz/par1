@@ -372,7 +372,17 @@ impl PageLocation {
     }
 }
 
-/// The offset index of a column chunk (Thrift `OffsetIndex`).
+/// The offset index of a column chunk (Thrift `OffsetIndex`), recording the
+/// file byte range and starting row index of every data page in the chunk.
+///
+/// Readers pair [`OffsetIndex`] with [`ColumnIndex`] to prune pages by min/max
+/// statistics and seek directly to surviving pages using each
+/// [`PageLocation`]'s offset and compressed size. Optional
+/// [`Self::unencoded_byte_array_data_bytes`] gives per-page unencoded byte
+/// totals for `BYTE_ARRAY` columns. Build with [`OffsetIndexBuilder`], encode
+/// with [`crate::metadata::encode_offset_index`], and decode with
+/// [`crate::metadata::decode_offset_index`] or
+/// [`crate::metadata::decode_page_indexes`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct OffsetIndex {
     page_locations: Vec<PageLocation>,

@@ -1,22 +1,22 @@
-//! PLAIN decoding of fixed-width values and booleans into the buffers of Arrow
-//! arrays, under the [decoding contract](crate#decoding-contract).
+//! PLAIN decoding of fixed-width values and booleans into `par1-ir` column
+//! buffers, under the [decoding contract](crate#decoding-contract).
 //!
 //! Every decoder reads `n` values from the front of an unaligned byte slice,
 //! appends them to a `Vec` through its spare capacity (no zero-fill first),
 //! and returns the number of bytes it consumed. A count of values is checked
 //! against the bytes present before anything is reserved for it.
 //!
-//! The Arrow types and the kernel that decodes each, from the physical type
-//! of the column (conversions follow the arrow-rs reader):
+//! The `par1-ir` logical types ([`par1_ir::IrType`]) and the kernel that
+//! decodes each from the physical type of the column:
 //!
-//! | Physical type | Arrow type | Kernel |
+//! | Physical type | `IrType` | Kernel |
 //! | --- | --- | --- |
 //! | INT32 | Int32, Date32, Time32, Decimal32 | [`decode::<i32>`](decode) |
 //! | INT32 | UInt32 (reinterpreted) | [`decode::<u32>`](decode) |
 //! | INT32 | Int8, Int16, UInt8, UInt16 (truncated, `v as _`) | [`decode_map`] |
 //! | INT32 | Int64, Timestamp, Decimal64, Decimal128 (widened) | [`decode_map`] |
 //! | INT32 | Date64 (`v as i64 * 86_400_000`, which cannot overflow) | [`decode_map`] |
-//! | INT32 | Decimal256 (`i256::from_i128(v as i128)`) | [`decode_map`] |
+//! | INT32 | Decimal256 ([`par1_ir::scalar::Int256::from_i128`] of `i128::from(v)`) | [`decode_map`] |
 //! | INT64 | Int64, Date64, Time64, Timestamp, Duration, Decimal64 | [`decode::<i64>`](decode) |
 //! | INT64 | UInt64 (reinterpreted) | [`decode::<u64>`](decode) |
 //! | INT64 | Decimal128, Decimal256 (widened) | [`decode_map`] |
@@ -30,7 +30,7 @@
 //! | BYTE_ARRAY | Decimal32 to Decimal256 | [`super::decode_bytes::decode_decimals`] |
 //!
 //! [`decode_map_spaced`] decodes straight into the slots of a nullable
-//! array, with `T::default()` at the null slots.
+//! column buffer, with `T::default()` at the null slots.
 
 #[cfg(test)]
 use arrow_buffer::i256;

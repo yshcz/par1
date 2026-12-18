@@ -3,13 +3,13 @@
 //! Parquet `Utf8` / `Utf8View` readers validate UTF-8 strictly across two
 //! distinct memory shapes:
 //!
-//! - **Contiguous byte runs** ([`validate_run`]): validates a packed string
+//! - Contiguous byte runs ([`validate_run`]): validates a packed string
 //!   buffer with a fast ASCII short-circuit and 64-byte SIMD lookup tables
 //!   (AVX2 / NEON).
-//! - **In-place `PLAIN` pages** ([`validate_masked_u32`]): treats sorted 4-byte
+//! - In-place `PLAIN` pages ([`validate_masked_u32`]): treats sorted 4-byte
 //!   `u32` length-prefix spans as ASCII zeros on the fly so an entire `PLAIN`
 //!   byte-array page validates in one SIMD pass without copying strings out.
-//! - **Fused predicate scanning** ([`validate_masked_u32_and_find_pair`],
+//! - Fused predicate scanning ([`validate_masked_u32_and_find_pair`],
 //!   [`find_pair`], [`find_subslice_pair`], [`SubsliceMatcher`]): piggybacks
 //!   two-byte anchor-pair SIMD search onto the same memory load as UTF-8
 //!   validation (or searches slices directly) so `Contains` / `Like` pushdown

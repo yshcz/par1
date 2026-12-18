@@ -15,6 +15,37 @@
 //! - [`bitmap_to_boolean_buffer`], [`bitmap_to_boolean_array`],
 //!   [`boolean_buffer_to_bitmap`], and [`boolean_array_to_bitmap`]: zero-copy
 //!   bitmap conversions.
+//!
+//! # Example
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use arrow_array::Int64Array;
+//! use par1_arrow::convert::{ArrowBatchConverter, batch_to_arrow};
+//! use par1_ir::{IrBatch, IrBuf, IrColumn, IrField, IrSchema, IrType};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let schema = Arc::new(IrSchema::new(vec![IrField::new("id", IrType::Int64, false)]));
+//! let col = IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1i64, 2, 3]), 0, 3, None)?;
+//! let batch = IrBatch::try_new(Arc::clone(&schema), vec![col], 3)?;
+//!
+//! // One-shot conversion:
+//! let record_batch = batch_to_arrow(batch.clone())?;
+//! let ids = record_batch
+//!     .column(0)
+//!     .as_any()
+//!     .downcast_ref::<Int64Array>()
+//!     .expect("Int64 column");
+//! assert_eq!(ids.values().as_ref(), &[1, 2, 3]);
+//!
+//! // Stateful conversion across consecutive batches sharing one schema:
+//! let mut converter = ArrowBatchConverter::try_new(schema)?;
+//! let converted = converter.convert(batch)?;
+//! assert_eq!(converted.num_rows(), 3);
+//! # Ok(())
+//! # }
+//! ```
 
 use std::sync::Arc;
 
@@ -829,12 +860,26 @@ fn convert_uncached(
     convert_planned(&plan, column, data_type, None, dict_cache, &mut [])
 }
 
-/// Converts a validated IR column to Arrow, retaining its backing buffers.
+/// Converts a validated [`IrColumn`] to an Arrow [`ArrayRef`] of type
+/// `data_type` without copying or rescanning its leaf payloads.
+///
+/// Backing buffers stay shared with the returned Arrow array. For streams of
+/// consecutive columns of the same type, prefer [`ArrowColumnConverter`] to
+/// cache shared page-buffer wrappers and unchanged dictionary value arrays.
+/// Returns an error if `column`'s storage layout does not match `data_type` or
+/// violates nested field nullability.
 pub fn column_to_arrow(column: IrColumn, data_type: &A) -> Result<ArrayRef> {
     convert_uncached(column, data_type, &mut DictionaryCache::default())
 }
 
-/// Converts a validated IR batch to Arrow, retaining its backing buffers.
+/// Converts a validated [`IrBatch`] to an Arrow [`RecordBatch`] without
+/// copying or rescanning its leaf payloads.
+///
+/// Translates the batch's schema via [`schema_to_arrow`] and preserves the
+/// row count even for zero-column projections. For multi-batch streams sharing
+/// one schema, prefer [`ArrowBatchConverter`] to avoid translating the schema
+/// on every batch and to reuse shared page-buffer wrappers and dictionary
+/// value arrays across batches.
 pub fn batch_to_arrow(batch: IrBatch) -> Result<RecordBatch> {
     let (ir_schema, columns, row_count) = batch.into_parts();
     let schema = schema_to_arrow(&ir_schema)?;

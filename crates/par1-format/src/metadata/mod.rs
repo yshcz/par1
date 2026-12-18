@@ -29,12 +29,12 @@
 //!
 //! Metadata is encoded with [`crate::thrift`] across three top-level Thrift
 //! structs:
-//! - **`FileMetaData`** (in the footer): file-level header, flattened schema,
+//! - `FileMetaData` (in the footer): file-level header, flattened schema,
 //!   and `RowGroup` / `ColumnChunk` entries.
-//! - **`ColumnIndex`** (out-of-line, pointed to by `ColumnChunk`): per-page
+//! - `ColumnIndex` (out-of-line, pointed to by `ColumnChunk`): per-page
 //!   null flags, min/max values, boundary order, null/NaN counts, and level
 //!   histograms for page-level pruning.
-//! - **`OffsetIndex`** (out-of-line, pointed to by `ColumnChunk`): per-page
+//! - `OffsetIndex` (out-of-line, pointed to by `ColumnChunk`): per-page
 //!   file offset, compressed size, first row index, and optional unencoded
 //!   byte array size for direct page seeking.
 //!
@@ -64,10 +64,52 @@
 //! - The column index keeps the page minima and maxima of every physical type
 //!   in one byte buffer each ([`ColumnIndex`]).
 //!
-//! The encoders ([`encode_file_metadata`], [`encode_column_index`],
-//! [`encode_offset_index`]) append Thrift Compact Protocol bytes to a
-//! `Vec<u8>`; the decoders ([`decode_footer`], [`decode_page_indexes`] and the
-//! like) decode them back.
+//! The encoders ([`encode_file_metadata`], [`encode_footer`],
+//! [`encode_column_index`], [`encode_offset_index`]) append Thrift Compact
+//! Protocol bytes to a `Vec<u8>`; the decoders ([`locate_footer`],
+//! [`decode_footer`], [`decode_file_metadata`], [`decode_page_indexes`]) read
+//! them back.
+//!
+//! # Example
+//!
+//! ```
+//! use std::sync::Arc;
+//! use par1_format::metadata::{
+//!     ColumnChunkMetaData, FileMetaData, MetadataOptions, PARQUET_MAGIC,
+//!     RowGroupMetaData, decode_footer, encode_footer, locate_footer,
+//! };
+//! use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
+//! use par1_format::types::{PhysicalType, Repetition};
+//!
+//! let id = PrimitiveType::builder("id", PhysicalType::INT64)
+//!     .with_repetition(Repetition::REQUIRED)
+//!     .build()?;
+//! let root = GroupType::builder("schema")
+//!     .with_fields(vec![id.into()])
+//!     .build()?;
+//! let schema = Arc::new(SchemaDescriptor::try_new(root)?);
+//!
+//! let mut rg = RowGroupMetaData::new()
+//!     .with_num_rows(100)
+//!     .with_total_byte_size(800);
+//! rg.push_column(
+//!     ColumnChunkMetaData::new()
+//!         .with_num_values(100)
+//!         .with_data_page_offset(4),
+//! );
+//!
+//! let file_meta = FileMetaData::new(1, 100, Some("par1".into()), None, schema, None);
+//! let mut file = PARQUET_MAGIC.to_vec();
+//! encode_footer(&mut file, &file_meta, &[rg], false)?;
+//!
+//! let loc = locate_footer(&file, file.len() as u64)?;
+//! assert!(loc.metadata_in(&file).is_some());
+//! let decoded = decode_footer(&file, &MetadataOptions::default())?;
+//! assert_eq!(decoded.file_metadata().num_rows(), 100);
+//! assert_eq!(decoded.num_row_groups(), 1);
+//! assert_eq!(decoded.row_group(0).column(0).num_values(), 100);
+//! # Ok::<(), par1_format::errors::ParquetError>(())
+//! ```
 
 use std::sync::Arc;
 
@@ -527,8 +569,14 @@ impl ColumnChunkMetaData {
     }
 }
 
-/// The file-level fields of the footer (Thrift `FileMetaData` without its
-/// row groups).
+/// The file-level fields of a Parquet footer (Thrift `FileMetaData` excluding
+/// its `row_groups` list).
+///
+/// Holds the format version, total row count, optional `created_by` string
+/// (parsed into a [`WriterVersion`] via [`Self::writer_version`]), key-value
+/// metadata, shared [`SchemaDescriptor`], and per-leaf [`ColumnOrder`] values
+/// (used to interpret min/max statistics). Pair with row groups inside
+/// [`ParquetMetaData`] or pass to [`encode_footer`] / [`encode_file_metadata`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileMetaData {
     version: i32,
@@ -620,8 +668,15 @@ impl FileMetaData {
     }
 }
 
-/// The metadata of a whole file: the footer and, if read or written, the
-/// page index. Cloning shares the row groups and the page index.
+/// Complete metadata of a Parquet file: [`FileMetaData`], its
+/// [`RowGroupMetaData`] list, and optionally loaded out-of-line
+/// [`ColumnIndex`] and [`OffsetIndex`] matrices.
+///
+/// Returned by [`decode_footer`] and [`decode_file_metadata`] without page
+/// indexes; load page indexes afterward with [`decode_page_indexes`] and
+/// attach them via [`Self::with_column_indexes`] /
+/// [`Self::with_offset_indexes`]. Row groups and page indexes live behind
+/// `Arc` handles so cloning `ParquetMetaData` is O(1).
 #[derive(Debug, Clone)]
 pub struct ParquetMetaData {
     file_metadata: FileMetaData,

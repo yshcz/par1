@@ -261,7 +261,7 @@ impl<T: DeltaInt> DeltaBitPackEncoder<T> {
     }
 
     /// Appends `map(v)` for each of `values` to the page, for values whose
-    /// Arrow type is not the physical type.
+    /// logical type differs from the Parquet physical type.
     #[inline]
     pub fn put_map<S: Copy>(&mut self, out: &mut Vec<u8>, mut values: &[S], map: impl Fn(S) -> T) {
         if values.is_empty() {

@@ -1,4 +1,9 @@
-//! Seeded multiply-fold hashing of byte strings for the dictionary tables.
+//! Seeded multiply-fold hashing of byte strings for the write-side dictionary
+//! tables ([`super::ByteDictionary`] and [`super::WideDictionary`]).
+//!
+//! Exposes [`fold`], the 128-bit multiply-and-XOR mixing step shared across
+//! dictionary hash functions, alongside internal per-table seeded short-string
+//! (`<= 15` bytes) and head/tail long-string hashers.
 
 use std::hash::BuildHasher;
 

@@ -818,8 +818,8 @@ where
     Ok(Some(level))
 }
 
-/// Checks if a [`syn::GenericParam`] list exceeds the single-lifetime bound
-/// required for `ParquetRead`.
+/// Checks that `generics` (`&syn::Generics`) declares at most one lifetime
+/// parameter, as required by `ParquetRead`, and returns it if present.
 pub fn single_lifetime(generics: &syn::Generics) -> Result<Option<syn::Lifetime>> {
     let mut lifetimes = generics.lifetimes();
     let first = lifetimes.next().map(|p| p.lifetime.clone());

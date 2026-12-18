@@ -5,25 +5,37 @@
 //! length near `u32::MAX` is an error, never an overflow or a large
 //! allocation.
 //!
+//! Entry points cover offset buffers, 16-byte views, dictionaries, streaming
+//! prefixes, and variable-width decimals:
+//!
+//! - Offset buffers: [`decode_offsets`] appends into raw `(offsets, values)`
+//!   vectors; [`decode_offsets_into`] writes directly into an [`OffsetSink`];
+//!   [`decode_offset_dictionary`] decodes an entire dictionary page into an
+//!   [`OffsetDictionary`].
+//! - Byte views: [`decode_views`] and [`decode_views_into`] build zero-copy
+//!   16-byte views referencing the page buffer; [`decode_view_dictionary`]
+//!   decodes a dictionary page into a [`ViewDictionary`]; [`decode_views_long`]
+//!   forces out-of-line views; [`decode_views_available`] decodes as many
+//!   complete views as fit in a streaming input prefix and reports how many
+//!   bytes the next value needs.
+//! - Other helpers: [`skip`] advances past `n` values without copying, and
+//!   [`decode_decimals`] parses big-endian two's-complement `BYTE_ARRAY`
+//!   decimals.
+//!
 //! UTF-8 is validated per call, never per value, in one of two ways:
 //!
-//! - [`decode_offsets`] copies the values into one contiguous buffer, and
-//!   folds the bytes its copies move into an ASCII check of them (which
-//!   bytes read past a value can only fail), falling back to a pass of
-//!   `is_ascii`, then one bulk UTF-8 check over the whole buffer and a
-//!   pass over the offsets that checks each value starts at a character
-//!   boundary. A valid buffer cut at character boundaries is a sequence of
-//!   valid strings.
-//! - [`decode_views`] does not copy, so it validates the page itself: the
-//!   values with the length prefixes between them, as long as every byte of
-//!   a prefix is ASCII (a length below 128, for short strings). A valid run
-//!   whose separators are ASCII characters is a sequence of valid values, as
-//!   an ASCII byte can neither continue nor start a multi-byte character
-//!   that spans it, so no boundary checks are needed. A prefix with a byte of
-//!   128 or more (of a value of at least 128 bytes) is masked out as ASCII
-//!   ([`utf8::validate_masked_u32`]), so that a run is validated in one pass
-//!   per `UTF8_CHUNK` values rather than one per such value, which a URL
-//!   column has every few values.
+//! - Offset paths ([`decode_offsets`], [`decode_offsets_into`]) copy values
+//!   into one contiguous buffer and fold copied bytes into an ASCII check
+//!   (which bytes read past a value can only fail), falling back to `is_ascii`,
+//!   then one bulk UTF-8 check over the whole buffer and a pass over the
+//!   offsets verifying each value starts on a character boundary.
+//! - View paths ([`decode_views`], [`decode_views_into`],
+//!   [`decode_views_available`]) do not copy, so they validate the page slice
+//!   directly: when every byte of every length prefix is ASCII (strings shorter
+//!   than 128 bytes), the prefixes act as ASCII separators that cannot span
+//!   multi-byte characters. Length prefixes with a byte `>= 128` are masked
+//!   out as ASCII via [`utf8::validate_masked_u32`], validating runs in
+//!   256-value chunks instead of breaking at every long value.
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;

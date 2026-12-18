@@ -24,13 +24,13 @@ const CHECK_ROWS: usize = 4096;
 /// far the dictionary page can grow past its limit before falling back.
 const MAX_CHECK_BYTES: usize = 256 * 1024;
 
-/// Stage 1 early-abandon row count: abandons obviously high-cardinality chunks
-/// at 4K rows before interning 16K rows.
+/// Early-abandon check row count: abandons obviously high-cardinality chunks
+/// at 4K rows before interning a 16K sample.
 const EARLY_ABANDON_CHECK_ROWS: usize = CHECK_ROWS;
 
-/// Stage 2 abandon row count: final cardinality and cost-benefit check before
-/// the first page of default size (20,000 rows) completes, whatever the null
-/// density; a multiple of [`CHECK_ROWS`].
+/// Final-abandon check row count: cardinality and cost-benefit check run
+/// before the first page of default size (20,000 rows) completes, whatever the
+/// null density; a multiple of [`CHECK_ROWS`].
 const ABANDON_CHECK_ROWS: usize = 16 * 1024;
 
 /// Minimum non-null values required before the 4K early check may abandon, so
@@ -82,8 +82,8 @@ impl AbandonPolicy {
         }
     }
 
-    /// Minimum `distinct / interned` ratio required for Stage 1 (4K) early
-    /// abandonment.
+    /// Minimum `distinct / interned` ratio required for the 4K early-abandon
+    /// check.
     fn early_distinct_ratio(self) -> f64 {
         match self {
             Self::Standard => 0.90,
@@ -667,7 +667,7 @@ mod tests {
     fn two_stage_4k_early_restart_and_16k_decision() {
         let props = WriteOptions::default();
 
-        // 1. Unique values trigger Stage 1 (4K) early Restart
+        // 1. Unique values trigger the 4K early-abandon Restart
         let mut d = dict_with(&props, AbandonPolicy::Standard);
         d.values.set(4096, 8);
         d.took(4096, 4096, 4096 * 8);

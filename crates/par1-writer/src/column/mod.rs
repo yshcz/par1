@@ -66,6 +66,62 @@ use values::{Decision, Step, ValueEncoder};
 /// Input that [`Self::write`] rejects as invalid leaves the encoder as it
 /// was. After any other error the chunk is incomplete, and every later call
 /// to [`Self::write`] or [`Self::finish_chunk`] returns an error.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+///
+/// use par1_ir::{IrBuf, IrColumn, IrField, IrSchema, IrType};
+/// use par1_writer::{IrColumnInput, ParquetWriter, shred_column};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let schema = Arc::new(IrSchema::new(vec![
+///     IrField::new("id", IrType::Int64, false),
+///     IrField::new("score", IrType::Int32, false),
+/// ]));
+/// let columns = [
+///     IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1i64, 2, 3]), 0, 3, None)?,
+///     IrColumn::from_typed(&IrType::Int32, IrBuf::from_vec(vec![10i32, 20, 30]), 0, 3, None)?,
+/// ];
+///
+/// let mut out = Vec::new();
+/// let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema))?;
+/// let mut encoders = writer.column_encoders()?;
+///
+/// let mut leaves = Vec::with_capacity(encoders.len());
+/// for (field, col) in schema.fields().iter().zip(&columns) {
+///     leaves.extend(shred_column(field, IrColumnInput::new(col, field.data_type()))?);
+/// }
+///
+/// let mut chunks = std::thread::scope(|scope| {
+///     let handles: Vec<_> = encoders
+///         .iter_mut()
+///         .zip(&leaves)
+///         .map(|(encoder, leaf)| {
+///             scope.spawn(move || {
+///                 encoder.write(leaf)?;
+///                 encoder.finish_chunk()
+///             })
+///         })
+///         .collect();
+///     handles
+///         .into_iter()
+///         .map(|h| h.join().expect("column encoder thread panicked"))
+///         .collect::<par1_writer::Result<Vec<_>>>()
+/// })?;
+///
+/// writer.write_row_group(&mut chunks)?;
+/// for (encoder, chunk) in encoders.iter_mut().zip(chunks) {
+///     encoder.recycle(chunk);
+/// }
+///
+/// let metadata = writer.finish()?;
+/// assert_eq!(metadata.num_row_groups(), 1);
+/// assert_eq!(metadata.file_metadata().num_rows(), 3);
+/// # Ok(())
+/// # }
+/// ```
 pub struct ColumnEncoder {
     descr: Arc<ColumnDescriptor>,
     /// The leaf field the encoder writes, whose type the leaves must have.
@@ -241,9 +297,9 @@ impl ColumnEncoder {
     /// Pages may span calls, so complete pages are encoded here and the last,
     /// partial page is kept until it fills up or [`Self::finish_chunk`].
     ///
-    /// Returns an error, leaving the encoder as it was, for a leaf computed
-    /// from an array whose type is incompatible with this encoder's field,
-    /// such as a decimal of another scale.
+    /// Returns an error, leaving the encoder unchanged, for a leaf whose type
+    /// or nesting levels are incompatible with this encoder's field (such as a
+    /// decimal of another scale) or that contains nulls in a required column.
     pub fn write(&mut self, leaf: &WriteLeaf) -> Result<()> {
         self.check_usable()?;
         self.check(leaf)?;

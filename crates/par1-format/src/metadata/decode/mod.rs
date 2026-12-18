@@ -55,7 +55,7 @@
 //! - `ColumnMetaData.encoding_stats`: reads as `None` if any entry has an
 //!   unknown page type or encoding, rather than returning a partial list.
 //! - `BoundaryOrder`: unknown values read as [`BoundaryOrder::UNORDERED`](crate::types::BoundaryOrder::UNORDERED).
-//! - Physical types, repetitions, and compression codecs: **errors**, since
+//! - Physical types, repetitions, and compression codecs: errors, since
 //!   the data cannot be read without knowing them.
 //!
 //! # Unstored & unsupported fields
@@ -65,7 +65,8 @@
 //! - Skipped: `path_in_schema` (optional for writers), column key-value
 //!   metadata, geospatial statistics, `RowGroup.total_compressed_size` (sum of
 //!   its chunks), and footer encryption fields.
-//! - Rejected: encrypted column chunks return [`ParquetError::NYI`].
+//! - Rejected: encrypted column chunks return
+//!   [`ParquetErrorKind::NYI`](crate::errors::ParquetErrorKind::NYI).
 //!
 //! # Statistics
 //!

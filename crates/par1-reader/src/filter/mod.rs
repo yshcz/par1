@@ -1,17 +1,28 @@
-//! Pushdown row filters organized into three execution tiers:
+//! Pushdown row filters evaluated conjunctively across metadata pruning, page
+//! offload, and host-side decode.
 //!
-//! 1. **Structured single-column predicates** ([`ColumnPred`]) — inspected for
-//!    statistics, page-index, and bloom-filter pruning, cached per dictionary
-//!    page, and offloaded directly onto `PLAIN` and dictionary page buffers.
-//! 2. **Opaque single-column filters** ([`ColumnFilter`]) — run per column
-//!    (and cached over dictionary pages when the column is dictionary-encoded).
-//! 3. **Multi-column batch filters** ([`BatchFilter`]) — run over assembled
-//!    projected batches.
+//! All [`Filter`]s registered on [`ReadOptions`](crate::ReadOptions) combine
+//! with logical AND: a row survives only if it passes every filter. Execution
+//! falls into three tiers:
 //!
-//! [`DynamicFilter`] adds structured single-column predicates that tighten
-//! during a read (for example top-K bounds or hash-join semi-join keys). All
-//! filter types are `Send + Sync` so one filter set can be shared across
-//! [`RowGroupDecoder`](crate::RowGroupDecoder)s.
+//! 1. Structured single-column predicates ([`Filter::Pred`] / [`ColumnPred`]
+//!    and [`Filter::Dynamic`] / [`DynamicFilter`]): inspected for row-group
+//!    statistics, bloom-filter, and page-index pruning, cached per dictionary
+//!    page (for static predicates), and offloaded directly onto `PLAIN` and
+//!    dictionary page buffers.
+//! 2. Opaque single-column hooks ([`Filter::Column`] / [`ColumnFilter`]): run
+//!    per column and cached over dictionary pages when dictionary-encoded.
+//! 3. Opaque multi-column hooks ([`Filter::Batch`] / [`BatchFilter`]): run
+//!    over assembled projected [`IrBatch`]es (and handle repeated `List`/`Map`
+//!    columns).
+//!
+//! Single-column filters target flat primitive columns or non-repeated
+//! (`max_rep_level == 0`) leaves inside structs (addressed by
+//! [`ColumnTarget::Path`], [`ColumnTarget::Leaf`], or
+//! [`ColumnTarget::FieldId`]). [`DynamicFilter`] adds single-column predicates
+//! that tighten monotonically during a read, such as top-K bounds or hash-join
+//! semi-join keys. All filter types are `Send + Sync` so one filter set can be
+//! shared across [`RowGroupDecoder`](crate::RowGroupDecoder)s.
 
 pub(crate) mod compile;
 pub(crate) mod pattern;
@@ -31,11 +42,27 @@ use par1_ir::{BitBuf, IrBatch, IrColumn};
 use crate::settings::Projection;
 
 /// Opaque single-column filter hook over a borrowed validated [`IrColumn`].
+///
+/// Any `Fn(&IrColumn, &IrType) -> Result<BitBuf> + Send + Sync` closure
+/// implements `ColumnFilter` with the default [`Self::passes_null`] (`false`).
+/// Implement this trait on a named type when you need [`Self::passes_null`] to
+/// return `true`.
+///
+/// Logically NULL rows (including rows made NULL by an enclosing struct's
+/// validity) are resolved according to [`Self::passes_null`] regardless of the
+/// bit written at those positions by [`Self::filter`].
 pub trait ColumnFilter: Send + Sync {
     /// Runs the filter and returns one pass bit per input row.
+    ///
+    /// The returned [`BitBuf::len`] must equal `values.len()`; otherwise the
+    /// read fails with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     fn filter(&self, values: &IrColumn, data_type: &IrType) -> Result<BitBuf>;
 
     /// Whether a logically NULL input row passes. Defaults to `false`.
+    ///
+    /// Override to return `true` when NULL rows should pass (including when
+    /// cached over dictionary pages).
     fn passes_null(&self) -> bool {
         false
     }
@@ -51,8 +78,17 @@ where
 }
 
 /// Opaque multi-column filter hook over a projected native [`IrBatch`].
+///
+/// Use [`Filter::Batch`] for predicates spanning multiple columns or targeting
+/// repeated (`List` / `Map`) columns. Any
+/// `Fn(&IrBatch) -> Result<BitBuf> + Send + Sync` closure implements
+/// `BatchFilter` directly.
 pub trait BatchFilter: Send + Sync {
     /// Runs the filter and returns one pass bit per input row.
+    ///
+    /// The returned [`BitBuf::len`] must equal `batch.num_rows()`; otherwise
+    /// the read fails with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     fn filter(&self, batch: &IrBatch) -> Result<BitBuf>;
 }
 
@@ -74,6 +110,57 @@ where
 ///
 /// Row-window execution may sample a fresh [`Self::current`] snapshot at each
 /// window boundary. Dyn-compatible.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+/// use par1_reader::ReadOptions;
+/// use par1_reader::filter::{ColumnPred, ColumnTarget, DynamicFilter, Filter, ScalarValue};
+///
+/// struct MinBound {
+///     min_exclusive: AtomicI64,
+///     generation: AtomicU64,
+/// }
+///
+/// impl MinBound {
+///     fn tighten(&self, new_min: i64) {
+///         let prev = self.min_exclusive.fetch_max(new_min, Ordering::AcqRel);
+///         if new_min > prev {
+///             self.generation.fetch_add(1, Ordering::Release);
+///         }
+///     }
+/// }
+///
+/// impl DynamicFilter for MinBound {
+///     fn generation(&self) -> u64 {
+///         self.generation.load(Ordering::Acquire)
+///     }
+///
+///     fn current(&self) -> Option<ColumnPred> {
+///         let bound = self.min_exclusive.load(Ordering::Acquire);
+///         (bound > i64::MIN).then(|| ColumnPred::Range {
+///             lower: Some((ScalarValue::Int64(bound), false)),
+///             upper: None,
+///         })
+///     }
+/// }
+///
+/// let bound = Arc::new(MinBound {
+///     min_exclusive: AtomicI64::new(i64::MIN),
+///     generation: AtomicU64::new(0),
+/// });
+/// assert!(bound.current().is_none());
+/// bound.tighten(100);
+/// assert_eq!(bound.generation(), 1);
+/// assert!(bound.current().is_some());
+///
+/// let _options = ReadOptions::new().with_filter(Filter::Dynamic {
+///     target: ColumnTarget::Name("score".into()),
+///     source: bound,
+/// });
+/// ```
 pub trait DynamicFilter: Send + Sync {
     /// Monotonically increasing version bumped whenever the predicate tightens.
     ///
@@ -85,7 +172,54 @@ pub trait DynamicFilter: Send + Sync {
     fn current(&self) -> Option<ColumnPred>;
 }
 
-/// One conjunctive filter registered on a read; a row must pass all filters.
+/// One conjunctive filter registered on a read; a row passes only if it
+/// satisfies every registered filter.
+///
+/// Single-column variants ([`Self::Pred`], [`Self::Dynamic`], [`Self::Column`])
+/// support flat primitive columns and non-repeated (`max_rep_level == 0`)
+/// struct leaves (select struct leaves via [`ColumnTarget::Path`],
+/// [`ColumnTarget::Leaf`], or [`ColumnTarget::FieldId`];
+/// [`ColumnTarget::Name`] matches top-level flat fields only). For `List` or
+/// `Map` columns, or predicates spanning multiple columns, use [`Self::Batch`].
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use bytes::Bytes;
+/// use par1_ir::{BitBuf, BitBuilder, IrColumn, IrType};
+/// use par1_reader::filter::{ColFilter, ColumnPred, ColumnTarget, Filter, ScalarValue};
+/// use par1_reader::{ReadOptions, Result};
+///
+/// let range = Filter::Pred {
+///     target: ColumnTarget::Name("age".into()),
+///     pred: ColumnPred::Range {
+///         lower: Some((ScalarValue::Int32(18), true)),
+///         upper: None,
+///     },
+///     null_allowed: false,
+/// };
+/// let country = Filter::from(ColFilter::new(
+///     ColumnTarget::Name("country".into()),
+///     ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"US"))),
+/// ));
+/// let even_ids = Filter::Column {
+///     target: ColumnTarget::Name("id".into()),
+///     filter: Arc::new(|col: &IrColumn, _ty: &IrType| -> Result<BitBuf> {
+///         let mut bits = BitBuilder::new(col.len());
+///         if let Some(vals) = col.data().as_scalar_slice::<i64>() {
+///             for &v in vals {
+///                 bits.append(v % 2 == 0);
+///             }
+///         } else {
+///             bits.append_n(col.len(), false);
+///         }
+///         Ok(bits.finish_bit_buf())
+///     }),
+/// };
+///
+/// let _options = ReadOptions::new().with_filters([range, country, even_ids]);
+/// ```
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Filter {

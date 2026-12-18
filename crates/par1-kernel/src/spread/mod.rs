@@ -1,5 +1,5 @@
 //! Null spreading: from the dense values of a page, which stores only the
-//! non-null ones, to the slotted layout of an Arrow array, under the
+//! non-null ones, to the slotted layout of a nullable column buffer, under the
 //! [decoding contract](crate#decoding-contract).
 //!
 //! Every kernel works a 64-slot word of the validity bitmap at a time: a word

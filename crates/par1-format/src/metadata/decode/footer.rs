@@ -228,8 +228,14 @@ pub fn decode_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<Par
     Ok(ParquetMetaData::new(file_metadata, row_groups.into()))
 }
 
-/// The fields of the footer that do not need the schema, from
-/// [`decode_file_summary`].
+/// Lightweight file-level summary decoded from a Thrift `FileMetaData` footer
+/// without parsing its schema, column orders, or row-group contents.
+///
+/// Returned by [`decode_file_summary`], which reads the format version, total
+/// row count, row-group count, `created_by`, and key-value metadata while
+/// skipping `row_groups` in place via [`ColumnChunkSkipper`]. Useful for
+/// inspecting file counts or embedded key-value metadata on wide footers
+/// without allocating [`SchemaDescriptor`] or [`crate::metadata::RowGroupMetaData`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSummary {
     version: i32,

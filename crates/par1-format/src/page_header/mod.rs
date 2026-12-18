@@ -1,4 +1,52 @@
-//! Thrift compact-protocol serialization and decoding of Parquet page headers.
+//! Thrift Compact Protocol encoding and decoding of Parquet page headers.
+//!
+//! Every page inside a Parquet column chunk begins with an inline `PageHeader`
+//! struct describing the page kind ([`PageKind`]: Data Page v1, Data Page v2,
+//! dictionary page, or skipped index/unknown pages), uncompressed and
+//! compressed payload sizes, optional CRC-32, encodings ([`EncodingCode`]),
+//! and optional per-page [`PageStatistics`].
+//!
+//! Encode headers into a `Vec<u8>` with [`encode_data_page_v1_header`],
+//! [`encode_data_page_v2_header`], or [`encode_dictionary_page_header`].
+//! Decode from a borrowed byte prefix with [`decode_page_header`], which
+//! allocates nothing, borrows [`PageStatistics`] slices directly from the
+//! input buffer, and skips page statistics by default (configurable via
+//! [`PageHeaderOptions`]). Truncated inputs return
+//! [`ParquetErrorKind::EOF`](crate::errors::ParquetErrorKind::EOF) so callers
+//! streaming from a prefix know to fetch more bytes.
+//!
+//! # Example
+//!
+//! ```
+//! use par1_format::page_header::{
+//!     DataPageV1Header, PageHeaderOptions, PageKind, decode_page_header,
+//!     encode_data_page_v1_header,
+//! };
+//! use par1_format::types::Encoding;
+//!
+//! let header = DataPageV1Header {
+//!     uncompressed_size: 400,
+//!     compressed_size: 256,
+//!     crc: None,
+//!     num_values: 100,
+//!     encoding: Encoding::PLAIN,
+//!     def_level_encoding: Encoding::RLE,
+//!     rep_level_encoding: Encoding::RLE,
+//!     statistics: None,
+//! };
+//! let mut buf = Vec::new();
+//! let written = encode_data_page_v1_header(&mut buf, &header)?;
+//!
+//! let (decoded, consumed) = decode_page_header(&buf, &PageHeaderOptions::new())?;
+//! assert_eq!(written, consumed);
+//! assert_eq!(decoded.uncompressed_size, 400);
+//! assert_eq!(decoded.compressed_size, 256);
+//! assert!(matches!(
+//!     decoded.kind,
+//!     PageKind::DataPage(f) if f.num_values == 100 && f.encoding == Encoding::PLAIN
+//! ));
+//! # Ok::<(), par1_format::errors::ParquetError>(())
+//! ```
 
 mod decode;
 mod encode;

@@ -1,12 +1,30 @@
-//! Declarative writer configuration: [`WriteOptions`], [`ColumnOptions`],
-//! [`DataPageVersion`], [`StatisticsLevel`], [`BloomFilterOptions`],
-//! [`BloomFilterPosition`], and [`DeltaBinaryPackedOptions`].
+//! Configure file layout and column encoding with [`WriteOptions`].
 //!
-//! Every option struct keeps its fields private and exposes `new()`,
-//! consuming `with_*()` methods, and getters. Setters never panic; invalid
-//! values (such as a zero row limit or out-of-range Bloom filter FPP) are
-//! reported as [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput) by [`WriteOptions::validate`]
-//! and by writer / [`ColumnEncoder`](crate::ColumnEncoder) constructors.
+//! # Column settings
+//!
+//! Set file-wide defaults with [`WriteOptions::with_column_defaults`] or
+//! individual setters such as [`WriteOptions::with_compression`]. Use
+//! [`WriteOptions::with_column`] to override settings for one leaf path.
+//! Reusing a path replaces its previous [`ColumnOptions`]. Unset fields
+//! inherit the file-wide defaults.
+//!
+//! [`WriteOptions::validate`] checks limits and option values. Constructors
+//! also check the selected encodings against the schema and the requested
+//! codecs against the enabled features.
+//!
+//! # Page layout and row groups
+//!
+//! - Dictionary encoding is enabled by default. If disabled or abandoned,
+//!   the writer uses `PLAIN` for both page versions unless you choose another
+//!   fallback with [`WriteOptions::with_encoding`]. Control dictionary use
+//!   with [`WriteOptions::with_dictionary`].
+//! - Offset indexes are enabled by default. Explicitly setting
+//!   [`StatisticsLevel::Page`] for the file or any column keeps them enabled
+//!   even if [`WriteOptions::with_offset_index`] is set to `false`.
+//! - Sequential writers close a row group when it reaches the row limit or
+//!   the estimated byte limit. [`WriteOptions::with_max_row_group_rows`]
+//!   defaults to `Some(1_048_576)`. [`WriteOptions::with_max_row_group_bytes`]
+//!   defaults to `None`.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -67,14 +85,11 @@ pub const DEFAULT_DELTA_BLOCK_SIZE: usize = 128;
 /// Default `DELTA_BINARY_PACKED` mini-blocks per block (`4`).
 pub const DEFAULT_DELTA_MINI_BLOCKS_PER_BLOCK: usize = 4;
 
-/// Data page wire format version (`DATA_PAGE` vs `DATA_PAGE_V2`).
+/// Selects the data page layout, including how levels and values are compressed.
 ///
-/// This controls only the data page layout (header type, uncompressed separate
-/// repetition/definition level blocks, and v2 compression ratio bypass). Per
-/// the Apache Parquet specification (`parquet.thrift`), `FileMetaData.version`
-/// is always written as `1` for maximum reader compatibility, and fallback
-/// encodings remain orthogonal (`PLAIN` unless configured via
-/// [`WriteOptions::with_encoding`] or [`ColumnOptions::with_encoding`]).
+/// Both versions use `PLAIN` as the default fallback encoding. Override it
+/// with [`WriteOptions::with_encoding`] or [`ColumnOptions::with_encoding`].
+/// The writer records `1` in `FileMetaData.version` for either layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DataPageVersion {
     /// Original `DATA_PAGE` (`DataPageHeader`), widest reader compatibility.
@@ -496,14 +511,35 @@ impl ColumnOptions {
 /// file-wide column defaults.
 ///
 /// ```
-/// use par1_writer::{Compression, DataPageVersion, WriteOptions};
+/// use par1_writer::{
+///     BloomFilterOptions, ColumnOptions, Compression, DataPageVersion, Encoding, WriteOptions,
+/// };
 ///
+/// # fn main() -> par1_writer::Result<()> {
 /// let options = WriteOptions::new()
 ///     .with_data_page_version(DataPageVersion::V2)
 ///     .with_max_row_group_rows(Some(256 * 1024))
-///     .with_compression(Compression::UNCOMPRESSED);
+///     .with_compression(Compression::UNCOMPRESSED)
+///     .with_column(
+///         "id",
+///         ColumnOptions::new()
+///             .with_dictionary(false)
+///             .with_encoding(Encoding::DELTA_BINARY_PACKED)
+///             .with_bloom_filter(Some(BloomFilterOptions::new().with_fpp(0.01))),
+///     );
+/// options.validate()?;
+///
 /// assert_eq!(options.data_page_version(), DataPageVersion::V2);
 /// assert_eq!(options.max_row_group_rows(), Some(256 * 1024));
+/// assert!(!options.column_dictionary(&"id".into()));
+/// assert_eq!(
+///     options.column_encoding(&"id".into()),
+///     Some(Encoding::DELTA_BINARY_PACKED)
+/// );
+/// assert!(options.column_bloom_filter(&"id".into()).is_some());
+/// assert!(options.column_dictionary(&"other".into()));
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone)]
 pub struct WriteOptions {

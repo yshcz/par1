@@ -22,7 +22,7 @@ pub enum Utf8Mode {
     #[default]
     Strict,
     /// Every maximal invalid sequence of a value becomes U+FFFD, as
-    /// `String::from_utf8_lossy` does. Valid values cost what they cost in
+    /// [`String::from_utf8_lossy`] does. Valid values cost what they cost in
     /// [`Self::Strict`]: only the values of a read that fails the check are
     /// replaced, the other ones are kept as they are. A value of a
     /// `DELTA_BYTE_ARRAY` page is checked and replaced whole, with the
@@ -32,14 +32,15 @@ pub enum Utf8Mode {
     /// a flat column that reaches it ends early, as in [`Self::Strict`].
     Replace,
 }
+
 /// The columns of the file a read decodes.
 ///
 /// A *name* is the name of a top-level field of the read's
 /// [metadata schema](crate::PreparedMetadata::schema): the Parquet name,
 /// unless a requested schema
-/// ([`PreparedMetadata::with_requested_schema`](crate::PreparedMetadata::with_requested_schema)) renamed the field, in which
-/// case only the new name selects it. A *path* is a Parquet column path,
-/// of Parquet names. These are the words of
+/// ([`PreparedMetadata::with_requested_schema`](crate::PreparedMetadata::with_requested_schema))
+/// renamed the field, in which case only the new name selects it. A *path* is
+/// a Parquet column path, of Parquet names. These are the words of
 /// [`ColumnTarget`](crate::ColumnTarget) and
 /// [`LeafMapping`](crate::LeafMapping) too.
 ///
@@ -49,8 +50,24 @@ pub enum Utf8Mode {
 /// struct reads the struct with those children only. Naming any leaf of a
 /// map reads all of its key, and of its value the leaves named (all of the
 /// value when only leaves of the key are named): a map is not read without
-/// its keys. A name, path, id or index that selects nothing the output schema
-/// reads fails the build, naming it.
+/// its keys. A name, path, id, or index that selects nothing the output schema
+/// reads causes [`FileDecoder::try_new`](crate::FileDecoder::try_new) (and
+/// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
+/// [`ParquetReader::from_metadata`](crate::ParquetReader::from_metadata), and
+/// their async counterparts) to return an error naming it.
+///
+/// # Example
+///
+/// ```
+/// use par1_reader::Projection;
+///
+/// let by_name = Projection::names(["id", "name"]);
+/// let by_path = Projection::paths([["user", "email"]]);
+/// let by_id = Projection::field_ids([1, 2]);
+/// let row_count_only = Projection::none();
+/// # assert_ne!(by_name, row_count_only);
+/// # assert_ne!(by_path, by_id);
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Projection {
@@ -241,8 +258,8 @@ fn read_leaves(mapping: &SchemaMapping, found: Vec<usize>, out: &mut Vec<usize>)
     out.len() > before
 }
 
-/// A column the reader makes up instead of reading it, appended after the
-/// file's columns.
+/// A column the reader synthesizes instead of reading from the file, appended
+/// after the file's columns.
 ///
 /// Not implemented yet: configuring virtual columns on
 /// [`ReadOptions`](crate::ReadOptions) currently returns
@@ -250,10 +267,10 @@ fn read_leaves(mapping: &SchemaMapping, found: Vec<usize>, out: &mut Vec<usize>)
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VirtualColumn {
-    /// The 0-based row number in the file, a non-null `Int64` column. The
-    /// field may carry metadata of the caller's (an extension type).
+    /// The 0-based row number in the file, a non-null [`IrType::Int64`] column.
+    /// The field may carry caller metadata (such as an extension type).
     RowNumber(IrField),
-    /// The 0-based row group index, a non-null `Int32` column.
+    /// The 0-based row group index, a non-null [`IrType::Int32`] column.
     RowGroupIndex(IrField),
 }
 
@@ -314,24 +331,52 @@ impl RowGroupSpec {
     }
 }
 
-/// When the bytes of a row group are fetched, apart from how its filters
-/// run.
+/// Controls whether a filtered row group fetches all needed columns upfront or
+/// reads filter columns ahead of payload columns.
+///
+/// Fetching all columns upfront ([`Self::RowGroup`]) minimizes storage round
+/// trips at the cost of reading payload bytes for rows later discarded by
+/// filters. Fetching filter columns first ([`Self::FilterFirst`]) avoids
+/// reading excluded payload pages (when an `OffsetIndex` is available) at the
+/// cost of an extra round trip per row group.
+///
+/// [`Self::FilterFirst`] applies only to batch-streaming reads
+/// ([`FileDecoder::poll_batch`](crate::FileDecoder::poll_batch),
+/// [`ParquetReader`](crate::ParquetReader), and
+/// [`AsyncParquetReader`](crate::AsyncParquetReader)). Calling
+/// [`FileDecoder::poll_row_group`](crate::FileDecoder::poll_row_group) always
+/// materializes the row group's needed bytes upfront into a self-contained
+/// [`RowGroupDecoder`](crate::RowGroupDecoder).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FetchPolicy {
-    /// The reader chooses, from the page index, the filter columns' share of
-    /// the bytes and the measured selectivity.
+    /// Chooses per row group between [`Self::RowGroup`] and
+    /// [`Self::FilterFirst`] based on storage hints (in-memory sources always
+    /// use [`Self::RowGroup`]), the filter columns' share of selected bytes,
+    /// whether potentially skippable payload bytes exceed
+    /// [`IoHints::coalesce_gap`](crate::IoHints::coalesce_gap), and observed
+    /// selectivity from earlier row groups.
     #[default]
     Adaptive,
-    /// Every needed column of a row group at once.
+    /// Fetches every needed column of a row group in one round upfront.
     RowGroup,
-    /// The filter columns first, the others once the rows that pass are
-    /// known (only their pages that hold such rows, with an offset index).
+    /// Fetches filter columns first, then requests only the payload pages
+    /// containing surviving rows (requires an `OffsetIndex` to skip individual
+    /// payload pages). Applies only to batch-streaming reads, not
+    /// [`FileDecoder::poll_row_group`](crate::FileDecoder::poll_row_group).
     FilterFirst,
 }
 
-/// Which pruning steps the reader runs on [`Filter::Column`](crate::Filter::Column) filters, in
-/// this order: statistics, bloom filters, dictionaries, page index.
+/// Which pruning steps the reader runs on registered filters, in execution
+/// order: row-group statistics, bloom filters, page index, and dictionary
+/// pages during row-group decode.
+///
+/// Structured metadata pruning (`row_group_stats`, `bloom_filters`, and
+/// `page_index`) applies to [`Filter::Pred`](crate::Filter::Pred) and
+/// [`Filter::Dynamic`](crate::Filter::Dynamic). During row-group decode,
+/// `dictionary_pages` applies to [`Filter::Pred`](crate::Filter::Pred) and
+/// also gates [`Filter::Column`](crate::Filter::Column) dictionary-page
+/// caching (dynamic filters do not cache dictionary masks across windows).
 ///
 /// Start from a constant and change fields:
 ///
@@ -343,13 +388,18 @@ pub enum FetchPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PruningOptions {
-    /// Skip row groups by their statistics.
+    /// Skip row groups using column-chunk statistics before fetching data.
     pub row_group_stats: bool,
-    /// Skip pages by the page index.
+    /// Skip pages (or whole row groups) using the column and offset page
+    /// indexes before fetching data.
     pub page_index: bool,
-    /// Skip row groups and pages by their dictionaries.
+    /// Evaluate [`Filter::Pred`](crate::Filter::Pred) and
+    /// [`Filter::Column`](crate::Filter::Column) against dictionary pages
+    /// during row-group decode so dictionary-encoded data pages whose keys
+    /// cannot match are skipped without decoding values.
     pub dictionary_pages: bool,
-    /// Skip row groups by their bloom filters.
+    /// Skip row groups using Split Block Bloom Filters before loading page
+    /// indexes or column data.
     pub bloom_filters: bool,
 }
 

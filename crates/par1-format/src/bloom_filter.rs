@@ -1,8 +1,35 @@
-//! The split block bloom filter (SBBF) of the Parquet format and its header.
+//! Split Block Bloom Filter ([`Sbbf`]) and its Thrift [`BloomFilterHeader`].
 //!
-//! A filter is an array of 256-bit blocks of eight 32-bit words. A hash
-//! picks a block with its upper 32 bits, and one bit in each word of it with
-//! its lower 32 bits and the eight salts of the [specification].
+//! A Parquet bloom filter is an array of 256-bit blocks (eight 32-bit words
+//! each) sized between [`BITSET_MIN_LENGTH`] and [`BITSET_MAX_LENGTH`] bytes.
+//! Each 64-bit value hash selects one block with its upper 32 bits and eight
+//! bit positions (one per word) using its lower 32 bits and the eight salts
+//! defined in the [specification].
+//!
+//! Size a filter with [`Sbbf::new_with_ndv_fpp`] or
+//! [`Sbbf::new_with_num_of_bytes`], insert and probe caller-computed xxHash64
+//! (seed 0) hashes via [`Sbbf::insert_hash`] and [`Sbbf::check_hash`], shrink
+//! over-provisioned filters with [`Sbbf::fold_to_target_fpp`], and serialize
+//! or parse the wire framing (Thrift header plus little-endian bitset) with
+//! [`Sbbf::encode`] and [`Sbbf::from_bytes`].
+//!
+//! # Example
+//!
+//! ```
+//! use par1_format::bloom_filter::Sbbf;
+//!
+//! let mut filter = Sbbf::new_with_ndv_fpp(1_000, 0.01)?;
+//! let hash = 0x1234_5678_9abc_def0_u64;
+//! filter.insert_hash(hash);
+//! assert!(filter.check_hash(hash));
+//!
+//! let mut bytes = Vec::new();
+//! filter.encode(&mut bytes);
+//! let decoded = Sbbf::from_bytes(&bytes)?;
+//! assert_eq!(decoded, filter);
+//! assert!(decoded.check_hash(hash));
+//! # Ok::<(), par1_format::errors::ParquetError>(())
+//! ```
 //!
 //! [specification]: https://github.com/apache/parquet-format/blob/master/BloomFilter.md
 

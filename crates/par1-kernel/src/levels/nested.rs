@@ -2,8 +2,8 @@
 //! [decoding contract](crate#decoding-contract): the repetition levels of a
 //! page and where its rows start ([`RepDecoder`], [`find_row_start`]),
 //! whether the levels of a leaf fit the lists above it, which levels are
-//! slots of a node of the Arrow array being assembled and whether those are
-//! valid, and the offsets of lists.
+//! slots of a node of the `par1-ir` column being assembled and whether those
+//! are valid, and the offsets of lists.
 //!
 //! Levels arrive decoded to bytes ([`LevelDecoder::decode`](super::LevelDecoder::decode)),
 //! one definition level and (with repetition) one repetition level each. A

@@ -1,5 +1,29 @@
 //! Branchless and SIMD compress-store compaction kernels for slices selected
 //! by packed little-endian bitmasks.
+//!
+//! Compact selected elements from a slice into an output `Vec` without branch
+//! mispredictions:
+//!
+//! - [`compact_copy_into`] and [`compact_mask_copy_into`] copy [`Pod`]
+//!   elements unchanged, dispatching sparse 64-bit mask words through
+//!   bit-iteration loops and denser words through byte-indexed lookup tables
+//!   or SIMD shuffles (`AVX2` / `NEON`).
+//! - [`compact_into`] maps each selected element through a closure `T -> O`
+//!   while compacting.
+//!
+//! # Example
+//!
+//! ```
+//! use par1_ir::BitSlice;
+//! use par1_kernel::compact::compact_mask_copy_into;
+//!
+//! let values = [10_i32, 20, 30, 40, 50];
+//! let mask = BitSlice::try_new(&[0b10101_u8], 0, values.len())?;
+//! let mut out = Vec::new();
+//! compact_mask_copy_into(&values, mask, &mut out);
+//! assert_eq!(out, [10, 30, 50]);
+//! # Ok::<(), par1_ir::IrError>(())
+//! ```
 
 use par1_format::errors::Result;
 use par1_ir::bit::BitChunks;

@@ -133,11 +133,11 @@ closed_enum!(
         /// The default encoding: values one after another, little-endian
         /// numbers, length-prefixed byte arrays, bit-packed booleans.
         PLAIN = 0,
-        /// **Deprecated** dictionary encoding; the dictionary is PLAIN.
+        /// Deprecated dictionary encoding; the dictionary is PLAIN.
         PLAIN_DICTIONARY = 2,
         /// The RLE / bit-packing hybrid, for levels and booleans.
         RLE = 3,
-        /// **Deprecated** bit-packed levels.
+        /// Deprecated bit-packed levels.
         #[deprecated(note = "deprecated by the Parquet format; use RLE instead")]
         BIT_PACKED = 4,
         /// Delta encoding of INT32 and INT64 values.

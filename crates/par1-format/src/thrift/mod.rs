@@ -26,12 +26,12 @@
 //! | Varint final | `0xxx_xxxx` | none | 7 data bits, terminator |
 //! | Varint 10th byte | `0000_000x` | none | bit 63 only (`> 1` overflows) |
 //!
-//! - **Booleans**: struct fields encode the value in the field type itself
+//! - Booleans: struct fields encode the value in the field type itself
 //!   (`BooleanTrue` / `BooleanFalse`) with no payload byte; list elements are
 //!   one byte (`1` for true, `2` or legacy `0` for false).
-//! - **Numbers**: `i16`/`i32`/`i64` are zigzag-encoded unsigned LEB128
-//!   varints; `byte` is 1 byte; `double` is 8-byte little-endian IEEE 754.
-//! - **Binary / string**: unsigned varint byte length followed by raw bytes.
+//! - Numbers: `i16`/`i32`/`i64` are zigzag-encoded unsigned LEB128 varints;
+//!   `byte` is 1 byte; `double` is 8-byte little-endian IEEE 754.
+//! - Binary / string: unsigned varint byte length followed by raw bytes.
 //!
 //! Because field/list headers and varint continuation bits fully determine
 //! struct boundaries without inspecting scalar or binary payloads,
