@@ -1,4 +1,5 @@
-//! Whole-SBBF Parquet bloom filter probing: public [`check_bloom_filter`] and
+//! Whole-SBBF Parquet bloom filter probing: public
+//! [`check_bloom_filter`](super::check_bloom_filter) and
 //! row-group predicate evaluation helpers.
 //!
 //! Uses `par1_kernel::bloom::hash_bytes` (`xxHash64`, seed `0`) over canonical
@@ -51,7 +52,8 @@ pub(crate) enum BloomPruningResult {
 ///
 /// Encodes `value` in Parquet PLAIN format for `descr.physical_type()` and
 /// hashes it with xxHash64 (seed 0). Rejects `BOOLEAN` columns and mismatched
-/// scalar types or byte lengths with [`ParquetError::InvalidInput`].
+/// scalar types or byte lengths with
+/// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
 ///
 /// Floating-point semantics (`FLOAT`, `DOUBLE`, `FLOAT16`):
 /// - `NaN` conservatively returns `Ok(true)`.

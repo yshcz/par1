@@ -922,10 +922,10 @@ mod tests {
     fn primitive_words_preserve_independent_bitmap_windows() {
         let len = 137;
         let own = bits((0..len + 3).map(|i| i % 5 != 0))
-            .slice(3, len)
+            .into_slice(3, len)
             .unwrap();
         let ancestor = bits((0..len + 7).map(|i| i % 11 != 0))
-            .slice(7, len)
+            .into_slice(7, len)
             .unwrap();
         let column = IrColumn::from_typed(
             &IrType::Int32,
@@ -985,7 +985,9 @@ mod tests {
         let make_cols = || {
             let own = || {
                 par1_ir::Validity::from_bit_buf(
-                    bits((0..156).map(|i| i % 11 != 0)).slice(4, 151).unwrap(),
+                    bits((0..156).map(|i| i % 11 != 0))
+                        .into_slice(4, 151)
+                        .unwrap(),
                 )
             };
             let o32 = Offsets::try_new(IrBuf::from_vec(ends.clone()), 9, 151).unwrap();
@@ -1455,7 +1457,7 @@ mod tests {
                 assert_eq!(*data_type, IrType::Date64);
                 assert_eq!(values.mask().unwrap().null_count(), 1);
                 bits([true, false, false, true])
-                    .slice(1, 2)
+                    .into_slice(1, 2)
                     .map_err(Into::into)
             }
             fn passes_null(&self) -> bool {

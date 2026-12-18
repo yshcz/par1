@@ -594,10 +594,8 @@ fn materialized_fixed_width_zero_copy_multi_batch_nullable_and_skip() {
             let s2 =
                 &r2.as_bytes()[b2.offset() * w2 as usize..(b2.offset() + b2.len()) * w2 as usize];
             assert_eq!(s0.as_ptr() as usize % 64, 0);
-            // SAFETY: `s0`, `s1`, `s2` are sub-slices of the same contiguous PageBuffer.
-            assert_eq!(unsafe { s0.as_ptr().add(s0.len()) }, s1.as_ptr());
-            // SAFETY: `s2` starts 4096 * 8 skipped bytes after `s1`.
-            assert_eq!(unsafe { s1.as_ptr().add(s1.len() + 4096 * 8) }, s2.as_ptr());
+            assert_eq!(s0.as_ptr_range().end, s1.as_ptr());
+            assert_eq!(s1.as_ptr().wrapping_add(s1.len() + 4096 * 8), s2.as_ptr());
             s0.as_ptr()
         };
         let a0 = column_to_arrow(b0, &ArrowType::Int64).unwrap();

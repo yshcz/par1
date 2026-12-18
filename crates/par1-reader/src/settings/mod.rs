@@ -13,8 +13,8 @@ use par1_ir::schema::{IrField, IrSchema, IrType};
 use crate::selection::RowSelection;
 
 /// How strings are checked: the values of a column read as `Utf8`,
-/// `LargeUtf8`, `Utf8View` or a dictionary of them, in every encoding. An
-/// Arrow string array never holds invalid UTF-8.
+/// `LargeUtf8`, `Utf8View` or a dictionary of them, in every encoding. A
+/// decoded UTF-8 column never holds invalid UTF-8.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Utf8Mode {

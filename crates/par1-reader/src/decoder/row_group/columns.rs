@@ -1,4 +1,4 @@
-//! Column-decoder lifecycle for [`RowGroupDecoder`]: lazy opening from
+//! Column-decoder lifecycle for [`RowGroupDecoder`](super::RowGroupDecoder): lazy opening from
 //! contiguous or sparse chunks, incremental page delivery, deferred skip
 //! flushing, and dense/selective decoding into [`RowWindow`] slots.
 
@@ -26,7 +26,8 @@ fn sparse_page_entry(sp: &SparsePage) -> (usize, u64) {
 }
 
 impl RowGroupState {
-    /// Returns `ChunkOptions` with this row group's [`SharedPageCache`] and/or
+    /// Returns `ChunkOptions` with this row group's
+    /// [`SharedPageCache`](crate::page::SharedPageCache) and/or
     /// validated `OffsetIndex` attached for `leaf`, or `None` when
     /// `self.options` can be used directly with zero overhead.
     fn options_for_leaf(&self, leaf: usize, include_offset_index: bool) -> Option<ChunkOptions> {

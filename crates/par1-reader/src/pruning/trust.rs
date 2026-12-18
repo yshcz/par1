@@ -223,7 +223,8 @@ pub(crate) fn trusted_order_for_stats(
     None
 }
 
-/// Column-level trust summary for [`StatisticsConverter::min_max_trusted`].
+/// Column-level trust summary for
+/// [`StatisticsConverter::min_max_trusted`](super::StatisticsConverter::min_max_trusted).
 ///
 /// Returns `false` when no row group or page index min/max for this column can
 /// be trusted under `policy` (guaranteeing that `row_group_mins`/`maxes` and

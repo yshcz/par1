@@ -1,4 +1,5 @@
-//! Conjunctive [`FilterChain`] execution for [`RowGroupDecoder`]: page-level
+//! Conjunctive [`FilterChain`] execution for
+//! [`RowGroupDecoder`](super::RowGroupDecoder): page-level
 //! offload dispatch (nullability, dictionary masks, `PLAIN` byte-array and
 //! fixed-width scans), host-side fallback execution, adaptive filter
 //! reordering, and live-column mask compaction.

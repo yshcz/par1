@@ -568,7 +568,7 @@ impl RowGroupStepper {
 /// A [`RowGroupDecoder`] is `Send + 'static` and self-contained: it owns every
 /// compressed column chunk it needs and yields batches of up to the configured
 /// batch size. Once finished (or dropped early), [`Self::into_report`]
-/// produces a [`RowGroupReport`](super::RowGroupReport) for
+/// produces a [`RowGroupReport`] for
 /// [`FileDecoder::report_row_group`](crate::FileDecoder::report_row_group).
 ///
 /// A batch is shorter than the batch size also when a column cannot hold more

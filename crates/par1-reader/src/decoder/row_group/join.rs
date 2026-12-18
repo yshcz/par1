@@ -1,5 +1,5 @@
 //! Speculative lookahead window joining and `FilterAndOutput` column
-//! concatenation for [`RowGroupDecoder`].
+//! concatenation for [`RowGroupDecoder`](super::RowGroupDecoder).
 
 use par1_format::errors::Result;
 use par1_ir::IrColumn;

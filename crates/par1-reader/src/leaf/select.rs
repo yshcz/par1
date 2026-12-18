@@ -506,7 +506,7 @@ impl<S: DefSink> RowAlignedLeaf<S> {
                 dead_tail,
             } = demand.mask
             else {
-                unreachable!("scattered path computes Narrowed demand");
+                unreachable!("scattered path computes Masked demand");
             };
             let active_span = demand.active_rows();
             debug_assert_eq!(active_span, page_mask.len());
