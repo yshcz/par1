@@ -19,7 +19,7 @@ use parquet::file::properties::{WriterProperties, WriterVersion};
 use rand::prelude::*;
 
 use super::generate::{CODECS, array};
-use super::{ChunkMeta, ChunkOptions, FlatLeafDecoder, chunks, drain};
+use super::{ChunkDecodeInfo, ChunkOptions, FlatLeafDecoder, chunks, drain};
 
 pub(super) fn column(physical: PhysicalType, max_def: i16, max_rep: i16) -> ColumnDescriptor {
     column_of_length(physical, max_def, max_rep, 4)
@@ -48,8 +48,8 @@ pub(super) fn column_of_length(
     )
 }
 
-pub(super) fn meta(num_values: u64, codec: CompressionCodec) -> ChunkMeta {
-    ChunkMeta {
+pub(super) fn meta(num_values: u64, codec: CompressionCodec) -> ChunkDecodeInfo {
+    ChunkDecodeInfo {
         codec,
         num_values,
         num_rows: num_values,
@@ -60,7 +60,7 @@ pub(super) fn meta(num_values: u64, codec: CompressionCodec) -> ChunkMeta {
 pub(super) fn reader(
     chunk: Vec<u8>,
     column: &ColumnDescriptor,
-    meta: &ChunkMeta,
+    meta: &ChunkDecodeInfo,
     target: &DataType,
 ) -> Result<FlatLeafDecoder> {
     FlatLeafDecoder::try_new(
@@ -938,7 +938,7 @@ fn validity(slots: &[Option<usize>]) -> Vec<bool> {
 fn paged(
     slots: &[Option<usize>],
     page: impl Fn(&[bool], &[usize]) -> Vec<u8>,
-) -> (Vec<u8>, ChunkMeta) {
+) -> (Vec<u8>, ChunkDecodeInfo) {
     let mut chunk = Vec::new();
     for part in slots.chunks(4) {
         let valid = validity(part);
@@ -953,7 +953,7 @@ fn paged(
 
 /// Reads `chunk` whole, then with random reads and skips, and asserts that
 /// it gives `want` both times.
-fn read_as(chunk: &[u8], column: &ColumnDescriptor, meta: &ChunkMeta, want: &ArrayRef) {
+fn read_as(chunk: &[u8], column: &ColumnDescriptor, meta: &ChunkDecodeInfo, want: &ArrayRef) {
     let mut r = reader(chunk.to_vec(), column, meta, want.data_type()).unwrap();
     let got = r.read(1000).unwrap();
     assert_eq!(got.as_ref(), want.as_ref(), "{}", want.data_type());

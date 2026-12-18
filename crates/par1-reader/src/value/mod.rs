@@ -16,8 +16,8 @@ mod validity;
 pub use crate::settings::Utf8Mode;
 pub(crate) use extent::{BufMode, PageCtl};
 pub(crate) use factory::{
-    ChunkMeta, ChunkOptions, DEFAULT_MAX_ROW_BYTES, PlainFixedKind, build_decoder, open_pages,
-    open_sparse_pages,
+    ChunkDecodeInfo, ChunkOptions, DEFAULT_MAX_ROW_BYTES, PlainFixedKind, build_decoder,
+    open_pages, open_sparse_pages,
 };
 pub(crate) use validity::{LazyValidity, Slots};
 

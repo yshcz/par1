@@ -46,8 +46,8 @@ use par1_ir::schema::IrType;
 use crate::page::{PageMetrics, Pages, SparsePage};
 use crate::selection::WindowSelection;
 use crate::value::{
-    ChunkMeta, ChunkOptions, DynValueDecoder, NullValues, Utf8Mode, build_decoder, open_pages,
-    open_sparse_pages,
+    ChunkDecodeInfo, ChunkOptions, DynValueDecoder, NullValues, Utf8Mode, build_decoder,
+    open_pages, open_sparse_pages,
 };
 use row_aligned::SkipMode;
 pub(crate) use row_aligned::{Bitmask, LeafCore, Required, RowAlignedLeaf};
@@ -185,7 +185,7 @@ impl FlatLeafDecoder {
     pub(crate) fn try_new(
         data: ::bytes::Bytes,
         column: &ColumnDescriptor,
-        chunk: &ChunkMeta,
+        chunk: &ChunkDecodeInfo,
         data_type: &IrType,
         options: &ChunkOptions,
     ) -> Result<Self> {
@@ -199,7 +199,7 @@ impl FlatLeafDecoder {
         dict_prefix: Option<(::bytes::Bytes, u64)>,
         sparse_pages: std::collections::VecDeque<SparsePage>,
         column: &ColumnDescriptor,
-        chunk: &ChunkMeta,
+        chunk: &ChunkDecodeInfo,
         data_type: &IrType,
         options: &ChunkOptions,
     ) -> Result<Self> {

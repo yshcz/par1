@@ -728,7 +728,7 @@ fn every_encoding_in_one_chunk() {
             let chunk = super::TestChunk {
                 data: Bytes::from(data),
                 column: Arc::clone(&parts[0].column),
-                meta: super::ChunkMeta {
+                meta: super::ChunkDecodeInfo {
                     num_values: rows as u64,
                     num_rows: rows as u64,
                     ..parts[0].meta.clone()

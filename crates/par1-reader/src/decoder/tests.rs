@@ -1,4 +1,4 @@
-//! Tests of [`RowGroupStepper`] and [`FileDecoder`](super::FileDecoder)
+//! Tests of [`RowGroupDecoder`] and [`FileDecoder`](super::FileDecoder)
 //! internals: batches cut short by a column whose 32-bit offsets would
 //! overflow, request tracking, adaptive filter ordering, and sparse window
 //! coalescing.
@@ -12,10 +12,10 @@ use par1_format::metadata::{MetadataOptions, decode_footer};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
-use super::{BoundColumn, Resident, RowBudget, RowGroupStepper};
+use crate::decode::{BoundColumn, Resident, RowBudget, RowGroupDecoder};
 use crate::leaf::FlatLeafDecoder;
 use crate::leaf::tests::{TestChunk, byte_limited_reader};
-use crate::value::{ChunkMeta, ChunkOptions};
+use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
 /// A file of one row group of a `Utf8`, a `LargeBinary` and a `Utf8`
 /// column, with nulls, and the arrow-rs reader's batch of it.
@@ -85,7 +85,7 @@ fn chunks(file: &Bytes) -> Vec<TestChunk> {
             TestChunk {
                 data: file.slice(start..start + len),
                 column: Arc::clone(meta.file_metadata().schema_descr().column(i)),
-                meta: ChunkMeta::from_metadata(c, start as u64).unwrap(),
+                meta: ChunkDecodeInfo::from_metadata(c, start as u64).unwrap(),
                 rows: rg.num_rows() as usize,
             }
         })
@@ -139,7 +139,7 @@ fn a_batch_is_cut_to_its_shortest_column() {
                     ),
                 })
                 .collect();
-            let task = RowGroupStepper::from_open_decoders(
+            let task = RowGroupDecoder::from_open_decoders(
                 range.clone(),
                 Arc::new(par1_arrow::schema_from_arrow(&schema).unwrap()),
                 columns.into(),
@@ -168,7 +168,7 @@ fn a_batch_is_cut_to_its_shortest_column() {
     }
 }
 
-fn as_arrow_batches(mut rg: RowGroupStepper) -> Vec<RecordBatch> {
+fn as_arrow_batches(mut rg: RowGroupDecoder) -> Vec<RecordBatch> {
     let mut convert =
         par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(rg.schema())).unwrap();
     let mut budget = RowBudget::default();
@@ -1172,8 +1172,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use par1_ir::bitmap::BitBuilder;
     use par1_ir::{BitBuf, IrBatch};
 
-    use super::adaptive::{AdaptiveFeedback, cold_filter_keys, rank_adaptive_filters};
-    use super::metrics::FilterMetrics;
+    use crate::decode::{AdaptiveFeedback, FilterMetrics, cold_filter_keys, rank_adaptive_filters};
     use crate::filter::compile::{CompileCtl, FilterPlan};
     use crate::filter::{
         ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder, ScalarValue,

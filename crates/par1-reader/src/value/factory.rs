@@ -1,4 +1,4 @@
-//! Chunk configuration ([`ChunkMeta`], [`ChunkOptions`], [`Utf8Mode`]),
+//! Chunk configuration ([`ChunkDecodeInfo`], [`ChunkOptions`], [`Utf8Mode`]),
 //! page-stream construction helpers, and [`build_decoder`], which maps
 //! `(PhysicalType, IrType)` pairs to boxed [`DynValueDecoder`]
 //! implementations.
@@ -85,7 +85,7 @@ impl PlainFixedKind {
 
 /// What the footer says about a column chunk, as the reader uses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ChunkMeta {
+pub(crate) struct ChunkDecodeInfo {
     /// The codec of the pages.
     pub(crate) codec: CompressionCodec,
     /// The number of values (levels) of the chunk, nulls included: for a
@@ -99,7 +99,7 @@ pub(crate) struct ChunkMeta {
     pub(crate) file_offset: u64,
 }
 
-impl ChunkMeta {
+impl ChunkDecodeInfo {
     /// The chunk of `meta`, whose bytes start at `file_offset` in the file,
     /// of a row group of as many rows as it has values (see
     /// [`Self::with_rows`]). A negative count of values is an error.
@@ -209,7 +209,11 @@ fn configure_pages(mut pages: Pages, options: &ChunkOptions, with_offset_index: 
 }
 
 /// Opens a contiguous [`Pages`] cursor for `data` with `chunk` and `options`.
-pub(crate) fn open_pages(data: Bytes, chunk: &ChunkMeta, options: &ChunkOptions) -> Result<Pages> {
+pub(crate) fn open_pages(
+    data: Bytes,
+    chunk: &ChunkDecodeInfo,
+    options: &ChunkOptions,
+) -> Result<Pages> {
     let pages = Pages::try_new(
         data,
         chunk.file_offset,
@@ -225,7 +229,7 @@ pub(crate) fn open_pages(data: Bytes, chunk: &ChunkMeta, options: &ChunkOptions)
 pub(crate) fn open_sparse_pages(
     dict_prefix: Option<(Bytes, u64)>,
     sparse_pages: VecDeque<SparsePage>,
-    chunk: &ChunkMeta,
+    chunk: &ChunkDecodeInfo,
     options: &ChunkOptions,
 ) -> Result<Pages> {
     let pages = Pages::try_new_sparse(

@@ -57,6 +57,18 @@ impl ValidatedOffsetIndex {
             .get(first)
             .is_some_and(|p| p.first_row_index.saturating_add(p.row_count) <= gap.end)
     }
+
+    /// The contiguous range of page ordinals whose rows intersect `rows`.
+    pub(crate) fn pages_for_row_range(&self, rows: Range<usize>) -> Range<usize> {
+        if rows.start >= rows.end || self.pages.is_empty() {
+            return 0..0;
+        }
+        let first = self
+            .pages
+            .partition_point(|p| p.first_row_index.saturating_add(p.row_count) <= rows.start);
+        let end = first + self.pages[first..].partition_point(|p| p.first_row_index < rows.end);
+        if first < end { first..end } else { 0..0 }
+    }
 }
 
 /// The bytes Arrow C++ and ClickHouse add to the chunk of an old parquet-mr

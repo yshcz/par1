@@ -54,10 +54,12 @@ MODULE_RANK: dict[str, int] = {
     "nested": 6,
     # raw-page predicate offload
     "page_filter": 7,
-    # file and row-group decoding state machine
-    "decoder": 8,
+    # in-memory row-group decoding engine
+    "decode": 8,
+    # file decoding state machine
+    "decoder": 9,
     # sync and async reader wrappers
-    "reader": 9,
+    "reader": 10,
 }
 
 # Crate-root helper items in `par1-reader` referenced via `crate::<item>`.

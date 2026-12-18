@@ -22,13 +22,13 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
 use super::FlatLeafDecoder;
-use crate::value::{ChunkMeta, ChunkOptions};
+use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
 /// The first column chunk of a row group of a file.
 pub(crate) struct TestChunk {
     pub(crate) data: Bytes,
     pub(crate) column: Arc<ColumnDescriptor>,
-    pub(crate) meta: ChunkMeta,
+    pub(crate) meta: ChunkDecodeInfo,
     pub(crate) rows: usize,
 }
 
@@ -74,7 +74,7 @@ pub(super) fn chunks(file: &Bytes) -> Vec<TestChunk> {
             TestChunk {
                 data: file.slice(start..start + len),
                 column: Arc::clone(&column),
-                meta: ChunkMeta::from_metadata(c, start as u64).unwrap(),
+                meta: ChunkDecodeInfo::from_metadata(c, start as u64).unwrap(),
                 rows: rg.num_rows() as usize,
             }
         })
