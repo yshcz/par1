@@ -1,8 +1,10 @@
-//! Bitmask accumulation, gap scanning, level compaction, and level-to-value
-//! mask projection helpers shared across nested leaf selective paths.
+//! Repeated-level walking, gap scanning, and level compaction helpers shared
+//! across nested leaf selective paths.
 
 use par1_format::errors::Result;
 use par1_ir::bit::low_bits;
+use par1_ir::buffer::with_spare;
+use par1_kernel::compact::compact_by_mask;
 
 use crate::selection::MaskSlice;
 
@@ -192,10 +194,103 @@ fn pack_levels_bounds_error() -> ! {
     panic!("level pack mask exceeds source or reserved output bounds");
 }
 
-/// Packs selected `rep` (and optional `def`) bytes directly from aligned
-/// 64-bit mask words into pre-reserved output buffers, handling full words in
-/// one 64-byte copy and partial words via intra-word run copies.
 #[inline(never)]
+fn pack_levels_sparse(
+    src_rep: &[u8],
+    src_def: Option<&[u8]>,
+    words: &[u64],
+    total: usize,
+    dst_rep: &mut Vec<u8>,
+    dst_def: &mut Vec<u8>,
+) {
+    dst_rep.reserve(total);
+    let (rep_chunks, rep_tail) = src_rep.as_chunks::<64>();
+    if let Some(src_def) = src_def {
+        dst_def.reserve(total);
+        let (def_chunks, def_tail) = src_def.as_chunks::<64>();
+        with_spare(dst_rep, total, |out_rep| {
+            with_spare(dst_def, total, |out_def| {
+                for ((&word, rep_c), def_c) in words.iter().zip(rep_chunks).zip(def_chunks) {
+                    if word == 0 {
+                        continue;
+                    }
+                    if word == u64::MAX {
+                        out_rep.extend_from_slice(rep_c);
+                        out_def.extend_from_slice(def_c);
+                        continue;
+                    }
+                    let mut w = word;
+                    while w != 0 {
+                        let tz = (w.trailing_zeros() as usize) & 63;
+                        let shifted = w >> tz;
+                        let run = shifted.trailing_ones() as usize;
+                        out_rep.extend_inline_bytes(&rep_c[tz..tz + run]);
+                        out_def.extend_inline_bytes(&def_c[tz..tz + run]);
+                        if tz + run >= 64 {
+                            break;
+                        }
+                        w = (shifted >> run) << (tz + run);
+                    }
+                }
+                if let Some(&word) = words.get(rep_chunks.len()) {
+                    let mut w = word;
+                    while w != 0 {
+                        let tz = (w.trailing_zeros() as usize) & 63;
+                        let shifted = w >> tz;
+                        let run = shifted.trailing_ones() as usize;
+                        out_rep.extend_inline_bytes(&rep_tail[tz..tz + run]);
+                        out_def.extend_inline_bytes(&def_tail[tz..tz + run]);
+                        if tz + run >= 64 {
+                            break;
+                        }
+                        w = (shifted >> run) << (tz + run);
+                    }
+                }
+            });
+        });
+    } else {
+        with_spare(dst_rep, total, |out_rep| {
+            for (&word, rep_c) in words.iter().zip(rep_chunks) {
+                if word == 0 {
+                    continue;
+                }
+                if word == u64::MAX {
+                    out_rep.extend_from_slice(rep_c);
+                    continue;
+                }
+                let mut w = word;
+                while w != 0 {
+                    let tz = (w.trailing_zeros() as usize) & 63;
+                    let shifted = w >> tz;
+                    let run = shifted.trailing_ones() as usize;
+                    out_rep.extend_inline_bytes(&rep_c[tz..tz + run]);
+                    if tz + run >= 64 {
+                        break;
+                    }
+                    w = (shifted >> run) << (tz + run);
+                }
+            }
+            if let Some(&word) = words.get(rep_chunks.len()) {
+                let mut w = word;
+                while w != 0 {
+                    let tz = (w.trailing_zeros() as usize) & 63;
+                    let shifted = w >> tz;
+                    let run = shifted.trailing_ones() as usize;
+                    out_rep.extend_inline_bytes(&rep_tail[tz..tz + run]);
+                    if tz + run >= 64 {
+                        break;
+                    }
+                    w = (shifted >> run) << (tz + run);
+                }
+            }
+        });
+    }
+}
+
+/// Packs selected `rep` (and optional `def`) bytes directly from aligned
+/// 64-bit mask words into output buffers, using run-based spare copies for
+/// sparse (`< 25%`) masks and [`compact_by_mask`] for dense masks.
+#[inline]
 pub(super) fn pack_levels(
     src_rep: &[u8],
     src_def: Option<&[u8]>,
@@ -223,84 +318,27 @@ pub(super) fn pack_levels(
     if total > expected {
         pack_levels_bounds_error();
     }
-    dst_rep.reserve(expected);
-    let rep_old = dst_rep.len();
-    let rep_dst = dst_rep.spare_capacity_mut().as_mut_ptr().cast::<u8>();
-    let rep_src = src_rep.as_ptr();
-    let (def_old, def_dst, def_src) = match src_def {
-        Some(def) => {
-            dst_def.reserve(expected);
-            (
-                dst_def.len(),
-                dst_def.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
-                Some(def.as_ptr()),
-            )
-        }
-        None => (0, std::ptr::null_mut(), None),
-    };
-
-    let mut out = 0usize;
-    for (wi, &word) in words.iter().enumerate() {
-        if word == 0 {
-            continue;
-        }
-        let base = wi * 64;
-        if word == u64::MAX {
-            // SAFETY: [local] the `last_wi` check guarantees `base + 64 <= src_rep.len()`
-            // (and matching `src_def.len()` when present), `total <= expected` keeps
-            // every written set bit inside reserved spare capacity, and source/dest
-            // do not overlap.
-            #[expect(
-                unsafe_code,
-                reason = "copies full 64-byte level chunks into reserved spare capacity without per-run grow checks"
-            )]
-            unsafe {
-                std::ptr::copy_nonoverlapping(rep_src.add(base), rep_dst.add(out), 64);
-                if let Some(d_src) = def_src {
-                    std::ptr::copy_nonoverlapping(d_src.add(base), def_dst.add(out), 64);
-                }
-            }
-            out += 64;
-            continue;
-        }
-        let mut w = word;
-        while w != 0 {
-            let tz = w.trailing_zeros() as usize;
-            let shifted = w >> tz;
-            let run = shifted.trailing_ones() as usize;
-            // SAFETY: [local] the `last_wi` check guarantees `base + tz + run <= src_rep.len()`
-            // (and matching `src_def.len()` when present), and `total <= expected` keeps
-            // every written set bit inside reserved spare capacity.
-            #[expect(
-                unsafe_code,
-                reason = "copies short masked level runs into reserved spare capacity without per-run grow checks"
-            )]
-            unsafe {
-                std::ptr::copy_nonoverlapping(rep_src.add(base + tz), rep_dst.add(out), run);
-                if let Some(d_src) = def_src {
-                    std::ptr::copy_nonoverlapping(d_src.add(base + tz), def_dst.add(out), run);
-                }
-            }
-            out += run;
-            if tz + run >= 64 {
-                break;
-            }
-            w = (shifted >> run) << (tz + run);
+    if total == 0 {
+        return;
+    }
+    let covered = src_rep.len().min(words.len().saturating_mul(64));
+    let used_words = &words[..covered.div_ceil(64)];
+    if total.saturating_mul(4) < covered {
+        pack_levels_sparse(
+            &src_rep[..covered],
+            src_def.map(|def| &def[..covered]),
+            used_words,
+            total,
+            dst_rep,
+            dst_def,
+        );
+    } else {
+        compact_by_mask(&src_rep[..covered], used_words, dst_rep);
+        if let Some(def) = src_def {
+            compact_by_mask(&def[..covered], used_words, dst_def);
         }
     }
-    debug_assert_eq!(out, expected);
-    // SAFETY: [local] every slot in `0..out` (with `out <= expected`) was initialized
-    // in `dst_rep` (and in `dst_def` whenever `src_def.is_some()`).
-    #[expect(
-        unsafe_code,
-        reason = "commits packed level bytes initialized in reserved spare capacity"
-    )]
-    unsafe {
-        dst_rep.set_len(rep_old + out);
-        if def_src.is_some() {
-            dst_def.set_len(def_old + out);
-        }
-    }
+    debug_assert_eq!(total, expected);
 }
 
 #[cfg(test)]
@@ -377,5 +415,49 @@ mod tests {
                 .count();
             assert_eq!(count_mask_runs(&mask), want_runs);
         }
+
+        // Exercise sparse (< 25%) path explicitly with full words, 1..=8-bit
+        // runs, tail bits, and both rep-only and rep+def modes.
+        let len = 530usize;
+        let mut words = vec![0u64; len.div_ceil(64)];
+        words[0] = u64::MAX; // full 64-bit word inside sparse batch
+        words[2] = 0b1011_0000_0000_0001_u64;
+        words[5] = 0xFF << 16; // 8-bit run
+        words[8] = 0b10_0001_0010_u64; // tail bits (< 530 - 512 = 18)
+        let src_rep: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(7)).collect();
+        let src_def: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(11)).collect();
+        let expected_rep: Vec<u8> = (0..len)
+            .filter(|&i| (words[i >> 6] >> (i & 63)) & 1 != 0)
+            .map(|i| src_rep[i])
+            .collect();
+        let expected_def: Vec<u8> = (0..len)
+            .filter(|&i| (words[i >> 6] >> (i & 63)) & 1 != 0)
+            .map(|i| src_def[i])
+            .collect();
+        assert!(expected_rep.len() * 4 < len);
+        let mut dst_rep = Vec::new();
+        let mut dst_def = Vec::new();
+        pack_levels(
+            &src_rep,
+            Some(&src_def),
+            &words,
+            expected_rep.len(),
+            &mut dst_rep,
+            &mut dst_def,
+        );
+        assert_eq!(dst_rep, expected_rep);
+        assert_eq!(dst_def, expected_def);
+        dst_rep.clear();
+        dst_def.clear();
+        pack_levels(
+            &src_rep,
+            None,
+            &words,
+            expected_rep.len(),
+            &mut dst_rep,
+            &mut dst_def,
+        );
+        assert_eq!(dst_rep, expected_rep);
+        assert!(dst_def.is_empty());
     }
 }

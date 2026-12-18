@@ -4,7 +4,10 @@
 mod nullable;
 mod window;
 
-pub(crate) use nullable::{for_each_nullable_chunk, for_each_nullable_filter_chunk};
+pub(crate) use nullable::{
+    NullableChunkOp, NullableFilterOp, NullableWord, for_each_nullable_chunk,
+    for_each_nullable_filter_chunk,
+};
 pub(crate) use window::{
     MaskSlice, MaskSliceRuns, OwnedSelectionCursor, SelectionView, WindowSelection,
 };

@@ -12,7 +12,7 @@ use arrow_buffer::BooleanBuffer;
 use par1_ir::BitBuf;
 use par1_ir::BitSlice;
 use par1_ir::bit::{BitChunks, read_u64_le};
-use par1_ir::bitmap::BitBuilder;
+use par1_ir::bitmap::{BitBuilder, BitWriter, BitWriterOp};
 use par1_kernel::dispatch::{CpuToken, KernelRunner, dispatch_tiers};
 
 pub(crate) use cursor::OwnedSelectionCursor;
@@ -80,10 +80,67 @@ fn read_unmasked_bits64(data: &[u8], bit_offset: usize, count: usize) -> u64 {
 struct AndMaskReturningRelative<'a> {
     words: &'a mut [u64],
     first_w: usize,
+    prev_selected: usize,
     mask_bytes: &'a [u8],
     mask_offset: usize,
     span_len: usize,
     rel_bits: &'a mut BitBuilder,
+}
+
+#[inline(always)]
+fn apply_and_mask_word<T: CpuToken>(
+    token: T,
+    w: &mut u64,
+    m: u64,
+    writer: &mut BitWriter<'_, true>,
+) {
+    let prev_w = *w;
+    if prev_w == 0 {
+        return;
+    }
+    let kept = prev_w & m;
+    *w = kept;
+    let prev_ones = prev_w.count_ones() as usize;
+    if kept == prev_w {
+        writer.push_ones(prev_ones);
+    } else if kept == 0 {
+        writer.push_zeros(prev_ones);
+    } else {
+        let rel_word = token.pext_u64(kept, prev_w);
+        writer.push(rel_word, prev_ones);
+    }
+}
+
+struct AndMaskRelOp<'a, T> {
+    token: T,
+    words: &'a mut [u64],
+    mask_bytes: &'a [u8],
+    mask_offset: usize,
+    span_len: usize,
+}
+
+impl<T: CpuToken> BitWriterOp<true> for AndMaskRelOp<'_, T> {
+    type Output = usize;
+    type Error = par1_ir::IrError;
+
+    #[inline(always)]
+    fn run(self, writer: &mut BitWriter<'_, true>) -> par1_ir::Result<usize> {
+        let chunks = BitChunks::new(self.mask_bytes, self.mask_offset, self.span_len);
+        for (w, m) in self.words.iter_mut().zip(chunks.iter()) {
+            apply_and_mask_word(self.token, w, m, writer);
+        }
+        let rem = chunks.remainder_len();
+        if rem > 0 {
+            let last = self.words.last_mut().expect("non-empty word span");
+            apply_and_mask_word(
+                self.token,
+                last,
+                chunks.remainder_bits() & tail_mask(rem),
+                writer,
+            );
+        }
+        Ok(writer.ones())
+    }
 }
 
 impl KernelRunner for AndMaskReturningRelative<'_> {
@@ -91,35 +148,16 @@ impl KernelRunner for AndMaskReturningRelative<'_> {
 
     #[inline(always)]
     fn run<T: CpuToken>(self, token: T) -> (usize, usize, usize) {
-        let chunks = BitChunks::new(self.mask_bytes, self.mask_offset, self.span_len);
-        let mut new_selected = 0usize;
-        let mut apply_word = |w: &mut u64, m: u64| {
-            let prev_w = *w;
-            if prev_w == 0 {
-                return;
-            }
-            let kept = prev_w & m;
-            *w = kept;
-            let prev_ones = prev_w.count_ones() as usize;
-            if kept == prev_w {
-                new_selected += prev_ones;
-                self.rel_bits.append_n(prev_ones, true);
-            } else if kept == 0 {
-                self.rel_bits.append_n(prev_ones, false);
-            } else {
-                new_selected += kept.count_ones() as usize;
-                let rel_word = token.pext_u64(kept, prev_w);
-                self.rel_bits.append_word(rel_word, prev_ones);
-            }
-        };
-        for (w, m) in self.words.iter_mut().zip(chunks.iter()) {
-            apply_word(w, m);
-        }
-        let rem = chunks.remainder_len();
-        if rem > 0 {
-            let last = self.words.last_mut().expect("non-empty word span");
-            apply_word(last, chunks.remainder_bits() & tail_mask(rem));
-        }
+        let new_selected = self.rel_bits.append_counted_op(
+            self.prev_selected,
+            AndMaskRelOp {
+                token,
+                words: &mut *self.words,
+                mask_bytes: self.mask_bytes,
+                mask_offset: self.mask_offset,
+                span_len: self.span_len,
+            },
+        );
         if new_selected == 0 {
             (0, 0, 0)
         } else {
@@ -436,6 +474,7 @@ impl WindowSelection {
                     AndMaskReturningRelative {
                         words: &mut words[first_w..=last_w],
                         first_w,
+                        prev_selected,
                         mask_bytes: mask.bytes(),
                         mask_offset: mask.offset() + first_w * 64,
                         span_len,

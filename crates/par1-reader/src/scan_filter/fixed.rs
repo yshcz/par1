@@ -31,7 +31,9 @@ use crate::filter::compile::TypedPred;
 use crate::filter::run::{float_pred_to_prim, ord_pred_to_prim};
 use crate::leaf::LeafCore;
 use crate::leaf::slot::{ActiveDemand, ActiveMask, DataPage, LevelScratch, PageStage};
-use crate::selection::{MaskSlice, WindowSelection, for_each_nullable_filter_chunk};
+use crate::selection::{
+    MaskSlice, NullableFilterOp, NullableWord, WindowSelection, for_each_nullable_filter_chunk,
+};
 pub(crate) use crate::value::PlainFixedKind;
 use crate::value::fixed::as_aligned_le_slice;
 use crate::value::{Batch, DynValueDecoder, rest};
@@ -541,23 +543,31 @@ impl FixedPageFilter<'_, '_> {
         let used_zero_copy = self
             .filter
             .filter_dense_chunk(raw, valid_count, dense_words);
-        let selecting = self.filter.is_selecting();
-        let mut dense_total = 0usize;
-        let mut state = (&mut *self.filter, &mut *self.out, &mut dense_total);
-        for_each_nullable_filter_chunk(
-            valid_bits,
-            chunk_rows,
-            active,
-            null_allowed,
-            &mut state,
-            |_, w| Ok(extract_bits_words(dense_words, w.dense_pos)),
-            |(filter, out, dense_total), w, _, hit_w| {
-                out.append_word(hit_w, w.width);
-                if selecting && hit_w != 0 {
-                    filter.emit_mixed_word(
-                        raw,
-                        valid_count,
-                        used_zero_copy,
+        struct FixedNullableFilterOp<'a, 'f> {
+            filter: &'a mut (dyn FixedFilter + 'f),
+            out: &'a mut BitBuilder,
+            raw: &'a [u8],
+            dense_words: &'a [u64; 4],
+            valid_count: usize,
+            used_zero_copy: bool,
+            selecting: bool,
+            dense_total: usize,
+        }
+
+        impl NullableFilterOp for FixedNullableFilterOp<'_, '_> {
+            #[inline(always)]
+            fn match_dense(&mut self, w: NullableWord) -> Result<u64> {
+                Ok(extract_bits_words(self.dense_words, w.dense_pos))
+            }
+
+            #[inline(always)]
+            fn emit_row(&mut self, w: NullableWord, _dense_match: u64, hit_w: u64) -> Result<()> {
+                self.out.append_word(hit_w, w.width);
+                if self.selecting && hit_w != 0 {
+                    self.filter.emit_mixed_word(
+                        self.raw,
+                        self.valid_count,
+                        self.used_zero_copy,
                         w.dense_pos,
                         w.width,
                         w.valid_count,
@@ -565,11 +575,24 @@ impl FixedPageFilter<'_, '_> {
                         hit_w,
                     );
                 }
-                **dense_total = w.dense_pos + w.valid_count;
+                self.dense_total = w.dense_pos + w.valid_count;
                 Ok(())
-            },
-        )?;
-        debug_assert_eq!(dense_total, valid_count);
+            }
+        }
+
+        let selecting = self.filter.is_selecting();
+        let mut op = FixedNullableFilterOp {
+            filter: &mut *self.filter,
+            out: &mut *self.out,
+            raw,
+            dense_words,
+            valid_count,
+            used_zero_copy,
+            selecting,
+            dense_total: 0,
+        };
+        for_each_nullable_filter_chunk(valid_bits, chunk_rows, active, null_allowed, &mut op)?;
+        debug_assert_eq!(op.dense_total, valid_count);
         *self.pos = end;
         Ok(())
     }
@@ -1012,7 +1035,7 @@ mod tests {
                                 rows as u64,
                                 u8::from(nullable),
                                 Fixed::new(NarrowI32::<u16>::new(), IrType::Int16, |s| {
-                                    crate::value::fixed::reinterpret_storage::<u16, i16>(s)
+                                    crate::col_ops::gather::reinterpret_values::<u16, i16>(s)
                                         .into_raw()
                                 }),
                             );
@@ -1100,7 +1123,7 @@ mod tests {
             f64_vals.len() as u64,
             0,
             Fixed::new(Native::<i64>::bss_only(), IrType::Float64, |s| {
-                crate::value::fixed::reinterpret_storage::<i64, f64>(s).into_raw()
+                crate::col_ops::gather::reinterpret_values::<i64, f64>(s).into_raw()
             }),
         );
         let (mask, col) = unwrap_fixed_step(

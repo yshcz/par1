@@ -5,22 +5,104 @@ use std::ops::Range;
 
 use par1_format::errors::Result;
 use par1_ir::bit::BitChunks;
-use par1_ir::buffer::RawBuf;
+use par1_ir::buffer::{AllocId, RawBuf};
 use par1_ir::schema::{IrField, IrType as D};
+use par1_ir::values::{ByteMode, ByteViews};
 use par1_ir::{BitBuilder, BitSlice, IrColumn, IrData, Offsets, Validity};
 use par1_kernel::bitpack::low_bits;
 
-use super::common::{GatherOffset, invalid_layout, validate_runs};
+use super::common::{GatherOffset, invalid_layout, validate_runs, view_parts, with_mask_chunks};
+use super::compact_fixed::{INPLACE_SHRINK_BYTES, compact_fixed, compact_runs};
 use super::gather::{
     build_dict_column, container_child_field, gather_child, gather_list_view_runs,
     gather_validity_runs, list_ranges,
 };
-pub(crate) use super::raw::compact_sparse_view_column;
-use super::raw::{
-    ByteSource, ViewLeaf, compact_fixed_raw, compact_runs_raw, compact_view_masked,
-    compact_view_runs, gather_byte_runs,
-};
+use super::retention::ViewRetentionPolicy;
 use crate::selection::{MaskSlice, SelectionView, WindowSelection};
+
+#[inline]
+fn compact_views_masked<M: ByteMode>(
+    leaf: ByteViews<M>,
+    mask: MaskSlice<'_>,
+) -> Result<ByteViews<M>> {
+    if mask.len() != leaf.len() {
+        return Err(invalid_layout());
+    }
+    let out_len = mask.selected();
+    Ok(with_mask_chunks(mask, |chunks| {
+        if mask.avg_run_len() >= 8.0 {
+            leaf.compact_by_mask_runs(chunks, out_len, INPLACE_SHRINK_BYTES)
+        } else {
+            leaf.compact_by_mask(chunks, out_len, INPLACE_SHRINK_BYTES)
+        }
+    })?)
+}
+
+/// Drops unreferenced buffers from a `BinaryView` or `Utf8View` column and
+/// copies out-of-line bytes from sparse (`< 25%` live) backing buffers of at
+/// least `min_buf_bytes` that are not already shared by earlier joined windows.
+pub(crate) fn compact_sparse_view_column(
+    col: IrColumn,
+    seen_view_bufs: &[(AllocId, usize, usize)],
+    min_buf_bytes: usize,
+    defer_selected: bool,
+) -> Result<IrColumn> {
+    if defer_selected {
+        return Ok(col);
+    }
+    let Some((_, views, buffers)) = view_parts(col.data()).filter(|(_, _, b)| !b.is_empty()) else {
+        return Ok(col);
+    };
+    let mut keep_buf = Vec::with_capacity(buffers.len());
+    let mut new_buf_bytes = 0usize;
+    for b in buffers {
+        let key = (b.alloc_id(), b.offset(), b.len());
+        let seen = seen_view_bufs.contains(&key);
+        keep_buf.push(seen);
+        if !seen {
+            new_buf_bytes = new_buf_bytes.saturating_add(b.len());
+        }
+    }
+    if new_buf_bytes == 0 {
+        return Ok(col);
+    }
+    let valid = col.mask();
+    let mut total_live_bytes = 0usize;
+    let mut new_live_bytes = 0usize;
+    for (i, &v) in views.iter().enumerate() {
+        let v_len = v as u32 as usize;
+        if valid.is_some_and(|m| !m.is_valid(i)) || v_len <= 12 {
+            continue;
+        }
+        total_live_bytes = total_live_bytes.saturating_add(v_len);
+        let old_idx = (v >> 64) as u32 as usize;
+        if !keep_buf[old_idx] {
+            new_live_bytes = new_live_bytes.saturating_add(v_len);
+        }
+    }
+    let should_compact = total_live_bytes == 0
+        || new_live_bytes == 0
+        || (new_buf_bytes >= min_buf_bytes
+            && !ViewRetentionPolicy::COLUMN_COMPACT
+                .min_live
+                .meets(new_live_bytes, new_buf_bytes));
+    if !should_compact {
+        return Ok(col);
+    }
+    let (data, _, _, validity) = col.into_parts();
+    let valid = validity.as_ref().map(Validity::mask);
+    match data {
+        IrData::BinaryView(leaf) => {
+            let leaf = leaf.compact_buffers(valid, &keep_buf)?;
+            Ok(IrColumn::from_binary_view(leaf, validity)?)
+        }
+        IrData::Utf8View(leaf) => {
+            let leaf = leaf.compact_buffers(valid, &keep_buf)?;
+            Ok(IrColumn::from_utf8_view(leaf, validity)?)
+        }
+        _ => unreachable!("checked byte-view above"),
+    }
+}
 
 fn single_run(mask: MaskSlice<'_>) -> Option<std::ops::Range<usize>> {
     let bounds = mask.selected_bounds()?;
@@ -60,7 +142,7 @@ fn compact_column_masked(column: IrColumn, ty: &D, mask: MaskSlice<'_>) -> Resul
     let (data, offset, len, validity) = column.into_parts();
     match data.into_fixed_raw() {
         Ok((raw, width, align_log2)) => {
-            let compacted = compact_fixed_raw(raw, width, align_log2, offset, len, mask)?;
+            let compacted = compact_fixed(raw, width, align_log2, offset, len, mask)?;
             let validity = compact_opt_validity(validity, mask)?;
             Ok(IrColumn::from_fixed(ty, compacted, 0, out_len, validity)?)
         }
@@ -78,53 +160,39 @@ fn compact_column_masked(column: IrColumn, ty: &D, mask: MaskSlice<'_>) -> Resul
         }
         Err(IrData::Binary(leaf)) => {
             let validity = compact_opt_validity(validity, mask)?;
-            gather_byte_runs(
-                ByteSource::Binary(&leaf),
-                mask.selected(),
-                mask.iter_runs(),
-                validity,
-            )
+            let leaf = leaf.gather_runs(mask.iter_runs(), out_len)?;
+            Ok(IrColumn::from_binary(leaf, validity)?)
         }
         Err(IrData::LargeBinary(leaf)) => {
             let validity = compact_opt_validity(validity, mask)?;
-            gather_byte_runs(
-                ByteSource::Binary(&leaf),
-                mask.selected(),
-                mask.iter_runs(),
-                validity,
-            )
+            let leaf = leaf.gather_runs(mask.iter_runs(), out_len)?;
+            Ok(IrColumn::from_large_binary(leaf, validity)?)
         }
         Err(IrData::Utf8(leaf)) => {
             let validity = compact_opt_validity(validity, mask)?;
-            gather_byte_runs(
-                ByteSource::Utf8(&leaf),
-                mask.selected(),
-                mask.iter_runs(),
-                validity,
-            )
+            let leaf = leaf.gather_runs(mask.iter_runs(), out_len)?;
+            Ok(IrColumn::from_utf8(leaf, validity)?)
         }
         Err(IrData::LargeUtf8(leaf)) => {
             let validity = compact_opt_validity(validity, mask)?;
-            gather_byte_runs(
-                ByteSource::Utf8(&leaf),
-                mask.selected(),
-                mask.iter_runs(),
-                validity,
-            )
+            let leaf = leaf.gather_runs(mask.iter_runs(), out_len)?;
+            Ok(IrColumn::from_large_utf8(leaf, validity)?)
         }
         Err(IrData::BinaryView(leaf)) => {
             let validity = compact_opt_validity(validity, mask)?;
-            compact_view_masked(ViewLeaf::Binary(leaf), mask, validity)
+            let leaf = compact_views_masked(leaf, mask)?;
+            Ok(IrColumn::from_binary_view(leaf, validity)?)
         }
         Err(IrData::Utf8View(leaf)) => {
             let validity = compact_opt_validity(validity, mask)?;
-            compact_view_masked(ViewLeaf::Utf8(leaf), mask, validity)
+            let leaf = compact_views_masked(leaf, mask)?;
+            Ok(IrColumn::from_utf8_view(leaf, validity)?)
         }
         Err(IrData::Dict(leaf)) => {
             let key = leaf.key_type();
             let (width, align_log2) = (key.byte_width(), key.align_log2());
             let (keys, values, offset, len) = leaf.into_parts();
-            let raw = compact_fixed_raw(keys.into_raw(), width, align_log2, offset, len, mask)?;
+            let raw = compact_fixed(keys.into_raw(), width, align_log2, offset, len, mask)?;
             let validity = compact_opt_validity(validity, mask)?;
             build_dict_column(key, raw, values, 0, out_len, validity)
         }
@@ -262,7 +330,7 @@ fn compact_child_runs(
     let (data, offset, len, validity) = child.into_parts();
     match data.into_fixed_raw() {
         Ok((raw, width, align_log2)) => {
-            let compacted = compact_runs_raw(raw, width, align_log2, offset, len, runs, out_len)?;
+            let compacted = compact_runs(raw, width, align_log2, offset, len, runs, out_len)?;
             let validity =
                 gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
             Ok(IrColumn::from_fixed(ty, compacted, 0, out_len, validity)?)
@@ -274,18 +342,20 @@ fn compact_child_runs(
         Err(IrData::BinaryView(leaf)) if matches!(ty, D::BinaryView) => {
             let validity =
                 gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
-            compact_view_runs(ViewLeaf::Binary(leaf), runs, out_len, validity)
+            let leaf = leaf.compact_runs(runs, out_len, INPLACE_SHRINK_BYTES)?;
+            Ok(IrColumn::from_binary_view(leaf, validity)?)
         }
         Err(IrData::Utf8View(leaf)) if matches!(ty, D::Utf8View) => {
             let validity =
                 gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
-            compact_view_runs(ViewLeaf::Utf8(leaf), runs, out_len, validity)
+            let leaf = leaf.compact_runs(runs, out_len, INPLACE_SHRINK_BYTES)?;
+            Ok(IrColumn::from_utf8_view(leaf, validity)?)
         }
         Err(IrData::Dict(leaf)) if matches!(ty, D::Dict { key, .. } if *key == leaf.key_type()) => {
             let key = leaf.key_type();
             let (width, align_log2) = (key.byte_width(), key.align_log2());
             let (keys, values, offset, len) = leaf.into_parts();
-            let raw = compact_runs_raw(
+            let raw = compact_runs(
                 keys.into_raw(),
                 width,
                 align_log2,
@@ -517,8 +587,6 @@ fn for_each_selected_word(
 
 #[cfg(test)]
 mod tests {
-    use super::super::common::view_parts;
-    use super::super::raw::INPLACE_SHRINK_BYTES;
     use super::*;
     use par1_ir::buffer::IrBuf;
     use par1_ir::offset::Offsets;

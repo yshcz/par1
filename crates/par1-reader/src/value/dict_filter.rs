@@ -17,7 +17,7 @@ use par1_kernel::levels::BoundLevel;
 use par1_kernel::rle::{BoundHybrid, Run};
 
 use crate::page::PageBuffer;
-use crate::selection::for_each_nullable_filter_chunk;
+use crate::selection::{NullableFilterOp, NullableWord, for_each_nullable_filter_chunk};
 
 use super::{Batch, reserve};
 
@@ -165,9 +165,10 @@ impl DictMaskCache {
 
 /// Chunk-level dictionary filter cache attached to `Dictionary`.
 pub(crate) struct DictFilterState {
-    /// Decompressed PLAIN body of the dictionary page kept only while
-    /// `Dictionary::decoded` is still `None`, so `DictCtl::get`
-    /// takes it without re-decompressing and releases it immediately.
+    /// Decompressed PLAIN body of the dictionary page kept only while the
+    /// owning [`Dictionary`](super::Dictionary) has not materialized its
+    /// decoded cache, so `DictCtl::get` takes it without re-decompressing and
+    /// releases it immediately.
     pub(crate) body: Option<PageBuffer>,
     /// Number of entries in the dictionary page.
     pub(crate) len: usize,
@@ -283,8 +284,8 @@ fn dict_index_oob(key: u32, dict_len: usize) -> ParquetError {
 }
 
 /// Per-chunk dictionary value sink so [`select_matching_dict_dense`] and the
-/// portable/BMI2 mixed-null drivers compile once across all element types.
-trait DictSelectSink {
+/// mixed-null selection loop compile once across all element types.
+pub(super) trait DictSelectSink {
     fn push_repeated(&mut self, key: u32, count: usize) -> Result<()>;
 
     fn push_nulls(&mut self, count: usize) -> Result<()>;
@@ -561,79 +562,102 @@ fn filter_select_dict_rows_erased(
         return Ok(());
     }
 
-    let cache = ctl.cache;
-    let pred = cache.as_key_pred();
-    let passes_null = cache.passes_null();
-    let valid_bytes = ctl.scratch_validity.as_slice();
-    let mut state = (
-        indices,
-        sink,
-        &mut *ctl.scratch_keys,
-        &mut *ctl.out_mask,
-        &mut *ctl.batch,
-    );
-    for_each_nullable_filter_chunk(
-        valid_bytes,
-        rem,
-        None,
-        passes_null,
-        &mut state,
-        |(indices, sink, scratch_keys, out_mask, batch), w| {
+    struct DictFilterOp<'a, 'b> {
+        indices: &'a mut BoundHybrid<'b>,
+        dict_len: usize,
+        cache: &'a DictMaskCache,
+        pred: DictKeyPred<'a>,
+        passes_null: bool,
+        sink: &'a mut dyn DictSelectSink,
+        scratch_keys: &'a mut Vec<u32>,
+        out_mask: &'a mut BitBuilder,
+        batch: &'a mut Batch,
+    }
+
+    impl NullableFilterOp for DictFilterOp<'_, '_> {
+        #[inline(always)]
+        fn match_dense(&mut self, w: NullableWord) -> Result<u64> {
             if w.valid_count == w.width {
                 select_matching_dict_dense(
-                    indices,
-                    dict_len,
+                    self.indices,
+                    self.dict_len,
                     w.width,
-                    cache,
-                    scratch_keys,
-                    out_mask,
-                    &mut **sink,
-                    batch,
+                    self.cache,
+                    self.scratch_keys,
+                    self.out_mask,
+                    self.sink,
+                    self.batch,
                 )?;
                 Ok(0)
             } else if w.valid_count == 0 {
-                out_mask.append_n(w.width, passes_null);
-                if passes_null {
-                    sink.push_nulls(w.width)?;
-                    batch.null(w.width);
+                self.out_mask.append_n(w.width, self.passes_null);
+                if self.passes_null {
+                    self.sink.push_nulls(w.width)?;
+                    self.batch.null(w.width);
                 }
                 Ok(0)
             } else {
-                scratch_keys.clear();
-                indices.decode_checked(w.valid_count, dict_len as u32, scratch_keys)?;
+                self.scratch_keys.clear();
+                self.indices.decode_checked(
+                    w.valid_count,
+                    self.dict_len as u32,
+                    self.scratch_keys,
+                )?;
                 let mut dense_match = 0u64;
-                pred.match_slice(scratch_keys, std::slice::from_mut(&mut dense_match));
+                self.pred
+                    .match_slice(self.scratch_keys, std::slice::from_mut(&mut dense_match));
                 Ok(dense_match)
             }
-        },
-        |(_, sink, scratch_keys, out_mask, batch), w, dense_match, row_hit| {
+        }
+
+        #[inline(always)]
+        fn emit_row(&mut self, w: NullableWord, dense_match: u64, row_hit: u64) -> Result<()> {
             if w.valid_count == w.width || w.valid_count == 0 {
                 return Ok(());
             }
-            out_mask.append_word(row_hit, w.width);
-            if !passes_null {
+            self.out_mask.append_word(row_hit, w.width);
+            if !self.passes_null {
                 let hits = dense_match.count_ones() as usize;
                 if hits > 0 {
-                    sink.gather_matched(scratch_keys, &[dense_match], hits)?;
-                    batch.valid(hits);
+                    self.sink
+                        .gather_matched(self.scratch_keys, &[dense_match], hits)?;
+                    self.batch.valid(hits);
                 }
             } else {
                 let total_hits = row_hit.count_ones() as usize;
-                let valid_out_word = sink.gather_mixed_nullable(
-                    scratch_keys,
+                let valid_out_word = self.sink.gather_mixed_nullable(
+                    self.scratch_keys,
                     w.valid_word,
                     dense_match,
                     w.width,
                     total_hits,
                 )?;
-                batch.append_word(valid_out_word, total_hits);
+                self.batch.append_word(valid_out_word, total_hits);
             }
             Ok(())
-        },
-    )
+        }
+    }
+
+    let cache = ctl.cache;
+    let pred = cache.as_key_pred();
+    let passes_null = cache.passes_null();
+    let valid_bytes = ctl.scratch_validity.as_slice();
+    let mut op = DictFilterOp {
+        indices,
+        dict_len,
+        cache,
+        pred,
+        passes_null,
+        sink,
+        scratch_keys: &mut *ctl.scratch_keys,
+        out_mask: &mut *ctl.out_mask,
+        batch: &mut *ctl.batch,
+    };
+    for_each_nullable_filter_chunk(valid_bytes, rem, None, passes_null, &mut op)
 }
 
-/// Single-pass dictionary filter + gather driver shared by `Fixed` and `Views`.
+/// Single-pass dictionary filter + gather driver for slice-backed dictionaries
+/// (used by `Fixed`).
 ///
 /// Evaluates `ctl.rows` rows against `ctl.cache`, appending the full row-level
 /// predicate bitmap to `ctl.out_mask` and gathering ONLY the surviving values

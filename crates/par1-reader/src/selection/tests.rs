@@ -60,7 +60,7 @@ fn native_masks_keep_bit_window_and_selection_ranks() {
     builder.append_n(67, true);
     builder.append_slice(&(0..65).map(|i| i % 32 == 0).collect::<Vec<_>>());
     builder.append_n(8, true);
-    let bitmap = builder.finish_bit_buf().slice(67, 65).unwrap();
+    let bitmap = builder.finish_bit_buf().into_slice(67, 65).unwrap();
     let selection = RowSelection::from_mask(bitmap.mask());
     assert_eq!(selection.selected_rows(), 3);
     assert_eq!(selection.to_mask().mask().known_valid_count(), Some(3));
@@ -73,7 +73,7 @@ fn native_masks_keep_bit_window_and_selection_ranks() {
     window.and_mask(bitmap.mask());
     let mut relative = BitBuilder::new(8);
     relative.append_slice(&[true, true, false, true, true]);
-    let relative = relative.finish_bit_buf().slice(1, 3).unwrap();
+    let relative = relative.finish_bit_buf().into_slice(1, 3).unwrap();
     window.and_relative(relative.mask());
     assert!(window.selected_indices().eq([0, 64]));
     let packed = window.to_mask();

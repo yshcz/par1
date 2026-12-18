@@ -12,7 +12,10 @@ use par1_kernel::dict::{
 use par1_kernel::levels::BoundLevel;
 use par1_kernel::rle::{BoundHybrid, Run};
 
-use crate::selection::{MaskSlice, for_each_nullable_chunk, for_each_nullable_filter_chunk};
+use crate::selection::{
+    MaskSlice, NullableChunkOp, NullableFilterOp, NullableWord, for_each_nullable_chunk,
+    for_each_nullable_filter_chunk,
+};
 use crate::value::dict_filter::{DICT_KEY_CHUNK, DictMaskCache, dict_stream_eof};
 use crate::value::extent::{ExtentMask, PageExtent};
 
@@ -279,6 +282,23 @@ fn match_dense_keys<M: RowMask>(
     Ok(())
 }
 
+struct CompactRowMaskOp<'a> {
+    writer: BitWordWriter<&'a mut [u64]>,
+    selected: usize,
+}
+
+impl NullableChunkOp for CompactRowMaskOp<'_> {
+    #[inline(always)]
+    fn on_word(&mut self, w: NullableWord) -> Result<()> {
+        if w.valid_count != 0 {
+            self.selected += w.dense_sel_word.count_ones() as usize;
+            self.writer
+                .push_bits(w.dense_sel_word, w.valid_count as u32);
+        }
+        Ok(())
+    }
+}
+
 /// Compacts row-level `sel[row_off..row_off + chunk_rows]` onto the valid
 /// positions of `v_bytes`, writing packed 64-bit words into `dense_sel` and
 /// returning the number of selected valid rows.
@@ -290,22 +310,42 @@ fn compact_row_mask<M: RowMask>(
     row_off: usize,
     dense_sel: &mut [u64],
 ) -> Result<usize> {
-    let mut writer = BitWordWriter::new(dense_sel);
-    let mut selected = 0usize;
+    let mut op = CompactRowMaskOp {
+        writer: BitWordWriter::new(dense_sel),
+        selected: 0,
+    };
     for_each_nullable_chunk::<false, _>(
         v_bytes,
         chunk_rows,
         sel.mask_slice().map(|m| (m, row_off)),
-        |w| {
-            if w.valid_count != 0 {
-                selected += w.dense_sel_word.count_ones() as usize;
-                writer.push_bits(w.dense_sel_word, w.valid_count as u32);
-            }
-            Ok(())
-        },
+        &mut op,
     )?;
-    writer.finish();
-    Ok(selected)
+    op.writer.finish();
+    Ok(op.selected)
+}
+
+struct ScatterRowMaskOp<'a> {
+    d_bytes: &'a [u8],
+    out: &'a mut BitBuilder,
+    dense_total: usize,
+}
+
+impl NullableFilterOp for ScatterRowMaskOp<'_> {
+    #[inline(always)]
+    fn match_dense(&mut self, w: NullableWord) -> Result<u64> {
+        Ok(if w.valid_count == 0 {
+            0
+        } else {
+            read_bits64_at(self.d_bytes, w.dense_pos, w.valid_count)
+        })
+    }
+
+    #[inline(always)]
+    fn emit_row(&mut self, w: NullableWord, _dense_match: u64, row_hit: u64) -> Result<()> {
+        self.out.append_word(row_hit, w.width);
+        self.dense_total = w.dense_pos + w.valid_count;
+        Ok(())
+    }
 }
 
 /// Scatters `valid` dense match bits from `d_bytes` across `chunk_rows`
@@ -326,28 +366,19 @@ fn scatter_row_mask<M: RowMask>(
     null_matches: bool,
     out: &mut BitBuilder,
 ) -> Result<()> {
-    let mut dense_total = 0usize;
-    let mut state = (out, &mut dense_total);
+    let mut op = ScatterRowMaskOp {
+        d_bytes,
+        out,
+        dense_total: 0,
+    };
     for_each_nullable_filter_chunk(
         v_bytes,
         chunk_rows,
         sel.mask_slice().map(|m| (m, row_off)),
         null_matches,
-        &mut state,
-        |_, w| {
-            Ok(if w.valid_count == 0 {
-                0
-            } else {
-                read_bits64_at(d_bytes, w.dense_pos, w.valid_count)
-            })
-        },
-        |(out, dense_total), w, _, row_hit| {
-            out.append_word(row_hit, w.width);
-            **dense_total = w.dense_pos + w.valid_count;
-            Ok(())
-        },
+        &mut op,
     )?;
-    debug_assert_eq!(dense_total, valid);
+    debug_assert_eq!(op.dense_total, valid);
     Ok(())
 }
 

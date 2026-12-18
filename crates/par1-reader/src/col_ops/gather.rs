@@ -9,15 +9,14 @@ use par1_ir::buffer::{IrBuf, RawBuf};
 use par1_ir::column::{DictId, DictKeys, SharedDict};
 use par1_ir::offset::{ListViewRanges, Offsets};
 use par1_ir::schema::{DictKey, IrField, IrType as D, fixed_layout_of};
+use par1_ir::values::{ByteMode, ByteSpan, ByteValues, ByteViews, ViewSpan};
 use par1_ir::{BitBuilder, BitSlice, IrColumn, IrData, Validity};
 use par1_kernel::bitpack::low_bits;
 
 use super::common::invalid;
 pub(crate) use super::common::{
-    GatherOffset, Span, append_list_offsets, build_aligned_raw, reserve, view_parts,
+    GatherOffset, Span, append_list_offsets, build_aligned_raw, reserve,
 };
-use super::raw::{ByteSource, gather_byte_runs};
-use super::raw::{gather_bytes, gather_view_runs, gather_view_spans, take_view_u16};
 
 /// Reinterprets a typed buffer between two scalar types of matching layout.
 #[inline]
@@ -658,6 +657,54 @@ pub(crate) fn gather_merging_dicts(ty: &D, spans: &[Span<'_>]) -> Result<IrColum
     gather_inner(ty, false, spans, true)
 }
 
+fn gather_byte_values<O: GatherOffset, M: ByteMode>(
+    spans: &[Span<'_>],
+    len: usize,
+    validity: Option<Validity>,
+    extract: impl Fn(&IrData) -> Option<&ByteValues<O, M>>,
+    wrap: impl FnOnce(ByteValues<O, M>, Option<Validity>) -> Result<IrColumn>,
+) -> Result<IrColumn> {
+    let mut byte_spans = Vec::new();
+    reserve(&mut byte_spans, spans.len())?;
+    for span in spans {
+        let source = match span.source {
+            Some((col, start)) => Some((extract(col.data()).ok_or_else(invalid)?, start)),
+            None => None,
+        };
+        byte_spans.push(ByteSpan {
+            source,
+            len: span.len,
+        });
+    }
+    let leaf = ByteValues::gather_spans(&byte_spans, len)?;
+    wrap(leaf, validity)
+}
+
+fn gather_view_values<M: ByteMode>(
+    spans: &[Span<'_>],
+    len: usize,
+    validity: Option<Validity>,
+    extract: impl Fn(&IrData) -> Option<&ByteViews<M>>,
+    wrap: impl FnOnce(ByteViews<M>, Option<Validity>) -> Result<IrColumn>,
+) -> Result<IrColumn> {
+    let mut view_spans = Vec::new();
+    reserve(&mut view_spans, spans.len())?;
+    for span in spans {
+        let source = match span.source {
+            Some((col, start)) => {
+                Some((extract(col.data()).ok_or_else(invalid)?, col.mask(), start))
+            }
+            None => None,
+        };
+        view_spans.push(ViewSpan {
+            source,
+            len: span.len,
+        });
+    }
+    let leaf = ByteViews::gather_spans(&view_spans, len)?;
+    wrap(leaf, validity)
+}
+
 fn gather_inner(ty: &D, nullable: bool, spans: &[Span<'_>], merge_dicts: bool) -> Result<IrColumn> {
     let len = validate_spans(spans)?;
     if len == 0 && spans.iter().all(|s| s.source.is_none()) {
@@ -689,11 +736,66 @@ fn gather_inner(ty: &D, nullable: bool, spans: &[Span<'_>], merge_dicts: bool) -
             let (raw, out_len, _) = bits.finish_raw();
             Ok(IrColumn::from_bool(raw, 0, out_len, validity)?)
         }
-        D::Binary => gather_bytes::<i32>(false, spans, len, validity),
-        D::LargeBinary => gather_bytes::<i64>(false, spans, len, validity),
-        D::Utf8 => gather_bytes::<i32>(true, spans, len, validity),
-        D::LargeUtf8 => gather_bytes::<i64>(true, spans, len, validity),
-        D::BinaryView | D::Utf8View => gather_view_spans(ty.is_utf8(), spans, len, validity),
+        D::Binary => gather_byte_values::<i32, _>(
+            spans,
+            len,
+            validity,
+            |d| match d {
+                IrData::Binary(leaf) => Some(leaf),
+                _ => None,
+            },
+            |leaf, v| Ok(IrColumn::from_binary(leaf, v)?),
+        ),
+        D::LargeBinary => gather_byte_values::<i64, _>(
+            spans,
+            len,
+            validity,
+            |d| match d {
+                IrData::LargeBinary(leaf) => Some(leaf),
+                _ => None,
+            },
+            |leaf, v| Ok(IrColumn::from_large_binary(leaf, v)?),
+        ),
+        D::Utf8 => gather_byte_values::<i32, _>(
+            spans,
+            len,
+            validity,
+            |d| match d {
+                IrData::Utf8(leaf) => Some(leaf),
+                _ => None,
+            },
+            |leaf, v| Ok(IrColumn::from_utf8(leaf, v)?),
+        ),
+        D::LargeUtf8 => gather_byte_values::<i64, _>(
+            spans,
+            len,
+            validity,
+            |d| match d {
+                IrData::LargeUtf8(leaf) => Some(leaf),
+                _ => None,
+            },
+            |leaf, v| Ok(IrColumn::from_large_utf8(leaf, v)?),
+        ),
+        D::BinaryView => gather_view_values(
+            spans,
+            len,
+            validity,
+            |d| match d {
+                IrData::BinaryView(leaf) => Some(leaf),
+                _ => None,
+            },
+            |leaf, v| Ok(IrColumn::from_binary_view(leaf, v)?),
+        ),
+        D::Utf8View => gather_view_values(
+            spans,
+            len,
+            validity,
+            |d| match d {
+                IrData::Utf8View(leaf) => Some(leaf),
+                _ => None,
+            },
+            |leaf, v| Ok(IrColumn::from_utf8_view(leaf, v)?),
+        ),
         D::Dict {
             key,
             value,
@@ -826,13 +928,25 @@ pub(crate) fn gather_child(
         return Ok(child.slice(r.start, r.len())?);
     }
     let ty = field.data_type();
-    let is_utf8 = ty.is_utf8();
-    if let Some((found_utf8, _, _)) = view_parts(child.data()) {
-        if found_utf8 != is_utf8 {
+    match (ty, child.data()) {
+        (D::BinaryView, IrData::BinaryView(leaf)) => {
+            let validity = gather_validity_runs(child.mask(), runs, len)?;
+            return Ok(IrColumn::from_binary_view(
+                leaf.gather_runs(runs, len)?,
+                validity,
+            )?);
+        }
+        (D::Utf8View, IrData::Utf8View(leaf)) => {
+            let validity = gather_validity_runs(child.mask(), runs, len)?;
+            return Ok(IrColumn::from_utf8_view(
+                leaf.gather_runs(runs, len)?,
+                validity,
+            )?);
+        }
+        (D::BinaryView | D::Utf8View, _) | (_, IrData::BinaryView(_) | IrData::Utf8View(_)) => {
             return Err(invalid());
         }
-        let validity = gather_validity_runs(child.mask(), runs, len)?;
-        return gather_view_runs(child, is_utf8, runs, len, validity);
+        _ => {}
     }
     let spans: Vec<Span<'_>> = runs
         .iter()
@@ -901,7 +1015,6 @@ fn gather_fixed_buf(
     })
 }
 
-/// Gathers variable-length byte slices at validated `indices`.
 /// Gathers rows at strictly ascending `u16` positions from `col`, slicing
 /// without copying payloads when `indices` forms a single contiguous run.
 pub(crate) fn gather_u16_indices(col: &IrColumn, ty: &D, indices: &[u16]) -> Result<IrColumn> {
@@ -986,10 +1099,12 @@ pub(crate) fn gather_u16_indices(col: &IrColumn, ty: &D, indices: &[u16]) -> Res
         let raw = gather_fixed_buf(raw, col.offset(), width, align_log2, indices)?;
         return Ok(IrColumn::from_fixed(ty, raw, 0, indices.len(), validity)?);
     }
-    if view_parts(col.data()).is_some() {
-        return take_view_u16(col, indices, validity);
-    }
     match col.data() {
+        IrData::BinaryView(leaf) => Ok(IrColumn::from_binary_view(
+            leaf.take_u16(indices)?,
+            validity,
+        )?),
+        IrData::Utf8View(leaf) => Ok(IrColumn::from_utf8_view(leaf.take_u16(indices)?, validity)?),
         IrData::Boolean { values: bits, .. } => {
             let bytes = bits.as_slice();
             let bit_offset = col.offset();
@@ -1001,24 +1116,22 @@ pub(crate) fn gather_u16_indices(col: &IrColumn, ty: &D, indices: &[u16]) -> Res
             let (raw, out_len, _) = out.finish_raw();
             Ok(IrColumn::from_bool(raw, 0, out_len, validity)?)
         }
-        IrData::Binary(leaf) => gather_byte_runs(
-            ByteSource::Binary(leaf),
-            indices.len(),
-            unit_runs(),
+        IrData::Binary(leaf) => Ok(IrColumn::from_binary(
+            leaf.gather_runs(unit_runs(), indices.len())?,
             validity,
-        ),
-        IrData::Utf8(leaf) => {
-            gather_byte_runs(ByteSource::Utf8(leaf), indices.len(), unit_runs(), validity)
-        }
-        IrData::LargeBinary(leaf) => gather_byte_runs(
-            ByteSource::Binary(leaf),
-            indices.len(),
-            unit_runs(),
+        )?),
+        IrData::Utf8(leaf) => Ok(IrColumn::from_utf8(
+            leaf.gather_runs(unit_runs(), indices.len())?,
             validity,
-        ),
-        IrData::LargeUtf8(leaf) => {
-            gather_byte_runs(ByteSource::Utf8(leaf), indices.len(), unit_runs(), validity)
-        }
+        )?),
+        IrData::LargeBinary(leaf) => Ok(IrColumn::from_large_binary(
+            leaf.gather_runs(unit_runs(), indices.len())?,
+            validity,
+        )?),
+        IrData::LargeUtf8(leaf) => Ok(IrColumn::from_large_utf8(
+            leaf.gather_runs(unit_runs(), indices.len())?,
+            validity,
+        )?),
         IrData::Dict(dict) => {
             let key = dict.key_type();
             let keys_raw = gather_fixed_buf(

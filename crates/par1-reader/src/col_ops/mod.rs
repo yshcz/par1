@@ -1,12 +1,12 @@
-//! Pure column-level transformations, coalescing/budgeting helpers, byte-view
-//! buffer rewriting, and retention policy thresholds over [`par1_ir::IrColumn`]
-//! and [`par1_ir::IrData`].
+//! Pure column-level transformations, coalescing/budgeting helpers, and
+//! retention policy thresholds over [`par1_ir::IrColumn`] and
+//! [`par1_ir::IrData`].
 
 pub(crate) mod coalesce;
 mod common;
 pub(crate) mod compact;
+mod compact_fixed;
 pub(crate) mod gather;
-mod raw;
 pub(crate) mod retention;
 pub(crate) mod views;
 

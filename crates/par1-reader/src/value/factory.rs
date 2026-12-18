@@ -134,7 +134,9 @@ impl ChunkMeta {
 #[derive(Debug, Clone)]
 pub(crate) struct ChunkOptions {
     /// Verify the CRC-32 of every page that has one before decoding it;
-    /// a mismatch is [`ParquetError::ChecksumMismatch`]. Pages skipped
+    /// a mismatch is
+    /// [`ParquetErrorKind::ChecksumMismatch`](par1_format::errors::ParquetErrorKind::ChecksumMismatch).
+    /// Pages skipped
     /// without being decoded are not verified.
     pub(crate) verify_checksums: bool,
     /// How strings are checked: invalid UTF-8 is an error, or is replaced
