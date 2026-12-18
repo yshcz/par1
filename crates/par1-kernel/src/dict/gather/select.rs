@@ -6,6 +6,7 @@ use par1_ir::bit::{WordMask, low_bits};
 
 use crate::bitpack::{BitPackedSlice, unpack_stream};
 use crate::buffers::{InitCursor, is_erased_width, try_extend_with};
+use crate::byte_sink::DictViewSink;
 use crate::compact::compact_u32_word;
 use crate::rle::{BoundHybrid, Run};
 
@@ -411,6 +412,42 @@ pub fn select_dict_dense<T: Pod>(
 ) -> Result<usize> {
     let mask = WordMask::try_new(mask_words, mask_bit_offset, len)?;
     select_slice(indices, dict, mask, out)
+}
+
+struct DictViewSelectSink<'a, 'b> {
+    sink: &'a mut DictViewSink<'b>,
+    prefetch: bool,
+}
+
+impl SelectSink for DictViewSelectSink<'_, '_> {
+    fn fill_run(&mut self, value: u32, count: usize) -> Result<()> {
+        self.sink.push_repeated(value, count)
+    }
+
+    fn gather_keys(&mut self, keys: &[u32]) -> Result<()> {
+        self.sink.gather_keys(keys, self.prefetch)
+    }
+}
+
+/// Selectively gathers dictionary views for positions set in `mask` into a
+/// scoped [`DictViewSink`], returning the number of selected views appended.
+#[inline(never)]
+pub(super) fn select_views_to_sink(
+    indices: &mut BoundHybrid<'_>,
+    sink: &mut DictViewSink<'_>,
+    mask: WordMask<'_>,
+) -> Result<usize> {
+    let selected = prepare_mask(indices, mask)?;
+    if selected == 0 {
+        return Ok(0);
+    }
+    sink.reserve(selected)?;
+    let mut adapter = DictViewSelectSink {
+        prefetch: sink.dict_len().saturating_mul(size_of::<u128>()) > 128 * 1024,
+        sink,
+    };
+    select_dict_to(indices, &mut adapter, mask, selected)?;
+    Ok(selected)
 }
 
 /// Appends `dict[k]` for each position whose bit is set in `mask` (LSB-first),

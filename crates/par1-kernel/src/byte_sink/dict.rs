@@ -6,7 +6,9 @@ use par1_ir::{
     BinaryValues, BinaryViews, IrBuf, Offset, Offsets as IrOffsets, RawBuf, Utf8Values, Utf8Views,
 };
 
-use super::errors::{ByteInput, OffsetLeaf, ViewLeaf};
+use super::errors::{
+    ByteInput, OffsetLeaf, ViewLeaf, check_emitted_view_offsets, too_many_view_buffers,
+};
 use crate::gather_table::check_max;
 
 fn uniform_width<O: Offset>(offsets: &[O]) -> Option<usize> {
@@ -268,5 +270,42 @@ impl ViewDictionary {
     #[inline(always)]
     pub fn buffers(&self) -> &[IrBuf<u8>] {
         &self.buffers
+    }
+
+    /// Resolves `(base_slot, shift_hi, needs_append)` for registering `self.buffers()`.
+    #[inline]
+    pub(super) fn resolve_base(
+        &self,
+        cached_base: Option<u32>,
+        slots_len: usize,
+        slot_matches: impl Fn(u32, &[u8]) -> bool,
+    ) -> Result<(u32, u128, bool)> {
+        let bufs = self.buffers();
+        if bufs.is_empty() {
+            return Ok((0, 0, false));
+        }
+        if bufs
+            .iter()
+            .any(|b| b.len() > par1_ir::values::MAX_VIEW_OFFSET)
+        {
+            check_emitted_view_offsets(self.views())?;
+        }
+        if let Some(b) = cached_base
+            && bufs.iter().enumerate().all(|(i, buf)| {
+                u32::try_from(i)
+                    .ok()
+                    .and_then(|d| b.checked_add(d))
+                    .is_some_and(|s| slot_matches(s, buf.bytes()))
+            })
+        {
+            return Ok((b, u128::from(b) << 64, false));
+        }
+        let b =
+            par1_ir::values::checked_view_buf_index(slots_len).ok_or_else(too_many_view_buffers)?;
+        slots_len
+            .checked_add(bufs.len() - 1)
+            .and_then(par1_ir::values::checked_view_buf_index)
+            .ok_or_else(too_many_view_buffers)?;
+        Ok((b, u128::from(b) << 64, true))
     }
 }

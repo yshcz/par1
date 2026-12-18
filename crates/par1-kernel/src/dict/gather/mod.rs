@@ -45,6 +45,7 @@ use par1_ir::{BitSlice, Pod};
 use crate::bitpack::{BitPackedSlice, Lane};
 use crate::buffers::{InitCursor, is_erased_width, reserve, try_extend_with};
 pub use crate::byte_sink::ViewDictionary;
+use crate::byte_sink::{DictViewSink, ViewSink};
 use crate::rle::{BoundHybrid, NarrowSink, Run};
 use crate::spread::exact_mask;
 
@@ -1095,15 +1096,7 @@ impl ViewDictionary {
     /// Retains `page` in [`Self::buffers`] only when at least one entry exceeds
     /// the 12-byte inline limit.
     pub fn from_plain_buffer(page: IrBuf<u8>, n: usize, utf8: bool) -> Result<Self> {
-        let mut views = Vec::new();
-        let (_, long) =
-            crate::plain::decode_bytes::decode_views_long(page.bytes(), n, utf8, 0, 0, &mut views)?;
-        let buffers = if long { vec![page] } else { Vec::new() };
-        if utf8 {
-            Self::try_new_utf8(views, buffers)
-        } else {
-            Self::try_new(views, buffers)
-        }
+        crate::plain::decode_bytes::decode_view_dictionary(page, n, utf8)
     }
 }
 
@@ -1234,4 +1227,147 @@ pub fn select_dict_views_dense_mask(
         shift_views(&mut out[start..start + selected], shift);
     }
     Ok(selected)
+}
+
+struct ViewNarrowSink<'a, 'b, const W: usize, const N: usize> {
+    sink: &'a mut DictViewSink<'b>,
+}
+
+impl<const W: usize, const N: usize> NarrowSink<'_> for ViewNarrowSink<'_, '_, W, N> {
+    #[inline(always)]
+    fn rle(&mut self, value: u32, len: usize) -> Result<()> {
+        self.sink.push_repeated(value, len)
+    }
+
+    #[inline(always)]
+    fn packed_aligned(&mut self, data: BitPackedSlice<'_>, len: usize) -> Result<()> {
+        self.sink.gather_narrow::<W, N>(data, 0, len)
+    }
+
+    #[inline(never)]
+    fn packed(&mut self, data: BitPackedSlice<'_>, offset: usize, len: usize) -> Result<()> {
+        self.sink.gather_narrow::<W, N>(data, offset, len)
+    }
+}
+
+#[inline(never)]
+fn decode_views_to_sink(
+    indices: &mut BoundHybrid<'_>,
+    sink: &mut DictViewSink<'_>,
+    n: usize,
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    sink.reserve(n)?;
+    let bit_width = indices.bit_width();
+    if (1..=8).contains(&bit_width) {
+        with_narrow_width!(
+            bit_width,
+            (W, N) => {
+                let mut narrow = ViewNarrowSink::<W, N> { sink };
+                let complete = indices.drive_narrow_runs::<W>(n, &mut narrow)?;
+                if !complete {
+                    return Err(eof(n));
+                }
+                return Ok(());
+            },
+            _ => unreachable!()
+        );
+    }
+    let mut block = [const { MaybeUninit::<u32>::uninit() }; BLOCK];
+    let complete = indices.for_each_run(n, |run| {
+        let k = run.len();
+        match run {
+            Run::Rle { value, .. } => sink.push_repeated(value, k),
+            Run::BitPacked { data, offset, .. } => {
+                let mut done = 0;
+                while done < k {
+                    let step = (k - done).min(BLOCK);
+                    let mut cursor = InitCursor::new(&mut block[..step]);
+                    let _ = u32::unpack_stream_cursor::<false>(
+                        bit_width,
+                        data,
+                        offset + done,
+                        &mut cursor,
+                        step,
+                    );
+                    sink.gather_keys(cursor.into_init_exact(), false)?;
+                    done += step;
+                }
+                Ok(())
+            }
+        }
+    })?;
+    if !complete {
+        return Err(eof(n));
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn decode_views_spaced_to_sink(
+    indices: &mut BoundHybrid<'_>,
+    sink: &mut DictViewSink<'_>,
+    validity: &BitSlice<'_>,
+) -> Result<()> {
+    let len = validity.len();
+    if len == 0 {
+        return Ok(());
+    }
+    sink.reserve(len)?;
+    let mut block = [0u32; SPACED_BLOCK];
+    let mut at = 0;
+    while at < len {
+        let part = validity.window(at, (len - at).min(SPACED_BLOCK))?;
+        let part = exact_mask(&part);
+        let count = part.valid_count();
+        let _ = indices.decode_u32_slice_max(&mut block[..count])?;
+        sink.gather_spaced(&block[..count], &part)?;
+        at += part.len();
+    }
+    Ok(())
+}
+
+/// Decodes `n` dictionary-encoded views directly into a sealed [`ViewSink`],
+/// returning the base slot index assigned to `dict`'s backing buffers.
+pub fn decode_dict_views_into(
+    indices: &mut BoundHybrid<'_>,
+    dict: &ViewDictionary,
+    n: usize,
+    cached_base: Option<u32>,
+    sink: &mut ViewSink,
+) -> Result<u32> {
+    let ((), base) =
+        sink.with_dict_sink(dict, cached_base, |s| decode_views_to_sink(indices, s, n))?;
+    Ok(base)
+}
+
+/// Decodes dictionary-encoded views spaced across `validity` directly into a
+/// sealed [`ViewSink`], returning the base slot index assigned to `dict`.
+pub fn decode_dict_views_spaced_into(
+    indices: &mut BoundHybrid<'_>,
+    dict: &ViewDictionary,
+    validity: &BitSlice<'_>,
+    cached_base: Option<u32>,
+    sink: &mut ViewSink,
+) -> Result<u32> {
+    let ((), base) = sink.with_dict_sink(dict, cached_base, |s| {
+        decode_views_spaced_to_sink(indices, s, validity)
+    })?;
+    Ok(base)
+}
+
+/// Selectively decodes dictionary-encoded views matching `mask` directly into
+/// a sealed [`ViewSink`], returning `(emitted_count, base_slot)`.
+pub fn select_dict_views_dense_mask_into(
+    indices: &mut BoundHybrid<'_>,
+    dict: &ViewDictionary,
+    mask: WordMask<'_>,
+    cached_base: Option<u32>,
+    sink: &mut ViewSink,
+) -> Result<(usize, u32)> {
+    sink.with_dict_sink(dict, cached_base, |s| {
+        select::select_views_to_sink(indices, s, mask)
+    })
 }

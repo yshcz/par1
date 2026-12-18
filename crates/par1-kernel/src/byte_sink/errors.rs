@@ -5,11 +5,18 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::{IrBuf, RawBuf};
 use par1_ir::column::Scalar;
 use par1_ir::offset::Offsets as IrOffsets;
-use par1_ir::values::{BinaryValues, Utf8Values, checked_view_offset};
+use par1_ir::values::{BinaryValues, MAX_VIEW_OFFSET, Utf8Values, checked_view_offset};
 use par1_ir::{BinaryViews, BitSlice, Offset, Utf8Views};
 
-use crate::buffers::{max_offset, stale_offsets};
+use crate::buffers::{InitCursor, commit_spare, max_offset, stale_offsets};
 use crate::utf8::validate_run;
+
+/// High-bit mask covering the 12 inline byte positions (`bits 32..128`) of a
+/// `BinaryView` / `Utf8View` `u128` whose length is `<= 12`.
+///
+/// `(view & INLINE_HIGH_MASK) == 0` holds if and only if every byte of the
+/// inline string is 7-bit ASCII (`< 0x80`).
+pub(super) const INLINE_HIGH_MASK: u128 = 0x8080_8080_8080_8080_8080_8080_0000_0000;
 
 /// Excess capacity slack (`64 KiB`) tolerated before shrinking a finished
 /// output buffer with [`fit_vec`].
@@ -97,6 +104,14 @@ pub fn view_offset_overflow(len: usize) -> ParquetError {
     ))
 }
 
+/// Error returned when appending to the built view arena overflows `i32::MAX`.
+#[cold]
+pub(crate) fn built_view_overflow(len: usize) -> ParquetError {
+    ParquetError::general_fmt(format_args!(
+        "built view value of {len} bytes overflows i32 offset"
+    ))
+}
+
 /// Validates `a + b` without overflowing `usize` for short byte appends.
 #[inline(always)]
 pub(super) fn check_add_bytes(a: usize, b: usize) -> Result<usize> {
@@ -148,6 +163,16 @@ pub(super) fn reserve_vec<T>(vec: &mut Vec<T>, additional: usize) -> Result<()> 
 }
 
 #[inline(always)]
+pub(super) fn extend_vec<T, R>(
+    v: &mut Vec<T>,
+    n: usize,
+    f: impl FnOnce(&mut InitCursor<'_, T>) -> Result<R>,
+) -> Result<R> {
+    reserve_vec(v, n)?;
+    commit_spare(v, Some(n), f)
+}
+
+#[inline(always)]
 pub(super) fn adopt_offsets<O: Offset>(dst: &mut Vec<O>, src: Option<Vec<O>>) {
     if let Some(mut v) = src
         && dst.len() == 1
@@ -180,6 +205,13 @@ pub(super) fn take_empty_vec<T>(v: &mut Vec<T>, ok: bool) -> Option<Vec<T>> {
 #[inline(always)]
 pub(super) fn take_empty_offsets<O: Offset>(v: &mut Vec<O>) -> Option<Vec<O>> {
     (v.len() == 1 && v.capacity() > 4).then(|| std::mem::replace(v, vec![O::ZERO]))
+}
+
+/// Whether byte `i` of `data` starts a UTF-8 character, or is past its end
+/// (where an empty value at the end starts).
+#[inline(always)]
+pub(super) fn starts_char(data: &[u8], i: usize) -> bool {
+    data.get(i).is_none_or(|&b| (b as i8) >= -0x40)
 }
 
 /// Whether every value of `data` (starting at offset `base`) begins at a UTF-8
@@ -302,6 +334,25 @@ pub fn outline_view_slice(slice: &[u8], buf_idx: u32, offset: u32) -> u128 {
     }
     #[cfg(not(target_endian = "little"))]
     {
+        view_of_fallback(slice, buf_idx, offset)
+    }
+}
+
+/// Builds an out-of-line Arrow byte view (`len > 12`) from a pre-loaded 4-byte
+/// prefix without re-checking `slice.len() >= 4`.
+#[inline(always)]
+pub(super) fn outline_view_parts(slice: &[u8], prefix: [u8; 4], buf_idx: u32, offset: u32) -> u128 {
+    debug_assert!(slice.len() > 12 && u32::try_from(slice.len()).is_ok());
+    #[cfg(target_endian = "little")]
+    {
+        (slice.len() as u32 as u128)
+            | (u128::from(u32::from_le_bytes(prefix)) << 32)
+            | (u128::from(buf_idx) << 64)
+            | (u128::from(offset) << 96)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let _ = prefix;
         view_of_fallback(slice, buf_idx, offset)
     }
 }
@@ -450,6 +501,61 @@ pub(super) fn validate_appended_utf8<O: Offset>(
 }
 
 #[inline(always)]
+pub(super) fn verify_slice(
+    buf: &[u8],
+    abs_off: usize,
+    len: usize,
+    ptr: Option<*const u8>,
+    on_err: impl FnOnce(usize) -> ParquetError,
+) -> Result<(&[u8], u32)> {
+    let slice = abs_off
+        .checked_add(len)
+        .and_then(|e| buf.get(abs_off..e))
+        .expect("zero-copy view slice out of bounds");
+    if let Some(p) = ptr {
+        assert!(
+            std::ptr::eq(slice.as_ptr(), p),
+            "slice does not alias buffer"
+        );
+    }
+    Ok((
+        slice,
+        checked_view_offset(abs_off, len).ok_or_else(|| on_err(len))?,
+    ))
+}
+
+#[inline(always)]
+#[expect(clippy::too_many_arguments)]
+pub(super) fn bound_entry_view<'a>(
+    full_buf: &'a [u8],
+    section: &'a [u8],
+    base: usize,
+    slot_idx: u32,
+    fits_i32: bool,
+    data: Option<&'a [u8]>,
+    start: usize,
+    len: usize,
+) -> (&'a [u8], u128, bool) {
+    let tail = &data.unwrap_or(section)[start..];
+    let slice = &tail[..len];
+    if len <= 12 {
+        return (slice, inline_view_slice(tail, len), false);
+    }
+    let view = if data.is_some() {
+        let abs = base.checked_add(start).expect("view offset overflow");
+        let (s, off) = verify_slice(full_buf, abs, len, Some(slice.as_ptr()), |_| {
+            panic!("offset exceeds i32")
+        })
+        .unwrap();
+        outline_view_slice(s, slot_idx, off)
+    } else {
+        assert!(fits_i32, "bound section exceeds i32::MAX");
+        outline_view_slice(slice, slot_idx, (base + start) as u32)
+    };
+    (slice, view, true)
+}
+
+#[inline(always)]
 pub(super) fn verify_spread_count<'a>(
     len: usize,
     start: usize,
@@ -545,4 +651,96 @@ pub(super) fn finish_offset_parts<O: Offset + Scalar>(
         return Err(ParquetError::general("invalid byte offsets"));
     }
     Ok((offsets, values))
+}
+
+#[inline]
+pub(super) fn checked_buf(buf_bytes: &[u8], make_buf: impl FnOnce() -> IrBuf<u8>) -> IrBuf<u8> {
+    let buf = make_buf();
+    assert!(
+        std::ptr::eq(buf.bytes().as_ptr(), buf_bytes.as_ptr())
+            && buf.bytes().len() == buf_bytes.len(),
+        "buffer mismatch"
+    );
+    buf
+}
+
+#[inline]
+pub(super) fn check_packed_utf8(
+    is_utf8: bool,
+    ascii_or: u128,
+    arena_tail: Option<&[u8]>,
+    slices: &[&[u8]],
+) -> Result<()> {
+    if is_utf8
+        && ((ascii_or & INLINE_HIGH_MASK) != 0 || arena_tail.is_some_and(|t| !t.is_ascii()))
+        && slices.iter().any(|&s| !is_utf8_bytes(s))
+    {
+        return Err(invalid_utf8());
+    }
+    Ok(())
+}
+
+#[inline(always)]
+pub(super) fn rebase_view(v: u128, ni: u32, no: u32) -> u128 {
+    (v & 0xFFFF_FFFF_FFFF_FFFF) | (u128::from(ni) << 64) | (u128::from(no) << 96)
+}
+
+#[inline(always)]
+pub(super) fn shift_view(v: u128, shift_hi: u128) -> u128 {
+    if (v as u32) > 12 { v + shift_hi } else { v }
+}
+
+#[inline(always)]
+pub(super) fn shift_views(views: &mut [u128], shift_hi: u128) {
+    for v in views {
+        if *v as u32 > 12 {
+            *v += shift_hi;
+        }
+    }
+}
+
+#[inline]
+pub(super) fn empty_view_leaf(is_utf8: bool) -> ViewLeaf {
+    if is_utf8 {
+        ViewLeaf::Utf8(Utf8Views::empty())
+    } else {
+        ViewLeaf::Binary(BinaryViews::empty())
+    }
+}
+
+#[inline]
+pub(super) fn finish_view_parts(raw: Vec<u128>, fit_excess: bool) -> (IrBuf<u128>, usize) {
+    let views = if fit_excess { fit_vec(raw) } else { raw };
+    let len = views.len();
+    (IrBuf::from_vec(views), len)
+}
+
+#[inline(always)]
+pub(super) fn built_room_fits(
+    arena_len: usize,
+    views_empty: bool,
+    len: usize,
+    max_built: usize,
+) -> bool {
+    views_empty || len <= max_built.min(MAX_VIEW_OFFSET).saturating_sub(arena_len)
+}
+
+#[inline(always)]
+pub(super) fn prefix_long_view<'a>(
+    prev: u128,
+    prefix_len: usize,
+    utf8: bool,
+    slot_bytes: impl FnOnce(usize) -> &'a [u8],
+) -> Result<Option<u128>> {
+    let prev_len = prev as u32 as usize;
+    if prev_len <= 12 || prefix_len <= 12 || prefix_len > prev_len {
+        return Ok(None);
+    }
+    if utf8 && prefix_len < prev_len {
+        let (slot, off) = ((prev >> 64) as u32 as usize, (prev >> 96) as u32 as usize);
+        if !starts_char(slot_bytes(slot), off + prefix_len) {
+            return Err(invalid_utf8());
+        }
+    }
+    Ok(Some((prev & !0xFFFF_FFFF_u128) | (prefix_len as u128)))
 }

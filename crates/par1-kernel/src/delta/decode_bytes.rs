@@ -64,10 +64,15 @@ use std::mem::MaybeUninit;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
+use par1_ir::buffer::IrBuf;
+use par1_ir::values::MAX_VIEW_OFFSET;
 
 use super::decode::{BoundDeltaBitPack, DeltaBitPackDecoder, DeltaBitPackState, DeltaCursor};
 use crate::buffers::{offset_room, reserve};
-use crate::byte_sink::{OffsetSink, append_inline, append_prefixed, append_two};
+use crate::byte_sink::{
+    BoundSliceSpec, OffsetSink, ViewSink, append_inline, append_prefixed, append_two,
+    built_view_overflow,
+};
 use crate::plain::decode::{DecimalNative, decimal_error, decimal_from_be};
 use crate::plain::decode_bytes::{invalid_utf8, is_utf8, long_view, starts_at_boundaries};
 use crate::utf8;
@@ -685,6 +690,64 @@ impl<'a> BoundDeltaLength<'a> {
         self.checkpoint(|mut d| d.views(n, utf8, buffer, base, views))
     }
 
+    /// Appends zero-copy byte views of the next `n` values directly into
+    /// `sink`, verifying that this decoder aliases `buf_bytes[values_start..]`.
+    /// Returns `Some(slot_idx)` iff at least one value exceeded 12 bytes.
+    pub fn decode_views_into(
+        &mut self,
+        buf_bytes: &[u8],
+        values_start: usize,
+        n: usize,
+        slot_hint: Option<u32>,
+        make_buf: impl FnOnce() -> IrBuf<u8>,
+        sink: &mut ViewSink,
+    ) -> Result<Option<u32>> {
+        let values_sec = &buf_bytes[values_start..];
+        if n > 0 && !self.is_empty() {
+            let sec = self.section();
+            assert!(
+                std::ptr::eq(sec.as_ptr(), values_sec.as_ptr()),
+                "BoundDeltaLength does not alias page buffer"
+            );
+            assert!(
+                sec.len() <= values_sec.len(),
+                "BoundDeltaLength emitted view outside page buffer"
+            );
+        }
+        self.checkpoint(|mut d| {
+            d.check_count(n)?;
+            let payload_start = values_start + d.start + d.pos;
+            let payload = &d.data()[d.pos..];
+            let spec = BoundSliceSpec {
+                full_buf: buf_bytes,
+                base: payload_start,
+                slot_hint,
+                section: Some(payload),
+            };
+            let (consumed, reg) =
+                sink.with_batch(Some(spec), 0, sink.is_utf8(), make_buf, |sec| {
+                    let mut buf = length_buf();
+                    let mut left = n;
+                    let avail = sec.section().len();
+                    while left > 0 {
+                        let lens = d.lengths.next(&mut buf, left)?;
+                        let mut it = lens.iter();
+                        sec.extend_section_spans::<0>(lens.len(), |pos| {
+                            let l = *it.next().expect("exact len") as usize;
+                            if l > avail - pos {
+                                return Err(eof("DELTA_LENGTH_BYTE_ARRAY"));
+                            }
+                            Ok(l)
+                        })?;
+                        left -= lens.len();
+                    }
+                    Ok(sec.pos())
+                })?;
+            d.pos += consumed;
+            Ok(reg)
+        })
+    }
+
     fn views(
         &mut self,
         n: usize,
@@ -886,6 +949,21 @@ impl<'a> DeltaLengthDecoder<'a> {
         views: &mut Vec<u128>,
     ) -> Result<()> {
         self.as_bound().decode_views(n, utf8, buffer, base, views)
+    }
+
+    /// Appends zero-copy byte views of the next `n` values into `sink`.
+    #[inline(always)]
+    pub fn decode_views_into(
+        &mut self,
+        buf_bytes: &[u8],
+        values_start: usize,
+        n: usize,
+        slot_hint: Option<u32>,
+        make_buf: impl FnOnce() -> IrBuf<u8>,
+        sink: &mut ViewSink,
+    ) -> Result<Option<u32>> {
+        self.as_bound()
+            .decode_views_into(buf_bytes, values_start, n, slot_hint, make_buf, sink)
     }
 
     /// Appends the next `n` decimal values to `out`.
@@ -1223,6 +1301,72 @@ impl<'a> BoundDeltaByteArray<'a> {
         self.restoring_cursors(|d| d.views(n, utf8, max_bytes, buffer, data, views))
     }
 
+    fn decode_views_into_once(
+        &mut self,
+        n: usize,
+        max_built: usize,
+        sink: &mut ViewSink,
+    ) -> Result<usize> {
+        self.restoring_cursors(|d| {
+            let mut cur = d.prev.clone();
+            let (taken, _) = sink.with_batch(
+                None,
+                0,
+                sink.is_utf8(),
+                || unreachable!(),
+                |batch| {
+                    batch.reserve(n.min(d.len()))?;
+                    let mut has_last = false;
+                    walk(&mut d.prefixes, &mut d.suffixes, cur.len(), n, |p, s| {
+                        let len = p + s.len();
+                        if has_last && s.is_empty() && p > 12 && batch.push_last_prefix(p)? {
+                            cur.truncate(p);
+                        } else if len > 12 {
+                            if !batch.has_built_room(len, max_built) {
+                                return Ok(false);
+                            }
+                            cur.truncate(p);
+                            append_bytes_inline(&mut cur, s)?;
+                            let pushed = batch.push_built(&cur, max_built)?;
+                            debug_assert!(pushed);
+                        } else {
+                            cur.truncate(p);
+                            append_bytes_inline(&mut cur, s)?;
+                            batch.push_inline(&cur, len)?;
+                        }
+                        has_last = true;
+                        Ok(true)
+                    })
+                },
+            )?;
+            if taken > 0 {
+                d.prev = cur;
+            }
+            Ok(taken)
+        })
+    }
+
+    /// Appends up to `n` byte views into `sink`'s `built` arena, capped at
+    /// `max_built` bytes (always accepting at least one value up to `i32::MAX`
+    /// when `sink` is empty).
+    pub fn decode_views_into(
+        &mut self,
+        n: usize,
+        max_built: usize,
+        sink: &mut ViewSink,
+    ) -> Result<usize> {
+        let slots_before = sink.len();
+        let mut taken = self.decode_views_into_once(n, max_built, sink)?;
+        if taken == 0 && n > 0 && slots_before == 0 {
+            let max_room = MAX_VIEW_OFFSET.saturating_sub(sink.built_len());
+            taken = self.decode_views_into_once(1, MAX_VIEW_OFFSET, sink)?;
+            if taken == 0 {
+                return Err(built_view_overflow(max_room.saturating_add(1)));
+            }
+        }
+        Ok(taken)
+    }
+
     fn views(
         &mut self,
         n: usize,
@@ -1510,6 +1654,17 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     ) -> Result<usize> {
         self.as_bound()
             .decode_views(n, utf8, max_bytes, buffer, data, views)
+    }
+
+    /// Appends up to `n` byte views into `sink`.
+    #[inline(always)]
+    pub fn decode_views_into(
+        &mut self,
+        n: usize,
+        max_built: usize,
+        sink: &mut ViewSink,
+    ) -> Result<usize> {
+        self.as_bound().decode_views_into(n, max_built, sink)
     }
 
     /// Appends the next `n` fixed-length values to `out`.

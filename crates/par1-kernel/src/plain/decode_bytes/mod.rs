@@ -27,13 +27,15 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
+use par1_ir::buffer::IrBuf;
 
 use super::decode::{DecimalNative, decimal_error, decimal_from_be};
 use crate::buffers::try_extend_with;
 pub(crate) use crate::byte_sink::starts_at_boundaries;
 use crate::byte_sink::{
-    ByteOut, OffsetDictionary, OffsetSink, check_plain_count, decode_plain_views_cursor,
-    equal_lengths, inline_blocks, long_blocks, view_from_plain, view_from_plain_u32,
+    BoundSliceSpec, ByteOut, OffsetDictionary, OffsetSink, ViewBatch, ViewDictionary, ViewSink,
+    check_plain_count, decode_plain_views_cursor, equal_lengths, inline_blocks, long_blocks,
+    view_from_plain, view_from_plain_u32, view_offset_overflow,
 };
 use crate::utf8;
 
@@ -453,6 +455,56 @@ pub fn decode_views(
     views: &mut Vec<u128>,
 ) -> Result<usize> {
     decode_views_long(input, n, utf8, buffer, base, views).map(|(bytes, _)| bytes)
+}
+
+/// Decodes `n` PLAIN byte-array values from `sec`'s current cursor directly
+/// into the bound [`ViewBatch`], returning the input bytes consumed.
+pub fn decode_views_into_section(sec: &mut ViewBatch<'_>, n: usize) -> Result<usize> {
+    sec.decode_plain_section(n)
+}
+
+/// Decodes `n` PLAIN byte-array values starting at `buf_bytes[base..base + len]`
+/// directly into `sink`, returning `(bytes_consumed, used_slot)` where
+/// `used_slot` is `Some(idx)` iff any value exceeded 12 bytes.
+pub fn decode_views_into(
+    buf_bytes: &[u8],
+    base: usize,
+    len: usize,
+    n: usize,
+    slot_hint: Option<u32>,
+    make_buf: impl FnOnce() -> IrBuf<u8>,
+    sink: &mut ViewSink,
+) -> Result<(usize, Option<u32>)> {
+    let section_end = base
+        .checked_add(len)
+        .ok_or_else(|| view_offset_overflow(len))?;
+    let input = buf_bytes.get(base..section_end).unwrap_or_default();
+    let spec = BoundSliceSpec {
+        full_buf: buf_bytes,
+        base,
+        slot_hint,
+        section: Some(input),
+    };
+    sink.with_batch(Some(spec), 0, sink.is_utf8(), make_buf, |sec| {
+        decode_views_into_section(sec, n)
+    })
+}
+
+/// Decodes `n` PLAIN byte-array dictionary entries from `page` directly into a
+/// validated [`ViewDictionary`] in a single pass, retaining `page` only if any
+/// entry exceeds 12 bytes.
+pub fn decode_view_dictionary(page: IrBuf<u8>, n: usize, utf8: bool) -> Result<ViewDictionary> {
+    let mut sink = ViewSink::new(utf8);
+    let _ = decode_views_into(
+        page.bytes(),
+        0,
+        page.len(),
+        n,
+        None,
+        || page.clone(),
+        &mut sink,
+    )?;
+    sink.into_dictionary()
 }
 
 /// [`decode_views`], which also returns whether a value of more than 12
