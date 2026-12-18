@@ -49,9 +49,9 @@ use par1_kernel::spread::{spread_bytes_in_place, spread_in_place};
 #[cfg(target_endian = "little")]
 use par1_kernel::validity::compact_copy_into;
 
-use crate::col_ops::compact::for_each_selected_validity;
 use crate::page::PageBuffer;
 use crate::selection::MaskSlice;
+use crate::transform::compact::for_each_selected_validity;
 
 use super::dict_filter::{DictSelectCtl, filter_select_dict_rows};
 use super::{
@@ -2720,6 +2720,20 @@ impl ValueDecoder for FixedBinary {
     }
 }
 
+/// Reinterprets a typed buffer between two scalar types of matching layout.
+#[inline]
+#[cfg(test)]
+pub(crate) fn reinterpret_values<T: Scalar, U: Scalar>(values: IrBuf<T>) -> IrBuf<U> {
+    const {
+        assert!(size_of::<T>() == size_of::<U>());
+        assert!(align_of::<T>() == align_of::<U>());
+    }
+    values
+        .into_byte_buf()
+        .try_cast::<U>()
+        .expect("matching scalar size and alignment")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2922,7 +2936,7 @@ mod tests {
         });
         check_native_plain_selection(
             IrType::Float64,
-            |s| crate::col_ops::gather::reinterpret_values::<i64, f64>(s).into_raw(),
+            |s| reinterpret_values::<i64, f64>(s).into_raw(),
             |i| {
                 (match i % 5 {
                     0 => 0u64,
@@ -3276,7 +3290,7 @@ mod tests {
             b_enc.finish().unwrap();
             let b_buf = PageBuffer::from_vec(b_page);
             let mut b_fixed = Fixed::new(Native::<i64>::bss_only(), IrType::Float64, |s| {
-                crate::col_ops::gather::reinterpret_values::<i64, f64>(s).into_raw()
+                reinterpret_values::<i64, f64>(s).into_raw()
             });
             let mut b_vals: ValuesState<IndicesState<FixedDict<i64>>, FixedOtherState> =
                 ValuesState::Other(
@@ -3338,7 +3352,7 @@ mod tests {
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let aligned_page = PageBuffer::from_vec(raw.clone());
         let fixed = Fixed::new(Native::<i64>::bss_only(), IrType::Float64, |s| {
-            crate::col_ops::gather::reinterpret_values::<i64, f64>(s).into_raw()
+            reinterpret_values::<i64, f64>(s).into_raw()
         });
 
         // Aligned little-endian page borrows `PageBuffer` zero-copy.

@@ -1,13 +1,13 @@
 //! Page-local selection classification ([`PageExtent`] / [`ExtentMask`]) and
 //! byte-view buffer ownership ([`BufMode`]) shared by flat and nested leaves.
 
-#[cfg(test)]
-pub(crate) use crate::col_ops::retention::MAX_BATCH_PINNED_WASTE_BYTES;
-pub(crate) use crate::col_ops::retention::{
-    ViewRetentionBudget, ViewRetentionPolicy, estimate_pinned_bytes,
-};
 use crate::page::PageBuffer;
 use crate::selection::{MaskSlice, MaskSliceRuns, SelectionView};
+#[cfg(test)]
+pub(crate) use crate::transform::retention::MAX_BATCH_PINNED_WASTE_BYTES;
+pub(crate) use crate::transform::retention::{
+    ViewRetentionBudget, ViewRetentionPolicy, estimate_pinned_bytes,
+};
 
 #[cfg(test)]
 pub(crate) use par1_ir::values::MAX_VIEW_BUF_INDEX;
@@ -273,7 +273,7 @@ impl<'a> PageExtent<'a> {
 /// - Selective reads (`compact_views`) pin (`BufMode::Pin`) when local density
 ///   is `>= 50%` over a substantial page share (or continuing an already-pinned
 ///   page), or `>= 16.7%` while cumulative pinned waste stays within
-///   [`crate::col_ops::retention::MAX_BATCH_PINNED_WASTE_BYTES`] (`4 MiB`) and `5x` live bytes; otherwise
+///   [`crate::transform::retention::MAX_BATCH_PINNED_WASTE_BYTES`] (`4 MiB`) and `5x` live bytes; otherwise
 ///   [`BufMode::Pack`] copies surviving `> 12B` strings straight into a pooled
 ///   arena in one pass without registering `page.buffer`.
 #[inline]

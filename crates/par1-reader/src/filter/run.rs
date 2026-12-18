@@ -21,7 +21,7 @@ use super::compile::{
 use super::{BatchFilter, ColumnFilter};
 use par1_format::F16;
 
-enum LeafColumn<'a> {
+enum FilterColumn<'a> {
     Borrowed(&'a IrColumn),
     Owned(Box<IrColumn>),
 }
@@ -29,7 +29,7 @@ enum LeafColumn<'a> {
 /// A struct leaf window. The leaf's own offset and validity remain independent
 /// of the enclosing structs. No leaf buffers are copied to evaluate it.
 pub(crate) struct LeafWindow<'a> {
-    column: LeafColumn<'a>,
+    column: FilterColumn<'a>,
     ancestors: Option<Ancestors<'a>>,
 }
 
@@ -77,9 +77,9 @@ pub(crate) fn struct_leaf<'a>(column: &'a IrColumn, path: &[usize]) -> Result<Le
         cur = children.get(child).ok_or_else(layout_error)?;
     }
     let leaf = if base == 0 && cur.len() == len {
-        LeafColumn::Borrowed(cur)
+        FilterColumn::Borrowed(cur)
     } else {
-        LeafColumn::Owned(Box::new(cur.slice(base, len).map_err(|_| layout_error())?))
+        FilterColumn::Owned(Box::new(cur.slice(base, len).map_err(|_| layout_error())?))
     };
     Ok(LeafWindow {
         column: leaf,
@@ -98,8 +98,8 @@ pub(crate) fn filter_column(
 impl LeafWindow<'_> {
     pub(crate) fn column(&self) -> &IrColumn {
         match &self.column {
-            LeafColumn::Borrowed(col) => col,
-            LeafColumn::Owned(col) => col,
+            FilterColumn::Borrowed(col) => col,
+            FilterColumn::Owned(col) => col,
         }
     }
 

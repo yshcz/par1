@@ -1,15 +1,15 @@
-//! Owned forward streaming cursor ([`OwnedSelectionCursor`]) advancing over a
+//! Owned forward streaming cursor ([`SelectionCursor`]) advancing over a
 //! [`RowSelection`] in row-group-local windows.
 
 use std::ops::Range;
 
-use super::super::{RowSelection, RowSelector};
-use super::{WindowSelection, set_bit_range};
+use super::window::{WindowSelection, set_bit_range};
+use super::{RowSelection, RowSelector};
 
 /// Owned, `Send + 'static` forward streaming cursor advancing over a
 /// [`RowSelection`] in row-group-local windows.
 #[derive(Debug, Clone)]
-pub(crate) struct OwnedSelectionCursor {
+pub(crate) struct SelectionCursor {
     selectors: Vec<RowSelector>,
     run_idx: usize,
     taken: usize,
@@ -19,7 +19,7 @@ pub(crate) struct OwnedSelectionCursor {
     selected_ordinal: usize,
 }
 
-impl OwnedSelectionCursor {
+impl SelectionCursor {
     /// Creates a cursor positioned at row 0 of `selection`.
     pub(crate) fn new(selection: RowSelection) -> Self {
         Self {

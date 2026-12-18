@@ -10,7 +10,7 @@ use super::empty_scan::{
     walk_plain_empty_zero_copy,
 };
 use super::pred::{
-    AnchorKind, AnchorSpec, WordWriter, anchor_spec, count_valid_bits, load_valid_word64, truncated,
+    AnchorKind, ByteAnchor, WordWriter, byte_anchor, count_valid_bits, load_valid_word64, truncated,
 };
 use super::sink::{AdaptiveSink, ChunkPayload, ChunkViewSink, FramedChunkSink, PassingChunk};
 use crate::filter::compile::BytesPred;
@@ -90,7 +90,7 @@ fn verify_anchored_hits(
     chunk: &[u8],
     val_ends: &[usize],
     val_to_row: Option<&[u8]>,
-    spec: &AnchorSpec<'_>,
+    spec: &ByteAnchor<'_>,
     hits: &[usize],
     raw_match: &mut [u64; 4],
 ) {
@@ -174,7 +174,7 @@ pub(in super::super) fn match_anchored_chunk(
     masked_prefixes: &[usize],
     val_ends: &[usize],
     val_to_row: Option<&[u8]>,
-    spec: &AnchorSpec<'_>,
+    spec: &ByteAnchor<'_>,
     utf8: bool,
     hits: &mut Vec<usize>,
     raw_match: &mut [u64; 4],
@@ -248,7 +248,7 @@ impl ChunkValidity {
 fn filter_framed_chunk(
     framed: FramedPlainChunk<'_>,
     validity: &ChunkValidity,
-    anchor: Option<&AnchorSpec<'_>>,
+    anchor: Option<&ByteAnchor<'_>>,
     pred: &BytesPred,
     null_allowed: bool,
     utf8: bool,
@@ -446,7 +446,7 @@ fn filter_plain_chunked_inner(
     hits: &mut Vec<usize>,
 ) -> Result<usize> {
     let is_nullable = valid.is_some();
-    let anchor = anchor_spec(pred, false);
+    let anchor = byte_anchor(pred, false);
     let mut validity = ChunkValidity::new(is_nullable);
     let mut frames = PlainChunkFrames::new();
     let mut cursor = PlainFrameCursor::new(source, pos);
@@ -1124,7 +1124,7 @@ fn filter_plain_selected_utf8_inner<T: Utf8SelectedTarget>(
     let mut writer = WordWriter::new(out);
     let mut row_pos = 0usize;
     let want_empty = pred.empty_comparison();
-    let has_anchor = anchor_spec(pred, false).is_some();
+    let has_anchor = byte_anchor(pred, false).is_some();
     let fast_eligible = valid.is_none() && (has_anchor || want_empty.is_some());
     let mut runs = page_sel.runs_in(0, rows).peekable();
 
@@ -1404,7 +1404,7 @@ fn filter_plain_selected_mask_inner<S: SelectedRowSink>(
     let mut writer = WordWriter::new(out);
     let mut row_pos = 0usize;
     let want_empty = pred.empty_comparison();
-    let has_anchor = anchor_spec(pred, false).is_some();
+    let has_anchor = byte_anchor(pred, false).is_some();
 
     for run in page_sel.runs_in(0, rows) {
         if run.start > row_pos {

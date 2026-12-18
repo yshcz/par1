@@ -444,7 +444,7 @@ fn from_page_mask_basics_and_model() {
 
 /// `(orig_row_cursor, selected_ordinal)` of `cur`, derived from what it
 /// has left of `sel`.
-fn coords(cur: &OwnedSelectionCursor, sel: &RowSelection) -> (usize, usize) {
+fn coords(cur: &SelectionCursor, sel: &RowSelection) -> (usize, usize) {
     (
         sel.total_rows() - cur.remaining_rows(),
         sel.selected_rows() - cur.remaining_selected(),
@@ -484,7 +484,7 @@ fn window_append_matches_concatenated_models() {
 fn selection_cursor_windows_and_coordinates() {
     // Empty selection.
     let empty = RowSelection::none(0);
-    let mut cur = OwnedSelectionCursor::new(empty.clone());
+    let mut cur = SelectionCursor::new(empty.clone());
     assert!(cur.is_finished());
     assert_eq!(coords(&cur, &empty), (0, 0));
     assert_eq!(cur.remaining_rows(), 0);
@@ -492,7 +492,7 @@ fn selection_cursor_windows_and_coordinates() {
 
     // Uniform all-selected and all-skipped use zero-alloc All/None variants.
     let all = RowSelection::all(130);
-    let mut cur = OwnedSelectionCursor::new(all.clone());
+    let mut cur = SelectionCursor::new(all.clone());
     assert_eq!(cur.take_window(64), WindowSelection::All(64));
     assert_eq!(coords(&cur, &all), (64, 64));
     assert_eq!(cur.take_window(65), WindowSelection::All(65));
@@ -502,7 +502,7 @@ fn selection_cursor_windows_and_coordinates() {
     assert_eq!(cur.take_window(10), WindowSelection::None(0));
 
     let none = RowSelection::none(70);
-    let mut cur = OwnedSelectionCursor::new(none.clone());
+    let mut cur = SelectionCursor::new(none.clone());
     assert_eq!(cur.take_window(63), WindowSelection::None(63));
     assert_eq!(coords(&cur, &none), (63, 0));
     assert_eq!(cur.take_window(64), WindowSelection::None(7));
@@ -513,7 +513,7 @@ fn selection_cursor_windows_and_coordinates() {
     for _ in 0..400 {
         let model = rng.mask(260);
         let sel = from_bools(&model);
-        let mut cur = OwnedSelectionCursor::new(sel.clone());
+        let mut cur = SelectionCursor::new(sel.clone());
         let mut rebuilt = Vec::with_capacity(model.len());
         let mut expected_orig = 0usize;
         let mut expected_ord = 0usize;

@@ -42,7 +42,7 @@ use crate::value::{Batch, DynValueDecoder, rest};
 const CHUNK_ROWS: usize = 256;
 
 /// Specification of one raw-buffer fixed `PLAIN` physical/logical mapping.
-trait PlainFixedSpec {
+trait PlainFixedType {
     type Out: MatchPrimitive + CompactPrimitive + Scalar + Default;
     const PHYS_WIDTH: usize;
     const NATIVE_LE: bool;
@@ -53,10 +53,10 @@ trait PlainFixedSpec {
     fn wrap_column(values: Vec<Self::Out>, nulls: Option<Validity>) -> Result<IrColumn>;
 }
 
-macro_rules! impl_native_spec {
+macro_rules! impl_native_plain {
     ($name:ident, $t:ty, $width:literal, $col_variant:ident, $matcher:ident) => {
         struct $name;
-        impl PlainFixedSpec for $name {
+        impl PlainFixedType for $name {
             type Out = $t;
             const PHYS_WIDTH: usize = $width;
             const NATIVE_LE: bool = true;
@@ -95,17 +95,17 @@ macro_rules! impl_native_spec {
     };
 }
 
-impl_native_spec!(SpecI32, i32, 4, Int32, match_int_scalar);
-impl_native_spec!(SpecU32, u32, 4, UInt32, match_int_scalar);
-impl_native_spec!(SpecI64, i64, 8, Int64, match_int_scalar);
-impl_native_spec!(SpecU64, u64, 8, UInt64, match_int_scalar);
-impl_native_spec!(SpecF32, f32, 4, Float32, match_float_scalar);
-impl_native_spec!(SpecF64, f64, 8, Float64, match_float_scalar);
+impl_native_plain!(PlainI32, i32, 4, Int32, match_int_scalar);
+impl_native_plain!(PlainU32, u32, 4, UInt32, match_int_scalar);
+impl_native_plain!(PlainI64, i64, 8, Int64, match_int_scalar);
+impl_native_plain!(PlainU64, u64, 8, UInt64, match_int_scalar);
+impl_native_plain!(PlainF32, f32, 4, Float32, match_float_scalar);
+impl_native_plain!(PlainF64, f64, 8, Float64, match_float_scalar);
 
-macro_rules! impl_narrow_spec {
+macro_rules! impl_narrow_plain {
     ($name:ident, $t:ty, $narrow_fn:ident, $col_variant:ident) => {
         struct $name;
-        impl PlainFixedSpec for $name {
+        impl PlainFixedType for $name {
             type Out = $t;
             const PHYS_WIDTH: usize = 4;
             const NATIVE_LE: bool = false;
@@ -140,10 +140,10 @@ macro_rules! impl_narrow_spec {
     };
 }
 
-impl_narrow_spec!(SpecI32ToI16, i16, narrow_i32_bytes_to_i16, Int16);
-impl_narrow_spec!(SpecI32ToU16, u16, narrow_i32_bytes_to_u16, UInt16);
-impl_narrow_spec!(SpecI32ToI8, i8, narrow_i32_bytes_to_i8, Int8);
-impl_narrow_spec!(SpecI32ToU8, u8, narrow_i32_bytes_to_u8, UInt8);
+impl_narrow_plain!(PlainI32ToI16, i16, narrow_i32_bytes_to_i16, Int16);
+impl_narrow_plain!(PlainI32ToU16, u16, narrow_i32_bytes_to_u16, UInt16);
+impl_narrow_plain!(PlainI32ToI8, i8, narrow_i32_bytes_to_i8, Int8);
+impl_narrow_plain!(PlainI32ToU8, u8, narrow_i32_bytes_to_u8, UInt8);
 
 #[cold]
 #[inline(never)]
@@ -193,7 +193,7 @@ impl<T> FixedSink<T> {
 }
 
 /// Object-safe per-chunk primitive evaluator so the page, extent, and
-/// validity-deposit drivers compile once instead of once per [`PlainFixedSpec`].
+/// validity-deposit drivers compile once instead of once per [`PlainFixedType`].
 trait FixedFilter {
     fn phys_width(&self) -> usize;
     fn is_selecting(&self) -> bool;
@@ -240,13 +240,13 @@ trait FixedFilter {
     fn finish_empty(&mut self) -> Result<IrColumn>;
 }
 
-struct TypedFixedFilter<'p, S: PlainFixedSpec> {
+struct TypedFixedFilter<'p, S: PlainFixedType> {
     pred: Option<PrimPred<'p, S::Out>>,
     sink: Option<FixedSink<S::Out>>,
     tmp: [S::Out; CHUNK_ROWS],
 }
 
-impl<'p, S: PlainFixedSpec> TypedFixedFilter<'p, S> {
+impl<'p, S: PlainFixedType> TypedFixedFilter<'p, S> {
     fn new(pred: Option<PrimPred<'p, S::Out>>, select: bool) -> Self {
         Self {
             pred,
@@ -256,7 +256,7 @@ impl<'p, S: PlainFixedSpec> TypedFixedFilter<'p, S> {
     }
 }
 
-impl<S: PlainFixedSpec> FixedFilter for TypedFixedFilter<'_, S> {
+impl<S: PlainFixedType> FixedFilter for TypedFixedFilter<'_, S> {
     fn phys_width(&self) -> usize {
         S::PHYS_WIDTH
     }
@@ -766,27 +766,27 @@ pub(crate) fn filter_fixed_rows(
         }};
     }
     match (kind, pred) {
-        (PlainFixedKind::I32, TypedPred::Int32(p)) => dispatch!(SpecI32, ord_pred_to_prim(p)),
-        (PlainFixedKind::U32, TypedPred::UInt32(p)) => dispatch!(SpecU32, ord_pred_to_prim(p)),
-        (PlainFixedKind::I64, TypedPred::Int64(p)) => dispatch!(SpecI64, ord_pred_to_prim(p)),
-        (PlainFixedKind::U64, TypedPred::UInt64(p)) => dispatch!(SpecU64, ord_pred_to_prim(p)),
+        (PlainFixedKind::I32, TypedPred::Int32(p)) => dispatch!(PlainI32, ord_pred_to_prim(p)),
+        (PlainFixedKind::U32, TypedPred::UInt32(p)) => dispatch!(PlainU32, ord_pred_to_prim(p)),
+        (PlainFixedKind::I64, TypedPred::Int64(p)) => dispatch!(PlainI64, ord_pred_to_prim(p)),
+        (PlainFixedKind::U64, TypedPred::UInt64(p)) => dispatch!(PlainU64, ord_pred_to_prim(p)),
         (PlainFixedKind::F32, TypedPred::Float32(p)) => {
-            dispatch!(SpecF32, Some(float_pred_to_prim(p)))
+            dispatch!(PlainF32, Some(float_pred_to_prim(p)))
         }
         (PlainFixedKind::F64, TypedPred::Float64(p)) => {
-            dispatch!(SpecF64, Some(float_pred_to_prim(p)))
+            dispatch!(PlainF64, Some(float_pred_to_prim(p)))
         }
         (PlainFixedKind::I32ToI16, TypedPred::Int16(p)) => {
-            dispatch!(SpecI32ToI16, ord_pred_to_prim(p))
+            dispatch!(PlainI32ToI16, ord_pred_to_prim(p))
         }
         (PlainFixedKind::I32ToU16, TypedPred::UInt16(p)) => {
-            dispatch!(SpecI32ToU16, ord_pred_to_prim(p))
+            dispatch!(PlainI32ToU16, ord_pred_to_prim(p))
         }
         (PlainFixedKind::I32ToI8, TypedPred::Int8(p)) => {
-            dispatch!(SpecI32ToI8, ord_pred_to_prim(p))
+            dispatch!(PlainI32ToI8, ord_pred_to_prim(p))
         }
         (PlainFixedKind::I32ToU8, TypedPred::UInt8(p)) => {
-            dispatch!(SpecI32ToU8, ord_pred_to_prim(p))
+            dispatch!(PlainI32ToU8, ord_pred_to_prim(p))
         }
         _ => Ok(FilterStep::Fallback),
     }
@@ -1035,7 +1035,7 @@ mod tests {
                                 rows as u64,
                                 u8::from(nullable),
                                 Fixed::new(NarrowI32::<u16>::new(), IrType::Int16, |s| {
-                                    crate::col_ops::gather::reinterpret_values::<u16, i16>(s)
+                                    crate::value::fixed::reinterpret_values::<u16, i16>(s)
                                         .into_raw()
                                 }),
                             );
@@ -1123,7 +1123,7 @@ mod tests {
             f64_vals.len() as u64,
             0,
             Fixed::new(Native::<i64>::bss_only(), IrType::Float64, |s| {
-                crate::col_ops::gather::reinterpret_values::<i64, f64>(s).into_raw()
+                crate::value::fixed::reinterpret_values::<i64, f64>(s).into_raw()
             }),
         );
         let (mask, col) = unwrap_fixed_step(

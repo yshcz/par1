@@ -1816,7 +1816,7 @@ impl RowEndBlock {
 
 /// Linearly separable per-level cost tables for [`scan_separable_costs`].
 #[derive(Debug, Clone, Copy)]
-pub struct SeparableCostSpec<'a> {
+pub struct SeparableCost<'a> {
     /// Base bits charged per level.
     pub base: u64,
     /// Per-definition-level cost lookup indexed by definition level.
@@ -1892,7 +1892,7 @@ fn separable_sum<C: CpuToken, const FULL: bool>(
     def: &[u8; 64],
     c0: u64,
     (valid_mask, len): (u64, u64),
-    spec: &SeparableCostSpec<'_>,
+    spec: &SeparableCost<'_>,
 ) -> (u64, u64) {
     let max_mask = mask_eq(tok, def, spec.max_def);
     let c_max_def = if FULL {
@@ -1962,7 +1962,7 @@ fn scan_separable_chunk<C: CpuToken, const FULL: bool>(
     tok: C,
     (r, d): (&[u8; 64], &[u8; 64]),
     (i, chunk_len, valid_mask): (usize, usize, u64),
-    spec: &SeparableCostSpec<'_>,
+    spec: &SeparableCost<'_>,
     limits: SeparableScanLimits,
     state: &mut SeparableScanState,
     blocks: &mut Vec<RowEndBlock>,
@@ -2046,7 +2046,7 @@ fn scan_separable_costs_impl<C: CpuToken>(
     tok: C,
     rep: &[u8],
     def: &[u8],
-    spec: &SeparableCostSpec<'_>,
+    spec: &SeparableCost<'_>,
     limits: SeparableScanLimits,
     state: &mut SeparableScanState,
     blocks: &mut Vec<RowEndBlock>,
@@ -2097,7 +2097,7 @@ fn scan_separable_costs_impl<C: CpuToken>(
 pub fn scan_separable_costs(
     rep: &[u8],
     def: &[u8],
-    spec: &SeparableCostSpec<'_>,
+    spec: &SeparableCost<'_>,
     limits: SeparableScanLimits,
     state: &mut SeparableScanState,
     blocks: &mut Vec<RowEndBlock>,
@@ -2116,7 +2116,7 @@ pub fn scan_separable_costs(
     struct Runner<'a, 'b> {
         rep: &'a [u8],
         def: &'a [u8],
-        spec: &'a SeparableCostSpec<'b>,
+        spec: &'a SeparableCost<'b>,
         limits: SeparableScanLimits,
         state: &'a mut SeparableScanState,
         blocks: &'a mut Vec<RowEndBlock>,

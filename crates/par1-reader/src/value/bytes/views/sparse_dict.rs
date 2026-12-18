@@ -156,7 +156,7 @@ fn scatter_sparse_view(
 }
 
 #[derive(Clone, Copy)]
-struct SparseResolveSpec<'a> {
+struct SparseResolveArgs<'a> {
     dict_len: usize,
     order: &'a [(u32, u32)],
     start_view: usize,
@@ -166,7 +166,7 @@ struct SparseResolveSpec<'a> {
 fn resolve_from_source<S: PlainSource>(
     views: &mut Views,
     source: &mut S,
-    spec: SparseResolveSpec<'_>,
+    spec: SparseResolveArgs<'_>,
 ) -> Result<()> {
     let mut cursor = PlainFrameCursor::new(source, 0);
     let mut avail = cursor.avail();
@@ -283,7 +283,7 @@ pub(super) fn resolve_sparse_dict_views(
     let start_view = views.buf.len();
     let _ = views.buf.reserve_and_extend_zeros(slots, keys.len())?;
 
-    let spec = SparseResolveSpec {
+    let spec = SparseResolveArgs {
         dict_len,
         order: &order,
         start_view,
@@ -343,7 +343,7 @@ mod tests {
     use super::super::Views;
     use super::*;
     use crate::leaf::FlatLeaf;
-    use crate::nested::leaf::{LeafBatch, LeafShape, LevelCost, NestedLeaf};
+    use crate::nested::leaf::{LeafBatch, LeafShape, LevelCost, NestedLeafState};
     use crate::page::Page;
     use crate::selection::WindowSelection;
     use crate::value::ValueDecoder;
@@ -796,7 +796,7 @@ mod tests {
         let expected1: Vec<i32> = (100..600).map(|i| dict_vals[i % 512]).collect();
         assert_eq!(vals1, expected1.as_slice());
 
-        // 2. NestedLeaf (non-repeated nullable leaf): sparse window selecting
+        // 2. NestedLeafState (non-repeated nullable leaf): sparse window selecting
         //    only null rows skips dictionary decompression completely.
         let defs: Vec<u8> = (0..100).map(|i| u8::from(i % 2 == 1)).collect();
         let valid_keys: Vec<u32> = (0..50u32).collect();
@@ -823,7 +823,7 @@ mod tests {
             16 << 20,
             false,
         );
-        let mut nested = NestedLeaf::new(
+        let mut nested = NestedLeafState::new(
             pages,
             100,
             shape,
@@ -949,7 +949,7 @@ mod tests {
             false,
         );
         let mut nested =
-            NestedLeaf::new(pages, 200, shape, Box::new(Views::new(Utf8Policy::Strict)));
+            NestedLeafState::new(pages, 200, shape, Box::new(Views::new(Utf8Policy::Strict)));
 
         // Simulate 6 selective batches splitting mid-page from the same
         // retained `PageStage::DictKeysOpened` page, followed by a dense `read()`.

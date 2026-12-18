@@ -1152,7 +1152,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
     use par1_kernel::rle::encode_levels;
 
     use crate::filter::compile::{BytesPred, OrdPred, TypedPred};
-    use crate::scan_filter::{
+    use crate::page_filter::{
         DictCacheKey, DictFilterMode, FilterMode, FilterStep, PlainFixedKind, filter_bytes_rows,
         filter_dict_rows, filter_fixed_rows, filter_nulls_rows,
     };

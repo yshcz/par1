@@ -33,7 +33,7 @@ pub(in super::super) enum AnchorKind<'a> {
     Like(&'a CompiledLike),
 }
 
-pub(in super::super) struct AnchorSpec<'a> {
+pub(in super::super) struct ByteAnchor<'a> {
     pub(in super::super) needle: &'a [u8],
     pub(in super::super) pair: RarePair,
     pub(in super::super) negated: bool,
@@ -41,32 +41,32 @@ pub(in super::super) struct AnchorSpec<'a> {
 }
 
 #[inline]
-pub(in super::super) fn anchor_spec(
+pub(in super::super) fn byte_anchor(
     pred: &BytesPred,
     include_affixes: bool,
-) -> Option<AnchorSpec<'_>> {
+) -> Option<ByteAnchor<'_>> {
     match pred {
         BytesPred::StartsWith(prefix) if include_affixes && !prefix.is_empty() => {
-            Some(AnchorSpec {
+            Some(ByteAnchor {
                 needle: prefix.as_ref(),
                 pair: RarePair::from_needle(prefix.as_ref()),
                 negated: false,
                 kind: AnchorKind::StartsWith,
             })
         }
-        BytesPred::EndsWith(suffix) if include_affixes && !suffix.is_empty() => Some(AnchorSpec {
+        BytesPred::EndsWith(suffix) if include_affixes && !suffix.is_empty() => Some(ByteAnchor {
             needle: suffix.as_ref(),
             pair: RarePair::from_needle(suffix.as_ref()),
             negated: false,
             kind: AnchorKind::EndsWith,
         }),
-        BytesPred::Contains(c) if !include_affixes || !c.needle.is_empty() => Some(AnchorSpec {
+        BytesPred::Contains(c) if !include_affixes || !c.needle.is_empty() => Some(ByteAnchor {
             needle: &c.needle,
             pair: c.pair,
             negated: false,
             kind: AnchorKind::Contains,
         }),
-        BytesPred::NotContains(c) if !include_affixes || !c.needle.is_empty() => Some(AnchorSpec {
+        BytesPred::NotContains(c) if !include_affixes || !c.needle.is_empty() => Some(ByteAnchor {
             needle: &c.needle,
             pair: c.pair,
             negated: true,
@@ -75,7 +75,7 @@ pub(in super::super) fn anchor_spec(
         BytesPred::Like(like) => like
             .anchor()
             .filter(|a| !include_affixes || !a.needle.is_empty())
-            .map(|a| AnchorSpec {
+            .map(|a| ByteAnchor {
                 needle: &a.needle,
                 pair: a.pair,
                 negated: like.negated,

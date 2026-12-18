@@ -45,7 +45,7 @@ use super::decode::{DecimalNative, decimal_error, decimal_from_be};
 use crate::buffers::try_extend_with;
 pub(crate) use crate::byte_sink::starts_at_boundaries;
 use crate::byte_sink::{
-    BoundSliceSpec, ByteOut, OffsetDictionary, OffsetSink, ViewBatch, ViewDictionary, ViewSink,
+    BoundSlice, ByteOut, OffsetDictionary, OffsetSink, ViewBatch, ViewDictionary, ViewSink,
     check_plain_count, decode_plain_views_cursor, equal_lengths, inline_blocks, long_blocks,
     view_from_plain, view_from_plain_u32, view_offset_overflow,
 };
@@ -491,7 +491,7 @@ pub fn decode_views_into(
         .checked_add(len)
         .ok_or_else(|| view_offset_overflow(len))?;
     let input = buf_bytes.get(base..section_end).unwrap_or_default();
-    let spec = BoundSliceSpec {
+    let spec = BoundSlice {
         full_buf: buf_bytes,
         base,
         slot_hint,

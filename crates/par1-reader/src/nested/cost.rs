@@ -3,7 +3,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 use par1_kernel::levels::mask;
-use par1_kernel::levels::nested::{RowEndBlock, SeparableCostSpec};
+use par1_kernel::levels::nested::{RowEndBlock, SeparableCost};
 
 /// Levels scanned at a time without a per-level branch.
 pub(super) const SCAN_CHUNK: usize = 64;
@@ -267,12 +267,12 @@ pub(super) struct Costs<'a> {
 }
 
 impl<'a> Costs<'a> {
-    /// Borrows this cost model as a kernel [`SeparableCostSpec`] when it is
+    /// Borrows this cost model as a kernel [`SeparableCost`] when it is
     /// linearly separable.
     #[inline(always)]
-    pub(super) fn separable_spec(&self) -> Option<SeparableCostSpec<'a>> {
+    pub(super) fn separable_cost(&self) -> Option<SeparableCost<'a>> {
         let t = self.tables;
-        t.separable.then_some(SeparableCostSpec {
+        t.separable.then_some(SeparableCost {
             base: t.base,
             by_def: &t.by_def,
             by_rep: &t.by_rep,
@@ -738,7 +738,7 @@ mod tests {
                 tables: &tables,
                 value,
             };
-            let Some(spec) = costs.separable_spec() else {
+            let Some(spec) = costs.separable_cost() else {
                 continue;
             };
             let len = match case % 7 {

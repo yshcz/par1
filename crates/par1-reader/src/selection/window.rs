@@ -1,8 +1,5 @@
-//! Micro-level bitmask selection ([`WindowSelection`]) and streaming cursors
-//! ([`OwnedSelectionCursor`]) for row-window execution.
-
-mod cursor;
-mod mask_slice;
+//! Micro-level packed bitmask selection ([`WindowSelection`]) and index
+//! iterators ([`WindowIndices`]) for row-window execution.
 
 use std::ops::Range;
 
@@ -15,15 +12,8 @@ use par1_ir::bit::{BitChunks, read_u64_le};
 use par1_ir::bitmap::{BitBuilder, BitWriter, BitWriterOp};
 use par1_kernel::dispatch::{CpuToken, KernelRunner, dispatch_tiers};
 
-pub(crate) use cursor::OwnedSelectionCursor;
-pub(crate) use mask_slice::{MaskSlice, MaskSliceRuns, SelectionRuns, SelectionView};
-
-/// Bitmask with the lowest `bits` bits set (`0 < bits < 64`).
-#[inline]
-pub(super) const fn tail_mask(bits: usize) -> u64 {
-    debug_assert!(bits > 0 && bits < 64);
-    (1u64 << bits) - 1
-}
+use super::mask::{MaskSlice, tail_mask};
+use super::view::{SelectionRuns, SelectionView};
 
 /// Sets `count` bits starting at bit index `start` in `words`.
 pub(super) fn set_bit_range(words: &mut [u64], start: usize, count: usize) {
@@ -256,7 +246,7 @@ pub(crate) enum WindowSelection {
 
 impl WindowSelection {
     /// Normalizes a packed bitmask into the canonical variant.
-    fn from_words(words: Vec<u64>, len: usize, selected: usize) -> Self {
+    pub(super) fn from_words(words: Vec<u64>, len: usize, selected: usize) -> Self {
         if selected == 0 {
             Self::None(len)
         } else if selected == len {

@@ -694,7 +694,7 @@ impl WindowColumn {
         rel_pos: Option<Vec<u16>>,
     ) -> Result<IrColumn> {
         match rel_pos {
-            Some(pos) => crate::col_ops::gather_u16_indices(&col, ty, &pos),
+            Some(pos) => crate::transform::gather_u16_indices(&col, ty, &pos),
             None => Ok(col),
         }
     }

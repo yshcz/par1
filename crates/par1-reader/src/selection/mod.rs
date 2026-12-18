@@ -7,16 +7,20 @@
 //! to restrict decoding to specific row ranges (for example after external
 //! index lookup or page-index pruning).
 
+mod cursor;
+mod mask;
 mod nullable;
+mod view;
 mod window;
 
+pub(crate) use cursor::SelectionCursor;
+pub(crate) use mask::{MaskSlice, MaskSliceRuns};
 pub(crate) use nullable::{
     NullableChunkOp, NullableFilterOp, NullableWord, for_each_nullable_chunk,
     for_each_nullable_filter_chunk,
 };
-pub(crate) use window::{
-    MaskSlice, MaskSliceRuns, OwnedSelectionCursor, SelectionView, WindowSelection,
-};
+pub(crate) use view::SelectionView;
+pub(crate) use window::WindowSelection;
 
 use std::ops::Range;
 

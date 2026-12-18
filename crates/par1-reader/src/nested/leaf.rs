@@ -1,4 +1,4 @@
-//! The reader of a leaf column chunk of a nested field ([`NestedLeaf`]): its
+//! The reader of a leaf column chunk of a nested field ([`NestedLeafState`]): its
 //! repetition and definition levels, which the assembly of the field reads,
 //! and the values of its slots, decoded straight into the batch's buffers by
 //! the same [`DynValueDecoder`] family as a flat leaf.
@@ -141,7 +141,7 @@ impl LeafShape {
     }
 }
 
-/// Output of a leaf read besides its levels ([`NestedLeaf::levels`]): row count
+/// Output of a leaf read besides its levels ([`NestedLeafState::levels`]): row count
 /// and decoded slot column.
 #[derive(Debug, Default)]
 pub(crate) struct LeafBatch {
@@ -444,7 +444,7 @@ impl RepeatedCursor {
             tables: tables.as_ref(),
             value: *value_bits,
         };
-        if let Some(spec) = costs.separable_spec() {
+        if let Some(spec) = costs.separable_cost() {
             let mut state = SeparableScanState {
                 base_at: a.offset + start as u64,
                 bits,
@@ -557,7 +557,7 @@ struct SelectedWindow {
     rows: usize,
     /// Estimated retained bytes accumulated across runs of the active window.
     retained_bytes: u64,
-    /// Whether [`NestedLeaf::levels`] serves from this window instead of
+    /// Whether [`NestedLeafState::levels`] serves from this window instead of
     /// `ahead`.
     active: bool,
     buf_mode: BufMode,
@@ -1641,12 +1641,12 @@ impl LevelWalkSink for RepeatedLeaf {
 /// Reader of a leaf column chunk of a nested field: delegates non-repeated
 /// leaves (`max_rep == 0`) to [`RawLevelLeaf`] and keeps repeated leaves
 /// (`max_rep > 0`) in [`RepeatedLeaf`].
-pub(crate) enum NestedLeaf {
+pub(crate) enum NestedLeafState {
     Flat(Box<RawLevelLeaf>),
     Repeated(Box<RepeatedLeaf>),
 }
 
-impl NestedLeaf {
+impl NestedLeafState {
     pub(crate) fn new(
         pages: Pages,
         rows: u64,
@@ -1992,7 +1992,7 @@ fn row_too_large_leaf(bytes: u64, max_row: u64) -> ParquetError {
 /// Guarded reader of a leaf column chunk of a nested field, permanently marked
 /// spent after returning an error or catching a panic.
 pub(crate) struct NestedLeafDecoder {
-    inner: SpentGuard<NestedLeaf>,
+    inner: SpentGuard<NestedLeafState>,
 }
 
 impl std::fmt::Debug for NestedLeafDecoder {
@@ -2030,7 +2030,7 @@ impl NestedLeafDecoder {
             .unwrap_or_else(|| Box::new(NullValues::default()));
         Ok(Self {
             inner: SpentGuard::new(
-                NestedLeaf::new(pages, chunk.num_rows, shape, values),
+                NestedLeafState::new(pages, chunk.num_rows, shape, values),
                 "leaf column reader used after an error",
             ),
         })

@@ -8,7 +8,7 @@ use crate::buffers::InitCursor;
 use crate::utf8::{validate_masked_u32, validate_run};
 
 use super::super::errors::{
-    BoundSliceSpec, INLINE_HIGH_MASK, bound_entry_view, check_utf8_run, finish_batch_result,
+    BoundSlice, INLINE_HIGH_MASK, bound_entry_view, check_utf8_run, finish_batch_result,
     inline_view_from_plain, inline_view_slice, invalid_utf8, long_view_from_plain,
     outline_view_slice, starts_char, too_many_view_buffers, utf8_or_err, view_offset_overflow,
 };
@@ -49,7 +49,7 @@ pub(super) struct BatchState<'a> {
 impl<'a> BatchState<'a> {
     #[inline]
     pub(super) fn new(
-        bound: Option<BoundSliceSpec<'a>>,
+        bound: Option<BoundSlice<'a>>,
         pos: usize,
         validate_utf8: bool,
         slots_len: usize,

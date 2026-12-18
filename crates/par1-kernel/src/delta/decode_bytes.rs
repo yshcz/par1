@@ -70,7 +70,7 @@ use par1_ir::values::MAX_VIEW_OFFSET;
 use super::decode::{BoundDeltaBitPack, DeltaBitPackDecoder, DeltaBitPackState, DeltaCursor};
 use crate::buffers::{offset_room, reserve};
 use crate::byte_sink::{
-    BoundSliceSpec, OffsetSink, ViewSink, append_inline, append_prefixed, append_two,
+    BoundSlice, OffsetSink, ViewSink, append_inline, append_prefixed, append_two,
     built_view_overflow,
 };
 use crate::plain::decode::{DecimalNative, decimal_error, decimal_from_be};
@@ -718,7 +718,7 @@ impl<'a> BoundDeltaLength<'a> {
             d.check_count(n)?;
             let payload_start = values_start + d.start + d.pos;
             let payload = &d.data()[d.pos..];
-            let spec = BoundSliceSpec {
+            let spec = BoundSlice {
                 full_buf: buf_bytes,
                 base: payload_start,
                 slot_hint,
