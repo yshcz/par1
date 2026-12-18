@@ -161,7 +161,7 @@ fn flat_max_def(column: &ColumnDescriptor) -> Result<u8> {
 ///
 /// Reads ([`Self::read_ir`]) and deferred skips ([`Self::skip_deferred`]) may
 /// be interleaved across page boundaries. Raw-page predicate offload sits above
-/// this module in [`crate::scan_filter`].
+/// this module in [`crate::page_filter`].
 pub(crate) struct FlatLeafDecoder {
     inner: SpentGuard<Box<FlatLeaf>>,
     data_type: IrType,

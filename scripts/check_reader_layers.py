@@ -44,7 +44,7 @@ MODULE_RANK: dict[str, int] = {
     # page and column primitives: page buffers/streaming, filter AST/matching, column transforms
     "page": 3,
     "filter": 3,
-    "col_ops": 3,
+    "transform": 3,
     # encoding and pruning: value decoders and metadata pruning
     "value": 4,
     "pruning": 4,
@@ -53,7 +53,7 @@ MODULE_RANK: dict[str, int] = {
     # repeated/nested leaf cursors (strictly above `leaf`)
     "nested": 6,
     # raw-page predicate offload
-    "scan_filter": 7,
+    "page_filter": 7,
     # file and row-group decoding state machine
     "decoder": 8,
     # sync and async reader wrappers

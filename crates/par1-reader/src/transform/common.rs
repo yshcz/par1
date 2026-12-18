@@ -1,5 +1,5 @@
 //! Shared types, allocation wrappers, and offset helpers used across
-//! `col_ops` gather and compaction modules.
+//! [`crate::transform`] gather and compaction modules.
 
 use std::ops::Range;
 
@@ -81,7 +81,7 @@ pub(crate) fn build_aligned_raw(
     }
 }
 
-/// Signed list/byte offset integer supported by gather, compact, and coalesce.
+/// Signed list/byte offset integer supported by gather, compact, and concat.
 pub(crate) trait GatherOffset: Offset + Scalar {
     fn from_len(len: usize) -> Result<Self>;
     fn checked_add_len(self, delta: usize) -> Result<Self>;

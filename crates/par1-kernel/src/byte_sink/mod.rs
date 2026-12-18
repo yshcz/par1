@@ -24,7 +24,7 @@ mod views;
 
 pub use dict::{OffsetDictionary, ViewDictionary};
 pub use errors::{
-    BoundSliceSpec, ByteInput, CompactAction, OffsetLeaf, SliceRef, ViewLeaf,
+    BoundSlice, ByteInput, CompactAction, OffsetLeaf, SliceRef, ViewLeaf,
     check_emitted_view_offsets, inline_view_slice, invalid_utf8, outline_view_slice,
     packed_overflow, too_many_view_buffers, view_offset_overflow,
 };

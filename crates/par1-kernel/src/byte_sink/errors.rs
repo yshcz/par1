@@ -451,8 +451,8 @@ pub struct SliceRef<'a> {
     pub abs_off: usize,
 }
 
-/// Optional zero-copy backing buffer binding for `ViewSink::with_batch`.
-pub struct BoundSliceSpec<'p> {
+/// Optional zero-copy backing buffer binding for [`super::ViewSink::with_batch`].
+pub struct BoundSlice<'p> {
     /// Full backing page buffer slice.
     pub full_buf: &'p [u8],
     /// Byte offset where the values section starts inside `full_buf`.

@@ -84,7 +84,6 @@
 
 #![forbid(unsafe_code)]
 
-mod col_ops;
 pub mod decoder;
 pub mod filter;
 pub mod io;
@@ -92,15 +91,16 @@ mod leaf;
 pub mod metadata;
 mod nested;
 mod page;
+mod page_filter;
 pub mod pruning;
 pub mod reader;
-mod scan_filter;
 #[cfg(test)]
 #[path = "schema/tests.rs"]
 mod schema_tests;
 pub mod selection;
 pub mod settings;
 mod stat_bounds;
+mod transform;
 mod value;
 
 pub use decoder::{DecodeMetrics, FileDecoder, MemoryUsage, PollDecode, SkipReason};

@@ -8,8 +8,8 @@ use par1_ir::buffer::{IrBuf, SliceBatch};
 use par1_ir::values::{BinaryValues, BinaryViews, Utf8Values, Utf8Views};
 
 use crate::byte_sink::{
-    ArenaPool, ArenaRelease, BoundSliceSpec, CompactAction, OffsetLeaf, OffsetSink, SliceRef,
-    ViewLeaf, ViewSink, compact_views, seal_packed_with_pool, with_pool_slabs,
+    ArenaPool, ArenaRelease, BoundSlice, CompactAction, OffsetLeaf, OffsetSink, SliceRef, ViewLeaf,
+    ViewSink, compact_views, seal_packed_with_pool, with_pool_slabs,
 };
 use crate::delta::{
     DeltaByteArrayDecoder, DeltaByteArrayEncoder, DeltaLayout, DeltaLengthDecoder,
@@ -777,7 +777,7 @@ fn view_batch_section_frames_four_empty_and_conditional_nul_flush() {
     ]);
     let page = IrBuf::from_vec(raw);
     let mut sink = ViewSink::new(true);
-    let spec = BoundSliceSpec {
+    let spec = BoundSlice {
         full_buf: page.bytes(),
         base: 0,
         slot_hint: None,
@@ -932,7 +932,7 @@ fn offset_batch_room_saturates_after_oversized_first_limited_push() {
 #[should_panic(expected = "batch pos out of bounds")]
 fn view_sink_with_batch_rejects_bound_pos_past_section() {
     let page = IrBuf::from_vec(b"abcd".to_vec());
-    let spec = BoundSliceSpec {
+    let spec = BoundSlice {
         full_buf: page.bytes(),
         base: 0,
         slot_hint: None,
@@ -1124,7 +1124,7 @@ fn push_plain_run_and_step_plain_frame_cover_fast_paths_and_precedence() {
             ],
         ),
     ] {
-        let spec = BoundSliceSpec {
+        let spec = BoundSlice {
             full_buf: sec_buf.bytes(),
             base: 0,
             section: Some(sec_buf.bytes()),
@@ -1163,7 +1163,7 @@ fn push_plain_run_and_step_plain_frame_cover_fast_paths_and_precedence() {
     let mut err_sink = ViewSink::new(true);
     let err = err_sink
         .with_batch(
-            Some(BoundSliceSpec {
+            Some(BoundSlice {
                 full_buf: bad_buf.bytes(),
                 base: 0,
                 section: Some(bad_buf.bytes()),

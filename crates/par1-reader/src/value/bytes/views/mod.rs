@@ -45,7 +45,7 @@ use crate::value::{
 };
 use buf::{ViewBuf, ViewLeaf};
 
-pub(crate) use crate::col_ops::retention::ViewRetentionBudget;
+pub(crate) use crate::transform::retention::ViewRetentionBudget;
 use retention::ViewRetention;
 use select::{
     select_plain_views_direct_pack_from, select_plain_views_direct_pack_values,

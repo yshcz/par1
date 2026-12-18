@@ -8,8 +8,8 @@ use par1_format::errors::{ParquetError, Result};
 use super::Views;
 use super::buf::CompactMode;
 use super::buffer_table::{BufferOrigin, Retention};
-use crate::col_ops::retention::ViewRetentionPolicy;
 use crate::page::PagePool;
+use crate::transform::retention::ViewRetentionPolicy;
 
 /// An empty buffer with room for `need` bytes, to copy surviving values
 /// into: from `pool` if a buffer there keeps at most `max_cap` bytes, so a

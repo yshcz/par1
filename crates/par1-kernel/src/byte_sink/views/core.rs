@@ -17,7 +17,7 @@ use crate::spread::{spread_in_place_u128_zero, try_spread_in_place};
 
 use super::super::dict::ViewDictionary;
 use super::super::errors::{
-    BoundSliceSpec, ByteInput, CompactAction, INLINE_HIGH_MASK, SliceRef, ViewLeaf, adopt_vec,
+    BoundSlice, ByteInput, CompactAction, INLINE_HIGH_MASK, SliceRef, ViewLeaf, adopt_vec,
     check_packed_utf8, checked_buf, checked_bytes, empty_view_leaf, extend_vec, finish_view_parts,
     inline_view_slice, outline_view_parts, outline_view_slice, packed_overflow, prefix_long_view,
     rebase_view, reserve_vec, room_fits, shift_view, shift_views, take_empty_vec,
@@ -549,7 +549,7 @@ impl ViewSink {
     #[inline]
     pub fn with_batch<R>(
         &mut self,
-        bound: Option<BoundSliceSpec<'_>>,
+        bound: Option<BoundSlice<'_>>,
         pos: usize,
         validate_utf8: bool,
         make_buf: impl FnOnce() -> IrBuf<u8>,

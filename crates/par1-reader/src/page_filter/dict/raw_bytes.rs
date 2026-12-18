@@ -9,7 +9,7 @@
 use par1_format::errors::{ParquetError, Result};
 use par1_kernel::utf8::validate_masked_u32;
 
-use super::super::bytes::pred::{anchor_spec, truncated};
+use super::super::bytes::pred::{byte_anchor, truncated};
 use super::super::bytes::scan::match_anchored_chunk;
 use crate::filter::compile::{BytesPred, CmpPred};
 use crate::value::bytes::Utf8Policy;
@@ -115,7 +115,7 @@ pub(super) fn match_raw_plain_dict_bytes(
     let anchor = if direct_eq.is_some() {
         None
     } else {
-        anchor_spec(pred, true)
+        byte_anchor(pred, true)
     };
     let mut mask = vec![0u64; dict_len.div_ceil(64)];
     let mut val_ends = [0usize; CHUNK];

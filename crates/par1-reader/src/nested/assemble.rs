@@ -14,13 +14,13 @@ use par1_ir::column::{IrBuf, IrColumn};
 use par1_ir::schema::{IrField, IrType};
 use par1_ir::{ListViewRanges, Offsets, Validity};
 
-use crate::col_ops::gather::{Span, gather};
+use crate::transform::gather::{Span, gather};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bitmap::BitBuilder;
 use par1_kernel::levels::nested::{ListLevels, SlotLevels, count_slots, list_offsets, slot_bits};
 
 use super::leaf::{LeafBatch, LeafLevels};
-use super::{ListLayout, NestedLeaf, Node, NodeKind};
+use super::{ListLayout, NestedLeafPlan, Node, NodeKind};
 
 /// The buffers of the checks of the leaves after the first, reused from
 /// batch to batch, and the limit on the padding of fixed-size lists.
@@ -86,7 +86,7 @@ impl Offset for i64 {
 
 /// The levels of `levels` that make the slots of `node` (see
 /// [`SlotLevels`]).
-fn slot_levels<'a>(node: &Node, leaf: &NestedLeaf, levels: &LeafLevels<'a>) -> SlotLevels<'a> {
+fn slot_levels<'a>(node: &Node, leaf: &NestedLeafPlan, levels: &LeafLevels<'a>) -> SlotLevels<'a> {
     SlotLevels {
         len: levels.len,
         def: levels.def(),
@@ -175,11 +175,11 @@ fn nulls(bits: BitBuilder) -> Option<Validity> {
 )]
 fn leaves_of<'a, 'b>(
     node: &Node,
-    leaves: &'a [NestedLeaf],
+    leaves: &'a [NestedLeafPlan],
     levels: &'a [LeafLevels<'b>],
 ) -> Result<(
-    (&'a NestedLeaf, &'a LeafLevels<'b>),
-    impl Iterator<Item = (&'a NestedLeaf, &'a LeafLevels<'b>)>,
+    (&'a NestedLeafPlan, &'a LeafLevels<'b>),
+    impl Iterator<Item = (&'a NestedLeafPlan, &'a LeafLevels<'b>)>,
 )> {
     let range = node.leaves.clone();
     match (leaves.get(range.clone()), levels.get(range)) {
@@ -197,7 +197,7 @@ fn leaves_of<'a, 'b>(
 /// `leaves`), taking the leaves' arrays from `batches`.
 pub(super) fn assemble(
     node: &Node,
-    leaves: &[NestedLeaf],
+    leaves: &[NestedLeafPlan],
     levels: &[LeafLevels<'_>],
     batches: &mut [LeafBatch],
     scratch: &mut Scratch,
@@ -267,7 +267,7 @@ pub(super) fn assemble(
 /// that the others give the same.
 fn struct_validity(
     node: &Node,
-    leaves: &[NestedLeaf],
+    leaves: &[NestedLeafPlan],
     levels: &[LeafLevels<'_>],
     scratch: &mut Scratch,
 ) -> Result<Option<Validity>> {
@@ -323,7 +323,7 @@ fn struct_validity(
 /// give the same.
 fn lists<O: Offset>(
     node: &Node,
-    leaves: &[NestedLeaf],
+    leaves: &[NestedLeafPlan],
     levels: &[LeafLevels<'_>],
     scratch: &mut Scratch,
 ) -> Result<(Vec<O>, Option<Validity>)> {
@@ -430,7 +430,7 @@ fn list_array(
     layout: &ListLayout,
     element: &Node,
     pad: u64,
-    leaves: &[NestedLeaf],
+    leaves: &[NestedLeafPlan],
     levels: &[LeafLevels<'_>],
     batches: &mut [LeafBatch],
     scratch: &mut Scratch,
@@ -689,7 +689,7 @@ mod tests {
     fn all_valid_short_circuits_detect_sibling_disagreements() {
         use super::super::leaf::{LeafShape, LevelCost};
 
-        let make_leaf = |max_def: u8, list_defs: Vec<u8>| NestedLeaf {
+        let make_leaf = |max_def: u8, list_defs: Vec<u8>| NestedLeafPlan {
             column: 0,
             data_type: IrType::Int32,
             shape: LeafShape {

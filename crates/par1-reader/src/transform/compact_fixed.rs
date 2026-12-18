@@ -1,4 +1,4 @@
-//! Fixed-width compaction loops shared by `col_ops::compact`.
+//! Fixed-width compaction loops shared by [`super::compact`].
 
 use std::ops::Range;
 

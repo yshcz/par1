@@ -7,19 +7,20 @@ use std::convert::Infallible;
 use std::ops::Range;
 use std::sync::Arc;
 
-use par1_format::errors::Result;
+use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::BufPool;
 use par1_ir::{IrBatch, IrColumn};
 
+use super::join::IrColumnBudget;
 use super::types::{
     ColumnUsage, FilterProgress, FilterRuntime, LeafDemand, MAX_FILTER_WINDOW_ROWS, Resident,
     RowBudget, RowGroupStage, RowGroupStep, RowWindow, StepWindow, WindowColumn,
 };
 use super::{PROJECTION_NONE_FILTER_WINDOW, RowGroupState, RowGroupStepper};
-use crate::col_ops::{
-    IrCoalesceBudget, compact_column, concat_ir_batches, gather_u16_indices, retained_batch_bytes,
-};
 use crate::selection::WindowSelection;
+use crate::transform::{
+    compact_column, concat_ir_batches, gather_u16_indices, retained_batch_bytes,
+};
 
 /// Residency adapter parameterizing [`RowGroupStepper::step_raw`] between
 /// proven-resident row-group decoding (`Missing = Infallible`) and on-demand
@@ -835,4 +836,48 @@ pub(super) fn split_window(
 
 pub(super) fn split_column(col: IrColumn, at: usize) -> (IrColumn, IrColumn) {
     col.split_at(at).expect("split fits column")
+}
+
+/// Running representability bounds for native small-batch coalescing.
+struct IrCoalesceBudget {
+    columns: Vec<IrColumnBudget>,
+}
+
+impl IrCoalesceBudget {
+    fn new(first: &IrBatch) -> Result<Self> {
+        let columns = first
+            .columns()
+            .iter()
+            .zip(first.schema().fields())
+            .map(|(col, field)| IrColumnBudget::new(col, field.data_type()))
+            .collect::<Result<_>>()?;
+        Ok(Self { columns })
+    }
+
+    fn admits(&self, next: &IrBatch) -> bool {
+        self.columns.len() == next.num_columns()
+            && self
+                .columns
+                .iter()
+                .zip(next.columns())
+                .zip(next.schema().fields())
+                .all(|((budget, col), field)| budget.admits(col, field.data_type()))
+    }
+
+    fn add(&mut self, next: &IrBatch) -> Result<()> {
+        if self.columns.len() != next.num_columns() {
+            return Err(ParquetError::invalid_input(
+                "column layout or range does not match native concatenation",
+            ));
+        }
+        for ((budget, col), field) in self
+            .columns
+            .iter_mut()
+            .zip(next.columns())
+            .zip(next.schema().fields())
+        {
+            budget.add(col, field.data_type())?;
+        }
+        Ok(())
+    }
 }

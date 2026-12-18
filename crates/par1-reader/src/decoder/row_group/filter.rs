@@ -19,19 +19,19 @@ use super::types::{
     WindowColumn,
 };
 use super::{RowGroupState, RowGroupStepper, chunk_ended};
-use crate::col_ops::{
-    compact_column, compact_column_view, compact_shared_column, compact_sparse_view_column,
-    compact_validity, gather_u16_indices,
-};
 use crate::filter::FilterOrder;
 use crate::filter::compile::{CompiledPred, CompiledPredKind, FilterProg};
 use crate::filter::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use crate::leaf::FlatLeafDecoder;
-use crate::scan_filter::{
+use crate::page_filter::{
     DictCacheKey, DictFilterCtl, DictFilterMode, FilterStep, PredFilterCtl, filter_dict_hook,
     filter_pred,
 };
 use crate::selection::{SelectionView, WindowSelection};
+use crate::transform::{
+    compact_column, compact_column_view, compact_shared_column, compact_sparse_view_column,
+    compact_validity, gather_u16_indices,
+};
 
 /// Configuration governing offload and selective decode for one single-column
 /// filter evaluation.

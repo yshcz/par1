@@ -18,22 +18,6 @@ pub(crate) use super::common::{
     GatherOffset, Span, append_list_offsets, build_aligned_raw, reserve,
 };
 
-/// Reinterprets a typed buffer between two scalar types of matching layout.
-#[inline]
-#[cfg(test)]
-pub(crate) fn reinterpret_values<T: par1_ir::column::Scalar, U: par1_ir::column::Scalar>(
-    values: IrBuf<T>,
-) -> IrBuf<U> {
-    const {
-        assert!(size_of::<T>() == size_of::<U>());
-        assert!(align_of::<T>() == align_of::<U>());
-    }
-    values
-        .into_byte_buf()
-        .try_cast::<U>()
-        .expect("matching scalar size and alignment")
-}
-
 /// Word-buffered bitmap accumulator preserving a verified set-bit count.
 pub(crate) struct ValidityBuilder {
     writer: BitWordWriter<BitBuilder>,

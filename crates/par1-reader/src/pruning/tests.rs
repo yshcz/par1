@@ -2793,7 +2793,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
 }
 
-struct PageSpec {
+struct TestPage {
     null_page: bool,
     min: Vec<u8>,
     max: Vec<u8>,
@@ -2807,7 +2807,7 @@ fn build_single_leaf_page_index_meta(
     column_order: ColumnOrder,
     schema_opts: SchemaOptions,
     boundary_order: BoundaryOrder,
-    pages: &[PageSpec],
+    pages: &[TestPage],
 ) -> (
     PreparedMetadata,
     Arc<ColumnIndex>,
@@ -2866,7 +2866,7 @@ fn build_single_leaf_page_index_meta(
 #[test]
 fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
     let asc_pages = vec![
-        PageSpec {
+        TestPage {
             null_page: true,
             min: vec![],
             max: vec![],
@@ -2874,7 +2874,7 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
             nan_count: None,
             rows: 5,
         },
-        PageSpec {
+        TestPage {
             null_page: false,
             min: 0i32.to_le_bytes().to_vec(),
             max: 20i32.to_le_bytes().to_vec(),
@@ -2882,7 +2882,7 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
             nan_count: None,
             rows: 5,
         },
-        PageSpec {
+        TestPage {
             null_page: false,
             min: 10i32.to_le_bytes().to_vec(),
             max: 30i32.to_le_bytes().to_vec(),
@@ -2890,7 +2890,7 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
             nan_count: None,
             rows: 5,
         },
-        PageSpec {
+        TestPage {
             null_page: false,
             min: 50i32.to_le_bytes().to_vec(),
             max: 100i32.to_le_bytes().to_vec(),
@@ -2899,10 +2899,10 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
             rows: 5,
         },
     ];
-    let desc_pages: Vec<PageSpec> = asc_pages
+    let desc_pages: Vec<TestPage> = asc_pages
         .iter()
         .rev()
-        .map(|p| PageSpec {
+        .map(|p| TestPage {
             null_page: p.null_page,
             min: p.min.clone(),
             max: p.max.clone(),
@@ -2957,7 +2957,7 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
 
     // Verify a -0.0-only page is retained for Eq(+0.0) under IEEE_754_TOTAL_ORDER.
     let f64_asc = vec![
-        PageSpec {
+        TestPage {
             null_page: false,
             min: f64::NEG_INFINITY.to_le_bytes().to_vec(),
             max: (-1.0f64).to_le_bytes().to_vec(),
@@ -2965,7 +2965,7 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
             nan_count: Some(0),
             rows: 4,
         },
-        PageSpec {
+        TestPage {
             null_page: false,
             min: (-0.0f64).to_le_bytes().to_vec(),
             max: (-0.0f64).to_le_bytes().to_vec(),
@@ -2973,7 +2973,7 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
             nan_count: Some(0),
             rows: 4,
         },
-        PageSpec {
+        TestPage {
             null_page: false,
             min: 0.0f64.to_le_bytes().to_vec(),
             max: 2.5f64.to_le_bytes().to_vec(),
@@ -2981,7 +2981,7 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
             nan_count: Some(0),
             rows: 4,
         },
-        PageSpec {
+        TestPage {
             null_page: false,
             min: 1.5f64.to_le_bytes().to_vec(),
             max: f64::INFINITY.to_le_bytes().to_vec(),
@@ -3021,7 +3021,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
     use par1_format::bloom_filter::Sbbf;
     use par1_kernel::bloom::hash_bytes;
 
-    struct NarrowSpec {
+    struct TestNarrow {
         name: &'static str,
         bit_width: i8,
         is_signed: bool,
@@ -3038,7 +3038,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
     }
 
     let specs = [
-        NarrowSpec {
+        TestNarrow {
             name: "i8",
             bit_width: 8,
             is_signed: true,
@@ -3053,7 +3053,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             oob_high_u32: 128,
             oob_low_raw: -129,
         },
-        NarrowSpec {
+        TestNarrow {
             name: "i16",
             bit_width: 16,
             is_signed: true,
@@ -3068,7 +3068,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             oob_high_u32: 32_768,
             oob_low_raw: -32_769,
         },
-        NarrowSpec {
+        TestNarrow {
             name: "u8",
             bit_width: 8,
             is_signed: false,
@@ -3083,7 +3083,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             oob_high_u32: 256,
             oob_low_raw: -1, // 0xFFFF_FFFF -> u32::MAX > 255
         },
-        NarrowSpec {
+        TestNarrow {
             name: "u16",
             bit_width: 16,
             is_signed: false,
@@ -3319,9 +3319,9 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             if order == BoundaryOrder::DESCENDING {
                 ranges.reverse();
             }
-            let page_specs: Vec<PageSpec> = ranges
+            let page_specs: Vec<TestPage> = ranges
                 .iter()
-                .map(|&(lo, hi)| PageSpec {
+                .map(|&(lo, hi)| TestPage {
                     null_page: false,
                     min: stat_bytes(s.is_signed, lo),
                     max: stat_bytes(s.is_signed, hi),
@@ -3391,7 +3391,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         // Mixed-domain ColumnIndex: pages 0..3 are in-domain, page 3 has out-of-domain max.
         // Per-page evaluation still prunes non-matching in-domain pages 0 & 2 and keeps pages 1 & 3.
         let mixed_specs = [
-            PageSpec {
+            TestPage {
                 null_page: false,
                 min: stat_bytes(s.is_signed, s.dom_lo),
                 max: stat_bytes(s.is_signed, s.in_lo - 1),
@@ -3399,7 +3399,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                 nan_count: None,
                 rows: 10,
             },
-            PageSpec {
+            TestPage {
                 null_page: false,
                 min: stat_bytes(s.is_signed, s.in_lo),
                 max: stat_bytes(s.is_signed, s.present),
@@ -3407,7 +3407,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                 nan_count: None,
                 rows: 10,
             },
-            PageSpec {
+            TestPage {
                 null_page: false,
                 min: stat_bytes(s.is_signed, s.present + 1),
                 max: stat_bytes(s.is_signed, s.in_hi),
@@ -3415,7 +3415,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                 nan_count: None,
                 rows: 10,
             },
-            PageSpec {
+            TestPage {
                 null_page: false,
                 min: stat_bytes(s.is_signed, s.in_hi + 1),
                 max: s.oob_high_u32.to_le_bytes().to_vec(),
@@ -3588,7 +3588,7 @@ fn page_index_partial_selection_edge_cases() {
         )
     };
     let page =
-        |min: Vec<u8>, max: Vec<u8>, null_count: Option<i64>, nan_count: Option<i64>| PageSpec {
+        |min: Vec<u8>, max: Vec<u8>, null_count: Option<i64>, nan_count: Option<i64>| TestPage {
             null_page: false,
             min,
             max,
@@ -3676,7 +3676,7 @@ fn page_index_partial_selection_edge_cases() {
             Some(1),
             None,
         ),
-        PageSpec {
+        TestPage {
             null_page: true,
             min: Vec::new(),
             max: Vec::new(),

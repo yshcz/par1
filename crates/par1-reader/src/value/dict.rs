@@ -72,8 +72,8 @@ use par1_kernel::levels::BoundLevel;
 use par1_kernel::rle::{BoundHybrid, HybridState};
 use par1_kernel::spread::spread_in_place;
 
-use crate::col_ops::gather::{Span, gather as gather_spans};
 use crate::page::{PageBuffer, Pages};
+use crate::transform::gather::{Span, gather as gather_spans};
 
 use super::dict_scan::{DictMatchCtl, match_dict_extent};
 use super::extent::PageExtent;

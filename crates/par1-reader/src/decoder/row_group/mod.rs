@@ -24,7 +24,7 @@ use crate::leaf::FlatLeafDecoder;
 use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::nested::BatchBudget;
 use crate::page::SharedPageCache;
-use crate::selection::{OwnedSelectionCursor, RowSelection};
+use crate::selection::{RowSelection, SelectionCursor};
 use crate::value::ChunkOptions;
 
 #[cfg(test)]
@@ -60,7 +60,7 @@ pub(crate) struct RowGroupState {
     /// Initial-selection rows finalized before `orig_rg_cursor`.
     selected_ordinal: usize,
     /// Streaming cursor over the row group's initial [`RowSelection`].
-    cursor: OwnedSelectionCursor,
+    cursor: SelectionCursor,
     schema: Arc<IrSchema>,
     estimated_decode_state_bytes: usize,
     /// Physical leaves already accounted in `estimated_decode_state_bytes`.
@@ -229,7 +229,7 @@ impl RowGroupStepper {
                 initial_batch_rows,
                 orig_rg_cursor: 0,
                 selected_ordinal: 0,
-                cursor: OwnedSelectionCursor::new(init.selection),
+                cursor: SelectionCursor::new(init.selection),
                 schema: init.schema,
                 estimated_decode_state_bytes: 0,
                 estimated_leaves: Vec::new(),
@@ -328,7 +328,7 @@ impl RowGroupStepper {
     /// delivery.
     pub(crate) fn replace_unstarted_selection(&mut self, selection: &RowSelection) {
         debug_assert!(!self.state.started && self.active_window.is_none());
-        self.state.cursor = OwnedSelectionCursor::new(selection.clone());
+        self.state.cursor = SelectionCursor::new(selection.clone());
     }
 
     #[inline]

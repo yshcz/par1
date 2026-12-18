@@ -162,7 +162,7 @@ pub(crate) struct Node {
 
 /// A leaf of a nested field.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct NestedLeaf {
+pub(crate) struct NestedLeafPlan {
     /// The index of the leaf column in the Parquet schema.
     pub(crate) column: usize,
     /// The type of the leaf's array.
@@ -170,7 +170,7 @@ pub(crate) struct NestedLeaf {
     pub(crate) shape: LeafShape,
 }
 
-impl NestedLeaf {
+impl NestedLeafPlan {
     /// The shape of the leaf read from a chunk of `values` values whose
     /// footer claims `uncompressed` bytes: a byte array leaf estimates the
     /// bytes of a value at their average, at most `max_page` (a value is
@@ -195,7 +195,7 @@ impl NestedLeaf {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NestedField {
     pub(crate) root: Node,
-    pub(crate) leaves: Vec<NestedLeaf>,
+    pub(crate) leaves: Vec<NestedLeafPlan>,
 }
 
 /// The soft target and the limit on one row of the batches of the nested
@@ -540,7 +540,7 @@ fn compile(
     slot_def: u8,
     slot_rep: u8,
     path: &mut Vec<PathNode>,
-    leaves: &mut Vec<NestedLeaf>,
+    leaves: &mut Vec<NestedLeafPlan>,
 ) -> Result<Node> {
     let (def, rep) = levels(field)?;
     let lists = path.iter().filter(|p| p.is_list()).count();
@@ -568,7 +568,7 @@ fn compile(
             let weight = slot_bytes(data_type).saturating_add(2);
             let cost = level_cost(path, def, rep, weight);
             path.pop();
-            leaves.push(NestedLeaf {
+            leaves.push(NestedLeafPlan {
                 column: *leaf,
                 data_type: data_type.clone(),
                 shape: LeafShape {
@@ -662,7 +662,7 @@ fn list_child(
     rep: u8,
     child: &ParquetField,
     path: &mut Vec<PathNode>,
-    leaves: &mut Vec<NestedLeaf>,
+    leaves: &mut Vec<NestedLeafPlan>,
 ) -> Result<Node> {
     // An element exists at `def`; an empty list is one below
     if list.def == 0 || list.slot_rep.checked_add(1) != Some(rep) {
@@ -1309,7 +1309,7 @@ impl NestedDecoder {
                 let dense = self.read_ir(last - skipped)?;
                 let taken = dense.len();
                 let sub_sel = sel.slice(skipped, taken);
-                let compacted = crate::col_ops::compact::compact_column(
+                let compacted = crate::transform::compact::compact_column(
                     dense,
                     self.field.root.field.data_type(),
                     &sub_sel,

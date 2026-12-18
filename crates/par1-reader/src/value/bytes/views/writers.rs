@@ -12,7 +12,7 @@ use par1_ir::BitSlice;
 use par1_ir::values::MAX_VIEW_OFFSET;
 use par1_kernel::bitpack::low_bits;
 use par1_kernel::byte_sink::{
-    BoundSliceSpec, SliceRef, Utf8PlainChunk, ViewBatch, ViewDictionary, ViewSink,
+    BoundSlice, SliceRef, Utf8PlainChunk, ViewBatch, ViewDictionary, ViewSink,
     view_offset_overflow, with_pool_slabs,
 };
 use par1_kernel::plain::decode_bytes::decode_views_into_section;
@@ -515,7 +515,7 @@ impl PageViewWriter<'_> {
         source_data: &[u8],
         f: impl FnOnce(&mut Utf8PageSectionWriter<'_, '_>) -> Result<R>,
     ) -> Result<R> {
-        let spec = BoundSliceSpec {
+        let spec = BoundSlice {
             full_buf: self.page.buffer().as_slice(),
             base: self.page.values_start(),
             slot_hint: self.registered.then_some(self.index),
@@ -544,7 +544,7 @@ impl PageViewWriter<'_> {
         &mut self,
         f: impl FnOnce(&mut Utf8PageViewWriter<'_, '_>) -> Result<R>,
     ) -> Result<R> {
-        let spec = BoundSliceSpec {
+        let spec = BoundSlice {
             full_buf: self.page.buffer().as_slice(),
             base: self.page.values_start(),
             slot_hint: self.registered.then_some(self.index),
@@ -587,7 +587,7 @@ impl PageViewWriter<'_> {
         if !source_avail.is_empty() && !std::ptr::eq(expected.as_ptr(), source_avail.as_ptr()) {
             return None;
         }
-        let spec = BoundSliceSpec {
+        let spec = BoundSlice {
             full_buf,
             base,
             slot_hint: self.registered.then_some(self.index),

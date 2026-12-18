@@ -1,5 +1,8 @@
-//! Pure retention ratio thresholds and byte-estimation helpers governing
-//! zero-copy page pinning versus packing or compaction for byte-view columns.
+//! Retention ratio thresholds and retained-byte accounting helpers for decoded
+//! [`par1_ir::IrBatch`] and [`par1_ir::IrColumn`] buffers.
+
+use par1_ir::buffer::AllocId;
+use par1_ir::{IrBatch, IrColumn, IrData};
 
 /// Maximum cumulative unselected bytes a single column may pin across
 /// zero-copy page buffers within one selective batch (`4 MiB`).
@@ -174,4 +177,45 @@ pub(crate) fn estimate_pinned_bytes(
         page_bytes.saturating_sub(live)
     };
     (live, waste)
+}
+
+/// Estimates retained buffer bytes in `batch` without scanning its rows.
+pub(crate) fn retained_batch_bytes(batch: &IrBatch) -> usize {
+    batch.columns().iter().fold(0usize, |acc, col| {
+        acc.saturating_add(retained_col_bytes(col))
+    })
+}
+
+fn retained_col_bytes(col: &IrColumn) -> usize {
+    let mut bytes = size_of::<IrColumn>();
+    col.visit_buffers(&mut |buf| {
+        bytes = bytes.saturating_add(buf.allocation_size());
+    });
+    bytes
+}
+
+/// Retained bytes added by `col`, charging each shared byte-view backing buffer
+/// `(alloc_id, offset, len)` at most once across `seen_view_bufs`.
+pub(crate) fn unique_retained_column_bytes(
+    col: &IrColumn,
+    seen_view_bufs: &mut Vec<(AllocId, usize, usize)>,
+) -> usize {
+    let (views_raw, buffers) = match col.data() {
+        IrData::BinaryView(leaf) => (leaf.views_buffer().as_raw(), leaf.buffers()),
+        IrData::Utf8View(leaf) => (leaf.views_buffer().as_raw(), leaf.buffers()),
+        _ => return retained_col_bytes(col),
+    };
+    let validity_bytes = col.validity().map_or(0, |v| v.bits().allocation_size());
+    let mut bytes = views_raw
+        .allocation_size()
+        .saturating_add(size_of::<IrColumn>())
+        .saturating_add(validity_bytes);
+    for b in buffers {
+        let key = (b.alloc_id(), b.offset(), b.len());
+        if !seen_view_bufs.contains(&key) {
+            seen_view_bufs.push(key);
+            bytes = bytes.saturating_add(b.allocation_size());
+        }
+    }
+    bytes
 }

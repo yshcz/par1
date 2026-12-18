@@ -31,7 +31,7 @@ use super::fixed::{
 use super::{DynValueDecoder, NullValues};
 
 /// Fixed-width `PLAIN` physical/target pair shared between [`build_decoder`]
-/// and raw-buffer primitive filter offload in [`crate::scan_filter`].
+/// and raw-buffer primitive filter offload in [`crate::page_filter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlainFixedKind {
     I32,

@@ -1,6 +1,6 @@
 //! Per-entry dictionary mask caching ([`DictMaskCache`], [`DictFilterState`])
 //! and fused single-pass key-match + value-gather (`filter_select_dict_rows`)
-//! shared between [`crate::value`] decoders and [`crate::scan_filter`].
+//! shared between [`crate::value`] decoders and [`crate::page_filter`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
